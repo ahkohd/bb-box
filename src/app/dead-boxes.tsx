@@ -16,19 +16,24 @@ export function deadWords(boxes: readonly Pick<BoxView, "state">[]): string {
   return DEAD_STATES.flatMap((state) => (count(state) ? [`${count(state)} ${state}`] : [])).join(", ");
 }
 
+export const FOLDS_FROM = 2;
+
 export function splitDead<Row extends { readonly box: BoxView }>(rows: readonly Row[], kept: (row: Row) => boolean = () => false): { readonly live: Row[]; readonly dead: Row[] } {
-  const folds = (row: Row) => isDead(row.box) && !kept(row);
-  return { live: rows.filter((row) => !folds(row)), dead: rows.filter(folds) };
+  const dead = rows.filter((row) => isDead(row.box) && !kept(row));
+  if (dead.length < FOLDS_FROM) return { live: [...rows], dead: [] };
+  return { live: rows.filter((row) => !dead.includes(row)), dead };
 }
 
 export function DeadBoxes<Row extends { readonly box: BoxView }>({ rows, row, page }: { rows: readonly Row[]; row: (row: Row) => ReactNode; page?: boolean }) {
   const [open, setOpen] = useState(false);
   const listId = useId();
   if (!rows.length) return null;
+  const words = deadWords(rows.map((each) => each.box));
   return (
     <>
       <button
         type="button"
+        aria-label={`${words} boxes`}
         aria-expanded={open}
         aria-controls={open ? listId : undefined}
         onClick={() => setOpen((current) => !current)}
@@ -40,7 +45,7 @@ export function DeadBoxes<Row extends { readonly box: BoxView }>({ rows, row, pa
         <span className="flex size-6 items-center justify-center">
           <StatusDot tone="bad" />
         </span>
-        <span className="min-w-0 break-words">{deadWords(rows.map((each) => each.box))}</span>
+        <span className="min-w-0 break-words">{words}</span>
         <Icon name={open ? "ChevronDown" : "ChevronRight"} className="size-4 shrink-0 text-subtle-foreground" aria-hidden />
       </button>
       {open ? (

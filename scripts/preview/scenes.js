@@ -679,9 +679,10 @@ export const scenes = {
     after: (root) => click(root, "button", "bold-heron: details"),
   },
   "panel-problems": { slot: "boxes", chrome: boxesChrome, rpc: rpc([failed, gone, refused]) },
+  "panel-dead-one": { slot: "boxes", chrome: boxesChrome, rpc: rpc([desktop, failed, stopped]) },
   "panel-dead": { slot: "boxes", chrome: boxesChrome, rpc: rpc(DEAD_AND_LIVE) },
-  "panel-dead-open": { slot: "boxes", chrome: boxesChrome, rpc: rpc(DEAD_AND_LIVE), after: (root) => click(root, "button", "2 failed, 1 gone") },
-  "panel-dead-narrow": { slot: "boxes", chrome: boxesChrome, width: 360, height: 640, rpc: rpc(DEAD_AND_LIVE), after: (root) => click(root, "button", "2 failed, 1 gone") },
+  "panel-dead-open": { slot: "boxes", chrome: boxesChrome, rpc: rpc(DEAD_AND_LIVE), after: (root) => click(root, "button", "2 failed, 1 gone boxes") },
+  "panel-dead-narrow": { slot: "boxes", chrome: boxesChrome, width: 360, height: 640, rpc: rpc(DEAD_AND_LIVE), after: (root) => click(root, "button", "2 failed, 1 gone boxes") },
   // A Windows spare that waited stopped, claimed (#539): ready once it resumed, then a BB machine with the thread's access once BB shows it
   // connected again, which its row says as a new box's says its enrolment.
   "panel-list-claimed": {
@@ -1109,7 +1110,7 @@ export const scenes = {
   "desktop-chooser": { slot: "desktop", chrome: desktopChrome("Desktop"), width: 560, props: { threadId: THREAD, params: null }, rpc: rpc([desktop, { ...desktop, id: "box_8", name: "wild-cove", kindLabel: "Linux desktop", gpu: false, state: "stopped" }]) },
   "boxes-page": boxesPage(),
   "boxes-page-threads": boxesPage({ after: async (root) => { openTab(root, "Threads"); await wait(300); } }),
-  "boxes-page-dead": boxesPage({ height: 1300, rpc: rpc([box(), ...DEAD_AND_LIVE], { machines: [...MACHINES, BOT], threadBoxes: THREAD_BOXES }), after: async (root) => { openTab(root, "Threads"); await wait(300); click(root, "button", "2 failed, 1 gone"); await wait(200); } }),
+  "boxes-page-dead": boxesPage({ height: 1300, rpc: rpc([box(), ...DEAD_AND_LIVE], { machines: [...MACHINES, BOT], threadBoxes: THREAD_BOXES }), after: async (root) => { openTab(root, "Threads"); await wait(300); click(root, "button", "2 failed, 1 gone boxes"); await wait(200); } }),
   "boxes-page-filters": boxesPage({
     height: 640,
     after: async (root) => {

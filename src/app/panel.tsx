@@ -47,7 +47,7 @@ export function BoxesPanel({ threadId }: { threadId: string }) {
     ...boxes.map((box) => ({ box, held: null })),
   ];
 
-  const listed = splitDead(rows, (each) => each.held !== null);
+  const listed = splitDead(rows, (each) => each.held !== null || open === each.box.id);
   const row = ({ box, held }: (typeof rows)[number]) => (
     <BoxRow key={box.id} box={box} threadId={threadId} opening={{ details: open === box.id, toggle: () => setOpen((current) => (current === box.id ? null : box.id)) }} act={act} now={now} held={held} onBoxesPage={() => nav.go(boxPage(box.id))} />
   );

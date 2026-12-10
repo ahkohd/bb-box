@@ -12890,7 +12890,7 @@ test("the Box panel folds a thread's failed and gone boxes into one row, after i
   const { handlers } = server(deadAndLive());
   const slot = panel(handlers);
   expect(await slot.findByText("calm-otter")).toBeTruthy();
-  const fold = slot.getByRole("button", { name: "2 failed, 1 gone" });
+  const fold = slot.getByRole("button", { name: "2 failed, 1 gone boxes" });
   expect(fold.getAttribute("aria-expanded")).toBe("false");
   expect(rowNamesIn(document.body)).toEqual(["calm-otter"]);
   expect(slot.getByText("calm-otter").compareDocumentPosition(fold) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -12908,7 +12908,7 @@ test("the Boxes page folds each thread's failed and gone boxes into one row, and
   const list = boxesPage(handlers);
   expect(await list.findByText("calm-otter")).toBeTruthy();
   const card = await list.findByRole("region", { name: "UI thread" });
-  const fold = within(card).getByRole("button", { name: "2 failed, 1 gone" });
+  const fold = within(card).getByRole("button", { name: "2 failed, 1 gone boxes" });
   expect(rowNamesIn(card)).toEqual(["calm-otter"]);
   fireEvent.click(fold);
   expect(rowNamesIn(card).sort()).toEqual(["calm-otter", "dim-wren", "dull-moth", "lost-crab"]);
@@ -12922,4 +12922,42 @@ test("a fold names only the dead states it holds", () => {
   expect(deadWords([{ state: "failed" }, { state: "failed" }])).toBe("2 failed");
   expect(deadWords([{ state: "gone" }])).toBe("1 gone");
   expect(deadWords([{ state: "gone" }, { state: "failed" }, { state: "ready" }])).toBe("1 failed, 1 gone");
+});
+
+test("the Box panel keeps a thread's one failed box in its own row, with its reason, and folds nothing", async () => {
+  const { handlers } = server([box(), box({ id: "box_d1", name: "dull-moth", state: "failed", error: "SSH did not answer." })]);
+  const slot = panel(handlers);
+  expect(await slot.findByText("dull-moth")).toBeTruthy();
+  expect(slot.getByText("SSH did not answer.")).toBeTruthy();
+  expect(slot.queryByRole("button", { name: /boxes$/ })).toBeNull();
+});
+
+test("the Boxes page keeps a thread's one gone box in its own row, and folds nothing", async () => {
+  const { handlers } = server([box(), box({ id: "box_d3", name: "lost-crab", state: "gone" })]);
+  const list = boxesPage(handlers);
+  const card = await list.findByRole("region", { name: "UI thread" });
+  await waitFor(() => expect(rowNamesIn(card)).toEqual(["calm-otter", "lost-crab"]));
+  expect(within(card).queryByRole("button", { name: /boxes$/ })).toBeNull();
+});
+
+test("the Box panel keeps a dead box whose details are open out of the fold", async () => {
+  const { handlers } = server(deadAndLive());
+  const slot = panel(handlers);
+  expect(await slot.findByText("calm-otter")).toBeTruthy();
+  fireEvent.click(slot.getByRole("button", { name: "2 failed, 1 gone boxes" }));
+  fireEvent.click(slot.getByRole("button", { name: "dull-moth: details" }));
+  const fold = slot.getByRole("button", { name: "1 failed, 1 gone boxes" });
+  fireEvent.click(fold);
+  expect(fold.getAttribute("aria-expanded")).toBe("false");
+  expect(rowNamesIn(document.body)).toEqual(["dull-moth", "calm-otter"]);
+});
+
+test("the Box panel keeps the gone box the thread runs on in its own row, and folds only the thread's own dead boxes", async () => {
+  const machine = desktopBox({ id: "box_m1", name: "build-1", state: "gone" });
+  const own = [box(), box({ id: "box_d1", name: "dull-moth", state: "failed", error: "SSH did not answer." }), box({ id: "box_d2", name: "dim-wren", state: "failed", error: "The size is too large." })];
+  const { handlers } = server(own, { runsOn: { box: machine, owner: "yours", threadId: null } });
+  const slot = panel(handlers);
+  expect(await slot.findByText("build-1")).toBeTruthy();
+  expect(slot.getByRole("button", { name: "2 failed boxes" })).toBeTruthy();
+  expect(slot.getAllByRole("button", { name: /: details$/ }).map((node) => node.getAttribute("aria-label"))).toEqual(["build-1: details", "calm-otter: details"]);
 });
