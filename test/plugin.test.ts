@@ -8591,7 +8591,7 @@ test("box_transfer gives a box to another thread with its snapshots and running 
   assert.match(text(await tool("box_snapshots", { box: box.name }, RECEIVER)), /\n  "before" \(sn/);
   assert.deepEqual(app.snapshotStore.records({ box: box.id }).map((record) => record.box.thread), [RECEIVER]);
   const event = app.boxLog.events(box.id).find((one) => one.kind === "transferred");
-  assert.deepEqual([event?.thread, event?.by, event?.words], [RECEIVER, { is: "agent", threadId: THREAD }, `From thread ${THREAD} to thread ${RECEIVER}.`]);
+  assert.deepEqual([event?.thread, event?.by, event?.words], [THREAD, { is: "agent", threadId: THREAD }, `From thread ${THREAD} to thread ${RECEIVER}.`]);
   assert.match((await harness.behavior.runCli(["list", "--thread", RECEIVER])).stdout ?? "", new RegExp(box.name));
   assert.doesNotMatch((await harness.behavior.runCli(["list", "--thread", THREAD])).stdout ?? "", new RegExp(box.name));
 
@@ -8651,4 +8651,39 @@ test("bb box history lists a box's events newest first for its holder only, and 
   assert.match(recent[from + 1]!, transferred);
   assert.equal(recent.slice(from + 1).filter((line) => / UTC: /.test(line)).length, 5);
   assert.equal(recent[from + 6], `  ${total - 5} earlier events are in bb box history.`);
+});
+
+test("box_status shows a thread that runs on a box only the snapshot events of its own agent, judged by the event, even once the snapshot is deleted", async (t) => {
+  const { harness, app, world, tool } = await start({ "fake-enabled": true });
+  t.after(() => harness.lifecycle.dispose());
+  new FakeSnapshots().attach(world.backend!, Date.now);
+  world.threads.set("thr_two", makeThreadResponse({ id: "thr_two", projectId: PROJECT, environmentId: "env_two" }));
+  const theirs = await app.boxes.enrolled((await app.boxes.settled(await app.boxes.acquire({ threadId: "thr_two", projectId: PROJECT, kind: "linux" }))) ?? (null as never));
+  world.workspaceHost = theirs.enrol.hostId!;
+  assert.match(text(await tool("box_snapshot", { box: theirs.name, name: "secret-plan" }, "thr_two")), /^Took snapshot "secret-plan"/);
+  assert.match(text(await tool("box_snapshot_delete", { box: theirs.name, snapshot: "secret-plan" }, "thr_two")), /secret-plan/);
+  assert.equal(app.snapshotStore.records({ box: theirs.id }).length, 0, "the snapshot's record is gone");
+  assert.match(text(await tool("box_snapshot", { box: theirs.name, name: "mine" })), /^Took snapshot "mine"/);
+
+  const status = text(await tool("box_status", { box: theirs.name }));
+  assert.match(status, /Recent events, newest first:/);
+  assert.doesNotMatch(status, /secret-plan/);
+  assert.match(status, /UTC: Snapshot deleted by the agent in thread thr_two\.\n/);
+  assert.match(status, /UTC: Snapshot taken by the agent in thread thr_one\. "mine"/);
+  assert.match(text(await tool("box_status", { box: theirs.name }, "thr_two")), /UTC: Snapshot deleted by the agent in thread thr_two\. "secret-plan"/, "the holder sees every event's words");
+});
+
+test("a desktop tab says a box was given away only to the thread that gave it", async (t) => {
+  const { harness, app, world, tool } = await start({ "fake-enabled": true });
+  t.after(() => harness.lifecycle.dispose());
+  world.threads.set("thr_stranger", makeThreadResponse({ id: "thr_stranger", projectId: PROJECT, environmentId: "env_two" }));
+  await tool("box_acquire", {});
+  const box = await only(app);
+  assert.equal(isError(await tool("box_transfer", { box: box.name, to: "thr_stranger" })), false);
+  const giver = (await harness.behavior.callRpc("desktop", { threadId: THREAD, box: box.id })) as { givenTo?: unknown };
+  assert.deepEqual(giver.givenTo, { name: box.name, holder: "thread thr_stranger" });
+  const stranger = (await harness.behavior.callRpc("desktop", { threadId: "thr_never", box: box.id })) as { box: unknown; givenTo?: unknown };
+  assert.deepEqual([stranger.box, stranger.givenTo], [null, undefined]);
+  const handBack = (await harness.behavior.callRpc("handBack", { threadId: "thr_never", box: box.id })) as { error: string };
+  assert.doesNotMatch(handBack.error, /given to|thr_stranger/);
 });

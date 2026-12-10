@@ -792,8 +792,10 @@ const OPERATION_HOLDS: Readonly<Record<SnapshotOperation["kind"], string>> = {
   keep: "is having a snapshot kept",
 };
 
-function stillStanding(box: BoxRecord, standing: Standing): void {
-  if (standing.box && standing.box.threadId !== box.threadId) throw changedHands(box, box);
+type AskedBox = Pick<BoxRecord, "id" | "name">;
+
+function stillStanding(now: BoxRecord | null, standing: Standing, asked: AskedBox): void {
+  if (now && standing.box && standing.box.threadId !== now.threadId) throw changedHands(asked, now);
 }
 
 export class Snapshots {
@@ -923,7 +925,7 @@ export class Snapshots {
     const by: Actor = caller.is === "agent" ? { is: "agent", threadId: caller.threadId } : caller;
     const digest = input.request ? requestDigest("take", box.id, { name: input.name ?? null, note: input.note ?? null, memory: input.memory === true }) : null;
     if (input.request) this.#earlier(by, input.request, digest);
-    return this.#deps.boxes.inTurn(box.id, () => this.#take(caller, box.id, standing, input, by, digest));
+    return this.#deps.boxes.inTurn(box.id, () => this.#take(caller, box, standing, input, by, digest));
   }
 
   #earlier(by: Actor, request: string, digest: string | null): SnapshotOperation | null {
@@ -939,13 +941,13 @@ export class Snapshots {
     return { snapshot: record, operation, counted, repeated: true };
   }
 
-  async #take(caller: Caller, boxId: string, standing: Standing, input: TakeInput, by: Actor, digest: string | null): Promise<TakeAnswer> {
+  async #take(caller: Caller, asked: AskedBox, standing: Standing, input: TakeInput, by: Actor, digest: string | null): Promise<TakeAnswer> {
     const ledger = this.#deps.ledger;
     if (input.request) {
       const earlier = this.#earlier(by, input.request, digest);
       if (earlier) return this.#repeat(earlier);
     }
-    const { box, backend, offer, plan, memory } = await this.#takeContext(boxId, standing, input.memory);
+    const { box, backend, offer, plan, memory } = await this.#takeContext(asked, standing, input.memory);
     const safety = await this.#forkSafe(box, backend);
     const gpu = await this.#snapshotGpu(box, backend);
     const spends = takeSpends(plan, memory);
@@ -1057,10 +1059,10 @@ export class Snapshots {
     return answer;
   }
 
-  async #takeContext(boxId: string, standing: Standing, asked: boolean | undefined): Promise<TakeContext> {
-    const box = await this.#deps.boxes.find(boxId);
+  async #takeContext(named: AskedBox, standing: Standing, asked: boolean | undefined): Promise<TakeContext> {
+    const box = await this.#deps.boxes.find(named.id);
     if (!box) throw new BoxError("released", "That box was released, so it takes no snapshot.");
-    stillStanding(box, standing);
+    stillStanding(box, standing, named);
     const restoring = this.#restoreHolding(box);
     if (restoring) throw restoring;
     if ((box.state !== "ready" && box.state !== "stopped") || !box.guest) {
@@ -1121,7 +1123,7 @@ export class Snapshots {
   async checkTake(caller: Caller, box: BoxRecord, standing: Standing, input: { readonly memory?: boolean } = {}): Promise<TakeCheck> {
     const allowed = mayAct(caller, "take", standing);
     if (!allowed.ok) throw new BoxError("not_owner", allowed.why);
-    const context = await this.#takeContext(box.id, standing, input.memory);
+    const context = await this.#takeContext(box, standing, input.memory);
     const { plan, memory } = context;
     const admission = this.#admit(caller, standing, context, takeSpends(context.plan, memory), this.#now());
     if ("refused" in admission) throw admission.refused;
@@ -1201,7 +1203,10 @@ export class Snapshots {
     this.#requireStore("keeps");
     await this.#keepCheck(target, input);
     const by: Actor = caller.is === "agent" ? { is: "agent", threadId: caller.threadId } : caller;
-    return this.#deps.boxes.inTurn(target.box.id, () => this.#keepNow(target.id, by, input));
+    return this.#deps.boxes.inTurn(target.box.id, async () => {
+      stillStanding(await this.#deps.boxes.find(target.box.id), standing, target.box);
+      return this.#keepNow(target.id, by, input);
+    });
   }
 
   async unkeep(caller: Caller, standing: Standing, ref: string): Promise<SnapshotRecord> {
@@ -2141,7 +2146,10 @@ export class Snapshots {
     const record = this.find(caller, standing, ref);
     const allowed = mayAct(caller, "delete", standing, record);
     if (!allowed.ok) throw new BoxError("not_owner", allowed.why);
-    return this.#deps.boxes.inTurn(record.box.id, () => this.#delete(record.id, by, "delete", request));
+    return this.#deps.boxes.inTurn(record.box.id, async () => {
+      stillStanding(await this.#deps.boxes.find(record.box.id), standing, record.box);
+      return this.#delete(record.id, by, "delete", request);
+    });
   }
 
   #deletedBefore(operation: SnapshotOperation): DeleteAnswer {
@@ -2319,6 +2327,19 @@ export class Snapshots {
     }
   }
 
+  async #followHolders(signal?: AbortSignal): Promise<void> {
+    const ledger = this.#deps.ledger;
+    if (ledger.problem) return;
+    const live = ledger.records().filter((record) => record.boxGone === null);
+    for (const id of new Set(live.map((record) => record.box.id))) {
+      signal?.throwIfAborted();
+      const box = await this.#deps.boxes.find(id);
+      if (!box) continue;
+      const behind = live.find((record) => record.box.id === id && (record.box.thread !== box.threadId || record.box.name !== box.name));
+      if (behind) this.boxTransferred(box, behind.box.thread);
+    }
+  }
+
   boxEnded(box: Pick<BoxRecord, "id" | "name" | "threadId">, how: "released" | "forgotten"): void {
     const ledger = this.#deps.ledger;
     try {
@@ -2414,7 +2435,7 @@ export class Snapshots {
       if (earlier) return this.#restoredBefore(earlier);
     }
     try {
-      return await this.#deps.boxes.inTurn(box.id, () => this.#restore(caller, standing, box.id, target.id, input, by, digest));
+      return await this.#deps.boxes.inTurn(box.id, () => this.#restore(caller, standing, box, target.id, input, by, digest));
     } finally {
       this.#marksChanged();
     }
@@ -2443,13 +2464,13 @@ export class Snapshots {
     };
   }
 
-  async #restore(caller: Caller, standing: Standing, boxId: string, targetId: string, input: RestoreInput, by: Actor, digest: string | null): Promise<RestoreAnswer> {
+  async #restore(caller: Caller, standing: Standing, asked: AskedBox, targetId: string, input: RestoreInput, by: Actor, digest: string | null): Promise<RestoreAnswer> {
     const ledger = this.#deps.ledger;
     if (input.request) {
       const earlier = this.#earlier(by, input.request, digest);
       if (earlier) return this.#restoredBefore(earlier);
     }
-    const prepared = await this.#prepare(caller, standing, boxId, targetId, input);
+    const prepared = await this.#prepare(caller, standing, asked, targetId, input);
     const { box, target, backend, offer, plan, byCopy, swap, fromSnapshot, anyway, forkSafe } = prepared;
     if (prepared.through === "form" || input.yes) {
       const check = this.#checkOf(caller, prepared, input, await this.#gpuFacts(prepared));
@@ -2554,11 +2575,11 @@ export class Snapshots {
     return { agentsRestore: settings.agentsRestore, agentsMemory: settings.agentsMemory, machineRestores: this.#deps.machineRestores?.() ?? MACHINE_RESTORES_SHIP };
   }
 
-  async #prepare(caller: Caller, standing: Standing, boxId: string, targetId: string, input: RestoreInput): Promise<Prepared> {
+  async #prepare(caller: Caller, standing: Standing, asked: AskedBox, targetId: string, input: RestoreInput): Promise<Prepared> {
     const ledger = this.#deps.ledger;
-    const box = await this.#deps.boxes.find(boxId);
+    const box = await this.#deps.boxes.find(asked.id);
     if (!box) throw new BoxError("released", "That box was released, so it restores nothing.");
-    stillStanding(box, standing);
+    stillStanding(box, standing, asked);
     const target = ledger.record(targetId);
     if (!target) throw new BoxError("not_found", `${PRODUCT} has no snapshot ${targetId}: it was deleted.`);
     const restoring = this.#restoreHolding(box);
@@ -2601,7 +2622,7 @@ export class Snapshots {
   }
 
   async checkFork(caller: Caller, box: Pick<BoxRecord, "id">, standing: Standing, ref: string, input: ForkInput = {}): Promise<ForkCheck> {
-    const prepared = await this.#prepareFork(caller, standing, box, ref, input);
+    const prepared = await this.#prepareFork(caller, standing, null, ref, input);
     const gpu = input.gpu ?? "none";
     return {
       snapshot: prepared.target,
@@ -2627,12 +2648,13 @@ export class Snapshots {
       const earlier = this.#earlier(by, input.request, digest);
       if (earlier) return this.#forkedBefore(earlier);
     }
+    const knownAs = this.#knownAs(caller, standing, ref);
     return this.#deps.boxes.inTurn(box.id, async () => {
       if (input.request) {
         const earlier = this.#earlier(by, input.request, digest);
         if (earlier) return this.#forkedBefore(earlier);
       }
-      const prepared = await this.#prepareFork(caller, standing, box, ref, input);
+      const prepared = await this.#prepareFork(caller, standing, knownAs, ref, input);
       const { target, plan } = prepared;
       const source = prepared.box ?? { id: target.box.id, name: target.box.name, threadId: target.box.thread, kind: target.box.kind, guest: null };
       const backend = prepared.backend;
@@ -2734,7 +2756,15 @@ export class Snapshots {
     return { box: fork ? await this.#deps.boxes.find(fork.box) : null, snapshot: this.#deps.ledger.record(operation.snapshots[0] ?? ""), operation, repeated: true };
   }
 
-  async #prepareFork(caller: Caller, standing: Standing, _box: Pick<BoxRecord, "id">, ref: string, input: ForkInput) {
+  #knownAs(caller: Caller, standing: Standing, ref: string): AskedBox | null {
+    try {
+      return this.find(caller, standing, ref).box;
+    } catch {
+      return null;
+    }
+  }
+
+  async #prepareFork(caller: Caller, standing: Standing, knownAs: AskedBox | null, ref: string, input: ForkInput) {
     const named = input.name === undefined ? null : forkNameProblem(input.name);
     if (named) throw new BoxError("invalid_name", named);
     const target = this.find(caller, standing, ref);
@@ -2743,6 +2773,7 @@ export class Snapshots {
     if (caller.is === "agent" && input.asMachine) throw new BoxError("not_owner", `Only the person makes a fork one of their machines. ${NOT_THE_AGENTS}`);
     this.#requireStore("forks");
     const source = await this.#deps.boxes.find(target.box.id);
+    stillStanding(source, standing, knownAs ?? target.box);
     const heldCopy = target.guest === "held-copy";
     const name = target.box.name;
     const keptAsIs = this.offerFor(this.#deps.backends.get(target.backend.id), source?.kind ?? target.box.kind)?.keepsPastRelease === "as-is" && target.keptUntil !== null;
@@ -2888,7 +2919,7 @@ export class Snapshots {
     const target = this.find(caller, standing, ref);
     const allowed = mayAct(caller, "restore", standing, target);
     if (!allowed.ok) throw new BoxError("not_owner", allowed.why);
-    const prepared = await this.#prepare(caller, standing, box.id, target.id, input);
+    const prepared = await this.#prepare(caller, standing, box, target.id, input);
     return this.#checkOf(caller, prepared, input, await this.#gpuFacts(prepared), answer);
   }
 
@@ -4441,6 +4472,7 @@ export class Snapshots {
 
   async sweep(signal?: AbortSignal): Promise<void> {
     await this.recover(signal);
+    await this.#followHolders(signal);
     for (const backend of this.#deps.backends.active()) await this.readBill(backend);
     await this.reconcile(signal);
     await this.outsideRestores(signal);

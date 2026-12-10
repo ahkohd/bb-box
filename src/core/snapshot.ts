@@ -1,7 +1,7 @@
 import { PRODUCT } from "../brand.ts";
 import type { Guest, Holds, PauseBasis, Price, SnapshotGuest, SnapshotScope, SnapshotSize, TakePause, TaskRef } from "../backends/types.ts";
 import { snapshotGpuWordsFor, type SnapshotGpu } from "./gpu.ts";
-import type { Actor } from "./box-log.ts";
+import type { Actor, BoxEvent, BoxEventKind } from "./box-log.ts";
 import type { Charge } from "./snapshot-cost.ts";
 import type { HeldIdentity, NotForkSafe } from "./identity.ts";
 
@@ -439,6 +439,35 @@ export function mayAct(caller: Caller, act: Act, standing: Standing, snapshot: S
     default:
       return no(NOT_THE_AGENTS);
   }
+}
+
+const NAMES_A_SNAPSHOT: ReadonlySet<BoxEventKind> = new Set<BoxEventKind>([
+  "snapshot-taken",
+  "snapshot-failed",
+  "snapshot-deleted",
+  "snapshot-lost",
+  "snapshot-unavailable",
+  "snapshot-kept",
+  "snapshot-unkept",
+  "restore-asked",
+  "restored",
+  "restore-failed",
+  "restored-outside",
+  "restore-outside-failed",
+  "restore-outside-running",
+  "fork-asked",
+  "forked",
+  "fork-failed",
+  "held-copy-made",
+  "held-copy-started",
+]);
+
+export function mayReadEvent(caller: Caller, standing: Standing, event: Pick<BoxEvent, "kind" | "by">): boolean {
+  if (caller.is !== "agent" || !NAMES_A_SNAPSHOT.has(event.kind)) return true;
+  const box = standing.box;
+  if (!box) return false;
+  if (!standing.runsOn) return box.threadId === caller.threadId;
+  return event.by.is === "agent" && event.by.threadId === caller.threadId;
 }
 
 export interface RestoreRules {

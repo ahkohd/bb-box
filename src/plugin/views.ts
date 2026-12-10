@@ -1122,7 +1122,6 @@ export function eventLine(event: BoxEvent): string {
   return `${when} UTC: ${EVENT_WHAT[event.kind]}${by}.${words}`;
 }
 
-/** A box's events, newest first: every one, or the last `most`. */
 export function historyText(box: Pick<BoxRecord, "name">, events: readonly BoxEvent[], most: number | null = null): string {
   const days = Math.round(KEPT_FOR_A_BOX_MS / (24 * 60 * 60_000));
   if (!events.length) return `Box ${box.name} has no events in its log. ${PRODUCT} keeps a box's events for ${days} days.`;

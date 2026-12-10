@@ -703,12 +703,12 @@ export class FakeBackend implements Backend {
 
   /** How long relabel takes. */
   relabelMs = 0;
-  /** Refuses relabel while the guest is not running, as Proxmox refuses to retag a hibernated VM. */
   relabelOnlyRunning = false;
-  /** Refuses every relabel with this, as when the host does not answer. */
   relabelError: Error | null = null;
+  relabelGate: (() => Promise<void>) | null = null;
 
   async relabel(guest: Guest, box: BoxIdentity, from: string): Promise<void> {
+    await this.relabelGate?.();
     const power = await this.power(guest);
     if (this.relabelError) throw this.relabelError;
     if (this.relabelOnlyRunning && power !== "running") throw new Error(`guest ${guest.ref} is ${power}, so it cannot be relabelled`);

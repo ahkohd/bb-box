@@ -246,7 +246,16 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
     }
   };
 
+  const gaveAway = (threadId: string, boxId: string): boolean => {
+    try {
+      return app.boxLog.events(boxId).some((event) => event.kind === "transferred" && event.thread === threadId);
+    } catch {
+      return false;
+    }
+  };
+
   const givenAway = async (threadId: string, ref: string): Promise<BoxRecord | null> => {
+    if (!gaveAway(threadId, ref)) return null;
     const found = await boxes.find(ref).catch(() => null);
     return found && found.threadId !== threadId ? found : null;
   };

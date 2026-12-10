@@ -1,8 +1,8 @@
 // The agent tools. Each result ends with "Next:" hints, and each refusal
 // says what to do instead, so an agent never has to guess.
 
-import { byAgent, type BoxEvent } from "../core/box-log.ts";
-import type { SnapshotRecord } from "../core/snapshot.ts";
+import { byAgent } from "../core/box-log.ts";
+import { mayReadEvent, type Caller, type Standing } from "../core/snapshot.ts";
 import { inSlot, noDesktopRefusal, SHARED_MACOS_WORDS } from "../core/device-host.ts";
 import { toolsForPurposes } from "./purposes.ts";
 import type { BbPluginApi, PluginAgentToolResult } from "@get-bb/plugin-sdk";
@@ -99,12 +99,6 @@ export function withHint(said: string, hint: string): string {
 export function failure(error: unknown, action: string): PluginAgentToolResult {
   const hint = error instanceof BoxError ? HINTS[error.code] : "Call box_status to see the box, or try again.";
   return { content: [{ type: "text", text: agentErrorText(error, action, hint) }], isError: true };
-}
-
-/** Events with their words dropped where they name a snapshot the agent may not see. */
-function withoutUnseenSnapshots(events: readonly BoxEvent[], unseen: readonly Pick<SnapshotRecord, "id" | "name">[]): BoxEvent[] {
-  const names = (words: string) => unseen.some((record) => words.includes(record.id) || words.includes(`"${record.name}"`));
-  return events.map((event) => (event.words && names(event.words) ? { ...event, words: null } : event));
 }
 
 export function seenByAgent(box: BoxRecord): BoxRecord {
@@ -778,7 +772,9 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
           if (error instanceof BoxError && error.code === "backend_off") return boxes.get(owner, found.id);
           throw error;
         });
-        const seen = app.snapshots.seen({ is: "agent", threadId: thread(threadId) }, { box: { id: box.id, threadId: box.threadId }, runsOn });
+        const caller: Caller = { is: "agent", threadId: thread(threadId) };
+        const standing: Standing = { box: { id: box.id, threadId: box.threadId }, runsOn };
+        const seen = app.snapshots.seen(caller, standing);
         const snapshotLine = snapshotStatusLine(box, app.snapshots.offerFor(app.backends.get(box.backend), box.kind), seen, app.snapshots.settings.perBox);
         const hints: Record<string, string[]> = {
           ready: using(box),
@@ -790,8 +786,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         };
         const grants = await boxes.grants(box, signal);
         if (box.state === "ready") await app.devices.freshSettings(box);
-        const unseen = app.snapshotStore.records({ box: box.id }).filter((record) => !seen.records.some((one) => one.id === record.id));
-        const events = withoutUnseenSnapshots(app.boxLog.events(box.id), unseen);
+        const events = app.boxLog.events(box.id).map((event) => (event.words && !mayReadEvent(caller, standing, event) ? { ...event, words: null } : event));
         const recent = events.length ? `\n${historyText(box, events, RECENT_EVENTS)}` : "";
         return `${boxDetail(seenByAgent(box), app.control(box))}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
       } catch (error) {
