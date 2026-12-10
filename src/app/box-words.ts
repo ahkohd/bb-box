@@ -65,7 +65,7 @@ export type ThreadTitles = Readonly<Record<string, string | null>>;
 function agentThreadWords(threadId: string, title: string | null | undefined): string {
   const trimmed = title?.trim();
   if (trimmed === THIS_BOX_THREAD) return THIS_BOX_THREAD;
-  return trimmed && trimmed !== UNTITLED_THREAD ? trimmed : `thread ${threadId}`;
+  return trimmed && trimmed !== UNTITLED_THREAD ? `"${trimmed}"` : `thread ${threadId}`;
 }
 
 export function actorWords(actor: Actor | null | undefined, titles: ThreadTitles): string | null {

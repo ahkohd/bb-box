@@ -79,7 +79,7 @@ const HINTS: Record<BoxErrorCode, string> = {
   invalid_value: "Give a value within what this names.",
 };
 
-const RECEIVER_FULL_HINT = "Give the box to another thread, or ask the user.";
+const RECEIVER_FULL_HINT = "Transfer the box to another thread, or ask the user.";
 
 const REFUSAL_DIRECTS = /\b(?:Ask for|ask the user|ask the person|Fork it|Keep the GPU|Try again later|Start it again later|Leave gpu out)\b/;
 
@@ -1331,11 +1331,11 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
   registerTool({
     name: "box_transfer",
     description:
-      "Give one of this thread's boxes to another thread, or to the user's own machines, as it is: its disk, running processes, snapshots and BB machine stay. The other thread is told it holds the box, and the box is then released when that thread is archived or deleted, not with this one. This thread can no longer use it.",
+      "Transfer one of this thread's boxes to another thread, or to the user's own machines with to \"machines\", as it is: its disk, running processes, snapshots and BB machine stay, and commands still running in it go on. The box then follows the receiving thread: that thread is told it holds the box, and the box is released when that thread is archived or deleted, unless it is transferred back first. This thread can no longer use it, and archiving this thread does nothing to it. A box on the user's machines is released by no thread ending. Refused for a spare, this thread's own BB machine, a box being released, gone or failed, a box with BB Box work in progress on it, a receiving thread that is archived, deleted, missing or at its box limit, and a thread in a project the box's backend does not serve.",
     presentation: { label: { pending: "Transferring a box", completed: "Transferred a box" } },
     parameters: z.object({
       box: boxParam,
-      to: z.string().min(1).describe(`The thread to give the box to, by its ID, or "${TO_YOUR_MACHINES}" for the user's own machines.`),
+      to: z.string().min(1).describe(`The thread to transfer the box to, by its ID, or "${TO_YOUR_MACHINES}" for the user's own machines.`),
     }),
     async execute({ box: ref, to }, { threadId }) {
       try {

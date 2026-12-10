@@ -71,18 +71,24 @@ Releasing a box deletes it and everything on its disk, so copy out anything you 
 
 Release asks you first. If the box's own thread is working, or another thread is working on the box's BB machine, it asks again, for example 'Release calm-otter anyway?', and names the threads: 'Fix the sign-in flow is working on calm-otter.' Stop asks the same way, from a row's menu, a box's page and a notice's **Stop again**, and so does a resize that needs a restart. If BB cannot say whether the box's thread is working, they ask too, and say so. A box whose threads are all idle stops at once. One of your machines asks only when a thread is working on it.
 
-### Giving a box to another thread
+### Transferring a box to another thread
 
-A box can change hands, as it is: its disk, running processes, snapshots, desktop session and BB machine stay. Only BB Box's record of who holds it changes. From then on it belongs to the new thread: it is listed there, that thread's agent uses it with its box tools, and it is released when that thread is archived or deleted, not with the one that gave it. The thread that receives a box gets a message that says so.
+A box can be transferred to another thread, as it is: its disk, running processes, snapshots, desktop session and BB machine stay. Only BB Box's record of who holds it changes. From then on the box follows the thread that received it: it is listed there, that thread's agent uses it with its box tools, and it is released when that thread is archived or deleted, unless it is transferred back first. Archiving the thread that transferred it does nothing to it. The thread that receives a box gets a message that says so.
 
-- An agent gives one of its thread's boxes away with `box_transfer`, to another thread or to your machines.
-- `bb box transfer <box> --to <thread>` gives any box away. Name the box's thread with `--thread`, or `--machine` for one of your machines. `--to machines` gives it to your machines, so you can lend a machine to a thread and take it back.
+- An agent transfers one of its thread's boxes with `box_transfer`, to another thread or to your machines.
+- `bb box transfer <box> --to <thread>` transfers any box. Name the box's thread with `--thread`, or `--machine` for one of your machines. `--to machines` transfers it to your machines.
+
+For example:
+
+- A thread that is done transfers its box to a thread that takes over the work, so the box is not released when the first thread is archived.
+- When boxes are scarce, as when a backend is full or at its limit, a thread transfers a box it no longer needs to a thread that needs one.
+- You transfer one of your machines to a thread, and transfer it back when the thread is done: `bb box transfer <box> --thread <thread> --to machines`. A machine transferred to a thread is released, disk and all, when that thread is archived or deleted, unless it is transferred back first.
 
 The receiving thread must be open, and its project must be one the box's backend serves. It may be in another project: the box then takes that project. A box whose name the receiver has already gets a new one, and the answer says which.
 
 A transfer is refused, and says why, while BB Box is working on the box, as when it starts, stops, resizes, restores or takes a snapshot of it: try again once that is done. Commands running in the box do not stop a transfer, and keep running. Spares, a box being released and the box a thread runs on as its own machine cannot change hands. Neither can a box go to a thread that already has as many boxes as it may.
 
-The giving thread's open desktop and terminal tabs then say who the box was given to, by the thread's title where BB gives one. Anything that thread asks for on the box afterwards, such as a stop, is refused, and says who holds the box now, as is anything it asked for that waited behind the transfer. An agent is told to ask the new holder. A `bb box` command is told to run again with `--thread` and the new holder's ID, or with `--machine` for your machines. The Box panel and the Boxes page name both threads by their titles, and say to open the box from the Boxes page.
+The open desktop and terminal tabs of the thread that transferred it then say who the box was given to, by the thread's title where BB gives one. Anything that thread asks for on the box afterwards, such as a stop, is refused, and says who holds the box now, as is anything it asked for that waited behind the transfer. An agent is told to ask the new holder. A `bb box` command is told to run again with `--thread` and the new holder's ID, or with `--machine` for your machines. The Box panel and the Boxes page name both threads by their titles, and say to open the box from the Boxes page.
 
 The box's log records each transfer, with who asked, and `bb box history` lists it.
 

@@ -26,6 +26,16 @@ export function titledWords(words: string, titles: ThreadTitles): string {
   });
 }
 
+function historySentence(event: BoxEvent, titles: ThreadTitles): string {
+  const by = actorWords(event.by, titles);
+  const fromTheAgentsThread = event.by.is === "agent" ? `From thread ${event.by.threadId} ` : null;
+  if (event.kind === "transferred" && fromTheAgentsThread && event.words?.startsWith(fromTheAgentsThread)) {
+    const what = eventSentence({ kind: event.kind, words: null }, by).replace(/\.$/, "");
+    return `${what} ${titledWords(event.words.slice(fromTheAgentsThread.length), titles)}`;
+  }
+  return eventSentence({ kind: event.kind, words: event.words ? titledWords(event.words, titles) : null }, by);
+}
+
 function withEarlier(newest: readonly BoxEvent[], earlier: readonly BoxEvent[] | null): readonly BoxEvent[] {
   if (!earlier) return newest;
   const last = earlier.at(-1)?.seq ?? -Infinity;
@@ -78,7 +88,7 @@ export function BoxEvents({ boxId, events, total, now, titles }: { boxId: string
       <ol className="mt-2">
         {newest.map((event, index) => (
           <li key={event.seq ?? `${event.at}-${index}`} className="flex flex-wrap items-baseline justify-between gap-x-3 py-1.5">
-            <p className="min-w-0 flex-1 break-words text-xs text-foreground">{eventSentence({ kind: event.kind, words: event.words ? titledWords(event.words, named) : null }, actorWords(event.by, named))}</p>
+            <p className="min-w-0 flex-1 break-words text-xs text-foreground">{historySentence(event, named)}</p>
             <time dateTime={new Date(event.at).toISOString()} title={dayAndClock(event.at, now)} className="shrink-0 text-xs tabular-nums text-muted-foreground">
               {ago(event.at, now)}
             </time>

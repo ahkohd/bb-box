@@ -125,7 +125,7 @@ test("durations and times are words, then numbers (section 11)", () => {
 
 test("who did it, only as the box log has it", () => {
   assert.equal(actorWords({ is: "person" }, {}), "by you");
-  assert.equal(actorWords({ is: "agent", threadId: "thr_1" }, { thr_1: "Fix the sign-in flow" }), "by the agent in Fix the sign-in flow");
+  assert.equal(actorWords({ is: "agent", threadId: "thr_1" }, { thr_1: "Fix the sign-in flow" }), 'by the agent in "Fix the sign-in flow"');
   assert.equal(actorWords({ is: "command" }, {}), "by a bb box command");
   assert.equal(actorWords({ is: "bb-box", why: "its thread ended" }, {}), "by BB Box: its thread ended");
   assert.equal(actorWords({ is: "outside" }, {}), "outside BB Box");

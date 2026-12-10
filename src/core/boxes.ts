@@ -826,7 +826,8 @@ function receivedWords(answer: TransferAnswer): string {
   return [
     `This thread now holds box ${box.name} (${box.kindLabel})${renamed}, given by ${holderWords(answer.from)}.`,
     `Its disk, running processes and snapshots are as they were.`,
-    `Use it with box_run, box_copy and the other box tools, and release it with box_release when you are done. It is released when this thread is archived or deleted.`,
+    `Use it with box_run, box_copy and the other box tools, and release it with box_release when you are done.`,
+    answer.from === OPERATOR ? `It is one of the user's machines, and is released, disk and all, when this thread is archived or deleted, unless it is transferred back to "machines" first.` : `It is released when this thread is archived or deleted.`,
     ...(box.guest?.endsAt === undefined ? [] : [endsAtWords(box, box.guest.endsAt)]),
   ].join(" ");
 }

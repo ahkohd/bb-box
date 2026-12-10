@@ -8557,7 +8557,7 @@ test("a Wayland picture hides its native pointer for an agent place and restores
   await one.close();
 });
 
-test("box_transfer gives a box to another thread with its snapshots and running commands, after which only that thread finds it, and bb box transfer lends it to your machines and gives it back", async (t) => {
+test("box_transfer gives a box to another thread with its snapshots and running commands, after which only that thread finds it, and bb box transfer transfers it to your machines and back", async (t) => {
   const { harness, app, world, tool } = await start({ "fake-enabled": true }, { runWaitMs: 1_000 });
   t.after(() => harness.lifecycle.dispose());
   new FakeSnapshots().attach(world.backend!, Date.now);
@@ -8605,13 +8605,17 @@ test("box_transfer gives a box to another thread with its snapshots and running 
   const second = (await app.boxes.list(THREAD))[0]!;
   const full = await tool("box_transfer", { box: second.name, to: RECEIVER });
   assert.equal(isError(full), true);
-  assert.match(text(full), new RegExp(`^Thread ${RECEIVER} already has 1 box, the most allowed: ${box.name}\\..*\\n\\nNext: Give the box to another thread, or ask the user\\.$`, "s"));
+  assert.match(text(full), new RegExp(`^Thread ${RECEIVER} already has 1 box, the most allowed: ${box.name}\\..*\\n\\nNext: Transfer the box to another thread, or ask the user\\.$`, "s"));
   assert.equal((await harness.behavior.runCli(["option", "set", "general.boxesPerThread=0"])).exitCode, 0);
 
-  const lent = await harness.behavior.runCli(["transfer", box.name, "--thread", RECEIVER, "--to", "machines"]);
-  assert.equal(lent.exitCode, 0, lent.stderr);
-  assert.match(lent.stdout ?? "", new RegExp(`^Box ${box.name} is now held by your machines, from thread ${RECEIVER}\\..*No thread ending releases it now\\.`));
+  const toMachines = await harness.behavior.runCli(["transfer", box.name, "--thread", RECEIVER, "--to", "machines"]);
+  assert.equal(toMachines.exitCode, 0, toMachines.stderr);
+  assert.match(toMachines.stdout ?? "", new RegExp(`^Box ${box.name} is now held by your machines, from thread ${RECEIVER}\\..*No thread ending releases it now\\.`));
   assert.deepEqual((await app.boxes.list(OPERATOR)).map((one) => one.id), [box.id]);
+  const toThread = await harness.behavior.runCli(["transfer", box.name, "--machine", "--to", RECEIVER]);
+  assert.equal(toThread.exitCode, 0, toThread.stderr);
+  assert.match(toThread.stdout ?? "", new RegExp(`It is released, disk and all, when thread ${RECEIVER} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${RECEIVER} --to machines\n$`));
+  assert.equal((await harness.behavior.runCli(["transfer", box.name, "--thread", RECEIVER, "--to", "machines"])).exitCode, 0);
   const back = await harness.behavior.runCli(["transfer", box.name, "--machine", "--to", THREAD, "--json"]);
   assert.equal(back.exitCode, 0, back.stderr);
   assert.equal((JSON.parse(back.stdout ?? "{}") as { from: string }).from, OPERATOR);
@@ -8755,8 +8759,8 @@ test("the panel's stop, start, release and resize of a box its thread gave away 
     const answer = (await harness.behavior.callRpc(method, { threadId: THREAD, box: box.id, ...(method === "resize" ? { size: { cores: 2 } } : {}) })) as { error: string | null };
     assert.equal(answer.error, words, method);
   }
-  const lent = await harness.behavior.runCli(["transfer", box.name, "--thread", RECEIVER, "--to", "machines"]);
-  assert.equal(lent.exitCode, 0, lent.stderr);
+  const toMachines = await harness.behavior.runCli(["transfer", box.name, "--thread", RECEIVER, "--to", "machines"]);
+  assert.equal(toMachines.exitCode, 0, toMachines.stderr);
   const machine = (await app.boxes.find(box.id))!;
   const renamed = machine.name === box.name ? "" : ` and renamed ${machine.name} there`;
   const stopped = (await harness.behavior.callRpc("stop", { threadId: RECEIVER, box: box.id })) as { error: string | null };

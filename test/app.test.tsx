@@ -12921,17 +12921,17 @@ test("a box's page lists its history newest first, in the words bb box history u
   const slot = renderSlot(page!, { subPath: "box/box_2" }, { rpc: handlers, pluginId: "bb-box", sdk: { threads: { get: async ({ threadId }: { threadId: string }) => (titles[threadId] ? makeThreadResponse({ id: threadId, title: titles[threadId] }) : Promise.reject(new Error("no such thread"))) } } });
   const history = await slot.findByRole("region", { name: "History" });
   const rows = () => within(history).getAllByRole("listitem").map((row) => row.querySelector("p")!.textContent);
-  await waitFor(() => expect(rows()[1]).toBe('Snapshot taken by the agent in UI thread. "before" (sn_1): disk only, in 2 s.'));
+  await waitFor(() => expect(rows()[1]).toBe('Snapshot taken by the agent in "UI thread". "before" (sn_1): disk only, in 2 s.'));
   await waitFor(() => expect(rows()[0]).toBe('Transferred by a bb box command. From the thread "Fix the login form" to thread thr_lost.'));
   expect(rows()).toHaveLength(8);
   expect(within(history).getAllByRole("listitem")[0]!.querySelector("time")!.textContent).toBe("30 min ago");
   fireEvent.click(within(history).getByRole("button", { name: "Show 3 earlier events" }));
   await waitFor(() => expect(rows()).toHaveLength(11));
-  expect(rows().at(-1)).toBe('Acquired by the agent in UI thread.');
+  expect(rows().at(-1)).toBe('Acquired by the agent in "UI thread".');
   expect(within(history).queryByRole("button")).toBeNull();
 });
 
-test("a box's page names by title a thread that only an earlier event names, once the earlier events are shown", async () => {
+test("a box's page names by its quoted title a thread that only an earlier event names, once the earlier events are shown, and names an agent that transferred the box once", async () => {
   const at = Date.now() - 60 * 60_000;
   const event = (minutes: number, kind: BoxEvent["kind"], by: BoxEvent["by"], words: string | null = null): BoxEvent => ({ seq: minutes, box: "box_2", thread: THREAD, name: "bold-heron", at: at + minutes * 60_000, kind, by, words });
   const events = [
@@ -12947,8 +12947,8 @@ test("a box's page names by title a thread that only an earlier event names, onc
   const rows = () => within(history).getAllByRole("listitem").map((row) => row.querySelector("p")!.textContent);
   fireEvent.click(await within(history).findByRole("button", { name: "Show 2 earlier events" }));
   await waitFor(() => expect(rows()).toHaveLength(10));
-  await waitFor(() => expect(rows().at(-1)).toBe("Acquired by the agent in Build the release."));
-  expect(rows().at(-2)).toBe('Transferred by the agent in Build the release. From the thread "Build the release" to the thread "UI thread".');
+  await waitFor(() => expect(rows().at(-1)).toBe('Acquired by the agent in "Build the release".'));
+  expect(rows().at(-2)).toBe('Transferred by the agent in "Build the release" to the thread "UI thread".');
 });
 
 test("a box's page names the agent's thread by its ID when BB gives no title, not as the box's own thread", async () => {

@@ -1090,10 +1090,14 @@ export function historyText(box: Pick<BoxRecord, "name">, events: readonly BoxEv
 
 export const TO_YOUR_MACHINES = "machines";
 
+function keptMachineEndsWords(box: Pick<BoxRecord, "name" | "threadId">): string {
+  return `It is released, disk and all, when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
+}
+
 export function transferWords(answer: TransferAnswer): string {
   const { box, from } = answer;
   const renamed = answer.renamedFrom && answer.renamedWhy ? ` ${renamedWords(answer.renamedFrom, answer.renamedWhy, box)}` : "";
-  const ends = box.threadId === OPERATOR ? "No thread ending releases it now." : `It is released when ${holderWords(box.threadId)} is archived or deleted${from === OPERATOR ? "" : `, not with ${holderWords(from)}`}.`;
+  const ends = box.threadId === OPERATOR ? "No thread ending releases it now." : from === OPERATOR ? keptMachineEndsWords(box) : `It is released when ${holderWords(box.threadId)} is archived or deleted, not with ${holderWords(from)}.`;
   return `Box ${box.name} is now held by ${holderWords(box.threadId)}, from ${holderWords(from)}. Its disk, processes and snapshots are as they were.${renamed} ${ends}`;
 }
 

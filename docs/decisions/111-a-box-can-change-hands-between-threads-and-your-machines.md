@@ -11,7 +11,8 @@ A box belongs to the thread that acquired it, and goes when that thread is archi
 - a builder finishes, and a QA or follow-up thread should carry on with the same build, data and signed-in apps
 - an orchestrator prepares a box, with an image, a checkout and sign-ins, and hands it to a worker
 - a thread about to be archived holds a box another thread still needs, so the work has to be copied off first, or the thread kept alive only to hold the box
-- one of your machines cannot be lent to a thread and taken back
+- boxes are scarce, as when a backend is full or at its limit, and a thread that needs one cannot have a box another thread no longer needs
+- one of your machines cannot be transferred to a thread and back
 
 Each of these meant copying work off a box, or keeping a thread alive. Nothing about the box itself needs to change: only bb-box's record says who holds it.
 
@@ -21,11 +22,13 @@ A box changes hands by changing its record alone. `bb box transfer <box> --to <t
 
 The owner made these calls:
 
-1. An agent's `box_transfer` moves only boxes its own thread holds, to another thread or to your machines. The `bb box transfer` command acts as you and may move any box, including lending one of your machines to a thread and taking it back.
+1. An agent's `box_transfer` moves only boxes its own thread holds, to another thread or to your machines. The `bb box transfer` command acts as you and may move any box, including transferring one of your machines to a thread and back.
 2. The receiver need not be in the same project. It must be a live thread whose project the box's backend serves. The box takes the receiver's project.
 3. Commands started with `box_run` do not block a transfer. They keep running, and the receiver reads them with `box_job`. Only bb-box's own work in progress on the box, or a release, blocks it.
 4. Also refused: spares, a thread's own BB machine (role "machine"), a receiver at its per-thread box limit, and a receiver that is archived, deleted or missing.
 5. A name clash in the receiver renames the box. The answer gives the new name, and the receiving thread is told it now holds the box.
+6. A box follows its holder. A machine transferred from your machines to a thread is released, disk and all, when that thread is archived or deleted, unless it is transferred back first. Archiving the thread that transferred a box does nothing to it. The answer to a transfer from your machines says so, with the command that transfers it back.
+7. The `box_transfer` description, the `bb box transfer` help, the answers and the bb-box skill say what a transfer does and its rules, with no use cases, so agents are not nudged towards transferring. Examples are in the guide only. The word is "transfer" throughout.
 
 How it works:
 
@@ -35,7 +38,7 @@ How it works:
 - A stop, start, resize, release, GPU userspace update, or snapshot take, restore, fork, delete or keep that the giver asked for, and that waited behind the transfer, is refused, and says who holds the box now, by the name the giver knew it by and any new name.
 - bb-box's own work on the box refuses a transfer, and the refusal says which: acquiring, starting, stopping, resizing, restoring, its image's script, joining BB, a GPU userspace update, reconnecting to BB, a running snapshot operation, or any other task in the box's turn of work. A box being released, gone or failed is refused too.
 - A box going to your machines must be of a kind that can join BB, as an acquire of one of your machines requires, and takes a machine name if its own is not one. A box that is not a BB machine stays so: the transfer does not join it to BB.
-- Snapshots of the box follow it: each live snapshot record's thread and box name change to the new holder's. If that is cut short, each snapshot sweep makes them match the box's record again. Who a snapshot belongs to does not change, so a lent machine's snapshots stay yours and bb-box never deletes them by itself.
+- Snapshots of the box follow it: each live snapshot record's thread and box name change to the new holder's. If that is cut short, each snapshot sweep makes them match the box's record again. Who a snapshot belongs to does not change, so the snapshots of a machine transferred to a thread stay yours and bb-box never deletes them by itself.
 - The box's guest is relabelled with its new holder where the backend records one, as a claimed spare is (032), so the sweep's restore of a lost record gives it to the right thread. The relabel runs in the box's turn, before the answer. The record says the relabel is owed from the move on, so a relabel that fails, as for a stopped or hibernated VM, is tried again when the box starts and, while it runs, at each sweep. Its BB machine is renamed if the box was, and reconnected if BB shows it disconnected.
 - A notice that the box's provider ends it soon does not carry over: the receiver is told of the end in its message, and again near the end.
 - The box log records a "transferred" event with who asked, the giver and the receiver, under the giver's thread and the name it knew. The giver's tabs say who the box was given to only when the log has such an event; for a box the thread never gave away, they say it was not found.

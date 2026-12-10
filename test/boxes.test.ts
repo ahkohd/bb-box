@@ -4390,11 +4390,12 @@ test("after a transfer, archiving the giving thread leaves the box, and archivin
   assert.deepEqual(await world.backend.held(), []);
 });
 
-test("one of your machines is lent to a thread and taken back, keeping its name, and only the thread is told", async () => {
+test("one of your machines is transferred to a thread and back, keeping its name, and only the thread is told, with that it is released with the thread unless transferred back first", async () => {
   const { world, told } = transferWorld();
   const machine = await ready(world.boxes, await world.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "build-1" }));
-  const lent = await world.boxes.transfer(OPERATOR, "build-1", "thr_two", BY_COMMAND);
-  assert.deepEqual([lent.box.threadId, lent.box.projectId, lent.box.name], ["thr_two", "prj", "build-1"]);
+  const toThread = await world.boxes.transfer(OPERATOR, "build-1", "thr_two", BY_COMMAND);
+  assert.deepEqual([toThread.box.threadId, toThread.box.projectId, toThread.box.name], ["thr_two", "prj", "build-1"]);
+  assert.match(told[0]!.text, /It is one of the user's machines, and is released, disk and all, when this thread is archived or deleted, unless it is transferred back to "machines" first\.$/);
   assert.deepEqual(await world.boxes.list(OPERATOR), []);
   const back = await world.boxes.transfer("thr_two", "build-1", OPERATOR, BY_COMMAND);
   assert.deepEqual([back.box.threadId, back.box.projectId, back.box.name, back.from], [OPERATOR, null, "build-1", "thr_two"]);
@@ -4834,9 +4835,9 @@ test("a box your machines gave away, or that went to your machines, is refused i
   const { world } = transferWorld();
   const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
   await world.boxes.transfer(THREAD, box.name, OPERATOR, BY_COMMAND);
-  const lent = await refusal(world.boxes.stop(THREAD, box.name));
-  assert.equal(lent.message, `Box ${box.name} was given to your machines, so thread ${THREAD} no longer has it. To act on it, run the command again with --machine.`);
-  assert.equal(lent.agentMessage, `Box ${box.name} was given to your machines, so this thread no longer has it. Ask the user, who holds it now.`);
+  const toMachines = await refusal(world.boxes.stop(THREAD, box.name));
+  assert.equal(toMachines.message, `Box ${box.name} was given to your machines, so thread ${THREAD} no longer has it. To act on it, run the command again with --machine.`);
+  assert.equal(toMachines.agentMessage, `Box ${box.name} was given to your machines, so this thread no longer has it. Ask the user, who holds it now.`);
   await world.boxes.transfer(OPERATOR, box.name, "thr_two", BY_COMMAND);
   const given = await refusal(world.boxes.stop(OPERATOR, box.name));
   assert.equal(given.message, `Box ${box.name} was given to thread thr_two, so your machines no longer have it. To act on it, run the command again with --thread thr_two.`);
