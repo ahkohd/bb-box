@@ -17,9 +17,9 @@
     {
       "name": "gh",
       "arch": "x86_64",
-      "version": "2.101.0",
-      "url": "https://github.com/cli/cli/releases/download/v2.101.0/gh_2.101.0_windows_amd64.msi",
-      "sha256": "9BA92256A431D254706844EE1991F6F4A9559A3C3646FF7AE7FE23724BFAEF83"
+      "version": "2.106.1",
+      "url": "https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_windows_amd64.msi",
+      "sha256": "0BE401E485C1BE981FC0C01FDA32F2582EFEB0D002E5598B297B5EBB948482ED"
     },
     {
       "name": "cua-driver",
@@ -62,23 +62,23 @@
     {
       "name": "claude-code",
       "arch": "x86_64",
-      "version": "2.1.283",
-      "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.283/win32-x64/claude.exe",
-      "sha256": "9DBE16DAFED59DA5CDABBFE11AD0335738C753FAD794989B47F9446ACCD6DE3A"
+      "version": "2.1.341",
+      "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.341/win32-x64/claude.exe",
+      "sha256": "80D2F1B12BD1934B9F288BED736E910388289075671E373A6DBFD6AE5AA1C806"
     },
     {
       "name": "codex",
       "arch": "x86_64",
-      "version": "0.157.1",
-      "url": "https://github.com/openai/codex/releases/download/rust-v0.157.1/codex-package-x86_64-pc-windows-msvc.tar.gz",
-      "sha256": "CD245D8BE33FD35A80A5F946E27649E39E566AFDF4049668D3A4C71770F65D69"
+      "version": "0.175.0",
+      "url": "https://github.com/openai/codex/releases/download/rust-v0.175.0/codex-package-x86_64-pc-windows-msvc.tar.gz",
+      "sha256": "D573B2F9CCF380D05A1628B2E17C991230E7EFA7064C6899C98653C019A51886"
     },
     {
       "name": "pi",
       "arch": "x86_64",
-      "version": "0.87.1",
-      "url": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-0.87.1.tgz",
-      "sha256": "1423EE3C61E7C96464E1CBF3C8DC24D3056CB3410995C3671A98C3ECC527540F"
+      "version": "1.9.0",
+      "url": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.9.0.tgz",
+      "sha256": "1E73D83E8BF69887893A3BEAFC0E5FACF2F254772F971CD34EA8767B192F6BDD"
     },
     {
       "name": "ffmpeg",
@@ -111,9 +111,9 @@
     {
       "name": "gh",
       "arch": "arm64",
-      "version": "2.101.0",
-      "url": "https://github.com/cli/cli/releases/download/v2.101.0/gh_2.101.0_windows_arm64.msi",
-      "sha256": "02895F2F9CFC4F5BE0DAADE8314F0F8C1BFC88BF0ED16ADD284B95FA06461DFF"
+      "version": "2.106.1",
+      "url": "https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_windows_arm64.msi",
+      "sha256": "FAF4AF12CCF034021F7F2109C3A273590F07ACD1BA45A7F06EB37B7F9EC8FC33"
     },
     {
       "name": "cua-driver",
@@ -157,23 +157,23 @@
     {
       "name": "claude-code",
       "arch": "arm64",
-      "version": "2.1.283",
-      "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.283/win32-arm64/claude.exe",
-      "sha256": "1D0AAA255E3B9BA304840F260F4993B98F10516D3AA5B7D60ECD3392CCA34DF4"
+      "version": "2.1.341",
+      "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.341/win32-arm64/claude.exe",
+      "sha256": "FAD1DA97428251F82178F2C684615870AA73702582D8A809CFDDDDB1C12D520A"
     },
     {
       "name": "codex",
       "arch": "arm64",
-      "version": "0.157.1",
-      "url": "https://github.com/openai/codex/releases/download/rust-v0.157.1/codex-package-aarch64-pc-windows-msvc.tar.gz",
-      "sha256": "497E28F7B4EBE4DB86968D302DFFB959B977928FDE1456F7A3092E2E8E213527"
+      "version": "0.175.0",
+      "url": "https://github.com/openai/codex/releases/download/rust-v0.175.0/codex-package-aarch64-pc-windows-msvc.tar.gz",
+      "sha256": "0C67784FD30B62F56FA707CD734F8AF5CFEE473A4B4276A0A74EA292B979E477"
     },
     {
       "name": "pi",
       "arch": "arm64",
-      "version": "0.87.1",
-      "url": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-0.87.1.tgz",
-      "sha256": "1423EE3C61E7C96464E1CBF3C8DC24D3056CB3410995C3671A98C3ECC527540F"
+      "version": "1.9.0",
+      "url": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.9.0.tgz",
+      "sha256": "1E73D83E8BF69887893A3BEAFC0E5FACF2F254772F971CD34EA8767B192F6BDD"
     },
     {
       "name": "ffmpeg",

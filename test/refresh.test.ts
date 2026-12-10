@@ -1,7 +1,7 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -259,7 +259,7 @@ test("a desktop rebuild that cannot reach Google keeps the repository's Chrome p
   const unreachable: FetchText = async () => {
     throw new TypeError("fetch failed");
   };
-  const versions = await resolveVersions(SETUP, { fetch: unreachable, now: Date.parse("2026-10-31T10:56:30Z"), verify: async () => "" });
+  const versions = await resolveVersions(SETUP, { fetch: unreachable, now: Date.parse("2026-10-31T10:56:30Z"), verify: async () => "", wait: async () => {} });
   const chrome = versions.tools.filter((tool) => tool.name === "chrome");
   assert.deepEqual(chrome.map((tool) => [tool.arch, tool.kept]), [
     ["x86_64", "upstream could not be read: fetch failed"],
@@ -782,6 +782,7 @@ test("install-home-tools.sh installs Claude Code, Codex and Pi in the box user's
   assert.equal(readlinkSync(join(home, ".local/bin/claude")), "../share/claude/versions/2.1.283", "where claude update looks");
   assert.equal(readlinkSync(join(home, ".codex/packages/standalone/current")), `releases/0.157.1-${CODEX_TARGET}`, "where codex update looks");
   assert.equal(readlinkSync(join(home, release, "codex")), "bin/codex");
+  assert.equal(statSync(join(home, release)).mode & 0o777, 0o755, "a release folder others may read, as Codex's own installer makes it");
   assert.equal(readlinkSync(join(home, ".local/bin/codex")), "../../.codex/packages/standalone/current/bin/codex");
   assert.equal(readlinkSync(join(home, ".local/bin/pi")), "../lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", "npm's own global install, so pi update --self uses npm");
   const run = (command: string) => execFileSync(join(home, ".local/bin", command), ["--version"], { encoding: "utf8" }).trim();

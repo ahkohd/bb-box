@@ -238,9 +238,10 @@ It takes the same options as `setup.sh`, except `--reset-hook`.
 - installs BlackHole 2ch, pinned, as the Mac's audio input
 - installs the agent CLIs BB runs threads with, Claude Code, Codex (its
   complete release package, with `codex-code-mode-host` beside `codex`) and Pi,
-  pinned as the Linux images pin them, in the box users' home template and
-  the iOS slots' home, so each box user owns its copies in `~/.local` and
-  `~/.codex` and their own updaters work
+  at the versions pinned in `setup-mac.sh`, which `npm run pins` moves
+  ([tool versions and their pins](../../docs/guide/images.md#tool-versions-and-their-pins)),
+  in the box users' home template and the iOS slots' home, so each box user
+  owns its copies in `~/.local` and `~/.codex` and their own updaters work
   ([111](../../docs/decisions/111-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md)).
   The Mac's waiting box user and its spare iOS slots, ready or being made,
   get the new ones when the setup ends. Then the setup removes the copies an
@@ -250,7 +251,7 @@ It takes the same options as `setup.sh`, except `--reset-hook`.
   they stay, and the setup says why and when to run it again. A slots'
   helper from an older setup cannot give spare slots the new copies: copy
   the whole setup folder to the Mac, with Xcode in `/Applications`, and run
-  the setup again to update it
+  the setup again to update it. Run `setup-mac.sh` again to take newer pins
 - adds a launch daemon that clears BB's lock and PID files in box homes at
   boot
 - keeps the Mac awake, starts it after a power failure, and turns off

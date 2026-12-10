@@ -44,11 +44,36 @@ With **Rebuild each night** on, on the Images page of [settings](settings.md#ima
 - a Windows image is due after a month
 - a Linux or Android image is due when a file it is built from changes: any file in the guest folder its build copies, its backend's build script, or, for Docker and microsandbox, any file that `setup/docker/image-sources` lists. Hidden files count too. Only the `.DS_Store` and `._` files a Mac adds to a copy do not
 
+An image counts as due from 12 hours before its week or month is up. A build ends some minutes after the night's run starts, so a Linux image is rebuilt on the seventh night, not the eighth.
+
 A Windows image is refreshed in a box of its current build, which installs Windows' updates and the pinned tools. The build before stays as a rollback until the next refresh succeeds. How to go back to it is in the [Proxmox QEMU](../../setup/proxmox-qemu/README.md#update) and [Tart](../../setup/tart/README.md#update) guides. Proxmox QEMU's Linux images are refreshed the same way, in a box, with the build before kept as a rollback.
 
 A standard image installs Claude Code, Codex and Pi as the box user, in `~/.local` and `~/.codex`, or the matching folders in the user's profile on Windows. Their own updaters, and BB's provider CLI updates, keep them current on a box between rebuilds. So a box can run a newer version than its image's record says. A rebuild moves an older image's copies there, and a new box starts with the versions the image pins.
 
 A box made before that rebuild keeps the copies its image had, owned by root or, on Windows, on the machine's PATH, so BB's updates of them still fail there. To get the new layout, release the box and acquire a new one. To keep a Linux box with work in it, install the tools again as the box user, each with its own installer, and Pi with `npm install -g --prefix ~/.local @earendil-works/pi-coding-agent`. `~/.local/bin` comes first on the box's PATH, so those copies take over.
+
+## Tool versions and their pins
+
+Claude Code, Codex, pi, gh and Chrome change often. BB Box pins each one, with the SHA-256 its upstream publishes, in the files under `setup`. Pi's pin is npm's tarball of `@earendil-works/pi-coding-agent`, with its SHA-256, which BB Box takes only once the tarball matches the SHA-512 integrity npm gives for it. What a pin means depends on the image:
+
+- a Linux image's build takes upstream's latest stable release of each, checked against the SHA-256 upstream publishes, and never a version older than the pin. The pin is the oldest version a build takes
+- a Windows image, and a Mac in the SSH host pool, install the pinned version as it is
+
+`bb box images versions` shows both, and the versions the standard images carry now, such as "Standard images carry codex 0.175.0 (9 images)". It reads upstream, so it takes a few seconds.
+
+To move the pins, run `npm run pins` in a checkout of BB Box, then review the change with `git diff` and commit it. It rewrites every pin file to upstream's latest stable releases and says what it changed. When at least one tool moves, it also moves the apt snapshot to the day's. It:
+
+- never writes a version older than a pin
+- changes nothing, the apt snapshot included, when upstream has nothing newer
+- keeps every pin of a tool when upstream lacks one family's file, or its signature does not verify, so Linux, Windows and macOS stay on one version, and exits with an error that names the tool
+- keeps Chrome's pins when Google's amd64 and arm64 indexes give different versions, and exits with an error
+- signs in to GitHub's API with `GITHUB_TOKEN` or `GH_TOKEN` when one is set, as GitHub allows few requests that are not signed in. `bb box images versions` and nightly rebuilds never sign in
+
+Once new pins are merged and BB Box updated, Windows and Android images are rebuilt with them that night or the next. Windows images install the pins as they are, and Android images carry the Linux tools, so both take each new pin.
+
+To check a digest yourself, download the file its pin names and compare: `curl -fsSL -o file <URL>`, then `sha256sum file`.
+
+## How a rebuild runs
 
 BB Box rebuilds one image at a time, the most needed first, and starts none after 4 hours. Each new build is tried in a box first. It replaces the old one only if the box passes its checks. On Docker, an old image that a container still uses stays untagged until that container is removed, when BB Box's maintenance prunes it; when a Docker host lacks free disk to start a build, `setup/docker/build.sh` prunes build cache unused for 24 hours first and measures again before refusing. A project's image is then built again on the new standard image.
 
