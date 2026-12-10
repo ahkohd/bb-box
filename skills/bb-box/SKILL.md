@@ -641,6 +641,12 @@ agent mostly needs:
   the user to run.
 - `bb plugin logs bb-box`, which says why each box was released, and how long
   each step of joining BB took.
+- `bb box stats`, which says how boxes were used over time: boxes made,
+  failures, box hours, the most running at once and the median time to ready,
+  for thread boxes, your machines and spares apart. `--by day|week|month|year`,
+  `--group os|kind|backend|project|size|thread|model`, `--since`, `--until`
+  and `--json`. Before about 400 days ago it answers by month and year only,
+  and it says where history starts.
 
 The Files view opens one folder level first, then fills quick open in the background. Cached folders refresh quietly. Its tree is on the right on wide windows; the create menu sits beside the path. These panel calls remain unavailable to agents.
 
