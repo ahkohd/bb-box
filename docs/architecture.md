@@ -316,6 +316,16 @@ userspace update is a stop then a start, each judged on its own. A box
 found gone, and a power the backend cannot read, log nothing, and the
 latter leaves the box as it is.
 
+A box moves at once to where its task was going, stopped for a stop and
+ready for a start, or to gone. It moves back to the state it had before the
+task only once the stop or start it is stuck in was asked for at least 10
+minutes before, by the box log, as a backend can finish a stop or start on
+its own after bb-box restarts. A box with no such entry in its log moves at
+once. A box found running after a start, which upkeep logs as started, then
+gets what a start does once its guest runs, in its own turn: its identity
+marker, a read of NVIDIA's userspace, and BB's daemon reconnected, or the
+enrolment of a box the sweep restored.
+
 | | Virtual | Real |
 | --- | --- | --- |
 | Acquire | clone and start a guest, or take a warm one | claim a free machine and make its box user |
