@@ -52,6 +52,9 @@ function world(deps: Partial<BoxesDeps> = {}) {
     kinds(id: string): BoxEventKind[] {
       return log.events(id).map((event) => event.kind);
     },
+    async guestGone(box: BoxRecord): Promise<void> {
+      await backendStorage.delete(`guest/${box.guest!.ref}`);
+    },
     async guestPower(box: BoxRecord, power: PowerState): Promise<void> {
       const key = `guest/${box.guest!.ref}`;
       const record = await backendStorage.get<Record<string, unknown>>(key);
@@ -523,4 +526,101 @@ test("a claimed spare names who asked for the box, and when it was ready (069)",
   assert.equal(start.first, true);
   assert.ok(start.readyAt !== null);
   assert.match(state.log.latest(box.id, ["made"])?.words ?? "", new RegExp(`Claimed from BB Box's spare boxes, as ${spare!.name}\\.`));
+});
+
+const UPKEEP_SETTLES = { is: "bb-box", why: "its upkeep settles a box whose stop or start did not finish" };
+
+function powerUnreadable(state: ReturnType<typeof world>): () => void {
+  const power = state.backend.power.bind(state.backend);
+  state.backend.power = async () => {
+    throw new Error("The provider did not answer.");
+  };
+  return () => {
+    state.backend.power = power;
+  };
+}
+
+async function leftStopping(state: ReturnType<typeof world>): Promise<BoxRecord> {
+  const box = await readyBox(state);
+  const stop = state.backend.stop!.bind(state.backend);
+  writable(state.backend).stop = async () => {
+    throw new Error("The provider timed out stopping it.");
+  };
+  const powerBack = powerUnreadable(state);
+  state.setClock(1_000_000);
+  await assert.rejects(state.boxes.stop(THREAD, box.id, undefined, BY_PERSON), /timed out/);
+  writable(state.backend).stop = stop;
+  powerBack();
+  assert.equal((await state.boxes.find(box.id))?.state, "stopping");
+  return box;
+}
+
+test("upkeep settles a box a failed stop left stopping, once its guest reads as stopped, from when upkeep saw it", async () => {
+  const state = world();
+  const box = await leftStopping(state);
+  await state.guestPower(box, "stopped");
+  state.setClock(2_000_000);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "stopped");
+  const stopped = state.log.latest(box.id, ["stopped"])!;
+  assert.deepEqual(stopped.by, UPKEEP_SETTLES);
+  assert.equal(stopped.at, 2_000_000, "from the sweep, not from the failed stop");
+  assert.equal(stopped.words, "BB Box's upkeep found it stopped after its stop failed or was cut short.");
+  assert.deepEqual(state.kinds(box.id).slice(-3), ["stop-asked", "stop-failed", "stopped"]);
+});
+
+test("upkeep settles a box a failed start left starting, once its guest reads as running", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  await state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  const start = state.backend.start!.bind(state.backend);
+  let powerBack = () => {};
+  writable(state.backend).start = async (guest, signal) => {
+    await start(guest, signal);
+    powerBack = powerUnreadable(state);
+    throw new Error("The box did not answer on SSH within 120 s.");
+  };
+  state.setClock(1_000_000);
+  await assert.rejects(state.boxes.start(THREAD, box.id, undefined, BY_PERSON), /SSH/);
+  writable(state.backend).start = start;
+  powerBack();
+  assert.equal((await state.boxes.find(box.id))?.state, "starting");
+
+  state.setClock(2_000_000);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "ready");
+  const started = state.log.latest(box.id, ["started"])!;
+  assert.deepEqual(started.by, UPKEEP_SETTLES);
+  assert.equal(started.at, 2_000_000);
+  assert.equal(started.words, "BB Box's upkeep found it running after its start failed or was cut short.");
+});
+
+test("upkeep marks a box a failed stop left stopping as gone when its guest is no longer there", async () => {
+  const state = world();
+  const box = await leftStopping(state);
+  await state.guestGone(box);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "gone");
+});
+
+test("upkeep leaves a stopping box alone while its stop is still running", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  const stop = state.backend.stop!.bind(state.backend);
+  let finish = () => {};
+  const finishes = new Promise<void>((resolve) => (finish = resolve));
+  writable(state.backend).stop = async (guest) => {
+    await finishes;
+    await stop(guest);
+  };
+  const stopping = state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  while ((await state.boxes.find(box.id))?.state !== "stopping") await new Promise((resolve) => setImmediate(resolve));
+  await state.guestPower(box, "stopped");
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "stopping", "the stop still runs");
+  assert.equal(state.log.latest(box.id, ["stopped"]), null);
+  finish();
+  await stopping;
+  assert.equal((await state.boxes.find(box.id))?.state, "stopped");
+  assert.deepEqual(state.log.latest(box.id, ["stopped"])?.by, { is: "person" });
 });

@@ -837,11 +837,25 @@ export function isAcquiring(box: BoxRecord): boolean {
   return box.state === "acquiring" || box.state === "starting";
 }
 
+type MovingState = "stopping" | "starting";
+
+function leftMoving(box: Pick<BoxRecord, "state" | "readyAt">): box is Pick<BoxRecord, "readyAt"> & { state: MovingState } {
+  return (box.state === "stopping" || box.state === "starting") && box.readyAt !== null;
+}
+
+const SETTLED_AT_SWEEP: Readonly<Partial<Record<BoxState, { readonly kind: BoxEventKind; readonly found: string }>>> = {
+  stopped: { kind: "stopped", found: "stopped" },
+  ready: { kind: "started", found: "running" },
+};
+
+const MOVE_OF: Readonly<Record<MovingState, string>> = { stopping: "stop", starting: "start" };
+
+const SWEEP_SETTLES = byBbBox("its upkeep settles a box whose stop or start did not finish");
+
 /** What a guest's power says about a box that is settled, or moving when `moving`: the change, empty for none. */
 function observed(current: BoxRecord, power: PowerState | null, moving = false): Partial<BoxRecord> {
   const settled = current.state === "ready" || current.state === "stopped" || current.state === "gone";
-  const started = (current.state === "stopping" || current.state === "starting") && current.readyAt !== null;
-  if (!settled && !(moving && started)) return {};
+  if (!settled && !(moving && leftMoving(current))) return {};
   if (power === null) return { state: "gone", error: `The guest was deleted outside ${PRODUCT}.` };
   // The provider cannot tell, for example a machine that does not answer: keep what we know.
   if (power === "unknown") return {};
@@ -4062,7 +4076,13 @@ export class Boxes {
    */
   async #observe(
     box: BoxRecord,
-    options: { signal?: AbortSignal; power?: PowerState | null; moving?: boolean; seen?: (power: PowerState | null) => void } = {},
+    options: {
+      signal?: AbortSignal;
+      power?: PowerState | null;
+      moving?: boolean;
+      seen?: (power: PowerState | null) => void;
+      settled?: (box: BoxRecord, from: MovingState) => void;
+    } = {},
   ): Promise<BoxRecord | null> {
     if (!box.guest || box.restoring) return box;
     const backend = this.#deps.backends.get(box.backend);
@@ -4082,14 +4102,17 @@ export class Boxes {
     }
     let unrequested = false;
     let startedOutside = false;
+    let settledFrom = null as MovingState | null;
     const updated = await this.update(box, (current) => {
       if (current.restoring) return {};
       const change = observed(current, power, options.moving);
       // A ready box stops through stop(), which moves it to stopping first: one that did not was not asked (#406).
       unrequested = current.state === "ready" && change.state === "stopped";
       startedOutside = current.state === "stopped" && change.state === "ready";
+      settledFrom = change.state && leftMoving(current) ? current.state : null;
       return change;
     });
+    if (settledFrom && updated) options.settled?.(updated, settledFrom);
     if (startedOutside && updated) {
       this.#event(updated, "start-asked", BY_OUTSIDE);
       this.#event(updated, "started", BY_OUTSIDE);
@@ -4524,7 +4547,7 @@ export class Boxes {
             seen.add(record.id);
             if (record.resize?.state === "resizing" && !this.#work.has(record.id)) await this.#resizeCutShort(backend, record, guest.size, signal);
             if ((record.userspaceUpdate?.state === "updating" || record.userspaceUpdate?.state === "unknown") && !this.#work.has(record.id)) await this.#userspaceUpdateCutShort(record, signal);
-            if (!this.#work.has(record.id)) await this.#observe(record, { signal, power: guest.power });
+            if (!this.#work.has(record.id)) await this.#observeAtSweep(record, signal, guest.power);
             // A ready box whose guest still has what its start lowered, as when bb-box restarted while it started (#888).
             // A spare keeps it until a box takes it.
             if (guest.settling && record.readyAt !== null && record.threadId !== SPARES && !this.#work.has(record.id)) {
@@ -4568,8 +4591,8 @@ export class Boxes {
       }
       for (const box of records) {
         if (!box.guest || seen.has(box.id) || this.#work.has(box.id)) continue;
-        if (box.state !== "ready" && box.state !== "stopped") continue;
-        await this.#observe(box, { signal }).catch((error) => this.#deps.logError("sweep", error));
+        if (box.state !== "ready" && box.state !== "stopped" && !leftMoving(box)) continue;
+        await this.#observeAtSweep(box, signal).catch((error) => this.#deps.logError("sweep", error));
       }
       for (const box of records) {
         if (!box.restoredAt || !seen.has(box.id) || this.#work.has(box.id)) continue;
@@ -4590,6 +4613,16 @@ export class Boxes {
       await backend.maintain?.(signal, recordedGuests).catch((error) => this.#deps.logError(`maintain ${backend.id}`, error));
     }
     return { released, leftovers, adopted, kept, ending: waiting, resumed, guarded };
+  }
+
+  #observeAtSweep(box: BoxRecord, signal?: AbortSignal, power?: PowerState | null): Promise<BoxRecord | null> {
+    return this.#observe(box, { signal, power, moving: true, settled: (settled, from) => this.#settledAtSweep(settled, from) });
+  }
+
+  #settledAtSweep(box: BoxRecord, from: MovingState): void {
+    const event = SETTLED_AT_SWEEP[box.state];
+    if (!event) return;
+    this.#event(box, event.kind, SWEEP_SETTLES, { words: `${PRODUCT}'s upkeep found it ${event.found} after its ${MOVE_OF[from]} failed or was cut short.` });
   }
 
   async #tellOfEnds(signal?: AbortSignal): Promise<void> {

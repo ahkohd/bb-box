@@ -72,7 +72,7 @@ test("boat's answers read as sandboxes, an SSH reach through the IPv4 forward, a
   assert.equal(sandbox.createdAt, Date.parse("2030-01-01T00:00:00Z"));
   assert.equal(powerOf(sandbox), "stopped");
   assert.equal(powerOf({ ...sandbox, state: "cloning" }), "running");
-  assert.equal(powerOf({ ...sandbox, state: "error" }), "unknown");
+  assert.equal(powerOf({ ...sandbox, state: "error" }), "stopped");
   assert.deepEqual(reachFrom({ machineIp: "2001:db8::1", sshUser: "user", sshEndpoint: "203.0.113.10:22001", hostKey: "ssh-ed25519 AAAA" }), { host: "203.0.113.10", port: 22001, user: "user", hostKey: "ssh-ed25519 AAAA" });
   assert.deepEqual(reachFrom({ machineIp: "203.0.113.11", sshUser: "user", sshEndpoint: null, hostKey: "ssh-ed25519 AAAA" }), { host: "203.0.113.11", port: 22, user: "user", hostKey: "ssh-ed25519 AAAA" });
   assert.equal(knownHostsLine({ host: "203.0.113.10", port: 22001, user: "box", hostKey: "ssh-ed25519 AAAA" }), "[203.0.113.10]:22001 ssh-ed25519 AAAA");
@@ -227,6 +227,18 @@ test("stop is boat's stop, and start resumes the sandbox and pins its new host k
   assert.equal(made.ttlSeconds, 30 * 60);
   assert.deepEqual((await backend.transports(guest, "linux")).access?.ssh?.hostKeys, [`${made.host} ${made.hostKey}`]);
   assert.match(made.hostKey, /x$/);
+});
+
+test("a sandbox boat says failed reads as stopped, so a start that failed so leaves its box stopped, not starting", async () => {
+  const { fake, backend } = setup();
+  const guest = await backend.acquire(box("b1"), null, hooks().hooks, signal());
+  await backend.stop!(guest);
+  fake.resumesFailWith = "The machine did not boot.";
+  await assert.rejects(backend.start!(guest), /failed: The machine did not boot/);
+  assert.equal(fake.sandboxes.get(String(guest.data?.sandbox))?.state, "error");
+  assert.equal(await backend.power(guest), "stopped");
+  assert.equal((await backend.held()).find((held) => held.ref === guest.ref)?.power, "stopped");
+  assert.match((await backend.stopped(guest))?.reason ?? "", /boat says the sandbox failed: The machine did not boot/);
 });
 
 test("the upkeep renews the auto-stop of the running boxes BB Box holds, once it is near, and lets a sandbox no record names run out", async () => {

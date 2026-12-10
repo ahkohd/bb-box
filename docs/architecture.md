@@ -303,7 +303,12 @@ any state -> releasing -> released     (release, or the thread is archived or de
    logs why.
 
 Stopping keeps the disk and frees memory or a GPU. It never happens on a
-timer: boxes do not expire.
+timer: boxes do not expire. A stop or start that fails, or that bb-box's
+restart cuts short, can leave a box stopping or starting. Each sweep reads
+the power of such a box, when no stop or start of it is running, and moves
+it to ready, stopped or gone to match. It logs that as a stop or start by
+bb-box's upkeep, at the time it read the power. A power the backend cannot
+read leaves the box as it is.
 
 | | Virtual | Real |
 | --- | --- | --- |

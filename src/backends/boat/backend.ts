@@ -342,7 +342,7 @@ export function ownerOf(sandbox: Sandbox): BoxOwner | null {
 
 export function powerOf(sandbox: Sandbox): PowerState {
   if (isRunning(sandbox.state) || isStarting(sandbox.state)) return "running";
-  if (isStopped(sandbox.state)) return "stopped";
+  if (isStopped(sandbox.state) || sandbox.state === "error") return "stopped";
   return "unknown";
 }
 

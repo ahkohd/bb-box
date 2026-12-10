@@ -73,6 +73,7 @@ export class FakeBoat {
   startsRestoreForReads = 0;
   stopsArchiveForReads = 0;
   stopsFailWith: string | null = null;
+  resumesFailWith: string | null = null;
   planKey: string | null = null;
   readonly saved = new Map<string, FakeSaved>();
   included = 10;
@@ -320,7 +321,8 @@ export class FakeBoat {
           if (id.usedDiskGB > (DISK_GB[body.type] ?? 0)) return refuse(409, "type_too_small");
           id.type = body.type;
         }
-        id.state = "ready";
+        id.state = this.resumesFailWith ? "error" : "ready";
+        id.error = this.resumesFailWith;
         id.env = envOf(body) ?? id.env;
         id.restoringReads = this.startsRestoreForReads;
         id.stoppedAt = null;
