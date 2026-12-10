@@ -60,12 +60,12 @@ BLACKHOLE_SHA256=57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dc
 # in setup/proxmox-lxc/template/pins.json (#561), for darwin-arm64. A test
 # keeps the versions equal. Claude Code's SHA-256 is from its release
 # manifest, Codex's and Pi's from GitHub's asset digests.
-CLAUDE_VERSION=2.1.283
-CLAUDE_SHA256=d8cb1e5c79684cc12a8bfc813e3a2073406921b6245744b3009be3ab5651d21e
-CODEX_VERSION=0.157.1
-CODEX_SHA256=6cda538d19c2f4d9dce965369aa22011afa9dce8c7a73c234b66eb3611ea4aab
-PI_VERSION=0.87.1
-PI_SHA256=4f8d288b78c9768d3a4ac6f61f06cd34394b82ac17d5b42d1e44a437add401b7
+CLAUDE_VERSION=2.1.341
+CLAUDE_SHA256=d8764aa714ef64a5b11dfc56015586a1c93f9d013444c721a86d9bc8b1fbebcd
+CODEX_VERSION=0.175.0
+CODEX_SHA256=b945d88aa513c6eaa7bb8cacf8e81622e87653e72b205babacd8962362000915
+PI_VERSION=1.9.0
+PI_SHA256=44f7e12c56ab2e444014dfc1ac5356be074f035d581da2b308514216aa2d38b9
 
 LIBEXEC=/usr/local/libexec/bb-box
 SHARE=/usr/local/share/bb-box

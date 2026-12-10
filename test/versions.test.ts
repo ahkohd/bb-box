@@ -13,7 +13,10 @@ import { tempDir } from "./helpers.ts";
 
 const SETUP = fileURLToPath(new URL("../setup/", import.meta.url));
 const TEMPLATE = join(SETUP, "proxmox-lxc", "template");
-const NOW = Date.parse("2026-10-03T02:15:00Z");
+const PINNED_SNAPSHOT = readFileSync(join(TEMPLATE, "apt-snapshot"), "utf8").trim();
+const WEEK_MS = 7 * 24 * 60 * 60_000;
+const NOW = Date.parse(PINNED_SNAPSHOT.replace(/^(\d{4})(\d{2})(\d{2})T.*$/, "$1-$2-$3T02:15:00Z")) + WEEK_MS;
+const SNAPSHOT_NOW = `${new Date(NOW).toISOString().slice(0, 10).replaceAll("-", "")}T000000Z`;
 const pins = JSON.parse(readFileSync(join(TEMPLATE, "pins.json"), "utf8")) as { tools: { name: string; version: string; arch: string; url: string; sha256: string }[] };
 const pinOf = (name: string, arch = "x86_64") => pins.tools.find((tool) => tool.name === name && tool.arch === arch)!;
 const chromePin = readFileSync(join(TEMPLATE, "desktop-pins.tsv"), "utf8").split("\n").find((line) => line.startsWith("chrome\t"))!.split("\t");
@@ -104,7 +107,7 @@ test("a rebuild takes upstream's latest of the tools that follow it, each with i
   );
   assert.equal(versions.tools[0]!.pinned, pinOf("claude-code").version);
   assert.equal(new Set(asked).size, asked.length, "each upstream once, for both architectures");
-  assert.deepEqual(versions.aptSnapshot, { pinned: readFileSync(join(TEMPLATE, "apt-snapshot"), "utf8").trim(), version: "20261003T000000Z" });
+  assert.deepEqual(versions.aptSnapshot, { pinned: PINNED_SNAPSHOT, version: SNAPSHOT_NOW });
 
   const resolved = JSON.parse(versions.files["pins.json"]) as { tools: Record<string, unknown>[]; aptSnapshot: string; resolvedAt: string; pinned: Record<string, string> };
   const tool = (name: string, arch = "x86_64") => resolved.tools.find((candidate) => candidate.name === name && candidate.arch === arch)!;
@@ -124,7 +127,7 @@ test("a rebuild takes upstream's latest of the tools that follow it, each with i
   assert.deepEqual([tool("claude-code").sha256, tool("claude-code", "arm64").sha256], [digest("c"), digest("d")]);
   // The tools that do not follow upstream keep their pins.
   assert.deepEqual(tool("node"), pinOf("node"));
-  assert.deepEqual([resolved.aptSnapshot, resolved.resolvedAt], ["20261003T000000Z", "2026-10-03T02:15:00.000Z"]);
+  assert.deepEqual([resolved.aptSnapshot, resolved.resolvedAt], [SNAPSHOT_NOW, new Date(NOW).toISOString()]);
   assert.deepEqual(resolved.pinned, { linux: await pinsDigest(SETUP, "linux"), "linux-desktop": await pinsDigest(SETUP, "linux-desktop"), android: await pinsDigest(SETUP, "android") });
 
   const chrome = versions.files["desktop-pins.tsv"].split("\n").filter((line) => line.startsWith("chrome\t")).map((line) => line.split("\t"));
@@ -235,14 +238,14 @@ test("a staged setup builds with the versions, and its image's record keeps the 
   // What image-record.sh records from the staged pins, as a desktop build runs it.
   const out = tempDir("staged-record");
   writeFileSync(join(template, "build.env"), "DESKTOP_GPU=none\n");
-  writeFileSync(join(out, "template-release"), "kind=desktop\napt_snapshot=20261003T000000Z\n");
+  writeFileSync(join(out, "template-release"), `kind=desktop\napt_snapshot=${SNAPSHOT_NOW}\n`);
   const run = spawnSync("bash", [join(template, "guest", "image-record.sh"), template, "desktop", out], { env: { PATH: process.env.PATH }, encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   const record = parseImageRecord(JSON.parse(readFileSync(join(out, "image.json"), "utf8")))!;
   assert.equal(record.pins, await pinsDigest(SETUP, "linux-desktop"), "the pins it was built from, not the versions");
   // Chrome as this machine has it installed, else as the pins say.
   const installed = spawnSync("sh", ["-c", "dpkg-query -W -f='${Status} ${Version}' google-chrome-stable 2>/dev/null | sed -n 's/^install ok installed \\([0-9.]*\\)-.*/\\1/p'"], { encoding: "utf8" }).stdout.trim();
-  assert.deepEqual([record.tools.codex, record.tools.gh, record.tools.chrome, record.aptSnapshot], [NEXT, NEXT, installed || "999.0.0.1", "20261003T000000Z"]);
+  assert.deepEqual([record.tools.codex, record.tools.gh, record.tools.chrome, record.aptSnapshot], [NEXT, NEXT, installed || "999.0.0.1", SNAPSHOT_NOW]);
 });
 
 test("bb box images versions says what a rebuild takes, a line per tool, its architectures together where they agree", () => {

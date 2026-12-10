@@ -119,7 +119,7 @@ export interface Versions {
   readonly files: { readonly "pins.json": string; readonly "desktop-pins.tsv": string; readonly "apt-snapshot": string };
 }
 
-interface ToolPin {
+export interface ToolPin {
   name: string;
   version: string;
   arch: string;
@@ -224,7 +224,7 @@ async function newerTool(upstream: Upstream, pin: ToolPin, verify: Verify): Prom
       throw error instanceof SignatureError ? new SignatureError(`manifest.json of ${latest}: ${error.message}`) : error;
     });
     const manifest = JSON.parse(text) as { platforms?: Record<string, { checksum?: unknown }> };
-    const platform = `linux-${pin.arch === "x86_64" ? "x64" : "arm64"}`;
+    const platform = pin.url.slice(at + pin.version.length + 2).split("/")[0] ?? "";
     const checksum = manifest.platforms?.[platform]?.checksum;
     if (typeof checksum !== "string" || !SHA256.test(checksum)) throw new Error(`manifest.json of ${latest} has no SHA-256 for ${platform}`);
     return swap(latest, pin.url.replaceAll(`/${pin.version}/`, `/${latest}/`), checksum, `latest channel; signed manifest.json SHA-256 of ${latest}`);
@@ -274,11 +274,61 @@ async function latestChrome(upstream: Upstream, arch: string, verify: Verify): P
 }
 
 /** Chrome's version in a pinned file name, such as 154.0.8037.92-1. */
-function chromeVersion(file: string): string {
+export function chromeVersion(file: string): string {
   return /^google-chrome-stable_([^_]+)_/.exec(file)?.[1] ?? "";
 }
 
 const plain = (version: string) => version.replace(/-\d+$/, "");
+
+export type Followed = { readonly pin: ToolPin; readonly source: string } | { readonly kept: string; readonly source: string };
+
+export interface LatestChrome {
+  readonly version: string;
+  readonly filename: string;
+  readonly url: string;
+  readonly sha256: string;
+}
+
+export interface Follower {
+  tool(pin: ToolPin): Promise<Followed>;
+  chrome(arch: string): Promise<LatestChrome>;
+}
+
+export interface FollowOptions {
+  readonly fetch?: FetchText;
+  readonly signal?: AbortSignal;
+  readonly verify?: Verify;
+}
+
+export function follower(setup: string, options: FollowOptions = {}): Follower {
+  const upstream = new Upstream(options.fetch ?? (fetch as unknown as FetchText), options.signal);
+  const verify = options.verify ?? gpgvVerify(setup);
+  const tried = async <T>(read: () => Promise<T>): Promise<T> => {
+    let last: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await read();
+      } catch (error) {
+        if (error instanceof SignatureError) throw error;
+        last = error;
+      }
+    }
+    throw last;
+  };
+  return {
+    tool: (pin) => tried(() => newerTool(upstream, pin, verify)),
+    chrome: (arch) => tried(() => latestChrome(upstream, arch, verify)).then((latest) => ({ ...latest, url: `${CHROME_REPO}/${latest.filename}` })),
+  };
+}
+
+export function unreadReason(error: unknown): string {
+  return error instanceof SignatureError ? `its signature did not verify: ${error.message}` : `upstream could not be read: ${error instanceof Error ? error.message : String(error)}`;
+}
+
+export function daysSnapshot(now: number, pinned: string): string {
+  const today = `${new Date(now).toISOString().slice(0, 10).replaceAll("-", "")}T000000Z`;
+  return today > pinned ? today : pinned;
+}
 
 /**
  * What a rebuild of the standard Linux images takes now, from `setup`, the
@@ -295,22 +345,7 @@ export async function resolveVersions(
   const resolvedAt = new Date(now).toISOString();
   const pins = JSON.parse(pinsText!) as { tools: ToolPin[]; [key: string]: unknown };
   const snapshot = snapshotText!.trim();
-  const upstream = new Upstream(options.fetch ?? (fetch as unknown as FetchText), options.signal);
-  const verify = options.verify ?? gpgvVerify(setup);
-  const unread = (error: unknown) =>
-    error instanceof SignatureError ? `its signature did not verify: ${error.message}` : `upstream could not be read: ${error instanceof Error ? error.message : String(error)}`;
-  const tried = async <T>(read: () => Promise<T>): Promise<T> => {
-    let last: unknown;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        return await read();
-      } catch (error) {
-        if (error instanceof SignatureError) throw error;
-        last = error;
-      }
-    }
-    throw last;
-  };
+  const follow = follower(setup, options);
   const tools: ToolVersion[] = [];
   const keep = (name: string, arch: string, pinned: string, source: string, kept: string | null) =>
     tools.push({ name, arch, pinned: plain(pinned), version: plain(pinned), source, kept });
@@ -324,7 +359,7 @@ export async function resolveVersions(
     pins.tools.map(async (pin) => {
       if (!(FOLLOWED as readonly string[]).includes(pin.name)) return pin;
       try {
-        const newer = await tried(() => newerTool(upstream, pin, verify));
+        const newer = await follow.tool(pin);
         if ("kept" in newer) {
           keep(pin.name, pin.arch, pin.version, newer.source, newer.kept || null);
           return pin;
@@ -332,7 +367,7 @@ export async function resolveVersions(
         tools.push({ name: pin.name, arch: pin.arch, pinned: pin.version, version: newer.pin.version, source: newer.source, kept: null });
         return newer.pin;
       } catch (error) {
-        keep(pin.name, pin.arch, pin.version, pin.source ?? "", unread(error));
+        keep(pin.name, pin.arch, pin.version, pin.source ?? "", unreadReason(error));
         return pin;
       }
     }),
@@ -344,24 +379,21 @@ export async function resolveVersions(
       if (name !== "chrome" || !DEB_ARCH[arch]) return line;
       const pinned = chromeVersion(file);
       try {
-        const latest = await tried(() => latestChrome(upstream, arch, verify));
+        const latest = await follow.chrome(arch);
         if (compareVersions(latest.version, pinned) <= 0) {
           keep("chrome", arch, pinned, "Google's stable Packages index", null);
           return line;
         }
         tools.push({ name: "chrome", arch, pinned: plain(pinned), version: plain(latest.version), source: `Google's stable Packages index, signed by its InRelease, SHA256 of ${latest.version}`, kept: null });
-        const filename = latest.filename.split("/").at(-1)!;
-        return [name, filename, `${CHROME_REPO}/${latest.filename}`, latest.sha256, arch].join("\t");
+        return chromeLine(latest, arch);
       } catch (error) {
-        keep("chrome", arch, pinned, "Google's stable Packages index", unread(error));
+        keep("chrome", arch, pinned, "Google's stable Packages index", unreadReason(error));
         return line;
       }
     }),
   );
 
-  // The day's snapshot, which every build of the day shares.
-  const today = `${resolvedAt.slice(0, 10).replaceAll("-", "")}T000000Z`;
-  const aptSnapshot = today > snapshot ? today : snapshot;
+  const aptSnapshot = daysSnapshot(now, snapshot);
   // The repository's pins' SHA-256, which the image's record keeps (image-record.sh), so that an
   // image built from them with newer versions counts as built with this bb-box's pins.
   const [linux, desktop, android] = await Promise.all([pinsDigest(setup, "linux"), pinsDigest(setup, "linux-desktop"), pinsDigest(setup, "android")]);
@@ -375,6 +407,10 @@ export async function resolveVersions(
     tools,
     files: { "pins.json": `${JSON.stringify(resolvedPins, null, 2)}\n`, "desktop-pins.tsv": desktopLines.join("\n"), "apt-snapshot": `${aptSnapshot}\n` },
   };
+}
+
+export function chromeLine(latest: LatestChrome, arch: string): string {
+  return ["chrome", latest.filename.split("/").at(-1)!, latest.url, latest.sha256, arch].join("\t");
 }
 
 /** A copy of `setup` at `out` whose Linux pin files have `versions`, for a build to run from. */

@@ -42,7 +42,8 @@
     "conformance": "node scripts/conformance.ts",
     "refresh": "node scripts/refresh.ts",
     "test:app": "node test/preflight.mjs && vitest run",
-    "reference": "node scripts/reference.ts"
+    "reference": "node scripts/reference.ts",
+    "pins": "node scripts/pins.ts"
   },
   "dependencies": {
     "@hugeicons/core-free-icons": "^4.3.5",
