@@ -248,9 +248,9 @@ test("a staged setup builds with the versions, and its image's record keeps the 
   assert.deepEqual([record.tools.codex, record.tools.gh, record.tools.chrome, record.aptSnapshot], [NEXT, NEXT, installed || "999.0.0.1", SNAPSHOT_NOW]);
 });
 
-test("bb box images versions says what a rebuild takes, a line per tool, its architectures together where they agree", () => {
+test("bb box images versions says what each pin is for: the oldest a Linux rebuild takes, a line per tool with its architectures together where they agree, what Windows images and pool Macs install, and what standard images carry", () => {
   const tool = (name: string, arch: string, pinned: string, version: string, source: string, kept: string | null = null) => ({ name, arch, pinned, version, source, kept });
-  const text = versionsText({
+  const versions = {
     resolvedAt: "2026-10-03T02:15:00.000Z",
     following: true,
     aptSnapshot: { pinned: "20260926T060000Z", version: "20261003T000000Z" },
@@ -261,17 +261,34 @@ test("bb box images versions says what a rebuild takes, a line per tool, its arc
       tool("gh", "arm64", "2.101.0", "2.101.0", "", "upstream could not be read: HTTP 403"),
     ],
     files: { "pins.json": "", "desktop-pins.tsv": "", "apt-snapshot": "" },
-  });
+    installed: [
+      { name: "gh", family: "windows", arch: "x86_64", version: "2.101.0" },
+      { name: "claude-code", family: "windows", arch: "x86_64", version: "2.1.283" },
+      { name: "claude-code", family: "windows", arch: "arm64", version: "2.1.283" },
+      { name: "claude-code", family: "macos", arch: "arm64", version: "2.1.283" },
+    ],
+    carried: [
+      { name: "claude-code", version: "2.1.288", images: 9 },
+      { name: "claude-code", version: "2.1.283", images: 1 },
+      { name: "gh", version: "2.101.0", images: 10 },
+    ],
+  } as const;
   assert.equal(
-    text,
+    versionsText(versions),
     [
-      "A rebuild of the standard Linux images now takes, against this BB Box's pins:",
+      "A rebuild of the standard Linux images takes upstream's latest stable release, never older than this BB Box's pin:",
       "  claude-code 2.1.288, pinned 2.1.283, for x86_64 and arm64: latest channel; manifest.json SHA-256 of 2.1.288.",
       "  gh 2.101.0, as pinned, for x86_64: nothing newer.",
       "  gh 2.101.0, as pinned, for arm64: upstream could not be read: HTTP 403.",
       "  apt snapshot 20261003T000000Z, pinned 20260926T060000Z.",
+      "Windows images and the pool's Macs install the pins as they are:",
+      "  claude-code 2.1.283 on Windows x86_64, Windows arm64 and macOS arm64.",
+      "  gh 2.101.0 on Windows x86_64.",
+      "Standard images carry claude-code 2.1.288 (9 images) and 2.1.283 (1 image).",
+      "Standard images carry gh 2.101.0 (10 images).",
     ].join("\n"),
   );
+  assert.match(versionsText({ ...versions, carried: [] }), /\nNo standard image says which versions it carries\.$/);
 });
 
 test("one failed read of an upstream is tried again, and the pin stays when every try fails", async () => {
