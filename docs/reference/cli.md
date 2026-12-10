@@ -19,6 +19,7 @@
 | [`bb box machines remove`](#bb-box-machines-remove) | Remove one of your machines: its box is released and its disk deleted. A machine a thread is working on is refused unless `--force`. Snapshots you kept are copied first, so they outlive it, unless `--delete-kept`. |
 | [`bb box thread`](#bb-box-thread) | Start a child thread of a thread on one of its boxes, as a BB machine, with the thread's project. |
 | [`bb box release`](#bb-box-release) | Release a box. Its disk is deleted. A box a thread is working on is refused unless `--force`. Snapshots you kept are copied first, so they outlive it, unless `--delete-kept`. |
+| [`bb box transfer`](#bb-box-transfer) | Give a thread's box, or with `--machine` one of your machines, to another thread or to your machines. The box stays as it is, with its disk, processes, snapshots and BB machine. It is then released when its new thread is archived or deleted. |
 | [`bb box stop`](#bb-box-stop) | Stop a thread's box, or with `--machine` one of your machines, keeping its disk. A box a thread is working on is refused unless `--force`. |
 | [`bb box start`](#bb-box-start) | Start a thread's stopped box, or with `--machine` one of your machines, and wait until it answers. |
 | [`bb box enrol`](#bb-box-enrol) | Add a ready box that is not a BB machine to BB again, as a thread's box, or with `--machine` one of your machines: BB's installer runs in it as its user. It does not restart, stop or resize the box. It stops only the BB daemon of a machine that BB no longer has. A box whose machine BB still has is left as it is, and recorded as a BB machine. Waits up to 2 minutes for the try. |
@@ -317,6 +318,25 @@ Options:
   --thread <value>  The thread whose boxes to use. Defaults to the thread this runs in.
   --force           Release it even while threads are working on it, which ends their work.
   --delete-kept     Delete the snapshots of it you kept too, instead of copying them first so they outlive it.
+  --help, -h        Show this help and exit
+```
+
+## bb box transfer
+
+Give a thread's box, or with `--machine` one of your machines, to another thread or to your machines. The box stays as it is, with its disk, processes, snapshots and BB machine. It is then released when its new thread is archived or deleted.
+
+```text
+Usage:
+  bb box transfer <box> [--thread <value>] [--machine] --to <value> [--json]
+
+Arguments:
+  <box>  The box's name or ID. (required)
+
+Options:
+  --thread <value>  The thread whose boxes to use. Defaults to the thread this runs in.
+  --machine         The box is one of your machines, from bb box machines, not a thread's.
+  --to <value>      The thread to give it to, by ID, or machines for your machines. (required)
+  --json            Print JSON.
   --help, -h        Show this help and exit
 ```
 

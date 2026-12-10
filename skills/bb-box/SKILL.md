@@ -12,6 +12,16 @@ minutes after the thread is archived or deleted. Boxes do not expire. Push
 your work to Git, or copy it out, before a box goes: its disk goes with it.
 To free a box's memory and CPU but keep its disk, stop it with `box_stop`.
 
+To hand a box on as it is, with its disk, running processes and snapshots,
+give it to another thread with `box_transfer`, by the thread's ID, or to the
+user's machines with `to: "machines"`. Use it when another thread, such as a
+QA or follow-up thread, should carry on with your build, or before this
+thread is archived while another still needs the box. Your thread can no
+longer use the box after that; the other thread is told it holds it. A
+transfer is refused while BB Box works on the box, as during a start, stop or
+snapshot, but not while your commands run in it: the receiver reads a
+`box_run` job with `box_job`.
+
 Every tool's answer ends with a `Next:` line that says what to do next. The
 tools, and each of their parameters, are in the
 [tool reference](../../docs/reference/tools.md). This skill says what the
