@@ -271,11 +271,11 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           },
         }),
         list: cliCommand({
-          summary: "List a thread's boxes, or every box with --all.",
+          summary: "List a thread's boxes, or every box with --all. With --json, each box names its thread.",
           options: { ...threadOption, ...jsonOption, all: { type: "boolean", description: "List the boxes of every thread." } },
           async run({ options }, ctx) {
             const list = options.all ? await boxes.all() : await boxes.list(threadOf(options.thread, ctx));
-            if (options.json) return json(list.map(app.view));
+            if (options.json) return json(list.map((box) => ({ ...app.view(box), thread: box.threadId })));
             if (!list.length) return out(options.all ? "There are no boxes." : "This thread has no boxes.");
             return out(list.map((box) => (options.all ? `${boxLine(box)} [thread ${box.threadId}]` : boxLine(box))).join("\n"));
           },

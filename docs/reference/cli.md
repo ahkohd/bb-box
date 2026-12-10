@@ -8,7 +8,7 @@
 | --- | --- |
 | [`bb box doctor`](#bb-box-doctor) | Check each backend's settings and host, and say how to fix what is wrong. |
 | [`bb box kinds`](#bb-box-kinds) | List the kinds of box the active backends offer. In a thread, or with `--thread`, only those of the backends that serve its project. |
-| [`bb box list`](#bb-box-list) | List a thread's boxes, or every box with `--all`. |
+| [`bb box list`](#bb-box-list) | List a thread's boxes, or every box with `--all`. With `--json`, each box names its thread. |
 | [`bb box acquire`](#bb-box-acquire) | Acquire a box for a thread and wait until it answers. |
 | [`bb box status`](#bb-box-status) | Show one box, checking its power state with the backend. |
 | [`bb box run`](#bb-box-run) | Run a shell command in a thread's box, or with `--machine` in one of your machines, as its user, and print its output. It exits with the command's exit code. For a long command, use box_run, which keeps it as a job. |
@@ -100,7 +100,7 @@ Options:
 
 ## bb box list
 
-List a thread's boxes, or every box with `--all`.
+List a thread's boxes, or every box with `--all`. With `--json`, each box names its thread.
 
 ```text
 Usage:
