@@ -17,6 +17,7 @@ import type { EndedBox } from "../src/core/box-log.ts";
 import type { Busy } from "../src/monitor/busy.ts";
 import { busyNow, busyUntil, rowLine, rowReasons, rowWords } from "../src/app/row-line.ts";
 import { busyWords } from "../src/app/box-words.ts";
+import { deadWords } from "../src/app/dead-boxes.tsx";
 import type { ConfigDocument, Problem, SaveReceipt } from "../src/core/document.ts";
 import type { BackendView, BoxView, DoctorView, KindView, ProviderProfile } from "../src/plugin/views.ts";
 import type { DoctorReport, GpuRoom } from "../src/backends/types.ts";
@@ -12870,4 +12871,55 @@ test("Default kind and iOS video encoding point at their errors", async () => {
   const encoderAlert = document.getElementById(encoder.getAttribute("aria-describedby")!)!;
   expect(encoderAlert.textContent).toBe("Choose an encoder.");
   expect(encoder.getAttribute("aria-describedby")).toBe(encoderAlert.id);
+});
+
+function deadAndLive(): BoxView[] {
+  return [
+    box({ id: "box_d1", name: "dull-moth", state: "failed", error: "SSH did not answer." }),
+    box(),
+    box({ id: "box_d2", name: "dim-wren", state: "failed", error: "The size is too large." }),
+    box({ id: "box_d3", name: "lost-crab", state: "gone" }),
+  ];
+}
+
+function rowNamesIn(element: HTMLElement): string[] {
+  return ["dull-moth", "calm-otter", "dim-wren", "lost-crab"].filter((name) => within(element).queryByText(name) !== null);
+}
+
+test("the Box panel folds a thread's failed and gone boxes into one row, after its live boxes, that lists them when opened", async () => {
+  const { handlers } = server(deadAndLive());
+  const slot = panel(handlers);
+  expect(await slot.findByText("calm-otter")).toBeTruthy();
+  const fold = slot.getByRole("button", { name: "2 failed, 1 gone" });
+  expect(fold.getAttribute("aria-expanded")).toBe("false");
+  expect(rowNamesIn(document.body)).toEqual(["calm-otter"]);
+  expect(slot.getByText("calm-otter").compareDocumentPosition(fold) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  fireEvent.click(fold);
+  expect(fold.getAttribute("aria-expanded")).toBe("true");
+  const listed = document.getElementById(fold.getAttribute("aria-controls")!)!;
+  expect(rowNamesIn(listed)).toEqual(["dull-moth", "dim-wren", "lost-crab"]);
+  expect(within(listed).getByText("SSH did not answer.")).toBeTruthy();
+  fireEvent.click(fold);
+  expect(rowNamesIn(document.body)).toEqual(["calm-otter"]);
+});
+
+test("the Boxes page folds each thread's failed and gone boxes into one row, and lists them as they are when a search narrows the list", async () => {
+  const { handlers } = server(deadAndLive());
+  const list = boxesPage(handlers);
+  expect(await list.findByText("calm-otter")).toBeTruthy();
+  const card = await list.findByRole("region", { name: "UI thread" });
+  const fold = within(card).getByRole("button", { name: "2 failed, 1 gone" });
+  expect(rowNamesIn(card)).toEqual(["calm-otter"]);
+  fireEvent.click(fold);
+  expect(rowNamesIn(card).sort()).toEqual(["calm-otter", "dim-wren", "dull-moth", "lost-crab"]);
+  fireEvent.click(fold);
+  fireEvent.change(list.getByRole("textbox", { name: "Search boxes" }), { target: { value: "moth" } });
+  await waitFor(() => expect(rowNamesIn(card)).toEqual(["dull-moth"]));
+  expect(within(card).queryByRole("button", { name: /failed/ })).toBeNull();
+});
+
+test("a fold names only the dead states it holds", () => {
+  expect(deadWords([{ state: "failed" }, { state: "failed" }])).toBe("2 failed");
+  expect(deadWords([{ state: "gone" }])).toBe("1 gone");
+  expect(deadWords([{ state: "gone" }, { state: "failed" }, { state: "ready" }])).toBe("1 failed, 1 gone");
 });

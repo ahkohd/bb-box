@@ -1,0 +1,53 @@
+import { experimental_Icon as Icon } from "@get-bb/plugin-sdk/app";
+import { useId, useState, type ReactNode } from "react";
+import { cn } from "@/lib/utils";
+import type { BoxView } from "../plugin/views.ts";
+import { StatusDot } from "./common.tsx";
+
+const DEAD_STATES = ["failed", "gone"] as const;
+type DeadState = (typeof DEAD_STATES)[number];
+
+export function isDead(box: Pick<BoxView, "state">): boolean {
+  return (DEAD_STATES as readonly string[]).includes(box.state);
+}
+
+export function deadWords(boxes: readonly Pick<BoxView, "state">[]): string {
+  const count = (state: DeadState) => boxes.filter((box) => box.state === state).length;
+  return DEAD_STATES.flatMap((state) => (count(state) ? [`${count(state)} ${state}`] : [])).join(", ");
+}
+
+export function splitDead<Row extends { readonly box: BoxView }>(rows: readonly Row[], kept: (row: Row) => boolean = () => false): { readonly live: Row[]; readonly dead: Row[] } {
+  const folds = (row: Row) => isDead(row.box) && !kept(row);
+  return { live: rows.filter((row) => !folds(row)), dead: rows.filter(folds) };
+}
+
+export function DeadBoxes<Row extends { readonly box: BoxView }>({ rows, row, page }: { rows: readonly Row[]; row: (row: Row) => ReactNode; page?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const listId = useId();
+  if (!rows.length) return null;
+  return (
+    <>
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={open ? listId : undefined}
+        onClick={() => setOpen((current) => !current)}
+        className={cn(
+          "grid w-full min-w-0 cursor-pointer grid-cols-[1.5rem_minmax(0,1fr)_auto] items-center gap-3 py-2.5 text-left text-sm text-foreground transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
+          page ? "-mx-4 w-[calc(100%+2rem)] px-4 hover:bg-state-hover/40" : "rounded-sm",
+        )}
+      >
+        <span className="flex size-6 items-center justify-center">
+          <StatusDot tone="bad" />
+        </span>
+        <span className="min-w-0 break-words">{deadWords(rows.map((each) => each.box))}</span>
+        <Icon name={open ? "ChevronDown" : "ChevronRight"} className="size-4 shrink-0 text-subtle-foreground" aria-hidden />
+      </button>
+      {open ? (
+        <div id={listId} className="divide-y divide-border">
+          {rows.map(row)}
+        </div>
+      ) : null}
+    </>
+  );
+}

@@ -48,6 +48,8 @@ After the state, the line says what needs your attention. For a desktop, it says
 
 The name and the line under it each keep to one line. In a narrow panel, the line leaves out what does not fit, from its end. Point at the line to see all of it. A long name is shortened in the same way.
 
+A thread's failed and gone boxes share one row, after its other boxes, such as '3 failed, 2 gone'. Select it to list them, each with its own row, and again to hide them. On the Boxes page, a search or a filter lists them in their places instead.
+
 In the Box panel, select a row to see its details. They give the box's address, size, backend and system, and whether it is a BB machine. They also say how long each step took to start it, and when it was made. On the Boxes page, a row opens [the box's page](#a-boxs-page) instead.
 
 ### What you can do with a box
