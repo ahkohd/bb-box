@@ -12,6 +12,8 @@ import {
   type BoxLog,
   type BoxLogView,
   type EndedBox,
+  type EventsRead,
+  type TransferredAway,
   type ObservedState,
 } from "../core/box-log.ts";
 import { SCHEMA, type AttachedFile } from "./attached-files.ts";
@@ -64,6 +66,8 @@ export const STORED_EVENT_KINDS = [
 
 export const IDENTITY_EVENT_KINDS = [...STORED_EVENT_KINDS, "identity-reset", "enrolled-again"] as const;
 
+export const TRANSFER_EVENT_KINDS = [...IDENTITY_EVENT_KINDS, "transferred"] as const;
+
 const eventsTable = (name: string, kinds: readonly string[]) => `CREATE TABLE ${SCHEMA}.${name} (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     box TEXT NOT NULL CHECK(length(CAST(box AS BLOB)) <= ${SHORT_BYTES}),
@@ -100,6 +104,14 @@ export const BOX_LOG_MIGRATIONS: readonly string[] = [
     `INSERT INTO ${SCHEMA}.box_events_identity SELECT * FROM ${SCHEMA}.box_events`,
     `DROP TABLE ${SCHEMA}.box_events`,
     `ALTER TABLE ${SCHEMA}.box_events_identity RENAME TO box_events`,
+    `CREATE INDEX ${SCHEMA}.box_events_by_box ON box_events(box, kind, seq)`,
+    `CREATE INDEX ${SCHEMA}.box_events_by_time ON box_events(at)`,
+  ].join(";\n"),
+  [
+    eventsTable("box_events_transfer", TRANSFER_EVENT_KINDS),
+    `INSERT INTO ${SCHEMA}.box_events_transfer SELECT * FROM ${SCHEMA}.box_events`,
+    `DROP TABLE ${SCHEMA}.box_events`,
+    `ALTER TABLE ${SCHEMA}.box_events_transfer RENAME TO box_events`,
     `CREATE INDEX ${SCHEMA}.box_events_by_box ON box_events(box, kind, seq)`,
     `CREATE INDEX ${SCHEMA}.box_events_by_time ON box_events(at)`,
   ].join(";\n"),
@@ -329,8 +341,38 @@ export class BoxLogStore implements BoxLog {
     }
   }
 
+  transferredAway(threadId: string, ref: string): TransferredAway | null {
+    if (this.#file.problem) return null;
+    try {
+      const row = this.#file
+        .db()
+        .prepare(`SELECT box, name FROM ${this.#table()} WHERE kind = 'transferred' AND thread = ? AND (box = ? OR name = ?) ORDER BY seq DESC LIMIT 1`)
+        .get(threadId, ref, ref) as { box: string; name: string } | undefined;
+      return row ?? null;
+    } catch (error) {
+      this.#logError("read the box log", error);
+      return null;
+    }
+  }
+
   events(boxId: string): BoxEvent[] {
-    return (this.#file.db().prepare(`SELECT * FROM ${this.#table()} WHERE box = ? ORDER BY seq`).all(boxId) as Row[]).map(eventOf);
+    return this.newestEvents(boxId, null)?.events ?? [];
+  }
+
+  newestEvents(boxId: string, most: number | null): EventsRead | null {
+    if (this.#file.problem) return null;
+    try {
+      const db = this.#file.db();
+      const table = this.#table();
+      const rows = (most === null
+        ? db.prepare(`SELECT * FROM ${table} WHERE box = ? ORDER BY seq`).all(boxId)
+        : db.prepare(`SELECT * FROM (SELECT * FROM ${table} WHERE box = ? ORDER BY seq DESC LIMIT ?) ORDER BY seq`).all(boxId, most)) as Row[];
+      const total = most === null || rows.length < most ? rows.length : (db.prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE box = ?`).get(boxId) as { count: number }).count;
+      return { events: rows.map(eventOf), total };
+    } catch (error) {
+      this.#logError("read the box log", error);
+      return null;
+    }
   }
 
   view(boxId: string): BoxLogView {

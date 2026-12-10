@@ -227,7 +227,7 @@ Every download is checked against a pinned SHA-256, and kept in
   beside `codex`) and Pi, for x86_64 and arm64. Claude Code, Codex and Pi are
   installed as the box user, in `~/.local` and `~/.codex`, where their own
   updaters and BB's provider CLI updates work
-  ([111](../../docs/decisions/111-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md)).
+  ([113](../../docs/decisions/113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md)).
   Pi's pin is its npm tarball, checked like the rest. npm installs its
   dependencies from the registry when the image is built, without running
   their scripts. A Pi release with an `npm-shrinkwrap.json` locks them to

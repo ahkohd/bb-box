@@ -15,7 +15,7 @@ import type { GpuPart, GpuRoom, ResizeWay, SizePart } from "../backends/types.ts
 import type { GpuMate } from "./gpu-page.ts";
 import type { SettingsCards } from "./gpu-settings.ts";
 import type { BackendView, BoxView, DoctorView, ImageOptionView, KindView, OfferRoom, ProviderProfile, SizeView } from "./views.ts";
-import type { EndedBox } from "../core/box-log.ts";
+import type { BoxEvent, EndedBox } from "../core/box-log.ts";
 import type { BoxSnapshotsView, ForkPreview, ForkStarted, KeepPreview, RestorePreview, SnapshotChange, TakeCheck } from "./snapshot-card.ts";
 import type { BulkCheck, BulkDone, SnapshotsTabView } from "./snapshots-tab.ts";
 import type { BoxHistoryView } from "./box-history.ts";
@@ -100,6 +100,7 @@ export interface ImageFailure {
 export interface DesktopState {
   /** Null when the thread has no such box, for example once it is released. */
   readonly box: BoxView | null;
+  readonly transferredTo?: { readonly name: string; readonly holder: string } | null;
   readonly desktopPath: string;
   readonly terminalPath: string;
   /**
@@ -230,6 +231,8 @@ export interface BoxPageState {
   readonly snapshots?: BoxSnapshotsView | null;
   readonly busy?: Busy | null;
   readonly gpuMates?: readonly GpuMate[];
+  readonly events?: readonly BoxEvent[];
+  readonly eventsTotal?: number;
 }
 
 /** What starting a thread on a box returns: the new thread, or why it did not start. */
@@ -318,6 +321,7 @@ export const contract = defineRpcContract({
   /** Every box across threads, servers as well as desktops, and your machines (036), for the Boxes page. */
   allBoxes: { input: z.null(), output: z.custom<BoxEntry[]>() },
   boxPage: { input: z.object({ box: z.string().min(1) }), output: z.custom<BoxPageState>() },
+  boxEvents: { input: z.object({ box: z.string().min(1) }), output: z.custom<readonly BoxEvent[]>() },
   "snapshot.takeCheck": { input: z.object({ box: z.string().min(1), memory: z.boolean().optional() }), output: z.custom<{ readonly check: TakeCheck | null; readonly refusal: string | null }>() },
   "snapshot.take": { input: z.object({ box: z.string().min(1), name: z.string().max(200).optional(), note: z.string().max(4096).optional(), memory: z.boolean().optional(), request: snapshotRequest }), output: z.custom<SnapshotChange>() },
   "snapshot.restoreCheck": { input: z.object({ box: z.string().min(1), snapshot: z.string().min(1) }), output: z.custom<RestorePreview>() },

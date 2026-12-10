@@ -1139,7 +1139,7 @@ test("a boat box is resized by starting it again on a machine of the new size, a
   assert.equal(made.state, "archived", "a stopped box is stopped again at its new size");
 });
 
-test("boat's template sets its base image's own Claude Code, Codex and Pi aside, so they never shadow the box user's (111)", () => {
+test("boat's template sets its base image's own Claude Code, Codex and Pi aside, so they never shadow the box user's (113)", () => {
   const root = mkdtempSync(join(tmpdir(), "boat-tools-aside-"));
   try {
     const template = readFileSync(join(setupDir(), "boat", "template.sh"), "utf8");

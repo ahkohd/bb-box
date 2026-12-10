@@ -593,9 +593,15 @@ export function EmptyPanel({ title, children, className, role }: { title?: strin
   );
 }
 
+export function useStillShown<T>(only: T | null, none: boolean): T | null {
+  const opened = useRef<T | null>(null);
+  if (only) opened.current = only;
+  return only ?? (none ? opened.current : null);
+}
+
 /** A notice centred on a surface, in BB's card style: a line, a muted second line, at most one action. */
-export function ReleasedNotice({ name, back }: { name: string | null; back?: BackTo }) {
-  const words = name ? `${name} has been released.` : "This box has been released.";
+export function ReleasedNotice({ name, back, transferredTo = null }: { name: string | null; back?: BackTo; transferredTo?: { readonly name: string; readonly holder: string } | null }) {
+  const words = transferredTo ? `${transferredTo.name} was transferred to ${transferredTo.holder}, so this tab no longer shows it.` : name ? `${name} has been released.` : "This box has been released.";
   if (!back) return <Notice detail="Close this tab when you are done with it.">{words}</Notice>;
   const button = "href" in back ? (
     <Button asChild variant="outline" size="sm" className="h-7">

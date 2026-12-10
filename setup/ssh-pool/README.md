@@ -242,7 +242,7 @@ It takes the same options as `setup.sh`, except `--reset-hook`.
   ([tool versions and their pins](../../docs/guide/images.md#tool-versions-and-their-pins)),
   in the box users' home template and the iOS slots' home, so each box user
   owns its copies in `~/.local` and `~/.codex` and their own updaters work
-  ([111](../../docs/decisions/111-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md)).
+  ([113](../../docs/decisions/113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md)).
   The Mac's waiting box user and its spare iOS slots, ready or being made,
   get the new ones when the setup ends. Then the setup removes the copies an
   older setup put in `/usr/local/lib/bb-box`, unless a box holds the Mac or

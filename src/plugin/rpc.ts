@@ -7,8 +7,8 @@ import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { writeHeapSnapshot } from "node:v8";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { BoxError, OPERATOR, SPARES, describeError, ownedByThread, type BoxRecord } from "../core/boxes.ts";
-import { BY_PERSON } from "../core/box-log.ts";
+import { BoxError, ChangedHands, OPERATOR, SPARES, changedHandsForPanel, describeError, holderWords, ownedByThread, type BoxRecord } from "../core/boxes.ts";
+import { BY_PERSON, EVENTS_AT_FIRST, type EventsRead } from "../core/box-log.ts";
 import { ControlError } from "../core/control.ts";
 import { contract, type BoxEntry, type BoxPageState, type BoxResult, type DeviceBoot, type MachineEntry, type MonitorReach, type ResizeResult, type ThreadOnBox } from "./contract.ts";
 import { lastActiveAt, startedAt } from "./thread-on-box.ts";
@@ -95,6 +95,17 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
     }
   };
 
+  const titledHolder = async (threadId: string): Promise<string> => {
+    const title = (await app.holderOf({ threadId }).catch(() => null))?.title?.trim();
+    return title ? `the thread "${title}"` : holderWords(threadId);
+  };
+
+  const panelWords = async (error: unknown, action: string): Promise<string> => {
+    if (!(error instanceof ChangedHands)) return describeError(error, action);
+    const [giver, receiver] = await Promise.all([titledHolder(error.from.threadId), titledHolder(error.now.threadId)]);
+    return changedHandsForPanel(error, { giver, receiver });
+  };
+
   const pageBox = async (boxId: string): Promise<BoxRecord> => {
     const found = await boxes.find(boxId);
     if (!found || !listed(found)) throw new BoxError("not_found", "That box is gone.");
@@ -115,7 +126,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
       if (box) takeChecks.forget(box.id);
       return await answered(work(standing, box), SNAPSHOT_ANSWER_WAIT_MS);
     } catch (error) {
-      return { error: describeError(error, action), pending: false };
+      return { error: await panelWords(error, action), pending: false };
     }
   };
 
@@ -127,7 +138,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
       takeChecks.forget(box.id);
       return await answered(work(box), SNAPSHOT_ANSWER_WAIT_MS);
     } catch (error) {
-      return { error: describeError(error, action), pending: false };
+      return { error: await panelWords(error, action), pending: false };
     }
   };
 
@@ -148,7 +159,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
       const box = await task();
       return { box: box ? app.view(box) : null, error: null };
     } catch (error) {
-      return { box: null, error: error instanceof ControlError ? error.message : describeError(error, action) };
+      return { box: null, error: error instanceof ControlError ? error.message : await panelWords(error, action) };
     }
   };
 
@@ -166,7 +177,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
         const threads = await workingOn(box);
         if (threads.length) return { box: app.view(box), error: null, threads };
       } catch (error) {
-        return { box: null, error: describeError(error, "Checking the box") };
+        return { box: null, error: await panelWords(error, "Checking the box") };
       }
     }
     return task();
@@ -211,7 +222,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
     try {
       box = await boxes.get(threadId, ref);
     } catch (error) {
-      return { ...empty, error: describeError(error, "Resizing the box") };
+      return { ...empty, error: await panelWords(error, "Resizing the box") };
     }
     const kind = (await app.kinds().catch(() => [])).find((each) => each.id === box.kind);
     const picker = { presets: kind?.presets ?? [], largest: kind?.largest ?? null };
@@ -242,12 +253,27 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
       const now = await boxes.get(threadId, box.id).catch(() => box);
       if (error instanceof Working) return { ...empty, ...picker, box: app.view(now), threads: error.threads, error: null };
       const needsRestart = error instanceof BoxError && error.code === "needs_restart";
-      return { ...empty, ...picker, box: app.view(now), needsRestart, error: error instanceof Error ? error.message : describeError(error, "Resizing the box") };
+      return { ...empty, ...picker, box: app.view(now), needsRestart, error: await panelWords(error, "Resizing the box") };
     }
   };
 
+  const transferredAway = (threadId: string, boxId: string): boolean => app.boxLog.transferredAway(threadId, boxId)?.box === boxId;
+
+  const eventsOf = (boxId: string, most: number | null): EventsRead => app.boxLog.newestEvents(boxId, most) ?? { events: [], total: 0 };
+
+  const transferredBox = async (threadId: string, ref: string): Promise<BoxRecord | null> => {
+    if (!transferredAway(threadId, ref)) return null;
+    const found = await boxes.find(ref).catch(() => null);
+    return found && found.threadId !== threadId ? found : null;
+  };
+
+  const holderNow = (box: BoxRecord): Promise<string> => titledHolder(box.threadId);
+
   const desktopBox = async (threadId: string, ref: string): Promise<BoxRecord> => {
-    const { box } = await app.resolve(threadId, ref);
+    const { box } = await app.resolve(threadId, ref).catch(async (error: unknown) => {
+      const transferred = error instanceof BoxError && error.code === "not_found" ? await transferredBox(threadId, ref) : null;
+      throw transferred ? new ControlError(`Box ${transferred.name} was transferred to ${await holderNow(transferred)}, so this tab no longer shows it.`) : error;
+    });
     if (!box.capabilities.displays.length) throw new ControlError(`Box ${box.name} has no desktop.`);
     return box;
   };
@@ -299,19 +325,20 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
           throw error;
         },
       );
+      const transferred = box ? null : await transferredBox(threadId, ref);
       const video = !!box && (app.configuration.document.general.video ?? GENERAL_DEFAULTS.video) && desktopDisplays(box.capabilities.displays).some((display) => display.protocol === "selkies");
       const videoByDefault = video && !desktopDisplays(box.capabilities.displays).some((display) => display.protocol === "selkies" && display.byChoice);
       const sharp = box ? await app.desktops.sharp(box.id).catch(() => null) : null;
       const switching = !!box && app.desktops.switching(box.id);
-      return { box: box ? app.view(box) : null, desktopPath: app.desktops.path, terminalPath: app.terminals.path, video, videoByDefault, sharp, switching };
+      return { box: box ? app.view(box) : null, ...(transferred ? { transferredTo: { name: transferred.name, holder: await holderNow(transferred) } } : {}), desktopPath: app.desktops.path, terminalPath: app.terminals.path, video, videoByDefault, sharp, switching };
     },
     "desktop.sharp": async ({ threadId, box: ref, on }) => {
       try {
-        const { box } = await app.resolve(threadId, ref);
+        const box = await desktopBox(threadId, ref);
         await app.desktops.setSharp(box.id, on);
         return { error: null };
       } catch (error) {
-        return { error: error instanceof Error ? error.message : String(error) };
+        return { error: error instanceof ControlError ? error.message : await panelWords(error, "Changing the desktop's sharpness") };
       }
     },
     ping: async () => null,
@@ -389,14 +416,19 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
       const [thread, threads, monitor, snapshotsView, all] = await Promise.all([app.holderOf(found).catch(() => null), app.threadsOn(found).catch(() => []), monitorReach(found), snapshotsOf(found), boxes.all()]);
       const view = app.view(found);
       const mates = gpuMates(view, all.filter((box) => listed(box)).map((box) => app.view(box)));
-      return { box: view, threadId: found.threadId, owner: yours ? "yours" : "thread", thread, threads, monitor, deviceFailed: deviceFailed(found), ended: null, snapshots: snapshotsView, busy: app.history.busy(found), ...(mates.length ? { gpuMates: mates } : {}) };
+      const events = eventsOf(found.id, EVENTS_AT_FIRST);
+      return { box: view, threadId: found.threadId, owner: yours ? "yours" : "thread", thread, threads, monitor, deviceFailed: deviceFailed(found), ended: null, snapshots: snapshotsView, busy: app.history.busy(found), ...(mates.length ? { gpuMates: mates } : {}), events: events.events, eventsTotal: events.total };
+    },
+    async boxEvents({ box: boxId }) {
+      const found = await boxes.find(boxId);
+      return found && listed(found) ? eventsOf(found.id, null).events : [];
     },
     async "snapshot.takeCheck"({ box: boxId, memory }) {
       try {
         const box = await pageBox(boxId);
         return { check: await snapshots.checkTake(PERSON, box, personStanding(box), memory !== undefined ? { memory } : {}), refusal: null };
       } catch (error) {
-        return { check: null, refusal: describeError(error, "Planning the snapshot") };
+        return { check: null, refusal: await panelWords(error, "Planning the snapshot") };
       }
     },
     "snapshot.take": ({ box, name, note, memory, request }) =>
@@ -407,7 +439,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
       try {
         return await restorePreview(snapshots, await pageBox(boxId), snapshot);
       } catch (error) {
-        return { refusal: describeError(error, "Planning the restore"), threads: [], threadsUnread: null, control: false, terminals: 0, check: null, snapshot: null, token: "", undoUnflushed: null };
+        return { refusal: await panelWords(error, "Planning the restore"), threads: [], threadsUnread: null, control: false, terminals: 0, check: null, snapshot: null, token: "", undoUnflushed: null };
       }
     },
     async "snapshot.restore"({ box: boxId, snapshot, undo, accept, token, unflushed, request }) {
@@ -422,7 +454,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
         const work = snapshots.restore(PERSON, box, personStanding(box), snapshot, { undo, force: accept.length > 0, accept, unflushed: unflushed ? "go-on" : "stop", request, whenStopped });
         return await answered(work, RESTORE_ANSWER_WAIT_MS, stopped);
       } catch (error) {
-        return { error: describeError(error, "Restoring the box"), pending: false };
+        return { error: await panelWords(error, "Restoring the box"), pending: false };
       }
     },
     "snapshot.delete": ({ box, snapshot, request }) => snapshotAct(box, snapshot, "Deleting the snapshot", (standing) => snapshots.delete(PERSON, standing, snapshot, { request })),
@@ -433,7 +465,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
         const { standing } = await standingFor(box, snapshot);
         return await keepPreview(snapshots, standing, snapshot, keepInput(days, until));
       } catch (error) {
-        return { refusal: describeError(error, "Planning the keep"), check: null };
+        return { refusal: await panelWords(error, "Planning the keep"), check: null };
       }
     },
     "snapshot.keep": ({ box, snapshot, days, until }) => snapshotAct(box, snapshot, "Keeping the snapshot", (standing) => snapshots.keep(PERSON, standing, snapshot, keepInput(days, until))),
@@ -454,7 +486,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
         const { standing, box } = await standingFor(boxId, snapshot);
         return await forkPreview(snapshots, box, standing, snapshot, asMachine === true, gpu);
       } catch (error) {
-        return { refusal: describeError(error, "Planning the fork"), check: null };
+        return { refusal: await panelWords(error, "Planning the fork"), check: null };
       }
     },
     async "snapshot.fork"({ box: boxId, snapshot, name, asMachine, gpu, request }) {
@@ -463,7 +495,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
         const answer = await snapshots.fork(PERSON, { id: standing.box!.id }, standing, snapshot, { ...(name?.trim() ? { name: name.trim() } : {}), asMachine: asMachine === true || !box, ...(gpu ? { gpu } : {}), request });
         return { error: null, box: answer.box ? { id: answer.box.id, name: answer.box.name } : null };
       } catch (error) {
-        return { error: describeError(error, "Forking the snapshot"), box: null };
+        return { error: await panelWords(error, "Forking the snapshot"), box: null };
       }
     },
     async "machines.list"() {
@@ -492,7 +524,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
       try {
         return { threadId: await app.startThread({ threadId, box, prompt }), error: null };
       } catch (error) {
-        return { threadId: null, error: describeError(error, "Starting a thread on the box") };
+        return { threadId: null, error: await panelWords(error, "Starting a thread on the box") };
       }
     },
     kinds: () => app.kinds(),

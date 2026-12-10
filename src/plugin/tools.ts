@@ -2,6 +2,7 @@
 // says what to do instead, so an agent never has to guess.
 
 import { byAgent } from "../core/box-log.ts";
+import { mayReadEvent, type Caller, type Standing } from "../core/snapshot.ts";
 import { inSlot, noDesktopRefusal, SHARED_MACOS_WORDS } from "../core/device-host.ts";
 import { toolsForPurposes } from "./purposes.ts";
 import type { BbPluginApi, PluginAgentToolResult } from "@get-bb/plugin-sdk";
@@ -11,7 +12,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { z } from "zod";
-import { BoxError, OPERATOR, SPARES, describeErrorForAgent, errorForAgent, isAcquiring, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
+import { BoxError, ChangedHands, OPERATOR, SPARES, describeErrorForAgent, errorForAgent, isAcquiring, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
 import { NONE_SERVES_THREAD } from "../core/reserved.ts";
 import { boxFileSum, readStream, settlePart, writePart, type FileSum } from "../core/copy.ts";
 import { SCAN_SCRIPT, draftImage } from "../core/draft.ts";
@@ -29,7 +30,7 @@ import { wantsDevice, type ClaimSwitch } from "./devices.ts";
 import { captionDeviceRecording, deviceClipWords, fetchedWords, readyClipFfmpeg, recordsDevice, startDeviceRecording, stopDeviceRecording, type DeviceRecordDeps } from "./record-device.ts";
 import type { BbBox } from "./setup.ts";
 import { snapshotStatusLine } from "./snapshot-words.ts";
-import { adminText, boxDetail, deviceLines, devicesText, joinAgainWords, placementText, kindResizeText, kindSnapshotText, resizeText, dockerText, boxLine, boxSize, draftText, idleWords, imagesText, next, startingWords, tryText, type KindView } from "./views.ts";
+import { adminText, boxDetail, historyText, RECENT_EVENTS, transferWords, TO_YOUR_MACHINES, deviceLines, devicesText, joinAgainWords, placementText, kindResizeText, kindSnapshotText, resizeText, dockerText, boxLine, boxSize, draftText, idleWords, imagesText, next, startingWords, tryText, type KindView } from "./views.ts";
 
 /** Output kept per stream; beyond it, the head and tail are kept. */
 import { PRODUCT } from "../brand.ts";
@@ -78,6 +79,8 @@ const HINTS: Record<BoxErrorCode, string> = {
   invalid_value: "Give a value within what this names.",
 };
 
+const RECEIVER_FULL_HINT = "Ask the user.";
+
 const REFUSAL_DIRECTS = /\b(?:Ask for|ask the user|ask the person|Fork it|Keep the GPU|Try again later|Start it again later|Leave gpu out)\b/;
 
 function refusalDirects(said: string): boolean {
@@ -86,7 +89,7 @@ function refusalDirects(said: string): boolean {
 
 export function agentErrorText(error: unknown, action: string, hint: string): string {
   const said = describeErrorForAgent(error, action);
-  return withHint(said, hint);
+  return error instanceof ChangedHands ? said : withHint(said, hint);
 }
 
 export function withHint(said: string, hint: string): string {
@@ -769,12 +772,10 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
           if (error instanceof BoxError && error.code === "backend_off") return boxes.get(owner, found.id);
           throw error;
         });
-        const snapshotLine = snapshotStatusLine(
-          box,
-          app.snapshots.offerFor(app.backends.get(box.backend), box.kind),
-          app.snapshots.seen({ is: "agent", threadId: thread(threadId) }, { box: { id: box.id, threadId: box.threadId }, runsOn }),
-          app.snapshots.settings.perBox,
-        );
+        const caller: Caller = { is: "agent", threadId: thread(threadId) };
+        const standing: Standing = { box: { id: box.id, threadId: box.threadId, name: box.name }, runsOn };
+        const seen = app.snapshots.seen(caller, standing);
+        const snapshotLine = snapshotStatusLine(box, app.snapshots.offerFor(app.backends.get(box.backend), box.kind), seen, app.snapshots.settings.perBox);
         const hints: Record<string, string[]> = {
           ready: using(box),
           acquiring: [`Call box_status again in a few seconds.`],
@@ -785,7 +786,10 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         };
         const grants = await boxes.grants(box, signal);
         if (box.state === "ready") await app.devices.freshSettings(box);
-        return `${boxDetail(seenByAgent(box), app.control(box))}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${next(...(hints[box.state] ?? []))}`;
+        const read = app.boxLog.newestEvents(box.id, RECENT_EVENTS);
+        const events = (read?.events ?? []).map((event) => (event.words && !mayReadEvent(caller, standing, event) ? { ...event, words: null } : event));
+        const recent = read && events.length ? `\n${historyText(box, events, RECENT_EVENTS, read.total)}` : "";
+        return `${boxDetail(seenByAgent(box), app.control(box))}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
       } catch (error) {
         return failure(error, "Checking the box");
       }
@@ -1320,6 +1324,28 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         return `Released box ${box.name}.${idleWords(idle, false)}${next("Call box_acquire when you need another box.")}`;
       } catch (error) {
         return failure(error, "Releasing the box");
+      }
+    },
+  });
+
+  registerTool({
+    name: "box_transfer",
+    description:
+      "Transfer one of this thread's boxes to another thread, or to the user's own machines with to \"machines\", as it is: its disk, running processes, snapshots and BB machine stay, and commands still running in it go on. The box then follows the receiving thread: that thread is told it holds the box, and the box is released when that thread is archived or deleted, unless it is transferred back first. This thread can no longer use it, and archiving this thread does nothing to it. A box on the user's machines is released by no thread ending. Refused for a spare, this thread's own BB machine, a box being released, gone or failed, a box with BB Box work in progress on it, a receiving thread that is archived, deleted, missing or at its box limit, and a thread in a project the box's backend does not serve.",
+    presentation: { label: { pending: "Transferring a box", completed: "Transferred a box" } },
+    parameters: z.object({
+      box: boxParam,
+      to: z.string().min(1).describe(`The thread to transfer the box to, by its ID, or "${TO_YOUR_MACHINES}" for the user's own machines.`),
+    }),
+    async execute({ box: ref, to }, { threadId }) {
+      try {
+        const id = thread(threadId);
+        const answer = await boxes.transfer(id, ref, to === TO_YOUR_MACHINES ? OPERATOR : to, byAgent(id));
+        return `${transferWords(answer, "agent")}${next("Carry on without it. Call box_acquire if this thread needs another box.")}`;
+      } catch (error) {
+        if (error instanceof BoxError && error.code === "limit_reached") return { content: [{ type: "text", text: agentErrorText(error, "Transferring the box", RECEIVER_FULL_HINT) }], isError: true };
+        if (error instanceof BoxError && error.code === "invalid_value") return { content: [{ type: "text", text: describeErrorForAgent(error, "Transferring the box") }], isError: true };
+        return failure(error, "Transferring the box");
       }
     },
   });

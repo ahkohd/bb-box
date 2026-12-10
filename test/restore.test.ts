@@ -198,7 +198,7 @@ test("G5: the guard refuses a box threads run on for everyone, and while a perso
   await state.snapshots.take(COMMAND, box, standing(box), { name: "with memory", memory: true });
   assert.match((await rejection(state.snapshots.restore(AGENT, box, standing(box), "with memory"))).message, /^Settings let only the person restore a snapshot that holds memory\./);
   state.settings = {};
-  const runsOn = await rejection(state.snapshots.restore(AGENT, box, { box: { id: box.id, threadId: box.threadId }, runsOn: true }, "one"));
+  const runsOn = await rejection(state.snapshots.restore(AGENT, box, { box: { id: box.id, threadId: box.threadId, name: box.name }, runsOn: true }, "one"));
   assert.equal(runsOn.code, "not_found", "an agent on the box it runs on sees no snapshot it did not take");
 });
 

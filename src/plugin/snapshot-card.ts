@@ -18,8 +18,8 @@ const TAKE_CHECK_WAIT_MS = 2_000;
 const RESTORED_NOTICE_MS = 24 * 60 * 60_000;
 const CLI_UNDO_HINT = / Or restore without an undo, with --no-undo\.$/;
 
-export function personStanding(box: Pick<BoxRecord, "id" | "threadId">): Standing {
-  return { box: { id: box.id, threadId: box.threadId }, runsOn: false };
+export function personStanding(box: Pick<BoxRecord, "id" | "threadId" | "name">): Standing {
+  return { box: { id: box.id, threadId: box.threadId, name: box.name }, runsOn: false };
 }
 
 export interface SnapshotRowView {

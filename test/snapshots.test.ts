@@ -19,6 +19,7 @@ import { quote } from "../src/transports/process.ts";
 import { SNAPSHOT_TABLES, migrateFile, moveFromMain, openBoxFiles, unopenedFiles, type DatabaseSource } from "../src/plugin/attached-files.ts";
 import { BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
 import { SNAPSHOT_MIGRATIONS, SnapshotStore } from "../src/plugin/snapshot-store.ts";
+import { bulkApply } from "../src/plugin/snapshots-tab.ts";
 import { FakeBackend } from "./fake-backend.ts";
 import { FakeSnapshots as Provider, type Held } from "./fake-snapshots.ts";
 import { MemoryStorage, tempDir } from "./helpers.ts";
@@ -335,7 +336,7 @@ test("a request ID is bound to its caller, box, kind and arguments: a reuse is r
   assert.equal(agents.repeated, false, "another caller's request r is its own");
   assert.notEqual(agents.snapshot?.id, taken.snapshot!.id);
   const stranger: Caller = { is: "agent", threadId: "thr_stranger" };
-  assert.equal((await rejection(state.snapshots.take(stranger, one, { box: { id: one.id, threadId: THREAD }, runsOn: false }, { request: "r", name: "first" }))).code, "not_owner", "and a stranger gets nothing back");
+  assert.equal((await rejection(state.snapshots.take(stranger, one, { box: { id: one.id, threadId: THREAD, name: one.name }, runsOn: false }, { request: "r", name: "first" }))).code, "not_owner", "and a stranger gets nothing back");
   assert.equal(state.store.problem, null);
 });
 
@@ -614,13 +615,13 @@ test("an agent sees and deletes only what mayAct lets it; another thread's IDs a
   const own = (await state.snapshots.take(agent, box, standing(box), { name: "the agent's" })).snapshot!;
   assert.match((await rejection(state.snapshots.delete(agent, standing(box), byPerson.id))).message, /not taken by an agent of this thread/);
   const stranger: Caller = { is: "agent", threadId: "thr_stranger" };
-  const theirs: Standing = { box: { id: box.id, threadId: THREAD }, runsOn: false };
+  const theirs: Standing = { box: { id: box.id, threadId: THREAD, name: box.name }, runsOn: false };
   assert.deepEqual(state.snapshots.visible(stranger, theirs), []);
   const guessed = await rejection(state.snapshots.delete(stranger, theirs, own.id));
   assert.equal(guessed.code, "not_found");
   assert.equal(guessed.message, `That box has no snapshot "${own.id}".`);
   assert.equal((await rejection(state.snapshots.take(stranger, box, theirs))).code, "not_owner");
-  const runsOn: Standing = { box: { id: box.id, threadId: THREAD }, runsOn: true };
+  const runsOn: Standing = { box: { id: box.id, threadId: THREAD, name: box.name }, runsOn: true };
   const visitor: Caller = { is: "agent", threadId: "thr_visitor" };
   const visiting = (await state.snapshots.take(visitor, box, runsOn, { name: "the visitor's" })).snapshot!;
   assert.deepEqual(state.snapshots.visible(visitor, runsOn).map((record) => record.id), [visiting.id]);
@@ -704,13 +705,27 @@ test("the box log's migration for identity resets keeps every event and allows i
   migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS.slice(0, 4));
   db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx1', 'thr', 'amber-fox', 1, 'snapshot-taken', 'person')").run();
   assert.throws(() => db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx1', 'thr', 'amber-fox', 2, 'identity-reset', 'bb-box')").run(), /CHECK constraint/);
-  assert.equal(migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS), 1);
+  assert.equal(migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS.slice(0, 5)), 1);
   db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx1', 'thr', 'amber-fox', 2, 'identity-reset', 'bb-box')").run();
   db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx1', 'thr', 'amber-fox', 3, 'enrolled-again', 'bb-box')").run();
   assert.deepEqual(db.prepare("SELECT seq, kind FROM box_events ORDER BY seq").all(), [
     { seq: 1, kind: "snapshot-taken" },
     { seq: 2, kind: "identity-reset" },
     { seq: 3, kind: "enrolled-again" },
+  ]);
+});
+
+test("the box log's migration for transfers keeps every event and allows transferred", () => {
+  const root = tempDir("box-log-transfer");
+  const db = new Database(join(root, "data.db"));
+  migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS.slice(0, 5));
+  db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx1', 'thr', 'amber-fox', 1, 'enrolled-again', 'bb-box')").run();
+  assert.throws(() => db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who, agent) VALUES ('bx1', 'thr_two', 'amber-fox', 2, 'transferred', 'agent', 'thr')").run(), /CHECK constraint/);
+  assert.equal(migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS), 1);
+  db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who, agent) VALUES ('bx1', 'thr_two', 'amber-fox', 2, 'transferred', 'agent', 'thr')").run();
+  assert.deepEqual(db.prepare("SELECT seq, kind FROM box_events ORDER BY seq").all(), [
+    { seq: 1, kind: "enrolled-again" },
+    { seq: 2, kind: "transferred" },
   ]);
 });
 
@@ -994,7 +1009,7 @@ test("box_status counts every snapshot against the limit while naming only those
   const box = await readyBox(state);
   for (const name of ["a", "b", "c"]) await state.snapshots.take(COMMAND, box, standing(box), { name });
   const visitor: Caller = { is: "agent", threadId: "thr_visitor" };
-  const runsOn: Standing = { box: { id: box.id, threadId: THREAD }, runsOn: true };
+  const runsOn: Standing = { box: { id: box.id, threadId: THREAD, name: box.name }, runsOn: true };
   await state.snapshots.take(visitor, box, runsOn, { name: "mine" });
   const seen = state.snapshots.seen(visitor, runsOn);
   assert.deepEqual(seen.records.map((record) => record.name), ["mine"]);
@@ -1111,4 +1126,112 @@ test("a Docker box's marker holds the value its start saw, and a box whose start
   const oldBox = await readyBox(old);
   assert.ok(old.boxLogs.some((line) => line.startsWith(`Wrote no identity marker in box ${oldBox.name}`) && line.includes("this boot saw no value from bb-box")), old.boxLogs.join("\n"));
   assert.equal(oldBox.state, "ready");
+});
+
+test("a transfer is refused while a snapshot operation runs on the box, and the refusal names it", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  state.holds.step = "task";
+  const taking = state.snapshots.take(COMMAND, box, standing(box), { name: "held" }).catch((error: unknown) => error);
+  await untilHeld(state, taking);
+  const refused = await rejection(state.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND));
+  assert.equal(refused.code, "try_again");
+  assert.match(refused.message, new RegExp(`^Box ${box.name} is having a snapshot taken, so it stays with thread ${THREAD} for now\\.`));
+  await state.restart();
+  await taking;
+  state.holds.step = null;
+});
+
+test("a box's live snapshots follow it to the receiver under its new name, and a snapshot whose box record ended stays as it was", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  const kept = (await state.snapshots.take(COMMAND, box, standing(box), { name: "kept" })).snapshot!;
+  const ended = (await state.snapshots.take(COMMAND, box, standing(box), { name: "ended" })).snapshot!;
+  state.store.updateRecord(ended.id, { boxGone: { at: 1, how: "unknown" } });
+  const endedBefore = state.store.record(ended.id)!;
+  await state.boxes.settled(await state.boxes.acquire({ threadId: "thr_two", projectId: null, kind: "linux", name: box.name, who: BY_COMMAND }));
+  const answer = await state.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
+  assert.equal(answer.renamedFrom, box.name);
+  assert.deepEqual(state.store.record(kept.id)!.box, { ...kept.box, thread: "thr_two", name: answer.box.name });
+  assert.equal(state.store.record(kept.id)!.owner, kept.owner, "who it belongs to does not change");
+  assert.deepEqual(state.store.record(ended.id)!.box, endedBefore.box);
+});
+
+test("a snapshot take or restore that the giver asked for, run after the box changed hands, is refused", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  const target = (await state.snapshots.take(COMMAND, box, standing(box), { name: "before" })).snapshot!;
+  await state.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
+  const words = `Box ${box.name} was transferred to thread thr_two before this could run, so nothing was done. To act on it, run the command again with --thread thr_two.`;
+  assert.equal((await rejection(state.snapshots.take(COMMAND, box, standing(box), { name: "late" }))).message, words);
+  assert.equal((await rejection(state.snapshots.restore(COMMAND, box, standing(box), target.id))).message, words);
+  assert.deepEqual(state.store.records().map((record) => record.name), ["before"]);
+});
+
+test("a snapshot delete, keep or fork that the giver asked for, run after the box changed hands, is refused by the name the giver knew", async () => {
+  const state = armedWorld();
+  const box = await readyBox(state);
+  const target = (await state.snapshots.take(COMMAND, box, standing(box), { name: "before" })).snapshot!;
+  await state.boxes.settled(await state.boxes.acquire({ threadId: "thr_two", projectId: null, kind: "linux", name: box.name, who: BY_COMMAND }));
+  let reached = () => {};
+  let release = () => {};
+  const relabelReached = new Promise<void>((resolve) => (reached = resolve));
+  const relabelled = new Promise<void>((resolve) => (release = resolve));
+  state.backend.relabelGate = () => {
+    reached();
+    return relabelled;
+  };
+  const transferring = state.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
+  await relabelReached;
+  assert.notEqual(state.store.record(target.id)!.box.name, box.name, "the snapshot record has the receiver's name for the box before the relabel ends");
+  const queued = [
+    rejection(state.snapshots.delete(COMMAND, standing(box), target.id)),
+    rejection(state.snapshots.keep(COMMAND, standing(box), target.id, { days: 30 })),
+    rejection(state.snapshots.fork(COMMAND, box, standing(box), target.id)),
+    rejection(state.snapshots.take(COMMAND, box, standing(box), { name: "late" })),
+  ];
+  release();
+  const answer = await transferring;
+  const words = `Box ${box.name} was transferred to thread thr_two and renamed ${answer.box.name} there before this could run, so nothing was done. To act on it, run the command again with --thread thr_two and the name ${answer.box.name}.`;
+  const refusals = await Promise.all(queued);
+  assert.deepEqual(refusals.map((refused) => refused.message), [words, words, words, words]);
+  assert.equal(refusals[0]!.agentMessage, `Box ${box.name} was transferred to thread thr_two and renamed ${answer.box.name} there before this could run, so nothing was done. Ask thread thr_two to do it.`);
+  assert.deepEqual(state.store.records().map((record) => [record.name, record.keptUntil]), [["before", null]]);
+  assert.equal((await state.boxes.list("thr_two")).length, 2, "no fork was made");
+  assert.deepEqual(await state.boxes.list(THREAD), []);
+});
+
+test("a box's snapshot records name its new holder while the transfer still relabels the guest, so a bulk delete from the Snapshots tab then is not refused", async () => {
+  const state = armedWorld();
+  const box = await readyBox(state);
+  const target = (await state.snapshots.take(COMMAND, box, standing(box), { name: "before" })).snapshot!;
+  let reached = () => {};
+  let release = () => {};
+  const relabelReached = new Promise<void>((resolve) => (reached = resolve));
+  const relabelled = new Promise<void>((resolve) => (release = resolve));
+  state.backend.relabelGate = () => {
+    reached();
+    return relabelled;
+  };
+  const transferring = state.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
+  await relabelReached;
+  assert.equal(state.store.record(target.id)!.box.thread, "thr_two", "the record names the receiver before the relabel ends");
+  const bulk = bulkApply(state.snapshots, [target.id], "delete");
+  release();
+  await transferring;
+  const done = await bulk;
+  assert.deepEqual(done.refused, []);
+  assert.deepEqual(done.done.map((one) => one.words), ["Deleted."]);
+});
+
+test("the snapshot sweep gives a box's snapshot records its holder and name when a transfer did not", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  const taken = (await state.snapshots.take(COMMAND, box, standing(box), { name: "kept" })).snapshot!;
+  await state.boxes.settled(await state.boxes.acquire({ threadId: "thr_two", projectId: null, kind: "linux", name: box.name, who: BY_COMMAND }));
+  const answer = await state.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
+  state.store.updateRecord(taken.id, { box: taken.box });
+  assert.equal(state.store.record(taken.id)!.box.thread, THREAD);
+  await state.snapshots.sweep();
+  assert.deepEqual(state.store.record(taken.id)!.box, { ...taken.box, thread: "thr_two", name: answer.box.name });
 });

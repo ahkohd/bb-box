@@ -703,10 +703,17 @@ export class FakeBackend implements Backend {
 
   /** How long relabel takes. */
   relabelMs = 0;
+  relabelOnlyRunning = false;
+  relabelError: Error | null = null;
+  relabelGate: (() => Promise<void>) | null = null;
 
   async relabel(guest: Guest, box: BoxIdentity, from: string): Promise<void> {
+    await this.relabelGate?.();
+    const power = await this.power(guest);
+    if (this.relabelError) throw this.relabelError;
+    if (this.relabelOnlyRunning && power !== "running") throw new Error(`guest ${guest.ref} is ${power}, so it cannot be relabelled`);
     this.relabels.push({ boxId: box.boxId, threadId: box.threadId, name: box.name, from });
-    this.relabelPowers.push(await this.power(guest));
+    this.relabelPowers.push(power);
     // A timer can fire a little early by the wall clock, which core times it with.
     const end = Date.now() + this.relabelMs;
     while (Date.now() < end) await new Promise((resolve) => setTimeout(resolve, end - Date.now()));

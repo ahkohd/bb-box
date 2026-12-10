@@ -11,7 +11,7 @@ import type { TryResult } from "./bakes.ts";
 import type { Draft } from "../core/draft.ts";
 import type { ImageVersions, ImageView, OwnImagesOf } from "./images.ts";
 import { FOLLOWED } from "../backends/versions.ts";
-import { OPERATOR, RELEASE_OR_DELETE_KEPT, extraFeatures, forkedFromWords, isAcquiring, resizingWords, stopWords, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
+import { OPERATOR, RELEASE_OR_DELETE_KEPT, agentHolderWords, extraFeatures, holderWords, renamedWords, type TransferAnswer, forkedFromWords, isAcquiring, resizingWords, stopWords, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
 import type { ControlView } from "../core/control.ts";
 import type { Problem } from "../core/document.ts";
 import type { MovedCopy } from "../core/move.ts";
@@ -25,7 +25,8 @@ import { actionsOf, deviceModel, isTestOffer, listWords, platformWord, type Devi
 import { deviceStateWords } from "../core/device-settings.ts";
 import { inSlot, isSlotKind, placementOf, slotHostName, placementWords, rootRefusalWords, SHARED_HOSTS_OFF, SHARED_MACOS_DESKTOP_WORDS, SHARED_MACOS_WORDS, type SharedHosts, type SlotKind } from "../core/device-host.ts";
 import { offeredWords } from "../core/mac-capabilities.ts";
-import type { BoxLogView } from "../core/box-log.ts";
+import { KEPT_FOR_A_BOX_MS, eventSentence, type BoxEvent, type BoxLogView } from "../core/box-log.ts";
+import { byWords } from "../core/snapshot.ts";
 import type { Reach } from "../core/reach.ts";
 import { JOIN_TRIES, joiningWords } from "../core/join-tries.ts";
 import { unnamedProblems } from "./unshown-input.ts";
@@ -1065,6 +1066,49 @@ export function movedText(copy: MovedCopy): string {
   if (copy.notes.length) lines.push("", "Not carried over as they were:", ...copy.notes.map((note) => `- ${note}`));
   lines.push("", "bb box config migrated --json prints the values in full. --remove removes the copy.");
   return lines.join("\n");
+}
+
+export const RECENT_EVENTS = 5;
+
+export function eventLine(event: BoxEvent): string {
+  const when = new Date(event.at).toISOString().slice(0, 16).replace("T", " ");
+  return `${when} UTC: ${eventSentence(event, event.by.is === "unknown" ? null : byWords(event.by))}`;
+}
+
+export function historyText(box: Pick<BoxRecord, "name">, events: readonly BoxEvent[], most: number | null = null, total = events.length): string {
+  const days = Math.round(KEPT_FOR_A_BOX_MS / (24 * 60 * 60_000));
+  if (!events.length) return `Box ${box.name} has no events in its log. ${PRODUCT} keeps a box's events for ${days} days.`;
+  const newest = [...events].reverse();
+  const shown = most === null ? newest : newest.slice(0, most);
+  const earlier = total - shown.length;
+  return [
+    most === null ? `Box ${box.name}'s events, newest first:` : `Recent events, newest first:`,
+    ...shown.map((event) => `  ${eventLine(event)}`),
+    ...(earlier ? [`  ${earlier} earlier ${earlier === 1 ? "event is" : "events are"} in bb box history.`] : []),
+  ].join("\n");
+}
+
+export const TO_YOUR_MACHINES = "machines";
+
+function keptMachineEndsWords(box: Pick<BoxRecord, "name" | "threadId">): string {
+  return `It is released, disk and all, when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
+}
+
+export type TransferReader = "person" | "agent";
+
+function transferEndsWords(answer: TransferAnswer, reader: TransferReader): string {
+  const { box, from } = answer;
+  if (box.threadId === OPERATOR) return "No thread ending releases it now.";
+  if (!box.usersMachine) return `It is released when ${holderWords(box.threadId)} is archived or deleted, not with ${holderWords(from)}.`;
+  if (reader === "person") return keptMachineEndsWords(box);
+  return `It is one of the user's machines, and is released, disk and all, when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}.`;
+}
+
+export function transferWords(answer: TransferAnswer, reader: TransferReader): string {
+  const { box, from } = answer;
+  const holder = reader === "agent" ? agentHolderWords : holderWords;
+  const renamed = answer.renamedFrom && answer.renamedWhy ? ` ${renamedWords(answer.renamedFrom, answer.renamedWhy, box, holder)}` : "";
+  return `Box ${box.name} is now held by ${holder(box.threadId)}, from ${holder(from)}. Its disk, processes and snapshots are as they were.${renamed} ${transferEndsWords(answer, reader)}`;
 }
 
 /** What a release or stop did to the idle threads on a box: "" when there were none. */

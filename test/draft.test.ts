@@ -225,7 +225,7 @@ test("a box set up by hand: its packages, sources, npm globals, mise, Rust and u
   assert.equal(syntax.status, 0, syntax.stderr);
 });
 
-test("a box's scan leaves out the agent CLIs its image installed in the box user's home, after their own updaters moved them on (111)", () => {
+test("a box's scan leaves out the agent CLIs its image installed in the box user's home, after their own updaters moved them on (113)", () => {
   const record = tempDir("draft-image-record");
   const home = tempDir("draft-home");
   writeFileSync(join(record, "image.json"), "{}\n");

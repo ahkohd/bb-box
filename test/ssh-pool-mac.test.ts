@@ -108,7 +108,7 @@ test("init makes the first box user, hidden and in _developer, from the home tem
   assert.equal(count(personal, "launchctl kickstart"), 0);
 });
 
-test("init gives a free Mac's waiting box user the home template's agent CLIs again, replacing theirs, so a spare made before setup-mac.sh gets the new ones (111)", () => {
+test("init gives a free Mac's waiting box user the home template's agent CLIs again, replacing theirs, so a spare made before setup-mac.sh gets the new ones (113)", () => {
   const mac = readyMac();
   const template = join(mac.root, "usr/local/share/bb-box/home");
   const pi = ".local/lib/node_modules/@earendil-works/pi-coding-agent";
@@ -1390,7 +1390,7 @@ test("setup-mac.sh removes the root-owned agent CLIs once its spare iOS slots ha
   assertRootOwnedAgentClisKept(userNotMade, "for the box user the next setup makes");
 });
 
-test("setup-mac.sh gives the iOS slots' home the template's agent CLIs and .zshenv whenever it has one, even on a run that does not set up iOS slots (111)", () => {
+test("setup-mac.sh gives the iOS slots' home the template's agent CLIs and .zshenv whenever it has one, even on a run that does not set up iOS slots (113)", () => {
   const mac = setupMac();
   withSlots(mac, {});
   const slotHome = join(mac.root, "usr/local/share/bb-box/slot-home");
@@ -1423,7 +1423,7 @@ test("setup-mac.sh removes a pinned download's folder when the download fails, d
   }
 });
 
-test("setup-mac.sh keeps the root-owned agent CLIs while the real slots' helper is still making a spare's user, and removes them once that spare is ready (111)", () => {
+test("setup-mac.sh keeps the root-owned agent CLIs while the real slots' helper is still making a spare's user, and removes them once that spare is ready (113)", () => {
   const host = setupMac(fakeDeviceHost());
   assert.equal(host.run(["init"], "kept=yes\nahead=0\n").status, 0);
   assert.equal(host.run(["open"], "install=inst_a\nmost=12\nahead=0\nresetting-most=4\ndisk-reserve-gib=40\n").status, 0);
@@ -1446,7 +1446,7 @@ test("setup-mac.sh keeps the root-owned agent CLIs while the real slots' helper 
   assert.equal(readlinkSync(join(host.root, "Users/bbd-7/.local/bin/claude")), `../share/claude/versions/${CLAUDE}`);
 });
 
-test("setup-mac.sh keeps the iOS slots' home whole while it copies the new agent CLIs, so a slot made meanwhile copies a whole set (111)", async () => {
+test("setup-mac.sh keeps the iOS slots' home whole while it copies the new agent CLIs, so a slot made meanwhile copies a whole set (113)", async () => {
   const mac = setupMac();
   withSlots(mac, {});
   const slotHome = join(mac.root, "usr/local/share/bb-box/slot-home");
@@ -1480,7 +1480,7 @@ function templateWithClaude(mac: FakeMacos): void {
   writeFileSync(join(template, ".local/share/claude/versions/2.1.283"), "#!/bin/sh\n", { mode: 0o755 });
 }
 
-test("init refuses to give the waiting box user the template's agent CLIs through a home, .zshenv or folder on the way that is a link, so setup-mac.sh keeps the old copies (111)", () => {
+test("init refuses to give the waiting box user the template's agent CLIs through a home, .zshenv or folder on the way that is a link, so setup-mac.sh keeps the old copies (113)", () => {
   const plant = {
     home: (waiting: string, outside: string) => {
       renameSync(waiting, outside);
@@ -1512,7 +1512,7 @@ test("init refuses to give the waiting box user the template's agent CLIs throug
   }
 });
 
-test("a new box user's home is cloned from the template where APFS can, and copied where it cannot (111)", () => {
+test("a new box user's home is cloned from the template where APFS can, and copied where it cannot (113)", () => {
   const cloned = fakeMacos();
   assert.equal(cloned.helper(["init"]).status, 0);
   const template = `${cloned.root}/usr/local/share/bb-box/home/.`;
@@ -1525,7 +1525,7 @@ test("a new box user's home is cloned from the template where APFS can, and copi
   assert.equal(copied.file("/Users/bbx-0/.zshenv"), copied.file("/usr/local/share/bb-box/home/.zshenv"), "a plain copy where APFS cannot clone");
 });
 
-test("the Mac helper and the slots' helper replace the agent CLIs in a home with the same code (111)", () => {
+test("the Mac helper and the slots' helper replace the agent CLIs in a home with the same code (113)", () => {
   const shared = (script: string) => {
     const text = readFileSync(fileURLToPath(new URL(script, import.meta.url)), "utf8");
     return [/^AGENT_CLI_PARTS=.*$/m, /^linked_within\(\) \{\n[\s\S]*?\n\}$/m, /^replace_agent_clis\(\) \{\n[\s\S]*?\n\}$/m].map((pattern) => {

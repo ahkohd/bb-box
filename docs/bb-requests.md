@@ -1520,7 +1520,7 @@ through the form and on the command line.
 **What bb-box needs.** BB's provider CLI updates (Settings, Provider CLIs,
 "Update all", or `bb machine provider-cli install <machine> <provider>
 --action update`) keep the harnesses on long-lived boxes current. Since
-[111](decisions/111-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md)
+[113](decisions/113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md)
 the box user owns them, so the updates work. When one does not, a person
 needs to see it.
 

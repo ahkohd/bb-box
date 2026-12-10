@@ -6,7 +6,7 @@ import type { BoxPageState, Contract, ThreadOnBox } from "../plugin/contract.ts"
 import type { BoxView } from "../plugin/views.ts";
 import { Badge, boxTitleBadges, deviceModelOf, EmptyPanel, OPERATOR, osName, SETTINGS_PATH, StatusDot, systemName, useLive, useNow } from "./common.tsx";
 import { BoxGlyph } from "./glyphs.tsx";
-import { ThreadChips, threadName, threadTitle, WorkingMark } from "./thread-chips.tsx";
+import { THIS_BOX_THREAD, ThreadChips, threadName, threadTitle, WorkingMark } from "./thread-chips.tsx";
 import { JoinHelp, joinAdvice } from "./first-run.tsx";
 import { tryWords } from "../core/join-tries.ts";
 import { BoxMenu, type MenuAsk } from "./box-menu.tsx";
@@ -29,6 +29,7 @@ import { SnapshotNotices, SnapshotsCard, TakeSnapshotDialog, useSnapshotTitles }
 import { whenInSentence } from "./snapshot-words.ts";
 import { boxViews, viewGlyph, type ViewChoice } from "./view-bar.tsx";
 import { PRODUCT } from "./product.ts";
+import { BoxEvents, eventThreads } from "./box-events.tsx";
 import {
   acquireSteps,
   actorWords,
@@ -782,7 +783,7 @@ export function BoxPage({ route }: { route: BoxPageRoute }) {
   const [announced, setAnnounced] = useState("");
   const [takingSnapshot, setTakingSnapshot] = useState(false);
   const menuTrigger = useRef<HTMLButtonElement>(null);
-  const titles = useActorTitles(actorThreads(box), page?.thread ?? null);
+  const titles = useActorTitles([...actorThreads(box), ...eventThreads(page?.events)], page?.thread ?? null);
   const snapshotTitles = useSnapshotTitles(page?.snapshots);
   if (!page) return <Loading back={back} error={error} onRetry={refresh} skeleton={<BoxPageSkeleton />} />;
   if (!box) return <NotHere page={page} back={back} now={now} />;
@@ -863,6 +864,7 @@ export function BoxPage({ route }: { route: BoxPageRoute }) {
           <HowItStarted box={box} now={now} titles={titles} />
         </div>
       )}
+      {page.events?.length ? <BoxEvents key={box.id} boxId={box.id} events={page.events} total={page.eventsTotal ?? page.events.length} now={now} titles={titles} /> : null}
       {yours ? machineActions.dialogs : threadActions.dialogs}
       {takingSnapshot && snapshots?.offer ? <TakeSnapshotDialog box={box} view={snapshots} now={now} returnTo={menuTrigger} onClose={() => setTakingSnapshot(false)} onChanged={refreshAll} /> : null}
     </PageFrame>
@@ -871,7 +873,7 @@ export function BoxPage({ route }: { route: BoxPageRoute }) {
 
 function useActorTitles(threadIds: readonly string[], holder: ThreadOnBox | null): ThreadTitles {
   const fetched = useThreadTitles(threadIds.filter((id) => id !== holder?.id));
-  return holder ? { ...fetched, [holder.id]: threadName(holder) } : fetched;
+  return holder ? { ...fetched, [holder.id]: threadName(holder) ?? THIS_BOX_THREAD } : fetched;
 }
 
 function actorThreads(box: BoxView | null): string[] {

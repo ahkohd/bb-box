@@ -769,7 +769,7 @@ function homeTools(): HomeTools {
   };
 }
 
-test("install-home-tools.sh installs Claude Code, Codex and Pi in the box user's home, in the layouts their own updaters use (111)", () => {
+test("install-home-tools.sh installs Claude Code, Codex and Pi in the box user's home, in the layouts their own updaters use (113)", () => {
   const tools = homeTools();
   const first = tools.install(tools.pins("2.1.283"));
   assert.equal(first.status, 0, String(first.stderr));
@@ -826,7 +826,7 @@ test("install-home-tools.sh refuses a Codex package that lacks codex-code-mode-h
   assert.equal(existsSync(join(tools.home, ".local/bin/codex")), false);
 });
 
-test("install-tools.sh removes the root-owned copies and links an older image has of the tools now in the box user's home (111)", () => {
+test("install-tools.sh removes the root-owned copies and links an older image has of the tools now in the box user's home (113)", () => {
   const root = tempDir("root-owned-copies");
   const artifacts = join(root, "artifacts");
   const prefix = join(root, "prefix");
@@ -877,7 +877,7 @@ test("Windows scripts install Codex's complete package and check codex-code-mode
   assert.match(check, /Check 'Codex code-mode host beside codex'[\s\S]*codex-code-mode-host\.exe/);
 });
 
-test("Windows images install Claude Code, Codex and Pi as the box user, where their updaters look, and drop the machine PATH's copies (111)", () => {
+test("Windows images install Claude Code, Codex and Pi as the box user, where their updaters look, and drop the machine PATH's copies (113)", () => {
   const firstLogon = readFileSync(join(SETUP, "proxmox-qemu", "answer", "bb-box", "firstlogon.ps1"), "utf8");
   const refresh = readFileSync(join(SETUP, "windows", "refresh.ps1"), "utf8");
   const check = readFileSync(join(SETUP, "windows", "check.ps1"), "utf8");
@@ -908,7 +908,7 @@ test("Windows images install Claude Code, Codex and Pi as the box user, where th
   assert.match(check, /Check "Claude Code, Codex and Pi are the box user's own"[\s\S]*StartsWith\("\$env:USERPROFILE\\"[\s\S]*\\bb-box-tools\\\\\(claude\|codex\|pi\)/);
 });
 
-test("refresh.ps1 reads no version for Claude Code, Codex or Pi while the machine-wide copy is there, so a refresh moves an image whose pins did not change to the box user's copies (111)", (t) => {
+test("refresh.ps1 reads no version for Claude Code, Codex or Pi while the machine-wide copy is there, so a refresh moves an image whose pins did not change to the box user's copies (113)", (t) => {
   if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
   const root = tempDir("refresh-versions");
   const machineTools = join(root, "bb-box-tools");
@@ -1110,7 +1110,7 @@ function oldCodexRelease(layout: ReturnType<typeof windowsCodexLayout>) {
   copyFileSync(sleeper, join(layout.visible, "codex.exe"));
 }
 
-test("home-tools.ps1 stops a Codex started through Codex's own bin, as well as one started from its release, before it replaces that release (111)", (t) => {
+test("home-tools.ps1 stops a Codex started through Codex's own bin, as well as one started from its release, before it replaces that release (113)", (t) => {
   if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
   const layout = windowsCodexLayout("home-tools-codex-stop");
   oldCodexRelease(layout);
@@ -1131,7 +1131,7 @@ test("home-tools.ps1 stops a Codex started through Codex's own bin, as well as o
   assert.equal(readFileSync(join(layout.release, "bin", "codex-code-mode-host.exe"), "utf8"), "the new host\n");
 });
 
-test("home-tools.ps1 fails, and never leaves the new Codex inside the old, when it cannot remove the release it replaces (111)", { skip: process.getuid?.() === 0 ? "root can remove what the test protects" : false }, (t) => {
+test("home-tools.ps1 fails, and never leaves the new Codex inside the old, when it cannot remove the release it replaces (113)", { skip: process.getuid?.() === 0 ? "root can remove what the test protects" : false }, (t) => {
   if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
   const layout = windowsCodexLayout("home-tools-codex-held");
   oldCodexRelease(layout);
@@ -1150,7 +1150,7 @@ test("home-tools.ps1 fails, and never leaves the new Codex inside the old, when 
   }
 });
 
-test("Codex's script for elevated sessions runs the release current names, with its arguments, piped input and exit code (111)", (t) => {
+test("Codex's script for elevated sessions runs the release current names, with its arguments, piped input and exit code (113)", (t) => {
   if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
   const layout = windowsCodexLayout("home-tools-codex-elevated");
   const installed = runCodexInstall(layout, ["Install-CodexStandalone | Out-Null"]);

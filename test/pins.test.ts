@@ -153,7 +153,7 @@ test("a tool whose upstream lacks one family's asset keeps its pin everywhere, s
   assert.match(run.kept[0]!, new RegExp(`^codex stays at ${codex.version.replaceAll(".", "\\.")} in 7 places: upstream could not be read: .*has no asset ${missing.replaceAll(".", "\\.")} with a SHA-256\\.$`));
 });
 
-test("pi moves to npm's tarball in every file, with its SHA-256 and npm's SHA-512 integrity in the Linux pins' source, and keeps where it installs (111)", async () => {
+test("pi moves to npm's tarball in every file, with its SHA-256 and npm's SHA-512 integrity in the Linux pins' source, and keeps where it installs (113)", async () => {
   const setup = copyOfPins();
   const run = await refreshPins(setup, { fetch: upstream(), verify: trusting, wait: noWait, now: NOW });
   assert.deepEqual(run.kept, []);

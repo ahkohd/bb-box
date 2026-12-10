@@ -145,7 +145,7 @@ start, stop, resize and release go on (see [Decided during unit
 | `name` | text, at most 60 characters, unique per box | "before the migration" | given, or the time ("Thu 10:42"); a repeat gets " (2)" |
 | `note` | text, at most 1 KB, or null | | |
 | `takenAt`, `capturedAt`, `tookMs` | times; duration | 10:42:07; 10:42:07; 680 ms | `capturedAt` is the moment the state is from, which can be earlier than the take (boat's background capture) |
-| `by` | an `Actor`, as the box log's | the agent in "Fix the sign-in flow" | |
+| `by` | an `Actor`, as the box log's | the agent in the thread "Fix the sign-in flow" | |
 | `scope` | `box` or `device` | `box` | `device`: an Android emulator's own snapshot, which restores the device and nothing else in the box |
 | `holds` | `disk` or `disk-and-memory` | `disk` | what a restore brings back; a held copy holds the disk only |
 | `excludes` | words, or null | "/tmp, caches, SSH host keys" | from the backend; shown in the restore dialog |

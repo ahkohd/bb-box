@@ -22,7 +22,7 @@
 #   shares)
 # - installs the agent CLIs BB runs threads with, Claude Code, Codex and Pi,
 #   pinned as the Linux images pin them (#561), in the box users' home
-#   template and the iOS slots' home (111)
+#   template and the iOS slots' home (113)
 # - builds bb-box-stream, each box's desktop as video (060), with swiftc
 # - clears BB's daemon lock and PID file in box homes at boot (017)
 # - keeps the Mac awake, starts it after a power failure, and turns off

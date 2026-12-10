@@ -77,7 +77,7 @@ test("machine slot keep-app copies BB's app from the home of the user who runs i
   assert.equal(host.file("/usr/local/share/bb-box/slot-home/.bb-machines/bb.example.com/host-artifact.sha256"), `${digest}\n`);
 });
 
-test("refresh-homes gives the spare slots' users the slots' home agent CLIs and .zshenv, replacing what they had, and leaves the slots boxes hold or wait for as they are (111)", () => {
+test("refresh-homes gives the spare slots' users the slots' home agent CLIs and .zshenv, replacing what they had, and leaves the slots boxes hold or wait for as they are (113)", () => {
   const host = opened();
   const [ready, making, held, releasing] = [made(host), made(host), made(host), made(host)];
   assert.equal(host.run(["claim", held], SLOT_CLAIM()).status, 0);
@@ -136,7 +136,7 @@ function slotHomeWithClaude(host: FakeDeviceHost): void {
 const slotHomeOf = (host: FakeDeviceHost, id: string) => join(host.root, "Users", `bbd-${id}`);
 const COULD_NOT_REFRESH = (host: FakeDeviceHost, id: string) => `Could not give slot ${id}'s user the agent CLIs in ${host.root}/${SLOT_HOME}.`;
 
-test("refresh-homes reports a spare whose user is still being made, and refuses a home, .zshenv or folder on the way that is a link, so setup-mac.sh keeps the old copies (111)", () => {
+test("refresh-homes reports a spare whose user is still being made, and refuses a home, .zshenv or folder on the way that is a link, so setup-mac.sh keeps the old copies (113)", () => {
   const host = opened();
   const [fine, linkedHome, linkedZshenv, linkedShare] = [made(host), made(host), made(host), made(host)];
   inHelper(host, 'lock_host 60; echo 21 | put "$HOST/generation"; new_slot 20 8 "" host ""; new_slot 21 9 "" host ""');
@@ -166,7 +166,7 @@ test("refresh-homes reports a spare whose user is still being made, and refuses 
   assert.equal(readlinkSync(join(slotHomeOf(host, fine), ".local/bin/claude")), "../share/claude/versions/2.1.283");
 });
 
-test("refresh-homes exits 1, naming the slot, when it cannot copy the agent CLIs into a spare's home (111)", () => {
+test("refresh-homes exits 1, naming the slot, when it cannot copy the agent CLIs into a spare's home (113)", () => {
   const host = opened();
   const ready = made(host);
   slotHomeWithClaude(host);
@@ -189,7 +189,7 @@ function lockWaiter(pid: number): boolean {
   return false;
 }
 
-test("refresh-homes waits for the host's lock, so a spare a claim takes meanwhile is left as its box has it (111)", async () => {
+test("refresh-homes waits for the host's lock, so a spare a claim takes meanwhile is left as its box has it (113)", async () => {
   const host = opened();
   const ready = made(host);
   slotHomeWithClaude(host);
