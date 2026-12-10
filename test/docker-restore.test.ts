@@ -472,7 +472,7 @@ test("Docker counts a restored container as the box's own when its box is not na
 
 test("Docker blanks in a snapshot image every label BB Box gives a box's container", () => {
   const settings: BoxContainerSettings = {
-    box: { boxId: "bx1", threadId: "thr_1", name: "amber-fox", kind: "linux", createdAt: 1, size: { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "shared" } } as never,
+    box: { boxId: "bx1", threadId: "thr_1", name: "amber-fox", kind: "linux", createdAt: 1, usersMachine: true, size: { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "shared" } } as never,
     installId: "test",
     name: "bbbox-bx1",
     image: "bbbox/linux:1",

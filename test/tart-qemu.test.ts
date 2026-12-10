@@ -311,7 +311,7 @@ test("acquires a Windows box: an owner file, an overlay on the image's build, tw
     address: null,
     size: { ...SMALL, diskGiB: 64 },
     data: guest.data,
-    owner: { boxId: box.boxId, threadId: "thr_abc123", name: box.name, kind: KIND, createdAt: 1_790_000_000_000 },
+    owner: { boxId: box.boxId, threadId: "thr_abc123", name: box.name, kind: KIND, createdAt: 1_790_000_000_000, usersMachine: false },
     power: "running",
   });
 

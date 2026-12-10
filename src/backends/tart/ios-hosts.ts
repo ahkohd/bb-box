@@ -984,7 +984,7 @@ export class IosHosts implements SlotLender {
         if (!placement || line.is !== "held") continue;
         held.push({
           ...this.#slotGuest(owner.mac, owner.vm, address, claim.box, placement, claim.slot),
-          owner: { boxId: claim.box, threadId: claim.thread ?? "", name: claim.name, kind: claim.kind, createdAt: claim.created },
+          owner: { boxId: claim.box, threadId: claim.thread ?? "", name: claim.name, kind: claim.kind, createdAt: claim.created, usersMachine: false },
           power: running ? "running" : "stopped",
         });
       }

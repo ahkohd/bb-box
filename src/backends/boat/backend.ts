@@ -73,6 +73,7 @@ export const LABELS = {
   name: "bbbox-name",
   kind: "bbbox-kind",
   created: "bbbox-created",
+  usersMachine: "bbbox-users-machine",
   role: "bbbox-role",
   key: "bbbox-key",
   guest: "bbbox-guest",
@@ -119,6 +120,7 @@ const IDENTITY_DECIDED: ReadonlySet<string> = new Set(["off", "kept", "unarmed",
 const FORK_IDENTITY_DECIDED: ReadonlySet<string> = new Set(["kept", "reset"]);
 const FORK_IDENTITY_REFUSED: ReadonlySet<string> = new Set(["off", "unarmed"]);
 const NAME_PREFIX = "bb-box:";
+const USERS_MACHINE_MARK = "users-machine:";
 const MIB_PER_GB = 1024;
 const RESIZING: Resizing = { cores: "restart", memory: "restart", disk: "restart", shrinks: true };
 const RESTART_SECONDS: Readonly<Record<BoatKind, number>> = { linux: 60, "linux-desktop-cpu": 150, android: 300 };
@@ -319,14 +321,16 @@ export function identityEnv(boxId: string): Readonly<Record<string, string>> {
   return { [IDENTITY_VARIABLE]: boxId };
 }
 
-export function sandboxName(box: Pick<BoxIdentity, "threadId" | "name">): string {
-  return `${NAME_PREFIX}${box.threadId}:${box.name}`.slice(0, 120);
+export function sandboxName(box: Pick<BoxIdentity, "threadId" | "name" | "usersMachine">): string {
+  return `${NAME_PREFIX}${box.usersMachine ? USERS_MACHINE_MARK : ""}${box.threadId}:${box.name}`.slice(0, 120);
 }
 
 export function ownerOf(sandbox: Sandbox): BoxOwner | null {
   const boxId = sandbox.labels[LABELS.box];
   if (!boxId) return null;
-  const renamed = sandbox.name.startsWith(NAME_PREFIX) ? sandbox.name.slice(NAME_PREFIX.length) : null;
+  const named = sandbox.name.startsWith(NAME_PREFIX) ? sandbox.name.slice(NAME_PREFIX.length) : null;
+  const namedUsersMachine = !!named?.startsWith(USERS_MACHINE_MARK);
+  const renamed = namedUsersMachine ? named!.slice(USERS_MACHINE_MARK.length) : named;
   const at = renamed?.indexOf(":") ?? -1;
   const threadId = renamed && at > 0 ? renamed.slice(0, at) : sandbox.labels[LABELS.thread];
   if (!threadId) return null;
@@ -337,6 +341,7 @@ export function ownerOf(sandbox: Sandbox): BoxOwner | null {
     name: renamed && at > 0 ? renamed.slice(at + 1) : (sandbox.labels[LABELS.name] ?? null),
     kind: sandbox.labels[LABELS.kind] ?? null,
     createdAt: Number.isFinite(created) ? created : null,
+    usersMachine: renamed && at > 0 ? namedUsersMachine : sandbox.labels[LABELS.usersMachine] === "true",
   };
 }
 
@@ -1325,6 +1330,7 @@ export class BoatBackend implements Backend {
       [LABELS.name]: box.name.slice(0, 256),
       [LABELS.kind]: kind,
       [LABELS.created]: String(box.createdAt),
+      ...(box.usersMachine ? { [LABELS.usersMachine]: "true" } : {}),
     };
   }
 

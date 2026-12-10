@@ -1836,7 +1836,7 @@ export class ProxmoxLxcBackend implements Backend {
       .filter((guest) => guest.type === "lxc" && this.#inRange(guest.vmid) && guest.tags.includes(install) && (isHeldCopy(guest.tags) || isEarlierGuest(guest.tags)))
       .flatMap((guest): KeptGuest[] => {
         const tags = copyTags(guest.tags);
-        const owner = ownerFromTags(guest.tags, guest.name || null) ?? (tags.box ? { boxId: tags.box, threadId: "unknown", name: null, kind: tags.kind, createdAt: null } : null);
+        const owner = ownerFromTags(guest.tags, guest.name || null) ?? (tags.box ? { boxId: tags.box, threadId: "unknown", name: null, kind: tags.kind, createdAt: null, usersMachine: false } : null);
         if (!owner) return [];
         const where = isHeldCopy(guest.tags) ? "held-copy" : "earlier";
         return [{ guest: this.#guest(guest.node || api.node, guest.vmid, templateFromTags(guest.tags), owner.boxId), owner, where, snapshot: tags.snapshot, takenAt: tags.takenAt, kept: tags.kept, template: guest.template, forkSafe: tags.forkSafe }];

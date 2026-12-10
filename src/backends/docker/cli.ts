@@ -46,6 +46,7 @@ export const LABELS = {
   name: "bbbox.name",
   kind: "bbbox.kind",
   created: "bbbox.created",
+  usersMachine: "bbbox.users-machine",
   /** The CDI device of a GPU desktop. */
   gpu: "bbbox.gpu",
   gpuCard: "bbbox.gpu-card",

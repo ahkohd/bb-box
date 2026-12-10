@@ -30,7 +30,7 @@ import { wantsDevice, type ClaimSwitch } from "./devices.ts";
 import { captionDeviceRecording, deviceClipWords, fetchedWords, readyClipFfmpeg, recordsDevice, startDeviceRecording, stopDeviceRecording, type DeviceRecordDeps } from "./record-device.ts";
 import type { BbBox } from "./setup.ts";
 import { snapshotStatusLine } from "./snapshot-words.ts";
-import { adminText, boxDetail, historyText, RECENT_EVENTS, transferWords, TO_YOUR_MACHINES, deviceLines, devicesText, joinAgainWords, placementText, kindResizeText, kindSnapshotText, resizeText, dockerText, boxLine, boxSize, draftText, idleWords, imagesText, next, startingWords, tryText, type KindView } from "./views.ts";
+import { adminText, boxDetail, eventForAgent, historyText, RECENT_EVENTS, transferWords, TO_YOUR_MACHINES, deviceLines, devicesText, joinAgainWords, placementText, kindResizeText, kindSnapshotText, resizeText, dockerText, boxLine, boxSize, draftText, idleWords, imagesText, next, startingWords, tryText, type KindView } from "./views.ts";
 
 /** Output kept per stream; beyond it, the head and tail are kept. */
 import { PRODUCT } from "../brand.ts";
@@ -787,7 +787,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const grants = await boxes.grants(box, signal);
         if (box.state === "ready") await app.devices.freshSettings(box);
         const read = app.boxLog.newestEvents(box.id, RECENT_EVENTS);
-        const events = (read?.events ?? []).map((event) => (event.words && !mayReadEvent(caller, standing, event) ? { ...event, words: null } : event));
+        const events = (read?.events ?? []).map((event) => (event.words && !mayReadEvent(caller, standing, event) ? { ...event, words: null } : eventForAgent(event)));
         const recent = read && events.length ? `\n${historyText(box, events, RECENT_EVENTS, read.total)}` : "";
         return `${boxDetail(seenByAgent(box), app.control(box))}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
       } catch (error) {

@@ -72,6 +72,7 @@ export const LABELS = {
   name: "bbbox-name",
   kind: "bbbox-kind",
   created: "bbbox-created",
+  usersMachine: "bbbox-users-machine",
   role: "bbbox-role",
 } as const;
 
@@ -802,6 +803,7 @@ export class NamespaceBackend implements Backend {
               name: instance.labels[LABELS.name] ?? null,
               kind: instance.labels[LABELS.kind] ?? null,
               createdAt: Number.isFinite(created) ? created : null,
+              usersMachine: instance.labels[LABELS.usersMachine] === "true",
             }
           : null;
       const shape = instance.shape ? { cores: instance.shape.cores, memoryGB: Math.round(instance.shape.memoryMiB / MIB_PER_GB) } : null;
@@ -1172,6 +1174,7 @@ export class NamespaceBackend implements Backend {
       [LABELS.name]: box.name,
       [LABELS.kind]: kind,
       [LABELS.created]: String(box.createdAt),
+      ...(box.usersMachine ? { [LABELS.usersMachine]: "true" } : {}),
     };
   }
 

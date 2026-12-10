@@ -191,7 +191,7 @@ test("release deletes the sandbox with boat's confirmation, and again is nothing
   assert.equal(await backend.power(guest), "running");
   const held = await backend.held();
   assert.equal(held.length, 1, "templates are not boxes");
-  assert.deepEqual(held[0]!.owner, { boxId: "b1", threadId: "thr_1", name: "box-b1", kind: "linux", createdAt: Date.parse("2030-01-01T00:00:00Z") });
+  assert.deepEqual(held[0]!.owner, { boxId: "b1", threadId: "thr_1", name: "box-b1", kind: "linux", createdAt: Date.parse("2030-01-01T00:00:00Z"), usersMachine: false });
   await backend.relabel(guest, { ...box("b1"), threadId: "thr_2", name: "kept" }, "thr_1");
   assert.equal((await backend.held())[0]!.owner?.threadId, "thr_2");
   assert.equal((await backend.held())[0]!.owner?.name, "kept");
@@ -1177,6 +1177,18 @@ test("a boat box is resized by starting it again on a machine of the new size, a
   await backend.resize(guest, "linux", { cores: 2, memoryMiB: 4096, diskGiB: null }, { restart: true }, signal());
   assert.equal(made.type, "small");
   assert.equal(made.state, "archived", "a stopped box is stopped again at its new size");
+});
+
+test("a box that becomes one of the user's machines held by a thread carries that mark in its sandbox's name and labels, and loses it at the next relabel (#1540)", async () => {
+  const { fake, backend } = setup();
+  const guest = await backend.acquire({ ...box("b1"), usersMachine: true }, null, hooks().hooks, signal());
+  const made = fake.sandboxes.get(String(guest.data?.sandbox))!;
+  assert.equal(made.labels[LABELS.usersMachine], "true");
+  assert.equal((await backend.held())[0]!.owner?.usersMachine, true);
+  await backend.relabel(guest, { ...box("b1"), threadId: "operator", name: "build-1" }, "box-b1");
+  assert.deepEqual([(await backend.held())[0]!.owner?.threadId, (await backend.held())[0]!.owner?.name, (await backend.held())[0]!.owner?.usersMachine], ["operator", "build-1", false]);
+  await backend.relabel(guest, { ...box("b1"), threadId: "thr_2", name: "build-1", usersMachine: true }, "build-1");
+  assert.deepEqual([(await backend.held())[0]!.owner?.threadId, (await backend.held())[0]!.owner?.name, (await backend.held())[0]!.owner?.usersMachine], ["thr_2", "build-1", true]);
 });
 
 test("boat's template sets its base image's own Claude Code, Codex and Pi aside, so they never shadow the box user's (113)", () => {

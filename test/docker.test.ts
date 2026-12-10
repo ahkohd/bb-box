@@ -662,7 +662,7 @@ test("holds only this install's containers, with their owners and power", async 
   assert.deepEqual(held, [
     {
       ...guest,
-      owner: { boxId: box.boxId, threadId: box.threadId, name: box.name, kind: "linux", createdAt: box.createdAt },
+      owner: { boxId: box.boxId, threadId: box.threadId, name: box.name, kind: "linux", createdAt: box.createdAt , usersMachine: false },
       power: "running",
     },
   ]);
@@ -2075,4 +2075,17 @@ test("docker.image-storage warns on low disk, reports cache read failure as deta
     }),
     /cancelled/,
   );
+});
+
+test("a box that becomes one of the user's machines held by a thread carries that mark through a relabel, and loses it at the next one (#1540)", async () => {
+  const { backend } = setup();
+  const box = identity();
+  const guest = await backend.acquire({ ...box, usersMachine: true }, null, hooks().hooks, signal());
+  const usersMachine = async () => (await backend.held()).find((held) => held.ref === guest.ref)?.owner?.usersMachine;
+  assert.equal(await usersMachine(), true);
+  await backend.relabel(guest, { ...box, threadId: "operator", name: "build-1" });
+  assert.equal(await usersMachine(), false);
+  await backend.relabel(guest, { ...box, threadId: "thr_next", name: "build-1", usersMachine: true });
+  assert.equal(await usersMachine(), true);
+  await backend.release(guest, releasing);
 });

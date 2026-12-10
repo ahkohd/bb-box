@@ -357,6 +357,7 @@ function sizeOf(container: ContainerInfo): MachineSize | null {
 interface Relabelled {
   readonly threadId: string;
   readonly name: string;
+  readonly usersMachine?: boolean;
 }
 
 type RelabelRecord = Relabelled & { readonly writtenUnder: DockerDaemonIdentity };
@@ -393,6 +394,7 @@ function ownerOf(labels: Readonly<Record<string, string>>): BoxOwner | null {
     name: labels[LABELS.name] || null,
     kind: labels[LABELS.kind] || null,
     createdAt: Number.isFinite(created) && created > 0 ? created : null,
+    usersMachine: labels[LABELS.usersMachine] === "true",
   };
 }
 
@@ -927,7 +929,7 @@ export class DockerBackend implements Backend {
     const here = await this.#relabelKey(container.id, signal);
     if (here) {
       const stored = await this.#storageOfEveryBackend.get<RelabelRecord>(here.key).catch(() => undefined);
-      if (stored?.threadId && stored.name && sameDaemon(stored.writtenUnder, here.info)) return { threadId: stored.threadId, name: stored.name };
+      if (stored?.threadId && stored.name && sameDaemon(stored.writtenUnder, here.info)) return { threadId: stored.threadId, name: stored.name, usersMachine: stored.usersMachine === true };
     }
     const legacy = await this.#context.storage.get<Relabelled>(relabelKey(container.name)).catch(() => undefined);
     if (!legacy?.threadId || !legacy.name) return undefined;
@@ -1749,7 +1751,7 @@ export class DockerBackend implements Backend {
     if (!found) return;
     const writtenUnder = await this.#writtenUnder(signal);
     const relabel = await this.#relabelKey(found.id, signal);
-    if (relabel) await this.#storageOfEveryBackend.set(relabel.key, { threadId: box.threadId, name: box.name, writtenUnder });
+    if (relabel) await this.#storageOfEveryBackend.set(relabel.key, { threadId: box.threadId, name: box.name, ...(box.usersMachine ? { usersMachine: true } : {}), writtenUnder });
     await this.#context.storage.delete(relabelKey(guest.ref)).catch(() => undefined);
     await this.#context.storage.delete(relabelKey(found.name)).catch(() => undefined);
   }
@@ -2053,7 +2055,7 @@ export class DockerBackend implements Backend {
           size: sizeOf(container),
           data: dataOf(container, card, part?.part ?? "none"),
           ...(card && part ? { claim: claimOf(card, part.part, part.generation) } : {}),
-          owner: owner && relabelled ? { ...owner, threadId: relabelled.threadId, name: relabelled.name } : owner,
+          owner: owner && relabelled ? { ...owner, threadId: relabelled.threadId, name: relabelled.name, usersMachine: relabelled.usersMachine === true } : owner,
           power: powerOf(container.status),
         };
       }),

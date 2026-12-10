@@ -215,6 +215,7 @@ export const LABELS = {
   name: "bbbox.name",
   kind: "bbbox.kind",
   created: "bbbox.created",
+  usersMachine: "bbbox.users-machine",
   /** On a refresh's trial box: the install's ID, so no sweep takes it. */
   imageBox: "bbbox.image-box",
   /** On a builder microVM (#build): the install's ID. */
@@ -355,6 +356,7 @@ function ownerOf(labels: Readonly<Record<string, string>>): BoxOwner | null {
     name: labels[LABELS.name] || null,
     kind: labels[LABELS.kind] || null,
     createdAt: Number.isFinite(created) && created > 0 ? created : null,
+    usersMachine: labels[LABELS.usersMachine] === "true",
   };
 }
 
@@ -1407,6 +1409,7 @@ export class MsbBackend implements Backend {
       [LABELS.name]: box.name,
       [LABELS.kind]: box.kind,
       [LABELS.created]: String(box.createdAt),
+      ...(box.usersMachine ? { [LABELS.usersMachine]: "true" } : {}),
     };
   }
 
@@ -1577,7 +1580,7 @@ export class MsbBackend implements Backend {
     if (!found) return;
     // A running box's labels change only with --next-start or --restart: without them msb applies nothing and still exits 0.
     // --next-start changes the labels msb lists and inspects at once, and the running box's at its next start.
-    await this.#cli.ok(["modify", guest.ref, "--label", `${LABELS.thread}=${box.threadId}`, "--label", `${LABELS.name}=${box.name}`, "--next-start"], { timeoutMs: 30_000, signal });
+    await this.#cli.ok(["modify", guest.ref, "--label", `${LABELS.thread}=${box.threadId}`, "--label", `${LABELS.name}=${box.name}`, "--label", `${LABELS.usersMachine}=${box.usersMachine ? "true" : "false"}`, "--next-start"], { timeoutMs: 30_000, signal });
   }
 
   /**

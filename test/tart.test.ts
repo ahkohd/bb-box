@@ -759,7 +759,7 @@ test("a new instance on empty storage finds this install's VMs and their owners,
   const held = await fresh.held();
   assert.deepEqual(
     held.map((entry) => ({ ref: entry.ref, host: entry.host, owner: entry.owner, power: entry.power, data: entry.data })),
-    [{ ref: guest.ref, host: "mac1", owner: { boxId: box.boxId, threadId: box.threadId, name: box.name, kind: box.kind, createdAt: box.createdAt }, power: "running", data: { box: box.boxId } }],
+    [{ ref: guest.ref, host: "mac1", owner: { boxId: box.boxId, threadId: box.threadId, name: box.name, kind: box.kind, createdAt: box.createdAt , usersMachine: false }, power: "running", data: { box: box.boxId } }],
   );
   // To this install the other's VM does not exist, and it is left alone.
   assert.equal(await fresh.power(theirs), null);
@@ -1582,4 +1582,17 @@ test("image-storage.<mac> reports Tart images, cached OCI bases, free disk again
   assert.equal(lowCheck.status, "warn");
   assert.match(lowCheck.detail, /80 GiB free \(30 GiB beyond the 50 GiB reserve\), below the 60 GiB a build needs/);
   assert.match(lowCheck.fix ?? "", /prune old cached OCI bases with tart prune --entries caches/);
+});
+
+test("a VM that becomes one of the user's machines held by a thread carries that mark in its owner file, and loses it at the next relabel (#1540)", async () => {
+  const { backend } = setup();
+  const box = identity("macos-desktop", "spare");
+  const guest = await backend.acquire(box, null, hooks().hooks, signal());
+  const usersMachine = async () => (await backend.held()).find((held) => held.ref === guest.ref)?.owner?.usersMachine;
+  assert.equal(await usersMachine(), false);
+  await backend.relabel(guest, { ...box, threadId: "thr_next", usersMachine: true }, box.name, signal());
+  assert.equal(await usersMachine(), true);
+  await backend.relabel(guest, { ...box, threadId: "operator" }, box.name, signal());
+  assert.equal(await usersMachine(), false);
+  await backend.release(guest, releasing);
 });

@@ -323,7 +323,7 @@ test("acquire claims the VMID before it clones, then configures and starts the b
   const tags = parseTags(vm.config.tags);
   assert.deepEqual(tags.slice(0, 2), ["bb-box", "install.test"]);
   assert.equal(tags.at(-1), "template.9104");
-  assert.deepEqual(ownerFromTags(tags), { boxId: box.boxId, threadId: box.threadId, name: null, kind: KIND, createdAt: box.createdAt });
+  assert.deepEqual(ownerFromTags(tags), { boxId: box.boxId, threadId: box.threadId, name: null, kind: KIND, createdAt: box.createdAt, usersMachine: false });
   assert.equal(installFromDescription(vm.config.description), "test", "the clone's description names the install");
   assert.equal(ownerFromDescription(vm.config.description)?.boxId, box.boxId);
 
@@ -997,7 +997,7 @@ test("a claim resumes a warm VM as the box, gives it the box's tags and name, se
   assert.ok(parseTags(String(relabelled?.params.tags)).includes("bb-box-starting"), "kept as the claim relabels it");
   assert.equal(vm.config.cpuunits, undefined);
   assert.equal(tags.includes("bb-box-starting"), false);
-  assert.deepEqual(ownerFromTags(tags), { boxId: box.boxId, threadId: box.threadId, name: null, kind: KIND, createdAt: box.createdAt });
+  assert.deepEqual(ownerFromTags(tags), { boxId: box.boxId, threadId: box.threadId, name: null, kind: KIND, createdAt: box.createdAt, usersMachine: false });
   assert.equal(tags.at(-1), "template.9104");
   assert.equal(ownerFromDescription(vm.config.description)?.boxId, box.boxId);
   const ms = Number(/FromUnixTimeMilliseconds\((\d+)\)/.exec(readFileSync(join(ssh.home("192.0.2.150"), "clock"), "utf8"))?.[1]);
@@ -2256,4 +2256,20 @@ test("Windows capture clears the static IPv4 address and boot log before templat
   assert.equal(failing.proxmox.calls.filter((call) => call.path === "/nodes/pve/qemu/9700/status/shutdown").length, 0);
   assert.equal(failing.proxmox.guests.get(9700)!.status, "running");
   assert.equal(failing.proxmox.guests.get(9700)!.template, false);
+});
+
+test("a guest that becomes one of the user's machines held by a thread carries that mark in its tags, its description and held, and loses it at the next relabel (#1540)", async () => {
+  const { backend, proxmox } = setup();
+  const box = identity();
+  const guest = await backend.acquire(box, null, hooks().value, signal());
+  const marks = async () => {
+    const config = proxmox.guests.get(Number(guest.ref))!.config;
+    const held = (await backend.held()).find((one) => one.ref === guest.ref)?.owner;
+    return [ownerFromTags(parseTags(config.tags))?.usersMachine, ownerFromDescription(config.description)?.usersMachine, held?.usersMachine];
+  };
+  assert.deepEqual(await marks(), [false, false, false]);
+  await backend.relabel(guest, { ...box, threadId: "thr_next", usersMachine: true }, box.name, signal());
+  assert.deepEqual(await marks(), [true, true, true]);
+  await backend.relabel(guest, { ...box, threadId: "operator" }, box.name, signal());
+  assert.deepEqual(await marks(), [false, false, false]);
 });

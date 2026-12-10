@@ -912,7 +912,7 @@ test("acquire claims the VMID before it clones, then configures and starts the b
   assert.deepEqual(tags.slice(0, 2), ["bb-box", "install.test"]);
   assert.equal(tags.at(-1), "template.9000");
   assert.equal(installFromDescription(made.config.description), "test", "the clone's description names the install");
-  assert.deepEqual(ownerFromTags(tags), { boxId: box.boxId, threadId: box.threadId, name: null, kind: box.kind, createdAt: box.createdAt });
+  assert.deepEqual(ownerFromTags(tags), { boxId: box.boxId, threadId: box.threadId, name: null, kind: box.kind, createdAt: box.createdAt, usersMachine: false });
   assert.equal(ownerFromDescription(made.config.description)?.boxId, box.boxId);
 
   // The ready check opened the box's shared SSH connection, for its first commands.
@@ -1294,7 +1294,7 @@ test("held lists this install's guests, labelled or part-made, and leaves others
   assert.equal(held[0]!.owner?.name, box.name);
   assert.equal(held[0]!.power, "running");
   assert.deepEqual(held[0]!.data, { template: 9000, box: box.boxId });
-  assert.deepEqual(held[1]!.owner, { boxId: "box_x", threadId: "thr_x", name: "half-done", kind: "linux", createdAt: Date.parse("2026-09-30T00:00:00.000Z") });
+  assert.deepEqual(held[1]!.owner, { boxId: "box_x", threadId: "thr_x", name: "half-done", kind: "linux", createdAt: Date.parse("2026-09-30T00:00:00.000Z"), usersMachine: false });
   assert.deepEqual(held[1]!.data, { box: "box_x" });
   assert.equal(held[2]!.owner, null);
   assert.deepEqual(held[2]!.data, { template: 9000 }, "a guest of no box carries none");
@@ -2531,4 +2531,20 @@ test("warm fills, warm claims, spare fills and image boxes configure proportiona
 
   assert.equal(proxmox.guests.get(Number(imageBox.ref))?.config.memory, "4096");
   assert.equal(proxmox.guests.get(Number(imageBox.ref))?.config.swap, "1024");
+});
+
+test("a guest that becomes one of the user's machines held by a thread carries that mark in its tags, its description and held, and loses it at the next relabel (#1540)", async () => {
+  const { backend, proxmox } = setup();
+  const box = identity();
+  const guest = await backend.acquire(box, null, hooks().value, signal());
+  const marks = async () => {
+    const config = proxmox.guests.get(Number(guest.ref))!.config;
+    const held = (await backend.held()).find((one) => one.ref === guest.ref)?.owner;
+    return [ownerFromTags(parseTags(config.tags))?.usersMachine, ownerFromDescription(config.description)?.usersMachine, held?.usersMachine];
+  };
+  assert.deepEqual(await marks(), [false, false, false]);
+  await backend.relabel(guest, { ...box, threadId: "thr_next", usersMachine: true }, box.name, signal());
+  assert.deepEqual(await marks(), [true, true, true]);
+  await backend.relabel(guest, { ...box, threadId: "operator" }, box.name, signal());
+  assert.deepEqual(await marks(), [false, false, false]);
 });

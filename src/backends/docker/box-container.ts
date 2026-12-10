@@ -98,6 +98,7 @@ export function labelsOf(settings?: BoxContainerSettings): Record<string, string
     [LABELS.name]: box?.name ?? "",
     [LABELS.kind]: box?.kind ?? "",
     [LABELS.created]: box ? String(box.createdAt) : "",
+    [LABELS.usersMachine]: box?.usersMachine ? "true" : "",
     [LABELS.gpu]: placement?.gpu ?? "",
     [LABELS.gpuCard]: placement?.gpu ? placement.card ?? "" : "",
     [LABELS.gpuPart]: placement?.gpu && placement.card ? placement.part : "",

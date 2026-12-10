@@ -284,12 +284,12 @@ function whole(value: unknown): number | null {
 }
 
 function ownerOf(box: BoxIdentity): BoxOwner {
-  return { boxId: box.boxId, threadId: box.threadId, name: box.name, kind: box.kind, createdAt: box.createdAt };
+  return { boxId: box.boxId, threadId: box.threadId, name: box.name, kind: box.kind, createdAt: box.createdAt, usersMachine: false };
 }
 
 function markerOwner(marker: Marker): BoxOwner | null {
   if (!marker.box) return null;
-  return { boxId: marker.box, threadId: marker.thread ?? "", name: marker.name, kind: marker.kind, createdAt: marker.createdAt };
+  return { boxId: marker.box, threadId: marker.thread ?? "", name: marker.name, kind: marker.kind, createdAt: marker.createdAt, usersMachine: false };
 }
 
 function plural(count: number, one: string, many = `${one}s`): string {

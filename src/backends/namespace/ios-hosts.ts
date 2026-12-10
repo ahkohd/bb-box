@@ -760,7 +760,7 @@ export class NamespaceHosts implements SlotLender {
       if (!placement || line.is !== "held") continue;
       held.push({
         ...this.#slotGuest(record, claim.box, placement, claim.slot),
-        owner: { boxId: claim.box, threadId: claim.thread ?? "", name: claim.name, kind: claim.kind, createdAt: claim.created },
+        owner: { boxId: claim.box, threadId: claim.thread ?? "", name: claim.name, kind: claim.kind, createdAt: claim.created, usersMachine: false },
         power: "running",
       });
     }
