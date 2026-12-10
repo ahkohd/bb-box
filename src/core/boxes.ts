@@ -843,9 +843,9 @@ function leftMoving(box: Pick<BoxRecord, "state" | "readyAt">): box is Pick<BoxR
   return (box.state === "stopping" || box.state === "starting") && box.readyAt !== null;
 }
 
-const MOVING_TOWARDS: Readonly<Record<MovingState, { readonly target: BoxState; readonly asked: BoxEventKind }>> = {
-  stopping: { target: "stopped", asked: "stop-asked" },
-  starting: { target: "ready", asked: "start-asked" },
+const MOVING_FROM: Readonly<Record<MovingState, { readonly before: "ready" | "stopped"; readonly asked: BoxEventKind }>> = {
+  stopping: { before: "ready", asked: "stop-asked" },
+  starting: { before: "stopped", asked: "start-asked" },
 };
 
 export const SETTLE_BACK_AFTER_MS = 10 * 60_000;
@@ -853,13 +853,12 @@ export const SETTLE_BACK_AFTER_MS = 10 * 60_000;
 interface CutShort {
   readonly operation: string;
   readonly ranBefore: boolean;
-  readonly target: BoxState;
   readonly asked: BoxEventKind;
+  readonly waitsOn: readonly BoxState[];
+  readonly resize: boolean;
 }
 
-function settlesBack(cut: CutShort, state: BoxState | undefined): boolean {
-  return state !== undefined && state !== cut.target && state === (cut.ranBefore ? "ready" : "stopped");
-}
+const RESIZE_RESTART_CUT_SHORT: CutShort = { operation: "restart for a resize", ranBefore: true, asked: "resize-asked", waitsOn: ["ready", "stopped"], resize: true };
 
 function restartingForUpdate(update: UserspaceUpdate | null | undefined): boolean {
   return (update?.state === "updating" || update?.state === "unknown") && update.step === "restart";
@@ -867,10 +866,10 @@ function restartingForUpdate(update: UserspaceUpdate | null | undefined): boolea
 
 function cutShortOf(box: BoxRecord): CutShort | null {
   if (!leftMoving(box)) return null;
-  const towards = MOVING_TOWARDS[box.state];
-  if (box.state === "starting" && box.resize?.state === "resizing") return { operation: "restart for a resize", ranBefore: true, ...towards };
+  if (box.state === "starting" && box.resize?.state === "resizing") return RESIZE_RESTART_CUT_SHORT;
+  const from = MOVING_FROM[box.state];
   const operation = restartingForUpdate(box.userspaceUpdate) ? "restart for a GPU userspace update" : box.state === "stopping" ? "stop" : "start";
-  return { operation, ranBefore: box.state === "stopping", ...towards };
+  return { operation, ranBefore: from.before === "ready", asked: from.asked, waitsOn: [from.before], resize: false };
 }
 
 const FOUND_AT_SWEEP: Readonly<Partial<Record<BoxState, { readonly kind: BoxEventKind; readonly found: string; readonly runs: boolean }>>> = {
@@ -3343,6 +3342,11 @@ export class Boxes {
       await this.update(current, (latest) => (latest.waitingOn ? { waitingOn: null } : {}));
       const observation = await this.#observedAfterFailure(current, signal, true);
       this.#event(current, "start-failed", who, { words: describeError(error, "Starting the box"), observed: observation });
+      const found = await this.#read(current.threadId, current.id);
+      if (found?.state === "ready") {
+        this.#event(found, "started", who, { words: `${PRODUCT} found it running after its start failed.` });
+        await this.#afterStart(found, signal);
+      }
       throw error;
     }
     timings["start.total"] = this.#now() - began;
@@ -3768,6 +3772,19 @@ export class Boxes {
     if (settled) this.#deps.log?.(`${describeBox(box)}: ${error}${held ? ` Its GPU is ${held.part}, as its backend holds it.` : ""}`);
   }
 
+  async #markUpdateCutShort(box: BoxRecord): Promise<BoxRecord | null> {
+    if (box.userspaceUpdate?.state !== "updating") return box;
+    const error = `${PRODUCT} restarted before the update finished.`;
+    let marked = false as boolean;
+    const cut = await this.update(box, (current) => {
+      if (current.userspaceUpdate?.state !== "updating" || this.#work.has(current.id)) return {};
+      marked = true;
+      return { userspaceUpdate: { ...current.userspaceUpdate, state: "unknown", ms: null, error } };
+    });
+    if (marked) this.#deps.log?.(`${describeBox(box)}: an update of NVIDIA's userspace was cut short: ${error}`);
+    return cut;
+  }
+
   async readUserspace(box: BoxRecord, signal?: AbortSignal, started = false): Promise<BoxRecord> {
     return this.#readUserspace(box, signal, undefined, started);
   }
@@ -3809,19 +3826,8 @@ export class Boxes {
   }
 
   async #userspaceUpdateCutShort(box: BoxRecord, signal?: AbortSignal, powerRead = false): Promise<void> {
-    let cut: BoxRecord | null = box;
-    if (box.userspaceUpdate?.state === "updating") {
-      const error = `${PRODUCT} restarted before the update finished.`;
-      let working = false as boolean;
-      cut = await this.update(box, (current) => {
-        working = this.#work.has(current.id);
-        if (current.userspaceUpdate?.state !== "updating" || working) return {};
-        return { userspaceUpdate: { ...current.userspaceUpdate, state: "unknown", ms: null, error } };
-      });
-      if (working) return;
-      this.#deps.log?.(`${describeBox(box)}: an update of NVIDIA's userspace was cut short: ${error}`);
-    }
-    if (!cut) return;
+    const cut = await this.#markUpdateCutShort(box);
+    if (!cut || this.#work.has(box.id)) return;
     let finishing = null as Promise<void> | null;
     const settled = !powerRead && (cut.state === "stopping" || cut.state === "starting") ? ((await this.#observeIdle(cut, signal, undefined, (start) => (finishing = start))) ?? cut) : cut;
     if (finishing) await finishing;
@@ -4161,7 +4167,7 @@ export class Boxes {
       if (current.restoring || (idle && this.#work.has(current.id))) return {};
       const change = observed(current, power, moving);
       const cutShort = idle && change.state ? cutShortOf(current) : null;
-      if (cutShort && settlesBack(cutShort, change.state) && this.#askedLately(current, cutShort.asked)) return {};
+      if (cutShort && change.state && cutShort.waitsOn.includes(change.state) && this.#askedLately(current, cutShort.asked)) return {};
       // A ready box stops through stop(), which moves it to stopping first: one that did not was not asked (#406).
       unrequested = current.state === "ready" && change.state === "stopped";
       startedOutside = current.state === "stopped" && change.state === "ready";
@@ -4604,8 +4610,9 @@ export class Boxes {
           const record = byRef.get(guest.ref)?.find((box) => (guest.owner ? box.id === guest.owner.boxId : isAcquiring(box)));
           if (record) {
             seen.add(record.id);
-            const settled = this.#work.has(record.id) ? record : ((await this.#observeIdle(record, signal, guest.power)) ?? record);
-            if (record.resize?.state === "resizing" && !this.#work.has(record.id)) await this.#resizeCutShort(backend, record, guest.size, signal, OUTSIDE_CHAIN);
+            if (record.userspaceUpdate?.state === "updating" && !this.#work.has(record.id)) await this.#markUpdateCutShort(record);
+            const settled = this.#work.has(record.id) ? record : ((await this.#observeIdle(record, signal, guest.power).catch((error) => this.#sweepReadFailed(error))) ?? record);
+            if (settled.resize?.state === "resizing" && !cutShortOf(settled)?.resize && !this.#work.has(record.id)) await this.#resizeCutShort(backend, settled, guest.size, signal, OUTSIDE_CHAIN);
             if ((settled.userspaceUpdate?.state === "updating" || settled.userspaceUpdate?.state === "unknown") && !this.#work.has(record.id)) await this.#userspaceUpdateCutShort(settled, signal, POWER_READ);
             // A ready box whose guest still has what its start lowered, as when bb-box restarted while it started (#888).
             // A spare keeps it until a box takes it.
@@ -4674,6 +4681,11 @@ export class Boxes {
     return { released, leftovers, adopted, kept, ending: waiting, resumed, guarded };
   }
 
+  #sweepReadFailed(error: unknown): null {
+    this.#deps.logError("sweep", error);
+    return null;
+  }
+
   #observeIdle(box: BoxRecord, signal?: AbortSignal, power?: PowerState | null, finishing?: (start: Promise<void>) => void): Promise<BoxRecord | null> {
     return this.#observe(box, { signal, power, idle: true, finishing });
   }
@@ -4685,16 +4697,23 @@ export class Boxes {
 
   #settledIdle(box: BoxRecord, cut: CutShort): Promise<void> | null {
     const event = powerChangedBy(cut, box.state);
-    if (!event) return null;
-    this.#event(box, event.kind, SWEEP_SETTLES, { words: `${PRODUCT}'s upkeep found it ${event.found} after its ${cut.operation} failed or was cut short.` });
-    return event.kind === "started" ? this.#finishSettledStart(box) : null;
+    if (event) this.#event(box, event.kind, SWEEP_SETTLES, { words: `${PRODUCT}'s upkeep found it ${event.found} after its ${cut.operation} failed or was cut short.` });
+    return box.state === "ready" && (event || cut.resize) ? this.#finishSettledStart(box) : null;
   }
 
   #finishSettledStart(box: BoxRecord): Promise<void> {
     return this.#chain(box.id, async () => {
       const current = await this.#read(box.threadId, box.id);
-      if (current?.state === "ready") await this.#afterStart(current);
+      if (current?.state !== "ready") return;
+      await this.#afterStart(await this.#settledResizeRestart(current));
     }).catch((error) => this.#deps.logError("finish a settled start", error));
+  }
+
+  async #settledResizeRestart(box: BoxRecord): Promise<BoxRecord> {
+    const backend = this.#deps.backends.get(box.backend);
+    if (box.resize?.state !== "resizing" || !box.guest || !backend) return box;
+    await this.#resizeCutShort(backend, box, await this.#sizeNow(backend, box.guest), undefined, !OUTSIDE_CHAIN);
+    return (await this.#read(box.threadId, box.id)) ?? box;
   }
 
   async #tellOfEnds(signal?: AbortSignal): Promise<void> {

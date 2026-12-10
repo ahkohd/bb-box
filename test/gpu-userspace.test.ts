@@ -663,6 +663,23 @@ test("the doctor leaves an update cut short alone when a task on the box begins 
   await task;
 });
 
+test("upkeep settles a box left starting in the restart of an update cut short as a start, so the update is done once the box has the host's driver's userspace", async () => {
+  const state = world();
+  const box = await gpuBox(state);
+  state.nvidia.file = "580.142";
+  state.nvidia.library = "580.142";
+  await state.boxes.update(box, () => ({ state: "starting", userspaceUpdate: { from: "570.86", to: "580.142", at: Date.now(), state: "updating", step: "restart", ms: null, error: null } }));
+  await state.restart(false);
+  await state.boxes.sweep();
+  await state.boxes.idle();
+  await state.boxes.sweep();
+  await state.boxes.idle();
+  const settled = await found(state, box);
+  assert.equal(settled.state, "ready");
+  assert.equal(settled.userspaceUpdate?.state, "done", "the start the box was left in loaded the new userspace");
+  assert.deepEqual(updateCalls(state.nvidia), []);
+});
+
 test("the doctor settles a box left starting in the restart of an update cut short as a start, so the update is done once the box has the host's driver's userspace", async () => {
   const state = world();
   const box = await gpuBox(state);

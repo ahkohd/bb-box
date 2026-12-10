@@ -320,11 +320,21 @@ A box moves at once to where its task was going, stopped for a stop and
 ready for a start, or to gone. It moves back to the state it had before the
 task only once the stop or start it is stuck in was asked for at least 10
 minutes before, by the box log, as a backend can finish a stop or start on
-its own after bb-box restarts. A box with no such entry in its log moves at
-once. A box found running after a start, which upkeep logs as started, then
-gets what a start does once its guest runs, in its own turn: its identity
+its own after bb-box restarts. A restart for a resize waits the same 10
+minutes from when the resize was asked for, whether the guest reads running
+or stopped, as the backend may still be shutting it down or starting it
+again. A box with no such entry in its log moves at once. A box found
+running after a start, which upkeep logs as started, or after a restart for
+a resize, which it logs nothing for, then gets what a start does once its
+guest runs, in its own turn: the resize marked as cut short, its identity
 marker, a read of NVIDIA's userspace, and BB's daemon reconnected, or the
-enrolment of a box the sweep restored.
+enrolment of a box the sweep restored. Upkeep marks a GPU userspace update
+cut short before it settles the box, so that read finds the update done
+when the box has the new userspace.
+
+A start that fails, but after which the guest reads running, moves the box
+to ready. bb-box logs it as started, by whoever asked for the start, and
+gives it what a start does once its guest runs.
 
 | | Virtual | Real |
 | --- | --- | --- |
