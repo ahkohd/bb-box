@@ -1,6 +1,6 @@
 # 115. Box stats come from a lasting roll-up of the box log
 
-Status: Proposed  
+Status: Accepted  
 Date: 2026-12-10  
 Extends: [069](069-boxes-page.md), [111](111-a-box-can-change-hands-between-threads-and-your-machines.md)
 
@@ -136,9 +136,10 @@ backend had room, were never boxes and are not counted.
 
 ### Keeping it small
 
-- Lives and spans are kept 400 days after a life ends, up to a cap of
-  50,000 lives. The first build measures the bytes a life takes, with its
-  spans and indexes, and sets the cap from that, at about 12 MB.
+- Lives and spans are kept 400 days after a life ends, up to a cap set
+  from the bytes a life takes, with its spans and indexes, at about 12 MB
+  and never more than 50,000 lives. The first build measured 656 bytes a
+  life with 2 spans, which gives 19,176 lives.
 - Past 400 days, or past the cap, the sweep folds whole calendar months into
   month totals: by holder, OS, kind, backend, size and project, with boxes
   made, failures, hours, a 12-bin histogram of ready times, cost, the time
@@ -277,7 +278,7 @@ The view reads stats through one RPC that returns the CLI's JSON.
 - The sweep's reconcile bounds the harm of any lost event to the time
   between sweeps.
 - Detail by day, week, thread and model, and peaks with filters, are kept
-  for 400 days or 50,000 lives, whichever ends first.
+  for 400 days or the cap of lives, whichever ends first.
 - History before the backfill is partial, and stats say so.
 - Cost is an estimate that says what it leaves out: boat.dev plan
   allowances, sandbox overruns and snapshot storage. Namespace cost needs its
