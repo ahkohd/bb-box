@@ -119,3 +119,4 @@ which records still stand as written. The current design as a whole is in
 | [112](112-an-image-is-due-12-hours-before-its-interval-ends.md) | An image is due 12 hours before its interval ends | Accepted; partly supersedes 049 |
 | [113](113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md) | Harness CLIs are installed under the box user in their updaters' own layouts | Accepted; extends 049 and 054 |
 | [114](114-a-boat-sandbox-that-failed-reads-as-stopped.md) | A boat.dev sandbox that failed reads as stopped | Accepted; supersedes 068's `unknown` power for boat's `error` state |
+| [115](115-box-stats-come-from-a-lasting-roll-up-of-the-box-log.md) | Box stats come from a lasting roll-up of the box log | Proposed; extends 069 and 111; first build in [115 results](115-results.md) |
