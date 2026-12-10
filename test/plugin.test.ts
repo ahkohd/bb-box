@@ -659,6 +659,21 @@ test("an agent holding one of the user's machines is told to ask the user before
   const failedStatus = text(await tool("box_status", { box: held.name }));
   assert.match(failedStatus, /It is one of the user's machines, so ask the user to release it\./);
   assert.doesNotMatch(failedStatus, /box_release/);
+
+  for (const state of ["failed", "gone"] as const) {
+    await app.boxes.update(held, () => ({ state }));
+    for (const [name, input] of [
+      ["box_run", { box: held.name, command: "true" }],
+      ["box_start", { box: held.name }],
+      ["box_transfer", { box: held.name, to: "machines" }],
+      ["box_release", { box: held.name }],
+    ] as const) {
+      const said = await tool(name, input);
+      assert.ok(isError(said), `${state} ${name}: ${text(said)}`);
+      assert.match(text(said), /ask the user/, `${state} ${name}: ${text(said)}`);
+      assert.doesNotMatch(text(said), /Release it|transfer it back|its owner releases/, `${state} ${name}: ${text(said)}`);
+    }
+  }
 });
 
 test("a run that times out says how to start a long job in the box's own shell", async (t) => {

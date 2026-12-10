@@ -12,7 +12,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { z } from "zod";
-import { BoxError, ChangedHands, OPERATOR, SPARES, USERS_MACHINE_WARNING, describeErrorForAgent, errorForAgent, isAcquiring, usersMachineRefusal, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
+import { ASK_TO_RELEASE_USERS_MACHINE, BoxError, GIVE_BACK_USERS_MACHINE, ChangedHands, OPERATOR, SPARES, USERS_MACHINE_WARNING, describeErrorForAgent, errorForAgent, isAcquiring, usersMachineRefusal, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
 import { NONE_SERVES_THREAD } from "../core/reserved.ts";
 import { boxFileSum, readStream, settlePart, writePart, type FileSum } from "../core/copy.ts";
 import { SCAN_SCRIPT, draftImage } from "../core/draft.ts";
@@ -132,20 +132,18 @@ export function using(box: BoxRecord): string[] {
   return [`Run commands with box_run (box "${box.name}").`, `Move files with box_copy.`, ...whenDone(box)];
 }
 
-const GIVE_BACK = `When this thread is done with it, transfer it back with box_transfer, to "machines".`;
 
 function whenDone(box: BoxRecord): string[] {
-  return box.usersMachine ? [USERS_MACHINE_WARNING, GIVE_BACK] : [`Call box_release with box "${box.name}" when you are done.`];
+  return box.usersMachine ? [USERS_MACHINE_WARNING, GIVE_BACK_USERS_MACHINE] : [`Call box_release with box "${box.name}" when you are done.`];
 }
 
-const ASK_TO_RELEASE = `It is one of the user's machines, so ask the user to release it.`;
 
 function releaseOr(box: BoxRecord, words: string): string[] {
-  return box.usersMachine ? [USERS_MACHINE_WARNING, GIVE_BACK] : [words];
+  return box.usersMachine ? [USERS_MACHINE_WARNING, GIVE_BACK_USERS_MACHINE] : [words];
 }
 
 function releaseDeadOr(box: BoxRecord, words: string): string[] {
-  return box.usersMachine ? [ASK_TO_RELEASE] : [words];
+  return box.usersMachine ? [ASK_TO_RELEASE_USERS_MACHINE] : [words];
 }
 
 function runText(box: BoxRecord, result: RunResult): string {
@@ -796,7 +794,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
           ready: using(box),
           acquiring: [`Call box_status again in a few seconds.`],
           starting: [`Call box_status again in a few seconds.`],
-          stopped: inSlot(box) ? [`${PRODUCT} starts its shared host again by itself; call box_status again in a minute.`, ...releaseOr(box, `Call box_release if you no longer need it.`)] : [`Call box_start with box "${box.name}" to start it.`, ...(box.usersMachine ? [USERS_MACHINE_WARNING, GIVE_BACK] : [])],
+          stopped: inSlot(box) ? [`${PRODUCT} starts its shared host again by itself; call box_status again in a minute.`, ...releaseOr(box, `Call box_release if you no longer need it.`)] : [`Call box_start with box "${box.name}" to start it.`, ...(box.usersMachine ? [USERS_MACHINE_WARNING, GIVE_BACK_USERS_MACHINE] : [])],
           failed: releaseDeadOr(box, `Release it with box_release, then box_acquire another.`),
           gone: releaseDeadOr(box, `Release it with box_release, then box_acquire another.`),
         };
@@ -1226,7 +1224,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         if (runsOn) throw runsOnRefusal(found, "stop");
         const idle = await app.checkInUse(found, "Stopping");
         const box = await boxes.stop(id, found.id, signal, byAgent(id));
-        return `Box ${box.name} is stopped.${idleWords(idle, true)}${next(...(box.usersMachine ? [`Call box_start with box "${box.name}" when you need it again.`, USERS_MACHINE_WARNING, GIVE_BACK] : [`Call box_start with box "${box.name}" when you need it again, or box_release if you do not.`]))}`;
+        return `Box ${box.name} is stopped.${idleWords(idle, true)}${next(...(box.usersMachine ? [`Call box_start with box "${box.name}" when you need it again.`, USERS_MACHINE_WARNING, GIVE_BACK_USERS_MACHINE] : [`Call box_start with box "${box.name}" when you need it again, or box_release if you do not.`]))}`;
       } catch (error) {
         return failure(error, "Stopping the box");
       }
