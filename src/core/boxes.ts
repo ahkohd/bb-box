@@ -1390,11 +1390,6 @@ export class Boxes {
     this.#event(box, "acquire-failed", this.#deps.events?.latest(box.id, ["made"])?.by ?? UNKNOWN_ACTOR, { words, backend: box.backendLabel });
   }
 
-  async #claimFailed(box: BoxRecord, error: unknown): Promise<void> {
-    const current = await this.#read(box.threadId, box.id);
-    if (current && current.state !== "releasing") this.#acquireFailed(current, describeError(error, "Starting the box"));
-  }
-
   async list(threadId: string): Promise<BoxRecord[]> {
     return this.#heldOnly(await this.#load(await this.#deps.kv.list(`box/${threadId}/`)));
   }
@@ -1902,10 +1897,7 @@ export class Boxes {
         return timed ?? started;
       }).then(
         (started) => this.#claimed(started, claimed),
-        (error) => {
-          this.#deps.logError("start a claimed spare", error);
-          return this.#claimFailed(box, error).catch((cause) => this.#deps.logError("box log", cause));
-        },
+        (error) => this.#deps.logError("start a claimed spare", error),
       );
     } else if (claimed !== null) this.#claimed(box, claimed);
     else this.#startAcquire(box);

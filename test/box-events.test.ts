@@ -582,7 +582,7 @@ function enrolling(state: () => ReturnType<typeof world>): Partial<BoxesDeps> {
   };
 }
 
-test("a claimed spare that cannot start writes acquire-failed once, by who asked for the box, with why", async () => {
+test("a claimed spare that cannot start stays the thread's box, with start-failed and no acquire-failed", async () => {
   const state: ReturnType<typeof world> = world(enrolling(() => state));
   const spare = await stoppedSpare(state);
   writable(state.backend).start = async () => {
@@ -591,32 +591,12 @@ test("a claimed spare that cannot start writes acquire-failed once, by who asked
   const box = await state.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: byAgent(THREAD) });
   assert.equal(box.id, spare.id, "the spare was claimed");
   await state.boxes.idle();
-  const event = only(state, box.id, "acquire-failed");
-  assert.deepEqual(event.by, byAgent(THREAD));
-  assert.equal(event.thread, THREAD);
-  assert.match(event.words ?? "", /The host refused to start it/);
-  assert.equal(event.backend, "Fake host");
-});
-
-test("a claimed spare released while it starts writes no acquire-failed", async () => {
-  const state: ReturnType<typeof world> = world(enrolling(() => state));
-  await stoppedSpare(state);
-  let started: () => void = () => {};
-  const starting = new Promise<void>((resolve) => (started = resolve));
-  let refuse: (error: Error) => void = () => {};
-  writable(state.backend).start = () =>
-    new Promise((_, reject) => {
-      refuse = reject;
-      started();
-    });
-  const box = await state.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: byAgent(THREAD) });
-  await starting;
-  const releasing = state.boxes.release(THREAD, box.id, "released with bb box release", BY_COMMAND);
-  for (let i = 0; i < 200 && (await state.boxes.find(box.id))?.state !== "releasing"; i++) await new Promise((resolve) => setTimeout(resolve, 5));
-  refuse(new Error("The start was cut short by the release."));
-  await releasing;
-  await state.boxes.idle();
-  assert.ok(!state.kinds(box.id).includes("acquire-failed"), state.kinds(box.id).join(", "));
+  const held = await state.boxes.find(box.id);
+  assert.equal(held?.threadId, THREAD, "the thread still holds the box");
+  assert.notEqual(held?.state, "failed");
+  const kinds = state.kinds(box.id);
+  assert.ok(kinds.includes("start-failed"), kinds.join(", "));
+  assert.ok(!kinds.includes("acquire-failed"), kinds.join(", "));
 });
 
 test("a box whose guest is deleted outside BB Box writes gone once, from outside, with what its backend said", async () => {
