@@ -647,7 +647,8 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
         }),
         "images versions": cliCommand({
           summary:
-            `Show what a rebuild of the standard Linux images would take now (049): upstream's latest stable Claude Code, Codex, pi, gh and Chrome, each with the SHA-256 it publishes, and the day's apt snapshot, against this ${PRODUCT}'s pins.`,
+            `Show what each followed tool's pin is for. A rebuild of the standard Linux images takes upstream's latest stable Claude Code, Codex, pi, gh and Chrome, each with the SHA-256 it publishes, and the day's apt snapshot, never older than this ${PRODUCT}'s pins (049). ` +
+            "Windows images and the pool's Macs install the pins as they are. It also says which versions the standard images carry now.",
           options: { ...jsonOption, pinned: { type: "boolean", description: "Take the repository's pins alone, as a build with --pinned does." } },
           run: ({ options }, ctx) =>
             guard("Reading the latest versions", async () => {

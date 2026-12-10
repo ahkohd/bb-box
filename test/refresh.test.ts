@@ -259,7 +259,7 @@ test("a desktop rebuild that cannot reach Google keeps the repository's Chrome p
   const unreachable: FetchText = async () => {
     throw new TypeError("fetch failed");
   };
-  const versions = await resolveVersions(SETUP, { fetch: unreachable, now: Date.parse("2026-10-31T10:56:30Z"), verify: async () => "" });
+  const versions = await resolveVersions(SETUP, { fetch: unreachable, now: Date.parse("2026-10-31T10:56:30Z"), verify: async () => "", wait: async () => {} });
   const chrome = versions.tools.filter((tool) => tool.name === "chrome");
   assert.deepEqual(chrome.map((tool) => [tool.arch, tool.kept]), [
     ["x86_64", "upstream could not be read: fetch failed"],

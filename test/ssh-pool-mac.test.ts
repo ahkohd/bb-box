@@ -16,6 +16,9 @@ import { fakeMacos, type FakeMacos } from "./fake-macos.ts";
 import { tempDir } from "./helpers.ts";
 
 const KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBoxKeyForTests box";
+const SETUP_MAC = readFileSync(fileURLToPath(new URL("../setup/ssh-pool/setup-mac.sh", import.meta.url)), "utf8");
+const pinnedOnMacs = (prefix: string) => new RegExp(`^${prefix}_VERSION=(\\S+)$`, "m").exec(SETUP_MAC)![1]!;
+const [CLAUDE, CODEX, PI] = [pinnedOnMacs("CLAUDE"), pinnedOnMacs("CODEX"), pinnedOnMacs("PI")];
 const CLAIM = (box = "box_a", install = "inst_a") =>
   `install=${install}\nbox=${box}\nthread=thr_a\nname=mac-box\nkind=macos-desktop\ncreated=1790000000000\nkey=${KEY}\n`;
 const RELEASE = (box = "box_a", install = "inst_a") => `install=${install}\nbox=${box}\n`;
@@ -674,14 +677,14 @@ test("setup-mac.sh makes the admin user, installs the helper, template, Homebrew
   assert.ok(statSync(join(mac.root, "usr/local/bin/bb-box-display")).mode & 0o111, "bb-box-display is built");
   // The agent CLIs, pinned, linked from /usr/local/bin (#561).
   for (const [command, target] of [
-    ["claude", "/usr/local/lib/bb-box/claude-code-2.1.283/claude"],
-    ["codex", "/usr/local/lib/bb-box/codex-0.157.1/bin/codex"],
-    ["pi", "/usr/local/lib/bb-box/pi-0.87.1/pi"],
+    ["claude", `/usr/local/lib/bb-box/claude-code-${CLAUDE}/claude`],
+    ["codex", `/usr/local/lib/bb-box/codex-${CODEX}/bin/codex`],
+    ["pi", `/usr/local/lib/bb-box/pi-${PI}/pi`],
   ]) {
     assert.equal(readlinkSync(join(mac.root, "usr/local/bin", command)), target, command);
     assert.ok(statSync(join(mac.root, target)).mode & 0o111, `${command} is executable`);
   }
-  assert.ok(statSync(join(mac.root, "usr/local/lib/bb-box/codex-0.157.1/bin/codex-code-mode-host")).mode & 0o111, "codex-code-mode-host is executable");
+  assert.ok(statSync(join(mac.root, `usr/local/lib/bb-box/codex-${CODEX}/bin/codex-code-mode-host`)).mode & 0o111, "codex-code-mode-host is executable");
   assert.equal(mac.file("/private/var/bbbox-admin/.ssh/authorized_keys"), "restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPoolKeyForTests bb-box\n");
   assert.equal(mac.file("/etc/sudoers.d/bb-box"), "Defaults:bbbox-admin !requiretty\nbbbox-admin ALL=(root) NOPASSWD: /usr/local/libexec/bb-box/machine\n");
   assert.equal(statSync(join(mac.root, "usr/local/libexec/bb-box/machine")).mode & 0o777, 0o755);
@@ -1195,16 +1198,16 @@ test("setup-mac.sh fails if the Codex package lacks codex-code-mode-host, and re
 
   const failed = broken.setup(key);
   assert.equal(failed.status, 1);
-  assert.match(failed.stderr, /codex 0\.157\.1 has no executable bin\/codex-code-mode-host\./);
+  assert.ok(failed.stderr.includes(`codex ${CODEX} has no executable bin/codex-code-mode-host.`), failed.stderr);
 
   const upgraded = setupMac();
-  const oldDir = join(upgraded.root, "usr/local/lib/bb-box/codex-0.157.1");
+  const oldDir = join(upgraded.root, `usr/local/lib/bb-box/codex-${CODEX}`);
   mkdirSync(oldDir, { recursive: true });
   writeFileSync(join(oldDir, "codex-aarch64-apple-darwin"), "#!/bin/sh\n", { mode: 0o755 });
 
   const ok = upgraded.setup(key);
   assert.equal(ok.status, 0, ok.stderr);
-  assert.equal(readlinkSync(join(upgraded.root, "usr/local/bin/codex")), "/usr/local/lib/bb-box/codex-0.157.1/bin/codex");
+  assert.equal(readlinkSync(join(upgraded.root, "usr/local/bin/codex")), `/usr/local/lib/bb-box/codex-${CODEX}/bin/codex`);
   assert.ok(statSync(join(oldDir, "bin/codex-code-mode-host")).mode & 0o111);
   assert.equal(existsSync(join(oldDir, "codex-aarch64-apple-darwin")), false);
 });

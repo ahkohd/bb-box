@@ -263,6 +263,13 @@ times" means Docker was slow at two fresh starts: a busy host, or a delay
 in the image. A project's own image, a script run on the
 standard image, is in the `bb-box` skill, under "A project's image".
 
+`bb box images versions` says what each tool's pin is for: the oldest
+version a Linux build takes, and the version Windows images and the pool's
+Macs install as it is. It also says which versions the standard images
+carry. Pins move when someone runs `npm run pins` in a checkout of BB Box
+and a person reviews and merges the change. Once BB Box is updated, the
+next refresh takes them.
+
 ## When it goes wrong
 
 - **Refused with problems**: each problem names its field, such as

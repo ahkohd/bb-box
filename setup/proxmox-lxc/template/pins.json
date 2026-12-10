@@ -1,7 +1,7 @@
 {
   "schema": 3,
-  "resolvedAt": "2026-09-26T06:16:54.911Z",
-  "aptSnapshot": "20260926T060000Z",
+  "resolvedAt": "2026-12-10T15:34:25.960Z",
+  "aptSnapshot": "20261210T000000Z",
   "tools": [
     {
       "name": "node",
@@ -21,11 +21,11 @@
     },
     {
       "name": "gh",
-      "version": "2.101.0",
+      "version": "2.106.1",
       "arch": "x86_64",
-      "url": "https://github.com/cli/cli/releases/download/v2.101.0/gh_2.101.0_linux_amd64.tar.gz",
-      "sha256": "9bca2d1c16825f109907a23307628a2f0698fbf99662b73a5cf0b020293072b8",
-      "source": "GitHub release asset digest for cli/cli v2.101.0",
+      "url": "https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_linux_amd64.tar.gz",
+      "sha256": "1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d",
+      "source": "GitHub release asset digest for cli/cli v2.106.1",
       "strip": 1,
       "links": {
         "gh": "bin/gh"
@@ -87,11 +87,11 @@
     },
     {
       "name": "claude-code",
-      "version": "2.1.283",
+      "version": "2.1.341",
       "arch": "x86_64",
-      "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.283/linux-x64/claude",
-      "sha256": "1859583ce32920595c61ef868bee52e1b1594f7486db209935e01f1e5e804ae2",
-      "source": "latest channel; manifest.json signed by 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE",
+      "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.341/linux-x64/claude",
+      "sha256": "7ed575937424744e244f16560d71438c1f4e77f3d1487b24d153d2750eb4baaa",
+      "source": "latest channel; signed manifest.json SHA-256 of 2.1.341",
       "strip": 0,
       "file": "claude",
       "links": {
@@ -101,11 +101,11 @@
     },
     {
       "name": "codex",
-      "version": "0.157.1",
+      "version": "0.175.0",
       "arch": "x86_64",
-      "url": "https://github.com/openai/codex/releases/download/rust-v0.157.1/codex-package-x86_64-unknown-linux-musl.tar.gz",
-      "sha256": "0e211868c9fd73cb49ad35ac675b5eafdf6b9f453df8a493df980c59a590fe5f",
-      "source": "GitHub release asset digest for openai/codex rust-v0.157.1",
+      "url": "https://github.com/openai/codex/releases/download/rust-v0.175.0/codex-package-x86_64-unknown-linux-musl.tar.gz",
+      "sha256": "b9ee41b79c26c8317001828fc6dd4ea30b38c8b191ec53ae8d56bf3148672281",
+      "source": "GitHub release asset digest for openai/codex rust-v0.175.0",
       "strip": 0,
       "links": {
         "codex": "bin/codex"
@@ -114,11 +114,11 @@
     },
     {
       "name": "pi",
-      "version": "0.87.1",
+      "version": "1.9.0",
       "arch": "x86_64",
-      "url": "https://github.com/earendil-works/pi/releases/download/v0.87.1/pi-linux-x64.tar.gz",
-      "sha256": "80d78dd62d50049a006b981d994c61255bcc10e730b0c278d4ea0a755909764c",
-      "source": "GitHub release asset digest for earendil-works/pi v0.87.1",
+      "url": "https://github.com/earendil-works/pi/releases/download/v1.9.0/pi-linux-x64.tar.gz",
+      "sha256": "fd0226bf0c1d11de33d7915d61fabc06f06c0549e9a5f2d4d936636a0293e842",
+      "source": "GitHub release asset digest for earendil-works/pi v1.9.0",
       "strip": 1,
       "links": {
         "pi": "pi"
@@ -143,11 +143,11 @@
     },
     {
       "name": "gh",
-      "version": "2.101.0",
+      "version": "2.106.1",
       "arch": "arm64",
-      "url": "https://github.com/cli/cli/releases/download/v2.101.0/gh_2.101.0_linux_arm64.tar.gz",
-      "sha256": "b57e8063f18862647c9d22727c32e9da1b963f8bf9db648fe123a6975695640f",
-      "source": "GitHub release asset digest for cli/cli v2.101.0",
+      "url": "https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_linux_arm64.tar.gz",
+      "sha256": "b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024",
+      "source": "GitHub release asset digest for cli/cli v2.106.1",
       "strip": 1,
       "links": {
         "gh": "bin/gh"
@@ -209,11 +209,11 @@
     },
     {
       "name": "claude-code",
-      "version": "2.1.283",
+      "version": "2.1.341",
       "arch": "arm64",
-      "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.283/linux-arm64/claude",
-      "sha256": "346d294f0103d6fc0de11ac953579b5c62dfa90698a4cfc486b6f927c615e697",
-      "source": "latest channel; manifest.json signed by 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE",
+      "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.341/linux-arm64/claude",
+      "sha256": "b406fb810df10643416b6699bcab0c64a4bb6c7a766b5c09a591ae0f7d3f6b91",
+      "source": "latest channel; signed manifest.json SHA-256 of 2.1.341",
       "strip": 0,
       "file": "claude",
       "links": {
@@ -223,11 +223,11 @@
     },
     {
       "name": "codex",
-      "version": "0.157.1",
+      "version": "0.175.0",
       "arch": "arm64",
-      "url": "https://github.com/openai/codex/releases/download/rust-v0.157.1/codex-package-aarch64-unknown-linux-musl.tar.gz",
-      "sha256": "499fe70d70f4e4904b6a5a4ec1b1edf6c4a1a47a075ea7e2ec2b5262ba47b471",
-      "source": "GitHub release asset digest for openai/codex rust-v0.157.1",
+      "url": "https://github.com/openai/codex/releases/download/rust-v0.175.0/codex-package-aarch64-unknown-linux-musl.tar.gz",
+      "sha256": "6eae104bf6fe9db0ab2549bd24153433e3cd85072a8f9a608de4071d49992c98",
+      "source": "GitHub release asset digest for openai/codex rust-v0.175.0",
       "strip": 0,
       "links": {
         "codex": "bin/codex"
@@ -236,11 +236,11 @@
     },
     {
       "name": "pi",
-      "version": "0.87.1",
+      "version": "1.9.0",
       "arch": "arm64",
-      "url": "https://github.com/earendil-works/pi/releases/download/v0.87.1/pi-linux-arm64.tar.gz",
-      "sha256": "364b4a9f8491450b27a4857d4e3c780dbaf696790821c176a873e860cbbc3b89",
-      "source": "GitHub release asset digest for earendil-works/pi v0.87.1",
+      "url": "https://github.com/earendil-works/pi/releases/download/v1.9.0/pi-linux-arm64.tar.gz",
+      "sha256": "e3608e828dacdfaf0e02f5fece102ce71a11659027f2c8c902818684de1e27ad",
+      "source": "GitHub release asset digest for earendil-works/pi v1.9.0",
       "strip": 1,
       "links": {
         "pi": "pi"
@@ -257,9 +257,9 @@
         "source": "SHA256SUMS signed by D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"
       },
       "chrome": {
-        "version": "154.0.8037.57-1",
-        "url": "https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_154.0.8037.57-1_amd64.deb",
-        "sha256": "66c0645f6a19871bab2844b8537c11a0db2e7d3bea8ef85a1c7cb52a54e65a3e",
+        "version": "159.0.8154.58-1",
+        "url": "https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_159.0.8154.58-1_amd64.deb",
+        "sha256": "5ab9d93f3a84a2b1d9b5f40ef0561a5f67a242c073988054654f97ba2fa98e9a",
         "source": "signed stable InRelease by EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796"
       }
     },

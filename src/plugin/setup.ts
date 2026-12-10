@@ -16,10 +16,11 @@ import type { BackendDriver, DoctorReport, GpuMarking, GuestOs, MachineAccess } 
 import { boxResizing, recordedGpu } from "../core/gpu.ts";
 import { warmChecks } from "../backends/warm.ts";
 import { chromePin, imageProgram, pinsDigest, type ImageFacts } from "../backends/images.ts";
-import { resolveVersions, type Versions } from "../backends/versions.ts";
+import { installedPins } from "../backends/pin-files.ts";
+import { resolveVersions } from "../backends/versions.ts";
 import { ImageBakes } from "./bakes.ts";
 import { BoxFiles } from "./box-files.ts";
-import { ImageJobs } from "./images.ts";
+import { ImageJobs, type ImageVersions } from "./images.ts";
 import { namedImage, projectImage, withImage } from "../core/project-images.ts";
 import { readableState } from "./monitor.ts";
 import { BoxError, Boxes, SPARES, forgetRefusal, ownedByThread, type BoxRecord, type ThreadAnswer , type ResizeAnswer } from "../core/boxes.ts";
@@ -214,8 +215,8 @@ export interface BbBox {
   buildDesktop(input: { threadId: string; hostId: string; kind?: DesktopOnDemandKind; size?: SizeRequest; name?: string }): Promise<ApplyResult>;
   /** Docker on BB machine `machine`, by ID or name, through the relay, and how long it took. */
   dockerCheck(machine: string, signal?: AbortSignal): Promise<{ hostId: string; name: string; endpoint: string; info: DockerInfo; firstMs: number; againMs: number }>;
-  /** What a rebuild of the standard Linux images would take now (049): upstream's latest of the tools that follow it, or with `pinned` the pins alone. */
-  imageVersions(options: { pinned?: boolean; signal?: AbortSignal }): Promise<Versions>;
+  /** What a rebuild of the standard Linux images would take now (049): upstream's latest of the tools that follow it, or with `pinned` the pins alone; what Windows images and pool Macs install; and what standard images carry. */
+  imageVersions(options: { pinned?: boolean; signal?: AbortSignal }): Promise<ImageVersions>;
   /** The nightly rebuilds of the standard images (049). */
   readonly imageJobs: ImageJobs;
   readonly imageBakes: ImageBakes;
@@ -1535,7 +1536,10 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         .catch((error) => logError("desktop on demand", error));
       return result;
     },
-    imageVersions: ({ pinned, signal }) => resolveVersions(pins, { pinned: !!pinned, ...(signal ? { signal } : {}) }),
+    async imageVersions({ pinned, signal }) {
+      const [versions, installed, carried] = await Promise.all([resolveVersions(pins, { pinned: !!pinned, ...(signal ? { signal } : {}) }), installedPins(pins), imageJobs.carried(signal)]);
+      return { ...versions, installed: installed.map(({ name, family, arch, version }) => ({ name, family, arch, version })), carried };
+    },
     imageJobs,
     imageBakes,
     async setImage(name, image) {

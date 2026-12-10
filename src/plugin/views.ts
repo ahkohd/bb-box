@@ -7,10 +7,10 @@ import { boxForm, driverLabel, providerFamily, type BackendStatus, type OfferedK
 import { currentKindId, kindAliases, kindInfo, vmOffersLast } from "../backends/kinds.ts";
 import { desktopDisplays, deviceDisplayOf, type Arch, type BoxForm, type CardClaim, type GpuPart, type MachineSize, type Capacity, type DoctorReport, type GpuRoom, type GuestOs, type Resizing, type Snapshotting, type Windowing } from "../backends/types.ts";
 import { offerSnapshotWords } from "./snapshot-words.ts";
-import type { Versions } from "../backends/versions.ts";
 import type { TryResult } from "./bakes.ts";
 import type { Draft } from "../core/draft.ts";
-import type { ImageView, OwnImagesOf } from "./images.ts";
+import type { ImageVersions, ImageView, OwnImagesOf } from "./images.ts";
+import { FOLLOWED } from "../backends/versions.ts";
 import { OPERATOR, RELEASE_OR_DELETE_KEPT, extraFeatures, forkedFromWords, isAcquiring, resizingWords, stopWords, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
 import type { ControlView } from "../core/control.ts";
 import type { Problem } from "../core/document.ts";
@@ -21,7 +21,7 @@ import { PRESETS, describeSize, formatMiB, kindSizes, type Preset, type SizeChan
 import type { ConfigState } from "./configuration.ts";
 import type { ThreadOnBox } from "./contract.ts";
 import type { DisplayProtocol } from "../transports/types.ts";
-import { actionsOf, deviceModel, isTestOffer, platformWord, type DevicePlatform, type DeviceState, type Runtime } from "../core/device.ts";
+import { actionsOf, deviceModel, isTestOffer, listWords, platformWord, type DevicePlatform, type DeviceState, type Runtime } from "../core/device.ts";
 import { deviceStateWords } from "../core/device-settings.ts";
 import { inSlot, isSlotKind, placementOf, slotHostName, placementWords, rootRefusalWords, SHARED_HOSTS_OFF, SHARED_MACOS_DESKTOP_WORDS, SHARED_MACOS_WORDS, type SharedHosts, type SlotKind } from "../core/device-host.ts";
 import { offeredWords } from "../core/mac-capabilities.ts";
@@ -937,8 +937,8 @@ export function tryText(result: TryResult): string {
   return [head, ...checks, ...kept, ...lines].join("\n");
 }
 
-/** What a rebuild of the standard Linux images would take, a line per tool, its architectures together where they agree. */
-export function versionsText(versions: Versions): string {
+/** What each followed tool's pin is for: the oldest version a Linux rebuild takes, what Windows images and pool Macs install, and what standard images carry. */
+export function versionsText(versions: ImageVersions): string {
   const lines = new Map<string, { words: string; arches: string[]; why: string }>();
   for (const tool of versions.tools) {
     const words = tool.version === tool.pinned ? `${tool.name} ${tool.version}, as pinned` : `${tool.name} ${tool.version}, pinned ${tool.pinned}`;
@@ -949,12 +949,22 @@ export function versionsText(versions: Versions): string {
     lines.set(key, line);
   }
   const { aptSnapshot } = versions;
+  const installed = new Map<string, string[]>();
+  const order = (name: string) => FOLLOWED.indexOf(name as (typeof FOLLOWED)[number]);
+  for (const pin of [...versions.installed].sort((a, b) => order(a.name) - order(b.name))) {
+    const key = `${pin.name} ${pin.version}`;
+    installed.set(key, [...(installed.get(key) ?? []), `${pin.family === "macos" ? "macOS" : "Windows"} ${pin.arch}`]);
+  }
+  const carried = new Map<string, string[]>();
+  for (const { name, version, images } of versions.carried) carried.set(name, [...(carried.get(name) ?? []), `${version} (${images} image${images === 1 ? "" : "s"})`]);
   return [
     versions.following
-      ? `A rebuild of the standard Linux images now takes, against this ${PRODUCT}'s pins:`
+      ? `A rebuild of the standard Linux images takes upstream's latest stable release, never older than this ${PRODUCT}'s pin:`
       : `With --pinned, a rebuild of the standard Linux images takes this ${PRODUCT}'s pins alone:`,
     ...[...lines.values()].map(({ words, arches, why }) => `  ${words}, for ${arches.join(" and ")}: ${why}.`),
     `  apt snapshot ${aptSnapshot.version}${aptSnapshot.version === aptSnapshot.pinned ? ", as pinned" : `, pinned ${aptSnapshot.pinned}`}.`,
+    ...(installed.size ? [`Windows images and the pool's Macs install the pins as they are:`, ...[...installed].map(([words, on]) => `  ${words} on ${listWords(on)}.`)] : []),
+    ...(carried.size ? [...carried].map(([name, held]) => `Standard images carry ${name} ${listWords(held)}.`) : ["No standard image says which versions it carries."]),
   ].join("\n");
 }
 
