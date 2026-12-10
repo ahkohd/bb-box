@@ -6,7 +6,8 @@ import Database from "better-sqlite3";
 import { scopedStorage } from "../src/backends/index.ts";
 import { BackendError, type Backend, type PowerState, type ReleaseHooks } from "../src/backends/types.ts";
 import { BY_COMMAND, BY_PERSON, byAgent, type BoxEventKind } from "../src/core/box-log.ts";
-import { Boxes, SETTLE_BACK_AFTER_MS, SPARES, type BoxRecord, type BoxState, type BoxesDeps, type ResizeRecord } from "../src/core/boxes.ts";
+import { Boxes, COLLECT_AFTER_MS, SETTLE_BACK_AFTER_MS, SPARES, type BoxRecord, type BoxState, type BoxesDeps, type ForkOrigin, type ResizeRecord } from "../src/core/boxes.ts";
+import { recordSeen } from "../src/core/box-stats.ts";
 import type { UserspaceUpdate } from "../src/core/gpu-userspace.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import { REACH_DELAYS_MS, ReachCheck } from "../src/core/reach.ts";
@@ -1182,4 +1183,146 @@ test("upkeep still marks a resize cut short when it cannot read the guest's powe
   assert.equal(swept.resize?.state, "failed");
   assert.equal(swept.state, "ready");
   assert.deepEqual(state.errors, ["sweep: The host did not answer."]);
+});
+
+const DIED_AT = 5_000_000;
+
+async function statsCounted(state: ReturnType<typeof world>, at: number): Promise<void> {
+  state.log.reconcile((await state.boxes.all()).map(recordSeen), () => [], at);
+}
+
+async function failedBox(state: ReturnType<typeof world>, at: number): Promise<BoxRecord> {
+  state.setClock(at);
+  state.backend.faults.acquire = { at: "started", error: new BackendError("no_capacity", "The host ran out of memory.") };
+  const box = await state.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: BY_PERSON });
+  const failed = await state.boxes.settled(box);
+  assert.equal(failed?.state, "failed");
+  return failed!;
+}
+
+async function goneBox(state: ReturnType<typeof world>, at: number): Promise<BoxRecord> {
+  const box = await readyBox(state);
+  await state.backend.release(box.guest!, QUIET);
+  state.setClock(at);
+  assert.equal((await state.boxes.refresh(THREAD, box.id)).state, "gone");
+  return (await state.boxes.find(box.id))!;
+}
+
+test("a failed box that holds nothing is dropped an hour after it failed, not before, with release asked and released by BB Box (#1530)", async () => {
+  const state = world();
+  const box = await failedBox(state, DIED_AT);
+  await statsCounted(state, DIED_AT);
+  state.setClock(DIED_AT + COLLECT_AFTER_MS - 1);
+  assert.equal((await state.boxes.sweep()).collected, 0);
+  assert.equal((await state.boxes.find(box.id))?.state, "failed", "kept for an hour, so its error can be read");
+  state.setClock(DIED_AT + COLLECT_AFTER_MS);
+  assert.equal((await state.boxes.sweep()).collected, 1);
+  assert.equal(await state.boxes.find(box.id), null);
+  assert.deepEqual(state.kinds(box.id), ["made", "acquire-failed", "release-asked", "released"]);
+  const asked = only(state, box.id, "release-asked");
+  assert.deepEqual(asked.by, { is: "bb-box", why: "collected an hour after it failed, with nothing left on Fake host" });
+  assert.equal(asked.state, "failed");
+  assert.deepEqual(only(state, box.id, "released").by, asked.by);
+  assert.equal(state.log.ended(box.id)?.how, "released");
+});
+
+test("a gone box is dropped an hour after it went, by observing its guest gone, with no delete asked of its backend (#1530)", async () => {
+  const state = world();
+  const box = await goneBox(state, DIED_AT);
+  await statsCounted(state, DIED_AT);
+  state.setClock(DIED_AT + COLLECT_AFTER_MS - 1);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "gone");
+  state.setClock(DIED_AT + COLLECT_AFTER_MS);
+  const calls = state.backend.calls.length;
+  assert.equal((await state.boxes.sweep()).collected, 1);
+  assert.equal(await state.boxes.find(box.id), null);
+  assert.ok(!state.backend.calls.slice(calls).some((call) => call.startsWith("release")), state.backend.calls.slice(calls).join(", "));
+  assert.deepEqual(state.kinds(box.id).slice(-3), ["gone", "release-asked", "released"]);
+  const asked = only(state, box.id, "release-asked");
+  assert.deepEqual(asked.by, { is: "bb-box", why: "collected an hour after it was deleted outside BB Box, with nothing left on Fake host" });
+  assert.equal(asked.state, "gone");
+  assert.equal(only(state, box.id, "released").words, "BB Box found its guest gone.");
+});
+
+test("no dead box is dropped until box stats have counted the boxes recorded before them, and the sweep says so once (#1530)", async () => {
+  const logs: string[] = [];
+  const state = world({ log: (message) => logs.push(message) });
+  const box = await failedBox(state, DIED_AT);
+  state.setClock(DIED_AT + COLLECT_AFTER_MS);
+  assert.equal((await state.boxes.sweep()).collected, 0);
+  assert.equal((await state.boxes.sweep()).collected, 0);
+  assert.equal((await state.boxes.find(box.id))?.state, "failed");
+  assert.equal(logs.filter((line) => line.includes("box stats have not yet counted")).length, 1, logs.join("\n"));
+  await statsCounted(state, DIED_AT + COLLECT_AFTER_MS);
+  assert.equal((await state.boxes.sweep()).collected, 1);
+  assert.equal(await state.boxes.find(box.id), null);
+});
+
+test("dead boxes stay while their backend does not answer, and go once it is no longer in the settings, with nothing asked of it (#1530)", async () => {
+  const state = world();
+  const failed = await failedBox(state, DIED_AT);
+  const gone = await goneBox(state, DIED_AT);
+  await statsCounted(state, DIED_AT);
+  state.setClock(DIED_AT + COLLECT_AFTER_MS);
+  state.backend.faults.held = new Error("The host did not answer.");
+  assert.equal((await state.boxes.sweep()).collected, 0);
+  assert.equal((await state.boxes.find(failed.id))?.state, "failed");
+  assert.equal((await state.boxes.find(gone.id))?.state, "gone");
+  state.active = false;
+  assert.equal((await state.boxes.sweep()).collected, 2);
+  assert.equal(await state.boxes.find(failed.id), null);
+  assert.equal(await state.boxes.find(gone.id), null);
+  assert.deepEqual(state.kinds(gone.id).slice(-2), ["release-asked", "released"]);
+  assert.deepEqual(only(state, gone.id, "release-asked").by, { is: "bb-box", why: "collected an hour after it was deleted outside BB Box, as its backend Fake host is no longer in BB Box's settings" });
+  assert.equal(only(state, gone.id, "released").words, "Its backend is no longer in BB Box's settings, so BB Box deleted nothing.");
+  assert.deepEqual(state.kinds(failed.id).slice(-2), ["release-asked", "released"]);
+});
+
+test("a failed acquire whose guest its backend still lists is dropped only at a sweep after the leftover release removed it (#1530)", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  state.setClock(DIED_AT);
+  await state.boxes.update(box, () => ({ state: "failed", guest: null, error: "The acquire failed." }));
+  await statsCounted(state, DIED_AT);
+  state.setClock(DIED_AT + COLLECT_AFTER_MS);
+  const first = await state.boxes.sweep();
+  assert.deepEqual([first.leftovers, first.collected], [1, 0]);
+  assert.equal((await state.boxes.find(box.id))?.state, "failed", "its guest was listed at this sweep");
+  assert.equal((await state.boxes.sweep()).collected, 1);
+  assert.equal(await state.boxes.find(box.id), null);
+});
+
+test("a failed fork whose guest BB Box cannot delete is never dropped (#1530)", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  writable(state.backend).release = async () => {
+    throw new Error("The host refused to delete it.");
+  };
+  state.setClock(DIED_AT);
+  await state.boxes.update(box, () => ({ state: "failed", fork: { operation: "op_fork" } as unknown as ForkOrigin, forkFailure: "The fork failed." }));
+  await statsCounted(state, DIED_AT);
+  state.setClock(DIED_AT + 3 * COLLECT_AFTER_MS);
+  assert.equal((await state.boxes.sweep()).collected, 0);
+  assert.equal((await state.boxes.sweep()).collected, 0);
+  const kept = await state.boxes.find(box.id);
+  assert.equal(kept?.state, "failed");
+  assert.equal(kept?.guest?.ref, box.guest!.ref);
+  assert.ok(!state.kinds(box.id).includes("release-asked"), state.kinds(box.id).join(", "));
+});
+
+test("a dead box from before BB Box recorded when boxes die is dropped an hour after the first sweep that finds it (#1530)", async () => {
+  const state = world();
+  const box = await failedBox(state, DIED_AT);
+  await state.boxes.update(box, () => ({ diedAt: undefined }));
+  const upgradedAt = DIED_AT + 5 * COLLECT_AFTER_MS;
+  await statsCounted(state, upgradedAt);
+  state.setClock(upgradedAt);
+  assert.equal((await state.boxes.sweep()).collected, 0);
+  assert.equal((await state.boxes.find(box.id))?.diedAt, upgradedAt);
+  state.setClock(upgradedAt + COLLECT_AFTER_MS - 1);
+  assert.equal((await state.boxes.sweep()).collected, 0);
+  state.setClock(upgradedAt + COLLECT_AFTER_MS);
+  assert.equal((await state.boxes.sweep()).collected, 1);
+  assert.equal(await state.boxes.find(box.id), null);
 });

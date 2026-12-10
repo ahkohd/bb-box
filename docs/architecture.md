@@ -484,6 +484,17 @@ Nothing expires, so no box may be forgotten.
   answers ([026](decisions/026-a-restored-box-enrols-once-it-answers.md)).
   It changes a box's state only when `power()` confirms it, and logs each
   guest it releases, restores or keeps.
+- **Failed and gone boxes are collected** by the sweep
+  ([116](decisions/116-failed-and-gone-boxes-go-an-hour-after-they-end.md)).
+  A record notes when it moved to failed or gone, and the first sweep
+  stamps an older one with its own time. An hour on, the sweep releases
+  it as a person's Release would, by bb-box, once box stats have counted
+  the records from before them, its backend answered `held()` at this
+  sweep and listed no guest that names the box or has its guest's
+  reference, and no task holds it. A gone box's release first reads its
+  guest's power, so the backend is not asked to delete what is not
+  there. A box whose backend is no longer in the settings goes without a
+  call to any backend, as when it is forgotten.
 - **A guest deleted outside bb-box** shows as gone, and stays gone when
   its reference is reused.
 - **A guest that stopped without bb-box's request** is recorded with what

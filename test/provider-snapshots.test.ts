@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import type { BoxRecord } from "../src/core/boxes.ts";
+import { COLLECT_AFTER_MS, type BoxRecord } from "../src/core/boxes.ts";
+import { recordSeen } from "../src/core/box-stats.ts";
 import { BY_COMMAND } from "../src/core/box-log.ts";
 import { BILL_FRESH_MS } from "../src/core/snapshots.ts";
 import { accountAtFullPrice, billedRate, billedWords, ceilingVerdict, heldRate, pendingOn } from "../src/core/snapshot-cost.ts";
@@ -450,4 +451,27 @@ test("a new-guest restore of a box whose backend is no longer kept for its threa
 
   state.threadProjects.set(THREAD, "proj_work");
   assert.equal((await state.snapshots.restore(COMMAND, box, standing(box), target.id)).newGuest, true, "allowed while the thread is in the project");
+});
+
+test("a gone box with a kept snapshot on the provider is dropped an hour after it went, and the kept snapshot stays, still able to fork (#1530)", async () => {
+  const state = armedWorld();
+  state.provider.onProvider = { price: PRICE, forkSafeFrom: 8 };
+  state.provider.restoreWay = "new-guest";
+  state.provider.bill = { currency: "USD", included: 10, used: 0, dailyEach: 0.056, refs: [] };
+  state.provider.billed();
+  const box = await readyBox(state);
+  const kept = (await state.snapshots.take(COMMAND, box, standing(box), { name: "kept" })).snapshot!;
+  await state.snapshots.keep(COMMAND, standing(box), kept.id);
+  await state.backend.release(box.guest!, { resetting: async () => {}, timing: () => {} });
+  assert.equal((await state.boxes.refresh(THREAD, box.id)).state, "gone");
+  state.log.reconcile((await state.boxes.all()).map(recordSeen), () => [], state.now);
+  state.tick(COLLECT_AFTER_MS);
+  assert.equal((await state.boxes.sweep()).collected, 1);
+  assert.equal(await state.boxes.find(box.id), null);
+  const after = state.store.record(kept.id)!;
+  assert.equal(after.boxGone?.how, "released");
+  assert.notEqual(after.keptUntil, null);
+  assert.equal(after.state, "ready");
+  assert.ok(state.provider.held.has(kept.id), "the kept one stays on the provider's account");
+  assert.equal((await state.snapshots.checkForkGone(after)).asMachine, true, "a person can still fork it");
 });

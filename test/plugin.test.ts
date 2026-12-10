@@ -27,7 +27,8 @@ import { devicePaths } from "../src/device/paths.ts";
 import { DeviceServer } from "../src/device/server.ts";
 import { TestDriver } from "../src/device/test-driver.ts";
 import { LEFT_TO_STREAM_SERVER, type BoxPointer } from "../src/transports/types.ts";
-import { BoxError, OPERATOR, SPARES, type BoxRecord } from "../src/core/boxes.ts";
+import { BoxError, COLLECT_AFTER_MS, OPERATOR, SPARES, type BoxRecord } from "../src/core/boxes.ts";
+import { recordSeen } from "../src/core/box-stats.ts";
 import { ACCESS_CHECK_EXITS } from "../src/core/in-box.ts";
 import { IDENTITY_STATE } from "../src/core/identity.ts";
 import { quote } from "../src/transports/process.ts";
@@ -8844,4 +8845,18 @@ test("bb box snapshot delete, keep and fork of a box the thread transferred say 
   const listed = await harness.behavior.runCli(["snapshot", "list", box.name, "--thread", RECEIVER]);
   assert.equal(listed.exitCode, 0, listed.stderr);
   assert.match(listed.stdout ?? "", /"a-snap"/);
+});
+
+test("bb box sweep says how many failed and gone boxes it removed (#1530)", async (t) => {
+  const { harness, app, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  world.backend!.faults.acquire = { at: "started", error: new BackendError("no_capacity", "The host ran out of memory.") };
+  await tool("box_acquire", {});
+  const failed = await app.boxes.settled(await only(app));
+  assert.equal(failed?.state, "failed");
+  app.boxLog.reconcile((await app.boxes.all()).map(recordSeen), () => [], Date.now());
+  assert.match((await harness.behavior.runCli(["sweep"])).stdout ?? "", /\nFailed and gone boxes removed an hour after they ended: 0\n$/);
+  await app.boxes.update(failed!, () => ({ diedAt: Date.now() - COLLECT_AFTER_MS }));
+  assert.match((await harness.behavior.runCli(["sweep"])).stdout ?? "", /\nFailed and gone boxes removed an hour after they ended: 1\n$/);
+  assert.equal(await app.boxes.find(failed!.id), null);
 });
