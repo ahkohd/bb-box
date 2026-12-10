@@ -629,6 +629,30 @@ test("an agent acquires a box, runs commands, copies files both ways and release
   assert.match(text(await tool("box_list", {})), /This thread has no boxes/);
 });
 
+test("an agent holding one of the user's machines is told to ask the user before releasing it, and box_release refuses it", async (t) => {
+  const { harness, app, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  assert.ok(!isError(await tool("box_acquire", {})));
+  const held = await only(app);
+  await app.boxes.update(held, () => ({ usersMachine: true }));
+  const warning = /It is one of the user's machines\. Releasing it deletes it and its disk, so ask the user before you release it\./;
+
+  const status = text(await tool("box_status", { box: held.name }));
+  assert.match(status, warning);
+  assert.match(status, /transfer it back with box_transfer, to "machines"/);
+  assert.doesNotMatch(status, /Call box_release/);
+
+  const refused = await tool("box_release", { box: held.name });
+  assert.ok(isError(refused), text(refused));
+  assert.match(text(refused), new RegExp(`Box ${held.name} is one of the user's machines, transferred to this thread\\. Releasing it deletes it and its disk, so box_release does not release it\\. Ask the user`));
+  assert.equal((await app.boxes.find(held.id))?.state, "ready", "the box is not released");
+
+  const stopped = text(await tool("box_stop", { box: held.name }));
+  assert.match(stopped, warning);
+  assert.doesNotMatch(stopped, /box_release if you do not/);
+  assert.match(text(await tool("box_status", { box: held.name })), warning);
+});
+
 test("a run that times out says how to start a long job in the box's own shell", async (t) => {
   for (const [kind, options, background] of [
     ["linux", {}, "nohup <cmd> >job.log 2>&1 &"],

@@ -84,7 +84,7 @@ For example:
 
 - A thread that is done transfers its box to a thread that takes over the work, so the box is not released when the first thread is archived.
 - When boxes are scarce, as when a backend is full or at its limit, a thread transfers a box it no longer needs to a thread that needs one.
-- You transfer one of your machines to a thread, and transfer it back when the thread is done: `bb box transfer <box> --thread <thread> --to machines`. A machine transferred to a thread is released, disk and all, when that thread is archived or deleted, unless it is transferred back first. It stays one of your machines while threads hold it, even if that thread transfers it on: each thread that holds it is told that releasing it deletes it and its disk, and to ask you first.
+- You transfer one of your machines to a thread, and transfer it back when the thread is done: `bb box transfer <box> --thread <thread> --to machines`. A machine transferred to a thread is released, disk and all, when that thread is archived or deleted, unless it is transferred back first. It stays one of your machines while threads hold it, even if that thread transfers it on: each thread that holds it is told that releasing it deletes it and its disk, and to ask you first. Its agent's `box_status` says so too, and its `box_release` refuses it, so only you release it, from the Boxes page or with `bb box release`.
 
 The receiving thread must be open, and its project must be one the box's backend serves. It may be in another project: the box then takes that project. A box whose name the receiver has already gets a new one, and the answer says which.
 

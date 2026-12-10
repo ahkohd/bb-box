@@ -836,9 +836,16 @@ function transferRefusal(box: BoxRecord, to: string): BoxError | null {
 
 const FROM_A_THREAD = [`Use it with box_run, box_copy and the other box tools, and release it with box_release when you are done.`, `It is released when this thread is archived or deleted.`];
 
+export const USERS_MACHINE_WARNING = `It is one of the user's machines. Releasing it deletes it and its disk, so ask the user before you release it.`;
+
+export function usersMachineRefusal(box: Pick<BoxRecord, "name">): BoxError {
+  const words = `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it deletes it and its disk, so box_release does not release it. Ask the user: they can release it from the Boxes page or with bb box release. When this thread is done with it, transfer it back with box_transfer, to "machines".`;
+  return new BoxError("not_owner", words, words);
+}
+
 const FROM_THE_USERS_MACHINES = [
   `Use it with box_run, box_copy and the other box tools.`,
-  `It is one of the user's machines. Releasing it deletes it and its disk, so ask the user before you release it.`,
+  USERS_MACHINE_WARNING,
   `It is also released, disk and all, when this thread is archived or deleted.`,
 ];
 
