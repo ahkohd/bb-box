@@ -100,7 +100,7 @@ export interface ImageFailure {
 export interface DesktopState {
   /** Null when the thread has no such box, for example once it is released. */
   readonly box: BoxView | null;
-  readonly givenTo?: { readonly name: string; readonly holder: string } | null;
+  readonly transferredTo?: { readonly name: string; readonly holder: string } | null;
   readonly desktopPath: string;
   readonly terminalPath: string;
   /**

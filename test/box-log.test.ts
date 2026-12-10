@@ -225,12 +225,12 @@ test("a box's newest events come from the log oldest first with how many it hold
   assert.deepEqual([log.newestEvents("bxone", 20)?.events.length, log.newestEvents("bxone", 20)?.total], [10, 10]);
   assert.deepEqual([log.newestEvents("bxone", null)?.events.length, log.newestEvents("bxone", null)?.total], [10, 10]);
   assert.deepEqual(log.newestEvents("bxnone", 3), { events: [], total: 0 });
-  assert.deepEqual(log.gaveAway("thr_one", "bxtwo"), { box: "bxtwo", name: "calm-otter" });
+  assert.deepEqual(log.transferredAway("thr_one", "bxtwo"), { box: "bxtwo", name: "calm-otter" });
 
   source.handle().prepare("ALTER TABLE boxlog.box_events RENAME TO box_events_unreadable").run();
   assert.equal(log.newestEvents("bxone", 3), null);
   assert.deepEqual(log.events("bxone"), []);
-  assert.equal(log.gaveAway("thr_one", "bxtwo"), null);
+  assert.equal(log.transferredAway("thr_one", "bxtwo"), null);
   assert.equal(problems.length, 3);
   assert.match(problems[0]!, /^read the box log: no such table: boxlog\.box_events/);
   source.close();

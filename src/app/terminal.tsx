@@ -629,7 +629,7 @@ export function BoxTerminal({
   } else if (state && !box) {
     // Released: as the desktop's tab says it, not "Connecting…".
     tone = "off";
-    words = state?.givenTo ? "Given away" : "Released";
+    words = state?.transferredTo ? "Transferred" : "Released";
   } else if (box && box.state !== "ready") {
     tone =
       box.state === "stopped"
@@ -708,7 +708,7 @@ export function BoxTerminal({
         {error ? (
           <Notice>{error}</Notice>
         ) : !state ? null : !box ? (
-          <ReleasedNotice name={lastName.current} back={onBack} givenTo={state.givenTo ?? null} />
+          <ReleasedNotice name={lastName.current} back={onBack} transferredTo={state.transferredTo ?? null} />
         ) : box.state === "stopped" ? (
           <Notice
             action={

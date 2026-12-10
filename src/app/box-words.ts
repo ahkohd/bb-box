@@ -62,10 +62,13 @@ export function stepTime(ms: number): string {
 
 export type ThreadTitles = Readonly<Record<string, string | null>>;
 
-function agentThreadWords(threadId: string, title: string | null | undefined): string {
+export function threadWords(threadId: string, title: string | null | undefined): string {
   const trimmed = title?.trim();
-  if (trimmed === THIS_BOX_THREAD) return THIS_BOX_THREAD;
-  return trimmed && trimmed !== UNTITLED_THREAD ? `"${trimmed}"` : `thread ${threadId}`;
+  return trimmed && trimmed !== UNTITLED_THREAD && trimmed !== THIS_BOX_THREAD ? `the thread "${trimmed}"` : `thread ${threadId}`;
+}
+
+function agentThreadWords(threadId: string, title: string | null | undefined): string {
+  return title?.trim() === THIS_BOX_THREAD ? THIS_BOX_THREAD : threadWords(threadId, title);
 }
 
 export function actorWords(actor: Actor | null | undefined, titles: ThreadTitles): string | null {

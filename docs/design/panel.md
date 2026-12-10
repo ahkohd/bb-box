@@ -744,16 +744,19 @@ one with the plus, or from a thread's Box panel."
 A box's page ends with its history, a card headed "History": the box log's
 events, newest first, in the words `bb box history` and `box_status` use,
 from one module, `src/core/box-log.ts`. Each row is one sentence, such as
-"Transferred by the agent in Fix the login form. From the thread "Fix the
-login form" to the thread "Run the checks".", in the small size and the
+"Transferred by the agent in the thread "Fix the login form" to the thread
+"Run the checks".", in the small size and the
 foreground colour, with how long ago on its right in the muted colour, and
 the day and time in its tooltip. An agent's thread is named by its title, as
 elsewhere on the page, and so is each thread an event's words name, such as
-the giver and the receiver of a transfer; a thread with no title keeps its
-ID. The page is the person's, so it shows every event, snapshot events
+the thread that transferred the box and the one that received it, as
+'the thread "Fix the login form"'. A thread with no title keeps its ID, as
+"thread thr_x", the box's own thread included. The page is the person's, so it shows every event, snapshot events
 included. The page reads the newest 8 and how many there are; "Show 3
-earlier events" reads the rest. Rows wrap at 360 px: the
-sentence takes the width, and the time goes under it when it does not fit.
+earlier events" reads the rest. If the box log cannot be read, the card says
+so, and offers "Read again" when there is no earlier-events button to press.
+Rows wrap at 360 px: the sentence takes the width, and the time goes under
+it when it does not fit.
 A box with no events has no card.
 
 ## The Monitor's Open menu

@@ -1162,7 +1162,7 @@ test("a snapshot take or restore that the giver asked for, run after the box cha
   const box = await readyBox(state);
   const target = (await state.snapshots.take(COMMAND, box, standing(box), { name: "before" })).snapshot!;
   await state.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
-  const words = `Box ${box.name} was given to thread thr_two before this could run, so nothing was done. To act on it, run the command again with --thread thr_two.`;
+  const words = `Box ${box.name} was transferred to thread thr_two before this could run, so nothing was done. To act on it, run the command again with --thread thr_two.`;
   assert.equal((await rejection(state.snapshots.take(COMMAND, box, standing(box), { name: "late" }))).message, words);
   assert.equal((await rejection(state.snapshots.restore(COMMAND, box, standing(box), target.id))).message, words);
   assert.deepEqual(state.store.records().map((record) => record.name), ["before"]);
@@ -1181,7 +1181,7 @@ test("a snapshot delete, keep or fork that the giver asked for, run after the bo
     reached();
     return relabelled;
   };
-  const giving = state.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
+  const transferring = state.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
   await relabelReached;
   assert.notEqual(state.store.record(target.id)!.box.name, box.name, "the snapshot record has the receiver's name for the box before the relabel ends");
   const queued = [
@@ -1191,11 +1191,11 @@ test("a snapshot delete, keep or fork that the giver asked for, run after the bo
     rejection(state.snapshots.take(COMMAND, box, standing(box), { name: "late" })),
   ];
   release();
-  const answer = await giving;
-  const words = `Box ${box.name} was given to thread thr_two and renamed ${answer.box.name} there before this could run, so nothing was done. To act on it, run the command again with --thread thr_two and the name ${answer.box.name}.`;
+  const answer = await transferring;
+  const words = `Box ${box.name} was transferred to thread thr_two and renamed ${answer.box.name} there before this could run, so nothing was done. To act on it, run the command again with --thread thr_two and the name ${answer.box.name}.`;
   const refusals = await Promise.all(queued);
   assert.deepEqual(refusals.map((refused) => refused.message), [words, words, words, words]);
-  assert.equal(refusals[0]!.agentMessage, `Box ${box.name} was given to thread thr_two and renamed ${answer.box.name} there before this could run, so nothing was done. Ask thread thr_two to do it.`);
+  assert.equal(refusals[0]!.agentMessage, `Box ${box.name} was transferred to thread thr_two and renamed ${answer.box.name} there before this could run, so nothing was done. Ask thread thr_two to do it.`);
   assert.deepEqual(state.store.records().map((record) => [record.name, record.keptUntil]), [["before", null]]);
   assert.equal((await state.boxes.list("thr_two")).length, 2, "no fork was made");
   assert.deepEqual(await state.boxes.list(THREAD), []);
@@ -1213,12 +1213,12 @@ test("a box's snapshot records name its new holder while the transfer still rela
     reached();
     return relabelled;
   };
-  const giving = state.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
+  const transferring = state.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
   await relabelReached;
   assert.equal(state.store.record(target.id)!.box.thread, "thr_two", "the record names the receiver before the relabel ends");
   const bulk = bulkApply(state.snapshots, [target.id], "delete");
   release();
-  await giving;
+  await transferring;
   const done = await bulk;
   assert.deepEqual(done.refused, []);
   assert.deepEqual(done.done.map((one) => one.words), ["Deleted."]);

@@ -101,7 +101,7 @@ import {
   type SlotKind,
 } from "./device-host.ts";
 import { chooseResize, chooseSize, defaultSize, describeSize, formatMiB, kindSizes, sameMachineSize, sameSize, type SizeRequest } from "./sizes.ts";
-import { BY_OUTSIDE, EVENT_WORDS_BYTES, UNKNOWN_ACTOR, byBbBox, openStop, utf8Prefix, type Actor, type BoxEvent, type BoxEventKind, type BoxLog, type GivenAway, type Observation } from "./box-log.ts";
+import { BY_OUTSIDE, EVENT_WORDS_BYTES, UNKNOWN_ACTOR, byBbBox, openStop, utf8Prefix, type Actor, type BoxEvent, type BoxEventKind, type BoxLog, type TransferredAway, type Observation } from "./box-log.ts";
 import { POWER_CHECK_GAP_MS } from "./reach.ts";
 import { forkCapacityWords } from "./snapshot-refusals.ts";
 import { EVERYONE, NONE_SERVES_THREAD, inAcquireOrder, isShared, keptForOthersWords, reservedRank, servesAudience, threadAudience, tiersFor, type Audience } from "./reserved.ts";
@@ -767,28 +767,30 @@ export function changedHands(box: Pick<BoxRecord, "name" | "threadId">, now: Pic
 
 type Holding = Pick<BoxRecord, "name" | "threadId">;
 
-function givenWords(given: Holding, now: Holding, receiver: string): string {
-  const renamed = now.name === given.name ? "" : ` and renamed ${now.name} there`;
-  return `Box ${given.name} was given to ${receiver}${renamed}`;
+function transferredWords(from: Holding, now: Holding, receiver: string): string {
+  const renamed = now.name === from.name ? "" : ` and renamed ${now.name} there`;
+  return `Box ${from.name} was transferred to ${receiver}${renamed}`;
 }
 
-function changedHandsForPerson(given: Holding, now: Holding, when: HandedOverWhen): string {
-  const named = now.name === given.name ? "" : ` and the name ${now.name}`;
-  return `${givenWords(given, now, holderWords(now.threadId))}${when === "before-it-ran" ? BEFORE_IT_RAN : noLongerHeldWords(given.threadId)} To act on it, run the command again with ${holderOption(now)}${named}.`;
+function changedHandsForPerson(from: Holding, now: Holding, when: HandedOverWhen): string {
+  const named = now.name === from.name ? "" : ` and the name ${now.name}`;
+  return `${transferredWords(from, now, holderWords(now.threadId))}${when === "before-it-ran" ? BEFORE_IT_RAN : noLongerHeldWords(from.threadId)} To act on it, run the command again with ${holderOption(now)}${named}.`;
 }
 
-function changedHandsForAgent(given: Holding, now: Holding, when: HandedOverWhen): string {
+function changedHandsForAgent(from: Holding, now: Holding, when: HandedOverWhen): string {
   const ask = now.threadId === OPERATOR ? "Ask the user, who holds it now." : `Ask thread ${now.threadId} to do it.`;
-  return `${givenWords(given, now, holderWords(now.threadId))}${when === "before-it-ran" ? BEFORE_IT_RAN : ", so this thread no longer has it."} ${ask}`;
+  return `${transferredWords(from, now, holderWords(now.threadId))}${when === "before-it-ran" ? BEFORE_IT_RAN : ", so this thread no longer has it."} ${ask}`;
 }
 
 const OPEN_FROM_THE_BOXES_PAGE = "Open it from the Boxes page.";
 const OPEN_FROM_YOUR_MACHINES = "Open it from the Boxes page, under Machines.";
+const TRY_AGAIN = "Try again.";
 
 export function changedHandsForPanel(error: ChangedHands, holders: { readonly giver: string; readonly receiver: string }): string {
-  const { given, now, when } = error;
-  const gone = when === "before-it-ran" ? BEFORE_IT_RAN : `, so ${holders.giver} no longer ${given.threadId === OPERATOR ? "have" : "has"} it.`;
-  return `${givenWords(given, now, holders.receiver)}${gone} ${now.threadId === OPERATOR ? OPEN_FROM_YOUR_MACHINES : OPEN_FROM_THE_BOXES_PAGE}`;
+  const { from, now, when } = error;
+  if (when === "before-it-ran") return `${transferredWords(from, now, holders.receiver)}${BEFORE_IT_RAN} ${TRY_AGAIN}`;
+  const gone = `, so ${holders.giver} no longer ${from.threadId === OPERATOR ? "have" : "has"} it.`;
+  return `${transferredWords(from, now, holders.receiver)}${gone} ${now.threadId === OPERATOR ? OPEN_FROM_YOUR_MACHINES : OPEN_FROM_THE_BOXES_PAGE}`;
 }
 
 const TRANSFER_HOLDS: readonly (readonly [(box: BoxRecord) => boolean, string])[] = [
@@ -812,7 +814,7 @@ function transferRefusal(box: BoxRecord, to: string): BoxError | null {
   if (box.threadId === SPARES) return new BoxError("unsupported", `Box ${box.name} is a spare, which no one holds until an acquire claims it. Acquire a box for the thread instead.`);
   if (box.role === "machine") return new BoxError("unsupported", `Box ${box.name} is thread ${box.threadId}'s own BB machine, which BB removes with the thread, so it cannot change hands. Acquire a box for the other thread instead.`);
   if (to === SPARES) return new BoxError("invalid_value", `A box goes to a thread or to your machines, not to the spares.`);
-  if (to === box.threadId) return new BoxError("invalid_value", `Box ${box.name} is held by ${holderWords(to)} already. Name another thread to give it to.`);
+  if (to === box.threadId) return new BoxError("invalid_value", `Box ${box.name} is held by ${holderWords(to)} already. Name another thread to transfer it to.`);
   if (box.state === "releasing") return new BoxError("released", `Box ${box.name} is being released, so it cannot change hands. ${to === OPERATOR ? "Acquire another of your machines instead." : `Thread ${to} can acquire a box of its own instead.`}`);
   if (box.state === "gone") return new BoxError("released", `Box ${box.name}'s guest was deleted outside ${PRODUCT}, so there is nothing to transfer. Release it instead.`);
   if (box.state === "failed") return new BoxError("released", `Box ${box.name} failed, so there is nothing to transfer. Release it, and acquire another.`);
@@ -820,14 +822,21 @@ function transferRefusal(box: BoxRecord, to: string): BoxError | null {
   return null;
 }
 
+const FROM_A_THREAD = [`Use it with box_run, box_copy and the other box tools, and release it with box_release when you are done.`, `It is released when this thread is archived or deleted.`];
+
+const FROM_THE_USERS_MACHINES = [
+  `Use it with box_run, box_copy and the other box tools.`,
+  `It is one of the user's machines. Releasing it deletes it and its disk, so ask the user before you release it.`,
+  `It is also released, disk and all, when this thread is archived or deleted.`,
+];
+
 function receivedWords(answer: TransferAnswer): string {
   const { box } = answer;
   const renamed = answer.renamedFrom ? `, renamed from ${answer.renamedFrom} as this thread has a box of that name` : "";
   return [
-    `This thread now holds box ${box.name} (${box.kindLabel})${renamed}, given by ${holderWords(answer.from)}.`,
+    `This thread now holds box ${box.name} (${box.kindLabel})${renamed}, transferred from ${answer.from === OPERATOR ? "the user's machines" : holderWords(answer.from)}.`,
     `Its disk, running processes and snapshots are as they were.`,
-    `Use it with box_run, box_copy and the other box tools, and release it with box_release when you are done.`,
-    answer.from === OPERATOR ? `It is one of the user's machines, and is released, disk and all, when this thread is archived or deleted, unless it is transferred back to "machines" first.` : `It is released when this thread is archived or deleted.`,
+    ...(answer.from === OPERATOR ? FROM_THE_USERS_MACHINES : FROM_A_THREAD),
     ...(box.guest?.endsAt === undefined ? [] : [endsAtWords(box, box.guest.endsAt)]),
   ].join(" ");
 }
@@ -896,12 +905,12 @@ export class BoxError extends Error {
 export class ReleaseWaits extends BoxError {}
 
 export class ChangedHands extends BoxError {
-  readonly given: Holding;
+  readonly from: Holding;
   readonly now: Holding;
   readonly when: HandedOverWhen;
-  constructor(given: Holding, now: Holding, when: HandedOverWhen) {
-    super("not_found", changedHandsForPerson(given, now, when), changedHandsForAgent(given, now, when));
-    this.given = given;
+  constructor(from: Holding, now: Holding, when: HandedOverWhen) {
+    super("not_found", changedHandsForPerson(from, now, when), changedHandsForAgent(from, now, when));
+    this.from = from;
     this.now = now;
     this.when = when;
   }
@@ -1454,16 +1463,16 @@ export class Boxes {
     return threadId ? this.#read(threadId, boxId) : null;
   }
 
-  async #givenAwayBy(threadId: string, ref: string): Promise<BoxError | null> {
-    let given: GivenAway | null = null;
+  async #transferredAwayBy(threadId: string, ref: string): Promise<BoxError | null> {
+    let transferred: TransferredAway | null = null;
     try {
-      given = this.#deps.events?.gaveAway?.(threadId, ref) ?? null;
+      transferred = this.#deps.events?.transferredAway?.(threadId, ref) ?? null;
     } catch (error) {
       this.#deps.logError("box log", error);
     }
-    if (!given) return null;
-    const now = await this.find(given.box);
-    return now && now.threadId !== threadId ? changedHands({ name: given.name, threadId }, now, "after-it-went") : null;
+    if (!transferred) return null;
+    const now = await this.find(transferred.box);
+    return now && now.threadId !== threadId ? changedHands({ name: transferred.name, threadId }, now, "after-it-went") : null;
   }
 
   /** A thread's box by ID or friendly name. */
@@ -1471,8 +1480,8 @@ export class Boxes {
     const boxes = await this.list(threadId);
     const box = boxes.find((candidate) => candidate.id === ref) ?? boxes.find((candidate) => candidate.name === ref);
     if (!box) {
-      const given = await this.#givenAwayBy(threadId, ref);
-      if (given) throw given;
+      const refusal = await this.#transferredAwayBy(threadId, ref);
+      if (refusal) throw refusal;
       const names = boxes.map((candidate) => candidate.name).join(", ");
       throw new BoxError("not_found", `This thread has no box "${ref}".${names ? ` Its boxes are: ${names}.` : " It has no boxes."}`);
     }
@@ -3394,7 +3403,7 @@ export class Boxes {
     if (doing) throw heldWords(current, doing);
     const projectId = await this.#receiverProject(current, to);
     if (!this.serves(current.backend, ownedByThread(to) ? threadAudience(projectId) : EVERYONE)) {
-      throw new BoxError("unsupported", `${current.backendLabel} is kept for certain projects, and ${holderWords(to)} ${to === OPERATOR ? "are" : "is"} not in one of them, so box ${current.name} cannot go there. Give it to a thread of one of those projects, or ask the user.`);
+      throw new BoxError("unsupported", `${current.backendLabel} is kept for certain projects, and ${holderWords(to)} ${to === OPERATOR ? "are" : "is"} not in one of them, so box ${current.name} cannot go there. Transfer it to a thread of one of those projects, or ask the user.`);
     }
     const held = await this.list(to);
     const active = held.filter((other) => isActive(other) && other.role === "box");

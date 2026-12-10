@@ -587,11 +587,11 @@ function server(initial: BoxView[], options: { projects?: { id: string; name: st
   };
   const find = (ref: string) => boxes.find((candidate) => candidate.id === ref || candidate.name === ref) ?? null;
   const ended = new Map<string, EndedBox>();
-  const given = new Map<string, NonNullable<DesktopState["givenTo"]>>();
-  const give = (ref: string, holder: string) => {
+  const transferred = new Map<string, NonNullable<DesktopState["transferredTo"]>>();
+  const transferBox = (ref: string, holder: string) => {
     const found = find(ref);
     if (!found) return;
-    given.set(found.id, { name: found.name, holder });
+    transferred.set(found.id, { name: found.name, holder });
     boxes = boxes.filter((candidate) => candidate !== found);
   };
   const endOf = (ref: string, how: EndedBox["how"]) => {
@@ -603,7 +603,7 @@ function server(initial: BoxView[], options: { projects?: { id: string; name: st
   const copyInBox = (text: string) => (boxClipboard = { text, serial: (boxClipboard?.serial ?? 0) + 1 });
   const handlers: PluginRpcTestHandlers<Contract> = {
     state: ({ threadId }): PanelState => ({ boxes: threadId === THREAD ? boxes : [], kinds: options.kinds ?? KINDS, backends: BACKENDS, desktopPath: DESKTOP_PATH, terminalPath: TERMINAL_PATH, runsOn: options.runsOn ?? null, imageOffer: options.imageOffer ?? false, images: options.images ?? [], desktopOnDemand: options.desktopOnDemand ?? null, desktopProblem: options.desktopProblem ?? null, access: options.access ?? null }),
-    desktop: ({ box: ref }): DesktopState => ({ box: find(ref) ?? machines.find((entry) => entry.box.id === ref)?.box ?? (options.runsOn?.box.id === ref ? options.runsOn.box : null), ...(given.has(ref) ? { givenTo: given.get(ref)! } : {}), desktopPath: DESKTOP_PATH, terminalPath: TERMINAL_PATH, video: options.video ?? false, videoByDefault: options.videoByDefault ?? options.video ?? false, sharp: options.sharp ?? null, switching: options.switching?.on ?? false }),
+    desktop: ({ box: ref }): DesktopState => ({ box: find(ref) ?? machines.find((entry) => entry.box.id === ref)?.box ?? (options.runsOn?.box.id === ref ? options.runsOn.box : null), ...(transferred.has(ref) ? { transferredTo: transferred.get(ref)! } : {}), desktopPath: DESKTOP_PATH, terminalPath: TERMINAL_PATH, video: options.video ?? false, videoByDefault: options.videoByDefault ?? options.video ?? false, sharp: options.sharp ?? null, switching: options.switching?.on ?? false }),
     profile: async () => ({ lines: [] }),
     "setup.offer": () => ({ machines: setups, access: options.access ?? null }),
     "images.list": () => ({ images: options.rebuildable ?? [] }),
@@ -873,7 +873,7 @@ function server(initial: BoxView[], options: { projects?: { id: string; name: st
     "monitor.history": () => null,
     boxEvents: ({ box: id }) => (boxes.some((candidate) => candidate.id === id) ? (options.events ?? []) : []),
   };
-  return { handlers, changes, asked, copyInBox, operations, receipts, give };
+  return { handlers, changes, asked, copyInBox, operations, receipts, transferBox };
 }
 
 function savedLike(draft: ConfigDocument, revision: number, drivers: ConfigState["drivers"] = configState({ document: draft }).drivers): ConfigDocument {
@@ -7229,16 +7229,16 @@ test("the Boxes page lists every box under its thread, servers as well as deskto
   }
 });
 
-test("a desktop tab whose box this thread gave to another thread says who has it, not Released, and offers nothing that needs the box", async () => {
-  const { handlers, give } = server([desktopBox()]);
+test("a desktop tab whose box this thread transferred to another thread says who has it, not Released, and offers nothing that needs the box", async () => {
+  const { handlers, transferBox } = server([desktopBox()]);
   const slot = desktopTab(handlers);
   await waitFor(() => expect(novnc.FakeRfb.made).toHaveLength(1));
   act(() => void novnc.FakeRfb.made[0]!.dispatchEvent(new Event("connect")));
   expect(await slot.findByRole("button", { name: "Take control" })).toBeTruthy();
-  give("box_2", "thread thr_two");
+  transferBox("box_2", "thread thr_two");
   await slot.behavior.emitRealtime("changed", { threadId: THREAD });
-  expect(await slot.findByText("bold-heron was given to thread thr_two, so this tab no longer shows it.")).toBeTruthy();
-  expect(slot.getByText("Given away")).toBeTruthy();
+  expect(await slot.findByText("bold-heron was transferred to thread thr_two, so this tab no longer shows it.")).toBeTruthy();
+  expect(slot.getByText("Transferred")).toBeTruthy();
   expect(slot.queryByText("Released")).toBeNull();
   expect(slot.queryByText(/has been released/)).toBeNull();
   expect(slot.queryByRole("button", { name: "Take control" })).toBeNull();
@@ -7263,14 +7263,14 @@ test("a terminal tab whose box is released while it is open names the box and sa
   expect(slot.getAllByText("calm-otter").length).toBeGreaterThan(0);
 });
 
-test("a terminal tab whose box this thread gave to your machines says so, not Released", async () => {
-  const { handlers, give } = server([box()]);
+test("a terminal tab whose box this thread transferred to your machines says so, not Released", async () => {
+  const { handlers, transferBox } = server([box()]);
   const slot = terminalTab(handlers);
   await waitFor(() => expect(FakeSocket.made).toHaveLength(1));
-  give("box_1", "your machines");
+  transferBox("box_1", "your machines");
   await slot.behavior.emitRealtime("changed", { threadId: THREAD });
-  expect(await slot.findByText("calm-otter was given to your machines, so this tab no longer shows it.")).toBeTruthy();
-  expect(slot.getByText("Given away")).toBeTruthy();
+  expect(await slot.findByText("calm-otter was transferred to your machines, so this tab no longer shows it.")).toBeTruthy();
+  expect(slot.getByText("Transferred")).toBeTruthy();
   expect(slot.queryByText("Released")).toBeNull();
 });
 
@@ -12921,13 +12921,13 @@ test("a box's page lists its history newest first, in the words bb box history u
   const slot = renderSlot(page!, { subPath: "box/box_2" }, { rpc: handlers, pluginId: "bb-box", sdk: { threads: { get: async ({ threadId }: { threadId: string }) => (titles[threadId] ? makeThreadResponse({ id: threadId, title: titles[threadId] }) : Promise.reject(new Error("no such thread"))) } } });
   const history = await slot.findByRole("region", { name: "History" });
   const rows = () => within(history).getAllByRole("listitem").map((row) => row.querySelector("p")!.textContent);
-  await waitFor(() => expect(rows()[1]).toBe('Snapshot taken by the agent in "UI thread". "before" (sn_1): disk only, in 2 s.'));
+  await waitFor(() => expect(rows()[1]).toBe('Snapshot taken by the agent in the thread "UI thread". "before" (sn_1): disk only, in 2 s.'));
   await waitFor(() => expect(rows()[0]).toBe('Transferred by a bb box command. From the thread "Fix the login form" to thread thr_lost.'));
   expect(rows()).toHaveLength(8);
   expect(within(history).getAllByRole("listitem")[0]!.querySelector("time")!.textContent).toBe("30 min ago");
   fireEvent.click(within(history).getByRole("button", { name: "Show 3 earlier events" }));
   await waitFor(() => expect(rows()).toHaveLength(11));
-  expect(rows().at(-1)).toBe('Acquired by the agent in "UI thread".');
+  expect(rows().at(-1)).toBe('Acquired by the agent in the thread "UI thread".');
   expect(within(history).queryByRole("button")).toBeNull();
 });
 
@@ -12947,8 +12947,18 @@ test("a box's page names by its quoted title a thread that only an earlier event
   const rows = () => within(history).getAllByRole("listitem").map((row) => row.querySelector("p")!.textContent);
   fireEvent.click(await within(history).findByRole("button", { name: "Show 2 earlier events" }));
   await waitFor(() => expect(rows()).toHaveLength(10));
-  await waitFor(() => expect(rows().at(-1)).toBe('Acquired by the agent in "Build the release".'));
-  expect(rows().at(-2)).toBe('Transferred by the agent in "Build the release" to the thread "UI thread".');
+  await waitFor(() => expect(rows().at(-1)).toBe('Acquired by the agent in the thread "Build the release".'));
+  expect(rows().at(-2)).toBe('Transferred by the agent in the thread "Build the release" to the thread "UI thread".');
+});
+
+test("a box's page names an untitled holder in a transfer by its ID, not as the box's own thread in quotes", async () => {
+  const at = Date.now() - 60 * 60_000;
+  const events: BoxEvent[] = [{ seq: 1, box: "box_2", thread: THREAD, name: "bold-heron", at, kind: "transferred", by: { is: "person" }, words: `From thread thr_giver to thread ${THREAD}.` }];
+  const { handlers } = server([desktopBox()], { events, holder: { id: THREAD, title: "", running: false } });
+  const [page] = app.navPanels;
+  const slot = renderSlot(page!, { subPath: "box/box_2" }, { rpc: handlers, pluginId: "bb-box", sdk: { threads: { get: async ({ threadId }: { threadId: string }) => (threadId === "thr_giver" ? makeThreadResponse({ id: threadId, title: "Build it" }) : Promise.reject(new Error("no such thread"))) } } });
+  const history = await slot.findByRole("region", { name: "History" });
+  await waitFor(() => expect(within(history).getByRole("listitem").querySelector("p")!.textContent).toBe(`Transferred by you. From the thread "Build it" to thread ${THREAD}.`));
 });
 
 test("a box's page names the agent's thread by its ID when BB gives no title, not as the box's own thread", async () => {
@@ -12977,6 +12987,29 @@ test("a box's page, its earlier events shown, reads them all again when more eve
   expect(within(history).queryByRole("button")).toBeNull();
 });
 
+test("a box's page whose read of the events between fails says so and offers Read again, which fills the gap", async () => {
+  const at = Date.now() - 60 * 60_000;
+  const event = (seq: number): BoxEvent => ({ seq, box: "box_2", thread: THREAD, name: "bold-heron", at: at + seq * 1_000, kind: seq % 2 ? "started" : "stop-asked", by: { is: "person" }, words: null });
+  const events = Array.from({ length: 10 }, (_, index) => event(index * 3));
+  const { handlers } = server([desktopBox()], { events });
+  let logReadable = true;
+  const slot = boxPageAt({ ...handlers, boxEvents: (input) => (logReadable ? [...(handlers.boxEvents!(input) as BoxEvent[])] : []) }, "box/box_2");
+  const history = await slot.findByRole("region", { name: "History" });
+  const shown = () => within(history).getAllByRole("listitem").length;
+  fireEvent.click(await within(history).findByRole("button", { name: "Show 2 earlier events" }));
+  await waitFor(() => expect(shown()).toBe(10));
+  logReadable = false;
+  events.push(...Array.from({ length: 12 }, (_, index) => event(100 + index * 5)));
+  await slot.behavior.emitRealtime("changed", { threadId: THREAD });
+  expect(await within(history).findByText("BB Box could not read the earlier events. Try again.")).toBeTruthy();
+  expect(shown()).toBe(18);
+  logReadable = true;
+  fireEvent.click(within(history).getByRole("button", { name: "Read again" }));
+  await waitFor(() => expect(shown()).toBe(22));
+  expect(within(history).queryByText("BB Box could not read the earlier events. Try again.")).toBeNull();
+  expect(within(history).queryByRole("button")).toBeNull();
+});
+
 test("a box's page keeps Show earlier events when the box log answers with no events, and says it could not read them", async () => {
   const at = Date.now() - 60 * 60_000;
   const events = Array.from({ length: 10 }, (_, seq): BoxEvent => ({ seq, box: "box_2", thread: THREAD, name: "bold-heron", at: at + seq * 1_000, kind: "started", by: { is: "person" }, words: null }));
@@ -12996,25 +13029,25 @@ test("a box's page shows no history when its log has no events", async () => {
   expect(slot.queryByRole("region", { name: "History" })).toBeNull();
 });
 
-test("the Terminal tab opened bare stays on the box it opened once the thread gives it away, and says who has it", async () => {
+test("the Terminal tab opened bare stays on the box it opened once the thread transfers it, and says who has it", async () => {
   const action = app.threadPanelActions.find((candidate) => candidate.id === "terminal");
-  const { handlers, give } = server([box()]);
+  const { handlers, transferBox } = server([box()]);
   const slot = renderSlot(action!, { threadId: THREAD, params: null }, { rpc: handlers, pluginId: "bb-box" });
   await waitFor(() => expect(new URL(FakeSocket.made.at(-1)!.url).searchParams.get("box")).toBe("box_1"));
-  give("box_1", 'the thread "Carry on with QA"');
+  transferBox("box_1", 'the thread "Carry on with QA"');
   await slot.behavior.emitRealtime("changed", { threadId: THREAD });
-  expect(await slot.findByText('calm-otter was given to the thread "Carry on with QA", so this tab no longer shows it.')).toBeTruthy();
-  expect(slot.getByText("Given away")).toBeTruthy();
+  expect(await slot.findByText('calm-otter was transferred to the thread "Carry on with QA", so this tab no longer shows it.')).toBeTruthy();
+  expect(slot.getByText("Transferred")).toBeTruthy();
   expect(slot.queryByText("No box with a terminal")).toBeNull();
 });
 
-test("the Desktop tab opened bare stays on the box it opened once the thread gives it away, and says who has it", async () => {
+test("the Desktop tab opened bare stays on the box it opened once the thread transfers it, and says who has it", async () => {
   const action = app.threadPanelActions.find((candidate) => candidate.id === "desktop");
-  const { handlers, give } = server([desktopBox()]);
+  const { handlers, transferBox } = server([desktopBox()]);
   const slot = renderSlot(action!, { threadId: THREAD, params: null }, { rpc: handlers, pluginId: "bb-box" });
   await waitFor(() => expect(novnc.FakeRfb.made).toHaveLength(1));
-  give("box_2", 'the thread "Carry on with QA"');
+  transferBox("box_2", 'the thread "Carry on with QA"');
   await slot.behavior.emitRealtime("changed", { threadId: THREAD });
-  expect(await slot.findByText('bold-heron was given to the thread "Carry on with QA", so this tab no longer shows it.')).toBeTruthy();
+  expect(await slot.findByText('bold-heron was transferred to the thread "Carry on with QA", so this tab no longer shows it.')).toBeTruthy();
   expect(slot.queryByText("No desktop box")).toBeNull();
 });

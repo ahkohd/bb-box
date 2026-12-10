@@ -143,7 +143,7 @@ export interface EventsRead {
   readonly total: number;
 }
 
-export interface GivenAway {
+export interface TransferredAway {
   readonly box: string;
   readonly name: string;
 }
@@ -151,7 +151,7 @@ export interface GivenAway {
 export interface BoxLog {
   record(event: BoxEvent): void;
   latest(boxId: string, kinds: readonly BoxEventKind[]): BoxEvent | null;
-  gaveAway?(threadId: string, ref: string): GivenAway | null;
+  transferredAway?(threadId: string, ref: string): TransferredAway | null;
 }
 
 export const EVENT_WORDS_BYTES = 1024;

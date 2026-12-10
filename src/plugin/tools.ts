@@ -79,7 +79,7 @@ const HINTS: Record<BoxErrorCode, string> = {
   invalid_value: "Give a value within what this names.",
 };
 
-const RECEIVER_FULL_HINT = "Transfer the box to another thread, or ask the user.";
+const RECEIVER_FULL_HINT = "Ask the user.";
 
 const REFUSAL_DIRECTS = /\b(?:Ask for|ask the user|ask the person|Fork it|Keep the GPU|Try again later|Start it again later|Leave gpu out)\b/;
 

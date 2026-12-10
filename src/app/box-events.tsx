@@ -4,8 +4,7 @@ import { Button } from "@/components/ui/button";
 import { eventSentence, KEPT_FOR_A_BOX_MS, type BoxEvent } from "../core/box-log.ts";
 import type { Contract } from "../plugin/contract.ts";
 import { useThreadTitles } from "./desktop.tsx";
-import { actorWords, ago, dayAndClock, type ThreadTitles } from "./box-words.ts";
-import { UNTITLED_THREAD } from "./thread-title.ts";
+import { actorWords, ago, dayAndClock, threadWords, type ThreadTitles } from "./box-words.ts";
 
 const KEPT_DAYS = Math.round(KEPT_FOR_A_BOX_MS / (24 * 60 * 60_000));
 
@@ -20,10 +19,7 @@ export function eventThreads(events: readonly BoxEvent[] | undefined): string[] 
 }
 
 export function titledWords(words: string, titles: ThreadTitles): string {
-  return words.replace(THREAD_NAMED_IN_WORDS, (said, threadId: string) => {
-    const title = titles[threadId]?.trim();
-    return title && title !== UNTITLED_THREAD ? `the thread "${title}"` : said;
-  });
+  return words.replace(THREAD_NAMED_IN_WORDS, (_said, threadId: string) => threadWords(threadId, titles[threadId]));
 }
 
 function historySentence(event: BoxEvent, titles: ThreadTitles): string {
@@ -40,13 +36,6 @@ function withEarlier(newest: readonly BoxEvent[], earlier: readonly BoxEvent[] |
   if (!earlier) return newest;
   const last = earlier.at(-1)?.seq ?? -Infinity;
   return [...earlier, ...newest.filter((event) => (event.seq ?? Infinity) > last)];
-}
-
-function leavesAGap(newest: readonly BoxEvent[], total: number, earlier: readonly BoxEvent[] | null): boolean {
-  if (!earlier || total <= newest.length) return false;
-  const lastHeld = earlier.at(-1)?.seq;
-  const oldestNew = newest[0]?.seq;
-  return lastHeld !== undefined && oldestNew !== undefined && oldestNew > lastHeld;
 }
 
 const EARLIER_UNREAD = "BB Box could not read the earlier events. Try again.";
@@ -73,7 +62,7 @@ export function BoxEvents({ boxId, events, total, now, titles }: { boxId: string
       .catch(() => setUnread(true))
       .finally(() => setLoading(false));
   };
-  const gap = leavesAGap(events, total, earlier);
+  const gap = earlier !== null && known.length < total;
   useEffect(() => {
     if (gap) readAll();
   }, [gap, events]);
@@ -95,9 +84,9 @@ export function BoxEvents({ boxId, events, total, now, titles }: { boxId: string
           </li>
         ))}
       </ol>
-      {more > 0 ? (
+      {more > 0 || unread ? (
         <Button type="button" variant="ghost" size="sm" className="-ml-3 mt-1 text-muted-foreground" disabled={loading} onClick={readAll}>
-          Show {more} earlier {more === 1 ? "event" : "events"}
+          {more > 0 ? `Show ${more} earlier ${more === 1 ? "event" : "events"}` : "Read again"}
         </Button>
       ) : null}
       {unread ? <p className="mt-1 text-xs text-muted-foreground">{EARLIER_UNREAD}</p> : null}

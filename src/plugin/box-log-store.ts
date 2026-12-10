@@ -13,7 +13,7 @@ import {
   type BoxLogView,
   type EndedBox,
   type EventsRead,
-  type GivenAway,
+  type TransferredAway,
   type ObservedState,
 } from "../core/box-log.ts";
 import { SCHEMA, type AttachedFile } from "./attached-files.ts";
@@ -341,7 +341,7 @@ export class BoxLogStore implements BoxLog {
     }
   }
 
-  gaveAway(threadId: string, ref: string): GivenAway | null {
+  transferredAway(threadId: string, ref: string): TransferredAway | null {
     if (this.#file.problem) return null;
     try {
       const row = this.#file

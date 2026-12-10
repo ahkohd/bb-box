@@ -102,7 +102,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
 
   const panelWords = async (error: unknown, action: string): Promise<string> => {
     if (!(error instanceof ChangedHands)) return describeError(error, action);
-    const [giver, receiver] = await Promise.all([titledHolder(error.given.threadId), titledHolder(error.now.threadId)]);
+    const [giver, receiver] = await Promise.all([titledHolder(error.from.threadId), titledHolder(error.now.threadId)]);
     return changedHandsForPanel(error, { giver, receiver });
   };
 
@@ -257,22 +257,22 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
     }
   };
 
-  const gaveAway = (threadId: string, boxId: string): boolean => app.boxLog.gaveAway(threadId, boxId)?.box === boxId;
+  const transferredAway = (threadId: string, boxId: string): boolean => app.boxLog.transferredAway(threadId, boxId)?.box === boxId;
 
   const eventsOf = (boxId: string, most: number | null): EventsRead => app.boxLog.newestEvents(boxId, most) ?? { events: [], total: 0 };
 
-  const givenAway = async (threadId: string, ref: string): Promise<BoxRecord | null> => {
-    if (!gaveAway(threadId, ref)) return null;
+  const transferredBox = async (threadId: string, ref: string): Promise<BoxRecord | null> => {
+    if (!transferredAway(threadId, ref)) return null;
     const found = await boxes.find(ref).catch(() => null);
     return found && found.threadId !== threadId ? found : null;
   };
 
-  const givenHolder = (box: BoxRecord): Promise<string> => titledHolder(box.threadId);
+  const holderNow = (box: BoxRecord): Promise<string> => titledHolder(box.threadId);
 
   const desktopBox = async (threadId: string, ref: string): Promise<BoxRecord> => {
     const { box } = await app.resolve(threadId, ref).catch(async (error: unknown) => {
-      const given = error instanceof BoxError && error.code === "not_found" ? await givenAway(threadId, ref) : null;
-      throw given ? new ControlError(`Box ${given.name} was given to ${await givenHolder(given)}, so this tab no longer shows it.`) : error;
+      const transferred = error instanceof BoxError && error.code === "not_found" ? await transferredBox(threadId, ref) : null;
+      throw transferred ? new ControlError(`Box ${transferred.name} was transferred to ${await holderNow(transferred)}, so this tab no longer shows it.`) : error;
     });
     if (!box.capabilities.displays.length) throw new ControlError(`Box ${box.name} has no desktop.`);
     return box;
@@ -325,20 +325,20 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
           throw error;
         },
       );
-      const given = box ? null : await givenAway(threadId, ref);
+      const transferred = box ? null : await transferredBox(threadId, ref);
       const video = !!box && (app.configuration.document.general.video ?? GENERAL_DEFAULTS.video) && desktopDisplays(box.capabilities.displays).some((display) => display.protocol === "selkies");
       const videoByDefault = video && !desktopDisplays(box.capabilities.displays).some((display) => display.protocol === "selkies" && display.byChoice);
       const sharp = box ? await app.desktops.sharp(box.id).catch(() => null) : null;
       const switching = !!box && app.desktops.switching(box.id);
-      return { box: box ? app.view(box) : null, ...(given ? { givenTo: { name: given.name, holder: await givenHolder(given) } } : {}), desktopPath: app.desktops.path, terminalPath: app.terminals.path, video, videoByDefault, sharp, switching };
+      return { box: box ? app.view(box) : null, ...(transferred ? { transferredTo: { name: transferred.name, holder: await holderNow(transferred) } } : {}), desktopPath: app.desktops.path, terminalPath: app.terminals.path, video, videoByDefault, sharp, switching };
     },
     "desktop.sharp": async ({ threadId, box: ref, on }) => {
       try {
-        const { box } = await app.resolve(threadId, ref);
+        const box = await desktopBox(threadId, ref);
         await app.desktops.setSharp(box.id, on);
         return { error: null };
       } catch (error) {
-        return { error: error instanceof Error ? error.message : String(error) };
+        return { error: error instanceof ControlError ? error.message : await panelWords(error, "Changing the desktop's sharpness") };
       }
     },
     ping: async () => null,

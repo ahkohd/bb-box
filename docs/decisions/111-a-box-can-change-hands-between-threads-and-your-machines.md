@@ -18,7 +18,7 @@ Each of these meant copying work off a box, or keeping a thread alive. Nothing a
 
 ## Decision
 
-A box changes hands by changing its record alone. `bb box transfer <box> --to <thread>` and the `box_transfer` tool move the record from `box/<from>/<id>` to `box/<to>/<id>` and point `index/<id>` at the new holder. The backend, the guest's disk and processes, its BB machine, its desktop session and its snapshots stay as they are. `--to machines` gives the box to your machines.
+A box changes hands by changing its record alone. `bb box transfer <box> --to <thread>` and the `box_transfer` tool move the record from `box/<from>/<id>` to `box/<to>/<id>` and point `index/<id>` at the new holder. The backend, the guest's disk and processes, its BB machine, its desktop session and its snapshots stay as they are. `--to machines` transfers the box to your machines.
 
 The owner made these calls:
 
@@ -41,14 +41,15 @@ How it works:
 - Snapshots of the box follow it: each live snapshot record's thread and box name change to the new holder's. If that is cut short, each snapshot sweep makes them match the box's record again. Who a snapshot belongs to does not change, so the snapshots of a machine transferred to a thread stay yours and bb-box never deletes them by itself.
 - The box's guest is relabelled with its new holder where the backend records one, as a claimed spare is (032), so the sweep's restore of a lost record gives it to the right thread. The relabel runs in the box's turn, before the answer. The record says the relabel is owed from the move on, so a relabel that fails, as for a stopped or hibernated VM, is tried again when the box starts and, while it runs, at each sweep. Its BB machine is renamed if the box was, and reconnected if BB shows it disconnected.
 - A notice that the box's provider ends it soon does not carry over: the receiver is told of the end in its message, and again near the end.
-- The box log records a "transferred" event with who asked, the giver and the receiver, under the giver's thread and the name it knew. The giver's tabs say who the box was given to only when the log has such an event; for a box the thread never gave away, they say it was not found.
+- The box log records a "transferred" event with who asked, the giver and the receiver, under the giver's thread and the name it knew. The giver's tabs say who the box was transferred to only when the log has such an event; for a box the thread never transferred, they say it was not found.
 
 ## Consequences
 
 - After a transfer, the receiver's box and computer tools work on the box, and the giver's no longer find it. `bb box list` shows it under the receiver. Archiving the giver leaves it; archiving the receiver releases it.
 - Grants and box_run jobs follow the box. A box_run call of the giver that is still waiting when the box moves ends without its result; the receiver reads it with `box_job`.
-- Desktop and terminal tabs belong to a thread. The giver's open tabs, including a bare Desktop or Terminal tab that opened the box by itself, say who the box was given to, by the thread's title where BB gives one, in place of "Released", and do nothing more with it. The receiver opens its own.
+- Desktop and terminal tabs belong to a thread. The giver's open tabs, including a bare Desktop or Terminal tab that opened the box by itself, say who the box was transferred to, by the thread's title where BB gives one, in place of "Released", and do nothing more with it. The receiver opens its own.
 - A box command the giver runs after the transfer is refused with who holds the box now, found in the box log by the name or ID the giver used.
 - Both threads' panels refresh, and the receiving thread gets a message that it holds the box, which starts a turn there if it is idle.
+- A thread that receives one of your machines is told that it is one of the user's machines, and that releasing it deletes it and its disk, so to ask the user before releasing it. It is not told to release it when it is done, as a thread's own box is.
 - A crash during a transfer leaves the box with one holder: the giver, before the index changes, and the receiver after.
 - `bb box history` lists the box's events, the transfer included, for its current holder, `box_status` shows the last few, and the box's page in the panel lists them all.
