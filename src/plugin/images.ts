@@ -26,6 +26,7 @@ const NIGHTLY_WARN_DAYS = 8;
 /** A run's lock older than this is a run that died. */
 const LOCK_MS = 6 * 60 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
+const DUE_EARLY_AS_A_NIGHTS_BUILD_ENDS_AFTER_ITS_RUN_STARTS_MS = 12 * 60 * 60_000;
 const STATE = "images/state/";
 const LAST_RUN = "images/last-run";
 const LOCK = "images/lock";
@@ -235,8 +236,8 @@ export class ImageJobs {
     if (record && judgeImage(record, { os, pins, bbApp: carriesBbApp(build.kind) ? app : null, pinChrome: pinChrome ?? null, now: this.#now() }, "").status === "fail") return [1, "it fails the doctor"];
     if (record && os === "ios" && macosBuild && record.base !== macosBuild) return [3, `it is built on another build of the macOS image than ${macosBuild}`];
     if (!record) return [2, "it has no record, so its age is not known"];
-    const days = (this.#now() - Date.parse(record.built)) / DAY_MS;
-    if (days > INTERVAL_DAYS[os]) return [2, `it is ${Math.floor(days)} days old, past its ${INTERVAL_DAYS[os]}-day interval`];
+    const age = this.#now() - Date.parse(record.built);
+    if (age + DUE_EARLY_AS_A_NIGHTS_BUILD_ENDS_AFTER_ITS_RUN_STARTS_MS >= INTERVAL_DAYS[os] * DAY_MS) return [2, `it is ${Math.round(age / DAY_MS)} days old, and is rebuilt every ${INTERVAL_DAYS[os]} days`];
     if (carriesBbApp(build.kind) && app && record.bbApp !== app) return [4, "it has another build of BB's app than BB's server gives"];
     if (pins && record.pins !== pins) return [5, `it was built with other pins than this ${PRODUCT}'s`];
     const program = await this.#program(build, backend.id);
