@@ -101,7 +101,8 @@ import {
   type SlotKind,
 } from "./device-host.ts";
 import { chooseResize, chooseSize, defaultSize, describeSize, formatMiB, kindSizes, sameMachineSize, sameSize, type SizeRequest } from "./sizes.ts";
-import { BY_OUTSIDE, EVENT_WORDS_BYTES, UNKNOWN_ACTOR, byBbBox, openStop, utf8Prefix, type Actor, type BoxEvent, type BoxEventKind, type BoxLog, type TransferredAway, type Observation } from "./box-log.ts";
+import { BY_OUTSIDE, EVENT_WORDS_BYTES, POWER_OF_KIND, UNKNOWN_ACTOR, byBbBox, openStop, utf8Prefix, type Actor, type BoxEvent, type BoxEventKind, type BoxLog, type TransferredAway, type Observation } from "./box-log.ts";
+import { factSize, madeFacts, powerOfState, type Asker } from "./box-stats.ts";
 import { POWER_CHECK_GAP_MS } from "./reach.ts";
 import { forkCapacityWords } from "./snapshot-refusals.ts";
 import { EVERYONE, NONE_SERVES_THREAD, inAcquireOrder, isShared, keptForOthersWords, reservedRank, servesAudience, threadAudience, tiersFor, type Audience } from "./reserved.ts";
@@ -676,6 +677,7 @@ export interface BoxesDeps {
   readonly sharedIosByDefault?: boolean;
   readonly events?: BoxLog;
   readonly reach?: BoxReach;
+  askerOf?(threadId: string): Promise<Asker | null>;
   now?(): number;
   random?(bytes: number): Uint8Array;
 }
@@ -1395,9 +1397,9 @@ export class Boxes {
     this.#deps.notify(box.threadId);
   }
 
-  #event(box: Pick<BoxRecord, "id" | "threadId" | "name">, kind: BoxEventKind, who: Actor, more: Partial<Pick<BoxEvent, "words" | "observed" | "parts" | "backend" | "state" | "at">> = {}): void {
+  #event(box: Pick<BoxRecord, "id" | "threadId" | "name">, kind: BoxEventKind, who: Actor, more: Partial<Pick<BoxEvent, "words" | "observed" | "parts" | "backend" | "state" | "at" | "power" | "facts">> = {}): void {
     try {
-      this.#deps.events?.record({ box: box.id, thread: box.threadId, name: box.name, kind, by: who, ...more, at: more.at ?? this.#now() });
+      this.#deps.events?.record({ box: box.id, thread: box.threadId, name: box.name, kind, by: who, power: POWER_OF_KIND[kind] ?? null, ...more, at: more.at ?? this.#now() });
     } catch (error) {
       this.#deps.logError("box log", error);
     }
@@ -1412,6 +1414,11 @@ export class Boxes {
       if (event) latest.set(kind, event);
     }
     return openStop(latest, this.#now());
+  }
+
+  async #askerOf(who: Actor): Promise<Asker | null> {
+    if (who.is !== "agent" || !this.#deps.askerOf) return null;
+    return await this.#deps.askerOf(who.threadId).catch(() => null);
   }
 
   async #observedAfterFailure(box: BoxRecord, signal: AbortSignal | undefined, moving: boolean): Promise<Observation> {
@@ -1754,6 +1761,7 @@ export class Boxes {
   }): Promise<BoxRecord> {
     const requested = this.#now();
     const who = input.who ?? UNKNOWN_ACTOR;
+    const asking = this.#askerOf(who);
     const { kind: wanted, features } = kindRequest(input.kind);
     const audience = await this.audienceNow(input.threadId, input.projectId);
     const offersOf = () => this.offers(audience).filter((candidate) => candidate.kind.id === wanted);
@@ -1846,7 +1854,7 @@ export class Boxes {
         }
         const taken = new Set(existing.filter((box) => box.state !== "gone").map((box) => box.name));
         if (input.name !== undefined && taken.has(input.name)) throw new BoxError("invalid_name", `There is a machine called ${input.name} already.`);
-        const claimSpare = async (among: readonly OfferedKind[] = first) => (claims ? await this.#claim({ ...input, askedDevice, slim }, [...among], spareRank, features, sized.size, gpuFor, taken, requested, image?.name ?? null) : null);
+        const claimSpare = async (among: readonly OfferedKind[] = first) => (claims ? await this.#claim({ ...input, askedDevice, slim, asker: await asking }, [...among], spareRank, features, sized.size, gpuFor, taken, requested, image?.name ?? null) : null);
         const spare = slotByDefault ? null : await claimSpare();
         if (spare) return { box: spare.box, claimed: spare.from };
         const id = newBoxId(this.#random);
@@ -1919,7 +1927,7 @@ export class Boxes {
         };
         await this.#deps.kv.set(indexKey(box.id), box.threadId);
         const written = await this.#write(box);
-        this.#event(written, "made", who, { at: createdAt });
+        this.#event(written, "made", who, { at: createdAt, power: "running", facts: madeFacts(written, "cold", await asking) });
         return { box: written, claimed: null };
       }),
     );
@@ -2002,6 +2010,7 @@ export class Boxes {
   }
 
   async fork(request: ForkRequest): Promise<BoxRecord> {
+    const asker = this.#askerOf(request.who);
     const { backend, kind } = await this.#forkRoom(request);
     const projectId = await this.#projectNow(request.threadId, request.projectId);
     const general = await this.#deps.general();
@@ -2036,7 +2045,7 @@ export class Boxes {
         };
         await this.#deps.kv.set(indexKey(record.id), record.threadId);
         const written = await this.#write(record);
-        this.#event(written, "made", request.who, { at: createdAt, words: forkedFromWords(request.origin) });
+        this.#event(written, "made", request.who, { at: createdAt, words: forkedFromWords(request.origin), power: "running", facts: madeFacts(written, "fork", await asker) });
         return written;
       }),
     );
@@ -2050,7 +2059,7 @@ export class Boxes {
    * names of its boxes. The box's timings are the claim's, from `requested`.
    */
   async #claim(
-    input: { threadId: string; projectId: string | null; name?: string; askedDevice: ModelName | null; slim: boolean | null; who?: Actor },
+    input: { threadId: string; projectId: string | null; name?: string; askedDevice: ModelName | null; slim: boolean | null; who?: Actor; asker: Asker | null },
     offered: OfferedKind[],
     rankOf: (backendId: string) => number,
     features: readonly string[],
@@ -2106,7 +2115,7 @@ export class Boxes {
           };
           await this.#deps.kv.set(indexKey(box.id), box.threadId);
           await this.#write(box);
-          this.#event(box, "made", input.who ?? UNKNOWN_ACTOR, { words: `Claimed from ${PRODUCT}'s spare boxes, as ${spare.name}.` });
+          this.#event(box, "made", input.who ?? UNKNOWN_ACTOR, { words: `Claimed from ${PRODUCT}'s spare boxes, as ${spare.name}.`, power: powerOfState(box.state), facts: madeFacts(box, "spare", input.asker, { waitedMs: ms }) });
           if (box.state === "ready") this.#event(box, "ready", UNKNOWN_ACTOR);
           await this.#deps.kv.delete(recordKey(SPARES, box.id));
           this.#deps.notify(SPARES);
@@ -2627,6 +2636,7 @@ export class Boxes {
     );
     if (!moved) return false;
     const { box, from } = moved;
+    this.#event(spare, "transferred", byBbBox("a thread started on its BB machine from BB's picker"), { words: `From ${PRODUCT}'s spare boxes to your machines.`, facts: { thread: OPERATOR, project: null } });
     this.#deps.log?.(`Spare box ${box.name} is now yours: thread ${threadId} started on it from BB's picker.`);
     this.#deps.notify(SPARES);
     if (box.state === "stopped" && this.#waitsStopped(box)) {
@@ -3494,7 +3504,7 @@ export class Boxes {
     await this.#deps.kv.delete(recordKey(current.threadId, current.id));
     this.#deps.notify(current.threadId);
     const renamed = renamedWhy ? ` ${renamedWords(current.name, renamedWhy, { name, threadId: to })}` : "";
-    this.#event(current, "transferred", who, { words: `From ${holderWords(current.threadId)} to ${holderWords(to)}.${renamed}` });
+    this.#event(current, "transferred", who, { words: `From ${holderWords(current.threadId)} to ${holderWords(to)}.${renamed}`, facts: { thread: to, project: projectId } });
     this.#deps.log?.(`Transferred box ${name} (${written.id}) from ${holderWords(current.threadId)} to ${holderWords(to)}.`);
     return { box: written, from: current.threadId, renamedFrom: keepsName ? null : current.name, renamedWhy };
   }
@@ -3868,7 +3878,7 @@ export class Boxes {
       try {
         const guest = await backend.resize!(current.guest!, kind, target, { restart, ...(gpuChanges ? { agreed: checked ?? plan.gpu ?? null } : {}), ...(installs ? { installUserspace, restarting: restartBegins } : {}) }, working);
         const ranInstall = steps as UserspaceSteps | null;
-        this.#event(current, "resized", who, { parts: changedParts(from, guest.size ?? to), words: `From ${sizeAndGpuWords(from, gpuChanges)} to ${sizeAndGpuWords(withGpu(guest.size ?? to, to.gpu), gpuChanges)}${ranInstall ? `, with NVIDIA's userspace ${installs} installed first` : ""}.` });
+        this.#event(current, "resized", who, { power: running ? "running" : "stopped", facts: { size: factSize(withGpu(guest.size ?? to, to.gpu)) }, parts: changedParts(from, guest.size ?? to), words: `From ${sizeAndGpuWords(from, gpuChanges)} to ${sizeAndGpuWords(withGpu(guest.size ?? to, to.gpu), gpuChanges)}${ranInstall ? `, with NVIDIA's userspace ${installs} installed first` : ""}.` });
         let done = await this.update(current, (latest) => ({
           guest: { ...guest, facts: guest.facts ?? latest.guest?.facts },
           size: gpuChanges ? target : withRecordedGpu(to, latest.size),
@@ -5160,6 +5170,7 @@ export class Boxes {
       return this.#write(box);
     });
     if (restored) {
+      this.#event(restored, restored.state === "stopped" ? "stopped" : "started", byBbBox("it restored the box's lost record from its guest"), { backend: restored.backendLabel });
       this.#deps.log?.(`Restored box ${restored.name} of thread ${restored.threadId} from guest ${guest.ref}, whose record was lost${machine ? ", as the thread's machine" : ""}. It is ${restored.state}.`);
       // Only a running guest answers.
       if (answers) await this.#enrol(restored, { restored: true }).catch((error) => this.#deps.logError("enrol", error));

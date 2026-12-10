@@ -40,7 +40,8 @@ import { WHOLE_CARDS_OFF_FOR_FORK, gpuStayWords, isGpuPart, snapshotGpuOf, users
 import { currentKindId } from "../backends/kinds.ts";
 import { notForkSafeWords, readForkSafe, readsForkSafetyAtStop, type ForkSafety } from "./identity.ts";
 import { pictureOfScreen, withinWait, type ScreenPicture } from "./snapshot-picture.ts";
-import { UNKNOWN_ACTOR, BY_OUTSIDE, byBbBox, type Actor, type BoxEventKind, type BoxLog } from "./box-log.ts";
+import { UNKNOWN_ACTOR, BY_OUTSIDE, byBbBox, type Actor, type BoxEventKind, type BoxLog, type Power } from "./box-log.ts";
+import { powerOfState } from "./box-stats.ts";
 import { ceilingOf, SNAPSHOT_LIMITS, snapshotConfig, type SnapshotConfig } from "./document.ts";
 import { accountAtFullPrice, billedRate, ceilingVerdict, heldRate, pastCeiling, pendingOn, spentThisMonth, type HeldRate } from "./snapshot-cost.ts";
 import {
@@ -870,9 +871,9 @@ export class Snapshots {
     return { held, spent: spentThisMonth(ledger.charges(backendId), this.#now()), ceiling, past: pastCeiling(held, ceiling) };
   }
 
-  #event(record: SnapshotRecord, kind: BoxEventKind, by: Actor, words: string): void {
+  #event(record: SnapshotRecord, kind: BoxEventKind, by: Actor, words: string, power: Power | null = null): void {
     try {
-      this.#deps.events?.record({ box: record.box.id, thread: record.box.thread, name: record.box.name, at: this.#now(), kind, by, words, backend: record.backend.label });
+      this.#deps.events?.record({ box: record.box.id, thread: record.box.thread, name: record.box.name, at: this.#now(), kind, by, words, backend: record.backend.label, power });
     } catch (error) {
       this.#deps.logError("box log", error);
     }
@@ -3436,7 +3437,7 @@ export class Snapshots {
       const yes = consentOf(operation).yes;
       const unflushed = unflushedOf(ledger.operation(operation.id) ?? operation);
       const unflushedWords = unflushed && undo ? `; ${PRODUCT} could not flush its writes before the stop (${unflushed.replace(/\.$/, "")}), so its undo may miss the last of them` : "";
-      this.#event(target, "restored", operation.by, `To ${quoted(target)} (${target.id}), taken ${dayWords(target.takenAt)}, in ${seconds(now - operation.startedAt)}${stepsWords(took)}${context.after}; ${undo ? `its undo is "${undo.name}"` : "no undo"}${unflushedWords}${swapped}${sized}${yes ? `; ${yesWords(yes)}` : ""}.`);
+      this.#event(target, "restored", operation.by, `To ${quoted(target)} (${target.id}), taken ${dayWords(target.takenAt)}, in ${seconds(now - operation.startedAt)}${stepsWords(took)}${context.after}; ${undo ? `its undo is "${undo.name}"` : "no undo"}${unflushedWords}${swapped}${sized}${yes ? `; ${yesWords(yes)}` : ""}.`, powerOfState(box.state));
       replaced.push(...(await this.#replaceUndos(box.id, target.id)));
       this.#notify(box.threadId);
       return { snapshot: ledger.record(target.id), undo, operation: done ?? operation, box, from: context.from, to, anyway: context.anyway, replaced, earlier: context.swap && !context.fromSnapshot ? left : null, newGuest: context.fromSnapshot === true, unflushed: undo ? unflushed : null, repeated: false };
@@ -3700,7 +3701,7 @@ export class Snapshots {
     });
     await this.#moved(box, { restoring: null });
     const observed = await this.#observedWords(backend, guest);
-    this.#event(target, "restore-failed", operation.by, `At ${RESTORE_STEP_WORDS[step]}${context.after}: ${words} Nothing on its disk changed; ${back}. ${sentence(observed)}`);
+    this.#event(target, "restore-failed", operation.by, `At ${RESTORE_STEP_WORDS[step]}${context.after}: ${words} Nothing on its disk changed; ${back}. ${sentence(observed)}`, powerOfState(box.state));
     this.#notify(box.threadId);
     throw new BoxError("failed", `${PRODUCT} did not restore box ${box.name} to ${quoted(target)}: ${words} Nothing on its disk changed, and ${back}.`);
   }
@@ -3717,7 +3718,7 @@ export class Snapshots {
     box = await this.#moved(box, { state: power === "running" ? "ready" : "stopped", error: said, restoring: null });
     const undo = context.undo ? ledger.record(context.undo.id) : null;
     const observed = await this.#observedWords(backend, guest);
-    this.#event(target, "restore-failed", operation.by, `At ${RESTORE_STEP_WORDS[step]}${context.after}: ${words} ${sentence(observed)}`);
+    this.#event(target, "restore-failed", operation.by, `At ${RESTORE_STEP_WORDS[step]}${context.after}: ${words} ${sentence(observed)}`, powerOfState(box.state));
     this.#notify(box.threadId);
     const undoWords = undo?.state === "ready" ? ` Its undo "${undo.name}" holds its disk as it was before.` : "";
     throw new BoxError(
@@ -3867,8 +3868,8 @@ export class Snapshots {
       ledger.updateOperation(context.operation.id, { state: "failed", endedAt: now, error: words });
       if (context.undo && ledger.record(context.undo.id)?.state === "taking") ledger.removeRecord(context.undo.id);
     });
-    await this.#moved(box, { restoring: null, ...(box.state === "stopping" ? { state: "ready" as const } : {}) });
-    this.#event(context.target, "restore-failed", context.operation.by, `${words} Nothing changed.`);
+    const after = await this.#moved(box, { restoring: null, ...(box.state === "stopping" ? { state: "ready" as const } : {}) });
+    this.#event(context.target, "restore-failed", context.operation.by, `${words} Nothing changed.`, powerOfState(after.state));
     this.#notify(box.threadId);
     return true;
   }

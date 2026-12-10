@@ -128,6 +128,48 @@ export interface Observation {
   readonly from: string;
 }
 
+export const POWERS = ["running", "stopped", "none"] as const;
+export type Power = (typeof POWERS)[number];
+
+export const BOX_ORIGINS = ["cold", "spare", "warm", "fork"] as const;
+export type BoxOrigin = (typeof BOX_ORIGINS)[number];
+
+export interface BoxPrice {
+  readonly perHour: number;
+  readonly currency: string;
+  readonly bills: "running" | "existing";
+  readonly rounds: string;
+}
+
+export interface FactSize {
+  readonly cores: number;
+  readonly memoryMiB: number;
+  readonly diskGiB: number | null;
+  readonly gpu: string;
+}
+
+export interface BoxFacts {
+  readonly backend?: string;
+  readonly kind?: string;
+  readonly os?: string;
+  readonly size?: FactSize | null;
+  readonly thread?: string;
+  readonly project?: string | null;
+  readonly from?: BoxOrigin;
+  readonly price?: BoxPrice | null;
+  readonly provider?: string | null;
+  readonly model?: string | null;
+  readonly waitedMs?: number;
+}
+
+export const POWER_OF_KIND: Readonly<Partial<Record<BoxEventKind, Power>>> = {
+  started: "running",
+  stopped: "stopped",
+  "stopped-unasked": "stopped",
+  released: "none",
+  forgotten: "none",
+};
+
 export interface BoxEvent {
   readonly seq?: number;
   readonly box: string;
@@ -141,6 +183,8 @@ export interface BoxEvent {
   readonly parts?: readonly SizePart[] | null;
   readonly backend?: string | null;
   readonly state?: string | null;
+  readonly power?: Power | null;
+  readonly facts?: BoxFacts | null;
 }
 
 export const EVENTS_AT_FIRST = 8;
@@ -159,6 +203,7 @@ export interface BoxLog {
   record(event: BoxEvent): void;
   latest(boxId: string, kinds: readonly BoxEventKind[]): BoxEvent | null;
   transferredAway?(threadId: string, ref: string): TransferredAway | null;
+  statsBackfilledAt?(): number | null;
 }
 
 export const EVENT_WORDS_BYTES = 1024;
