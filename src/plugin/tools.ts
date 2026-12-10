@@ -1341,7 +1341,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
       try {
         const id = thread(threadId);
         const answer = await boxes.transfer(id, ref, to === TO_YOUR_MACHINES ? OPERATOR : to, byAgent(id));
-        return `${transferWords(answer)}${next("Carry on without it. Call box_acquire if this thread needs another box.")}`;
+        return `${transferWords(answer, "agent")}${next("Carry on without it. Call box_acquire if this thread needs another box.")}`;
       } catch (error) {
         if (error instanceof BoxError && error.code === "limit_reached") return { content: [{ type: "text", text: agentErrorText(error, "Transferring the box", RECEIVER_FULL_HINT) }], isError: true };
         if (error instanceof BoxError && error.code === "invalid_value") return { content: [{ type: "text", text: describeErrorForAgent(error, "Transferring the box") }], isError: true };

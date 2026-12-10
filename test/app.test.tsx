@@ -12961,6 +12961,21 @@ test("a box's page names an untitled holder in a transfer by its ID, not as the 
   await waitFor(() => expect(within(history).getByRole("listitem").querySelector("p")!.textContent).toBe(`Transferred by you. From the thread "Build it" to thread ${THREAD}.`));
 });
 
+test("a box's page names the agent of its untitled holder as the agent in this box's thread, and that holder in a transfer by its ID", async () => {
+  const at = Date.now() - 60 * 60_000;
+  const events: BoxEvent[] = [
+    { seq: 1, box: "box_2", thread: THREAD, name: "bold-heron", at, kind: "transferred", by: { is: "person" }, words: `From thread thr_giver to thread ${THREAD}.` },
+    { seq: 2, box: "box_2", thread: THREAD, name: "bold-heron", at: at + 60_000, kind: "stop-asked", by: { is: "agent", threadId: THREAD }, words: null },
+  ];
+  const { handlers } = server([desktopBox()], { events, holder: { id: THREAD, title: "", running: false } });
+  const [page] = app.navPanels;
+  const slot = renderSlot(page!, { subPath: "box/box_2" }, { rpc: handlers, pluginId: "bb-box", sdk: { threads: { get: async ({ threadId }: { threadId: string }) => (threadId === "thr_giver" ? makeThreadResponse({ id: threadId, title: "Build it" }) : Promise.reject(new Error("no such thread"))) } } });
+  const history = await slot.findByRole("region", { name: "History" });
+  const rows = () => within(history).getAllByRole("listitem").map((row) => row.querySelector("p")!.textContent);
+  await waitFor(() => expect(rows()[1]).toBe(`Transferred by you. From the thread "Build it" to thread ${THREAD}.`));
+  expect(rows()[0]).toMatch(/^.+ by the agent in this box's thread\.$/);
+});
+
 test("a box's page names the agent's thread by its ID when BB gives no title, not as the box's own thread", async () => {
   const at = Date.now() - 60 * 60_000;
   const events: BoxEvent[] = [{ seq: 1, box: "box_2", thread: THREAD, name: "bold-heron", at, kind: "made", by: { is: "agent", threadId: "thr_gone" }, words: null }];
@@ -12987,6 +13002,25 @@ test("a box's page, its earlier events shown, reads them all again when more eve
   expect(within(history).queryByRole("button")).toBeNull();
 });
 
+test("a box's page, its earlier events shown, reads them all again when new events leave a gap, though the log pruned events the page still shows", async () => {
+  const at = Date.now() - 60 * 60_000;
+  const event = (seq: number): BoxEvent => ({ seq, box: "box_2", thread: THREAD, name: "bold-heron", at: at + seq * 1_000, kind: seq % 2 ? "started" : "stop-asked", by: { is: "person" }, words: null });
+  const events = Array.from({ length: 20 }, (_, index) => event(index * 3));
+  const { handlers } = server([desktopBox()], { events });
+  const slot = boxPageAt(handlers, "box/box_2");
+  const history = await slot.findByRole("region", { name: "History" });
+  const shown = () => within(history).getAllByRole("listitem").length;
+  fireEvent.click(await within(history).findByRole("button", { name: "Show 12 earlier events" }));
+  await waitFor(() => expect(shown()).toBe(20));
+  events.splice(0, 10);
+  events.push(...Array.from({ length: 12 }, (_, index) => event(100 + index * 5)));
+  await slot.behavior.emitRealtime("changed", { threadId: THREAD });
+  await waitFor(() => expect(shown()).toBe(22));
+  const times = within(history).getAllByRole("listitem").map((row) => row.querySelector("time")!.getAttribute("dateTime"));
+  expect(times).toContain(new Date(at + 100 * 1_000).toISOString());
+  expect(within(history).queryByRole("button")).toBeNull();
+});
+
 test("a box's page whose read of the events between fails says so and offers Read again, which fills the gap", async () => {
   const at = Date.now() - 60 * 60_000;
   const event = (seq: number): BoxEvent => ({ seq, box: "box_2", thread: THREAD, name: "bold-heron", at: at + seq * 1_000, kind: seq % 2 ? "started" : "stop-asked", by: { is: "person" }, words: null });
@@ -13001,12 +13035,12 @@ test("a box's page whose read of the events between fails says so and offers Rea
   logReadable = false;
   events.push(...Array.from({ length: 12 }, (_, index) => event(100 + index * 5)));
   await slot.behavior.emitRealtime("changed", { threadId: THREAD });
-  expect(await within(history).findByText("BB Box could not read the earlier events. Try again.")).toBeTruthy();
+  expect(await within(history).findByText("BB Box could not read some of this box's events. Try again.")).toBeTruthy();
   expect(shown()).toBe(18);
   logReadable = true;
   fireEvent.click(within(history).getByRole("button", { name: "Read again" }));
   await waitFor(() => expect(shown()).toBe(22));
-  expect(within(history).queryByText("BB Box could not read the earlier events. Try again.")).toBeNull();
+  expect(within(history).queryByText("BB Box could not read some of this box's events. Try again.")).toBeNull();
   expect(within(history).queryByRole("button")).toBeNull();
 });
 
@@ -13017,7 +13051,7 @@ test("a box's page keeps Show earlier events when the box log answers with no ev
   const slot = boxPageAt({ ...handlers, boxEvents: () => [] }, "box/box_2");
   const history = await slot.findByRole("region", { name: "History" });
   fireEvent.click(await within(history).findByRole("button", { name: "Show 2 earlier events" }));
-  expect(await within(history).findByText("BB Box could not read the earlier events. Try again.")).toBeTruthy();
+  expect(await within(history).findByText("BB Box could not read some of this box's events. Try again.")).toBeTruthy();
   expect(within(history).getAllByRole("listitem")).toHaveLength(8);
   expect(within(history).getByRole("button", { name: "Show 2 earlier events" })).toBeTruthy();
 });

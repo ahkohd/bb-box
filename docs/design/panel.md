@@ -751,7 +751,8 @@ the day and time in its tooltip. An agent's thread is named by its title, as
 elsewhere on the page, and so is each thread an event's words name, such as
 the thread that transferred the box and the one that received it, as
 'the thread "Fix the login form"'. A thread with no title keeps its ID, as
-"thread thr_x", the box's own thread included. The page is the person's, so it shows every event, snapshot events
+"thread thr_x", the box's own thread included, except where its agent did
+something: that row says "by the agent in this box's thread". The page is the person's, so it shows every event, snapshot events
 included. The page reads the newest 8 and how many there are; "Show 3
 earlier events" reads the rest. If the box log cannot be read, the card says
 so, and offers "Read again" when there is no earlier-events button to press.

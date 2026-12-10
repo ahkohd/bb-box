@@ -82,13 +82,13 @@ For example:
 
 - A thread that is done transfers its box to a thread that takes over the work, so the box is not released when the first thread is archived.
 - When boxes are scarce, as when a backend is full or at its limit, a thread transfers a box it no longer needs to a thread that needs one.
-- You transfer one of your machines to a thread, and transfer it back when the thread is done: `bb box transfer <box> --thread <thread> --to machines`. A machine transferred to a thread is released, disk and all, when that thread is archived or deleted, unless it is transferred back first.
+- You transfer one of your machines to a thread, and transfer it back when the thread is done: `bb box transfer <box> --thread <thread> --to machines`. A machine transferred to a thread is released, disk and all, when that thread is archived or deleted, unless it is transferred back first. It stays one of your machines while threads hold it, even if that thread transfers it on: each thread that holds it is told that releasing it deletes it and its disk, and to ask you first.
 
 The receiving thread must be open, and its project must be one the box's backend serves. It may be in another project: the box then takes that project. A box whose name the receiver has already gets a new one, and the answer says which.
 
 A transfer is refused, and says why, while BB Box is working on the box, as when it starts, stops, resizes, restores or takes a snapshot of it: try again once that is done. Commands running in the box do not stop a transfer, and keep running. Spares, a box being released and the box a thread runs on as its own machine cannot change hands. Neither can a box go to a thread that already has as many boxes as it may.
 
-The open desktop and terminal tabs of the thread that transferred it then say who the box was transferred to, by the thread's title where BB gives one. Anything that thread asks for on the box afterwards, such as a stop, is refused, and says who holds the box now, as is anything it asked for that waited behind the transfer. An agent is told to ask the new holder. A `bb box` command is told to run again with `--thread` and the new holder's ID, or with `--machine` for your machines. The Box panel and the Boxes page name both threads by their titles. They say to open the box from the Boxes page, or, for work that waited behind the transfer, to try again.
+The open desktop and terminal tabs of the thread that transferred it then say who the box was transferred to, by the thread's title where BB gives one. Anything that thread asks for on the box afterwards, such as a stop, is refused, and says who holds the box now, as is anything it asked for that waited behind the transfer. An agent is told to ask the new holder. A `bb box` command is told to run again with `--thread` and the new holder's ID, or with `--machine` for your machines. The Box panel and the Boxes page name both threads by their titles. They say to open the box from the Boxes page, or, for work that waited behind the transfer, to try again from the Boxes page.
 
 The box's log records each transfer, with who asked, and `bb box history` lists it.
 

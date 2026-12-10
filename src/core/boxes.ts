@@ -273,6 +273,7 @@ export interface BoxRecord {
   readonly agentForkFailure?: string | null;
   readonly endToldAt?: number | null;
   readonly relabelOwed?: { readonly from: string } | null;
+  readonly usersMachine?: boolean;
   readonly device?: BoxDevice | null;
   readonly askedDevice?: ModelName;
   readonly slim?: boolean;
@@ -714,8 +715,8 @@ export interface TransferAnswer {
 
 export type RenameReason = "name-taken" | "not-a-machine-name";
 
-export function renamedWords(from: string, why: RenameReason, now: Pick<BoxRecord, "name" | "threadId">): string {
-  const because = why === "name-taken" ? `${holderWords(now.threadId)} already ${now.threadId === OPERATOR ? "have" : "has"} a box of that name` : "your machines take machine names only";
+export function renamedWords(from: string, why: RenameReason, now: Pick<BoxRecord, "name" | "threadId">, holder: (threadId: string) => string = holderWords): string {
+  const because = why === "name-taken" ? `${holder(now.threadId)} already ${now.threadId === OPERATOR ? "have" : "has"} a box of that name` : `${holder(OPERATOR)} take machine names only`;
   return `It was named ${from}, but ${because}, so it is ${now.name} now.`;
 }
 
@@ -749,6 +750,10 @@ export function holderWords(threadId: string): string {
   return threadId === OPERATOR ? "your machines" : `thread ${threadId}`;
 }
 
+export function agentHolderWords(threadId: string): string {
+  return threadId === OPERATOR ? "the user's machines" : `thread ${threadId}`;
+}
+
 export type HandedOverWhen = "before-it-ran" | "after-it-went";
 
 const BEFORE_IT_RAN = " before this could run, so nothing was done.";
@@ -779,16 +784,16 @@ function changedHandsForPerson(from: Holding, now: Holding, when: HandedOverWhen
 
 function changedHandsForAgent(from: Holding, now: Holding, when: HandedOverWhen): string {
   const ask = now.threadId === OPERATOR ? "Ask the user, who holds it now." : `Ask thread ${now.threadId} to do it.`;
-  return `${transferredWords(from, now, holderWords(now.threadId))}${when === "before-it-ran" ? BEFORE_IT_RAN : ", so this thread no longer has it."} ${ask}`;
+  return `${transferredWords(from, now, agentHolderWords(now.threadId))}${when === "before-it-ran" ? BEFORE_IT_RAN : ", so this thread no longer has it."} ${ask}`;
 }
 
 const OPEN_FROM_THE_BOXES_PAGE = "Open it from the Boxes page.";
 const OPEN_FROM_YOUR_MACHINES = "Open it from the Boxes page, under Machines.";
-const TRY_AGAIN = "Try again.";
+const TRY_AGAIN_FROM_THE_BOXES_PAGE = "Try again from the Boxes page.";
 
 export function changedHandsForPanel(error: ChangedHands, holders: { readonly giver: string; readonly receiver: string }): string {
   const { from, now, when } = error;
-  if (when === "before-it-ran") return `${transferredWords(from, now, holders.receiver)}${BEFORE_IT_RAN} ${TRY_AGAIN}`;
+  if (when === "before-it-ran") return `${transferredWords(from, now, holders.receiver)}${BEFORE_IT_RAN} ${TRY_AGAIN_FROM_THE_BOXES_PAGE}`;
   const gone = `, so ${holders.giver} no longer ${from.threadId === OPERATOR ? "have" : "has"} it.`;
   return `${transferredWords(from, now, holders.receiver)}${gone} ${now.threadId === OPERATOR ? OPEN_FROM_YOUR_MACHINES : OPEN_FROM_THE_BOXES_PAGE}`;
 }
@@ -813,12 +818,19 @@ function heldWords(box: Pick<BoxRecord, "name" | "threadId">, doing: string): Bo
 function transferRefusal(box: BoxRecord, to: string): BoxError | null {
   if (box.threadId === SPARES) return new BoxError("unsupported", `Box ${box.name} is a spare, which no one holds until an acquire claims it. Acquire a box for the thread instead.`);
   if (box.role === "machine") return new BoxError("unsupported", `Box ${box.name} is thread ${box.threadId}'s own BB machine, which BB removes with the thread, so it cannot change hands. Acquire a box for the other thread instead.`);
-  if (to === SPARES) return new BoxError("invalid_value", `A box goes to a thread or to your machines, not to the spares.`);
-  if (to === box.threadId) return new BoxError("invalid_value", `Box ${box.name} is held by ${holderWords(to)} already. Name another thread to transfer it to.`);
-  if (box.state === "releasing") return new BoxError("released", `Box ${box.name} is being released, so it cannot change hands. ${to === OPERATOR ? "Acquire another of your machines instead." : `Thread ${to} can acquire a box of its own instead.`}`);
+  if (to === SPARES) return new BoxError("invalid_value", `A box goes to a thread or to your machines, not to the spares.`, `A box goes to a thread or to the user's machines, not to the spares.`);
+  if (to === box.threadId) return new BoxError("invalid_value", `Box ${box.name} is held by ${holderWords(to)} already.`);
+  if (box.state === "releasing") {
+    const releasing = `Box ${box.name} is being released, so it cannot change hands.`;
+    if (to === OPERATOR) return new BoxError("released", `${releasing} Acquire another of your machines instead.`, releasing);
+    return new BoxError("released", `${releasing} Thread ${to} can acquire a box of its own instead.`);
+  }
   if (box.state === "gone") return new BoxError("released", `Box ${box.name}'s guest was deleted outside ${PRODUCT}, so there is nothing to transfer. Release it instead.`);
   if (box.state === "failed") return new BoxError("released", `Box ${box.name} failed, so there is nothing to transfer. Release it, and acquire another.`);
-  if (to === OPERATOR && !box.capabilities.enrol) return new BoxError("unsupported", `A ${box.kindLabel} box cannot become a BB machine, so it cannot be one of your machines.`);
+  if (to === OPERATOR && !box.capabilities.enrol) {
+    const cannot = `A ${box.kindLabel} box cannot become a BB machine, so it cannot be one of`;
+    return new BoxError("unsupported", `${cannot} your machines.`, `${cannot} the user's machines.`);
+  }
   return null;
 }
 
@@ -834,9 +846,9 @@ function receivedWords(answer: TransferAnswer): string {
   const { box } = answer;
   const renamed = answer.renamedFrom ? `, renamed from ${answer.renamedFrom} as this thread has a box of that name` : "";
   return [
-    `This thread now holds box ${box.name} (${box.kindLabel})${renamed}, transferred from ${answer.from === OPERATOR ? "the user's machines" : holderWords(answer.from)}.`,
+    `This thread now holds box ${box.name} (${box.kindLabel})${renamed}, transferred from ${agentHolderWords(answer.from)}.`,
     `Its disk, running processes and snapshots are as they were.`,
-    ...(answer.from === OPERATOR ? FROM_THE_USERS_MACHINES : FROM_A_THREAD),
+    ...(box.usersMachine ? FROM_THE_USERS_MACHINES : FROM_A_THREAD),
     ...(box.guest?.endsAt === undefined ? [] : [endsAtWords(box, box.guest.endsAt)]),
   ].join(" ");
 }
@@ -3403,7 +3415,7 @@ export class Boxes {
     if (doing) throw heldWords(current, doing);
     const projectId = await this.#receiverProject(current, to);
     if (!this.serves(current.backend, ownedByThread(to) ? threadAudience(projectId) : EVERYONE)) {
-      throw new BoxError("unsupported", `${current.backendLabel} is kept for certain projects, and ${holderWords(to)} ${to === OPERATOR ? "are" : "is"} not in one of them, so box ${current.name} cannot go there. Transfer it to a thread of one of those projects, or ask the user.`);
+      throw new BoxError("unsupported", `${current.backendLabel} is kept for certain projects, and thread ${to} is not in one of them, so box ${current.name} cannot go there. Ask the user.`);
     }
     const held = await this.list(to);
     const active = held.filter((other) => isActive(other) && other.role === "box");
@@ -3415,7 +3427,8 @@ export class Boxes {
     const keepsName = renamedWhy === null;
     const name = keepsName ? current.name : generateName(await this.#liveNames(taken), this.#random);
     const relabelOwed = this.#deps.backends.get(current.backend)?.relabel && current.guest ? { from: current.relabelOwed?.from ?? current.name } : (current.relabelOwed ?? null);
-    const written = await this.#write({ ...current, threadId: to, projectId, name, endToldAt: null, relabelOwed });
+    const usersMachine = to !== OPERATOR && (current.threadId === OPERATOR || !!current.usersMachine);
+    const written = await this.#write({ ...current, threadId: to, projectId, name, endToldAt: null, relabelOwed, usersMachine });
     await this.#deps.kv.set(indexKey(written.id), to);
     await this.#deps.kv.delete(recordKey(current.threadId, current.id));
     this.#deps.notify(current.threadId);

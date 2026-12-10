@@ -38,7 +38,14 @@ function withEarlier(newest: readonly BoxEvent[], earlier: readonly BoxEvent[] |
   return [...earlier, ...newest.filter((event) => (event.seq ?? Infinity) > last)];
 }
 
-const EARLIER_UNREAD = "BB Box could not read the earlier events. Try again.";
+function leavesAGap(newest: readonly BoxEvent[], total: number, earlier: readonly BoxEvent[] | null): boolean {
+  if (!earlier || total <= newest.length) return false;
+  const lastHeld = earlier.at(-1)?.seq;
+  const oldestNew = newest[0]?.seq;
+  return lastHeld !== undefined && oldestNew !== undefined && oldestNew > lastHeld;
+}
+
+const SOME_UNREAD = "BB Box could not read some of this box's events. Try again.";
 
 export function BoxEvents({ boxId, events, total, now, titles }: { boxId: string; events: readonly BoxEvent[]; total: number; now: number; titles: ThreadTitles }) {
   const rpc = useRpc<Contract>();
@@ -62,7 +69,7 @@ export function BoxEvents({ boxId, events, total, now, titles }: { boxId: string
       .catch(() => setUnread(true))
       .finally(() => setLoading(false));
   };
-  const gap = earlier !== null && known.length < total;
+  const gap = leavesAGap(events, total, earlier);
   useEffect(() => {
     if (gap) readAll();
   }, [gap, events]);
@@ -89,7 +96,7 @@ export function BoxEvents({ boxId, events, total, now, titles }: { boxId: string
           {more > 0 ? `Show ${more} earlier ${more === 1 ? "event" : "events"}` : "Read again"}
         </Button>
       ) : null}
-      {unread ? <p className="mt-1 text-xs text-muted-foreground">{EARLIER_UNREAD}</p> : null}
+      {unread ? <p className="mt-1 text-xs text-muted-foreground">{SOME_UNREAD}</p> : null}
     </section>
   );
 }

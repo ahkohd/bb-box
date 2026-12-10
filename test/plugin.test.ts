@@ -8621,9 +8621,14 @@ test("box_transfer transfers a box to another thread with its snapshots and runn
   assert.equal(back.exitCode, 0, back.stderr);
   assert.equal((JSON.parse(back.stdout ?? "{}") as { from: string }).from, OPERATOR);
   assert.equal((await app.boxes.find(box.id))?.threadId, THREAD);
-  const again = await harness.behavior.runCli(["transfer", box.name, "--thread", THREAD, "--to", THREAD]);
+  const passedOn = await tool("box_transfer", { box: box.name, to: RECEIVER });
+  assert.equal(text(passedOn).split("\n\n")[0], `Box ${box.name} is now held by thread ${RECEIVER}, from thread ${THREAD}. Its disk, processes and snapshots are as they were. It is one of the user's machines, and is released, disk and all, when thread ${RECEIVER} is archived or deleted, not with thread ${THREAD}.`);
+  const toTheUsersMachines = await tool("box_transfer", { box: box.name, to: "machines" }, RECEIVER);
+  assert.equal(isError(toTheUsersMachines), false, text(toTheUsersMachines));
+  assert.equal(text(toTheUsersMachines).split("\n\n")[0], `Box ${box.name} is now held by the user's machines, from thread ${RECEIVER}. Its disk, processes and snapshots are as they were. No thread ending releases it now.`);
+  const again = await harness.behavior.runCli(["transfer", box.name, "--machine", "--to", "machines"]);
   assert.equal(again.exitCode, 1);
-  assert.match(again.stderr ?? "", /is held by thread thr_one already\. Name another thread to transfer it to\. \(invalid_value\)/);
+  assert.equal(again.stderr, `Box ${box.name} is held by your machines already. (invalid_value)\n`);
 });
 
 test("bb box history lists a box's events newest first for its holder only, and box_status gives the most recent five", async (t) => {

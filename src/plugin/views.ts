@@ -11,7 +11,7 @@ import type { TryResult } from "./bakes.ts";
 import type { Draft } from "../core/draft.ts";
 import type { ImageVersions, ImageView, OwnImagesOf } from "./images.ts";
 import { FOLLOWED } from "../backends/versions.ts";
-import { OPERATOR, RELEASE_OR_DELETE_KEPT, extraFeatures, holderWords, renamedWords, type TransferAnswer, forkedFromWords, isAcquiring, resizingWords, stopWords, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
+import { OPERATOR, RELEASE_OR_DELETE_KEPT, agentHolderWords, extraFeatures, holderWords, renamedWords, type TransferAnswer, forkedFromWords, isAcquiring, resizingWords, stopWords, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
 import type { ControlView } from "../core/control.ts";
 import type { Problem } from "../core/document.ts";
 import type { MovedCopy } from "../core/move.ts";
@@ -1094,11 +1094,21 @@ function keptMachineEndsWords(box: Pick<BoxRecord, "name" | "threadId">): string
   return `It is released, disk and all, when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
 }
 
-export function transferWords(answer: TransferAnswer): string {
+export type TransferReader = "person" | "agent";
+
+function transferEndsWords(answer: TransferAnswer, reader: TransferReader): string {
   const { box, from } = answer;
-  const renamed = answer.renamedFrom && answer.renamedWhy ? ` ${renamedWords(answer.renamedFrom, answer.renamedWhy, box)}` : "";
-  const ends = box.threadId === OPERATOR ? "No thread ending releases it now." : from === OPERATOR ? keptMachineEndsWords(box) : `It is released when ${holderWords(box.threadId)} is archived or deleted, not with ${holderWords(from)}.`;
-  return `Box ${box.name} is now held by ${holderWords(box.threadId)}, from ${holderWords(from)}. Its disk, processes and snapshots are as they were.${renamed} ${ends}`;
+  if (box.threadId === OPERATOR) return "No thread ending releases it now.";
+  if (!box.usersMachine) return `It is released when ${holderWords(box.threadId)} is archived or deleted, not with ${holderWords(from)}.`;
+  if (reader === "person") return keptMachineEndsWords(box);
+  return `It is one of the user's machines, and is released, disk and all, when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}.`;
+}
+
+export function transferWords(answer: TransferAnswer, reader: TransferReader): string {
+  const { box, from } = answer;
+  const holder = reader === "agent" ? agentHolderWords : holderWords;
+  const renamed = answer.renamedFrom && answer.renamedWhy ? ` ${renamedWords(answer.renamedFrom, answer.renamedWhy, box, holder)}` : "";
+  return `Box ${box.name} is now held by ${holder(box.threadId)}, from ${holder(from)}. Its disk, processes and snapshots are as they were.${renamed} ${transferEndsWords(answer, reader)}`;
 }
 
 /** What a release or stop did to the idle threads on a box: "" when there were none. */

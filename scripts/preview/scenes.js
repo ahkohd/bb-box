@@ -645,7 +645,7 @@ export const scenes = {
     width: 360,
     height: 760,
     props: { subPath: "box/box_1" },
-    rpc: { ...rpc([box()]), stop: () => ({ box: null, error: 'Box calm-otter was transferred to the thread "Run the checks" before this could run, so nothing was done. Try again.' }) },
+    rpc: { ...rpc([box()]), stop: () => ({ box: null, error: 'Box calm-otter was transferred to the thread "Run the checks" before this could run, so nothing was done. Try again from the Boxes page.' }) },
     threads: THREAD_TITLES,
     after: async (root) => {
       await wait(500);
