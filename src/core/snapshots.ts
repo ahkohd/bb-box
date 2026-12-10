@@ -774,7 +774,7 @@ export function preferredById(listing: readonly HeldSnapshot[]): Map<string, Hel
 }
 
 export function standingOfRecord(record: Pick<SnapshotRecord, "box">): Standing {
-  return { box: { id: record.box.id, threadId: record.box.thread }, runsOn: false };
+  return { box: { id: record.box.id, threadId: record.box.thread, name: record.box.name }, runsOn: false };
 }
 
 function outlivesGuest(offer: Snapshotting | null | undefined): boolean {
@@ -794,8 +794,8 @@ const OPERATION_HOLDS: Readonly<Record<SnapshotOperation["kind"], string>> = {
 
 type AskedBox = Pick<BoxRecord, "id" | "name">;
 
-function stillStanding(now: BoxRecord | null, standing: Standing, asked: AskedBox): void {
-  if (now && standing.box && standing.box.threadId !== now.threadId) throw changedHands({ name: asked.name, threadId: standing.box.threadId }, now);
+function stillStanding(now: BoxRecord | null, standing: Standing): void {
+  if (now && standing.box && standing.box.threadId !== now.threadId) throw changedHands(standing.box, now);
 }
 
 export class Snapshots {
@@ -1062,7 +1062,7 @@ export class Snapshots {
   async #takeContext(named: AskedBox, standing: Standing, asked: boolean | undefined): Promise<TakeContext> {
     const box = await this.#deps.boxes.find(named.id);
     if (!box) throw new BoxError("released", "That box was released, so it takes no snapshot.");
-    stillStanding(box, standing, named);
+    stillStanding(box, standing);
     const restoring = this.#restoreHolding(box);
     if (restoring) throw restoring;
     if ((box.state !== "ready" && box.state !== "stopped") || !box.guest) {
@@ -1204,7 +1204,7 @@ export class Snapshots {
     await this.#keepCheck(target, input);
     const by: Actor = caller.is === "agent" ? { is: "agent", threadId: caller.threadId } : caller;
     return this.#deps.boxes.inTurn(target.box.id, async () => {
-      stillStanding(await this.#deps.boxes.find(target.box.id), standing, target.box);
+      stillStanding(await this.#deps.boxes.find(target.box.id), standing);
       return this.#keepNow(target.id, by, input);
     });
   }
@@ -2147,7 +2147,7 @@ export class Snapshots {
     const allowed = mayAct(caller, "delete", standing, record);
     if (!allowed.ok) throw new BoxError("not_owner", allowed.why);
     return this.#deps.boxes.inTurn(record.box.id, async () => {
-      stillStanding(await this.#deps.boxes.find(record.box.id), standing, record.box);
+      stillStanding(await this.#deps.boxes.find(record.box.id), standing);
       return this.#delete(record.id, by, "delete", request);
     });
   }
@@ -2579,7 +2579,7 @@ export class Snapshots {
     const ledger = this.#deps.ledger;
     const box = await this.#deps.boxes.find(asked.id);
     if (!box) throw new BoxError("released", "That box was released, so it restores nothing.");
-    stillStanding(box, standing, asked);
+    stillStanding(box, standing);
     const target = ledger.record(targetId);
     if (!target) throw new BoxError("not_found", `${PRODUCT} has no snapshot ${targetId}: it was deleted.`);
     const restoring = this.#restoreHolding(box);
@@ -2622,7 +2622,7 @@ export class Snapshots {
   }
 
   async checkFork(caller: Caller, box: Pick<BoxRecord, "id">, standing: Standing, ref: string, input: ForkInput = {}): Promise<ForkCheck> {
-    const prepared = await this.#prepareFork(caller, standing, null, ref, input);
+    const prepared = await this.#prepareFork(caller, standing, ref, input);
     const gpu = input.gpu ?? "none";
     return {
       snapshot: prepared.target,
@@ -2648,13 +2648,12 @@ export class Snapshots {
       const earlier = this.#earlier(by, input.request, digest);
       if (earlier) return this.#forkedBefore(earlier);
     }
-    const knownAs = this.#knownAs(caller, standing, ref);
     return this.#deps.boxes.inTurn(box.id, async () => {
       if (input.request) {
         const earlier = this.#earlier(by, input.request, digest);
         if (earlier) return this.#forkedBefore(earlier);
       }
-      const prepared = await this.#prepareFork(caller, standing, knownAs, ref, input);
+      const prepared = await this.#prepareFork(caller, standing, ref, input);
       const { target, plan } = prepared;
       const source = prepared.box ?? { id: target.box.id, name: target.box.name, threadId: target.box.thread, kind: target.box.kind, guest: null };
       const backend = prepared.backend;
@@ -2756,15 +2755,7 @@ export class Snapshots {
     return { box: fork ? await this.#deps.boxes.find(fork.box) : null, snapshot: this.#deps.ledger.record(operation.snapshots[0] ?? ""), operation, repeated: true };
   }
 
-  #knownAs(caller: Caller, standing: Standing, ref: string): AskedBox | null {
-    try {
-      return this.find(caller, standing, ref).box;
-    } catch {
-      return null;
-    }
-  }
-
-  async #prepareFork(caller: Caller, standing: Standing, knownAs: AskedBox | null, ref: string, input: ForkInput) {
+  async #prepareFork(caller: Caller, standing: Standing, ref: string, input: ForkInput) {
     const named = input.name === undefined ? null : forkNameProblem(input.name);
     if (named) throw new BoxError("invalid_name", named);
     const target = this.find(caller, standing, ref);
@@ -2773,7 +2764,7 @@ export class Snapshots {
     if (caller.is === "agent" && input.asMachine) throw new BoxError("not_owner", `Only the person makes a fork one of their machines. ${NOT_THE_AGENTS}`);
     this.#requireStore("forks");
     const source = await this.#deps.boxes.find(target.box.id);
-    stillStanding(source, standing, knownAs ?? target.box);
+    stillStanding(source, standing);
     const heldCopy = target.guest === "held-copy";
     const name = target.box.name;
     const keptAsIs = this.offerFor(this.#deps.backends.get(target.backend.id), source?.kind ?? target.box.kind)?.keepsPastRelease === "as-is" && target.keptUntil !== null;

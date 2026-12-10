@@ -288,7 +288,7 @@ export interface BbBox {
   resolve(threadId: string, ref: string, signal?: AbortSignal): Promise<{ owner: string; box: BoxRecord; runsOn: boolean }>;
   /** The threads, not archived or deleted, that run on a box's BB machine. */
   threadsOn(box: BoxRecord): Promise<ThreadOnBox[]>;
-  holderOf(box: BoxRecord): Promise<ThreadOnBox | null>;
+  holderOf(box: Pick<BoxRecord, "threadId">): Promise<ThreadOnBox | null>;
   /**
    * Refuses, naming them, while threads are working on a box's BB machine:
    * releasing or stopping it would end their work. Returns the idle threads

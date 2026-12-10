@@ -4,7 +4,7 @@ import type { Busy } from "../monitor/busy.ts";
 import type { Tone } from "./common.tsx";
 import { PRODUCT } from "./product.ts";
 import { whenInSentence } from "./snapshot-words.ts";
-import { threadInSentence } from "./thread-title.ts";
+import { THIS_BOX_THREAD, UNTITLED_THREAD } from "./thread-title.ts";
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -62,16 +62,19 @@ export function stepTime(ms: number): string {
 
 export type ThreadTitles = Readonly<Record<string, string | null>>;
 
+function agentThreadWords(threadId: string, title: string | null | undefined): string {
+  const trimmed = title?.trim();
+  if (trimmed === THIS_BOX_THREAD) return THIS_BOX_THREAD;
+  return trimmed && trimmed !== UNTITLED_THREAD ? trimmed : `thread ${threadId}`;
+}
+
 export function actorWords(actor: Actor | null | undefined, titles: ThreadTitles): string | null {
   if (!actor) return null;
   switch (actor.is) {
     case "person":
       return "by you";
-    case "agent": {
-      const title = titles[actor.threadId];
-      if (title === undefined) return "by the agent in its thread";
-      return `by the agent in ${threadInSentence(title)}`;
-    }
+    case "agent":
+      return `by the agent in ${agentThreadWords(actor.threadId, titles[actor.threadId])}`;
     case "command":
       return "by a bb box command";
     case "bb-box":

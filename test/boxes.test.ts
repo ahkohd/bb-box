@@ -14,7 +14,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, ut
 import { userInfo } from "node:os";
 import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
-import { BoxError, Boxes, OPERATOR, SPARES, errorForAgent, extraFeatures, machineName, resizingWords, restartSeconds, withDeviceChecked, type BoxRecord, type BoxesDeps, type SpareSettling, type ThreadLiveness } from "../src/core/boxes.ts";
+import { BoxError, Boxes, ChangedHands, OPERATOR, SPARES, changedHandsForPanel, errorForAgent, extraFeatures, machineName, resizingWords, restartSeconds, withDeviceChecked, type BoxRecord, type BoxesDeps, type SpareSettling, type ThreadLiveness } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import { ACCESS_CHECK_EXITS, DESKTOP_EXITS, JOBS_DIR, MAC_CLIPBOARD, MAC_LAUNCHER, WINDOWS_CLIPBOARD, accessCheck, accessSetup, accessSetupMs, clipboardCommands, command, envScript, jobScript, newJobId } from "../src/core/in-box.ts";
 import { READER_SOURCE, READER_TYPE } from "../src/core/windows-access.ts";
@@ -4567,7 +4567,10 @@ test("a transfer queued behind another transfer of the same box is refused, sayi
   const first = world.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
   const second = refusal(world.boxes.transfer(THREAD, box.name, "thr_three", BY_COMMAND));
   assert.equal((await first).box.threadId, "thr_two");
-  assert.equal((await second).message, `Box ${box.name} was given to thread thr_two before this could run, so nothing was done. To act on it, run the command again with --thread thr_two.`);
+  const refused = await second;
+  assert.equal(refused.message, `Box ${box.name} was given to thread thr_two before this could run, so nothing was done. To act on it, run the command again with --thread thr_two.`);
+  assert.ok(refused instanceof ChangedHands);
+  assert.equal(changedHandsForPanel(refused, { giver: 'the thread "Build it"', receiver: 'the thread "Run the checks"' }), `Box ${box.name} was given to the thread "Run the checks" before this could run, so nothing was done. Open it from the Boxes page.`);
   assert.deepEqual(moved.map((one) => one.to), ["thr_two"]);
 });
 

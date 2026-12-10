@@ -40,7 +40,7 @@ function ownerOf(options: { readonly machine?: boolean; readonly thread?: string
 }
 
 function standingOf(box: BoxRecord): Standing {
-  return { box: { id: box.id, threadId: box.threadId }, runsOn: false };
+  return { box: { id: box.id, threadId: box.threadId, name: box.name }, runsOn: false };
 }
 
 function ownerOrNone(options: { readonly machine?: boolean; readonly thread?: string }, ctx: PluginCliContext): string | null {

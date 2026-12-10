@@ -392,7 +392,7 @@ export const ACTS = ["take", "see", "see-picture", "restore", "fork", "delete", 
 export type Act = (typeof ACTS)[number];
 
 export interface Standing {
-  readonly box: { readonly id: string; readonly threadId: string } | null;
+  readonly box: { readonly id: string; readonly threadId: string; readonly name: string } | null;
   readonly runsOn: boolean;
 }
 

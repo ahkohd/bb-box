@@ -169,7 +169,7 @@ export async function readyBox(state: World): Promise<BoxRecord> {
 }
 
 export function standing(box: BoxRecord): Standing {
-  return { box: { id: box.id, threadId: box.threadId }, runsOn: false };
+  return { box: { id: box.id, threadId: box.threadId, name: box.name }, runsOn: false };
 }
 
 export async function rejection(work: Promise<unknown>): Promise<BoxError> {

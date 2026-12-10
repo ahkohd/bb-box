@@ -6,7 +6,7 @@ import type { BoxPageState, Contract, ThreadOnBox } from "../plugin/contract.ts"
 import type { BoxView } from "../plugin/views.ts";
 import { Badge, boxTitleBadges, deviceModelOf, EmptyPanel, OPERATOR, osName, SETTINGS_PATH, StatusDot, systemName, useLive, useNow } from "./common.tsx";
 import { BoxGlyph } from "./glyphs.tsx";
-import { ThreadChips, threadName, threadTitle, WorkingMark } from "./thread-chips.tsx";
+import { THIS_BOX_THREAD, ThreadChips, threadName, threadTitle, WorkingMark } from "./thread-chips.tsx";
 import { JoinHelp, joinAdvice } from "./first-run.tsx";
 import { tryWords } from "../core/join-tries.ts";
 import { BoxMenu, type MenuAsk } from "./box-menu.tsx";
@@ -873,7 +873,7 @@ export function BoxPage({ route }: { route: BoxPageRoute }) {
 
 function useActorTitles(threadIds: readonly string[], holder: ThreadOnBox | null): ThreadTitles {
   const fetched = useThreadTitles(threadIds.filter((id) => id !== holder?.id));
-  return holder ? { ...fetched, [holder.id]: threadName(holder) } : fetched;
+  return holder ? { ...fetched, [holder.id]: threadName(holder) ?? THIS_BOX_THREAD } : fetched;
 }
 
 function actorThreads(box: BoxView | null): string[] {

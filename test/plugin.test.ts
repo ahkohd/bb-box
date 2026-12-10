@@ -8741,6 +8741,28 @@ test("box_status answers with no recent events when the box log cannot be read, 
   assert.equal(history.stderr, `BB Box could not read its box log, so it cannot list the events of box ${box.name}. bb box doctor says what is wrong with the log. (failed)\n`);
 });
 
+test("the panel's stop, start, release and resize of a box its thread gave away name the threads by title and say where to open it, with no command to run", async (t) => {
+  const { harness, app, world, tool } = await start({ "fake-enabled": true });
+  t.after(() => harness.lifecycle.dispose());
+  const RECEIVER = "thr_receiver";
+  world.threads.set(THREAD, makeThreadResponse({ id: THREAD, title: "Build the release", projectId: PROJECT, environmentId: "env_one", providerId: "claude-code" }));
+  world.threads.set(RECEIVER, makeThreadResponse({ id: RECEIVER, title: "Run the checks", projectId: PROJECT, environmentId: "env_two", providerId: "claude-code" }));
+  await tool("box_acquire", {});
+  const box = await only(app);
+  assert.equal(isError(await tool("box_transfer", { box: box.name, to: RECEIVER })), false);
+  const words = `Box ${box.name} was given to the thread "Run the checks", so the thread "Build the release" no longer has it. Open it from the Boxes page.`;
+  for (const method of ["stop", "start", "release", "resize"] as const) {
+    const answer = (await harness.behavior.callRpc(method, { threadId: THREAD, box: box.id, ...(method === "resize" ? { size: { cores: 2 } } : {}) })) as { error: string | null };
+    assert.equal(answer.error, words, method);
+  }
+  const lent = await harness.behavior.runCli(["transfer", box.name, "--thread", RECEIVER, "--to", "machines"]);
+  assert.equal(lent.exitCode, 0, lent.stderr);
+  const machine = (await app.boxes.find(box.id))!;
+  const renamed = machine.name === box.name ? "" : ` and renamed ${machine.name} there`;
+  const stopped = (await harness.behavior.callRpc("stop", { threadId: RECEIVER, box: box.id })) as { error: string | null };
+  assert.equal(stopped.error, `Box ${box.name} was given to your machines${renamed}, so the thread "Run the checks" no longer has it. Open it from the Boxes page, under Machines.`);
+});
+
 test("bb box snapshot delete, keep and fork of a box the thread gave away say who holds it now, as restore, take and list do", async (t) => {
   const { harness, app, world, tool } = await start({ "fake-enabled": true });
   t.after(() => harness.lifecycle.dispose());

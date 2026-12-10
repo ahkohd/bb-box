@@ -762,13 +762,33 @@ function holderOption(holder: Pick<BoxRecord, "threadId">): string {
 }
 
 export function changedHands(box: Pick<BoxRecord, "name" | "threadId">, now: Pick<BoxRecord, "name" | "threadId">, when: HandedOverWhen = "before-it-ran"): ChangedHands {
-  const renamed = now.name === box.name ? "" : ` and renamed ${now.name} there`;
-  const given = `Box ${box.name} was given to ${holderWords(now.threadId)}${renamed}`;
-  const named = now.name === box.name ? "" : ` and the name ${now.name}`;
-  const forPerson = `${given}${when === "before-it-ran" ? BEFORE_IT_RAN : noLongerHeldWords(box.threadId)} To act on it, run the command again with ${holderOption(now)}${named}.`;
+  return new ChangedHands({ name: box.name, threadId: box.threadId }, { name: now.name, threadId: now.threadId }, when);
+}
+
+type Holding = Pick<BoxRecord, "name" | "threadId">;
+
+function givenWords(given: Holding, now: Holding, receiver: string): string {
+  const renamed = now.name === given.name ? "" : ` and renamed ${now.name} there`;
+  return `Box ${given.name} was given to ${receiver}${renamed}`;
+}
+
+function changedHandsForPerson(given: Holding, now: Holding, when: HandedOverWhen): string {
+  const named = now.name === given.name ? "" : ` and the name ${now.name}`;
+  return `${givenWords(given, now, holderWords(now.threadId))}${when === "before-it-ran" ? BEFORE_IT_RAN : noLongerHeldWords(given.threadId)} To act on it, run the command again with ${holderOption(now)}${named}.`;
+}
+
+function changedHandsForAgent(given: Holding, now: Holding, when: HandedOverWhen): string {
   const ask = now.threadId === OPERATOR ? "Ask the user, who holds it now." : `Ask thread ${now.threadId} to do it.`;
-  const forAgent = `${given}${when === "before-it-ran" ? BEFORE_IT_RAN : ", so this thread no longer has it."} ${ask}`;
-  return new ChangedHands("not_found", forPerson, forAgent);
+  return `${givenWords(given, now, holderWords(now.threadId))}${when === "before-it-ran" ? BEFORE_IT_RAN : ", so this thread no longer has it."} ${ask}`;
+}
+
+const OPEN_FROM_THE_BOXES_PAGE = "Open it from the Boxes page.";
+const OPEN_FROM_YOUR_MACHINES = "Open it from the Boxes page, under Machines.";
+
+export function changedHandsForPanel(error: ChangedHands, holders: { readonly giver: string; readonly receiver: string }): string {
+  const { given, now, when } = error;
+  const gone = when === "before-it-ran" ? BEFORE_IT_RAN : `, so ${holders.giver} no longer ${given.threadId === OPERATOR ? "have" : "has"} it.`;
+  return `${givenWords(given, now, holders.receiver)}${gone} ${now.threadId === OPERATOR ? OPEN_FROM_YOUR_MACHINES : OPEN_FROM_THE_BOXES_PAGE}`;
 }
 
 const TRANSFER_HOLDS: readonly (readonly [(box: BoxRecord) => boolean, string])[] = [
@@ -874,7 +894,17 @@ export class BoxError extends Error {
 
 export class ReleaseWaits extends BoxError {}
 
-export class ChangedHands extends BoxError {}
+export class ChangedHands extends BoxError {
+  readonly given: Holding;
+  readonly now: Holding;
+  readonly when: HandedOverWhen;
+  constructor(given: Holding, now: Holding, when: HandedOverWhen) {
+    super("not_found", changedHandsForPerson(given, now, when), changedHandsForAgent(given, now, when));
+    this.given = given;
+    this.now = now;
+    this.when = when;
+  }
+}
 
 export const RELEASE_OR_DELETE_KEPT = "Release it again, or release it and delete what you kept.";
 

@@ -622,6 +622,39 @@ export const scenes = {
       await wait(200);
     },
   },
+  "box-page-history-earlier": {
+    slot: "boxes-page",
+    width: 360,
+    height: 1568,
+    props: { subPath: "box/box_1" },
+    rpc: rpc([box()], { events: [historyEvent(200, "made", { is: "agent", threadId: "thr_docs" }), ...HISTORY.slice(1)] }),
+    threads: THREAD_TITLES,
+    after: async (root) => {
+      await wait(500);
+      click(root, "button", "Show 2 earlier events");
+      await wait(500);
+      let scroller = root.querySelector("[aria-labelledby=events-heading]");
+      while (scroller && scroller.scrollHeight <= scroller.clientHeight) scroller = scroller.parentElement;
+      if (scroller) {
+        scroller.style.paddingBottom = "120px";
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+      await wait(200);
+    },
+  },
+  "panel-given-refused": {
+    slot: "boxes",
+    chrome: boxesChrome,
+    width: 360,
+    height: 420,
+    rpc: { ...rpc([box(), desktop]), stop: () => ({ box: null, error: 'Box calm-otter was given to the thread "Run the checks", so the thread "Add dark mode" no longer has it. Open it from the Boxes page.' }) },
+    after: async (root) => {
+      openMenu(root, "calm-otter actions");
+      await wait(300);
+      click(document, "menuitem", "Stop");
+      await wait(400);
+    },
+  },
   "panel-empty": { slot: "boxes", chrome: boxesChrome, rpc: rpc([]) },
   "panel-nobackend": { slot: "boxes", chrome: boxesChrome, rpc: rpc([], { kinds: [] }) },
   // First run (the setup job): Docker on the machine that runs BB, one click; what stands in the way, with its line; the build.

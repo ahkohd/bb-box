@@ -773,7 +773,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
           throw error;
         });
         const caller: Caller = { is: "agent", threadId: thread(threadId) };
-        const standing: Standing = { box: { id: box.id, threadId: box.threadId }, runsOn };
+        const standing: Standing = { box: { id: box.id, threadId: box.threadId, name: box.name }, runsOn };
         const seen = app.snapshots.seen(caller, standing);
         const snapshotLine = snapshotStatusLine(box, app.snapshots.offerFor(app.backends.get(box.backend), box.kind), seen, app.snapshots.settings.perBox);
         const hints: Record<string, string[]> = {

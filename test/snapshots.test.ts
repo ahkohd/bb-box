@@ -336,7 +336,7 @@ test("a request ID is bound to its caller, box, kind and arguments: a reuse is r
   assert.equal(agents.repeated, false, "another caller's request r is its own");
   assert.notEqual(agents.snapshot?.id, taken.snapshot!.id);
   const stranger: Caller = { is: "agent", threadId: "thr_stranger" };
-  assert.equal((await rejection(state.snapshots.take(stranger, one, { box: { id: one.id, threadId: THREAD }, runsOn: false }, { request: "r", name: "first" }))).code, "not_owner", "and a stranger gets nothing back");
+  assert.equal((await rejection(state.snapshots.take(stranger, one, { box: { id: one.id, threadId: THREAD, name: one.name }, runsOn: false }, { request: "r", name: "first" }))).code, "not_owner", "and a stranger gets nothing back");
   assert.equal(state.store.problem, null);
 });
 
@@ -615,13 +615,13 @@ test("an agent sees and deletes only what mayAct lets it; another thread's IDs a
   const own = (await state.snapshots.take(agent, box, standing(box), { name: "the agent's" })).snapshot!;
   assert.match((await rejection(state.snapshots.delete(agent, standing(box), byPerson.id))).message, /not taken by an agent of this thread/);
   const stranger: Caller = { is: "agent", threadId: "thr_stranger" };
-  const theirs: Standing = { box: { id: box.id, threadId: THREAD }, runsOn: false };
+  const theirs: Standing = { box: { id: box.id, threadId: THREAD, name: box.name }, runsOn: false };
   assert.deepEqual(state.snapshots.visible(stranger, theirs), []);
   const guessed = await rejection(state.snapshots.delete(stranger, theirs, own.id));
   assert.equal(guessed.code, "not_found");
   assert.equal(guessed.message, `That box has no snapshot "${own.id}".`);
   assert.equal((await rejection(state.snapshots.take(stranger, box, theirs))).code, "not_owner");
-  const runsOn: Standing = { box: { id: box.id, threadId: THREAD }, runsOn: true };
+  const runsOn: Standing = { box: { id: box.id, threadId: THREAD, name: box.name }, runsOn: true };
   const visitor: Caller = { is: "agent", threadId: "thr_visitor" };
   const visiting = (await state.snapshots.take(visitor, box, runsOn, { name: "the visitor's" })).snapshot!;
   assert.deepEqual(state.snapshots.visible(visitor, runsOn).map((record) => record.id), [visiting.id]);
@@ -1009,7 +1009,7 @@ test("box_status counts every snapshot against the limit while naming only those
   const box = await readyBox(state);
   for (const name of ["a", "b", "c"]) await state.snapshots.take(COMMAND, box, standing(box), { name });
   const visitor: Caller = { is: "agent", threadId: "thr_visitor" };
-  const runsOn: Standing = { box: { id: box.id, threadId: THREAD }, runsOn: true };
+  const runsOn: Standing = { box: { id: box.id, threadId: THREAD, name: box.name }, runsOn: true };
   await state.snapshots.take(visitor, box, runsOn, { name: "mine" });
   const seen = state.snapshots.seen(visitor, runsOn);
   assert.deepEqual(seen.records.map((record) => record.name), ["mine"]);
@@ -1175,18 +1175,15 @@ test("a snapshot delete, keep or fork that the giver asked for, run after the bo
   await state.boxes.settled(await state.boxes.acquire({ threadId: "thr_two", projectId: null, kind: "linux", name: box.name, who: BY_COMMAND }));
   let reached = () => {};
   let release = () => {};
-  const moveReached = new Promise<void>((resolve) => (reached = resolve));
-  const moving = new Promise<void>((resolve) => (release = resolve));
-  const { set } = state.kv;
-  state.kv.set = async (key, value) => {
-    if (key === `box/thr_two/${box.id}`) {
-      reached();
-      await moving;
-    }
-    return set.call(state.kv, key, value);
+  const relabelReached = new Promise<void>((resolve) => (reached = resolve));
+  const relabelled = new Promise<void>((resolve) => (release = resolve));
+  state.backend.relabelGate = () => {
+    reached();
+    return relabelled;
   };
   const giving = state.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
-  await moveReached;
+  await relabelReached;
+  assert.notEqual(state.store.record(target.id)!.box.name, box.name, "the snapshot record has the receiver's name for the box before the relabel ends");
   const queued = [
     rejection(state.snapshots.delete(COMMAND, standing(box), target.id)),
     rejection(state.snapshots.keep(COMMAND, standing(box), target.id, { days: 30 })),
