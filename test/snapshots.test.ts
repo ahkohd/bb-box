@@ -704,13 +704,27 @@ test("the box log's migration for identity resets keeps every event and allows i
   migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS.slice(0, 4));
   db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx1', 'thr', 'amber-fox', 1, 'snapshot-taken', 'person')").run();
   assert.throws(() => db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx1', 'thr', 'amber-fox', 2, 'identity-reset', 'bb-box')").run(), /CHECK constraint/);
-  assert.equal(migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS), 1);
+  assert.equal(migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS.slice(0, 5)), 1);
   db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx1', 'thr', 'amber-fox', 2, 'identity-reset', 'bb-box')").run();
   db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx1', 'thr', 'amber-fox', 3, 'enrolled-again', 'bb-box')").run();
   assert.deepEqual(db.prepare("SELECT seq, kind FROM box_events ORDER BY seq").all(), [
     { seq: 1, kind: "snapshot-taken" },
     { seq: 2, kind: "identity-reset" },
     { seq: 3, kind: "enrolled-again" },
+  ]);
+});
+
+test("the box log's migration for transfers keeps every event and allows transferred", () => {
+  const root = tempDir("box-log-transfer");
+  const db = new Database(join(root, "data.db"));
+  migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS.slice(0, 5));
+  db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx1', 'thr', 'amber-fox', 1, 'enrolled-again', 'bb-box')").run();
+  assert.throws(() => db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who, agent) VALUES ('bx1', 'thr_two', 'amber-fox', 2, 'transferred', 'agent', 'thr')").run(), /CHECK constraint/);
+  assert.equal(migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS), 1);
+  db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who, agent) VALUES ('bx1', 'thr_two', 'amber-fox', 2, 'transferred', 'agent', 'thr')").run();
+  assert.deepEqual(db.prepare("SELECT seq, kind FROM box_events ORDER BY seq").all(), [
+    { seq: 1, kind: "enrolled-again" },
+    { seq: 2, kind: "transferred" },
   ]);
 });
 

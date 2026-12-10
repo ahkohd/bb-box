@@ -885,6 +885,8 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       deviceServers?.recorded(box, deleted);
     },
     ended: (box, how) => snapshots.boxEnded(box, how),
+    busyWith: (box) => snapshots.busyWith(box.id),
+    transferred: (box, from) => snapshots.boxTransferred(box, from),
     forked: (box) => snapshots.forkEnded(box),
     ...(snapshotHolds ? { forkHold: (box: BoxRecord, signal: AbortSignal) => snapshotHolds.hold({ id: box.fork?.operation ?? box.id, kind: "fork" }, "forked", signal, (message) => bb.log.info(message)) } : {}),
     keepsGuest: (backendId, guestRef, ended) => snapshots.holdsGuest(backendId, guestRef, ended),

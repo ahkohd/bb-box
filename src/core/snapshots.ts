@@ -781,6 +781,17 @@ function outlivesGuest(offer: Snapshotting | null | undefined): boolean {
   return offer?.lives === "provider" || offer?.outlivesGuest === true;
 }
 
+const OPERATION_HOLDS: Readonly<Record<SnapshotOperation["kind"], string>> = {
+  take: "is having a snapshot taken",
+  restore: "is being restored from a snapshot",
+  fork: "is being forked",
+  delete: "is having a snapshot deleted",
+  "hold-copy": "is having a kept snapshot copied",
+  adopt: "is having a snapshot recorded",
+  expire: "is having a snapshot expired",
+  keep: "is having a snapshot kept",
+};
+
 export class Snapshots {
   readonly #deps: SnapshotsDeps;
   readonly #now: () => number;
@@ -2275,6 +2286,32 @@ export class Snapshots {
     ledger.updateOperation(operation.id, { state: "unknown", error: words });
     this.#deps.log?.(`Could not confirm the delete of snapshot ${record.id} of box ${record.box.name}: ${words}`);
     return new BoxError("unreachable", `${PRODUCT} could not confirm the delete of snapshot "${record.name}" of box ${record.box.name}: ${words} It checks again at its next sweep, within a few minutes.`);
+  }
+
+  busyWith(boxId: string): string | null {
+    try {
+      const running = this.#deps.ledger.unsettled().find((operation) => operation.box === boxId && operation.state === "running");
+      return running ? OPERATION_HOLDS[running.kind] : null;
+    } catch (error) {
+      this.#deps.logError("read the snapshot operations of a box", error);
+      return null;
+    }
+  }
+
+  boxTransferred(box: Pick<BoxRecord, "id" | "name" | "threadId">, from: string): void {
+    const ledger = this.#deps.ledger;
+    try {
+      ledger.transaction(() => {
+        for (const record of ledger.records({ box: box.id })) {
+          if (record.boxGone) continue;
+          ledger.updateRecord(record.id, { box: { ...record.box, name: box.name, thread: box.threadId } });
+        }
+      });
+      this.#notify(from);
+      this.#notify(box.threadId);
+    } catch (error) {
+      this.#deps.logError(`move the snapshots of box ${box.name} to its new holder`, error);
+    }
   }
 
   boxEnded(box: Pick<BoxRecord, "id" | "name" | "threadId">, how: "released" | "forgotten"): void {

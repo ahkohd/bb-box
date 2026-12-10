@@ -58,6 +58,7 @@ export const BOX_EVENT_KINDS = [
   "held-copy-started",
   "identity-reset",
   "enrolled-again",
+  "transferred",
 ] as const;
 
 export type BoxEventKind = (typeof BOX_EVENT_KINDS)[number];
