@@ -637,6 +637,11 @@ test("an agent holding one of the user's machines is told to ask the user before
   await app.boxes.update(held, () => ({ usersMachine: true }));
   const warning = /It is one of the user's machines\. Releasing it deletes it and its disk, so ask the user before you release it\./;
 
+  const configuration = JSON.stringify(await harness.behavior.resolveAgentConfiguration({ threadId: THREAD, projectId: PROJECT } as never));
+  assert.match(configuration, /one of the user's machines transferred to the thread, which only the user releases/);
+  assert.match(configuration, /Refused for one of the user's machines transferred to this thread: ask the user\./);
+  assert.doesNotMatch(configuration, /transfer it back|goes back with box_transfer|back with box_transfer/);
+
   const status = text(await tool("box_status", { box: held.name }));
   assert.match(status, warning);
   assert.doesNotMatch(status, /box_transfer|transfer it back/);
