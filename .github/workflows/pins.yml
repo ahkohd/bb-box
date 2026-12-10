@@ -48,7 +48,10 @@ jobs:
           mkdir -p "$OUT"
           npm run --silent pins -- --proposal "$OUT" > "$OUT/pins.txt" 2>&1
           echo "status=$?" >> "$GITHUB_OUTPUT"
+          stop=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+          echo "::stop-commands::$stop"
           cat "$OUT/pins.txt"
+          echo "::$stop::"
       - run: npm run reference
       - run: npm run typecheck
       - run: npm test
@@ -56,7 +59,10 @@ jobs:
         run: |
           git add -A -- . ":!$OUT"
           git diff --cached --binary > "$OUT/pins.patch"
+          stop=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+          echo "::stop-commands::$stop"
           git diff --cached --stat
+          echo "::$stop::"
       - uses: actions/upload-artifact@v4
         with:
           name: pins-proposal
@@ -81,6 +87,51 @@ jobs:
         with:
           name: pins-proposal
           path: ${{ runner.temp }}/pins-proposal
+      - name: Refuse a patch that changes more than the pins
+        env:
+          ALLOWED: |
+            setup/proxmox-lxc/template/pins.json
+            setup/proxmox-lxc/template/desktop-pins.tsv
+            setup/windows/pins.json
+            setup/proxmox-qemu/build.sh
+            setup/tart/prepare-windows-image.sh
+            setup/ssh-pool/setup-mac.sh
+            setup/proxmox-lxc/template/apt-snapshot
+            docs/reference/
+        run: |
+          set -o pipefail
+          PATCH="$RUNNER_TEMP/pins-proposal/pins.patch"
+          if [ ! -s "$PATCH" ]; then
+            exit 0
+          fi
+          allowed() {
+            case "$1" in
+              *..* | *" => "* | \"*) return 1 ;;
+            esac
+            while IFS= read -r entry; do
+              case "$entry" in
+                "") ;;
+                */) case "$1" in "$entry"?*) return 0 ;; esac ;;
+                *) [ "$1" = "$entry" ] && return 0 ;;
+              esac
+            done <<ALLOWED_PATHS
+          $ALLOWED
+          ALLOWED_PATHS
+            return 1
+          }
+          summary=$(git apply --summary "$PATCH")
+          paths=$(git apply --numstat "$PATCH" | cut -f 3-)
+          refused=$(printf '%s\n' "$paths" | while IFS= read -r path; do allowed "$path" || printf '%s\n' "$path"; done)
+          if [ -z "$summary" ] && [ -n "$paths" ] && [ -z "$refused" ]; then
+            echo "The patch changes only the pins and the reference."
+            exit 0
+          fi
+          stop=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+          echo "::stop-commands::$stop"
+          printf '%s\n' "$summary" "$refused"
+          echo "::$stop::"
+          echo "::error::The patch from the resolve job creates, deletes, renames or changes the mode of a file, or changes a file other than the pins and docs/reference, so nothing was pushed. Check the resolve job's log."
+          exit 1
       - name: Install gh at its Linux pin
         run: |
           set -- $(jq -r '.tools[] | select(.name == "gh" and .arch == "x86_64") | "\(.url) \(.sha256)"' setup/proxmox-lxc/template/pins.json)
@@ -104,7 +155,7 @@ jobs:
           git -c commit.gpgsign=false commit -q -F "$PROPOSAL/commit.txt"
           git push --force origin "$BRANCH"
           title=$(cat "$PROPOSAL/title.txt")
-          pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --author app/github-actions --state open --json number,author,isCrossRepository --jq 'map(select(.isCrossRepository == false and .author.login == "app/github-actions")) | .[0].number // empty')
           if [ -n "$pr" ]; then
             gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$PROPOSAL/body.md"
           else
@@ -113,5 +164,8 @@ jobs:
       - name: Fail when a tool kept its pin because upstream could not be read or did not verify
         if: needs.resolve.outputs.status != '0'
         run: |
+          stop=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+          echo "::stop-commands::$stop"
           cat "$RUNNER_TEMP/pins-proposal/pins.txt"
+          echo "::$stop::"
           exit 1
