@@ -16,7 +16,7 @@ A sandbox in `error` does not run. The backend's `stopped` already says so: it r
 
 boat's `error` state is `stopped` power. A start that fails so leaves the box stopped, and its log says why. The box can be started again or released.
 
-`archiving` and `archived` stay `stopped`, the starting and running states stay `running`, and `cancelled` or 404 stays gone.
+`archiving` and `archived` stay `stopped`, the starting and running states stay `running`, and `cancelled` or 404 stays gone. An answer with no state, or a state bb-box does not know, is `unknown` power, so the sweep leaves its box as it is rather than take a running box as stopped.
 
 ## Consequences
 

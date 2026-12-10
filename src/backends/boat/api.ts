@@ -53,7 +53,13 @@ export const STARTING_STATES = ["init", "provisioning", "provisioned", "cloning"
 export const RUNNING_STATES = ["ready", "idle", "running"] as const;
 export const STOPPING_STATES = ["archiving"] as const;
 export const STOPPED_STATES = ["archived"] as const;
-export type SandboxState = (typeof STARTING_STATES)[number] | (typeof RUNNING_STATES)[number] | (typeof STOPPING_STATES)[number] | (typeof STOPPED_STATES)[number] | "error" | "cancelled";
+const KNOWN_STATES = [...STARTING_STATES, ...RUNNING_STATES, ...STOPPING_STATES, ...STOPPED_STATES, "error", "cancelled"] as const;
+const UNREAD_STATE = "unknown";
+export type SandboxState = (typeof KNOWN_STATES)[number] | typeof UNREAD_STATE;
+
+function stateFrom(raw: unknown): SandboxState {
+  return (KNOWN_STATES as readonly unknown[]).includes(raw) ? (raw as SandboxState) : UNREAD_STATE;
+}
 
 export function isRunning(state: SandboxState): boolean {
   return (RUNNING_STATES as readonly string[]).includes(state);
@@ -233,7 +239,7 @@ export function sandboxFrom(raw: Readonly<Record<string, unknown>>): Sandbox {
   return {
     id: String(raw.id),
     name: typeof raw.name === "string" ? raw.name : "",
-    state: String(raw.state ?? "error") as SandboxState,
+    state: stateFrom(raw.state),
     error: text(raw.error),
     labels,
     size,

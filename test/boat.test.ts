@@ -241,6 +241,18 @@ test("a sandbox boat says failed reads as stopped, so a start that failed so lea
   assert.match((await backend.stopped(guest))?.reason ?? "", /boat says the sandbox failed: The machine did not boot/);
 });
 
+test("a sandbox answer with no state, or one bb-box does not know, reads as power unknown, so upkeep leaves its box as it is", async () => {
+  assert.equal(powerOf(sandboxFrom({ id: "s1" })), "unknown");
+  assert.equal(powerOf(sandboxFrom({ id: "s1", state: "rebooting" })), "unknown");
+  assert.equal(powerOf(sandboxFrom({ id: "s1", state: "error" })), "stopped");
+  const { fake, backend } = setup();
+  const guest = await backend.acquire(box("b1"), null, hooks().hooks, signal());
+  const sandbox = fake.sandboxes.get(String(guest.data?.sandbox))! as { state?: string };
+  delete sandbox.state;
+  assert.equal(await backend.power(guest), "unknown");
+  assert.equal((await backend.held()).find((held) => held.ref === guest.ref)?.power, "unknown");
+});
+
 test("the upkeep renews the auto-stop of the running boxes BB Box holds, once it is near, and lets a sandbox no record names run out", async () => {
   let now = Date.parse("2030-01-01T00:00:00Z");
   const { fake, backend } = setup({ now: () => now });
