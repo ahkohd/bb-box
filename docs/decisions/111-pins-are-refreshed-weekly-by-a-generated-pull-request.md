@@ -75,29 +75,45 @@ night it was 6.99 days old and waited for the eighth.
   no package or upstream code runs while a token that can push is there.
   The first job runs install scripts, as the tests need better-sqlite3's
   native binding, which its install script fetches or builds.
-- Before it installs gh or pushes, the second job applies the patch to
-  its index and checks the result, not the patch's text. It refuses the
-  change unless every file in `git diff --cached --raw --no-renames` has
-  status `M`, keeps its mode, and is one of the pin files above,
+- Before it pushes, the second job applies the patch to its index and
+  checks the result, not the patch's text. Each staged change must be a
+  change to a regular file at an allowed path, keeping its mode: each line
+  of `git diff --cached --raw --no-renames` must read
+  `:100644 100644 <sha> <sha> M`, or the same with `100755 100755`,
+  followed by one of the pin files above,
   `setup/proxmox-lxc/template/apt-snapshot` or a page under
-  `docs/reference/`. It also refuses a patch that changes nothing. So it
-  refuses a patch that creates, deletes, renames or moves a file, or
-  changes a mode, however its headers name the files: a patch whose
-  `---` line names `AGENTS.md` and whose `+++` line names a page in
-  `docs/reference` deletes `AGENTS.md`, and that is what the check sees.
-  The list is in the workflow, as that job runs no repository script, and
-  a test checks it against `src/backends/pin-files.ts`. So a first job
-  that went wrong cannot push other code under the second job's token.
+  `docs/reference/`. It refuses anything else, and a patch that stages
+  nothing. A created or deleted file has mode `000000` on one side, so it
+  is refused, and so are a renamed or moved file, a changed mode, and a
+  symbolic link, even one already at an allowed path. This holds however
+  the patch's headers name the files: a patch whose `---` line names
+  `AGENTS.md` and whose `+++` line names a page in `docs/reference`
+  deletes `AGENTS.md`, and that is what the check sees. The list is in
+  the workflow, as that job runs no repository script, and a test checks
+  it against `src/backends/pin-files.ts`. So a first job that went wrong
+  cannot push other code under the second job's token.
+- The second job installs gh at the pin in the commit it checked out,
+  read with `git show HEAD:`, not at the pin in its working tree. Applying
+  the patch also writes the working tree, so a patch that moved gh's pin
+  would otherwise run a gh that no one has reviewed, with the token that
+  can push.
+- Every action the workflow uses is pinned by its full commit SHA, and the
+  step's name says which version that is. So a moved tag cannot change
+  what runs with either token.
+- The second job refuses a proposal with no title or no commit message
+  before it pushes, so it never moves `pins/weekly` without opening or
+  updating the pull request.
 - It updates only an open pull request from this repository's
   `pins/weekly` made by GitHub Actions, not a fork's branch of that name.
 - The job log shows what `npm run pins` said with GitHub's workflow
   commands stopped, so a line from upstream that starts with `::` is shown
   and not obeyed. The pull request's text is ASCII: it drops carriage
-  returns, and shows `?` for any other character outside printable ASCII
-  and `(at)` for `@`. The second job filters the title, commit message and
-  body again before gh reads them: it keeps only tabs, newlines and
-  printable ASCII, and writes `(at)` for `@`. So the pull request notifies
-  no one, even when the first job went wrong.
+  returns, and shows `?` for any other character outside printable ASCII,
+  `(at)` for `@` and `(hash)` for `#`. The second job filters the title,
+  commit message and body again before gh reads them: it keeps only tabs,
+  newlines and printable ASCII, and writes `(at)` for `@` and `(hash)` for
+  `#`. So the pull request notifies no one, and names no issue that a
+  merge could close or link to, even when the first job went wrong.
 - The repository must let GitHub Actions create pull requests: in its
   Settings, Actions, General, "Allow GitHub Actions to create and approve
   pull requests". Without it, the push succeeds and the pull request is not

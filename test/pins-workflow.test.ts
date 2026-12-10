@@ -1,7 +1,8 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { APT_SNAPSHOT, PIN_FILES } from "../src/backends/pin-files.ts";
@@ -23,6 +24,9 @@ function steps(job: string): string[] {
 
 const JOBS = jobs(WORKFLOW);
 const CHECK_STEP = "Refuse a patch that changes more than the pins";
+const INSTALL_GH_STEP = "Install gh at its Linux pin";
+const PUSH_STEP = "Push the branch and open or update its pull request";
+const GH_PINS = "setup/proxmox-lxc/template/pins.json";
 
 function named(job: string, name: string): string {
   const found = steps(job).find((step) => step.startsWith(`      - name: ${name}\n`));
@@ -58,13 +62,14 @@ function git(cwd: string, ...args: string[]): string {
   return ran.stdout;
 }
 
-function checkout(): string {
+function checkout(contents: Record<string, string> = {}, before: (repo: string) => void = () => {}): string {
   const repo = tempDir("pins-repo");
   for (const path of [...PIN_PATHS, ...OTHER_FILES]) {
     mkdirSync(dirname(join(repo, path)), { recursive: true });
-    writeFileSync(join(repo, path), "old\n");
+    writeFileSync(join(repo, path), contents[path] ?? "old\n");
   }
   chmodSync(join(repo, EXECUTABLE_PIN), 0o755);
+  before(repo);
   git(repo, "init", "-q");
   git(repo, "add", "-A");
   git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base");
@@ -103,15 +108,32 @@ function modeChangedWithoutOldMode(path: string, newMode: string): string {
   return [`diff --git a/${path} b/${path}`, `new mode ${newMode}`, `--- a/${path}`, `+++ b/${path}`, "@@ -1 +1 @@", "-old", "+new", ""].join("\n");
 }
 
-function checkPatch(patch: string): { status: number | null; output: string; staged: string[] } {
-  const repo = checkout();
+interface StepRun {
+  readonly status: number | null;
+  readonly output: string;
+}
+
+function runStep(step: string, repo: string, runnerTemp: string, env: Record<string, string> = {}): StepRun {
+  const script = join(runnerTemp, "step.sh");
+  writeFileSync(script, block(step, "run"));
+  const ran = spawnSync("bash", ["-e", script], { cwd: repo, env: { PATH: process.env.PATH, ...GIT_ENV, RUNNER_TEMP: runnerTemp, ...env }, encoding: "utf8" });
+  return { status: ran.status, output: `${ran.stdout}${ran.stderr}` };
+}
+
+function checkPatch(patch: string, repo = checkout()): StepRun & { staged: string[]; runnerTemp: string } {
   const runnerTemp = tempDir("pins-check");
   mkdirSync(join(runnerTemp, "pins-proposal"));
   writeFileSync(join(runnerTemp, "pins-proposal", "pins.patch"), patch);
-  writeFileSync(join(runnerTemp, "check.sh"), block(CHECK, "run"));
-  const ran = spawnSync("bash", ["-e", join(runnerTemp, "check.sh")], { cwd: repo, env: { PATH: process.env.PATH, ...GIT_ENV, ALLOWED, RUNNER_TEMP: runnerTemp }, encoding: "utf8" });
+  const ran = runStep(CHECK, repo, runnerTemp, { ALLOWED });
   const staged = git(repo, "-c", "core.quotePath=true", "diff", "--cached", "--name-only", "--no-renames").split("\n").filter(Boolean);
-  return { status: ran.status, output: `${ran.stdout}${ran.stderr}`, staged };
+  return { ...ran, staged, runnerTemp };
+}
+
+function patchMaking(repo: string, change: () => void): string {
+  change();
+  const patch = git(repo, "diff", "--binary");
+  git(repo, "checkout", "--", ".");
+  return patch;
 }
 
 function outsideStoppedCommands(output: string): string {
@@ -129,18 +151,18 @@ test("the pin refresh resolves with a read-only token that only the pins command
   const propose = JOBS.get("propose")!;
   assert.match(resolve, /\n {4}permissions:\n {6}contents: read\n(?! {6})/);
   assert.doesNotMatch(resolve, /write/);
-  assert.match(resolve, /actions\/checkout@v\d+\n {8}with:\n {10}persist-credentials: false/);
+  assert.match(resolve, /actions\/checkout@[0-9a-f]{40}\n {8}with:\n {10}persist-credentials: false/);
   assert.equal(resolve.split("github.token").length - 1, 1, "the job names the token once");
   const signedIn = steps(resolve).filter((step) => step.includes("github.token"));
   assert.equal(signedIn.length, 1, "one step has the token");
   assert.match(signedIn[0]!, /npm run --silent pins /);
-  assert.match(resolve, /actions\/upload-artifact@v\d+/);
+  assert.match(resolve, /actions\/upload-artifact@/);
   assert.match(resolve, /git diff --cached --binary/);
 
   assert.match(propose, /\n {4}needs: resolve\n/);
   assert.match(propose, /\n {4}permissions:\n {6}contents: write\n {6}pull-requests: write\n/);
   assert.doesNotMatch(propose, /\bnpm\b|\bnode\b|\bnpx\b|scripts\//, "no npm and no repository script");
-  for (const step of steps(propose).filter((one) => /^ {6}- uses: /.test(one))) assert.match(step, /uses: actions\/(checkout|download-artifact)@v\d+/, step);
+  for (const step of steps(propose).filter((one) => /\buses: /.test(one))) assert.match(step, /uses: actions\/(checkout|download-artifact)@/, step);
   assert.match(propose, /git apply --index /);
   assert.match(propose, /sha256sum -c -/, "gh is checked against its pin");
 });
@@ -155,7 +177,7 @@ test("the pin refresh runs only on main, and says so on another ref", () => {
 
 test("the pin refresh fails after it proposes the pins when a tool kept its pin", () => {
   const names = steps(JOBS.get("propose")!).map((step) => /- name: (.+)/.exec(step)?.[1] ?? "");
-  const proposed = names.indexOf("Push the branch and open or update its pull request");
+  const proposed = names.indexOf(PUSH_STEP);
   const failed = names.indexOf("Fail when a tool kept its pin because upstream could not be read or did not verify");
   assert.ok(proposed >= 0 && failed === names.length - 1 && failed > proposed, names.join(", "));
   assert.match(steps(JOBS.get("propose")!).at(-1)!, /if: needs\.resolve\.outputs\.status != '0'/);
@@ -166,11 +188,53 @@ test("the patch check allows the pin files, the apt snapshot and docs/reference,
   assert.deepEqual(ALLOWED.trim().split("\n").sort(), [...PIN_PATHS, "docs/reference/"].sort());
 });
 
-test("the job that can push checks the patch before it installs gh or pushes", () => {
+test("every action the workflow uses is pinned by its full commit SHA, and its step names the version", () => {
+  const used = [...WORKFLOW.matchAll(/^\s*(?:- )?uses: (.+)$/gm)].map((match) => match[1]!);
+  assert.deepEqual([...new Set(used.map((one) => one.split("@")[0]))].sort(), ["actions/checkout", "actions/download-artifact", "actions/upload-artifact"]);
+  for (const one of used) assert.match(one, /^actions\/[a-z-]+@[0-9a-f]{40}$/, one);
+  for (const step of [...JOBS.values()].flatMap(steps).filter((one) => /\buses: /.test(one))) {
+    const action = /uses: (actions\/[a-z-]+)@/.exec(step)![1]!;
+    assert.match(step, new RegExp(`^ {6}- name: .*${action} v\\d+\\.\\d+\\.\\d+\n {8}uses: `), step);
+  }
+});
+
+test("the job that can push checks the patch, and installs gh, before it pushes", () => {
   const names = steps(JOBS.get("propose")!).map((step) => /- name: (.+)/.exec(step)?.[1] ?? "");
+  const pushed = names.indexOf(PUSH_STEP);
   const checked = names.indexOf(CHECK_STEP);
-  assert.ok(checked >= 0 && checked < names.indexOf("Install gh at its Linux pin") && checked < names.indexOf("Push the branch and open or update its pull request"), names.join(", "));
+  const installed = names.indexOf(INSTALL_GH_STEP);
+  assert.ok(checked >= 0 && installed >= 0 && checked < pushed && installed < pushed, names.join(", "));
   assert.equal(JOBS.get("propose")!.split("git apply").length - 1, 1, "the patch is applied once, by the check");
+});
+
+function ghRelease(dir: string, name: string): { url: string; sha256: string } {
+  const tree = join(dir, name);
+  mkdirSync(join(tree, `gh_${name}`, "bin"), { recursive: true });
+  writeFileSync(join(tree, `gh_${name}`, "bin", "gh"), `${name}\n`, { mode: 0o755 });
+  const tarball = join(dir, `${name}.tar.gz`);
+  const packed = spawnSync("tar", ["-czf", tarball, "-C", tree, `gh_${name}`], { encoding: "utf8" });
+  assert.equal(packed.status, 0, packed.stderr);
+  return { url: `file://${tarball}`, sha256: createHash("sha256").update(readFileSync(tarball)).digest("hex") };
+}
+
+function ghPins(release: { url: string; sha256: string }): string {
+  return `${JSON.stringify({ tools: [{ name: "gh", arch: "aarch64", url: "file:///nowhere", sha256: "0".repeat(64) }, { name: "gh", arch: "x86_64", ...release }] }, null, 2)}\n`;
+}
+
+test("the job that can push installs the gh its own commit pins, not the gh a patch pins", () => {
+  const releases = tempDir("gh-releases");
+  const pinned = ghRelease(releases, "pinned");
+  const patched = ghRelease(releases, "patched");
+  const repo = checkout({ [GH_PINS]: ghPins(pinned) });
+  const patch = patchMaking(repo, () => writeFileSync(join(repo, GH_PINS), ghPins(patched)));
+  const checked = checkPatch(patch, repo);
+  assert.equal(checked.status, 0, checked.output);
+  assert.deepEqual(checked.staged, [GH_PINS]);
+  const path = join(checked.runnerTemp, "github-path");
+  const installed = runStep(named(JOBS.get("propose")!, INSTALL_GH_STEP), repo, checked.runnerTemp, { GITHUB_PATH: path });
+  assert.equal(installed.status, 0, installed.output);
+  assert.equal(readFileSync(path, "utf8"), `${join(checked.runnerTemp, "gh", "bin")}\n`);
+  assert.equal(readFileSync(join(checked.runnerTemp, "gh", "bin", "gh"), "utf8"), "pinned\n");
 });
 
 test("the patch check stages a change to the pin files and docs/reference", () => {
@@ -198,28 +262,90 @@ const REFUSED = {
   "a file that is not a patch": "not a patch\n",
 };
 
+function assertRefused(ran: StepRun & { staged: string[] }): void {
+  assert.notEqual(ran.status, 0, ran.output);
+  assert.equal(outsideStoppedCommands(ran.output).trim().split("\n").length, 1, ran.output);
+  assert.match(outsideStoppedCommands(ran.output), /^::error::The patch from the resolve job/);
+}
+
 for (const [what, patch] of Object.entries(REFUSED)) {
   test(`the patch check refuses ${what}, and prints what it found with workflow commands stopped`, () => {
-    const ran = checkPatch(patch);
-    assert.notEqual(ran.status, 0, ran.output);
-    assert.equal(outsideStoppedCommands(ran.output).trim().split("\n").length, 1, ran.output);
-    assert.match(outsideStoppedCommands(ran.output), /^::error::The patch from the resolve job/);
+    assertRefused(checkPatch(patch));
   });
 }
 
-test("the pull request's title, commit message and body are printable ASCII and mention no one before gh reads them", () => {
+test("the patch check says so when a patch stages no change", () => {
+  const ran = checkPatch(edit(PIN_PATHS[0]!, PIN_PATHS[0]!, "old", "old"));
+  assertRefused(ran);
+  assert.match(ran.output, /^The patch stages no change\.$/m, ran.output);
+});
+
+test("the patch check refuses a patch that retargets a symbolic link already at an allowed path", () => {
+  const link = "docs/reference/link.md";
+  const repo = checkout({}, (root) => symlinkSync("cli.md", join(root, link)));
+  const patch = patchMaking(repo, () => {
+    rmSync(join(repo, link));
+    symlinkSync("../../AGENTS.md", join(repo, link));
+  });
+  assert.match(patch, /^index [0-9a-f]+\.\.[0-9a-f]+ 120000$/m, patch);
+  const ran = checkPatch(patch, repo);
+  assertRefused(ran);
+  assert.match(ran.output, /^:120000 120000 [0-9a-f]{40} [0-9a-f]{40} M\tdocs\/reference\/link\.md$/m, ran.output);
+});
+
+function proposeFrom(proposal: Record<string, string>): { pushed: StepRun; branches: string; gh: string } {
+  const repo = checkout();
+  const origin = tempDir("pins-origin");
+  git(origin, "init", "-q", "--bare");
+  git(repo, "remote", "add", "origin", origin);
+  const checked = checkPatch(changes(PIN_PATHS[0]!), repo);
+  assert.equal(checked.status, 0, checked.output);
+  for (const [name, text] of Object.entries(proposal)) writeFileSync(join(checked.runnerTemp, "pins-proposal", name), text);
+  const bin = tempDir("pins-bin");
+  const ghLog = join(bin, "gh.log");
+  writeFileSync(join(bin, "gh"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "${ghLog}"\n`, { mode: 0o755 });
+  writeFileSync(ghLog, "");
+  const pushed = runStep(named(JOBS.get("propose")!, PUSH_STEP), repo, checked.runnerTemp, { PATH: `${bin}:${process.env.PATH}`, BRANCH: "pins/weekly", GITHUB_REPOSITORY: "example/bb-box" });
+  return { pushed, branches: git(origin, "branch", "--list"), gh: readFileSync(ghLog, "utf8") };
+}
+
+test("the job that can push pushes and opens the pull request when the proposal has a title and a commit message", () => {
+  const { pushed, branches, gh } = proposeFrom({ "title.txt": "Move gh\n", "commit.txt": "Move gh\n", "body.md": "Body\n" });
+  assert.equal(pushed.status, 0, pushed.output);
+  assert.match(branches, /pins\/weekly/);
+  assert.match(gh, /^pr create .*--title Move gh /m);
+});
+
+const PROPOSALS_WITHOUT_TITLE_OR_MESSAGE: Record<string, Record<string, string>> = {
+  "an empty title": { "title.txt": "", "commit.txt": "Move gh\n", "body.md": "Body\n" },
+  "a blank title": { "title.txt": " \t\n", "commit.txt": "Move gh\n", "body.md": "Body\n" },
+  "no title": { "commit.txt": "Move gh\n", "body.md": "Body\n" },
+  "an empty commit message": { "title.txt": "Move gh\n", "commit.txt": "", "body.md": "Body\n" },
+};
+
+for (const [what, proposal] of Object.entries(PROPOSALS_WITHOUT_TITLE_OR_MESSAGE)) {
+  test(`the job that can push refuses a proposal with ${what}, and moves no branch`, () => {
+    const { pushed, branches, gh } = proposeFrom(proposal);
+    assert.notEqual(pushed.status, 0, pushed.output);
+    assert.match(pushed.output, /^::error::The proposal from the resolve job has no title or no commit message/m);
+    assert.equal(branches, "");
+    assert.doesNotMatch(gh, /^pr /m);
+  });
+}
+
+test("the pull request's title, commit message and body are printable ASCII and mention no one and no issue before gh reads them", () => {
   const names = steps(JOBS.get("propose")!).map((step) => /- name: (.+)/.exec(step)?.[1] ?? "");
-  const filter = "Keep the pull request's text to printable ASCII, mentioning no one";
-  assert.ok(names.indexOf(filter) >= 0 && names.indexOf(filter) < names.indexOf("Push the branch and open or update its pull request"), names.join(", "));
+  const filter = "Keep the pull request's text to printable ASCII, mentioning no one and no issue";
+  assert.ok(names.indexOf(filter) >= 0 && names.indexOf(filter) < names.indexOf(PUSH_STEP), names.join(", "));
   const runnerTemp = tempDir("pins-text");
   const proposal = join(runnerTemp, "pins-proposal");
   mkdirSync(proposal);
-  const upstream = "Codex 0.175.0 by @someone\r\n\tcaf\u00e9 \u001b[31m\u202eend\u0000\n";
+  const upstream = "Codex 0.175.0 by @someone fixes #12 and owner/repo#3\r\n\tcaf\u00e9 \u001b[31m\u202eend\u0000\n";
   for (const name of ["title.txt", "commit.txt", "body.md"]) writeFileSync(join(proposal, name), upstream);
   writeFileSync(join(runnerTemp, "filter.sh"), block(named(JOBS.get("propose")!, filter), "run"));
   const ran = spawnSync("bash", ["-e", join(runnerTemp, "filter.sh")], { env: { PATH: process.env.PATH, RUNNER_TEMP: runnerTemp }, encoding: "utf8" });
   assert.equal(ran.status, 0, ran.stderr);
-  for (const name of ["title.txt", "commit.txt", "body.md"]) assert.equal(readFileSync(join(proposal, name), "utf8"), "Codex 0.175.0 by (at)someone\n\tcaf [31mend\n", name);
+  for (const name of ["title.txt", "commit.txt", "body.md"]) assert.equal(readFileSync(join(proposal, name), "utf8"), "Codex 0.175.0 by (at)someone fixes (hash)12 and owner/repo(hash)3\n\tcaf [31mend\n", name);
 });
 
 test("the pull request it updates is one from this repository by GitHub Actions, not a fork's branch of the same name", () => {

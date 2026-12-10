@@ -33,7 +33,8 @@ jobs:
     env:
       OUT: pins-proposal
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out main with actions/checkout v4.4.0
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -63,7 +64,8 @@ jobs:
           echo "::stop-commands::$stop"
           git diff --cached --stat
           echo "::$stop::"
-      - uses: actions/upload-artifact@v4
+      - name: Hand on the proposal with actions/upload-artifact v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: pins-proposal
           path: pins-proposal
@@ -82,8 +84,10 @@ jobs:
       BRANCH: pins/weekly
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - name: Check out main with actions/checkout v4.4.0
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Fetch the proposal with actions/download-artifact v4.3.0
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: pins-proposal
           path: ${{ runner.temp }}/pins-proposal
@@ -109,7 +113,7 @@ jobs:
             echo "::stop-commands::$stop"
             printf '%s\n' "$1"
             echo "::$stop::"
-            echo "::error::The patch from the resolve job creates, deletes, renames or changes the mode of a file, changes a file other than the pins and docs/reference, or changes nothing, so nothing was pushed. Check the resolve job's log."
+            echo "::error::The patch from the resolve job may only change regular files that already exist among the pins and docs/reference, keeping their modes, and it must change something. It did not, so nothing was pushed. Check the resolve job's log."
             exit 1
           }
           allowed() {
@@ -127,33 +131,36 @@ jobs:
           if ! applied=$(git apply --index "$PATCH" 2>&1); then
             refuse "$applied"
           fi
-          if git diff --cached --quiet; then
+          staged=$(git diff --cached --raw --no-renames --no-abbrev)
+          if [ -z "$staged" ]; then
             refuse "The patch stages no change."
           fi
-          refused=$(git diff --cached --raw --no-renames | while IFS=$'\t' read -r meta path; do
-            read -r old new _ _ status <<<"$meta"
-            if [ "$status" != M ] || [ "$old" != ":$new" ] || ! allowed "$path"; then
-              printf '%s\n' "$meta $path"
+          regular_file_changed_in_place=$'^:(100644 100644|100755 100755) [0-9a-f]{40} [0-9a-f]{40} M\t(.+)$'
+          refused=$(while IFS= read -r line; do
+            if ! [[ "$line" =~ $regular_file_changed_in_place ]] || ! allowed "${BASH_REMATCH[2]}"; then
+              printf '%s\n' "$line"
             fi
-          done)
+          done <<<"$staged")
           if [ -n "$refused" ]; then
             refuse "$refused"
           fi
           echo "The patch changes only the pins and the reference."
       - name: Install gh at its Linux pin
         run: |
-          set -- $(jq -r '.tools[] | select(.name == "gh" and .arch == "x86_64") | "\(.url) \(.sha256)"' setup/proxmox-lxc/template/pins.json)
+          set -o pipefail
+          pin=$(git show HEAD:setup/proxmox-lxc/template/pins.json | jq -r '.tools[] | select(.name == "gh" and .arch == "x86_64") | "\(.url) \(.sha256)"')
+          set -- $pin
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/gh.tar.gz" "$1"
           echo "$2  $RUNNER_TEMP/gh.tar.gz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/gh"
           tar -xzf "$RUNNER_TEMP/gh.tar.gz" -C "$RUNNER_TEMP/gh" --strip-components 1
           echo "$RUNNER_TEMP/gh/bin" >> "$GITHUB_PATH"
-      - name: Keep the pull request's text to printable ASCII, mentioning no one
+      - name: Keep the pull request's text to printable ASCII, mentioning no one and no issue
         run: |
           for name in title.txt commit.txt body.md; do
             file="$RUNNER_TEMP/pins-proposal/$name"
             if [ -f "$file" ]; then
-              LC_ALL=C tr -cd '\11\12\40-\176' < "$file" | sed 's/@/(at)/g' > "$file.ascii"
+              LC_ALL=C tr -cd '\11\12\40-\176' < "$file" | sed -e 's/@/(at)/g' -e 's/#/(hash)/g' > "$file.ascii"
               mv "$file.ascii" "$file"
             fi
           done
@@ -165,6 +172,12 @@ jobs:
             echo "No pin changed."
             exit 0
           fi
+          for name in title.txt commit.txt; do
+            if ! grep -q '[^[:space:]]' "$PROPOSAL/$name"; then
+              echo "::error::The proposal from the resolve job has no title or no commit message, so nothing was pushed. Check the resolve job's log."
+              exit 1
+            fi
+          done
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"

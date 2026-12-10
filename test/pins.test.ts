@@ -179,24 +179,25 @@ test("npm run pins exits 1 when a tool keeps its pin because upstream could not 
   assert.equal(await pinsCommand({ setup: copyOfPins(), follow: { fetch: upstream({ latest: "0.0.1" }), verify: trusting, wait: noWait, now: NOW }, ...quiet }), 0, "nothing newer");
 });
 
-test("the pull request's title, commit message and body say what moved and what was kept, quote the output so it notifies no one and cannot break out, and say the branch is rewritten", async () => {
+test("the pull request's title, commit message and body say what moved and what was kept, quote the output so it notifies no one, names no issue and cannot break out, and say the branch is rewritten", async () => {
   const run = {
     changed: ["windows/pins.json"],
     moved: ["codex", "gh"],
     current: ["claude-code"],
-    kept: ["pi stays at 1.9.0 in 7 places: upstream could not be read: ``` [x](https://example.com) @someone\nsecond line."],
-    lines: ["claude-code 2.1.341: nothing newer.", "codex 0.175.0 to 0.176.0 in 7 places.", "gh 2.106.1 to 2.107.0 in 6 places.", "pi stays at 1.9.0 in 7 places: upstream could not be read: ``` [x](https://example.com) @someone\nsecond line.", "apt snapshot 20261210T000000Z to 20261217T000000Z."],
+    kept: ["pi stays at 1.9.0 in 7 places: upstream could not be read: ``` [x](https://example.com) @someone fixes #12 and owner/repo#3\nsecond line."],
+    lines: ["claude-code 2.1.341: nothing newer.", "codex 0.175.0 to 0.176.0 in 7 places.", "gh 2.106.1 to 2.107.0 in 6 places.", "pi stays at 1.9.0 in 7 places: upstream could not be read: ``` [x](https://example.com) @someone fixes #12 and owner/repo#3\nsecond line.", "apt snapshot 20261210T000000Z to 20261217T000000Z."],
   };
   const { title, commit, body } = proposal(run);
   assert.equal(title, "Move codex and gh to upstream's latest releases");
   assert.ok(commit.startsWith(`${title}\n\n`));
   for (const text of [commit, body]) {
     assert.doesNotMatch(text, /@/);
+    assert.doesNotMatch(text, /#/);
     assert.match(text, /Moved codex and gh to upstream's latest stable release/);
     assert.match(text, /Nothing newer for claude-code\./);
     assert.match(text, /Kept pi at its pin, as upstream could not be read or did not verify\./);
     assert.doesNotMatch(text, /each tool moved/i);
-    assert.match(text, /\n {4}pi stays at 1\.9\.0 in 7 places: upstream could not be read: ``` \[x\]\(https:\/\/example\.com\) \(at\)someone\n {4}second line\.\n/);
+    assert.match(text, /\n {4}pi stays at 1\.9\.0 in 7 places: upstream could not be read: ``` \[x\]\(https:\/\/example\.com\) \(at\)someone fixes \(hash\)12 and owner\/repo\(hash\)3\n {4}second line\.\n/);
     assert.match(text, /^[\x09\x0a\x20-\x7e]*$/, "ASCII");
   }
   const block = body.split("\n\n").find((paragraph) => paragraph.startsWith("    "))!;

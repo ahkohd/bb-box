@@ -97,13 +97,14 @@ export interface Proposal {
 }
 
 const MENTION = /@/g;
+const ISSUE_REFERENCE = /#/g;
 const CARRIAGE_RETURN = /\r/g;
 const NOT_PRINTABLE_ASCII = /[^\t\x20-\x7e]/gu;
 
 function quotedLines(lines: readonly string[]): string[] {
   return lines
     .flatMap((line) => line.split("\n"))
-    .map((line) => line.replace(CARRIAGE_RETURN, "").replace(NOT_PRINTABLE_ASCII, "?").replace(MENTION, "(at)"));
+    .map((line) => line.replace(CARRIAGE_RETURN, "").replace(NOT_PRINTABLE_ASCII, "?").replace(MENTION, "(at)").replace(ISSUE_REFERENCE, "(hash)"));
 }
 
 const keptName = (line: string) => line.split(" ")[0]!;
