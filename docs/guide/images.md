@@ -55,6 +55,8 @@ Claude Code, Codex, pi, gh and Chrome change often. BB Box pins each one, with t
 - a Linux image's build takes upstream's latest stable release of each, checked against the SHA-256 upstream publishes, and never a version older than the pin. The pin is the oldest version a build takes
 - a Windows image, and a Mac in the SSH host pool, install the pinned version as it is
 
+`bb box images versions` shows both, and the versions the standard images carry now, such as "Standard images carry codex 0.175.0 (9 images)". It reads upstream, so it takes a few seconds.
+
 To move the pins, run `npm run pins` in a checkout of BB Box, then review the change with `git diff` and commit it. It rewrites every pin file to upstream's latest stable releases and says what it changed. When at least one tool moves, it also moves the apt snapshot to the day's. It:
 
 - never writes a version older than a pin

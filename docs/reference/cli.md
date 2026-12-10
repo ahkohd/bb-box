@@ -31,7 +31,7 @@
 | [`bb box images list`](#bb-box-images-list) | List the standard images BB Box rebuilds (049): each one's build and age, why it is due, and what its last rebuild did, most needed first. Then the images a backend builds and refreshes by itself, such as each Namespace backend's Linux images in its workspace's registry and each boat.dev backend's templates; `--json` gives only the first. |
 | [`bb box images refresh`](#bb-box-images-refresh) | Rebuild the standard images that are due (049), one at a time, most needed first, and start none after the time limit. A BB script automation runs it each night. It ends with a line per image, and exits 1 if one failed. Should this command end first, the run goes on. |
 | [`bb box images build`](#bb-box-images-build) | Rebuild one standard image now, due or not, and whatever its last rebuild did (049), and replace it when its trial box passes. `--try` checks a new build and keeps the old one. |
-| [`bb box images versions`](#bb-box-images-versions) | Show what a rebuild of the standard Linux images would take now (049): upstream's latest stable Claude Code, Codex, pi, gh and Chrome, each with the SHA-256 it publishes, and the day's apt snapshot, against this BB Box's pins. |
+| [`bb box images versions`](#bb-box-images-versions) | Show what each followed tool's pin is for. A rebuild of the standard Linux images takes upstream's latest stable Claude Code, Codex, pi, gh and Chrome, each with the SHA-256 it publishes, and the day's apt snapshot, never older than this BB Box's pins (049). Windows images and the pool's Macs install the pins as they are. It also says which versions the standard images carry now. |
 | [`bb box setup docker`](#bb-box-setup-docker) | Set up Docker for boxes, as the Box panel's first run does: on the BB machine that runs BB, or `--machine`, turn Docker on with the Linux image alone and wait while it builds, usually 5 to 12 min. Where something stands in the way, it gives that machine's line to fix it. `--no-wait` starts it and says how far the build is; run it again to see. |
 | [`bb box docker-check`](#bb-box-docker-check) | Check that Docker on a BB machine answers through BB Box's Docker relay (042), with its version, cores and memory. |
 | [`bb box docker-build`](#bb-box-docker-build) | Build the images a BB machine that hosts Docker boxes lacks there, or has from another layout or with another build of BB's app, through BB Box's relay (042). Waits for the build. Building all three needs about 36 GB free there; with less, it does not start. |
@@ -512,7 +512,7 @@ Options:
 
 ## bb box images versions
 
-Show what a rebuild of the standard Linux images would take now (049): upstream's latest stable Claude Code, Codex, pi, gh and Chrome, each with the SHA-256 it publishes, and the day's apt snapshot, against this BB Box's pins.
+Show what each followed tool's pin is for. A rebuild of the standard Linux images takes upstream's latest stable Claude Code, Codex, pi, gh and Chrome, each with the SHA-256 it publishes, and the day's apt snapshot, never older than this BB Box's pins (049). Windows images and the pool's Macs install the pins as they are. It also says which versions the standard images carry now.
 
 ```text
 Usage:

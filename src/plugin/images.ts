@@ -11,7 +11,8 @@
 import { createHash } from "node:crypto";
 import { judgeImage, prepareDigest, type ImageFacts, type PinSet } from "../backends/images.ts";
 import type { Backend, BackendStorage, DoctorCheck, ImageBuild, OwnImage } from "../backends/types.ts";
-import { resolveVersions, type Versions } from "../backends/versions.ts";
+import type { PinArch, PinFamily } from "../backends/pin-files.ts";
+import { compareVersions, FOLLOWED, resolveVersions, type Versions } from "../backends/versions.ts";
 import { refreshImage, type RefreshResult } from "../core/refresh.ts";
 import { defaultSize, kindSizes } from "../core/sizes.ts";
 import type { ImageBakes } from "./bakes.ts";
@@ -105,6 +106,24 @@ export interface StandardImageFailure {
   readonly kind: string | null;
   readonly at: number;
   readonly reason: string;
+}
+
+export interface CarriedVersion {
+  readonly name: string;
+  readonly version: string;
+  readonly images: number;
+}
+
+export interface InstalledPin {
+  readonly name: string;
+  readonly family: PinFamily;
+  readonly arch: PinArch;
+  readonly version: string;
+}
+
+export interface ImageVersions extends Versions {
+  readonly installed: readonly InstalledPin[];
+  readonly carried: readonly CarriedVersion[];
 }
 
 export interface ImageView {
@@ -247,6 +266,20 @@ export class ImageJobs {
 
   async #state(name: string): Promise<ImageState | null> {
     return (await this.#deps.storage.get<ImageState>(`${STATE}${name}`)) ?? null;
+  }
+
+  async carried(signal?: AbortSignal): Promise<CarriedVersion[]> {
+    const counts = new Map<string, CarriedVersion>();
+    for (const { build } of await this.#standard(signal)) {
+      for (const name of FOLLOWED) {
+        const version = build.record?.tools[name];
+        if (!version) continue;
+        const key = `${name} ${version}`;
+        counts.set(key, { name, version, images: (counts.get(key)?.images ?? 0) + 1 });
+      }
+    }
+    const order = (name: string) => FOLLOWED.indexOf(name as (typeof FOLLOWED)[number]);
+    return [...counts.values()].sort((a, b) => order(a.name) - order(b.name) || compareVersions(b.version, a.version));
   }
 
   /** Every refreshable image, with why it is due and what its last rebuild did, most needed first. */

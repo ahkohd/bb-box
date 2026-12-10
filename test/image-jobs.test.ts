@@ -119,6 +119,22 @@ test("an image is due when its guest program or prepare script is not the one th
   assert.deepEqual(failed.job.unlistable(), ["docker did not list its images: docker on the machine did not answer"]);
 });
 
+test("the standard images say which versions of the followed tools they carry, counted by version, newest first", async () => {
+  const lxc = backend("proxmox-lxc", [
+    build("9100", "linux", record(1, { tools: { node: "24.21.0", codex: "0.173.0", "claude-code": "2.1.334" } })),
+    build("9101", "linux-desktop-cpu", record(1, { tools: { codex: "0.173.0", chrome: "158.0.8100.1" } })),
+    build("9102", "windows-desktop", record(1, { tools: { codex: "0.157.1" } }), { kind: "windows-desktop" }),
+    build("7000", "linux", record(1, { tools: { codex: "0.99.0" } }), { image: "rust", current: false }),
+  ], { windows: true });
+  const { job } = jobs([lxc.backend]);
+  assert.deepEqual(await job.carried(), [
+    { name: "claude-code", version: "2.1.334", images: 1 },
+    { name: "codex", version: "0.173.0", images: 2 },
+    { name: "codex", version: "0.157.1", images: 1 },
+    { name: "chrome", version: "158.0.8100.1", images: 1 },
+  ]);
+});
+
 test("a 7-day image built a few minutes after a nightly run started is due on the seventh night, not the eighth", async () => {
   const run = Date.parse("2026-12-10T03:00:00Z");
   const builtAt = (daysBefore: number) => new Date(run - daysBefore * DAY + 5 * 60_000).toISOString();
