@@ -6,7 +6,8 @@ import Database from "better-sqlite3";
 import { scopedStorage } from "../src/backends/index.ts";
 import { BackendError, type Backend, type PowerState, type ReleaseHooks } from "../src/backends/types.ts";
 import { BY_COMMAND, BY_PERSON, byAgent, type BoxEventKind } from "../src/core/box-log.ts";
-import { Boxes, SPARES, type BoxRecord, type BoxesDeps } from "../src/core/boxes.ts";
+import { Boxes, SPARES, type BoxRecord, type BoxState, type BoxesDeps, type ResizeRecord } from "../src/core/boxes.ts";
+import type { UserspaceUpdate } from "../src/core/gpu-userspace.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import { REACH_DELAYS_MS, ReachCheck } from "../src/core/reach.ts";
 import { openBoxFiles } from "../src/plugin/attached-files.ts";
@@ -528,7 +529,7 @@ test("a claimed spare names who asked for the box, and when it was ready (069)",
   assert.match(state.log.latest(box.id, ["made"])?.words ?? "", new RegExp(`Claimed from BB Box's spare boxes, as ${spare!.name}\\.`));
 });
 
-const UPKEEP_SETTLES = { is: "bb-box", why: "its upkeep settles a box whose stop or start did not finish" };
+const UPKEEP_SETTLES = { is: "bb-box", why: "its upkeep settles a box whose stop, start or restart did not finish" };
 
 function powerUnreadable(state: ReturnType<typeof world>): () => void {
   const power = state.backend.power.bind(state.backend);
@@ -623,4 +624,194 @@ test("upkeep leaves a stopping box alone while its stop is still running", async
   await stopping;
   assert.equal((await state.boxes.find(box.id))?.state, "stopped");
   assert.deepEqual(state.log.latest(box.id, ["stopped"])?.by, { is: "person" });
+});
+
+function upkeepSettles(state: ReturnType<typeof world>, box: BoxRecord): { kind: BoxEventKind; at: number; words: string | null }[] {
+  return state.log
+    .events(box.id)
+    .filter((event) => event.by.is === "bb-box" && event.by.why === UPKEEP_SETTLES.why)
+    .map((event) => ({ kind: event.kind, at: event.at, words: event.words ?? null }));
+}
+
+function resizeLeftRunning(box: BoxRecord): ResizeRecord {
+  return { from: box.size!, to: { ...box.size!, cores: box.size!.cores + 2 }, at: 1_000_000, state: "resizing", ms: null, restart: true, error: null };
+}
+
+const UPDATE_LEFT_RESTARTING: UserspaceUpdate = { from: "570.86", to: "580.142", at: 1_000_000, state: "updating", step: "restart", ms: null, error: null };
+
+interface CutShortCase {
+  readonly left: string;
+  readonly state: "stopping" | "starting";
+  readonly record?: (box: BoxRecord) => Partial<BoxRecord>;
+  readonly guest: PowerState | "gone";
+  readonly settles: BoxState;
+  readonly event: { readonly kind: BoxEventKind; readonly words: string } | null;
+}
+
+const CUT_SHORT: readonly CutShortCase[] = [
+  { left: "a stop", state: "stopping", guest: "stopped", settles: "stopped", event: { kind: "stopped", words: "BB Box's upkeep found it stopped after its stop failed or was cut short." } },
+  { left: "a stop", state: "stopping", guest: "running", settles: "ready", event: null },
+  { left: "a stop", state: "stopping", guest: "gone", settles: "gone", event: null },
+  { left: "a start", state: "starting", guest: "running", settles: "ready", event: { kind: "started", words: "BB Box's upkeep found it running after its start failed or was cut short." } },
+  { left: "a start", state: "starting", guest: "stopped", settles: "stopped", event: null },
+  { left: "a start", state: "starting", guest: "gone", settles: "gone", event: null },
+  { left: "a restart for a resize", state: "starting", record: (box) => ({ resize: resizeLeftRunning(box) }), guest: "stopped", settles: "stopped", event: { kind: "stopped", words: "BB Box's upkeep found it stopped after its restart for a resize failed or was cut short." } },
+  { left: "a restart for a resize", state: "starting", record: (box) => ({ resize: resizeLeftRunning(box) }), guest: "running", settles: "ready", event: null },
+  { left: "the stop in a restart for a GPU userspace update", state: "stopping", record: () => ({ userspaceUpdate: UPDATE_LEFT_RESTARTING }), guest: "stopped", settles: "stopped", event: { kind: "stopped", words: "BB Box's upkeep found it stopped after its restart for a GPU userspace update failed or was cut short." } },
+  { left: "the stop in a restart for a GPU userspace update", state: "stopping", record: () => ({ userspaceUpdate: UPDATE_LEFT_RESTARTING }), guest: "running", settles: "ready", event: null },
+  { left: "the start in a restart for a GPU userspace update", state: "starting", record: () => ({ userspaceUpdate: UPDATE_LEFT_RESTARTING }), guest: "running", settles: "ready", event: { kind: "started", words: "BB Box's upkeep found it running after its restart for a GPU userspace update failed or was cut short." } },
+  { left: "the start in a restart for a GPU userspace update", state: "starting", record: () => ({ userspaceUpdate: UPDATE_LEFT_RESTARTING }), guest: "stopped", settles: "stopped", event: null },
+];
+
+for (const each of CUT_SHORT) {
+  test(`upkeep settles a box ${each.left} left ${each.state} to ${each.settles} when its guest is ${each.guest}, and logs ${each.event ? `"${each.event.kind}", from when it saw it` : "nothing, as its power did not change"}`, async () => {
+    const state = world();
+    const box = await readyBox(state);
+    await state.boxes.update(box, () => ({ state: each.state, ...each.record?.(box) }));
+    if (each.guest === "gone") await state.guestGone(box);
+    else await state.guestPower(box, each.guest);
+    state.setClock(2_000_000);
+    await state.boxes.sweep();
+    assert.equal((await state.boxes.find(box.id))?.state, each.settles);
+    assert.deepEqual(upkeepSettles(state, box), each.event ? [{ ...each.event, at: 2_000_000 }] : []);
+  });
+}
+
+function powerReadHeldAfterListing(state: ReturnType<typeof world>): { readonly reading: Promise<void>; readonly answer: () => void } {
+  const power = state.backend.power.bind(state.backend);
+  let listed = false;
+  let held = false;
+  let answer = () => {};
+  const answered = new Promise<void>((resolve) => (answer = resolve));
+  let read = () => {};
+  const reading = new Promise<void>((resolve) => (read = resolve));
+  writable(state.backend).held = async () => {
+    listed = true;
+    return [];
+  };
+  writable(state.backend).power = async (guest) => {
+    const seen = await power(guest);
+    if (listed && !held) {
+      held = true;
+      read();
+      await answered;
+    }
+    return seen;
+  };
+  return { reading, answer };
+}
+
+async function untilState(state: ReturnType<typeof world>, box: BoxRecord, wanted: BoxState): Promise<void> {
+  while ((await state.boxes.find(box.id))?.state !== wanted) await new Promise((resolve) => setImmediate(resolve));
+}
+
+function gated(): { readonly gate: Promise<void>; readonly open: () => void } {
+  let open = () => {};
+  const gate = new Promise<void>((resolve) => (open = resolve));
+  return { gate, open };
+}
+
+test("upkeep leaves a box alone when a start begins while it reads the guest's power", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  await state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  const start = state.backend.start!.bind(state.backend);
+  const starts = gated();
+  writable(state.backend).start = async (guest, signal) => {
+    await starts.gate;
+    return start(guest, signal);
+  };
+  const read = powerReadHeldAfterListing(state);
+  const sweeping = state.boxes.sweep();
+  await read.reading;
+  const starting = state.boxes.start(THREAD, box.id, undefined, BY_PERSON);
+  await untilState(state, box, "starting");
+  read.answer();
+  await sweeping;
+  assert.equal((await state.boxes.find(box.id))?.state, "starting", "the start still runs");
+  starts.open();
+  await starting;
+  assert.equal((await state.boxes.find(box.id))?.state, "ready");
+  assert.deepEqual(upkeepSettles(state, box), []);
+  assert.deepEqual(state.kinds(box.id).slice(-2), ["start-asked", "started"]);
+});
+
+test("upkeep leaves a box alone when a stop begins while it reads the guest's power", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  const stop = state.backend.stop!.bind(state.backend);
+  const stops = gated();
+  writable(state.backend).stop = async (guest) => {
+    await stops.gate;
+    return stop(guest);
+  };
+  const read = powerReadHeldAfterListing(state);
+  const sweeping = state.boxes.sweep();
+  await read.reading;
+  const stopping = state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  await untilState(state, box, "stopping");
+  read.answer();
+  await sweeping;
+  assert.equal((await state.boxes.find(box.id))?.state, "stopping", "the stop still runs");
+  stops.open();
+  await stopping;
+  assert.equal((await state.boxes.find(box.id))?.state, "stopped");
+  assert.deepEqual(upkeepSettles(state, box), []);
+  assert.deepEqual(state.kinds(box.id).slice(-2), ["stop-asked", "stopped"]);
+});
+
+test("upkeep leaves a box alone when a resize's restart begins while it reads the guest's power", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  state.backend.resizeWays = { cores: "restart", memory: "restart", disk: "live", shrinks: true };
+  const resizes = gated();
+  state.backend.boxResizeGate = resizes.gate;
+  const read = powerReadHeldAfterListing(state);
+  const sweeping = state.boxes.sweep();
+  await read.reading;
+  const resizing = state.boxes.resize(THREAD, box.name, { cores: box.size!.cores + 2 }, { restart: true, by: "the panel" });
+  await untilState(state, box, "starting");
+  read.answer();
+  await sweeping;
+  assert.equal((await state.boxes.find(box.id))?.state, "starting", "the resize still runs");
+  resizes.open();
+  await resizing;
+  const resized = (await state.boxes.find(box.id))!;
+  assert.equal(resized.state, "ready");
+  assert.equal(resized.resize?.state, "done");
+  assert.deepEqual(upkeepSettles(state, box), []);
+});
+
+test("upkeep does not mark a resize that began while it read a cut-short resize's GPU as cut short", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  state.backend.resizeWays = { cores: "live", memory: "live", disk: "live", shrinks: true };
+  await state.boxes.update(box, () => ({ resize: { ...resizeLeftRunning(box), restart: false, to: { ...box.size!, gpu: "shared" } } }));
+  const claims = gated();
+  let claimRead = () => {};
+  const claimReading = new Promise<void>((resolve) => (claimRead = resolve));
+  let claimsRead = 0;
+  writable(state.backend).readGpuClaim = async () => {
+    claimsRead++;
+    if (claimsRead === 1) {
+      claimRead();
+      await claims.gate;
+    }
+    return { part: "none", card: null, generation: 1, index: null };
+  };
+  const resizes = gated();
+  state.backend.boxResizeGate = resizes.gate;
+  const sweeping = state.boxes.sweep();
+  await claimReading;
+  const cores = box.size!.cores + 2;
+  const resizing = state.boxes.resize(THREAD, box.name, { cores }, { by: "the panel" });
+  while ((await state.boxes.find(box.id))?.resize?.to.cores !== cores) await new Promise((resolve) => setImmediate(resolve));
+  claims.open();
+  await sweeping;
+  const during = (await state.boxes.find(box.id))!;
+  assert.equal(during.resize?.state, "resizing", "the new resize still runs");
+  assert.equal(during.resize?.error, null);
+  resizes.open();
+  await resizing;
+  assert.equal((await state.boxes.find(box.id))?.resize?.state, "done");
 });

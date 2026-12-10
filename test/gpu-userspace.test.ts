@@ -601,3 +601,21 @@ test("071 unit 12: a start is kept as evidence on a failed update, so a matching
   assert.equal((await state.boxes.updateUserspace(THREAD, box.id, { check: true })).needed, false);
   assert.deepEqual(updateCalls(state.nvidia), []);
 });
+
+test("the doctor settles a box left stopping in the restart of an update cut short, and logs that upkeep found it stopped", async () => {
+  const state = world();
+  const box = await gpuBox(state);
+  await state.boxes.update(box, () => ({ state: "stopping", userspaceUpdate: { from: "570.86", to: "580.142", at: Date.now(), state: "updating", step: "restart", ms: null, error: null } }));
+  await state.backend.stop!(box.guest!);
+  const before = Date.now();
+  await state.boxes.userspaceChecks();
+  const after = Date.now();
+  assert.equal((await found(state, box)).state, "stopped");
+  const settled = state.log.events(box.id).filter((event) => event.by.is === "bb-box" && event.kind === "stopped");
+  assert.deepEqual(
+    settled.map((event) => event.words),
+    ["BB Box's upkeep found it stopped after its restart for a GPU userspace update failed or was cut short."],
+  );
+  assert.ok(settled[0]!.at >= before && settled[0]!.at <= after, "from when the doctor saw it");
+  assert.deepEqual(updateCalls(state.nvidia), []);
+});

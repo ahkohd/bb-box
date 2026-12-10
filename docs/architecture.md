@@ -303,12 +303,18 @@ any state -> releasing -> released     (release, or the thread is archived or de
    logs why.
 
 Stopping keeps the disk and frees memory or a GPU. It never happens on a
-timer: boxes do not expire. A stop or start that fails, or that bb-box's
-restart cuts short, can leave a box stopping or starting. Each sweep reads
-the power of such a box, when no stop or start of it is running, and moves
-it to ready, stopped or gone to match. It logs that as a stop or start by
-bb-box's upkeep, at the time it read the power. A power the backend cannot
-read leaves the box as it is.
+timer: boxes do not expire. A stop, a start, or a restart for a resize or
+a GPU userspace update that fails, or that bb-box's restart cuts short,
+can leave a box stopping or starting. Each sweep reads the power of such a
+box and moves it to ready, stopped or gone to match. It changes nothing
+while a task of the box runs, even one that began while it read the
+power. It logs a stop or start by bb-box's upkeep, at the time it read the
+power, only when the power changed from before the task: a box that ran
+before a stop or a restart for a resize and is found stopped, or one that
+was stopped before a start and is found running. The restart for a GPU
+userspace update is a stop then a start, each judged on its own. A box
+found gone, and a power the backend cannot read, log nothing, and the
+latter leaves the box as it is.
 
 | | Virtual | Real |
 | --- | --- | --- |
