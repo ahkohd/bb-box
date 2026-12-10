@@ -715,13 +715,36 @@ test("the box log's migration for identity resets keeps every event and allows i
   ]);
 });
 
+test("the box log's migration for ended boxes keeps every event and allows acquire-failed and gone", () => {
+  const root = tempDir("box-log-ending");
+  const db = new Database(join(root, "data.db"));
+  migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS.slice(0, 6));
+  db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who, agent) VALUES ('bx1', 'thr_two', 'amber-fox', 1, 'transferred', 'agent', 'thr')").run();
+  db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx1', 'thr_two', 'amber-fox', 2, 'stopped', 'person')").run();
+  assert.throws(() => db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx2', 'thr', 'calm-otter', 3, 'acquire-failed', 'person')").run(), /CHECK constraint/);
+  assert.throws(() => db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx1', 'thr_two', 'amber-fox', 3, 'gone', 'outside')").run(), /CHECK constraint/);
+  assert.equal(migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS), 1);
+  db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who, words, backend) VALUES ('bx2', 'thr', 'calm-otter', 3, 'acquire-failed', 'person', 'The host ran out of memory.', 'Fake host')").run();
+  db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who, observed, observed_at, observed_from, backend) VALUES ('bx1', 'thr_two', 'amber-fox', 4, 'gone', 'outside', 'gone', 4, 'Fake host', 'Fake host')").run();
+  assert.deepEqual(db.prepare("SELECT seq, box, kind FROM box_events ORDER BY seq").all(), [
+    { seq: 1, box: "bx1", kind: "transferred" },
+    { seq: 2, box: "bx1", kind: "stopped" },
+    { seq: 3, box: "bx2", kind: "acquire-failed" },
+    { seq: 4, box: "bx1", kind: "gone" },
+  ]);
+  assert.deepEqual(
+    db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'box_events' ORDER BY name").all(),
+    [{ name: "box_events_by_box" }, { name: "box_events_by_time" }],
+  );
+});
+
 test("the box log's migration for transfers keeps every event and allows transferred", () => {
   const root = tempDir("box-log-transfer");
   const db = new Database(join(root, "data.db"));
   migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS.slice(0, 5));
   db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx1', 'thr', 'amber-fox', 1, 'enrolled-again', 'bb-box')").run();
   assert.throws(() => db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who, agent) VALUES ('bx1', 'thr_two', 'amber-fox', 2, 'transferred', 'agent', 'thr')").run(), /CHECK constraint/);
-  assert.equal(migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS), 1);
+  assert.equal(migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS.slice(0, 6)), 1);
   db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who, agent) VALUES ('bx1', 'thr_two', 'amber-fox', 2, 'transferred', 'agent', 'thr')").run();
   assert.deepEqual(db.prepare("SELECT seq, kind FROM box_events ORDER BY seq").all(), [
     { seq: 1, kind: "enrolled-again" },

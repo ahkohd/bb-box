@@ -428,6 +428,13 @@ test("070 unit 7: a fork its backend cannot copy fails with the backend's words,
   assert.match(fork.error ?? "", /out of space/);
   assert.equal(state.store.operation(answer.operation.id)?.state, "failed");
   assert.equal(state.store.pins().size, 0);
+  const made = state.log.events(fork.id).find((event) => event.kind === "made")!;
+  const failed = state.log.events(fork.id).filter((event) => event.kind === "acquire-failed");
+  assert.equal(failed.length, 1, state.kinds(fork.id).join(", "));
+  assert.deepEqual(failed[0]!.by, made.by, "by who asked for the fork");
+  assert.deepEqual(made.by, BY_COMMAND);
+  assert.equal(failed[0]!.words, fork.error);
+  assert.equal(failed[0]!.backend, fork.backendLabel);
 });
 
 test("070 unit 7: after a restart a fork's operation is settled by its box: done once ready, failed once gone, and left while it is still acquiring", async () => {

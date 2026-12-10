@@ -1425,8 +1425,19 @@ export class Boxes {
     return this.#locked(box.threadId, async () => {
       const current = await this.#read(box.threadId, box.id);
       if (!current) return null;
-      return this.#write({ ...current, ...change(current) });
+      const written = await this.#write({ ...current, ...change(current) });
+      if (written.state !== current.state) this.#logEnd(written);
+      return written;
     });
+  }
+
+  #logEnd(box: BoxRecord): void {
+    if (box.state === "failed") this.#acquireFailed(box, box.error);
+    if (box.state === "gone") this.#event(box, "gone", BY_OUTSIDE, { observed: { state: "gone", at: this.#now(), from: box.backendLabel }, backend: box.backendLabel });
+  }
+
+  #acquireFailed(box: BoxRecord, words: string | null): void {
+    this.#event(box, "acquire-failed", this.#deps.events?.latest(box.id, ["made"])?.by ?? UNKNOWN_ACTOR, { words, backend: box.backendLabel });
   }
 
   async list(threadId: string): Promise<BoxRecord[]> {
