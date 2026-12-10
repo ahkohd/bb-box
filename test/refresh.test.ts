@@ -898,7 +898,9 @@ test("Windows images install Claude Code, Codex and Pi as the box user, where th
   assert.match(homeTools, /New-Item -ItemType Junction -Path \$visible -Target \(Join-Path \$current 'bin'\)/);
   assert.match(homeTools, /& \$Npm config set prefix \$prefix --location=user/, "npm installs and updates pi in the box user's prefix");
   assert.match(homeTools, /& \$Npm install -g --cache \$cache --ignore-scripts [^\n]*\$File/);
-  assert.match(homeTools, /\[Environment\]::SetEnvironmentVariable\('Path', \(\(@\(\$dir\) \+ \$rest\) -join ';'\), 'User'\)/, "the box user's copy first on its own PATH");
+  assert.match(homeTools, /\[Environment\]::SetEnvironmentVariable\('Path', \(\(@\(\$dirs\) \+ \$rest\) -join ';'\), 'User'\)/, "the box user's copy first on its own PATH");
+  assert.match(homeTools, /'codex' = @\(\$UserBinOf\['codex'\], \$CodexElevatedBin\)/, "elevated sessions find Codex's own bin first, then the folder that runs the release current names");
+  assert.match(homeTools, /Set-FirstOnUserPath \$UserPathOf\[\$Name\]/);
   assert.match(homeTools, /\$_ -and \$_\.TrimEnd\('\\'\) -ne \$dir -and -not \$_\.StartsWith\("\$dir\\", 'OrdinalIgnoreCase'\)/, "machine PATH entries in or under the old copy go");
   assert.match(homeTools, /Remove-MachineCopy \(Join-Path \$MachineCopies \$MachineCopyOf\[\$Name\]\)/);
   assert.match(homeTools, /\$MachineCopies = 'C:\\Program Files\\bb-box-tools'/);
@@ -1058,6 +1060,108 @@ test("GitHub's node tests run the Windows scripts under the PowerShell that Wind
   const used = [...workflow.matchAll(/PowerShell\/releases\/download\/v([^/]+)\/powershell-([^-]+)-linux-x64\.tar\.gz/g)].map((match) => [match[1], match[2]]);
   assert.deepEqual(used, [[pinned, pinned]]);
   assert.match(workflow, /^ {6}POWERSHELL_TELEMETRY_OPTOUT: "1"$/m);
+});
+
+const CODEX_RELEASE = "0.157.1-x86_64-pc-windows-msvc";
+
+function windowsCodexLayout(prefix: string) {
+  const root = tempDir(prefix);
+  const env = { USERPROFILE: join(root, "profile"), LOCALAPPDATA: join(root, "local"), APPDATA: join(root, "roaming"), SystemRoot: join(root, "windows") };
+  const releases = join(env.USERPROFILE, ".codex", "packages", "standalone", "releases");
+  const visible = join(env.LOCALAPPDATA, "Programs", "OpenAI", "Codex", "bin");
+  mkdirSync(join(env.SystemRoot, "System32"), { recursive: true });
+  execFileSync("ln", ["-s", execFileSync("sh", ["-c", "command -v tar"], { encoding: "utf8" }).trim(), join(env.SystemRoot, "System32", "tar.exe")]);
+  const unpacked = join(root, "package");
+  mkdirSync(join(unpacked, "bin"), { recursive: true });
+  writeFileSync(join(unpacked, "codex-package.json"), JSON.stringify({ version: "0.157.1", target: "x86_64-pc-windows-msvc" }));
+  writeFileSync(join(unpacked, "bin", "codex.exe"), `#!/bin/sh\nprintf 'arg:%s|' "$@"\nprintf 'stdin:'\ncat\nexit 7\n`, { mode: 0o755 });
+  writeFileSync(join(unpacked, "bin", "codex-code-mode-host.exe"), "the new host\n");
+  const pkg = join(root, "codex-package.tar.gz");
+  execFileSync("tar", ["-czf", pkg, "-C", unpacked, "."]);
+  return { env, releases, release: join(releases, CODEX_RELEASE), visible, pkg };
+}
+
+function runCodexInstall(layout: ReturnType<typeof windowsCodexLayout>, body: string[]) {
+  const harness = [
+    "$ErrorActionPreference = 'Stop'",
+    "$tokens = $null; $errors = $null",
+    "$ast = [Management.Automation.Language.Parser]::ParseFile($env:HOME_TOOLS, [ref]$tokens, [ref]$errors)",
+    "if ($errors.Count) { throw ($errors -join '; ') }",
+    "foreach ($node in $ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) { . ([scriptblock]::Create($node.Extent.Text)) }",
+    "foreach ($node in $ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in '$UserBinOf', '$CodexElevatedBin', '$CodexThroughCurrent', '$CodexCmdThroughPs1' }) { . ([scriptblock]::Create($node.Extent.Text)) }",
+    "function New-Item { param($ItemType, [Parameter(Position = 0)] $Path, $Target, [switch] $Force) Microsoft.PowerShell.Management\\New-Item -ItemType ($ItemType -replace '^Junction$', 'SymbolicLink') -Path $Path -Target $Target -Force:$Force }",
+    "$File = $env:PACKAGE; $Version = '0.157.1'",
+    ...body,
+  ].join("\n");
+  return spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", harness], {
+    env: { ...process.env, ...layout.env, HOME_TOOLS: join(SETUP, "windows", "home-tools.ps1"), PACKAGE: layout.pkg },
+    encoding: "utf8",
+  });
+}
+
+function oldCodexRelease(layout: ReturnType<typeof windowsCodexLayout>) {
+  const sleeper = execFileSync("sh", ["-c", "command -v sleep"], { encoding: "utf8" }).trim();
+  mkdirSync(join(layout.release, "bin"), { recursive: true });
+  writeFileSync(join(layout.release, "codex-package.json"), "the old package\n");
+  copyFileSync(sleeper, join(layout.release, "bin", "codex.exe"));
+  writeFileSync(join(layout.release, "bin", "codex-code-mode-host.exe"), "the old host\n");
+  mkdirSync(layout.visible, { recursive: true });
+  copyFileSync(sleeper, join(layout.visible, "codex.exe"));
+}
+
+test("home-tools.ps1 stops a Codex started through Codex's own bin, as well as one started from its release, before it replaces that release (111)", (t) => {
+  if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
+  const layout = windowsCodexLayout("home-tools-codex-stop");
+  oldCodexRelease(layout);
+  const ran = runCodexInstall(layout, [
+    "$throughBin = Start-Process -FilePath (Join-Path $UserBinOf['codex'] 'codex.exe') -ArgumentList 300 -PassThru",
+    "$fromRelease = Start-Process -FilePath (Join-Path $env:USERPROFILE '.codex/packages/standalone/releases/0.157.1-x86_64-pc-windows-msvc/bin/codex.exe') -ArgumentList 300 -PassThru",
+    "Start-Sleep -Milliseconds 300",
+    "try { Install-CodexStandalone | Out-Null } finally {",
+    "  $throughBin.WaitForExit(5000) | Out-Null; $fromRelease.WaitForExit(5000) | Out-Null",
+    "  @{ throughBin = $throughBin.HasExited; fromRelease = $fromRelease.HasExited } | ConvertTo-Json -Compress",
+    "  foreach ($p in $throughBin, $fromRelease) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } }",
+    "}",
+  ]);
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.deepEqual(JSON.parse(ran.stdout.trim()), { throughBin: true, fromRelease: true }, "both are stopped");
+  assert.deepEqual(readdirSync(layout.releases), [CODEX_RELEASE]);
+  assert.deepEqual(readdirSync(layout.release).sort(), ["bin", "codex-package.json"]);
+  assert.equal(readFileSync(join(layout.release, "bin", "codex-code-mode-host.exe"), "utf8"), "the new host\n");
+});
+
+test("home-tools.ps1 fails, and never leaves the new Codex inside the old, when it cannot remove the release it replaces (111)", (t) => {
+  if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
+  const layout = windowsCodexLayout("home-tools-codex-held");
+  oldCodexRelease(layout);
+  const held = join(layout.release, "bin");
+  execFileSync("chmod", ["555", held]);
+  try {
+    const ran = runCodexInstall(layout, ["Install-CodexStandalone"]);
+    assert.notEqual(ran.status, 0, "it fails");
+    assert.match(ran.stderr, /could not remove the old release/);
+    assert.doesNotMatch(ran.stdout, /installed/);
+    assert.deepEqual(readdirSync(layout.release).sort(), ["bin", "codex-package.json"], "the release holds the new package and nothing more");
+    assert.equal(readFileSync(join(layout.release, "bin", "codex-code-mode-host.exe"), "utf8"), "the new host\n");
+    assert.deepEqual(readdirSync(layout.releases).filter((name) => name.includes(".staging.")), [], "no staging folder is left");
+  } finally {
+    for (const name of readdirSync(layout.releases)) execFileSync("chmod", ["-R", "u+w", join(layout.releases, name)]);
+  }
+});
+
+test("Codex's script for elevated sessions runs the release current names, with its arguments, piped input and exit code (111)", (t) => {
+  if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
+  const layout = windowsCodexLayout("home-tools-codex-elevated");
+  const installed = runCodexInstall(layout, ["Install-CodexStandalone | Out-Null"]);
+  assert.equal(installed.status, 0, installed.stderr);
+  const script = join(layout.env.LOCALAPPDATA, "bb-box", "codex-elevated", "codex.ps1");
+  assert.match(readFileSync(join(layout.env.LOCALAPPDATA, "bb-box", "codex-elevated", "codex.cmd"), "utf8"), /pwsh\.exe" [^\n]*-File "%~dp0codex\.ps1" %\*/);
+  const ran = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", "'piped in' | & $env:CODEX_SCRIPT exec 'two words'; exit $LASTEXITCODE"], {
+    env: { ...process.env, ...layout.env, CODEX_SCRIPT: script },
+    encoding: "utf8",
+  });
+  assert.equal(ran.stdout, "arg:exec|arg:two words|stdin:piped in\n", ran.stderr);
+  assert.equal(ran.status, 7);
 });
 
 test("windows-arm64-desktop refresh does not stage Proxmox boot.ps1", async () => {

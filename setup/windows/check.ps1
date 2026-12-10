@@ -46,13 +46,19 @@ Check "Claude Code, Codex and Pi are the box user's own" {
   "in $env:USERPROFILE"
 }
 Check 'Codex code-mode host beside codex' {
-  $codexCmd = Get-Command codex -CommandType Application -ErrorAction Stop | Select-Object -First 1
-  $codexItem = Get-Item -LiteralPath $codexCmd.Source -ErrorAction Stop
-  $resolved = $codexItem.ResolveLinkTarget($true)
-  $codexReal = if ($resolved) { $resolved.FullName } else { $codexItem.FullName }
-  $hostExe = Join-Path (Split-Path $codexReal -Parent) 'codex-code-mode-host.exe'
+  $current = Join-Path $env:USERPROFILE '.codex\packages\standalone\current'
+  $release = @((Get-Item -LiteralPath $current -Force -ErrorAction Stop).Target)[0]
+  $hostExe = Join-Path $release 'bin\codex-code-mode-host.exe'
   if (-not (Test-Path -LiteralPath $hostExe -PathType Leaf)) { throw "missing $hostExe" }
   $hostExe
+}
+Check 'Codex for elevated sessions after its own update' {
+  $fallback = Join-Path $env:LOCALAPPDATA 'bb-box\codex-elevated'
+  $userPath = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | ForEach-Object { $_.TrimEnd('\') })
+  $visible = [array]::IndexOf($userPath, (Join-Path $env:LOCALAPPDATA 'Programs\OpenAI\Codex\bin'))
+  if ($visible -lt 0 -or [array]::IndexOf($userPath, $fallback) -le $visible) { throw "the user PATH does not have $fallback after Codex's own bin" }
+  $said = foreach ($shim in 'codex.ps1', 'codex.cmd') { $v = & (Join-Path $fallback $shim) --version 2>&1 | Select-Object -First 1; if ($LASTEXITCODE -or -not $v) { throw "$shim did not run" }; "$v" }
+  $said -join '; '
 }
 Check "ffmpeg with gdigrab, and ffprobe, on PATH, for box_record" {
   $v = ffmpeg -hide_banner -version | Select-Object -First 1; $p = ffprobe -hide_banner -version | Select-Object -First 1

@@ -13,11 +13,43 @@ $UserBinOf = @{
   'codex' = Join-Path $env:LOCALAPPDATA 'Programs\OpenAI\Codex\bin'
   'pi' = Join-Path $env:APPDATA 'npm'
 }
+$CodexElevatedBin = Join-Path $env:LOCALAPPDATA 'bb-box\codex-elevated'
+$UserPathOf = @{
+  'claude-code' = @($UserBinOf['claude-code'])
+  'codex' = @($UserBinOf['codex'], $CodexElevatedBin)
+  'pi' = @($UserBinOf['pi'])
+}
+$CodexThroughCurrent = @'
+$current = Join-Path $env:USERPROFILE '.codex\packages\standalone\current'
+$release = @((Get-Item -LiteralPath $current -Force -ErrorAction Stop).Target)[0]
+$untrustedForThisSession = -not (Test-Path -LiteralPath (Join-Path $current 'bin'))
+if ($untrustedForThisSession) { New-Item -ItemType Junction -Path $current -Target $release -Force | Out-Null }
+$codex = Join-Path $release 'bin\codex.exe'
+if ($MyInvocation.ExpectingInput) { $input | & $codex @args } else { & $codex @args }
+exit $LASTEXITCODE
+'@
+$CodexCmdThroughPs1 = '@"%ProgramFiles%\PowerShell\7\pwsh.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0codex.ps1" %*'
 $Npm = 'C:\Program Files\nodejs\npm.cmd'
 
-function Stop-ProgramsIn($dir) {
-  $within = $dir.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-  Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($within, 'OrdinalIgnoreCase') } | Stop-Process -Force
+function Stop-ProgramsIn([string[]] $dirs) {
+  $within = @($dirs | ForEach-Object { $_.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar })
+  $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $path = $_.Path; $path -and @($within | Where-Object { $path.StartsWith($_, 'OrdinalIgnoreCase') }).Count })
+  if (-not $running.Count) { return }
+  $running | Stop-Process -Force
+  $running | Wait-Process -Timeout 30
+}
+
+function Set-Release($staging, $release) {
+  $old = "$release.old.$PID"
+  if (Test-Path -LiteralPath $release) {
+    try { Rename-Item -LiteralPath $release (Split-Path $old -Leaf) -ErrorAction Stop }
+    catch { throw "could not move the old release at $release aside, so it is left as it was: $_" }
+  }
+  [IO.Directory]::Move($staging, $release)
+  if (Test-Path -LiteralPath $old) {
+    try { Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction Stop }
+    catch { throw "installed $release, but could not remove the old release at ${old}: $_" }
+  }
 }
 
 function Stop-Program($path) {
@@ -48,17 +80,20 @@ function Install-CodexStandalone {
   $staging = Join-Path $releases ".staging.$PID"
   Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force $staging | Out-Null
-  & "$env:SystemRoot\System32\tar.exe" -xzf $File -C $staging
-  if ($LASTEXITCODE) { throw "tar could not unpack $File (exit $LASTEXITCODE)" }
-  $package = Get-Content -LiteralPath (Join-Path $staging 'codex-package.json') -Raw | ConvertFrom-Json
-  if ($package.version -ne $Version) { throw "the package is codex $($package.version), not $Version" }
-  foreach ($program in 'bin\codex.exe', 'bin\codex-code-mode-host.exe') {
-    if (-not (Test-Path -LiteralPath (Join-Path $staging $program) -PathType Leaf)) { throw "codex $Version has no $program" }
+  try {
+    & "$env:SystemRoot\System32\tar.exe" -xzf $File -C $staging
+    if ($LASTEXITCODE) { throw "tar could not unpack $File (exit $LASTEXITCODE)" }
+    $package = Get-Content -LiteralPath (Join-Path $staging 'codex-package.json') -Raw | ConvertFrom-Json
+    if ($package.version -ne $Version) { throw "the package is codex $($package.version), not $Version" }
+    foreach ($program in 'bin\codex.exe', 'bin\codex-code-mode-host.exe') {
+      if (-not (Test-Path -LiteralPath (Join-Path $staging $program) -PathType Leaf)) { throw "codex $Version has no $program" }
+    }
+    $release = Join-Path $releases "$Version-$($package.target)"
+    Stop-ProgramsIn $root, $UserBinOf['codex']
+    Set-Release $staging $release
+  } finally {
+    Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
   }
-  $release = Join-Path $releases "$Version-$($package.target)"
-  Stop-ProgramsIn $root
-  Remove-Item -LiteralPath $release -Recurse -Force -ErrorAction SilentlyContinue
-  Move-Item -LiteralPath $staging $release
   $current = Join-Path $root 'current'
   Remove-LinkOrFolder $current
   New-Item -ItemType Junction -Path $current -Target $release | Out-Null
@@ -66,6 +101,9 @@ function Install-CodexStandalone {
   New-Item -ItemType Directory -Force (Split-Path $visible -Parent) | Out-Null
   Remove-LinkOrFolder $visible
   New-Item -ItemType Junction -Path $visible -Target (Join-Path $current 'bin') | Out-Null
+  New-Item -ItemType Directory -Force $CodexElevatedBin | Out-Null
+  Set-Content -LiteralPath (Join-Path $CodexElevatedBin 'codex.ps1') $CodexThroughCurrent -Encoding utf8
+  Set-Content -LiteralPath (Join-Path $CodexElevatedBin 'codex.cmd') $CodexCmdThroughPs1 -Encoding ascii
   Get-ChildItem -LiteralPath $releases -Directory | Where-Object { $_.FullName -ne $release } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
   $release
 }
@@ -87,9 +125,9 @@ function Install-NpmGlobal {
   $package
 }
 
-function Set-FirstOnUserPath($dir) {
-  $rest = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ne $dir })
-  [Environment]::SetEnvironmentVariable('Path', ((@($dir) + $rest) -join ';'), 'User')
+function Set-FirstOnUserPath([string[]] $dirs) {
+  $rest = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ -and $dirs -notcontains $_.TrimEnd('\') })
+  [Environment]::SetEnvironmentVariable('Path', ((@($dirs) + $rest) -join ';'), 'User')
 }
 
 function Remove-MachineCopy($dir) {
@@ -109,6 +147,6 @@ $where = switch ($Name) {
   'codex' { Install-CodexStandalone }
   'pi' { Install-NpmGlobal }
 }
-Set-FirstOnUserPath $UserBinOf[$Name]
+Set-FirstOnUserPath $UserPathOf[$Name]
 Remove-MachineCopy (Join-Path $MachineCopies $MachineCopyOf[$Name])
 "installed $Name $Version for $env:USERNAME in $where"
