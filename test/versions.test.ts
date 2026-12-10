@@ -344,25 +344,34 @@ test("a read that failed every try is read again by a later caller, not answered
   assert.equal(moved.pin.version, NEXT);
 });
 
-test("requests to GitHub's API are signed in with GITHUB_TOKEN or GH_TOKEN when one is set, and no other request carries it", async () => {
+test("requests to GitHub's API are signed in with the token the caller gives, and no other request carries it", async () => {
   const { fetch } = upstream();
-  const sent = async (env: Record<string, string>) => {
+  const sent = async (options: { githubToken?: string }) => {
     const authorization = new Map<string, string | undefined>();
     const watching: FetchText = async (url, init) => {
       authorization.set(url, init.headers?.Authorization);
       return fetch(url, init);
     };
-    await resolveVersions(SETUP, { fetch: watching, now: NOW, verify: trusting, wait: noWait, env });
+    await resolveVersions(SETUP, { fetch: watching, now: NOW, verify: trusting, wait: noWait, ...options });
     return authorization;
   };
-  for (const env of [{ GITHUB_TOKEN: "token-a" }, { GH_TOKEN: "token-a" }] as Record<string, string>[]) {
-    const authorization = await sent(env);
-    const github = [...authorization].filter(([url]) => url.startsWith("https://api.github.com/"));
-    assert.ok(github.length >= 3, Object.keys(env)[0]);
-    for (const [url, header] of github) assert.equal(header, "Bearer token-a", url);
-    for (const [url, header] of [...authorization].filter(([url]) => !url.startsWith("https://api.github.com/"))) assert.equal(header, undefined, url);
+  const authorization = await sent({ githubToken: "token-a" });
+  const github = [...authorization].filter(([url]) => url.startsWith("https://api.github.com/"));
+  assert.ok(github.length >= 3);
+  for (const [url, header] of github) assert.equal(header, "Bearer token-a", url);
+  for (const [url, header] of [...authorization].filter(([url]) => !url.startsWith("https://api.github.com/"))) assert.equal(header, undefined, url);
+
+  const before = { GITHUB_TOKEN: process.env.GITHUB_TOKEN, GH_TOKEN: process.env.GH_TOKEN };
+  process.env.GITHUB_TOKEN = "the-servers-own-token";
+  process.env.GH_TOKEN = "the-servers-own-token";
+  try {
+    for (const [url, header] of await sent({})) assert.equal(header, undefined, url);
+  } finally {
+    for (const [name, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
   }
-  for (const [url, header] of await sent({})) assert.equal(header, undefined, url);
 });
 
 test("the arm64 desktop Chrome pin is not older than the amd64 pin", () => {

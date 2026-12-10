@@ -97,9 +97,13 @@ export interface Proposal {
 }
 
 const MENTION = /@/g;
+const CARRIAGE_RETURN = /\r/g;
+const NOT_PRINTABLE_ASCII = /[^\t\x20-\x7e]/gu;
 
 function quotedLines(lines: readonly string[]): string[] {
-  return lines.flatMap((line) => line.split(/\r?\n/)).map((line) => line.replace(MENTION, "(at)"));
+  return lines
+    .flatMap((line) => line.split("\n"))
+    .map((line) => line.replace(CARRIAGE_RETURN, "").replace(NOT_PRINTABLE_ASCII, "?").replace(MENTION, "(at)"));
 }
 
 const keptName = (line: string) => line.split(" ")[0]!;
@@ -163,6 +167,11 @@ export async function pinsCommand(command: PinsCommand = {}): Promise<number> {
   return 1;
 }
 
+export function githubTokenFrom(env: Readonly<Record<string, string | undefined>>): FollowOptions {
+  const token = env.GITHUB_TOKEN || env.GH_TOKEN;
+  return token ? { githubToken: token } : {};
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  process.exitCode = await pinsCommand({ args: process.argv.slice(2) });
+  process.exitCode = await pinsCommand({ args: process.argv.slice(2), follow: githubTokenFrom(process.env) });
 }

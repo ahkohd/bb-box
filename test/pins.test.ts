@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { APT_SNAPSHOT, PIN_FILES, readPins, type FollowedPin } from "../src/backends/pin-files.ts";
 import { SignatureError, type FetchText, type Verify } from "../src/backends/versions.ts";
-import { CHROME_ARCHITECTURES_DISAGREE, pinsCommand, PINS_BRANCH, proposal, refreshPins } from "../scripts/pins.ts";
+import { CHROME_ARCHITECTURES_DISAGREE, githubTokenFrom, pinsCommand, PINS_BRANCH, proposal, refreshPins } from "../scripts/pins.ts";
 import { tempDir } from "./helpers.ts";
 
 const SETUP = fileURLToPath(new URL("../setup/", import.meta.url));
@@ -202,4 +202,19 @@ test("the pull request's title, commit message and body say what moved and what 
   const block = body.split("\n\n").find((paragraph) => paragraph.startsWith("    "))!;
   assert.deepEqual(block.split("\n").filter((line) => !line.startsWith("    ")), [], "every output line is indented");
   assert.match(body, new RegExp(`rewrites the ${PINS_BRANCH} branch each week, so commits added to it by hand are lost`));
+});
+
+test("the pull request's text is ASCII, with a lone carriage return dropped and any other character outside printable ASCII made a question mark", () => {
+  const upstreamSaid = "pi stays at 1.9.0 in 7 places: upstream could not be read: caf\u00e9 \u2014 \u{1F600}\u0007 over\rwritten\u202e.";
+  const { commit, body } = proposal({ changed: [], moved: [], current: [], kept: [upstreamSaid], lines: [upstreamSaid] });
+  for (const text of [commit, body]) {
+    assert.match(text, /^[\x09\x0a\x20-\x7e]*$/, "ASCII");
+    assert.ok(text.includes("    pi stays at 1.9.0 in 7 places: upstream could not be read: caf? ? ?? overwritten?.\n"), text);
+  }
+});
+
+test("npm run pins signs in to GitHub with GITHUB_TOKEN or GH_TOKEN, and without either asks for no sign-in", () => {
+  assert.deepEqual(githubTokenFrom({ GITHUB_TOKEN: "token-a", GH_TOKEN: "token-b" }), { githubToken: "token-a" });
+  assert.deepEqual(githubTokenFrom({ GH_TOKEN: "token-b" }), { githubToken: "token-b" });
+  assert.deepEqual(githubTokenFrom({ GITHUB_TOKEN: "" }), {});
 });

@@ -154,10 +154,6 @@ export type Wait = (ms: number, signal?: AbortSignal) => Promise<void>;
 
 const sleep: Wait = (ms, signal) => delay(ms, undefined, signal ? { signal } : {});
 
-function githubToken(env: Readonly<Record<string, string | undefined>>): string | null {
-  return env.GITHUB_TOKEN || env.GH_TOKEN || null;
-}
-
 class Upstream {
   readonly #fetch: FetchText;
   readonly #signal: AbortSignal | undefined;
@@ -316,11 +312,11 @@ export interface FollowOptions {
   readonly signal?: AbortSignal;
   readonly verify?: Verify;
   readonly wait?: Wait;
-  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly githubToken?: string;
 }
 
 export function follower(setup: string, options: FollowOptions = {}): Follower {
-  const upstream = new Upstream(options.fetch ?? (fetch as unknown as FetchText), { signal: options.signal, wait: options.wait ?? sleep, githubToken: githubToken(options.env ?? process.env) });
+  const upstream = new Upstream(options.fetch ?? (fetch as unknown as FetchText), { signal: options.signal, wait: options.wait ?? sleep, githubToken: options.githubToken || null });
   const verify = options.verify ?? gpgvVerify(setup);
   return {
     tool: (pin) => newerTool(upstream, pin, verify),
