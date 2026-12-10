@@ -73,7 +73,7 @@ which records still stand as written. The current design as a whole is in
 | [065](065-macs-say-what-they-offer-and-ios-streams-in-software-where-they-must.md) | Macs say what they offer, measured, and iOS streams in software where a Mac has no encoder | Proposed |
 | [066](066-the-monitor-is-beacon-moved-into-bb-box.md) | The Monitor is Beacon moved into bb-box, and a container is judged by its own cgroup | Accepted |
 | [067](067-settings-page.md) | The settings page is an overview, with a page one step in for each backend, kind and option | Accepted; built |
-| [068](068-boat-backend.md) | A boat.dev box is a sandbox forked from a template sandbox, held on a renewed auto-stop and deleted on release | Proposed; being built; its power for a failed sandbox superseded by 113 |
+| [068](068-boat-backend.md) | A boat.dev box is a sandbox forked from a template sandbox, held on a renewed auto-stop and deleted on release | Proposed; being built; its power for a failed sandbox superseded by 114 |
 | [069](069-boxes-page.md) | A box has a page of its own, and the Boxes page says how each box is now | Accepted; being built |
 | [070](070-snapshots.md) | A box's snapshots are bb-box's own records, taken by each backend's own mechanism, and kept with the box unless the person keeps them | Proposed; not built yet; ZFS restores off is superseded by 086 for Proxmox LXC; G16's condition is superseded by 093 only for what its run proves; a missing rollback task left unknown, and an unanswered rollback request sent again more than once, are superseded by 093 |
 | [071](071-gpu-boxes.md) | A GPU is part of a box's size, on any Linux box: none, shared or a whole card, chosen when it is made and changed by Resize | Accepted, with the owner's answers; not built yet; 104 supersedes its rule for incomplete readings |
@@ -116,4 +116,4 @@ which records still stand as written. The current design as a whole is in
 | [109](109-proxmox-lxc-reclaims-idle-page-cache-through-cgroup-memory-reclaim.md) | Proxmox LXC reclaims cold page cache from idle containers through cgroup memory.reclaim | Accepted |
 | [110](110-windows-boot-address-runs-at-normal-priority-without-wmi-or-dad.md) | Windows boot address runs at normal priority without WMI or DAD | Accepted; extends 039 and 054 |
 | [112](112-an-image-is-due-12-hours-before-its-interval-ends.md) | An image is due 12 hours before its interval ends | Accepted; partly supersedes 049 |
-| [113](113-a-boat-sandbox-that-failed-reads-as-stopped.md) | A boat.dev sandbox that failed reads as stopped | Accepted; supersedes 068's `unknown` power for boat's `error` state |
+| [114](114-a-boat-sandbox-that-failed-reads-as-stopped.md) | A boat.dev sandbox that failed reads as stopped | Accepted; supersedes 068's `unknown` power for boat's `error` state |
