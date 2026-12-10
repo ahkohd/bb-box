@@ -238,10 +238,20 @@ It takes the same options as `setup.sh`, except `--reset-hook`.
 - installs BlackHole 2ch, pinned, as the Mac's audio input
 - installs the agent CLIs BB runs threads with, Claude Code, Codex (its
   complete release package, with `codex-code-mode-host` beside `codex`) and Pi,
-  in `/usr/local/lib/bb-box`, linked from `/usr/local/bin`, at the versions
-  pinned in `setup-mac.sh`, which `npm run pins` moves ([tool versions and
-  their pins](../../docs/guide/images.md#tool-versions-and-their-pins)).
-  Run `setup-mac.sh` again to take newer pins
+  at the versions pinned in `setup-mac.sh`, which `npm run pins` moves
+  ([tool versions and their pins](../../docs/guide/images.md#tool-versions-and-their-pins)),
+  in the box users' home template and the iOS slots' home, so each box user
+  owns its copies in `~/.local` and `~/.codex` and their own updaters work
+  ([113](../../docs/decisions/113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md)).
+  The Mac's waiting box user and its spare iOS slots, ready or being made,
+  get the new ones when the setup ends. Then the setup removes the copies an
+  older setup put in `/usr/local/lib/bb-box`, unless a box holds the Mac or
+  an iOS slot, or waits for a slot, or the helper cannot say, or a spare
+  slot's user was still being made: a box's user may still run them, so
+  they stay, and the setup says why and when to run it again. A slots'
+  helper from an older setup cannot give spare slots the new copies: copy
+  the whole setup folder to the Mac, with Xcode in `/Applications`, and run
+  the setup again to update it. Run `setup-mac.sh` again to take newer pins
 - adds a launch daemon that clears BB's lock and PID files in box homes at
   boot
 - keeps the Mac awake, starts it after a power failure, and turns off

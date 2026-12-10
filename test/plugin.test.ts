@@ -5024,6 +5024,12 @@ test("bb box lists kinds and boxes, and acquires and releases for the thread it 
   assert.match(all.stdout ?? "", new RegExp(`- ${box.name}: .*\\[thread ${THREAD}\\]`));
   const json = JSON.parse((await harness.behavior.runCli(["list", "--thread", THREAD, "--json"])).stdout ?? "") as { name: string }[];
   assert.deepEqual(json.map((view) => view.name), [box.name]);
+  const allJson = JSON.parse((await harness.behavior.runCli(["list", "--all", "--json"])).stdout ?? "") as { name: string; thread: string }[];
+  assert.deepEqual(
+    allJson.map((view) => [view.name, view.thread]),
+    [[box.name, THREAD]],
+    "each box names its thread, as the text does",
+  );
   const noThread = await harness.behavior.runCli(["list"]);
   assert.notEqual(noThread.exitCode, 0);
   const missing = await harness.behavior.runCli(["release", "nope", "--thread", THREAD]);
@@ -8704,6 +8710,27 @@ test("box_status shows a thread that runs on a box only the snapshot events of i
   assert.match(status, /UTC: Snapshot deleted by the agent in thread thr_two\.\n/);
   assert.match(status, /UTC: Snapshot taken by the agent in thread thr_one\. "mine"/);
   assert.match(text(await tool("box_status", { box: theirs.name }, "thr_two")), /UTC: Snapshot deleted by the agent in thread thr_two\. "secret-plan"/, "the holder sees every event's words");
+});
+
+test("box_status and bb box history say in words that an acquire failed, and that a box's guest was deleted outside BB Box", async (t) => {
+  const { harness, app, world, tool } = await start({ "fake-enabled": true });
+  t.after(() => harness.lifecycle.dispose());
+  world.backend!.faults.acquire = { at: "started", error: new BackendError("no_capacity", "The host ran out of memory.") };
+  await tool("box_acquire", {});
+  const failed = await app.boxes.settled(await only(app));
+  assert.equal(failed?.state, "failed");
+  const acquireFailed = new RegExp(`UTC: Acquire failed by the agent in thread ${THREAD}\\. The host ran out of memory\\.\n`);
+  assert.match(text(await tool("box_status", { box: failed!.name })), acquireFailed);
+  assert.match((await harness.behavior.runCli(["history", failed!.name, "--thread", THREAD])).stdout ?? "", acquireFailed);
+  await harness.behavior.callRpc("release", { threadId: THREAD, box: failed!.id });
+
+  await tool("box_acquire", {});
+  const box = (await app.boxes.settled(await only(app)))!;
+  assert.equal(box.state, "ready");
+  await world.backend!.release(box.guest!, { resetting: async () => {}, timing: () => {} });
+  const status = text(await tool("box_status", { box: box.name }));
+  assert.match(status, /UTC: Deleted outside BB Box\.\n/);
+  assert.match((await harness.behavior.runCli(["history", box.name, "--thread", THREAD])).stdout ?? "", /UTC: Deleted outside BB Box\.\n/);
 });
 
 test("a desktop tab says a box was transferred only to the thread that transferred it", async (t) => {

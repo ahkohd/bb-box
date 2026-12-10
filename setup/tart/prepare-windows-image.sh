@@ -97,7 +97,7 @@ CLAUDE_SHA256=FAD1DA97428251F82178F2C684615870AA73702582D8A809CFDDDDB1C12D520A
 CODEX_VERSION=0.175.0
 CODEX_SHA256=0C67784FD30B62F56FA707CD734F8AF5CFEE473A4B4276A0A74EA292B979E477
 PI_VERSION=1.9.0
-PI_SHA256=39C51BE9AE742426C2D454192D16BB6CB7D89C1FE82367E80FFD33FC57F1209C
+PI_SHA256=1E73D83E8BF69887893A3BEAFC0E5FACF2F254772F971CD34EA8767B192F6BDD
 # box_record's recorder (059): a month's last build, which BtbN keeps.
 # BtbN's arm64 and x64 builds from 30 September 2026 on crash at start on
 # this image, with an access violation, and those to 31 August run (#707).
@@ -329,7 +329,7 @@ awk '
   die "../proxmox-qemu/answer/bb-box/firstlogon.ps1 has changed: adapt this script to it"
 cp "$template/answer/bb-box/logon.ps1" "$here/windows/clock.ps1" "$a/bb-box/"
 # bb-box-stream.exe's source (060), which the first logon compiles, its installer, and the hardware cursor's switch.
-cp "$here/../windows/bb-box-stream.cs" "$here/../windows/install-stream.ps1" "$here/../windows/hardware-cursor.ps1" "$a/bb-box/"
+cp "$here/../windows/bb-box-stream.cs" "$here/../windows/install-stream.ps1" "$here/../windows/home-tools.ps1" "$here/../windows/hardware-cursor.ps1" "$a/bb-box/"
 # The check, with the clock's in place of the address's.
 awk -v clock="$here/windows/check-clock.ps1" '
   $0 == "Check '\''address from the SMBIOS serial'\'' {" { while ((getline line < clock) > 0) print line; drop = 1; n++; next }
@@ -363,7 +363,7 @@ pin() { printf '"%s": {"version": "%s", "sha256": "%s", "url": "%s"}' "$1" "$2" 
   printf ',\n  '
   pin codex "$CODEX_VERSION" "$CODEX_SHA256" "https://github.com/openai/codex/releases/download/rust-v$CODEX_VERSION/codex-package-aarch64-pc-windows-msvc.tar.gz"
   printf ',\n  '
-  pin pi "$PI_VERSION" "$PI_SHA256" "https://github.com/earendil-works/pi/releases/download/v$PI_VERSION/pi-windows-arm64.zip"
+  pin pi "$PI_VERSION" "$PI_SHA256" "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-$PI_VERSION.tgz"
   printf ',\n  '
   pin ffmpeg "$FFMPEG_VERSION" "$FFMPEG_SHA256" "$FFMPEG_URL"
   printf ',\n  '

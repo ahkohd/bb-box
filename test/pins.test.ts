@@ -25,6 +25,8 @@ const digestOf = (asset: string) => createHash("sha256").update(asset).digest("h
 const claudeBase = (url: string, version: string) => url.slice(0, url.indexOf(`/${version}/`));
 const claudePlatform = (url: string, version: string) => url.slice(url.indexOf(`/${version}/`) + version.length + 2).split("/")[0]!;
 const githubRelease = (url: string) => /^https:\/\/github\.com\/([^/]+\/[^/]+)\/releases\/download\/([^/]+)\/([^/]+)$/.exec(url)!;
+const npmPackage = (url: string) => /^https:\/\/registry\.npmjs\.org\/((?:@[^/]+\/)?[^/]+)\/-\/[^/]+\.tgz$/.exec(url)?.[1];
+const integrityOf = (body: string) => `sha512-${createHash("sha512").update(body).digest("base64")}`;
 const DEB_ARCH: Record<string, string> = { x86_64: "amd64", arm64: "arm64" };
 
 function expected(pin: FollowedPin): { version: string; url: string; sha256: string } {
@@ -36,7 +38,7 @@ function expected(pin: FollowedPin): { version: string; url: string; sha256: str
   return { version: NEXT, url, sha256: digestOf(pin.name === "claude-code" ? claudePlatform(pin.url, pin.version) : url.split("/").at(-1)!) };
 }
 
-function upstream(options: { latest?: string; without?: string; chromeArm64?: string } = {}): FetchText {
+function upstream(options: { latest?: string; without?: string; chromeArm64?: string; tamperedTarball?: boolean } = {}): FetchText {
   const latest = options.latest ?? NEXT;
   const answers = new Map<string, string>();
   const claude = CURRENT.filter((pin) => pin.name === "claude-code");
@@ -45,7 +47,14 @@ function upstream(options: { latest?: string; without?: string; chromeArm64?: st
   answers.set(`${base}/${latest}/manifest.json`, JSON.stringify({ version: latest, platforms: Object.fromEntries(claude.map((pin) => [claudePlatform(pin.url, pin.version), { checksum: digestOf(claudePlatform(pin.url, pin.version)) }])) }));
   answers.set(`${base}/${latest}/manifest.json.sig`, "a detached signature");
   const releases = new Map<string, { tag: string; assets: string[] }>();
-  for (const pin of CURRENT.filter((one) => one.name !== "claude-code" && one.name !== "chrome")) {
+  for (const pin of CURRENT.filter((one) => npmPackage(one.url))) {
+    const name = npmPackage(pin.url)!;
+    const tarball = pin.url.replaceAll(pin.version, latest);
+    const body = tarball.split("/").at(-1)!;
+    answers.set(`https://registry.npmjs.org/${name}/latest`, JSON.stringify({ name, version: latest, dist: { tarball, integrity: integrityOf(body) } }));
+    answers.set(tarball, options.tamperedTarball ? `${body} with a byte changed` : body);
+  }
+  for (const pin of CURRENT.filter((one) => one.name !== "claude-code" && one.name !== "chrome" && !npmPackage(one.url))) {
     const [, repo, tag, asset] = githubRelease(pin.url) as unknown as [string, string, string, string];
     const release = releases.get(repo) ?? { tag: tag.replace(pin.version, latest), assets: [] };
     const name = asset.replaceAll(pin.version, latest);
@@ -134,14 +143,40 @@ test("npm run pins never writes a version older than a pin", async () => {
 
 test("a tool whose upstream lacks one family's asset keeps its pin everywhere, so the files still agree, and the run says so", async () => {
   const setup = copyOfPins();
-  const pi = CURRENT.find((pin) => pin.name === "pi" && pin.family === "windows" && pin.arch === "arm64")!;
-  const missing = githubRelease(pi.url)[3]!.replaceAll(pi.version, NEXT);
+  const codex = CURRENT.find((pin) => pin.name === "codex" && pin.family === "windows" && pin.arch === "arm64")!;
+  const missing = githubRelease(codex.url)[3]!.replaceAll(codex.version, NEXT);
   const run = await refreshPins(setup, { fetch: upstream({ without: missing }), verify: trusting, wait: noWait, now: NOW });
   const after = await readPins(setup);
-  assert.deepEqual([...new Set(after.filter((pin) => pin.name === "pi").map((pin) => pin.version))], [pi.version], "pi stays at its pin in every file");
+  assert.deepEqual([...new Set(after.filter((pin) => pin.name === "codex").map((pin) => pin.version))], [codex.version], "codex stays at its pin in every file");
+  assert.deepEqual([...new Set(after.filter((pin) => pin.name === "pi").map((pin) => pin.version))], [NEXT], "the others move");
+  assert.equal(run.kept.length, 1);
+  assert.match(run.kept[0]!, new RegExp(`^codex stays at ${codex.version.replaceAll(".", "\\.")} in 7 places: upstream could not be read: .*has no asset ${missing.replaceAll(".", "\\.")} with a SHA-256\\.$`));
+});
+
+test("pi moves to npm's tarball in every file, with its SHA-256 and npm's SHA-512 integrity in the Linux pins' source, and keeps where it installs (113)", async () => {
+  const setup = copyOfPins();
+  const run = await refreshPins(setup, { fetch: upstream(), verify: trusting, wait: noWait, now: NOW });
+  assert.deepEqual(run.kept, []);
+  const pis = (await readPins(setup)).filter((pin) => pin.name === "pi");
+  assert.deepEqual(new Set(pis.map((pin) => pin.family)), new Set(["linux", "windows", "macos"]));
+  const tarball = `https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-${NEXT}.tgz`;
+  for (const pin of pis) assert.deepEqual([pin.url, pin.sha256.toLowerCase()], [tarball, digestOf(tarball.split("/").at(-1)!)], `${pin.path} ${pin.arch}`);
+  const linux = (JSON.parse(readFileSync(join(setup, "proxmox-lxc/template/pins.json"), "utf8")) as { tools: { name: string; source?: string; home?: string }[] }).tools.filter((tool) => tool.name === "pi");
+  for (const tool of linux) {
+    assert.equal(tool.source, `npm registry integrity ${integrityOf(tarball.split("/").at(-1)!)} of @earendil-works/pi-coding-agent ${NEXT}`);
+    assert.equal(tool.home, "npm-global");
+  }
+});
+
+test("pi keeps its pin in every file when npm's tarball does not match the SHA-512 integrity npm gives for it, and the others move", async () => {
+  const setup = copyOfPins();
+  const pi = CURRENT.find((pin) => pin.name === "pi")!;
+  const run = await refreshPins(setup, { fetch: upstream({ tamperedTarball: true }), verify: trusting, wait: noWait, now: NOW });
+  const after = await readPins(setup);
+  assert.deepEqual([...new Set(after.filter((pin) => pin.name === "pi").map((pin) => pin.version))], [pi.version]);
   assert.deepEqual([...new Set(after.filter((pin) => pin.name === "codex").map((pin) => pin.version))], [NEXT], "the others move");
   assert.equal(run.kept.length, 1);
-  assert.match(run.kept[0]!, new RegExp(`^pi stays at ${pi.version.replaceAll(".", "\\.")} in 7 places: upstream could not be read: .*has no asset ${missing.replaceAll(".", "\\.")} with a SHA-256\\.$`));
+  assert.match(run.kept[0]!, new RegExp(`^pi stays at ${pi.version.replaceAll(".", "\\.")} in 7 places: upstream could not be read: .*pi-coding-agent-${NEXT.replaceAll(".", "\\.")}\\.tgz does not match npm's integrity for it\\.$`));
 });
 
 test("a run in which no tool moved leaves the apt snapshot and every pin file as they are", async () => {
@@ -168,13 +203,14 @@ test("Chrome keeps its pin in every file when Google's amd64 and arm64 indexes g
 
 test("npm run pins exits 1 when a tool keeps its pin because upstream could not be read or did not verify, and 0 when every tool moved or had nothing newer", async () => {
   const quiet = { out: () => {}, err: () => {} };
-  const pi = CURRENT.find((pin) => pin.name === "pi" && pin.family === "windows" && pin.arch === "arm64")!;
-  const missing = githubRelease(pi.url)[3]!.replaceAll(pi.version, NEXT);
+  const codex = CURRENT.find((pin) => pin.name === "codex" && pin.family === "windows" && pin.arch === "arm64")!;
+  const missing = githubRelease(codex.url)[3]!.replaceAll(codex.version, NEXT);
   assert.equal(await pinsCommand({ setup: copyOfPins(), follow: { fetch: upstream({ without: missing }), verify: trusting, wait: noWait, now: NOW }, ...quiet }), 1, "upstream lacks an asset");
   const refusing: Verify = async () => {
     throw new SignatureError("it is not signed by the pinned key");
   };
   assert.equal(await pinsCommand({ setup: copyOfPins(), follow: { fetch: upstream(), verify: refusing, wait: noWait, now: NOW }, ...quiet }), 1, "a signature did not verify");
+  assert.equal(await pinsCommand({ setup: copyOfPins(), follow: { fetch: upstream({ tamperedTarball: true }), verify: trusting, wait: noWait, now: NOW }, ...quiet }), 1, "npm's tarball does not match its integrity");
   assert.equal(await pinsCommand({ setup: copyOfPins(), follow: { fetch: upstream(), verify: trusting, wait: noWait, now: NOW }, ...quiet }), 0, "every tool moved");
   assert.equal(await pinsCommand({ setup: copyOfPins(), follow: { fetch: upstream({ latest: "0.0.1" }), verify: trusting, wait: noWait, now: NOW }, ...quiet }), 0, "nothing newer");
 });

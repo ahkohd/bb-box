@@ -356,6 +356,31 @@ test("a release of a new guest cut short deletes the sandbox it deployed, and on
   assert.equal(fake.sandboxes.get(other.id)!.state, "archived", "a sandbox that is not BB Box's by its name is left, and the release goes on");
 });
 
+test("the upkeep keeps a deployed sandbox while boat gives no state for its copy, and deletes it once the copy has one", async () => {
+  const { fake, backend } = setup();
+  const old = await boxOn(backend);
+  const taken = await backend.snapshot(old, { id: SNAP, box: BOX, memory: false }, snapshotHooks());
+  await backend.powerOff(old);
+  fake.failNext("DELETE /sandboxes/:id", 503, "out_of_capacity", 1);
+  const fresh = await backend.adoptSnapshot({ id: SNAP, ref: taken.ref, guest: old }, box(), { macs: {}, smbios: null }, { claimed: async () => {}, submitting: async () => {}, task: async () => {} });
+  const staging = (fresh.data as { staging: string }).staging;
+  const copy = fake.sandboxes.get((fresh.data as { sandbox: string }).sandbox)!;
+  copy.state = "rebooting";
+  await backend.maintain(undefined, new Set([fresh.ref]));
+  assert.equal(fake.sandboxes.get(staging)!.state, "archived", "boat gave no state for the copy, so it may not hold the box");
+  copy.state = "ready";
+  await backend.maintain(undefined, new Set([fresh.ref]));
+  assert.equal(fake.sandboxes.get(staging)!.state, "deleted");
+});
+
+test("a plan for a box whose sandbox boat gives no state for says boat gave none", async () => {
+  const { fake, backend } = setup();
+  const guest = await boxOn(backend);
+  fake.sandboxes.get((guest.data as { sandbox: string }).sandbox)!.state = "rebooting";
+  const plan = await backend.planSnapshots(guest, "linux", null);
+  assert.match(plan.busy ?? "", /^boat gave no state for sandbox bx_\w+; try again in a minute\.$/);
+});
+
 test("Astra 7: a failed save whose clean-up fails is incomplete, not failed, and a delete by its ID alone finishes it", async () => {
   const { fake, backend } = setup();
   const guest = await boxOn(backend);

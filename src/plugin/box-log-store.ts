@@ -68,6 +68,8 @@ export const IDENTITY_EVENT_KINDS = [...STORED_EVENT_KINDS, "identity-reset", "e
 
 export const TRANSFER_EVENT_KINDS = [...IDENTITY_EVENT_KINDS, "transferred"] as const;
 
+export const ENDING_EVENT_KINDS = [...TRANSFER_EVENT_KINDS, "acquire-failed", "gone"] as const;
+
 const eventsTable = (name: string, kinds: readonly string[]) => `CREATE TABLE ${SCHEMA}.${name} (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     box TEXT NOT NULL CHECK(length(CAST(box AS BLOB)) <= ${SHORT_BYTES}),
@@ -112,6 +114,14 @@ export const BOX_LOG_MIGRATIONS: readonly string[] = [
     `INSERT INTO ${SCHEMA}.box_events_transfer SELECT * FROM ${SCHEMA}.box_events`,
     `DROP TABLE ${SCHEMA}.box_events`,
     `ALTER TABLE ${SCHEMA}.box_events_transfer RENAME TO box_events`,
+    `CREATE INDEX ${SCHEMA}.box_events_by_box ON box_events(box, kind, seq)`,
+    `CREATE INDEX ${SCHEMA}.box_events_by_time ON box_events(at)`,
+  ].join(";\n"),
+  [
+    eventsTable("box_events_ending", ENDING_EVENT_KINDS),
+    `INSERT INTO ${SCHEMA}.box_events_ending SELECT * FROM ${SCHEMA}.box_events`,
+    `DROP TABLE ${SCHEMA}.box_events`,
+    `ALTER TABLE ${SCHEMA}.box_events_ending RENAME TO box_events`,
     `CREATE INDEX ${SCHEMA}.box_events_by_box ON box_events(box, kind, seq)`,
     `CREATE INDEX ${SCHEMA}.box_events_by_time ON box_events(at)`,
   ].join(";\n"),

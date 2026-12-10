@@ -176,6 +176,7 @@ runuser -u "$user" -- mkdir -p "$box_home/.local/bin" "$box_home/.local/lib"
 printf 'prefix=%s/.local\nupdate-notifier=false\nfund=false\n' "$box_home" >"$node_prefix/etc/npmrc"
 { grep -v '^prefix=' /root/.npmrc 2>/dev/null || :; echo "prefix=/usr/local"; } >/root/.npmrc.new
 mv /root/.npmrc.new /root/.npmrc
+bash "$build/guest/install-home-tools.sh" "$build/pins.json" "$build/artifacts" "$user"
 passwd -l "$user" >/dev/null
 passwd -l root >/dev/null
 # sudo resets the environment, which drops the DEBIAN_FRONTEND bb-box's
@@ -323,6 +324,10 @@ for command in git git-lfs gh node npm npx pnpm yarn python3 pip3 uv uvx rg fd j
   tmux vim nvim bb-box-feature; do
   runuser -u "$user" -- env PATH="$box_path" sh -c 'command -v "$1" >/dev/null' sh "$command" ||
     die "$command is not on $user's PATH"
+done
+for command in claude codex pi; do
+  runuser -u "$user" -- env HOME="$box_home" PATH="$box_path" sh -c 'real=$(readlink -f "$(command -v "$1")") && case $real in "$HOME"/*) [ -O "$real" ] ;; *) false ;; esac' sh "$command" ||
+    die "$command does not run from $user's own copy in $box_home"
 done
 runuser -u "$user" -- env PATH="$box_path" sh -c 'codex=$(command -v codex) && real=$(readlink -f "$codex") && host="$(dirname "$real")/codex-code-mode-host" && [ -f "$host" ] && [ -x "$host" ]' ||
   die "codex-code-mode-host is not an executable file beside codex"

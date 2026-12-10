@@ -242,18 +242,18 @@ test("071 unit 12: BB Box restarting mid-install leaves the update unknown until
   assert.equal((await found(state, box)).userspaceUpdate?.state, "done");
 });
 
-test("071 unit 12: an update left updating by a crash of BB Box is cut short at the next sweep, which settles a box left starting and reads its userspace; one whose install had finished is named as not restarted", async () => {
+test("071 unit 12: an update left updating by a crash of BB Box is cut short at the next sweep, which reads its userspace; one whose install had finished is named as not restarted", async () => {
   const state = world();
   const box = await gpuBox(state);
   state.nvidia.file = "580.142";
   state.nvidia.library = "580.142";
-  await state.boxes.update(box, () => ({ state: "starting", userspaceUpdate: { from: "570.86", to: "580.142", at: Date.now(), state: "updating", step: "install", ms: null, error: null } }));
+  await state.boxes.update(box, () => ({ userspaceUpdate: { from: "570.86", to: "580.142", at: Date.now(), state: "updating", step: "install", ms: null, error: null } }));
   await state.restart(false);
   const early = (await state.boxes.userspaceChecks()).find((check) => check.id === `gpu-userspace.${box.name}`);
   assert.match(early?.detail ?? "", /did not finish: it stopped while restarting the box: BB Box restarted before the update finished\./, "the doctor does not take an update from before a restart as running");
   await state.boxes.sweep();
   const settled = await found(state, box);
-  assert.equal(settled.state, "ready", "a box left starting is settled by its power");
+  assert.equal(settled.state, "ready");
   assert.equal(settled.userspaceUpdate?.state, "failed");
   assert.equal(settled.userspaceUpdate?.step, "restart", "its install had finished, so what is left is the restart");
   assert.ok(state.logs.some((line) => /an update of NVIDIA's userspace was cut short: BB Box restarted before the update finished\./.test(line)));
@@ -599,5 +599,98 @@ test("071 unit 12: a start is kept as evidence on a failed update, so a matching
   assert.equal((await state.boxes.userspaceChecks()).some((check) => check.id === `gpu-userspace.${box.name}`), false);
   assert.equal((await found(state, box)).userspaceUpdate?.state, "done");
   assert.equal((await state.boxes.updateUserspace(THREAD, box.id, { check: true })).needed, false);
+  assert.deepEqual(updateCalls(state.nvidia), []);
+});
+
+test("the doctor settles a box left stopping in the restart of an update cut short, and logs that upkeep found it stopped", async () => {
+  const state = world();
+  const box = await gpuBox(state);
+  await state.boxes.update(box, () => ({ state: "stopping", userspaceUpdate: { from: "570.86", to: "580.142", at: Date.now(), state: "updating", step: "restart", ms: null, error: null } }));
+  await state.backend.stop!(box.guest!);
+  const before = Date.now();
+  await state.boxes.userspaceChecks();
+  const after = Date.now();
+  assert.equal((await found(state, box)).state, "stopped");
+  const settled = state.log.events(box.id).filter((event) => event.by.is === "bb-box" && event.kind === "stopped");
+  assert.deepEqual(
+    settled.map((event) => event.words),
+    ["BB Box's upkeep found it stopped after its restart for a GPU userspace update failed or was cut short."],
+  );
+  assert.ok(settled[0]!.at >= before && settled[0]!.at <= after, "from when the doctor saw it");
+  assert.deepEqual(updateCalls(state.nvidia), []);
+});
+
+function recordReadHeldAfterHostRead(state: World, box: BoxRecord): { readonly held: Promise<void>; readonly release: () => void } {
+  const key = `box/${box.threadId}/${box.id}`;
+  const backend = state.backend as unknown as { nvidiaHost: NonNullable<Backend["nvidiaHost"]> };
+  const host = backend.nvidiaHost.bind(state.backend);
+  const get = state.kv.get.bind(state.kv);
+  let armed = false;
+  let reached = () => {};
+  const held = new Promise<void>((resolve) => (reached = resolve));
+  let release = () => {};
+  const released = new Promise<void>((resolve) => (release = resolve));
+  backend.nvidiaHost = async (kind, signal) => {
+    armed = true;
+    return host(kind, signal);
+  };
+  state.kv.get = (async (wanted: string) => {
+    if (armed && wanted === key) {
+      armed = false;
+      reached();
+      await released;
+    }
+    return get(wanted);
+  }) as typeof state.kv.get;
+  return { held, release };
+}
+
+test("the doctor leaves an update cut short alone when a task on the box begins while it waits to mark it", async () => {
+  const state = world();
+  const box = await gpuBox(state);
+  const stale = { from: "570.86", to: "580.142", at: Date.now(), state: "updating", step: "install", ms: null, error: null } as const;
+  await state.boxes.update(box, () => ({ userspaceUpdate: stale }));
+  const read = recordReadHeldAfterHostRead(state, box);
+  const checking = state.boxes.userspaceChecks();
+  await read.held;
+  let finish = () => {};
+  const task = state.boxes.inTurn(box.id, () => new Promise<void>((resolve) => (finish = resolve)));
+  read.release();
+  await checking;
+  assert.equal((await found(state, box)).userspaceUpdate?.state, "updating", "the task on the box owns its update now");
+  assert.deepEqual(state.logs.filter((line) => line.includes("was cut short")), []);
+  finish();
+  await task;
+});
+
+test("upkeep settles a box left starting in the restart of an update cut short as a start, so the update is done once the box has the host's driver's userspace", async () => {
+  const state = world();
+  const box = await gpuBox(state);
+  state.nvidia.file = "580.142";
+  state.nvidia.library = "580.142";
+  await state.boxes.update(box, () => ({ state: "starting", userspaceUpdate: { from: "570.86", to: "580.142", at: Date.now(), state: "updating", step: "restart", ms: null, error: null } }));
+  await state.restart(false);
+  await state.boxes.sweep();
+  await state.boxes.idle();
+  await state.boxes.sweep();
+  await state.boxes.idle();
+  const settled = await found(state, box);
+  assert.equal(settled.state, "ready");
+  assert.equal(settled.userspaceUpdate?.state, "done", "the start the box was left in loaded the new userspace");
+  assert.deepEqual(updateCalls(state.nvidia), []);
+});
+
+test("the doctor settles a box left starting in the restart of an update cut short as a start, so the update is done once the box has the host's driver's userspace", async () => {
+  const state = world();
+  const box = await gpuBox(state);
+  state.nvidia.file = "580.142";
+  state.nvidia.library = "580.142";
+  await state.boxes.update(box, () => ({ state: "starting", userspaceUpdate: { from: "570.86", to: "580.142", at: Date.now(), state: "updating", step: "restart", ms: null, error: null } }));
+  await state.restart(false);
+  const check = (await state.boxes.userspaceChecks()).find((each) => each.id === `gpu-userspace.${box.name}`);
+  assert.equal(check, undefined, "the box has the host's driver's userspace");
+  const settled = await found(state, box);
+  assert.equal(settled.state, "ready");
+  assert.equal(settled.userspaceUpdate?.state, "done", "the start the box was left in loaded the new userspace");
   assert.deepEqual(updateCalls(state.nvidia), []);
 });

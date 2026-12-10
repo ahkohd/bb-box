@@ -31,6 +31,8 @@ jobs:
       # --init reaps what the tests' commands leave behind, which the runner's own first process does not.
       options: --init
     timeout-minutes: 30
+    env:
+      POWERSHELL_TELEMETRY_OPTOUT: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -42,6 +44,13 @@ jobs:
       # bb-box-feature's tests run it with jq, as a box has, and the Mac
       # helper's grant tests write TCC's databases with sqlite3 (058).
       - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends jq sqlite3 xxd faketime
+      # The version setup/windows/pins.json gives Windows images. A test keeps them equal.
+      - name: Install PowerShell 7.6.6, checked by SHA-256, for the Windows scripts' tests
+        run: |
+          curl -fsSL --retry 3 -o /tmp/pwsh.tgz https://github.com/PowerShell/PowerShell/releases/download/v7.6.6/powershell-7.6.6-linux-x64.tar.gz
+          echo "ddbc4a2d113bbd46d283cfedcbcd117a70caefd7673f41f2b4e0000badf103bc  /tmp/pwsh.tgz" | sha256sum -c -
+          mkdir -p /opt/powershell && tar -xzf /tmp/pwsh.tgz -C /opt/powershell && ln -s /opt/powershell/pwsh /usr/local/bin/pwsh
+          pwsh --version
       - run: npm ci
       - run: node --import ./test/exit-guard.ts --test --test-timeout=120000 --test-shard=${{ matrix.shard }}/4 test/*.test.ts
 

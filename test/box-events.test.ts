@@ -6,12 +6,14 @@ import Database from "better-sqlite3";
 import { scopedStorage } from "../src/backends/index.ts";
 import { BackendError, type Backend, type PowerState, type ReleaseHooks } from "../src/backends/types.ts";
 import { BY_COMMAND, BY_PERSON, byAgent, type BoxEventKind } from "../src/core/box-log.ts";
-import { Boxes, SPARES, type BoxRecord, type BoxesDeps } from "../src/core/boxes.ts";
+import { Boxes, SETTLE_BACK_AFTER_MS, SPARES, type BoxRecord, type BoxState, type BoxesDeps, type ResizeRecord } from "../src/core/boxes.ts";
+import type { UserspaceUpdate } from "../src/core/gpu-userspace.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import { REACH_DELAYS_MS, ReachCheck } from "../src/core/reach.ts";
 import { openBoxFiles } from "../src/plugin/attached-files.ts";
 import { BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
 import { FakeBackend } from "./fake-backend.ts";
+import { eventLine } from "../src/plugin/views.ts";
 import { MemoryStorage, tempDir } from "./helpers.ts";
 
 const THREAD = "thr_one";
@@ -51,6 +53,9 @@ function world(deps: Partial<BoxesDeps> = {}) {
     },
     kinds(id: string): BoxEventKind[] {
       return log.events(id).map((event) => event.kind);
+    },
+    async guestGone(box: BoxRecord): Promise<void> {
+      await backendStorage.delete(`guest/${box.guest!.ref}`);
     },
     async guestPower(box: BoxRecord, power: PowerState): Promise<void> {
       const key = `guest/${box.guest!.ref}`;
@@ -168,7 +173,7 @@ test("a stop that fails records what BB Box then saw, and a stop that times out 
   assert.ok(!state.kinds(box.id).includes("stopped-unasked"));
 });
 
-test("a VM that boots but never answers SSH is logged as running, or as unconfirmed, never as still stopped (069 G6)", async () => {
+test("a VM that boots but never answers SSH is logged as started, or as unconfirmed, never as still stopped (069 G6)", async () => {
   const state = world();
   const box = await readyBox(state);
   await state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
@@ -178,11 +183,11 @@ test("a VM that boots but never answers SSH is logged as running, or as unconfir
     throw new Error("The box did not answer on SSH within 120 s.");
   };
   await assert.rejects(state.boxes.start(THREAD, box.id, undefined, BY_PERSON), /SSH/);
-  const failed = state.log.view(box.id).lastFailed!;
-  assert.equal(failed.operation, "start");
+  const failed = state.log.latest(box.id, ["start-failed"])!;
   assert.equal(failed.observed?.state, "running");
   assert.equal(state.log.view(box.id).lastStart?.failedAt, failed.at);
-  assert.equal(state.log.view(box.id).lastStart?.readyAt, null);
+  assert.equal(state.log.view(box.id).lastStart?.readyAt, state.log.latest(box.id, ["started"])?.at, "BB Box found it running after the start failed");
+  assert.equal(state.log.view(box.id).lastFailed, null, "the start ended with the box running");
 
   await state.boxes.stop(THREAD, box.id, undefined, BY_PERSON).catch(() => null);
   await state.boxes.refresh(THREAD, box.id);
@@ -523,4 +528,655 @@ test("a claimed spare names who asked for the box, and when it was ready (069)",
   assert.equal(start.first, true);
   assert.ok(start.readyAt !== null);
   assert.match(state.log.latest(box.id, ["made"])?.words ?? "", new RegExp(`Claimed from BB Box's spare boxes, as ${spare!.name}\\.`));
+});
+
+function only(state: ReturnType<typeof world>, boxId: string, kind: BoxEventKind) {
+  const found = state.log.events(boxId).filter((event) => event.kind === kind);
+  assert.equal(found.length, 1, `one ${kind} in ${state.kinds(boxId).join(", ")}`);
+  return found[0]!;
+}
+
+test("an acquire that fails writes acquire-failed once, by who asked, with the error its record keeps and its backend", async () => {
+  const state = world();
+  state.backend.faults.acquire = { at: "started", error: new BackendError("no_capacity", "The host ran out of memory.") };
+  const box = await state.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: BY_PERSON });
+  const failed = await state.boxes.settled(box);
+  assert.equal(failed?.state, "failed");
+  assert.deepEqual(state.kinds(box.id), ["made", "acquire-failed"]);
+  const event = only(state, box.id, "acquire-failed");
+  assert.deepEqual(event.by, BY_PERSON, "by who asked for the box");
+  assert.equal(event.words, failed!.error);
+  assert.equal(event.backend, "Fake host");
+  assert.equal(eventLine(event).replace(/^.* UTC: /, ""), "Acquire failed by you. The host ran out of memory.");
+
+  await state.boxes.update(failed!, () => ({ enrol: { state: "failed", hostId: null, error: "It never joined BB." } }));
+  await state.boxes.sweep();
+  only(state, box.id, "acquire-failed");
+});
+
+test("an acquire cut short by a restart and finished by the next one writes no acquire-failed", async () => {
+  const state = world();
+  state.backend.gate = new Promise(() => {});
+  const box = await state.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: byAgent(THREAD) });
+  for (let i = 0; i < 200 && !(await state.boxes.find(box.id))?.guest; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  const boxes = state.restart();
+  await boxes.sweep();
+  assert.equal((await boxes.settled(box))?.state, "ready");
+  assert.deepEqual(state.kinds(box.id), ["made", "ready"]);
+});
+
+async function stoppedSpare(state: ReturnType<typeof world>): Promise<BoxRecord> {
+  state.general = { ...state.general, enrol: true, spares: { linux: 1 } };
+  writable(state.backend).keepsSession = (kind: string) => kind === "linux";
+  await state.boxes.keepSpares();
+  await state.boxes.idle();
+  for (let i = 0; i < 200 && (await state.boxes.list(SPARES))[0]?.enrol.state !== "enrolled"; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  await state.boxes.keepSpares();
+  await state.boxes.idle();
+  const [spare] = await state.boxes.list(SPARES);
+  assert.equal(spare?.state, "stopped");
+  return spare!;
+}
+
+function enrolling(state: () => ReturnType<typeof world>): Partial<BoxesDeps> {
+  return {
+    enrol: async (box) => {
+      await state().boxes.update(box, () => ({ enrol: { state: "enrolled", hostId: `host-${box.id}`, error: null } }));
+    },
+  };
+}
+
+test("a claimed spare that cannot start stays the thread's box, with start-failed and no acquire-failed", async () => {
+  const state: ReturnType<typeof world> = world(enrolling(() => state));
+  const spare = await stoppedSpare(state);
+  writable(state.backend).start = async () => {
+    throw new Error("The host refused to start it.");
+  };
+  const box = await state.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: byAgent(THREAD) });
+  assert.equal(box.id, spare.id, "the spare was claimed");
+  await state.boxes.idle();
+  const held = await state.boxes.find(box.id);
+  assert.equal(held?.threadId, THREAD, "the thread still holds the box");
+  assert.notEqual(held?.state, "failed");
+  const kinds = state.kinds(box.id);
+  assert.ok(kinds.includes("start-failed"), kinds.join(", "));
+  assert.ok(!kinds.includes("acquire-failed"), kinds.join(", "));
+});
+
+test("a box whose guest is deleted outside BB Box writes gone once, from outside, with what its backend said", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  await state.backend.release(box.guest!, QUIET);
+  state.setClock(2_000_000);
+  assert.equal((await state.boxes.refresh(THREAD, box.id)).state, "gone");
+  const event = only(state, box.id, "gone");
+  assert.deepEqual(event.by, { is: "outside" });
+  assert.deepEqual(event.observed, { state: "gone", at: 2_000_000, from: "Fake host" });
+  assert.equal(event.backend, "Fake host");
+  assert.equal(event.at, 2_000_000);
+  assert.equal(eventLine(event).replace(/^.* UTC: /, ""), "Deleted outside BB Box.");
+
+  await state.boxes.refresh(THREAD, box.id);
+  await state.boxes.sweep();
+  only(state, box.id, "gone");
+});
+
+test("a stopped box whose guest the sweep finds deleted writes gone", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  await state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  await state.backend.release(box.guest!, QUIET);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "gone");
+  assert.equal(state.kinds(box.id).at(-1), "gone");
+});
+
+const UPKEEP_SETTLES = { is: "bb-box", why: "its upkeep settles a box whose stop, start or restart did not finish" };
+
+function powerUnreadable(state: ReturnType<typeof world>): () => void {
+  const power = state.backend.power.bind(state.backend);
+  state.backend.power = async () => {
+    throw new Error("The provider did not answer.");
+  };
+  return () => {
+    state.backend.power = power;
+  };
+}
+
+async function leftStopping(state: ReturnType<typeof world>): Promise<BoxRecord> {
+  const box = await readyBox(state);
+  const stop = state.backend.stop!.bind(state.backend);
+  writable(state.backend).stop = async () => {
+    throw new Error("The provider timed out stopping it.");
+  };
+  const powerBack = powerUnreadable(state);
+  state.setClock(1_000_000);
+  await assert.rejects(state.boxes.stop(THREAD, box.id, undefined, BY_PERSON), /timed out/);
+  writable(state.backend).stop = stop;
+  powerBack();
+  assert.equal((await state.boxes.find(box.id))?.state, "stopping");
+  return box;
+}
+
+test("upkeep settles a box a failed stop left stopping, once its guest reads as stopped, from when upkeep saw it", async () => {
+  const state = world();
+  const box = await leftStopping(state);
+  await state.guestPower(box, "stopped");
+  state.setClock(2_000_000);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "stopped");
+  const stopped = state.log.latest(box.id, ["stopped"])!;
+  assert.deepEqual(stopped.by, UPKEEP_SETTLES);
+  assert.equal(stopped.at, 2_000_000, "from the sweep, not from the failed stop");
+  assert.equal(stopped.words, "BB Box's upkeep found it stopped after its stop failed or was cut short.");
+  assert.deepEqual(state.kinds(box.id).slice(-3), ["stop-asked", "stop-failed", "stopped"]);
+});
+
+test("upkeep settles a box a failed start left starting, once its guest reads as running", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  await state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  const start = state.backend.start!.bind(state.backend);
+  let powerBack = () => {};
+  writable(state.backend).start = async (guest, signal) => {
+    await start(guest, signal);
+    powerBack = powerUnreadable(state);
+    throw new Error("The box did not answer on SSH within 120 s.");
+  };
+  state.setClock(1_000_000);
+  await assert.rejects(state.boxes.start(THREAD, box.id, undefined, BY_PERSON), /SSH/);
+  writable(state.backend).start = start;
+  powerBack();
+  assert.equal((await state.boxes.find(box.id))?.state, "starting");
+
+  state.setClock(2_000_000);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "ready");
+  const started = state.log.latest(box.id, ["started"])!;
+  assert.deepEqual(started.by, UPKEEP_SETTLES);
+  assert.equal(started.at, 2_000_000);
+  assert.equal(started.words, "BB Box's upkeep found it running after its start failed or was cut short.");
+});
+
+test("upkeep marks a box a failed stop left stopping as gone when its guest is no longer there", async () => {
+  const state = world();
+  const box = await leftStopping(state);
+  await state.guestGone(box);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "gone");
+});
+
+test("upkeep leaves a stopping box alone while its stop is still running", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  const stop = state.backend.stop!.bind(state.backend);
+  let finish = () => {};
+  const finishes = new Promise<void>((resolve) => (finish = resolve));
+  writable(state.backend).stop = async (guest) => {
+    await finishes;
+    await stop(guest);
+  };
+  const stopping = state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  while ((await state.boxes.find(box.id))?.state !== "stopping") await new Promise((resolve) => setImmediate(resolve));
+  await state.guestPower(box, "stopped");
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "stopping", "the stop still runs");
+  assert.equal(state.log.latest(box.id, ["stopped"]), null);
+  finish();
+  await stopping;
+  assert.equal((await state.boxes.find(box.id))?.state, "stopped");
+  assert.deepEqual(state.log.latest(box.id, ["stopped"])?.by, { is: "person" });
+});
+
+function upkeepSettles(state: ReturnType<typeof world>, box: BoxRecord): { kind: BoxEventKind; at: number; words: string | null }[] {
+  return state.log
+    .events(box.id)
+    .filter((event) => event.by.is === "bb-box" && event.by.why === UPKEEP_SETTLES.why)
+    .map((event) => ({ kind: event.kind, at: event.at, words: event.words ?? null }));
+}
+
+function resizeLeftRunning(box: BoxRecord): ResizeRecord {
+  return { from: box.size!, to: { ...box.size!, cores: box.size!.cores + 2 }, at: 1_000_000, state: "resizing", ms: null, restart: true, error: null };
+}
+
+const UPDATE_LEFT_RESTARTING: UserspaceUpdate = { from: "570.86", to: "580.142", at: 1_000_000, state: "updating", step: "restart", ms: null, error: null };
+
+interface CutShortCase {
+  readonly left: string;
+  readonly state: "stopping" | "starting";
+  readonly record?: (box: BoxRecord) => Partial<BoxRecord>;
+  readonly guest: PowerState | "gone";
+  readonly settles: BoxState;
+  readonly event: { readonly kind: BoxEventKind; readonly words: string } | null;
+}
+
+const CUT_SHORT: readonly CutShortCase[] = [
+  { left: "a stop", state: "stopping", guest: "stopped", settles: "stopped", event: { kind: "stopped", words: "BB Box's upkeep found it stopped after its stop failed or was cut short." } },
+  { left: "a stop", state: "stopping", guest: "running", settles: "ready", event: null },
+  { left: "a stop", state: "stopping", guest: "gone", settles: "gone", event: null },
+  { left: "a start", state: "starting", guest: "running", settles: "ready", event: { kind: "started", words: "BB Box's upkeep found it running after its start failed or was cut short." } },
+  { left: "a start", state: "starting", guest: "stopped", settles: "stopped", event: null },
+  { left: "a start", state: "starting", guest: "gone", settles: "gone", event: null },
+  { left: "a restart for a resize", state: "starting", record: (box) => ({ resize: resizeLeftRunning(box) }), guest: "stopped", settles: "stopped", event: { kind: "stopped", words: "BB Box's upkeep found it stopped after its restart for a resize failed or was cut short." } },
+  { left: "a restart for a resize", state: "starting", record: (box) => ({ resize: resizeLeftRunning(box) }), guest: "running", settles: "ready", event: null },
+  { left: "the stop in a restart for a GPU userspace update", state: "stopping", record: () => ({ userspaceUpdate: UPDATE_LEFT_RESTARTING }), guest: "stopped", settles: "stopped", event: { kind: "stopped", words: "BB Box's upkeep found it stopped after its restart for a GPU userspace update failed or was cut short." } },
+  { left: "the stop in a restart for a GPU userspace update", state: "stopping", record: () => ({ userspaceUpdate: UPDATE_LEFT_RESTARTING }), guest: "running", settles: "ready", event: null },
+  { left: "the start in a restart for a GPU userspace update", state: "starting", record: () => ({ userspaceUpdate: UPDATE_LEFT_RESTARTING }), guest: "running", settles: "ready", event: { kind: "started", words: "BB Box's upkeep found it running after its restart for a GPU userspace update failed or was cut short." } },
+  { left: "the start in a restart for a GPU userspace update", state: "starting", record: () => ({ userspaceUpdate: UPDATE_LEFT_RESTARTING }), guest: "stopped", settles: "stopped", event: null },
+];
+
+for (const each of CUT_SHORT) {
+  test(`upkeep settles a box ${each.left} left ${each.state} to ${each.settles} when its guest is ${each.guest}, and logs ${each.event ? `"${each.event.kind}", from when it saw it` : "nothing, as its power did not change"}`, async () => {
+    const state = world();
+    const box = await readyBox(state);
+    await state.boxes.update(box, () => ({ state: each.state, ...each.record?.(box) }));
+    if (each.guest === "gone") await state.guestGone(box);
+    else await state.guestPower(box, each.guest);
+    state.setClock(2_000_000);
+    await state.boxes.sweep();
+    assert.equal((await state.boxes.find(box.id))?.state, each.settles);
+    assert.deepEqual(upkeepSettles(state, box), each.event ? [{ ...each.event, at: 2_000_000 }] : []);
+  });
+}
+
+function powerReadHeldAfterListing(state: ReturnType<typeof world>): { readonly reading: Promise<void>; readonly answer: () => void } {
+  const power = state.backend.power.bind(state.backend);
+  let listed = false;
+  let held = false;
+  let answer = () => {};
+  const answered = new Promise<void>((resolve) => (answer = resolve));
+  let read = () => {};
+  const reading = new Promise<void>((resolve) => (read = resolve));
+  writable(state.backend).held = async () => {
+    listed = true;
+    return [];
+  };
+  writable(state.backend).power = async (guest) => {
+    const seen = await power(guest);
+    if (listed && !held) {
+      held = true;
+      read();
+      await answered;
+    }
+    return seen;
+  };
+  return { reading, answer };
+}
+
+async function untilState(state: ReturnType<typeof world>, box: BoxRecord, wanted: BoxState): Promise<void> {
+  while ((await state.boxes.find(box.id))?.state !== wanted) await new Promise((resolve) => setImmediate(resolve));
+}
+
+function gated(): { readonly gate: Promise<void>; readonly open: () => void } {
+  let open = () => {};
+  const gate = new Promise<void>((resolve) => (open = resolve));
+  return { gate, open };
+}
+
+test("upkeep leaves a box alone when a start begins while it reads the guest's power", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  await state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  const start = state.backend.start!.bind(state.backend);
+  const starts = gated();
+  writable(state.backend).start = async (guest, signal) => {
+    await starts.gate;
+    return start(guest, signal);
+  };
+  const read = powerReadHeldAfterListing(state);
+  const sweeping = state.boxes.sweep();
+  await read.reading;
+  const starting = state.boxes.start(THREAD, box.id, undefined, BY_PERSON);
+  await untilState(state, box, "starting");
+  read.answer();
+  await sweeping;
+  assert.equal((await state.boxes.find(box.id))?.state, "starting", "the start still runs");
+  starts.open();
+  await starting;
+  assert.equal((await state.boxes.find(box.id))?.state, "ready");
+  assert.deepEqual(upkeepSettles(state, box), []);
+  assert.deepEqual(state.kinds(box.id).slice(-2), ["start-asked", "started"]);
+});
+
+test("upkeep leaves a box alone when a stop begins while it reads the guest's power", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  const stop = state.backend.stop!.bind(state.backend);
+  const stops = gated();
+  writable(state.backend).stop = async (guest) => {
+    await stops.gate;
+    return stop(guest);
+  };
+  const read = powerReadHeldAfterListing(state);
+  const sweeping = state.boxes.sweep();
+  await read.reading;
+  const stopping = state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  await untilState(state, box, "stopping");
+  read.answer();
+  await sweeping;
+  assert.equal((await state.boxes.find(box.id))?.state, "stopping", "the stop still runs");
+  stops.open();
+  await stopping;
+  assert.equal((await state.boxes.find(box.id))?.state, "stopped");
+  assert.deepEqual(upkeepSettles(state, box), []);
+  assert.deepEqual(state.kinds(box.id).slice(-2), ["stop-asked", "stopped"]);
+});
+
+test("upkeep leaves a box alone when a resize's restart begins while it reads the guest's power", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  state.backend.resizeWays = { cores: "restart", memory: "restart", disk: "live", shrinks: true };
+  const resizes = gated();
+  state.backend.boxResizeGate = resizes.gate;
+  const read = powerReadHeldAfterListing(state);
+  const sweeping = state.boxes.sweep();
+  await read.reading;
+  const resizing = state.boxes.resize(THREAD, box.name, { cores: box.size!.cores + 2 }, { restart: true, by: "the panel" });
+  await untilState(state, box, "starting");
+  read.answer();
+  await sweeping;
+  assert.equal((await state.boxes.find(box.id))?.state, "starting", "the resize still runs");
+  resizes.open();
+  await resizing;
+  const resized = (await state.boxes.find(box.id))!;
+  assert.equal(resized.state, "ready");
+  assert.equal(resized.resize?.state, "done");
+  assert.deepEqual(upkeepSettles(state, box), []);
+});
+
+test("upkeep does not mark a resize that began while it read a cut-short resize's GPU as cut short, nor log that it was", async () => {
+  const logs: string[] = [];
+  const state = world({ log: (line) => void logs.push(line) });
+  const box = await readyBox(state);
+  state.backend.resizeWays = { cores: "live", memory: "live", disk: "live", shrinks: true };
+  await state.boxes.update(box, () => ({ resize: { ...resizeLeftRunning(box), restart: false, to: { ...box.size!, gpu: "shared" } } }));
+  const claims = gated();
+  let claimRead = () => {};
+  const claimReading = new Promise<void>((resolve) => (claimRead = resolve));
+  let claimsRead = 0;
+  writable(state.backend).readGpuClaim = async () => {
+    claimsRead++;
+    if (claimsRead === 1) {
+      claimRead();
+      await claims.gate;
+    }
+    return { part: "none", card: null, generation: 1, index: null };
+  };
+  const resizes = gated();
+  state.backend.boxResizeGate = resizes.gate;
+  const sweeping = state.boxes.sweep();
+  await claimReading;
+  const cores = box.size!.cores + 2;
+  const resizing = state.boxes.resize(THREAD, box.name, { cores }, { by: "the panel" });
+  while ((await state.boxes.find(box.id))?.resize?.to.cores !== cores) await new Promise((resolve) => setImmediate(resolve));
+  claims.open();
+  await sweeping;
+  const during = (await state.boxes.find(box.id))!;
+  assert.equal(during.resize?.state, "resizing", "the new resize still runs");
+  assert.equal(during.resize?.error, null);
+  assert.equal(logs.filter((line) => line.includes("restarted before the resize finished")).length, 1, "only the new resize's own settle of the one cut short");
+  resizes.open();
+  await resizing;
+  assert.equal((await state.boxes.find(box.id))?.resize?.state, "done");
+});
+
+const ASKED_AT = 1_000_000;
+
+async function stopCutShortByRestart(state: ReturnType<typeof world>): Promise<BoxRecord> {
+  const box = await readyBox(state);
+  writable(state.backend).stop = () => new Promise(() => {});
+  state.setClock(ASKED_AT);
+  void state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  await untilState(state, box, "stopping");
+  state.restart();
+  return box;
+}
+
+async function startCutShortByRestart(state: ReturnType<typeof world>): Promise<BoxRecord> {
+  const box = await readyBox(state);
+  await state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  writable(state.backend).start = () => new Promise(() => {});
+  state.setClock(ASKED_AT);
+  void state.boxes.start(THREAD, box.id, undefined, BY_PERSON);
+  await untilState(state, box, "starting");
+  state.restart();
+  return box;
+}
+
+test("upkeep waits before it settles a stop cut short back to running, so a stop the backend finishes on its own logs as asked for", async () => {
+  const state = world();
+  const box = await stopCutShortByRestart(state);
+  state.setClock(ASKED_AT + 60_000);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "stopping", "the guest still runs, but the stop may yet finish");
+  assert.deepEqual(upkeepSettles(state, box), []);
+
+  await state.guestPower(box, "stopped");
+  state.setClock(ASKED_AT + 120_000);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "stopped");
+  assert.deepEqual(upkeepSettles(state, box), [{ kind: "stopped", at: ASKED_AT + 120_000, words: "BB Box's upkeep found it stopped after its stop failed or was cut short." }]);
+  assert.ok(!state.kinds(box.id).includes("stopped-unasked"));
+});
+
+test("upkeep waits before it settles a start cut short back to stopped, so a start the backend finishes on its own logs as asked for", async () => {
+  const state = world();
+  const box = await startCutShortByRestart(state);
+  state.setClock(ASKED_AT + 60_000);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "starting", "the guest is still stopped, but the start may yet finish");
+  assert.deepEqual(upkeepSettles(state, box), []);
+
+  await state.guestPower(box, "running");
+  state.setClock(ASKED_AT + 120_000);
+  await state.boxes.sweep();
+  await state.boxes.idle();
+  assert.equal((await state.boxes.find(box.id))?.state, "ready");
+  assert.deepEqual(upkeepSettles(state, box), [{ kind: "started", at: ASKED_AT + 120_000, words: "BB Box's upkeep found it running after its start failed or was cut short." }]);
+  assert.deepEqual(state.log.events(box.id).filter((event) => event.by.is === "outside"), []);
+});
+
+test("upkeep settles a stop cut short back to running once the stop was asked for 10 minutes before, and logs nothing", async () => {
+  const state = world();
+  const box = await stopCutShortByRestart(state);
+  state.setClock(ASKED_AT + SETTLE_BACK_AFTER_MS - 1);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "stopping");
+  state.setClock(ASKED_AT + SETTLE_BACK_AFTER_MS);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "ready");
+  assert.deepEqual(upkeepSettles(state, box), []);
+  assert.deepEqual(state.kinds(box.id).slice(-1), ["stop-asked"]);
+});
+
+test("upkeep settles a start cut short back to stopped once the start was asked for 10 minutes before, and logs nothing", async () => {
+  const state = world();
+  const box = await startCutShortByRestart(state);
+  state.setClock(ASKED_AT + SETTLE_BACK_AFTER_MS);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "stopped");
+  assert.deepEqual(upkeepSettles(state, box), []);
+});
+
+test("upkeep settles a box left stopping back to running at once when its log has no stop asked for", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  state.setClock(ASKED_AT);
+  await state.boxes.update(box, () => ({ state: "stopping" }));
+  await state.boxes.sweep();
+  assert.equal(state.log.latest(box.id, ["stop-asked"]), null);
+  assert.equal((await state.boxes.find(box.id))?.state, "ready");
+});
+
+test("upkeep settles a box left stopping back to running at once when it keeps no box log", async () => {
+  const state = world({ events: undefined });
+  const box = await readyBox(state);
+  writable(state.backend).stop = () => new Promise(() => {});
+  void state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  await untilState(state, box, "stopping");
+  state.restart();
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "ready");
+});
+
+test("upkeep reconnects the BB machine of a box it settles from a start cut short, as a start does", async () => {
+  const reconnected: string[] = [];
+  const state = world({ reconnect: async (box) => void reconnected.push(box.id) });
+  const box = await readyBox(state);
+  await state.boxes.update(box, () => ({ enrol: { state: "enrolled", hostId: `host-${box.id}`, error: null } }));
+  await state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  writable(state.backend).start = () => new Promise(() => {});
+  void state.boxes.start(THREAD, box.id, undefined, BY_PERSON);
+  await untilState(state, box, "starting");
+  state.restart();
+  await state.guestPower(box, "running");
+  await state.boxes.sweep();
+  await state.boxes.idle();
+  assert.equal((await state.boxes.find(box.id))?.state, "ready");
+  assert.deepEqual(reconnected, [box.id]);
+});
+
+test("upkeep reads the power of a box left starting in the restart of an update once per sweep", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  await state.boxes.update(box, () => ({ state: "starting", userspaceUpdate: { ...UPDATE_LEFT_RESTARTING, state: "unknown" } }));
+  await state.guestPower(box, "stopped");
+  state.setClock(ASKED_AT);
+  let reads = 0;
+  const power = state.backend.power.bind(state.backend);
+  const held = state.backend.held.bind(state.backend);
+  writable(state.backend).held = async () => {
+    const listed = await held();
+    reads = 0;
+    return listed;
+  };
+  writable(state.backend).power = async (guest) => {
+    reads++;
+    return power(guest);
+  };
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "stopped");
+  assert.equal(reads, 1, "one read after the listing, to check what it says");
+});
+
+async function resizeRestartCutShortByRestart(state: ReturnType<typeof world>, box: BoxRecord): Promise<void> {
+  state.backend.resizeWays = { cores: "restart", memory: "restart", disk: "live", shrinks: true };
+  state.backend.boxResizeGate = new Promise(() => {});
+  state.setClock(ASKED_AT);
+  void state.boxes.resize(THREAD, box.name, { cores: box.size!.cores + 2 }, { restart: true, by: "the panel" });
+  while (!state.log.latest(box.id, ["resize-asked"])) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await state.boxes.find(box.id))?.state, "starting");
+  state.restart();
+}
+
+test("upkeep waits 10 minutes from a resize before it settles a restart for it that was cut short running, so the guest going down and up again logs nothing", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  await resizeRestartCutShortByRestart(state, box);
+  state.setClock(ASKED_AT + 60_000);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "starting", "the backend may not have shut the guest down yet");
+
+  await state.guestPower(box, "stopped");
+  state.setClock(ASKED_AT + 120_000);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "starting", "the backend may yet start the guest again");
+
+  await state.guestPower(box, "running");
+  state.setClock(ASKED_AT + SETTLE_BACK_AFTER_MS);
+  await state.boxes.sweep();
+  await state.boxes.idle();
+  const settled = (await state.boxes.find(box.id))!;
+  assert.equal(settled.state, "ready");
+  assert.equal(settled.resize?.state, "failed");
+  assert.deepEqual(upkeepSettles(state, box), []);
+  assert.ok(!state.kinds(box.id).includes("stopped-unasked"));
+  assert.deepEqual(state.log.events(box.id).filter((event) => event.by.is === "outside"), []);
+});
+
+test("upkeep waits 10 minutes from a resize before it settles a restart for it that was cut short stopped, then logs it stopped", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  await resizeRestartCutShortByRestart(state, box);
+  await state.guestPower(box, "stopped");
+  state.setClock(ASKED_AT + SETTLE_BACK_AFTER_MS - 1);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "starting");
+  assert.deepEqual(upkeepSettles(state, box), []);
+
+  state.setClock(ASKED_AT + SETTLE_BACK_AFTER_MS);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "stopped");
+  assert.deepEqual(upkeepSettles(state, box), [{ kind: "stopped", at: ASKED_AT + SETTLE_BACK_AFTER_MS, words: "BB Box's upkeep found it stopped after its restart for a resize failed or was cut short." }]);
+});
+
+test("upkeep settles a restart for a resize cut short to gone at once", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  await resizeRestartCutShortByRestart(state, box);
+  await state.guestGone(box);
+  state.setClock(ASKED_AT + 60_000);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "gone");
+});
+
+test("upkeep finishes a restart for a resize it settles running as a resize does: it marks the resize cut short and reconnects the BB machine", async () => {
+  const reconnected: string[] = [];
+  const state = world({ reconnect: async (box) => void reconnected.push(box.id) });
+  const box = await readyBox(state);
+  await state.boxes.update(box, () => ({ enrol: { state: "enrolled", hostId: `host-${box.id}`, error: null } }));
+  await resizeRestartCutShortByRestart(state, box);
+  state.setClock(ASKED_AT + SETTLE_BACK_AFTER_MS);
+  await state.boxes.sweep();
+  await state.boxes.idle();
+  const settled = (await state.boxes.find(box.id))!;
+  assert.equal(settled.state, "ready");
+  assert.equal(settled.resize?.state, "failed", "marked cut short in the same sweep");
+  assert.deepEqual(reconnected, [box.id]);
+  assert.deepEqual(upkeepSettles(state, box), []);
+});
+
+test("a start that fails but leaves the guest running is logged as started, by who asked, and finishes as a start does", async () => {
+  const reconnected: string[] = [];
+  const state = world({ reconnect: async (box) => void reconnected.push(box.id) });
+  const box = await readyBox(state);
+  await state.boxes.update(box, () => ({ enrol: { state: "enrolled", hostId: `host-${box.id}`, error: null } }));
+  await state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  const start = state.backend.start!.bind(state.backend);
+  writable(state.backend).start = async (guest, signal) => {
+    await start(guest, signal);
+    throw new Error("The guest did not answer in time.");
+  };
+  await assert.rejects(state.boxes.start(THREAD, box.id, undefined, BY_PERSON), /did not answer in time/);
+  await state.boxes.idle();
+  assert.equal((await state.boxes.find(box.id))?.state, "ready");
+  assert.deepEqual(state.kinds(box.id).slice(-3), ["start-asked", "start-failed", "started"]);
+  const started = state.log.latest(box.id, ["started"])!;
+  assert.deepEqual(started.by, { is: "person" });
+  assert.equal(started.words, "BB Box found it running after its start failed.");
+  assert.deepEqual(reconnected, [box.id]);
+});
+
+test("upkeep still marks a resize cut short when it cannot read the guest's power", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  await state.boxes.update(box, () => ({ resize: { ...resizeLeftRunning(box), restart: false } }));
+  await state.guestPower(box, "stopped");
+  const held = state.backend.held.bind(state.backend);
+  let listed = false;
+  writable(state.backend).held = async () => {
+    const guests = await held();
+    listed = true;
+    return guests;
+  };
+  const power = state.backend.power.bind(state.backend);
+  writable(state.backend).power = async (guest) => {
+    if (listed) throw new Error("The host did not answer.");
+    return power(guest);
+  };
+  await state.boxes.sweep();
+  const swept = (await state.boxes.find(box.id))!;
+  assert.equal(swept.resize?.state, "failed");
+  assert.equal(swept.state, "ready");
+  assert.deepEqual(state.errors, ["sweep: The host did not answer."]);
 });

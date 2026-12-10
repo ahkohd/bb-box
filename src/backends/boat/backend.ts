@@ -57,7 +57,7 @@ import {
   type StopReason,
   type WithheldKind,
 } from "../types.ts";
-import { BoatApi, BoatError, SIZE_SHAPES, perWindow, isRunning, isStarting, isStopped, shapeOf, type BoatFetch, type BoatLimits, type SavedAllowance, type SavedSnapshot, type Sandbox, type SandboxSize, type SizeShape, type SshReach } from "./api.ts";
+import { BoatApi, BoatError, SIZE_SHAPES, perWindow, failedOrUnread, isRunning, isStarting, isStopped, isUnread, shapeOf, type BoatFetch, type BoatLimits, type SavedAllowance, type SavedSnapshot, type Sandbox, type SandboxSize, type SizeShape, type SshReach } from "./api.ts";
 import { BOAT_STORAGE, SAVED_FACTS_KEY, SAVE_POLL_MS, SAVE_RUNNING_ABOUT_MS, SAVE_STOPPED_ABOUT_MS, SAVE_WAIT_MS, billOf, boatOffer, factsWith, forkStartWords, heldFrom, heldStateOf, parseSavedName, savedName, savedPrice, savedRefusal, startCostWords, type SavedFactsByName } from "./snapshots.ts";
 import { BOAT_KINDS, type BoatConfig, type BoatKind } from "./config.ts";
 import { BoatTemplates, BuildLeftRunning, CUA_READY, FAILED_BUILD_RETRY_MS, IDENTITY_RESET_KINDS, TEMPLATE_ROLE, TRIAL_ROLE, buildWaitWords, type TemplateDeps } from "./templates.ts";
@@ -347,7 +347,7 @@ export function ownerOf(sandbox: Sandbox): BoxOwner | null {
 
 export function powerOf(sandbox: Sandbox): PowerState {
   if (isRunning(sandbox.state) || isStarting(sandbox.state)) return "running";
-  if (isStopped(sandbox.state)) return "stopped";
+  if (isStopped(sandbox.state) || sandbox.state === "error") return "stopped";
   return "unknown";
 }
 
@@ -776,7 +776,7 @@ export class BoatBackend implements Backend {
     const sandbox = await this.#mine(guest, signal);
     const refused = savedRefusal(limits);
     const gone = sandbox ? null : `boat's sandbox for box ${guest.ref} is gone.`;
-    const moving = sandbox && !isRunning(sandbox.state) && sandbox.state !== "archived" ? `boat's sandbox ${sandbox.id} is ${sandbox.state}; try again once it has ${isStarting(sandbox.state) ? "started" : "stopped"}.` : null;
+    const moving = !sandbox || isRunning(sandbox.state) || sandbox.state === "archived" ? null : isUnread(sandbox.state) ? `boat gave no state for sandbox ${sandbox.id}; try again in a minute.` : `boat's sandbox ${sandbox.id} is ${sandbox.state}; try again once it has ${isStarting(sandbox.state) ? "started" : "stopped"}.`;
     const failed = sandbox?.state === "error" ? `boat says sandbox ${sandbox.id} failed${sandbox.error ? `: ${sandbox.error}` : "."}` : null;
     const takeWhy = refused ?? gone ?? failed;
     const saved = target && !refused ? await this.#api.savedSnapshot(target.ref, signal) : null;
@@ -1088,7 +1088,7 @@ export class BoatBackend implements Backend {
     for (const sandbox of all) {
       const found = stagingOf(sandbox.name, this.#owner.stagingMark);
       if (!found || Object.keys(sandbox.labels).length || this.#making.has(`${found.box}:${found.token}`)) continue;
-      const copied = all.some((each) => this.#owner.owns(each.labels) && each.labels[LABELS.box] === found.box && tokenOf(each) === found.token && each.state !== "error");
+      const copied = all.some((each) => this.#owner.owns(each.labels) && each.labels[LABELS.box] === found.box && tokenOf(each) === found.token && !failedOrUnread(each.state));
       const done = copied && (recordedGuests?.has(`bbbox-${found.box}-${found.token}`) ?? false);
       const abandoned = sandbox.createdAt !== null && this.#now() - sandbox.createdAt > STAGING_ABANDONED_MS;
       if (!done && !abandoned) continue;

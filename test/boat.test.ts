@@ -72,7 +72,7 @@ test("boat's answers read as sandboxes, an SSH reach through the IPv4 forward, a
   assert.equal(sandbox.createdAt, Date.parse("2030-01-01T00:00:00Z"));
   assert.equal(powerOf(sandbox), "stopped");
   assert.equal(powerOf({ ...sandbox, state: "cloning" }), "running");
-  assert.equal(powerOf({ ...sandbox, state: "error" }), "unknown");
+  assert.equal(powerOf({ ...sandbox, state: "error" }), "stopped");
   assert.deepEqual(reachFrom({ machineIp: "2001:db8::1", sshUser: "user", sshEndpoint: "203.0.113.10:22001", hostKey: "ssh-ed25519 AAAA" }), { host: "203.0.113.10", port: 22001, user: "user", hostKey: "ssh-ed25519 AAAA" });
   assert.deepEqual(reachFrom({ machineIp: "203.0.113.11", sshUser: "user", sshEndpoint: null, hostKey: "ssh-ed25519 AAAA" }), { host: "203.0.113.11", port: 22, user: "user", hostKey: "ssh-ed25519 AAAA" });
   assert.equal(knownHostsLine({ host: "203.0.113.10", port: 22001, user: "box", hostKey: "ssh-ed25519 AAAA" }), "[203.0.113.10]:22001 ssh-ed25519 AAAA");
@@ -227,6 +227,46 @@ test("stop is boat's stop, and start resumes the sandbox and pins its new host k
   assert.equal(made.ttlSeconds, 30 * 60);
   assert.deepEqual((await backend.transports(guest, "linux")).access?.ssh?.hostKeys, [`${made.host} ${made.hostKey}`]);
   assert.match(made.hostKey, /x$/);
+});
+
+test("a sandbox boat says failed reads as stopped, so a start that failed so leaves its box stopped, not starting", async () => {
+  const { fake, backend } = setup();
+  const guest = await backend.acquire(box("b1"), null, hooks().hooks, signal());
+  await backend.stop!(guest);
+  fake.resumesFailWith = "The machine did not boot.";
+  await assert.rejects(backend.start!(guest), /failed: The machine did not boot/);
+  assert.equal(fake.sandboxes.get(String(guest.data?.sandbox))?.state, "error");
+  assert.equal(await backend.power(guest), "stopped");
+  assert.equal((await backend.held()).find((held) => held.ref === guest.ref)?.power, "stopped");
+  assert.match((await backend.stopped(guest))?.reason ?? "", /boat says the sandbox failed: The machine did not boot/);
+});
+
+test("a sandbox answer with no state, or one bb-box does not know, reads as power unknown, so upkeep leaves its box as it is", async () => {
+  assert.equal(powerOf(sandboxFrom({ id: "s1" })), "unknown");
+  assert.equal(powerOf(sandboxFrom({ id: "s1", state: "rebooting" })), "unknown");
+  assert.equal(powerOf(sandboxFrom({ id: "s1", state: "error" })), "stopped");
+  const { fake, backend } = setup();
+  const guest = await backend.acquire(box("b1"), null, hooks().hooks, signal());
+  const sandbox = fake.sandboxes.get(String(guest.data?.sandbox))! as { state?: string };
+  delete sandbox.state;
+  assert.equal(await backend.power(guest), "unknown");
+  assert.equal((await backend.held()).find((held) => held.ref === guest.ref)?.power, "unknown");
+});
+
+test("a template whose sandbox boat gives no state for is not forked, and a box forks a template boat says is stopped", async () => {
+  const { fake, backend, templates } = setup();
+  fake.sandboxes.get(templates.linux!)!.state = "rebooting";
+  const usable = fake.add({ labels: { [LABELS.install]: "inst1", [LABELS.role]: TEMPLATE_ROLE, [LABELS.kind]: "linux", [LABELS.key]: "fp1" }, name: templateName("linux", "ready"), state: "archived", type: "default" });
+  const guest = await backend.acquire(box("b1"), null, hooks().hooks, signal());
+  assert.equal(fake.sandboxes.get(String(guest.data?.sandbox))?.forkedFrom, usable.id);
+});
+
+test("a wait for a sandbox that boat gives no state for says so, not that the sandbox is still in some state", async () => {
+  const fake = new FakeBoat();
+  let clock = 0;
+  const api = new BoatApi({ key: FAKE_BOAT_KEY, fetch: fake.fetch, now: () => clock, sleep: async (ms) => void (clock += ms) });
+  const sandbox = fake.add({ labels: {}, state: "rebooting" });
+  await assert.rejects(api.waitFor(sandbox.id, (each) => each.state === "archived", clock + 60_000), /boat gave no state for sandbox bx_\w+\.$/);
 });
 
 test("the upkeep renews the auto-stop of the running boxes BB Box holds, once it is near, and lets a sandbox no record names run out", async () => {
@@ -1149,4 +1189,19 @@ test("a box that becomes one of the user's machines held by a thread carries tha
   assert.deepEqual([(await backend.held())[0]!.owner?.threadId, (await backend.held())[0]!.owner?.name, (await backend.held())[0]!.owner?.usersMachine], ["operator", "build-1", false]);
   await backend.relabel(guest, { ...box("b1"), threadId: "thr_2", name: "build-1", usersMachine: true }, "build-1");
   assert.deepEqual([(await backend.held())[0]!.owner?.threadId, (await backend.held())[0]!.owner?.name, (await backend.held())[0]!.owner?.usersMachine], ["thr_2", "build-1", true]);
+});
+
+test("boat's template sets its base image's own Claude Code, Codex and Pi aside, so they never shadow the box user's (113)", () => {
+  const root = mkdtempSync(join(tmpdir(), "boat-tools-aside-"));
+  try {
+    const template = readFileSync(join(setupDir(), "boat", "template.sh"), "utf8");
+    const aside = /^set_boat_tools_aside\(\) \{\n[\s\S]*?\n\}\n/m.exec(template)![0].replaceAll("/usr/local/", `${root}/usr/local/`);
+    execFileSync("mkdir", ["-p", join(root, "usr/local/bin"), join(root, "src")]);
+    writeFileSync(join(root, "src", "pins.json"), JSON.stringify({ tools: [{ name: "gh", arch: "x86_64", links: { gh: "bin/gh" } }] }));
+    for (const command of ["claude", "codex", "pi", "gh", "kept"]) writeFileSync(join(root, "usr/local/bin", command), "#!/bin/sh\n", { mode: 0o755 });
+    execFileSync("bash", ["-euc", `${aside}set_boat_tools_aside`], { env: { ...process.env, src: join(root, "src") } });
+    assert.deepEqual(execFileSync("ls", [join(root, "usr/local/bin")], { encoding: "utf8" }).split("\n").filter(Boolean), ["kept"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
