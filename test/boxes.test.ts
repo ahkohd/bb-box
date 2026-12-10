@@ -4561,7 +4561,8 @@ test("a box that changes hands between listing every record and reading them is 
   };
   const listed = await world.boxes.all();
   assert.equal(moveOnce, false, "the box moved while all boxes were listed");
-  assert.deepEqual(listed.map((one) => [one.id, one.threadId]), [[box.id, "thr_two"], [other.id, THREAD]]);
+  const byId = (rows: string[][]) => [...rows].sort(([a], [b]) => a!.localeCompare(b!));
+  assert.deepEqual(byId(listed.map((one) => [one.id, one.threadId])), byId([[box.id, "thr_two"], [other.id, THREAD]]));
 });
 
 test("a transfer queued behind another transfer of the same box is refused, saying who holds it now", async () => {
