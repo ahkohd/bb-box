@@ -945,22 +945,35 @@ replace_agent_clis() {
   done
 }
 
+refresh_home() {
+  id=$1 home=$(home_of "$1") uid=$(slot_uid "$1")
+  [ -f "$SLOT_HOME/.zshenv" ] && [ -d "$home" ] && [ ! -L "$home" ] && [ ! -L "$home/.zshenv" ] || return 1
+  replace_agent_clis "$SLOT_HOME" "$home" || return 1
+  { cat "$SLOT_HOME/.zshenv" && slot_ports_line "$id"; } | put "$home/.zshenv" || return 1
+  for owned in .zshenv .local .codex; do
+    [ ! -e "$home/$owned" ] || chown -R "$uid:20" "$home/$owned" || return 1
+  done
+}
+
 refresh_homes() {
   [ $# -eq 0 ] || quit 2 "usage: device-host refresh-homes"
   lock_host 60
+  left=0
   for id in $(slot_ids); do
     case $(state "$id" is) in ready | making) ;; *) continue ;; esac
-    [ ! -e "$(slot_dir "$id")/claim" ] && user_made "$id" 2>/dev/null || continue
-    home=$(home_of "$id") uid=$(slot_uid "$id")
-    [ -f "$SLOT_HOME/.zshenv" ] && [ -d "$home" ] && [ ! -L "$home" ] && [ ! -L "$home/.zshenv" ] && replace_agent_clis "$SLOT_HOME" "$home" &&
-      { cat "$SLOT_HOME/.zshenv" && slot_ports_line "$id"; } | put "$home/.zshenv" ||
-      fail "Could not give slot $id's user the agent CLIs in $SLOT_HOME. Run it again."
-    for owned in .zshenv .local .codex; do
-      [ ! -e "$home/$owned" ] || chown -R "$uid:20" "$home/$owned" || fail "Could not give slot $id's user its agent CLIs. Run it again."
-    done
-    echo "refreshed=$id"
+    if ! user_made "$id" 2>/dev/null; then
+      [ ! -e "$(home_of "$id")" ] && [ ! -L "$(home_of "$id")" ] && continue
+      echo "Slot $id's user is still being made, so its home may have the old agent CLIs." >&2
+      left=1
+    elif refresh_home "$id"; then
+      echo "refreshed=$id"
+    else
+      echo "Could not give slot $id's user the agent CLIs in $SLOT_HOME." >&2
+      left=1
+    fi
   done
   unlock_host
+  [ "$left" = 0 ] || exit 1
 }
 
 keep_app() {

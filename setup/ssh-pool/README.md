@@ -245,9 +245,12 @@ It takes the same options as `setup.sh`, except `--reset-hook`.
   The Mac's waiting box user and its spare iOS slots, ready or being made,
   get the new ones when the setup ends. Then the setup removes the copies an
   older setup put in `/usr/local/lib/bb-box`, unless a box holds the Mac or
-  an iOS slot, or waits for a slot, or the helper cannot say: a box's user
-  may still run them, so they stay, and the setup says why and to run it
-  again once no box holds either
+  an iOS slot, or waits for a slot, or the helper cannot say, or a spare
+  slot's user was still being made: a box's user may still run them, so
+  they stay, and the setup says why and when to run it again. A slots'
+  helper from an older setup cannot give spare slots the new copies: copy
+  the whole setup folder to the Mac, with Xcode in `/Applications`, and run
+  the setup again to update it
 - adds a launch daemon that clears BB's lock and PID files in box homes at
   boot
 - keeps the Mac awake, starts it after a power failure, and turns off

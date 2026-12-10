@@ -1,13 +1,13 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { EXIT as MACHINE_EXIT, parseStatus } from "../src/backends/ssh-pool/protocol.ts";
 import { DEVICE_HOST_EXITS as EXIT } from "../src/backends/tart/device-host.ts";
-import { fakeDeviceHost, LIST, RUNTIME, type FakeDeviceHost } from "./fake-device-host.ts";
+import { fakeDeviceHost, inHelper, LIST, RUNTIME, type FakeDeviceHost } from "./fake-device-host.ts";
 import { tempDir } from "./helpers.ts";
 
 const IOS = fileURLToPath(new URL("../setup/tart/ios/", import.meta.url));
@@ -77,24 +77,12 @@ test("machine slot keep-app copies BB's app from the home of the user who runs i
   assert.equal(host.file("/usr/local/share/bb-box/slot-home/.bb-machines/bb.example.com/host-artifact.sha256"), `${digest}\n`);
 });
 
-function internal(host: FakeDeviceHost): (script: string) => void {
-  const helper = readFileSync(join(host.root, "../host/device-host"), "utf8");
-  const dispatch = "\ncase $verb in\n";
-  const path = join(host.root, "../host/device-host-internal");
-  writeFileSync(path, helper.replace(dispatch, `\n"$verb" "$@"\nexit $?${dispatch}`), { mode: 0o755 });
-  return (script) => {
-    const result = spawnSync("/bin/sh", [path, "eval", script], { encoding: "utf8", env: { ...host.env } });
-    assert.equal(result.status, 0, result.stderr);
-  };
-}
-
 test("refresh-homes gives the spare slots' users the slots' home agent CLIs and .zshenv, replacing what they had, and leaves the slots boxes hold or wait for as they are (111)", () => {
   const host = opened();
   const [ready, making, held, releasing] = [made(host), made(host), made(host), made(host)];
   assert.equal(host.run(["claim", held], SLOT_CLAIM()).status, 0);
-  const inHelper = internal(host);
-  inHelper(`set_state ${making} is=making step=device`);
-  inHelper(`set_state ${releasing} is=releasing box=box_r`);
+  inHelper(host, `set_state ${making} is=making step=device`);
+  inHelper(host, `set_state ${releasing} is=releasing box=box_r`);
 
   const slotHome = join(host.root, "usr/local/share/bb-box/slot-home");
   const pi = ".local/lib/node_modules/@earendil-works/pi-coding-agent";
@@ -133,6 +121,93 @@ test("refresh-homes gives the spare slots' users the slots' home agent CLIs and 
     assert.ok(existsSync(join(home(id), pi, "old.js")));
   }
   assert.equal(host.file(`/Users/bbd-${held}/.zshenv`), zshenvBefore);
+});
+
+const SLOT_HOME = "usr/local/share/bb-box/slot-home";
+
+function slotHomeWithClaude(host: FakeDeviceHost): void {
+  const slotHome = join(host.root, SLOT_HOME);
+  mkdirSync(join(slotHome, ".local/share/claude/versions"), { recursive: true });
+  mkdirSync(join(slotHome, ".local/bin"), { recursive: true });
+  writeFileSync(join(slotHome, ".local/share/claude/versions/2.1.283"), "new claude\n");
+  symlinkSync("../share/claude/versions/2.1.283", join(slotHome, ".local/bin/claude"));
+}
+
+const slotHomeOf = (host: FakeDeviceHost, id: string) => join(host.root, "Users", `bbd-${id}`);
+const COULD_NOT_REFRESH = (host: FakeDeviceHost, id: string) => `Could not give slot ${id}'s user the agent CLIs in ${host.root}/${SLOT_HOME}.`;
+
+test("refresh-homes reports a spare whose user is still being made, and refuses a home, .zshenv or folder on the way that is a link, so setup-mac.sh keeps the old copies (111)", () => {
+  const host = opened();
+  const [fine, linkedHome, linkedZshenv, linkedShare] = [made(host), made(host), made(host), made(host)];
+  inHelper(host, 'lock_host 60; echo 21 | put "$HOST/generation"; new_slot 20 8 "" host ""; new_slot 21 9 "" host ""');
+  mkdirSync(slotHomeOf(host, "20"));
+  slotHomeWithClaude(host);
+
+  const outside = join(host.root, "../outside");
+  mkdirSync(join(outside, "share"), { recursive: true });
+  renameSync(slotHomeOf(host, linkedHome), join(outside, "home"));
+  symlinkSync(join(outside, "home"), slotHomeOf(host, linkedHome));
+  writeFileSync(join(outside, "zshenv"), "theirs\n");
+  rmSync(join(slotHomeOf(host, linkedZshenv), ".zshenv"));
+  symlinkSync(join(outside, "zshenv"), join(slotHomeOf(host, linkedZshenv), ".zshenv"));
+  mkdirSync(join(slotHomeOf(host, linkedShare), ".local"), { recursive: true });
+  symlinkSync(join(outside, "share"), join(slotHomeOf(host, linkedShare), ".local/share"));
+
+  const refresh = host.run(["refresh-homes"]);
+  assert.equal(refresh.status, 1, refresh.stderr);
+  assert.equal(refresh.stdout, `refreshed=${fine}\n`);
+  assert.deepEqual(refresh.stderr.split("\n").filter(Boolean).sort(), [
+    ...[linkedHome, linkedZshenv, linkedShare].map((id) => COULD_NOT_REFRESH(host, id)),
+    "Slot 20's user is still being made, so its home may have the old agent CLIs.",
+  ].sort(), "slot 21, whose home is not made yet, copies the new slots' home when it is");
+  assert.equal(existsSync(join(outside, "home/.local/share/claude")), false, "nothing is copied through a linked home");
+  assert.equal(readFileSync(join(outside, "zshenv"), "utf8"), "theirs\n", "or a linked .zshenv");
+  assert.deepEqual(readdirSync(join(outside, "share")), [], "or a linked folder on the way");
+  assert.equal(readlinkSync(join(slotHomeOf(host, fine), ".local/bin/claude")), "../share/claude/versions/2.1.283");
+});
+
+test("refresh-homes exits 1, naming the slot, when it cannot copy the agent CLIs into a spare's home (111)", () => {
+  const host = opened();
+  const ready = made(host);
+  slotHomeWithClaude(host);
+  host.flag("cp-fails-for", true, `/${SLOT_HOME}/.local/share/claude`);
+  const refresh = host.run(["refresh-homes"]);
+  assert.deepEqual([refresh.status, refresh.stdout], [1, ""]);
+  assert.ok(refresh.stderr.endsWith(`\n${COULD_NOT_REFRESH(host, ready)}\n`), refresh.stderr);
+});
+
+function lockWaiter(pid: number): boolean {
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const parent = /^PPid:\s+(\d+)$/m.exec(readFileSync(`/proc/${entry}/status`, "utf8"))?.[1];
+      if (Number(parent) === pid && readFileSync(`/proc/${entry}/cmdline`, "utf8").includes("flock")) return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+
+test("refresh-homes waits for the host's lock, so a spare a claim takes meanwhile is left as its box has it (111)", async () => {
+  const host = opened();
+  const ready = made(host);
+  slotHomeWithClaude(host);
+  const holder = spawn("perl", ["-e", 'use Fcntl ":flock"; $| = 1; open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; print "held\n"; <STDIN>;', join(host.root, HOST, "lock")], { stdio: ["pipe", "pipe", "inherit"] });
+  await new Promise((resolve) => holder.stdout.once("data", resolve));
+  const refresh = spawn("/bin/sh", [join(host.root, "../host/device-host"), "refresh-homes"], { env: { ...host.env } });
+  let out = "";
+  refresh.stdout.on("data", (chunk) => (out += chunk));
+  refresh.stderr.on("data", (chunk) => (out += chunk));
+  const exited = new Promise<number | null>((resolve) => refresh.once("exit", resolve));
+  let done = false;
+  void exited.then(() => (done = true));
+  await host.until("refresh-homes waits for the lock or ends", () => done || lockWaiter(refresh.pid!));
+  inHelper(host, `set_state ${ready} is=held box=box_a`);
+  holder.stdin.end();
+  assert.equal(await exited, 0, out);
+  assert.equal(out, "", "the held slot is not refreshed");
+  assert.equal(existsSync(join(slotHomeOf(host, ready), ".local/bin/claude")), false, "its box's home is left as it is");
 });
 
 test("a kept host, as the pool's Mac is, starts closed with no carried slots, holds no ports until BB Box opens it, and opens with the settings BB Box gives", () => {
@@ -215,7 +290,7 @@ test("close refuses while a slot is held or a box waits, and otherwise removes t
 
 test("a spare being made when the host closes is removed once its step ends", async () => {
   const host = opened();
-  internal(host)('lock_host 60; echo 7 | put "$HOST/generation"; new_slot 7 0 "" host ""');
+  inHelper(host, 'lock_host 60; echo 7 | put "$HOST/generation"; new_slot 7 0 "" host ""');
   assert.equal(host.slot("7")?.is, "making");
   assert.equal(host.run(["close"], "install=inst_a\n").status, 0, "a spare being made keeps no box");
   const carried = host.run(["continue", "7"]);
@@ -303,7 +378,7 @@ test("mac-ios.sh installs idb_companion from its pin, the slots' helper and home
   const list = readFileSync(join(IOS, "slim", `${LIST}.txt`), "utf8").split("\n").filter(Boolean);
   const seed = host.file(`/usr/local/share/bb-box/ios/${LIST}.disabled.plist`)!;
   assert.equal((seed.match(/<true\/>/g) ?? []).length, list.length, "every label of the list off");
-  assert.match(host.file("/usr/local/share/bb-box/slot-home/.zshenv")!, /path_helper/);
+  assert.ok(existsSync(join(host.root, "usr/local/share/bb-box/slot-home")), "the slots' home, which setup-mac.sh fills");
   assert.deepEqual(host.devices("bbbox-admin"), {}, "the admin user's devices are deleted once the seed is kept");
   assert.equal(host.file(`${HOST}/kept`), "", "set up as a kept host");
   assert.match(host.file(`${HOST}/closed`)!, /^since=/, "closed until BB Box opens it");

@@ -494,6 +494,10 @@ case $tool in
   node) echo v24.9.0 ;;
   npm)
     [ "${1:-}" = install ] || exit 0
+    if flag npm-fails; then
+      echo "npm error code E500" >&2
+      exit 1
+    fi
     prefix='' package=''
     while [ $# -gt 0 ]; do
       case $1 in --prefix | --cache) [ "$1" != --prefix ] || prefix=$2; shift ;; *.tgz) package=$1 ;; esac
@@ -533,6 +537,11 @@ case $tool in
       shift
     done
     fixture=$F/flags/${url##*/}
+    if flag curl-fails-for && [ "${url##*/}" = "$(cat "$F/flags/curl-fails-for")" ]; then
+      [ -z "$out" ] || : >"$out"
+      echo "curl: (22) The requested URL returned error: 404" >&2
+      exit 22
+    fi
     [ -n "$url" ] && [ -f "$fixture" ] || fixture=$F/flags/cua.tgz
     if [ -n "$out" ]; then cp "$fixture" "$out"; else cat "$F/flags/install.sh"; fi
     ;;
@@ -551,9 +560,22 @@ case $tool in
   ditto) cp -R "$1" "$2" ;;
   diskutil) printf '   Device Node:              %s\n   Type (Bundle):             %s\n' "${2:-}" "$(cat "$F/flags/homes-fs" 2>/dev/null || echo apfs)" ;;
   cp)
+    case ${1:-} in -Rc) shift && set -- -c -R "$@" ;; esac
+    eval "source=\${$(($# - 1))}"
+    if flag cp-fails-for && [ "$source" = "$R$(cat "$F/flags/cp-fails-for")" ]; then
+      echo "cp: $source: Input/output error" >&2
+      exit 1
+    fi
     if [ "${1:-}" = -c ]; then
       shift
       ! flag no-clonefile || { echo "cp: $2: clonefile failed: Operation not supported" >&2; exit 1; }
+      if flag clone-waits-for && [ "$source" = "$R$(cat "$F/flags/clone-waits-for")" ]; then
+        /bin/cp "$@"
+        : >"$F/cloning"
+        waited=0
+        while [ ! -e "$F/clone-go" ] && [ "$waited" -lt 600 ]; do sleep 0.1 && waited=$((waited + 1)); done
+        exit 0
+      fi
       if flag slow-clonefile; then
         /bin/cp "$@"
         : >"$F/cloning"

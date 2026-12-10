@@ -244,7 +244,7 @@ if ! grep -q "\"version\": *\"$PI_VERSION\"" "$pi_package/package.json" 2>/dev/n
   download=$(pinned_download pi "$PI_VERSION" "$PI_SHA256" \
     "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-$PI_VERSION.tgz") || exit 1
   npm install -g --prefix "$template/.local" --cache "$(dirname "$download")/npm-cache" --ignore-scripts --no-fund --no-audit --no-update-notifier --loglevel=error "$download" >/dev/null ||
-    die "npm could not install pi $PI_VERSION in the box users' home template."
+    { rm -rf "$(dirname "$download")"; die "npm could not install pi $PI_VERSION in the box users' home template."; }
   rm -rf "$(dirname "$download")"
 fi
 [ -e "$template/.local/bin/pi" ] || die "npm did not install pi in the box users' home template."
@@ -375,16 +375,27 @@ elif [ "$xcode" = yes ]; then
 fi
 
 slot_home=$ROOT$SHARE/slot-home
+staged=$ROOT$SHARE/.slot-home-staged
+AGENT_CLI_HOMES=".local .codex"
+copy_tree() { cp -Rc "$1" "$2" 2>/dev/null || { rm -rf "$2" && cp -R "$1" "$2"; }; }
 spares_refreshed=yes
 if [ -d "$slot_home" ]; then
-  install -m 0644 "$here/mac-home/.zshenv" "$slot_home/.zshenv"
-  for agent_clis in .local .codex; do
-    rm -rf "${slot_home:?}/$agent_clis"
-    [ ! -d "$template/$agent_clis" ] || cp -Rc "$template/$agent_clis" "$slot_home/" 2>/dev/null ||
-      { rm -rf "${slot_home:?}/$agent_clis" && cp -R "$template/$agent_clis" "$slot_home/"; } || die "Could not copy the agent CLIs into the iOS slots' home."
+  rm -rf "$staged" && mkdir -p "$staged/new" "$staged/old" || die "Could not stage the agent CLIs for the iOS slots' home in $staged."
+  for part in $AGENT_CLI_HOMES; do
+    copy_tree "$template/$part" "$staged/new/$part" || die "Could not copy the agent CLIs into the iOS slots' home."
   done
-  chmod -R a+rX "$slot_home"
-  [ ! -f "$ROOT$LIBEXEC/device-host" ] || /bin/sh "$ROOT$LIBEXEC/device-host" refresh-homes </dev/null >/dev/null || spares_refreshed=no
+  install -m 0644 "$here/mac-home/.zshenv" "$staged/new/.zshenv"
+  for part in $AGENT_CLI_HOMES; do
+    { [ ! -e "$slot_home/$part" ] || mv "$slot_home/$part" "$staged/old/$part"; } && mv "$staged/new/$part" "$slot_home/$part" ||
+      die "Could not move the new agent CLIs into the iOS slots' home."
+  done
+  mv -f "$staged/new/.zshenv" "$slot_home/.zshenv" || die "Could not move the new .zshenv into the iOS slots' home."
+  rm -rf "$staged"
+  if [ -f "$ROOT$LIBEXEC/device-host" ]; then
+    refreshed=0
+    /bin/sh "$ROOT$LIBEXEC/device-host" refresh-homes </dev/null >/dev/null || refreshed=$?
+    case $refreshed in 0) ;; 2) spares_refreshed=old-helper ;; *) spares_refreshed=no ;; esac
+  fi
 fi
 
 "$ROOT$LIBEXEC/machine" init >/dev/null || die "The helper could not make the first box user. Fix what it says above, then run setup-mac.sh again."
@@ -399,6 +410,7 @@ probed() { printf '%s\n' "$snapshots" | sed -n "s/^snapshot\.$1=//p" | head -n 1
 [ -z "$(probed left)" ] || warn "The snapshot probe could not remove its trial, which leaves $(probed left | sed 's/ /, /g'). As root, delete each file there with rm, then its folder with rmdir."
 generation=$(value generation)
 
+RUN_AGAIN_WHEN_FREE="Run setup-mac.sh again once no box holds the Mac or one of its iOS slots, to remove them."
 root_owned_agent_clis() {
   for tool in claude-code codex pi; do
     for old in "$ROOT/usr/local/lib/bb-box/$tool"-[0-9]*; do [ ! -d "$old" ] || echo "$old"; done
@@ -407,21 +419,23 @@ root_owned_agent_clis() {
 slot_count() { value "slots.$1" | grep -x '[0-9][0-9]*' || :; }
 who_may_run_old_agent_clis() {
   case $(value marker) in
-    '') echo "the helper could not say whether a box holds this Mac" && return ;;
+    '') echo "the helper could not say whether a box holds this Mac. $RUN_AGAIN_WHEN_FREE" && return ;;
     none) ;;
-    resetting) echo "the Mac is still resetting after the box it was lent to" && return ;;
-    *) echo "a box holds this Mac, and its user may run them" && return ;;
+    resetting) echo "the Mac is still resetting after the box it was lent to. $RUN_AGAIN_WHEN_FREE" && return ;;
+    *) echo "a box holds this Mac, and its user may run them. $RUN_AGAIN_WHEN_FREE" && return ;;
   esac
   [ -e "$ROOT/var/db/bb-box/host/kept" ] || return 0
   held=$(slot_count held) releasing=$(slot_count releasing) waiting=$(slot_count waiting)
   if [ -z "$held" ] || [ -z "$releasing" ] || [ -z "$waiting" ]; then
-    echo "the slots' helper could not say whether a box holds one of the Mac's iOS slots"
+    echo "the slots' helper could not say whether a box holds one of the Mac's iOS slots. $RUN_AGAIN_WHEN_FREE"
   elif [ "$held" != 0 ] || [ "$releasing" != 0 ]; then
-    echo "a box holds one of the Mac's iOS slots, and its user may run them"
+    echo "a box holds one of the Mac's iOS slots, and its user may run them. $RUN_AGAIN_WHEN_FREE"
   elif [ "$waiting" != 0 ]; then
-    echo "a box waits for one of the Mac's iOS slots"
+    echo "a box waits for one of the Mac's iOS slots. $RUN_AGAIN_WHEN_FREE"
+  elif [ "$spares_refreshed" = old-helper ]; then
+    echo "the slots' helper is older than this setup and cannot give its spare slots the new copies. Copy the whole setup folder to the Mac, check that Xcode is in /Applications, then run setup-mac.sh again to update the helper and remove them."
   elif [ "$spares_refreshed" = no ]; then
-    echo "the slots' helper could not give its spare slots the new copies"
+    echo "the slots' helper could not give each spare slot the new copies, as it says above. Run setup-mac.sh again once its spare slots are ready, to remove them."
   fi
 }
 if [ -n "$(root_owned_agent_clis)" ]; then
@@ -432,7 +446,7 @@ if [ -n "$(root_owned_agent_clis)" ]; then
       case "$(readlink "$ROOT/usr/local/bin/$cli" 2>/dev/null)" in /usr/local/lib/bb-box/*) rm -f "$ROOT/usr/local/bin/$cli" ;; esac
     done
   else
-    warn "The old copies of Claude Code, Codex and Pi in /usr/local/lib/bb-box stay, as $why. Run setup-mac.sh again once no box holds the Mac or one of its iOS slots, to remove them."
+    warn "The old copies of Claude Code, Codex and Pi in /usr/local/lib/bb-box stay, as $why"
   fi
 fi
 

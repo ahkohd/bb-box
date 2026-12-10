@@ -627,7 +627,7 @@ make_user() {
   home=$ROOT/Users/$user
   [ -d "$home" ] || createhomedir -c -u "$user" >/dev/null 2>&1
   [ -d "$home" ] || return 1
-  if [ -d "$TEMPLATE" ]; then cp -R "$TEMPLATE/." "$home/" || return 1; fi
+  if [ -d "$TEMPLATE" ]; then cp -Rc "$TEMPLATE/." "$home/" 2>/dev/null || cp -R "$TEMPLATE/." "$home/" || return 1; fi
   # No screen saver. The setting is per Mac, in a file named for its hardware UUID.
   uuid=$(ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | sed -n 's/.*"IOPlatformUUID" = "\([^"]*\)".*/\1/p')
   [ -n "$uuid" ] || return 1
@@ -682,7 +682,8 @@ replace_agent_clis() {
 
 home_from_template_again() {
   home=$ROOT/Users/$1
-  [ -d "$TEMPLATE" ] && [ -d "$home" ] && [ ! -L "$home" ] && [ ! -L "$home/.zshenv" ] || return 0
+  [ -d "$TEMPLATE" ] || return 0
+  [ ! -L "$home" ] && [ -d "$home" ] && [ ! -L "$home/.zshenv" ] || return 1
   replace_agent_clis "$TEMPLATE" "$home" || return 1
   [ ! -f "$TEMPLATE/.zshenv" ] || cp "$TEMPLATE/.zshenv" "$home/.zshenv" || return 1
   for owned in .zshenv .local .codex; do

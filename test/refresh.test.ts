@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { pinsDigest, type ImageRecord } from "../src/backends/images.ts";
@@ -1011,6 +1011,53 @@ test("home-tools.ps1 stops only the running claude.exe in the box user's .local\
   assert.deepEqual(ran, { claude: true, uv: false }, "claude.exe is stopped, and uv, which also lives there, keeps running");
   assert.equal(readFileSync(join(bin, "claude.exe"), "utf8"), "the new claude\n");
   assert.equal(readFileSync(join(root, "profile", ".local", "share", "claude", "versions", "2.1.283"), "utf8"), "the new claude\n");
+});
+
+test("home-tools.ps1 stops only Pi's own running programs before npm replaces Pi, not the other global packages' programs", (t) => {
+  if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
+  const root = tempDir("home-tools-pi");
+  const prefix = join(root, "roaming", "npm");
+  const sleeper = execFileSync("sh", ["-c", "command -v sleep"], { encoding: "utf8" }).trim();
+  const programs = { pi: join(prefix, "node_modules", "@earendil-works", "pi-coding-agent", "bin", "helper.exe"), other: join(prefix, "node_modules", "@openai", "codex", "bin", "codex.exe") };
+  for (const program of Object.values(programs)) {
+    mkdirSync(dirname(program), { recursive: true });
+    copyFileSync(sleeper, program);
+  }
+  const npm = join(root, "npm");
+  writeFileSync(npm, `#!/bin/sh\n[ "$1" = install ] || exit 0\n: >'${join(prefix, "pi.cmd")}'\n`, { mode: 0o755 });
+  mkdirSync(join(root, "tmp"));
+  const harness = [
+    "$ErrorActionPreference = 'Stop'",
+    "$tokens = $null; $errors = $null",
+    "$ast = [Management.Automation.Language.Parser]::ParseFile($env:HOME_TOOLS, [ref]$tokens, [ref]$errors)",
+    "if ($errors.Count) { throw ($errors -join '; ') }",
+    "foreach ($node in $ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) { . ([scriptblock]::Create($node.Extent.Text)) }",
+    "$UserBinOf = @{ 'pi' = Join-Path $env:APPDATA 'npm' }",
+    "$Npm = $env:FAKE_NPM; $File = 'pi-coding-agent-0.87.1.tgz'; $Version = '0.87.1'",
+    "$pi = Start-Process -FilePath $env:PI_PROGRAM -ArgumentList 300 -PassThru",
+    "$other = Start-Process -FilePath $env:OTHER_PROGRAM -ArgumentList 300 -PassThru",
+    "Start-Sleep -Milliseconds 300",
+    "Install-NpmGlobal | Out-Null",
+    "$pi.WaitForExit(5000) | Out-Null",
+    "@{ pi = $pi.HasExited; other = $other.HasExited } | ConvertTo-Json -Compress",
+    "Stop-Process -Id $other.Id -Force",
+  ].join("\n");
+  const ran = JSON.parse(
+    execFileSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", harness], {
+      env: { ...process.env, APPDATA: join(root, "roaming"), TMPDIR: join(root, "tmp"), FAKE_NPM: npm, PI_PROGRAM: programs.pi, OTHER_PROGRAM: programs.other, HOME_TOOLS: join(SETUP, "windows", "home-tools.ps1") },
+      encoding: "utf8",
+    }).trim(),
+  ) as { pi: boolean; other: boolean };
+  assert.deepEqual(ran, { pi: true, other: false }, "Pi's program is stopped, and another global package's keeps running");
+});
+
+test("GitHub's node tests run the Windows scripts under the PowerShell that Windows images pin, with its telemetry off", () => {
+  const pins = JSON.parse(readFileSync(join(SETUP, "windows", "pins.json"), "utf8")) as { tools: { name: string; arch: string; version: string }[] };
+  const pinned = pins.tools.find((tool) => tool.name === "pwsh" && tool.arch === "x86_64")?.version;
+  const workflow = readFileSync(fileURLToPath(new URL("../.github/workflows/test.yml", import.meta.url)), "utf8");
+  const used = [...workflow.matchAll(/PowerShell\/releases\/download\/v([^/]+)\/powershell-([^-]+)-linux-x64\.tar\.gz/g)].map((match) => [match[1], match[2]]);
+  assert.deepEqual(used, [[pinned, pinned]]);
+  assert.match(workflow, /^ {6}POWERSHELL_TELEMETRY_OPTOUT: "1"$/m);
 });
 
 test("windows-arm64-desktop refresh does not stage Proxmox boot.ps1", async () => {

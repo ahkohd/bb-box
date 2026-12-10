@@ -42,6 +42,7 @@ export interface FakeMacos {
   start(args: readonly string[]): ChildProcess;
   /** Runs setup-mac.sh, as root through sudo by `sudoUser`. */
   setup(args: readonly string[], sudoUser?: string): Run;
+  startSetup(args: readonly string[], sudoUser?: string): ChildProcess;
   /** A file under the Mac's disk, such as /var/db/bb-box/generation, or null when it is missing. */
   file(path: string): string | null;
   /** A user's attributes, or null when there is no such user. */
@@ -138,6 +139,7 @@ export function fakeMacos(options: { template?: boolean; settings?: Readonly<Rec
     helper: (args, input = "") => run(join(pool, "machine-mac.sh"), args, input),
     start: (args) => spawn("/bin/sh", [join(pool, "machine-mac.sh"), ...args], { env, stdio: "ignore", detached: true }),
     setup: (args, sudoUser = "person") => run(join(pool, "setup-mac.sh"), args, "", { SUDO_USER: sudoUser }),
+    startSetup: (args, sudoUser = "person") => spawn("/bin/sh", [join(pool, "setup-mac.sh"), ...args], { env: { ...env, SUDO_USER: sudoUser }, stdio: ["ignore", "pipe", "pipe"] }),
     file: (path) => read(join(root, path)),
     user(name) {
       const record = join(state, "users", name);

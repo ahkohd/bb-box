@@ -16,7 +16,8 @@ $UserBinOf = @{
 $Npm = 'C:\Program Files\nodejs\npm.cmd'
 
 function Stop-ProgramsIn($dir) {
-  Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith("$dir\", 'OrdinalIgnoreCase') } | Stop-Process -Force
+  $within = $dir.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+  Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($within, 'OrdinalIgnoreCase') } | Stop-Process -Force
 }
 
 function Stop-Program($path) {
@@ -73,7 +74,8 @@ function Install-NpmGlobal {
   $prefix = $UserBinOf['pi']
   & $Npm config set prefix $prefix --location=user | Out-Host
   if ($LASTEXITCODE) { throw "npm could not set the box user's prefix (exit $LASTEXITCODE)" }
-  Stop-ProgramsIn $prefix
+  $package = Join-Path $prefix 'node_modules\@earendil-works\pi-coding-agent'
+  Stop-ProgramsIn $package
   $cache = Join-Path ([IO.Path]::GetTempPath()) "bb-box-npm-cache.$PID"
   try {
     & $Npm install -g --cache $cache --ignore-scripts --no-fund --no-audit --no-update-notifier --loglevel=error $File | Out-Host
@@ -82,7 +84,7 @@ function Install-NpmGlobal {
     Remove-Item -LiteralPath $cache -Recurse -Force -ErrorAction SilentlyContinue
   }
   if (-not (Test-Path -LiteralPath (Join-Path $prefix 'pi.cmd'))) { throw "npm did not install pi.cmd in $prefix" }
-  Join-Path $prefix 'node_modules\@earendil-works\pi-coding-agent'
+  $package
 }
 
 function Set-FirstOnUserPath($dir) {

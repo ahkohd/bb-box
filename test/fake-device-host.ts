@@ -112,10 +112,15 @@ export function fakeDeviceHost(options: { slim?: boolean; template?: boolean } =
     const result = spawnSync("/bin/sh", [machineHelper, ...args], { input, encoding: "utf8", env, timeout: 60_000 });
     return { status: result.status, stdout: result.stdout, stderr: result.stderr };
   };
+  const setup = (args: readonly string[], sudoUser = "person"): Run => {
+    const result = spawnSync("/bin/sh", [join(dir, "pool", "setup-mac.sh"), ...args], { encoding: "utf8", env: { ...env, SUDO_USER: sudoUser }, timeout: 60_000 });
+    return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+  };
   return {
     ...mac,
     run,
     machine,
+    setup,
     env,
     machineHelper,
     status,
@@ -138,4 +143,13 @@ export function fakeDeviceHost(options: { slim?: boolean; template?: boolean } =
       }
     },
   };
+}
+
+export function inHelper(host: FakeDeviceHost, script: string): void {
+  const helper = readFileSync(join(host.root, "../host/device-host"), "utf8");
+  const dispatch = "\ncase $verb in\n";
+  const path = join(host.root, "../host/device-host-internal");
+  writeFileSync(path, helper.replace(dispatch, `\n"$verb" "$@"\nexit $?${dispatch}`), { mode: 0o755 });
+  const result = spawnSync("/bin/sh", [path, "eval", script], { encoding: "utf8", env: { ...host.env } });
+  assert.equal(result.status, 0, result.stderr);
 }
