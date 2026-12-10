@@ -346,6 +346,10 @@ case $tool in
     [ "$1" != -h ] || shift
     owner=$(uid_of "${1%%:*}")
     shift
+    if [ "$deep" = yes ] && flag library-refuses-chown && /usr/bin/find "$@" -path '*/Library/*' 2>/dev/null | grep -q .; then
+      echo "chown: $*: Operation not permitted" >&2
+      exit 1
+    fi
     own "$owner" "$deep" "$@"
     ;;
 
@@ -488,7 +492,26 @@ case $tool in
   date) if [ "${1:-}" = +%s ] && [ -e "$F/clock" ]; then cat "$F/clock"; else exec /bin/date "$@"; fi ;;
   shutdown) ;;
   node) echo v24.9.0 ;;
-  npm | git | gh | brew | pmset | softwareupdate | mdutil | xcodebuild | DevToolsSecurity | open | dsmemberutil) ;;
+  npm)
+    [ "${1:-}" = install ] || exit 0
+    if flag npm-fails; then
+      echo "npm error code E500" >&2
+      exit 1
+    fi
+    prefix='' package=''
+    while [ $# -gt 0 ]; do
+      case $1 in --prefix | --cache) [ "$1" != --prefix ] || prefix=$2; shift ;; *.tgz) package=$1 ;; esac
+      shift
+    done
+    [ -n "$prefix" ] && [ -n "$package" ] || exit 0
+    manifest=$(tar -xzOf "$package" package/package.json)
+    name=$(printf '%s\n' "$manifest" | sed -n 's/^ *"name": *"\([^"]*\)".*/\1/p')
+    bin=$(printf '%s\n' "$manifest" | sed -n 's/^ *"bin": *{ *"\([^"]*\)": *"\([^"]*\)".*/\1 \2/p')
+    rm -rf "${prefix:?}/lib/node_modules/$name" && mkdir -p "$prefix/lib/node_modules/$name" "$prefix/bin"
+    tar -xzf "$package" -C "$prefix/lib/node_modules/$name" --strip-components 1
+    ln -sfn "../lib/node_modules/$name/${bin#* }" "$prefix/bin/${bin%% *}"
+    ;;
+  git | gh | brew | pmset | softwareupdate | mdutil | xcodebuild | DevToolsSecurity | open | dsmemberutil) ;;
   # xcode-select -p chooses the Xcode in /Applications, or the Command Line Tools without one.
   xcode-select)
     [ "${1:-}" = -p ] || exit 0
@@ -514,12 +537,18 @@ case $tool in
       shift
     done
     fixture=$F/flags/${url##*/}
+    if flag curl-fails-for && [ "${url##*/}" = "$(cat "$F/flags/curl-fails-for")" ]; then
+      [ -z "$out" ] || : >"$out"
+      echo "curl: (22) The requested URL returned error: 404" >&2
+      exit 22
+    fi
     [ -n "$url" ] && [ -f "$fixture" ] || fixture=$F/flags/cua.tgz
     if [ -n "$out" ]; then cp "$fixture" "$out"; else cat "$F/flags/install.sh"; fi
     ;;
   shasum)
-    cat >/dev/null
-    ! flag bad-sha
+    checked=$(cat)
+    ! flag bad-sha || exit 1
+    ! { flag bad-sha-of && [ "${checked##*/}" = "$(cat "$F/flags/bad-sha-of")" ]; }
     ;;
   # hdiutil attach ... -mountpoint <dir> <image>: the image is a tar of what it holds. detach: nothing to do.
   hdiutil)
@@ -531,9 +560,22 @@ case $tool in
   ditto) cp -R "$1" "$2" ;;
   diskutil) printf '   Device Node:              %s\n   Type (Bundle):             %s\n' "${2:-}" "$(cat "$F/flags/homes-fs" 2>/dev/null || echo apfs)" ;;
   cp)
+    case ${1:-} in -Rc) shift && set -- -c -R "$@" ;; esac
+    eval "source=\${$(($# - 1))}"
+    if flag cp-fails-for && [ "$source" = "$R$(cat "$F/flags/cp-fails-for")" ]; then
+      echo "cp: $source: Input/output error" >&2
+      exit 1
+    fi
     if [ "${1:-}" = -c ]; then
       shift
       ! flag no-clonefile || { echo "cp: $2: clonefile failed: Operation not supported" >&2; exit 1; }
+      if flag clone-waits-for && [ "$source" = "$R$(cat "$F/flags/clone-waits-for")" ]; then
+        /bin/cp "$@"
+        : >"$F/cloning"
+        waited=0
+        while [ ! -e "$F/clone-go" ] && [ "$waited" -lt 600 ]; do sleep 0.1 && waited=$((waited + 1)); done
+        exit 0
+      fi
       if flag slow-clonefile; then
         /bin/cp "$@"
         : >"$F/cloning"

@@ -21,7 +21,8 @@
 #   users' profiles past its first run (mac-chrome.sh, which Tart's image
 #   shares)
 # - installs the agent CLIs BB runs threads with, Claude Code, Codex and Pi,
-#   pinned as the Linux images pin them (#561)
+#   pinned as the Linux images pin them (#561), in the box users' home
+#   template and the iOS slots' home (113)
 # - builds bb-box-stream, each box's desktop as video (060), with swiftc
 # - clears BB's daemon lock and PID file in box homes at boot (017)
 # - keeps the Mac awake, starts it after a power failure, and turns off
@@ -59,13 +60,13 @@ BLACKHOLE_SHA256=57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dc
 # The agent CLIs BB runs threads with, at the versions the Linux images pin
 # in setup/proxmox-lxc/template/pins.json (#561), for darwin-arm64. A test
 # keeps the versions equal. Claude Code's SHA-256 is from its release
-# manifest, Codex's and Pi's from GitHub's asset digests.
+# manifest, Codex's from GitHub's asset digest, and Pi's is of npm's tarball.
 CLAUDE_VERSION=2.1.341
 CLAUDE_SHA256=d8764aa714ef64a5b11dfc56015586a1c93f9d013444c721a86d9bc8b1fbebcd
 CODEX_VERSION=0.175.0
 CODEX_SHA256=b945d88aa513c6eaa7bb8cacf8e81622e87653e72b205babacd8962362000915
 PI_VERSION=1.9.0
-PI_SHA256=44f7e12c56ab2e444014dfc1ac5356be074f035d581da2b308514216aa2d38b9
+PI_SHA256=1e73d83e8bf69887893a3beafc0e5facf2f254772f971cd34ea8767b192f6bdd
 
 LIBEXEC=/usr/local/libexec/bb-box
 SHARE=/usr/local/share/bb-box
@@ -199,39 +200,54 @@ ln -sf "$CUA_APP/Contents/MacOS/cua-driver" "$ROOT/usr/local/bin/cua-driver"
 # Box users' homes come from the template, which gets Chrome's profile past its first run and What's New.
 ROOT=$ROOT sh "$here/mac-chrome.sh" "$ROOT$SHARE/home" >/dev/null || die "Could not install Google Chrome."
 
-# The agent CLIs, so threads on a box can run (#561): each pinned by
-# version and SHA-256, in /usr/local/lib/bb-box/<name>-<version>, linked
-# from /usr/local/bin, which box users' PATH has. An earlier version goes.
-TOOLS=/usr/local/lib/bb-box
-tool() { # name version sha256 url strip command path
-  dest=$TOOLS/$1-$2
-  if [ ! -x "$ROOT$dest/$7" ]; then
-    tmp=$(mktemp -d)
-    curl -fsSL --retry 3 -o "$tmp/download" "$4" || die "Could not download $1 $2."
-    echo "$3  $tmp/download" | shasum -a 256 -c --quiet - >/dev/null 2>&1 || die "$1's download does not match its pin."
-    rm -rf "$ROOT$dest.partial"
-    mkdir -p "$ROOT$dest.partial"
-    case $4 in
-      *.tar.gz) tar -xzf "$tmp/download" -C "$ROOT$dest.partial" --strip-components "$5" ;;
-      *) install -m 0755 "$tmp/download" "$ROOT$dest.partial/$7" ;;
-    esac
-    rm -rf "$tmp"
-    [ -x "$ROOT$dest.partial/$7" ] || die "$1 $2 has no $7."
-    chown -R root:wheel "$ROOT$dest.partial" && chmod -R go-w "$ROOT$dest.partial"
-    rm -rf "$ROOT$dest" && mv "$ROOT$dest.partial" "$ROOT$dest"
-  fi
-  ln -sfn "$dest/$7" "$ROOT/usr/local/bin/$6"
-  for old in "$ROOT$TOOLS/$1"-[0-9]*; do [ "$old" = "$ROOT$dest" ] || [ ! -d "$old" ] || rm -rf "$old"; done
+template=$ROOT$SHARE/home
+pinned_download() {
+  tmp=$(mktemp -d)
+  curl -fsSL --retry 3 -o "$tmp/${4##*/}" "$4" || { rm -rf "$tmp"; die "Could not download $1 $2."; }
+  echo "$3  $tmp/${4##*/}" | shasum -a 256 -c --quiet - >/dev/null 2>&1 || { rm -rf "$tmp"; die "$1's download does not match its pin."; }
+  echo "$tmp/${4##*/}"
 }
-mkdir -p "$ROOT$TOOLS"
-tool claude-code "$CLAUDE_VERSION" "$CLAUDE_SHA256" \
-  "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/$CLAUDE_VERSION/darwin-arm64/claude" 0 claude claude
-tool codex "$CODEX_VERSION" "$CODEX_SHA256" \
-  "https://github.com/openai/codex/releases/download/rust-v$CODEX_VERSION/codex-package-aarch64-apple-darwin.tar.gz" 0 codex bin/codex
-codex_host=$ROOT$TOOLS/codex-$CODEX_VERSION/bin/codex-code-mode-host
-[ -f "$codex_host" ] && [ -x "$codex_host" ] || die "codex $CODEX_VERSION has no executable bin/codex-code-mode-host."
-tool pi "$PI_VERSION" "$PI_SHA256" \
-  "https://github.com/earendil-works/pi/releases/download/v$PI_VERSION/pi-darwin-arm64.tar.gz" 1 pi pi
+versions=$template/.local/share/claude/versions
+mkdir -p "$versions" "$template/.local/bin"
+if [ ! -x "$versions/$CLAUDE_VERSION" ]; then
+  download=$(pinned_download claude-code "$CLAUDE_VERSION" "$CLAUDE_SHA256" \
+    "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/$CLAUDE_VERSION/darwin-arm64/claude") || exit 1
+  install -m 0755 "$download" "$versions/$CLAUDE_VERSION"
+  rm -rf "$(dirname "$download")"
+fi
+ln -sfn "../share/claude/versions/$CLAUDE_VERSION" "$template/.local/bin/claude"
+for old in "$versions"/*; do [ "$old" = "$versions/$CLAUDE_VERSION" ] || rm -rf "$old"; done
+
+standalone=$template/.codex/packages/standalone
+release=$CODEX_VERSION-aarch64-apple-darwin
+rm -rf "$standalone/releases"/.staging.*
+if [ ! -x "$standalone/releases/$release/bin/codex" ]; then
+  download=$(pinned_download codex "$CODEX_VERSION" "$CODEX_SHA256" \
+    "https://github.com/openai/codex/releases/download/rust-v$CODEX_VERSION/codex-package-aarch64-apple-darwin.tar.gz") || exit 1
+  staging=$standalone/releases/.staging.$$
+  rm -rf "$staging" && mkdir -p "$staging"
+  tar -xzf "$download" -C "$staging"
+  rm -rf "$(dirname "$download")"
+  [ -f "$staging/bin/codex-code-mode-host" ] && [ -x "$staging/bin/codex-code-mode-host" ] ||
+    { rm -rf "$staging"; die "codex $CODEX_VERSION has no executable bin/codex-code-mode-host."; }
+  ln -s bin/codex "$staging/codex"
+  rm -rf "$standalone/releases/$release" && mv "$staging" "$standalone/releases/$release"
+fi
+ln -sfn "releases/$release" "$standalone/current"
+for program in codex codex-code-mode-host; do
+  ln -sfn "../../.codex/packages/standalone/current/bin/$program" "$template/.local/bin/$program"
+done
+for old in "$standalone/releases"/*; do [ "$old" = "$standalone/releases/$release" ] || rm -rf "$old"; done
+
+pi_package=$template/.local/lib/node_modules/@earendil-works/pi-coding-agent
+if ! grep -q "\"version\": *\"$PI_VERSION\"" "$pi_package/package.json" 2>/dev/null || [ ! -e "$template/.local/bin/pi" ]; then
+  download=$(pinned_download pi "$PI_VERSION" "$PI_SHA256" \
+    "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-$PI_VERSION.tgz") || exit 1
+  npm install -g --prefix "$template/.local" --cache "$(dirname "$download")/npm-cache" --ignore-scripts --no-fund --no-audit --no-update-notifier --loglevel=error "$download" >/dev/null ||
+    { rm -rf "$(dirname "$download")"; die "npm could not install pi $PI_VERSION in the box users' home template."; }
+  rm -rf "$(dirname "$download")"
+fi
+[ -e "$template/.local/bin/pi" ] || die "npm did not install pi in the box users' home template."
 
 # BlackHole 2ch (#631, 058): a virtual audio device whose output comes back on
 # its input. The Mac has no microphone of its own, so it is the only input, and
@@ -358,6 +374,30 @@ elif [ "$xcode" = yes ]; then
   warn "iOS slots are not set up, as setup/tart/ios is not beside setup/ssh-pool. To lend ios boxes from this Mac, copy the whole setup folder, then run setup-mac.sh again."
 fi
 
+slot_home=$ROOT$SHARE/slot-home
+staged=$ROOT$SHARE/.slot-home-staged
+AGENT_CLI_HOMES=".local .codex"
+copy_tree() { cp -Rc "$1" "$2" 2>/dev/null || { rm -rf "$2" && cp -R "$1" "$2"; }; }
+spares_refreshed=yes
+if [ -d "$slot_home" ]; then
+  rm -rf "$staged" && mkdir -p "$staged/new" "$staged/old" || die "Could not stage the agent CLIs for the iOS slots' home in $staged."
+  for part in $AGENT_CLI_HOMES; do
+    copy_tree "$template/$part" "$staged/new/$part" || die "Could not copy the agent CLIs into the iOS slots' home."
+  done
+  install -m 0644 "$here/mac-home/.zshenv" "$staged/new/.zshenv"
+  for part in $AGENT_CLI_HOMES; do
+    { [ ! -e "$slot_home/$part" ] || mv "$slot_home/$part" "$staged/old/$part"; } && mv "$staged/new/$part" "$slot_home/$part" ||
+      die "Could not move the new agent CLIs into the iOS slots' home."
+  done
+  mv -f "$staged/new/.zshenv" "$slot_home/.zshenv" || die "Could not move the new .zshenv into the iOS slots' home."
+  rm -rf "$staged"
+  if [ -f "$ROOT$LIBEXEC/device-host" ]; then
+    refreshed=0
+    /bin/sh "$ROOT$LIBEXEC/device-host" refresh-homes </dev/null >/dev/null || refreshed=$?
+    case $refreshed in 0) ;; 2) spares_refreshed=old-helper ;; *) spares_refreshed=no ;; esac
+  fi
+fi
+
 "$ROOT$LIBEXEC/machine" init >/dev/null || die "The helper could not make the first box user. Fix what it says above, then run setup-mac.sh again."
 # `status xcode` notes Xcode's runtimes, which plain status, and so the pool, reads.
 status=$("$ROOT$LIBEXEC/machine" status xcode) || warn "The helper could not list Xcode's Simulator runtimes. Check that sudo xcrun simctl list runtimes works, then run setup-mac.sh again."
@@ -369,6 +409,46 @@ snapshots=$("$ROOT$LIBEXEC/machine" snapshot probe 2>&1) || {
 probed() { printf '%s\n' "$snapshots" | sed -n "s/^snapshot\.$1=//p" | head -n 1; }
 [ -z "$(probed left)" ] || warn "The snapshot probe could not remove its trial, which leaves $(probed left | sed 's/ /, /g'). As root, delete each file there with rm, then its folder with rmdir."
 generation=$(value generation)
+
+RUN_AGAIN_WHEN_FREE="Run setup-mac.sh again once no box holds the Mac or one of its iOS slots, to remove them."
+root_owned_agent_clis() {
+  for tool in claude-code codex pi; do
+    for old in "$ROOT/usr/local/lib/bb-box/$tool"-[0-9]*; do [ ! -d "$old" ] || echo "$old"; done
+  done
+}
+slot_count() { value "slots.$1" | grep -x '[0-9][0-9]*' || :; }
+who_may_run_old_agent_clis() {
+  case $(value marker) in
+    '') echo "the helper could not say whether a box holds this Mac. $RUN_AGAIN_WHEN_FREE" && return ;;
+    none) ;;
+    resetting) echo "the Mac is still resetting after the box it was lent to. $RUN_AGAIN_WHEN_FREE" && return ;;
+    *) echo "a box holds this Mac, and its user may run them. $RUN_AGAIN_WHEN_FREE" && return ;;
+  esac
+  [ -e "$ROOT/var/db/bb-box/host/kept" ] || return 0
+  held=$(slot_count held) releasing=$(slot_count releasing) waiting=$(slot_count waiting)
+  if [ -z "$held" ] || [ -z "$releasing" ] || [ -z "$waiting" ]; then
+    echo "the slots' helper could not say whether a box holds one of the Mac's iOS slots. $RUN_AGAIN_WHEN_FREE"
+  elif [ "$held" != 0 ] || [ "$releasing" != 0 ]; then
+    echo "a box holds one of the Mac's iOS slots, and its user may run them. $RUN_AGAIN_WHEN_FREE"
+  elif [ "$waiting" != 0 ]; then
+    echo "a box waits for one of the Mac's iOS slots. $RUN_AGAIN_WHEN_FREE"
+  elif [ "$spares_refreshed" = old-helper ]; then
+    echo "the slots' helper is older than this setup and cannot give its spare slots the new copies. Copy the whole setup folder to the Mac, check that Xcode is in /Applications, then run setup-mac.sh again to update the helper and remove them."
+  elif [ "$spares_refreshed" = no ]; then
+    echo "the slots' helper could not give each spare slot the new copies, as it says above. Run setup-mac.sh again once its spare slots are ready, to remove them."
+  fi
+}
+if [ -n "$(root_owned_agent_clis)" ]; then
+  why=$(who_may_run_old_agent_clis)
+  if [ -z "$why" ]; then
+    root_owned_agent_clis | while read -r old; do rm -rf "$old"; done
+    for cli in claude codex pi; do
+      case "$(readlink "$ROOT/usr/local/bin/$cli" 2>/dev/null)" in /usr/local/lib/bb-box/*) rm -f "$ROOT/usr/local/bin/$cli" ;; esac
+    done
+  else
+    warn "The old copies of Claude Code, Codex and Pi in /usr/local/lib/bb-box stay, as $why"
+  fi
+fi
 
 # What BB's installer and a box's GitHub access need.
 node=$(value node | sed 's/^v//')

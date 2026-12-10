@@ -163,6 +163,17 @@ progress.
 | failed | (red) Failed, with the backend's reason on a line below, in destructive text |
 | gone | (red) Gone · deleted outside bb-box |
 
+When a thread has two or more failed and gone boxes, they fold into one row
+under their thread, after its live boxes, in the Box panel and on the Boxes
+page: a red status dot, the count of each in foreground text, such as
+"3 failed, 2 gone", and a chevron at the right. Screen readers hear "Dead
+boxes: 3 failed, 2 gone". It opens in place to list them as rows, as they would
+show alone, and closes again. A single failed or gone box keeps its own row,
+with its reason. So does the box a thread runs on. A box whose details are open
+stays where it is while the fold is open, and keeps its own row when the fold
+is closed. On the Boxes page, a search or a filter lists dead boxes in their
+places, since the person asked for them.
+
 After the state come the size ("4 cores · 8 GiB · 32 GiB"; the disk is left
 out when it is the base disk), "GPU" or "CPU" for a desktop, and for a
 desktop someone controls, "You have control" or "Someone else has control"

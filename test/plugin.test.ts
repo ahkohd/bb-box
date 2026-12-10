@@ -5024,6 +5024,12 @@ test("bb box lists kinds and boxes, and acquires and releases for the thread it 
   assert.match(all.stdout ?? "", new RegExp(`- ${box.name}: .*\\[thread ${THREAD}\\]`));
   const json = JSON.parse((await harness.behavior.runCli(["list", "--thread", THREAD, "--json"])).stdout ?? "") as { name: string }[];
   assert.deepEqual(json.map((view) => view.name), [box.name]);
+  const allJson = JSON.parse((await harness.behavior.runCli(["list", "--all", "--json"])).stdout ?? "") as { name: string; thread: string }[];
+  assert.deepEqual(
+    allJson.map((view) => [view.name, view.thread]),
+    [[box.name, THREAD]],
+    "each box names its thread, as the text does",
+  );
   const noThread = await harness.behavior.runCli(["list"]);
   assert.notEqual(noThread.exitCode, 0);
   const missing = await harness.behavior.runCli(["release", "nope", "--thread", THREAD]);

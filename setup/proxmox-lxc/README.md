@@ -224,7 +224,15 @@ Every download is checked against a pinned SHA-256, and kept in
   Android's build-tree server and Docker on WSL, are not retried;
 - `template/pins.json`: Node.js, GitHub CLI, ripgrep, fd, Jujutsu, uv, Claude
   Code, Codex (its complete release package, including `codex-code-mode-host`
-  beside `codex`) and Pi, for x86_64 and arm64;
+  beside `codex`) and Pi, for x86_64 and arm64. Claude Code, Codex and Pi are
+  installed as the box user, in `~/.local` and `~/.codex`, where their own
+  updaters and BB's provider CLI updates work
+  ([113](../../docs/decisions/113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md)).
+  Pi's pin is its npm tarball, checked like the rest. npm installs its
+  dependencies from the registry when the image is built, without running
+  their scripts. A Pi release with an `npm-shrinkwrap.json` locks them to
+  its versions. One without, such as Pi 1.9.0, takes the newest versions
+  its `package.json` allows;
 - `template/desktop-pins.tsv`: TigerVNC, VirtualGL, Selkies, Google Chrome,
   Cua Driver and rustup, for x86_64 and arm64;
 - the NVIDIA installer for the host's driver version, checked against the

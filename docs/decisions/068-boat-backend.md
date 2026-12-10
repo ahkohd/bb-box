@@ -1,6 +1,8 @@
 # 068: A boat.dev box is a sandbox forked from a template sandbox, held on a renewed auto-stop and deleted on release
 
 Status: proposed, 29 October 2026. Results: [068-results](068-results.md).
+[114](114-a-boat-sandbox-that-failed-reads-as-stopped.md) supersedes its
+rule that boat's `error` state is `unknown` power.
 Extends [055](055-cloud-boxes-run-on-cloud-hosts-first-and-a-cloud-vm-per-box-later.md):
 boat.dev is a cloud VM per box (055's model A), on a provider that starts one in
 about a second, so none of 055's reasons for hosts first apply to it.

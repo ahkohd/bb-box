@@ -22,7 +22,6 @@ id -u "$admin" >/dev/null 2>&1 || die "there is no user $admin"
 for file in device-host.sh device-host-ports.pl slot-clipboard.sh devices.tsv pins idb-companion-LICENSE; do
   [ -f "$ios/$file" ] || die "found no $file in $ios: copy the whole setup folder to the Mac, not only setup/ssh-pool"
 done
-[ -f "$here/mac-home/.zshenv" ] || die "found no mac-home/.zshenv beside setup-mac.sh"
 
 pin() { sed -n "s/^$1=//p" "$ios/pins" | head -n 1; }
 idb_version=$(pin IDB_VERSION)
@@ -182,7 +181,6 @@ step "installing device-host, its held ports' program and the slots' home"
 mkdir -p "$ROOT$libexec" "$ROOT$share/ios" "$ROOT$share/slot-home"
 install -m 0755 "$ios/device-host.sh" "$ROOT$helper"
 install -m 0644 "$ios/device-host-ports.pl" "$ROOT$libexec/device-host-ports"
-install -m 0644 "$here/mac-home/.zshenv" "$ROOT$share/slot-home/.zshenv"
 
 set -- $(newest_ios_runtime)
 [ $# -eq 3 ] || die "Xcode has no iOS Simulator runtime: run xcodebuild -downloadPlatform iOS, then run setup-mac.sh again"
