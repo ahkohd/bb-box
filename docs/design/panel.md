@@ -167,9 +167,7 @@ Failed and gone boxes fold into one row under their thread, after its live
 boxes, in the Box panel and on the Boxes page: a red status dot, the count of
 each in foreground text, such as "3 failed, 2 gone", and a chevron at the
 right. It opens in place to list them as rows, as they would show alone, and
-closes again (#1530). Most dead boxes are acquires that never made a box,
-and one idle thread had held 38, which buried the boxes that run. The box
-a thread runs on keeps its own row. On the Boxes page, a search or a filter
+closes again (#1530). The box a thread runs on keeps its own row. On the Boxes page, a search or a filter
 lists dead boxes in their places, since the person asked for them.
 
 After the state come the size ("4 cores · 8 GiB · 32 GiB"; the disk is left
