@@ -593,13 +593,13 @@ export function EmptyPanel({ title, children, className, role }: { title?: strin
   );
 }
 
-/** A notice centred on a surface, in BB's card style: a line, a muted second line, at most one action. */
 export function useStillShown<T>(only: T | null, none: boolean): T | null {
   const opened = useRef<T | null>(null);
   if (only) opened.current = only;
   return only ?? (none ? opened.current : null);
 }
 
+/** A notice centred on a surface, in BB's card style: a line, a muted second line, at most one action. */
 export function ReleasedNotice({ name, back, givenTo = null }: { name: string | null; back?: BackTo; givenTo?: { readonly name: string; readonly holder: string } | null }) {
   const words = givenTo ? `${givenTo.name} was given to ${givenTo.holder}, so this tab no longer shows it.` : name ? `${name} has been released.` : "This box has been released.";
   if (!back) return <Notice detail="Close this tab when you are done with it.">{words}</Notice>;

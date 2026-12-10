@@ -749,13 +749,26 @@ export function holderWords(threadId: string): string {
   return threadId === OPERATOR ? "your machines" : `thread ${threadId}`;
 }
 
-const BEFORE_IT_RAN = " before this could run, so nothing was done.";
-const AFTER_IT_WENT = ", so this thread no longer has it.";
+export type HandedOverWhen = "before-it-ran" | "after-it-went";
 
-export function changedHands(box: Pick<BoxRecord, "name">, now: Pick<BoxRecord, "name" | "threadId">, when = BEFORE_IT_RAN): BoxError {
+const BEFORE_IT_RAN = " before this could run, so nothing was done.";
+
+function noLongerHeldWords(giver: string): string {
+  return `, so ${holderWords(giver)} no longer ${giver === OPERATOR ? "have" : "has"} it.`;
+}
+
+function holderOption(holder: Pick<BoxRecord, "threadId">): string {
+  return holder.threadId === OPERATOR ? "--machine" : `--thread ${holder.threadId}`;
+}
+
+export function changedHands(box: Pick<BoxRecord, "name" | "threadId">, now: Pick<BoxRecord, "name" | "threadId">, when: HandedOverWhen = "before-it-ran"): ChangedHands {
   const renamed = now.name === box.name ? "" : ` and renamed ${now.name} there`;
+  const given = `Box ${box.name} was given to ${holderWords(now.threadId)}${renamed}`;
+  const named = now.name === box.name ? "" : ` and the name ${now.name}`;
+  const forPerson = `${given}${when === "before-it-ran" ? BEFORE_IT_RAN : noLongerHeldWords(box.threadId)} To act on it, run the command again with ${holderOption(now)}${named}.`;
   const ask = now.threadId === OPERATOR ? "Ask the user, who holds it now." : `Ask thread ${now.threadId} to do it.`;
-  return new BoxError("not_found", `Box ${box.name} was given to ${holderWords(now.threadId)}${renamed}${when} ${ask}`);
+  const forAgent = `${given}${when === "before-it-ran" ? BEFORE_IT_RAN : ", so this thread no longer has it."} ${ask}`;
+  return new ChangedHands("not_found", forPerson, forAgent);
 }
 
 const TRANSFER_HOLDS: readonly (readonly [(box: BoxRecord) => boolean, string])[] = [
@@ -860,6 +873,8 @@ export class BoxError extends Error {
 }
 
 export class ReleaseWaits extends BoxError {}
+
+export class ChangedHands extends BoxError {}
 
 export const RELEASE_OR_DELETE_KEPT = "Release it again, or release it and delete what you kept.";
 
@@ -1417,7 +1432,7 @@ export class Boxes {
     }
     if (!given) return null;
     const now = await this.find(given.box);
-    return now && now.threadId !== threadId ? changedHands(given, now, AFTER_IT_WENT) : null;
+    return now && now.threadId !== threadId ? changedHands({ name: given.name, threadId }, now, "after-it-went") : null;
   }
 
   /** A thread's box by ID or friendly name. */
@@ -3198,8 +3213,6 @@ export class Boxes {
 
   /** Every release starts here, and logs why: who asked, or what bb-box needed. */
   async #release(box: BoxRecord, why: string, who: Actor = byBbBox(why)): Promise<BoxRecord | null> {
-    this.#resizing.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
-    this.#updating.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
     const marked = await this.update(box, (current) => ({
       state: "releasing",
       releaseRequestedAt: current.releaseRequestedAt ?? this.#now(),
@@ -3209,6 +3222,8 @@ export class Boxes {
       if (now && now.threadId !== box.threadId) throw changedHands(box, now);
       return null;
     }
+    this.#resizing.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
+    this.#updating.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
     this.#deps.log?.(`Releasing ${describeBox(box)}: ${why}.`);
     this.#event(marked, "release-asked", who, { backend: marked.backendLabel, state: box.state });
     this.#acquiring.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
@@ -3300,10 +3315,10 @@ export class Boxes {
     const general = await this.#deps.general();
     const moved = await this.#chain(box.id, async () => {
       const handed = await this.#lockedPair(from, to, () => this.#handOver(box, to, general, who));
+      this.#deps.transferred?.(handed.box, from);
       return { ...handed, box: await this.#payRelabel(handed.box) };
     });
     this.#machineRenamed(moved.box);
-    this.#deps.transferred?.(moved.box, from);
     if (ownedByThread(to)) void this.#deps.tell?.(to, receivedWords(moved)).catch((error) => this.#deps.logError("tell a thread it holds a box", error));
     return moved;
   }

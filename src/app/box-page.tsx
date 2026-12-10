@@ -864,7 +864,7 @@ export function BoxPage({ route }: { route: BoxPageRoute }) {
           <HowItStarted box={box} now={now} titles={titles} />
         </div>
       )}
-      {page.events?.length ? <BoxEvents events={page.events} now={now} titles={titles} /> : null}
+      {page.events?.length ? <BoxEvents key={box.id} boxId={box.id} events={page.events} total={page.eventsTotal ?? page.events.length} now={now} titles={titles} /> : null}
       {yours ? machineActions.dialogs : threadActions.dialogs}
       {takingSnapshot && snapshots?.offer ? <TakeSnapshotDialog box={box} view={snapshots} now={now} returnTo={menuTrigger} onClose={() => setTakingSnapshot(false)} onChanged={refreshAll} /> : null}
     </PageFrame>

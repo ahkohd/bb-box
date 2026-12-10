@@ -12,7 +12,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { z } from "zod";
-import { BoxError, OPERATOR, SPARES, describeErrorForAgent, errorForAgent, isAcquiring, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
+import { BoxError, ChangedHands, OPERATOR, SPARES, describeErrorForAgent, errorForAgent, isAcquiring, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
 import { NONE_SERVES_THREAD } from "../core/reserved.ts";
 import { boxFileSum, readStream, settlePart, writePart, type FileSum } from "../core/copy.ts";
 import { SCAN_SCRIPT, draftImage } from "../core/draft.ts";
@@ -89,7 +89,7 @@ function refusalDirects(said: string): boolean {
 
 export function agentErrorText(error: unknown, action: string, hint: string): string {
   const said = describeErrorForAgent(error, action);
-  return withHint(said, hint);
+  return error instanceof ChangedHands ? said : withHint(said, hint);
 }
 
 export function withHint(said: string, hint: string): string {
@@ -786,8 +786,9 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         };
         const grants = await boxes.grants(box, signal);
         if (box.state === "ready") await app.devices.freshSettings(box);
-        const events = app.boxLog.events(box.id).map((event) => (event.words && !mayReadEvent(caller, standing, event) ? { ...event, words: null } : event));
-        const recent = events.length ? `\n${historyText(box, events, RECENT_EVENTS)}` : "";
+        const read = app.boxLog.newestEvents(box.id, RECENT_EVENTS);
+        const events = (read?.events ?? []).map((event) => (event.words && !mayReadEvent(caller, standing, event) ? { ...event, words: null } : event));
+        const recent = read && events.length ? `\n${historyText(box, events, RECENT_EVENTS, read.total)}` : "";
         return `${boxDetail(seenByAgent(box), app.control(box))}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
       } catch (error) {
         return failure(error, "Checking the box");

@@ -210,3 +210,28 @@ test("the view gives the last start, the last stop and the last failed operation
   assert.deepEqual(log.view("bxone").lastFailed?.parts, ["memory"]);
   assert.equal(log.view("bxone").lastFailed?.operation, "resize", "the latest failure");
 });
+
+test("a box's newest events come from the log oldest first with how many it holds, and a log it cannot read gives none and logs why", () => {
+  const folder = tempDir("box-log-newest");
+  const { source, files } = opened(folder);
+  const problems: string[] = [];
+  const log = new BoxLogStore({ file: files.log, logError: (operation, error) => problems.push(`${operation}: ${error instanceof Error ? error.message : String(error)}`) });
+  for (let at = 1; at <= 10; at++) log.record(event(at));
+  log.record(event(11, { kind: "transferred", box: "bxtwo", name: "calm-otter" }));
+  assert.deepEqual(
+    [log.newestEvents("bxone", 3)?.events.map((one) => one.at), log.newestEvents("bxone", 3)?.total],
+    [[8, 9, 10], 10],
+  );
+  assert.deepEqual([log.newestEvents("bxone", 20)?.events.length, log.newestEvents("bxone", 20)?.total], [10, 10]);
+  assert.deepEqual([log.newestEvents("bxone", null)?.events.length, log.newestEvents("bxone", null)?.total], [10, 10]);
+  assert.deepEqual(log.newestEvents("bxnone", 3), { events: [], total: 0 });
+  assert.deepEqual(log.gaveAway("thr_one", "bxtwo"), { box: "bxtwo", name: "calm-otter" });
+
+  source.handle().prepare("ALTER TABLE boxlog.box_events RENAME TO box_events_unreadable").run();
+  assert.equal(log.newestEvents("bxone", 3), null);
+  assert.deepEqual(log.events("bxone"), []);
+  assert.equal(log.gaveAway("thr_one", "bxtwo"), null);
+  assert.equal(problems.length, 3);
+  assert.match(problems[0]!, /^read the box log: no such table: boxlog\.box_events/);
+  source.close();
+});

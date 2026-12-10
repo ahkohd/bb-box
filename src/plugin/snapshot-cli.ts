@@ -1,6 +1,6 @@
 import { wholeCardsOn } from "./whole-cards.ts";
 import { PluginCliError, cliCommand, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
-import { BoxError, OPERATOR, describeError, type BoxRecord } from "../core/boxes.ts";
+import { BoxError, ChangedHands, OPERATOR, describeError, type BoxRecord } from "../core/boxes.ts";
 import { BY_COMMAND } from "../core/box-log.ts";
 import type { GpuPart } from "../backends/types.ts";
 import { isKept, type Caller, type SnapshotRecord, type Standing } from "../core/snapshot.ts";
@@ -55,7 +55,7 @@ async function boxOrGone(app: BbBox, owner: string | null, boxRef: string): Prom
   try {
     return await app.boxes.get(owner, boxRef);
   } catch (error) {
-    if (error instanceof BoxError && error.code === "not_found") return null;
+    if (error instanceof BoxError && error.code === "not_found" && !(error instanceof ChangedHands)) return null;
     throw error;
   }
 }

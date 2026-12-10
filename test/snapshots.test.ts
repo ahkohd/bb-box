@@ -19,6 +19,7 @@ import { quote } from "../src/transports/process.ts";
 import { SNAPSHOT_TABLES, migrateFile, moveFromMain, openBoxFiles, unopenedFiles, type DatabaseSource } from "../src/plugin/attached-files.ts";
 import { BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
 import { SNAPSHOT_MIGRATIONS, SnapshotStore } from "../src/plugin/snapshot-store.ts";
+import { bulkApply } from "../src/plugin/snapshots-tab.ts";
 import { FakeBackend } from "./fake-backend.ts";
 import { FakeSnapshots as Provider, type Held } from "./fake-snapshots.ts";
 import { MemoryStorage, tempDir } from "./helpers.ts";
@@ -1161,7 +1162,7 @@ test("a snapshot take or restore that the giver asked for, run after the box cha
   const box = await readyBox(state);
   const target = (await state.snapshots.take(COMMAND, box, standing(box), { name: "before" })).snapshot!;
   await state.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
-  const words = `Box ${box.name} was given to thread thr_two before this could run, so nothing was done. Ask thread thr_two to do it.`;
+  const words = `Box ${box.name} was given to thread thr_two before this could run, so nothing was done. To act on it, run the command again with --thread thr_two.`;
   assert.equal((await rejection(state.snapshots.take(COMMAND, box, standing(box), { name: "late" }))).message, words);
   assert.equal((await rejection(state.snapshots.restore(COMMAND, box, standing(box), target.id))).message, words);
   assert.deepEqual(state.store.records().map((record) => record.name), ["before"]);
@@ -1174,14 +1175,18 @@ test("a snapshot delete, keep or fork that the giver asked for, run after the bo
   await state.boxes.settled(await state.boxes.acquire({ threadId: "thr_two", projectId: null, kind: "linux", name: box.name, who: BY_COMMAND }));
   let reached = () => {};
   let release = () => {};
-  const relabelReached = new Promise<void>((resolve) => (reached = resolve));
-  const relabelled = new Promise<void>((resolve) => (release = resolve));
-  state.backend.relabelGate = () => {
-    reached();
-    return relabelled;
+  const moveReached = new Promise<void>((resolve) => (reached = resolve));
+  const moving = new Promise<void>((resolve) => (release = resolve));
+  const { set } = state.kv;
+  state.kv.set = async (key, value) => {
+    if (key === `box/thr_two/${box.id}`) {
+      reached();
+      await moving;
+    }
+    return set.call(state.kv, key, value);
   };
   const giving = state.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
-  await relabelReached;
+  await moveReached;
   const queued = [
     rejection(state.snapshots.delete(COMMAND, standing(box), target.id)),
     rejection(state.snapshots.keep(COMMAND, standing(box), target.id, { days: 30 })),
@@ -1190,11 +1195,36 @@ test("a snapshot delete, keep or fork that the giver asked for, run after the bo
   ];
   release();
   const answer = await giving;
-  const words = `Box ${box.name} was given to thread thr_two and renamed ${answer.box.name} there before this could run, so nothing was done. Ask thread thr_two to do it.`;
-  assert.deepEqual((await Promise.all(queued)).map((refused) => refused.message), [words, words, words, words]);
+  const words = `Box ${box.name} was given to thread thr_two and renamed ${answer.box.name} there before this could run, so nothing was done. To act on it, run the command again with --thread thr_two and the name ${answer.box.name}.`;
+  const refusals = await Promise.all(queued);
+  assert.deepEqual(refusals.map((refused) => refused.message), [words, words, words, words]);
+  assert.equal(refusals[0]!.agentMessage, `Box ${box.name} was given to thread thr_two and renamed ${answer.box.name} there before this could run, so nothing was done. Ask thread thr_two to do it.`);
   assert.deepEqual(state.store.records().map((record) => [record.name, record.keptUntil]), [["before", null]]);
   assert.equal((await state.boxes.list("thr_two")).length, 2, "no fork was made");
   assert.deepEqual(await state.boxes.list(THREAD), []);
+});
+
+test("a box's snapshot records name its new holder while the transfer still relabels the guest, so a bulk delete from the Snapshots tab then is not refused", async () => {
+  const state = armedWorld();
+  const box = await readyBox(state);
+  const target = (await state.snapshots.take(COMMAND, box, standing(box), { name: "before" })).snapshot!;
+  let reached = () => {};
+  let release = () => {};
+  const relabelReached = new Promise<void>((resolve) => (reached = resolve));
+  const relabelled = new Promise<void>((resolve) => (release = resolve));
+  state.backend.relabelGate = () => {
+    reached();
+    return relabelled;
+  };
+  const giving = state.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
+  await relabelReached;
+  assert.equal(state.store.record(target.id)!.box.thread, "thr_two", "the record names the receiver before the relabel ends");
+  const bulk = bulkApply(state.snapshots, [target.id], "delete");
+  release();
+  await giving;
+  const done = await bulk;
+  assert.deepEqual(done.refused, []);
+  assert.deepEqual(done.done.map((one) => one.words), ["Deleted."]);
 });
 
 test("the snapshot sweep gives a box's snapshot records its holder and name when a transfer did not", async () => {

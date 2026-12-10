@@ -12,6 +12,7 @@ import {
   type BoxLog,
   type BoxLogView,
   type EndedBox,
+  type EventsRead,
   type GivenAway,
   type ObservedState,
 } from "../core/box-log.ts";
@@ -342,15 +343,36 @@ export class BoxLogStore implements BoxLog {
 
   gaveAway(threadId: string, ref: string): GivenAway | null {
     if (this.#file.problem) return null;
-    const row = this.#file
-      .db()
-      .prepare(`SELECT box, name FROM ${this.#table()} WHERE kind = 'transferred' AND thread = ? AND (box = ? OR name = ?) ORDER BY seq DESC LIMIT 1`)
-      .get(threadId, ref, ref) as { box: string; name: string } | undefined;
-    return row ?? null;
+    try {
+      const row = this.#file
+        .db()
+        .prepare(`SELECT box, name FROM ${this.#table()} WHERE kind = 'transferred' AND thread = ? AND (box = ? OR name = ?) ORDER BY seq DESC LIMIT 1`)
+        .get(threadId, ref, ref) as { box: string; name: string } | undefined;
+      return row ?? null;
+    } catch (error) {
+      this.#logError("read the box log", error);
+      return null;
+    }
   }
 
   events(boxId: string): BoxEvent[] {
-    return (this.#file.db().prepare(`SELECT * FROM ${this.#table()} WHERE box = ? ORDER BY seq`).all(boxId) as Row[]).map(eventOf);
+    return this.newestEvents(boxId, null)?.events ?? [];
+  }
+
+  newestEvents(boxId: string, most: number | null): EventsRead | null {
+    if (this.#file.problem) return null;
+    try {
+      const db = this.#file.db();
+      const table = this.#table();
+      const rows = (most === null
+        ? db.prepare(`SELECT * FROM ${table} WHERE box = ? ORDER BY seq`).all(boxId)
+        : db.prepare(`SELECT * FROM (SELECT * FROM ${table} WHERE box = ? ORDER BY seq DESC LIMIT ?) ORDER BY seq`).all(boxId, most)) as Row[];
+      const total = most === null || rows.length < most ? rows.length : (db.prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE box = ?`).get(boxId) as { count: number }).count;
+      return { events: rows.map(eventOf), total };
+    } catch (error) {
+      this.#logError("read the box log", error);
+      return null;
+    }
   }
 
   view(boxId: string): BoxLogView {

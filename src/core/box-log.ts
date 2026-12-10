@@ -136,6 +136,13 @@ export interface BoxEvent {
   readonly state?: string | null;
 }
 
+export const EVENTS_AT_FIRST = 8;
+
+export interface EventsRead {
+  readonly events: BoxEvent[];
+  readonly total: number;
+}
+
 export interface GivenAway {
   readonly box: string;
   readonly name: string;

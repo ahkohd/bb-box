@@ -464,7 +464,9 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             guard("Reading the box's history", async () => {
               const owner = options.machine ? OPERATOR : threadOf(options.thread, ctx);
               const box = await boxes.get(owner, positionals.box);
-              const events = app.boxLog.events(box.id);
+              const read = app.boxLog.newestEvents(box.id, null);
+              if (!read) throw new BoxError("failed", `${PRODUCT} could not read its box log, so it cannot list the events of box ${box.name}. bb box doctor says what is wrong with the log.`);
+              const { events } = read;
               return options.json ? json({ box: box.id, name: box.name, events: [...events].reverse() }) : out(historyText(box, events));
             }),
         }),

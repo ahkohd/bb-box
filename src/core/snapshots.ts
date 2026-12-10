@@ -795,7 +795,7 @@ const OPERATION_HOLDS: Readonly<Record<SnapshotOperation["kind"], string>> = {
 type AskedBox = Pick<BoxRecord, "id" | "name">;
 
 function stillStanding(now: BoxRecord | null, standing: Standing, asked: AskedBox): void {
-  if (now && standing.box && standing.box.threadId !== now.threadId) throw changedHands(asked, now);
+  if (now && standing.box && standing.box.threadId !== now.threadId) throw changedHands({ name: asked.name, threadId: standing.box.threadId }, now);
 }
 
 export class Snapshots {

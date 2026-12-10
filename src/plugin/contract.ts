@@ -232,6 +232,7 @@ export interface BoxPageState {
   readonly busy?: Busy | null;
   readonly gpuMates?: readonly GpuMate[];
   readonly events?: readonly BoxEvent[];
+  readonly eventsTotal?: number;
 }
 
 /** What starting a thread on a box returns: the new thread, or why it did not start. */
@@ -320,6 +321,7 @@ export const contract = defineRpcContract({
   /** Every box across threads, servers as well as desktops, and your machines (036), for the Boxes page. */
   allBoxes: { input: z.null(), output: z.custom<BoxEntry[]>() },
   boxPage: { input: z.object({ box: z.string().min(1) }), output: z.custom<BoxPageState>() },
+  boxEvents: { input: z.object({ box: z.string().min(1) }), output: z.custom<readonly BoxEvent[]>() },
   "snapshot.takeCheck": { input: z.object({ box: z.string().min(1), memory: z.boolean().optional() }), output: z.custom<{ readonly check: TakeCheck | null; readonly refusal: string | null }>() },
   "snapshot.take": { input: z.object({ box: z.string().min(1), name: z.string().max(200).optional(), note: z.string().max(4096).optional(), memory: z.boolean().optional(), request: snapshotRequest }), output: z.custom<SnapshotChange>() },
   "snapshot.restoreCheck": { input: z.object({ box: z.string().min(1), snapshot: z.string().min(1) }), output: z.custom<RestorePreview>() },

@@ -8,7 +8,7 @@ import { performance } from "node:perf_hooks";
 import { writeHeapSnapshot } from "node:v8";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { BoxError, OPERATOR, SPARES, describeError, holderWords, ownedByThread, type BoxRecord } from "../core/boxes.ts";
-import { BY_PERSON, type BoxEvent } from "../core/box-log.ts";
+import { BY_PERSON, EVENTS_AT_FIRST, type EventsRead } from "../core/box-log.ts";
 import { ControlError } from "../core/control.ts";
 import { contract, type BoxEntry, type BoxPageState, type BoxResult, type DeviceBoot, type MachineEntry, type MonitorReach, type ResizeResult, type ThreadOnBox } from "./contract.ts";
 import { lastActiveAt, startedAt } from "./thread-on-box.ts";
@@ -246,22 +246,9 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
     }
   };
 
-  const gaveAway = (threadId: string, boxId: string): boolean => {
-    try {
-      return app.boxLog.events(boxId).some((event) => event.kind === "transferred" && event.thread === threadId);
-    } catch {
-      return false;
-    }
-  };
+  const gaveAway = (threadId: string, boxId: string): boolean => app.boxLog.gaveAway(threadId, boxId)?.box === boxId;
 
-  const eventsOf = (boxId: string): BoxEvent[] => {
-    try {
-      return app.boxLog.events(boxId);
-    } catch (error) {
-      bb.log.warn(`Could not read box ${boxId}'s log for its page: ${error instanceof Error ? error.message : String(error)}`);
-      return [];
-    }
-  };
+  const eventsOf = (boxId: string, most: number | null): EventsRead => app.boxLog.newestEvents(boxId, most) ?? { events: [], total: 0 };
 
   const givenAway = async (threadId: string, ref: string): Promise<BoxRecord | null> => {
     if (!gaveAway(threadId, ref)) return null;
@@ -271,7 +258,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
 
   const givenHolder = async (box: BoxRecord): Promise<string> => {
     const title = (await app.holderOf(box).catch(() => null))?.title?.trim();
-    return title ? `the thread ${title}` : holderWords(box.threadId);
+    return title ? `the thread "${title}"` : holderWords(box.threadId);
   };
 
   const desktopBox = async (threadId: string, ref: string): Promise<BoxRecord> => {
@@ -421,7 +408,12 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
       const [thread, threads, monitor, snapshotsView, all] = await Promise.all([app.holderOf(found).catch(() => null), app.threadsOn(found).catch(() => []), monitorReach(found), snapshotsOf(found), boxes.all()]);
       const view = app.view(found);
       const mates = gpuMates(view, all.filter((box) => listed(box)).map((box) => app.view(box)));
-      return { box: view, threadId: found.threadId, owner: yours ? "yours" : "thread", thread, threads, monitor, deviceFailed: deviceFailed(found), ended: null, snapshots: snapshotsView, busy: app.history.busy(found), ...(mates.length ? { gpuMates: mates } : {}), events: eventsOf(found.id) };
+      const events = eventsOf(found.id, EVENTS_AT_FIRST);
+      return { box: view, threadId: found.threadId, owner: yours ? "yours" : "thread", thread, threads, monitor, deviceFailed: deviceFailed(found), ended: null, snapshots: snapshotsView, busy: app.history.busy(found), ...(mates.length ? { gpuMates: mates } : {}), events: events.events, eventsTotal: events.total };
+    },
+    async boxEvents({ box: boxId }) {
+      const found = await boxes.find(boxId);
+      return found && listed(found) ? eventsOf(found.id, null).events : [];
     },
     async "snapshot.takeCheck"({ box: boxId, memory }) {
       try {

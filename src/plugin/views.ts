@@ -1075,12 +1075,12 @@ export function eventLine(event: BoxEvent): string {
   return `${when} UTC: ${eventSentence(event, event.by.is === "unknown" ? null : byWords(event.by))}`;
 }
 
-export function historyText(box: Pick<BoxRecord, "name">, events: readonly BoxEvent[], most: number | null = null): string {
+export function historyText(box: Pick<BoxRecord, "name">, events: readonly BoxEvent[], most: number | null = null, total = events.length): string {
   const days = Math.round(KEPT_FOR_A_BOX_MS / (24 * 60 * 60_000));
   if (!events.length) return `Box ${box.name} has no events in its log. ${PRODUCT} keeps a box's events for ${days} days.`;
   const newest = [...events].reverse();
   const shown = most === null ? newest : newest.slice(0, most);
-  const earlier = newest.length - shown.length;
+  const earlier = total - shown.length;
   return [
     most === null ? `Box ${box.name}'s events, newest first:` : `Recent events, newest first:`,
     ...shown.map((event) => `  ${eventLine(event)}`),
