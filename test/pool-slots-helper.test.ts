@@ -1,7 +1,7 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -240,6 +240,15 @@ function iosSetup(host: FakeDeviceHost, options: { list?: boolean } = {}): strin
 test("mac-ios.sh installs idb_companion from its pin, the slots' helper and home, and a seed it makes by slimming a device as BB Box's admin user", () => {
   const host = fakeDeviceHost({ slim: false, template: false });
   const pool = iosSetup(host);
+  const template = join(host.root, "usr/local/share/bb-box/home");
+  mkdirSync(join(template, ".local/share/claude/versions"), { recursive: true });
+  mkdirSync(join(template, ".local/bin"), { recursive: true });
+  mkdirSync(join(template, ".codex/packages/standalone/releases/0.157.1-aarch64-apple-darwin/bin"), { recursive: true });
+  writeFileSync(join(template, ".local/share/claude/versions/2.1.283"), "#!/bin/sh\n", { mode: 0o755 });
+  symlinkSync("../share/claude/versions/2.1.283", join(template, ".local/bin/claude"));
+  symlinkSync("releases/0.157.1-aarch64-apple-darwin", join(template, ".codex/packages/standalone/current"));
+  mkdirSync(join(host.root, "usr/local/share/bb-box/slot-home/.local/share/claude/versions"), { recursive: true });
+  writeFileSync(join(host.root, "usr/local/share/bb-box/slot-home/.local/share/claude/versions/2.1.200"), "");
   const run = () => spawnSync("/bin/sh", [join(pool, "mac-ios.sh"), pool, "bbbox-admin"], { encoding: "utf8", env: { ...host.env } });
   const result = run();
   assert.equal(result.status, 0, result.stderr);
@@ -251,6 +260,10 @@ test("mac-ios.sh installs idb_companion from its pin, the slots' helper and home
   const seed = host.file(`/usr/local/share/bb-box/ios/${LIST}.disabled.plist`)!;
   assert.equal((seed.match(/<true\/>/g) ?? []).length, list.length, "every label of the list off");
   assert.match(host.file("/usr/local/share/bb-box/slot-home/.zshenv")!, /path_helper/);
+  const slotHome = join(host.root, "usr/local/share/bb-box/slot-home");
+  assert.equal(readlinkSync(join(slotHome, ".local/bin/claude")), "../share/claude/versions/2.1.283", "a slot's user has the box users' own Claude Code, as /usr/local/bin has none");
+  assert.deepEqual(readdirSync(join(slotHome, ".local/share/claude/versions")), ["2.1.283"], "and only the template's versions");
+  assert.equal(readlinkSync(join(slotHome, ".codex/packages/standalone/current")), "releases/0.157.1-aarch64-apple-darwin", "and its Codex");
   assert.deepEqual(host.devices("bbbox-admin"), {}, "the admin user's devices are deleted once the seed is kept");
   assert.equal(host.file(`${HOST}/kept`), "", "set up as a kept host");
   assert.match(host.file(`${HOST}/closed`)!, /^since=/, "closed until BB Box opens it");

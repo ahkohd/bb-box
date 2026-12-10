@@ -213,6 +213,7 @@ async function newerNpmPackage(
   const tarball = typeof latest.dist?.tarball === "string" ? latest.dist.tarball : "";
   const integrity = typeof latest.dist?.integrity === "string" ? latest.dist.integrity : "";
   if (!NPM_TARBALL.test(tarball) || !integrity.startsWith("sha512-")) throw new Error(`npm gives no tarball with a SHA-512 integrity for ${name} ${version}`);
+  if (!tarball.startsWith(`https://registry.npmjs.org/${name}/-/`)) throw new Error(`npm's tarball for ${name} ${version} is ${tarball}, not one of ${name}'s own`);
   const bytes = await upstream.bytes(tarball);
   if (`sha512-${createHash("sha512").update(bytes).digest("base64")}` !== integrity) throw new Error(`${tarball} does not match npm's integrity for it`);
   return swap(version, tarball, createHash("sha256").update(bytes).digest("hex"), `npm registry integrity ${integrity} of ${name} ${version}`);

@@ -799,11 +799,12 @@ test("install-home-tools.sh installs Claude Code, Codex and Pi in the box user's
   assert.match(check("agent CLIs the box user owns", `${shadow}:${join(home, ".local/bin")}`), new RegExp(`^agent CLIs the box user owns\\s+FAIL claude runs ${shadow}/claude, outside `));
   assert.ok(readFileSync(join(SETUP, "..", "src", "backends", "docker", "backend.ts"), "utf8").includes(headless.find((line) => line.startsWith('t "agent CLIs the box user owns"'))!), "Docker's image checks it too");
 
+  mkdirSync(join(home, ".codex/packages/standalone/releases/.staging.left-by-a-failed-install/bin"), { recursive: true });
   const again = tools.install(tools.pins("2.1.300"));
   assert.equal(again.status, 0, String(again.stderr));
   assert.deepEqual(readdirSync(join(home, ".local/share/claude/versions")), ["2.1.300"], "a refresh leaves one version, as claude update does");
   assert.equal(run("claude"), "2.1.300 (Claude Code)");
-  assert.deepEqual(readdirSync(join(home, ".codex/packages/standalone/releases")), [`0.157.1-${CODEX_TARGET}`]);
+  assert.deepEqual(readdirSync(join(home, ".codex/packages/standalone/releases")), [`0.157.1-${CODEX_TARGET}`], "one release, and no staging a failed install left");
 
   const refused = tools.install(tools.pins("2.1.301", "0".repeat(64)));
   assert.notEqual(refused.status, 0);
@@ -897,12 +898,84 @@ test("Windows images install Claude Code, Codex and Pi as the box user, where th
   assert.match(homeTools, /'codex' = Join-Path \$env:LOCALAPPDATA 'Programs\\OpenAI\\Codex\\bin'/);
   assert.match(homeTools, /New-Item -ItemType Junction -Path \$visible -Target \(Join-Path \$current 'bin'\)/);
   assert.match(homeTools, /& \$Npm config set prefix \$prefix --location=user/, "npm installs and updates pi in the box user's prefix");
-  assert.match(homeTools, /& \$Npm install -g --ignore-scripts [^\n]*\$File/);
+  assert.match(homeTools, /& \$Npm install -g --cache \$cache --ignore-scripts [^\n]*\$File/);
   assert.match(homeTools, /\[Environment\]::SetEnvironmentVariable\('Path', \(\(@\(\$dir\) \+ \$rest\) -join ';'\), 'User'\)/, "the box user's copy first on its own PATH");
   assert.match(homeTools, /\$_ -and \$_\.TrimEnd\('\\'\) -ne \$dir -and -not \$_\.StartsWith\("\$dir\\", 'OrdinalIgnoreCase'\)/, "machine PATH entries in or under the old copy go");
   assert.match(homeTools, /Remove-MachineCopy \(Join-Path \$MachineCopies \$MachineCopyOf\[\$Name\]\)/);
   assert.match(homeTools, /\$MachineCopies = 'C:\\Program Files\\bb-box-tools'/);
   assert.match(check, /Check "Claude Code, Codex and Pi are the box user's own"[\s\S]*StartsWith\("\$env:USERPROFILE\\"[\s\S]*\\bb-box-tools\\\\\(claude\|codex\|pi\)/);
+});
+
+test("refresh.ps1 reads no version for Claude Code, Codex or Pi while the machine-wide copy is there, so a refresh moves an image whose pins did not change to the box user's copies (111)", (t) => {
+  if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
+  const root = tempDir("refresh-versions");
+  const machineTools = join(root, "bb-box-tools");
+  const env = { USERPROFILE: join(root, "profile"), LOCALAPPDATA: join(root, "local"), APPDATA: join(root, "roaming") };
+  const program = (path: string, says: string) => {
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, `#!/bin/sh\necho '${says}'\n`, { mode: 0o755 });
+  };
+  program(join(env.USERPROFILE, ".local", "bin", "claude.exe"), "2.1.283 (Claude Code)");
+  program(join(env.LOCALAPPDATA, "Programs", "OpenAI", "Codex", "bin", "codex.exe"), "codex-cli 0.157.1");
+  program(join(env.LOCALAPPDATA, "Programs", "OpenAI", "Codex", "bin", "codex-code-mode-host.exe"), "");
+  program(join(env.APPDATA, "npm", "pi.cmd"), "0.87.1");
+  const harness = [
+    "$ErrorActionPreference = 'Stop'",
+    "$tokens = $null; $errors = $null",
+    "$ast = [Management.Automation.Language.Parser]::ParseFile($env:REFRESH_SCRIPT, [ref]$tokens, [ref]$errors)",
+    "if ($errors.Count) { throw ($errors -join '; ') }",
+    "$versionOf = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Version-Of' }, $true)",
+    "$assignment = $ast.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$versions' }, $true)",
+    ". ([scriptblock]::Create($versionOf.Extent.Text))",
+    "$tools = $env:MACHINE_TOOLS",
+    ". ([scriptblock]::Create($assignment.Extent.Text))",
+    "$out = [ordered]@{}",
+    "foreach ($name in 'claude-code', 'codex', 'pi') { $out[$name] = Version-Of $versions[$name] }",
+    "$out | ConvertTo-Json -Compress",
+  ].join("\n");
+  const versions = () =>
+    JSON.parse(
+      execFileSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", harness], {
+        env: { ...process.env, ...env, REFRESH_SCRIPT: join(SETUP, "windows", "refresh.ps1"), MACHINE_TOOLS: machineTools },
+        encoding: "utf8",
+      }).trim(),
+    ) as Record<string, string | null>;
+
+  assert.deepEqual(versions(), { "claude-code": "2.1.283", codex: "0.157.1", pi: "0.87.1" }, "the box user's copies, at their pins");
+  for (const folder of ["claude", "codex", "pi"]) mkdirSync(join(machineTools, folder), { recursive: true });
+  assert.deepEqual(versions(), { "claude-code": null, codex: null, pi: null }, "with an older image's machine-wide copies, each is installed again, which removes them");
+});
+
+test("home-tools.ps1 gives npm a cache of its own for Pi and removes it after, as Linux and macOS do", (t) => {
+  if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
+  const root = tempDir("home-tools-npm");
+  const appData = join(root, "roaming");
+  const said = join(root, "npm-args");
+  const npm = join(root, "npm");
+  mkdirSync(join(root, "tmp"));
+  writeFileSync(
+    npm,
+    `#!/bin/sh\n[ "$1" = install ] || exit 0\nprintf '%s\\n' "$@" >'${said}'\nwhile [ $# -gt 0 ]; do [ "$1" != --cache ] || { mkdir -p "$2/_cacache" && : >"$2/_cacache/index"; }; shift; done\nmkdir -p '${join(appData, "npm")}' && : >'${join(appData, "npm", "pi.cmd")}'\n`,
+    { mode: 0o755 },
+  );
+  const harness = [
+    "$ErrorActionPreference = 'Stop'",
+    "$tokens = $null; $errors = $null",
+    "$ast = [Management.Automation.Language.Parser]::ParseFile($env:HOME_TOOLS, [ref]$tokens, [ref]$errors)",
+    "if ($errors.Count) { throw ($errors -join '; ') }",
+    "foreach ($name in 'Stop-ProgramsIn', 'Install-NpmGlobal') { . ([scriptblock]::Create($ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true).Extent.Text)) }",
+    "$UserBinOf = @{ 'pi' = Join-Path $env:APPDATA 'npm' }",
+    "$Npm = $env:FAKE_NPM; $File = 'pi-coding-agent-0.87.1.tgz'; $Version = '0.87.1'",
+    "Install-NpmGlobal | Out-Null",
+  ].join("\n");
+  execFileSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", harness], {
+    env: { ...process.env, APPDATA: appData, TMPDIR: join(root, "tmp"), HOME_TOOLS: join(SETUP, "windows", "home-tools.ps1"), FAKE_NPM: npm },
+    stdio: ["ignore", "ignore", "inherit"],
+  });
+  const args = readFileSync(said, "utf8").split("\n");
+  const cache = args[args.indexOf("--cache") + 1]!;
+  assert.ok(cache.startsWith(join(root, "tmp")), `npm's cache, ${cache}, is a temporary folder`);
+  assert.equal(existsSync(cache), false, "and is removed after");
 });
 
 test("windows-arm64-desktop refresh does not stage Proxmox boot.ps1", async () => {

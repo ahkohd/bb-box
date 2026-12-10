@@ -48,6 +48,7 @@ install_codex_standalone() {
     version=$1 file=$2
     root=$HOME/.codex/packages/standalone
     mkdir -p "$root/releases" "$HOME/.local/bin"
+    rm -rf "$root/releases"/.staging.*
     staging=$(mktemp -d "$root/releases/.staging.XXXXXX")
     tar -xzf "$file" -C "$staging" --no-same-owner
     [ "$(jq -r .version "$staging/codex-package.json")" = "$version" ] || { echo "the package is not codex $version" >&2; exit 1; }

@@ -69,8 +69,13 @@ function Install-NpmGlobal {
   & $Npm config set prefix $prefix --location=user | Out-Host
   if ($LASTEXITCODE) { throw "npm could not set the box user's prefix (exit $LASTEXITCODE)" }
   Stop-ProgramsIn $prefix
-  & $Npm install -g --ignore-scripts --no-fund --no-audit --no-update-notifier --loglevel=error $File | Out-Host
-  if ($LASTEXITCODE) { throw "npm could not install pi $Version (exit $LASTEXITCODE)" }
+  $cache = Join-Path ([IO.Path]::GetTempPath()) "bb-box-npm-cache.$PID"
+  try {
+    & $Npm install -g --cache $cache --ignore-scripts --no-fund --no-audit --no-update-notifier --loglevel=error $File | Out-Host
+    if ($LASTEXITCODE) { throw "npm could not install pi $Version (exit $LASTEXITCODE)" }
+  } finally {
+    Remove-Item -LiteralPath $cache -Recurse -Force -ErrorAction SilentlyContinue
+  }
   if (-not (Test-Path -LiteralPath (Join-Path $prefix 'pi.cmd'))) { throw "npm did not install pi.cmd in $prefix" }
   Join-Path $prefix 'node_modules\@earendil-works\pi-coding-agent'
 }

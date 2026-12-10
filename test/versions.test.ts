@@ -181,6 +181,17 @@ test("pi keeps its pin when npm's tarball does not match the integrity npm gives
   assert.deepEqual(resolved.tools.find((tool) => tool.name === "pi" && tool.arch === "x86_64"), pinOf("pi"));
 });
 
+test("pi keeps its pin when npm's latest names a tarball of another package, even one that matches its integrity", async () => {
+  const another = "https://registry.npmjs.org/pi-coding-agent-typo/-/pi-coding-agent-99.0.1.tgz";
+  const { fetch } = upstream({
+    [`https://registry.npmjs.org/${PI_PACKAGE}/latest`]: JSON.stringify({ name: PI_PACKAGE, version: NEXT, dist: { tarball: another, integrity: npmIntegrity(PI_NEXT_BYTES) } }),
+    [another]: PI_NEXT_BYTES,
+  });
+  const versions = await resolveVersions(SETUP, { fetch, now: NOW, verify: trusting });
+  const pi = versions.tools.find((tool) => tool.name === "pi" && tool.arch === "x86_64")!;
+  assert.deepEqual([pi.version, pi.kept], [pinOf("pi").version, `upstream could not be read: npm's tarball for ${PI_PACKAGE} ${NEXT} is ${another}, not one of ${PI_PACKAGE}'s own`]);
+});
+
 test("a tool keeps its pin when its signature does not verify, or its index is not the signed one, saying so (#424)", async () => {
   const refusing: Verify = async (signer) => {
     throw new SignatureError(`gpgv did not accept it: BAD signature from ${signer}`);

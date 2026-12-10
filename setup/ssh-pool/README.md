@@ -238,12 +238,14 @@ It takes the same options as `setup.sh`, except `--reset-hook`.
 - installs BlackHole 2ch, pinned, as the Mac's audio input
 - installs the agent CLIs BB runs threads with, Claude Code, Codex (its
   complete release package, with `codex-code-mode-host` beside `codex`) and Pi,
-  pinned as the Linux images pin them, in the box users' home template, so
-  each box user owns its copies in `~/.local` and `~/.codex` and their own
-  updaters work
+  pinned as the Linux images pin them, in the box users' home template and
+  the iOS slots' home, so each box user owns its copies in `~/.local` and
+  `~/.codex` and their own updaters work
   ([111](../../docs/decisions/111-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md)).
-  It removes the copies an older setup put in `/usr/local/lib/bb-box`, and
-  the Mac's waiting box user gets the new ones when the setup ends
+  The Mac's waiting box user gets the new ones when the setup ends. Then the
+  setup removes the copies an older setup put in `/usr/local/lib/bb-box`,
+  unless a box holds the Mac or an iOS slot: its user may still run them, so
+  they stay, and the setup says to run it again once no box holds either
 - adds a launch daemon that clears BB's lock and PID files in box homes at
   boot
 - keeps the Mac awake, starts it after a power failure, and turns off

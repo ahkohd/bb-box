@@ -655,9 +655,18 @@ make_user() {
 
 user_made() { [ "$(attribute "$1" UniqueID)" = "$2" ] && [ -s "$STATE/passwords/$1" ]; }
 
+AGENT_CLI_VERSIONS=".local/share/claude/versions .codex/packages/standalone/releases"
+
 home_from_template_again() {
   home=$ROOT/Users/$1
   [ -d "$TEMPLATE" ] && [ -d "$home" ] || return 0
+  for versions in $AGENT_CLI_VERSIONS; do
+    [ -d "$TEMPLATE/$versions" ] || continue
+    for old in "$home/$versions"/* "$home/$versions"/.staging.*; do
+      [ -e "$old" ] || [ -L "$old" ] || continue
+      [ -e "$TEMPLATE/$versions/${old##*/}" ] || rm -rf "$old"
+    done
+  done
   cp -R "$TEMPLATE/." "$home/" && chown -R "$2:20" "$home"
 }
 

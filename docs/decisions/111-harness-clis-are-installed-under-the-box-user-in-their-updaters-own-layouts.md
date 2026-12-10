@@ -24,18 +24,20 @@ Each updater looks for its own layout:
 
 Images install Claude Code, Codex and Pi under the box user, in the layouts above, and keep their pins and SHA-256 checks.
 
-- Pi is a global npm package in the box user's own prefix: `~/.local` on Linux and macOS, with `NPM_CONFIG_PREFIX` set on macOS, and `%APPDATA%\npm` on Windows. Its pin is npm's tarball, whose SHA-256 is checked, and which must match npm's own integrity for it when its version is resolved. It is installed with `--ignore-scripts`. Pi's managed install needs a launcher, an install root setting and its own `npm ci` from pi.dev: more to pin and check for the same result.
+- Pi is a global npm package in the box user's own prefix: `~/.local` on Linux and macOS, with `NPM_CONFIG_PREFIX` set on macOS, and `%APPDATA%\npm` on Windows. Its pin is npm's tarball, whose SHA-256 is checked, and which must match npm's own integrity for it when its version is resolved. It is installed with `--ignore-scripts`. Its dependencies come from npm when the image is built: Pi's `npm-shrinkwrap.json` locks their versions where a release has one, as 0.87.1 does, and a release without one, as 1.9.0 is, gets the newest its `package.json` allows. bb-box does not refuse a newer Pi for lacking one. Pi's managed install needs a launcher, an install root setting and its own `npm ci` from pi.dev: more to pin and check for the same result.
 - `pins.json` says each tool's layout in its `home` field: `claude-native`, `codex-standalone` or `npm-global`. A tool with a layout is not installed root owned.
 - On Linux, `install-home-tools.sh` installs them as the box user, and `install-tools.sh` removes the copies and links an older image has in `/opt/bb-box-tools` and `/usr/local/bin`. `~/.local/bin` is already first on the image's `PATH`.
 - On Windows, `home-tools.ps1` installs each one as the box user, puts its folder first on the user `PATH`, and removes its folder in `C:\Program Files\bb-box-tools` and the machine `PATH`'s entries for it. The first logon and `refresh.ps1` run it.
-- On a Mac in the SSH host pool, `setup-mac.sh` installs them in the box users' home template, which each box user's home is copied from, and removes those in `/usr/local/lib/bb-box` and their links. `.zshenv` puts `~/.local/bin` first. `machine init` copies the template into the waiting box user's home again, so a spare made before `setup-mac.sh` ran gets them.
+- On a Mac in the SSH host pool, `setup-mac.sh` installs them in the box users' home template, which each box user's home is copied from, and in the iOS slots' home. `.zshenv` puts `~/.local/bin` first. `machine init` copies the template into the waiting box user's home again, with only the template's Claude Code versions and Codex releases, so a spare made before `setup-mac.sh` ran gets them. Then, when no box holds the Mac or an iOS slot, `setup-mac.sh` removes the copies in `/usr/local/lib/bb-box` and their links. While one does, its user may still run them, so they stay until `setup-mac.sh` runs again.
 - The image checks fail when `claude`, `codex` or `pi` runs from outside the box user's home, or, on Windows, when the machine `PATH` still has a `bb-box-tools` entry for one.
 
 ## Consequences
 
 - BB's provider CLI updates, and each tool's own updater, work on boxes. A box can run a newer version than its image's record says. The record still says what the image was built with.
 - A change to `pins.json` makes images due, as 049 and 054 say, and their refresh moves existing images to the new layout. A spare from an older build is replaced, as each backend's `fromCurrentBuild` says it is old.
+- `pi update --self` gives npm the prefix Pi is installed in, so BB's Pi update works on a Mac whatever its daemon's environment.
 - Each box user has its own copy, about 700 MB on a Mac. A Mac's next box user is made with them ahead of its claim.
+- A running box keeps the copies its image had until it is replaced, and BB's updates of them still fail there. Releasing it and acquiring a new box gives the new layout; the [images guide](../guide/images.md) says how to move a Linux box by hand.
 - A box can update its harnesses to versions bb-box has not checked. The pins say what a new box starts with, not what it keeps.
 - Tart's macOS images install no harnesses, and the ACP Pooler plugin's Antigravity CLI is left as that plugin has it.
 - `bb box doctor` does not warn about harnesses that are behind. That is [#1524](https://github.com/ahkohd/bb-box/issues/1524).

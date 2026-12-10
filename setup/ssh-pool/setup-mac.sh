@@ -221,6 +221,7 @@ for old in "$versions"/*; do [ "$old" = "$versions/$CLAUDE_VERSION" ] || rm -rf 
 
 standalone=$template/.codex/packages/standalone
 release=$CODEX_VERSION-aarch64-apple-darwin
+rm -rf "$standalone/releases"/.staging.*
 if [ ! -x "$standalone/releases/$release/bin/codex" ]; then
   download=$(pinned_download codex "$CODEX_VERSION" "$CODEX_SHA256" \
     "https://github.com/openai/codex/releases/download/rust-v$CODEX_VERSION/codex-package-aarch64-apple-darwin.tar.gz") || exit 1
@@ -248,13 +249,6 @@ if ! grep -q "\"version\": *\"$PI_VERSION\"" "$pi_package/package.json" 2>/dev/n
   rm -rf "$(dirname "$download")"
 fi
 [ -e "$template/.local/bin/pi" ] || die "npm did not install pi in the box users' home template."
-
-for tool in claude-code codex pi; do
-  for old in "$ROOT/usr/local/lib/bb-box/$tool"-[0-9]*; do [ ! -d "$old" ] || rm -rf "$old"; done
-done
-for cli in claude codex pi; do
-  case "$(readlink "$ROOT/usr/local/bin/$cli" 2>/dev/null)" in /usr/local/lib/bb-box/*) rm -f "$ROOT/usr/local/bin/$cli" ;; esac
-done
 
 # BlackHole 2ch (#631, 058): a virtual audio device whose output comes back on
 # its input. The Mac has no microphone of its own, so it is the only input, and
@@ -392,6 +386,29 @@ snapshots=$("$ROOT$LIBEXEC/machine" snapshot probe 2>&1) || {
 probed() { printf '%s\n' "$snapshots" | sed -n "s/^snapshot\.$1=//p" | head -n 1; }
 [ -z "$(probed left)" ] || warn "The snapshot probe could not remove its trial, which leaves $(probed left | sed 's/ /, /g'). As root, delete each file there with rm, then its folder with rmdir."
 generation=$(value generation)
+
+root_owned_agent_clis() {
+  for tool in claude-code codex pi; do
+    for old in "$ROOT/usr/local/lib/bb-box/$tool"-[0-9]*; do [ ! -d "$old" ] || echo "$old"; done
+  done
+}
+box_users_may_run_them() {
+  [ "$(value marker)" = none ] || return 0
+  for slots in held ready making releasing; do
+    [ "$(value "slots.$slots")" = 0 ] || [ -z "$(value "slots.$slots")" ] || return 0
+  done
+  return 1
+}
+if [ -n "$(root_owned_agent_clis)" ]; then
+  if ! box_users_may_run_them; then
+    root_owned_agent_clis | while read -r old; do rm -rf "$old"; done
+    for cli in claude codex pi; do
+      case "$(readlink "$ROOT/usr/local/bin/$cli" 2>/dev/null)" in /usr/local/lib/bb-box/*) rm -f "$ROOT/usr/local/bin/$cli" ;; esac
+    done
+  else
+    warn "A box holds this Mac or one of its iOS slots, or the helper could not say, so the old copies of Claude Code, Codex and Pi in /usr/local/lib/bb-box stay for the box users made before this setup. Run setup-mac.sh again when no box holds the Mac or a slot, to remove them."
+  fi
+fi
 
 # What BB's installer and a box's GitHub access need.
 node=$(value node | sed 's/^v//')

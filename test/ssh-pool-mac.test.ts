@@ -111,10 +111,18 @@ test("init gives a free Mac's waiting box user the home template's files again, 
   mkdirSync(join(template, ".local/bin"), { recursive: true });
   writeFileSync(join(template, ".local/share/claude/versions/2.1.283"), "#!/bin/sh\n", { mode: 0o755 });
   symlinkSync("../share/claude/versions/2.1.283", join(template, ".local/bin/claude"));
+  mkdirSync(join(template, ".codex/packages/standalone/releases/0.157.1-aarch64-apple-darwin"), { recursive: true });
+  const waiting = join(mac.root, "Users/bbx-0");
+  for (const superseded of [".local/share/claude/versions/2.1.200", ".codex/packages/standalone/releases/0.150.0-aarch64-apple-darwin/bin/codex"]) {
+    mkdirSync(dirname(join(waiting, superseded)), { recursive: true });
+    writeFileSync(join(waiting, superseded), "#!/bin/sh\n");
+  }
 
   const again = mac.helper(["init"]);
   assert.equal(again.status, 0, again.stderr);
   assert.equal(readlinkSync(join(mac.root, "Users/bbx-0/.local/bin/claude")), "../share/claude/versions/2.1.283");
+  assert.deepEqual(readdirSync(join(waiting, ".local/share/claude/versions")), ["2.1.283"], "the versions the template no longer has are gone");
+  assert.deepEqual(readdirSync(join(waiting, ".codex/packages/standalone/releases")), ["0.157.1-aarch64-apple-darwin"]);
   assert.ok(mac.lines("owners").some((line) => line === `70000 ${mac.data}/Users/bbx-0/.local/share/claude/versions/2.1.283`), "the user owns its copy");
   assert.equal(count(mac, "sysadminctl -addUser"), 1, "the user is kept");
 
@@ -1223,24 +1231,77 @@ test("setup-mac.sh fails if the Codex package lacks codex-code-mode-host, and re
   assert.match(failed.stderr, /codex 0\.157\.1 has no executable bin\/codex-code-mode-host\./);
 
   const upgraded = setupMac();
-  const lib = join(upgraded.root, "usr/local/lib/bb-box");
-  mkdirSync(join(upgraded.root, "usr/local/bin"), { recursive: true });
-  for (const [command, dir, target] of [
-    ["claude", "claude-code-2.1.283", "claude"],
-    ["codex", "codex-0.157.1", "bin/codex"],
-    ["pi", "pi-0.87.1", "pi"],
-  ]) {
-    mkdirSync(dirname(join(lib, dir, target)), { recursive: true });
-    writeFileSync(join(lib, dir, target), "#!/bin/sh\n", { mode: 0o755 });
-    symlinkSync(`/usr/local/lib/bb-box/${dir}/${target}`, join(upgraded.root, "usr/local/bin", command));
-  }
+  const lib = plantRootOwnedAgentClis(upgraded);
+  const releases = join(upgraded.root, "usr/local/share/bb-box/home/.codex/packages/standalone/releases");
+  mkdirSync(join(releases, ".staging.4242/bin"), { recursive: true });
   mkdirSync(join(lib, "kept"));
   symlinkSync("/opt/homebrew/bin/gh", join(upgraded.root, "usr/local/bin/gh"));
 
   const ok = upgraded.setup(key);
   assert.equal(ok.status, 0, ok.stderr);
   assert.deepEqual(readdirSync(lib), ["kept"], "only what bb-box's own agent CLIs left is removed");
+  assert.deepEqual(readdirSync(releases), ["0.157.1-aarch64-apple-darwin"], "no staging a failed setup left, to be copied into every box user's home");
   const links = readdirSync(join(upgraded.root, "usr/local/bin"));
   for (const command of ["claude", "codex", "pi"]) assert.ok(!links.includes(command), `no ${command} link left in /usr/local/bin`);
   assert.equal(readlinkSync(join(upgraded.root, "usr/local/bin/gh")), "/opt/homebrew/bin/gh");
+});
+
+const ROOT_OWNED_AGENT_CLIS = [
+  ["claude", "claude-code-2.1.283", "claude"],
+  ["codex", "codex-0.157.1", "bin/codex"],
+  ["pi", "pi-0.87.1", "pi"],
+] as const;
+
+function plantRootOwnedAgentClis(mac: FakeMacos): string {
+  const lib = join(mac.root, "usr/local/lib/bb-box");
+  mkdirSync(join(mac.root, "usr/local/bin"), { recursive: true });
+  for (const [command, dir, target] of ROOT_OWNED_AGENT_CLIS) {
+    mkdirSync(dirname(join(lib, dir, target)), { recursive: true });
+    writeFileSync(join(lib, dir, target), "#!/bin/sh\n", { mode: 0o755 });
+    symlinkSync(`/usr/local/lib/bb-box/${dir}/${target}`, join(mac.root, "usr/local/bin", command));
+  }
+  return lib;
+}
+
+function assertRootOwnedAgentClisKept(mac: FakeMacos, why: string): void {
+  for (const [command, dir, target] of ROOT_OWNED_AGENT_CLIS) {
+    assert.equal(readlinkSync(join(mac.root, "usr/local/bin", command)), `/usr/local/lib/bb-box/${dir}/${target}`, `${command}'s link stays ${why}`);
+    assert.ok(existsSync(join(mac.root, "usr/local/lib/bb-box", dir, target)), `${command}'s copy stays ${why}`);
+  }
+}
+
+test("setup-mac.sh keeps the root-owned agent CLIs while a box holds the Mac or an iOS slot, and when it could not make the waiting box user, and says to run it again", () => {
+  const key = ["--key", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPoolKeyForTests bb-box"];
+  const runAgain = /- A box holds this Mac or one of its iOS slots, or the helper could not say, so the old copies of Claude Code, Codex and Pi in \/usr\/local\/lib\/bb-box stay for the box users made before this setup\. Run setup-mac\.sh again when no box holds the Mac or a slot, to remove them\./;
+
+  const lent = setupMac();
+  assert.equal(lent.setup(key).status, 0);
+  const claim = lent.helper(["claim", "0"], CLAIM());
+  assert.equal(claim.status, 0, claim.stderr);
+  plantRootOwnedAgentClis(lent);
+  const whileLent = lent.setup(key);
+  assert.equal(whileLent.status, 0, whileLent.stderr);
+  assertRootOwnedAgentClisKept(lent, "while the box's user, made before this setup, runs it");
+  assert.match(whileLent.stdout, runAgain);
+
+  const slotHeld = setupMac();
+  assert.equal(slotHeld.setup(key).status, 0);
+  writeFileSync(join(slotHeld.root, "usr/local/libexec/bb-box/device-host"), "echo held=1\necho ready=0\n");
+  mkdirSync(join(slotHeld.root, "var/db/bb-box/host"), { recursive: true });
+  writeFileSync(join(slotHeld.root, "var/db/bb-box/host/kept"), "");
+  plantRootOwnedAgentClis(slotHeld);
+  const whileSlotHeld = slotHeld.setup(key);
+  assert.equal(whileSlotHeld.status, 0, whileSlotHeld.stderr);
+  assertRootOwnedAgentClisKept(slotHeld, "while a slot's user, made before this setup, runs it");
+  assert.match(whileSlotHeld.stdout, runAgain);
+
+  const userNotMade = setupMac();
+  assert.equal(userNotMade.setup(key).status, 0);
+  rmSync(join(userNotMade.root, "var/db/bb-box/passwords/bbx-0"));
+  userNotMade.flag("sysadminctl-fails");
+  plantRootOwnedAgentClis(userNotMade);
+  const failed = userNotMade.setup(key);
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /The helper could not make the first box user\./);
+  assertRootOwnedAgentClisKept(userNotMade, "for the box user the next setup makes");
 });
