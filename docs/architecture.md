@@ -303,7 +303,38 @@ any state -> releasing -> released     (release, or the thread is archived or de
    logs why.
 
 Stopping keeps the disk and frees memory or a GPU. It never happens on a
-timer: boxes do not expire.
+timer: boxes do not expire. A stop, a start, or a restart for a resize or
+a GPU userspace update that fails, or that bb-box's restart cuts short,
+can leave a box stopping or starting. Each sweep reads the power of such a
+box and moves it to ready, stopped or gone to match. It changes nothing
+while a task of the box runs, even one that began while it read the
+power. It logs a stop or start by bb-box's upkeep, at the time it read the
+power, only when the power changed from before the task: a box that ran
+before a stop or a restart for a resize and is found stopped, or one that
+was stopped before a start and is found running. The restart for a GPU
+userspace update is a stop then a start, each judged on its own. A box
+found gone, and a power the backend cannot read, log nothing, and the
+latter leaves the box as it is.
+
+A box moves at once to where its task was going, stopped for a stop and
+ready for a start, or to gone. It moves back to the state it had before the
+task only once the stop or start it is stuck in was asked for at least 10
+minutes before, by the box log, as a backend can finish a stop or start on
+its own after bb-box restarts. A restart for a resize waits the same 10
+minutes from when the resize was asked for, whether the guest reads running
+or stopped, as the backend may still be shutting it down or starting it
+again. A box with no such entry in its log moves at once. A box found
+running after a start, which upkeep logs as started, or after a restart for
+a resize, which it logs nothing for, then gets what a start does once its
+guest runs, in its own turn: the resize marked as cut short, its identity
+marker, a read of NVIDIA's userspace, and BB's daemon reconnected, or the
+enrolment of a box the sweep restored. Upkeep marks a GPU userspace update
+cut short before it settles the box, so that read finds the update done
+when the box has the new userspace.
+
+A start that fails, but after which the guest reads running, moves the box
+to ready. bb-box logs it as started, by whoever asked for the start, and
+gives it what a start does once its guest runs.
 
 A ready or stopped box can change hands, to another thread or to your
 machines ([111](decisions/111-a-box-can-change-hands-between-threads-and-your-machines.md)).

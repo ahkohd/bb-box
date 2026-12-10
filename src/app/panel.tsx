@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import type { BoxResult, Contract, PanelState, ThreadOnBox } from "../plugin/contract.ts";
 import type { BoxView } from "../plugin/views.ts";
 import { BoxRow, type Held } from "./box-row.tsx";
+import { FoldedBoxRows } from "./dead-boxes.tsx";
 import type { BoxAction } from "./box-menu.tsx";
 import { InUseDialog, ProblemLine, type InUse } from "./box-actions.tsx";
 import { EmptyPanel, forThread, message, SETTINGS_PATH, useLive, useNow } from "./common.tsx";
@@ -45,6 +46,11 @@ export function BoxesPanel({ threadId }: { threadId: string }) {
     ...(runsOn ? [{ box: runsOn.box, held: { owner: runsOn.owner, threadId: runsOn.threadId, threadTitle: runsOn.threadId ? (runsOn.threadId in titles ? threadGroupHeading(titles[runsOn.threadId]) : null) : null } }] : []),
     ...boxes.map((box) => ({ box, held: null })),
   ];
+
+  const keptOutOfFold = (each: (typeof rows)[number], foldOpen: boolean) => each.held !== null || (!foldOpen && open === each.box.id);
+  const row = ({ box, held }: (typeof rows)[number]) => (
+    <BoxRow key={box.id} box={box} threadId={threadId} opening={{ details: open === box.id, toggle: () => setOpen((current) => (current === box.id ? null : box.id)) }} act={act} now={now} held={held} onBoxesPage={() => nav.go(boxPage(box.id))} />
+  );
 
   const settle = async (result: Promise<BoxResult>, onThreads?: (threads: readonly ThreadOnBox[]) => void): Promise<string | null> => {
     let refused: string | null;
@@ -123,9 +129,7 @@ export function BoxesPanel({ threadId }: { threadId: string }) {
       {rows.length ? (
         <div className="rounded-lg border border-border bg-card px-4 py-1">
           <div className="divide-y divide-border">
-            {rows.map(({ box, held }) => (
-              <BoxRow key={box.id} box={box} threadId={threadId} opening={{ details: open === box.id, toggle: () => setOpen((current) => (current === box.id ? null : box.id)) }} act={act} now={now} held={held} onBoxesPage={() => nav.go(boxPage(box.id))} />
-            ))}
+            <FoldedBoxRows key={threadId} rows={rows} row={row} kept={keptOutOfFold} />
           </div>
         </div>
       ) : (

@@ -43,6 +43,7 @@ import { REPOSITORY_URL } from "./settings-backends.tsx";
 import { NewBox, useDesktopOnDemand, useDesktopProblemShownOnce, type SizeRequest } from "./new-box.tsx";
 import { SetupProgress } from "./first-run.tsx";
 import { BoxRow } from "./box-row.tsx";
+import { FoldedBoxRows } from "./dead-boxes.tsx";
 import type { BoxAction } from "./box-menu.tsx";
 import type { BoxOpens } from "./box-opens.tsx";
 import { ProblemLine, useMachineActions, useThreadBoxActions } from "./box-actions.tsx";
@@ -2578,6 +2579,9 @@ function BoxList({ opening }: { opening?: BoxesTab }) {
             {tab === "threads"
               ? [...groups].map(([threadId, rows]) => {
                   const heading = threadGroupHeading(titleOf(threadId));
+                  const row = ({ box, busy }: (typeof rows)[number]) => (
+                    <BoxRow key={box.id} box={box} threadId={threadId} opening={{ page: ways.page(box.id) }} act={actOn(threadId)} now={now} opens={ways.opens} busy={busy} threading={false} />
+                  );
                   return (
                     <section key={threadId} aria-label={heading} className="overflow-hidden rounded-lg border border-border bg-card">
                       <div className="mt-1.5 flex h-7 items-center gap-3 pl-4 pr-3">
@@ -2588,9 +2592,7 @@ function BoxList({ opening }: { opening?: BoxesTab }) {
                         <IconButton label="Open thread" icon="ArrowUpRight" onClick={() => navigate.toThread(threadId)} />
                       </div>
                       <div className="mt-1.5 divide-y divide-border px-4">
-                        {rows.map(({ box, busy }) => (
-                          <BoxRow key={box.id} box={box} threadId={threadId} opening={{ page: ways.page(box.id) }} act={actOn(threadId)} now={now} opens={ways.opens} busy={busy} threading={false} />
-                        ))}
+                        <FoldedBoxRows rows={rows} row={row} kept={() => narrowed} page />
                       </div>
                     </section>
                   );
