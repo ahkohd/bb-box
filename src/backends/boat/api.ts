@@ -61,6 +61,14 @@ function stateFrom(raw: unknown): SandboxState {
   return (KNOWN_STATES as readonly unknown[]).includes(raw) ? (raw as SandboxState) : UNREAD_STATE;
 }
 
+export function isUnread(state: SandboxState): boolean {
+  return state === UNREAD_STATE;
+}
+
+export function failedOrUnread(state: SandboxState): boolean {
+  return state === "error" || isUnread(state);
+}
+
 export function isRunning(state: SandboxState): boolean {
   return (RUNNING_STATES as readonly string[]).includes(state);
 }
@@ -575,7 +583,7 @@ export class BoatApi {
       if (wanted(sandbox)) return sandbox;
       if (sandbox.state === "error") throw new BoatError("failed", 409, "sandbox_error", `boat's sandbox ${id} failed${sandbox.error ? `: ${sandbox.error}` : "."}`);
       last = sandbox;
-      if (this.#now() >= deadline) throw new BoatError("busy", 504, "timeout", `boat's sandbox ${id} is still ${sandbox.state}.`);
+      if (this.#now() >= deadline) throw new BoatError("busy", 504, "timeout", isUnread(sandbox.state) ? `boat gave no state for sandbox ${id}.` : `boat's sandbox ${id} is still ${sandbox.state}.`);
       await this.#sleep(POLL_MS, signal);
     }
   }

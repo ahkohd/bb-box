@@ -21,5 +21,5 @@ boat's `error` state is `stopped` power. A start that fails so leaves the box st
 ## Consequences
 
 - A box whose start failed this way is stopped, not starting.
-- A ready box whose sandbox fails reads as a crashed stop that bb-box did not ask for. bb-box starts it again once, as for any crashed box, and a start that fails again leaves it stopped.
+- A ready box whose sandbox fails reads as a crashed stop that bb-box did not ask for. bb-box starts it again, as for any crashed box, at most once in 10 minutes. A start that fails again leaves it stopped.
 - Should boat move a sandbox from `error` to running by itself, the sweep reads it as a start from outside bb-box, and the box is ready again.

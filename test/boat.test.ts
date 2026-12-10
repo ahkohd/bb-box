@@ -253,6 +253,22 @@ test("a sandbox answer with no state, or one bb-box does not know, reads as powe
   assert.equal((await backend.held()).find((held) => held.ref === guest.ref)?.power, "unknown");
 });
 
+test("a template whose sandbox boat gives no state for is not forked, and a box forks a template boat says is stopped", async () => {
+  const { fake, backend, templates } = setup();
+  fake.sandboxes.get(templates.linux!)!.state = "rebooting";
+  const usable = fake.add({ labels: { [LABELS.install]: "inst1", [LABELS.role]: TEMPLATE_ROLE, [LABELS.kind]: "linux", [LABELS.key]: "fp1" }, name: templateName("linux", "ready"), state: "archived", type: "default" });
+  const guest = await backend.acquire(box("b1"), null, hooks().hooks, signal());
+  assert.equal(fake.sandboxes.get(String(guest.data?.sandbox))?.forkedFrom, usable.id);
+});
+
+test("a wait for a sandbox that boat gives no state for says so, not that the sandbox is still in some state", async () => {
+  const fake = new FakeBoat();
+  let clock = 0;
+  const api = new BoatApi({ key: FAKE_BOAT_KEY, fetch: fake.fetch, now: () => clock, sleep: async (ms) => void (clock += ms) });
+  const sandbox = fake.add({ labels: {}, state: "rebooting" });
+  await assert.rejects(api.waitFor(sandbox.id, (each) => each.state === "archived", clock + 60_000), /boat gave no state for sandbox bx_\w+\.$/);
+});
+
 test("the upkeep renews the auto-stop of the running boxes BB Box holds, once it is near, and lets a sandbox no record names run out", async () => {
   let now = Date.parse("2030-01-01T00:00:00Z");
   const { fake, backend } = setup({ now: () => now });

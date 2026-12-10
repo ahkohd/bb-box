@@ -6,7 +6,7 @@ import { abortable } from "../../core/abortable.ts";
 import { setupDir } from "../setup-dir.ts";
 import type { BackendStorage } from "../types.ts";
 import type { RunResult } from "../../transports/types.ts";
-import { BoatError, isRunning, isStarting, isStopped, type BoatApi, type Sandbox, type SandboxSize } from "./api.ts";
+import { BoatError, failedOrUnread, isRunning, isStarting, isStopped, type BoatApi, type Sandbox, type SandboxSize } from "./api.ts";
 import { BOAT_TEMPLATE_KINDS, type BoatKind } from "./config.ts";
 import type { BoatOwner } from "./owner.ts";
 import { PRODUCT } from "../../brand.ts";
@@ -413,7 +413,7 @@ export class BoatTemplates {
 
   async #usable(record: TemplateRecord, signal?: AbortSignal): Promise<boolean> {
     const sandbox = await this.#deps.api.get(record.sandbox, signal);
-    return sandbox !== null && sandbox.dataExpiredAt === null && sandbox.state !== "error";
+    return sandbox !== null && sandbox.dataExpiredAt === null && !failedOrUnread(sandbox.state);
   }
 
   async due(signal?: AbortSignal): Promise<{ readonly kind: BoatKind; readonly why: string }[]> {
