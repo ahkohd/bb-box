@@ -77,13 +77,21 @@ does nothing to spans, so a repeated or late event is harmless.
   bb-box, with the power it found.
 - An event for a box with no life starts a life marked partial, with "Not
   known" for what it does not say.
-- "acquire-failed", "gone", "released" and "forgotten" end the life once. A
-  later event for an ended life is ignored. A guest found again after "gone"
-  stays ended: its record is gone too.
+- "acquire-failed", "released" and "forgotten" end the life once. A later
+  event for an ended life is ignored.
+- "gone" sets the power to none and marks the life gone, but does not end
+  it. A backend can report the guest again, and the record goes back to ready
+  or stopped with no event. Any later event means the life goes on, and a
+  later disappearance writes "gone" again. A gone life ends when its record
+  is dropped.
+- A claimed spare whose start fails writes "start-failed", not
+  "acquire-failed": the thread still holds the box and can start it later.
+  Stats count a failed claim as a "made" from a spare followed by
+  "start-failed".
 
-The dead-records work (#1530 and #1519) adds "acquire-failed" and "gone",
-agreed with its orchestrator. It writes "acquire-failed" on every path that
-writes "made", "gone" once, "released" by bb-box when it drops a dead
+The dead-records work (#1530, #1519 and #1548) adds "acquire-failed" and "gone",
+agreed with its orchestrator. It writes "acquire-failed" when a normal or forked
+acquire fails, "gone" once for each disappearance, "released" by bb-box when it drops a dead
 record, and "stopped" or "started" by bb-box at the time upkeep saw a settled
 record.
 
@@ -102,7 +110,11 @@ The sweep reconciles lives with box records each time it runs.
 - A life whose box has no record, and no end, ends at the last time the box
   was seen, marked "end not known". This covers a lost "released" and the
   releases that drop a record with no event.
-- A box record with no life gets one, marked backfilled.
+- A box record with no life gets one, marked backfilled. A record that is
+  already failed ends its life as a failed acquire. A record that is already
+  gone gets a life marked gone, which ends when the record is dropped. Records
+  that failed or went before "acquire-failed" and "gone" existed never write
+  them, so this is the only place they end.
 - A life whose open span disagrees with its record's power is corrected.
 
 The first reconcile is the backfill. It reads box records, live and dead,
@@ -111,7 +123,9 @@ went) and the box log's remaining events. Backfilled spans start at ready
 and end at the record's stop, or run on. Stats flag backfilled hours. When it
 has finished, it saves a mark the dead-records work reads before it drops
 any record. It merges with lives the fold made meanwhile, so it can run after
-Boxes has started taking work.
+Boxes has started taking work. It matches lives by box id, never by event
+sequence numbers, which start again at 1 if the box log was empty when a
+migration ran.
 
 ### Where history starts
 
