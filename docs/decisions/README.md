@@ -56,10 +56,10 @@ which records still stand as written. The current design as a whole is in
 | [046](046-windows-on-a-mac-runs-in-qemu-in-the-tart-backend.md) | Windows on a Mac runs in QEMU, in the Tart backend | Current |
 | [047](047-a-physical-mac-is-an-ssh-pool-machine-lent-with-a-new-user-at-its-console.md) | A physical Mac is an SSH pool machine, lent with a new user at its console | Current; a real Mac's live check is to come |
 | [048](048-a-wayland-desktop-is-sway-with-floating-windows-streamed-by-wayvnc.md) | A Wayland desktop is Sway with floating windows, streamed by wayvnc | Current |
-| [049](049-a-project-image-is-a-script-on-the-standard-image-and-images-are-rebuilt-when-stale.md) | A project's image is a script on the standard image, and images are rebuilt when stale | Current |
+| [049](049-a-project-image-is-a-script-on-the-standard-image-and-images-are-rebuilt-when-stale.md) | A project's image is a script on the standard image, and images are rebuilt when stale | Current; superseded in part by 111 for when an image is due and how pins move |
 | [050](050-a-box-can-join-the-operators-tailnet-as-an-ephemeral-node.md) | A box can join the operator's tailnet as an ephemeral node | Not built yet, but for TUN in Proxmox LXC templates |
 | [053](053-microsandbox-runs-light-linux-boxes-as-microvms.md) | microsandbox runs light Linux boxes as microVMs | Current, amended: an option beside Docker, not the default |
-| [054](054-windows-images-are-refreshed-in-a-box-of-the-current-build.md) | Windows images are refreshed in a box of the current build | Being built; extended by 110 |
+| [054](054-windows-images-are-refreshed-in-a-box-of-the-current-build.md) | Windows images are refreshed in a box of the current build | Being built; extended by 110; superseded in part by 111, as Windows pins move weekly |
 | [055](055-cloud-boxes-run-on-cloud-hosts-first-and-a-cloud-vm-per-box-later.md) | Cloud boxes run on cloud hosts first, and a cloud VM per box later | Not built yet |
 | [056](056-linux-x11-desktops-add-a-selkies-stream-and-rfb-stays-for-the-rest-tuned.md) | Linux X11 desktops add a Selkies stream, and RFB stays for the rest, tuned | Current, amended: video for every viewer, on by default |
 | [057](057-linux-boxes-can-be-proxmox-vms-for-their-own-kernel.md) | Linux boxes can be Proxmox VMs, for their own kernel | Proposed |
@@ -115,3 +115,4 @@ which records still stand as written. The current design as a whole is in
 | [108](108-proxmox-lxc-boxes-get-swap-in-proportion-to-their-memory.md) | Proxmox LXC boxes get swap in proportion to their memory | Accepted |
 | [109](109-proxmox-lxc-reclaims-idle-page-cache-through-cgroup-memory-reclaim.md) | Proxmox LXC reclaims cold page cache from idle containers through cgroup memory.reclaim | Accepted |
 | [110](110-windows-boot-address-runs-at-normal-priority-without-wmi-or-dad.md) | Windows boot address runs at normal priority without WMI or DAD | Accepted; extends 039 and 054 |
+| [111](111-pins-are-refreshed-weekly-by-a-generated-pull-request.md) | Pins are refreshed weekly by a generated pull request | Accepted; extends 049 and 054 |

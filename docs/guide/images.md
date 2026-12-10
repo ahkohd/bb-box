@@ -44,7 +44,30 @@ With **Rebuild each night** on, on the Images page of [settings](settings.md#ima
 - a Windows image is due after a month
 - a Linux or Android image is due when a file it is built from changes: any file in the guest folder its build copies, its backend's build script, or, for Docker and microsandbox, any file that `setup/docker/image-sources` lists. Hidden files count too. Only the `.DS_Store` and `._` files a Mac adds to a copy do not
 
+An image counts as due from 12 hours before its week or month is up. A build ends some minutes after the night's run starts, so a weekly image is rebuilt on the seventh night, not the eighth.
+
 A Windows image is refreshed in a box of its current build, which installs Windows' updates and the pinned tools. The build before stays as a rollback until the next refresh succeeds. How to go back to it is in the [Proxmox QEMU](../../setup/proxmox-qemu/README.md#update) and [Tart](../../setup/tart/README.md#update) guides. Proxmox QEMU's Linux images are refreshed the same way, in a box, with the build before kept as a rollback.
+
+## Tool versions and their pins
+
+Claude Code, Codex, pi, gh and Chrome change often. BB Box pins each one, with the SHA-256 its upstream publishes, in the files under `setup`. What a pin means depends on the image:
+
+- a Linux image's build takes upstream's latest stable release of each, checked against the SHA-256 upstream publishes, and never a version older than the pin. The pin is the oldest version a build takes
+- a Windows image, and a Mac in the SSH host pool, install the pinned version as it is
+
+`bb box images versions` shows both, and the versions the standard images carry now, such as "Standard images carry codex 0.175.0 (9 images)". It reads upstream, so it takes a few seconds.
+
+The pins move each week. Every Monday at 04:00 UTC, a GitHub workflow runs `npm run pins`, which rewrites every pin file to upstream's latest stable releases and the day's apt snapshot. It then runs the tests, and opens or updates one pull request from the branch `pins/weekly`. A person reviews the new versions and digests, and merges it.
+
+To move the pins by hand, run `npm run pins` in a checkout of BB Box. It says what it changed. It:
+
+- never writes a version older than a pin
+- changes nothing when upstream has nothing newer
+- keeps every pin of a tool when upstream lacks one family's file, or its signature does not verify, so Linux, Windows and macOS stay on one version, and exits with an error that names the tool
+
+To check a digest yourself, download the file its pin names and compare: `curl -fsSL -o file <URL>`, then `sha256sum file`.
+
+## How a rebuild runs
 
 BB Box rebuilds one image at a time, the most needed first, and starts none after 4 hours. Each new build is tried in a box first. It replaces the old one only if the box passes its checks. On Docker, an old image that a container still uses stays untagged until that container is removed, when BB Box's maintenance prunes it; when a Docker host lacks free disk to start a build, `setup/docker/build.sh` prunes build cache unused for 24 hours first and measures again before refusing. A project's image is then built again on the new standard image.
 

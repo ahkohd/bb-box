@@ -303,7 +303,9 @@ The new template is built and checked in another VM, and takes the old one's
 place only then. Boxes cloned from the old one keep running on LVM-thin. To
 change a tool's version, change its pin in `../windows/pins.json` and its
 pin lines in `build.sh` (`NAME_VERSION=`, `NAME_SHA256=` and `NAME_URL=`),
-which a test keeps equal.
+which a test keeps equal. For Claude Code, Codex, Pi and gh, `npm run pins`
+changes both, and a weekly pull request keeps them current ([tool versions
+and their pins](../../docs/guide/images.md#tool-versions-and-their-pins)).
 
 bb-box refreshes each Linux template weekly, as other Linux images
 ([057](../../docs/decisions/057-linux-boxes-can-be-proxmox-vms-for-their-own-kernel.md)).

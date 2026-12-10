@@ -1,0 +1,91 @@
+# 111: Pins are refreshed weekly by a generated pull request
+
+Status: accepted, 10 December 2026. Extends
+[049](049-a-project-image-is-a-script-on-the-standard-image-and-images-are-rebuilt-when-stale.md):
+a Linux build still follows upstream, and its pins are its floor; and
+[054](054-windows-images-are-refreshed-in-a-box-of-the-current-build.md):
+the Windows pins move each week, not with BB Box's releases. Supersedes
+049's rule that a Linux image is due only once it is more than its
+interval old.
+
+## Context
+
+Claude Code, Codex, pi, gh and Chrome change every few days. BB Box pins
+each one by version and SHA-256, for each family and architecture, in
+several files:
+
+| File | Family | Tools |
+| --- | --- | --- |
+| `setup/proxmox-lxc/template/pins.json` | Linux x86_64 and arm64 | Claude Code, Codex, pi, gh, and Chrome for the QEMU desktop |
+| `setup/proxmox-lxc/template/desktop-pins.tsv` | Linux desktops, x86_64 and arm64 | Chrome |
+| `setup/windows/pins.json` | Windows x86_64 and arm64 | Claude Code, Codex, pi, gh |
+| `setup/proxmox-qemu/build.sh` | Windows x86_64 | Claude Code, Codex, pi, gh |
+| `setup/tart/prepare-windows-image.sh` | Windows arm64 | Claude Code, Codex, pi, gh |
+| `setup/ssh-pool/setup-mac.sh` | macOS arm64 | Claude Code, Codex, pi |
+
+A person moved these pins by hand, and nobody did for 2.5 months. On 10
+December 2026 they named Claude Code 2.1.283, Codex 0.157.1, pi 0.87.1 and
+gh 2.101.0, while upstream had 2.1.341, 0.175.0, 1.9.0 and 2.106.1.
+
+What that meant differed by family:
+
+- **Linux.** A build follows upstream (049), so Linux images carried
+  Codex 0.173.0 and pi 1.7.0. But `bb box images versions` said "pinned
+  0.157.1", which read as if images used the pins.
+- **Windows and macOS.** `refresh.ps1`, the first logon and
+  `setup-mac.sh` install the pins as they are (054). Windows images still
+  ran every tool 2.5 months old.
+
+Separately, Linux images went 8 days without a rebuild. A nightly run
+starts at 03:00, and builds end a few minutes later, at 03:03 to 03:37. An
+image was due only when it was more than 7 days old, so on the seventh
+night it was 6.99 days old and waited for the eighth.
+
+## Decision
+
+**A generator moves every pin, and a weekly pull request runs it.**
+
+- `npm run pins` (`scripts/pins.ts`) reads each file above, asks upstream
+  for each tool's latest stable release through the resolver Linux builds
+  use (049), with its signature checks, and writes the new version, URL and
+  SHA-256 into every file, for every family and architecture. Claude
+  Code's SHA-256 comes from its signed `manifest.json`, which lists each
+  platform. Codex's, pi's and gh's come from GitHub's asset digests, and
+  Chrome's from Google's signed Packages index. It also writes the day's
+  apt snapshot.
+- It never writes a version older than a pin. A second run with the same
+  upstream changes nothing.
+- A tool moves in every file or in none. When upstream lacks one family's
+  asset, or a signature does not verify, the tool keeps all its pins, and
+  the run exits with an error that names it.
+- `.github/workflows/pins.yml` runs it each Monday at 04:00 UTC, and on
+  request. It runs `npm run reference`, the typecheck and `npm test`. When
+  a pin changed, it pushes the branch `pins/weekly` and opens or updates one
+  pull request. A pull request made with GITHUB_TOKEN starts no other
+  workflow, so this job runs the tests itself, and the pull request says so.
+- A person reviews each new digest, and merges.
+
+**A pin says what it is for.** `bb box images versions` says that a
+Linux build takes upstream's latest, never older than the pin; which
+versions Windows images and the pool's Macs install as they are; and which
+versions the standard images carry now, from their records.
+
+**An image is due from 12 hours before its interval is up**, so a weekly
+image is rebuilt on the seventh night.
+
+## Consequences
+
+- Windows images and the pool's Macs are at most about a week, plus review,
+  behind upstream, once BB Box is updated and they are refreshed or set up
+  again.
+- Merging a pin move changes the pins' digest that each standard image
+  records, so every image counts as built with other pins, and the next
+  nightly runs rebuild them, one at a time.
+- A major release, such as pi 1.0, reaches Windows and macOS with no person
+  choosing it. The review of the pull request, and the trial box each
+  refresh checks, are what stop a release that breaks an install.
+- Each nightly rebuild comes up to 12 hours early. A weekly image is
+  rebuilt every 7 nights, not every 8.
+- A new file that pins one of these tools must be added to
+  `src/backends/pin-files.ts`. A test checks that each family and
+  architecture has a pin of each tool, and that every file agrees.

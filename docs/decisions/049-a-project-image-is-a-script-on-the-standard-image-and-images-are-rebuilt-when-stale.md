@@ -12,6 +12,10 @@ standard Linux images carry Tailscale, stopped and with no state, and by
 [085](085-an-image-is-due-when-its-guest-folder-or-build-files-change.md): a
 Linux or Android image is also due when a file in its guest folder, or one
 its backend builds it from, changes.
+Superseded in part by
+[111](111-pins-are-refreshed-weekly-by-a-generated-pull-request.md): an
+image is due from 12 hours before its interval is up, not only once it is
+past it, and the pins move each week by a generated pull request.
 Amended before it was built, 3 October 2026: a person never writes the
 script. It lives in the project's repository, and an agent writes it from
 a draft that bb-box makes from the project's files.

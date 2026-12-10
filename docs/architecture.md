@@ -730,7 +730,8 @@ rebuilt each night. A project can add a script on top.
   run each night by a BB script automation, rebuilds due standard images
   one at a time, most needed first, with the latest agent CLIs, gh and
   Chrome that publish checksums (`src/backends/versions.ts`). Linux images
-  are due after 7 days and macOS images after 30. A Linux or Android
+  are due after 7 days and macOS images after 30, counted from 12 hours
+  before, as a build ends after its run starts (111). A Linux or Android
   image is also due when its record's program digest is not the one a
   rebuild would record now: every file in the guest folder but a Mac's
   `.DS_Store` and `._` files, and its backend's prepare script or, for Docker and microsandbox, every file
@@ -739,6 +740,13 @@ rebuilt each night. A project can add a script on top.
   have BB's app and the record, answer no more than 5 s slower and have no
   older tool before the build takes the image's name. Windows images are
   not refreshed yet (#450).
+- **Pins** (`src/backends/pin-files.ts`). Every file that pins Claude Code,
+  Codex, pi, gh or Chrome, for Linux, Windows and macOS, is listed there
+  with how to read and write its pins. `npm run pins` (`scripts/pins.ts`)
+  moves each tool in all of them at once, or in none, and a weekly GitHub
+  workflow opens a pull request with the result (111). Linux builds take
+  upstream's latest, never older than the pin; Windows images and pool Macs
+  install the pin as it is.
 - **A project's image** (`src/core/project-images.ts`) is a script run as
   root on a kind's standard image, with an optional check run as the box
   user, kept in the configuration with the paths it came from in the

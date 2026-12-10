@@ -7,6 +7,10 @@ the image is not generalized. Extended by
 [110](110-windows-boot-address-runs-at-normal-priority-without-wmi-or-dad.md):
 template capture clears the image box's static IPv4 address and refreshes
 update the startup address task.
+Superseded in part by
+[111](111-pins-are-refreshed-weekly-by-a-generated-pull-request.md): the
+Windows pins move each week by a generated pull request, not with BB Box's
+releases.
 
 ## Context
 
