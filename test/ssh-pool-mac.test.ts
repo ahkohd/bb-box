@@ -4,7 +4,7 @@ import "./check-test-machine.mjs";
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -58,9 +58,9 @@ test("init makes the first box user, hidden and in _developer, from the home tem
   assert.deepEqual([user.UniqueID, user.RealName, user.IsHidden, user.NFSHomeDirectory], ["70000", "bb-box bbx-0", "1", "/Users/bbx-0"]);
   assert.deepEqual(mac.members("_developer"), ["bbx-0"]);
   assert.match(mac.file("/Users/bbx-0/.zshenv")!, /path_helper/);
-  // BB Box's pinned CLIs in /usr/local/bin come before Homebrew's, prepended last.
   const zshenv = mac.file("/Users/bbx-0/.zshenv")!;
-  assert.ok(zshenv.indexOf('PATH="/usr/local/bin:$PATH"') > zshenv.lastIndexOf("/opt/homebrew"), "after Homebrew's and Node's");
+  assert.ok(zshenv.indexOf('PATH="$HOME/.local/bin:/usr/local/bin:$PATH"') > zshenv.lastIndexOf("/opt/homebrew"), "the box user's own CLIs first, prepended after Homebrew's and Node's");
+  assert.match(zshenv, /^export NPM_CONFIG_PREFIX="\$HOME\/\.local"$/m, "npm installs and updates globals in the box user's own prefix");
   assert.match(mac.file("/Users/bbx-0/Library/LaunchAgents/com.trycua.cua-driver.plist")!, /<string>serve<\/string>/);
   assert.match(
     mac.file("/Users/bbx-0/Library/Preferences/ByHost/com.apple.screensaver.0A1B2C3D-0000-4000-8000-000000000001.plist")!,
@@ -102,6 +102,27 @@ test("init makes the first box user, hidden and in _developer, from the home tem
   assert.equal(personal.helper(["init"]).status, 0);
   assert.equal(personal.console(), "person", "a person signed in stays signed in");
   assert.equal(count(personal, "launchctl kickstart"), 0);
+});
+
+test("init gives a free Mac's waiting box user the home template's files again, so a spare made before setup-mac.sh gets its new agent CLIs", () => {
+  const mac = readyMac();
+  const template = join(mac.root, "usr/local/share/bb-box/home");
+  mkdirSync(join(template, ".local/share/claude/versions"), { recursive: true });
+  mkdirSync(join(template, ".local/bin"), { recursive: true });
+  writeFileSync(join(template, ".local/share/claude/versions/2.1.283"), "#!/bin/sh\n", { mode: 0o755 });
+  symlinkSync("../share/claude/versions/2.1.283", join(template, ".local/bin/claude"));
+
+  const again = mac.helper(["init"]);
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(readlinkSync(join(mac.root, "Users/bbx-0/.local/bin/claude")), "../share/claude/versions/2.1.283");
+  assert.ok(mac.lines("owners").some((line) => line === `70000 ${mac.data}/Users/bbx-0/.local/share/claude/versions/2.1.283`), "the user owns its copy");
+  assert.equal(count(mac, "sysadminctl -addUser"), 1, "the user is kept");
+
+  const lent = lentMac();
+  const lentTemplate = join(lent.root, "usr/local/share/bb-box/home");
+  writeFileSync(join(lentTemplate, "from-setup"), "new\n");
+  assert.equal(lent.helper(["init"]).status, 0);
+  assert.equal(existsSync(join(lent.root, "Users/bbx-0/from-setup")), false, "a lent box's home is left as its thread has it");
 });
 
 test("status gives the pool the Linux helper's keys, and the Mac's user, console and automatic login, with Cua's grants only when asked", () => {
@@ -627,7 +648,6 @@ function setupMac(): FakeMacos {
   writeFileSync(join(app, "cua-driver"), "#!/bin/sh\n", { mode: 0o755 });
   assert.equal(spawnSync("tar", ["-czf", join(work, "cua.tgz"), "-C", work, "cua-driver-rs-0.30.4-darwin-arm64"]).status, 0);
   writeFileSync(join(mac.state, "flags", "cua.tgz"), readFileSync(join(work, "cua.tgz")));
-  // The agent CLIs' downloads, laid out as their releases are.
   writeFileSync(join(mac.state, "flags", "claude"), "#!/bin/sh\necho claude\n");
   const codexPkg = join(work, "codex-pkg");
   mkdirSync(join(codexPkg, "bin"), { recursive: true });
@@ -635,9 +655,10 @@ function setupMac(): FakeMacos {
   writeFileSync(join(codexPkg, "bin", "codex-code-mode-host"), "#!/bin/sh\n", { mode: 0o755 });
   writeFileSync(join(codexPkg, "codex-package.json"), '{"layoutVersion":1}\n');
   assert.equal(spawnSync("tar", ["-czf", join(mac.state, "flags", "codex-package-aarch64-apple-darwin.tar.gz"), "-C", codexPkg, "bin", "codex-package.json"]).status, 0);
-  mkdirSync(join(work, "pi"));
-  writeFileSync(join(work, "pi", "pi"), "#!/bin/sh\n", { mode: 0o755 });
-  assert.equal(spawnSync("tar", ["-czf", join(mac.state, "flags", "pi-darwin-arm64.tar.gz"), "-C", work, "pi"]).status, 0);
+  mkdirSync(join(work, "pi", "package", "dist"), { recursive: true });
+  writeFileSync(join(work, "pi", "package", "package.json"), '{\n  "name": "@earendil-works/pi-coding-agent",\n  "version": "0.87.1",\n  "bin": { "pi": "dist/cli.js" }\n}\n');
+  writeFileSync(join(work, "pi", "package", "dist", "cli.js"), "#!/usr/bin/env node\n", { mode: 0o755 });
+  assert.equal(spawnSync("tar", ["-czf", join(mac.state, "flags", "pi-coding-agent-0.87.1.tgz"), "-C", join(work, "pi"), "package"]).status, 0);
   // Chrome's disk image, as a tar of what it holds: the app, signed by Google's team, with its version.
   const chrome = join(work, "chrome");
   mkdirSync(join(chrome, "Google Chrome.app", "Contents"), { recursive: true });
@@ -672,16 +693,20 @@ test("setup-mac.sh makes the admin user, installs the helper, template, Homebrew
   assert.ok(statSync(join(mac.root, "usr/local/bin/bb-box-stream")).mode & 0o111, "bb-box-stream is built (060)");
   // bb-box-display, which gives each box user's desktop the 2x mode of its size.
   assert.ok(statSync(join(mac.root, "usr/local/bin/bb-box-display")).mode & 0o111, "bb-box-display is built");
-  // The agent CLIs, pinned, linked from /usr/local/bin (#561).
-  for (const [command, target] of [
-    ["claude", "/usr/local/lib/bb-box/claude-code-2.1.283/claude"],
-    ["codex", "/usr/local/lib/bb-box/codex-0.157.1/bin/codex"],
-    ["pi", "/usr/local/lib/bb-box/pi-0.87.1/pi"],
+  const home = "usr/local/share/bb-box/home";
+  for (const [command, link, target] of [
+    ["claude", "../share/claude/versions/2.1.283", ".local/share/claude/versions/2.1.283"],
+    ["codex", "../../.codex/packages/standalone/current/bin/codex", ".codex/packages/standalone/releases/0.157.1-aarch64-apple-darwin/bin/codex"],
+    ["codex-code-mode-host", "../../.codex/packages/standalone/current/bin/codex-code-mode-host", ".codex/packages/standalone/releases/0.157.1-aarch64-apple-darwin/bin/codex-code-mode-host"],
+    ["pi", "../lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", ".local/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js"],
   ]) {
-    assert.equal(readlinkSync(join(mac.root, "usr/local/bin", command)), target, command);
-    assert.ok(statSync(join(mac.root, target)).mode & 0o111, `${command} is executable`);
+    assert.equal(readlinkSync(join(mac.root, home, ".local/bin", command)), link, command);
+    assert.equal(realpathSync(join(mac.root, home, ".local/bin", command)), realpathSync(join(mac.root, home, target)), command);
+    assert.ok(statSync(join(mac.root, home, target)).mode & 0o111, `${command} is executable`);
+    assert.ok(!readdirSync(join(mac.root, "usr/local/bin")).includes(command), `no ${command} in /usr/local/bin to shadow the box user's own`);
   }
-  assert.ok(statSync(join(mac.root, "usr/local/lib/bb-box/codex-0.157.1/bin/codex-code-mode-host")).mode & 0o111, "codex-code-mode-host is executable");
+  assert.equal(readlinkSync(join(mac.root, home, ".codex/packages/standalone/current")), "releases/0.157.1-aarch64-apple-darwin");
+  assert.equal(readlinkSync(join(mac.root, home, ".codex/packages/standalone/releases/0.157.1-aarch64-apple-darwin/codex")), "bin/codex");
   assert.equal(mac.file("/private/var/bbbox-admin/.ssh/authorized_keys"), "restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPoolKeyForTests bb-box\n");
   assert.equal(mac.file("/etc/sudoers.d/bb-box"), "Defaults:bbbox-admin !requiretty\nbbbox-admin ALL=(root) NOPASSWD: /usr/local/libexec/bb-box/machine\n");
   assert.equal(statSync(join(mac.root, "usr/local/libexec/bb-box/machine")).mode & 0o777, 0o755);
@@ -743,7 +768,7 @@ test("setup-mac.sh makes the admin user, installs the helper, template, Homebrew
   assert.equal(mac.file("/usr/local/share/bb-box/home/Library/Application Support/Google/Chrome/First Run"), "");
   assert.equal(mac.file("/usr/local/share/bb-box/home/Library/Application Support/Google/Chrome/Local State"), '{"browser":{"last_whats_new_version":9999}}\n');
   assert.match(mac.file("/usr/local/libexec/bb-box/chrome-policies.mjs")!, /chrome:\/\/policy/, "the reader the image's check runs");
-  for (const file of ["/claude", "codex-package-aarch64-apple-darwin.tar.gz", "pi-darwin-arm64.tar.gz"]) {
+  for (const file of ["/claude", "codex-package-aarch64-apple-darwin.tar.gz", "pi-coding-agent-0.87.1.tgz"]) {
     assert.equal(mac.calls().filter((line) => line.startsWith("curl -fsSL --retry 3 -o") && line.endsWith(file)).length, 1, `${file} is downloaded once`);
   }
   for (const call of ["xcodebuild -license accept", "xcodebuild -runFirstLaunch", "DevToolsSecurity -enable"]) assert.equal(count(mac, call), 1, call);
@@ -1184,7 +1209,7 @@ test("on a Mac VM with macOS 26's TCC schema, as Namespace's Macs have, the help
   assert.deepEqual(mac.helper(["vm-granted", "bbx-0"]).stdout.split("\n").filter(Boolean).slice(0, 2), ["sip=0", "tcc=0"]);
 });
 
-test("setup-mac.sh fails if the Codex package lacks codex-code-mode-host, and replaces an older single-binary install of the same version", () => {
+test("setup-mac.sh fails if the Codex package lacks codex-code-mode-host, and removes the root-owned copies an older setup made", () => {
   const key = ["--key", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPoolKeyForTests bb-box"];
 
   const broken = setupMac();
@@ -1198,13 +1223,24 @@ test("setup-mac.sh fails if the Codex package lacks codex-code-mode-host, and re
   assert.match(failed.stderr, /codex 0\.157\.1 has no executable bin\/codex-code-mode-host\./);
 
   const upgraded = setupMac();
-  const oldDir = join(upgraded.root, "usr/local/lib/bb-box/codex-0.157.1");
-  mkdirSync(oldDir, { recursive: true });
-  writeFileSync(join(oldDir, "codex-aarch64-apple-darwin"), "#!/bin/sh\n", { mode: 0o755 });
+  const lib = join(upgraded.root, "usr/local/lib/bb-box");
+  mkdirSync(join(upgraded.root, "usr/local/bin"), { recursive: true });
+  for (const [command, dir, target] of [
+    ["claude", "claude-code-2.1.283", "claude"],
+    ["codex", "codex-0.157.1", "bin/codex"],
+    ["pi", "pi-0.87.1", "pi"],
+  ]) {
+    mkdirSync(dirname(join(lib, dir, target)), { recursive: true });
+    writeFileSync(join(lib, dir, target), "#!/bin/sh\n", { mode: 0o755 });
+    symlinkSync(`/usr/local/lib/bb-box/${dir}/${target}`, join(upgraded.root, "usr/local/bin", command));
+  }
+  mkdirSync(join(lib, "kept"));
+  symlinkSync("/opt/homebrew/bin/gh", join(upgraded.root, "usr/local/bin/gh"));
 
   const ok = upgraded.setup(key);
   assert.equal(ok.status, 0, ok.stderr);
-  assert.equal(readlinkSync(join(upgraded.root, "usr/local/bin/codex")), "/usr/local/lib/bb-box/codex-0.157.1/bin/codex");
-  assert.ok(statSync(join(oldDir, "bin/codex-code-mode-host")).mode & 0o111);
-  assert.equal(existsSync(join(oldDir, "codex-aarch64-apple-darwin")), false);
+  assert.deepEqual(readdirSync(lib), ["kept"], "only what bb-box's own agent CLIs left is removed");
+  const links = readdirSync(join(upgraded.root, "usr/local/bin"));
+  for (const command of ["claude", "codex", "pi"]) assert.ok(!links.includes(command), `no ${command} link left in /usr/local/bin`);
+  assert.equal(readlinkSync(join(upgraded.root, "usr/local/bin/gh")), "/opt/homebrew/bin/gh");
 });

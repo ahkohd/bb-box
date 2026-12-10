@@ -115,3 +115,4 @@ which records still stand as written. The current design as a whole is in
 | [108](108-proxmox-lxc-boxes-get-swap-in-proportion-to-their-memory.md) | Proxmox LXC boxes get swap in proportion to their memory | Accepted |
 | [109](109-proxmox-lxc-reclaims-idle-page-cache-through-cgroup-memory-reclaim.md) | Proxmox LXC reclaims cold page cache from idle containers through cgroup memory.reclaim | Accepted |
 | [110](110-windows-boot-address-runs-at-normal-priority-without-wmi-or-dad.md) | Windows boot address runs at normal priority without WMI or DAD | Accepted; extends 039 and 054 |
+| [111](111-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md) | Harness CLIs are installed under the box user in their updaters' own layouts | Accepted; extends 049 and 054 |

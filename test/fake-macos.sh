@@ -488,7 +488,22 @@ case $tool in
   date) if [ "${1:-}" = +%s ] && [ -e "$F/clock" ]; then cat "$F/clock"; else exec /bin/date "$@"; fi ;;
   shutdown) ;;
   node) echo v24.9.0 ;;
-  npm | git | gh | brew | pmset | softwareupdate | mdutil | xcodebuild | DevToolsSecurity | open | dsmemberutil) ;;
+  npm)
+    [ "${1:-}" = install ] || exit 0
+    prefix='' package=''
+    while [ $# -gt 0 ]; do
+      case $1 in --prefix | --cache) [ "$1" != --prefix ] || prefix=$2; shift ;; *.tgz) package=$1 ;; esac
+      shift
+    done
+    [ -n "$prefix" ] && [ -n "$package" ] || exit 0
+    manifest=$(tar -xzOf "$package" package/package.json)
+    name=$(printf '%s\n' "$manifest" | sed -n 's/^ *"name": *"\([^"]*\)".*/\1/p')
+    bin=$(printf '%s\n' "$manifest" | sed -n 's/^ *"bin": *{ *"\([^"]*\)": *"\([^"]*\)".*/\1 \2/p')
+    rm -rf "${prefix:?}/lib/node_modules/$name" && mkdir -p "$prefix/lib/node_modules/$name" "$prefix/bin"
+    tar -xzf "$package" -C "$prefix/lib/node_modules/$name" --strip-components 1
+    ln -sfn "../lib/node_modules/$name/${bin#* }" "$prefix/bin/${bin%% *}"
+    ;;
+  git | gh | brew | pmset | softwareupdate | mdutil | xcodebuild | DevToolsSecurity | open | dsmemberutil) ;;
   # xcode-select -p chooses the Xcode in /Applications, or the Command Line Tools without one.
   xcode-select)
     [ "${1:-}" = -p ] || exit 0

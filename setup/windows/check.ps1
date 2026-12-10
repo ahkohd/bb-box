@@ -36,6 +36,15 @@ Check 'Claude Code, Codex and Pi on PATH' {
   $said = foreach ($tool in 'claude', 'codex', 'pi') { $v = & $tool --version 2>&1 | Select-Object -First 1; if ($LASTEXITCODE -or -not $v) { throw "$tool did not run" }; "$v" }
   $said -join '; '
 }
+Check "Claude Code, Codex and Pi are the box user's own" {
+  foreach ($tool in 'claude', 'codex', 'pi') {
+    $source = (Get-Command $tool -ErrorAction Stop | Select-Object -First 1).Source
+    if (-not $source.StartsWith("$env:USERPROFILE\", 'OrdinalIgnoreCase')) { throw "$tool runs from $source, outside $env:USERPROFILE" }
+  }
+  $shadows = @([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' | Where-Object { $_ -match '\\bb-box-tools\\(claude|codex|pi)(\\|$)' })
+  if ($shadows.Count) { throw "the machine PATH still has $($shadows -join ', ')" }
+  "in $env:USERPROFILE"
+}
 Check 'Codex code-mode host beside codex' {
   $codexCmd = Get-Command codex -CommandType Application -ErrorAction Stop | Select-Object -First 1
   $codexItem = Get-Item -LiteralPath $codexCmd.Source -ErrorAction Stop

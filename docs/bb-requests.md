@@ -53,6 +53,8 @@ is a log: bb-box does not file these with BB.
 | [Leave a modified click on a panel's link to the browser](#37-leave-a-modified-click-on-a-panels-link-to-the-browser) | not met in 0.48.0 | each link on a box's page stops the click going further when Ctrl or Command is held, so the browser opens the new tab |
 | [Say who answered a plugin's form](#38-say-who-answered-a-plugins-form) | not met in 0.6.15 | a restore an agent asks for through a form (070) is recorded as "a yes given in the thread", as the asking agent can answer the form itself with `bb thread interactions respond --self`, which 070's unit 5 measured |
 | [Let a plugin hold a machine against Send now](#39-let-a-plugin-hold-a-machine-against-send-now) | not met in 0.6.15 | restores of boxes threads run on stay off (070's G17), as "Send now" can start a turn between bb-box's last check and its stop |
+| [Report a provider CLI install that did not change it](#40-report-a-provider-cli-install-that-did-not-change-it) | not met in 0.50.1 | an install or update that failed on a box said it succeeded, so boxes kept old harnesses unseen until their versions were read by hand (#1515) |
+| [Show every provider CLI's latest version](#41-show-every-provider-clis-latest-version) | not met in 0.50.1 | Antigravity's CLI shows no latest version or update action, so "Update all" passes over it; it belongs to the ACP Pooler plugin, not bb-box |
 
 ## 1. BB's host app on Windows
 
@@ -1510,6 +1512,45 @@ for the whole restore.
 
 **Until then.** Restores of boxes threads run on stay off, on the page,
 through the form and on the command line.
+
+## 40. Report a provider CLI install that did not change it
+
+**Status in BB 0.50.1: not met.**
+
+**What bb-box needs.** BB's provider CLI updates (Settings, Provider CLIs,
+"Update all", or `bb machine provider-cli install <machine> <provider>
+--action update`) keep the harnesses on long-lived boxes current. Since
+[111](decisions/111-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md)
+the box user owns them, so the updates work. When one does not, a person
+needs to see it.
+
+**What BB does now.** On boxes where root owned the harnesses, `bb machine
+provider-cli install <box> codex --action install` answered `success: true`
+though npm had failed on permissions and the version had not changed. A box
+kept Codex 0.166.0 from 1 November to 10 December with nobody told.
+
+**What we ask.** Read the CLI's version after an install or update, and
+report a failure when the command failed or the version is not the one
+asked for.
+
+**Until then.** bb-box installs the harnesses where their own updaters work,
+and its image checks fail when one runs from outside the box user's home.
+
+## 41. Show every provider CLI's latest version
+
+**Status in BB 0.50.1: not met.**
+
+**What bb-box needs.** "Update all" to update every harness on a box.
+
+**What BB does now.** Antigravity's CLI, `agy`, from the ACP Pooler
+plugin's `acp-pool-antigravity` provider, shows no latest version and no
+update action, so "Update all" passes over it.
+
+**What we ask.** That a provider can say its latest version and how to
+update, or that the list says why it cannot update one.
+
+**Until then.** Nothing in bb-box: the ACP Pooler plugin installs `agy`,
+and bb-box leaves it as that plugin has it.
 
 ## Checked, no request needed
 

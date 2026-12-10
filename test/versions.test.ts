@@ -18,6 +18,10 @@ const pins = JSON.parse(readFileSync(join(TEMPLATE, "pins.json"), "utf8")) as { 
 const pinOf = (name: string, arch = "x86_64") => pins.tools.find((tool) => tool.name === name && tool.arch === arch)!;
 const chromePin = readFileSync(join(TEMPLATE, "desktop-pins.tsv"), "utf8").split("\n").find((line) => line.startsWith("chrome\t"))!.split("\t");
 const digest = (seed: string) => seed.repeat(64).slice(0, 64);
+const PI_PACKAGE = "@earendil-works/pi-coding-agent";
+const PI_NEXT_TARBALL = `https://registry.npmjs.org/${PI_PACKAGE}/-/pi-coding-agent-99.0.1.tgz`;
+const PI_NEXT_BYTES = "pi-coding-agent 99.0.1, as npm serves it";
+const npmIntegrity = (bytes: string) => `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
 
 /** A newer version than the pin, whatever the pin is. */
 const NEXT = "99.0.1";
@@ -41,7 +45,8 @@ function upstream(override: Record<string, string | null> = {}): { fetch: FetchT
     [`${base}/latest`]: `${NEXT}\n`,
     [`${base}/${NEXT}/manifest.json`]: JSON.stringify({ version: NEXT, platforms: { "linux-x64": { checksum: digest("c") }, "linux-arm64": { checksum: digest("d") } } }),
     "https://api.github.com/repos/openai/codex/releases/latest": release("codex", (version) => `rust-v${version}`),
-    "https://api.github.com/repos/earendil-works/pi/releases/latest": release("pi", (version) => `v${version}`),
+    [`https://registry.npmjs.org/${PI_PACKAGE}/latest`]: JSON.stringify({ name: PI_PACKAGE, version: NEXT, dist: { tarball: PI_NEXT_TARBALL, integrity: npmIntegrity(PI_NEXT_BYTES) } }),
+    [PI_NEXT_TARBALL]: PI_NEXT_BYTES,
     "https://api.github.com/repos/cli/cli/releases/latest": release("gh", (version) => `v${version}`),
   };
   answers[`${base}/${NEXT}/manifest.json.sig`] = "a detached signature";
@@ -114,12 +119,17 @@ test("a rebuild takes upstream's latest of the tools that follow it, each with i
   assert.equal(gh.source, `GitHub release asset digest for cli/cli v${NEXT}`);
   assert.equal(tool("codex", "x86_64").sha256, digest("a"));
   assert.equal(tool("codex", "x86_64").url, `https://github.com/openai/codex/releases/download/rust-v${NEXT}/codex-package-x86_64-unknown-linux-musl.tar.gz`);
-  assert.deepEqual(tool("codex", "x86_64").links, { codex: "bin/codex" });
-  assert.equal(tool("codex", "x86_64").strip, 0);
+  assert.equal(tool("codex", "x86_64").home, "codex-standalone");
   assert.equal(tool("codex", "arm64").sha256, digest("b"));
   assert.equal(tool("codex", "arm64").url, `https://github.com/openai/codex/releases/download/rust-v${NEXT}/codex-package-aarch64-unknown-linux-musl.tar.gz`);
-  assert.deepEqual(tool("codex", "arm64").links, { codex: "bin/codex" });
-  assert.equal(tool("codex", "arm64").strip, 0);
+  assert.equal(tool("codex", "arm64").home, "codex-standalone");
+  for (const arch of ["x86_64", "arm64"]) {
+    assert.deepEqual(
+      [tool("pi", arch).url, tool("pi", arch).sha256, tool("pi", arch).source, tool("pi", arch).home],
+      [PI_NEXT_TARBALL, createHash("sha256").update(PI_NEXT_BYTES).digest("hex"), `npm registry integrity ${npmIntegrity(PI_NEXT_BYTES)} of ${PI_PACKAGE} ${NEXT}`, "npm-global"],
+      `pi ${arch}: npm's latest tarball, pinned by the SHA-256 of what matched npm's integrity`,
+    );
+  }
   assert.equal(tool("claude-code").url, pinOf("claude-code").url.replace(`/${pinOf("claude-code").version}/`, `/${NEXT}/`));
   assert.deepEqual([tool("claude-code").sha256, tool("claude-code", "arm64").sha256], [digest("c"), digest("d")]);
   // The tools that do not follow upstream keep their pins.
@@ -142,9 +152,8 @@ test("a rebuild takes upstream's latest of the tools that follow it, each with i
 });
 
 test("a tool keeps its pin when upstream has nothing newer, or cannot be read, so no build goes back", async () => {
-  const older = JSON.stringify({ tag_name: "v0.0.1", draft: false, prerelease: false, assets: [] });
   const { fetch } = upstream({
-    "earendil-works/pi": older,
+    [`${PI_PACKAGE}/latest`]: JSON.stringify({ name: PI_PACKAGE, version: "0.0.1" }),
     "cli/cli": null,
     "openai/codex": JSON.stringify({ tag_name: `rust-v${NEXT}`, draft: false, prerelease: false, assets: [] }),
     "claude-code-releases/latest": "<html>not a version</html>",
@@ -161,6 +170,15 @@ test("a tool keeps its pin when upstream has nothing newer, or cannot be read, s
   assert.equal(of("chrome").version, "999.0.0.1");
   const resolved = JSON.parse(versions.files["pins.json"]) as { tools: { name: string; arch: string }[] };
   for (const name of ["pi", "gh", "codex", "claude-code"]) assert.deepEqual(resolved.tools.find((tool) => tool.name === name && tool.arch === "x86_64"), pinOf(name), name);
+});
+
+test("pi keeps its pin when npm's tarball does not match the integrity npm gives for it", async () => {
+  const { fetch } = upstream({ [PI_NEXT_TARBALL]: "a tarball changed on its way" });
+  const versions = await resolveVersions(SETUP, { fetch, now: NOW, verify: trusting });
+  const pi = versions.tools.find((tool) => tool.name === "pi" && tool.arch === "x86_64")!;
+  assert.deepEqual([pi.version, pi.kept], [pinOf("pi").version, `upstream could not be read: ${PI_NEXT_TARBALL} does not match npm's integrity for it`]);
+  const resolved = JSON.parse(versions.files["pins.json"]) as { tools: { name: string; arch: string }[] };
+  assert.deepEqual(resolved.tools.find((tool) => tool.name === "pi" && tool.arch === "x86_64"), pinOf("pi"));
 });
 
 test("a tool keeps its pin when its signature does not verify, or its index is not the signed one, saying so (#424)", async () => {

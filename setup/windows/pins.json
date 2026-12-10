@@ -77,8 +77,8 @@
       "name": "pi",
       "arch": "x86_64",
       "version": "0.87.1",
-      "url": "https://github.com/earendil-works/pi/releases/download/v0.87.1/pi-windows-x64.zip",
-      "sha256": "AAB2BA67BAF8FF97A52D05B62D88E9E65A840C6EA8FA1029A28D62D210D4E5FC"
+      "url": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-0.87.1.tgz",
+      "sha256": "1423EE3C61E7C96464E1CBF3C8DC24D3056CB3410995C3671A98C3ECC527540F"
     },
     {
       "name": "ffmpeg",
@@ -172,8 +172,8 @@
       "name": "pi",
       "arch": "arm64",
       "version": "0.87.1",
-      "url": "https://github.com/earendil-works/pi/releases/download/v0.87.1/pi-windows-arm64.zip",
-      "sha256": "2E0D544999A765018EE5C2FF1A8B1A7E0F5D5B6B1E00B32D8C025D6C1DBCC833"
+      "url": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-0.87.1.tgz",
+      "sha256": "1423EE3C61E7C96464E1CBF3C8DC24D3056CB3410995C3671A98C3ECC527540F"
     },
     {
       "name": "ffmpeg",

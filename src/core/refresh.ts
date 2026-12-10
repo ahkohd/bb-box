@@ -508,6 +508,7 @@ export async function refreshImage(options: RefreshOptions): Promise<RefreshResu
         ["install-stream.ps1", await readFile(join(options.setup, "windows", "install-stream.ps1"), "utf8")],
         // The pointer as the VirtIO GPU's hardware cursor, which bb-box-stream needs to leave it out of the video.
         ["hardware-cursor.ps1", await readFile(join(options.setup, "windows", "hardware-cursor.ps1"), "utf8")],
+        ["home-tools.ps1", await readFile(join(options.setup, "windows", "home-tools.ps1"), "utf8")],
         ...(kind === "windows-desktop"
           ? ([["boot.ps1", await readFile(join(options.setup, "proxmox-qemu", "answer", "bb-box", "boot.ps1"), "utf8")]] as [string, string][])
           : []),

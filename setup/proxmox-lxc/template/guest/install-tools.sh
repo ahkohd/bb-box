@@ -32,7 +32,8 @@ case "$(uname -m)" in
   aarch64 | arm64) arch=arm64 ;;
   *) die "no tools are pinned for $(uname -m)" ;;
 esac
-count=$(jq -er --arg arch "$arch" '[.tools[] | select(.arch == $arch)] | length' "$pins")
+root_owned='.tools[] | select(.arch == $arch and .home == null)'
+count=$(jq -er --arg arch "$arch" "[$root_owned] | length" "$pins")
 [ "$count" -gt 0 ] || die "pins.json has no tools for $arch"
 has_links() {
   local dir=$1 entry=$2 path real
@@ -44,7 +45,7 @@ has_links() {
 }
 
 for index in $(seq 0 $((count - 1))); do
-  entry=$(jq -c --arg arch "$arch" "[.tools[] | select(.arch == \$arch)][$index]" "$pins")
+  entry=$(jq -c --arg arch "$arch" "[$root_owned][$index]" "$pins")
   name=$(jq -er .name <<<"$entry")
   version=$(jq -er .version <<<"$entry")
   url=$(jq -er .url <<<"$entry")
@@ -96,3 +97,17 @@ for index in $(seq 0 $((count - 1))); do
   done
   echo "installed $name $version in $dest"
 done
+
+remove_root_owned_copies_of_home_tools() {
+  local name link old
+  while IFS= read -r name; do
+    for link in "$bindir"/*; do
+      [ -L "$link" ] || continue
+      case "$(readlink "$link")" in "$prefix/$name"-[0-9]*) rm -f "$link" && echo "removed $link" ;; esac
+    done
+    for old in "$prefix/$name"-[0-9]*; do
+      [ ! -d "$old" ] || { rm -rf "$old"; echo "removed $old"; }
+    done
+  done < <(jq -r --arg arch "$arch" '[.tools[] | select(.arch == $arch and .home != null) | .name] | unique[]' "$pins")
+}
+remove_root_owned_copies_of_home_tools

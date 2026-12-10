@@ -92,12 +92,7 @@
       "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.283/linux-x64/claude",
       "sha256": "1859583ce32920595c61ef868bee52e1b1594f7486db209935e01f1e5e804ae2",
       "source": "latest channel; manifest.json signed by 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE",
-      "strip": 0,
-      "file": "claude",
-      "links": {
-        "claude": "claude"
-      },
-      "check": "claude"
+      "home": "claude-native"
     },
     {
       "name": "codex",
@@ -106,24 +101,16 @@
       "url": "https://github.com/openai/codex/releases/download/rust-v0.157.1/codex-package-x86_64-unknown-linux-musl.tar.gz",
       "sha256": "0e211868c9fd73cb49ad35ac675b5eafdf6b9f453df8a493df980c59a590fe5f",
       "source": "GitHub release asset digest for openai/codex rust-v0.157.1",
-      "strip": 0,
-      "links": {
-        "codex": "bin/codex"
-      },
-      "check": "codex"
+      "home": "codex-standalone"
     },
     {
       "name": "pi",
       "version": "0.87.1",
       "arch": "x86_64",
-      "url": "https://github.com/earendil-works/pi/releases/download/v0.87.1/pi-linux-x64.tar.gz",
-      "sha256": "80d78dd62d50049a006b981d994c61255bcc10e730b0c278d4ea0a755909764c",
-      "source": "GitHub release asset digest for earendil-works/pi v0.87.1",
-      "strip": 1,
-      "links": {
-        "pi": "pi"
-      },
-      "check": "pi"
+      "url": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-0.87.1.tgz",
+      "sha256": "1423ee3c61e7c96464e1cbf3c8dc24d3056cb3410995c3671a98c3ecc527540f",
+      "source": "npm registry integrity sha512-m8ArJUtVcQMSe1lLE/Ei7vX/JV7O39sWmWBsXV2NOU70F0qCp8GubA24pT3LnwTmM6LL2xV80/h6sQg85n69ew== of @earendil-works/pi-coding-agent 0.87.1",
+      "home": "npm-global"
     },
     {
       "name": "node",
@@ -214,12 +201,7 @@
       "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.283/linux-arm64/claude",
       "sha256": "346d294f0103d6fc0de11ac953579b5c62dfa90698a4cfc486b6f927c615e697",
       "source": "latest channel; manifest.json signed by 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE",
-      "strip": 0,
-      "file": "claude",
-      "links": {
-        "claude": "claude"
-      },
-      "check": "claude"
+      "home": "claude-native"
     },
     {
       "name": "codex",
@@ -228,24 +210,16 @@
       "url": "https://github.com/openai/codex/releases/download/rust-v0.157.1/codex-package-aarch64-unknown-linux-musl.tar.gz",
       "sha256": "499fe70d70f4e4904b6a5a4ec1b1edf6c4a1a47a075ea7e2ec2b5262ba47b471",
       "source": "GitHub release asset digest for openai/codex rust-v0.157.1",
-      "strip": 0,
-      "links": {
-        "codex": "bin/codex"
-      },
-      "check": "codex"
+      "home": "codex-standalone"
     },
     {
       "name": "pi",
       "version": "0.87.1",
       "arch": "arm64",
-      "url": "https://github.com/earendil-works/pi/releases/download/v0.87.1/pi-linux-arm64.tar.gz",
-      "sha256": "364b4a9f8491450b27a4857d4e3c780dbaf696790821c176a873e860cbbc3b89",
-      "source": "GitHub release asset digest for earendil-works/pi v0.87.1",
-      "strip": 1,
-      "links": {
-        "pi": "pi"
-      },
-      "check": "pi"
+      "url": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-0.87.1.tgz",
+      "sha256": "1423ee3c61e7c96464e1cbf3c8dc24d3056cb3410995c3671a98c3ecc527540f",
+      "source": "npm registry integrity sha512-m8ArJUtVcQMSe1lLE/Ei7vX/JV7O39sWmWBsXV2NOU70F0qCp8GubA24pT3LnwTmM6LL2xV80/h6sQg85n69ew== of @earendil-works/pi-coding-agent 0.87.1",
+      "home": "npm-global"
     }
   ],
   "profiles": {

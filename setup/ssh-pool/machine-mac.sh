@@ -653,9 +653,17 @@ make_user() {
   (umask 077 && printf '%s\n' "$password" | put "$STATE/passwords/$user") || return 1
 }
 
+user_made() { [ "$(attribute "$1" UniqueID)" = "$2" ] && [ -s "$STATE/passwords/$1" ]; }
+
+home_from_template_again() {
+  home=$ROOT/Users/$1
+  [ -d "$TEMPLATE" ] && [ -d "$home" ] || return 0
+  cp -R "$TEMPLATE/." "$home/" && chown -R "$2:20" "$home"
+}
+
 # Makes box user $1 with UID $2, unless it is made already. A user half made, by a reset cut short, is made again.
 ready_user() {
-  if [ "$(attribute "$1" UniqueID)" = "$2" ] && [ -s "$STATE/passwords/$1" ]; then return 0; fi
+  if user_made "$1" "$2"; then return 0; fi
   directory || {
     echo "The Mac's directory service did not answer." >&2
     return 1
@@ -1502,7 +1510,9 @@ init() {
   current=$(generation)
   if [ ! -e "$STATE/owner" ] && [ ! -e "$STATE/resetting" ]; then
     user=$PREFIX$current
-    ready_user "$user" "$((ID_BASE + current % ID_SPAN))" || fail "Could not make box user $user."
+    uid=$((ID_BASE + current % ID_SPAN))
+    if user_made "$user" "$uid"; then home_from_template_again "$user" "$uid" || fail "Could not give box user $user the home template's files again."; fi
+    ready_user "$user" "$uid" || fail "Could not make box user $user."
     automatic_login "$user"
     [ "$(console)" != root ] || launchctl kickstart -k system/com.apple.loginwindow >/dev/null 2>&1
   fi

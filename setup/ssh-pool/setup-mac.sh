@@ -21,7 +21,8 @@
 #   users' profiles past its first run (mac-chrome.sh, which Tart's image
 #   shares)
 # - installs the agent CLIs BB runs threads with, Claude Code, Codex and Pi,
-#   pinned as the Linux images pin them (#561)
+#   pinned as the Linux images pin them (#561), in the home template, so each
+#   box user owns its copies and their updaters work (111)
 # - builds bb-box-stream, each box's desktop as video (060), with swiftc
 # - clears BB's daemon lock and PID file in box homes at boot (017)
 # - keeps the Mac awake, starts it after a power failure, and turns off
@@ -59,13 +60,14 @@ BLACKHOLE_SHA256=57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dc
 # The agent CLIs BB runs threads with, at the versions the Linux images pin
 # in setup/proxmox-lxc/template/pins.json (#561), for darwin-arm64. A test
 # keeps the versions equal. Claude Code's SHA-256 is from its release
-# manifest, Codex's and Pi's from GitHub's asset digests.
+# manifest, Codex's from GitHub's asset digest, and Pi's of npm's tarball,
+# which matched npm's integrity for it.
 CLAUDE_VERSION=2.1.283
 CLAUDE_SHA256=d8cb1e5c79684cc12a8bfc813e3a2073406921b6245744b3009be3ab5651d21e
 CODEX_VERSION=0.157.1
 CODEX_SHA256=6cda538d19c2f4d9dce965369aa22011afa9dce8c7a73c234b66eb3611ea4aab
 PI_VERSION=0.87.1
-PI_SHA256=4f8d288b78c9768d3a4ac6f61f06cd34394b82ac17d5b42d1e44a437add401b7
+PI_SHA256=1423ee3c61e7c96464e1cbf3c8dc24d3056cb3410995c3671a98c3ecc527540f
 
 LIBEXEC=/usr/local/libexec/bb-box
 SHARE=/usr/local/share/bb-box
@@ -199,39 +201,60 @@ ln -sf "$CUA_APP/Contents/MacOS/cua-driver" "$ROOT/usr/local/bin/cua-driver"
 # Box users' homes come from the template, which gets Chrome's profile past its first run and What's New.
 ROOT=$ROOT sh "$here/mac-chrome.sh" "$ROOT$SHARE/home" >/dev/null || die "Could not install Google Chrome."
 
-# The agent CLIs, so threads on a box can run (#561): each pinned by
-# version and SHA-256, in /usr/local/lib/bb-box/<name>-<version>, linked
-# from /usr/local/bin, which box users' PATH has. An earlier version goes.
-TOOLS=/usr/local/lib/bb-box
-tool() { # name version sha256 url strip command path
-  dest=$TOOLS/$1-$2
-  if [ ! -x "$ROOT$dest/$7" ]; then
-    tmp=$(mktemp -d)
-    curl -fsSL --retry 3 -o "$tmp/download" "$4" || die "Could not download $1 $2."
-    echo "$3  $tmp/download" | shasum -a 256 -c --quiet - >/dev/null 2>&1 || die "$1's download does not match its pin."
-    rm -rf "$ROOT$dest.partial"
-    mkdir -p "$ROOT$dest.partial"
-    case $4 in
-      *.tar.gz) tar -xzf "$tmp/download" -C "$ROOT$dest.partial" --strip-components "$5" ;;
-      *) install -m 0755 "$tmp/download" "$ROOT$dest.partial/$7" ;;
-    esac
-    rm -rf "$tmp"
-    [ -x "$ROOT$dest.partial/$7" ] || die "$1 $2 has no $7."
-    chown -R root:wheel "$ROOT$dest.partial" && chmod -R go-w "$ROOT$dest.partial"
-    rm -rf "$ROOT$dest" && mv "$ROOT$dest.partial" "$ROOT$dest"
-  fi
-  ln -sfn "$dest/$7" "$ROOT/usr/local/bin/$6"
-  for old in "$ROOT$TOOLS/$1"-[0-9]*; do [ "$old" = "$ROOT$dest" ] || [ ! -d "$old" ] || rm -rf "$old"; done
+template=$ROOT$SHARE/home
+pinned_download() {
+  tmp=$(mktemp -d)
+  curl -fsSL --retry 3 -o "$tmp/${4##*/}" "$4" || die "Could not download $1 $2."
+  echo "$3  $tmp/${4##*/}" | shasum -a 256 -c --quiet - >/dev/null 2>&1 || die "$1's download does not match its pin."
+  echo "$tmp/${4##*/}"
 }
-mkdir -p "$ROOT$TOOLS"
-tool claude-code "$CLAUDE_VERSION" "$CLAUDE_SHA256" \
-  "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/$CLAUDE_VERSION/darwin-arm64/claude" 0 claude claude
-tool codex "$CODEX_VERSION" "$CODEX_SHA256" \
-  "https://github.com/openai/codex/releases/download/rust-v$CODEX_VERSION/codex-package-aarch64-apple-darwin.tar.gz" 0 codex bin/codex
-codex_host=$ROOT$TOOLS/codex-$CODEX_VERSION/bin/codex-code-mode-host
-[ -f "$codex_host" ] && [ -x "$codex_host" ] || die "codex $CODEX_VERSION has no executable bin/codex-code-mode-host."
-tool pi "$PI_VERSION" "$PI_SHA256" \
-  "https://github.com/earendil-works/pi/releases/download/v$PI_VERSION/pi-darwin-arm64.tar.gz" 1 pi pi
+versions=$template/.local/share/claude/versions
+mkdir -p "$versions" "$template/.local/bin"
+if [ ! -x "$versions/$CLAUDE_VERSION" ]; then
+  download=$(pinned_download claude-code "$CLAUDE_VERSION" "$CLAUDE_SHA256" \
+    "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/$CLAUDE_VERSION/darwin-arm64/claude") || exit 1
+  install -m 0755 "$download" "$versions/$CLAUDE_VERSION"
+  rm -rf "$(dirname "$download")"
+fi
+ln -sfn "../share/claude/versions/$CLAUDE_VERSION" "$template/.local/bin/claude"
+for old in "$versions"/*; do [ "$old" = "$versions/$CLAUDE_VERSION" ] || rm -rf "$old"; done
+
+standalone=$template/.codex/packages/standalone
+release=$CODEX_VERSION-aarch64-apple-darwin
+if [ ! -x "$standalone/releases/$release/bin/codex" ]; then
+  download=$(pinned_download codex "$CODEX_VERSION" "$CODEX_SHA256" \
+    "https://github.com/openai/codex/releases/download/rust-v$CODEX_VERSION/codex-package-aarch64-apple-darwin.tar.gz") || exit 1
+  staging=$standalone/releases/.staging.$$
+  rm -rf "$staging" && mkdir -p "$staging"
+  tar -xzf "$download" -C "$staging"
+  rm -rf "$(dirname "$download")"
+  [ -f "$staging/bin/codex-code-mode-host" ] && [ -x "$staging/bin/codex-code-mode-host" ] ||
+    { rm -rf "$staging"; die "codex $CODEX_VERSION has no executable bin/codex-code-mode-host."; }
+  ln -s bin/codex "$staging/codex"
+  rm -rf "$standalone/releases/$release" && mv "$staging" "$standalone/releases/$release"
+fi
+ln -sfn "releases/$release" "$standalone/current"
+for program in codex codex-code-mode-host; do
+  ln -sfn "../../.codex/packages/standalone/current/bin/$program" "$template/.local/bin/$program"
+done
+for old in "$standalone/releases"/*; do [ "$old" = "$standalone/releases/$release" ] || rm -rf "$old"; done
+
+pi_package=$template/.local/lib/node_modules/@earendil-works/pi-coding-agent
+if ! grep -q "\"version\": *\"$PI_VERSION\"" "$pi_package/package.json" 2>/dev/null || [ ! -e "$template/.local/bin/pi" ]; then
+  download=$(pinned_download pi "$PI_VERSION" "$PI_SHA256" \
+    "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-$PI_VERSION.tgz") || exit 1
+  npm install -g --prefix "$template/.local" --cache "$(dirname "$download")/npm-cache" --ignore-scripts --no-fund --no-audit --no-update-notifier --loglevel=error "$download" >/dev/null ||
+    die "npm could not install pi $PI_VERSION in the box users' home template."
+  rm -rf "$(dirname "$download")"
+fi
+[ -e "$template/.local/bin/pi" ] || die "npm did not install pi in the box users' home template."
+
+for tool in claude-code codex pi; do
+  for old in "$ROOT/usr/local/lib/bb-box/$tool"-[0-9]*; do [ ! -d "$old" ] || rm -rf "$old"; done
+done
+for cli in claude codex pi; do
+  case "$(readlink "$ROOT/usr/local/bin/$cli" 2>/dev/null)" in /usr/local/lib/bb-box/*) rm -f "$ROOT/usr/local/bin/$cli" ;; esac
+done
 
 # BlackHole 2ch (#631, 058): a virtual audio device whose output comes back on
 # its input. The Mac has no microphone of its own, so it is the only input, and
