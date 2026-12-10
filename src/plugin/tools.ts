@@ -29,7 +29,7 @@ import { wantsDevice, type ClaimSwitch } from "./devices.ts";
 import { captionDeviceRecording, deviceClipWords, fetchedWords, readyClipFfmpeg, recordsDevice, startDeviceRecording, stopDeviceRecording, type DeviceRecordDeps } from "./record-device.ts";
 import type { BbBox } from "./setup.ts";
 import { snapshotStatusLine } from "./snapshot-words.ts";
-import { adminText, boxDetail, deviceLines, devicesText, joinAgainWords, placementText, kindResizeText, kindSnapshotText, resizeText, dockerText, boxLine, boxSize, draftText, idleWords, imagesText, next, startingWords, tryText, type KindView } from "./views.ts";
+import { adminText, boxDetail, transferWords, TO_YOUR_MACHINES, deviceLines, devicesText, joinAgainWords, placementText, kindResizeText, kindSnapshotText, resizeText, dockerText, boxLine, boxSize, draftText, idleWords, imagesText, next, startingWords, tryText, type KindView } from "./views.ts";
 
 /** Output kept per stream; beyond it, the head and tail are kept. */
 import { PRODUCT } from "../brand.ts";
@@ -77,6 +77,8 @@ const HINTS: Record<BoxErrorCode, string> = {
   unflushed: "Nothing changed. Try again in a moment; if the box still cannot flush its writes, ask the user, who can restore with an undo that may miss them.",
   invalid_value: "Give a value within what this names.",
 };
+
+const RECEIVER_FULL_HINT = "Give the box to another thread, or ask the user.";
 
 const REFUSAL_DIRECTS = /\b(?:Ask for|ask the user|ask the person|Fork it|Keep the GPU|Try again later|Start it again later|Leave gpu out)\b/;
 
@@ -1320,6 +1322,27 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         return `Released box ${box.name}.${idleWords(idle, false)}${next("Call box_acquire when you need another box.")}`;
       } catch (error) {
         return failure(error, "Releasing the box");
+      }
+    },
+  });
+
+  registerTool({
+    name: "box_transfer",
+    description:
+      "Give one of this thread's boxes to another thread, or to the user's own machines, as it is: its disk, running processes, snapshots and BB machine stay. The other thread is told it holds the box, and the box is then released when that thread is archived or deleted, not with this one. This thread can no longer use it.",
+    presentation: { label: { pending: "Transferring a box", completed: "Transferred a box" } },
+    parameters: z.object({
+      box: boxParam,
+      to: z.string().min(1).describe(`The thread to give the box to, by its ID, or "${TO_YOUR_MACHINES}" for the user's own machines.`),
+    }),
+    async execute({ box: ref, to }, { threadId }) {
+      try {
+        const id = thread(threadId);
+        const answer = await boxes.transfer(id, ref, to === TO_YOUR_MACHINES ? OPERATOR : to, byAgent(id));
+        return `${transferWords(answer)}${next("Carry on without it. Call box_acquire if this thread needs another box.")}`;
+      } catch (error) {
+        if (error instanceof BoxError && error.code === "limit_reached") return { content: [{ type: "text", text: agentErrorText(error, "Transferring the box", RECEIVER_FULL_HINT) }], isError: true };
+        return failure(error, "Transferring the box");
       }
     },
   });

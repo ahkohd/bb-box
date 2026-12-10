@@ -8554,3 +8554,56 @@ test("a Wayland picture hides its native pointer for an agent place and restores
   await until("the native pointer restored", async () => pointers.at(-1) === true);
   await one.close();
 });
+
+test("box_transfer gives a box to another thread with its snapshots and running commands, after which only that thread finds it, and bb box transfer lends it to your machines and gives it back", async (t) => {
+  const { harness, app, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  new FakeSnapshots().attach(world.backend!, Date.now);
+  const RECEIVER = "thr_receiver";
+  world.threads.set(RECEIVER, makeThreadResponse({ id: RECEIVER, projectId: PROJECT, environmentId: "env_two", providerId: "claude-code" }));
+  await tool("box_acquire", {});
+  const box = await only(app);
+  assert.match(text(await tool("box_snapshot", { box: box.name, name: "before" })), /^Took snapshot "before"/);
+  assert.match(text(await tool("box_run", { box: box.name, command: "nohup sh -c 'sleep 0.5; echo finished > ran' >/dev/null 2>&1 &" })), /^Exit code 0/);
+
+  const given = await tool("box_transfer", { box: box.name, to: RECEIVER });
+  assert.equal(isError(given), false, text(given));
+  assert.match(text(given), new RegExp(`^Box ${box.name} is now held by thread ${RECEIVER}, from thread ${THREAD}\\. .*It is released when thread ${RECEIVER} is archived or deleted, not with thread ${THREAD}\\.`));
+
+  for (const [name, input] of [
+    ["box_status", { box: box.name }],
+    ["box_run", { box: box.name, command: "true" }],
+    ["box_snapshots", { box: box.name }],
+    ["box_transfer", { box: box.name, to: THREAD }],
+  ] as const) {
+    const refused = await tool(name, input);
+    assert.equal(isError(refused), true, `${name} from the giver`);
+  }
+  await until("the command in the box", async () => text(await tool("box_run", { box: box.name, command: "cat ran" }, RECEIVER)).includes("finished"));
+  assert.match(text(await tool("box_snapshots", { box: box.name }, RECEIVER)), /\n  "before" \(sn/);
+  assert.deepEqual(app.snapshotStore.records({ box: box.id }).map((record) => record.box.thread), [RECEIVER]);
+  const event = app.boxLog.events(box.id).find((one) => one.kind === "transferred");
+  assert.deepEqual([event?.thread, event?.by, event?.words], [RECEIVER, { is: "agent", threadId: THREAD }, `From thread ${THREAD} to thread ${RECEIVER}.`]);
+  assert.match((await harness.behavior.runCli(["list", "--thread", RECEIVER])).stdout ?? "", new RegExp(box.name));
+  assert.doesNotMatch((await harness.behavior.runCli(["list", "--thread", THREAD])).stdout ?? "", new RegExp(box.name));
+
+  assert.equal((await harness.behavior.runCli(["option", "set", "general.boxesPerThread=1"])).exitCode, 0);
+  await tool("box_acquire", {});
+  const second = (await app.boxes.list(THREAD))[0]!;
+  const full = await tool("box_transfer", { box: second.name, to: RECEIVER });
+  assert.equal(isError(full), true);
+  assert.match(text(full), new RegExp(`^Thread ${RECEIVER} already has 1 boxes, the most allowed: ${box.name}\\..*\\n\\nNext: Give the box to another thread, or ask the user\\.$`, "s"));
+  assert.equal((await harness.behavior.runCli(["option", "set", "general.boxesPerThread=0"])).exitCode, 0);
+
+  const lent = await harness.behavior.runCli(["transfer", box.name, "--thread", RECEIVER, "--to", "machines"]);
+  assert.equal(lent.exitCode, 0, lent.stderr);
+  assert.match(lent.stdout ?? "", new RegExp(`^Box ${box.name} is now held by your machines, from thread ${RECEIVER}\\..*No thread ending releases it now\\.`));
+  assert.deepEqual((await app.boxes.list(OPERATOR)).map((one) => one.id), [box.id]);
+  const back = await harness.behavior.runCli(["transfer", box.name, "--machine", "--to", THREAD, "--json"]);
+  assert.equal(back.exitCode, 0, back.stderr);
+  assert.equal((JSON.parse(back.stdout ?? "{}") as { from: string }).from, OPERATOR);
+  assert.equal((await app.boxes.find(box.id))?.threadId, THREAD);
+  const again = await harness.behavior.runCli(["transfer", box.name, "--thread", THREAD, "--to", THREAD]);
+  assert.equal(again.exitCode, 1);
+  assert.match(again.stderr ?? "", /is held by thread thr_one already\. Name another thread to give it to\. \(invalid_value\)/);
+});
