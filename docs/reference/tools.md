@@ -29,6 +29,7 @@ The tools bb-box gives a thread's agent, with their parameters as the agent sees
 | [`box_status`](#box_status) | Show one box: its state, kind, address, whether it is a BB machine, and how long it took to start and to become one. |
 | [`box_stop`](#box_stop) | Stop a box to free its memory and CPU while keeping its disk. |
 | [`box_thread`](#box_thread) | Start a child thread on a box, as a BB machine, in this thread's project, with the task as its prompt. |
+| [`box_transfer`](#box_transfer) | Transfer one of this thread's boxes to another thread, or to the user's own machines with to "machines", as it is: its disk, running processes, snapshots and BB machine stay, and commands still running in it go on. |
 | [`computer_act`](#computer_act) | Click, double-click, right-click, scroll or set a value on a desktop or device box: on an element by its reference from computer_observe, or at x and y in your latest image of a window or the desktop. |
 | [`computer_launch`](#computer_launch) | Open an app on a desktop box by its name or path, or open a URL in the box's browser. |
 | [`computer_observe`](#computer_observe) | Read a window on a desktop or device box as text: its accessibility tree, one element per line, with a reference such as e12 for each element you can act on, and on a device the element's identifier where the app gives one. |
@@ -291,6 +292,15 @@ Start a child thread on a box, as a BB machine, in this thread's project, with t
 | `box` | string | yes | The box's name or ID, from box_acquire or box_list. |
 | `prompt` | string | yes | The child thread's first message: the task it should do on the box. |
 | `title` | string | no | A title for the child thread. Defaults to "On box &lt;name>". |
+
+## box_transfer
+
+Transfer one of this thread's boxes to another thread, or to the user's own machines with to "machines", as it is: its disk, running processes, snapshots and BB machine stay, and commands still running in it go on. The box then follows the receiving thread: that thread is told it holds the box, and the box is released when that thread is archived or deleted, unless it is transferred back first. This thread can no longer use it, and archiving this thread does nothing to it. A box on the user's machines is released by no thread ending. Refused for a spare, this thread's own BB machine, a box being released, gone or failed, a box with BB Box work in progress on it, a receiving thread that is archived, deleted, missing or at its box limit, and a thread in a project the box's backend does not serve.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `box` | string | yes | The box's name or ID, from box_acquire or box_list. |
+| `to` | string | yes | The thread to transfer the box to, by its ID, or "machines" for the user's own machines. |
 
 ## computer_act
 

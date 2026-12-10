@@ -42,7 +42,7 @@ function agent(threadId: string): Caller {
 
 async function snapshotTarget(app: BbBox, threadId: string, ref: string, signal?: AbortSignal): Promise<{ box: BoxRecord; standing: Standing }> {
   const { box, runsOn } = await app.resolve(threadId, ref, signal);
-  return { box, standing: { box: { id: box.id, threadId: box.threadId }, runsOn: runsOn || (await runsOnBox(app, threadId, box, signal)) } };
+  return { box, standing: { box: { id: box.id, threadId: box.threadId, name: box.name }, runsOn: runsOn || (await runsOnBox(app, threadId, box, signal)) } };
 }
 
 function boxSnapshotsText(app: BbBox, threadId: string, box: BoxRecord, standing: Standing): string {
@@ -156,8 +156,8 @@ export function registerSnapshotTools(bb: BbPluginApi, app: BbBox): void {
         const own = await app.boxes.list(id);
         const machine = await app.runsOn(id, signal).catch(() => null);
         const blocks: string[] = [];
-        for (const box of own) blocks.push(boxSnapshotsText(app, id, box, { box: { id: box.id, threadId: box.threadId }, runsOn: machine?.id === box.id || (await runsOnBox(app, id, box, signal)) }));
-        if (machine && !own.some((box) => box.id === machine.id)) blocks.unshift(boxSnapshotsText(app, id, machine, { box: { id: machine.id, threadId: machine.threadId }, runsOn: true }));
+        for (const box of own) blocks.push(boxSnapshotsText(app, id, box, { box: { id: box.id, threadId: box.threadId, name: box.name }, runsOn: machine?.id === box.id || (await runsOnBox(app, id, box, signal)) }));
+        if (machine && !own.some((box) => box.id === machine.id)) blocks.unshift(boxSnapshotsText(app, id, machine, { box: { id: machine.id, threadId: machine.threadId, name: machine.name }, runsOn: true }));
         if (!blocks.length) return `This thread has no boxes, and runs on none.${next("Call box_acquire to get a box.")}`;
         return `${blocks.join("\n")}${next("box_snapshot takes one; box_restore restores one; box_snapshot_delete deletes one you took.")}`;
       } catch (error) {

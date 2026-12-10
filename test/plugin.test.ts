@@ -15,6 +15,8 @@ import { Duplex } from "node:stream";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { PluginAgentToolResult, PluginSettingValue } from "@get-bb/plugin-sdk";
+import type { BoxPageState } from "../src/plugin/contract.ts";
+import type { BoxEvent } from "../src/core/box-log.ts";
 import { createFakePluginHost, makeHostResponse, makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { DRIVERS } from "../src/backends/index.ts";
 import { AudienceError, BackendError, DEVICE_DISPLAY, type BackendDriver, type BoxKind } from "../src/backends/types.ts";
@@ -8553,4 +8555,248 @@ test("a Wayland picture hides its native pointer for an agent place and restores
   app.desktops.forgetAgent(box.id);
   await until("the native pointer restored", async () => pointers.at(-1) === true);
   await one.close();
+});
+
+test("box_transfer transfers a box to another thread with its snapshots and running commands, after which only that thread finds it, and bb box transfer transfers it to your machines and back", async (t) => {
+  const { harness, app, world, tool } = await start({ "fake-enabled": true }, { runWaitMs: 1_000 });
+  t.after(() => harness.lifecycle.dispose());
+  new FakeSnapshots().attach(world.backend!, Date.now);
+  const RECEIVER = "thr_receiver";
+  world.threads.set(RECEIVER, makeThreadResponse({ id: RECEIVER, title: "Carry on with QA", projectId: PROJECT, environmentId: "env_two", providerId: "claude-code" }));
+  await tool("box_acquire", {});
+  const box = await only(app);
+  assert.match(text(await tool("box_snapshot", { box: box.name, name: "before" })), /^Took snapshot "before"/);
+  const long = await tool("box_run", { box: box.name, command: "echo started; while [ ! -e go ]; do sleep 0.05; done; echo finished", timeout_seconds: 600 });
+  const job = /as job ([0-9a-f]{12})/.exec(text(long))?.[1];
+  assert.ok(job, text(long));
+
+  const transferred = await tool("box_transfer", { box: box.name, to: RECEIVER });
+  assert.equal(isError(transferred), false, text(transferred));
+  assert.match(text(transferred), new RegExp(`^Box ${box.name} is now held by thread ${RECEIVER}, from thread ${THREAD}\\. .*It is released when thread ${RECEIVER} is archived or deleted, not with thread ${THREAD}\\.`));
+
+  for (const [name, input] of [
+    ["box_status", { box: box.name }],
+    ["box_run", { box: box.name, command: "true" }],
+    ["box_snapshots", { box: box.name }],
+    ["box_transfer", { box: box.name, to: THREAD }],
+  ] as const) {
+    const refused = await tool(name, input);
+    assert.equal(isError(refused), true, `${name} from the giver`);
+  }
+  assert.match(text(await tool("box_run", { box: box.name, command: "touch go" }, RECEIVER)), /^Exit code 0/);
+  await until("the giver's job, read by the receiver", async () => /^Job [0-9a-f]{12} ended with exit code 0 in box \S+\.\n\nstdout:\nstarted\nfinished\n/.test(text(await tool("box_job", { box: box.name, job: job! }, RECEIVER))));
+  const giversTab = (await harness.behavior.callRpc("desktop", { threadId: THREAD, box: box.id })) as { box: unknown; transferredTo?: unknown };
+  assert.deepEqual([giversTab.box, giversTab.transferredTo], [null, { name: box.name, holder: 'the thread "Carry on with QA"' }]);
+  assert.deepEqual(await harness.behavior.callRpc("handBack", { threadId: THREAD, box: box.id }), { box: null, error: `Box ${box.name} was transferred to the thread "Carry on with QA", so this tab no longer shows it.` });
+  assert.deepEqual(await harness.behavior.callRpc("desktop.sharp", { threadId: THREAD, box: box.id, on: true }), { error: `Box ${box.name} was transferred to the thread "Carry on with QA", so this tab no longer shows it.` });
+  const transferredAway = `Box ${box.name} was transferred to thread ${RECEIVER}, so this thread no longer has it. Ask thread ${RECEIVER} to do it.`;
+  assert.equal(text(await tool("box_stop", { box: box.name })), transferredAway, "no hint to list what the giver no longer has");
+  assert.equal(text(await tool("box_snapshots", { box: box.name })), transferredAway);
+  const nowhere = await tool("box_transfer", { box: box.name, to: "thr_nowhere" }, RECEIVER);
+  assert.equal(text(nowhere), "BB has no thread thr_nowhere. Name the thread by its ID, as bb thread list shows it.");
+  assert.match(text(await tool("box_snapshots", { box: box.name }, RECEIVER)), /\n  "before" \(sn/);
+  assert.deepEqual(app.snapshotStore.records({ box: box.id }).map((record) => record.box.thread), [RECEIVER]);
+  const event = app.boxLog.events(box.id).find((one) => one.kind === "transferred");
+  assert.deepEqual([event?.thread, event?.by, event?.words], [THREAD, { is: "agent", threadId: THREAD }, `From thread ${THREAD} to thread ${RECEIVER}.`]);
+  assert.match((await harness.behavior.runCli(["list", "--thread", RECEIVER])).stdout ?? "", new RegExp(box.name));
+  assert.doesNotMatch((await harness.behavior.runCli(["list", "--thread", THREAD])).stdout ?? "", new RegExp(box.name));
+
+  assert.equal((await harness.behavior.runCli(["option", "set", "general.boxesPerThread=1"])).exitCode, 0);
+  await tool("box_acquire", {});
+  const second = (await app.boxes.list(THREAD))[0]!;
+  const full = await tool("box_transfer", { box: second.name, to: RECEIVER });
+  assert.equal(isError(full), true);
+  assert.match(text(full), new RegExp(`^Thread ${RECEIVER} already has 1 box, the most allowed: ${box.name}\\..*\\n\\nNext: Ask the user\\.$`, "s"));
+  assert.equal((await harness.behavior.runCli(["option", "set", "general.boxesPerThread=0"])).exitCode, 0);
+
+  const toMachines = await harness.behavior.runCli(["transfer", box.name, "--thread", RECEIVER, "--to", "machines"]);
+  assert.equal(toMachines.exitCode, 0, toMachines.stderr);
+  assert.match(toMachines.stdout ?? "", new RegExp(`^Box ${box.name} is now held by your machines, from thread ${RECEIVER}\\..*No thread ending releases it now\\.`));
+  assert.deepEqual((await app.boxes.list(OPERATOR)).map((one) => one.id), [box.id]);
+  const toThread = await harness.behavior.runCli(["transfer", box.name, "--machine", "--to", RECEIVER]);
+  assert.equal(toThread.exitCode, 0, toThread.stderr);
+  assert.match(toThread.stdout ?? "", new RegExp(`It is released, disk and all, when thread ${RECEIVER} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${RECEIVER} --to machines\n$`));
+  assert.equal((await harness.behavior.runCli(["transfer", box.name, "--thread", RECEIVER, "--to", "machines"])).exitCode, 0);
+  const back = await harness.behavior.runCli(["transfer", box.name, "--machine", "--to", THREAD, "--json"]);
+  assert.equal(back.exitCode, 0, back.stderr);
+  assert.equal((JSON.parse(back.stdout ?? "{}") as { from: string }).from, OPERATOR);
+  assert.equal((await app.boxes.find(box.id))?.threadId, THREAD);
+  const passedOn = await tool("box_transfer", { box: box.name, to: RECEIVER });
+  assert.equal(text(passedOn).split("\n\n")[0], `Box ${box.name} is now held by thread ${RECEIVER}, from thread ${THREAD}. Its disk, processes and snapshots are as they were. It is one of the user's machines, and is released, disk and all, when thread ${RECEIVER} is archived or deleted, not with thread ${THREAD}.`);
+  const toTheUsersMachines = await tool("box_transfer", { box: box.name, to: "machines" }, RECEIVER);
+  assert.equal(isError(toTheUsersMachines), false, text(toTheUsersMachines));
+  assert.equal(text(toTheUsersMachines).split("\n\n")[0], `Box ${box.name} is now held by the user's machines, from thread ${RECEIVER}. Its disk, processes and snapshots are as they were. No thread ending releases it now.`);
+  const again = await harness.behavior.runCli(["transfer", box.name, "--machine", "--to", "machines"]);
+  assert.equal(again.exitCode, 1);
+  assert.equal(again.stderr, `Box ${box.name} is held by your machines already. (invalid_value)\n`);
+});
+
+test("bb box history lists a box's events newest first for its holder only, and box_status gives the most recent five", async (t) => {
+  const { harness, app, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  new FakeSnapshots().attach(world.backend!, Date.now);
+  const RECEIVER = "thr_receiver";
+  world.threads.set(RECEIVER, makeThreadResponse({ id: RECEIVER, projectId: PROJECT, environmentId: "env_two", providerId: "claude-code" }));
+  await tool("box_acquire", {});
+  const box = await only(app);
+  for (const name of ["one", "two", "three", "four"]) assert.match(text(await tool("box_snapshot", { box: box.name, name })), /^Took snapshot/);
+  assert.equal(isError(await tool("box_transfer", { box: box.name, to: RECEIVER })), false);
+  const transferred = new RegExp(`^  \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} UTC: Transferred by the agent in thread ${THREAD}\\. From thread ${THREAD} to thread ${RECEIVER}\\.$`);
+  const total = app.boxLog.events(box.id).length;
+  assert.ok(total > 5, `${total} events`);
+
+  const history = await harness.behavior.runCli(["history", box.name, "--thread", RECEIVER]);
+  assert.equal(history.exitCode, 0, history.stderr);
+  const lines = (history.stdout ?? "").trimEnd().split("\n");
+  assert.equal(lines[0], `Box ${box.name}'s events, newest first:`);
+  assert.equal(lines.length, total + 1);
+  assert.match(lines[1]!, transferred);
+  assert.match(lines.at(-1)!, /UTC: Acquired by the agent in thread thr_one\.$/);
+  assert.ok(lines.some((line) => /UTC: Snapshot taken by the agent in thread thr_one\. "four"/.test(line)), lines.join("\n"));
+  const asJson = JSON.parse((await harness.behavior.runCli(["history", box.name, "--thread", RECEIVER, "--json"])).stdout ?? "{}") as { events: { kind: string }[] };
+  assert.deepEqual([asJson.events.length, asJson.events[0]?.kind], [total, "transferred"]);
+  const giver = await harness.behavior.runCli(["history", box.name, "--thread", THREAD]);
+  assert.equal(giver.exitCode, 1);
+  assert.equal(giver.stderr, `Box ${box.name} was transferred to thread ${RECEIVER}, so thread ${THREAD} no longer has it. To act on it, run the command again with --thread ${RECEIVER}. (not_found)\n`);
+
+  const status = text(await tool("box_status", { box: box.name }, RECEIVER));
+  const recent = status.split("\n");
+  const from = recent.indexOf("Recent events, newest first:");
+  assert.ok(from > 0, status);
+  assert.match(recent[from + 1]!, transferred);
+  assert.equal(recent.slice(from + 1).filter((line) => / UTC: /.test(line)).length, 5);
+  assert.equal(recent[from + 6], `  ${total - 5} earlier events are in bb box history.`);
+});
+
+test("box_status shows a thread that runs on a box only the snapshot events of its own agent, judged by the event, even once the snapshot is deleted", async (t) => {
+  const { harness, app, world, tool } = await start({ "fake-enabled": true });
+  t.after(() => harness.lifecycle.dispose());
+  new FakeSnapshots().attach(world.backend!, Date.now);
+  world.threads.set("thr_two", makeThreadResponse({ id: "thr_two", projectId: PROJECT, environmentId: "env_two" }));
+  const theirs = await app.boxes.enrolled((await app.boxes.settled(await app.boxes.acquire({ threadId: "thr_two", projectId: PROJECT, kind: "linux" }))) ?? (null as never));
+  world.workspaceHost = theirs.enrol.hostId!;
+  assert.match(text(await tool("box_snapshot", { box: theirs.name, name: "secret-plan" }, "thr_two")), /^Took snapshot "secret-plan"/);
+  assert.match(text(await tool("box_snapshot_delete", { box: theirs.name, snapshot: "secret-plan" }, "thr_two")), /secret-plan/);
+  assert.equal(app.snapshotStore.records({ box: theirs.id }).length, 0, "the snapshot's record is gone");
+  assert.match(text(await tool("box_snapshot", { box: theirs.name, name: "mine" })), /^Took snapshot "mine"/);
+
+  const status = text(await tool("box_status", { box: theirs.name }));
+  assert.match(status, /Recent events, newest first:/);
+  assert.doesNotMatch(status, /secret-plan/);
+  assert.match(status, /UTC: Snapshot deleted by the agent in thread thr_two\.\n/);
+  assert.match(status, /UTC: Snapshot taken by the agent in thread thr_one\. "mine"/);
+  assert.match(text(await tool("box_status", { box: theirs.name }, "thr_two")), /UTC: Snapshot deleted by the agent in thread thr_two\. "secret-plan"/, "the holder sees every event's words");
+});
+
+test("a desktop tab says a box was transferred only to the thread that transferred it", async (t) => {
+  const { harness, app, world, tool } = await start({ "fake-enabled": true });
+  t.after(() => harness.lifecycle.dispose());
+  world.threads.set("thr_stranger", makeThreadResponse({ id: "thr_stranger", title: "Run the checks", projectId: PROJECT, environmentId: "env_two" }));
+  await tool("box_acquire", {});
+  const box = await only(app);
+  assert.equal(isError(await tool("box_transfer", { box: box.name, to: "thr_stranger" })), false);
+  const giver = (await harness.behavior.callRpc("desktop", { threadId: THREAD, box: box.id })) as { transferredTo?: unknown };
+  assert.deepEqual(giver.transferredTo, { name: box.name, holder: 'the thread "Run the checks"' });
+  const stranger = (await harness.behavior.callRpc("desktop", { threadId: "thr_never", box: box.id })) as { box: unknown; transferredTo?: unknown };
+  assert.deepEqual([stranger.box, stranger.transferredTo], [null, undefined]);
+  const handBack = (await harness.behavior.callRpc("handBack", { threadId: "thr_never", box: box.id })) as { error: string };
+  assert.doesNotMatch(handBack.error, /transferred to|thr_stranger|Run the checks/);
+});
+
+test("a box's page carries its log's newest 8 events and how many there are, and the rest when the panel asks", async (t) => {
+  const { harness, app, tool } = await start({ "fake-enabled": true });
+  t.after(() => harness.lifecycle.dispose());
+  await tool("box_acquire", {});
+  const box = await only(app);
+  await tool("box_stop", { box: box.name });
+  for (let round = 0; round < 3; round++) {
+    await tool("box_start", { box: box.name });
+    await tool("box_stop", { box: box.name });
+  }
+  const all = app.boxLog.events(box.id);
+  assert.ok(all.length > 8, `${all.length} events`);
+  const page = (await harness.behavior.callRpc("boxPage", { box: box.id })) as BoxPageState;
+  assert.deepEqual(
+    page.events?.map((event) => [event.seq, event.kind, event.by.is]),
+    all.slice(-8).map((event) => [event.seq, event.kind, event.by.is]),
+  );
+  assert.equal(page.eventsTotal, all.length);
+  assert.equal(page.events?.at(-1)?.kind, "stopped");
+  const earlier = (await harness.behavior.callRpc("boxEvents", { box: box.id })) as BoxEvent[];
+  assert.deepEqual(earlier.map((event) => event.seq), all.map((event) => event.seq));
+  assert.deepEqual(await harness.behavior.callRpc("boxEvents", { box: "bx_never" }), []);
+});
+
+function breakBoxLog(db: { prepare(sql: string): { all(): unknown[]; run(): unknown } }): void {
+  const schema = (db.prepare("PRAGMA database_list").all() as { name: string }[]).some((one) => one.name === "boxlog") ? "boxlog" : "main";
+  db.prepare(`ALTER TABLE ${schema}.box_events RENAME TO box_events_unreadable`).run();
+}
+
+test("box_status answers with no recent events when the box log cannot be read, the box page shows none, and bb box history says it cannot read the log", async (t) => {
+  const { bb, harness, app, tool } = await start({ "fake-enabled": true });
+  t.after(() => harness.lifecycle.dispose());
+  await tool("box_acquire", {});
+  const box = await only(app);
+  assert.match(text(await tool("box_status", { box: box.name })), /Recent events, newest first:/);
+  breakBoxLog(bb.storage.database() as never);
+
+  const status = await tool("box_status", { box: box.name });
+  assert.equal(isError(status), false, text(status));
+  assert.match(text(status), new RegExp(`^Box ${box.name} \\(`));
+  assert.doesNotMatch(text(status), /Recent events/);
+  const page = (await harness.behavior.callRpc("boxPage", { box: box.id })) as BoxPageState;
+  assert.deepEqual([page.box?.id, page.events, page.eventsTotal], [box.id, [], 0]);
+  const history = await harness.behavior.runCli(["history", box.name, "--thread", THREAD]);
+  assert.equal(history.exitCode, 1);
+  assert.equal(history.stderr, `BB Box could not read its box log, so it cannot list the events of box ${box.name}. bb box doctor says what is wrong with the log. (failed)\n`);
+});
+
+test("the panel's stop, start, release and resize of a box its thread transferred name the threads by title and say where to open it, with no command to run", async (t) => {
+  const { harness, app, world, tool } = await start({ "fake-enabled": true });
+  t.after(() => harness.lifecycle.dispose());
+  const RECEIVER = "thr_receiver";
+  world.threads.set(THREAD, makeThreadResponse({ id: THREAD, title: "Build the release", projectId: PROJECT, environmentId: "env_one", providerId: "claude-code" }));
+  world.threads.set(RECEIVER, makeThreadResponse({ id: RECEIVER, title: "Run the checks", projectId: PROJECT, environmentId: "env_two", providerId: "claude-code" }));
+  await tool("box_acquire", {});
+  const box = await only(app);
+  assert.equal(isError(await tool("box_transfer", { box: box.name, to: RECEIVER })), false);
+  const words = `Box ${box.name} was transferred to the thread "Run the checks", so the thread "Build the release" no longer has it. Open it from the Boxes page.`;
+  for (const method of ["stop", "start", "release", "resize"] as const) {
+    const answer = (await harness.behavior.callRpc(method, { threadId: THREAD, box: box.id, ...(method === "resize" ? { size: { cores: 2 } } : {}) })) as { error: string | null };
+    assert.equal(answer.error, words, method);
+  }
+  const toMachines = await harness.behavior.runCli(["transfer", box.name, "--thread", RECEIVER, "--to", "machines"]);
+  assert.equal(toMachines.exitCode, 0, toMachines.stderr);
+  const machine = (await app.boxes.find(box.id))!;
+  const renamed = machine.name === box.name ? "" : ` and renamed ${machine.name} there`;
+  const stopped = (await harness.behavior.callRpc("stop", { threadId: RECEIVER, box: box.id })) as { error: string | null };
+  assert.equal(stopped.error, `Box ${box.name} was transferred to your machines${renamed}, so the thread "Run the checks" no longer has it. Open it from the Boxes page, under Machines.`);
+});
+
+test("bb box snapshot delete, keep and fork of a box the thread transferred say who holds it now, as restore, take and list do", async (t) => {
+  const { harness, app, world, tool } = await start({ "fake-enabled": true });
+  t.after(() => harness.lifecycle.dispose());
+  new FakeSnapshots().attach(world.backend!, Date.now);
+  const RECEIVER = "thr_receiver";
+  world.threads.set(RECEIVER, makeThreadResponse({ id: RECEIVER, projectId: PROJECT, environmentId: "env_two", providerId: "claude-code" }));
+  await tool("box_acquire", {});
+  const box = await only(app);
+  assert.match(text(await tool("box_snapshot", { box: box.name, name: "a-snap" })), /^Took snapshot "a-snap"/);
+  assert.equal(isError(await tool("box_transfer", { box: box.name, to: RECEIVER })), false);
+  const words = `Box ${box.name} was transferred to thread ${RECEIVER}, so thread ${THREAD} no longer has it. To act on it, run the command again with --thread ${RECEIVER}. (not_found)\n`;
+  for (const command of [
+    ["snapshot", "delete", box.name, "a-snap", "--thread", THREAD],
+    ["snapshot", "keep", box.name, "a-snap", "--thread", THREAD],
+    ["snapshot", "fork", box.name, "a-snap", "--thread", THREAD],
+    ["snapshot", "unkeep", box.name, "a-snap", "--thread", THREAD],
+    ["snapshot", "restore", box.name, "a-snap", "--thread", THREAD],
+    ["snapshot", "list", box.name, "--thread", THREAD],
+  ]) {
+    const refused = await harness.behavior.runCli(command);
+    assert.deepEqual([refused.exitCode, refused.stderr], [1, words], command.join(" "));
+  }
+  assert.deepEqual(app.snapshotStore.records({ box: box.id }).map((record) => [record.name, record.keptUntil]), [["a-snap", null]]);
+  const listed = await harness.behavior.runCli(["snapshot", "list", box.name, "--thread", RECEIVER]);
+  assert.equal(listed.exitCode, 0, listed.stderr);
+  assert.match(listed.stdout ?? "", /"a-snap"/);
 });
