@@ -59,6 +59,10 @@ Claude Code, Codex, pi, gh and Chrome change often. BB Box pins each one, with t
 
 The pins move each week. Every Monday at 04:00 UTC, a GitHub workflow runs `npm run pins`, which rewrites every pin file to upstream's latest stable releases. When at least one tool moves, it also moves the apt snapshot to the day's, so a week in which no tool moved changes nothing. It then runs the tests, and opens or updates one pull request from the branch `pins/weekly`. A person reviews the new versions and digests, and merges it. The workflow rewrites `pins/weekly` each week, so commits added to it by hand are lost.
 
+The repository must let GitHub Actions create pull requests. In its Settings, open Actions, then General, and select "Allow GitHub Actions to create and approve pull requests". Without it, the workflow pushes `pins/weekly` but cannot open the pull request, and fails.
+
+The job that pushes applies only changes to the pin files, the apt snapshot and `docs/reference`. It refuses any other change, and pushes nothing.
+
 After a pins pull request is merged and BB Box updated, Windows and Android images are rebuilt with the new pins that night or the next. So they are rebuilt about weekly, rather than monthly. Windows images install the pins as they are, and Android images carry the Linux tools, so both take each new pin.
 
 To move the pins by hand, run `npm run pins` in a checkout of BB Box. It says what it changed. It:
@@ -67,7 +71,7 @@ To move the pins by hand, run `npm run pins` in a checkout of BB Box. It says wh
 - changes nothing when upstream has nothing newer
 - keeps every pin of a tool when upstream lacks one family's file, or its signature does not verify, so Linux, Windows and macOS stay on one version, and exits with an error that names the tool
 - keeps Chrome's pins when Google's amd64 and arm64 indexes give different versions, and exits with an error
-- signs in to GitHub's API with `GITHUB_TOKEN` or `GH_TOKEN` when one is set, as GitHub allows few requests that are not signed in
+- signs in to GitHub's API with `GITHUB_TOKEN` or `GH_TOKEN` when one is set, as GitHub allows few requests that are not signed in. `bb box images versions` and nightly rebuilds never sign in
 
 To check a digest yourself, download the file its pin names and compare: `curl -fsSL -o file <URL>`, then `sha256sum file`.
 

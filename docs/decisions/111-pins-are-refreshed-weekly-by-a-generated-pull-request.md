@@ -60,17 +60,40 @@ night it was 6.99 days old and waited for the eighth.
   asset, or a signature does not verify, the tool keeps all its pins, and
   the run exits with an error that names it. So does Chrome when Google's
   amd64 and arm64 indexes give different versions.
-- Requests to GitHub's API are signed in with `GITHUB_TOKEN` or `GH_TOKEN`
-  when one is set, so the weekly job is not held to GitHub's limit for
-  requests that are not signed in.
+- `npm run pins` signs in to GitHub's API with `GITHUB_TOKEN` or
+  `GH_TOKEN` when one is set, so the weekly job is not held to GitHub's
+  limit for requests that are not signed in. It passes the token to the
+  resolver itself. The resolver reads no environment, so BB Box's own
+  `bb box images versions` and nightly rebuilds never send the BB server's
+  token, which may have expired and make GitHub refuse the request.
 - `.github/workflows/pins.yml` runs it each Monday at 04:00 UTC, and on
   request, on main only. Its first job, with a read-only token, runs
   `npm run pins`, `npm run reference`, the typecheck and `npm test`, and
   hands the changes on as a patch. Its second job, the only one whose token
   can write, runs no npm and no repository script: it applies the patch,
   pushes the branch `pins/weekly` and opens or updates one pull request. So
-  no package or upstream code runs while a token that can push is there. A
-  pull request made with GITHUB_TOKEN starts no other workflow, so the
+  no package or upstream code runs while a token that can push is there.
+  The first job runs install scripts, as the tests need better-sqlite3's
+  native binding, which its install script fetches or builds.
+- Before it applies the patch, the second job refuses one that creates,
+  deletes, renames or changes the mode of a file, or that changes any file
+  but the pin files above, `setup/proxmox-lxc/template/apt-snapshot` and
+  `docs/reference/`. The list is in the workflow, as that job runs no
+  repository script, and a test checks it against
+  `src/backends/pin-files.ts`. So a first job that went wrong cannot push
+  other code under the second job's token.
+- It updates only an open pull request from this repository's
+  `pins/weekly` made by GitHub Actions, not a fork's branch of that name.
+- The job log shows what `npm run pins` said with GitHub's workflow
+  commands stopped, so a line from upstream that starts with `::` is shown
+  and not obeyed. The pull request's text is ASCII: it drops carriage
+  returns, and shows `?` for any other character outside printable ASCII
+  and `(at)` for `@`, so it notifies no one.
+- The repository must let GitHub Actions create pull requests: in its
+  Settings, Actions, General, "Allow GitHub Actions to create and approve
+  pull requests". Without it, the push succeeds and the pull request is not
+  opened, and the job fails.
+- A pull request made with GITHUB_TOKEN starts no other workflow, so the
   first job runs the tests itself, and the pull request says so. The
   workflow rewrites `pins/weekly` each week, and the pull request says that
   commits added to it by hand are lost.
