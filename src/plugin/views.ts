@@ -1070,6 +1070,10 @@ export function movedText(copy: MovedCopy): string {
 
 export const RECENT_EVENTS = 5;
 
+export function eventForAgent(event: BoxEvent): BoxEvent {
+  return event.words ? { ...event, words: event.words.replaceAll(holderWords(OPERATOR), agentHolderWords(OPERATOR)) } : event;
+}
+
 export function eventLine(event: BoxEvent): string {
   const when = new Date(event.at).toISOString().slice(0, 16).replace("T", " ");
   return `${when} UTC: ${eventSentence(event, event.by.is === "unknown" ? null : byWords(event.by))}`;

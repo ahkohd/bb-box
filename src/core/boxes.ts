@@ -1017,7 +1017,7 @@ function observed(current: BoxRecord, power: PowerState | null, moving = false):
 }
 
 export function identity(box: BoxRecord, size: MachineSize): BoxIdentity {
-  return { boxId: box.id, threadId: box.threadId, name: box.name, kind: box.kind, createdAt: box.createdAt, size: withGpu(size, recordedGpu(box)), ...(box.image?.from ? { from: box.image.from } : {}) };
+  return { boxId: box.id, threadId: box.threadId, name: box.name, kind: box.kind, createdAt: box.createdAt, size: withGpu(size, recordedGpu(box)), ...(box.image?.from ? { from: box.image.from } : {}), ...(box.usersMachine ? { usersMachine: true } : {}) };
 }
 
 /** The message a user sees for an error: bb-box's and backends' own messages as they are. */
@@ -5020,6 +5020,7 @@ export class Boxes {
         timings: {},
         enrol: machine ? { state: "enrolled", hostId: machine, error: null } : { state: "off", hostId: null, error: null },
         restoredAt: machine ? null : this.#now(),
+        usersMachine: !yours && owner.usersMachine,
       };
       await this.#deps.kv.set(indexKey(box.id), box.threadId);
       return this.#write(box);

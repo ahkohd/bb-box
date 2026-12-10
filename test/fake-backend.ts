@@ -613,7 +613,7 @@ export class FakeBackend implements Backend {
       if (!power) continue;
       held.push({
         ...guest,
-        owner: owner && { boxId: owner.boxId, threadId: owner.threadId, name: owner.name, kind: owner.kind, createdAt: owner.createdAt },
+        owner: owner && { boxId: owner.boxId, threadId: owner.threadId, name: owner.name, kind: owner.kind, createdAt: owner.createdAt, usersMachine: owner.usersMachine === true },
         power,
         ...(this.settling.has(ref) ? { settling: true } : {}),
       });
@@ -714,6 +714,8 @@ export class FakeBackend implements Backend {
     if (this.relabelOnlyRunning && power !== "running") throw new Error(`guest ${guest.ref} is ${power}, so it cannot be relabelled`);
     this.relabels.push({ boxId: box.boxId, threadId: box.threadId, name: box.name, from });
     this.relabelPowers.push(power);
+    const record = await this.#record(guest.ref);
+    if (record) await this.#storage.set(`guest/${guest.ref}`, { ...record, owner: box } satisfies GuestRecord);
     // A timer can fire a little early by the wall clock, which core times it with.
     const end = Date.now() + this.relabelMs;
     while (Date.now() < end) await new Promise((resolve) => setTimeout(resolve, end - Date.now()));

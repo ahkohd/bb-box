@@ -42,7 +42,7 @@ function oncePerImage(images: readonly SnapshotImage[]): readonly SnapshotImage[
 type MeasuredStorage = SnapshotStorage & { readonly totalBytes: number; readonly usedBytes: number };
 
 function ownerTakenFrom(box: string, labels: Readonly<Record<string, string>>): BoxOwner {
-  return { boxId: box, threadId: labels[SNAPSHOT_THREAD] || "unknown", name: labels[SNAPSHOT_BOX_NAME] || null, kind: labels["bbbox.snapshot.kind"] || null, createdAt: null };
+  return { boxId: box, threadId: labels[SNAPSHOT_THREAD] || "unknown", name: labels[SNAPSHOT_BOX_NAME] || null, kind: labels["bbbox.snapshot.kind"] || null, createdAt: null, usersMachine: false };
 }
 
 const KEEP_CHANGE_PREFIX = "docker-snapshot-keep:";

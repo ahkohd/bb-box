@@ -8668,6 +8668,24 @@ test("bb box history lists a box's events newest first for its holder only, and 
   assert.equal(recent[from + 6], `  ${total - 5} earlier events are in bb box history.`);
 });
 
+test("box_status gives an agent a transfer from your machines as from the user's machines, and bb box history keeps your machines", async (t) => {
+  const { harness, app, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  const RECEIVER = "thr_receiver";
+  world.threads.set(RECEIVER, makeThreadResponse({ id: RECEIVER, projectId: PROJECT, environmentId: "env_two", providerId: "claude-code" }));
+  await tool("box_acquire", {});
+  const box = await only(app);
+  assert.equal((await harness.behavior.runCli(["transfer", box.name, "--thread", THREAD, "--to", "machines"])).exitCode, 0);
+  const named = (await app.boxes.find(box.id))!.name;
+  assert.equal((await harness.behavior.runCli(["transfer", named, "--machine", "--to", RECEIVER])).exitCode, 0);
+
+  const status = text(await tool("box_status", { box: named }, RECEIVER));
+  assert.match(status, new RegExp(`UTC: Transferred by a bb box command\\. From the user's machines to thread ${RECEIVER}\\.\n`));
+  assert.doesNotMatch(status, /your machines/);
+  const history = await harness.behavior.runCli(["history", named, "--thread", RECEIVER]);
+  assert.match(history.stdout ?? "", new RegExp(`UTC: Transferred by a bb box command\\. From your machines to thread ${RECEIVER}\\.\n`));
+});
+
 test("box_status shows a thread that runs on a box only the snapshot events of its own agent, judged by the event, even once the snapshot is deleted", async (t) => {
   const { harness, app, world, tool } = await start({ "fake-enabled": true });
   t.after(() => harness.lifecycle.dispose());

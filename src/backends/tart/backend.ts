@@ -603,6 +603,8 @@ function sizeOf(config: VmConfig | null | undefined, diskGB: number | null = nul
 
 const gibOfTartGB = (gb: number) => Math.floor((gb * 1e9) / 2 ** 30);
 
+const USERS_MACHINE_FIELD = "users-machine";
+
 function ownerOf(fields: Readonly<Record<string, string>>): BoxOwner | null {
   if (!fields.box || !fields.thread) return null;
   const created = Number(fields.created);
@@ -612,6 +614,7 @@ function ownerOf(fields: Readonly<Record<string, string>>): BoxOwner | null {
     name: fields.name || null,
     kind: fields.kind || null,
     createdAt: Number.isFinite(created) && created > 0 ? created : null,
+    usersMachine: fields[USERS_MACHINE_FIELD] === "true",
   };
 }
 
@@ -3436,6 +3439,7 @@ export class TartBackend implements Backend {
       thread: box.threadId,
       name: box.name,
       created: box.createdAt,
+      ...(box.usersMachine ? { [USERS_MACHINE_FIELD]: "true" } : {}),
       ...(guestOsOf(box.kind) === "windows" ? { engine: "qemu" } : {}),
     });
   }

@@ -134,8 +134,12 @@ The core uses only the two `types.ts` files.
    and the box's ID, thread, name, kind and creation time, from which the
    sweep restores a lost record
    ([018](decisions/018-guests-name-their-install-and-box.md),
-   [019](decisions/019-lost-records-are-restored-from-guests.md)). List
-   only this install's guests in `held()`.
+   [019](decisions/019-lost-records-are-restored-from-guests.md)). Record
+   too whether the box is one of the user's machines that a thread holds,
+   only when it is, and give it back as `usersMachine` in `held()`. A
+   backend with `relabel()` writes it there too, and clears it when the box
+   goes back to the user's machines. List only this install's guests in
+   `held()`.
 4. Write `doctor()` so that it checks everything the backend needs and says
    how to fix each failure, with a stable ID per check. Add each ID to
    `CHECKS` in `src/core/checks.ts`: a check whose ID is not there does not

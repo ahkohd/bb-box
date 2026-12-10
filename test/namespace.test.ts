@@ -261,7 +261,7 @@ test("held lists this install's machines with their owners, a release destroys t
   });
   const held = await backend.held();
   assert.equal(held.length, 2, "only this install's machines");
-  assert.deepEqual(held.find((one) => one.data?.box === "b1")?.owner, { boxId: "b1", threadId: "thr_1", name: "box-b1", kind: "macos", createdAt: Date.parse("2030-01-01T00:00:00Z") });
+  assert.deepEqual(held.find((one) => one.data?.box === "b1")?.owner, { boxId: "b1", threadId: "thr_1", name: "box-b1", kind: "macos", createdAt: Date.parse("2030-01-01T00:00:00Z"), usersMachine: false });
   assert.equal(held.find((one) => !one.data?.box)?.owner, null);
   await backend.release(guest, { resetting: async () => {}, timing: () => {} });
   assert.equal(await backend.power(guest), null);
@@ -876,4 +876,12 @@ test("what Namespace's Macs allowed box_grant is kept for the last Macs measured
   const check = grantCheck(restarted, [], now);
   assert.equal(check.status, "warn");
   assert.equal(check.detail, "Measured on the last 20 Macs BB Box started, most recently 1 minute ago. box_grant works on 19 of them and refuses on the others, as System Integrity Protection is on (macOS 26.4).");
+});
+
+test("a machine made for one of the user's machines held by a thread carries that mark on its labels, and one made for any other box does not (#1540)", async () => {
+  const { backend } = setup();
+  await backend.acquire({ ...box("b1"), usersMachine: true }, null, hooks().hooks, new AbortController().signal);
+  await backend.acquire(box("b2"), null, hooks().hooks, new AbortController().signal);
+  const held = await backend.held();
+  assert.deepEqual(["b1", "b2"].map((id) => held.find((one) => one.data?.box === id)?.owner?.usersMachine), [true, false]);
 });

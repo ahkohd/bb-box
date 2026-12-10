@@ -435,6 +435,8 @@ Nothing expires, so no box may be forgotten.
 - **Ownership is recorded at the provider**: Proxmox tags, Docker labels,
   an owner file per Tart VM, a marker file on a real machine. `held()`
   reads it back, so the sweep works even when bb-box's storage is lost.
+  It includes whether a box is one of your machines that a thread holds,
+  so a restored record still warns the thread before it releases the box.
 - **Each install records its ID** on every guest and acts only on its own.
   An install that lost its storage takes its old ID back with
   `bb box install-id --set`

@@ -1279,3 +1279,15 @@ test("two-segment docker.io restore references are pruned and restore references
   await backend.maintain(signal());
   assert.ok(!fake.images()[restoreRef]);
 });
+
+test("a box that becomes one of the user's machines held by a thread carries that mark on its labels, and loses it at the next relabel (#1540)", async () => {
+  const { backend } = setup();
+  const box = identity();
+  const guest = await backend.acquire({ ...box, usersMachine: true }, null, hooks().hooks, signal());
+  const usersMachine = async () => (await backend.held()).find((held) => held.ref === guest.ref)?.owner?.usersMachine;
+  assert.equal(await usersMachine(), true);
+  await backend.relabel(guest, { ...box, threadId: "operator", name: "build-1" }, box.name, signal());
+  assert.equal(await usersMachine(), false);
+  await backend.relabel(guest, { ...box, threadId: "thr_next", name: "build-1", usersMachine: true }, "build-1", signal());
+  assert.equal(await usersMachine(), true);
+});

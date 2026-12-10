@@ -366,6 +366,7 @@ export interface BoxIdentity {
    * say startsFrom. No warm guest serves such a box.
    */
   readonly from?: string;
+  readonly usersMachine?: boolean;
 }
 
 /** A backend's handle on the machine behind a box. */
@@ -424,6 +425,7 @@ export interface BoxOwner {
   readonly name: string | null;
   readonly kind: string | null;
   readonly createdAt: number | null;
+  readonly usersMachine: boolean;
 }
 
 /** A guest a backend holds for this install, as seen by the safety sweep. */

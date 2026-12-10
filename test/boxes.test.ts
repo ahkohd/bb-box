@@ -4431,6 +4431,28 @@ test("one of your machines passed from thread to thread stays one of the user's 
   assert.equal((await world.boxes.find(threads.id))?.usersMachine, false);
 });
 
+test("a lost record of one of your machines that a thread holds comes back from its guest as one of the user's machines, so its next holder is warned, and a transfer back clears the guest's mark", async () => {
+  const { world, told } = transferWorld();
+  const machine = await ready(world.boxes, await world.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "build-1" }));
+  const ownerOnGuest = async () => (await world.backend.held()).find((guest) => guest.ref === machine.guest!.ref)?.owner;
+  await world.boxes.transfer(OPERATOR, "build-1", "thr_two", BY_COMMAND);
+  assert.deepEqual([(await ownerOnGuest())?.threadId, (await ownerOnGuest())?.usersMachine], ["thr_two", true]);
+
+  await world.kv.delete(`box/thr_two/${machine.id}`);
+  await world.kv.delete(`index/${machine.id}`);
+  assert.equal((await world.boxes.sweep()).adopted, 1);
+  await world.boxes.idle();
+  const restored = await world.boxes.find(machine.id);
+  assert.deepEqual([restored?.threadId, restored?.usersMachine], ["thr_two", true]);
+
+  await world.boxes.transfer("thr_two", restored!.name, "thr_three", byAgent("thr_two"));
+  assert.equal(told.at(-1)!.threadId, "thr_three");
+  assert.match(told.at(-1)!.text, / It is one of the user's machines\. Releasing it deletes it and its disk, so ask the user before you release it\. /);
+
+  await world.boxes.transfer("thr_three", restored!.name, OPERATOR, BY_COMMAND);
+  assert.deepEqual([(await ownerOnGuest())?.threadId, (await ownerOnGuest())?.usersMachine], [OPERATOR, false]);
+});
+
 test("a box whose name the receiver has already is renamed, and the answer and the receiver's message say so", async () => {
   const { world, told, log } = transferWorld();
   const mine = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux", name: "twin" }));

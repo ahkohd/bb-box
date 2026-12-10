@@ -10,6 +10,7 @@ import { ProxmoxError, parseTags, type PoolGuest, type Proxmox } from "./api.ts"
 export const TAG = "bb-box";
 export const INSTALL = "install.";
 export const BUILD = "build.";
+export const USERS_MACHINE = "users-machine";
 
 /** The tag that says which template a guest is a clone of. */
 export function templateTag(template: number): string {
@@ -56,6 +57,7 @@ export function installFromDescription(text: unknown): string | null {
 export function boxTags(box: BoxIdentity, installId: string, template: number | null): string[] {
   const tags = [TAG, installTag(installId), `box.${box.boxId}`, `kind.${box.kind}`, `created.${Math.floor(box.createdAt / 1000)}`];
   if (tagPattern.test(`thread.${box.threadId}`)) tags.splice(2, 0, `thread.${box.threadId}`);
+  if (box.usersMachine) tags.push(USERS_MACHINE);
   if (template !== null) tags.push(templateTag(template));
   return tags;
 }
@@ -69,6 +71,7 @@ export function describe(box: BoxIdentity, installId: string): string {
     `thread ${box.threadId}`,
     `kind ${box.kind}`,
     `created ${new Date(box.createdAt).toISOString()}`,
+    ...(box.usersMachine ? [USERS_MACHINE] : []),
   ].join("\n");
 }
 
@@ -84,6 +87,7 @@ export function ownerFromTags(tags: readonly string[], name: string | null = nul
     name,
     kind: value("kind.") ?? null,
     createdAt: Number.isFinite(created) && created > 0 ? created * 1000 : null,
+    usersMachine: tags.includes(USERS_MACHINE),
   };
 }
 
@@ -100,6 +104,7 @@ export function ownerFromDescription(text: unknown): BoxOwner | null {
     name: field("bb-box") ?? null,
     kind: field("kind") ?? null,
     createdAt: Number.isFinite(created) ? created : null,
+    usersMachine: new RegExp(`^${USERS_MACHINE}$`, "m").test(text),
   };
 }
 
