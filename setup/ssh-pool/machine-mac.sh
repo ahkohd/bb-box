@@ -583,7 +583,7 @@ status() {
     *) known_xcode ;;
   esac
   [ "${1:-}" != grants ] || grants
-  slots_set_up && device_host summary </dev/null 2>/dev/null | sed 's/^/slots./'
+  if slots_set_up && slots=$(device_host summary </dev/null 2>/dev/null); then printf '%s\n' "$slots" | sed 's/^/slots./'; fi
   [ ! -r "$SNAPSHOT_REPORT" ] || cat "$SNAPSHOT_REPORT"
   # For the doctor alone, as du may take a moment.
   if [ -n "${1:-}" ]; then
@@ -655,19 +655,39 @@ make_user() {
 
 user_made() { [ "$(attribute "$1" UniqueID)" = "$2" ] && [ -s "$STATE/passwords/$1" ]; }
 
-AGENT_CLI_VERSIONS=".local/share/claude/versions .codex/packages/standalone/releases"
+AGENT_CLI_PARTS=".local/bin .local/share .local/lib/node_modules .codex/packages"
+
+linked_within() {
+  path=$1 rest=$2
+  while [ -n "$rest" ]; do
+    path=$path/${rest%%/*}
+    case $rest in */*) rest=${rest#*/} ;; *) rest= ;; esac
+    [ ! -L "$path" ] || return 0
+  done
+  return 1
+}
+
+replace_agent_clis() {
+  for part in $AGENT_CLI_PARTS; do
+    [ -d "$1/$part" ] || continue
+    ! linked_within "$2" "$part" || return 1
+    mkdir -p "$2/$part" || return 1
+    for entry in "$1/$part"/* "$1/$part"/.[!.]*; do
+      [ -e "$entry" ] || [ -L "$entry" ] || continue
+      rm -rf "$2/$part/${entry##*/}"
+      cp -Rc "$entry" "$2/$part/" 2>/dev/null || { rm -rf "$2/$part/${entry##*/}" && cp -R "$entry" "$2/$part/"; } || return 1
+    done
+  done
+}
 
 home_from_template_again() {
   home=$ROOT/Users/$1
-  [ -d "$TEMPLATE" ] && [ -d "$home" ] || return 0
-  for versions in $AGENT_CLI_VERSIONS; do
-    [ -d "$TEMPLATE/$versions" ] || continue
-    for old in "$home/$versions"/* "$home/$versions"/.staging.*; do
-      [ -e "$old" ] || [ -L "$old" ] || continue
-      [ -e "$TEMPLATE/$versions/${old##*/}" ] || rm -rf "$old"
-    done
+  [ -d "$TEMPLATE" ] && [ -d "$home" ] && [ ! -L "$home" ] && [ ! -L "$home/.zshenv" ] || return 0
+  replace_agent_clis "$TEMPLATE" "$home" || return 1
+  [ ! -f "$TEMPLATE/.zshenv" ] || cp "$TEMPLATE/.zshenv" "$home/.zshenv" || return 1
+  for owned in .zshenv .local .codex; do
+    [ ! -e "$home/$owned" ] || chown -R "$2:20" "$home/$owned" || return 1
   done
-  cp -R "$TEMPLATE/." "$home/" && chown -R "$2:20" "$home"
 }
 
 # Makes box user $1 with UID $2, unless it is made already. A user half made, by a reset cut short, is made again.
@@ -1520,7 +1540,7 @@ init() {
   if [ ! -e "$STATE/owner" ] && [ ! -e "$STATE/resetting" ]; then
     user=$PREFIX$current
     uid=$((ID_BASE + current % ID_SPAN))
-    if user_made "$user" "$uid"; then home_from_template_again "$user" "$uid" || fail "Could not give box user $user the home template's files again."; fi
+    if user_made "$user" "$uid"; then home_from_template_again "$user" "$uid" || fail "Could not give box user $user the agent CLIs in the home template."; fi
     ready_user "$user" "$uid" || fail "Could not make box user $user."
     automatic_login "$user"
     [ "$(console)" != root ] || launchctl kickstart -k system/com.apple.loginwindow >/dev/null 2>&1

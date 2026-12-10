@@ -346,6 +346,10 @@ case $tool in
     [ "$1" != -h ] || shift
     owner=$(uid_of "${1%%:*}")
     shift
+    if [ "$deep" = yes ] && flag library-refuses-chown && /usr/bin/find "$@" -path '*/Library/*' 2>/dev/null | grep -q .; then
+      echo "chown: $*: Operation not permitted" >&2
+      exit 1
+    fi
     own "$owner" "$deep" "$@"
     ;;
 
@@ -533,8 +537,9 @@ case $tool in
     if [ -n "$out" ]; then cp "$fixture" "$out"; else cat "$F/flags/install.sh"; fi
     ;;
   shasum)
-    cat >/dev/null
-    ! flag bad-sha
+    checked=$(cat)
+    ! flag bad-sha || exit 1
+    ! { flag bad-sha-of && [ "${checked##*/}" = "$(cat "$F/flags/bad-sha-of")" ]; }
     ;;
   # hdiutil attach ... -mountpoint <dir> <image>: the image is a tar of what it holds. detach: nothing to do.
   hdiutil)

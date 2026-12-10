@@ -2,7 +2,7 @@ import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { EXIT as MACHINE_EXIT, parseStatus } from "../src/backends/ssh-pool/protocol.ts";
@@ -75,6 +75,64 @@ test("machine slot keep-app copies BB's app from the home of the user who runs i
   assert.equal(kept.status, 0, kept.stderr);
   assert.match(kept.stdout, /^kept=yes\n$/);
   assert.equal(host.file("/usr/local/share/bb-box/slot-home/.bb-machines/bb.example.com/host-artifact.sha256"), `${digest}\n`);
+});
+
+function internal(host: FakeDeviceHost): (script: string) => void {
+  const helper = readFileSync(join(host.root, "../host/device-host"), "utf8");
+  const dispatch = "\ncase $verb in\n";
+  const path = join(host.root, "../host/device-host-internal");
+  writeFileSync(path, helper.replace(dispatch, `\n"$verb" "$@"\nexit $?${dispatch}`), { mode: 0o755 });
+  return (script) => {
+    const result = spawnSync("/bin/sh", [path, "eval", script], { encoding: "utf8", env: { ...host.env } });
+    assert.equal(result.status, 0, result.stderr);
+  };
+}
+
+test("refresh-homes gives the spare slots' users the slots' home agent CLIs and .zshenv, replacing what they had, and leaves the slots boxes hold or wait for as they are (111)", () => {
+  const host = opened();
+  const [ready, making, held, releasing] = [made(host), made(host), made(host), made(host)];
+  assert.equal(host.run(["claim", held], SLOT_CLAIM()).status, 0);
+  const inHelper = internal(host);
+  inHelper(`set_state ${making} is=making step=device`);
+  inHelper(`set_state ${releasing} is=releasing box=box_r`);
+
+  const slotHome = join(host.root, "usr/local/share/bb-box/slot-home");
+  const pi = ".local/lib/node_modules/@earendil-works/pi-coding-agent";
+  mkdirSync(join(slotHome, ".local/share/claude/versions"), { recursive: true });
+  mkdirSync(join(slotHome, ".local/bin"), { recursive: true });
+  mkdirSync(join(slotHome, pi), { recursive: true });
+  mkdirSync(join(slotHome, ".codex/packages/standalone/releases/0.157.1-aarch64-apple-darwin"), { recursive: true });
+  writeFileSync(join(slotHome, ".zshenv"), "new zshenv\n");
+  writeFileSync(join(slotHome, ".local/share/claude/versions/2.1.283"), "");
+  symlinkSync("../share/claude/versions/2.1.283", join(slotHome, ".local/bin/claude"));
+  writeFileSync(join(slotHome, pi, "new.js"), "");
+  symlinkSync("releases/0.157.1-aarch64-apple-darwin", join(slotHome, ".codex/packages/standalone/current"));
+  const home = (id: string) => join(host.root, "Users", `bbd-${id}`);
+  for (const id of [ready, making, held, releasing]) {
+    for (const old of [".local/share/claude/versions/2.1.200", `${pi}/old.js`, ".local/state/kept"]) {
+      mkdirSync(dirname(join(home(id), old)), { recursive: true });
+      writeFileSync(join(home(id), old), "");
+    }
+  }
+  const zshenvBefore = host.file(`/Users/bbd-${held}/.zshenv`);
+
+  const refresh = host.run(["refresh-homes"]);
+  assert.deepEqual(refresh, { status: 0, stdout: `refreshed=${ready}\nrefreshed=${making}\n`, stderr: "" });
+  for (const id of [ready, making]) {
+    assert.deepEqual(readdirSync(join(home(id), ".local/share/claude/versions")), ["2.1.283"], `slot ${id}'s older Claude Code goes`);
+    assert.equal(readlinkSync(join(home(id), ".local/bin/claude")), "../share/claude/versions/2.1.283");
+    assert.deepEqual(readdirSync(join(home(id), pi)), ["new.js"], `slot ${id}'s Pi is replaced, not merged`);
+    assert.equal(readlinkSync(join(home(id), ".codex/packages/standalone/current")), "releases/0.157.1-aarch64-apple-darwin");
+    assert.ok(existsSync(join(home(id), ".local/state/kept")), "what is not an agent CLI stays");
+    assert.equal(host.file(`/Users/bbd-${id}/.zshenv`), `new zshenv\nexport BB_PORT_BASE=${host.slot(id)!.ports} BB_PORT_COUNT=100\n`, "the new PATH, with the slot's own ports");
+    const uid = host.slot(id)!.uid;
+    assert.ok(host.lines("owners").includes(`${uid} ${host.data}/Users/bbd-${id}/.local/share/claude/versions/2.1.283`), `slot ${id}'s user owns its copies`);
+  }
+  for (const id of [held, releasing]) {
+    assert.deepEqual(readdirSync(join(home(id), ".local/share/claude/versions")), ["2.1.200"], `slot ${id}, which a box has, is left as it is`);
+    assert.ok(existsSync(join(home(id), pi, "old.js")));
+  }
+  assert.equal(host.file(`/Users/bbd-${held}/.zshenv`), zshenvBefore);
 });
 
 test("a kept host, as the pool's Mac is, starts closed with no carried slots, holds no ports until BB Box opens it, and opens with the settings BB Box gives", () => {
@@ -157,12 +215,7 @@ test("close refuses while a slot is held or a box waits, and otherwise removes t
 
 test("a spare being made when the host closes is removed once its step ends", async () => {
   const host = opened();
-  const helper = readFileSync(join(host.root, "../host/device-host"), "utf8");
-  const dispatch = "\ncase $verb in\n";
-  const internal = join(host.root, "../host/device-host-internal");
-  writeFileSync(internal, helper.replace(dispatch, `\n"$verb" "$@"\nexit $?${dispatch}`), { mode: 0o755 });
-  const run = (args: readonly string[]) => spawnSync("/bin/sh", [internal, ...args], { encoding: "utf8", env: { ...host.env } });
-  assert.equal(run(["eval", 'lock_host 60; echo 7 | put "$HOST/generation"; new_slot 7 0 "" host ""']).status, 0);
+  internal(host)('lock_host 60; echo 7 | put "$HOST/generation"; new_slot 7 0 "" host ""');
   assert.equal(host.slot("7")?.is, "making");
   assert.equal(host.run(["close"], "install=inst_a\n").status, 0, "a spare being made keeps no box");
   const carried = host.run(["continue", "7"]);
@@ -240,15 +293,6 @@ function iosSetup(host: FakeDeviceHost, options: { list?: boolean } = {}): strin
 test("mac-ios.sh installs idb_companion from its pin, the slots' helper and home, and a seed it makes by slimming a device as BB Box's admin user", () => {
   const host = fakeDeviceHost({ slim: false, template: false });
   const pool = iosSetup(host);
-  const template = join(host.root, "usr/local/share/bb-box/home");
-  mkdirSync(join(template, ".local/share/claude/versions"), { recursive: true });
-  mkdirSync(join(template, ".local/bin"), { recursive: true });
-  mkdirSync(join(template, ".codex/packages/standalone/releases/0.157.1-aarch64-apple-darwin/bin"), { recursive: true });
-  writeFileSync(join(template, ".local/share/claude/versions/2.1.283"), "#!/bin/sh\n", { mode: 0o755 });
-  symlinkSync("../share/claude/versions/2.1.283", join(template, ".local/bin/claude"));
-  symlinkSync("releases/0.157.1-aarch64-apple-darwin", join(template, ".codex/packages/standalone/current"));
-  mkdirSync(join(host.root, "usr/local/share/bb-box/slot-home/.local/share/claude/versions"), { recursive: true });
-  writeFileSync(join(host.root, "usr/local/share/bb-box/slot-home/.local/share/claude/versions/2.1.200"), "");
   const run = () => spawnSync("/bin/sh", [join(pool, "mac-ios.sh"), pool, "bbbox-admin"], { encoding: "utf8", env: { ...host.env } });
   const result = run();
   assert.equal(result.status, 0, result.stderr);
@@ -260,10 +304,6 @@ test("mac-ios.sh installs idb_companion from its pin, the slots' helper and home
   const seed = host.file(`/usr/local/share/bb-box/ios/${LIST}.disabled.plist`)!;
   assert.equal((seed.match(/<true\/>/g) ?? []).length, list.length, "every label of the list off");
   assert.match(host.file("/usr/local/share/bb-box/slot-home/.zshenv")!, /path_helper/);
-  const slotHome = join(host.root, "usr/local/share/bb-box/slot-home");
-  assert.equal(readlinkSync(join(slotHome, ".local/bin/claude")), "../share/claude/versions/2.1.283", "a slot's user has the box users' own Claude Code, as /usr/local/bin has none");
-  assert.deepEqual(readdirSync(join(slotHome, ".local/share/claude/versions")), ["2.1.283"], "and only the template's versions");
-  assert.equal(readlinkSync(join(slotHome, ".codex/packages/standalone/current")), "releases/0.157.1-aarch64-apple-darwin", "and its Codex");
   assert.deepEqual(host.devices("bbbox-admin"), {}, "the admin user's devices are deleted once the seed is kept");
   assert.equal(host.file(`${HOST}/kept`), "", "set up as a kept host");
   assert.match(host.file(`${HOST}/closed`)!, /^since=/, "closed until BB Box opens it");

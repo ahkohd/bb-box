@@ -104,33 +104,49 @@ test("init makes the first box user, hidden and in _developer, from the home tem
   assert.equal(count(personal, "launchctl kickstart"), 0);
 });
 
-test("init gives a free Mac's waiting box user the home template's files again, so a spare made before setup-mac.sh gets its new agent CLIs", () => {
+test("init gives a free Mac's waiting box user the home template's agent CLIs again, replacing theirs, so a spare made before setup-mac.sh gets the new ones (111)", () => {
   const mac = readyMac();
   const template = join(mac.root, "usr/local/share/bb-box/home");
-  mkdirSync(join(template, ".local/share/claude/versions"), { recursive: true });
-  mkdirSync(join(template, ".local/bin"), { recursive: true });
+  const pi = ".local/lib/node_modules/@earendil-works/pi-coding-agent";
+  for (const dir of [".local/share/claude/versions", ".local/bin", pi, ".codex/packages/standalone/releases/0.157.1-aarch64-apple-darwin"]) mkdirSync(join(template, dir), { recursive: true });
   writeFileSync(join(template, ".local/share/claude/versions/2.1.283"), "#!/bin/sh\n", { mode: 0o755 });
   symlinkSync("../share/claude/versions/2.1.283", join(template, ".local/bin/claude"));
-  mkdirSync(join(template, ".codex/packages/standalone/releases/0.157.1-aarch64-apple-darwin"), { recursive: true });
+  writeFileSync(join(template, pi, "new.js"), "");
+  writeFileSync(join(template, "from-setup"), "new\n");
   const waiting = join(mac.root, "Users/bbx-0");
-  for (const superseded of [".local/share/claude/versions/2.1.200", ".codex/packages/standalone/releases/0.150.0-aarch64-apple-darwin/bin/codex"]) {
+  for (const superseded of [
+    ".local/share/claude/versions/2.1.200",
+    ".codex/packages/standalone/releases/0.150.0-aarch64-apple-darwin/bin/codex",
+    ".codex/packages/standalone/releases/.staging.4242/bin/codex",
+    `${pi}/old.js`,
+    "Library/Containers/com.apple.Notes/Data/notes",
+  ]) {
     mkdirSync(dirname(join(waiting, superseded)), { recursive: true });
     writeFileSync(join(waiting, superseded), "#!/bin/sh\n");
   }
+  writeFileSync(join(waiting, ".zshenv"), "old\n");
+  mac.flag("library-refuses-chown");
+  const owned = mac.lines("owners").length;
 
   const again = mac.helper(["init"]);
   assert.equal(again.status, 0, again.stderr);
-  assert.equal(readlinkSync(join(mac.root, "Users/bbx-0/.local/bin/claude")), "../share/claude/versions/2.1.283");
+  assert.equal(readlinkSync(join(waiting, ".local/bin/claude")), "../share/claude/versions/2.1.283");
   assert.deepEqual(readdirSync(join(waiting, ".local/share/claude/versions")), ["2.1.283"], "the versions the template no longer has are gone");
-  assert.deepEqual(readdirSync(join(waiting, ".codex/packages/standalone/releases")), ["0.157.1-aarch64-apple-darwin"]);
-  assert.ok(mac.lines("owners").some((line) => line === `70000 ${mac.data}/Users/bbx-0/.local/share/claude/versions/2.1.283`), "the user owns its copy");
+  assert.deepEqual(readdirSync(join(waiting, ".codex/packages/standalone/releases")), ["0.157.1-aarch64-apple-darwin"], "and Codex's older releases and a staging folder a failed install left");
+  assert.deepEqual(readdirSync(join(waiting, pi)), ["new.js"], "Pi's package is replaced, not merged, so a new pin's files do not mix with the old");
+  assert.equal(mac.file("/Users/bbx-0/.zshenv"), mac.file("/usr/local/share/bb-box/home/.zshenv"), "the new PATH");
+  assert.equal(existsSync(join(waiting, "from-setup")), false, "only the agent CLIs and .zshenv come again");
+  const newOwners = mac.lines("owners").slice(owned);
+  assert.ok(newOwners.includes(`70000 ${mac.data}/Users/bbx-0/.local/share/claude/versions/2.1.283`), "the user owns its copy");
+  assert.ok(!newOwners.some((line) => line.includes("/Library/")), "no change of owner in ~/Library, which macOS may refuse root");
   assert.equal(count(mac, "sysadminctl -addUser"), 1, "the user is kept");
 
   const lent = lentMac();
   const lentTemplate = join(lent.root, "usr/local/share/bb-box/home");
-  writeFileSync(join(lentTemplate, "from-setup"), "new\n");
+  mkdirSync(join(lentTemplate, ".local/bin"), { recursive: true });
+  writeFileSync(join(lentTemplate, ".local/bin/from-setup"), "new\n");
   assert.equal(lent.helper(["init"]).status, 0);
-  assert.equal(existsSync(join(lent.root, "Users/bbx-0/from-setup")), false, "a lent box's home is left as its thread has it");
+  assert.equal(existsSync(join(lent.root, "Users/bbx-0/.local/bin/from-setup")), false, "a lent box's home is left as its thread has it");
 });
 
 test("status gives the pool the Linux helper's keys, and the Mac's user, console and automatic login, with Cua's grants only when asked", () => {
@@ -1270,38 +1286,120 @@ function assertRootOwnedAgentClisKept(mac: FakeMacos, why: string): void {
   }
 }
 
-test("setup-mac.sh keeps the root-owned agent CLIs while a box holds the Mac or an iOS slot, and when it could not make the waiting box user, and says to run it again", () => {
-  const key = ["--key", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPoolKeyForTests bb-box"];
-  const runAgain = /- A box holds this Mac or one of its iOS slots, or the helper could not say, so the old copies of Claude Code, Codex and Pi in \/usr\/local\/lib\/bb-box stay for the box users made before this setup\. Run setup-mac\.sh again when no box holds the Mac or a slot, to remove them\./;
+const SETUP_KEY = ["--key", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPoolKeyForTests bb-box"];
+const RUN_AGAIN = "Run setup-mac.sh again once no box holds the Mac or one of its iOS slots, to remove them.";
+
+interface SlotsAnswer {
+  readonly held?: number;
+  readonly ready?: number;
+  readonly making?: number;
+  readonly releasing?: number;
+  readonly waiting?: number;
+  readonly summaryExit?: number;
+  readonly silent?: boolean;
+  readonly refreshExit?: number;
+}
+
+function withSlots(mac: FakeMacos, answer: SlotsAnswer): string {
+  const { held = 0, ready = 0, making = 0, releasing = 0, waiting = 0, summaryExit = 0, silent = false, refreshExit = 0 } = answer;
+  const said = join(mac.state, "device-host-calls");
+  const counts = silent ? "" : `printf 'helper=7\\nkept=1\\nheld=${held}\\nready=${ready}\\nmaking=${making}\\nreleasing=${releasing}\\nresetting=0\\nwaiting=${waiting}\\n'`;
+  mkdirSync(join(mac.root, "usr/local/libexec/bb-box"), { recursive: true });
+  writeFileSync(
+    join(mac.root, "usr/local/libexec/bb-box/device-host"),
+    `echo "$1" >>'${said}'\ncase $1 in\n  summary) ${counts || ":"}; exit ${summaryExit} ;;\n  refresh-homes) exit ${refreshExit} ;;\nesac\n`,
+  );
+  mkdirSync(join(mac.root, "var/db/bb-box/host"), { recursive: true });
+  writeFileSync(join(mac.root, "var/db/bb-box/host/kept"), "");
+  mkdirSync(join(mac.root, "usr/local/share/bb-box/slot-home"), { recursive: true });
+  return said;
+}
+
+function assertRootOwnedAgentClisRemoved(mac: FakeMacos, why: string): void {
+  assert.deepEqual(readdirSync(join(mac.root, "usr/local/lib/bb-box")), [], `the old copies go ${why}`);
+  const links = readdirSync(join(mac.root, "usr/local/bin"));
+  for (const command of ["claude", "codex", "pi"]) assert.ok(!links.includes(command), `no ${command} link left ${why}`);
+}
+
+test("setup-mac.sh removes the root-owned agent CLIs once its spare iOS slots have the new ones, and keeps them while a box holds or waits for the Mac or a slot, saying which", () => {
+  const spares = setupMac();
+  const calls = withSlots(spares, { ready: 1, making: 1 });
+  plantRootOwnedAgentClis(spares);
+  const removed = spares.setup(SETUP_KEY);
+  assert.equal(removed.status, 0, removed.stderr);
+  assert.deepEqual(readFileSync(calls, "utf8").split("\n").filter(Boolean), ["refresh-homes", "summary"], "the spares get the new copies before the slots are counted");
+  assertRootOwnedAgentClisRemoved(spares, "with only spare slots, ready or being made, which refresh-homes gave the new ones");
+  assert.ok(!removed.stdout.includes("/usr/local/lib/bb-box"), removed.stdout);
 
   const lent = setupMac();
-  assert.equal(lent.setup(key).status, 0);
-  const claim = lent.helper(["claim", "0"], CLAIM());
-  assert.equal(claim.status, 0, claim.stderr);
+  assert.equal(lent.setup(SETUP_KEY).status, 0);
+  assert.equal(lent.helper(["claim", "0"], CLAIM()).status, 0);
   plantRootOwnedAgentClis(lent);
-  const whileLent = lent.setup(key);
+  const whileLent = lent.setup(SETUP_KEY);
   assert.equal(whileLent.status, 0, whileLent.stderr);
   assertRootOwnedAgentClisKept(lent, "while the box's user, made before this setup, runs it");
-  assert.match(whileLent.stdout, runAgain);
+  assert.ok(whileLent.stdout.includes(`- The old copies of Claude Code, Codex and Pi in /usr/local/lib/bb-box stay, as a box holds this Mac, and its user may run them. ${RUN_AGAIN}`), whileLent.stdout);
 
-  const slotHeld = setupMac();
-  assert.equal(slotHeld.setup(key).status, 0);
-  writeFileSync(join(slotHeld.root, "usr/local/libexec/bb-box/device-host"), "echo held=1\necho ready=0\n");
-  mkdirSync(join(slotHeld.root, "var/db/bb-box/host"), { recursive: true });
-  writeFileSync(join(slotHeld.root, "var/db/bb-box/host/kept"), "");
-  plantRootOwnedAgentClis(slotHeld);
-  const whileSlotHeld = slotHeld.setup(key);
-  assert.equal(whileSlotHeld.status, 0, whileSlotHeld.stderr);
-  assertRootOwnedAgentClisKept(slotHeld, "while a slot's user, made before this setup, runs it");
-  assert.match(whileSlotHeld.stdout, runAgain);
+  for (const [answer, why] of [
+    [{ held: 1, ready: 1 }, "a box holds one of the Mac's iOS slots, and its user may run them"],
+    [{ releasing: 1 }, "a box holds one of the Mac's iOS slots, and its user may run them"],
+    [{ waiting: 1, making: 1 }, "a box waits for one of the Mac's iOS slots"],
+    [{ summaryExit: 1, silent: true }, "the slots' helper could not say whether a box holds one of the Mac's iOS slots"],
+    [{ summaryExit: 1 }, "the slots' helper could not say whether a box holds one of the Mac's iOS slots"],
+    [{ ready: 1, refreshExit: 1 }, "the slots' helper could not give its spare slots the new copies"],
+  ] as const) {
+    const mac = setupMac();
+    withSlots(mac, answer);
+    plantRootOwnedAgentClis(mac);
+    const result = mac.setup(SETUP_KEY);
+    assert.equal(result.status, 0, result.stderr);
+    assertRootOwnedAgentClisKept(mac, JSON.stringify(answer));
+    assert.ok(result.stdout.includes(`- The old copies of Claude Code, Codex and Pi in /usr/local/lib/bb-box stay, as ${why}. ${RUN_AGAIN}`), `${JSON.stringify(answer)}: ${result.stdout}`);
+  }
+
+  const resetting = setupMac();
+  assert.equal(resetting.setup(SETUP_KEY).status, 0);
+  writeFileSync(join(resetting.root, "var/db/bb-box/resetting"), "generation=0\n");
+  plantRootOwnedAgentClis(resetting);
+  const whileResetting = resetting.setup(SETUP_KEY);
+  assert.equal(whileResetting.status, 0, whileResetting.stderr);
+  assertRootOwnedAgentClisKept(resetting, "while the Mac resets");
+  assert.ok(whileResetting.stdout.includes(`- The old copies of Claude Code, Codex and Pi in /usr/local/lib/bb-box stay, as the Mac is still resetting after the box it was lent to. ${RUN_AGAIN}`), whileResetting.stdout);
 
   const userNotMade = setupMac();
-  assert.equal(userNotMade.setup(key).status, 0);
+  assert.equal(userNotMade.setup(SETUP_KEY).status, 0);
   rmSync(join(userNotMade.root, "var/db/bb-box/passwords/bbx-0"));
   userNotMade.flag("sysadminctl-fails");
   plantRootOwnedAgentClis(userNotMade);
-  const failed = userNotMade.setup(key);
+  const failed = userNotMade.setup(SETUP_KEY);
   assert.equal(failed.status, 1);
   assert.match(failed.stderr, /The helper could not make the first box user\./);
   assertRootOwnedAgentClisKept(userNotMade, "for the box user the next setup makes");
+});
+
+test("setup-mac.sh gives the iOS slots' home the template's agent CLIs and .zshenv whenever it has one, even on a run that does not set up iOS slots (111)", () => {
+  const mac = setupMac();
+  withSlots(mac, {});
+  const slotHome = join(mac.root, "usr/local/share/bb-box/slot-home");
+  mkdirSync(join(slotHome, ".local/share/claude/versions"), { recursive: true });
+  writeFileSync(join(slotHome, ".local/share/claude/versions/2.1.200"), "");
+  writeFileSync(join(slotHome, ".zshenv"), 'PATH="/usr/local/bin:$PATH"\n');
+  const result = mac.setup(SETUP_KEY);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(!existsSync(join(mac.root, "Applications/Xcode.app")), "no Xcode, so mac-ios.sh does not run");
+  assert.equal(readlinkSync(join(slotHome, ".local/bin/claude")), "../share/claude/versions/2.1.283", "a slot's user has the box users' own Claude Code, as /usr/local/bin has none");
+  assert.deepEqual(readdirSync(join(slotHome, ".local/share/claude/versions")), ["2.1.283"], "and only the template's versions");
+  assert.equal(readlinkSync(join(slotHome, ".codex/packages/standalone/current")), "releases/0.157.1-aarch64-apple-darwin", "and its Codex");
+  assert.ok(existsSync(join(slotHome, ".local/bin/pi")), "and its Pi");
+  assert.equal(mac.file("/usr/local/share/bb-box/slot-home/.zshenv"), readFileSync(fileURLToPath(new URL("../setup/ssh-pool/mac-home/.zshenv", import.meta.url)), "utf8"), "and the PATH that finds them");
+});
+
+test("setup-mac.sh removes a pinned download's folder when it does not match its pin", () => {
+  const mac = setupMac();
+  mac.flag("bad-sha-of", true, "claude\n");
+  const result = mac.setup(SETUP_KEY);
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /setup-mac\.sh: claude-code's download does not match its pin\.\n$/);
+  const temp = join(mac.root, "../tmp");
+  assert.deepEqual(readdirSync(temp, { recursive: true }).filter((path) => String(path).endsWith("claude")), [], "no download left behind");
 });

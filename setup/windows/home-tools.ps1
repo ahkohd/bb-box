@@ -19,6 +19,10 @@ function Stop-ProgramsIn($dir) {
   Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith("$dir\", 'OrdinalIgnoreCase') } | Stop-Process -Force
 }
 
+function Stop-Program($path) {
+  Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and [string]::Equals($_.Path, $path, 'OrdinalIgnoreCase') } | Stop-Process -Force
+}
+
 function Remove-LinkOrFolder($path) {
   $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
   if (-not $item) { return }
@@ -29,9 +33,10 @@ function Install-ClaudeNative {
   $versions = Join-Path $env:USERPROFILE '.local\share\claude\versions'
   $bin = $UserBinOf['claude-code']
   New-Item -ItemType Directory -Force $versions, $bin | Out-Null
-  Stop-ProgramsIn $bin
+  $claude = Join-Path $bin 'claude.exe'
+  Stop-Program $claude
   Copy-Item -LiteralPath $File (Join-Path $versions $Version) -Force
-  Copy-Item -LiteralPath $File (Join-Path $bin 'claude.exe') -Force
+  Copy-Item -LiteralPath $File $claude -Force
   Get-ChildItem -LiteralPath $versions | Where-Object Name -ne $Version | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
   Join-Path $versions $Version
 }

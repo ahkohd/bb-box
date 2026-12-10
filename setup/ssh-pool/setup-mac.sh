@@ -21,8 +21,8 @@
 #   users' profiles past its first run (mac-chrome.sh, which Tart's image
 #   shares)
 # - installs the agent CLIs BB runs threads with, Claude Code, Codex and Pi,
-#   pinned as the Linux images pin them (#561), in the home template, so each
-#   box user owns its copies and their updaters work (111)
+#   pinned as the Linux images pin them (#561), in the box users' home
+#   template and the iOS slots' home (111)
 # - builds bb-box-stream, each box's desktop as video (060), with swiftc
 # - clears BB's daemon lock and PID file in box homes at boot (017)
 # - keeps the Mac awake, starts it after a power failure, and turns off
@@ -60,8 +60,7 @@ BLACKHOLE_SHA256=57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dc
 # The agent CLIs BB runs threads with, at the versions the Linux images pin
 # in setup/proxmox-lxc/template/pins.json (#561), for darwin-arm64. A test
 # keeps the versions equal. Claude Code's SHA-256 is from its release
-# manifest, Codex's from GitHub's asset digest, and Pi's of npm's tarball,
-# which matched npm's integrity for it.
+# manifest, Codex's from GitHub's asset digest, and Pi's is of npm's tarball.
 CLAUDE_VERSION=2.1.283
 CLAUDE_SHA256=d8cb1e5c79684cc12a8bfc813e3a2073406921b6245744b3009be3ab5651d21e
 CODEX_VERSION=0.157.1
@@ -204,8 +203,8 @@ ROOT=$ROOT sh "$here/mac-chrome.sh" "$ROOT$SHARE/home" >/dev/null || die "Could 
 template=$ROOT$SHARE/home
 pinned_download() {
   tmp=$(mktemp -d)
-  curl -fsSL --retry 3 -o "$tmp/${4##*/}" "$4" || die "Could not download $1 $2."
-  echo "$3  $tmp/${4##*/}" | shasum -a 256 -c --quiet - >/dev/null 2>&1 || die "$1's download does not match its pin."
+  curl -fsSL --retry 3 -o "$tmp/${4##*/}" "$4" || { rm -rf "$tmp"; die "Could not download $1 $2."; }
+  echo "$3  $tmp/${4##*/}" | shasum -a 256 -c --quiet - >/dev/null 2>&1 || { rm -rf "$tmp"; die "$1's download does not match its pin."; }
   echo "$tmp/${4##*/}"
 }
 versions=$template/.local/share/claude/versions
@@ -375,6 +374,19 @@ elif [ "$xcode" = yes ]; then
   warn "iOS slots are not set up, as setup/tart/ios is not beside setup/ssh-pool. To lend ios boxes from this Mac, copy the whole setup folder, then run setup-mac.sh again."
 fi
 
+slot_home=$ROOT$SHARE/slot-home
+spares_refreshed=yes
+if [ -d "$slot_home" ]; then
+  install -m 0644 "$here/mac-home/.zshenv" "$slot_home/.zshenv"
+  for agent_clis in .local .codex; do
+    rm -rf "${slot_home:?}/$agent_clis"
+    [ ! -d "$template/$agent_clis" ] || cp -Rc "$template/$agent_clis" "$slot_home/" 2>/dev/null ||
+      { rm -rf "${slot_home:?}/$agent_clis" && cp -R "$template/$agent_clis" "$slot_home/"; } || die "Could not copy the agent CLIs into the iOS slots' home."
+  done
+  chmod -R a+rX "$slot_home"
+  [ ! -f "$ROOT$LIBEXEC/device-host" ] || /bin/sh "$ROOT$LIBEXEC/device-host" refresh-homes </dev/null >/dev/null || spares_refreshed=no
+fi
+
 "$ROOT$LIBEXEC/machine" init >/dev/null || die "The helper could not make the first box user. Fix what it says above, then run setup-mac.sh again."
 # `status xcode` notes Xcode's runtimes, which plain status, and so the pool, reads.
 status=$("$ROOT$LIBEXEC/machine" status xcode) || warn "The helper could not list Xcode's Simulator runtimes. Check that sudo xcrun simctl list runtimes works, then run setup-mac.sh again."
@@ -392,21 +404,35 @@ root_owned_agent_clis() {
     for old in "$ROOT/usr/local/lib/bb-box/$tool"-[0-9]*; do [ ! -d "$old" ] || echo "$old"; done
   done
 }
-box_users_may_run_them() {
-  [ "$(value marker)" = none ] || return 0
-  for slots in held ready making releasing; do
-    [ "$(value "slots.$slots")" = 0 ] || [ -z "$(value "slots.$slots")" ] || return 0
-  done
-  return 1
+slot_count() { value "slots.$1" | grep -x '[0-9][0-9]*' || :; }
+who_may_run_old_agent_clis() {
+  case $(value marker) in
+    '') echo "the helper could not say whether a box holds this Mac" && return ;;
+    none) ;;
+    resetting) echo "the Mac is still resetting after the box it was lent to" && return ;;
+    *) echo "a box holds this Mac, and its user may run them" && return ;;
+  esac
+  [ -e "$ROOT/var/db/bb-box/host/kept" ] || return 0
+  held=$(slot_count held) releasing=$(slot_count releasing) waiting=$(slot_count waiting)
+  if [ -z "$held" ] || [ -z "$releasing" ] || [ -z "$waiting" ]; then
+    echo "the slots' helper could not say whether a box holds one of the Mac's iOS slots"
+  elif [ "$held" != 0 ] || [ "$releasing" != 0 ]; then
+    echo "a box holds one of the Mac's iOS slots, and its user may run them"
+  elif [ "$waiting" != 0 ]; then
+    echo "a box waits for one of the Mac's iOS slots"
+  elif [ "$spares_refreshed" = no ]; then
+    echo "the slots' helper could not give its spare slots the new copies"
+  fi
 }
 if [ -n "$(root_owned_agent_clis)" ]; then
-  if ! box_users_may_run_them; then
+  why=$(who_may_run_old_agent_clis)
+  if [ -z "$why" ]; then
     root_owned_agent_clis | while read -r old; do rm -rf "$old"; done
     for cli in claude codex pi; do
       case "$(readlink "$ROOT/usr/local/bin/$cli" 2>/dev/null)" in /usr/local/lib/bb-box/*) rm -f "$ROOT/usr/local/bin/$cli" ;; esac
     done
   else
-    warn "A box holds this Mac or one of its iOS slots, or the helper could not say, so the old copies of Claude Code, Codex and Pi in /usr/local/lib/bb-box stay for the box users made before this setup. Run setup-mac.sh again when no box holds the Mac or a slot, to remove them."
+    warn "The old copies of Claude Code, Codex and Pi in /usr/local/lib/bb-box stay, as $why. Run setup-mac.sh again once no box holds the Mac or one of its iOS slots, to remove them."
   fi
 fi
 

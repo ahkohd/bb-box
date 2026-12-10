@@ -242,10 +242,12 @@ It takes the same options as `setup.sh`, except `--reset-hook`.
   the iOS slots' home, so each box user owns its copies in `~/.local` and
   `~/.codex` and their own updaters work
   ([111](../../docs/decisions/111-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md)).
-  The Mac's waiting box user gets the new ones when the setup ends. Then the
-  setup removes the copies an older setup put in `/usr/local/lib/bb-box`,
-  unless a box holds the Mac or an iOS slot: its user may still run them, so
-  they stay, and the setup says to run it again once no box holds either
+  The Mac's waiting box user and its spare iOS slots, ready or being made,
+  get the new ones when the setup ends. Then the setup removes the copies an
+  older setup put in `/usr/local/lib/bb-box`, unless a box holds the Mac or
+  an iOS slot, or waits for a slot, or the helper cannot say: a box's user
+  may still run them, so they stay, and the setup says why and to run it
+  again once no box holds either
 - adds a launch daemon that clears BB's lock and PID files in box homes at
   boot
 - keeps the Mac awake, starts it after a power failure, and turns off

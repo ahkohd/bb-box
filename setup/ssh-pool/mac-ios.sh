@@ -178,16 +178,11 @@ install_software_encoder() {
 }
 install_software_encoder
 
-step "installing device-host, its held ports' program and the slots' home, with the agent CLIs"
+step "installing device-host, its held ports' program and the slots' home"
 mkdir -p "$ROOT$libexec" "$ROOT$share/ios" "$ROOT$share/slot-home"
 install -m 0755 "$ios/device-host.sh" "$ROOT$helper"
 install -m 0644 "$ios/device-host-ports.pl" "$ROOT$libexec/device-host-ports"
 install -m 0644 "$here/mac-home/.zshenv" "$ROOT$share/slot-home/.zshenv"
-for agent_clis in .local .codex; do
-  rm -rf "$ROOT$share/slot-home/$agent_clis"
-  [ ! -d "$ROOT$share/home/$agent_clis" ] || cp -Rc "$ROOT$share/home/$agent_clis" "$ROOT$share/slot-home/" 2>/dev/null ||
-    cp -R "$ROOT$share/home/$agent_clis" "$ROOT$share/slot-home/"
-done
 
 set -- $(newest_ios_runtime)
 [ $# -eq 3 ] || die "Xcode has no iOS Simulator runtime: run xcodebuild -downloadPlatform iOS, then run setup-mac.sh again"
