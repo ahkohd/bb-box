@@ -1109,7 +1109,7 @@ export const scenes = {
   "desktop-chooser": { slot: "desktop", chrome: desktopChrome("Desktop"), width: 560, props: { threadId: THREAD, params: null }, rpc: rpc([desktop, { ...desktop, id: "box_8", name: "wild-cove", kindLabel: "Linux desktop", gpu: false, state: "stopped" }]) },
   "boxes-page": boxesPage(),
   "boxes-page-threads": boxesPage({ after: async (root) => { openTab(root, "Threads"); await wait(300); } }),
-  "boxes-page-dead": boxesPage({ height: 560, rpc: rpc([box(), ...DEAD_AND_LIVE], { machines: [...MACHINES, BOT], threadBoxes: THREAD_BOXES }), after: async (root) => { openTab(root, "Threads"); await wait(300); click(root, "button", "2 failed, 1 gone"); await wait(200); } }),
+  "boxes-page-dead": boxesPage({ height: 1300, rpc: rpc([box(), ...DEAD_AND_LIVE], { machines: [...MACHINES, BOT], threadBoxes: THREAD_BOXES }), after: async (root) => { openTab(root, "Threads"); await wait(300); click(root, "button", "2 failed, 1 gone"); await wait(200); } }),
   "boxes-page-filters": boxesPage({
     height: 640,
     after: async (root) => {
