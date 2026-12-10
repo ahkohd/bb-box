@@ -827,8 +827,14 @@ function transferRefusal(box: BoxRecord, to: string): BoxError | null {
     if (to === OPERATOR) return new BoxError("released", `${releasing} Acquire another of your machines instead.`, releasing);
     return new BoxError("released", `${releasing} Thread ${to} can acquire a box of its own instead.`);
   }
-  if (box.state === "gone") return new BoxError("released", `Box ${box.name}'s guest was deleted outside ${PRODUCT}, so there is nothing to transfer. Release it instead.`);
-  if (box.state === "failed") return new BoxError("released", `Box ${box.name} failed, so there is nothing to transfer. Release it, and acquire another.`);
+  if (box.state === "gone") {
+    const deleted = `Box ${box.name}'s guest was deleted outside ${PRODUCT}, so there is nothing to transfer.`;
+    return new BoxError("released", `${deleted} Release it instead.`, box.usersMachine ? `${deleted} ${ASK_TO_RELEASE_USERS_MACHINE}` : null);
+  }
+  if (box.state === "failed") {
+    const failed = `Box ${box.name} failed, so there is nothing to transfer.`;
+    return new BoxError("released", `${failed} Release it, and acquire another.`, box.usersMachine ? `${failed} ${ASK_TO_RELEASE_USERS_MACHINE}` : null);
+  }
   if (to === OPERATOR && !box.capabilities.enrol) {
     const cannot = `A ${box.kindLabel} box cannot become a BB machine, so it cannot be one of`;
     return new BoxError("unsupported", `${cannot} your machines.`, `${cannot} the user's machines.`);
@@ -838,9 +844,27 @@ function transferRefusal(box: BoxRecord, to: string): BoxError | null {
 
 const FROM_A_THREAD = [`Use it with box_run, box_copy and the other box tools, and release it with box_release when you are done.`, `It is released when this thread is archived or deleted.`];
 
+export const USERS_MACHINE_WARNING = `It is one of the user's machines. Releasing it deletes it and its disk, so ask the user before you release it.`;
+
+export const ASK_TO_RELEASE_USERS_MACHINE = `It is one of the user's machines, so ask the user to release it.`;
+
+export const GIVE_BACK_USERS_MACHINE = `When this thread is done with it, transfer it back with box_transfer, to "machines".`;
+
+function isDead(box: Pick<BoxRecord, "state">): boolean {
+  return box.state === "failed" || box.state === "gone";
+}
+
+export function usersMachineRefusal(box: Pick<BoxRecord, "name" | "state">): BoxError {
+  const refused = `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it deletes it and its disk, so box_release does not release it: ask the user, who can release it from the Boxes page.`;
+  const words = isDead(box) ? refused : `${refused} ${GIVE_BACK_USERS_MACHINE}`;
+  return new BoxError("not_owner", words, words);
+}
+
+const RELEASE_AND_ACQUIRE = `Release it and acquire another.`;
+
 const FROM_THE_USERS_MACHINES = [
   `Use it with box_run, box_copy and the other box tools.`,
-  `It is one of the user's machines. Releasing it deletes it and its disk, so ask the user before you release it.`,
+  USERS_MACHINE_WARNING,
   `It is also released, disk and all, when this thread is archived or deleted.`,
 ];
 
@@ -4453,11 +4477,12 @@ export class Boxes {
       stopped: restarting(box)
         ? `Box ${box.name} is stopped. ${stopWords(box)} Check its status in a few seconds.`
         : `Box ${box.name} is stopped.${box.unrequestedStop ? ` ${stopWords(box)}` : ""} Start it first.`,
-      failed: `Box ${box.name} failed: ${box.error ?? "unknown error"} Release it and acquire another.`,
-      gone: `Box ${box.name} no longer exists at its provider. Release it and acquire another.`,
+      failed: `Box ${box.name} failed: ${box.error ?? "unknown error"} ${RELEASE_AND_ACQUIRE}`,
+      gone: `Box ${box.name} no longer exists at its provider. ${RELEASE_AND_ACQUIRE}`,
       releasing: `Box ${box.name} is being released.`,
     };
-    throw new BoxError("not_ready", reasons[box.state]);
+    const said = reasons[box.state];
+    throw new BoxError("not_ready", said, box.usersMachine && isDead(box) ? said.replace(RELEASE_AND_ACQUIRE, ASK_TO_RELEASE_USERS_MACHINE) : null);
   }
 
   /** Reads the guest's power and updates the box to match. */
