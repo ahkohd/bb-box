@@ -1131,7 +1131,7 @@ test("home-tools.ps1 stops a Codex started through Codex's own bin, as well as o
   assert.equal(readFileSync(join(layout.release, "bin", "codex-code-mode-host.exe"), "utf8"), "the new host\n");
 });
 
-test("home-tools.ps1 fails, and never leaves the new Codex inside the old, when it cannot remove the release it replaces (111)", (t) => {
+test("home-tools.ps1 fails, and never leaves the new Codex inside the old, when it cannot remove the release it replaces (111)", { skip: process.getuid?.() === 0 ? "root can remove what the test protects" : false }, (t) => {
   if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
   const layout = windowsCodexLayout("home-tools-codex-held");
   oldCodexRelease(layout);
