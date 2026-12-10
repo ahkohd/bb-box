@@ -839,7 +839,7 @@ const FROM_A_THREAD = [`Use it with box_run, box_copy and the other box tools, a
 export const USERS_MACHINE_WARNING = `It is one of the user's machines. Releasing it deletes it and its disk, so ask the user before you release it.`;
 
 export function usersMachineRefusal(box: Pick<BoxRecord, "name">): BoxError {
-  const words = `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it deletes it and its disk, so box_release does not release it. Ask the user: they can release it from the Boxes page or with bb box release. When this thread is done with it, transfer it back with box_transfer, to "machines".`;
+  const words = `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it deletes it and its disk, so box_release does not release it: ask the user, who can release it from the Boxes page. When this thread is done with it, transfer it back with box_transfer, to "machines".`;
   return new BoxError("not_owner", words, words);
 }
 

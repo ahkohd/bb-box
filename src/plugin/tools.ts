@@ -138,8 +138,14 @@ function whenDone(box: BoxRecord): string[] {
   return box.usersMachine ? [USERS_MACHINE_WARNING, GIVE_BACK] : [`Call box_release with box "${box.name}" when you are done.`];
 }
 
+const ASK_TO_RELEASE = `It is one of the user's machines, so ask the user to release it.`;
+
 function releaseOr(box: BoxRecord, words: string): string[] {
-  return box.usersMachine ? [USERS_MACHINE_WARNING] : [words];
+  return box.usersMachine ? [USERS_MACHINE_WARNING, GIVE_BACK] : [words];
+}
+
+function releaseDeadOr(box: BoxRecord, words: string): string[] {
+  return box.usersMachine ? [ASK_TO_RELEASE] : [words];
 }
 
 function runText(box: BoxRecord, result: RunResult): string {
@@ -691,7 +697,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
     description:
       "Get a fresh box for this thread: a Linux or macOS computer for commands, builds, tests, servers or Docker, away from the thread's own machine. It starts in seconds and stays until you release it or the thread ends.",
     instructions:
-      "bb-box: use box_acquire when you need a clean machine, root (box_list says which kinds give it), Docker, or to run what you would not run on the thread's machine. Release a box with box_release when you are done; a thread's boxes go when it is archived or deleted.",
+      "bb-box: use box_acquire when you need a clean machine, root (box_list says which kinds give it), Docker, or to run what you would not run on the thread's machine. Release a box with box_release when you are done, except one of the user's machines transferred to the thread, which goes back with box_transfer; a thread's boxes go when it is archived or deleted.",
     presentation: { label: { pending: "Acquiring a box", completed: "Acquired a box" } },
     parameters: acquireParameters(true),
     async execute({ kind, size, cores, memory_gib, disk_gib, wait, on, image, device, slim, gpu, dedicated, shared }, { threadId, projectId, signal }) {
@@ -790,9 +796,9 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
           ready: using(box),
           acquiring: [`Call box_status again in a few seconds.`],
           starting: [`Call box_status again in a few seconds.`],
-          stopped: inSlot(box) ? [`${PRODUCT} starts its shared host again by itself; call box_status again in a minute.`, ...releaseOr(box, `Call box_release if you no longer need it.`)] : [`Call box_start with box "${box.name}" to start it.`, ...(box.usersMachine ? [USERS_MACHINE_WARNING] : [])],
-          failed: releaseOr(box, `Release it with box_release, then box_acquire another.`),
-          gone: releaseOr(box, `Release it with box_release, then box_acquire another.`),
+          stopped: inSlot(box) ? [`${PRODUCT} starts its shared host again by itself; call box_status again in a minute.`, ...releaseOr(box, `Call box_release if you no longer need it.`)] : [`Call box_start with box "${box.name}" to start it.`, ...(box.usersMachine ? [USERS_MACHINE_WARNING, GIVE_BACK] : [])],
+          failed: releaseDeadOr(box, `Release it with box_release, then box_acquire another.`),
+          gone: releaseDeadOr(box, `Release it with box_release, then box_acquire another.`),
         };
         const grants = await boxes.grants(box, signal);
         if (box.state === "ready") await app.devices.freshSettings(box);

@@ -644,13 +644,21 @@ test("an agent holding one of the user's machines is told to ask the user before
 
   const refused = await tool("box_release", { box: held.name });
   assert.ok(isError(refused), text(refused));
-  assert.match(text(refused), new RegExp(`Box ${held.name} is one of the user's machines, transferred to this thread\\. Releasing it deletes it and its disk, so box_release does not release it\\. Ask the user`));
+  assert.match(text(refused), new RegExp(`Box ${held.name} is one of the user's machines, transferred to this thread\\. Releasing it deletes it and its disk, so box_release does not release it: ask the user, who can release it from the Boxes page\\.`));
+  assert.doesNotMatch(text(refused), /its owner releases or stops it|bb box release/);
   assert.equal((await app.boxes.find(held.id))?.state, "ready", "the box is not released");
 
   const stopped = text(await tool("box_stop", { box: held.name }));
   assert.match(stopped, warning);
   assert.doesNotMatch(stopped, /box_release if you do not/);
-  assert.match(text(await tool("box_status", { box: held.name })), warning);
+  const stoppedStatus = text(await tool("box_status", { box: held.name }));
+  assert.match(stoppedStatus, warning);
+  assert.match(stoppedStatus, /transfer it back with box_transfer, to "machines"/);
+
+  await app.boxes.update(held, () => ({ state: "failed", error: "It broke." }));
+  const failedStatus = text(await tool("box_status", { box: held.name }));
+  assert.match(failedStatus, /It is one of the user's machines, so ask the user to release it\./);
+  assert.doesNotMatch(failedStatus, /box_release/);
 });
 
 test("a run that times out says how to start a long job in the box's own shell", async (t) => {
