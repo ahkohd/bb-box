@@ -145,6 +145,15 @@ test("a weekly image built a few minutes after a nightly run started is due on t
   assert.equal(due["proxmox-lxc/9101"], null, "built 6 days ago");
 });
 
+test("a weekly image is due only within 12 hours of its interval's end: one 6.4 days old waits for another night", async () => {
+  const run = Date.parse("2026-12-10T03:00:00Z");
+  const lxc = backend("proxmox-lxc", [build("9100", "linux", record(0, { built: new Date(run - 6.4 * DAY).toISOString() })), build("9101", "linux", record(0, { built: new Date(run - 6.6 * DAY).toISOString() }))]);
+  const { job } = jobs([lxc.backend], { clock: { now: run } });
+  const due = Object.fromEntries((await job.list()).map((view) => [view.name, view.due]));
+  assert.equal(due["proxmox-lxc/9100"], null, "14.4 hours before its interval ends");
+  assert.equal(due["proxmox-lxc/9101"], "it is 7 days old, and is rebuilt every 7 days", "9.6 hours before its interval ends");
+});
+
 test("images are due in 049's order: failing the doctor, past their interval, another BB app, other pins; Windows and project images wait (049)", async () => {
   const lxc = backend("proxmox-lxc", [
     build("9100", "linux", record(1)),

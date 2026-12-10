@@ -258,14 +258,16 @@ the first failure. A slow download that is still arriving is not stopped.
 A failure that says the archive did not serve it for that long is an
 outage: build again later. Any other apt error fails at once with apt's
 own message, and needs a fix. Scripts that call `apt-get` themselves are
-not retried. `bb box images versions` says what each tool's pin is for: the
-oldest version a Linux build takes, and the version Windows images and the
-pool's Macs install as it is. It also says which versions the standard
-images carry. Pins move by a weekly pull request that runs `npm run pins`;
-a person merges it, and once BB Box is updated the next refresh takes them. A check line "first docker command" that says "slow both
+not retried. A check line "first docker command" that says "slow both
 times" means Docker was slow at two fresh starts: a busy host, or a delay
 in the image. A project's own image, a script run on the
 standard image, is in the `bb-box` skill, under "A project's image".
+
+`bb box images versions` says what each tool's pin is for: the oldest
+version a Linux build takes, and the version Windows images and the pool's
+Macs install as it is. It also says which versions the standard images
+carry. Pins move by a weekly pull request that runs `npm run pins`. A
+person merges it, and once BB Box is updated the next refresh takes them.
 
 ## When it goes wrong
 

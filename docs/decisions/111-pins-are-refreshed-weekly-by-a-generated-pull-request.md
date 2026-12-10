@@ -51,18 +51,29 @@ night it was 6.99 days old and waited for the eighth.
   SHA-256 into every file, for every family and architecture. Claude
   Code's SHA-256 comes from its signed `manifest.json`, which lists each
   platform. Codex's, pi's and gh's come from GitHub's asset digests, and
-  Chrome's from Google's signed Packages index. It also writes the day's
-  apt snapshot.
+  Chrome's from Google's signed Packages index. When at least one tool
+  moves, it also moves the apt snapshot to the day's. A week in which no
+  tool moved changes nothing, and opens no pull request.
 - It never writes a version older than a pin. A second run with the same
   upstream changes nothing.
 - A tool moves in every file or in none. When upstream lacks one family's
   asset, or a signature does not verify, the tool keeps all its pins, and
-  the run exits with an error that names it.
+  the run exits with an error that names it. So does Chrome when Google's
+  amd64 and arm64 indexes give different versions.
+- Requests to GitHub's API are signed in with `GITHUB_TOKEN` or `GH_TOKEN`
+  when one is set, so the weekly job is not held to GitHub's limit for
+  requests that are not signed in.
 - `.github/workflows/pins.yml` runs it each Monday at 04:00 UTC, and on
-  request. It runs `npm run reference`, the typecheck and `npm test`. When
-  a pin changed, it pushes the branch `pins/weekly` and opens or updates one
-  pull request. A pull request made with GITHUB_TOKEN starts no other
-  workflow, so this job runs the tests itself, and the pull request says so.
+  request, on main only. Its first job, with a read-only token, runs
+  `npm run pins`, `npm run reference`, the typecheck and `npm test`, and
+  hands the changes on as a patch. Its second job, the only one whose token
+  can write, runs no npm and no repository script: it applies the patch,
+  pushes the branch `pins/weekly` and opens or updates one pull request. So
+  no package or upstream code runs while a token that can push is there. A
+  pull request made with GITHUB_TOKEN starts no other workflow, so the
+  first job runs the tests itself, and the pull request says so. The
+  workflow rewrites `pins/weekly` each week, and the pull request says that
+  commits added to it by hand are lost.
 - A person reviews each new digest, and merges.
 
 **A pin says what it is for.** `bb box images versions` says that a
@@ -81,6 +92,12 @@ image is rebuilt on the seventh night.
 - Merging a pin move changes the pins' digest that each standard image
   records, so every image counts as built with other pins, and the next
   nightly runs rebuild them, one at a time.
+- This includes Windows and Android images, which are otherwise due
+  monthly. Windows images install the pins as they are, and Android images
+  carry the Linux tools, so both should take each new pin. After a pins
+  pull request is merged and BB Box updated, Windows and Android images
+  are rebuilt with the new pins that night or the next: about weekly,
+  rather than monthly.
 - A major release, such as pi 1.0, reaches Windows and macOS with no person
   choosing it. The review of the pull request, and the trial box each
   refresh checks, are what stop a release that breaks an install.

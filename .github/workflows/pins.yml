@@ -5,82 +5,113 @@ on:
     - cron: "0 4 * * 1"
   workflow_dispatch:
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: pins
   cancel-in-progress: false
 
 jobs:
-  pins:
+  not-main:
+    if: github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "::warning::The pin refresh runs only on main, and this run is on $GITHUB_REF. Nothing was resolved or proposed. Run the workflow again from main."
+
+  resolve:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
     container:
       image: node:26-bookworm
       options: --init
     timeout-minutes: 60
+    outputs:
+      status: ${{ steps.pins.outputs.status }}
+    env:
+      OUT: pins-proposal
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends jq sqlite3 xxd faketime gpgv
+      - run: npm ci
+      - name: Move the pins to upstream's latest releases
+        id: pins
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          mkdir -p "$OUT"
+          npm run --silent pins -- --proposal "$OUT" > "$OUT/pins.txt" 2>&1
+          echo "status=$?" >> "$GITHUB_OUTPUT"
+          cat "$OUT/pins.txt"
+      - run: npm run reference
+      - run: npm run typecheck
+      - run: npm test
+      - name: Write the changes as a patch
+        run: |
+          git add -A -- . ":!$OUT"
+          git diff --cached --binary > "$OUT/pins.patch"
+          git diff --cached --stat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pins-proposal
+          path: pins-proposal
+          if-no-files-found: error
+          retention-days: 7
+
+  propose:
+    needs: resolve
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    timeout-minutes: 15
     env:
       BRANCH: pins/weekly
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends jq sqlite3 xxd faketime gpgv
+      - uses: actions/download-artifact@v4
+        with:
+          name: pins-proposal
+          path: ${{ runner.temp }}/pins-proposal
       - name: Install gh at its Linux pin
         run: |
           set -- $(jq -r '.tools[] | select(.name == "gh" and .arch == "x86_64") | "\(.url) \(.sha256)"' setup/proxmox-lxc/template/pins.json)
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/gh.tar.gz" "$1"
           echo "$2  $RUNNER_TEMP/gh.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/gh.tar.gz" -C /usr/local --strip-components 1
-          gh --version
-      - run: npm ci
-      - name: Move the pins to upstream's latest releases
-        id: pins
-        run: |
-          set +e
-          npm run --silent pins > "$RUNNER_TEMP/pins.txt" 2>&1
-          echo "status=$?" >> "$GITHUB_OUTPUT"
-          cat "$RUNNER_TEMP/pins.txt"
-      - run: npm run reference
-      - run: npm run typecheck
-      - run: npm test
+          mkdir -p "$RUNNER_TEMP/gh"
+          tar -xzf "$RUNNER_TEMP/gh.tar.gz" -C "$RUNNER_TEMP/gh" --strip-components 1
+          echo "$RUNNER_TEMP/gh/bin" >> "$GITHUB_PATH"
       - name: Push the branch and open or update its pull request
         run: |
-          if git diff --quiet; then
+          PROPOSAL="$RUNNER_TEMP/pins-proposal"
+          gh --version
+          if [ ! -s "$PROPOSAL/pins.patch" ]; then
             echo "No pin changed."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"
-          git add -u
-          {
-            echo "Move the pins to upstream's latest releases"
-            echo
-            cat "$RUNNER_TEMP/pins.txt"
-          } > "$RUNNER_TEMP/message.txt"
-          git -c commit.gpgsign=false commit -q -F "$RUNNER_TEMP/message.txt"
+          git apply --index "$PROPOSAL/pins.patch"
+          git -c commit.gpgsign=false commit -q -F "$PROPOSAL/commit.txt"
           git push --force origin "$BRANCH"
-          {
-            echo "The weekly pin refresh. \`npm run pins\` moved each followed tool to upstream's latest stable release, with the SHA-256 upstream publishes for each asset:"
-            echo
-            echo '```'
-            cat "$RUNNER_TEMP/pins.txt"
-            echo '```'
-            echo
-            echo "This job ran \`npm run reference\`, the typecheck and \`npm test\` on these changes, and they passed. A pull request made with GITHUB_TOKEN does not start the test workflow, so its checks do not run on this pull request. To run them here, close and reopen it."
-            echo
-            echo "Merging changes the version that new Windows images and pool Macs install, and the oldest version a Linux image build takes. Check the new versions and digests before you merge: \`git diff\` shows each one, and docs/guide/images.md says how to check a digest."
-          } > "$RUNNER_TEMP/body.md"
+          title=$(cat "$PROPOSAL/title.txt")
           pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
           if [ -n "$pr" ]; then
-            gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/body.md"
+            gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$PROPOSAL/body.md"
           else
-            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" --title "Move the pins to upstream's latest releases" --body-file "$RUNNER_TEMP/body.md"
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" --title "$title" --body-file "$PROPOSAL/body.md"
           fi
       - name: Fail when a tool kept its pin because upstream could not be read or did not verify
-        if: steps.pins.outputs.status != '0'
+        if: needs.resolve.outputs.status != '0'
         run: |
-          cat "$RUNNER_TEMP/pins.txt"
+          cat "$RUNNER_TEMP/pins-proposal/pins.txt"
           exit 1

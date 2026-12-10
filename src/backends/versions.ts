@@ -18,6 +18,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { pinsDigest } from "./images.ts";
 
@@ -145,46 +146,62 @@ export function compareVersions(a: string, b: string): number {
 const SHA256 = /^[0-9a-f]{64}$/;
 const VERSION = /^\d+(\.\d+)+$/;
 
+const UPSTREAM_TRIES = 3;
+const FIRST_RETRY_DELAY_MS = 2_000;
+const GITHUB_API = "https://api.github.com/";
+
+export type Wait = (ms: number, signal?: AbortSignal) => Promise<void>;
+
+const sleep: Wait = (ms, signal) => delay(ms, undefined, signal ? { signal } : {});
+
+function githubToken(env: Readonly<Record<string, string | undefined>>): string | null {
+  return env.GITHUB_TOKEN || env.GH_TOKEN || null;
+}
+
 class Upstream {
   readonly #fetch: FetchText;
   readonly #signal: AbortSignal | undefined;
-  readonly #cache = new Map<string, Promise<string>>();
-  readonly #bytes = new Map<string, Promise<Uint8Array>>();
+  readonly #wait: Wait;
+  readonly #githubToken: string | null;
+  readonly #inFlightOrRead = new Map<string, Promise<string | Uint8Array>>();
 
-  constructor(fetch: FetchText, signal?: AbortSignal) {
+  constructor(fetch: FetchText, options: { readonly signal?: AbortSignal | undefined; readonly wait: Wait; readonly githubToken: string | null }) {
     this.#fetch = fetch;
-    this.#signal = signal;
+    this.#signal = options.signal;
+    this.#wait = options.wait;
+    this.#githubToken = options.githubToken;
   }
 
-  /** A URL's text. One blip is tried again, three times, before the pin stays. */
   text(url: string, headers: Readonly<Record<string, string>> = {}): Promise<string> {
-    let got = this.#cache.get(url);
-    if (!got) {
-      got = this.#attempt(url, headers, false) as Promise<string>;
-      this.#cache.set(url, got);
-    }
-    return got;
+    return this.#read(url, headers, false) as Promise<string>;
   }
 
-  /** A URL's bytes, as a detached signature is. One blip is tried again, three times. */
   bytes(url: string): Promise<Uint8Array> {
-    let got = this.#bytes.get(url);
-    if (!got) {
-      got = this.#attempt(url, {}, true) as Promise<Uint8Array>;
-      this.#bytes.set(url, got);
-    }
-    return got;
+    return this.#read(url, {}, true) as Promise<Uint8Array>;
   }
 
-  /** One URL, up to three times. A later caller shares the first call, including its tries. */
+  #read(url: string, headers: Readonly<Record<string, string>>, bytes: boolean): Promise<string | Uint8Array> {
+    const key = `${bytes ? "bytes" : "text"} ${url}`;
+    const known = this.#inFlightOrRead.get(key);
+    if (known) return known;
+    const read = this.#attempt(url, headers, bytes);
+    this.#inFlightOrRead.set(key, read);
+    read.catch(() => {
+      if (this.#inFlightOrRead.get(key) === read) this.#inFlightOrRead.delete(key);
+    });
+    return read;
+  }
+
   async #attempt(url: string, headers: Readonly<Record<string, string>>, bytes: boolean): Promise<string | Uint8Array> {
+    const signedIn: Readonly<Record<string, string>> = this.#githubToken && url.startsWith(GITHUB_API) ? { Authorization: `Bearer ${this.#githubToken}` } : {};
     let last: unknown;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < UPSTREAM_TRIES; attempt++) {
+      if (attempt) await this.#wait(FIRST_RETRY_DELAY_MS * 2 ** (attempt - 1), this.#signal);
       try {
         const timeout = AbortSignal.timeout(30_000);
-        const response = await this.#fetch(url, { headers: { "User-Agent": "bb-box", ...headers }, signal: this.#signal ? AbortSignal.any([this.#signal, timeout]) : timeout });
+        const response = await this.#fetch(url, { headers: { "User-Agent": "bb-box", ...headers, ...signedIn }, signal: this.#signal ? AbortSignal.any([this.#signal, timeout]) : timeout });
         if (!response.ok) throw new Error(`${url} answered HTTP ${response.status}`);
-        return bytes ? new Uint8Array(await response.arrayBuffer()) : response.text();
+        return bytes ? new Uint8Array(await response.arrayBuffer()) : await response.text();
       } catch (error) {
         last = error;
         if (this.#signal?.aborted) break;
@@ -298,26 +315,16 @@ export interface FollowOptions {
   readonly fetch?: FetchText;
   readonly signal?: AbortSignal;
   readonly verify?: Verify;
+  readonly wait?: Wait;
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 export function follower(setup: string, options: FollowOptions = {}): Follower {
-  const upstream = new Upstream(options.fetch ?? (fetch as unknown as FetchText), options.signal);
+  const upstream = new Upstream(options.fetch ?? (fetch as unknown as FetchText), { signal: options.signal, wait: options.wait ?? sleep, githubToken: githubToken(options.env ?? process.env) });
   const verify = options.verify ?? gpgvVerify(setup);
-  const tried = async <T>(read: () => Promise<T>): Promise<T> => {
-    let last: unknown;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        return await read();
-      } catch (error) {
-        if (error instanceof SignatureError) throw error;
-        last = error;
-      }
-    }
-    throw last;
-  };
   return {
-    tool: (pin) => tried(() => newerTool(upstream, pin, verify)),
-    chrome: (arch) => tried(() => latestChrome(upstream, arch, verify)).then((latest) => ({ ...latest, url: `${CHROME_REPO}/${latest.filename}` })),
+    tool: (pin) => newerTool(upstream, pin, verify),
+    chrome: (arch) => latestChrome(upstream, arch, verify).then((latest) => ({ ...latest, url: `${CHROME_REPO}/${latest.filename}` })),
   };
 }
 
@@ -337,7 +344,7 @@ export function daysSnapshot(now: number, pinned: string): string {
  */
 export async function resolveVersions(
   setup: string,
-  options: { readonly fetch?: FetchText; readonly now?: number; readonly signal?: AbortSignal; readonly pinned?: boolean; readonly verify?: Verify } = {},
+  options: FollowOptions & { readonly now?: number; readonly pinned?: boolean } = {},
 ): Promise<Versions> {
   const dir = join(setup, TEMPLATE);
   const [pinsText, desktopText, snapshotText] = await Promise.all(["pins.json", "desktop-pins.tsv", "apt-snapshot"].map((file) => readFile(join(dir, file), "utf8")));

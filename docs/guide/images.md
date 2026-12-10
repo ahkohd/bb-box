@@ -57,13 +57,17 @@ Claude Code, Codex, pi, gh and Chrome change often. BB Box pins each one, with t
 
 `bb box images versions` shows both, and the versions the standard images carry now, such as "Standard images carry codex 0.175.0 (9 images)". It reads upstream, so it takes a few seconds.
 
-The pins move each week. Every Monday at 04:00 UTC, a GitHub workflow runs `npm run pins`, which rewrites every pin file to upstream's latest stable releases and the day's apt snapshot. It then runs the tests, and opens or updates one pull request from the branch `pins/weekly`. A person reviews the new versions and digests, and merges it.
+The pins move each week. Every Monday at 04:00 UTC, a GitHub workflow runs `npm run pins`, which rewrites every pin file to upstream's latest stable releases. When at least one tool moves, it also moves the apt snapshot to the day's, so a week in which no tool moved changes nothing. It then runs the tests, and opens or updates one pull request from the branch `pins/weekly`. A person reviews the new versions and digests, and merges it. The workflow rewrites `pins/weekly` each week, so commits added to it by hand are lost.
+
+After a pins pull request is merged and BB Box updated, Windows and Android images are rebuilt with the new pins that night or the next. So they are rebuilt about weekly, rather than monthly. Windows images install the pins as they are, and Android images carry the Linux tools, so both take each new pin.
 
 To move the pins by hand, run `npm run pins` in a checkout of BB Box. It says what it changed. It:
 
 - never writes a version older than a pin
 - changes nothing when upstream has nothing newer
 - keeps every pin of a tool when upstream lacks one family's file, or its signature does not verify, so Linux, Windows and macOS stay on one version, and exits with an error that names the tool
+- keeps Chrome's pins when Google's amd64 and arm64 indexes give different versions, and exits with an error
+- signs in to GitHub's API with `GITHUB_TOKEN` or `GH_TOKEN` when one is set, as GitHub allows few requests that are not signed in
 
 To check a digest yourself, download the file its pin names and compare: `curl -fsSL -o file <URL>`, then `sha256sum file`.
 
