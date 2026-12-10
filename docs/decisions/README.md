@@ -118,3 +118,4 @@ which records still stand as written. The current design as a whole is in
 | [111](111-a-box-can-change-hands-between-threads-and-your-machines.md) | A box can change hands between threads and your machines | Accepted; extends 036 |
 | [112](112-an-image-is-due-12-hours-before-its-interval-ends.md) | An image is due 12 hours before its interval ends | Accepted; partly supersedes 049 |
 | [113](113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md) | Harness CLIs are installed under the box user in their updaters' own layouts | Accepted; extends 049 and 054 |
+| [115](115-box-stats-come-from-a-lasting-roll-up-of-the-box-log.md) | Box stats come from a lasting roll-up of the box log | Proposed; extends 069 and 111 |
