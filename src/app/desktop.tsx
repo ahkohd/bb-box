@@ -1702,7 +1702,7 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
     words = "Could not load";
   } else if (released) {
     tone = "off";
-    words = "Released";
+    words = state?.givenTo ? "Given away" : "Released";
   } else if (box && !box.display && !box.device) {
     tone = "off";
     words = "No desktop";
@@ -1938,7 +1938,7 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
         {error ? (
           <Notice>{error}</Notice>
         ) : !state ? null : !box ? (
-          <ReleasedNotice name={lastName.current} back={onBack} />
+          <ReleasedNotice name={lastName.current} back={onBack} givenTo={state.givenTo ?? null} />
         ) : !box.display && !box.device ? (
           <Notice>{box.name} has no desktop.</Notice>
         ) : box.state === "stopped" ? (

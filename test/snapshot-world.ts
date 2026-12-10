@@ -111,6 +111,8 @@ export function world(options: { readonly identityTool?: string; readonly identi
       events: state.log,
       log: (message) => state.boxLogs.push(message),
       ended: (box, how) => state.snapshots.boxEnded(box, how),
+      busyWith: (box) => state.snapshots.busyWith(box.id),
+      transferred: (box, from) => state.snapshots.boxTransferred(box, from),
       forked: (box) => state.snapshots.forkEnded(box),
       keepsGuest: (backendId, guestRef, ended) => state.snapshots.holdsGuest(backendId, guestRef, ended),
       holdKeptOn: (backendId, guestRef, boxId) => state.snapshots.holdKeptOn(backendId, guestRef, BY_COMMAND, boxId),

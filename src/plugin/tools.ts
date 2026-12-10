@@ -1342,6 +1342,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         return `${transferWords(answer)}${next("Carry on without it. Call box_acquire if this thread needs another box.")}`;
       } catch (error) {
         if (error instanceof BoxError && error.code === "limit_reached") return { content: [{ type: "text", text: agentErrorText(error, "Transferring the box", RECEIVER_FULL_HINT) }], isError: true };
+        if (error instanceof BoxError && error.code === "invalid_value") return { content: [{ type: "text", text: describeErrorForAgent(error, "Transferring the box") }], isError: true };
         return failure(error, "Transferring the box");
       }
     },

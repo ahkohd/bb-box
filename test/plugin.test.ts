@@ -8556,7 +8556,7 @@ test("a Wayland picture hides its native pointer for an agent place and restores
 });
 
 test("box_transfer gives a box to another thread with its snapshots and running commands, after which only that thread finds it, and bb box transfer lends it to your machines and gives it back", async (t) => {
-  const { harness, app, world, tool } = await start();
+  const { harness, app, world, tool } = await start({ "fake-enabled": true }, { runWaitMs: 1_000 });
   t.after(() => harness.lifecycle.dispose());
   new FakeSnapshots().attach(world.backend!, Date.now);
   const RECEIVER = "thr_receiver";
@@ -8564,7 +8564,9 @@ test("box_transfer gives a box to another thread with its snapshots and running 
   await tool("box_acquire", {});
   const box = await only(app);
   assert.match(text(await tool("box_snapshot", { box: box.name, name: "before" })), /^Took snapshot "before"/);
-  assert.match(text(await tool("box_run", { box: box.name, command: "nohup sh -c 'sleep 0.5; echo finished > ran' >/dev/null 2>&1 &" })), /^Exit code 0/);
+  const long = await tool("box_run", { box: box.name, command: "echo started; while [ ! -e go ]; do sleep 0.05; done; echo finished", timeout_seconds: 600 });
+  const job = /as job ([0-9a-f]{12})/.exec(text(long))?.[1];
+  assert.ok(job, text(long));
 
   const given = await tool("box_transfer", { box: box.name, to: RECEIVER });
   assert.equal(isError(given), false, text(given));
@@ -8579,7 +8581,13 @@ test("box_transfer gives a box to another thread with its snapshots and running 
     const refused = await tool(name, input);
     assert.equal(isError(refused), true, `${name} from the giver`);
   }
-  await until("the command in the box", async () => text(await tool("box_run", { box: box.name, command: "cat ran" }, RECEIVER)).includes("finished"));
+  assert.match(text(await tool("box_run", { box: box.name, command: "touch go" }, RECEIVER)), /^Exit code 0/);
+  await until("the giver's job, read by the receiver", async () => /^Job [0-9a-f]{12} ended with exit code 0 in box \S+\.\n\nstdout:\nstarted\nfinished\n/.test(text(await tool("box_job", { box: box.name, job: job! }, RECEIVER))));
+  const giversTab = (await harness.behavior.callRpc("desktop", { threadId: THREAD, box: box.id })) as { box: unknown; givenTo?: unknown };
+  assert.deepEqual([giversTab.box, giversTab.givenTo], [null, { name: box.name, holder: `thread ${RECEIVER}` }]);
+  assert.deepEqual(await harness.behavior.callRpc("handBack", { threadId: THREAD, box: box.id }), { box: null, error: `Box ${box.name} was given to thread ${RECEIVER}, so this tab no longer shows it.` });
+  const nowhere = await tool("box_transfer", { box: box.name, to: "thr_nowhere" }, RECEIVER);
+  assert.equal(text(nowhere), "BB has no thread thr_nowhere. Name the thread by its ID, as bb thread list shows it.");
   assert.match(text(await tool("box_snapshots", { box: box.name }, RECEIVER)), /\n  "before" \(sn/);
   assert.deepEqual(app.snapshotStore.records({ box: box.id }).map((record) => record.box.thread), [RECEIVER]);
   const event = app.boxLog.events(box.id).find((one) => one.kind === "transferred");
@@ -8592,7 +8600,7 @@ test("box_transfer gives a box to another thread with its snapshots and running 
   const second = (await app.boxes.list(THREAD))[0]!;
   const full = await tool("box_transfer", { box: second.name, to: RECEIVER });
   assert.equal(isError(full), true);
-  assert.match(text(full), new RegExp(`^Thread ${RECEIVER} already has 1 boxes, the most allowed: ${box.name}\\..*\\n\\nNext: Give the box to another thread, or ask the user\\.$`, "s"));
+  assert.match(text(full), new RegExp(`^Thread ${RECEIVER} already has 1 box, the most allowed: ${box.name}\\..*\\n\\nNext: Give the box to another thread, or ask the user\\.$`, "s"));
   assert.equal((await harness.behavior.runCli(["option", "set", "general.boxesPerThread=0"])).exitCode, 0);
 
   const lent = await harness.behavior.runCli(["transfer", box.name, "--thread", RECEIVER, "--to", "machines"]);

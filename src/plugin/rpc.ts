@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { writeHeapSnapshot } from "node:v8";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { BoxError, OPERATOR, SPARES, describeError, ownedByThread, type BoxRecord } from "../core/boxes.ts";
+import { BoxError, OPERATOR, SPARES, describeError, holderWords, ownedByThread, type BoxRecord } from "../core/boxes.ts";
 import { BY_PERSON } from "../core/box-log.ts";
 import { ControlError } from "../core/control.ts";
 import { contract, type BoxEntry, type BoxPageState, type BoxResult, type DeviceBoot, type MachineEntry, type MonitorReach, type ResizeResult, type ThreadOnBox } from "./contract.ts";
@@ -246,8 +246,16 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
     }
   };
 
+  const givenAway = async (threadId: string, ref: string): Promise<BoxRecord | null> => {
+    const found = await boxes.find(ref).catch(() => null);
+    return found && found.threadId !== threadId ? found : null;
+  };
+
   const desktopBox = async (threadId: string, ref: string): Promise<BoxRecord> => {
-    const { box } = await app.resolve(threadId, ref);
+    const { box } = await app.resolve(threadId, ref).catch(async (error: unknown) => {
+      const given = error instanceof BoxError && error.code === "not_found" ? await givenAway(threadId, ref) : null;
+      throw given ? new ControlError(`Box ${given.name} was given to ${holderWords(given.threadId)}, so this tab no longer shows it.`) : error;
+    });
     if (!box.capabilities.displays.length) throw new ControlError(`Box ${box.name} has no desktop.`);
     return box;
   };
@@ -299,11 +307,12 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
           throw error;
         },
       );
+      const given = box ? null : await givenAway(threadId, ref);
       const video = !!box && (app.configuration.document.general.video ?? GENERAL_DEFAULTS.video) && desktopDisplays(box.capabilities.displays).some((display) => display.protocol === "selkies");
       const videoByDefault = video && !desktopDisplays(box.capabilities.displays).some((display) => display.protocol === "selkies" && display.byChoice);
       const sharp = box ? await app.desktops.sharp(box.id).catch(() => null) : null;
       const switching = !!box && app.desktops.switching(box.id);
-      return { box: box ? app.view(box) : null, desktopPath: app.desktops.path, terminalPath: app.terminals.path, video, videoByDefault, sharp, switching };
+      return { box: box ? app.view(box) : null, ...(given ? { givenTo: { name: given.name, holder: holderWords(given.threadId) } } : {}), desktopPath: app.desktops.path, terminalPath: app.terminals.path, video, videoByDefault, sharp, switching };
     },
     "desktop.sharp": async ({ threadId, box: ref, on }) => {
       try {

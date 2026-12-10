@@ -2027,7 +2027,7 @@ test("a kind's spares are made and enrolled ahead, and an acquire of the kind at
   assert.equal(world.enrolled.length, 3);
   // By ID: the new spare's name is free to be the claimed box's, which left the spares.
   assert.ok(!world.enrolledIds.slice(2).includes(box.id));
-  await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }), /already has 1 boxes/);
+  await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }), /already has 1 box,/);
   assert.equal((await world.boxes.list(SPARES)).length, 2, "a claim keeps to the thread's limit");
   assert.deepEqual(world.errors, []);
 });
@@ -4303,19 +4303,40 @@ function memoryLog(): BoxLog & { readonly events: BoxEvent[] } {
   };
 }
 
-function transferWorld(deps: Parameters<typeof setup>[1] = {}) {
+const PROJECT_LOOKUP_FAILS = "thr_project_unread";
+
+function transferWorld(deps: Parameters<typeof setup>[1] = {}, options: Parameters<typeof setup>[0] = {}) {
   const told: { threadId: string; text: string }[] = [];
   const moved: { box: string; from: string; to: string }[] = [];
   const log = memoryLog();
-  const world = setup({}, {
+  const holds = new Map<string, { reached: () => void; release: Promise<void> }>();
+  const world = setup(options, {
     events: log,
     tell: async (threadId, text) => void told.push({ threadId, text }),
     transferred: (box, from) => void moved.push({ box: box.id, from, to: box.threadId }),
-    projectOf: async (threadId) => (threadId === "thr_other_project" ? "prj_other" : "prj"),
+    projectOf: async (threadId) => {
+      const hold = holds.get(threadId);
+      if (hold) {
+        holds.delete(threadId);
+        hold.reached();
+        await hold.release;
+      }
+      if (threadId === PROJECT_LOOKUP_FAILS) throw new Error("BB did not answer");
+      return threadId === "thr_other_project" ? "prj_other" : "prj";
+    },
     ...deps,
   });
-  return { world, told, moved, log };
+  /** Holds the next project lookup for `threadId`, which a transfer to it makes under both holders' locks. */
+  const holdLookup = (threadId: string) => {
+    const reached = deferred();
+    const release = deferred();
+    holds.set(threadId, { reached: reached.resolve, release: release.promise });
+    return { reached: reached.promise, release: release.resolve };
+  };
+  return { world, told, moved, log, holdLookup };
 }
+
+const NO_PENDING_WORK = () => new Promise((resolve) => setImmediate(resolve));
 
 async function refusal(task: Promise<unknown>): Promise<BoxError> {
   const error = await task.then(
@@ -4433,16 +4454,20 @@ test("a transfer is refused to a thread that is archived, deleted or missing, or
   const theirs = await ready(world.boxes, await world.boxes.acquire({ threadId: "thr_full", projectId: "prj", kind: "linux" }));
   const full = await refusal(world.boxes.transfer("thr_same_project", box.name, "thr_full"));
   assert.equal(full.code, "limit_reached");
-  assert.match(full.message, new RegExp(`^Thread thr_full already has 1 boxes, the most allowed: ${theirs.name}\\.`));
+  assert.match(full.message, new RegExp(`^Thread thr_full already has 1 box, the most allowed: ${theirs.name}\\.`));
   assert.equal((await world.boxes.find(box.id))?.threadId, "thr_same_project");
   assert.deepEqual(moved.map((one) => one.to), ["thr_same_project"]);
 });
 
 test("a transfer waits for bb-box's own work on the box, saying which, but not for commands running in it", async () => {
   let busy: string | null = null;
-  const { world } = transferWorld({ busyWith: () => busy });
+  const reconnecting = deferred();
+  const { world } = transferWorld({ busyWith: () => busy, reconnect: () => reconnecting.promise });
   const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
   for (const [change, words] of [
+    [{ state: "acquiring" }, /is being acquired/],
+    [{ state: "starting" }, /is starting/],
+    [{ userspaceUpdate: { from: "550", to: "570", at: 0, state: "updating", step: "install", ms: null, error: null } }, /is having its GPU userspace updated/],
     [{ resize: { from: {}, to: {}, at: 0, state: "resizing", ms: null, restart: false, error: null } }, /is being resized/],
     [{ restoring: { operation: "op", snapshot: "s", name: "n", at: 0, ran: false } }, /is being restored from a snapshot/],
     [{ image: { name: "rust", state: "running" } }, /is running its image's script/],
@@ -4467,8 +4492,246 @@ test("a transfer waits for bb-box's own work on the box, saying which, but not f
   gate.resolve();
   await working;
 
-  const running = world.boxes.run(THREAD, box.name, "sleep 0.3; echo done", { timeoutMs: 10_000 });
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await world.boxes.stop(THREAD, box.name);
+  await world.boxes.start(THREAD, box.name);
+  assert.match((await refusal(world.boxes.transfer(THREAD, box.name, "thr_two"))).message, /is reconnecting to BB/);
+  reconnecting.resolve();
+  await until(async () => world.boxes.rejoining(box.id) === null);
+
+  const { command } = await world.backend.transports(box.guest!, "linux");
+  const running = world.boxes.run(THREAD, box.name, "touch started; while [ ! -e go ]; do sleep 0.01; done; echo done", { timeoutMs: 60_000 });
+  await until(async () => (await command!.run("test -e started")).exitCode === 0);
   assert.equal((await world.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND)).box.threadId, "thr_two");
+  await command!.run("touch go");
   assert.equal((await running).result.stdout, "done\n", "the command went on");
+});
+
+test("a giver's record that a transfer stopped short of deleting is acted on by nothing: archiving the giver keeps the box, and the sweep deletes the record", async () => {
+  const { world } = transferWorld();
+  const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  await world.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
+  const received = (await world.kv.get<BoxRecord>(`box/thr_two/${box.id}`))!;
+  await world.kv.set(`box/${THREAD}/${box.id}`, { ...received, threadId: THREAD });
+
+  assert.deepEqual(await world.boxes.list(THREAD), []);
+  assert.deepEqual((await world.boxes.all()).map((one) => [one.id, one.threadId]), [[box.id, "thr_two"]], "listed once, under the receiver");
+  await assert.rejects(world.boxes.release(THREAD, box.name, "the giver's agent"), /This thread has no box/);
+  world.threads.set(THREAD, "ended");
+  assert.equal(await world.boxes.releaseThread(THREAD, "archived"), 0);
+  await world.boxes.sweep();
+  await world.boxes.sweep();
+  assert.equal(await world.kv.get(`box/${THREAD}/${box.id}`), undefined, "the sweep deleted the giver's record");
+  assert.equal((await world.boxes.find(box.id))?.state, "ready");
+  assert.ok((await world.backend.held()).some((guest) => guest.ref === box.guest!.ref), "the guest is still held");
+  assert.deepEqual(world.unenrolled, []);
+});
+
+test("a receiver's record written before the index names it is not the receiver's yet: the giver still holds the box", async () => {
+  const { world } = transferWorld();
+  const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  const record = (await world.kv.get<BoxRecord>(`box/${THREAD}/${box.id}`))!;
+  await world.kv.set(`box/thr_two/${box.id}`, { ...record, threadId: "thr_two" });
+  assert.deepEqual(await world.boxes.list("thr_two"), []);
+  assert.deepEqual((await world.boxes.list(THREAD)).map((one) => one.id), [box.id]);
+  assert.equal((await world.boxes.find(box.id))?.threadId, THREAD);
+  await world.boxes.sweep();
+  assert.equal(await world.kv.get(`box/thr_two/${box.id}`), undefined);
+});
+
+test("at every step of a transfer, the box is found by its ID and listed once", async () => {
+  const { world } = transferWorld();
+  const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  const seen: string[] = [];
+  const look = async () => {
+    const found = (await world.boxes.find(box.id))?.threadId ?? "not found";
+    const listed = (await world.boxes.all()).filter((one) => one.id === box.id).length;
+    seen.push(`${found}, listed ${listed}`);
+  };
+  const { set, delete: remove } = world.kv;
+  world.kv.set = async (key, value) => {
+    await set.call(world.kv, key, value);
+    if (key.startsWith("box/") || key.startsWith("index/")) await look();
+  };
+  world.kv.delete = async (key) => {
+    await remove.call(world.kv, key);
+    if (key.startsWith("box/") || key.startsWith("index/")) await look();
+  };
+  await world.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
+  assert.ok(seen.length >= 3, seen.join("; "));
+  assert.deepEqual(seen.filter((one) => one !== `${THREAD}, listed 1` && one !== "thr_two, listed 1"), [], seen.join("; "));
+  assert.equal(seen.at(-1), "thr_two, listed 1");
+});
+
+test("a transfer is refused, and the box stays, when BB cannot say which project the receiver is in", async () => {
+  const { world, moved } = transferWorld();
+  const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  const refused = await refusal(world.boxes.transfer(THREAD, box.name, PROJECT_LOOKUP_FAILS));
+  assert.equal(refused.code, "try_again");
+  assert.match(refused.message, new RegExp(`^BB could not say which project thread ${PROJECT_LOOKUP_FAILS} is in, so box ${box.name} stays where it is\\. Try again in a moment\\.`));
+  assert.equal((await world.boxes.find(box.id))?.threadId, THREAD);
+  assert.deepEqual(moved, []);
+});
+
+test("work queued behind a transfer runs after it, and a stop, start, resize, GPU userspace update or release the giver asked for is refused, saying who holds the box now", async () => {
+  const { world, holdLookup } = transferWorld();
+  world.backend.resizeWays = { cores: "restart", memory: "restart", disk: "live", shrinks: true };
+  const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  const stopped = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  await world.boxes.stop(THREAD, stopped.name);
+
+  const held = holdLookup("thr_two");
+  const giving = world.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
+  await held.reached;
+  const stopping = refusal(world.boxes.stop(THREAD, box.name));
+  const resizing = refusal(world.boxes.resize(THREAD, box.name, { diskGiB: 30 }));
+  const updating = refusal(world.boxes.updateUserspace(THREAD, box.name));
+  const releasing = refusal(world.boxes.release(THREAD, box.name, "the giver's agent"));
+  const holderInTurn = world.boxes.inTurn(box.id, async () => (await world.boxes.find(box.id))?.threadId);
+  held.release();
+  await giving;
+  const words = `Box ${box.name} was given to thread thr_two before this could run, so nothing was done. Ask thread thr_two to do it.`;
+  assert.equal((await stopping).message, words);
+  assert.equal((await resizing).message, words);
+  assert.equal((await updating).message, words);
+  assert.equal((await releasing).message, words);
+  assert.equal(await holderInTurn, "thr_two", "work in the box's turn waits for the transfer");
+  assert.equal((await world.boxes.find(box.id))?.state, "ready");
+
+  const again = holdLookup("thr_two");
+  const givingStopped = world.boxes.transfer(THREAD, stopped.name, "thr_two", BY_COMMAND);
+  await again.reached;
+  const starting = refusal(world.boxes.start(THREAD, stopped.name));
+  again.release();
+  await givingStopped;
+  assert.equal((await starting).message, `Box ${stopped.name} was given to thread thr_two before this could run, so nothing was done. Ask thread thr_two to do it.`);
+  assert.equal((await world.boxes.find(stopped.id))?.state, "stopped");
+});
+
+test("a transfer takes the receiver's lock: an acquire for the receiver during it waits, and counts the box it receives", async () => {
+  const { world, holdLookup } = transferWorld();
+  world.general = { ...world.general, perThreadLimit: 1 };
+  const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  const held = holdLookup("thr_two");
+  const giving = world.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
+  await held.reached;
+  const acquiring = refusal(world.boxes.acquire({ threadId: "thr_two", projectId: "prj", kind: "linux" }));
+  held.release();
+  assert.equal((await giving).box.threadId, "thr_two");
+  const full = await acquiring;
+  assert.equal(full.code, "limit_reached");
+  assert.equal(full.message, `This thread already has 1 box, the most allowed: ${box.name}. Release one first.`);
+});
+
+test("two transfers in opposite directions at once both finish, as both take the two threads' locks in the same order", { timeout: 30_000 }, async () => {
+  const { world, holdLookup } = transferWorld();
+  const first = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  const mine = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  const theirs = await ready(world.boxes, await world.boxes.acquire({ threadId: "thr_two", projectId: "prj", kind: "linux" }));
+  const held = holdLookup("thr_three");
+  const holding = world.boxes.transfer(THREAD, first.name, "thr_three", BY_COMMAND);
+  await held.reached;
+  const giving = world.boxes.transfer(THREAD, mine.name, "thr_two", BY_COMMAND);
+  const takingBack = world.boxes.transfer("thr_two", theirs.name, THREAD, BY_COMMAND);
+  await NO_PENDING_WORK();
+  held.release();
+  await holding;
+  const [given, taken] = await Promise.all([giving, takingBack]);
+  assert.deepEqual([given.box.threadId, taken.box.threadId], ["thr_two", THREAD]);
+});
+
+test("a transfer checks again under both locks: work begun, or the receiver archived, while it waited refuses it", async () => {
+  const { world, holdLookup, moved } = transferWorld();
+  const first = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  const busy = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  const late = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  const releasing = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  const held = holdLookup("thr_three");
+  const holding = world.boxes.transfer(THREAD, first.name, "thr_three", BY_COMMAND);
+  await held.reached;
+  const stoppingMeanwhile = refusal(world.boxes.transfer(THREAD, busy.name, "thr_two"));
+  const archivedMeanwhile = refusal(world.boxes.transfer(THREAD, late.name, "thr_four"));
+  const releasedMeanwhile = refusal(world.boxes.transfer(THREAD, releasing.name, "thr_two"));
+  await NO_PENDING_WORK();
+  await world.kv.set(`box/${THREAD}/${busy.id}`, { ...(await world.kv.get<BoxRecord>(`box/${THREAD}/${busy.id}`))!, state: "stopping" });
+  await world.kv.set(`box/${THREAD}/${releasing.id}`, { ...(await world.kv.get<BoxRecord>(`box/${THREAD}/${releasing.id}`))!, state: "releasing" });
+  world.threads.set("thr_four", "ended");
+  held.release();
+  await holding;
+  assert.match((await stoppingMeanwhile).message, new RegExp(`^Box ${busy.name} is stopping, so it stays with thread ${THREAD} for now\\.`));
+  assert.equal((await archivedMeanwhile).message, `Thread thr_four is archived or deleted, so it cannot take box ${late.name}. Name a thread that is still open.`);
+  assert.equal((await releasedMeanwhile).message, `Box ${releasing.name} is being released, so it cannot change hands.`);
+  assert.deepEqual(moved.map((one) => one.box), [first.id]);
+});
+
+test("a transfer relabels the guest with its new holder and name in the box's turn, renames its BB machine, and reconnects it if BB shows it disconnected", async () => {
+  const claimed: string[] = [];
+  const { world } = transferWorld({
+    claimed: async (box) => {
+      claimed.push(`${box.threadId} ${box.name}`);
+      return true;
+    },
+  });
+  const mine = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux", name: "twin" }));
+  await ready(world.boxes, await world.boxes.acquire({ threadId: "thr_two", projectId: "prj", kind: "linux", name: "twin" }));
+  const answer = await world.boxes.transfer(THREAD, mine.name, "thr_two", BY_COMMAND);
+  assert.deepEqual(world.backend.relabels.at(-1), { boxId: mine.id, threadId: "thr_two", name: answer.box.name, from: "twin" }, "relabelled before the answer");
+  assert.equal(answer.box.relabelOwed, null);
+  assert.deepEqual(claimed, [`thr_two ${answer.box.name}`]);
+  await until(async () => world.reconnected.includes(mine.enrol.hostId!));
+});
+
+test("a relabel that fails is owed: a stopped guest is relabelled when it starts, and a running one at the sweep", async () => {
+  const { world } = transferWorld();
+  world.backend.relabelOnlyRunning = true;
+  const stopped = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  await world.boxes.stop(THREAD, stopped.name);
+  const given = await world.boxes.transfer(THREAD, stopped.name, "thr_two", BY_COMMAND);
+  assert.deepEqual(given.box.relabelOwed, { from: stopped.name });
+  assert.deepEqual((await world.boxes.find(stopped.id))?.relabelOwed, { from: stopped.name });
+  assert.equal(world.backend.relabels.length, 0);
+  const started = await world.boxes.start("thr_two", stopped.name);
+  assert.deepEqual(world.backend.relabels.at(-1), { boxId: stopped.id, threadId: "thr_two", name: stopped.name, from: stopped.name });
+  assert.equal(started.relabelOwed, null);
+  assert.equal((await world.boxes.find(stopped.id))?.relabelOwed, null);
+
+  const running = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  world.backend.relabelError = new Error("the host did not answer");
+  await world.boxes.transfer(THREAD, running.name, OPERATOR, BY_COMMAND);
+  assert.deepEqual((await world.boxes.find(running.id))?.relabelOwed, { from: running.name });
+  world.backend.relabelError = null;
+  await world.boxes.sweep();
+  assert.deepEqual(world.backend.relabels.at(-1), { boxId: running.id, threadId: OPERATOR, name: running.name, from: running.name });
+  assert.equal((await world.boxes.find(running.id))?.relabelOwed, null);
+});
+
+test("a box goes to your machines only if its kind can become a BB machine, and takes a machine name if its own is not one", async () => {
+  const windows = transferWorld({}, { kinds: [FAKE_WINDOWS_KIND], shell: FAKE_PWSH });
+  const box = await ready(windows.world.boxes, await windows.world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: FAKE_WINDOWS_KIND.id }));
+  assert.equal((await refusal(windows.world.boxes.transfer(THREAD, box.name, OPERATOR))).message, `A ${box.kindLabel} box cannot become a BB machine, so it cannot be one of your machines.`);
+  assert.equal((await windows.world.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND)).box.threadId, "thr_two", "a thread takes it");
+
+  const { world } = transferWorld();
+  const named = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  await world.kv.set(`box/${THREAD}/${named.id}`, { ...(await world.kv.get<BoxRecord>(`box/${THREAD}/${named.id}`))!, name: "Build_One" });
+  const yours = await world.boxes.transfer(THREAD, "Build_One", OPERATOR, BY_COMMAND);
+  assert.equal(yours.renamedFrom, "Build_One");
+  assert.match(yours.box.name, /^[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?$/);
+  const toThread = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  await world.kv.set(`box/${THREAD}/${toThread.id}`, { ...(await world.kv.get<BoxRecord>(`box/${THREAD}/${toThread.id}`))!, name: "Build_Two" });
+  assert.equal((await world.boxes.transfer(THREAD, "Build_Two", "thr_two", BY_COMMAND)).renamedFrom, null, "a thread takes any name");
+});
+
+test("the receiver is told when the box ends, and is told again near its end, as the giver's notice does not carry over", async () => {
+  const { world, told } = transferWorld();
+  const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
+  const endsAt = Date.now() + 30 * 60_000;
+  const record = (await world.kv.get<BoxRecord>(`box/${THREAD}/${box.id}`))!;
+  await world.kv.set(`box/${THREAD}/${box.id}`, { ...record, guest: { ...record.guest!, endsAt }, endToldAt: endsAt - 40 * 60_000 });
+  const answer = await world.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
+  assert.equal(answer.box.endToldAt, null);
+  const at = new Date(endsAt).toISOString().slice(0, 16).replace("T", " ");
+  assert.ok(told[0]!.text.endsWith(` It ends at ${at} UTC, as ${box.backendLabel} does not let a machine live longer. Copy out what you need before then.`), told[0]!.text);
+  await world.boxes.sweep();
+  assert.deepEqual(told.map((one) => one.threadId), ["thr_two", "thr_two"]);
+  assert.match(told[1]!.text, new RegExp(`^Box ${box.name} \\(.*\\) ends at \\d{2}:\\d{2} UTC, in \\d+ minutes`));
 });

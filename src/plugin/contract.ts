@@ -98,8 +98,10 @@ export interface ImageFailure {
 
 /** One box's desktop or terminal, for its tab. */
 export interface DesktopState {
-  /** Null when the thread has no such box, for example once it is released. */
+  /** Null when the thread has no such box, for example once it is released or given away. */
   readonly box: BoxView | null;
+  /** The box's name and who holds it now, when this thread gave it away (111). Absent from older plugins. */
+  readonly givenTo?: { readonly name: string; readonly holder: string } | null;
   readonly desktopPath: string;
   readonly terminalPath: string;
   /**

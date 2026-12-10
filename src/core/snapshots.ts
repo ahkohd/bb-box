@@ -33,7 +33,7 @@ import {
   agentMessageOf,
   startedGuest,
 } from "../backends/types.ts";
-import { BoxError, ReleaseWaits, type BoxRecord, type ForkAdmission, type ForkRequest, OPERATOR, forkNameProblem, identity, newBoxId, restoringWords, type RestoringMark } from "./boxes.ts";
+import { BoxError, ReleaseWaits, changedHands, type BoxRecord, type ForkAdmission, type ForkRequest, OPERATOR, forkNameProblem, identity, newBoxId, restoringWords, type RestoringMark } from "./boxes.ts";
 import { describeSize } from "./sizes.ts";
 import { USERSPACE_READ, judgeReading, userspaceOfReading } from "./gpu-userspace.ts";
 import { WHOLE_CARDS_OFF_FOR_FORK, gpuStayWords, isGpuPart, snapshotGpuOf, userspaceRestoreWords, withGpu, withRecordedGpu, type SnapshotGpu } from "./gpu.ts";
@@ -792,6 +792,10 @@ const OPERATION_HOLDS: Readonly<Record<SnapshotOperation["kind"], string>> = {
   keep: "is having a snapshot kept",
 };
 
+function stillStanding(box: BoxRecord, standing: Standing): void {
+  if (standing.box && standing.box.threadId !== box.threadId) throw changedHands(box, box);
+}
+
 export class Snapshots {
   readonly #deps: SnapshotsDeps;
   readonly #now: () => number;
@@ -941,7 +945,7 @@ export class Snapshots {
       const earlier = this.#earlier(by, input.request, digest);
       if (earlier) return this.#repeat(earlier);
     }
-    const { box, backend, offer, plan, memory } = await this.#takeContext(boxId, input.memory);
+    const { box, backend, offer, plan, memory } = await this.#takeContext(boxId, standing, input.memory);
     const safety = await this.#forkSafe(box, backend);
     const gpu = await this.#snapshotGpu(box, backend);
     const spends = takeSpends(plan, memory);
@@ -1053,9 +1057,10 @@ export class Snapshots {
     return answer;
   }
 
-  async #takeContext(boxId: string, asked: boolean | undefined): Promise<TakeContext> {
+  async #takeContext(boxId: string, standing: Standing, asked: boolean | undefined): Promise<TakeContext> {
     const box = await this.#deps.boxes.find(boxId);
     if (!box) throw new BoxError("released", "That box was released, so it takes no snapshot.");
+    stillStanding(box, standing);
     const restoring = this.#restoreHolding(box);
     if (restoring) throw restoring;
     if ((box.state !== "ready" && box.state !== "stopped") || !box.guest) {
@@ -1116,7 +1121,7 @@ export class Snapshots {
   async checkTake(caller: Caller, box: BoxRecord, standing: Standing, input: { readonly memory?: boolean } = {}): Promise<TakeCheck> {
     const allowed = mayAct(caller, "take", standing);
     if (!allowed.ok) throw new BoxError("not_owner", allowed.why);
-    const context = await this.#takeContext(box.id, input.memory);
+    const context = await this.#takeContext(box.id, standing, input.memory);
     const { plan, memory } = context;
     const admission = this.#admit(caller, standing, context, takeSpends(context.plan, memory), this.#now());
     if ("refused" in admission) throw admission.refused;
@@ -2553,6 +2558,7 @@ export class Snapshots {
     const ledger = this.#deps.ledger;
     const box = await this.#deps.boxes.find(boxId);
     if (!box) throw new BoxError("released", "That box was released, so it restores nothing.");
+    stillStanding(box, standing);
     const target = ledger.record(targetId);
     if (!target) throw new BoxError("not_found", `${PRODUCT} has no snapshot ${targetId}: it was deleted.`);
     const restoring = this.#restoreHolding(box);

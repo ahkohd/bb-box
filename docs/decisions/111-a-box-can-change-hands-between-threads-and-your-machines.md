@@ -29,17 +29,22 @@ The owner made these calls:
 
 How it works:
 
-- The move runs in the box's turn of work, under both holders' locks, taken in a fixed order (by name), so two transfers in opposite directions cannot deadlock. A spare's adoption by your machines takes the same two locks in the same order.
+- The move runs in the box's turn of work, under both holders' locks, taken in a fixed order (by name), so two transfers in opposite directions cannot deadlock. A spare's adoption by your machines takes the same two locks in the same order. Work queued in the box's turn behind a transfer runs after it.
+- Under the locks, bb-box checks the box again, and asks BB again whether the receiver is open and which project it is in. A receiver archived while the transfer waited is refused. When BB cannot say which project the receiver is in, the transfer is refused, to be tried again, rather than leave the box with no project.
+- The new record is written first, then the index, then the old record is deleted, so the box is found by its ID at every step. A record whose index names another holder that has the box is a giver's record a crash left behind: listing, releasing, archiving and the sweep pass over it, and the sweep deletes it.
+- A stop, start, resize, release, GPU userspace update, snapshot take or restore that the giver asked for, and that waited behind the transfer, is refused, and says who holds the box now.
 - bb-box's own work on the box refuses a transfer, and the refusal says which: acquiring, starting, stopping, resizing, restoring, its image's script, joining BB, a GPU userspace update, reconnecting to BB, a running snapshot operation, or any other task in the box's turn of work. A box being released, gone or failed is refused too.
-- A box going to your machines must be of a kind that can join BB, as an acquire of one of your machines requires, and takes a machine name if its own is not one.
+- A box going to your machines must be of a kind that can join BB, as an acquire of one of your machines requires, and takes a machine name if its own is not one. A box that is not a BB machine stays so: the transfer does not join it to BB.
 - Snapshots of the box follow it: each live snapshot record's thread and box name change to the new holder's. Who a snapshot belongs to does not change, so a lent machine's snapshots stay yours and bb-box never deletes them by itself.
-- The box's guest is relabelled with its new holder where the backend records one, as a claimed spare is (032), so the sweep's restore of a lost record gives it to the right thread. Its BB machine is renamed if the box was, and reconnected if BB shows it disconnected.
+- The box's guest is relabelled with its new holder where the backend records one, as a claimed spare is (032), so the sweep's restore of a lost record gives it to the right thread. The relabel runs in the box's turn, before the answer. The record says the relabel is owed from the move on, so a relabel that fails, as for a stopped or hibernated VM, is tried again when the box starts and, while it runs, at each sweep. Its BB machine is renamed if the box was, and reconnected if BB shows it disconnected.
+- A notice that the box's provider ends it soon does not carry over: the receiver is told of the end in its message, and again near the end.
 - The box log records a "transferred" event with who asked, the giver and the receiver.
 
 ## Consequences
 
 - After a transfer, the receiver's box and computer tools work on the box, and the giver's no longer find it. `bb box list` shows it under the receiver. Archiving the giver leaves it; archiving the receiver releases it.
-- Desktop and terminal tabs, grants and box_run jobs follow the box, as they look it up by its ID. A box_run call of the giver that is still waiting when the box moves ends without its result; the receiver reads it with `box_job`.
+- Grants and box_run jobs follow the box. A box_run call of the giver that is still waiting when the box moves ends without its result; the receiver reads it with `box_job`.
+- Desktop and terminal tabs belong to a thread. The giver's open tabs say who the box was given to, in place of "Released", and do nothing more with it. The receiver opens its own.
 - Both threads' panels refresh, and the receiving thread gets a message that it holds the box, which starts a turn there if it is idle.
-- A crash between writing the new record and deleting the old one leaves both. The index names the new holder, so tools and the panel find the box there.
+- A crash during a transfer leaves the box with one holder: the giver, before the index changes, and the receiver after.
 - The box log has no list of events in the panel or the `bb box` command yet. The transfer event is in the log for when one is added.

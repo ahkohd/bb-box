@@ -587,6 +587,13 @@ function server(initial: BoxView[], options: { projects?: { id: string; name: st
   };
   const find = (ref: string) => boxes.find((candidate) => candidate.id === ref || candidate.name === ref) ?? null;
   const ended = new Map<string, EndedBox>();
+  const given = new Map<string, NonNullable<DesktopState["givenTo"]>>();
+  const give = (ref: string, holder: string) => {
+    const found = find(ref);
+    if (!found) return;
+    given.set(found.id, { name: found.name, holder });
+    boxes = boxes.filter((candidate) => candidate !== found);
+  };
   const endOf = (ref: string, how: EndedBox["how"]) => {
     const found = find(ref);
     if (found) ended.set(found.id, { box: found.id, thread: THREAD, name: found.name, how, at: Date.now(), by: { is: "person" }, backend: found.backendLabel, state: found.state });
@@ -596,7 +603,7 @@ function server(initial: BoxView[], options: { projects?: { id: string; name: st
   const copyInBox = (text: string) => (boxClipboard = { text, serial: (boxClipboard?.serial ?? 0) + 1 });
   const handlers: PluginRpcTestHandlers<Contract> = {
     state: ({ threadId }): PanelState => ({ boxes: threadId === THREAD ? boxes : [], kinds: options.kinds ?? KINDS, backends: BACKENDS, desktopPath: DESKTOP_PATH, terminalPath: TERMINAL_PATH, runsOn: options.runsOn ?? null, imageOffer: options.imageOffer ?? false, images: options.images ?? [], desktopOnDemand: options.desktopOnDemand ?? null, desktopProblem: options.desktopProblem ?? null, access: options.access ?? null }),
-    desktop: ({ box: ref }): DesktopState => ({ box: find(ref) ?? machines.find((entry) => entry.box.id === ref)?.box ?? (options.runsOn?.box.id === ref ? options.runsOn.box : null), desktopPath: DESKTOP_PATH, terminalPath: TERMINAL_PATH, video: options.video ?? false, videoByDefault: options.videoByDefault ?? options.video ?? false, sharp: options.sharp ?? null, switching: options.switching?.on ?? false }),
+    desktop: ({ box: ref }): DesktopState => ({ box: find(ref) ?? machines.find((entry) => entry.box.id === ref)?.box ?? (options.runsOn?.box.id === ref ? options.runsOn.box : null), ...(given.has(ref) ? { givenTo: given.get(ref)! } : {}), desktopPath: DESKTOP_PATH, terminalPath: TERMINAL_PATH, video: options.video ?? false, videoByDefault: options.videoByDefault ?? options.video ?? false, sharp: options.sharp ?? null, switching: options.switching?.on ?? false }),
     profile: async () => ({ lines: [] }),
     "setup.offer": () => ({ machines: setups, access: options.access ?? null }),
     "images.list": () => ({ images: options.rebuildable ?? [] }),
@@ -865,7 +872,7 @@ function server(initial: BoxView[], options: { projects?: { id: string; name: st
     "files.names": () => ({ error: "This box has no shell, so its files cannot be read." }),
     "monitor.history": () => null,
   };
-  return { handlers, changes, asked, copyInBox, operations, receipts };
+  return { handlers, changes, asked, copyInBox, operations, receipts, give };
 }
 
 function savedLike(draft: ConfigDocument, revision: number, drivers: ConfigState["drivers"] = configState({ document: draft }).drivers): ConfigDocument {
@@ -7221,6 +7228,21 @@ test("the Boxes page lists every box under its thread, servers as well as deskto
   }
 });
 
+test("a desktop tab whose box this thread gave to another thread says who has it, not Released, and offers nothing that needs the box", async () => {
+  const { handlers, give } = server([desktopBox()]);
+  const slot = desktopTab(handlers);
+  await waitFor(() => expect(novnc.FakeRfb.made).toHaveLength(1));
+  act(() => void novnc.FakeRfb.made[0]!.dispatchEvent(new Event("connect")));
+  expect(await slot.findByRole("button", { name: "Take control" })).toBeTruthy();
+  give("box_2", "thread thr_two");
+  await slot.behavior.emitRealtime("changed", { threadId: THREAD });
+  expect(await slot.findByText("bold-heron was given to thread thr_two, so this tab no longer shows it.")).toBeTruthy();
+  expect(slot.getByText("Given away")).toBeTruthy();
+  expect(slot.queryByText("Released")).toBeNull();
+  expect(slot.queryByText(/has been released/)).toBeNull();
+  expect(slot.queryByRole("button", { name: "Take control" })).toBeNull();
+});
+
 function terminalTab(handlers: PluginRpcTestHandlers<Contract>, boxId = "box_1") {
   const action = app.threadPanelActions.find((candidate) => candidate.id === "terminal");
   return renderSlot(action!, { threadId: THREAD, params: { box: boxId } }, { rpc: handlers, pluginId: "bb-box" });
@@ -7238,6 +7260,17 @@ test("a terminal tab whose box is released while it is open names the box and sa
   expect(slot.getByText("Released")).toBeTruthy();
   expect(slot.queryByText("Connecting…")).toBeNull();
   expect(slot.getAllByText("calm-otter").length).toBeGreaterThan(0);
+});
+
+test("a terminal tab whose box this thread gave to your machines says so, not Released", async () => {
+  const { handlers, give } = server([box()]);
+  const slot = terminalTab(handlers);
+  await waitFor(() => expect(FakeSocket.made).toHaveLength(1));
+  give("box_1", "your machines");
+  await slot.behavior.emitRealtime("changed", { threadId: THREAD });
+  expect(await slot.findByText("calm-otter was given to your machines, so this tab no longer shows it.")).toBeTruthy();
+  expect(slot.getByText("Given away")).toBeTruthy();
+  expect(slot.queryByText("Released")).toBeNull();
 });
 
 test("a row opens a box's terminal tab, named after the box", async () => {
