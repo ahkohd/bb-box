@@ -11,7 +11,10 @@ through the same relay. Extended by
 standard Linux images carry Tailscale, stopped and with no state, and by
 [085](085-an-image-is-due-when-its-guest-folder-or-build-files-change.md): a
 Linux or Android image is also due when a file in its guest folder, or one
-its backend builds it from, changes.
+its backend builds it from, changes. Partly superseded by
+[112](112-an-image-is-due-12-hours-before-its-interval-ends.md): a
+standard image is due 12 hours before its interval ends, not once it is past
+it.
 Amended before it was built, 3 October 2026: a person never writes the
 script. It lives in the project's repository, and an agent writes it from
 a draft that bb-box makes from the project's files.

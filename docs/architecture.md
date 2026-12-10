@@ -744,9 +744,8 @@ rebuilt each night. A project can add a script on top.
   Codex, pi, gh or Chrome, for Linux, Windows and macOS, is listed there
   with how to read and write its pins. `npm run pins` (`scripts/pins.ts`)
   moves each tool in all of them at once, or in none, for a person to
-  review. Linux builds take
-  upstream's latest, never older than the pin; Windows images and pool Macs
-  install the pin as it is.
+  review. Linux builds take upstream's latest, never older than the pin;
+  Windows images and pool Macs install the pin as it is.
 - **A project's image** (`src/core/project-images.ts`) is a script run as
   root on a kind's standard image, with an optional check run as the box
   user, kept in the configuration with the paths it came from in the
