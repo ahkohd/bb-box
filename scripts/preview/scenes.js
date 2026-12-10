@@ -377,6 +377,7 @@ function rpc(boxes, options = {}) {
     state: () => ({ boxes, kinds: options.kinds ?? KINDS, backends: BACKENDS, desktopPath: DESKTOP_PATH, terminalPath: TERMINAL_PATH, runsOn: options.runsOn ?? null, imageOffer: options.imageOffer ?? false, images: options.images ?? [], desktopOnDemand: options.desktopOnDemand ?? null }),
     desktop: ({ box: ref }) => ({ box: find(ref) ?? (options.runsOn?.box.id === ref ? options.runsOn.box : null), desktopPath: DESKTOP_PATH, terminalPath: TERMINAL_PATH, video: options.video ?? false, sharp: options.sharp ?? null }),
     ping: () => null,
+    boxPage: ({ box: ref }) => ({ box: find(ref), threadId: THREAD, owner: "thread", thread: { id: THREAD, title: "Add dark mode", running: false }, threads: [], monitor: { is: "not-running", machineId: null, why: null }, deviceFailed: null, ended: null, events: options.events ?? [] }),
     allBoxes: () => [
       ...(options.machines ?? []).map((entry) => ({ threadId: "operator", box: entry.box, owner: "yours" })),
       ...boxes.map((candidate) => ({ threadId: THREAD, box: candidate, owner: "thread" })),
@@ -587,7 +588,39 @@ function resizeScenes() {
   ]);
 }
 
+const historyEvent = (minutesAgo, kind, by, words = null) => ({ seq: 100 - minutesAgo, box: "box_1", thread: THREAD, name: "calm-otter", at: now - minutesAgo * 60_000, kind, by, words });
+const HISTORY = [
+  historyEvent(190, "made", { is: "agent", threadId: "thr_login" }),
+  historyEvent(189, "ready", { is: "unknown" }),
+  historyEvent(150, "snapshot-taken", { is: "agent", threadId: "thr_login" }, '"before-migration" (sn_4kq2m8): its disk, in 2.1 s'),
+  historyEvent(120, "stop-asked", { is: "person" }),
+  historyEvent(119, "stopped", { is: "unknown" }),
+  historyEvent(90, "start-asked", { is: "agent", threadId: "thr_login" }),
+  historyEvent(89, "started", { is: "unknown" }),
+  historyEvent(60, "resize-failed", { is: "agent", threadId: "thr_login" }, "pve has 3 GiB of memory free, and the box asked for 8 GiB"),
+  historyEvent(30, "transferred", { is: "agent", threadId: "thr_login" }, `From thread thr_login to thread ${THREAD}.`),
+  historyEvent(4, "snapshot-deleted", { is: "bb-box", why: "its keep ended" }, '"before-migration" (sn_4kq2m8): it freed 1.2 GB on pve'),
+];
+
 export const scenes = {
+  "box-page-history": {
+    slot: "boxes-page",
+    width: 360,
+    height: 1568,
+    props: { subPath: "box/box_1" },
+    rpc: rpc([box()], { events: HISTORY }),
+    threads: THREAD_TITLES,
+    after: async (root) => {
+      await wait(500);
+      let scroller = root.querySelector("[aria-labelledby=events-heading]");
+      while (scroller && scroller.scrollHeight <= scroller.clientHeight) scroller = scroller.parentElement;
+      if (scroller) {
+        scroller.style.paddingBottom = "120px";
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+      await wait(200);
+    },
+  },
   "panel-empty": { slot: "boxes", chrome: boxesChrome, rpc: rpc([]) },
   "panel-nobackend": { slot: "boxes", chrome: boxesChrome, rpc: rpc([], { kinds: [] }) },
   // First run (the setup job): Docker on the machine that runs BB, one click; what stands in the way, with its line; the build.

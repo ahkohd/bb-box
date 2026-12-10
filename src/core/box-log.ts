@@ -1,4 +1,5 @@
 import type { SizePart } from "../backends/types.ts";
+import { PRODUCT } from "../brand.ts";
 
 export type Actor =
   | { readonly is: "person" }
@@ -62,6 +63,55 @@ export const BOX_EVENT_KINDS = [
 ] as const;
 
 export type BoxEventKind = (typeof BOX_EVENT_KINDS)[number];
+
+export const EVENT_WHAT: Readonly<Record<BoxEventKind, string>> = {
+  made: "Acquired",
+  ready: "Ready",
+  "start-asked": "Asked to start",
+  started: "Started",
+  "start-failed": "Start failed",
+  "stop-asked": "Asked to stop",
+  stopped: "Stopped",
+  "stop-failed": "Stop failed",
+  "stopped-unasked": "Stopped without being asked",
+  "resize-asked": "Asked to resize",
+  resized: "Resized",
+  "resize-failed": "Resize failed",
+  "release-asked": "Asked to release",
+  released: "Released",
+  "release-failed": "Release failed",
+  forgotten: "Forgotten",
+  "snapshot-taken": "Snapshot taken",
+  "snapshot-failed": "Snapshot failed",
+  "snapshot-deleted": "Snapshot deleted",
+  "snapshot-lost": "Snapshot lost",
+  "snapshot-unavailable": "Snapshot unavailable",
+  "snapshot-kept": "Snapshot kept",
+  "snapshot-unkept": "Snapshot no longer kept",
+  "restore-asked": "Asked to restore",
+  restored: "Restored from a snapshot",
+  "restore-failed": "Restore failed",
+  "restored-outside": `Restored outside ${PRODUCT}`,
+  "restore-outside-failed": `Restore outside ${PRODUCT} failed`,
+  "restore-outside-running": `Restore outside ${PRODUCT} under way`,
+  "fork-asked": "Asked to fork",
+  forked: "Forked",
+  "fork-failed": "Fork failed",
+  "held-copy-made": "Kept copy made",
+  "held-copy-started": "Kept copy started",
+  "identity-reset": "Identity reset",
+  "enrolled-again": "Joined BB again",
+  transferred: "Transferred",
+};
+
+function endedSentence(words: string): string {
+  const trimmed = words.trim();
+  return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
+export function eventSentence(event: Pick<BoxEvent, "kind" | "words">, by: string | null): string {
+  return `${EVENT_WHAT[event.kind]}${by ? ` ${by}` : ""}.${event.words ? ` ${endedSentence(event.words)}` : ""}`;
+}
 
 export type ObservedState = "running" | "stopped" | "gone" | "unknown";
 

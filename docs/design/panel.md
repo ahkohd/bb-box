@@ -741,6 +741,18 @@ browser" passes `openUrl` the full URL.
 Empty: "No boxes" — "No thread has a box, and you have no machines. Add
 one with the plus, or from a thread's Box panel."
 
+A box's page ends with its history, a card headed "History": the box log's
+events, newest first, in the words `bb box history` and `box_status` use,
+from one module, `src/core/box-log.ts`. Each row is one sentence, such as
+"Transferred by the agent in Fix the login form. From thread … to thread
+….", in the small size and the foreground colour, with how long ago on its
+right in the muted colour, and the day and time in its tooltip. An agent's
+thread is named by its title, as elsewhere on the page. The page is the
+person's, so it shows every event, snapshot events included. The first 8
+show; "Show 3 earlier events" shows the rest. Rows wrap at 360 px: the
+sentence takes the width, and the time goes under it when it does not fit.
+A box with no events has no card.
+
 ## The Monitor's Open menu
 
 The Monitor's machine status (066) jumps to a box's views (the owner, 29

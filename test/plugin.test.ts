@@ -15,6 +15,7 @@ import { Duplex } from "node:stream";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { PluginAgentToolResult, PluginSettingValue } from "@get-bb/plugin-sdk";
+import type { BoxPageState } from "../src/plugin/contract.ts";
 import { createFakePluginHost, makeHostResponse, makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { DRIVERS } from "../src/backends/index.ts";
 import { AudienceError, BackendError, DEVICE_DISPLAY, type BackendDriver, type BoxKind } from "../src/backends/types.ts";
@@ -8686,4 +8687,18 @@ test("a desktop tab says a box was given away only to the thread that gave it", 
   assert.deepEqual([stranger.box, stranger.givenTo], [null, undefined]);
   const handBack = (await harness.behavior.callRpc("handBack", { threadId: "thr_never", box: box.id })) as { error: string };
   assert.doesNotMatch(handBack.error, /given to|thr_stranger/);
+});
+
+test("a box's page carries its log's events, which the panel lists", async (t) => {
+  const { harness, app, tool } = await start({ "fake-enabled": true });
+  t.after(() => harness.lifecycle.dispose());
+  await tool("box_acquire", {});
+  const box = await only(app);
+  await tool("box_stop", { box: box.name });
+  const page = (await harness.behavior.callRpc("boxPage", { box: box.id })) as BoxPageState;
+  assert.deepEqual(
+    page.events?.map((event) => [event.kind, event.by.is]),
+    app.boxLog.events(box.id).map((event) => [event.kind, event.by.is]),
+  );
+  assert.ok(page.events?.some((event) => event.kind === "stop-asked" && event.by.is === "agent"), JSON.stringify(page.events));
 });

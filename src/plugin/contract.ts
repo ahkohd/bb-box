@@ -15,7 +15,7 @@ import type { GpuPart, GpuRoom, ResizeWay, SizePart } from "../backends/types.ts
 import type { GpuMate } from "./gpu-page.ts";
 import type { SettingsCards } from "./gpu-settings.ts";
 import type { BackendView, BoxView, DoctorView, ImageOptionView, KindView, OfferRoom, ProviderProfile, SizeView } from "./views.ts";
-import type { EndedBox } from "../core/box-log.ts";
+import type { BoxEvent, EndedBox } from "../core/box-log.ts";
 import type { BoxSnapshotsView, ForkPreview, ForkStarted, KeepPreview, RestorePreview, SnapshotChange, TakeCheck } from "./snapshot-card.ts";
 import type { BulkCheck, BulkDone, SnapshotsTabView } from "./snapshots-tab.ts";
 import type { BoxHistoryView } from "./box-history.ts";
@@ -231,6 +231,7 @@ export interface BoxPageState {
   readonly snapshots?: BoxSnapshotsView | null;
   readonly busy?: Busy | null;
   readonly gpuMates?: readonly GpuMate[];
+  readonly events?: readonly BoxEvent[];
 }
 
 /** What starting a thread on a box returns: the new thread, or why it did not start. */

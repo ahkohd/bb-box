@@ -8,7 +8,7 @@ import { performance } from "node:perf_hooks";
 import { writeHeapSnapshot } from "node:v8";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { BoxError, OPERATOR, SPARES, describeError, holderWords, ownedByThread, type BoxRecord } from "../core/boxes.ts";
-import { BY_PERSON } from "../core/box-log.ts";
+import { BY_PERSON, type BoxEvent } from "../core/box-log.ts";
 import { ControlError } from "../core/control.ts";
 import { contract, type BoxEntry, type BoxPageState, type BoxResult, type DeviceBoot, type MachineEntry, type MonitorReach, type ResizeResult, type ThreadOnBox } from "./contract.ts";
 import { lastActiveAt, startedAt } from "./thread-on-box.ts";
@@ -254,6 +254,15 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
     }
   };
 
+  const eventsOf = (boxId: string): BoxEvent[] => {
+    try {
+      return app.boxLog.events(boxId);
+    } catch (error) {
+      bb.log.warn(`Could not read box ${boxId}'s log for its page: ${error instanceof Error ? error.message : String(error)}`);
+      return [];
+    }
+  };
+
   const givenAway = async (threadId: string, ref: string): Promise<BoxRecord | null> => {
     if (!gaveAway(threadId, ref)) return null;
     const found = await boxes.find(ref).catch(() => null);
@@ -407,7 +416,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
       const [thread, threads, monitor, snapshotsView, all] = await Promise.all([app.holderOf(found).catch(() => null), app.threadsOn(found).catch(() => []), monitorReach(found), snapshotsOf(found), boxes.all()]);
       const view = app.view(found);
       const mates = gpuMates(view, all.filter((box) => listed(box)).map((box) => app.view(box)));
-      return { box: view, threadId: found.threadId, owner: yours ? "yours" : "thread", thread, threads, monitor, deviceFailed: deviceFailed(found), ended: null, snapshots: snapshotsView, busy: app.history.busy(found), ...(mates.length ? { gpuMates: mates } : {}) };
+      return { box: view, threadId: found.threadId, owner: yours ? "yours" : "thread", thread, threads, monitor, deviceFailed: deviceFailed(found), ended: null, snapshots: snapshotsView, busy: app.history.busy(found), ...(mates.length ? { gpuMates: mates } : {}), events: eventsOf(found.id) };
     },
     async "snapshot.takeCheck"({ box: boxId, memory }) {
       try {

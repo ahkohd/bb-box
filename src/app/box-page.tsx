@@ -29,6 +29,7 @@ import { SnapshotNotices, SnapshotsCard, TakeSnapshotDialog, useSnapshotTitles }
 import { whenInSentence } from "./snapshot-words.ts";
 import { boxViews, viewGlyph, type ViewChoice } from "./view-bar.tsx";
 import { PRODUCT } from "./product.ts";
+import { BoxEvents, eventThreads } from "./box-events.tsx";
 import {
   acquireSteps,
   actorWords,
@@ -782,7 +783,7 @@ export function BoxPage({ route }: { route: BoxPageRoute }) {
   const [announced, setAnnounced] = useState("");
   const [takingSnapshot, setTakingSnapshot] = useState(false);
   const menuTrigger = useRef<HTMLButtonElement>(null);
-  const titles = useActorTitles(actorThreads(box), page?.thread ?? null);
+  const titles = useActorTitles([...actorThreads(box), ...eventThreads(page?.events)], page?.thread ?? null);
   const snapshotTitles = useSnapshotTitles(page?.snapshots);
   if (!page) return <Loading back={back} error={error} onRetry={refresh} skeleton={<BoxPageSkeleton />} />;
   if (!box) return <NotHere page={page} back={back} now={now} />;
@@ -863,6 +864,7 @@ export function BoxPage({ route }: { route: BoxPageRoute }) {
           <HowItStarted box={box} now={now} titles={titles} />
         </div>
       )}
+      {page.events?.length ? <BoxEvents events={page.events} now={now} titles={titles} /> : null}
       {yours ? machineActions.dialogs : threadActions.dialogs}
       {takingSnapshot && snapshots?.offer ? <TakeSnapshotDialog box={box} view={snapshots} now={now} returnTo={menuTrigger} onClose={() => setTakingSnapshot(false)} onChanged={refreshAll} /> : null}
     </PageFrame>
