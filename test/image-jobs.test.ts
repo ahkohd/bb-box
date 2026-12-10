@@ -119,6 +119,25 @@ test("an image is due when its guest program or prepare script is not the one th
   assert.deepEqual(failed.job.unlistable(), ["docker did not list its images: docker on the machine did not answer"]);
 });
 
+test("a 7-day image built a few minutes after a nightly run started is due on the seventh night, not the eighth", async () => {
+  const run = Date.parse("2026-12-10T03:00:00Z");
+  const builtAt = (daysBefore: number) => new Date(run - daysBefore * DAY + 5 * 60_000).toISOString();
+  const lxc = backend("proxmox-lxc", [build("9100", "linux", record(0, { built: builtAt(7) })), build("9101", "linux", record(0, { built: builtAt(6) }))]);
+  const { job } = jobs([lxc.backend], { clock: { now: run } });
+  const due = Object.fromEntries((await job.list()).map((view) => [view.name, view.due]));
+  assert.equal(due["proxmox-lxc/9100"], "it is 7 days old, and is rebuilt every 7 days", "built at 03:05 a week ago, due at 03:00");
+  assert.equal(due["proxmox-lxc/9101"], null, "built 6 days ago");
+});
+
+test("a 7-day image is due only within 12 hours of its interval's end: one 6.4 days old waits for another night", async () => {
+  const run = Date.parse("2026-12-10T03:00:00Z");
+  const lxc = backend("proxmox-lxc", [build("9100", "linux", record(0, { built: new Date(run - 6.4 * DAY).toISOString() })), build("9101", "linux", record(0, { built: new Date(run - 6.6 * DAY).toISOString() }))]);
+  const { job } = jobs([lxc.backend], { clock: { now: run } });
+  const due = Object.fromEntries((await job.list()).map((view) => [view.name, view.due]));
+  assert.equal(due["proxmox-lxc/9100"], null, "14.4 hours before its interval ends");
+  assert.equal(due["proxmox-lxc/9101"], "it is 7 days old, and is rebuilt every 7 days", "9.6 hours before its interval ends");
+});
+
 test("images are due in 049's order: failing the doctor, past their interval, another BB app, other pins; Windows and project images wait (049)", async () => {
   const lxc = backend("proxmox-lxc", [
     build("9100", "linux", record(1)),
@@ -135,7 +154,7 @@ test("images are due in 049's order: failing the doctor, past their interval, an
     views.map((view) => [view.name, view.due]),
     [
       ["proxmox-lxc/9103", "it fails the doctor"],
-      ["proxmox-lxc/9101", "it is 10 days old, past its 7-day interval"],
+      ["proxmox-lxc/9101", "it is 10 days old, and is rebuilt every 7 days"],
       ["tart/mac1/bb-box-linux", "it has another build of BB's app than BB's server gives"],
       ["proxmox-lxc/9102", "it was built with other pins than this BB Box's"],
       ["proxmox-lxc/9100", null],
@@ -302,7 +321,7 @@ test("a backend that refreshes its Windows images has them due monthly, and a fa
     (await job.list()).map((view) => [view.name, view.due]),
     [
       ["proxmox-qemu/9104", "it has no record, so its age is not known"],
-      ["proxmox-qemu/9106", "it is 31 days old, past its 30-day interval"],
+      ["proxmox-qemu/9106", "it is 31 days old, and is rebuilt every 30 days"],
       ["proxmox-qemu/9105", null],
     ],
     "BB's app does not count on Windows, and a backend that does not say it refreshes Windows keeps its Windows images out",
@@ -462,8 +481,8 @@ test("the iOS image is due after 30 days or when the macOS image under it has a 
     ["tart/mac1/bb-box-macos", null],
   ]);
   assert.deepEqual(await due([ios(40, "build.40"), macos(40)]), [
-    ["tart/mac1/bb-box-macos", "it is 40 days old, past its 30-day interval"],
-    ["tart/mac1/bb-box-ios", "it is 40 days old, past its 30-day interval"],
+    ["tart/mac1/bb-box-macos", "it is 40 days old, and is rebuilt every 30 days"],
+    ["tart/mac1/bb-box-ios", "it is 40 days old, and is rebuilt every 30 days"],
   ]);
   assert.deepEqual(await due([build("mac1/bb-box-ios", "ios", record(1, { kind: "ios", base: "build.1", devices: null }))]), [["tart/mac1/bb-box-ios", "it fails the doctor"]]);
 });

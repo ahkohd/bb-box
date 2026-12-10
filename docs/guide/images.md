@@ -44,6 +44,8 @@ With **Rebuild each night** on, on the Images page of [settings](settings.md#ima
 - a Windows image is due after a month
 - a Linux or Android image is due when a file it is built from changes: any file in the guest folder its build copies, its backend's build script, or, for Docker and microsandbox, any file that `setup/docker/image-sources` lists. Hidden files count too. Only the `.DS_Store` and `._` files a Mac adds to a copy do not
 
+An image counts as due from 12 hours before its week or month is up. A build ends some minutes after the night's run starts, so a Linux image is rebuilt on the seventh night, not the eighth.
+
 A Windows image is refreshed in a box of its current build, which installs Windows' updates and the pinned tools. The build before stays as a rollback until the next refresh succeeds. How to go back to it is in the [Proxmox QEMU](../../setup/proxmox-qemu/README.md#update) and [Tart](../../setup/tart/README.md#update) guides. Proxmox QEMU's Linux images are refreshed the same way, in a box, with the build before kept as a rollback.
 
 BB Box rebuilds one image at a time, the most needed first, and starts none after 4 hours. Each new build is tried in a box first. It replaces the old one only if the box passes its checks. On Docker, an old image that a container still uses stays untagged until that container is removed, when BB Box's maintenance prunes it; when a Docker host lacks free disk to start a build, `setup/docker/build.sh` prunes build cache unused for 24 hours first and measures again before refusing. A project's image is then built again on the new standard image.
