@@ -22,7 +22,7 @@ import { powershellCommand } from "../src/transports/powershell.ts";
 import { LOADS_ENV, endMarked } from "../src/transports/process.ts";
 import { parseSizeChanges } from "../src/core/sizes.ts";
 import { failure, gpuRoomText, seenByAgent } from "../src/plugin/tools.ts";
-import { adminText, boxDetail, boxLine, boxView, gpuRooms, kindResizeText, kindViews, resizeText, startingWords, waitingWords, type KindView } from "../src/plugin/views.ts";
+import { adminText, boxDetail, boxLine, boxView, gpuRooms, historyText, kindResizeText, kindViews, resizeText, startingWords, waitingWords, type KindView } from "../src/plugin/views.ts";
 import { FAKE_KINDS, FAKE_PWSH, FAKE_WINDOWS_KIND, FakeBackend, type FakeBackendOptions } from "./fake-backend.ts";
 import { MemoryStorage, fakeDaemon, tempDir } from "./helpers.ts";
 import { gpuPlanChangedWords, sameGpuPlan } from "../src/core/gpu.ts";
@@ -4734,4 +4734,35 @@ test("the receiver is told when the box ends, and is told again near its end, as
   await world.boxes.sweep();
   assert.deepEqual(told.map((one) => one.threadId), ["thr_two", "thr_two"]);
   assert.match(told[1]!.text, new RegExp(`^Box ${box.name} \\(.*\\) ends at \\d{2}:\\d{2} UTC, in \\d+ minutes`));
+});
+
+test("a box's history lists its events newest first, each with when, what, who asked and its words, and its recent events stop at the most asked for", () => {
+  const at = Date.UTC(2026, 11, 10, 9, 5);
+  const event = (minutes: number, kind: BoxEvent["kind"], by: BoxEvent["by"], words: string | null = null): BoxEvent => ({ box: "bx1", thread: THREAD, name: "calm-otter", at: at + minutes * 60_000, kind, by, words });
+  const events = [
+    event(0, "made", byAgent(THREAD)),
+    event(0.5, "ready", { is: "unknown" }),
+    event(1, "stop-asked", { is: "person" }),
+    event(2, "stopped", { is: "outside" }),
+    event(3, "release-failed", { is: "bb-box", why: "its thread was archived" }, "The host did not answer"),
+    event(4, "transferred", BY_COMMAND, "From thread thr_one to thread thr_two."),
+  ];
+  assert.equal(
+    historyText({ name: "calm-otter" }, events),
+    [
+      "Box calm-otter's events, newest first:",
+      "  2026-12-10 09:09 UTC: Transferred by a bb box command. From thread thr_one to thread thr_two.",
+      "  2026-12-10 09:08 UTC: Release failed by BB Box: its thread was archived. The host did not answer.",
+      "  2026-12-10 09:07 UTC: Stopped outside BB Box.",
+      "  2026-12-10 09:06 UTC: Asked to stop by you.",
+      "  2026-12-10 09:05 UTC: Ready.",
+      `  2026-12-10 09:05 UTC: Acquired by the agent in thread ${THREAD}.`,
+    ].join("\n"),
+  );
+  assert.equal(
+    historyText({ name: "calm-otter" }, events, 2),
+    ["Recent events, newest first:", "  2026-12-10 09:09 UTC: Transferred by a bb box command. From thread thr_one to thread thr_two.", "  2026-12-10 09:08 UTC: Release failed by BB Box: its thread was archived. The host did not answer.", "  4 earlier events are in bb box history."].join("\n"),
+  );
+  assert.equal(historyText({ name: "calm-otter" }, events.slice(0, 2), 1).split("\n").at(-1), "  1 earlier event is in bb box history.");
+  assert.equal(historyText({ name: "calm-otter" }, []), "Box calm-otter has no events in its log. BB Box keeps a box's events for 7 days.");
 });

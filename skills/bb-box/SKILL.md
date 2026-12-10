@@ -20,7 +20,8 @@ thread is archived while another still needs the box. Your thread can no
 longer use the box after that; the other thread is told it holds it. A
 transfer is refused while BB Box works on the box, as during a start, stop or
 snapshot, but not while your commands run in it: the receiver reads a
-`box_run` job with `box_job`.
+`box_run` job with `box_job`. `box_status` ends with the box's last 5 events,
+such as who gave it to your thread, stopped it or took a snapshot.
 
 Every tool's answer ends with a `Next:` line that says what to do next. The
 tools, and each of their parameters, are in the

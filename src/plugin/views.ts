@@ -25,7 +25,8 @@ import { actionsOf, deviceModel, isTestOffer, listWords, platformWord, type Devi
 import { deviceStateWords } from "../core/device-settings.ts";
 import { inSlot, isSlotKind, placementOf, slotHostName, placementWords, rootRefusalWords, SHARED_HOSTS_OFF, SHARED_MACOS_DESKTOP_WORDS, SHARED_MACOS_WORDS, type SharedHosts, type SlotKind } from "../core/device-host.ts";
 import { offeredWords } from "../core/mac-capabilities.ts";
-import type { BoxLogView } from "../core/box-log.ts";
+import { KEPT_FOR_A_BOX_MS, type BoxEvent, type BoxEventKind, type BoxLogView } from "../core/box-log.ts";
+import { byWords } from "../core/snapshot.ts";
 import type { Reach } from "../core/reach.ts";
 import { JOIN_TRIES, joiningWords } from "../core/join-tries.ts";
 import { unnamedProblems } from "./unshown-input.ts";
@@ -1065,6 +1066,74 @@ export function movedText(copy: MovedCopy): string {
   if (copy.notes.length) lines.push("", "Not carried over as they were:", ...copy.notes.map((note) => `- ${note}`));
   lines.push("", "bb box config migrated --json prints the values in full. --remove removes the copy.");
   return lines.join("\n");
+}
+
+const EVENT_WHAT: Readonly<Record<BoxEventKind, string>> = {
+  made: "Acquired",
+  ready: "Ready",
+  "start-asked": "Asked to start",
+  started: "Started",
+  "start-failed": "Start failed",
+  "stop-asked": "Asked to stop",
+  stopped: "Stopped",
+  "stop-failed": "Stop failed",
+  "stopped-unasked": "Stopped without being asked",
+  "resize-asked": "Asked to resize",
+  resized: "Resized",
+  "resize-failed": "Resize failed",
+  "release-asked": "Asked to release",
+  released: "Released",
+  "release-failed": "Release failed",
+  forgotten: "Forgotten",
+  "snapshot-taken": "Snapshot taken",
+  "snapshot-failed": "Snapshot failed",
+  "snapshot-deleted": "Snapshot deleted",
+  "snapshot-lost": "Snapshot lost",
+  "snapshot-unavailable": "Snapshot unavailable",
+  "snapshot-kept": "Snapshot kept",
+  "snapshot-unkept": "Snapshot no longer kept",
+  "restore-asked": "Asked to restore",
+  restored: "Restored from a snapshot",
+  "restore-failed": "Restore failed",
+  "restored-outside": `Restored outside ${PRODUCT}`,
+  "restore-outside-failed": `Restore outside ${PRODUCT} failed`,
+  "restore-outside-running": `Restore outside ${PRODUCT} under way`,
+  "fork-asked": "Asked to fork",
+  forked: "Forked",
+  "fork-failed": "Fork failed",
+  "held-copy-made": "Kept copy made",
+  "held-copy-started": "Kept copy started",
+  "identity-reset": "Identity reset",
+  "enrolled-again": "Joined BB again",
+  transferred: "Transferred",
+};
+
+export const RECENT_EVENTS = 5;
+
+function endedSentence(words: string): string {
+  const trimmed = words.trim();
+  return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
+export function eventLine(event: BoxEvent): string {
+  const when = new Date(event.at).toISOString().slice(0, 16).replace("T", " ");
+  const words = event.words ? ` ${endedSentence(event.words)}` : "";
+  const by = event.by.is === "unknown" ? "" : ` ${byWords(event.by)}`;
+  return `${when} UTC: ${EVENT_WHAT[event.kind]}${by}.${words}`;
+}
+
+/** A box's events, newest first: every one, or the last `most`. */
+export function historyText(box: Pick<BoxRecord, "name">, events: readonly BoxEvent[], most: number | null = null): string {
+  const days = Math.round(KEPT_FOR_A_BOX_MS / (24 * 60 * 60_000));
+  if (!events.length) return `Box ${box.name} has no events in its log. ${PRODUCT} keeps a box's events for ${days} days.`;
+  const newest = [...events].reverse();
+  const shown = most === null ? newest : newest.slice(0, most);
+  const earlier = newest.length - shown.length;
+  return [
+    most === null ? `Box ${box.name}'s events, newest first:` : `Recent events, newest first:`,
+    ...shown.map((event) => `  ${eventLine(event)}`),
+    ...(earlier ? [`  ${earlier} earlier ${earlier === 1 ? "event is" : "events are"} in bb box history.`] : []),
+  ].join("\n");
 }
 
 export const TO_YOUR_MACHINES = "machines";

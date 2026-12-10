@@ -8615,3 +8615,40 @@ test("box_transfer gives a box to another thread with its snapshots and running 
   assert.equal(again.exitCode, 1);
   assert.match(again.stderr ?? "", /is held by thread thr_one already\. Name another thread to give it to\. \(invalid_value\)/);
 });
+
+test("bb box history lists a box's events newest first for its holder only, and box_status gives the most recent five", async (t) => {
+  const { harness, app, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  new FakeSnapshots().attach(world.backend!, Date.now);
+  const RECEIVER = "thr_receiver";
+  world.threads.set(RECEIVER, makeThreadResponse({ id: RECEIVER, projectId: PROJECT, environmentId: "env_two", providerId: "claude-code" }));
+  await tool("box_acquire", {});
+  const box = await only(app);
+  for (const name of ["one", "two", "three", "four"]) assert.match(text(await tool("box_snapshot", { box: box.name, name })), /^Took snapshot/);
+  assert.equal(isError(await tool("box_transfer", { box: box.name, to: RECEIVER })), false);
+  const transferred = new RegExp(`^  \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} UTC: Transferred by the agent in thread ${THREAD}\\. From thread ${THREAD} to thread ${RECEIVER}\\.$`);
+  const total = app.boxLog.events(box.id).length;
+  assert.ok(total > 5, `${total} events`);
+
+  const history = await harness.behavior.runCli(["history", box.name, "--thread", RECEIVER]);
+  assert.equal(history.exitCode, 0, history.stderr);
+  const lines = (history.stdout ?? "").trimEnd().split("\n");
+  assert.equal(lines[0], `Box ${box.name}'s events, newest first:`);
+  assert.equal(lines.length, total + 1);
+  assert.match(lines[1]!, transferred);
+  assert.match(lines.at(-1)!, /UTC: Acquired by the agent in thread thr_one\.$/);
+  assert.ok(lines.some((line) => /UTC: Snapshot taken by the agent in thread thr_one\. "four"/.test(line)), lines.join("\n"));
+  const asJson = JSON.parse((await harness.behavior.runCli(["history", box.name, "--thread", RECEIVER, "--json"])).stdout ?? "{}") as { events: { kind: string }[] };
+  assert.deepEqual([asJson.events.length, asJson.events[0]?.kind], [total, "transferred"]);
+  const giver = await harness.behavior.runCli(["history", box.name, "--thread", THREAD]);
+  assert.equal(giver.exitCode, 1);
+  assert.match(giver.stderr ?? "", /This thread has no box/);
+
+  const status = text(await tool("box_status", { box: box.name }, RECEIVER));
+  const recent = status.split("\n");
+  const from = recent.indexOf("Recent events, newest first:");
+  assert.ok(from > 0, status);
+  assert.match(recent[from + 1]!, transferred);
+  assert.equal(recent.slice(from + 1).filter((line) => / UTC: /.test(line)).length, 5);
+  assert.equal(recent[from + 6], `  ${total - 5} earlier events are in bb box history.`);
+});

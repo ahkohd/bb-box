@@ -15,7 +15,7 @@ import { PRESETS } from "../core/sizes.ts";
 import { SHARED_MACOS_WORDS } from "../core/device-host.ts";
 import { BUILD_FREE_GB } from "./docker-images.ts";
 import type { BbBox } from "./setup.ts";
-import { adminText, boxDetail, transferWords, TO_YOUR_MACHINES, joinAgainWords, dockerText, kindResizeText, kindSnapshotText, resizeText, boxLine, configText, doctorText, idleWords, imageLine, ownImageLines, movedText, problemsText, startingWords, tryText, userspaceFixLine, versionsText } from "./views.ts";
+import { adminText, boxDetail, historyText, transferWords, TO_YOUR_MACHINES, joinAgainWords, dockerText, kindResizeText, kindSnapshotText, resizeText, boxLine, configText, doctorText, idleWords, imageLine, ownImageLines, movedText, problemsText, startingWords, tryText, userspaceFixLine, versionsText } from "./views.ts";
 import { listensOnEveryAddress, reachableUrl, setupDocker, type ListenOffer } from "./setup-docker.ts";
 import { monitorCommands } from "./monitor-cli.ts";
 import { configCommands } from "./config-cli.ts";
@@ -454,6 +454,18 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const to = options.to === TO_YOUR_MACHINES ? OPERATOR : options.to;
               const answer = await boxes.transfer(owner, positionals.box, to, BY_COMMAND);
               return options.json ? json({ ...app.view(answer.box), from: answer.from, renamedFrom: answer.renamedFrom }) : out(transferWords(answer));
+            }),
+        }),
+        history: cliCommand({
+          summary: `List the events of a thread's box, or with --machine of one of your machines, newest first: when, what happened, who asked and what ${PRODUCT} recorded. Only the box's holder sees them. --json gives them as recorded.`,
+          positionals: boxPositional,
+          options: { ...threadOption, ...machineOption, ...jsonOption },
+          run: ({ positionals, options }, ctx) =>
+            guard("Reading the box's history", async () => {
+              const owner = options.machine ? OPERATOR : threadOf(options.thread, ctx);
+              const box = await boxes.get(owner, positionals.box);
+              const events = app.boxLog.events(box.id);
+              return options.json ? json({ box: box.id, name: box.name, events: [...events].reverse() }) : out(historyText(box, events));
             }),
         }),
         stop: cliCommand({

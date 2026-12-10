@@ -47,4 +47,4 @@ How it works:
 - Desktop and terminal tabs belong to a thread. The giver's open tabs say who the box was given to, in place of "Released", and do nothing more with it. The receiver opens its own.
 - Both threads' panels refresh, and the receiving thread gets a message that it holds the box, which starts a turn there if it is idle.
 - A crash during a transfer leaves the box with one holder: the giver, before the index changes, and the receiver after.
-- The box log has no list of events in the panel or the `bb box` command yet. The transfer event is in the log for when one is added.
+- `bb box history` lists the box's events, the transfer included, for its current holder, and `box_status` shows the last few. The panel does not list them yet.

@@ -84,7 +84,7 @@ A transfer is refused, and says why, while BB Box is working on the box, as when
 
 The giving thread's open desktop and terminal tabs then say who the box was given to. Anything that thread asked for and that waited behind the transfer, such as a stop, is refused, and says who holds the box now.
 
-The box's log records each transfer, with who asked.
+The box's log records each transfer, with who asked, and `bb box history` lists it.
 
 ### The machine a thread runs on
 
@@ -114,6 +114,8 @@ Boxes still work without joining BB, but the thread's commands and terminals can
 If BB Box cannot do what you asked, it says why in a red line under the plus. For example, it cannot stop a box whose host does not answer. The line stays until you select **Dismiss** or do something else.
 
 BB Box keeps a log of each box: who started, stopped, resized, gave away and released it, and when, whether you did it here, an agent did with its box tools, a `bb box` command did, BB Box did itself, as for a spare, or something outside BB Box did, as when a container is stopped on its host. When one of these fails, the log keeps the backend's words and what BB Box then saw of the box, such as that it is still running. A release that fails keeps the box until a release is confirmed. The log keeps a box's last 7 days, and a released box for 24 hours.
+
+`bb box history <box>` lists a box's log, newest first: when, what happened, who asked and what BB Box recorded. Name the box's thread with `--thread`, or `--machine` for one of your machines. Only the box's holder sees its history: once a thread gives a box away, the receiver sees it, events from before the transfer included. An agent's `box_status` shows the last 5 events.
 
 When a box stops answering, BB Box checks it again by itself after 1 minute, after 5, then every 15 minutes, until it answers. If you remove a backend from BB Box's settings while it still has boxes, `bb box forget <box>` removes BB Box's record of one of them. It deletes nothing: if the box still runs on that backend, it keeps running.
 
