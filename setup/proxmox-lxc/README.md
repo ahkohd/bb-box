@@ -756,9 +756,9 @@ Its fix is the `build.sh` command that rebuilds the template.
 - **Templates rebuild each night** once the nightly run is set up
   ([setup](../README.md#rebuild-images-each-night)). A nightly rebuild takes
   the latest Claude Code, Codex, Pi, gh and Chrome, and the day's apt
-  snapshot, each checked against the SHA-256 its upstream publishes. The
-  other tools stay pinned. `bb box images versions` shows what a rebuild
-  would take.
+  snapshot, each checked against the SHA-256 its upstream publishes, and
+  never older than its pin. The other tools stay pinned. `bb box images
+  versions` shows what a rebuild would take.
 - **Rebuild a template by hand** with `--replace`:
 
   ```sh
@@ -778,7 +778,9 @@ Its fix is the `build.sh` command that rebuilds the template.
   other way, give it a new build ID, keeping its other tags (`--tags`
   replaces them all): `pct set 9100 --tags "build.$(date -u +%s)"`.
 - **To change a tool's version**, change its pins (URL and SHA-256 for each
-  architecture) and rebuild.
+  architecture) and rebuild. For Claude Code, Codex, Pi, gh and Chrome,
+  `npm run pins` does it in every pin file ([tool versions and their
+  pins](../../docs/guide/images.md#tool-versions-and-their-pins)).
 - **After the host's NVIDIA driver changes**, desktops start on the CPU until
   you rebuild the desktop templates. To update the driver on a host with the
   GPU helper, run `systemctl stop bb-box-gpu` first, as its `nvidia-smi`
