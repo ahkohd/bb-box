@@ -50,9 +50,9 @@ function pinsOf(...operations: SnapshotOperation[]): Map<string, SnapshotOperati
   return pins;
 }
 
-const own: Standing = { box: { id: "bxamberfox2q7k", threadId: THREAD }, runsOn: false };
-const runsOnIt: Standing = { box: { id: "bxamberfox2q7k", threadId: OTHER }, runsOn: true };
-const anothers: Standing = { box: { id: "bxamberfox2q7k", threadId: OTHER }, runsOn: false };
+const own: Standing = { box: { id: "bxamberfox2q7k", threadId: THREAD, name: "amber-fox" }, runsOn: false };
+const runsOnIt: Standing = { box: { id: "bxamberfox2q7k", threadId: OTHER, name: "amber-fox" }, runsOn: true };
+const anothers: Standing = { box: { id: "bxamberfox2q7k", threadId: OTHER, name: "amber-fox" }, runsOn: false };
 
 test("IDs are sn or op and 12 letters and digits, and a name is the time, unique per box with (2) and (3)", () => {
   let seed = 0;
@@ -296,8 +296,8 @@ test("mayAct: a kept snapshot is the person's first: on its own box an agent may
 test("section 3's table, cell by cell, on a set clock: who may take, see, see the picture of, restore, fork, delete and keep on a thread's own box, a box a thread runs on, and a kept snapshot", () => {
   const box = { id: "bxamberfox2q7k", name: "amber-fox", kind: "linux", system: "linux", thread: THREAD };
   const machineBox = { ...box, thread: "operator" };
-  const ownBox: Standing = { box: { id: box.id, threadId: THREAD }, runsOn: false };
-  const machine: Standing = { box: { id: box.id, threadId: "operator" }, runsOn: true };
+  const ownBox: Standing = { box: { id: box.id, threadId: THREAD, name: box.name }, runsOn: false };
+  const machine: Standing = { box: { id: box.id, threadId: "operator", name: box.name }, runsOn: true };
   const takenByIt = record({ box, by: { is: "agent", threadId: THREAD }, takenAt: NOW - 5 * MINUTE });
   const takenByAnother = record({ box, by: { is: "agent", threadId: OTHER }, takenAt: NOW - 4 * MINUTE });
   const persons = record({ box, by: { is: "command" }, owner: "person", takenAt: NOW - 3 * MINUTE });

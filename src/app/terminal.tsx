@@ -37,6 +37,7 @@ import {
   type Tone,
   BackControl,
   type BackTo,
+  useStillShown,
 } from "./common.tsx";
 import {
   claimKept,
@@ -425,14 +426,12 @@ function TerminalChooser({ threadId }: { threadId: string }) {
     boxes.some((box) => box.state === "acquiring" || box.state === "starting"),
     1000,
   );
-  if (boxes.length === 1)
-    return (
-      <BoxTerminal
-        key={boxes[0]!.id}
-        threadId={threadId}
-        boxId={boxes[0]!.id}
-      />
-    );
+  const shown = useStillShown(
+    boxes.length === 1 ? boxes[0]!.id : null,
+    !!state && !boxes.length,
+  );
+  if (shown)
+    return <BoxTerminal key={shown} threadId={threadId} boxId={shown} />;
   return (
     <div className="p-4">
       {error ? <EmptyPanel role="alert">{error}</EmptyPanel> : null}
@@ -630,7 +629,7 @@ export function BoxTerminal({
   } else if (state && !box) {
     // Released: as the desktop's tab says it, not "Connecting…".
     tone = "off";
-    words = "Released";
+    words = state?.transferredTo ? "Transferred" : "Released";
   } else if (box && box.state !== "ready") {
     tone =
       box.state === "stopped"
@@ -709,7 +708,7 @@ export function BoxTerminal({
         {error ? (
           <Notice>{error}</Notice>
         ) : !state ? null : !box ? (
-          <ReleasedNotice name={lastName.current} back={onBack} />
+          <ReleasedNotice name={lastName.current} back={onBack} transferredTo={state.transferredTo ?? null} />
         ) : box.state === "stopped" ? (
           <Notice
             action={

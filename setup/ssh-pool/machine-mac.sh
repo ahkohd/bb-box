@@ -583,7 +583,7 @@ status() {
     *) known_xcode ;;
   esac
   [ "${1:-}" != grants ] || grants
-  slots_set_up && device_host summary </dev/null 2>/dev/null | sed 's/^/slots./'
+  if slots_set_up && slots=$(device_host summary </dev/null 2>/dev/null); then printf '%s\n' "$slots" | sed 's/^/slots./'; fi
   [ ! -r "$SNAPSHOT_REPORT" ] || cat "$SNAPSHOT_REPORT"
   # For the doctor alone, as du may take a moment.
   if [ -n "${1:-}" ]; then
@@ -627,7 +627,7 @@ make_user() {
   home=$ROOT/Users/$user
   [ -d "$home" ] || createhomedir -c -u "$user" >/dev/null 2>&1
   [ -d "$home" ] || return 1
-  if [ -d "$TEMPLATE" ]; then cp -R "$TEMPLATE/." "$home/" || return 1; fi
+  if [ -d "$TEMPLATE" ]; then cp -Rc "$TEMPLATE/." "$home/" 2>/dev/null || cp -R "$TEMPLATE/." "$home/" || return 1; fi
   # No screen saver. The setting is per Mac, in a file named for its hardware UUID.
   uuid=$(ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | sed -n 's/.*"IOPlatformUUID" = "\([^"]*\)".*/\1/p')
   [ -n "$uuid" ] || return 1
@@ -653,9 +653,47 @@ make_user() {
   (umask 077 && printf '%s\n' "$password" | put "$STATE/passwords/$user") || return 1
 }
 
+user_made() { [ "$(attribute "$1" UniqueID)" = "$2" ] && [ -s "$STATE/passwords/$1" ]; }
+
+AGENT_CLI_PARTS=".local/bin .local/share .local/lib/node_modules .codex/packages"
+
+linked_within() {
+  path=$1 rest=$2
+  while [ -n "$rest" ]; do
+    path=$path/${rest%%/*}
+    case $rest in */*) rest=${rest#*/} ;; *) rest= ;; esac
+    [ ! -L "$path" ] || return 0
+  done
+  return 1
+}
+
+replace_agent_clis() {
+  for part in $AGENT_CLI_PARTS; do
+    [ -d "$1/$part" ] || continue
+    ! linked_within "$2" "$part" || return 1
+    mkdir -p "$2/$part" || return 1
+    for entry in "$1/$part"/* "$1/$part"/.[!.]*; do
+      [ -e "$entry" ] || [ -L "$entry" ] || continue
+      rm -rf "$2/$part/${entry##*/}"
+      cp -Rc "$entry" "$2/$part/" 2>/dev/null || { rm -rf "$2/$part/${entry##*/}" && cp -R "$entry" "$2/$part/"; } || return 1
+    done
+  done
+}
+
+home_from_template_again() {
+  home=$ROOT/Users/$1
+  [ -d "$TEMPLATE" ] || return 0
+  [ ! -L "$home" ] && [ -d "$home" ] && [ ! -L "$home/.zshenv" ] || return 1
+  replace_agent_clis "$TEMPLATE" "$home" || return 1
+  [ ! -f "$TEMPLATE/.zshenv" ] || cp "$TEMPLATE/.zshenv" "$home/.zshenv" || return 1
+  for owned in .zshenv .local .codex; do
+    [ ! -e "$home/$owned" ] || chown -R "$2:20" "$home/$owned" || return 1
+  done
+}
+
 # Makes box user $1 with UID $2, unless it is made already. A user half made, by a reset cut short, is made again.
 ready_user() {
-  if [ "$(attribute "$1" UniqueID)" = "$2" ] && [ -s "$STATE/passwords/$1" ]; then return 0; fi
+  if user_made "$1" "$2"; then return 0; fi
   directory || {
     echo "The Mac's directory service did not answer." >&2
     return 1
@@ -1502,7 +1540,9 @@ init() {
   current=$(generation)
   if [ ! -e "$STATE/owner" ] && [ ! -e "$STATE/resetting" ]; then
     user=$PREFIX$current
-    ready_user "$user" "$((ID_BASE + current % ID_SPAN))" || fail "Could not make box user $user."
+    uid=$((ID_BASE + current % ID_SPAN))
+    if user_made "$user" "$uid"; then home_from_template_again "$user" "$uid" || fail "Could not give box user $user the agent CLIs in the home template."; fi
+    ready_user "$user" "$uid" || fail "Could not make box user $user."
     automatic_login "$user"
     [ "$(console)" != root ] || launchctl kickstart -k system/com.apple.loginwindow >/dev/null 2>&1
   fi

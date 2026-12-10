@@ -377,8 +377,10 @@ function rpc(boxes, options = {}) {
     resize: (input) => (options.resize ? options.resize(input) : { box: find(input.box), from: null, to: null, plan: null, changed: false, machine: null, needsRestart: false, presets: [], largest: null, error: null }),
     "machines.resize": (input) => (options.resize ? options.resize(input) : { box: null, from: null, to: null, plan: null, changed: false, machine: null, needsRestart: false, presets: [], largest: null, error: null }),
     state: () => ({ boxes, kinds: options.kinds ?? KINDS, backends: BACKENDS, desktopPath: DESKTOP_PATH, terminalPath: TERMINAL_PATH, runsOn: options.runsOn ?? null, imageOffer: options.imageOffer ?? false, images: options.images ?? [], desktopOnDemand: options.desktopOnDemand ?? null }),
-    desktop: ({ box: ref }) => ({ box: find(ref) ?? (options.runsOn?.box.id === ref ? options.runsOn.box : null), desktopPath: DESKTOP_PATH, terminalPath: TERMINAL_PATH, video: options.video ?? false, sharp: options.sharp ?? null }),
+    desktop: ({ box: ref }) => ({ box: find(ref) ?? (options.runsOn?.box.id === ref ? options.runsOn.box : null), ...(options.transferredTo ? { transferredTo: options.transferredTo } : {}), desktopPath: DESKTOP_PATH, terminalPath: TERMINAL_PATH, video: options.video ?? false, sharp: options.sharp ?? null }),
     ping: () => null,
+    boxPage: ({ box: ref }) => ({ box: find(ref), threadId: THREAD, owner: "thread", thread: options.holder ?? { id: THREAD, title: "Add dark mode", running: false }, threads: [], monitor: { is: "not-running", machineId: null, why: null }, deviceFailed: null, ended: null, events: (options.events ?? []).slice(-8), eventsTotal: (options.events ?? []).length }),
+    boxEvents: () => options.events ?? [],
     allBoxes: () => [
       ...(options.machines ?? []).map((entry) => ({ threadId: "operator", box: entry.box, owner: "yours" })),
       ...boxes.map((candidate) => ({ threadId: THREAD, box: candidate, owner: "thread" })),
@@ -589,7 +591,103 @@ function resizeScenes() {
   ]);
 }
 
+const historyEvent = (minutesAgo, kind, by, words = null) => ({ seq: 100 - minutesAgo, box: "box_1", thread: THREAD, name: "calm-otter", at: now - minutesAgo * 60_000, kind, by, words });
+const HISTORY = [
+  historyEvent(190, "made", { is: "agent", threadId: "thr_login" }),
+  historyEvent(189, "ready", { is: "unknown" }),
+  historyEvent(150, "snapshot-taken", { is: "agent", threadId: "thr_login" }, '"before-migration" (sn_4kq2m8): its disk, in 2.1 s'),
+  historyEvent(120, "stop-asked", { is: "person" }),
+  historyEvent(119, "stopped", { is: "unknown" }),
+  historyEvent(90, "start-asked", { is: "agent", threadId: "thr_login" }),
+  historyEvent(89, "started", { is: "unknown" }),
+  historyEvent(60, "resize-failed", { is: "agent", threadId: "thr_login" }, "pve has 3 GiB of memory free, and the box asked for 8 GiB"),
+  historyEvent(30, "transferred", { is: "agent", threadId: "thr_login" }, `From thread thr_login to thread ${THREAD}.`),
+  historyEvent(4, "snapshot-deleted", { is: "bb-box", why: "its keep ended" }, '"before-migration" (sn_4kq2m8): it freed 1.2 GB on pve'),
+];
+
 export const scenes = {
+  "box-page-history": {
+    slot: "boxes-page",
+    width: 360,
+    height: 1568,
+    props: { subPath: "box/box_1" },
+    rpc: rpc([box()], { events: HISTORY }),
+    threads: THREAD_TITLES,
+    after: async (root) => {
+      await wait(500);
+      let scroller = root.querySelector("[aria-labelledby=events-heading]");
+      while (scroller && scroller.scrollHeight <= scroller.clientHeight) scroller = scroller.parentElement;
+      if (scroller) {
+        scroller.style.paddingBottom = "120px";
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+      await wait(200);
+    },
+  },
+  "box-page-history-untitled": {
+    slot: "boxes-page",
+    width: 360,
+    height: 1568,
+    props: { subPath: "box/box_1" },
+    rpc: rpc([box()], { holder: { id: THREAD, title: null, running: false }, events: [historyEvent(30, "transferred", { is: "agent", threadId: "thr_docs" }, `From thread thr_docs to thread thr_login.`), historyEvent(4, "transferred", { is: "person" }, `From thread thr_login to thread ${THREAD}.`)] }),
+    threads: { thr_login: "Fix the login form", thr_docs: "Docs pass" },
+    after: async (root) => {
+      await wait(500);
+      let scroller = root.querySelector("[aria-labelledby=events-heading]");
+      while (scroller && scroller.scrollHeight <= scroller.clientHeight) scroller = scroller.parentElement;
+      if (scroller) {
+        scroller.style.paddingBottom = "120px";
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+      await wait(200);
+    },
+  },
+  "box-page-transferred-before-it-ran": {
+    slot: "boxes-page",
+    width: 360,
+    height: 760,
+    props: { subPath: "box/box_1" },
+    rpc: { ...rpc([box()]), stop: () => ({ box: null, error: 'Box calm-otter was transferred to the thread "Run the checks" before this could run, so nothing was done. Try again from the Boxes page.' }) },
+    threads: THREAD_TITLES,
+    after: async (root) => {
+      await wait(500);
+      click(root, "button", "Stop");
+      await wait(400);
+    },
+  },
+  "box-page-history-earlier": {
+    slot: "boxes-page",
+    width: 360,
+    height: 1568,
+    props: { subPath: "box/box_1" },
+    rpc: rpc([box()], { events: [historyEvent(200, "made", { is: "agent", threadId: "thr_docs" }), ...HISTORY.slice(1)] }),
+    threads: THREAD_TITLES,
+    after: async (root) => {
+      await wait(500);
+      click(root, "button", "Show 2 earlier events");
+      await wait(500);
+      let scroller = root.querySelector("[aria-labelledby=events-heading]");
+      while (scroller && scroller.scrollHeight <= scroller.clientHeight) scroller = scroller.parentElement;
+      if (scroller) {
+        scroller.style.paddingBottom = "120px";
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+      await wait(200);
+    },
+  },
+  "panel-transferred-refused": {
+    slot: "boxes",
+    chrome: boxesChrome,
+    width: 360,
+    height: 420,
+    rpc: { ...rpc([box(), desktop]), stop: () => ({ box: null, error: 'Box calm-otter was transferred to the thread "Run the checks", so the thread "Add dark mode" no longer has it. Open it from the Boxes page.' }) },
+    after: async (root) => {
+      openMenu(root, "calm-otter actions");
+      await wait(300);
+      click(document, "menuitem", "Stop");
+      await wait(400);
+    },
+  },
   "panel-empty": { slot: "boxes", chrome: boxesChrome, rpc: rpc([]) },
   "panel-nobackend": { slot: "boxes", chrome: boxesChrome, rpc: rpc([], { kinds: [] }) },
   // First run (the setup job): Docker on the machine that runs BB, one click; what stands in the way, with its line; the build.
@@ -987,6 +1085,7 @@ export const scenes = {
     terminal: { output: "box@calm-otter:~$ exit\r\nlogout\r\n", end: "The shell exited." },
   },
   "terminal-released": { slot: "terminal", chrome: terminalChrome("calm-otter"), width: 720, height: 420, props: { threadId: THREAD, params: { box: "box_1" } }, rpc: rpc([]) },
+  "terminal-transferred": { slot: "terminal", chrome: terminalChrome("calm-otter"), width: 360, height: 420, props: { threadId: THREAD, params: { box: "box_1" } }, rpc: rpc([], { transferredTo: { name: "calm-otter", holder: 'the thread "Thread B"' } }) },
   "terminal-stopped": { slot: "terminal", chrome: terminalChrome("wild-cove"), width: 720, height: 420, props: { threadId: THREAD, params: { box: "box_4" } }, rpc: rpc([stopped]) },
   "desktop-connecting": { slot: "desktop", chrome: desktopChrome("bold-heron"), width: 720, height: 480, props: { threadId: THREAD, params: { box: "box_2" } }, rpc: rpc([desktop]) },
   // A desktop shown as video (056), as every viewer's is with the setting on; the menu's Show as VNC, unticked, goes back.
@@ -1108,6 +1207,7 @@ export const scenes = {
   "desktop-stopped": { slot: "desktop", chrome: desktopChrome("bold-heron"), width: 720, height: 480, props: { threadId: THREAD, params: { box: "box_2" } }, rpc: rpc([{ ...desktop, state: "stopped" }]) },
   "desktop-gone": { slot: "desktop", chrome: desktopChrome("bold-heron"), width: 720, height: 480, props: { threadId: THREAD, params: { box: "box_2" } }, rpc: rpc([{ ...desktop, state: "gone" }]) },
   "desktop-released": { slot: "desktop", chrome: desktopChrome("bold-heron"), width: 720, height: 480, props: { threadId: THREAD, params: { box: "box_2" } }, rpc: rpc([]) },
+  "desktop-transferred": { slot: "desktop", chrome: desktopChrome("bold-heron"), width: 360, height: 480, props: { threadId: THREAD, params: { box: "box_2" } }, rpc: rpc([], { transferredTo: { name: "bold-heron", holder: 'the thread "Fix the login form"' } }) },
   "desktop-chooser": { slot: "desktop", chrome: desktopChrome("Desktop"), width: 560, props: { threadId: THREAD, params: null }, rpc: rpc([desktop, { ...desktop, id: "box_8", name: "wild-cove", kindLabel: "Linux desktop", gpu: false, state: "stopped" }]) },
   "boxes-page": boxesPage(),
   "boxes-page-threads": boxesPage({ after: async (root) => { openTab(root, "Threads"); await wait(300); } }),

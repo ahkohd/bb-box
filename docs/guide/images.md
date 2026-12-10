@@ -48,9 +48,13 @@ An image counts as due from 12 hours before its week or month is up. A build end
 
 A Windows image is refreshed in a box of its current build, which installs Windows' updates and the pinned tools. The build before stays as a rollback until the next refresh succeeds. How to go back to it is in the [Proxmox QEMU](../../setup/proxmox-qemu/README.md#update) and [Tart](../../setup/tart/README.md#update) guides. Proxmox QEMU's Linux images are refreshed the same way, in a box, with the build before kept as a rollback.
 
+A standard image installs Claude Code, Codex and Pi as the box user, in `~/.local` and `~/.codex`, or the matching folders in the user's profile on Windows. Their own updaters, and BB's provider CLI updates, keep them current on a box between rebuilds. So a box can run a newer version than its image's record says. A rebuild moves an older image's copies there, and a new box starts with the versions the image pins.
+
+A box made before that rebuild keeps the copies its image had, owned by root or, on Windows, on the machine's PATH, so BB's updates of them still fail there. To get the new layout, release the box and acquire a new one. To keep a Linux box with work in it, install the tools again as the box user, each with its own installer, and Pi with `npm install -g --prefix ~/.local @earendil-works/pi-coding-agent`. `~/.local/bin` comes first on the box's PATH, so those copies take over.
+
 ## Tool versions and their pins
 
-Claude Code, Codex, pi, gh and Chrome change often. BB Box pins each one, with the SHA-256 its upstream publishes, in the files under `setup`. What a pin means depends on the image:
+Claude Code, Codex, pi, gh and Chrome change often. BB Box pins each one, with the SHA-256 its upstream publishes, in the files under `setup`. Pi's pin is npm's tarball of `@earendil-works/pi-coding-agent`, with its SHA-256, which BB Box takes only once the tarball matches the SHA-512 integrity npm gives for it. What a pin means depends on the image:
 
 - a Linux image's build takes upstream's latest stable release of each, checked against the SHA-256 upstream publishes, and never a version older than the pin. The pin is the oldest version a build takes
 - a Windows image, and a Mac in the SSH host pool, install the pinned version as it is

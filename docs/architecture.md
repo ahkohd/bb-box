@@ -336,6 +336,12 @@ A start that fails, but after which the guest reads running, moves the box
 to ready. bb-box logs it as started, by whoever asked for the start, and
 gives it what a start does once its guest runs.
 
+A ready or stopped box can change hands, to another thread or to your
+machines ([111](decisions/111-a-box-can-change-hands-between-threads-and-your-machines.md)).
+Only its record moves, under both holders' locks, and its snapshots follow
+it. From then on it is released with its new thread. bb-box refuses while
+its own work on the box is in progress.
+
 | | Virtual | Real |
 | --- | --- | --- |
 | Acquire | clone and start a guest, or take a warm one | claim a free machine and make its box user |

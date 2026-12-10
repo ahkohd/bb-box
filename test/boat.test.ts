@@ -1178,3 +1178,18 @@ test("a boat box is resized by starting it again on a machine of the new size, a
   assert.equal(made.type, "small");
   assert.equal(made.state, "archived", "a stopped box is stopped again at its new size");
 });
+
+test("boat's template sets its base image's own Claude Code, Codex and Pi aside, so they never shadow the box user's (113)", () => {
+  const root = mkdtempSync(join(tmpdir(), "boat-tools-aside-"));
+  try {
+    const template = readFileSync(join(setupDir(), "boat", "template.sh"), "utf8");
+    const aside = /^set_boat_tools_aside\(\) \{\n[\s\S]*?\n\}\n/m.exec(template)![0].replaceAll("/usr/local/", `${root}/usr/local/`);
+    execFileSync("mkdir", ["-p", join(root, "usr/local/bin"), join(root, "src")]);
+    writeFileSync(join(root, "src", "pins.json"), JSON.stringify({ tools: [{ name: "gh", arch: "x86_64", links: { gh: "bin/gh" } }] }));
+    for (const command of ["claude", "codex", "pi", "gh", "kept"]) writeFileSync(join(root, "usr/local/bin", command), "#!/bin/sh\n", { mode: 0o755 });
+    execFileSync("bash", ["-euc", `${aside}set_boat_tools_aside`], { env: { ...process.env, src: join(root, "src") } });
+    assert.deepEqual(execFileSync("ls", [join(root, "usr/local/bin")], { encoding: "utf8" }).split("\n").filter(Boolean), ["kept"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

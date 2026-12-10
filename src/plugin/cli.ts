@@ -15,7 +15,7 @@ import { PRESETS } from "../core/sizes.ts";
 import { SHARED_MACOS_WORDS } from "../core/device-host.ts";
 import { BUILD_FREE_GB } from "./docker-images.ts";
 import type { BbBox } from "./setup.ts";
-import { adminText, boxDetail, joinAgainWords, dockerText, kindResizeText, kindSnapshotText, resizeText, boxLine, configText, doctorText, idleWords, imageLine, ownImageLines, movedText, problemsText, startingWords, tryText, userspaceFixLine, versionsText } from "./views.ts";
+import { adminText, boxDetail, historyText, transferWords, TO_YOUR_MACHINES, joinAgainWords, dockerText, kindResizeText, kindSnapshotText, resizeText, boxLine, configText, doctorText, idleWords, imageLine, ownImageLines, movedText, problemsText, startingWords, tryText, userspaceFixLine, versionsText } from "./views.ts";
 import { listensOnEveryAddress, reachableUrl, setupDocker, type ListenOffer } from "./setup-docker.ts";
 import { monitorCommands } from "./monitor-cli.ts";
 import { configCommands } from "./config-cli.ts";
@@ -325,7 +325,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             guard("Checking the box", async () => {
               const box = await boxes.refresh(threadOf(options.thread, ctx), positionals.box, ctx.signal);
               if (options.json) return json(app.view(box));
-              const snapshots = snapshotStatusLine(box, app.snapshots.offerFor(app.backends.get(box.backend), box.kind), app.snapshots.seen({ is: "command" }, { box: { id: box.id, threadId: box.threadId }, runsOn: false }), app.snapshots.settings.perBox);
+              const snapshots = snapshotStatusLine(box, app.snapshots.offerFor(app.backends.get(box.backend), box.kind), app.snapshots.seen({ is: "command" }, { box: { id: box.id, threadId: box.threadId, name: box.name }, runsOn: false }), app.snapshots.settings.perBox);
               const userspace = userspaceFixLine(box);
               return out(`${boxDetail(box, app.control(box))}${userspace ? `\n${userspace}` : ""}${snapshots ? `\n${snapshots}` : ""}`);
             }),
@@ -437,6 +437,37 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const left = await boxes.release(threadId, positionals.box, "released with bb box release", BY_COMMAND);
               if (left) return { exitCode: 1, stderr: `Box ${left.name} is still being released: ${(left.error ?? "the backend has not finished").replace(/\.$/, "")}. The sweep keeps trying.\n` };
               return out(`Released box ${positionals.box}.${idleWords(idle, false)}`);
+            }),
+        }),
+        transfer: cliCommand({
+          summary: "Transfer a thread's box, or with --machine one of your machines, to another thread or to your machines. The box stays as it is, with its disk, processes, snapshots and BB machine. It then follows the thread that received it, and is released when that thread is archived or deleted, unless it is transferred back first.",
+          positionals: boxPositional,
+          options: {
+            ...threadOption,
+            ...machineOption,
+            to: { type: "string", description: `The thread to transfer it to, by ID, or ${TO_YOUR_MACHINES} for your machines.`, required: true },
+            ...jsonOption,
+          },
+          run: ({ positionals, options }, ctx) =>
+            guard("Transferring the box", async () => {
+              const owner = options.machine ? OPERATOR : threadOf(options.thread, ctx);
+              const to = options.to === TO_YOUR_MACHINES ? OPERATOR : options.to;
+              const answer = await boxes.transfer(owner, positionals.box, to, BY_COMMAND);
+              return options.json ? json({ ...app.view(answer.box), from: answer.from, renamedFrom: answer.renamedFrom, renamedWhy: answer.renamedWhy }) : out(transferWords(answer, "person"));
+            }),
+        }),
+        history: cliCommand({
+          summary: `List the events of a thread's box, or with --machine of one of your machines, newest first: when, what happened, who asked and what ${PRODUCT} recorded. Only the box's holder sees them. --json gives them as recorded.`,
+          positionals: boxPositional,
+          options: { ...threadOption, ...machineOption, ...jsonOption },
+          run: ({ positionals, options }, ctx) =>
+            guard("Reading the box's history", async () => {
+              const owner = options.machine ? OPERATOR : threadOf(options.thread, ctx);
+              const box = await boxes.get(owner, positionals.box);
+              const read = app.boxLog.newestEvents(box.id, null);
+              if (!read) throw new BoxError("failed", `${PRODUCT} could not read its box log, so it cannot list the events of box ${box.name}. bb box doctor says what is wrong with the log.`);
+              const { events } = read;
+              return options.json ? json({ box: box.id, name: box.name, events: [...events].reverse() }) : out(historyText(box, events));
             }),
         }),
         stop: cliCommand({

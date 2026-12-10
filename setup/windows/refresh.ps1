@@ -134,7 +134,6 @@ function Version-Of([scriptblock] $ask) {
   if ("$said" -match '\d+(\.\d+)+') { $Matches[0] }
 }
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-# The agent CLIs, each in a directory of its own on the machine's PATH (#561).
 $tools = 'C:\Program Files\bb-box-tools'
 $versions = @{
   'pwsh' = { & 'C:\Program Files\PowerShell\7\pwsh.exe' -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' }
@@ -145,9 +144,9 @@ $versions = @{
   'llvm' = { & 'C:\Program Files\LLVM\bin\clang.exe' --version }
   'rustup' = { & (Join-Path $env:USERPROFILE '.cargo\bin\rustup.exe') --version }
   'node' = { & 'C:\Program Files\nodejs\node.exe' --version }
-  'claude-code' = { & "$tools\claude\claude.exe" --version }
-  'codex' = { if (Test-Path "$tools\codex\bin\codex-code-mode-host.exe") { & "$tools\codex\bin\codex.exe" --version } }
-  'pi' = { & "$tools\pi\pi.exe" --version }
+  'claude-code' = { if (-not (Test-Path "$tools\claude")) { & (Join-Path $env:USERPROFILE '.local\bin\claude.exe') --version } }
+  'codex' = { $codex = Join-Path $env:LOCALAPPDATA 'Programs\OpenAI\Codex\bin'; if (-not (Test-Path "$tools\codex") -and (Test-Path "$codex\codex-code-mode-host.exe")) { & "$codex\codex.exe" --version } }
+  'pi' = { if (-not (Test-Path "$tools\pi")) { & (Join-Path $env:APPDATA 'npm\pi.cmd') --version } }
   'ffmpeg' = { & "$tools\ffmpeg\ffmpeg.exe" -version }
   'openh264' = { Get-Content "$tools\bb-box-stream\openh264.version" }
 }
@@ -215,12 +214,9 @@ $installers = @{
     Add-MachinePath $to
     if ((& "$to\node.exe" --version) -ne "v$($pin.version)") { throw "node.exe is not $($pin.version)" }
   }
-  'claude-code' = { param($pin, $file) Install-Tool claude $file claude.exe }
-  'codex' = { param($pin, $file)
-    Install-Tool codex $file 'bin\codex.exe'
-    if (-not (Test-Path "$tools\codex\bin\codex-code-mode-host.exe")) { throw 'codex has no bin\codex-code-mode-host.exe' }
-  }
-  'pi' = { param($pin, $file) Install-Tool pi $file pi.exe }
+  'claude-code' = { param($pin, $file) & "$dir\home-tools.ps1" -Name claude-code -File $file -Version $pin.version | ForEach-Object { Step $_ } }
+  'codex' = { param($pin, $file) & "$dir\home-tools.ps1" -Name codex -File $file -Version $pin.version | ForEach-Object { Step $_ } }
+  'pi' = { param($pin, $file) & "$dir\home-tools.ps1" -Name pi -File $file -Version $pin.version | ForEach-Object { Step $_ } }
   # box_record's recorder (059): ffmpeg and ffprobe, from the archive's bin.
   'ffmpeg' = { param($pin, $file)
     Expand-Archive $file -DestinationPath "$dir\ffmpeg" -Force

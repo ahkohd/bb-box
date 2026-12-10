@@ -30,7 +30,7 @@ import { cn } from "@/lib/utils";
 import type { BoxResult, BoxEntry, Contract, DesktopState, MachineEntry, MachinesState, PanelState, SnapshotsTabView } from "../plugin/contract.ts";
 import { SnapshotsTabPanel } from "./snapshots-tab.tsx";
 import type { BoxView } from "../plugin/views.ts";
-import { BOXES_ACTION, EmptyPanel, forThread, hasViewer, IconButton, rememberedLive, message, Notice, OPERATOR, ReleasedNotice, deviceModelOf, RowTitle, boxTitleBadges, systemName, SETTINGS_PATH, StatusDot, StatusLine, type Tone, useLive, useNow, BackControl, IconLink, type BackTo } from "./common.tsx";
+import { BOXES_ACTION, EmptyPanel, forThread, hasViewer, IconButton, rememberedLive, message, Notice, OPERATOR, ReleasedNotice, deviceModelOf, RowTitle, boxTitleBadges, systemName, SETTINGS_PATH, StatusDot, StatusLine, type Tone, useLive, useNow, useStillShown, BackControl, IconLink, type BackTo } from "./common.tsx";
 import { POINTER_NONE } from "../core/pointer.ts";
 import { AgentPointer } from "./agent-pointer.ts";
 import { BoxPointer } from "./box-pointer.ts";
@@ -1703,7 +1703,7 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
     words = "Could not load";
   } else if (released) {
     tone = "off";
-    words = "Released";
+    words = state?.transferredTo ? "Transferred" : "Released";
   } else if (box && !box.display && !box.device) {
     tone = "off";
     words = "No desktop";
@@ -1939,7 +1939,7 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
         {error ? (
           <Notice>{error}</Notice>
         ) : !state ? null : !box ? (
-          <ReleasedNotice name={lastName.current} back={onBack} />
+          <ReleasedNotice name={lastName.current} back={onBack} transferredTo={state.transferredTo ?? null} />
         ) : !box.display && !box.device ? (
           <Notice>{box.name} has no desktop.</Notice>
         ) : box.state === "stopped" ? (
@@ -2167,10 +2167,11 @@ function ScreenChooser({ threadId, action }: { threadId: string; action: ScreenA
   const offered = screenNeighbours(state).filter((box) => action === DESKTOP_ACTION || box.device);
   const screenHere = (box: BoxView): Screen => (action === DEVICE_ACTION || !box.desktop ? "device" : "desktop");
   const only = offered.length === 1 ? offered[0]! : null;
-  const title = !state ? null : only ? screenWord(only, screenHere(only)) : ACTION_TITLES[action];
+  const shown = useStillShown(only, !!state && !offered.length);
+  const title = !state ? null : shown ? screenWord(shown, screenHere(shown)) : ACTION_TITLES[action];
   useRetitleBareTabByWhatItShows(action, title);
   useNow(offered.some((box) => box.state === "acquiring" || box.state === "starting"), 1000);
-  if (only) return <DesktopViewer key={only.id} threadId={threadId} boxId={only.id} newTab screen={screenHere(only)} openScreen={openScreen} />;
+  if (shown) return <DesktopViewer key={shown.id} threadId={threadId} boxId={shown.id} newTab screen={screenHere(shown)} openScreen={openScreen} />;
   const noun = action === DEVICE_ACTION ? "device" : "desktop";
   return (
     <div className="p-4">

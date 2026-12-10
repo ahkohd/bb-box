@@ -390,7 +390,7 @@ test("070 unit 7, section 3: an agent forks its own box into its own thread, nev
   const box = await readyBox(state);
   await state.snapshots.take(COMMAND, box, standing(box), { name: "set up" });
   const agent: Caller = { is: "agent", threadId: THREAD };
-  const runsOn: Standing = { box: { id: box.id, threadId: THREAD }, runsOn: true };
+  const runsOn: Standing = { box: { id: box.id, threadId: THREAD, name: box.name }, runsOn: true };
   assert.match((await rejection(state.snapshots.fork(agent, box, runsOn, "set up"))).message, /That box has no snapshot "set up"/, "on a box it runs on, an agent sees only what it took");
   await state.snapshots.take(agent, box, runsOn, { name: "mine" });
   const own = await rejection(state.snapshots.fork(agent, box, runsOn, "mine"));
@@ -579,7 +579,7 @@ test("070 unit 7 reviews: before box_fork takes a snapshot, the box is checked a
   const box = await readyBox(state);
   await state.snapshots.checkForkOfBox(COMMAND, box, standing(box));
   const agent: Caller = { is: "agent", threadId: THREAD };
-  const runsOn: Standing = { box: { id: box.id, threadId: THREAD }, runsOn: true };
+  const runsOn: Standing = { box: { id: box.id, threadId: THREAD, name: box.name }, runsOn: true };
   assert.equal((await rejection(state.snapshots.checkForkOfBox(agent, box, runsOn))).code, "not_owner");
   assert.equal((await rejection(state.snapshots.checkForkOfBox(agent, box, standing(box), { asMachine: true }))).code, "not_owner");
   state.provider.forkWhy = "The Proxmox token lacks VM.Clone on /pool/bbbox.";

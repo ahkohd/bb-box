@@ -60,6 +60,7 @@ export const TEMPLATE_FILES = [
   "proxmox-lxc/template/guest/finalize.sh",
   "proxmox-lxc/template/guest/image-record.sh",
   "proxmox-lxc/template/guest/install-bb-app.sh",
+  "proxmox-lxc/template/guest/install-home-tools.sh",
   "proxmox-lxc/template/guest/install-tools.sh",
   "proxmox-lxc/template/guest/nvidia-userspace.sh",
   "proxmox-lxc/template/pins.json",

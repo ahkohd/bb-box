@@ -101,7 +101,7 @@ import {
   type SlotKind,
 } from "./device-host.ts";
 import { chooseResize, chooseSize, defaultSize, describeSize, formatMiB, kindSizes, sameMachineSize, sameSize, type SizeRequest } from "./sizes.ts";
-import { BY_OUTSIDE, EVENT_WORDS_BYTES, UNKNOWN_ACTOR, byBbBox, openStop, utf8Prefix, type Actor, type BoxEvent, type BoxEventKind, type BoxLog, type Observation } from "./box-log.ts";
+import { BY_OUTSIDE, EVENT_WORDS_BYTES, UNKNOWN_ACTOR, byBbBox, openStop, utf8Prefix, type Actor, type BoxEvent, type BoxEventKind, type BoxLog, type TransferredAway, type Observation } from "./box-log.ts";
 import { POWER_CHECK_GAP_MS } from "./reach.ts";
 import { forkCapacityWords } from "./snapshot-refusals.ts";
 import { EVERYONE, NONE_SERVES_THREAD, inAcquireOrder, isShared, keptForOthersWords, reservedRank, servesAudience, threadAudience, tiersFor, type Audience } from "./reserved.ts";
@@ -272,6 +272,8 @@ export interface BoxRecord {
   readonly forkFailure?: string | null;
   readonly agentForkFailure?: string | null;
   readonly endToldAt?: number | null;
+  readonly relabelOwed?: { readonly from: string } | null;
+  readonly usersMachine?: boolean;
   readonly device?: BoxDevice | null;
   readonly askedDevice?: ModelName;
   readonly slim?: boolean;
@@ -663,6 +665,8 @@ export interface BoxesDeps {
    */
   reconnecting?(box: BoxRecord): string | null;
   tell?(threadId: string, text: string): Promise<void>;
+  busyWith?(box: BoxRecord): string | null;
+  transferred?(box: BoxRecord, from: string): void;
   logError(operation: string, error: unknown): void;
   /** Records what the sweep did to a guest, and what became of spares, and why. */
   log?(message: string): void;
@@ -700,6 +704,153 @@ function changedParts(from: MachineSize, to: MachineSize | null): SizePart[] {
   if (from.memoryMiB !== to.memoryMiB) parts.push("memory");
   if (from.diskGiB !== null && to.diskGiB !== null && from.diskGiB !== to.diskGiB) parts.push("disk");
   return parts;
+}
+
+export interface TransferAnswer {
+  readonly box: BoxRecord;
+  readonly from: string;
+  readonly renamedFrom: string | null;
+  readonly renamedWhy: RenameReason | null;
+}
+
+export type RenameReason = "name-taken" | "not-a-machine-name";
+
+export function renamedWords(from: string, why: RenameReason, now: Pick<BoxRecord, "name" | "threadId">, holder: (threadId: string) => string = holderWords): string {
+  const because = why === "name-taken" ? `${holder(now.threadId)} already ${now.threadId === OPERATOR ? "have" : "has"} a box of that name` : `${holder(OPERATOR)} take machine names only`;
+  return `It was named ${from}, but ${because}, so it is ${now.name} now.`;
+}
+
+function byCreation(a: BoxRecord, b: BoxRecord): number {
+  return a.createdAt - b.createdAt || a.id.localeCompare(b.id);
+}
+
+function boxIdOfKey(key: string): string {
+  return key.slice(key.lastIndexOf("/") + 1);
+}
+
+function recordedTwice(keys: readonly string[]): Set<string> {
+  const seen = new Set<string>();
+  const twice = new Set<string>();
+  for (const id of keys.map(boxIdOfKey)) (seen.has(id) ? twice : seen).add(id);
+  return twice;
+}
+
+function toReleaseWords(active: readonly unknown[], limit: number): string {
+  const count = active.length - limit + 1;
+  return count === 1 ? "one" : String(count);
+}
+
+function atLimitWords(active: readonly Pick<BoxRecord, "name">[], limit: number): string {
+  const names = active.map((box) => box.name).join(", ");
+  if (active.length > limit) return `has ${active.length} boxes, and the most allowed is ${limit}: ${names}.`;
+  return `already has ${active.length} ${active.length === 1 ? "box" : "boxes"}, the most allowed: ${names}.`;
+}
+
+export function holderWords(threadId: string): string {
+  return threadId === OPERATOR ? "your machines" : `thread ${threadId}`;
+}
+
+export function agentHolderWords(threadId: string): string {
+  return threadId === OPERATOR ? "the user's machines" : `thread ${threadId}`;
+}
+
+export type HandedOverWhen = "before-it-ran" | "after-it-went";
+
+const BEFORE_IT_RAN = " before this could run, so nothing was done.";
+
+function noLongerHeldWords(giver: string): string {
+  return `, so ${holderWords(giver)} no longer ${giver === OPERATOR ? "have" : "has"} it.`;
+}
+
+function holderOption(holder: Pick<BoxRecord, "threadId">): string {
+  return holder.threadId === OPERATOR ? "--machine" : `--thread ${holder.threadId}`;
+}
+
+export function changedHands(box: Pick<BoxRecord, "name" | "threadId">, now: Pick<BoxRecord, "name" | "threadId">, when: HandedOverWhen = "before-it-ran"): ChangedHands {
+  return new ChangedHands({ name: box.name, threadId: box.threadId }, { name: now.name, threadId: now.threadId }, when);
+}
+
+type Holding = Pick<BoxRecord, "name" | "threadId">;
+
+function transferredWords(from: Holding, now: Holding, receiver: string): string {
+  const renamed = now.name === from.name ? "" : ` and renamed ${now.name} there`;
+  return `Box ${from.name} was transferred to ${receiver}${renamed}`;
+}
+
+function changedHandsForPerson(from: Holding, now: Holding, when: HandedOverWhen): string {
+  const named = now.name === from.name ? "" : ` and the name ${now.name}`;
+  return `${transferredWords(from, now, holderWords(now.threadId))}${when === "before-it-ran" ? BEFORE_IT_RAN : noLongerHeldWords(from.threadId)} To act on it, run the command again with ${holderOption(now)}${named}.`;
+}
+
+function changedHandsForAgent(from: Holding, now: Holding, when: HandedOverWhen): string {
+  const ask = now.threadId === OPERATOR ? "Ask the user, who holds it now." : `Ask thread ${now.threadId} to do it.`;
+  return `${transferredWords(from, now, agentHolderWords(now.threadId))}${when === "before-it-ran" ? BEFORE_IT_RAN : ", so this thread no longer has it."} ${ask}`;
+}
+
+const OPEN_FROM_THE_BOXES_PAGE = "Open it from the Boxes page.";
+const OPEN_FROM_YOUR_MACHINES = "Open it from the Boxes page, under Machines.";
+const TRY_AGAIN_FROM_THE_BOXES_PAGE = "Try again from the Boxes page.";
+
+export function changedHandsForPanel(error: ChangedHands, holders: { readonly giver: string; readonly receiver: string }): string {
+  const { from, now, when } = error;
+  if (when === "before-it-ran") return `${transferredWords(from, now, holders.receiver)}${BEFORE_IT_RAN} ${TRY_AGAIN_FROM_THE_BOXES_PAGE}`;
+  const gone = `, so ${holders.giver} no longer ${from.threadId === OPERATOR ? "have" : "has"} it.`;
+  return `${transferredWords(from, now, holders.receiver)}${gone} ${now.threadId === OPERATOR ? OPEN_FROM_YOUR_MACHINES : OPEN_FROM_THE_BOXES_PAGE}`;
+}
+
+const TRANSFER_HOLDS: readonly (readonly [(box: BoxRecord) => boolean, string])[] = [
+  [(box) => box.state === "acquiring", "is being acquired"],
+  [(box) => box.state === "starting", "is starting"],
+  [(box) => box.state === "stopping", "is stopping"],
+  [(box) => box.resize?.state === "resizing", "is being resized"],
+  [(box) => !!box.restoring, "is being restored from a snapshot"],
+  [(box) => box.image?.state === "running", "is running its image's script"],
+  [(box) => box.enrol.state === "enrolling", "is joining BB as a machine"],
+  [(box) => box.userspaceUpdate?.state === "updating", "is having its GPU userspace updated"],
+];
+
+const HAS_WORK_IN_PROGRESS = `has ${PRODUCT} work in progress, such as a start, a stop or a snapshot`;
+
+function heldWords(box: Pick<BoxRecord, "name" | "threadId">, doing: string): BoxError {
+  return new BoxError("try_again", `Box ${box.name} ${doing}, so it stays with ${holderWords(box.threadId)} for now. Try again once that is done. Commands running in the box do not stop a transfer.`);
+}
+
+function transferRefusal(box: BoxRecord, to: string): BoxError | null {
+  if (box.threadId === SPARES) return new BoxError("unsupported", `Box ${box.name} is a spare, which no one holds until an acquire claims it. Acquire a box for the thread instead.`);
+  if (box.role === "machine") return new BoxError("unsupported", `Box ${box.name} is thread ${box.threadId}'s own BB machine, which BB removes with the thread, so it cannot change hands. Acquire a box for the other thread instead.`);
+  if (to === SPARES) return new BoxError("invalid_value", `A box goes to a thread or to your machines, not to the spares.`, `A box goes to a thread or to the user's machines, not to the spares.`);
+  if (to === box.threadId) return new BoxError("invalid_value", `Box ${box.name} is held by ${holderWords(to)} already.`);
+  if (box.state === "releasing") {
+    const releasing = `Box ${box.name} is being released, so it cannot change hands.`;
+    if (to === OPERATOR) return new BoxError("released", `${releasing} Acquire another of your machines instead.`, releasing);
+    return new BoxError("released", `${releasing} Thread ${to} can acquire a box of its own instead.`);
+  }
+  if (box.state === "gone") return new BoxError("released", `Box ${box.name}'s guest was deleted outside ${PRODUCT}, so there is nothing to transfer. Release it instead.`);
+  if (box.state === "failed") return new BoxError("released", `Box ${box.name} failed, so there is nothing to transfer. Release it, and acquire another.`);
+  if (to === OPERATOR && !box.capabilities.enrol) {
+    const cannot = `A ${box.kindLabel} box cannot become a BB machine, so it cannot be one of`;
+    return new BoxError("unsupported", `${cannot} your machines.`, `${cannot} the user's machines.`);
+  }
+  return null;
+}
+
+const FROM_A_THREAD = [`Use it with box_run, box_copy and the other box tools, and release it with box_release when you are done.`, `It is released when this thread is archived or deleted.`];
+
+const FROM_THE_USERS_MACHINES = [
+  `Use it with box_run, box_copy and the other box tools.`,
+  `It is one of the user's machines. Releasing it deletes it and its disk, so ask the user before you release it.`,
+  `It is also released, disk and all, when this thread is archived or deleted.`,
+];
+
+function receivedWords(answer: TransferAnswer): string {
+  const { box } = answer;
+  const renamed = answer.renamedFrom ? `, renamed from ${answer.renamedFrom} as this thread has a box of that name` : "";
+  return [
+    `This thread now holds box ${box.name} (${box.kindLabel})${renamed}, transferred from ${agentHolderWords(answer.from)}.`,
+    `Its disk, running processes and snapshots are as they were.`,
+    ...(box.usersMachine ? FROM_THE_USERS_MACHINES : FROM_A_THREAD),
+    ...(box.guest?.endsAt === undefined ? [] : [endsAtWords(box, box.guest.endsAt)]),
+  ].join(" ");
 }
 
 export function forgetRefusal(box: Pick<BoxRecord, "name" | "backendLabel">): BoxError {
@@ -765,6 +916,18 @@ export class BoxError extends Error {
 
 export class ReleaseWaits extends BoxError {}
 
+export class ChangedHands extends BoxError {
+  readonly from: Holding;
+  readonly now: Holding;
+  readonly when: HandedOverWhen;
+  constructor(from: Holding, now: Holding, when: HandedOverWhen) {
+    super("not_found", changedHandsForPerson(from, now, when), changedHandsForAgent(from, now, when));
+    this.from = from;
+    this.now = now;
+    this.when = when;
+  }
+}
+
 export const RELEASE_OR_DELETE_KEPT = "Release it again, or release it and delete what you kept.";
 
 /** #choose finding no offer for a box, with the backends that had no room: only their spares give room (#282). */
@@ -818,6 +981,10 @@ export function isActive(box: BoxRecord): boolean {
 }
 
 export const END_NOTICE_MS = 3600_000;
+
+function endsAtWords(box: Pick<BoxRecord, "backendLabel">, endsAt: number): string {
+  return `It ends at ${new Date(endsAt).toISOString().slice(0, 16).replace("T", " ")} UTC, as ${box.backendLabel} does not let a machine live longer. Copy out what you need before then.`;
+}
 
 export function endingWords(box: Pick<BoxRecord, "name" | "kindLabel" | "backendLabel">, endsAt: number, now: number): string {
   const minutes = Math.max(1, Math.round((endsAt - now) / 60_000));
@@ -1217,7 +1384,8 @@ export class Boxes {
   }
 
   async #forget(box: BoxRecord, how: "released" | "forgotten" = "released"): Promise<void> {
-    await this.#deps.kv.delete(recordKey(box.threadId, box.id));
+    const everyRecord = new Set([recordKey(box.threadId, box.id), ...(await this.#deps.kv.list("box/")).filter((key) => boxIdOfKey(key) === box.id)]);
+    for (const key of everyRecord) await this.#deps.kv.delete(key);
     await this.#deps.kv.delete(indexKey(box.id));
     await this.#forgetGpuPlan(box.id);
     this.#deps.reach?.forget(box.id);
@@ -1262,11 +1430,47 @@ export class Boxes {
   }
 
   async list(threadId: string): Promise<BoxRecord[]> {
-    return this.#load(await this.#deps.kv.list(`box/${threadId}/`));
+    return this.#heldOnly(await this.#load(await this.#deps.kv.list(`box/${threadId}/`)));
   }
 
   async all(): Promise<BoxRecord[]> {
-    return this.#load(await this.#deps.kv.list("box/"));
+    const keys = await this.#deps.kv.list("box/");
+    const twice = recordedTwice(keys);
+    const loaded = await this.#load(keys);
+    const boxes = twice.size ? await this.#heldOnly(loaded, (box) => twice.has(box.id)) : loaded;
+    const moved = await this.#movedWhileListed(keys, loaded);
+    return moved.length ? [...boxes, ...moved].sort(byCreation) : boxes;
+  }
+
+  async #movedWhileListed(keys: readonly string[], loaded: readonly BoxRecord[]): Promise<BoxRecord[]> {
+    const read = new Set(loaded.map((box) => box.id));
+    const unread = [...new Set(keys.map(boxIdOfKey))].filter((id) => !read.has(id));
+    const found = await Promise.all(unread.map((id) => this.find(id)));
+    return found.filter((box): box is BoxRecord => !!box);
+  }
+
+  async #heldOnly(boxes: BoxRecord[], mayBeLeft: (box: BoxRecord) => boolean = () => true): Promise<BoxRecord[]> {
+    const left = await Promise.all(boxes.map((box) => mayBeLeft(box) && this.#leftBehind(box)));
+    return boxes.filter((_, at) => !left[at]);
+  }
+
+  async #leftBehind(box: Pick<BoxRecord, "threadId" | "id">): Promise<boolean> {
+    const holder = await this.#deps.kv.get<string>(indexKey(box.id));
+    return !!holder && holder !== box.threadId && !!(await this.#deps.kv.get<BoxRecord>(recordKey(holder, box.id)));
+  }
+
+  async #dropLeftBehind(): Promise<void> {
+    const keys = await this.#deps.kv.list("box/");
+    const twice = recordedTwice(keys);
+    for (const key of keys.filter((one) => twice.has(boxIdOfKey(one)))) {
+      const box = await this.#deps.kv.get<BoxRecord>(key);
+      if (!box || this.#work.has(box.id) || !(await this.#leftBehind(box))) continue;
+      await this.#chain(box.id, async () => {
+        if (!(await this.#leftBehind(box))) return;
+        await this.#deps.kv.delete(key);
+        this.#deps.log?.(`Deleted the record of box ${box.name} (${box.id}) that ${holderWords(box.threadId)} kept after a transfer stopped short. It is held by ${holderWords((await this.#deps.kv.get<string>(indexKey(box.id)))!)}.`);
+      });
+    }
   }
 
   /**
@@ -1284,7 +1488,7 @@ export class Boxes {
     return boxes
       .filter((box): box is BoxRecord => !!box)
       .map((box) => this.#current(box))
-      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+      .sort(byCreation);
   }
 
   backendSilence(backendId: string): BackendSilence | null {
@@ -1307,10 +1511,30 @@ export class Boxes {
     for (const threadId of threads) this.#deps.notify(threadId);
   }
 
+  async #stillHeld(box: BoxRecord): Promise<BoxRecord> {
+    const current = await this.#read(box.threadId, box.id);
+    if (current) return current;
+    const now = await this.find(box.id);
+    if (now && now.threadId !== box.threadId) throw changedHands(box, now);
+    return box;
+  }
+
   /** A box by ID alone. */
   async find(boxId: string): Promise<BoxRecord | null> {
     const threadId = await this.#deps.kv.get<string>(indexKey(boxId));
     return threadId ? this.#read(threadId, boxId) : null;
+  }
+
+  async #transferredAwayBy(threadId: string, ref: string): Promise<BoxError | null> {
+    let transferred: TransferredAway | null = null;
+    try {
+      transferred = this.#deps.events?.transferredAway?.(threadId, ref) ?? null;
+    } catch (error) {
+      this.#deps.logError("box log", error);
+    }
+    if (!transferred) return null;
+    const now = await this.find(transferred.box);
+    return now && now.threadId !== threadId ? changedHands({ name: transferred.name, threadId }, now, "after-it-went") : null;
   }
 
   /** A thread's box by ID or friendly name. */
@@ -1318,6 +1542,8 @@ export class Boxes {
     const boxes = await this.list(threadId);
     const box = boxes.find((candidate) => candidate.id === ref) ?? boxes.find((candidate) => candidate.name === ref);
     if (!box) {
+      const refusal = await this.#transferredAwayBy(threadId, ref);
+      if (refusal) throw refusal;
       const names = boxes.map((candidate) => candidate.name).join(", ");
       throw new BoxError("not_found", `This thread has no box "${ref}".${names ? ` Its boxes are: ${names}.` : " It has no boxes."}`);
     }
@@ -1605,10 +1831,7 @@ export class Boxes {
         const existing = await this.list(input.threadId);
         const active = existing.filter((box) => isActive(box) && box.role === "box");
         if (owned && general.perThreadLimit !== null && active.length >= general.perThreadLimit) {
-          throw new BoxError(
-            "limit_reached",
-            `This thread already has ${active.length} boxes, the most allowed: ${active.map((box) => box.name).join(", ")}. Release one first.`,
-          );
+          throw new BoxError("limit_reached", `This thread ${atLimitWords(active, general.perThreadLimit)} Release ${toReleaseWords(active, general.perThreadLimit)} first.`);
         }
         const taken = new Set(existing.filter((box) => box.state !== "gone").map((box) => box.name));
         if (input.name !== undefined && taken.has(input.name)) throw new BoxError("invalid_name", `There is a machine called ${input.name} already.`);
@@ -1760,7 +1983,7 @@ export class Boxes {
     const yours = request.threadId === OPERATOR;
     const active = existing.filter((box) => isActive(box) && box.role === "box");
     if (!yours && ownedByThread(request.threadId) && general.perThreadLimit !== null && active.length >= general.perThreadLimit) {
-      throw new BoxError("limit_reached", `This thread already has ${active.length} boxes, the most allowed: ${active.map((box) => box.name).join(", ")}. Release one first.`);
+      throw new BoxError("limit_reached", `This thread ${atLimitWords(active, general.perThreadLimit)} Release ${toReleaseWords(active, general.perThreadLimit)} first.`);
     }
     const taken = new Set(existing.filter((box) => box.state !== "gone").map((box) => box.name));
     if (request.name !== undefined && taken.has(request.name)) throw new BoxError("invalid_name", `There is a ${yours ? "machine" : "box"} called ${request.name} already${yours ? "" : " in this thread"}.`);
@@ -2430,6 +2653,10 @@ export class Boxes {
         .catch((error) => this.#deps.logError("relabel", error));
       if (renamed) this.#waitFor(box.id, relabel);
     }
+    this.#machineRenamed(box);
+  }
+
+  #machineRenamed(box: BoxRecord): void {
     const { claimed, reconnect } = this.#deps;
     if (!box.enrol.hostId || !claimed) return;
     void claimed(box).then(
@@ -3088,13 +3315,17 @@ export class Boxes {
 
   /** Every release starts here, and logs why: who asked, or what bb-box needed. */
   async #release(box: BoxRecord, why: string, who: Actor = byBbBox(why)): Promise<BoxRecord | null> {
-    this.#resizing.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
-    this.#updating.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
     const marked = await this.update(box, (current) => ({
       state: "releasing",
       releaseRequestedAt: current.releaseRequestedAt ?? this.#now(),
     }));
-    if (!marked) return null;
+    if (!marked) {
+      const now = await this.find(box.id);
+      if (now && now.threadId !== box.threadId) throw changedHands(box, now);
+      return null;
+    }
+    this.#resizing.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
+    this.#updating.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
     this.#deps.log?.(`Releasing ${describeBox(box)}: ${why}.`);
     this.#event(marked, "release-asked", who, { backend: marked.backendLabel, state: box.state });
     this.#acquiring.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
@@ -3177,6 +3408,99 @@ export class Boxes {
     return null;
   }
 
+  async transfer(from: string, ref: string, to: string, who: Actor = UNKNOWN_ACTOR): Promise<TransferAnswer> {
+    const box = await this.get(from, ref);
+    const refused = transferRefusal(box, to);
+    if (refused) throw refused;
+    const doing = this.#transferHold(box) ?? (this.#work.has(box.id) ? HAS_WORK_IN_PROGRESS : null);
+    if (doing) throw heldWords(box, doing);
+    const general = await this.#deps.general();
+    const moved = await this.#chain(box.id, async () => {
+      const handed = await this.#lockedPair(from, to, () => this.#handOver(box, to, general, who));
+      this.#deps.transferred?.(handed.box, from);
+      return { ...handed, box: await this.#payRelabel(handed.box) };
+    });
+    this.#machineRenamed(moved.box);
+    if (ownedByThread(to)) void this.#deps.tell?.(to, receivedWords(moved)).catch((error) => this.#deps.logError("tell a thread it holds a box", error));
+    return moved;
+  }
+
+  #lockedPair<T>(one: string, other: string, task: () => Promise<T>): Promise<T> {
+    const [first, second] = [one, other].sort();
+    return this.#locked(first!, () => this.#locked(second!, task));
+  }
+
+  async #receiverProject(box: BoxRecord, to: string): Promise<string | null> {
+    if (!ownedByThread(to)) return null;
+    const { state } = await this.#ask(to);
+    if (state === "ended") throw new BoxError("invalid_value", `Thread ${to} is archived or deleted, so it cannot take box ${box.name}. Name a thread that is still open.`);
+    if (state === "missing") throw new BoxError("invalid_value", `BB has no thread ${to}. Name the thread by its ID, as bb thread list shows it.`);
+    if (state === "unknown") throw new BoxError("try_again", `BB could not say whether thread ${to} is open, so box ${box.name} stays where it is. Try again in a moment.`);
+    const projectOf = this.#deps.projectOf;
+    if (!projectOf) return null;
+    try {
+      return await projectOf(to);
+    } catch (error) {
+      throw new BoxError("try_again", `BB could not say which project thread ${to} is in, so box ${box.name} stays where it is. Try again in a moment. ${sentence(describeError(error, "Asking BB"))}`);
+    }
+  }
+
+  #transferHold(box: BoxRecord): string | null {
+    const held = TRANSFER_HOLDS.find(([holds]) => holds(box));
+    if (held) return held[1];
+    if (this.#reconnects.has(box.id)) return "is reconnecting to BB";
+    return this.#deps.busyWith?.(box) ?? null;
+  }
+
+  async #handOver(box: BoxRecord, to: string, general: GeneralConfig, who: Actor): Promise<TransferAnswer> {
+    const current = await this.#read(box.threadId, box.id);
+    if (!current) {
+      const now = await this.find(box.id);
+      if (now) throw changedHands(box, now);
+      throw new BoxError("released", `Box ${box.name} was released before this could run, so nothing was transferred.`);
+    }
+    const refused = transferRefusal(current, to);
+    if (refused) throw refused;
+    const doing = this.#transferHold(current);
+    if (doing) throw heldWords(current, doing);
+    const projectId = await this.#receiverProject(current, to);
+    if (!this.serves(current.backend, ownedByThread(to) ? threadAudience(projectId) : EVERYONE)) {
+      throw new BoxError("unsupported", `${current.backendLabel} is kept for certain projects, and thread ${to} is not in one of them, so box ${current.name} cannot go there. Ask the user.`);
+    }
+    const held = await this.list(to);
+    const active = held.filter((other) => isActive(other) && other.role === "box");
+    if (ownedByThread(to) && current.role === "box" && general.perThreadLimit !== null && active.length >= general.perThreadLimit) {
+      throw new BoxError("limit_reached", `Thread ${to} ${atLimitWords(active, general.perThreadLimit)} It can release ${toReleaseWords(active, general.perThreadLimit)} first, or the user can raise the limit in ${PRODUCT}'s settings.`);
+    }
+    const taken = new Set(held.filter((other) => other.state !== "gone").map((other) => other.name));
+    const renamedWhy: RenameReason | null = taken.has(current.name) ? "name-taken" : to === OPERATOR && !isMachineName(current.name) ? "not-a-machine-name" : null;
+    const keepsName = renamedWhy === null;
+    const name = keepsName ? current.name : generateName(await this.#liveNames(taken), this.#random);
+    const relabelOwed = this.#deps.backends.get(current.backend)?.relabel && current.guest ? { from: current.relabelOwed?.from ?? current.name } : (current.relabelOwed ?? null);
+    const usersMachine = to !== OPERATOR && (current.threadId === OPERATOR || !!current.usersMachine);
+    const written = await this.#write({ ...current, threadId: to, projectId, name, endToldAt: null, relabelOwed, usersMachine });
+    await this.#deps.kv.set(indexKey(written.id), to);
+    await this.#deps.kv.delete(recordKey(current.threadId, current.id));
+    this.#deps.notify(current.threadId);
+    const renamed = renamedWhy ? ` ${renamedWords(current.name, renamedWhy, { name, threadId: to })}` : "";
+    this.#event(current, "transferred", who, { words: `From ${holderWords(current.threadId)} to ${holderWords(to)}.${renamed}` });
+    this.#deps.log?.(`Transferred box ${name} (${written.id}) from ${holderWords(current.threadId)} to ${holderWords(to)}.`);
+    return { box: written, from: current.threadId, renamedFrom: keepsName ? null : current.name, renamedWhy };
+  }
+
+  async #payRelabel(box: BoxRecord): Promise<BoxRecord> {
+    const owed = box.relabelOwed;
+    const backend = this.#deps.backends.get(box.backend);
+    if (!owed || !backend?.relabel || !box.guest) return box;
+    try {
+      await backend.relabel(box.guest, identity(box, await this.#size(box)), owed.from);
+    } catch (error) {
+      this.#deps.logError(`relabel box ${box.name} for ${holderWords(box.threadId)}`, error);
+      return box;
+    }
+    return (await this.update(box, (current) => (current.relabelOwed?.from === owed.from ? { relabelOwed: null } : {}))) ?? box;
+  }
+
   async forget(threadId: string, ref: string, who: Actor = UNKNOWN_ACTOR): Promise<void> {
     const box = await this.get(threadId, ref);
     if (this.#deps.backends.get(box.backend)) throw forgetRefusal(box);
@@ -3256,7 +3580,7 @@ export class Boxes {
   }
 
   async #stop(box: BoxRecord, signal?: AbortSignal, who: Actor = UNKNOWN_ACTOR): Promise<BoxRecord> {
-    const current = await this.#stamped((await this.#read(box.threadId, box.id)) ?? box, signal);
+    const current = await this.#stamped(await this.#stillHeld(box), signal);
     const { stop } = this.#stopStart(current);
     if (current.state === "stopped") return current;
     this.#require(current, "ready");
@@ -3316,7 +3640,7 @@ export class Boxes {
 
   /** start(), in the box's chain. */
   async #start(box: BoxRecord, signal?: AbortSignal, hostRestart = false, who: Actor = UNKNOWN_ACTOR): Promise<BoxRecord> {
-    const current = await this.#stamped((await this.#read(box.threadId, box.id)) ?? box, signal);
+    const current = await this.#stamped(await this.#stillHeld(box), signal);
     const { start } = this.#stopStart(current, hostRestart);
     if (current.state === "ready") return current;
     this.#require(current, "stopped");
@@ -3357,7 +3681,7 @@ export class Boxes {
 
   async #afterStart(moved: BoxRecord, signal?: AbortSignal): Promise<BoxRecord> {
     if (moved.state === "ready") await this.#markIdentityAgain(moved, signal);
-    const started = await this.#readUserspaceOrLog(moved, signal, true);
+    const started = await this.#readUserspaceOrLog(moved.state === "ready" ? await this.#payRelabel(moved) : moved, signal, true);
     if (started.state === "ready" && started.restoredAt) {
       await this.#enrol(started, { restored: true }).catch((error) => this.#deps.logError("enrol", error));
       return (await this.#read(started.threadId, started.id)) ?? started;
@@ -3439,7 +3763,7 @@ export class Boxes {
       throw new BoxError("unsupported", `${box.backendLabel} cannot resize its ${box.kind} boxes, so box ${box.name} keeps its size.`);
     }
     {
-      const stamped = await this.#stamped((await this.#read(box.threadId, box.id)) ?? box, options.signal);
+      const stamped = await this.#stamped(await this.#stillHeld(box), options.signal);
       const current = stamped.resize?.state === "resizing" && (queued || !this.#work.has(stamped.id)) ? await this.#settledResize(backend, stamped, queued, options.signal) : stamped;
       const sizes = kindSizes(current.kind, (await this.#deps.general()).sizes);
       const resizing = current.kind === box.kind ? resizingOfBox : backend.resizing?.(current.kind);
@@ -3841,7 +4165,7 @@ export class Boxes {
   }
 
   async #updateUserspace(box: BoxRecord, options: UserspaceUpdateOptions): Promise<UserspaceUpdateAnswer> {
-    let current = await this.#stamped((await this.#read(box.threadId, box.id)) ?? box, options.signal);
+    let current = await this.#stamped(await this.#stillHeld(box), options.signal);
     const name = current.name;
     if (!hasGpuPart(current.kind)) throw new BoxError("unsupported", `Box ${name} is a ${current.kind} box, which has no NVIDIA userspace. ${PRODUCT} changed nothing.`);
     if (!holdsCard(recordedGpu(current))) throw new BoxError("unsupported", `Box ${name} has no GPU, so nothing in it uses NVIDIA's userspace. ${PRODUCT} changed nothing.`);
@@ -4544,6 +4868,8 @@ export class Boxes {
     let resumed = 0;
     let guarded = 0;
 
+    await this.#dropLeftBehind().catch((error) => this.#deps.logError("sweep", error));
+
     // First, as at the first start after an upgrade: this install's ID goes on
     // the guests of its boxes from before install IDs, which held() and the
     // backends' checks look for (018).
@@ -4572,6 +4898,12 @@ export class Boxes {
         if (state === "ending") {
           waiting++;
           this.#deps.log?.(`Kept ${describeBox(box)}: BB says its thread ended, and the next sweep releases it if BB says so again. BB's answer: ${said}.`);
+        }
+        if (box.relabelOwed && box.state === "ready") {
+          await this.#chain(box.id, async () => {
+            const current = await this.#read(box.threadId, box.id);
+            if (current?.state === "ready") await this.#payRelabel(current);
+          });
         }
         if (box.state === "failed" && box.fork && box.guest) {
           await this.#chain(box.id, () => this.#retryForkCleanup(box));

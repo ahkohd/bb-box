@@ -203,7 +203,7 @@ const pluginSdkApp = {
         { get: (known, name) => known[name] ?? (() => {}) },
       ),
       experimental_icons: { register() {} },
-      experimental_sidebarFooter: { register: () => () => {} },
+      experimental_sidebarFooter: { register: () => ({ open() {} }) },
     });
     return slots;
   },
