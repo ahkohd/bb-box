@@ -18,6 +18,8 @@ import type { BbBox } from "./setup.ts";
 import { adminText, boxDetail, historyText, transferWords, TO_YOUR_MACHINES, joinAgainWords, dockerText, kindResizeText, kindSnapshotText, resizeText, boxLine, configText, doctorText, idleWords, imageLine, ownImageLines, movedText, problemsText, startingWords, tryText, userspaceFixLine, versionsText } from "./views.ts";
 import { listensOnEveryAddress, reachableUrl, setupDocker, type ListenOffer } from "./setup-docker.ts";
 import { monitorCommands } from "./monitor-cli.ts";
+import { boxStats, DEFAULT_DAYS, statsText, StatsRefusal } from "./stats.ts";
+import { STATS_GROUPS, STATS_UNITS } from "../core/stats-report.ts";
 import { configCommands } from "./config-cli.ts";
 import { snapshotCommands } from "./snapshot-cli.ts";
 import { gpuCommands } from "./gpu-cli.ts";
@@ -468,6 +470,29 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               if (!read) throw new BoxError("failed", `${PRODUCT} could not read its box log, so it cannot list the events of box ${box.name}. bb box doctor says what is wrong with the log.`);
               const { events } = read;
               return options.json ? json({ box: box.id, name: box.name, events: [...events].reverse() }) : out(historyText(box, events));
+            }),
+        }),
+        stats: cliCommand({
+          summary: `How you used boxes over time: for thread boxes, your machines and spares apart, the boxes made, how many failed, box hours, the most running at once, the median time to ready, and where history starts. By default the last ${DEFAULT_DAYS} days by day, in the BB machine's time zone, with weeks from Monday. Days, weeks, threads, models and most at once with a filter or group are kept about 400 days; before that, stats are kept by month. --json gives the same as the Stats view reads.`,
+          options: {
+            since: { type: "string", description: `The first day, as YYYY-MM-DD, or all for all history. Defaults to ${DEFAULT_DAYS - 1} days before --until.` },
+            until: { type: "string", description: "The last day, as YYYY-MM-DD. Defaults to today." },
+            by: { type: "enum", values: STATS_UNITS, description: "One row for each day, week, month or year. Defaults to day." },
+            group: { type: "enum", values: STATS_GROUPS, description: "Split each row by OS, kind, backend, project, size, thread or the asking agent's model." },
+            backend: { type: "string", description: "Only boxes from this backend, by its ID or name from bb box kinds." },
+            os: { type: "string", description: "Only boxes of this OS: linux, macos, windows, ios or android." },
+            project: { type: "string", description: "Only boxes of this project, by its name or ID." },
+            ...jsonOption,
+          },
+          run: ({ options }) =>
+            guard("Reading box stats", async () => {
+              try {
+                const report = await boxStats({ boxLog: app.boxLog, backends: () => app.backendViews(), projects: () => app.projects() }, options);
+                return options.json ? json(report) : out(statsText(report));
+              } catch (error) {
+                if (error instanceof StatsRefusal) throw new PluginCliError(error.message, { code: "invalid_input", hint: `For example: bb box stats ${error.hint}` });
+                throw error;
+              }
             }),
         }),
         stop: cliCommand({

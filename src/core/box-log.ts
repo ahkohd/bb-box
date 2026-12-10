@@ -114,10 +114,16 @@ function endedSentence(words: string): string {
 }
 
 const WHAT_NAMES_WHO: ReadonlySet<BoxEventKind> = new Set(["gone"]);
+const FOUND_WHAT: Readonly<Partial<Record<BoxEventKind, string>>> = { stopped: "Found stopped", started: "Found running" };
 
-export function eventSentence(event: Pick<BoxEvent, "kind" | "words">, by: string | null): string {
+export function foundBy(event: Pick<BoxEvent, "kind" | "by" | "observed">): boolean {
+  return event.by.is === "bb-box" && event.observed !== null && event.observed !== undefined && FOUND_WHAT[event.kind] !== undefined;
+}
+
+export function eventSentence(event: Pick<BoxEvent, "kind" | "words"> & Partial<Pick<BoxEvent, "by" | "observed">>, by: string | null): string {
+  const what = event.by && foundBy({ kind: event.kind, by: event.by, observed: event.observed }) ? FOUND_WHAT[event.kind]! : EVENT_WHAT[event.kind];
   const who = by && !WHAT_NAMES_WHO.has(event.kind) ? ` ${by}` : "";
-  return `${EVENT_WHAT[event.kind]}${who}.${event.words ? ` ${endedSentence(event.words)}` : ""}`;
+  return `${what}${who}.${event.words ? ` ${endedSentence(event.words)}` : ""}`;
 }
 
 export type ObservedState = "running" | "stopped" | "gone" | "unknown";
@@ -225,6 +231,7 @@ export interface LastStop {
   readonly at: number;
   readonly by: Actor | null;
   readonly asked: boolean;
+  readonly found?: boolean;
 }
 
 export interface LastFailed {
@@ -303,7 +310,7 @@ function lastStart(of: (kind: BoxEventKind) => BoxEvent | undefined): LastStart 
 function lastStop(of: (kind: BoxEventKind) => BoxEvent | undefined): LastStop | null {
   const stop = newest([of("stopped"), of("stopped-unasked")]);
   if (!stop) return null;
-  return { at: stop.at, by: known(stop.by), asked: stop.kind === "stopped" };
+  return { at: stop.at, by: known(stop.by), asked: stop.kind === "stopped", ...(foundBy(stop) ? { found: true } : {}) };
 }
 
 function lastFailed(of: (kind: BoxEventKind) => BoxEvent | undefined): LastFailed | null {

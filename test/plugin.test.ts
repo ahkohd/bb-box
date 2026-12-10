@@ -8845,3 +8845,30 @@ test("bb box snapshot delete, keep and fork of a box the thread transferred say 
   assert.equal(listed.exitCode, 0, listed.stderr);
   assert.match(listed.stdout ?? "", /"a-snap"/);
 });
+
+test("bb box stats gives box stats as text and JSON, the panel's stats RPC gives the same JSON, and box history shows no event's facts (115)", async (t) => {
+  const { harness, app, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  await tool("box_acquire", {});
+  const box = await only(app);
+  assert.ok(app.boxLog.latest(box.id, ["made"])?.facts, "the made event keeps its facts for box stats");
+
+  const history = JSON.parse((await harness.behavior.runCli(["history", box.name, "--thread", THREAD, "--json"])).stdout ?? "{}") as { events: Record<string, unknown>[] };
+  assert.ok(history.events.length > 0);
+  assert.ok(history.events.every((each) => !("facts" in each)), "bb box history --json shows no facts");
+  const page = (await harness.behavior.callRpc("boxEvents", { box: box.id })) as Record<string, unknown>[];
+  assert.ok(page.length > 0 && page.every((each) => !("facts" in each)), "the panel's events show no facts");
+
+  const text = await harness.behavior.runCli(["stats"]);
+  assert.equal(text.exitCode, 0, text.stderr);
+  assert.match(text.stdout ?? "", /^Box stats from .+, by day\. Days are in .+\.\n\nThread boxes\nDay +Made/);
+  assert.match(text.stdout ?? "", /\nAll time +1 +0 /);
+  const asJson = JSON.parse((await harness.behavior.runCli(["stats", "--json", "--by", "month", "--group", "os"])).stdout ?? "{}") as { by: string; holders: { holder: string; allTime: { made: number }; periods: { groups: { key: string; label: string }[] }[] }[] };
+  assert.equal(asJson.by, "month");
+  assert.deepEqual(asJson.holders.map((each) => [each.holder, each.allTime.made]), [["threads", 1], ["machines", 0], ["spares", 0]]);
+  assert.deepEqual(asJson.holders[0]!.periods.at(-1)!.groups.map((group) => [group.key, group.label]), [["linux", "Linux"]]);
+  const viaRpc = await harness.behavior.callRpc("stats", { by: "month", group: "os" });
+  assert.deepEqual(JSON.parse(JSON.stringify(viaRpc)).holders, asJson.holders);
+  const refused = await harness.behavior.runCli(["stats", "--until", "10/12/2026"]);
+  assert.notEqual(refused.exitCode, 0);
+});

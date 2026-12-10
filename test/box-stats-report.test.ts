@@ -1,0 +1,179 @@
+import "./check-test-machine.mjs";
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { BY_COMMAND, type BoxEvent, type BoxEventKind, type BoxFacts } from "../src/core/box-log.ts";
+import { OPERATOR, SPARES } from "../src/core/boxes.ts";
+import { parseDayKey } from "../src/core/calendar.ts";
+import { statsReport, type StatsQuery, type StatsTotals } from "../src/core/stats-report.ts";
+import { openBoxFiles } from "../src/plugin/attached-files.ts";
+import { BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
+import { boxStats, statsText } from "../src/plugin/stats.ts";
+import { tempDir } from "./helpers.ts";
+import { storage } from "./box-files.ts";
+
+const THREAD = "thr_one";
+const HOUR = 60 * 60_000;
+const DAY = 24 * HOUR;
+const at = (text: string) => Date.parse(text);
+const day = (text: string) => parseDayKey(text)!;
+
+const FACTS: BoxFacts = { backend: "fake", kind: "linux", os: "linux", size: { cores: 2, memoryMiB: 4096, diskGiB: 20, gpu: "none" }, thread: THREAD, project: "prj_one", from: "cold" };
+
+function event(box: string, when: number, kind: BoxEventKind, more: Partial<BoxEvent> = {}): BoxEvent {
+  return { box, thread: THREAD, name: "amber-fox", at: when, kind, by: BY_COMMAND, ...more };
+}
+
+function world(timeZone = "UTC", lifeCap?: number) {
+  const source = storage(tempDir("box-stats-report"));
+  const files = openBoxFiles(source, { log: BOX_LOG_MIGRATIONS, history: [] });
+  const clock = { now: 0 };
+  const log = new BoxLogStore({ file: files.log, now: () => clock.now, timeZone: () => timeZone, ...(lifeCap !== undefined ? { lifeCap } : {}) });
+  const made = (box: string, when: number, facts: Partial<BoxFacts> = {}, readyAfter = 30_000) => {
+    log.record(event(box, when, "made", { thread: facts.thread ?? THREAD, power: "running", facts: { ...FACTS, ...facts } }));
+    log.record(event(box, when + readyAfter, "ready", { thread: facts.thread ?? THREAD }));
+  };
+  const released = (box: string, when: number, thread = THREAD) => log.record(event(box, when, "released", { thread, power: "none" }));
+  const query = (more: Partial<StatsQuery> = {}): StatsQuery => ({ from: "all", to: day("2026-12-10"), by: "month", group: null, filters: {}, ...more });
+  const report = (more: Partial<StatsQuery> = {}) => statsReport(log.statsData(), query(more), clock.now, timeZone);
+  const rows = () => source.handle().prepare("SELECT month, holder, os, project, time_zone, made, box_ms FROM boxlog.box_months ORDER BY month, holder").all() as { month: string; holder: string; os: string; project: string; time_zone: string; made: number; box_ms: number }[];
+  return { log, clock, made, released, report, rows, source };
+}
+
+const threads = (report: ReturnType<ReturnType<typeof world>["report"]>) => report.holders.find((each) => each.holder === "threads")!;
+const hours = (totals: StatsTotals) => totals.boxHours;
+
+test("a machine running for two years is counted once: the month fold cuts its stretch at a month boundary and remembers how far it folded (115)", () => {
+  const w = world();
+  w.made("bxkept", at("2025-01-15T00:00:00Z"), { thread: OPERATOR, project: null }, 0);
+  w.clock.now = at("2026-12-10T00:00:00Z");
+  const before = w.report();
+  w.log.prune(new Set(["bxkept"]));
+  const folded = w.rows();
+  assert.deepEqual(folded[0], { month: "2025-01", holder: "machines", os: "linux", project: "", time_zone: "UTC", made: 1, box_ms: 17 * DAY });
+  assert.equal(folded.at(-1)!.month, "2025-10", "whole months up to 400 days ago are folded");
+  assert.equal(w.log.lives(0, Number.MAX_SAFE_INTEGER).spans[0]!.start, at("2025-11-01T00:00:00Z"), "the stretch is cut at the month boundary");
+  w.clock.now += DAY;
+  w.log.prune(new Set(["bxkept"]));
+  assert.deepEqual(w.rows(), folded, "a second fold adds nothing");
+  w.clock.now -= DAY;
+  const after = w.report();
+  const machines = (report: typeof after) => report.holders.find((each) => each.holder === "machines")!;
+  assert.equal(machines(after).allTime.boxHours, machines(before).allTime.boxHours);
+  assert.equal(machines(after).allTime.boxHours, Math.round(((at("2026-12-10T00:00:00Z") - at("2025-01-15T00:00:00Z")) / HOUR) * 100) / 100);
+  assert.equal(machines(after).allTime.made, 1, "made once");
+  assert.equal(after.history.livesFrom, "2025-11-01");
+});
+
+test("the month fold saves the time zone it folded in, and cuts at that zone's month boundaries (115)", () => {
+  const w = world("Pacific/Auckland");
+  w.made("bxone", at("2025-01-31T00:00:00Z"), {}, 0);
+  w.released("bxone", at("2025-01-31T12:00:00Z"));
+  w.clock.now = at("2026-12-10T00:00:00Z");
+  w.log.prune(new Set());
+  assert.deepEqual(
+    w.rows().map((row) => [row.month, row.time_zone, row.box_ms / HOUR]),
+    [
+      ["2025-01", "Pacific/Auckland", 11],
+      ["2025-02", "Pacific/Auckland", 1],
+    ],
+    "11:00 UTC on 31 January is midnight on 1 February in Auckland",
+  );
+  assert.deepEqual(w.log.lives(0, Number.MAX_SAFE_INTEGER).lives, [], "the ended life is folded away");
+});
+
+test("past the cap of lives, the fold takes whole months early, and stats still count them by month (115)", () => {
+  const w = world("UTC", 2);
+  w.made("bxa", at("2026-09-02T00:00:00Z"));
+  w.released("bxa", at("2026-09-02T02:00:00Z"));
+  w.made("bxb", at("2026-10-05T00:00:00Z"));
+  w.released("bxb", at("2026-10-05T03:00:00Z"));
+  w.made("bxc", at("2026-11-05T00:00:00Z"));
+  w.released("bxc", at("2026-11-05T01:00:00Z"));
+  w.made("bxrun", at("2026-12-01T00:00:00Z"));
+  w.clock.now = at("2026-12-10T00:00:00Z");
+  w.log.prune(new Set(["bxrun"]));
+  assert.deepEqual(w.log.lives(0, Number.MAX_SAFE_INTEGER).lives.map((each) => each.box).sort(), ["bxc", "bxrun"]);
+  assert.deepEqual(w.rows().map((row) => row.month), ["2026-09", "2026-10"]);
+  const report = w.report();
+  assert.equal(report.history.livesFrom, "2026-11-01");
+  assert.deepEqual(threads(report).periods.map((period) => [period.start, period.totals.made, hours(period.totals)]), [
+    ["2026-09-01", 1, 2],
+    ["2026-10-01", 1, 3],
+    ["2026-11-01", 1, 1],
+    ["2026-12-01", 1, 216],
+  ]);
+  const days = w.report({ by: "day", from: day("2026-09-01") });
+  assert.equal(threads(days).periods[0]!.start, "2026-11-01", "days start where lives do");
+  assert.match(statsText(days), /Before 1 November 2026, box stats are kept by month only/);
+});
+
+test("the month fold keeps the most running at once by holder and across holders, and not with a filter (115)", () => {
+  const w = world();
+  w.made("bxa", at("2025-03-01T00:00:00Z"), {}, 0);
+  w.made("bxb", at("2025-03-01T01:00:00Z"), {}, 0);
+  w.made("bxm", at("2025-03-01T01:30:00Z"), { thread: OPERATOR, project: null }, 0);
+  for (const box of ["bxa", "bxb"]) w.released(box, at("2025-03-01T05:00:00Z"));
+  w.released("bxm", at("2025-03-01T05:00:00Z"), OPERATOR);
+  w.clock.now = at("2026-12-10T00:00:00Z");
+  w.log.prune(new Set());
+  const peaks = w.source.handle().prepare("SELECT holder, peak FROM boxlog.box_month_peaks WHERE month = '2025-03' ORDER BY holder").all();
+  assert.deepEqual(peaks, [
+    { holder: "all", peak: 3 },
+    { holder: "machines", peak: 1 },
+    { holder: "threads", peak: 2 },
+  ]);
+  const march = (report: ReturnType<typeof w.report>) => threads(report).periods.find((period) => period.start === "2025-03-01")!;
+  const report = w.report();
+  assert.equal(march(report).totals.peak, 2);
+  assert.equal(report.peakAcrossHolders.find((each) => each.start === "2025-03-01")!.peak, 3);
+  assert.equal(march(w.report({ filters: { os: "linux" } })).totals.peak, null, "peaks with a filter are not kept past lives");
+  const grouped = march(w.report({ group: "thread" }));
+  assert.deepEqual(grouped.groups!.map((group) => [group.key, group.label, group.totals.made]), [[null, "Not known", 2]], "threads are not kept past lives");
+});
+
+test("stats count a spare as made for the spares and a claim as made from a spare for threads, with failed acquires and times to ready by origin (115)", () => {
+  const w = world();
+  w.made("bxcold", at("2026-12-01T10:00:00Z"), {}, 40_000);
+  w.made("bxcold2", at("2026-12-01T11:00:00Z"), {}, 60_000);
+  w.released("bxcold", at("2026-12-01T12:00:00Z"));
+  w.made("bxspare", at("2026-12-01T09:00:00Z"), { thread: SPARES, project: null }, 20_000);
+  w.log.record(event("bxspare", at("2026-12-02T10:00:00Z"), "made", { power: "running", facts: { ...FACTS, from: "spare", waitedMs: 3_000 } }));
+  w.log.record(event("bxfail", at("2026-12-03T10:00:00Z"), "made", { power: "running", facts: FACTS }));
+  w.log.record(event("bxfail", at("2026-12-03T10:01:00Z"), "acquire-failed", { power: "none" }));
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  const report = w.report({ from: day("2026-12-01"), by: "week" });
+  assert.deepEqual(report.holders.map((each) => each.holder), ["threads", "machines", "spares"]);
+  assert.equal(report.from, "2026-11-30", "weeks start on Monday");
+  const totals = threads(report).totals;
+  assert.equal(totals.made, 4);
+  assert.deepEqual(totals.from, { cold: 3, spare: 1, warm: 0, fork: 0 });
+  assert.deepEqual(totals.failed, { acquires: 1, starts: 0, releases: 0 });
+  assert.deepEqual(totals.ready.cold, { count: 2, medianSeconds: 40, p90Seconds: 60 });
+  assert.deepEqual(totals.ready.spare, { count: 1, medianSeconds: 3, p90Seconds: 3 });
+  assert.deepEqual(totals.cost, []);
+  assert.equal("unpricedHours" in totals, false);
+  const spares = report.holders.find((each) => each.holder === "spares")!.totals;
+  assert.deepEqual([spares.made, spares.from.cold, spares.ready.cold?.medianSeconds], [1, 1, 20]);
+  assert.equal(report.history.startsAt, "2026-12-01T09:00:00.000Z");
+  assert.deepEqual(report.notShared, []);
+});
+
+test("bb box stats defaults to the last 30 days by day, takes names for backends and projects, and refuses a date it cannot read (115)", async () => {
+  const w = world("Europe/London");
+  w.made("bxone", at("2026-12-09T10:00:00Z"));
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  const sources = { boxLog: w.log, backends: () => [{ id: "fake", label: "Fake host" }], projects: async () => [{ id: "prj_one", name: "Garden" }], now: () => w.clock.now };
+  const report = await boxStats(sources, {});
+  assert.deepEqual([report.from, report.to, report.by, report.timeZone, threads(report).periods.length], ["2026-11-11", "2026-12-10", "day", "Europe/London", 30]);
+  const filtered = await boxStats(sources, { backend: "Fake host", project: "garden", group: "project" });
+  assert.deepEqual(filtered.filters, { backend: "fake", project: "prj_one" });
+  assert.deepEqual(threads(filtered).periods.at(-2)!.groups!.map((group) => group.label), ["Garden"]);
+  await assert.rejects(boxStats(sources, { since: "last week" }), /--since takes a date as YYYY-MM-DD/);
+  const text = statsText(report);
+  assert.match(text, /^Box stats from 11 November 2026 to 10 December 2026, by day\. Days are in Europe\/London\.$/m);
+  assert.match(text, /^Thread boxes\nDay +Made +Failed +Box hours +Most at once +Median ready \(cold, spare\) +Cost$/m);
+  assert.match(text, /^9 December 2026 +1 +0 +14\.0 +1 +30 s, - +-$/m);
+  assert.match(text, /^All time +1 +0 +26\.0 +1 +30 s, - +-$/m);
+  assert.match(text, /^Most running at once, across all three$/m);
+  assert.match(text, /History starts on 9 December 2026\.\nCost is not counted yet\.$/);
+});

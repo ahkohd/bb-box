@@ -202,7 +202,7 @@ export function headline(box: BoxView, now: number, titles: ThreadTitles): Headl
       const stop = box.log?.lastStop;
       if (!stop) return { tone: "off", words: "Stopped", detail: [] };
       const by = actorWords(stop.by, titles);
-      return { tone: "off", words: "Stopped", detail: [[`${ago(stop.at, now)}, ${dayAndClock(stop.at, now)}`, by].filter(Boolean).join(", ")] };
+      return { tone: "off", words: "Stopped", detail: [[`${ago(stop.at, now)}, ${dayAndClock(stop.at, now)}`, stop.found && by ? `found stopped ${by}` : by].filter(Boolean).join(", ")] };
     }
     case "failed": {
       const failedAt = box.log?.lastStart?.failedAt ?? null;

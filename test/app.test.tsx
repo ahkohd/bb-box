@@ -873,6 +873,9 @@ function server(initial: BoxView[], options: { projects?: { id: string; name: st
     "files.names": () => ({ error: "This box has no shell, so its files cannot be read." }),
     "monitor.history": () => null,
     boxEvents: ({ box: id }) => (boxes.some((candidate) => candidate.id === id) ? (options.events ?? []) : []),
+    stats: () => {
+      throw new Error("The panel has no Stats view yet.");
+    },
   };
   return { handlers, changes, asked, copyInBox, operations, receipts, transferBox };
 }

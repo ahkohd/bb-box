@@ -1,0 +1,390 @@
+import { BOX_ORIGINS, type BoxOrigin, type FactSize } from "./box-log.ts";
+import { emptyBins, mostAtOnce, sizeKey } from "./box-months.ts";
+import { madeEntries, readyBin, READY_BIN_SECONDS, type BoxLife, type BoxSpan, type Holder, type MadeEntry, type MonthRow, type StatsData } from "./box-stats.ts";
+import { civilOf, dayKey, nextPeriod, parseMonthKey, periodOf, startOfCivil, type CivilDate, type PeriodUnit } from "./calendar.ts";
+
+export const STATS_GROUPS = ["os", "kind", "backend", "project", "size", "thread", "model"] as const;
+export type StatsGroup = (typeof STATS_GROUPS)[number];
+export const STATS_UNITS = ["day", "week", "month", "year"] as const;
+export const HOLDERS: readonly Holder[] = ["threads", "machines", "spares"];
+const ONLY_IN_LIVES: ReadonlySet<StatsGroup> = new Set(["thread", "model"]);
+const FINE_UNITS: ReadonlySet<PeriodUnit> = new Set(["day", "week"]);
+
+export interface StatsFilters {
+  readonly backend?: string;
+  readonly os?: string;
+  readonly project?: string;
+}
+
+export interface StatsQuery {
+  readonly from: CivilDate | "all";
+  readonly to: CivilDate;
+  readonly by: PeriodUnit;
+  readonly group: StatsGroup | null;
+  readonly filters: StatsFilters;
+}
+
+export interface ReadyFigures {
+  readonly count: number;
+  readonly medianSeconds: number | null;
+  readonly p90Seconds: number | null;
+}
+
+export interface StatsTotals {
+  readonly made: number;
+  readonly from: Readonly<Record<BoxOrigin, number>>;
+  readonly failed: { readonly acquires: number; readonly starts: number; readonly releases: number };
+  readonly boxHours: number;
+  readonly backfilledHours: number;
+  readonly peak: number | null;
+  readonly ready: Partial<Record<BoxOrigin, ReadyFigures>>;
+  readonly cost: readonly { readonly currency: string; readonly amount: number; readonly estimated: boolean }[];
+}
+
+export interface StatsGroupRow {
+  readonly key: string | null;
+  readonly label: string;
+  readonly totals: StatsTotals;
+}
+
+export interface StatsPeriod {
+  readonly start: string;
+  readonly totals: StatsTotals;
+  readonly groups?: readonly StatsGroupRow[];
+}
+
+export interface HolderStats {
+  readonly holder: Holder;
+  readonly totals: StatsTotals;
+  readonly allTime: StatsTotals;
+  readonly periods: readonly StatsPeriod[];
+}
+
+export interface StatsReport {
+  readonly from: string;
+  readonly to: string;
+  readonly by: PeriodUnit;
+  readonly group: StatsGroup | null;
+  readonly timeZone: string;
+  readonly filters: StatsFilters;
+  readonly history: { readonly startsAt: string | null; readonly completeFrom: string | null; readonly livesFrom: string | null };
+  readonly holders: readonly HolderStats[];
+  readonly peakAcrossHolders: readonly { readonly start: string; readonly peak: number | null }[];
+  readonly notShared: readonly never[];
+}
+
+export interface StatsLabels {
+  readonly os?: (os: string) => string;
+  readonly kind?: (kind: string) => string;
+  readonly backend?: (backend: string) => string;
+  readonly project?: (project: string) => string;
+  readonly thread?: (thread: string) => string;
+  readonly size?: (size: FactSize) => string;
+}
+
+export const NOT_KNOWN = "Not known";
+
+interface Span {
+  readonly start: number;
+  readonly end: number;
+}
+
+interface Tally {
+  made: number;
+  from: Record<BoxOrigin, number>;
+  failed: { acquires: number; starts: number; releases: number };
+  boxMs: number;
+  backfilledMs: number;
+  readyMs: Partial<Record<BoxOrigin, number[]>>;
+  readyBins: Partial<Record<BoxOrigin, number[]>>;
+  peakKnown: boolean;
+  monthPeak: number;
+  stretches: Span[];
+}
+
+function newTally(): Tally {
+  return {
+    made: 0,
+    from: Object.fromEntries(BOX_ORIGINS.map((origin) => [origin, 0])) as Record<BoxOrigin, number>,
+    failed: { acquires: 0, starts: 0, releases: 0 },
+    boxMs: 0,
+    backfilledMs: 0,
+    readyMs: {},
+    readyBins: {},
+    peakKnown: true,
+    monthPeak: 0,
+    stretches: [],
+  };
+}
+
+const HOUR_MS = 60 * 60_000;
+const round = (value: number, places: number) => Math.round(value * 10 ** places) / 10 ** places;
+
+function nearestRank(sorted: readonly number[], share: number): number {
+  return sorted[Math.max(0, Math.ceil(share * sorted.length) - 1)]!;
+}
+
+function binSeconds(index: number): number {
+  const upper = READY_BIN_SECONDS[index]!;
+  return Number.isFinite(upper) ? upper : READY_BIN_SECONDS[index - 1]!;
+}
+
+function fromBins(bins: readonly number[], share: number): number {
+  const total = bins.reduce((sum, count) => sum + count, 0);
+  let seen = 0;
+  for (let index = 0; index < bins.length; index++) {
+    seen += bins[index]!;
+    if (seen >= Math.ceil(share * total)) return binSeconds(index);
+  }
+  return binSeconds(bins.length - 1);
+}
+
+export function readyFigures(values: readonly number[], bins: readonly number[] | undefined): ReadyFigures {
+  const binned = bins?.reduce((sum, count) => sum + count, 0) ?? 0;
+  if (!binned) {
+    if (!values.length) return { count: 0, medianSeconds: null, p90Seconds: null };
+    const sorted = [...values].sort((a, b) => a - b);
+    return { count: values.length, medianSeconds: round(nearestRank(sorted, 0.5) / 1000, 1), p90Seconds: round(nearestRank(sorted, 0.9) / 1000, 1) };
+  }
+  const all = [...bins!];
+  for (const value of values) all[readyBin(value)]!++;
+  return { count: binned + values.length, medianSeconds: fromBins(all, 0.5), p90Seconds: fromBins(all, 0.9) };
+}
+
+function totalsOf(tally: Tally): StatsTotals {
+  const ready: Partial<Record<BoxOrigin, ReadyFigures>> = {};
+  for (const origin of BOX_ORIGINS) {
+    const values = tally.readyMs[origin] ?? [];
+    const bins = tally.readyBins[origin];
+    if (values.length || bins?.some(Boolean)) ready[origin] = readyFigures(values, bins);
+  }
+  return {
+    made: tally.made,
+    from: tally.from,
+    failed: tally.failed,
+    boxHours: round(tally.boxMs / HOUR_MS, 2),
+    backfilledHours: round(tally.backfilledMs / HOUR_MS, 2),
+    peak: tally.peakKnown ? Math.max(tally.monthPeak, mostAtOnce(tally.stretches)) : null,
+    ready,
+    cost: [],
+  };
+}
+
+interface Items {
+  readonly entries: { readonly entry: MadeEntry; readonly keyed: Keyed }[];
+  readonly spans: { readonly span: BoxSpan; readonly keyed: Keyed; readonly end: number }[];
+}
+
+interface Window {
+  readonly key: string;
+  readonly start: number;
+  readonly end: number;
+  readonly first: CivilDate;
+}
+
+function windowsOf(from: CivilDate, to: CivilDate, by: PeriodUnit, timeZone: string): Window[] {
+  const windows: Window[] = [];
+  const last = startOfCivil(to, timeZone);
+  for (let at = periodOf(from, by); startOfCivil(at, timeZone) <= last; at = nextPeriod(at, by)) {
+    windows.push({ key: dayKey(at), start: startOfCivil(at, timeZone), end: startOfCivil(nextPeriod(at, by), timeZone), first: at });
+  }
+  return windows;
+}
+
+function monthInWindow(month: string, window: Window, by: PeriodUnit): boolean {
+  const start = parseMonthKey(month);
+  if (by === "month") return start.year === window.first.year && start.month === window.first.month;
+  if (by === "year") return start.year === window.first.year;
+  return false;
+}
+
+interface Keyed {
+  readonly os: string | null;
+  readonly kind: string | null;
+  readonly backend: string | null;
+  readonly size: BoxLife["size"];
+  readonly project: string | null;
+  readonly thread: string | null;
+  readonly model: string | null;
+}
+
+function groupKey(keyed: Keyed, group: StatsGroup): string | null {
+  return group === "size" ? sizeKey(keyed.size) || null : keyed[group];
+}
+
+function matches(keyed: Keyed, filters: StatsFilters): boolean {
+  return (filters.backend === undefined || keyed.backend === filters.backend) && (filters.os === undefined || keyed.os === filters.os) && (filters.project === undefined || keyed.project === filters.project);
+}
+
+function labelOf(group: StatsGroup, key: string | null, keyed: Keyed | null, labels: StatsLabels): string {
+  if (key === null) return NOT_KNOWN;
+  switch (group) {
+    case "size":
+      return keyed?.size && labels.size ? labels.size(keyed.size) : key;
+    case "model":
+      return key;
+    default:
+      return labels[group]?.(key) ?? key;
+  }
+}
+
+function entryKeyed(life: BoxLife, entry: MadeEntry): Keyed {
+  return { os: life.os, kind: life.kind, backend: life.backend, size: life.size, project: entry.project, thread: entry.thread, model: entry.model };
+}
+
+function spanKeyed(life: BoxLife, span: BoxSpan): Keyed {
+  return { os: life.os, kind: life.kind, backend: life.backend, size: life.size, project: span.project, thread: span.thread, model: span.holder === "spares" ? null : life.model };
+}
+
+function monthKeyed(row: MonthRow): Keyed {
+  return { os: row.os, kind: row.kind, backend: row.backend, size: row.size, project: row.project, thread: null, model: null };
+}
+
+function addEntry(tally: Tally, entry: MadeEntry): void {
+  tally.made++;
+  if (entry.from) tally.from[entry.from]++;
+  if (entry.failedAcquire) tally.failed.acquires++;
+  tally.failed.starts += entry.failedStarts;
+  tally.failed.releases += entry.failedReleases;
+  if (entry.from && entry.readyMs !== null && !entry.failedAcquire) (tally.readyMs[entry.from] ??= []).push(entry.readyMs);
+}
+
+function addSpan(tally: Tally, span: BoxSpan, start: number, end: number): void {
+  if (end <= start) return;
+  tally.boxMs += end - start;
+  if (span.backfilled) tally.backfilledMs += end - start;
+  tally.stretches.push({ start, end });
+}
+
+function addMonth(tally: Tally, row: MonthRow, peaksKept: boolean, peak: number | undefined): void {
+  tally.made += row.made;
+  for (const origin of BOX_ORIGINS) tally.from[origin] += row.from[origin];
+  tally.failed.acquires += row.failed.acquires;
+  tally.failed.starts += row.failed.starts;
+  tally.failed.releases += row.failed.releases;
+  tally.boxMs += row.boxMs;
+  tally.backfilledMs += row.backfilledMs;
+  for (const [origin, bins] of Object.entries(row.ready) as [BoxOrigin, number[]][]) {
+    const into = (tally.readyBins[origin] ??= emptyBins());
+    bins.forEach((count, index) => (into[index]! += count));
+  }
+  if (!peaksKept) tally.peakKnown = false;
+  else tally.monthPeak = Math.max(tally.monthPeak, peak ?? 0);
+}
+
+function earliest(data: StatsData): number | null {
+  const times = [
+    ...data.lives.map((life) => life.madeAt ?? life.claimedAt ?? life.readyAt ?? life.endedAt ?? life.seenAt),
+    ...data.spans.map((span) => span.start),
+  ];
+  const fromLives = times.length ? Math.min(...times) : null;
+  const firstMonth = data.months[0];
+  const fromMonths = firstMonth ? startOfCivil(parseMonthKey(firstMonth.month), firstMonth.timeZone) : null;
+  return fromLives === null ? fromMonths : fromMonths === null ? fromLives : Math.min(fromLives, fromMonths);
+}
+
+export function statsReport(data: StatsData, query: StatsQuery, now: number, timeZone: string, labels: StatsLabels = {}): StatsReport {
+  const startsAt = earliest(data);
+  const from = query.from === "all" ? (startsAt === null ? query.to : civilOf(startsAt, timeZone)) : query.from;
+  const livesFrom = data.livesFrom ?? null;
+  const windows = windowsOf(from, query.to, query.by, timeZone).filter((window) => !FINE_UNITS.has(query.by) || livesFrom === null || window.end > livesFrom);
+  const filtered = query.filters.backend !== undefined || query.filters.os !== undefined || query.filters.project !== undefined;
+  const lifeOf = new Map(data.lives.map((life) => [life.box, life]));
+  const entries = data.lives.flatMap((life) => madeEntries(life).filter((entry) => entry.at >= (life.foldedTo ?? -Infinity)).map((entry) => ({ entry, keyed: entryKeyed(life, entry) }))).filter(({ keyed }) => matches(keyed, query.filters));
+  const spans = data.spans
+    .flatMap((span) => {
+      const life = lifeOf.get(span.box);
+      return life ? [{ span, keyed: spanKeyed(life, span), end: span.end ?? now }] : [];
+    })
+    .filter(({ keyed }) => matches(keyed, query.filters));
+  const all: Items = { entries, spans };
+  const inWindow: Items[] = windows.map(() => ({ entries: [], spans: [] }));
+  const windowAt = (at: number): number => {
+    let low = 0;
+    let high = windows.length - 1;
+    let found = -1;
+    while (low <= high) {
+      const middle = (low + high) >> 1;
+      if (windows[middle]!.start <= at) {
+        found = middle;
+        low = middle + 1;
+      } else high = middle - 1;
+    }
+    return found >= 0 && at < windows[found]!.end ? found : -1;
+  };
+  for (const item of entries) {
+    const index = windowAt(item.entry.at);
+    if (index >= 0) inWindow[index]!.entries.push(item);
+  }
+  for (const item of spans) {
+    for (let index = Math.max(0, windowAt(item.span.start)); index < windows.length && windows[index]!.start < Math.min(item.end, now); index++) {
+      if (windows[index]!.end > item.span.start) inWindow[index]!.spans.push(item);
+    }
+  }
+  const peakOf = new Map(data.peaks.map((peak) => [`${peak.month}|${peak.holder}`, peak.peak]));
+  const peaksKept = !filtered;
+
+  const tallyFor = (items: Items, holder: Holder | null, start: number, end: number, monthsIn: (month: string) => boolean, group: string | null | undefined, monthPeaks = peaksKept && group === undefined): Tally => {
+    const tally = newTally();
+    const inGroup = (keyed: Keyed) => group === undefined || groupKey(keyed, query.group!) === group;
+    for (const { entry, keyed } of items.entries) {
+      if ((holder === null || entry.holder === holder) && entry.at >= start && entry.at < end && inGroup(keyed)) addEntry(tally, entry);
+    }
+    for (const { span, keyed, end: spanEnd } of items.spans) {
+      if ((holder === null || span.holder === holder) && inGroup(keyed)) addSpan(tally, span, Math.max(span.start, start), Math.min(spanEnd, end, now));
+    }
+    const months = data.months.filter((row) => monthsIn(row.month) && (holder === null || row.holder === holder) && matches(monthKeyed(row), query.filters));
+    const groupedMonths = group === undefined ? months : ONLY_IN_LIVES.has(query.group!) ? (group === null ? months : []) : months.filter((row) => groupKey(monthKeyed(row), query.group!) === group);
+    for (const row of groupedMonths) addMonth(tally, row, monthPeaks, undefined);
+    const touched = new Set(data.months.filter((row) => monthsIn(row.month)).map((row) => row.month));
+    for (const month of touched) {
+      if (!monthPeaks) tally.peakKnown = false;
+      else tally.monthPeak = Math.max(tally.monthPeak, peakOf.get(`${month}|${holder ?? "all"}`) ?? 0);
+    }
+    return tally;
+  };
+
+  const groupsOf = (items: Items, holder: Holder, window: Window, monthsIn: (month: string) => boolean): StatsGroupRow[] => {
+    const group = query.group!;
+    const keys = new Map<string | null, Keyed>();
+    for (const { entry, keyed } of items.entries) if (entry.holder === holder) keys.set(groupKey(keyed, group), keyed);
+    for (const { span, keyed } of items.spans) if (span.holder === holder) keys.set(groupKey(keyed, group), keyed);
+    for (const row of data.months) if (row.holder === holder && monthsIn(row.month) && matches(monthKeyed(row), query.filters)) keys.set(ONLY_IN_LIVES.has(group) ? null : groupKey(monthKeyed(row), group), monthKeyed(row));
+    return [...keys]
+      .map(([key, keyed]) => ({ key, label: labelOf(group, key, keyed, labels), totals: totalsOf(tallyFor(items, holder, window.start, window.end, monthsIn, key)) }))
+      .sort((a, b) => b.totals.boxHours - a.totals.boxHours || b.totals.made - a.totals.made || a.label.localeCompare(b.label));
+  };
+
+  const range = windows.length ? { start: windows[0]!.start, end: windows.at(-1)!.end } : { start: 0, end: 0 };
+  const monthsInRange = (month: string) => windows.some((window) => monthInWindow(month, window, query.by));
+  const holders: HolderStats[] = HOLDERS.map((holder) => {
+    const periods = windows.map((window, index) => {
+      const monthsIn = (month: string) => monthInWindow(month, window, query.by);
+      const totals = totalsOf(tallyFor(inWindow[index]!, holder, window.start, window.end, monthsIn, undefined));
+      return query.group ? { start: window.key, totals, groups: groupsOf(inWindow[index]!, holder, window, monthsIn) } : { start: window.key, totals };
+    });
+    return {
+      holder,
+      totals: totalsOf(tallyFor(all, holder, range.start, range.end, monthsInRange, undefined)),
+      allTime: totalsOf(tallyFor(all, holder, -Infinity, Infinity, () => true, undefined)),
+      periods,
+    };
+  });
+  const peakAcrossHolders = windows.map((window, index) => ({ start: window.key, peak: totalsOf(tallyFor(inWindow[index]!, null, window.start, window.end, (month) => monthInWindow(month, window, query.by), undefined)).peak }));
+  return {
+    from: windows[0]?.key ?? dayKey(periodOf(from, query.by)),
+    to: dayKey(query.to),
+    by: query.by,
+    group: query.group,
+    timeZone,
+    filters: query.filters,
+    history: {
+      startsAt: startsAt === null ? null : new Date(startsAt).toISOString(),
+      completeFrom: data.backfilledAt === null ? null : new Date(data.backfilledAt).toISOString(),
+      livesFrom: livesFrom !== null ? dayKey(civilOf(livesFrom, timeZone)) : startsAt !== null ? dayKey(civilOf(startsAt, timeZone)) : null,
+    },
+    holders,
+    peakAcrossHolders,
+    notShared: [],
+  };
+}
