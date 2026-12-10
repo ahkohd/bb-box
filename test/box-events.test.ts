@@ -12,6 +12,7 @@ import { REACH_DELAYS_MS, ReachCheck } from "../src/core/reach.ts";
 import { openBoxFiles } from "../src/plugin/attached-files.ts";
 import { BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
 import { FakeBackend } from "./fake-backend.ts";
+import { eventLine } from "../src/plugin/views.ts";
 import { MemoryStorage, tempDir } from "./helpers.ts";
 
 const THREAD = "thr_one";
@@ -523,4 +524,125 @@ test("a claimed spare names who asked for the box, and when it was ready (069)",
   assert.equal(start.first, true);
   assert.ok(start.readyAt !== null);
   assert.match(state.log.latest(box.id, ["made"])?.words ?? "", new RegExp(`Claimed from BB Box's spare boxes, as ${spare!.name}\\.`));
+});
+
+function only(state: ReturnType<typeof world>, boxId: string, kind: BoxEventKind) {
+  const found = state.log.events(boxId).filter((event) => event.kind === kind);
+  assert.equal(found.length, 1, `one ${kind} in ${state.kinds(boxId).join(", ")}`);
+  return found[0]!;
+}
+
+test("an acquire that fails writes acquire-failed once, by who asked, with the error its record keeps and its backend", async () => {
+  const state = world();
+  state.backend.faults.acquire = { at: "started", error: new BackendError("no_capacity", "The host ran out of memory.") };
+  const box = await state.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: BY_PERSON });
+  const failed = await state.boxes.settled(box);
+  assert.equal(failed?.state, "failed");
+  assert.deepEqual(state.kinds(box.id), ["made", "acquire-failed"]);
+  const event = only(state, box.id, "acquire-failed");
+  assert.deepEqual(event.by, BY_PERSON, "by who asked for the box");
+  assert.equal(event.words, failed!.error);
+  assert.equal(event.backend, "Fake host");
+  assert.equal(eventLine(event).replace(/^.* UTC: /, ""), "Acquire failed by you. The host ran out of memory.");
+
+  await state.boxes.update(failed!, () => ({ enrol: { state: "failed", hostId: null, error: "It never joined BB." } }));
+  await state.boxes.sweep();
+  only(state, box.id, "acquire-failed");
+});
+
+test("an acquire cut short by a restart and finished by the next one writes no acquire-failed", async () => {
+  const state = world();
+  state.backend.gate = new Promise(() => {});
+  const box = await state.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: byAgent(THREAD) });
+  for (let i = 0; i < 200 && !(await state.boxes.find(box.id))?.guest; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  const boxes = state.restart();
+  await boxes.sweep();
+  assert.equal((await boxes.settled(box))?.state, "ready");
+  assert.deepEqual(state.kinds(box.id), ["made", "ready"]);
+});
+
+async function stoppedSpare(state: ReturnType<typeof world>): Promise<BoxRecord> {
+  state.general = { ...state.general, enrol: true, spares: { linux: 1 } };
+  writable(state.backend).keepsSession = (kind: string) => kind === "linux";
+  await state.boxes.keepSpares();
+  await state.boxes.idle();
+  for (let i = 0; i < 200 && (await state.boxes.list(SPARES))[0]?.enrol.state !== "enrolled"; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  await state.boxes.keepSpares();
+  await state.boxes.idle();
+  const [spare] = await state.boxes.list(SPARES);
+  assert.equal(spare?.state, "stopped");
+  return spare!;
+}
+
+function enrolling(state: () => ReturnType<typeof world>): Partial<BoxesDeps> {
+  return {
+    enrol: async (box) => {
+      await state().boxes.update(box, () => ({ enrol: { state: "enrolled", hostId: `host-${box.id}`, error: null } }));
+    },
+  };
+}
+
+test("a claimed spare that cannot start writes acquire-failed once, by who asked for the box, with why", async () => {
+  const state: ReturnType<typeof world> = world(enrolling(() => state));
+  const spare = await stoppedSpare(state);
+  writable(state.backend).start = async () => {
+    throw new Error("The host refused to start it.");
+  };
+  const box = await state.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: byAgent(THREAD) });
+  assert.equal(box.id, spare.id, "the spare was claimed");
+  await state.boxes.idle();
+  const event = only(state, box.id, "acquire-failed");
+  assert.deepEqual(event.by, byAgent(THREAD));
+  assert.equal(event.thread, THREAD);
+  assert.match(event.words ?? "", /The host refused to start it/);
+  assert.equal(event.backend, "Fake host");
+});
+
+test("a claimed spare released while it starts writes no acquire-failed", async () => {
+  const state: ReturnType<typeof world> = world(enrolling(() => state));
+  await stoppedSpare(state);
+  let started: () => void = () => {};
+  const starting = new Promise<void>((resolve) => (started = resolve));
+  let refuse: (error: Error) => void = () => {};
+  writable(state.backend).start = () =>
+    new Promise((_, reject) => {
+      refuse = reject;
+      started();
+    });
+  const box = await state.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: byAgent(THREAD) });
+  await starting;
+  const releasing = state.boxes.release(THREAD, box.id, "released with bb box release", BY_COMMAND);
+  for (let i = 0; i < 200 && (await state.boxes.find(box.id))?.state !== "releasing"; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  refuse(new Error("The start was cut short by the release."));
+  await releasing;
+  await state.boxes.idle();
+  assert.ok(!state.kinds(box.id).includes("acquire-failed"), state.kinds(box.id).join(", "));
+});
+
+test("a box whose guest is deleted outside BB Box writes gone once, from outside, with what its backend said", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  await state.backend.release(box.guest!, QUIET);
+  state.setClock(2_000_000);
+  assert.equal((await state.boxes.refresh(THREAD, box.id)).state, "gone");
+  const event = only(state, box.id, "gone");
+  assert.deepEqual(event.by, { is: "outside" });
+  assert.deepEqual(event.observed, { state: "gone", at: 2_000_000, from: "Fake host" });
+  assert.equal(event.backend, "Fake host");
+  assert.equal(event.at, 2_000_000);
+  assert.equal(eventLine(event).replace(/^.* UTC: /, ""), "Deleted outside BB Box.");
+
+  await state.boxes.refresh(THREAD, box.id);
+  await state.boxes.sweep();
+  only(state, box.id, "gone");
+});
+
+test("a stopped box whose guest the sweep finds deleted writes gone", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  await state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  await state.backend.release(box.guest!, QUIET);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "gone");
+  assert.equal(state.kinds(box.id).at(-1), "gone");
 });

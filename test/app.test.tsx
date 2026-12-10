@@ -12951,6 +12951,20 @@ test("a box's page names by its quoted title a thread that only an earlier event
   expect(rows().at(-2)).toBe('Transferred by the agent in the thread "Build the release" to the thread "UI thread".');
 });
 
+test("a box's page says in words that its acquire failed, and that its guest was deleted outside BB Box", async () => {
+  const at = Date.now() - 60 * 60_000;
+  const events: BoxEvent[] = [
+    { seq: 1, box: "box_2", thread: THREAD, name: "bold-heron", at, kind: "acquire-failed", by: { is: "person" }, words: "The host ran out of memory.", backend: "Fake host" },
+    { seq: 2, box: "box_2", thread: THREAD, name: "bold-heron", at: at + 60_000, kind: "gone", by: { is: "outside" }, words: null, observed: { state: "gone", at: at + 60_000, from: "Fake host" }, backend: "Fake host" },
+  ];
+  const { handlers } = server([desktopBox()], { events });
+  const [page] = app.navPanels;
+  const slot = renderSlot(page!, { subPath: "box/box_2" }, { rpc: handlers, pluginId: "bb-box" });
+  const history = await slot.findByRole("region", { name: "History" });
+  const rows = () => within(history).getAllByRole("listitem").map((row) => row.querySelector("p")!.textContent);
+  await waitFor(() => expect(rows()).toEqual(["Deleted outside BB Box.", "Acquire failed by you. The host ran out of memory."]));
+});
+
 test("a box's page names an untitled holder in a transfer by its ID, not as the box's own thread in quotes", async () => {
   const at = Date.now() - 60 * 60_000;
   const events: BoxEvent[] = [{ seq: 1, box: "box_2", thread: THREAD, name: "bold-heron", at, kind: "transferred", by: { is: "person" }, words: `From thread thr_giver to thread ${THREAD}.` }];

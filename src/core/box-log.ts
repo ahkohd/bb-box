@@ -60,6 +60,8 @@ export const BOX_EVENT_KINDS = [
   "identity-reset",
   "enrolled-again",
   "transferred",
+  "acquire-failed",
+  "gone",
 ] as const;
 
 export type BoxEventKind = (typeof BOX_EVENT_KINDS)[number];
@@ -102,6 +104,8 @@ export const EVENT_WHAT: Readonly<Record<BoxEventKind, string>> = {
   "identity-reset": "Identity reset",
   "enrolled-again": "Joined BB again",
   transferred: "Transferred",
+  "acquire-failed": "Acquire failed",
+  gone: `Deleted outside ${PRODUCT}`,
 };
 
 function endedSentence(words: string): string {
@@ -109,8 +113,11 @@ function endedSentence(words: string): string {
   return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
 }
 
+const WHAT_NAMES_WHO: ReadonlySet<BoxEventKind> = new Set(["gone"]);
+
 export function eventSentence(event: Pick<BoxEvent, "kind" | "words">, by: string | null): string {
-  return `${EVENT_WHAT[event.kind]}${by ? ` ${by}` : ""}.${event.words ? ` ${endedSentence(event.words)}` : ""}`;
+  const who = by && !WHAT_NAMES_WHO.has(event.kind) ? ` ${by}` : "";
+  return `${EVENT_WHAT[event.kind]}${who}.${event.words ? ` ${endedSentence(event.words)}` : ""}`;
 }
 
 export type ObservedState = "running" | "stopped" | "gone" | "unknown";
