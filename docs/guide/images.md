@@ -61,7 +61,7 @@ The pins move each week. Every Monday at 04:00 UTC, a GitHub workflow runs `npm 
 
 The repository must let GitHub Actions create pull requests. In its Settings, open Actions, then General, and select "Allow GitHub Actions to create and approve pull requests". Without it, the workflow pushes `pins/weekly` but cannot open the pull request, and fails.
 
-The job that pushes applies only changes to the pin files, the apt snapshot and `docs/reference`. It refuses any other change, and pushes nothing.
+The job that pushes applies the patch, then checks what it changed. Every changed file must already exist, keep its mode, and be a pin file, the apt snapshot or a page in `docs/reference`. Otherwise, or when the patch changes nothing, it refuses and pushes nothing. It also keeps the pull request's title, commit message and body to printable ASCII, and writes `(at)` for `@`, so the pull request mentions no one.
 
 After a pins pull request is merged and BB Box updated, Windows and Android images are rebuilt with the new pins that night or the next. So they are rebuilt about weekly, rather than monthly. Windows images install the pins as they are, and Android images carry the Linux tools, so both take each new pin.
 

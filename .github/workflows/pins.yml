@@ -104,10 +104,15 @@ jobs:
           if [ ! -s "$PATCH" ]; then
             exit 0
           fi
+          refuse() {
+            stop=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+            echo "::stop-commands::$stop"
+            printf '%s\n' "$1"
+            echo "::$stop::"
+            echo "::error::The patch from the resolve job creates, deletes, renames or changes the mode of a file, changes a file other than the pins and docs/reference, or changes nothing, so nothing was pushed. Check the resolve job's log."
+            exit 1
+          }
           allowed() {
-            case "$1" in
-              *..* | *" => "* | \"*) return 1 ;;
-            esac
             while IFS= read -r entry; do
               case "$entry" in
                 "") ;;
@@ -119,19 +124,22 @@ jobs:
           ALLOWED_PATHS
             return 1
           }
-          summary=$(git apply --summary "$PATCH")
-          paths=$(git apply --numstat "$PATCH" | cut -f 3-)
-          refused=$(printf '%s\n' "$paths" | while IFS= read -r path; do allowed "$path" || printf '%s\n' "$path"; done)
-          if [ -z "$summary" ] && [ -n "$paths" ] && [ -z "$refused" ]; then
-            echo "The patch changes only the pins and the reference."
-            exit 0
+          if ! applied=$(git apply --index "$PATCH" 2>&1); then
+            refuse "$applied"
           fi
-          stop=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-          echo "::stop-commands::$stop"
-          printf '%s\n' "$summary" "$refused"
-          echo "::$stop::"
-          echo "::error::The patch from the resolve job creates, deletes, renames or changes the mode of a file, or changes a file other than the pins and docs/reference, so nothing was pushed. Check the resolve job's log."
-          exit 1
+          if git diff --cached --quiet; then
+            refuse "The patch stages no change."
+          fi
+          refused=$(git diff --cached --raw --no-renames | while IFS=$'\t' read -r meta path; do
+            read -r old new _ _ status <<<"$meta"
+            if [ "$status" != M ] || [ "$old" != ":$new" ] || ! allowed "$path"; then
+              printf '%s\n' "$meta $path"
+            fi
+          done)
+          if [ -n "$refused" ]; then
+            refuse "$refused"
+          fi
+          echo "The patch changes only the pins and the reference."
       - name: Install gh at its Linux pin
         run: |
           set -- $(jq -r '.tools[] | select(.name == "gh" and .arch == "x86_64") | "\(.url) \(.sha256)"' setup/proxmox-lxc/template/pins.json)
@@ -140,6 +148,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/gh"
           tar -xzf "$RUNNER_TEMP/gh.tar.gz" -C "$RUNNER_TEMP/gh" --strip-components 1
           echo "$RUNNER_TEMP/gh/bin" >> "$GITHUB_PATH"
+      - name: Keep the pull request's text to printable ASCII, mentioning no one
+        run: |
+          for name in title.txt commit.txt body.md; do
+            file="$RUNNER_TEMP/pins-proposal/$name"
+            if [ -f "$file" ]; then
+              LC_ALL=C tr -cd '\11\12\40-\176' < "$file" | sed 's/@/(at)/g' > "$file.ascii"
+              mv "$file.ascii" "$file"
+            fi
+          done
       - name: Push the branch and open or update its pull request
         run: |
           PROPOSAL="$RUNNER_TEMP/pins-proposal"
@@ -151,7 +168,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"
-          git apply --index "$PROPOSAL/pins.patch"
           git -c commit.gpgsign=false commit -q -F "$PROPOSAL/commit.txt"
           git push --force origin "$BRANCH"
           title=$(cat "$PROPOSAL/title.txt")

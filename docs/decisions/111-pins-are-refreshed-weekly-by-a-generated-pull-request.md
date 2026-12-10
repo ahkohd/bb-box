@@ -75,20 +75,29 @@ night it was 6.99 days old and waited for the eighth.
   no package or upstream code runs while a token that can push is there.
   The first job runs install scripts, as the tests need better-sqlite3's
   native binding, which its install script fetches or builds.
-- Before it applies the patch, the second job refuses one that creates,
-  deletes, renames or changes the mode of a file, or that changes any file
-  but the pin files above, `setup/proxmox-lxc/template/apt-snapshot` and
-  `docs/reference/`. The list is in the workflow, as that job runs no
-  repository script, and a test checks it against
-  `src/backends/pin-files.ts`. So a first job that went wrong cannot push
-  other code under the second job's token.
+- Before it installs gh or pushes, the second job applies the patch to
+  its index and checks the result, not the patch's text. It refuses the
+  change unless every file in `git diff --cached --raw --no-renames` has
+  status `M`, keeps its mode, and is one of the pin files above,
+  `setup/proxmox-lxc/template/apt-snapshot` or a page under
+  `docs/reference/`. It also refuses a patch that changes nothing. So it
+  refuses a patch that creates, deletes, renames or moves a file, or
+  changes a mode, however its headers name the files: a patch whose
+  `---` line names `AGENTS.md` and whose `+++` line names a page in
+  `docs/reference` deletes `AGENTS.md`, and that is what the check sees.
+  The list is in the workflow, as that job runs no repository script, and
+  a test checks it against `src/backends/pin-files.ts`. So a first job
+  that went wrong cannot push other code under the second job's token.
 - It updates only an open pull request from this repository's
   `pins/weekly` made by GitHub Actions, not a fork's branch of that name.
 - The job log shows what `npm run pins` said with GitHub's workflow
   commands stopped, so a line from upstream that starts with `::` is shown
   and not obeyed. The pull request's text is ASCII: it drops carriage
   returns, and shows `?` for any other character outside printable ASCII
-  and `(at)` for `@`, so it notifies no one.
+  and `(at)` for `@`. The second job filters the title, commit message and
+  body again before gh reads them: it keeps only tabs, newlines and
+  printable ASCII, and writes `(at)` for `@`. So the pull request notifies
+  no one, even when the first job went wrong.
 - The repository must let GitHub Actions create pull requests: in its
   Settings, Actions, General, "Allow GitHub Actions to create and approve
   pull requests". Without it, the push succeeds and the pull request is not
