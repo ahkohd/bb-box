@@ -211,7 +211,28 @@ class Upstream {
   }
 }
 
-/** A newer release of a tool in pins.json, or null when the pin stays: Claude Code's latest channel, or a GitHub release. */
+const NPM_TARBALL = /^https:\/\/registry\.npmjs\.org\/((?:@[^/]+\/)?[^/]+)\/-\/[^/]+\.tgz$/;
+
+async function newerNpmPackage(
+  upstream: Upstream,
+  pin: ToolPin,
+  name: string,
+  swap: (version: string, url: string, sha256: string, source: string) => { pin: ToolPin; source: string },
+): Promise<{ pin: ToolPin; source: string } | { kept: string; source: string }> {
+  const latest = await upstream.json<{ version?: unknown; dist?: { tarball?: unknown; integrity?: unknown } }>(`https://registry.npmjs.org/${name}/latest`);
+  const version = typeof latest.version === "string" ? latest.version : "";
+  if (!VERSION.test(version)) throw new Error(`npm's latest ${name} is "${version.slice(0, 40)}", not a stable version`);
+  if (compareVersions(version, pin.version) <= 0) return { kept: "", source: pin.source ?? "" };
+  const tarball = typeof latest.dist?.tarball === "string" ? latest.dist.tarball : "";
+  const integrity = typeof latest.dist?.integrity === "string" ? latest.dist.integrity : "";
+  if (!NPM_TARBALL.test(tarball) || !integrity.startsWith("sha512-")) throw new Error(`npm gives no tarball with a SHA-512 integrity for ${name} ${version}`);
+  if (!tarball.startsWith(`https://registry.npmjs.org/${name}/-/`)) throw new Error(`npm's tarball for ${name} ${version} is ${tarball}, not one of ${name}'s own`);
+  const bytes = await upstream.bytes(tarball);
+  if (`sha512-${createHash("sha512").update(bytes).digest("base64")}` !== integrity) throw new Error(`${tarball} does not match npm's integrity for it`);
+  return swap(version, tarball, createHash("sha256").update(bytes).digest("hex"), `npm registry integrity ${integrity} of ${name} ${version}`);
+}
+
+/** A newer release of a tool in pins.json, or null when the pin stays: Claude Code's latest channel, npm's latest, or a GitHub release. */
 async function newerTool(upstream: Upstream, pin: ToolPin, verify: Verify): Promise<{ pin: ToolPin; source: string } | { kept: string; source: string }> {
   const swap = (version: string, url: string, sha256: string, source: string): { pin: ToolPin; source: string } => ({
     pin: {
@@ -242,6 +263,8 @@ async function newerTool(upstream: Upstream, pin: ToolPin, verify: Verify): Prom
     if (typeof checksum !== "string" || !SHA256.test(checksum)) throw new Error(`manifest.json of ${latest} has no SHA-256 for ${platform}`);
     return swap(latest, pin.url.replaceAll(`/${pin.version}/`, `/${latest}/`), checksum, `latest channel; signed manifest.json SHA-256 of ${latest}`);
   }
+  const npm = NPM_TARBALL.exec(pin.url);
+  if (npm) return newerNpmPackage(upstream, pin, npm[1]!, swap);
   const github = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/releases\/download\/([^/]+)\/([^/]+)$/.exec(pin.url);
   if (!github) return { kept: "its pinned URL is not a GitHub release's", source: pin.source ?? "" };
   const [, repo, tag, asset] = github as unknown as [string, string, string, string];

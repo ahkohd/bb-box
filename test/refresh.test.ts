@@ -1,9 +1,9 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { pinsDigest, type ImageRecord } from "../src/backends/images.ts";
@@ -495,6 +495,7 @@ test("a Windows refresh runs refresh.ps1 in a box of the image, restarts it whil
     "write 7000 C:\\bb-box\\build\\bb-box-stream.cs",
     "write 7000 C:\\bb-box\\build\\install-stream.ps1",
     "write 7000 C:\\bb-box\\build\\hardware-cursor.ps1",
+    "write 7000 C:\\bb-box\\build\\home-tools.ps1",
     "write 7000 C:\\bb-box\\build\\boot.ps1",
     "write 7000 C:\\bb-box\\build\\pins.json",
     "write 7000 C:\\bb-box\\build\\image.json",
@@ -684,71 +685,174 @@ test("setup/windows/pins.json has the Windows build scripts' pins, Node.js inclu
   }
 });
 
-test("install-tools.sh installs Codex's complete package, replaces a single-binary install of the same version, and image checks require codex-code-mode-host", () => {
-  const root = tempDir("codex-package-linux");
-  const pkg = join(root, "pkg");
+const TOOL_ARCH = process.arch === "arm64" ? "arm64" : "x86_64";
+const CODEX_TARGET = TOOL_ARCH === "arm64" ? "aarch64-unknown-linux-musl" : "x86_64-unknown-linux-musl";
+const FAKE_NPM = `#!/bin/bash
+set -e
+[ "$1" = install ] || exit 0
+prefix='' package=''
+while [ $# -gt 0 ]; do
+  case $1 in --prefix | --cache) [ "$1" != --prefix ] || prefix=$2; shift ;; *.tgz) package=$1 ;; esac
+  shift
+done
+manifest=$(tar -xzOf "$package" package/package.json)
+name=$(jq -r .name <<<"$manifest")
+rm -rf "$prefix/lib/node_modules/$name" && mkdir -p "$prefix/lib/node_modules/$name" "$prefix/bin"
+tar -xzf "$package" -C "$prefix/lib/node_modules/$name" --strip-components 1
+jq -r '.bin | to_entries[] | "\\(.key) \\(.value)"' <<<"$manifest" | while read -r command file; do ln -sfn "../lib/node_modules/$name/$file" "$prefix/bin/$command"; done
+`;
+
+interface HomeTools {
+  readonly home: string;
+  readonly artifacts: string;
+  readonly env: NodeJS.ProcessEnv;
+  pins(claude: string, sha?: string): string;
+  install(pins: string): ReturnType<typeof spawnSync>;
+}
+
+function homeTools(): HomeTools {
+  const root = tempDir("home-tools");
+  const home = join(root, "home");
+  const stubs = join(root, "stubs");
+  const artifacts = join(root, "artifacts");
+  for (const dir of [home, stubs, artifacts]) mkdirSync(dir);
+  writeFileSync(join(stubs, "runuser"), '#!/bin/sh\n[ "$1" != -u ] || shift 2\n[ "$1" != -- ] || shift\nexec "$@"\n', { mode: 0o755 });
+  writeFileSync(join(stubs, "getent"), `#!/bin/sh\necho "$2:x:1000:1000::${home}:/bin/bash"\n`, { mode: 0o755 });
+  mkdirSync(join(home, ".local", "bin"), { recursive: true });
+  writeFileSync(join(home, ".local", "bin", "npm"), FAKE_NPM, { mode: 0o755 });
+  const env = { ...process.env, PATH: `${stubs}:${process.env.PATH}` };
+
+  const codex = join(root, "codex");
+  mkdirSync(join(codex, "bin"), { recursive: true });
+  writeFileSync(join(codex, "bin", "codex"), "#!/bin/sh\necho 'codex-cli 0.157.1'\n", { mode: 0o755 });
+  writeFileSync(join(codex, "bin", "codex-code-mode-host"), "#!/bin/sh\n", { mode: 0o755 });
+  writeFileSync(join(codex, "codex-package.json"), JSON.stringify({ layoutVersion: 1, version: "0.157.1", target: CODEX_TARGET }));
+  execFileSync("tar", ["-czf", join(artifacts, `codex-package-${CODEX_TARGET}.tar.gz`), "-C", codex, "bin", "codex-package.json"]);
+  const pi = join(root, "pi", "package");
+  mkdirSync(join(pi, "dist"), { recursive: true });
+  writeFileSync(join(pi, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "0.87.1", bin: { pi: "dist/cli.js" } }));
+  writeFileSync(join(pi, "dist", "cli.js"), "#!/bin/sh\necho 0.87.1\n", { mode: 0o755 });
+  execFileSync("tar", ["-czf", join(artifacts, "pi-coding-agent-0.87.1.tgz"), "-C", join(root, "pi"), "package"]);
+
+  const sha = (file: string) => execFileSync("sha256sum", [join(artifacts, file)], { encoding: "utf8" }).split(/\s+/)[0]!;
+  let made = 0;
+  return {
+    home,
+    artifacts,
+    env,
+    pins(claude, claudeSha) {
+      mkdirSync(join(artifacts, claude), { recursive: true });
+      writeFileSync(join(artifacts, claude, "claude"), `#!/bin/sh\necho '${claude} (Claude Code)'\n`, { mode: 0o755 });
+      const pins = join(root, `pins-${made++}.json`);
+      const tool = (name: string, version: string, url: string, file: string, home: string) => ({ name, version, arch: TOOL_ARCH, url, sha256: sha(file), source: "test", home });
+      writeFileSync(
+        pins,
+        JSON.stringify({
+          tools: [
+            { ...tool("claude-code", claude, `https://example.com/${claude}/claude`, `${claude}/claude`, "claude-native"), ...(claudeSha ? { sha256: claudeSha } : {}) },
+            tool("codex", "0.157.1", `https://example.com/codex-package-${CODEX_TARGET}.tar.gz`, `codex-package-${CODEX_TARGET}.tar.gz`, "codex-standalone"),
+            tool("pi", "0.87.1", "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-0.87.1.tgz", "pi-coding-agent-0.87.1.tgz", "npm-global"),
+          ],
+        }),
+      );
+      return pins;
+    },
+    install(pins) {
+      const artifactsFor = join(root, `artifacts-for-${made}`);
+      rmSync(artifactsFor, { recursive: true, force: true });
+      mkdirSync(artifactsFor);
+      for (const file of readdirSync(artifacts, { withFileTypes: true })) if (file.isFile()) execFileSync("cp", [join(artifacts, file.name), artifactsFor]);
+      const claude = (JSON.parse(readFileSync(pins, "utf8")) as { tools: { version: string }[] }).tools[0]!.version;
+      execFileSync("cp", [join(artifacts, claude, "claude"), artifactsFor]);
+      return spawnSync("bash", [join(SETUP, "proxmox-lxc", "template", "guest", "install-home-tools.sh"), pins, artifactsFor, userInfo().username], { env, encoding: "utf8" });
+    },
+  };
+}
+
+test("install-home-tools.sh installs Claude Code, Codex and Pi in the box user's home, in the layouts their own updaters use (113)", () => {
+  const tools = homeTools();
+  const first = tools.install(tools.pins("2.1.283"));
+  assert.equal(first.status, 0, String(first.stderr));
+  const home = tools.home;
+  const release = `.codex/packages/standalone/releases/0.157.1-${CODEX_TARGET}`;
+  assert.match(String(first.stdout), new RegExp(`^installed claude-code 2\\.1\\.283 for \\S+ in ${home}/\\.local/share/claude/versions/2\\.1\\.283\\n`));
+  assert.ok(String(first.stdout).includes(`installed codex 0.157.1 for ${userInfo().username} in ${home}/${release}\n`));
+  assert.ok(String(first.stdout).includes(`installed pi 0.87.1 for ${userInfo().username} in ${home}/.local/lib/node_modules/@earendil-works/pi-coding-agent\n`));
+
+  assert.equal(readlinkSync(join(home, ".local/bin/claude")), "../share/claude/versions/2.1.283", "where claude update looks");
+  assert.equal(readlinkSync(join(home, ".codex/packages/standalone/current")), `releases/0.157.1-${CODEX_TARGET}`, "where codex update looks");
+  assert.equal(readlinkSync(join(home, release, "codex")), "bin/codex");
+  assert.equal(statSync(join(home, release)).mode & 0o777, 0o755, "a release folder others may read, as Codex's own installer makes it");
+  assert.equal(readlinkSync(join(home, ".local/bin/codex")), "../../.codex/packages/standalone/current/bin/codex");
+  assert.equal(readlinkSync(join(home, ".local/bin/pi")), "../lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", "npm's own global install, so pi update --self uses npm");
+  const run = (command: string) => execFileSync(join(home, ".local/bin", command), ["--version"], { encoding: "utf8" }).trim();
+  assert.deepEqual([run("claude"), run("codex"), run("pi")], ["2.1.283 (Claude Code)", "codex-cli 0.157.1", "0.87.1"]);
+
+  const headless = readFileSync(join(SETUP, "proxmox-lxc", "template", "guest", "check-headless.sh"), "utf8").split("\n");
+  const helper = headless.find((line) => line.startsWith("t() "))!;
+  const check = (name: string, path: string) =>
+    execFileSync("bash", ["-c", `${helper}\n${headless.find((line) => line.startsWith(`t "${name}"`))!}`], { env: { HOME: home, PATH: `${path}:/usr/bin:/bin` }, encoding: "utf8" });
+  assert.match(check("agent CLIs the box user owns", join(home, ".local/bin")), /^agent CLIs the box user owns\s+ok   claude, codex and pi in /);
+  assert.match(check("codex code-mode host", join(home, ".local/bin")), new RegExp(`^codex code-mode host\\s+ok   ${home}/${release}/bin/codex-code-mode-host\\n$`));
+  const shadow = join(tempDir("machine-bin"), "bin");
+  mkdirSync(shadow);
+  writeFileSync(join(shadow, "claude"), "#!/bin/sh\n", { mode: 0o755 });
+  assert.match(check("agent CLIs the box user owns", `${shadow}:${join(home, ".local/bin")}`), new RegExp(`^agent CLIs the box user owns\\s+FAIL claude runs ${shadow}/claude, outside `));
+  assert.ok(readFileSync(join(SETUP, "..", "src", "backends", "docker", "backend.ts"), "utf8").includes(headless.find((line) => line.startsWith('t "agent CLIs the box user owns"'))!), "Docker's image checks it too");
+
+  mkdirSync(join(home, ".codex/packages/standalone/releases/.staging.left-by-a-failed-install/bin"), { recursive: true });
+  const again = tools.install(tools.pins("2.1.300"));
+  assert.equal(again.status, 0, String(again.stderr));
+  assert.deepEqual(readdirSync(join(home, ".local/share/claude/versions")), ["2.1.300"], "a refresh leaves one version, as claude update does");
+  assert.equal(run("claude"), "2.1.300 (Claude Code)");
+  assert.deepEqual(readdirSync(join(home, ".codex/packages/standalone/releases")), [`0.157.1-${CODEX_TARGET}`], "one release, and no staging a failed install left");
+
+  const refused = tools.install(tools.pins("2.1.301", "0".repeat(64)));
+  assert.notEqual(refused.status, 0);
+  assert.match(String(refused.stderr), /claude-code artifact does not match its pinned SHA-256/);
+  assert.equal(run("claude"), "2.1.300 (Claude Code)", "a download that does not match its pin changes nothing");
+});
+
+test("install-home-tools.sh refuses a Codex package that lacks codex-code-mode-host", () => {
+  const tools = homeTools();
+  const broken = tempDir("codex-no-host");
+  mkdirSync(join(broken, "bin"));
+  writeFileSync(join(broken, "bin", "codex"), "#!/bin/sh\n", { mode: 0o755 });
+  writeFileSync(join(broken, "codex-package.json"), JSON.stringify({ version: "0.157.1", target: CODEX_TARGET }));
+  execFileSync("tar", ["-czf", join(tools.artifacts, `codex-package-${CODEX_TARGET}.tar.gz`), "-C", broken, "bin", "codex-package.json"]);
+  const result = tools.install(tools.pins("2.1.283"));
+  assert.notEqual(result.status, 0);
+  assert.match(String(result.stderr), /codex 0\.157\.1 has no executable bin\/codex-code-mode-host/);
+  assert.equal(existsSync(join(tools.home, ".local/bin/codex")), false);
+});
+
+test("install-tools.sh removes the root-owned copies and links an older image has of the tools now in the box user's home (113)", () => {
+  const root = tempDir("root-owned-copies");
   const artifacts = join(root, "artifacts");
   const prefix = join(root, "prefix");
   const bindir = join(root, "bin");
-  mkdirSync(join(pkg, "bin"), { recursive: true });
-  mkdirSync(artifacts, { recursive: true });
-  writeFileSync(join(pkg, "bin", "codex"), "#!/bin/sh\necho 'codex-cli 0.157.1'\n", { mode: 0o755 });
-  writeFileSync(join(pkg, "bin", "codex-code-mode-host"), "#!/bin/sh\n", { mode: 0o755 });
-  writeFileSync(join(pkg, "codex-package.json"), '{"layoutVersion":1}\n');
-
-  const arch = process.arch === "arm64" ? "arm64" : "x86_64";
-  const target = arch === "arm64" ? "aarch64-unknown-linux-musl" : "x86_64-unknown-linux-musl";
-  const archiveName = `codex-package-${target}.tar.gz`;
-  const archive = join(artifacts, archiveName);
-  execFileSync("tar", ["-czf", archive, "-C", pkg, "bin", "codex-package.json"]);
-  const sha = execFileSync("sha256sum", [archive], { encoding: "utf8" }).split(/\s+/)[0]!;
-
-  const pinsPath = join(root, "pins.json");
+  for (const dir of [artifacts, bindir, join(prefix, "codex-0.150.0", "bin"), join(prefix, "pi-0.80.0"), join(prefix, "codex-tools-1")]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(artifacts, "kept"), "#!/bin/sh\n", { mode: 0o755 });
+  writeFileSync(join(prefix, "codex-0.150.0", "bin", "codex"), "#!/bin/sh\n", { mode: 0o755 });
+  writeFileSync(join(prefix, "pi-0.80.0", "pi"), "#!/bin/sh\n", { mode: 0o755 });
+  execFileSync("ln", ["-s", join(prefix, "codex-0.150.0", "bin", "codex"), join(bindir, "codex")]);
+  execFileSync("ln", ["-s", join(prefix, "pi-0.80.0", "pi"), join(bindir, "pi")]);
+  const sha = execFileSync("sha256sum", [join(artifacts, "kept")], { encoding: "utf8" }).split(/\s+/)[0]!;
+  const pins = join(root, "pins.json");
   writeFileSync(
-    pinsPath,
+    pins,
     JSON.stringify({
       tools: [
-        {
-          name: "codex",
-          version: "0.157.1",
-          arch,
-          url: `https://github.com/openai/codex/releases/download/rust-v0.157.1/${archiveName}`,
-          sha256: sha,
-          strip: 0,
-          links: { codex: "bin/codex" },
-          check: "codex",
-        },
+        { name: "kept", version: "1.0.0", arch: TOOL_ARCH, url: "https://example.com/kept", sha256: sha, strip: 0, file: "kept", links: { kept: "kept" } },
+        { name: "codex", version: "0.157.1", arch: TOOL_ARCH, url: "https://example.com/codex.tar.gz", sha256: sha, home: "codex-standalone" },
+        { name: "pi", version: "0.87.1", arch: TOOL_ARCH, url: "https://example.com/pi.tgz", sha256: sha, home: "npm-global" },
       ],
     }),
   );
-
-  const oldDest = join(prefix, "codex-0.157.1");
-  mkdirSync(oldDest, { recursive: true });
-  mkdirSync(bindir, { recursive: true });
-  writeFileSync(join(oldDest, `codex-${target}`), "#!/bin/sh\n", { mode: 0o755 });
-  execFileSync("ln", ["-sfn", join(oldDest, `codex-${target}`), join(bindir, "codex")]);
-
-  const installScript = join(SETUP, "proxmox-lxc", "template", "guest", "install-tools.sh");
-  const installed = execFileSync("bash", [installScript, pinsPath, artifacts, prefix, bindir], { encoding: "utf8" });
-
-  assert.match(installed, /installed codex 0\.157\.1/);
-  assert.equal(execFileSync("readlink", [join(bindir, "codex")], { encoding: "utf8" }).trim(), join(oldDest, "bin", "codex"));
-  assert.equal(execFileSync(join(bindir, "codex"), ["--version"], { encoding: "utf8" }).trim(), "codex-cli 0.157.1");
-  assert.equal(execFileSync("test", ["-x", join(oldDest, "bin", "codex-code-mode-host")]).length, 0);
-
-  const headless = readFileSync(join(SETUP, "proxmox-lxc", "template", "guest", "check-headless.sh"), "utf8");
-  const headlessLine = headless.split("\n").find((line) => line.includes("codex-code-mode-host"))!;
-  const headlessHelper = headless.split("\n").find((line) => line.startsWith("t() "))!;
-  const runHeadlessCheck = () =>
-    execFileSync("bash", ["-c", `${headlessHelper}\n${headlessLine}`], { env: { PATH: `${bindir}:/usr/bin:/bin` }, encoding: "utf8" });
-
-  assert.match(runHeadlessCheck(), /^codex code-mode host\s+ok   .*\/codex-0\.157\.1\/bin\/codex-code-mode-host\n$/);
-
-  rmSync(join(oldDest, "bin", "codex-code-mode-host"));
-  assert.match(runHeadlessCheck(), /^codex code-mode host\s+FAIL missing .*\/codex-0\.157\.1\/bin\/codex-code-mode-host\n$/);
-
-  const customize = readFileSync(join(SETUP, "proxmox-lxc", "template", "guest", "customize-base.sh"), "utf8");
-  assert.match(customize, /codex-code-mode-host/);
+  const out = execFileSync("bash", [join(SETUP, "proxmox-lxc", "template", "guest", "install-tools.sh"), pins, artifacts, prefix, bindir], { encoding: "utf8" });
+  assert.match(out, /installed kept 1\.0\.0/);
+  assert.deepEqual(readdirSync(bindir), ["kept"], "the box user's own copies are no longer shadowed");
+  assert.deepEqual(readdirSync(prefix).sort(), ["codex-tools-1", "kept-1.0.0"]);
 });
 
 test("Windows scripts install Codex's complete package and check codex-code-mode-host.exe beside codex.exe", () => {
@@ -766,13 +870,299 @@ test("Windows scripts install Codex's complete package and check codex-code-mode
   const firstLogon = readFileSync(join(SETUP, "proxmox-qemu", "answer", "bb-box", "firstlogon.ps1"), "utf8");
   const refresh = readFileSync(join(SETUP, "windows", "refresh.ps1"), "utf8");
   const check = readFileSync(join(SETUP, "windows", "check.ps1"), "utf8");
+  const homeTools = readFileSync(join(SETUP, "windows", "home-tools.ps1"), "utf8");
 
-  assert.match(firstLogon, /name = 'codex'; exe = 'bin\\codex\.exe'; host = 'bin\\codex-code-mode-host\.exe'/);
-  assert.match(firstLogon, /System32\\tar\.exe" -xzf \$file -C \$to/);
-  assert.match(refresh, /Test-Path "\$tools\\codex\\bin\\codex-code-mode-host\.exe"/);
-  assert.match(refresh, /Install-Tool codex \$file 'bin\\codex\.exe'/);
-  assert.match(refresh, /System32\\tar\.exe" -xzf \$file -C \$to/);
+  assert.match(homeTools, /System32\\tar\.exe" -xzf \$File -C \$staging/);
+  assert.match(homeTools, /foreach \(\$program in 'bin\\codex\.exe', 'bin\\codex-code-mode-host\.exe'\) \{\n\s+if \(-not \(Test-Path -LiteralPath \(Join-Path \$staging \$program\) -PathType Leaf\)\) \{ throw "codex \$Version has no \$program" \}/);
   assert.match(check, /Check 'Codex code-mode host beside codex'[\s\S]*codex-code-mode-host\.exe/);
+});
+
+test("Windows images install Claude Code, Codex and Pi as the box user, where their updaters look, and drop the machine PATH's copies (113)", () => {
+  const firstLogon = readFileSync(join(SETUP, "proxmox-qemu", "answer", "bb-box", "firstlogon.ps1"), "utf8");
+  const refresh = readFileSync(join(SETUP, "windows", "refresh.ps1"), "utf8");
+  const check = readFileSync(join(SETUP, "windows", "check.ps1"), "utf8");
+  const homeTools = readFileSync(join(SETUP, "windows", "home-tools.ps1"), "utf8");
+
+  assert.match(firstLogon, /foreach \(\$tool in @\(@\{ name = 'claude-code'; pin = \$build\.claude \}, @\{ name = 'codex'; pin = \$build\.codex \}, @\{ name = 'pi'; pin = \$build\.pi \}\)\) \{[\s\S]*?& C:\\bb-box\\home-tools\.ps1 -Name \$tool\.name -File \$file -Version \$tool\.pin\.version/);
+  for (const name of ["claude-code", "codex", "pi"]) {
+    assert.match(refresh, new RegExp(`'${name}' = \\{ param\\(\\$pin, \\$file\\) & "\\$dir\\\\home-tools\\.ps1" -Name ${name} -File \\$file -Version \\$pin\\.version`), `refresh.ps1 installs ${name} for the box user`);
+  }
+  assert.doesNotMatch(firstLogon + refresh, /Install-Tool (claude|codex|pi)\b/, "no machine-wide copies");
+  for (const script of ["proxmox-qemu/build.sh", "tart/prepare-windows-image.sh"]) {
+    assert.match(readFileSync(join(SETUP, script), "utf8"), /cp [^\n]*"\$here\/\.\.\/windows\/home-tools\.ps1"/, `${script} copies home-tools.ps1 for the first logon`);
+  }
+
+  assert.match(homeTools, /\$versions = Join-Path \$env:USERPROFILE '\.local\\share\\claude\\versions'/, "where claude update keeps versions");
+  assert.match(homeTools, /\$root = Join-Path \$env:USERPROFILE '\.codex\\packages\\standalone'/, "where codex update keeps releases");
+  assert.match(homeTools, /New-Item -ItemType Junction -Path \$current -Target \$release/);
+  assert.match(homeTools, /'codex' = Join-Path \$env:LOCALAPPDATA 'Programs\\OpenAI\\Codex\\bin'/);
+  assert.match(homeTools, /New-Item -ItemType Junction -Path \$visible -Target \(Join-Path \$current 'bin'\)/);
+  assert.match(homeTools, /& \$Npm config set prefix \$prefix --location=user/, "npm installs and updates pi in the box user's prefix");
+  assert.match(homeTools, /& \$Npm install -g --cache \$cache --ignore-scripts [^\n]*\$File/);
+  assert.match(homeTools, /\[Environment\]::SetEnvironmentVariable\('Path', \(\(@\(\$dirs\) \+ \$rest\) -join ';'\), 'User'\)/, "the box user's copy first on its own PATH");
+  assert.match(homeTools, /'codex' = @\(\$UserBinOf\['codex'\], \$CodexElevatedBin\)/, "elevated sessions find Codex's own bin first, then the folder that runs the release current names");
+  assert.match(homeTools, /Set-FirstOnUserPath \$UserPathOf\[\$Name\]/);
+  assert.match(homeTools, /\$_ -and \$_\.TrimEnd\('\\'\) -ne \$dir -and -not \$_\.StartsWith\("\$dir\\", 'OrdinalIgnoreCase'\)/, "machine PATH entries in or under the old copy go");
+  assert.match(homeTools, /Remove-MachineCopy \(Join-Path \$MachineCopies \$MachineCopyOf\[\$Name\]\)/);
+  assert.match(homeTools, /\$MachineCopies = 'C:\\Program Files\\bb-box-tools'/);
+  assert.match(check, /Check "Claude Code, Codex and Pi are the box user's own"[\s\S]*StartsWith\("\$env:USERPROFILE\\"[\s\S]*\\bb-box-tools\\\\\(claude\|codex\|pi\)/);
+});
+
+test("refresh.ps1 reads no version for Claude Code, Codex or Pi while the machine-wide copy is there, so a refresh moves an image whose pins did not change to the box user's copies (113)", (t) => {
+  if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
+  const root = tempDir("refresh-versions");
+  const machineTools = join(root, "bb-box-tools");
+  const env = { USERPROFILE: join(root, "profile"), LOCALAPPDATA: join(root, "local"), APPDATA: join(root, "roaming") };
+  const program = (path: string, says: string) => {
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, `#!/bin/sh\necho '${says}'\n`, { mode: 0o755 });
+  };
+  program(join(env.USERPROFILE, ".local", "bin", "claude.exe"), "2.1.283 (Claude Code)");
+  program(join(env.LOCALAPPDATA, "Programs", "OpenAI", "Codex", "bin", "codex.exe"), "codex-cli 0.157.1");
+  program(join(env.LOCALAPPDATA, "Programs", "OpenAI", "Codex", "bin", "codex-code-mode-host.exe"), "");
+  program(join(env.APPDATA, "npm", "pi.cmd"), "0.87.1");
+  const harness = [
+    "$ErrorActionPreference = 'Stop'",
+    "$tokens = $null; $errors = $null",
+    "$ast = [Management.Automation.Language.Parser]::ParseFile($env:REFRESH_SCRIPT, [ref]$tokens, [ref]$errors)",
+    "if ($errors.Count) { throw ($errors -join '; ') }",
+    "$versionOf = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Version-Of' }, $true)",
+    "$assignment = $ast.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$versions' }, $true)",
+    ". ([scriptblock]::Create($versionOf.Extent.Text))",
+    "$tools = $env:MACHINE_TOOLS",
+    ". ([scriptblock]::Create($assignment.Extent.Text))",
+    "$out = [ordered]@{}",
+    "foreach ($name in 'claude-code', 'codex', 'pi') { $out[$name] = Version-Of $versions[$name] }",
+    "$out | ConvertTo-Json -Compress",
+  ].join("\n");
+  const versions = () =>
+    JSON.parse(
+      execFileSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", harness], {
+        env: { ...process.env, ...env, REFRESH_SCRIPT: join(SETUP, "windows", "refresh.ps1"), MACHINE_TOOLS: machineTools },
+        encoding: "utf8",
+      }).trim(),
+    ) as Record<string, string | null>;
+
+  assert.deepEqual(versions(), { "claude-code": "2.1.283", codex: "0.157.1", pi: "0.87.1" }, "the box user's copies, at their pins");
+  for (const folder of ["claude", "codex", "pi"]) mkdirSync(join(machineTools, folder), { recursive: true });
+  assert.deepEqual(versions(), { "claude-code": null, codex: null, pi: null }, "with an older image's machine-wide copies, each is installed again, which removes them");
+});
+
+test("home-tools.ps1 gives npm a cache of its own for Pi and removes it after, as Linux and macOS do", (t) => {
+  if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
+  const root = tempDir("home-tools-npm");
+  const appData = join(root, "roaming");
+  const said = join(root, "npm-args");
+  const npm = join(root, "npm");
+  mkdirSync(join(root, "tmp"));
+  writeFileSync(
+    npm,
+    `#!/bin/sh\n[ "$1" = install ] || exit 0\nprintf '%s\\n' "$@" >'${said}'\nwhile [ $# -gt 0 ]; do [ "$1" != --cache ] || { mkdir -p "$2/_cacache" && : >"$2/_cacache/index"; }; shift; done\nmkdir -p '${join(appData, "npm")}' && : >'${join(appData, "npm", "pi.cmd")}'\n`,
+    { mode: 0o755 },
+  );
+  const harness = [
+    "$ErrorActionPreference = 'Stop'",
+    "$tokens = $null; $errors = $null",
+    "$ast = [Management.Automation.Language.Parser]::ParseFile($env:HOME_TOOLS, [ref]$tokens, [ref]$errors)",
+    "if ($errors.Count) { throw ($errors -join '; ') }",
+    "foreach ($name in 'Stop-ProgramsIn', 'Install-NpmGlobal') { . ([scriptblock]::Create($ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true).Extent.Text)) }",
+    "$UserBinOf = @{ 'pi' = Join-Path $env:APPDATA 'npm' }",
+    "$Npm = $env:FAKE_NPM; $File = 'pi-coding-agent-0.87.1.tgz'; $Version = '0.87.1'",
+    "Install-NpmGlobal | Out-Null",
+  ].join("\n");
+  execFileSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", harness], {
+    env: { ...process.env, APPDATA: appData, TMPDIR: join(root, "tmp"), HOME_TOOLS: join(SETUP, "windows", "home-tools.ps1"), FAKE_NPM: npm },
+    stdio: ["ignore", "ignore", "inherit"],
+  });
+  const args = readFileSync(said, "utf8").split("\n");
+  const cache = args[args.indexOf("--cache") + 1]!;
+  assert.ok(cache.startsWith(join(root, "tmp")), `npm's cache, ${cache}, is a temporary folder`);
+  assert.equal(existsSync(cache), false, "and is removed after");
+});
+
+test("home-tools.ps1 stops only the running claude.exe in the box user's .local\\bin before it replaces it, not the other programs there", (t) => {
+  if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
+  const root = tempDir("home-tools-claude");
+  const bin = join(root, "profile", ".local", "bin");
+  mkdirSync(bin, { recursive: true });
+  const sleeper = execFileSync("sh", ["-c", "command -v sleep"], { encoding: "utf8" }).trim();
+  for (const program of ["claude.exe", "uv.exe"]) copyFileSync(sleeper, join(bin, program));
+  const download = join(root, "claude-download");
+  writeFileSync(download, "the new claude\n", { mode: 0o755 });
+  const harness = [
+    "$ErrorActionPreference = 'Stop'",
+    "$tokens = $null; $errors = $null",
+    "$ast = [Management.Automation.Language.Parser]::ParseFile($env:HOME_TOOLS, [ref]$tokens, [ref]$errors)",
+    "if ($errors.Count) { throw ($errors -join '; ') }",
+    "foreach ($node in $ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) { . ([scriptblock]::Create($node.Extent.Text)) }",
+    "$UserBinOf = @{ 'claude-code' = Join-Path $env:USERPROFILE '.local/bin' }",
+    "$File = $env:DOWNLOAD; $Version = '2.1.283'",
+    "$claude = Start-Process -FilePath (Join-Path $UserBinOf['claude-code'] 'claude.exe') -ArgumentList 300 -PassThru",
+    "$uv = Start-Process -FilePath (Join-Path $UserBinOf['claude-code'] 'uv.exe') -ArgumentList 300 -PassThru",
+    "Start-Sleep -Milliseconds 300",
+    "Install-ClaudeNative | Out-Null",
+    "$claude.WaitForExit(5000) | Out-Null",
+    "@{ claude = $claude.HasExited; uv = $uv.HasExited } | ConvertTo-Json -Compress",
+    "Stop-Process -Id $uv.Id -Force",
+  ].join("\n");
+  const ran = JSON.parse(
+    execFileSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", harness], {
+      env: { ...process.env, USERPROFILE: join(root, "profile"), DOWNLOAD: download, HOME_TOOLS: join(SETUP, "windows", "home-tools.ps1") },
+      encoding: "utf8",
+    }).trim(),
+  ) as { claude: boolean; uv: boolean };
+  assert.deepEqual(ran, { claude: true, uv: false }, "claude.exe is stopped, and uv, which also lives there, keeps running");
+  assert.equal(readFileSync(join(bin, "claude.exe"), "utf8"), "the new claude\n");
+  assert.equal(readFileSync(join(root, "profile", ".local", "share", "claude", "versions", "2.1.283"), "utf8"), "the new claude\n");
+});
+
+test("home-tools.ps1 stops only Pi's own running programs before npm replaces Pi, not the other global packages' programs", (t) => {
+  if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
+  const root = tempDir("home-tools-pi");
+  const prefix = join(root, "roaming", "npm");
+  const sleeper = execFileSync("sh", ["-c", "command -v sleep"], { encoding: "utf8" }).trim();
+  const programs = { pi: join(prefix, "node_modules", "@earendil-works", "pi-coding-agent", "bin", "helper.exe"), other: join(prefix, "node_modules", "@openai", "codex", "bin", "codex.exe") };
+  for (const program of Object.values(programs)) {
+    mkdirSync(dirname(program), { recursive: true });
+    copyFileSync(sleeper, program);
+  }
+  const npm = join(root, "npm");
+  writeFileSync(npm, `#!/bin/sh\n[ "$1" = install ] || exit 0\n: >'${join(prefix, "pi.cmd")}'\n`, { mode: 0o755 });
+  mkdirSync(join(root, "tmp"));
+  const harness = [
+    "$ErrorActionPreference = 'Stop'",
+    "$tokens = $null; $errors = $null",
+    "$ast = [Management.Automation.Language.Parser]::ParseFile($env:HOME_TOOLS, [ref]$tokens, [ref]$errors)",
+    "if ($errors.Count) { throw ($errors -join '; ') }",
+    "foreach ($node in $ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) { . ([scriptblock]::Create($node.Extent.Text)) }",
+    "$UserBinOf = @{ 'pi' = Join-Path $env:APPDATA 'npm' }",
+    "$Npm = $env:FAKE_NPM; $File = 'pi-coding-agent-0.87.1.tgz'; $Version = '0.87.1'",
+    "$pi = Start-Process -FilePath $env:PI_PROGRAM -ArgumentList 300 -PassThru",
+    "$other = Start-Process -FilePath $env:OTHER_PROGRAM -ArgumentList 300 -PassThru",
+    "Start-Sleep -Milliseconds 300",
+    "Install-NpmGlobal | Out-Null",
+    "$pi.WaitForExit(5000) | Out-Null",
+    "@{ pi = $pi.HasExited; other = $other.HasExited } | ConvertTo-Json -Compress",
+    "Stop-Process -Id $other.Id -Force",
+  ].join("\n");
+  const ran = JSON.parse(
+    execFileSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", harness], {
+      env: { ...process.env, APPDATA: join(root, "roaming"), TMPDIR: join(root, "tmp"), FAKE_NPM: npm, PI_PROGRAM: programs.pi, OTHER_PROGRAM: programs.other, HOME_TOOLS: join(SETUP, "windows", "home-tools.ps1") },
+      encoding: "utf8",
+    }).trim(),
+  ) as { pi: boolean; other: boolean };
+  assert.deepEqual(ran, { pi: true, other: false }, "Pi's program is stopped, and another global package's keeps running");
+});
+
+test("GitHub's node tests run the Windows scripts under the PowerShell that Windows images pin, with its telemetry off", () => {
+  const pins = JSON.parse(readFileSync(join(SETUP, "windows", "pins.json"), "utf8")) as { tools: { name: string; arch: string; version: string }[] };
+  const pinned = pins.tools.find((tool) => tool.name === "pwsh" && tool.arch === "x86_64")?.version;
+  const workflow = readFileSync(fileURLToPath(new URL("../.github/workflows/test.yml", import.meta.url)), "utf8");
+  const used = [...workflow.matchAll(/PowerShell\/releases\/download\/v([^/]+)\/powershell-([^-]+)-linux-x64\.tar\.gz/g)].map((match) => [match[1], match[2]]);
+  assert.deepEqual(used, [[pinned, pinned]]);
+  assert.match(workflow, /^ {6}POWERSHELL_TELEMETRY_OPTOUT: "1"$/m);
+});
+
+const CODEX_RELEASE = "0.157.1-x86_64-pc-windows-msvc";
+
+function windowsCodexLayout(prefix: string) {
+  const root = tempDir(prefix);
+  const env = { USERPROFILE: join(root, "profile"), LOCALAPPDATA: join(root, "local"), APPDATA: join(root, "roaming"), SystemRoot: join(root, "windows") };
+  const releases = join(env.USERPROFILE, ".codex", "packages", "standalone", "releases");
+  const visible = join(env.LOCALAPPDATA, "Programs", "OpenAI", "Codex", "bin");
+  mkdirSync(join(env.SystemRoot, "System32"), { recursive: true });
+  execFileSync("ln", ["-s", execFileSync("sh", ["-c", "command -v tar"], { encoding: "utf8" }).trim(), join(env.SystemRoot, "System32", "tar.exe")]);
+  const unpacked = join(root, "package");
+  mkdirSync(join(unpacked, "bin"), { recursive: true });
+  writeFileSync(join(unpacked, "codex-package.json"), JSON.stringify({ version: "0.157.1", target: "x86_64-pc-windows-msvc" }));
+  writeFileSync(join(unpacked, "bin", "codex.exe"), `#!/bin/sh\nprintf 'arg:%s|' "$@"\nprintf 'stdin:'\ncat\nexit 7\n`, { mode: 0o755 });
+  writeFileSync(join(unpacked, "bin", "codex-code-mode-host.exe"), "the new host\n");
+  const pkg = join(root, "codex-package.tar.gz");
+  execFileSync("tar", ["-czf", pkg, "-C", unpacked, "."]);
+  return { env, releases, release: join(releases, CODEX_RELEASE), visible, pkg };
+}
+
+function runCodexInstall(layout: ReturnType<typeof windowsCodexLayout>, body: string[]) {
+  const harness = [
+    "$ErrorActionPreference = 'Stop'",
+    "$tokens = $null; $errors = $null",
+    "$ast = [Management.Automation.Language.Parser]::ParseFile($env:HOME_TOOLS, [ref]$tokens, [ref]$errors)",
+    "if ($errors.Count) { throw ($errors -join '; ') }",
+    "foreach ($node in $ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) { . ([scriptblock]::Create($node.Extent.Text)) }",
+    "foreach ($node in $ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in '$UserBinOf', '$CodexElevatedBin', '$CodexThroughCurrent', '$CodexCmdThroughPs1' }) { . ([scriptblock]::Create($node.Extent.Text)) }",
+    "function New-Item { param($ItemType, [Parameter(Position = 0)] $Path, $Target, [switch] $Force) Microsoft.PowerShell.Management\\New-Item -ItemType ($ItemType -replace '^Junction$', 'SymbolicLink') -Path $Path -Target $Target -Force:$Force }",
+    "$File = $env:PACKAGE; $Version = '0.157.1'",
+    ...body,
+  ].join("\n");
+  return spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", harness], {
+    env: { ...process.env, ...layout.env, HOME_TOOLS: join(SETUP, "windows", "home-tools.ps1"), PACKAGE: layout.pkg },
+    encoding: "utf8",
+  });
+}
+
+function oldCodexRelease(layout: ReturnType<typeof windowsCodexLayout>) {
+  const sleeper = execFileSync("sh", ["-c", "command -v sleep"], { encoding: "utf8" }).trim();
+  mkdirSync(join(layout.release, "bin"), { recursive: true });
+  writeFileSync(join(layout.release, "codex-package.json"), "the old package\n");
+  copyFileSync(sleeper, join(layout.release, "bin", "codex.exe"));
+  writeFileSync(join(layout.release, "bin", "codex-code-mode-host.exe"), "the old host\n");
+  mkdirSync(layout.visible, { recursive: true });
+  copyFileSync(sleeper, join(layout.visible, "codex.exe"));
+}
+
+test("home-tools.ps1 stops a Codex started through Codex's own bin, as well as one started from its release, before it replaces that release (113)", (t) => {
+  if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
+  const layout = windowsCodexLayout("home-tools-codex-stop");
+  oldCodexRelease(layout);
+  const ran = runCodexInstall(layout, [
+    "$throughBin = Start-Process -FilePath (Join-Path $UserBinOf['codex'] 'codex.exe') -ArgumentList 300 -PassThru",
+    "$fromRelease = Start-Process -FilePath (Join-Path $env:USERPROFILE '.codex/packages/standalone/releases/0.157.1-x86_64-pc-windows-msvc/bin/codex.exe') -ArgumentList 300 -PassThru",
+    "Start-Sleep -Milliseconds 300",
+    "try { Install-CodexStandalone | Out-Null } finally {",
+    "  $throughBin.WaitForExit(5000) | Out-Null; $fromRelease.WaitForExit(5000) | Out-Null",
+    "  @{ throughBin = $throughBin.HasExited; fromRelease = $fromRelease.HasExited } | ConvertTo-Json -Compress",
+    "  foreach ($p in $throughBin, $fromRelease) { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } }",
+    "}",
+  ]);
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.deepEqual(JSON.parse(ran.stdout.trim()), { throughBin: true, fromRelease: true }, "both are stopped");
+  assert.deepEqual(readdirSync(layout.releases), [CODEX_RELEASE]);
+  assert.deepEqual(readdirSync(layout.release).sort(), ["bin", "codex-package.json"]);
+  assert.equal(readFileSync(join(layout.release, "bin", "codex-code-mode-host.exe"), "utf8"), "the new host\n");
+});
+
+test("home-tools.ps1 fails, and never leaves the new Codex inside the old, when it cannot remove the release it replaces (113)", { skip: process.getuid?.() === 0 ? "root can remove what the test protects" : false }, (t) => {
+  if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
+  const layout = windowsCodexLayout("home-tools-codex-held");
+  oldCodexRelease(layout);
+  const held = join(layout.release, "bin");
+  execFileSync("chmod", ["555", held]);
+  try {
+    const ran = runCodexInstall(layout, ["Install-CodexStandalone"]);
+    assert.notEqual(ran.status, 0, "it fails");
+    assert.match(ran.stderr, /could not remove the old release/);
+    assert.doesNotMatch(ran.stdout, /installed/);
+    assert.deepEqual(readdirSync(layout.release).sort(), ["bin", "codex-package.json"], "the release holds the new package and nothing more");
+    assert.equal(readFileSync(join(layout.release, "bin", "codex-code-mode-host.exe"), "utf8"), "the new host\n");
+    assert.deepEqual(readdirSync(layout.releases).filter((name) => name.includes(".staging.")), [], "no staging folder is left");
+  } finally {
+    for (const name of readdirSync(layout.releases)) execFileSync("chmod", ["-R", "u+w", join(layout.releases, name)]);
+  }
+});
+
+test("Codex's script for elevated sessions runs the release current names, with its arguments, piped input and exit code (113)", (t) => {
+  if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
+  const layout = windowsCodexLayout("home-tools-codex-elevated");
+  const installed = runCodexInstall(layout, ["Install-CodexStandalone | Out-Null"]);
+  assert.equal(installed.status, 0, installed.stderr);
+  const script = join(layout.env.LOCALAPPDATA, "bb-box", "codex-elevated", "codex.ps1");
+  assert.match(readFileSync(join(layout.env.LOCALAPPDATA, "bb-box", "codex-elevated", "codex.cmd"), "utf8"), /pwsh\.exe" [^\n]*-File "%~dp0codex\.ps1" %\*/);
+  const ran = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", "'piped in' | & $env:CODEX_SCRIPT exec 'two words'; exit $LASTEXITCODE"], {
+    env: { ...process.env, ...layout.env, CODEX_SCRIPT: script },
+    encoding: "utf8",
+  });
+  assert.equal(ran.stdout, "arg:exec|arg:two words|stdin:piped in\n", ran.stderr);
+  assert.equal(ran.status, 7);
 });
 
 test("windows-arm64-desktop refresh does not stage Proxmox boot.ps1", async () => {

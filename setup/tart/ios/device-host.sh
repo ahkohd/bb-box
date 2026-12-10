@@ -12,6 +12,7 @@ HOST=$ROOT/var/db/bb-box/host
 SHARE=$ROOT/usr/local/share/bb-box
 IOS_SHARE=$SHARE/ios
 SLOT_HOME=$SHARE/slot-home
+AGENT_CLI_PARTS=".local/bin .local/share .local/lib/node_modules .codex/packages"
 DAEMONS=$ROOT/Library/LaunchDaemons
 DATA=$ROOT/System/Volumes/Data
 SIM_STORE=$ROOT/private/var/tmp
@@ -287,6 +288,8 @@ delete_user() {
   rm -rf "$ROOT/Users/$user"
 }
 
+slot_ports_line() { printf '%s\n' "export BB_PORT_BASE=$(port_base "$1") BB_PORT_COUNT=$PORT_COUNT"; }
+
 make_user() {
   id=$1
   user=$(slot_user "$id") uid=$(slot_uid "$id")
@@ -320,7 +323,7 @@ make_user() {
   [ -d "$home" ] || return 1
   if [ -d "$SLOT_HOME" ]; then cp -Rc "$SLOT_HOME/." "$home/" 2>/dev/null || cp -R "$SLOT_HOME/." "$home/" || return 1; fi
   base=$(port_base "$id")
-  printf '%s\n' "export BB_PORT_BASE=$base BB_PORT_COUNT=$PORT_COUNT" >>"$home/.zshenv" || return 1
+  slot_ports_line "$id" >>"$home/.zshenv" || return 1
   mkdir -p "$home/.bb-box/device" || return 1
   printf 'base=%s\ncount=%s\n' "$base" "$PORT_COUNT" >"$home/.bb-box/ports" || return 1
   printf '%s\n' "$id" >"$home/.bb-box/device/host-managed" || return 1
@@ -917,6 +920,60 @@ refresh_ready_homes() {
     chown -R "$uid:20" "$home/.bb-machines" || continue
     echo "refreshed=$id"
   done
+}
+
+linked_within() {
+  path=$1 rest=$2
+  while [ -n "$rest" ]; do
+    path=$path/${rest%%/*}
+    case $rest in */*) rest=${rest#*/} ;; *) rest= ;; esac
+    [ ! -L "$path" ] || return 0
+  done
+  return 1
+}
+
+replace_agent_clis() {
+  for part in $AGENT_CLI_PARTS; do
+    [ -d "$1/$part" ] || continue
+    ! linked_within "$2" "$part" || return 1
+    mkdir -p "$2/$part" || return 1
+    for entry in "$1/$part"/* "$1/$part"/.[!.]*; do
+      [ -e "$entry" ] || [ -L "$entry" ] || continue
+      rm -rf "$2/$part/${entry##*/}"
+      cp -Rc "$entry" "$2/$part/" 2>/dev/null || { rm -rf "$2/$part/${entry##*/}" && cp -R "$entry" "$2/$part/"; } || return 1
+    done
+  done
+}
+
+refresh_home() {
+  id=$1 home=$(home_of "$1") uid=$(slot_uid "$1")
+  [ -f "$SLOT_HOME/.zshenv" ] && [ -d "$home" ] && [ ! -L "$home" ] && [ ! -L "$home/.zshenv" ] || return 1
+  replace_agent_clis "$SLOT_HOME" "$home" || return 1
+  { cat "$SLOT_HOME/.zshenv" && slot_ports_line "$id"; } | put "$home/.zshenv" || return 1
+  for owned in .zshenv .local .codex; do
+    [ ! -e "$home/$owned" ] || chown -R "$uid:20" "$home/$owned" || return 1
+  done
+}
+
+refresh_homes() {
+  [ $# -eq 0 ] || quit 2 "usage: device-host refresh-homes"
+  lock_host 60
+  left=0
+  for id in $(slot_ids); do
+    case $(state "$id" is) in ready | making) ;; *) continue ;; esac
+    if ! user_made "$id" 2>/dev/null; then
+      [ ! -e "$(home_of "$id")" ] && [ ! -L "$(home_of "$id")" ] && continue
+      echo "Slot $id's user is still being made, so its home may have the old agent CLIs." >&2
+      left=1
+    elif refresh_home "$id"; then
+      echo "refreshed=$id"
+    else
+      echo "Could not give slot $id's user the agent CLIs in $SLOT_HOME." >&2
+      left=1
+    fi
+  done
+  unlock_host
+  [ "$left" = 0 ] || exit 1
 }
 
 keep_app() {
@@ -1643,6 +1700,7 @@ case $verb in
   run) run ;;
   measure) measure "$@" ;;
   keep-app) keep_app ;;
+  refresh-homes) refresh_homes "$@" ;;
   version) echo "$VERSION" ;;
-  *) quit 2 "usage: device-host status | summary | init | install | open | close | make | carry | promise | unpromise | vacate | claim <slot> | release <slot> | restart <slot> | reset | daemon <slot> | resume | keep-app | version" ;;
+  *) quit 2 "usage: device-host status | summary | init | install | open | close | make | carry | promise | unpromise | vacate | claim <slot> | release <slot> | restart <slot> | reset | daemon <slot> | resume | keep-app | refresh-homes | version" ;;
 esac

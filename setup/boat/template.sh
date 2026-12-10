@@ -25,7 +25,7 @@ remove_boat_docker() {
 }
 set_boat_tools_aside() {
   mkdir -p /usr/local/lib/boat-tools
-  jq -r '.tools[] | select(.arch == "x86_64") | .links // {} | keys[]' "$src/pins.json" | while read -r command; do
+  { jq -r '.tools[] | select(.arch == "x86_64") | .links // {} | keys[]' "$src/pins.json"; printf '%s\n' claude codex pi; } | while read -r command; do
     link=/usr/local/bin/$command
     [ -e "$link" ] || [ -L "$link" ] || continue
     case "$(readlink "$link" 2>/dev/null)" in /opt/bb-box-tools/*) ;; *) mv "$link" /usr/local/lib/boat-tools/ ;; esac

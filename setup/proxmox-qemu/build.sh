@@ -80,7 +80,7 @@ CLAUDE_SHA256=80D2F1B12BD1934B9F288BED736E910388289075671E373A6DBFD6AE5AA1C806
 CODEX_VERSION=0.175.0
 CODEX_SHA256=D573B2F9CCF380D05A1628B2E17C991230E7EFA7064C6899C98653C019A51886
 PI_VERSION=1.9.0
-PI_SHA256=932913987C410707E6C9F6AED63492D5EF12415FF1A07507F4D8BB913D500D2E
+PI_SHA256=1E73D83E8BF69887893A3BEAFC0E5FACF2F254772F971CD34EA8767B192F6BDD
 # box_record's recorder (059): a month's last build, which BtbN keeps.
 FFMPEG_VERSION=9.0.2
 FFMPEG_URL=https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-n9.0.2-17-g2a571b6068-win64-gpl-9.0.zip
@@ -177,7 +177,7 @@ password=$(python3 -c 'import secrets, string; a = string.ascii_letters + string
 cp -r "$here/answer" "$work/answer"
 # bb-box-stream.exe's source (060), which the first logon compiles with the C# compiler Windows has, and the
 # script that turns on the display's hardware cursor, so it can leave the pointer out of the video.
-cp "$here/../windows/bb-box-stream.cs" "$here/../windows/install-stream.ps1" "$here/../windows/hardware-cursor.ps1" "$work/answer/bb-box/"
+cp "$here/../windows/bb-box-stream.cs" "$here/../windows/install-stream.ps1" "$here/../windows/home-tools.ps1" "$here/../windows/hardware-cursor.ps1" "$work/answer/bb-box/"
 python3 - "$work/answer/autounattend.xml" "$password" "$BBBOX_WINDOWS_EDITION" "$BBBOX_WINDOWS_KEY" <<'EOF'
 import sys
 from xml.sax.saxutils import escape
@@ -217,7 +217,7 @@ json.dump({
     "codex": {"version": "$CODEX_VERSION", "sha256": "$CODEX_SHA256",
               "url": "https://github.com/openai/codex/releases/download/rust-v$CODEX_VERSION/codex-package-x86_64-pc-windows-msvc.tar.gz"},
     "pi": {"version": "$PI_VERSION", "sha256": "$PI_SHA256",
-           "url": "https://github.com/earendil-works/pi/releases/download/v$PI_VERSION/pi-windows-x64.zip"},
+           "url": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-$PI_VERSION.tgz"},
     "ffmpeg": {"version": "$FFMPEG_VERSION", "sha256": "$FFMPEG_SHA256",
                "url": "$FFMPEG_URL"},
     "openh264": {"version": "$OPENH264_VERSION", "sha256": "$OPENH264_SHA256",
