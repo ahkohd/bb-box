@@ -723,7 +723,7 @@ test("the box log's migration for ended boxes keeps every event and allows acqui
   db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx1', 'thr_two', 'amber-fox', 2, 'stopped', 'person')").run();
   assert.throws(() => db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx2', 'thr', 'calm-otter', 3, 'acquire-failed', 'person')").run(), /CHECK constraint/);
   assert.throws(() => db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who) VALUES ('bx1', 'thr_two', 'amber-fox', 3, 'gone', 'outside')").run(), /CHECK constraint/);
-  assert.equal(migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS), 1);
+  assert.equal(migrateFile(db, "main", "_migrations", BOX_LOG_MIGRATIONS.slice(0, 7)), 1);
   db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who, words, backend) VALUES ('bx2', 'thr', 'calm-otter', 3, 'acquire-failed', 'person', 'The host ran out of memory.', 'Fake host')").run();
   db.prepare("INSERT INTO box_events (box, thread, name, at, kind, who, observed, observed_at, observed_from, backend) VALUES ('bx1', 'thr_two', 'amber-fox', 4, 'gone', 'outside', 'gone', 4, 'Fake host', 'Fake host')").run();
   assert.deepEqual(db.prepare("SELECT seq, box, kind FROM box_events ORDER BY seq").all(), [

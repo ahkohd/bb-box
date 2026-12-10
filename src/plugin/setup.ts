@@ -87,6 +87,8 @@ import { roomWords } from "../core/encoder-ledger.ts";
 import { boxView, gpuRooms, kindViews, threadsWords, type BackendView, type BoxView, type DoctorView, type ImageOptionView, type KindView, type OfferRoom, type ProviderProfile, type ReachView } from "./views.ts";
 import { openBoxFiles, unopenedFiles } from "./attached-files.ts";
 import { BOX_LOG_GAPS_KEY, BOX_LOG_MIGRATIONS, BoxLogStore } from "./box-log-store.ts";
+import { askerOf } from "./asker.ts";
+import { recordSeen, releasedSeen } from "../core/box-stats.ts";
 import { BOX_HISTORY_MIGRATIONS, BoxHistoryStore } from "./box-history-store.ts";
 import { createBoxHistory, type BoxHistoryApp } from "./box-history.ts";
 import { SNAPSHOT_MIGRATIONS, SnapshotStore } from "./snapshot-store.ts";
@@ -855,6 +857,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
   const boxes: Boxes = new Boxes({
     kv: bb.storage.kv,
     events: boxLog,
+    askerOf: (threadId) => askerOf(bb.sdk, threadId),
     reach,
     backends,
     general,
@@ -1262,6 +1265,10 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         await step("sweep snapshots", () => snapshots.sweep(signal));
         await step("sweep", () => boxes.sweep(signal));
         if (signal.aborted) break;
+        await step("reconcile box stats", async () => {
+          const listedAt = Date.now();
+          boxLog.reconcile((await boxes.all()).map(recordSeen), () => releasedSeen(snapshotStore.records()), listedAt);
+        });
         await step("prune the box log", async () => boxLog.prune(new Set((await boxes.all()).map((box) => box.id))));
         await step("sweep enrolment", () => enrolment.sweep(signal));
         // An abort during a sweep came before this sleep began: sleep sees it at once.

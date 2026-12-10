@@ -1,0 +1,535 @@
+import { BOX_ORIGINS, POWERS, utf8Prefix, type BoxEvent, type BoxFacts, type BoxOrigin, type BoxPrice, type FactSize, type Power } from "../core/box-log.ts";
+import { LIFE_ENDS, type BoxLife, type BoxSpan, type Holder, type LifeEnd, type LivesRead, type RecordSeen, type ReleasedSeen } from "../core/box-stats.ts";
+import { OPERATOR, SPARES } from "../core/boxes.ts";
+import { SCHEMA, type AttachedFile, type Database } from "./attached-files.ts";
+
+const SHORT_BYTES = 128;
+export const FACTS_BYTES = 1024;
+const PRICE_BYTES = 256;
+const DAY_MS = 24 * 60 * 60_000;
+export const LIVES_KEPT_MS = 400 * DAY_MS;
+export const SHARED_LIFE_CAP = 2_000;
+export const STATS_BACKFILLED = "backfilled";
+
+const shortText = (column: string) => `${column} TEXT CHECK(${column} IS NULL OR length(CAST(${column} AS BLOB)) <= ${SHORT_BYTES})`;
+const oneOf = (column: string, values: readonly string[]) => `${column} TEXT CHECK(${column} IS NULL OR ${column} IN (${values.map((value) => `'${value}'`).join(", ")}))`;
+
+export const BOX_STATS_MIGRATION = [
+  `ALTER TABLE ${SCHEMA}.box_events ADD COLUMN ${oneOf("power", POWERS)}`,
+  `ALTER TABLE ${SCHEMA}.box_events ADD COLUMN facts TEXT CHECK(facts IS NULL OR length(CAST(facts AS BLOB)) <= ${FACTS_BYTES})`,
+  `CREATE TABLE ${SCHEMA}.box_lives (
+    id INTEGER PRIMARY KEY,
+    box TEXT NOT NULL UNIQUE CHECK(length(CAST(box AS BLOB)) <= ${SHORT_BYTES}),
+    thread TEXT NOT NULL CHECK(length(CAST(thread AS BLOB)) <= ${SHORT_BYTES}),
+    ${shortText("project")},
+    made_at INTEGER,
+    claimed_at INTEGER,
+    ready_at INTEGER,
+    ready_ms INTEGER,
+    waited_ms INTEGER,
+    ended_at INTEGER,
+    ${oneOf("ended", LIFE_ENDS)},
+    gone_at INTEGER,
+    seen_at INTEGER NOT NULL,
+    first_at INTEGER,
+    ${shortText("backend")},
+    ${shortText("kind")},
+    ${shortText("os")},
+    ${shortText("size")},
+    ${oneOf("origin", BOX_ORIGINS)},
+    price TEXT CHECK(price IS NULL OR length(CAST(price AS BLOB)) <= ${PRICE_BYTES}),
+    ${shortText("provider")},
+    ${shortText("model")},
+    failed_starts INTEGER NOT NULL DEFAULT 0,
+    failed_releases INTEGER NOT NULL DEFAULT 0,
+    partial INTEGER NOT NULL DEFAULT 0,
+    backfilled INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE INDEX ${SCHEMA}.box_lives_by_end ON box_lives(ended_at)`,
+  `CREATE TABLE ${SCHEMA}.box_spans (
+    life INTEGER NOT NULL,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER CHECK(ended_at IS NULL OR ended_at >= started_at),
+    thread TEXT NOT NULL CHECK(length(CAST(thread AS BLOB)) <= ${SHORT_BYTES}),
+    ${shortText("project")},
+    price TEXT CHECK(price IS NULL OR length(CAST(price AS BLOB)) <= ${PRICE_BYTES}),
+    backfilled INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE INDEX ${SCHEMA}.box_spans_by_life ON box_spans(life, ended_at)`,
+  `CREATE TABLE ${SCHEMA}.box_stats_marks (name TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID`,
+].join(";\n");
+
+const ENDS_A_LIFE: ReadonlySet<string> = new Set<LifeEnd>(["released", "forgotten", "acquire-failed"]);
+const GONE: string = "gone";
+
+export function holderOf(threadId: string): Holder {
+  return threadId === SPARES ? "spares" : threadId === OPERATOR ? "machines" : "threads";
+}
+
+interface LifeRow {
+  id: number;
+  box: string;
+  thread: string;
+  project: string | null;
+  made_at: number | null;
+  claimed_at: number | null;
+  ready_at: number | null;
+  ready_ms: number | null;
+  waited_ms: number | null;
+  ended_at: number | null;
+  ended: LifeEnd | null;
+  gone_at: number | null;
+  seen_at: number;
+  first_at: number | null;
+  backend: string | null;
+  kind: string | null;
+  os: string | null;
+  size: string | null;
+  origin: BoxOrigin | null;
+  price: string | null;
+  provider: string | null;
+  model: string | null;
+  failed_starts: number;
+  failed_releases: number;
+  partial: number;
+  backfilled: number;
+}
+
+interface SpanRow {
+  rowid: number;
+  life: number;
+  started_at: number;
+  ended_at: number | null;
+  thread: string;
+  project: string | null;
+  price: string | null;
+  backfilled: number;
+}
+
+interface Stretch {
+  readonly thread: string;
+  readonly project: string | null;
+  readonly price: string | null;
+}
+
+function short(text: string | null | undefined): string | null {
+  return text === null || text === undefined ? null : utf8Prefix(text, SHORT_BYTES);
+}
+
+export function sizeText(size: FactSize | null | undefined): string | null {
+  return size ? `${size.cores}/${size.memoryMiB}/${size.diskGiB ?? ""}/${size.gpu}` : null;
+}
+
+function sizeOf(text: string | null): FactSize | null {
+  if (!text) return null;
+  const [cores, memoryMiB, diskGiB, gpu] = text.split("/");
+  return { cores: Number(cores), memoryMiB: Number(memoryMiB), diskGiB: diskGiB ? Number(diskGiB) : null, gpu: gpu ?? "none" };
+}
+
+function priceText(price: BoxPrice | null | undefined): string | null {
+  return price ? JSON.stringify(price) : null;
+}
+
+function priceOf(text: string | null): BoxPrice | null {
+  return text ? (JSON.parse(text) as BoxPrice) : null;
+}
+
+export function storedFacts(facts: BoxFacts | null | undefined): string | null {
+  if (!facts) return null;
+  const kept: BoxFacts = {
+    ...facts,
+    ...(facts.backend !== undefined ? { backend: short(facts.backend)! } : {}),
+    ...(facts.kind !== undefined ? { kind: short(facts.kind)! } : {}),
+    ...(facts.os !== undefined ? { os: short(facts.os)! } : {}),
+    ...(facts.thread !== undefined ? { thread: short(facts.thread)! } : {}),
+    ...(facts.project !== undefined ? { project: short(facts.project) } : {}),
+    ...(facts.provider !== undefined ? { provider: short(facts.provider) } : {}),
+    ...(facts.model !== undefined ? { model: short(facts.model) } : {}),
+  };
+  const text = JSON.stringify(kept);
+  return new TextEncoder().encode(text).length <= FACTS_BYTES ? text : null;
+}
+
+function lifeOf(row: LifeRow): BoxLife {
+  return {
+    box: row.box,
+    holder: holderOf(row.thread),
+    thread: row.thread,
+    project: row.project,
+    madeAt: row.made_at,
+    claimedAt: row.claimed_at,
+    readyAt: row.ready_at,
+    readyMs: row.ready_ms,
+    waitedMs: row.waited_ms,
+    endedAt: row.ended_at,
+    ended: row.ended,
+    goneAt: row.gone_at,
+    seenAt: row.seen_at,
+    backend: row.backend,
+    kind: row.kind,
+    os: row.os,
+    size: sizeOf(row.size),
+    from: row.origin,
+    provider: row.provider,
+    model: row.model,
+    failedStarts: row.failed_starts,
+    failedReleases: row.failed_releases,
+    partial: row.partial === 1,
+    backfilled: row.backfilled === 1,
+  };
+}
+
+function spanOf(row: SpanRow & { box: string }): BoxSpan {
+  return {
+    box: row.box,
+    holder: holderOf(row.thread),
+    thread: row.thread,
+    project: row.project,
+    start: row.started_at,
+    end: row.ended_at,
+    price: priceOf(row.price),
+    backfilled: row.backfilled === 1,
+  };
+}
+
+interface OldBox {
+  thread: string;
+  goneAt: number | null;
+  madeAt: number | null;
+  readyAt: number | null;
+  stopAt: number | null;
+  failedStarts: number;
+  failedReleases: number;
+  end: { at: number; how: LifeEnd } | null;
+  lastAt: number;
+}
+
+interface OldEventRow {
+  box: string;
+  thread: string;
+  at: number;
+  kind: string;
+}
+
+function oldBoxes(rows: readonly OldEventRow[]): Map<string, OldBox> {
+  const boxes = new Map<string, OldBox>();
+  for (const row of rows) {
+    const box = boxes.get(row.box) ?? { thread: row.thread, goneAt: null, madeAt: null, readyAt: null, stopAt: null, failedStarts: 0, failedReleases: 0, end: null, lastAt: row.at };
+    box.thread = row.thread;
+    box.lastAt = Math.max(box.lastAt, row.at);
+    if (row.kind === "made" && box.madeAt === null) box.madeAt = row.at;
+    if (row.kind === "ready" && box.readyAt === null) box.readyAt = row.at;
+    if (row.kind === "stopped" || row.kind === "stopped-unasked") box.stopAt = Math.max(box.stopAt ?? row.at, row.at);
+    if (row.kind === "start-failed") box.failedStarts++;
+    if (row.kind === "release-failed") box.failedReleases++;
+    if (ENDS_A_LIFE.has(row.kind)) box.end = { at: row.at, how: row.kind as LifeEnd };
+    box.goneAt = row.kind === GONE ? row.at : null;
+    boxes.set(row.box, box);
+  }
+  return boxes;
+}
+
+function earliest(...times: (number | null | undefined)[]): number | null {
+  const known = times.filter((time): time is number => typeof time === "number");
+  return known.length ? Math.min(...known) : null;
+}
+
+export class BoxStatsTables {
+  readonly #file: AttachedFile;
+
+  constructor(file: AttachedFile) {
+    this.#file = file;
+  }
+
+  #db(): Database {
+    return this.#file.db();
+  }
+
+  #t(name: "box_lives" | "box_spans" | "box_stats_marks" | "box_events"): string {
+    return this.#file.table(name);
+  }
+
+  #life(box: string): LifeRow | null {
+    return (this.#db().prepare(`SELECT * FROM ${this.#t("box_lives")} WHERE box = ?`).get(box) as LifeRow | undefined) ?? null;
+  }
+
+  #openSpan(life: number): SpanRow | null {
+    return (this.#db().prepare(`SELECT rowid, * FROM ${this.#t("box_spans")} WHERE life = ? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1`).get(life) as SpanRow | undefined) ?? null;
+  }
+
+  #openAt(life: number, at: number, stretch: Stretch, backfilled = false): void {
+    this.#db()
+      .prepare(`INSERT INTO ${this.#t("box_spans")} (life, started_at, ended_at, thread, project, price, backfilled) VALUES (?, ?, NULL, ?, ?, ?, ?)`)
+      .run(life, at, stretch.thread, stretch.project, stretch.price, backfilled ? 1 : 0);
+  }
+
+  #closeAt(span: SpanRow, at: number): void {
+    this.#db().prepare(`UPDATE ${this.#t("box_spans")} SET ended_at = ? WHERE rowid = ?`).run(Math.max(at, span.started_at), span.rowid);
+  }
+
+  #split(life: number, at: number, stretch: Stretch): void {
+    const open = this.#openSpan(life);
+    if (!open) return;
+    this.#closeAt(open, at);
+    this.#openAt(life, Math.max(at, open.started_at), stretch);
+  }
+
+  #follow(life: number, power: Power, at: number, stretch: Stretch): void {
+    const open = this.#openSpan(life);
+    if (power === "running" && !open) this.#openAt(life, at, stretch);
+    if (power !== "running" && open) this.#closeAt(open, at);
+  }
+
+  #end(life: LifeRow, at: number, how: LifeEnd): void {
+    const open = this.#openSpan(life.id);
+    if (open) this.#closeAt(open, at);
+    this.#db().prepare(`UPDATE ${this.#t("box_lives")} SET ended_at = ?, ended = ?, seen_at = MAX(seen_at, ?) WHERE id = ?`).run(at, how, at, life.id);
+  }
+
+  #fillFacts(id: number, facts: BoxFacts): void {
+    this.#db()
+      .prepare(
+        `UPDATE ${this.#t("box_lives")} SET backend = COALESCE(backend, ?), kind = COALESCE(kind, ?), os = COALESCE(os, ?), size = COALESCE(size, ?), origin = COALESCE(origin, ?), provider = COALESCE(provider, ?), model = COALESCE(model, ?), price = COALESCE(price, ?) WHERE id = ?`,
+      )
+      .run(short(facts.backend), short(facts.kind), short(facts.os), sizeText(facts.size), facts.from ?? null, short(facts.provider), short(facts.model), priceText(facts.price), id);
+  }
+
+  #begin(event: BoxEvent, facts: BoxFacts): LifeRow {
+    const made = event.kind === "made";
+    const claim = made && facts.from === "spare";
+    this.#db()
+      .prepare(
+        `INSERT INTO ${this.#t("box_lives")} (box, thread, project, made_at, claimed_at, waited_ms, seen_at, first_at, backend, kind, os, size, origin, price, provider, model, partial) VALUES (${Array(17).fill("?").join(", ")})`,
+      )
+      .run(
+        event.box,
+        short(facts.thread) ?? event.thread,
+        short(facts.project),
+        made && !claim ? event.at : null,
+        claim ? event.at : null,
+        claim ? (facts.waitedMs ?? null) : null,
+        event.at,
+        event.at,
+        short(facts.backend),
+        short(facts.kind),
+        short(facts.os),
+        sizeText(facts.size),
+        facts.from ?? null,
+        priceText(facts.price),
+        short(facts.provider),
+        short(facts.model),
+        made && !claim ? 0 : 1,
+      );
+    return this.#life(event.box)!;
+  }
+
+  #changeHands(life: LifeRow, event: BoxEvent, facts: BoxFacts): LifeRow {
+    const thread = short(facts.thread) ?? event.thread;
+    const project = "project" in facts ? short(facts.project) : life.project;
+    const fromSpares = holderOf(life.thread) === "spares" && holderOf(thread) !== "spares";
+    const claimedAt = fromSpares && life.claimed_at === null ? event.at : life.claimed_at;
+    const waitedMs = fromSpares && event.kind === "made" ? (facts.waitedMs ?? null) : life.waited_ms;
+    const origin = fromSpares ? "spare" : life.origin;
+    if (thread !== life.thread || project !== life.project) this.#split(life.id, event.at, { thread, project, price: life.price });
+    this.#db().prepare(`UPDATE ${this.#t("box_lives")} SET thread = ?, project = ?, claimed_at = ?, waited_ms = ?, origin = ? WHERE id = ?`).run(thread, project, claimedAt, waitedMs, origin, life.id);
+    return this.#life(life.box)!;
+  }
+
+  fold(event: BoxEvent): void {
+    const facts = event.facts ?? {};
+    const found = this.#life(event.box);
+    if (found && found.ended !== null) return;
+    let life = found ?? this.#begin(event, facts);
+    const db = this.#db();
+    const lives = this.#t("box_lives");
+    if (found) db.prepare(`UPDATE ${lives} SET seen_at = MAX(seen_at, ?), gone_at = NULL WHERE id = ?`).run(event.at, life.id);
+    if (found && (event.kind === "made" || event.kind === "transferred")) life = this.#changeHands(life, event, facts);
+    if (found && event.kind === "made" && life.made_at === null && facts.from !== "spare") {
+      db.prepare(`UPDATE ${lives} SET made_at = ?, partial = 0 WHERE id = ?`).run(event.at, life.id);
+    }
+    if (found) this.#fillFacts(life.id, facts);
+    if (event.kind === "resized") {
+      const price = "price" in facts ? priceText(facts.price) : life.price;
+      db.prepare(`UPDATE ${lives} SET size = COALESCE(?, size), price = ? WHERE id = ?`).run(sizeText(facts.size), price, life.id);
+      if (price !== life.price) this.#split(life.id, event.at, { thread: life.thread, project: life.project, price });
+      life = this.#life(life.box)!;
+    }
+    if (event.kind === "ready" && life.ready_at === null) {
+      db.prepare(`UPDATE ${lives} SET ready_at = ?, ready_ms = ? WHERE id = ?`).run(event.at, life.made_at === null ? null : Math.max(0, event.at - life.made_at), life.id);
+    }
+    if (event.kind === "start-failed") db.prepare(`UPDATE ${lives} SET failed_starts = failed_starts + 1 WHERE id = ?`).run(life.id);
+    if (event.kind === "release-failed") db.prepare(`UPDATE ${lives} SET failed_releases = failed_releases + 1 WHERE id = ?`).run(life.id);
+    if (ENDS_A_LIFE.has(event.kind)) {
+      this.#end(life, event.at, event.kind as LifeEnd);
+      return;
+    }
+    if (event.kind === GONE) {
+      this.#follow(life.id, "none", event.at, { thread: life.thread, project: life.project, price: life.price });
+      db.prepare(`UPDATE ${lives} SET gone_at = ? WHERE id = ?`).run(event.at, life.id);
+      return;
+    }
+    if (event.power) this.#follow(life.id, event.power, event.at, { thread: life.thread, project: life.project, price: life.price });
+  }
+
+  #mark(name: string): number | null {
+    const row = this.#db().prepare(`SELECT value FROM ${this.#t("box_stats_marks")} WHERE name = ?`).get(name) as { value: number } | undefined;
+    return row?.value ?? null;
+  }
+
+  backfilledAt(): number | null {
+    return this.#mark(STATS_BACKFILLED);
+  }
+
+  reconcile(records: readonly RecordSeen[], released: () => readonly ReleasedSeen[], listedAt: number, now: number): void {
+    const db = this.#db();
+    db.transaction(() => {
+      if (this.backfilledAt() === null) {
+        this.#backfill(records, released(), now);
+        db.prepare(`INSERT INTO ${this.#t("box_stats_marks")} (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value`).run(STATS_BACKFILLED, now);
+      }
+      this.#reconcile(records, listedAt, now);
+    })();
+  }
+
+  #reconcile(records: readonly RecordSeen[], listedAt: number, now: number): void {
+    const db = this.#db();
+    const lives = this.#t("box_lives");
+    const byBox = new Map(records.map((record) => [record.box, record]));
+    const open = db.prepare(`SELECT * FROM ${lives} WHERE ended IS NULL`).all() as LifeRow[];
+    for (const life of open) {
+      if (life.seen_at >= listedAt) continue;
+      const record = byBox.get(life.box);
+      if (!record) {
+        this.#end(life, life.seen_at, "not-known");
+        continue;
+      }
+      this.#follow(life.id, record.power, record.power === "running" ? now : Math.max(record.stoppedAt ?? now, life.seen_at), { thread: life.thread, project: life.project, price: life.price });
+      this.#fillFacts(life.id, { backend: record.backend, kind: record.kind, os: record.os, size: record.size, from: record.from });
+      db.prepare(`UPDATE ${lives} SET seen_at = MAX(seen_at, ?), project = COALESCE(project, ?) WHERE id = ?`).run(now, record.project, life.id);
+    }
+    for (const record of records) if (!this.#life(record.box)) this.#backfilled(record, null, null, now);
+  }
+
+  #backfill(records: readonly RecordSeen[], released: readonly ReleasedSeen[], now: number): void {
+    const db = this.#db();
+    const lives = this.#t("box_lives");
+    const old = oldBoxes(
+      db
+        .prepare(`SELECT e.box, e.thread, e.at, e.kind FROM ${this.#t("box_events")} AS e LEFT JOIN ${lives} AS l ON l.box = e.box WHERE l.first_at IS NULL OR e.at < l.first_at ORDER BY e.at, e.seq`)
+        .all() as OldEventRow[],
+    );
+    const recordOf = new Map(records.map((record) => [record.box, record]));
+    const releasedOf = new Map(released.map((each) => [each.box, each]));
+    const boxes = new Set([...recordOf.keys(), ...releasedOf.keys(), ...old.keys()]);
+    for (const box of boxes) {
+      const life = this.#life(box);
+      if (life?.backfilled) continue;
+      const record = recordOf.get(box) ?? null;
+      const oldBox = old.get(box) ?? null;
+      if (life) this.#merge(life, record, oldBox);
+      else this.#backfilled(record, releasedOf.get(box) ?? null, oldBox, now, box);
+    }
+  }
+
+  #merge(life: LifeRow, record: RecordSeen | null, old: OldBox | null): void {
+    const madeAt = life.made_at ?? record?.madeAt ?? old?.madeAt ?? null;
+    const readyAt = life.ready_at ?? record?.readyAt ?? old?.readyAt ?? null;
+    this.#db()
+      .prepare(
+        `UPDATE ${this.#t("box_lives")} SET made_at = ?, ready_at = ?, ready_ms = COALESCE(ready_ms, ?), failed_starts = failed_starts + ?, failed_releases = failed_releases + ?, partial = ?, backfilled = 1 WHERE id = ?`,
+      )
+      .run(madeAt, readyAt, madeAt !== null && readyAt !== null ? Math.max(0, readyAt - madeAt) : null, old?.failedStarts ?? 0, old?.failedReleases ?? 0, madeAt === null ? 1 : 0, life.id);
+    if (record) this.#fillFacts(life.id, { backend: record.backend, kind: record.kind, os: record.os, size: record.size, from: record.from });
+    const end = earliest(old?.stopAt !== null && old?.stopAt !== undefined && readyAt !== null && old.stopAt >= readyAt ? old.stopAt : null, old?.end?.at, life.first_at);
+    if (readyAt !== null && end !== null && end > readyAt) this.#insertSpan(life.id, readyAt, end, life);
+    if (record?.dead === "gone" && life.gone_at === null) {
+      this.#follow(life.id, "none", life.seen_at, life);
+      this.#db().prepare(`UPDATE ${this.#t("box_lives")} SET gone_at = ? WHERE id = ?`).run(life.seen_at, life.id);
+    }
+    if (record?.dead === "acquire-failed") this.#end(life, life.seen_at, "acquire-failed");
+  }
+
+  #insertSpan(life: number, start: number, end: number | null, stretch: { readonly thread: string; readonly project: string | null }): void {
+    this.#db()
+      .prepare(`INSERT INTO ${this.#t("box_spans")} (life, started_at, ended_at, thread, project, price, backfilled) VALUES (?, ?, ?, ?, ?, NULL, 1)`)
+      .run(life, start, end, stretch.thread, stretch.project);
+  }
+
+  #backfilled(record: RecordSeen | null, released: ReleasedSeen | null, old: OldBox | null, now: number, box = record?.box ?? released?.box ?? ""): void {
+    const thread = record?.thread ?? old?.thread ?? released?.thread ?? "";
+    const madeAt = record?.madeAt ?? old?.madeAt ?? null;
+    const readyAt = record?.readyAt ?? old?.readyAt ?? null;
+    const end: { at: number; how: LifeEnd } | null = record
+      ? record.dead === "acquire-failed"
+        ? { at: madeAt ?? now, how: "acquire-failed" }
+        : null
+      : (old?.end ?? (released ? { at: released.at, how: released.how } : { at: old?.lastAt ?? now, how: "not-known" }));
+    const goneAt = record?.dead === "gone" ? (old?.goneAt ?? old?.lastAt ?? now) : null;
+    const project = record?.project ?? null;
+    this.#db()
+      .prepare(
+        `INSERT INTO ${this.#t("box_lives")} (box, thread, project, made_at, ready_at, ready_ms, ended_at, ended, gone_at, seen_at, backend, kind, os, size, origin, failed_starts, failed_releases, partial, backfilled) VALUES (${Array(18).fill("?").join(", ")}, 1)`,
+      )
+      .run(
+        box,
+        thread,
+        project,
+        madeAt,
+        readyAt,
+        madeAt !== null && readyAt !== null ? Math.max(0, readyAt - madeAt) : null,
+        end?.at ?? null,
+        end?.how ?? null,
+        goneAt,
+        end ? Math.max(end.at, old?.lastAt ?? end.at) : now,
+        record?.backend ?? null,
+        record?.kind ?? released?.kind ?? null,
+        record?.os ?? released?.os ?? null,
+        sizeText(record?.size),
+        record?.from ?? null,
+        old?.failedStarts ?? 0,
+        old?.failedReleases ?? 0,
+        madeAt === null ? 1 : 0,
+      );
+    if (readyAt === null) return;
+    const id = this.#life(box)!.id;
+    if (record && !end && record.power === "running") {
+      this.#insertSpan(id, readyAt, null, { thread, project });
+      return;
+    }
+    const stop = earliest(record?.stoppedAt, old?.stopAt !== null && old?.stopAt !== undefined && old.stopAt >= readyAt ? old.stopAt : null, end?.at, goneAt);
+    if (stop !== null && stop >= readyAt) this.#insertSpan(id, readyAt, stop, { thread, project });
+  }
+
+  lives(from: number, until: number): LivesRead {
+    const db = this.#db();
+    const lives = this.#t("box_lives");
+    const rows = db
+      .prepare(`SELECT * FROM ${lives} WHERE COALESCE(made_at, claimed_at, first_at, seen_at) < ? AND (ended_at IS NULL OR ended_at >= ?) ORDER BY COALESCE(made_at, claimed_at, first_at, seen_at), id`)
+      .all(until, from) as LifeRow[];
+    const spans = db
+      .prepare(
+        `SELECT s.rowid, s.*, l.box FROM ${this.#t("box_spans")} AS s JOIN ${lives} AS l ON l.id = s.life WHERE s.started_at < ? AND (s.ended_at IS NULL OR s.ended_at >= ?) ORDER BY s.started_at, s.rowid`,
+      )
+      .all(until, from) as (SpanRow & { box: string })[];
+    return { lives: rows.map(lifeOf), spans: spans.map(spanOf) };
+  }
+
+  counts(): { readonly lives: number; readonly spans: number } {
+    const db = this.#db();
+    const count = (table: "box_lives" | "box_spans") => (db.prepare(`SELECT COUNT(*) AS count FROM ${this.#t(table)}`).get() as { count: number }).count;
+    return { lives: count("box_lives"), spans: count("box_spans") };
+  }
+
+  prune(now: number, cap: number): number {
+    const db = this.#db();
+    const lives = this.#t("box_lives");
+    let removed = 0;
+    db.transaction(() => {
+      removed += db.prepare(`DELETE FROM ${lives} WHERE ended_at IS NOT NULL AND ended_at < ?`).run(now - LIVES_KEPT_MS).changes;
+      const over = this.counts().lives - cap;
+      if (over > 0) removed += db.prepare(`DELETE FROM ${lives} WHERE id IN (SELECT id FROM ${lives} WHERE ended_at IS NOT NULL ORDER BY ended_at, id LIMIT ?)`).run(over).changes;
+      if (removed) db.prepare(`DELETE FROM ${this.#t("box_spans")} WHERE life NOT IN (SELECT id FROM ${lives})`).run();
+    })();
+    return removed;
+  }
+}

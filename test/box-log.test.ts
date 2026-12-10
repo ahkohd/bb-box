@@ -100,7 +100,7 @@ test("where the handle refuses ATTACH, the tables go in data.db, its cap rises t
   assert.ok(grown < 4 * MB, `the box log takes ${grown} bytes of data.db`);
 });
 
-test("10,000 events of the longest words keep box-log.db under its 8 MB cap, each event cut to 1 KB (069 G5)", () => {
+test("10,000 events of the longest words keep box-log.db under its 24 MB cap, each event cut to 1 KB (069 G5)", () => {
   const folder = tempDir("box-log-cap");
   const { source, files } = opened(folder);
   const log = new BoxLogStore({ file: files.log });

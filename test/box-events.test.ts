@@ -543,6 +543,7 @@ test("an acquire that fails writes acquire-failed once, by who asked, with the e
   const failed = await state.boxes.settled(box);
   assert.equal(failed?.state, "failed");
   assert.deepEqual(state.kinds(box.id), ["made", "acquire-failed"]);
+  assert.deepEqual(state.log.lives(0, Number.MAX_SAFE_INTEGER).spans.filter((span) => span.box === box.id && span.end === null), [], "a failed acquire leaves no running time open");
   const event = only(state, box.id, "acquire-failed");
   assert.deepEqual(event.by, BY_PERSON, "by who asked for the box");
   assert.equal(event.words, failed!.error);
@@ -615,6 +616,8 @@ test("a box whose guest is deleted outside BB Box writes gone once, from outside
   assert.equal(event.backend, "Fake host");
   assert.equal(event.at, 2_000_000);
   assert.equal(eventLine(event).replace(/^.* UTC: /, ""), "Deleted outside BB Box.");
+  const spans = state.log.lives(0, Number.MAX_SAFE_INTEGER).spans.filter((span) => span.box === box.id);
+  assert.ok(spans.length === 1 && spans[0]!.end !== null, "a box gone outside BB Box stops counting running time when it goes");
 
   await state.boxes.refresh(THREAD, box.id);
   await state.boxes.sweep();
