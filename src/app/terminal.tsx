@@ -37,6 +37,7 @@ import {
   type Tone,
   BackControl,
   type BackTo,
+  useStillShown,
 } from "./common.tsx";
 import {
   claimKept,
@@ -425,14 +426,12 @@ function TerminalChooser({ threadId }: { threadId: string }) {
     boxes.some((box) => box.state === "acquiring" || box.state === "starting"),
     1000,
   );
-  if (boxes.length === 1)
-    return (
-      <BoxTerminal
-        key={boxes[0]!.id}
-        threadId={threadId}
-        boxId={boxes[0]!.id}
-      />
-    );
+  const shown = useStillShown(
+    boxes.length === 1 ? boxes[0]!.id : null,
+    !!state && !boxes.length,
+  );
+  if (shown)
+    return <BoxTerminal key={shown} threadId={threadId} boxId={shown} />;
   return (
     <div className="p-4">
       {error ? <EmptyPanel role="alert">{error}</EmptyPanel> : null}

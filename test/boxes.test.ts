@@ -4300,6 +4300,7 @@ function memoryLog(): BoxLog & { readonly events: BoxEvent[] } {
     events,
     record: (event) => void events.push(event),
     latest: (boxId, kinds) => [...events].reverse().find((event) => event.box === boxId && kinds.includes(event.kind)) ?? null,
+    gaveAway: (threadId, ref) => [...events].reverse().find((event) => event.kind === "transferred" && event.thread === threadId && (event.box === ref || event.name === ref)) ?? null,
   };
 }
 
@@ -4371,7 +4372,7 @@ test("a transfer moves a box's record to the receiving thread and its project, k
   assert.match(told[0]!.text, new RegExp(`^This thread now holds box ${box.name} \\(.*\\), given by thread ${THREAD}\\. .*box_run.*box_release`));
   const event = log.events.find((one) => one.kind === "transferred");
   assert.deepEqual([event?.box, event?.thread, event?.name, event?.by, event?.words], [box.id, THREAD, box.name, byAgent(THREAD), `From thread ${THREAD} to thread thr_two.`]);
-  await assert.rejects(world.boxes.get(THREAD, box.name), /This thread has no box/);
+  await assert.rejects(world.boxes.get(THREAD, box.name), /was given to thread thr_two, so this thread no longer has it/);
 });
 
 test("after a transfer, archiving the giving thread leaves the box, and archiving the receiving thread releases it", async () => {
@@ -4410,7 +4411,8 @@ test("a box whose name the receiver has already is renamed, and the answer and t
   assert.notEqual(answer.box.name, "twin");
   assert.deepEqual((await world.boxes.list("thr_two")).map((one) => one.name).sort(), [answer.box.name, "twin"].sort());
   assert.match(told[0]!.text, new RegExp(`now holds box ${answer.box.name} .*renamed from twin`));
-  assert.match(log.events.find((one) => one.kind === "transferred")?.words ?? "", new RegExp(`It was named twin, .* so it is ${answer.box.name} now\\.$`));
+  assert.equal(answer.renamedWhy, "name-taken");
+  assert.match(log.events.find((one) => one.kind === "transferred")?.words ?? "", new RegExp(`It was named twin, but thread thr_two already has a box of that name, so it is ${answer.box.name} now\\.$`));
 });
 
 test("a transfer is refused for spares, a thread's own machine, the holder itself and the spares as receiver, and a box being released, gone or failed", async () => {
@@ -4514,7 +4516,7 @@ test("a giver's record that a transfer stopped short of deleting is acted on by 
 
   assert.deepEqual(await world.boxes.list(THREAD), []);
   assert.deepEqual((await world.boxes.all()).map((one) => [one.id, one.threadId]), [[box.id, "thr_two"]], "listed once, under the receiver");
-  await assert.rejects(world.boxes.release(THREAD, box.name, "the giver's agent"), /This thread has no box/);
+  await assert.rejects(world.boxes.release(THREAD, box.name, "the giver's agent"), /was given to thread thr_two, so this thread no longer has it/);
   world.threads.set(THREAD, "ended");
   assert.equal(await world.boxes.releaseThread(THREAD, "archived"), 0);
   await world.boxes.sweep();
@@ -4753,11 +4755,13 @@ test("a box goes to your machines only if its kind can become a BB machine, and 
   assert.equal((await refusal(windows.world.boxes.transfer(THREAD, box.name, OPERATOR))).message, `A ${box.kindLabel} box cannot become a BB machine, so it cannot be one of your machines.`);
   assert.equal((await windows.world.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND)).box.threadId, "thr_two", "a thread takes it");
 
-  const { world } = transferWorld();
+  const { world, log } = transferWorld();
   const named = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
   await world.kv.set(`box/${THREAD}/${named.id}`, { ...(await world.kv.get<BoxRecord>(`box/${THREAD}/${named.id}`))!, name: "Build_One" });
   const yours = await world.boxes.transfer(THREAD, "Build_One", OPERATOR, BY_COMMAND);
   assert.equal(yours.renamedFrom, "Build_One");
+  assert.equal(yours.renamedWhy, "not-a-machine-name");
+  assert.equal(log.events.find((one) => one.kind === "transferred" && one.name === "Build_One")?.words, `From thread ${THREAD} to your machines. It was named Build_One, but your machines take machine names only, so it is ${yours.box.name} now.`);
   assert.match(yours.box.name, /^[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?$/);
   const toThread = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
   await world.kv.set(`box/${THREAD}/${toThread.id}`, { ...(await world.kv.get<BoxRecord>(`box/${THREAD}/${toThread.id}`))!, name: "Build_Two" });
@@ -4808,4 +4812,26 @@ test("a box's history lists its events newest first, each with when, what, who a
   );
   assert.equal(historyText({ name: "calm-otter" }, events.slice(0, 2), 1).split("\n").at(-1), "  1 earlier event is in bb box history.");
   assert.equal(historyText({ name: "calm-otter" }, []), "Box calm-otter has no events in its log. BB Box keeps a box's events for 7 days.");
+});
+
+test("a stop or start the giver asks for after a transfer finished says who holds the box now, by the name the giver knew", async () => {
+  const { world } = transferWorld();
+  const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux", name: "twin" }));
+  await ready(world.boxes, await world.boxes.acquire({ threadId: "thr_two", projectId: "prj", kind: "linux", name: "twin" }));
+  const answer = await world.boxes.transfer(THREAD, "twin", "thr_two", BY_COMMAND);
+  const words = `Box twin was given to thread thr_two and renamed ${answer.box.name} there, so this thread no longer has it. Ask thread thr_two to do it.`;
+  assert.equal((await refusal(world.boxes.stop(THREAD, "twin"))).message, words);
+  assert.equal((await refusal(world.boxes.start(THREAD, box.id))).message, words);
+  assert.match((await refusal(world.boxes.stop(THREAD, "never-had"))).message, /^This thread has no box "never-had"/);
+});
+
+test("a thread already over its box limit is told how many boxes it has, the limit, and how many to release", async () => {
+  const world = setup();
+  for (let made = 0; made < 3; made++) await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" }));
+  const names = (await world.boxes.list(THREAD)).map((one) => one.name).join(", ");
+  world.general = { ...world.general, perThreadLimit: 2 };
+  const over = await refusal(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" }));
+  assert.equal(over.message, `This thread has 3 boxes, and the most allowed is 2: ${names}. Release 2 first.`);
+  world.general = { ...world.general, perThreadLimit: 3 };
+  assert.equal((await refusal(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" }))).message, `This thread already has 3 boxes, the most allowed: ${names}. Release one first.`);
 });

@@ -453,7 +453,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const owner = options.machine ? OPERATOR : threadOf(options.thread, ctx);
               const to = options.to === TO_YOUR_MACHINES ? OPERATOR : options.to;
               const answer = await boxes.transfer(owner, positionals.box, to, BY_COMMAND);
-              return options.json ? json({ ...app.view(answer.box), from: answer.from, renamedFrom: answer.renamedFrom }) : out(transferWords(answer));
+              return options.json ? json({ ...app.view(answer.box), from: answer.from, renamedFrom: answer.renamedFrom, renamedWhy: answer.renamedWhy }) : out(transferWords(answer));
             }),
         }),
         history: cliCommand({

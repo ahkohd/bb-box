@@ -44,7 +44,8 @@ How it works:
 
 - After a transfer, the receiver's box and computer tools work on the box, and the giver's no longer find it. `bb box list` shows it under the receiver. Archiving the giver leaves it; archiving the receiver releases it.
 - Grants and box_run jobs follow the box. A box_run call of the giver that is still waiting when the box moves ends without its result; the receiver reads it with `box_job`.
-- Desktop and terminal tabs belong to a thread. The giver's open tabs say who the box was given to, in place of "Released", and do nothing more with it. The receiver opens its own.
+- Desktop and terminal tabs belong to a thread. The giver's open tabs, including a bare Desktop or Terminal tab that opened the box by itself, say who the box was given to, by the thread's title where BB gives one, in place of "Released", and do nothing more with it. The receiver opens its own.
+- A box command the giver runs after the transfer is refused with who holds the box now, found in the box log by the name or ID the giver used.
 - Both threads' panels refresh, and the receiving thread gets a message that it holds the box, which starts a turn there if it is idle.
 - A crash during a transfer leaves the box with one holder: the giver, before the index changes, and the receiver after.
 - `bb box history` lists the box's events, the transfer included, for its current holder, `box_status` shows the last few, and the box's page in the panel lists them all.

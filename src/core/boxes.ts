@@ -101,7 +101,7 @@ import {
   type SlotKind,
 } from "./device-host.ts";
 import { chooseResize, chooseSize, defaultSize, describeSize, formatMiB, kindSizes, sameMachineSize, sameSize, type SizeRequest } from "./sizes.ts";
-import { BY_OUTSIDE, EVENT_WORDS_BYTES, UNKNOWN_ACTOR, byBbBox, openStop, utf8Prefix, type Actor, type BoxEvent, type BoxEventKind, type BoxLog, type Observation } from "./box-log.ts";
+import { BY_OUTSIDE, EVENT_WORDS_BYTES, UNKNOWN_ACTOR, byBbBox, openStop, utf8Prefix, type Actor, type BoxEvent, type BoxEventKind, type BoxLog, type GivenAway, type Observation } from "./box-log.ts";
 import { POWER_CHECK_GAP_MS } from "./reach.ts";
 import { forkCapacityWords } from "./snapshot-refusals.ts";
 import { EVERYONE, NONE_SERVES_THREAD, inAcquireOrder, isShared, keptForOthersWords, reservedRank, servesAudience, threadAudience, tiersFor, type Audience } from "./reserved.ts";
@@ -709,6 +709,14 @@ export interface TransferAnswer {
   readonly box: BoxRecord;
   readonly from: string;
   readonly renamedFrom: string | null;
+  readonly renamedWhy: RenameReason | null;
+}
+
+export type RenameReason = "name-taken" | "not-a-machine-name";
+
+export function renamedWords(from: string, why: RenameReason, now: Pick<BoxRecord, "name" | "threadId">): string {
+  const because = why === "name-taken" ? `${holderWords(now.threadId)} already ${now.threadId === OPERATOR ? "have" : "has"} a box of that name` : "your machines take machine names only";
+  return `It was named ${from}, but ${because}, so it is ${now.name} now.`;
 }
 
 function byCreation(a: BoxRecord, b: BoxRecord): number {
@@ -726,18 +734,28 @@ function recordedTwice(keys: readonly string[]): Set<string> {
   return twice;
 }
 
-function atLimitWords(active: readonly Pick<BoxRecord, "name">[]): string {
-  return `already has ${active.length} ${active.length === 1 ? "box" : "boxes"}, the most allowed: ${active.map((box) => box.name).join(", ")}.`;
+function toReleaseWords(active: readonly unknown[], limit: number): string {
+  const count = active.length - limit + 1;
+  return count === 1 ? "one" : String(count);
+}
+
+function atLimitWords(active: readonly Pick<BoxRecord, "name">[], limit: number): string {
+  const names = active.map((box) => box.name).join(", ");
+  if (active.length > limit) return `has ${active.length} boxes, and the most allowed is ${limit}: ${names}.`;
+  return `already has ${active.length} ${active.length === 1 ? "box" : "boxes"}, the most allowed: ${names}.`;
 }
 
 export function holderWords(threadId: string): string {
   return threadId === OPERATOR ? "your machines" : `thread ${threadId}`;
 }
 
-export function changedHands(box: Pick<BoxRecord, "name">, now: Pick<BoxRecord, "name" | "threadId">): BoxError {
+const BEFORE_IT_RAN = " before this could run, so nothing was done.";
+const AFTER_IT_WENT = ", so this thread no longer has it.";
+
+export function changedHands(box: Pick<BoxRecord, "name">, now: Pick<BoxRecord, "name" | "threadId">, when = BEFORE_IT_RAN): BoxError {
   const renamed = now.name === box.name ? "" : ` and renamed ${now.name} there`;
   const ask = now.threadId === OPERATOR ? "Ask the user, who holds it now." : `Ask thread ${now.threadId} to do it.`;
-  return new BoxError("not_found", `Box ${box.name} was given to ${holderWords(now.threadId)}${renamed} before this could run, so nothing was done. ${ask}`);
+  return new BoxError("not_found", `Box ${box.name} was given to ${holderWords(now.threadId)}${renamed}${when} ${ask}`);
 }
 
 const TRANSFER_HOLDS: readonly (readonly [(box: BoxRecord) => boolean, string])[] = [
@@ -1390,11 +1408,25 @@ export class Boxes {
     return threadId ? this.#read(threadId, boxId) : null;
   }
 
+  async #givenAwayBy(threadId: string, ref: string): Promise<BoxError | null> {
+    let given: GivenAway | null = null;
+    try {
+      given = this.#deps.events?.gaveAway?.(threadId, ref) ?? null;
+    } catch (error) {
+      this.#deps.logError("box log", error);
+    }
+    if (!given) return null;
+    const now = await this.find(given.box);
+    return now && now.threadId !== threadId ? changedHands(given, now, AFTER_IT_WENT) : null;
+  }
+
   /** A thread's box by ID or friendly name. */
   async get(threadId: string, ref: string): Promise<BoxRecord> {
     const boxes = await this.list(threadId);
     const box = boxes.find((candidate) => candidate.id === ref) ?? boxes.find((candidate) => candidate.name === ref);
     if (!box) {
+      const given = await this.#givenAwayBy(threadId, ref);
+      if (given) throw given;
       const names = boxes.map((candidate) => candidate.name).join(", ");
       throw new BoxError("not_found", `This thread has no box "${ref}".${names ? ` Its boxes are: ${names}.` : " It has no boxes."}`);
     }
@@ -1682,7 +1714,7 @@ export class Boxes {
         const existing = await this.list(input.threadId);
         const active = existing.filter((box) => isActive(box) && box.role === "box");
         if (owned && general.perThreadLimit !== null && active.length >= general.perThreadLimit) {
-          throw new BoxError("limit_reached", `This thread ${atLimitWords(active)} Release one first.`);
+          throw new BoxError("limit_reached", `This thread ${atLimitWords(active, general.perThreadLimit)} Release ${toReleaseWords(active, general.perThreadLimit)} first.`);
         }
         const taken = new Set(existing.filter((box) => box.state !== "gone").map((box) => box.name));
         if (input.name !== undefined && taken.has(input.name)) throw new BoxError("invalid_name", `There is a machine called ${input.name} already.`);
@@ -1834,7 +1866,7 @@ export class Boxes {
     const yours = request.threadId === OPERATOR;
     const active = existing.filter((box) => isActive(box) && box.role === "box");
     if (!yours && ownedByThread(request.threadId) && general.perThreadLimit !== null && active.length >= general.perThreadLimit) {
-      throw new BoxError("limit_reached", `This thread ${atLimitWords(active)} Release one first.`);
+      throw new BoxError("limit_reached", `This thread ${atLimitWords(active, general.perThreadLimit)} Release ${toReleaseWords(active, general.perThreadLimit)} first.`);
     }
     const taken = new Set(existing.filter((box) => box.state !== "gone").map((box) => box.name));
     if (request.name !== undefined && taken.has(request.name)) throw new BoxError("invalid_name", `There is a ${yours ? "machine" : "box"} called ${request.name} already${yours ? "" : " in this thread"}.`);
@@ -3321,20 +3353,21 @@ export class Boxes {
     const held = await this.list(to);
     const active = held.filter((other) => isActive(other) && other.role === "box");
     if (ownedByThread(to) && current.role === "box" && general.perThreadLimit !== null && active.length >= general.perThreadLimit) {
-      throw new BoxError("limit_reached", `Thread ${to} ${atLimitWords(active)} It can release one first, or the user can raise the limit in ${PRODUCT}'s settings.`);
+      throw new BoxError("limit_reached", `Thread ${to} ${atLimitWords(active, general.perThreadLimit)} It can release ${toReleaseWords(active, general.perThreadLimit)} first, or the user can raise the limit in ${PRODUCT}'s settings.`);
     }
     const taken = new Set(held.filter((other) => other.state !== "gone").map((other) => other.name));
-    const keepsName = !taken.has(current.name) && (to !== OPERATOR || isMachineName(current.name));
+    const renamedWhy: RenameReason | null = taken.has(current.name) ? "name-taken" : to === OPERATOR && !isMachineName(current.name) ? "not-a-machine-name" : null;
+    const keepsName = renamedWhy === null;
     const name = keepsName ? current.name : generateName(await this.#liveNames(taken), this.#random);
     const relabelOwed = this.#deps.backends.get(current.backend)?.relabel && current.guest ? { from: current.relabelOwed?.from ?? current.name } : (current.relabelOwed ?? null);
     const written = await this.#write({ ...current, threadId: to, projectId, name, endToldAt: null, relabelOwed });
     await this.#deps.kv.set(indexKey(written.id), to);
     await this.#deps.kv.delete(recordKey(current.threadId, current.id));
     this.#deps.notify(current.threadId);
-    const renamed = keepsName ? "" : ` It was named ${current.name}, which ${holderWords(to)} already ${to === OPERATOR ? "have" : "has"} or cannot take, so it is ${name} now.`;
+    const renamed = renamedWhy ? ` ${renamedWords(current.name, renamedWhy, { name, threadId: to })}` : "";
     this.#event(current, "transferred", who, { words: `From ${holderWords(current.threadId)} to ${holderWords(to)}.${renamed}` });
     this.#deps.log?.(`Transferred box ${name} (${written.id}) from ${holderWords(current.threadId)} to ${holderWords(to)}.`);
-    return { box: written, from: current.threadId, renamedFrom: keepsName ? null : current.name };
+    return { box: written, from: current.threadId, renamedFrom: keepsName ? null : current.name, renamedWhy };
   }
 
   async #payRelabel(box: BoxRecord): Promise<BoxRecord> {

@@ -8561,7 +8561,7 @@ test("box_transfer gives a box to another thread with its snapshots and running 
   t.after(() => harness.lifecycle.dispose());
   new FakeSnapshots().attach(world.backend!, Date.now);
   const RECEIVER = "thr_receiver";
-  world.threads.set(RECEIVER, makeThreadResponse({ id: RECEIVER, projectId: PROJECT, environmentId: "env_two", providerId: "claude-code" }));
+  world.threads.set(RECEIVER, makeThreadResponse({ id: RECEIVER, title: "Carry on with QA", projectId: PROJECT, environmentId: "env_two", providerId: "claude-code" }));
   await tool("box_acquire", {});
   const box = await only(app);
   assert.match(text(await tool("box_snapshot", { box: box.name, name: "before" })), /^Took snapshot "before"/);
@@ -8585,8 +8585,9 @@ test("box_transfer gives a box to another thread with its snapshots and running 
   assert.match(text(await tool("box_run", { box: box.name, command: "touch go" }, RECEIVER)), /^Exit code 0/);
   await until("the giver's job, read by the receiver", async () => /^Job [0-9a-f]{12} ended with exit code 0 in box \S+\.\n\nstdout:\nstarted\nfinished\n/.test(text(await tool("box_job", { box: box.name, job: job! }, RECEIVER))));
   const giversTab = (await harness.behavior.callRpc("desktop", { threadId: THREAD, box: box.id })) as { box: unknown; givenTo?: unknown };
-  assert.deepEqual([giversTab.box, giversTab.givenTo], [null, { name: box.name, holder: `thread ${RECEIVER}` }]);
-  assert.deepEqual(await harness.behavior.callRpc("handBack", { threadId: THREAD, box: box.id }), { box: null, error: `Box ${box.name} was given to thread ${RECEIVER}, so this tab no longer shows it.` });
+  assert.deepEqual([giversTab.box, giversTab.givenTo], [null, { name: box.name, holder: "the thread Carry on with QA" }]);
+  assert.deepEqual(await harness.behavior.callRpc("handBack", { threadId: THREAD, box: box.id }), { box: null, error: `Box ${box.name} was given to the thread Carry on with QA, so this tab no longer shows it.` });
+  assert.ok(text(await tool("box_stop", { box: box.name })).includes(`Box ${box.name} was given to thread ${RECEIVER}, so this thread no longer has it. Ask thread ${RECEIVER} to do it.`));
   const nowhere = await tool("box_transfer", { box: box.name, to: "thr_nowhere" }, RECEIVER);
   assert.equal(text(nowhere), "BB has no thread thr_nowhere. Name the thread by its ID, as bb thread list shows it.");
   assert.match(text(await tool("box_snapshots", { box: box.name }, RECEIVER)), /\n  "before" \(sn/);
@@ -8643,7 +8644,7 @@ test("bb box history lists a box's events newest first for its holder only, and 
   assert.deepEqual([asJson.events.length, asJson.events[0]?.kind], [total, "transferred"]);
   const giver = await harness.behavior.runCli(["history", box.name, "--thread", THREAD]);
   assert.equal(giver.exitCode, 1);
-  assert.match(giver.stderr ?? "", /This thread has no box/);
+  assert.match(giver.stderr ?? "", new RegExp(`was given to thread ${RECEIVER}, so this thread no longer has it`));
 
   const status = text(await tool("box_status", { box: box.name }, RECEIVER));
   const recent = status.split("\n");
@@ -8677,16 +8678,16 @@ test("box_status shows a thread that runs on a box only the snapshot events of i
 test("a desktop tab says a box was given away only to the thread that gave it", async (t) => {
   const { harness, app, world, tool } = await start({ "fake-enabled": true });
   t.after(() => harness.lifecycle.dispose());
-  world.threads.set("thr_stranger", makeThreadResponse({ id: "thr_stranger", projectId: PROJECT, environmentId: "env_two" }));
+  world.threads.set("thr_stranger", makeThreadResponse({ id: "thr_stranger", title: "Run the checks", projectId: PROJECT, environmentId: "env_two" }));
   await tool("box_acquire", {});
   const box = await only(app);
   assert.equal(isError(await tool("box_transfer", { box: box.name, to: "thr_stranger" })), false);
   const giver = (await harness.behavior.callRpc("desktop", { threadId: THREAD, box: box.id })) as { givenTo?: unknown };
-  assert.deepEqual(giver.givenTo, { name: box.name, holder: "thread thr_stranger" });
+  assert.deepEqual(giver.givenTo, { name: box.name, holder: "the thread Run the checks" });
   const stranger = (await harness.behavior.callRpc("desktop", { threadId: "thr_never", box: box.id })) as { box: unknown; givenTo?: unknown };
   assert.deepEqual([stranger.box, stranger.givenTo], [null, undefined]);
   const handBack = (await harness.behavior.callRpc("handBack", { threadId: "thr_never", box: box.id })) as { error: string };
-  assert.doesNotMatch(handBack.error, /given to|thr_stranger/);
+  assert.doesNotMatch(handBack.error, /given to|thr_stranger|Run the checks/);
 });
 
 test("a box's page carries its log's events, which the panel lists", async (t) => {

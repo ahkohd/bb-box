@@ -12,6 +12,7 @@ import {
   type BoxLog,
   type BoxLogView,
   type EndedBox,
+  type GivenAway,
   type ObservedState,
 } from "../core/box-log.ts";
 import { SCHEMA, type AttachedFile } from "./attached-files.ts";
@@ -337,6 +338,15 @@ export class BoxLogStore implements BoxLog {
       this.#logError("read the box log", error);
       return null;
     }
+  }
+
+  gaveAway(threadId: string, ref: string): GivenAway | null {
+    if (this.#file.problem) return null;
+    const row = this.#file
+      .db()
+      .prepare(`SELECT box, name FROM ${this.#table()} WHERE kind = 'transferred' AND thread = ? AND (box = ? OR name = ?) ORDER BY seq DESC LIMIT 1`)
+      .get(threadId, ref, ref) as { box: string; name: string } | undefined;
+    return row ?? null;
   }
 
   events(boxId: string): BoxEvent[] {

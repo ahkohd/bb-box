@@ -11,7 +11,7 @@ import type { TryResult } from "./bakes.ts";
 import type { Draft } from "../core/draft.ts";
 import type { ImageVersions, ImageView, OwnImagesOf } from "./images.ts";
 import { FOLLOWED } from "../backends/versions.ts";
-import { OPERATOR, RELEASE_OR_DELETE_KEPT, extraFeatures, holderWords, type TransferAnswer, forkedFromWords, isAcquiring, resizingWords, stopWords, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
+import { OPERATOR, RELEASE_OR_DELETE_KEPT, extraFeatures, holderWords, renamedWords, type TransferAnswer, forkedFromWords, isAcquiring, resizingWords, stopWords, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
 import type { ControlView } from "../core/control.ts";
 import type { Problem } from "../core/document.ts";
 import type { MovedCopy } from "../core/move.ts";
@@ -1092,7 +1092,7 @@ export const TO_YOUR_MACHINES = "machines";
 
 export function transferWords(answer: TransferAnswer): string {
   const { box, from } = answer;
-  const renamed = answer.renamedFrom ? ` It was ${answer.renamedFrom}, a name ${holderWords(box.threadId)} already ${box.threadId === OPERATOR ? "have" : "has"} or cannot take, so it is ${box.name} now.` : "";
+  const renamed = answer.renamedFrom && answer.renamedWhy ? ` ${renamedWords(answer.renamedFrom, answer.renamedWhy, box)}` : "";
   const ends = box.threadId === OPERATOR ? "No thread ending releases it now." : `It is released when ${holderWords(box.threadId)} is archived or deleted${from === OPERATOR ? "" : `, not with ${holderWords(from)}`}.`;
   return `Box ${box.name} is now held by ${holderWords(box.threadId)}, from ${holderWords(from)}. Its disk, processes and snapshots are as they were.${renamed} ${ends}`;
 }

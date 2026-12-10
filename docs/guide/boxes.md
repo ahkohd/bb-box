@@ -82,7 +82,7 @@ The receiving thread must be open, and its project must be one the box's backend
 
 A transfer is refused, and says why, while BB Box is working on the box, as when it starts, stops, resizes, restores or takes a snapshot of it: try again once that is done. Commands running in the box do not stop a transfer, and keep running. Spares, a box being released and the box a thread runs on as its own machine cannot change hands. Neither can a box go to a thread that already has as many boxes as it may.
 
-The giving thread's open desktop and terminal tabs then say who the box was given to. Anything that thread asked for and that waited behind the transfer, such as a stop, is refused, and says who holds the box now.
+The giving thread's open desktop and terminal tabs then say who the box was given to, by the thread's title where BB gives one. Anything that thread asks for on the box afterwards, such as a stop, is refused, and says who holds the box now, as is anything it asked for that waited behind the transfer.
 
 The box's log records each transfer, with who asked, and `bb box history` lists it.
 

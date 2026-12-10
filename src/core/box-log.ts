@@ -136,9 +136,15 @@ export interface BoxEvent {
   readonly state?: string | null;
 }
 
+export interface GivenAway {
+  readonly box: string;
+  readonly name: string;
+}
+
 export interface BoxLog {
   record(event: BoxEvent): void;
   latest(boxId: string, kinds: readonly BoxEventKind[]): BoxEvent | null;
+  gaveAway?(threadId: string, ref: string): GivenAway | null;
 }
 
 export const EVENT_WORDS_BYTES = 1024;

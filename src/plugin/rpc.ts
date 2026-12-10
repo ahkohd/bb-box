@@ -269,10 +269,15 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
     return found && found.threadId !== threadId ? found : null;
   };
 
+  const givenHolder = async (box: BoxRecord): Promise<string> => {
+    const title = (await app.holderOf(box).catch(() => null))?.title?.trim();
+    return title ? `the thread ${title}` : holderWords(box.threadId);
+  };
+
   const desktopBox = async (threadId: string, ref: string): Promise<BoxRecord> => {
     const { box } = await app.resolve(threadId, ref).catch(async (error: unknown) => {
       const given = error instanceof BoxError && error.code === "not_found" ? await givenAway(threadId, ref) : null;
-      throw given ? new ControlError(`Box ${given.name} was given to ${holderWords(given.threadId)}, so this tab no longer shows it.`) : error;
+      throw given ? new ControlError(`Box ${given.name} was given to ${await givenHolder(given)}, so this tab no longer shows it.`) : error;
     });
     if (!box.capabilities.displays.length) throw new ControlError(`Box ${box.name} has no desktop.`);
     return box;
@@ -330,7 +335,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
       const videoByDefault = video && !desktopDisplays(box.capabilities.displays).some((display) => display.protocol === "selkies" && display.byChoice);
       const sharp = box ? await app.desktops.sharp(box.id).catch(() => null) : null;
       const switching = !!box && app.desktops.switching(box.id);
-      return { box: box ? app.view(box) : null, ...(given ? { givenTo: { name: given.name, holder: holderWords(given.threadId) } } : {}), desktopPath: app.desktops.path, terminalPath: app.terminals.path, video, videoByDefault, sharp, switching };
+      return { box: box ? app.view(box) : null, ...(given ? { givenTo: { name: given.name, holder: await givenHolder(given) } } : {}), desktopPath: app.desktops.path, terminalPath: app.terminals.path, video, videoByDefault, sharp, switching };
     },
     "desktop.sharp": async ({ threadId, box: ref, on }) => {
       try {

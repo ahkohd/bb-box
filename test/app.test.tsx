@@ -12934,3 +12934,26 @@ test("a box's page shows no history when its log has no events", async () => {
   await slot.findByRole("heading", { level: 1 });
   expect(slot.queryByRole("region", { name: "History" })).toBeNull();
 });
+
+test("the Terminal tab opened bare stays on the box it opened once the thread gives it away, and says who has it", async () => {
+  const action = app.threadPanelActions.find((candidate) => candidate.id === "terminal");
+  const { handlers, give } = server([box()]);
+  const slot = renderSlot(action!, { threadId: THREAD, params: null }, { rpc: handlers, pluginId: "bb-box" });
+  await waitFor(() => expect(new URL(FakeSocket.made.at(-1)!.url).searchParams.get("box")).toBe("box_1"));
+  give("box_1", "the thread Carry on with QA");
+  await slot.behavior.emitRealtime("changed", { threadId: THREAD });
+  expect(await slot.findByText("calm-otter was given to the thread Carry on with QA, so this tab no longer shows it.")).toBeTruthy();
+  expect(slot.getByText("Given away")).toBeTruthy();
+  expect(slot.queryByText("No box with a terminal")).toBeNull();
+});
+
+test("the Desktop tab opened bare stays on the box it opened once the thread gives it away, and says who has it", async () => {
+  const action = app.threadPanelActions.find((candidate) => candidate.id === "desktop");
+  const { handlers, give } = server([desktopBox()]);
+  const slot = renderSlot(action!, { threadId: THREAD, params: null }, { rpc: handlers, pluginId: "bb-box" });
+  await waitFor(() => expect(novnc.FakeRfb.made).toHaveLength(1));
+  give("box_2", "the thread Carry on with QA");
+  await slot.behavior.emitRealtime("changed", { threadId: THREAD });
+  expect(await slot.findByText("bold-heron was given to the thread Carry on with QA, so this tab no longer shows it.")).toBeTruthy();
+  expect(slot.queryByText("No desktop box")).toBeNull();
+});
