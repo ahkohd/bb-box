@@ -1,6 +1,6 @@
 import type { BoxRecord } from "./boxes.ts";
 import { isSecureRole, withSecureValuesHidden } from "./secure-fields.ts";
-import { ComputerError, IMAGE_MAX_EDGE, TREE_LIMIT, chord, pngSize, type ActInput, type ComputerResult, type Direction, type TypeInput, type WindowRef } from "./computer.ts";
+import { ComputerError, HOLDS_CONTROL, IMAGE_MAX_EDGE, REFERENCES_HOLD, TREE_LIMIT, chord, pngSize, type ActInput, type ComputerResult, type Direction, type TypeInput, type WindowRef } from "./computer.ts";
 import {
   KEYBOARD_KEY_ROLE,
   PERSON_HAS_CONTROL_WORDS,
@@ -228,16 +228,16 @@ function signature(snapshot: Snapshot): string {
 function failure(answer: Extract<DeviceAnswer, { ok: false }>, what: string): ComputerError {
   const words = answer.error.words;
   const hints: Partial<Record<DeviceErrorCode, readonly [ConstructorParameters<typeof ComputerError>[0], string]>> = {
-    "person-has-control": ["paused", "Leave the device alone until the person hands control back, or until they ask you to continue: then call computer_take_control."],
-    "stale-geometry": ["stale", "Call computer_screenshot or computer_observe again, and act on what it gives."],
-    "not-booted": ["driver", "Call box_status to see when the device has booted."],
-    busy: ["driver", "Call box_status, and try again once it says the device has booted."],
-    "bad-value": ["input", "Change what you gave, as the words say."],
-    unsupported: ["unsupported", "Use box_run in the box instead."],
-    superseded: ["driver", `Try again in a few seconds: another ${PRODUCT} instance holds the box's device server.`],
-    "held-elsewhere": ["refused", "Use computer_screenshot until it ends, then read the elements again."],
+    "person-has-control": ["paused", HOLDS_CONTROL],
+    "stale-geometry": ["stale", "computer_screenshot and computer_observe give the screen as it is now."],
+    "not-booted": ["driver", "box_status says when the device has booted."],
+    busy: ["driver", "box_status says when the device has booted."],
+    "bad-value": ["input", "The words say what it takes."],
+    unsupported: ["unsupported", "box_run works in the box."],
+    superseded: ["driver", `Another ${PRODUCT} instance holds the box's device server.`],
+    "held-elsewhere": ["refused", "computer_screenshot works while it lasts, and the elements can be read once it ends."],
   };
-  const [code, hint] = hints[answer.error.code] ?? (["driver", "Call box_status to see the device's state, then try again."] as const);
+  const [code, hint] = hints[answer.error.code] ?? (["driver", "box_status gives the device's state."] as const);
   return new ComputerError(code, answer.error.code === "person-has-control" ? PERSON_HAS_CONTROL_WORDS : `${what}: ${words}`, hint);
 }
 
@@ -284,7 +284,7 @@ export class DeviceComputer {
 
   #gate(box: BoxRecord): void {
     if (this.#deps.personHasControl(box.id)) {
-      throw new ComputerError("paused", PERSON_HAS_CONTROL_WORDS, "Leave the device alone until the person hands control back, or until they ask you to continue: then call computer_take_control.");
+      throw new ComputerError("paused", PERSON_HAS_CONTROL_WORDS, HOLDS_CONTROL);
     }
   }
 
@@ -296,7 +296,7 @@ export class DeviceComputer {
 
   #screen(state: DeviceState): { readonly screen: VideoSize; readonly generation: number; readonly orientation: string } {
     if (state.power.is !== "booted" || !state.geometry) {
-      throw new ComputerError("driver", `The ${state.model} is not showing a screen yet: it is ${state.power.is}.`, "Call box_status to see when the device has booted.");
+      throw new ComputerError("driver", `The ${state.model} is not showing a screen yet: it is ${state.power.is}.`, "box_status says when the device has booted.");
     }
     return { screen: state.geometry.video, generation: state.geometry.generation, orientation: orientationWord(state.geometry.content) };
   }
@@ -320,7 +320,7 @@ export class DeviceComputer {
 
   async #readOnce(box: BoxRecord, state: BoxState): Promise<Snapshot> {
     const answer = await this.#ok(this.#deps.read(box, { type: "tree" }), `${PRODUCT} could not read the device's elements`);
-    if (answer.result.type !== "tree") throw new ComputerError("driver", "The device server answered a read of its elements with something else.", "Try again.");
+    if (answer.result.type !== "tree") throw new ComputerError("driver", "The device server answered a read of its elements with something else.");
     const { screen, orientation } = this.#screen(answer.state);
     const elements = answer.result.elements.map(withSecureValuesHidden);
     const snapshot = this.#snapshot(state, answer.state.model, answer.state.platform, answer.result.generation, screen, orientation, elements);
@@ -384,9 +384,9 @@ export class DeviceComputer {
     const remembered = state.refs.get(ref);
     const direct = snapshot.byRef.get(ref);
     if (direct && remembered?.generation === snapshot.generation) return direct;
-    if (!remembered) throw new ComputerError("stale", `There is no element ${ref}: references come from computer_observe on this box.`, `Call computer_observe with window ${DEVICE_WINDOW}.`);
+    if (!remembered) throw new ComputerError("stale", `There is no element ${ref}: references come from computer_observe on this box.`, `computer_observe with window ${DEVICE_WINDOW} gives references.`);
     if (remembered.generation !== snapshot.generation) {
-      throw new ComputerError("stale", `The device turned or changed since you read ${ref}, ${remembered.words}, so its reference is void.`, `Call computer_observe with window ${DEVICE_WINDOW} again.`);
+      throw new ComputerError("stale", `The device turned or changed since you read ${ref}, ${remembered.words}, so its reference is void.`, `computer_observe with window ${DEVICE_WINDOW} gives new references.`);
     }
     const found = matchIn(remembered, snapshot.shown.map((shown) => ({ element: shown.element, key: shown.key, ordinal: shown.ordinal, count: shown.count })));
     if (found.is === "found") return snapshot.shown[found.index]!;
@@ -394,7 +394,7 @@ export class DeviceComputer {
       const named = found.indices.map((index) => snapshot.shown[index]!).map((shown) => `${shown.ref} at ${centre(shown.element.frame).x},${centre(shown.element.frame).y}`);
       throw new ComputerError("refused", `${ref}, ${remembered.words}, is ambiguous now: ${named.length} elements match it (${named.join(", ")}), and ${PRODUCT} cannot tell which was yours.`, `Act on one of them by its new reference, or call computer_observe with window ${DEVICE_WINDOW}.`);
     }
-    throw new ComputerError("stale", `${ref}, ${remembered.words}, is no longer on the device's screen.`, `Call computer_observe with window ${DEVICE_WINDOW} to see what is there now.`);
+    throw new ComputerError("stale", `${ref}, ${remembered.words}, is no longer on the device's screen.`, `computer_observe with window ${DEVICE_WINDOW} shows what is there now.`);
   }
 
   #tree(snapshot: Snapshot, query: string | undefined, limit: number): string {
@@ -427,7 +427,7 @@ export class DeviceComputer {
       const snapshot = await this.#read(box, state);
       return {
         text: `${this.#heading(snapshot)} A device box has this one window: the device's screen. An alert, such as one asking to allow something, shows inside it.`,
-        hints: [`Call computer_observe with window ${DEVICE_WINDOW} to read it.`],
+        hints: [`computer_observe with window ${DEVICE_WINDOW} reads it.`],
       };
     });
   }
@@ -447,9 +447,9 @@ export class DeviceComputer {
 
   async #image(box: BoxRecord, state: BoxState): Promise<{ readonly words: string; readonly image: { readonly data: string; readonly mimeType: string } }> {
     const answer = await this.#ok(this.#deps.read(box, { type: "screenshot", longestEdge: IMAGE_MAX_EDGE }), `${PRODUCT} could not take the device's screenshot`);
-    if (answer.result.type !== "screenshot") throw new ComputerError("driver", "The device server answered a screenshot with something else.", "Try again.");
+    if (answer.result.type !== "screenshot") throw new ComputerError("driver", "The device server answered a screenshot with something else.");
     const size = pngSize(answer.result.png);
-    if (!size) throw new ComputerError("driver", "The device server's screenshot is not a PNG.", "Try again.");
+    if (!size) throw new ComputerError("driver", "The device server's screenshot is not a PNG.");
     const source = answer.result.source ?? size;
     state.image = { width: size.width, height: size.height, source, generation: answer.result.generation };
     const scale = Math.round((size.width / source.width) * 1000) / 1000;
@@ -466,14 +466,14 @@ export class DeviceComputer {
       return {
         text: `Window ${DEVICE_WINDOW}, the device's screen. ${image.words}`,
         image: image.image,
-        hints: ["Prefer references from computer_observe: they do not depend on where things are drawn."],
+        hints: [REFERENCES_HOLD],
       };
     });
   }
 
   #pixelPoint(state: BoxState, x: number, y: number): Point {
     const image = state.image;
-    if (!image) throw new ComputerError("input", "x and y are pixels of your latest image of the device, and there is none yet.", `Call computer_screenshot with window ${DEVICE_WINDOW} first, or act on a reference.`);
+    if (!image) throw new ComputerError("input", "x and y are pixels of your latest image of the device, and there is none yet.", `computer_screenshot with window ${DEVICE_WINDOW} gives an image whose pixels x and y take, and computer_act takes a reference without one.`);
     if (x >= image.width || y >= image.height) throw new ComputerError("input", `${x},${y} is outside your latest image of the device, ${image.width}x${image.height}.`, "Give a point inside it.");
     return { x: Math.round(((x + 0.5) * image.source.width) / image.width), y: Math.round(((y + 0.5) * image.source.height) / image.height), generation: image.generation };
   }
@@ -489,7 +489,7 @@ export class DeviceComputer {
       if (!visible) {
         const off = whereOff(shown.element.frame, before.screen)!;
         const direction = off.startsWith("below") ? "down" : off.startsWith("above") ? "up" : off.startsWith("right") ? "right" : "left";
-        throw new ComputerError("input", `${shown.ref}, ${elementWords(shown.element)}, is ${off}.`, `Scroll ${direction} to it first with computer_act's scroll, then observe again.`);
+        throw new ComputerError("input", `${shown.ref}, ${elementWords(shown.element)}, is ${off}.`, `computer_act's scroll ${direction} brings it on screen, and computer_observe then gives its new place.`);
       }
       const point = await this.#uncovered(box, shown, visible, before.screen);
       return { before, shown, point: { ...point, generation: before.generation }, words };
@@ -511,7 +511,7 @@ export class DeviceComputer {
     }
     const by = covering ? elementWords(covering) : "something else";
     const upper = shown.element.frame.y + shown.element.frame.height / 2 < screen.height / 2;
-    throw new ComputerError("input", `${shown.ref}, ${elementWords(shown.element)}, is covered by ${by} where it is now, so a tap would reach that instead.`, `Scroll ${upper ? "up" : "down"} with computer_act's scroll to bring it clear, then observe again, or tap what you can see with x and y from computer_screenshot.`);
+    throw new ComputerError("input", `${shown.ref}, ${elementWords(shown.element)}, is covered by ${by} where it is now, so a tap would reach that instead.`, `computer_act's scroll ${upper ? "up" : "down"} brings it clear, and computer_observe then gives its new place. A tap with x and y from computer_screenshot reaches what is shown there.`);
   }
 
   async #frames(box: BoxRecord): Promise<number> {
@@ -587,7 +587,7 @@ export class DeviceComputer {
           done = `Pressed ${target.words} for ${LONG_PRESS_MS / 1000} s, as a right click is on a device.`;
           break;
         case "drag": {
-          if (input.toX === undefined || input.toY === undefined) throw new ComputerError("input", "drag needs to_x and to_y: where to drag to, in pixels of your latest image.", `Call computer_screenshot with window ${DEVICE_WINDOW} for an image, then give to_x and to_y.`);
+          if (input.toX === undefined || input.toY === undefined) throw new ComputerError("input", "drag needs to_x and to_y: where to drag to, in pixels of your latest image.", `computer_screenshot with window ${DEVICE_WINDOW} gives an image whose pixels to_x and to_y take.`);
           const to = this.#pixelPoint(state, input.toX, input.toY);
           const from = { ...target.point, generation: to.generation };
           await this.#send(box, { type: "swipe", from, to, ms: DRAG_MS }, "The drag failed");
@@ -637,7 +637,7 @@ export class DeviceComputer {
       throw new ComputerError(
         "refused",
         `${target.words}, is not a text field, so set_value cannot set it: on a device set_value sets fields you type in. Drag it with computer_act's drag instead.`,
-        `Call computer_screenshot with window ${DEVICE_WINDOW}, then computer_act with action drag from its handle, x and y, to to_x and to_y. A button or switch takes a click.`,
+        `computer_screenshot with window ${DEVICE_WINDOW} shows its handle, and computer_act with action drag goes from x and y to to_x and to_y. A button or switch takes a click.`,
       );
     }
     const frames = await this.#frames(box);
@@ -687,7 +687,7 @@ export class DeviceComputer {
         throw new ComputerError(
           "input",
           `Typed ${quoted(input.text)} into ${words}, but ${landed.field} reads ${quoted(landed.reads)}: the device has not taken all of the keys, so ${PRODUCT} did not press ${input.keys}.${seen.parts.length ? `\n\n${seen.parts.join("\n\n")}` : ""}`,
-          `Clear the field, such as with keys ${selectAllModifier(before.platform) === "control" ? "ctrl" : "cmd"}+a then Backspace, and type the text again.`,
+          `computer_type with keys ${selectAllModifier(before.platform) === "control" ? "ctrl" : "cmd"}+a then Backspace clears the field.`,
         );
       }
     }
@@ -756,7 +756,7 @@ export class DeviceComputer {
       const settled = await this.#settled(box);
       const after = await this.#read(box, state);
       const still = settled.quiet ? "" : ` The screen was still changing ${DEVICE_SETTLE.mostMs / 1000} s after.`;
-      return { text: `${done} ${this.#heading(after)}${still}`, hints: [`Call computer_observe with window ${DEVICE_WINDOW} to read it.`] };
+      return { text: `${done} ${this.#heading(after)}${still}`, hints: [`computer_observe with window ${DEVICE_WINDOW} reads it.`] };
     });
   }
 
@@ -770,7 +770,7 @@ export class DeviceComputer {
     if (took) {
       return {
         text: `You took control of box ${box.name}'s device back. Touches and keys the person held were let go. The screen may have changed, and earlier references and images are gone.`,
-        hints: [`Call computer_observe with window ${DEVICE_WINDOW} before acting.`],
+        hints: [`computer_observe with window ${DEVICE_WINDOW} reads the screen as it is now.`],
       };
     }
     return { text: `You already have control of box ${box.name}'s device.`, hints: [] };

@@ -92,7 +92,8 @@ Docs, CLI help, tool descriptions, errors and every word in the panel are plain 
 
 - Active voice, sentence case and British spelling. ASCII only. No `+` or `&` as a conjunction.
 - Say what people see, not internal names: "Linux desktop", not `linux-desktop`; "Release", not `box_release`.
-- An error or refusal says what to do next, and never holds a credential. What agents read about a transfer says only what is and what is refused ([decision 119](docs/decisions/119-what-an-agent-reads-about-a-transfer-says-what-is-and-what-is-refused.md)).
+- An error or refusal that a person reads says what to do next. Neither a person's nor an agent's holds a credential.
+- What an agent reads states facts: what is, what is refused and why, the tools that work on the box next and values they take. It never says to try again, wait, ask the user, release a box and acquire another, or copy out first ([decision 126](docs/decisions/126-what-an-agent-reads-states-facts-and-pointers-not-advice.md)). `npm test` checks it with `scripts/agent-advice.ts`.
 - A number carries its unit and what limits it: "usually 5 to 12 minutes", "about 10 GB of disk free".
 - Docs describe the design as it is now, for a reader outside the project. History goes in the decision records.
 

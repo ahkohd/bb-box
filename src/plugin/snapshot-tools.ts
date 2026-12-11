@@ -8,7 +8,7 @@ import { toolsForPurposes } from "./purposes.ts";
 import { RESTORE_FORM, RESTORE_FORM_TIMEOUT_MS, isRestoreYes, restoreFormPayload, restoreFormTitle, type RestoreFormPayload } from "./restore-form.ts";
 import type { BbBox } from "./setup.ts";
 import { deletedText, forkMayMissWords, offerSnapshotWords, restoredText, takeCheckText, takenText } from "./snapshot-words.ts";
-import { agentErrorText, boxParam, failure, ready, runsOnBox, thread, using, withHint } from "./tools.ts";
+import { agentErrorText, boxParam, failure, ready, runsOnBox, thread, using } from "./tools.ts";
 import { boxDetail, startingWords } from "./views.ts";
 import { forkedFromWords, isAcquiring, isMachineName } from "../core/boxes.ts";
 
@@ -19,21 +19,23 @@ const QUIET_WAIT_MS = 60_000;
 const QUIET_POLL_MS = 2_000;
 const ASKS_AGAIN_AT_MOST = 3;
 
-const SNAPSHOT_HINTS: Partial<Record<BoxErrorCode, string>> = {
-  not_found: "Call box_snapshots to see the boxes and snapshots this thread may see.",
-  limit_reached: "Delete a snapshot you took and no longer need with box_snapshot_delete, or ask the user.",
-  try_again: "This holds only for now, not for good: it can work once what it names changes, such as snapshots deleted or a task ended. Do what it says you can, or try again later, not in a loop.",
-  in_use: "Tell the person, in the thread, what the refusal names: it says what would have to change first.",
-  not_owner: "Ask the person, in the thread, if it should be done.",
-  needs_yes: "Call box_restore again: it asks for a yes in the thread with a form. Then end your turn.",
-  no_capacity: "Try again later, or ask the user.",
-  unsupported: "Call box_status to see what the box can do: its Snapshots line says what its backend offers.",
+const SNAPSHOT_HINTS: Partial<Record<BoxErrorCode, string | null>> = {
+  not_found: "box_snapshots lists the boxes and snapshots this thread may see.",
+  limit_reached: "box_snapshot_delete deletes a snapshot this thread took.",
+  try_again: "This holds only for now, not for good. It can work once what it names changes, such as snapshots deleted or a task ended.",
+  in_use: null,
+  not_owner: null,
+  needs_yes: "box_restore asks for a yes in the thread with a form.",
+  no_capacity: null,
+  unsupported: "box_status says what the box can do: its Snapshots line says what its backend offers.",
 };
+
+const NO_SNAPSHOT_HINT = "";
 
 function snapshotFailure(error: unknown, action: string): PluginAgentToolResult {
   const hint = error instanceof BoxError ? SNAPSHOT_HINTS[error.code] : undefined;
-  if (!hint) return failure(error, action);
-  return { content: [{ type: "text", text: agentErrorText(error, action, hint) }], isError: true };
+  if (hint === undefined) return failure(error, action);
+  return { content: [{ type: "text", text: agentErrorText(error, action, hint ?? NO_SNAPSHOT_HINT) }], isError: true };
 }
 
 function agent(threadId: string): Caller {
@@ -64,8 +66,8 @@ function takenNote(answer: { readonly evicted?: { readonly name: string } | null
 function restoredForAgent(answer: RestoreAnswer, box: BoxRecord, yes: boolean): string {
   const lines = [restoredText(answer, box.name)];
   if (yes) lines.push("It was restored on a yes given in this thread.");
-  const undo = answer.undo ? `If it went wrong, restore "${answer.undo.name}" with box_restore to undo it.` : "";
-  return `${lines.join("\n")}${next(...[undo, `Call box_status with box "${box.name}" to see it.`].filter(Boolean))}`;
+  const undo = answer.undo ? `box_restore with "${answer.undo.name}" undoes it.` : "";
+  return `${lines.join("\n")}${next(...[undo, `box_status with box "${box.name}" gives its state.`].filter(Boolean))}`;
 }
 
 function cancelledText(reason: PluginInteractionCancelReason, box: string): PluginAgentToolResult {
@@ -78,7 +80,7 @@ function cancelledText(reason: PluginInteractionCancelReason, box: string): Plug
     "plugin-disposed": `${PRODUCT} stopped, as for an update`,
     "request-aborted": "the request was cancelled",
   };
-  const text = `${PRODUCT} did not restore box ${box}: ${why[reason]}. Nothing changed.${next("Carry on with the box as it is, or ask again with box_restore if the person wants it.")}`;
+  const text = `${PRODUCT} did not restore box ${box}: ${why[reason]}. Nothing changed.`;
   return reason === "user" || reason === "timeout" ? text : { content: [{ type: "text", text }], isError: true };
 }
 
@@ -112,7 +114,7 @@ export function registerSnapshotTools(bb: BbPluginApi, app: BbBox): void {
   registerTool({
     name: "box_snapshot",
     description:
-      "Take a snapshot of a box: its disk, or with memory its disk and running apps where its backend can, so you can restore it if a change goes wrong. Take one before a change you cannot undo, such as a migration, an upgrade, a deletion or a change to the system, and when the person asks; never on a schedule of your own. A take can pause the box: call it with check first to see for how long, and tell the person before a pause of more than a few seconds. A Windows desktop on arm64 shuts Windows down for it and starts it again, closing its apps. Its answer says how long it paused the box.",
+      "Take a snapshot of a box: its disk, or with memory its disk and running apps where its backend can, so it can be restored if a change goes wrong. It is for before a change that cannot be undone, such as a migration, an upgrade, a deletion or a change to the system, and for when the person asks; not for a schedule of an agent's own. A take can pause the box: with check, it says for how long and takes nothing. A Windows desktop on arm64 shuts Windows down for it and starts it again, closing its apps. Its answer says how long it paused the box.",
     presentation: { label: { pending: "Taking a snapshot", completed: "Took a snapshot" } },
     parameters: z.object({
       box: boxParam,
@@ -127,13 +129,13 @@ export function registerSnapshotTools(bb: BbPluginApi, app: BbBox): void {
         const { box, standing } = await snapshotTarget(app, id, ref, signal);
         if (check) {
           const planned = await app.snapshots.checkTake(agent(id), box, standing, memory !== undefined ? { memory } : {});
-          return `${takeCheckText(planned, box.name)}${next("Nothing was taken. Call box_snapshot again without check to take it.")}`;
+          return `${takeCheckText(planned, box.name)}${next("Nothing was taken. box_snapshot without check takes it.")}`;
         }
         const answer = await app.snapshots.take(agent(id), box, standing, { ...(name !== undefined ? { name } : {}), ...(note !== undefined ? { note } : {}), ...(memory !== undefined ? { memory } : {}) });
         const perBox = app.snapshots.settings.perBox;
         const snapshot = answer.snapshot;
         return `${takenText(answer, box.name, perBox)}${takenNote(answer, perBox)}${next(
-          ...(snapshot ? [`Restore it with box_restore (box "${box.name}", snapshot "${snapshot.name}") if the change goes wrong, rather than undoing it by hand.`, "Delete it with box_snapshot_delete once it is no longer needed."] : []),
+          ...(snapshot ? [`box_restore with box "${box.name}" and snapshot "${snapshot.name}" restores it.`, "box_snapshot_delete deletes it."] : []),
         )}`;
       } catch (error) {
         return snapshotFailure(error, "Taking the snapshot");
@@ -158,7 +160,7 @@ export function registerSnapshotTools(bb: BbPluginApi, app: BbBox): void {
         const blocks: string[] = [];
         for (const box of own) blocks.push(boxSnapshotsText(app, id, box, { box: { id: box.id, threadId: box.threadId, name: box.name }, runsOn: machine?.id === box.id || (await runsOnBox(app, id, box, signal)) }));
         if (machine && !own.some((box) => box.id === machine.id)) blocks.unshift(boxSnapshotsText(app, id, machine, { box: { id: machine.id, threadId: machine.threadId, name: machine.name }, runsOn: true }));
-        if (!blocks.length) return `This thread has no boxes, and runs on none.${next("Call box_acquire to get a box.")}`;
+        if (!blocks.length) return `This thread has no boxes, and runs on none.${next("box_acquire gets a box.")}`;
         return `${blocks.join("\n")}${next("box_snapshot takes one; box_restore restores one; box_snapshot_delete deletes one you took.")}`;
       } catch (error) {
         return snapshotFailure(error, "Listing snapshots");
@@ -187,7 +189,7 @@ export function registerSnapshotTools(bb: BbPluginApi, app: BbBox): void {
   registerTool({
     name: "box_fork",
     description:
-      "Make a new box of this thread from a snapshot of one of its boxes, or from the box as it is now, to try two things from one set-up state. The fork gets the snapshot's files and its own identity: a new BB machine, address and keys, so it never acts as its source. Everything else on the disk comes with it, project secrets and signed-in browsers too. It starts fresh, with no apps running, at the snapshot's size.",
+      "Fork a box: a new box of this thread from a snapshot of one of its boxes, or from the box as it is now, to try two things from one set-up state. The fork gets the snapshot's files and its own identity: a new BB machine, address and keys, so it never acts as its source. Everything else on the disk comes with it, project secrets and signed-in browsers too. It starts fresh, with no apps running, at the snapshot's size.",
     presentation: { label: { pending: "Forking a box", completed: "Forked a box" } },
     parameters: forkParameters(true),
     async execute({ box: ref, snapshot, name, gpu }, { threadId, projectId, signal }) {
@@ -219,10 +221,10 @@ export function registerSnapshotTools(bb: BbPluginApi, app: BbBox): void {
         const origin = made.fork ? `\n${forkedFromWords(made.fork)}` : "";
         const settled = await ready(app, made, signal);
         const before = taken?.words ?? "";
-        if (!settled || isAcquiring(settled)) return `${before}${startingWords(settled ?? made, !!settled && app.boxes.stopping)}${origin}${next(`Call box_status with box "${made.name}" to see when it is ready.`)}`;
+        if (!settled || isAcquiring(settled)) return `${before}${startingWords(settled ?? made, !!settled && app.boxes.stopping)}${origin}${next(`box_status with box "${made.name}" says when it is ready.`)}`;
         if (settled.state === "failed") {
           const said = `${before}Fork ${settled.name} failed: ${errorForAgent(settled) ?? "no reason given"}`;
-          return { content: [{ type: "text", text: withHint(said, "Tell the person what it says, or ask the user.") }], isError: true };
+          return { content: [{ type: "text", text: said }], isError: true };
         }
         const enrolled = await app.boxes.enrolled(settled, signal);
         const mayMiss = answer.snapshot ? forkMayMissWords(answer.snapshot) : null;
@@ -236,7 +238,7 @@ export function registerSnapshotTools(bb: BbPluginApi, app: BbBox): void {
   registerTool({
     name: "box_restore",
     description:
-      `Restore a box to one of its snapshots when an attempt went wrong, rather than undoing it by hand. Everything on its disk since then goes, and the box restarts, so every process in it ends. ${PRODUCT} always takes an undo first, a snapshot of the box once stopped, or on ZFS a full copy of it. On ZFS only the newest snapshot restores. While Settings turn agents' restores off, this opens a form for a yes given in the thread and answers at once: then end your turn. A box this thread or another runs on, or one of the person's machines, is restored only through such a form, and only where ${PRODUCT} allows it; this says so when it does not.`,
+      `Restore a box to one of its snapshots. Everything on its disk since then goes, and the box restarts, so every process in it ends. ${PRODUCT} always takes an undo first, a snapshot of the box once stopped, or on ZFS a full copy of it. On ZFS only the newest snapshot restores. While Settings turn agents' restores off, this opens a form in the thread for a person's yes, and restores only on that yes. A box this thread or another runs on, or one of the person's machines, is restored only through such a form, and only where ${PRODUCT} allows it; this says so when it does not.`,
     presentation: { label: { pending: "Restoring a box", completed: "Restored a box" } },
     parameters: z.object({
       box: boxParam,
@@ -249,7 +251,7 @@ export function registerSnapshotTools(bb: BbPluginApi, app: BbBox): void {
         const id = thread(threadId);
         if (replace !== true) {
           return {
-            content: [{ type: "text", text: `A restore replaces the box's disk with the snapshot's: everything on it since goes, and every process in it ends. ${PRODUCT} changed nothing.${next("Call box_restore with replace true if you mean it.")}` }],
+            content: [{ type: "text", text: `A restore replaces the box's disk with the snapshot's: everything on it since goes, and every process in it ends. ${PRODUCT} changed nothing.${next("box_restore with replace true replaces it.")}` }],
             isError: true,
           };
         }
@@ -281,7 +283,7 @@ export function registerSnapshotTools(bb: BbPluginApi, app: BbBox): void {
             if (result.outcome === "cancelled") return cancelledText(result.reason, box.name);
             if (!isRestoreYes(result.value, payload.plan)) {
               return {
-                content: [{ type: "text", text: `${PRODUCT} did not restore box ${box.name}: the form's answer was not a yes to this restore. Nothing changed.${next("Ask again with box_restore if the person wants it.")}` }],
+                content: [{ type: "text", text: `${PRODUCT} did not restore box ${box.name}: the form's answer was not a yes to this restore. Nothing changed.` }],
                 isError: true,
               };
             }
@@ -295,7 +297,7 @@ export function registerSnapshotTools(bb: BbPluginApi, app: BbBox): void {
                 needed = again;
                 continue;
               }
-              const hint = again instanceof BoxError ? (SNAPSHOT_HINTS[again.code] ?? "Call box_status to see the box.") : "Call box_status to see the box.";
+              const hint = again instanceof BoxError ? (SNAPSHOT_HINTS[again.code] ?? "box_status gives the box's state.") : "box_status gives the box's state.";
               return agentErrorText(again, "Restoring the box on the yes given in this thread", hint);
             } finally {
               release();

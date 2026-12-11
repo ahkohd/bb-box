@@ -7,8 +7,8 @@ export function capacityReason(words: string): string {
 }
 
 function forkInstead(gpu: GpuPart): string {
-  if (gpu === "none") return "Try again later, or ask the user.";
-  return gpu === "whole" ? "Fork it with gpu shared or none, or ask the user." : "Fork it with gpu none, or ask the user.";
+  if (gpu === "none") return "";
+  return gpu === "whole" ? "Fork it with gpu shared or none." : "Fork it with gpu none.";
 }
 
 export function forkRefusalWords(reason: string, gpu: GpuPart): string {

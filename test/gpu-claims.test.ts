@@ -1338,7 +1338,7 @@ test("071 unit 6: a fork of a GPU desktop writes gpu none or shared in the re-ar
   assert.equal(sharedCapacity.ok, false);
   await assert.rejects(fullBackend.placeForkGpu(desktopBox("shared"), "shared", signal()), (error: unknown) => {
     assert.ok(error instanceof Error);
-    assert.match(error.message, /^Not forked: .*Fork it with gpu none, or ask the user\. BB Box copied nothing\.$/);
+    assert.match(error.message, /^Not forked: .*Fork it with gpu none\. BB Box copied nothing\.$/);
     assert.doesNotMatch(error.message, /Release|raise|settings/);
     return true;
   });

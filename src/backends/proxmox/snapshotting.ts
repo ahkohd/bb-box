@@ -28,6 +28,8 @@ import { ProxmoxError, type GuestType, type Proxmox, type ProxmoxSnapshot, type 
 import { SNAPSHOT_PRIVILEGES, storageSnapshots, type SnapshotRestore } from "./snapshots.ts";
 import type { StartPermit } from "./start-gate.ts";
 
+export const MAKE_ROOM_FOR_THE_COPY = `Try again later, or release a box or widen the VMID range in ${PRODUCT}'s settings to make room for the copy.`;
+
 const GiB = 1024 ** 3;
 const PRIVILEGES_FRESH_MS = 60_000;
 const DAY_MS = 24 * 60 * 60_000;
@@ -515,7 +517,7 @@ export class ProxmoxSnapshotting {
       if (signal?.aborted) throw error;
       return null;
     });
-    const why = room && room.free < 1 ? `Every VMID ${room.range} is in use now, so a release would have none for the held copy. Try again later, or ask the user to make room for the copy.` : null;
+    const why = room && room.free < 1 ? `Every VMID ${room.range} is in use now, so a release would have none for the held copy. ${MAKE_ROOM_FOR_THE_COPY}` : null;
     return { way: "held-copy", why, aboutMs: fork.aboutMs, bytes: fork.bytes, usedBytes: usedBytes !== null && fork.bytes !== null ? Math.min(usedBytes, fork.bytes) : usedBytes, price: null };
   }
 

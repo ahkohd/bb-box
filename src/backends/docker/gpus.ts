@@ -313,12 +313,12 @@ function ownBoxesWords(blocks: readonly CardBlock[], threadId: string | null): s
     if (!cards.includes(cardName(block.card))) cards.push(cardName(block.card));
     for (const holder of own) if (!names.includes(holder.name)) names.push(holder.name);
   }
-  return names.length ? `release one of your own boxes on ${inWords(cards)} (${inWords(names)})` : null;
+  return names.length ? `this thread's ${inWords(names)} ${names.length === 1 ? "holds a place" : "hold places"} on ${inWords(cards)}` : null;
 }
 
 function agentChoices(blocks: readonly CardBlock[], threadId: string | null, instead: string): string {
   const own = ownBoxesWords(blocks, threadId);
-  return `${capitalised([...(own ? [own] : []), instead].join(", "))}, or ask the user.`;
+  return [...(own ? [own] : []), instead].map((said) => `${capitalised(said.replace(/\.$/, ""))}.`).join(" ");
 }
 
 function lead(host: string, part: CardPart): string {
@@ -352,7 +352,7 @@ export function noCardsRefusal(host: string, why: string, what: BoxWhat): GpuRef
   const agent = what === "desktop" ? "Ask for a linux-desktop-cpu box" : "Ask for gpu none";
   return {
     person: `${capitalised(host)} cannot give a box a GPU now: ${why}. Install the NVIDIA Container Toolkit and generate its CDI spec (setup/docker/README.md), ${person}.`,
-    agent: `Not made: ${host} cannot give a box a GPU now: ${why}. ${agent}, or ask the user. ${PRODUCT} changed nothing.`,
+    agent: `Not made: ${host} cannot give a box a GPU now: ${why}. ${agent}. ${PRODUCT} changed nothing.`,
   };
 }
 

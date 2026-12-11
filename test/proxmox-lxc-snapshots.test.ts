@@ -8,6 +8,7 @@ import { untilTemplate } from "../src/backends/proxmox/copies.ts";
 import type { FetchResponse } from "../src/backends/proxmox/api.ts";
 import { RestoreChanged, SnapshotFailed, SnapshotIncomplete, type AcquireHooks, type BoxIdentity, type Guest, type SnapshotHooks, type TaskRef } from "../src/backends/types.ts";
 import { defaultSize, kindSizes } from "../src/core/sizes.ts";
+import { factsOnly } from "../src/core/advice.ts";
 import { FAKE_TOKEN, FakeProxmox, TOKEN_ROLE } from "./fake-proxmox.ts";
 import { FAKE_SSH_BINARY, MemoryStorage, fakeSsh, lxcConfig, tempDir, testContext } from "./helpers.ts";
 
@@ -81,6 +82,18 @@ test("the plan reads the root disk's storage, its use and its thin metadata, and
   assert.equal(plan.restore.way, "rollback");
   assert.equal(plan.restore.undo, "snapshot");
   assert.equal(plan.fork.ok, true);
+});
+
+test("with every VMID in use, the plan says a release would have none for the held copy, with a next step for people that an agent does not read (126)", async () => {
+  const state = world();
+  const { guest } = await box(state);
+  for (let vmid = 7001; vmid <= 7009; vmid++) {
+    state.proxmox.addTemplate(vmid);
+    state.proxmox.guests.get(vmid)!.pool = "bbbox";
+  }
+  const why = (await state.backend.planSnapshots(guest, "linux", null)).keep.why;
+  assert.equal(why, "Every VMID from 7000 to 7009 is in use now, so a release would have none for the held copy. Try again later, or release a box or widen the VMID range in BB Box's settings to make room for the copy.");
+  assert.equal(factsOnly(why!), "Every VMID from 7000 to 7009 is in use now, so a release would have none for the held copy.");
 });
 
 test("a take of a running container says Proxmox freezes it, for a time it cannot say or measure; a stopped container does not pause", async () => {

@@ -191,18 +191,18 @@ export function judgeUpdateCheck(output: string, driver: string): UpdateCheck {
 }
 
 export function cannotInstallWords(box: string, why: string, transient = false): { readonly person: string; readonly agent: string } {
-  if (transient) return { person: `Not changed: ${box} ${why}. Try again in a minute.`, agent: `Not resized: ${box} ${why}. Try again in a minute, or ask the user. ${PRODUCT} changed nothing.` };
+  if (transient) return { person: `Not changed: ${box} ${why}. Try again in a minute.`, agent: `Not resized: ${box} ${why}. ${PRODUCT} changed nothing.` };
   const toldWhatToDo = /\. [A-Z]/.test(why);
   return {
     person: `Not changed: ${box} ${why}.${toldWhatToDo ? "" : " Make a new box with the GPU it needs."}`,
-    agent: `Not resized: ${box} ${why}.${toldWhatToDo ? "" : " Acquire a new box with the GPU it needs, or ask the user."} ${PRODUCT} changed nothing.`,
+    agent: `Not resized: ${box} ${why}. ${PRODUCT} changed nothing.`,
   };
 }
 
 export function startFirstWords(box: string, driver: string): { readonly person: string; readonly agent: string } {
   return {
     person: `Start ${box} first: NVIDIA's userspace ${driver}, which a card needs, is installed in a running box. Nothing changes.`,
-    agent: `Not resized: ${box} is stopped, and a card needs NVIDIA's userspace ${driver} in it, which ${PRODUCT} installs only in a running box. Start it with box_start, then resize it again, or ask the user. ${PRODUCT} changed nothing.`,
+    agent: `Not resized: ${box} is stopped, and a card needs NVIDIA's userspace ${driver} in it, which ${PRODUCT} installs only in a running box. box_start starts it, and a resize of a running box installs the userspace. ${PRODUCT} changed nothing.`,
   };
 }
 
@@ -249,14 +249,14 @@ export function agentUserspaceWords(box: string, state: UserspaceState): string 
   switch (state.is) {
     case "differs":
       return state.version === "none"
-        ? `nvidia-smi in ${box} fails: it has no NVIDIA userspace, and the host's driver is ${state.driver}. Ask the user to update it.`
-        : `nvidia-smi in ${box} fails: its NVIDIA userspace is ${state.version} and the host's driver ${state.driver}. Ask the user to update it.`;
+        ? `nvidia-smi in ${box} fails: it has no NVIDIA userspace, and the host's driver is ${state.driver}.`
+        : `nvidia-smi in ${box} fails: its NVIDIA userspace is ${state.version} and the host's driver ${state.driver}.`;
     case "half":
-      return `nvidia-smi and CUDA may fail in ${box}: it has ${readingWords(state.reading)}. Ask the user to update it again.`;
+      return `nvidia-smi and CUDA may fail in ${box}: it has ${readingWords(state.reading)}.`;
     case "unfinished":
-      return `${updateLeftWords(box, state.update)} nvidia-smi and CUDA may fail in it. Ask the user${state.update.state === "unknown" ? "" : " to update it again"}.`;
+      return `${updateLeftWords(box, state.update)} nvidia-smi and CUDA may fail in it.`;
     case "running":
-      return `${stillRunningWords(box)}. nvidia-smi and CUDA may fail in it until it ends. Ask the user.`;
+      return `${stillRunningWords(box)}. nvidia-smi and CUDA may fail in it until it ends.`;
     default:
       return null;
   }

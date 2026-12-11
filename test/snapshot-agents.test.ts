@@ -192,7 +192,7 @@ test("with agents' restores off, the form does not let an agent past a person ho
   const refused = await rejection(state.snapshots.restore(AGENT, box, standing(box), "one"));
   assert.equal(refused.code, "in_use");
   assert.ok(!(refused instanceof YesNeeded), "refused before any form");
-  assert.match(refused.message, /a person holds control of its desktop; a BB terminal is open on it\. Ask the person to end it first/);
+  assert.match(refused.message, /a person holds control of its desktop; a BB terminal is open on it\. BB Box changed nothing\.$/);
 });
 
 test("what goes is agreed by each thread's ID, so a new thread with the same title on the box is not taken as agreed", async () => {

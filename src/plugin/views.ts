@@ -1,6 +1,8 @@
 // What the panel, the tools and the CLI show about boxes: plain JSON views
 // for the panel, and short text for agents. Nothing here holds a credential.
 
+import { TAKES_CONTROL_BACK } from "../core/computer.ts";
+import { factsOnly } from "../core/advice.ts";
 import { PRODUCT } from "../brand.ts";
 import { providerName } from "../core/provider-name.ts";
 import { boxForm, driverLabel, providerFamily, type BackendStatus, type OfferedKind } from "../backends/index.ts";
@@ -594,10 +596,9 @@ export function deviceLines(box: BoxRecord, state: DeviceState | null, server: s
 }
 
 function controlLine(owner: ControlView["owner"], controlled: "desktop" | "device"): string {
-  const leaveAlone = controlled === "device" ? "Leave the device alone" : "Leave the desktop's windows alone";
   const words: Record<ControlView["owner"], string> = {
     agent: "the agent",
-    human: `the user, in ${PRODUCT}'s panel. ${leaveAlone} until they hand control back, or until they ask you to continue: then call computer_take_control`,
+    human: `the user, in ${PRODUCT}'s panel, until they hand control back. ${TAKES_CONTROL_BACK}`,
     none: "changing hands",
   };
   return `${controlled === "device" ? "Device" : "Desktop"} control: ${words[owner]}`;
@@ -749,10 +750,10 @@ export function gpuLine(box: BoxRecord): string | null {
   if (!holdsCard(part)) {
     const install = installNoticeOf(box);
     if (!install) return fact;
-    return `${install.words}${install.action === "resize-again" ? ` Call box_resize with gpu ${gpuPartToRetry(box.resize)} and restart true to try again, or ask the user.` : " Ask the user."}`;
+    return `${install.words}${install.action === "resize-again" ? ` box_resize with gpu ${gpuPartToRetry(box.resize)} and restart true asks for it again.` : ""}`;
   }
   const card = fact ?? part;
-  if (/: (nvidia-smi in it|CUDA's driver|CUDA in it)/.test(card)) return `${card}. Ask the user${/NVIDIA userspace is/.test(card) ? " to update its NVIDIA userspace" : ""}.`;
+  if (/: (nvidia-smi in it|CUDA's driver|CUDA in it)/.test(card)) return `${card}.`;
   const userspaceWords = agentUserspaceWords(box.name, boxUserspaceState(box));
   if (userspaceWords) return `${card}. ${userspaceWords}`;
   const userspace = box.nvidiaUserspace;
@@ -1074,7 +1075,7 @@ export function movedText(copy: MovedCopy): string {
 export const RECENT_EVENTS = 5;
 
 export function eventForAgent(event: BoxEvent): BoxEvent {
-  return event.words ? { ...event, words: event.words.replaceAll(holderWords(OPERATOR), agentHolderWords(OPERATOR)) } : event;
+  return event.words ? { ...event, words: factsOnly(event.words.replaceAll(holderWords(OPERATOR), agentHolderWords(OPERATOR)), "") || null } : event;
 }
 
 export function eventLine(event: BoxEvent): string {
@@ -1185,7 +1186,7 @@ function installsWords(driver: string, desktop: boolean): string {
 function installedWords(box: BoxRecord, installed: UserspaceInstalled, desktop: boolean, audience: "person" | "agent"): string {
   const over = installed.from === "none" ? "where it had none" : `over ${installed.from}`;
   if (installed.problem) {
-    const fix = audience === "agent" ? "Ask the user to update it again." : `Update it again: bb box gpu update ${box.name}${box.threadId === OPERATOR ? " --machine" : ` --thread ${box.threadId}`}`;
+    const fix = audience === "agent" ? "No agent tool updates it again." : `Update it again: bb box gpu update ${box.name}${box.threadId === OPERATOR ? " --machine" : ` --thread ${box.threadId}`}`;
     return `${PRODUCT} installed NVIDIA's userspace ${installed.driver} in it, ${over}, before the restart, but its check after the restart failed: ${installed.problem.replace(/\.$/, "")}. ${fix}`;
   }
   const fact = box.guest?.facts?.find((candidate) => candidate.label === "GPU")?.value ?? "its card";

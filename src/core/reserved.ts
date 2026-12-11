@@ -52,7 +52,7 @@ export function inAcquireOrder<T extends { readonly backend: { readonly id: stri
   return [...tiers.reserved, ...tiers.shared];
 }
 
-export const NONE_SERVES_THREAD = "Every backend here is kept for certain projects, and none for this thread's, so it has no kinds to acquire. Ask the user: they choose each backend's projects in BB Box's settings.";
+export const NONE_SERVES_THREAD = "Every backend here is kept for certain projects, and none for this thread's, so it has no kinds to acquire. A person chooses each backend's projects in BB Box's settings.";
 
 export function keptForOthersWords(name: string, audience: Audience, cannot = "it cannot make this box"): string {
   const thread = audience.of === "thread" && audience.projectId === null ? "this thread has no project" : "this thread's project is not one of them";

@@ -19,6 +19,10 @@ Keep. 097 also supersedes two of G6's rules for a rollback: one whose task
 Proxmox no longer has fails with the box stopped, rather than staying
 unknown, and a rollback request with no answer is sent again once at most.
 
+[126](126-what-an-agent-reads-states-facts-and-pointers-not-advice.md)
+supersedes telling the agent to end its turn after `box_restore` asks for
+a yes: what the agent reads says that the restore waits for the yes.
+
 Research: [Snapshots of boxes](../research/box-snapshots.md), with its
 measurements on Proxmox LXC and QEMU, Docker, Tart, microsandbox, boat.dev,
 Hetzner, Namespace and device boxes. This note does not repeat them; it

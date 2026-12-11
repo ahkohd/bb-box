@@ -857,12 +857,12 @@ export class DockerBackend implements Backend {
   }
 
   #partRefusal(kind: string, part: GpuPart): GpuRefusal | null {
-    if (part === "none") return kind === "linux-desktop" ? { person: `${this.label} gives linux-desktop boxes a GPU. Ask for a linux-desktop-cpu box for a desktop drawn by the CPU.`, agent: `Not made: a linux-desktop on Docker always has a GPU. Ask for a linux-desktop-cpu box, or ask the user. ${PRODUCT} changed nothing.` } : null;
+    if (part === "none") return kind === "linux-desktop" ? { person: `${this.label} gives linux-desktop boxes a GPU. Ask for a linux-desktop-cpu box for a desktop drawn by the CPU.`, agent: `Not made: a linux-desktop on Docker always has a GPU. Ask for a linux-desktop-cpu box. ${PRODUCT} changed nothing.` } : null;
     if (!this.#gpuParts(kind)?.includes(part)) {
       if (part === "whole" && this.#gpuParts(kind)?.includes("shared")) return wholeCardsOff(this);
       return {
         person: `${this.label} gives ${kind} boxes no GPU${this.#config.gpus ? "" : ": GPU boxes are off in its settings"}. Ask for gpu none.`,
-        agent: `Not made: ${this.label} gives ${kind} boxes no GPU. Ask for gpu none, or ask the user. ${PRODUCT} changed nothing.`,
+        agent: `Not made: ${this.label} gives ${kind} boxes no GPU. Ask for gpu none. ${PRODUCT} changed nothing.`,
       };
     }
     return null;
@@ -1029,7 +1029,7 @@ export class DockerBackend implements Backend {
         is: "refused",
         refusal: {
           person: `${capitalise(host)} cannot give a box a GPU now: ${why}. Run bb box doctor.`,
-          agent: `Not made: ${host} cannot give a box a GPU now: ${why}. Ask for gpu none, or ask the user. ${PRODUCT} changed nothing.`,
+          agent: `Not made: ${host} cannot give a box a GPU now: ${why}. Ask for gpu none. ${PRODUCT} changed nothing.`,
         },
         limits: [],
       };
@@ -1136,7 +1136,7 @@ export class DockerBackend implements Backend {
     if (other === null) return null;
     return {
       person: `${this.label} reaches the same Docker daemon as the backend ${other}, so ${PRODUCT} places no GPU box through it: two backends on one daemon would each count only their own boxes on its cards. Ask for gpu none here, or remove one of them in BB Box's settings.`,
-      agent: `Not made: ${this.label} reaches the same Docker daemon as another backend, so ${PRODUCT} places no GPU box through it. Ask for gpu none, or for another provider, or ask the user. ${PRODUCT} changed nothing.`,
+      agent: `Not made: ${this.label} reaches the same Docker daemon as another backend, so ${PRODUCT} places no GPU box through it. Ask for gpu none, or for another provider. ${PRODUCT} changed nothing.`,
     };
   }
 
@@ -1477,7 +1477,7 @@ export class DockerBackend implements Backend {
     const cards = listOf(missed.map((wrong) => wrong.named));
     const person = `${box.name} did not get its card on ${host}: ${said}. ${PRODUCT} removed what it made, and new boxes leave ${cards} out for 10 minutes.${refusal ? ` No other card could take it: ${refusal.person}` : " Run bb box doctor."}`;
     const agentRefusal = refusal?.agent.replace(/^Not made: /, "").replace(new RegExp(` ${PRODUCT} changed nothing\\.$`), "");
-    const agent = `Not made: ${box.name} did not get its card: ${said}. ${PRODUCT} removed what it made.${agentRefusal ? ` No other card could take it: ${agentRefusal}` : " Ask the user."}`;
+    const agent = `Not made: ${box.name} did not get its card: ${said}. ${PRODUCT} removed what it made.${agentRefusal ? ` No other card could take it: ${agentRefusal}` : ""}`;
     return new BackendError("no_capacity", person, agent);
   }
 
@@ -1846,7 +1846,7 @@ export class DockerBackend implements Backend {
       const words = `GPU: ${from} → ${to} · Cannot change on Docker. A container's devices are fixed when it is made, so ${name} cannot ${fixed}. Make a new box with the GPU it needs.`;
       const refusal: GpuRefusal = {
         person: `${capitalise(name)} cannot ${fixed} on Docker: a container's devices are fixed when it is made. Make a new box with the GPU it needs.`,
-        agent: `Not resized: ${name} cannot ${fixed} on Docker: a container's devices are fixed when it is made. Acquire a new box with the GPU it needs, or ask the user. ${PRODUCT} changed nothing.`,
+        agent: `Not resized: ${name} cannot ${fixed} on Docker: a container's devices are fixed when it is made. ${PRODUCT} changed nothing.`,
       };
       return change("no", words, refusal);
     }
@@ -1859,7 +1859,7 @@ export class DockerBackend implements Backend {
     if (to === "whole" && known && !known.uuidKnown) {
       const refusal: GpuRefusal = {
         person: `No card is free for ${name} alone: ${PRODUCT} could not read ${named}, so it cannot tell what uses it. Keep the GPU shared, or run bb box doctor.`,
-        agent: `Not resized: no card is free for ${name} alone: ${PRODUCT} could not read ${named}. Keep the GPU shared, or ask the user. ${PRODUCT} changed nothing.`,
+        agent: `Not resized: no card is free for ${name} alone: ${PRODUCT} could not read ${named}. Keep the GPU shared. ${PRODUCT} changed nothing.`,
       };
       return change("live", refusal.person, refusal);
     }
@@ -1877,7 +1877,7 @@ export class DockerBackend implements Backend {
       const on = (audience: "person" | "agent") => `${capitalise(named!)} has ${listOf(list(audience))} on it, and on Docker a box cannot move to another card`;
       const refusal: GpuRefusal = {
         person: `No card is free for ${name} alone. ${on("person")}. Release ${holders.length === 1 ? "it" : "one of them"}, or keep the GPU shared.`,
-        agent: `Not resized: no card is free for ${name} alone. ${on("agent")}. Keep the GPU shared, or ask the user. ${PRODUCT} changed nothing.`,
+        agent: `Not resized: no card is free for ${name} alone. ${on("agent")}. Keep the GPU shared. ${PRODUCT} changed nothing.`,
       };
       return change("live", refusal.person, refusal, others);
     }

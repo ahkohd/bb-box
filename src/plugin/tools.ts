@@ -1,6 +1,4 @@
-// The agent tools. Each result ends with "Next:" hints, and each refusal
-// says what to do instead, so an agent never has to guess.
-
+import { factsOnly } from "../core/advice.ts";
 import { byAgent } from "../core/box-log.ts";
 import { mayReadEvent, type Caller, type Standing } from "../core/snapshot.ts";
 import { inSlot, noDesktopRefusal, SHARED_MACOS_WORDS } from "../core/device-host.ts";
@@ -51,39 +49,42 @@ const LOST_BOX_MS = 10_000;
 const TOOL_JOIN_WAIT_MS = 2 * 60_000;
 const RUN_TIMEOUT_MAX_S = 60 * 60;
 
-const HINTS: Record<BoxErrorCode, string> = {
-  not_found: "Call box_list to see this thread's boxes.",
-  unknown_kind: "Call box_list to see the kinds you can acquire.",
-  unknown_provider: "Call box_list: each kind's line ends with its providers, in the words \"on\" takes, one or a list. Leave \"on\" out for the first with room.",
-  invalid_size: "Pick a preset, or a custom size within the largest. box_list shows each kind's sizes.",
-  limit_reached: "This thread is at its limit. Ask the user, then try again.",
-  no_capacity: "Try again later, or ask the user.",
-  not_ready: "Call box_status to see its state. box_start starts a stopped box.",
-  unsupported: "Call box_status to see what the box can do.",
-  backend_off: "Ask the user. The box stays as it is until the backend is back.",
-  released: "Acquire a new box with box_acquire.",
-  unreachable: "Call box_status. If the box still does not answer, ask the user.",
-  invalid_name: "Pick another name: a lower-case letter first, then letters, digits and \"-\".",
-  unknown_device: "Pick one of the devices this names, or leave device out for the kind's first.",
-  not_owner: "Keep using it with box_run, box_copy and the other box tools; its owner releases or stops it.",
-  memory_in_use: "Give the box at least the memory this names, or end what uses memory in it first. box_resize with check says what a size would change.",
-  needs_restart: "Call box_resize again with restart true only if ending everything running in the box is fine; otherwise pick parts that change live, or ask the user.",
-  in_use: "Leave the box while that thread works, and ask the user if it should go anyway.",
-  restarting: `Run the command again in a few seconds, once ${PRODUCT} is back.`,
-  reconnecting: `Wait about 30 s and try again: ${PRODUCT} is usually back within a minute. Do not release the box: it, and the commands and jobs in it, go on.`,
-  locked: `Ask the user to run the command this names on the host: ${PRODUCT} cannot unlock a guest itself.`,
-  failed: "Call box_status to see the box, then try again.",
-  reused_request: "Make a new request ID for a new take, delete or restore; repeat one only to repeat the same call.",
-  try_again: "This holds only for now, not for good: try again in a few minutes, or once what it names has changed.",
-  needs_yes: "Call box_restore again: it asks for a yes in the thread with a form. Then end your turn.",
-  unflushed: "Nothing changed. Try again in a moment; if the box still cannot flush its writes, ask the user, who can restore with an undo that may miss them.",
-  invalid_value: "Give a value within what this names.",
+export const HINTS: Record<BoxErrorCode, string | null> = {
+  not_found: "box_list lists this thread's boxes.",
+  unknown_kind: "box_list lists the kinds this thread can acquire.",
+  unknown_provider: "box_list ends each kind's line with its providers, in the words \"on\" takes, one or a list. Without \"on\", a box goes to the first provider with room.",
+  invalid_size: "A box fits within the largest size this names. box_list gives each kind's presets and largest custom size, and a provider can hold less than a preset.",
+  limit_reached: null,
+  no_capacity: null,
+  not_ready: "box_status gives the box's state, and box_start starts a stopped box.",
+  unsupported: "box_status says what the box can do.",
+  backend_off: null,
+  released: null,
+  unreachable: "box_status gives the box's state.",
+  invalid_name: "A name is a lower-case letter, then letters, digits and \"-\".",
+  unknown_device: "device takes one of the devices this names. Without it, the box has the kind's first.",
+  not_owner: "box_run, box_copy and the other box tools work on it. Its owner releases or stops it.",
+  memory_in_use: "A size with at least the memory this names fits. box_resize with check says what a size would change.",
+  needs_restart: "box_resize with restart true makes the change, and ends everything running in the box. box_resize with check says which parts change live.",
+  in_use: null,
+  restarting: `box_run takes new commands once ${PRODUCT} is back.`,
+  reconnecting: `${PRODUCT} is usually back within a minute. The box, and the commands and jobs in it, go on.`,
+  locked: `${PRODUCT} cannot unlock a guest itself. The command this names unlocks it on the host.`,
+  failed: "box_status gives the box's state.",
+  reused_request: "A request ID names one take, delete or restore. The same ID repeats the same call.",
+  try_again: "This holds only for now, not for good. It ends once what it names has changed.",
+  needs_yes: "box_restore asks for a yes in the thread with a form.",
+  unflushed: "Nothing changed.",
+  invalid_value: "It takes a value within what this names.",
 };
 
-const REFUSAL_DIRECTS = /\b(?:Ask for|ask the user|ask the person|Fork it|Keep the GPU|Try again later|Start it again later|Leave gpu out)\b/;
+const NO_HINT = "";
+
+const REFUSAL_DIRECTS = /\b(?:Ask for|Fork it with|Keep the GPU|Keep it with|Leave gpu out)\b/;
+const REFUSAL_NAMES_ITS_TOOL = /(?:^|[.:] )box_[a-z_]+ (?:with [^.]*? )?[a-z]+s\b|\bbb box [a-z]/m;
 
 function refusalTakesNoHint(said: string): boolean {
-  return REFUSAL_DIRECTS.test(said) || refusesUsersMachine(said);
+  return REFUSAL_DIRECTS.test(said) || REFUSAL_NAMES_ITS_TOOL.test(said) || refusesUsersMachine(said);
 }
 
 function refusesUsersMachine(said: string): boolean {
@@ -95,13 +96,17 @@ export function agentErrorText(error: unknown, action: string, hint: string): st
   return error instanceof ChangedHands ? said : withHint(said, hint);
 }
 
-export function withHint(said: string, hint: string): string {
-  return `${said}${refusalTakesNoHint(said) ? "" : next(hint)}`;
+function withHint(said: string, hint: string): string {
+  return `${said}${hint === NO_HINT || refusalTakesNoHint(said) ? "" : next(hint)}`;
 }
 
 export function failure(error: unknown, action: string): PluginAgentToolResult {
-  const hint = error instanceof BoxError ? HINTS[error.code] : "Call box_status to see the box, or try again.";
+  const hint = error instanceof BoxError ? (HINTS[error.code] ?? NO_HINT) : "box_status gives the box's state.";
   return { content: [{ type: "text", text: agentErrorText(error, action, hint) }], isError: true };
+}
+
+function withoutStop(text: string): string {
+  return text.replace(/[.!?]+$/, "");
 }
 
 export function seenByAgent(box: BoxRecord): BoxRecord {
@@ -112,8 +117,8 @@ export function seenByAgent(box: BoxRecord): BoxRecord {
 function restarted(box: BoxRecord, job: string, sure: boolean, jobless: boolean): PluginAgentToolResult {
   const text =
     jobless
-      ? `${PRODUCT} restarted, as for an update, while the command ran in box ${box.name}. A Windows command in the desktop session ends with ${PRODUCT}'s connection, so it stopped.${next("Run it again.")}`
-      : `${PRODUCT} restarted, as for an update, while the command ran in box ${box.name}. It ${sure ? "goes" : "may go"} on there as job ${job}.${next(`Call box_job with box "${box.name}" and job "${job}" for its exit code and output once it ends. ${PRODUCT} is usually back within seconds; until then the box may not answer.`)}`;
+      ? `${PRODUCT} restarted, as for an update, while the command ran in box ${box.name}. A Windows command in the desktop session ends with ${PRODUCT}'s connection, so it stopped.`
+      : `${PRODUCT} restarted, as for an update, while the command ran in box ${box.name}. It ${sure ? "goes" : "may go"} on there as job ${job}.${next(`box_job with box "${box.name}" and job "${job}" gives its exit code and output once it ends. ${PRODUCT} is usually back within seconds, and until then the box may not answer.`)}`;
   return { content: [{ type: "text", text }], isError: true };
 }
 
@@ -132,12 +137,12 @@ export function thread(threadId: string | undefined): string {
 }
 
 export function using(box: BoxRecord): string[] {
-  return [`Run commands with box_run (box "${box.name}").`, `Move files with box_copy.`, ...whenDone(box)];
+  return [`box_run runs commands in box "${box.name}", and box_copy moves files.`, ...whenDone(box)];
 }
 
 
 function whenDone(box: BoxRecord): string[] {
-  return box.usersMachine ? [USERS_MACHINE_WARNING] : [`Call box_release with box "${box.name}" when you are done.`];
+  return box.usersMachine ? [USERS_MACHINE_WARNING] : [`box_release deletes it and its disk.`];
 }
 
 
@@ -163,7 +168,7 @@ function outputText(headline: string, result: { stdout: string; stderr: string; 
   if (result.stdout) parts.push(`stdout:\n${result.stdout}`);
   if (result.stderr) parts.push(`stderr:\n${result.stderr}`);
   if (!result.stdout && !result.stderr) parts.push("No output.");
-  if (result.truncated) parts.push(`Output was cut to the first and last ${RUN_OUTPUT_BYTES / 1024} KiB of each stream. Redirect it to a file and copy that out with box_copy for the whole of it.`);
+  if (result.truncated) parts.push(`Output was cut to the first and last ${RUN_OUTPUT_BYTES / 1024} KiB of each stream. A file the command writes keeps the whole of it, and box_copy copies it out.`);
   return parts.join("\n\n");
 }
 
@@ -343,7 +348,7 @@ async function deviceBooted(app: BbBox, box: BoxRecord, signal: AbortSignal, aft
   }
   const view = app.devices.view(box.id);
   if (view.is === "down") return `\nThe ${model} has not booted after ${DEVICE_BOOT_WAIT_MS / 1000} s: its device server is down: ${view.words}`;
-  return `\nThe ${model} is still booting after ${DEVICE_BOOT_WAIT_MS / 1000} s. Call box_status to see when it has booted.`;
+  return `\nThe ${model} is still booting after ${DEVICE_BOOT_WAIT_MS / 1000} s. box_status says when it has booted.`;
 }
 
 function sentence(text: string): string {
@@ -351,8 +356,8 @@ function sentence(text: string): string {
 }
 
 function claimSwitchFailedWords(failed: Extract<ClaimSwitch, { readonly is: "failed" }>): string {
-  if (!failed.from) return `The box came from a spare, and its device did not switch to the ${failed.to}: ${sentence(failed.words)} Call box_status to see its device, and box_device with action switch to try again.`;
-  return `The box came from a spare with the ${failed.from}, which did not switch to the ${failed.to}: ${sentence(failed.words)} The box has the ${failed.from}; box_device with action switch tries again.`;
+  if (!failed.from) return `The box came from a spare, and its device did not switch to the ${failed.to}: ${sentence(failed.words)} The box has the device it booted with; box_device with action switch switches it.`;
+  return `The box came from a spare with the ${failed.from}, which did not switch to the ${failed.to}: ${sentence(failed.words)} The box has the ${failed.from}; box_device with action switch switches it.`;
 }
 
 export function spareRestoreWords(box: BoxRecord): string {
@@ -408,9 +413,9 @@ export function gpuRoomText(kind: KindView, kinds: readonly KindView[], now = Da
       const needs = `a desktop needs ${room.readings[0]!.neededMiB} MiB`;
       if (room.fullUntil !== null && room.fullUntil > now) {
         const minutes = Math.max(1, Math.ceil((room.fullUntil - now) / 60_000));
-        const later = `try again in ${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+        const until = `${PRODUCT} counts it full for ${minutes} more ${minutes === 1 ? "minute" : "minutes"}`;
         const each = room.readings.map((gpu) => `${gpu.id} ${gpu.freeMiB} MiB free, ${ago(now - gpu.at)}`).join("; ");
-        return [` No GPU${on} has room for a desktop now (${each}; ${needs}). ${cpu ? `Acquire ${cpu.id} instead, or ${later}.` : `${later[0]!.toUpperCase()}${later.slice(1)}.`}`];
+        return [` No GPU${on} has room for a desktop now (${each}; ${needs}). ${until}.${cpu ? ` ${cpu.id} needs no GPU.` : ""}`];
       }
       if (room.cards?.length) return [];
       const each = room.readings.map((gpu) => `${gpu.id} ${gpu.freeMiB}${gpu.totalMiB === null ? "" : ` of ${gpu.totalMiB}`} MiB free, ${ago(now - gpu.at)}`).join("; ");
@@ -478,7 +483,7 @@ function runsOnRestartRefusal(box: BoxRecord): BoxError {
   const command = box.threadId === OPERATOR ? `bb box machines resize ${box.name} --restart` : `bb box resize ${box.name} --thread ${box.threadId} --restart`;
   return new BoxError(
     "needs_restart",
-    `Resizing box ${box.name} needs a restart, which would end this thread's session on it. Ask the user to resize it with ${command} and the size, from a terminal elsewhere, which restarts it; the thread's session comes back once it is up.`,
+    `Resizing box ${box.name} needs a restart, which would end this thread's session on it. ${command} with the size resizes it from a terminal elsewhere, and restarts it; the thread's session comes back once it is up.`,
   );
 }
 
@@ -501,7 +506,7 @@ export function grantsText(grants: BoxGrants): string {
   const listed = grants.grants.map((grant) => `${grant.permission} to ${grant.client}${grant.target ? ` (for ${grant.target})` : ""}`);
   const signing =
     grants.signingIdentity === false
-      ? '\nSigning identity: missing, so codesign -s "bb-box local code signing" fails in this box. Tell the Mac\'s operator: its helper could not make it.'
+      ? '\nSigning identity: missing, so codesign -s "bb-box local code signing" fails in this box. Its helper could not make it on this Mac.'
       : "";
   if (grants.blockedBy) return `\nmacOS permissions: box_grant cannot grant them on this Mac, as ${GRANT_BLOCK_WORDS[grants.blockedBy]}.${signing}`;
   return `\nmacOS permissions granted with box_grant: ${listed.length ? listed.join(", ") : "none"}.${signing}`;
@@ -529,8 +534,8 @@ export function resizeGpuParameter(wholeCards: boolean) {
     .optional()
     .describe(
       wholeCards
-        ? "The box's GPU: none, shared, one card other boxes may share, or whole, its card to itself, where this install has whole cards on. Left out, the GPU stays as it is. Shared and whole switch live where the box's card allows; adding a GPU, removing it or moving the box to another card restarts it on Proxmox LXC and cannot be done on Docker. A box with no NVIDIA userspace for the host's driver gets it installed in the same restart, about 60 s more, and a linux-desktop-cpu box becomes a GPU desktop, linux-desktop. A stopped box stays stopped. Call with check true first: the answer says what would change, and a resize whose plan changed since that check is refused, saying what changed. box_list says what each provider can change."
-        : "The box's GPU: none, or shared, one card other boxes may share. Left out, the GPU stays as it is. Adding a GPU or removing it restarts the box on Proxmox LXC and cannot be done on Docker. A box with no NVIDIA userspace for the host's driver gets it installed in the same restart, about 60 s more, and a linux-desktop-cpu box becomes a GPU desktop, linux-desktop. A stopped box stays stopped. Call with check true first: the answer says what would change, and a resize whose plan changed since that check is refused, saying what changed. box_list says what each provider can change.",
+        ? "The box's GPU: none, shared, one card other boxes may share, or whole, its card to itself, where this install has whole cards on. Left out, the GPU stays as it is. Shared and whole switch live where the box's card allows; adding a GPU, removing it or moving the box to another card restarts it on Proxmox LXC and cannot be done on Docker. A box with no NVIDIA userspace for the host's driver gets it installed in the same restart, about 60 s more, and a linux-desktop-cpu box becomes a GPU desktop, linux-desktop. A stopped box stays stopped. With check true, the answer says what would change and changes nothing, and a resize whose plan changed since that check is refused, saying what changed. box_list says what each provider can change."
+        : "The box's GPU: none, or shared, one card other boxes may share. Left out, the GPU stays as it is. Adding a GPU or removing it restarts the box on Proxmox LXC and cannot be done on Docker. A box with no NVIDIA userspace for the host's driver gets it installed in the same restart, about 60 s more, and a linux-desktop-cpu box becomes a GPU desktop, linux-desktop. A stopped box stays stopped. With check true, the answer says what would change and changes nothing, and a resize whose plan changed since that check is refused, saying what changed. box_list says what each provider can change.",
     );
 }
 
@@ -562,7 +567,7 @@ export function acquireParameters(wholeCards: boolean) {
     cores: z.number().int().positive().optional().describe("Cores, for a custom size. Parts you leave out come from the preset."),
     memory_gib: z.number().int().positive().optional().describe("Memory in GiB, for a custom size: at least 2 for a Linux box."),
     disk_gib: z.number().int().positive().optional().describe("Root disk in GiB, for a custom size. Presets keep the kind's own disk."),
-    wait: z.boolean().optional().describe("Wait until the box answers, and up to 20 s more while it becomes a BB machine. Defaults to true."),
+    wait: z.boolean().optional().describe("Whether it waits until the box answers, and up to 20 s more while it becomes a BB machine. Defaults to true."),
     on: z
       .union([z.string().min(1), z.array(z.string().min(1))])
       .optional()
@@ -674,7 +679,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
     }
     const arrived = sumOf(small.result.data);
     const inBox = small.result.sum;
-    if (!sameSum(arrived, inBox)) throw new Error(`The copy of ${from} did not arrive whole: the box has ${summed(inBox)}, and ${summed(arrived)} came. Nothing was written. Try again.`);
+    if (!sameSum(arrived, inBox)) throw new Error(`The copy of ${from} did not arrive whole: the box has ${summed(inBox)}, and ${summed(arrived)} came. Nothing was written.`);
     await bb.sdk.files.write({
       hostId: target.hostId,
       path: target.path,
@@ -697,9 +702,9 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
   registerTool({
     name: "box_acquire",
     description:
-      "Get a fresh box for this thread: a Linux or macOS computer for commands, builds, tests, servers or Docker, away from the thread's own machine. It starts in seconds and stays until you release it or the thread ends.",
+      "Get a fresh box for this thread: a Linux or macOS computer for commands, builds, tests, servers or Docker, away from the thread's own machine. It starts in seconds and stays until it is released or the thread ends.",
     instructions:
-      "bb-box: use box_acquire when you need a clean machine, root (box_list says which kinds give it), Docker, or to run what you would not run on the thread's machine. Release a box with box_release when you are done, except one of the user's machines transferred to the thread, which only the user releases; a thread's boxes go when it is archived or deleted.",
+      "bb-box: box_acquire gives this thread a clean machine of its own, with root where box_list says, Docker, and room for what does not run on the thread's machine. box_release deletes a box and its disk, and refuses one of the user's machines transferred to the thread, which only the user releases. A thread's boxes go when it is archived or deleted.",
     presentation: { label: { pending: "Acquiring a box", completed: "Acquired a box" } },
     parameters: acquireParameters(true),
     async execute({ kind, size, cores, memory_gib, disk_gib, wait, on, image, device, slim, gpu, dedicated, shared }, { threadId, projectId, signal }) {
@@ -720,16 +725,16 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         });
         if (wait === false) {
           const asked = boxSize(box);
-          return `Acquiring box ${box.name} (${box.kind}${asked ? `, ${describeSize(asked)}` : ""}).${next(`Call box_status with box "${box.name}" to see when it is ready.`)}`;
+          return `Acquiring box ${box.name} (${box.kind}${asked ? `, ${describeSize(asked)}` : ""}).${next(`box_status with box "${box.name}" says when it is ready.`)}`;
         }
         const settled = await ready(app, box, signal);
         if (!settled || isAcquiring(settled)) {
           const latest = settled ?? (await boxes.find(box.id)) ?? box;
-          return `${startingWords(latest, !!settled && boxes.stopping)}${next(`Call box_status with box "${box.name}" to see when it is ready.`)}`;
+          return `${startingWords(latest, !!settled && boxes.stopping)}${next(`box_status with box "${box.name}" says when it is ready.`)}`;
         }
         if (settled.state === "failed") {
           const said = `Box ${settled.name} failed: ${errorForAgent(settled) ?? "no reason given"}`;
-          return { content: [{ type: "text", text: withHint(said, "Try box_acquire again, or ask the user.") }], isError: true };
+          return { content: [{ type: "text", text: said }], isError: true };
         }
         // box_run would wait for enrolment anyway, so the result can say how it went.
         const enrolled = await boxes.enrolled(settled, signal);
@@ -768,10 +773,10 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         );
         const kindsSet = app.kindsSet(audience);
         if (kindsSet.length) lines.push(`Providers that make only some kinds:\n${kindsSet.map((backend) => `- ${kindsSetForAgent(backend.name, backend.kinds)}`).join("\n")}`);
-        if (withheld.length) lines.push(`Kinds you cannot acquire now:\n${withheld.map((kind) => `- ${kind.kind}: ${kind.label}. ${kind.words}`).join("\n")}`);
+        if (withheld.length) lines.push(`Kinds you cannot acquire now:\n${withheld.map((kind) => `- ${kind.kind}: ${kind.label}. ${factsOnly(kind.words)}`).join("\n")}`);
         const hints = list.length
-          ? ["Call box_status for a box's details.", "box_acquire gets another box, at a preset or a custom size."]
-          : ["Call box_acquire to get a box, at a preset or a custom size."];
+          ? ["box_status gives a box's details.", "box_acquire gets another box, at a preset or a custom size."]
+          : ["box_acquire gets a box, at a preset or a custom size."];
         return `${lines.join("\n\n")}${next(...hints)}`;
       } catch (error) {
         return failure(error, "Listing boxes");
@@ -798,11 +803,11 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const snapshotLine = snapshotStatusLine(box, app.snapshots.offerFor(app.backends.get(box.backend), box.kind), seen, app.snapshots.settings.perBox);
         const hints: Record<string, string[]> = {
           ready: using(box),
-          acquiring: [`Call box_status again in a few seconds.`],
-          starting: [`Call box_status again in a few seconds.`],
-          stopped: inSlot(box) ? [`${PRODUCT} starts its shared host again by itself; call box_status again in a minute.`, ...releaseOr(box, `Call box_release if you no longer need it.`)] : [`Call box_start with box "${box.name}" to start it.`, ...(box.usersMachine ? [USERS_MACHINE_WARNING] : [])],
-          failed: releaseDeadOr(box, `Release it with box_release, then box_acquire another.`),
-          gone: releaseDeadOr(box, `Release it with box_release, then box_acquire another.`),
+          acquiring: [`box_status says when it is ready.`],
+          starting: [`box_status says when it is ready.`],
+          stopped: inSlot(box) ? [`${PRODUCT} starts its shared host again by itself, usually within a minute.`, ...releaseOr(box, `box_release deletes it and its disk.`)] : [`box_start with box "${box.name}" starts it.`, ...(box.usersMachine ? [USERS_MACHINE_WARNING] : [])],
+          failed: releaseDeadOr(box, `box_release removes it.`),
+          gone: releaseDeadOr(box, `box_release removes it.`),
         };
         const grants = await boxes.grants(box, signal);
         if (box.state === "ready") await app.devices.freshSettings(box);
@@ -838,12 +843,12 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const isApp = /\.app\/?$/.test(program);
         const hints = answer.granted.length
           ? [
-              "Start the program again if it is running: macOS reads some permissions only at launch.",
+              "macOS reads some permissions only at launch, so a program running now has them from its next start.",
               isApp
-                ? "Open the app with open, so that it is its own responsible process and its grants apply."
+                ? "An app opened with open is its own responsible process, so its grants apply."
                 : ownProcessHint(box.backend, program),
             ]
-          : ["Fix what the refusals say, then call box_grant again."];
+          : [];
         const text = `${lines.join("\n")}${next(...hints)}`;
         return answer.granted.length ? text : { content: [{ type: "text", text }], isError: true };
       } catch (error) {
@@ -857,15 +862,15 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
     const head = `The command still runs in box ${box.name} after ${Math.round(runWaitMs / 1000)} s, and goes on there as job ${job}: BB ends a tool call at about five minutes, so box_run returns before then.`;
     const so = await boxes.job(owner, box.id, job, { signal, maxOutputBytes: RUN_OUTPUT_BYTES }).catch(() => null);
     // It may have ended as box_run stopped waiting: then that is its result.
-    if (so?.job?.state === "ended") return `${outputText(`Exit code ${so.job.exitCode} in box ${box.name}, as job ${job}.`, so.job)}${next("Run more with box_run.")}`;
+    if (so?.job?.state === "ended") return `${outputText(`Exit code ${so.job.exitCode} in box ${box.name}, as job ${job}.`, so.job)}${next("box_run runs more commands in it.")}`;
     const text = so?.job?.state === "running" ? outputText(`${head} The end of its output so far:`, so.job) : head;
-    return `${text}${next(`Call box_job with box "${box.name}" and job "${job}" for its exit code and output once it ends.`)}`;
+    return `${text}${next(`box_job with box "${box.name}" and job "${job}" gives its exit code and output once it ends.`)}`;
   };
 
   registerTool({
     name: "box_run",
     description:
-      "Run a shell script in a box, as its user, and wait for it. You get the exit code, stdout and stderr. box_status says whether the box user can use sudo.",
+      "Run a shell script in a box, as its user. It returns the exit code, stdout and stderr. box_status says whether the box user can use sudo.",
     presentation: { label: { pending: "Running in a box", completed: "Ran in a box" } },
     parameters: z.object({
       box: boxParam,
@@ -878,7 +883,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         .max(RUN_TIMEOUT_MAX_S)
         .optional()
         .describe(
-          `Seconds before the command, and everything it started, is stopped. Defaults to ${RUN_TIMEOUT_S}. box_run returns when the script's shell exits, or after ${RUN_WAIT_MS / 1000} s, as BB ends a tool call at about five minutes: a command still running then goes on as a job for box_job, except a Windows one in the desktop session, which is stopped then. Start a server in the background with its output redirected, so it keeps working after that: nohup <cmd> >server.log 2>&1 &, or on Windows Start-Detached { <cmd> } server.log`,
+          `Seconds before the command, and everything it started, is stopped. Defaults to ${RUN_TIMEOUT_S}. box_run returns when the script's shell exits, or after ${RUN_WAIT_MS / 1000} s, as BB ends a tool call at about five minutes: a command still running then goes on as a job for box_job, except a Windows one in the desktop session, which is stopped then. A server started in the background with its output redirected keeps working after that: nohup <cmd> >server.log 2>&1 &, or on Windows Start-Detached { <cmd> } server.log`,
         ),
       stdin: z.string().optional().describe("Text to send to the command's standard input."),
       desktop: z.boolean().optional().describe("Run in the box's desktop session so it can open windows. Desktop boxes only."),
@@ -911,10 +916,10 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const text = runText(box, result);
         const background = found.capabilities.os === "windows" ? "Start-Detached { <cmd> } job.log" : "nohup <cmd> >job.log 2>&1 &";
         const hints = !result.timedOut
-          ? [`Run more with box_run, or copy results out with box_copy (direction from_box).`]
+          ? [`box_run runs more commands in it, and box_copy with direction from_box copies files out.`]
           : cut
-            ? [`BB ends a tool call at about five minutes, so box_run stops a Windows command in the desktop session after ${Math.round(runWaitMs / 1000)} s, as it has no job. Start a long one with Start-Detached { <cmd> } job.log, then read job.log with box_run.`]
-            : [`Give timeout_seconds more time, or start a long job in the background with ${background} and check on it.`];
+            ? [`BB ends a tool call at about five minutes, so box_run stops a Windows command in the desktop session after ${Math.round(runWaitMs / 1000)} s, as it has no job. One started with Start-Detached { <cmd> } job.log keeps running, with its output in job.log.`]
+            : [`timeout_seconds takes up to ${RUN_TIMEOUT_MAX_S} s. A job started in the background with ${background} keeps running.`];
         return result.exitCode === 0 && !result.timedOut
           ? `${text}${next(...hints)}`
           : { content: [{ type: "text", text: `${text}${next(...hints)}` }], isError: result.timedOut };
@@ -948,12 +953,12 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const { box, job: result } = await boxes.job(owner, found.id, job, { signal, maxOutputBytes: RUN_OUTPUT_BYTES });
         if (!result) {
           const text = `Box ${box.name} has no job ${job}: its result was read already, or it ended more than ${JOB_DAYS} days ago.`;
-          return { content: [{ type: "text", text: `${text}${next("Check the box's state with box_run.")}` }], isError: true };
+          return { content: [{ type: "text", text: `${text}` }], isError: true };
         }
         if (result.state === "running") {
-          return `${outputText(`Job ${job} is still running in box ${box.name}. The end of its output so far:`, result)}${next(`Call box_job again later.`)}`;
+          return `${outputText(`Job ${job} is still running in box ${box.name}. The end of its output so far:`, result)}${next(`box_job gives its exit code and output once it ends.`)}`;
         }
-        return `${outputText(`Job ${job} ended with exit code ${result.exitCode} in box ${box.name}.`, result)}${next(`Run more with box_run.`)}`;
+        return `${outputText(`Job ${job} ended with exit code ${result.exitCode} in box ${box.name}.`, result)}${next("box_run runs more commands in it.")}`;
       } catch (error) {
         return failure(error, "Reading the job");
       }
@@ -963,7 +968,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
   registerTool({
     name: "box_copy",
     description:
-      `Copy one file, of any size, between this thread's workspace or its storage folder ($BB_THREAD_STORAGE) and a box. Every copy's size and SHA-256 are checked at both ends, and one that does not match fails. A file over 16 MiB streams through ${PRODUCT}'s worker on the thread's machine. A relative path on this side is under the workspace; a path under the storage folder, absolute or starting with $BB_THREAD_STORAGE/, is there. A relative box path, or one starting with ~/, is under the box user's home. Tar a directory first.`,
+      `Copy one file, of any size, between this thread's workspace or its storage folder ($BB_THREAD_STORAGE) and a box. Every copy's size and SHA-256 are checked at both ends, and one that does not match fails. A file over 16 MiB streams through ${PRODUCT}'s worker on the thread's machine. A relative path on this side is under the workspace; a path under the storage folder, absolute or starting with $BB_THREAD_STORAGE/, is there. A relative box path, or one starting with ~/, is under the box user's home. It copies one file: a directory goes as a tar file.`,
     presentation: { label: { pending: "Copying a file", completed: "Copied a file" } },
     parameters: z.object({
       box: boxParam,
@@ -1006,8 +1011,8 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
               },
               signal,
             );
-            if (!sameSum(sent, written)) throw new Error(`The copy of ${source.path} did not arrive whole: ${summed(sent)} went, and ${target} in the box has ${summed(written)}. Copy it again.`);
-            return `Copied ${source.path} (${summed(sent)}) to ${target} in box ${box.name}.${next(`Use it with box_run (box "${box.name}").`)}`;
+            if (!sameSum(sent, written)) throw new Error(`The copy of ${source.path} did not arrive whole: ${summed(sent)} went, and ${target} in the box has ${summed(written)}.`);
+            return `Copied ${source.path} (${summed(sent)}) to ${target} in box ${box.name}.${next(`box_run works on it in box "${box.name}".`)}`;
           }
           // Too large for BB's file API: the worker on the file's machine streams it to a part file in the box, which replaces the target once the two SHA-256s match (#492).
           const { box, result } = await boxes.reach(
@@ -1018,7 +1023,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
               try {
                 const { done, result: written } = await app.files.copy(source.hostId, { file: source.path, root: source.rootPath, direction: "send" }, (channel) => writePart(transport, os, target, channel.iterator({ destroyOnReturn: false }), signal), signal);
                 if (done.bytes !== written.bytes || done.sha256 !== written.sha256) {
-                  throw new Error(`The copy of ${source.path} did not arrive whole: ${summed(done)} went, and the box has ${summed(written)}. Try again.`);
+                  throw new Error(`The copy of ${source.path} did not arrive whole: ${summed(done)} went, and the box has ${summed(written)}.`);
                 }
                 await settlePart(transport, os, target, true, signal);
                 return written;
@@ -1029,12 +1034,12 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
             },
             signal,
           );
-          return `Copied ${source.path} (${summed(result)}) to ${target} in box ${box.name}, streamed through the thread's machine.${next(`Use it with box_run (box "${box.name}").`)}`;
+          return `Copied ${source.path} (${summed(result)}) to ${target} in box ${box.name}, streamed through the thread's machine.${next(`box_run works on it in box "${box.name}".`)}`;
         }
         const target = await local(to ?? (found.capabilities.os === "windows" ? win32 : posix).basename(from));
         const { box, sum, streamed } = await fromBox(owner, found.id, boxPath(from), target, signal);
         const folder = target.stored ? "this thread's storage folder" : "the workspace";
-        return `Copied ${from} (${summed(sum)}) from box ${box.name} to ${target.path} in ${folder}${streamed ? ", streamed through the thread's machine" : ""}.${next("Read it with your usual file tools.")}`;
+        return `Copied ${from} (${summed(sum)}) from box ${box.name} to ${target.path} in ${folder}${streamed ? ", streamed through the thread's machine" : ""}.`;
       } catch (error) {
         return failure(error, "Copying the file");
       }
@@ -1047,7 +1052,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
   registerTool({
     name: "box_record",
     description:
-      `Record a desktop box's screen, to show your work in the thread as a short video (059). start begins recording and returns at once: then do what the video should show, with the computer tools and box_run. While recording, step captions what you test next ("It keeps the draft when saving fails"), and result gives its outcome with passed true or false ("Draft kept; no error toast"); both are burned into the clip and listed as chapters, at the top of the video, or at the bottom with position "bottom" at start, which suits a check near the top of the screen, such as a menu bar or a window's title. A step whose captions would cover more of what changes during it than the other side would has them on the other side. A cut still stretch shows "▶▶ 18 s later" in a corner, and a faster clip its speed. The clip draws a larger pointer that glides to each click, a ring where each click lands, a pill for each shortcut or special key and one "Typing" pill for typing into an element by its ref, never the text typed; nothing shows for a password, or for typing whose field ${PRODUCT} cannot tell, as into a window, single keys, or a person's typing. It zooms in gently where you click, drag and type by ref, and shows the screen inset on a plain background (073): zoom false or frame false at stop turns either off. stop ends it and makes the clip in this thread's storage folder, with a page that plays it in the thread. Idle stretches, where nothing moves but a blinking caret or a clock, are cut to half a second unless stills is "keep", so do not pause between steps for the viewer. A recording ends by itself after ${RECORD_LIMIT_S / 60} minutes, and stop still gives its clip. Linux desktops, on X11 and Wayland, macOS and Windows desktops. On an ios or android box it records the device's own screen, not the host's: the device in its frame, turning as it turns, with touches shown as circles and the captions in a band above or below it; a stretch the device or its server lost is captioned in the clip. The clip is made in the box with ffmpeg: where the box has none fit for a clip, as on an Android box or an iOS box on a shared Namespace Mac, start first fetches ${PRODUCT}'s pinned ffmpeg into the box user's home, about 10 s once per box, or says why it cannot.`,
+      `Record a desktop box's screen, to show your work in the thread as a short video (059). start begins recording and returns at once: then do what the video should show, with the computer tools and box_run. While recording, step captions what you test next ("It keeps the draft when saving fails"), and result gives its outcome with passed true or false ("Draft kept; no error toast"); both are burned into the clip and listed as chapters, at the top of the video, or at the bottom with position "bottom" at start, which suits a check near the top of the screen, such as a menu bar or a window's title. A step whose captions would cover more of what changes during it than the other side would has them on the other side. A cut still stretch shows "▶▶ 18 s later" in a corner, and a faster clip its speed. The clip draws a larger pointer that glides to each click, a ring where each click lands, a pill for each shortcut or special key and one "Typing" pill for typing into an element by its ref, never the text typed; nothing shows for a password, or for typing whose field ${PRODUCT} cannot tell, as into a window, single keys, or a person's typing. It zooms in gently where you click, drag and type by ref, and shows the screen inset on a plain background (073): zoom false or frame false at stop turns either off. stop ends it and makes the clip in this thread's storage folder, with a page that plays it in the thread. Idle stretches, where nothing moves but a blinking caret or a clock, are cut to half a second unless stills is "keep", so a pause between steps does not reach the viewer. A recording ends by itself after ${RECORD_LIMIT_S / 60} minutes, and stop still gives its clip. Linux desktops, on X11 and Wayland, macOS and Windows desktops. On an ios or android box it records the device's own screen, not the host's: the device in its frame, turning as it turns, with touches shown as circles and the captions in a band above or below it; a stretch the device or its server lost is captioned in the clip. The clip is made in the box with ffmpeg: where the box has none fit for a clip, as on an Android box or an iOS box on a shared Namespace Mac, start first fetches ${PRODUCT}'s pinned ffmpeg into the box user's home, about 10 s once per box, or says why it cannot.`,
     presentation: { label: { pending: "Recording the screen", completed: "Recorded the screen" } },
     parameters: z.object({
       box: boxParam,
@@ -1085,7 +1090,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         if (onDevice && action === "start") {
           const said = await startDeviceRecording(device, found, position ?? "top", (ready) => app.clipFfmpeg.note(found, ready));
           if (!said.ok) return { content: [{ type: "text", text: said.text }], isError: true };
-          return `${said.text}${next(`Do what the video should show, then call box_record with box "${found.name}" and action "stop".`)}`;
+          return `${said.text}${next(`box_record with box "${found.name}" and action "stop" ends it and makes the clip.`)}`;
         }
         if (action === "start") {
           const readings: ClockReading[] = [];
@@ -1102,16 +1107,16 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
             await app.computer.hideAgentCursor(found, RECORD_LIMIT_S * 1000 - (Date.now() - captureBegan), signal).catch(() => false);
           }
           const refused: Partial<Record<number, string>> = {
-            [RECORD_START_EXITS.running]: `Box ${found.name} is recording already.${next(`Call box_record with box "${found.name}" and action "stop" for its clip.`)}`,
+            [RECORD_START_EXITS.running]: `Box ${found.name} is recording already.${next(`box_record with box "${found.name}" and action "stop" ends it and makes the clip.`)}`,
             [RECORD_START_EXITS.noRecorder]: `Box ${found.name} has no ${result.stderr.trim() || "recorder"} yet, which box_record needs there. It comes with the image's next rebuild, or on a Mac of the SSH host pool when its owner runs setup-mac.sh again.`,
-            [RECORD_START_EXITS.noDisplay]: `Box ${found.name}'s desktop is not running.${next(`Call box_status with box "${found.name}" to see why.`)}`,
+            [RECORD_START_EXITS.noDisplay]: `Box ${found.name}'s desktop is not running.${next(`box_status with box "${found.name}" gives its state.`)}`,
           };
           const said = refused[result.exitCode ?? -1];
           if (said) return { content: [{ type: "text", text: said }], isError: true };
           if (result.exitCode !== 0) throw new BoxError("unreachable", `Recording box ${found.name} did not start: ${result.stderr.trim() || `exit code ${result.exitCode}`}`);
           if (os === "windows") app.clipFfmpeg.noteImageFfmpeg(found);
           const clipWords = os === "windows" ? "" : await desktopClipWords(found);
-          return `Recording box ${found.name}'s desktop, for at most ${RECORD_LIMIT_S / 60} minutes.${clipWords}${next(`Do what the video should show, then call box_record with box "${found.name}" and action "stop".`)}`;
+          return `Recording box ${found.name}'s desktop, for at most ${RECORD_LIMIT_S / 60} minutes.${clipWords}${next(`box_record with box "${found.name}" and action "stop" ends it and makes the clip.`)}`;
         }
         if (action === "step" || action === "result") {
           if (!text) return { content: [{ type: "text", text: `Give text with ${action}: ${action === "step" ? "what you check next" : "what you saw"}, in one short line.` }], isError: true };
@@ -1119,22 +1124,22 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
           const kind = action === "step" ? "step" : passed ? "pass" : "fail";
           if (onDevice) {
             const said = await captionDeviceRecording(device, found, kind, text);
-            if (!said.ok) return { content: [{ type: "text", text: `${said.text}${next(`Call box_record with box "${found.name}" and action "start" first.`)}` }], isError: true };
+            if (!said.ok) return { content: [{ type: "text", text: `${said.text}${next(`box_record with box "${found.name}" and action "start" begins a recording.`)}` }], isError: true };
           } else {
             const { result } = await boxes.run(owner, found.id, recordStepScript(kind, text, os), { timeoutMs: 15_000, signal, waitForEnrolment: false });
             if (result.exitCode === RECORD_STEP_EXITS.none) {
-              return { content: [{ type: "text", text: `Box ${found.name} is not recording.${next(`Call box_record with box "${found.name}" and action "start" first.`)}` }], isError: true };
+              return { content: [{ type: "text", text: `Box ${found.name} is not recording.${next(`box_record with box "${found.name}" and action "start" begins a recording.`)}` }], isError: true };
             }
             if (result.exitCode !== 0) throw new BoxError("unreachable", `Captioning box ${found.name}'s recording failed: ${result.stderr.trim() || `exit code ${result.exitCode}`}`);
           }
           return action === "step"
-            ? `Captioned the next step: ▶ ${text}${next(`Do it, then call box_record with action "result", passed and what you saw.`)}`
-            : `Captioned the result: ${passed ? "✓" : "✗"} ${text}${next(`Call box_record with action "step" for the next check, or "stop" for the clip.`)}`;
+            ? `Captioned the next step: ▶ ${text}${next(`box_record with action "result", passed and what you saw captions its outcome.`)}`
+            : `Captioned the result: ${passed ? "✓" : "✗"} ${text}${next(`box_record with action "step" captions the next check, and "stop" makes the clip.`)}`;
         }
         const storage = await app.threadStorage(id, signal);
         if (!storage) throw new BoxError("unsupported", "BB gives no storage folder for this thread, so there is nowhere to put the clip.");
         const times = speed ?? 1;
-        const noRecording = { content: [{ type: "text" as const, text: `Box ${found.name} has no recording.${next(`Call box_record with box "${found.name}" and action "start" to begin one.`)}` }], isError: true };
+        const noRecording = { content: [{ type: "text" as const, text: `Box ${found.name} has no recording.${next(`box_record with box "${found.name}" and action "start" begins one.`)}` }], isError: true };
         const runLong = (script: string, maxOutputBytes = 256 * 1024) => boxes.run(owner, found.id, script, { timeoutMs: 240_000, signal, session, maxOutputBytes, waitForEnrolment: false });
         const stopBegan = Date.now();
         const timings: StopTimings = { stopping: 0, planning: 0, drawing: 0, encoding: 0, copying: 0 };
@@ -1211,7 +1216,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const where = `The MP4 is in this thread's storage folder: $BB_THREAD_STORAGE/${name}.mp4${copied ? `, and in the storage folder of its parent thread${copied === 1 ? "" : `s, ${copied} of them`}` : ""}.`;
         const directive = `::inline-vis{source="thread-storage" file="${name}.html" height="${previewFrameHeight(made.size, chapters.length)}"}`;
         const shows = copied ? "this thread and in its parent threads, which have a copy, so a parent can pass the line on" : "this thread only";
-        return `Recorded box ${found.name}${onDevice ? "'s device" : ""}: ${parts.join(", ")}.${limit}${deviceWords}${steps}${took} ${where}${next(`To show it in the thread, put this line on its own in your reply, outside any code block. It shows the clip in ${shows}:\n${directive}`)}`;
+        return `Recorded box ${found.name}${onDevice ? "'s device" : ""}: ${parts.join(", ")}.${limit}${deviceWords}${steps}${took} ${where}${next(`This line, on its own in a reply and outside any code block, shows the clip in ${shows}:\n${directive}`)}`;
       } catch (error) {
         return failure(error, "Recording the screen");
       }
@@ -1230,7 +1235,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         if (runsOn) throw runsOnRefusal(found, "stop");
         const idle = await app.checkInUse(found, "Stopping");
         const box = await boxes.stop(id, found.id, signal, byAgent(id));
-        return `Box ${box.name} is stopped.${idleWords(idle, true)}${next(...(box.usersMachine ? [`Call box_start with box "${box.name}" when you need it again.`, USERS_MACHINE_WARNING] : [`Call box_start with box "${box.name}" when you need it again, or box_release if you do not.`]))}`;
+        return `Box ${box.name} is stopped.${idleWords(idle, true)}${next(`box_start with box "${box.name}" starts it.`, ...whenDone(box))}`;
       } catch (error) {
         return failure(error, "Stopping the box");
       }
@@ -1239,7 +1244,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
 
   registerTool({
     name: "box_start",
-    description: "Start a stopped box again, with its disk as it was, and wait up to 20 s more while it reconnects as a BB machine.",
+    description: "Start a stopped box, with its disk as it was. It waits up to 20 s more while the box reconnects as a BB machine.",
     presentation: { label: { pending: "Starting a box", completed: "Started a box" } },
     parameters: z.object({ box: boxParam }),
     async execute({ box: ref }, { threadId, signal }) {
@@ -1267,7 +1272,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const answer = await app.joinAgain(owner, found.id, { waitMs: TOOL_JOIN_WAIT_MS, ...(signal ? { signal } : {}) });
         const said = joinAgainWords(answer, `box_status with box "${answer.box.name}"`);
         if (!said.failed) return said.text;
-        return { content: [{ type: "text", text: `${said.text}${next(`${PRODUCT} tries again by itself when the failure can pass. Call box_enrol again to try at once.`)}` }], isError: true };
+        return { content: [{ type: "text", text: `${said.text}${next(`${PRODUCT} tries again by itself when the failure can pass. box_enrol tries at once.`)}` }], isError: true };
       } catch (error) {
         return failure(error, "Adding the box to BB");
       }
@@ -1295,7 +1300,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
             await app.checkRestart(box, false);
           },
         });
-        const hints = check ? [`Call box_resize without check to make the change.`] : [`Call box_status with box "${answer.box.name}" to see it.`];
+        const hints = check ? [`box_resize without check makes the change.`] : [`box_status with box "${answer.box.name}" gives its size.`];
         const machine = check ? null : await app.machineCores(answer);
         return `${resizeText(answer, check === true, "agent")}${machine ? `\n${machine}` : ""}${next(...hints)}`;
       } catch (error) {
@@ -1328,7 +1333,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
 
   registerTool({
     name: "box_release",
-    description: "Release a box you no longer need. Its disk and everything on it are deleted. Copy out anything you want to keep first. Refused for one of the user's machines transferred to this thread, which only the user releases.",
+    description: "Release one of this thread's boxes: its disk and everything on it are deleted. Refused for one of the user's machines transferred to this thread, which only the user releases.",
     presentation: { label: { pending: "Releasing a box", completed: "Released a box" } },
     parameters: z.object({ box: boxParam }),
     async execute({ box: ref }, { threadId }) {
@@ -1340,9 +1345,9 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const idle = await app.checkInUse(box, "Releasing");
         const left = await boxes.release(id, box.id, "its thread released it with box_release", byAgent(id));
         if (left) {
-          return `Box ${box.name} is still being released: ${left.error ?? "the backend has not finished"}. ${PRODUCT} keeps trying in the background.${next("Carry on; nothing else is needed.")}`;
+          return `Box ${box.name} is still being released: ${withoutStop(left.error === null ? "the backend has not finished" : factsOnly(left.error))}. ${PRODUCT} keeps releasing it in the background.`;
         }
-        return `Released box ${box.name}.${idleWords(idle, false)}${next("Call box_acquire when you need another box.")}`;
+        return `Released box ${box.name}.${idleWords(idle, false)}`;
       } catch (error) {
         return failure(error, "Releasing the box");
       }
@@ -1397,8 +1402,8 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         }
         const draft = draftImage(files, scan);
         const hint = draft.gaps.length
-          ? "Settle what it left to you, write the files, then try them with box_image_try."
-          : "Write the files, then try them with box_image_try.";
+          ? "What it could not translate is listed above. box_image_try tries the files."
+          : "box_image_try tries the files.";
         return `${draftText(draft)}${next(hint)}`;
       } catch (error) {
         return failure(error, "Drafting the script");
@@ -1411,7 +1416,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
     description:
       "Try a project image's script as a build runs it (049), before box_image_set: in a new box of the kind's current standard image, on a backend that builds images, the script runs as root with BB_BOX_IMAGE, BB_BOX_KIND, BB_BOX_BACKEND and BB_BOX_ARCH, then the check as the box user, then finalizing, which empties /tmp, /var/tmp and the caches. " +
       "A box of the build then runs the check again and the kind's own check. It returns each check's result, the time and the build's last 200 lines, and removes the boxes and the build, unless keep is true, when a box of it stays for you to look inside. " +
-      "Each try starts from a clean standard image, as a build does, so fix the script and try again until every check passes. It can take as long as the script, plus about a minute.",
+      "Each try starts from a clean standard image, as a build does. It can take as long as the script, plus about a minute.",
     presentation: { label: { pending: "Trying the image's script", completed: "Tried the image's script" } },
     parameters: z.object({
       kind: z.string().min(1).describe('The Linux kind to try it on, such as "linux". box_list shows the kinds.'),
@@ -1419,7 +1424,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
       check: z.string().optional().describe("The check's text, run as the box user, as in .bb/box-check.sh: it should fail when the script did not do its work."),
       name: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/).optional().describe('The image\'s name, which the script reads as BB_BOX_IMAGE. "try" when left out.'),
       on: z.string().optional().describe("A backend's ID from box_list, such as proxmox-lxc. The first that builds the kind's images when left out."),
-      keep: z.boolean().optional().describe("Keep a box of what it built, to look inside with box_run: of the build, or of the build box as a failing script left it. It is this thread's box until you release it."),
+      keep: z.boolean().optional().describe("Keep a box of what it built, to look inside with box_run: of the build, or of the build box as a failing script left it. It is this thread's box until it is released."),
     }),
     async execute({ kind, script, check, name, on, keep }, { signal, threadId, projectId }) {
       try {
@@ -1427,15 +1432,11 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
           { name: name ?? "try", kind, script, ...(check?.trim() ? { check } : {}), ...(on ? { on } : {}), ...(keep ? { keep: { threadId: thread(threadId), projectId: projectId ?? null } } : {}) },
           signal,
         );
-        const look = result.kept?.box ? `Look inside box "${result.kept.box}" with box_run, and release it when you are done. ` : "";
-        const hint =
-          look +
-          (result.ok
-            ? "Commit the files, then register them with box_image_set; ask the user first unless they asked for the image."
-            : result.reason
-              ? "Try again; if it fails the same way, tell the user."
-              : "Fix the script or the check from the lines above, then call box_image_try again.");
-        return { content: [{ type: "text", text: `${tryText(result)}${next(hint)}` }], ...(result.ok ? {} : { isError: true }) };
+        const hints = [
+          ...(result.kept?.box ? [`Box "${result.kept.box}" holds what it built: box_run works in it, and box_release deletes it.`] : []),
+          ...(result.ok ? ["box_image_set registers the files as the project's image."] : []),
+        ];
+        return { content: [{ type: "text", text: `${tryText(result)}${next(...hints)}` }], ...(result.ok ? {} : { isError: true }) };
       } catch (error) {
         return failure(error, "Trying the script");
       }
@@ -1447,7 +1448,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
     description:
       "Set this thread's project's image (049): a shell script run as root on the standard image of its kinds, so the project's boxes start with what it needs, such as a language's toolchain. " +
       "Pass the files' text: commit them in the repository as .bb/box-setup.sh and .bb/box-check.sh, and give their paths. The script runs in a booted box with the network, on any Linux backend, and reads BB_BOX_IMAGE, BB_BOX_KIND, BB_BOX_BACKEND and BB_BOX_ARCH where it must differ. It gets none of the project's secrets. " +
-      "Setting it changes every new box of those kinds in the project, so ask the user first unless they asked for it.",
+      "Setting it changes every new box of those kinds in the project.",
     presentation: { label: { pending: "Setting the project's image", completed: "Set the project's image" } },
     parameters: z.object({
       name: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/).describe('The image\'s name, such as "rust-tools": a lower-case letter first, then letters, digits and "-".'),
@@ -1465,7 +1466,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         // Another project's image of the name is theirs to change.
         const current = app.configuration.exported().images?.[name];
         if (current && !current.projects.includes(project)) {
-          throw new BoxError("in_use", `Image ${name} belongs to ${current.projects.join(", ")}, not this thread's project. Pick another name.`);
+          throw new BoxError("in_use", `Image ${name} belongs to ${current.projects.join(", ")}, not this thread's project.`);
         }
         const result = await app.setImage(name, {
           kinds,
@@ -1478,9 +1479,9 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         });
         if (!result.ok) {
           const why = result.reason === "problems" ? result.problems.map((problem) => problem.message).join(" ") : "The configuration kept changing.";
-          return { content: [{ type: "text", text: `The image was not saved: ${why}${next("Fix what it says and call box_image_set again.")}` }], isError: true };
+          return { content: [{ type: "text", text: `The image was not saved: ${why}` }], isError: true };
         }
-        return `Set image ${name} for ${kinds.join(", ")} boxes in this thread's project.${next("Tell the user what changed. bb box image list shows the project's images, and bb box image remove removes one.")}`;
+        return `Set image ${name} for ${kinds.join(", ")} boxes in this thread's project.${next("bb box image list shows the project's images, and bb box image remove removes one.")}`;
       } catch (error) {
         return failure(error, "Setting the project's image");
       }

@@ -200,21 +200,21 @@ function offOn(provider: Provider | null): string {
 export function wholeCardsOff(provider: Provider | null = null): WholeCardsOffWords {
   return {
     person: `Whole cards are off ${offOn(provider)}, so no box gets a card to itself${provider ? " there" : ""}. Ask for gpu shared, or ${turnWholeOn(provider)}.`,
-    agent: `Not made: whole cards are off ${offOn(provider)}. Ask for gpu shared, or ask the user. ${PRODUCT} changed nothing.`,
+    agent: `Not made: whole cards are off ${offOn(provider)}. Ask for gpu shared. ${PRODUCT} changed nothing.`,
   };
 }
 
 export function wholeCardsOffForFork(provider: Provider | null = null): WholeCardsOffWords {
   return {
     person: `Not forked: whole cards are off ${offOn(provider)}. Fork it with gpu shared or none, or ${turnWholeOn(provider)}. ${PRODUCT} copied nothing.`,
-    agent: `Not forked: whole cards are off ${offOn(provider)}. Fork it with gpu shared or none, or ask the user. ${PRODUCT} copied nothing.`,
+    agent: `Not forked: whole cards are off ${offOn(provider)}. Fork it with gpu shared or none. ${PRODUCT} copied nothing.`,
   };
 }
 
 export function wholeCardsOffForResize(provider: Provider | null = null): WholeCardsOffWords {
   return {
     person: `Not resized: whole cards are off ${offOn(provider)}. Keep the GPU shared, or ${turnWholeOn(provider)}. ${PRODUCT} changed nothing.`,
-    agent: `Not resized: whole cards are off ${offOn(provider)}. Keep the GPU shared, or ask the user. ${PRODUCT} changed nothing.`,
+    agent: `Not resized: whole cards are off ${offOn(provider)}. Keep the GPU shared. ${PRODUCT} changed nothing.`,
   };
 }
 
@@ -263,10 +263,10 @@ export function gpuPlanChangedWords(name: string, agreed: GpuResize, now: GpuRes
   const restart = now.way === "restart";
   return {
     person: `Not resized: ${said(because?.person ?? null)}. ${restart ? "Resize it again with the restart" : "Resize it again"} to do that, or keep its GPU as it is. ${PRODUCT} changed nothing.`,
-    agent: `Not resized: ${said(because?.agent ?? null)}. ${restart ? "Call box_resize with restart true" : "Call box_resize again"} to do that, or ask the user. ${PRODUCT} changed nothing.`,
+    agent: `Not resized: ${said(because?.agent ?? null)}. ${restart ? "box_resize with restart true does that" : "A new box_resize does that"}. ${PRODUCT} changed nothing.`,
   };
 }
 
 export function wholeCardsOffInList(provider: string): string {
-  return `Whole cards are off on ${provider}: ask the user if a box needs a card to itself.`;
+  return `Whole cards are off on ${provider}: a person turns them on in BB Box's settings.`;
 }

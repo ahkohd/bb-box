@@ -8,8 +8,8 @@ description: Boxes for BB threads, Linux, macOS or Windows computers for command
 BB Box gives each BB thread its own boxes: Linux, macOS or Windows
 computers that start in seconds. A box belongs to the thread that acquired
 it. It goes when the thread releases it with `box_release`, or a few
-minutes after the thread is archived or deleted. Boxes do not expire. Push
-your work to Git, or copy it out, before a box goes: its disk goes with it.
+minutes after the thread is archived or deleted. Boxes do not expire. Its disk goes with it, and so
+does work not pushed to Git or copied out with `box_copy`.
 To free a box's memory and CPU but keep its disk, stop it with `box_stop`.
 
 `box_transfer` transfers one of your thread's boxes as it is, with its disk,
@@ -29,7 +29,9 @@ the receiver reads a `box_run` job with `box_job`. `box_status` ends with
 the box's last 5 events, such as who transferred it to your thread, stopped
 it or took a snapshot.
 
-Every tool's answer ends with a `Next:` line that says what to do next. The
+Most tools' answers end with a `Next:` line that names the tools that work
+on the box next, and values they take. Answers and refusals state facts and pointers,
+with no advice. The
 tools, and each of their parameters, are in the
 [tool reference](../../docs/reference/tools.md). This skill says what the
 tools do not.
@@ -43,8 +45,8 @@ where it is built ahead, which its boxes claim at once (#440). The
 
 `box_list` lists only the providers this thread's project may use. A
 provider the user kept for certain projects comes first for their threads,
-and is not listed for any other thread; naming it in `on` is refused. Ask
-the user rather than look for a way round it. The thread's project is read when you
+and is not listed for any other thread; naming it in `on` is refused. Only
+the user changes which projects a provider is kept for. The thread's project is read when you
 act: after the thread moves, or the user changes a provider's projects, a
 box already there keeps working but cannot grow, restore onto a new guest,
 be forked there or start a child thread.
@@ -76,8 +78,8 @@ refused, and so is a fork of such a kind there.
   BB Box restarts BB's daemon on the box when no thread works there and
   no BB terminal is open there;
   otherwise its answer says how to set the limit by hand.
-- Ask for the kind's default size when you can. A kind can keep spare boxes
-  ready at that size, and then a box is ready at once. On Proxmox's Windows
+- A kind can keep spare boxes ready at its default size, and then a box at
+  that size is ready at once. On Proxmox's Windows
   VMs and Tart's macOS and Windows VMs, a spare waits stopped, and it takes
   a few seconds to resume.
 - Linux boxes run Ubuntu 24.04 with build tools, Git, Python with `uv`,
@@ -88,22 +90,22 @@ refused, and so is a fork of such a kind there.
   Ubuntu 26.04 with Sway instead of XFCE, and the same apps on Wayland; X11
   apps do not run there.
 - `sudo apt-get install -y <package>` works at once. If apt answers 404 Not
-  Found, run `sudo apt-get update` and try again. `box_status` says whether
+  Found, its package lists are out of date: `sudo apt-get update` refreshes
+  them. `box_status` says whether
   the box user can use `sudo`.
-- Ask for `linux-docker` when you need Docker for sure: it skips offers
+- `linux-docker` is a `linux` box that always has Docker: it skips offers
   without it. A box in Docker runs no systemd, so `systemctl` does not work
   there.
 - Docker snapshots pause the box while copying its disk and Docker data, for about as long as `box_snapshot` with `check` says. They hold no memory or running programs. Take, list, delete, restore and fork are available, and the person can keep one: it stays on the box's Docker engine after the release, until its date. A restore makes a new container with the box's ID and name, after an undo, and deletes the old one once the new one runs. A fork is a new container with the fork's own ID, from a snapshot taken with identity reset version 7, or 9 for a desktop, of a box made from an image built with the fork hold, and it has no GPU. Nothing in a fork runs, not even its inner Docker or its desktop, until BB Box's check passes. Release deletes the snapshots nobody kept. Other writable mounts are refused before pausing.
 - Linux boxes on Hetzner Cloud and Namespace take snapshots as Docker boxes do, on the box's host or machine. Hetzner Cloud forks on the same host, and refuses a fork the host has no room for before it makes anything. Namespace does not fork, and refuses a take or restore its machine would end before. Neither keeps a snapshot past the box's release: a release deletes them, and a Namespace machine's deadline ends them. A Namespace box whose container stopped keeps its machine, and its cost, until it is released.
 - Docker boxes keep their Docker data in a volume labelled for the box and install. A failed removal is reported. Maintenance retries removal after the container has gone, leaving live boxes and boxes being made alone.
   A held volume does not stop other maintenance. A volume a killed restore's copy made again has no labels: BB Box removes it by its own note of the copy, retries each maintenance run until it goes, and the doctor names it after 3 failed tries.
-- Ask for `linux-vm` when you need a kernel of your own: to load kernel
-  modules, or for systemd as on a real machine. Ask for `linux-kvm` when
-  the box must run VMs or emulators itself, through `/dev/kvm`: a VM on
+- `linux-vm` has a kernel of its own: it loads kernel modules, and runs
+  systemd as on a real machine. `linux-kvm` runs VMs or emulators itself, through `/dev/kvm`: a VM on
   Proxmox, which starts in about 10 s,
   or a box on a Namespace Linux machine of its own, ready in about 25 s and
-  billed by the minute. A plain `linux` box starts sooner, so ask for these
-  only when you need them.
+  billed by the minute. A plain `linux` box starts sooner than
+  either.
 - A `linux` or `linux-desktop` box on x86_64 can have an NVIDIA card, where
   its provider has cards. Ask with `gpu`: `none`, `shared`, one card other
   boxes may share, or `whole`, a card to itself, where its provider has
@@ -119,16 +121,17 @@ refused, and so is a fork of such a kind there.
   no memory fence, so keep within the memory `nvidia-smi` shows free; a
   PyTorch process takes about 650 MiB before it allocates anything.
 - When no card can take a box, the refusal names the boxes on each card.
-  Ask for `gpu: none`, or ask the user; never release, stop or resize
+  A box with `gpu: none` needs no card. Never release, stop or resize
   another thread's box to free a card.
-- `box_resize` changes a box's GPU: `check: true` first, then
-  `restart: true` where adding or taking away a GPU needs a restart, on
-  Proxmox LXC. Shared to whole card and back are live where no other box
-  runs on the card. On Docker only that switch is possible. `box_fork`
+- `box_resize` changes a box's GPU. With `check: true` it says what would
+  change, and `restart: true` lets it restart the box where adding or
+  taking away a GPU needs a restart, on Proxmox LXC. Shared to whole card
+  and back are live where no other box runs on the card. On Docker only
+  that switch is possible. `box_fork`
   gives a fork no GPU unless asked, and only a desktop's fork can have one.
 - After the host's NVIDIA driver changes, `nvidia-smi` in an older box says
-  "Driver/library version mismatch". Ask the user to update the box's
-  userspace with `bb box gpu update <box>`: it restarts the box.
+  "Driver/library version mismatch". `bb box gpu update <box>`, which a
+  person runs, updates the box's userspace, and restarts the box.
 - An `ios` box is a macOS VM with one iOS Simulator device booted, shown to
   the person in the panel. `box_list` names its devices; `device` picks one,
   such as `box_acquire({kind: "ios", device: "iPhone 17"})`, and the first
@@ -141,8 +144,8 @@ refused, and so is a fork of such a kind there.
   `-sdk iphonesimulator`. The device is slim: widgets, Siri, iCloud,
   Health, Wallet and the like are off, for a quarter of the memory. Ask for
   `slim: false` for an app that uses one of them; its first boot then takes
-  about a minute more. Do not open Device Hub on the host: it
-  takes the device's clipboard, and BB Box closes it.
+  about a minute more. Device Hub on the host takes the device's
+  clipboard, and BB Box closes it.
 - Where `box_list` says a shared iOS host is set up, an `ios` box is shared
   by default: a macOS user on a Mac or VM shared with other ios boxes, ready
   in seconds, with its own device, files and keychain, but no sudo, Homebrew
@@ -184,8 +187,8 @@ refused, and so is a fork of such a kind there.
   after `adb install`, so a crash cannot lose the app; `box_device`'s
   `install` does that itself. Each device gets its own Android ID the
   first time it boots in a box, which takes about 25 s more, once.
-- Cloud providers cost money while a box exists, so release such a box as
-  soon as you are done. Hetzner Cloud's Linux boxes are containers on hosts
+- Cloud providers cost money while a box exists, until it is released.
+  Hetzner Cloud's Linux boxes are containers on hosts
   BB Box makes as boxes need them: a box on a host with room is ready in
   seconds, and one that needs a new host in about a minute. It refuses a
   box larger than one host holds, naming the largest, which `box_list`
@@ -195,7 +198,7 @@ refused, and so is a fork of such a kind there.
   is a Mac of its own, ready in about 20 s, or about a minute with its
   desktop, that ends at the plan's longest
   life whatever you do: `box_status` says when ("Ends"), and the thread is
-  told an hour before. Copy out what you need before then. Where the user
+  told an hour before. Where the user
   has several Namespace workspaces, `box_list` names each, such as
   Namespace (team-b), and `on` takes that name. Several boat.dev accounts
   are named the same way, such as boat.dev (team-b).
@@ -260,8 +263,8 @@ boxes refuse.
   session: `sudo launchctl asuser "$(id -u)" sudo -u "$(id -un)" codesign
   ...`, and the same for `launchctl submit` and `launchctl remove`. `open`
   works as it is.
-- Start the program again after a grant: macOS reads some permissions only
-  at launch.
+- macOS reads some permissions only at launch, so a program running when
+  they are granted gets them when it starts again.
 - The Mac's microphone is BlackHole 2ch, as above. A box has a camera only
   if one is attached to the Mac.
 
@@ -285,8 +288,8 @@ Beyond those:
   logged in or a step fails: then `box_status` has a Desktop line saying
   why. To repair it yourself,
   run `Set-LocalUser -Name box -PasswordNeverExpires $true; net accounts
-  /maxpwage:unlimited` in it with `box_run`, then `Restart-Computer -Force`,
-  and wait a minute for its desktop.
+  /maxpwage:unlimited` in it with `box_run`, then `Restart-Computer -Force`:
+  its desktop is back about a minute later.
 
 ## Copying files
 
@@ -309,7 +312,7 @@ for that reason.
 
 A Windows desktop on arm64, on Tart, snapshots its disk only once Windows
 has shut down: a take shuts Windows down and starts it again, in about
-20 s, so save open work first and expect its apps closed. A
+20 s, which closes its apps and loses work they have not saved. A
 take of a stopped box leaves it stopped. A restore boots Windows afresh,
 with an undo. Fork and Keep refuse: Windows has no identity reset. A
 restore refuses when the Windows image build the snapshot stands on is gone.
@@ -327,63 +330,64 @@ afresh. A shared iOS box takes no snapshots: it has no VM of its own.
 
 A box on the SSH host pool takes no snapshots yet. A take is refused with
 its machine's own reason, such as its box homes being on a filesystem that
-neither clones nor snapshots. Tell the person that reason; do not try
-again on the same box.
+neither clones nor snapshots. A take on that box is refused the same way
+until its machine changes.
 
-BB Box starts an Android model cold when its unsaved marker is present. A snapshot taken while that model runs keeps the marker, as does an undo taken after a hard stop. A clean emulator save removes the marker, so a matching quick-boot save can still load after a host restart. New boxes can use the image's quick-boot saves. Wait for Android to finish booting before running adb commands.
+BB Box starts an Android model cold when its unsaved marker is present. A snapshot taken while that model runs keeps the marker, as does an undo taken after a hard stop. A clean emulator save removes the marker, so a matching quick-boot save can still load after a host restart. New boxes can use the image's quick-boot saves. adb commands work once Android has finished booting.
 
-- Take one with `box_snapshot` before a change you cannot undo: a
-  migration, an upgrade, a deletion, or a change to the system. Take one
-  when the person asks. Never take them on a schedule of your own.
+- A snapshot from `box_snapshot` is the way back from a change that cannot
+  be undone otherwise: a migration, an upgrade, a deletion, or a change to
+  the system. Snapshots are taken before such changes or when the person
+  asks, never on a schedule of the agent's own.
 - A take can pause the box: nothing in it runs until the take is done.
-  Call `box_snapshot` with `check` first to see whether it pauses the box
-  and for about how long. Tell the person before a pause of more than a few
-  seconds, such as a large Docker box's. Docker, microsandbox, Tart's
+  `box_snapshot` with `check` says whether a take pauses the box and for
+  about how long. A pause of more than a few seconds, such as a
+  large Docker box's, is one the person notices. Docker, microsandbox, Tart's
   macOS VMs, including iOS boxes with `dedicated`, and Proxmox all pause a
   box that runs. The take's answer says
   how long it paused the box, or that its backend cannot measure it, as
   Proxmox cannot.
-- When an attempt went wrong, restore with `box_restore` rather than
-  undoing it by hand. BB Box always takes an undo first, named "before the
-  restore at 11:02": restore that to undo the restore. On ZFS, a Proxmox
+- `box_restore` undoes an attempt that went wrong, as a whole. BB Box
+  always takes an undo first, named "before the restore at 11:02", and a
+  restore to it undoes the restore. On ZFS, a Proxmox
   LXC box restores only its newest snapshot, and its undo is a full copy
   of the stopped box. Restoring that undo moves the box to a new guest
   with the same identity, and its other snapshots then fork only.
 - A restore cut short by a Proxmox node's restart, or one whose rollback
   BB Box cannot be sure of, fails saying the box's disk may be
   part-restored. BB Box does not roll it back again on its own, and leaves
-  the box stopped, stopping it first if its node started it. Tell the
-  person, and do not start the box. Restoring it to a snapshot again, or
-  releasing it, is their call. A new restore first takes a fresh undo, of
+  the box stopped, stopping it first if its node started it. Starting it,
+  restoring it to a snapshot again and releasing it are the person's call,
+  not the agent's. A new restore first takes a fresh undo, of
   the part-restored disk; the failed restore's undo holds the disk as it
   was before.
 - If Proxmox left the guest locked, a new restore is refused with the
   commands to run on the node, such as `pct unlock 214`, and on LVM-thin
   how to make the box's volume again first. Only root on the node can run
-  them: tell the person.
+  them, and no tool does.
 - A restore stays open, with the box held, while BB Box cannot stop the
   box or read whether it runs. BB Box tries to stop it at each sweep,
   never rolls it back then, and ends the restore failed only once the box
   reads as stopped. The person can release the box.
-- `box_snapshots` lists what you may see of a box's snapshots. Delete your
-  own with `box_snapshot_delete` once they are no longer needed. A box holds 5 unless the person set otherwise; when you take one
+- `box_snapshots` lists what you may see of a box's snapshots. `box_snapshot_delete`
+  deletes your own. A box holds 5 unless the person set otherwise; when you take one
   past that, BB Box deletes the oldest one an agent of this thread took.
   You cannot delete or restore a kept snapshot. You delete only those an
   agent of this thread took; on a box you run on, you see only those.
 - Only the person keeps a snapshot, so that it outlives the box's
-  release; no tool keeps one. If a state should outlive the box, say so
-  and let the person keep it, on the box's page or the Snapshots tab.
+  release; no tool keeps one. The person keeps one on the box's page or the
+  Snapshots tab.
 - To try two things from one set-up state, fork the box with `box_fork`:
   a new box of this thread from one of its snapshots, or from the box now.
   The fork has the snapshot's files and its own BB machine, address and
   keys; everything else on the disk comes with it. Only a snapshot taken
   with a working identity reset forks, and only from a box of this thread
   that you do not run on.
-- A refusal that says to try again holds only for now, such as a host's
-  storage too full or a backup running: try again later.
+- A refusal that holds only for now, such as a host's storage too full or a
+  backup running, says so.
 - When Settings turn agents' restores off, `box_restore` asks for a yes
-  in the thread with a form and answers at once. Then end your turn; the
-  result comes to the thread as a message.
+  in the thread with a form and answers at once. The result comes to the
+  thread as a message once the person answers.
 - A box threads run on, the box your thread runs on or one of the person's
   machines, is not restored for now: BB Box says so. When that changes, it
   too goes through the form, and on the box your thread runs on, nothing
@@ -404,10 +408,11 @@ Open an app or a URL with `computer_launch`, then read a window with
 
 - A person can take control of a desktop from BB. While they hold it, every
   computer tool refuses at once; call `computer_take_control` only when they
-  ask you to continue or have clearly finished. Afterwards, observe the
-  window again: the references and images from before are gone.
+  ask you to continue or have clearly finished. Afterwards the
+  references and images from before are gone, and `computer_observe` gives
+  new ones.
 - A reference stays valid while its element is on screen. When it has gone,
-  the tool says so: observe the window again.
+  the tool says so, and `computer_observe` gives new references.
 - When an app refuses input in the background, BB Box uses the real pointer
   or keyboard, and says so. The desktop's focus may then have moved.
 - A password field's value reads as `(hidden)`, with no length, where the
@@ -467,7 +472,7 @@ host: use `box_run` for the host.
   tree has a `web view` whose value says the page is not in it.
 - An app just started, such as Safari for up to 9 s after its first
   launch, can be in front before iOS shows any of its elements. Its line
-  says it is still starting: observe again in a few seconds.
+  says it is still starting until then.
 - A switch in a row, as in Settings, is listed at its knob, so a tap by
   reference toggles it. A tap on the row's label does nothing on iOS.
 - On a shared ios box, iOS shows a change to a system setting made in
@@ -479,8 +484,8 @@ host: use `box_run` for the host.
   read the tree are refused in words: Android lets one client read the
   screen's elements at a time, and a read as the test starts can crash it.
   Screenshots work, and reading comes back as soon as the test ends.
-- A turn or a switch of the device voids earlier references and images.
-  Observe again.
+- A turn or a switch of the device voids earlier references and images;
+  `computer_observe` gives new ones.
 - While a person has control, reading goes on, and every other computer
   tool is refused at once.
 
@@ -528,7 +533,7 @@ the device.
   screenshots and coordinates.
 - `switch` changes the model. Each model keeps its own apps and settings.
 - While a person has control of the box, `box_device` refuses every action
-  but installing an app the device does not have. Wait for the hand-back.
+  but installing an app the device does not have.
 - iOS has no Back, Recents or network control, and no iOS device folds.
   `xcrun simctl` in `box_run` does what `box_device` does not, such as
   `xcrun simctl privacy booted grant photos <bundle id>` to give an app the
@@ -547,9 +552,9 @@ video should show, then stop it. Its answer gives a line that plays the
 clip in the thread: put it on its own in your reply. The line shows a file
 of the storage folder of the thread it is in, so BB Box copies the clip to
 your parent threads too: a parent can pass the line on in its own report as
-it is. Do not write an absolute path into it. Idle stretches are
-cut by default, so a long session makes a short clip: do not pause between
-steps for the viewer.
+it is. The line takes the path as given, not an absolute path. Idle
+stretches are cut by default, so a long session makes a short clip, and a
+pause between steps does not reach the viewer.
 
 - Before you start a recording, clear or dismiss notifications, and close
   windows that do not belong in the video.
@@ -625,12 +630,12 @@ one, follow these steps:
    check that fails when the script did not do its work, such as
    `cargo --version`, to `.bb/box-check.sh`.
 3. **Try.** Call `box_image_try`, which builds the script in a clean box as a
-   build will. Fix the script and try again until every check passes. With
-   `keep: true`, a box of what it built stays for you to look inside with
-   `box_run`; release it after.
+   build will, from a clean standard image each time. With `keep: true`, a box
+   of what it built stays to look inside with `box_run`, until it is
+   released.
 4. **Register.** Commit the two files, then call `box_image_set` with their
-   text and paths. It changes every new box of those kinds in the project, so
-   ask the user first unless they asked for the image. Proxmox LXC, Docker and
+   text and paths. It changes every new box of those kinds in the project.
+   Proxmox LXC, Docker and
    Tart then build the image ahead once it is used, and later boxes start from
    the build; the SSH host pool and GPU desktops run the script as each box
    starts.
@@ -647,8 +652,9 @@ agent mostly needs:
 - `bb box setup docker`, when no backend is set up and the user agrees: it
   turns Docker on, on the machine that runs BB, as the Box panel's first run
   does, and waits while the Linux image builds, usually 5 to 12 minutes. A
-  box there is a privileged container, root on that machine, so ask first.
-  `--no-wait` starts it and says how far the build is; run it again to see.
+  box there is a privileged container, root on that machine, so it needs the
+  user's yes. `--no-wait` starts it and says how far the build is, as each
+  later run does.
   Where BB's user cannot use Docker, it prints the lines that fix it, for
   the user to run.
 - `bb box tools move <box>`, which moves Claude Code, Codex and Pi in a
@@ -658,7 +664,7 @@ agent mostly needs:
   what shadows it, and removes each old copy no program runs from. On Linux
   it moves Pi from `~/.local` to `~/.npm-global`, sets npm's prefix there,
   and leaves `/usr/local/bin/pi` leading to it for shells open before the
-  move. Run it again to finish a move that was stopped. It stops nothing and leaves settings and sign-ins alone. `--check` changes nothing.
+  move. A second run finishes a move that was stopped. It stops nothing and leaves settings and sign-ins alone. `--check` changes nothing.
   It is refused in a stopped box, in a macOS box, and where the box gives no
   root.
 - `bb plugin logs bb-box`, which says why each box was released, and how long

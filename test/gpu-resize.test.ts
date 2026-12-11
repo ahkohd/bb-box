@@ -187,12 +187,12 @@ test("071 unit 9, section 8, running: shared to whole with another box running o
   const refused = await backend.planResize(fox.guest, "linux", size("whole"), [], signal());
   assert.deepEqual(refused.gpu?.refusal, {
     person: "No card is free for amber-fox alone. Card 0 has lone-pine (in thread \"Train the model\") running. Card 1 has CT 7063 of another install running. Release one of them, or keep the GPU shared.",
-    agent: "Not resized: no card is free for amber-fox alone. Card 0 has lone-pine running; card 1 has CT 7063 of another install running. Keep the GPU shared, or ask the user. BB Box changed nothing.",
+    agent: "Not resized: no card is free for amber-fox alone. Card 0 has lone-pine running; card 1 has CT 7063 of another install running. Keep the GPU shared. BB Box changed nothing.",
   });
   await assert.rejects(backend.resize(fox.guest, "linux", size("whole"), { restart: true }, signal()), (error: unknown) => error instanceof BackendError && error.agentMessage === refused.gpu!.refusal!.agent);
   assert.deepEqual(bridge.configs(), configs, "no guest changed");
   const pineAsks = await backend.planResize(pine.guest, "linux", size("whole"), [], signal());
-  assert.equal(pineAsks.gpu?.refusal?.agent, "Not resized: no card is free for lone-pine alone. Card 0 has amber-fox running; card 1 has CT 7063 of another install running. Keep the GPU shared, or ask the user. BB Box changed nothing.");
+  assert.equal(pineAsks.gpu?.refusal?.agent, "Not resized: no card is free for lone-pine alone. Card 0 has amber-fox running; card 1 has CT 7063 of another install running. Keep the GPU shared. BB Box changed nothing.");
   bridge.proxmox.guests.delete(7063);
   bridge.pass();
   const before = bridge.node.powerLog().length;
@@ -288,7 +288,7 @@ test("071 unit 9, section 8, the plan made again: a live switch that now needs a
   assert.equal(now.gpu?.way, "restart");
   assert.deepEqual(now.gpu?.changedSinceAgreed, {
     person: "Not resized: when you checked, quiet-elm could change to a whole card live, on card 0; now card 0 has CT 7064 of another install running, so it would move to card 1 with a restart. Resize it again with the restart to do that, or keep its GPU as it is. BB Box changed nothing.",
-    agent: "Not resized: when you checked, quiet-elm could change to a whole card live, on card 0; now card 0 has CT 7064 of another install running, so it would move to card 1 with a restart. Call box_resize with restart true to do that, or ask the user. BB Box changed nothing.",
+    agent: "Not resized: when you checked, quiet-elm could change to a whole card live, on card 0; now card 0 has CT 7064 of another install running, so it would move to card 1 with a restart. box_resize with restart true does that. BB Box changed nothing.",
   });
   const configs = bridge.configs();
   const power = bridge.node.powerLog().length;
@@ -306,7 +306,7 @@ test("071 unit 9, section 8, the plan made again: a live switch that now needs a
   const before = bridge.configs();
   await assert.rejects(backend.resize(fox.guest, "linux", size("shared"), { restart: true, agreed: add.gpu! }, signal()), (error: unknown) => {
     assert.ok(error instanceof BackendError);
-    assert.equal(error.agentMessage, "Not resized: no card on pve can take a shared GPU for amber-fox now: card 0 has 1 of this install's boxes, the most a card may have (quiet-elm); card 1 has 1 of this install's boxes, the most a card may have (tidy-glade). Release one of your own boxes on card 0 (quiet-elm), keep it with no GPU, or ask the user. BB Box changed nothing.");
+    assert.equal(error.agentMessage, "Not resized: no card on pve can take a shared GPU for amber-fox now: card 0 has 1 of this install's boxes, the most a card may have (quiet-elm); card 1 has 1 of this install's boxes, the most a card may have (tidy-glade). This thread's quiet-elm holds a place on card 0. Keep it with no GPU. BB Box changed nothing.");
     return true;
   });
   assert.deepEqual(bridge.configs(), before, "a card taken meanwhile changes nothing");
@@ -325,7 +325,7 @@ test("071 unit 9 gate: a move whose card is taken meanwhile is asked again, nami
   const configs = bridge.configs();
   await assert.rejects(backend.resize(fox.guest, "linux", size("shared"), { restart: true, agreed: add.gpu! }, signal()), (error: unknown) => {
     assert.ok(error instanceof BackendError);
-    assert.equal(error.agentMessage, "Not resized: when you checked, amber-fox would get card 0 with a restart; now card 0 has 1 of this install's boxes, the most a card may have (tidy-glade), so it would get card 1 with a restart. Call box_resize with restart true to do that, or ask the user. BB Box changed nothing.");
+    assert.equal(error.agentMessage, "Not resized: when you checked, amber-fox would get card 0 with a restart; now card 0 has 1 of this install's boxes, the most a card may have (tidy-glade), so it would get card 1 with a restart. box_resize with restart true does that. BB Box changed nothing.");
     assert.equal(error.message, "Not resized: when you checked, amber-fox would get card 0 with a restart; now card 0 has 1 of this install's boxes, the most a card may have (tidy-glade in thread \"Other work\"), so it would get card 1 with a restart. Resize it again with the restart to do that, or keep its GPU as it is. BB Box changed nothing.");
     return true;
   });
@@ -352,7 +352,7 @@ test("071 unit 9 gate: a restart whose new claim the helper does not grant leave
     assert.equal(error.gpu, "none");
     assert.equal(error.guest.claim, null);
     assert.match(error.message, /^Amber-fox is stopped, with its disk as it was: the host's GPU helper on pve did not answer within 10 s\. BB Box cannot tell yet whether the host's GPU helper on pve grants its request gpu\.none\.g\d+: until it answers, amber-fox holds no GPU, and its start waits for the answer\. Start it to use it so, or resize it again\.$/);
-    assert.match(error.agentMessage ?? "", /^Not resized: amber-fox is stopped, with its disk as it was: .* Start it with box_start, or ask the user\.$/);
+    assert.match(error.agentMessage ?? "", /^Not resized: amber-fox is stopped, with its disk as it was: .* box_start starts it\.$/);
     return true;
   });
   watched = null;
@@ -397,7 +397,7 @@ test("071 unit 9: a GPU change is refused before anything changes, for each audi
   const plain = await server(off, offBackend, "none", "calm-reef");
   assert.deepEqual((await offBackend.planResize(plain.guest, "linux", size("shared"), [], signal())).gpu?.refusal, {
     person: "pve cannot change calm-reef's GPU now: its GPU helper has writes off, so it gives no box a card. Turn writes on with host/setup-gpu.sh --writes on --check, then --writes on, as root on pve.",
-    agent: "Not resized: pve cannot change calm-reef's GPU now: its GPU helper has writes off, so it gives no box a card. Keep its GPU as it is, or ask the user. BB Box changed nothing.",
+    agent: "Not resized: pve cannot change calm-reef's GPU now: its GPU helper has writes off, so it gives no box a card. Keep its GPU as it is. BB Box changed nothing.",
   });
   await assert.rejects(offBackend.resize(plain.guest, "linux", size("shared"), { restart: true }, signal()), /its GPU helper has writes off/);
 
@@ -416,20 +416,20 @@ test("071 unit 9: a GPU change is refused before anything changes, for each audi
   assert.equal(installing?.installs, DRIVER);
   await stopped(bridge, backend, bare.guest);
   withUserspace(bridge, null);
-  assert.equal((await backend.planResize(bare.guest, "linux", size("shared"), [], signal())).gpu?.refusal?.agent, "Not resized: pale-moss is stopped, and a card needs NVIDIA's userspace 580.142 in it, which BB Box installs only in a running box. Start it with box_start, then resize it again, or ask the user. BB Box changed nothing.");
+  assert.equal((await backend.planResize(bare.guest, "linux", size("shared"), [], signal())).gpu?.refusal?.agent, "Not resized: pale-moss is stopped, and a card needs NVIDIA's userspace 580.142 in it, which BB Box installs only in a running box. box_start starts it, and a resize of a running box installs the userspace. BB Box changed nothing.");
   withUserspace(bridge);
 
   const shared = await server(bridge, backend, "shared", "quiet-elm");
   const wholeOff = bridge.backend({ wholeCards: false });
   const offPlan = await wholeOff.planResize(shared.guest, "linux", size("whole"), [], signal());
-  assert.equal(offPlan.gpu?.refusal?.agent, "Not resized: whole cards are off on Proxmox LXC on pve. Keep the GPU shared, or ask the user. BB Box changed nothing.");
+  assert.equal(offPlan.gpu?.refusal?.agent, "Not resized: whole cards are off on Proxmox LXC on pve. Keep the GPU shared. BB Box changed nothing.");
 
   const timer = new ClaimsBridge();
   withUserspace(timer);
   const timerBackend = timer.backend();
   const lone = await server(timer, timerBackend, "none", "lone-pine");
   timer.timerReport();
-  assert.equal((await timerBackend.planResize(lone.guest, "linux", size("shared"), [], signal())).gpu?.refusal?.agent, "Not resized: pve cannot change lone-pine's GPU now: it has no GPU helper to give a box a card. Keep its GPU as it is, or ask the user. BB Box changed nothing.");
+  assert.equal((await timerBackend.planResize(lone.guest, "linux", size("shared"), [], signal())).gpu?.refusal?.agent, "Not resized: pve cannot change lone-pine's GPU now: it has no GPU helper to give a box a card. Keep its GPU as it is. BB Box changed nothing.");
 });
 
 test("071 unit 9, section 8, desktops: a GPU desktop that loses its card restarts on the CPU's words and keeps no GPU fact, and gets a card again with a restart", async () => {
@@ -576,7 +576,7 @@ test("071 unit 9, review 1: the plan is made again under the card lock from the 
   await held;
   await assert.rejects(resizing, (error: unknown) => {
     assert.ok(error instanceof GpuPlanChanged, String(error));
-    assert.equal(error.agentMessage, "Not resized: when you checked, amber-fox would lose card 0 with a restart; now amber-fox has stopped since, so it would lose its card while stopped. Call box_resize again to do that, or ask the user. BB Box changed nothing.");
+    assert.equal(error.agentMessage, "Not resized: when you checked, amber-fox would lose card 0 with a restart; now amber-fox has stopped since, so it would lose its card while stopped. A new box_resize does that. BB Box changed nothing.");
     assert.equal(error.plan.stopped, true, "the plan it says is the plan now");
     return true;
   });
@@ -735,7 +735,7 @@ test("071 unit 9, gate F1a: a start refused after the grant is said in whole sen
     assert.ok(error instanceof ResizeLeftStopped, String(error));
     assert.equal(error.gpu, "shared");
     assert.match(error.message, /CT is locked \(backup\)\. It is stopped, with its disk as it was\. Start tries again; bb box doctor has more\.$/);
-    assert.match(error.agentMessage ?? "", /CT is locked \(backup\)\. It is stopped, with its disk as it was\. Start it with box_start, or ask the user\.$/);
+    assert.match(error.agentMessage ?? "", /CT is locked \(backup\)\. It is stopped, with its disk as it was\. box_start starts it\.$/);
     return true;
   });
   bridge.proxmox.intercept = undefined;
@@ -821,7 +821,7 @@ test("071 unit 9, Astra re-review 3 and Fable low 1: a start that fails after th
     assert.doesNotMatch(error.message, /disk as it was/);
     assert.doesNotMatch(error.agentMessage ?? "", /disk as it was/);
     assert.match(error.message, new RegExp(`CT is locked \\(backup\\)\\. It is stopped, with its disk grown to ${grownTo} GiB\\. Start tries again; bb box doctor has more\\.$`));
-    assert.match(error.agentMessage ?? "", new RegExp(`It is stopped, with its disk grown to ${grownTo} GiB\\. Start it with box_start, or ask the user\\.$`));
+    assert.match(error.agentMessage ?? "", new RegExp(`It is stopped, with its disk grown to ${grownTo} GiB\\. box_start starts it\\.$`));
     return true;
   });
   bridge.proxmox.intercept = undefined;

@@ -195,7 +195,7 @@ test("071 unit 8, round 4: a restore the backend refuses before the stop, as the
   const { state, cards, box, snapshot } = await onCardB();
   const backend = state.backend as unknown as Backend;
   const person = "Card 1 is the box's whole card, which a restore asks the host's GPU helper for again: pve cannot give a box a whole card now, as its GPU helper is bb-box-gpu 0.4.2. Upgrade the helper.";
-  const agent = "Card 1 is the box's whole card, which a restore asks the host's GPU helper for again: pve cannot give a box a whole card now, as its GPU helper is bb-box-gpu 0.4.2. Ask the user.";
+  const agent = "Card 1 is the box's whole card, which a restore asks the host's GPU helper for again: pve cannot give a box a whole card now, as its GPU helper is bb-box-gpu 0.4.2.";
   backend.holdGpuCard = async (guest: Guest) => {
     cards.events.push(`hold ${guest.ref}`);
     throw new BackendError("no_capacity", person, agent);

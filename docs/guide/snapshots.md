@@ -156,7 +156,7 @@ bb box snapshot delete <box> <snapshot>
 
 Give the snapshot's name or ID. The command waits until the backend confirms it is gone.
 
-If a task such as a backup is running on the box's guest, a take or a delete is refused until it ends: an agent is told to try again later. If Proxmox left the guest locked with no task running, as when a task on it was stopped part way, it is refused with the command to run on the host, such as `pct unlock 214`. Only root on the host can unlock a guest.
+If a task such as a backup is running on the box's guest, a take or a delete is refused until it ends, and the refusal names the task. If Proxmox left the guest locked with no task running, as when a task on it was stopped part way, it is refused with the command to run on the host, such as `pct unlock 214`. Only root on the host can unlock a guest.
 
 ## A copy of a box gives up its identity
 
@@ -288,7 +288,7 @@ No thread sees another thread's snapshots. A refusal for the limit names only th
 
 When an agent's take would pass the limit per box, BB Box deletes the oldest snapshot an agent of the same thread took and nobody kept, once the new one is ready. On a box threads share, it never deletes another thread's. When none qualifies, the take is refused, naming what to delete. Your own take past the limit is always refused.
 
-A take or a restore refused only for now, as for a host's storage too full or a backup holding the guest, tells the agent to try again later.
+A take or a restore refused only for now, as for a host's storage too full or a backup holding the guest, says what holds it. What an agent reads states that fact and does not tell it to try again ([decision 126](../decisions/126-what-an-agent-reads-states-facts-and-pointers-not-advice.md)).
 
 ### The form: a yes given in the thread
 

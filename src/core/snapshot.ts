@@ -322,7 +322,7 @@ export function eligible(snapshot: SnapshotRecord, change: Change, context: Chan
     case "delete":
       if (snapshot.state === "taking") return no(`${quoted(snapshot)} is still being taken.`);
       if (snapshot.state === "deleting") return no(`${quoted(snapshot)} is being deleted already.`);
-      if (snapshot.state === "unavailable") return no(`${PRODUCT} cannot reach ${whereWords(snapshot)} now, so it cannot delete ${quoted(snapshot)}. Try again once it answers.`);
+      if (snapshot.state === "unavailable") return no(`${PRODUCT} cannot reach ${whereWords(snapshot)} now, so it cannot delete ${quoted(snapshot)} until it answers.`);
       return YES;
     case "expire":
       if (snapshot.keptUntil === null || snapshot.keptUntil > context.now) return no(`${quoted(snapshot)} is not past its keep date.`);
@@ -396,7 +396,7 @@ export interface Standing {
   readonly runsOn: boolean;
 }
 
-export const NOT_THE_AGENTS = "That is the person's to do: ask them, in the thread.";
+export const NOT_THE_AGENTS = "That is the person's to do, not an agent's.";
 export const MACHINE_RESTORES_SHIP = false;
 export const MACHINE_RESTORES_OFF = `${PRODUCT} does not restore a box threads run on yet: that stays off until ${PRODUCT} can hold every turn on it while it restores.`;
 export const MACHINES_RESTORE_DISK_ONLY = "A box threads run on is restored from disk snapshots only: a snapshot with its memory would bring back BB's daemon in the middle of its work.";

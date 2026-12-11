@@ -16,6 +16,7 @@
 // Storage keys: box/<threadId>/<boxId> holds a BoxRecord, and index/<boxId>
 // holds the thread ID, so a box can be found by its ID alone.
 
+import { factsOnly } from "./advice.ts";
 import { PRODUCT } from "../brand.ts";
 import { foldName, providerKeys, providerName, type ProviderWords } from "./provider-name.ts";
 import { waitingToJoin, type JoinTries } from "./join-tries.ts";
@@ -455,12 +456,12 @@ fi`;
 
 function gpuFixedWords(box: BoxRecord): [string, string] {
   const said = `${box.backendLabel} cannot change the GPU of its ${box.kind} boxes, so box ${box.name} keeps its GPU`;
-  return [`${said}. Make a new box with the GPU it needs.`, `Not resized: ${said}. Acquire a new box with the GPU it needs, or ask the user. ${PRODUCT} changed nothing.`];
+  return [`${said}. Make a new box with the GPU it needs.`, `Not resized: ${said}. ${PRODUCT} changed nothing.`];
 }
 
 function noGpuDesktopWords(box: BoxRecord, kind: string): [string, string] {
   const said = `${box.backendLabel} offers no ${kind} box with a GPU, so box ${box.name}, a desktop drawn by the CPU, cannot become a GPU desktop there`;
-  return [`Not resized: ${said}. List a GPU desktop template in BB Box's settings, or make a new ${kind} box with a GPU. ${PRODUCT} changed nothing.`, `Not resized: ${said}. Acquire a ${kind} box with the GPU it needs, or ask the user. ${PRODUCT} changed nothing.`];
+  return [`Not resized: ${said}. List a GPU desktop template in BB Box's settings, or make a new ${kind} box with a GPU. ${PRODUCT} changed nothing.`, `Not resized: ${said}. box_list says which providers make ${kind} boxes with a GPU. ${PRODUCT} changed nothing.`];
 }
 
 function sizeAndGpuWords(size: BoxSize, withGpuPart: boolean): string {
@@ -892,7 +893,9 @@ export function usersMachineRefusal(box: Pick<BoxRecord, "name">): BoxError {
   return new BoxError("not_owner", words, words);
 }
 
-const RELEASE_AND_ACQUIRE = `Release it and acquire another.`;
+const RELEASE_AND_ACQUIRE = "Release it and acquire another.";
+
+const RELEASE_REMOVES_IT = "box_release removes it.";
 
 const FROM_THE_USERS_MACHINES = [
   USERS_MACHINE_WARNING,
@@ -1105,7 +1108,7 @@ export function endingWords(box: Pick<BoxRecord, "name" | "kindLabel" | "backend
   const at = new Date(endsAt).toISOString().slice(11, 16);
   return [
     `Box ${box.name} (${box.kindLabel}) ends at ${at} UTC, in ${minutes} minutes: ${box.backendLabel} does not let a machine live longer, and ${PRODUCT} cannot extend it.`,
-    `Everything on it goes then. Copy out what you need before that, with box_copy, and push work in progress. If you still need a box after that, ask for a new one with box_acquire.`,
+    `Everything on it goes then, and work not pushed or copied out goes with it. box_copy copies files out of it, and box_acquire makes a new box.`,
   ].join(" ");
 }
 
@@ -1193,12 +1196,13 @@ export function describeError(error: unknown, action: string): string {
 
 export function describeErrorForAgent(error: unknown, action: string): string {
   const words = agentMessageOf(error);
-  if (words === null) return describeError(error, action);
-  return error instanceof BackendError || error instanceof BoxError || error instanceof TransportError ? words : `${action} failed: ${words}`;
+  const said = words === null ? describeError(error, action) : error instanceof BackendError || error instanceof BoxError || error instanceof TransportError ? words : `${action} failed: ${words}`;
+  return factsOnly(said, `${action} was refused.`);
 }
 
 export function errorForAgent(box: Pick<BoxRecord, "error" | "agentError">): string | null {
-  return box.agentError && box.agentError.of === box.error ? box.agentError.words : box.error;
+  const words = box.agentError && box.agentError.of === box.error ? box.agentError.words : box.error;
+  return words === null ? null : factsOnly(words, "It failed.");
 }
 
 function hoursWords(ms: number): string {
@@ -1299,7 +1303,7 @@ export function forkedFromWords(origin: ForkOrigin): string {
 }
 
 /** The error of a box restored running whose guest did not answer. The sweep clears it once the guest answers. */
-const SILENT = `Its guest was running but did not answer when ${PRODUCT} restored the box's lost record. Stop and start it if commands fail.`;
+const SILENT = `Its guest was running but did not answer when ${PRODUCT} restored the box's lost record. A stop and start restarts its guest.`;
 
 const SLOT_PLACE_MS = 120_000;
 
@@ -1717,7 +1721,7 @@ export class Boxes {
         const withheld = await Promise.race([ask(kind, reading).catch(() => [] as const), stillReading]);
         if (offered().has(kind)) return null;
         const label = KIND_INFO[kind]?.label ?? kind;
-        if (withheld === null) return { kind, label, words: `Being checked: ${PRODUCT} is still reading whether its backends can make them now. Call box_list again in a few seconds` };
+        if (withheld === null) return { kind, label, words: `Being checked: ${PRODUCT} asked its backends whether they can make them now, and none had answered ${waitMs / 1000} s later` };
         if (!withheld.length) return null;
         return { kind, label, words: `Not now: ${withheld.map((offer) => `${this.#providerName(offer.backend)} offers them, but not now: ${offer.why}`).join(" ")}` };
       }),
@@ -2892,7 +2896,7 @@ export class Boxes {
     const why = gpu === "none" ? `${kind} boxes from ${providers} always have a GPU` : shared ? `${providers} ${gives} ${kind} boxes a shared GPU, not a whole card` : `${providers} ${gives} ${kind} boxes no GPU`;
     const instead = gpu === "none" ? (kind === "linux-desktop" ? "Ask for linux-desktop-cpu for a desktop drawn by the CPU" : "Leave gpu out") : shared ? "Ask for gpu shared" : asked ? "Ask for gpu none" : `Ask for gpu none, or for another kind`;
     const setting = fromSetting ? `, the GPU the user set for ${kind} boxes that do not ask for one` : "";
-    if (forAgent) throw new BoxError("unsupported", `Not made: no provider here gives ${kind} boxes ${gpuPartWords(gpu)}${setting}: ${why}. ${instead}, or ask the user. ${PRODUCT} changed nothing.`);
+    if (forAgent) throw new BoxError("unsupported", `Not made: no provider here gives ${kind} boxes ${gpuPartWords(gpu)}${setting}: ${why}. ${instead}. ${PRODUCT} changed nothing.`);
     const change = fromSetting ? `, or change ${kind}'s GPU when not asked for in BB Box's settings, or with bb box kind set ${kind} --gpu <none|shared|whole>` : "";
     throw new BoxError("unsupported", `No provider gives ${kind} boxes ${gpuPartWords(gpu)}${fromSetting ? `, ${kind}'s GPU when not asked for in BB Box's settings` : ""}: ${why}. ${instead}${change}.`);
   }
@@ -2998,7 +3002,7 @@ export class Boxes {
     }
     const kind = everywhere[0]!.kind.id;
     const others = everywhere.filter((candidate) => !input.named!.ids.has(candidate.backend.id)).map((candidate) => this.#providerName(candidate.backend));
-    throw new BoxError("no_capacity", `${reasons.join(" ")}${others.length ? ` ${kind} also comes from ${others.join(", ")}.` : ""} Leave "on" out for the first with room.`);
+    throw new BoxError("no_capacity", `${reasons.join(" ")}${others.length ? ` ${kind} also comes from ${others.join(", ")}. Leave "on" out for the first with room.` : ""}`);
   }
 
   /** The first backend with room for a box of the kind and size, and still the features asked for, or the reasons none has. */
@@ -3446,7 +3450,7 @@ export class Boxes {
 
   #backendOff(box: BoxRecord): { readonly error: string; readonly agentError: { readonly of: string; readonly words: string } } {
     const error = `The ${box.backendLabel} backend that holds box ${box.name} is not in ${PRODUCT}'s settings, or its settings need fixing. Fix them in ${PRODUCT}'s settings.`;
-    return { error, agentError: { of: error, words: `The ${box.backendLabel} backend that holds box ${box.name} is not in ${PRODUCT}'s settings, or its settings need fixing, so ask the user. The box stays as it is until the backend is back.` } };
+    return { error, agentError: { of: error, words: `The ${box.backendLabel} backend that holds box ${box.name} is not in ${PRODUCT}'s settings, or its settings need fixing. The box stays as it is until the backend is back.` } };
   }
 
   #backend(box: BoxRecord): Backend {
@@ -4034,7 +4038,7 @@ export class Boxes {
         const named = parts.length < 2 ? (parts[0] ?? "") : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`;
         const installing = installFrom && plan.gpu?.installs ? `, and installs NVIDIA's userspace ${plan.gpu.installs} in it first` : "";
         const said = `Resizing box ${current.name} to ${describeSize(to)}${gpuChanges ? `, GPU ${to.gpu}` : ""} needs a restart for its ${named}: the box shuts down and starts again${down}${installing}, which ends everything running in it.`;
-        throw new BoxError("needs_restart", `${said} ${PRODUCT} changed nothing.`, gpuRestarts ? `Not resized: ${said} Call box_resize with restart true to do that, or ask the user. ${PRODUCT} changed nothing.` : null);
+        throw new BoxError("needs_restart", `${said} ${PRODUCT} changed nothing.`, gpuRestarts ? `Not resized: ${said} box_resize with restart true does that. ${PRODUCT} changed nothing.` : null);
       }
       if (restart) await options.beforeRestart?.(current);
       options.signal?.throwIfAborted();
@@ -4125,7 +4129,7 @@ export class Boxes {
     const found = await this.#readingIn(box, host.driver, signal);
     if (found.running) {
       const said = stillRunningWords(box.name).replace(/^A/, "a");
-      throw new BoxError("try_again", `Not changed: ${said}. Resize it again once it has ended.`, `Not resized: ${said}. Call box_resize again once it has ended, or ask the user. ${PRODUCT} changed nothing.`);
+      throw new BoxError("try_again", `Not changed: ${said}. Resize it again once it has ended.`, `Not resized: ${said}. It can be resized once that has ended. ${PRODUCT} changed nothing.`);
     }
     return { box: found.box, reading: found.reading };
   }
@@ -4150,13 +4154,13 @@ export class Boxes {
       if (failed?.step === "fetch") {
         await steps.ended("fetch", failed.why, false);
         const said = `${PRODUCT} could not download NVIDIA's installer ${driver} into box ${name}: ${failed.why.replace(/\.$/, "")}. Nothing in it changed, and it keeps no GPU`;
-        throw new BoxError("failed", `Not resized: ${said}. Try again later.`, `Not resized: ${said}. Try again later, or ask the user.`);
+        throw new BoxError("failed", `Not resized: ${said}. Try again later.`, `Not resized: ${said}.`);
       }
       if (failed) {
         const after = await steps.ended("install", failed.why, true);
         const now = after ? ` It has ${readingWords(after)} now.` : "";
         const said = `${PRODUCT} could not install NVIDIA's userspace ${driver} in box ${name}: ${failed.why.replace(/\.$/, "")}.${now} It goes on running with no GPU, as it was, and was not restarted`;
-        throw new BoxError("failed", `Not resized: ${said}. Resize it again to try once more.`, `Not resized: ${said}. Ask the user.`);
+        throw new BoxError("failed", `Not resized: ${said}. Resize it again to try once more.`, `Not resized: ${said}.`);
       }
       await steps.stepTo("restart");
       try {
@@ -4165,7 +4169,7 @@ export class Boxes {
         const why = describeError(error, "Checking the restart").replace(/\.$/, "");
         await steps.ended("restart", why, false);
         const said = `${PRODUCT} installed NVIDIA's userspace ${driver} in box ${name}, but did not restart it to add its GPU: ${why}. It goes on running with no GPU`;
-        throw new BoxError(error instanceof BoxError ? error.code : "failed", `Not resized: ${said}. Resize it again once it can restart.`, `Not resized: ${said}. Ask the user.`);
+        throw new BoxError(error instanceof BoxError ? error.code : "failed", `Not resized: ${said}. Resize it again once it can restart.`, `Not resized: ${said}.`);
       }
       return steps;
     } finally {
@@ -4263,7 +4267,7 @@ export class Boxes {
     await this.#resizeCutShort(backend, box, box.guest?.size, signal, !queued);
     const settled = (await this.#read(box.threadId, box.id)) ?? box;
     if (settled.resize?.state === "resizing") {
-      throw new BoxError("try_again", `Not changed: ${PRODUCT} could not yet read which GPU box ${box.name} holds after its last resize, which was cut short. Try again in a minute.`, `Not resized: ${PRODUCT} could not yet read which GPU box ${box.name} holds after its last resize, which was cut short. Try again in a minute, or ask the user. ${PRODUCT} changed nothing.`);
+      throw new BoxError("try_again", `Not changed: ${PRODUCT} could not yet read which GPU box ${box.name} holds after its last resize, which was cut short. Try again in a minute.`, `Not resized: ${PRODUCT} could not yet read which GPU box ${box.name} holds after its last resize, which was cut short. ${PRODUCT} changed nothing.`);
     }
     return settled;
   }
@@ -4577,7 +4581,7 @@ export class Boxes {
       throw new BoxError(
         "memory_in_use",
         `Box ${box.name} uses ${formatMiB(used)} of memory now, so ${formatMiB(memoryMiB)} would leave less than ${formatMiB(margin)} free, and the kernel could end its processes. ` +
-          `Give it at least ${formatMiB(Math.ceil((used + margin) / 1024) * 1024)}, or free memory in it first. ${PRODUCT} changed nothing.`,
+          `It fits in at least ${formatMiB(Math.ceil((used + margin) / 1024) * 1024)} with the memory it uses now. ${PRODUCT} changed nothing.`,
       );
     }
   }
@@ -4672,7 +4676,7 @@ export class Boxes {
   #require(box: BoxRecord, state: BoxState): void {
     if (box.restoring && box.state !== "releasing") throw new BoxError("not_ready", restoringWords(box, box.restoring));
     if (box.state === state && box.guest) return;
-    const reasons: Record<BoxState, string> = {
+    const reasons = (deadBoxEnds: string): Record<BoxState, string> => ({
       acquiring: `Box ${box.name} is still being acquired. Check its status in a few seconds.`,
       starting: restarting(box)
         ? `Box ${box.name} is starting again. ${stopWords(box)} Check its status in a few seconds.`
@@ -4682,12 +4686,12 @@ export class Boxes {
       stopped: restarting(box)
         ? `Box ${box.name} is stopped. ${stopWords(box)} Check its status in a few seconds.`
         : `Box ${box.name} is stopped.${box.unrequestedStop ? ` ${stopWords(box)}` : ""} Start it first.`,
-      failed: `Box ${box.name} failed: ${box.error ?? "unknown error"} ${RELEASE_AND_ACQUIRE}`,
-      gone: `Box ${box.name} no longer exists at its provider. ${RELEASE_AND_ACQUIRE}`,
+      failed: `Box ${box.name} failed: ${box.error ?? "unknown error"} ${deadBoxEnds}`,
+      gone: `Box ${box.name} no longer exists at its provider. ${deadBoxEnds}`,
       releasing: `Box ${box.name} is being released.`,
-    };
-    const said = reasons[box.state];
-    throw new BoxError("not_ready", said, box.usersMachine && isDead(box) ? said.replace(RELEASE_AND_ACQUIRE, ONLY_THE_USER_RELEASES_USERS_MACHINE) : null);
+    });
+    const said = reasons(RELEASE_AND_ACQUIRE)[box.state];
+    throw new BoxError("not_ready", said, isDead(box) ? reasons(box.usersMachine ? ONLY_THE_USER_RELEASES_USERS_MACHINE : RELEASE_REMOVES_IT)[box.state] : null);
   }
 
   /** Reads the guest's power and updates the box to match. */

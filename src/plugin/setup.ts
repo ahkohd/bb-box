@@ -107,8 +107,13 @@ import { RecordingInputs } from "../core/record-input.ts";
 import { recordingChecks } from "../core/record-support.ts";
 import { ClipFfmpegLedger } from "./record-device.ts";
 
-/** Realtime channel: a thread's boxes, the kinds or the backends changed. The panel refetches. */
 import { PRODUCT } from "../brand.ts";
+
+export function stillEnrollingWords(os: string): string {
+  return `it is still becoming a BB machine, which usually takes ${os === "windows" ? "a minute or two" : "a few seconds"} more. Try again then`;
+}
+
+/** Realtime channel: a thread's boxes, the kinds or the backends changed. The panel refetches. */
 export const CHANGED = "changed";
 
 /** In a box that is a BB machine, the program of the process whose workers carry BB's variables. */
@@ -2026,7 +2031,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
           box.enrol.state === "enrolling" && box.joinTries
             ? `it is ${joiningWords(box.joinTries, Date.now())}`
             : box.enrol.state === "enrolling"
-            ? `it is still becoming a BB machine. Try again in ${box.capabilities.os === "windows" ? "a minute or two" : "a few seconds"}`
+            ? stillEnrollingWords(box.capabilities.os)
             : box.enrol.state === "failed"
               ? `its enrolment as a BB machine failed: ${box.enrol.error ?? "no reason given"}`
               : box.capabilities.enrol && (await general()).enrol

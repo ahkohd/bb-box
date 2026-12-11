@@ -3,6 +3,7 @@
 // computer.ts does the work; this file is the agent's side of it.
 
 import { toolsForPurposes } from "./purposes.ts";
+import { factsOnly } from "../core/advice.ts";
 import type { BbPluginApi, PluginAgentToolResult } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { ComputerError, TREE_LIMIT, TREE_LIMIT_MAX, type ComputerResult } from "../core/computer.ts";
@@ -13,10 +14,10 @@ import { next } from "./views.ts";
 import { PRODUCT } from "../brand.ts";
 
 const INSTRUCTIONS =
-  `${PRODUCT} computer use: to use the apps on a desktop box, get a window ID from computer_windows or computer_launch, read the window with computer_observe, ` +
-  "then act with computer_act or computer_type, giving an element's reference such as e12. Each action says what changed, so observe again only to see the whole window. " +
-  "An action that opens a menu or popup says so, with its items' references; press keys in it with its window ID, or window \"desktop\". " +
-  "Use computer_screenshot when appearance matters, and give pixels only from your latest image. " +
+  `${PRODUCT} computer use: on a desktop box, computer_windows and computer_launch give a window's ID, computer_observe reads the window, ` +
+  "and computer_act and computer_type act in it, given an element's reference such as e12. Each action says what changed; computer_observe shows the whole window. " +
+  "An action that opens a menu or popup says so, with its items' references; keys reach it with its window ID, or window \"desktop\". " +
+  "computer_screenshot shows how things look, and pixels hold only for the latest image. " +
   "When a tool says a person has taken control of the desktop, stop using the computer tools until they hand it back. " +
   "If they ask you to continue, or the thread makes clear they have finished, take control back with computer_take_control. " +
   "On an ios or android box the tools drive the device's screen, window 1: a click is a tap, right_click a long press, scroll a swipe, and drag drags; reading goes on while a person has control.";
@@ -40,7 +41,7 @@ function result(done: ComputerResult): PluginAgentToolResult {
 
 function refusal(error: unknown, action: string): PluginAgentToolResult {
   if (!(error instanceof ComputerError)) return failure(error, action);
-  return { content: [{ type: "text", text: `${error.message}${error.hint ? next(error.hint) : ""}` }], isError: true };
+  return { content: [{ type: "text", text: `${factsOnly(error.message)}${error.hint ? next(error.hint) : ""}` }], isError: true };
 }
 
 function onDevice(box: BoxRecord): boolean {
@@ -100,7 +101,7 @@ export function registerComputerTools(bb: BbPluginApi, app: BbBox): void {
   registerTool({
     name: "computer_screenshot",
     description:
-      "Take an image of a window on a desktop box, or of the whole desktop, or of a device box's screen. Use it when appearance matters or the tree does not show what you need. " +
+      "Take an image of a window on a desktop box, or of the whole desktop, or of a device box's screen. It shows how things look, and what the tree does not show. " +
       "Pixels you give computer_act are pixels of your latest image of that window, which may be smaller than the window or screen: the result says the scale.",
     presentation: { label: { pending: "Taking a screenshot", completed: "Took a screenshot" } },
     parameters: z.object({
@@ -162,7 +163,7 @@ export function registerComputerTools(bb: BbPluginApi, app: BbBox): void {
     name: "computer_type",
     description:
       "Type text, or press a key or chord such as Escape, Return, Tab, ctrl+a or ctrl+shift+t, into an element by its reference, or into the focused element of a window. " +
-      "On a device box, text a US keyboard has goes as keys and the rest as one paste; cmd is the Command key on iOS, and ctrl+a selects all on Android, where ctrl+v pastes nothing in Chrome: send the text instead. On a device, text into an element waits after the tap that focuses it, up to 5 s, until a field has the focus and its keyboard shows. " +
+      "On a device box, text a US keyboard has goes as keys and the rest as one paste; cmd is the Command key on iOS, and ctrl+a selects all on Android, where ctrl+v pastes nothing in Chrome, but text sent with computer_type arrives. On a device, text into an element waits after the tap that focuses it, up to 5 s, until a field has the focus and its keyboard shows. " +
       'For an open menu or popup, give its window ID, or window "desktop" for whatever has the focus. Says what the element reads afterwards.',
     presentation: { label: { pending: "Typing", completed: "Typed" } },
     parameters: z.object({
@@ -210,7 +211,7 @@ export function registerComputerTools(bb: BbPluginApi, app: BbBox): void {
     name: "computer_take_control",
     description:
       "Take control of a desktop box's desktop, or a device box's device, back from a person who took it in BB, so the computer tools work again. Keys they held down are let go, and the desktop gets back its size. " +
-      "Use it when the person asks you to continue, or when the thread makes clear they have finished; otherwise wait for them to hand control back.",
+      "It is for when the person asks for the work to go on, or the thread makes clear they have finished. Until then, they hold control until they hand it back.",
     presentation: { label: { pending: "Taking control", completed: "Took control" } },
     parameters: z.object({ box: boxParam }),
     async execute({ box: ref }, { threadId, signal }) {

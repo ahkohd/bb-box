@@ -2133,7 +2133,8 @@ export class Snapshots {
     }
     ledger.updateOperation(operation.id, { state: "unknown", error: words });
     this.#deps.log?.(`Could not confirm the take of snapshot ${record.id} of box ${record.box.name}: ${words}`);
-    return new BoxError("unreachable", `${PRODUCT} could not confirm the take of snapshot "${record.name}" of box ${record.box.name}: ${words} It checks again at its next sweep, within a few minutes; bb box snapshot list says how it ended.`);
+    const unconfirmed = (says: string) => `${PRODUCT} could not confirm the take of snapshot "${record.name}" of box ${record.box.name}: ${words} It checks again at its next sweep, within a few minutes; ${says} says how it ended.`;
+    return new BoxError("unreachable", unconfirmed("bb box snapshot list"), unconfirmed("box_snapshots"));
   }
 
   async delete(caller: Caller, standing: Standing, ref: string, options: { readonly request?: string } = {}): Promise<DeleteAnswer> {
@@ -3039,8 +3040,8 @@ export class Snapshots {
       }
       return losses.map((loss) => loss.words);
     }
-    const fix = caller.is === "agent" ? "Ask the person to end it first, or to restore the box themselves." : "Restore anyway with --force.";
-    throw new BoxError("in_use", `Restoring box ${box.name} to ${quoted(target)} would end what is on it now: ${losses.map((loss) => loss.words).join("; ")}. ${fix} ${PRODUCT} changed nothing.`);
+    const fix = caller.is === "agent" ? "" : " Restore anyway with --force.";
+    throw new BoxError("in_use", `Restoring box ${box.name} to ${quoted(target)} would end what is on it now: ${losses.map((loss) => loss.words).join("; ")}.${fix} ${PRODUCT} changed nothing.`);
   }
 
   async #stillAdmitted(context: Restoring, box: BoxRecord): Promise<string | null> {

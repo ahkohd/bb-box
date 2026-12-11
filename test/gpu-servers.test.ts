@@ -125,7 +125,7 @@ test("071 unit 7: a server's shared GPU is refused before any copy, with words f
   const room = await backend.capacity("linux", shared, []);
   assert.equal(room.ok, false);
   assert.equal(room.message, "pve cannot give a server a shared GPU now: no Linux template there has NVIDIA's userspace for its driver 580.142: template 9000 has none. Rebuild one with bb box images build proxmox-lxc/<vmid>, or with build.sh linux <vmid> --replace as root on pve.");
-  assert.equal(room.agentMessage, "Not made: pve cannot give a server a shared GPU now: no Linux template there has NVIDIA's userspace for its driver 580.142: template 9000 has none. Ask for gpu none, or ask the user. BB Box changed nothing.");
+  assert.equal(room.agentMessage, "Not made: pve cannot give a server a shared GPU now: no Linux template there has NVIDIA's userspace for its driver 580.142: template 9000 has none. Ask for gpu none. BB Box changed nothing.");
   assert.doesNotMatch(room.agentMessage!, /release|raise|settings|setup-gpu|build\.sh/i, "an agent is never told to release a box or change a setting");
   const before = clones(bare);
   await assert.rejects(backend.acquire(box("linux", "shared"), null, hooks(), signal()), (error: unknown) => error instanceof BackendError && error.code === "no_capacity" && /has NVIDIA's userspace/.test(error.message));
@@ -143,7 +143,7 @@ test("071 unit 7: a server's shared GPU is refused before any copy, with words f
   withUserspace(off);
   const offRoom = await off.backend().capacity("linux", shared, []);
   assert.equal(offRoom.message, "pve cannot give a server a shared GPU now: its GPU helper has writes off, so it gives no box a card. Turn writes on with host/setup-gpu.sh --writes on --check, then --writes on, as root on pve.");
-  assert.equal(offRoom.agentMessage, "Not made: pve cannot give a server a shared GPU now: its GPU helper has writes off, so it gives no box a card. Ask for gpu none, or ask the user. BB Box changed nothing.");
+  assert.equal(offRoom.agentMessage, "Not made: pve cannot give a server a shared GPU now: its GPU helper has writes off, so it gives no box a card. Ask for gpu none. BB Box changed nothing.");
   assert.deepEqual(await off.backend().gpuRoom("linux"), { readings: [], fullUntil: null, parts: ["none"], withheld: "pve: its GPU helper has writes off, so it gives no box a card" });
 });
 
@@ -158,7 +158,7 @@ test("071 unit 7: a server needs 1024 MiB free on its card, and a card at its li
   const room = await backend.capacity("linux", { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "shared" }, []);
   assert.equal(room.ok, false);
   assert.match(room.message!, /^No card on pve can take a shared GPU now: card 0 has 1 of this install's boxes, the most a card may have \(gpu-box-\d+\); card 1 has 1 of this install's boxes, the most a card may have \(gpu-box-\d+\)\. Release a box on a card, ask for gpu none, or raise the boxes per card in BB Box's settings\.$/);
-  assert.match(room.agentMessage!, /^Not made: no card on pve can take a shared GPU now: .* Ask for gpu none, or ask the user\. BB Box changed nothing\.$/);
+  assert.match(room.agentMessage!, /^Not made: no card on pve can take a shared GPU now: .* Ask for gpu none\. BB Box changed nothing\.$/);
   const room2 = await bridge.backend().gpuRoom("linux");
   assert.deepEqual(room2.parts, ["none", "shared", "whole"]);
   assert.deepEqual(room2.cards?.map((card) => [card.index, card.boxes, card.whole]), [[0, 1, false], [1, 1, false]]);
@@ -208,7 +208,7 @@ test("071 unit 7: a desktop with no GPU is cloned from the desktop template with
   await assert.rejects(only.acquire(box("linux-desktop", "none"), null, hooks(), signal()), (error: unknown) => {
     assert.ok(error instanceof BackendError);
     assert.match(error.message, /^Every desktop template on pve carries a card's device lines/);
-    assert.match(error.agentMessage!, /^Not made: every desktop template on pve carries a card\. Ask for linux-desktop-cpu, or ask the user\. BB Box changed nothing\.$/);
+    assert.match(error.agentMessage!, /^Not made: every desktop template on pve carries a card\. Ask for linux-desktop-cpu\. BB Box changed nothing\.$/);
     return true;
   });
 });
@@ -398,7 +398,7 @@ test("071 unit 7, Astra 2 and Fable 3: a restore's start on the card it holds ne
   await assert.rejects(backend.start(made, signal()), (error: unknown) => {
     assert.ok(error instanceof AudienceError, String(error));
     assert.match(error.message, /^The box did not get card \d: nvidia-smi in it listed no card, .* A restore starts a box only on the card it holds, so BB Box did not move it\. It is stopped, with its disk as it was\. Start tries again; bb box doctor has more\.$/);
-    assert.match(error.agentMessage, /It is stopped, with its disk as it was\. Start it again later, or ask the user\.$/);
+    assert.match(error.agentMessage, /It is stopped, with its disk as it was\. box_start asks for its card again\.$/);
     return true;
   });
   assert.equal(bridge.proxmox.guests.get(vmid)!.status, "stopped");
@@ -422,7 +422,7 @@ test("071 unit 7, Astra 1 and Fable 1: a server with a shared GPU from a project
   await assert.rejects(backend.acquire(fromImage("linux", "shared", 9051), null, hooks(), signal()), (error: unknown) => {
     assert.ok(error instanceof BackendError);
     assert.match(error.message, /the image this box starts from has no NVIDIA userspace for its driver 580\.142: image build 9051 has none/);
-    assert.match(error.agentMessage ?? "", /^Not made: .* Ask for gpu none, or ask the user\. BB Box changed nothing\.$/);
+    assert.match(error.agentMessage ?? "", /^Not made: .* Ask for gpu none\. BB Box changed nothing\.$/);
     return true;
   });
   assert.equal(clones(bridge), before, "refused before any copy");
@@ -446,7 +446,7 @@ test("071 unit 7, Fable 1: a desktop from an image takes a placed card's lines w
   await assert.rejects(off.backend().acquire(fromImage("linux-desktop", "none", 9052), null, hooks(), signal()), (error: unknown) => {
     assert.ok(error instanceof BackendError);
     assert.match(error.message, /carries a card's device lines, and the GPU helper on pve has writes off/);
-    assert.match(error.agentMessage ?? "", /^Not made: .* Ask for gpu shared, or ask the user\. BB Box changed nothing\.$/);
+    assert.match(error.agentMessage ?? "", /^Not made: .* Ask for gpu shared\. BB Box changed nothing\.$/);
     return true;
   });
   assert.equal(clones(off), before);
@@ -461,7 +461,7 @@ test("071 unit 7, Astra 8 and Fable 4: a refusal inside an acquire and a start c
   await assert.rejects(backend.acquire(box("linux", "shared"), null, hooks(), signal()), (error: unknown) => {
     assert.ok(error instanceof BackendError);
     assert.match(error.message, /Release a box on a card, ask for gpu none, or raise the boxes per card in BB Box's settings\.$/);
-    assert.match(error.agentMessage ?? "", /^Not made: no card on pve can take a shared GPU now: .* Ask for gpu none, or ask the user\. BB Box changed nothing\.$/);
+    assert.match(error.agentMessage ?? "", /^Not made: no card on pve can take a shared GPU now: .* Ask for gpu none\. BB Box changed nothing\.$/);
     assert.doesNotMatch(error.agentMessage!, /release|raise|settings/i);
     return true;
   });
@@ -471,7 +471,7 @@ test("071 unit 7, Astra 8 and Fable 4: a refusal inside an acquire and a start c
   await assert.rejects(backend.start(server, signal()), (error: unknown) => {
     assert.ok(error instanceof AudienceError, String(error));
     assert.match(error.message, /Release another desktop box, or start it again later\./);
-    assert.match(error.agentMessage, /Start it again later, or ask the user\. It is stopped, with its disk as it was\.$/);
+    assert.match(error.agentMessage, /box_start asks for its card again\. It is stopped, with its disk as it was\.$/);
     assert.doesNotMatch(error.agentMessage, /release|raise|settings/i);
     return true;
   });
@@ -520,7 +520,7 @@ test("071 unit 7 round 2, Astra 2: a desktop template listed without a GPU ID th
   await assert.rejects(off.backend({ templates: "9001" }).acquire(box("linux-desktop", "none"), null, hooks(), signal()), (error: unknown) => {
     assert.ok(error instanceof BackendError);
     assert.match(error.message, /^Desktop template 9001 carries a card's device lines, and the GPU helper on pve has writes off/);
-    assert.match(error.agentMessage ?? "", /^Not made: desktop template 9001 carries a card's device lines on pve, .* Ask for gpu shared, or ask the user\. BB Box changed nothing\.$/);
+    assert.match(error.agentMessage ?? "", /^Not made: desktop template 9001 carries a card's device lines on pve, .* Ask for gpu shared\. BB Box changed nothing\.$/);
     return true;
   });
   assert.equal(clones(off), before);
@@ -555,7 +555,7 @@ test("071 unit 7 round 2, Astra 4: a start's move and a fork's placement keep th
   await assert.rejects(backend.start(server, signal()), (error: unknown) => {
     assert.ok(error instanceof AudienceError, String(error));
     assert.match(error.message, /BB Box could not place it on another card: .*Release another desktop box/);
-    assert.match(error.agentMessage, /BB Box could not place it on another card: .*Start it again later, or ask the user\./);
+    assert.match(error.agentMessage, /BB Box could not place it on another card: .*box_start asks for its card again\./);
     assert.doesNotMatch(error.agentMessage, /release|raise|settings/i);
     return true;
   });
@@ -564,7 +564,7 @@ test("071 unit 7 round 2, Astra 4: a start's move and a fork's placement keep th
   await assert.rejects(backend.placeForkGpu(box("linux-desktop", "shared"), "shared", signal()), (error: unknown) => {
     assert.ok(error instanceof BackendError);
     assert.match(error.message, /^Not forked: /);
-    assert.match(error.agentMessage ?? "", /^Not forked: No card on pve can take another box now: .* Fork it with gpu none, or ask the user\. BB Box copied nothing\.$/);
+    assert.match(error.agentMessage ?? "", /^Not forked: No card on pve can take another box now: .* Fork it with gpu none\. BB Box copied nothing\.$/);
     assert.doesNotMatch(error.agentMessage!, /release|raise|settings/i);
     return true;
   });
