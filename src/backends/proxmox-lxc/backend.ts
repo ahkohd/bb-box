@@ -65,7 +65,7 @@ import { forkCapacityWords, forkRefusalWords } from "../../core/snapshot-refusal
 import { gpuPartsOffered, wholeCardsOff, wholeCardsOffForFork, wholeCardsOffForResize, gpuPlanChangedWords, holdsCard, kindWithGpu, offersGpuPart, sameGpuPlan } from "../../core/gpu.ts";
 import { isDriverVersion } from "../../core/gpu-userspace.ts";
 import { GPU_RESTART_SECONDS, helperNotReadyRefusal, noDriverRefusal, noSharedCardRefusal, noWholeCardRefusal, placementOf, plannedChange, startFirstRefusal, unmarkedRefusal, type OtherOnCard, type PlanBox } from "./gpu-resize.ts";
-import { ProxmoxSnapshotting, cloneWaitMs, storageOfVolume, storagesMetadata, type KeptGuest } from "../proxmox/snapshotting.ts";
+import { MAKE_ROOM_FOR_THE_COPY, ProxmoxSnapshotting, cloneWaitMs, storageOfVolume, storagesMetadata, type KeptGuest } from "../proxmox/snapshotting.ts";
 import { armFork, disarm, disarmFork, forkByFullClone, type ForkWrites } from "../proxmox/forks.ts";
 import { NoLongerOurs, OwnedGuests, adoptingOwner, boxOwner, carriesAnother, copyOwner, describedOwner, eitherOwner, imageOwner, madeOwner, sameDescription, templateOwner, unstampedOwner, warmOwner, type GuestOwner, type PowerAction } from "./owned.ts";
 import { leftoverBuildCandidates, proxmoxImageStorageCheck, type ProxmoxStorageReading, type ProxmoxTemplateUsage } from "../proxmox/image-storage.ts";
@@ -476,11 +476,11 @@ function ago(ms: number): string {
  * stands for `minutes`, until the first of the readings is no longer current.
  */
 function gpusFull(node: string, full: readonly { readonly gpu: string; readonly freeMiB: number }[], age: number, minutes: number, cpu: boolean): string {
-  const later = `try again in ${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+  const counted = `${PRODUCT} counts ${full.length === 1 ? "it" : "them"} full for ${minutes} more ${minutes === 1 ? "minute" : "minutes"}`;
   return (
     `${full.length === 1 ? "The GPU" : "Every GPU"} on ${node} had less than the ${DESKTOP_GPU_MIB} MiB free a desktop needs, ${ago(age)}: ` +
-    `${full.map(({ gpu, freeMiB }) => `${gpu} ${freeMiB} MiB`).join(", ")}. ` +
-    (cpu ? `Use a linux-desktop-cpu box, whose desktop runs without a GPU, or ${later}.` : `Free memory on a GPU, or ${later}.`)
+    `${full.map(({ gpu, freeMiB }) => `${gpu} ${freeMiB} MiB`).join(", ")}. ${counted}. ` +
+    (cpu ? `Use a linux-desktop-cpu box, whose desktop runs without a GPU, or try again then.` : `Free memory on a GPU, or try again then.`)
   );
 }
 
@@ -1257,7 +1257,7 @@ export class ProxmoxLxcBackend implements Backend {
     return { macs, smbios: null };
   }
 
-  async #claimFree(api: Proxmox, signal?: AbortSignal, noneFree: (range: string) => Error = (range) => new SnapshotFailed(`Every VMID ${range} is in use, so ${PRODUCT} has none for the copy a restore needs.`)): Promise<number> {
+  async #claimFree(api: Proxmox, signal?: AbortSignal, noneFree: (range: string) => Error = (range) => new SnapshotFailed(`Every VMID ${range} is in use, so ${PRODUCT} has none for the copy a restore needs. ${MAKE_ROOM_FOR_THE_COPY}`)): Promise<number> {
     if (this.#nextVmid === null) {
       const stored = await this.#context.storage.get<number>(NEXT_VMID);
       this.#nextVmid ??= typeof stored === "number" && this.#inRange(stored) ? stored : this.#config.vmids.first;
@@ -1318,7 +1318,7 @@ export class ProxmoxLxcBackend implements Backend {
     const from = this.#vmid(ref.guest);
     const config = await this.#ownOrCopyConfig(api, ref.guest, signal);
     const template = typeof ref.guest.data?.template === "number" ? ref.guest.data.template : null;
-    const vmid = await this.#claimFree(api, signal, (range) => new SnapshotFailed(`Every VMID ${range} is in use, so ${PRODUCT} has none for the held copy.`));
+    const vmid = await this.#claimFree(api, signal, (range) => new SnapshotFailed(`Every VMID ${range} is in use, so ${PRODUCT} has none for the held copy. ${MAKE_ROOM_FOR_THE_COPY}`));
     try {
       const copy = this.#guest(api.node, vmid, template, label.box);
       await hooks.claimed(copy);

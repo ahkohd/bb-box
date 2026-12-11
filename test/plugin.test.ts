@@ -2816,6 +2816,8 @@ test("box_thread starts the child on its parent's provider and model when the bo
     text(refused),
     new RegExp(`^A thread cannot run on box ${name}: it has none of the agent CLIs BB runs threads with: Claude Code \\(claude\\), Codex \\(codex\\), Cursor \\(cursor-agent\\)\\.\n\nNext: box_status says what the box can do\\.$`),
   );
+  const cli = await harness.behavior.runCli(["thread", name, "--prompt", "Run uname -a", "--thread", THREAD]);
+  assert.match(cli.stderr ?? "", /none of the agent CLIs BB runs threads with: .+\. Install one there, then start the thread again\./, "a person reads the next step");
   assert.equal(world.spawned.length, spawned);
 });
 
@@ -5884,7 +5886,7 @@ test("a click that opened another process's panel, which Cua on Windows calls a 
   const clicked = await tool("computer_act", { box: box.name, action: "click", ref: add });
   assert.equal(isError(clicked), false, text(clicked));
   assert.match(text(clicked), /^Clicked e\d+ \(push button 'Add'\)\.\n\nThe click landed, and window (\d+): explorer "Notification overflow", 200 by 120 came in front, such as a menu or panel of another app\. Observe it to act in it; clicking the same place again may close it\./);
-  assert.match(text(clicked), /\n\nNext: Call computer_observe with window \d+ to act in what came in front\./);
+  assert.match(text(clicked), /\n\nNext: computer_observe with window \d+ reads what came in front\./);
   const calls = readDesktop(file).calls.filter((call) => call.tool === "click");
   assert.equal(calls.length, 1, "no second click, by position, that would close the panel again");
 
@@ -6024,7 +6026,7 @@ test("computer_act that opens a popup still returns the window and the popup whe
   const said = text(result);
   assert.match(said, new RegExp(`^Right-clicked ${task} \\(list item 'Task 2'\\)\\.`));
   assert.match(said, /Opened a context menu on list item 'Task 2' \(window \d+\):\n- \[e\d+\] menu ""\n {2}- \[e\d+\] menu item "Rename"/);
-  assert.match(said, /Call computer_observe with window 100/);
+  assert.match(said, /computer_observe with window 100/);
   assert.doesNotMatch(said, /could not read what changed|The call was cancelled/);
   const reads = readDesktop(file).calls.filter((entry, index) => index >= callsBefore && entry.tool === "get_window_state");
   assert.ok(reads.length >= 2, "the cancelled read was asked again");
@@ -6110,7 +6112,7 @@ test("a desktop click whose after-read and its retry both fail still reports the
   const said = text(result);
   assert.match(said, /^Right-clicked \(327, 196\) on the desktop/);
   assert.match(said, /BB Box could not read what changed/);
-  assert.match(said, /Call computer_screenshot with window "desktop"/);
+  assert.match(said, /computer_screenshot with window "desktop"/);
 });
 
 test("on Sway, text an element refuses in the background is pasted with Cua's paste key, and the clipboard's text put back (#707)", async (t) => {
@@ -6216,7 +6218,7 @@ test("an agent reads a desktop box's window, acts on references and is told what
   assert.match(text(await tool("computer_act", { box: box.name, action: "click", ref: `[${deleteThree}]` })), /Clicked .*'Delete Task 3'/);
   const gone = await tool("computer_act", { box: box.name, action: "click", ref: deleteThree });
   assert.equal(isError(gone), true);
-  assert.equal(text(gone), `${deleteThree} (push button 'Delete Task 3') is no longer on screen.`);
+  assert.equal(text(gone), `${deleteThree} (push button 'Delete Task 3') is no longer on screen.\n\nNext: computer_observe reads the window as it is now, with new references.`);
 
   const typed = text(await tool("computer_type", { box: box.name, ref: field, text: "Buy milk" }));
   // The field refuses background typing: it is clicked with the real pointer, then its window gets the real keyboard, never the element (#707).
@@ -6252,12 +6254,12 @@ test("an agent reads a desktop box's window, acts on references and is told what
   assert.match(limited, /Partial: showing 2 of 10 lines \(1 of 9 elements\); 8 lines cut\. Pass query to see only the lines you need, or a larger limit \(at most 2000\)\./);
 
   const unknown = await tool("computer_act", { box: box.name, action: "click", ref: "e999" });
-  assert.match(text(unknown), /^BB Box has no reference e999 for box .*\n\nNext: Call computer_observe to get references\./);
+  assert.match(text(unknown), /^BB Box has no reference e999 for box .*\n\nNext: computer_observe gives references\./);
   const noTarget = await tool("computer_act", { box: box.name, action: "click" });
   assert.match(text(noTarget), /^Give ref, or window with x and y\./);
   assert.match(text(await tool("computer_type", { box: box.name, window: 100, keys: "ctrl+" })), /"ctrl\+" is not a key chord/);
   const closed = await tool("computer_observe", { box: box.name, window: 7 });
-  assert.match(text(closed), /has no window 7\.\n\nNext: Call computer_windows/);
+  assert.match(text(closed), /has no window 7\.\n\nNext: computer_windows/);
 });
 
 test("a dialog is named with its window, and an action that closes a window says so", async (t) => {
@@ -6286,7 +6288,7 @@ test("on Wayland, a window that closes and gives way to another of its app's say
   const dialog = text(await tool("computer_observe", { box: box.name, window: 101 }));
   // Cua then reads window 101 as window 100, with no title or bounds of its own.
   const cleared = text(await tool("computer_act", { box: box.name, action: "click", ref: refOf(dialog, '"Clear"') }));
-  assert.match(cleared, /\n\nWindow 101 closed\. Its app's window 100: tasks "Tasks", \d+ by \d+, is open\.\n\nNext: Call computer_observe with window 100 to read it\.$/);
+  assert.match(cleared, /\n\nWindow 101 closed\. Its app's window 100: tasks "Tasks", \d+ by \d+, is open\.\n\nNext: computer_observe with window 100 reads it\.$/);
   assert.doesNotMatch(cleared, /What changed in window 101/);
   const again = await tool("computer_observe", { box: box.name, window: 101 });
   assert.match(text(again), /has no window 101|Window 101 has closed/);
@@ -6390,7 +6392,7 @@ test("a dialog that closes a moment after its button is clicked says it closed, 
     const dialog = text(await tool("computer_windows", { box: box.name })).match(/window (\d+): tasks "Clear all tasks\?"/)![1]!;
     const read = text(await tool("computer_observe", { box: box.name, window: Number(dialog) }));
     const cleared = text(await tool("computer_act", { box: box.name, action: "click", ref: refOf(read, '"Clear"') }));
-    assert.match(cleared, new RegExp(`\\n\\nWindow ${dialog} closed\\. Its app's window 100: tasks "Tasks", \\d+ by \\d+, is open\\.\\n\\nNext: Call computer_observe with window 100 to read it\\.$`), cleared);
+    assert.match(cleared, new RegExp(`\\n\\nWindow ${dialog} closed\\. Its app's window 100: tasks "Tasks", \\d+ by \\d+, is open\\.\\n\\nNext: computer_observe with window 100 reads it\\.$`), cleared);
     assert.doesNotMatch(cleared, /Nothing changed|could not read/);
   }
   // An action that changes nothing, in a window that stays, still says so.
@@ -6407,7 +6409,7 @@ test("pixels count only against the agent's latest image of the window or the de
 
   const blind = await tool("computer_act", { box: box.name, action: "click", window: 100, x: 745, y: 140 });
   assert.equal(isError(blind), true);
-  assert.match(text(blind), /^You have no current image of window 100, so BB Box cannot tell what x and y mean\.\n\nNext: Call computer_screenshot with window 100/);
+  assert.match(text(blind), /^You have no current image of window 100, so BB Box cannot tell what x and y mean\.\n\nNext: computer_screenshot with window 100/);
 
   const shot = await tool("computer_screenshot", { box: box.name, window: 100 });
   assert.match(text(shot), /^window 100: tasks "Tasks", 800 by 600\. Image 800x600 of window 800x600, scale 1; x and y are image pixels\./);
@@ -6526,7 +6528,7 @@ test("computer_launch on Wayland gives the window the compositor lists, not an e
     desktop.wayland = true;
   });
   const launched = text(await tool("computer_launch", { box: box.name, app: "early" }));
-  assert.match(launched, /^Opened early\. Its window:\n- window (\d+): early "Untitled 1 - Early \[early\]", 640 by 480\n\nNext: Call computer_observe with window \1/);
+  assert.match(launched, /^Opened early\. Its window:\n- window (\d+): early "Untitled 1 - Early \[early\]", 640 by 480\n\nNext: computer_observe with window \1/);
   assert.doesNotMatch(launched, /142278656/);
 });
 
@@ -6549,12 +6551,12 @@ test("computer_launch asks again while Windows' shell cannot look an app's name 
 test("computer_launch opens apps and URLs and says which windows opened", async (t) => {
   const { harness, box, tool } = await desktopBox({ computer: { launchWaitMs: 500, pageWaitMs: 1_500 } });
   t.after(() => harness.lifecycle.dispose());
-  assert.match(text(await tool("computer_launch", { box: box.name, app: "tasks" })), /^Opened tasks\. Its window:\n- window 101: tasks "Tasks", 800 by 600\n\nNext: Call computer_observe with window 101/);
+  assert.match(text(await tool("computer_launch", { box: box.name, app: "tasks" })), /^Opened tasks\. Its window:\n- window 101: tasks "Tasks", 800 by 600\n\nNext: computer_observe with window 101/);
   assert.match(text(await tool("computer_launch", { box: box.name, app: "mousepad" })), /^Opened mousepad\. Its window:\n- window 102: mousepad "mousepad", 640 by 480/);
 
   // A browser's window is untitled until its page loads.
   const page = text(await tool("computer_launch", { box: box.name, url: "https://example.com/" }));
-  assert.match(page, /^Opened https:\/\/example\.com\/\. Its window:\n- window 103: browser "Welcome to example\.com - Browser", 1280 by 800\n\nNext: Call computer_observe with window 103/);
+  assert.match(page, /^Opened https:\/\/example\.com\/\. Its window:\n- window 103: browser "Welcome to example\.com - Browser", 1280 by 800\n\nNext: computer_observe with window 103/);
   // In a browser already open, the title is the URL until the page loads, as Chrome's is.
   const reused = text(await tool("computer_launch", { box: box.name, url: "https://example.org/" }));
   assert.match(reused, /^Opened https:\/\/example\.org\/ in a window that was already open:\n- window 103: browser "Welcome to example\.org - Browser", 1280 by 800\n\nNext/);
@@ -6574,7 +6576,7 @@ test("computer_launch opens apps and URLs and says which windows opened", async 
   const textedit = text(await tool("computer_launch", { box: box.name, app: "textedit" }));
   const own = /window (\d+): TextEdit "Untitled"/.exec(textedit)?.[1];
   assert.match(textedit, /window \d+: CursorUIViewService, 40 by 40, not on screen/);
-  assert.match(textedit, new RegExp(`Next: Call computer_observe with window ${own} to read it\\.`));
+  assert.match(textedit, new RegExp(`Next: computer_observe with window ${own} reads it\\.`));
 });
 
 test("computer_launch of a single-instance app already open, which opens no new window, brings the app's window to the front", async (t) => {
@@ -6590,7 +6592,7 @@ test("computer_launch of a single-instance app already open, which opens no new 
   assert.equal(
     text(again),
     `Editor was already open, and opening it again opened no new window. BB Box brought its window to the front:\n- window ${id}: editor "Untitled 2 - Editor", 640 by 480\n\n` +
-      `Its title was "Untitled 1 - Editor" before, so it may show a new document.\n\nNext: Call computer_observe with window ${id} to read it.`,
+      `Its title was "Untitled 1 - Editor" before, so it may show a new document.\n\nNext: computer_observe with window ${id} reads it.`,
   );
   assert.deepEqual(lastCall(file, "bring_to_front")?.args, { pid, window_id: id });
   assert.equal(readDesktop(file).windows.filter((window) => window.app === "editor").length, 1);
@@ -6608,7 +6610,7 @@ test("computer_launch on macOS opens Finder, which always runs, in a new window,
   // Finder opens a window only for a folder: a launch opens one at home, and not another process's window that came with it.
   const opened = text(await tool("computer_launch", { box: box.name, app: "Finder" }));
   const home = Number(/window (\d+)/.exec(opened)?.[1]);
-  assert.match(opened, /^Opened Finder\. Its window:\n- window (\d+): Finder "box", 640 by 480\n\nNext: Call computer_observe with window \1 to read it\.$/);
+  assert.match(opened, /^Opened Finder\. Its window:\n- window (\d+): Finder "box", 640 by 480\n\nNext: computer_observe with window \1 reads it\.$/);
   assert.deepEqual(launched(), { bundle_id: "com.apple.finder", urls: ["~"] });
   // Launched again, by path, it opens none, as its window shows home already: that window, brought forward, within 3 s, not 5.
   const finderBegan = Date.now();
@@ -6616,7 +6618,7 @@ test("computer_launch on macOS opens Finder, which always runs, in a new window,
   assert.ok(Date.now() - finderBegan < 4_000);
   assert.equal(
     finderAgain,
-    `/System/Library/CoreServices/Finder.app was already open, and opening it again opened no new window. BB Box brought its window to the front:\n- window ${home}: Finder "box", 640 by 480\n\nNext: Call computer_observe with window ${home} to read it.`,
+    `/System/Library/CoreServices/Finder.app was already open, and opening it again opened no new window. BB Box brought its window to the front:\n- window ${home}: Finder "box", 640 by 480\n\nNext: computer_observe with window ${home} reads it.`,
   );
   assert.deepEqual(launched(), { bundle_id: "com.apple.finder", urls: ["~"] });
   assert.equal(lastCall(file, "bring_to_front")?.args.window_id, home);
@@ -6641,7 +6643,7 @@ test("computer_launch on macOS opens Finder, which always runs, in a new window,
   assert.ok(Date.now() - began < 2_000);
   assert.equal(
     again,
-    `calculator was already open, and opening it again opened no new window. BB Box brought its window to the front:\n- window ${id}: Calculator "Calculator", 640 by 480\n\nNext: Call computer_observe with window ${id} to read it.`,
+    `calculator was already open, and opening it again opened no new window. BB Box brought its window to the front:\n- window ${id}: Calculator "Calculator", 640 by 480\n\nNext: computer_observe with window ${id} reads it.`,
   );
   assert.equal(lastCall(file, "bring_to_front")?.args.window_id, id);
 
@@ -6770,7 +6772,7 @@ test("a button in a list whose rows all changed does not keep the old row's refe
   await tool("computer_type", { box: box.name, ref: field, text: "x" });
   const clicked = await tool("computer_act", { box: box.name, action: "click", ref: first });
   assert.equal(isError(clicked), true);
-  assert.equal(text(clicked), `${first} (push button 'Delete') is no longer on screen.`);
+  assert.equal(text(clicked), `${first} (push button 'Delete') is no longer on screen.\n\nNext: computer_observe reads the window as it is now, with new references.`);
   assert.deepEqual(readDesktop(file).tasks["100"], ["Invoice 7", "Invoice 8", "Invoice 9"]);
 });
 
@@ -6785,7 +6787,7 @@ test("an action on the desktop says which windows opened, closed or changed, or 
   assert.match(opened, /^Clicked \(694, 523\) on the desktop, \(850, 640\) on the screen\. Image 1568x882 of screen 1920x1080, scale 0\.817; x and y are image pixels\./);
   assert.match(opened, /\n\nA modal dialog "Clear all tasks\?", window 101, is open over this window\./);
   assert.match(opened, /\n\nWindows that changed \(\+ opened, - closed, ~ changed\):\n\+ window 101: tasks "Clear all tasks\?", 300 by 150\n\nNext: /);
-  assert.match(opened, /Call computer_observe with window 101 to read it\./);
+  assert.match(opened, /computer_observe with window 101 reads it\./);
 
   // The dialog's Cancel button.
   const closed = text(await tool("computer_act", { box: box.name, action: "click", window: "desktop", x: 302, y: 339 }));
@@ -6804,7 +6806,7 @@ test("an action on the desktop says which windows opened, closed or changed, or 
   assert.equal(
     escaped,
     "Pressed Escape with the real keyboard, for the context menu on list item 'Task 3' (window 102).\n\n" +
-      "Closed the context menu on list item 'Task 3' (window 102).\n\nNext: Call computer_observe with window 100 to read the window it was open over.",
+      "Closed the context menu on list item 'Task 3' (window 102).\n\nNext: computer_observe with window 100 reads the window it was open over.",
   );
   assert.deepEqual(lastCall(file, "press_key")?.args, { scope: "desktop", key: "Escape", modifiers: [], delivery_mode: "foreground" });
   const gone = await tool("computer_type", { box: box.name, window: 102, keys: "Escape" });
@@ -6830,7 +6832,7 @@ test("an action on the desktop says which windows opened, closed or changed, or 
     desktop.misreadPopups = true;
   });
   const misread = text(await tool("computer_act", { box: box.name, action: "right_click", window: "desktop", x: 327, y: 196 }));
-  assert.match(misread, /\n\nOpened a context menu on list item 'Task 3' \(window 105\), whose items BB Box cannot read\.\n\nNext: Call computer_screenshot with window "desktop" to see it, then click its items by pixels\.$/);
+  assert.match(misread, /\n\nOpened a context menu on list item 'Task 3' \(window 105\), whose items BB Box cannot read\.\n\nNext: computer_screenshot with window "desktop" shows it, and computer_act clicks its items by pixels\.$/);
   const unread = await tool("computer_observe", { box: box.name, window: 105 });
   assert.equal(isError(unread), true);
   assert.match(text(unread), /^BB Box cannot read the items of the context menu on list item 'Task 3' \(window 105\): the desktop gives another window's instead\./);
@@ -6848,7 +6850,7 @@ test("an action on the desktop says which windows opened, closed or changed, or 
 
   // Nothing is under (960, 540), and nothing changes.
   const nothing = text(await tool("computer_act", { box: box.name, action: "click", window: "desktop", x: 784, y: 441 }));
-  assert.match(nothing, /\n\nNo window opened, closed or changed\. Anything else that changed shows only in pixels\.\n\nNext: Call computer_screenshot with window "desktop" to see the desktop now\.$/);
+  assert.match(nothing, /\n\nNo window opened, closed or changed\. Anything else that changed shows only in pixels\.\n\nNext: computer_screenshot with window "desktop" shows the desktop now\.$/);
 });
 
 test("a closed popup is forgotten, so later actions on the desktop do not read its window", async (t) => {
@@ -6930,7 +6932,7 @@ test("a click on the desktop reads only a small tree under the point, and says w
   const clicked = text(await tool("computer_act", { box: box.name, action: "click", window: "desktop", x: 408, y: 94 }));
   assert.match(
     clicked,
-    /\n\nNo window opened, closed or changed\. BB Box did not read the tree of window 100, which is under that point, as it is too large to read quickly\.\n\nNext: Call computer_observe with window 100 to see what changed in it, or computer_screenshot with window "desktop"\.$/,
+    /\n\nNo window opened, closed or changed\. BB Box did not read the tree of window 100, which is under that point, as it is too large to read quickly\.\n\nNext: computer_observe with window 100 shows what changed in it, and computer_screenshot with window "desktop" shows the desktop\.$/,
   );
   const reads = readDesktop(file).calls.filter((call) => call.tool === "get_window_state").map((call) => call.args.max_elements);
   assert.equal(reads[0], 5);
@@ -6991,7 +6993,7 @@ test("a window a few pixels from another of its app's is moved apart, so that it
   assert.ok(isError(stuck));
   assert.equal(
     text(stuck),
-    'BB Box cannot read window 102: the desktop gives the tree of window 100, "Tasks", which lies within a few pixels of it, and window 102 would not move, as when it is maximised.\n\nNext: Un-maximise or close one of the two windows, for example by double-clicking its title bar, then observe it again. Or act on window 102 by pixels: call computer_screenshot with window 102.',
+    'BB Box cannot read window 102: the desktop gives the tree of window 100, "Tasks", which lies within a few pixels of it, and window 102 would not move, as when it is maximised.\n\nNext: computer_act un-maximises or closes one of the two windows, as a double click on its title bar does, and computer_observe then reads window 102. computer_screenshot with window 102 gives its pixels to act on.',
   );
 });
 
@@ -7061,7 +7063,7 @@ test("computer_take_control takes a desktop back from a person as a hand-back do
   assert.equal(isError(took), false);
   assert.equal(
     text(took),
-    `You took control of box ${box.name}'s desktop back. Keys the person held down were let go, and the desktop has the size it had before they took control. It may have changed, and earlier references and images are gone.\n\nNext: Call computer_windows or computer_observe before acting.`,
+    `You took control of box ${box.name}'s desktop back. Keys the person held down were let go, and the desktop has the size it had before they took control. It may have changed, and earlier references and images are gone.\n\nNext: computer_windows lists the windows open now, and computer_observe reads one with new references.`,
   );
   assert.deepEqual([rfb.width, rfb.height], [1280, 800], "the agent's size");
   assert.deepEqual([...relayed!.received.subarray(-8)], [4, 0, 0, 0, 0, 0, 0, 0x61], "the person's key is let go");
@@ -7408,6 +7410,8 @@ test("box_acquire and bb box acquire take a device, refuse it on other kinds, an
   assert.deepEqual(await app.boxes.list(THREAD), [], "nothing was acquired");
   const list = text(await tool("box_list", {}));
   assert.match(list, /\n\nKinds you cannot acquire now:\n- ios: iOS Simulator\. Not now: .+ offers them, but not now: the Mac did not answer\.\n\nNext:/, "box_list names a kind a backend withholds, with why");
+  Object.assign(app.backends.active()[0]!, { withheldKinds: async (kind: string) => (kind === "ios" ? [{ kind: "ios", why: "the Mac did not answer. Try again in a minute.", passing: true }] : []) });
+  assert.match(text(await tool("box_list", {})), /offers them, but not now: the Mac did not answer\.\n\nNext:/, "an agent reads the backend's facts, not its next step (126)");
   assert.doesNotMatch(list, /\bandroid\b|Devices:/, "and no kind no backend offers");
   const offered = new Set(app.boxes.kinds().map((kind) => kind.id));
   assert.ok(!isError(await tool("box_acquire", { kind: "linux" })), "a box with no device is as before");
@@ -7972,6 +7976,33 @@ test("box_snapshot, box_snapshots and box_snapshot_delete: an agent takes, lists
   assert.ok(app.snapshotStore.record(threeRecord!.id), "nothing of the thread's was touched");
 });
 
+test("an agent refused a snapshot that is the person's reads that fact alone, with no Next: line pointing it at a person or at other tools (126)", async (t) => {
+  const { harness, app, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  new FakeSnapshots().attach(world.backend!, Date.now);
+  await tool("box_acquire", {});
+  const box = await only(app);
+  await tool("box_snapshot", { box: box.name, name: "one" });
+  const [one] = app.snapshotStore.records({ box: box.id });
+  app.snapshotStore.updateRecord(one!.id, { keptUntil: Date.now() + 86_400_000 });
+  const refused = await tool("box_snapshot_delete", { box: box.name, snapshot: one!.id });
+  assert.equal(isError(refused), true);
+  assert.equal(text(refused), `"one" is kept, so it is the person's. That is the person's to do, not an agent's.`);
+});
+
+test("box_release of a box whose release is held says what holds it, without the next step people read, and with one full stop (126)", async (t) => {
+  const { harness, app, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  await tool("box_acquire", {});
+  const box = await only(app);
+  const error = `Release did not finish: BB Box could not delete "one": it is in use. Release the box again. BB Box tries again in a few minutes.`;
+  (app.boxes as unknown as { release: () => Promise<BoxRecord> }).release = async () => ({ ...box, state: "releasing", error });
+  assert.equal(
+    text(await tool("box_release", { box: box.name })),
+    `Box ${box.name} is still being released: Release did not finish: BB Box could not delete "one": it is in use. BB Box tries again in a few minutes. BB Box keeps releasing it in the background.`,
+  );
+});
+
 test("box_fork and bb box snapshot fork: with no snapshot named, box_fork checks the box before it takes one, so a box without a working identity reset leaves nothing behind; a refusal after its take deletes that snapshot and passes on the take's words; another thread finds no box (070 unit 7)", async (t) => {
   const { harness, app, world, tool } = await start();
   t.after(() => harness.lifecycle.dispose());
@@ -8068,7 +8099,7 @@ test("071 unit 10: box_resize gives an agent its own words when the check after 
   } as const;
   (app.boxes as unknown as { resize: () => Promise<typeof answer> }).resize = async () => answer;
   const said = text(await tool("box_resize", { box: box.name, gpu: "shared", restart: true }));
-  assert.match(said, /but its check after the restart failed: its desktop came up on the CPU\. A person can update it again\./, said);
+  assert.match(said, /but its check after the restart failed: its desktop came up on the CPU\. No agent tool updates it again\./, said);
   assert.doesNotMatch(said, /bb box gpu update/, "an agent is not given the person's command");
 });
 
@@ -8193,7 +8224,7 @@ test("box_restore restores the agent's own box at once with an undo; with agents
   assert.match(text(await tool("box_restore", { box: box.name, snapshot: "one", replace: false })), /BB Box changed nothing\.\n\nNext: box_restore with replace true replaces it\.$/);
   const direct = text(await tool("box_restore", { box: box.name, snapshot: "one", replace: true }));
   assert.match(direct, new RegExp(`^Restored box ${box.name} to "one" \\(sn`));
-  assert.match(direct, /Its undo is "before the restore at \d\d:\d\d" \(sn[a-z2-7]{12}\): restore that to undo this\./);
+  assert.match(direct, /Its undo is "before the restore at \d\d:\d\d" \(sn[a-z2-7]{12}\): a restore to it undoes this\./);
   assert.equal(harness.inspection.pendingInteractions.length, 0, "no form for its own box");
 
   assert.equal((await harness.behavior.runCli(["option", "set", "general.snapshots.agentsRestore=false"])).exitCode, 0);

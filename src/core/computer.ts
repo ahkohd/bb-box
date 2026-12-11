@@ -19,10 +19,11 @@ import { isSecureRole, secureElementLine, secureLabel, secureUnreferencedLine } 
 import { PRODUCT } from "../brand.ts";
 import { clickShape, type TypedText } from "./pointer-shapes.ts";
 
+export const TAKES_CONTROL_BACK = "computer_take_control takes control back, for when they ask for the work to go on or the thread makes clear they have finished.";
+
 export const PAUSED =
   "Paused: a person has taken control of this box's desktop in BB. The computer tools work again when they hand control back. " +
-  "Nothing was done and the desktop is as they left it. " +
-  "computer_take_control takes control back, for when they ask for the work to go on or the thread makes clear they have finished.";
+  `Nothing was done and the desktop is as they left it. ${TAKES_CONTROL_BACK}`;
 export const RETURNED = "Control returned; the desktop may have changed since the last computer_observe.";
 
 /** The longest edge of an image the agent gets. */
@@ -93,8 +94,10 @@ const MAX_REFS = 20_000;
 /** How bb-box names itself to the driver. Cua does not read it. */
 const CLIENT = { name: "bb-box", version: "1" };
 const PAUSED_WHILE_RUNNING = `A person took control of the box's desktop while this ran, so ${PRODUCT} closed its session with the driver.`;
-const AFTER_PAUSE = "computer_take_control takes control back, for when they ask for the work to go on or the thread makes clear they have finished. computer_observe then reads the window as it is.";
+const AFTER_PAUSE = `${TAKES_CONTROL_BACK} computer_observe then reads the window as it is.`;
 const FORGOTTEN = "The box stopped or was released while this ran.";
+
+const REREAD_FOR_NEW_REFERENCES = "computer_observe reads the window as it is now, with new references.";
 
 export type ComputerErrorCode = "paused" | "unsupported" | "stale" | "input" | "refused" | "driver" | "interrupted";
 
@@ -1185,7 +1188,7 @@ export class Computer {
       const forward = elsewhere?.forward;
       // What came in front may be among the windows that opened, whose hint says to observe it already.
       const told = forward == null || seen.hints.some((hint) => hint.includes(`computer_observe with window ${forward} `));
-      return { text: [...lines, ...seen.parts].join("\n\n"), hints: told ? seen.hints : [`Call computer_observe with window ${forward} to act in what came in front.`, ...seen.hints] };
+      return { text: [...lines, ...seen.parts].join("\n\n"), hints: told ? seen.hints : [`computer_observe with window ${forward} reads what came in front.`, ...seen.hints] };
     });
   }
 
@@ -1386,7 +1389,7 @@ export class Computer {
   /** What typing said, and what changed in the window since `before`. */
   async #typed(use: Use, said: string, before: Snapshot | null, readBack: string | null, args: Json): Promise<ComputerResult> {
     this.#typingDone(use);
-    if (!before) return { text: said, hints: [`Call computer_observe with window ${args.window_id} to see it.`] };
+    if (!before) return { text: said, hints: [`computer_observe with window ${args.window_id} reads it.`] };
     const changed = await this.#changes(use, before, { readBack, popups: { element: null, right: false, result: null }, late: true });
     return { text: [said, ...changed.parts].join("\n\n"), hints: changed.hints };
   }
@@ -1475,7 +1478,7 @@ export class Computer {
       }
       if (!windows.length && !reused) {
         const where = input.url !== undefined ? " It may have opened in a browser window that was already open." : "";
-        return { text: `Opened ${what}, but no new window appeared within ${Math.round(waited / 1000)} s.${where}`, hints: ["Call computer_windows to see the windows now."] };
+        return { text: `Opened ${what}, but no new window appeared within ${Math.round(waited / 1000)} s.${where}`, hints: ["computer_windows lists the windows open now."] };
       }
       if (!reused && kindInfo(currentKindId(box.kind)).windowing === "wayland") windows = await this.#compositorWindows(use, windows, before);
       // The app's first window on screen, not a helper's off screen (#219). A
@@ -1503,7 +1506,7 @@ export class Computer {
       }
       const told = namedLine(named, windows);
       if (told) lines.push(told);
-      return { text: lines.join("\n\n"), hints: [`Call computer_observe with window ${page.id} to read it.`] };
+      return { text: lines.join("\n\n"), hints: [`computer_observe with window ${page.id} reads it.`] };
     });
   }
 
@@ -1535,7 +1538,7 @@ export class Computer {
     if (took) {
       return {
         text: `You took control of box ${box.name}'s desktop back. Keys the person held down were let go, and the desktop has the size it had before they took control. It may have changed, and earlier references and images are gone.`,
-        hints: ["Call computer_windows or computer_observe before acting."],
+        hints: ["computer_windows lists the windows open now, and computer_observe reads one with new references."],
       };
     }
     const text = `You already have control of box ${box.name}'s desktop.`;
@@ -1742,7 +1745,7 @@ export class Computer {
   }
 
   #gate(use: Use): void {
-    if (use.state.forgotten) throw new ComputerError("interrupted", FORGOTTEN, "Call box_status to see the box.");
+    if (use.state.forgotten) throw new ComputerError("interrupted", FORGOTTEN, "box_status gives the box's state.");
     if (this.#deps.owner(use.box.id) !== "agent") throw new ComputerError("paused", PAUSED);
   }
 
@@ -1808,7 +1811,7 @@ export class Computer {
     const script = driverCommand(box.capabilities.os, driver.socket);
     let failure: unknown;
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (state.forgotten) throw new ComputerError("interrupted", FORGOTTEN, "Call box_status to see the box.");
+      if (state.forgotten) throw new ComputerError("interrupted", FORGOTTEN, "box_status gives the box's state.");
       try {
         const channel = await this.#deps.spawn(box, script, AbortSignal.timeout(OPEN_TIMEOUT_MS));
         const generation = state.generation + 1;
@@ -1827,7 +1830,7 @@ export class Computer {
         if (state.forgotten) {
           live.reason = FORGOTTEN;
           await mcp.close(FORGOTTEN);
-          throw new ComputerError("interrupted", FORGOTTEN, "Call box_status to see the box.");
+          throw new ComputerError("interrupted", FORGOTTEN, "box_status gives the box's state.");
         }
         state.live = live;
         if (state.driverSession && !(await this.#joinSession(state, live).catch(() => false))) this.#loseDriverSession(state);
@@ -1871,8 +1874,8 @@ export class Computer {
             live.reason === PAUSED_WHILE_RUNNING
               ? AFTER_PAUSE
               : live.reason === FORGOTTEN
-                ? "Call box_status to see the box."
-                : `Call computer_observe to see the window; ${PRODUCT} opens a new session with the driver.`;
+                ? "box_status gives the box's state."
+                : `computer_observe reads the window, in a new session ${PRODUCT} opens with the driver.`;
           throw new ComputerError("interrupted", `${sentence(error.message)}${unsure}`, hint);
         }
         if (use.signal?.aborted) throw error;
@@ -1950,7 +1953,7 @@ export class Computer {
     if (!snapshot.screenshot || snapshot.generation !== use.state.live?.generation) {
       snapshot = (await this.#read(use, snapshot.window.id, true)).snapshot;
       const found = snapshot.byRef.get(element.ref);
-      if (!found?.frame) throw new ComputerError("stale", `${element.ref} (${describe(element.role, element.label)}) is no longer on screen. Call computer_observe again.`, null);
+      if (!found?.frame) throw new ComputerError("stale", `${element.ref} (${describe(element.role, element.label)}) is no longer on screen.`, REREAD_FOR_NEW_REFERENCES);
       element = found;
     }
     const { window, screenshot } = snapshot;
@@ -1982,7 +1985,7 @@ export class Computer {
     if (result.isError) lines.push(`${PRODUCT} could not bring it to the front: ${sentence(explain(result))}`);
     const was = before.get(window.id)!.title;
     if (was !== window.title) lines.push(`Its title was "${was}" before, so it may show a new document.`);
-    return { text: lines.join("\n\n"), hints: [`Call computer_observe with window ${window.id} to read it.`] };
+    return { text: lines.join("\n\n"), hints: [`computer_observe with window ${window.id} reads it.`] };
   }
 
   /**
@@ -2074,7 +2077,7 @@ export class Computer {
 
   async #window(use: Use, id: number): Promise<WindowInfo> {
     const known = use.state.windows.get(id) ?? (await this.#listWindows(use)).get(id);
-    if (!known) throw new ComputerError("stale", `Box ${use.box.name} has no window ${id}.`, "Call computer_windows to see its windows.");
+    if (!known) throw new ComputerError("stale", `Box ${use.box.name} has no window ${id}.`, "computer_windows lists its windows.");
     return known;
   }
 
@@ -2114,7 +2117,7 @@ export class Computer {
     if (result.isError) {
       if (/stale or no longer running|no longer running|not found/i.test(rawText(result))) {
         this.#lost(use.state, id);
-        throw new ComputerError("stale", `Window ${id} has closed.`, "Call computer_windows to see the windows open now.");
+        throw new ComputerError("stale", `Window ${id} has closed.`, "computer_windows lists the windows open now.");
       }
       throw new ComputerError("driver", `${PRODUCT} could not read window ${id}: ${explain(result)}`, "computer_windows lists the windows open now.");
     }
@@ -2123,14 +2126,14 @@ export class Computer {
     // with no title or bounds of its own (#402): one not listed has closed.
     if (!popup && structured.window_title === undefined && structured.window_bounds === undefined && !(await this.#listWindows(use)).has(id)) {
       this.#lost(use.state, id);
-      throw new ComputerError("stale", `Window ${id} has closed.`, "Call computer_windows to see the windows open now.");
+      throw new ComputerError("stale", `Window ${id} has closed.`, "computer_windows lists the windows open now.");
     }
     if (popup && !fills(structured, popup.window)) {
       this.#outdated(use.state, id);
       throw new ComputerError(
         "driver",
         `${PRODUCT} cannot read the items of ${popup.what ?? "the popup"} (window ${id}): the desktop gives another window's instead.`,
-        'Call computer_screenshot with window "desktop" to see it, then click its items by pixels.',
+        'computer_screenshot with window "desktop" shows it, and computer_act clicks its items by pixels.',
       );
     }
     const twin = popup ? null : await this.#twin(use, window, structured, true);
@@ -2140,7 +2143,7 @@ export class Computer {
         throw new ComputerError(
           "driver",
           `${PRODUCT} cannot read window ${id}: the desktop gives the tree of window ${twin.id}, "${twin.title}", instead.`,
-          `Call computer_screenshot with window ${id} and act on it by pixels, or close window ${twin.id}.`,
+          `computer_screenshot with window ${id} gives its pixels to act on, and computer_act can close window ${twin.id}.`,
         );
       }
       return this.#read(use, id, show, await this.#apart(use, window, twin));
@@ -2183,7 +2186,7 @@ export class Computer {
       throw new ComputerError(
         "driver",
         `${PRODUCT} cannot read window ${window.id}: the desktop gives the tree of window ${twin.id}, "${twin.title}", which lies within a few pixels of it, and window ${window.id} would not move${why}`,
-        `Un-maximise or close one of the two windows, for example by double-clicking its title bar, then observe it again. Or act on window ${window.id} by pixels: call computer_screenshot with window ${window.id}.`,
+        `computer_act un-maximises or closes one of the two windows, as a double click on its title bar does, and computer_observe then reads window ${window.id}. computer_screenshot with window ${window.id} gives its pixels to act on.`,
       );
     }
     use.state.windows.set(window.id, { ...window, x, y });
@@ -2459,7 +2462,7 @@ export class Computer {
       throw new ComputerError(
         "stale",
         `${PRODUCT} has no reference ${name} for box ${use.box.name}. References last until a person takes control of the desktop or the box stops.`,
-        "Call computer_observe to get references.",
+        "computer_observe gives references.",
       );
     }
     let snapshot = use.state.snapshots.get(entry.windowId);
@@ -2472,7 +2475,7 @@ export class Computer {
     const matches = entry.unique ? snapshot.elements.filter((element) => element.fingerprint === entry.fingerprint) : [];
     const element = snapshot.byRef.get(name) ?? (matches.length === 1 ? matches[0]! : null);
     const shown = use.state.refs.get(name)?.shown ?? entry.shown;
-    if (!element) throw new ComputerError("stale", `${name} (${shown ?? entry.describe}) is no longer on screen. Call computer_observe again.`, null);
+    if (!element) throw new ComputerError("stale", `${name} (${shown ?? entry.describe}) is no longer on screen.`, REREAD_FOR_NEW_REFERENCES);
     const now = describe(element.role, element.label);
     // A reference follows its element through a rename (023), but the agent
     // chose it by the name it saw: refuse once, and show the new name.
@@ -2528,7 +2531,7 @@ export class Computer {
       throw new ComputerError(
         "stale",
         `You have no current image of ${name}, so ${PRODUCT} cannot tell what x and y mean.`,
-        `Call computer_screenshot with window ${window === "desktop" ? '"desktop"' : window}, then give pixels of that image.`,
+        `computer_screenshot with window ${window === "desktop" ? '"desktop"' : window} gives an image whose pixels x and y take.`,
       );
     }
     if (x < 0 || y < 0 || x >= held.width || y >= held.height) {
@@ -2617,7 +2620,7 @@ export class Computer {
           read = await this.#read(reading, id, false);
         } catch (again) {
           if (again instanceof ComputerError && again.code === "stale") return this.#gone(reading, before.window);
-          return unread(again, `Call computer_observe with window ${id}.`);
+          return unread(again, `computer_observe with window ${id} reads it.`);
         }
       } else {
         if (options.late) {
@@ -2628,7 +2631,7 @@ export class Computer {
             return this.#gone(use, before.window);
           }
         }
-        return unread(error, `Call computer_observe with window ${id}.`);
+        return unread(error, `computer_observe with window ${id} reads it.`);
       }
     }
     const after = read.snapshot;
@@ -2645,7 +2648,7 @@ export class Computer {
         news = told.parts.length > 0;
       } catch (error) {
         if (reading.signal?.aborted) throw error;
-        const failed = unread(error, `Call computer_observe with window ${id}.`);
+        const failed = unread(error, `computer_observe with window ${id} reads it.`);
         parts.push(...failed.parts);
         hints.push(...failed.hints);
         news = true;
@@ -2656,7 +2659,7 @@ export class Computer {
       const shown = listed.slice(0, CHANGES_MAX_LINES);
       const more = listed.length - shown.length;
       this.#show(use.state, shown.map((change) => change.element));
-      parts.push(`What changed in window ${id} (+ appeared, - went, ~ changed):\n${shown.map((change) => change.text).join("\n")}${more ? `\n...and ${more} more. Call computer_observe to see the whole window.` : ""}`);
+      parts.push(`What changed in window ${id} (+ appeared, - went, ~ changed):\n${shown.map((change) => change.text).join("\n")}${more ? `\n...and ${more} more. computer_observe shows the whole window.` : ""}`);
     }
     const retitled = after.window.title !== before.window.title;
     if (retitled) parts.push(`The window's title is now "${after.window.title}".`);
@@ -2682,7 +2685,7 @@ export class Computer {
     if (after.partial) parts.push(`${cutShort(after.partial)}, so this may miss changes.`);
     if (read.moved) parts.push(read.moved);
     if (read.dropped) parts.push(`Window ${id} changed size, so your last image of it no longer applies.`);
-    hints.push(`Call computer_observe with window ${id} for the whole tree.`);
+    hints.push(`computer_observe with window ${id} gives the whole tree.`);
     if (after.dialogs.length) hints.push("Observe a dialog by its window ID to act in it.");
     return { parts, hints, changed, after };
   }
@@ -2691,8 +2694,8 @@ export class Computer {
   async #gone(use: Use, window: WindowInfo): Promise<Changes> {
     const now = await this.#listWindows(use).catch(() => null);
     const next = [...(now?.values() ?? [])].filter((other) => other.pid === window.pid && other.id !== window.id && other.width > 1 && other.height > 1).sort((a, b) => b.z - a.z)[0];
-    if (!next) return { parts: [`Window ${window.id} closed.`], hints: ["Call computer_windows to see the windows open now."], changed: true, after: null };
-    return { parts: [`Window ${window.id} closed. Its app's ${windowLine(next)}, is open.`], hints: [`Call computer_observe with window ${next.id} to read it.`], changed: true, after: null };
+    if (!next) return { parts: [`Window ${window.id} closed.`], hints: ["computer_windows lists the windows open now."], changed: true, after: null };
+    return { parts: [`Window ${window.id} closed. Its app's ${windowLine(next)}, is open.`], hints: [`computer_observe with window ${next.id} reads it.`], changed: true, after: null };
   }
 
   /**
@@ -2745,7 +2748,7 @@ export class Computer {
   #closed(state: BoxState, popup: Popup): ComputerError {
     this.#lost(state, popup.window.id);
     const what = popup.what ? `, ${popup.what},` : "";
-    return new ComputerError("stale", `Window ${popup.window.id}${what} has closed.`, "Call computer_windows to see the windows open now.");
+    return new ComputerError("stale", `Window ${popup.window.id}${what} has closed.`, "computer_windows lists the windows open now.");
   }
 
   /**
@@ -2800,7 +2803,7 @@ export class Computer {
       try {
         return await this.#settleOnce({ ...use, signal: AbortSignal.timeout(WALK_MS + 2_000) }, watch, cause);
       } catch (again) {
-        const failed = unread(again, 'Call computer_screenshot with window "desktop" to see the desktop now.');
+        const failed = unread(again, 'computer_screenshot with window "desktop" shows the desktop now.');
         return { parts: failed.parts, hints: failed.hints };
       }
     }
@@ -2839,7 +2842,7 @@ export class Computer {
     } catch (error) {
       if (use.signal?.aborted) throw error;
       // The action was done: say so, not that nothing was.
-      const failed = unread(error, 'Call computer_screenshot with window "desktop" to see the desktop now.');
+      const failed = unread(error, 'computer_screenshot with window "desktop" shows the desktop now.');
       return { parts: failed.parts, hints: failed.hints };
     }
     if (inside?.changed && inside.after) {
@@ -2849,19 +2852,19 @@ export class Computer {
     if (listed.length) {
       const shown = listed.slice(0, CHANGES_MAX_LINES);
       const more = listed.length - shown.length;
-      parts.push(`Windows that changed (+ opened, - closed, ~ changed):\n${shown.join("\n")}${more ? `\n...and ${more} more. Call computer_windows to see them all.` : ""}`);
+      parts.push(`Windows that changed (+ opened, - closed, ~ changed):\n${shown.join("\n")}${more ? `\n...and ${more} more. computer_windows lists them all.` : ""}`);
       const opened = [...now.values()].filter((window) => !watch.windows.has(window.id) && window.width > 1 && window.height > 1).sort((a, b) => b.z - a.z);
-      if (opened.length) hints.push(`Call computer_observe with window ${opened[0]!.id} to read it.`);
+      if (opened.length) hints.push(`computer_observe with window ${opened[0]!.id} reads it.`);
     }
     if (!parts.length) {
       const under = watch.under;
       if (under && !watch.tree && use.state.large.has(under.id)) {
         parts.push(`No window opened, closed or changed. ${PRODUCT} did not read the tree of window ${under.id}, which is under that point, as it is too large to read quickly.`);
-        hints.push(`Call computer_observe with window ${under.id} to see what changed in it, or computer_screenshot with window "desktop".`);
+        hints.push(`computer_observe with window ${under.id} shows what changed in it, and computer_screenshot with window "desktop" shows the desktop.`);
       } else {
         const tree = watch.tree ? ` and nothing changed in the tree of window ${watch.tree.window.id}, which is under that point` : "";
         parts.push(`No window opened, closed or changed${tree}. Anything else that changed shows only in pixels.`);
-        hints.push('Call computer_screenshot with window "desktop" to see the desktop now.');
+        hints.push('computer_screenshot with window "desktop" shows the desktop now.');
       }
     }
     return { parts, hints };
@@ -2888,7 +2891,7 @@ export class Computer {
       const what = state.popups.get(id)?.what;
       if (what) {
         parts.push(`Closed ${what} (window ${id}).`);
-        hints.push(`Call computer_observe with window ${open.over} to read the window it was open over.`);
+        hints.push(`computer_observe with window ${open.over} reads the window it was open over.`);
       }
       this.#lost(state, id);
     }
@@ -2909,7 +2912,7 @@ export class Computer {
       }
       if (!snapshot) {
         parts.push(`${opened}, whose items ${PRODUCT} cannot read.`);
-        hints.push('Call computer_screenshot with window "desktop" to see it, then click its items by pixels.');
+        hints.push('computer_screenshot with window "desktop" shows it, and computer_act clicks its items by pixels.');
         continue;
       }
       const indent = Math.min(...snapshot.lines.map((line) => /^ */.exec(line.text)![0].length));
@@ -2917,7 +2920,7 @@ export class Computer {
       this.#show(state, lines.map((line) => line.element));
       const shown = lines.map((line) => line.text.slice(indent));
       const more = snapshot.lines.length - shown.length;
-      parts.push(`${opened}:\n${shown.join("\n")}${more ? `\n...and ${more} more. Call computer_observe with window ${id} to see them all.` : ""}`);
+      parts.push(`${opened}:\n${shown.join("\n")}${more ? `\n...and ${more} more. computer_observe with window ${id} shows them all.` : ""}`);
       hints.push(`Act on its items by reference. To close it, press Escape with computer_type and window ${id}.`);
     }
     return { parts, hints };

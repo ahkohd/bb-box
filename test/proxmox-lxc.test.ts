@@ -17,6 +17,7 @@ import { quote } from "../src/transports/process.ts";
 import { proxmoxLxcDriver } from "../src/backends/proxmox-lxc/index.ts";
 import { judgeGpuHelper, parseGpuHelper } from "../src/backends/proxmox-lxc/gpu-helper.ts";
 import { FAKE_TOKEN, FakeProxmox, TOKEN_ROLE } from "./fake-proxmox.ts";
+import { factsOnly } from "../src/core/advice.ts";
 import { CARD_A, CARD_B, FakeNode, REPORT_VMID, cardLines, marker } from "./gpu-helper/node.ts";
 import { FAKE_SSH_BINARY, MemoryStorage, fakeSsh, lxcConfig, lxcWarm, tempDir, testContext } from "./helpers.ts";
 
@@ -465,9 +466,10 @@ test("a desktop goes to a GPU with room, and is refused at once while every GPU 
   assert.equal(full.hosts[0]!.ok, false);
   assert.equal(
     full.message,
-    "Every GPU on pve had less than the 384 MiB free a desktop needs, 1 minute ago: gpu-a 103 MiB, gpu-b 21 MiB. " +
-      "Use a linux-desktop-cpu box, whose desktop runs without a GPU, or try again in 4 minutes.",
+    "Every GPU on pve had less than the 384 MiB free a desktop needs, 1 minute ago: gpu-a 103 MiB, gpu-b 21 MiB. BB Box counts them full for 4 more minutes. " +
+      "Use a linux-desktop-cpu box, whose desktop runs without a GPU, or try again then.",
   );
+  assert.match(factsOnly(full.message!), /BB Box counts them full for 4 more minutes\. Use a linux-desktop-cpu box, whose desktop runs without a GPU\.$/, "an agent reads when the refusal ends (126)");
   assert.equal((await backend.capacity("linux-desktop-cpu", sized("linux-desktop-cpu"), waiting(), signal())).ok, true, "CPU desktops use no GPU");
   const warn = await gpuCheck(backend, "gpu-b");
   assert.equal(warn?.status, "warn");
@@ -491,7 +493,7 @@ test("readings of full GPUs stand for 5 minutes, and a new instance keeps them (
   const full = await backend.capacity("linux-desktop", sized("linux-desktop"), waiting(), signal());
   assert.equal(
     full.message,
-    "The GPU on pve had less than the 384 MiB free a desktop needs, just now: gpu-a 103 MiB. Free memory on a GPU, or try again in 5 minutes.",
+    "The GPU on pve had less than the 384 MiB free a desktop needs, just now: gpu-a 103 MiB. BB Box counts it full for 5 more minutes. Free memory on a GPU, or try again then.",
   );
   now += 5 * 60_000;
   const later = await backend.capacity("linux-desktop", sized("linux-desktop"), waiting(), signal());
@@ -551,8 +553,8 @@ test("a GPU the host reports has room again as soon as the host says so, and rea
   const full = await backend.capacity("linux-desktop", sized("linux-desktop"), waiting(), signal());
   assert.equal(
     full.message,
-    `Every GPU on pve had less than the 384 MiB free a desktop needs, just now: ${UUID_A} 103 MiB, 0000:02:00.0 21 MiB. ` +
-      "Use a linux-desktop-cpu box, whose desktop runs without a GPU, or try again in 1 minute.",
+    `Every GPU on pve had less than the 384 MiB free a desktop needs, just now: ${UUID_A} 103 MiB, 0000:02:00.0 21 MiB. BB Box counts them full for 1 more minute. ` +
+      "Use a linux-desktop-cpu box, whose desktop runs without a GPU, or try again then.",
   );
   assert.deepEqual(
     full.hosts[0]!.limits.filter((limit) => limit.resource === "gpu-memory"),

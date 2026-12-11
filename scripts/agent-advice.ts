@@ -22,13 +22,26 @@ const AGENT_PARAMETER = /^(?:agentMessage|agent|hint)$/;
 const AGENT_PROPERTY = /^(?:agent|agentMessage|agentProblem|agentWords|agentError|hint|hints)$/;
 const AGENT_VARIABLE = /^(?:[A-Z_]*HINTS|hints?)$/;
 const AGENT_FUNCTION = /^agent[A-Z]|ForAgent$/;
-const AGENT_CONDITION = /(?:audience|to|for|reader)\s*===\s*"agent"|\bforAgent\b/;
+const AGENT_CONDITION = /(?:audience|to|for|reader|\.is)\s*===\s*"agent"|\bforAgent\b/;
+const TELLS_A_THREAD = /^(?:tell|tellThread)$/;
 const PLACEHOLDER = "{}";
 const DEVICE_SERVER_WORDS_AGENTS_READ_THROUGH_FACTS_ONLY = new Set(["PERSON_HAS_CONTROL_WORDS"]);
 
 interface Source {
   readonly file: string;
   readonly tree: ts.SourceFile;
+  readonly imported: ReadonlySet<string>;
+}
+
+const ADVICE_PATTERNS_FILE = "src/core/advice.ts";
+
+function importedNames(tree: ts.SourceFile): Set<string> {
+  const names = new Set<string>();
+  for (const statement of tree.statements) {
+    const bindings = ts.isImportDeclaration(statement) ? statement.importClause?.namedBindings : undefined;
+    if (bindings && ts.isNamedImports(bindings)) for (const element of bindings.elements) names.add(element.name.text);
+  }
+  return names;
 }
 
 function sourceFiles(): string[] {
@@ -129,13 +142,15 @@ function topLevelNames(sources: readonly Source[]): Map<string, Named[]> {
 }
 
 function resolve(names: Map<string, Named[]>, name: string, from: Source): Named | undefined {
-  const all = names.get(name) ?? [];
-  const constants = all.filter((named) => !named.helper);
-  return all.find((named) => named.source === from) ?? (constants.length === 1 ? constants[0] : undefined);
+  const all = (names.get(name) ?? []).filter((named) => named.source.file !== ADVICE_PATTERNS_FILE);
+  return all.find((named) => named.source === from) ?? (from.imported.has(name) && all.length === 1 ? all[0] : undefined);
 }
 
 export function agentTexts(): AgentText[] {
-  const sources: Source[] = sourceFiles().map((file) => ({ file, tree: ts.createSourceFile(file, readFileSync(join(ROOT, file), "utf8"), ts.ScriptTarget.Latest, true) }));
+  const sources: Source[] = sourceFiles().map((file) => {
+    const tree = ts.createSourceFile(file, readFileSync(join(ROOT, file), "utf8"), ts.ScriptTarget.Latest, true);
+    return { file, tree, imported: importedNames(tree) };
+  });
   const agentArgument = agentArguments(sources);
   const names = topLevelNames(sources);
   const found = new Map<string, AgentText>();
@@ -157,6 +172,7 @@ export function agentTexts(): AgentText[] {
     walk(source.tree, (node) => {
       if (wholeFile && textOf(node) !== null) take(source, node, "agent tool");
       else if (ts.isCallExpression(node) && calledName(node) === "next") take(source, node, "Next: line");
+      else if (ts.isCallExpression(node) && TELLS_A_THREAD.test(calledName(node) ?? "")) take(source, node, "message to a thread");
       else if (ts.isNewExpression(node) && node.arguments) {
         const at = agentArgument.get(calledName(node) ?? "");
         const said = at === undefined ? undefined : node.arguments[at];

@@ -809,7 +809,10 @@ test("the gap between asking the provider and recording its task: an accepted ta
   const state = world();
   const box = await readyBox(state);
   state.provider.submit = "answer-lost";
-  assert.equal((await rejection(state.snapshots.take(COMMAND, box, standing(box), { name: "accepted" }))).code, "unreachable");
+  const unconfirmed = await rejection(state.snapshots.take(COMMAND, box, standing(box), { name: "accepted" }));
+  assert.equal(unconfirmed.code, "unreachable");
+  assert.match(unconfirmed.message, /; bb box snapshot list says how it ended\.$/, "a person reads the command");
+  assert.match(unconfirmed.agentMessage ?? "", /; box_snapshots says how it ended\.$/, "an agent reads the tool (126)");
   const accepted = state.store.records()[0]!;
   assert.equal(accepted.state, "taking");
   assert.equal(state.store.unsettled()[0]?.step, "submitting");

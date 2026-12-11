@@ -68,7 +68,7 @@ export async function startDeviceRecording(deps: DeviceRecordDeps, box: BoxRecor
   if (!ready.ok) return { ok: false, text: ready.text };
   const answer = await deps.record({ type: "record", to: "start", position });
   if (!answer.ok) {
-    const words = answer.error.code === "busy" ? `Box ${box.name}'s device is recording already. Call box_record with box "${box.name}" and action "stop" for its clip.` : `Recording box ${box.name}'s device did not start: ${answer.error.words}`;
+    const words = answer.error.code === "busy" ? `Box ${box.name}'s device is recording already. box_record with box "${box.name}" and action "stop" gives its clip.` : `Recording box ${box.name}'s device did not start: ${answer.error.words}`;
     return { ok: false, text: words };
   }
   return { ok: true, text: `Recording box ${box.name}'s device, ${modelWords(box)}, for at most ${RECORD_LIMIT_S / 60} minutes. Only the device's own screen is recorded, in its frame, with no viewer needed.${fetchedWords(ready.said)}` };

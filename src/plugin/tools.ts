@@ -1,3 +1,4 @@
+import { factsOnly } from "../core/advice.ts";
 import { byAgent } from "../core/box-log.ts";
 import { mayReadEvent, type Caller, type Standing } from "../core/snapshot.ts";
 import { inSlot, noDesktopRefusal, SHARED_MACOS_WORDS } from "../core/device-host.ts";
@@ -102,6 +103,10 @@ function withHint(said: string, hint: string): string {
 export function failure(error: unknown, action: string): PluginAgentToolResult {
   const hint = error instanceof BoxError ? (HINTS[error.code] ?? NO_HINT) : "box_status gives the box's state.";
   return { content: [{ type: "text", text: agentErrorText(error, action, hint) }], isError: true };
+}
+
+function withoutStop(text: string): string {
+  return text.replace(/[.!?]+$/, "");
 }
 
 export function seenByAgent(box: BoxRecord): BoxRecord {
@@ -529,8 +534,8 @@ export function resizeGpuParameter(wholeCards: boolean) {
     .optional()
     .describe(
       wholeCards
-        ? "The box's GPU: none, shared, one card other boxes may share, or whole, its card to itself, where this install has whole cards on. Left out, the GPU stays as it is. Shared and whole switch live where the box's card allows; adding a GPU, removing it or moving the box to another card restarts it on Proxmox LXC and cannot be done on Docker. A box with no NVIDIA userspace for the host's driver gets it installed in the same restart, about 60 s more, and a linux-desktop-cpu box becomes a GPU desktop, linux-desktop. A stopped box stays stopped. Call with check true first: the answer says what would change, and a resize whose plan changed since that check is refused, saying what changed. box_list says what each provider can change."
-        : "The box's GPU: none, or shared, one card other boxes may share. Left out, the GPU stays as it is. Adding a GPU or removing it restarts the box on Proxmox LXC and cannot be done on Docker. A box with no NVIDIA userspace for the host's driver gets it installed in the same restart, about 60 s more, and a linux-desktop-cpu box becomes a GPU desktop, linux-desktop. A stopped box stays stopped. Call with check true first: the answer says what would change, and a resize whose plan changed since that check is refused, saying what changed. box_list says what each provider can change.",
+        ? "The box's GPU: none, shared, one card other boxes may share, or whole, its card to itself, where this install has whole cards on. Left out, the GPU stays as it is. Shared and whole switch live where the box's card allows; adding a GPU, removing it or moving the box to another card restarts it on Proxmox LXC and cannot be done on Docker. A box with no NVIDIA userspace for the host's driver gets it installed in the same restart, about 60 s more, and a linux-desktop-cpu box becomes a GPU desktop, linux-desktop. A stopped box stays stopped. With check true, the answer says what would change and changes nothing, and a resize whose plan changed since that check is refused, saying what changed. box_list says what each provider can change."
+        : "The box's GPU: none, or shared, one card other boxes may share. Left out, the GPU stays as it is. Adding a GPU or removing it restarts the box on Proxmox LXC and cannot be done on Docker. A box with no NVIDIA userspace for the host's driver gets it installed in the same restart, about 60 s more, and a linux-desktop-cpu box becomes a GPU desktop, linux-desktop. A stopped box stays stopped. With check true, the answer says what would change and changes nothing, and a resize whose plan changed since that check is refused, saying what changed. box_list says what each provider can change.",
     );
 }
 
@@ -768,7 +773,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         );
         const kindsSet = app.kindsSet(audience);
         if (kindsSet.length) lines.push(`Providers that make only some kinds:\n${kindsSet.map((backend) => `- ${kindsSetForAgent(backend.name, backend.kinds)}`).join("\n")}`);
-        if (withheld.length) lines.push(`Kinds you cannot acquire now:\n${withheld.map((kind) => `- ${kind.kind}: ${kind.label}. ${kind.words}`).join("\n")}`);
+        if (withheld.length) lines.push(`Kinds you cannot acquire now:\n${withheld.map((kind) => `- ${kind.kind}: ${kind.label}. ${factsOnly(kind.words)}`).join("\n")}`);
         const hints = list.length
           ? ["box_status gives a box's details.", "box_acquire gets another box, at a preset or a custom size."]
           : ["box_acquire gets a box, at a preset or a custom size."];
@@ -963,7 +968,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
   registerTool({
     name: "box_copy",
     description:
-      `Copy one file, of any size, between this thread's workspace or its storage folder ($BB_THREAD_STORAGE) and a box. Every copy's size and SHA-256 are checked at both ends, and one that does not match fails. A file over 16 MiB streams through ${PRODUCT}'s worker on the thread's machine. A relative path on this side is under the workspace; a path under the storage folder, absolute or starting with $BB_THREAD_STORAGE/, is there. A relative box path, or one starting with ~/, is under the box user's home. Tar a directory first.`,
+      `Copy one file, of any size, between this thread's workspace or its storage folder ($BB_THREAD_STORAGE) and a box. Every copy's size and SHA-256 are checked at both ends, and one that does not match fails. A file over 16 MiB streams through ${PRODUCT}'s worker on the thread's machine. A relative path on this side is under the workspace; a path under the storage folder, absolute or starting with $BB_THREAD_STORAGE/, is there. A relative box path, or one starting with ~/, is under the box user's home. It copies one file: a directory goes as a tar file.`,
     presentation: { label: { pending: "Copying a file", completed: "Copied a file" } },
     parameters: z.object({
       box: boxParam,
@@ -1047,7 +1052,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
   registerTool({
     name: "box_record",
     description:
-      `Record a desktop box's screen, to show your work in the thread as a short video (059). start begins recording and returns at once: then do what the video should show, with the computer tools and box_run. While recording, step captions what you test next ("It keeps the draft when saving fails"), and result gives its outcome with passed true or false ("Draft kept; no error toast"); both are burned into the clip and listed as chapters, at the top of the video, or at the bottom with position "bottom" at start, which suits a check near the top of the screen, such as a menu bar or a window's title. A step whose captions would cover more of what changes during it than the other side would has them on the other side. A cut still stretch shows "▶▶ 18 s later" in a corner, and a faster clip its speed. The clip draws a larger pointer that glides to each click, a ring where each click lands, a pill for each shortcut or special key and one "Typing" pill for typing into an element by its ref, never the text typed; nothing shows for a password, or for typing whose field ${PRODUCT} cannot tell, as into a window, single keys, or a person's typing. It zooms in gently where you click, drag and type by ref, and shows the screen inset on a plain background (073): zoom false or frame false at stop turns either off. stop ends it and makes the clip in this thread's storage folder, with a page that plays it in the thread. Idle stretches, where nothing moves but a blinking caret or a clock, are cut to half a second unless stills is "keep", so do not pause between steps for the viewer. A recording ends by itself after ${RECORD_LIMIT_S / 60} minutes, and stop still gives its clip. Linux desktops, on X11 and Wayland, macOS and Windows desktops. On an ios or android box it records the device's own screen, not the host's: the device in its frame, turning as it turns, with touches shown as circles and the captions in a band above or below it; a stretch the device or its server lost is captioned in the clip. The clip is made in the box with ffmpeg: where the box has none fit for a clip, as on an Android box or an iOS box on a shared Namespace Mac, start first fetches ${PRODUCT}'s pinned ffmpeg into the box user's home, about 10 s once per box, or says why it cannot.`,
+      `Record a desktop box's screen, to show your work in the thread as a short video (059). start begins recording and returns at once: then do what the video should show, with the computer tools and box_run. While recording, step captions what you test next ("It keeps the draft when saving fails"), and result gives its outcome with passed true or false ("Draft kept; no error toast"); both are burned into the clip and listed as chapters, at the top of the video, or at the bottom with position "bottom" at start, which suits a check near the top of the screen, such as a menu bar or a window's title. A step whose captions would cover more of what changes during it than the other side would has them on the other side. A cut still stretch shows "▶▶ 18 s later" in a corner, and a faster clip its speed. The clip draws a larger pointer that glides to each click, a ring where each click lands, a pill for each shortcut or special key and one "Typing" pill for typing into an element by its ref, never the text typed; nothing shows for a password, or for typing whose field ${PRODUCT} cannot tell, as into a window, single keys, or a person's typing. It zooms in gently where you click, drag and type by ref, and shows the screen inset on a plain background (073): zoom false or frame false at stop turns either off. stop ends it and makes the clip in this thread's storage folder, with a page that plays it in the thread. Idle stretches, where nothing moves but a blinking caret or a clock, are cut to half a second unless stills is "keep", so a pause between steps does not reach the viewer. A recording ends by itself after ${RECORD_LIMIT_S / 60} minutes, and stop still gives its clip. Linux desktops, on X11 and Wayland, macOS and Windows desktops. On an ios or android box it records the device's own screen, not the host's: the device in its frame, turning as it turns, with touches shown as circles and the captions in a band above or below it; a stretch the device or its server lost is captioned in the clip. The clip is made in the box with ffmpeg: where the box has none fit for a clip, as on an Android box or an iOS box on a shared Namespace Mac, start first fetches ${PRODUCT}'s pinned ffmpeg into the box user's home, about 10 s once per box, or says why it cannot.`,
     presentation: { label: { pending: "Recording the screen", completed: "Recorded the screen" } },
     parameters: z.object({
       box: boxParam,
@@ -1340,7 +1345,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const idle = await app.checkInUse(box, "Releasing");
         const left = await boxes.release(id, box.id, "its thread released it with box_release", byAgent(id));
         if (left) {
-          return `Box ${box.name} is still being released: ${left.error ?? "the backend has not finished"}. ${PRODUCT} keeps releasing it in the background.`;
+          return `Box ${box.name} is still being released: ${withoutStop(left.error === null ? "the backend has not finished" : factsOnly(left.error))}. ${PRODUCT} keeps releasing it in the background.`;
         }
         return `Released box ${box.name}.${idleWords(idle, false)}`;
       } catch (error) {

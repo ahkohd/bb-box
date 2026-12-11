@@ -7,6 +7,7 @@ import type { BoxIdentity, Guest } from "../src/backends/types.ts";
 import type { BoxRecord } from "../src/core/boxes.ts";
 import type { Caller, SnapshotRecord } from "../src/core/snapshot.ts";
 import { COMMAND, DAY, THREAD, armedWorld, flushing, readyBox, rejection, standing, world, type World } from "./snapshot-world.ts";
+import { adviceIn } from "../src/core/advice.ts";
 
 const AGENT: Caller = { is: "agent", threadId: THREAD };
 
@@ -178,7 +179,8 @@ test("G5: the guard refuses a box threads run on for everyone, and while a perso
   const person = await rejection(state.snapshots.restore(COMMAND, box, standing(box), "one"));
   assert.match(person.message, /would end what is on it now: a person holds control of its desktop; 2 BB terminals are open on it\. Restore anyway with --force\. BB Box changed nothing\.$/);
   const agent = await rejection(state.snapshots.restore(AGENT, box, standing(box), "one"));
-  assert.match(agent.message, /Ask the person to end it first, or to restore the box themselves\./);
+  assert.match(agent.message, /would end what is on it now: a person holds control of its desktop; 2 BB terminals are open on it\. BB Box changed nothing\.$/);
+  assert.deepEqual(adviceIn(agent.message), []);
   assert.equal((await rejection(state.snapshots.restore(AGENT, box, standing(box), "one", { force: true }))).code, "not_owner");
   state.guard = { threads: [], threadsUnread: null, control: false, terminals: null };
   const unknownTerminal = (await rejection(state.snapshots.restore(COMMAND, box, standing(box), "one"))).message;

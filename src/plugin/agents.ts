@@ -45,7 +45,9 @@ export async function agentFor(sdk: AgentSdk, threadId: string, hostId: string, 
   if (known.length === 0) return {};
   if (!known.some(([, cli]) => cli.installed)) {
     const missing = known.map(([, cli]) => `${cli.displayName} (${cli.executableName})`).join(", ");
-    throw new BoxError("unsupported", `A thread cannot run on box ${box}: it has none of the agent CLIs BB runs threads with: ${missing}.`);
+    const said = `A thread cannot run on box ${box}: it has none of the agent CLIs BB runs threads with: ${missing}.`;
+    const words = { person: `${said} Install one there, then start the thread again.`, agent: said };
+    throw new BoxError("unsupported", words.person, words.agent);
   }
   const providerId = (await sdk.threads.get({ threadId }).catch(() => null))?.providerId;
   // The parent's CLI missing on the box, or the parent's unknown: one the box has, with its CLI's default model.

@@ -330,7 +330,7 @@ test("071 unit 10: a GPU desktop whose display does not come up on the GPU after
   assert.equal(answer.box.userspaceUpdate?.state, "failed");
   assert.equal(answer.box.userspaceUpdate?.step, "check");
   assert.match(resizeText(answer, false, "person"), new RegExp(`^BB Box installed NVIDIA's userspace 580\\.142 in it, where it had none, before the restart, but its check after the restart failed: its desktop came up on the CPU \\(no NVIDIA device nodes\\)\\. Update it again: bb box gpu update ${box.name} --thread ${THREAD}$`, "m"));
-  assert.match(resizeText(answer, false, "agent"), /but its check after the restart failed: its desktop came up on the CPU \(no NVIDIA device nodes\)\. A person can update it again\.$/m);
+  assert.match(resizeText(answer, false, "agent"), /but its check after the restart failed: its desktop came up on the CPU \(no NVIDIA device nodes\)\. No agent tool updates it again\.$/m);
 });
 
 test("071 unit 10: a linux-desktop-cpu box is refused a GPU, with words for each audience, where its backend offers no GPU desktop", async () => {
@@ -339,7 +339,7 @@ test("071 unit 10: a linux-desktop-cpu box is refused a GPU, with words for each
   const refused = await rejectionOf(state.boxes.resize(THREAD, box.id, { gpu: "shared" }, { restart: true }));
   assert.equal(refused.code, "unsupported");
   assert.equal(refused.message, `Not resized: Fake host offers no linux-desktop box with a GPU, so box ${box.name}, a desktop drawn by the CPU, cannot become a GPU desktop there. List a GPU desktop template in BB Box's settings, or make a new linux-desktop box with a GPU. BB Box changed nothing.`);
-  assert.equal(refused.agentMessage, `Not resized: Fake host offers no linux-desktop box with a GPU, so box ${box.name}, a desktop drawn by the CPU, cannot become a GPU desktop there. Acquire a linux-desktop box with the GPU it needs. BB Box changed nothing.`);
+  assert.equal(refused.agentMessage, `Not resized: Fake host offers no linux-desktop box with a GPU, so box ${box.name}, a desktop drawn by the CPU, cannot become a GPU desktop there. box_list says which providers make linux-desktop boxes with a GPU. BB Box changed nothing.`);
   assert.deepEqual(state.backend.kindsAsked, [], "the backend is not asked");
   assert.equal((await state.boxes.find(box.id))!.kind, "linux-desktop-cpu");
 });

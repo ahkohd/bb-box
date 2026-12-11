@@ -15,7 +15,7 @@ import { PRODUCT } from "../brand.ts";
 
 const INSTRUCTIONS =
   `${PRODUCT} computer use: to use the apps on a desktop box, get a window ID from computer_windows or computer_launch, read the window with computer_observe, ` +
-  "then act with computer_act or computer_type, giving an element's reference such as e12. Each action says what changed, so observe again only to see the whole window. " +
+  "then act with computer_act or computer_type, giving an element's reference such as e12. Each action says what changed; computer_observe shows the whole window. " +
   "An action that opens a menu or popup says so, with its items' references; press keys in it with its window ID, or window \"desktop\". " +
   "Use computer_screenshot when appearance matters, and give pixels only from your latest image. " +
   "When a tool says a person has taken control of the desktop, stop using the computer tools until they hand it back. " +
@@ -163,7 +163,7 @@ export function registerComputerTools(bb: BbPluginApi, app: BbBox): void {
     name: "computer_type",
     description:
       "Type text, or press a key or chord such as Escape, Return, Tab, ctrl+a or ctrl+shift+t, into an element by its reference, or into the focused element of a window. " +
-      "On a device box, text a US keyboard has goes as keys and the rest as one paste; cmd is the Command key on iOS, and ctrl+a selects all on Android, where ctrl+v pastes nothing in Chrome: send the text instead. On a device, text into an element waits after the tap that focuses it, up to 5 s, until a field has the focus and its keyboard shows. " +
+      "On a device box, text a US keyboard has goes as keys and the rest as one paste; cmd is the Command key on iOS, and ctrl+a selects all on Android, where ctrl+v pastes nothing in Chrome, but text sent with computer_type arrives. On a device, text into an element waits after the tap that focuses it, up to 5 s, until a field has the focus and its keyboard shows. " +
       'For an open menu or popup, give its window ID, or window "desktop" for whatever has the focus. Says what the element reads afterwards.',
     presentation: { label: { pending: "Typing", completed: "Typed" } },
     parameters: z.object({

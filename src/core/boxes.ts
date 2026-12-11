@@ -461,7 +461,7 @@ function gpuFixedWords(box: BoxRecord): [string, string] {
 
 function noGpuDesktopWords(box: BoxRecord, kind: string): [string, string] {
   const said = `${box.backendLabel} offers no ${kind} box with a GPU, so box ${box.name}, a desktop drawn by the CPU, cannot become a GPU desktop there`;
-  return [`Not resized: ${said}. List a GPU desktop template in BB Box's settings, or make a new ${kind} box with a GPU. ${PRODUCT} changed nothing.`, `Not resized: ${said}. Acquire a ${kind} box with the GPU it needs. ${PRODUCT} changed nothing.`];
+  return [`Not resized: ${said}. List a GPU desktop template in BB Box's settings, or make a new ${kind} box with a GPU. ${PRODUCT} changed nothing.`, `Not resized: ${said}. box_list says which providers make ${kind} boxes with a GPU. ${PRODUCT} changed nothing.`];
 }
 
 function sizeAndGpuWords(size: BoxSize, withGpuPart: boolean): string {
@@ -893,7 +893,9 @@ export function usersMachineRefusal(box: Pick<BoxRecord, "name">): BoxError {
   return new BoxError("not_owner", words, words);
 }
 
-const RELEASE_AND_ACQUIRE = `box_release removes it.`;
+const RELEASE_AND_ACQUIRE = "Release it and acquire another.";
+
+const RELEASE_REMOVES_IT = "box_release removes it.";
 
 const FROM_THE_USERS_MACHINES = [
   USERS_MACHINE_WARNING,
@@ -1106,7 +1108,7 @@ export function endingWords(box: Pick<BoxRecord, "name" | "kindLabel" | "backend
   const at = new Date(endsAt).toISOString().slice(11, 16);
   return [
     `Box ${box.name} (${box.kindLabel}) ends at ${at} UTC, in ${minutes} minutes: ${box.backendLabel} does not let a machine live longer, and ${PRODUCT} cannot extend it.`,
-    `Everything on it goes then. Copy out what you need before that, with box_copy, and push work in progress. If you still need a box after that, ask for a new one with box_acquire.`,
+    `Everything on it goes then, and work not pushed or copied out goes with it. box_copy copies files out of it, and box_acquire makes a new box.`,
   ].join(" ");
 }
 
@@ -1194,13 +1196,13 @@ export function describeError(error: unknown, action: string): string {
 
 export function describeErrorForAgent(error: unknown, action: string): string {
   const words = agentMessageOf(error);
-  if (words === null) return factsOnly(describeError(error, action));
-  return factsOnly(error instanceof BackendError || error instanceof BoxError || error instanceof TransportError ? words : `${action} failed: ${words}`);
+  const said = words === null ? describeError(error, action) : error instanceof BackendError || error instanceof BoxError || error instanceof TransportError ? words : `${action} failed: ${words}`;
+  return factsOnly(said, `${action} was refused.`);
 }
 
 export function errorForAgent(box: Pick<BoxRecord, "error" | "agentError">): string | null {
   const words = box.agentError && box.agentError.of === box.error ? box.agentError.words : box.error;
-  return words === null ? null : factsOnly(words);
+  return words === null ? null : factsOnly(words, "It failed.");
 }
 
 function hoursWords(ms: number): string {
@@ -1719,7 +1721,7 @@ export class Boxes {
         const withheld = await Promise.race([ask(kind, reading).catch(() => [] as const), stillReading]);
         if (offered().has(kind)) return null;
         const label = KIND_INFO[kind]?.label ?? kind;
-        if (withheld === null) return { kind, label, words: `Being checked: ${PRODUCT} is still reading whether its backends can make them now. Call box_list again in a few seconds` };
+        if (withheld === null) return { kind, label, words: `Being checked: ${PRODUCT} asked its backends whether they can make them now, and none had answered ${waitMs / 1000} s later` };
         if (!withheld.length) return null;
         return { kind, label, words: `Not now: ${withheld.map((offer) => `${this.#providerName(offer.backend)} offers them, but not now: ${offer.why}`).join(" ")}` };
       }),
@@ -3000,7 +3002,7 @@ export class Boxes {
     }
     const kind = everywhere[0]!.kind.id;
     const others = everywhere.filter((candidate) => !input.named!.ids.has(candidate.backend.id)).map((candidate) => this.#providerName(candidate.backend));
-    throw new BoxError("no_capacity", `${reasons.join(" ")}${others.length ? ` ${kind} also comes from ${others.join(", ")}.` : ""} Leave "on" out for the first with room.`);
+    throw new BoxError("no_capacity", `${reasons.join(" ")}${others.length ? ` ${kind} also comes from ${others.join(", ")}. Leave "on" out for the first with room.` : ""}`);
   }
 
   /** The first backend with room for a box of the kind and size, and still the features asked for, or the reasons none has. */
@@ -4674,7 +4676,7 @@ export class Boxes {
   #require(box: BoxRecord, state: BoxState): void {
     if (box.restoring && box.state !== "releasing") throw new BoxError("not_ready", restoringWords(box, box.restoring));
     if (box.state === state && box.guest) return;
-    const reasons: Record<BoxState, string> = {
+    const reasons = (deadBoxEnds: string): Record<BoxState, string> => ({
       acquiring: `Box ${box.name} is still being acquired. Check its status in a few seconds.`,
       starting: restarting(box)
         ? `Box ${box.name} is starting again. ${stopWords(box)} Check its status in a few seconds.`
@@ -4684,12 +4686,12 @@ export class Boxes {
       stopped: restarting(box)
         ? `Box ${box.name} is stopped. ${stopWords(box)} Check its status in a few seconds.`
         : `Box ${box.name} is stopped.${box.unrequestedStop ? ` ${stopWords(box)}` : ""} Start it first.`,
-      failed: `Box ${box.name} failed: ${box.error ?? "unknown error"} ${RELEASE_AND_ACQUIRE}`,
-      gone: `Box ${box.name} no longer exists at its provider. ${RELEASE_AND_ACQUIRE}`,
+      failed: `Box ${box.name} failed: ${box.error ?? "unknown error"} ${deadBoxEnds}`,
+      gone: `Box ${box.name} no longer exists at its provider. ${deadBoxEnds}`,
       releasing: `Box ${box.name} is being released.`,
-    };
-    const said = reasons[box.state];
-    throw new BoxError("not_ready", said, box.usersMachine && isDead(box) ? said.replace(RELEASE_AND_ACQUIRE, ONLY_THE_USER_RELEASES_USERS_MACHINE) : null);
+    });
+    const said = reasons(RELEASE_AND_ACQUIRE)[box.state];
+    throw new BoxError("not_ready", said, isDead(box) ? reasons(box.usersMachine ? ONLY_THE_USER_RELEASES_USERS_MACHINE : RELEASE_REMOVES_IT)[box.state] : null);
   }
 
   /** Reads the guest's power and updates the box to match. */

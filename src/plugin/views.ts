@@ -1,6 +1,7 @@
 // What the panel, the tools and the CLI show about boxes: plain JSON views
 // for the panel, and short text for agents. Nothing here holds a credential.
 
+import { TAKES_CONTROL_BACK } from "../core/computer.ts";
 import { PRODUCT } from "../brand.ts";
 import { providerName } from "../core/provider-name.ts";
 import { boxForm, driverLabel, providerFamily, type BackendStatus, type OfferedKind } from "../backends/index.ts";
@@ -596,7 +597,7 @@ export function deviceLines(box: BoxRecord, state: DeviceState | null, server: s
 function controlLine(owner: ControlView["owner"], controlled: "desktop" | "device"): string {
   const words: Record<ControlView["owner"], string> = {
     agent: "the agent",
-    human: `the user, in ${PRODUCT}'s panel, until they hand control back. computer_take_control takes it back, for when they ask for the work to go on`,
+    human: `the user, in ${PRODUCT}'s panel, until they hand control back. ${TAKES_CONTROL_BACK}`,
     none: "changing hands",
   };
   return `${controlled === "device" ? "Device" : "Desktop"} control: ${words[owner]}`;
@@ -1184,7 +1185,7 @@ function installsWords(driver: string, desktop: boolean): string {
 function installedWords(box: BoxRecord, installed: UserspaceInstalled, desktop: boolean, audience: "person" | "agent"): string {
   const over = installed.from === "none" ? "where it had none" : `over ${installed.from}`;
   if (installed.problem) {
-    const fix = audience === "agent" ? "A person can update it again." : `Update it again: bb box gpu update ${box.name}${box.threadId === OPERATOR ? " --machine" : ` --thread ${box.threadId}`}`;
+    const fix = audience === "agent" ? "No agent tool updates it again." : `Update it again: bb box gpu update ${box.name}${box.threadId === OPERATOR ? " --machine" : ` --thread ${box.threadId}`}`;
     return `${PRODUCT} installed NVIDIA's userspace ${installed.driver} in it, ${over}, before the restart, but its check after the restart failed: ${installed.problem.replace(/\.$/, "")}. ${fix}`;
   }
   const fact = box.guest?.facts?.find((candidate) => candidate.label === "GPU")?.value ?? "its card";

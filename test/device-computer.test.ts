@@ -459,7 +459,7 @@ describe("the computer tools on a device (063, 7.1)", () => {
     assert.deepEqual(device.inputs, [{ type: "tap", at: { x: 603, y: 176, generation: 1 } }], "below the bar and the island, where the row shows");
     await assert.rejects(
       computer.act(BOX, { action: "click", ref: refOf(text, /"General"/) }),
-      (error: unknown) => error instanceof ComputerError && /is covered by (heading "Settings"|generic element "Dynamic Island") where it is now/.test(error.message) && /^Scroll up/.test(error.hint ?? ""),
+      (error: unknown) => error instanceof ComputerError && /is covered by (heading "Settings"|generic element "Dynamic Island") where it is now/.test(error.message) && /^computer_act's scroll up brings it clear/.test(error.hint ?? ""),
     );
     assert.equal(device.inputs.length, 1);
   });

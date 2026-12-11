@@ -24,16 +24,18 @@ const SNAPSHOT_HINTS: Partial<Record<BoxErrorCode, string | null>> = {
   limit_reached: "box_snapshot_delete deletes a snapshot this thread took.",
   try_again: "This holds only for now, not for good. It can work once what it names changes, such as snapshots deleted or a task ended.",
   in_use: null,
-  not_owner: "A person in the thread can do it.",
+  not_owner: null,
   needs_yes: "box_restore asks for a yes in the thread with a form.",
   no_capacity: null,
   unsupported: "box_status says what the box can do: its Snapshots line says what its backend offers.",
 };
 
+const NO_SNAPSHOT_HINT = "";
+
 function snapshotFailure(error: unknown, action: string): PluginAgentToolResult {
   const hint = error instanceof BoxError ? SNAPSHOT_HINTS[error.code] : undefined;
-  if (!hint) return failure(error, action);
-  return { content: [{ type: "text", text: agentErrorText(error, action, hint) }], isError: true };
+  if (hint === undefined) return failure(error, action);
+  return { content: [{ type: "text", text: agentErrorText(error, action, hint ?? NO_SNAPSHOT_HINT) }], isError: true };
 }
 
 function agent(threadId: string): Caller {

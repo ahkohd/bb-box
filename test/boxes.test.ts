@@ -14,7 +14,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, ut
 import { userInfo } from "node:os";
 import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
-import { BoxError, Boxes, ChangedHands, OPERATOR, SPARES, changedHandsForPanel, errorForAgent, extraFeatures, machineName, resizingWords, restartSeconds, withDeviceChecked, type BoxRecord, type BoxesDeps, type SpareSettling, type ThreadLiveness } from "../src/core/boxes.ts";
+import { BoxError, Boxes, ChangedHands, OPERATOR, SPARES, changedHandsForPanel, describeError, describeErrorForAgent, errorForAgent, extraFeatures, machineName, resizingWords, restartSeconds, withDeviceChecked, type BoxRecord, type BoxesDeps, type SpareSettling, type ThreadLiveness } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import { ACCESS_CHECK_EXITS, DESKTOP_EXITS, JOBS_DIR, MAC_CLIPBOARD, MAC_LAUNCHER, WINDOWS_CLIPBOARD, accessCheck, accessSetup, accessSetupMs, clipboardCommands, command, envScript, jobScript, newJobId } from "../src/core/in-box.ts";
 import { READER_SOURCE, READER_TYPE } from "../src/core/windows-access.ts";
@@ -29,6 +29,7 @@ import { gpuPlanChangedWords, sameGpuPlan } from "../src/core/gpu.ts";
 import { inSlot, placementData, placementOf, SHARED_IOS_BY_DEFAULT, type SlotPlacement } from "../src/core/device-host.ts";
 import { placementText } from "../src/plugin/views.ts";
 import { BY_COMMAND, byAgent, type BoxEvent, type BoxLog } from "../src/core/box-log.ts";
+import { adviceIn } from "../src/core/advice.ts";
 
 const THREAD = "thr_one";
 
@@ -568,7 +569,7 @@ test("box details say who has control of a device box's device, and of a desktop
   const ios = showing([desktop, DEVICE_DISPLAY]);
   assert.match(boxDetail(android, { owner: "agent", holder: null }), /\nDevice control: the agent\n/);
   assert.match(boxDetail(ios, { owner: "agent", holder: null }), /\nDevice control: the agent\n/);
-  assert.match(boxDetail(android, { owner: "human", holder: null }), /\nDevice control: the user, in BB Box's panel, until they hand control back\. computer_take_control takes it back, for when they ask for the work to go on$/m);
+  assert.match(boxDetail(android, { owner: "human", holder: null }), /\nDevice control: the user, in BB Box's panel, until they hand control back\. computer_take_control takes control back, for when they ask for the work to go on or the thread makes clear they have finished\.$/m);
   assert.doesNotMatch(boxDetail(android, { owner: "agent", holder: null }), /Desktop control/);
   assert.match(boxDetail(showing([desktop]), { owner: "human", holder: null }), /\nDesktop control: the user, in BB Box's panel, until they hand control back\./);
 });
@@ -1559,7 +1560,8 @@ test("a box whose backend ends it at a set time has its thread told once, within
   await world.boxes.sweep();
   assert.equal(told.length, 1, "told once");
   assert.equal(told[0]!.threadId, THREAD);
-  assert.match(told[0]!.text, new RegExp(`^Box ${box.name} \\(.+\\) ends at \\d\\d:\\d\\d UTC, in 50 minutes: .+ box_copy.+ box_acquire\\.$`));
+  assert.match(told[0]!.text, new RegExp(`^Box ${box.name} \\(.+\\) ends at \\d\\d:\\d\\d UTC, in 50 minutes: .+ box_copy copies files out of it, and box_acquire makes a new box\\.$`));
+  assert.deepEqual(adviceIn(told[0]!.text), [], "the notice names the tools that work on it and does not advise (126)");
   assert.ok((await world.boxes.find(box.id))?.endToldAt);
 });
 
@@ -1892,6 +1894,12 @@ test("an acquire may name its provider, by name, ID or host, without case; only 
   const full = new FakeBackend({ root: tempDir("boxes-full"), storage: scopedStorage(world.kv, "backend/fake:full/"), id: "fake:full", hosts: ["lab2"], maxGuests: 0 }) as unknown as Backend;
   world.others = [other, second, full];
   await assert.rejects(acquire("lab2"), /^(?!.*Fake host on lab2 has no linux).* linux also comes from Fake host, Fake host on devpc\. Leave "on" out for the first with room\.$/);
+  world.others = [full];
+  const alone = { threadId: THREAD, projectId: null, kind: "linux", on: "lab2" };
+  world.off.add(world.backend.id);
+  await assert.rejects(world.boxes.acquire(alone), (error: unknown) => error instanceof BoxError && error.code === "no_capacity" && !/Leave "on" out/.test(error.message), "with no other provider of the kind, leaving on out gives no room either");
+  world.off.delete(world.backend.id);
+  world.others = [other, second, full];
   // Without on, the first with room is still taken.
   assert.equal((await acquire()).backend, world.backend.id);
 });
@@ -2480,6 +2488,15 @@ test("the sweep releases a guest whose box moved on or failed", async () => {
   assert.equal(report.leftovers, 1);
   assert.deepEqual(await world.backend.held(), []);
   assert.equal((await world.boxes.find(box.id))?.state, "failed");
+});
+
+test("a failed box tells people to release it and acquire another, and tells an agent that box_release removes it", async () => {
+  const world = setup();
+  const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" }));
+  await world.boxes.update(box, () => ({ state: "failed", error: "It broke." }));
+  const refused = await world.boxes.stop(THREAD, box.name).then(() => null, (error: unknown) => error);
+  assert.equal(describeError(refused, "Stopping a box"), `Box ${box.name} failed: It broke. Release it and acquire another.`);
+  assert.equal(describeErrorForAgent(refused, "Stopping a box"), `Box ${box.name} failed: It broke. box_release removes it.`);
 });
 
 test("the sweep notices power changes and deleted guests", async () => {
@@ -3341,7 +3358,7 @@ test("box_list's kinds wait, as acquire does, for a backend's read of a kind it 
 
   declared = false;
   read = () => new Promise(() => undefined);
-  assert.deepEqual(await world.boxes.withheldKinds(50), [{ kind: "ios", label: "iOS Simulator", words: "Being checked: BB Box is still reading whether its backends can make them now. Call box_list again in a few seconds" }]);
+  assert.deepEqual(await world.boxes.withheldKinds(50), [{ kind: "ios", label: "iOS Simulator", words: "Being checked: BB Box asked its backends whether they can make them now, and none had answered 0.05 s later" }]);
   read = async () => [{ kind: "ios", why: "mac1 did not answer: ssh timed out.", passing: true }];
   assert.deepEqual(await world.boxes.withheldKinds(1_000), [{ kind: "ios", label: "iOS Simulator", words: "Not now: Fake host on mac1 offers them, but not now: mac1 did not answer: ssh timed out." }]);
 });
