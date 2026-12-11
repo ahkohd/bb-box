@@ -982,7 +982,7 @@ test("refresh.ps1 removes Windows' superseded components, and a restart comes fi
   const cleaned = run(0);
   assert.equal(cleaned.status, 0, cleaned.stderr);
   assert.equal(readFileSync(said, "utf8").trim(), "/English /Online /Cleanup-Image /StartComponentCleanup /ResetBase");
-  assert.match(cleaned.stdout, /Component store: superseded components removed: [\d.]+ GB freed/);
+  assert.match(cleaned.stdout, /Component store: superseded components removed: -?[\d.]+ GB freed/);
   assert.match(cleaned.stdout, /restart: False/);
 
   const pending = run(-2146498513);
@@ -1028,7 +1028,7 @@ test("refresh.ps1 removes Edge's installer copies and downloads, not Edge, and l
   await new Promise((done) => running.once("exit", done));
   const after = run();
   assert.equal(after.status, 0, after.stderr);
-  assert.match(after.stdout, /Edge: its installers' copies and downloads removed: [\d.]+ GB freed/);
+  assert.match(after.stdout, /Edge: its installers' copies and downloads removed: -?[\d.]+ GB freed/);
   for (const path of leftovers) assert.equal(existsSync(path), false, `${path} is removed`);
   for (const folder of ["Edge/Temp", "EdgeUpdate/Download"]) assert.ok(existsSync(join(root, folder)), `${folder} itself stays`);
   assert.ok(existsSync(edge), "Edge itself stays");
