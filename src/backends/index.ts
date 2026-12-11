@@ -490,6 +490,10 @@ export class Backends {
     return [...this.#entries.values()].map((entry) => entry.backend);
   }
 
+  allInSettings(): readonly { readonly id: string; readonly backend: Backend | null }[] {
+    return this.#statuses.map((status) => ({ id: status.id, backend: this.get(status.id) }));
+  }
+
   /** Built backends that are on, for the doctor. */
   on(): Backend[] {
     return [...this.#entries.values()].filter((entry) => this.#config(entry.id)?.enabled).map((entry) => entry.backend);

@@ -4,7 +4,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import type { Holder } from "../core/box-stats.ts";
-import type { StatsFilters, StatsGroup, StatsGroupRow, StatsTotals } from "../core/stats-report.ts";
+import type { NotSharedCharge, StatsFilters, StatsGroup, StatsGroupRow, StatsTotals } from "../core/stats-report.ts";
 import type { Contract } from "../plugin/contract.ts";
 import type { StatsAnswer, StatsChoice } from "../plugin/stats.ts";
 import { CHART_COLOURS, CHART_TONES } from "./activity.tsx";
@@ -32,6 +32,8 @@ import {
   measureOf,
   measureWords,
   MEASURES,
+  NOT_SHARED_TITLE,
+  NOT_SHARED_WORDS,
   originWords,
   peakWords,
   periodTick,
@@ -52,7 +54,7 @@ import {
 
 const CARD = "overflow-hidden rounded-lg border border-border bg-card";
 
-const FIGURE_GRID = "-mb-px -mr-px grid grid-cols-2 sm:grid-cols-3 [&>*]:border-b [&>*]:border-r [&>*]:border-border max-sm:[&>*:last-child:nth-child(odd)]:col-span-2 sm:[&>*:last-child:nth-child(3n+2)]:col-span-2";
+const FIGURE_GRID = "-mb-px -mr-px grid grid-cols-2 @2xl:grid-cols-3 [&>*]:border-b [&>*]:border-r [&>*]:border-border @max-2xl:[&>*:last-child:nth-child(odd)]:col-span-2 @2xl:[&>*:last-child:nth-child(3n+2)]:col-span-2";
 
 const CHART_HEIGHT = 160;
 
@@ -255,7 +257,29 @@ function ChartCard({ answer, holder, span, measure, onMeasure, history }: { answ
   );
 }
 
-function GroupTable({ rows, group, onGroup, withCost, reading }: { rows: readonly StatsGroupRow[]; group: StatsGroup; onGroup: (group: StatsGroup) => void; withCost: boolean; reading: boolean }) {
+function NotSharedCharges({ charges }: { charges: readonly NotSharedCharge[] }) {
+  const backends = [...new Map(charges.map((charge) => [charge.backend, charge.label]))].map(([backend, label]) => ({
+    backend,
+    label,
+    cost: charges.filter((charge) => charge.backend === backend).map((charge) => ({ currency: charge.currency, amount: charge.amount, estimated: true })),
+  }));
+  return (
+    <div data-not-shared className="border-t border-border px-4 py-2 text-xs">
+      <h3 className="text-xs font-normal text-foreground">{NOT_SHARED_TITLE}</h3>
+      <p className="mt-0.5 text-subtle-foreground">{NOT_SHARED_WORDS}</p>
+      <dl className="mt-1.5 space-y-1">
+        {backends.map((each) => (
+          <div key={each.backend} className="flex flex-wrap justify-between gap-x-3">
+            <dt className="min-w-0 break-words text-foreground">{each.label}</dt>
+            <dd className="ml-auto tabular-nums text-foreground">{costWords(each.cost)}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+}
+
+function GroupTable({ rows, group, onGroup, withCost, reading, notShared }: { rows: readonly StatsGroupRow[]; group: StatsGroup; onGroup: (group: StatsGroup) => void; withCost: boolean; reading: boolean; notShared: readonly NotSharedCharge[] }) {
   const columns = ["Made", "Box hours", "Most at once", "Median ready", "Failed", ...(withCost ? ["Cost"] : [])];
   const cells = (totals: StatsTotals) => [countWords(totals.made), hoursWords(totals.boxHours), peakWords(totals.peak), readyCell(totals), countWords(failedCount(totals)), ...(withCost ? [costWords(totals.cost) ?? "-"] : [])];
   return (
@@ -279,7 +303,7 @@ function GroupTable({ rows, group, onGroup, withCost, reading }: { rows: readonl
       </div>
       {rows.length ? (
         <table className="w-full text-xs">
-          <thead className="max-sm:sr-only">
+          <thead className="@max-2xl:sr-only">
             <tr className="text-left text-subtle-foreground">
               <th scope="col" className="px-4 py-2 font-normal">
                 {TABLE_GROUP_LABELS[group]}
@@ -293,13 +317,13 @@ function GroupTable({ rows, group, onGroup, withCost, reading }: { rows: readonl
           </thead>
           <tbody className="divide-y divide-border">
             {rows.map((row) => (
-              <tr key={row.key ?? "unknown"} className="max-sm:flex max-sm:flex-wrap max-sm:gap-x-3 max-sm:gap-y-0.5 max-sm:px-4 max-sm:py-2">
-                <th scope="row" className="break-words px-4 py-2 text-left font-normal text-foreground max-sm:w-full max-sm:p-0">
+              <tr key={row.key ?? "unknown"} className="@max-2xl:flex @max-2xl:flex-wrap @max-2xl:gap-x-3 @max-2xl:gap-y-0.5 @max-2xl:px-4 @max-2xl:py-2">
+                <th scope="row" className="break-words px-4 py-2 text-left font-normal text-foreground @max-2xl:w-full @max-2xl:p-0">
                   {row.label}
                 </th>
                 {cells(row.totals).map((cell, index) => (
-                  <td key={columns[index]} className="px-3 py-2 text-right tabular-nums text-foreground last:pr-4 max-sm:p-0 max-sm:text-left">
-                    <span className="text-subtle-foreground sm:hidden">{columns[index]} </span>
+                  <td key={columns[index]} className="px-3 py-2 text-right tabular-nums text-foreground last:pr-4 @max-2xl:p-0 @max-2xl:text-left">
+                    <span className="text-subtle-foreground @2xl:hidden">{columns[index]} </span>
                     {cell}
                   </td>
                 ))}
@@ -310,6 +334,7 @@ function GroupTable({ rows, group, onGroup, withCost, reading }: { rows: readonl
       ) : (
         <p className="px-4 py-3 text-xs text-subtle-foreground">No boxes in these dates.</p>
       )}
+      {group === "backend" && notShared.length ? <NotSharedCharges charges={notShared} /> : null}
     </section>
   );
 }
@@ -362,7 +387,7 @@ export function StatsView() {
   const tableRows = table.answer?.holders.find((each) => each.holder === holder)?.groups ?? [];
   const setFilter = (field: keyof StatsFilters) => (value: string | undefined) => setFilters((current) => ({ ...current, [field]: value }));
   return (
-    <div data-stats className={cn("space-y-4", CHART_TONES)} aria-busy={chart.reading || undefined}>
+    <div data-stats className={cn("@container space-y-4", CHART_TONES)} aria-busy={chart.reading || undefined}>
       <div className="flex flex-wrap items-center gap-2">
         <ChoiceGroup label="Dates" options={SPANS.map((id) => ({ id, label: SPAN_LABELS[id] }))} value={span} onChange={setSpan} />
         <FilterSelect label="Backend" every="All backends" choices={answer.choices.backends} value={filters.backend} onChange={setFilter("backend")} />
@@ -379,7 +404,7 @@ export function StatsView() {
         <>
           <Figures totals={stats.totals} />
           <ChartCard answer={answer} holder={holder} span={span} measure={measure} onMeasure={setMeasure} history={history} />
-          {table.error ? <LoadFailed what="The table" error={table.error} onRetry={table.retry} /> : <GroupTable rows={tableRows} group={group} onGroup={setGroup} withCost={withCost} reading={table.reading} />}
+          {table.error ? <LoadFailed what="The table" error={table.error} onRetry={table.retry} /> : <GroupTable rows={tableRows} group={group} onGroup={setGroup} withCost={withCost} reading={table.reading} notShared={table.answer?.notShared ?? []} />}
         </>
       )}
     </div>

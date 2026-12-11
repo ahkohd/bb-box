@@ -789,8 +789,7 @@ function changedHandsForPerson(from: Holding, now: Holding, when: HandedOverWhen
 }
 
 function changedHandsForAgent(from: Holding, now: Holding, when: HandedOverWhen): string {
-  const ask = now.threadId === OPERATOR ? "Ask the user, who holds it now." : `Ask thread ${now.threadId} to do it.`;
-  return `${transferredWords(from, now, agentHolderWords(now.threadId))}${when === "before-it-ran" ? BEFORE_IT_RAN : ", so this thread no longer has it."} ${ask}`;
+  return `${transferredWords(from, now, agentHolderWords(now.threadId))}${when === "before-it-ran" ? BEFORE_IT_RAN : ", so this thread no longer has it."}`;
 }
 
 const OPEN_FROM_THE_BOXES_PAGE = "Open it from the Boxes page.";
@@ -817,27 +816,32 @@ const TRANSFER_HOLDS: readonly (readonly [(box: BoxRecord) => boolean, string])[
 
 const HAS_WORK_IN_PROGRESS = `has ${PRODUCT} work in progress, such as a start, a stop or a snapshot`;
 
+function refusedWithNextStepForPeople(code: BoxErrorCode, fact: string, nextStep: string, agentFact = fact): BoxError {
+  return new BoxError(code, `${fact} ${nextStep}`, agentFact);
+}
+
 function heldWords(box: Pick<BoxRecord, "name" | "threadId">, doing: string): BoxError {
-  return new BoxError("try_again", `Box ${box.name} ${doing}, so it stays with ${holderWords(box.threadId)} for now. Try again once that is done. Commands running in the box do not stop a transfer.`);
+  const stays = `Box ${box.name} ${doing}, so it stays with ${holderWords(box.threadId)} for now.`;
+  const running = "Commands running in the box do not stop a transfer.";
+  return new BoxError("try_again", `${stays} Try again once that is done. ${running}`, `${stays} ${running}`);
 }
 
 function transferRefusal(box: BoxRecord, to: string): BoxError | null {
-  if (box.threadId === SPARES) return new BoxError("unsupported", `Box ${box.name} is a spare, which no one holds until an acquire claims it. Acquire a box for the thread instead.`);
-  if (box.role === "machine") return new BoxError("unsupported", `Box ${box.name} is thread ${box.threadId}'s own BB machine, which BB removes with the thread, so it cannot change hands. Acquire a box for the other thread instead.`);
+  if (box.threadId === SPARES) return refusedWithNextStepForPeople("unsupported", `Box ${box.name} is a spare, which no one holds until an acquire claims it.`, "Acquire a box for the thread instead.");
+  if (box.role === "machine") return refusedWithNextStepForPeople("unsupported", `Box ${box.name} is thread ${box.threadId}'s own BB machine, which BB removes with the thread, so it cannot change hands.`, "Acquire a box for the other thread instead.");
   if (to === SPARES) return new BoxError("invalid_value", `A box goes to a thread or to your machines, not to the spares.`, `A box goes to a thread or to the user's machines, not to the spares.`);
   if (to === box.threadId) return new BoxError("invalid_value", `Box ${box.name} is held by ${holderWords(to)} already.`);
   if (box.state === "releasing") {
     const releasing = `Box ${box.name} is being released, so it cannot change hands.`;
-    if (to === OPERATOR) return new BoxError("released", `${releasing} Acquire another of your machines instead.`, releasing);
-    return new BoxError("released", `${releasing} Thread ${to} can acquire a box of its own instead.`);
+    return refusedWithNextStepForPeople("released", releasing, to === OPERATOR ? "Acquire another of your machines instead." : `Thread ${to} can acquire a box of its own instead.`);
   }
   if (box.state === "gone") {
     const deleted = `Box ${box.name}'s guest was deleted outside ${PRODUCT}, so there is nothing to transfer.`;
-    return new BoxError("released", `${deleted} Release it instead.`, box.usersMachine ? `${deleted} ${ASK_TO_RELEASE_USERS_MACHINE}` : null);
+    return refusedWithNextStepForPeople("released", deleted, "Release it instead.", box.usersMachine ? `${deleted} ${ONLY_THE_USER_RELEASES_USERS_MACHINE}` : deleted);
   }
   if (box.state === "failed") {
     const failed = `Box ${box.name} failed, so there is nothing to transfer.`;
-    return new BoxError("released", `${failed} Release it, and acquire another.`, box.usersMachine ? `${failed} ${ASK_TO_RELEASE_USERS_MACHINE}` : null);
+    return refusedWithNextStepForPeople("released", failed, "Release it, and acquire another.", box.usersMachine ? `${failed} ${ONLY_THE_USER_RELEASES_USERS_MACHINE}` : failed);
   }
   if (to === OPERATOR && !box.capabilities.enrol) {
     const cannot = `A ${box.kindLabel} box cannot become a BB machine, so it cannot be one of`;
@@ -846,21 +850,22 @@ function transferRefusal(box: BoxRecord, to: string): BoxError | null {
   return null;
 }
 
-const FROM_A_THREAD = [`Use it with box_run, box_copy and the other box tools, and release it with box_release when you are done.`, `It is released when this thread is archived or deleted.`];
+const FROM_A_THREAD = [`It is released when this thread is archived or deleted.`];
 
-export const USERS_MACHINE_WARNING = `It is one of the user's machines. Releasing it deletes it and its disk, so ask the user before you release it.`;
+export const ONLY_THE_USER_RELEASES = "only the user releases it";
 
-export const ASK_TO_RELEASE_USERS_MACHINE = `It is one of the user's machines, so ask the user to release it.`;
+export const USERS_MACHINE_WARNING = `It is one of the user's machines. Releasing it deletes it and its disk, and box_release refuses it: ${ONLY_THE_USER_RELEASES}.`;
+
+export const ONLY_THE_USER_RELEASES_USERS_MACHINE = `It is one of the user's machines: ${ONLY_THE_USER_RELEASES}.`;
 
 export function usersMachineRefusal(box: Pick<BoxRecord, "name">): BoxError {
-  const words = `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it deletes it and its disk, so box_release does not release it: ask the user, who can release it from the Boxes page.`;
+  const words = `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it deletes it and its disk, so box_release does not release it: ${ONLY_THE_USER_RELEASES}, from the Boxes page.`;
   return new BoxError("not_owner", words, words);
 }
 
 const RELEASE_AND_ACQUIRE = `Release it and acquire another.`;
 
 const FROM_THE_USERS_MACHINES = [
-  `Use it with box_run, box_copy and the other box tools.`,
   USERS_MACHINE_WARNING,
   `It is also released, disk and all, when this thread is archived or deleted.`,
 ];
@@ -1063,7 +1068,7 @@ function holdsSomething(box: BoxRecord, listed: ListedGuests): boolean {
 export const END_NOTICE_MS = 3600_000;
 
 function endsAtWords(box: Pick<BoxRecord, "backendLabel">, endsAt: number): string {
-  return `It ends at ${new Date(endsAt).toISOString().slice(0, 16).replace("T", " ")} UTC, as ${box.backendLabel} does not let a machine live longer. Copy out what you need before then.`;
+  return `It ends at ${new Date(endsAt).toISOString().slice(0, 16).replace("T", " ")} UTC, as ${box.backendLabel} does not let a machine live longer.`;
 }
 
 export function endingWords(box: Pick<BoxRecord, "name" | "kindLabel" | "backendLabel">, endsAt: number, now: number): string {
@@ -3578,15 +3583,17 @@ export class Boxes {
   async #receiverProject(box: BoxRecord, to: string): Promise<string | null> {
     if (!ownedByThread(to)) return null;
     const { state } = await this.#ask(to);
-    if (state === "ended") throw new BoxError("invalid_value", `Thread ${to} is archived or deleted, so it cannot take box ${box.name}. Name a thread that is still open.`);
-    if (state === "missing") throw new BoxError("invalid_value", `BB has no thread ${to}. Name the thread by its ID, as bb thread list shows it.`);
-    if (state === "unknown") throw new BoxError("try_again", `BB could not say whether thread ${to} is open, so box ${box.name} stays where it is. Try again in a moment.`);
+    if (state === "ended") throw refusedWithNextStepForPeople("invalid_value", `Thread ${to} is archived or deleted, so it cannot take box ${box.name}.`, "Name a thread that is still open.");
+    if (state === "missing") throw refusedWithNextStepForPeople("invalid_value", `BB has no thread ${to}.`, "Name the thread by its ID, as bb thread list shows it.");
+    if (state === "unknown") throw refusedWithNextStepForPeople("try_again", `BB could not say whether thread ${to} is open, so box ${box.name} stays where it is.`, "Try again in a moment.");
     const projectOf = this.#deps.projectOf;
     if (!projectOf) return null;
     try {
       return await projectOf(to);
     } catch (error) {
-      throw new BoxError("try_again", `BB could not say which project thread ${to} is in, so box ${box.name} stays where it is. Try again in a moment. ${sentence(describeError(error, "Asking BB"))}`);
+      const unsure = `BB could not say which project thread ${to} is in, so box ${box.name} stays where it is.`;
+      const why = sentence(describeError(error, "Asking BB"));
+      throw new BoxError("try_again", `${unsure} Try again in a moment. ${why}`, `${unsure} ${why}`);
     }
   }
 
@@ -3610,12 +3617,12 @@ export class Boxes {
     if (doing) throw heldWords(current, doing);
     const projectId = await this.#receiverProject(current, to);
     if (!this.serves(current.backend, ownedByThread(to) ? threadAudience(projectId) : EVERYONE)) {
-      throw new BoxError("unsupported", `${current.backendLabel} is kept for certain projects, and thread ${to} is not in one of them, so box ${current.name} cannot go there. Ask the user.`);
+      throw refusedWithNextStepForPeople("unsupported", `${current.backendLabel} is kept for certain projects, and thread ${to} is not in one of them, so box ${current.name} cannot go there.`, "Ask the user.");
     }
     const held = await this.list(to);
     const active = held.filter((other) => isActive(other) && other.role === "box");
     if (ownedByThread(to) && current.role === "box" && general.perThreadLimit !== null && active.length >= general.perThreadLimit) {
-      throw new BoxError("limit_reached", `Thread ${to} ${atLimitWords(active, general.perThreadLimit)} It can release ${toReleaseWords(active, general.perThreadLimit)} first, or the user can raise the limit in ${PRODUCT}'s settings.`);
+      throw refusedWithNextStepForPeople("limit_reached", `Thread ${to} ${atLimitWords(active, general.perThreadLimit)}`, `It can release ${toReleaseWords(active, general.perThreadLimit)} first, or the user can raise the limit in ${PRODUCT}'s settings.`);
     }
     const taken = new Set(held.filter((other) => other.state !== "gone").map((other) => other.name));
     const renamedWhy: RenameReason | null = taken.has(current.name) ? "name-taken" : to === OPERATOR && !isMachineName(current.name) ? "not-a-machine-name" : null;
@@ -4582,7 +4589,7 @@ export class Boxes {
       releasing: `Box ${box.name} is being released.`,
     };
     const said = reasons[box.state];
-    throw new BoxError("not_ready", said, box.usersMachine && isDead(box) ? said.replace(RELEASE_AND_ACQUIRE, ASK_TO_RELEASE_USERS_MACHINE) : null);
+    throw new BoxError("not_ready", said, box.usersMachine && isDead(box) ? said.replace(RELEASE_AND_ACQUIRE, ONLY_THE_USER_RELEASES_USERS_MACHINE) : null);
   }
 
   /** Reads the guest's power and updates the box to match. */

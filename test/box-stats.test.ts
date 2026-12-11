@@ -277,6 +277,71 @@ test("the backfill reads box records, released boxes' snapshots and the earlier 
   assert.equal(log.statsBackfilledAt(), 4_000);
 });
 
+test("a backfilled life with no backend takes it from its events where they carry one name that one backend has now, on every reconcile, and only once (#1571)", () => {
+  const { source, files } = opened();
+  const insert = source.handle().prepare("INSERT INTO boxlog.box_events (box, thread, name, at, kind, who, backend) VALUES (?, ?, 'amber-fox', ?, ?, 'command', ?)");
+  for (const [box, at, kind, backend] of [
+    ["bxone", 100, "made", null],
+    ["bxone", 200, "ready", null],
+    ["bxone", 800, "release-asked", "Proxmox LXC on build-1"],
+    ["bxone", 900, "released", "Proxmox LXC on build-1"],
+    ["bxexample", 100, "made", null],
+    ["bxexample", 900, "released", "Namespace (example)"],
+    ["bxnone", 100, "made", null],
+    ["bxnone", 900, "released", null],
+    ["bxshared", 100, "made", null],
+    ["bxshared", 900, "released", "Namespace"],
+    ["bxunknown", 100, "made", null],
+    ["bxunknown", 900, "released", "Tart on build-2"],
+    ["bxtwo", 100, "made", null],
+    ["bxtwo", 800, "release-asked", "Namespace (example)"],
+    ["bxtwo", 900, "released", "Proxmox LXC on build-1"],
+    ["bxkept", 100, "made", null],
+    ["bxkept", 900, "release-asked", "Proxmox LXC on build-1"],
+  ] as const) insert.run(box, THREAD, at, kind, backend);
+  let now = 1_000;
+  const log = new BoxLogStore({ file: files.log, now: () => now });
+  const kept: RecordSeen = { box: "bxkept", thread: THREAD, project: null, madeAt: 100, readyAt: 150, stoppedAt: null, power: "running", dead: null, backend: "docker", kind: "linux", os: "linux", size: null, from: "cold" };
+  const backendOf = () => Object.fromEntries(log.lives(0, ALL_TIME).lives.map((life) => [life.box, life.backend]));
+  log.reconcile([kept], () => [], now);
+  assert.ok(log.statsBackfilledAt() !== null, "the backfill has run and saved its mark, as on an install from before this change");
+  assert.deepEqual(backendOf(), { bxone: null, bxexample: null, bxnone: null, bxshared: null, bxunknown: null, bxtwo: null, bxkept: "docker" });
+
+  const named = [
+    { id: "proxmox-lxc", built: true, label: "Proxmox LXC on build-1" },
+    { id: "namespace:a", built: true, label: "Namespace" },
+    { id: "namespace:b", built: true, label: "Namespace" },
+    { id: "namespace:c", built: true, label: "Namespace (example)" },
+  ] as const;
+  now = 2_000;
+  log.reconcile([kept], () => [], now, new Set(), named);
+  const filled = { bxone: "proxmox-lxc", bxexample: "namespace:c", bxnone: null, bxshared: null, bxunknown: null, bxtwo: null, bxkept: "docker" };
+  assert.deepEqual(backendOf(), filled, "one name one backend has fills the backend; no name, a shared name, an unknown name or two names leave it unknown; a known backend stays");
+  const before = log.lives(0, ALL_TIME);
+  now = 3_000;
+  log.reconcile([kept], () => [], now, new Set(), named);
+  assert.deepEqual(log.lives(0, ALL_TIME).lives.map(({ seenAt: _, ...rest }) => rest), before.lives.map(({ seenAt: _, ...rest }) => rest), "a second reconcile changes nothing");
+});
+
+test("a name a backend in settings that is not built could give is never used to fill a life's backend, as its lives may carry that name (#1571)", () => {
+  const { source, files } = opened();
+  const insert = source.handle().prepare("INSERT INTO boxlog.box_events (box, thread, name, at, kind, who, backend) VALUES (?, ?, 'amber-fox', ?, ?, 'command', ?)");
+  for (const [box, at, kind, backend] of [
+    ["bxexample", 100, "made", null],
+    ["bxexample", 900, "released", "Namespace (example)"],
+    ["bxlab", 100, "made", null],
+    ["bxlab", 900, "released", "Proxmox LXC on build-1"],
+  ] as const) insert.run(box, THREAD, at, kind, backend);
+  const log = new BoxLogStore({ file: files.log, now: () => 1_000 });
+  log.reconcile([], () => [], 1_000, new Set(), [
+    { id: "namespace:a", built: true, label: "Namespace (example)" },
+    { id: "namespace:b", built: false, driverLabel: "Namespace" },
+    { id: "proxmox-lxc", built: true, label: "Proxmox LXC on build-1" },
+  ]);
+  const backendOf = Object.fromEntries(log.lives(0, ALL_TIME).lives.map((life) => [life.box, life.backend]));
+  assert.deepEqual(backendOf, { bxexample: null, bxlab: "proxmox-lxc" }, "a Namespace backend not built could carry the name too, so only the Proxmox life is filled");
+});
+
 test("the migration for failures gives each failed start and release a life already counted a row at the time it was made or claimed (115)", () => {
   const folder = tempDir("box-stats-failures");
   const before = storage(folder);
@@ -670,6 +735,31 @@ test("the Box stats check gives the cap with thousands separators, as the code s
   const log = new BoxLogStore({ file: files.log });
   assert.equal(ATTACHED_LIFE_CAP, 19_181);
   assert.match(log.checks().find((each) => each.id === "box-stats")!.detail, /^0 box lives and 0 stretches of running time, at most 19,181 lives\. /);
+});
+
+test("the Box stats check says how many lives with no known backend ran in the last 30 days, and for how many box hours, counting only running time, and nothing when none ran (#1571)", () => {
+  const day = 24 * 60 * 60_000;
+  const hour = 60 * 60_000;
+  const now = 100 * day;
+  const firstDay = now - 29 * day;
+  const noBackend: BoxFacts = { kind: "linux", os: "linux", thread: THREAD, project: null, from: "cold" };
+  const { files } = opened();
+  const log = new BoxLogStore({ file: files.log, now: () => now, timeZone: () => "UTC" });
+  const detail = () => log.checks().find((each) => each.id === "box-stats")!.detail;
+  const lived = (box: string, from: number, to: number | null, facts: BoxFacts) => {
+    log.record(event(box, from, "made", { power: "running", facts }));
+    if (to !== null) log.record(event(box, to, "released", { power: "none" }));
+  };
+  lived("bxknown", now - 5 * day, now - 5 * day + 3 * hour, MADE_FACTS);
+  lived("bxbefore", firstDay - 3 * hour, firstDay - hour, noBackend);
+  assert.doesNotMatch(detail(), /known backend/, "a known backend, and lives before the 30 days, say nothing");
+  lived("bxacross", firstDay - hour, firstDay + 2 * hour, noBackend);
+  lived("bxrunning", now - hour / 2, null, noBackend);
+  const billedWhileItExists: BoxFacts = { ...noBackend, price: { is: "priced", perHour: 1, currency: "USD", bills: "existing", rounds: "minute" } };
+  log.record(event("bxstopped", now - 10 * hour, "made", { power: "running", facts: billedWhileItExists }));
+  log.record(event("bxstopped", now - 9 * hour, "stopped", { power: "stopped" }));
+  log.record(event("bxstopped", now - 4 * hour, "released", { power: "none" }));
+  assert.match(detail(), / In the last 30 days, 3 box lives with no known backend ran for 3\.5 box hours, so box stats show them under "Not known"\.$/);
 });
 
 test("when the file is full, the box log folds old lives into months before it prunes events (115)", () => {

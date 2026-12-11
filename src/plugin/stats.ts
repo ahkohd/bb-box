@@ -77,10 +77,10 @@ function sizeWords(size: { cores: number; memoryMiB: number; diskGiB: number | n
   return parts.join(", ");
 }
 
-export function statsSources(threads: { get(input: { threadId: string }): Promise<BbThread> }, app: Pick<BbBox, "boxLog" | "backendViews" | "projects" | "costEstimates">): StatsSources {
+export function statsSources(threads: { get(input: { threadId: string }): Promise<BbThread> }, app: Pick<BbBox, "boxLog" | "backendsAsBoxesNameThem" | "projects" | "costEstimates">): StatsSources {
   return {
     boxLog: app.boxLog,
-    backends: () => app.backendViews(),
+    backends: () => app.backendsAsBoxesNameThem(),
     projects: () => app.projects(),
     costEstimates: () => app.costEstimates(),
     threadTitle: async (threadId) => chosenThreadTitle(await threads.get({ threadId })),
@@ -118,11 +118,37 @@ function withSeen(named: readonly Named[], seen: ReadonlySet<string>): Named[] {
   return [...named, ...[...seen].filter((id) => !ids.has(id)).map((id) => ({ id, label: id }))];
 }
 
-function chosen(text: string | undefined, choices: readonly Named[], what: string, option: string): string | undefined {
+function countsOf(labels: readonly string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const label of labels) counts.set(label.toLowerCase(), (counts.get(label.toLowerCase()) ?? 0) + 1);
+  return counts;
+}
+
+function nameInId(id: string): string | null {
+  return id.includes(":") ? id.slice(id.indexOf(":") + 1) : null;
+}
+
+function toldApart(named: readonly Named[]): Named[] {
+  const sharing = countsOf(named.map((each) => each.label));
+  const shared = (each: Named) => sharing.get(each.label.toLowerCase())! > 1;
+  const byNameInId = named.map((each) => (shared(each) && nameInId(each.id) ? `${each.label} (${nameInId(each.id)})` : each.label));
+  const after = countsOf(byNameInId);
+  const stillShared = new Set(named.filter((each, index) => shared(each) && (!nameInId(each.id) || after.get(byNameInId[index]!.toLowerCase())! > 1)).map((each) => each.label.toLowerCase()));
+  return named.map((each, index) => {
+    if (!shared(each)) return each;
+    return { ...each, label: stillShared.has(each.label.toLowerCase()) ? `${each.label} (${each.id})` : byNameInId[index]! };
+  });
+}
+
+function chosen(text: string | undefined, choices: readonly Named[], what: string, option: string, namedBefore: readonly Named[] = choices): string | undefined {
   if (text === undefined) return undefined;
   const wanted = text.trim().toLowerCase();
   const found = choices.find((each) => each.id.toLowerCase() === wanted || each.label.toLowerCase() === wanted);
   if (found) return found.id;
+  const sharing = choices.filter((each) => namedBefore.find((before) => before.id === each.id)?.label.toLowerCase() === wanted);
+  if (sharing.length > 1) {
+    throw new StatsRefusal(`"${text}" is the name of ${sharing.length} ${what}s. Give the name box stats print for one of them, or its ID: ${sharing.map((each) => `${each.label}, ID ${each.id}`).join("; ")}.`, `${option} "${sharing[0]!.label}"`);
+  }
   const names = [...new Set(choices.map((each) => each.label))].sort((a, b) => a.localeCompare(b));
   if (!names.length) throw new StatsRefusal(`No ${what} called "${text}" is known to box stats, and they know of no ${what} yet. Leave out ${option}.`, null);
   throw new StatsRefusal(`No ${what} called "${text}" is known to box stats. Give one of these: ${names.join(", ")}.`, `${option} "${names[0]}"`);
@@ -164,11 +190,13 @@ export async function boxStats(sources: StatsSources, options: StatsOptions): Pr
   const group: StatsGroup | null = oneOf(options.group, STATS_GROUPS, "--group") ?? null;
   const data = sources.boxLog.statsData();
   const seen = seenIn(data);
-  const inUse = sources.backends().filter((each) => each.state !== "off" || seen.backend.has(each.id));
-  const backends = withSeen(inUse.map((each) => ({ id: each.id, label: each.label })), seen.backend);
+  const charged = new Set([...data.charges, ...data.monthCharges].map((charge) => charge.backend));
+  const inUse = sources.backends().filter((each) => each.state !== "off" || seen.backend.has(each.id) || charged.has(each.id));
+  const backendsInSettings = withSeen(inUse.map((each) => ({ id: each.id, label: each.label })), seen.backend);
+  const backends = toldApart(backendsInSettings);
   const projects = withSeen(seen.project.size || options.project !== undefined ? (await sources.projects().catch(() => [])).map((each) => ({ id: each.id, label: each.name })) : [], seen.project);
   const systems = withSeen(Object.entries(OS_NAMES).map(([id, label]) => ({ id, label })), seen.os);
-  const backend = chosen(options.backend, backends, "backend", "--backend");
+  const backend = chosen(options.backend, backends, "backend", "--backend", backendsInSettings);
   const os = chosen(options.os, systems, "OS", "--os");
   const project = chosen(options.project, projects, "project", "--project");
   const filters: StatsFilters = { ...(backend !== undefined ? { backend } : {}), ...(os !== undefined ? { os } : {}), ...(project !== undefined ? { project } : {}) };
@@ -304,11 +332,26 @@ export function statsText(report: StatsReport): string {
     if (origins) lines.push(origins);
   }
   if (!shown.length) lines.push("", "No boxes were made or ran in these dates.");
+  lines.push(...notSharedTable(report));
   const peaks = report.peakAcrossHolders.filter((_, index) => busy.has(index));
   if (peaks.length) lines.push("", "Most running at once, across all three", ...table([[PERIOD_WORDS[report.by], "Most at once"], ...peaks.map((each) => [periodName(each, report.by), each.peak === null ? "not kept" : String(each.peak)])]));
   const leftOut = shown.length ? leftOutLine(report, periodsLeftOut, HOLDERS.filter((holder) => !shown.some((stats) => stats.holder === holder))) : null;
   lines.push(...(leftOut ? ["", leftOut] : []), "", ...historyLines(report), "", ...costLines(report, shown));
   return lines.join("\n");
+}
+
+function notSharedTable(report: StatsReport): string[] {
+  const periods = (report.notSharedPeriods ?? []).filter((period) => period.cost.length);
+  if (!periods.length) return [];
+  const total: Record<string, number> = {};
+  for (const charge of report.notShared) total[charge.currency] = (total[charge.currency] ?? 0) + charge.amount;
+  const rows = [[PERIOD_WORDS[report.by], "Estimated cost"]];
+  for (const period of periods) {
+    rows.push([periodName(period, report.by), costCell(period.cost)]);
+    for (const group of period.groups) rows.push([`  ${group.label}`, costCell(group.cost)]);
+  }
+  rows.push(["Total", costCell(Object.entries(total).sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount, estimated: true })))]);
+  return ["", "Charges not shared to any box", ...table(rows), "These are each backend's charges that no box carries, such as an image build. They belong to no holder, so the tables above do not count them. A backend's cost in those tables and its line here make up its estimated bill."];
 }
 
 function historyLines(report: StatsReport): string[] {
@@ -325,14 +368,18 @@ function historyLines(report: StatsReport): string[] {
 
 const hoursWords = (hours: number) => `${hours.toLocaleString("en-GB", { maximumFractionDigits: 1, minimumFractionDigits: 1 })} box ${hours === 1 ? "hour" : "hours"}`;
 
+function costShown(report: StatsReport, shown: readonly HolderStats[]): boolean {
+  return report.notShared.length > 0 || shown.some((stats) => stats.totals.cost.length > 0 || stats.allTime.cost.length > 0);
+}
+
 function costLines(report: StatsReport, shown: readonly HolderStats[]): string[] {
   const lines = ["Cost is an estimate before VAT, in each backend's own currency. Costs in different currencies are never added. Snapshot storage is not in it: the snapshot ledger shows it."];
-  if (!report.costEstimates.length) lines.push(`No backend in these stats has a bill ${PRODUCT} can see, so no cost is counted.`);
+  if (!report.costEstimates.length && !costShown(report, shown)) lines.push(`No backend in these stats has a bill ${PRODUCT} can see, so no cost is counted.`);
   for (const each of report.costEstimates) lines.push(`${each.label}: ${each.words}`);
   const unpriced = shown.reduce((sum, stats) => sum + stats.totals.unpricedHours, 0);
   if (unpriced > 0) lines.push(`${hoursWords(unpriced)} on backends that bill have no price, so they are not in the cost. Set their price in the backend's settings to count them from then on.`);
   const notBilled = shown.reduce((sum, stats) => sum + stats.totals.notBilledHours, 0);
   if (notBilled > 0) lines.push(`${hoursWords(notBilled)} were not billed, such as on a free trial.`);
-  if (report.notShared.length) lines.push(`Charges not shared to any box: ${joinedNames(report.notShared.map((each) => `${each.label} ${moneyWords(each.currency, each.amount)}`))}.`);
+  if (report.notShared.length && !report.notSharedPeriods) lines.push(`Charges not shared to any box: ${joinedNames(report.notShared.map((each) => `${each.label} ${moneyWords(each.currency, each.amount)}`))}.`);
   return lines;
 }

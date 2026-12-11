@@ -6,7 +6,9 @@ to Windows (#450). Keeps [039](039-windows-desktops-are-clones-of-a-template-tha
 the image is not generalized. Extended by
 [110](110-windows-boot-address-runs-at-normal-priority-without-wmi-or-dad.md):
 template capture clears the image box's static IPv4 address and refreshes
-update the startup address task.
+update the startup address task. Extended by
+[117](117-a-refreshed-windows-image-removes-superseded-components.md):
+a refresh removes superseded components and Edge's installer files.
 
 ## Context
 
@@ -71,7 +73,8 @@ for a new Windows release or a broken image.
   kind: Proxmox QEMU through its API, Tart through QEMU on the Mac.
 - A refreshed image is a clone of a clone. Each month's build carries the
   last one's history, and its disk grows by what the updates leave. A
-  fresh install from the ISO starts that over.
+  fresh install from the ISO starts that over. 117 removes superseded
+  components at each refresh.
 - The pins in `setup/windows/pins.json` and in the build scripts must
   agree until the build scripts read `pins.json` themselves.
 - Each Windows template takes one more VMID of bb-box's range, for its

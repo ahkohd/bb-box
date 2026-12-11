@@ -368,6 +368,100 @@ test("bb box stats names backends, OSes, projects and threads as people see them
   assert.match(statsText(byThread), /^ {2}Your machines +1 /m);
 });
 
+test("bb box stats tells apart backends that have the same name by the part of their IDs after the colon, else their IDs, in groups, choices, cost lines and charges not shared, and takes the name it prints (#1571)", async () => {
+  const w = world();
+  madeAndEnded(w, "bxa", "2026-12-09T10:00:00Z", { backend: "namespace:a" });
+  madeAndEnded(w, "bxb", "2026-12-09T11:00:00Z", { backend: "namespace:b" });
+  madeAndEnded(w, "bxdocker", "2026-12-09T12:00:00Z", { backend: "docker-1" });
+  madeAndEnded(w, "bxdocker2", "2026-12-09T13:00:00Z", { backend: "docker-2" });
+  const dayStart = at("2026-12-09T00:00:00Z");
+  w.log.copyCharges("namespace:a", [{ day: "2026-12-09", start: dayStart, end: dayStart + DAY, charges: [{ amount: 0.5, currency: "USD", sharedAmongTheDaysBoxes: false }] }], dayStart + DAY);
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  const sources = {
+    ...sourcesOf(w),
+    backends: () => [
+      { id: "namespace:a", label: "Namespace", state: "active" },
+      { id: "namespace:b", label: "Namespace", state: "active" },
+      { id: "docker-1", label: "Docker on build-1", state: "active" },
+      { id: "docker-2", label: "DOCKER on build-1", state: "active" },
+    ],
+    costEstimates: () => [
+      { backend: "namespace:a", words: "by the minute." },
+      { backend: "namespace:b", words: "by the minute." },
+    ],
+  };
+  const report = await boxStats(sources, { by: "month", group: "backend" });
+  assert.deepEqual(threads(report).groups!.map((group) => [group.key, group.label]).sort(), [
+    ["docker-1", "Docker on build-1 (docker-1)"],
+    ["docker-2", "DOCKER on build-1 (docker-2)"],
+    ["namespace:a", "Namespace (a)"],
+    ["namespace:b", "Namespace (b)"],
+  ]);
+  assert.deepEqual(report.choices.backends.map((each) => each.label), ["Docker on build-1 (docker-1)", "DOCKER on build-1 (docker-2)", "Namespace (a)", "Namespace (b)"], "names that differ only in case are told apart too, as --backend takes either case");
+  assert.deepEqual(report.costEstimates.map((each) => each.label), ["Namespace (a)", "Namespace (b)"]);
+  assert.deepEqual(report.notShared.map((each) => each.label), ["Namespace (a)"]);
+  const text = statsText(report);
+  assert.match(text, /^ {2}Namespace \(a\) +1 /m);
+  assert.match(text, /^ {2}Namespace \(b\) +1 /m);
+  assert.match(text, /^Namespace \(b\): by the minute\.$/m);
+  assert.match(text, /\nCharges not shared to any box\n(?:.*\n)*? {2}Namespace \(a\) +\$0\.50\n/);
+  assert.deepEqual(report.notSharedPeriods!.flatMap((period) => period.groups.map((each) => each.label)), ["Namespace (a)"]);
+
+  assert.equal((await boxStats(sources, { backend: "Namespace (b)" })).filters.backend, "namespace:b", "the name it prints is taken");
+  assert.equal((await boxStats(sources, { backend: "namespace:a" })).filters.backend, "namespace:a", "the ID is taken");
+  await assert.rejects(boxStats(sources, { backend: "Namespace" }), {
+    message: '"Namespace" is the name of 2 backends. Give the name box stats print for one of them, or its ID: Namespace (a), ID namespace:a; Namespace (b), ID namespace:b.',
+    hint: '--backend "Namespace (a)"',
+  });
+  await assert.rejects(boxStats(sources, { backend: "docker on build-1" }), { message: /^"docker on build-1" is the name of 2 backends\. .*: Docker on build-1 \(docker-1\), ID docker-1; DOCKER on build-1 \(docker-2\), ID docker-2\.$/ }, "names that differ only in case are shared");
+  await assert.rejects(boxStats(sources, { backend: "Namespace (c)" }), /^Error: No backend called "Namespace \(c\)" is known to box stats\./);
+});
+
+test("bb box stats tells apart backends with one name by their IDs where the part after the colon would read as another backend's name (#1571)", async () => {
+  const w = world();
+  madeAndEnded(w, "bxa", "2026-12-09T10:00:00Z", { backend: "namespace:a" });
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  const sources = {
+    ...sourcesOf(w),
+    backends: () => [
+      { id: "namespace:a", label: "Namespace", state: "active" },
+      { id: "namespace:b", label: "Namespace", state: "active" },
+      { id: "namespace:c", label: "Namespace (b)", state: "active" },
+    ],
+  };
+  const report = await boxStats(sources, { by: "month", group: "backend" });
+  assert.deepEqual(report.choices.backends.map((each) => each.label), ["Namespace (namespace:a)"]);
+  assert.equal((await boxStats(sources, { backend: "Namespace (namespace:b)" })).filters.backend, "namespace:b");
+  assert.equal((await boxStats(sources, { backend: "Namespace (b)" })).filters.backend, "namespace:c");
+});
+
+test("the cost lines say no cost is counted only when the report shows none, even with no backend in settings that has a bill (#1571)", async () => {
+  const removedBackend = { ...sourcesOf(world()), backends: () => [], costEstimates: () => [] };
+  const noCostCounted = /No backend in these stats has a bill BB Box can see, so no cost is counted\./;
+
+  const priced = world();
+  priced.made("bxpriced", at("2026-12-09T10:00:00Z"), { backend: "cloud:old", price: { is: "priced", perHour: 0.5, currency: "USD", bills: "running", rounds: "second" } });
+  priced.released("bxpriced", at("2026-12-09T12:00:00Z"));
+  priced.clock.now = at("2026-12-10T12:00:00Z");
+  const pricedText = statsText(await boxStats({ ...removedBackend, boxLog: priced.log, now: () => priced.clock.now }, {}));
+  assert.match(pricedText, /^Total .* \$1\.00$/m);
+  assert.doesNotMatch(pricedText, noCostCounted);
+
+  const charged = world();
+  madeAndEnded(charged, "bxplain", "2026-12-09T10:00:00Z", { backend: "cloud:old" });
+  const dayStart = at("2026-12-09T00:00:00Z");
+  charged.log.copyCharges("cloud:old", [{ day: "2026-12-09", start: dayStart, end: dayStart + DAY, charges: [{ amount: 0.5, currency: "USD", sharedAmongTheDaysBoxes: false }] }], dayStart + DAY);
+  charged.clock.now = at("2026-12-10T12:00:00Z");
+  const chargedText = statsText(await boxStats({ ...removedBackend, boxLog: charged.log, now: () => charged.clock.now }, {}));
+  assert.match(chargedText, /^Charges not shared to any box: cloud:old \$0\.50\.$/m);
+  assert.doesNotMatch(chargedText, noCostCounted);
+
+  const plain = world();
+  madeAndEnded(plain, "bxplain", "2026-12-09T10:00:00Z", { backend: "cloud:old" });
+  plain.clock.now = at("2026-12-10T12:00:00Z");
+  assert.match(statsText(await boxStats({ ...removedBackend, boxLog: plain.log, now: () => plain.clock.now }, {})), noCostCounted);
+});
+
 test("bb box stats refuses --until before --since and says what to give (115)", async () => {
   const w = world();
   w.clock.now = at("2026-12-10T12:00:00Z");
