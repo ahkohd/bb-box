@@ -55,6 +55,7 @@ is a log: bb-box does not file these with BB.
 | [Let a plugin hold a machine against Send now](#39-let-a-plugin-hold-a-machine-against-send-now) | not met in 0.6.15 | restores of boxes threads run on stay off (070's G17), as "Send now" can start a turn between bb-box's last check and its stop |
 | [Report a provider CLI install that did not change it](#40-report-a-provider-cli-install-that-did-not-change-it) | not met in 0.50.1 | an install or update that failed on a box said it succeeded, so boxes kept old harnesses unseen until their versions were read by hand (#1515) |
 | [Show every provider CLI's latest version](#41-show-every-provider-clis-latest-version) | not met in 0.50.1 | Antigravity's CLI shows no latest version or update action, so "Update all" passes over it; it belongs to the ACP Pooler plugin, not bb-box |
+| [Tell a native install from an npm one in npm's bin folder](#42-tell-a-native-install-from-an-npm-one-in-npms-bin-folder) | not met in 0.52.0 | on a Linux box, BB takes Claude Code for an npm install and reads its latest version from npm, so its update of Claude Code runs nothing; Claude Code's own updater still updates it |
 
 ## 1. BB's host app on Windows
 
@@ -1551,6 +1552,46 @@ update, or that the list says why it cannot update one.
 
 **Until then.** Nothing in bb-box: the ACP Pooler plugin installs `agy`,
 and bb-box leaves it as that plugin has it.
+
+## 42. Tell a native install from an npm one in npm's bin folder
+
+**Status in BB 0.52.0: not met.**
+
+**What bb-box needs.** BB's provider CLI updates to update Claude Code on a
+Linux box. Since
+[113](decisions/113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md)
+Claude Code is in its native layout, in
+`~/.local/share/claude/versions/<version>`, linked from `~/.local/bin/claude`,
+where its own installer puts it on Linux. The same images set npm's global
+prefix to `~/.local`, in Node's global npmrc, so Pi's npm install has its
+command in `~/.local/bin` too.
+
+**What BB does now.** In two Proxmox LXC Linux boxes, one moved by `bb box
+tools move` and one from a new image, `bb machine provider-cli status`
+reported Claude Code with `installSource` `npmGlobal` and
+`npmGlobalPackageVersion` null, and took its latest version from npm. As the
+box user, `npm prefix -g` was `~/.local`, `npm ls -g` listed only
+`@earendil-works/pi-coding-agent`, and `~/.local/bin/claude` led into
+`~/.local/share/claude/versions`. On 11 December 2026 npm's dist-tags for
+`@anthropic-ai/claude-code` were `latest` 2.1.341 and `next` 2.1.345, and
+Claude Code's native `latest` channel was 2.1.345. So the box at 2.1.341
+showed no update, the box at 2.1.345 showed 2.1.341 as the latest, and BB's
+update of Claude Code ran nothing. In a Windows box, where npm's bin folder
+is `%APPDATA%\npm`, BB reported the same layout as an external install, with
+2.1.345 as the latest and `claude.exe update` as its update. BB reports Codex
+as `npmGlobal` in the Linux boxes too, but its update action is `codex
+update`, which works.
+
+**What we ask.** Count a CLI as an npm global install only when npm has its
+package: `npm ls -g` lists it, or its command leads into `npm root -g`.
+Otherwise read where the command leads. For Claude Code, a target in
+`~/.local/share/claude/versions` is the native install, whose latest version
+is the native channel's and whose update is `claude update`.
+
+**Until then.** On a Linux box, Claude Code's own auto-update, or `claude
+update` run as the box user, updates it. bb-box could move npm's prefix out
+of `~/.local`, but that would move Pi and change every box's `PATH`, which
+113 settled, so it does not.
 
 ## Checked, no request needed
 
