@@ -63,8 +63,8 @@ test("init makes the first box user, hidden and in _developer, from the home tem
   assert.deepEqual(mac.members("_developer"), ["bbx-0"]);
   assert.match(mac.file("/Users/bbx-0/.zshenv")!, /path_helper/);
   const zshenv = mac.file("/Users/bbx-0/.zshenv")!;
-  assert.ok(zshenv.indexOf('PATH="$HOME/.local/bin:/usr/local/bin:$PATH"') > zshenv.lastIndexOf("/opt/homebrew"), "the box user's own CLIs first, prepended after Homebrew's and Node's");
-  assert.match(zshenv, /^export NPM_CONFIG_PREFIX="\$HOME\/\.local"$/m, "npm installs and updates globals in the box user's own prefix");
+  assert.ok(zshenv.indexOf('PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:$PATH"') > zshenv.lastIndexOf("/opt/homebrew"), "the box user's own CLIs first, then npm's, prepended after Homebrew's and Node's");
+  assert.match(zshenv, /^export NPM_CONFIG_PREFIX="\$HOME\/\.npm-global"$/m, "npm installs and updates globals in a folder of their own, apart from Claude Code's command (125)");
   assert.match(mac.file("/Users/bbx-0/Library/LaunchAgents/com.trycua.cua-driver.plist")!, /<string>serve<\/string>/);
   assert.match(
     mac.file("/Users/bbx-0/Library/Preferences/ByHost/com.apple.screensaver.0A1B2C3D-0000-4000-8000-000000000001.plist")!,
@@ -111,7 +111,8 @@ test("init makes the first box user, hidden and in _developer, from the home tem
 test("init gives a free Mac's waiting box user the home template's agent CLIs again, replacing theirs, so a spare made before setup-mac.sh gets the new ones (113)", () => {
   const mac = readyMac();
   const template = join(mac.root, "usr/local/share/bb-box/home");
-  const pi = ".local/lib/node_modules/@earendil-works/pi-coding-agent";
+  const pi = ".npm-global/lib/node_modules/@earendil-works/pi-coding-agent";
+  const sharedPi = ".local/lib/node_modules/@earendil-works/pi-coding-agent";
   for (const dir of [".local/share/claude/versions", ".local/bin", pi, ".codex/packages/standalone/releases/0.157.1-aarch64-apple-darwin"]) mkdirSync(join(template, dir), { recursive: true });
   writeFileSync(join(template, ".local/share/claude/versions/2.1.283"), "#!/bin/sh\n", { mode: 0o755 });
   symlinkSync("../share/claude/versions/2.1.283", join(template, ".local/bin/claude"));
@@ -123,11 +124,14 @@ test("init gives a free Mac's waiting box user the home template's agent CLIs ag
     ".codex/packages/standalone/releases/0.150.0-aarch64-apple-darwin/bin/codex",
     ".codex/packages/standalone/releases/.staging.4242/bin/codex",
     `${pi}/old.js`,
+    `${sharedPi}/dist/cli.js`,
     "Library/Containers/com.apple.Notes/Data/notes",
   ]) {
     mkdirSync(dirname(join(waiting, superseded)), { recursive: true });
     writeFileSync(join(waiting, superseded), "#!/bin/sh\n");
   }
+  mkdirSync(join(waiting, ".local/bin"), { recursive: true });
+  symlinkSync("../lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", join(waiting, ".local/bin/pi"));
   writeFileSync(join(waiting, ".zshenv"), "old\n");
   mac.flag("library-refuses-chown");
   const owned = mac.lines("owners").length;
@@ -138,6 +142,7 @@ test("init gives a free Mac's waiting box user the home template's agent CLIs ag
   assert.deepEqual(readdirSync(join(waiting, ".local/share/claude/versions")), ["2.1.283"], "the versions the template no longer has are gone");
   assert.deepEqual(readdirSync(join(waiting, ".codex/packages/standalone/releases")), ["0.157.1-aarch64-apple-darwin"], "and Codex's older releases and a staging folder a failed install left");
   assert.deepEqual(readdirSync(join(waiting, pi)), ["new.js"], "Pi's package is replaced, not merged, so a new pin's files do not mix with the old");
+  assert.deepEqual([existsSync(join(waiting, sharedPi)), existsSync(join(waiting, ".local/bin/pi"))], [false, false], "and Pi from before 125, beside Claude Code's command, goes");
   assert.equal(mac.file("/Users/bbx-0/.zshenv"), mac.file("/usr/local/share/bb-box/home/.zshenv"), "the new PATH");
   assert.equal(existsSync(join(waiting, "from-setup")), false, "only the agent CLIs and .zshenv come again");
   const newOwners = mac.lines("owners").slice(owned);
@@ -700,8 +705,14 @@ function setupMac<Mac extends FakeMacos = FakeMacos>(mac: Mac = fakeMacos({ temp
 
 test("setup-mac.sh makes the admin user, installs the helper, template, Homebrew and Cua Driver, and signs in the first box user", () => {
   const mac = setupMac();
+  const oldTemplate = join(mac.root, "usr/local/share/bb-box/home/.local");
+  mkdirSync(join(oldTemplate, "lib/node_modules/@earendil-works/pi-coding-agent/dist"), { recursive: true });
+  writeFileSync(join(oldTemplate, "lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js"), "#!/bin/sh\n", { mode: 0o755 });
+  mkdirSync(join(oldTemplate, "bin"), { recursive: true });
+  symlinkSync("../lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", join(oldTemplate, "bin/pi"));
   const result = mac.setup(["--key", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPoolKeyForTests bb-box"]);
   assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual([existsSync(join(oldTemplate, "bin/pi")), existsSync(join(oldTemplate, "lib/node_modules"))], [false, false], "an older template's Pi, beside Claude Code's command, goes (125)");
   assert.match(result.stdout, /^Installing Homebrew as person\.\nThis Mac is ready for bb-box's SSH host pool, at reset generation 0, once a person has done the steps below\.\n/);
   assert.ok(result.stdout.includes("\n  mac-mini bbbox-admin@192.0.2.30 macos,macos-desktop\n"), result.stdout);
   assert.ok(result.stdout.includes("\n  192.0.2.30 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMacHostKeyForTests\n"));
@@ -725,10 +736,11 @@ test("setup-mac.sh makes the admin user, installs the helper, template, Homebrew
     ["claude", `../share/claude/versions/${CLAUDE}`, `.local/share/claude/versions/${CLAUDE}`],
     ["codex", "../../.codex/packages/standalone/current/bin/codex", `.codex/packages/standalone/releases/${CODEX}-aarch64-apple-darwin/bin/codex`],
     ["codex-code-mode-host", "../../.codex/packages/standalone/current/bin/codex-code-mode-host", `.codex/packages/standalone/releases/${CODEX}-aarch64-apple-darwin/bin/codex-code-mode-host`],
-    ["pi", "../lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", ".local/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js"],
+    ["pi", "../lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", ".npm-global/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js"],
   ]) {
-    assert.equal(readlinkSync(join(mac.root, home, ".local/bin", command)), link, command);
-    assert.equal(realpathSync(join(mac.root, home, ".local/bin", command)), realpathSync(join(mac.root, home, target)), command);
+    const bin = command === "pi" ? ".npm-global/bin" : ".local/bin";
+    assert.equal(readlinkSync(join(mac.root, home, bin, command)), link, command);
+    assert.equal(realpathSync(join(mac.root, home, bin, command)), realpathSync(join(mac.root, home, target)), command);
     assert.ok(statSync(join(mac.root, home, target)).mode & 0o111, `${command} is executable`);
     assert.ok(!readdirSync(join(mac.root, "usr/local/bin")).includes(command), `no ${command} in /usr/local/bin to shadow the box user's own`);
   }
@@ -1403,7 +1415,7 @@ test("setup-mac.sh gives the iOS slots' home the template's agent CLIs and .zshe
   assert.equal(readlinkSync(join(slotHome, ".local/bin/claude")), `../share/claude/versions/${CLAUDE}`, "a slot's user has the box users' own Claude Code, as /usr/local/bin has none");
   assert.deepEqual(readdirSync(join(slotHome, ".local/share/claude/versions")), [`${CLAUDE}`], "and only the template's versions");
   assert.equal(readlinkSync(join(slotHome, ".codex/packages/standalone/current")), `releases/${CODEX}-aarch64-apple-darwin`, "and its Codex");
-  assert.ok(existsSync(join(slotHome, ".local/bin/pi")), "and its Pi");
+  assert.ok(existsSync(join(slotHome, ".npm-global/bin/pi")), "and its Pi, in npm's own folder (125)");
   assert.equal(mac.file("/usr/local/share/bb-box/slot-home/.zshenv"), readFileSync(fileURLToPath(new URL("../setup/ssh-pool/mac-home/.zshenv", import.meta.url)), "utf8"), "and the PATH that finds them");
 });
 

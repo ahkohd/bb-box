@@ -27,7 +27,7 @@ stage=$(runuser -u "$user" -- env PATH=/usr/bin:/bin mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
 as_user() {
-  runuser -u "$user" -- env HOME="$home" PATH="$home/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@"
+  runuser -u "$user" -- env HOME="$home" PATH="$home/.local/bin:$home/.npm-global/bin:/usr/local/bin:/usr/bin:/bin" "$@"
 }
 
 install_claude_native() {
@@ -74,11 +74,11 @@ install_npm_global() {
     package=$(tar -xzOf "$file" package/package.json)
     name=$(jq -er .name <<<"$package")
     [ "$(jq -r .version <<<"$package")" = "$version" ] || { echo "the package is not $name $version" >&2; exit 1; }
-    npm install -g --prefix "$HOME/.local" --cache "$(dirname "$file")/npm-cache" --ignore-scripts --no-fund --no-audit --no-update-notifier --loglevel=error "$file" >&2
+    npm install -g --prefix "$HOME/.npm-global" --cache "$(dirname "$file")/npm-cache" --ignore-scripts --no-fund --no-audit --no-update-notifier --loglevel=error "$file" >&2
     while IFS= read -r command; do
-      [ -x "$HOME/.local/bin/$command" ] || { echo "npm did not install $command for $name" >&2; exit 1; }
+      [ -x "$HOME/.npm-global/bin/$command" ] || { echo "npm did not install $command for $name" >&2; exit 1; }
     done < <(jq -r "if (.bin | type) == \"string\" then (.name | split(\"/\") | last) else (.bin | keys[]) end" <<<"$package")
-    echo "$HOME/.local/lib/node_modules/$name"
+    echo "$HOME/.npm-global/lib/node_modules/$name"
   ' sh "$1" "$2"
 }
 

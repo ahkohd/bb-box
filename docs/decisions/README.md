@@ -117,7 +117,7 @@ which records still stand as written. The current design as a whole is in
 | [110](110-windows-boot-address-runs-at-normal-priority-without-wmi-or-dad.md) | Windows boot address runs at normal priority without WMI or DAD | Accepted; extends 039 and 054 |
 | [111](111-a-box-can-change-hands-between-threads-and-your-machines.md) | A box can change hands between threads and your machines | Accepted; extends 036; partly superseded by 119 |
 | [112](112-an-image-is-due-12-hours-before-its-interval-ends.md) | An image is due 12 hours before its interval ends | Accepted; partly supersedes 049 |
-| [113](113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md) | Harness CLIs are installed under the box user in their updaters' own layouts | Accepted; extends 049 and 054 |
+| [113](113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md) | Harness CLIs are installed under the box user in their updaters' own layouts | Accepted; extends 049 and 054; extended by 124; partly superseded by 125, on the box user's npm prefix |
 | [114](114-a-boat-sandbox-that-failed-reads-as-stopped.md) | A boat.dev sandbox that failed reads as stopped | Accepted; supersedes 068's `unknown` power for boat's `error` state |
 | [115](115-box-stats-come-from-a-lasting-roll-up-of-the-box-log.md) | Box stats come from a lasting roll-up of the box log | Accepted; extends 069 and 111; extended by 118; first build in [115 results](115-results.md) |
 | [116](116-failed-and-gone-boxes-go-an-hour-after-they-end.md) | Failed and gone boxes go an hour after they end | Accepted; extends 069 and 115 |
@@ -128,3 +128,5 @@ which records still stand as written. The current design as a whole is in
 | [121](121-hetzner-cloud-labels-all-it-makes-and-reports-what-carries-no-label.md) | Hetzner Cloud labels all it makes and reports what carries no label | Accepted; extends 055 and 123 |
 | [122](122-the-image-lock-ends-with-its-run-and-a-run-spares-live-single-builds.md) | The image lock ends with its run, and a run spares live single builds | Accepted; extends 049 |
 | [123](123-hetzner-cloud-backs-off-at-the-account-limit-and-builds-host-images-only-when-wanted.md) | Hetzner Cloud backs off at the account's limit and builds host images only when wanted | Accepted; extends 055 |
+| [124](124-existing-boxes-move-their-harness-clis-in-place-when-a-person-asks.md) | Existing boxes move their harness CLIs in place when a person asks | Accepted; extends 113; extended by 125; [results](124-results.md) |
+| [125](125-the-box-users-npm-global-packages-have-a-folder-of-their-own.md) | The box user's npm global packages have a folder of their own | Accepted; partly supersedes 113; extends 124; [results](125-results.md) |

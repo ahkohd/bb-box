@@ -41,7 +41,7 @@ else
 fi
 t "PATH" sh -c 'echo $PATH'
 # BB's updater runs `npm install -g` as the box user for an agent CLI.
-t "npm -g as the box user" sh -c 'p=$(npm config get prefix); [ "$p" = "$HOME/.local" ] && [ -w "$p/lib" ] && case ":$PATH:" in *":$p/bin:"*) echo "$p" ;; *) echo "$p/bin is not on PATH"; exit 1 ;; esac'
+t "npm -g as the box user" sh -c 'p=$(npm config get prefix); [ "$p" = "$HOME/.npm-global" ] && [ -w "$p/lib" ] && case ":$PATH:" in *":$p/bin:"*) echo "$p" ;; *) echo "$p/bin is not on PATH"; exit 1 ;; esac'
 t "tools" sh -c 'for c in node npm pnpm yarn uv gh rg fd jj git-lfs claude codex pi docker psql redis-cli sqlite3 tree vim nvim; do command -v $c >/dev/null || { echo missing $c; exit 1; }; done; node --version; uv --version; claude --version | head -1'
 t "agent CLIs the box user owns" sh -c 'for c in claude codex pi; do p=$(command -v $c) || { echo "missing $c"; exit 1; }; r=$(readlink -f "$p"); case $r in "$HOME"/*) [ -O "$r" ] || { echo "$r is not owned by $(id -un)"; exit 1; } ;; *) echo "$c runs $r, outside $HOME"; exit 1 ;; esac; done; echo "claude, codex and pi in $HOME"'
 t "codex code-mode host" sh -c 'codex=$(command -v codex) || { echo "missing codex"; exit 1; }; real=$(readlink -f "$codex") || { echo "cannot resolve $codex"; exit 1; }; host="$(dirname "$real")/codex-code-mode-host"; [ -f "$host" ] && [ -x "$host" ] && echo "$host" || { echo "missing $host"; exit 1; }'

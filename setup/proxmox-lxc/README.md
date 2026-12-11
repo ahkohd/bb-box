@@ -225,9 +225,12 @@ Every download is checked against a pinned SHA-256, and kept in
 - `template/pins.json`: Node.js, GitHub CLI, ripgrep, fd, Jujutsu, uv, Claude
   Code, Codex (its complete release package, including `codex-code-mode-host`
   beside `codex`) and Pi, for x86_64 and arm64. Claude Code, Codex and Pi are
-  installed as the box user, in `~/.local` and `~/.codex`, where their own
-  updaters and BB's provider CLI updates work
-  ([113](../../docs/decisions/113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md)).
+  installed as the box user, in `~/.local`, `~/.codex` and npm's own folder,
+  `~/.npm-global`, where their own updaters and BB's provider CLI updates work
+  ([113](../../docs/decisions/113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md),
+  [125](../../docs/decisions/125-the-box-users-npm-global-packages-have-a-folder-of-their-own.md)).
+  `bb box tools move` moves a box made before that, in place
+  ([124](../../docs/decisions/124-existing-boxes-move-their-harness-clis-in-place-when-a-person-asks.md)).
   Pi's pin is its npm tarball, checked like the rest. npm installs its
   dependencies from the registry when the image is built, without running
   their scripts. A Pi release with an `npm-shrinkwrap.json` locks them to
@@ -888,7 +891,8 @@ Every template:
   and buildx, which starts at its first use (041), the Postgres, Redis and
   SQLite clients, Vim and Neovim, and tools such as `tree`, `bc`, `zstd`,
   `socat` and `netstat`;
-- pnpm and Yarn through Corepack, and `~/.local/bin` on `box`'s PATH;
+- pnpm and Yarn through Corepack, and `~/.local/bin`, then npm's
+  `~/.npm-global/bin`, on `box`'s PATH;
 - apt's package lists from the build, so `sudo apt-get install <package>`
   works at once. When apt answers 404 Not Found, run `sudo apt-get update`;
 - SSH with keys only; each box makes its own host keys at first boot;

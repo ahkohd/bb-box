@@ -142,6 +142,7 @@ import {
   type UserspaceUpdate,
   type UserspaceUpdateStep,
 } from "./gpu-userspace.ts";
+import { moveCommand, moveFailedWords, moveFiles, movesToolsOn, newMoveRun, MOVE_TIMEOUT_MS, OLD_TOOLS_READ_MS, OLD_TOOLS_READS_AT_ONCE, OLD_TOOLS_UNREAD_WAIT_MS, npmLeftShared, oldToolsRead, parseMove, parseOldTools, toolsLeftOld, type HomeTool, type MoveOwner, type MovingOs, type OldTools, type ToolMove } from "./home-tools.ts";
 import { CARD_CHECK_COMMAND, judgeCardCheck } from "../backends/card-check.ts";
 
 export type BoxState =
@@ -238,6 +239,8 @@ export interface BoxRecord {
   readonly userspaceRead?: UserspaceReading | null;
   readonly userspaceUpdate?: UserspaceUpdate | null;
   readonly userspaceRunningSeenAt?: number | null;
+  readonly oldTools?: OldTools | null;
+  readonly oldToolsUnreadAt?: number | null;
   /** Set by the backend's claim, before it makes or changes anything. */
   readonly guest: Guest | null;
   readonly state: BoxState;
@@ -315,6 +318,26 @@ export interface UserspaceUpdateOptions {
   readonly who?: Actor;
   readonly checkRestart?: (box: BoxRecord) => Promise<void>;
   readonly signal?: AbortSignal;
+}
+
+export const DISK_READINGS_CLEARED: Partial<BoxRecord> = { oldTools: null, oldToolsUnreadAt: null };
+
+export interface ToolsMoveOptions {
+  readonly check?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface ToolsMoveAnswer {
+  readonly box: BoxRecord;
+  readonly os: MovingOs;
+  readonly check: boolean;
+  readonly moves: readonly ToolMove[];
+}
+
+export interface BoxWithOldTools {
+  readonly box: BoxRecord;
+  readonly tools: readonly HomeTool[];
+  readonly sharedNpm: boolean;
 }
 
 export interface UserspaceUpdateAnswer {
@@ -548,6 +571,10 @@ export const SPARES = "spare";
 /** The thread of your machines: boxes you own, kept as BB machines (036). BB's thread IDs never take this form either. */
 export const OPERATOR = "operator";
 
+export function moveOwnerOf(threadId: string): MoveOwner {
+  return threadId === OPERATOR ? { machine: true } : { thread: threadId };
+}
+
 /** Whether boxes of `threadId` belong to a thread, as opposed to the spares or your machines. */
 export function ownedByThread(threadId: string): boolean {
   return threadId !== SPARES && threadId !== OPERATOR;
@@ -597,6 +624,7 @@ export interface BoxesDeps {
    * standard images had it (049).
    */
   readonly imageTools?: Readonly<Record<string, string>>;
+  readonly setup?: string;
   /**
    * The spares of projects' images wanted now (#440): one per image, backend
    * and kind, from the build in `ref`, which is current there.
@@ -1361,6 +1389,19 @@ const recordKey = (threadId: string, boxId: string) => `box/${threadId}/${boxId}
 const checkedGpuKey = (boxId: string) => `gpu-check/${boxId}`;
 const RECOVERY_READ_MS = 15_000;
 const indexKey = (boxId: string) => `index/${boxId}`;
+
+async function eachAtMost<T, R>(items: readonly T[], atOnce: number, task: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await task(items[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(atOnce, items.length) }, worker));
+  return results;
+}
 
 class Queue {
   #tail: Promise<unknown> = Promise.resolve();
@@ -4404,6 +4445,54 @@ export class Boxes {
     } finally {
       steps.close();
     }
+  }
+
+  async moveTools(threadId: string, ref: string, options: ToolsMoveOptions = {}): Promise<ToolsMoveAnswer> {
+    const box = await this.get(threadId, ref);
+    if (this.#disposed) throw new BoxError("restarting", `${PRODUCT} is stopping, as for an update. Try again once it is back.`);
+    return this.#chain(box.id, () => this.#moveTools(box, options));
+  }
+
+  async #moveTools(box: BoxRecord, options: ToolsMoveOptions): Promise<ToolsMoveAnswer> {
+    const current = await this.#stillHeld(box);
+    const os = current.capabilities.os;
+    if (!movesToolsOn(os) || !current.capabilities.command) {
+      throw new BoxError("unsupported", `Box ${current.name} is a ${current.kindLabel} box: ${PRODUCT} moves Claude Code, Codex and Pi only in Linux and Windows boxes. Nothing changed.`);
+    }
+    if (current.state === "stopped") throw new BoxError("not_ready", `Start box ${current.name} first: ${PRODUCT} moves the tools in a running box. Nothing changed.`);
+    this.#require(current, "ready");
+    const check = options.check === true;
+    const text = new TextEncoder();
+    const run = newMoveRun();
+    for (const [path, body] of moveFiles(os, current.capabilities.arch, run, this.#deps.setup)) {
+      await this.#reach(current, (transport) => transport.writeFile(path, text.encode(body), { mode: "0644", signal: options.signal }), options.signal);
+    }
+    const result = await this.runOwn(current, moveCommand(os, check, run), { timeoutMs: MOVE_TIMEOUT_MS, maxOutputBytes: 64 * 1024, signal: options.signal });
+    const moves = parseMove(result.stdout);
+    if (!moves) throw new BoxError("failed", moveFailedWords(current.name, moveOwnerOf(current.threadId), `${result.stdout}\n${result.stderr}`, result));
+    if (!check) this.#deps.log?.(`Moved the coding agent tools in ${describeBox(current)}: ${moves.map((move) => `${move.tool} ${move.home}`).join(", ")}.`);
+    const reading: Partial<BoxRecord> = { oldTools: { tools: toolsLeftOld(moves), sharedNpm: npmLeftShared(moves), at: this.#now() }, oldToolsUnreadAt: null };
+    const recorded = await this.update(current, (now) => (now.restoring ? {} : reading));
+    return { box: recorded ?? current, os, check, moves };
+  }
+
+  async boxesWithOldTools(signal?: AbortSignal): Promise<BoxWithOldTools[]> {
+    const boxes = (await this.all()).filter((box) => box.threadId !== SPARES && box.guest && box.capabilities.command && movesToolsOn(box.capabilities.os) && (box.state === "ready" || box.state === "stopped"));
+    const read = await eachAtMost(boxes, OLD_TOOLS_READS_AT_ONCE, async (box): Promise<BoxRecord> => {
+      const os = box.capabilities.os;
+      if (!this.#readsOldTools(box) || !movesToolsOn(os)) return box;
+      const result = await this.runOwn(box, oldToolsRead(os), { timeoutMs: OLD_TOOLS_READ_MS, maxOutputBytes: 4096, signal }).catch(() => null);
+      const reading = result?.exitCode === 0 ? parseOldTools(result.stdout) : null;
+      const change: Partial<BoxRecord> = reading ? { oldTools: { ...reading, at: this.#now() }, oldToolsUnreadAt: null } : { oldToolsUnreadAt: this.#now() };
+      return (await this.update(box, (now) => (now.restoring ? {} : change))) ?? box;
+    });
+    return read.flatMap((box) => (box.oldTools && (box.oldTools.tools.length || box.oldTools.sharedNpm) ? [{ box, tools: box.oldTools.tools, sharedNpm: box.oldTools.sharedNpm === true }] : []));
+  }
+
+  #readsOldTools(box: BoxRecord): boolean {
+    if (box.state !== "ready" || box.restoring || this.#work.has(box.id)) return false;
+    if (box.oldTools && !box.oldTools.tools.length && box.oldTools.sharedNpm === false) return false;
+    return !box.oldToolsUnreadAt || this.#now() - box.oldToolsUnreadAt >= OLD_TOOLS_UNREAD_WAIT_MS;
   }
 
   async userspaceChecks(signal?: AbortSignal): Promise<DoctorCheck[]> {

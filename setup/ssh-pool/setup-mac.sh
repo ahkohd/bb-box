@@ -239,15 +239,17 @@ for program in codex codex-code-mode-host; do
 done
 for old in "$standalone/releases"/*; do [ "$old" = "$standalone/releases/$release" ] || rm -rf "$old"; done
 
-pi_package=$template/.local/lib/node_modules/@earendil-works/pi-coding-agent
-if ! grep -q "\"version\": *\"$PI_VERSION\"" "$pi_package/package.json" 2>/dev/null || [ ! -e "$template/.local/bin/pi" ]; then
+pi_package=$template/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent
+if ! grep -q "\"version\": *\"$PI_VERSION\"" "$pi_package/package.json" 2>/dev/null || [ ! -e "$template/.npm-global/bin/pi" ]; then
   download=$(pinned_download pi "$PI_VERSION" "$PI_SHA256" \
     "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-$PI_VERSION.tgz") || exit 1
-  npm install -g --prefix "$template/.local" --cache "$(dirname "$download")/npm-cache" --ignore-scripts --no-fund --no-audit --no-update-notifier --loglevel=error "$download" >/dev/null ||
+  npm install -g --prefix "$template/.npm-global" --cache "$(dirname "$download")/npm-cache" --ignore-scripts --no-fund --no-audit --no-update-notifier --loglevel=error "$download" >/dev/null ||
     { rm -rf "$(dirname "$download")"; die "npm could not install pi $PI_VERSION in the box users' home template."; }
   rm -rf "$(dirname "$download")"
 fi
-[ -e "$template/.local/bin/pi" ] || die "npm did not install pi in the box users' home template."
+[ -e "$template/.npm-global/bin/pi" ] || die "npm did not install pi in the box users' home template."
+rm -rf "$template/.local/bin/pi" "$template/.local/lib/node_modules/@earendil-works/pi-coding-agent"
+rmdir "$template/.local/lib/node_modules/@earendil-works" "$template/.local/lib/node_modules" "$template/.local/lib" 2>/dev/null || :
 
 # BlackHole 2ch (#631, 058): a virtual audio device whose output comes back on
 # its input. The Mac has no microphone of its own, so it is the only input, and
@@ -376,7 +378,7 @@ fi
 
 slot_home=$ROOT$SHARE/slot-home
 staged=$ROOT$SHARE/.slot-home-staged
-AGENT_CLI_HOMES=".local .codex"
+AGENT_CLI_HOMES=".local .codex .npm-global"
 copy_tree() { cp -Rc "$1" "$2" 2>/dev/null || { rm -rf "$2" && cp -R "$1" "$2"; }; }
 spares_refreshed=yes
 if [ -d "$slot_home" ]; then

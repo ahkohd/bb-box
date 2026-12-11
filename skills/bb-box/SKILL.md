@@ -651,6 +651,16 @@ agent mostly needs:
   `--no-wait` starts it and says how far the build is; run it again to see.
   Where BB's user cannot use Docker, it prints the lines that fix it, for
   the user to run.
+- `bb box tools move <box>`, which moves Claude Code, Codex and Pi in a
+  Linux or Windows box into the layouts their own updaters use, where an
+  older image left root-owned copies. It installs a missing tool from the
+  pins as the box user, keeps one already in its updater's layout, removes
+  what shadows it, and removes each old copy no program runs from. On Linux
+  it moves Pi from `~/.local` to `~/.npm-global`, sets npm's prefix there,
+  and leaves `/usr/local/bin/pi` leading to it for shells open before the
+  move. Run it again to finish a move that was stopped. It stops nothing and leaves settings and sign-ins alone. `--check` changes nothing.
+  It is refused in a stopped box, in a macOS box, and where the box gives no
+  root.
 - `bb plugin logs bb-box`, which says why each box was released, and how long
   each step of joining BB took.
 - `bb box stats`, which says how boxes were used over time: boxes made,

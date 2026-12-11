@@ -52,9 +52,26 @@ An image counts as due from 12 hours before its week or month is up. A build end
 
 A Windows image is refreshed in a box of its current build, which installs Windows' updates and the pinned tools. The build before stays as a rollback until the next refresh succeeds. How to go back to it is in the [Proxmox QEMU](../../setup/proxmox-qemu/README.md#update) and [Tart](../../setup/tart/README.md#update) guides. Proxmox QEMU's Linux images are refreshed the same way, in a box, with the build before kept as a rollback.
 
-A standard image installs Claude Code, Codex and Pi as the box user, in `~/.local` and `~/.codex`, or the matching folders in the user's profile on Windows. Their own updaters, and BB's provider CLI updates, keep them current on a box between rebuilds. So a box can run a newer version than its image's record says. A rebuild moves an older image's copies there, and a new box starts with the versions the image pins.
+A standard image installs Claude Code, Codex and Pi as the box user: Claude Code in `~/.local`, Codex in `~/.codex`, and Pi in npm's own folder, `~/.npm-global`, whose `bin` is on the box user's PATH after `~/.local/bin`. On Windows they go in the matching folders in the user's profile. npm's folder is apart from `~/.local/bin` so that BB counts Claude Code there as its native install, takes its latest version from Claude Code's own releases, and updates it with `claude update` ([125](../decisions/125-the-box-users-npm-global-packages-have-a-folder-of-their-own.md)). Their own updaters, and BB's provider CLI updates, keep them current on a box between rebuilds. So a box can run a newer version than its image's record says. A rebuild moves an older image's copies there, and a new box starts with the versions the image pins.
 
-A box made before that rebuild keeps the copies its image had, owned by root or, on Windows, on the machine's PATH, so BB's updates of them still fail there. To get the new layout, release the box and acquire a new one. To keep a Linux box with work in it, install the tools again as the box user, each with its own installer, and Pi with `npm install -g --prefix ~/.local @earendil-works/pi-coding-agent`. `~/.local/bin` comes first on the box's PATH, so those copies take over.
+A box made before that rebuild keeps the copies its image had, owned by root or, on Windows, on the machine's PATH, so BB's updates of them fail there. A Linux box made before npm had its own folder has Pi and npm's prefix in `~/.local`, so BB's update of Claude Code does nothing there. `bb box doctor` names these boxes, your machines first. Move a box's tools without remaking it:
+
+```sh
+bb box tools move <box> --check     # says what it would do, and changes nothing
+bb box tools move <box>             # a thread's box, in the thread or with --thread <id>
+bb box tools move <machine> --machine
+bb box tools move --all             # every one of your Linux and Windows machines
+```
+
+For each tool, it works like this:
+
+- A tool already in its updater's layout, as when its own updater installed it, stays as it is, at its version.
+- On Linux, a Pi in `~/.local` is copied as it is to `~/.npm-global`, at its own version, and npm's prefix and the box user's PATH are set to that folder. When both folders have a Pi, the newer one is kept.
+- Any other is installed as the box user from the pins of this BB Box, checked against their SHA-256, as a new image installs it.
+- Then the old copy stops shadowing it. On Linux, the links in `/usr/local/bin` into `/opt/bb-box-tools` go, and so does `~/.local/bin/pi`. `/usr/local/bin/pi` then leads to `~/.npm-global/bin/pi`, so a terminal, SSH connection or desktop session that was open before the move still finds Pi. A new one finds it in `~/.npm-global/bin` first. A shell that already ran Pi from `~/.local/bin` remembers that place: run `hash -r` in it, or open a new one. On Windows, the machine PATH's `bb-box-tools` entries go, and the box user's folders go first on the user PATH.
+- The old copy is removed once no program runs from it. A Codex or Pi that runs from it keeps running, and the command leaves the copy and says so. Run the command again once that program has ended. A BB daemon that is already running finds Pi in its new folder without a restart.
+
+It stops and restarts nothing, and never touches the tools' settings or sign-ins, in `~/.claude`, `~/.codex` and `~/.pi`. Running it again changes nothing that is done. A move that is stopped part way, as at BB's time limit, says so; run it again to finish it. It took about 25 s on a Linux box and a minute on a Windows one, most of it downloads and npm. It needs root in the box: sudo on Linux. Afterwards, BB's "Update all" and each tool's own updater, run as the box user, update them.
 
 ## Tool versions and their pins
 

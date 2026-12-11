@@ -1,7 +1,8 @@
 param(
-  [Parameter(Mandatory)] [ValidateSet('claude-code', 'codex', 'pi')] [string] $Name,
-  [Parameter(Mandatory)] [string] $File,
-  [Parameter(Mandatory)] [string] $Version
+  [ValidateSet('claude-code', 'codex', 'pi')] [string] $Name,
+  [string] $File,
+  [string] $Version,
+  [switch] $LeaveRunning
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -31,10 +32,27 @@ exit $LASTEXITCODE
 $CodexCmdThroughPs1 = '@"%ProgramFiles%\PowerShell\7\pwsh.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0codex.ps1" %*'
 $Npm = 'C:\Program Files\nodejs\npm.cmd'
 
-function Stop-ProgramsIn([string[]] $dirs) {
-  $within = @($dirs | ForEach-Object { $_.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar })
-  $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $path = $_.Path; $path -and @($within | Where-Object { $path.StartsWith($_, 'OrdinalIgnoreCase') }).Count })
+function Get-ScopedPath($scope) { [Environment]::GetEnvironmentVariable('Path', $scope) }
+
+function Set-ScopedPath($scope, $value) { [Environment]::SetEnvironmentVariable('Path', $value, $scope) }
+
+function Get-ProgramsIn([string[]] $paths) {
+  $exact = @($paths | ForEach-Object { $_.TrimEnd('\', '/') })
+  $within = @($exact | ForEach-Object { $_ + [IO.Path]::DirectorySeparatorChar })
+  @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+      $path = $_.Path
+      $path -and (@($exact | Where-Object { [string]::Equals($path, $_, 'OrdinalIgnoreCase') }).Count -or @($within | Where-Object { $path.StartsWith($_, 'OrdinalIgnoreCase') }).Count)
+    })
+}
+
+function Get-RunningWords($running) {
+  (@($running) | Select-Object -First 3 | ForEach-Object { "$($_.ProcessName) ($($_.Id))" }) -join ', '
+}
+
+function Stop-ProgramsIn([string[]] $paths) {
+  $running = Get-ProgramsIn $paths
   if (-not $running.Count) { return }
+  if ($LeaveRunning) { throw "$(Get-RunningWords $running) runs from $($paths -join ' or '), so it is left as it was" }
   $running | Stop-Process -Force
   $running | Wait-Process -Timeout 30
 }
@@ -52,10 +70,6 @@ function Set-Release($staging, $release) {
   }
 }
 
-function Stop-Program($path) {
-  Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and [string]::Equals($_.Path, $path, 'OrdinalIgnoreCase') } | Stop-Process -Force
-}
-
 function Remove-LinkOrFolder($path) {
   $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
   if (-not $item) { return }
@@ -67,11 +81,22 @@ function Install-ClaudeNative {
   $bin = $UserBinOf['claude-code']
   New-Item -ItemType Directory -Force $versions, $bin | Out-Null
   $claude = Join-Path $bin 'claude.exe'
-  Stop-Program $claude
+  Stop-ProgramsIn $claude
   Copy-Item -LiteralPath $File (Join-Path $versions $Version) -Force
   Copy-Item -LiteralPath $File $claude -Force
   Get-ChildItem -LiteralPath $versions | Where-Object Name -ne $Version | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
   Join-Path $versions $Version
+}
+
+function Set-ContentWhenItDiffers($path, $text, $encoding) {
+  $now = Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue
+  if ($null -eq $now -or $now.TrimEnd() -ne $text.TrimEnd()) { Set-Content -LiteralPath $path $text -Encoding $encoding }
+}
+
+function Set-CodexElevated {
+  New-Item -ItemType Directory -Force $CodexElevatedBin | Out-Null
+  Set-ContentWhenItDiffers (Join-Path $CodexElevatedBin 'codex.ps1') $CodexThroughCurrent utf8
+  Set-ContentWhenItDiffers (Join-Path $CodexElevatedBin 'codex.cmd') $CodexCmdThroughPs1 ascii
 }
 
 function Install-CodexStandalone {
@@ -101,9 +126,7 @@ function Install-CodexStandalone {
   New-Item -ItemType Directory -Force (Split-Path $visible -Parent) | Out-Null
   Remove-LinkOrFolder $visible
   New-Item -ItemType Junction -Path $visible -Target (Join-Path $current 'bin') | Out-Null
-  New-Item -ItemType Directory -Force $CodexElevatedBin | Out-Null
-  Set-Content -LiteralPath (Join-Path $CodexElevatedBin 'codex.ps1') $CodexThroughCurrent -Encoding utf8
-  Set-Content -LiteralPath (Join-Path $CodexElevatedBin 'codex.cmd') $CodexCmdThroughPs1 -Encoding ascii
+  Set-CodexElevated
   Get-ChildItem -LiteralPath $releases -Directory | Where-Object { $_.FullName -ne $release } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
   $release
 }
@@ -114,7 +137,8 @@ function Install-NpmGlobal {
   if ($LASTEXITCODE) { throw "npm could not set the box user's prefix (exit $LASTEXITCODE)" }
   $package = Join-Path $prefix 'node_modules\@earendil-works\pi-coding-agent'
   Stop-ProgramsIn $package
-  $cache = Join-Path ([IO.Path]::GetTempPath()) "bb-box-npm-cache.$PID"
+  $cache = Join-Path ([IO.Path]::GetTempPath()) 'bb-box-npm-cache'
+  Remove-Item -LiteralPath $cache -Recurse -Force -ErrorAction SilentlyContinue
   try {
     & $Npm install -g --cache $cache --ignore-scripts --no-fund --no-audit --no-update-notifier --loglevel=error $File | Out-Host
     if ($LASTEXITCODE) { throw "npm could not install pi $Version (exit $LASTEXITCODE)" }
@@ -125,28 +149,75 @@ function Install-NpmGlobal {
   $package
 }
 
+function Get-HomeCopy($name) {
+  $npm = Join-Path $UserBinOf['pi'] "$($MachineCopyOf[$name]).cmd"
+  $own = switch ($name) {
+    'claude-code' { Join-Path $UserBinOf['claude-code'] 'claude.exe' }
+    'codex' {
+      $current = Get-Item -LiteralPath (Join-Path $env:USERPROFILE '.codex\packages\standalone\current') -Force -ErrorAction SilentlyContinue
+      if ($current) { Join-Path $(if ($current.LinkType) { @($current.Target)[0] } else { $current.FullName }) 'bin\codex.exe' }
+    }
+    'pi' { $npm }
+  }
+  foreach ($copy in @($own, $npm)) { if ($copy -and (Test-Path -LiteralPath $copy -PathType Leaf)) { return $copy } }
+}
+
 function Set-FirstOnUserPath([string[]] $dirs) {
-  $rest = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ -and $dirs -notcontains $_.TrimEnd('\') })
-  [Environment]::SetEnvironmentVariable('Path', ((@($dirs) + $rest) -join ';'), 'User')
+  $rest = @((Get-ScopedPath 'User') -split ';' | Where-Object { $_ -and $dirs -notcontains $_.TrimEnd('\') })
+  $path = (@($dirs) + $rest) -join ';'
+  if ($path -ne (Get-ScopedPath 'User')) { Set-ScopedPath 'User' $path }
 }
 
 function Remove-MachineCopy($dir) {
-  $kept = @([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' | Where-Object {
+  $now = Get-ScopedPath 'Machine'
+  $kept = @($now -split ';' | Where-Object {
       $_ -and $_.TrimEnd('\') -ne $dir -and -not $_.StartsWith("$dir\", 'OrdinalIgnoreCase')
     })
-  [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'Machine')
-  if (Test-Path -LiteralPath $dir) {
-    Stop-ProgramsIn $dir
-    Remove-Item -LiteralPath $dir -Recurse -Force
-    "removed $dir"
+  if (($kept -join ';') -ne $now) { Set-ScopedPath 'Machine' ($kept -join ';') }
+  $aside = "$dir.removing"
+  Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue
+  if (-not (Test-Path -LiteralPath $dir)) { return }
+  $running = Get-ProgramsIn $dir
+  if ($running.Count -and $LeaveRunning) { "left $dir, as $(Get-RunningWords $running) runs from it"; return }
+  Stop-ProgramsIn $dir
+  try { Rename-Item -LiteralPath $dir (Split-Path $aside -Leaf) -ErrorAction Stop }
+  catch {
+    if ($LeaveRunning) { "left $dir whole, as it could not be moved aside: $_"; return }
+    throw "could not move $dir aside to remove it, so it is left whole: $_"
   }
+  try { Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction Stop }
+  catch { "removed $dir from its place; what is left of it in $aside goes at the next run"; return }
+  "removed $dir"
 }
 
-$where = switch ($Name) {
-  'claude-code' { Install-ClaudeNative }
-  'codex' { Install-CodexStandalone }
-  'pi' { Install-NpmGlobal }
+function Install-HomeTool {
+  param(
+    [Parameter(Mandatory)] [ValidateSet('claude-code', 'codex', 'pi')] [string] $Name,
+    [string] $File,
+    [string] $Version,
+    [switch] $LeaveRunning
+  )
+  $userPath = $UserPathOf[$Name]
+  if ($File) {
+    if (-not $Version) { throw "home-tools.ps1 installs $Name from $File only with its -Version" }
+    $where = switch ($Name) {
+      'claude-code' { Install-ClaudeNative }
+      'codex' { Install-CodexStandalone }
+      'pi' { Install-NpmGlobal }
+    }
+    $did = "installed $Name $Version for $env:USERNAME in $where"
+  } else {
+    $where = Get-HomeCopy $Name
+    if (-not $where) { throw "$Name has no copy in $env:USERNAME's home to keep: give -File and -Version to install it" }
+    if ((Split-Path $where -Parent) -eq $UserBinOf['pi']) { $userPath = @($UserBinOf['pi']) }
+    elseif ($Name -eq 'codex') { Set-CodexElevated }
+    $did = "kept $Name for $env:USERNAME in $where"
+  }
+  Set-FirstOnUserPath $userPath
+  Remove-MachineCopy (Join-Path $MachineCopies $MachineCopyOf[$Name])
+  $did
 }
-Set-FirstOnUserPath $UserPathOf[$Name]
-Remove-MachineCopy (Join-Path $MachineCopies $MachineCopyOf[$Name])
-"installed $Name $Version for $env:USERNAME in $where"
+
+if ($MyInvocation.InvocationName -eq '.') { return }
+if (-not $Name) { throw 'home-tools.ps1 needs -Name: claude-code, codex or pi' }
+Install-HomeTool -Name $Name -File $File -Version $Version -LeaveRunning:$LeaveRunning

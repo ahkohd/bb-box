@@ -245,20 +245,22 @@ test("a box's scan leaves out the agent CLIs its image installed in the box user
   file(".codex/packages/standalone/releases/0.175.0-x86_64-unknown-linux-musl/bin/codex", "#!/bin/sh\n");
   link("releases/0.175.0-x86_64-unknown-linux-musl", ".codex/packages/standalone/current");
   link("../../.codex/packages/standalone/current/bin/codex", ".local/bin/codex");
-  file(".local/lib/node_modules/@earendil-works/pi-coding-agent/package.json", '{ "name": "@earendil-works/pi-coding-agent", "version": "1.9.0" }\n');
-  file(".local/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", "#!/usr/bin/env node\n");
-  link("../lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", ".local/bin/pi");
-  file(".local/lib/node_modules/cowsay/package.json", '{ "name": "cowsay", "version": "1.6.0" }\n');
+  file(".npm-global/lib/node_modules/@earendil-works/pi-coding-agent/package.json", '{ "name": "@earendil-works/pi-coding-agent", "version": "1.9.0" }\n');
+  file(".npm-global/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", "#!/usr/bin/env node\n");
+  link("../lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", ".npm-global/bin/pi");
+  file(".npm-global/lib/node_modules/cowsay/package.json", '{ "name": "cowsay", "version": "1.6.0" }\n');
+  file(".local/lib/node_modules/@earendil-works/pi-coding-agent/package.json", '{ "name": "@earendil-works/pi-coding-agent", "version": "1.8.0" }\n');
+  file(".local/lib/node_modules/left-pad/package.json", '{ "name": "left-pad", "version": "1.3.0" }\n');
   file(".local/bin/my-tool", "#!/bin/sh\n");
 
   const scan = spawnSync("bash", ["-c", SCAN_SCRIPT.replaceAll("/usr/share/bb-box/", `${record}/`)], { env: { HOME: home, PATH: process.env.PATH }, encoding: "utf8" });
   assert.equal(scan.status, 0, scan.stderr);
   const sections = parseScan(scan.stdout);
-  assert.deepEqual(sections.get("npm"), ["cowsay@1.6.0"], "Pi, which the image installs in the home, is not the box's own");
+  assert.deepEqual(sections.get("npm"), ["left-pad@1.3.0", "cowsay@1.6.0"], "Pi, which the image installs in the home, is not the box's own, in npm's own folder or where older images had it");
   assert.deepEqual(sections.get("home-bin"), [join(home, ".local/bin/my-tool")], "nor are Claude Code's and Codex's links, which their updaters moved on");
 
   const draft = drafted([], { name: "calm-otter", scan: scan.stdout });
-  assert.ok(draft.script.includes("npm install -g 'cowsay@1.6.0'"));
+  assert.ok(draft.script.includes("npm install -g 'left-pad@1.3.0' 'cowsay@1.6.0'"));
   assert.doesNotMatch(draft.script, /pi-coding-agent/);
   assert.deepEqual(
     draft.gaps.filter((gap) => gap.includes(home)),

@@ -194,7 +194,9 @@ needs:
   Code, Codex (its complete release package, with `bin\codex.exe` and
   `bin\codex-code-mode-host.exe`) and Pi as the box user, where their own
   updaters and BB's provider CLI updates work, first on the user's `PATH`
-  ([113](../../docs/decisions/113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md))
+  ([113](../../docs/decisions/113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md)).
+  `bb box tools move` moves a box made before that, in place
+  ([124](../../docs/decisions/124-existing-boxes-move-their-harness-clis-in-place-when-a-person-asks.md))
 
 A box takes about a minute to join BB, most of it BB's installer. A spare is
 a BB machine already. Give `windows-desktop` a spare in Kinds, and it waits

@@ -33,7 +33,7 @@ import {
   agentMessageOf,
   startedGuest,
 } from "../backends/types.ts";
-import { BoxError, ReleaseWaits, changedHands, type BoxRecord, type ForkAdmission, type ForkRequest, OPERATOR, forkNameProblem, identity, newBoxId, restoringWords, type RestoringMark } from "./boxes.ts";
+import { BoxError, DISK_READINGS_CLEARED, ReleaseWaits, changedHands, type BoxRecord, type ForkAdmission, type ForkRequest, OPERATOR, forkNameProblem, identity, newBoxId, restoringWords, type RestoringMark } from "./boxes.ts";
 import { describeSize } from "./sizes.ts";
 import { USERSPACE_READ, judgeReading, userspaceOfReading } from "./gpu-userspace.ts";
 import { WHOLE_CARDS_OFF_FOR_FORK, gpuStayWords, isGpuPart, snapshotGpuOf, userspaceRestoreWords, withGpu, withRecordedGpu, type SnapshotGpu } from "./gpu.ts";
@@ -2576,7 +2576,7 @@ export class Snapshots {
     this.#event(target, "restore-asked", by, `To ${quoted(target)} (${target.id}), taken ${dayWords(target.takenAt)}; ${undo ? `an undo first, "${undo.name}"` : "no undo"}${past}${input.yes ? `; ${yesWords(input.yes)}` : ""}.`);
     this.#notify(box.threadId);
     const mark: RestoringMark = { operation: operation.id, snapshot: target.id, name: target.name, at: now, ran: box.state === "ready" };
-    await this.#deps.boxes.update(box, (current) => (current.state === "releasing" ? {} : { restoring: mark }));
+    await this.#deps.boxes.update(box, (current) => (current.state === "releasing" ? {} : { restoring: mark, ...DISK_READINGS_CLEARED }));
     this.#marksChanged();
     if (undo) await this.#keepPicture(undo.id, box);
     return this.#runRestore({ swap, fromSnapshot, operation, target, undo, backend, anyway, from: box.guest!.size, after: "", ...(input.whenStopped ? { whenStopped: input.whenStopped } : {}) }, "planned");
