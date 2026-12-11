@@ -424,7 +424,7 @@ describe("the computer tools on a device (063, 7.1)", () => {
     device.tree = screenOf([{ ...field, value: "Wa", focused: true }]);
     await assert.rejects(
       computer.type(BOX, { text: "Wallpaper", keys: "Enter" }),
-      (error: unknown) => error instanceof ComputerError && error.hint === "Clear the field, such as with keys ctrl+a then Backspace, and type the text again.",
+      (error: unknown) => error instanceof ComputerError && error.hint === "computer_type with keys ctrl+a then Backspace clears the field.",
     );
   });
 
@@ -507,7 +507,7 @@ describe("the computer tools on a device (063, 7.1)", () => {
     device.personHasControl = true;
     assert.match((await computer.observe(BOX, { window: 1 })).text, /"General"/);
     for (const act of [() => computer.act(BOX, { action: "click", ref: refOf(text, /"General"/) }), () => computer.type(BOX, { text: "hi" }), () => computer.launch(BOX, { app: "Settings" })]) {
-      await assert.rejects(act(), (error: unknown) => error instanceof ComputerError && error.code === "paused" && error.message === PERSON_HAS_CONTROL_WORDS);
+      await assert.rejects(act(), (error: unknown) => error instanceof ComputerError && error.code === "paused" && error.message === PERSON_HAS_CONTROL_WORDS && error.hint === "The person holds control until they hand it back. computer_take_control takes control back, for when they ask for the work to go on or the thread makes clear they have finished.");
     }
     assert.equal(device.inputs.length + device.requests.length, 0);
     const back = await computer.takeControl(BOX);

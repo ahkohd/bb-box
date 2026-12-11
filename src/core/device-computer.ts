@@ -1,6 +1,6 @@
 import type { BoxRecord } from "./boxes.ts";
 import { isSecureRole, withSecureValuesHidden } from "./secure-fields.ts";
-import { ComputerError, IMAGE_MAX_EDGE, TREE_LIMIT, chord, pngSize, type ActInput, type ComputerResult, type Direction, type TypeInput, type WindowRef } from "./computer.ts";
+import { ComputerError, HOLDS_CONTROL, IMAGE_MAX_EDGE, REFERENCES_HOLD, TREE_LIMIT, chord, pngSize, type ActInput, type ComputerResult, type Direction, type TypeInput, type WindowRef } from "./computer.ts";
 import {
   KEYBOARD_KEY_ROLE,
   PERSON_HAS_CONTROL_WORDS,
@@ -228,7 +228,7 @@ function signature(snapshot: Snapshot): string {
 function failure(answer: Extract<DeviceAnswer, { ok: false }>, what: string): ComputerError {
   const words = answer.error.words;
   const hints: Partial<Record<DeviceErrorCode, readonly [ConstructorParameters<typeof ComputerError>[0], string]>> = {
-    "person-has-control": ["paused", "The person holds control until they hand it back, or until computer_take_control takes it back when they ask for the work to go on."],
+    "person-has-control": ["paused", HOLDS_CONTROL],
     "stale-geometry": ["stale", "computer_screenshot and computer_observe give the screen as it is now."],
     "not-booted": ["driver", "box_status says when the device has booted."],
     busy: ["driver", "box_status says when the device has booted."],
@@ -284,7 +284,7 @@ export class DeviceComputer {
 
   #gate(box: BoxRecord): void {
     if (this.#deps.personHasControl(box.id)) {
-      throw new ComputerError("paused", PERSON_HAS_CONTROL_WORDS, "The person holds control until they hand it back, or until computer_take_control takes it back when they ask for the work to go on.");
+      throw new ComputerError("paused", PERSON_HAS_CONTROL_WORDS, HOLDS_CONTROL);
     }
   }
 
@@ -466,7 +466,7 @@ export class DeviceComputer {
       return {
         text: `Window ${DEVICE_WINDOW}, the device's screen. ${image.words}`,
         image: image.image,
-        hints: ["Prefer references from computer_observe: they do not depend on where things are drawn."],
+        hints: [REFERENCES_HOLD],
       };
     });
   }
@@ -687,7 +687,7 @@ export class DeviceComputer {
         throw new ComputerError(
           "input",
           `Typed ${quoted(input.text)} into ${words}, but ${landed.field} reads ${quoted(landed.reads)}: the device has not taken all of the keys, so ${PRODUCT} did not press ${input.keys}.${seen.parts.length ? `\n\n${seen.parts.join("\n\n")}` : ""}`,
-          `Clear the field, such as with keys ${selectAllModifier(before.platform) === "control" ? "ctrl" : "cmd"}+a then Backspace, and type the text again.`,
+          `computer_type with keys ${selectAllModifier(before.platform) === "control" ? "ctrl" : "cmd"}+a then Backspace clears the field.`,
         );
       }
     }

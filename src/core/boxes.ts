@@ -1303,7 +1303,7 @@ export function forkedFromWords(origin: ForkOrigin): string {
 }
 
 /** The error of a box restored running whose guest did not answer. The sweep clears it once the guest answers. */
-const SILENT = `Its guest was running but did not answer when ${PRODUCT} restored the box's lost record. Stop and start it if commands fail.`;
+const SILENT = `Its guest was running but did not answer when ${PRODUCT} restored the box's lost record. A stop and start restarts its guest.`;
 
 const SLOT_PLACE_MS = 120_000;
 
@@ -4581,7 +4581,7 @@ export class Boxes {
       throw new BoxError(
         "memory_in_use",
         `Box ${box.name} uses ${formatMiB(used)} of memory now, so ${formatMiB(memoryMiB)} would leave less than ${formatMiB(margin)} free, and the kernel could end its processes. ` +
-          `Give it at least ${formatMiB(Math.ceil((used + margin) / 1024) * 1024)}, or free memory in it first. ${PRODUCT} changed nothing.`,
+          `It fits in at least ${formatMiB(Math.ceil((used + margin) / 1024) * 1024)} with the memory it uses now. ${PRODUCT} changed nothing.`,
       );
     }
   }

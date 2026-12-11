@@ -10,6 +10,7 @@ import type { BbBox } from "./setup.ts";
 import { boxParam, failure, thread } from "./tools.ts";
 import { next } from "./views.ts";
 import { factsOnly } from "../core/advice.ts";
+import { HOLDS_CONTROL } from "../core/computer.ts";
 import { PRODUCT } from "../brand.ts";
 
 const HINTS: Partial<Record<DeviceErrorCode, string>> = {
@@ -19,7 +20,7 @@ const HINTS: Partial<Record<DeviceErrorCode, string>> = {
   "not-booted": "box_status says when the device has booted.",
   busy: "box_status says when the device has booted.",
   "outcome-unknown": "box_status gives the device's state.",
-  "person-has-control": "The person holds control until they hand it back, or until computer_take_control takes it back when they ask for the work to go on.",
+  "person-has-control": HOLDS_CONTROL,
   superseded: `Another ${PRODUCT} instance holds the box's device server.`,
   failed: "box_status gives the device's state.",
 };

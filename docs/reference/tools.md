@@ -345,7 +345,7 @@ Read a window on a desktop or device box as text: its accessibility tree, one el
 
 ## computer_screenshot
 
-Take an image of a window on a desktop box, or of the whole desktop, or of a device box's screen. Use it when appearance matters or the tree does not show what you need. Pixels you give computer_act are pixels of your latest image of that window, which may be smaller than the window or screen: the result says the scale.
+Take an image of a window on a desktop box, or of the whole desktop, or of a device box's screen. It shows how things look, and what the tree does not show. Pixels you give computer_act are pixels of your latest image of that window, which may be smaller than the window or screen: the result says the scale.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |

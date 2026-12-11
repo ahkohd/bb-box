@@ -123,10 +123,11 @@ refused, and so is a fork of such a kind there.
 - When no card can take a box, the refusal names the boxes on each card.
   A box with `gpu: none` needs no card. Never release, stop or resize
   another thread's box to free a card.
-- `box_resize` changes a box's GPU: `check: true` first, then
-  `restart: true` where adding or taking away a GPU needs a restart, on
-  Proxmox LXC. Shared to whole card and back are live where no other box
-  runs on the card. On Docker only that switch is possible. `box_fork`
+- `box_resize` changes a box's GPU. With `check: true` it says what would
+  change, and `restart: true` lets it restart the box where adding or
+  taking away a GPU needs a restart, on Proxmox LXC. Shared to whole card
+  and back are live where no other box runs on the card. On Docker only
+  that switch is possible. `box_fork`
   gives a fork no GPU unless asked, and only a desktop's fork can have one.
 - After the host's NVIDIA driver changes, `nvidia-smi` in an older box says
   "Driver/library version mismatch". `bb box gpu update <box>`, which a
@@ -186,8 +187,8 @@ refused, and so is a fork of such a kind there.
   after `adb install`, so a crash cannot lose the app; `box_device`'s
   `install` does that itself. Each device gets its own Android ID the
   first time it boots in a box, which takes about 25 s more, once.
-- Cloud providers cost money while a box exists, so release such a box as
-  soon as you are done. Hetzner Cloud's Linux boxes are containers on hosts
+- Cloud providers cost money while a box exists, until it is released.
+  Hetzner Cloud's Linux boxes are containers on hosts
   BB Box makes as boxes need them: a box on a host with room is ready in
   seconds, and one that needs a new host in about a minute. It refuses a
   box larger than one host holds, naming the largest, which `box_list`
@@ -262,8 +263,8 @@ boxes refuse.
   session: `sudo launchctl asuser "$(id -u)" sudo -u "$(id -un)" codesign
   ...`, and the same for `launchctl submit` and `launchctl remove`. `open`
   works as it is.
-- Start the program again after a grant: macOS reads some permissions only
-  at launch.
+- macOS reads some permissions only at launch, so a program running when
+  they are granted gets them when it starts again.
 - The Mac's microphone is BlackHole 2ch, as above. A box has a camera only
   if one is attached to the Mac.
 
@@ -311,7 +312,7 @@ for that reason.
 
 A Windows desktop on arm64, on Tart, snapshots its disk only once Windows
 has shut down: a take shuts Windows down and starts it again, in about
-20 s, so save open work first and expect its apps closed. A
+20 s, which closes its apps and loses work they have not saved. A
 take of a stopped box leaves it stopped. A restore boots Windows afresh,
 with an undo. Fork and Keep refuse: Windows has no identity reset. A
 restore refuses when the Windows image build the snapshot stands on is gone.
@@ -334,12 +335,13 @@ until its machine changes.
 
 BB Box starts an Android model cold when its unsaved marker is present. A snapshot taken while that model runs keeps the marker, as does an undo taken after a hard stop. A clean emulator save removes the marker, so a matching quick-boot save can still load after a host restart. New boxes can use the image's quick-boot saves. adb commands work once Android has finished booting.
 
-- Take one with `box_snapshot` before a change you cannot undo: a
-  migration, an upgrade, a deletion, or a change to the system. Take one
-  when the person asks. Never take them on a schedule of your own.
+- A snapshot from `box_snapshot` is the way back from a change that cannot
+  be undone otherwise: a migration, an upgrade, a deletion, or a change to
+  the system. Snapshots are taken before such changes or when the person
+  asks, never on a schedule of the agent's own.
 - A take can pause the box: nothing in it runs until the take is done.
-  Call `box_snapshot` with `check` first to see whether it pauses the box
-  and for about how long. A pause of more than a few seconds, such as a
+  `box_snapshot` with `check` says whether a take pauses the box and for
+  about how long. A pause of more than a few seconds, such as a
   large Docker box's, is one the person notices. Docker, microsandbox, Tart's
   macOS VMs, including iOS boxes with `dedicated`, and Proxmox all pause a
   box that runs. The take's answer says

@@ -9,19 +9,21 @@ interface AdviceWords {
   readonly opensClause: boolean;
 }
 
-const CLAUSE = String.raw`(?:^\s*|[.!?:;,]\s+|\b(?:then|or|and|so)\s+)`;
+const CLAUSE = String.raw`(?:^\s*|[.!?:;,]\s+|\{\}\s+|\b(?:then|or|and|so)\s+)`;
 
 const ADVICE_WORDS: readonly AdviceWords[] = [
-  { name: "try again", opensClause: true, words: String.raw`(?:please )?try (?:it |this |that )?(?:again|once more)\b|retry\b(?! (?:count|limit|attempts?)\b)|try box_\w+ again|(?:call|run|resize|start|ask|observe) (?:[\w"{}-]+ ){0,6}again\b` },
+  { name: "try again", opensClause: true, words: String.raw`(?:please )?try (?:it |this |that )?(?:again|once more)\b|retry\b(?! (?:count|limit|attempts?)\b)|try box_\w+ again|(?:call|run|resize|start|ask|observe|type) (?:[\w"{}-]+ ){0,6}again\b` },
   { name: "wait", opensClause: true, words: String.raw`wait\b(?!,)|check (?:its status|back|again) in\b|come back\b|try (?:it )?later\b` },
-  { name: "ask someone", opensClause: false, words: String.raw`\b(?:ask|tell|check with) (?:the user|the person|a person|them|its owner|the owner)\b(?!')` },
+  { name: "ask someone", opensClause: false, words: String.raw`\b(?:ask|tell|check with) (?:the user|the person|a person|them|its owner|the owner|(?:the|its|a) (?:[\w']+ )?operator)\b(?!')` },
   { name: "replace the box", opensClause: true, words: String.raw`release (?:it|one(?! of)|boxes|a box|the box|another|one of (?:them|your|the)|or stop|a [\w-]+ box)\b|(?:stop or )?release a box\b|acquire (?:a new|another)\b|make a new box\b` },
   { name: "copy out first", opensClause: false, words: String.raw`\bcopy (?:it |them )?out\b|\bwant to keep first\b|\b(?:copy|save|push) (?:anything|what) you want to keep\b` },
-  { name: "when you are done", opensClause: false, words: String.raw`\bwhen you (?:are done|need|want)\b|\bif you (?:do not|mean it|still need)\b|\bno longer need\b` },
+  { name: "when you are done", opensClause: false, words: String.raw`\b(?:when|as soon as) you (?:are done|need|want)\b|\bif you (?:do not|mean it|still need)\b|\bno longer need\b` },
   { name: "change settings", opensClause: true, words: String.raw`(?:raise|lower|widen|change|adjust|list|put|turn|set) [^.;:]*\b(?:settings|ssh-pool-machines)\b|to allow more\b` },
   { name: "carry on", opensClause: true, words: String.raw`carry on\b|end your turn\b|leave (?:the device |the box |it )?alone\b` },
-  { name: "do it first", opensClause: true, words: String.raw`(?:start|stop|release|delete|tar|call|copy) (?:[\w"-]+ ){1,4}?first\b` },
+  { name: "do it first", opensClause: true, words: String.raw`(?:start|stop|release|delete|tar|call|copy|save|free|click) (?:[\w"\x60:-]+ ){1,4}?first\b|\x60[^\x60]+\x60 first\b(?=,|\s+then\b)` },
   { name: "do not", opensClause: true, words: String.raw`do not\b` },
+  { name: "restart it", opensClause: true, words: String.raw`stop and start\b` },
+  { name: "do it this way", opensClause: true, words: String.raw`prefer\b|redirect\b|take (?:a new|one)\b|check the\b|use \w+ when\b|(?:read|open) [^.;:,]{1,40}? with (?:box|computer)_\w+\b` },
   { name: "use another instead", opensClause: true, words: String.raw`(?:use|send|run|call) [^.;:,]{1,40}? instead\b` },
 ];
 
@@ -38,6 +40,10 @@ const SENTENCE_END = /(?<=[.!?])\s+(?=\S)/;
 const TRAILING_JOIN = /(?:[\s,:;]|\b(?:so|or|and|then)\b)+$/i;
 const LEADING_JOIN = /^(?:[\s,:;]|\b(?:so|or|and|then)\b)+/i;
 const NOTHING_LEFT = "Refused.";
+const OPENING_CLAUSE = /(?:^|[:;]\s*)(?:to|if|when|once|unless)\b[^,;:.]*$/i;
+const ALTERNATIVE_WITH_JOIN = new RegExp(`(${ALTERNATIVE.source})`, "gi");
+const JOIN_WORD = /\b(?:or|and|then)\b/i;
+const NAMED_POINTER = /^(?:(?:box|computer)_\w+|bb box\b)/;
 
 export function adviceIn(text: string): string[] {
   return ADVICE.filter((advice) => advice.pattern.test(text)).map((advice) => advice.name);
@@ -58,32 +64,51 @@ function adviceStart(sentence: string): number | null {
   return starts.length ? Math.min(...starts) : null;
 }
 
-function capitalised(text: string): string {
-  return text.charAt(0).toUpperCase() + text.slice(1);
+function sentenceStart(text: string): string {
+  return NAMED_POINTER.test(text) ? text : text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 function withStop(text: string): string {
   return /[.!?]$/.test(text) ? text : `${text}.`;
 }
 
-function pointersAfter(advice: string): string[] {
-  return advice
-    .replace(LEADING_JOIN, "")
-    .replace(/[.!?]$/, "")
-    .split(ALTERNATIVE)
-    .slice(1)
-    .map((alternative) => alternative.trim())
-    .filter((alternative) => POINTER.test(alternative) && !opensWithAdvice(alternative) && !adviceIn(alternative).length);
+interface KeptPointer {
+  readonly join: string;
+  readonly pointer: string;
+}
+
+function joined(kept: readonly KeptPointer[]): string {
+  return kept
+    .map(({ join, pointer }, at) => {
+      if (at === 0) return pointer;
+      if (JOIN_WORD.test(join)) return `${join}${pointer}`;
+      return `${at === kept.length - 1 ? ", or " : ", "}${pointer}`;
+    })
+    .join("");
+}
+
+function pointersAfter(advice: string): string {
+  const parts = advice.replace(LEADING_JOIN, "").replace(/[.!?]$/, "").split(ALTERNATIVE_WITH_JOIN);
+  const kept: KeptPointer[] = [];
+  for (let at = 2; at < parts.length; at += 2) {
+    const pointer = parts[at]!.trim();
+    if (POINTER.test(pointer) && !opensWithAdvice(pointer) && !adviceIn(pointer).length) kept.push({ join: parts[at - 1]!, pointer });
+  }
+  return joined(kept);
+}
+
+function withoutOpeningClause(before: string): string {
+  return before.replace(TRAILING_JOIN, "").replace(OPENING_CLAUSE, "").replace(TRAILING_JOIN, "");
 }
 
 function factsOf(sentence: string): string[] {
   const at = adviceStart(sentence);
   if (at === null) return [sentence];
-  const before = sentence.slice(0, at).replace(TRAILING_JOIN, "");
+  const before = withoutOpeningClause(sentence.slice(0, at));
   const pointers = pointersAfter(sentence.slice(at));
   return [
     ...(/[A-Za-z]{2,}/.test(before) ? [withStop(before)] : []),
-    ...(pointers.length ? [withStop(capitalised(pointers.join(", or ")))] : []),
+    ...(pointers ? [withStop(sentenceStart(pointers))] : []),
   ];
 }
 

@@ -196,7 +196,7 @@ async function secretValues(options: SecretInput, ctx: PluginCliContext): Promis
           field,
           new PluginCliError(`The variable that the ${ordinal(index + 1)} --secret names is not in ${source}.`, {
             code: "invalid_input",
-            hint: `It has ${variableCount(env.size)}. Check the name after the = of that --secret against it. Names and values are not shown, as they may hold secrets.`,
+            hint: `It has ${variableCount(env.size)}. The name after the = of that --secret is not among them. Names and values are not shown, as they may hold secrets.`,
           }),
         );
       } else values.set(field, value);

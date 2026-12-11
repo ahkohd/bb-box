@@ -605,7 +605,7 @@ test("box_grant grants a program in a Mac's box its permissions, says how to run
   await assert.rejects(tool("box_grant", { box: box.name, program: "/Users/bbx-0/bin/tool", permissions: ["telepathy"] }), /expected one of "accessibility"/);
   assert.doesNotMatch(text(await tool("box_status", { box: box.name })), /Signing identity/);
   signingIdentity = false;
-  assert.match(text(await tool("box_status", { box: box.name })), /\nSigning identity: missing, so codesign -s "bb-box local code signing" fails in this box\. Tell the Mac's operator: its helper could not make it\.\n/);
+  assert.match(text(await tool("box_status", { box: box.name })), /\nSigning identity: missing, so codesign -s "bb-box local code signing" fails in this box\. Its helper could not make it on this Mac\.\n/);
 
   let blockedBy: string | null = "sip-on";
   Object.assign(app.backends.get(box.backend)!, { grants: async () => ({ blockedBy, signingIdentity: true, grants: [] }) });
@@ -3328,7 +3328,7 @@ test("box_resize refuses a live shrink of memory below what the box uses, with a
   assert.ok(isError(refused));
   assert.match(
     text(refused),
-    new RegExp(`^Box ${box.name} uses 3\\.6 GiB of memory now, so 4 GiB would leave less than 512 MiB free, and the kernel could end its processes\\. Give it at least 5 GiB, or free memory in it first\\. BB Box changed nothing\\.\\n\\nNext: A size with at least the memory this names fits\\.`),
+    new RegExp(`^Box ${box.name} uses 3\\.6 GiB of memory now, so 4 GiB would leave less than 512 MiB free, and the kernel could end its processes\\. It fits in at least 5 GiB with the memory it uses now\\. BB Box changed nothing\\.\\n\\nNext: A size with at least the memory this names fits\\.`),
   );
   assert.equal(world.backend!.resized.length, 0);
   assert.equal((await app.boxes.find(box.id))?.resize ?? null, null, "nothing was recorded");
@@ -6916,7 +6916,7 @@ test("pixels of the desktop keep their meaning in a new session, and are refused
   assert.equal(isError(refused), true);
   assert.equal(
     text(refused),
-    'The screen changed size since your image of the desktop, so its pixels no longer match.\n\nNext: Take a new image with computer_screenshot, window "desktop".',
+    'The screen changed size since your image of the desktop, so its pixels no longer match.\n\nNext: computer_screenshot with window "desktop" gives a new image of it.',
   );
   assert.equal(lastCall(file, "click")?.args.x, 694, "no second click");
   assert.equal(readDesktop(file).calls.filter((call) => call.tool === "click").length, 1);
@@ -7318,7 +7318,7 @@ test("box_device sends a control with its own parameters only, answers in words 
   assert.equal(sent.length, 2, "refusals of the parameters never reach the device");
   answer = { id: "b", ok: false, error: { code: "person-has-control", words: PERSON_HAS_CONTROL_WORDS }, state };
   const held = text(await tool("box_device", { box: phone.name, action: "home" }));
-  assert.match(held, /A person has control of this box's device\. The iPhone 18 Pro is booted, turned left, .*\n\nNext: The person holds control until they hand it back/);
+  assert.match(held, /A person has control of this box's device\. The iPhone 18 Pro is booted, turned left, [^\n]*\n\nNext: The person holds control until they hand it back\. computer_take_control takes control back, for when they ask for the work to go on or the thread makes clear they have finished\.$/);
   assert.doesNotMatch(held, /Wait for them/, "the device server's own words reach an agent as facts only");
   assert.ok(!isError(await tool("box_acquire", { kind: FAKE_KINDS[0]!.id })));
   const plain = (await app.boxes.list(THREAD)).find((box) => box.kind !== "ios")!;
@@ -8892,6 +8892,20 @@ test("box_status and bb box history say in words that an acquire failed, and tha
   const status = text(await tool("box_status", { box: box.name }));
   assert.match(status, /UTC: Deleted outside BB Box\.\n/);
   assert.match((await harness.behavior.runCli(["history", box.name, "--thread", THREAD])).stdout ?? "", /UTC: Deleted outside BB Box\.\n/);
+});
+
+test("box_status gives an agent an event's facts without the next steps people read in bb box history (126)", async (t) => {
+  const { harness, app, world, tool } = await start({ "fake-enabled": true });
+  t.after(() => harness.lifecycle.dispose());
+  world.backend!.faults.acquire = { at: "started", error: new BackendError("no_capacity", "The host ran out of memory. Release a box, or raise the most boxes in BB Box's settings.") };
+  await tool("box_acquire", {});
+  const failed = (await app.boxes.settled(await only(app)))!;
+  assert.equal(failed.state, "failed");
+  const status = text(await tool("box_status", { box: failed.name }));
+  assert.match(status, new RegExp(`UTC: Acquire failed by the agent in thread ${THREAD}\\. The host ran out of memory\\.\n`));
+  assert.doesNotMatch(status, /Release a box|raise the most boxes/);
+  const history = (await harness.behavior.runCli(["history", failed.name, "--thread", THREAD])).stdout ?? "";
+  assert.match(history, new RegExp(`UTC: Acquire failed by the agent in thread ${THREAD}\\. The host ran out of memory\\. Release a box, or raise the most boxes in BB Box's settings\\.\n`));
 });
 
 test("a desktop tab says a box was transferred only to the thread that transferred it", async (t) => {

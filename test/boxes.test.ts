@@ -1779,7 +1779,7 @@ test("after its records are wiped, the sweep restores the boxes of live threads,
   }
   const quiet = await boxes.find(silent.id);
   assert.equal(quiet?.state, "ready", "its guest runs");
-  assert.match(quiet?.error ?? "", /did not answer when BB Box restored/);
+  assert.match(quiet?.error ?? "", /did not answer when BB Box restored the box's lost record\. A stop and start restarts its guest\.$/);
   assert.ok(quiet?.restoredAt, "it enrols once it answers");
   assert.equal(quiet?.enrol.state, "off");
   // A sweep while it is still silent leaves it, and releases the guest whose thread BB says ended again.

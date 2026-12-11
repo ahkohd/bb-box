@@ -14,10 +14,10 @@ import { next } from "./views.ts";
 import { PRODUCT } from "../brand.ts";
 
 const INSTRUCTIONS =
-  `${PRODUCT} computer use: to use the apps on a desktop box, get a window ID from computer_windows or computer_launch, read the window with computer_observe, ` +
-  "then act with computer_act or computer_type, giving an element's reference such as e12. Each action says what changed; computer_observe shows the whole window. " +
-  "An action that opens a menu or popup says so, with its items' references; press keys in it with its window ID, or window \"desktop\". " +
-  "Use computer_screenshot when appearance matters, and give pixels only from your latest image. " +
+  `${PRODUCT} computer use: on a desktop box, computer_windows and computer_launch give a window's ID, computer_observe reads the window, ` +
+  "and computer_act and computer_type act in it, given an element's reference such as e12. Each action says what changed; computer_observe shows the whole window. " +
+  "An action that opens a menu or popup says so, with its items' references; keys reach it with its window ID, or window \"desktop\". " +
+  "computer_screenshot shows how things look, and pixels hold only for the latest image. " +
   "When a tool says a person has taken control of the desktop, stop using the computer tools until they hand it back. " +
   "If they ask you to continue, or the thread makes clear they have finished, take control back with computer_take_control. " +
   "On an ios or android box the tools drive the device's screen, window 1: a click is a tap, right_click a long press, scroll a swipe, and drag drags; reading goes on while a person has control.";
@@ -101,7 +101,7 @@ export function registerComputerTools(bb: BbPluginApi, app: BbBox): void {
   registerTool({
     name: "computer_screenshot",
     description:
-      "Take an image of a window on a desktop box, or of the whole desktop, or of a device box's screen. Use it when appearance matters or the tree does not show what you need. " +
+      "Take an image of a window on a desktop box, or of the whole desktop, or of a device box's screen. It shows how things look, and what the tree does not show. " +
       "Pixels you give computer_act are pixels of your latest image of that window, which may be smaller than the window or screen: the result says the scale.",
     presentation: { label: { pending: "Taking a screenshot", completed: "Took a screenshot" } },
     parameters: z.object({

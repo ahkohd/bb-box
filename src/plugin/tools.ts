@@ -168,7 +168,7 @@ function outputText(headline: string, result: { stdout: string; stderr: string; 
   if (result.stdout) parts.push(`stdout:\n${result.stdout}`);
   if (result.stderr) parts.push(`stderr:\n${result.stderr}`);
   if (!result.stdout && !result.stderr) parts.push("No output.");
-  if (result.truncated) parts.push(`Output was cut to the first and last ${RUN_OUTPUT_BYTES / 1024} KiB of each stream. Redirect it to a file and copy that out with box_copy for the whole of it.`);
+  if (result.truncated) parts.push(`Output was cut to the first and last ${RUN_OUTPUT_BYTES / 1024} KiB of each stream. A file the command writes keeps the whole of it, and box_copy copies it out.`);
   return parts.join("\n\n");
 }
 
@@ -506,7 +506,7 @@ export function grantsText(grants: BoxGrants): string {
   const listed = grants.grants.map((grant) => `${grant.permission} to ${grant.client}${grant.target ? ` (for ${grant.target})` : ""}`);
   const signing =
     grants.signingIdentity === false
-      ? '\nSigning identity: missing, so codesign -s "bb-box local code signing" fails in this box. Tell the Mac\'s operator: its helper could not make it.'
+      ? '\nSigning identity: missing, so codesign -s "bb-box local code signing" fails in this box. Its helper could not make it on this Mac.'
       : "";
   if (grants.blockedBy) return `\nmacOS permissions: box_grant cannot grant them on this Mac, as ${GRANT_BLOCK_WORDS[grants.blockedBy]}.${signing}`;
   return `\nmacOS permissions granted with box_grant: ${listed.length ? listed.join(", ") : "none"}.${signing}`;

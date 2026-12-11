@@ -8,7 +8,7 @@ import { BackendError } from "../src/backends/types.ts";
 import { BoxError, describeError, describeErrorForAgent, errorForAgent } from "../src/core/boxes.ts";
 import { failure } from "../src/plugin/tools.ts";
 import { readFileSync } from "node:fs";
-import { endingWords } from "../src/core/boxes.ts";
+import { endingWords, restoringWords } from "../src/core/boxes.ts";
 import { restartRefusal, resizeRefusal, stopRefusal } from "../src/core/device-host.ts";
 import { startingWords } from "../src/plugin/views.ts";
 import { stillEnrollingWords } from "../src/plugin/setup.ts";
@@ -64,6 +64,25 @@ test("the advice an agent never reads is found where it is written, and only the
     "Call with check true first: the answer says what would change.",
     "Stills are cut, so do not pause between steps for the viewer.",
     "ctrl+v pastes nothing in Chrome: send the text instead.",
+    "The box did not get its card, so BB Box released it ({}). {} Try again later, or ask for gpu none.",
+    "The desktop started without a GPU, so BB Box released it ({}). {} Try again later, or use a linux-desktop-cpu box, whose desktop runs without a GPU.",
+    "Clear the field, such as with keys cmd+a then Backspace, and type the text again.",
+    "Give it at least 5 GiB, or free memory in it first. BB Box changed nothing.",
+    "Its guest did not answer. Stop and start it if commands fail.",
+    "Call `box_snapshot` with `check` first to see whether it pauses the box.",
+    "A take shuts Windows down, so save open work first and expect its apps closed.",
+    "`box_resize` changes a box's GPU: `check: true` first, then `restart: true`.",
+    "Cloud providers cost money while a box exists, so release such a box as soon as you are done.",
+    "Take one with `box_snapshot` before a change you cannot undo.",
+    "Signing identity: missing. Tell the Mac's operator: its helper could not make it.",
+    "Prefer references from computer_observe: they do not depend on where things are drawn.",
+    "BB Box could not open example.com. Check the URL.",
+    "Take a new image with computer_screenshot, window 3.",
+    "It may be minimized: click it on the desktop first, or act in the dialog over it.",
+    "Output was cut. Redirect it to a file and copy that out with box_copy for the whole of it.",
+    "Use computer_screenshot when appearance matters.",
+    "Read a window with computer_observe.",
+    "Open another app with computer_launch.",
   ]) assert.notDeepEqual(adviceIn(advice), [], advice);
   for (const fact of [
     "box_status says when it is ready.",
@@ -77,6 +96,14 @@ test("the advice an agent never reads is found where it is written, and only the
     "Leave kind out to ask the user's default kind.",
     "The lock was not taken. Retry count exceeded after 5 attempts, last error: timeout.",
     "It does not pause. BB Box always takes an undo first.",
+    "The box did not get its card, so BB Box released it ({}). {} gpu none makes a box without one.",
+    "computer_type with keys cmd+a then Backspace clears the field.",
+    "It fits in at least 5 GiB with the memory it uses now. BB Box changed nothing.",
+    "Its guest did not answer. A stop and start restarts its guest.",
+    "`box_snapshot` with `check` says whether a take pauses the box.",
+    "A take shuts Windows down, which closes its apps and loses work they have not saved.",
+    "References from computer_observe do not depend on where things are drawn.",
+    "computer_screenshot with window 3 gives a new image of it.",
   ]) assert.deepEqual(adviceIn(fact), [], fact);
 });
 
@@ -104,6 +131,24 @@ test("an agent reads no next step from a list of them, whatever their order, and
     assert.equal(factsOnly(said), facts, said);
     assert.deepEqual(adviceIn(factsOnly(said)), [], said);
   }
+});
+
+test("an agent reads a kept pointer as it was written, with its own join word and the case of a tool or command name (126)", () => {
+  const mark = { operation: "op1", snapshot: "sn1", name: "before-upgrade", at: 0, ran: true };
+  assert.equal(
+    factsOnly(restoringWords({ name: "build-1" }, mark)),
+    'Box build-1 is being restored to snapshot "before-upgrade", or BB Box could not confirm that restore. bb box doctor says why, and bb box sweep checks again now.',
+  );
+  assert.equal(factsOnly("Its boxes are busy. Try again later, or box_status gives its state."), "Its boxes are busy. box_status gives its state.");
+  assert.equal(factsOnly("Its boxes are busy. Try again later, or ask for gpu none."), "Its boxes are busy. Ask for gpu none.");
+});
+
+test("an agent reads no opening clause whose main clause was advice, and a stop and start is one step (126)", () => {
+  const docker = "Box build-1 has a shared GPU, but its container bb-box-1 has no GPU, so BB Box did not restore it without one. It left the box as it was. To have a GPU again, release the box and make a new one.";
+  assert.equal(factsOnly(docker), "Box build-1 has a shared GPU, but its container bb-box-1 has no GPU, so BB Box did not restore it without one. It left the box as it was.");
+  const tart = "The desktop's stream for this run of vm-1 has ended: Tart's VNC server closed the connection. Stop and start the box to show its desktop again.";
+  assert.equal(factsOnly(tart), "The desktop's stream for this run of vm-1 has ended: Tart's VNC server closed the connection.");
+  assert.equal(factsOnly("It left the box as it was: if you want a GPU, release the box."), "It left the box as it was.");
 });
 
 test("an agent reads a shared box's refusals with the value that gives a box of its own, and the tool that works on it (126)", () => {
@@ -136,8 +181,8 @@ test("what an agent reads from helpers other files print, and the messages sent 
 test("the bb-box skill states facts, limits and pointers, and does not advise the agent that reads it (126)", () => {
   const skill = readFileSync(new URL("../skills/bb-box/SKILL.md", import.meta.url), "utf8");
   const hits = skill
-    .split(/\n\s*\n/)
-    .map((paragraph) => paragraph.replace(/\s*\n\s*/g, " "))
+    .split(/\n\s*\n|\n(?=\s*- )/)
+    .map((paragraph) => paragraph.replace(/^\s*- /, "").replace(/\s*\n\s*/g, " "))
     .filter((paragraph) => adviceIn(paragraph).length)
     .map((paragraph) => `[${adviceIn(paragraph).join(", ")}] ${paragraph}`);
   assert.deepEqual(hits, []);

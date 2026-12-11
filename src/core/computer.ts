@@ -20,6 +20,8 @@ import { PRODUCT } from "../brand.ts";
 import { clickShape, type TypedText } from "./pointer-shapes.ts";
 
 export const TAKES_CONTROL_BACK = "computer_take_control takes control back, for when they ask for the work to go on or the thread makes clear they have finished.";
+export const HOLDS_CONTROL = `The person holds control until they hand it back. ${TAKES_CONTROL_BACK}`;
+export const REFERENCES_HOLD = "References from computer_observe do not depend on where things are drawn.";
 
 export const PAUSED =
   "Paused: a person has taken control of this box's desktop in BB. The computer tools work again when they hand control back. " +
@@ -508,7 +510,7 @@ function adviceFor(code: string | undefined): string {
   switch (code) {
     case "foreground_unavailable":
       return (
-        "It may be minimized, on another workspace or under a dialog: click it on the desktop first, or act in the dialog over it. " +
+        "It may be minimized, on another workspace or under a dialog: a click on it on the desktop brings it forward, and an action in the dialog over it reaches the dialog. " +
         'For a menu or popup, give its window ID, or window "desktop" for keys.'
       );
     case "stale_element_token":
@@ -1027,7 +1029,7 @@ export class Computer {
       this.#nameLater(use, listed);
       const windows = [...listed.values()].filter((window) => window.width > 1 && window.height > 1);
       if (!windows.length) {
-        return { text: `Box ${box.name}'s desktop has no windows.`, hints: ["Open an app with computer_launch."] };
+        return { text: `Box ${box.name}'s desktop has no windows.`, hints: ["computer_launch opens an app."] };
       }
       const lines = [`Windows on box ${box.name}'s desktop:\n${windows.map((window) => `- ${windowLine(window)}`).join("\n")}`];
       const titled = [...use.state.titled].map(([id, title]) => ({ id, title }));
@@ -1035,7 +1037,7 @@ export class Computer {
       use.state.titled.clear();
       const told = namedLine(titled, windows);
       if (told) lines.push(told);
-      return { text: lines.join("\n\n"), hints: ["Read a window with computer_observe.", "Open another app with computer_launch."] };
+      return { text: lines.join("\n\n"), hints: ["computer_observe reads a window.", "computer_launch opens another app."] };
     });
   }
 
@@ -1120,7 +1122,7 @@ export class Computer {
         return {
           text: `The desktop. ${coordinates(image, screen, "screen")} Give window "desktop" with them.`,
           image: { data: image.data, mimeType: image.mimeType },
-          hints: ["Prefer references from computer_observe: they do not depend on where things are drawn."],
+          hints: [REFERENCES_HOLD],
         };
       }
       const { snapshot, image } = await this.#read(use, window, true);
@@ -1130,7 +1132,7 @@ export class Computer {
       return {
         text: `${windowLine(snapshot.window)}. ${coordinates(image, source, "window")}`,
         image: { data: image.data, mimeType: image.mimeType },
-        hints: ["Prefer references from computer_observe: they do not depend on where things are drawn."],
+        hints: [REFERENCES_HOLD],
       };
     });
   }
@@ -1426,10 +1428,10 @@ export class Computer {
       }
       if (result.isError) {
         const reason = sentence(explain(result).replace(/^failed to launch:\s*/i, ""));
-        if (input.app === undefined) throw new ComputerError("refused", `${PRODUCT} could not open ${what}: ${reason}`, "Check the URL.");
+        if (input.app === undefined) throw new ComputerError("refused", `${PRODUCT} could not open ${what}: ${reason}`);
         const apps = await this.#apps(use);
         if (!apps.length) {
-          throw new ComputerError("refused", `${PRODUCT} could not open ${what}: ${reason}`, "Check the app's name or path with box_run, for example command -v <name>.");
+          throw new ComputerError("refused", `${PRODUCT} could not open ${what}: ${reason}`, "box_run with command -v <name> says whether an app is on the path.");
         }
         const shown = apps.slice(0, APPS_SHOWN).join(", ");
         const more = apps.length > APPS_SHOWN ? `, and ${apps.length - APPS_SHOWN} more` : "";
@@ -2561,12 +2563,12 @@ export class Computer {
       snapshot = read.snapshot;
       readByAction = true;
       if (read.dropped) {
-        throw new ComputerError("stale", `Window ${window} changed size since your image of it, so its pixels no longer match.`, `Take a new image with computer_screenshot, window ${window}.`);
+        throw new ComputerError("stale", `Window ${window} changed size since your image of it, so its pixels no longer match.`, `computer_screenshot with window ${window} gives a new image of it.`);
       }
     }
     if (!snapshot.screenshot || !sameSize(snapshot.screenshot, held)) {
       use.state.images.delete(window);
-      throw new ComputerError("stale", `Window ${window} changed size since your image of it, so its pixels no longer match.`, `Take a new image with computer_screenshot, window ${window}.`);
+      throw new ComputerError("stale", `Window ${window} changed size since your image of it, so its pixels no longer match.`, `computer_screenshot with window ${window} gives a new image of it.`);
     }
     return {
       args: { pid: snapshot.window.pid, window_id: window, x, y },
@@ -2593,7 +2595,7 @@ export class Computer {
     const screen = { width: num(structured.screen_width) ?? image.width, height: num(structured.screen_height) ?? image.height };
     if (!sameSize(image, held) || !sameSize(screen, held.source)) {
       use.state.images.delete("desktop");
-      throw new ComputerError("stale", "The screen changed size since your image of the desktop, so its pixels no longer match.", 'Take a new image with computer_screenshot, window "desktop".');
+      throw new ComputerError("stale", "The screen changed size since your image of the desktop, so its pixels no longer match.", 'computer_screenshot with window "desktop" gives a new image of it.');
     }
     use.state.images.set("desktop", { ...held, generation: live.generation });
   }

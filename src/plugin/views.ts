@@ -2,6 +2,7 @@
 // for the panel, and short text for agents. Nothing here holds a credential.
 
 import { TAKES_CONTROL_BACK } from "../core/computer.ts";
+import { factsOnly } from "../core/advice.ts";
 import { PRODUCT } from "../brand.ts";
 import { providerName } from "../core/provider-name.ts";
 import { boxForm, driverLabel, providerFamily, type BackendStatus, type OfferedKind } from "../backends/index.ts";
@@ -1074,7 +1075,7 @@ export function movedText(copy: MovedCopy): string {
 export const RECENT_EVENTS = 5;
 
 export function eventForAgent(event: BoxEvent): BoxEvent {
-  return event.words ? { ...event, words: event.words.replaceAll(holderWords(OPERATOR), agentHolderWords(OPERATOR)) } : event;
+  return event.words ? { ...event, words: factsOnly(event.words.replaceAll(holderWords(OPERATOR), agentHolderWords(OPERATOR)), "") || null } : event;
 }
 
 export function eventLine(event: BoxEvent): string {

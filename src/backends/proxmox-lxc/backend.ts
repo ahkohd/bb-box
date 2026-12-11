@@ -458,9 +458,9 @@ function powerOf(status: string): PowerState {
 /** A linux-desktop box got no GPU, and no other GPU can take it. */
 function noGpu(failed: ReadonlyMap<string, string>, why: string, server = false, agentWhy = why): BackendError {
   const reasons = [...failed].map(([gpu, reason]) => `GPU ${gpu}: ${reason}`).join("; ");
-  if (server) return new BackendError("no_capacity", `The box did not get its card, so ${PRODUCT} released it (${reasons}). ${why} Try again later, or ask for gpu none.`, `The box did not get its card, so ${PRODUCT} released it (${reasons}). ${agentWhy} Try again later, or ask for gpu none.`);
-  const words = (said: string) => `The desktop started without a GPU, so ${PRODUCT} released it (${reasons}). ${said} Try again later, or use a linux-desktop-cpu box, whose desktop runs without a GPU.`;
-  return new BackendError("no_capacity", words(why), words(agentWhy));
+  if (server) return new BackendError("no_capacity", `The box did not get its card, so ${PRODUCT} released it (${reasons}). ${why} Try again later, or ask for gpu none.`, `The box did not get its card, so ${PRODUCT} released it (${reasons}). ${agentWhy} gpu none makes a box without one.`);
+  const released = `The desktop started without a GPU, so ${PRODUCT} released it (${reasons}).`;
+  return new BackendError("no_capacity", `${released} ${why} Try again later, or use a linux-desktop-cpu box, whose desktop runs without a GPU.`, `${released} ${agentWhy} A linux-desktop-cpu box's desktop runs without a GPU.`);
 }
 
 /** "just now", "4 minutes ago", "2 hours ago", "3 days ago". */
