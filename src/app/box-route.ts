@@ -8,7 +8,11 @@ export const VIEWS = ["desktop", "device", "terminal", "files"] as const;
 
 export type BoxViewName = (typeof VIEWS)[number];
 
-export type ListTab = "machines" | "threads" | "snapshots";
+export const LIST_TABS = ["machines", "threads", "snapshots", "stats"] as const;
+
+export type ListTab = (typeof LIST_TABS)[number];
+
+export const STATS: BoxesRoute = { page: "list", tab: "stats" };
 
 export type BoxesRoute =
   | { readonly page: "list"; readonly tab: ListTab | null }
@@ -37,6 +41,10 @@ function isOrigin(part: string): part is Origin {
   return (ORIGINS as readonly string[]).includes(part);
 }
 
+export function isListTab(part: string): part is ListTab {
+  return (LIST_TABS as readonly string[]).includes(part);
+}
+
 function isView(part: string): part is BoxViewName {
   return (VIEWS as readonly string[]).includes(part);
 }
@@ -60,7 +68,7 @@ export function routeOf(subPath: string): BoxesRoute {
   if (parts.some((part) => part === null || part === "")) return LIST;
   const [first, second, ...rest] = parts as string[];
   if (first === undefined) return LIST;
-  if (second === undefined) return first === "machines" || first === "threads" || first === "snapshots" ? { page: "list", tab: first } : LIST;
+  if (second === undefined) return isListTab(first) ? { page: "list", tab: first } : LIST;
   if (first !== BOX_PART) return legacyRoute(first, second, rest);
   const [maybeView, ...after] = rest;
   if (maybeView !== undefined && isView(maybeView)) {

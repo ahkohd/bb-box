@@ -81,6 +81,7 @@ export interface HolderStats {
   readonly totals: StatsTotals;
   readonly allTime: StatsTotals;
   readonly periods: readonly StatsPeriod[];
+  readonly groups?: readonly StatsGroupRow[];
 }
 
 export interface StatsReport {
@@ -420,18 +421,22 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
 
   const range = windows.length ? { start: windows[0]!.start, end: windows.at(-1)!.end } : { start: 0, end: 0 };
   const monthsInRange = (month: string) => windows.some((window) => monthWithin(month, window));
+  const inRange: Items = {
+    entries: entries.filter(({ entry }) => entry.at >= range.start && entry.at < range.end),
+    spans: spans.filter(({ span, end }) => span.start < Math.min(range.end, now) && end > range.start),
+    failures: failures.filter(({ failure }) => failure.at >= range.start && failure.at < range.end),
+  };
   const holders: HolderStats[] = HOLDERS.map((holder) => {
     const periods = windows.map((window, index) => {
       const monthsIn = (month: string) => monthWithin(month, window);
       const totals = totalsOf(tallyFor(inWindow[index]!, holder, window.start, window.end, monthsIn, undefined));
       return query.group ? { start: window.key, end: window.lastKey, totals, groups: groupsOf(inWindow[index]!, holder, window, monthsIn) } : { start: window.key, end: window.lastKey, totals };
     });
-    return {
-      holder,
-      totals: totalsOf(tallyFor(all, holder, range.start, range.end, monthsInRange, undefined)),
-      allTime: totalsOf(tallyFor(all, holder, -Infinity, Infinity, () => true, undefined)),
-      periods,
-    };
+    const totals = totalsOf(tallyFor(all, holder, range.start, range.end, monthsInRange, undefined));
+    const allTime = totalsOf(tallyFor(all, holder, -Infinity, Infinity, () => true, undefined));
+    if (!query.group) return { holder, totals, allTime, periods };
+    const wholeRange: Window = { key: windows[0]?.key ?? dayKey(from), lastKey: windows.at(-1)?.lastKey ?? dayKey(query.to), start: range.start, end: range.end };
+    return { holder, totals, allTime, periods, groups: groupsOf(inRange, holder, wholeRange, monthsInRange) };
   });
   const peakAcrossHolders = windows.map((window, index) => ({ start: window.key, end: window.lastKey, peak: totalsOf(tallyFor(inWindow[index]!, null, window.start, window.end, (month) => monthWithin(month, window), undefined)).peak }));
   return {

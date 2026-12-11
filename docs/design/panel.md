@@ -771,6 +771,61 @@ Rows wrap at 360 px: the sentence takes the width, and the time goes under
 it when it does not fit.
 A box with no events has no card.
 
+### The Stats view
+
+The Boxes page's last tab, "Stats", at `stats`, shows box stats
+([115](../decisions/115-box-stats-come-from-a-lasting-roll-up-of-the-box-log.md)):
+how many boxes were made, how long they ran and how fast they were ready, for
+every box, released ones too. Each box's menu in the Box panel has "Box
+stats", after "Details", which opens it (the owner, 10 December 2026). It reads
+one RPC, `stats`, which returns the JSON of `bb box stats --json`.
+
+From the top:
+
+1. A Day, Month and Year switch, in the Activity view's range style: the last
+   30 days by day, the last 12 months by month, or every year since history
+   starts. The months count back from the BB machine's date, which the first
+   answer gives.
+2. Filters for backend, OS and project, as BB's select, each with "All
+   backends", "All OSes" or "All projects" first. They offer the names stats
+   know, as people see them, and ask by ID.
+3. Thread boxes, Your machines and Spares, a switch above the totals. The
+   holders are never added together. It changes what is shown without asking
+   again.
+4. The figures, in a card split by borders, two to a row at 360 px and three
+   on wider pages: Boxes made (where they came from under it), Box hours,
+   Most at once, Median time to ready (new boxes, then from a spare), Failed
+   (which steps) and, only when the JSON's `cost` has an entry, Estimated
+   cost.
+5. "Over time, by OS": one bar chart of boxes made or box hours, a switch in
+   its header, each bar stacked by OS in the Activity view's chart colours:
+   Linux in its CPU colour, macOS in its upload colour, Windows in its
+   download colour, iOS in its memory colour, Android in its second GPU
+   colour, and anything not known in its host grey. A legend names the OSes
+   shown. Hovering a bar shows its numbers in a tip, right of the bar where
+   it fits, left of it where it does not, and kept inside the chart when
+   neither side has room, as at 360 px. The axis reads whole boxes, and box
+   hours in minutes when the tallest bar is half an hour or less, so no two
+   ticks read the same. The chart takes the
+   focus: it then reads out the last bar, Left and Right move a bar, Home and
+   End go to the first and last, and Escape hides the tip.
+6. Under the chart, one line: where history starts, from when counts are
+   complete, where detail by day starts if it is later, that refused acquires
+   are not counted, and the time zone of the days. When there is a cost, it
+   adds that cost is an estimate before VAT that leaves out plan allowances
+   and snapshot storage.
+7. A table by group, "By OS" by default, with Group by to choose OS, kind,
+   backend, project, size, thread or model. Its columns are the figures'.
+   Under 640 px each row wraps: the group's name on its own line, then each
+   figure with its name.
+
+Empty, loading and error states are the panel's own: "Reading box stats…"
+with a skeleton, "No box stats yet" before the first box, "No thread had a box
+in the last 30 days." for a holder with none ("No thread has had a box since
+history began." for Year, and "With these filters," first when a filter is
+on), and "Box stats did not load."
+with Try again. A filter or date stats refuse says why in the same way.
+
 ## The Monitor's Open menu
 
 The Monitor's machine status (066) jumps to a box's views (the owner, 29

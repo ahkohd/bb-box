@@ -4,7 +4,7 @@ import type { Holder, StatsData } from "../core/box-stats.ts";
 import { OPERATOR, SPARES } from "../core/boxes.ts";
 import { addDays, civilOf, dayKey, longDay, nextPeriod, parseDayKey, periodOf, type CivilDate, type PeriodUnit } from "../core/calendar.ts";
 import { formatMiB } from "../core/sizes.ts";
-import { heavierFirst, HOLDERS, statsReport, STATS_GROUPS, STATS_UNITS, type HolderStats, type StatsCost, type StatsFilters, type StatsGroup, type StatsLabels, type StatsPeriod, type StatsQuery, type StatsReport, type StatsTotals } from "../core/stats-report.ts";
+import { heavierFirst, HOLDERS, statsReport, STATS_GROUPS, STATS_UNITS, type HolderStats, type StatsCost, type StatsFilters, type StatsGroup, type StatsGroupRow, type StatsLabels, type StatsPeriod, type StatsQuery, type StatsReport, type StatsTotals } from "../core/stats-report.ts";
 import { PRODUCT } from "../brand.ts";
 import type { BoxLogStore } from "./box-log-store.ts";
 import type { ProjectChoice } from "./config-edits.ts";
@@ -21,6 +21,21 @@ export interface StatsOptions {
   readonly backend?: string;
   readonly os?: string;
   readonly project?: string;
+}
+
+export interface StatsChoice {
+  readonly id: string;
+  readonly label: string;
+}
+
+export interface StatsChoices {
+  readonly backends: readonly StatsChoice[];
+  readonly systems: readonly StatsChoice[];
+  readonly projects: readonly StatsChoice[];
+}
+
+export interface StatsAnswer extends StatsReport {
+  readonly choices: StatsChoices;
 }
 
 export class StatsRefusal extends Error {
@@ -126,16 +141,20 @@ function threadWords(threadId: string, titles: ReadonlyMap<string, string>): str
 }
 
 async function withThreadTitles(report: StatsReport, title: ((threadId: string) => Promise<string | null>) | undefined): Promise<StatsReport> {
-  const keys = new Set(report.holders.flatMap((holder) => holder.periods.flatMap((period) => (period.groups ?? []).flatMap((group) => (group.key === null ? [] : [group.key])))));
+  const keys = new Set(report.holders.flatMap((holder) => [...(holder.groups ?? []), ...holder.periods.flatMap((period) => period.groups ?? [])].flatMap((group) => (group.key === null ? [] : [group.key]))));
   const asked = [...keys].filter((key) => key !== OPERATOR && key !== SPARES);
   const found = await Promise.all(asked.map(async (key) => [key, (await title?.(key).catch(() => null)) ?? null] as const));
   const titles = new Map(found.flatMap(([key, words]) => (words ? [[key, words] as const] : [])));
-  const titled = (period: StatsPeriod): StatsPeriod =>
-    period.groups ? { ...period, groups: period.groups.map((group) => (group.key === null ? group : { ...group, label: threadWords(group.key, titles) })).sort(heavierFirst) } : period;
-  return { ...report, holders: report.holders.map((holder) => ({ ...holder, periods: holder.periods.map(titled) })) };
+  const titledGroups = (groups: readonly StatsGroupRow[]) => groups.map((group) => (group.key === null ? group : { ...group, label: threadWords(group.key, titles) })).sort(heavierFirst);
+  const titled = (period: StatsPeriod): StatsPeriod => (period.groups ? { ...period, groups: titledGroups(period.groups) } : period);
+  return { ...report, holders: report.holders.map((holder) => ({ ...holder, periods: holder.periods.map(titled), ...(holder.groups ? { groups: titledGroups(holder.groups) } : {}) })) };
 }
 
-export async function boxStats(sources: StatsSources, options: StatsOptions): Promise<StatsReport> {
+function choicesSeen(seen: ReadonlySet<string>, named: readonly Named[]): StatsChoice[] {
+  return [...seen].map((id) => ({ id, label: named.find((each) => each.id === id)?.label ?? id })).sort((a, b) => a.label.localeCompare(b.label));
+}
+
+export async function boxStats(sources: StatsSources, options: StatsOptions): Promise<StatsAnswer> {
   const now = (sources.now ?? Date.now)();
   const timeZone = sources.boxLog.timeZone;
   const to = options.until !== undefined ? dayOption(options.until, "--until") : civilOf(now, timeZone);
@@ -147,7 +166,7 @@ export async function boxStats(sources: StatsSources, options: StatsOptions): Pr
   const seen = seenIn(data);
   const inUse = sources.backends().filter((each) => each.state !== "off" || seen.backend.has(each.id));
   const backends = withSeen(inUse.map((each) => ({ id: each.id, label: each.label })), seen.backend);
-  const projects = withSeen(options.project !== undefined || group === "project" ? (await sources.projects().catch(() => [])).map((each) => ({ id: each.id, label: each.name })) : [], seen.project);
+  const projects = withSeen(seen.project.size || options.project !== undefined ? (await sources.projects().catch(() => [])).map((each) => ({ id: each.id, label: each.name })) : [], seen.project);
   const systems = withSeen(Object.entries(OS_NAMES).map(([id, label]) => ({ id, label })), seen.os);
   const backend = chosen(options.backend, backends, "backend", "--backend");
   const os = chosen(options.os, systems, "OS", "--os");
@@ -163,8 +182,9 @@ export async function boxStats(sources: StatsSources, options: StatsOptions): Pr
     thread: (id) => threadWords(id, new Map()),
     size: sizeWords,
   };
-  const report = withCostEstimates(statsReport(data, query, now, timeZone, labels), sources.costEstimates?.() ?? [], labels, seen.backend);
-  return group === "thread" ? await withThreadTitles(report, sources.threadTitle) : report;
+  const made = withCostEstimates(statsReport(data, query, now, timeZone, labels), sources.costEstimates?.() ?? [], labels, seen.backend);
+  const report = group === "thread" ? await withThreadTitles(made, sources.threadTitle) : made;
+  return { ...report, choices: { backends: choicesSeen(seen.backend, backends), systems: choicesSeen(seen.os, systems), projects: choicesSeen(seen.project, projects) } };
 }
 
 function withCostEstimates(report: StatsReport, estimates: readonly { readonly backend: string; readonly words: string }[], labels: StatsLabels, seen: ReadonlySet<string>): StatsReport {

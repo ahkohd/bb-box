@@ -4,14 +4,14 @@ import type { BackTo } from "./common.tsx";
 import { SETTINGS_PATH } from "./common.tsx";
 import { DESKTOP_PAGE } from "./desktop.tsx";
 import type { BoxOpens } from "./box-opens.tsx";
-import { boxView, cameFrom, currentPath, LIST, movedTo, rememberMove, subPathOf, wayBack, type BoxesRoute, type BoxPageRoute, type BoxViewRoute, type Origin } from "./box-route.ts";
+import { boxView, cameFrom, currentPath, LIST, LIST_TABS, movedTo, rememberMove, subPathOf, wayBack, type BoxesRoute, type BoxPageRoute, type BoxViewRoute, type Origin } from "./box-route.ts";
 import { opensInNewTab } from "./modified-click.ts";
 
 const SETTINGS_BACK_WORDS = "Back to BB Box settings";
 
 const LIST_BACK_WORDS = "Back to boxes";
 
-const LIST_ROUTES: readonly BoxesRoute[] = [LIST, { page: "list", tab: "machines" }, { page: "list", tab: "threads" }, { page: "list", tab: "snapshots" }];
+const LIST_ROUTES: readonly BoxesRoute[] = [LIST, ...LIST_TABS.map((tab): BoxesRoute => ({ page: "list", tab }))];
 
 export function boxesPath(pluginId: string, route: BoxesRoute): string {
   const subPath = subPathOf(route);

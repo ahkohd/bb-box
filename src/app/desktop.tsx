@@ -29,6 +29,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import type { BoxResult, BoxEntry, Contract, DesktopState, MachineEntry, MachinesState, PanelState, SnapshotsTabView } from "../plugin/contract.ts";
 import { SnapshotsTabPanel } from "./snapshots-tab.tsx";
+import { StatsView } from "./stats-view.tsx";
 import type { BoxView } from "../plugin/views.ts";
 import { BOXES_ACTION, EmptyPanel, forThread, hasViewer, IconButton, rememberedLive, message, Notice, OPERATOR, ReleasedNotice, deviceModelOf, RowTitle, boxTitleBadges, systemName, SETTINGS_PATH, StatusDot, StatusLine, type Tone, useLive, useNow, useStillShown, BackControl, IconLink, type BackTo } from "./common.tsx";
 import { POINTER_NONE } from "../core/pointer.ts";
@@ -56,7 +57,7 @@ import { silentWhy } from "./box-words.ts";
 import { THIS_BOX_THREAD, threadTitle, ThreadWorking, UNTITLED_THREAD } from "./thread-chips.tsx";
 import { chosenThreadTitle } from "../plugin/thread-on-box.ts";
 import { BarNumbers, OtherViews, otherViewsNow, useBarNumbersShown, ViewSwitchButton } from "./view-bar.tsx";
-import { boxPage, otherView, pageOfView, routeOf, wayBack, type BoxViewName, type BoxViewRoute } from "./box-route.ts";
+import { boxPage, isListTab, otherView, pageOfView, routeOf, wayBack, type BoxViewName, type BoxViewRoute, type ListTab } from "./box-route.ts";
 import { MachineRow } from "./settings-machines.tsx";
 import { DEVICE_HUB_WORDS, SLOW_VIDEO_STILLS_WORDS, STILLS_WORDS, SelkiesSession, base64Bytes, canShowVideo, unicodeKeysym, type DeviceShown } from "./selkies.ts";
 import { DEFAULT_DEVICE_VIEW, type DeviceLayout, type DeviceView } from "./device-stage.ts";
@@ -2316,8 +2317,7 @@ export function useThreadTitles(threadIds: readonly string[]): Record<string, st
   return titles;
 }
 
-/** The page's tabs: your machines, and the threads' boxes by thread. */
-type BoxesTab = "machines" | "threads" | "snapshots";
+type BoxesTab = ListTab;
 
 export const MACHINES_TAB = "machines";
 
@@ -2410,7 +2410,7 @@ function BoxList({ opening }: { opening?: BoxesTab }) {
     if (opening) return opening;
     try {
       const kept = window.localStorage.getItem(tabKey);
-      return kept === "machines" || kept === "threads" || kept === "snapshots" ? kept : null;
+      return kept !== null && isListTab(kept) ? kept : null;
     } catch {
       return null;
     }
@@ -2454,6 +2454,7 @@ function BoxList({ opening }: { opening?: BoxesTab }) {
   const now = Math.max(ticked, woken);
   const shownProblem = problem ?? threadActions.problem ?? machineActions.problem;
   const tab: BoxesTab = chosenTab ?? (machines.length || !threads.length ? "machines" : "threads");
+  const boxesShown = tab === "machines" || tab === "threads";
   const loaded = !!all && !!machinesState;
   // The filters offer what the tab lists, and keep only what it still offers. A machine's search words are the threads on it.
   const tabBoxes = tab === "machines" ? machines.map((entry) => entry.box) : threads.map((entry) => entry.box);
@@ -2505,6 +2506,7 @@ function BoxList({ opening }: { opening?: BoxesTab }) {
               { id: "machines", label: "Machines", count: machines.length },
               { id: "threads", label: "Threads", count: threadIds.length },
               { id: "snapshots", label: "Snapshots", count: snapshotsView?.line.count ?? 0 },
+              { id: "stats", label: "Stats", count: 0 },
             ]}
             selected={tab}
             onSelect={chooseTab}
@@ -2541,10 +2543,15 @@ function BoxList({ opening }: { opening?: BoxesTab }) {
               )}
             />
           ) : null}
-          {listed && tab !== "snapshots" ? <SearchRow search={search} onSearch={setSearch} filters={kept} offered={offered} counts={counts} split={split} onFilters={setFilters} sort={sort} onSort={setSort} /> : null}
-          {listProblem && tab !== "snapshots" ? <LoadFailed what="The boxes" error={listProblem} onRetry={refreshBoth} /> : null}
-          {tab === "snapshots" ? null : problemLine}
-          {tab === "snapshots" ? null : (
+          {tab === "stats" ? (
+            <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto" onScroll={(event) => noteListScroll({ tab, top: event.currentTarget.scrollTop })}>
+              <StatsView />
+            </div>
+          ) : null}
+          {listed && boxesShown ? <SearchRow search={search} onSearch={setSearch} filters={kept} offered={offered} counts={counts} split={split} onFilters={setFilters} sort={sort} onSort={setSort} /> : null}
+          {listProblem && boxesShown ? <LoadFailed what="The boxes" error={listProblem} onRetry={refreshBoth} /> : null}
+          {boxesShown ? problemLine : null}
+          {!boxesShown ? null : (
           <div ref={scroller} className="min-h-0 flex-1 space-y-3 overflow-y-auto" onScroll={(event) => noteListScroll({ tab, top: event.currentTarget.scrollTop })}>
             {waitingForRows && !listProblem ? (
               <WhileLoading words="Reading the boxes…">

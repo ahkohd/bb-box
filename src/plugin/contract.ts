@@ -19,7 +19,8 @@ import type { BoxEvent, EndedBox } from "../core/box-log.ts";
 import type { BoxSnapshotsView, ForkPreview, ForkStarted, KeepPreview, RestorePreview, SnapshotChange, TakeCheck } from "./snapshot-card.ts";
 import type { BulkCheck, BulkDone, SnapshotsTabView } from "./snapshots-tab.ts";
 import type { BoxHistoryView } from "./box-history.ts";
-import { STATS_GROUPS, STATS_UNITS, type StatsReport } from "../core/stats-report.ts";
+import { STATS_GROUPS, STATS_UNITS } from "../core/stats-report.ts";
+import type { StatsAnswer } from "./stats.ts";
 
 export type { BoxSnapshotsView, FailedRestoreView, ForkPreview, ForkStarted, KeepPreview, RestorePreview, RestoredView, SnapshotChange, SnapshotRowView, TakeCheck } from "./snapshot-card.ts";
 export type { BulkCheck, BulkDone, BulkItem, SnapshotsTabView, TabBox, TabGroup, TabLine, TabRow } from "./snapshots-tab.ts";
@@ -333,7 +334,7 @@ export const contract = defineRpcContract({
       os: z.string().max(40).optional(),
       project: z.string().max(200).optional(),
     }),
-    output: z.custom<StatsReport>(),
+    output: z.custom<StatsAnswer>(),
   },
   "snapshot.takeCheck": { input: z.object({ box: z.string().min(1), memory: z.boolean().optional() }), output: z.custom<{ readonly check: TakeCheck | null; readonly refusal: string | null }>() },
   "snapshot.take": { input: z.object({ box: z.string().min(1), name: z.string().max(200).optional(), note: z.string().max(4096).optional(), memory: z.boolean().optional(), request: snapshotRequest }), output: z.custom<SnapshotChange>() },
