@@ -10,8 +10,9 @@ import { dockerFix, machineAccessProblem, machineSetups, type AccessConfig, type
 import type { SetupFacts } from "../host/relay.ts";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import packageJson from "../../package.json" with { type: "json" };
-import { Backends, DRIVERS, offerChecks, overlapChecks } from "../backends/index.ts";
-import type { BackendInSettings } from "./box-stats-store.ts";
+import { Backends, DRIVERS, driverKinds, offerChecks, overlapChecks } from "../backends/index.ts";
+import { currentKindId, KIND_INFO } from "../backends/kinds.ts";
+import type { BackendInSettings, WhatBackendsMake } from "./box-stats-store.ts";
 import { providerName } from "../core/provider-name.ts";
 import { joinChecks, joiningWords } from "../core/join-tries.ts";
 import type { BackendDriver, DoctorReport, GpuMarking, GuestOs, MachineAccess } from "../backends/types.ts";
@@ -130,6 +131,17 @@ const ROOM_ANSWER_MS = 6_000;
 
 function backendsInSettings(backends: Backends): BackendInSettings[] {
   return backends.allInSettings().map(({ id, backend }) => (backend ? { id, built: true, label: backend.label } : { id, built: false, driverLabel: backends.driverLabel(id) }));
+}
+
+export function whatDriversMake(drivers: readonly BackendDriver<any>[] = DRIVERS): WhatBackendsMake {
+  return {
+    kindsOf: (backend) => driverKinds(backend, drivers),
+    kind: (id) => {
+      const current = currentKindId(id);
+      const info = KIND_INFO[current];
+      return info ? { id: current, os: info.os } : null;
+    },
+  };
 }
 
 function withinMs<T>(work: Promise<T>, ms: number): Promise<T | null> {
@@ -1297,7 +1309,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         await step("reconcile box stats", async () => {
           const listedAt = Date.now();
           const seen = (await boxes.all()).map((box) => ({ ...recordSeen(box), price: pricedForStats(box) }));
-          boxLog.reconcile(seen, () => releasedSeen(snapshotStore.records()), listedAt, backendsThatPriceBoxes(backends.active()), backendsInSettings(backends));
+          boxLog.reconcile(seen, () => releasedSeen(snapshotStore.records()), listedAt, backendsThatPriceBoxes(backends.active()), backendsInSettings(backends), whatDriversMake(backends.drivers));
         });
         await step("copy billed charges for box stats", () => copyBilledCharges(backends.active(), boxLog, Date.now(), signal));
         await step("prune the box log", async () => boxLog.prune(new Set((await boxes.all()).map((box) => box.id))));

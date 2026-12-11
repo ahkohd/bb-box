@@ -1,4 +1,5 @@
 import type { Holder } from "../core/box-stats.ts";
+import { completeFromWords, notKnownWords, transferParts, transferredCount } from "../core/stats-figures.ts";
 import type { StatsFilters, StatsGroup, StatsPeriod, StatsTotals } from "../core/stats-report.ts";
 import type { StatsAnswer } from "../plugin/stats.ts";
 
@@ -173,6 +174,15 @@ export function failedWords(totals: StatsTotals): string {
   return parts.length ? parts.join(", ") : "Nothing failed";
 }
 
+export function transfersWords(totals: StatsTotals): string {
+  const parts = transferParts(totals.transfers);
+  return parts.length ? parts.join(", ") : "None handed on";
+}
+
+export function transfersCount(totals: StatsTotals): number {
+  return transferredCount(totals.transfers);
+}
+
 const ORIGIN_WORDS = { cold: "new", spare: "from a spare", warm: "from a warm pool", fork: "forked" } as const;
 
 export function originWords(totals: StatsTotals): string | null {
@@ -212,7 +222,7 @@ export function costWords(cost: StatsTotals["cost"]): string | null {
 }
 
 export function quiet(totals: StatsTotals): boolean {
-  return totals.made === 0 && failedCount(totals) === 0 && totals.boxHours === 0 && !totals.peak;
+  return totals.made === 0 && failedCount(totals) === 0 && transfersCount(totals) === 0 && totals.boxHours === 0 && !totals.peak;
 }
 
 export function measureOf(totals: StatsTotals, measure: StatsMeasure): number {
@@ -263,10 +273,15 @@ export function historyWords(answer: Pick<StatsAnswer, "history" | "timeZone">):
   if (startsAt === null) return [];
   const starts = dayKeyIn(startsAt, answer.timeZone);
   const lines = [`History starts on ${longDay(starts)}.`];
-  if (completeFrom !== null) lines.push(`Counts are complete from ${longDay(dayKeyIn(completeFrom, answer.timeZone))}. Boxes released before then are not counted.`);
+  if (completeFrom !== null) lines.push(completeFromWords(longDay(dayKeyIn(completeFrom, answer.timeZone))));
   if (livesFrom !== null && livesFrom > starts) lines.push(`Before ${longDay(livesFrom)}, stats are kept by month only.`);
   lines.push(`Acquires refused before a box was made are not counted. Days are in ${answer.timeZone}.`);
   return lines;
+}
+
+export function notKnownMeaning(answer: Pick<StatsAnswer, "history" | "timeZone">, group: StatsGroup): string | null {
+  const { completeFrom } = answer.history;
+  return notKnownWords(group, completeFrom === null ? null : longDay(dayKeyIn(completeFrom, answer.timeZone)));
 }
 
 export const NOT_SHARED_TITLE = "Charges not shared to any box";

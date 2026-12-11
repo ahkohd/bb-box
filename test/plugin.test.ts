@@ -9078,6 +9078,26 @@ test("box stats name a backend as its boxes do, not as settings name it, and the
   assert.deepEqual(stats.choices.backends, [{ id: "fake", label: "Fake host" }]);
 });
 
+test("the sweep gives a stored life with no OS the one OS its backend's driver makes, after the backfill has run (#1604)", async (t) => {
+  const { harness, app } = await start();
+  let sweeper: ReturnType<typeof harness.behavior.runService> | null = null;
+  t.after(async () => {
+    if (sweeper) {
+      sweeper.controller.abort(new Error("the test ends"));
+      await sweeper.done;
+    }
+    await harness.lifecycle.dispose();
+  });
+  app.boxLog.reconcile([], () => [], Date.now());
+  assert.notEqual(app.boxLog.statsBackfilledAt(), null, "the backfill ran before this life was stored, as on a BB that upgrades");
+  app.boxLog.record({ box: "bxold", thread: THREAD, name: "amber-fox", at: Date.now() - 60_000, kind: "released", by: { is: "command" }, power: "none", facts: { backend: "fake" } });
+  const life = () => app.boxLog.lives(0, Number.MAX_SAFE_INTEGER).lives.find((each) => each.box === "bxold");
+  assert.deepEqual([life()?.backend, life()?.os], ["fake", null]);
+  sweeper = harness.behavior.runService("sweeper");
+  await until("the sweep to give the life its OS", async () => life()?.os === "linux");
+  assert.equal(life()?.kind, null, "the fake driver makes two kinds, so the kind stays unknown");
+});
+
 test("the sweep leaves a life's backend unknown where a backend in settings that is not built could give the name its events carry (#1571)", async (t) => {
   const another = { ...fakeDriver(tempDir("another-fake"), { backend: null }), type: "another-fake", earlier: undefined };
   const { harness, app } = await start(undefined, { drivers: [another] });

@@ -621,6 +621,7 @@ const statsTotals = (patch = {}) => ({
   made: 0,
   from: { cold: 0, spare: 0, warm: 0, fork: 0 },
   failed: { acquires: 0, starts: 0, releases: 0 },
+  transfers: { threadToThread: 0, threadToMachines: 0, machinesToThread: 0 },
   boxHours: 0,
   backfilledHours: 0,
   unpricedHours: 0,
@@ -685,6 +686,57 @@ const statsAnswer = (ask) => ({
     projects: [{ id: "proj_1", label: "Example" }],
   },
 });
+const STATS_OS_NOT_KNOWN = [
+  { key: "linux", label: "Linux", totals: statsTotals({ made: 168, boxHours: 880.1, peak: 14, transfers: { threadToThread: 5, threadToMachines: 2, machinesToThread: 0 } }) },
+  { key: null, label: "Not known", totals: statsTotals({ made: 61, boxHours: 383.8, backfilledHours: 383.8, peak: 9 }) },
+  { key: "macos", label: "macOS", totals: statsTotals({ made: 30, boxHours: 119.1, peak: 4, transfers: { threadToThread: 1, threadToMachines: 0, machinesToThread: 0 } }) },
+];
+const STATS_HANDED_ON = statsTotals({ ...STATS_THREADS, cost: [], transfers: { threadToThread: 6, threadToMachines: 2, machinesToThread: 0 } });
+const statsTransfersAnswer = (ask) => {
+  const plain = statsAnswer(ask);
+  return {
+    ...plain,
+    notShared: [],
+    holders: [
+      { holder: "threads", totals: STATS_HANDED_ON, allTime: STATS_HANDED_ON, periods: statsPeriods(), groups: STATS_OS_NOT_KNOWN },
+      ...plain.holders.slice(1),
+    ],
+  };
+};
+const statsTransfers = (width) => ({
+  slot: "boxes-page",
+  width,
+  ...(width < 600 ? { height: 1700 } : {}),
+  props: { subPath: "stats" },
+  rpc: { ...rpc([]), stats: statsTransfersAnswer },
+  after: async () => {
+    await wait(800);
+  },
+});
+const STATS_SPARES = statsTotals({ made: 42, from: { cold: 42, spare: 0, warm: 0, fork: 0 }, boxHours: 96.4, peak: 4, ready: { cold: { count: 42, medianSeconds: 3.1, p90Seconds: 6 } } });
+const statsSparesAnswer = (ask) => {
+  const plain = statsAnswer(ask);
+  return {
+    ...plain,
+    notShared: [],
+    holders: [
+      ...plain.holders.slice(0, 2),
+      { holder: "spares", totals: STATS_SPARES, allTime: STATS_SPARES, periods: statsPeriods(), groups: [{ key: "linux", label: "Linux", totals: STATS_SPARES }] },
+    ],
+  };
+};
+const statsSpares = (width) => ({
+  slot: "boxes-page",
+  width,
+  ...(width < 600 ? { height: 1500 } : {}),
+  props: { subPath: "stats" },
+  rpc: { ...rpc([]), stats: statsSparesAnswer },
+  after: async () => {
+    await wait(500);
+    click(document, "radio", "Spares");
+    await wait(500);
+  },
+});
 const statsByBackend = (width, viewport) => ({
   slot: "boxes-page",
   width,
@@ -712,6 +764,9 @@ export const scenes = {
   "stats-by-backend-narrow-window": statsByBackend(360, 392),
   "stats-by-backend-page": statsByBackend(1000),
   "stats-by-backend-edge": statsByBackend(716),
+  "stats-transfers-panel": statsTransfers(360),
+  "stats-transfers-page": statsTransfers(1000),
+  "stats-spares-panel": statsSpares(360),
   "box-page-history": {
     slot: "boxes-page",
     width: 360,

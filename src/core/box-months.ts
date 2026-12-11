@@ -1,5 +1,6 @@
 import { BOX_ORIGINS, type BoxOrigin } from "./box-log.ts";
-import { FAILED_COUNT, failuresOf, madeEntries, readyBin, READY_BIN_SECONDS, type BoxFailure, type BoxLife, type BoxSpan, type Holder, type MonthKey, type MonthPeak, type MonthRow, type ReadyBins } from "./box-stats.ts";
+import { FAILED_COUNT, failuresOf, madeEntries, readyBin, READY_BIN_SECONDS, type BoxFailure, type BoxLife, type BoxSpan, type BoxTransfer, type Holder, type MonthKey, type MonthPeak, type MonthRow, type ReadyBins } from "./box-stats.ts";
+import { noTransfers, type TransferWay } from "./stats-figures.ts";
 import { civilOf, monthKey, nextMonthStart } from "./calendar.ts";
 import { addPricedPiece, billedWhile, DayShares, newCostTally, type CostTally, type DayCharge, type MonthCharge } from "./box-cost.ts";
 
@@ -8,6 +9,7 @@ interface MonthAccount {
   made: number;
   from: Record<BoxOrigin, number>;
   failed: { acquires: number; starts: number; releases: number };
+  transfers: Record<TransferWay, number>;
   boxMs: number;
   backfilledMs: number;
   ready: ReadyBins;
@@ -62,14 +64,14 @@ export function monthsOf(start: number, end: number, timeZone: string): { readon
   return pieces;
 }
 
-export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[], failures: readonly BoxFailure[], boundary: number, timeZone: string, charges: readonly DayCharge[] = []): MonthFold {
+export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[], failures: readonly BoxFailure[], transfers: readonly BoxTransfer[], boundary: number, timeZone: string, charges: readonly DayCharge[] = []): MonthFold {
   const accounts = new Map<string, MonthAccount>();
   const lifeOf = new Map(lives.map((life) => [life.box, life]));
   const accountOf = (key: MonthKey): MonthAccount => {
     const id = accountKey(key);
     let account = accounts.get(id);
     if (!account) {
-      account = { key, made: 0, from: noOrigins(), failed: { acquires: 0, starts: 0, releases: 0 }, boxMs: 0, backfilledMs: 0, ready: {}, cost: newCostTally() };
+      account = { key, made: 0, from: noOrigins(), failed: { acquires: 0, starts: 0, releases: 0 }, transfers: noTransfers(), boxMs: 0, backfilledMs: 0, ready: {}, cost: newCostTally() };
       accounts.set(id, account);
     }
     return account;
@@ -97,6 +99,11 @@ export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[],
     const life = lifeOf.get(failure.box);
     if (!life || failure.at < (life.foldedTo ?? -Infinity) || failure.at >= boundary) continue;
     accountOf(keyOf(life, failure.at, failure.holder, failure.project)).failed[FAILED_COUNT[failure.kind]]++;
+  }
+  for (const transfer of transfers) {
+    const life = lifeOf.get(transfer.box);
+    if (!life || transfer.at < (life.foldedTo ?? -Infinity) || transfer.at >= boundary) continue;
+    accountOf(keyOf(life, transfer.at, transfer.holder, transfer.project)).transfers[transfer.way]++;
   }
   const shares = new DayShares(
     charges,
@@ -143,6 +150,7 @@ export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[],
     made: account.made,
     from: account.from,
     failed: account.failed,
+    transfers: account.transfers,
     boxMs: account.boxMs,
     backfilledMs: account.backfilledMs,
     ready: account.ready,

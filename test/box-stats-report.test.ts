@@ -171,9 +171,9 @@ test("bb box stats defaults to the last 30 days by day, takes names for backends
   await assert.rejects(boxStats(sources, { since: "last week" }), /--since takes a date as YYYY-MM-DD/);
   const text = statsText(report);
   assert.match(text, /^Box stats from 11 November 2026 to 10 December 2026, by day\. Days are in Europe\/London\.$/m);
-  assert.match(text, /^Thread boxes\nDay +Made +Failed +Box hours +Most at once +Median ready \(new, spare\) +Estimated cost$/m);
-  assert.match(text, /^9 December 2026 +1 +0 +14\.0 +1 +30 s, - +-$/m);
-  assert.match(text, /^All time +1 +0 +26\.0 +1 +30 s, - +-$/m);
+  assert.match(text, /^Thread boxes\nDay +Made +Failed +Transferred +Box hours +Most at once +Median ready \(new, spare\) +Estimated cost$/m);
+  assert.match(text, /^9 December 2026 +1 +0 +0 +14\.0 +1 +30 s, - +-$/m);
+  assert.match(text, /^All time +1 +0 +0 +26\.0 +1 +30 s, - +-$/m);
   assert.match(text, /^Most running at once, across all three$/m);
   assert.match(text, /History starts on 9 December 2026\.\n\nCost is an estimate before VAT, in each backend's own currency\. .*\nNo backend in these stats has a bill BB Box can see, so no cost is counted\.$/);
 });
@@ -187,7 +187,7 @@ test("bb box stats keeps a spare's claim time to the millisecond and names a gro
   assert.deepEqual(threads(report).totals.ready.spare, { count: 1, medianSeconds: 0.036, p90Seconds: 0.036 });
   const text = statsText(report);
   assert.match(text, /^Box stats from 11 November 2026 to 10 December 2026, by day, grouped by OS\. /m);
-  assert.match(text, /^All time +1 +0 +[\d.]+ +1 +-, 36 ms +-$/m);
+  assert.match(text, /^All time +1 +0 +0 +[\d.]+ +1 +-, 36 ms +-$/m);
 });
 
 const machines = (report: ReturnType<ReturnType<typeof world>["report"]>) => report.holders.find((each) => each.holder === "machines")!;
@@ -275,7 +275,7 @@ test("stats count only inside --since and --until: a period they cut short count
   assert.deepEqual([month.from, month.to], ["2026-12-01", "2026-12-10"]);
   assert.deepEqual(shape(month), [["2026-12-01", "2026-12-10", 1, 1]], "the box made on 11 December is not counted");
   assert.equal(threads(month).totals.made, 1);
-  assert.match(statsText(month), /^1 to 10 December 2026 +1 +0 +1\.0 /m);
+  assert.match(statsText(month), /^1 to 10 December 2026 +1 +0 +0 +1\.0 /m);
 
   const week = await boxStats(sources, { since: "2026-12-01", until: "2026-12-10", by: "week" });
   assert.equal(week.from, "2026-12-01");

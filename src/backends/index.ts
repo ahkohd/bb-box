@@ -51,6 +51,11 @@ export function driverLabel(backendId: string, drivers: readonly BackendDriver<a
   return drivers.find((driver) => driver.type === type)?.label ?? backendId;
 }
 
+export function driverKinds(backendId: string, drivers: readonly BackendDriver<any>[] = DRIVERS): readonly string[] | null {
+  const type = backendId.split(":")[0]!;
+  return drivers.find((driver) => driver.type === type)?.kinds ?? null;
+}
+
 export const SHARED_BY_BACKENDS = "backends-shared/";
 
 /** Keys under `prefix`, with the prefix hidden from the backend. */
