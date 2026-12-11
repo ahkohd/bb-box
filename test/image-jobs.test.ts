@@ -1,8 +1,8 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import type { ImageRecord } from "../src/backends/images.ts";
-import type { Backend, BackendImages, Capacity, ImageBuild } from "../src/backends/types.ts";
+import type { Backend, BackendImages, BackendStorage, Capacity, ImageBuild } from "../src/backends/types.ts";
 import type { Versions } from "../src/backends/versions.ts";
 import type { RefreshOptions, RefreshResult } from "../src/core/refresh.ts";
 import { AUTOMATION, ImageJobs } from "../src/plugin/images.ts";
@@ -63,10 +63,10 @@ function backend(id: string, builds: ImageBuild[], options: { boxes?: string[]; 
 
 const versions = (async () => ({ resolvedAt: "", following: true, aptSnapshot: { pinned: "", version: "" }, tools: [{ name: "node", arch: "x86_64", pinned: "24.21.0", version: "24.21.0", source: "", kept: null }], files: { "pins.json": "", "desktop-pins.tsv": "", "apt-snapshot": "" } })) as unknown as () => Promise<Versions>;
 
-function jobs(backends: Backend[], options: { app?: string | { value: string }; fail?: string[]; clock?: { now: number }; follow?: { on: boolean }; gate?: () => Promise<void>; changes?: { count: number }; program?: (kind: string, backendId: string) => Promise<string | null> } = {}) {
+function jobs(backends: Backend[], options: { app?: string | { value: string }; fail?: string[]; clock?: { now: number }; follow?: { on: boolean }; gate?: () => Promise<void>; changes?: { count: number }; program?: (kind: string, backendId: string) => Promise<string | null>; storage?: BackendStorage } = {}) {
   const clock = options.clock ?? { now: NOW };
   const refreshed: string[] = [];
-  const storage = new MemoryStorage();
+  const storage = options.storage ?? new MemoryStorage();
   const job = new ImageJobs({
     backends: () => backends,
     setup: "/plugin/setup",
@@ -283,10 +283,13 @@ test("a run starts no image after its time limit, and one run at a time", async 
   const [a, b] = [job.refreshAll(), job.refreshAll()];
   assert.equal(a, b, "a second call joins the run");
   await a;
-  await storage.set("images/lock", { at: NOW });
+  await storage.set("images/lock", { at: NOW, owner: "0a1b2c3d", beat: NOW + 60_000 });
   const locked = await job.refreshAll();
   assert.deepEqual([locked.ok, locked.lines[0]!.outcome], [false, "not started"]);
-  assert.match(locked.lines[0]!.detail, /^Another run started at 2026-10-03T02:00:00\.000Z and has not ended\.$/);
+  assert.equal(
+    locked.lines[0]!.detail,
+    "A rebuild by another instance of BB Box, 0a1b2c3d, has held the image lock since 2026-10-03 02:00:00 UTC. It was last heard from at 2026-10-03 02:01:00 UTC, and counts as ended if it is not heard from by 2026-10-03 02:06:00 UTC.",
+  );
 });
 
 test("the doctor's checks: Nightly rebuilds, and each image whose last rebuild failed (049)", async () => {
@@ -501,4 +504,168 @@ test("the iOS image is due after 30 days or when the macOS image under it has a 
     ["tart/mac1/bb-box-ios", "it is 40 days old, and is rebuilt every 30 days"],
   ]);
   assert.deepEqual(await due([build("mac1/bb-box-ios", "ios", record(1, { kind: "ios", base: "build.1", devices: null }))]), [["tart/mac1/bb-box-ios", "it fails the doctor"]]);
+});
+
+class ReloadedStorage implements BackendStorage {
+  #stale = false;
+  readonly shared: MemoryStorage;
+  constructor(shared: MemoryStorage) {
+    this.shared = shared;
+  }
+  poison(): void {
+    this.#stale = true;
+  }
+  #live(): void {
+    if (this.#stale) throw new Error("PluginContextStaleError: the plugin was disposed");
+  }
+  async get<T>(key: string): Promise<T | undefined> {
+    this.#live();
+    return this.shared.get<T>(key);
+  }
+  async set(key: string, value: unknown): Promise<void> {
+    this.#live();
+    return this.shared.set(key, value);
+  }
+  async delete(key: string): Promise<void> {
+    this.#live();
+    return this.shared.delete(key);
+  }
+  async list(prefix?: string): Promise<string[]> {
+    this.#live();
+    return this.shared.list(prefix);
+  }
+}
+
+function heldOpen(): { held: Promise<void>; open: () => void } {
+  let open: () => void = () => {};
+  const held = new Promise<void>((resolve) => (open = resolve));
+  return { held, open };
+}
+
+async function until(what: string, ready: () => boolean | Promise<boolean>): Promise<void> {
+  for (let wait = 0; wait < 200; wait++) {
+    if (await ready()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.fail(`never: ${what}`);
+}
+
+const lockOf = (storage: BackendStorage) => storage.get<{ at: number; owner?: string; beat?: number }>("images/lock");
+
+test("a reload mid-run: the stopped instance releases the image lock before BB takes its storage away, and the new instance's run starts at once", async () => {
+  const lxc = backend("proxmox-lxc", [build("9100", "linux", record(10))], { boxes: ["9807-trial"] });
+  const shared = new MemoryStorage();
+  const old = new ReloadedStorage(shared);
+  const gate = heldOpen();
+  const clock = { now: NOW };
+  const before = jobs([lxc.backend], { storage: old, gate: () => gate.held, clock });
+  const run = before.job.refreshAll();
+  await until("the old instance's run holds the lock and builds", async () => before.refreshed.length === 1 && (await lockOf(shared)) !== undefined);
+
+  await before.job.stop();
+  old.poison();
+  assert.equal(await lockOf(shared), undefined, "the lock went as the old instance stopped");
+
+  lxc.removed.length = 0;
+  const after = jobs([lxc.backend], { storage: shared, clock });
+  const result = await after.job.refreshAll();
+  assert.deepEqual(result.lines.map((line) => [line.name, line.outcome]), [["proxmox-lxc/9100", "refreshed"]], "the new instance's run starts at once");
+  assert.deepEqual(lxc.removed, ["9807-trial"], "and removes the trial box the stopped run left");
+  gate.open();
+  await run.catch(() => null);
+});
+
+test("a run whose instance ended without releasing the image lock holds it until its heartbeat is 5 minutes old, and the next run then starts and removes what it left", async () => {
+  const lxc = backend("proxmox-lxc", [build("9100", "linux", record(10))], { boxes: ["9807-trial"] });
+  const { job, storage, clock } = jobs([lxc.backend]);
+  await storage.set("images/lock", { at: NOW - 5 * 60 * 60_000, owner: "0a1b2c3d", beat: NOW - 5 * 60_000 + 1 });
+  const refused = await job.refreshAll();
+  assert.deepEqual([refused.lines[0]!.name, refused.lines[0]!.outcome], ["images", "not started"], "a heartbeat under 5 minutes old is a run that goes on");
+  assert.deepEqual(lxc.removed, []);
+  clock.now += 1;
+  const result = await job.refreshAll();
+  assert.deepEqual(result.lines.map((line) => [line.name, line.outcome]), [["proxmox-lxc/9100", "refreshed"]]);
+  assert.deepEqual(lxc.removed, ["9807-trial"]);
+  assert.equal(await lockOf(storage), undefined);
+
+  const older = jobs([backend("proxmox-lxc", [build("9100", "linux", record(10))]).backend]);
+  await older.storage.set("images/lock", { at: NOW - 2 * 60 * 60_000 });
+  const afterUpgrade = await older.job.refreshAll();
+  assert.equal(afterUpgrade.lines[0]!.outcome, "refreshed", "a lock an earlier BB Box left, with no heartbeat, counts from its start");
+});
+
+test("a live run in another instance keeps the image lock with its heartbeat, so a run there is refused for as long as it goes on", async (t: TestContext) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const lxc = backend("proxmox-lxc", [build("9100", "linux", record(10))]);
+  const shared = new MemoryStorage();
+  const clock = { now: NOW };
+  const gate = heldOpen();
+  t.after(gate.open);
+  const first = jobs([lxc.backend], { storage: shared, gate: () => gate.held, clock });
+  const second = jobs([lxc.backend], { storage: shared, clock });
+  const run = first.job.refreshAll();
+  await until("the first instance's run builds", () => first.refreshed.length === 1);
+  for (let minute = 1; minute <= 30; minute++) {
+    clock.now += 60_000;
+    t.mock.timers.tick(60_000);
+    await until("the heartbeat is written", async () => (await lockOf(shared))?.beat === clock.now);
+  }
+  const refused = await second.job.refreshAll();
+  assert.deepEqual([refused.lines[0]!.name, refused.lines[0]!.outcome], ["images", "not started"]);
+  assert.match(refused.lines[0]!.detail, /^A rebuild by another instance of BB Box, [0-9a-f]{8}, has held the image lock since 2026-10-03 02:00:00 UTC\. It was last heard from at 2026-10-03 02:30:00 UTC, and counts as ended if it is not heard from by 2026-10-03 02:35:00 UTC\.$/);
+  assert.deepEqual(second.refreshed, []);
+  gate.open();
+  await run;
+  assert.equal(await lockOf(shared), undefined);
+});
+
+test("a stopped run that ends after another instance took the image lock leaves that lock alone", async () => {
+  const lxc = backend("proxmox-lxc", [build("9100", "linux", record(10))]);
+  const shared = new MemoryStorage();
+  const clock = { now: NOW };
+  const [oldGate, newGate] = [heldOpen(), heldOpen()];
+  const before = jobs([lxc.backend], { storage: shared, gate: () => oldGate.held, clock });
+  const after = jobs([lxc.backend], { storage: shared, gate: () => newGate.held, clock });
+  const oldRun = before.job.refreshAll();
+  await until("the old run builds", () => before.refreshed.length === 1);
+  await before.job.stop();
+  const newRun = after.job.refreshAll();
+  await until("the new run builds", () => after.refreshed.length === 1);
+  const taken = await lockOf(shared);
+  oldGate.open();
+  await oldRun;
+  assert.deepEqual(await lockOf(shared), taken, "the old run's end kept the new run's lock");
+  newGate.open();
+  await newRun;
+  assert.equal(await lockOf(shared), undefined);
+});
+
+test("the doctor says which run holds the image lock, since when, by which instance, and whether that instance is still heard from", async () => {
+  const lxc = backend("proxmox-lxc", [build("9100", "linux", record(10))]);
+  const shared = new MemoryStorage();
+  const clock = { now: NOW };
+  const gate = heldOpen();
+  const running = jobs([lxc.backend], { storage: shared, gate: () => gate.held, clock });
+  const other = jobs([lxc.backend], { storage: shared, clock });
+  const lockCheck = async (job: ImageJobs) => (await job.checks()).find((check) => check.id === "images.lock");
+  assert.equal(await lockCheck(other.job), undefined, "no lock, no check");
+  const run = running.job.refreshAll({ image: "proxmox-lxc/9100" });
+  await until("the run builds", () => running.refreshed.length === 1);
+  const owner = (await lockOf(shared))!.owner!;
+  assert.deepEqual(await lockCheck(running.job), { id: "images.lock", name: "Image run lock", status: "ok", detail: `A rebuild of proxmox-lxc/9100 by this instance of BB Box, ${owner}, has held it since 2026-10-03 02:00:00 UTC.`, fix: null });
+  assert.deepEqual(
+    [(await lockCheck(other.job))!.status, (await lockCheck(other.job))!.detail],
+    ["ok", `A rebuild of proxmox-lxc/9100 by another instance of BB Box, ${owner}, has held it since 2026-10-03 02:00:00 UTC. It was last heard from at 2026-10-03 02:00:00 UTC, so it still runs.`],
+  );
+  gate.open();
+  await run;
+  await shared.set("images/lock", { at: NOW, owner: "0a1b2c3d", beat: NOW + 60_000, only: "bb-app" });
+  clock.now = NOW + 6 * 60_000;
+  assert.deepEqual(await lockCheck(other.job), {
+    id: "images.lock",
+    name: "Image run lock",
+    status: "warn",
+    detail: "A refresh after a BB update by a stopped instance of BB Box, 0a1b2c3d, has held it since 2026-10-03 02:00:00 UTC. It was last heard from at 2026-10-03 02:01:00 UTC, so it ended without finishing. The next run starts at once and removes what it left.",
+    fix: "Run bb box images refresh.",
+  });
 });
