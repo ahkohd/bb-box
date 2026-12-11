@@ -20,10 +20,10 @@ import { PRODUCT } from "../brand.ts";
 import { clickShape, type TypedText } from "./pointer-shapes.ts";
 
 export const PAUSED =
-  "Paused: a person has taken control of this box's desktop in BB. The computer tools will work again when they hand control back. " +
-  "Nothing was done and the desktop is as they left it. Wait, or ask them in the thread. " +
-  "Once they ask you to continue, or the thread makes clear they have finished, take control back with computer_take_control.";
-export const RETURNED = "Control returned; the desktop may have changed. Observe before acting.";
+  "Paused: a person has taken control of this box's desktop in BB. The computer tools work again when they hand control back. " +
+  "Nothing was done and the desktop is as they left it. " +
+  "computer_take_control takes control back, for when they ask for the work to go on or the thread makes clear they have finished.";
+export const RETURNED = "Control returned; the desktop may have changed since the last computer_observe.";
 
 /** The longest edge of an image the agent gets. */
 export const IMAGE_MAX_EDGE = 1568;
@@ -93,7 +93,7 @@ const MAX_REFS = 20_000;
 /** How bb-box names itself to the driver. Cua does not read it. */
 const CLIENT = { name: "bb-box", version: "1" };
 const PAUSED_WHILE_RUNNING = `A person took control of the box's desktop while this ran, so ${PRODUCT} closed its session with the driver.`;
-const AFTER_PAUSE = "Wait until they hand control back, or take it back with computer_take_control once they ask you to continue; then call computer_observe.";
+const AFTER_PAUSE = "computer_take_control takes control back, for when they ask for the work to go on or the thread makes clear they have finished. computer_observe then reads the window as it is.";
 const FORGOTTEN = "The box stopped or was released while this ran.";
 
 export type ComputerErrorCode = "paused" | "unsupported" | "stale" | "input" | "refused" | "driver" | "interrupted";
@@ -509,9 +509,9 @@ function adviceFor(code: string | undefined): string {
         'For a menu or popup, give its window ID, or window "desktop" for keys.'
       );
     case "stale_element_token":
-      return `Try again: ${PRODUCT} reads the window first.`;
+      return `${PRODUCT} reads the window again before its next action.`;
     default:
-      return "Call computer_observe to see the window, then try another way.";
+      return "computer_observe shows the window as it is now.";
   }
 }
 
@@ -1104,9 +1104,9 @@ export class Computer {
     return this.#run(box, signal, async (use) => {
       if (window === "desktop") {
         const { result, live } = await this.#call(use, "get_desktop_state", { max_image_dimension: IMAGE_MAX_EDGE }, { readOnly: true });
-        if (result.isError) throw new ComputerError("driver", `${PRODUCT} could not take an image of the desktop: ${explain(result)}`, "Try again in a few seconds.");
+        if (result.isError) throw new ComputerError("driver", `${PRODUCT} could not take an image of the desktop: ${explain(result)}`);
         const image = imageOf(result);
-        if (!image) throw new ComputerError("driver", `${PRODUCT} got no image of the desktop.`, "Try again in a few seconds.");
+        if (!image) throw new ComputerError("driver", `${PRODUCT} got no image of the desktop.`);
         const structured = obj(result.structuredContent);
         for (const raw of arr(structured.windows)) {
           const found = windowOf(raw);
@@ -1121,7 +1121,7 @@ export class Computer {
         };
       }
       const { snapshot, image } = await this.#read(use, window, true);
-      if (!image) throw new ComputerError("driver", `${PRODUCT} got no image of window ${window}.`, "Try again in a few seconds.");
+      if (!image) throw new ComputerError("driver", `${PRODUCT} got no image of window ${window}.`);
       const source = { width: snapshot.window.width, height: snapshot.window.height };
       use.state.images.set(window, { width: image.width, height: image.height, source });
       return {
@@ -1706,9 +1706,9 @@ export class Computer {
   async screenPicture(box: BoxRecord, longestEdge: number, signal?: AbortSignal): Promise<{ readonly data: string; readonly mimeType: string }> {
     return this.#queued(box, signal, async (use) => {
       const { result } = await this.#call(use, "get_desktop_state", { max_image_dimension: longestEdge }, { readOnly: true, whileAPersonHasControl: true });
-      if (result.isError) throw new ComputerError("driver", `${PRODUCT} could not take an image of the desktop: ${explain(result)}`, "Try again in a few seconds.");
+      if (result.isError) throw new ComputerError("driver", `${PRODUCT} could not take an image of the desktop: ${explain(result)}`);
       const image = imageOf(result);
-      if (!image) throw new ComputerError("driver", `${PRODUCT} got no image of the desktop.`, "Try again in a few seconds.");
+      if (!image) throw new ComputerError("driver", `${PRODUCT} got no image of the desktop.`);
       return { data: image.data, mimeType: image.mimeType };
     });
   }
@@ -1733,12 +1733,12 @@ export class Computer {
   #drivable(box: BoxRecord): void {
     const driver = box.capabilities.computerUse;
     if (!driver && inSlot(box) && box.kind === "macos") {
-      throw new ComputerError("unsupported", `Box ${box.name} is ${sharedBoxWords(box.kind).toLowerCase()}, a macOS user on a shared iOS host with no console session, so it has no desktop the computer tools can drive.`, "Use box_run in this box, or acquire macos-desktop for a Mac with a desktop and computer use.");
+      throw new ComputerError("unsupported", `Box ${box.name} is ${sharedBoxWords(box.kind).toLowerCase()}, a macOS user on a shared iOS host with no console session, so it has no desktop the computer tools can drive.`, "box_run works in this box. A macos-desktop box is a Mac with a desktop and computer use.");
     }
     if (!driver) {
-      throw new ComputerError("unsupported", `Box ${box.name} has no computer use: its kind, ${box.kind}, has no desktop the computer tools can drive.`, "Acquire a desktop kind from box_list for computer use, or use box_run in this box.");
+      throw new ComputerError("unsupported", `Box ${box.name} has no computer use: its kind, ${box.kind}, has no desktop the computer tools can drive.`, "box_run works in this box. The desktop kinds in box_list have computer use.");
     }
-    if (driver.driver !== "cua") throw new ComputerError("unsupported", `${PRODUCT} cannot drive box ${box.name}'s computer-use driver, ${driver.driver}.`, "Use box_run in this box.");
+    if (driver.driver !== "cua") throw new ComputerError("unsupported", `${PRODUCT} cannot drive box ${box.name}'s computer-use driver, ${driver.driver}.`, "box_run works in this box.");
   }
 
   #gate(use: Use): void {
@@ -1841,7 +1841,7 @@ export class Computer {
     throw new ComputerError(
       "driver",
       `${PRODUCT} could not reach the computer-use driver in box ${box.name}: ${sentence(reason)}`,
-      "The driver runs in the box's desktop session. If the desktop just restarted, try again in a few seconds; otherwise call box_status.",
+      "The driver runs in the box's desktop session, which is back within seconds of a restart. box_status gives the box's state.",
     );
   }
 
@@ -1863,7 +1863,7 @@ export class Computer {
         result = await live.mcp.call(name, sessioned, { timeoutMs: this.#deps.callTimeoutMs ?? CALL_TIMEOUT_MS, signal: use.signal });
       } catch (error) {
         if (error instanceof McpError) {
-          throw new ComputerError("driver", `${PRODUCT}'s request to the desktop failed: ${sentence(error.message)}`, `This is probably a ${PRODUCT} bug: tell the user.`);
+          throw new ComputerError("driver", `${PRODUCT}'s request to the desktop failed: ${sentence(error.message)}`, `This is probably a ${PRODUCT} bug.`);
         }
         if (error instanceof McpClosedError) {
           if (live.reason === null && options.readOnly && attempt === 0) continue;
@@ -1880,7 +1880,7 @@ export class Computer {
         live.reason = "The computer-use driver stopped answering.";
         void live.mcp.close(live.reason);
         const message = error instanceof Error ? error.message : String(error);
-        throw new ComputerError("driver", `${sentence(message)}${unsure}`, "Call computer_observe to see the window, then try again.");
+        throw new ComputerError("driver", `${sentence(message)}${unsure}`, "computer_observe shows the window as it is now.");
       }
       if (session && sessioned !== args && namedSessionEnded(result) && attempt === 0) {
         if (!(await this.#joinSession(use.state, live).catch(() => false))) this.#loseDriverSession(use.state);
@@ -1894,7 +1894,7 @@ export class Computer {
       throw new ComputerError(
         "interrupted",
         `The computer-use driver had ended its session, as it can after a while idle, so this was not done.`,
-        `Call it again: ${PRODUCT} opens a new session with the driver.`,
+        `${PRODUCT} opens a new session with the driver at the next call.`,
       );
     }
   }
@@ -1954,7 +1954,7 @@ export class Computer {
       element = found;
     }
     const { window, screenshot } = snapshot;
-    if (!screenshot) throw new ComputerError("driver", `${PRODUCT} got no image of window ${window.id}, which it needs to click ${element.ref} by position.`, "Try again in a few seconds.");
+    if (!screenshot) throw new ComputerError("driver", `${PRODUCT} got no image of window ${window.id}, which it needs to click ${element.ref} by position.`);
     const frame = element.frame!;
     const x = Math.round(((frame.x + frame.width / 2 - window.x) * screenshot.width) / window.width);
     const y = Math.round(((frame.y + frame.height / 2 - window.y) * screenshot.height) / window.height);
@@ -2054,7 +2054,7 @@ export class Computer {
 
   async #listWindows(use: Use): Promise<Map<number, WindowInfo>> {
     const { result } = await this.#call(use, "list_windows", {}, { readOnly: true });
-    if (result.isError) throw new ComputerError("driver", `${PRODUCT} could not list the windows: ${explain(result)}`, "Try again in a few seconds.");
+    if (result.isError) throw new ComputerError("driver", `${PRODUCT} could not list the windows: ${explain(result)}`);
     const windows = new Map<number, WindowInfo>();
     for (const raw of arr(obj(result.structuredContent).windows)) {
       const window = windowOf(raw);
@@ -2116,7 +2116,7 @@ export class Computer {
         this.#lost(use.state, id);
         throw new ComputerError("stale", `Window ${id} has closed.`, "Call computer_windows to see the windows open now.");
       }
-      throw new ComputerError("driver", `${PRODUCT} could not read window ${id}: ${explain(result)}`, "Call computer_windows to check the window, then try again.");
+      throw new ComputerError("driver", `${PRODUCT} could not read window ${id}: ${explain(result)}`, "computer_windows lists the windows open now.");
     }
     const structured = obj(result.structuredContent);
     // Cua on Sway reads a window it no longer lists as another of its app's,
@@ -2583,9 +2583,9 @@ export class Computer {
   async #mapped(use: Use, held: Held): Promise<void> {
     if (held.generation === (await this.#live(use)).generation) return;
     const { result, live } = await this.#call(use, "get_desktop_state", { max_image_dimension: IMAGE_MAX_EDGE }, { readOnly: true });
-    if (result.isError) throw new ComputerError("driver", `${PRODUCT} could not take an image of the desktop: ${explain(result)}`, "Try again in a few seconds.");
+    if (result.isError) throw new ComputerError("driver", `${PRODUCT} could not take an image of the desktop: ${explain(result)}`);
     const image = imageOf(result);
-    if (!image) throw new ComputerError("driver", `${PRODUCT} got no image of the desktop.`, "Try again in a few seconds.");
+    if (!image) throw new ComputerError("driver", `${PRODUCT} got no image of the desktop.`);
     const structured = obj(result.structuredContent);
     const screen = { width: num(structured.screen_width) ?? image.width, height: num(structured.screen_height) ?? image.height };
     if (!sameSize(image, held) || !sameSize(screen, held.source)) {

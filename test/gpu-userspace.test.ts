@@ -188,7 +188,7 @@ test("071 unit 12: an install cut short leaves a half-installed userspace, which
     words: "It has a half-installed NVIDIA userspace: no NVIDIA libraries and a version file that says 570.86, so nvidia-smi and CUDA may fail in it.",
     action: "update-again",
   });
-  assert.match(boxDetail(half), new RegExp(`^GPU: .*nvidia-smi and CUDA may fail in ${half.name}: it has a half-installed NVIDIA userspace: no NVIDIA libraries and a version file that says 570\\.86\\. Ask the user to update it again\\.$`, "m"));
+  assert.match(boxDetail(half), new RegExp(`^GPU: .*nvidia-smi and CUDA may fail in ${half.name}: it has a half-installed NVIDIA userspace: no NVIDIA libraries and a version file that says 570\\.86\\.$`, "m"));
   assert.equal(userspaceFixLine(half), `NVIDIA userspace: It has a half-installed NVIDIA userspace: no NVIDIA libraries and a version file that says 570.86, so nvidia-smi and CUDA may fail in it. Update it again: bb box gpu update ${half.name} --thread ${THREAD}`);
   const checks = await state.boxes.userspaceChecks();
   const named = checks.find((check) => check.id === `gpu-userspace.${half.name}`);
@@ -225,7 +225,7 @@ test("071 unit 12: BB Box restarting mid-install leaves the update unknown until
     action: null,
   });
   assert.equal(userspaceFixLine(cut), `NVIDIA userspace: An update of NVIDIA's userspace in ${box.name} to 580.142 was cut short while installing it, and BB Box has not read its userspace since. bb box doctor reads it, and says whether that update is still running and when to update it again.`, "status sends the person to the doctor, not to Update again, while the update may still run");
-  assert.match(boxDetail(cut), new RegExp(`^GPU: .*was cut short while installing it, and BB Box has not read its userspace since\\. nvidia-smi and CUDA may fail in it\\. Ask the user\\.$`, "m"));
+  assert.match(boxDetail(cut), new RegExp(`^GPU: .*was cut short while installing it, and BB Box has not read its userspace since\\. nvidia-smi and CUDA may fail in it\\.$`, "m"));
   state.nvidia.calls.length = 0;
 
   await state.boxes.sweep();
@@ -286,7 +286,7 @@ test("071 unit 12: nothing updates NVIDIA's userspace by itself: not an acquire,
     fix: `Update it: bb box gpu update ${box.name} --thread ${THREAD}`,
   });
   const ready = await found(state, box);
-  assert.match(boxDetail(ready), new RegExp(`^GPU: .*nvidia-smi in ${box.name} fails: its NVIDIA userspace is 570\\.86 and the host's driver 580\\.142\\. Ask the user to update it\\.$`, "m"));
+  assert.match(boxDetail(ready), new RegExp(`^GPU: .*nvidia-smi in ${box.name} fails: its NVIDIA userspace is 570\\.86 and the host's driver 580\\.142\\.$`, "m"));
 
   await state.boxes.stop(THREAD, box.id);
   const stopped = (await state.boxes.userspaceChecks()).find((check) => check.id === `gpu-userspace.${box.name}`);
@@ -477,7 +477,7 @@ test("071 unit 12: while an earlier update still runs in the box, as one BB Box 
     action: null,
   });
   assert.equal(userspaceFixLine(busy), "NVIDIA userspace: An earlier update of NVIDIA's userspace is still running in it: BB Box reads its userspace once it ends, and starts no other update until then.", "status offers no Update again while it runs");
-  assert.match(boxDetail(busy), new RegExp(`^GPU: .*An earlier update of NVIDIA's userspace is still running in box ${box.name}: BB Box reads its userspace once it ends, and starts no other update until then\\. nvidia-smi and CUDA may fail in it until it ends\\. Ask the user\\.$`, "m"));
+  assert.match(boxDetail(busy), new RegExp(`^GPU: .*An earlier update of NVIDIA's userspace is still running in box ${box.name}: BB Box reads its userspace once it ends, and starts no other update until then\\. nvidia-smi and CUDA may fail in it until it ends\\.$`, "m"));
   for (const check of [true, false]) {
     const refused = await rejectionOf(state.boxes.updateUserspace(THREAD, box.id, { check }));
     assert.equal(refused.code, "try_again");

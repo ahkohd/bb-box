@@ -3,6 +3,7 @@
 // computer.ts does the work; this file is the agent's side of it.
 
 import { toolsForPurposes } from "./purposes.ts";
+import { factsOnly } from "../core/advice.ts";
 import type { BbPluginApi, PluginAgentToolResult } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { ComputerError, TREE_LIMIT, TREE_LIMIT_MAX, type ComputerResult } from "../core/computer.ts";
@@ -40,7 +41,7 @@ function result(done: ComputerResult): PluginAgentToolResult {
 
 function refusal(error: unknown, action: string): PluginAgentToolResult {
   if (!(error instanceof ComputerError)) return failure(error, action);
-  return { content: [{ type: "text", text: `${error.message}${error.hint ? next(error.hint) : ""}` }], isError: true };
+  return { content: [{ type: "text", text: `${factsOnly(error.message)}${error.hint ? next(error.hint) : ""}` }], isError: true };
 }
 
 function onDevice(box: BoxRecord): boolean {
@@ -210,7 +211,7 @@ export function registerComputerTools(bb: BbPluginApi, app: BbBox): void {
     name: "computer_take_control",
     description:
       "Take control of a desktop box's desktop, or a device box's device, back from a person who took it in BB, so the computer tools work again. Keys they held down are let go, and the desktop gets back its size. " +
-      "Use it when the person asks you to continue, or when the thread makes clear they have finished; otherwise wait for them to hand control back.",
+      "It is for when the person asks for the work to go on, or the thread makes clear they have finished. Until then, they hold control until they hand it back.",
     presentation: { label: { pending: "Taking control", completed: "Took control" } },
     parameters: z.object({ box: boxParam }),
     async execute({ box: ref }, { threadId, signal }) {

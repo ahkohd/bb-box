@@ -478,7 +478,7 @@ test("box_image_set and bb box image set, list, show and remove keep a project's
   assert.deepEqual(app.configuration.exported().images?.other?.source, { script: file });
 
   // Another project's image is not this thread's to change.
-  assert.match(text(await tool("box_image_set", { name: "other", kinds: ["linux"], script: "echo" })), /Image other belongs to prj_two, not this thread's project\. Pick another name\./);
+  assert.match(text(await tool("box_image_set", { name: "other", kinds: ["linux"], script: "echo" })), /Image other belongs to prj_two, not this thread's project\.$/);
 
   assert.match((await harness.behavior.runCli(["image", "remove", "rust-tools"])).stdout ?? "", /^Removed image rust-tools, at revision \d+\.\n$/);
   assert.equal(app.configuration.exported().images?.["rust-tools"], undefined);
@@ -594,7 +594,7 @@ test("box_grant grants a program in a Mac's box its permissions, says how to run
   const granted = await tool("box_grant", { box: box.name, program: "/Users/bbx-0/Applications/Probe.app", permissions: ["accessibility", "screen-recording"] });
   assert.ok(!isError(granted), text(granted));
   assert.match(text(granted), new RegExp(`^Granted accessibility, screen-recording to dev\\.example\\.probe in box ${box.name}\\.`));
-  assert.match(text(granted), /Open the app with open, so that it is its own responsible process/);
+  assert.match(text(granted), /An app opened with open is its own responsible process/);
   const cli = await tool("box_grant", { box: box.name, program: "/Users/bbx-0/bin/tool", permissions: ["microphone"] });
   assert.match(text(cli), /Start it through launchd from a box_run command with desktop true, as launchctl submit -l <label> -o <log> -- \/Users\/bbx-0\/bin\/tool <arguments>/);
   assert.match(ownProcessHint("ssh-pool:macs", "/Users/bbx-0/bin/tool"), /^Run it through bb-box-own, as bb-box-own \/Users\/bbx-0\/bin\/tool <arguments>/, "the SSH host pool's Macs have bb-box-own");
@@ -625,7 +625,7 @@ test("an agent acquires a box, runs commands, copies files both ways and release
   assert.equal(box.kind, "linux");
   assert.equal(box.projectId, PROJECT);
   assert.match(text(acquired), new RegExp(`Box ${box.name} \\(${box.id}\\)`));
-  assert.match(text(acquired), /Next: Run commands with box_run/);
+  assert.match(text(acquired), /Next: box_run runs commands in box/);
 
   const ran = await tool("box_run", { box: box.name, command: "echo out; echo err >&2; exit 3" });
   assert.match(text(ran), /Exit code 3/);
@@ -733,7 +733,7 @@ test("a run that times out says how to start a long job in the box's own shell",
     const name = /Box (\S+) \(/.exec(text(await tool("box_acquire", { kind })))![1]!;
     const ran = await tool("box_run", { box: name, command: "sleep 5", timeout_seconds: 1 });
     assert.equal(isError(ran), true);
-    assert.ok(text(ran).endsWith(`Next: Give timeout_seconds more time, or start a long job in the background with ${background} and check on it.`), text(ran));
+    assert.ok(text(ran).endsWith(`Next: timeout_seconds takes up to 3600 s. A job started in the background with ${background} keeps running.`), text(ran));
   }
 });
 
@@ -756,7 +756,7 @@ test("a deploy lets box_run's commands finish and takes no new ones, and a comma
 
   const refused = await tool("box_run", { box: box.name, command: "echo new" });
   assert.equal(isError(refused), true);
-  assert.equal(text(refused), "BB Box is restarting, as for an update, and takes no new commands until it is back, usually within seconds.\n\nNext: Run the command again in a few seconds, once BB Box is back.");
+  assert.equal(text(refused), "BB Box is restarting, as for an update, and takes no new commands until it is back, usually within seconds.\n\nNext: box_run takes new commands once BB Box is back.");
   const finished = await short;
   assert.equal(isError(finished), false, text(finished));
   assert.match(text(finished), /^Exit code 0 in box .*\n\nstdout:\nshort\n/);
@@ -765,7 +765,7 @@ test("a deploy lets box_run's commands finish and takes no new ones, and a comma
   assert.equal(isError(stopped), true);
   const job = /It goes on there as job ([0-9a-f]{12})\./.exec(text(stopped))?.[1];
   assert.ok(job, text(stopped));
-  assert.ok(text(stopped).endsWith(`Next: Call box_job with box "${box.name}" and job "${job}" for its exit code and output once it ends. BB Box is usually back within seconds; until then the box may not answer.`), text(stopped));
+  assert.ok(text(stopped).endsWith(`Next: box_job with box "${box.name}" and job "${job}" gives its exit code and output once it ends. BB Box is usually back within seconds, and until then the box may not answer.`), text(stopped));
   await disposing;
   assert.equal(readFileSync(join(home, ".local/state/bb-box/jobs", job, "out"), "utf8"), "long\n", "the command's output is in the box");
 });
@@ -811,7 +811,7 @@ test("a command whose box stops answering as BB Box stops for a deploy, as a Doc
   assert.equal(isError(answer), true);
   const job = /It may go on there as job ([0-9a-f]{12})\./.exec(text(answer))?.[1];
   assert.ok(job, text(answer));
-  assert.ok(text(answer).endsWith(`Next: Call box_job with box "${box.name}" and job "${job}" for its exit code and output once it ends. BB Box is usually back within seconds; until then the box may not answer.`), text(answer));
+  assert.ok(text(answer).endsWith(`Next: box_job with box "${box.name}" and job "${job}" gives its exit code and output once it ends. BB Box is usually back within seconds, and until then the box may not answer.`), text(answer));
 });
 
 test("box_job gives a job's output while it runs and its exit code once it ends, and the box's next command removes it (#405)", async (t) => {
@@ -828,13 +828,13 @@ test("box_job gives a job's output while it runs and its exit code once it ends,
 
   const running = await tool("box_job", { box: box.name, job });
   assert.equal(isError(running), false, text(running));
-  assert.equal(text(running), `Job ${job} is still running in box ${box.name}. The end of its output so far:\n\nstdout:\nbuilding\n\n\nNext: Call box_job again later.`);
+  assert.equal(text(running), `Job ${job} is still running in box ${box.name}. The end of its output so far:\n\nstdout:\nbuilding\n\n\nNext: box_job gives its exit code and output once it ends.`);
 
   writeFileSync(join(dir, "out"), "building\nbuilt\n");
   writeFileSync(join(dir, "err"), "a warning\n");
   writeFileSync(join(dir, "status"), "0\n");
   const ended = await tool("box_job", { box: box.name, job });
-  assert.equal(text(ended), `Job ${job} ended with exit code 0 in box ${box.name}.\n\nstdout:\nbuilding\nbuilt\n\n\nstderr:\na warning\n\n\nNext: Run more with box_run.`);
+  assert.equal(text(ended), `Job ${job} ended with exit code 0 in box ${box.name}.\n\nstdout:\nbuilding\nbuilt\n\n\nstderr:\na warning\n\n\nNext: box_run runs more commands in it.`);
   assert.ok(existsSync(dir), "kept until BB Box's next command");
   assert.match(text(await tool("box_run", { box: box.name, command: "true" })), /Exit code 0/);
   assert.equal(existsSync(dir), false);
@@ -936,7 +936,7 @@ test("box_record records a Linux desktop, and stop puts the clip and a page that
   assert.ok(said.includes(`::inline-vis{source="thread-storage" file="${name}.html" height="368"}`), said);
   assert.equal(readFileSync(join(world.storage, `${name}.mp4`), "utf8"), "mp4data");
   assert.ok(readFileSync(join(world.storage, `${name}.html`), "utf8").includes(`<video id="clip" src="${name.split("/").pop()}.mp4"`));
-  assert.match(said, /It shows the clip in this thread only:/);
+  assert.match(said, /, shows the clip in this thread only:/);
 
   // A child thread's recording: its parent, and the parent's parent, get a copy, as a parent passes on its child's
   // report with the line, which shows a file of the storage folder of the thread it is in.
@@ -951,7 +951,7 @@ test("box_record records a Linux desktop, and stop puts the clip and a page that
   const clip = /\$BB_THREAD_STORAGE\/(recordings\/[^ ,]+)\.mp4/.exec(child)?.[1];
   assert.ok(clip, child);
   assert.match(child, /and in the storage folder of its parent threads, 2 of them\./);
-  assert.match(child, /It shows the clip in this thread and in its parent threads, which have a copy, so a parent can pass the line on:/);
+  assert.match(child, /, shows the clip in this thread and in its parent threads, which have a copy, so a parent can pass the line on:/);
   for (const folder of [world.storage, ...parents]) {
     assert.equal(readFileSync(join(folder, `${clip}.mp4`), "utf8"), "mp4data", folder);
     assert.ok(readFileSync(join(folder, `${clip}.html`), "utf8").includes(`<video id="clip" src="${clip!.split("/").pop()}.mp4"`), folder);
@@ -1305,7 +1305,7 @@ test("a box_copy under 16 MiB checks the size and SHA-256 at both ends, both way
   loseLastByteOfCopies("write");
   const sentShort = await tool("box_copy", { box: name, direction: "to_box", from: "whole.txt" });
   assert.ok(isError(sentShort));
-  assert.match(text(sentShort), new RegExp(`The copy of ${join(world.workspace, "whole.txt")} did not arrive whole: ${sum} went, and whole\\.txt in the box has ${short}\\. Copy it again\\.`));
+  assert.match(text(sentShort), new RegExp(`The copy of ${join(world.workspace, "whole.txt")} did not arrive whole: ${sum} went, and whole\\.txt in the box has ${short}\\.`));
 
   loseLastByteOfCopies(null);
   const sent = await tool("box_copy", { box: name, direction: "to_box", from: "whole.txt" });
@@ -1314,7 +1314,7 @@ test("a box_copy under 16 MiB checks the size and SHA-256 at both ends, both way
   loseLastByteOfCopies("read");
   const backShort = await tool("box_copy", { box: name, direction: "from_box", from: "whole.txt", to: "back.txt" });
   assert.ok(isError(backShort));
-  assert.match(text(backShort), new RegExp(`The copy of whole\\.txt did not arrive whole: the box has ${sum}, and ${short} came\\. Nothing was written\\. Try again\\.`));
+  assert.match(text(backShort), new RegExp(`The copy of whole\\.txt did not arrive whole: the box has ${sum}, and ${short} came\\. Nothing was written\\.`));
   assert.ok(!existsSync(join(world.workspace, "back.txt")));
 
   loseLastByteOfCopies(null);
@@ -2411,7 +2411,7 @@ test("a stopped box starts again and BB's daemon is started with the same key", 
   assert.match(text(await tool("box_stop", { box: box.name })), /is stopped/);
   const refused = await tool("box_run", { box: box.name, command: "true" });
   assert.ok(isError(refused));
-  assert.match(text(refused), /Next: Call box_status to see its state. box_start starts a stopped box./);
+  assert.match(text(refused), /Next: box_status gives the box's state, and box_start starts a stopped box\./);
   assert.match(text(await tool("box_start", { box: box.name })), /State: ready/);
   await until("reconnect", async () => world.bootstraps.length === 2);
   assert.deepEqual(world.bootstraps, [box.id, box.id]);
@@ -2729,7 +2729,7 @@ test("box_thread, the panel and bb box thread start no child on a box whose back
 
   await keepFor([PROJECT]);
   world.threadErrors.set(THREAD, new Error("thread not readable"));
-  for (const said of await everyWay()) assert.match(said, /BB could not say which project this thread is in just now\. \S.* is kept for certain projects, so a new thread cannot start on box \S+\. The box itself keeps working\. Try again in a minute\./, said);
+  for (const said of await everyWay()) assert.match(said, /BB could not say which project this thread is in just now\. \S.* is kept for certain projects, so a new thread cannot start on box \S+\. The box itself keeps working\./, said);
   world.threadErrors.delete(THREAD);
   assert.deepEqual(world.spawned, [], "no child was started");
   assert.deepEqual(world.sources, [], "nothing was cloned");
@@ -2814,7 +2814,7 @@ test("box_thread starts the child on its parent's provider and model when the bo
   assert.ok(isError(refused));
   assert.match(
     text(refused),
-    new RegExp(`^A thread cannot run on box ${name}: it has none of the agent CLIs BB runs threads with: Claude Code \\(claude\\), Codex \\(codex\\), Cursor \\(cursor-agent\\)\\. Install one there, then start the thread again\\.`),
+    new RegExp(`^A thread cannot run on box ${name}: it has none of the agent CLIs BB runs threads with: Claude Code \\(claude\\), Codex \\(codex\\), Cursor \\(cursor-agent\\)\\.\n\nNext: box_status says what the box can do\\.$`),
   );
   assert.equal(world.spawned.length, spawned);
 });
@@ -2855,7 +2855,7 @@ test("a box a thread is working on is not released or stopped unless forced, and
   for (const [name, action] of [["box_release", "Releasing"], ["box_stop", "Stopping"]] as const) {
     const refused = await tool(name, { box: box.name });
     assert.ok(isError(refused), name);
-    assert.match(text(refused), new RegExp(`^${action} box ${box.name} would end the work of thread "Build the app" \\(thr_worker\\), which is working on it\\. Wait until it is done\\.`));
+    assert.match(text(refused), new RegExp(`^${action} box ${box.name} would end the work of thread "Build the app" \\(thr_worker\\), which is working on it\\.`));
   }
   const panel = (await harness.behavior.callRpc("release", { threadId: THREAD, box: box.name })) as { box: { state: string }; threads: unknown[] };
   assert.equal(panel.box.state, "ready", "the panel's release leaves it for the user to confirm");
@@ -2912,7 +2912,7 @@ test("a box made before its kind's boxes joined BB stays a box only, and box_sta
   );
   const refused = await tool("box_thread", { box: box.name, prompt: "Run Get-Date" });
   assert.ok(isError(refused));
-  assert.match(text(refused), new RegExp(`^A thread cannot run on box ${box.name}: it was made before Windows boxes joined BB, and stays a box only until it is released\\. Acquire another windows box, which joins BB, for the thread\\.`));
+  assert.match(text(refused), new RegExp(`^A thread cannot run on box ${box.name}: it was made before Windows boxes joined BB, and stays a box only until it is released\\.\n\nNext: box_status says what the box can do\\.$`));
   assert.deepEqual(world.spawned, []);
 });
 
@@ -3249,7 +3249,7 @@ test("a thread that runs on one of your machines sees it in box_list, uses it wi
   for (const name of ["box_release", "box_stop"]) {
     const refused = await tool(name, { box: "build-1" });
     assert.ok(isError(refused), name);
-    assert.match(text(refused), /^Box build-1 is your machine, which this thread runs on\. Remove or stop it on the Boxes page, under Machines\.\n\nNext: Keep using it with box_run/);
+    assert.match(text(refused), /^Box build-1 is your machine, which this thread runs on\. Remove or stop it on the Boxes page, under Machines\.\n\nNext: box_run, box_copy and the other box tools work on it\. Its owner releases or stops it\.$/);
   }
   assert.equal((await app.boxes.find(machine.id))?.state, "ready");
 });
@@ -3283,7 +3283,7 @@ test("box_resize resizes a box live where its backend can, says first what it wo
     checked,
     `Resizing box ${box.name} from 2 cores, 4 GiB memory, 20 GiB disk to 4 cores, 8 GiB memory, 30 GiB disk would change:\n` +
       "- live, while everything in it runs on: cores 2 to 4; memory 4 GiB to 8 GiB; disk 20 GiB to 30 GiB\n" +
-      `Its host has room for it.\n\nNext: Call box_resize without check to make the change.`,
+      `Its host has room for it.\n\nNext: box_resize without check makes the change.`,
   );
   assert.equal(backend.resized.length, 0, "a check changes nothing");
 
@@ -3304,7 +3304,9 @@ test("box_resize resizes a box live where its backend can, says first what it wo
   assert.ok(isError(smaller));
   assert.match(text(smaller), /^A box's disk only grows, and this box's is 30 GiB, more than the 25 GiB asked for\./);
   assert.match(text(await tool("box_resize", { box: box.name, memory_gib: 1 })), /needs at least 2 GiB memory/);
-  assert.match(text(await tool("box_resize", { box: box.name, cores: 64 })), /can be at most 16 cores, 32 GiB memory, 256 GiB disk.* To allow more, raise the kind's largest size in BB Box settings, under Kinds, Linux, Sizes, or run bb box kind set linux --largest-cores <cores>\./);
+  const tooLarge = text(await tool("box_resize", { box: box.name, cores: 64 }));
+  assert.match(tooLarge, /can be at most 16 cores, 32 GiB memory, 256 GiB disk/);
+  assert.doesNotMatch(tooLarge, /To allow more|settings|bb box kind set/);
 });
 
 test("box_resize refuses a live shrink of memory below what the box uses, with a margin, and changes nothing (061)", async (t) => {
@@ -3324,7 +3326,7 @@ test("box_resize refuses a live shrink of memory below what the box uses, with a
   assert.ok(isError(refused));
   assert.match(
     text(refused),
-    new RegExp(`^Box ${box.name} uses 3\\.6 GiB of memory now, so 4 GiB would leave less than 512 MiB free, and the kernel could end its processes\\. Give it at least 5 GiB, or free memory in it first\\. BB Box changed nothing\\.\\n\\nNext: Give the box at least the memory this names`),
+    new RegExp(`^Box ${box.name} uses 3\\.6 GiB of memory now, so 4 GiB would leave less than 512 MiB free, and the kernel could end its processes\\. Give it at least 5 GiB, or free memory in it first\\. BB Box changed nothing\\.\\n\\nNext: A size with at least the memory this names fits\\.`),
   );
   assert.equal(world.backend!.resized.length, 0);
   assert.equal((await app.boxes.find(box.id))?.resize ?? null, null, "nothing was recorded");
@@ -3343,7 +3345,7 @@ test("box_resize makes a change that needs a restart only when asked, and never 
   assert.ok(isError(asked));
   assert.match(
     text(asked),
-    new RegExp(`^Resizing box ${box.name} to 4 cores, 4 GiB memory needs a restart for its cores: the box shuts down and starts again, for about 8 s, which ends everything running in it\\. BB Box changed nothing\\.\\n\\nNext: Call box_resize again with restart true`),
+    new RegExp(`^Resizing box ${box.name} to 4 cores, 4 GiB memory needs a restart for its cores: the box shuts down and starts again, for about 8 s, which ends everything running in it\\. BB Box changed nothing\\.\\n\\nNext: box_resize with restart true makes the change`),
   );
   // The disk alone is live.
   assert.match(text(await tool("box_resize", { box: box.name, disk_gib: 40 })), /^Resized box .* to 2 cores, 4 GiB memory, 40 GiB disk in /);
@@ -3375,7 +3377,7 @@ test("an agent resizes the machine its thread runs on live, but not with a resta
   assert.ok(isError(own));
   assert.match(
     text(own),
-    /^Resizing box build-1 needs a restart, which would end this thread's session on it\. Ask the user to resize it with bb box machines resize build-1 --restart and the size, from a terminal elsewhere, which restarts it; the thread's session comes back once it is up\./,
+    /^Resizing box build-1 needs a restart, which would end this thread's session on it\. bb box machines resize build-1 --restart with the size resizes it from a terminal elsewhere, and restarts it; the thread's session comes back once it is up\.$/,
   );
   assert.equal((await app.boxes.find(machine.id))?.size?.memoryMiB, 4096);
 });
@@ -3393,7 +3395,7 @@ test("box_resize does not restart a desktop box while a person holds its control
   assert.equal(took.error, null);
   const refused = await tool("box_resize", { box: box.name, memory_gib: 12, restart: true });
   assert.ok(isError(refused));
-  assert.match(text(refused), new RegExp(`^A person holds control of box ${box.name}'s desktop, and a restart would end what they are doing\\. Ask them to hand control back first\\.`));
+  assert.match(text(refused), new RegExp(`^A person holds control of box ${box.name}'s desktop, and a restart would end what they are doing\\.$`));
   assert.match(text(await tool("box_resize", { box: box.name, cores: 6 })), /^Resized box .* to 6 cores, /);
 });
 
@@ -3546,10 +3548,10 @@ test("box_resize refuses a size with no room, and a failed resize is recorded, w
 
   backend.resizeRoom = { ok: false, message: "The host has 1 GiB of memory free, less than the 4 GiB more the box needs.", warm: null, hosts: [] };
   const full = await tool("box_resize", { box: box.name, memory_gib: 8 });
-  assert.match(text(full), /^The host has 1 GiB of memory free, less than the 4 GiB more the box needs\.\n\nNext: Try again later/);
+  assert.match(text(full), /^The host has 1 GiB of memory free, less than the 4 GiB more the box needs\.$/);
   backend.resizeRoom = { ok: false, message: "A host holds boxes of at most 8 cores and 13 GiB memory.", warm: null, hosts: [], largestItHolds: { cores: 8, memoryMiB: 13 * 1024, diskGiB: null } };
   const never = await tool("box_resize", { box: box.name, memory_gib: 16 });
-  assert.equal(text(never), "A host holds boxes of at most 8 cores and 13 GiB memory.\n\nNext: Pick a preset, or a custom size within the largest. box_list shows each kind's sizes.");
+  assert.equal(text(never), "A host holds boxes of at most 8 cores and 13 GiB memory.\n\nNext: A box fits within the largest size this names. box_list gives each kind's presets and largest custom size, and a provider can hold less than a preset.");
   backend.resizeRoom = { ok: true, message: null, warm: null, hosts: [] };
 
   backend.resizeFault = new Error("The provider said no.");
@@ -3634,7 +3636,7 @@ test("a box this thread runs on that belongs to another thread is named with tha
   world.workspaceHost = theirs.enrol.hostId!;
   assert.match(text(await tool("box_list", {})), new RegExp(`^The machine this thread runs on:\\n- ${theirs.name}: .*; thread thr_two's`));
   const refused = await tool("box_release", { box: theirs.name });
-  assert.match(text(refused), new RegExp(`Box ${theirs.name} is thread thr_two's, and this thread runs on it\\. Release it from that thread\\.`));
+  assert.match(text(refused), new RegExp(`Box ${theirs.name} is thread thr_two's, and this thread runs on it\\.\n\nNext: box_run, box_copy and the other box tools work on it\\. Its owner releases or stops it\\.$`));
   // A box of its own still comes first in its lookups.
   assert.match(text(await tool("box_status", { box: "nope" })), /There is no box "nope"|not found|no box/i);
 });
@@ -3846,10 +3848,10 @@ test("refusals say what to do next", async (t) => {
 
   const missing = await tool("box_run", { box: "nope", command: "true" });
   assert.ok(isError(missing));
-  assert.match(text(missing), /This thread has no box "nope". It has no boxes.\n\nNext: Call box_list/);
+  assert.match(text(missing), /This thread has no box "nope". It has no boxes.\n\nNext: box_list lists this thread's boxes\./);
   const kind = await tool("box_acquire", { kind: "linux-mainframe" });
   assert.ok(isError(kind));
-  assert.match(text(kind), /There is no "linux-mainframe" kind. The kinds are: linux, linux-desktop.\n\nNext: Call box_list/);
+  assert.match(text(kind), /There is no "linux-mainframe" kind. The kinds are: linux, linux-desktop.\n\nNext: box_list /);
   const desktop = await tool("box_acquire", { kind: "linux" });
   const name = /Box (\S+) \(/.exec(text(desktop))![1]!;
   const noDesktop = await tool("box_run", { box: name, command: "true", desktop: true });
@@ -3863,7 +3865,7 @@ test("box_acquire takes the provider in the words box_list gives after On:, and 
   assert.match(listed, /- linux: .* On: Fake host\./);
   const refused = text(await tool("box_acquire", { kind: "linux", on: "elsewhere" }));
   assert.match(refused, /No provider is called "elsewhere"\. linux comes from: Fake host\. Leave "on" out for the first with room\./);
-  assert.match(refused, /each kind's line ends with its providers/);
+  assert.match(refused, /box_list ends each kind's line with its providers/);
   const acquired = text(await tool("box_acquire", { kind: "linux", on: "fake host", wait: false }));
   assert.match(acquired, /^Acquiring box \S+ \(linux/);
   // A provider copied with what box_list says of its boxes, in brackets, names it too.
@@ -3911,8 +3913,8 @@ test("box_acquire takes a preset or a custom size, and box_list shows each kind'
   const refused = await tool("box_acquire", { cores: 64 });
   assert.ok(isError(refused));
   assert.match(text(refused), /^A linux box can be at most 16 cores, 32 GiB memory, 256 GiB disk, not 64 cores, 4 GiB memory\./);
-  assert.match(text(refused), / To allow more, raise the kind's largest size in BB Box settings, under Kinds, Linux, Sizes, or run bb box kind set linux --largest-cores <cores>\./);
-  assert.match(text(refused), /Pick a preset, or a custom size within the largest\. box_list shows each kind's sizes\./);
+  assert.doesNotMatch(text(refused), /To allow more|settings|bb box kind set/);
+  assert.match(text(refused), /Next: A box fits within the largest size this names\. box_list gives each kind's presets and largest custom size/);
   assert.equal((await app.boxes.list(THREAD)).length, 2, "a refused size makes no box");
 });
 
@@ -5274,7 +5276,7 @@ for (const via of ["bb box acquire", "box_acquire"] as const) {
     open();
     const said = await acquiring;
     const restarted = `BB Box restarted, as for an update, before box ${box.name} was ready. It goes on starting once BB Box is back, usually within seconds.`;
-    if (via === "box_acquire") assert.equal(said, `${restarted}\n\nNext: Call box_status with box "${box.name}" to see when it is ready.`);
+    if (via === "box_acquire") assert.equal(said, `${restarted}\n\nNext: box_status with box "${box.name}" says when it is ready.`);
     else assert.ok(said.startsWith(`Box ${box.name} (`) && said.endsWith(`\n\n${restarted} Follow it with: bb box status ${box.name} --thread ${THREAD}\n`), said);
   });
 }
@@ -6214,7 +6216,7 @@ test("an agent reads a desktop box's window, acts on references and is told what
   assert.match(text(await tool("computer_act", { box: box.name, action: "click", ref: `[${deleteThree}]` })), /Clicked .*'Delete Task 3'/);
   const gone = await tool("computer_act", { box: box.name, action: "click", ref: deleteThree });
   assert.equal(isError(gone), true);
-  assert.equal(text(gone), `${deleteThree} (push button 'Delete Task 3') is no longer on screen. Call computer_observe again.`);
+  assert.equal(text(gone), `${deleteThree} (push button 'Delete Task 3') is no longer on screen.`);
 
   const typed = text(await tool("computer_type", { box: box.name, ref: field, text: "Buy milk" }));
   // The field refuses background typing: it is clicked with the real pointer, then its window gets the real keyboard, never the element (#707).
@@ -6768,7 +6770,7 @@ test("a button in a list whose rows all changed does not keep the old row's refe
   await tool("computer_type", { box: box.name, ref: field, text: "x" });
   const clicked = await tool("computer_act", { box: box.name, action: "click", ref: first });
   assert.equal(isError(clicked), true);
-  assert.equal(text(clicked), `${first} (push button 'Delete') is no longer on screen. Call computer_observe again.`);
+  assert.equal(text(clicked), `${first} (push button 'Delete') is no longer on screen.`);
   assert.deepEqual(readDesktop(file).tasks["100"], ["Invoice 7", "Invoice 8", "Invoice 9"]);
 });
 
@@ -7016,7 +7018,7 @@ test("while a person holds a desktop the computer tools wait, and afterwards the
   assert.equal(took.error, null);
   const interrupted = await slow;
   assert.equal(isError(interrupted), true);
-  assert.match(text(interrupted), /^A person took control of the box's desktop while this ran, so BB Box closed its session with the driver\. BB Box cannot tell whether it was done\.\n\nNext: Wait until they hand control back/);
+  assert.match(text(interrupted), /^A person took control of the box's desktop while this ran, so BB Box closed its session with the driver\. BB Box cannot tell whether it was done\.\n\nNext: computer_take_control takes control back, for when they ask for the work to go on or the thread makes clear they have finished\. computer_observe then reads the window as it is\.$/);
   assert.equal(app.computer.connected(box.id), false);
 
   const paused = await tool("computer_windows", { box: box.name });
@@ -7093,7 +7095,7 @@ test("a click on the desktop says it was done when a person takes control while 
   assert.equal(took.error, null);
   const clicked = await click;
   assert.equal(isError(clicked), false, text(clicked));
-  assert.match(text(clicked), /^Clicked \(784, 441\) on the desktop, \(960, 540\) on the screen\. .*\n\nA person took control of the desktop before BB Box could read what changed\.\n\nNext: Wait until they hand control back, or take it back with computer_take_control once they ask you to continue; then call computer_observe\.$/);
+  assert.match(text(clicked), /^Clicked \(784, 441\) on the desktop, \(960, 540\) on the screen\. .*\n\nA person took control of the desktop before BB Box could read what changed\.\n\nNext: computer_take_control takes control back, for when they ask for the work to go on or the thread makes clear they have finished\. computer_observe then reads the window as it is\.$/);
   await session.close();
 });
 
@@ -7302,19 +7304,20 @@ test("box_device sends a control with its own parameters only, answers in words 
   assert.ok(!isError(await tool("box_acquire", { kind: "ios" })));
   const phone = (await app.boxes.list(THREAD)).find((box) => box.kind === "ios")!;
   const turned = await tool("box_device", { box: phone.name, action: "rotate", turn: "left" });
-  assert.equal(text(turned), "Turned the iPhone 18 Pro left in 0.3 s. Now: booted, turned left, 2622x1206, dark, text size large.\n\nNext: Call box_status for the device's details.");
+  assert.equal(text(turned), "Turned the iPhone 18 Pro left in 0.3 s. Now: booted, turned left, 2622x1206, dark, text size large.\n\nNext: box_status gives the device's details.");
   const live = text(await tool("box_device", { box: phone.name, action: "status_bar", to: "live" }));
   assert.match(live, /^Made the iPhone 18 Pro's status bar live in 0\.3 s\. The status bar is live again, so the battery shows the Mac's\. Now: /);
   assert.deepEqual(sent, [{ action: "rotate", turn: "left" }, { action: "status_bar", to: "live" }]);
   const back = await tool("box_device", { box: phone.name, action: "back" });
   assert.ok(isError(back));
-  assert.match(text(back), /: iOS has no back button\. The iPhone 18 Pro's actions are: home, lock, wake, rotate, .*\n\nNext: Call box_device with one of the actions it names\.$/);
+  assert.match(text(back), /: iOS has no back button\. The iPhone 18 Pro's actions are: home, lock, wake, rotate, .*\n\nNext: box_device takes the actions it names\.$/);
   const extra = await tool("box_device", { box: phone.name, action: "appearance", to: "dark", latitude: 1 });
   assert.match(text(extra), /appearance does not take latitude\. appearance takes to: light or dark\./);
   assert.equal(sent.length, 2, "refusals of the parameters never reach the device");
   answer = { id: "b", ok: false, error: { code: "person-has-control", words: PERSON_HAS_CONTROL_WORDS }, state };
   const held = text(await tool("box_device", { box: phone.name, action: "home" }));
-  assert.match(held, /A person has control of this box's device\. .* The iPhone 18 Pro is booted, turned left, .*\n\nNext: Leave the device alone until the person hands control back/);
+  assert.match(held, /A person has control of this box's device\. The iPhone 18 Pro is booted, turned left, .*\n\nNext: The person holds control until they hand it back/);
+  assert.doesNotMatch(held, /Wait for them/, "the device server's own words reach an agent as facts only");
   assert.ok(!isError(await tool("box_acquire", { kind: FAKE_KINDS[0]!.id })));
   const plain = (await app.boxes.list(THREAD)).find((box) => box.kind !== "ios")!;
   assert.match(text(await tool("box_device", { box: plain.name, action: "home" })), /has no device: box_device works on ios and android boxes\./);
@@ -7382,12 +7385,12 @@ test("box_acquire and bb box acquire take a device, refuse it on other kinds, an
   t.after(() => harness.lifecycle.dispose());
   const ios = await tool("box_acquire", { kind: "ios" });
   assert.ok(isError(ios));
-  assert.match(text(ios), /^No backend offers ios boxes \(iOS Simulator\) now\. The kinds you can acquire are: linux, linux-desktop\.\n\nNext: Call box_list to see the kinds you can acquire\.$/);
+  assert.match(text(ios), /^No backend offers ios boxes \(iOS Simulator\) now\. The kinds you can acquire are: linux, linux-desktop\.\n\nNext: box_list lists the kinds this thread can acquire\.$/);
   const linux = await tool("box_acquire", { kind: "linux", device: "iPhone 18 Pro" });
   assert.ok(isError(linux));
   assert.match(text(linux), /A linux box has no device\. device is only for ios and android boxes, such as iPhone 18 Pro or Pixel 8\./);
   const wrong = await tool("box_acquire", { kind: "android", device: "iPhone 17" });
-  assert.match(text(wrong), /The iPhone 17 is an iOS device, not an Android one\. The Android devices are: Pixel 8, Pixel Fold, Pixel Tablet\.\n\nNext: Pick one of the devices this names, or leave device out for the kind's first\.$/);
+  assert.match(text(wrong), /The iPhone 17 is an iOS device, not an Android one\. The Android devices are: Pixel 8, Pixel Fold, Pixel Tablet\.\n\nNext: device takes one of the devices this names\. Without it, the box has the kind's first\.$/);
   const cli = await harness.behavior.runCli(["acquire", "linux", "--thread", THREAD, "--device", "Pixel 8"]);
   assert.equal(cli.exitCode, 1);
   assert.match(cli.stderr ?? "", /A linux box has no device\..*\(unsupported\)/s);
@@ -7399,7 +7402,7 @@ test("box_acquire and bb box acquire take a device, refuse it on other kinds, an
     withheldKinds: async (kind: string) => (asked.push(kind), kind === "ios" ? [{ kind: "ios", why: "the Mac did not answer.", passing: true }] : []),
   });
   const withheld = await tool("box_acquire", { kind: "ios" });
-  assert.match(text(withheld), /^No ios box \(iOS Simulator\) can come now\. .+ offers them, but not now: the Mac did not answer\.\n\nNext: Try again later/);
+  assert.match(text(withheld), /^No ios box \(iOS Simulator\) can come now\. .+ offers them, but not now: the Mac did not answer\.$/);
   const cliWithheld = await harness.behavior.runCli(["acquire", "ios", "--thread", THREAD]);
   assert.match(cliWithheld.stderr ?? "", /No ios box \(iOS Simulator\) can come now\..*the Mac did not answer\..*\(no_capacity\)/s);
   assert.deepEqual(await app.boxes.list(THREAD), [], "nothing was acquired");
@@ -7932,7 +7935,7 @@ test("box_snapshot, box_snapshots and box_snapshot_delete: an agent takes, lists
   await tool("box_acquire", {});
   const box = await only(app);
   const one = text(await tool("box_snapshot", { box: box.name, name: "one", note: "before the migration" }));
-  assert.match(one, new RegExp(`^Took snapshot "one" \\(sn[a-z2-7]{12}\\) of box ${box.name} in [0-9.]+ s: it holds its disk\\.\\nSize: size unknown\\. Price: no charge\\.\\nBox ${box.name} holds 1 of 5 snapshots\\.\\n\\nNext: Restore it with box_restore`));
+  assert.match(one, new RegExp(`^Took snapshot "one" \\(sn[a-z2-7]{12}\\) of box ${box.name} in [0-9.]+ s: it holds its disk\\.\\nSize: size unknown\\. Price: no charge\\.\\nBox ${box.name} holds 1 of 5 snapshots\\.\\n\\nNext: box_restore with box "${box.name}" and snapshot "one" restores it\\. box_snapshot_delete deletes it\\.$`));
   assert.equal((await harness.behavior.runCli(["option", "set", "general.snapshots.perBox=2"])).exitCode, 0);
   await tool("box_snapshot", { box: box.name, name: "two" });
   const three = text(await tool("box_snapshot", { box: box.name, name: "three" }));
@@ -7977,7 +7980,7 @@ test("box_fork and bb box snapshot fork: with no snapshot named, box_fork checks
   const box = await only(app);
   const refused = await tool("box_fork", { box: box.name });
   assert.equal(typeof refused === "string" ? false : refused.isError, true);
-  assert.match(text(refused), new RegExp(`^Box ${box.name} has no working identity reset now, so a copy of it would not give up its identity, and BB Box does not fork it\\.\\n\\nNext: Call box_status`));
+  assert.match(text(refused), new RegExp(`^Box ${box.name} has no working identity reset now, so a copy of it would not give up its identity, and BB Box does not fork it\\.\\n\\nNext: box_status says what the box can do`));
   assert.deepEqual(app.snapshotStore.records({ box: box.id }), [], "it took nothing");
   assert.equal((await app.boxes.list(THREAD)).length, 1, "and made no box");
   await tool("box_snapshot", { box: box.name, name: "plain" });
@@ -8004,8 +8007,8 @@ test("snapshot tools never add release or settings advice to fork and restore ca
   new FakeSnapshots().attach(world.backend!, Date.now);
   await tool("box_acquire", {});
   const box = await only(app);
-  app.snapshots.fork = async () => { throw new BoxError("no_capacity", "Not forked: no card has room. Fork it with gpu none, or ask the user. BB Box copied nothing."); };
-  app.snapshots.restore = async () => { throw new BoxError("no_capacity", "Every VMID is in use, so BB Box has none for the copy a restore needs. Try again later, or ask the user to make room for the copy."); };
+  app.snapshots.fork = async () => { throw new BoxError("no_capacity", "Not forked: no card has room. Fork it with gpu none. BB Box copied nothing."); };
+  app.snapshots.restore = async () => { throw new BoxError("no_capacity", "Every VMID is in use, so BB Box has none for the copy a restore needs."); };
   for (const [name, input] of [["box_fork", { box: box.name, snapshot: "one", gpu: "shared" }], ["box_restore", { box: box.name, snapshot: "one", replace: true }]] as const) {
     const answer = text(await tool(name, input));
     assert.doesNotMatch(answer, /\n\nNext:/, answer);
@@ -8019,14 +8022,14 @@ test("071 unit 8: box_acquire takes gpu whole and box_fork too; the provider's r
   t.after(() => harness.lifecycle.dispose());
   new FakeSnapshots().attach(world.backend!, Date.now);
   const off = text(await tool("box_acquire", { kind: "linux", gpu: "whole" }));
-  assert.equal(off, "Not made: whole cards are off on this install. Ask for gpu shared, or ask the user. BB Box changed nothing.", "whole cards are off until the install turns them on");
+  assert.equal(off, "Not made: whole cards are off on this install. Ask for gpu shared. BB Box changed nothing.", "whole cards are off until the install turns them on");
   const before = app.configuration.exported();
   const turned = await app.configuration.apply({ ...before, general: { ...before.general, wholeCards: true } }, before.revision);
   assert.ok(turned.ok, JSON.stringify(turned.ok ? null : turned));
   const backend = world.backend! as unknown as { capacity: Backend["capacity"] };
   const capacity = backend.capacity.bind(backend);
   const asked: (string | undefined)[] = [];
-  const words = "Not made: no card on the fake host is free for a whole card now: card 0 has lone-pine running. Ask for gpu shared, or ask the user. BB Box changed nothing.";
+  const words = "Not made: no card on the fake host is free for a whole card now: card 0 has lone-pine running. Ask for gpu shared. BB Box changed nothing.";
   backend.capacity = async (kind, size, pending, signal, asking) => {
     if (size.gpu !== "whole") return capacity(kind, size, pending, signal, asking);
     asked.push(asking?.threadId);
@@ -8038,14 +8041,14 @@ test("071 unit 8: box_acquire takes gpu whole and box_fork too; the provider's r
   const forked: unknown[] = [];
   app.snapshots.fork = async (_caller, _box, _standing, _ref, input) => {
     forked.push(input?.gpu);
-    throw new BoxError("no_capacity", "Not forked: no card on the fake host is free for a whole card now. Fork it with gpu shared or none, or ask the user. BB Box copied nothing.");
+    throw new BoxError("no_capacity", "Not forked: no card on the fake host is free for a whole card now. Fork it with gpu shared or none. BB Box copied nothing.");
   };
   (app.snapshots as unknown as Record<string, unknown>).checkForkOfBox = async () => {};
   const booted = await app.boxes.acquire({ threadId: THREAD, projectId: PROJECT, kind: "linux" });
   await app.boxes.settled(booted);
   const fork = text(await tool("box_fork", { box: booted.name, snapshot: "one", gpu: "whole" }));
   assert.deepEqual(forked, ["whole"]);
-  assert.match(fork, /Fork it with gpu shared or none, or ask the user\. BB Box copied nothing\./);
+  assert.match(fork, /Fork it with gpu shared or none\. BB Box copied nothing\./);
 });
 
 test("071 unit 10: box_resize gives an agent its own words when the check after an install failed, and no person's command", async (t) => {
@@ -8065,7 +8068,7 @@ test("071 unit 10: box_resize gives an agent its own words when the check after 
   } as const;
   (app.boxes as unknown as { resize: () => Promise<typeof answer> }).resize = async () => answer;
   const said = text(await tool("box_resize", { box: box.name, gpu: "shared", restart: true }));
-  assert.match(said, /but its check after the restart failed: its desktop came up on the CPU\. Ask the user to update it again\./, said);
+  assert.match(said, /but its check after the restart failed: its desktop came up on the CPU\. A person can update it again\./, said);
   assert.doesNotMatch(said, /bb box gpu update/, "an agent is not given the person's command");
 });
 
@@ -8115,7 +8118,7 @@ test("box_acquire, box_resize, box_start and box_snapshot keep a refusal's own w
   new FakeSnapshots().attach(world.backend!, Date.now);
   const backend = world.backend!;
   const capacity = backend.capacity.bind(backend);
-  const gpuRefusal = "Not made: no card on the fake host can take a shared GPU now. Ask for gpu none, or ask the user. BB Box changed nothing.";
+  const gpuRefusal = "Not made: no card on the fake host can take a shared GPU now. Ask for gpu none. BB Box changed nothing.";
   backend.capacity = async (kind, size, pending) => {
     if ((size as { gpu?: string }).gpu === "shared") {
       return { ok: false, message: "No card has room. Release a box on a card, or raise the boxes per card in BB Box's settings.", agentMessage: gpuRefusal, warm: null, hosts: [] };
@@ -8128,13 +8131,13 @@ test("box_acquire, box_resize, box_start and box_snapshot keep a refusal's own w
 
   backend.capacity = async () => ({ ok: false, message: "The host has no room for another guest.", warm: null, hosts: [] });
   const full = text(await tool("box_acquire", { kind: "linux" }));
-  assert.equal(full, "The host has no room for another guest.\n\nNext: Try again later, or ask the user.");
+  assert.equal(full, "The host has no room for another guest.");
   assert.doesNotMatch(full, /[Rr]elease|settings|widen|raise|another kind/);
 
   backend.capacity = capacity;
   backend.offer([FAKE_KINDS[0]!, FAKE_KINDS[1]!]);
   const unsupported = text(await tool("box_acquire", { kind: "linux", gpu: "shared" }));
-  assert.match(unsupported, /Ask for gpu none, or ask the user\. BB Box changed nothing\.$/);
+  assert.match(unsupported, /Ask for gpu none\. BB Box changed nothing\.$/);
   assert.doesNotMatch(unsupported, /\n\nNext:/);
   assert.doesNotMatch(unsupported, /[Rr]elease|settings|Call box_status/);
 
@@ -8142,32 +8145,32 @@ test("box_acquire, box_resize, box_start and box_snapshot keep a refusal's own w
   assert.ok(!isError(await tool("box_acquire", { kind: "linux" })));
   const box = await only(app);
   backend.resizeWays = { cores: "live", memory: "live", disk: "live", shrinks: true };
-  const resizeRefusal = "Not resized: no card is free for this box. Keep the GPU shared, or ask the user. BB Box changed nothing.";
+  const resizeRefusal = "Not resized: no card is free for this box. Keep the GPU shared. BB Box changed nothing.";
   backend.resizeRoom = { ok: false, message: "No card is free. Release a desktop box, or raise the boxes per card.", agentMessage: resizeRefusal, warm: null, hosts: [] };
   const resized = text(await tool("box_resize", { box: box.name, memory_gib: 8 }));
   assert.equal(resized, resizeRefusal);
   backend.resizeRoom = { ok: false, message: "The host has 1 GiB of memory free, less than the 4 GiB more the box needs.", warm: null, hosts: [] };
   const grown = text(await tool("box_resize", { box: box.name, memory_gib: 8 }));
-  assert.equal(grown, "The host has 1 GiB of memory free, less than the 4 GiB more the box needs.\n\nNext: Try again later, or ask the user.");
+  assert.equal(grown, "The host has 1 GiB of memory free, less than the 4 GiB more the box needs.");
   assert.doesNotMatch(grown, /[Rr]elease|settings|widen|raise/);
 
   assert.ok(!isError(await tool("box_stop", { box: box.name })));
-  backend.startFault = new AudienceError("Container 100 was not started: Release another desktop box, or raise the desktops per GPU.", "Container 100 was not started: Start it again later, or ask the user.");
+  backend.startFault = new AudienceError("Container 100 was not started: Release another desktop box, or raise the desktops per GPU.", "Container 100 was not started: box_start asks for its card again.");
   const started = text(await tool("box_start", { box: box.name }));
-  assert.equal(started, "Starting the box failed: Container 100 was not started: Start it again later, or ask the user.");
+  assert.equal(started, "Starting the box failed: Container 100 was not started: box_start asks for its card again.");
   assert.doesNotMatch(started, /[Rr]elease|settings|raise|widen/);
 
   app.snapshots.take = async () => {
     throw new BoxError("limit_reached", "Box holds 5 snapshots, the most allowed.");
   };
   const capped = text(await tool("box_snapshot", { box: box.name }));
-  assert.equal(capped, "Box holds 5 snapshots, the most allowed.\n\nNext: Delete a snapshot you took and no longer need with box_snapshot_delete, or ask the user.");
+  assert.equal(capped, "Box holds 5 snapshots, the most allowed.\n\nNext: box_snapshot_delete deletes a snapshot this thread took.");
   assert.doesNotMatch(capped, /[Ss]ettings|[Rr]elease|raise|widen/);
   app.snapshots.take = async () => {
-    throw new BoxError("no_capacity", "Not taken: the pool is full. Try again later, or ask the user. BB Box changed nothing.");
+    throw new BoxError("no_capacity", "Not taken: the pool is full. BB Box changed nothing.");
   };
   const pooled = text(await tool("box_snapshot", { box: box.name }));
-  assert.equal(pooled, "Not taken: the pool is full. Try again later, or ask the user. BB Box changed nothing.");
+  assert.equal(pooled, "Not taken: the pool is full. BB Box changed nothing.");
 
   const acquire = backend.acquire.bind(backend);
   backend.acquire = async () => {
@@ -8187,7 +8190,7 @@ test("box_restore restores the agent's own box at once with an undo; with agents
   await tool("box_acquire", {});
   const box = await app.boxes.enrolled(await only(app));
   await tool("box_snapshot", { box: box.name, name: "one" });
-  assert.match(text(await tool("box_restore", { box: box.name, snapshot: "one", replace: false })), /BB Box changed nothing\.\n\nNext: Call box_restore with replace true if you mean it\./);
+  assert.match(text(await tool("box_restore", { box: box.name, snapshot: "one", replace: false })), /BB Box changed nothing\.\n\nNext: box_restore with replace true replaces it\.$/);
   const direct = text(await tool("box_restore", { box: box.name, snapshot: "one", replace: true }));
   assert.match(direct, new RegExp(`^Restored box ${box.name} to "one" \\(sn`));
   assert.match(direct, /Its undo is "before the restore at \d\d:\d\d" \(sn[a-z2-7]{12}\): restore that to undo this\./);
@@ -8213,7 +8216,7 @@ test("box_restore restores the agent's own box at once with an undo; with agents
   assert.match(text(await wrong), /the form's answer was not a yes to this restore\. Nothing changed\./);
 
   world.terminals.set("term_x", { id: "term_x", hostId: box.enrol.hostId!, title: "shell", command: "bash", status: "running", createdAt: Date.now() });
-  assert.match(text(await tool("box_restore", { box: box.name, snapshot: "one", replace: true })), /would end what is on it now: a BB terminal is open on it\. Ask the person to end it first/, "the form does not take an agent past a terminal");
+  assert.match(text(await tool("box_restore", { box: box.name, snapshot: "one", replace: true })), /would end what is on it now: a BB terminal is open on it\. BB Box changed nothing\.$/, "the form does not take an agent past a terminal");
   world.terminals.delete("term_x");
   const changing = tool("box_restore", { box: box.name, snapshot: "one", replace: true });
   const third = await untilForm(harness, 3);

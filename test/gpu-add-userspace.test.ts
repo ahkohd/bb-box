@@ -102,9 +102,9 @@ class InstallingCards extends FakeBackend {
       this.leaves = null;
       const holding = leaves.gpu === "none" ? null : { card: CARD.card, part: leaves.gpu, generation: (guest.claim?.generation ?? 0) + 1, answer: "granted" as const };
       const left = { ...guest, claim: holding };
-      if (leaves.stopped) throw new ResizeLeftStopped(`${guest.ref} holds a shared GPU now, but did not start.`, `Not resized as asked: ${guest.ref} holds a shared GPU now, but did not start. Ask the user.`, left, leaves.gpu);
+      if (leaves.stopped) throw new ResizeLeftStopped(`${guest.ref} holds a shared GPU now, but did not start.`, `Not resized as asked: ${guest.ref} holds a shared GPU now, but did not start.`, left, leaves.gpu);
       await this.start!(guest);
-      throw new ResizeHolds(`Not resized: the helper refused the card. Its GPU is as it was: no GPU.`, `Not resized: the helper refused the card. Ask the user.`, left, leaves.gpu);
+      throw new ResizeHolds(`Not resized: the helper refused the card. Its GPU is as it was: no GPU.`, `Not resized: the helper refused the card.`, left, leaves.gpu);
     }
     const resized = await super.resize(guest, kind, { cores: to.cores, memoryMiB: to.memoryMiB, diskGiB: to.diskGiB }, { restart: true });
     this.order.push("start");
@@ -330,7 +330,7 @@ test("071 unit 10: a GPU desktop whose display does not come up on the GPU after
   assert.equal(answer.box.userspaceUpdate?.state, "failed");
   assert.equal(answer.box.userspaceUpdate?.step, "check");
   assert.match(resizeText(answer, false, "person"), new RegExp(`^BB Box installed NVIDIA's userspace 580\\.142 in it, where it had none, before the restart, but its check after the restart failed: its desktop came up on the CPU \\(no NVIDIA device nodes\\)\\. Update it again: bb box gpu update ${box.name} --thread ${THREAD}$`, "m"));
-  assert.match(resizeText(answer, false, "agent"), /but its check after the restart failed: its desktop came up on the CPU \(no NVIDIA device nodes\)\. Ask the user to update it again\.$/m);
+  assert.match(resizeText(answer, false, "agent"), /but its check after the restart failed: its desktop came up on the CPU \(no NVIDIA device nodes\)\. A person can update it again\.$/m);
 });
 
 test("071 unit 10: a linux-desktop-cpu box is refused a GPU, with words for each audience, where its backend offers no GPU desktop", async () => {
@@ -339,7 +339,7 @@ test("071 unit 10: a linux-desktop-cpu box is refused a GPU, with words for each
   const refused = await rejectionOf(state.boxes.resize(THREAD, box.id, { gpu: "shared" }, { restart: true }));
   assert.equal(refused.code, "unsupported");
   assert.equal(refused.message, `Not resized: Fake host offers no linux-desktop box with a GPU, so box ${box.name}, a desktop drawn by the CPU, cannot become a GPU desktop there. List a GPU desktop template in BB Box's settings, or make a new linux-desktop box with a GPU. BB Box changed nothing.`);
-  assert.equal(refused.agentMessage, `Not resized: Fake host offers no linux-desktop box with a GPU, so box ${box.name}, a desktop drawn by the CPU, cannot become a GPU desktop there. Acquire a linux-desktop box with the GPU it needs, or ask the user. BB Box changed nothing.`);
+  assert.equal(refused.agentMessage, `Not resized: Fake host offers no linux-desktop box with a GPU, so box ${box.name}, a desktop drawn by the CPU, cannot become a GPU desktop there. Acquire a linux-desktop box with the GPU it needs. BB Box changed nothing.`);
   assert.deepEqual(state.backend.kindsAsked, [], "the backend is not asked");
   assert.equal((await state.boxes.find(box.id))!.kind, "linux-desktop-cpu");
 });
@@ -364,14 +364,14 @@ test("071 unit 10, section 6: a box with NVIDIA or CUDA packages from apt is ref
   state.nvidia.freeMiB = 1000;
   const small = await rejectionOf(state.boxes.resize(THREAD, box.id, { gpu: "shared" }, { restart: true }));
   assert.equal(small.message, `Not changed: ${box.name} has 1000 MiB free in /var/tmp, and NVIDIA's installer and its files need 2 GiB. Make a new box with the GPU it needs.`);
-  assert.equal(small.agentMessage, `Not resized: ${box.name} has 1000 MiB free in /var/tmp, and NVIDIA's installer and its files need 2 GiB. Acquire a new box with the GPU it needs, or ask the user. BB Box changed nothing.`);
+  assert.equal(small.agentMessage, `Not resized: ${box.name} has 1000 MiB free in /var/tmp, and NVIDIA's installer and its files need 2 GiB. BB Box changed nothing.`);
 
   state.nvidia.freeMiB = 20_000;
   state.nvidia.running = true;
   const running = await rejectionOf(state.boxes.resize(THREAD, box.id, { gpu: "shared" }, { restart: true }));
   assert.equal(running.code, "try_again");
   assert.equal(running.message, `Not changed: an earlier update of NVIDIA's userspace is still running in box ${box.name}: BB Box reads its userspace once it ends, and starts no other update until then. Resize it again once it has ended.`);
-  assert.equal(running.agentMessage, `Not resized: an earlier update of NVIDIA's userspace is still running in box ${box.name}: BB Box reads its userspace once it ends, and starts no other update until then. Call box_resize again once it has ended, or ask the user. BB Box changed nothing.`);
+  assert.equal(running.agentMessage, `Not resized: an earlier update of NVIDIA's userspace is still running in box ${box.name}: BB Box reads its userspace once it ends, and starts no other update until then. It can be resized once that has ended. BB Box changed nothing.`);
   assert.deepEqual(state.backend.order, []);
 });
 
@@ -380,7 +380,7 @@ test("071 unit 10, section 6: an install that fails leaves the box running with 
   const box = await made(state, "linux");
   const failed = await rejectionOf(state.boxes.resize(THREAD, box.id, { gpu: "shared" }, { restart: true }));
   assert.equal(failed.message, `Not resized: BB Box could not install NVIDIA's userspace 580.142 in box ${box.name}: nvidia-userspace: the NVIDIA installer failed before it changed anything. It has no NVIDIA userspace now. It goes on running with no GPU, as it was, and was not restarted. Resize it again to try once more.`);
-  assert.match(failed.agentMessage ?? "", /It goes on running with no GPU, as it was, and was not restarted\. Ask the user\.$/);
+  assert.match(failed.agentMessage ?? "", /It goes on running with no GPU, as it was, and was not restarted\.$/);
   assert.deepEqual(state.backend.order, ["install"], "nothing stopped");
   let after = (await state.boxes.find(box.id))!;
   assert.equal(after.state, "ready");
@@ -491,7 +491,7 @@ test("071 unit 10, Astra 3: an install cut short on a box that has no GPU yet st
   assert.match(read.userspaceUpdate?.error ?? "", /When BB Box read the box again, it had no NVIDIA userspace\.$/);
   assert.equal(boxView(read, true, { owner: "agent", holder: null }).userspaceNotice?.action, "resize-again");
   assert.match(userspaceFixLine(read) ?? "", new RegExp(`Its GPU was not added\\. Resize it again: bb box resize ${box.name} --gpu shared --restart --thread ${THREAD}$`));
-  assert.match(boxDetail(read), /^GPU: .*Its GPU was not added\. Call box_resize with gpu shared and restart true to try again, or ask the user\.$/m);
+  assert.match(boxDetail(read), /^GPU: .*Its GPU was not added\. box_resize with gpu shared and restart true asks for it again\.$/m);
   const checks = await state.boxes.userspaceChecks();
   const named = checks.find((check) => check.id === `gpu-userspace.${box.name}`);
   assert.equal(named?.status, "warn");
@@ -516,7 +516,7 @@ test("071 unit 10, Fable 1: a check in the box that does not finish, or finds an
   const refused = await rejectionOf(state.boxes.resize(THREAD, box.id, { gpu: "shared" }, { restart: true }));
   assert.equal(refused.code, "try_again");
   assert.equal(refused.message, `Not changed: ${box.name} did not finish BB Box's check. Try again in a minute.`);
-  assert.equal(refused.agentMessage, `Not resized: ${box.name} did not finish BB Box's check. Try again in a minute, or ask the user. BB Box changed nothing.`);
+  assert.equal(refused.agentMessage, `Not resized: ${box.name} did not finish BB Box's check. BB Box changed nothing.`);
   assert.deepEqual(state.backend.order, []);
   assert.deepEqual(cannotInstallWords("amber-fox", "is still running an earlier update of NVIDIA's userspace, which must end before BB Box starts another", true).person, "Not changed: amber-fox is still running an earlier update of NVIDIA's userspace, which must end before BB Box starts another. Try again in a minute.");
 });
@@ -530,7 +530,7 @@ test("071 unit 10, Fable 3: a stopped box whose own last reading is not the host
   state.backend.kindsAsked.length = 0;
   const refused = await rejectionOf(state.boxes.resize(THREAD, box.id, { gpu: "shared" }, { restart: true }));
   assert.equal(refused.message, `Start ${box.name} first: NVIDIA's userspace 580.142, which a card needs, is installed in a running box. Nothing changes.`);
-  assert.equal(refused.agentMessage, `Not resized: ${box.name} is stopped, and a card needs NVIDIA's userspace 580.142 in it, which BB Box installs only in a running box. Start it with box_start, then resize it again, or ask the user. BB Box changed nothing.`);
+  assert.equal(refused.agentMessage, `Not resized: ${box.name} is stopped, and a card needs NVIDIA's userspace 580.142 in it, which BB Box installs only in a running box. box_start starts it, and a resize of a running box installs the userspace. BB Box changed nothing.`);
   assert.deepEqual(state.backend.kindsAsked, [], "its backend was not asked to plan");
   assert.equal((await state.boxes.find(box.id))!.state, "stopped");
 });

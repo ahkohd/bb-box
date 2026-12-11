@@ -29,7 +29,9 @@ the receiver reads a `box_run` job with `box_job`. `box_status` ends with
 the box's last 5 events, such as who transferred it to your thread, stopped
 it or took a snapshot.
 
-Every tool's answer ends with a `Next:` line that says what to do next. The
+Most tools' answers end with a `Next:` line that names the tools that work
+on the box next, and values they take. Answers and refusals state facts: they
+do not say to try again, wait or ask anyone. The
 tools, and each of their parameters, are in the
 [tool reference](../../docs/reference/tools.md). This skill says what the
 tools do not.
@@ -88,7 +90,8 @@ refused, and so is a fork of such a kind there.
   Ubuntu 26.04 with Sway instead of XFCE, and the same apps on Wayland; X11
   apps do not run there.
 - `sudo apt-get install -y <package>` works at once. If apt answers 404 Not
-  Found, run `sudo apt-get update` and try again. `box_status` says whether
+  Found, its package lists are out of date: `sudo apt-get update` refreshes
+  them. `box_status` says whether
   the box user can use `sudo`.
 - Ask for `linux-docker` when you need Docker for sure: it skips offers
   without it. A box in Docker runs no systemd, so `systemctl` does not work
@@ -119,7 +122,7 @@ refused, and so is a fork of such a kind there.
   no memory fence, so keep within the memory `nvidia-smi` shows free; a
   PyTorch process takes about 650 MiB before it allocates anything.
 - When no card can take a box, the refusal names the boxes on each card.
-  Ask for `gpu: none`, or ask the user; never release, stop or resize
+  A box with `gpu: none` needs no card. Never release, stop or resize
   another thread's box to free a card.
 - `box_resize` changes a box's GPU: `check: true` first, then
   `restart: true` where adding or taking away a GPU needs a restart, on
@@ -127,8 +130,8 @@ refused, and so is a fork of such a kind there.
   runs on the card. On Docker only that switch is possible. `box_fork`
   gives a fork no GPU unless asked, and only a desktop's fork can have one.
 - After the host's NVIDIA driver changes, `nvidia-smi` in an older box says
-  "Driver/library version mismatch". Ask the user to update the box's
-  userspace with `bb box gpu update <box>`: it restarts the box.
+  "Driver/library version mismatch". `bb box gpu update <box>`, which a
+  person runs, updates the box's userspace, and restarts the box.
 - An `ios` box is a macOS VM with one iOS Simulator device booted, shown to
   the person in the panel. `box_list` names its devices; `device` picks one,
   such as `box_acquire({kind: "ios", device: "iPhone 17"})`, and the first
@@ -195,7 +198,7 @@ refused, and so is a fork of such a kind there.
   is a Mac of its own, ready in about 20 s, or about a minute with its
   desktop, that ends at the plan's longest
   life whatever you do: `box_status` says when ("Ends"), and the thread is
-  told an hour before. Copy out what you need before then. Where the user
+  told an hour before. Where the user
   has several Namespace workspaces, `box_list` names each, such as
   Namespace (team-b), and `on` takes that name. Several boat.dev accounts
   are named the same way, such as boat.dev (team-b).
@@ -285,8 +288,8 @@ Beyond those:
   logged in or a step fails: then `box_status` has a Desktop line saying
   why. To repair it yourself,
   run `Set-LocalUser -Name box -PasswordNeverExpires $true; net accounts
-  /maxpwage:unlimited` in it with `box_run`, then `Restart-Computer -Force`,
-  and wait a minute for its desktop.
+  /maxpwage:unlimited` in it with `box_run`, then `Restart-Computer -Force`:
+  its desktop is back about a minute later.
 
 ## Copying files
 
@@ -330,7 +333,7 @@ its machine's own reason, such as its box homes being on a filesystem that
 neither clones nor snapshots. Tell the person that reason; do not try
 again on the same box.
 
-BB Box starts an Android model cold when its unsaved marker is present. A snapshot taken while that model runs keeps the marker, as does an undo taken after a hard stop. A clean emulator save removes the marker, so a matching quick-boot save can still load after a host restart. New boxes can use the image's quick-boot saves. Wait for Android to finish booting before running adb commands.
+BB Box starts an Android model cold when its unsaved marker is present. A snapshot taken while that model runs keeps the marker, as does an undo taken after a hard stop. A clean emulator save removes the marker, so a matching quick-boot save can still load after a host restart. New boxes can use the image's quick-boot saves. adb commands work once Android has finished booting.
 
 - Take one with `box_snapshot` before a change you cannot undo: a
   migration, an upgrade, a deletion, or a change to the system. Take one
@@ -379,11 +382,11 @@ BB Box starts an Android model cold when its unsaved marker is present. A snapsh
   keys; everything else on the disk comes with it. Only a snapshot taken
   with a working identity reset forks, and only from a box of this thread
   that you do not run on.
-- A refusal that says to try again holds only for now, such as a host's
-  storage too full or a backup running: try again later.
+- A refusal that holds only for now, such as a host's storage too full or a
+  backup running, says so.
 - When Settings turn agents' restores off, `box_restore` asks for a yes
-  in the thread with a form and answers at once. Then end your turn; the
-  result comes to the thread as a message.
+  in the thread with a form and answers at once. The result comes to the
+  thread as a message once the person answers.
 - A box threads run on, the box your thread runs on or one of the person's
   machines, is not restored for now: BB Box says so. When that changes, it
   too goes through the form, and on the box your thread runs on, nothing
@@ -528,7 +531,7 @@ the device.
   screenshots and coordinates.
 - `switch` changes the model. Each model keeps its own apps and settings.
 - While a person has control of the box, `box_device` refuses every action
-  but installing an app the device does not have. Wait for the hand-back.
+  but installing an app the device does not have.
 - iOS has no Back, Recents or network control, and no iOS device folds.
   `xcrun simctl` in `box_run` does what `box_device` does not, such as
   `xcrun simctl privacy booted grant photos <bundle id>` to give an app the
@@ -625,12 +628,12 @@ one, follow these steps:
    check that fails when the script did not do its work, such as
    `cargo --version`, to `.bb/box-check.sh`.
 3. **Try.** Call `box_image_try`, which builds the script in a clean box as a
-   build will. Fix the script and try again until every check passes. With
-   `keep: true`, a box of what it built stays for you to look inside with
-   `box_run`; release it after.
+   build will, from a clean standard image each time. With `keep: true`, a box
+   of what it built stays to look inside with `box_run`, until it is
+   released.
 4. **Register.** Commit the two files, then call `box_image_set` with their
-   text and paths. It changes every new box of those kinds in the project, so
-   ask the user first unless they asked for the image. Proxmox LXC, Docker and
+   text and paths. It changes every new box of those kinds in the project.
+   Proxmox LXC, Docker and
    Tart then build the image ahead once it is used, and later boxes start from
    the build; the SSH host pool and GPU desktops run the script as each box
    starts.
@@ -647,8 +650,9 @@ agent mostly needs:
 - `bb box setup docker`, when no backend is set up and the user agrees: it
   turns Docker on, on the machine that runs BB, as the Box panel's first run
   does, and waits while the Linux image builds, usually 5 to 12 minutes. A
-  box there is a privileged container, root on that machine, so ask first.
-  `--no-wait` starts it and says how far the build is; run it again to see.
+  box there is a privileged container, root on that machine, so it needs the
+  user's yes. `--no-wait` starts it and says how far the build is, as each
+  later run does.
   Where BB's user cannot use Docker, it prints the lines that fix it, for
   the user to run.
 - `bb box tools move <box>`, which moves Claude Code, Codex and Pi in a

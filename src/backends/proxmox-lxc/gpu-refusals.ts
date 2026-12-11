@@ -177,7 +177,7 @@ export function ownBoxesWords(blocks: readonly CardBlock[], namer: CardNamer, th
     for (const holder of own) if (!names.includes(holder.name)) names.push(holder.name);
   }
   if (!names.length) return null;
-  return `release one of your own boxes on ${inWords(cards)} (${inWords(names)})`;
+  return `this thread's ${inWords(names)} ${names.length === 1 ? "holds a place" : "hold places"} on ${inWords(cards)}`;
 }
 
 export type PlacedPart = "shared" | "whole" | "box";
@@ -194,8 +194,7 @@ export function reasonSentence(node: string, part: PlacedPart, blocks: readonly 
 
 export function agentChoices(blocks: readonly CardBlock[], namer: CardNamer, threadId: string | null, instead: string | null): string {
   const own = ownBoxesWords(blocks, namer, threadId);
-  const choices = [...(own ? [own] : []), ...(instead ? [instead] : [])];
-  return `${capitalised(choices.length ? `${choices.join(", ")}, or ask the user` : "ask the user")}.`;
+  return [...(own ? [own] : []), ...(instead ? [instead] : [])].map((said) => `${capitalised(said.replace(/\.$/, ""))}.`).join(" ");
 }
 
 export function placementRefusal(input: {

@@ -10,7 +10,7 @@ The tools bb-box gives a thread's agent, with their parameters as the agent sees
 | [`box_copy`](#box_copy) | Copy one file, of any size, between this thread's workspace or its storage folder ($BB_THREAD_STORAGE) and a box. |
 | [`box_device`](#box_device) | Control an ios or android box's device, as the panel's toolbar does: Home, Back and Recents, lock and wake, rotate, fold, appearance, text size, location, status bar, battery, network, install an app, switch device, and reboot. |
 | [`box_enrol`](#box_enrol) | Add a ready box that could not join BB, or is not a BB machine, to BB again, so threads can run on it. |
-| [`box_fork`](#box_fork) | Make a new box of this thread from a snapshot of one of its boxes, or from the box as it is now, to try two things from one set-up state. |
+| [`box_fork`](#box_fork) | Fork a box: a new box of this thread from a snapshot of one of its boxes, or from the box as it is now, to try two things from one set-up state. |
 | [`box_grant`](#box_grant) | Grant a program in a macOS box macOS permissions, such as Accessibility or Screen Recording, with no prompt. |
 | [`box_image_draft`](#box_image_draft) | Draft a project image's script (049) from the project's own files, for you to finish, try with box_image_try and register with box_image_set. |
 | [`box_image_set`](#box_image_set) | Set this thread's project's image (049): a shell script run as root on the standard image of its kinds, so the project's boxes start with what it needs, such as a language's toolchain. |
@@ -18,14 +18,14 @@ The tools bb-box gives a thread's agent, with their parameters as the agent sees
 | [`box_job`](#box_job) | Get the exit code and output of a box_run command that went on in its box as a job: one still running after 270 s, or when BB Box restarted, as for an update. |
 | [`box_list`](#box_list) | List this thread's boxes and the kinds of box you can acquire. |
 | [`box_record`](#box_record) | Record a desktop box's screen, to show your work in the thread as a short video (059). |
-| [`box_release`](#box_release) | Release a box you no longer need. |
+| [`box_release`](#box_release) | Release one of this thread's boxes: its disk and everything on it are deleted. |
 | [`box_resize`](#box_resize) | Change a box's size: its cores, memory or disk, by a preset or by parts, and its GPU, where its backend can. |
-| [`box_restore`](#box_restore) | Restore a box to one of its snapshots when an attempt went wrong, rather than undoing it by hand. |
-| [`box_run`](#box_run) | Run a shell script in a box, as its user, and wait for it. |
-| [`box_snapshot`](#box_snapshot) | Take a snapshot of a box: its disk, or with memory its disk and running apps where its backend can, so you can restore it if a change goes wrong. |
+| [`box_restore`](#box_restore) | Restore a box to one of its snapshots. |
+| [`box_run`](#box_run) | Run a shell script in a box, as its user. |
+| [`box_snapshot`](#box_snapshot) | Take a snapshot of a box: its disk, or with memory its disk and running apps where its backend can, so it can be restored if a change goes wrong. |
 | [`box_snapshot_delete`](#box_snapshot_delete) | Delete a snapshot of a box that an agent of this thread took and nobody kept. |
 | [`box_snapshots`](#box_snapshots) | List the snapshots of a box, or of every box of this thread and the machine it runs on: per box, what its snapshots hold or that it has none; per snapshot, its name, ID, when, by whom, what it holds, its size, its price, whether it is kept, and where it is. |
-| [`box_start`](#box_start) | Start a stopped box again, with its disk as it was, and wait up to 20 s more while it reconnects as a BB machine. |
+| [`box_start`](#box_start) | Start a stopped box, with its disk as it was. |
 | [`box_status`](#box_status) | Show one box: its state, kind, address, whether it is a BB machine, and how long it took to start and to become one. |
 | [`box_stop`](#box_stop) | Stop a box to free its memory and CPU while keeping its disk. |
 | [`box_thread`](#box_thread) | Start a child thread on a box, as a BB machine, in this thread's project, with the task as its prompt. |
@@ -40,7 +40,7 @@ The tools bb-box gives a thread's agent, with their parameters as the agent sees
 
 ## box_acquire
 
-Get a fresh box for this thread: a Linux or macOS computer for commands, builds, tests, servers or Docker, away from the thread's own machine. It starts in seconds and stays until you release it or the thread ends.
+Get a fresh box for this thread: a Linux or macOS computer for commands, builds, tests, servers or Docker, away from the thread's own machine. It starts in seconds and stays until it is released or the thread ends.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -49,7 +49,7 @@ Get a fresh box for this thread: a Linux or macOS computer for commands, builds,
 | `cores` | integer | no | Cores, for a custom size. Parts you leave out come from the preset. |
 | `memory_gib` | integer | no | Memory in GiB, for a custom size: at least 2 for a Linux box. |
 | `disk_gib` | integer | no | Root disk in GiB, for a custom size. Presets keep the kind's own disk. |
-| `wait` | boolean | no | Wait until the box answers, and up to 20 s more while it becomes a BB machine. Defaults to true. |
+| `wait` | boolean | no | Whether it waits until the box answers, and up to 20 s more while it becomes a BB machine. Defaults to true. |
 | `on` | string or array of string | no | Where the box goes, from box_list: a provider such as Docker on devpc, or a list of them for the first with room among them. Leave it out for the first with room: the providers kept for this thread's project first, then the shared ones. A provider kept for other projects is refused, and so is a provider for a kind it does not make. |
 | `image` | string | no | The image the box starts from, from box_list: a project's image by name, or "standard" for bb-box's own. Leave it out for this project's image for the kind, or the standard one. |
 | `device` | string | no | For an ios or android box, the device it boots, from box_list, such as iPhone 18 Pro or Pixel Fold. Defaults to the kind's first. |
@@ -96,7 +96,7 @@ Add a ready box that could not join BB, or is not a BB machine, to BB again, so 
 
 ## box_fork
 
-Make a new box of this thread from a snapshot of one of its boxes, or from the box as it is now, to try two things from one set-up state. The fork gets the snapshot's files and its own identity: a new BB machine, address and keys, so it never acts as its source. Everything else on the disk comes with it, project secrets and signed-in browsers too. It starts fresh, with no apps running, at the snapshot's size.
+Fork a box: a new box of this thread from a snapshot of one of its boxes, or from the box as it is now, to try two things from one set-up state. The fork gets the snapshot's files and its own identity: a new BB machine, address and keys, so it never acts as its source. Everything else on the disk comes with it, project secrets and signed-in browsers too. It starts fresh, with no apps running, at the snapshot's size.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ Draft a project image's script (049) from the project's own files, for you to fi
 
 ## box_image_set
 
-Set this thread's project's image (049): a shell script run as root on the standard image of its kinds, so the project's boxes start with what it needs, such as a language's toolchain. Pass the files' text: commit them in the repository as .bb/box-setup.sh and .bb/box-check.sh, and give their paths. The script runs in a booted box with the network, on any Linux backend, and reads BB_BOX_IMAGE, BB_BOX_KIND, BB_BOX_BACKEND and BB_BOX_ARCH where it must differ. It gets none of the project's secrets. Setting it changes every new box of those kinds in the project, so ask the user first unless they asked for it.
+Set this thread's project's image (049): a shell script run as root on the standard image of its kinds, so the project's boxes start with what it needs, such as a language's toolchain. Pass the files' text: commit them in the repository as .bb/box-setup.sh and .bb/box-check.sh, and give their paths. The script runs in a booted box with the network, on any Linux backend, and reads BB_BOX_IMAGE, BB_BOX_KIND, BB_BOX_BACKEND and BB_BOX_ARCH where it must differ. It gets none of the project's secrets. Setting it changes every new box of those kinds in the project.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -141,7 +141,7 @@ Set this thread's project's image (049): a shell script run as root on the stand
 
 ## box_image_try
 
-Try a project image's script as a build runs it (049), before box_image_set: in a new box of the kind's current standard image, on a backend that builds images, the script runs as root with BB_BOX_IMAGE, BB_BOX_KIND, BB_BOX_BACKEND and BB_BOX_ARCH, then the check as the box user, then finalizing, which empties /tmp, /var/tmp and the caches. A box of the build then runs the check again and the kind's own check. It returns each check's result, the time and the build's last 200 lines, and removes the boxes and the build, unless keep is true, when a box of it stays for you to look inside. Each try starts from a clean standard image, as a build does, so fix the script and try again until every check passes. It can take as long as the script, plus about a minute.
+Try a project image's script as a build runs it (049), before box_image_set: in a new box of the kind's current standard image, on a backend that builds images, the script runs as root with BB_BOX_IMAGE, BB_BOX_KIND, BB_BOX_BACKEND and BB_BOX_ARCH, then the check as the box user, then finalizing, which empties /tmp, /var/tmp and the caches. A box of the build then runs the check again and the kind's own check. It returns each check's result, the time and the build's last 200 lines, and removes the boxes and the build, unless keep is true, when a box of it stays for you to look inside. Each try starts from a clean standard image, as a build does. It can take as long as the script, plus about a minute.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -150,7 +150,7 @@ Try a project image's script as a build runs it (049), before box_image_set: in 
 | `check` | string | no | The check's text, run as the box user, as in .bb/box-check.sh: it should fail when the script did not do its work. |
 | `name` | string | no | The image's name, which the script reads as BB_BOX_IMAGE. "try" when left out. |
 | `on` | string | no | A backend's ID from box_list, such as proxmox-lxc. The first that builds the kind's images when left out. |
-| `keep` | boolean | no | Keep a box of what it built, to look inside with box_run: of the build, or of the build box as a failing script left it. It is this thread's box until you release it. |
+| `keep` | boolean | no | Keep a box of what it built, to look inside with box_run: of the build, or of the build box as a failing script left it. It is this thread's box until it is released. |
 
 ## box_job
 
@@ -185,7 +185,7 @@ Record a desktop box's screen, to show your work in the thread as a short video 
 
 ## box_release
 
-Release a box you no longer need. Its disk and everything on it are deleted. Copy out anything you want to keep first. Refused for one of the user's machines transferred to this thread, which only the user releases.
+Release one of this thread's boxes: its disk and everything on it are deleted. Refused for one of the user's machines transferred to this thread, which only the user releases.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -208,7 +208,7 @@ Change a box's size: its cores, memory or disk, by a preset or by parts, and its
 
 ## box_restore
 
-Restore a box to one of its snapshots when an attempt went wrong, rather than undoing it by hand. Everything on its disk since then goes, and the box restarts, so every process in it ends. BB Box always takes an undo first, a snapshot of the box once stopped, or on ZFS a full copy of it. On ZFS only the newest snapshot restores. While Settings turn agents' restores off, this opens a form for a yes given in the thread and answers at once: then end your turn. A box this thread or another runs on, or one of the person's machines, is restored only through such a form, and only where BB Box allows it; this says so when it does not.
+Restore a box to one of its snapshots. Everything on its disk since then goes, and the box restarts, so every process in it ends. BB Box always takes an undo first, a snapshot of the box once stopped, or on ZFS a full copy of it. On ZFS only the newest snapshot restores. While Settings turn agents' restores off, this opens a form in the thread for a person's yes, and restores only on that yes. A box this thread or another runs on, or one of the person's machines, is restored only through such a form, and only where BB Box allows it; this says so when it does not.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -219,20 +219,20 @@ Restore a box to one of its snapshots when an attempt went wrong, rather than un
 
 ## box_run
 
-Run a shell script in a box, as its user, and wait for it. You get the exit code, stdout and stderr. box_status says whether the box user can use sudo.
+Run a shell script in a box, as its user. It returns the exit code, stdout and stderr. box_status says whether the box user can use sudo.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `box` | string | yes | The box's name or ID, from box_acquire or box_list. |
 | `command` | string | yes | A shell script, run by the box user's shell (bash on Linux, PowerShell 7 on Windows). |
 | `cwd` | string | no | Directory to run in. Defaults to the box user's home. |
-| `timeout_seconds` | integer | no | Seconds before the command, and everything it started, is stopped. Defaults to 600. box_run returns when the script's shell exits, or after 270 s, as BB ends a tool call at about five minutes: a command still running then goes on as a job for box_job, except a Windows one in the desktop session, which is stopped then. Start a server in the background with its output redirected, so it keeps working after that: nohup &lt;cmd> >server.log 2>&1 &, or on Windows Start-Detached { &lt;cmd> } server.log |
+| `timeout_seconds` | integer | no | Seconds before the command, and everything it started, is stopped. Defaults to 600. box_run returns when the script's shell exits, or after 270 s, as BB ends a tool call at about five minutes: a command still running then goes on as a job for box_job, except a Windows one in the desktop session, which is stopped then. A server started in the background with its output redirected keeps working after that: nohup &lt;cmd> >server.log 2>&1 &, or on Windows Start-Detached { &lt;cmd> } server.log |
 | `stdin` | string | no | Text to send to the command's standard input. |
 | `desktop` | boolean | no | Run in the box's desktop session so it can open windows. Desktop boxes only. |
 
 ## box_snapshot
 
-Take a snapshot of a box: its disk, or with memory its disk and running apps where its backend can, so you can restore it if a change goes wrong. Take one before a change you cannot undo, such as a migration, an upgrade, a deletion or a change to the system, and when the person asks; never on a schedule of your own. A take can pause the box: call it with check first to see for how long, and tell the person before a pause of more than a few seconds. A Windows desktop on arm64 shuts Windows down for it and starts it again, closing its apps. Its answer says how long it paused the box.
+Take a snapshot of a box: its disk, or with memory its disk and running apps where its backend can, so it can be restored if a change goes wrong. It is for before a change that cannot be undone, such as a migration, an upgrade, a deletion or a change to the system, and for when the person asks; not for a schedule of an agent's own. A take can pause the box: with check, it says for how long and takes nothing. A Windows desktop on arm64 shuts Windows down for it and starts it again, closing its apps. Its answer says how long it paused the box.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -261,7 +261,7 @@ List the snapshots of a box, or of every box of this thread and the machine it r
 
 ## box_start
 
-Start a stopped box again, with its disk as it was, and wait up to 20 s more while it reconnects as a BB machine.
+Start a stopped box, with its disk as it was. It waits up to 20 s more while the box reconnects as a BB machine.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -354,7 +354,7 @@ Take an image of a window on a desktop box, or of the whole desktop, or of a dev
 
 ## computer_take_control
 
-Take control of a desktop box's desktop, or a device box's device, back from a person who took it in BB, so the computer tools work again. Keys they held down are let go, and the desktop gets back its size. Use it when the person asks you to continue, or when the thread makes clear they have finished; otherwise wait for them to hand control back.
+Take control of a desktop box's desktop, or a device box's device, back from a person who took it in BB, so the computer tools work again. Keys they held down are let go, and the desktop gets back its size. It is for when the person asks for the work to go on, or the thread makes clear they have finished. Until then, they hold control until they hand it back.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |

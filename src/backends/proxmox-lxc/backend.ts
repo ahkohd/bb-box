@@ -887,19 +887,19 @@ function blockedRefusal(view: Extract<CardsView, { is: "blocked" }>, instead: st
 }
 
 function untestedRefusal(node: string, words: string): Refusal {
-  return { person: words, agent: `Not made: the GPU helper on ${node} gives no box a card on the node's pve-container. Ask for gpu none, or ask the user. ${PRODUCT} changed nothing.` };
+  return { person: words, agent: `Not made: the GPU helper on ${node} gives no box a card on the node's pve-container. Ask for gpu none. ${PRODUCT} changed nothing.` };
 }
 
 function notAnsweredForAgent(node: string, answer: MarkAnswer): string {
-  if (answer.is === "would") return `The host's GPU helper on ${node} has writes off, so it gives no box a card. Ask the user.`;
-  return `The host's GPU helper on ${node} did not answer in time. Try again later, or ask the user.`;
+  if (answer.is === "would") return `The host's GPU helper on ${node} has writes off, so it gives no box a card.`;
+  return `The host's GPU helper on ${node} did not answer in time.`;
 }
 
 function refusedWith(code: BackendErrorCode, refusal: Refusal): BackendError {
   return new BackendError(code, refusal.person, refusal.agent);
 }
 
-const START_LATER = "Start it again later, or ask the user.";
+const START_LATER = "box_start asks for its card again.";
 
 const START_TAILS: readonly RegExp[] = [/ ?It is stopped, with its disk as it was\.$/, / ?Start tries again; bb box doctor has more\.$/, new RegExp(` ?${START_LATER.replace(/[.,]/g, "\\$&")}$`)];
 
@@ -1257,7 +1257,7 @@ export class ProxmoxLxcBackend implements Backend {
     return { macs, smbios: null };
   }
 
-  async #claimFree(api: Proxmox, signal?: AbortSignal, noneFree: (range: string) => Error = (range) => new SnapshotFailed(`Every VMID ${range} is in use, so ${PRODUCT} has none for the copy a restore needs. Try again later, or ask the user to make room for the copy.`)): Promise<number> {
+  async #claimFree(api: Proxmox, signal?: AbortSignal, noneFree: (range: string) => Error = (range) => new SnapshotFailed(`Every VMID ${range} is in use, so ${PRODUCT} has none for the copy a restore needs.`)): Promise<number> {
     if (this.#nextVmid === null) {
       const stored = await this.#context.storage.get<number>(NEXT_VMID);
       this.#nextVmid ??= typeof stored === "number" && this.#inRange(stored) ? stored : this.#config.vmids.first;
@@ -1318,7 +1318,7 @@ export class ProxmoxLxcBackend implements Backend {
     const from = this.#vmid(ref.guest);
     const config = await this.#ownOrCopyConfig(api, ref.guest, signal);
     const template = typeof ref.guest.data?.template === "number" ? ref.guest.data.template : null;
-    const vmid = await this.#claimFree(api, signal, (range) => new SnapshotFailed(`Every VMID ${range} is in use, so ${PRODUCT} has none for the held copy. Try again later, or ask the user to make room for the copy.`));
+    const vmid = await this.#claimFree(api, signal, (range) => new SnapshotFailed(`Every VMID ${range} is in use, so ${PRODUCT} has none for the held copy.`));
     try {
       const copy = this.#guest(api.node, vmid, template, label.box);
       await hooks.claimed(copy);
@@ -1605,7 +1605,7 @@ export class ProxmoxLxcBackend implements Backend {
     const listed = view.lines.cards.find((each) => each.uuid === card);
     const named = listed ? cardName(listed) : `card ${card}`;
     const said = `${named.charAt(0).toUpperCase()}${named.slice(1)} is the box's whole card, which a restore asks the host's GPU helper for again: ${node} cannot give a box a whole card now, as ${tooOld.why}.`;
-    throw new BackendError("no_capacity", `${said} ${tooOld.fix}`, `${said} Ask the user.`);
+    throw new BackendError("no_capacity", `${said} ${tooOld.fix}`, `${said}`);
   }
 
   dropGpuCard(boxId: string): void {
@@ -1618,7 +1618,7 @@ export class ProxmoxLxcBackend implements Backend {
     const card = view.lines.cards.find((each) => each.uuid === pin.card);
     if (!card) {
       const gone = `The GPU helper on ${api.node} no longer lists card ${pin.card}, which the box holds. A restore keeps a box on its card, so ${PRODUCT} does not move it to another one.`;
-      return { person: gone, agent: `${gone} Ask the user.` };
+      return { person: gone, agent: `${gone}` };
     }
     const reservations = reservationsOn(this.#cardKey(api));
     const ours = (await this.#ownGuests(api, signal)).filter((guest) => guest.vmid !== vmid);
@@ -1641,7 +1641,7 @@ export class ProxmoxLxcBackend implements Backend {
     const namer = await this.#namer(await api.listPool(this.#config.proxmox.pool, signal), view.lines, placed.reasons, false);
     const full = (audience: typeof PERSON | { readonly to: "agent"; readonly threadId: string | null }) =>
       `${named.charAt(0).toUpperCase()}${named.slice(1)}, which the box holds, cannot take it now: ${placed.reasons.map((reason) => blockWords(reason, namer, audience)).join("; ")}. A restore keeps a box on its card, so ${PRODUCT} does not move it to another one.`;
-    return { person: `${full(PERSON)} Release another desktop box on ${named}, or try again later.`, agent: `${full({ to: "agent", threadId: null })} Try again later, or ask the user.` };
+    return { person: `${full(PERSON)} Release another desktop box on ${named}, or try again later.`, agent: `${full({ to: "agent", threadId: null })}` };
   }
 
   #pinOf(guest: Guest): CardPin | null {
@@ -1761,7 +1761,7 @@ export class ProxmoxLxcBackend implements Backend {
         ownConfig: (api, guest, signal) => this.#ownConfig(api, guest, signal),
         sourceConfig: (api, guest, signal) => this.#ownOrCopyConfig(api, guest, signal),
         rootDisk: () => "rootfs",
-        claimVmid: (api, signal) => this.#claimFree(api, signal, (range) => new BackendError("no_capacity", `Not forked: every VMID ${range} is in use, so ${PRODUCT} has none for the fork. Try again later, or ask the user. ${PRODUCT} copied nothing.`)),
+        claimVmid: (api, signal) => this.#claimFree(api, signal, (range) => new BackendError("no_capacity", `Not forked: every VMID ${range} is in use, so ${PRODUCT} has none for the fork. ${PRODUCT} copied nothing.`)),
         unreserve: (vmid) => this.#reserved.delete(vmid),
         forget: (vmid) => this.#forget(vmid),
         guest: (node, vmid, template, boxId, build) => this.#guest(node, vmid, template, boxId, null, null, build, null),
@@ -2025,7 +2025,7 @@ export class ProxmoxLxcBackend implements Backend {
     if (!templates.some((template) => template.gpu !== null)) {
       return refusedChoice(least(templates), {
         person: `The desktop templates on ${node} carry no card's device lines, and ${node} has no GPU helper to give a desktop its card. Set up the helper with host/setup-gpu.sh, as root on ${node}, or ask for gpu none.`,
-        agent: `Not made: ${node} has no GPU helper to give a desktop its card. Ask for gpu none, or ask the user. ${PRODUCT} changed nothing.`,
+        agent: `Not made: ${node} has no GPU helper to give a desktop its card. Ask for gpu none. ${PRODUCT} changed nothing.`,
       });
     }
 
@@ -2048,7 +2048,7 @@ export class ProxmoxLxcBackend implements Backend {
     return {
       ...refusedChoice(template, {
         person: `${full} ${cpu ? "Use a linux-desktop-cpu box, or release a desktop box." : "Release a desktop box, or raise the desktops per GPU."}`,
-        agent: `Not made: ${full} ${cpu ? "Ask for linux-desktop-cpu, or ask the user." : "Ask the user."} ${PRODUCT} changed nothing.`,
+        agent: `Not made: ${full} ${cpu ? "Ask for linux-desktop-cpu. " : ""}${PRODUCT} changed nothing.`,
       }),
       gpus,
     };
@@ -2164,7 +2164,7 @@ export class ProxmoxLxcBackend implements Backend {
               if (withCard && offer.flavour === "linux") {
                 placed = await step("place", () => this.#placeServer(api, making, refusedCards, new Set(failed.keys()), signal, image, undefined, cardPart));
               } else if (withCard && view.is === "blocked") {
-                throw refusedWith("no_capacity", blockedRefusal(view, "Ask for gpu none, or ask the user."));
+                throw refusedWith("no_capacity", blockedRefusal(view, "Ask for gpu none."));
               } else if (withCard && view.is === "on") {
                 placed = await step("place", () => this.#placeImageDesktop(api, image, "The image this desktop starts from", making, refusedCards, new Set(failed.keys()), signal, cardPart));
               } else if (offer.flavour === "desktop" && !withCard) {
@@ -2179,7 +2179,7 @@ export class ProxmoxLxcBackend implements Backend {
               acquiring.template = choice.template.vmid;
               noCardLines = await this.#noCardFrom(api, choice.template.vmid, `Desktop template ${choice.template.vmid}`, view, signal);
             } else if (view.is === "blocked") {
-              throw refusedWith("no_capacity", blockedRefusal(view, "Ask for gpu none, or ask the user."));
+              throw refusedWith("no_capacity", blockedRefusal(view, "Ask for gpu none."));
             } else if (view.is === "on") {
               placed = await step("place", () => this.#placeNew(api, offer, making, refusedCards, new Set(failed.keys()), signal, cardPart));
               acquiring.template = placed.template.vmid;
@@ -2210,7 +2210,7 @@ export class ProxmoxLxcBackend implements Backend {
           } else if (kept === "place") {
             const view = await this.#cardsView(api, signal);
             if (gpuPart === "whole") await this.#wholeOnTheNode(api, view, signal);
-            if (view.is === "blocked") throw refusedWith("no_capacity", blockedRefusal(view, "Ask for gpu none, or ask the user."));
+            if (view.is === "blocked") throw refusedWith("no_capacity", blockedRefusal(view, "Ask for gpu none."));
             if (view.is === "on") placed = await step("place", () => this.#placeImageDesktop(api, id, `The guest ${PRODUCT} had made for this desktop`, making, refusedCards, new Set(failed.keys()), signal, cardPart));
           } else if (kept === "strip") {
             noCardLines = await this.#noCardFrom(api, id, `The guest ${PRODUCT} had made for this desktop`, await this.#cardsView(api, signal), signal);
@@ -2238,7 +2238,7 @@ export class ProxmoxLxcBackend implements Backend {
             const answer = await step("gpu", () => this.#askHelper(api, id, asked, signal));
             if (answer.is !== "granted") {
               const refusedWords = `The host's GPU helper on ${api.node} did not give box ${box.name} gpu none, ${answer.is === "refused" ? `as ${answer.why}` : "in time"}, so the card's device lines its image carries stay. ${PRODUCT} released the guest it had made.`;
-              throw new BackendError("no_capacity", `${refusedWords} Try again, or run bb box doctor.`, `${refusedWords} Try again later, or ask the user.`);
+              throw new BackendError("no_capacity", `${refusedWords} Try again, or run bb box doctor.`, `${refusedWords}`);
             }
           }
           if (asked && placed) {
@@ -2263,7 +2263,7 @@ export class ProxmoxLxcBackend implements Backend {
               throw new BackendError(
                 "no_capacity",
                 answer.is === "refused" ? `${refusedWords} Try again, or run bb box doctor.` : notAnsweredWords(api.node, answer),
-                answer.is === "refused" ? `${refusedWords} Try again later, or ask the user.` : notAnsweredForAgent(api.node, answer),
+                answer.is === "refused" ? `${refusedWords}` : notAnsweredForAgent(api.node, answer),
               );
             }
             cardClaim = claimOf(asked, "granted");
@@ -2866,7 +2866,7 @@ export class ProxmoxLxcBackend implements Backend {
     if (change.changedSinceAgreed) throw new GpuPlanChanged(change.changedSinceAgreed.person, change.changedSinceAgreed.agent, change);
     if (change.way === "restart" && !options.restart) {
       reservations.drop(reservation);
-      throw new BackendError("unsupported", `${change.words} It needs a restart, which the resize was not allowed. ${PRODUCT} changed nothing.`, `Not resized: ${change.words} Call box_resize with restart true to do that, or ask the user. ${PRODUCT} changed nothing.`);
+      throw new BackendError("unsupported", `${change.words} It needs a restart, which the resize was not allowed. ${PRODUCT} changed nothing.`, `Not resized: ${change.words} box_resize with restart true does that. ${PRODUCT} changed nothing.`);
     }
     if (view.is !== "on" || decided.is === "refused" || decided.is === "blocked") throw new BackendError("no_capacity", change.words);
     try {
@@ -2897,7 +2897,7 @@ export class ProxmoxLxcBackend implements Backend {
       throw new BackendError(
         "unsupported",
         `${capitalise(facts.box.name)} has no NVIDIA userspace for the host's driver ${driver}, which a card needs, and this resize cannot install it. ${PRODUCT} changed nothing.`,
-        `Not resized: ${facts.box.name} has no NVIDIA userspace for the host's driver ${driver}, which a card needs. Ask the user. ${PRODUCT} changed nothing.`,
+        `Not resized: ${facts.box.name} has no NVIDIA userspace for the host's driver ${driver}, which a card needs. ${PRODUCT} changed nothing.`,
       );
     }
     await options.installUserspace(driver, signal);
@@ -3030,8 +3030,8 @@ export class ProxmoxLxcBackend implements Backend {
       ? `${capitalise(name)} is stopped, with its disk as it was: ${cause.person}. ${holding} Start it to use it so, or resize it again.`
       : `Not resized: ${cause.person}. ${holding} Try again, or run bb box doctor.`;
     const agent = stopped
-      ? `Not resized: ${name} is stopped, with its disk as it was: ${cause.agent}. ${holding} Start it with box_start, or ask the user.`
-      : `Not resized: ${cause.agent}. ${holding} Try again later, or ask the user.`;
+      ? `Not resized: ${name} is stopped, with its disk as it was: ${cause.agent}. ${holding} box_start starts it.`
+      : `Not resized: ${cause.agent}. ${holding}`;
     const claim = held.known ? held.claim : (held.claim ?? was);
     const gpu = claim?.part ?? (held.known ? "none" : change.from);
     const size = sizeOf(await api.config(vmid).catch(() => ({}))) ?? guest.size;
@@ -3061,7 +3061,7 @@ export class ProxmoxLxcBackend implements Backend {
     const held: Guest = { ...guest, size, claim, ...(facts ? { facts } : {}) };
     return new ResizeHolds(
       `Not resized as asked: ${name}'s GPU changed, and it holds ${holding} now, but its disk could not grow: ${why}. Grow the disk again on its own.`,
-      `Not resized as asked: ${name}'s GPU changed, and it holds ${holding} now, but its disk could not grow: ${why}. Call box_resize again for the disk alone, or ask the user.`,
+      `Not resized as asked: ${name}'s GPU changed, and it holds ${holding} now, but its disk could not grow: ${why}. box_resize can grow the disk alone.`,
       held,
       claim?.part ?? "none",
     );
@@ -3142,7 +3142,7 @@ export class ProxmoxLxcBackend implements Backend {
       const heldGuest: Guest = { ...guest, size, claim: holds, facts: await this.#factsWithCard(api, guest, vmid, holds, lines, null, reading).catch(() => guest.facts ?? []) };
       throw new ResizeLeftStopped(
         `${capitalise(name)} holds ${after} now, but did not start after its GPU changed: ${said}${stoppedWords} Start tries again; bb box doctor has more.`,
-        `Not resized as asked: ${name} holds ${after} now, but did not start after its GPU changed: ${agentSaid}${stoppedWords} Start it with box_start, or ask the user.`,
+        `Not resized as asked: ${name} holds ${after} now, but did not start after its GPU changed: ${agentSaid}${stoppedWords} box_start starts it.`,
         heldGuest,
         holds?.part ?? "none",
       );
@@ -3917,7 +3917,7 @@ export class ProxmoxLxcBackend implements Backend {
     const tooOld = tooOldForWhole(api.node, vm ? (parseGpuHelper(vm.notes)?.version ?? null) : null);
     if (!tooOld) return;
     const said = `${PRODUCT} did not write ${markerTag(asked)} on CT ${vmid}, which would ask the host's GPU helper for a whole card: ${api.node} cannot give a box a whole card now, as ${tooOld.why}.`;
-    throw new BackendError("no_capacity", `${said} ${tooOld.fix}`, `${said} Ask the user.`);
+    throw new BackendError("no_capacity", `${said} ${tooOld.fix}`, `${said}`);
   }
 
   #sighted(vmid: number, words: string): void {
@@ -5251,7 +5251,7 @@ export class ProxmoxLxcBackend implements Backend {
     const key = this.#cardKey(api);
     const outcome = await underCardLock(key, async () => {
       const view = await this.#cardsView(api, signal);
-      if (view.is === "blocked") throw refusedWith("no_capacity", blockedRefusal(view, "Ask for gpu none, or ask the user."));
+      if (view.is === "blocked") throw refusedWith("no_capacity", blockedRefusal(view, "Ask for gpu none."));
       if (view.is === "none") throw new BackendError("no_capacity", `The GPU helper's report on ${api.node} went while ${PRODUCT} placed a desktop. Try again.`);
       if (part === "whole" && !view.writes) throw new BackendError("no_capacity", `The GPU helper on ${api.node} turned its writes off while ${PRODUCT} placed a whole card. Try again.`);
       const guests = await api.listPool(this.#config.proxmox.pool, signal);
@@ -5333,7 +5333,7 @@ export class ProxmoxLxcBackend implements Backend {
     const claim = lines?.ledger.get(vmid)?.claim ?? null;
     const asMarked = claim?.answer === "granted" && claim.generation === marker.generation && claim.part === marker.part && claim.card === marker.card;
     if (asMarked) return claimOf(marker, "granted");
-    if (view.is === "blocked") throw refusedWith("no_capacity", blockedRefusal(view, "Ask for gpu none, or ask the user."));
+    if (view.is === "blocked") throw refusedWith("no_capacity", blockedRefusal(view, "Ask for gpu none."));
     if (marker.generation <= (lines?.ledger.get(vmid)?.answered ?? 0)) return null;
     const answer = await this.#askHelper(api, vmid, marker, signal);
     if (answer.is === "granted") return claimOf(marker, "granted");
@@ -5479,7 +5479,7 @@ export class ProxmoxLxcBackend implements Backend {
     const view = await this.#cardsView(api, signal);
     if (gpu === "whole") return this.#wholeDesktopChoice(api, offer, view, guests, before.template, threadId, signal);
     if (view.is === "none") return before;
-    if (view.is === "blocked") return { ...before, ...refusedChoice(before.template, blockedRefusal(view, "Ask for gpu none, or ask the user.")), gpus: before.gpus };
+    if (view.is === "blocked") return { ...before, ...refusedChoice(before.template, blockedRefusal(view, "Ask for gpu none.")), gpus: before.gpus };
     const placed = await this.#placement(api, offer, view, guests, NO_GPUS, NO_GPUS);
     const acquiring = [...this.#acquiring.values()].filter((acquire) => acquire.flavour === offer.flavour);
     const waiting = pending.filter((other) => flavourOf(other.kind) === offer.flavour).length;
@@ -5520,7 +5520,7 @@ export class ProxmoxLxcBackend implements Backend {
     if (!templates.length) {
       return refusedChoice(offer.config.templates[0]!, {
         person: `Every desktop template on ${node} carries a card's device lines, so none gives a desktop with no GPU. Ask for linux-desktop-cpu, or build a desktop template with no card with build.sh desktop, as root on ${node}.`,
-        agent: `Not made: every desktop template on ${node} carries a card. Ask for linux-desktop-cpu, or ask the user. ${PRODUCT} changed nothing.`,
+        agent: `Not made: every desktop template on ${node} carries a card. Ask for linux-desktop-cpu. ${PRODUCT} changed nothing.`,
       });
     }
     return { template: templates.reduce((best, template) => ((counts.get(template.vmid) ?? 0) < (counts.get(best.vmid) ?? 0) ? template : best)), gpus: null, problem: null };
@@ -5901,7 +5901,7 @@ export class ProxmoxLxcBackend implements Backend {
     const key = this.#cardKey(api);
     const outcome = await underCardLock(key, async () => {
       const view = await this.#cardsView(api, signal);
-      if (view.is === "blocked") throw refusedWith("no_capacity", blockedRefusal(view, "Ask for gpu none, or ask the user."));
+      if (view.is === "blocked") throw refusedWith("no_capacity", blockedRefusal(view, "Ask for gpu none."));
       if (view.is !== "on" || (needsWrites && !view.writes)) throw new BackendError("no_capacity", `The GPU helper's report on ${api.node} changed while ${PRODUCT} placed ${what}. Try again.`);
       const cards = only ? await only(view) : null;
       const guests = await api.listPool(this.#config.proxmox.pool, signal);
@@ -5937,7 +5937,7 @@ export class ProxmoxLxcBackend implements Backend {
       if (cards && !cards.size) {
         throw refusedWith("no_capacity", {
           person: `${what} carries no card's device lines, and the GPU helper on ${api.node} has writes off, so it cannot give the desktop a card. Turn writes on with host/setup-gpu.sh, or ask for gpu none.`,
-          agent: `Not made: the GPU helper on ${api.node} cannot give this desktop a card now. Ask for gpu none, or ask the user. ${PRODUCT} changed nothing.`,
+          agent: `Not made: the GPU helper on ${api.node} cannot give this desktop a card now. Ask for gpu none. ${PRODUCT} changed nothing.`,
         });
       }
       return cards;
@@ -5952,7 +5952,7 @@ export class ProxmoxLxcBackend implements Backend {
     if (wanted === "as-is") return wanted;
     if ((await api.status(vmid, signal))?.status === "running") {
       const words = `The guest ${PRODUCT} had made for box ${name} was running before ${PRODUCT} ${withCard ? "gave it its card" : "took out the card's device lines it carries"}, so ${PRODUCT} released it.`;
-      throw new BackendError("no_capacity", `${words} Try again.`, `${words} Try again, or ask the user.`);
+      throw new BackendError("no_capacity", `${words} Try again.`, `${words}`);
     }
     return wanted;
   }
@@ -5963,7 +5963,7 @@ export class ProxmoxLxcBackend implements Backend {
     if (view.is === "on" && view.writes) return view.lines;
     throw refusedWith("no_capacity", {
       person: `${what} carries a card's device lines, and the GPU helper on ${api.node} ${view.is === "on" ? "has writes off" : "is not there to take them out"}, so a desktop with no GPU would get a card. Ask for gpu shared, or turn the helper's writes on with host/setup-gpu.sh.`,
-      agent: `Not made: ${what.charAt(0).toLowerCase()}${what.slice(1)} carries a card's device lines on ${api.node}, and the GPU helper cannot take them out now. Ask for gpu shared, or ask the user. ${PRODUCT} changed nothing.`,
+      agent: `Not made: ${what.charAt(0).toLowerCase()}${what.slice(1)} carries a card's device lines on ${api.node}, and the GPU helper cannot take them out now. Ask for gpu shared. ${PRODUCT} changed nothing.`,
     });
   }
 

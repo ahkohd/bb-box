@@ -147,14 +147,14 @@ export function noSharedCardRefusal(node: string, box: PlanBox, blocks: readonly
 export function helperNotReadyRefusal(node: string, box: PlanBox, why: string, fix: string): GpuRefusal {
   return {
     person: `${node} cannot change ${box.name}'s GPU now: ${why}. ${fix}`,
-    agent: `Not resized: ${node} cannot change ${box.name}'s GPU now: ${why}. Keep its GPU as it is, or ask the user. ${PRODUCT} changed nothing.`,
+    agent: `Not resized: ${node} cannot change ${box.name}'s GPU now: ${why}. Keep its GPU as it is. ${PRODUCT} changed nothing.`,
   };
 }
 
 export function unmarkedRefusal(box: PlanBox): GpuRefusal {
   return {
     person: `${capitalised(box.name)} has a card's device lines and no GPU marker, so ${PRODUCT} does not know which claim it holds. Run bb box gpu mark, then resize it again.`,
-    agent: `Not resized: ${box.name} has a card's device lines and no GPU marker, so ${PRODUCT} does not know which claim it holds. Ask the user. ${PRODUCT} changed nothing.`,
+    agent: `Not resized: ${box.name} has a card's device lines and no GPU marker, so ${PRODUCT} does not know which claim it holds. ${PRODUCT} changed nothing.`,
   };
 }
 

@@ -228,16 +228,16 @@ function signature(snapshot: Snapshot): string {
 function failure(answer: Extract<DeviceAnswer, { ok: false }>, what: string): ComputerError {
   const words = answer.error.words;
   const hints: Partial<Record<DeviceErrorCode, readonly [ConstructorParameters<typeof ComputerError>[0], string]>> = {
-    "person-has-control": ["paused", "Leave the device alone until the person hands control back, or until they ask you to continue: then call computer_take_control."],
-    "stale-geometry": ["stale", "Call computer_screenshot or computer_observe again, and act on what it gives."],
-    "not-booted": ["driver", "Call box_status to see when the device has booted."],
-    busy: ["driver", "Call box_status, and try again once it says the device has booted."],
-    "bad-value": ["input", "Change what you gave, as the words say."],
-    unsupported: ["unsupported", "Use box_run in the box instead."],
-    superseded: ["driver", `Try again in a few seconds: another ${PRODUCT} instance holds the box's device server.`],
-    "held-elsewhere": ["refused", "Use computer_screenshot until it ends, then read the elements again."],
+    "person-has-control": ["paused", "The person holds control until they hand it back, or until computer_take_control takes it back when they ask for the work to go on."],
+    "stale-geometry": ["stale", "computer_screenshot and computer_observe give the screen as it is now."],
+    "not-booted": ["driver", "box_status says when the device has booted."],
+    busy: ["driver", "box_status says when the device has booted."],
+    "bad-value": ["input", "The words say what it takes."],
+    unsupported: ["unsupported", "box_run works in the box."],
+    superseded: ["driver", `Another ${PRODUCT} instance holds the box's device server.`],
+    "held-elsewhere": ["refused", "computer_screenshot works while it lasts, and the elements can be read once it ends."],
   };
-  const [code, hint] = hints[answer.error.code] ?? (["driver", "Call box_status to see the device's state, then try again."] as const);
+  const [code, hint] = hints[answer.error.code] ?? (["driver", "box_status gives the device's state."] as const);
   return new ComputerError(code, answer.error.code === "person-has-control" ? PERSON_HAS_CONTROL_WORDS : `${what}: ${words}`, hint);
 }
 
@@ -284,7 +284,7 @@ export class DeviceComputer {
 
   #gate(box: BoxRecord): void {
     if (this.#deps.personHasControl(box.id)) {
-      throw new ComputerError("paused", PERSON_HAS_CONTROL_WORDS, "Leave the device alone until the person hands control back, or until they ask you to continue: then call computer_take_control.");
+      throw new ComputerError("paused", PERSON_HAS_CONTROL_WORDS, "The person holds control until they hand it back, or until computer_take_control takes it back when they ask for the work to go on.");
     }
   }
 
@@ -320,7 +320,7 @@ export class DeviceComputer {
 
   async #readOnce(box: BoxRecord, state: BoxState): Promise<Snapshot> {
     const answer = await this.#ok(this.#deps.read(box, { type: "tree" }), `${PRODUCT} could not read the device's elements`);
-    if (answer.result.type !== "tree") throw new ComputerError("driver", "The device server answered a read of its elements with something else.", "Try again.");
+    if (answer.result.type !== "tree") throw new ComputerError("driver", "The device server answered a read of its elements with something else.");
     const { screen, orientation } = this.#screen(answer.state);
     const elements = answer.result.elements.map(withSecureValuesHidden);
     const snapshot = this.#snapshot(state, answer.state.model, answer.state.platform, answer.result.generation, screen, orientation, elements);
@@ -386,7 +386,7 @@ export class DeviceComputer {
     if (direct && remembered?.generation === snapshot.generation) return direct;
     if (!remembered) throw new ComputerError("stale", `There is no element ${ref}: references come from computer_observe on this box.`, `Call computer_observe with window ${DEVICE_WINDOW}.`);
     if (remembered.generation !== snapshot.generation) {
-      throw new ComputerError("stale", `The device turned or changed since you read ${ref}, ${remembered.words}, so its reference is void.`, `Call computer_observe with window ${DEVICE_WINDOW} again.`);
+      throw new ComputerError("stale", `The device turned or changed since you read ${ref}, ${remembered.words}, so its reference is void.`, `computer_observe with window ${DEVICE_WINDOW} gives new references.`);
     }
     const found = matchIn(remembered, snapshot.shown.map((shown) => ({ element: shown.element, key: shown.key, ordinal: shown.ordinal, count: shown.count })));
     if (found.is === "found") return snapshot.shown[found.index]!;
@@ -447,9 +447,9 @@ export class DeviceComputer {
 
   async #image(box: BoxRecord, state: BoxState): Promise<{ readonly words: string; readonly image: { readonly data: string; readonly mimeType: string } }> {
     const answer = await this.#ok(this.#deps.read(box, { type: "screenshot", longestEdge: IMAGE_MAX_EDGE }), `${PRODUCT} could not take the device's screenshot`);
-    if (answer.result.type !== "screenshot") throw new ComputerError("driver", "The device server answered a screenshot with something else.", "Try again.");
+    if (answer.result.type !== "screenshot") throw new ComputerError("driver", "The device server answered a screenshot with something else.");
     const size = pngSize(answer.result.png);
-    if (!size) throw new ComputerError("driver", "The device server's screenshot is not a PNG.", "Try again.");
+    if (!size) throw new ComputerError("driver", "The device server's screenshot is not a PNG.");
     const source = answer.result.source ?? size;
     state.image = { width: size.width, height: size.height, source, generation: answer.result.generation };
     const scale = Math.round((size.width / source.width) * 1000) / 1000;

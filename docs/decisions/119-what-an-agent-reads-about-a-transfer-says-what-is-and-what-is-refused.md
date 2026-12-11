@@ -2,7 +2,8 @@
 
 Status: Accepted  
 Date: 2026-12-11  
-Partly supersedes: [111](111-a-box-can-change-hands-between-threads-and-your-machines.md), on what a thread that holds one of your machines is told
+Partly supersedes: [111](111-a-box-can-change-hands-between-threads-and-your-machines.md), on what a thread that holds one of your machines is told  
+Extended by: [126](126-what-an-agent-reads-states-facts-and-pointers-not-advice.md), to every tool
 
 ## Context
 

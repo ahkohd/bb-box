@@ -233,7 +233,7 @@ test("071 unit 12: a box's userspace state: updating, half-installed, an update 
   assert.deepEqual(userspaceState(reading("570.86", "570.86"), null, null), { is: "driver-unknown", version: "570.86" });
   assert.equal(
     agentUserspaceWords("swift-owl", { is: "differs", version: "none", driver: "580.142" }),
-    "nvidia-smi in swift-owl fails: it has no NVIDIA userspace, and the host's driver is 580.142. Ask the user to update it.",
+    "nvidia-smi in swift-owl fails: it has no NVIDIA userspace, and the host's driver is 580.142.",
   );
   assert.equal(agentUserspaceWords("swift-owl", { is: "matches", version: "580.142" }), null);
 });

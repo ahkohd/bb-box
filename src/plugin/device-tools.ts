@@ -9,18 +9,19 @@ import { toolsForPurposes } from "./purposes.ts";
 import type { BbBox } from "./setup.ts";
 import { boxParam, failure, thread } from "./tools.ts";
 import { next } from "./views.ts";
+import { factsOnly } from "../core/advice.ts";
 import { PRODUCT } from "../brand.ts";
 
 const HINTS: Partial<Record<DeviceErrorCode, string>> = {
-  unsupported: "Call box_device with one of the actions it names.",
-  "unknown-device": "Pick one of the devices it names, or call box_list.",
-  "bad-value": "Call box_device again with what the action takes.",
-  "not-booted": "Call box_status to see when the device has booted.",
-  busy: "Call box_status, and try again once it says the device has booted.",
-  "outcome-unknown": "Read the device's state with box_status before trying again.",
-  "person-has-control": "Leave the device alone until the person hands control back, or until they ask you to continue: then call computer_take_control.",
-  superseded: `Try again in a few seconds: another ${PRODUCT} instance holds the box's device server.`,
-  failed: "Call box_status to see the device's state.",
+  unsupported: "box_device takes the actions it names.",
+  "unknown-device": "It takes the devices it names, and box_list lists each kind's devices.",
+  "bad-value": "It names what the action takes.",
+  "not-booted": "box_status says when the device has booted.",
+  busy: "box_status says when the device has booted.",
+  "outcome-unknown": "box_status gives the device's state.",
+  "person-has-control": "The person holds control until they hand it back, or until computer_take_control takes it back when they ask for the work to go on.",
+  superseded: `Another ${PRODUCT} instance holds the box's device server.`,
+  failed: "box_status gives the device's state.",
 };
 
 function modelOf(app: BbBox, box: BoxRecord): ModelName {
@@ -32,7 +33,7 @@ function modelOf(app: BbBox, box: BoxRecord): ModelName {
 function refusal(box: BoxRecord, answer: Extract<DeviceAnswer, { ok: false }>): PluginAgentToolResult {
   const now = answer.state && answer.error.code !== "outcome-unknown" ? ` The ${answer.state.model} is ${deviceStateWords(answer.state)}.` : "";
   const hint = HINTS[answer.error.code];
-  return { content: [{ type: "text", text: `Box ${box.name}: ${answer.error.words}${now}${hint ? next(hint) : ""}` }], isError: true };
+  return { content: [{ type: "text", text: `Box ${box.name}: ${factsOnly(answer.error.words)}${now}${hint ? next(hint) : ""}` }], isError: true };
 }
 
 export function registerDeviceTools(bb: BbPluginApi, app: BbBox): void {
@@ -78,7 +79,7 @@ export function registerDeviceTools(bb: BbPluginApi, app: BbBox): void {
         if (!parsed.ok) return refusal(found, { id: "", ok: false, error: parsed.error, state: null });
         const answer = await app.devices.control(found, parsed.control, { signal });
         if (!answer.ok) return refusal(found, answer);
-        return `${answerText(parsed.control, model, answer)}${next("Call box_status for the device's details.")}`;
+        return `${answerText(parsed.control, model, answer)}${next("box_status gives the device's details.")}`;
       } catch (error) {
         return failure(error, "Controlling the device");
       }
