@@ -307,6 +307,8 @@ export class FakeBackend implements Backend {
   meter: BoxMeter | undefined = undefined;
   /** The room planResize finds for a box's growth. */
   resizeRoom: Capacity = { ok: true, message: null, warm: null, hosts: [] };
+  saysLargestItHolds = false;
+  largestBoxSaid: MachineSize | null = null;
   /** Each box resize, in order. */
   readonly resized: { ref: string; to: MachineSize; restart: boolean }[] = [];
   /** The next box resize fails with this, and changes nothing. */
@@ -422,6 +424,10 @@ export class FakeBackend implements Backend {
     return [...this.#kinds];
   }
 
+  largestBox(): MachineSize | null {
+    return this.largestBoxSaid;
+  }
+
   async capacity(kind: string, size: MachineSize, pending: readonly { readonly kind: string; readonly size: MachineSize }[]): Promise<Capacity> {
     this.#kind(kind);
     const largest = this.#largest();
@@ -433,6 +439,7 @@ export class FakeBackend implements Backend {
         message: `${what} ${largest.cores} cores, ${largest.memoryMiB / 1024} GiB memory and ${largest.diskGiB} GiB disk.`,
         warm: this.nature === "real" ? null : { ready: 0, target: 0 },
         hosts: [{ host: HOST, ok: false, limits: [] }],
+        ...(this.saysLargestItHolds ? { largestItHolds: largest } : {}),
       };
     }
     const unplaced = Math.max(0, pending.length - this.#holding.size);

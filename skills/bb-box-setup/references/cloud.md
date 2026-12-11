@@ -33,8 +33,23 @@ grep '^HCLOUD_TOKEN=' "$BB_THREAD_STORAGE/bb-box.env" | \
 
 - `most-hosts` (2), `monthly-limit-eur` (20) and `idle-minutes` (30) keep
   the cost down. A new account may have only 20 vCPUs: a CPX42 host takes 8.
-- The first host image takes 10 to 30 minutes to build after the backend
-  turns on. A box before then waits about 6 minutes for a host.
+- The first host image takes 10 to 30 minutes to build, and starts once
+  the first box is asked for. A box before then waits about 6 minutes for a
+  host. Builds run only while a host runs or a box was asked for in the
+  last 3 days, and stop after 3 failures in a row until something changes.
+  A box asked for restarts them at most once a day.
+- When Hetzner refuses a server for the account's limit, bb-box asks for
+  none for 15 minutes, then 30, 60 and 120 after more refusals in a row.
+  Boxes go to another backend meanwhile, and the doctor's Account's limit
+  check fails with Hetzner's words.
+- A box larger than one host of the server type holds is refused at once,
+  naming the largest. The doctor's Room for each kind check names each
+  preset that never fits. Choose a larger `server-type` to offer larger
+  boxes.
+- bb-box labels its servers, their primary IPs and its snapshots with
+  `bbbox-install`. The doctor lists them with their cost, and warns of any
+  server, primary IP or volume in the project with no such label, which
+  bb-box never deletes.
 - Prove it with `bb box acquire linux --on hetzner`, then release it. The
   host stays for `idle-minutes`, and is billed by the started hour.
 

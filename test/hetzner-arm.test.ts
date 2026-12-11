@@ -124,12 +124,25 @@ test("each architecture has its own host image: an Arm build on an Arm server wi
 test("maintain builds a host image for each architecture that has none, one after the other", async () => {
   const { api, backend } = armWorld();
   const hetzner = backend();
+  for (const kind of ["linux", "linux-arm64"]) await assert.rejects(hetzner.acquire({ ...identity(kind), size: { ...box4, cores: 64, gpu: "none" } }, null, hooks().value, signal()), /the largest box a \S+ host holds/);
   await hetzner.maintain(signal());
   for (let i = 0; i < 400 && (api.images.size < 1 || api.servers.size > 0); i++) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.deepEqual([...api.images.values()].map((each) => each.labels["bbbox-arch"]), ["x86"]);
   await hetzner.maintain(signal());
   for (let i = 0; i < 400 && api.images.size < 2; i++) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.deepEqual([...api.images.values()].map((each) => each.labels["bbbox-arch"]), ["x86", "arm"]);
+});
+
+test("during the account limit's cool-down, an idle host of the other architecture is not deleted to make room for a new one (#1572)", async () => {
+  const { api, backend } = armWorld({ mostHosts: 1 });
+  const hetzner = backend();
+  const arm = await hetzner.acquire(identity("linux-arm64"), null, hooks().value, signal());
+  await hetzner.release(arm, releasing, signal());
+  api.accountRefuses = "shared core limit exceeded";
+  await hetzner.buildHostImage("there is no host image yet", signal());
+  api.accountRefuses = null;
+  await assert.rejects(hetzner.acquire(identity("linux"), null, hooks().value, signal()), /is asked for one again after/);
+  assert.deepEqual([...api.servers.values()].map((server) => server.serverType), ["cax31"]);
 });
 
 test("the month's spend counts each host at its own type's price", async () => {

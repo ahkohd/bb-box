@@ -4,7 +4,7 @@ import { test } from "node:test";
 import type { AcquireHooks, BoxIdentity, MachineSize, Guest, ReleaseHooks } from "../src/backends/types.ts";
 import { billedBetween, billedThisMonth, nextHourOf, spentThisMonth } from "../src/backends/hetzner/spend.ts";
 import { MemoryStorage } from "./helpers.ts";
-import { FAKE_HETZNER_TOKEN } from "./fake-hetzner.ts";
+import { FAKE_HETZNER_TOKEN, respond } from "./fake-hetzner.ts";
 import { hetznerConfig, hetznerWorld } from "./fake-hetzner-world.ts";
 
 const GiB = 1024;
@@ -93,13 +93,16 @@ test("at the most hosts, an offer says why and an acquire is refused, and no ser
   assert.equal(api.calls.filter((call) => call.method === "POST" && call.path === "/servers").length, 1);
 });
 
-test("a box bigger than a host of the type can hold is refused with the reason", async () => {
-  const { backend } = hetznerWorld();
+test("a box bigger than a host of the type can hold is refused with the largest that fits, as a size that never fits, and no server is asked for (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
   const offer = await backend().capacity("linux", { cores: 4, memoryMiB: 32 * GiB, diskGiB: null }, [], signal());
   assert.equal(offer.ok, false);
-  assert.match(offer.message!, /a cpx42 host has room for at most 13 GiB of boxes/);
+  assert.equal(offer.message, "Hetzner Cloud cannot take this linux box: the largest box a cpx42 host holds is 8 cores and 13 GiB memory, and this one asks for 4 cores and 32 GiB memory.");
+  assert.deepEqual(offer.largestItHolds, { cores: 8, memoryMiB: 13 * GiB, diskGiB: null });
   const cores = await backend().capacity("linux", { cores: 12, memoryMiB: 4 * GiB, diskGiB: null }, [], signal());
-  assert.match(cores.message!, /has 8 cores, fewer than the 12 asked for/);
+  assert.match(cores.message!, /the largest box a cpx42 host holds is 8 cores and 13 GiB memory, and this one asks for 12 cores and 4 GiB memory\.$/);
+  assert.ok(cores.largestItHolds);
+  assert.equal(api.calls.filter((call) => call.method === "POST" && call.path === "/servers").length, 0);
 });
 
 test("the monthly limit refuses a host when the month's spend so far, and an hour more of every host with it, would pass the limit", async () => {
@@ -124,7 +127,7 @@ test("Hetzner's project limit refuses a host with its reason, and leaves no reco
   const hetzner = backend();
   const error = await hetzner.acquire(identity(), null, hooks().value, signal()).catch((e) => e);
   assert.equal(error.code, "no_capacity", "a box refused for room goes to the next backend");
-  assert.match(error.message, /could not make a cpx42 host: the account is at Hetzner's limit \(\(403 resource_limit_exceeded\): server limit exceeded\)\. Hetzner limits the shared vCPUs of the whole account, 20 for a new one, across all its projects: free some, or ask Hetzner for more on the account's Limits page in the Console\./);
+  assert.match(error.message, /could not make a cpx42 host: the account is at Hetzner's limit \(\(403 resource_limit_exceeded\): server limit exceeded\)\. BB Box asks Hetzner Cloud for no new host until 2026-10-22T10:15:00\.000Z\. Hetzner limits the shared vCPUs of the whole account, 20 for a new one, across all its projects: free some, or ask Hetzner for more on the account's Limits page in the Console\./);
   assert.deepEqual(await hetzner.hostRecords.records(), []);
 });
 
@@ -329,4 +332,36 @@ test("box stats read each day's host hours from the billed records, at the day's
   const day = await hetzner.meter.chargesForTheDay!(dayStart, dayEnd, signal());
   assert.ok(Math.abs(day.filter((each) => each.sharedAmongTheDaysBoxes).reduce((sum, each) => sum + each.amount, 0) - 3 * hourly) < 1e-9, "from 10:00 to 12:01 is 3 started hours, EUR 0.3366");
   assert.deepEqual(await hetzner.meter.chargesForTheDay!(dayEnd, dayEnd + 86_400_000, signal()), [], "nothing the next day");
+});
+
+test("a failed sweep of the hosts or the build servers still labels primary IPs and deletes idle hosts, and maintain then throws the failure (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
+  const hetzner = backend();
+  const guest = await hetzner.acquire(identity(), null, hooks().value, signal());
+  await hetzner.release(guest, releasing, signal());
+  for (const ip of api.primaryIps.values()) ip.labels = {};
+  api.advanceClock(31 * 60_000);
+  api.intercept = (call) =>
+    call.method === "GET" && call.path === "/servers" && String(call.query.label_selector ?? "").includes("bbbox-role=image-build")
+      ? { respond: respond(422, "Unprocessable Entity", { error: { code: "invalid_input", message: "the build servers could not be listed" } }) }
+      : undefined;
+  const unlabelled = [...api.primaryIps.values()].map((ip) => `/primary_ips/${ip.id}`);
+  const before = api.calls.length;
+  await assert.rejects(hetzner.maintain(signal()), /the build servers could not be listed/);
+  const labelled = api.calls.slice(before).filter((call) => call.method === "PUT" && unlabelled.includes(call.path) && (call.body?.labels as Record<string, string> | undefined)?.["bbbox-install"] === "test");
+  assert.equal(labelled.length, unlabelled.length, "each primary IP is labelled");
+  assert.equal(api.servers.size, 0, "the idle host is deleted");
+});
+
+test("the Hosts check lists a host whose delete failed as being deleted, so it agrees with the API check's count (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
+  const hetzner = backend();
+  const guest = await hetzner.acquire(identity(), null, hooks().value, signal());
+  await hetzner.release(guest, releasing, signal());
+  api.advanceClock(31 * 60_000);
+  api.intercept = (call) => (call.method === "DELETE" && call.path.startsWith("/servers/") ? { respond: respond(423, "Locked", { error: { code: "locked", message: "server is locked" } }) } : undefined);
+  await hetzner.maintain(signal()).catch(() => undefined);
+  const checks = (await hetzner.doctor(signal())).checks;
+  assert.equal(checks.find((each) => each.id === "hetzner.api")!.detail, "The token reads the project: 1 host of this install.");
+  assert.match(checks.find((each) => each.id === "hetzner.hosts")!.detail, new RegExp(`^${guest.host} \\(cpx42\\): being deleted, 31 minutes old, boxes unknown, EUR [\\d.]+ this month\\.$`));
 });

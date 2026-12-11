@@ -125,4 +125,6 @@ which records still stand as written. The current design as a whole is in
 | [118](118-charges-not-shared-to-any-box-are-shown-by-backend-apart-from-the-holders.md) | Charges not shared to any box are shown by backend, apart from the holders | Accepted; extends 115; built in [118 results](118-results.md) |
 | [119](119-what-an-agent-reads-about-a-transfer-says-what-is-and-what-is-refused.md) | What an agent reads about a transfer says what is, and what is refused | Accepted; partly supersedes 111 |
 | [120](120-a-backend-can-offer-only-some-of-its-kinds.md) | A backend can offer only some of its kinds | Accepted; extends 092 |
+| [121](121-hetzner-cloud-labels-all-it-makes-and-reports-what-carries-no-label.md) | Hetzner Cloud labels all it makes and reports what carries no label | Accepted; extends 055 and 123 |
 | [122](122-the-image-lock-ends-with-its-run-and-a-run-spares-live-single-builds.md) | The image lock ends with its run, and a run spares live single builds | Accepted; extends 049 |
+| [123](123-hetzner-cloud-backs-off-at-the-account-limit-and-builds-host-images-only-when-wanted.md) | Hetzner Cloud backs off at the account's limit and builds host images only when wanted | Accepted; extends 055 |

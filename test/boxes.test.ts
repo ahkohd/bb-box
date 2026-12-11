@@ -471,6 +471,38 @@ test("a backend that cannot make a size refuses it through capacity, and the nex
   await boxes.idle();
 });
 
+test("a size every backend says it can never hold is refused as a size, not as no room, while one that some backend holds goes there (#1572)", async () => {
+  const root = tempDir("never-fits");
+  const kv = new MemoryStorage();
+  const small = new FakeBackend({ root, storage: scopedStorage(kv, "backend/small/"), id: "small", largest: { cores: 4, memoryMiB: 8 * GiB, diskGiB: 64 } });
+  const big = new FakeBackend({ root, storage: scopedStorage(kv, "backend/big/"), id: "big", largest: { cores: 8, memoryMiB: 16 * GiB, diskGiB: 128 } });
+  small.saysLargestItHolds = true;
+  big.saysLargestItHolds = true;
+  const all = [small, big];
+  const boxes = new Boxes({
+    kv,
+    backends: {
+      get: (id) => all.find((backend) => backend.id === id) ?? null,
+      active: () => all,
+      kinds: () => all.flatMap((backend) => backend.kinds().map((kind) => ({ kind, backend }))),
+    },
+    general: async () => ({ perThreadLimit: null, enrol: false, defaultKind: "linux", sizes: {}, spares: {} }),
+    notify: () => {},
+    thread: async () => ({ state: "live", said: "the test's own" }),
+    logError: () => {},
+  });
+  const large = await ready(boxes, await boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", size: { preset: "large" } }));
+  assert.equal(large.backend, "big", "the small backend's refusal passes the box on");
+  await assert.rejects(boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", size: { cores: 12 } }), (error: unknown) => {
+    assert.ok(error instanceof BoxError);
+    assert.equal(error.code, "invalid_size");
+    assert.equal(error.message, "The fake host makes guests of at most 4 cores, 8 GiB memory and 64 GiB disk. The fake host makes guests of at most 8 cores, 16 GiB memory and 128 GiB disk.");
+    return true;
+  });
+  for (const box of await boxes.list(THREAD)) await boxes.release(THREAD, box.id, "the test asked");
+  await boxes.idle();
+});
+
 test("capacity is told each pending box's kind and size, and a box recorded before sizes counts at its kind's default (028)", async () => {
   const world = setup();
   const asked: { size: MachineSize; pending: readonly { kind: string; size: MachineSize }[] }[] = [];
@@ -2291,6 +2323,20 @@ test("a spare gives its room to a thread's box that finds none, and comes back o
   await world.boxes.idle();
   assert.equal((await world.boxes.list(SPARES))[0]?.enrol.state, "enrolled");
   assert.deepEqual(world.errors, []);
+});
+
+test("a spare gives no room to a box larger than its backend can ever hold (#1572)", async () => {
+  const logs: string[] = [];
+  const world = setup({ maxGuests: 2, largest: { cores: 4, memoryMiB: 8 * GiB, diskGiB: 64 } }, { log: (line) => logs.push(line) });
+  world.backend.saysLargestItHolds = true;
+  world.general = { ...world.general, spares: { linux: 1 } };
+  await world.boxes.keepSpares();
+  await world.boxes.idle();
+  const [spare] = await world.boxes.list(SPARES);
+  assert.equal(spare?.enrol.state, "enrolled");
+  await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux-desktop", size: { cores: 12 } }), (error: unknown) => error instanceof BoxError && error.code === "invalid_size");
+  assert.deepEqual((await world.boxes.list(SPARES)).map((box) => box.id), [spare.id], "the spare is kept");
+  assert.ok(!logs.some((line) => line.startsWith("Releasing spare box")), logs.join("\n"));
 });
 
 test("a claimed spare's guest is relabelled for its new owner, and renamed when its name changes (036)", async () => {
