@@ -100,8 +100,9 @@ import {
   type SharedHosts,
   type SlotKind,
 } from "./device-host.ts";
+import { priceFromMeter } from "./box-charges.ts";
 import { chooseResize, chooseSize, defaultSize, describeSize, formatMiB, kindSizes, sameMachineSize, sameSize, type SizeRequest } from "./sizes.ts";
-import { BY_OUTSIDE, EVENT_WORDS_BYTES, POWER_OF_KIND, UNKNOWN_ACTOR, byBbBox, openStop, utf8Prefix, type Actor, type BoxEvent, type BoxEventKind, type BoxLog, type TransferredAway, type Observation } from "./box-log.ts";
+import { BY_OUTSIDE, EVENT_WORDS_BYTES, POWER_OF_KIND, UNKNOWN_ACTOR, byBbBox, openStop, utf8Prefix, type Actor, type BoxEvent, type BoxEventKind, type BoxLog, type BoxPrice, type TransferredAway, type Observation } from "./box-log.ts";
 import { factSize, madeFacts, powerOfState, type Asker } from "./box-stats.ts";
 import { POWER_CHECK_GAP_MS } from "./reach.ts";
 import { forkCapacityWords } from "./snapshot-refusals.ts";
@@ -1484,6 +1485,15 @@ export class Boxes {
     }
   }
 
+  #priceOf(box: Pick<BoxRecord, "backend" | "kind" | "size">, size: MachineSize | null | undefined = box.size): BoxPrice | null {
+    try {
+      return priceFromMeter(this.#deps.backends.get(box.backend), box.kind, size);
+    } catch (error) {
+      this.#deps.logError("price a box for box stats", error);
+      return null;
+    }
+  }
+
   #openStop(box: BoxRecord): BoxEvent | null {
     const events = this.#deps.events;
     if (!events) return null;
@@ -2007,7 +2017,7 @@ export class Boxes {
         };
         await this.#deps.kv.set(indexKey(box.id), box.threadId);
         const written = await this.#write(box);
-        this.#event(written, "made", who, { at: createdAt, power: "running", facts: madeFacts(written, "cold", await asking) });
+        this.#event(written, "made", who, { at: createdAt, power: "running", facts: madeFacts(written, "cold", await asking, { price: this.#priceOf(written) }) });
         return { box: written, claimed: null };
       }),
     );
@@ -2125,7 +2135,7 @@ export class Boxes {
         };
         await this.#deps.kv.set(indexKey(record.id), record.threadId);
         const written = await this.#write(record);
-        this.#event(written, "made", request.who, { at: createdAt, words: forkedFromWords(request.origin), power: "running", facts: madeFacts(written, "fork", await asker) });
+        this.#event(written, "made", request.who, { at: createdAt, words: forkedFromWords(request.origin), power: "running", facts: madeFacts(written, "fork", await asker, { price: this.#priceOf(written) }) });
         return written;
       }),
     );
@@ -2198,7 +2208,7 @@ export class Boxes {
           const claimedAt = this.#now();
           void this.#chain(box.id, async () => {
             const asker = await input.asking;
-            this.#event(box, "made", input.who ?? UNKNOWN_ACTOR, { at: claimedAt, words: `Claimed from ${PRODUCT}'s spare boxes, as ${spare.name}.`, power: powerOfState(box.state), facts: madeFacts(box, "spare", asker, { waitedMs: ms }) });
+            this.#event(box, "made", input.who ?? UNKNOWN_ACTOR, { at: claimedAt, words: `Claimed from ${PRODUCT}'s spare boxes, as ${spare.name}.`, power: powerOfState(box.state), facts: madeFacts(box, "spare", asker, { waitedMs: ms, price: this.#priceOf(box) }) });
             if (box.state === "ready") this.#event(box, "ready", UNKNOWN_ACTOR, { at: claimedAt });
           });
           await this.#deps.kv.delete(recordKey(SPARES, box.id));
@@ -3992,7 +4002,7 @@ export class Boxes {
       try {
         const guest = await backend.resize!(current.guest!, kind, target, { restart, ...(gpuChanges ? { agreed: checked ?? plan.gpu ?? null } : {}), ...(installs ? { installUserspace, restarting: restartBegins } : {}) }, working);
         const ranInstall = steps as UserspaceSteps | null;
-        this.#event(current, "resized", who, { power: running ? "running" : "stopped", facts: { size: factSize(withGpu(guest.size ?? to, to.gpu)) }, parts: changedParts(from, guest.size ?? to), words: `From ${sizeAndGpuWords(from, gpuChanges)} to ${sizeAndGpuWords(withGpu(guest.size ?? to, to.gpu), gpuChanges)}${ranInstall ? `, with NVIDIA's userspace ${installs} installed first` : ""}.` });
+        this.#event(current, "resized", who, { power: running ? "running" : "stopped", facts: { size: factSize(withGpu(guest.size ?? to, to.gpu)), price: this.#priceOf(current, guest.size ?? to) }, parts: changedParts(from, guest.size ?? to), words: `From ${sizeAndGpuWords(from, gpuChanges)} to ${sizeAndGpuWords(withGpu(guest.size ?? to, to.gpu), gpuChanges)}${ranInstall ? `, with NVIDIA's userspace ${installs} installed first` : ""}.` });
         let done = await this.update(current, (latest) => ({
           guest: { ...guest, facts: guest.facts ?? latest.guest?.facts },
           size: gpuChanges ? target : withRecordedGpu(to, latest.size),

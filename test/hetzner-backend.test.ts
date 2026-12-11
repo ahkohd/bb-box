@@ -2,7 +2,8 @@ import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AcquireHooks, BoxIdentity, MachineSize, Guest, ReleaseHooks } from "../src/backends/types.ts";
-import { billedThisMonth, nextHourOf, spentThisMonth } from "../src/backends/hetzner/spend.ts";
+import { billedBetween, billedThisMonth, nextHourOf, spentThisMonth } from "../src/backends/hetzner/spend.ts";
+import { MemoryStorage } from "./helpers.ts";
 import { FAKE_HETZNER_TOKEN } from "./fake-hetzner.ts";
 import { hetznerConfig, hetznerWorld } from "./fake-hetzner-world.ts";
 
@@ -284,4 +285,48 @@ test("two installs on one project make hosts of their own and leave each other's
   assert.equal(await other.power(theirs, signal()), "running");
   await other.release(theirs, releasing, signal());
   await mine.release(my, releasing, signal());
+});
+
+test("a host's charge for a day is its started hours that day, and its days add up to the month's bill, capped at the monthly price (115)", () => {
+  const price = { hourly: 0.1, monthly: 50 };
+  const day = (month: number, date: number) => [Date.UTC(2026, month, date), Date.UTC(2026, month, date + 1)] as const;
+  const allMonth = { hostId: "a", startedAtMs: Date.UTC(2026, 9, 1), endedAtMs: null };
+  assert.ok(Math.abs(billedBetween(allMonth, price, ...day(9, 1)) - 2.4) < 1e-9, "24 hours at EUR 0.10");
+  assert.ok(Math.abs(billedBetween(allMonth, price, ...day(9, 21)) - 2) < 1e-9, "20 days are EUR 48.00, so the 21st reaches the EUR 50.00 cap after 20 hours");
+  assert.equal(billedBetween(allMonth, price, ...day(9, 22)), 0, "nothing past the cap");
+  assert.ok(Math.abs(billedBetween(allMonth, price, ...day(10, 1)) - 2.4) < 1e-9, "a new month starts again");
+  let october = 0;
+  for (let date = 1; date <= 31; date++) october += billedBetween(allMonth, price, ...day(9, date));
+  assert.ok(Math.abs(october - billedThisMonth(allMonth, price, Date.UTC(2026, 9, 31, 23, 59))) < 1e-9);
+  const acrossMidnight = { hostId: "b", startedAtMs: Date.UTC(2026, 9, 1, 23, 30), endedAtMs: Date.UTC(2026, 9, 2, 0, 30) };
+  assert.equal(billedBetween(acrossMidnight, price, ...day(9, 1)), 0.1, "the started hour counts on the day it started");
+  assert.equal(billedBetween(acrossMidnight, price, ...day(9, 2)), 0, "and once");
+});
+
+test("box stats read each day's host hours from the billed records, at the day's price, and a build host is not shared among boxes (115)", async () => {
+  const { api, backend } = hetznerWorld();
+  const storage = new MemoryStorage();
+  const hetzner = backend(hetznerConfig(), storage);
+  const dayStart = Date.parse("2026-10-22T00:00:00Z");
+  const dayEnd = Date.parse("2026-10-23T00:00:00Z");
+  await storage.set("billed:build01", { hostId: "build01", startedAtMs: Date.parse("2026-10-22T01:00:00Z"), endedAtMs: Date.parse("2026-10-22T01:40:00Z"), serverType: "cpx42", heldBoxes: false });
+  const guest = await hetzner.acquire(identity(), null, hooks().value, signal());
+  api.advanceClock(90 * 60_000);
+  const hourly = 0.1114 + 0.0008;
+  const sofar = await hetzner.meter.chargesForTheDay!(dayStart, api.now, signal());
+  assert.deepEqual(
+    sofar.map((each) => [Math.round(each.amount * 10_000) / 10_000, each.currency, each.sharedAmongTheDaysBoxes]),
+    [
+      [hourly, "EUR", false],
+      [Math.round(2 * hourly * 10_000) / 10_000, "EUR", true],
+    ],
+    "the build's one started hour is not shared; the box host's 90 minutes are 2 started hours of cpx42 with its IPv4, EUR 0.2244",
+  );
+  await hetzner.release(guest, releasing, signal());
+  api.advanceClock(31 * 60_000);
+  await hetzner.maintain(signal());
+  assert.equal(api.servers.size, 0, "the idle host is deleted, and its billed record kept");
+  const day = await hetzner.meter.chargesForTheDay!(dayStart, dayEnd, signal());
+  assert.ok(Math.abs(day.filter((each) => each.sharedAmongTheDaysBoxes).reduce((sum, each) => sum + each.amount, 0) - 3 * hourly) < 1e-9, "from 10:00 to 12:01 is 3 started hours, EUR 0.3366");
+  assert.deepEqual(await hetzner.meter.chargesForTheDay!(dayEnd, dayEnd + 86_400_000, signal()), [], "nothing the next day");
 });

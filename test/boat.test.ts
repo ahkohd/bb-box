@@ -1205,3 +1205,16 @@ test("boat's template sets its base image's own Claude Code, Codex and Pi aside,
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("box stats price a boat box at its size's list price while it runs, by the second, and a box on the free trial as not billed (115)", async () => {
+  const paid = setup();
+  paid.fake.tier = "standard";
+  assert.deepEqual(paid.backend.meter.price!("linux", SMALL), { is: "priced", perHour: 0.018, currency: "USD", bills: "running", rounds: "second" }, "before the plan is read, the list price");
+  await paid.backend.capacity("linux", SMALL, [], signal());
+  assert.deepEqual(paid.backend.meter.price!("linux", { cores: 4, memoryMiB: 8192, diskGiB: null }), { is: "priced", perHour: 0.036, currency: "USD", bills: "running", rounds: "second" }, "4 cores and 8 GB is the default size, $0.036 an hour");
+  const trial = setup();
+  await trial.backend.capacity("linux", SMALL, [], signal());
+  assert.deepEqual(trial.backend.meter.price!("linux", SMALL), { is: "not-billed", bills: "running", why: "boat.dev's free trial" });
+  assert.equal(trial.backend.meter.chargesForTheDay, undefined, "template builds are not read, and the estimate says so");
+  assert.match(trial.backend.meter.howEstimated, /template builds, which BB Box cannot read/);
+});

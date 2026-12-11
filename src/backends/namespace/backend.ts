@@ -44,6 +44,7 @@ import {
   type Started,
   type TaskOutcome,
   type TaskRef,
+  type BoxMeter,
 } from "../types.ts";
 import { MacProbeCache, PROBE_TIMEOUT_MS, capabilityCheck, capabilityWords, eachKindOfMacWords, macsVary, measuredByOlderProbe, type MacReport } from "../../core/mac-capabilities.ts";
 import { NamespaceMacReports } from "./mac-reports.ts";
@@ -51,7 +52,8 @@ import { NAMESPACE_HOST_ROLE, NamespaceHosts, namespaceSlotOf } from "./ios-host
 import { NAMESPACE_IOS_HOSTS_DEFAULTS } from "./config.ts";
 import { setupDir } from "../setup-dir.ts";
 import { NamespaceApi, NamespaceError, type Instance, type InstanceShape, type NamespaceFetch, type PlatformConcurrency } from "./api.ts";
-import type { MacShape, NamespaceConfig, NamespaceKind } from "./config.ts";
+import type { MacShape, MachinePrice, NamespaceConfig, NamespaceKind } from "./config.ts";
+import type { BoxPrice } from "../../core/box-log.ts";
 import { LINUX_IMAGE_TARGETS, LinuxImages, type LinuxImageDeps } from "./linux-images.ts";
 import { NamespaceLinux, isLinuxKind, linuxShapeFor, namespaceOffer, snapshotStorageOnMachine, withMachineDeadline } from "./linux.ts";
 import { containerName, type DockerBackend } from "../docker/backend.ts";
@@ -263,6 +265,16 @@ function memoryWords(memoryMiB: number): string {
   return `${formatMiB(memoryMiB)} of memory`;
 }
 
+export const NAMESPACE_COST_ESTIMATE = `each machine by the minute while it exists, stopped or not, at the price a machine hour set for its shape in this backend's settings. iOS boxes on a shared Mac count as unpriced.`;
+
+export function namespacePrice(kind: string, size: MachineSize, prices: readonly MachinePrice[]): BoxPrice {
+  const os = isLinuxKind(kind) ? "linux" : kind.startsWith("macos") ? "macos" : null;
+  const shape = os === "linux" ? linuxShapeFor(size) : os === "macos" ? macShapeFor(size) : null;
+  const price = shape ? prices.find((each) => each.os === os && each.cores === shape.cores && each.memoryGB === shape.memoryGB) : undefined;
+  if (!price) return { is: "unpriced", bills: "existing" };
+  return { is: "priced", perHour: price.dollarsAnHour, currency: "USD", bills: "existing", rounds: "minute" };
+}
+
 function macWords(shape: MacShape): string {
   return `${shape.cores}x${shape.memoryGB} Mac, with ${shape.cores} cores, ${memoryWords(shape.memoryGB * MIB_PER_GB)} and ${macDiskGiB(shape)} GiB of disk`;
 }
@@ -364,6 +376,7 @@ export class NamespaceBackend implements Backend {
   readonly id: string;
   readonly label: string;
   readonly nature = "virtual" as const;
+  readonly meter: BoxMeter = { price: (kind, size) => namespacePrice(kind, size, this.#config.machinePrices ?? []), howEstimated: NAMESPACE_COST_ESTIMATE };
   readonly #config: NamespaceConfig;
   readonly #context: BackendContext;
   readonly #options: NamespaceBackendOptions;

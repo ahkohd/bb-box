@@ -50,7 +50,7 @@ function measured(startsPerLife: number): { bytesPerLife: number; spansPerLife: 
         thread,
         project: `${idOf("", 8, n % 31)}-${idOf("", 4, n % 37)}-${idOf("", 4, n % 41)}-${idOf("", 12, n % 43)}`,
         from: "cold",
-        price: { perHour: 0.12, currency: "USD", bills: "running", rounds: "second" },
+        price: { is: "priced", perHour: 0.12, currency: "USD", bills: "running", rounds: "second" },
         provider: "claude-code",
         model: "claude-opus-5-5",
       };

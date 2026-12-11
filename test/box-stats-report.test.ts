@@ -151,7 +151,7 @@ test("stats count a spare as made for the spares and a claim as made from a spar
   assert.deepEqual(totals.ready.cold, { count: 2, medianSeconds: 40, p90Seconds: 60 });
   assert.deepEqual(totals.ready.spare, { count: 1, medianSeconds: 3, p90Seconds: 3 });
   assert.deepEqual(totals.cost, []);
-  assert.equal("unpricedHours" in totals, false);
+  assert.deepEqual([totals.unpricedHours, totals.notBilledHours], [0, 0]);
   const spares = report.holders.find((each) => each.holder === "spares")!.totals;
   assert.deepEqual([spares.made, spares.from.cold, spares.ready.cold?.medianSeconds], [1, 1, 20]);
   assert.equal(report.history.startsAt, "2026-12-01T09:00:00.000Z");
@@ -171,11 +171,11 @@ test("bb box stats defaults to the last 30 days by day, takes names for backends
   await assert.rejects(boxStats(sources, { since: "last week" }), /--since takes a date as YYYY-MM-DD/);
   const text = statsText(report);
   assert.match(text, /^Box stats from 11 November 2026 to 10 December 2026, by day\. Days are in Europe\/London\.$/m);
-  assert.match(text, /^Thread boxes\nDay +Made +Failed +Box hours +Most at once +Median ready \(new, spare\) +Cost$/m);
+  assert.match(text, /^Thread boxes\nDay +Made +Failed +Box hours +Most at once +Median ready \(new, spare\) +Estimated cost$/m);
   assert.match(text, /^9 December 2026 +1 +0 +14\.0 +1 +30 s, - +-$/m);
   assert.match(text, /^All time +1 +0 +26\.0 +1 +30 s, - +-$/m);
   assert.match(text, /^Most running at once, across all three$/m);
-  assert.match(text, /History starts on 9 December 2026\.\nCost is not counted yet\.$/);
+  assert.match(text, /History starts on 9 December 2026\.\n\nCost is an estimate before VAT, in each backend's own currency\. .*\nNo backend in these stats has a bill BB Box can see, so no cost is counted\.$/);
 });
 
 test("bb box stats keeps a spare's claim time to the millisecond and names a group as people see it (115)", async () => {
