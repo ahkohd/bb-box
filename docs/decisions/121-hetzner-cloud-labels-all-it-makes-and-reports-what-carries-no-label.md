@@ -1,8 +1,8 @@
-# 119. Hetzner Cloud labels all it makes and reports what carries no label
+# 121. Hetzner Cloud labels all it makes and reports what carries no label
 
 Status: Accepted  
 Date: 2026-12-11  
-Extends: [055](055-cloud-boxes-run-on-cloud-hosts-first-and-a-cloud-vm-per-box-later.md) and [118](118-hetzner-cloud-backs-off-at-the-account-limit-and-builds-host-images-only-when-wanted.md)
+Extends: [055](055-cloud-boxes-run-on-cloud-hosts-first-and-a-cloud-vm-per-box-later.md) and [120](120-hetzner-cloud-backs-off-at-the-account-limit-and-builds-host-images-only-when-wanted.md)
 
 ## Context
 

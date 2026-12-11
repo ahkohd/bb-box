@@ -12,7 +12,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { z } from "zod";
-import { ASK_TO_RELEASE_USERS_MACHINE, BoxError, ChangedHands, OPERATOR, SPARES, USERS_MACHINE_WARNING, describeErrorForAgent, errorForAgent, isAcquiring, usersMachineRefusal, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
+import { ONLY_THE_USER_RELEASES, ONLY_THE_USER_RELEASES_USERS_MACHINE, BoxError, ChangedHands, OPERATOR, SPARES, USERS_MACHINE_WARNING, describeErrorForAgent, errorForAgent, isAcquiring, usersMachineRefusal, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
 import { NONE_SERVES_THREAD } from "../core/reserved.ts";
 import { boxFileSum, readStream, settlePart, writePart, type FileSum } from "../core/copy.ts";
 import { SCAN_SCRIPT, draftImage } from "../core/draft.ts";
@@ -79,12 +79,14 @@ const HINTS: Record<BoxErrorCode, string> = {
   invalid_value: "Give a value within what this names.",
 };
 
-const RECEIVER_FULL_HINT = "Ask the user.";
-
 const REFUSAL_DIRECTS = /\b(?:Ask for|ask the user|ask the person|Fork it|Keep the GPU|Try again later|Start it again later|Leave gpu out)\b/;
 
-function refusalDirects(said: string): boolean {
-  return REFUSAL_DIRECTS.test(said);
+function refusalTakesNoHint(said: string): boolean {
+  return REFUSAL_DIRECTS.test(said) || refusesUsersMachine(said);
+}
+
+function refusesUsersMachine(said: string): boolean {
+  return said.includes(ONLY_THE_USER_RELEASES);
 }
 
 export function agentErrorText(error: unknown, action: string, hint: string): string {
@@ -93,7 +95,7 @@ export function agentErrorText(error: unknown, action: string, hint: string): st
 }
 
 export function withHint(said: string, hint: string): string {
-  return `${said}${refusalDirects(said) ? "" : next(hint)}`;
+  return `${said}${refusalTakesNoHint(said) ? "" : next(hint)}`;
 }
 
 export function failure(error: unknown, action: string): PluginAgentToolResult {
@@ -143,7 +145,7 @@ function releaseOr(box: BoxRecord, words: string): string[] {
 }
 
 function releaseDeadOr(box: BoxRecord, words: string): string[] {
-  return box.usersMachine ? [ASK_TO_RELEASE_USERS_MACHINE] : [words];
+  return box.usersMachine ? [ONLY_THE_USER_RELEASES_USERS_MACHINE] : [words];
 }
 
 function runText(box: BoxRecord, result: RunResult): string {
@@ -1323,7 +1325,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
 
   registerTool({
     name: "box_release",
-    description: "Release a box you no longer need. Its disk and everything on it are deleted. Copy out anything you want to keep first. Refused for one of the user's machines transferred to this thread: ask the user.",
+    description: "Release a box you no longer need. Its disk and everything on it are deleted. Copy out anything you want to keep first. Refused for one of the user's machines transferred to this thread, which only the user releases.",
     presentation: { label: { pending: "Releasing a box", completed: "Released a box" } },
     parameters: z.object({ box: boxParam }),
     async execute({ box: ref }, { threadId }) {
@@ -1347,7 +1349,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
   registerTool({
     name: "box_transfer",
     description:
-      "Transfer one of this thread's boxes to another thread, or to the user's own machines with to \"machines\", as it is: its disk, running processes, snapshots and BB machine stay, and commands still running in it go on. The box then follows the receiving thread: that thread is told it holds the box, and the box is released when that thread is archived or deleted, unless it is transferred back first. This thread can no longer use it, and archiving this thread does nothing to it. A box on the user's machines is released by no thread ending. Refused for a spare, this thread's own BB machine, a box being released, gone or failed, a box with BB Box work in progress on it, a receiving thread that is archived, deleted, missing or at its box limit, and a thread in a project the box's backend does not serve.",
+      "Transfer one of this thread's boxes to another thread, or to the user's own machines with to \"machines\", as it is: its disk, running processes, snapshots and BB machine stay, and commands still running in it go on. The box then follows the receiving thread: that thread is told it holds the box, and the box is released when that thread is archived or deleted. This thread can no longer use it, and archiving this thread does nothing to it. A box on the user's machines is released by no thread ending. Refused for a spare, this thread's own BB machine, a box being released, gone or failed, a box with BB Box work in progress on it, a receiving thread that is archived, deleted, missing or at its box limit, and a thread in a project the box's backend does not serve.",
     presentation: { label: { pending: "Transferring a box", completed: "Transferred a box" } },
     parameters: z.object({
       box: boxParam,
@@ -1357,10 +1359,9 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
       try {
         const id = thread(threadId);
         const answer = await boxes.transfer(id, ref, to === TO_YOUR_MACHINES ? OPERATOR : to, byAgent(id));
-        return `${transferWords(answer, "agent")}${next("Carry on without it. Call box_acquire if this thread needs another box.")}`;
+        return transferWords(answer, "agent");
       } catch (error) {
-        if (error instanceof BoxError && error.code === "limit_reached") return { content: [{ type: "text", text: agentErrorText(error, "Transferring the box", RECEIVER_FULL_HINT) }], isError: true };
-        if (error instanceof BoxError && error.code === "invalid_value") return { content: [{ type: "text", text: describeErrorForAgent(error, "Transferring the box") }], isError: true };
+        if (error instanceof BoxError) return { content: [{ type: "text", text: describeErrorForAgent(error, "Transferring the box") }], isError: true };
         return failure(error, "Transferring the box");
       }
     },

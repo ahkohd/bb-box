@@ -115,12 +115,14 @@ which records still stand as written. The current design as a whole is in
 | [108](108-proxmox-lxc-boxes-get-swap-in-proportion-to-their-memory.md) | Proxmox LXC boxes get swap in proportion to their memory | Accepted |
 | [109](109-proxmox-lxc-reclaims-idle-page-cache-through-cgroup-memory-reclaim.md) | Proxmox LXC reclaims cold page cache from idle containers through cgroup memory.reclaim | Accepted |
 | [110](110-windows-boot-address-runs-at-normal-priority-without-wmi-or-dad.md) | Windows boot address runs at normal priority without WMI or DAD | Accepted; extends 039 and 054 |
-| [111](111-a-box-can-change-hands-between-threads-and-your-machines.md) | A box can change hands between threads and your machines | Accepted; extends 036 |
+| [111](111-a-box-can-change-hands-between-threads-and-your-machines.md) | A box can change hands between threads and your machines | Accepted; extends 036; partly superseded by 119 |
 | [112](112-an-image-is-due-12-hours-before-its-interval-ends.md) | An image is due 12 hours before its interval ends | Accepted; partly supersedes 049 |
 | [113](113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md) | Harness CLIs are installed under the box user in their updaters' own layouts | Accepted; extends 049 and 054 |
 | [114](114-a-boat-sandbox-that-failed-reads-as-stopped.md) | A boat.dev sandbox that failed reads as stopped | Accepted; supersedes 068's `unknown` power for boat's `error` state |
-| [115](115-box-stats-come-from-a-lasting-roll-up-of-the-box-log.md) | Box stats come from a lasting roll-up of the box log | Accepted; extends 069 and 111; first build in [115 results](115-results.md) |
+| [115](115-box-stats-come-from-a-lasting-roll-up-of-the-box-log.md) | Box stats come from a lasting roll-up of the box log | Accepted; extends 069 and 111; extended by 118; first build in [115 results](115-results.md) |
 | [116](116-failed-and-gone-boxes-go-an-hour-after-they-end.md) | Failed and gone boxes go an hour after they end | Accepted; extends 069 and 115 |
 | [117](117-a-refreshed-windows-image-removes-superseded-components.md) | A refreshed Windows image removes superseded components | Accepted; extends 054 |
-| [118](118-hetzner-cloud-backs-off-at-the-account-limit-and-builds-host-images-only-when-wanted.md) | Hetzner Cloud backs off at the account's limit and builds host images only when wanted | Accepted; extends 055 |
-| [119](119-hetzner-cloud-labels-all-it-makes-and-reports-what-carries-no-label.md) | Hetzner Cloud labels all it makes and reports what carries no label | Accepted; extends 055 and 118 |
+| [118](118-charges-not-shared-to-any-box-are-shown-by-backend-apart-from-the-holders.md) | Charges not shared to any box are shown by backend, apart from the holders | Accepted; extends 115; built in [118 results](118-results.md) |
+| [119](119-what-an-agent-reads-about-a-transfer-says-what-is-and-what-is-refused.md) | What an agent reads about a transfer says what is, and what is refused | Accepted; partly supersedes 111 |
+| [120](120-hetzner-cloud-backs-off-at-the-account-limit-and-builds-host-images-only-when-wanted.md) | Hetzner Cloud backs off at the account's limit and builds host images only when wanted | Accepted; extends 055 |
+| [121](121-hetzner-cloud-labels-all-it-makes-and-reports-what-carries-no-label.md) | Hetzner Cloud labels all it makes and reports what carries no label | Accepted; extends 055 and 120 |

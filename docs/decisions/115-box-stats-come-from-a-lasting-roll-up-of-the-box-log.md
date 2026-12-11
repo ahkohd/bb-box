@@ -2,7 +2,8 @@
 
 Status: Accepted  
 Date: 2026-12-10  
-Extends: [069](069-boxes-page.md), [111](111-a-box-can-change-hands-between-threads-and-your-machines.md)
+Extends: [069](069-boxes-page.md), [111](111-a-box-can-change-hands-between-threads-and-your-machines.md)  
+Extended by [118](118-charges-not-shared-to-any-box-are-shown-by-backend-apart-from-the-holders.md): grouped by backend, charges not shared to any box are shown for each period and backend in a table of their own, which replaces their last line
 
 ## Context
 

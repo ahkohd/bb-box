@@ -442,7 +442,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             }),
         }),
         transfer: cliCommand({
-          summary: "Transfer a thread's box, or with --machine one of your machines, to another thread or to your machines. The box stays as it is, with its disk, processes, snapshots and BB machine. It then follows the thread that received it, and is released when that thread is archived or deleted, unless it is transferred back first.",
+          summary: "Transfer a thread's box, or with --machine one of your machines, to another thread or to your machines. The box stays as it is, with its disk, processes, snapshots and BB machine. It then follows the thread that received it, and is released when that thread is archived or deleted.",
           positionals: boxPositional,
           options: {
             ...threadOption,
