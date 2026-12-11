@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setupDir } from "../backends/setup-dir.ts";
@@ -12,9 +13,9 @@ export type MovingOs = Extract<GuestOs, "linux" | "windows">;
 
 export const TOOL_NAMES: Readonly<Record<HomeTool, string>> = { "claude-code": "Claude Code", codex: "Codex", pi: "Pi" };
 
-export type HomeCopy = "kept" | "installed" | "would-install" | "busy" | "failed";
+export type HomeCopy = "kept" | "installed" | "would-install" | "moved" | "would-move" | "busy" | "failed";
 
-export type OldPartState = "removed" | "would-remove" | "in-use";
+export type OldPartState = "removed" | "would-remove" | "in-use" | "left";
 
 export interface Runner {
   readonly pid: number;
@@ -25,6 +26,15 @@ export interface OldPart {
   readonly path: string;
   readonly state: OldPartState;
   readonly by: Runner | null;
+  readonly shared: boolean;
+}
+
+export type NpmSettingKind = "prefix" | "path";
+
+export interface NpmSetting {
+  readonly kind: NpmSettingKind;
+  readonly path: string;
+  readonly changed: boolean;
 }
 
 export interface ToolMove {
@@ -36,11 +46,18 @@ export interface ToolMove {
   readonly by: Runner | null;
   readonly shadows: readonly OldPart[];
   readonly old: readonly OldPart[];
+  readonly settings: readonly NpmSetting[];
 }
 
 export interface OldTools {
   readonly tools: readonly HomeTool[];
+  readonly sharedNpm?: boolean;
   readonly at: number;
+}
+
+export interface OldToolsReading {
+  readonly tools: readonly HomeTool[];
+  readonly sharedNpm: boolean;
 }
 
 export const MOVE_TIMEOUT_MS = 20 * 60_000;
@@ -50,10 +67,12 @@ export const OLD_TOOLS_READS_AT_ONCE = 4;
 
 const MOVE_DONE = "moved tools read";
 const READ_DONE = "tools read";
-const LINUX_DIR = ".cache/bb-box/move-tools";
-const WINDOWS_DIR = "C:\\bb-box\\move-tools";
+const LINUX_RUNS = ".cache/bb-box/move-tools";
+const WINDOWS_RUNS = "C:\\bb-box\\move-tools";
 const LINUX_PREFIX = "/opt/bb-box-tools";
 const LINUX_BINDIR = "/usr/local/bin";
+const SHARED_NPM_PACKAGES = ["@earendil-works/pi-coding-agent"];
+const SHARED_NPM = "shared npm";
 const WINDOWS_MACHINE_COPIES = "C:\\Program Files\\bb-box-tools";
 const WINDOWS_FOLDER_OF: Readonly<Record<HomeTool, string>> = { "claude-code": "claude", codex: "codex", pi: "pi" };
 
@@ -65,31 +84,42 @@ function isHomeTool(name: string): name is HomeTool {
   return (HOME_TOOLS as readonly string[]).includes(name);
 }
 
-export function moveFiles(os: MovingOs, arch: Arch, root: string = setupDir()): readonly (readonly [string, string])[] {
+export function newMoveRun(): string {
+  return randomBytes(6).toString("hex");
+}
+
+function runDir(os: MovingOs, run: string): string {
+  return os === "linux" ? `${LINUX_RUNS}/${run}` : `${WINDOWS_RUNS}\\${run}`;
+}
+
+export function moveFiles(os: MovingOs, arch: Arch, run: string, root: string = setupDir()): readonly (readonly [string, string])[] {
+  const dir = runDir(os, run);
   if (os === "linux") {
     const guest = join(root, "proxmox-lxc", "template", "guest");
     return [
-      [`${LINUX_DIR}/move-home-tools.sh`, readFileSync(join(guest, "move-home-tools.sh"), "utf8")],
-      [`${LINUX_DIR}/install-home-tools.sh`, readFileSync(join(guest, "install-home-tools.sh"), "utf8")],
-      [`${LINUX_DIR}/pins.json`, readFileSync(join(root, "proxmox-lxc", "template", "pins.json"), "utf8")],
+      [`${dir}/move-home-tools.sh`, readFileSync(join(guest, "move-home-tools.sh"), "utf8")],
+      [`${dir}/install-home-tools.sh`, readFileSync(join(guest, "install-home-tools.sh"), "utf8")],
+      [`${dir}/npm-global-path.sh`, readFileSync(join(guest, "npm-global-path.sh"), "utf8")],
+      [`${dir}/pins.json`, readFileSync(join(root, "proxmox-lxc", "template", "pins.json"), "utf8")],
     ];
   }
   const pins = JSON.parse(readFileSync(join(root, "windows", "pins.json"), "utf8")) as { tools: { name: string; arch: string }[] };
   const tools = pins.tools.filter((pin) => pin.arch === arch && isHomeTool(pin.name));
   return [
-    [`${WINDOWS_DIR}\\move-home-tools.ps1`, readFileSync(join(root, "windows", "move-home-tools.ps1"), "utf8")],
-    [`${WINDOWS_DIR}\\home-tools.ps1`, readFileSync(join(root, "windows", "home-tools.ps1"), "utf8")],
-    [`${WINDOWS_DIR}\\pins.json`, `${JSON.stringify({ tools }, null, 2)}\n`],
+    [`${dir}\\move-home-tools.ps1`, readFileSync(join(root, "windows", "move-home-tools.ps1"), "utf8")],
+    [`${dir}\\home-tools.ps1`, readFileSync(join(root, "windows", "home-tools.ps1"), "utf8")],
+    [`${dir}\\pins.json`, `${JSON.stringify({ tools }, null, 2)}\n`],
   ];
 }
 
-export function moveCommand(os: MovingOs, check: boolean): string {
+export function moveCommand(os: MovingOs, check: boolean, run: string): string {
   const mode = check ? "check" : "move";
+  const dir = runDir(os, run);
   if (os === "linux") {
-    const run = `bash "$d/move-home-tools.sh" ${mode} "$d/pins.json" "$u"`;
-    return `d="$HOME/${LINUX_DIR}"; u=$(id -un); if [ "$(id -u)" = 0 ]; then ${run}; else sudo -n ${run}; fi; c=$?; rm -rf "$d"; exit $c`;
+    const script = `bash "$d/move-home-tools.sh" ${mode} "$d/pins.json" "$u"`;
+    return `d="$HOME/${dir}"; u=$(id -un); if [ "$(id -u)" = 0 ]; then ${script}; else sudo -n ${script}; fi; c=$?; rm -rf "$d"; exit $c`;
   }
-  return `try { & '${WINDOWS_DIR}\\move-home-tools.ps1' -Mode ${mode} -Pins '${WINDOWS_DIR}\\pins.json' } finally { Remove-Item -LiteralPath '${WINDOWS_DIR}' -Recurse -Force -ErrorAction SilentlyContinue }`;
+  return `try { & '${dir}\\move-home-tools.ps1' -Mode ${mode} -Pins '${dir}\\pins.json' } finally { Remove-Item -LiteralPath '${dir}' -Recurse -Force -ErrorAction SilentlyContinue }`;
 }
 
 function runnerOf(pid: string | undefined, program: string | undefined): Runner | null {
@@ -97,8 +127,11 @@ function runnerOf(pid: string | undefined, program: string | undefined): Runner 
   return Number.isInteger(id) && id > 0 ? { pid: id, program: program?.trim() || "?" } : null;
 }
 
-const HOME_COPIES = new Set<string>(["kept", "installed", "would-install", "busy", "failed"]);
-const PART_STATES = new Set<string>(["removed", "would-remove", "in-use"]);
+const HOME_COPIES = new Set<string>(["kept", "installed", "would-install", "moved", "would-move", "busy", "failed"]);
+const PART_STATES = new Set<string>(["removed", "would-remove", "in-use", "left"]);
+const SETTING_STATES = new Set<string>(["changed", "would-change"]);
+const SETTING_KINDS = new Set<string>(["prefix", "path"]);
+const DONE_COPIES = new Set<HomeCopy>(["kept", "installed", "moved"]);
 
 export function parseMove(output: string): ToolMove[] | null {
   const lines = output.split(/\r?\n/);
@@ -119,32 +152,53 @@ export function parseMove(output: string): ToolMove[] | null {
         by: state === "busy" ? runnerOf(pid, program) : null,
         shadows: [],
         old: [],
+        settings: [],
       });
       continue;
     }
     const move = moves.get(name);
-    if (!move || !PART_STATES.has(state)) continue;
+    if (!move) continue;
+    if (type === "setting") {
+      const [kind, path] = rest;
+      if (SETTING_STATES.has(state) && kind && SETTING_KINDS.has(kind) && path) move.settings = [...move.settings, { kind: kind as NpmSettingKind, path, changed: state === "changed" }];
+      continue;
+    }
+    if (!PART_STATES.has(state)) continue;
     const [path, pid, program] = rest;
     if (!path) continue;
-    const part: OldPart = { path, state: state as OldPartState, by: state === "in-use" ? runnerOf(pid, program) : null };
-    if (type === "shadow") move.shadows = [...move.shadows, part];
-    if (type === "old") move.old = [...move.old, part];
+    const shared = type.startsWith("shared-");
+    const part: OldPart = { path, state: state as OldPartState, by: state === "in-use" ? runnerOf(pid, program) : null, shared };
+    if (type === "shadow" || type === "shared-shadow") move.shadows = [...move.shadows, part];
+    if (type === "old" || type === "shared-old") move.old = [...move.old, part];
   }
   return [...moves.values()];
 }
 
+function partsLeft(move: ToolMove, shared: boolean): boolean {
+  return [...move.shadows, ...move.old].some((part) => part.shared === shared && part.state !== "removed");
+}
+
 export function toolsLeftOld(moves: readonly ToolMove[]): HomeTool[] {
-  return moves
-    .filter((move) => (move.home !== "kept" && move.home !== "installed") || [...move.shadows, ...move.old].some((part) => part.state !== "removed"))
-    .map((move) => move.tool);
+  return moves.filter((move) => !DONE_COPIES.has(move.home) || partsLeft(move, false)).map((move) => move.tool);
+}
+
+function movesNpm(move: ToolMove): boolean {
+  return move.settings.length > 0 || [...move.shadows, ...move.old].some((part) => part.shared);
+}
+
+export function npmLeftShared(moves: readonly ToolMove[]): boolean {
+  return moves.some((move) => move.settings.some((setting) => !setting.changed) || partsLeft(move, true) || (movesNpm(move) && !DONE_COPIES.has(move.home)));
 }
 
 export function oldToolsRead(os: MovingOs): string {
   if (os === "linux") {
     const tools = HOME_TOOLS.join(" ");
+    const packages = SHARED_NPM_PACKAGES.map((name) => `"$HOME/.local/lib/node_modules/${name}"`).join(" ");
     return (
       `r=\${BB_BOX_ROOT:-}; for n in ${tools}; do for d in "$r${LINUX_PREFIX}/$n"-[0-9]*; do [ -d "$d" ] && echo "old $n"; done; ` +
-      `for l in "$r${LINUX_BINDIR}"/*; do [ -L "$l" ] || continue; case "$(readlink "$l")" in "$r${LINUX_PREFIX}/$n"-[0-9]*) echo "old $n" ;; esac; done; done; echo '${READ_DONE}'`
+      `for l in "$r${LINUX_BINDIR}"/*; do [ -L "$l" ] || continue; case "$(readlink "$l")" in "$r${LINUX_PREFIX}/$n"-[0-9]*) echo "old $n" ;; esac; done; done; ` +
+      `for d in ${packages}; do [ -e "$d" ] && echo '${SHARED_NPM}'; done; ` +
+      `for f in "$r${LINUX_PREFIX}"/node-*/etc/npmrc; do grep -qxF "prefix=$HOME/.local" "$f" 2>/dev/null && echo '${SHARED_NPM}'; done; echo '${READ_DONE}'`
     );
   }
   const pairs = HOME_TOOLS.map((tool) => `@('${tool}', '${WINDOWS_FOLDER_OF[tool]}')`).join(", ");
@@ -155,10 +209,10 @@ export function oldToolsRead(os: MovingOs): string {
   );
 }
 
-export function parseOldTools(output: string): HomeTool[] | null {
+export function parseOldTools(output: string): OldToolsReading | null {
   const lines = output.split(/\r?\n/).map((line) => line.trim());
   if (!lines.includes(READ_DONE)) return null;
-  return HOME_TOOLS.filter((tool) => lines.includes(`old ${tool}`));
+  return { tools: HOME_TOOLS.filter((tool) => lines.includes(`old ${tool}`)), sharedNpm: lines.includes(SHARED_NPM) };
 }
 
 function listWords(items: readonly string[]): string {
@@ -180,20 +234,35 @@ function toolLine(os: MovingOs, check: boolean, move: ToolMove): string {
     kept: `kept${version}, already in its updater's layout${move.where ? ` at ${move.where}` : ""}.`,
     installed: `installed${version} in the box user's home, in its updater's layout${move.where ? ` at ${move.where}` : ""}.`,
     "would-install": `would install${version} in the box user's home, in its updater's layout.`,
+    moved: `moved${version} from ~/.local, as it was, to npm's own folder${move.where ? ` at ${move.where}` : ""}.`,
+    "would-move": `would move${version} from ~/.local, as it is, to npm's own folder, ~/.npm-global.`,
     busy: `not installed: ${runnerWords(move.by)} runs from ${move.where ?? "its updater's folder"}, so ${PRODUCT} left it as it is.`,
     failed: `not installed${version}: ${(move.why ?? "").replace(/\.$/, "")}. Its old copy stays.`,
   }[move.home];
   const parts = [
+    ...move.settings.map((setting) => settingWords(setting)),
     ...move.shadows.map((part) => (part.state === "removed" ? `Removed ${shadowWords(os, part.path)}.` : `Would remove ${shadowWords(os, part.path)}.`)),
     ...move.old.map((part) =>
       part.state === "removed"
         ? `Removed the old copy ${part.path}.`
         : part.state === "would-remove"
           ? `Would remove the old copy ${part.path}.`
-          : `${check ? "Would leave" : "Left"} the old copy ${part.path}, as ${runnerWords(part.by)} runs from it.`,
+          : part.state === "left"
+            ? `Left the old copy ${part.path}, as ${PRODUCT} could not move it aside. A later run tries again.`
+            : `${check ? "Would leave" : "Left"} the old copy ${part.path}, as ${runnerWords(part.by)} runs from it.`,
     ),
   ];
   return `  ${name}: ${[home, ...parts].join(" ")}`;
+}
+
+const SETTING_WORDS: Readonly<Record<NpmSettingKind, { readonly done: string; readonly would: string }>> = {
+  prefix: { done: "Set npm's global prefix to ~/.npm-global in", would: "Would set npm's global prefix to ~/.npm-global in" },
+  path: { done: "Put ~/.npm-global/bin on the box user's PATH in", would: "Would put ~/.npm-global/bin on the box user's PATH in" },
+};
+
+function settingWords(setting: NpmSetting): string {
+  const words = SETTING_WORDS[setting.kind];
+  return `${setting.changed ? words.done : words.would} ${setting.path}.`;
 }
 
 export type MoveOwner = { readonly machine: true } | { readonly thread: string };
@@ -207,11 +276,12 @@ export function nextWords(box: string, owner: MoveOwner, check: boolean, moves: 
   if (moves.some((move) => move.home === "failed")) return `Next: fix what stopped it, then run ${again} again.`;
   const waiting = moves.some((move) => move.home === "busy" || move.old.some((part) => part.state === "in-use"));
   if (check) {
-    const todo = toolsLeftOld(moves).length > 0;
+    const todo = toolsLeftOld(moves).length > 0 || npmLeftShared(moves);
     if (!todo) return "Nothing to do: Claude Code, Codex and Pi are in their updaters' layouts.";
     return `Next: run ${again} to do it.${waiting ? " What runs from an old copy keeps running, and that copy stays until a later run finds nothing running from it." : ""}`;
   }
   if (waiting) return `Next: run ${again} again once those programs have ended, to remove what is left. Until then they keep running from their old copies.`;
+  if (moves.some((move) => move.old.some((part) => part.state === "left"))) return `Next: run ${again} again to remove what is left. BB's Update all already updates the tools.`;
   return "Next: BB's Update all, or each tool's own updater run as the box user (claude update, codex update, pi update --self), now updates them.";
 }
 

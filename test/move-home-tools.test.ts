@@ -9,9 +9,9 @@ import { userInfo } from "node:os";
 import { scopedStorage } from "../src/backends/index.ts";
 import type { Backend } from "../src/backends/types.ts";
 import { BY_COMMAND } from "../src/core/box-log.ts";
-import { Boxes, OPERATOR, type BoxRecord } from "../src/core/boxes.ts";
+import { Boxes, DISK_READINGS_CLEARED, OPERATOR, type BoxRecord, type RestoringMark } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
-import { OLD_TOOLS_READS_AT_ONCE, OLD_TOOLS_UNREAD_WAIT_MS, moveWords, parseMove } from "../src/core/home-tools.ts";
+import { OLD_TOOLS_READS_AT_ONCE, OLD_TOOLS_UNREAD_WAIT_MS, moveCommand, moveFiles, moveWords, oldToolsRead, parseMove, parseOldTools, type HomeTool } from "../src/core/home-tools.ts";
 import type { BbBox } from "../src/plugin/setup.ts";
 import { oldToolsChecks, toolsCommands } from "../src/plugin/tools-cli.ts";
 import { FAKE_KINDS, FakeBackend } from "./fake-backend.ts";
@@ -28,10 +28,12 @@ const BOX_USER_UID = TEST_RUNS_AS_ROOT ? 65534 : userInfo().uid;
 const THREAD = "thr_tools";
 const PI_PACKAGE = "@earendil-works/pi-coding-agent";
 const SETTINGS = [".claude/settings.json", ".claude.json", ".codex/config.toml", ".codex/auth.json", ".pi/agent/auth.json"];
+const NPM_GLOBAL_PATH = readFileSync(join(GUEST, "npm-global-path.sh"), "utf8");
 
 const FAKE_NPM = `#!/bin/bash
 set -e
 [ "$1" = install ] || exit 0
+[ -z "\${FAKE_NPM_HANGS:-}" ] || { echo $$ >"$FAKE_NPM_HANGS.new" && mv "$FAKE_NPM_HANGS.new" "$FAKE_NPM_HANGS"; exec sleep 600; }
 prefix='' package=''
 while [ $# -gt 0 ]; do
   case $1 in --prefix | --cache) [ "$1" != --prefix ] || prefix=$2; shift ;; *.tgz) package=$1 ;; esac
@@ -52,7 +54,11 @@ while [ $# -gt 0 ]; do
 done
 echo "$url" >>"$FAKE_DOWNLOADED"
 cp "$FAKE_DOWNLOADS/\${url##*/}" "$out"
-[ -z "\${FAKE_CURL_HANGS:-}" ] || { : >"$FAKE_CURL_HANGS"; exec sleep 60; }
+[ -z "\${FAKE_CURL_HANGS:-}" ] || {
+  echo $$ >"$FAKE_CURL_HANGS.new" && mv "$FAKE_CURL_HANGS.new" "$FAKE_CURL_HANGS"
+  [ -z "\${FAKE_CURL_GATE:-}" ] || { while [ ! -e "$FAKE_CURL_GATE" ]; do sleep 0.05; done; exit 0; }
+  exec sleep 600
+}
 `;
 
 function program(path: string, says: string): void {
@@ -69,6 +75,9 @@ interface OldBox {
   readonly home: string;
   readonly prefix: string;
   readonly bindir: string;
+  readonly npmrc: string;
+  readonly environment: string;
+  readonly loginPath: string;
   readonly pins: string;
   readonly downloaded: string;
   readonly tmp: string;
@@ -106,6 +115,12 @@ function oldBox(options: { readonly claudeSha?: string } = {}): OldBox {
   symlinkSync(join(prefix, "codex-0.166.0", "bin", "codex"), join(bindir, "codex"));
   symlinkSync(join(prefix, "pi-1.3.0", "pi"), join(bindir, "pi"));
   symlinkSync(join(prefix, "gh-2.0.0", "bin", "gh"), join(bindir, "gh"));
+  const npmrc = join(prefix, "node-24.21.0", "etc", "npmrc");
+  mkdirSync(dirname(npmrc), { recursive: true });
+  writeFileSync(npmrc, `prefix=${home}/.local\nupdate-notifier=false\nfund=false\n`);
+  const environment = join(root, "etc", "environment");
+  mkdirSync(dirname(environment), { recursive: true });
+  writeFileSync(environment, `PATH="${home}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/bin:/bin"\nCOREPACK_ENABLE_DOWNLOAD_PROMPT=0\n`);
   for (const file of SETTINGS) {
     mkdirSync(dirname(join(home, file)), { recursive: true });
     writeFileSync(join(home, file), `the person's own ${file}\n`, { mode: 0o600 });
@@ -147,6 +162,9 @@ function oldBox(options: { readonly claudeSha?: string } = {}): OldBox {
     home,
     prefix,
     bindir,
+    npmrc,
+    environment,
+    loginPath: join(root, "etc", "profile.d", "bb-box-npm-global.sh"),
     pins,
     downloaded,
     tmp,
@@ -166,7 +184,27 @@ function lines(stdout: string, type: string): string[] {
     .map((line) => line.split("\t").slice(1).join(" "));
 }
 
-const run = (box: OldBox, command: string) => execFileSync(join(box.home, ".local", "bin", command), ["--version"], { encoding: "utf8" }).trim();
+const binOf = (box: OldBox, command: string) => join(box.home, command === "pi" ? ".npm-global" : ".local", "bin", command);
+const run = (box: OldBox, command: string) => execFileSync(binOf(box, command), ["--version"], { encoding: "utf8" }).trim();
+
+function sharedPi(box: OldBox, version: string): string {
+  const pkg = join(box.home, ".local", "lib", "node_modules", PI_PACKAGE);
+  mkdirSync(join(pkg, "dist"), { recursive: true });
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: PI_PACKAGE, version, bin: { pi: "dist/cli.js" } }));
+  writeFileSync(join(pkg, "dist", "cli.js"), `#!/bin/sh\n[ "$1" != serve ] || { sleep 300; exit; }\necho '${version}'\n`, { mode: 0o755 });
+  symlinkSync(`../lib/node_modules/${PI_PACKAGE}/dist/cli.js`, join(box.home, ".local", "bin", "pi"));
+  return pkg;
+}
+
+function npmSettings(box: OldBox, state: "changed" | "would-change"): string[] {
+  return [`pi ${state} path ${box.loginPath}`, `pi ${state} path ${box.environment}`, `pi ${state} prefix ${box.npmrc}`];
+}
+
+function npmSettled(box: OldBox): void {
+  assert.equal(readFileSync(box.npmrc, "utf8"), `prefix=${box.home}/.npm-global\nupdate-notifier=false\nfund=false\n`, "npm's global prefix is a folder of its own");
+  assert.equal(readFileSync(box.environment, "utf8").split("\n")[0], `PATH="${box.home}/.local/bin:${box.home}/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/bin:/bin"`, "its bin follows ~/.local/bin");
+  assert.equal(readFileSync(box.loginPath, "utf8"), NPM_GLOBAL_PATH, "login shells, as BB's daemon reads, get it too");
+}
 
 test("move-home-tools.sh installs Claude Code, Codex and Pi in the box user's home from the pins, removes the links and old copies, and keeps their settings (#1583)", () => {
   const box = oldBox();
@@ -176,13 +214,16 @@ test("move-home-tools.sh installs Claude Code, Codex and Pi in the box user's ho
   assert.deepEqual(lines(moved.stdout, "tool"), [
     `claude-code installed 2.1.341 ${box.home}/.local/share/claude/versions/2.1.341`,
     `codex installed 0.175.0 ${box.home}/.codex/packages/standalone/releases/0.175.0-${CODEX_TARGET}/bin/codex`,
-    `pi installed 1.9.0 ${box.home}/.local/lib/node_modules/${PI_PACKAGE}/dist/cli.js`,
+    `pi installed 1.9.0 ${box.home}/.npm-global/lib/node_modules/${PI_PACKAGE}/dist/cli.js`,
   ]);
+  assert.deepEqual(lines(moved.stdout, "setting"), npmSettings(box, "changed"));
+  npmSettled(box);
   assert.deepEqual([run(box, "claude"), run(box, "codex"), run(box, "pi")], ["2.1.341 (Claude Code)", "codex-cli 0.175.0", "1.9.0"]);
+  assert.equal(existsSync(join(box.home, ".local", "bin", "pi")), false, "npm's bin folder is not Claude Code's");
   assert.deepEqual(lines(moved.stdout, "shadow"), ["claude-code", "codex", "pi"].map((name) => `${name} removed ${box.bindir}/${name === "claude-code" ? "claude" : name}`));
   assert.deepEqual(lines(moved.stdout, "old"), [`claude-code removed ${box.prefix}/claude-code-2.1.0`, `codex removed ${box.prefix}/codex-0.166.0`, `pi removed ${box.prefix}/pi-1.3.0`]);
   assert.deepEqual(readdirSync(box.bindir), ["gh"], "the other root-owned tools stay");
-  assert.deepEqual(readdirSync(box.prefix), ["gh-2.0.0"]);
+  assert.deepEqual(readdirSync(box.prefix), ["gh-2.0.0", "node-24.21.0"]);
   assert.deepEqual(box.settings(), settings, "each tool's settings and sign-ins are untouched");
   assert.equal(box.downloads().length, 3);
 
@@ -192,9 +233,9 @@ test("move-home-tools.sh installs Claude Code, Codex and Pi in the box user's ho
   assert.deepEqual(lines(again.stdout, "tool"), [
     `claude-code kept 2.1.341 ${box.home}/.local/share/claude/versions/2.1.341`,
     `codex kept 0.175.0 ${box.home}/.codex/packages/standalone/releases/0.175.0-${CODEX_TARGET}/bin/codex`,
-    `pi kept 1.9.0 ${box.home}/.local/lib/node_modules/${PI_PACKAGE}/dist/cli.js`,
+    `pi kept 1.9.0 ${box.home}/.npm-global/lib/node_modules/${PI_PACKAGE}/dist/cli.js`,
   ]);
-  assert.deepEqual([...lines(again.stdout, "shadow"), ...lines(again.stdout, "old")], []);
+  assert.deepEqual([...lines(again.stdout, "shadow"), ...lines(again.stdout, "old"), ...lines(again.stdout, "setting")], []);
   assert.deepEqual(box.tree(), before, "a second run changes nothing");
   assert.equal(box.downloads().length, 3, "and downloads nothing");
   assert.deepEqual(parseMove(again.stdout)?.map((move) => move.home), ["kept", "kept", "kept"]);
@@ -236,7 +277,7 @@ test("move-home-tools.sh leaves an old copy a process runs from, and that proces
   const again = box.run("move");
   assert.equal(again.status, 0, again.stderr);
   assert.deepEqual(lines(again.stdout, "old"), [`codex removed ${box.prefix}/codex-0.166.0`]);
-  assert.deepEqual(readdirSync(box.prefix), ["gh-2.0.0"]);
+  assert.deepEqual(readdirSync(box.prefix), ["gh-2.0.0", "node-24.21.0"]);
 });
 
 test("move-home-tools.sh counts an old copy in use when a process maps a file from it, and leaves a tool whose updater's folder is in use (#1583)", () => {
@@ -269,9 +310,95 @@ test("move-home-tools.sh check says what it would do and changes nothing (#1583)
     ["claude-code would-install 2.1.341", "codex would-install 0.175.0", "pi would-install 1.9.0"],
   );
   assert.equal(lines(checked.stdout, "shadow").length, 3);
+  assert.deepEqual(lines(checked.stdout, "setting"), npmSettings(box, "would-change"));
   assert.deepEqual(lines(checked.stdout, "old"), [`claude-code would-remove ${box.prefix}/claude-code-2.1.0`, `codex would-remove ${box.prefix}/codex-0.166.0`, `pi would-remove ${box.prefix}/pi-1.3.0`]);
   assert.deepEqual(box.tree(), before);
   assert.deepEqual(box.downloads(), []);
+});
+
+test("move-home-tools.sh moves Pi from ~/.local, where npm's bin was Claude Code's, to npm's own folder at the version it has, and gives npm that folder (121)", () => {
+  const box = oldBox();
+  const shared = sharedPi(box, "1.9.5");
+  const settings = box.settings();
+  const moved = box.run("move");
+  assert.equal(moved.status, 0, moved.stderr);
+  assert.equal(lines(moved.stdout, "tool")[2], `pi moved 1.9.5 ${box.home}/.npm-global/lib/node_modules/${PI_PACKAGE}/dist/cli.js`);
+  assert.equal(run(box, "pi"), "1.9.5", "never downgraded to the pin");
+  assert.ok(!box.downloads().some((url) => url.includes("pi-coding-agent")), "its pin is not downloaded");
+  assert.equal(readlinkSync(binOf(box, "pi")), `../lib/node_modules/${PI_PACKAGE}/dist/cli.js`, "linked as npm links it");
+  assert.deepEqual(lines(moved.stdout, "setting"), npmSettings(box, "changed"));
+  npmSettled(box);
+  assert.deepEqual(lines(moved.stdout, "shared-shadow"), [`pi removed ${box.home}/.local/bin/pi`]);
+  assert.deepEqual(lines(moved.stdout, "shared-old"), [`pi removed ${shared}`]);
+  assert.equal(existsSync(join(box.home, ".local", "lib", "node_modules", "@earendil-works")), false);
+  assert.deepEqual(box.settings(), settings, "Pi's settings in ~/.pi are untouched");
+
+  const before = box.tree();
+  const again = box.run("move");
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(lines(again.stdout, "tool")[2], `pi kept 1.9.5 ${box.home}/.npm-global/lib/node_modules/${PI_PACKAGE}/dist/cli.js`);
+  assert.deepEqual([...lines(again.stdout, "setting"), ...lines(again.stdout, "shared-shadow"), ...lines(again.stdout, "shared-old")], []);
+  assert.deepEqual(box.tree(), before, "a second run changes nothing");
+});
+
+test("move-home-tools.sh check says it would move Pi from ~/.local and give npm its own folder, and changes nothing (121)", () => {
+  const box = oldBox();
+  const shared = sharedPi(box, "1.9.5");
+  const before = box.tree();
+  const checked = box.run("check");
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.equal(lines(checked.stdout, "tool")[2], `pi would-move 1.9.5 ${box.home}/.npm-global/lib/node_modules/${PI_PACKAGE}`);
+  assert.deepEqual(lines(checked.stdout, "setting"), npmSettings(box, "would-change"));
+  assert.deepEqual([...lines(checked.stdout, "shared-shadow"), ...lines(checked.stdout, "shared-old")], [`pi would-remove ${box.home}/.local/bin/pi`, `pi would-remove ${shared}`]);
+  assert.deepEqual(box.tree(), before);
+  const words = moveWords("build-1", "linux", { machine: true }, true, parseMove(checked.stdout)!);
+  assert.match(words, /Pi: would move 1\.9\.5 from ~\/\.local, as it is, to npm's own folder, ~\/\.npm-global\. Would put ~\/\.npm-global\/bin on the box user's PATH in .*bb-box-npm-global\.sh\. Would put ~\/\.npm-global\/bin on the box user's PATH in .*\/etc\/environment\. Would set npm's global prefix to ~\/\.npm-global in .*npmrc\./);
+});
+
+test("move-home-tools.sh leaves Pi's old copy in ~/.local while a Pi started from there runs, and that Pi keeps running; a later run removes it (121)", async () => {
+  const box = oldBox();
+  const shared = sharedPi(box, "1.9.5");
+  const link = join(box.home, ".local", "bin", "pi");
+  const running = spawn(link, ["serve"], { stdio: "ignore", detached: true });
+  const ended = new Promise((resolve) => running.once("exit", resolve));
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const moved = box.run("move");
+    assert.equal(moved.status, 0, moved.stderr);
+    assert.equal(lines(moved.stdout, "tool")[2], `pi moved 1.9.5 ${box.home}/.npm-global/lib/node_modules/${PI_PACKAGE}/dist/cli.js`);
+    assert.deepEqual(lines(moved.stdout, "shared-shadow"), [`pi removed ${link}`], "new shells find the moved Pi");
+    assert.match(lines(moved.stdout, "shared-old")[0]!, new RegExp(`^pi in-use ${shared} ${running.pid} `));
+    assert.ok(existsSync(join(shared, "dist", "cli.js")), "the files the running Pi loads stay");
+    assert.doesNotThrow(() => process.kill(running.pid!, 0), "the running Pi keeps running");
+    const leftWhileRunning = box.run("move");
+    assert.match(lines(leftWhileRunning.stdout, "shared-old")[0]!, /^pi in-use /, "its command line still names the link it started from");
+    assert.ok(existsSync(shared));
+  } finally {
+    process.kill(-running.pid!, "SIGTERM");
+    await ended;
+  }
+  const after = box.run("move");
+  assert.equal(after.status, 0, after.stderr);
+  assert.deepEqual(lines(after.stdout, "shared-old"), [`pi removed ${shared}`]);
+  assert.equal(run(box, "pi"), "1.9.5");
+});
+
+test("move-home-tools.sh leaves Pi's old copy in ~/.local while a Pi runs under the process title pi, as Pi names itself, whatever it started from (121)", async () => {
+  const box = oldBox();
+  const shared = sharedPi(box, "1.9.5");
+  const titled = spawn("bash", ["-c", "exec -a pi sleep 600"], { stdio: "ignore", detached: true });
+  const ended = new Promise((resolve) => titled.once("exit", resolve));
+  try {
+    await until(() => readFileSync(`/proc/${titled.pid}/cmdline`, "utf8").startsWith("pi\0"));
+    const moved = box.run("move");
+    assert.equal(moved.status, 0, moved.stderr);
+    assert.match(lines(moved.stdout, "shared-old")[0]!, new RegExp(`^pi in-use ${shared} ${titled.pid} `));
+    assert.ok(existsSync(join(shared, "dist", "cli.js")), "the files a running Pi loads stay");
+  } finally {
+    process.kill(-titled.pid!, "SIGKILL");
+    await ended;
+  }
+  assert.deepEqual(lines(box.run("move").stdout, "shared-old"), [`pi removed ${shared}`]);
 });
 
 test("move-home-tools.sh leaves a tool whose download does not match its pin as it was, link and old copy too (#1583)", () => {
@@ -288,7 +415,18 @@ test("move-home-tools.sh leaves a tool whose download does not match its pin as 
   assert.deepEqual(box.leftovers(), [], "a failed run leaves none of its download in the box");
 });
 
-test("move-home-tools.sh leaves no download behind when a run is killed part way, as the next run clears it first (#1583)", async () => {
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const pidIn = (file: string) => (existsSync(file) ? Number(readFileSync(file, "utf8")) : 0);
+
+test("move-home-tools.sh leaves no download behind when a run is killed part way, as the next run clears it, and a download the killed run left going does not hold the lock (#1583)", async () => {
   const box = oldBox();
   const hangs = join(box.root, "curl-hangs");
   const killed = spawn("bash", [SCRIPT, "move", box.pins, USER], { env: { ...box.env, FAKE_CURL_HANGS: hangs }, stdio: "ignore", detached: true });
@@ -298,11 +436,130 @@ test("move-home-tools.sh leaves no download behind when a run is killed part way
   process.kill(-killed.pid!, "SIGKILL");
   await ended;
   assert.notDeepEqual(box.leftovers(), [], "the killed run left its download");
+  const orphan = pidIn(hangs);
+  try {
+    assert.ok(alive(orphan), "its download goes on in a session of its own");
+    const again = box.run("move");
+    assert.equal(again.status, 0, again.stderr);
+    assert.deepEqual(lines(again.stdout, "tool").map((line) => line.split(" ").slice(0, 2).join(" ")), ["claude-code installed", "codex installed", "pi installed"]);
+    assert.deepEqual(box.leftovers(), [], "the next run removes what the killed one left");
+  } finally {
+    process.kill(orphan, "SIGKILL");
+  }
+});
 
+test("move-home-tools.sh refuses to run while another move holds its lock, which it keeps in a folder it makes (#1583)", async () => {
+  const box = oldBox();
+  const cache = join(box.root, "var", "cache", "bb-box");
+  const held = join(box.root, "held");
+  mkdirSync(cache, { recursive: true });
+  const holder = spawn("flock", [join(cache, "move-home-tools.lock"), "sh", "-c", `: >${held}; exec sleep 600`], { stdio: "ignore", detached: true });
+  const ended = new Promise((resolve) => holder.once("exit", resolve));
+  try {
+    await until(() => existsSync(held));
+    const before = box.tree();
+    const refused = box.run("move");
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /another move of the tools is running in this box: run this again once it has ended/);
+    assert.deepEqual(box.tree(), before, "it changes nothing");
+    assert.equal(existsSync(join(box.root, "run")), false, "it needs no /run/lock");
+  } finally {
+    process.kill(-holder.pid!, "SIGKILL");
+    await ended;
+  }
+});
+
+test("move-home-tools.sh stops the download it runs when it is stopped, and leaves nothing behind (#1583)", { timeout: 60_000 }, async () => {
+  const box = oldBox();
+  const hangs = join(box.root, "curl-hangs");
+  const moving = spawn("bash", [SCRIPT, "move", box.pins, USER], { env: { ...box.env, FAKE_CURL_HANGS: hangs }, stdio: "ignore" });
+  const ended = new Promise<number | null>((resolve) => moving.once("exit", (code) => resolve(code)));
+  await until(() => pidIn(hangs) > 0);
+  const curl = pidIn(hangs);
+  moving.kill("SIGTERM");
+  assert.equal(await ended, 143);
+  await until(() => !alive(curl));
+  assert.equal(alive(curl), false, "its download is stopped with it");
+  assert.deepEqual(box.leftovers(), []);
+  assert.equal(existsSync(join(box.home, ".local", "share", "claude")), false, "and nothing changes after");
+});
+
+test("move-home-tools.sh keeps an installer's temporary files in its own folder, so a run killed part way leaves none of them (#1583)", async () => {
+  const box = oldBox();
+  const hangs = join(box.root, "npm-hangs");
+  const killed = spawn("bash", [SCRIPT, "move", box.pins, USER], { env: { ...box.env, FAKE_NPM_HANGS: hangs }, stdio: "ignore", detached: true });
+  const ended = new Promise((resolve) => killed.once("exit", resolve));
+  await until(() => pidIn(hangs) > 0);
+  const npm = pidIn(hangs);
+  process.kill(-killed.pid!, "SIGKILL");
+  await ended;
+  process.kill(npm, "SIGKILL");
+  assert.deepEqual(readdirSync(box.tmp), [], "the installer's own temporary folder is in the move's");
   const again = box.run("move");
   assert.equal(again.status, 0, again.stderr);
-  assert.deepEqual(lines(again.stdout, "tool").map((line) => line.split(" ").slice(0, 2).join(" ")), ["claude-code installed", "codex installed", "pi installed"]);
-  assert.deepEqual(box.leftovers(), [], "the next run removes what the killed one left");
+  assert.deepEqual(box.leftovers(), [], "which the next run removes");
+});
+
+test("bb box tools move gives each run its own scripts, so a run the lock refuses leaves the running one's in place (#1583)", async () => {
+  const box = oldBox();
+  writeFileSync(join(box.root, "stubs", "sudo"), '#!/bin/sh\n[ "$1" != -n ] || shift\nexec "$@"\n', { mode: 0o755 });
+  const write = (run: string) => {
+    for (const [path, body] of moveFiles("linux", TOOL_ARCH, run)) {
+      mkdirSync(dirname(join(box.home, path)), { recursive: true });
+      writeFileSync(join(box.home, path), path.endsWith("pins.json") ? readFileSync(box.pins, "utf8") : body);
+    }
+  };
+  write("first");
+  write("second");
+  const hangs = join(box.root, "curl-hangs");
+  const gate = join(box.root, "gate");
+  const env = { ...box.env, HOME: box.home };
+  const first = spawn("bash", ["-c", moveCommand("linux", false, "first")], { env: { ...env, FAKE_CURL_HANGS: hangs, FAKE_CURL_GATE: gate }, stdio: ["ignore", "pipe", "pipe"] });
+  let said = "";
+  first.stdout.on("data", (chunk: Buffer) => (said += chunk.toString()));
+  const ended = new Promise<number | null>((resolve) => first.once("exit", (code) => resolve(code)));
+  await until(() => pidIn(hangs) > 0);
+  const second = spawnSync("bash", ["-c", moveCommand("linux", false, "second")], { env, encoding: "utf8" });
+  assert.equal(second.status, 1);
+  assert.match(second.stderr, /another move of the tools is running/);
+  assert.equal(existsSync(join(box.home, ".cache", "bb-box", "move-tools", "second")), false, "the refused run removes its own scripts");
+  writeFileSync(gate, "");
+  assert.equal(await ended, 0);
+  assert.deepEqual(parseMove(said)?.map((move) => move.home), ["installed", "installed", "installed"], "the running one keeps its scripts and finishes");
+});
+
+test("bb box doctor records no reading of a box whose restore began while it read it (#1583)", async () => {
+  const state = snapshotWorld();
+  const box = await readyBox(state);
+  const started = join(state.root, "started");
+  const release = join(state.root, "release");
+  boxFile(state, box, ".config/bb-box/env", `touch ${started}; while [ ! -e ${release} ]; do sleep 0.05; done; export BB_BOX_ROOT="$HOME/fsroot"\n`);
+  const reading = state.boxes.boxesWithOldTools();
+  await until(() => existsSync(started));
+  const mark: RestoringMark = { operation: "op_restore", snapshot: "snap_old", name: "old layout", at: 0, ran: true };
+  await state.boxes.update(box, () => ({ restoring: mark, ...DISK_READINGS_CLEARED }));
+  writeFileSync(release, "");
+  await reading;
+  const after = (await state.boxes.all()).find((one) => one.id === box.id)!;
+  assert.equal(after.oldTools ?? null, null, "the restore may bring the old copies back, so the reading from before it is not kept");
+});
+
+test("bb box tools move records no reading of a box whose restore began while it moved its tools (#1583)", async () => {
+  const old = oldBox();
+  const state = world(old);
+  const machine = await boxIn(state, OPERATOR, old);
+  const started = join(old.root, "started");
+  const release = join(old.root, "release");
+  const env = `export BB_BOX_ROOT=${old.root} FAKE_DOWNLOADS=${old.env.FAKE_DOWNLOADS} FAKE_DOWNLOADED=${old.downloaded} PATH=${old.env.PATH}\ntouch ${started}; while [ ! -e ${release} ]; do sleep 0.05; done\n`;
+  await state.boxes.writeFile(OPERATOR, machine.id, ".config/bb-box/env", new TextEncoder().encode(env));
+  const moving = state.boxes.moveTools(OPERATOR, machine.name);
+  await until(() => existsSync(started));
+  const mark: RestoringMark = { operation: "op_restore", snapshot: "snap_old", name: "old layout", at: 0, ran: true };
+  await state.boxes.update(machine, () => ({ restoring: mark, ...DISK_READINGS_CLEARED }));
+  writeFileSync(release, "");
+  await moving;
+  const after = (await state.boxes.all()).find((one) => one.id === machine.id)!;
+  assert.equal(after.oldTools ?? null, null);
 });
 
 function world(old: OldBox) {
@@ -310,7 +567,7 @@ function world(old: OldBox) {
   const setup = join(root, "setup");
   mkdirSync(join(setup, "proxmox-lxc", "template", "guest"), { recursive: true });
   copyFileSync(old.pins, join(setup, "proxmox-lxc", "template", "pins.json"));
-  for (const script of ["move-home-tools.sh", "install-home-tools.sh"]) copyFileSync(join(GUEST, script), join(setup, "proxmox-lxc", "template", "guest", script));
+  for (const script of ["move-home-tools.sh", "install-home-tools.sh", "npm-global-path.sh"]) copyFileSync(join(GUEST, script), join(setup, "proxmox-lxc", "template", "guest", script));
   const kv = new MemoryStorage();
   const backend = new FakeBackend({ root, storage: scopedStorage(kv, "backend/fake/"), kinds: [FAKE_KINDS[0]!] });
   const backends = {
@@ -382,6 +639,27 @@ test("bb box doctor names the boxes whose tools are still root owned, your machi
   assert.deepEqual([result!.box, result!.ok, result!.moves.map((one) => one.home)], [machine.name, true, ["kept", "kept", "kept"]]);
 });
 
+test("bb box doctor's read names a Linux box whose npm global packages are still in ~/.local, beside Claude Code's own command, and not once they are moved (121)", () => {
+  const box = oldBox();
+  const read = () => parseOldTools(execFileSync("bash", ["-c", oldToolsRead("linux")], { env: { ...box.env, HOME: box.home }, encoding: "utf8" }));
+  assert.deepEqual(read(), { tools: ["claude-code", "codex", "pi"], sharedNpm: true }, "npm's prefix is ~/.local");
+  assert.equal(box.run("move").status, 0);
+  assert.deepEqual(read(), { tools: [], sharedNpm: false });
+  sharedPi(box, "1.9.5");
+  assert.deepEqual(read(), { tools: [], sharedNpm: true }, "Pi is in ~/.local");
+  const at = Date.now();
+  const record = (tools: HomeTool[]) => ({ box: { name: "build-1", threadId: OPERATOR, state: "ready", oldTools: { tools, sharedNpm: true, at } } as unknown as BoxRecord, tools, sharedNpm: true });
+  const words = oldToolsChecks([record([])], at);
+  assert.equal(
+    words[0]!.detail,
+    "build-1, one of your machines, has npm's global packages in ~/.local, as BB Box read it just now, beside Claude Code's own command, so BB takes Claude Code for an npm install and its update of Claude Code does nothing there.",
+  );
+  assert.equal(
+    oldToolsChecks([record(["codex"])], at)[0]!.detail,
+    "build-1, one of your machines, has root-owned copies of Codex, as BB Box read it just now, so BB's updates of it fail there. It also has npm's global packages in ~/.local, beside Claude Code's own command, so BB takes Claude Code for an npm install and its update of Claude Code does nothing there.",
+  );
+});
+
 const WINDOWS = fileURLToPath(new URL("../setup/windows/", import.meta.url));
 const WINDOWS_HARNESS = [
   "$ErrorActionPreference = 'Stop'",
@@ -390,6 +668,7 @@ const WINDOWS_HARNESS = [
   "function Get-ScopedPath($scope) { (Get-Content -Raw -LiteralPath $env:FAKE_PATHS | ConvertFrom-Json).$scope }",
   "function Set-ScopedPath($scope, $value) { $paths = Get-Content -Raw -LiteralPath $env:FAKE_PATHS | ConvertFrom-Json; $paths.$scope = $value; $paths | ConvertTo-Json | Set-Content -LiteralPath $env:FAKE_PATHS }",
   "function Invoke-WebRequest($Uri, $OutFile, [switch] $UseBasicParsing) { Add-Content -LiteralPath $env:FAKE_DOWNLOADED $Uri; Copy-Item -LiteralPath (Join-Path $env:FAKE_DOWNLOADS ([IO.Path]::GetFileName(([Uri] $Uri).AbsolutePath))) $OutFile; if ($env:FAKE_DOWNLOAD_HANGS) { Set-Content -LiteralPath $env:FAKE_DOWNLOAD_HANGS ''; Start-Sleep 60 } }",
+  "if ($env:FAKE_RENAME_BREAKS) { function Rename-Item { [CmdletBinding()] param([string] $LiteralPath, [Parameter(Position = 1)] [string] $NewName) if ($LiteralPath.StartsWith($MachineCopies)) { throw \"a file in $LiteralPath is open\" }; Microsoft.PowerShell.Management\\Rename-Item @PSBoundParameters } }",
   "if ($env:FAKE_REMOVE_BREAKS) { function Remove-Item { [CmdletBinding()] param([Parameter(ValueFromPipelineByPropertyName)] [Alias('PSPath')] [string] $LiteralPath, [switch] $Recurse, [switch] $Force) process { if ($LiteralPath.StartsWith($MachineCopies) -and (Test-Path -LiteralPath $LiteralPath -PathType Container)) { $first = Get-ChildItem -LiteralPath $LiteralPath -File -Recurse | Select-Object -First 1; if ($first) { [IO.File]::Delete($first.FullName) }; throw \"a file in $LiteralPath is in use\" }; Microsoft.PowerShell.Management\\Remove-Item @PSBoundParameters } } }",
   "Move-HomeTools $env:MODE $env:PINS",
 ].join("\n");
@@ -546,23 +825,32 @@ test("bb box doctor waits before it reads again a box that did not answer, so on
 
 test("bb box doctor reads at most a few boxes at once (#1583)", async () => {
   const state = snapshotWorld();
-  const started = join(state.root, "started");
-  const release = join(state.root, "release");
-  mkdirSync(started);
   const boxes = [await readyBox(state)];
   while (boxes.length < OLD_TOOLS_READS_AT_ONCE + 2) {
     const acquired = await state.boxes.acquire({ threadId: SNAPSHOT_THREAD, projectId: null, kind: "linux", who: BY_COMMAND });
     boxes.push((await state.boxes.settled(acquired))!);
   }
-  for (const box of boxes) boxFile(state, box, ".config/bb-box/env", `touch ${started}/${box.name}; while [ ! -e ${release} ]; do sleep 0.05; done\n`);
-
+  const answers: ((result: { exitCode: number; stdout: string; stderr: string }) => void)[] = [];
+  let reads = 0;
+  (state.boxes as unknown as { runOwn: () => Promise<unknown> }).runOwn = () => {
+    reads++;
+    return new Promise((resolve) => answers.push(resolve));
+  };
+  const settle = async () => {
+    for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setImmediate(resolve));
+  };
   const reading = state.boxes.boxesWithOldTools();
-  for (let wait = 0; readdirSync(started).length < OLD_TOOLS_READS_AT_ONCE && wait < 200; wait++) await new Promise((resolve) => setTimeout(resolve, 50));
-  await new Promise((resolve) => setTimeout(resolve, 500));
-  assert.equal(readdirSync(started).length, OLD_TOOLS_READS_AT_ONCE);
-  writeFileSync(release, "");
+  await settle();
+  assert.equal(reads, OLD_TOOLS_READS_AT_ONCE);
+  answers.shift()!({ exitCode: 0, stdout: "tools read\n", stderr: "" });
+  await settle();
+  assert.equal(reads, OLD_TOOLS_READS_AT_ONCE + 1, "the next box is read once one is done");
+  while (answers.length) {
+    answers.shift()!({ exitCode: 0, stdout: "tools read\n", stderr: "" });
+    await settle();
+  }
   await reading;
-  assert.equal(readdirSync(started).length, boxes.length, "every box is read in the end");
+  assert.equal(reads, boxes.length, "every box is read in the end");
 });
 
 test("bb box tools move says what --check would leave, and gives a thread's box its --thread in the next step (#1583)", () => {
@@ -592,7 +880,7 @@ test("move-home-tools.ps1 downloads a file whose SHA-256 does not match its pin 
   assert.ok(existsSync(join(box.machine, "claude", "claude.exe")), "its old copy stays");
 });
 
-test("move-home-tools.ps1 leaves no download behind when a run is killed part way, as the next run clears it first (#1583)", async (t) => {
+test("move-home-tools.ps1 leaves no download behind when a run is killed part way, as the next run clears it (#1583)", async (t) => {
   if (!hasPwsh()) return t.skip("pwsh is not installed");
   const box = oldWindowsBox();
   const hangs = join(box.root, "download-hangs");
@@ -675,4 +963,41 @@ test("home-tools.ps1 -LeaveRunning refuses to replace a program that runs, and l
     running.kill();
     await ended;
   }
+});
+
+test("move-home-tools.ps1 refuses to run while another move holds its lock, and says so apart from a lock it cannot open (#1583)", async (t) => {
+  if (!hasPwsh()) return t.skip("pwsh is not installed");
+  const box = oldWindowsBox();
+  const lock = join(box.env.TMPDIR, "bb-box-move-tools.lock");
+  const held = join(box.root, "held");
+  const holder = spawn("pwsh", ["-NoProfile", "-NonInteractive", "-Command", `$f = [IO.File]::Open('${lock}', 'OpenOrCreate', 'ReadWrite', 'None'); New-Item -ItemType File '${held}' | Out-Null; Start-Sleep 600`], { stdio: "ignore" });
+  const ended = new Promise((resolve) => holder.once("exit", resolve));
+  try {
+    await until(() => existsSync(held));
+    const refused = box.run("move");
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.stderr, /another move of the tools is running in this box/);
+    assert.ok(existsSync(join(box.machine, "codex", "codex.exe")), "it changes nothing");
+  } finally {
+    holder.kill("SIGKILL");
+    await ended;
+  }
+  rmSync(lock, { force: true });
+  mkdirSync(lock);
+  const unopened = box.run("move");
+  assert.notEqual(unopened.status, 0);
+  assert.match(unopened.stderr, /could not open the move's lock file/);
+  assert.doesNotMatch(unopened.stderr, /another move/);
+});
+
+test("move-home-tools.ps1 says it left an old copy it could not move aside, not that a program runs from it (#1583)", (t) => {
+  if (!hasPwsh()) return t.skip("pwsh is not installed");
+  const box = oldWindowsBox();
+  const moved = box.run("move", { FAKE_RENAME_BREAKS: "1" });
+  assert.equal(moved.status, 0, moved.stderr);
+  assert.deepEqual(lines(moved.stdout, "old"), ["claude", "codex", "pi"].map((folder, index) => `${["claude-code", "codex", "pi"][index]} left ${join(box.machine, folder)}`));
+  const words = moveWords("build-1", "windows", { machine: true }, false, parseMove(moved.stdout)!);
+  assert.match(words, /Left the old copy \S+claude, as BB Box could not move it aside\. A later run tries again\./);
+  assert.doesNotMatch(words, /runs from it/);
+  assert.match(words, /Next: run bb box tools move build-1 --machine again to remove what is left\./);
 });

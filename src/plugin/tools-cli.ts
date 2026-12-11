@@ -1,6 +1,6 @@
 import { PluginCliError, cliCommand, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import { BoxError, OPERATOR, describeError, type BoxRecord, type BoxWithOldTools } from "../core/boxes.ts";
-import { moveCommandFor, moveWords, movesToolsOn, oldToolsWords, type MoveOwner, type ToolMove } from "../core/home-tools.ts";
+import { moveCommandFor, moveWords, movesToolsOn, oldToolsWords, type HomeTool, type MoveOwner, type ToolMove } from "../core/home-tools.ts";
 import type { DoctorCheck } from "../backends/types.ts";
 import type { BbBox } from "./setup.ts";
 import { PRODUCT } from "../brand.ts";
@@ -47,8 +47,9 @@ export function toolsCommands(app: BbBox) {
       summary:
         `Move Claude Code, Codex and Pi in a Linux or Windows box made before ${PRODUCT} installed them under the box user (113) into the layouts their own updaters use. ` +
         `For each tool not already in its updater's layout, ${PRODUCT} downloads its pinned version, checks its SHA-256, and installs it as the box user, as new images do; a tool already there is kept as it is, at whatever version it has. ` +
-        "Then it removes what shadows the box user's copy: on Linux the links in /usr/local/bin into /opt/bb-box-tools, on Windows the machine PATH's bb-box-tools entries. " +
-        "It removes each old root-owned copy that no process runs from, and leaves one that a process runs from, for a later run. " +
+        "On Linux it gives npm's global packages their own folder, ~/.npm-global, on the box user's PATH after ~/.local/bin, and copies a Pi in ~/.local there at the version it has. " +
+        "Then it removes what shadows the box user's copy: on Linux the links in /usr/local/bin into /opt/bb-box-tools and ~/.local/bin/pi, on Windows the machine PATH's bb-box-tools entries. " +
+        "It removes each old copy that no process runs from, and leaves one that a process runs from, for a later run. " +
         "It stops, restarts and signals nothing, and never touches the tools' settings or sign-ins. Running it again changes nothing that is done. Several boxes are moved one at a time. " +
         "It refuses a stopped box, a macOS box, and a box that gives it no root.",
       positionals: [{ name: "box", description: "The box's name or ID. Several, with spaces between, are moved one at a time.", required: false, variadic: true }],
@@ -102,9 +103,17 @@ function readWhen(at: number, now: number): string {
   return hours < 48 ? `${hours} hours ago` : `${Math.round(hours / 24)} days ago`;
 }
 
+const SHARED_NPM_WORDS = "npm's global packages in ~/.local, beside Claude Code's own command, so BB takes Claude Code for an npm install and its update of Claude Code does nothing there.";
+
+function oldToolsDetail(subject: string, when: string, tools: readonly HomeTool[], sharedNpm: boolean): string {
+  if (!tools.length) return `${subject}, has ${SHARED_NPM_WORDS.replace(", beside", `${when}, beside`)}`;
+  const rootOwned = `${subject}, has root-owned copies of ${oldToolsWords(tools)}${when}, so BB's updates of ${tools.length === 1 ? "it" : "them"} fail there.`;
+  return sharedNpm ? `${rootOwned} It also has ${SHARED_NPM_WORDS}` : rootOwned;
+}
+
 export function oldToolsChecks(found: readonly BoxWithOldTools[], now: number): DoctorCheck[] {
   const machinesFirst = [...found].sort((a, b) => Number(b.box.threadId === OPERATOR) - Number(a.box.threadId === OPERATOR) || a.box.name.localeCompare(b.box.name));
-  return machinesFirst.map(({ box, tools }) => {
+  return machinesFirst.map(({ box, tools, sharedNpm }) => {
     const machine = box.threadId === OPERATOR;
     const whose = machine ? "one of your machines" : `a box of thread ${box.threadId}`;
     const when = box.oldTools ? `, as ${PRODUCT} read it ${readWhen(box.oldTools.at, now)}` : "";
@@ -113,7 +122,7 @@ export function oldToolsChecks(found: readonly BoxWithOldTools[], now: number): 
       id: `agent-tools.${box.name}`,
       name: `Coding agent tools in ${box.name}`,
       status: "warn",
-      detail: `${box.name}, ${whose}${box.state === "stopped" ? ", stopped" : ""}, has root-owned copies of ${oldToolsWords(tools)}${when}, so BB's updates of ${tools.length === 1 ? "it" : "them"} fail there.`,
+      detail: oldToolsDetail(`${box.name}, ${whose}${box.state === "stopped" ? ", stopped" : ""}`, when, tools, sharedNpm),
       fix: `${box.state === "stopped" ? "Start it, then run" : "Run"} ${command}. It keeps their settings and sign-ins, and stops nothing.`,
     };
   });

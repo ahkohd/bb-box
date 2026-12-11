@@ -1807,7 +1807,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       if (oldTools.length) {
         sections.push({
           title: "Coding agent tools",
-          report: { ok: true, summary: `Boxes made before ${PRODUCT} installed Claude Code, Codex and Pi under the box user, where BB's updates of them fail. bb box tools move moves them, when a person asks.`, checks: oldToolsChecks(oldTools, Date.now()), notes: [] },
+          report: { ok: true, summary: `Boxes made before ${PRODUCT} installed Claude Code, Codex and Pi under the box user, or before npm's global packages had a folder of their own, where BB's updates of them fail or do nothing. bb box tools move moves them, when a person asks.`, checks: oldToolsChecks(oldTools, Date.now()), notes: [] },
         });
       }
       const spareChecks = await boxes.spareChecks();

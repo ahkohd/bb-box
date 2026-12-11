@@ -12,6 +12,8 @@ $LayoutOf = @{
   'pi' = @(Join-Path $UserBinOf['pi'] 'node_modules\@earendil-works\pi-coding-agent')
 }
 $DownloadTries = 3
+$WindowsSharingViolation = 32
+$UnixLockHeld = 11
 
 function Write-Fields([string[]] $fields) { $fields -join "`t" }
 
@@ -71,23 +73,24 @@ function Move-HomeTool($pin, [string] $mode, [string] $stage) {
   $running = Get-ProgramsIn $machineCopy
   if ($running.Count) { Write-Fields 'old', $name, 'in-use', $machineCopy, $running[0].Id, $running[0].ProcessName }
   elseif ($mode -eq 'check') { Write-Fields 'old', $name, 'would-remove', $machineCopy }
-  elseif (Test-Path -LiteralPath $machineCopy) { Write-Fields 'old', $name, 'in-use', $machineCopy }
+  elseif (Test-Path -LiteralPath $machineCopy) { Write-Fields 'old', $name, 'left', $machineCopy }
   else { Write-Fields 'old', $name, 'removed', $machineCopy }
 }
 
 function Lock-Move([string] $stage) {
   try { [IO.File]::Open("$stage.lock", 'OpenOrCreate', 'ReadWrite', 'None') }
-  catch { throw 'another move of the tools is running in this box: run this again once it has ended' }
+  catch {
+    $why = $_.Exception.GetBaseException()
+    if ($why -is [IO.IOException] -and ($why.HResult -band 0xFFFF) -in $WindowsSharingViolation, $UnixLockHeld) { throw 'another move of the tools is running in this box: run this again once it has ended' }
+    throw "could not open the move's lock file $stage.lock: $($why.Message)"
+  }
 }
 
 function Move-HomeTools([string] $mode, [string] $pinsFile) {
   $stage = Join-Path ([IO.Path]::GetTempPath()) 'bb-box-move-tools'
   $lock = if ($mode -eq 'move') { Lock-Move $stage }
   try {
-    if ($lock) {
-      Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-      New-Item -ItemType Directory -Force $stage | Out-Null
-    }
+    if ($lock) { New-Item -ItemType Directory -Force $stage | Out-Null }
     foreach ($pin in (Get-Content -LiteralPath $pinsFile -Raw | ConvertFrom-Json).tools) {
       if ($MachineCopyOf.ContainsKey($pin.name)) { Move-HomeTool $pin $mode $stage }
     }

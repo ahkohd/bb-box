@@ -142,7 +142,7 @@ import {
   type UserspaceUpdate,
   type UserspaceUpdateStep,
 } from "./gpu-userspace.ts";
-import { moveCommand, moveFailedWords, moveFiles, movesToolsOn, MOVE_TIMEOUT_MS, OLD_TOOLS_READ_MS, OLD_TOOLS_READS_AT_ONCE, OLD_TOOLS_UNREAD_WAIT_MS, oldToolsRead, parseMove, parseOldTools, toolsLeftOld, type HomeTool, type MovingOs, type OldTools, type ToolMove } from "./home-tools.ts";
+import { moveCommand, moveFailedWords, moveFiles, movesToolsOn, newMoveRun, MOVE_TIMEOUT_MS, OLD_TOOLS_READ_MS, OLD_TOOLS_READS_AT_ONCE, OLD_TOOLS_UNREAD_WAIT_MS, npmLeftShared, oldToolsRead, parseMove, parseOldTools, toolsLeftOld, type HomeTool, type MovingOs, type OldTools, type ToolMove } from "./home-tools.ts";
 import { CARD_CHECK_COMMAND, judgeCardCheck } from "../backends/card-check.ts";
 
 export type BoxState =
@@ -337,6 +337,7 @@ export interface ToolsMoveAnswer {
 export interface BoxWithOldTools {
   readonly box: BoxRecord;
   readonly tools: readonly HomeTool[];
+  readonly sharedNpm: boolean;
 }
 
 export interface UserspaceUpdateAnswer {
@@ -4449,14 +4450,16 @@ export class Boxes {
     this.#require(current, "ready");
     const check = options.check === true;
     const text = new TextEncoder();
-    for (const [path, body] of moveFiles(os, current.capabilities.arch, this.#deps.setup)) {
+    const run = newMoveRun();
+    for (const [path, body] of moveFiles(os, current.capabilities.arch, run, this.#deps.setup)) {
       await this.#reach(current, (transport) => transport.writeFile(path, text.encode(body), { mode: "0644", signal: options.signal }), options.signal);
     }
-    const result = await this.runOwn(current, moveCommand(os, check), { timeoutMs: MOVE_TIMEOUT_MS, maxOutputBytes: 64 * 1024, signal: options.signal });
+    const result = await this.runOwn(current, moveCommand(os, check, run), { timeoutMs: MOVE_TIMEOUT_MS, maxOutputBytes: 64 * 1024, signal: options.signal });
     const moves = parseMove(result.stdout);
     if (!moves) throw new BoxError("failed", moveFailedWords(current.name, `${result.stdout}\n${result.stderr}`, result.exitCode));
     if (!check) this.#deps.log?.(`Moved the coding agent tools in ${describeBox(current)}: ${moves.map((move) => `${move.tool} ${move.home}`).join(", ")}.`);
-    const recorded = await this.update(current, () => ({ oldTools: { tools: toolsLeftOld(moves), at: this.#now() }, oldToolsUnreadAt: null }));
+    const reading: Partial<BoxRecord> = { oldTools: { tools: toolsLeftOld(moves), sharedNpm: npmLeftShared(moves), at: this.#now() }, oldToolsUnreadAt: null };
+    const recorded = await this.update(current, (now) => (now.restoring ? {} : reading));
     return { box: recorded ?? current, os, check, moves };
   }
 
@@ -4466,16 +4469,16 @@ export class Boxes {
       const os = box.capabilities.os;
       if (!this.#readsOldTools(box) || !movesToolsOn(os)) return box;
       const result = await this.runOwn(box, oldToolsRead(os), { timeoutMs: OLD_TOOLS_READ_MS, maxOutputBytes: 4096, signal }).catch(() => null);
-      const tools = result?.exitCode === 0 ? parseOldTools(result.stdout) : null;
-      const change: Partial<BoxRecord> = tools ? { oldTools: { tools, at: this.#now() }, oldToolsUnreadAt: null } : { oldToolsUnreadAt: this.#now() };
-      return (await this.update(box, () => change)) ?? box;
+      const reading = result?.exitCode === 0 ? parseOldTools(result.stdout) : null;
+      const change: Partial<BoxRecord> = reading ? { oldTools: { ...reading, at: this.#now() }, oldToolsUnreadAt: null } : { oldToolsUnreadAt: this.#now() };
+      return (await this.update(box, (now) => (now.restoring ? {} : change))) ?? box;
     });
-    return read.flatMap((box) => (box.oldTools?.tools.length ? [{ box, tools: box.oldTools.tools }] : []));
+    return read.flatMap((box) => (box.oldTools && (box.oldTools.tools.length || box.oldTools.sharedNpm) ? [{ box, tools: box.oldTools.tools, sharedNpm: box.oldTools.sharedNpm === true }] : []));
   }
 
   #readsOldTools(box: BoxRecord): boolean {
     if (box.state !== "ready" || box.restoring || this.#work.has(box.id)) return false;
-    if (box.oldTools && !box.oldTools.tools.length) return false;
+    if (box.oldTools && !box.oldTools.tools.length && box.oldTools.sharedNpm === false) return false;
     return !box.oldToolsUnreadAt || this.#now() - box.oldToolsUnreadAt >= OLD_TOOLS_UNREAD_WAIT_MS;
   }
 
