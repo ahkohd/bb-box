@@ -245,7 +245,10 @@ test("a failure after a life's made entry was folded counts in its own period, a
 
 const sourcesOf = (w: ReturnType<typeof world>) => ({
   boxLog: w.log,
-  backends: () => [{ id: "docker-1", label: "Docker on build-1" }],
+  backends: () => [
+    { id: "docker-1", label: "Docker on build-1", state: "active" },
+    { id: "cloud-1", label: "A cloud", state: "off" },
+  ],
   projects: async () => [
     { id: "prj_one", name: "Garden" },
     { id: "prj_two", name: "Orchard" },
@@ -342,6 +345,7 @@ test("bb box stats refuses a backend, OS or project it does not know, naming the
   await assert.rejects(boxStats({ ...sourcesOf(empty), backends: () => [] }, { backend: "docker" }), { message: 'No backend called "docker" is known to box stats, and they know of no backend yet. Leave out --backend.', hint: null });
 
   assert.equal(threads(await boxStats(sources, { backend: "removed-1" })).totals.made, 1, "a backend with boxes in stats is known after it is removed");
+  await assert.rejects(boxStats(sources, { backend: "A cloud" }), /No backend called "A cloud" is known to box stats\./, "a backend that is off and never had a box is not known");
   assert.equal(threads(await boxStats(sources, { os: "macOS" })).totals.made, 0, "an OS with no boxes is known");
   assert.equal(threads(await boxStats(sources, { project: "orchard" })).totals.made, 0, "a project with no boxes is known");
 });

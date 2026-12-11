@@ -33,7 +33,7 @@ export class StatsRefusal extends Error {
 
 export interface StatsSources {
   readonly boxLog: Pick<BoxLogStore, "statsData" | "timeZone">;
-  readonly backends: () => readonly { readonly id: string; readonly label: string }[];
+  readonly backends: () => readonly { readonly id: string; readonly label: string; readonly state?: string }[];
   readonly projects: () => Promise<readonly ProjectChoice[]>;
   readonly threadTitle?: (threadId: string) => Promise<string | null>;
   readonly now?: () => number;
@@ -142,7 +142,8 @@ export async function boxStats(sources: StatsSources, options: StatsOptions): Pr
   const group: StatsGroup | null = oneOf(options.group, STATS_GROUPS, "--group") ?? null;
   const data = sources.boxLog.statsData();
   const seen = seenIn(data);
-  const backends = withSeen(sources.backends().map((each) => ({ id: each.id, label: each.label })), seen.backend);
+  const inUse = sources.backends().filter((each) => each.state !== "off" || seen.backend.has(each.id));
+  const backends = withSeen(inUse.map((each) => ({ id: each.id, label: each.label })), seen.backend);
   const projects = withSeen(options.project !== undefined || group === "project" ? (await sources.projects().catch(() => [])).map((each) => ({ id: each.id, label: each.name })) : [], seen.project);
   const systems = withSeen(Object.entries(OS_NAMES).map(([id, label]) => ({ id, label })), seen.os);
   const backend = chosen(options.backend, backends, "backend", "--backend");
