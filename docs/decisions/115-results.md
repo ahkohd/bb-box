@@ -240,3 +240,50 @@ machine and 3 spares, with at most 3 running at once across holders. The
 first run showed a spare's 36 ms as "0 s" and the group as "os", which this
 build then fixed.
 
+
+## Failures on the day they happen
+
+Fixed on 11 December 2026, from review of the month fold.
+
+### What was wrong
+
+Failed starts and releases were counters on a box's life. Stats counted
+them when the box was made or claimed, and the month fold the same way. A
+machine made on 1 November whose start failed on 11 December showed no
+failure in the last 30 days, and one on 1 November. Once the fold had taken
+a life's "made", a later failure showed nowhere until the next fold, which
+put it in the month before its boundary.
+
+### What changed
+
+- **A row a failure.** A migration at the end of the box log's list adds
+  the table `box_failures`: one row for each "start-failed" and
+  "release-failed", with its life, time, kind, thread and project, in the
+  style of `box_spans`. The fold writes a row for each such event, with the
+  box's holder and project at that time. The backfill writes a row for each
+  failure in the events it reads, at the event's time.
+- **Counts from before the migration.** The migration gives each failed
+  start and release a life had already counted a row at the time the life
+  was made or claimed, where stats counted it before, or when it was first
+  seen if neither is known. It then sets the old counters to 0, and nothing
+  reads them.
+- **Stats and the month fold count by the failure's time.** A failed
+  acquire counts when the life ended, not when it was made. A failure on a
+  life with no made or claim time counts too. The month fold counts each
+  failure in its own month, then deletes the rows before its boundary, so
+  stats count it once.
+
+### Tests
+
+`test/box-stats-report.test.ts` and `test/box-stats.test.ts` run against
+the fakes. A script on the test box made each of these 9 reverts on its own,
+and a test failed each time:
+
+- the report counting a failure at the made time, or dropping one on a life
+  with no made time
+- the month fold putting a failure in the month before its boundary, or not
+  counting it
+- a failed acquire counted at the made time
+- the fold keeping failure rows from before its boundary
+- the migration moving no counts
+- the backfill, or the fold of an event, writing a failure at the made time

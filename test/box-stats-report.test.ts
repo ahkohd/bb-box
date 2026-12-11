@@ -189,3 +189,56 @@ test("bb box stats keeps a spare's claim time to the millisecond and names a gro
   assert.match(text, /^Box stats from 11 November 2026 to 10 December 2026, by day, grouped by OS\. /m);
   assert.match(text, /^All time +1 +0 +[\d.]+ +1 +-, 36 ms +-$/m);
 });
+
+const machines = (report: ReturnType<ReturnType<typeof world>["report"]>) => report.holders.find((each) => each.holder === "machines")!;
+const failedIn = (holder: ReturnType<typeof machines>) => holder.periods.filter((period) => period.totals.failed.starts + period.totals.failed.releases + period.totals.failed.acquires).map((period) => [period.start, period.totals.failed]);
+
+test("a failed start or release counts on the day and in the month it happened, not when its box was made (115)", () => {
+  const w = world();
+  w.made("bxmachine", at("2026-11-01T09:00:00Z"), { thread: OPERATOR, project: null });
+  w.log.record(event("bxmachine", at("2026-12-11T08:00:00Z"), "start-failed", { thread: OPERATOR }));
+  w.log.record(event("bxmachine", at("2026-12-11T09:00:00Z"), "release-failed", { thread: OPERATOR }));
+  w.log.record(event("bxpartial", at("2026-12-04T10:00:00Z"), "start-failed", { thread: OPERATOR }));
+  w.clock.now = at("2026-12-11T12:00:00Z");
+  const lastThirtyDays = machines(w.report({ from: day("2026-11-12"), to: day("2026-12-11"), by: "day" }));
+  assert.deepEqual(lastThirtyDays.totals.failed, { acquires: 0, starts: 2, releases: 1 }, "failures in the last 30 days count, though the machine was made before them");
+  assert.deepEqual(failedIn(lastThirtyDays), [
+    ["2026-12-04", { acquires: 0, starts: 1, releases: 0 }],
+    ["2026-12-11", { acquires: 0, starts: 1, releases: 1 }],
+  ], "a failure on a box with no made time still counts, on its own day");
+  assert.deepEqual(failedIn(machines(w.report({ from: day("2026-11-01"), to: day("2026-12-11"), by: "day" }))).map(([start]) => start), ["2026-12-04", "2026-12-11"], "1 November shows no failure");
+  assert.deepEqual(failedIn(machines(w.report({ from: day("2026-11-01"), to: day("2026-12-11"), by: "month" }))), [["2026-12-01", { acquires: 0, starts: 2, releases: 1 }]]);
+});
+
+test("a failed acquire counts when it failed, and its box when it was made (115)", () => {
+  const w = world();
+  w.log.record(event("bxfail", at("2026-11-30T23:58:00Z"), "made", { power: "running", facts: FACTS }));
+  w.log.record(event("bxfail", at("2026-12-01T00:03:00Z"), "acquire-failed", { power: "none" }));
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  const byMonth = threads(w.report({ from: day("2026-11-01") }));
+  assert.deepEqual(byMonth.periods.map((period) => [period.start, period.totals.made, period.totals.failed.acquires]), [
+    ["2026-11-01", 1, 0],
+    ["2026-12-01", 0, 1],
+  ]);
+});
+
+test("a failure after a life's made entry was folded counts in its own period, and the month fold counts it in its month once (115)", () => {
+  const w = world();
+  w.made("bxkept", at("2025-01-15T00:00:00Z"), { thread: OPERATOR, project: null }, 0);
+  w.clock.now = at("2026-12-10T00:00:00Z");
+  w.log.prune(new Set(["bxkept"]));
+  assert.equal(w.report().history.livesFrom, "2025-11-01", "the machine's made entry is folded");
+  w.log.record(event("bxkept", at("2026-11-20T10:00:00Z"), "start-failed", { thread: OPERATOR }));
+  const fails = () => failedIn(machines(w.report()));
+  assert.deepEqual(fails(), [["2026-11-01", { acquires: 0, starts: 1, releases: 0 }]], "by month");
+  assert.deepEqual(failedIn(machines(w.report({ from: day("2026-11-11"), by: "day" }))), [["2026-11-20", { acquires: 0, starts: 1, releases: 0 }]], "by day");
+
+  w.clock.now = at("2028-02-10T00:00:00Z");
+  w.log.prune(new Set(["bxkept"]));
+  w.log.prune(new Set(["bxkept"]));
+  const counted = w.source.handle().prepare("SELECT month, failed_starts FROM boxlog.box_months WHERE failed_starts > 0").all();
+  assert.deepEqual(counted, [{ month: "2026-11", failed_starts: 1 }], "the fold counts it in November, once");
+  const after = w.report({ to: day("2028-02-10") });
+  assert.deepEqual(failedIn(machines(after)), [["2026-11-01", { acquires: 0, starts: 1, releases: 0 }]]);
+  assert.equal(machines(after).allTime.failed.starts, 1);
+});

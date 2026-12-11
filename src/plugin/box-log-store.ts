@@ -19,7 +19,7 @@ import {
 } from "../core/box-log.ts";
 import type { LivesRead, RecordSeen, ReleasedSeen, StatsData } from "../core/box-stats.ts";
 import { SCHEMA, type AttachedFile } from "./attached-files.ts";
-import { BOX_MONTHS_MIGRATION, BOX_STATS_MIGRATION, BoxStatsTables, SHARED_LIFE_CAP, storedFacts } from "./box-stats-store.ts";
+import { BOX_FAILURES_MIGRATION, BOX_MONTHS_MIGRATION, BOX_STATS_MIGRATION, BoxStatsTables, SHARED_LIFE_CAP, storedFacts } from "./box-stats-store.ts";
 import { PRODUCT } from "../brand.ts";
 import { longMoment } from "../core/calendar.ts";
 
@@ -133,6 +133,7 @@ export const BOX_LOG_MIGRATIONS: readonly string[] = [
   ].join(";\n"),
   BOX_STATS_MIGRATION,
   BOX_MONTHS_MIGRATION,
+  BOX_FAILURES_MIGRATION,
 ];
 
 export const ATTACHED_ROW_CAP = 20_000;

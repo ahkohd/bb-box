@@ -1,5 +1,5 @@
 import { BOX_ORIGINS, type BoxOrigin } from "./box-log.ts";
-import { madeEntries, readyBin, READY_BIN_SECONDS, type BoxLife, type BoxSpan, type Holder, type MonthKey, type MonthPeak, type MonthRow, type ReadyBins } from "./box-stats.ts";
+import { FAILED_COUNT, failuresOf, madeEntries, readyBin, READY_BIN_SECONDS, type BoxFailure, type BoxLife, type BoxSpan, type Holder, type MonthKey, type MonthPeak, type MonthRow, type ReadyBins } from "./box-stats.ts";
 import { civilOf, monthKey, nextMonthStart } from "./calendar.ts";
 
 interface MonthAccount {
@@ -59,7 +59,7 @@ export function monthsOf(start: number, end: number, timeZone: string): { readon
   return pieces;
 }
 
-export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[], boundary: number, timeZone: string): MonthFold {
+export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[], failures: readonly BoxFailure[], boundary: number, timeZone: string): MonthFold {
   const accounts = new Map<string, MonthAccount>();
   const lifeOf = new Map(lives.map((life) => [life.box, life]));
   const accountOf = (key: MonthKey): MonthAccount => {
@@ -80,24 +80,20 @@ export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[],
     size: life.size,
     project,
   });
-  const lastMonth = boundary - 1;
   for (const life of lives) {
-    const entries = madeEntries(life);
     const folded = life.foldedTo ?? -Infinity;
-    const last = entries.at(-1);
-    for (const entry of entries) {
+    for (const entry of madeEntries(life)) {
       if (entry.at < folded || entry.at >= boundary) continue;
       const account = accountOf(keyOf(life, entry.at, entry.holder, entry.project));
       account.made++;
       if (entry.from) account.from[entry.from]++;
-      if (entry.failedAcquire) account.failed.acquires++;
-      if (entry.from && entry.readyMs !== null && !entry.failedAcquire) (account.ready[entry.from] ??= emptyBins())[readyBin(entry.readyMs)]!++;
+      if (entry.from && entry.readyMs !== null) (account.ready[entry.from] ??= emptyBins())[readyBin(entry.readyMs)]!++;
     }
-    const failures = life.failedStarts + life.failedReleases;
-    if (!failures || !last || last.at >= boundary) continue;
-    const account = accountOf(keyOf(life, last.at < folded ? lastMonth : last.at, last.holder, last.project));
-    account.failed.starts += life.failedStarts;
-    account.failed.releases += life.failedReleases;
+  }
+  for (const failure of failuresOf(lives, failures)) {
+    const life = lifeOf.get(failure.box);
+    if (!life || failure.at < (life.foldedTo ?? -Infinity) || failure.at >= boundary) continue;
+    accountOf(keyOf(life, failure.at, failure.holder, failure.project)).failed[FAILED_COUNT[failure.kind]]++;
   }
   const pieces: { holder: Holder; start: number; end: number }[] = [];
   for (const span of spans) {

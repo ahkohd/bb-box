@@ -1,6 +1,6 @@
 import { BOX_ORIGINS, type BoxOrigin, type FactSize } from "./box-log.ts";
 import { emptyBins, mostAtOnce, sizeKey } from "./box-months.ts";
-import { madeEntries, readyBin, READY_BIN_SECONDS, type BoxLife, type BoxSpan, type Holder, type MadeEntry, type MonthRow, type StatsData } from "./box-stats.ts";
+import { FAILED_COUNT, failuresOf, madeEntries, readyBin, READY_BIN_SECONDS, type BoxFailure, type BoxLife, type BoxSpan, type Holder, type MadeEntry, type MonthRow, type StatsData } from "./box-stats.ts";
 import { civilOf, dayKey, nextPeriod, parseMonthKey, periodOf, startOfCivil, type CivilDate, type PeriodUnit } from "./calendar.ts";
 
 export const STATS_GROUPS = ["os", "kind", "backend", "project", "size", "thread", "model"] as const;
@@ -173,6 +173,7 @@ function totalsOf(tally: Tally): StatsTotals {
 interface Items {
   readonly entries: { readonly entry: MadeEntry; readonly keyed: Keyed }[];
   readonly spans: { readonly span: BoxSpan; readonly keyed: Keyed; readonly end: number }[];
+  readonly failures: { readonly failure: BoxFailure; readonly keyed: Keyed }[];
 }
 
 interface Window {
@@ -232,8 +233,8 @@ function entryKeyed(life: BoxLife, entry: MadeEntry): Keyed {
   return { os: life.os, kind: life.kind, backend: life.backend, size: life.size, project: entry.project, thread: entry.thread, model: entry.model };
 }
 
-function spanKeyed(life: BoxLife, span: BoxSpan): Keyed {
-  return { os: life.os, kind: life.kind, backend: life.backend, size: life.size, project: span.project, thread: span.thread, model: span.holder === "spares" ? null : life.model };
+function heldKeyed(life: BoxLife, held: { readonly holder: Holder; readonly project: string | null; readonly thread: string }): Keyed {
+  return { os: life.os, kind: life.kind, backend: life.backend, size: life.size, project: held.project, thread: held.thread, model: held.holder === "spares" ? null : life.model };
 }
 
 function monthKeyed(row: MonthRow): Keyed {
@@ -243,10 +244,7 @@ function monthKeyed(row: MonthRow): Keyed {
 function addEntry(tally: Tally, entry: MadeEntry): void {
   tally.made++;
   if (entry.from) tally.from[entry.from]++;
-  if (entry.failedAcquire) tally.failed.acquires++;
-  tally.failed.starts += entry.failedStarts;
-  tally.failed.releases += entry.failedReleases;
-  if (entry.from && entry.readyMs !== null && !entry.failedAcquire) (tally.readyMs[entry.from] ??= []).push(entry.readyMs);
+  if (entry.from && entry.readyMs !== null) (tally.readyMs[entry.from] ??= []).push(entry.readyMs);
 }
 
 function addSpan(tally: Tally, span: BoxSpan, start: number, end: number): void {
@@ -294,11 +292,17 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
   const spans = data.spans
     .flatMap((span) => {
       const life = lifeOf.get(span.box);
-      return life ? [{ span, keyed: spanKeyed(life, span), end: span.end ?? now }] : [];
+      return life ? [{ span, keyed: heldKeyed(life, span), end: span.end ?? now }] : [];
     })
     .filter(({ keyed }) => matches(keyed, query.filters));
-  const all: Items = { entries, spans };
-  const inWindow: Items[] = windows.map(() => ({ entries: [], spans: [] }));
+  const failures = failuresOf(data.lives, data.failures)
+    .flatMap((failure) => {
+      const life = lifeOf.get(failure.box);
+      return life ? [{ failure, keyed: heldKeyed(life, failure) }] : [];
+    })
+    .filter(({ keyed }) => matches(keyed, query.filters));
+  const all: Items = { entries, spans, failures };
+  const inWindow: Items[] = windows.map(() => ({ entries: [], spans: [], failures: [] }));
   const windowAt = (at: number): number => {
     let low = 0;
     let high = windows.length - 1;
@@ -315,6 +319,10 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
   for (const item of entries) {
     const index = windowAt(item.entry.at);
     if (index >= 0) inWindow[index]!.entries.push(item);
+  }
+  for (const item of failures) {
+    const index = windowAt(item.failure.at);
+    if (index >= 0) inWindow[index]!.failures.push(item);
   }
   for (const item of spans) {
     for (let index = Math.max(0, windowAt(item.span.start)); index < windows.length && windows[index]!.start < Math.min(item.end, now); index++) {
@@ -333,6 +341,9 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
     for (const { span, keyed, end: spanEnd } of items.spans) {
       if ((holder === null || span.holder === holder) && inGroup(keyed)) addSpan(tally, span, Math.max(span.start, start), Math.min(spanEnd, end, now));
     }
+    for (const { failure, keyed } of items.failures) {
+      if ((holder === null || failure.holder === holder) && failure.at >= start && failure.at < end && inGroup(keyed)) tally.failed[FAILED_COUNT[failure.kind]]++;
+    }
     const months = data.months.filter((row) => monthsIn(row.month) && (holder === null || row.holder === holder) && matches(monthKeyed(row), query.filters));
     const groupedMonths = group === undefined ? months : ONLY_IN_LIVES.has(query.group!) ? (group === null ? months : []) : months.filter((row) => groupKey(monthKeyed(row), query.group!) === group);
     for (const row of groupedMonths) addMonth(tally, row, monthPeaks, undefined);
@@ -349,6 +360,7 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
     const keys = new Map<string | null, Keyed>();
     for (const { entry, keyed } of items.entries) if (entry.holder === holder) keys.set(groupKey(keyed, group), keyed);
     for (const { span, keyed } of items.spans) if (span.holder === holder) keys.set(groupKey(keyed, group), keyed);
+    for (const { failure, keyed } of items.failures) if (failure.holder === holder) keys.set(groupKey(keyed, group), keyed);
     for (const row of data.months) if (row.holder === holder && monthsIn(row.month) && matches(monthKeyed(row), query.filters)) keys.set(ONLY_IN_LIVES.has(group) ? null : groupKey(monthKeyed(row), group), monthKeyed(row));
     return [...keys]
       .map(([key, keyed]) => ({ key, label: labelOf(group, key, keyed, labels), totals: totalsOf(tallyFor(items, holder, window.start, window.end, monthsIn, key)) }))
