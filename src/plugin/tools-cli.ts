@@ -40,11 +40,12 @@ export function toolsCommands(app: BbBox) {
   return {
     "tools move": cliCommand({
       summary:
-        `Move Claude Code, Codex and Pi in a Linux or Windows box made before ${PRODUCT} installed them under the box user (113) into the layouts their own updaters use, so BB's Update all works there. ` +
+        `Move Claude Code, Codex and Pi in a Linux or Windows box made before ${PRODUCT} installed them under the box user (113) into the layouts their own updaters use. ` +
         `For each tool not already in its updater's layout, ${PRODUCT} downloads its pinned version, checks its SHA-256, and installs it as the box user, as new images do; a tool already there is kept as it is, at whatever version it has. ` +
         "Then it removes what shadows the box user's copy: on Linux the links in /usr/local/bin into /opt/bb-box-tools, on Windows the machine PATH's bb-box-tools entries. " +
         "It removes each old root-owned copy that no process runs from, and leaves one that a process runs from, for a later run. " +
-        "It stops, restarts and signals nothing, and never touches the tools' settings or sign-ins. Running it again changes nothing that is done. Several boxes are moved one at a time.",
+        "It stops, restarts and signals nothing, and never touches the tools' settings or sign-ins. Running it again changes nothing that is done. Several boxes are moved one at a time. " +
+        "It refuses a stopped box, a macOS box, and a box that gives it no root.",
       positionals: [{ name: "box", description: "The box's name or ID. Several, with spaces between, are moved one at a time.", required: false, variadic: true }],
       options: {
         thread: { type: "string", description: "The thread whose boxes to use. Defaults to the thread this runs in." },
