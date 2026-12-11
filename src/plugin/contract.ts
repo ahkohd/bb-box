@@ -91,7 +91,10 @@ export interface ImagesStatus {
   readonly failures: readonly ImageFailure[];
 }
 
-export type ImageLockStatus = Pick<DoctorCheck, "status" | "detail" | "fix">;
+export type ImageLockStatus = Pick<DoctorCheck, "status" | "detail"> & {
+  readonly ownBuild: boolean;
+  readonly next: string | null;
+};
 
 export interface ImageFailure {
   readonly of: "standard" | "project";

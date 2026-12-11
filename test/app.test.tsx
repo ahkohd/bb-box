@@ -3419,7 +3419,7 @@ test("the Images page lists every standard image with its build, why it is due a
     { name: "fake/desktop", kind: "linux-desktop", backend: "fake", built: "build.2026-10-10, 1 day old", due: null, last: "Last rebuilt 2026-10-10", outcome: { state: "refreshed", at: hours(26), reason: null } },
     { name: "fake/old", kind: "linux", backend: "fake", built: "build.2026-09-01, 40 days old", due: "it fails the doctor", last: null, outcome: { state: "failed", at: hours(30), reason: "the trial box did not answer." } },
   ];
-  const { handlers, changes } = server([], { rebuildable: images, refusal: "A rebuild has gone on since 02:00 UTC, one image at a time. Start another once it ends." });
+  const { handlers, changes } = server([], { rebuildable: images, refusal: "A rebuild has gone on since 02:00 UTC, one image at a time." });
   const slot = settings(handlers, "#option/images");
   expect(await slot.findByText("2 of 3 images due.")).toBeTruthy();
   const row = (name: string) => within(document.querySelector<HTMLElement>(`[data-image-row="${name}"]`)!);
@@ -3435,7 +3435,7 @@ test("the Images page lists every standard image with its build, why it is due a
   expect(row("fake/old").getByText("due: it fails the doctor")).toBeTruthy();
   fireEvent.click(slot.getByRole("button", { name: "Rebuild 2 images" }));
   await waitFor(() => expect(changes).toContain("images.refresh"));
-  expect(await slot.findByText("A rebuild has gone on since 02:00 UTC, one image at a time. Start another once it ends.")).toBeTruthy();
+  expect(await slot.findByText("A rebuild has gone on since 02:00 UTC, one image at a time.")).toBeTruthy();
 });
 
 test("a standard image whose last rebuild failed has Try again on its row, which rebuilds that image alone; a refusal says why, and a run going on disables it", async () => {
@@ -3450,10 +3450,10 @@ test("a standard image whose last rebuild failed has Try again on its row, which
   fireEvent.click(again);
   await waitFor(() => expect(changes).toEqual(["images.build fake/old"]));
   cleanup();
-  const refused = server([], { rebuildable: images, refusal: "A rebuild has gone on since 02:00 UTC, one image at a time. Start another once it ends." });
+  const refused = server([], { rebuildable: images, refusal: "A rebuild has gone on since 02:00 UTC, one image at a time." });
   const page = settings(refused.handlers, "#option/images");
   fireEvent.click(await page.findByRole("button", { name: "Try the Linux image on Fake host again" }));
-  expect(await page.findByText("A rebuild has gone on since 02:00 UTC, one image at a time. Start another once it ends.")).toBeTruthy();
+  expect(await page.findByText("A rebuild has gone on since 02:00 UTC, one image at a time.")).toBeTruthy();
   cleanup();
   const progress: ImagesStatus["progress"] = { started: Date.now() - 5_000, ended: null, only: null, cleanUp: null, images: [{ name: "fake/linux", kind: "linux", state: "refreshing", detail: null }] };
   const busy = settings(server([], { rebuildable: images, progress }).handlers, "#option/images");
@@ -3528,25 +3528,33 @@ test("while a rebuild runs, the Images page shows how far it is, and each image'
   expect(slot.queryByRole("button", { name: /^Rebuild \d/ })).toBeNull();
 });
 
-test("the Images page says who holds the image run lock and which single builds go on, and what to do once one has ended", async () => {
+const lockSpinner = () => document.querySelector('[data-row-key="image-run-lock"] .animate-spin');
+
+test("the Images page says who holds the image run lock and which single builds go on, and what happens once one has ended", async () => {
   const live = "A rebuild by another instance of BB Box, 0a1b2c3d, has held the image lock since 2026-10-03 02:00:00 UTC. It was last heard from at 2026-10-03 02:30:00 UTC, and counts as ended if it is not heard from by 2026-10-03 02:35:00 UTC.";
-  const slot = settings(server([], { rebuildable: [standardImage("fake/linux", { due: "it fails the doctor" })], lock: { status: "ok", detail: live, fix: null } }).handlers, "#option/images");
+  const slot = settings(server([], { rebuildable: [standardImage("fake/linux", { due: "it fails the doctor" })], lock: { status: "ok", detail: live, ownBuild: false, next: null } }).handlers, "#option/images");
   expect(await slot.findByText("Image run lock")).toBeTruthy();
   expect(slot.getByText(live)).toBeTruthy();
-  expect(slot.queryByText("Run bb box images refresh.")).toBeNull();
+  expect(lockSpinner(), "another instance's lock is text, as that instance may have been killed").toBeNull();
   cleanup();
-  const ended = "A single build of fake/linux by another instance of BB Box, 0a1b2c3d, has gone on since 2026-10-03 02:00:00 UTC. It was last heard from at 2026-10-03 02:00:00 UTC, so it has counted as ended since 2026-10-03 02:05:00 UTC. The next run removes the boxes of what has ended.";
-  const page = settings(server([], { rebuildable: [standardImage("fake/linux")], lock: { status: "warn", detail: ended, fix: "Run bb box images refresh." } }).handlers, "#option/images");
+  const ended = "A rebuild by another instance of BB Box, 0a1b2c3d, has held the lock since 2026-10-03 02:00:00 UTC. It was last heard from at 2026-10-03 02:00:00 UTC, so it has counted as ended since 2026-10-03 02:05:00 UTC. The next run removes the boxes of what has ended.";
+  const page = settings(server([], { rebuildable: [standardImage("fake/linux")], lock: { status: "warn", detail: ended, ownBuild: false, next: "The next rebuild takes the lock over." } }).handlers, "#option/images");
   expect(await page.findByText(ended)).toBeTruthy();
-  expect(page.getByText("Run bb box images refresh.")).toBeTruthy();
+  expect(page.getByText("The next rebuild takes the lock over.")).toBeTruthy();
+  expect(page.queryByText(/bb box images/)).toBeNull();
+  cleanup();
+  const own = "A single build of fake/linux by this instance of BB Box, 0a1b2c3d, has gone on since 2026-10-03 02:00:00 UTC.";
+  const building = settings(server([], { rebuildable: [standardImage("fake/linux")], lock: { status: "ok", detail: own, ownBuild: true, next: null } }).handlers, "#option/images");
+  expect(await building.findByText(own)).toBeTruthy();
+  expect(lockSpinner(), "this instance's own build spins").toBeTruthy();
   cleanup();
   const none = settings(server([], { rebuildable: [standardImage("fake/linux")] }).handlers, "#option/images");
   expect(await none.findByRole("button", { name: "1 image up to date" })).toBeTruthy();
   expect(none.queryByText("Image run lock")).toBeNull();
 });
 
-test("the Images page says when a rebuild left the boxes of ended runs for a later run, as a single build goes on", async () => {
-  const cleanUp = "left fake/9101-build for a later run, as a single build goes on: fake/9100 by this instance of BB Box, 0a1b2c3d, since 2026-10-03 02:00:00 UTC";
+test("the Images page says when a rebuild left the boxes of ended runs for a later run, as a single build went on", async () => {
+  const cleanUp = "left fake/9101-build for a later run, as a single build went on: fake/9100 by this instance of BB Box, 0a1b2c3d, started at 2026-10-03 02:00:00 UTC";
   const running: ImagesStatus["progress"] = { started: Date.now() - 5_000, ended: null, only: null, cleanUp, images: [{ name: "fake/linux", kind: "linux", state: "refreshing", detail: null }] };
   const slot = settings(server([], { rebuildable: [standardImage("fake/linux")], progress: running }).handlers, "#option/images");
   expect(await slot.findByText(`This rebuild ${cleanUp}.`)).toBeTruthy();

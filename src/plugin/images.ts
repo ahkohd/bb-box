@@ -17,6 +17,7 @@ import { refreshImage, type RefreshResult } from "../core/refresh.ts";
 import { defaultSize, kindSizes } from "../core/sizes.ts";
 import type { ImageBakes } from "./bakes.ts";
 import { within } from "./drain.ts";
+import type { ImageLockStatus } from "./contract.ts";
 
 /** The days after which a standard image is due (049): a week for Linux, a month for macOS and Windows. */
 import { PRODUCT } from "../brand.ts";
@@ -41,6 +42,20 @@ const STOPPED_RUN: RunResult = { ok: false, lines: [{ name: "images", outcome: "
 
 function stoppedWithoutABuild(result: RefreshResult, signal: AbortSignal): boolean {
   return !result.ok && signal.aborted;
+}
+
+export type SingleBuildResult = RefreshResult & { readonly stopped: keyof typeof STOPPED_BY | null };
+
+const STOPPED_BY = { plugin: `${PRODUCT} stopped or reloaded`, command: "the command ended" } as const;
+const LAST_OUTPUT_LINES = 20;
+const NEXT_REBUILD_TAKES_THE_LOCK = "The next rebuild takes the lock over.";
+
+export function singleBuildText(image: string, result: SingleBuildResult): string {
+  const head = result.stopped
+    ? `stopped in ${result.seconds} s, as ${STOPPED_BY[result.stopped]}: ${image} keeps its build`
+    : `${result.ok ? "ok" : "FAILED"} in ${result.seconds} s${result.build ? `: ${image} is now ${result.build.build}` : ""}`;
+  const why = result.reason && !result.stopped ? [result.reason, "", ...result.output.slice(-LAST_OUTPUT_LINES)] : [];
+  return [head, ...result.checks.map((check) => `${check.ok ? "ok  " : "FAIL"} ${check.name}: ${check.detail}`), ...why].join("\n");
 }
 /**
  * After BB's server gives another build of BB's app, as after a BB update, the images that carry the old one are
@@ -506,10 +521,10 @@ export class ImageJobs {
     const running = this.#running;
     if (running) {
       const what = running.only === "bb-app" ? "A refresh after a BB update" : "A rebuild";
-      return `${what} has gone on since ${new Date(running.started).toISOString().slice(11, 16)} UTC, one image at a time. Start another once it ends.`;
+      return `${what} has gone on since ${new Date(running.started).toISOString().slice(11, 16)} UTC, one image at a time.`;
     }
     if (this.#stopped) return STOPPING;
-    return lock && this.#heldElsewhere(lock) ? `${this.#refusal(lock)} Start another once it ends.` : null;
+    return lock && this.#heldElsewhere(lock) ? this.#refusal(lock) : null;
   }
 
   async stop(): Promise<void> {
@@ -576,8 +591,8 @@ export class ImageJobs {
     if (heard?.owner === this.#instance) await this.#deps.storage.delete(key);
   }
 
-  #buildWords(build: SingleBuild): string {
-    return `${build.image} by ${instanceWords(build, this.#whose(build))} since ${utc(build.at)}`;
+  #buildWords(build: SingleBuild, from: "since" | "started at"): string {
+    return `${build.image} by ${instanceWords(build, this.#whose(build))} ${from} ${utc(build.at)}`;
   }
 
   async #cleanUpEndedJobs(say: (line: string) => void, signal: AbortSignal): Promise<string | null> {
@@ -597,9 +612,9 @@ export class ImageJobs {
     if (live.length) {
       const names = left.flatMap(({ backend, refs }) => refs.map((ref) => `${backend.id}/${ref}`));
       if (!names.length) return null;
-      const why = `for a later run, as ${live.length === 1 ? "a single build goes" : "single builds go"} on: ${live.map(({ build }) => this.#buildWords(build)).join("; ")}`;
-      say(`leaving ${names.join(", ")} ${why}`);
-      return `left ${names.join(", ")} ${why}`;
+      const one = live.length === 1;
+      say(`leaving ${names.join(", ")} for a later run, as ${one ? "a single build goes" : "single builds go"} on: ${live.map(({ build }) => this.#buildWords(build, "since")).join("; ")}`);
+      return `left ${names.join(", ")} for a later run, as ${one ? "a single build" : "single builds"} went on: ${live.map(({ build }) => this.#buildWords(build, "started at")).join("; ")}`;
     }
     for (const { backend, refs } of left) {
       for (const ref of refs) {
@@ -754,14 +769,16 @@ export class ImageJobs {
   }
 
   /** Rebuilds one image now, due or not, and whatever its last rebuild did: `bb box images build <name>`. */
-  async build(name: string, options: { pinned?: boolean; try?: boolean; signal: AbortSignal; log?: (line: string) => void }): Promise<RefreshResult> {
+  async build(name: string, options: { pinned?: boolean; try?: boolean; signal: AbortSignal; log?: (line: string) => void }): Promise<SingleBuildResult> {
     if (this.#stopped) throw new Error(STOPPING);
     const key = `${BUILDS}${randomBytes(4).toString("hex")}`;
     const stop = new AbortController();
-    const done = this.#buildAsKnown(key, name, { ...options, signal: AbortSignal.any([options.signal, stop.signal]) });
+    const signal = AbortSignal.any([options.signal, stop.signal]);
+    const done = this.#buildAsKnown(key, name, { ...options, signal });
     this.#builds.set(key, { done, stop });
     try {
-      return await done;
+      const result = await done;
+      return { ...result, stopped: stoppedWithoutABuild(result, signal) ? (stop.signal.aborted ? "plugin" : "command") : null };
     } finally {
       this.#builds.delete(key);
     }
@@ -816,11 +833,14 @@ export class ImageJobs {
     return { ...check, detail: `${check.detail} The next run removes the boxes of what has ended.`, status: "warn", fix: "Run bb box images refresh." };
   }
 
-  async lockStatus(): Promise<DoctorCheck | null> {
+  async lockStatus(): Promise<ImageLockStatus | null> {
     const lock = await this.#deps.storage.get<ImageLock>(LOCK);
     const builds = await this.#singleBuilds();
     const shown = lock && !(lock.owner === this.#instance && this.#running) ? lock : undefined;
-    return shown || builds.length ? this.#lockCheck(shown, builds) : null;
+    if (!shown && !builds.length) return null;
+    const { status, detail } = this.#lockCheck(shown, builds);
+    const lockEnded = !!shown && this.#heardWords(shown, false, "run").ended;
+    return { status, detail, ownBuild: builds.some(({ key }) => this.#builds.has(key)), next: lockEnded ? NEXT_REBUILD_TAKES_THE_LOCK : null };
   }
 
   /** The doctor's checks (049): "Nightly rebuilds", and each image whose last rebuild failed or waits for room. */

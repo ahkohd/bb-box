@@ -5,7 +5,7 @@ import type { ImageRecord } from "../src/backends/images.ts";
 import type { Backend, BackendImages, BackendStorage, Capacity, ImageBuild } from "../src/backends/types.ts";
 import type { Versions } from "../src/backends/versions.ts";
 import type { RefreshOptions, RefreshResult } from "../src/core/refresh.ts";
-import { AUTOMATION, ImageJobs, STOPPED_RUN_END_WAIT_MS } from "../src/plugin/images.ts";
+import { AUTOMATION, ImageJobs, singleBuildText, STOPPED_RUN_END_WAIT_MS } from "../src/plugin/images.ts";
 import { imageLine } from "../src/plugin/views.ts";
 import { MemoryStorage } from "./helpers.ts";
 
@@ -452,7 +452,7 @@ test("Rebuild now starts the night's refresh, shows it image by image with its b
   );
   assert.deepEqual(during.images[0]!.step, { at: 3, of: 9 });
   assert.equal(during.images[0]!.line, "#7 [linux 3/9] RUN apt-get install");
-  assert.deepEqual(await job.startNow(), { started: false, message: "A rebuild has gone on since 02:00 UTC, one image at a time. Start another once it ends." });
+  assert.deepEqual(await job.startNow(), { started: false, message: "A rebuild has gone on since 02:00 UTC, one image at a time." });
   gate.open();
   const result = await job.refreshAll();
   assert.equal(result.ok, false);
@@ -475,7 +475,7 @@ test("Try again rebuilds one image alone, due or not, even when its last rebuild
   assert.deepEqual(refreshed, ["9101"]);
   assert.equal((await job.refreshAll()).lines.find((line) => line.name === "proxmox-lxc/9101")?.outcome, "skipped", "a run skips it");
   assert.deepEqual(await job.startOne("proxmox-lxc/9101"), { started: true, message: null });
-  assert.deepEqual(await job.startOne("proxmox-lxc/9100"), { started: false, message: "A rebuild has gone on since 02:01 UTC, one image at a time. Start another once it ends." }, "the clock moved a minute with the first rebuild");
+  assert.deepEqual(await job.startOne("proxmox-lxc/9100"), { started: false, message: "A rebuild has gone on since 02:01 UTC, one image at a time." }, "the clock moved a minute with the first rebuild");
   const again = await job.refreshAll();
   assert.deepEqual(again.lines.map((line) => [line.name, line.outcome]), [["proxmox-lxc/9101", "failed"]], "that image alone, tried again");
   assert.deepEqual(refreshed, ["9101", "9101"]);
@@ -1074,15 +1074,27 @@ test("a rebuild stopped by a stop or reload is not a failure: nothing records it
   assert.deepEqual(next.lines.map((line) => [line.name, line.outcome]), [["proxmox-lxc/9100", "refreshed"]]);
 });
 
-test("a single build stopped by a stop or reload records no failure", async () => {
+test("a single build stopped by a stop or reload records no failure, and the command says it stopped, not that it failed", async () => {
   const shared = new MemoryStorage();
   const gate = heldOpen({ endsOnStop: true });
   const { job } = jobs([aSingleBuild().backend], { storage: shared, gate: gate.wait, refreshEndsOnStop: true });
   const single = job.build("proxmox-lxc/9100", { signal: notStopped() });
   await building(gate, single);
   await job.stop();
-  assert.equal((await single).ok, false);
+  const result = await single;
+  assert.equal(result.ok, false, "the command still exits 1");
+  assert.equal(singleBuildText("proxmox-lxc/9100", result), "stopped in 5 s, as BB Box stopped or reloaded: proxmox-lxc/9100 keeps its build");
   assert.deepEqual(await job.failures(), []);
+});
+
+test("a single build whose command ends says it stopped as the command ended", async () => {
+  const gate = heldOpen({ endsOnStop: true });
+  const { job } = jobs([aSingleBuild().backend], { gate: gate.wait, refreshEndsOnStop: true });
+  const command = new AbortController();
+  const single = job.build("proxmox-lxc/9100", { signal: command.signal });
+  await building(gate, single);
+  command.abort();
+  assert.equal(singleBuildText("proxmox-lxc/9100", await single), "stopped in 5 s, as the command ended: proxmox-lxc/9100 keeps its build");
 });
 
 test("Rebuild now and Try again refuse while another instance holds the image lock, and say which run holds it", async () => {
@@ -1091,7 +1103,7 @@ test("Rebuild now and Try again refuse while another instance holds the image lo
   await storage.set("images/lock", { at: NOW - 60_000, owner: "0a1b2c3d", beat: NOW - 30_000 });
   const refusal = {
     started: false,
-    message: "A rebuild by another instance of BB Box, 0a1b2c3d, has held the image lock since 2026-10-03 01:59:00 UTC. It was last heard from at 2026-10-03 01:59:30 UTC, and counts as ended if it is not heard from by 2026-10-03 02:04:30 UTC. Start another once it ends.",
+    message: "A rebuild by another instance of BB Box, 0a1b2c3d, has held the image lock since 2026-10-03 01:59:00 UTC. It was last heard from at 2026-10-03 01:59:30 UTC, and counts as ended if it is not heard from by 2026-10-03 02:04:30 UTC.",
   };
   assert.deepEqual(await job.startNow(), refusal);
   assert.deepEqual(await job.startOne("proxmox-lxc/9100"), refusal);
@@ -1122,7 +1134,7 @@ test("a refresh that leaves the clean-up for a later run, as a single build goes
   const result = await job.refreshAll();
   const kept = result.lines.find((line) => line.name === "clean-up");
   assert.equal(kept?.outcome, "skipped");
-  assert.match(kept!.detail, /^left proxmox-lxc\/9101-build for a later run, as a single build goes on: proxmox-lxc\/9100 by this instance of BB Box, [0-9a-f]{8}, since 2026-10-03 02:00:00 UTC$/);
+  assert.match(kept!.detail, /^left proxmox-lxc\/9101-build for a later run, as a single build went on: proxmox-lxc\/9100 by this instance of BB Box, [0-9a-f]{8}, started at 2026-10-03 02:00:00 UTC$/, "the record is in the past tense, as the page shows it after the build ends");
   assert.deepEqual((await shared.get<{ lines: unknown[] }>("images/last-run"))!.lines, result.lines);
   assert.equal(job.progress()!.cleanUp, kept!.detail);
   gate.open();
@@ -1253,7 +1265,29 @@ test("the Images page's lock line leaves out this instance's own run, which the 
   const run = job.refreshAll();
   await building(gate, run);
   assert.equal(await job.lockStatus(), null, "the page shows this instance's run itself");
-  assert.match((await other.job.lockStatus())!.detail, /^A rebuild by another instance of BB Box, [0-9a-f]{8}, has held the lock since 2026-10-03 02:00:00 UTC\. It was last heard from at/);
+  const seen = (await other.job.lockStatus())!;
+  assert.match(seen.detail, /^A rebuild by another instance of BB Box, [0-9a-f]{8}, has held the lock since 2026-10-03 02:00:00 UTC\. It was last heard from at/);
+  assert.deepEqual([seen.ownBuild, seen.next], [false, null], "another instance's live run is no build of this one's, and nothing is next");
   gate.open();
   await run;
+});
+
+test("the Images page's lock line says which builds are this instance's own, and that the next rebuild takes an ended lock over", async (t: TestContext) => {
+  const shared = new MemoryStorage();
+  const clock = { now: NOW };
+  const gate = heldOpen();
+  t.after(gate.open);
+  const builder = jobs([aSingleBuild().backend], { storage: shared, gate: gate.wait, clock });
+  const other = jobs([aSingleBuild().backend], { storage: shared, clock });
+  const single = builder.job.build("proxmox-lxc/9100", { signal: notStopped() });
+  await building(gate, single);
+  assert.deepEqual([(await builder.job.lockStatus())!.ownBuild, (await other.job.lockStatus())!.ownBuild], [true, false]);
+
+  await shared.set("images/lock", { at: NOW, owner: "0a1b2c3d", beat: NOW });
+  clock.now = NOW + 5 * 60_000;
+  const ended = (await other.job.lockStatus())!;
+  assert.equal(ended.status, "warn");
+  assert.equal(ended.next, "The next rebuild takes the lock over.");
+  gate.open();
+  await single;
 });

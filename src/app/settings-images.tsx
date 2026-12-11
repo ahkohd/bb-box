@@ -294,8 +294,12 @@ function ImageLockRow({ lock }: { lock: ImageLockStatus }) {
   return (
     <div className="px-4 py-2.5" data-row-key="image-run-lock">
       <p className="text-sm text-foreground">Image run lock</p>
-      <StateLine tone={ended ? "warn" : "busy"} words={lock.detail} className="mt-0.5 [&_span]:break-words" />
-      {ended && lock.fix ? <p className="mt-1 text-xs leading-snug text-subtle-foreground">{lock.fix}</p> : null}
+      {ended || lock.ownBuild ? (
+        <StateLine tone={ended ? "warn" : "busy"} words={lock.detail} className="mt-0.5 [&_span]:break-words" />
+      ) : (
+        <p className="mt-0.5 text-xs leading-snug break-words text-muted-foreground">{lock.detail}</p>
+      )}
+      {ended && lock.next ? <p className="mt-1 text-xs leading-snug text-subtle-foreground">{lock.next}</p> : null}
     </div>
   );
 }

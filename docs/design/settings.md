@@ -392,11 +392,16 @@ overview, dimmed, until the person leaves BB Box's settings.
 - **Image run lock**: above Rebuild what is due, while another instance's
   run holds the lock or a single build goes on. It says which run or build,
   by which instance, since when, and when it counts as ended, as `bb box
-  doctor` does. Once one has ended, its line is in the warning tone, with
-  its fix under it. This instance's own run is not repeated there.
+  doctor` does. A spinner shows only while one of this instance's own
+  single builds goes on; another instance's lock is plain text, as that
+  instance may have been killed. Once one has ended, its line is in the
+  warning tone, and once the lock has ended, a line under it says "The next
+  rebuild takes the lock over." It names no command. This instance's own run
+  is not repeated there.
 - Under Rebuild what is due, when a run left the boxes of ended runs for a
-  later run because a single build went on, a line says so: "The last
-  rebuild left ... for a later run, as a single build goes on: ...".
+  later run because a single build went on, a line says so in the past
+  tense: "The last rebuild left ... for a later run, as a single build went
+  on: ...".
 - **Projects' images**: a row each, with its name, its projects' names, its
   kinds and its builds on one state line, "When it is built ahead", a menu
   that acts at once (Built when used often, Always built ahead, Run at each

@@ -14,6 +14,7 @@ import { LIVE_CHECKS_VARIABLE, type ReplyDrops } from "./live-checks.ts";
 import { PRESETS } from "../core/sizes.ts";
 import { SHARED_MACOS_WORDS } from "../core/device-host.ts";
 import { BUILD_FREE_GB } from "./docker-images.ts";
+import { singleBuildText } from "./images.ts";
 import type { BbBox } from "./setup.ts";
 import { adminText, boxDetail, historyText, transferWords, TO_YOUR_MACHINES, joinAgainWords, dockerText, kindResizeText, kindSnapshotText, resizeText, boxLine, configText, doctorText, idleWords, imageLine, ownImageLines, movedText, problemsText, startingWords, tryText, userspaceFixLine, versionsText } from "./views.ts";
 import { listensOnEveryAddress, reachableUrl, setupDocker, type ListenOffer } from "./setup-docker.ts";
@@ -694,12 +695,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           run: ({ positionals, options }, ctx) =>
             guard("Building the image", async () => {
               const result = await app.imageJobs.build(positionals.image, { pinned: !!options.pinned, try: !!options.try, signal: ctx.signal ?? new AbortController().signal });
-              const lines = [
-                `${result.ok ? "ok" : "FAILED"} in ${result.seconds} s${result.build ? `: ${positionals.image} is now ${result.build.build}` : ""}`,
-                ...result.checks.map((check) => `${check.ok ? "ok  " : "FAIL"} ${check.name}: ${check.detail}`),
-                ...(result.reason ? [result.reason, "", ...result.output.slice(-20)] : []),
-              ];
-              return { exitCode: result.ok ? 0 : 1, stdout: `${lines.join("\n")}\n` };
+              return { exitCode: result.ok ? 0 : 1, stdout: `${singleBuildText(positionals.image, result)}\n` };
             }),
         }),
         "images versions": cliCommand({

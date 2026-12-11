@@ -803,7 +803,8 @@ rebuilt each night. A project can add a script on top.
   or single build. Rebuild now and Try again read the lock first, and
   refuse with what holds it while another instance's run goes on. A lock
   whose heartbeat is 5 minutes old counts as ended, and the next run takes
-  it. A single build (`bb box images build`) keeps a record of its own in
+  it. A single build (`bb box images build`) reads no lock and runs beside
+  a run, where Try again is a run of one image. It keeps a record of its own in
   the same storage, with the same owner and heartbeat, written before it
   makes a box. A run's first step lists the image boxes and builds left
   behind, then reads those records, and removes nothing while any single
