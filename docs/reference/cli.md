@@ -369,13 +369,13 @@ Usage:
   bb box stats [--since <value>] [--until <value>] [--by <day|week|month|year>] [--group <os|kind|backend|project|size|thread|model>] [--backend <value>] [--os <value>] [--project <value>] [--json]
 
 Options:
-  --since <value>             The first day, as YYYY-MM-DD, or all for all history. Defaults to 29 days before --until.
-  --until <value>             The last day, as YYYY-MM-DD. Defaults to today.
+  --since <value>             The first day, as YYYY-MM-DD, or all for all history. Defaults to 29 days before --until. A week, month or year it cuts short counts only its days from then.
+  --until <value>             The last day, as YYYY-MM-DD, on or after --since. Defaults to today. A week, month or year it cuts short counts only its days up to then.
   --by <day|week|month|year>  One row for each day, week, month or year. Defaults to day.
   --group <os|kind|backend|project|size|thread|model>  Split each row by OS, kind, backend, project, size, thread or the asking agent's model.
-  --backend <value>           Only boxes from this backend, by its ID or name from bb box kinds.
-  --os <value>                Only boxes of this OS: linux, macos, windows, ios or android.
-  --project <value>           Only boxes of this project, by its name or ID.
+  --backend <value>           Only boxes from this backend, by its name from bb box kinds, such as "Docker on build-1", or its ID. One box stats do not know is refused, with the names they know.
+  --os <value>                Only boxes of this OS: Linux, macOS, Windows, iOS or Android. Another is refused.
+  --project <value>           Only boxes of this project, by its name or ID. One box stats do not know is refused, with the names they know.
   --json                      Print JSON.
   --help, -h                  Show this help and exit
 ```

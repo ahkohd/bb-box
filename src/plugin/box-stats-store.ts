@@ -116,6 +116,15 @@ export const BOX_FAILURES_MIGRATION = [
   `UPDATE ${SCHEMA}.box_lives SET failed_starts = 0, failed_releases = 0`,
 ].join(";\n");
 
+const FIRST_HELD_SPAN = (column: "thread" | "project") =>
+  `(SELECT s.${column} FROM ${SCHEMA}.box_spans AS s WHERE s.life = box_lives.id AND s.started_at >= COALESCE(box_lives.claimed_at, box_lives.made_at) ORDER BY s.started_at, s.rowid LIMIT 1)`;
+
+export const BOX_MADE_UNDER_MIGRATION = [
+  `ALTER TABLE ${SCHEMA}.box_lives ADD COLUMN ${shortText("made_thread")}`,
+  `ALTER TABLE ${SCHEMA}.box_lives ADD COLUMN ${shortText("made_project")}`,
+  `UPDATE ${SCHEMA}.box_lives SET made_thread = ${FIRST_HELD_SPAN("thread")}, made_project = ${FIRST_HELD_SPAN("project")}`,
+].join(";\n");
+
 const ENDS_A_LIFE: ReadonlySet<string> = new Set<LifeEnd>(["released", "forgotten", "acquire-failed"]);
 const GONE: string = "gone";
 const RECORDED: ReadonlySet<string> = new Set<string>(RECORDED_FAILURES);
@@ -152,6 +161,8 @@ interface LifeRow {
   backfilled: number;
   folded_at: number | null;
   folded_to: number | null;
+  made_thread: string | null;
+  made_project: string | null;
 }
 
 interface SpanRow {
@@ -209,12 +220,18 @@ export function storedFacts(facts: BoxFacts | null | undefined): string | null {
   return new TextEncoder().encode(text).length <= FACTS_BYTES ? text : null;
 }
 
+function madeUnder(row: LifeRow): { readonly thread: string; readonly project: string | null } {
+  return row.made_thread === null ? { thread: row.thread, project: row.project } : { thread: row.made_thread, project: row.made_project };
+}
+
 function lifeOf(row: LifeRow): BoxLife {
+  const made = madeUnder(row);
   return {
     box: row.box,
     holder: holderOf(row.thread),
     thread: row.thread,
     project: row.project,
+    madeUnder: { holder: holderOf(made.thread), ...made },
     madeAt: row.made_at,
     claimedAt: row.claimed_at,
     readyAt: row.ready_at,
@@ -421,10 +438,12 @@ export class BoxStatsTables {
     const claim = made && facts.from === "spare";
     this.#db()
       .prepare(
-        `INSERT INTO ${this.#t("box_lives")} (box, thread, project, made_at, claimed_at, waited_ms, seen_at, first_at, backend, kind, os, size, origin, price, provider, model, partial) VALUES (${Array(17).fill("?").join(", ")})`,
+        `INSERT INTO ${this.#t("box_lives")} (box, thread, project, made_thread, made_project, made_at, claimed_at, waited_ms, seen_at, first_at, backend, kind, os, size, origin, price, provider, model, partial) VALUES (${Array(19).fill("?").join(", ")})`,
       )
       .run(
         event.box,
+        short(facts.thread) ?? event.thread,
+        short(facts.project),
         short(facts.thread) ?? event.thread,
         short(facts.project),
         made && !claim ? event.at : null,
@@ -452,8 +471,12 @@ export class BoxStatsTables {
     const claimedAt = fromSpares && life.claimed_at === null ? event.at : life.claimed_at;
     const waitedMs = fromSpares && event.kind === "made" ? (facts.waitedMs ?? null) : life.waited_ms;
     const origin = fromSpares ? "spare" : life.origin;
+    const madeHere = fromSpares || (event.kind === "made" && life.made_at === null);
+    const made = madeHere ? { thread, project } : madeUnder(life);
     if (thread !== life.thread || project !== life.project) this.#split(life.id, event.at, { thread, project, price: life.price });
-    this.#db().prepare(`UPDATE ${this.#t("box_lives")} SET thread = ?, project = ?, claimed_at = ?, waited_ms = ?, origin = ? WHERE id = ?`).run(thread, project, claimedAt, waitedMs, origin, life.id);
+    this.#db()
+      .prepare(`UPDATE ${this.#t("box_lives")} SET thread = ?, project = ?, made_thread = ?, made_project = ?, claimed_at = ?, waited_ms = ?, origin = ? WHERE id = ?`)
+      .run(thread, project, made.thread, made.project, claimedAt, waitedMs, origin, life.id);
     return this.#life(life.box)!;
   }
 

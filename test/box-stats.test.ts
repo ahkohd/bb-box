@@ -12,6 +12,7 @@ import type { GeneralConfig } from "../src/core/config.ts";
 import { openBoxFiles, type AttachedFile } from "../src/plugin/attached-files.ts";
 import { askerOf } from "../src/plugin/asker.ts";
 import { ATTACHED_LIFE_CAP, BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
+import { BOX_FAILURES_MIGRATION, BOX_MADE_UNDER_MIGRATION } from "../src/plugin/box-stats-store.ts";
 import { eventLine, type BoxView } from "../src/plugin/views.ts";
 import { headline } from "../src/app/box-words.ts";
 import { FakeBackend } from "./fake-backend.ts";
@@ -279,7 +280,7 @@ test("the backfill reads box records, released boxes' snapshots and the earlier 
 test("the migration for failures gives each failed start and release a life already counted a row at the time it was made or claimed (115)", () => {
   const folder = tempDir("box-stats-failures");
   const before = storage(folder);
-  openBoxFiles(before, { log: BOX_LOG_MIGRATIONS.slice(0, -1), history: [] });
+  openBoxFiles(before, { log: BOX_LOG_MIGRATIONS.slice(0, BOX_LOG_MIGRATIONS.indexOf(BOX_FAILURES_MIGRATION)), history: [] });
   const life = before.handle().prepare("INSERT INTO boxlog.box_lives (box, thread, project, made_at, claimed_at, first_at, seen_at, failed_starts, failed_releases) VALUES (?, ?, 'prj_one', ?, ?, ?, 900, ?, ?)");
   life.run("bxmade", THREAD, 100, null, 100, 2, 1);
   life.run("bxclaim", THREAD, 50, 300, 50, 0, 1);
@@ -289,7 +290,7 @@ test("the migration for failures gives each failed start and release a life alre
 
   const after = storage(folder);
   const files = openBoxFiles(after, { log: BOX_LOG_MIGRATIONS, history: [] });
-  assert.equal(files.log.migrationsRun, 1);
+  assert.equal(files.log.migrationsRun, BOX_LOG_MIGRATIONS.length - BOX_LOG_MIGRATIONS.indexOf(BOX_FAILURES_MIGRATION));
   const read = new BoxLogStore({ file: files.log }).lives(0, ALL_TIME);
   assert.deepEqual(
     read.failures.map((failure) => [failure.box, failure.holder, failure.at, failure.kind, failure.project]).sort(),
@@ -362,6 +363,54 @@ test("a resize or transfer splits a stretch only while the box runs, and a trans
   const read = log.lives(0, ALL_TIME);
   assert.deepEqual(stretches(read), [["threads", 10, 20], ["machines", 20, 30], ["threads", 60, 60]], "a repeated start opens nothing, and an end before the start is the start");
   assert.deepEqual([read.lives[0]!.thread, read.lives[0]!.project, read.lives[0]!.size?.cores], ["thr_two", "prj_two", 8]);
+});
+
+test("a box keeps the holder, thread and project it was made under through transfers, and a spare claim or a late made sets them (115)", () => {
+  const { files } = opened();
+  const log = new BoxLogStore({ file: files.log });
+  log.record(event("bxmade", 10, "made", { power: "running", facts: { ...MADE_FACTS, project: "prj_one" } }));
+  log.record(event("bxmade", 20, "transferred", { facts: { thread: OPERATOR, project: null } }));
+  log.record(event("bxmade", 30, "transferred", { facts: { thread: "thr_two", project: "prj_two" } }));
+  log.record(event("bxspare", 10, "made", { thread: SPARES, power: "running", facts: { ...MADE_FACTS, thread: SPARES } }));
+  log.record(event("bxspare", 20, "made", { power: "running", facts: { ...MADE_FACTS, from: "spare", project: "prj_one" } }));
+  log.record(event("bxspare", 30, "transferred", { facts: { thread: OPERATOR, project: null } }));
+  log.record(event("bxlate", 10, "started", { thread: "thr_two", power: "running" }));
+  log.record(event("bxlate", 20, "made", { power: "running", facts: { ...MADE_FACTS, project: "prj_one" } }));
+  log.record(event("bxlate", 30, "transferred", { facts: { thread: OPERATOR, project: null } }));
+  const madeUnder = Object.fromEntries(log.lives(0, ALL_TIME).lives.map((life) => [life.box, [life.madeUnder.holder, life.madeUnder.thread, life.madeUnder.project, life.holder]]));
+  assert.deepEqual(madeUnder, {
+    bxmade: ["threads", THREAD, "prj_one", "threads"],
+    bxspare: ["threads", THREAD, "prj_one", "machines"],
+    bxlate: ["threads", THREAD, "prj_one", "machines"],
+  });
+});
+
+test("the migration for made holders takes each life's from its first stretch after it was made or claimed, and the life's own where it has none (115)", () => {
+  const folder = tempDir("box-stats-made-under");
+  const before = storage(folder);
+  openBoxFiles(before, { log: BOX_LOG_MIGRATIONS.slice(0, BOX_LOG_MIGRATIONS.indexOf(BOX_MADE_UNDER_MIGRATION)), history: [] });
+  const db = before.handle();
+  const life = db.prepare("INSERT INTO boxlog.box_lives (box, thread, project, made_at, claimed_at, first_at, seen_at) VALUES (?, ?, NULL, 10, ?, 10, 40)");
+  const span = db.prepare("INSERT INTO boxlog.box_spans (life, started_at, ended_at, thread, project) VALUES ((SELECT id FROM boxlog.box_lives WHERE box = ?), ?, ?, ?, ?)");
+  life.run("bxmoved", OPERATOR, null);
+  span.run("bxmoved", 10, 20, THREAD, "prj_one");
+  span.run("bxmoved", 20, null, OPERATOR, null);
+  life.run("bxspare", OPERATOR, 20);
+  span.run("bxspare", 10, 20, SPARES, null);
+  span.run("bxspare", 20, 30, THREAD, "prj_one");
+  span.run("bxspare", 30, null, OPERATOR, null);
+  life.run("bxstopped", OPERATOR, null);
+  before.close();
+
+  const after = storage(folder);
+  const files = openBoxFiles(after, { log: BOX_LOG_MIGRATIONS, history: [] });
+  assert.equal(files.log.migrationsRun, 1);
+  const lives = new BoxLogStore({ file: files.log }).lives(0, ALL_TIME).lives;
+  assert.deepEqual(Object.fromEntries(lives.map((life) => [life.box, [life.madeUnder.holder, life.madeUnder.project]])), {
+    bxmoved: ["threads", "prj_one"],
+    bxspare: ["threads", "prj_one"],
+    bxstopped: ["machines", null],
+  });
 });
 
 test("a spare a thread starts on from BB's picker is transferred to your machines by BB Box, and its stretch moves with it (115)", async () => {

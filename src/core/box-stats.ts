@@ -47,11 +47,15 @@ export function madeFacts(box: BoxRecord, from: BoxOrigin, asker: Asker | null, 
   };
 }
 
-export interface BoxLife {
-  readonly box: string;
+export interface Held {
   readonly holder: Holder;
   readonly thread: string;
   readonly project: string | null;
+}
+
+export interface BoxLife extends Held {
+  readonly box: string;
+  readonly madeUnder: Held;
   readonly madeAt: number | null;
   readonly claimedAt: number | null;
   readonly readyAt: number | null;
@@ -111,7 +115,7 @@ export const FAILED_COUNT: Readonly<Record<FailureKind, "acquires" | "starts" | 
 
 export function failuresOf(lives: readonly BoxLife[], recorded: readonly BoxFailure[]): BoxFailure[] {
   const acquires = lives.flatMap((life): BoxFailure[] =>
-    life.ended === "acquire-failed" && life.endedAt !== null ? [{ box: life.box, holder: life.holder, thread: life.thread, project: life.project, at: life.endedAt, kind: "acquire-failed" }] : [],
+    life.ended === "acquire-failed" && life.endedAt !== null ? [{ box: life.box, ...life.madeUnder, at: life.endedAt, kind: "acquire-failed" }] : [],
   );
   return [...acquires, ...recorded];
 }
@@ -182,12 +186,10 @@ export function madeEntries(life: BoxLife): MadeEntry[] {
   return [
     ...asSpare,
     {
-      holder: life.holder,
+      ...life.madeUnder,
       at,
       from: claimed ? "spare" : life.from,
       readyMs: life.ended === "acquire-failed" ? null : claimed ? life.waitedMs : life.readyMs,
-      project: life.project,
-      thread: life.thread,
       model: life.model,
     },
   ];

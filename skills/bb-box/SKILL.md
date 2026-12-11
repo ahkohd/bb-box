@@ -646,7 +646,14 @@ agent mostly needs:
   for thread boxes, your machines and spares apart. `--by day|week|month|year`,
   `--group os|kind|backend|project|size|thread|model`, `--since`, `--until`
   and `--json`. Before about 400 days ago it answers by month and year only,
-  and it says where history starts.
+  and it says where history starts. It counts only the days from `--since`
+  to `--until`, so a week, month or year they cut short counts only its days
+  inside them. JSON periods have a `start` and an `end`. A box counts as made
+  for the thread or holder that made or claimed it: a transfer is not a made
+  for the new holder. Acquires refused before a box was recorded are not
+  counted. A backend, OS or project it does not know is refused, with the
+  names it knows. The text leaves out empty periods and holders. The JSON
+  keeps them.
 
 The Files view opens one folder level first, then fills quick open in the background. Cached folders refresh quietly. Its tree is on the right on wide windows; the create menu sits beside the path. These panel calls remain unavailable to agents.
 

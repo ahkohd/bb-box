@@ -1,7 +1,7 @@
 import { BOX_ORIGINS, type BoxOrigin, type FactSize } from "./box-log.ts";
 import { emptyBins, mostAtOnce, sizeKey } from "./box-months.ts";
 import { FAILED_COUNT, failuresOf, madeEntries, readyBin, READY_BIN_SECONDS, type BoxFailure, type BoxLife, type BoxSpan, type Holder, type MadeEntry, type MonthRow, type StatsData } from "./box-stats.ts";
-import { civilOf, dayKey, nextPeriod, parseMonthKey, periodOf, startOfCivil, type CivilDate, type PeriodUnit } from "./calendar.ts";
+import { addDays, civilOf, dayKey, nextPeriod, parseMonthKey, periodOf, startOfCivil, type CivilDate, type PeriodUnit } from "./calendar.ts";
 
 export const STATS_GROUPS = ["os", "kind", "backend", "project", "size", "thread", "model"] as const;
 export type StatsGroup = (typeof STATS_GROUPS)[number];
@@ -49,6 +49,7 @@ export interface StatsGroupRow {
 
 export interface StatsPeriod {
   readonly start: string;
+  readonly end: string;
   readonly totals: StatsTotals;
   readonly groups?: readonly StatsGroupRow[];
 }
@@ -67,9 +68,10 @@ export interface StatsReport {
   readonly group: StatsGroup | null;
   readonly timeZone: string;
   readonly filters: StatsFilters;
+  readonly filterLabels: StatsFilters;
   readonly history: { readonly startsAt: string | null; readonly completeFrom: string | null; readonly livesFrom: string | null };
   readonly holders: readonly HolderStats[];
-  readonly peakAcrossHolders: readonly { readonly start: string; readonly peak: number | null }[];
+  readonly peakAcrossHolders: readonly { readonly start: string; readonly end: string; readonly peak: number | null }[];
   readonly notShared: readonly never[];
 }
 
@@ -178,25 +180,27 @@ interface Items {
 
 interface Window {
   readonly key: string;
+  readonly lastKey: string;
   readonly start: number;
   readonly end: number;
-  readonly first: CivilDate;
 }
+
+const later = (one: CivilDate, other: CivilDate) => (dayKey(one) >= dayKey(other) ? one : other);
+const earlier = (one: CivilDate, other: CivilDate) => (dayKey(one) <= dayKey(other) ? one : other);
 
 function windowsOf(from: CivilDate, to: CivilDate, by: PeriodUnit, timeZone: string): Window[] {
   const windows: Window[] = [];
-  const last = startOfCivil(to, timeZone);
-  for (let at = periodOf(from, by); startOfCivil(at, timeZone) <= last; at = nextPeriod(at, by)) {
-    windows.push({ key: dayKey(at), start: startOfCivil(at, timeZone), end: startOfCivil(nextPeriod(at, by), timeZone), first: at });
+  for (let at = periodOf(from, by); dayKey(at) <= dayKey(to); at = nextPeriod(at, by)) {
+    const first = later(at, from);
+    const last = earlier(addDays(nextPeriod(at, by), -1), to);
+    windows.push({ key: dayKey(first), lastKey: dayKey(last), start: startOfCivil(first, timeZone), end: startOfCivil(addDays(last, 1), timeZone) });
   }
   return windows;
 }
 
-function monthInWindow(month: string, window: Window, by: PeriodUnit): boolean {
-  const start = parseMonthKey(month);
-  if (by === "month") return start.year === window.first.year && start.month === window.first.month;
-  if (by === "year") return start.year === window.first.year;
-  return false;
+function monthWithin(month: string, window: Pick<Window, "key" | "lastKey">): boolean {
+  const first = parseMonthKey(month);
+  return dayKey(first) >= window.key && dayKey(addDays(nextPeriod(first, "month"), -1)) <= window.lastKey;
 }
 
 interface Keyed {
@@ -239,6 +243,18 @@ function heldKeyed(life: BoxLife, held: { readonly holder: Holder; readonly proj
 
 function monthKeyed(row: MonthRow): Keyed {
   return { os: row.os, kind: row.kind, backend: row.backend, size: row.size, project: row.project, thread: null, model: null };
+}
+
+export function heavierFirst(a: StatsGroupRow, b: StatsGroupRow): number {
+  return b.totals.boxHours - a.totals.boxHours || b.totals.made - a.totals.made || a.label.localeCompare(b.label);
+}
+
+function filterLabels(filters: StatsFilters, labels: StatsLabels): StatsFilters {
+  const label = (field: keyof StatsFilters) => {
+    const value = filters[field];
+    return value === undefined ? {} : { [field]: labels[field]?.(value) ?? value };
+  };
+  return { ...label("backend"), ...label("os"), ...label("project") };
 }
 
 function addEntry(tally: Tally, entry: MadeEntry): void {
@@ -364,16 +380,16 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
     for (const row of data.months) if (row.holder === holder && monthsIn(row.month) && matches(monthKeyed(row), query.filters)) keys.set(ONLY_IN_LIVES.has(group) ? null : groupKey(monthKeyed(row), group), monthKeyed(row));
     return [...keys]
       .map(([key, keyed]) => ({ key, label: labelOf(group, key, keyed, labels), totals: totalsOf(tallyFor(items, holder, window.start, window.end, monthsIn, key)) }))
-      .sort((a, b) => b.totals.boxHours - a.totals.boxHours || b.totals.made - a.totals.made || a.label.localeCompare(b.label));
+      .sort(heavierFirst);
   };
 
   const range = windows.length ? { start: windows[0]!.start, end: windows.at(-1)!.end } : { start: 0, end: 0 };
-  const monthsInRange = (month: string) => windows.some((window) => monthInWindow(month, window, query.by));
+  const monthsInRange = (month: string) => windows.some((window) => monthWithin(month, window));
   const holders: HolderStats[] = HOLDERS.map((holder) => {
     const periods = windows.map((window, index) => {
-      const monthsIn = (month: string) => monthInWindow(month, window, query.by);
+      const monthsIn = (month: string) => monthWithin(month, window);
       const totals = totalsOf(tallyFor(inWindow[index]!, holder, window.start, window.end, monthsIn, undefined));
-      return query.group ? { start: window.key, totals, groups: groupsOf(inWindow[index]!, holder, window, monthsIn) } : { start: window.key, totals };
+      return query.group ? { start: window.key, end: window.lastKey, totals, groups: groupsOf(inWindow[index]!, holder, window, monthsIn) } : { start: window.key, end: window.lastKey, totals };
     });
     return {
       holder,
@@ -382,14 +398,15 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
       periods,
     };
   });
-  const peakAcrossHolders = windows.map((window, index) => ({ start: window.key, peak: totalsOf(tallyFor(inWindow[index]!, null, window.start, window.end, (month) => monthInWindow(month, window, query.by), undefined)).peak }));
+  const peakAcrossHolders = windows.map((window, index) => ({ start: window.key, end: window.lastKey, peak: totalsOf(tallyFor(inWindow[index]!, null, window.start, window.end, (month) => monthWithin(month, window), undefined)).peak }));
   return {
-    from: windows[0]?.key ?? dayKey(periodOf(from, query.by)),
+    from: windows[0]?.key ?? dayKey(from),
     to: dayKey(query.to),
     by: query.by,
     group: query.group,
     timeZone,
     filters: query.filters,
+    filterLabels: filterLabels(query.filters, labels),
     history: {
       startsAt: startsAt === null ? null : new Date(startsAt).toISOString(),
       completeFrom: data.backfilledAt === null ? null : new Date(data.backfilledAt).toISOString(),

@@ -143,7 +143,7 @@ test("stats count a spare as made for the spares and a claim as made from a spar
   w.clock.now = at("2026-12-10T12:00:00Z");
   const report = w.report({ from: day("2026-12-01"), by: "week" });
   assert.deepEqual(report.holders.map((each) => each.holder), ["threads", "machines", "spares"]);
-  assert.equal(report.from, "2026-11-30", "weeks start on Monday");
+  assert.equal(report.from, "2026-12-01", "the first week starts on --since, not on its Monday");
   const totals = threads(report).totals;
   assert.equal(totals.made, 4);
   assert.deepEqual(totals.from, { cold: 3, spare: 1, warm: 0, fork: 0 });
@@ -171,7 +171,7 @@ test("bb box stats defaults to the last 30 days by day, takes names for backends
   await assert.rejects(boxStats(sources, { since: "last week" }), /--since takes a date as YYYY-MM-DD/);
   const text = statsText(report);
   assert.match(text, /^Box stats from 11 November 2026 to 10 December 2026, by day\. Days are in Europe\/London\.$/m);
-  assert.match(text, /^Thread boxes\nDay +Made +Failed +Box hours +Most at once +Median ready \(cold, spare\) +Cost$/m);
+  assert.match(text, /^Thread boxes\nDay +Made +Failed +Box hours +Most at once +Median ready \(new, spare\) +Cost$/m);
   assert.match(text, /^9 December 2026 +1 +0 +14\.0 +1 +30 s, - +-$/m);
   assert.match(text, /^All time +1 +0 +26\.0 +1 +30 s, - +-$/m);
   assert.match(text, /^Most running at once, across all three$/m);
@@ -241,4 +241,157 @@ test("a failure after a life's made entry was folded counts in its own period, a
   const after = w.report({ to: day("2028-02-10") });
   assert.deepEqual(failedIn(machines(after)), [["2026-11-01", { acquires: 0, starts: 1, releases: 0 }]]);
   assert.equal(machines(after).allTime.failed.starts, 1);
+});
+
+const sourcesOf = (w: ReturnType<typeof world>) => ({
+  boxLog: w.log,
+  backends: () => [{ id: "docker-1", label: "Docker on build-1" }],
+  projects: async () => [
+    { id: "prj_one", name: "Garden" },
+    { id: "prj_two", name: "Orchard" },
+  ],
+  threadTitle: async (threadId: string) => (threadId === THREAD ? "Fix the build" : null),
+  now: () => w.clock.now,
+});
+
+const madeAndEnded = (w: ReturnType<typeof world>, box: string, from: string, facts: Partial<BoxFacts> = {}) => {
+  w.made(box, at(from), facts);
+  w.released(box, at(from) + HOUR, facts.thread ?? THREAD);
+};
+
+test("stats count only inside --since and --until: a period they cut short counts its own days and says which they are (115)", async () => {
+  const w = world();
+  madeAndEnded(w, "bxbefore", "2026-11-30T10:00:00Z");
+  madeAndEnded(w, "bxinside", "2026-12-02T10:00:00Z");
+  madeAndEnded(w, "bxafter", "2026-12-11T10:00:00Z");
+  w.clock.now = at("2026-12-12T12:00:00Z");
+  const sources = sourcesOf(w);
+  const shape = (report: Awaited<ReturnType<typeof boxStats>>) => threads(report).periods.map((period) => [period.start, period.end, period.totals.made, period.totals.boxHours]);
+
+  const month = await boxStats(sources, { since: "2026-12-01", until: "2026-12-10", by: "month" });
+  assert.deepEqual([month.from, month.to], ["2026-12-01", "2026-12-10"]);
+  assert.deepEqual(shape(month), [["2026-12-01", "2026-12-10", 1, 1]], "the box made on 11 December is not counted");
+  assert.equal(threads(month).totals.made, 1);
+  assert.match(statsText(month), /^1 to 10 December 2026 +1 +0 +1\.0 /m);
+
+  const week = await boxStats(sources, { since: "2026-12-01", until: "2026-12-10", by: "week" });
+  assert.equal(week.from, "2026-12-01");
+  assert.deepEqual(shape(week), [
+    ["2026-12-01", "2026-12-06", 1, 1],
+    ["2026-12-07", "2026-12-10", 0, 0],
+  ], "the box made on Monday 30 November is not counted");
+  assert.deepEqual(week.peakAcrossHolders.map((each) => [each.start, each.end]), [["2026-12-01", "2026-12-06"], ["2026-12-07", "2026-12-10"]]);
+  assert.match(statsText(week), /^Week +Made /m);
+  assert.match(statsText(week), /^1 to 6 December 2026 +1 /m);
+
+  const whole = await boxStats(sources, { since: "2026-11-01", until: "2026-12-31", by: "month" });
+  assert.deepEqual(shape(whole), [["2026-11-01", "2026-11-30", 1, 1], ["2026-12-01", "2026-12-31", 2, 2]]);
+  assert.match(statsText(whole), /^November 2026 +1 /m);
+  assert.match(statsText(whole), /^December 2026 +2 /m);
+  const years = await boxStats(sources, { since: "2026-11-29", until: "2026-12-10", by: "year" });
+  assert.match(statsText(years), /^29 November to 10 December 2026 +2 /m);
+});
+
+test("a month kept only as a month total counts only when the dates take in all of it (115)", () => {
+  const w = world();
+  w.made("bxkept", at("2025-01-15T00:00:00Z"), { thread: OPERATOR, project: null }, 0);
+  w.clock.now = at("2026-12-10T00:00:00Z");
+  w.log.prune(new Set(["bxkept"]));
+  const report = machines(w.report({ from: day("2025-01-10"), to: day("2025-02-28") }));
+  assert.deepEqual(report.periods.map((period) => [period.start, period.end, period.totals.made, period.totals.boxHours]), [
+    ["2025-01-10", "2025-01-31", 0, 0],
+    ["2025-02-01", "2025-02-28", 0, 28 * 24],
+  ]);
+});
+
+test("a transfer does not move a box's made, its time to ready or its group to the new holder, in lives or in folded months (115)", () => {
+  const w = world();
+  w.made("bxmoved", at("2026-12-01T10:00:00Z"), { thread: "thr_a2", project: "prj_one" }, 40_000);
+  w.made("bxstays", at("2026-12-01T11:00:00Z"), { thread: OPERATOR, project: null }, 20_000);
+  w.log.record(event("bxmoved", at("2026-12-02T10:00:00Z"), "transferred", { thread: "thr_a2", facts: { thread: OPERATOR, project: null } }));
+  w.clock.now = at("2026-12-10T10:00:00Z");
+  const report = w.report({ from: day("2026-12-01"), group: "thread" });
+  const made = (holder: ReturnType<typeof threads>) => [holder.totals.made, holder.totals.ready.cold?.count ?? 0, holder.totals.ready.cold?.medianSeconds ?? null];
+  assert.deepEqual(made(threads(report)), [1, 1, 40], "the thread that made it keeps it");
+  assert.deepEqual(made(machines(report)), [1, 1, 20], "your machines count only the machine made for them");
+  assert.equal(machines(report).totals.boxHours, 8 * 24 + (8 * 24 + 23), "the hours after the transfer are your machines'");
+  assert.deepEqual(threads(report).periods[0]!.groups!.map((group) => [group.key, group.totals.made]), [["thr_a2", 1]]);
+  assert.deepEqual(machines(report).periods[0]!.groups!.map((group) => [group.key, group.totals.made]), [[OPERATOR, 1]]);
+  const byProject = w.report({ from: day("2026-12-01"), group: "project" });
+  assert.deepEqual(threads(byProject).periods[0]!.groups!.map((group) => [group.key, group.totals.made]), [["prj_one", 1]]);
+
+  w.clock.now = at("2028-02-10T00:00:00Z");
+  w.log.prune(new Set(["bxmoved", "bxstays"]));
+  const december = w.source.handle().prepare("SELECT holder, project, made, ready FROM boxlog.box_months WHERE month = '2026-12' AND made > 0 ORDER BY holder").all();
+  assert.deepEqual(december, [
+    { holder: "machines", project: "", made: 1, ready: JSON.stringify({ cold: [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0] }) },
+    { holder: "threads", project: "prj_one", made: 1, ready: JSON.stringify({ cold: [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0] }) },
+  ], "the folded month agrees");
+});
+
+test("bb box stats refuses a backend, OS or project it does not know, naming the ones it knows, and takes a name it knows with no boxes (115)", async () => {
+  const w = world();
+  w.made("bxone", at("2026-12-09T10:00:00Z"), { backend: "docker-1" });
+  w.made("bxold", at("2026-12-09T11:00:00Z"), { backend: "removed-1", project: "prj_gone" });
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  const sources = sourcesOf(w);
+  await assert.rejects(boxStats(sources, { backend: "dokcer" }), { message: 'No backend called "dokcer" is known to box stats. Give one of these: Docker on build-1, removed-1.', hint: '--backend "Docker on build-1"' });
+  await assert.rejects(boxStats(sources, { os: "linnux" }), { message: 'No OS called "linnux" is known to box stats. Give one of these: Android, iOS, Linux, macOS, Windows.' });
+  await assert.rejects(boxStats(sources, { project: "Gamma" }), { message: 'No project called "Gamma" is known to box stats. Give one of these: Garden, Orchard, prj_gone.' });
+  const empty = world();
+  await assert.rejects(boxStats({ ...sourcesOf(empty), backends: () => [] }, { backend: "docker" }), { message: 'No backend called "docker" is known to box stats, and they know of no backend yet. Leave out --backend.', hint: null });
+
+  assert.equal(threads(await boxStats(sources, { backend: "removed-1" })).totals.made, 1, "a backend with boxes in stats is known after it is removed");
+  assert.equal(threads(await boxStats(sources, { os: "macOS" })).totals.made, 0, "an OS with no boxes is known");
+  assert.equal(threads(await boxStats(sources, { project: "orchard" })).totals.made, 0, "a project with no boxes is known");
+});
+
+test("bb box stats names backends, OSes, projects and threads as people see them, and keeps the IDs in the JSON (115)", async () => {
+  const w = world();
+  madeAndEnded(w, "bxone", "2026-12-09T10:00:00Z", { backend: "docker-1" });
+  madeAndEnded(w, "bxmachine", "2026-12-09T11:00:00Z", { backend: "docker-1", thread: OPERATOR, project: null });
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  const sources = sourcesOf(w);
+  const filtered = await boxStats(sources, { backend: "docker on BUILD-1", os: "linux", project: "Garden" });
+  assert.deepEqual(filtered.filters, { backend: "docker-1", os: "linux", project: "prj_one" });
+  assert.deepEqual(filtered.filterLabels, { backend: "Docker on build-1", os: "Linux", project: "Garden" });
+  assert.match(statsText(filtered), /, for backend Docker on build-1, OS Linux, project Garden only\. /);
+
+  const byThread = await boxStats(sources, { group: "thread" });
+  const groups = byThread.holders.map((holder) => holder.periods.flatMap((period) => (period.groups ?? []).map((group) => [group.key, group.label])));
+  assert.deepEqual(groups, [[[THREAD, "Fix the build"]], [[OPERATOR, "Your machines"]], []]);
+  assert.match(statsText(byThread), /^ {2}Fix the build +1 /m);
+  assert.match(statsText(byThread), /^ {2}Your machines +1 /m);
+});
+
+test("bb box stats refuses --until before --since and says what to give (115)", async () => {
+  const w = world();
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  const sources = sourcesOf(w);
+  await assert.rejects(boxStats(sources, { since: "2026-12-10", until: "2026-12-01" }), { message: "--since 2026-12-10 is after --until 2026-12-01. Give a --since on or before the --until.", hint: "--since 2026-12-01 --until 2026-12-10" });
+  await assert.rejects(boxStats(sources, { since: "2026-12-11" }), { message: "--since 2026-12-11 is after today, 2026-12-10. Give a --since on or before the --until." });
+  assert.equal((await boxStats(sources, { since: "2026-12-10", until: "2026-12-10" })).from, "2026-12-10");
+});
+
+test("the text leaves out periods and holders with no boxes and says so, and calls a box made from nothing new; the JSON keeps every period (115)", async () => {
+  const w = world();
+  madeAndEnded(w, "bxone", "2026-12-09T10:00:00Z");
+  w.log.record(event("bxspare", at("2026-12-09T12:00:00Z"), "made", { power: "running", facts: { ...FACTS, from: "spare", waitedMs: 3_000 } }));
+  w.log.record(event("bxspare", at("2026-12-09T13:00:00Z"), "released", { power: "none" }));
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  const report = await boxStats(sourcesOf(w), {});
+  assert.equal(threads(report).periods.length, 30);
+  const text = statsText(report);
+  const dayRows = text.split("\n").filter((line) => /^\d+ (November|December) 2026 /.test(line));
+  assert.deepEqual(dayRows.map((line) => line.split(/ {2,}/)[0]), ["9 December 2026", "9 December 2026"], "one day for thread boxes and one for the most at once");
+  assert.doesNotMatch(text, /^Your machines$/m);
+  assert.doesNotMatch(text, /^Spares$/m);
+  assert.match(text, /Median ready \(new, spare\)/);
+  assert.match(text, /^Of the 2 made: 1 new, 1 from a spare\.$/m);
+  assert.match(text, /^Days with no boxes are left out\. Your machines and Spares had no boxes in these dates\.$/m);
+  assert.ok(text.split("\n").length < 25, `the text is short:\n${text}`);
+
+  const none = await boxStats(sourcesOf(w), { since: "2026-11-01", until: "2026-11-30" });
+  assert.match(statsText(none), /^No boxes were made or ran in these dates\.$/m);
+  assert.doesNotMatch(statsText(none), /left out|Most running at once/);
 });

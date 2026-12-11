@@ -8847,7 +8847,7 @@ test("bb box snapshot delete, keep and fork of a box the thread transferred say 
 });
 
 test("bb box stats gives box stats as text and JSON, the panel's stats RPC gives the same JSON, and box history shows no event's facts (115)", async (t) => {
-  const { harness, app, tool } = await start();
+  const { harness, app, tool, world } = await start();
   t.after(() => harness.lifecycle.dispose());
   await tool("box_acquire", {});
   const box = await only(app);
@@ -8871,4 +8871,11 @@ test("bb box stats gives box stats as text and JSON, the panel's stats RPC gives
   assert.deepEqual(JSON.parse(JSON.stringify(viaRpc)).holders, asJson.holders);
   const refused = await harness.behavior.runCli(["stats", "--until", "10/12/2026"]);
   assert.notEqual(refused.exitCode, 0);
+  const unknown = await harness.behavior.runCli(["stats", "--backend", "dokcer"]);
+  assert.notEqual(unknown.exitCode, 0);
+  assert.match(`${unknown.stdout}${unknown.stderr}`, /No backend called "dokcer" is known to box stats\. Give one of these: [^\n]*Fake/);
+  world.threads.set(THREAD, { ...world.threads.get(THREAD)!, title: "Fix the build" });
+  const byThread = await harness.behavior.runCli(["stats", "--by", "month", "--group", "thread"]);
+  assert.equal(byThread.exitCode, 0, byThread.stderr);
+  assert.match(byThread.stdout ?? "", /^ {2}Fix the build +1 /m);
 });
