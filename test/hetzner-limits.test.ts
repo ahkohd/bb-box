@@ -483,3 +483,55 @@ test("boxes join a host made ahead only while all of them fit a host together, a
     openDocker();
   }
 });
+
+test("a box looks at the hosts again when a host made ahead answers while it is placed, so it takes room there and is not refused (#1572)", async () => {
+  const hosts: FakeDockerHost[] = [];
+  const prepare = (host: FakeDockerHost) => {
+    hosts.push(host);
+    if (hosts.length === 2) host.set({ down: true });
+  };
+  const { api, backend, dockerHosts, reachHost } = hetznerWorld({}, prepare);
+  const DOCKER_POLL_MS = 7;
+  let openDocker: () => void = () => {};
+  const dockerAnswers = new Promise<void>((resolve) => (openDocker = resolve));
+  let awaitingDocker = false;
+  const sleep = async (ms: number) => {
+    if (ms !== DOCKER_POLL_MS) return;
+    awaitingDocker = true;
+    await dockerAnswers;
+  };
+  let heldHostId: string | null = null;
+  let roomAsked = false;
+  let answerRoom: () => void = () => {};
+  const roomAnswered = new Promise<void>((resolve) => (answerRoom = resolve));
+  const holdRoomOf = (record: HostRecord) => async () => {
+    if (record.hostId !== heldHostId) return;
+    roomAsked = true;
+    await roomAnswered;
+  };
+  const heldReach = (record: HostRecord) => new DockerCli(reachHost(record).host, dockerHosts.get(record.hostId)!.binary, holdRoomOf(record));
+  const hetzner = backend(hetznerConfig({ mostHosts: 3 }), new MemoryStorage(), "test", { sleep, pollMs: DOCKER_POLL_MS, hostAnswersWithinMs: 3_600_000, reachHost: heldReach });
+  const sized = (memoryGiB: number): MachineSize => ({ cores: 2, memoryMiB: memoryGiB * GiB, diskGiB: null });
+  try {
+    for (let i = 0; i < 3; i++) await hetzner.acquire(identity(box4half), null, hooks, signal());
+    await until(() => awaitingDocker);
+    const ahead = [...api.servers.values()][1]!.name;
+    api.advanceClock(1_000);
+    const joining = hetzner.acquire(identity(sized(9)), null, hooks, signal());
+    const full = await hetzner.acquire(identity(sized(11)), null, hooks, signal());
+    assert.notEqual(full.host, ahead);
+    heldHostId = (await hetzner.hostRecords.records()).find((record) => record.serverName === full.host)!.hostId;
+    const late = hetzner.acquire(identity(sized(4)), null, hooks, signal());
+    await until(() => roomAsked);
+    hosts[1]!.set({ down: false });
+    openDocker();
+    assert.equal((await joining).host, ahead);
+    answerRoom();
+    assert.equal((await late).host, ahead, "the host made ahead answered while the box was placed, and it has room");
+    assert.equal(api.servers.size, 3);
+  } finally {
+    hosts[1]?.set({ down: false });
+    openDocker();
+    answerRoom();
+  }
+});

@@ -239,6 +239,8 @@ function unlessAborted<T>(waited: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+const LOOK_AGAIN = Symbol("look again");
+
 function holdsTogether(boxes: readonly Pending[], largest: MachineSize): boolean {
   return boxes.reduce((sum, each) => sum + each.size.memoryMiB, 0) <= largest.memoryMiB;
 }
@@ -306,6 +308,7 @@ export class HetznerBackend implements Backend {
   #placement: Promise<void> = Promise.resolve();
   #placementTurns = 0;
   readonly #awaitingDocker = new Set<string>();
+  #dockerWaitsEnded = 0;
   readonly #prices = new Map<string, { at: number; price: EurosBeforeVat }>();
   #pricing: { at: number; pricing: HetznerPricing } | null = null;
   readonly #serverTypes = new Map<string, ServerType | null>();
@@ -1080,34 +1083,43 @@ export class HetznerBackend implements Backend {
   #placeInTurn(box: BoxIdentity, placing: Pending, hooks: AcquireHooks, signal: AbortSignal): Promise<HostPart | { readonly joined: Making }> {
     const architecture = this.#architectureOfKind(box.kind);
     return this.#inPlacementTurn(async (): Promise<HostPart | { readonly joined: Making }> => {
-      const misfit = await this.#misfit(box.size, architecture, signal);
-      if (misfit?.largest) throw new BackendError("unsupported", `${this.label} cannot take this ${box.kind} box: ${misfit.why}.`);
-      const rooms = (await this.#rooms(box.kind, box.size, signal)).filter((room) => room.ok);
-      const roomiest = rooms.sort((a, b) => b.freeMemoryMiB - a.freeMemoryMiB)[0];
-      if (roomiest) {
-        this.#placeOn(roomiest.part.record.hostId, placing);
-        return roomiest.part;
+      for (;;) {
+        const placed = await this.#placeOnceInTurn(box, placing, hooks, architecture, signal);
+        if (placed !== LOOK_AGAIN) return placed;
       }
-      if (misfit) throw new BackendError("no_capacity", `${this.label} cannot take this ${box.kind} box: ${misfit.why}.`);
-      const largest = await this.#largestFor(architecture, signal);
-      const inFlight = largest ? [...this.#making.values()].find((each) => each.architecture === architecture && holdsTogether([...each.placed, placing], largest)) : undefined;
-      if (inFlight) {
-        inFlight.placed.push(placing);
-        return { joined: inFlight };
-      }
-      let why = await this.#whyNoNewHost(box.size, architecture, signal);
-      const idle = why === null ? null : await this.#idleHostToFree(box.size, architecture, signal);
-      if (idle) {
-        this.#context.log?.(`Deleting ${this.label} host ${idle.serverName}, which holds no box, to make room for a ${this.#typeOf(architecture)} host for box ${box.name}: the most hosts at once is ${this.#config.mostHosts}.`);
-        await this.#deleteHost(idle, signal);
-        why = await this.#whyNoNewHost(box.size, architecture, signal);
-      }
-      if (why !== null) throw new BackendError("no_capacity", `${this.label} cannot take this ${box.kind} box: ${why}.`);
-      const started = performance.now();
-      const part = await this.#makeHost(architecture, signal, [placing]);
-      hooks.timing("make a host", Math.round(performance.now() - started));
-      return part;
     }, signal);
+  }
+
+  async #placeOnceInTurn(box: BoxIdentity, placing: Pending, hooks: AcquireHooks, architecture: Architecture, signal: AbortSignal): Promise<HostPart | { readonly joined: Making } | typeof LOOK_AGAIN> {
+    const dockerWaitsEndedBefore = this.#dockerWaitsEnded;
+    const misfit = await this.#misfit(box.size, architecture, signal);
+    if (misfit?.largest) throw new BackendError("unsupported", `${this.label} cannot take this ${box.kind} box: ${misfit.why}.`);
+    const rooms = (await this.#rooms(box.kind, box.size, signal)).filter((room) => room.ok);
+    const roomiest = rooms.sort((a, b) => b.freeMemoryMiB - a.freeMemoryMiB)[0];
+    if (roomiest) {
+      this.#placeOn(roomiest.part.record.hostId, placing);
+      return roomiest.part;
+    }
+    if (misfit) throw new BackendError("no_capacity", `${this.label} cannot take this ${box.kind} box: ${misfit.why}.`);
+    const largest = await this.#largestFor(architecture, signal);
+    const inFlight = largest ? [...this.#making.values()].find((each) => each.architecture === architecture && holdsTogether([...each.placed, placing], largest)) : undefined;
+    if (inFlight) {
+      inFlight.placed.push(placing);
+      return { joined: inFlight };
+    }
+    let why = await this.#whyNoNewHost(box.size, architecture, signal);
+    const idle = why === null ? null : await this.#idleHostToFree(box.size, architecture, signal);
+    if (idle) {
+      this.#context.log?.(`Deleting ${this.label} host ${idle.serverName}, which holds no box, to make room for a ${this.#typeOf(architecture)} host for box ${box.name}: the most hosts at once is ${this.#config.mostHosts}.`);
+      await this.#deleteHost(idle, signal);
+      why = await this.#whyNoNewHost(box.size, architecture, signal);
+    }
+    if (this.#dockerWaitsEnded !== dockerWaitsEndedBefore) return LOOK_AGAIN;
+    if (why !== null) throw new BackendError("no_capacity", `${this.label} cannot take this ${box.kind} box: ${why}.`);
+    const started = performance.now();
+    const part = await this.#makeHost(architecture, signal, [placing]);
+    hooks.timing("make a host", Math.round(performance.now() - started));
+    return part;
   }
 
   async #inPlacementTurn<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
@@ -1167,6 +1179,7 @@ export class HetznerBackend implements Backend {
         throw error;
       } finally {
         this.#awaitingDocker.delete(record.hostId);
+        this.#dockerWaitsEnded++;
       }
     })().finally(() => this.#making.delete(key));
     this.#making.set(key, { architecture, part: making, placed });
