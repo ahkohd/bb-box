@@ -274,8 +274,8 @@ doctor`'s Image run lock line, and the Images page, say who holds the lock,
 when they were last heard from, and when the lock counts as ended.
 
 A single build, `bb box images build <name>`, reads no lock, so it runs beside
-a run. Try again on the Images page is a run of one image, so it waits for the
-lock. A single build keeps a record in the same way as the lock, renewed every
+a run. Try again on the Images page is a run of one image, so it is refused while
+a run holds the lock. A single build keeps a record in the same way as the lock, renewed every
 minute. While any single build goes on, in any instance, a run
 leaves the image boxes and builds that runs and builds left, and says so in a
 `clean-up: skipped` line of its result; a later run removes them. A single build not heard from for 5 minutes counts as

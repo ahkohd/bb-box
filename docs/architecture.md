@@ -792,7 +792,7 @@ rebuilt each night. A project can add a script on top.
   4 hours. A trial box of the new build must pass the kind's check,
   have BB's app and the record, answer no more than 5 s slower and have no
   older tool before the build takes the image's name. Windows images are
-  not refreshed yet (#450). One run goes at a time, under the image lock
+  not refreshed yet (#450). One run goes at a time, under the image lock (122)
   in the plugin's storage: the run, the bb-box instance that runs it and
   that instance's heartbeat, renewed every minute. Storage refuses an
   instance once it has stopped, so a run that ends after that cannot
