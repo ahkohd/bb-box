@@ -791,7 +791,7 @@ export class BoxStatsTables {
   withNoBackend(from: number, until: number): { readonly lives: number; readonly ms: number } {
     const row = this.#db()
       .prepare(
-        `SELECT COUNT(DISTINCT s.life) AS lives, COALESCE(SUM(MIN(COALESCE(s.ended_at, ?), ?) - MAX(s.started_at, ?)), 0) AS ms FROM ${this.#t("box_spans")} AS s JOIN ${this.#t("box_lives")} AS l ON l.id = s.life WHERE l.backend IS NULL AND s.started_at < ? AND (s.ended_at IS NULL OR s.ended_at > ?)`,
+        `SELECT COUNT(DISTINCT s.life) AS lives, COALESCE(SUM(MIN(COALESCE(s.ended_at, ?), ?) - MAX(s.started_at, ?)), 0) AS ms FROM ${this.#t("box_spans")} AS s JOIN ${this.#t("box_lives")} AS l ON l.id = s.life WHERE l.backend IS NULL AND s.running = 1 AND s.started_at < ? AND (s.ended_at IS NULL OR s.ended_at > ?)`,
       )
       .get(until, until, from, until, from) as { lives: number; ms: number };
     return { lives: row.lives, ms: row.ms };

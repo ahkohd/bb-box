@@ -567,7 +567,7 @@ export class BoxLogStore implements BoxLog {
     const from = startOfCivil(addDays(civilOf(now, timeZone), 1 - DEFAULT_DAYS), timeZone);
     const { lives, ms } = this.#stats.withNoBackend(from, now);
     if (ms <= 0) return null;
-    return `In the last ${DEFAULT_DAYS} days, ${thousands(lives)} box ${lives === 1 ? "life" : "lives"}, with ${boxHoursWords(ms)}, ${lives === 1 ? "has" : "have"} no known backend, so box stats show ${lives === 1 ? "it" : "them"} under "Not known".`;
+    return `In the last ${DEFAULT_DAYS} days, ${thousands(lives)} box ${lives === 1 ? "life" : "lives"} with no known backend ran for ${boxHoursWords(ms)}, so box stats show ${lives === 1 ? "it" : "them"} under "Not known".`;
   }
 
   #statsCheck(): DoctorCheck {
