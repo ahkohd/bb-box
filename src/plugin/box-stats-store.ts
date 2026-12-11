@@ -234,6 +234,10 @@ function priceOf(text: string | null): BoxPrice | null {
   return text ? (JSON.parse(text) as BoxPrice) : null;
 }
 
+function priceArrives(held: string | null, seen: BoxPrice): boolean {
+  return held === null || (priceOf(held)?.is === "unpriced" && seen.is === "priced");
+}
+
 export function storedFacts(facts: BoxFacts | null | undefined): string | null {
   if (!facts) return null;
   const kept: BoxFacts = {
@@ -633,7 +637,7 @@ export class BoxStatsTables {
         this.#end(life, life.seen_at, "acquire-failed");
         continue;
       }
-      const priced = life.price === null && record.price ? this.#priceFromNow(life, record.price, now) : life;
+      const priced = record.price && priceArrives(life.price, record.price) ? this.#priceFromNow(life, record.price, now) : life;
       this.#follow(life.id, record.power, record.power === "running" ? now : Math.max(record.stoppedAt ?? now, life.seen_at), { thread: life.thread, project: life.project, price: priced.price });
       this.#fillFacts(life.id, { backend: record.backend, kind: record.kind, os: record.os, size: record.size, from: record.from });
       db.prepare(`UPDATE ${lives} SET seen_at = MAX(seen_at, ?), project = COALESCE(project, ?) WHERE id = ?`).run(now, record.project, life.id);

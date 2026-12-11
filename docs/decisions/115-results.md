@@ -308,10 +308,12 @@ Built on 11 December 2026, on top of the month fold.
 - **The price on the stretches.** "made", for a new, forked or claimed box,
   and "resized" carry the price from the meter. The fold keeps it on each
   stretch, and a resize to a new price splits the stretch, so a later price
-  change rewrites nothing. A box made before its backend had a meter is
-  priced by the sweep's reconcile from then on; its earlier stretches, and
-  any with no price on a backend whose meter prices boxes, are marked
-  unpriced.
+  change rewrites nothing. A box made before its backend had a meter, or
+  made unpriced before its backend had a price for it, is priced by the
+  sweep's reconcile from the time it first sees the price; its earlier
+  stretches, and any with no price on a backend whose meter prices boxes,
+  are marked unpriced. A price that goes away again leaves a priced stretch
+  as it is.
 - **Billing while a box exists.** A stretch now says whether the box ran.
   Where a box's price bills while it exists, the fold keeps a stretch open
   while the box is stopped too, marked as not running, so cost runs from
@@ -376,7 +378,8 @@ test failed each time:
   stretches only
 - the price on "made" and on "resized"
 - the reconcile pricing a life from now, and marking its older hours
-  unpriced
+  unpriced; and pricing a live box made unpriced from when it sees its
+  price, worked as 1 unpriced hour, then 2 hours at $0.42, $0.84
 - a charge with no boxes not shared, sharing by hours, no charges not shared
   under a project filter, a copied day replacing itself
 - the month fold keeping priced cost, shared cost and charges not shared,

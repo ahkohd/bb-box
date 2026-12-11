@@ -117,6 +117,24 @@ test("the reconcile prices a box made before its backend had a meter from then o
   assert.deepEqual([w.threads().unpricedHours, usd(w.threads())], [2, 0.018], "a later reconcile changes no price");
 });
 
+test("the reconcile prices a live box made unpriced from when it first sees its price, and a price that goes again unprices nothing (115)", () => {
+  const w = world();
+  const start = at("2026-12-01T00:00:00Z");
+  const mac = { backend: "namespace", kind: "macos", os: "macos" };
+  w.clock.now = start;
+  w.made("bxmac", start, { ...mac, price: { is: "unpriced", bills: "existing" } });
+  const seen = (price: BoxPrice): RecordSeen => ({ box: "bxmac", thread: THREAD, project: "prj_one", madeAt: start, readyAt: start, stoppedAt: null, power: "running", dead: null, ...mac, size: null, from: "cold", price });
+  w.clock.now = start + HOUR;
+  w.log.reconcile([seen(NAMESPACE_MAC)], () => [], w.clock.now - 1, new Set(["namespace"]));
+  w.clock.now = start + 2 * HOUR;
+  w.log.reconcile([seen({ is: "unpriced", bills: "existing" })], () => [], w.clock.now - 1, new Set(["namespace"]));
+  w.clock.now = start + 3 * HOUR;
+  w.log.reconcile([seen(NAMESPACE_MAC)], () => [], w.clock.now - 1, new Set(["namespace"]));
+  w.released("bxmac", start + 3 * HOUR);
+  const totals = w.threads();
+  assert.deepEqual([totals.unpricedHours, totals.cost], [1, [{ currency: "USD", amount: 0.84, estimated: true }]], "the hour before the price is unpriced, and the 2 hours after are $0.42 each");
+});
+
 function hetznerDay(w: ReturnType<typeof world>, dayText: string, charges: readonly BilledCharge[]) {
   const start = at(`${dayText}T00:00:00Z`);
   w.log.copyCharges("hetzner", [{ day: dayText, start, end: start + DAY, charges }], start + DAY);
