@@ -125,4 +125,4 @@ which records still stand as written. The current design as a whole is in
 | [118](118-charges-not-shared-to-any-box-are-shown-by-backend-apart-from-the-holders.md) | Charges not shared to any box are shown by backend, apart from the holders | Accepted; extends 115; built in [118 results](118-results.md) |
 | [119](119-what-an-agent-reads-about-a-transfer-says-what-is-and-what-is-refused.md) | What an agent reads about a transfer says what is, and what is refused | Accepted; partly supersedes 111 |
 | [120](120-existing-boxes-move-their-harness-clis-in-place-when-a-person-asks.md) | Existing boxes move their harness CLIs in place when a person asks | Accepted; extends 113; extended by 121 |
-| [121](121-the-box-users-npm-global-packages-have-a-folder-of-their-own.md) | The box user's npm global packages have a folder of their own | Accepted; partly supersedes 113; extends 120 |
+| [121](121-the-box-users-npm-global-packages-have-a-folder-of-their-own.md) | The box user's npm global packages have a folder of their own | Accepted; partly supersedes 113; extends 120; [results](121-results.md) |
