@@ -20,7 +20,7 @@ Growing the disk would also have passed the check, but every Windows box would g
 `refresh.ps1` removes what boxes do not need before the image is captured:
 
 - **Superseded components**, with `DISM /Online /Cleanup-Image /StartComponentCleanup /ResetBase`, once nothing else waits for a restart. When Windows says it must restart first, the refresh restarts the box and runs again, as for an update. Any other DISM error fails the refresh.
-- **Edge's installer copies and downloads**, the contents of `Edge\Temp` and `EdgeUpdate\Download`, after Edge's installer and updater have ended. If they still run after 10 minutes, the files stay and the refresh goes on.
+- **Edge's installer copies and downloads**, the contents of `Edge\Temp` and `EdgeUpdate\Download`, once no Edge installer (`setup.exe`) runs. If one still runs after 10 minutes, the files stay and the refresh goes on. The refresh does not wait for Edge's updater, `MicrosoftEdgeUpdate.exe`: it keeps a process running for good, and a download it loses it makes again at its next check.
 
 The disk stays at 64 GiB.
 

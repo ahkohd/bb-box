@@ -66,7 +66,7 @@ function Remove-SupersededComponents {
 
 function Get-EdgeInstallers {
   $within = $EdgeRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-  @(Get-Process setup, MicrosoftEdgeUpdate -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($within, 'OrdinalIgnoreCase') })
+  @(Get-Process setup -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($within, 'OrdinalIgnoreCase') })
 }
 
 function Remove-EdgeInstallerLeftovers {
