@@ -9,7 +9,7 @@ import type { Holder } from "../src/core/box-stats.ts";
 import { forgetLive } from "../src/app/common.tsx";
 import { forgetListPlace } from "../src/app/list-place.ts";
 import { forgetMoves } from "../src/app/box-route.ts";
-import type { StatsAsk } from "../src/app/stats-words.ts";
+import { chartAxis, emptyWords, type StatsAsk } from "../src/app/stats-words.ts";
 
 window.matchMedia = ((query: string) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, onchange: null, dispatchEvent: () => false })) as typeof window.matchMedia;
 globalThis.ResizeObserver = class {
@@ -250,4 +250,114 @@ test("Stats says when there is no history yet, says what went wrong when stats d
   fireEvent.click(screen.getByRole("button", { name: "Try again" }));
   expect(await screen.findByText("No box stats yet")).toBeTruthy();
   expect(screen.getByText("Stats count every box BB Box makes, from the first one on. Make a box and it shows here.")).toBeTruthy();
+});
+
+const NARROW_SURFACE_PX = 209;
+const TIP_PX = 144;
+
+function sizedLike(widths: { surface: number; tip: number }) {
+  return vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    const width = this.hasAttribute("data-stats-chart") ? widths.surface : this.hasAttribute("data-chart-tip") ? widths.tip : 0;
+    return { x: 0, y: 0, left: 0, top: 0, right: width, bottom: 0, width, height: 0, toJSON: () => ({}) } as DOMRect;
+  });
+}
+
+function tipSpan(chart: HTMLElement): { left: number; right: number } {
+  const placed = (chart.querySelector("[data-chart-tip]") as HTMLElement).style.left;
+  const left = placed.endsWith("%") ? (Number.parseFloat(placed) / 100) * NARROW_SURFACE_PX : Number.parseFloat(placed);
+  return { left, right: left + TIP_PX };
+}
+
+test("the chart's tip stays inside a narrow chart for a bar near the middle, and sits beside the bar where it fits (115)", async () => {
+  const sizes = sizedLike({ surface: NARROW_SURFACE_PX, tip: TIP_PX });
+  try {
+    page((ask) => answer(ask));
+    const chart = await screen.findByRole("application", { name: "Boxes made, the last 30 days" });
+    fireEvent.focus(chart);
+    fireEvent.keyDown(chart, { key: "ArrowLeft" });
+    expect(chart.querySelector("[data-read-out]")!.textContent).toBe("9 December 2026: none.");
+    const middle = tipSpan(chart);
+    expect(middle.left).toBeGreaterThanOrEqual(0);
+    expect(middle.right).toBeLessThanOrEqual(NARROW_SURFACE_PX);
+    fireEvent.keyDown(chart, { key: "End" });
+    const last = tipSpan(chart);
+    const lastBarCentre = (2.5 / 3) * NARROW_SURFACE_PX;
+    expect(last.left).toBeGreaterThanOrEqual(0);
+    expect(last.right).toBeLessThan(lastBarCentre);
+    fireEvent.keyDown(chart, { key: "Home" });
+    const first = tipSpan(chart);
+    expect(first.left).toBeGreaterThan((0.5 / 3) * NARROW_SURFACE_PX);
+    expect(first.right).toBeLessThanOrEqual(NARROW_SURFACE_PX);
+  } finally {
+    sizes.mockRestore();
+  }
+});
+
+function axisTicks(chart: HTMLElement): string[] {
+  const axis = chart.parentElement!.parentElement!.querySelector("[data-axis]")!;
+  return Array.from(axis.children).map((tick) => tick.textContent ?? "");
+}
+
+test("the chart's axis reads whole boxes and small hours in minutes, with no two ticks the same (115)", async () => {
+  const small = (ask: StatsAsk) => {
+    const base = answer(ask);
+    const periods = DAYS.map((day, index) => ({ start: day, end: day, totals: totals({ made: index === 2 ? 1 : 0, boxHours: index === 2 ? 0.05 : 0 }), groups: index === 2 ? [group("linux", "Linux", { made: 1, boxHours: 0.05 })] : [] }));
+    return { ...base, holders: base.holders.map((each) => (each.holder === "threads" ? { ...each, periods } : each)) };
+  };
+  page(small);
+  const made = await screen.findByRole("application", { name: "Boxes made, the last 30 days" });
+  expect(axisTicks(made)).toEqual(["2", "1", "0"]);
+  fireEvent.click(screen.getByRole("radio", { name: "Box hours" }));
+  expect(axisTicks(screen.getByRole("application", { name: "Box hours, the last 30 days" }))).toEqual(["4 min", "2 min", "0 min"]);
+});
+
+test("every axis reads true: ticks are distinct, the top is at least the tallest bar, and boxes are whole (115)", () => {
+  const mosts = [0, 0.001, 0.01, 0.03, 0.05, 0.1, 0.2, 0.25, 0.3, 0.5, 0.9, 1, 1.2, 2, 3, 4.5, 5, 7, 9.99, 12, 26, 99, 101, 2500];
+  for (const most of mosts) {
+    for (const measure of ["made", "hours"] as const) {
+      const axis = chartAxis(measure === "made" ? Math.ceil(most) : most, measure);
+      expect(new Set(axis.ticks).size, `${measure} ${most}: ${axis.ticks.join(", ")}`).toBe(3);
+      expect(axis.ceiling).toBeGreaterThanOrEqual(measure === "made" ? Math.ceil(most) : most);
+      if (measure === "made") for (const tick of axis.ticks) expect(tick, `${most}: ${tick}`).toMatch(/^[\d,]+$/);
+    }
+  }
+  expect(chartAxis(1.2, "hours").ticks).toEqual(["2 h", "1 h", "0 h"]);
+  expect(chartAxis(0.3, "hours").ticks).toEqual(["20 min", "10 min", "0 min"]);
+});
+
+test("a holder with nothing says so for Day, Month and Year, with and without filters (115)", async () => {
+  page((ask) => answer(ask));
+  await screen.findByRole("region", { name: "Boxes made" });
+  fireEvent.click(screen.getByRole("radio", { name: "Spares" }));
+  expect(await screen.findByText("No spare was made or ran in the last 30 days.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("radio", { name: "Month" }));
+  expect(await screen.findByText("No spare was made or ran in the last 12 months.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("radio", { name: "Year" }));
+  expect(await screen.findByText("No spare has been made or run since history began.")).toBeTruthy();
+  await choose("Backend", "Proxmox on pve1");
+  expect(await screen.findByText("With these filters, no spare has been made or run since history began.")).toBeTruthy();
+});
+
+test("the empty line reads right for each holder and date range (115)", () => {
+  const lines = (["threads", "machines", "spares"] as const).flatMap((holder) => (["day", "month", "year"] as const).flatMap((span) => [emptyWords(holder, span, false), emptyWords(holder, span, true)]));
+  expect(lines).toEqual([
+    "No thread had a box in the last 30 days.",
+    "With these filters, no thread had a box in the last 30 days.",
+    "No thread had a box in the last 12 months.",
+    "With these filters, no thread had a box in the last 12 months.",
+    "No thread has had a box since history began.",
+    "With these filters, no thread has had a box since history began.",
+    "None of your machines ran in the last 30 days.",
+    "With these filters, none of your machines ran in the last 30 days.",
+    "None of your machines ran in the last 12 months.",
+    "With these filters, none of your machines ran in the last 12 months.",
+    "None of your machines has run since history began.",
+    "With these filters, none of your machines has run since history began.",
+    "No spare was made or ran in the last 30 days.",
+    "With these filters, no spare was made or ran in the last 30 days.",
+    "No spare was made or ran in the last 12 months.",
+    "With these filters, no spare was made or ran in the last 12 months.",
+    "No spare has been made or run since history began.",
+    "With these filters, no spare has been made or run since history began.",
+  ]);
 });

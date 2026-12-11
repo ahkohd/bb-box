@@ -14,7 +14,28 @@ export const HOLDER_ORDER: readonly Holder[] = ["threads", "machines", "spares"]
 
 export const HOLDER_LABELS: Readonly<Record<Holder, string>> = { threads: "Thread boxes", machines: "Your machines", spares: "Spares" };
 
-export const HOLDER_NONE: Readonly<Record<Holder, string>> = { threads: "No thread had a box", machines: "None of your machines ran", spares: "No spare was made or ran" };
+interface HolderNone {
+  readonly inDates: string;
+  readonly sinceHistory: string;
+}
+
+const HOLDER_NONE: Readonly<Record<Holder, HolderNone>> = {
+  threads: { inDates: "no thread had a box", sinceHistory: "no thread has had a box" },
+  machines: { inDates: "none of your machines ran", sinceHistory: "none of your machines has run" },
+  spares: { inDates: "no spare was made or ran", sinceHistory: "no spare has been made or run" },
+};
+
+const EMPTY_WHEN: Readonly<Record<StatsSpan, string>> = { day: "in the last 30 days", month: "in the last 12 months", year: "since history began" };
+
+function sentence(words: string): string {
+  return `${words.charAt(0).toUpperCase()}${words.slice(1)}.`;
+}
+
+export function emptyWords(holder: Holder, span: StatsSpan, filtered: boolean): string {
+  const none = HOLDER_NONE[holder];
+  const said = `${span === "year" ? none.sinceHistory : none.inDates} ${EMPTY_WHEN[span]}`;
+  return sentence(filtered ? `with these filters, ${said}` : said);
+}
 
 export const MEASURES = ["made", "hours"] as const;
 
@@ -196,6 +217,35 @@ export function quiet(totals: StatsTotals): boolean {
 
 export function measureOf(totals: StatsTotals, measure: StatsMeasure): number {
   return measure === "made" ? totals.made : totals.boxHours;
+}
+
+const NICE_STEPS = [1, 2, 2.5, 5, 10];
+
+export function niceCeiling(most: number): number {
+  if (most <= 0) return 1;
+  const scale = 10 ** Math.floor(Math.log10(most));
+  const step = NICE_STEPS.find((each) => each * scale >= most) ?? 10;
+  return step * scale;
+}
+
+export interface ChartAxis {
+  readonly ceiling: number;
+  readonly ticks: readonly [top: string, middle: string, bottom: string];
+}
+
+const MINUTES_PER_HOUR = 60;
+
+const LEAST_HALF_HOUR_SHOWN_IN_HOURS = 0.5;
+
+function axisOver(half: number, perUnit: number, unitWords: (value: number) => string): ChartAxis {
+  return { ceiling: (half * 2) / perUnit, ticks: [unitWords(half * 2), unitWords(half), unitWords(0)] };
+}
+
+export function chartAxis(most: number, measure: StatsMeasure): ChartAxis {
+  if (measure === "made") return axisOver(Math.ceil(niceCeiling(most / 2)), 1, countWords);
+  const halfHours = niceCeiling(most / 2);
+  if (halfHours >= LEAST_HALF_HOUR_SHOWN_IN_HOURS) return axisOver(halfHours, 1, (hours) => `${hoursWords(hours)} h`);
+  return axisOver(Math.ceil(niceCeiling((most * MINUTES_PER_HOUR) / 2)), MINUTES_PER_HOUR, (minutes) => `${countWords(minutes)} min`);
 }
 
 export function measureWords(value: number, measure: StatsMeasure): string {

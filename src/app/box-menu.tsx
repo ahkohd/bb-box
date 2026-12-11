@@ -212,7 +212,7 @@ export function BoxMenu({
           ) : null}
           {onBoxStats ? (
             <DropdownMenuItem onSelect={onBoxStats}>
-              <HugeiconsIcon icon={ChartColumnIcon} aria-hidden />
+              <HugeiconsIcon icon={ChartColumnIcon} className="size-4 shrink-0" aria-hidden />
               Box stats
             </DropdownMenuItem>
           ) : null}

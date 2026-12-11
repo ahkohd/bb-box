@@ -1,6 +1,7 @@
-import { useId, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { cn } from "@/lib/utils";
 import { AXIS_WIDTH } from "./history-chart.tsx";
+import type { ChartAxis } from "./stats-words.ts";
 
 export interface BarPart {
   readonly key: string;
@@ -18,15 +19,14 @@ export interface StatsBar {
 
 const MOVES: Readonly<Record<string, number>> = { ArrowLeft: -1, ArrowRight: 1, PageDown: -10, PageUp: 10 };
 
-const NICE_STEPS = [1, 2, 2.5, 5, 10];
+const TIP_GAP_PX = 10;
 
-const TIP_FLIPS_AFTER = 0.6;
-
-export function niceCeiling(most: number): number {
-  if (most <= 0) return 1;
-  const scale = 10 ** Math.floor(Math.log10(most));
-  const step = NICE_STEPS.find((each) => each * scale >= most) ?? 10;
-  return step * scale;
+function tipLeft(barCentre: number, tipWidth: number, surfaceWidth: number): number {
+  const right = barCentre + TIP_GAP_PX;
+  if (right + tipWidth <= surfaceWidth) return right;
+  const left = barCentre - TIP_GAP_PX - tipWidth;
+  if (left >= 0) return left;
+  return Math.max(0, surfaceWidth - tipWidth);
 }
 
 function totalOf(bar: StatsBar): number {
@@ -45,12 +45,14 @@ function tickIndexes(count: number): number[] {
   return [...new Set([0, Math.floor((count - 1) / 2), count - 1])];
 }
 
-export function StatsChart({ bars, label, summary, format, axisFormat, height }: { bars: readonly StatsBar[]; label: string; summary: string; format: (value: number) => string; axisFormat: (value: number) => string; height: number }) {
+export function StatsChart({ bars, label, summary, format, axisFor, height }: { bars: readonly StatsBar[]; label: string; summary: string; format: (value: number) => string; axisFor: (most: number) => ChartAxis; height: number }) {
   const summaryId = useId();
   const surface = useRef<HTMLDivElement>(null);
+  const tip = useRef<HTMLDivElement>(null);
   const [at, setAt] = useState<number | null>(null);
+  const [tipAt, setTipAt] = useState<number | null>(null);
   const count = bars.length;
-  const ceiling = niceCeiling(Math.max(0, ...bars.map(totalOf)));
+  const { ceiling, ticks } = axisFor(Math.max(0, ...bars.map(totalOf)));
   const chosen = at === null || !count ? null : Math.min(at, count - 1);
   const bar = chosen === null ? null : bars[chosen]!;
   const track = (event: PointerEvent<HTMLDivElement>) => {
@@ -77,12 +79,19 @@ export function StatsChart({ bars, label, summary, format, axisFormat, height }:
     setAt((current) => Math.max(0, Math.min(count - 1, (current ?? count - 1) + move)));
   };
   const share = chosen === null ? 0 : (chosen + 0.5) / count;
+  useLayoutEffect(() => {
+    const surfaceWidth = surface.current?.getBoundingClientRect().width ?? 0;
+    const tipWidth = tip.current?.getBoundingClientRect().width ?? 0;
+    setTipAt(tip.current ? tipLeft(share * surfaceWidth, tipWidth, surfaceWidth) : null);
+  });
   return (
     <div className="flex gap-2">
-      <div className={cn("flex shrink-0 flex-col justify-between py-0.5 text-right text-2xs tabular-nums text-subtle-foreground", AXIS_WIDTH)} style={{ height }} aria-hidden>
-        <span className="leading-none">{axisFormat(ceiling)}</span>
-        <span className="leading-none">{axisFormat(ceiling / 2)}</span>
-        <span className="leading-none">{axisFormat(0)}</span>
+      <div data-axis className={cn("flex shrink-0 flex-col justify-between py-0.5 text-right text-2xs tabular-nums text-subtle-foreground", AXIS_WIDTH)} style={{ height }} aria-hidden>
+        {ticks.map((tick, index) => (
+          <span key={index} className="leading-none">
+            {tick}
+          </span>
+        ))}
       </div>
       <div className="min-w-0 flex-1">
         <div
@@ -121,7 +130,7 @@ export function StatsChart({ bars, label, summary, format, axisFormat, height }:
             ))}
           </div>
           {bar ? (
-            <div aria-hidden data-chart-tip className={cn("pointer-events-none absolute top-0 z-10 min-w-36 rounded-md border border-border bg-popover px-2.5 py-2 text-xs", share > TIP_FLIPS_AFTER ? "-translate-x-[calc(100%+10px)]" : "translate-x-[10px]")} style={{ left: `${share * 100}%` }}>
+            <div ref={tip} aria-hidden data-chart-tip className={cn("pointer-events-none absolute left-0 top-0 z-10 min-w-36 rounded-md border border-border bg-popover px-2.5 py-2 text-xs", tipAt === null && "invisible")} style={tipAt === null ? undefined : { left: tipAt }}>
               <p className="mb-1 text-subtle-foreground">{bar.words}</p>
               {bar.parts.some((part) => part.value > 0) ? (
                 bar.parts

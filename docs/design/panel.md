@@ -802,7 +802,11 @@ From the top:
    Linux in its CPU colour, macOS in its upload colour, Windows in its
    download colour, iOS in its memory colour, Android in its second GPU
    colour, and anything not known in its host grey. A legend names the OSes
-   shown. Hovering a bar shows its numbers in a tip. The chart takes the
+   shown. Hovering a bar shows its numbers in a tip, right of the bar where
+   it fits, left of it where it does not, and kept inside the chart when
+   neither side has room, as at 360 px. The axis reads whole boxes, and box
+   hours in minutes when the tallest bar is half an hour or less, so no two
+   ticks read the same. The chart takes the
    focus: it then reads out the last bar, Left and Right move a bar, Home and
    End go to the first and last, and Escape hides the tip.
 6. Under the chart, one line: where history starts, from when counts are
@@ -817,7 +821,9 @@ From the top:
 
 Empty, loading and error states are the panel's own: "Reading box stats…"
 with a skeleton, "No box stats yet" before the first box, "No thread had a box
-in the last 30 days." for a holder with none, and "Box stats did not load."
+in the last 30 days." for a holder with none ("No thread has had a box since
+history began." for Year, and "With these filters," first when a filter is
+on), and "Box stats did not load."
 with Try again. A filter or date stats refuse says why in the same way.
 
 ## The Monitor's Open menu

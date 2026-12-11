@@ -16,14 +16,15 @@ import {
   askedAgain,
   askFor,
   CHART_GROUP,
+  chartAxis,
   COST_LEFT_OUT,
   costWords,
   countWords,
+  emptyWords,
   failedCount,
   failedWords,
   historyWords,
   HOLDER_LABELS,
-  HOLDER_NONE,
   HOLDER_ORDER,
   hoursWords,
   localToday,
@@ -220,10 +221,6 @@ function legendOf(bars: readonly StatsBar[]): { key: string; label: string; colo
   return [...seen.values()].sort((a, b) => osRank(a.key === "unknown" ? null : a.key) - osRank(b.key === "unknown" ? null : b.key));
 }
 
-function axisWords(measure: StatsMeasure): (value: number) => string {
-  return (value) => (measure === "made" ? countWords(Math.round(value * 10) / 10) : `${hoursWords(value)} h`);
-}
-
 function ChartCard({ answer, holder, span, measure, onMeasure, history }: { answer: StatsAnswer; holder: Holder; span: StatsSpan; measure: StatsMeasure; onMeasure: (measure: StatsMeasure) => void; history: readonly string[] }) {
   const bars = chartBars(answer, holder, measure, span);
   const legend = legendOf(bars);
@@ -247,7 +244,7 @@ function ChartCard({ answer, holder, span, measure, onMeasure, history }: { answ
             ))}
           </ul>
         ) : null}
-        <StatsChart bars={bars} label={`${MEASURE_LABELS[measure]}, ${SPAN_WORDS[span]}`} summary={`${HOLDER_LABELS[holder]}: ${MEASURE_LABELS[measure].toLowerCase()} for each ${span}, stacked by OS.`} format={format} axisFormat={axisWords(measure)} height={CHART_HEIGHT} />
+        <StatsChart bars={bars} label={`${MEASURE_LABELS[measure]}, ${SPAN_WORDS[span]}`} summary={`${HOLDER_LABELS[holder]}: ${MEASURE_LABELS[measure].toLowerCase()} for each ${span}, stacked by OS.`} format={format} axisFor={(most) => chartAxis(most, measure)} height={CHART_HEIGHT} />
         {history.length ? (
           <p data-history-line className="text-xs text-subtle-foreground">
             {history.join(" ")}
@@ -375,7 +372,7 @@ export function StatsView() {
       {chart.error ? <LoadFailed what="Box stats" error={chart.error} onRetry={chart.retry} /> : null}
       <ChoiceGroup label="Whose boxes" options={HOLDER_ORDER.map((id) => ({ id, label: HOLDER_LABELS[id] }))} value={holder} onChange={setHolder} />
       {quiet(stats.totals) ? (
-        <EmptyPanel title={`${HOLDER_NONE[holder]} in ${SPAN_WORDS[span]}${filtered(filters) ? " with these filters" : ""}.`}>
+        <EmptyPanel title={emptyWords(holder, span, filtered(filters))}>
           {history.length ? <p className="mt-1">{history[0]}</p> : null}
         </EmptyPanel>
       ) : (

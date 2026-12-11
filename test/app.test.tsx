@@ -2341,6 +2341,24 @@ test("the panel stops and starts a box that can, and not one that cannot", async
   expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Open terminal", "Open files", "Details", "Box stats", "Copy address", "New thread…", "Check now", "Release…"]);
 });
 
+const MENU_ICON_SIZE = "size-4";
+
+function menuIconSize(item: HTMLElement): string {
+  const icon = item.firstElementChild!;
+  if (icon.hasAttribute("data-icon")) return MENU_ICON_SIZE;
+  return (icon.getAttribute("class") ?? "").split(/\s+/).find((name) => name.startsWith("size-")) ?? "none";
+}
+
+test("every icon in a box's menu is the menu's icon size, Box stats too", async () => {
+  const slot = panel(server([box()]).handlers);
+  const menu = await openMenu(await slot.findByRole("button", { name: "calm-otter actions" }));
+  const sizes = within(menu)
+    .getAllByRole("menuitem")
+    .map((item) => [item.textContent, menuIconSize(item)]);
+  expect(sizes).toContainEqual(["Box stats", MENU_ICON_SIZE]);
+  expect(sizes.filter(([, size]) => size !== MENU_ICON_SIZE)).toEqual([]);
+});
+
 test("a row starts a child thread on its box, and opens it", async () => {
   const { handlers, changes } = server([box()]);
   const slot = panel(handlers);
