@@ -1,5 +1,5 @@
 import type { BoxOrigin, BoxFacts, BoxPrice, FactSize, Power } from "./box-log.ts";
-import type { BoxRecord, BoxState } from "./boxes.ts";
+import { SPARES, type BoxRecord, type BoxState } from "./boxes.ts";
 import type { SnapshotRecord } from "./snapshot.ts";
 
 export type Holder = "threads" | "machines" | "spares";
@@ -47,11 +47,15 @@ export function madeFacts(box: BoxRecord, from: BoxOrigin, asker: Asker | null, 
   };
 }
 
-export interface BoxLife {
-  readonly box: string;
+export interface Held {
   readonly holder: Holder;
   readonly thread: string;
   readonly project: string | null;
+}
+
+export interface BoxLife extends Held {
+  readonly box: string;
+  readonly madeUnder: Held;
   readonly madeAt: number | null;
   readonly claimedAt: number | null;
   readonly readyAt: number | null;
@@ -68,10 +72,9 @@ export interface BoxLife {
   readonly from: BoxOrigin | null;
   readonly provider: string | null;
   readonly model: string | null;
-  readonly failedStarts: number;
-  readonly failedReleases: number;
   readonly partial: boolean;
   readonly backfilled: boolean;
+  readonly foldedTo: number | null;
 }
 
 export interface BoxSpan {
@@ -85,9 +88,111 @@ export interface BoxSpan {
   readonly backfilled: boolean;
 }
 
+export const RECORDED_FAILURES = ["start-failed", "release-failed"] as const;
+export type RecordedFailure = (typeof RECORDED_FAILURES)[number];
+export type FailureKind = "acquire-failed" | RecordedFailure;
+
+export interface BoxFailure {
+  readonly box: string;
+  readonly holder: Holder;
+  readonly thread: string;
+  readonly project: string | null;
+  readonly at: number;
+  readonly kind: FailureKind;
+}
+
 export interface LivesRead {
   readonly lives: BoxLife[];
   readonly spans: BoxSpan[];
+  readonly failures: BoxFailure[];
+}
+
+export const FAILED_COUNT: Readonly<Record<FailureKind, "acquires" | "starts" | "releases">> = {
+  "acquire-failed": "acquires",
+  "start-failed": "starts",
+  "release-failed": "releases",
+};
+
+export function failuresOf(lives: readonly BoxLife[], recorded: readonly BoxFailure[]): BoxFailure[] {
+  const acquires = lives.flatMap((life): BoxFailure[] =>
+    life.ended === "acquire-failed" && life.endedAt !== null ? [{ box: life.box, ...life.madeUnder, at: life.endedAt, kind: "acquire-failed" }] : [],
+  );
+  return [...acquires, ...recorded];
+}
+
+export const READY_BIN_SECONDS = [2, 5, 10, 15, 30, 45, 60, 120, 300, 600, 1800, Infinity] as const;
+
+export function readyBin(ms: number): number {
+  return READY_BIN_SECONDS.findIndex((upper) => ms / 1000 <= upper);
+}
+
+export type ReadyBins = Partial<Record<BoxOrigin, number[]>>;
+
+export interface MonthKey {
+  readonly month: string;
+  readonly holder: Holder;
+  readonly os: string | null;
+  readonly kind: string | null;
+  readonly backend: string | null;
+  readonly size: FactSize | null;
+  readonly project: string | null;
+}
+
+export interface MonthTotals {
+  readonly made: number;
+  readonly from: Readonly<Record<BoxOrigin, number>>;
+  readonly failed: { readonly acquires: number; readonly starts: number; readonly releases: number };
+  readonly boxMs: number;
+  readonly backfilledMs: number;
+  readonly ready: ReadyBins;
+}
+
+export interface MonthRow extends MonthKey, MonthTotals {
+  readonly timeZone: string;
+}
+
+export interface MonthPeak {
+  readonly month: string;
+  readonly holder: Holder | "all";
+  readonly peak: number;
+  readonly timeZone: string;
+}
+
+export interface StatsData extends LivesRead {
+  readonly months: MonthRow[];
+  readonly peaks: MonthPeak[];
+  readonly backfilledAt: number | null;
+  readonly livesFrom: number | null;
+}
+
+export interface MadeEntry {
+  readonly holder: Holder;
+  readonly at: number;
+  readonly from: BoxOrigin | null;
+  readonly readyMs: number | null;
+  readonly project: string | null;
+  readonly thread: string;
+  readonly model: string | null;
+}
+
+export function madeEntries(life: BoxLife): MadeEntry[] {
+  const claimed = life.claimedAt !== null;
+  const asSpare: MadeEntry[] =
+    claimed && life.madeAt !== null
+      ? [{ holder: "spares", at: life.madeAt, from: "cold", readyMs: life.readyMs, project: null, thread: SPARES, model: null }]
+      : [];
+  const at = claimed ? life.claimedAt : life.madeAt;
+  if (at === null) return asSpare;
+  return [
+    ...asSpare,
+    {
+      ...life.madeUnder,
+      at,
+      from: claimed ? "spare" : life.from,
+      readyMs: life.ended === "acquire-failed" ? null : claimed ? life.waitedMs : life.readyMs,
+      model: life.model,
+    },
+  ];
 }
 
 export interface RecordSeen {

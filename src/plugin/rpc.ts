@@ -28,6 +28,7 @@ import { filesHandlers } from "./box-fs.ts";
 import { answered, boxSnapshotsView, forkPreview, keepPreview, PERSON, personStanding, restorePreview, restoreStopped, TakeChecks, type BoxSnapshotsView, type SnapshotChange } from "./snapshot-card.ts";
 import { bulkApply, bulkCheck, snapshotsTab } from "./snapshots-tab.ts";
 import { standingOfRecord } from "../core/snapshots.ts";
+import { boxStats, statsSources } from "./stats.ts";
 import type { Standing } from "../core/snapshot.ts";
 
 /** How many kept profiles stay: older ones go as a new one is kept. */
@@ -418,6 +419,9 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
       const mates = gpuMates(view, all.filter((box) => listed(box)).map((box) => app.view(box)));
       const events = eventsOf(found.id, EVENTS_AT_FIRST);
       return { box: view, threadId: found.threadId, owner: yours ? "yours" : "thread", thread, threads, monitor, deviceFailed: deviceFailed(found), ended: null, snapshots: snapshotsView, busy: app.history.busy(found), ...(mates.length ? { gpuMates: mates } : {}), events: events.events, eventsTotal: events.total };
+    },
+    async stats(options) {
+      return await boxStats(statsSources(bb.sdk.threads, app), options);
     },
     async boxEvents({ box: boxId }) {
       const found = await boxes.find(boxId);

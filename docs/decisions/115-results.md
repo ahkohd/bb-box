@@ -60,8 +60,11 @@ stretch. SQLite 3.53.2, through better-sqlite3 12.11.1 on Node 24.21.0.
 
 A life takes about 330 bytes and each stretch about 165 more. The stretch's
 project, thread and price are most of that. The cap is set for 2 stretches
-a life: 12 MB over 656 bytes, about 19,000 lives, under the 50,000 the
-decision allows. Where the box log lives in BB's database, it stays 2,000.
+a life: 12 MB, 12,582,912 bytes, over 656 bytes is 19,181 lives, the cap
+the code sets and the Box stats check gives. The table's 19,176 comes from
+the measured bytes before they were rounded to 656. Both are under the
+50,000 the decision allows. Where the box log lives in BB's database, the
+cap stays 2,000.
 
 ### Budgets
 
@@ -72,7 +75,8 @@ decision allows. Where the box log lives in BB's database, it stays 2,000.
   comes before that in a later change.
 - `box-log.db`'s cap is 24 MB.
 - Lives are kept 400 days after they end, and the oldest ended lives go past the
-  cap, with their stretches, until the month fold keeps them as months.
+  cap, with their stretches, until the month fold keeps them as months. The
+  second build below replaces this with the month fold.
 
 ### Tests
 
@@ -105,3 +109,181 @@ time:
 - A spare that waited stopped is started after its claim, and no "ready"
   follows the start. Its wait is the time to the claim, without the start.
 - `bb box stats`, the meters, the month fold and the Stats view.
+
+## The month fold and bb box stats
+
+Built on 10 December 2026, on top of the lasting box log.
+
+### What it adds
+
+- **Fixes from review of the first build.**
+  - The reconcile tells boxes made while it lists the records by when the
+    fold wrote their life, a new `folded_at`, not by the event's time. An
+    acquire in flight has a "made" from before the listing that is folded
+    after it, and it is no longer ended.
+  - The reconcile reopens a life it ended "not known" once its box has a
+    record again, as when the sweep restores a lost record in a later pass.
+    The stretch it cut runs on where the box runs.
+  - The reconcile ends a live life whose record has failed, as a failed
+    acquire, as the backfill's merge does.
+  - A spare claim no longer waits up to 2 s for BB to say the asker's
+    provider and model. It claims first, then writes its "made" and "ready"
+    in the box's own queue once BB answers, so they come before any later
+    event of the box.
+  - Events shown to a thread or a person, in `bb box history`, `box_status`
+    and the panel, carry no facts, so a new holder cannot read an old
+    holder's project, provider or model. Box stats still read them.
+  - A lost record restored from a stopped guest says "Found stopped by BB
+    Box", in its history and on its page, and one from a running guest
+    "Found running". Its event carries what BB Box observed.
+  - When SQLite rolls back the whole write as the file is full during the
+    fold, the box log writes the event again without the fold, and only
+    stats miss it.
+  - A snapshot event for a box with no life starts none.
+  - Folding stats into months has its own error handling in the prune, so
+    the prune still says how many events it removed.
+  - The Box stats check says times as "1 January 1970 at 00:00 UTC" and
+    numbers with thousands separators.
+- **The month fold.** Each prune folds whole calendar months before a
+  boundary into `box_months`, one row a month for each holder, OS, kind,
+  backend, size and project, with boxes made, where they came from, failed
+  acquires, starts and releases, box hours, backfilled hours, a 12-bin
+  histogram of ready times for each origin, and the time zone it was folded
+  in. `box_month_peaks` keeps the most running at once for each month, by
+  holder and across all holders. The boundary is the start of the month 400
+  days ago, moved on a month at a time while more lives than the cap would
+  stay. A stretch that crosses it is cut there, and each life keeps the
+  boundary in `folded_to`, so a box that runs for 2 years is counted once.
+  Lives that ended before it go. The boundary is saved as the mark
+  `lives-from`, which is `livesFrom` in the output.
+- **A full file** folds months, then prunes events.
+- **`bb box stats`**, with `--since`, `--until`, `--by`, `--group`,
+  `--backend`, `--os`, `--project` and `--json`, as the decision says, and
+  the RPC `stats`, which returns the same JSON for the Stats view.
+  - Days and weeks start where lives do. Groups by thread or model, past
+    lives, are one group, "Not known". Most at once with a filter or group,
+    past lives, is null in the JSON and "not kept" in the text.
+  - The text gives a table for each holder, a total and an all-time total,
+    the most running at once across holders, and where history starts.
+  - Median time to ready in the text is for cold boxes, then for boxes from
+    a spare. The JSON gives it for each origin, with the 90th percentile.
+
+### Not in this build
+
+- Cost. Each `cost` is an empty list, `notShared` is empty, and the JSON has
+  no `unpricedHours`. The text's Cost column says "-", and its last line
+  says cost is not counted yet. Month rows have no cost column: the meters'
+  change adds one.
+- The Stats view. The RPC it will read is built and tested.
+
+### Time and space
+
+`scripts/measure-box-stats.ts` folds 19,181 lives, one an hour from
+1 January 2025, each with 2 stretches, across 5 OSes, 4 backends, 3 sizes,
+12 projects and 997 threads, in the time zone Europe/London. It then times
+the reads and the fold. Node 24.21.0, SQLite 3.53.2, on a box with 8 cores
+of an AMD Ryzen Threadripper PRO 9975WX. Two runs:
+
+| What | Before the fold | After the fold |
+| --- | --- | --- |
+| Reading every life, stretch and month | 139 to 150 ms | 39 to 45 ms |
+| The last 30 days by day, the read included | 155 to 165 ms | 99 to 102 ms |
+| All history by month, the read included | 154 to 164 ms | 83 to 85 ms |
+| All history by month and OS, the read included | 151 to 192 ms | 103 to 107 ms |
+
+- Reading the lives is most of the time: the report itself takes about
+  15 ms before the fold.
+- The fold took 467 to 561 ms. It folded 13 months, 9,504 lives and their
+  stretches, into 468 month rows, and left 9,677 lives.
+- The month rows and their peaks take about 6 KB a month here, with 36
+  rows a month.
+
+### Tests
+
+`test/box-stats.test.ts`, `test/box-stats-report.test.ts` and a test in
+`test/plugin.test.ts` run against the fakes. A script on the test box
+made each of these 32 reverts on its own, and a test failed each time:
+
+- the reconcile's guard by when the fold wrote, its reopening of a life and
+  of its stretch, and its end of a failed record's life
+- the claim not waiting for the asker
+- facts left out of shown events, from the store and from the CLI and RPC
+- "Found stopped" in the history and on the page
+- the event kept when the fold loses the write
+- a snapshot event starting no life
+- the prune's own error handling for the fold
+- the check's words for time and numbers
+- the fold's cut at the boundary, `folded_to`, the time zone on rows and
+  its month boundaries, the cap moving the boundary, and peaks
+- a full file folding months first
+- peaks not kept with a filter, groups past lives, and days starting where
+  lives do
+- weeks from Monday, a claim's wait as its time to ready, a spare counted
+  as made for the spares, the default of 30 days, and project names
+- ready times kept to the millisecond, shown in milliseconds under a
+  second, and a group named as people see it, such as "OS"
+
+### On a real BB
+
+A fresh BB 0.52.0 ran on a Linux box with Docker, with bb-box from the
+branch. It made 2 threads in one project, with 1 spare kept, and:
+
+- 2 boxes for the threads, each claimed from a spare in 36 to 37 ms
+- 1 box made new for a thread, ready in 447 ms
+- 1 machine, ready in 485 ms
+- 3 spares made new, ready in about 0.5 s
+- 1 acquire refused for want of memory, which made no box record, so it
+  wrote no event and is not counted as failed
+
+`bb box stats` counted 3 thread boxes, 1 from new and 2 from a spare, 1
+machine and 3 spares, with at most 3 running at once across holders. The
+first run showed a spare's 36 ms as "0 s" and the group as "os", which this
+build then fixed.
+
+
+## Failures on the day they happen
+
+Fixed on 11 December 2026, from review of the month fold.
+
+### What was wrong
+
+Failed starts and releases were counters on a box's life. Stats counted
+them when the box was made or claimed, and the month fold the same way. A
+machine made on 1 November whose start failed on 11 December showed no
+failure in the last 30 days, and one on 1 November. Once the fold had taken
+a life's "made", a later failure showed nowhere until the next fold, which
+put it in the month before its boundary.
+
+### What changed
+
+- **A row a failure.** A migration at the end of the box log's list adds
+  the table `box_failures`: one row for each "start-failed" and
+  "release-failed", with its life, time, kind, thread and project, in the
+  style of `box_spans`. The fold writes a row for each such event, with the
+  box's holder and project at that time. The backfill writes a row for each
+  failure in the events it reads, at the event's time.
+- **Counts from before the migration.** The migration gives each failed
+  start and release a life had already counted a row at the time the life
+  was made or claimed, where stats counted it before, or when it was first
+  seen if neither is known. It then sets the old counters to 0, and nothing
+  reads them.
+- **Stats and the month fold count by the failure's time.** A failed
+  acquire counts when the life ended, not when it was made. A failure on a
+  life with no made or claim time counts too. The month fold counts each
+  failure in its own month, then deletes the rows before its boundary, so
+  stats count it once.
+
+### Tests
+
+`test/box-stats-report.test.ts` and `test/box-stats.test.ts` run against
+the fakes. A script on the test box made each of these 9 reverts on its own,
+and a test failed each time:
+
+- the report counting a failure at the made time, or dropping one on a life
+  with no made time
+- the month fold putting a failure in the month before its boundary, or not
+  counting it
+- a failed acquire counted at the made time
+- the fold keeping failure rows from before its boundary
+- the migration moving no counts
+- the backfill, or the fold of an event, writing a failure at the made time

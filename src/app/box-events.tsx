@@ -29,7 +29,7 @@ function historySentence(event: BoxEvent, titles: ThreadTitles): string {
     const what = eventSentence({ kind: event.kind, words: null }, by).replace(/\.$/, "");
     return `${what} ${titledWords(event.words.slice(fromTheAgentsThread.length), titles)}`;
   }
-  return eventSentence({ kind: event.kind, words: event.words ? titledWords(event.words, titles) : null }, by);
+  return eventSentence({ kind: event.kind, by: event.by, observed: event.observed, words: event.words ? titledWords(event.words, titles) : null }, by);
 }
 
 function withEarlier(newest: readonly BoxEvent[], earlier: readonly BoxEvent[] | null): readonly BoxEvent[] {

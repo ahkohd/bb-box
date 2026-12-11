@@ -1934,7 +1934,7 @@ export class Boxes {
         }
         const taken = new Set(existing.filter((box) => box.state !== "gone").map((box) => box.name));
         if (input.name !== undefined && taken.has(input.name)) throw new BoxError("invalid_name", `There is a machine called ${input.name} already.`);
-        const claimSpare = async (among: readonly OfferedKind[] = first) => (claims ? await this.#claim({ ...input, askedDevice, slim, asker: await asking }, [...among], spareRank, features, sized.size, gpuFor, taken, requested, image?.name ?? null) : null);
+        const claimSpare = async (among: readonly OfferedKind[] = first) => (claims ? await this.#claim({ ...input, askedDevice, slim, asking }, [...among], spareRank, features, sized.size, gpuFor, taken, requested, image?.name ?? null) : null);
         const spare = slotByDefault ? null : await claimSpare();
         if (spare) return { box: spare.box, claimed: spare.from };
         const id = newBoxId(this.#random);
@@ -2139,7 +2139,7 @@ export class Boxes {
    * names of its boxes. The box's timings are the claim's, from `requested`.
    */
   async #claim(
-    input: { threadId: string; projectId: string | null; name?: string; askedDevice: ModelName | null; slim: boolean | null; who?: Actor; asker: Asker | null },
+    input: { threadId: string; projectId: string | null; name?: string; askedDevice: ModelName | null; slim: boolean | null; who?: Actor; asking: Promise<Asker | null> },
     offered: OfferedKind[],
     rankOf: (backendId: string) => number,
     features: readonly string[],
@@ -2195,8 +2195,12 @@ export class Boxes {
           };
           await this.#deps.kv.set(indexKey(box.id), box.threadId);
           await this.#write(box);
-          this.#event(box, "made", input.who ?? UNKNOWN_ACTOR, { words: `Claimed from ${PRODUCT}'s spare boxes, as ${spare.name}.`, power: powerOfState(box.state), facts: madeFacts(box, "spare", input.asker, { waitedMs: ms }) });
-          if (box.state === "ready") this.#event(box, "ready", UNKNOWN_ACTOR);
+          const claimedAt = this.#now();
+          void this.#chain(box.id, async () => {
+            const asker = await input.asking;
+            this.#event(box, "made", input.who ?? UNKNOWN_ACTOR, { at: claimedAt, words: `Claimed from ${PRODUCT}'s spare boxes, as ${spare.name}.`, power: powerOfState(box.state), facts: madeFacts(box, "spare", asker, { waitedMs: ms }) });
+            if (box.state === "ready") this.#event(box, "ready", UNKNOWN_ACTOR, { at: claimedAt });
+          });
           await this.#deps.kv.delete(recordKey(SPARES, box.id));
           this.#deps.notify(SPARES);
           return { box, from: spare.name };
@@ -5331,7 +5335,8 @@ export class Boxes {
       return this.#write(box);
     });
     if (restored) {
-      this.#event(restored, restored.state === "stopped" ? "stopped" : "started", byBbBox("it restored the box's lost record from its guest"), { backend: restored.backendLabel });
+      const found = restored.state === "stopped" ? "stopped" : "running";
+      this.#event(restored, found === "stopped" ? "stopped" : "started", byBbBox("it restored the box's lost record from its guest"), { backend: restored.backendLabel, observed: { state: found, at: this.#now(), from: restored.backendLabel } });
       this.#deps.log?.(`Restored box ${restored.name} of thread ${restored.threadId} from guest ${guest.ref}, whose record was lost${machine ? ", as the thread's machine" : ""}. It is ${restored.state}.`);
       // Only a running guest answers.
       if (answers) await this.#enrol(restored, { restored: true }).catch((error) => this.#deps.logError("enrol", error));

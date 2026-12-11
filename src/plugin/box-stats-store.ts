@@ -1,15 +1,19 @@
-import { BOX_ORIGINS, POWERS, utf8Prefix, type BoxEvent, type BoxFacts, type BoxOrigin, type BoxPrice, type FactSize, type Power } from "../core/box-log.ts";
-import { LIFE_ENDS, type BoxLife, type BoxSpan, type Holder, type LifeEnd, type LivesRead, type RecordSeen, type ReleasedSeen } from "../core/box-stats.ts";
+import { BOX_ORIGINS, POWERS, utf8Prefix, type BoxEvent, type BoxEventKind, type BoxFacts, type BoxOrigin, type BoxPrice, type FactSize, type Power } from "../core/box-log.ts";
+import { LIFE_ENDS, RECORDED_FAILURES, type BoxFailure, type BoxLife, type BoxSpan, type Holder, type LifeEnd, type LivesRead, type MonthPeak, type MonthRow, type ReadyBins, type RecordedFailure, type RecordSeen, type ReleasedSeen, type StatsData } from "../core/box-stats.ts";
+import { foldMonths } from "../core/box-months.ts";
+import { monthStart, nextMonthStart } from "../core/calendar.ts";
 import { OPERATOR, SPARES } from "../core/boxes.ts";
 import { SCHEMA, type AttachedFile, type Database } from "./attached-files.ts";
 
 const SHORT_BYTES = 128;
 export const FACTS_BYTES = 1024;
 const PRICE_BYTES = 256;
+const READY_BYTES = 1024;
 const DAY_MS = 24 * 60 * 60_000;
 export const LIVES_KEPT_MS = 400 * DAY_MS;
 export const SHARED_LIFE_CAP = 2_000;
 export const STATS_BACKFILLED = "backfilled";
+export const LIVES_FROM = "lives-from";
 
 const shortText = (column: string) => `${column} TEXT CHECK(${column} IS NULL OR length(CAST(${column} AS BLOB)) <= ${SHORT_BYTES})`;
 const oneOf = (column: string, values: readonly string[]) => `${column} TEXT CHECK(${column} IS NULL OR ${column} IN (${values.map((value) => `'${value}'`).join(", ")}))`;
@@ -59,8 +63,72 @@ export const BOX_STATS_MIGRATION = [
   `CREATE TABLE ${SCHEMA}.box_stats_marks (name TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID`,
 ].join(";\n");
 
+const monthKeyText = (column: string) => `${column} TEXT NOT NULL DEFAULT '' CHECK(length(CAST(${column} AS BLOB)) <= ${SHORT_BYTES})`;
+
+export const BOX_MONTHS_MIGRATION = [
+  `ALTER TABLE ${SCHEMA}.box_lives ADD COLUMN folded_at INTEGER`,
+  `ALTER TABLE ${SCHEMA}.box_lives ADD COLUMN folded_to INTEGER`,
+  `CREATE TABLE ${SCHEMA}.box_months (
+    month TEXT NOT NULL CHECK(length(month) = 7),
+    holder TEXT NOT NULL CHECK(holder IN ('threads', 'machines', 'spares')),
+    ${monthKeyText("os")},
+    ${monthKeyText("kind")},
+    ${monthKeyText("backend")},
+    ${monthKeyText("size")},
+    ${monthKeyText("project")},
+    time_zone TEXT NOT NULL CHECK(length(CAST(time_zone AS BLOB)) <= ${SHORT_BYTES}),
+    made INTEGER NOT NULL DEFAULT 0,
+    from_cold INTEGER NOT NULL DEFAULT 0,
+    from_spare INTEGER NOT NULL DEFAULT 0,
+    from_warm INTEGER NOT NULL DEFAULT 0,
+    from_fork INTEGER NOT NULL DEFAULT 0,
+    failed_acquires INTEGER NOT NULL DEFAULT 0,
+    failed_starts INTEGER NOT NULL DEFAULT 0,
+    failed_releases INTEGER NOT NULL DEFAULT 0,
+    box_ms INTEGER NOT NULL DEFAULT 0,
+    backfilled_ms INTEGER NOT NULL DEFAULT 0,
+    ready TEXT CHECK(ready IS NULL OR length(CAST(ready AS BLOB)) <= ${READY_BYTES}),
+    PRIMARY KEY (month, holder, os, kind, backend, size, project)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE ${SCHEMA}.box_month_peaks (
+    month TEXT NOT NULL CHECK(length(month) = 7),
+    holder TEXT NOT NULL CHECK(holder IN ('threads', 'machines', 'spares', 'all')),
+    peak INTEGER NOT NULL,
+    time_zone TEXT NOT NULL CHECK(length(CAST(time_zone AS BLOB)) <= ${SHORT_BYTES}),
+    PRIMARY KEY (month, holder)
+  ) WITHOUT ROWID`,
+].join(";\n");
+
+const COUNTED_FAILURES = (column: "failed_starts" | "failed_releases", kind: RecordedFailure) =>
+  `SELECT id, COALESCE(claimed_at, made_at, first_at, seen_at), '${kind}', thread, project FROM ${SCHEMA}.box_lives JOIN counted ON counted.n <= ${column}`;
+
+export const BOX_FAILURES_MIGRATION = [
+  `CREATE TABLE ${SCHEMA}.box_failures (
+    life INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    ${oneOf("kind", RECORDED_FAILURES)} NOT NULL,
+    thread TEXT NOT NULL CHECK(length(CAST(thread AS BLOB)) <= ${SHORT_BYTES}),
+    ${shortText("project")}
+  )`,
+  `CREATE INDEX ${SCHEMA}.box_failures_by_time ON box_failures(at)`,
+  `WITH RECURSIVE counted(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM counted WHERE n < (SELECT MAX(MAX(failed_starts), MAX(failed_releases)) FROM ${SCHEMA}.box_lives))
+   INSERT INTO ${SCHEMA}.box_failures (life, at, kind, thread, project) ${COUNTED_FAILURES("failed_starts", "start-failed")} UNION ALL ${COUNTED_FAILURES("failed_releases", "release-failed")}`,
+  `UPDATE ${SCHEMA}.box_lives SET failed_starts = 0, failed_releases = 0`,
+].join(";\n");
+
+const FIRST_HELD_SPAN = (column: "thread" | "project") =>
+  `(SELECT s.${column} FROM ${SCHEMA}.box_spans AS s WHERE s.life = box_lives.id AND s.started_at >= COALESCE(box_lives.claimed_at, box_lives.made_at) ORDER BY s.started_at, s.rowid LIMIT 1)`;
+
+export const BOX_MADE_UNDER_MIGRATION = [
+  `ALTER TABLE ${SCHEMA}.box_lives ADD COLUMN ${shortText("made_thread")}`,
+  `ALTER TABLE ${SCHEMA}.box_lives ADD COLUMN ${shortText("made_project")}`,
+  `UPDATE ${SCHEMA}.box_lives SET made_thread = ${FIRST_HELD_SPAN("thread")}, made_project = ${FIRST_HELD_SPAN("project")}`,
+].join(";\n");
+
 const ENDS_A_LIFE: ReadonlySet<string> = new Set<LifeEnd>(["released", "forgotten", "acquire-failed"]);
 const GONE: string = "gone";
+const RECORDED: ReadonlySet<string> = new Set<string>(RECORDED_FAILURES);
+const ABOUT_A_SNAPSHOT: ReadonlySet<string> = new Set<BoxEventKind>(["snapshot-taken", "snapshot-failed", "snapshot-deleted", "snapshot-lost", "snapshot-unavailable", "snapshot-kept", "snapshot-unkept"]);
 
 export function holderOf(threadId: string): Holder {
   return threadId === SPARES ? "spares" : threadId === OPERATOR ? "machines" : "threads";
@@ -89,10 +157,12 @@ interface LifeRow {
   price: string | null;
   provider: string | null;
   model: string | null;
-  failed_starts: number;
-  failed_releases: number;
   partial: number;
   backfilled: number;
+  folded_at: number | null;
+  folded_to: number | null;
+  made_thread: string | null;
+  made_project: string | null;
 }
 
 interface SpanRow {
@@ -150,12 +220,18 @@ export function storedFacts(facts: BoxFacts | null | undefined): string | null {
   return new TextEncoder().encode(text).length <= FACTS_BYTES ? text : null;
 }
 
+function madeUnder(row: LifeRow): { readonly thread: string; readonly project: string | null } {
+  return row.made_thread === null ? { thread: row.thread, project: row.project } : { thread: row.made_thread, project: row.made_project };
+}
+
 function lifeOf(row: LifeRow): BoxLife {
+  const made = madeUnder(row);
   return {
     box: row.box,
     holder: holderOf(row.thread),
     thread: row.thread,
     project: row.project,
+    madeUnder: { holder: holderOf(made.thread), ...made },
     madeAt: row.made_at,
     claimedAt: row.claimed_at,
     readyAt: row.ready_at,
@@ -172,11 +248,23 @@ function lifeOf(row: LifeRow): BoxLife {
     from: row.origin,
     provider: row.provider,
     model: row.model,
-    failedStarts: row.failed_starts,
-    failedReleases: row.failed_releases,
     partial: row.partial === 1,
     backfilled: row.backfilled === 1,
+    foldedTo: row.folded_to,
   };
+}
+
+interface FailureRow {
+  life: number;
+  at: number;
+  kind: RecordedFailure;
+  thread: string;
+  project: string | null;
+  box: string;
+}
+
+function failureOf(row: FailureRow): BoxFailure {
+  return { box: row.box, holder: holderOf(row.thread), thread: row.thread, project: row.project, at: row.at, kind: row.kind };
 }
 
 function spanOf(row: SpanRow & { box: string }): BoxSpan {
@@ -198,8 +286,7 @@ interface OldBox {
   madeAt: number | null;
   readyAt: number | null;
   stopAt: number | null;
-  failedStarts: number;
-  failedReleases: number;
+  failures: { readonly at: number; readonly kind: RecordedFailure; readonly thread: string }[];
   end: { at: number; how: LifeEnd } | null;
   lastAt: number;
 }
@@ -214,14 +301,13 @@ interface OldEventRow {
 function oldBoxes(rows: readonly OldEventRow[]): Map<string, OldBox> {
   const boxes = new Map<string, OldBox>();
   for (const row of rows) {
-    const box = boxes.get(row.box) ?? { thread: row.thread, goneAt: null, madeAt: null, readyAt: null, stopAt: null, failedStarts: 0, failedReleases: 0, end: null, lastAt: row.at };
+    const box = boxes.get(row.box) ?? { thread: row.thread, goneAt: null, madeAt: null, readyAt: null, stopAt: null, failures: [], end: null, lastAt: row.at };
     box.thread = row.thread;
     box.lastAt = Math.max(box.lastAt, row.at);
     if (row.kind === "made" && box.madeAt === null) box.madeAt = row.at;
     if (row.kind === "ready" && box.readyAt === null) box.readyAt = row.at;
     if (row.kind === "stopped" || row.kind === "stopped-unasked") box.stopAt = Math.max(box.stopAt ?? row.at, row.at);
-    if (row.kind === "start-failed") box.failedStarts++;
-    if (row.kind === "release-failed") box.failedReleases++;
+    if (RECORDED.has(row.kind)) box.failures.push({ at: row.at, kind: row.kind as RecordedFailure, thread: row.thread });
     if (ENDS_A_LIFE.has(row.kind)) box.end = { at: row.at, how: row.kind as LifeEnd };
     box.goneAt = row.kind === GONE ? row.at : null;
     boxes.set(row.box, box);
@@ -232,6 +318,55 @@ function oldBoxes(rows: readonly OldEventRow[]): Map<string, OldBox> {
 function earliest(...times: (number | null | undefined)[]): number | null {
   const known = times.filter((time): time is number => typeof time === "number");
   return known.length ? Math.min(...known) : null;
+}
+
+interface MonthDbRow {
+  month: string;
+  holder: Holder;
+  os: string;
+  kind: string;
+  backend: string;
+  size: string;
+  project: string;
+  time_zone: string;
+  made: number;
+  from_cold: number;
+  from_spare: number;
+  from_warm: number;
+  from_fork: number;
+  failed_acquires: number;
+  failed_starts: number;
+  failed_releases: number;
+  box_ms: number;
+  backfilled_ms: number;
+  ready: string | null;
+}
+
+const orNull = (text: string) => (text === "" ? null : text);
+
+function monthOf(row: MonthDbRow): MonthRow {
+  return {
+    month: row.month,
+    holder: row.holder,
+    os: orNull(row.os),
+    kind: orNull(row.kind),
+    backend: orNull(row.backend),
+    size: sizeOf(orNull(row.size)),
+    project: orNull(row.project),
+    timeZone: row.time_zone,
+    made: row.made,
+    from: { cold: row.from_cold, spare: row.from_spare, warm: row.from_warm, fork: row.from_fork },
+    failed: { acquires: row.failed_acquires, starts: row.failed_starts, releases: row.failed_releases },
+    boxMs: row.box_ms,
+    backfilledMs: row.backfilled_ms,
+    ready: row.ready ? (JSON.parse(row.ready) as ReadyBins) : {},
+  };
+}
+
+function addedBins(one: ReadyBins, other: ReadyBins): ReadyBins {
+  const sum: ReadyBins = { ...one };
+  for (const [origin, bins] of Object.entries(other) as [BoxOrigin, number[]][]) sum[origin] = bins.map((count, index) => count + (one[origin]?.[index] ?? 0));
+  return sum;
 }
 
 export class BoxStatsTables {
@@ -245,7 +380,7 @@ export class BoxStatsTables {
     return this.#file.db();
   }
 
-  #t(name: "box_lives" | "box_spans" | "box_stats_marks" | "box_events"): string {
+  #t(name: "box_lives" | "box_spans" | "box_failures" | "box_stats_marks" | "box_events" | "box_months" | "box_month_peaks"): string {
     return this.#file.table(name);
   }
 
@@ -261,6 +396,10 @@ export class BoxStatsTables {
     this.#db()
       .prepare(`INSERT INTO ${this.#t("box_spans")} (life, started_at, ended_at, thread, project, price, backfilled) VALUES (?, ?, NULL, ?, ?, ?, ?)`)
       .run(life, at, stretch.thread, stretch.project, stretch.price, backfilled ? 1 : 0);
+  }
+
+  #failed(life: number, at: number, kind: RecordedFailure, held: { readonly thread: string; readonly project: string | null }): void {
+    this.#db().prepare(`INSERT INTO ${this.#t("box_failures")} (life, at, kind, thread, project) VALUES (?, ?, ?, ?, ?)`).run(life, at, kind, held.thread, held.project);
   }
 
   #closeAt(span: SpanRow, at: number): void {
@@ -299,10 +438,12 @@ export class BoxStatsTables {
     const claim = made && facts.from === "spare";
     this.#db()
       .prepare(
-        `INSERT INTO ${this.#t("box_lives")} (box, thread, project, made_at, claimed_at, waited_ms, seen_at, first_at, backend, kind, os, size, origin, price, provider, model, partial) VALUES (${Array(17).fill("?").join(", ")})`,
+        `INSERT INTO ${this.#t("box_lives")} (box, thread, project, made_thread, made_project, made_at, claimed_at, waited_ms, seen_at, first_at, backend, kind, os, size, origin, price, provider, model, partial) VALUES (${Array(19).fill("?").join(", ")})`,
       )
       .run(
         event.box,
+        short(facts.thread) ?? event.thread,
+        short(facts.project),
         short(facts.thread) ?? event.thread,
         short(facts.project),
         made && !claim ? event.at : null,
@@ -330,18 +471,24 @@ export class BoxStatsTables {
     const claimedAt = fromSpares && life.claimed_at === null ? event.at : life.claimed_at;
     const waitedMs = fromSpares && event.kind === "made" ? (facts.waitedMs ?? null) : life.waited_ms;
     const origin = fromSpares ? "spare" : life.origin;
+    const madeHere = fromSpares || (event.kind === "made" && life.made_at === null);
+    const made = madeHere ? { thread, project } : madeUnder(life);
     if (thread !== life.thread || project !== life.project) this.#split(life.id, event.at, { thread, project, price: life.price });
-    this.#db().prepare(`UPDATE ${this.#t("box_lives")} SET thread = ?, project = ?, claimed_at = ?, waited_ms = ?, origin = ? WHERE id = ?`).run(thread, project, claimedAt, waitedMs, origin, life.id);
+    this.#db()
+      .prepare(`UPDATE ${this.#t("box_lives")} SET thread = ?, project = ?, made_thread = ?, made_project = ?, claimed_at = ?, waited_ms = ?, origin = ? WHERE id = ?`)
+      .run(thread, project, made.thread, made.project, claimedAt, waitedMs, origin, life.id);
     return this.#life(life.box)!;
   }
 
-  fold(event: BoxEvent): void {
+  fold(event: BoxEvent, now: number): void {
     const facts = event.facts ?? {};
     const found = this.#life(event.box);
     if (found && found.ended !== null) return;
+    if (!found && ABOUT_A_SNAPSHOT.has(event.kind)) return;
     let life = found ?? this.#begin(event, facts);
     const db = this.#db();
     const lives = this.#t("box_lives");
+    db.prepare(`UPDATE ${lives} SET folded_at = ? WHERE id = ?`).run(now, life.id);
     if (found) db.prepare(`UPDATE ${lives} SET seen_at = MAX(seen_at, ?), gone_at = NULL WHERE id = ?`).run(event.at, life.id);
     if (found && (event.kind === "made" || event.kind === "transferred")) life = this.#changeHands(life, event, facts);
     if (found && event.kind === "made" && life.made_at === null && facts.from !== "spare") {
@@ -357,8 +504,7 @@ export class BoxStatsTables {
     if (event.kind === "ready" && life.ready_at === null) {
       db.prepare(`UPDATE ${lives} SET ready_at = ?, ready_ms = ? WHERE id = ?`).run(event.at, life.made_at === null ? null : Math.max(0, event.at - life.made_at), life.id);
     }
-    if (event.kind === "start-failed") db.prepare(`UPDATE ${lives} SET failed_starts = failed_starts + 1 WHERE id = ?`).run(life.id);
-    if (event.kind === "release-failed") db.prepare(`UPDATE ${lives} SET failed_releases = failed_releases + 1 WHERE id = ?`).run(life.id);
+    if (RECORDED.has(event.kind)) this.#failed(life.id, event.at, event.kind as RecordedFailure, life);
     if (ENDS_A_LIFE.has(event.kind)) {
       this.#end(life, event.at, event.kind as LifeEnd);
       return;
@@ -391,16 +537,31 @@ export class BoxStatsTables {
     })();
   }
 
+  #reopen(life: LifeRow, record: RecordSeen, now: number): void {
+    const db = this.#db();
+    const closedAtTheEnd = db.prepare(`SELECT rowid, * FROM ${this.#t("box_spans")} WHERE life = ? AND ended_at = ? ORDER BY started_at DESC LIMIT 1`).get(life.id, life.ended_at) as SpanRow | undefined;
+    if (closedAtTheEnd && record.power === "running") db.prepare(`UPDATE ${this.#t("box_spans")} SET ended_at = NULL WHERE rowid = ?`).run(closedAtTheEnd.rowid);
+    db.prepare(`UPDATE ${this.#t("box_lives")} SET ended = NULL, ended_at = NULL, seen_at = MAX(seen_at, ?) WHERE id = ?`).run(now, life.id);
+  }
+
   #reconcile(records: readonly RecordSeen[], listedAt: number, now: number): void {
     const db = this.#db();
     const lives = this.#t("box_lives");
     const byBox = new Map(records.map((record) => [record.box, record]));
+    for (const record of records) {
+      const life = this.#life(record.box);
+      if (life?.ended === "not-known" && !record.dead) this.#reopen(life, record, now);
+    }
     const open = db.prepare(`SELECT * FROM ${lives} WHERE ended IS NULL`).all() as LifeRow[];
     for (const life of open) {
-      if (life.seen_at >= listedAt) continue;
+      if (life.folded_at !== null && life.folded_at >= listedAt) continue;
       const record = byBox.get(life.box);
       if (!record) {
         this.#end(life, life.seen_at, "not-known");
+        continue;
+      }
+      if (record.dead === "acquire-failed") {
+        this.#end(life, life.seen_at, "acquire-failed");
         continue;
       }
       this.#follow(life.id, record.power, record.power === "running" ? now : Math.max(record.stoppedAt ?? now, life.seen_at), { thread: life.thread, project: life.project, price: life.price });
@@ -436,9 +597,10 @@ export class BoxStatsTables {
     const readyAt = life.ready_at ?? record?.readyAt ?? old?.readyAt ?? null;
     this.#db()
       .prepare(
-        `UPDATE ${this.#t("box_lives")} SET made_at = ?, ready_at = ?, ready_ms = COALESCE(ready_ms, ?), failed_starts = failed_starts + ?, failed_releases = failed_releases + ?, partial = ?, backfilled = 1 WHERE id = ?`,
+        `UPDATE ${this.#t("box_lives")} SET made_at = ?, ready_at = ?, ready_ms = COALESCE(ready_ms, ?), partial = ?, backfilled = 1 WHERE id = ?`,
       )
-      .run(madeAt, readyAt, madeAt !== null && readyAt !== null ? Math.max(0, readyAt - madeAt) : null, old?.failedStarts ?? 0, old?.failedReleases ?? 0, madeAt === null ? 1 : 0, life.id);
+      .run(madeAt, readyAt, madeAt !== null && readyAt !== null ? Math.max(0, readyAt - madeAt) : null, madeAt === null ? 1 : 0, life.id);
+    for (const failure of old?.failures ?? []) this.#failed(life.id, failure.at, failure.kind, { thread: failure.thread, project: life.project ?? record?.project ?? null });
     if (record) this.#fillFacts(life.id, { backend: record.backend, kind: record.kind, os: record.os, size: record.size, from: record.from });
     const end = earliest(old?.stopAt !== null && old?.stopAt !== undefined && readyAt !== null && old.stopAt >= readyAt ? old.stopAt : null, old?.end?.at, life.first_at);
     if (readyAt !== null && end !== null && end > readyAt) this.#insertSpan(life.id, readyAt, end, life);
@@ -468,7 +630,7 @@ export class BoxStatsTables {
     const project = record?.project ?? null;
     this.#db()
       .prepare(
-        `INSERT INTO ${this.#t("box_lives")} (box, thread, project, made_at, ready_at, ready_ms, ended_at, ended, gone_at, seen_at, backend, kind, os, size, origin, failed_starts, failed_releases, partial, backfilled) VALUES (${Array(18).fill("?").join(", ")}, 1)`,
+        `INSERT INTO ${this.#t("box_lives")} (box, thread, project, made_at, ready_at, ready_ms, ended_at, ended, gone_at, seen_at, backend, kind, os, size, origin, partial, backfilled) VALUES (${Array(16).fill("?").join(", ")}, 1)`,
       )
       .run(
         box,
@@ -486,12 +648,11 @@ export class BoxStatsTables {
         record?.os ?? released?.os ?? null,
         sizeText(record?.size),
         record?.from ?? null,
-        old?.failedStarts ?? 0,
-        old?.failedReleases ?? 0,
         madeAt === null ? 1 : 0,
       );
-    if (readyAt === null) return;
     const id = this.#life(box)!.id;
+    for (const failure of old?.failures ?? []) this.#failed(id, failure.at, failure.kind, { thread: failure.thread, project });
+    if (readyAt === null) return;
     if (record && !end && record.power === "running") {
       this.#insertSpan(id, readyAt, null, { thread, project });
       return;
@@ -511,7 +672,10 @@ export class BoxStatsTables {
         `SELECT s.rowid, s.*, l.box FROM ${this.#t("box_spans")} AS s JOIN ${lives} AS l ON l.id = s.life WHERE s.started_at < ? AND (s.ended_at IS NULL OR s.ended_at >= ?) ORDER BY s.started_at, s.rowid`,
       )
       .all(until, from) as (SpanRow & { box: string })[];
-    return { lives: rows.map(lifeOf), spans: spans.map(spanOf) };
+    const failures = db
+      .prepare(`SELECT f.*, l.box FROM ${this.#t("box_failures")} AS f JOIN ${lives} AS l ON l.id = f.life WHERE f.at < ? AND f.at >= ? ORDER BY f.at, f.rowid`)
+      .all(until, from) as FailureRow[];
+    return { lives: rows.map(lifeOf), spans: spans.map(spanOf), failures: failures.map(failureOf) };
   }
 
   counts(): { readonly lives: number; readonly spans: number } {
@@ -520,16 +684,70 @@ export class BoxStatsTables {
     return { lives: count("box_lives"), spans: count("box_spans") };
   }
 
-  prune(now: number, cap: number): number {
+  #livesAfter(boundary: number): number {
+    return (this.#db().prepare(`SELECT COUNT(*) AS count FROM ${this.#t("box_lives")} WHERE ended_at IS NULL OR ended_at >= ?`).get(boundary) as { count: number }).count;
+  }
+
+  livesFrom(): number | null {
+    return this.#mark(LIVES_FROM);
+  }
+
+  #boundary(now: number, cap: number, timeZone: string): number {
+    const current = monthStart(now, timeZone);
+    let boundary = Math.max(this.livesFrom() ?? -Infinity, monthStart(now - LIVES_KEPT_MS, timeZone));
+    while (boundary < current && this.#livesAfter(boundary) > cap) boundary = nextMonthStart(boundary, timeZone);
+    return boundary;
+  }
+
+  foldMonths(now: number, cap: number, timeZone: string): number {
     const db = this.#db();
     const lives = this.#t("box_lives");
+    const spans = this.#t("box_spans");
+    const failures = this.#t("box_failures");
     let removed = 0;
     db.transaction(() => {
-      removed += db.prepare(`DELETE FROM ${lives} WHERE ended_at IS NOT NULL AND ended_at < ?`).run(now - LIVES_KEPT_MS).changes;
-      const over = this.counts().lives - cap;
-      if (over > 0) removed += db.prepare(`DELETE FROM ${lives} WHERE id IN (SELECT id FROM ${lives} WHERE ended_at IS NOT NULL ORDER BY ended_at, id LIMIT ?)`).run(over).changes;
-      if (removed) db.prepare(`DELETE FROM ${this.#t("box_spans")} WHERE life NOT IN (SELECT id FROM ${lives})`).run();
+      const boundary = this.#boundary(now, cap, timeZone);
+      const rows = db.prepare(`SELECT * FROM ${lives} WHERE folded_to IS NULL OR folded_to < ?`).all(boundary) as LifeRow[];
+      const spanRows = db.prepare(`SELECT s.rowid, s.*, l.box FROM ${spans} AS s JOIN ${lives} AS l ON l.id = s.life WHERE s.started_at < ?`).all(boundary) as (SpanRow & { box: string })[];
+      const failureRows = db.prepare(`SELECT f.*, l.box FROM ${failures} AS f JOIN ${lives} AS l ON l.id = f.life WHERE f.at < ?`).all(boundary) as FailureRow[];
+      const folded = foldMonths(rows.map(lifeOf), spanRows.map(spanOf), failureRows.map(failureOf), boundary, timeZone);
+      if (!folded.rows.length && !folded.peaks.length && !rows.some((row) => row.ended_at !== null && row.ended_at < boundary)) return;
+      const add = db.prepare(
+        `INSERT INTO ${this.#t("box_months")} (month, holder, os, kind, backend, size, project, time_zone, made, from_cold, from_spare, from_warm, from_fork, failed_acquires, failed_starts, failed_releases, box_ms, backfilled_ms, ready)
+         VALUES (${Array(19).fill("?").join(", ")})
+         ON CONFLICT (month, holder, os, kind, backend, size, project) DO UPDATE SET made = made + excluded.made, from_cold = from_cold + excluded.from_cold, from_spare = from_spare + excluded.from_spare,
+           from_warm = from_warm + excluded.from_warm, from_fork = from_fork + excluded.from_fork, failed_acquires = failed_acquires + excluded.failed_acquires, failed_starts = failed_starts + excluded.failed_starts,
+           failed_releases = failed_releases + excluded.failed_releases, box_ms = box_ms + excluded.box_ms, backfilled_ms = backfilled_ms + excluded.backfilled_ms, ready = excluded.ready`,
+      );
+      const existing = db.prepare(`SELECT ready FROM ${this.#t("box_months")} WHERE month = ? AND holder = ? AND os = ? AND kind = ? AND backend = ? AND size = ? AND project = ?`);
+      for (const row of folded.rows) {
+        const key = [row.month, row.holder, row.os ?? "", row.kind ?? "", row.backend ?? "", sizeText(row.size) ?? "", row.project ?? ""];
+        const before = existing.get(...key) as { ready: string | null } | undefined;
+        const ready = addedBins(before?.ready ? (JSON.parse(before.ready) as ReadyBins) : {}, row.ready);
+        add.run(...key, row.timeZone, row.made, row.from.cold, row.from.spare, row.from.warm, row.from.fork, row.failed.acquires, row.failed.starts, row.failed.releases, row.boxMs, row.backfilledMs, Object.keys(ready).length ? JSON.stringify(ready) : null);
+      }
+      const peak = db.prepare(`INSERT INTO ${this.#t("box_month_peaks")} (month, holder, peak, time_zone) VALUES (?, ?, ?, ?) ON CONFLICT (month, holder) DO UPDATE SET peak = MAX(peak, excluded.peak)`);
+      for (const each of folded.peaks) peak.run(each.month, each.holder, each.peak, each.timeZone);
+      db.prepare(`DELETE FROM ${spans} WHERE ended_at IS NOT NULL AND ended_at <= ?`).run(boundary);
+      db.prepare(`UPDATE ${spans} SET started_at = ? WHERE started_at < ?`).run(boundary, boundary);
+      removed = db.prepare(`DELETE FROM ${lives} WHERE ended_at IS NOT NULL AND ended_at < ?`).run(boundary).changes;
+      db.prepare(`DELETE FROM ${spans} WHERE life NOT IN (SELECT id FROM ${lives})`).run();
+      db.prepare(`DELETE FROM ${failures} WHERE at < ? OR life NOT IN (SELECT id FROM ${lives})`).run(boundary);
+      db.prepare(`UPDATE ${lives} SET folded_to = ? WHERE folded_to IS NULL OR folded_to < ?`).run(boundary, boundary);
+      db.prepare(`INSERT INTO ${this.#t("box_stats_marks")} (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = MAX(value, excluded.value)`).run(LIVES_FROM, boundary);
     })();
     return removed;
   }
+
+  months(): { readonly months: MonthRow[]; readonly peaks: MonthPeak[] } {
+    const db = this.#db();
+    const months = (db.prepare(`SELECT * FROM ${this.#t("box_months")} ORDER BY month`).all() as MonthDbRow[]).map(monthOf);
+    const peaks = (db.prepare(`SELECT * FROM ${this.#t("box_month_peaks")} ORDER BY month`).all() as { month: string; holder: MonthPeak["holder"]; peak: number; time_zone: string }[]).map((row) => ({ month: row.month, holder: row.holder, peak: row.peak, timeZone: row.time_zone }));
+    return { months, peaks };
+  }
+
+  statsData(): StatsData {
+    return { ...this.lives(-Infinity, Infinity), ...this.months(), backfilledAt: this.backfilledAt(), livesFrom: this.livesFrom() };
+  }
+
 }

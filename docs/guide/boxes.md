@@ -205,7 +205,7 @@ The page shows, from the top:
 - the other threads on its BB machine, with **New thread…**
 - how it started: how long each step took, and when it last started, and who started it
 
-Who stopped or started a box comes from its log, so the page leaves it out where the log does not say.
+Who stopped or started a box comes from its log, so the page leaves it out where the log does not say. When BB Box restores a box's lost record, it says it found the box stopped or running, as in 'found stopped by BB Box: it restored the box's lost record from its guest'.
 
 ### Activity
 

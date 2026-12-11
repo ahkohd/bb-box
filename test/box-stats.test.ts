@@ -11,7 +11,10 @@ import { Boxes, OPERATOR, SPARES, type BoxRecord, type BoxesDeps } from "../src/
 import type { GeneralConfig } from "../src/core/config.ts";
 import { openBoxFiles, type AttachedFile } from "../src/plugin/attached-files.ts";
 import { askerOf } from "../src/plugin/asker.ts";
-import { BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
+import { ATTACHED_LIFE_CAP, BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
+import { BOX_FAILURES_MIGRATION, BOX_MADE_UNDER_MIGRATION } from "../src/plugin/box-stats-store.ts";
+import { eventLine, type BoxView } from "../src/plugin/views.ts";
+import { headline } from "../src/app/box-words.ts";
 import { FakeBackend } from "./fake-backend.ts";
 import { MemoryStorage, tempDir } from "./helpers.ts";
 import { COMMAND, readyBox as readySnapshotBox, rejection, standing, world as snapshotWorld } from "./snapshot-world.ts";
@@ -38,7 +41,11 @@ function stretches(read: LivesRead, box?: string): [string, number, number | nul
   return read.spans.filter((span) => box === undefined || span.box === box).map((span) => [span.holder, span.start, span.end]);
 }
 
-function boxesWorld(deps: Partial<BoxesDeps> = {}) {
+function failed(read: LivesRead, box: string): [string, number, string][] {
+  return read.failures.filter((failure) => failure.box === box).map((failure) => [failure.holder, failure.at, failure.kind]);
+}
+
+function boxesWorld(deps: Partial<BoxesDeps> = {}, backendOptions: Partial<ConstructorParameters<typeof FakeBackend>[0]> = {}) {
   const root = tempDir("box-stats-boxes");
   const kv = new MemoryStorage();
   const backendStorage = scopedStorage(kv, "backend/fake/");
@@ -50,7 +57,7 @@ function boxesWorld(deps: Partial<BoxesDeps> = {}) {
   const state = {
     kv,
     log,
-    backend: new FakeBackend({ root, storage: backendStorage }),
+    backend: new FakeBackend({ root, storage: backendStorage, ...backendOptions }),
     errors: [] as string[],
     boxes: null as unknown as Boxes,
     general: { perThreadLimit: null, enrol: false, sizes: {}, spares: {} } as GeneralConfig,
@@ -155,8 +162,8 @@ test("a box whose released event was lost is ended by the sweep's reconcile, at 
   log.record(event("bxlost", 10, "made", { power: "running", facts: MADE_FACTS }));
   log.record(event("bxlost", 40, "ready"));
   log.record(event("bxkept", 10, "made", { power: "running", facts: MADE_FACTS }));
-  log.record(event("bxnew", 100, "made", { power: "running", facts: MADE_FACTS }));
   now = 100;
+  log.record(event("bxnew", 100, "made", { power: "running", facts: MADE_FACTS }));
   const kept: RecordSeen = { box: "bxkept", thread: THREAD, project: null, madeAt: 10, readyAt: 20, stoppedAt: null, power: "running", dead: null, backend: "fake", kind: "linux", os: "linux", size: null, from: "cold" };
   log.reconcile([kept], () => [], 100);
   const read = log.lives(0, ALL_TIME);
@@ -197,7 +204,7 @@ test("a fold that fails keeps its event, and the Box stats check says how many e
   assert.equal(log.foldFailures?.count, 1);
   const check = log.checks().find((each) => each.id === "box-stats")!;
   assert.equal(check.status, "warn");
-  assert.match(check.detail, /^Box stats missed 1 event, from 1970-01-01T00:00:00\.500Z to 1970-01-01T00:00:00\.500Z: no such table: boxlog\.box_spans\. The box log kept them\.$/);
+  assert.equal(check.detail, "Box stats missed 1 event, from 1 January 1970 at 00:00 UTC to 1 January 1970 at 00:00 UTC: no such table: boxlog.box_spans. The box log kept them.");
   const lives = source.handle().prepare("SELECT made_at, ready_at, partial FROM boxlog.box_lives").all();
   assert.deepEqual(lives, [{ made_at: null, ready_at: 20, partial: 1 }], "the failed fold left no part of its life, and the next event began a partial one");
 });
@@ -248,7 +255,8 @@ test("the backfill reads box records, released boxes' snapshots and the earlier 
   assert.deepEqual(first.lives.map((each) => each.box).sort(), ["bxdead", "bxfailed", "bxgone", "bxlive", "bxold", "bxsnap"]);
   assert.deepEqual([life("bxold").madeAt, life("bxold").readyAt, life("bxold").ended, life("bxold").backfilled], [100, 200, null, true]);
   assert.deepEqual(stretches(first, "bxold"), [["threads", 200, 900]]);
-  assert.deepEqual([life("bxlive").madeAt, life("bxlive").partial, life("bxlive").backfilled, life("bxlive").failedStarts, life("bxlive").size?.cores], [100, false, true, 2, 2], "events from before the fold began are read once");
+  assert.deepEqual([life("bxlive").madeAt, life("bxlive").partial, life("bxlive").backfilled, life("bxlive").size?.cores], [100, false, true, 2], "events from before the fold began are read once");
+  assert.deepEqual(failed(first, "bxlive"), [["threads", 160, "start-failed"], ["threads", 1_500, "start-failed"]], "each failed start keeps its own time");
   assert.deepEqual(stretches(first, "bxlive"), [["threads", 150, 1_000], ["threads", 2_000, null]], "the backfill ends where the fold began");
   assert.deepEqual([life("bxgone").ended, life("bxgone").endedAt], ["released", 500]);
   assert.deepEqual(stretches(first, "bxgone"), [["threads", 60, 500]]);
@@ -269,6 +277,33 @@ test("the backfill reads box records, released boxes' snapshots and the earlier 
   assert.equal(log.statsBackfilledAt(), 4_000);
 });
 
+test("the migration for failures gives each failed start and release a life already counted a row at the time it was made or claimed (115)", () => {
+  const folder = tempDir("box-stats-failures");
+  const before = storage(folder);
+  openBoxFiles(before, { log: BOX_LOG_MIGRATIONS.slice(0, BOX_LOG_MIGRATIONS.indexOf(BOX_FAILURES_MIGRATION)), history: [] });
+  const life = before.handle().prepare("INSERT INTO boxlog.box_lives (box, thread, project, made_at, claimed_at, first_at, seen_at, failed_starts, failed_releases) VALUES (?, ?, 'prj_one', ?, ?, ?, 900, ?, ?)");
+  life.run("bxmade", THREAD, 100, null, 100, 2, 1);
+  life.run("bxclaim", THREAD, 50, 300, 50, 0, 1);
+  life.run("bxpartial", OPERATOR, null, null, 700, 1, 0);
+  life.run("bxfine", THREAD, 100, null, 100, 0, 0);
+  before.close();
+
+  const after = storage(folder);
+  const files = openBoxFiles(after, { log: BOX_LOG_MIGRATIONS, history: [] });
+  assert.equal(files.log.migrationsRun, BOX_LOG_MIGRATIONS.length - BOX_LOG_MIGRATIONS.indexOf(BOX_FAILURES_MIGRATION));
+  const read = new BoxLogStore({ file: files.log }).lives(0, ALL_TIME);
+  assert.deepEqual(
+    read.failures.map((failure) => [failure.box, failure.holder, failure.at, failure.kind, failure.project]).sort(),
+    [
+      ["bxclaim", "threads", 300, "release-failed", "prj_one"],
+      ["bxmade", "threads", 100, "release-failed", "prj_one"],
+      ["bxmade", "threads", 100, "start-failed", "prj_one"],
+      ["bxmade", "threads", 100, "start-failed", "prj_one"],
+      ["bxpartial", "machines", 700, "start-failed", "prj_one"],
+    ],
+  );
+});
+
 test("event pruning counts event rows only: lives filling the file do not prune events (115)", () => {
   const { source, files } = opened();
   const small: AttachedFile = { ...files.log, spec: { ...files.log.spec, capBytes: 2 * MB } };
@@ -281,25 +316,6 @@ test("event pruning counts event rows only: lives filling the file do not prune 
   for (let i = 0; i < 500; i++) log.record(event(`bx${i % 20}`, i, "stopped"));
   assert.equal(log.failures, null);
   assert.equal((db.prepare("SELECT COUNT(*) AS count FROM boxlog.box_events").get() as { count: number }).count, 500, "every event is kept");
-});
-
-test("lives are kept 400 days after they end, and the oldest ended go past the cap (115)", () => {
-  const day = 24 * 60 * 60_000;
-  let now = 0;
-  const { files } = opened();
-  const log = new BoxLogStore({ file: files.log, now: () => now, lifeCap: 2 });
-  for (const [box, end] of [["bxa", 1 * day], ["bxb", 2 * day], ["bxc", 3 * day]] as const) {
-    log.record(event(box, 0, "made", { power: "running", facts: MADE_FACTS }));
-    log.record(event(box, end, "released", { power: "none" }));
-  }
-  log.record(event("bxrun", 0, "made", { power: "running", facts: MADE_FACTS }));
-  now = 4 * day;
-  log.prune(new Set(["bxrun"]));
-  assert.deepEqual(log.lives(0, ALL_TIME).lives.map((each) => each.box).sort(), ["bxc", "bxrun"], "the oldest ended lives go past the cap; a running one stays");
-  now = 3 * day + 400 * day + 1;
-  log.prune(new Set(["bxrun"]));
-  assert.deepEqual(log.lives(0, ALL_TIME).lives.map((each) => each.box), ["bxrun"]);
-  assert.deepEqual(log.lives(0, ALL_TIME).spans.map((span) => span.box), ["bxrun"], "their stretches go with them");
 });
 
 test("acquire-failed ends a life once; gone stops its stretch and marks it gone, and a later event means it goes on (115)", () => {
@@ -328,7 +344,8 @@ test("acquire-failed ends a life once; gone stops its stretch and marks it gone,
   log.record(event("bxspare", 10, "made", { thread: SPARES, power: "stopped", facts: { ...MADE_FACTS, thread: SPARES } }));
   log.record(event("bxspare", 20, "made", { power: "stopped", facts: { ...MADE_FACTS, from: "spare", waitedMs: 5 } }));
   log.record(event("bxspare", 30, "start-failed"));
-  assert.deepEqual([life("bxspare").from, life("bxspare").failedStarts, life("bxspare").ended, life("bxspare").holder], ["spare", 1, null, "threads"], "a failed claim is a made from a spare, then a failed start");
+  assert.deepEqual([life("bxspare").from, life("bxspare").ended, life("bxspare").holder], ["spare", null, "threads"]);
+  assert.deepEqual(failed(log.lives(0, ALL_TIME), "bxspare"), [["threads", 30, "start-failed"]], "a failed claim is a made from a spare, then a failed start");
   assert.equal(log.failures, null);
 });
 
@@ -346,6 +363,54 @@ test("a resize or transfer splits a stretch only while the box runs, and a trans
   const read = log.lives(0, ALL_TIME);
   assert.deepEqual(stretches(read), [["threads", 10, 20], ["machines", 20, 30], ["threads", 60, 60]], "a repeated start opens nothing, and an end before the start is the start");
   assert.deepEqual([read.lives[0]!.thread, read.lives[0]!.project, read.lives[0]!.size?.cores], ["thr_two", "prj_two", 8]);
+});
+
+test("a box keeps the holder, thread and project it was made under through transfers, and a spare claim or a late made sets them (115)", () => {
+  const { files } = opened();
+  const log = new BoxLogStore({ file: files.log });
+  log.record(event("bxmade", 10, "made", { power: "running", facts: { ...MADE_FACTS, project: "prj_one" } }));
+  log.record(event("bxmade", 20, "transferred", { facts: { thread: OPERATOR, project: null } }));
+  log.record(event("bxmade", 30, "transferred", { facts: { thread: "thr_two", project: "prj_two" } }));
+  log.record(event("bxspare", 10, "made", { thread: SPARES, power: "running", facts: { ...MADE_FACTS, thread: SPARES } }));
+  log.record(event("bxspare", 20, "made", { power: "running", facts: { ...MADE_FACTS, from: "spare", project: "prj_one" } }));
+  log.record(event("bxspare", 30, "transferred", { facts: { thread: OPERATOR, project: null } }));
+  log.record(event("bxlate", 10, "started", { thread: "thr_two", power: "running" }));
+  log.record(event("bxlate", 20, "made", { power: "running", facts: { ...MADE_FACTS, project: "prj_one" } }));
+  log.record(event("bxlate", 30, "transferred", { facts: { thread: OPERATOR, project: null } }));
+  const madeUnder = Object.fromEntries(log.lives(0, ALL_TIME).lives.map((life) => [life.box, [life.madeUnder.holder, life.madeUnder.thread, life.madeUnder.project, life.holder]]));
+  assert.deepEqual(madeUnder, {
+    bxmade: ["threads", THREAD, "prj_one", "threads"],
+    bxspare: ["threads", THREAD, "prj_one", "machines"],
+    bxlate: ["threads", THREAD, "prj_one", "machines"],
+  });
+});
+
+test("the migration for made holders takes each life's from its first stretch after it was made or claimed, and the life's own where it has none (115)", () => {
+  const folder = tempDir("box-stats-made-under");
+  const before = storage(folder);
+  openBoxFiles(before, { log: BOX_LOG_MIGRATIONS.slice(0, BOX_LOG_MIGRATIONS.indexOf(BOX_MADE_UNDER_MIGRATION)), history: [] });
+  const db = before.handle();
+  const life = db.prepare("INSERT INTO boxlog.box_lives (box, thread, project, made_at, claimed_at, first_at, seen_at) VALUES (?, ?, NULL, 10, ?, 10, 40)");
+  const span = db.prepare("INSERT INTO boxlog.box_spans (life, started_at, ended_at, thread, project) VALUES ((SELECT id FROM boxlog.box_lives WHERE box = ?), ?, ?, ?, ?)");
+  life.run("bxmoved", OPERATOR, null);
+  span.run("bxmoved", 10, 20, THREAD, "prj_one");
+  span.run("bxmoved", 20, null, OPERATOR, null);
+  life.run("bxspare", OPERATOR, 20);
+  span.run("bxspare", 10, 20, SPARES, null);
+  span.run("bxspare", 20, 30, THREAD, "prj_one");
+  span.run("bxspare", 30, null, OPERATOR, null);
+  life.run("bxstopped", OPERATOR, null);
+  before.close();
+
+  const after = storage(folder);
+  const files = openBoxFiles(after, { log: BOX_LOG_MIGRATIONS, history: [] });
+  assert.equal(files.log.migrationsRun, 1);
+  const lives = new BoxLogStore({ file: files.log }).lives(0, ALL_TIME).lives;
+  assert.deepEqual(Object.fromEntries(lives.map((life) => [life.box, [life.madeUnder.holder, life.madeUnder.project]])), {
+    bxmoved: ["threads", "prj_one"],
+    bxspare: ["threads", "prj_one"],
+    bxstopped: ["machines", null],
+  });
 });
 
 test("a spare a thread starts on from BB's picker is transferred to your machines by BB Box, and its stretch moves with it (115)", async () => {
@@ -412,4 +477,219 @@ test("the asker's provider and model are left empty when BB does not answer in t
   assert.equal(await askerOf(sdk as never, THREAD, 10), null);
   const answering = { threads: { get: async () => ({ providerId: "codex" }), defaultExecutionOptions: async () => ({ model: "b-model" }) } };
   assert.deepEqual(await askerOf(answering as never, THREAD, 1_000), { provider: "codex", model: "b-model" });
+});
+
+test("the reconcile leaves alone a box whose made was folded after the records were listed, though the box was made before (115)", () => {
+  let now = 0;
+  const { files } = opened();
+  const log = new BoxLogStore({ file: files.log, now: () => now });
+  now = 150;
+  log.record(event("bxflight", 10, "made", { power: "running", facts: MADE_FACTS }));
+  log.reconcile([], () => [], 100);
+  const life = log.lives(0, ALL_TIME).lives.find((each) => each.box === "bxflight")!;
+  assert.equal(life.ended, null, "an acquire in flight is not ended");
+  assert.deepEqual(stretches(log.lives(0, ALL_TIME)), [["threads", 10, null]]);
+});
+
+test("the reconcile reopens a life it ended as not known once the box has a record again, as when the sweep restores a lost record (115)", () => {
+  let now = 0;
+  const { files } = opened();
+  const log = new BoxLogStore({ file: files.log, now: () => now });
+  log.record(event("bxback", 10, "made", { power: "running", facts: MADE_FACTS }));
+  log.record(event("bxback", 40, "ready"));
+  now = 100;
+  log.reconcile([], () => [], 100);
+  assert.deepEqual([log.lives(0, ALL_TIME).lives[0]!.ended, log.lives(0, ALL_TIME).lives[0]!.endedAt], ["not-known", 40]);
+  const record: RecordSeen = { box: "bxback", thread: THREAD, project: null, madeAt: 10, readyAt: 40, stoppedAt: null, power: "running", dead: null, backend: "fake", kind: "linux", os: "linux", size: null, from: "cold" };
+  now = 200;
+  log.reconcile([record], () => [], 200);
+  const read = log.lives(0, ALL_TIME);
+  assert.deepEqual([read.lives[0]!.ended, read.lives[0]!.endedAt], [null, null], "the life goes on");
+  assert.deepEqual(stretches(read), [["threads", 10, null]], "its stretch runs on from where it was cut");
+  now = 300;
+  log.reconcile([{ ...record, power: "stopped", stoppedAt: 250 }], () => [], 300);
+  assert.deepEqual(stretches(log.lives(0, ALL_TIME)), [["threads", 10, 250]]);
+});
+
+test("the reconcile ends a live life whose record has failed, as a failed acquire (115)", () => {
+  let now = 0;
+  const { files } = opened();
+  const log = new BoxLogStore({ file: files.log, now: () => now });
+  log.record(event("bxfail", 10, "made", { power: "running", facts: MADE_FACTS }));
+  const failed: RecordSeen = { box: "bxfail", thread: THREAD, project: null, madeAt: 10, readyAt: null, stoppedAt: null, power: "none", dead: "acquire-failed", backend: "fake", kind: "linux", os: "linux", size: null, from: "cold" };
+  now = 50;
+  log.reconcile([{ ...failed, power: "running", dead: null }], () => [], 50);
+  assert.ok(log.statsBackfilledAt() !== null, "the backfill has run, so the next reconcile is the sweep's own");
+  now = 100;
+  log.reconcile([failed], () => [], 100);
+  const [life] = log.lives(0, ALL_TIME).lives;
+  assert.deepEqual([life!.ended, life!.endedAt], ["acquire-failed", 50]);
+  assert.deepEqual(stretches(log.lives(0, ALL_TIME)), [["threads", 10, 50]]);
+});
+
+test("a spare claim does not wait for BB to say the asker's provider and model, and its made event still carries them (115)", { timeout: 20_000 }, async () => {
+  let claimed!: () => void;
+  const afterTheClaim = new Promise<void>((resolve) => (claimed = resolve));
+  const state = boxesWorld({
+    askerOf: async () => {
+      await afterTheClaim;
+      return { provider: "claude-code", model: "a-model" };
+    },
+    spareClaimed: () => claimed(),
+  });
+  state.general = { ...state.general, spares: { linux: 1 } };
+  await state.boxes.keepSpares();
+  await state.boxes.idle();
+  const [spare] = await state.boxes.list(SPARES);
+  const box = await state.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: byAgent(THREAD) });
+  assert.equal(box.id, spare!.id);
+  await state.boxes.idle();
+  const kinds = state.log.events(box.id).map((each) => each.kind);
+  assert.deepEqual(kinds.slice(-2), ["made", "ready"], "the claim's made comes before its ready");
+  const made = state.log.latest(box.id, ["made"])!;
+  assert.deepEqual([made.facts?.from, made.facts?.provider, made.facts?.model], ["spare", "claude-code", "a-model"]);
+  assert.equal(state.log.lives(0, ALL_TIME).lives[0]!.holder, "threads");
+});
+
+test("a claimed spare that waited stopped and whose start fails counts as made from a spare, then a failed start (115)", async () => {
+  const state: ReturnType<typeof boxesWorld> = boxesWorld(
+    {
+      enrol: async (box) => {
+        await state.boxes.update(box, () => ({ enrol: { state: "enrolled", hostId: `host-${box.id}`, error: null } }));
+      },
+    },
+    { keepsSession: () => true },
+  );
+  state.general = { ...state.general, enrol: true, spares: { linux: 1 } };
+  for (let pass = 0; pass < 3 && (await state.boxes.list(SPARES))[0]?.state !== "stopped"; pass++) {
+    await state.boxes.keepSpares();
+    await state.boxes.idle();
+  }
+  const [spare] = await state.boxes.list(SPARES);
+  assert.equal(spare?.state, "stopped", "the spare waits stopped");
+  state.backend.startFault = new Error("the host is out of memory");
+  const box = await state.boxes.acquire({ threadId: THREAD, projectId: "prj_one", kind: "linux", who: byAgent(THREAD) });
+  assert.equal(box.id, spare!.id, "the stopped spare was claimed");
+  await state.boxes.idle();
+  assert.ok(state.log.latest(box.id, ["start-failed"]), "its start failed");
+  const [life] = state.log.lives(0, ALL_TIME).lives;
+  assert.deepEqual([life!.holder, life!.from, life!.ended, life!.claimedAt !== null], ["threads", "spare", null, true]);
+  assert.deepEqual(failed(state.log.lives(0, ALL_TIME), box.id).map(([holder, , kind]) => [holder, kind]), [["threads", "start-failed"]]);
+  assert.deepEqual(stretches(state.log.lives(0, ALL_TIME)).map(([holder, , end]) => [holder, end === null]), [["spares", false]], "no running time as the thread's box");
+});
+
+test("a lost record restored from a stopped guest says BB Box found the box stopped, in its history and on its page (115)", async () => {
+  const state = boxesWorld();
+  const box = await readyBox(state);
+  await state.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  await state.kv.delete(`box/${THREAD}/${box.id}`);
+  await state.kv.delete(`index/${box.id}`);
+  assert.equal((await state.boxes.sweep()).adopted, 1);
+  await state.boxes.idle();
+  const found = state.log.latest(box.id, ["started", "stopped"])!;
+  assert.equal(found.kind, "stopped");
+  assert.match(eventLine(found), /UTC: Found stopped by BB Box: it restored the box's lost record from its guest\.$/);
+  const page = headline({ state: "stopped", log: state.log.view(box.id), reach: null, error: null } as unknown as BoxView, found.at + 60_000, {});
+  assert.equal(page.words, "Stopped");
+  assert.match(page.detail[0]!, /, found stopped by BB Box: it restored the box's lost record from its guest$/);
+  assert.match(eventLine(state.log.latest(box.id, ["stop-asked"]) ?? found), /UTC: /);
+  const asked = state.log.events(box.id).find((each) => each.kind === "stopped" && each.by.is === "person")!;
+  assert.match(eventLine(asked), /UTC: Stopped by you\.$/, "a stop someone asked for still says who stopped it");
+});
+
+test("events shown to a thread or a person carry no facts, so a new holder cannot read an old holder's project, provider or model (115)", () => {
+  const { files } = opened();
+  const log = new BoxLogStore({ file: files.log });
+  log.record(event("bxone", 10, "made", { power: "running", facts: { ...MADE_FACTS, project: "prj_secret", provider: "claude-code", model: "a-model" } }));
+  log.record(event("bxone", 20, "transferred", { facts: { thread: "thr_two", project: "prj_two" } }));
+  const shown = log.newestEvents("bxone", null)!.events;
+  assert.deepEqual(shown.map((each) => each.kind), ["made", "transferred"]);
+  assert.ok(shown.every((each) => !("facts" in each)), "no event shows its facts");
+  assert.equal(shown[0]!.power, "running", "power is still shown");
+  assert.equal(log.latest("bxone", ["made"])?.facts?.project, "prj_secret", "box stats still read them");
+});
+
+test("a fold whose full file makes SQLite roll the whole write back keeps the event, and only stats miss it (115)", () => {
+  const { source, files } = opened();
+  const log = new BoxLogStore({ file: files.log });
+  source.handle().exec("CREATE TRIGGER boxlog.file_full BEFORE INSERT ON box_spans BEGIN SELECT RAISE(ROLLBACK, 'database or disk is full'); END");
+  log.record(event("bxone", 10, "made", { power: "running", facts: MADE_FACTS }));
+  assert.deepEqual(log.events("bxone").map((each) => each.kind), ["made"], "the event is kept");
+  assert.equal(log.failures, null, "the box log wrote it");
+  assert.equal(log.foldFailures?.count, 1);
+  assert.match(log.foldFailures!.lastError, /full/);
+});
+
+test("a snapshot event for a box with no life starts none (115)", () => {
+  const { files } = opened();
+  const log = new BoxLogStore({ file: files.log });
+  log.record(event("bxgone", 10, "snapshot-deleted"));
+  log.record(event("bxgone", 20, "snapshot-lost"));
+  assert.deepEqual(log.lives(0, ALL_TIME).lives, []);
+  log.record(event("bxlive", 10, "made", { power: "running", facts: MADE_FACTS }));
+  log.record(event("bxlive", 20, "snapshot-taken"));
+  assert.deepEqual(log.lives(0, ALL_TIME).lives.map((each) => [each.box, each.seenAt]), [["bxlive", 20]], "a box with a life still notes it");
+});
+
+test("pruning says how many events it removed even when folding box stats fails (115)", () => {
+  let now = 0;
+  const { source, files } = opened();
+  const errors: string[] = [];
+  const log = new BoxLogStore({ file: files.log, now: () => now, logError: (operation) => errors.push(operation) });
+  log.record(event("bxold", 0, "made", { power: "running", facts: MADE_FACTS }));
+  log.record(event("bxold", 1, "released", { power: "none" }));
+  source.handle().exec("DROP TABLE boxlog.box_months");
+  now = 500 * 24 * 60 * 60_000;
+  assert.equal(log.prune(new Set()), 2);
+  assert.deepEqual(errors, ["fold box stats into months"]);
+});
+
+test("where BB refuses to attach the file, the stats migration runs in BB's database and the fold works there (115)", () => {
+  const folder = tempDir("box-stats-shared");
+  const source = storage(folder, true);
+  const files = openBoxFiles(source, { log: BOX_LOG_MIGRATIONS, history: [] });
+  assert.equal(files.shared, true);
+  assert.equal(files.log.problem, null);
+  const tables = (source.handle().prepare("SELECT name FROM main.sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((row) => row.name);
+  for (const table of ["box_events", "box_lives", "box_spans", "box_stats_marks", "box_months", "box_month_peaks"]) assert.ok(tables.includes(table), `${table} is in BB's database`);
+  let now = 0;
+  const log = new BoxLogStore({ file: files.log, now: () => now });
+  log.record(event("bxone", 10, "made", { power: "running", facts: MADE_FACTS }));
+  log.record(event("bxone", 50, "released", { power: "none" }));
+  assert.equal(log.foldFailures, null);
+  assert.deepEqual(stretches(log.lives(0, ALL_TIME)), [["threads", 10, 50]]);
+  now = 100;
+  log.reconcile([], () => [], 100);
+  assert.equal(log.statsBackfilledAt(), 100);
+  const check = log.checks().find((each) => each.id === "box-stats")!;
+  assert.equal(check.detail, "1 box life and 1 stretch of running time, at most 2,000 lives. Counts are complete from 1 January 1970 at 00:00 UTC.");
+});
+
+test("the Box stats check gives the cap with thousands separators, as the code sets it (115)", () => {
+  const { files } = opened();
+  const log = new BoxLogStore({ file: files.log });
+  assert.equal(ATTACHED_LIFE_CAP, 19_181);
+  assert.match(log.checks().find((each) => each.id === "box-stats")!.detail, /^0 box lives and 0 stretches of running time, at most 19,181 lives\. /);
+});
+
+test("when the file is full, the box log folds old lives into months before it prunes events (115)", () => {
+  const day = 24 * 60 * 60_000;
+  let now = 500 * day;
+  const { source, files } = opened();
+  const db = source.handle();
+  const life = db.prepare(`INSERT INTO boxlog.box_lives (box, thread, project, seen_at, made_at, ended_at, ended, backend, kind, os) VALUES (?, ?, ?, 1, 1, ?, 'released', 'fake', 'linux', 'linux')`);
+  db.transaction(() => {
+    for (let i = 0; i < 3_000; i++) life.run(`bx${i}`.padEnd(32, "x"), THREAD, "p".repeat(64), day);
+  })();
+  db.pragma(`boxlog.max_page_count = ${Number(db.pragma("boxlog.page_count", { simple: true })) + 2}`);
+  const log = new BoxLogStore({ file: files.log, now: () => now });
+  let written = 0;
+  while (written < 2_000 && (db.prepare("SELECT COUNT(*) AS count FROM boxlog.box_months").get() as { count: number }).count === 0) {
+    log.record(event("bxnow", now + written, "stopped", { words: "w".repeat(500) }));
+    written++;
+  }
+  assert.ok(written < 2_000, "the file filled");
+  assert.equal(log.failures, null, "every event was written");
+  assert.equal((db.prepare("SELECT COUNT(*) AS count FROM boxlog.box_lives WHERE box != 'bxnow'").get() as { count: number }).count, 0, "the old lives were folded into months");
+  assert.equal((db.prepare("SELECT made FROM boxlog.box_months").get() as { made: number }).made, 3_000);
 });

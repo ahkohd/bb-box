@@ -8899,6 +8899,40 @@ test("bb box snapshot delete, keep and fork of a box the thread transferred say 
   assert.match(listed.stdout ?? "", /"a-snap"/);
 });
 
+test("bb box stats gives box stats as text and JSON, the panel's stats RPC gives the same JSON, and box history shows no event's facts (115)", async (t) => {
+  const { harness, app, tool, world } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  await tool("box_acquire", {});
+  const box = await only(app);
+  assert.ok(app.boxLog.latest(box.id, ["made"])?.facts, "the made event keeps its facts for box stats");
+
+  const history = JSON.parse((await harness.behavior.runCli(["history", box.name, "--thread", THREAD, "--json"])).stdout ?? "{}") as { events: Record<string, unknown>[] };
+  assert.ok(history.events.length > 0);
+  assert.ok(history.events.every((each) => !("facts" in each)), "bb box history --json shows no facts");
+  const page = (await harness.behavior.callRpc("boxEvents", { box: box.id })) as Record<string, unknown>[];
+  assert.ok(page.length > 0 && page.every((each) => !("facts" in each)), "the panel's events show no facts");
+
+  const text = await harness.behavior.runCli(["stats"]);
+  assert.equal(text.exitCode, 0, text.stderr);
+  assert.match(text.stdout ?? "", /^Box stats from .+, by day\. Days are in .+\.\n\nThread boxes\nDay +Made/);
+  assert.match(text.stdout ?? "", /\nAll time +1 +0 /);
+  const asJson = JSON.parse((await harness.behavior.runCli(["stats", "--json", "--by", "month", "--group", "os"])).stdout ?? "{}") as { by: string; holders: { holder: string; allTime: { made: number }; periods: { groups: { key: string; label: string }[] }[] }[] };
+  assert.equal(asJson.by, "month");
+  assert.deepEqual(asJson.holders.map((each) => [each.holder, each.allTime.made]), [["threads", 1], ["machines", 0], ["spares", 0]]);
+  assert.deepEqual(asJson.holders[0]!.periods.at(-1)!.groups.map((group) => [group.key, group.label]), [["linux", "Linux"]]);
+  const viaRpc = await harness.behavior.callRpc("stats", { by: "month", group: "os" });
+  assert.deepEqual(JSON.parse(JSON.stringify(viaRpc)).holders, asJson.holders);
+  const refused = await harness.behavior.runCli(["stats", "--until", "10/12/2026"]);
+  assert.notEqual(refused.exitCode, 0);
+  const unknown = await harness.behavior.runCli(["stats", "--backend", "dokcer"]);
+  assert.notEqual(unknown.exitCode, 0);
+  assert.match(`${unknown.stdout}${unknown.stderr}`, /No backend called "dokcer" is known to box stats\. Give one of these: [^\n]*Fake/);
+  world.threads.set(THREAD, { ...world.threads.get(THREAD)!, title: "Fix the build" });
+  const byThread = await harness.behavior.runCli(["stats", "--by", "month", "--group", "thread"]);
+  assert.equal(byThread.exitCode, 0, byThread.stderr);
+  assert.match(byThread.stdout ?? "", /^ {2}Fix the build +1 /m);
+});
+
 test("bb box sweep says how many failed and gone boxes it removed (#1530)", async (t) => {
   const { harness, app, world, tool } = await start();
   t.after(() => harness.lifecycle.dispose());

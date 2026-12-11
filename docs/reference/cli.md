@@ -21,6 +21,7 @@
 | [`bb box release`](#bb-box-release) | Release a box. Its disk is deleted. A box a thread is working on is refused unless `--force`. Snapshots you kept are copied first, so they outlive it, unless `--delete-kept`. |
 | [`bb box transfer`](#bb-box-transfer) | Transfer a thread's box, or with `--machine` one of your machines, to another thread or to your machines. The box stays as it is, with its disk, processes, snapshots and BB machine. It then follows the thread that received it, and is released when that thread is archived or deleted, unless it is transferred back first. |
 | [`bb box history`](#bb-box-history) | List the events of a thread's box, or with `--machine` of one of your machines, newest first: when, what happened, who asked and what BB Box recorded. Only the box's holder sees them. `--json` gives them as recorded. |
+| [`bb box stats`](#bb-box-stats) | How you used boxes over time: for thread boxes, your machines and spares apart, the boxes made, how many failed, box hours, the most running at once, the median time to ready, and where history starts. By default the last 30 days by day, in the BB machine's time zone, with weeks from Monday. Days, weeks, threads, models and most at once with a filter or group are kept about 400 days; before that, stats are kept by month. `--json` gives the same as the Stats view reads. |
 | [`bb box stop`](#bb-box-stop) | Stop a thread's box, or with `--machine` one of your machines, keeping its disk. A box a thread is working on is refused unless `--force`. |
 | [`bb box start`](#bb-box-start) | Start a thread's stopped box, or with `--machine` one of your machines, and wait until it answers. |
 | [`bb box enrol`](#bb-box-enrol) | Add a ready box that is not a BB machine to BB again, as a thread's box, or with `--machine` one of your machines: BB's installer runs in it as its user. It does not restart, stop or resize the box. It stops only the BB daemon of a machine that BB no longer has. A box whose machine BB still has is left as it is, and recorded as a BB machine. Waits up to 2 minutes for the try. |
@@ -357,6 +358,26 @@ Options:
   --machine         The box is one of your machines, from bb box machines, not a thread's.
   --json            Print JSON.
   --help, -h        Show this help and exit
+```
+
+## bb box stats
+
+How you used boxes over time: for thread boxes, your machines and spares apart, the boxes made, how many failed, box hours, the most running at once, the median time to ready, and where history starts. By default the last 30 days by day, in the BB machine's time zone, with weeks from Monday. Days, weeks, threads, models and most at once with a filter or group are kept about 400 days; before that, stats are kept by month. `--json` gives the same as the Stats view reads.
+
+```text
+Usage:
+  bb box stats [--since <value>] [--until <value>] [--by <day|week|month|year>] [--group <os|kind|backend|project|size|thread|model>] [--backend <value>] [--os <value>] [--project <value>] [--json]
+
+Options:
+  --since <value>             The first day, as YYYY-MM-DD, or all for all history. Defaults to 29 days before --until. A week, month or year it cuts short counts only its days from then.
+  --until <value>             The last day, as YYYY-MM-DD, on or after --since. Defaults to today. A week, month or year it cuts short counts only its days up to then.
+  --by <day|week|month|year>  One row for each day, week, month or year. Defaults to day.
+  --group <os|kind|backend|project|size|thread|model>  Split each row by OS, kind, backend, project, size, thread or the asking agent's model.
+  --backend <value>           Only boxes from this backend, by its name from bb box kinds, such as "Docker on build-1", or its ID. One box stats do not know is refused, with the names they know.
+  --os <value>                Only boxes of this OS: Linux, macOS, Windows, iOS or Android. Another is refused.
+  --project <value>           Only boxes of this project, by its name or ID. One box stats do not know is refused, with the names they know.
+  --json                      Print JSON.
+  --help, -h                  Show this help and exit
 ```
 
 ## bb box stop

@@ -53,6 +53,12 @@ a thread. A thread's own BB machine is a thread box like any other. Holders
 are shown apart and never added. A spare claimed by a thread ends the spare's
 time as a spare and starts a thread box that counts as made "from a spare".
 
+A box's "made" and its time to ready count under the holder, thread and
+project it had when it was made or claimed. Each life keeps them. A transfer
+moves the box's hours from then on, but is not a "made" for the new holder,
+and the month fold counts the same way. The owner decided this on
+11 December 2026, after QA saw a transfer change counts already reported.
+
 ### The fold follows power, not event kinds
 
 Every event that changes a box's power carries its power after the event:
@@ -193,10 +199,20 @@ bb box stats [--since <date>|all] [--until <date>] [--by day|week|month|year]
   then the most running at once across all three.
 - `--by day` and `--by week`, `--group thread` and `--group model`, and
   peaks with filters work only within lives, and say so past them.
+- Stats count only from `--since` to `--until`. A first or last period they
+  cut short counts only its days inside them, and is named by the days it
+  covers, in the text and in the JSON, where each period has an `end` beside
+  its `start`. A month kept only as a month total counts only when the dates
+  take in all of it. An `--until` before the `--since` is refused.
+- A backend, OS or project filter that stats do not know is refused, with the
+  names they know. Filters take the names people see, as well as IDs.
 
 The text output is a table for each holder: the period, boxes made, failed,
 box hours, most at once, median time to ready and cost, then a total row and
-an all-time total, then where history starts.
+an all-time total, then where history starts. It names backends, projects and
+threads as BB shows them, and leaves out periods with no boxes and holders with
+none in the dates, saying so in one line. The JSON keeps every period, and the
+IDs beside the names.
 
 The JSON:
 
@@ -214,11 +230,11 @@ The JSON:
       "totals": {},
       "allTime": {},
       "periods": [
-        { "start": "2026-11-09", "totals": {}, "groups": [{ "key": "linux", "label": "Linux", "totals": {} }] }
+        { "start": "2026-11-09", "end": "2026-11-15", "totals": {}, "groups": [{ "key": "linux", "label": "Linux", "totals": {} }] }
       ]
     }
   ],
-  "peakAcrossHolders": [{ "start": "2026-11-09", "peak": 14 }],
+  "peakAcrossHolders": [{ "start": "2026-11-09", "end": "2026-11-15", "peak": 14 }],
   "notShared": [{ "backend": "hetzner", "label": "Hetzner Cloud", "currency": "EUR", "amount": 0.84 }]
 }
 ```
