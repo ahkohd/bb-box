@@ -899,9 +899,9 @@ test("Windows images install Claude Code, Codex and Pi as the box user, where th
   assert.match(homeTools, /New-Item -ItemType Junction -Path \$visible -Target \(Join-Path \$current 'bin'\)/);
   assert.match(homeTools, /& \$Npm config set prefix \$prefix --location=user/, "npm installs and updates pi in the box user's prefix");
   assert.match(homeTools, /& \$Npm install -g --cache \$cache --ignore-scripts [^\n]*\$File/);
-  assert.match(homeTools, /\[Environment\]::SetEnvironmentVariable\('Path', \(\(@\(\$dirs\) \+ \$rest\) -join ';'\), 'User'\)/, "the box user's copy first on its own PATH");
+  assert.match(homeTools, /\$path = \(@\(\$dirs\) \+ \$rest\) -join ';'\n\s+if \(\$path -ne \(Get-ScopedPath 'User'\)\) \{ Set-ScopedPath 'User' \$path \}/, "the box user's copy first on its own PATH");
   assert.match(homeTools, /'codex' = @\(\$UserBinOf\['codex'\], \$CodexElevatedBin\)/, "elevated sessions find Codex's own bin first, then the folder that runs the release current names");
-  assert.match(homeTools, /Set-FirstOnUserPath \$UserPathOf\[\$Name\]/);
+  assert.match(homeTools, /\$userPath = \$UserPathOf\[\$Name\][\s\S]*Set-FirstOnUserPath \$userPath/);
   assert.match(homeTools, /\$_ -and \$_\.TrimEnd\('\\'\) -ne \$dir -and -not \$_\.StartsWith\("\$dir\\", 'OrdinalIgnoreCase'\)/, "machine PATH entries in or under the old copy go");
   assert.match(homeTools, /Remove-MachineCopy \(Join-Path \$MachineCopies \$MachineCopyOf\[\$Name\]\)/);
   assert.match(homeTools, /\$MachineCopies = 'C:\\Program Files\\bb-box-tools'/);
@@ -1071,7 +1071,7 @@ test("home-tools.ps1 gives npm a cache of its own for Pi and removes it after, a
     "$tokens = $null; $errors = $null",
     "$ast = [Management.Automation.Language.Parser]::ParseFile($env:HOME_TOOLS, [ref]$tokens, [ref]$errors)",
     "if ($errors.Count) { throw ($errors -join '; ') }",
-    "foreach ($name in 'Stop-ProgramsIn', 'Install-NpmGlobal') { . ([scriptblock]::Create($ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true).Extent.Text)) }",
+    "foreach ($name in 'Get-ProgramsIn', 'Stop-ProgramsIn', 'Install-NpmGlobal') { . ([scriptblock]::Create($ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true).Extent.Text)) }",
     "$UserBinOf = @{ 'pi' = Join-Path $env:APPDATA 'npm' }",
     "$Npm = $env:FAKE_NPM; $File = 'pi-coding-agent-0.87.1.tgz'; $Version = '0.87.1'",
     "Install-NpmGlobal | Out-Null",

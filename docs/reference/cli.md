@@ -67,6 +67,7 @@
 | [`bb box snapshot forget`](#bb-box-snapshot-forget) | Forget every snapshot BB Box records on a backend, so the backend can be removed from BB Box's settings. BB Box deletes nothing: they may still exist there, and be billed. Asks for `--yes`. |
 | [`bb box gpu update`](#bb-box-gpu-update) | Update NVIDIA's userspace in a running box with a GPU to the host's driver, after that driver changed (071). BB Box checks the box first: BB Box's own Linux image on x86_64, 2 GiB free, and no NVIDIA or CUDA packages from apt. It then downloads NVIDIA's installer for exactly the host's driver, checks it against NVIDIA's SHA-256, installs it with no kernel modules, restarts the box, and checks that nvidia-smi lists the box's card and CUDA's driver initialises, and for a desktop that it draws and encodes its video on the GPU. Everything running in the box stops. It is refused while a person holds control of the box's desktop, and while threads are working on it unless `--force`. Several boxes are updated one at a time. BB Box never updates a box's userspace by itself; bb box doctor names the boxes that need it. |
 | [`bb box gpu mark`](#bb-box-gpu-mark) | Mark each guest of this install whose device lines name a card with the claim they give, as a tag the host's GPU helper answers (071): gpu.shared.&lt;card's UUID>.g&lt;N>, or gpu.whole where the box's record says a whole card, N above the last generation the helper answered for the guest. It changes only tags: it never restarts, stops or resizes a guest, never changes its device lines, and never touches a guest that is not this install's; a running box is marked as it runs. It leaves, and names, a guest the helper would refuse or whose lines it would rewrite, one that is locked or has another marker, and checks each again from the config it reads just before it writes. It counts a guest granted only from the helper's own answer to that marker. It waits up to 10 s for the answers, and exits 1 when it leaves a guest or the helper does not grant one. `--undo` clears each claim the helper holds for this install's guests, through a gpu.release marker the helper answers, then takes that marker off: device lines stay as they are, and the helper no longer writes them. |
+| [`bb box tools move`](#bb-box-tools-move) | Move Claude Code, Codex and Pi in a Linux or Windows box made before BB Box installed them under the box user (113) into the layouts their own updaters use, so BB's Update all works there. For each tool not already in its updater's layout, BB Box downloads its pinned version, checks its SHA-256, and installs it as the box user, as new images do; a tool already there is kept as it is, at whatever version it has. Then it removes what shadows the box user's copy: on Linux the links in /usr/local/bin into /opt/bb-box-tools, on Windows the machine PATH's bb-box-tools entries. It removes each old root-owned copy that no process runs from, and leaves one that a process runs from, for a later run. It stops, restarts and signals nothing, and never touches the tools' settings or sign-ins. Running it again changes nothing that is done. Several boxes are moved one at a time. |
 | [`bb box monitor snapshot`](#bb-box-monitor-snapshot) | Show BB's server's CPU, load, memory, disk and processes, as the Monitor reads them. `--json` gives the whole reading, with its recent history. |
 | [`bb box monitor health`](#bb-box-monitor-health) | Show the pressure on BB's server. Exits 2 when it is critical; with `--json` it exits 0, and status says. |
 | [`bb box monitor logs`](#bb-box-monitor-logs) | Show background monitoring's diagnostic records, oldest first: the last 100, or `--limit` up to 500. `--json` gives JSON lines. |
@@ -1215,6 +1216,26 @@ Options:
   --on <value>  Only this backend, by its ID, such as proxmox-lxc. Every Proxmox LXC backend that is on by default.
   --json        Print JSON.
   --help, -h    Show this help and exit
+```
+
+## bb box tools move
+
+Move Claude Code, Codex and Pi in a Linux or Windows box made before BB Box installed them under the box user (113) into the layouts their own updaters use, so BB's Update all works there. For each tool not already in its updater's layout, BB Box downloads its pinned version, checks its SHA-256, and installs it as the box user, as new images do; a tool already there is kept as it is, at whatever version it has. Then it removes what shadows the box user's copy: on Linux the links in /usr/local/bin into /opt/bb-box-tools, on Windows the machine PATH's bb-box-tools entries. It removes each old root-owned copy that no process runs from, and leaves one that a process runs from, for a later run. It stops, restarts and signals nothing, and never touches the tools' settings or sign-ins. Running it again changes nothing that is done. Several boxes are moved one at a time.
+
+```text
+Usage:
+  bb box tools move [<box...>] [--thread <value>] [--machine] [--all] [--check] [--json]
+
+Arguments:
+  <box...>  The box's name or ID. Several, with spaces between, are moved one at a time.
+
+Options:
+  --thread <value>  The thread whose boxes to use. Defaults to the thread this runs in.
+  --machine         The boxes are your machines, from bb box machines, not a thread's.
+  --all             Every one of your machines that runs Linux or Windows. A stopped one is named and left.
+  --check           Only say what it would do; it changes nothing.
+  --json            Print JSON.
+  --help, -h        Show this help and exit
 ```
 
 ## bb box monitor snapshot

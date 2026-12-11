@@ -8,7 +8,7 @@ import type { Backend, BackendContext } from "../src/backends/types.ts";
 import { manifestSkills } from "../src/plugin/tool-selection.ts";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { connect, type AddressInfo } from "node:net";
 import { Duplex } from "node:stream";
@@ -9018,4 +9018,24 @@ test("bb box sweep says how many failed and gone boxes it removed (#1530)", asyn
   await app.boxes.update(failed!, () => ({ diedAt: Date.now() - COLLECT_AFTER_MS }));
   assert.match((await harness.behavior.runCli(["sweep"])).stdout ?? "", /\nFailed and gone boxes removed an hour after they ended: 1\n$/);
   assert.equal(await app.boxes.find(failed!.id), null);
+});
+
+test("bb box doctor has a section naming a box whose Claude Code, Codex or Pi are still root owned, with the command that moves them (#1583)", async (t) => {
+  const { harness, app, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  text(await tool("box_acquire", { kind: "linux" }));
+  const box = await only(app);
+  const root = tempDir("old-tools-root");
+  mkdirSync(join(root, "opt", "bb-box-tools", "codex-0.166.0", "bin"), { recursive: true });
+  mkdirSync(join(root, "usr", "local", "bin"), { recursive: true });
+  symlinkSync(join(root, "opt", "bb-box-tools", "codex-0.166.0", "bin", "codex"), join(root, "usr", "local", "bin", "codex"));
+  await app.boxes.writeFile(THREAD, box.id, ".config/bb-box/env", new TextEncoder().encode(`export BB_BOX_ROOT=${root}\n`));
+
+  const doctor = JSON.parse((await harness.behavior.runCli(["doctor", "--json"])).stdout ?? "{}") as DoctorJson;
+  const checks = doctor.sections.find((each) => each.title === "Coding agent tools")?.report.checks ?? [];
+  assert.deepEqual(
+    checks.map((check) => [check.id, check.status, check.fix]),
+    [[`agent-tools.${box.name}`, "warn", `Run bb box tools move ${box.name} --thread ${THREAD}. It keeps their settings and sign-ins, and stops nothing.`]],
+  );
+  assert.match(checks[0]!.detail, /has root-owned copies of Codex, as BB Box read it just now, so BB's updates of it fail there\.$/);
 });

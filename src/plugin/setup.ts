@@ -2,6 +2,7 @@
 // enrolment, thread events, the sweep, and the tools, RPC and CLI that use
 // them. server.ts calls setup with the built-in drivers; tests pass fakes.
 
+import { oldToolsChecks } from "./tools-cli.ts";
 import { ReplyDrops, liveChecksOn } from "./live-checks.ts";
 import { tailnetDoctor } from "../core/tailnet-doctor.ts";
 import { hostname } from "node:os";
@@ -1797,6 +1798,16 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         sections.push({
           title: "NVIDIA userspace",
           report: { ok: true, summary: `NVIDIA's userspace in each box with a GPU, against its host's driver. ${PRODUCT} never updates it by itself: bb box gpu update does, when a person asks.`, checks: userspaceChecks, notes: [] },
+        });
+      }
+      const oldTools = await boxes.boxesWithOldTools(signal).catch((error: unknown) => {
+        logError("read the coding agent tools in boxes", error);
+        return [];
+      });
+      if (oldTools.length) {
+        sections.push({
+          title: "Coding agent tools",
+          report: { ok: true, summary: `Boxes made before ${PRODUCT} installed Claude Code, Codex and Pi under the box user, where BB's updates of them fail. bb box tools move moves them, when a person asks.`, checks: oldToolsChecks(oldTools, Date.now()), notes: [] },
         });
       }
       const spareChecks = await boxes.spareChecks();

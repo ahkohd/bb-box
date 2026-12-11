@@ -142,6 +142,7 @@ import {
   type UserspaceUpdate,
   type UserspaceUpdateStep,
 } from "./gpu-userspace.ts";
+import { moveCommand, moveFailedWords, moveFiles, movesToolsOn, MOVE_TIMEOUT_MS, OLD_TOOLS_READ_MS, oldToolsRead, parseMove, parseOldTools, toolsLeftOld, type HomeTool, type MovingOs, type OldTools, type ToolMove } from "./home-tools.ts";
 import { CARD_CHECK_COMMAND, judgeCardCheck } from "../backends/card-check.ts";
 
 export type BoxState =
@@ -238,6 +239,7 @@ export interface BoxRecord {
   readonly userspaceRead?: UserspaceReading | null;
   readonly userspaceUpdate?: UserspaceUpdate | null;
   readonly userspaceRunningSeenAt?: number | null;
+  readonly oldTools?: OldTools | null;
   /** Set by the backend's claim, before it makes or changes anything. */
   readonly guest: Guest | null;
   readonly state: BoxState;
@@ -315,6 +317,23 @@ export interface UserspaceUpdateOptions {
   readonly who?: Actor;
   readonly checkRestart?: (box: BoxRecord) => Promise<void>;
   readonly signal?: AbortSignal;
+}
+
+export interface ToolsMoveOptions {
+  readonly check?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface ToolsMoveAnswer {
+  readonly box: BoxRecord;
+  readonly os: MovingOs;
+  readonly check: boolean;
+  readonly moves: readonly ToolMove[];
+}
+
+export interface BoxWithOldTools {
+  readonly box: BoxRecord;
+  readonly tools: readonly HomeTool[];
 }
 
 export interface UserspaceUpdateAnswer {
@@ -596,6 +615,7 @@ export interface BoxesDeps {
    * standard images had it (049).
    */
   readonly imageTools?: Readonly<Record<string, string>>;
+  readonly setup?: string;
   /**
    * The spares of projects' images wanted now (#440): one per image, backend
    * and kind, from the build in `ref`, which is current there.
@@ -4395,6 +4415,48 @@ export class Boxes {
     } finally {
       steps.close();
     }
+  }
+
+  async moveTools(threadId: string, ref: string, options: ToolsMoveOptions = {}): Promise<ToolsMoveAnswer> {
+    const box = await this.get(threadId, ref);
+    if (this.#disposed) throw new BoxError("restarting", `${PRODUCT} is stopping, as for an update. Try again once it is back.`);
+    return this.#chain(box.id, () => this.#moveTools(box, options));
+  }
+
+  async #moveTools(box: BoxRecord, options: ToolsMoveOptions): Promise<ToolsMoveAnswer> {
+    const current = await this.#stillHeld(box);
+    const os = current.capabilities.os;
+    if (!movesToolsOn(os) || !current.capabilities.command) {
+      throw new BoxError("unsupported", `Box ${current.name} is a ${current.kindLabel} box: ${PRODUCT} moves Claude Code, Codex and Pi only in Linux and Windows boxes. Nothing changed.`);
+    }
+    if (current.state === "stopped") throw new BoxError("not_ready", `Start box ${current.name} first: ${PRODUCT} moves the tools in a running box. Nothing changed.`);
+    this.#require(current, "ready");
+    const check = options.check === true;
+    const text = new TextEncoder();
+    for (const [path, body] of moveFiles(os, current.capabilities.arch, this.#deps.setup)) {
+      await this.#reach(current, (transport) => transport.writeFile(path, text.encode(body), { mode: "0644", signal: options.signal }), options.signal);
+    }
+    const result = await this.runOwn(current, moveCommand(os, check), { timeoutMs: MOVE_TIMEOUT_MS, maxOutputBytes: 64 * 1024, signal: options.signal });
+    const moves = parseMove(result.stdout);
+    if (!moves) throw new BoxError("failed", moveFailedWords(current.name, `${result.stdout}\n${result.stderr}`, result.exitCode));
+    if (!check) this.#deps.log?.(`Moved the coding agent tools in ${describeBox(current)}: ${moves.map((move) => `${move.tool} ${move.home}`).join(", ")}.`);
+    const recorded = await this.update(current, () => ({ oldTools: { tools: toolsLeftOld(moves), at: this.#now() } }));
+    return { box: recorded ?? current, os, check, moves };
+  }
+
+  async boxesWithOldTools(signal?: AbortSignal): Promise<BoxWithOldTools[]> {
+    const boxes = (await this.all()).filter((box) => box.threadId !== SPARES && box.guest && box.capabilities.command && movesToolsOn(box.capabilities.os) && (box.state === "ready" || box.state === "stopped"));
+    const read = await Promise.all(
+      boxes.map(async (box): Promise<BoxRecord> => {
+        const os = box.capabilities.os;
+        if (box.state !== "ready" || this.#work.has(box.id) || (box.oldTools && !box.oldTools.tools.length) || !movesToolsOn(os)) return box;
+        const result = await this.runOwn(box, oldToolsRead(os), { timeoutMs: OLD_TOOLS_READ_MS, maxOutputBytes: 4096, signal }).catch(() => null);
+        const tools = result?.exitCode === 0 ? parseOldTools(result.stdout) : null;
+        if (!tools) return box;
+        return (await this.update(box, () => ({ oldTools: { tools, at: this.#now() } }))) ?? box;
+      }),
+    );
+    return read.flatMap((box) => (box.oldTools?.tools.length ? [{ box, tools: box.oldTools.tools }] : []));
   }
 
   async userspaceChecks(signal?: AbortSignal): Promise<DoctorCheck[]> {

@@ -23,6 +23,7 @@ import { STATS_GROUPS, STATS_UNITS } from "../core/stats-report.ts";
 import { configCommands } from "./config-cli.ts";
 import { snapshotCommands } from "./snapshot-cli.ts";
 import { gpuCommands } from "./gpu-cli.ts";
+import { toolsCommands } from "./tools-cli.ts";
 import { isGpuPart } from "../core/gpu.ts";
 import { snapshotStatusLine } from "./snapshot-words.ts";
 import { importChangeText } from "../app/settings-import.ts";
@@ -876,6 +877,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
         ...configCommands(app.configuration, () => app.projects()),
         ...snapshotCommands(app),
         ...gpuCommands(app),
+        ...toolsCommands(app),
         ...monitorCommands(bb, app.monitor, app.history),
         sweep: cliCommand({
           summary: `Run the clean-up now: release the boxes of ended threads, finish interrupted work, remove leftovers and failed and gone boxes an hour after they ended, and settle and check ${PRODUCT}'s snapshots against each backend's.`,
