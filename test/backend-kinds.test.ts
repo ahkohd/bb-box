@@ -117,6 +117,23 @@ test("a backend's context says a kind its kinds field leaves out is off, and a b
   assert.deepEqual(seen.withheldAsked, ["fake linux", "fake:work linux-desktop", "fake linux-desktop"]);
 });
 
+test("a box of a kind its backend no longer offers still grows there, as the kinds field governs only new boxes (#1587)", async () => {
+  const { boxes, registry } = await world({});
+  const box = await boxes.acquire({ threadId: WORK_THREAD, projectId: WORK, kind: "linux" });
+  assert.equal(box.backend, "fake:work");
+  await boxes.idle();
+
+  await registry.configure(documentWith({ kinds: MACS_ONLY }), {});
+  const kept = registry.get("fake:work") as FakeBackend;
+  kept.resizeWays = { cores: "live", memory: "live", disk: "live", shrinks: true };
+  const guest = (await boxes.find(box.id))!.guest!;
+  const before = guest.size!.diskGiB!;
+  await boxes.resize(WORK_THREAD, box.id, { diskGiB: before + 10 });
+
+  assert.deepEqual(kept.resized.map((each) => [each.ref, each.to.diskGiB]), [[guest.ref, before + 10]]);
+  await boxes.idle();
+});
+
 test("a backend keeps no warm box of a kind it does not offer, and keeps its count for when it offers it again (#1587)", async () => {
   const { registry } = await world({ kinds: MACS_ONLY, warm: { linux: 1, "linux-desktop": 2 } });
   const kept = registry.get("fake:work") as FakeBackend;

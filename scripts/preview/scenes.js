@@ -1560,20 +1560,20 @@ export const scenes = {
           schema: 1,
           revision: 12,
           backends: [
-            { id: "namespace:work", type: "namespace", enabled: true, fields: { token: { set: true } }, projects: ["proj_work"], kinds: ["macos", "macos-desktop", "ios"] },
+            { id: "namespace:a", type: "namespace", enabled: true, fields: { token: { set: true } }, projects: ["proj_work"], kinds: ["macos", "macos-desktop", "ios"] },
             { id: "proxmox-lxc", type: "proxmox-lxc", enabled: true, fields: { url: "https://192.0.2.10:8006", node: "pve1" } },
           ],
           kinds: {},
           general: {},
         },
         backends: [
-          { id: "namespace:work", type: "namespace", label: "Namespace (work)", form: "VM", state: "active", problems: [], boxes: 1, kinds: ["macos", "macos-desktop", "ios"], doctor: { report: { ok: true, summary: "Namespace answers", checks: [], notes: [] }, at: now - 60_000 }, warmShort: [] },
+          { id: "namespace:a", type: "namespace", label: "Namespace (a)", form: "VM", state: "active", problems: [], boxes: 1, kinds: ["macos", "macos-desktop", "ios"], doctor: { report: { ok: true, summary: "Namespace answers", checks: [], notes: [] }, at: now - 60_000 }, warmShort: [] },
           { id: "proxmox-lxc", type: "proxmox-lxc", label: "Proxmox LXC on pve1", form: "LXC", state: "active", problems: [], boxes: 2, kinds: ["linux", "linux-desktop"], doctor: { report: DOCTOR_PROXMOX, at: now - 60_000 }, warmShort: [] },
         ],
       },
     }),
     after: async (root) => {
-      root.querySelector('button[aria-label="Namespace (work)"]')?.click();
+      root.querySelector('button[aria-label="Namespace (a)"]')?.click();
       await wait(400);
     },
   },

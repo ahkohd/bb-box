@@ -100,11 +100,11 @@ Turning a kind off in the Kinds list above is different: it stops every backend 
 Set it on the backend's page, under Kinds, or from a terminal:
 
 ```sh
-bb box backend set namespace:work --field kinds=macos,macos-desktop,ios
-bb box backend set namespace:work --unset kinds
+bb box backend set namespace:a --field kinds=macos,macos-desktop,ios
+bb box backend set namespace:a --unset kinds
 ```
 
-A kind the backend cannot make is refused, with the kinds it can. `bb box backend list`, `bb box kinds` and `bb box doctor` show the list, such as "namespace:work offers macos, macos-desktop, ios (set in its kinds field)". In a thread, they show only backends that serve its project.
+A kind the backend cannot make is refused, with the kinds it can. `bb box backend list`, `bb box kinds` and `bb box doctor` show the list, such as "namespace:a offers macos, macos-desktop, ios (set in its kinds field)". In a thread, they show only backends that serve its project.
 
 ### Adding a backend
 
