@@ -287,3 +287,113 @@ and a test failed each time:
 - the fold keeping failure rows from before its boundary
 - the migration moving no counts
 - the backfill, or the fold of an event, writing a failure at the made time
+
+## Cost
+
+Built on 11 December 2026, on top of the month fold.
+
+### What it adds
+
+- **A meter on the backend interface.** A backend may have `meter`, with
+  `price(kind, size)`, the price of a box of that kind and size from what
+  the backend already holds, `chargesForTheDay(from, to)`, what it billed in
+  that time that no box's price carries, and `howEstimated`, a sentence on
+  how its cost is estimated and what it leaves out. The core names no
+  provider: it records what the meter says.
+- **A price is one of three things:** priced, with an amount an hour, a
+  currency, whether it bills while the box runs or while it exists, and
+  whether it rounds up to the second, minute or hour; unpriced, where the
+  backend bills but has no price; or not billed, with why, such as a free
+  trial. Each says whether it bills while running or while existing.
+- **The price on the stretches.** "made", for a new, forked or claimed box,
+  and "resized" carry the price from the meter. The fold keeps it on each
+  stretch, and a resize to a new price splits the stretch, so a later price
+  change rewrites nothing. A box made before its backend had a meter is
+  priced by the sweep's reconcile from then on; its earlier stretches, and
+  any with no price on a backend whose meter prices boxes, are marked
+  unpriced.
+- **Billing while a box exists.** A stretch now says whether the box ran.
+  Where a box's price bills while it exists, the fold keeps a stretch open
+  while the box is stopped too, marked as not running, so cost runs from
+  "made" to the life's end. Box hours, most at once and the shares of day
+  charges count running stretches only.
+- **Charges for a day.** The sweep copies each day's charges from each
+  backend that reads them into the table `box_charges`, one row a backend,
+  day, currency and whether it is shared. The first copy starts at the
+  start of last month; each later one reads again from today, replacing the
+  rows of the days it reads. A shared charge is shared among the day's boxes
+  of its backend by their running hours, across holders. A charge that is
+  not shared, or a shared one on a day with no boxes of the backend, is not
+  shared to any box.
+- **The month fold keeps cost.** `box_months` has `cost`, an amount for
+  each currency, `unpriced_ms` and `not_billed_ms`. The fold shares the
+  folded days' charges into them, puts what is not shared into
+  `box_month_charges`, by month, backend and currency, and deletes the
+  folded charges.
+- **`bb box stats`.** Each totals has `cost`, one entry a currency,
+  `unpricedHours` and `notBilledHours`. The report has `notShared`, by
+  backend and currency, and `costEstimates`, each backend's sentence, for
+  the backends in the stats. The text's Estimated cost column gives a figure
+  a currency, such as "EUR 1.80, $0.05", and its last lines say that cost is
+  before VAT and never adds currencies, what each backend leaves out, the
+  hours with no price or not billed, and the charges not shared. With an OS
+  or project filter, `notShared` is empty, as those charges are no box's.
+
+### The backends
+
+| Backend | Meter |
+| --- | --- |
+| boat.dev | `price`: the list price of the smallest size that holds the box, from the prices bb-box quotes, in US dollars, while it runs, by the second. On the free trial, as last read from boat's limits, not billed. No `chargesForTheDay`: boat's API gives no usage by sandbox, and bb-box keeps only the last good build of each template, so template builds are not counted, and the estimate says so |
+| Namespace | `price`: from the new setting `machine-prices`, the price a machine hour for each shape, such as `macos 6x14=0.42, linux 4x8=0.08`, in US dollars, while the machine exists, by the minute. Empty by default; a shape with no price is unpriced. iOS boxes on a shared Mac are unpriced |
+| Hetzner Cloud | `chargesForTheDay`: each host's started hours in the time, from the billed records of ended hosts and the records of live ones, at the price read then, with its IPv4, keeping to each host's monthly cap. A day's charge is the bill up to its end less the bill up to its start, within each UTC billing month, so a host's days add up to its month. Box hosts' charges are shared; image build hosts' are not. Ended records now say which they were; older ones count as box hosts |
+
+### Tests
+
+`test/box-cost.test.ts`, with tests added to `test/box-stats.test.ts`,
+`test/boat.test.ts`, `test/namespace.test.ts` and
+`test/hetzner-backend.test.ts`, runs against the fakes. Each priced case has
+a worked figure:
+
+- 3 running hours of boat's small size, $0.018 an hour, are $0.054.
+- A Namespace Mac at $0.42 an hour that runs 1 hour, then stays stopped 2
+  hours and 30 seconds, costs $0.42 and $0.847, 121 minutes, so $1.267,
+  with 1 box hour.
+- A resize from $0.018 to $0.036 an hour after 1 hour, then 1 hour more,
+  is $0.054.
+- A day's EUR 2.40 shared among a box of 3 hours and one of 1 hour is
+  EUR 1.80 and EUR 0.60.
+- The fake Hetzner host of a box, at EUR 0.1122 an hour with its IPv4, costs
+  EUR 0.2244 after 90 minutes and EUR 0.3366 once deleted after 121; a
+  build host's started hour is not shared.
+- A host at EUR 0.10 an hour, capped at EUR 50.00 a month, costs EUR 2.40 a
+  day for 20 days, EUR 2.00 on the 21st and nothing after.
+
+A script on the test box made each of these 29 reverts on its own, and a
+test failed each time:
+
+- stopped time billed while a box exists, and costed; rounding up to the
+  unit; unpriced and not-billed hours counted; box hours from running
+  stretches only
+- the price on "made" and on "resized"
+- the reconcile pricing a life from now, and marking its older hours
+  unpriced
+- a charge with no boxes not shared, sharing by hours, no charges not shared
+  under a project filter, a copied day replacing itself
+- the month fold keeping priced cost, shared cost and charges not shared,
+  and deleting the charges it folded
+- the first copy starting last month, later copies starting today, and one
+  backend's failure not stopping another
+- the text's cost per currency, and backends' sentences only for those in
+  the stats
+- boat's free trial not billed; Namespace billing while a machine exists,
+  and refusing a price it cannot read; Hetzner's monthly cap, its started
+  hours, and build hosts not shared
+
+### Not in this build
+
+- The Stats view. Its RPC returns the cost with the rest of the JSON.
+- boat.dev template builds, plan allowances, paid starts and the auto-stop
+  time after bb-box stops a sandbox.
+- Hetzner days before the start of last month on the first copy, and a
+  day's price later than the day: the sweep copies each day at the price it
+  reads then.

@@ -4,7 +4,8 @@ import type { Holder, StatsData } from "../core/box-stats.ts";
 import { OPERATOR, SPARES } from "../core/boxes.ts";
 import { addDays, civilOf, dayKey, longDay, nextPeriod, parseDayKey, periodOf, type CivilDate, type PeriodUnit } from "../core/calendar.ts";
 import { formatMiB } from "../core/sizes.ts";
-import { heavierFirst, HOLDERS, statsReport, STATS_GROUPS, STATS_UNITS, type StatsFilters, type StatsGroup, type StatsLabels, type StatsPeriod, type StatsQuery, type StatsReport, type StatsTotals } from "../core/stats-report.ts";
+import { heavierFirst, HOLDERS, statsReport, STATS_GROUPS, STATS_UNITS, type HolderStats, type StatsCost, type StatsFilters, type StatsGroup, type StatsLabels, type StatsPeriod, type StatsQuery, type StatsReport, type StatsTotals } from "../core/stats-report.ts";
+import { PRODUCT } from "../brand.ts";
 import type { BoxLogStore } from "./box-log-store.ts";
 import type { ProjectChoice } from "./config-edits.ts";
 import type { BbBox } from "./setup.ts";
@@ -35,6 +36,7 @@ export interface StatsSources {
   readonly boxLog: Pick<BoxLogStore, "statsData" | "timeZone">;
   readonly backends: () => readonly { readonly id: string; readonly label: string; readonly state?: string }[];
   readonly projects: () => Promise<readonly ProjectChoice[]>;
+  readonly costEstimates?: () => readonly { readonly backend: string; readonly words: string }[];
   readonly threadTitle?: (threadId: string) => Promise<string | null>;
   readonly now?: () => number;
 }
@@ -60,11 +62,12 @@ function sizeWords(size: { cores: number; memoryMiB: number; diskGiB: number | n
   return parts.join(", ");
 }
 
-export function statsSources(threads: { get(input: { threadId: string }): Promise<BbThread> }, app: Pick<BbBox, "boxLog" | "backendViews" | "projects">): StatsSources {
+export function statsSources(threads: { get(input: { threadId: string }): Promise<BbThread> }, app: Pick<BbBox, "boxLog" | "backendViews" | "projects" | "costEstimates">): StatsSources {
   return {
     boxLog: app.boxLog,
     backends: () => app.backendViews(),
     projects: () => app.projects(),
+    costEstimates: () => app.costEstimates(),
     threadTitle: async (threadId) => chosenThreadTitle(await threads.get({ threadId })),
   };
 }
@@ -160,15 +163,23 @@ export async function boxStats(sources: StatsSources, options: StatsOptions): Pr
     thread: (id) => threadWords(id, new Map()),
     size: sizeWords,
   };
-  const report = statsReport(data, query, now, timeZone, labels);
+  const report = withCostEstimates(statsReport(data, query, now, timeZone, labels), sources.costEstimates?.() ?? [], labels, seen.backend);
   return group === "thread" ? await withThreadTitles(report, sources.threadTitle) : report;
+}
+
+function withCostEstimates(report: StatsReport, estimates: readonly { readonly backend: string; readonly words: string }[], labels: StatsLabels, seen: ReadonlySet<string>): StatsReport {
+  const wanted = report.filters.backend;
+  const costEstimates = estimates
+    .filter((each) => (wanted === undefined ? seen.has(each.backend) : wanted === each.backend))
+    .map((each) => ({ backend: each.backend, label: labels.backend?.(each.backend) ?? each.backend, words: each.words }));
+  return { ...report, costEstimates };
 }
 
 const HOLDER_TITLES: Readonly<Record<Holder, string>> = { threads: "Thread boxes", machines: "Your machines", spares: "Spares" };
 const PERIOD_WORDS: Readonly<Record<PeriodUnit, string>> = { day: "Day", week: "Week", month: "Month", year: "Year" };
 const LEFT_OUT_WORDS: Readonly<Record<PeriodUnit, string>> = { day: "Days", week: "Weeks", month: "Months", year: "Years" };
 const GROUP_WORDS: Readonly<Record<StatsGroup, string>> = { os: "OS", kind: "kind", backend: "backend", project: "project", size: "size", thread: "thread", model: "model" };
-const COLUMNS = ["Made", "Failed", "Box hours", "Most at once", "Median ready (new, spare)", "Cost"];
+const COLUMNS = ["Made", "Failed", "Box hours", "Most at once", "Median ready (new, spare)", "Estimated cost"];
 
 const withoutYear = (day: CivilDate) => longDay(day).replace(/ \d+$/, "");
 
@@ -189,7 +200,19 @@ function periodName(period: Pick<StatsPeriod, "start" | "end">, by: PeriodUnit):
 }
 
 function quiet(totals: StatsTotals): boolean {
-  return totals.made === 0 && totals.failed.acquires + totals.failed.starts + totals.failed.releases === 0 && totals.boxHours === 0 && !totals.peak;
+  return totals.made === 0 && totals.failed.acquires + totals.failed.starts + totals.failed.releases === 0 && totals.boxHours === 0 && !totals.peak && !totals.cost.some((each) => each.amount > 0);
+}
+
+const CURRENCY_SIGNS: Readonly<Record<string, string>> = { USD: "$" };
+
+export function moneyWords(currency: string, amount: number): string {
+  const sign = CURRENCY_SIGNS[currency] ?? `${currency} `;
+  if (amount > 0 && amount < 0.005) return `under ${sign}0.01`;
+  return `${sign}${amount.toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function costCell(cost: readonly StatsCost[]): string {
+  return cost.length ? cost.map((each) => moneyWords(each.currency, each.amount)).join(", ") : "-";
 }
 
 function seconds(value: number | null | undefined): string {
@@ -208,7 +231,7 @@ function readyCell(ready: StatsTotals["ready"]): string {
 
 function cells(name: string, totals: StatsTotals): string[] {
   const failed = totals.failed.acquires + totals.failed.starts + totals.failed.releases;
-  return [name, totals.made.toLocaleString("en-GB"), failed.toLocaleString("en-GB"), totals.boxHours.toLocaleString("en-GB", { maximumFractionDigits: 1, minimumFractionDigits: 1 }), totals.peak === null ? "not kept" : String(totals.peak), readyCell(totals.ready), "-"];
+  return [name, totals.made.toLocaleString("en-GB"), failed.toLocaleString("en-GB"), totals.boxHours.toLocaleString("en-GB", { maximumFractionDigits: 1, minimumFractionDigits: 1 }), totals.peak === null ? "not kept" : String(totals.peak), readyCell(totals.ready), costCell(totals.cost)];
 }
 
 function table(rows: readonly string[][]): string[] {
@@ -264,7 +287,7 @@ export function statsText(report: StatsReport): string {
   const peaks = report.peakAcrossHolders.filter((_, index) => busy.has(index));
   if (peaks.length) lines.push("", "Most running at once, across all three", ...table([[PERIOD_WORDS[report.by], "Most at once"], ...peaks.map((each) => [periodName(each, report.by), each.peak === null ? "not kept" : String(each.peak)])]));
   const leftOut = shown.length ? leftOutLine(report, periodsLeftOut, HOLDERS.filter((holder) => !shown.some((stats) => stats.holder === holder))) : null;
-  lines.push(...(leftOut ? ["", leftOut] : []), "", ...historyLines(report));
+  lines.push(...(leftOut ? ["", leftOut] : []), "", ...historyLines(report), "", ...costLines(report, shown));
   return lines.join("\n");
 }
 
@@ -277,6 +300,19 @@ function historyLines(report: StatsReport): string[] {
   if (livesDay && livesFrom! > dayKey(civilOf(Date.parse(startsAt), report.timeZone))) {
     lines.push(`Before ${longDay(livesDay)}, box stats are kept by month only: days, weeks, threads, models and most at once with a filter or group start then. A month kept that way counts only when the dates take in all of it.`);
   }
-  lines.push("Cost is not counted yet.");
+  return lines;
+}
+
+const hoursWords = (hours: number) => `${hours.toLocaleString("en-GB", { maximumFractionDigits: 1, minimumFractionDigits: 1 })} box ${hours === 1 ? "hour" : "hours"}`;
+
+function costLines(report: StatsReport, shown: readonly HolderStats[]): string[] {
+  const lines = ["Cost is an estimate before VAT, in each backend's own currency. Costs in different currencies are never added. Snapshot storage is not in it: the snapshot ledger shows it."];
+  if (!report.costEstimates.length) lines.push(`No backend in these stats has a bill ${PRODUCT} can see, so no cost is counted.`);
+  for (const each of report.costEstimates) lines.push(`${each.label}: ${each.words}`);
+  const unpriced = shown.reduce((sum, stats) => sum + stats.totals.unpricedHours, 0);
+  if (unpriced > 0) lines.push(`${hoursWords(unpriced)} on backends that bill have no price, so they are not in the cost. Set their price in the backend's settings to count them from then on.`);
+  const notBilled = shown.reduce((sum, stats) => sum + stats.totals.notBilledHours, 0);
+  if (notBilled > 0) lines.push(`${hoursWords(notBilled)} were not billed, such as on a free trial.`);
+  if (report.notShared.length) lines.push(`Charges not shared to any box: ${joinedNames(report.notShared.map((each) => `${each.label} ${moneyWords(each.currency, each.amount)}`))}.`);
   return lines;
 }

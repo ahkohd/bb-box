@@ -21,6 +21,7 @@ import type { DeviceOffer } from "../core/device.ts";
 import type { SlotLender } from "../core/device-host.ts";
 import type { MacReport } from "../core/mac-capabilities.ts";
 import type { ImageFacts, ImageRecord } from "./images.ts";
+import type { BoxPrice } from "../core/box-log.ts";
 
 export type { Arch, GuestOs } from "../transports/types.ts";
 
@@ -681,6 +682,18 @@ export function agentMessageOf(error: unknown): string | null {
   return typeof said === "string" ? said : null;
 }
 
+export interface BilledCharge {
+  readonly amount: number;
+  readonly currency: string;
+  readonly sharedAmongTheDaysBoxes: boolean;
+}
+
+export interface BoxMeter {
+  price?(kind: string, size: MachineSize): BoxPrice;
+  chargesForTheDay?(from: number, to: number, signal?: AbortSignal): Promise<readonly BilledCharge[]>;
+  readonly howEstimated: string;
+}
+
 /**
  * A configured, active backend. Methods that take a guest get the one the
  * backend returned from `acquire`. Every method must be safe to repeat: the
@@ -711,6 +724,7 @@ export interface Backend {
   readonly nature: MachineNature;
   /** Real backends: what a release restores, the box user's home or the whole machine. */
   readonly restores?: "home" | "machine";
+  readonly meter?: BoxMeter;
 
   hostEstimates?(): Readonly<Record<string, Readonly<Record<string, number>>>>;
 

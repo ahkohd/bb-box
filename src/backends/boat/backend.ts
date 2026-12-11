@@ -56,7 +56,9 @@ import {
   type SizePart,
   type StopReason,
   type WithheldKind,
+  type BoxMeter,
 } from "../types.ts";
+import { BOAT_COST_ESTIMATE, boatPrice } from "./meter.ts";
 import { BoatApi, BoatError, SIZE_SHAPES, perWindow, failedOrUnread, isRunning, isStarting, isStopped, isUnread, shapeOf, type BoatFetch, type BoatLimits, type SavedAllowance, type SavedSnapshot, type Sandbox, type SandboxSize, type SizeShape, type SshReach } from "./api.ts";
 import { BOAT_STORAGE, SAVED_FACTS_KEY, SAVE_POLL_MS, SAVE_RUNNING_ABOUT_MS, SAVE_STOPPED_ABOUT_MS, SAVE_WAIT_MS, billOf, boatOffer, factsWith, forkStartWords, heldFrom, heldStateOf, parseSavedName, savedName, savedPrice, savedRefusal, startCostWords, type SavedFactsByName } from "./snapshots.ts";
 import { BOAT_KINDS, type BoatConfig, type BoatKind } from "./config.ts";
@@ -360,6 +362,7 @@ export class BoatBackend implements Backend {
   readonly label: string;
   readonly nature = "virtual" as const;
   readonly hostOs = "linux" as const;
+  readonly meter: BoxMeter = { price: (_kind, size) => boatPrice(sizeFor(size), this.#lastLimits), howEstimated: BOAT_COST_ESTIMATE };
   readonly #config: BoatConfig;
   readonly #context: BackendContext;
   readonly #options: BoatBackendOptions;

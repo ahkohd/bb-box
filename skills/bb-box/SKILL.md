@@ -644,8 +644,13 @@ agent mostly needs:
 - `bb plugin logs bb-box`, which says why each box was released, and how long
   each step of joining BB took.
 - `bb box stats`, which says how boxes were used over time: boxes made,
-  failures, box hours, the most running at once and the median time to ready,
-  for thread boxes, your machines and spares apart. `--by day|week|month|year`,
+  failures, box hours, the most running at once, the median time to ready
+  and the estimated cost, for thread boxes, your machines and spares apart.
+  Cost is before VAT, one figure per currency, never added across
+  currencies, and only for boat.dev, Namespace and Hetzner Cloud. Hours
+  with no price are `unpricedHours`, a free trial's are `notBilledHours`,
+  and charges of no box, such as a Hetzner image build, are `notShared`.
+  The text's last lines say what each backend's cost leaves out. `--by day|week|month|year`,
   `--group os|kind|backend|project|size|thread|model`, `--since`, `--until`
   and `--json`. Before about 400 days ago it answers by month and year only,
   and it says where history starts. It counts only the days from `--since`

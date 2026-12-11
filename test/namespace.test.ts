@@ -285,7 +285,7 @@ test("the settings need a token, a known region and sane limits, each problem at
   assert.equal(parsed.ok, false);
   assert.deepEqual(parsed.ok ? [] : parsed.problems.map((problem) => problem.path), ["token", "region", "macos-version", "machines", "longest-life-hours"]);
   const fine = parseNamespacePart({ id: "namespace", hosts: [], fields: { token: FAKE_NAMESPACE_TOKEN } });
-  assert.deepEqual(fine.ok ? fine.config : null, { token: FAKE_NAMESPACE_TOKEN, region: "us", macosVersion: "26.x", machines: 2, longestLifeHours: 3, largestMachine: null, iosHosts: { on: true, most: null, ahead: 1, resettingMost: 2, diskReserveGiB: 20 } });
+  assert.deepEqual(fine.ok ? fine.config : null, { token: FAKE_NAMESPACE_TOKEN, region: "us", macosVersion: "26.x", machines: 2, longestLifeHours: 3, largestMachine: null, machinePrices: [], iosHosts: { on: true, most: null, ahead: 1, resettingMost: 2, diskReserveGiB: 20 } });
 });
 
 function fakeTailscaleToolsOnEveryHost(sshDir: string) {
@@ -884,4 +884,19 @@ test("a machine made for one of the user's machines held by a thread carries tha
   await backend.acquire(box("b2"), null, hooks().hooks, new AbortController().signal);
   const held = await backend.held();
   assert.deepEqual(["b1", "b2"].map((id) => held.find((one) => one.data?.box === id)?.owner?.usersMachine), [true, false]);
+});
+
+test("the price a machine hour is a setting, empty by default, and box stats price a box by its machine's shape while it exists, by the minute (115)", () => {
+  const priced = parseNamespacePart({ id: "namespace", hosts: [], fields: { token: FAKE_NAMESPACE_TOKEN, "machine-prices": "macos 4x14=0.32, Linux 4x8 = 0.08" } });
+  assert.deepEqual(priced.ok ? priced.config.machinePrices : null, [
+    { os: "macos", cores: 4, memoryGB: 14, dollarsAnHour: 0.32 },
+    { os: "linux", cores: 4, memoryGB: 8, dollarsAnHour: 0.08 },
+  ]);
+  const wrong = parseNamespacePart({ id: "namespace", hosts: [], fields: { token: FAKE_NAMESPACE_TOKEN, "machine-prices": "6x14 costs 0.42" } });
+  assert.deepEqual(wrong.ok ? [] : wrong.problems.map((problem) => problem.path), ["machine-prices"]);
+  const { backend } = setup({ config: { machinePrices: priced.ok ? priced.config.machinePrices : [] } });
+  assert.deepEqual(backend.meter.price!("macos", { cores: 4, memoryMiB: 8192, diskGiB: null }), { is: "priced", perHour: 0.32, currency: "USD", bills: "existing", rounds: "minute" }, "4 cores and 8 GiB take the 4x14 Mac");
+  assert.deepEqual(backend.meter.price!("linux", { cores: 3, memoryMiB: 6144, diskGiB: null }), { is: "priced", perHour: 0.08, currency: "USD", bills: "existing", rounds: "minute" });
+  assert.deepEqual(backend.meter.price!("macos", { cores: 6, memoryMiB: 14336, diskGiB: null }), { is: "unpriced", bills: "existing" }, "a shape with no price");
+  assert.deepEqual(setup().backend.meter.price!("macos", { cores: 4, memoryMiB: 8192, diskGiB: null }), { is: "unpriced", bills: "existing" }, "no prices set");
 });

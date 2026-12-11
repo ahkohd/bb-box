@@ -1,6 +1,6 @@
 # Box stats
 
-Box stats say how you used boxes over time: how many you made, how many failed, how long they ran, how many ran at once and how fast they were ready. They count released boxes too.
+Box stats say how you used boxes over time: how many you made, how many failed, how long they ran, how many ran at once, how fast they were ready and about what they cost. They count released boxes too.
 
 Run `bb box stats` from a terminal or a thread. The panel's Stats view will read the same numbers.
 
@@ -25,9 +25,34 @@ Each table has a row for each day, week, month or year, then a total for the dat
 | Box hours | Hours boxes ran |
 | Most at once | The most boxes running at the same moment |
 | Median ready (new, spare) | The median time to ready of new boxes, then of boxes claimed from a spare |
-| Cost | Not counted yet |
+| Estimated cost | What the boxes cost, before VAT, one figure for each currency. See [Cost](#cost) |
 
-After the tables come the most boxes running at once across all three holders, then where history starts.
+After the tables come the most boxes running at once across all three holders, where history starts, then what cost includes and leaves out.
+
+## Cost
+
+Cost is an estimate, before VAT, in each backend's own currency. Costs in different currencies are never added: a row with boxes on two of them shows two figures, such as "EUR 1.80, $0.05".
+
+Only backends whose bill BB Box can see have a cost. The others, such as Docker, Proxmox and your own machines, show "-".
+
+| Backend | How it bills | How box stats estimate it |
+| --- | --- | --- |
+| boat.dev | Each sandbox by the second while it runs, by its size | The list price of the box's size, for its running time. It leaves out what your plan includes, such as its hours and starts, the paid starts, the time a sandbox runs on for its auto-stop after BB Box stops it, and template builds, which BB Box cannot read. Hours on the free trial are not billed |
+| Namespace | Each machine by the minute while it exists, stopped or not | The price you set for the machine's shape in the backend's settings, under Price a machine hour, such as `macos 6x14=0.42, linux 4x8=0.08`. The setting is empty at first: until you fill it in, Namespace's hours count as unpriced. iOS boxes on a shared Mac count as unpriced |
+| Hetzner Cloud | Each host by the started hour, at most its monthly price | Each day, the sweep copies every host's started hours from the backend's billed records, at that day's price and within each host's monthly cap, before the backend deletes them. A day's charges are shared among that day's Hetzner boxes by their hours. A host that held no boxes that day, such as an image build, is not shared to any box. Today counts up to the last sweep |
+
+BB Box records a box's price when the box is made or resized, so a later price change does not change what earlier hours cost. A box made before its backend had a price counts as unpriced until the next sweep, and is priced from then on.
+
+The text's last lines say:
+
+- what each backend's cost includes and leaves out
+- how many box hours have no price, on backends that bill
+- how many box hours were not billed, such as on a free trial
+- the charges not shared to any box, by backend and currency
+
+Snapshot storage is not in the cost: the snapshot ledger shows it.
+
+In the JSON, each `totals` has `cost`, a list of `{ "currency", "amount", "estimated" }`, `unpricedHours` and `notBilledHours`. The report has `notShared`, the charges of no box by backend and currency, and `costEstimates`, each backend's words on what its cost leaves out.
 
 ## Choosing what to see
 
@@ -55,7 +80,7 @@ The first time BB Box swept with box stats, it read the boxes it had then and wh
 
 ## How long the detail is kept
 
-Box stats keep each box for about 400 days after it ends, up to about 19,000 boxes. After that, whole calendar months are kept as month totals: boxes made, failures, hours, times to ready and the most running at once for each holder.
+Box stats keep each box for about 400 days after it ends, up to about 19,000 boxes. After that, whole calendar months are kept as month totals: boxes made, failures, hours, times to ready, cost and the most running at once for each holder.
 
 Before the date the output gives, you can see months and years only. Days and weeks, groups by thread or model, and the most at once with a filter or a group are not kept there, and the output says so. A month kept as a total counts only when the dates you ask for take in all of it.
 

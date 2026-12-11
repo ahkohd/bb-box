@@ -1,4 +1,6 @@
 import { BOX_ORIGINS, POWERS, utf8Prefix, type BoxEvent, type BoxEventKind, type BoxFacts, type BoxOrigin, type BoxPrice, type FactSize, type Power } from "../core/box-log.ts";
+import type { DayChargesRead } from "../core/box-charges.ts";
+import { addMoney, type DayCharge, type Money, type MonthCharge } from "../core/box-cost.ts";
 import { LIFE_ENDS, RECORDED_FAILURES, type BoxFailure, type BoxLife, type BoxSpan, type Holder, type LifeEnd, type LivesRead, type MonthPeak, type MonthRow, type ReadyBins, type RecordedFailure, type RecordSeen, type ReleasedSeen, type StatsData } from "../core/box-stats.ts";
 import { foldMonths } from "../core/box-months.ts";
 import { monthStart, nextMonthStart } from "../core/calendar.ts";
@@ -14,6 +16,8 @@ export const LIVES_KEPT_MS = 400 * DAY_MS;
 export const SHARED_LIFE_CAP = 2_000;
 export const STATS_BACKFILLED = "backfilled";
 export const LIVES_FROM = "lives-from";
+export const CHARGES_COPIED_TO = "charges-copied-to:";
+const UNPRICED_BEFORE_METERS: BoxPrice = { is: "unpriced", bills: "running" };
 
 const shortText = (column: string) => `${column} TEXT CHECK(${column} IS NULL OR length(CAST(${column} AS BLOB)) <= ${SHORT_BYTES})`;
 const oneOf = (column: string, values: readonly string[]) => `${column} TEXT CHECK(${column} IS NULL OR ${column} IN (${values.map((value) => `'${value}'`).join(", ")}))`;
@@ -125,6 +129,31 @@ export const BOX_MADE_UNDER_MIGRATION = [
   `UPDATE ${SCHEMA}.box_lives SET made_thread = ${FIRST_HELD_SPAN("thread")}, made_project = ${FIRST_HELD_SPAN("project")}`,
 ].join(";\n");
 
+export const BOX_COST_MIGRATION = [
+  `ALTER TABLE ${SCHEMA}.box_spans ADD COLUMN running INTEGER NOT NULL DEFAULT 1`,
+  `ALTER TABLE ${SCHEMA}.box_months ADD COLUMN cost TEXT CHECK(cost IS NULL OR length(CAST(cost AS BLOB)) <= ${PRICE_BYTES})`,
+  `ALTER TABLE ${SCHEMA}.box_months ADD COLUMN unpriced_ms INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE ${SCHEMA}.box_months ADD COLUMN not_billed_ms INTEGER NOT NULL DEFAULT 0`,
+  `CREATE TABLE ${SCHEMA}.box_charges (
+    backend TEXT NOT NULL CHECK(length(CAST(backend AS BLOB)) <= ${SHORT_BYTES}),
+    day TEXT NOT NULL CHECK(length(day) = 10),
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER NOT NULL CHECK(ended_at >= started_at),
+    currency TEXT NOT NULL CHECK(length(CAST(currency AS BLOB)) <= 8),
+    shared INTEGER NOT NULL CHECK(shared IN (0, 1)),
+    amount REAL NOT NULL,
+    PRIMARY KEY (backend, day, currency, shared)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE ${SCHEMA}.box_month_charges (
+    month TEXT NOT NULL CHECK(length(month) = 7),
+    backend TEXT NOT NULL CHECK(length(CAST(backend AS BLOB)) <= ${SHORT_BYTES}),
+    currency TEXT NOT NULL CHECK(length(CAST(currency AS BLOB)) <= 8),
+    amount REAL NOT NULL,
+    time_zone TEXT NOT NULL CHECK(length(CAST(time_zone AS BLOB)) <= ${SHORT_BYTES}),
+    PRIMARY KEY (month, backend, currency)
+  ) WITHOUT ROWID`,
+].join(";\n");
+
 const ENDS_A_LIFE: ReadonlySet<string> = new Set<LifeEnd>(["released", "forgotten", "acquire-failed"]);
 const GONE: string = "gone";
 const RECORDED: ReadonlySet<string> = new Set<string>(RECORDED_FAILURES);
@@ -173,6 +202,7 @@ interface SpanRow {
   thread: string;
   project: string | null;
   price: string | null;
+  running: number;
   backfilled: number;
 }
 
@@ -276,6 +306,7 @@ function spanOf(row: SpanRow & { box: string }): BoxSpan {
     start: row.started_at,
     end: row.ended_at,
     price: priceOf(row.price),
+    running: row.running === 1,
     backfilled: row.backfilled === 1,
   };
 }
@@ -340,6 +371,9 @@ interface MonthDbRow {
   box_ms: number;
   backfilled_ms: number;
   ready: string | null;
+  cost: string | null;
+  unpriced_ms: number;
+  not_billed_ms: number;
 }
 
 const orNull = (text: string) => (text === "" ? null : text);
@@ -360,7 +394,24 @@ function monthOf(row: MonthDbRow): MonthRow {
     boxMs: row.box_ms,
     backfilledMs: row.backfilled_ms,
     ready: row.ready ? (JSON.parse(row.ready) as ReadyBins) : {},
+    cost: row.cost ? (JSON.parse(row.cost) as Money) : {},
+    unpricedMs: row.unpriced_ms,
+    notBilledMs: row.not_billed_ms,
   };
+}
+
+interface ChargeRow {
+  backend: string;
+  day: string;
+  started_at: number;
+  ended_at: number;
+  currency: string;
+  shared: number;
+  amount: number;
+}
+
+function chargeOf(row: ChargeRow): DayCharge {
+  return { backend: row.backend, day: row.day, start: row.started_at, end: row.ended_at, currency: row.currency, amount: row.amount, shared: row.shared === 1 };
 }
 
 function addedBins(one: ReadyBins, other: ReadyBins): ReadyBins {
@@ -380,7 +431,7 @@ export class BoxStatsTables {
     return this.#file.db();
   }
 
-  #t(name: "box_lives" | "box_spans" | "box_failures" | "box_stats_marks" | "box_events" | "box_months" | "box_month_peaks"): string {
+  #t(name: "box_lives" | "box_spans" | "box_failures" | "box_stats_marks" | "box_events" | "box_months" | "box_month_peaks" | "box_charges" | "box_month_charges"): string {
     return this.#file.table(name);
   }
 
@@ -392,10 +443,10 @@ export class BoxStatsTables {
     return (this.#db().prepare(`SELECT rowid, * FROM ${this.#t("box_spans")} WHERE life = ? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1`).get(life) as SpanRow | undefined) ?? null;
   }
 
-  #openAt(life: number, at: number, stretch: Stretch, backfilled = false): void {
+  #openAt(life: number, at: number, stretch: Stretch, running: boolean): void {
     this.#db()
-      .prepare(`INSERT INTO ${this.#t("box_spans")} (life, started_at, ended_at, thread, project, price, backfilled) VALUES (?, ?, NULL, ?, ?, ?, ?)`)
-      .run(life, at, stretch.thread, stretch.project, stretch.price, backfilled ? 1 : 0);
+      .prepare(`INSERT INTO ${this.#t("box_spans")} (life, started_at, ended_at, thread, project, price, running, backfilled) VALUES (?, ?, NULL, ?, ?, ?, ?, 0)`)
+      .run(life, at, stretch.thread, stretch.project, stretch.price, running ? 1 : 0);
   }
 
   #failed(life: number, at: number, kind: RecordedFailure, held: { readonly thread: string; readonly project: string | null }): void {
@@ -410,13 +461,16 @@ export class BoxStatsTables {
     const open = this.#openSpan(life);
     if (!open) return;
     this.#closeAt(open, at);
-    this.#openAt(life, Math.max(at, open.started_at), stretch);
+    this.#openAt(life, Math.max(at, open.started_at), stretch, open.running === 1);
   }
 
   #follow(life: number, power: Power, at: number, stretch: Stretch): void {
     const open = this.#openSpan(life);
-    if (power === "running" && !open) this.#openAt(life, at, stretch);
-    if (power !== "running" && open) this.#closeAt(open, at);
+    const wanted = power === "running" ? "running" : power === "stopped" && priceOf(stretch.price)?.bills === "existing" ? "existing" : null;
+    const now = open === null ? null : open.running === 1 ? "running" : "existing";
+    if (wanted === now) return;
+    if (open) this.#closeAt(open, at);
+    if (wanted) this.#openAt(life, open ? Math.max(at, open.started_at) : at, stretch, wanted === "running");
   }
 
   #end(life: LifeRow, at: number, how: LifeEnd): void {
@@ -526,7 +580,7 @@ export class BoxStatsTables {
     return this.#mark(STATS_BACKFILLED);
   }
 
-  reconcile(records: readonly RecordSeen[], released: () => readonly ReleasedSeen[], listedAt: number, now: number): void {
+  reconcile(records: readonly RecordSeen[], released: () => readonly ReleasedSeen[], listedAt: number, now: number, billing: ReadonlySet<string> = new Set()): void {
     const db = this.#db();
     db.transaction(() => {
       if (this.backfilledAt() === null) {
@@ -534,7 +588,22 @@ export class BoxStatsTables {
         db.prepare(`INSERT INTO ${this.#t("box_stats_marks")} (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value`).run(STATS_BACKFILLED, now);
       }
       this.#reconcile(records, listedAt, now);
+      this.#unpricedOn(billing);
     })();
+  }
+
+  #unpricedOn(billing: ReadonlySet<string>): void {
+    if (!billing.size) return;
+    this.#db()
+      .prepare(`UPDATE ${this.#t("box_spans")} SET price = ? WHERE price IS NULL AND life IN (SELECT id FROM ${this.#t("box_lives")} WHERE backend IN (${[...billing].map(() => "?").join(", ")}))`)
+      .run(priceText(UNPRICED_BEFORE_METERS), ...billing);
+  }
+
+  #priceFromNow(life: LifeRow, price: BoxPrice, now: number): LifeRow {
+    const text = priceText(price);
+    this.#db().prepare(`UPDATE ${this.#t("box_lives")} SET price = ? WHERE id = ?`).run(text, life.id);
+    this.#split(life.id, now, { thread: life.thread, project: life.project, price: text });
+    return this.#life(life.box)!;
   }
 
   #reopen(life: LifeRow, record: RecordSeen, now: number): void {
@@ -564,7 +633,8 @@ export class BoxStatsTables {
         this.#end(life, life.seen_at, "acquire-failed");
         continue;
       }
-      this.#follow(life.id, record.power, record.power === "running" ? now : Math.max(record.stoppedAt ?? now, life.seen_at), { thread: life.thread, project: life.project, price: life.price });
+      const priced = life.price === null && record.price ? this.#priceFromNow(life, record.price, now) : life;
+      this.#follow(life.id, record.power, record.power === "running" ? now : Math.max(record.stoppedAt ?? now, life.seen_at), { thread: life.thread, project: life.project, price: priced.price });
       this.#fillFacts(life.id, { backend: record.backend, kind: record.kind, os: record.os, size: record.size, from: record.from });
       db.prepare(`UPDATE ${lives} SET seen_at = MAX(seen_at, ?), project = COALESCE(project, ?) WHERE id = ?`).run(now, record.project, life.id);
     }
@@ -710,22 +780,48 @@ export class BoxStatsTables {
       const rows = db.prepare(`SELECT * FROM ${lives} WHERE folded_to IS NULL OR folded_to < ?`).all(boundary) as LifeRow[];
       const spanRows = db.prepare(`SELECT s.rowid, s.*, l.box FROM ${spans} AS s JOIN ${lives} AS l ON l.id = s.life WHERE s.started_at < ?`).all(boundary) as (SpanRow & { box: string })[];
       const failureRows = db.prepare(`SELECT f.*, l.box FROM ${failures} AS f JOIN ${lives} AS l ON l.id = f.life WHERE f.at < ?`).all(boundary) as FailureRow[];
-      const folded = foldMonths(rows.map(lifeOf), spanRows.map(spanOf), failureRows.map(failureOf), boundary, timeZone);
-      if (!folded.rows.length && !folded.peaks.length && !rows.some((row) => row.ended_at !== null && row.ended_at < boundary)) return;
+      const chargeRows = db.prepare(`SELECT * FROM ${this.#t("box_charges")} WHERE started_at < ?`).all(boundary) as ChargeRow[];
+      const folded = foldMonths(rows.map(lifeOf), spanRows.map(spanOf), failureRows.map(failureOf), boundary, timeZone, chargeRows.map(chargeOf));
+      if (!folded.rows.length && !folded.peaks.length && !folded.notShared.length && !chargeRows.length && !rows.some((row) => row.ended_at !== null && row.ended_at < boundary)) return;
       const add = db.prepare(
-        `INSERT INTO ${this.#t("box_months")} (month, holder, os, kind, backend, size, project, time_zone, made, from_cold, from_spare, from_warm, from_fork, failed_acquires, failed_starts, failed_releases, box_ms, backfilled_ms, ready)
-         VALUES (${Array(19).fill("?").join(", ")})
+        `INSERT INTO ${this.#t("box_months")} (month, holder, os, kind, backend, size, project, time_zone, made, from_cold, from_spare, from_warm, from_fork, failed_acquires, failed_starts, failed_releases, box_ms, backfilled_ms, ready, cost, unpriced_ms, not_billed_ms)
+         VALUES (${Array(22).fill("?").join(", ")})
          ON CONFLICT (month, holder, os, kind, backend, size, project) DO UPDATE SET made = made + excluded.made, from_cold = from_cold + excluded.from_cold, from_spare = from_spare + excluded.from_spare,
            from_warm = from_warm + excluded.from_warm, from_fork = from_fork + excluded.from_fork, failed_acquires = failed_acquires + excluded.failed_acquires, failed_starts = failed_starts + excluded.failed_starts,
-           failed_releases = failed_releases + excluded.failed_releases, box_ms = box_ms + excluded.box_ms, backfilled_ms = backfilled_ms + excluded.backfilled_ms, ready = excluded.ready`,
+           failed_releases = failed_releases + excluded.failed_releases, box_ms = box_ms + excluded.box_ms, backfilled_ms = backfilled_ms + excluded.backfilled_ms, ready = excluded.ready,
+           cost = excluded.cost, unpriced_ms = unpriced_ms + excluded.unpriced_ms, not_billed_ms = not_billed_ms + excluded.not_billed_ms`,
       );
-      const existing = db.prepare(`SELECT ready FROM ${this.#t("box_months")} WHERE month = ? AND holder = ? AND os = ? AND kind = ? AND backend = ? AND size = ? AND project = ?`);
+      const existing = db.prepare(`SELECT ready, cost FROM ${this.#t("box_months")} WHERE month = ? AND holder = ? AND os = ? AND kind = ? AND backend = ? AND size = ? AND project = ?`);
       for (const row of folded.rows) {
         const key = [row.month, row.holder, row.os ?? "", row.kind ?? "", row.backend ?? "", sizeText(row.size) ?? "", row.project ?? ""];
-        const before = existing.get(...key) as { ready: string | null } | undefined;
+        const before = existing.get(...key) as { ready: string | null; cost: string | null } | undefined;
         const ready = addedBins(before?.ready ? (JSON.parse(before.ready) as ReadyBins) : {}, row.ready);
-        add.run(...key, row.timeZone, row.made, row.from.cold, row.from.spare, row.from.warm, row.from.fork, row.failed.acquires, row.failed.starts, row.failed.releases, row.boxMs, row.backfilledMs, Object.keys(ready).length ? JSON.stringify(ready) : null);
+        const cost: Record<string, number> = before?.cost ? (JSON.parse(before.cost) as Record<string, number>) : {};
+        for (const [currency, amount] of Object.entries(row.cost)) addMoney(cost, currency, amount);
+        add.run(
+          ...key,
+          row.timeZone,
+          row.made,
+          row.from.cold,
+          row.from.spare,
+          row.from.warm,
+          row.from.fork,
+          row.failed.acquires,
+          row.failed.starts,
+          row.failed.releases,
+          row.boxMs,
+          row.backfilledMs,
+          Object.keys(ready).length ? JSON.stringify(ready) : null,
+          Object.keys(cost).length ? JSON.stringify(cost) : null,
+          row.unpricedMs,
+          row.notBilledMs,
+        );
       }
+      const notShared = db.prepare(
+        `INSERT INTO ${this.#t("box_month_charges")} (month, backend, currency, amount, time_zone) VALUES (?, ?, ?, ?, ?) ON CONFLICT (month, backend, currency) DO UPDATE SET amount = amount + excluded.amount`,
+      );
+      for (const each of folded.notShared) notShared.run(each.month, each.backend, each.currency, each.amount, each.timeZone);
+      db.prepare(`DELETE FROM ${this.#t("box_charges")} WHERE started_at < ?`).run(boundary);
       const peak = db.prepare(`INSERT INTO ${this.#t("box_month_peaks")} (month, holder, peak, time_zone) VALUES (?, ?, ?, ?) ON CONFLICT (month, holder) DO UPDATE SET peak = MAX(peak, excluded.peak)`);
       for (const each of folded.peaks) peak.run(each.month, each.holder, each.peak, each.timeZone);
       db.prepare(`DELETE FROM ${spans} WHERE ended_at IS NOT NULL AND ended_at <= ?`).run(boundary);
@@ -746,8 +842,39 @@ export class BoxStatsTables {
     return { months, peaks };
   }
 
+  charges(): { readonly charges: DayCharge[]; readonly monthCharges: MonthCharge[] } {
+    const db = this.#db();
+    const charges = (db.prepare(`SELECT * FROM ${this.#t("box_charges")} ORDER BY started_at, backend`).all() as ChargeRow[]).map(chargeOf);
+    const monthCharges = (db.prepare(`SELECT * FROM ${this.#t("box_month_charges")} ORDER BY month, backend`).all() as { month: string; backend: string; currency: string; amount: number; time_zone: string }[]).map((row) => ({
+      month: row.month,
+      backend: row.backend,
+      currency: row.currency,
+      amount: row.amount,
+      timeZone: row.time_zone,
+    }));
+    return { charges, monthCharges };
+  }
+
+  chargesCopiedTo(backend: string): number | null {
+    return this.#mark(CHARGES_COPIED_TO + backend);
+  }
+
+  copyCharges(backend: string, days: readonly DayChargesRead[], copiedTo: number): void {
+    const db = this.#db();
+    const charges = this.#t("box_charges");
+    db.transaction(() => {
+      const forget = db.prepare(`DELETE FROM ${charges} WHERE backend = ? AND day = ?`);
+      const add = db.prepare(`INSERT INTO ${charges} (backend, day, started_at, ended_at, currency, shared, amount) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (backend, day, currency, shared) DO UPDATE SET amount = amount + excluded.amount`);
+      for (const day of days) {
+        forget.run(backend, day.day);
+        for (const charge of day.charges) if (charge.amount > 0) add.run(backend, day.day, day.start, day.end, charge.currency, charge.sharedAmongTheDaysBoxes ? 1 : 0, charge.amount);
+      }
+      db.prepare(`INSERT INTO ${this.#t("box_stats_marks")} (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value`).run(CHARGES_COPIED_TO + backend, copiedTo);
+    })();
+  }
+
   statsData(): StatsData {
-    return { ...this.lives(-Infinity, Infinity), ...this.months(), backfilledAt: this.backfilledAt(), livesFrom: this.livesFrom() };
+    return { ...this.lives(-Infinity, Infinity), ...this.months(), ...this.charges(), backfilledAt: this.backfilledAt(), livesFrom: this.livesFrom() };
   }
 
 }

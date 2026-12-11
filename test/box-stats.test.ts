@@ -404,7 +404,7 @@ test("the migration for made holders takes each life's from its first stretch af
 
   const after = storage(folder);
   const files = openBoxFiles(after, { log: BOX_LOG_MIGRATIONS, history: [] });
-  assert.equal(files.log.migrationsRun, 1);
+  assert.equal(files.log.migrationsRun, BOX_LOG_MIGRATIONS.length - BOX_LOG_MIGRATIONS.indexOf(BOX_MADE_UNDER_MIGRATION));
   const lives = new BoxLogStore({ file: files.log }).lives(0, ALL_TIME).lives;
   assert.deepEqual(Object.fromEntries(lives.map((life) => [life.box, [life.madeUnder.holder, life.madeUnder.project]])), {
     bxmoved: ["threads", "prj_one"],
@@ -692,4 +692,31 @@ test("when the file is full, the box log folds old lives into months before it p
   assert.equal(log.failures, null, "every event was written");
   assert.equal((db.prepare("SELECT COUNT(*) AS count FROM boxlog.box_lives WHERE box != 'bxnow'").get() as { count: number }).count, 0, "the old lives were folded into months");
   assert.equal((db.prepare("SELECT made FROM boxlog.box_months").get() as { made: number }).made, 3_000);
+});
+
+test("a box made, claimed or resized carries its backend's price for its kind and size, which its stretches keep (115)", async () => {
+  const state = boxesWorld();
+  const priced: [string, number][] = [];
+  state.backend.meter = {
+    howEstimated: "",
+    price: (kind, size) => {
+      priced.push([kind, size.cores]);
+      return { is: "priced", perHour: size.cores * 0.01, currency: "USD", bills: "running", rounds: "second" };
+    },
+  };
+  state.setClock(1_000);
+  const box = await readyBox(state);
+  const small = { is: "priced", perHour: 0.02, currency: "USD", bills: "running", rounds: "second" };
+  assert.deepEqual(state.log.latest(box.id, ["made"])?.facts?.price, small);
+  state.backend.resizeWays = { cores: "live", memory: "live", disk: "no", shrinks: true };
+  state.setClock(2_000);
+  await state.boxes.resize(THREAD, box.id, { cores: 4, memoryGiB: 8 }, { who: BY_PERSON });
+  const large = { is: "priced", perHour: 0.04, currency: "USD", bills: "running", rounds: "second" };
+  assert.deepEqual(state.log.latest(box.id, ["resized"])?.facts?.price, large);
+  assert.deepEqual(state.log.lives(0, ALL_TIME).spans.map((span) => [span.start, span.end, span.price]), [
+    [1_000, 2_000, small],
+    [2_000, null, large],
+  ]);
+  assert.deepEqual(priced.at(-1), ["linux", 4]);
+  assert.deepEqual(state.errors, []);
 });
