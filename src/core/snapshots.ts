@@ -2405,6 +2405,17 @@ export class Snapshots {
     };
   }
 
+  holdsUnkept(boxId: string): boolean {
+    const ledger = this.#deps.ledger;
+    if (ledger.problem) return true;
+    try {
+      return ledger.records({ box: boxId }).some((record) => record.keptUntil === null && heldByProvider(record));
+    } catch (error) {
+      this.#deps.logError("read a box's snapshots", error);
+      return true;
+    }
+  }
+
   holdsGuest(backendId: string, guestRef: string, ended = false): string | null {
     const ledger = this.#deps.ledger;
     if (ledger.problem) return `${PRODUCT} cannot read its snapshots' records (${ledger.problem.replace(/\.$/, "")}), so it keeps every guest that may hold one`;

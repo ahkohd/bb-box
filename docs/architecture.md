@@ -491,10 +491,13 @@ Nothing expires, so no box may be forgotten.
   it as a person's Release would, by bb-box, once box stats have counted
   the records from before them, its backend answered `held()` at this
   sweep and listed no guest that names the box or has its guest's
-  reference, and no task holds it. A gone box's release first reads its
-  guest's power, so the backend is not asked to delete what is not
-  there. A box whose backend is no longer in the settings goes without a
-  call to any backend, as when it is forgotten.
+  reference, its guest's power reads as gone, it has no snapshot that is
+  not kept and that its backend still holds, and no task holds it. The
+  release checks the record is still dead as it starts, and puts it back
+  if the guest's power no longer reads as gone, so the backend is never
+  asked to delete a guest. A backend whose settings did not load keeps
+  its records. A box whose backend is no longer in the settings goes
+  without a call to any backend, as when it is forgotten.
 - **A guest deleted outside bb-box** shows as gone, and stays gone when
   its reference is reused.
 - **A guest that stopped without bb-box's request** is recorded with what

@@ -475,3 +475,24 @@ test("a gone box with a kept snapshot on the provider is dropped an hour after i
   assert.ok(state.provider.held.has(kept.id), "the kept one stays on the provider's account");
   assert.equal((await state.snapshots.checkForkGone(after)).asMachine, true, "a person can still fork it");
 });
+
+test("a gone box with a snapshot on the provider that is not kept stays until that snapshot ends, then is dropped (#1530)", async () => {
+  const state = armedWorld();
+  state.provider.onProvider = { price: PRICE, forkSafeFrom: 8 };
+  state.provider.restoreWay = "new-guest";
+  state.provider.bill = { currency: "USD", included: 10, used: 0, dailyEach: 0.056, refs: [] };
+  state.provider.billed();
+  const box = await readyBox(state);
+  const plain = (await state.snapshots.take(COMMAND, box, standing(box), { name: "plain" })).snapshot!;
+  await state.backend.release(box.guest!, { resetting: async () => {}, timing: () => {} });
+  assert.equal((await state.boxes.refresh(THREAD, box.id)).state, "gone");
+  state.log.reconcile((await state.boxes.all()).map(recordSeen), () => [], state.now);
+  state.tick(COLLECT_AFTER_MS);
+  assert.equal((await state.boxes.sweep()).collected, 0);
+  assert.equal((await state.boxes.find(box.id))?.state, "gone");
+  assert.equal(state.store.record(plain.id)?.state, "ready", "the only copy of the lost guest stays");
+  assert.ok(state.provider.held.has(plain.id));
+  await state.snapshots.delete(COMMAND, standing(box), plain.id);
+  assert.equal((await state.boxes.sweep()).collected, 1);
+  assert.equal(await state.boxes.find(box.id), null);
+});

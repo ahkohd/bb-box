@@ -39,6 +39,7 @@ function world(deps: Partial<BoxesDeps> = {}) {
     log,
     backend: new FakeBackend({ root, storage: backendStorage }),
     active: true,
+    listedInSettings: false,
     errors: [] as string[],
     unenrolled: [] as string[],
     powers: 0,
@@ -69,6 +70,7 @@ function world(deps: Partial<BoxesDeps> = {}) {
     active: (): Backend[] => (state.active ? [state.backend] : []),
     on: (): Backend[] => (state.active ? [state.backend] : []),
     kinds: () => (state.active ? state.backend.kinds().map((kind) => ({ kind, backend: state.backend as Backend })) : []),
+    inSettings: () => state.active || state.listedInSettings,
   };
   const registry = () =>
     new Boxes({
@@ -1259,7 +1261,7 @@ test("no dead box is dropped until box stats have counted the boxes recorded bef
   assert.equal(await state.boxes.find(box.id), null);
 });
 
-test("dead boxes stay while their backend does not answer, and go once it is no longer in the settings, with nothing asked of it (#1530)", async () => {
+test("dead boxes stay while their backend does not answer or is in the settings but not loaded, and go once it is no longer in the settings, with nothing asked of it (#1530)", async () => {
   const state = world();
   const failed = await failedBox(state, DIED_AT);
   const gone = await goneBox(state, DIED_AT);
@@ -1270,6 +1272,11 @@ test("dead boxes stay while their backend does not answer, and go once it is no 
   assert.equal((await state.boxes.find(failed.id))?.state, "failed");
   assert.equal((await state.boxes.find(gone.id))?.state, "gone");
   state.active = false;
+  state.listedInSettings = true;
+  assert.equal((await state.boxes.sweep()).collected, 0, "a backend whose settings did not load still holds what it held");
+  assert.equal((await state.boxes.find(failed.id))?.state, "failed");
+  assert.equal((await state.boxes.find(gone.id))?.state, "gone");
+  state.listedInSettings = false;
   assert.equal((await state.boxes.sweep()).collected, 2);
   assert.equal(await state.boxes.find(failed.id), null);
   assert.equal(await state.boxes.find(gone.id), null);
@@ -1323,6 +1330,67 @@ test("a dead box from before BB Box recorded when boxes die is dropped an hour a
   state.setClock(upgradedAt + COLLECT_AFTER_MS - 1);
   assert.equal((await state.boxes.sweep()).collected, 0);
   state.setClock(upgradedAt + COLLECT_AFTER_MS);
+  assert.equal((await state.boxes.sweep()).collected, 1);
+  assert.equal(await state.boxes.find(box.id), null);
+});
+
+test("a dead box that changed while the sweep collected others is not released (#1530)", async () => {
+  const dead: BoxRecord[] = [];
+  let revived: BoxRecord | null = null;
+  const state: ReturnType<typeof world> = world({
+    ended: (box) => {
+      if (revived || dead.length < 2) return;
+      revived = dead.find((other) => other.id !== box.id)!;
+      void state.boxes.update(revived, () => ({ state: "ready", error: null }));
+    },
+  });
+  dead.push(await failedBox(state, DIED_AT), await failedBox(state, DIED_AT));
+  await statsCounted(state, DIED_AT);
+  state.setClock(DIED_AT + COLLECT_AFTER_MS);
+  assert.equal((await state.boxes.sweep()).collected, 1);
+  const kept = revived as BoxRecord | null;
+  assert.ok(kept, "the first box collected revived the other");
+  assert.equal((await state.boxes.find(kept.id))?.state, "ready");
+  assert.ok(!state.kinds(kept.id).includes("release-asked"), state.kinds(kept.id).join(", "));
+});
+
+test("a gone box whose guest's power cannot be read is kept, with nothing asked of its backend and no release logged (#1530)", async () => {
+  const state = world();
+  const box = await goneBox(state, DIED_AT);
+  await statsCounted(state, DIED_AT);
+  state.setClock(DIED_AT + COLLECT_AFTER_MS);
+  const power = state.backend.power.bind(state.backend);
+  state.backend.power = async () => {
+    throw new Error("The provider did not answer.");
+  };
+  const calls = state.backend.calls.length;
+  assert.equal((await state.boxes.sweep()).collected, 0);
+  assert.equal((await state.boxes.find(box.id))?.state, "gone");
+  assert.ok(!state.backend.calls.slice(calls).some((call) => call.startsWith("release")));
+  assert.ok(!state.kinds(box.id).includes("release-asked"), state.kinds(box.id).join(", "));
+  state.backend.power = power;
+  assert.equal((await state.boxes.sweep()).collected, 1);
+});
+
+test("a gone box whose guest's power reads as gone and then cannot be read is put back as it was, with nothing deleted (#1530)", async () => {
+  const state = world();
+  const box = await goneBox(state, DIED_AT);
+  await statsCounted(state, DIED_AT);
+  state.setClock(DIED_AT + COLLECT_AFTER_MS);
+  const power = state.backend.power.bind(state.backend);
+  let reads = 0;
+  state.backend.power = async (guest) => {
+    if (++reads > 1) return "unknown";
+    return power(guest);
+  };
+  const calls = state.backend.calls.length;
+  assert.equal((await state.boxes.sweep()).collected, 0);
+  const kept = await state.boxes.find(box.id);
+  assert.deepEqual([kept?.state, kept?.diedAt, kept?.releaseRequestedAt], ["gone", DIED_AT, null]);
+  assert.ok(!state.backend.calls.slice(calls).some((call) => call.startsWith("release")), state.backend.calls.slice(calls).join(", "));
+  assert.deepEqual(state.kinds(box.id).slice(-2), ["release-asked", "release-failed"]);
+  assert.equal(only(state, box.id, "gone").at, DIED_AT, "no second gone event");
+  state.backend.power = power;
   assert.equal((await state.boxes.sweep()).collected, 1);
   assert.equal(await state.boxes.find(box.id), null);
 });
