@@ -177,3 +177,15 @@ test("bb box stats defaults to the last 30 days by day, takes names for backends
   assert.match(text, /^Most running at once, across all three$/m);
   assert.match(text, /History starts on 9 December 2026\.\nCost is not counted yet\.$/);
 });
+
+test("bb box stats keeps a spare's claim time to the millisecond and names a group as people see it (115)", async () => {
+  const w = world();
+  w.log.record(event("bxclaim", at("2026-12-09T10:00:00Z"), "made", { power: "running", facts: { ...FACTS, from: "spare", waitedMs: 36 } }));
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  const sources = { boxLog: w.log, backends: () => [], projects: async () => [], now: () => w.clock.now };
+  const report = await boxStats(sources, { group: "os" });
+  assert.deepEqual(threads(report).totals.ready.spare, { count: 1, medianSeconds: 0.036, p90Seconds: 0.036 });
+  const text = statsText(report);
+  assert.match(text, /^Box stats from 11 November 2026 to 10 December 2026, by day, grouped by OS\. /m);
+  assert.match(text, /^All time +1 +0 +[\d.]+ +1 +-, 36 ms +-$/m);
+});

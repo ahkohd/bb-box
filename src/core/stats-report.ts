@@ -144,7 +144,7 @@ export function readyFigures(values: readonly number[], bins: readonly number[] 
   if (!binned) {
     if (!values.length) return { count: 0, medianSeconds: null, p90Seconds: null };
     const sorted = [...values].sort((a, b) => a - b);
-    return { count: values.length, medianSeconds: round(nearestRank(sorted, 0.5) / 1000, 1), p90Seconds: round(nearestRank(sorted, 0.9) / 1000, 1) };
+    return { count: values.length, medianSeconds: round(nearestRank(sorted, 0.5) / 1000, 3), p90Seconds: round(nearestRank(sorted, 0.9) / 1000, 3) };
   }
   const all = [...bins!];
   for (const value of values) all[readyBin(value)]!++;

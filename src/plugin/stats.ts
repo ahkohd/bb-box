@@ -82,6 +82,7 @@ export async function boxStats(sources: StatsSources, options: StatsOptions): Pr
 
 const HOLDER_TITLES: Readonly<Record<Holder, string>> = { threads: "Thread boxes", machines: "Your machines", spares: "Spares" };
 const PERIOD_WORDS: Readonly<Record<PeriodUnit, string>> = { day: "Day", week: "Week of", month: "Month", year: "Year" };
+const GROUP_WORDS: Readonly<Record<StatsGroup, string>> = { os: "OS", kind: "kind", backend: "backend", project: "project", size: "size", thread: "thread", model: "model" };
 const COLUMNS = ["Made", "Failed", "Box hours", "Most at once", "Median ready (cold, spare)", "Cost"];
 
 function periodName(start: string, by: PeriodUnit): string {
@@ -93,7 +94,9 @@ function periodName(start: string, by: PeriodUnit): string {
 
 function seconds(value: number | null | undefined): string {
   if (value === null || value === undefined) return "-";
-  return value >= 120 ? `${Math.round(value / 60)} min` : `${value} s`;
+  if (value >= 120) return `${Math.round(value / 60)} min`;
+  if (value < 1) return `${Math.round(value * 1000)} ms`;
+  return `${value.toLocaleString("en-GB", { maximumFractionDigits: 1 })} s`;
 }
 
 function readyCell(ready: StatsTotals["ready"]): string {
@@ -123,7 +126,7 @@ function originsLine(totals: StatsTotals): string | null {
 export function statsText(report: StatsReport): string {
   const range = report.from === report.to ? longDay(parseDayKey(report.from)!) : `${longDay(parseDayKey(report.from)!)} to ${longDay(parseDayKey(report.to)!)}`;
   const filters = [report.filters.backend && `backend ${report.filters.backend}`, report.filters.os && `OS ${report.filters.os}`, report.filters.project && `project ${report.filters.project}`].filter(Boolean);
-  const lines = [`Box stats from ${range}, by ${report.by}${report.group ? `, grouped by ${report.group}` : ""}${filters.length ? `, for ${filters.join(", ")} only` : ""}. Days are in ${report.timeZone}.`];
+  const lines = [`Box stats from ${range}, by ${report.by}${report.group ? `, grouped by ${GROUP_WORDS[report.group]}` : ""}${filters.length ? `, for ${filters.join(", ")} only` : ""}. Days are in ${report.timeZone}.`];
   for (const holder of HOLDERS) {
     const stats = report.holders.find((each) => each.holder === holder)!;
     const rows = [[PERIOD_WORDS[report.by], ...COLUMNS]];

@@ -202,7 +202,7 @@ of an AMD Ryzen Threadripper PRO 9975WX. Two runs:
 
 `test/box-stats.test.ts`, `test/box-stats-report.test.ts` and a test in
 `test/plugin.test.ts` run against the fakes. A script on the test box
-made each of these 29 reverts on its own, and a test failed each time:
+made each of these 32 reverts on its own, and a test failed each time:
 
 - the reconcile's guard by when the fold wrote, its reopening of a life and
   of its stretch, and its end of a failed record's life
@@ -220,4 +220,23 @@ made each of these 29 reverts on its own, and a test failed each time:
   lives do
 - weeks from Monday, a claim's wait as its time to ready, a spare counted
   as made for the spares, the default of 30 days, and project names
+- ready times kept to the millisecond, shown in milliseconds under a
+  second, and a group named as people see it, such as "OS"
+
+### On a real BB
+
+A fresh BB 0.52.0 ran on a Linux box with Docker, with bb-box from the
+branch. It made 2 threads in one project, with 1 spare kept, and:
+
+- 2 boxes for the threads, each claimed from a spare in 36 to 37 ms
+- 1 box made new for a thread, ready in 447 ms
+- 1 machine, ready in 485 ms
+- 3 spares made new, ready in about 0.5 s
+- 1 acquire refused for want of memory, which made no box record, so it
+  wrote no event and is not counted as failed
+
+`bb box stats` counted 3 thread boxes, 1 from new and 2 from a spare, 1
+machine and 3 spares, with at most 3 running at once across holders. The
+first run showed a spare's 36 ms as "0 s" and the group as "os", which this
+build then fixed.
 
