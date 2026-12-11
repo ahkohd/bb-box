@@ -896,6 +896,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     holdKeptOn: (backendId, guestRef, boxId) => snapshots.holdKeptOn(backendId, guestRef, byBbBox("its guest's thread ended"), boxId),
     leftoverReleased: (backendId, guestRef, boxId, why) => snapshots.leftoverReleased(backendId, guestRef, boxId, why),
     beforeRelease: (box, who) => snapshots.holdKept(box, who),
+    snapshotsHeld: (boxId) => snapshots.holdsUnkept(boxId),
     async thread(threadId): Promise<ThreadAnswer> {
       try {
         const thread = await bb.sdk.threads.get({ threadId });

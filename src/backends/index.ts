@@ -499,6 +499,10 @@ export class Backends {
     return this.#entries.get(id)?.backend ?? null;
   }
 
+  inSettings(id: string): boolean {
+    return !this.#document || this.#config(id) !== undefined;
+  }
+
   projects(id: string): readonly string[] {
     return this.#config(id)?.projects ?? [];
   }

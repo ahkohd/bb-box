@@ -118,6 +118,7 @@ export function world(options: { readonly identityTool?: string; readonly identi
       holdKeptOn: (backendId, guestRef, boxId) => state.snapshots.holdKeptOn(backendId, guestRef, BY_COMMAND, boxId),
       leftoverReleased: (backendId, guestRef, boxId, why) => state.snapshots.leftoverReleased(backendId, guestRef, boxId, why),
       beforeRelease: (box, who) => state.snapshots.holdKept(box, who),
+      snapshotsHeld: (boxId) => state.snapshots.holdsUnkept(boxId),
       unenrol: async (box) => void state.unenrolled.push(box.id),
       ...(options.forkWaitMs !== undefined ? { forkWaitMs: options.forkWaitMs } : {}),
       now,

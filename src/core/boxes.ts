@@ -280,6 +280,7 @@ export interface BoxRecord {
   readonly slim?: boolean;
   readonly stoppedAt?: number | null;
   readonly stopForkSafety?: StoppedForkSafety | null;
+  readonly diedAt?: number | null;
 }
 
 export type { RecordedSize };
@@ -581,6 +582,7 @@ export interface BoxesDeps {
     /** The built backends that are on, so an `on` naming one that is off is told so (044). */
     on?(): Backend[];
     projects?(id: string): readonly string[];
+    inSettings?(id: string): boolean;
   };
   general(): Promise<GeneralConfig>;
   /** The image a project's boxes of a kind get (049), or image `name` when it covers the kind, from the configuration, or null. */
@@ -611,6 +613,7 @@ export interface BoxesDeps {
   holdKeptOn?(backendId: string, guestRef: string, boxId: string | null): Promise<string | null>;
   leftoverReleased?(backendId: string, guestRef: string, boxId: string | null, why: string): void;
   beforeRelease?(box: BoxRecord, who: Actor): Promise<void>;
+  snapshotsHeld?(boxId: string): boolean;
   /**
    * Whether a thread still exists and is not archived, as BB says. The sweep
    * releases the thread's boxes and guests once BB says at two sweeps running
@@ -848,10 +851,6 @@ export const USERS_MACHINE_WARNING = `It is one of the user's machines. Releasin
 
 export const ASK_TO_RELEASE_USERS_MACHINE = `It is one of the user's machines, so ask the user to release it.`;
 
-function isDead(box: Pick<BoxRecord, "state">): boolean {
-  return box.state === "failed" || box.state === "gone";
-}
-
 export function usersMachineRefusal(box: Pick<BoxRecord, "name">): BoxError {
   const words = `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it deletes it and its disk, so box_release does not release it: ask the user, who can release it from the Boxes page.`;
   return new BoxError("not_owner", words, words);
@@ -1001,6 +1000,63 @@ export function newBoxId(random: (bytes: number) => Uint8Array): string {
 /** Boxes that count against the per-thread limit and hold resources. */
 export function isActive(box: BoxRecord): boolean {
   return box.state !== "failed" && box.state !== "gone" && box.state !== "releasing";
+}
+
+export function isDead(box: Pick<BoxRecord, "state">): boolean {
+  return box.state === "failed" || box.state === "gone";
+}
+
+export const COLLECT_AFTER_MS = 60 * 60_000;
+const COLLECT_AFTER_WORDS = "an hour";
+
+function diedAtOn(next: BoxRecord, now: number): Partial<BoxRecord> {
+  if (isDead(next)) return { diedAt: now };
+  return next.diedAt == null ? {} : { diedAt: null };
+}
+
+function deathWords(box: Pick<BoxRecord, "state">): string {
+  return box.state === "failed" ? "failed" : `was deleted outside ${PRODUCT}`;
+}
+
+type GuestCheck = { readonly is: "release" } | { readonly is: "after-restart" } | { readonly is: "collect"; readonly was: BoxState; readonly diedAt: number };
+
+const RELEASE_GUEST: GuestCheck = { is: "release" };
+const AFTER_RESTART: GuestCheck = { is: "after-restart" };
+
+function stillDue(current: BoxRecord, check: GuestCheck): boolean {
+  return check.is !== "collect" || (isDead(current) && current.diedAt === check.diedAt);
+}
+
+const COLLECT_WAITS = `${PRODUCT} could not confirm that its guest is gone, so it kept the box, and checks again at its next sweep.`;
+
+interface FoundGone {
+  readonly log: string;
+  readonly words: string;
+  readonly how: "released" | "forgotten";
+}
+
+const FOUND_GONE: Readonly<Record<Exclude<GuestCheck["is"], "release">, FoundGone>> = {
+  "after-restart": { log: `its guest is gone, so its release, which a restart of ${PRODUCT} interrupted, is done.`, words: `${PRODUCT} found its guest gone after a restart.`, how: "released" },
+  collect: { log: "its guest is gone, so its release is done.", words: `${PRODUCT} found its guest gone.`, how: "released" },
+};
+
+const BACKEND_REMOVED: FoundGone = {
+  log: `its backend is no longer in ${PRODUCT}'s settings, so ${PRODUCT} removed its record and deleted nothing.`,
+  words: `Its backend is no longer in ${PRODUCT}'s settings, so ${PRODUCT} deleted nothing.`,
+  how: "forgotten",
+};
+
+interface ListedGuests {
+  readonly boxes: ReadonlySet<string>;
+  readonly refs: ReadonlySet<string>;
+}
+
+function listedGuests(held: readonly HeldGuest[]): ListedGuests {
+  return { boxes: new Set(held.flatMap((guest) => (guest.owner ? [guest.owner.boxId] : []))), refs: new Set(held.map((guest) => guest.ref)) };
+}
+
+function holdsSomething(box: BoxRecord, listed: ListedGuests): boolean {
+  return listed.boxes.has(box.id) || (!!box.guest && listed.refs.has(box.guest.ref));
 }
 
 export const END_NOTICE_MS = 3600_000;
@@ -1323,6 +1379,7 @@ export interface SweepReport {
   /** Acquires and releases a restart interrupted, carried on. */
   readonly resumed: number;
   readonly guarded: number;
+  readonly collected: number;
 }
 
 export class Boxes {
@@ -1351,6 +1408,7 @@ export class Boxes {
   #ending = new Set<string>();
   readonly #powerCheckedAt = new Map<string, number>();
   readonly #silentBackends = new Map<string, BackendSilence>();
+  #toldCollectionWaits = false;
   #disposed = false;
 
   constructor(deps: BoxesDeps) {
@@ -1453,7 +1511,8 @@ export class Boxes {
     return this.#locked(box.threadId, async () => {
       const current = await this.#read(box.threadId, box.id);
       if (!current) return null;
-      const written = await this.#write({ ...current, ...change(current) });
+      const changed = { ...current, ...change(current) };
+      const written = await this.#write(changed.state === current.state ? changed : { ...changed, ...diedAtOn(changed, this.#now()) });
       if (written.state !== current.state) this.#logEnd(written);
       return written;
     });
@@ -3356,22 +3415,27 @@ export class Boxes {
   }
 
   /** Every release starts here, and logs why: who asked, or what bb-box needed. */
-  async #release(box: BoxRecord, why: string, who: Actor = byBbBox(why)): Promise<BoxRecord | null> {
-    const marked = await this.update(box, (current) => ({
-      state: "releasing",
-      releaseRequestedAt: current.releaseRequestedAt ?? this.#now(),
-    }));
+  async #release(box: BoxRecord, why: string, who: Actor = byBbBox(why), check: GuestCheck = RELEASE_GUEST): Promise<BoxRecord | null> {
+    const marked = await this.update(box, (current) =>
+      stillDue(current, check)
+        ? {
+            state: "releasing",
+            releaseRequestedAt: current.releaseRequestedAt ?? this.#now(),
+          }
+        : {},
+    );
     if (!marked) {
       const now = await this.find(box.id);
       if (now && now.threadId !== box.threadId) throw changedHands(box, now);
       return null;
     }
+    if (marked.state !== "releasing") return marked;
     this.#resizing.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
     this.#updating.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
     this.#deps.log?.(`Releasing ${describeBox(box)}: ${why}.`);
     this.#event(marked, "release-asked", who, { backend: marked.backendLabel, state: box.state });
     this.#acquiring.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
-    return this.#chain(box.id, () => this.#finishRelease(marked, who));
+    return this.#chain(box.id, () => this.#finishRelease(marked, who, check));
   }
 
   #failedAgain(box: BoxRecord, operation: readonly BoxEventKind[], words: string): boolean {
@@ -3379,7 +3443,28 @@ export class Boxes {
     return last?.kind === operation[2] && last.words === utf8Prefix(words, EVENT_WORDS_BYTES);
   }
 
-  async #finishRelease(initial: BoxRecord, asked?: Actor, options: { readonly observeFirst?: boolean } = {}): Promise<BoxRecord | null> {
+  async #guestGoneNow(box: BoxRecord, backend: Backend): Promise<boolean> {
+    const power = await this.#stamped(box)
+      .then((stamped) => backend.power(stamped.guest!))
+      .catch(() => undefined);
+    return power === null;
+  }
+
+  async #guestFoundGone(box: BoxRecord, backend: Backend | null, check: GuestCheck): Promise<FoundGone | null> {
+    if (!box.guest || check.is === "release") return null;
+    if (!backend) return check.is === "collect" ? BACKEND_REMOVED : null;
+    return (await this.#guestGoneNow(box, backend)) ? FOUND_GONE[check.is] : null;
+  }
+
+  #putBackDead(box: BoxRecord, was: BoxState, diedAt: number): Promise<BoxRecord | null> {
+    return this.#locked(box.threadId, async () => {
+      const current = await this.#read(box.threadId, box.id);
+      if (current?.state !== "releasing") return current;
+      return this.#write({ ...current, state: was, releaseRequestedAt: null, diedAt });
+    });
+  }
+
+  async #finishRelease(initial: BoxRecord, asked?: Actor, check: GuestCheck = RELEASE_GUEST): Promise<BoxRecord | null> {
     const box = await this.#read(initial.threadId, initial.id);
     if (!box) return null;
     const who = asked ?? this.#deps.events?.latest(box.id, ["release-asked"])?.by ?? UNKNOWN_ACTOR;
@@ -3388,8 +3473,12 @@ export class Boxes {
       if (!this.#failedAgain(box, kinds, words)) this.#event(box, "release-failed", who, { words, observed, backend: box.backendLabel });
     };
     const backend = box.guest ? this.#deps.backends.get(box.backend) : null;
-    const guestGone = options.observeFirst && box.guest && backend ? (await this.#stamped(box).then((stamped) => backend.power(stamped.guest!)).catch(() => undefined)) === null : false;
-    if (!guestGone && box.guest && backend && this.#deps.beforeRelease) {
+    const gone = await this.#guestFoundGone(box, backend, check);
+    if (!gone && box.guest && check.is === "collect") {
+      failed(COLLECT_WAITS, null);
+      return this.#putBackDead(box, check.was, check.diedAt);
+    }
+    if (!gone && box.guest && backend && this.#deps.beforeRelease) {
       try {
         await this.#deps.beforeRelease(box, who);
       } catch (error) {
@@ -3409,10 +3498,10 @@ export class Boxes {
         this.#deps.logError("unenrol", error);
       }
     }
-    if (guestGone) {
-      this.#deps.log?.(`${describeBox(box)}: its guest is gone, so its release, which a restart of bb-box interrupted, is done.`);
-      this.#event(box, "released", who, { backend: box.backendLabel, words: `${PRODUCT} found its guest gone after a restart.` });
-      await this.#forget(box);
+    if (gone) {
+      this.#deps.log?.(`${describeBox(box)}: ${gone.log}`);
+      this.#event(box, "released", who, { backend: box.backendLabel, words: gone.words });
+      await this.#forget(box, gone.how);
       return null;
     }
     if (box.guest) {
@@ -4910,6 +4999,7 @@ export class Boxes {
     let waiting = 0;
     let resumed = 0;
     let guarded = 0;
+    const listed = new Map<string, ListedGuests>();
 
     await this.#dropLeftBehind().catch((error) => this.#deps.logError("sweep", error));
 
@@ -4929,7 +5019,7 @@ export class Boxes {
         if (box.state === "releasing") {
           resumed++;
           this.#deps.log?.(`Releasing ${describeBox(box)} again: its release had not finished.`);
-          await this.#chain(box.id, () => this.#finishRelease(box, undefined, { observeFirst: true }));
+          await this.#chain(box.id, () => this.#finishRelease(box, undefined, AFTER_RESTART));
           continue;
         }
         const { state, said } = await verdict(box.threadId);
@@ -4972,6 +5062,7 @@ export class Boxes {
         continue;
       }
       await this.#backendAnswered(backend.id);
+      listed.set(backend.id, listedGuests(held));
       // Read after held(): a guest there was claimed, so recorded, before.
       const records = (await this.all()).filter((box) => box.backend === backend.id);
       const byRef = new Map<string, BoxRecord[]>();
@@ -5042,6 +5133,9 @@ export class Boxes {
     }
 
     signal?.throwIfAborted();
+    const collected = await this.#collectDead(listed, signal);
+
+    signal?.throwIfAborted();
     await this.keepSpares();
 
     await this.#tellOfEnds(signal);
@@ -5053,7 +5147,51 @@ export class Boxes {
       const recordedGuests = new Set(boxes.flatMap((box) => (box.backend === backend.id && box.guest ? [box.guest.ref] : [])));
       await backend.maintain?.(signal, recordedGuests).catch((error) => this.#deps.logError(`maintain ${backend.id}`, error));
     }
-    return { released, leftovers, adopted, kept, ending: waiting, resumed, guarded };
+    return { released, leftovers, adopted, kept, ending: waiting, resumed, guarded, collected };
+  }
+
+  async #collectDead(listed: ReadonlyMap<string, ListedGuests>, signal?: AbortSignal): Promise<number> {
+    const dead = (await this.all()).filter(isDead);
+    const now = this.#now();
+    for (const box of dead) {
+      if (box.diedAt != null) continue;
+      await this.update(box, (current) => (isDead(current) && current.diedAt == null ? { diedAt: now } : {})).catch((error) => this.#deps.logError("sweep", error));
+    }
+    const due = dead.filter((box) => box.diedAt != null && now - box.diedAt >= COLLECT_AFTER_MS);
+    if (!due.length || !this.#statsCounted()) return 0;
+    let collected = 0;
+    for (const box of due) {
+      signal?.throwIfAborted();
+      if (this.#work.has(box.id) || this.#deps.snapshotsHeld?.(box.id)) continue;
+      try {
+        const why = await this.#collectedWhy(box, listed);
+        if (why === null) continue;
+        if ((await this.#release(box, why, byBbBox(why), { is: "collect", was: box.state, diedAt: box.diedAt! })) === null) collected++;
+      } catch (error) {
+        this.#deps.logError("sweep", error);
+      }
+    }
+    return collected;
+  }
+
+  async #collectedWhy(box: BoxRecord, listed: ReadonlyMap<string, ListedGuests>): Promise<string | null> {
+    const died = `collected ${COLLECT_AFTER_WORDS} after it ${deathWords(box)}`;
+    const backend = this.#deps.backends.get(box.backend);
+    if (!backend) return this.#deps.backends.inSettings?.(box.backend) === false ? `${died}, as its backend ${box.backendLabel} is no longer in ${PRODUCT}'s settings` : null;
+    const seen = listed.get(backend.id);
+    if (!seen || holdsSomething(box, seen)) return null;
+    if (box.guest && !(await this.#guestGoneNow(box, backend))) return null;
+    return `${died}, with nothing left on ${box.backendLabel}`;
+  }
+
+  #statsCounted(): boolean {
+    const events = this.#deps.events;
+    if (!events?.statsBackfilledAt || events.statsBackfilledAt() !== null) return true;
+    if (!this.#toldCollectionWaits) {
+      this.#toldCollectionWaits = true;
+      this.#deps.log?.(`Kept failed and gone boxes past ${COLLECT_AFTER_WORDS}: box stats have not yet counted the boxes recorded before them, so ${PRODUCT} removes them once they have.`);
+    }
+    return false;
   }
 
   #sweepReadFailed(error: unknown): null {
