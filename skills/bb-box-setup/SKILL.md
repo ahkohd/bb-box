@@ -112,7 +112,7 @@ reference file here. Read it when a step fails or the person asks why.
 | Command | What it changes |
 | --- | --- |
 | `bb box backend add <type> [--id <name>]` | A new backend, on unless `--off` |
-| `bb box backend set <id>` | A backend's fields, secrets, switch, name, warm boxes and the projects it is kept for |
+| `bb box backend set <id>` | A backend's fields, secrets, switch, name, warm boxes, the projects it is kept for and the kinds it offers |
 | `bb box backend remove <id> --yes` | Removes a backend, with its secrets. Refused while it has boxes |
 | `bb box backend host add\|set\|remove <id> <host>` | The hosts of a backend that has them, such as Tart's Macs |
 | `bb box kind set <kind>` | A kind's switch, sizes, default size, largest size and spares, or makes it the default kind |
@@ -136,6 +136,15 @@ They take these options:
   Ask which projects first: it is the person's choice, such as a work
   account kept for work. `bb box doctor` warns when none of its projects is
   still in BB.
+- `--field kinds=macos,macos-desktop,ios` makes a backend offer only those
+  kinds, and `--unset kinds` gives it every kind it can again. The next
+  backend in the list makes the others, even for the projects it is kept
+  for: a paid cloud account kept for a project's Macs, with its Linux from a
+  server of the person's own. Its spares of the others are released, and
+  its warm counts for them are kept but unused. A kind it cannot make is
+  refused, with the kinds it can. Ask which kinds first: it is the person's
+  choice. `bb box kind set <kind> --off` is different: it stops every
+  backend offering the kind.
 - `--check` saves nothing. It says what would change, lists the problems
   and runs the backend's checks.
 - `--revision n` saves only while the configuration is at revision `n`.
