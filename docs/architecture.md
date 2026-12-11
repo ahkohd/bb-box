@@ -797,13 +797,18 @@ rebuilt each night. A project can add a script on top.
   that instance's heartbeat, renewed every minute. Storage refuses an
   instance once it has stopped, so a run that ends after that cannot
   release the lock. Stopping therefore aborts the run, waits up to 5 s for
-  it to end, and then releases the lock itself if the run has not. A lock
+  it to end, and then releases the lock itself if the run has not. A
+  stopped rebuild records nothing, so the image does not count as failed
+  and the next run rebuilds it. After a stop, the instance starts no run
+  or single build. Rebuild now and Try again read the lock first, and
+  refuse with what holds it while another instance's run goes on. A lock
   whose heartbeat is 5 minutes old counts as ended, and the next run takes
   it. A single build (`bb box images build`) keeps a record of its own in
   the same storage, with the same owner and heartbeat, written before it
   makes a box. A run's first step lists the image boxes and builds left
   behind, then reads those records, and removes nothing while any single
-  build is live: a backend makes a box before it can say its name, so a
+  build is live, which it says in its result and its progress: a backend
+  makes a box before it can say its name, so a
   list of each build's boxes could miss one being made. Records of ended
   builds go at once, and their boxes at the next run with none live. A
   backend's image removal answers "already removed" for a box that is

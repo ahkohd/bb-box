@@ -30,8 +30,8 @@ come back to the browser: the page shows whether each is set.
 | `docker.hosts({ recheck? })` | each of your BB machines that could host boxes, with Docker as it answers, its image build and the fix for what stands in its way; `recheck` asks one machine again rather than taking what it said in the last minute |
 | `docker.host.set(hostId, enabled, operation?)` | Docker on one of your BB machines added or turned on, with its images, and its receipt with an operation ID |
 | `images.list` | the standard images bb-box rebuilds, each with its build and age, why it is due, and what its last rebuild did |
-| `images.progress` | the rebuild going on, or the last one, image by image; and every failed rebuild: each standard image whose last rebuild failed, on a backend that is on, and each project image's failed build |
-| `images.refresh` | starts a rebuild of what is due, as the night does; one going on is not doubled |
+| `images.progress` | the rebuild going on, or the last one, image by image, with the clean-up it left for a later run; the image run lock and single builds, when another instance holds the lock or a single build goes on; and every failed rebuild: each standard image whose last rebuild failed, on a backend that is on, and each project image's failed build |
+| `images.refresh` | starts a rebuild of what is due, as the night does; one going on, in this instance or another, is not doubled |
 | `images.build(image)` | starts a rebuild of one standard image alone, due or not, as `bb box images build` does, with its progress; refused while a run goes on |
 | `images` | the projects' images, with their projects' names, their builds and their failed builds |
 
@@ -380,7 +380,7 @@ overview, dimmed, until the person leaves BB Box's settings.
   and a row for each standard image: its kind on its backend, and one state
   line. While a rebuild runs, or after one, the line is what the run did to
   it: Next, Rebuilding with its step, Rebuilt, Waits with why, Failed with
-  why, Skipped, Not started. Otherwise it is its last rebuild's failure or
+  why, Stopped, Skipped, Not started. Otherwise it is its last rebuild's failure or
   wait, why it is due, or Up to date, with its build and age and its name
   for `bb box images build`. A row whose last rebuild failed has Try again,
   which rebuilds that image alone, even when nothing it is built from has
@@ -388,7 +388,15 @@ overview, dimmed, until the person leaves BB Box's settings.
 - **Rebuild what is due**: "Rebuild 2 images", which starts the night's
   rebuild. While it runs, a bar shows how far it is, image by image and step
   by step, and it goes on if the person leaves. A run going on is not
-  doubled: the button's refusal says why.
+  doubled, in this instance or another: the button's refusal says why.
+- **Image run lock**: above Rebuild what is due, while another instance's
+  run holds the lock or a single build goes on. It says which run or build,
+  by which instance, since when, and when it counts as ended, as `bb box
+  doctor` does. Once one has ended, its line is in the warning tone, with
+  its fix under it. This instance's own run is not repeated there.
+- Under Rebuild what is due, when a run left the boxes of ended runs for a
+  later run because a single build went on, a line says so: "The last
+  rebuild left ... for a later run, as a single build goes on: ...".
 - **Projects' images**: a row each, with its name, its projects' names, its
   kinds and its builds on one state line, "When it is built ahead", a menu
   that acts at once (Built when used often, Always built ahead, Run at each

@@ -268,13 +268,15 @@ run is refused while a run in another instance of BB Box holds the lock, and
 says which run holds it, since when, and when that instance was last heard
 from. A lock that its instance has not renewed for 5 minutes counts as
 ended, and the next run takes it. Stopping or reloading BB Box ends its run
-and releases its lock. `bb box doctor`'s Image run lock line says who holds
-the lock, when they were last heard from, and when the lock counts as ended.
+and releases its lock. The image that run was rebuilding keeps its old
+build and does not count as failed, so the next run rebuilds it. `bb box
+doctor`'s Image run lock line, and the Images page, say who holds the lock,
+when they were last heard from, and when the lock counts as ended.
 
 A single build, `bb box images build <name>`, keeps a record in the same way,
 renewed every minute. While any single build goes on, in any instance, a run
-leaves the image boxes and builds that runs and builds left, and says so; a
-later run removes them. A single build not heard from for 5 minutes counts as
+leaves the image boxes and builds that runs and builds left, and says so in a
+`clean-up: skipped` line of its result; a later run removes them. A single build not heard from for 5 minutes counts as
 ended. The Image run lock line lists single builds too. When a build's own
 box is gone as it cleans up, the build says it was already removed.
 
