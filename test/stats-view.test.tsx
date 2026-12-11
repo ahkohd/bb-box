@@ -258,6 +258,7 @@ test("grouped by backend, the table lists each backend's charges not shared to a
     return found as HTMLElement;
   });
   expect(within(block).getByRole("heading", { name: "Charges not shared to any box" })).toBeTruthy();
+  expect(block.textContent).toContain("A backend's cost in the table and its line here make up its estimated bill.");
   const lines = Array.from(block.querySelectorAll("dl > div")).map((line) => [line.querySelector("dt")!.textContent, line.querySelector("dd")!.textContent]);
   expect(lines).toEqual([
     ["A cloud (cloud:a)", "\u20ac0.84"],
@@ -265,6 +266,29 @@ test("grouped by backend, the table lists each backend's charges not shared to a
   ]);
   expect(within(screen.getByRole("table")).getAllByRole("row")).toHaveLength(2);
   expect(figure("Boxes made")).toContain("5");
+});
+
+const WINDOW_WIDTH_VARIANT = /^(?:max-)?(?:sm|md|lg|xl|2xl):/;
+
+function classesIn(root: Element): string[] {
+  return [root, ...Array.from(root.querySelectorAll("*"))].flatMap((each) => (each.getAttribute("class") ?? "").split(/\s+/).filter(Boolean));
+}
+
+test("the Stats view lays out by its own width, not the window's, so a narrow panel in a wide window wraps its table rows (#1571)", async () => {
+  page((ask) => {
+    const plain = answer(ask);
+    const cost = [{ currency: "USD", amount: 1.2, estimated: true }];
+    return { ...plain, holders: plain.holders.map((each) => (each.holder === "threads" ? { ...each, totals: { ...each.totals, cost }, groups: each.groups!.map((row) => ({ ...row, totals: { ...row.totals, cost } })) } : each)) };
+  });
+  await screen.findByRole("table");
+  await choose("Group by", "Backend");
+  await waitFor(() => expect(within(screen.getByRole("table")).getAllByRole("columnheader").at(-1)!.textContent).toBe("Cost"));
+  const view = document.querySelector("[data-stats]")!;
+  expect(view.classList.contains("@container")).toBe(true);
+  expect(classesIn(view).filter((each) => WINDOW_WIDTH_VARIANT.test(each))).toEqual([]);
+  const row = within(screen.getByRole("table")).getAllByRole("row")[1]!;
+  expect(row.closest("[class~='@container']")).toBe(view);
+  expect(row.className.split(" ")).toEqual(expect.arrayContaining(["@max-2xl:flex", "@max-2xl:flex-wrap"]));
 });
 
 test("Stats says when there is no history yet, says what went wrong when stats do not load, and reads again (115)", async () => {

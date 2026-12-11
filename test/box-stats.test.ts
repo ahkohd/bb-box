@@ -737,6 +737,31 @@ test("the Box stats check gives the cap with thousands separators, as the code s
   assert.match(log.checks().find((each) => each.id === "box-stats")!.detail, /^0 box lives and 0 stretches of running time, at most 19,181 lives\. /);
 });
 
+test("the Box stats check says how many lives with no known backend ran in the last 30 days, and for how many box hours, counting only running time, and nothing when none ran (#1571)", () => {
+  const day = 24 * 60 * 60_000;
+  const hour = 60 * 60_000;
+  const now = 100 * day;
+  const firstDay = now - 29 * day;
+  const noBackend: BoxFacts = { kind: "linux", os: "linux", thread: THREAD, project: null, from: "cold" };
+  const { files } = opened();
+  const log = new BoxLogStore({ file: files.log, now: () => now, timeZone: () => "UTC" });
+  const detail = () => log.checks().find((each) => each.id === "box-stats")!.detail;
+  const lived = (box: string, from: number, to: number | null, facts: BoxFacts) => {
+    log.record(event(box, from, "made", { power: "running", facts }));
+    if (to !== null) log.record(event(box, to, "released", { power: "none" }));
+  };
+  lived("bxknown", now - 5 * day, now - 5 * day + 3 * hour, MADE_FACTS);
+  lived("bxbefore", firstDay - 3 * hour, firstDay - hour, noBackend);
+  assert.doesNotMatch(detail(), /known backend/, "a known backend, and lives before the 30 days, say nothing");
+  lived("bxacross", firstDay - hour, firstDay + 2 * hour, noBackend);
+  lived("bxrunning", now - hour / 2, null, noBackend);
+  const billedWhileItExists: BoxFacts = { ...noBackend, price: { is: "priced", perHour: 1, currency: "USD", bills: "existing", rounds: "minute" } };
+  log.record(event("bxstopped", now - 10 * hour, "made", { power: "running", facts: billedWhileItExists }));
+  log.record(event("bxstopped", now - 9 * hour, "stopped", { power: "stopped" }));
+  log.record(event("bxstopped", now - 4 * hour, "released", { power: "none" }));
+  assert.match(detail(), / In the last 30 days, 3 box lives with no known backend ran for 3\.5 box hours, so box stats show them under "Not known"\.$/);
+});
+
 test("when the file is full, the box log folds old lives into months before it prunes events (115)", () => {
   const day = 24 * 60 * 60_000;
   let now = 500 * day;

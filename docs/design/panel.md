@@ -792,8 +792,8 @@ From the top:
 3. Thread boxes, Your machines and Spares, a switch above the totals. The
    holders are never added together. It changes what is shown without asking
    again.
-4. The figures, in a card split by borders, two to a row at 360 px and three
-   on wider pages: Boxes made (where they came from under it), Box hours,
+4. The figures, in a card split by borders, two to a row where the view is
+   under 672 px wide, as in a 360 px panel, and three where it is wider: Boxes made (where they came from under it), Box hours,
    Most at once, Median time to ready (new boxes, then from a spare), Failed
    (which steps) and, only when the JSON's `cost` has an entry, Estimated
    cost.
@@ -816,8 +816,10 @@ From the top:
    and snapshot storage.
 7. A table by group, "By OS" by default, with Group by to choose OS, kind,
    backend, project, size, thread or model. Its columns are the figures'.
-   Under 640 px each row wraps: the group's name on its own line, then each
-   figure with its name.
+   Where the view is under 672 px wide, each row wraps: the group's name on
+   its own line, then each figure with its name. The view's own width
+   decides, through a container query, not the window's: a 360 px panel in a
+   wide window wraps too.
 
 Empty, loading and error states are the panel's own: "Reading box stats…"
 with a skeleton, "No box stats yet" before the first box, "No thread had a box
