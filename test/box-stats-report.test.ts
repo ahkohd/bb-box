@@ -399,3 +399,44 @@ test("the text leaves out periods and holders with no boxes and says so, and cal
   assert.match(statsText(none), /^No boxes were made or ran in these dates\.$/m);
   assert.doesNotMatch(statsText(none), /left out|Most running at once/);
 });
+
+test("each holder has totals by group over the whole dates, for the Stats view's table, holding only the groups inside them (115)", async () => {
+  const w = world();
+  madeAndEnded(w, "bxbefore", "2026-11-20T10:00:00Z", { os: "windows" });
+  madeAndEnded(w, "bxone", "2026-12-02T10:00:00Z");
+  madeAndEnded(w, "bxtwo", "2026-12-05T10:00:00Z");
+  madeAndEnded(w, "bxmac", "2026-12-05T12:00:00Z", { os: "macos" });
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  const report = await boxStats(sourcesOf(w), { since: "2026-12-01", until: "2026-12-10", by: "day", group: "os" });
+  const groups = threads(report).groups!.map((group) => [group.key, group.label, group.totals.made, group.totals.boxHours]);
+  assert.deepEqual(groups, [
+    ["linux", "Linux", 2, 2],
+    ["macos", "macOS", 1, 1],
+  ]);
+  assert.equal(threads(report).groups![0]!.totals.ready.cold!.medianSeconds, 30, "a group's median time to ready is over the whole dates");
+  assert.equal((await boxStats(sourcesOf(w), { since: "2026-12-01", until: "2026-12-10" })).holders[0]!.groups, undefined, "no groups without --group");
+  const byThread = await boxStats(sourcesOf(w), { since: "2026-12-01", until: "2026-12-10", group: "thread" });
+  assert.deepEqual(threads(byThread).groups!.map((group) => group.label), ["Fix the build"], "threads are named by their titles");
+});
+
+test("the stats JSON lists the backends, OSes and projects that stats know, as people see them, for the Stats view's filters (115)", async () => {
+  const w = world();
+  madeAndEnded(w, "bxone", "2026-12-09T10:00:00Z", { backend: "docker-1" });
+  madeAndEnded(w, "bxmac", "2026-12-09T11:00:00Z", { backend: "removed-1", os: "macos", project: "prj_gone" });
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  const report = await boxStats(sourcesOf(w), { since: "2026-12-10" });
+  assert.deepEqual(report.choices, {
+    backends: [
+      { id: "docker-1", label: "Docker on build-1" },
+      { id: "removed-1", label: "removed-1" },
+    ],
+    systems: [
+      { id: "linux", label: "Linux" },
+      { id: "macos", label: "macOS" },
+    ],
+    projects: [
+      { id: "prj_one", label: "Garden" },
+      { id: "prj_gone", label: "prj_gone" },
+    ],
+  });
+});
