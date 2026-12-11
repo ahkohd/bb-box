@@ -826,12 +826,12 @@ test("the doctor says which run holds the image lock, since when, by which insta
   await building(gate, run);
   const taken = (await lockOf(shared))!;
   const owner = taken.owner!;
-  assert.deepEqual(await lockCheck(running.job), { id: "images.lock", name: "Image run lock", status: "ok", detail: `A rebuild of proxmox-lxc/9100 by this instance of BB Box, ${owner}, has held it since 2026-10-03 02:00:00 UTC.`, fix: null });
+  assert.deepEqual(await lockCheck(running.job), { id: "images.lock", name: "Image run lock", status: "ok", detail: `A rebuild of proxmox-lxc/9100 by this instance of BB Box, ${owner}, has held the lock since 2026-10-03 02:00:00 UTC.`, fix: null });
   assert.deepEqual(await lockCheck(other.job), {
     id: "images.lock",
     name: "Image run lock",
     status: "ok",
-    detail: `A rebuild of proxmox-lxc/9100 by another instance of BB Box, ${owner}, has held it since 2026-10-03 02:00:00 UTC. It was last heard from at 2026-10-03 02:00:00 UTC, and counts as ended if it is not heard from by 2026-10-03 02:05:00 UTC.`,
+    detail: `A rebuild of proxmox-lxc/9100 by another instance of BB Box, ${owner}, has held the lock since 2026-10-03 02:00:00 UTC. It was last heard from at 2026-10-03 02:00:00 UTC, and counts as ended if it is not heard from by 2026-10-03 02:05:00 UTC.`,
     fix: null,
   });
   gate.open();
@@ -842,7 +842,7 @@ test("the doctor says which run holds the image lock, since when, by which insta
     id: "images.lock",
     name: "Image run lock",
     status: "warn",
-    detail: `A rebuild of proxmox-lxc/9100 by this instance of BB Box, ${owner}, has held it since 2026-10-03 02:00:00 UTC. That run has ended, but its lock stayed. The next run takes the lock and removes the boxes that run left.`,
+    detail: `A rebuild of proxmox-lxc/9100 by this instance of BB Box, ${owner}, has held the lock since 2026-10-03 02:00:00 UTC. That run has ended, but its lock stayed. The next run removes the boxes of what has ended.`,
     fix: "Run bb box images refresh.",
   });
 
@@ -852,7 +852,181 @@ test("the doctor says which run holds the image lock, since when, by which insta
     id: "images.lock",
     name: "Image run lock",
     status: "warn",
-    detail: "A refresh after a BB update by another instance of BB Box, 0a1b2c3d, has held it since 2026-10-03 02:00:00 UTC. It was last heard from at 2026-10-03 02:01:00 UTC, so it has counted as ended since 2026-10-03 02:06:00 UTC. The next run takes the lock and removes the boxes that run left.",
+    detail: "A refresh after a BB update by another instance of BB Box, 0a1b2c3d, has held the lock since 2026-10-03 02:00:00 UTC. It was last heard from at 2026-10-03 02:01:00 UTC, so it has counted as ended since 2026-10-03 02:06:00 UTC. The next run removes the boxes of what has ended.",
     fix: "Run bb box images refresh.",
   });
+});
+
+const aSingleBuild = () => backend("proxmox-lxc", [build("9100", "linux", record(1))], { boxes: ["9101-build"] });
+const notStopped = () => new AbortController().signal;
+const singleBuildKeys = (storage: BackendStorage) => storage.list("images/builds/");
+
+test("a refresh leaves the boxes of a single build that goes on in its instance, and the build ends well", async (t: TestContext) => {
+  const lxc = aSingleBuild();
+  const shared = new MemoryStorage();
+  const gate = heldOpen();
+  t.after(gate.open);
+  const { job } = jobs([lxc.backend], { storage: shared, gate: gate.wait });
+  const single = job.build("proxmox-lxc/9100", { signal: notStopped() });
+  await building(gate, single);
+  const lines: string[] = [];
+  await job.refreshAll({ log: (line) => void lines.push(line) });
+  assert.deepEqual(lxc.removed, [], "the build's box stays");
+  assert.ok(
+    lines.some((line) => /^leaving proxmox-lxc\/9101-build for a later run, as a single build goes on: proxmox-lxc\/9100 by this instance of BB Box, [0-9a-f]{8}, since 2026-10-03 02:00:00 UTC$/.test(line)),
+    lines.join("\n"),
+  );
+  const [key] = await singleBuildKeys(shared);
+  const record = await shared.get(key!);
+  gate.open();
+  assert.equal((await single).ok, true);
+  assert.deepEqual(await singleBuildKeys(shared), [], "the build's record went as it ended");
+
+  await shared.set(key!, record);
+  await job.refreshAll();
+  assert.deepEqual(lxc.removed, ["9101-build"], "a record this instance left after its build ended does not keep the box");
+});
+
+test("a refresh lists the boxes it may remove before it looks for single builds, so a build that starts meanwhile keeps its box", async (t: TestContext) => {
+  const boxes: string[] = [];
+  const lxc = backend("proxmox-lxc", [build("9100", "linux", record(1))], { boxes });
+  const listing = heldOpen();
+  const listed = lxc.backend.images!.list;
+  let first = true;
+  lxc.backend.images!.list = async (signal) => {
+    if (first) {
+      first = false;
+      await listing.wait(signal!);
+    }
+    return listed(signal);
+  };
+  const gate = heldOpen();
+  t.after(gate.open);
+  const makesItsBox = (signal: AbortSignal) => {
+    boxes.push("9101-build");
+    return gate.wait(signal);
+  };
+  const { job } = jobs([lxc.backend], { gate: makesItsBox });
+  const run = job.refreshAll();
+  await listing.reached;
+  const single = job.build("proxmox-lxc/9100", { signal: notStopped() });
+  await building(gate, single);
+  listing.open();
+  await run;
+  assert.deepEqual(lxc.removed, []);
+  gate.open();
+  await single;
+});
+
+test("a refresh in another instance leaves a live single build's boxes, and removes them once that build has not been heard from for 5 minutes", async (t: TestContext) => {
+  const lxc = aSingleBuild();
+  const shared = new MemoryStorage();
+  const clock = { now: NOW };
+  const gate = heldOpen();
+  t.after(gate.open);
+  const builder = jobs([lxc.backend], { storage: shared, gate: gate.wait, clock });
+  const refreshing = jobs([lxc.backend], { storage: shared, clock });
+  const single = builder.job.build("proxmox-lxc/9100", { signal: notStopped() });
+  await building(gate, single);
+  await refreshing.job.refreshAll();
+  assert.deepEqual(lxc.removed, [], "the live build's box stays");
+  clock.now += 5 * 60_000;
+  await refreshing.job.refreshAll();
+  assert.deepEqual(lxc.removed, ["9101-build"], "the box of a build not heard from for 5 minutes goes");
+  assert.deepEqual(await singleBuildKeys(shared), [], "and so does its record");
+  gate.open();
+  await single;
+});
+
+test("a single build renews its record every minute, so a refresh in another instance leaves its boxes for as long as it goes on", async (t: TestContext) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const lxc = aSingleBuild();
+  const shared = new WatchedStorage();
+  const clock = { now: NOW };
+  const gate = heldOpen();
+  t.after(gate.open);
+  const builder = jobs([lxc.backend], { storage: shared, gate: gate.wait, clock });
+  const refreshing = jobs([lxc.backend], { storage: shared, clock });
+  const single = builder.job.build("proxmox-lxc/9100", { signal: notStopped() });
+  await building(gate, single);
+  const [key] = await singleBuildKeys(shared);
+  for (let minute = 1; minute <= 10; minute++) {
+    clock.now += 60_000;
+    const beat = shared.written(key!, (record) => (record as { beat?: number }).beat === clock.now);
+    t.mock.timers.tick(60_000);
+    await beat;
+  }
+  await refreshing.job.refreshAll();
+  assert.deepEqual(lxc.removed, []);
+  gate.open();
+  await single;
+});
+
+test("stopping BB Box stops a single build and ends its record", async () => {
+  const lxc = aSingleBuild();
+  const shared = new MemoryStorage();
+  const gate = heldOpen({ endsOnStop: true });
+  const { job } = jobs([lxc.backend], { storage: shared, gate: gate.wait });
+  const single = job.build("proxmox-lxc/9100", { signal: notStopped() });
+  await building(gate, single);
+  await job.stop();
+  await assert.rejects(single, /BB Box is stopping/);
+  assert.deepEqual(await singleBuildKeys(shared), []);
+});
+
+test("a single build that does not end within 5 s of a stop: stop ends its record", async (t: TestContext) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const shared = new MemoryStorage();
+  const gate = heldOpen();
+  t.after(gate.open);
+  const { job } = jobs([aSingleBuild().backend], { storage: shared, gate: gate.wait });
+  const single = job.build("proxmox-lxc/9100", { signal: notStopped() });
+  await building(gate, single);
+  await stopAfterItsWait(t, job);
+  assert.deepEqual(await singleBuildKeys(shared), []);
+  gate.open();
+  await single;
+});
+
+test("a single build stopped before it writes its record never writes it", async () => {
+  const shared = new WatchedStorage();
+  const { job, refreshed } = jobs([aSingleBuild().backend], { storage: shared });
+  const single = job.build("proxmox-lxc/9100", { signal: notStopped() });
+  await job.stop();
+  await assert.rejects(single, /BB Box is stopping/);
+  assert.deepEqual(shared.writes, []);
+  assert.deepEqual(refreshed, [], "and builds nothing");
+});
+
+test("the doctor's image lock check lists live single builds, and warns of one not heard from for 5 minutes", async (t: TestContext) => {
+  const lxc = aSingleBuild();
+  const shared = new MemoryStorage();
+  const clock = { now: NOW };
+  const gate = heldOpen();
+  t.after(gate.open);
+  const builder = jobs([lxc.backend], { storage: shared, gate: gate.wait, clock });
+  const other = jobs([lxc.backend], { storage: shared, clock });
+  const lockCheck = async (job: ImageJobs) => (await job.checks()).find((check) => check.id === "images.lock");
+  const single = builder.job.build("proxmox-lxc/9100", { signal: notStopped() });
+  await building(gate, single);
+  const [key] = await singleBuildKeys(shared);
+  const owner = (await shared.get<{ owner: string }>(key!))!.owner;
+  assert.deepEqual(await lockCheck(builder.job), { id: "images.lock", name: "Image run lock", status: "ok", detail: `A single build of proxmox-lxc/9100 by this instance of BB Box, ${owner}, has gone on since 2026-10-03 02:00:00 UTC.`, fix: null });
+  assert.deepEqual(await lockCheck(other.job), {
+    id: "images.lock",
+    name: "Image run lock",
+    status: "ok",
+    detail: `A single build of proxmox-lxc/9100 by another instance of BB Box, ${owner}, has gone on since 2026-10-03 02:00:00 UTC. It was last heard from at 2026-10-03 02:00:00 UTC, and counts as ended if it is not heard from by 2026-10-03 02:05:00 UTC.`,
+    fix: null,
+  });
+  clock.now += 5 * 60_000;
+  assert.deepEqual(await lockCheck(other.job), {
+    id: "images.lock",
+    name: "Image run lock",
+    status: "warn",
+    detail: `A single build of proxmox-lxc/9100 by another instance of BB Box, ${owner}, has gone on since 2026-10-03 02:00:00 UTC. It was last heard from at 2026-10-03 02:00:00 UTC, so it has counted as ended since 2026-10-03 02:05:00 UTC. The next run removes the boxes of what has ended.`,
+    fix: "Run bb box images refresh.",
+  });
+  gate.open();
+  await single;
 });

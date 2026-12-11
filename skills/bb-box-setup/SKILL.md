@@ -271,6 +271,13 @@ ended, and the next run takes it. Stopping or reloading BB Box ends its run
 and releases its lock. `bb box doctor`'s Image run lock line says who holds
 the lock, when they were last heard from, and when the lock counts as ended.
 
+A single build, `bb box images build <name>`, keeps a record in the same way,
+renewed every minute. While any single build goes on, in any instance, a run
+leaves the image boxes and builds that runs and builds left, and says so; a
+later run removes them. A single build not heard from for 5 minutes counts as
+ended. The Image run lock line lists single builds too. When a build's own
+box is gone as it cleans up, the build says it was already removed.
+
 `bb box images versions` says what each tool's pin is for: the oldest
 version a Linux build takes, and the version Windows images and the pool's
 Macs install as it is. It also says which versions the standard images

@@ -34,6 +34,7 @@ const DUE_EARLY_AS_A_NIGHTS_BUILD_ENDS_AFTER_ITS_RUN_STARTS_MS = 12 * 60 * 60_00
 const STATE = "images/state/";
 const LAST_RUN = "images/last-run";
 const LOCK = "images/lock";
+const BUILDS = "images/builds/";
 const BB_UPDATE = "images/bb-update";
 /**
  * After BB's server gives another build of BB's app, as after a BB update, the images that carry the old one are
@@ -42,12 +43,20 @@ const BB_UPDATE = "images/bb-update";
  */
 export const BB_UPDATE_DELAY_MS = 15 * 60_000;
 
-interface ImageLock {
+interface Heard {
   readonly at: number;
   readonly owner?: string;
   readonly beat?: number;
+}
+
+interface ImageLock extends Heard {
   readonly only?: "bb-app";
   readonly image?: string;
+}
+
+interface SingleBuild extends Heard {
+  readonly owner: string;
+  readonly image: string;
 }
 
 function utc(at: number): string {
@@ -58,11 +67,11 @@ function lockRunWords(lock: ImageLock): string {
   return lock.image ? `A rebuild of ${lock.image}` : lock.only === "bb-app" ? "A refresh after a BB update" : "A rebuild";
 }
 
-function lastBeat(lock: ImageLock): number {
+function lastBeat(lock: Heard): number {
   return lock.beat ?? lock.at;
 }
 
-function instanceWords(lock: ImageLock, whose: "this" | "another"): string {
+function instanceWords(lock: Heard, whose: "this" | "another"): string {
   return `${whose} instance of ${PRODUCT}${lock.owner ? `, ${lock.owner},` : ""}`;
 }
 
@@ -229,7 +238,8 @@ export class ImageJobs {
   #running: { readonly started: number; readonly done: Promise<RunResult>; readonly stop: AbortController; readonly only?: "bb-app" } | null = null;
   #progress: RunProgress | null = null;
   readonly #instance = randomBytes(4).toString("hex");
-  #beat: ReturnType<typeof setInterval> | null = null;
+  readonly #beats = new Map<string, ReturnType<typeof setInterval>>();
+  readonly #builds = new Map<string, { readonly done: Promise<unknown>; readonly stop: AbortController }>();
 
   constructor(deps: ImageJobsDeps) {
     this.#deps = deps;
@@ -475,47 +485,96 @@ export class ImageJobs {
     return { started: true, message: null };
   }
 
-  /** Stops a run: the image being refreshed fails, its old build stays, and no other starts. */
+  /** Stops a run and each single build: the image being refreshed fails, its old build stays, and no other starts. */
   async stop(): Promise<void> {
+    const stopping = new Error(`${PRODUCT} is stopping.`);
     const running = this.#running;
-    running?.stop.abort(new Error(`${PRODUCT} is stopping.`));
-    this.#stopBeat();
-    if (running) await within(running.done.catch(() => null), STOPPED_RUN_END_WAIT_MS);
-    await this.#release();
+    const builds = [...this.#builds.entries()];
+    running?.stop.abort(stopping);
+    for (const [, build] of builds) build.stop.abort(stopping);
+    for (const key of [...this.#beats.keys()]) this.#stopBeat(key);
+    const jobs = [...(running ? [running.done] : []), ...builds.map(([, build]) => build.done)];
+    if (jobs.length) await within(Promise.allSettled(jobs), STOPPED_RUN_END_WAIT_MS);
+    for (const key of [LOCK, ...builds.map(([key]) => key)]) await this.#release(key);
   }
 
-  #whose(lock: ImageLock): "this" | "another" {
-    return lock.owner === this.#instance ? "this" : "another";
+  #whose(heard: Heard): "this" | "another" {
+    return heard.owner === this.#instance ? "this" : "another";
+  }
+
+  #heardWithin(heard: Heard): boolean {
+    return this.#now() - lastBeat(heard) < LOCK_STALE_MS;
   }
 
   #heldElsewhere(lock: ImageLock): boolean {
-    return lock.owner !== this.#instance && this.#now() - lastBeat(lock) < LOCK_STALE_MS;
+    return lock.owner !== this.#instance && this.#heardWithin(lock);
   }
 
-  #startBeat(): void {
-    const beat = setInterval(() => void this.#renew(beat), LOCK_BEAT_MS);
+  #buildLive(key: string, build: SingleBuild): boolean {
+    return build.owner === this.#instance ? this.#builds.has(key) : this.#heardWithin(build);
+  }
+
+  async #singleBuilds(): Promise<{ readonly key: string; readonly build: SingleBuild; readonly live: boolean }[]> {
+    const found: { key: string; build: SingleBuild; live: boolean }[] = [];
+    for (const key of await this.#deps.storage.list(BUILDS)) {
+      const build = await this.#deps.storage.get<SingleBuild>(key);
+      if (build) found.push({ key, build, live: this.#buildLive(key, build) });
+    }
+    return found.sort((a, b) => a.build.at - b.build.at);
+  }
+
+  #startBeat(key: string): void {
+    const beat = setInterval(() => void this.#renew(key, beat), LOCK_BEAT_MS);
     beat.unref?.();
-    this.#beat = beat;
+    this.#beats.set(key, beat);
   }
 
-  #stopBeat(): void {
-    if (this.#beat) clearInterval(this.#beat);
-    this.#beat = null;
+  #stopBeat(key: string): void {
+    clearInterval(this.#beats.get(key));
+    this.#beats.delete(key);
   }
 
-  async #renew(beat: ReturnType<typeof setInterval>): Promise<void> {
+  async #renew(key: string, beat: ReturnType<typeof setInterval>): Promise<void> {
     try {
-      const lock = await this.#deps.storage.get<ImageLock>(LOCK);
-      if (lock?.owner !== this.#instance || this.#beat !== beat) return;
-      await this.#deps.storage.set(LOCK, { ...lock, beat: this.#now() } satisfies ImageLock);
+      const heard = await this.#deps.storage.get<Heard>(key);
+      if (heard?.owner !== this.#instance || this.#beats.get(key) !== beat) return;
+      await this.#deps.storage.set(key, { ...heard, beat: this.#now() } satisfies Heard);
     } catch (error) {
-      this.#deps.log?.(`images: could not renew the image lock: ${error instanceof Error ? error.message : String(error)}`);
+      this.#deps.log?.(`images: could not renew ${key}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
-  async #release(): Promise<void> {
-    const lock = await this.#deps.storage.get<ImageLock>(LOCK);
-    if (lock?.owner === this.#instance) await this.#deps.storage.delete(LOCK);
+  async #release(key: string): Promise<void> {
+    const heard = await this.#deps.storage.get<Heard>(key);
+    if (heard?.owner === this.#instance) await this.#deps.storage.delete(key);
+  }
+
+  #buildWords(build: SingleBuild): string {
+    return `${build.image} by ${instanceWords(build, this.#whose(build))} since ${utc(build.at)}`;
+  }
+
+  async #cleanUpEndedJobs(say: (line: string) => void, signal: AbortSignal): Promise<void> {
+    const left: { backend: Backend; refs: string[] }[] = [];
+    for (const backend of this.#deps.backends()) {
+      if (!backend.images) continue;
+      const listed = await backend.images.list(signal).catch(() => ({ boxes: [] as string[], builds: [] as ImageBuild[] }));
+      const refs = [...listed.boxes, ...listed.builds.filter((build) => !build.current && build.image === "standard").map((build) => build.ref)];
+      if (refs.length) left.push({ backend, refs });
+    }
+    const builds = await this.#singleBuilds();
+    for (const { key } of builds.filter((one) => !one.live)) await this.#deps.storage.delete(key);
+    const live = builds.filter((one) => one.live);
+    if (live.length) {
+      const names = left.flatMap(({ backend, refs }) => refs.map((ref) => `${backend.id}/${ref}`));
+      if (names.length) say(`leaving ${names.join(", ")} for a later run, as ${live.length === 1 ? "a single build goes" : "single builds go"} on: ${live.map(({ build }) => this.#buildWords(build)).join("; ")}`);
+      return;
+    }
+    for (const { backend, refs } of left) {
+      for (const ref of refs) {
+        say(`removing ${backend.id}/${ref}, left by a run or single build that did not end`);
+        await backend.images!.remove(ref, signal).catch((error: unknown) => say(`could not remove ${backend.id}/${ref}: ${error instanceof Error ? error.message : String(error)}`));
+      }
+    }
   }
 
   #refusal(lock: ImageLock): string {
@@ -535,23 +594,13 @@ export class ImageJobs {
     if (signal.aborted) return { ok: false, lines: [{ name: "images", outcome: "not started", detail: "the run was stopped" }], seconds: 0 };
     if (lock) say(`${lockRunWords(lock)} by ${instanceWords(lock, this.#whose(lock))} held the image lock from ${utc(lock.at)}, and was last heard from at ${utc(lastBeat(lock))}. This run takes the lock.`);
     await this.#deps.storage.set(LOCK, { at: started, owner: this.#instance, beat: started, ...(options.only ? { only: options.only } : {}), ...(options.image ? { image: options.image } : {}) } satisfies ImageLock);
-    this.#startBeat();
+    this.#startBeat(LOCK);
     const lines: RunLine[] = [];
     try {
       // Image boxes and refresh builds left by a run or a bake that did not end, while no bake makes any.
       const bakes = this.#deps.bakes;
       const alone = (work: () => Promise<void>) => (bakes ? bakes.exclusive(work) : work());
-      await alone(async () => {
-        for (const backend of this.#deps.backends()) {
-          if (!backend.images) continue;
-          const left = await backend.images.list(signal).catch(() => ({ boxes: [] as string[], builds: [] as ImageBuild[] }));
-          const refs = [...left.boxes, ...left.builds.filter((build) => !build.current && build.image === "standard").map((build) => build.ref)];
-          for (const ref of refs) {
-            say(`removing ${backend.id}/${ref}, left by a run that did not end`);
-            await backend.images.remove(ref, signal).catch((error: unknown) => say(`could not remove ${backend.id}/${ref}: ${error instanceof Error ? error.message : String(error)}`));
-          }
-        }
-      });
+      await alone(() => this.#cleanUpEndedJobs(say, signal));
       const versions = await (this.#deps.versions ?? resolveVersions)(this.#deps.setup, { pinned: !!options.pinned, signal }).catch(() => null);
       const app = await this.#deps.facts.bbApp(signal).catch(() => null);
       const views = await this.list(signal);
@@ -627,8 +676,8 @@ export class ImageJobs {
       if (this.#progress) this.#setProgress({ ...this.#progress, ended: this.#now() });
       return { ok, lines, seconds: Math.round((this.#now() - started) / 1000) };
     } finally {
-      this.#stopBeat();
-      await this.#release().catch((error: unknown) => this.#deps.log?.(`images: could not release the image lock: ${error instanceof Error ? error.message : String(error)}`));
+      this.#stopBeat(LOCK);
+      await this.#release(LOCK).catch((error: unknown) => this.#deps.log?.(`images: could not release the image lock: ${error instanceof Error ? error.message : String(error)}`));
       // A run that threw ends too: what it did not reach did not start.
       const progress = this.#progress;
       if (progress && progress.ended === null) {
@@ -667,6 +716,18 @@ export class ImageJobs {
 
   /** Rebuilds one image now, due or not, and whatever its last rebuild did: `bb box images build <name>`. */
   async build(name: string, options: { pinned?: boolean; try?: boolean; signal: AbortSignal; log?: (line: string) => void }): Promise<RefreshResult> {
+    const key = `${BUILDS}${randomBytes(4).toString("hex")}`;
+    const stop = new AbortController();
+    const done = this.#buildAsKnown(key, name, { ...options, signal: AbortSignal.any([options.signal, stop.signal]) });
+    this.#builds.set(key, { done, stop });
+    try {
+      return await done;
+    } finally {
+      this.#builds.delete(key);
+    }
+  }
+
+  async #buildAsKnown(key: string, name: string, options: { pinned?: boolean; try?: boolean; signal: AbortSignal; log?: (line: string) => void }): Promise<RefreshResult> {
     const views = await this.list(options.signal);
     const view = views.find((candidate) => candidate.name === name);
     if (!view) throw new Error(`There is no image ${name}. bb box images list names them: ${views.map((other) => other.name).join(", ") || "none"}.`);
@@ -674,24 +735,43 @@ export class ImageJobs {
     const pins = await this.#deps.facts.pins(pinSet(view.build.kind)).catch(() => null);
     const app = await this.#deps.facts.bbApp(options.signal).catch(() => null);
     const versions = await (this.#deps.versions ?? resolveVersions)(this.#deps.setup, { pinned: !!options.pinned, signal: options.signal }).catch(() => null);
-    return this.#refreshOne(backend, view, {
-      pinned: !!options.pinned,
-      replace: !options.try,
-      signal: options.signal,
-      from: this.#builtFromNow(view.build, pins, app, versions, await this.#program(view.build, view.backend)),
-      log: options.log ?? (() => {}),
-    });
+    const from = this.#builtFromNow(view.build, pins, app, versions, await this.#program(view.build, view.backend));
+    options.signal.throwIfAborted();
+    const started = this.#now();
+    await this.#deps.storage.set(key, { at: started, owner: this.#instance, beat: started, image: name } satisfies SingleBuild);
+    this.#startBeat(key);
+    try {
+      return await this.#refreshOne(backend, view, { pinned: !!options.pinned, replace: !options.try, signal: options.signal, from, log: options.log ?? (() => {}) });
+    } finally {
+      this.#stopBeat(key);
+      await this.#release(key).catch((error: unknown) => this.#deps.log?.(`images: could not end the record of the build of ${name}: ${error instanceof Error ? error.message : String(error)}`));
+    }
   }
 
-  #lockCheck(lock: ImageLock): DoctorCheck {
-    const check = { id: "images.lock", name: "Image run lock" } as const;
-    const held = `${lockRunWords(lock)} by ${instanceWords(lock, this.#whose(lock))} has held it since ${utc(lock.at)}.`;
-    const heard = `It was last heard from at ${utc(lastBeat(lock))}`;
-    const endsAt = utc(lastBeat(lock) + LOCK_STALE_MS);
-    if (lock.owner === this.#instance && this.#running) return { ...check, status: "ok", detail: held, fix: null };
-    if (this.#heldElsewhere(lock)) return { ...check, status: "ok", detail: `${held} ${heard}, and counts as ended if it is not heard from by ${endsAt}.`, fix: null };
-    const ended = lock.owner === this.#instance ? "That run has ended, but its lock stayed." : `${heard}, so it has counted as ended since ${endsAt}.`;
-    return { ...check, status: "warn", detail: `${held} ${ended} The next run takes the lock and removes the boxes that run left.`, fix: "Run bb box images refresh." };
+  #heardWords(heard: Heard, ownLive: boolean, what: "run" | "build"): { readonly words: string; readonly ended: boolean } {
+    const last = `It was last heard from at ${utc(lastBeat(heard))}`;
+    const endsAt = utc(lastBeat(heard) + LOCK_STALE_MS);
+    if (heard.owner === this.#instance) return ownLive ? { words: "", ended: false } : { words: ` That ${what} has ended, but its ${what === "run" ? "lock" : "record"} stayed.`, ended: true };
+    if (this.#heardWithin(heard)) return { words: ` ${last}, and counts as ended if it is not heard from by ${endsAt}.`, ended: false };
+    return { words: ` ${last}, so it has counted as ended since ${endsAt}.`, ended: true };
+  }
+
+  #lockCheck(lock: ImageLock | undefined, builds: readonly { readonly key: string; readonly build: SingleBuild }[]): DoctorCheck {
+    const sentences: string[] = [];
+    let ended = false;
+    if (lock) {
+      const heard = this.#heardWords(lock, !!this.#running, "run");
+      sentences.push(`${lockRunWords(lock)} by ${instanceWords(lock, this.#whose(lock))} has held the lock since ${utc(lock.at)}.${heard.words}`);
+      ended ||= heard.ended;
+    }
+    for (const { key, build } of builds) {
+      const heard = this.#heardWords(build, this.#builds.has(key), "build");
+      sentences.push(`A single build of ${build.image} by ${instanceWords(build, this.#whose(build))} has gone on since ${utc(build.at)}.${heard.words}`);
+      ended ||= heard.ended;
+    }
+    const check = { id: "images.lock", name: "Image run lock", detail: sentences.join(" ") } as const;
+    if (!ended) return { ...check, status: "ok", fix: null };
+    return { ...check, detail: `${check.detail} The next run removes the boxes of what has ended.`, status: "warn", fix: "Run bb box images refresh." };
   }
 
   /** The doctor's checks (049): "Nightly rebuilds", and each image whose last rebuild failed or waits for room. */
@@ -726,7 +806,8 @@ export class ImageJobs {
       });
     }
     const lock = await this.#deps.storage.get<ImageLock>(LOCK);
-    if (lock) checks.push(this.#lockCheck(lock));
+    const builds = await this.#singleBuilds();
+    if (lock || builds.length) checks.push(this.#lockCheck(lock, builds));
     for (const view of views) {
       if (!view.last || view.last.ok) continue;
       const when = new Date(view.last.at).toISOString().slice(0, 10);

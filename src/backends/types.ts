@@ -1354,6 +1354,8 @@ export interface ImageBuild {
  * the kind's current one for a refresh. The box is captured as a new build,
  * a trial box from it is checked, and then it replaces the current one.
  */
+export const ALREADY_REMOVED = "already removed";
+
 export interface BackendImages {
   /** The builds the backend keeps, and the image boxes left by a build that did not end. */
   list(signal?: AbortSignal): Promise<{ readonly builds: readonly ImageBuild[]; readonly boxes: readonly string[] }>;
@@ -1367,8 +1369,8 @@ export interface BackendImages {
   capture(box: ImageBox, from: ImageBuild, image: string, signal: AbortSignal): Promise<ImageBuild>;
   /** Puts `build` in `current`'s place, under its reference, so boxes of the kind start from it. `build` itself goes. */
   replace(build: ImageBuild, current: ImageBuild, signal: AbortSignal): Promise<ImageBuild>;
-  /** Removes an image box or a build that is not current. */
-  remove(ref: string, signal?: AbortSignal): Promise<void>;
+  /** Removes an image box or a build that is not current. It answers ALREADY_REMOVED when the box or build was gone already. */
+  remove(ref: string, signal?: AbortSignal): Promise<typeof ALREADY_REMOVED | void>;
   /**
    * Builds a new build of a standard image from `setup`, a copy of the
    * plugin's setup/ with the versions a rebuild takes, without a box: for a

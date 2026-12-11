@@ -823,6 +823,7 @@ test("image operations on a Mac: an image box, its capture with its record besid
   // A trial box of it, then both removed; what is not an image's stays.
   const trial = await images.box(captured, "trial", signal());
   await images.remove(trial.ref, signal());
+  assert.equal(await images.remove(trial.ref, signal()), "already removed", "a box already gone is said to be");
   await images.remove(captured.ref, signal());
   assert.ok(!existsSync(join(mac, ".tart", "vms", "bb-box-img-small-20261003-030000-abcd")));
   assert.ok(!existsSync(join(mac, ".bb-box", "tart", "images", "bb-box-img-small-20261003-030000-abcd.json")));

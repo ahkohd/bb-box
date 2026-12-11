@@ -59,7 +59,7 @@ export const CHECKS = {
   },
   "images.nightly": { name: "Nightly rebuilds", from: ["bb-box"], what: "When bb box images refresh last ended. It warns when no run ended for 8 days." },
   "images.bb-update": { name: "Refresh after a BB update", from: ["bb-box"], what: "After a BB update, which Linux images have another build of BB's app than BB's server gives, and when their refresh starts. Only while Rebuild each night is on." },
-  "images.lock": { name: "Image run lock", from: ["bb-box"], what: "Which run of bb box images refresh holds the lock that lets one run at a time, since when, and which instance of BB Box runs it. It warns when that instance was not heard from for 5 minutes, or when this instance holds it with no run going on. The next run then takes the lock." },
+  "images.lock": { name: "Image run lock", from: ["bb-box"], what: "Which run of bb box images refresh holds the lock that lets one run at a time, since when, and which instance of BB Box runs it. It also lists each single build of bb box images build that goes on, since when and in which instance. It warns when a run or build was not heard from for 5 minutes, or when this instance holds a lock or record with no run or build going on. The next run then removes the boxes of what has ended." },
   "images.<backend>/<ref>": { name: "Rebuild of <backend>/<ref>", from: ["bb-box"], what: "A standard image whose last rebuild failed, or waits for room." },
   "images.bake.<image>.<backend>.<kind>": { name: "Build of <image> for <kind> on <backend>", from: ["bb-box"], what: "A project image whose last build failed. Its boxes run its script as they start meanwhile." },
   "device-hub.<box>": {
