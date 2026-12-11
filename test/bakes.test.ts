@@ -406,6 +406,14 @@ test("a try that fails says which step and gives the build's last lines; a GPU d
 });
 
 test("an image is not built or tried for a kind on a backend whose kinds field leaves the kind out (#1587)", async () => {
+  const lxc = backend("proxmox-lxc");
+  const other = backend("proxmox-lxc:other");
+  const { bakes: baking } = bakes([lxc.backend, other.backend], { always: { ...IMAGE, bake: "always" } }, (backendId, kind) => !(backendId === "proxmox-lxc" && kind === "linux"));
+  baking.ready(box({ name: "always", state: "done" }));
+  baking.ready(box({ name: "always", state: "done" }, "linux", "proxmox-lxc:other"));
+  await settled(baking);
+  assert.deepEqual([lxc.ran, other.builds.filter((build) => !build.current).map((build) => `${build.image} ${build.kind}`)], [[], ["always linux"]]);
+
   const { bakes: on } = bakes([backend("proxmox-lxc").backend], {}, (_backend, kind) => kind !== "linux");
 
   await assert.rejects(on.try({ name: "try", kind: "linux", script: "true\n" }), /No backend that is on builds linux images/);

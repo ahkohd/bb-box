@@ -4,7 +4,7 @@ import "./check-test-machine.mjs";
 // and settings.
 
 import assert from "node:assert/strict";
-import type { Backend, BackendContext } from "../src/backends/types.ts";
+import type { Backend, BackendContext, BackendImages, ImageBuild } from "../src/backends/types.ts";
 import { manifestSkills } from "../src/plugin/tool-selection.ts";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -483,6 +483,46 @@ test("box_image_set and bb box image set, list, show and remove keep a project's
   assert.match((await harness.behavior.runCli(["image", "remove", "rust-tools"])).stdout ?? "", /^Removed image rust-tools, at revision \d+\.\n$/);
   assert.equal(app.configuration.exported().images?.["rust-tools"], undefined);
   assert.equal((await harness.behavior.runCli(["image", "remove", "rust-tools"])).exitCode, 1);
+});
+
+async function fakeHostBuildingImagesOnlyOffering(kinds: readonly string[]) {
+  const started = await start({ "fake-enabled": true });
+  const before = started.app.configuration.exported();
+  const applied = await started.app.configuration.apply({ ...before, backends: before.backends.map((backend) => ({ ...backend, kinds: [...kinds] })) }, before.revision);
+  assert.ok(applied.ok, JSON.stringify(applied));
+  const unrecorded: ImageBuild = { ref: "9100", image: "standard", kind: "linux", build: null, record: null, current: true };
+  const imageBoxesMade: string[] = [];
+  const images: BackendImages = {
+    startsFrom: true,
+    list: async () => ({ builds: [unrecorded], boxes: [] }),
+    box: async (from) => {
+      imageBoxesMade.push(from.kind);
+      throw new Error("the fake host makes no image boxes");
+    },
+    capture: async () => assert.fail("nothing is captured"),
+    replace: async () => assert.fail("nothing is replaced"),
+    remove: async () => {},
+  };
+  Object.assign(started.world.backend!, { images });
+  return { ...started, imageBoxesMade };
+}
+
+test("the plugin tries no image of a kind on a backend whose kinds field leaves the kind out (#1587)", async (t) => {
+  const { app, harness, imageBoxesMade } = await fakeHostBuildingImagesOnlyOffering(["linux-desktop"]);
+  t.after(() => harness.lifecycle.dispose());
+
+  await assert.rejects(app.imageBakes.try({ name: "try", kind: "linux", script: "true\n" }), /No backend that is on builds linux images/);
+  assert.deepEqual(imageBoxesMade, []);
+});
+
+test("the plugin's nightly rebuild leaves a standard image of a kind its backend's kinds field leaves out (#1587)", async (t) => {
+  const { app, harness, imageBoxesMade } = await fakeHostBuildingImagesOnlyOffering(["linux-desktop"]);
+  t.after(() => harness.lifecycle.dispose());
+
+  const run = await app.imageJobs.refreshAll({ pinned: true });
+
+  assert.deepEqual(run.lines.find((line) => line.name === "fake/9100"), { name: "fake/9100", outcome: "skipped", detail: "fake does not offer linux boxes" });
+  assert.deepEqual(imageBoxesMade, []);
 });
 
 test("a project's image removed by config.apply, as the settings page removes it, loses its builds, and its failed build leaves the page's Status (049, 067)", async (t) => {

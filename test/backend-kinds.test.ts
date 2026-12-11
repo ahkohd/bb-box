@@ -2,7 +2,7 @@ import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Backends } from "../src/backends/index.ts";
-import type { BackendDriver } from "../src/backends/types.ts";
+import type { BackendContext, BackendDriver, WithheldKind } from "../src/backends/types.ts";
 import { BoxError, Boxes, SPARES, type BoxRecord } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import { readDraft, type BackendConfig, type ConfigDocument } from "../src/core/document.ts";
@@ -16,11 +16,20 @@ const WORK = "proj_work";
 const WORK_THREAD = "thr_work";
 const MACS_ONLY = ["linux-desktop"];
 
-function kindsDriver(): BackendDriver<{ address: string }> {
+interface Seen {
+  readonly contexts: Map<string, BackendContext>;
+  readonly withheldAsked: string[];
+}
+
+function kindsDriver(seen: Seen = { contexts: new Map(), withheldAsked: [] }): BackendDriver<{ address: string }> {
   const driver = fakeDriver(tempDir("backend-kinds-driver"));
   return {
     ...driver,
-    create: (_config, context) => new FakeBackend({ root: tempDir(`backend-kinds-${context.id.replace(":", "-")}`), id: context.id, storage: context.storage, installId: context.installId, warm: context.warm }),
+    create: (_config, context) => {
+      seen.contexts.set(context.id, context);
+      const made = new FakeBackend({ root: tempDir(`backend-kinds-${context.id.replace(":", "-")}`), id: context.id, storage: context.storage, installId: context.installId, warm: context.warm });
+      return Object.assign(made, { withheldKinds: async (kind: string): Promise<WithheldKind[]> => (seen.withheldAsked.push(`${context.id} ${kind}`), []) });
+    },
   };
 }
 
@@ -38,7 +47,8 @@ function documentWith(kept: Partial<BackendConfig>): ConfigDocument {
 }
 
 async function world(kept: Partial<BackendConfig> = { kinds: MACS_ONLY }) {
-  const registry = new Backends({ storage: new MemoryStorage(), installId: "test", logError: () => {}, drivers: [kindsDriver()] });
+  const seen: Seen = { contexts: new Map(), withheldAsked: [] };
+  const registry = new Backends({ storage: new MemoryStorage(), installId: "test", logError: () => {}, drivers: [kindsDriver(seen)] });
   await registry.configure(documentWith(kept), {});
   const state = { general: { perThreadLimit: null, enrol: true, sizes: {}, spares: {} } as GeneralConfig };
   const boxes: Boxes = new Boxes({
@@ -55,7 +65,7 @@ async function world(kept: Partial<BackendConfig> = { kinds: MACS_ONLY }) {
     reconnect: async () => {},
     logError: () => {},
   });
-  return { registry, boxes, state };
+  return { registry, boxes, state, seen };
 }
 
 async function spares(boxes: Boxes): Promise<BoxRecord[]> {
@@ -95,6 +105,16 @@ test("no spare of a kind a backend does not offer is made there, and one made be
 
   assert.deepEqual((await spares(boxes)).map((spare) => spare.backend), ["fake"], "the spare on the kept backend goes, and the next backend keeps it");
   await boxes.idle();
+});
+
+test("a backend's context says a kind its kinds field leaves out is off, and a backend is not asked why it withholds a kind it does not offer (#1587)", async () => {
+  const { registry, seen } = await world();
+  const kept = seen.contexts.get("fake:work")!;
+
+  assert.deepEqual([kept.kind("linux").enabled, kept.kind("linux-desktop").enabled, seen.contexts.get("fake")!.kind("linux").enabled], [false, true, true]);
+  await registry.withheld("linux");
+  await registry.withheld("linux-desktop");
+  assert.deepEqual(seen.withheldAsked, ["fake linux", "fake:work linux-desktop", "fake linux-desktop"]);
 });
 
 test("a backend keeps no warm box of a kind it does not offer, and keeps its count for when it offers it again (#1587)", async () => {

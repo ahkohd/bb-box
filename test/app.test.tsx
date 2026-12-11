@@ -2695,8 +2695,13 @@ test("a backend's page turns each kind it offers on or off, saves the kinds left
   expect(await slot.findByText("1 of 2 kinds only")).toBeTruthy();
   const desktop = slot.getByRole("switch", { name: "Fake host offers Linux desktop" });
   expect([desktop.getAttribute("aria-checked"), desktop.getAttribute("aria-disabled"), desktop.getAttribute("title")]).toEqual(["true", "true", "A backend offers at least one kind. Turn the backend off instead."]);
+  const linuxNow = () => slot.getByRole("switch", { name: "Fake host offers Linux" });
+  await waitFor(() => expect(linuxNow().getAttribute("aria-disabled")).toBeNull());
 
-  fireEvent.click(slot.getByRole("switch", { name: "Fake host offers Linux" }));
+  fireEvent.click(desktop);
+  expect([linuxNow().getAttribute("aria-checked"), linuxNow().getAttribute("aria-disabled"), slot.queryByText("1 of 2 kinds only") !== null]).toEqual(["false", null, true]);
+
+  fireEvent.click(linuxNow());
   await waitFor(() => expect(changes.filter((change) => change.startsWith("apply "))).toHaveLength(2));
   expect(saved().kinds).toBeUndefined();
   expect(await slot.findByText("Every kind it can")).toBeTruthy();
