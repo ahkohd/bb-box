@@ -107,6 +107,7 @@ import {
   type StopReason,
   type WarmShortfall,
   type WithheldKind,
+  ALREADY_REMOVED,
 } from "../types.ts";
 import { sizesCheck } from "../fit.ts";
 import { PROBE_SECONDS, encoderProbeScript, parseEncoderProbe } from "../encoder-probe.ts";
@@ -3965,7 +3966,7 @@ export class TartBackend implements Backend {
   }
 
   /** Removes an image box, a captured build or a refresh's build of this install's, and nothing else. */
-  async #removeImage(ref: string, signal?: AbortSignal): Promise<void> {
+  async #removeImage(ref: string, signal?: AbortSignal): Promise<typeof ALREADY_REMOVED | void> {
     const { host, vm } = this.#imageRef(ref);
     // A refresh's build of a Windows image (#450), which goes once no VM is an overlay on it.
     if (vm.includes("@")) {
@@ -3975,6 +3976,7 @@ export class TartBackend implements Backend {
     }
     const state = await this.#state(host, signal);
     const fields = state.owners.get(vm);
+    if (!fields && !state.vms.some((one) => one.name === vm)) return ALREADY_REMOVED;
     const configured = TART_KINDS.some((kind) => this.#config.kinds[kind].image === vm) || this.#config.iosImage === vm;
     if (configured || !fields || fields.install !== this.#context.installId || !(fields["image-box"] || fields["image-build"])) {
       throw new Error(`${vm} on ${host.name} is not an image box or build of this install's, so ${PRODUCT} leaves it.`);

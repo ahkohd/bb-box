@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { pinsDigest, type ImageRecord } from "../src/backends/images.ts";
-import { BackendError, type BackendImages, type ImageBox, type ImageBuild } from "../src/backends/types.ts";
+import { ALREADY_REMOVED, BackendError, type BackendImages, type ImageBox, type ImageBuild } from "../src/backends/types.ts";
 import { buildScript, recordChecks, refreshImage, trialCheck, windowsRecord } from "../src/core/refresh.ts";
 import { resolveVersions, type FetchText } from "../src/backends/versions.ts";
 import { TransportError, type CommandTransport, type RunResult } from "../src/transports/types.ts";
@@ -172,6 +172,15 @@ test("a try builds and checks, then removes the build, and the image stays", asy
   assert.deepEqual([result.ok, result.build], [true, null]);
   assert.ok(!made.events.some((event) => event.startsWith("replace")));
   assert.equal(made.events.at(-1), "remove 7000", "the build goes");
+});
+
+test("a refresh whose box was removed by another says so as it cleans up", async () => {
+  const failed = fake({ buildExit: 1 });
+  const images: BackendImages = { ...failed.images, remove: async () => ALREADY_REMOVED };
+  const lines: string[] = [];
+  const result = await refreshImage({ images, current: CURRENT, setup: SETUP, bbUrl: "https://bb.example.com", bbApp: APP, pinned: true, signal: AbortSignal.timeout(60_000), now: failed.now, log: (line) => void lines.push(line) });
+  assert.equal(result.ok, false);
+  assert.ok(lines.includes("7000 was already removed"), lines.join("\n"));
 });
 
 test("a failed build, or a failed check, keeps the image and removes what the refresh made", async () => {

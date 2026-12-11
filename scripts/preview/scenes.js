@@ -378,7 +378,7 @@ function rpc(boxes, options = {}) {
     "docker.host.set": () => ({ result: { ok: true, problems: [] }, hosts: [] }),
     "setup.offer": () => ({ machines: options.setups ?? [], access: options.access ?? null }),
     "images.list": () => ({ images: options.rebuildable ?? [] }),
-    "images.progress": () => ({ progress: options.progress ?? null, running: options.progress && options.progress.ended === null ? options.progress.started : null, failures: [] }),
+    "images.progress": () => ({ progress: options.progress ?? null, running: options.progress && options.progress.ended === null ? options.progress.started : null, lock: options.lock ?? null, failures: [] }),
     "images.refresh": () => ({ started: true, message: null }),
     "setup.docker": () => ({ result: { ok: true, problems: [] }, machines: options.setups ?? [] }),
     "machines.add": () => ({ box: null, error: options.refuse ?? null }),
@@ -1435,6 +1435,7 @@ export const scenes = {
       await wait(200);
     },
   },
+  ...imageLockScenes(),
   "settings-general": {
     slot: "settings",
     width: 860,
@@ -1610,3 +1611,32 @@ export const scenes = {
     },
   },
 };
+
+function imageLockScenes() {
+  const IMAGES = [{ name: "proxmox-lxc/9100", kind: "linux", backend: "proxmox-lxc", built: "build.2026-12-10, 1 day old", due: null, last: "Last rebuilt 2026-12-10", outcome: null }];
+  const LOCKS = {
+    live: { status: "ok", detail: "A rebuild by another instance of BB Box, 0a1b2c3d, has held the lock since 2026-12-11 11:21:00 UTC. It was last heard from at 2026-12-11 11:24:00 UTC, and counts as ended if it is not heard from by 2026-12-11 11:29:00 UTC.", ownBuild: false, next: null },
+    own: { status: "ok", detail: "A single build of proxmox-lxc/9100 by this instance of BB Box, 5c70a6fb, has gone on since 2026-12-11 11:21:00 UTC.", ownBuild: true, next: null },
+    ended: { status: "warn", detail: "A rebuild by another instance of BB Box, 0a1b2c3d, has held the lock since 2026-12-11 11:21:00 UTC. It was last heard from at 2026-12-11 11:21:00 UTC, so it has counted as ended since 2026-12-11 11:26:00 UTC. The next run removes the boxes of what has ended.", ownBuild: false, next: "The next rebuild takes the lock over." },
+  };
+  const ended = { started: now - 900_000, ended: now - 600_000, only: null, cleanUp: "left proxmox-lxc/9101-build for a later run, as a single build went on: proxmox-lxc/9100 by this instance of BB Box, 5c70a6fb, started at 2026-12-11 11:21:00 UTC", images: [{ name: "proxmox-lxc/9100", kind: "linux", state: "refreshed", detail: "now build.2026-12-11, in 129 s" }] };
+  const scenes = {};
+  for (const [name, lock] of Object.entries(LOCKS)) {
+    for (const [suffix, width] of [["", 860], ["-narrow", 360]]) {
+      scenes[`settings-image-lock-${name}${suffix}`] = {
+        slot: "settings",
+        width,
+        height: 640,
+        props: {},
+        rpc: rpc([], { machines: MACHINES, rebuildable: IMAGES, lock, ...(name === "ended" ? { progress: ended } : {}) }),
+        after: async (root) => {
+          window.location.hash = "#option/images";
+          await wait(800);
+          [...root.querySelectorAll("p")].find((node) => node.textContent?.trim() === "Image run lock")?.scrollIntoView({ block: "center" });
+          await wait(200);
+        },
+      };
+    }
+  }
+  return scenes;
+}
