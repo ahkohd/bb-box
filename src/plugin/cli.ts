@@ -878,7 +878,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
         ...gpuCommands(app),
         ...monitorCommands(bb, app.monitor, app.history),
         sweep: cliCommand({
-          summary: `Run the clean-up now: release the boxes of ended threads, finish interrupted work and remove leftovers, and settle and check ${PRODUCT}'s snapshots against each backend's.`,
+          summary: `Run the clean-up now: release the boxes of ended threads, finish interrupted work, remove leftovers and failed and gone boxes an hour after they ended, and settle and check ${PRODUCT}'s snapshots against each backend's.`,
           options: jsonOption,
           run: ({ options }, ctx) =>
             guard("Sweeping", async () => {
@@ -894,6 +894,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
                   `Boxes and guests kept until the next sweep, as BB says their thread ended only now: ${report.ending}`,
                   `Interrupted acquires and releases carried on: ${report.resumed}`,
                   `Guests kept for the snapshots they hold: ${report.guarded}`,
+                  `Failed and gone boxes removed an hour after they ended: ${report.collected}`,
                 ].join("\n"),
               );
             }),

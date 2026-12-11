@@ -3,7 +3,9 @@ import "./check-test-machine.mjs";
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { offerChecks, type OfferedKind } from "../src/backends/index.ts";
+import { Backends, offerChecks, type OfferedKind } from "../src/backends/index.ts";
+import type { ConfigDocument } from "../src/core/document.ts";
+import { MemoryStorage } from "./helpers.ts";
 import type { Backend, BoxKind } from "../src/backends/types.ts";
 import { FAKE_KINDS } from "./fake-backend.ts";
 
@@ -44,4 +46,16 @@ test("an offer with a computer-use driver but no command transport warns, even a
   const [check] = offerChecks([offer("One", unreachable)]);
   assert.equal(check?.status, "warn");
   assert.equal(check?.detail, "One offers linux-desktop with a computer-use driver but no command transport, so the computer tools cannot reach the driver.");
+});
+
+test("a backend whose settings did not load is still in the settings, so its boxes are not taken as removed (#1530)", async () => {
+  const backends = new Backends({ storage: new MemoryStorage(), installId: "test", logError: () => {}, drivers: [] });
+  const document = (listed: boolean): ConfigDocument => ({ schema: 1, revision: 1, backends: listed ? [{ id: "later", type: "later", enabled: true, fields: {} }] : [], kinds: {}, general: {} });
+  assert.equal(backends.inSettings("later"), true, "before the settings are read, nothing counts as removed");
+  await backends.configure(document(true), {});
+  assert.equal(backends.get("later"), null);
+  assert.equal(backends.inSettings("later"), true);
+  await backends.configure(document(false), {});
+  assert.equal(backends.inSettings("later"), false);
+  await backends.dispose();
 });

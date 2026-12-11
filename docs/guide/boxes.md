@@ -50,6 +50,8 @@ The name and the line under it each keep to one line. In a narrow panel, the lin
 
 When a thread has two or more failed and gone boxes, they share one row, after its other boxes, such as "3 failed, 2 gone". Select it to list them, each with its own row, and again to hide them. A single failed or gone box keeps its own row, with its reason. In the Box panel, so does the box the thread runs on, and a box whose details are open keeps its own row while the fold is closed. On the Boxes page, a search or a filter lists them in their places instead.
 
+Failed and gone boxes go by themselves about an hour after they fail, so you can still read why. BB Box first checks that their backend holds nothing for them: a box whose backend does not answer, has settings that did not load, or still lists something of it, stays until a later check finds nothing. A gone box that has a snapshot you have not kept, held by its provider, stays until you delete or keep that snapshot, as it may be the only copy of what was lost. Kept snapshots stay on the Snapshots tab when their box goes. A box's events stay in its log for about 24 hours after it goes, and box stats count it for 400 days. `bb box sweep` removes the boxes that are due now, and says how many.
+
 In the Box panel, select a row to see its details. They give the box's address, size, backend and system, and whether it is a BB machine. They also say how long each step took to start it, and when it was made. On the Boxes page, a row opens [the box's page](#a-boxs-page) instead.
 
 ### What you can do with a box
@@ -84,7 +86,7 @@ For example:
 
 - A thread that is done transfers its box to a thread that takes over the work, so the box is not released when the first thread is archived.
 - When boxes are scarce, as when a backend is full or at its limit, a thread transfers a box it no longer needs to a thread that needs one.
-- You transfer one of your machines to a thread, and transfer it back when the thread is done: `bb box transfer <box> --thread <thread> --to machines`. A machine transferred to a thread is released, disk and all, when that thread is archived or deleted, unless it is transferred back first. It stays one of your machines while threads hold it, even if that thread transfers it on: each thread that holds it is told that releasing it deletes it and its disk, and to ask you first.
+- You transfer one of your machines to a thread, and transfer it back when the thread is done: `bb box transfer <box> --thread <thread> --to machines`. A machine transferred to a thread is released, disk and all, when that thread is archived or deleted, unless it is transferred back first. It stays one of your machines while threads hold it, even if that thread transfers it on: each thread that holds it is told that releasing it deletes it and its disk, and to ask you first. Its agent's `box_status` says so too, and its `box_release` refuses it, so only you release it, from the Boxes page or with `bb box release`.
 
 The receiving thread must be open, and its project must be one the box's backend serves. It may be in another project: the box then takes that project. A box whose name the receiver has already gets a new one, and the answer says which.
 

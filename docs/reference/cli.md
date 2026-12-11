@@ -72,7 +72,7 @@
 | [`bb box monitor logs`](#bb-box-monitor-logs) | Show background monitoring's diagnostic records, oldest first: the last 100, or `--limit` up to 500. `--json` gives JSON lines. |
 | [`bb box monitor test-alert`](#bb-box-monitor-test-alert) | Show a labelled preview of a pressure alert in every BB window that is open and visible. Needs background monitoring and its notifications on. |
 | [`bb box monitor history`](#bb-box-monitor-history) | Show box history (069): whether it reads boxes, how many readings were due, taken, skipped and failed each hour, each box's newest point, and the room its file uses. `--hours` chooses how many hours, 24 by default. |
-| [`bb box sweep`](#bb-box-sweep) | Run the clean-up now: release the boxes of ended threads, finish interrupted work and remove leftovers, and settle and check BB Box's snapshots against each backend's. |
+| [`bb box sweep`](#bb-box-sweep) | Run the clean-up now: release the boxes of ended threads, finish interrupted work, remove leftovers and failed and gone boxes an hour after they ended, and settle and check BB Box's snapshots against each backend's. |
 
 ## bb box doctor
 
@@ -1282,7 +1282,7 @@ Options:
 
 ## bb box sweep
 
-Run the clean-up now: release the boxes of ended threads, finish interrupted work and remove leftovers, and settle and check BB Box's snapshots against each backend's.
+Run the clean-up now: release the boxes of ended threads, finish interrupted work, remove leftovers and failed and gone boxes an hour after they ended, and settle and check BB Box's snapshots against each backend's.
 
 ```text
 Usage:
