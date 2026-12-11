@@ -93,7 +93,11 @@ The first time BB Box swept with box stats, it read the boxes it had then and wh
 - where history starts: the earliest box it knows of
 - from when counts are complete: boxes released before then are not counted
 
-A box that had already gone when box stats began has no backend in its record. Each sweep takes it from the box's events, where they name one backend that one backend in your settings has now. Where they name none, or a name two backends share, its hours are under "Not known".
+A box that had already gone when box stats began has no backend in its record. Each sweep takes it from the box's events, where they name one backend that one backend in your settings has now. Its hours stay under "Not known" when:
+
+- its events name no backend, or a name two backends share
+- a backend in your settings is not fully set up, or its settings are wrong: no box of that type, such as any Namespace box, gets a backend until you fix it
+- the name its backend gives boxes has changed, such as a Docker host renamed in BB: its events carry the old name, which no backend gives now
 
 ## How long the detail is kept
 

@@ -489,7 +489,7 @@ Fixed on 11 December 2026, from issue #1571.
   no backend. 160 of them had events that named one backend, and those held
   almost all the hours under "Not known".
 - Stats named a backend by its name in settings, such as "Namespace",
-  rather than the name its boxes carry, such as "Namespace (work)". Several
+  rather than the name its boxes carry, such as "Namespace (example)". Several
   Namespace accounts showed as several rows called "Namespace", with a cost
   line each that read the same.
 
