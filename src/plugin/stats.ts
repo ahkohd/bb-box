@@ -118,11 +118,26 @@ function withSeen(named: readonly Named[], seen: ReadonlySet<string>): Named[] {
   return [...named, ...[...seen].filter((id) => !ids.has(id)).map((id) => ({ id, label: id }))];
 }
 
+function countsOf(labels: readonly string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const label of labels) counts.set(label.toLowerCase(), (counts.get(label.toLowerCase()) ?? 0) + 1);
+  return counts;
+}
+
+function nameInId(id: string): string | null {
+  return id.includes(":") ? id.slice(id.indexOf(":") + 1) : null;
+}
+
 function toldApart(named: readonly Named[]): Named[] {
-  const sharing = new Map<string, number>();
-  const key = (each: Named) => each.label.toLowerCase();
-  for (const each of named) sharing.set(key(each), (sharing.get(key(each)) ?? 0) + 1);
-  return named.map((each) => (sharing.get(key(each))! > 1 ? { ...each, label: `${each.label} (${each.id})` } : each));
+  const sharing = countsOf(named.map((each) => each.label));
+  const shared = (each: Named) => sharing.get(each.label.toLowerCase())! > 1;
+  const byNameInId = named.map((each) => (shared(each) && nameInId(each.id) ? `${each.label} (${nameInId(each.id)})` : each.label));
+  const after = countsOf(byNameInId);
+  const stillShared = new Set(named.filter((each, index) => shared(each) && (!nameInId(each.id) || after.get(byNameInId[index]!.toLowerCase())! > 1)).map((each) => each.label.toLowerCase()));
+  return named.map((each, index) => {
+    if (!shared(each)) return each;
+    return { ...each, label: stillShared.has(each.label.toLowerCase()) ? `${each.label} (${each.id})` : byNameInId[index]! };
+  });
 }
 
 function chosen(text: string | undefined, choices: readonly Named[], what: string, option: string): string | undefined {
@@ -171,7 +186,8 @@ export async function boxStats(sources: StatsSources, options: StatsOptions): Pr
   const group: StatsGroup | null = oneOf(options.group, STATS_GROUPS, "--group") ?? null;
   const data = sources.boxLog.statsData();
   const seen = seenIn(data);
-  const inUse = sources.backends().filter((each) => each.state !== "off" || seen.backend.has(each.id));
+  const charged = new Set([...data.charges, ...data.monthCharges].map((charge) => charge.backend));
+  const inUse = sources.backends().filter((each) => each.state !== "off" || seen.backend.has(each.id) || charged.has(each.id));
   const backends = toldApart(withSeen(inUse.map((each) => ({ id: each.id, label: each.label })), seen.backend));
   const projects = withSeen(seen.project.size || options.project !== undefined ? (await sources.projects().catch(() => [])).map((each) => ({ id: each.id, label: each.name })) : [], seen.project);
   const systems = withSeen(Object.entries(OS_NAMES).map(([id, label]) => ({ id, label })), seen.os);

@@ -270,8 +270,8 @@ function NotSharedCharges({ charges }: { charges: readonly NotSharedCharge[] }) 
       <dl className="mt-1.5 space-y-1">
         {backends.map((each) => (
           <div key={each.backend} className="flex flex-wrap justify-between gap-x-3">
-            <dt className="break-words text-foreground">{each.label}</dt>
-            <dd className="tabular-nums text-foreground">{costWords(each.cost)}</dd>
+            <dt className="min-w-0 break-words text-foreground">{each.label}</dt>
+            <dd className="ml-auto tabular-nums text-foreground">{costWords(each.cost)}</dd>
           </div>
         ))}
       </dl>

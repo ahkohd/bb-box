@@ -28,14 +28,19 @@ test failed each time:
 - no table in the text, and the last line kept beside the table
 - the Stats view showing the charges for every group, or not at all
 
+A later round added one more, and a test failed: a backend that is off,
+with no lives but with charges not shared, named by its ID, not its name.
+
 ## The Stats view
 
 The preview harness in `scripts/preview` rendered the Boxes page's Stats
 tab at 360 px, in both themes, from the JSON `bb box stats --json` gives
 for a fake box log with generic names, grouped by backend. Two Namespace
-backends with the same name show as "Namespace (namespace:a)" and
-"Namespace (namespace:b)". The rows wrap, and the charges not shared sit
-under the backend rows.
+backends with the same name show as "Namespace (a)" and "Namespace (b)".
+The rows wrap, and the charges not shared sit under the backend rows. A
+long backend name wraps, and its amount stays on the right of the line
+below it. Each screenshot shows the whole page, from its title to its last
+row.
 
 ![Stats by backend, dark, 360 px](118-stats-view/not-shared-dark-360.png)
 ![Stats by backend, light, 360 px](118-stats-view/not-shared-light-360.png)

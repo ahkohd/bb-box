@@ -308,11 +308,11 @@ test("a backfilled life with no backend takes it from its events where they carr
   assert.deepEqual(backendOf(), { bxone: null, bxwork: null, bxnone: null, bxshared: null, bxunknown: null, bxtwo: null, bxkept: "docker" });
 
   const named = [
-    { id: "proxmox-lxc", label: "Proxmox LXC on build-1" },
-    { id: "namespace:a", label: "Namespace" },
-    { id: "namespace:b", label: "Namespace" },
-    { id: "namespace:c", label: "Namespace (work)" },
-  ];
+    { id: "proxmox-lxc", built: true, label: "Proxmox LXC on build-1" },
+    { id: "namespace:a", built: true, label: "Namespace" },
+    { id: "namespace:b", built: true, label: "Namespace" },
+    { id: "namespace:c", built: true, label: "Namespace (work)" },
+  ] as const;
   now = 2_000;
   log.reconcile([kept], () => [], now, new Set(), named);
   const filled = { bxone: "proxmox-lxc", bxwork: "namespace:c", bxnone: null, bxshared: null, bxunknown: null, bxtwo: null, bxkept: "docker" };
@@ -321,6 +321,25 @@ test("a backfilled life with no backend takes it from its events where they carr
   now = 3_000;
   log.reconcile([kept], () => [], now, new Set(), named);
   assert.deepEqual(log.lives(0, ALL_TIME).lives.map(({ seenAt: _, ...rest }) => rest), before.lives.map(({ seenAt: _, ...rest }) => rest), "a second reconcile changes nothing");
+});
+
+test("a name a backend in settings that is not built could give is never used to fill a life's backend, as its lives may carry that name (#1571)", () => {
+  const { source, files } = opened();
+  const insert = source.handle().prepare("INSERT INTO boxlog.box_events (box, thread, name, at, kind, who, backend) VALUES (?, ?, 'amber-fox', ?, ?, 'command', ?)");
+  for (const [box, at, kind, backend] of [
+    ["bxwork", 100, "made", null],
+    ["bxwork", 900, "released", "Namespace (work)"],
+    ["bxlab", 100, "made", null],
+    ["bxlab", 900, "released", "Proxmox LXC on build-1"],
+  ] as const) insert.run(box, THREAD, at, kind, backend);
+  const log = new BoxLogStore({ file: files.log, now: () => 1_000 });
+  log.reconcile([], () => [], 1_000, new Set(), [
+    { id: "namespace:a", built: true, label: "Namespace (work)" },
+    { id: "namespace:b", built: false, driverLabel: "Namespace" },
+    { id: "proxmox-lxc", built: true, label: "Proxmox LXC on build-1" },
+  ]);
+  const backendOf = Object.fromEntries(log.lives(0, ALL_TIME).lives.map((life) => [life.box, life.backend]));
+  assert.deepEqual(backendOf, { bxwork: null, bxlab: "proxmox-lxc" }, "a Namespace backend not built could carry the name too, so only the Proxmox life is filled");
 });
 
 test("the migration for failures gives each failed start and release a life already counted a row at the time it was made or claimed (115)", () => {

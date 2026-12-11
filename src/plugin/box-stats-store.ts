@@ -19,10 +19,9 @@ export const LIVES_FROM = "lives-from";
 export const CHARGES_COPIED_TO = "charges-copied-to:";
 const UNPRICED_BEFORE_METERS: BoxPrice = { is: "unpriced", bills: "running" };
 
-export interface NamedBackend {
-  readonly id: string;
-  readonly label: string;
-}
+export type BackendInSettings =
+  | { readonly id: string; readonly built: true; readonly label: string }
+  | { readonly id: string; readonly built: false; readonly driverLabel: string };
 
 const shortText = (column: string) => `${column} TEXT CHECK(${column} IS NULL OR length(CAST(${column} AS BLOB)) <= ${SHORT_BYTES})`;
 const oneOf = (column: string, values: readonly string[]) => `${column} TEXT CHECK(${column} IS NULL OR ${column} IN (${values.map((value) => `'${value}'`).join(", ")}))`;
@@ -231,13 +230,13 @@ function sizeOf(text: string | null): FactSize | null {
   return { cores: Number(cores), memoryMiB: Number(memoryMiB), diskGiB: diskGiB ? Number(diskGiB) : null, gpu: gpu ?? "none" };
 }
 
-function backendsByTheirOneName(named: readonly NamedBackend[]): Map<string, string> {
-  const idsOf = new Map<string, string[]>();
-  for (const backend of named) {
-    const name = short(backend.label)!;
-    idsOf.set(name, [...(idsOf.get(name) ?? []), backend.id]);
-  }
-  return new Map([...idsOf].flatMap(([name, ids]) => (ids.length === 1 ? [[name, ids[0]!] as const] : [])));
+function couldGiveName(backend: BackendInSettings, name: string): boolean {
+  return backend.built ? short(backend.label) === name : name.startsWith(short(backend.driverLabel)!);
+}
+
+function onlyBuiltBackendNamed(inSettings: readonly BackendInSettings[], name: string): string | undefined {
+  const could = inSettings.filter((backend) => couldGiveName(backend, name));
+  return could.length === 1 && could[0]!.built ? could[0]!.id : undefined;
 }
 
 function priceText(price: BoxPrice | null | undefined): string | null {
@@ -598,7 +597,7 @@ export class BoxStatsTables {
     return this.#mark(STATS_BACKFILLED);
   }
 
-  reconcile(records: readonly RecordSeen[], released: () => readonly ReleasedSeen[], listedAt: number, now: number, billing: ReadonlySet<string> = new Set(), named: readonly NamedBackend[] = []): void {
+  reconcile(records: readonly RecordSeen[], released: () => readonly ReleasedSeen[], listedAt: number, now: number, billing: ReadonlySet<string> = new Set(), inSettings: readonly BackendInSettings[] = []): void {
     const db = this.#db();
     db.transaction(() => {
       if (this.backfilledAt() === null) {
@@ -606,14 +605,13 @@ export class BoxStatsTables {
         db.prepare(`INSERT INTO ${this.#t("box_stats_marks")} (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value`).run(STATS_BACKFILLED, now);
       }
       this.#reconcile(records, listedAt, now);
-      this.#backendsFromEvents(named);
+      this.#backendsFromEvents(inSettings);
       this.#unpricedOn(billing);
     })();
   }
 
-  #backendsFromEvents(named: readonly NamedBackend[]): void {
-    const idOf = backendsByTheirOneName(named);
-    if (!idOf.size) return;
+  #backendsFromEvents(inSettings: readonly BackendInSettings[]): void {
+    if (!inSettings.some((backend) => backend.built)) return;
     const db = this.#db();
     const lives = this.#t("box_lives");
     const unnamed = db
@@ -623,7 +621,7 @@ export class BoxStatsTables {
       .all() as { id: number; name: string }[];
     const setBackend = db.prepare(`UPDATE ${lives} SET backend = ? WHERE id = ?`);
     for (const life of unnamed) {
-      const id = idOf.get(life.name);
+      const id = onlyBuiltBackendNamed(inSettings, life.name);
       if (id !== undefined) setBackend.run(id, life.id);
     }
   }

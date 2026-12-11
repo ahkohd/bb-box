@@ -196,6 +196,15 @@ test("grouped by backend, each period lists the charges not shared to any box wh
   assert.doesNotMatch(statsText(w.report({ ...days, group: "os" })), /\nCharges not shared to any box\n/);
 });
 
+test("a backend that is off with no lives but with charges not shared is named in their table by its name, not its ID (118)", async () => {
+  const w = world();
+  hetznerDay(w, "2026-12-01", [{ amount: 0.84, currency: "EUR", sharedAmongTheDaysBoxes: false }]);
+  const sources = { boxLog: w.log, backends: () => [{ id: "hetzner", label: "Hetzner Cloud", state: "off" }], projects: async () => [], now: () => w.clock.now };
+  const report = await boxStats(sources, { since: "2026-12-01", until: "2026-12-01", group: "backend" });
+  assert.deepEqual(report.notSharedPeriods?.[0]?.groups.map((group) => group.label), ["Hetzner Cloud"]);
+  assert.match(statsText(report), /\n {2}Hetzner Cloud +EUR 0\.84\n/);
+});
+
 test("the month fold keeps cost: priced hours, shared charges and charges not shared count the same before and after (115)", () => {
   const w = world();
   const start = at("2025-01-10T00:00:00Z");
