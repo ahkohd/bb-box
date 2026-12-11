@@ -55,6 +55,16 @@ The 3 days cover a weekend, so a team that works through the week comes back on 
 
 A failed build deletes its server, and a snapshot that Hetzner did not make, at once. A snapshot still being made keeps its server until it is done, as before.
 
+### Delete build servers no build uses
+
+A build runs on a server of its own, so a reload of bb-box, as for a deploy, leaves it running for the next run to carry on with. On one install a deploy changed the image scripts as it reloaded bb-box. The next run could not carry on with the build, as its scripts were old, so the server ran on with no build, held 8 of the account's vCPUs, and Hetzner refused each new build for the account's limit until it was deleted by hand. The doctor did not show it, as it listed only hosts.
+
+The next run carries on with a build an earlier run left only when the build's image scripts, BB's app and architecture are still the ones it would build, and a host of that architecture runs or a box of it was asked for in the last 3 days. A server whose build it cannot carry on with, or that has no build saved on it, is deleted at the first sweep after the 10 minutes' grace every unclaimed server of the install gets, rather than 3 hours after it was made. A server it can carry on with is still deleted 3 hours after it was made, as before. A server whose snapshot Hetzner is still making keeps its server until the snapshot ends, as before.
+
+The sweep of build servers runs even when the sweep of hosts before it fails, as a failure there, such as a list Hetzner does not answer, should not keep a build server running.
+
+The doctor's **What this install has** check says of each build server whether it is being built now, kept until its snapshot is made, left for the next run to carry on with, or left with no build to take it. **Servers no host claims** warns of a build server no build uses, with why. When Hetzner refuses a server for the account's limit, the log of a refused build, the refusal of a box and the **Account's limit** check name each build server of the install's own, with its vCPUs and what it is doing.
+
 The doctor's **Host image** check says why a due build does not start: the cool-down, the failures, or no box in use or wanted. The nightly rebuild settings are untouched: these rules decide.
 
 ### Offer only sizes that fit
@@ -73,4 +83,5 @@ The doctor's **Room for each kind** checks (`hetzner.sizes` and `hetzner.arm-siz
 - A build that keeps failing costs one server hour per change, and at most one a day while boxes are asked for, not one an hour for good.
 - A box that meets the account's limit while bb-box's own build takes its snapshot waits up to 10 minutes for it, then is refused, rather than up to 30 minutes.
 - A refusal for one architecture's server stops new hosts of both, as Hetzner counts them against one limit.
+- A deploy that changes the image scripts costs about one more started hour of the build server it leaves, not one an hour until a person notices.
 - Any backend can say a size never fits through `largestItHolds`. Only Hetzner Cloud does now; the others still refuse such a size as no room.

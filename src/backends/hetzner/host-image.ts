@@ -324,7 +324,7 @@ export class HostImages {
     given: AbortSignal,
   ): Promise<HostImageBuild> {
     const architecture = input.architecture ?? "x86";
-    const resumed = await this.resumable(architecture);
+    const resumed = await this.resumable(architecture, input.appSha256);
     const record = resumed?.record ?? (await this.#builds.create(input.spec, given));
     const givingWay = new AbortController();
     this.#givingWay.set(record.hostId, givingWay);
@@ -423,16 +423,34 @@ export class HostImages {
     return { stopped, snapshotting };
   }
 
+  runsHere(hostId: string): boolean {
+    return this.#carryingOn.has(hostId) || this.#builds.isMakingInThisProcess(hostId);
+  }
+
+  async saved(hostId: string): Promise<SavedBuild | null> {
+    return (await this.#storage?.get<SavedBuild>(savedKey(hostId))) ?? null;
+  }
+
+  async waitsForItsSnapshot(hostId: string): Promise<boolean> {
+    return this.#leftForItsSnapshot(hostId);
+  }
+
+  async deleteLeft(record: HostRecord, signal?: AbortSignal): Promise<void> {
+    await this.#builds.delete(record.hostId, signal);
+    await this.#storage?.delete(savedKey(record.hostId));
+  }
+
   async isBuilding(hostId: string): Promise<boolean> {
     return (await this.#builds.records()).some((record) => record.hostId === hostId);
   }
 
-  async resumable(architecture: Architecture): Promise<{ record: HostRecord; saved: SavedBuild } | null> {
+  async resumable(architecture: Architecture, appSha256: string | null = null): Promise<{ record: HostRecord; saved: SavedBuild } | null> {
     if (!this.#storage) return null;
     for (const record of await this.#builds.records()) {
       if (record.state !== "ready" || this.#builds.isMakingInThisProcess(record.hostId) || this.#carryingOn.has(record.hostId)) continue;
       const saved = await this.#storage.get<SavedBuild>(savedKey(record.hostId));
-      if (saved && saved.architecture === architecture && saved.fingerprint === this.#fingerprint()) return { record, saved };
+      const sameApp = appSha256 === null || saved?.appSha256 === null || saved?.appSha256 === appSha256;
+      if (saved && saved.architecture === architecture && saved.fingerprint === this.#fingerprint() && sameApp) return { record, saved };
     }
     return null;
   }

@@ -51,7 +51,7 @@ import {
   type BoxMeter,
 } from "../types.ts";
 import { Hetzner, HetznerError, type EurosBeforeVat, type HetznerFetch, type HetznerImage, type HetznerPricing, type HetznerPrimaryIp, type HetznerServer, type HetznerVolume, type ServerType } from "./api.ts";
-import { HetznerHosts, IMAGE_BUILD_ROLE, LABEL, serverNamePrefix, serverNamePrefixBeforeHz, type HostRecord } from "./hosts.ts";
+import { HetznerHosts, IMAGE_BUILD_ROLE, LABEL, UNCLAIMED_SERVER_GRACE_MS, serverNamePrefix, serverNamePrefixBeforeHz, type HostRecord } from "./hosts.ts";
 import { billedBetween, billedThisMonth, euros, serverAndIpv4, spentThisMonth, startOfMonthUtc, type BilledServer } from "./spend.ts";
 import { PRODUCT } from "../../brand.ts";
 import { AccountLimit, refusedWords, type AccountLimitRefusal } from "./account-limit.ts";
@@ -169,6 +169,22 @@ const ROOM_POLL_MS = 5_000;
 const SNAPSHOT_WAITED_FOR_BY_BOXES_MS = 10 * 60_000;
 const SNAPSHOT_POLL_FOR_BOXES_MS = 15_000;
 const ROOM_ADVICE = "Hetzner limits the shared vCPUs of the whole account, 20 for a new one, across all its projects: free some, or ask Hetzner for more on the account's Limits page in the Console.";
+
+type BuildServerState = "building" | "snapshot" | "left" | "unused";
+
+const BUILD_SERVER_STATE_WORDS: Readonly<Record<BuildServerState, string>> = {
+  building: "being built now",
+  snapshot: "kept until Hetzner Cloud makes its snapshot",
+  left: "left for the next run to carry on with",
+  unused: "left with no build to take it",
+};
+
+interface BuildServer {
+  readonly server: HetznerServer;
+  readonly record: HostRecord | null;
+  readonly state: BuildServerState;
+  readonly why: string | null;
+}
 
 interface WaitingForRoom {
   readonly atMs: number;
@@ -575,9 +591,14 @@ export class HetznerBackend implements Backend {
 
   async maintain(given?: AbortSignal): Promise<void> {
     const signal = this.#untilDisposed(given);
-    await this.hostRecords.sweep(signal);
+    const hostSweepFailed = await this.hostRecords.sweep(signal).then(
+      () => null,
+      (error: unknown) => (error instanceof Error ? error : new Error(String(error))),
+    );
     await this.#hostImages.reconcile((line) => this.#context.log?.(line), signal).catch((error) => this.#context.logError("reconcile host image snapshots", error));
     await this.#hostImages.builds.sweep(signal);
+    await this.#deleteBuildServersNoBuildUses(signal).catch((error) => this.#context.logError("delete the Hetzner Cloud host image build servers no build uses", error));
+    if (hostSweepFailed) throw hostSweepFailed;
     await this.#removeFromTailnet("every one this install has no host for", signal);
     await this.#labelOwnPrimaryIps(signal).catch((error) => this.#context.logError("label the primary IPs of this install's Hetzner Cloud servers", error));
     const idleMs = this.#config.idleMinutes * 60_000;
@@ -615,17 +636,14 @@ export class HetznerBackend implements Backend {
     try {
       records = await this.hostRecords.records();
       const unclaimed = await this.hostRecords.unclaimedServers(signal);
+      const unusedBuilds = (await this.#buildServers(signal)).filter((build) => build.state === "unused");
       push("hetzner.api", "Hetzner Cloud API", "ok", `The token reads the project: ${records.length} host${records.length === 1 ? "" : "s"} of this install.`);
-      if (unclaimed.length) {
-        push(
-          "hetzner.unclaimed",
-          "Servers no host claims",
-          "warn",
-          `${unclaimed.map((each) => `${each.name} (made ${new Date(each.createdAtMs).toISOString()})`).join(", ")} carry this install's label, but are not hosts ${PRODUCT} knows. The sweep adopts a host's server, as after lost storage, and deletes any other 10 minutes after it was made.`,
-          "Wait for the next sweep, or delete them in Hetzner's Console.",
-        );
+      if (unclaimed.length || unusedBuilds.length) {
+        const hosts = unclaimed.length ? `${unclaimed.map((each) => `${each.name} (made ${new Date(each.createdAtMs).toISOString()})`).join(", ")} carry this install's label, but are not hosts ${PRODUCT} knows. The sweep adopts a host's server, as after lost storage, and deletes any other 10 minutes after it was made.` : "";
+        const builds = unusedBuilds.length ? `${unusedBuilds.map((build) => `${build.server.name} (made ${new Date(build.server.createdAtMs).toISOString()}), as ${build.why}`).join("; ")}: ${unusedBuilds.length === 1 ? "a host image build server" : "host image build servers"} no build uses. The sweep deletes ${unusedBuilds.length === 1 ? "it" : "each"} 10 minutes after it was made.` : "";
+        push("hetzner.unclaimed", "Servers no host claims", "warn", [hosts, builds].filter(Boolean).join(" "), "Wait for the next sweep, or delete them in Hetzner's Console.");
       } else {
-        push("hetzner.unclaimed", "Servers no host claims", "ok", `Every server with this install's label is a host ${PRODUCT} knows.`);
+        push("hetzner.unclaimed", "Servers no host claims", "ok", `Every server with this install's label is a host ${PRODUCT} knows, or a host image build server a build uses.`);
       }
     } catch (error) {
       if (signal?.aborted) throw error;
@@ -639,7 +657,7 @@ export class HetznerBackend implements Backend {
     if (unreachable) push("hetzner.reach", "Reaching hosts", "fail", unreachable + ".", "Turn the tailnet on, or set SSH from.");
     else push("hetzner.reach", "Reaching hosts", "ok", tailnetOn ? `Over the tailnet: each host joins it as it starts, with a key ${PRODUCT} makes for it, and its SSH is closed to the internet.` : `Over the internet, from ${this.#config.sshFrom.join(", ")}, with ${PRODUCT}'s own SSH key.`);
 
-    await this.#accountLimitCheck(push);
+    await this.#accountLimitCheck(push, signal);
 
     for (const architecture of this.#architectures) {
       await this.#serverTypeCheck(architecture, push, signal);
@@ -721,7 +739,12 @@ export class HetznerBackend implements Backend {
     const ipPrice = (ip: HetznerPrimaryIp) => price(found.pricing?.primaryIps[ip.type], ip.location);
     const volumePrice = (volume: HetznerVolume) => (found.pricing?.volumePerGBMonth != null ? volume.sizeGB * found.pricing.volumePerGBMonth : null);
     const billed = (createdAtMs: number, each: EurosBeforeVat | null) => (each ? `${perHour(each.hourly)}, ${euros(billedThisMonth({ hostId: "", startedAtMs: createdAtMs, endedAtMs: null }, each, now))} so far this month` : "its price not known");
-    const serverWords = (server: HetznerServer) => `${server.name} (${server.serverType}${server.labels[LABEL.role] === IMAGE_BUILD_ROLE ? ", a host image build" : ""}), ${billed(server.createdAtMs, serverPrice(server))}`;
+    const buildStates = new Map((await this.#buildServers(signal, found.servers).catch(() => [])).map((build) => [build.server.id, build.state]));
+    const buildWords = (server: HetznerServer) => {
+      const state = buildStates.get(server.id);
+      return server.labels[LABEL.role] === IMAGE_BUILD_ROLE ? `, a host image build${state ? ` ${BUILD_SERVER_STATE_WORDS[state]}` : ""}` : "";
+    };
+    const serverWords = (server: HetznerServer) => `${server.name} (${server.serverType}${buildWords(server)}), ${billed(server.createdAtMs, serverPrice(server))}`;
     const ipWords = (ip: HetznerPrimaryIp) => {
       const on = ip.assigneeId === null ? "on no server" : `on ${found.servers.find((server) => server.id === ip.assigneeId)?.name ?? `server ${ip.assigneeId}`}`;
       return `${ip.ip} (${ip.type === "ipv4" ? "IPv4" : "IPv6"}, ${on}), ${billed(ip.createdAtMs, ipPrice(ip))}`;
@@ -771,18 +794,19 @@ export class HetznerBackend implements Backend {
     );
   }
 
-  async #accountLimitCheck(push: (id: CheckId, name: string, status: DoctorCheck["status"], detail: string, fix?: string | null) => void): Promise<void> {
+  async #accountLimitCheck(push: (id: CheckId, name: string, status: DoctorCheck["status"], detail: string, fix?: string | null) => void, signal?: AbortSignal): Promise<void> {
     const name = "Account's limit";
     const last = await this.#accountLimit.last();
     if (!last) {
       push("hetzner.limit", name, "ok", "Hetzner Cloud refused no server for the account's limit since it last made one.");
       return;
     }
+    const builds = await this.#buildServersHoldWords(signal).catch(() => "");
     if (this.#now() < last.untilMs) {
-      push("hetzner.limit", name, "fail", `${coolingDownWords(last)}. Until then ${PRODUCT} makes no new host and builds no host image: a box goes on a host with room, or to another backend.`, ROOM_ADVICE);
+      push("hetzner.limit", name, "fail", `${coolingDownWords(last)}. Until then ${PRODUCT} makes no new host and builds no host image: a box goes on a host with room, or to another backend.${builds}`, ROOM_ADVICE);
       return;
     }
-    push("hetzner.limit", name, "ok", `${refusedWords(last)}. The next box that needs a new host asks Hetzner Cloud again.`);
+    push("hetzner.limit", name, "ok", `${refusedWords(last)}. The next box that needs a new host asks Hetzner Cloud again.${builds}`);
   }
 
   async #sizesCheck(architecture: Architecture, checks: DoctorCheck[], signal?: AbortSignal): Promise<void> {
@@ -1077,17 +1101,63 @@ export class HetznerBackend implements Backend {
   }
 
   async #ownBuildHoldingRoom(signal: AbortSignal | undefined): Promise<string> {
-    const builds = (await this.#hostImages.builds.records()).filter((record) => record.state === "ready" || record.state === "creating");
-    if (!builds.length) return "";
-    const told = await Promise.all(
-      builds.map(async (record) => {
-        const cores = (await this.#serverTypeNow(record.serverType, signal).catch(() => null))?.cores;
-        const architecture = this.#architectureOfType(record.serverType);
-        const endsBy = new Date(record.claimedAtMs + BUILD_TAKES_ABOUT_MS[architecture]).toISOString();
-        return `${record.serverName}, a ${record.serverType}${cores ? ` of ${cores} vCPUs` : ""}, since ${new Date(record.claimedAtMs).toISOString()}, which ends by about ${endsBy}`;
+    const told = await this.#buildServersWords(signal);
+    if (!told.length) return "";
+    return ` ${PRODUCT}'s own host image build holds some of that room: ${told.join("; ")}. ${PRODUCT} starts no other build while boxes wait for room.`;
+  }
+
+  async #buildServersHoldWords(signal: AbortSignal | undefined): Promise<string> {
+    const told = await this.#buildServersWords(signal);
+    return told.length ? ` ${PRODUCT}'s own host image build servers hold some of the account's vCPUs: ${told.join("; ")}.` : "";
+  }
+
+  async #buildServersWords(signal: AbortSignal | undefined): Promise<string[]> {
+    return Promise.all(
+      (await this.#buildServers(signal)).map(async ({ server, state }) => {
+        const cores = (await this.#serverTypeNow(server.serverType, signal).catch(() => null))?.cores;
+        const endsBy = new Date(server.createdAtMs + BUILD_TAKES_ABOUT_MS[this.#architectureOfType(server.serverType)]).toISOString();
+        const ends = state === "unused" ? "which no build uses, so the sweep deletes it" : `which ends by about ${endsBy}`;
+        return `${server.name}, a ${server.serverType}${cores ? ` of ${cores} vCPUs` : ""}, since ${new Date(server.createdAtMs).toISOString()}, ${BUILD_SERVER_STATE_WORDS[state]}, ${ends}`;
       }),
     );
-    return ` ${PRODUCT}'s own host image build holds some of that room: ${told.join("; ")}. ${PRODUCT} starts no other build while boxes wait for room.`;
+  }
+
+  async #buildServers(signal?: AbortSignal, listed?: readonly HetznerServer[]): Promise<BuildServer[]> {
+    const isBuildServer = (server: HetznerServer) => server.labels[LABEL.install] === this.#context.installId && server.labels[LABEL.role] === IMAGE_BUILD_ROLE;
+    const servers = (listed ?? (await this.#api.servers({ ...this.hostRecords.installLabels, [LABEL.role]: IMAGE_BUILD_ROLE }, signal))).filter(isBuildServer);
+    const records = new Map((await this.#hostImages.builds.records()).map((record) => [record.hostId, record]));
+    const found: BuildServer[] = [];
+    for (const server of servers) {
+      const known = records.get(server.labels[LABEL.host] ?? "");
+      const record = known && known.serverName === server.name ? known : null;
+      if (record && this.#hostImages.runsHere(record.hostId)) found.push({ server, record, state: "building", why: null });
+      else if (record && (await this.#hostImages.waitsForItsSnapshot(record.hostId))) found.push({ server, record, state: "snapshot", why: null });
+      else {
+        const why = record ? await this.#whyNoRunCarriesOn(record, signal) : `${PRODUCT} has no record of a build on it`;
+        found.push({ server, record, state: why ? "unused" : "left", why });
+      }
+    }
+    return found;
+  }
+
+  async #whyNoRunCarriesOn(record: HostRecord, signal?: AbortSignal): Promise<string | null> {
+    const saved = await this.#hostImages.saved(record.hostId);
+    if (record.state !== "ready" || !saved) return "no build on it was left to carry on with";
+    const architecture = ARCHITECTURE_WORDS[saved.architecture];
+    if (!this.#architectures.includes(saved.architecture) || !this.#buildsHostImages(saved.architecture)) return `${PRODUCT} builds no ${architecture} host image now`;
+    if (saved.fingerprint !== this.#hostImages.fingerprint()) return `${PRODUCT}'s image scripts changed since the build started`;
+    const app = await this.#bbApp(signal);
+    if (app !== null && saved.appSha256 !== null && app !== saved.appSha256) return "BB's server gives another build of its app than the build started with";
+    if (!(await this.#inUseOrWanted(saved.architecture))) return `no ${architecture} host runs and no ${architecture} box was asked for in the last ${BUILDS_ONLY_WHEN_WANTED_WITHIN_MS / (24 * 3_600_000)} days`;
+    return null;
+  }
+
+  async #deleteBuildServersNoBuildUses(signal?: AbortSignal): Promise<void> {
+    for (const build of await this.#buildServers(signal)) {
+      if (build.state !== "unused" || !build.record || this.#now() - build.server.createdAtMs <= UNCLAIMED_SERVER_GRACE_MS || this.#hostImages.runsHere(build.record.hostId)) continue;
+      this.#context.log?.(`Deleting host image build server ${build.server.name}, which an earlier run of ${PRODUCT} left, as ${build.why}.`);
+      await this.#hostImages.deleteLeft(build.record, signal);
+    }
   }
 
   async #boxesWaitedForRoomAt(): Promise<number | null> {
@@ -1167,7 +1237,7 @@ export class HetznerBackend implements Backend {
   async #whyBuildWaits(architecture: Architecture, signal?: AbortSignal): Promise<string> {
     const otherBuilding = [...this.#buildingHostImage.keys()].find((other) => other !== architecture);
     if (otherBuilding) return ` It waits for the ${ARCHITECTURE_WORDS[otherBuilding]} host image's build to finish, as ${PRODUCT} builds one at a time.`;
-    if (await this.#hostImages.resumable(architecture)) return "";
+    if (await this.#hostImages.resumable(architecture, await this.#bbApp(signal))) return "";
     const noBuild = await this.#whyNoBuildStarts(architecture, signal);
     if (noBuild) return ` ${noBuild}`;
     const boxesWaited = await this.#boxesWaitedForRoomAt();
@@ -1206,8 +1276,10 @@ export class HetznerBackend implements Backend {
 
   async #hostImageBuildDue(architecture: Architecture, signal?: AbortSignal): Promise<string | null> {
     if (!this.#buildsHostImages(architecture) || this.#buildingHostImage.size > 0 || (this.#reach?.canReach() ?? null) !== null) return null;
-    for (const other of this.#architectures) if (other !== architecture && (await this.#hostImages.resumable(other))) return null;
-    const resumable = await this.#hostImages.resumable(architecture);
+    const app = await this.#bbApp(signal);
+    for (const other of this.#architectures) if (other !== architecture && (await this.#hostImages.resumable(other, app))) return null;
+    if (!(await this.#inUseOrWanted(architecture))) return null;
+    const resumable = await this.#hostImages.resumable(architecture, app);
     if (!resumable && (await this.#whyNoBuildStarts(architecture, signal)) !== null) return null;
     if ((await this.#boxesWaitedForRoomAt()) !== null && !resumable) return null;
     const failures = await this.#failures(architecture);
@@ -1282,7 +1354,8 @@ export class HetznerBackend implements Backend {
         }
         if (error instanceof HetznerError && (error.overLimit || error.unavailable)) {
           await this.#context.storage.set(HOST_IMAGE_WAITING_KEY[architecture], { atMs: this.#now(), why: error.message } satisfies WaitingForRoom);
-          this.#context.log?.(`The ${ARCHITECTURE_WORDS[architecture]} host image waits for room in the Hetzner Cloud project: ${error.message}`);
+          const builds = error.overLimit ? await this.#buildServersHoldWords(signal).catch(() => "") : "";
+          this.#context.log?.(`The ${ARCHITECTURE_WORDS[architecture]} host image waits for room in the Hetzner Cloud project: ${error.message}${builds}`);
           return;
         }
         const making = await this.#hostImages.beingMade(signal, architecture).catch(() => null);
