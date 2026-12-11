@@ -21,7 +21,9 @@ const GUEST = fileURLToPath(new URL("../setup/proxmox-lxc/template/guest/", impo
 const SCRIPT = join(GUEST, "move-home-tools.sh");
 const TOOL_ARCH = process.arch === "arm64" ? "arm64" : "x86_64";
 const CODEX_TARGET = TOOL_ARCH === "arm64" ? "aarch64-unknown-linux-musl" : "x86_64-unknown-linux-musl";
-const USER = userInfo().username;
+const TEST_RUNS_AS_ROOT = userInfo().uid === 0;
+const USER = TEST_RUNS_AS_ROOT ? "nobody" : userInfo().username;
+const BOX_USER_UID = TEST_RUNS_AS_ROOT ? 65534 : userInfo().uid;
 const THREAD = "thr_tools";
 const PI_PACKAGE = "@earendil-works/pi-coding-agent";
 const SETTINGS = [".claude/settings.json", ".claude.json", ".codex/config.toml", ".codex/auth.json", ".pi/agent/auth.json"];
@@ -86,6 +88,7 @@ function oldBox(options: { readonly claudeSha?: string } = {}): OldBox {
   writeFileSync(join(stubs, "runuser"), '#!/bin/sh\n[ "$1" != -u ] || shift 2\n[ "$1" != -- ] || shift\nexec "$@"\n', { mode: 0o755 });
   writeFileSync(join(stubs, "getent"), `#!/bin/sh\necho "$2:x:1000:1000::${home}:/bin/bash"\n`, { mode: 0o755 });
   writeFileSync(join(stubs, "curl"), FAKE_CURL, { mode: 0o755 });
+  writeFileSync(join(stubs, "id"), `#!/bin/sh\ncase "$1" in -un) echo ${USER} ;; -u) echo ${BOX_USER_UID} ;; *) exec /usr/bin/id "$@" ;; esac\n`, { mode: 0o755 });
   writeFileSync(downloaded, "");
   program(join(home, ".local", "bin", "npm"), "");
   writeFileSync(join(home, ".local", "bin", "npm"), FAKE_NPM, { mode: 0o755 });
