@@ -49,6 +49,12 @@ act: after the thread moves, or the user changes a provider's projects, a
 box already there keeps working but cannot grow, restore onto a new guest,
 be forked there or start a child thread.
 
+A provider may make only some kinds. `box_list` names such providers under
+"Providers that make only some kinds", and does not list them for the
+other kinds: the next provider in order makes those, even for a project
+the first is kept for. `on` that names one for a kind it does not make is
+refused, and so is a fork of such a kind there.
+
 - A kind's providers say what their boxes are, in brackets after each
   name, where that differs: VMs, containers, or an SSH host pool's
   physical machines, each lent whole with its own cores, memory and, on a

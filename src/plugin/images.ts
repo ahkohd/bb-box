@@ -127,6 +127,7 @@ export interface ImageJobsDeps {
   backends(): readonly Backend[];
   /** The plugin's setup/ directory. */
   readonly setup: string;
+  offersKind?(backendId: string, kind: string): boolean;
   /** BB's server URL, for images to have BB's app, or null. */
   bbUrl(): string | null;
   readonly facts: ImageFacts;
@@ -656,7 +657,8 @@ export class ImageJobs {
       const views = await this.list(signal);
       const limit = started + (options.limitMs ?? RUN_LIMIT_MS);
       // After a BB update, the images with BB's old app alone; the others stay for the night.
-      const taken = (view: ImageView) => (options.image ? view.name === options.image : !!view.due && (options.only !== "bb-app" || this.#appStale(view.build, app)));
+      const offered = (view: ImageView) => this.#deps.offersKind?.(view.backend, view.build.kind) ?? true;
+      const taken = (view: ImageView) => (options.image ? view.name === options.image : !!view.due && offered(view) && (options.only !== "bb-app" || this.#appStale(view.build, app)));
       /** A taken image's outcome, in the run's lines and its progress. */
       const note = (line: RunLine & { outcome: RunProgress["images"][number]["state"] }) => {
         lines.push(line);
@@ -723,7 +725,8 @@ export class ImageJobs {
             : { name: view.name, outcome: "failed", detail: result.reason ?? "no reason given" };
         note(outcome);
       }
-      if (!options.image) for (const view of views) if (!taken(view)) lines.push({ name: view.name, outcome: "skipped", detail: view.due ? "it is due for another reason than a BB update: the night refreshes it" : "not due" });
+      const skipped = (view: ImageView) => (!offered(view) ? `${view.backend} does not offer ${view.build.kind} boxes` : view.due ? "it is due for another reason than a BB update: the night refreshes it" : "not due");
+      if (!options.image) for (const view of views) if (!taken(view)) lines.push({ name: view.name, outcome: "skipped", detail: skipped(view) });
       if (bakes && options.only !== "bb-app" && !options.image) lines.push(...(await bakes.maintain({ until: limit, signal })));
       const ok = !lines.some((line) => line.outcome === "failed");
       if (!signal.aborted) await this.#deps.storage.set(LAST_RUN, { at: this.#now(), ok, lines });

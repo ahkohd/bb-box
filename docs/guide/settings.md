@@ -59,6 +59,8 @@ A backend with NVIDIA cards, Proxmox LXC or Docker, has a GPUs section: boxes pe
 
 Projects lists your BB projects, each with a switch. While none is on, every project uses the backend, as a new backend does. Turn on the projects a backend is for, such as a work account billed to your employer or a server bought for one project, to keep it for them. Each switch saves at once. See [backends kept for projects](#backends-kept-for-projects).
 
+Kinds lists the kinds the backend can make, each with a switch. While every switch is on, it offers every kind it can, as a new backend does. Turn a kind off to have the next backend in the list make it instead, such as a paid cloud account kept for Macs while Linux comes from your own server. The last kind left on stays on: turn the backend off instead. Each switch saves at once. See [the kinds a backend offers](#the-kinds-a-backend-offers).
+
 A backend with several hosts lists them under Hosts. A new box goes to the first host in the list with room. Each host has its own switch.
 
 A backend with standard images lists them under Images, each with its state and age, and **Try again** on one whose last rebuild failed. **Open the Images page** goes to all of them.
@@ -81,6 +83,28 @@ A backend kept for projects serves only threads in those projects:
 - BB Box asks BB for the thread's project each time. If BB cannot say just then, the thread uses only the backends every project shares, and a child thread on a box on a kept backend is refused until BB answers. On a backend every project shares, a child thread starts as before.
 
 `bb box doctor` lists each backend's projects. In a thread, it says only whether each backend serves that thread's project. It warns when none of them is still in BB, as after the projects were deleted: no thread can use that backend until you choose its projects again or let every project use it.
+
+### The kinds a backend offers
+
+A backend's kinds field lists the kinds it offers. Left empty, it offers every kind it can. With a list:
+
+- It makes no box of another kind: not for a thread, a spare, a warm pool, a fork, a project's image or a desktop built on demand. The next backend in the list that offers the kind makes it instead.
+- A backend kept for projects still comes first for its projects' threads, but only for the kinds it offers. Linux boxes for those threads come from the next backend.
+- A spare already made there of a kind it no longer offers is released, and a backend that offers the kind makes the next one.
+- A warm count for a kind it no longer offers is kept but unused, and its warm boxes are released. They come back if the backend offers the kind again.
+- A fork of a box of a kind it no longer offers is refused there, as a fork stays on its source's backend. The box itself keeps working. It can stop, start, grow, shrink, be snapshotted, be restored, even onto a new guest, and be released.
+- Its builds of projects' images for those kinds are not used or made again, and the night's rebuild leaves its standard images of those kinds. `bb box images build` still rebuilds one by name.
+
+Turning a kind off in the Kinds list above is different: it stops every backend offering it.
+
+Set it on the backend's page, under Kinds, or from a terminal:
+
+```sh
+bb box backend set namespace:a --field kinds=macos,macos-desktop,ios
+bb box backend set namespace:a --unset kinds
+```
+
+A kind the backend cannot make is refused, with the kinds it can. `bb box backend list`, `bb box kinds` and `bb box doctor` show the list, such as "namespace:a offers macos, macos-desktop, ios (set in its kinds field)". In a thread, they show only backends that serve its project.
 
 ### Adding a backend
 
@@ -166,6 +190,6 @@ If someone saves the settings while you are changing a form, BB Box reloads the 
 
 ## From the command line
 
-You can see and change the same settings from a terminal. `bb box backend add`, `bb box backend set` and `bb box backend remove` change a backend, and `bb box backend set <id> --projects "Work, Client"` keeps one for projects by name, or for every project again with `--projects ""`, `bb box kind set` a kind, and `bb box option set` the options under Options. Each makes one checked save, as the page does: it is refused for the same reasons, and it says what it changed and how the backend's checks went. `bb box config show` prints the whole configuration, and `bb box config apply` saves a whole file. `bb box doctor` runs every health check. See the [command-line reference](../reference/cli.md) and [health checks](../reference/checks.md).
+You can see and change the same settings from a terminal. `bb box backend add`, `bb box backend set` and `bb box backend remove` change a backend, and `bb box backend set <id> --projects "Work, Client"` keeps one for projects by name, or for every project again with `--projects ""`. `bb box backend set <id> --field kinds=macos,ios` sets the kinds it offers, and `--unset kinds` gives it every kind again. `bb box kind set` a kind, and `bb box option set` the options under Options. Each makes one checked save, as the page does: it is refused for the same reasons, and it says what it changed and how the backend's checks went. `bb box config show` prints the whole configuration, and `bb box config apply` saves a whole file. `bb box doctor` runs every health check. See the [command-line reference](../reference/cli.md) and [health checks](../reference/checks.md).
 
 To have an agent set bb-box up for you, ask it in a thread, such as "set up Docker boxes here". bb-box gives agents the `bb-box-setup` skill, which says what to ask you, which scripts to run where, how to take a secret from you without seeing it, and how to prove it worked with a first box.

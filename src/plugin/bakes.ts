@@ -131,6 +131,7 @@ export interface ImageBakesDeps {
   backends(): readonly Backend[];
   /** The projects' images, as the configuration has them now. */
   images(): Readonly<Record<string, ImageConfig>>;
+  offersKind?(backendId: string, kind: string): boolean;
   readonly storage: BackendStorage;
   /** The plugin's setup/ directory, whose guest scripts finalize a build. */
   readonly setup: string;
@@ -230,8 +231,12 @@ export class ImageBakes {
       image.kinds.includes(kind) &&
       !UNBAKED_KINDS.has(kind) &&
       !!backend.images?.startsFrom &&
-      backend.kinds().some((offered) => offered.id === kind)
+      this.#offers(backend, kind)
     );
+  }
+
+  #offers(backend: Backend, kind: string): boolean {
+    return backend.kinds().some((offered) => offered.id === kind) && (this.#deps.offersKind?.(backend.id, kind) ?? true);
   }
 
   /** The current baked build of an image for a kind on a backend, for an acquire, or null. */
@@ -418,7 +423,7 @@ export class ImageBakes {
   /** The backend a try runs on: the one asked for, or the first that bakes the kind. */
   #tryBackend(input: TryInput): Backend {
     if (UNBAKED_KINDS.has(input.kind)) throw new BoxError("unsupported", `A ${input.kind} image is not built: its boxes run the script as they start, as a build would hold one GPU's devices. Try it on linux-desktop-cpu.`);
-    const bakes = (backend: Backend) => !!backend.images?.startsFrom && backend.kinds().some((offered) => offered.id === input.kind);
+    const bakes = (backend: Backend) => !!backend.images?.startsFrom && this.#offers(backend, input.kind);
     if (input.on) {
       const backend = this.#backend(input.on);
       if (!backend) throw new BoxError("not_found", `There is no backend ${input.on} on. box_list names them.`);

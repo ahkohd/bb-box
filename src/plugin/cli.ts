@@ -7,6 +7,7 @@ import { isAbsolute, resolve } from "node:path";
 import { PluginCliError, cliCommand, defineCli, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import { BoxError, OPERATOR, describeError, isAcquiring, type BoxRecord } from "../core/boxes.ts";
 import { EVERYONE, NONE_SERVES_THREAD } from "../core/reserved.ts";
+import { kindsSetWords } from "../core/backend-kinds.ts";
 import { BY_COMMAND } from "../core/box-log.ts";
 import type { DoctorReport } from "../backends/types.ts";
 import { withoutSecretVersions, type ImageBake, type Problem } from "../core/document.ts";
@@ -256,12 +257,14 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           },
         }),
         kinds: cliCommand({
-          summary: "List the kinds of box the active backends offer. In a thread, or with --thread, only those of the backends that serve its project.",
+          summary: "List the kinds of box the active backends offer, and the backends whose kinds field limits what they offer. In a thread, or with --thread, only those of the backends that serve its project.",
           options: { ...threadOption, ...jsonOption },
           async run({ options }, ctx) {
             const threadId = options.thread ?? ctx.threadId;
-            const kinds = await app.kinds(threadId ? await app.boxes.audienceNow(threadId, await projectOfThread(app, threadId, options.thread, ctx)) : EVERYONE);
+            const audience = threadId ? await app.boxes.audienceNow(threadId, await projectOfThread(app, threadId, options.thread, ctx)) : EVERYONE;
+            const kinds = await app.kinds(audience);
             if (options.json) return json(kinds);
+            const kindsSet = app.kindsSet(audience).map(kindsSetWords);
             if (!kinds.length && app.boxes.kinds().length) return out(NONE_SERVES_THREAD);
             if (!kinds.length) return out(`No backend is on, so there are no kinds. bb box setup docker sets up Docker on the machine that runs BB; or add one with bb box backend add <type>, or in ${PRODUCT}'s settings.`);
             return out(
@@ -270,6 +273,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
                   const presets = kind.presets.map((preset) => `  ${preset.name}${preset.name === kind.defaultPreset ? " (default)" : ""}: ${preset.words}`);
                   return [`${kind.id}: ${kind.label}${kind.gpu ? " (GPU)" : ""}, on ${kind.offers.map((offer) => offer.name).join(", ")}. ${kind.description} ${[adminText(kind), dockerText(kind), kindResizeText(kind), kindSnapshotText(kind)].filter(Boolean).join(" ")}`, ...presets, `  largest: ${kind.largest.words}`, ...kind.offers.flatMap((offer) => (offer.largest ? [`  largest on ${offer.name}: ${offer.largest.words}`] : []))].join("\n");
                 })
+                .concat(kindsSet)
                 .join("\n"),
             );
           },

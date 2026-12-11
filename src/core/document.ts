@@ -69,6 +69,13 @@ export interface BackendConfig {
    * order, as on any backend. Your own machines may still be made on it.
    */
   readonly projects?: readonly string[];
+  /**
+   * The kinds it offers, by their IDs (#1587). Left out or empty, it offers every kind its type can make, as a backend
+   * did before. With a list, it makes no box of another kind: not for a thread, a spare, a warm pool, a fork or a build
+   * of a project's image, and the next backend in order that offers the kind takes it. Each kind must be one its type
+   * can make. Spares already made of another kind are released; warm counts for another kind stay, unused.
+   */
+  readonly kinds?: readonly string[];
   /** For a driver with host fields. */
   readonly hosts?: readonly HostConfig[];
 }
@@ -505,7 +512,7 @@ const IMAGE_SETTINGS = "It has kinds, script, check, bake, projects, source and 
 const SIZE_SETTINGS = "A size has cores, memoryMiB and diskGiB.";
 const PRESET_NAMES = "The presets are small, medium and large.";
 const KIND_SETTINGS = "A kind has enabled, presets, default, largest, spares and gpu.";
-const BACKEND_SETTINGS = "A backend has id, type, label, enabled, fields, warm, projects and hosts.";
+const BACKEND_SETTINGS = "A backend has id, type, label, enabled, fields, warm, projects, kinds and hosts.";
 const HOST_SETTINGS = "A host has name, enabled and fields.";
 const IMAGE_NAME_RULE = 'Name an image with a lower-case letter first, then letters, digits and "-", up to 40, and not "standard".';
 
@@ -878,8 +885,8 @@ function readBackend(
     return null;
   }
   const path = `backends.${id}`;
-  const known = new Set(["id", "type", "label", "enabled", "fields", "warm", "projects", "hosts"]);
-  for (const key of Object.keys(value)) if (!known.has(key)) problem(`${path}.${key}`, `A backend has id, type, label, enabled, fields, warm, projects and hosts, not "${key}".`, unknownKey(path, Object.keys(value), key, BACKEND_SETTINGS));
+  const known = new Set(["id", "type", "label", "enabled", "fields", "warm", "projects", "kinds", "hosts"]);
+  for (const key of Object.keys(value)) if (!known.has(key)) problem(`${path}.${key}`, `A backend has id, type, label, enabled, fields, warm, projects, kinds and hosts, not "${key}".`, unknownKey(path, Object.keys(value), key, BACKEND_SETTINGS));
   let label: string | undefined;
   if (value.label !== undefined && value.label !== null) {
     if (typeof value.label === "string" && value.label.trim() && value.label.length <= 64) label = value.label.trim();
@@ -906,6 +913,7 @@ function readBackend(
   }
 
   const projects = readBackendProjects(`${path}.projects`, value.projects, problem);
+  const kinds = readBackendKinds(`${path}.kinds`, value.kinds, driver, problem);
 
   let hosts: HostConfig[] | undefined;
   if (value.hosts !== undefined && value.hosts !== null) {
@@ -931,8 +939,38 @@ function readBackend(
     fields,
     ...(Object.keys(warm).length ? { warm } : {}),
     ...(projects.length ? { projects } : {}),
+    ...(kinds.length ? { kinds } : {}),
     ...(hosts ? { hosts } : {}),
   };
+}
+
+function readBackendKinds(path: string, value: unknown, driver: BackendDriver<any>, problem: ProblemAt): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
+    problem(path, "kinds is a list of kind IDs, or empty for every kind the backend can offer.");
+    return [];
+  }
+  const kinds = [...new Set((value as string[]).map((kind) => kind.trim()).filter((kind) => kind.length))];
+  const offerable = offerableKinds(driver);
+  const canOffer = `${driver.label} can offer ${offerable.join(", ")}.`;
+  for (const kind of kinds) {
+    if (isEarlierKindId(kind)) problem(path, earlierWords(kind));
+    else if (KIND_INFO[kind] && !offerable.includes(kind)) problem(path, `${driver.label} cannot offer ${kind} boxes. ${canOffer}`);
+    else if (!offerable.includes(kind)) problem(path, `There is no kind "${kind}". ${canOffer}`, unnamedValue(path, `One of the kinds given is not a kind. ${canOffer}`));
+  }
+  return kinds;
+}
+
+export function offerableKinds(driver: Pick<BackendDriver<any>, "kinds" | "sharedKinds">): string[] {
+  return [...new Set([...driver.kinds, ...(driver.sharedKinds ?? [])])];
+}
+
+export function backendOffersKind(backend: Pick<BackendConfig, "kinds">, kind: string): boolean {
+  return !backend.kinds?.length || backend.kinds.includes(kind);
+}
+
+export function offeredOn(document: ConfigDocument, backend: Pick<BackendConfig, "kinds">, kind: string): boolean {
+  return kindOn(document, kind) && backendOffersKind(backend, kind);
 }
 
 export const MOST_BACKEND_PROJECTS = 100;

@@ -89,7 +89,7 @@ function backend(id = "proxmox-lxc", options: { startsFrom?: boolean; fail?: (sc
   return { backend: made, builds, ran, removed };
 }
 
-function bakes(backends: Backend[], images: Record<string, ImageConfig> = { rust: IMAGE }) {
+function bakes(backends: Backend[], images: Record<string, ImageConfig> = { rust: IMAGE }, offersKind?: (backendId: string, kind: string) => boolean) {
   const clock = { now: NOW };
   const storage = new MemoryStorage();
   const config = { images };
@@ -100,6 +100,7 @@ function bakes(backends: Backend[], images: Record<string, ImageConfig> = { rust
   const made = new ImageBakes({
     backends: () => backends,
     images: () => config.images,
+    ...(offersKind ? { offersKind } : {}),
     storage,
     setup: new URL("../setup/", import.meta.url).pathname,
     now: () => clock.now,
@@ -402,4 +403,19 @@ test("a try that fails says which step and gives the build's last lines; a GPU d
   await assert.rejects(on.try({ name: "try", kind: "linux", script: "true\n", on: "docker" }), (error: unknown) => error instanceof BoxError && error.code === "not_found");
   const plain = bakes([backend("docker", { startsFrom: false }).backend], {});
   await assert.rejects(plain.bakes.try({ name: "try", kind: "linux", script: "true\n" }), /No backend that is on builds linux images/);
+});
+
+test("an image is not built or tried for a kind on a backend whose kinds field leaves the kind out (#1587)", async () => {
+  const lxc = backend("proxmox-lxc");
+  const other = backend("proxmox-lxc:other");
+  const { bakes: baking } = bakes([lxc.backend, other.backend], { always: { ...IMAGE, bake: "always" } }, (backendId, kind) => !(backendId === "proxmox-lxc" && kind === "linux"));
+  baking.ready(box({ name: "always", state: "done" }));
+  baking.ready(box({ name: "always", state: "done" }, "linux", "proxmox-lxc:other"));
+  await settled(baking);
+  assert.deepEqual([lxc.ran, other.builds.filter((build) => !build.current).map((build) => `${build.image} ${build.kind}`)], [[], ["always linux"]]);
+
+  const { bakes: on } = bakes([backend("proxmox-lxc").backend], {}, (_backend, kind) => kind !== "linux");
+
+  await assert.rejects(on.try({ name: "try", kind: "linux", script: "true\n" }), /No backend that is on builds linux images/);
+  await assert.rejects(on.try({ name: "try", kind: "linux", script: "true\n", on: "proxmox-lxc" }), (error: unknown) => error instanceof BoxError && error.code === "unsupported" && /builds no linux image/.test(error.message));
 });

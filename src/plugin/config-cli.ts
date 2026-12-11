@@ -3,11 +3,12 @@ import { readFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { PluginCliError, cliCommand, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import { GPU_PARTS, type DoctorReport, type GpuPart } from "../backends/types.ts";
-import { withoutSecretVersions, type ConfigDocument, type Problem } from "../core/document.ts";
+import { withoutSecretVersions, type BackendConfig, type ConfigDocument, type Problem } from "../core/document.ts";
 import { digestOf } from "../core/saves.ts";
 import { PRESETS, type Preset } from "../core/sizes.ts";
 import type { ConfigState, Configuration, DriverView, FieldView } from "./configuration.ts";
 import {
+  KINDS_FIELD,
   OPTIONS,
   addBackend,
   addHost,
@@ -361,6 +362,11 @@ export function fieldLine(field: FieldView, value: unknown, replaced?: unknown):
   return `  ${field.key} (${kinds}) [${field.group}]: ${field.label}. ${lead}${inherits} Now: ${current}.`;
 }
 
+function kindsFieldLine(driver: DriverView, backend: BackendConfig | null): string {
+  const now = backend?.kinds?.length ? backend.kinds.join(", ") : "unset, so every kind it can";
+  return `  ${KINDS_FIELD} (kinds, separated by commas) [kinds]: Kinds it offers. Of ${driver.offerable.join(", ")}; another backend makes the rest. Now: ${now}.`;
+}
+
 function backendLine(state: ConfigState, id: string): string {
   const backend = state.backends.find((candidate) => candidate.id === id)!;
   const stored = state.document.backends.find((candidate) => candidate.id === id)!;
@@ -370,7 +376,7 @@ function backendLine(state: ConfigState, id: string): string {
     ? "not checked yet"
     : `last checked ${new Date(doctor.at).toISOString()}${doctor.revision !== null ? ` at revision ${doctor.revision}` : ""}: ${doctor.report.ok ? "passed" : "failed"}${doctor.revision !== null && backend.changed > doctor.revision ? ", and changed since" : ""}`;
   const lines = [
-    `${id} (${backend.label}${backend.form ? `, ${backend.form}` : ""}): ${stored.enabled ? "on" : "off"}, ${words}${backend.kinds.length ? `, offers ${backend.kinds.join(", ")}` : ""}${backend.boxes ? `, ${backend.boxes} ${backend.boxes === 1 ? "box" : "boxes"}` : ""}; ${check}.`,
+    `${id} (${backend.label}${backend.form ? `, ${backend.form}` : ""}): ${stored.enabled ? "on" : "off"}, ${words}${backend.kinds.length ? `, offers ${backend.kinds.join(", ")}${stored.kinds?.length ? " (set in its kinds field)" : ""}` : ""}${backend.boxes ? `, ${backend.boxes} ${backend.boxes === 1 ? "box" : "boxes"}` : ""}; ${check}.`,
   ];
   const warm = Object.entries(stored.warm ?? {});
   if (warm.length) lines.push(`  warm: ${warm.map(([kind, count]) => `${count} ${kind}`).join(", ")}`);
@@ -452,8 +458,8 @@ export function configCommands(configuration: Configuration, projects: () => Pro
         const document = withoutSecretVersions(state.document);
         const backend = document.backends.find((candidate) => candidate.id === positionals.backend) ?? null;
         const driver = driverView(state, backend?.type ?? positionals.backend);
-        if (options.json) return json({ type: driver.type, backend: backend?.id ?? null, fields: driver.fields.map((field) => ({ ...field, value: backend?.fields[field.key] })), hostFields: driver.hostFields, hosts: backend?.hosts ?? [] });
-        const lines = [`${backend ? `Backend ${backend.id}, ` : ""}${driver.label} (${driver.type}). Its guide: ${driver.setup.guide}.`, "Fields:", ...driver.fields.map((field) => fieldLine(field, backend?.fields[field.key], field.replaces ? backend?.fields[field.replaces] : undefined))];
+        if (options.json) return json({ type: driver.type, backend: backend?.id ?? null, fields: driver.fields.map((field) => ({ ...field, value: backend?.fields[field.key] })), kinds: { offers: driver.offerable, value: backend?.kinds ?? [] }, hostFields: driver.hostFields, hosts: backend?.hosts ?? [] });
+        const lines = [`${backend ? `Backend ${backend.id}, ` : ""}${driver.label} (${driver.type}). Its guide: ${driver.setup.guide}.`, "Fields:", ...driver.fields.map((field) => fieldLine(field, backend?.fields[field.key], field.replaces ? backend?.fields[field.replaces] : undefined)), kindsFieldLine(driver, backend)];
         if (driver.hostFields.length) {
           lines.push("Each host's fields, with bb box backend host add:", ...driver.hostFields.map((field) => fieldLine(field, undefined).replace(/ Now: [^\n]*$/, "")));
           for (const host of backend?.hosts ?? []) lines.push(`Host ${host.name}: ${host.enabled ? "on" : "off"}${Object.entries(host.fields).map(([key, value]) => `, ${key} ${JSON.stringify(value)}`).join("")}.`);
@@ -488,7 +494,7 @@ export function configCommands(configuration: Configuration, projects: () => Pro
       },
     }),
     "backend set": cliCommand({
-      summary: "Change a backend: its fields, secrets, switch, name, warm boxes or the projects it is kept for, through the same checked save as the settings page, then run its checks. Exits 2 when it saved and its checks failed.",
+      summary: "Change a backend: its fields, secrets, switch, name, warm boxes, the projects it is kept for, or the kinds it offers with --field kinds=, through the same checked save as the settings page, then run its checks. Exits 2 when it saved and its checks failed.",
       positionals: [{ name: "backend", description: "The backend's ID, from bb box backend list.", required: true }],
       options: backendOptions(),
       run: async ({ positionals, options }, ctx) => {
