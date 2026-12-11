@@ -1,6 +1,6 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
@@ -946,6 +946,95 @@ test("refresh.ps1 reads no version for Claude Code, Codex or Pi while the machin
   assert.deepEqual(versions(), { "claude-code": "2.1.283", codex: "0.157.1", pi: "0.87.1" }, "the box user's copies, at their pins");
   for (const folder of ["claude", "codex", "pi"]) mkdirSync(join(machineTools, folder), { recursive: true });
   assert.deepEqual(versions(), { "claude-code": null, codex: null, pi: null }, "with an older image's machine-wide copies, each is installed again, which removes them");
+});
+
+const REFRESH_FUNCTIONS_HARNESS = (names: string[], variables: string[], body: string[]) =>
+  [
+    "$ErrorActionPreference = 'Stop'",
+    "$tokens = $null; $errors = $null",
+    "$ast = [Management.Automation.Language.Parser]::ParseFile($env:REFRESH_SCRIPT, [ref]$tokens, [ref]$errors)",
+    "if ($errors.Count) { throw ($errors -join '; ') }",
+    `foreach ($name in ${names.map((name) => `'${name}'`).join(", ")}) { . ([scriptblock]::Create($ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true).Extent.Text)) }`,
+    `foreach ($variable in ${variables.map((name) => `'$${name}'`).join(", ")}) { . ([scriptblock]::Create($ast.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq $variable }, $false).Extent.Text)) }`,
+    ...body,
+  ].join("\n");
+
+function runRefreshFunctions(harness: string, env: Record<string, string>) {
+  return spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", harness], {
+    env: { ...process.env, ...env, REFRESH_SCRIPT: join(SETUP, "windows", "refresh.ps1"), SystemDrive: "/" },
+    encoding: "utf8",
+  });
+}
+
+test("refresh.ps1 removes Windows' superseded components, and a restart comes first when Windows asks for one, as an image grew by each month's updates", (t) => {
+  if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
+  const root = tempDir("refresh-components");
+  const said = join(root, "dism-args");
+  const dism = join(root, "dism.ps1");
+  writeFileSync(dism, `Set-Content -LiteralPath '${said}' -Value ($args -join ' ')\nexit [int]$env:DISM_EXIT\n`);
+  const harness = REFRESH_FUNCTIONS_HARNESS(
+    ["Step", "Get-FreeBytes", "Step-Freed", "Remove-SupersededComponents"],
+    ["ComponentStoreAwaitsRestart"],
+    ["$Dism = $env:FAKE_DISM; $restart = $false", "Remove-SupersededComponents", "\"restart: $restart\""],
+  );
+  const run = (exit: number) => runRefreshFunctions(harness, { FAKE_DISM: dism, DISM_EXIT: String(exit) });
+
+  const cleaned = run(0);
+  assert.equal(cleaned.status, 0, cleaned.stderr);
+  assert.equal(readFileSync(said, "utf8").trim(), "/English /Online /Cleanup-Image /StartComponentCleanup /ResetBase");
+  assert.match(cleaned.stdout, /Component store: superseded components removed: [\d.]+ GB freed/);
+  assert.match(cleaned.stdout, /restart: False/);
+
+  const pending = run(-2146498513);
+  assert.equal(pending.status, 0, pending.stderr);
+  assert.match(pending.stdout, /Windows must restart before its superseded components can go[\s\S]*restart: True/, "the refresh restarts the box and runs again");
+
+  const failed = run(5);
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stdout + failed.stderr, /DISM could not remove superseded components: exit 0x00000005/);
+
+  const refresh = readFileSync(join(SETUP, "windows", "refresh.ps1"), "utf8");
+  assert.match(refresh, /if \(-not \$restart\) \{ Remove-SupersededComponents \}\n\s+if \(\$restart\) \{ Step 'a restart, then this again'; exit 3010 \}/, "only once nothing else waits for a restart, and before the record");
+});
+
+test("refresh.ps1 removes Edge's installer copies and downloads, not Edge, and leaves them while an Edge installer still runs", async (t) => {
+  if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
+  const root = tempDir("refresh-edge");
+  const file = (path: string) => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, "x");
+  };
+  const leftovers = [join(root, "Edge", "Temp", "source1124", "setup.exe"), join(root, "EdgeUpdate", "Download", "{56EB18F8}", "update.exe")];
+  const edge = join(root, "Edge", "Application", "158.0.4370.61", "msedge.exe");
+  const harness = REFRESH_FUNCTIONS_HARNESS(
+    ["Step", "Get-FreeBytes", "Step-Freed", "Get-EdgeInstallers", "Remove-EdgeInstallerLeftovers"],
+    ["EdgeInstallerLeftovers"],
+    ["$EdgeRoot = $env:FAKE_EDGE_ROOT; $EdgeUpdateWaitSeconds = 0", "Remove-EdgeInstallerLeftovers"],
+  );
+  const run = () => runRefreshFunctions(harness, { FAKE_EDGE_ROOT: root });
+
+  for (const path of [...leftovers, edge]) file(path);
+  const installer = join(root, "Edge", "Application", "158.0.4370.61", "Installer", "setup");
+  mkdirSync(dirname(installer), { recursive: true });
+  copyFileSync(execFileSync("sh", ["-c", "command -v sleep"], { encoding: "utf8" }).trim(), installer);
+  const running = spawn(installer, ["60"], { stdio: "ignore" });
+  t.after(() => running.kill());
+  const whileInstalling = run();
+  assert.equal(whileInstalling.status, 0, whileInstalling.stderr);
+  assert.match(whileInstalling.stdout, /Edge: still updating itself after 0 s, so its installer files stay/);
+  for (const path of leftovers) assert.ok(existsSync(path), `${path} stays while Edge's installer runs`);
+
+  running.kill();
+  await new Promise((done) => running.once("exit", done));
+  const after = run();
+  assert.equal(after.status, 0, after.stderr);
+  assert.match(after.stdout, /Edge: its installers' copies and downloads removed: [\d.]+ GB freed/);
+  for (const path of leftovers) assert.equal(existsSync(path), false, `${path} is removed`);
+  for (const folder of ["Edge/Temp", "EdgeUpdate/Download"]) assert.ok(existsSync(join(root, folder)), `${folder} itself stays`);
+  assert.ok(existsSync(edge), "Edge itself stays");
+
+  const refresh = readFileSync(join(SETUP, "windows", "refresh.ps1"), "utf8");
+  assert.match(refresh, /Remove-Item "\$env:TEMP\\\*", "\$env:SystemRoot\\Temp\\\*" [^\n]*\n\s+Remove-EdgeInstallerLeftovers\n\s+Step 'Done'/, "as the refresh cleans up, last");
 });
 
 test("home-tools.ps1 gives npm a cache of its own for Pi and removes it after, as Linux and macOS do", (t) => {

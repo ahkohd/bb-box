@@ -280,8 +280,11 @@ bb-box refreshes each Windows template monthly
 in the nightly run of `bb box images refresh`. In a box cloned from the
 template, [`../windows/refresh.ps1`](../windows/refresh.ps1) installs
 Windows' updates and the tools pinned in
-[`../windows/pins.json`](../windows/pins.json). The box is then made a
-template, a trial box of it runs `check.ps1`, and the new template takes the
+[`../windows/pins.json`](../windows/pins.json), then removes Windows'
+superseded components and Edge's installer files, so the disk does not
+fill with each month's updates
+([117](../../docs/decisions/117-a-refreshed-windows-image-removes-superseded-components.md)).
+The box is then made a template, a trial box of it runs `check.ps1`, and the new template takes the
 old one's place under its VMID only if every check passes. The old template
 stays as a rollback, at a free VMID of bb-box's range with "rollback" in its
 name, until the next refresh succeeds: to go back to it, list its VMID as the

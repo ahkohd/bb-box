@@ -47,6 +47,40 @@ function Add-MachinePath($path) {
   if (($now -split ';') -notcontains $path) { [Environment]::SetEnvironmentVariable('Path', "$now;$path", 'Machine') }
 }
 
+$Dism = "$env:SystemRoot\System32\Dism.exe"
+$ComponentStoreAwaitsRestart = 0x800F082F
+$EdgeRoot = "${env:ProgramFiles(x86)}\Microsoft"
+$EdgeInstallerLeftovers = 'Edge\Temp', 'EdgeUpdate\Download'
+$EdgeUpdateWaitSeconds = 600
+
+function Get-FreeBytes { [IO.DriveInfo]::new($env:SystemDrive).AvailableFreeSpace }
+function Step-Freed($what, $before) { Step ('{0}: {1:N1} GB freed' -f $what, (((Get-FreeBytes) - $before) / 1GB)) }
+
+function Remove-SupersededComponents {
+  $before = Get-FreeBytes
+  & $Dism /English /Online /Cleanup-Image /StartComponentCleanup /ResetBase | Out-Null
+  if ($LASTEXITCODE -eq $ComponentStoreAwaitsRestart) { Step 'Component store: Windows must restart before its superseded components can go'; $script:restart = $true; return }
+  if ($LASTEXITCODE) { throw ('DISM could not remove superseded components: exit 0x{0:X8}' -f $LASTEXITCODE) }
+  Step-Freed 'Component store: superseded components removed' $before
+}
+
+function Get-EdgeInstallers {
+  $within = $EdgeRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+  @(Get-Process setup, MicrosoftEdgeUpdate -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($within, 'OrdinalIgnoreCase') })
+}
+
+function Remove-EdgeInstallerLeftovers {
+  for ($waited = 0; (Get-EdgeInstallers).Count; $waited += 10) {
+    if ($waited -ge $EdgeUpdateWaitSeconds) { Step "Edge: still updating itself after $EdgeUpdateWaitSeconds s, so its installer files stay"; return }
+    Start-Sleep -Seconds 10
+  }
+  $before = Get-FreeBytes
+  foreach ($leftover in $EdgeInstallerLeftovers) {
+    Get-ChildItem -LiteralPath (Join-Path $EdgeRoot $leftover) -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  Step-Freed "Edge: its installers' copies and downloads removed" $before
+}
+
 # Windows Update, through its API as SYSTEM: the API refuses to download or
 # install for a network logon, as SSH's is. The task writes its log and, last,
 # its result.
@@ -322,6 +356,7 @@ try {
   Get-AppxPackage -AllUsers MicrosoftWindows.Client.WebExperience | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue
   Get-AppxProvisionedPackage -Online | Where-Object DisplayName -eq 'MicrosoftWindows.Client.WebExperience' | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null
 
+  if (-not $restart) { Remove-SupersededComponents }
   if ($restart) { Step 'a restart, then this again'; exit 3010 }
 
   # BB's host app, where BB's installer looks for it, so enrolment skips its
@@ -358,6 +393,7 @@ try {
   Stop-Service wuauserv -Force -ErrorAction SilentlyContinue
   Remove-Item "$env:SystemRoot\SoftwareDistribution\Download\*" -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item "$env:TEMP\*", "$env:SystemRoot\Temp\*" -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-EdgeInstallerLeftovers
   Step 'Done'
   exit 0
 } catch {
