@@ -8,7 +8,8 @@ import { hashDockerSetup } from "../docker/setup-hash.ts";
 import type { Hetzner, HetznerImage, Labels } from "./api.ts";
 import type { BackendStorage } from "../types.ts";
 import { hostSetupScript } from "./cloud-init.ts";
-import { LABEL, type HetznerHosts, type HostRecord, type HostSpec } from "./hosts.ts";
+import { IMAGE_BUILD_ROLE, LABEL, UNCLAIMED_SERVER_GRACE_MS, type HetznerHosts, type HostRecord, type HostSpec } from "./hosts.ts";
+import { refusedWords, type AccountLimit } from "./account-limit.ts";
 import { timedSpawn } from "../../transports/spawns.ts";
 import { PRODUCT } from "../../brand.ts";
 import { Wait } from "./wait.ts";
@@ -36,13 +37,19 @@ export const SNAPSHOT_GIVEN_UP_AFTER_MS = 2 * 3_600_000;
 export const SNAPSHOT_POLL_MS = 15_000;
 const BUILD_POLL_MS = 10_000;
 const BUILD_WITHIN_MS = 3 * 3_600_000;
-const BUILD_UNANSWERED_POLLS = 30;
+const BUILD_UNANSWERED_MS = 5 * 60_000;
 const STOPPING = /stale API handle|reloaded or disabled/i;
 
 export class BuildGaveWayToBoxes extends Error {}
+export class BuildWaitsForTheCoolDown extends Error {}
+
+export interface BuildServerFreed {
+  readonly serverName: string;
+  readonly serverType: string;
+}
 
 export interface RoomFromBuilds {
-  readonly stopped: readonly HostRecord[];
+  readonly stopped: readonly BuildServerFreed[];
   readonly snapshotting: readonly HostRecord[];
 }
 
@@ -215,14 +222,16 @@ export class HostImages {
   readonly #waitingOn = new Set<number>();
   readonly #carryingOn = new Set<string>();
   readonly #givingWay = new Map<string, AbortController>();
+  readonly #accountLimit: AccountLimit | null;
 
-  constructor(options: { api: Hetzner; builds: HetznerHosts; installLabels: Labels; fingerprint?: () => string; storage?: BackendStorage; now?: () => number }) {
+  constructor(options: { api: Hetzner; builds: HetznerHosts; installLabels: Labels; fingerprint?: () => string; storage?: BackendStorage; now?: () => number; accountLimit?: AccountLimit }) {
     this.#api = options.api;
     this.#builds = options.builds;
     this.#installLabels = options.installLabels;
     this.#fingerprint = options.fingerprint ?? setupFingerprint;
     this.#storage = options.storage ?? null;
     this.#now = options.now ?? Date.now;
+    this.#accountLimit = options.accountLimit ?? null;
   }
 
   async #labelled(signal?: AbortSignal): Promise<HetznerImage[]> {
@@ -327,6 +336,8 @@ export class HostImages {
   ): Promise<HostImageBuild> {
     const architecture = input.architecture ?? "x86";
     const resumed = await this.resumable(architecture, input.appSha256);
+    const coolingDown = resumed ? null : await this.#accountLimit?.coolingDown();
+    if (coolingDown) throw new BuildWaitsForTheCoolDown(`No ${architecture} host image build starts until ${new Date(coolingDown.untilMs).toISOString()}, as ${refusedWords(coolingDown)}.`);
     const record = resumed?.record ?? (await this.#builds.create(input.spec, given));
     const givingWay = new AbortController();
     this.#givingWay.set(record.hostId, givingWay);
@@ -408,18 +419,25 @@ export class HostImages {
   }
 
   async giveRoomToBoxes(signal?: AbortSignal): Promise<RoomFromBuilds> {
-    const stopped: HostRecord[] = [];
+    const stopped: BuildServerFreed[] = [];
     const snapshotting: HostRecord[] = [];
-    for (const record of await this.#builds.records()) {
-      if (record.state !== "ready") continue;
-      if (await this.#snapshotBeingMade(record.hostId, signal)) {
+    const pastGrace = (sinceMs: number) => this.#now() - sinceMs > UNCLAIMED_SERVER_GRACE_MS;
+    const records = await this.#builds.records();
+    for (const record of records) {
+      if (record.state === "creating" && (this.#builds.isMakingInThisProcess(record.hostId) || !pastGrace(record.claimedAtMs))) continue;
+      if (record.state === "ready" && (await this.#snapshotBeingMade(record.hostId, signal))) {
         snapshotting.push(record);
         continue;
       }
       this.#givingWay.get(record.hostId)?.abort();
-      await this.#builds.delete(record.hostId, signal);
+      if (!(await deletedUnlessRefused(this.#builds.delete(record.hostId, signal), signal))) continue;
       await this.#storage?.delete(savedKey(record.hostId));
       stopped.push(record);
+    }
+    const known = new Set(records.map((record) => record.serverName));
+    for (const server of await this.#api.servers({ ...this.#installLabels, [LABEL.role]: IMAGE_BUILD_ROLE }, signal)) {
+      if (known.has(server.name) || this.#builds.isMakingInThisProcess(server.labels[LABEL.host] ?? "") || !pastGrace(server.createdAtMs)) continue;
+      if (await deletedUnlessRefused(this.#api.deleteServer(server.id, signal), signal)) stopped.push({ serverName: server.name, serverType: server.serverType });
     }
     return { stopped, snapshotting };
   }
@@ -470,8 +488,9 @@ export class HostImages {
   async #follow(record: HostRecord, remote: RemoteBuild, log: (line: string) => void, sleep: (ms: number, signal?: AbortSignal) => Promise<void>, signal: AbortSignal, buildLog: BuildLog): Promise<void> {
     let fromByte = 0;
     let tail: string[] = [];
-    let unanswered = 0;
     const wait = new Wait({ now: this.#now, sleep, withinMs: BUILD_WITHIN_MS });
+    const sinceAnswered = () => new Wait({ now: this.#now, sleep: (ms, during) => wait.pause(ms, during), withinMs: BUILD_UNANSWERED_MS });
+    let silence = sinceAnswered();
     while (!wait.over) {
       signal.throwIfAborted();
       const progress = await remote.progress(record, fromByte, signal).catch((error: unknown) => {
@@ -479,7 +498,7 @@ export class HostImages {
         return null;
       });
       if (progress) {
-        unanswered = 0;
+        silence = sinceAnswered();
         fromByte = progress.nextByte;
         for (const line of progress.log.split(/\r?\n|\r/)) {
           if (!line.trim()) continue;
@@ -489,10 +508,10 @@ export class HostImages {
         }
         if (progress.exitCode === 0) return;
         if (progress.exitCode !== null) throw new Error(`The image build on ${record.serverName} exited with ${progress.exitCode}: ${tail.join(" ") || "no output"}. Its whole output is in ${buildLog.path}.`);
-      } else if (++unanswered >= BUILD_UNANSWERED_POLLS) {
-        throw new Error(`The build server ${record.serverName} did not answer for ${Math.round((BUILD_UNANSWERED_POLLS * BUILD_POLL_MS) / 60_000)} minutes while it built the images.`);
+      } else if (silence.over) {
+        throw new Error(`The build server ${record.serverName} did not answer for ${BUILD_UNANSWERED_MS / 60_000} minutes while it built the images.`);
       }
-      await wait.pause(BUILD_POLL_MS, signal);
+      await silence.pause(BUILD_POLL_MS, signal);
     }
     throw new Error(`The image build on ${record.serverName} did not finish within ${BUILD_WITHIN_MS / 3_600_000} hours.`);
   }
@@ -537,6 +556,16 @@ export class HostImages {
     }
     await this.#api.powerOff(record.serverId!, signal);
   }
+}
+
+function deletedUnlessRefused(deleting: Promise<unknown>, signal: AbortSignal | undefined): Promise<boolean> {
+  return deleting.then(
+    () => true,
+    (error: unknown) => {
+      if (signal?.aborted) throw error;
+      return false;
+    },
+  );
 }
 
 function leftKey(hostId: string): string {

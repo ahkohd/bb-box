@@ -4,7 +4,7 @@ import { test } from "node:test";
 import type { AcquireHooks, BoxIdentity, MachineSize, Guest, ReleaseHooks } from "../src/backends/types.ts";
 import { billedBetween, billedThisMonth, nextHourOf, spentThisMonth } from "../src/backends/hetzner/spend.ts";
 import { MemoryStorage } from "./helpers.ts";
-import { FAKE_HETZNER_TOKEN } from "./fake-hetzner.ts";
+import { FAKE_HETZNER_TOKEN, respond } from "./fake-hetzner.ts";
 import { hetznerConfig, hetznerWorld } from "./fake-hetzner-world.ts";
 
 const GiB = 1024;
@@ -332,4 +332,36 @@ test("box stats read each day's host hours from the billed records, at the day's
   const day = await hetzner.meter.chargesForTheDay!(dayStart, dayEnd, signal());
   assert.ok(Math.abs(day.filter((each) => each.sharedAmongTheDaysBoxes).reduce((sum, each) => sum + each.amount, 0) - 3 * hourly) < 1e-9, "from 10:00 to 12:01 is 3 started hours, EUR 0.3366");
   assert.deepEqual(await hetzner.meter.chargesForTheDay!(dayEnd, dayEnd + 86_400_000, signal()), [], "nothing the next day");
+});
+
+test("a failed sweep of the hosts or the build servers still labels primary IPs and deletes idle hosts, and maintain then throws the failure (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
+  const hetzner = backend();
+  const guest = await hetzner.acquire(identity(), null, hooks().value, signal());
+  await hetzner.release(guest, releasing, signal());
+  for (const ip of api.primaryIps.values()) ip.labels = {};
+  api.advanceClock(31 * 60_000);
+  api.intercept = (call) =>
+    call.method === "GET" && call.path === "/servers" && String(call.query.label_selector ?? "").includes("bbbox-role=image-build")
+      ? { respond: respond(422, "Unprocessable Entity", { error: { code: "invalid_input", message: "the build servers could not be listed" } }) }
+      : undefined;
+  const unlabelled = [...api.primaryIps.values()].map((ip) => `/primary_ips/${ip.id}`);
+  const before = api.calls.length;
+  await assert.rejects(hetzner.maintain(signal()), /the build servers could not be listed/);
+  const labelled = api.calls.slice(before).filter((call) => call.method === "PUT" && unlabelled.includes(call.path) && (call.body?.labels as Record<string, string> | undefined)?.["bbbox-install"] === "test");
+  assert.equal(labelled.length, unlabelled.length, "each primary IP is labelled");
+  assert.equal(api.servers.size, 0, "the idle host is deleted");
+});
+
+test("the Hosts check lists a host whose delete failed as being deleted, so it agrees with the API check's count (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
+  const hetzner = backend();
+  const guest = await hetzner.acquire(identity(), null, hooks().value, signal());
+  await hetzner.release(guest, releasing, signal());
+  api.advanceClock(31 * 60_000);
+  api.intercept = (call) => (call.method === "DELETE" && call.path.startsWith("/servers/") ? { respond: respond(423, "Locked", { error: { code: "locked", message: "server is locked" } }) } : undefined);
+  await hetzner.maintain(signal()).catch(() => undefined);
+  const checks = (await hetzner.doctor(signal())).checks;
+  assert.equal(checks.find((each) => each.id === "hetzner.api")!.detail, "The token reads the project: 1 host of this install.");
+  assert.match(checks.find((each) => each.id === "hetzner.hosts")!.detail, new RegExp(`^${guest.host} \\(cpx42\\): being deleted, 31 minutes old, boxes unknown, EUR [\\d.]+ this month\\.$`));
 });

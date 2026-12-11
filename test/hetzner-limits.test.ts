@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AcquireHooks, BoxIdentity, KindSettings, MachineSize } from "../src/backends/types.ts";
 import { MemoryStorage } from "./helpers.ts";
-import { respond } from "./fake-hetzner.ts";
+import { FAKE_HETZNER_TOKEN, respond } from "./fake-hetzner.ts";
 import { CPX42_MEMORY_MiB, hetznerConfig, hetznerWorld } from "./fake-hetzner-world.ts";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -363,10 +363,123 @@ test("a server made of another type than the one Hetzner refused keeps the refus
   assert.equal((await hetzner.doctor(signal())).checks.find((each) => each.id === "hetzner.limit")!.detail, "Hetzner Cloud refused no server for the account's limit since it last made one.");
 });
 
-test("the Hosts check says 1 minute old, not 1 minutes (#1572)", async () => {
+test("the Hosts check says a new host was made less than a minute ago, then 1 minute old, not 1 minutes (#1572)", async () => {
   const { api, backend } = hetznerWorld();
   const hetzner = backend();
   await hetzner.acquire(identity(), null, hooks, signal());
-  api.advanceClock(60_000);
+  api.advanceClock(59_000);
+  assert.match((await hetzner.doctor(signal())).checks.find((each) => each.id === "hetzner.hosts")!.detail, /: ready, made less than a minute ago, 1 box, /);
+  api.advanceClock(1_000);
   assert.match((await hetzner.doctor(signal())).checks.find((each) => each.id === "hetzner.hosts")!.detail, /: ready, 1 minute old, 1 box, /);
+});
+
+const PROBES_BEFORE_A_SILENT_HOST_GIVES_UP = 100;
+
+function silentHosts() {
+  const world = hetznerWorld({ down: true });
+  const hetzner = world.backend(hetznerConfig({ mostHosts: 3 }), new MemoryStorage(), "test", { hostAnswersWithinMs: PROBES_BEFORE_A_SILENT_HOST_GIVES_UP, pollMs: 1 });
+  return { ...world, hetzner };
+}
+
+test("an acquire queued behind a host being made leaves the queue as soon as its box is released, and the boxes after it keep their place (#1572)", async () => {
+  const { api, hetzner } = silentHosts();
+  const first = hetzner.acquire(identity(), null, hooks, signal()).then(
+    () => "the first host answered",
+    () => "the first host wait ended",
+  );
+  await until(() => serversAskedFor(api) === 1);
+  const released = new AbortController();
+  const queued = hetzner.acquire(identity(), null, hooks, released.signal);
+  const after = hetzner.acquire(identity(), null, hooks, signal()).then(
+    () => "placed",
+    () => "refused",
+  );
+  for (let turn = 0; turn < 3; turn++) await new Promise((resolve) => setImmediate(resolve));
+  released.abort(new Error("Box calm-otter was released."));
+  const left = await Promise.race([queued.then(() => "placed", (error: Error) => error.message), first]);
+  assert.equal(left, "Box calm-otter was released.", "the released box leaves while the first host is still being made");
+  assert.equal(serversAskedFor(api), 1, "the released box asked for no server");
+  assert.equal(await Promise.race([after.then(() => "the box after it went first"), first]), "the first host wait ended", "the box queued after it still waits its turn");
+  await after;
+});
+
+test("the sweep does not wait for a host being made: it deletes a build server no build uses at once, leaves an idle host for a sweep after the placement, and keeps the host being made (#1572)", async () => {
+  const { api, hetzner } = silentHosts();
+  const raw = await import("../src/backends/hetzner/api.ts");
+  await new raw.Hetzner({ token: FAKE_HETZNER_TOKEN, fetch: api.fetch, sleep: async () => {} }).createServer({
+    name: "bb-box-hz-test-silent01",
+    serverType: "cpx42",
+    location: "nbg1",
+    imageNameOrSnapshotId: "ubuntu-24.04",
+    labels: { "bbbox-install": "test", "bbbox-host": "silent01", "bbbox-role": "host" },
+  });
+  await hetzner.maintain(signal());
+  api.advanceClock(31 * 60_000);
+  const leftBuild = api.addServer({ name: "bb-box-hz-test-left0001", serverType: "cpx42", location: "nbg1", ipv4: "192.0.2.40", labels: { "bbbox-install": "test", "bbbox-host": "left0001", "bbbox-role": "image-build" }, createdAtMs: api.now - 11 * 60_000 });
+  const first = hetzner.acquire(identity(), null, hooks, signal()).then(
+    () => "the host answered",
+    () => "the host wait ended",
+  );
+  await until(() => serversAskedFor(api) === 2);
+  const made = [...api.servers.values()].find((server) => server.labels["bbbox-role"] === "host" && server.labels["bbbox-host"] !== "silent01")!;
+  const swept = await Promise.race([hetzner.maintain(signal()).then(() => "swept"), first]);
+  assert.equal(swept, "swept", "the sweep ended while the host was still being made");
+  assert.ok(!api.servers.has(leftBuild.id), "the build server no build uses is deleted");
+  assert.ok(api.servers.has(made.id), "the host being made is kept");
+  assert.ok([...api.servers.values()].some((server) => server.name === "bb-box-hz-test-silent01"), "the idle host waits for a sweep after the placement");
+  assert.equal(await first, "the host wait ended");
+  await hetzner.maintain(signal());
+  assert.ok(![...api.servers.values()].some((server) => server.name === "bb-box-hz-test-silent01"), "the next sweep deletes the idle host");
+});
+
+test("boxes join a host made ahead only while all of them fit a host together, a released one leaves it at once, and until its Docker answers it takes boxes only by joining, and the sweep keeps it (#1572)", async () => {
+  const hosts: FakeDockerHost[] = [];
+  const prepare = (host: FakeDockerHost) => {
+    hosts.push(host);
+    if (hosts.length === 2) host.set({ down: true });
+  };
+  const { api, backend } = hetznerWorld({}, prepare);
+  const DOCKER_POLL_MS = 7;
+  let openDocker: () => void = () => {};
+  const dockerAnswers = new Promise<void>((resolve) => (openDocker = resolve));
+  let awaitingDocker = false;
+  const sleep = async (ms: number) => {
+    if (ms !== DOCKER_POLL_MS) return;
+    awaitingDocker = true;
+    await dockerAnswers;
+  };
+  const hetzner = backend(hetznerConfig({ mostHosts: 3, idleMinutes: 5 }), new MemoryStorage(), "test", { sleep, pollMs: DOCKER_POLL_MS, hostAnswersWithinMs: 3_600_000 });
+  const sized = (memoryGiB: number): MachineSize => ({ cores: 2, memoryMiB: memoryGiB * GiB, diskGiB: null });
+  try {
+    for (let i = 0; i < 3; i++) await hetzner.acquire(identity(box4half), null, hooks, signal());
+    await until(() => awaitingDocker);
+    assert.equal(serversAskedFor(api), 2, "the host made ahead waits for its Docker");
+    const ahead = [...api.servers.values()][1]!.name;
+    api.advanceClock(6 * 60_000);
+    await hetzner.maintain(signal());
+    assert.equal(api.servers.size, 2, "the host made ahead is kept while its Docker is awaited");
+    const small = hetzner.acquire(identity(sized(4)), null, hooks, signal());
+    const released = new AbortController();
+    const leaving = hetzner.acquire(identity(sized(4)), null, hooks, released.signal);
+    const placedBefore = () => assert.rejects(hetzner.acquire(identity(tooLarge), null, hooks, signal()), /the largest box a cpx42 host holds/);
+    await placedBefore();
+    released.abort(new Error("Box calm-otter was released."));
+    const eventLoopTurns = async (count: number) => {
+      for (let turn = 0; turn < count; turn++) await new Promise((resolve) => setImmediate(resolve));
+      return "still waiting";
+    };
+    assert.equal(await Promise.race([leaving.then(() => "placed", (error: Error) => error.message), eventLoopTurns(10)]), "Box calm-otter was released.", "a released box leaves the host it joined before that host answers");
+    const medium = hetzner.acquire(identity(sized(9)), null, hooks, signal());
+    hosts[1]!.set({ down: false });
+    const large = hetzner.acquire(identity(sized(11)), null, hooks, signal());
+    await placedBefore();
+    openDocker();
+    const [smallGuest, mediumGuest, largeGuest] = await Promise.all([small, medium, large]);
+    assert.equal(smallGuest.host, ahead, "the 4 GiB box joined the host made ahead");
+    assert.equal(mediumGuest.host, ahead, "the 9 GiB box joined it too, as the released box no longer counts there");
+    assert.notEqual(largeGuest.host, ahead, "4, 9 and 11 GiB do not fit together on a host that holds 13 GiB");
+  } finally {
+    hosts[1]?.set({ down: false });
+    openDocker();
+  }
 });

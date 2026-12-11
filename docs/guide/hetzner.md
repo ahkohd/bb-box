@@ -53,7 +53,7 @@ When Hetzner refuses a server for the account's limit, BB Box stops asking for o
 
 The first box after the cool-down asks Hetzner again. A server Hetzner makes of the type it refused ends the cool-downs, and a refusal more than 24 hours after the last one starts again at 15 minutes. One cool-down covers x86 and Arm hosts, as Hetzner's limit is one for the account.
 
-When BB Box's own host image build holds some of the room, a box Hetzner refuses takes it. A build still building stops, and BB Box asks again for up to a minute while Hetzner frees its vCPUs. A build whose snapshot Hetzner is making keeps its server until the snapshot is made, and the box waits for it, up to 10 minutes. Any other build server, such as one an earlier run left past its building step, is deleted for the box. If Hetzner still refuses after that, other projects hold the room, and the box is refused.
+When BB Box's own host image build holds some of the room, a box Hetzner refuses takes it. A build still building stops, and BB Box asks again for up to a minute while Hetzner frees its vCPUs. A build whose snapshot Hetzner is making keeps its server until the snapshot is made, and the box waits for it, up to 10 minutes. Any other build server, such as one an earlier run left past its building step, is deleted for the box, and so is one that no build uses and that is 10 minutes old, such as one whose delete Hetzner refused before. If Hetzner still refuses after that, other projects hold the room, and the box is refused.
 
 To raise the limit, open your account's **Limits** page in Hetzner's Console and ask for more.
 

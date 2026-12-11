@@ -26,7 +26,7 @@ For a cool-down after a refusal, the backend makes no new server:
 
 - `capacity()` refuses every Hetzner kind at once, with no call to POST /servers. The refusal quotes Hetzner and says when Hetzner is asked again. It is a refusal for room, so the core moves to the next backend, or refuses at once when there is none.
 - A box still goes on a ready host with room: only a new host is out. No host is made ahead and no idle host is deleted to make room for one.
-- No host image build starts. A build an earlier run left is carried on, as it holds its server already.
+- No host image build starts. A build an earlier run left is carried on, as it holds its server already. A build that finds a cool-down running when it would ask for its server asks for none, and keeps no failure.
 - The doctor's **Account's limit** check (`hetzner.limit`) fails, with Hetzner's words and the time of the next try.
 
 The cool-down is 15 minutes after the first refusal, then 30, 60 and 120 minutes after each refusal in a row. A refusal during a cool-down, as from a build that was already asking, does not lengthen it. The first box after it asks Hetzner again. A server Hetzner makes of the type it last refused ends the record. A server of another type does not: it shows room for its own vCPUs, and the refused type can need more, so the refusals in a row still count. A refusal more than 24 hours after the last one starts again at 15 minutes, as the limit that bound then has most likely lifted and bound again.
@@ -38,6 +38,7 @@ The refusal that starts a cool-down can come while bb-box's own host image build
 - A build still at its building step stops and its server is deleted. The backend asks again every 5 seconds for up to 1 minute, while Hetzner frees the build's vCPUs.
 - A build whose snapshot Hetzner is making keeps its server until the snapshot is made. The backend asks Hetzner for no server meanwhile, and waits at most 10 minutes. Once the build's server is gone, it asks again for up to 1 minute, as above.
 - Any other build server, such as one an earlier run left past its building step with no snapshot being made, is deleted as a build at its building step is, as no build would finish on it while the box waits.
+- A build server no build of this run uses is deleted for the box too, once it is 10 minutes old: one with no record, one an earlier run left while it made it, and one whose delete failed before, such as while Hetzner answered `423 locked`. A delete that fails again leaves that server for the sweep.
 - Still refused after that, the box is refused, as other projects in the account hold the room.
 
 Why 10 minutes: the box's acquire waits all that time, and bb-box gives a new host from the base image 10 minutes to answer, so a longer wait costs the box more than a new host would. The wait cannot tell whether the build's room alone is enough, as other projects may hold the rest. A snapshot that takes longer, as one of a 320 GB disk can, still ends; the box is refused, and the cool-down sends the boxes after it to another backend.
@@ -64,7 +65,7 @@ A build runs on a server of its own, so a reload of bb-box, as for a deploy, lea
 
 The next run carries on with a build an earlier run left only when the build's image scripts, BB's app and architecture are still the ones it would build, a host of that architecture runs or a box of it was asked for in the last 3 days, and nothing holds a build back now: the hosts can be reached, no wait after a failed build runs, Hetzner is making no snapshot of another build, a build is still due, and an hour more of it keeps within the monthly limit. A server whose build it cannot carry on with, or that has no build saved on it, is deleted at the first sweep after the 10 minutes' grace every unclaimed server of the install gets, rather than 3 hours after it was made. A server it can carry on with is still deleted 3 hours after it was made, as before. A server whose snapshot Hetzner is still making keeps its server until the snapshot ends, as before.
 
-The sweep of build servers runs even when the sweep of hosts before it fails, as a failure there, such as a list Hetzner does not answer, should not keep a build server running.
+Each part of the sweep runs even when a part before it fails: the sweep of build servers, deleting the build servers no build uses, labelling primary IPs and deleting idle hosts. A failure in one, such as a list Hetzner does not answer, should not keep a build server running or a host billed. The sweep then throws each failure.
 
 The doctor's **What this install has** check says of each build server whether it is being built now, kept until its snapshot is made, left for the next run to carry on with, left with no build to take it, or being deleted. **Servers no host claims** warns of a build server no build uses, with why. When Hetzner refuses a server for the account's limit, the log of a refused build, the refusal of a box and the **Account's limit** check name each build server of the install's own, with its vCPUs and what it is doing.
 
@@ -80,11 +81,17 @@ The doctor's **Room for each kind** checks (`hetzner.sizes` and `hetzner.arm-siz
 
 ### Count each box on its host until it is made
 
-A box placed on a host counts against that host's room from when it is placed until its acquire ends, and a box that joins a host being made counts there once the host is ready. Before, a box counted only once Docker began to make its container. A box placed while the box before it waited for its image could go beside it, though together they needed more than the host holds. A host being made takes one box at most while it is made, as placement waits for the host before it places the next box, so that box and its host's room decide where the next one goes.
+A box placed on a host counts against that host's room from when it is placed until its acquire ends, and a box that joins a host being made counts there once the host is ready. Before, a box counted only once Docker began to make its container. A box placed while the box before it waited for its image could go beside it, though together they needed more than the host holds.
+
+Boxes are placed one at a time. A box that needs a new host keeps the next box waiting until that host's Docker answers, so that box and its host's room decide where the next one goes. A host made ahead, while a host is more than three quarters full, is made outside that order. A box joins it only while every box that joined it, with this one, fits a host of the server type together, and then waits for it without keeping the next box waiting. Until a host's Docker answers, it takes boxes only by joining, so no box goes beside the boxes that joined it before they count there.
+
+A box whose acquire ends while it waits, as when it is released, leaves at once: from its place in the order, or from the host it joined, where it no longer counts. Before, a box queued behind a host being made was released only once that host answered or gave up, up to 10 minutes later.
+
+The sweep never waits for a box to be placed. It deletes an idle host only when no box is being placed, as placing reads which hosts have room, and leaves it for a later sweep otherwise. It leaves alone a host whose Docker it waits for, as that host is not idle but still being made. Before, the sweep waited for the box being placed, so a host that took 10 minutes to answer held up the sweep's other work, such as deleting a build server left running.
 
 ### Waits are measured by the clock
 
-Each wait of the Hetzner Cloud backend, for a host's Docker, a build server, a snapshot, an action or room, ends when the backend's clock says its time is up. It no longer counts its polls, as one poll can itself take long: an SSH probe of a host that does not answer takes 10 seconds, so a wait of 600 s took 23 minutes, a billed server's time.
+Each wait of the Hetzner Cloud backend, for a host's Docker, a build server, a build's progress, a snapshot, an action or room, ends when the backend's clock says its time is up. A build server that does not answer for 5 minutes while it builds fails the build, however long each unanswered call takes. It no longer counts its polls, as one poll can itself take long: an SSH probe of a host that does not answer takes 10 seconds, so a wait of 600 s took 23 minutes, a billed server's time.
 
 ## Consequences
 
@@ -93,6 +100,8 @@ Each wait of the Hetzner Cloud backend, for a host's Docker, a build server, a s
 - An install that uses Hetzner only now and then has an older host image when it comes back, and a first box that may wait for a build already under way.
 - A build that keeps failing costs one server hour per change, and at most one a day while boxes are asked for, not one an hour for good.
 - A box that meets the account's limit while bb-box's own build takes its snapshot waits up to 10 minutes for it, then is refused, rather than up to 30 minutes.
+- Releasing a box that waits to be placed takes seconds, not the up to 10 minutes another box's host takes to answer.
+- An idle host can live one sweep longer while a box is being placed.
 - A refusal for one architecture's server stops new hosts of both, as Hetzner counts them against one limit.
 - A deploy that changes the image scripts costs about one more started hour of the build server it leaves, not one an hour until a person notices.
 - Any backend can say a size never fits through `largestItHolds`, and its largest box through `largestBox()`. Only Hetzner Cloud does now; the others still refuse such a size as no room.
