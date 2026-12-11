@@ -12,7 +12,8 @@ HOST=$ROOT/var/db/bb-box/host
 SHARE=$ROOT/usr/local/share/bb-box
 IOS_SHARE=$SHARE/ios
 SLOT_HOME=$SHARE/slot-home
-AGENT_CLI_PARTS=".local/bin .local/share .local/lib/node_modules .codex/packages"
+AGENT_CLI_PARTS=".local/bin .local/share .local/lib/node_modules .codex/packages .npm-global/bin .npm-global/lib/node_modules"
+AGENT_CLI_GONE=".local/bin/pi .local/lib/node_modules/@earendil-works/pi-coding-agent"
 DAEMONS=$ROOT/Library/LaunchDaemons
 DATA=$ROOT/System/Volumes/Data
 SIM_STORE=$ROOT/private/var/tmp
@@ -933,6 +934,10 @@ linked_within() {
 }
 
 replace_agent_clis() {
+  for gone in $AGENT_CLI_GONE; do
+    ! linked_within "$2" "${gone%/*}" || return 1
+    rm -rf "${2:?}/$gone" || return 1
+  done
   for part in $AGENT_CLI_PARTS; do
     [ -d "$1/$part" ] || continue
     ! linked_within "$2" "$part" || return 1
@@ -950,7 +955,7 @@ refresh_home() {
   [ -f "$SLOT_HOME/.zshenv" ] && [ -d "$home" ] && [ ! -L "$home" ] && [ ! -L "$home/.zshenv" ] || return 1
   replace_agent_clis "$SLOT_HOME" "$home" || return 1
   { cat "$SLOT_HOME/.zshenv" && slot_ports_line "$id"; } | put "$home/.zshenv" || return 1
-  for owned in .zshenv .local .codex; do
+  for owned in .zshenv .local .codex .npm-global; do
     [ ! -e "$home/$owned" ] || chown -R "$uid:20" "$home/$owned" || return 1
   done
 }

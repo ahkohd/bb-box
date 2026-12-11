@@ -85,7 +85,8 @@ test("refresh-homes gives the spare slots' users the slots' home agent CLIs and 
   inHelper(host, `set_state ${releasing} is=releasing box=box_r`);
 
   const slotHome = join(host.root, "usr/local/share/bb-box/slot-home");
-  const pi = ".local/lib/node_modules/@earendil-works/pi-coding-agent";
+  const pi = ".npm-global/lib/node_modules/@earendil-works/pi-coding-agent";
+  const sharedPi = ".local/lib/node_modules/@earendil-works/pi-coding-agent";
   mkdirSync(join(slotHome, ".local/share/claude/versions"), { recursive: true });
   mkdirSync(join(slotHome, ".local/bin"), { recursive: true });
   mkdirSync(join(slotHome, pi), { recursive: true });
@@ -97,7 +98,7 @@ test("refresh-homes gives the spare slots' users the slots' home agent CLIs and 
   symlinkSync("releases/0.157.1-aarch64-apple-darwin", join(slotHome, ".codex/packages/standalone/current"));
   const home = (id: string) => join(host.root, "Users", `bbd-${id}`);
   for (const id of [ready, making, held, releasing]) {
-    for (const old of [".local/share/claude/versions/2.1.200", `${pi}/old.js`, ".local/state/kept"]) {
+    for (const old of [".local/share/claude/versions/2.1.200", `${pi}/old.js`, `${sharedPi}/old.js`, ".local/state/kept"]) {
       mkdirSync(dirname(join(home(id), old)), { recursive: true });
       writeFileSync(join(home(id), old), "");
     }
@@ -110,6 +111,7 @@ test("refresh-homes gives the spare slots' users the slots' home agent CLIs and 
     assert.deepEqual(readdirSync(join(home(id), ".local/share/claude/versions")), ["2.1.283"], `slot ${id}'s older Claude Code goes`);
     assert.equal(readlinkSync(join(home(id), ".local/bin/claude")), "../share/claude/versions/2.1.283");
     assert.deepEqual(readdirSync(join(home(id), pi)), ["new.js"], `slot ${id}'s Pi is replaced, not merged`);
+    assert.equal(existsSync(join(home(id), sharedPi)), false, `slot ${id}'s Pi from before 121, beside Claude Code's command, goes`);
     assert.equal(readlinkSync(join(home(id), ".codex/packages/standalone/current")), "releases/0.157.1-aarch64-apple-darwin");
     assert.ok(existsSync(join(home(id), ".local/state/kept")), "what is not an agent CLI stays");
     assert.equal(host.file(`/Users/bbd-${id}/.zshenv`), `new zshenv\nexport BB_PORT_BASE=${host.slot(id)!.ports} BB_PORT_COUNT=100\n`, "the new PATH, with the slot's own ports");

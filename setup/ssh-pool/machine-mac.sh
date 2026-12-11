@@ -655,7 +655,8 @@ make_user() {
 
 user_made() { [ "$(attribute "$1" UniqueID)" = "$2" ] && [ -s "$STATE/passwords/$1" ]; }
 
-AGENT_CLI_PARTS=".local/bin .local/share .local/lib/node_modules .codex/packages"
+AGENT_CLI_PARTS=".local/bin .local/share .local/lib/node_modules .codex/packages .npm-global/bin .npm-global/lib/node_modules"
+AGENT_CLI_GONE=".local/bin/pi .local/lib/node_modules/@earendil-works/pi-coding-agent"
 
 linked_within() {
   path=$1 rest=$2
@@ -668,6 +669,10 @@ linked_within() {
 }
 
 replace_agent_clis() {
+  for gone in $AGENT_CLI_GONE; do
+    ! linked_within "$2" "${gone%/*}" || return 1
+    rm -rf "${2:?}/$gone" || return 1
+  done
   for part in $AGENT_CLI_PARTS; do
     [ -d "$1/$part" ] || continue
     ! linked_within "$2" "$part" || return 1
@@ -686,7 +691,7 @@ home_from_template_again() {
   [ ! -L "$home" ] && [ -d "$home" ] && [ ! -L "$home/.zshenv" ] || return 1
   replace_agent_clis "$TEMPLATE" "$home" || return 1
   [ ! -f "$TEMPLATE/.zshenv" ] || cp "$TEMPLATE/.zshenv" "$home/.zshenv" || return 1
-  for owned in .zshenv .local .codex; do
+  for owned in .zshenv .local .codex .npm-global; do
     [ ! -e "$home/$owned" ] || chown -R "$2:20" "$home/$owned" || return 1
   done
 }
