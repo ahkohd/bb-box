@@ -1,6 +1,6 @@
 import { PluginCliError, cliCommand, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import { BoxError, OPERATOR, describeError, type BoxRecord, type BoxWithOldTools } from "../core/boxes.ts";
-import { moveCommandFor, moveWords, movesToolsOn, oldToolsWords, type ToolMove } from "../core/home-tools.ts";
+import { moveCommandFor, moveWords, movesToolsOn, oldToolsWords, type MoveOwner, type ToolMove } from "../core/home-tools.ts";
 import type { DoctorCheck } from "../backends/types.ts";
 import type { BbBox } from "./setup.ts";
 import { PRODUCT } from "../brand.ts";
@@ -14,6 +14,11 @@ interface MoveResult {
 }
 
 const ACTION = "Moving the coding agent tools";
+const YOUR_MACHINE: MoveOwner = { machine: true };
+
+function moveOwnerOf(threadId: string): MoveOwner {
+  return threadId === OPERATOR ? YOUR_MACHINE : { thread: threadId };
+}
 
 function ownerOf(options: { readonly machine?: boolean; readonly all?: boolean; readonly thread?: string }, ctx: PluginCliContext): string {
   if (options.machine || options.all) return OPERATOR;
@@ -57,7 +62,6 @@ export function toolsCommands(app: BbBox) {
       run: ({ positionals, options }, ctx): Promise<PluginCliResult> =>
         guard(async () => {
           const owner = ownerOf(options, ctx);
-          const machine = owner === OPERATOR;
           const check = options.check === true;
           const { refs, stopped } = await refsOf(app, owner, (positionals.box as string[] | undefined) ?? [], options.all === true);
           const results: MoveResult[] = [];
@@ -65,13 +69,13 @@ export function toolsCommands(app: BbBox) {
             try {
               const done = await app.boxes.moveTools(owner, ref, { check, signal: ctx.signal });
               const ok = done.moves.every((move) => move.home !== "failed");
-              results.push({ box: done.box.name, ok, check, moves: done.moves, words: moveWords(done.box.name, done.os, machine, check, done.moves) });
+              results.push({ box: done.box.name, ok, check, moves: done.moves, words: moveWords(done.box.name, done.os, moveOwnerOf(owner), check, done.moves) });
             } catch (error) {
               if (error instanceof PluginCliError) throw error;
               results.push({ box: ref, ok: false, check, moves: [], words: `${ref}: ${failedWords(error)}` });
             }
           }
-          for (const box of stopped) results.push({ box: box.name, ok: true, check, moves: [], words: `${box.name}: stopped, so left as it is. Start it, then run ${moveCommandFor(box.name, true)}.` });
+          for (const box of stopped) results.push({ box: box.name, ok: true, check, moves: [], words: `${box.name}: stopped, so left as it is. Start it, then run ${moveCommandFor(box.name, YOUR_MACHINE)}.` });
           const exitCode = results.some((result) => !result.ok) ? 1 : 0;
           if (options.json) return { exitCode, stdout: `${JSON.stringify(results, null, 2)}\n` };
           const text = results.length ? results.map((result) => result.words).join("\n\n") : "You have no Linux or Windows machines.";
@@ -104,7 +108,7 @@ export function oldToolsChecks(found: readonly BoxWithOldTools[], now: number): 
     const machine = box.threadId === OPERATOR;
     const whose = machine ? "one of your machines" : `a box of thread ${box.threadId}`;
     const when = box.oldTools ? `, as ${PRODUCT} read it ${readWhen(box.oldTools.at, now)}` : "";
-    const command = machine ? moveCommandFor(box.name, true) : `bb box tools move ${box.name} --thread ${box.threadId}`;
+    const command = moveCommandFor(box.name, moveOwnerOf(box.threadId));
     return {
       id: `agent-tools.${box.name}`,
       name: `Coding agent tools in ${box.name}`,

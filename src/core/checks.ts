@@ -50,7 +50,7 @@ export const CHECKS = {
   "agent-tools.<box>": {
     name: "Coding agent tools in <box>",
     from: ["bb-box"],
-    what: `A Linux or Windows box, above all one of your machines, that still has root-owned copies of Claude Code, Codex or Pi from an image made before they were installed under the box user (113), so BB's updates of them fail there. ${PRODUCT} reads each running box once, and again at each check while it finds old copies; a stopped box is named as it last read it. It says the command that moves them: bb box tools move.`,
+    what: `A Linux or Windows box, above all one of your machines, that still has root-owned copies of Claude Code, Codex or Pi from an image made before they were installed under the box user (113), so BB's updates of them fail there. ${PRODUCT} reads each running box once, again after a snapshot restore, and again at each check while it finds old copies; a box that did not answer is read again after 30 minutes, and a stopped box is named as it last read it. It says the command that moves them: bb box tools move.`,
   },
   "join.<box>": {
     name: "<box> joining BB",

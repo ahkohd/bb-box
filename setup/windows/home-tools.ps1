@@ -137,7 +137,8 @@ function Install-NpmGlobal {
   if ($LASTEXITCODE) { throw "npm could not set the box user's prefix (exit $LASTEXITCODE)" }
   $package = Join-Path $prefix 'node_modules\@earendil-works\pi-coding-agent'
   Stop-ProgramsIn $package
-  $cache = Join-Path ([IO.Path]::GetTempPath()) "bb-box-npm-cache.$PID"
+  $cache = Join-Path ([IO.Path]::GetTempPath()) 'bb-box-npm-cache'
+  Remove-Item -LiteralPath $cache -Recurse -Force -ErrorAction SilentlyContinue
   try {
     & $Npm install -g --cache $cache --ignore-scripts --no-fund --no-audit --no-update-notifier --loglevel=error $File | Out-Host
     if ($LASTEXITCODE) { throw "npm could not install pi $Version (exit $LASTEXITCODE)" }
@@ -173,11 +174,19 @@ function Remove-MachineCopy($dir) {
       $_ -and $_.TrimEnd('\') -ne $dir -and -not $_.StartsWith("$dir\", 'OrdinalIgnoreCase')
     })
   if (($kept -join ';') -ne $now) { Set-ScopedPath 'Machine' ($kept -join ';') }
+  $aside = "$dir.removing"
+  Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue
   if (-not (Test-Path -LiteralPath $dir)) { return }
   $running = Get-ProgramsIn $dir
   if ($running.Count -and $LeaveRunning) { "left $dir, as $(Get-RunningWords $running) runs from it"; return }
   Stop-ProgramsIn $dir
-  Remove-Item -LiteralPath $dir -Recurse -Force
+  try { Rename-Item -LiteralPath $dir (Split-Path $aside -Leaf) -ErrorAction Stop }
+  catch {
+    if ($LeaveRunning) { "left $dir whole, as it could not be moved aside: $_"; return }
+    throw "could not move $dir aside to remove it, so it is left whole: $_"
+  }
+  try { Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction Stop }
+  catch { "removed $dir from its place; what is left of it in $aside goes at the next run"; return }
   "removed $dir"
 }
 

@@ -1,7 +1,7 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -11,11 +11,12 @@ import type { Backend } from "../src/backends/types.ts";
 import { BY_COMMAND } from "../src/core/box-log.ts";
 import { Boxes, OPERATOR, type BoxRecord } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
-import { moveWords, parseMove } from "../src/core/home-tools.ts";
+import { OLD_TOOLS_READS_AT_ONCE, OLD_TOOLS_UNREAD_WAIT_MS, moveWords, parseMove } from "../src/core/home-tools.ts";
 import type { BbBox } from "../src/plugin/setup.ts";
 import { oldToolsChecks, toolsCommands } from "../src/plugin/tools-cli.ts";
 import { FAKE_KINDS, FakeBackend } from "./fake-backend.ts";
 import { MemoryStorage, tempDir } from "./helpers.ts";
+import { COMMAND, THREAD as SNAPSHOT_THREAD, readyBox, standing, world as snapshotWorld, type World } from "./snapshot-world.ts";
 
 const GUEST = fileURLToPath(new URL("../setup/proxmox-lxc/template/guest/", import.meta.url));
 const SCRIPT = join(GUEST, "move-home-tools.sh");
@@ -51,6 +52,7 @@ while [ $# -gt 0 ]; do
 done
 echo "$url" >>"$FAKE_DOWNLOADED"
 cp "$FAKE_DOWNLOADS/\${url##*/}" "$out"
+[ -z "\${FAKE_CURL_HANGS:-}" ] || { : >"$FAKE_CURL_HANGS"; exec sleep 60; }
 `;
 
 function program(path: string, says: string): void {
@@ -69,11 +71,13 @@ interface OldBox {
   readonly bindir: string;
   readonly pins: string;
   readonly downloaded: string;
+  readonly tmp: string;
   readonly env: NodeJS.ProcessEnv;
   run(mode: "check" | "move", env?: NodeJS.ProcessEnv): { status: number | null; stdout: string; stderr: string };
   settings(): Record<string, string>;
   tree(): string[];
   downloads(): string[];
+  leftovers(): string[];
 }
 
 function oldBox(options: { readonly claudeSha?: string } = {}): OldBox {
@@ -84,7 +88,8 @@ function oldBox(options: { readonly claudeSha?: string } = {}): OldBox {
   const stubs = join(root, "stubs");
   const downloads = join(root, "downloads");
   const downloaded = join(root, "downloaded");
-  for (const dir of [home, prefix, bindir, stubs, downloads]) mkdirSync(dir, { recursive: true });
+  const tmp = join(root, "tmp");
+  for (const dir of [home, prefix, bindir, stubs, downloads, tmp]) mkdirSync(dir, { recursive: true });
   writeFileSync(join(stubs, "runuser"), '#!/bin/sh\n[ "$1" != -u ] || shift 2\n[ "$1" != -- ] || shift\nexec "$@"\n', { mode: 0o755 });
   writeFileSync(join(stubs, "getent"), `#!/bin/sh\necho "$2:x:1000:1000::${home}:/bin/bash"\n`, { mode: 0o755 });
   writeFileSync(join(stubs, "curl"), FAKE_CURL, { mode: 0o755 });
@@ -130,7 +135,8 @@ function oldBox(options: { readonly claudeSha?: string } = {}): OldBox {
       ],
     }),
   );
-  const env = { ...process.env, PATH: `${stubs}:${process.env.PATH}`, BB_BOX_ROOT: root, FAKE_DOWNLOADS: downloads, FAKE_DOWNLOADED: downloaded };
+  const env = { ...process.env, PATH: `${stubs}:${process.env.PATH}`, BB_BOX_ROOT: root, TMPDIR: tmp, FAKE_DOWNLOADS: downloads, FAKE_DOWNLOADED: downloaded };
+  const stage = join(root, "var", "cache", "bb-box", "move-tools");
   const walk = (dir: string): string[] =>
     readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
       const path = join(dir, entry.name);
@@ -143,11 +149,13 @@ function oldBox(options: { readonly claudeSha?: string } = {}): OldBox {
     bindir,
     pins,
     downloaded,
+    tmp,
     env,
     run: (mode, more = {}) => spawnSync("bash", [SCRIPT, mode, pins, USER], { env: { ...env, ...more }, encoding: "utf8" }),
     settings: () => Object.fromEntries(SETTINGS.map((file) => [file, `${readFileSync(join(home, file), "utf8")} ${lstatSync(join(home, file)).mtimeMs}`])),
     tree: () => walk(root).filter((path) => !path.startsWith("downloaded")),
     downloads: () => readFileSync(downloaded, "utf8").split("\n").filter(Boolean),
+    leftovers: () => [...readdirSync(tmp).map((name) => join(tmp, name)), ...(existsSync(stage) ? [stage] : [])],
   };
 }
 
@@ -274,9 +282,27 @@ test("move-home-tools.sh leaves a tool whose download does not match its pin as 
   assert.equal(readlinkSync(join(box.bindir, "claude")), join(box.prefix, "claude-code-2.1.0", "claude"));
   assert.ok(existsSync(join(box.prefix, "claude-code-2.1.0")));
   assert.equal(existsSync(join(box.home, ".local", "bin", "claude")), false);
-  const words = moveWords("build-1", "linux", true, false, parseMove(moved.stdout)!);
+  const words = moveWords("build-1", "linux", { machine: true }, false, parseMove(moved.stdout)!);
   assert.match(words, /Claude Code: not installed 2\.1\.341: claude-code artifact does not match its pinned SHA-256\. Its old copy stays\./);
   assert.match(words, /Next: fix what stopped it, then run bb box tools move build-1 --machine again\.$/);
+  assert.deepEqual(box.leftovers(), [], "a failed run leaves none of its download in the box");
+});
+
+test("move-home-tools.sh leaves no download behind when a run is killed part way, as the next run clears it first (#1583)", async () => {
+  const box = oldBox();
+  const hangs = join(box.root, "curl-hangs");
+  const killed = spawn("bash", [SCRIPT, "move", box.pins, USER], { env: { ...box.env, FAKE_CURL_HANGS: hangs }, stdio: "ignore", detached: true });
+  const ended = new Promise((resolve) => killed.once("exit", resolve));
+  for (let wait = 0; !existsSync(hangs) && wait < 200; wait++) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(existsSync(hangs), "the first download started");
+  process.kill(-killed.pid!, "SIGKILL");
+  await ended;
+  assert.notDeepEqual(box.leftovers(), [], "the killed run left its download");
+
+  const again = box.run("move");
+  assert.equal(again.status, 0, again.stderr);
+  assert.deepEqual(lines(again.stdout, "tool").map((line) => line.split(" ").slice(0, 2).join(" ")), ["claude-code installed", "codex installed", "pi installed"]);
+  assert.deepEqual(box.leftovers(), [], "the next run removes what the killed one left");
 });
 
 function world(old: OldBox) {
@@ -363,13 +389,15 @@ const WINDOWS_HARNESS = [
   "$MachineCopies = $env:MACHINE_COPIES",
   "function Get-ScopedPath($scope) { (Get-Content -Raw -LiteralPath $env:FAKE_PATHS | ConvertFrom-Json).$scope }",
   "function Set-ScopedPath($scope, $value) { $paths = Get-Content -Raw -LiteralPath $env:FAKE_PATHS | ConvertFrom-Json; $paths.$scope = $value; $paths | ConvertTo-Json | Set-Content -LiteralPath $env:FAKE_PATHS }",
-  "function Invoke-WebRequest($Uri, $OutFile, [switch] $UseBasicParsing) { Add-Content -LiteralPath $env:FAKE_DOWNLOADED $Uri; Copy-Item -LiteralPath (Join-Path $env:FAKE_DOWNLOADS ([IO.Path]::GetFileName(([Uri] $Uri).AbsolutePath))) $OutFile }",
+  "function Invoke-WebRequest($Uri, $OutFile, [switch] $UseBasicParsing) { Add-Content -LiteralPath $env:FAKE_DOWNLOADED $Uri; Copy-Item -LiteralPath (Join-Path $env:FAKE_DOWNLOADS ([IO.Path]::GetFileName(([Uri] $Uri).AbsolutePath))) $OutFile; if ($env:FAKE_DOWNLOAD_HANGS) { Set-Content -LiteralPath $env:FAKE_DOWNLOAD_HANGS ''; Start-Sleep 60 } }",
+  "if ($env:FAKE_REMOVE_BREAKS) { function Remove-Item { [CmdletBinding()] param([Parameter(ValueFromPipelineByPropertyName)] [Alias('PSPath')] [string] $LiteralPath, [switch] $Recurse, [switch] $Force) process { if ($LiteralPath.StartsWith($MachineCopies) -and (Test-Path -LiteralPath $LiteralPath -PathType Container)) { $first = Get-ChildItem -LiteralPath $LiteralPath -File -Recurse | Select-Object -First 1; if ($first) { [IO.File]::Delete($first.FullName) }; throw \"a file in $LiteralPath is in use\" }; Microsoft.PowerShell.Management\\Remove-Item @PSBoundParameters } } }",
   "Move-HomeTools $env:MODE $env:PINS",
 ].join("\n");
 
-function oldWindowsBox() {
+function oldWindowsBox(options: { readonly claudeSha?: string } = {}) {
   const root = tempDir("move-windows-tools");
-  const env = { USERPROFILE: join(root, "profile"), LOCALAPPDATA: join(root, "local"), APPDATA: join(root, "roaming"), USERNAME: "box" };
+  const env = { USERPROFILE: join(root, "profile"), LOCALAPPDATA: join(root, "local"), APPDATA: join(root, "roaming"), USERNAME: "box", TMPDIR: join(root, "tmp") };
+  mkdirSync(env.TMPDIR, { recursive: true });
   const machine = join(root, "bb-box-tools");
   const downloads = join(root, "downloads");
   const downloaded = join(root, "downloaded");
@@ -390,7 +418,7 @@ function oldWindowsBox() {
     pins,
     JSON.stringify({
       tools: [
-        { name: "claude-code", arch: "x86_64", version: "2.1.341", url: "https://example.com/2.1.341/win32-x64/claude.exe", sha256: sha(join(downloads, "claude.exe")).toUpperCase() },
+        { name: "claude-code", arch: "x86_64", version: "2.1.341", url: "https://example.com/2.1.341/win32-x64/claude.exe", sha256: options.claudeSha ?? sha(join(downloads, "claude.exe")).toUpperCase() },
         { name: "codex", arch: "x86_64", version: "0.175.0", url: "https://example.com/codex-package.tar.gz", sha256: "0".repeat(64) },
         { name: "pi", arch: "x86_64", version: "1.9.0", url: "https://example.com/pi-coding-agent-1.9.0.tgz", sha256: "0".repeat(64) },
       ],
@@ -398,16 +426,17 @@ function oldWindowsBox() {
   );
   const machinePath = ["C:\\Windows\\system32", ...["claude", "codex", "pi"].map((folder) => join(machine, folder))].join(";");
   writeFileSync(paths, JSON.stringify({ Machine: machinePath, User: "C:\\Users\\box\\bin" }));
-  const run = (mode: "check" | "move") =>
-    spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_HARNESS], {
-      env: { ...process.env, ...env, MOVE_TOOLS: join(WINDOWS, "move-home-tools.ps1"), MACHINE_COPIES: machine, FAKE_PATHS: paths, FAKE_DOWNLOADS: downloads, FAKE_DOWNLOADED: downloaded, MODE: mode, PINS: pins },
-      encoding: "utf8",
-    });
+  const harnessEnv = (mode: "check" | "move", more: NodeJS.ProcessEnv) => ({ ...process.env, ...env, MOVE_TOOLS: join(WINDOWS, "move-home-tools.ps1"), MACHINE_COPIES: machine, FAKE_PATHS: paths, FAKE_DOWNLOADS: downloads, FAKE_DOWNLOADED: downloaded, MODE: mode, PINS: pins, ...more });
+  const run = (mode: "check" | "move", more: NodeJS.ProcessEnv = {}) => spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_HARNESS], { env: harnessEnv(mode, more), encoding: "utf8" });
+  const start = (mode: "check" | "move", more: NodeJS.ProcessEnv = {}) => spawn("pwsh", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_HARNESS], { env: harnessEnv(mode, more), stdio: "ignore" });
   return {
+    root,
     env,
     machine,
     release,
     run,
+    start,
+    staged: () => readdirSync(env.TMPDIR).filter((name) => name.startsWith("bb-box-") && !name.endsWith(".lock")),
     paths: () => JSON.parse(readFileSync(paths, "utf8")) as { Machine: string; User: string },
     downloads: () => readFileSync(downloaded, "utf8").split("\n").filter(Boolean),
     settings: () => [".claude/settings.json", ".claude.json", ".codex/config.toml", ".codex/auth.json", ".pi/agent/auth.json"].map((file) => readFileSync(join(env.USERPROFILE, file), "utf8")),
@@ -467,4 +496,183 @@ test("move-home-tools.ps1 installs only what is not in its updater's layout, kee
   assert.equal(last.status, 0, last.stderr);
   assert.deepEqual(lines(last.stdout, "old"), [`codex removed ${join(box.machine, "codex")}`]);
   assert.deepEqual(readdirSync(box.machine), []);
+});
+
+function boxFile(state: World, box: BoxRecord, file: string, text: string): void {
+  const path = join(state.root, "fake", box.guest!.ref, file);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, text);
+}
+
+test("bb box doctor reads a box again after a snapshot restore, which can bring its old copies back (#1583)", async () => {
+  const state = snapshotWorld();
+  const box = await readyBox(state);
+  const oldCopy = join(state.root, "fake", box.guest!.ref, "fsroot", "opt", "bb-box-tools", "codex-0.166.0");
+  boxFile(state, box, ".config/bb-box/env", 'export BB_BOX_ROOT="$HOME/fsroot"\n');
+  mkdirSync(oldCopy, { recursive: true });
+  await state.snapshots.take(COMMAND, box, standing(box), { name: "old layout" });
+  rmSync(oldCopy, { recursive: true });
+  assert.deepEqual(await state.boxes.boxesWithOldTools(), [], "read once without old copies");
+
+  const answer = await state.snapshots.restore(COMMAND, box, standing(box), "old layout");
+  assert.equal(answer.operation.state, "done");
+  assert.ok(existsSync(oldCopy), "the restore brought the old copy back");
+  boxFile(state, box, ".config/bb-box/env", 'export BB_BOX_ROOT="$HOME/fsroot"\n');
+  assert.deepEqual(
+    (await state.boxes.boxesWithOldTools()).map((found) => [found.box.name, found.tools]),
+    [[box.name, ["codex"]]],
+  );
+});
+
+test("bb box doctor waits before it reads again a box that did not answer, so one silent box does not slow each check (#1583)", async () => {
+  const state = snapshotWorld();
+  const box = await readyBox(state);
+  const reads = join(state.root, "reads");
+  boxFile(state, box, ".config/bb-box/env", `echo read >>${reads}; exit 7\n`);
+  const readCount = () => (existsSync(reads) ? readFileSync(reads, "utf8").split("\n").filter(Boolean).length : 0);
+
+  assert.deepEqual(await state.boxes.boxesWithOldTools(), []);
+  assert.equal(readCount(), 1);
+  state.tick(OLD_TOOLS_UNREAD_WAIT_MS - 60_000);
+  assert.deepEqual(await state.boxes.boxesWithOldTools(), []);
+  assert.equal(readCount(), 1, "not read again within the wait");
+
+  boxFile(state, box, ".config/bb-box/env", `echo read >>${reads}; export BB_BOX_ROOT="$HOME/fsroot"\n`);
+  mkdirSync(join(state.root, "fake", box.guest!.ref, "fsroot", "opt", "bb-box-tools", "pi-1.3.0"), { recursive: true });
+  state.tick(60_000);
+  assert.deepEqual((await state.boxes.boxesWithOldTools()).map((found) => found.tools), [["pi"]], "read again once the wait is over");
+  assert.equal(readCount(), 2);
+});
+
+test("bb box doctor reads at most a few boxes at once (#1583)", async () => {
+  const state = snapshotWorld();
+  const started = join(state.root, "started");
+  const release = join(state.root, "release");
+  mkdirSync(started);
+  const boxes = [await readyBox(state)];
+  while (boxes.length < OLD_TOOLS_READS_AT_ONCE + 2) {
+    const acquired = await state.boxes.acquire({ threadId: SNAPSHOT_THREAD, projectId: null, kind: "linux", who: BY_COMMAND });
+    boxes.push((await state.boxes.settled(acquired))!);
+  }
+  for (const box of boxes) boxFile(state, box, ".config/bb-box/env", `touch ${started}/${box.name}; while [ ! -e ${release} ]; do sleep 0.05; done\n`);
+
+  const reading = state.boxes.boxesWithOldTools();
+  for (let wait = 0; readdirSync(started).length < OLD_TOOLS_READS_AT_ONCE && wait < 200; wait++) await new Promise((resolve) => setTimeout(resolve, 50));
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal(readdirSync(started).length, OLD_TOOLS_READS_AT_ONCE);
+  writeFileSync(release, "");
+  await reading;
+  assert.equal(readdirSync(started).length, boxes.length, "every box is read in the end");
+});
+
+test("bb box tools move says what --check would leave, and gives a thread's box its --thread in the next step (#1583)", () => {
+  const output = ["tool\tcodex\tkept\t0.175.0\t/home/box/.local/bin/codex", "old\tcodex\tin-use\t/opt/bb-box-tools/codex-0.166.0\t4242\tcodex", "moved tools read"].join("\n");
+  const checked = moveWords("build-1", "linux", { thread: "thr_other" }, true, parseMove(output)!);
+  assert.match(checked, /Would leave the old copy \/opt\/bb-box-tools\/codex-0\.166\.0, as codex \(4242\) runs from it\./);
+  assert.doesNotMatch(checked, /Left the old copy/);
+  assert.match(checked, /Next: run bb box tools move build-1 --thread thr_other to do it\./);
+  const moved = moveWords("build-1", "linux", { thread: "thr_other" }, false, parseMove(output)!);
+  assert.match(moved, /Left the old copy \/opt\/bb-box-tools\/codex-0\.166\.0, as codex \(4242\) runs from it\./);
+  assert.match(moved, /Next: run bb box tools move build-1 --thread thr_other again once those programs have ended/);
+});
+
+const hasPwsh = () => spawnSync("pwsh", ["--version"]).status === 0;
+
+async function until(found: () => boolean): Promise<void> {
+  for (let wait = 0; !found() && wait < 400; wait++) await new Promise((resolve) => setTimeout(resolve, 50));
+}
+
+test("move-home-tools.ps1 downloads a file whose SHA-256 does not match its pin once, not again and again (#1583)", (t) => {
+  if (!hasPwsh()) return t.skip("pwsh is not installed");
+  const box = oldWindowsBox({ claudeSha: "0".repeat(64) });
+  const moved = box.run("move");
+  assert.equal(moved.status, 0, moved.stderr);
+  assert.match(lines(moved.stdout, "tool")[0]!, /^claude-code failed 2\.1\.341 https:\/\/example\.com\/2\.1\.341\/win32-x64\/claude\.exe does not match its pinned SHA-256$/);
+  assert.deepEqual(box.downloads(), ["https://example.com/2.1.341/win32-x64/claude.exe"]);
+  assert.ok(existsSync(join(box.machine, "claude", "claude.exe")), "its old copy stays");
+});
+
+test("move-home-tools.ps1 leaves no download behind when a run is killed part way, as the next run clears it first (#1583)", async (t) => {
+  if (!hasPwsh()) return t.skip("pwsh is not installed");
+  const box = oldWindowsBox();
+  const hangs = join(box.root, "download-hangs");
+  const killed = box.start("move", { FAKE_DOWNLOAD_HANGS: hangs });
+  const ended = new Promise((resolve) => killed.once("exit", resolve));
+  await until(() => existsSync(hangs));
+  assert.ok(existsSync(hangs), "the download started");
+  killed.kill("SIGKILL");
+  await ended;
+  assert.notDeepEqual(box.staged(), [], "the killed run left its download");
+
+  const again = box.run("move");
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(lines(again.stdout, "tool")[0]!.split(" ").slice(0, 2).join(" "), "claude-code installed");
+  assert.deepEqual(box.staged(), [], "the next run removes what the killed one left");
+});
+
+test("move-home-tools.ps1 removes an old copy whole or leaves it whole, and a later run removes what was set aside (#1583)", (t) => {
+  if (!hasPwsh()) return t.skip("pwsh is not installed");
+  const box = oldWindowsBox();
+  const parts = (folder: string) => (existsSync(join(box.machine, folder)) ? readdirSync(join(box.machine, folder)).sort() : null);
+  program(join(box.machine, "claude", "claude-helper.dll"), "");
+  const whole = { claude: parts("claude"), codex: parts("codex"), pi: parts("pi") };
+  const moved = box.run("move", { FAKE_REMOVE_BREAKS: "1" });
+  assert.equal(moved.status, 0, moved.stderr);
+  for (const folder of ["claude", "codex", "pi"] as const) {
+    const now = parts(folder);
+    assert.ok(now === null || JSON.stringify(now) === JSON.stringify(whole[folder]), `${folder} is gone or whole, not ${JSON.stringify(now)}`);
+  }
+  assert.deepEqual(lines(moved.stdout, "old"), ["claude", "codex", "pi"].map((folder, index) => `${["claude-code", "codex", "pi"][index]} removed ${join(box.machine, folder)}`));
+
+  const again = box.run("move");
+  assert.equal(again.status, 0, again.stderr);
+  assert.deepEqual(readdirSync(box.machine), [], "what was set aside goes at the next run");
+});
+
+test("move-home-tools.ps1 leaves a tool whose updater's folder a program runs from, with its old copy and machine PATH entry (#1583)", async (t) => {
+  if (!hasPwsh()) return t.skip("pwsh is not installed");
+  const box = oldWindowsBox();
+  const versions = join(box.env.USERPROFILE, ".local", "share", "claude", "versions");
+  mkdirSync(versions, { recursive: true });
+  const ownClaude = join(versions, "2.1.300");
+  copyFileSync("/bin/sleep", ownClaude);
+  const running = spawn(ownClaude, ["300"], { stdio: "ignore" });
+  const ended = new Promise((resolve) => running.once("exit", resolve));
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const moved = box.run("move");
+    assert.equal(moved.status, 0, moved.stderr);
+    assert.equal(lines(moved.stdout, "tool")[0], `claude-code busy  ${versions} ${join(box.env.USERPROFILE, ".local", "bin", "claude.exe")} ${running.pid} 2.1.300`);
+    assert.deepEqual(box.downloads(), [], "nothing is installed over it");
+    assert.ok(existsSync(join(box.machine, "claude", "claude.exe")), "its old copy stays");
+    assert.ok(box.paths().Machine.split(";").includes(join(box.machine, "claude")), "and its machine PATH entry");
+    assert.doesNotThrow(() => process.kill(running.pid!, 0), "the program keeps running");
+  } finally {
+    running.kill();
+    await ended;
+  }
+});
+
+test("home-tools.ps1 -LeaveRunning refuses to replace a program that runs, and leaves it running (#1583)", async (t) => {
+  if (!hasPwsh()) return t.skip("pwsh is not installed");
+  const box = oldWindowsBox();
+  const claude = join(box.env.USERPROFILE, ".local", "bin", "claude.exe");
+  mkdirSync(dirname(claude), { recursive: true });
+  copyFileSync("/bin/sleep", claude);
+  const before = sha(claude);
+  const running = spawn(claude, ["300"], { stdio: "ignore" });
+  const ended = new Promise((resolve) => running.once("exit", resolve));
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const file = join(box.root, "downloads", "claude.exe");
+    const install = "$ErrorActionPreference = 'Stop'; . $env:HOME_TOOLS; try { Install-HomeTool -Name claude-code -File $env:FILE -Version 2.1.341 -LeaveRunning } catch { \"refused: $_\" }";
+    const ran = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", install], { env: { ...process.env, ...box.env, HOME_TOOLS: join(WINDOWS, "home-tools.ps1"), FILE: file }, encoding: "utf8" });
+    assert.equal(ran.status, 0, ran.stderr);
+    assert.equal(ran.stdout.trim(), `refused: claude.exe (${running.pid}) runs from ${claude}, so it is left as it was`);
+    assert.doesNotThrow(() => process.kill(running.pid!, 0), "the program keeps running");
+    assert.equal(sha(claude), before, "and its file is not replaced");
+  } finally {
+    running.kill();
+    await ended;
+  }
 });

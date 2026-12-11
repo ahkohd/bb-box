@@ -22,15 +22,16 @@ function Get-VersionOf($copy) {
 
 function Get-PinnedFile($pin, $stage) {
   $file = Join-Path $stage ([IO.Path]::GetFileName(([Uri] $pin.url).AbsolutePath))
-  for ($try = 1; $try -le $DownloadTries; $try++) {
-    try {
-      Invoke-WebRequest $pin.url -OutFile $file -UseBasicParsing
-      if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -eq $pin.sha256.ToUpperInvariant()) { return $file }
-      $why = "$($pin.url) does not match its pinned SHA-256"
-    } catch { $why = "could not download $($pin.url): $_" }
-    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+  for ($try = 1; ; $try++) {
+    try { Invoke-WebRequest $pin.url -OutFile $file -UseBasicParsing; break }
+    catch {
+      Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+      if ($try -ge $DownloadTries) { throw "could not download $($pin.url): $_" }
+    }
   }
-  throw $why
+  if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -eq $pin.sha256.ToUpperInvariant()) { return $file }
+  Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+  throw "$($pin.url) does not match its pinned SHA-256"
 }
 
 function Move-HomeTool($pin, [string] $mode, [string] $stage) {
@@ -70,18 +71,31 @@ function Move-HomeTool($pin, [string] $mode, [string] $stage) {
   $running = Get-ProgramsIn $machineCopy
   if ($running.Count) { Write-Fields 'old', $name, 'in-use', $machineCopy, $running[0].Id, $running[0].ProcessName }
   elseif ($mode -eq 'check') { Write-Fields 'old', $name, 'would-remove', $machineCopy }
-  elseif (-not (Test-Path -LiteralPath $machineCopy)) { Write-Fields 'old', $name, 'removed', $machineCopy }
+  elseif (Test-Path -LiteralPath $machineCopy) { Write-Fields 'old', $name, 'in-use', $machineCopy }
+  else { Write-Fields 'old', $name, 'removed', $machineCopy }
+}
+
+function Lock-Move([string] $stage) {
+  try { [IO.File]::Open("$stage.lock", 'OpenOrCreate', 'ReadWrite', 'None') }
+  catch { throw 'another move of the tools is running in this box: run this again once it has ended' }
 }
 
 function Move-HomeTools([string] $mode, [string] $pinsFile) {
-  $stage = Join-Path ([IO.Path]::GetTempPath()) "bb-box-move-tools.$PID"
-  New-Item -ItemType Directory -Force $stage | Out-Null
+  $stage = Join-Path ([IO.Path]::GetTempPath()) 'bb-box-move-tools'
+  $lock = if ($mode -eq 'move') { Lock-Move $stage }
   try {
+    if ($lock) {
+      Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+      New-Item -ItemType Directory -Force $stage | Out-Null
+    }
     foreach ($pin in (Get-Content -LiteralPath $pinsFile -Raw | ConvertFrom-Json).tools) {
       if ($MachineCopyOf.ContainsKey($pin.name)) { Move-HomeTool $pin $mode $stage }
     }
   } finally {
-    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    if ($lock) {
+      Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+      $lock.Dispose()
+    }
   }
   'moved tools read'
 }

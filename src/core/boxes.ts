@@ -142,7 +142,7 @@ import {
   type UserspaceUpdate,
   type UserspaceUpdateStep,
 } from "./gpu-userspace.ts";
-import { moveCommand, moveFailedWords, moveFiles, movesToolsOn, MOVE_TIMEOUT_MS, OLD_TOOLS_READ_MS, oldToolsRead, parseMove, parseOldTools, toolsLeftOld, type HomeTool, type MovingOs, type OldTools, type ToolMove } from "./home-tools.ts";
+import { moveCommand, moveFailedWords, moveFiles, movesToolsOn, MOVE_TIMEOUT_MS, OLD_TOOLS_READ_MS, OLD_TOOLS_READS_AT_ONCE, OLD_TOOLS_UNREAD_WAIT_MS, oldToolsRead, parseMove, parseOldTools, toolsLeftOld, type HomeTool, type MovingOs, type OldTools, type ToolMove } from "./home-tools.ts";
 import { CARD_CHECK_COMMAND, judgeCardCheck } from "../backends/card-check.ts";
 
 export type BoxState =
@@ -240,6 +240,7 @@ export interface BoxRecord {
   readonly userspaceUpdate?: UserspaceUpdate | null;
   readonly userspaceRunningSeenAt?: number | null;
   readonly oldTools?: OldTools | null;
+  readonly oldToolsUnreadAt?: number | null;
   /** Set by the backend's claim, before it makes or changes anything. */
   readonly guest: Guest | null;
   readonly state: BoxState;
@@ -318,6 +319,8 @@ export interface UserspaceUpdateOptions {
   readonly checkRestart?: (box: BoxRecord) => Promise<void>;
   readonly signal?: AbortSignal;
 }
+
+export const DISK_READINGS_CLEARED: Partial<BoxRecord> = { oldTools: null, oldToolsUnreadAt: null };
 
 export interface ToolsMoveOptions {
   readonly check?: boolean;
@@ -1380,6 +1383,19 @@ const recordKey = (threadId: string, boxId: string) => `box/${threadId}/${boxId}
 const checkedGpuKey = (boxId: string) => `gpu-check/${boxId}`;
 const RECOVERY_READ_MS = 15_000;
 const indexKey = (boxId: string) => `index/${boxId}`;
+
+async function eachAtMost<T, R>(items: readonly T[], atOnce: number, task: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await task(items[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(atOnce, items.length) }, worker));
+  return results;
+}
 
 class Queue {
   #tail: Promise<unknown> = Promise.resolve();
@@ -4440,23 +4456,27 @@ export class Boxes {
     const moves = parseMove(result.stdout);
     if (!moves) throw new BoxError("failed", moveFailedWords(current.name, `${result.stdout}\n${result.stderr}`, result.exitCode));
     if (!check) this.#deps.log?.(`Moved the coding agent tools in ${describeBox(current)}: ${moves.map((move) => `${move.tool} ${move.home}`).join(", ")}.`);
-    const recorded = await this.update(current, () => ({ oldTools: { tools: toolsLeftOld(moves), at: this.#now() } }));
+    const recorded = await this.update(current, () => ({ oldTools: { tools: toolsLeftOld(moves), at: this.#now() }, oldToolsUnreadAt: null }));
     return { box: recorded ?? current, os, check, moves };
   }
 
   async boxesWithOldTools(signal?: AbortSignal): Promise<BoxWithOldTools[]> {
     const boxes = (await this.all()).filter((box) => box.threadId !== SPARES && box.guest && box.capabilities.command && movesToolsOn(box.capabilities.os) && (box.state === "ready" || box.state === "stopped"));
-    const read = await Promise.all(
-      boxes.map(async (box): Promise<BoxRecord> => {
-        const os = box.capabilities.os;
-        if (box.state !== "ready" || this.#work.has(box.id) || (box.oldTools && !box.oldTools.tools.length) || !movesToolsOn(os)) return box;
-        const result = await this.runOwn(box, oldToolsRead(os), { timeoutMs: OLD_TOOLS_READ_MS, maxOutputBytes: 4096, signal }).catch(() => null);
-        const tools = result?.exitCode === 0 ? parseOldTools(result.stdout) : null;
-        if (!tools) return box;
-        return (await this.update(box, () => ({ oldTools: { tools, at: this.#now() } }))) ?? box;
-      }),
-    );
+    const read = await eachAtMost(boxes, OLD_TOOLS_READS_AT_ONCE, async (box): Promise<BoxRecord> => {
+      const os = box.capabilities.os;
+      if (!this.#readsOldTools(box) || !movesToolsOn(os)) return box;
+      const result = await this.runOwn(box, oldToolsRead(os), { timeoutMs: OLD_TOOLS_READ_MS, maxOutputBytes: 4096, signal }).catch(() => null);
+      const tools = result?.exitCode === 0 ? parseOldTools(result.stdout) : null;
+      const change: Partial<BoxRecord> = tools ? { oldTools: { tools, at: this.#now() }, oldToolsUnreadAt: null } : { oldToolsUnreadAt: this.#now() };
+      return (await this.update(box, () => change)) ?? box;
+    });
     return read.flatMap((box) => (box.oldTools?.tools.length ? [{ box, tools: box.oldTools.tools }] : []));
+  }
+
+  #readsOldTools(box: BoxRecord): boolean {
+    if (box.state !== "ready" || box.restoring || this.#work.has(box.id)) return false;
+    if (box.oldTools && !box.oldTools.tools.length) return false;
+    return !box.oldToolsUnreadAt || this.#now() - box.oldToolsUnreadAt >= OLD_TOOLS_UNREAD_WAIT_MS;
   }
 
   async userspaceChecks(signal?: AbortSignal): Promise<DoctorCheck[]> {

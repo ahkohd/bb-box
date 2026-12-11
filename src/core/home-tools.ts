@@ -45,6 +45,8 @@ export interface OldTools {
 
 export const MOVE_TIMEOUT_MS = 20 * 60_000;
 export const OLD_TOOLS_READ_MS = 15_000;
+export const OLD_TOOLS_UNREAD_WAIT_MS = 30 * 60_000;
+export const OLD_TOOLS_READS_AT_ONCE = 4;
 
 const MOVE_DONE = "moved tools read";
 const READ_DONE = "tools read";
@@ -171,7 +173,7 @@ function shadowWords(os: MovingOs, path: string): string {
   return os === "linux" ? `the link ${path}` : `the machine PATH's entry ${path}`;
 }
 
-function toolLine(os: MovingOs, move: ToolMove): string {
+function toolLine(os: MovingOs, check: boolean, move: ToolMove): string {
   const name = TOOL_NAMES[move.tool];
   const version = move.version ? ` ${move.version}` : "";
   const home = {
@@ -188,18 +190,20 @@ function toolLine(os: MovingOs, move: ToolMove): string {
         ? `Removed the old copy ${part.path}.`
         : part.state === "would-remove"
           ? `Would remove the old copy ${part.path}.`
-          : `Left the old copy ${part.path}, as ${runnerWords(part.by)} runs from it.`,
+          : `${check ? "Would leave" : "Left"} the old copy ${part.path}, as ${runnerWords(part.by)} runs from it.`,
     ),
   ];
   return `  ${name}: ${[home, ...parts].join(" ")}`;
 }
 
-export function moveCommandFor(box: string, machine: boolean): string {
-  return `bb box tools move ${box}${machine ? " --machine" : ""}`;
+export type MoveOwner = { readonly machine: true } | { readonly thread: string };
+
+export function moveCommandFor(box: string, owner: MoveOwner): string {
+  return `bb box tools move ${box} ${"machine" in owner ? "--machine" : `--thread ${owner.thread}`}`;
 }
 
-export function nextWords(box: string, machine: boolean, check: boolean, moves: readonly ToolMove[]): string {
-  const again = moveCommandFor(box, machine);
+export function nextWords(box: string, owner: MoveOwner, check: boolean, moves: readonly ToolMove[]): string {
+  const again = moveCommandFor(box, owner);
   if (moves.some((move) => move.home === "failed")) return `Next: fix what stopped it, then run ${again} again.`;
   const waiting = moves.some((move) => move.home === "busy" || move.old.some((part) => part.state === "in-use"));
   if (check) {
@@ -211,9 +215,9 @@ export function nextWords(box: string, machine: boolean, check: boolean, moves: 
   return "Next: BB's Update all, or each tool's own updater run as the box user (claude update, codex update, pi update --self), now updates them.";
 }
 
-export function moveWords(box: string, os: MovingOs, machine: boolean, check: boolean, moves: readonly ToolMove[]): string {
+export function moveWords(box: string, os: MovingOs, owner: MoveOwner, check: boolean, moves: readonly ToolMove[]): string {
   const head = `${box}:${check ? " changes nothing (--check)." : ""}`;
-  return [head, ...moves.map((move) => toolLine(os, move)), nextWords(box, machine, check, moves)].join("\n");
+  return [head, ...moves.map((move) => toolLine(os, check, move)), nextWords(box, owner, check, moves)].join("\n");
 }
 
 export function moveFailedWords(box: string, output: string, exitCode: number | null): string {

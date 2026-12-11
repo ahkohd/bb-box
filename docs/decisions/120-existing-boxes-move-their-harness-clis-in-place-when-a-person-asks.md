@@ -21,14 +21,18 @@ For each tool, in this order:
 3. Once the box user's copy is there, what shadows it goes. On Linux, that is each link in `/usr/local/bin` into `/opt/bb-box-tools/<tool>-*`, so no `PATH` finds the old copy first. On Windows, it is the machine `PATH`'s entries for the tool's `bb-box-tools` folder. The box user's folders go first on the user `PATH`, with `codex-elevated` after Codex's own bin, as 113 says.
 4. The old copy is removed only when no process runs from it. On Linux, that means no `/proc/*/exe`, open map or command line under it. On Windows, it means no process whose path is in it. Otherwise the copy stays, the result names the program, and a later run removes it. A program running from it keeps its files.
 
+On Windows, an old copy is first renamed beside itself, then deleted, so it goes whole or stays whole. What a failed delete leaves beside it goes at the next run.
+
+Each run downloads into one fixed folder, which it clears first and removes when it ends: `/var/cache/bb-box/move-tools` on Linux, owned by root, and `bb-box-move-tools` in the box user's temporary folder on Windows. A lock keeps a second move from running at the same time. So a run that is killed part way leaves its download only until the next run, and a pinned file whose SHA-256 does not match is downloaded once, not retried. Only a failed download is tried again.
+
 The move stops, restarts and signals nothing. `home-tools.ps1` takes `-LeaveRunning` for it: where it would stop a program, it leaves the program and refuses that step instead. So the move never takes the path that stops Codex to replace a release. It never touches `~/.claude`, `~/.claude.json`, `~/.pi`, or `~/.codex` outside `packages/standalone`, or their Windows equivalents. Each run converges, so a second run changes nothing that the first finished.
 
-`bb box doctor` names the boxes still in the old layout, the person's machines first, with the command for each. It reads each running Linux and Windows box with a command of a few lines, no root needed, and keeps the answer on the box's record. A box it once found without old copies is not read again: nothing in bb-box puts them back. A box it found with old copies is read again at each check, so a move or a release clears it. A stopped box is named as it was last read. The move records its own result the same way.
+`bb box doctor` names the boxes still in the old layout, the person's machines first, with the command for each. It reads each running Linux and Windows box with a command of a few lines, no root needed, and keeps the answer on the box's record. A box it once found without old copies is not read again, until a snapshot restore replaces its disk: the restore clears the reading, as the snapshot may hold the old copies. A box it found with old copies is read again at each check, so a move or a release clears it. A box that does not answer is not read again for 30 minutes, so a silent box costs one check its read time, up to 15 seconds, not every check. A stopped box is named as it was last read. The move records its own result the same way.
 
 ## Consequences
 
 - A person's long-lived machines get BB's updates without being remade, and keep their work, settings and sign-ins.
 - A box needs root for the move: sudo on Linux, an elevated command on Windows. A box without it is refused, and keeps its copies.
 - An old copy that a long-running agent uses stays until a run after that agent ends. Until then that agent runs the old version, and new runs find the box user's copy.
-- The first doctor run after this lands reads every running Linux and Windows box once, all at once. On a Proxmox LXC box the read itself took 23 ms, plus the command's round trip.
+- The first doctor run after this lands reads every running Linux and Windows box once, 4 at a time. On a Proxmox LXC box the read itself took 23 ms, plus the command's round trip.
 - macOS boxes are not moved here. The SSH host pool's box users get the new copies from `setup-mac.sh`, as 113 says.

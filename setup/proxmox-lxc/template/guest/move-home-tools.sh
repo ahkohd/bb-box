@@ -38,9 +38,15 @@ if [ "$mode" = move ] && [ -d "$lock_dir" ] && [ -w "$lock_dir" ]; then
   flock -n 9 || die "another move of the tools is running in this box: run this again once it has ended"
 fi
 
-stage=
-cleanup() { [ -z "$stage" ] || rm -rf "$stage"; }
-trap cleanup EXIT
+stage=$root/var/cache/bb-box/move-tools
+user_stage=$stage/user
+if [ "$mode" = move ]; then
+  rm -rf "$stage"
+  trap 'rm -rf "$stage"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+fi
 
 command_of() {
   case $1 in claude-native) echo claude ;; *) echo "$2" ;; esac
@@ -88,13 +94,16 @@ install_one() {
   local entry=$1 name url file
   name=$(jq -er .name <<<"$entry")
   url=$(jq -er .url <<<"$entry")
-  [ -n "$stage" ] || stage=$(mktemp -d)
+  if [ ! -d "$user_stage" ]; then
+    mkdir -p "$stage"
+    install -d -m 0700 -o "$user" "$user_stage"
+  fi
   file=$stage/${url##*/}
   rm -f "$file"
   curl -fsSL "${download_limits[@]}" -o "$file" "$url" || { echo "could not download $url"; return 1; }
   jq -n --argjson entry "$entry" '{tools: [$entry]}' >"$stage/pins-$name.json"
   local said
-  said=$(bash "$here/install-home-tools.sh" "$stage/pins-$name.json" "$stage" "$user" 2>&1) || {
+  said=$(TMPDIR=$user_stage bash "$here/install-home-tools.sh" "$stage/pins-$name.json" "$stage" "$user" 2>&1) || {
     tail -n 1 <<<"$said" | sed 's/^install-home-tools: //'
     return 1
   }
