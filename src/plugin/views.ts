@@ -1161,7 +1161,7 @@ export function resizeText(answer: ResizeAnswer, checked: boolean, audience: "pe
     if (gpu) lines.push(gpu.words);
     if (gpu?.installs) lines.push(installsWords(gpu.installs, desktop));
     if (answer.becomes) lines.push(becomesWords(answer.becomes, answer.to.gpu, false));
-    lines.push(plan.room.ok ? "Its host has room for it." : `Its host has no room for it: ${plan.room.message ?? "no reason given"}`);
+    lines.push(plan.room.ok ? "Its host has room for it." : plan.room.largestItHolds ? `Its host cannot hold a box of that size: ${plan.room.message ?? "no reason given"}` : `Its host has no room for it: ${plan.room.message ?? "no reason given"}`);
     return lines.join("\n");
   }
   const took = box.resize?.ms != null ? ` in ${seconds(box.resize.ms)}` : "";

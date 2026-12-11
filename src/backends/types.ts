@@ -482,6 +482,7 @@ export interface Capacity {
   /** The warm pool for the kind asked about. Null for a real backend, whose free machines are its `machines` limit. */
   readonly warm: { readonly ready: number; readonly target: number } | null;
   readonly hosts: readonly HostCapacity[];
+  readonly largestItHolds?: MachineSize;
 }
 
 export interface CapacityAsking {

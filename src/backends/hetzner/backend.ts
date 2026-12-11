@@ -54,6 +54,9 @@ import { Hetzner, HetznerError, type EurosBeforeVat, type HetznerFetch, type Ser
 import { HetznerHosts, IMAGE_BUILD_ROLE, serverNamePrefix, serverNamePrefixBeforeHz, type HostRecord } from "./hosts.ts";
 import { billedBetween, euros, serverAndIpv4, spentThisMonth, startOfMonthUtc, type BilledServer } from "./spend.ts";
 import { PRODUCT } from "../../brand.ts";
+import { AccountLimit, refusedWords, type AccountLimitRefusal } from "./account-limit.ts";
+import { sizesCheck } from "../fit.ts";
+import { fits, formatMiB } from "../../core/sizes.ts";
 
 export interface HetznerConfig {
   readonly token: string;
@@ -130,10 +133,22 @@ const HOST_IMAGE_CACHE_MS = 10 * 60_000;
 const HOST_IMAGE_FAILED_KEY: Readonly<Record<Architecture, string>> = { x86: "host-image-failed-at:x86", arm: "host-image-failed-at:arm" };
 const HOST_IMAGE_RETRIES_AFTER_MS = [10, 20, 40, 60].map((minutes) => minutes * 60_000);
 
+interface BuildInputs {
+  readonly fingerprint: string;
+  readonly appSha256: string | null;
+  readonly settings: string;
+}
+
 interface HostImageFailures {
   readonly atMs: number;
   readonly inARow: number;
+  readonly inputs?: BuildInputs;
 }
+
+const BUILDS_STOP_AFTER_FAILURES_IN_A_ROW = 3;
+const BUILDS_ONLY_WHEN_WANTED_WITHIN_MS = 3 * 24 * 3_600_000;
+const WANTED_NOTED_EVERY_MS = 60_000;
+const BOXES_WANTED_AT_KEY: Readonly<Record<Architecture, string>> = { x86: "boxes-wanted-at:x86", arm: "boxes-wanted-at:arm" };
 
 function retryAfterMs(failures: HostImageFailures): number {
   return HOST_IMAGE_RETRIES_AFTER_MS[Math.min(failures.inARow, HOST_IMAGE_RETRIES_AFTER_MS.length) - 1]!;
@@ -235,6 +250,8 @@ export class HetznerBackend implements Backend {
   #placement: Promise<unknown> = Promise.resolve();
   readonly #prices = new Map<string, { at: number; price: EurosBeforeVat }>();
   readonly #serverTypes = new Map<string, ServerType | null>();
+  readonly #accountLimit: AccountLimit;
+  readonly #wantedNotedAt = new Map<Architecture, number>();
 
   constructor(config: HetznerConfig, context: BackendContext, options: HetznerBackendOptions) {
     this.id = context.id;
@@ -242,6 +259,7 @@ export class HetznerBackend implements Backend {
     this.#context = context;
     this.#options = options;
     this.#now = options.now ?? Date.now;
+    this.#accountLimit = new AccountLimit(context.storage, this.#now);
     this.#api = new Hetzner({ token: config.token, fetch: options.fetch, sleep: options.sleep, ...(context.log ? { log: (line: string) => context.log!(line) } : {}) });
     this.hostRecords = new HetznerHosts({
       api: this.#api,
@@ -250,10 +268,11 @@ export class HetznerBackend implements Backend {
       now: this.#now,
       whenGone: (record, goneAtMs) => this.#billEnded(record, goneAtMs, true),
       rolesManagedElsewhere: [IMAGE_BUILD_ROLE],
+      accountLimit: this.#accountLimit,
     });
     this.#hostImages = new HostImages({
       api: this.#api,
-      builds: new HetznerHosts({ api: this.#api, storage: context.storage, installId: context.installId, now: this.#now, whenGone: (record, goneAtMs) => this.#billEnded(record, goneAtMs, false), role: IMAGE_BUILD_ROLE, readyAbandonedAfterMs: BUILD_ABANDONED_AFTER_MS }),
+      builds: new HetznerHosts({ api: this.#api, storage: context.storage, installId: context.installId, now: this.#now, whenGone: (record, goneAtMs) => this.#billEnded(record, goneAtMs, false), role: IMAGE_BUILD_ROLE, readyAbandonedAfterMs: BUILD_ABANDONED_AFTER_MS, accountLimit: this.#accountLimit }),
       installLabels: { "bbbox-install": context.installId },
       storage: context.storage,
       now: this.#now,
@@ -315,18 +334,22 @@ export class HetznerBackend implements Backend {
 
   async capacity(kind: string, size: MachineSize, _pending: readonly Pending[], signal?: AbortSignal): Promise<Capacity> {
     this.#kind(kind);
+    const architecture = this.#architectureOfKind(kind);
+    await this.#noteWanted(architecture);
+    const misfit = await this.#misfit(size, architecture, signal);
+    if (misfit?.largest) return { ok: false, message: `${this.label} cannot take this ${kind} box: ${misfit.why}.`, warm: null, hosts: [], largestItHolds: misfit.largest };
     const rooms = await this.#rooms(kind, size, signal);
     const hosts = rooms.map((room) => room.capacity);
     if (rooms.some((room) => room.ok)) return { ok: true, message: null, warm: null, hosts };
-    const architecture = this.#architectureOfKind(kind);
-    const why = await this.#whyNoNewHost(size, architecture, signal);
-    if (why === null || (await this.#idleHostToFree(size, architecture, signal))) return { ok: true, message: null, warm: null, hosts: [...hosts, this.#newHostCapacity(architecture)] };
+    const why = misfit?.why ?? (await this.#whyNoNewHost(size, architecture, signal));
+    if (why === null || (!misfit && (await this.#idleHostToFree(size, architecture, signal)))) return { ok: true, message: null, warm: null, hosts: [...hosts, this.#newHostCapacity(architecture)] };
     const onHosts = rooms.map((room) => room.why).filter(Boolean);
     return { ok: false, message: `${this.label} cannot take this ${kind} box: ${[...onHosts, why].join("; ")}.`, warm: null, hosts };
   }
 
   async acquire(box: BoxIdentity, previous: Guest | null, hooks: AcquireHooks, signal: AbortSignal): Promise<Guest> {
     this.#kind(box.kind);
+    await this.#noteWanted(this.#architectureOfKind(box.kind));
     const resumedOn = typeof previous?.data?.[HOST_KEY] === "string" ? String(previous.data[HOST_KEY]) : null;
     const part = resumedOn ? await this.#partOf(resumedOn, signal) : await this.#place(box, hooks, signal);
     if (!part) throw new BackendError("gone", `The Hetzner Cloud host of ${box.name} is gone.`);
@@ -379,7 +402,10 @@ export class HetznerBackend implements Backend {
   }
 
   async planResize(guest: Guest, kind: string, to: MachineSize, pending: readonly Pending[], signal?: AbortSignal): Promise<ResizePlan> {
-    return (await this.#requirePart(guest, signal)).docker.planResize(guest, this.#dockerKindOf(kind), to, pending, signal);
+    const plan = await (await this.#requirePart(guest, signal)).docker.planResize(guest, this.#dockerKindOf(kind), to, pending, signal);
+    const misfit = await this.#misfit(to, this.#architectureOfKind(kind), signal);
+    if (!misfit?.largest) return plan;
+    return { ...plan, room: { ...plan.room, ok: false, message: `${this.label} cannot resize this ${kind} box: ${misfit.why}.`, agentMessage: null, largestItHolds: misfit.largest } };
   }
 
   async resize(guest: Guest, kind: string, to: MachineSize, options: { readonly restart: boolean }, signal?: AbortSignal): Promise<Guest> {
@@ -606,8 +632,11 @@ export class HetznerBackend implements Backend {
     if (unreachable) push("hetzner.reach", "Reaching hosts", "fail", unreachable + ".", "Turn the tailnet on, or set SSH from.");
     else push("hetzner.reach", "Reaching hosts", "ok", tailnetOn ? `Over the tailnet: each host joins it as it starts, with a key ${PRODUCT} makes for it, and its SSH is closed to the internet.` : `Over the internet, from ${this.#config.sshFrom.join(", ")}, with ${PRODUCT}'s own SSH key.`);
 
+    await this.#accountLimitCheck(push);
+
     for (const architecture of this.#architectures) {
       await this.#serverTypeCheck(architecture, push, signal);
+      await this.#sizesCheck(architecture, checks, signal);
       await this.#hostImageCheck(architecture, push, signal);
     }
 
@@ -648,6 +677,36 @@ export class HetznerBackend implements Backend {
 
     const failed = checks.find((each) => each.status === "fail");
     return { ok: !failed, summary: failed ? `${failed.name}: ${failed.detail}` : `${this.label}: ${live.length} host${live.length === 1 ? "" : "s"}`, checks, notes };
+  }
+
+  async #accountLimitCheck(push: (id: CheckId, name: string, status: DoctorCheck["status"], detail: string, fix?: string | null) => void): Promise<void> {
+    const name = "Account's limit";
+    const last = await this.#accountLimit.last();
+    if (!last) {
+      push("hetzner.limit", name, "ok", "Hetzner Cloud refused no server for the account's limit since it last made one.");
+      return;
+    }
+    if (this.#now() < last.untilMs) {
+      push("hetzner.limit", name, "fail", `${coolingDownWords(last)}. Until then ${PRODUCT} makes no new host and builds no host image: a box goes on a host with room, or to another backend.`, ROOM_ADVICE);
+      return;
+    }
+    push("hetzner.limit", name, "ok", `${refusedWords(last)}. The next box that needs a new host asks Hetzner Cloud again.`);
+  }
+
+  async #sizesCheck(architecture: Architecture, checks: DoctorCheck[], signal?: AbortSignal): Promise<void> {
+    const name = this.#typeOf(architecture);
+    const type = await this.#serverTypeNow(name, signal).catch(() => null);
+    if (!type) return;
+    const largest = this.#largestBoxOn(type);
+    const sizes = sizesCheck({
+      id: architecture === "arm" ? "hetzner.arm-sizes" : "hetzner.sizes",
+      name: architecture === "arm" ? "Room for each Arm kind" : "Room for each kind",
+      host: `A ${name} host`,
+      has: `${type.cores} cores and ${type.memoryGB} GB memory`,
+      keepsMiB: OS_MEMORY_MiB + this.#config.docker.reserveMemoryMiB,
+      kinds: this.#kinds.filter((kind) => this.#architectureOfKind(kind.id) === architecture).map((kind) => ({ kind: kind.id, settings: this.#context.kind(kind.id), largest })),
+    });
+    if (sizes) checks.push(sizes.status === "ok" ? sizes : { ...sizes, fix: `Choose a larger server type in the backend's settings, or make the kinds' presets smaller in ${PRODUCT}'s settings, under Kinds.` });
   }
 
   async #serverTypeCheck(architecture: Architecture, push: (id: CheckId, name: string, status: DoctorCheck["status"], detail: string, fix?: string | null) => void, signal?: AbortSignal): Promise<void> {
@@ -709,20 +768,76 @@ export class HetznerBackend implements Backend {
     const unreachable = this.#reach?.canReach() ?? null;
     if (unreachable) return unreachable;
     if (size.diskGiB !== null) return `a Docker box shares its host's disk, so ${PRODUCT} cannot give it a ${size.diskGiB} GiB disk of its own. Ask for the base disk`;
+    const coolingDown = await this.#accountLimit.coolingDown();
+    if (coolingDown) return coolingDownWords(coolingDown);
     const live = (await this.hostRecords.records()).filter((record) => record.state !== "deleting");
     if (options.hostLimit !== false && live.length >= this.#config.mostHosts) return `it has the ${this.#config.mostHosts} host${this.#config.mostHosts === 1 ? "" : "s"} it may have at once. Release a box, or raise the most hosts in the backend's settings`;
-    const type = await this.#serverTypeNow(this.#typeOf(architecture), signal).catch(() => null);
-    if (type) {
-      const room = type.memoryGB * 1024 - OS_MEMORY_MiB - this.#config.docker.reserveMemoryMiB;
-      if (size.cores > type.cores) return `a ${type.name} host has ${type.cores} cores, fewer than the ${size.cores} asked for`;
-      if (size.memoryMiB > room) return `a ${type.name} host has room for at most ${Math.floor(room / 1024)} GiB of boxes, less than the box asks for`;
-    }
     const limit = this.#config.monthlyLimitEurosBeforeVat;
     if (limit !== null) {
       const spent = await this.#spentThisMonth(signal).catch(() => null);
       const more = await this.#nextHourWithANewHost(architecture, signal).catch(() => null);
       if (spent === null || more === null) return `${PRODUCT} could not read Hetzner Cloud's prices to keep to the monthly limit`;
       if (spent + more > limit) return `another host would take this month's spend from ${euros(spent)} to ${euros(spent + more)} within the hour, past the ${euros(limit)} limit`;
+    }
+    return null;
+  }
+
+  #largestBoxOn(type: ServerType): MachineSize {
+    return { cores: type.cores, memoryMiB: type.memoryGB * 1024 - OS_MEMORY_MiB - this.#config.docker.reserveMemoryMiB, diskGiB: null };
+  }
+
+  async #misfit(size: MachineSize, architecture: Architecture, signal?: AbortSignal): Promise<{ readonly why: string; readonly largest: MachineSize | null } | null> {
+    const name = this.#typeOf(architecture);
+    const type = await this.#serverTypeNow(name, signal).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
+    if (type instanceof Error) return { why: `${PRODUCT} could not read the ${name} server type from Hetzner Cloud, so it cannot tell whether the box fits on a host: ${message(type)}`, largest: null };
+    if (!type) return { why: `Hetzner Cloud has no ${name} server type, so ${PRODUCT} makes no host`, largest: null };
+    const largest = this.#largestBoxOn(type);
+    if (fits(size, largest)) return null;
+    return { why: `the largest box a ${name} host holds is ${sizeWords(largest)}, and this one asks for ${sizeWords(size)}`, largest };
+  }
+
+  async #noteWanted(architecture: Architecture): Promise<void> {
+    const now = this.#now();
+    const noted = this.#wantedNotedAt.get(architecture);
+    if (noted !== undefined && now - noted < WANTED_NOTED_EVERY_MS) return;
+    this.#wantedNotedAt.set(architecture, now);
+    await this.#context.storage.set(BOXES_WANTED_AT_KEY[architecture], now);
+  }
+
+  async #wantedAt(architecture: Architecture): Promise<number | null> {
+    const at = await this.#context.storage.get<number>(BOXES_WANTED_AT_KEY[architecture]);
+    return typeof at === "number" ? at : null;
+  }
+
+  async #inUseOrWanted(architecture: Architecture): Promise<boolean> {
+    const live = (await this.hostRecords.records()).some((record) => record.state !== "deleting" && this.#architectureOfType(record.serverType) === architecture);
+    if (live) return true;
+    const wantedAt = await this.#wantedAt(architecture);
+    return wantedAt !== null && this.#now() - wantedAt < BUILDS_ONLY_WHEN_WANTED_WITHIN_MS;
+  }
+
+  async #buildInputs(architecture: Architecture, signal?: AbortSignal): Promise<BuildInputs> {
+    const settings = JSON.stringify({ serverType: this.#typeOf(architecture), location: this.#config.location, hostImage: this.#config.hostImage, images: this.#dockerConfig[architecture].images });
+    return { fingerprint: this.#hostImages.fingerprint(), appSha256: await this.#bbApp(signal), settings };
+  }
+
+  async #stoppedAfterFailures(architecture: Architecture, signal?: AbortSignal): Promise<HostImageFailures | null> {
+    const failures = await this.#failures(architecture);
+    if (!failures || failures.inARow < BUILDS_STOP_AFTER_FAILURES_IN_A_ROW || !failures.inputs) return null;
+    const now = await this.#buildInputs(architecture, signal);
+    const changed = now.fingerprint !== failures.inputs.fingerprint || now.appSha256 !== failures.inputs.appSha256 || now.settings !== failures.inputs.settings;
+    const wantedAt = await this.#wantedAt(architecture);
+    return changed || (wantedAt !== null && wantedAt > failures.atMs) ? null : failures;
+  }
+
+  async #whyNoBuildStarts(architecture: Architecture, signal?: AbortSignal): Promise<string | null> {
+    const coolingDown = await this.#accountLimit.coolingDown();
+    if (coolingDown) return `No build starts until ${new Date(coolingDown.untilMs).toISOString()}, as ${refusedWords(coolingDown)}.`;
+    const stopped = await this.#stoppedAfterFailures(architecture, signal);
+    if (stopped) return `No build starts, as the last ${stopped.inARow} builds failed. ${PRODUCT} builds again once its image scripts, BB's app or the backend's settings change, or a box is asked for.`;
+    if (!(await this.#inUseOrWanted(architecture))) {
+      const which = this.#architectures.length > 1 ? `${ARCHITECTURE_WORDS[architecture]} ` : "";
+      return `No build starts, as no ${which}host runs and no ${which}box was asked for in the last ${BUILDS_ONLY_WHEN_WANTED_WITHIN_MS / (24 * 3_600_000)} days. The next box asked for starts one.`;
     }
     return null;
   }
@@ -751,11 +866,14 @@ export class HetznerBackend implements Backend {
   #place(box: BoxIdentity, hooks: AcquireHooks, signal: AbortSignal): Promise<HostPart> {
     const architecture = this.#architectureOfKind(box.kind);
     const placed = this.#placement.then(async () => {
+      const misfit = await this.#misfit(box.size, architecture, signal);
+      if (misfit?.largest) throw new BackendError("unsupported", `${this.label} cannot take this ${box.kind} box: ${misfit.why}.`);
       const rooms = (await this.#rooms(box.kind, box.size, signal)).filter((room) => room.ok);
       const roomiest = rooms.sort((a, b) => b.freeMemoryMiB - a.freeMemoryMiB)[0];
       if (roomiest) return roomiest.part;
       const inFlight = [...this.#making.values()].find((each) => each.architecture === architecture);
       if (inFlight) return inFlight.part;
+      if (misfit) throw new BackendError("no_capacity", `${this.label} cannot take this ${box.kind} box: ${misfit.why}.`);
       let why = await this.#whyNoNewHost(box.size, architecture, signal);
       const idle = why === null ? null : await this.#idleHostToFree(box.size, architecture, signal);
       if (idle) {
@@ -783,7 +901,8 @@ export class HetznerBackend implements Backend {
     const total = rooms.reduce((sum, room) => sum + room.totalMemoryMiB, 0);
     const used = rooms.reduce((sum, room) => sum + room.usedMemoryMiB, 0);
     if (!total || used / total <= MAKE_NEXT_AHEAD_ABOVE) return;
-    if ((await this.#whyNoNewHost({ cores: 1, memoryMiB: 1, diskGiB: null }, architecture)) !== null) return;
+    const smallest: MachineSize = { cores: 1, memoryMiB: 1, diskGiB: null };
+    if ((await this.#misfit(smallest, architecture)) !== null || (await this.#whyNoNewHost(smallest, architecture)) !== null) return;
     await this.#makeHost(architecture, undefined);
   }
 
@@ -826,7 +945,10 @@ export class HetznerBackend implements Backend {
       }
       if (error instanceof HetznerError && (error.overLimit || error.unavailable)) {
         const building = error.overLimit ? await this.#ownBuildHoldingRoom(signal).catch(() => "") : "";
-        throw new BackendError("no_capacity", `${this.label} could not make a ${spec.serverType} host: ${error.overLimit ? "the account is at Hetzner's limit" : `Hetzner has no ${spec.serverType} free in ${spec.location} now`} (${error.message.replace(/^Hetzner Cloud POST \/servers failed /, "")}).${building} ${error.overLimit ? ROOM_ADVICE : "Try again later, or choose another location or server type."}`);
+        const coolingDown = error.overLimit ? await this.#accountLimit.coolingDown() : null;
+        const until = coolingDown ? ` ${PRODUCT} asks Hetzner Cloud for no new host until ${new Date(coolingDown.untilMs).toISOString()}.` : "";
+        const said = `${this.label} could not make a ${spec.serverType} host: ${error.overLimit ? "the account is at Hetzner's limit" : `Hetzner has no ${spec.serverType} free in ${spec.location} now`} (${error.message.replace(/^Hetzner Cloud POST \/servers failed /, "")}).${building}${until}`;
+        throw new BackendError("no_capacity", `${said} ${error.overLimit ? ROOM_ADVICE : "Try again later, or choose another location or server type."}`, error.overLimit ? said : null);
       }
       throw error;
     }
@@ -924,14 +1046,16 @@ export class HetznerBackend implements Backend {
     const kept = snapshots.length ? ` ${snapshots.length} kept, ${sizes.toFixed(1)} GB, about ${euros(sizes * SNAPSHOT_EUROS_A_GB_A_MONTH)} a month.` : "";
     const making = this.#buildingHostImage.has(architecture) ? null : await this.#hostImages.beingMade(signal, architecture).catch(() => null);
     const building = this.#buildingHostImage.has(architecture) ? " A new one is being built." : making ? ` Hetzner Cloud is making a new one, snapshot ${making.id}, which ${PRODUCT} takes once it is ready.` : "";
+    const stopped = failures ? await this.#stoppedAfterFailures(architecture, signal) : null;
+    const coolingDown = await this.#accountLimit.coolingDown();
     const failed = failures
-      ? ` The last build failed at ${new Date(failures.atMs).toISOString()}${failures.inARow > 1 ? `, the ${failures.inARow}${ordinal(failures.inARow)} failure in a row` : ""}${building ? "." : `; ${PRODUCT} tries again at ${new Date(failures.atMs + retryAfterMs(failures)).toISOString()}.`}`
+      ? ` The last build failed at ${new Date(failures.atMs).toISOString()}${failures.inARow > 1 ? `, the ${failures.inARow}${ordinal(failures.inARow)} failure in a row` : ""}${building || stopped || coolingDown ? "." : `; ${PRODUCT} tries again at ${new Date(failures.atMs + retryAfterMs(failures)).toISOString()}.`}`
       : "";
     const waiting = await this.#context.storage.get<WaitingForRoom>(HOST_IMAGE_WAITING_KEY[architecture]);
-    const waits = waiting && !this.#buildingHostImage.has(architecture) ? ` The last build waited for room: at ${new Date(waiting.atMs).toISOString()} Hetzner Cloud refused its server (${waiting.why.replace(/^Hetzner Cloud POST \/servers failed /, "")}); ${PRODUCT} tries again at its next check. ${ROOM_ADVICE}` : "";
+    const waits = waiting && !coolingDown && !this.#buildingHostImage.has(architecture) ? ` The last build waited for room: at ${new Date(waiting.atMs).toISOString()} Hetzner Cloud refused its server (${waiting.why.replace(/^Hetzner Cloud POST \/servers failed /, "")}); ${PRODUCT} tries again at its next check. ${ROOM_ADVICE}` : "";
     const fix = failedAt !== undefined ? "See BB Box's log for the build's last lines." : null;
     const why = this.#hostImages.whyBuild(newest, this.#now(), await this.#bbApp(signal));
-    const held = why && !building ? await this.#whyBuildWaits(architecture) : "";
+    const held = why && !building ? await this.#whyBuildWaits(architecture, signal) : "";
     if (!newest) {
       push(id, name, failedAt !== undefined ? "warn" : "ok", `None yet: ${this.#whichHosts(architecture)} start from ${this.#baseImage()} and install Docker and Tailscale, and build each kind's image, as they start.${held}${building}${waits}${failed}`, fix);
       return;
@@ -941,11 +1065,14 @@ export class HetznerBackend implements Backend {
     push(id, name, failedAt !== undefined ? "warn" : "ok", `${whichHosts === "hosts" ? "Hosts" : whichHosts} start from snapshot ${newest.id}, built ${days} day${days === 1 ? "" : "s"} ago.${kept}${why ? ` A new one is due, as ${why}.` : ""}${held}${building}${waits}${failed}`, fix);
   }
 
-  async #whyBuildWaits(architecture: Architecture): Promise<string> {
+  async #whyBuildWaits(architecture: Architecture, signal?: AbortSignal): Promise<string> {
     const otherBuilding = [...this.#buildingHostImage.keys()].find((other) => other !== architecture);
     if (otherBuilding) return ` It waits for the ${ARCHITECTURE_WORDS[otherBuilding]} host image's build to finish, as ${PRODUCT} builds one at a time.`;
+    if (await this.#hostImages.resumable(architecture)) return "";
+    const noBuild = await this.#whyNoBuildStarts(architecture, signal);
+    if (noBuild) return ` ${noBuild}`;
     const boxesWaited = await this.#boxesWaitedForRoomAt();
-    if (boxesWaited === null || (await this.#hostImages.resumable(architecture))) return "";
+    if (boxesWaited === null) return "";
     return ` It waits until ${new Date(boxesWaited + BUILDS_WAIT_AFTER_BOXES_REFUSED_MS).toISOString()}, as boxes waited for room at ${new Date(boxesWaited).toISOString()}, and they come first.`;
   }
 
@@ -981,7 +1108,9 @@ export class HetznerBackend implements Backend {
   async #hostImageBuildDue(architecture: Architecture, signal?: AbortSignal): Promise<string | null> {
     if (!this.#buildsHostImages(architecture) || this.#buildingHostImage.size > 0 || (this.#reach?.canReach() ?? null) !== null) return null;
     for (const other of this.#architectures) if (other !== architecture && (await this.#hostImages.resumable(other))) return null;
-    if ((await this.#boxesWaitedForRoomAt()) !== null && !(await this.#hostImages.resumable(architecture))) return null;
+    const resumable = await this.#hostImages.resumable(architecture);
+    if (!resumable && (await this.#whyNoBuildStarts(architecture, signal)) !== null) return null;
+    if ((await this.#boxesWaitedForRoomAt()) !== null && !resumable) return null;
     const failures = await this.#failures(architecture);
     if (failures && this.#now() - failures.atMs < retryAfterMs(failures)) return null;
     if (await this.#hostImages.beingMade(signal, architecture)) return null;
@@ -1063,7 +1192,8 @@ export class HetznerBackend implements Backend {
           return;
         }
         const before = await this.#failures(architecture);
-        await this.#context.storage.set(HOST_IMAGE_FAILED_KEY[architecture], { atMs: this.#now(), inARow: (before?.inARow ?? 0) + 1 } satisfies HostImageFailures);
+        const inputs = await this.#buildInputs(architecture).catch(() => undefined);
+        await this.#context.storage.set(HOST_IMAGE_FAILED_KEY[architecture], { atMs: this.#now(), inARow: (before?.inARow ?? 0) + 1, ...(inputs ? { inputs } : {}) } satisfies HostImageFailures);
         throw error;
       }
     })().finally(() => this.#buildingHostImage.delete(architecture));
@@ -1201,6 +1331,14 @@ export class HetznerBackend implements Backend {
       if (each && (each.endedAtMs ?? goneAtMs) < before) await this.#context.storage.delete(key);
     }
   }
+}
+
+function coolingDownWords(refusal: AccountLimitRefusal): string {
+  return `${refusedWords(refusal)}, and is asked for one again after ${new Date(refusal.untilMs).toISOString()}`;
+}
+
+function sizeWords(size: MachineSize): string {
+  return `${size.cores} ${size.cores === 1 ? "core" : "cores"} and ${formatMiB(size.memoryMiB)} memory`;
 }
 
 function ordinal(n: number): string {

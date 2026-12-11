@@ -70,6 +70,7 @@ export class FakeHetzner {
   pollsUntilOtherActionsFinish = 1;
   pollsUntilSnapshotMade: number | null = null;
   projectServerLimit = 10;
+  accountRefuses: string | null = null;
   readonly soldOutTypeAtLocation = new Set<string>();
   requestsLeftThisHour = 3600;
   readonly requestsPerHour = 3600;
@@ -239,6 +240,7 @@ export class FakeHetzner {
     if (!type) return this.#failure(400, "invalid_input", "unknown server type");
     const location = String(body.location ?? "");
     if (!FAKE_LOCATIONS.includes(location)) return this.#failure(400, "invalid_input", "unknown location");
+    if (this.accountRefuses !== null) return this.#failure(403, "resource_limit_exceeded", this.accountRefuses);
     if (this.servers.size >= this.projectServerLimit) return this.#failure(403, "resource_limit_exceeded", "server limit exceeded");
     if (this.soldOutTypeAtLocation.has(`${type.name}@${location}`)) return this.#failure(412, "resource_unavailable", "server type unavailable in location");
     const imageRef = String(body.image ?? "");

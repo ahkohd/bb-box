@@ -35,9 +35,11 @@ export class HetznerError extends Error {
   readonly code: string;
   readonly method: string;
   readonly path: string;
+  readonly said: string;
   constructor(method: string, path: string, status: number, code: string, message: string) {
     super(`Hetzner Cloud ${method} ${path} failed (${status}${code ? ` ${code}` : ""}): ${message}`);
     this.name = "HetznerError";
+    this.said = message;
     this.status = status;
     this.code = code;
     this.method = method;

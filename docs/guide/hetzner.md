@@ -22,7 +22,13 @@ BB Box also keeps a host image: a snapshot of a host with Docker, Tailscale and 
 
 A box's own snapshots are different: they stay on its host's disk and cost nothing extra. See [Snapshots](#snapshots).
 
-Building the host image takes 10 to 30 minutes on a server of its own, or about 13 minutes for the Arm one, which costs one hour of that server. BB Box builds a new one each week, when BB updates its app, or when BB Box's image scripts change.
+Building the host image takes 10 to 30 minutes on a server of its own, or about 13 minutes for the Arm one, which costs one hour of that server. BB Box builds a new one each week, when BB updates its app, or when BB Box's image scripts change, but only while Hetzner boxes are in use or wanted:
+
+- A host of that architecture runs, or a box of it was asked for in the last 3 days. The first box asked for after a quiet spell starts the build at BB Box's next check, usually within 10 minutes.
+- Hetzner has not refused a server for the account's limit in the cool-down before. See [Hetzner's limit on vCPUs](#hetzners-limit-on-vcpus).
+- The last 3 builds did not all fail. After 3 failures in a row, no build starts until BB Box's image scripts, BB's app or the backend's settings change, or a box is asked for after the last failure.
+
+The doctor's **Host image** check says which of these holds a build back.
 
 ### Keeping the cost down
 
@@ -36,7 +42,16 @@ These count x86 and Arm hosts together.
 
 ### Hetzner's limit on vCPUs
 
-Hetzner limits how many shared vCPUs a whole account may have at once, across all its projects: 20 for a new account. A CPX42 or a CAX31 takes 8, and so does each host image build while it runs. When a new host would pass the limit, Hetzner refuses it: BB Box then tries the next backend that offers the kind, and says that the account is at Hetzner's limit. A host image build waits, and tries again at BB Box's next check.
+Hetzner limits how many shared vCPUs a whole account may have at once, across all its projects: 20 for a new account. A CPX42 or a CAX31 takes 8, and so does each host image build while it runs. Servers in your account's other projects count too, so the limit can bind while BB Box has no host.
+
+When Hetzner refuses a server for the account's limit, BB Box stops asking for one for 15 minutes. If the next one is refused too, it waits 30 minutes, then 60, then 120 minutes after each refusal in a row. Until then:
+
+- a box goes on a host BB Box has that has room, or to the next backend that offers the kind, at once
+- with no other backend, the box is refused at once, saying what Hetzner said and when BB Box asks again
+- no host image build starts
+- the doctor's **Account's limit** check fails, with Hetzner's words and when BB Box asks again
+
+The first box after the cool-down asks Hetzner again. A server Hetzner makes ends the cool-downs.
 
 To raise the limit, open your account's **Limits** page in Hetzner's Console and ask for more.
 
@@ -83,9 +98,9 @@ Under **Kinds**, make sure these are on: **Linux**, **Linux desktop** and **Linu
 bb box doctor
 ```
 
-The doctor checks that Hetzner accepts the token, each server type and its price, how BB Box reaches hosts, each host image, the hosts BB Box has, and this month's spend against the limit.
+The doctor checks that Hetzner accepts the token, whether Hetzner refused a server for the account's limit, each server type and its price, whether a host holds each kind at its default size, how BB Box reaches hosts, each host image, the hosts BB Box has, and this month's spend against the limit.
 
-Soon after you turn the backend on, BB Box starts building the first host image, up to 30 minutes, and the first Arm one, about 13 minutes. The doctor's **Host image** check says when it is ready. Until then, a new host installs Docker and Tailscale and builds the images it needs as it starts, so the first box takes about 6 minutes. A build that fails is tried again 10 minutes later, then after 20 and 40 minutes, then every hour, and the check says when it last failed and when it is tried again. A restart of bb-box, as for an update, does not end a build, which runs on a build server of its own.
+Once the first box is asked for, BB Box starts building the first host image, up to 30 minutes, and once the first Arm box is, the first Arm one, about 13 minutes. The doctor's **Host image** check says when it is ready. Until then, a new host installs Docker and Tailscale and builds the images it needs as it starts, so the first box takes about 6 minutes. A build that fails is tried again 10 minutes later, then after 20 and 40 minutes, and the check says when it last failed and when it is tried again. After 3 failures in a row, no build starts until something changes, as [What it costs](#what-it-costs) says. A restart of bb-box, as for an update, does not end a build, which runs on a build server of its own.
 
 Then make a box from the Box panel, or from the command line:
 
@@ -97,6 +112,8 @@ bb box acquire linux-arm64 --on hetzner
 ## What a box is like
 
 A box is a Docker container on a host of the server type, with Ubuntu, as on any Docker host. A Linux box on arm64 goes only on an Arm host, and runs arm64 programs: amd64 container images and x86_64 binaries do not run there. There is no Wayland desktop on arm64 yet. It has Docker of its own by default (**Docker in boxes**), as a privileged container. A box with Docker can take over its host, but each host belongs to this BB Box alone.
+
+A box must fit on one host: at most the server type's cores, and its memory less 1 GiB for the host and the memory kept free for it. With BB Box's defaults, a CPX42 holds a box of at most 8 cores and 11 GiB memory. A larger box, or a resize past that, is refused at once, before any host is made, with the largest that fits. The doctor's **Room for each kind** check warns when a kind's default size does not fit. To offer larger boxes, choose a larger server type.
 
 How long a box takes, from the live runs on 22 and 23 October 2026 in Nuremberg, with a CPX42 and a CAX31:
 

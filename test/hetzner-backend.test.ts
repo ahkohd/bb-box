@@ -93,13 +93,16 @@ test("at the most hosts, an offer says why and an acquire is refused, and no ser
   assert.equal(api.calls.filter((call) => call.method === "POST" && call.path === "/servers").length, 1);
 });
 
-test("a box bigger than a host of the type can hold is refused with the reason", async () => {
-  const { backend } = hetznerWorld();
+test("a box bigger than a host of the type can hold is refused with the largest that fits, as a size that never fits, and no server is asked for (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
   const offer = await backend().capacity("linux", { cores: 4, memoryMiB: 32 * GiB, diskGiB: null }, [], signal());
   assert.equal(offer.ok, false);
-  assert.match(offer.message!, /a cpx42 host has room for at most 13 GiB of boxes/);
+  assert.equal(offer.message, "Hetzner Cloud cannot take this linux box: the largest box a cpx42 host holds is 8 cores and 13 GiB memory, and this one asks for 4 cores and 32 GiB memory.");
+  assert.deepEqual(offer.largestItHolds, { cores: 8, memoryMiB: 13 * GiB, diskGiB: null });
   const cores = await backend().capacity("linux", { cores: 12, memoryMiB: 4 * GiB, diskGiB: null }, [], signal());
-  assert.match(cores.message!, /has 8 cores, fewer than the 12 asked for/);
+  assert.match(cores.message!, /the largest box a cpx42 host holds is 8 cores and 13 GiB memory, and this one asks for 12 cores and 4 GiB memory\.$/);
+  assert.ok(cores.largestItHolds);
+  assert.equal(api.calls.filter((call) => call.method === "POST" && call.path === "/servers").length, 0);
 });
 
 test("the monthly limit refuses a host when the month's spend so far, and an hour more of every host with it, would pass the limit", async () => {
@@ -124,7 +127,7 @@ test("Hetzner's project limit refuses a host with its reason, and leaves no reco
   const hetzner = backend();
   const error = await hetzner.acquire(identity(), null, hooks().value, signal()).catch((e) => e);
   assert.equal(error.code, "no_capacity", "a box refused for room goes to the next backend");
-  assert.match(error.message, /could not make a cpx42 host: the account is at Hetzner's limit \(\(403 resource_limit_exceeded\): server limit exceeded\)\. Hetzner limits the shared vCPUs of the whole account, 20 for a new one, across all its projects: free some, or ask Hetzner for more on the account's Limits page in the Console\./);
+  assert.match(error.message, /could not make a cpx42 host: the account is at Hetzner's limit \(\(403 resource_limit_exceeded\): server limit exceeded\)\. BB Box asks Hetzner Cloud for no new host until 2026-10-22T10:15:00\.000Z\. Hetzner limits the shared vCPUs of the whole account, 20 for a new one, across all its projects: free some, or ask Hetzner for more on the account's Limits page in the Console\./);
   assert.deepEqual(await hetzner.hostRecords.records(), []);
 });
 

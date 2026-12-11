@@ -3506,6 +3506,9 @@ test("box_resize refuses a size with no room, and a failed resize is recorded, w
   backend.resizeRoom = { ok: false, message: "The host has 1 GiB of memory free, less than the 4 GiB more the box needs.", warm: null, hosts: [] };
   const full = await tool("box_resize", { box: box.name, memory_gib: 8 });
   assert.match(text(full), /^The host has 1 GiB of memory free, less than the 4 GiB more the box needs\.\n\nNext: Try again later/);
+  backend.resizeRoom = { ok: false, message: "A host holds boxes of at most 8 cores and 13 GiB memory.", warm: null, hosts: [], largestItHolds: { cores: 8, memoryMiB: 13 * 1024, diskGiB: null } };
+  const never = await tool("box_resize", { box: box.name, memory_gib: 16 });
+  assert.equal(text(never), "A host holds boxes of at most 8 cores and 13 GiB memory.\n\nNext: Pick a preset, or a custom size within the largest. box_list shows each kind's sizes.");
   backend.resizeRoom = { ok: true, message: null, warm: null, hosts: [] };
 
   backend.resizeFault = new Error("The provider said no.");

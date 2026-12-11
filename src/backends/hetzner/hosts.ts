@@ -1,6 +1,7 @@
 import { randomInt } from "node:crypto";
 import type { BackendStorage } from "../types.ts";
 import { HetznerError, type Hetzner, type HetznerServer, type Labels } from "./api.ts";
+import type { AccountLimitOutcomes } from "./account-limit.ts";
 
 export const LABEL = {
   install: "bbbox-install",
@@ -75,6 +76,7 @@ export class HetznerHosts {
   readonly #role: string;
   readonly #rolesManagedElsewhere: readonly string[];
   readonly #readyAbandonedAfterMs: number | null;
+  readonly #accountLimit: AccountLimitOutcomes | null;
   #sweeping: Promise<SweepOutcome> | null = null;
 
   constructor(options: {
@@ -86,6 +88,7 @@ export class HetznerHosts {
     role?: string;
     rolesManagedElsewhere?: readonly string[];
     readyAbandonedAfterMs?: number;
+    accountLimit?: AccountLimitOutcomes;
   }) {
     this.#api = options.api;
     this.#storage = options.storage;
@@ -95,6 +98,7 @@ export class HetznerHosts {
     this.#role = options.role ?? "host";
     this.#rolesManagedElsewhere = options.rolesManagedElsewhere ?? [];
     this.#readyAbandonedAfterMs = options.readyAbandonedAfterMs ?? null;
+    this.#accountLimit = options.accountLimit ?? null;
   }
 
   get #recordPrefix(): string {
@@ -181,7 +185,11 @@ export class HetznerHosts {
     try {
       await this.#save(record);
       try {
-        const server = await this.#createOrFindServer(record, spec, signal);
+        const server = await this.#createOrFindServer(record, spec, signal).catch(async (error: unknown) => {
+          if (error instanceof HetznerError && error.overLimit) await this.#accountLimit?.refused(error.said);
+          throw error;
+        });
+        await this.#accountLimit?.made();
         record = { ...record, serverId: server.server.id, ipv4: server.server.ipv4, ipv6: server.server.ipv6 };
         await this.#save(record);
         for (const action of server.startActions) await this.#api.waitAction(action, signal);

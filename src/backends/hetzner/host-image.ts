@@ -389,12 +389,16 @@ export class HostImages {
       } else if (ending === "left") {
         input.log(`bb-box stopped while it built the ${architecture} host image on ${record.serverName}, at its ${saved.phase} step: it leaves the build server running, and the next run of bb-box carries on with it.`);
       } else {
-        const stillMaking = ending === "failed" && snapshotting !== null && (await this.#api.image(snapshotting).catch(() => null))?.status === "creating";
+        const partial = ending === "failed" && snapshotting !== null ? await this.#api.image(snapshotting).catch(() => null) : null;
+        const stillMaking = partial?.status === "creating";
         await this.#storage?.delete(savedKey(record.hostId)).catch(() => undefined);
         if (stillMaking) {
           await this.#storage?.set(leftKey(record.hostId), true);
           input.log(`Snapshot ${snapshotting} of ${record.serverName} is still being made, so bb-box keeps the build server until it is, and takes the snapshot as the host image once Hetzner Cloud has made it.`);
         } else {
+          if (partial && partial.status !== "available") {
+            await this.#api.deleteImage(partial.id).catch((error: unknown) => input.log(`snapshot ${partial.id} of the failed build on ${record.serverName}, which Hetzner Cloud did not make, is left for the sweep: ${error instanceof Error ? error.message : String(error)}`));
+          }
           await this.#builds.delete(record.hostId).catch((error: unknown) => input.log(`the build server ${record.serverName} is left for the sweep: ${error instanceof Error ? error.message : String(error)}`));
         }
       }
