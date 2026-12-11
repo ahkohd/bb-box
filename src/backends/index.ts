@@ -15,7 +15,7 @@ import { proxmoxLxcDriver } from "./proxmox-lxc/index.ts";
 import { proxmoxQemuDriver } from "./proxmox-qemu/index.ts";
 import { sshPoolDriver } from "./ssh-pool/index.ts";
 import { tartDriver } from "./tart/index.ts";
-import { GENERAL_DEFAULTS, WHOLE_CARDS_BY_DEFAULT, backendPart, backendWholeCards, kindOn, sizeChanges, type BackendConfig, type ConfigDocument, type Problem, type Secrets } from "../core/document.ts";
+import { GENERAL_DEFAULTS, WHOLE_CARDS_BY_DEFAULT, backendPart, backendWholeCards, kindOn, offeredOn, sizeChanges, type BackendConfig, type ConfigDocument, type Problem, type Secrets } from "../core/document.ts";
 import { defaultSize, kindSizes, presetSizes } from "../core/sizes.ts";
 import { encoderKey } from "../core/encoder-ledger.ts";
 import type { Backend, BackendContext, BackendDriver, EncoderAccess, BackendStorage, BoxKind, DockerDaemonReached, DoctorCheck, BoxForm, MachineAccess, WarmShortfall, WithheldKind } from "./types.ts";
@@ -349,7 +349,7 @@ export class Backends {
       warm: (kind) => {
         const document = this.#document;
         const backend = document?.backends.find((candidate) => candidate.id === id);
-        if (!document || !backend?.enabled || !kindOn(document, kind)) return 0;
+        if (!document || !backend?.enabled || !offeredOn(document, backend, kind)) return 0;
         // Where a stopped box keeps its session, a spare waits stopped: a warm box that is a BB machine already, so it takes a warm one's place (#539).
         const spares = this.get(id)?.keepsSession?.(kind) ? (document.kinds[kind]?.spares ?? 0) : 0;
         return Math.max(0, (backend.warm?.[kind] ?? 0) - spares);
@@ -373,7 +373,7 @@ export class Backends {
         const document = this.#document;
         const backend = document?.backends.find((candidate) => candidate.id === id);
         const sizes = kindSizes(kind, document ? sizeChanges(document.kinds) : {});
-        return { enabled: !!document && !!backend?.enabled && kindOn(document, kind), defaultSize: defaultSize(sizes), presets: presetSizes(sizes) };
+        return { enabled: !!document && !!backend?.enabled && offeredOn(document, backend, kind), defaultSize: defaultSize(sizes), presets: presetSizes(sizes) };
       },
     };
   }
@@ -511,6 +511,10 @@ export class Backends {
     return this.#config(id)?.projects ?? [];
   }
 
+  chosenKinds(id: string): readonly string[] {
+    return this.#config(id)?.kinds ?? [];
+  }
+
   async #dockerDaemonsReached(signal?: AbortSignal): Promise<readonly DockerDaemonReached[] | null> {
     const answers = await Promise.all([...this.#entries.values()].map((entry) => entry.backend.dockerDaemons?.(signal) ?? Promise.resolve([]))).catch(() => null);
     return answers ? answers.flat() : null;
@@ -536,9 +540,10 @@ export class Backends {
     if (!document) return [];
     const offered: OfferedKind[] = [];
     for (const entry of this.#entries.values()) {
-      if (!this.#config(entry.id)?.enabled) continue;
+      const config = this.#config(entry.id);
+      if (!config?.enabled) continue;
       try {
-        for (const kind of entry.backend.kinds()) if (kindOn(document, kind.id)) offered.push({ kind: document.general.testDevice ? withTestDevice(kind) : kind, backend: entry.backend });
+        for (const kind of entry.backend.kinds()) if (offeredOn(document, config, kind.id)) offered.push({ kind: document.general.testDevice ? withTestDevice(kind) : kind, backend: entry.backend });
       } catch (error) {
         this.#logError(`kinds ${entry.id}`, error);
       }
@@ -549,7 +554,10 @@ export class Backends {
   async withheld(kind: string, signal?: AbortSignal): Promise<WithheldOffer[]> {
     const document = this.#document;
     if (!document || !kindOn(document, kind)) return [];
-    const asked = [...this.#entries.values()].filter((entry) => this.#config(entry.id)?.enabled && entry.backend.withheldKinds);
+    const asked = [...this.#entries.values()].filter((entry) => {
+      const config = this.#config(entry.id);
+      return config?.enabled && offeredOn(document, config, kind) && entry.backend.withheldKinds;
+    });
     const answers = await Promise.all(
       asked.map(async (entry) => {
         const withheld = await entry.backend.withheldKinds!(kind, signal).catch((error: unknown) => {

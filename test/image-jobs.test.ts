@@ -63,12 +63,13 @@ function backend(id: string, builds: ImageBuild[], options: { boxes?: string[]; 
 
 const versions = (async () => ({ resolvedAt: "", following: true, aptSnapshot: { pinned: "", version: "" }, tools: [{ name: "node", arch: "x86_64", pinned: "24.21.0", version: "24.21.0", source: "", kept: null }], files: { "pins.json": "", "desktop-pins.tsv": "", "apt-snapshot": "" } })) as unknown as () => Promise<Versions>;
 
-function jobs(backends: Backend[], options: { app?: string | { value: string }; fail?: string[]; clock?: { now: number }; follow?: { on: boolean }; gate?: () => Promise<void>; changes?: { count: number }; program?: (kind: string, backendId: string) => Promise<string | null> } = {}) {
+function jobs(backends: Backend[], options: { app?: string | { value: string }; fail?: string[]; clock?: { now: number }; follow?: { on: boolean }; gate?: () => Promise<void>; changes?: { count: number }; program?: (kind: string, backendId: string) => Promise<string | null>; offersKind?: (backendId: string, kind: string) => boolean } = {}) {
   const clock = options.clock ?? { now: NOW };
   const refreshed: string[] = [];
   const storage = new MemoryStorage();
   const job = new ImageJobs({
     backends: () => backends,
+    ...(options.offersKind ? { offersKind: options.offersKind } : {}),
     setup: "/plugin/setup",
     bbUrl: () => "https://bb.example.com",
     facts: { pins: async () => PINS, bbApp: async () => (typeof options.app === "object" ? options.app.value : (options.app ?? APP)), ...(options.program ? { program: options.program } : {}) },
@@ -501,4 +502,14 @@ test("the iOS image is due after 30 days or when the macOS image under it has a 
     ["tart/mac1/bb-box-ios", "it is 40 days old, and is rebuilt every 30 days"],
   ]);
   assert.deepEqual(await due([build("mac1/bb-box-ios", "ios", record(1, { kind: "ios", base: "build.1", devices: null }))]), [["tart/mac1/bb-box-ios", "it fails the doctor"]]);
+});
+
+test("a night's run leaves a due image of a kind its backend's kinds field leaves out, and says why (#1587)", async () => {
+  const lxc = backend("proxmox-lxc", [build("9100", "linux", record(10)), build("9101", "linux-desktop-cpu", record(10))]);
+  const { job, refreshed } = jobs([lxc.backend], { offersKind: (_backend, kind) => kind !== "linux" });
+
+  const result = await job.refreshAll();
+
+  assert.deepEqual(refreshed, ["9101"]);
+  assert.deepEqual(result.lines.find((line) => line.name === "proxmox-lxc/9100"), { name: "proxmox-lxc/9100", outcome: "skipped", detail: "proxmox-lxc does not offer linux boxes" });
 });

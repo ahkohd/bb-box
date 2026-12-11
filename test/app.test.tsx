@@ -929,6 +929,7 @@ function configState(overrides: Partial<ConfigState> & { document?: ConfigDocume
         description: "Boxes on a fake host.",
         nature: "virtual",
         kinds: ["linux", "linux-desktop"],
+        offerable: ["linux", "linux-desktop"],
         warmKinds: ["linux"],
         fields: [
           { key: "url", type: "string", label: "API URL", description: "For example https://192.0.2.10:8006.", group: "connection", default: "" },
@@ -947,6 +948,7 @@ function configState(overrides: Partial<ConfigState> & { document?: ConfigDocume
         description: "Your own machines over SSH.",
         nature: "real",
         kinds: ["linux"],
+        offerable: ["linux"],
         warmKinds: [],
         fields: [{ key: "machines", type: "string", label: "Machines", group: "boxes", experimental_multiline: true, default: "" }],
         hostFields: [
@@ -2678,6 +2680,28 @@ test("a backend's page lists BB's projects by name, saves the IDs of those it is
   expect(gone.queryByText("proj_gone")).toBeNull();
 });
 
+test("a backend's page turns each kind it offers on or off, saves the kinds left on at once, keeps the last one on, and every kind on again saves none (#1587)", async () => {
+  const { handlers, changes } = server([]);
+  const slot = settings(handlers, "#backend/fake");
+  const saved = () => JSON.parse(changes.at(-1)!.slice(changes.at(-1)!.indexOf("{"))).backends[0];
+
+  const linux = await slot.findByRole("switch", { name: "Fake host offers Linux" });
+  expect(slot.getByText("Every kind it can")).toBeTruthy();
+  expect(linux.getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(linux);
+
+  await waitFor(() => expect(changes.filter((change) => change.startsWith("apply "))).toHaveLength(1));
+  expect(saved().kinds).toEqual(["linux-desktop"]);
+  expect(await slot.findByText("1 of 2 kinds only")).toBeTruthy();
+  const desktop = slot.getByRole("switch", { name: "Fake host offers Linux desktop" });
+  expect([desktop.getAttribute("aria-checked"), desktop.getAttribute("aria-disabled"), desktop.getAttribute("title")]).toEqual(["true", "true", "A backend offers at least one kind. Turn the backend off instead."]);
+
+  fireEvent.click(slot.getByRole("switch", { name: "Fake host offers Linux" }));
+  await waitFor(() => expect(changes.filter((change) => change.startsWith("apply "))).toHaveLength(2));
+  expect(saved().kinds).toBeUndefined();
+  expect(await slot.findByText("Every kind it can")).toBeTruthy();
+});
+
 test("status says a check's age, never ready for a pass over an hour old, and Check all runs every backend that is on", async () => {
   const document: ConfigDocument = { schema: 1, revision: 3, backends: [{ id: "fake", type: "fake", enabled: true, fields: { token: { set: true } } }], kinds: {}, general: {} };
   const old = { report: { ok: true, summary: "Fake host 1.0", checks: [], notes: [] }, at: Date.now() - 6 * 3_600_000, revision: null };
@@ -2896,6 +2920,7 @@ test("an empty field another backend fills says where its value comes from, unti
     description: "Windows boxes on the fake host.",
     nature: "virtual",
     kinds: ["linux"],
+    offerable: ["linux"],
     warmKinds: [],
     fields: [
       { key: "url", type: "string", label: "API URL", group: "connection", default: "", inherits: inherits(["url", "key"]) },
@@ -2947,6 +2972,7 @@ function tartPage(options: { estimates?: Record<string, Record<string, number>>;
     description: "macOS VMs on your Macs.",
     nature: "virtual",
     kinds: ["linux"],
+    offerable: ["linux"],
     warmKinds: [],
     fields: [
       { key: "ios-hosts-on", type: "boolean", label: "Shared iOS hosts", group: "ios-hosts", default: false },
@@ -8548,6 +8574,7 @@ const DOCKER_DRIVER: ConfigState["drivers"][number] = {
   description: "Linux boxes as containers on a Docker host.",
   nature: "virtual",
   kinds: ["linux"],
+  offerable: ["linux"],
   fields: [
     { key: "host", type: "string", label: "Host", group: "connection", default: "" },
     { key: "boxes", type: "number", label: "Most boxes", group: "advanced", default: 20 },
@@ -12152,6 +12179,7 @@ const GPU_DRIVER: ConfigState["drivers"][number] = {
   description: "Containers on a Proxmox VE host.",
   nature: "virtual",
   kinds: ["linux", "linux-desktop"],
+  offerable: ["linux", "linux-desktop"],
   warmKinds: [],
   fields: [
     { key: "url", type: "string", label: "API URL", group: "connection", default: "" },

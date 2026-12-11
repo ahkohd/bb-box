@@ -93,6 +93,7 @@ Each backend's entry, in the order acquire tries them. Its ID is its type, or `<
 | `fields` | `Readonly<Record<string, FieldValue \| SecretState>>` |  | What the operator set. Stored without secrets; shown with each as its state. |
 | `warm` | `Readonly<Record<string, number>>` |  | Ready guests to keep, by kind. |
 | `projects` | `readonly string[]` |  | The BB projects it is kept for, by their IDs (#1458). Left out or empty, it serves every project. With a list, only threads in those projects place boxes and forks on it or claim its spares, and they use it before the backends every project shares. Threads elsewhere, or in no project, never see it. Spares are made on it in the backend list's order, as on any backend. Your own machines may still be made on it. |
+| `kinds` | `readonly string[]` |  | The kinds it offers, by their IDs (#1587). Left out or empty, it offers every kind its type can make, as a backend did before. With a list, it makes no box of another kind: not for a thread, a spare, a warm pool, a fork or a build of a project's image, and the next backend in order that offers the kind takes it. Each kind must be one its type can make. Spares already made of another kind are released; warm counts for another kind stay, unused. |
 | `hosts` | `readonly HostConfig[]` |  | For a driver with host fields. |
 
 A host of a backend with hosts:

@@ -7,7 +7,7 @@
 | Command | What it does |
 | --- | --- |
 | [`bb box doctor`](#bb-box-doctor) | Check each backend's settings and host, and say how to fix what is wrong. |
-| [`bb box kinds`](#bb-box-kinds) | List the kinds of box the active backends offer. In a thread, or with `--thread`, only those of the backends that serve its project. |
+| [`bb box kinds`](#bb-box-kinds) | List the kinds of box the active backends offer, and the backends whose kinds field limits what they offer. In a thread, or with `--thread`, only those of the backends that serve its project. |
 | [`bb box list`](#bb-box-list) | List a thread's boxes, or every box with `--all`. With `--json`, each box names its thread. |
 | [`bb box acquire`](#bb-box-acquire) | Acquire a box for a thread and wait until it answers. |
 | [`bb box status`](#bb-box-status) | Show one box, checking its power state with the backend. |
@@ -47,7 +47,7 @@
 | [`bb box backend types`](#bb-box-backend-types) | List the types of backend BB Box has: what each is for, what setting it up needs, the kinds it makes, and its setup guide and scripts in BB Box's repository. |
 | [`bb box backend fields`](#bb-box-backend-fields) | List a backend type's fields, or a backend's with their values now: each key, what it takes, whether it is a secret, and the first line of its help. Secrets show only as set or not. |
 | [`bb box backend add`](#bb-box-backend-add) | Add a backend, on unless `--off`, through the same checked save as the settings page, then run its checks. Secrets come only from a dotenv file or stdin. Exits 2 when it saved and its checks failed. |
-| [`bb box backend set`](#bb-box-backend-set) | Change a backend: its fields, secrets, switch, name, warm boxes or the projects it is kept for, through the same checked save as the settings page, then run its checks. Exits 2 when it saved and its checks failed. |
+| [`bb box backend set`](#bb-box-backend-set) | Change a backend: its fields, secrets, switch, name, warm boxes, the projects it is kept for, or the kinds it offers with `--field` kinds=, through the same checked save as the settings page, then run its checks. Exits 2 when it saved and its checks failed. |
 | [`bb box backend remove`](#bb-box-backend-remove) | Remove a backend: its settings, its secrets, which cannot be got back, and its warm boxes. Refused while it has boxes, as on the settings page. Asks for `--yes`. |
 | [`bb box backend host add`](#bb-box-backend-host-add) | Add a host to a backend whose hosts are set up alike, such as a Mac to Tart. The SSH host pool lists its machines in its machines field instead: bb box backend set ssh-pool `--add-line`. |
 | [`bb box backend host set`](#bb-box-backend-host-set) | Change a backend's host: its fields, or its switch. Off, it takes no new boxes, and its boxes keep working. |
@@ -89,7 +89,7 @@ Options:
 
 ## bb box kinds
 
-List the kinds of box the active backends offer. In a thread, or with `--thread`, only those of the backends that serve its project.
+List the kinds of box the active backends offer, and the backends whose kinds field limits what they offer. In a thread, or with `--thread`, only those of the backends that serve its project.
 
 ```text
 Usage:
@@ -782,7 +782,7 @@ Options:
 
 ## bb box backend set
 
-Change a backend: its fields, secrets, switch, name, warm boxes or the projects it is kept for, through the same checked save as the settings page, then run its checks. Exits 2 when it saved and its checks failed.
+Change a backend: its fields, secrets, switch, name, warm boxes, the projects it is kept for, or the kinds it offers with `--field` kinds=, through the same checked save as the settings page, then run its checks. Exits 2 when it saved and its checks failed.
 
 ```text
 Usage:
