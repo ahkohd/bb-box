@@ -1,4 +1,4 @@
-# 117. Hetzner Cloud backs off at the account's limit and builds host images only when wanted
+# 118. Hetzner Cloud backs off at the account's limit and builds host images only when wanted
 
 Status: Accepted  
 Date: 2026-12-11  
