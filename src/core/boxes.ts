@@ -3006,13 +3006,15 @@ export class Boxes {
     const reasons: string[] = [];
     const full: string[] = [];
     let lacking = 0;
+    let tooLarge = 0;
     for (const candidate of offered) {
       const pending = await this.#pending(candidate.backend.id);
       try {
         const capacity = await candidate.backend.capacity(candidate.kind.id, { ...size, gpu: gpuFor(candidate.kind) }, pending, undefined, threadId === null ? undefined : { threadId });
         if (!capacity.ok) {
           reasons.push((forAgent ? capacity.agentMessage : null) ?? capacity.message ?? `${candidate.backend.label} has no room.`);
-          full.push(candidate.backend.id);
+          if (capacity.largestItHolds) tooLarge++;
+          else full.push(candidate.backend.id);
           continue;
         }
         // Checking room can show a backend lacks what it offered, as a rootless Docker host lacks Docker (041).
@@ -3030,6 +3032,7 @@ export class Boxes {
     if (lacking === offered.length) {
       throw new Unplaced("unknown_kind", `${reasons.join(" ")} Ask for ${offered[0]!.kind.id} if the box can do without it.`, full);
     }
+    if (tooLarge > 0 && tooLarge + lacking === offered.length) throw new Unplaced("invalid_size", reasons.join(" "), full);
     throw new Unplaced("no_capacity", reasons.join(" "), full);
   }
 
@@ -4022,7 +4025,7 @@ export class Boxes {
       const shrinking = plan.parts.find((part) => part.part === "memory" && part.way === "live" && part.from !== null && part.to < part.from);
       if (shrinking && current.state === "ready") await this.#roomToShrink(current, to.memoryMiB, options.signal);
       if (options.check) return { box: current, from, to, plan, changed: false, ...told };
-      if (!plan.room.ok) throw new BoxError("no_capacity", plan.room.message ?? `${current.backendLabel} has no room for box ${current.name} to grow.`, plan.room.agentMessage ?? null);
+      if (!plan.room.ok) throw new BoxError(plan.room.largestItHolds ? "invalid_size" : "no_capacity", plan.room.message ?? `${current.backendLabel} has no room for box ${current.name} to grow.`, plan.room.agentMessage ?? null);
       const gpuRestarts = gpuChanges && plan.gpu?.way === "restart";
       const restart = plan.parts.some((part) => part.way === "restart") || gpuRestarts;
       if (restart && !options.restart) {

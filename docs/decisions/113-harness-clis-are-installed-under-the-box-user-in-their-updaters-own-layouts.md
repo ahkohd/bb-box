@@ -3,7 +3,7 @@
 Status: Accepted  
 Date: 2026-12-10  
 Extends: [049](049-a-project-image-is-a-script-on-the-standard-image-and-images-are-rebuilt-when-stale.md), [054](054-windows-images-are-refreshed-in-a-box-of-the-current-build.md)  
-Partly superseded by: [124](124-the-box-users-npm-global-packages-have-a-folder-of-their-own.md), on the box user's npm prefix on Linux and macOS
+Partly superseded by: [125](125-the-box-users-npm-global-packages-have-a-folder-of-their-own.md), on the box user's npm prefix on Linux and macOS
 
 ## Context
 
@@ -27,7 +27,7 @@ Each updater looks for its own layout:
 
 Images install Claude Code, Codex and Pi under the box user, in the layouts above, and keep their pins and SHA-256 checks.
 
-- Pi is a global npm package in the box user's own prefix: `~/.local` on Linux and macOS, with `NPM_CONFIG_PREFIX` set on macOS, and `%APPDATA%\npm` on Windows. Superseded by 124 on Linux and macOS: the prefix there is `~/.npm-global`, as BB took every command in `~/.local/bin` for an npm install, Claude Code's native one too. Its pin is npm's tarball, whose SHA-256 is checked, and which must match npm's own integrity for it when its version is resolved. It is installed with `--ignore-scripts`. Its dependencies come from npm when the image is built: Pi's `npm-shrinkwrap.json` locks their versions where a release has one, as 0.87.1 does, and a release without one, as 1.9.0 is, gets the newest its `package.json` allows. bb-box does not refuse a newer Pi for lacking one. Pi's managed install needs a launcher, an install root setting and its own `npm ci` from pi.dev: more to pin and check for the same result.
+- Pi is a global npm package in the box user's own prefix: `~/.local` on Linux and macOS, with `NPM_CONFIG_PREFIX` set on macOS, and `%APPDATA%\npm` on Windows. Superseded by 125 on Linux and macOS: the prefix there is `~/.npm-global`, as BB took every command in `~/.local/bin` for an npm install, Claude Code's native one too. Its pin is npm's tarball, whose SHA-256 is checked, and which must match npm's own integrity for it when its version is resolved. It is installed with `--ignore-scripts`. Its dependencies come from npm when the image is built: Pi's `npm-shrinkwrap.json` locks their versions where a release has one, as 0.87.1 does, and a release without one, as 1.9.0 is, gets the newest its `package.json` allows. bb-box does not refuse a newer Pi for lacking one. Pi's managed install needs a launcher, an install root setting and its own `npm ci` from pi.dev: more to pin and check for the same result.
 - `pins.json` says each tool's layout in its `home` field: `claude-native`, `codex-standalone` or `npm-global`. A tool with a layout is not installed root owned.
 - On Linux, `install-home-tools.sh` installs them as the box user, and `install-tools.sh` removes the copies and links an older image has in `/opt/bb-box-tools` and `/usr/local/bin`. `~/.local/bin` is already first on the image's `PATH`.
 - On Windows, `home-tools.ps1` installs each one as the box user, puts its folder first on the user `PATH`, and removes its folder in `C:\Program Files\bb-box-tools` and the machine `PATH`'s entries for it. The first logon and `refresh.ps1` run it.
@@ -43,7 +43,7 @@ Images install Claude Code, Codex and Pi under the box user, in the layouts abov
 - `pi update --self` gives npm the prefix Pi is installed in, so BB's Pi update works on a Mac whatever its daemon's environment.
 - Each box user has its own copy, about 700 MB on a Mac, cloned on APFS where it can be. A Mac's next box user is made with them ahead of its claim.
 - The slots' helper holds the host's lock while it copies the agent CLIs into every spare slot's home, and a claim waits up to 30 s for that lock. With the usual 1 or 2 spares ahead, each an APFS clone, that is well within it. A Mac kept with many more spares ahead could see a claim fail while `setup-mac.sh` runs, and BB Box then asks for a slot again.
-- A running box keeps the copies its image had until it is replaced or moved, and BB's updates of them still fail there. Releasing it and acquiring a new box gives the new layout; [123](123-existing-boxes-move-their-harness-clis-in-place-when-a-person-asks.md) moves a box in place.
+- A running box keeps the copies its image had until it is replaced or moved, and BB's updates of them still fail there. Releasing it and acquiring a new box gives the new layout; [124](124-existing-boxes-move-their-harness-clis-in-place-when-a-person-asks.md) moves a box in place.
 - A box can update its harnesses to versions bb-box has not checked. The pins say what a new box starts with, not what it keeps.
 - Tart's macOS images install no harnesses, and the ACP Pooler plugin's Antigravity CLI is left as that plugin has it.
 - On Windows, after an unelevated Codex update, the first elevated `codex` runs through `codex.ps1` or `codex.cmd`. A program that starts `codex` without a shell finds only `.exe` files, so in an elevated session it finds no Codex until an elevated `codex` or a refresh has run. Unelevated sessions, and BB's provider CLI status, see `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe` as before.

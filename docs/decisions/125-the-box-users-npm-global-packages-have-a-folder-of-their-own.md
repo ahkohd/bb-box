@@ -1,9 +1,9 @@
-# 124. The box user's npm global packages have a folder of their own
+# 125. The box user's npm global packages have a folder of their own
 
 Status: Accepted  
 Date: 2026-12-11  
 Partly supersedes: [113](113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md), on the box user's npm prefix on Linux and macOS  
-Extends: [123](123-existing-boxes-move-their-harness-clis-in-place-when-a-person-asks.md)
+Extends: [124](124-existing-boxes-move-their-harness-clis-in-place-when-a-person-asks.md)
 
 ## Context
 
@@ -24,7 +24,7 @@ The box user's npm global prefix is `~/.npm-global`, on Linux and on the Macs in
 
 - Linux images set `prefix=~/.npm-global` in Node's global npmrc, put `~/.npm-global/bin` after `~/.local/bin` in `/etc/environment`, which SSH sessions, desktop sessions and BB's daemon start with, and install `/etc/profile.d/bb-box-npm-global.sh`, which puts it on a login shell's `PATH` when it is missing. `install-home-tools.sh` installs npm-global tools there. A refresh of an older image removes the copy of each pinned npm-global tool, and its links, from `~/.local`.
 - The Macs' `.zshenv` sets `NPM_CONFIG_PREFIX` to `~/.npm-global` and puts its bin after `~/.local/bin`. `setup-mac.sh` installs Pi in the box users' home template's `.npm-global` and removes the old one from its `.local`. A waiting box user's and a spare iOS slot's home lose `~/.local/bin/pi` and Pi's package in `~/.local/lib/node_modules` when they get the new agent CLIs.
-- `bb box tools move` moves a Linux box to this layout, as 123 says. For Pi in `~/.local`, it copies Pi's package, as it is, to `~/.npm-global` and links its command there as npm does, so the version stays and nothing is downloaded. When `~/.npm-global` already has an older Pi, as after a move stopped part way and then an update of Pi by npm into `~/.local`, it copies the newer one over it. It never puts an older Pi in place of a newer one. It sets the npmrc's prefix and both `PATH` entries first, then removes `~/.local/bin/pi`, and removes Pi's old package once no process runs from it, counting a process whose command line names `~/.local/bin/pi` and any process titled `pi`, as a running Pi names itself. Pi loads parts of itself from its package as it runs, so a Pi started from there keeps its files until it ends.
+- `bb box tools move` moves a Linux box to this layout, as 124 says. For Pi in `~/.local`, it copies Pi's package, as it is, to `~/.npm-global` and links its command there as npm does, so the version stays and nothing is downloaded. When `~/.npm-global` already has an older Pi, as after a move stopped part way and then an update of Pi by npm into `~/.local`, it copies the newer one over it. It never puts an older Pi in place of a newer one. It sets the npmrc's prefix and both `PATH` entries first, then removes `~/.local/bin/pi`, and removes Pi's old package once no process runs from it, counting a process whose command line names `~/.local/bin/pi` and any process titled `pi`, as a running Pi names itself. Pi loads parts of itself from its package as it runs, so a Pi started from there keeps its files until it ends.
 - When the move takes Pi out of a place a session started before it finds Pi, `~/.local/bin/pi` or a link in `/usr/local/bin` into `/opt/bb-box-tools`, it leaves `/usr/local/bin/pi` as a link to `~/.npm-global/bin/pi`. It makes the link before it removes `~/.local/bin/pi`, and replaces an old link in one step, so there is no moment without Pi. A shell, SSH connection or desktop session keeps the `PATH` it started with, which has `/usr/local/bin` but not `~/.npm-global/bin`, so without the link it finds no Pi until it ends. A login shell has `~/.npm-global/bin` before `/usr/local/bin`, so BB still finds Pi in npm's folder and reads it as an npm global install. The move leaves a `/usr/local/bin/pi` that it did not make as it is, and a later run keeps the link. The doctor does not count the link as an old copy.
 - `bb box doctor` names a Linux box whose npmrc still says `~/.local`, or that still has Pi's package in `~/.local`.
 

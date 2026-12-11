@@ -47,5 +47,5 @@ export function hetznerWorld(hostFacts: Record<string, unknown> = {}, prepare: (
       pollMs: 1,
       ...options,
     });
-  return { api, dockerHosts, silentFromTheStart, backend };
+  return { api, dockerHosts, silentFromTheStart, backend, reachHost };
 }

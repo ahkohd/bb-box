@@ -382,7 +382,8 @@ export function offersText(kind: KindView): string {
 
 function kindSizesText(kind: KindView): string {
   const presets = kind.presets.map((preset) => `${preset.name} (${preset.words}${preset.name === kind.defaultPreset ? ", the default" : ""})`);
-  return `${presets.join(", ")}; custom up to ${kind.largest.words}`;
+  const smaller = kind.offers.flatMap((offer) => (offer.largest ? [`, and on ${offer.name} up to ${offer.largest.words}`] : []));
+  return `${presets.join(", ")}; custom up to ${kind.largest.words}${smaller.join("")}`;
 }
 
 /** "just now", "1 minute ago", "3 hours ago", "2 days ago". */

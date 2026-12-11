@@ -181,6 +181,19 @@ test("an action that never finishes stops at its timeout", async () => {
   assert.equal(sleeps.length, 5);
 });
 
+test("an action's wait is measured by the clock, so polls that each take 30 s end it at its timeout, not after as many polls as the timeout holds (#1572)", async () => {
+  const { api, hetzner, sleeps } = setup({ actionTimeoutMs: 60_000, now: () => api.now });
+  api.pollsUntilCreatedServerRuns = 1_000;
+  const { startActions: actions } = await hetzner.createServer(host("bb-box-inst1-h11"));
+  api.intercept = (call) => {
+    if (call.method === "GET" && call.path.startsWith("/actions/")) api.advanceClock(30_000);
+    return undefined;
+  };
+  const error = await hetzner.waitAction(actions[0]!).catch((e) => e);
+  assert.equal(error.code, "timeout");
+  assert.equal(sleeps.length, 1, "one wait between the two polls");
+});
+
 test("a call that hangs times out as unreachable", async () => {
   const { api, hetzner } = setup({ requestTimeoutMs: 20 });
   api.intercept = () => "hang";

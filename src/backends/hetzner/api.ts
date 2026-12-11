@@ -1,5 +1,6 @@
 import { freshFetch } from "../../core/fresh-fetch.ts";
 import { sleep } from "../proxmox/api.ts";
+import { Wait } from "./wait.ts";
 
 export interface HetznerResponse {
   readonly ok: boolean;
@@ -19,6 +20,7 @@ export interface HetznerOptions {
   readonly apiUrl?: string;
   readonly fetch?: HetznerFetch;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly now?: () => number;
   readonly actionPollMs?: number;
   readonly actionTimeoutMs?: number;
   readonly requestTimeoutMs?: number;
@@ -35,9 +37,11 @@ export class HetznerError extends Error {
   readonly code: string;
   readonly method: string;
   readonly path: string;
+  readonly said: string;
   constructor(method: string, path: string, status: number, code: string, message: string) {
     super(`Hetzner Cloud ${method} ${path} failed (${status}${code ? ` ${code}` : ""}): ${message}`);
     this.name = "HetznerError";
+    this.said = message;
     this.status = status;
     this.code = code;
     this.method = method;
@@ -58,6 +62,10 @@ export class HetznerError extends Error {
 
   get unavailable(): boolean {
     return this.code === "resource_unavailable";
+  }
+
+  get noRoomForANewServer(): boolean {
+    return this.method === "POST" && this.path === "/servers" && (this.overLimit || this.unavailable);
   }
 
   get rateLimited(): boolean {
@@ -94,6 +102,35 @@ export interface HetznerServer {
   readonly serverType: string;
   readonly location: string;
   readonly imageId: number | null;
+  readonly primaryIpIds: readonly number[];
+}
+
+export interface HetznerPrimaryIp {
+  readonly id: number;
+  readonly name: string;
+  readonly ip: string;
+  readonly type: "ipv4" | "ipv6";
+  readonly location: string;
+  readonly createdAtMs: number;
+  readonly labels: Labels;
+  readonly assigneeId: number | null;
+}
+
+export interface HetznerVolume {
+  readonly id: number;
+  readonly name: string;
+  readonly sizeGB: number;
+  readonly location: string;
+  readonly createdAtMs: number;
+  readonly labels: Labels;
+  readonly serverId: number | null;
+}
+
+export interface HetznerPricing {
+  readonly serverTypes: Readonly<Record<string, Readonly<Record<string, EurosBeforeVat>>>>;
+  readonly primaryIps: Readonly<Record<string, Readonly<Record<string, EurosBeforeVat>>>>;
+  readonly imagePerGBMonth: number | null;
+  readonly volumePerGBMonth: number | null;
 }
 
 export interface HetznerAction {
@@ -174,6 +211,7 @@ export class Hetzner {
   readonly #token: string;
   readonly #fetch: HetznerFetch;
   readonly #sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly #now: () => number;
   readonly #actionPollMs: number;
   readonly #actionTimeoutMs: number;
   readonly #requestTimeoutMs: number;
@@ -186,6 +224,7 @@ export class Hetzner {
     this.#auth = `Bearer ${options.token}`;
     this.#fetch = options.fetch ?? freshFetch("Hetzner Cloud", options.log);
     this.#sleep = options.sleep ?? sleep;
+    this.#now = options.now ?? Date.now;
     this.#actionPollMs = Math.max(ONE_REQUEST_REFILL_MS, options.actionPollMs ?? ONE_REQUEST_REFILL_MS);
     this.#actionTimeoutMs = options.actionTimeoutMs ?? 600_000;
     this.#requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
@@ -198,6 +237,18 @@ export class Hetzner {
 
   async servers(labels: Labels, signal?: AbortSignal): Promise<HetznerServer[]> {
     return (await this.#list("/servers", "servers", { label_selector: selectorMatchingAll(labels) }, signal)).map(server);
+  }
+
+  async primaryIps(labels: Labels, signal?: AbortSignal): Promise<HetznerPrimaryIp[]> {
+    return (await this.#list("/primary_ips", "primary_ips", { label_selector: selectorMatchingAll(labels) }, signal)).map(primaryIp);
+  }
+
+  async setPrimaryIpLabels(id: number, labels: Labels, signal?: AbortSignal): Promise<void> {
+    await this.#request("PUT", `/primary_ips/${id}`, { labels }, signal);
+  }
+
+  async volumes(labels: Labels, signal?: AbortSignal): Promise<HetznerVolume[]> {
+    return (await this.#list("/volumes", "volumes", { label_selector: selectorMatchingAll(labels) }, signal)).map(volume);
   }
 
   async serverNamed(name: string, signal?: AbortSignal): Promise<HetznerServer | null> {
@@ -256,24 +307,26 @@ export class Hetzner {
 
   async waitAction(id: number, signal?: AbortSignal, timeoutMs = this.#actionTimeoutMs, pollMs = this.#actionPollMs): Promise<HetznerAction> {
     const every = Math.max(this.#actionPollMs, pollMs);
-    for (let waited = 0; ; waited += every) {
+    const wait = new Wait({ now: this.#now, sleep: this.#sleep, withinMs: timeoutMs });
+    for (;;) {
       const each = await this.action(id, signal);
       if (each.status === "success") return each;
       if (each.status === "error") {
         throw new HetznerError("GET", `/actions/${id}`, 200, each.error?.code ?? "action_failed", `${each.command} failed: ${this.#redact(each.error?.message ?? "no reason given")}`);
       }
-      if (waited >= timeoutMs) throw new HetznerError("GET", `/actions/${id}`, 0, "timeout", `${each.command} did not finish in ${Math.round(timeoutMs / 1000)} s`);
-      await this.#sleep(every, signal);
+      if (wait.over) throw new HetznerError("GET", `/actions/${id}`, 0, "timeout", `${each.command} did not finish in ${Math.round(timeoutMs / 1000)} s`);
+      await wait.pause(every, signal);
     }
   }
 
   async waitUntilRunning(id: number, signal?: AbortSignal): Promise<HetznerServer> {
-    for (let waited = 0; ; waited += this.#actionPollMs) {
+    const wait = new Wait({ now: this.#now, sleep: this.#sleep, withinMs: this.#actionTimeoutMs });
+    for (;;) {
       const found = await this.server(id, signal);
       if (!found) throw new HetznerError("GET", `/servers/${id}`, 404, "not_found", "the server went before it ran");
       if (found.status === "running") return found;
-      if (waited >= this.#actionTimeoutMs) throw new HetznerError("GET", `/servers/${id}`, 0, "timeout", `${found.name} was not running after ${Math.round(this.#actionTimeoutMs / 1000)} s`);
-      await this.#sleep(this.#actionPollMs, signal);
+      if (wait.over) throw new HetznerError("GET", `/servers/${id}`, 0, "timeout", `${found.name} was not running after ${Math.round(this.#actionTimeoutMs / 1000)} s`);
+      await wait.pause(this.#actionPollMs, signal);
     }
   }
 
@@ -347,6 +400,18 @@ export class Hetzner {
     if (!serverPrice) return null;
     const ipv4Price = at(((pricing.primary_ips as Json[] | undefined) ?? []).find((each) => each.type === "ipv4")?.prices);
     return { server: eurosBeforeVat(serverPrice), ipv4: ipv4Price ? eurosBeforeVat(ipv4Price) : { hourly: 0, monthly: 0 } };
+  }
+
+  async pricing(signal?: AbortSignal): Promise<HetznerPricing> {
+    const data = await this.#request<Json>("GET", "/pricing", undefined, signal);
+    const pricing = (data.pricing ?? {}) as Json;
+    const byLocation = (prices: unknown) => Object.fromEntries(((prices as Json[] | undefined) ?? []).map((each) => [String(each.location), eurosBeforeVat(each)]));
+    const byName = (entries: unknown, key: string) => Object.fromEntries(((entries as Json[] | undefined) ?? []).map((each) => [String(each[key]), byLocation(each.prices)]));
+    const perGBMonth = (entry: unknown) => {
+      const net = Number((((entry ?? {}) as Json).price_per_gb_month as Json | undefined)?.net);
+      return Number.isFinite(net) ? net : null;
+    };
+    return { serverTypes: byName(pricing.server_types, "name"), primaryIps: byName(pricing.primary_ips, "type"), imagePerGBMonth: perGBMonth(pricing.image), volumePerGBMonth: perGBMonth(pricing.volume) };
   }
 
   async #list(path: string, key: string, query: Record<string, string>, signal?: AbortSignal): Promise<Json[]> {
@@ -441,6 +506,7 @@ function server(data: Json): HetznerServer {
   const type = (data.server_type ?? {}) as Json;
   const location = (((data.datacenter ?? {}) as Json).location ?? data.location ?? {}) as Json;
   const imageId = (data.image as Json | null | undefined)?.id;
+  const primaryIpIds = [net.ipv4, net.ipv6].map((each) => (each as Json | null | undefined)?.id).filter((id): id is number => typeof id === "number");
   return {
     id: Number(data.id),
     name: String(data.name ?? ""),
@@ -452,6 +518,36 @@ function server(data: Json): HetznerServer {
     serverType: String(type.name ?? ""),
     location: String(location.name ?? ""),
     imageId: typeof imageId === "number" ? imageId : null,
+    primaryIpIds,
+  };
+}
+
+function primaryIp(data: Json): HetznerPrimaryIp {
+  const location = (((data.datacenter ?? {}) as Json).location ?? data.location ?? {}) as Json;
+  return {
+    id: Number(data.id),
+    name: String(data.name ?? ""),
+    ip: String(data.ip ?? ""),
+    type: data.type === "ipv6" ? "ipv6" : "ipv4",
+    location: String(location.name ?? ""),
+    createdAtMs: time(data.created),
+    labels: labelsOf(data.labels),
+    assigneeId: typeof data.assignee_id === "number" ? data.assignee_id : null,
+  };
+}
+
+function volume(data: Json): HetznerVolume {
+  const location = (data.location ?? {}) as Json;
+  const assignee = (data.assignee ?? null) as Json | null;
+  const serverId = typeof assignee?.id === "number" ? assignee.id : typeof data.server === "number" ? data.server : null;
+  return {
+    id: Number(data.id),
+    name: String(data.name ?? ""),
+    sizeGB: Number(data.size ?? 0),
+    location: String(location.name ?? ""),
+    createdAtMs: time(data.created),
+    labels: labelsOf(data.labels),
+    serverId,
   };
 }
 

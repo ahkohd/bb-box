@@ -878,9 +878,9 @@ test("a backend reads its warm counts, kinds and hosts live from the configurati
     enabled: true,
     defaultSize: { cores: 3, memoryMiB: 4096, diskGiB: null },
     presets: [
-      { cores: 3, memoryMiB: 4096, diskGiB: null },
-      { cores: 4, memoryMiB: 8192, diskGiB: null },
-      { cores: 8, memoryMiB: 16384, diskGiB: null },
+      { cores: 3, memoryMiB: 4096, diskGiB: null, preset: "small" },
+      { cores: 4, memoryMiB: 8192, diskGiB: null, preset: "medium" },
+      { cores: 8, memoryMiB: 16384, diskGiB: null, preset: "large" },
     ],
   });
   assert.ok((await rpc<ApplyResult>("config.apply", { draft: { ...draft, kinds: { ...draft.kinds, linux: { enabled: false } } }, revision: 2 })).ok);

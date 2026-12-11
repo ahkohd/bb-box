@@ -786,7 +786,7 @@ test("install-home-tools.sh installs Claude Code, Codex and Pi in the box user's
   const release = `.codex/packages/standalone/releases/0.157.1-${CODEX_TARGET}`;
   assert.match(String(first.stdout), new RegExp(`^installed claude-code 2\\.1\\.283 for \\S+ in ${home}/\\.local/share/claude/versions/2\\.1\\.283\\n`));
   assert.ok(String(first.stdout).includes(`installed codex 0.157.1 for ${userInfo().username} in ${home}/${release}\n`));
-  assert.ok(String(first.stdout).includes(`installed pi 0.87.1 for ${userInfo().username} in ${home}/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent\n`), "npm's own folder, apart from Claude Code's (124)");
+  assert.ok(String(first.stdout).includes(`installed pi 0.87.1 for ${userInfo().username} in ${home}/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent\n`), "npm's own folder, apart from Claude Code's (125)");
 
   assert.equal(readlinkSync(join(home, ".local/bin/claude")), "../share/claude/versions/2.1.283", "where claude update looks");
   assert.equal(readlinkSync(join(home, ".codex/packages/standalone/current")), `releases/0.157.1-${CODEX_TARGET}`, "where codex update looks");
@@ -794,7 +794,7 @@ test("install-home-tools.sh installs Claude Code, Codex and Pi in the box user's
   assert.equal(statSync(join(home, release)).mode & 0o777, 0o755, "a release folder others may read, as Codex's own installer makes it");
   assert.equal(readlinkSync(join(home, ".local/bin/codex")), "../../.codex/packages/standalone/current/bin/codex");
   assert.equal(readlinkSync(join(home, ".npm-global/bin/pi")), "../lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", "npm's own global install, so pi update --self uses npm");
-  assert.equal(existsSync(join(home, ".local/bin/pi")), false, "nothing of npm's beside Claude Code's own command (124)");
+  assert.equal(existsSync(join(home, ".local/bin/pi")), false, "nothing of npm's beside Claude Code's own command (125)");
   const bins = `${join(home, ".local/bin")}:${join(home, ".npm-global/bin")}`;
   const run = (command: string) => execFileSync(command, ["--version"], { env: { PATH: `${bins}:/usr/bin:/bin` }, encoding: "utf8" }).trim();
   assert.deepEqual([run("claude"), run("codex"), run("pi")], ["2.1.283 (Claude Code)", "codex-cli 0.157.1", "0.87.1"]);

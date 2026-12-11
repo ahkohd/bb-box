@@ -8,9 +8,11 @@ import { hashDockerSetup } from "../docker/setup-hash.ts";
 import type { Hetzner, HetznerImage, Labels } from "./api.ts";
 import type { BackendStorage } from "../types.ts";
 import { hostSetupScript } from "./cloud-init.ts";
-import { LABEL, type HetznerHosts, type HostRecord, type HostSpec } from "./hosts.ts";
+import { IMAGE_BUILD_ROLE, LABEL, UNCLAIMED_SERVER_GRACE_MS, type HetznerHosts, type HostRecord, type HostSpec } from "./hosts.ts";
+import { refusedWords, type AccountLimit } from "./account-limit.ts";
 import { timedSpawn } from "../../transports/spawns.ts";
 import { PRODUCT } from "../../brand.ts";
+import { Wait } from "./wait.ts";
 
 export const HOST_IMAGE_ROLE = "host-image";
 export const BUILD_LABEL = "bbbox-build";
@@ -29,18 +31,25 @@ export const HOST_IMAGE_REBUILT_AFTER_MS = 7 * 24 * 3_600_000;
 const DOCKER_ANSWERS_WITHIN_MS = 15 * 60_000;
 const DOCKER_POLL_MS = 5_000;
 const SHUTDOWN_WITHIN_MS = 3 * 60_000;
+const SHUTDOWN_POLL_MS = 5_000;
 export const SNAPSHOT_WAIT_MS = 60 * 60_000;
 export const SNAPSHOT_GIVEN_UP_AFTER_MS = 2 * 3_600_000;
 export const SNAPSHOT_POLL_MS = 15_000;
 const BUILD_POLL_MS = 10_000;
 const BUILD_WITHIN_MS = 3 * 3_600_000;
-const BUILD_UNANSWERED_POLLS = 30;
+const BUILD_UNANSWERED_MS = 5 * 60_000;
 const STOPPING = /stale API handle|reloaded or disabled/i;
 
 export class BuildGaveWayToBoxes extends Error {}
+export class BuildWaitsForTheCoolDown extends Error {}
+
+export interface BuildServerFreed {
+  readonly serverName: string;
+  readonly serverType: string;
+}
 
 export interface RoomFromBuilds {
-  readonly stopped: readonly HostRecord[];
+  readonly stopped: readonly BuildServerFreed[];
   readonly snapshotting: readonly HostRecord[];
 }
 
@@ -213,14 +222,16 @@ export class HostImages {
   readonly #waitingOn = new Set<number>();
   readonly #carryingOn = new Set<string>();
   readonly #givingWay = new Map<string, AbortController>();
+  readonly #accountLimit: AccountLimit | null;
 
-  constructor(options: { api: Hetzner; builds: HetznerHosts; installLabels: Labels; fingerprint?: () => string; storage?: BackendStorage; now?: () => number }) {
+  constructor(options: { api: Hetzner; builds: HetznerHosts; installLabels: Labels; fingerprint?: () => string; storage?: BackendStorage; now?: () => number; accountLimit?: AccountLimit }) {
     this.#api = options.api;
     this.#builds = options.builds;
     this.#installLabels = options.installLabels;
     this.#fingerprint = options.fingerprint ?? setupFingerprint;
     this.#storage = options.storage ?? null;
     this.#now = options.now ?? Date.now;
+    this.#accountLimit = options.accountLimit ?? null;
   }
 
   async #labelled(signal?: AbortSignal): Promise<HetznerImage[]> {
@@ -324,7 +335,9 @@ export class HostImages {
     given: AbortSignal,
   ): Promise<HostImageBuild> {
     const architecture = input.architecture ?? "x86";
-    const resumed = await this.resumable(architecture);
+    const resumed = await this.resumable(architecture, input.appSha256);
+    const coolingDown = resumed ? null : await this.#accountLimit?.coolingDown();
+    if (coolingDown) throw new BuildWaitsForTheCoolDown(`No ${architecture} host image build starts until ${new Date(coolingDown.untilMs).toISOString()}, as ${refusedWords(coolingDown)}.`);
     const record = resumed?.record ?? (await this.#builds.create(input.spec, given));
     const givingWay = new AbortController();
     this.#givingWay.set(record.hostId, givingWay);
@@ -389,12 +402,16 @@ export class HostImages {
       } else if (ending === "left") {
         input.log(`bb-box stopped while it built the ${architecture} host image on ${record.serverName}, at its ${saved.phase} step: it leaves the build server running, and the next run of bb-box carries on with it.`);
       } else {
-        const stillMaking = ending === "failed" && snapshotting !== null && (await this.#api.image(snapshotting).catch(() => null))?.status === "creating";
+        const partial = ending === "failed" && snapshotting !== null ? await this.#api.image(snapshotting).catch(() => null) : null;
+        const stillMaking = partial?.status === "creating";
         await this.#storage?.delete(savedKey(record.hostId)).catch(() => undefined);
         if (stillMaking) {
           await this.#storage?.set(leftKey(record.hostId), true);
           input.log(`Snapshot ${snapshotting} of ${record.serverName} is still being made, so bb-box keeps the build server until it is, and takes the snapshot as the host image once Hetzner Cloud has made it.`);
         } else {
+          if (partial && partial.status !== "available") {
+            await this.#api.deleteImage(partial.id).catch((error: unknown) => input.log(`snapshot ${partial.id} of the failed build on ${record.serverName}, which Hetzner Cloud did not make, is left for the sweep: ${error instanceof Error ? error.message : String(error)}`));
+          }
           await this.#builds.delete(record.hostId).catch((error: unknown) => input.log(`the build server ${record.serverName} is left for the sweep: ${error instanceof Error ? error.message : String(error)}`));
         }
       }
@@ -402,33 +419,68 @@ export class HostImages {
   }
 
   async giveRoomToBoxes(signal?: AbortSignal): Promise<RoomFromBuilds> {
-    const stopped: HostRecord[] = [];
+    const stopped: BuildServerFreed[] = [];
     const snapshotting: HostRecord[] = [];
-    for (const record of await this.#builds.records()) {
-      if (record.state !== "ready") continue;
-      const phase = (await this.#storage?.get<SavedBuild>(savedKey(record.hostId)))?.phase ?? "building";
-      if (phase !== "building" || (await this.#storage?.get<boolean>(leftKey(record.hostId)))) {
+    const pastGrace = (sinceMs: number) => this.#now() - sinceMs > UNCLAIMED_SERVER_GRACE_MS;
+    const records = await this.#builds.records();
+    for (const record of records) {
+      if (record.state === "creating" && (this.#builds.isMakingInThisProcess(record.hostId) || !pastGrace(record.claimedAtMs))) continue;
+      if (record.state === "ready" && (await this.#snapshotBeingMade(record.hostId, signal))) {
         snapshotting.push(record);
         continue;
       }
       this.#givingWay.get(record.hostId)?.abort();
-      await this.#builds.delete(record.hostId, signal);
+      if (!(await deletedUnlessRefused(this.#builds.delete(record.hostId, signal), signal))) continue;
       await this.#storage?.delete(savedKey(record.hostId));
       stopped.push(record);
     }
+    const known = new Set(records.map((record) => record.serverName));
+    for (const server of await this.#api.servers({ ...this.#installLabels, [LABEL.role]: IMAGE_BUILD_ROLE }, signal)) {
+      if (known.has(server.name) || this.#builds.isMakingInThisProcess(server.labels[LABEL.host] ?? "") || !pastGrace(server.createdAtMs)) continue;
+      if (await deletedUnlessRefused(this.#api.deleteServer(server.id, signal), signal)) stopped.push({ serverName: server.name, serverType: server.serverType });
+    }
     return { stopped, snapshotting };
+  }
+
+  async #snapshotBeingMade(hostId: string, signal?: AbortSignal): Promise<boolean> {
+    if (await this.#leftForItsSnapshot(hostId)) return true;
+    const saved = await this.#storage?.get<SavedBuild>(savedKey(hostId));
+    if (saved?.phase !== "snapshotting" || saved.imageId === null) return false;
+    const status = await this.#api.image(saved.imageId, signal).then(
+      (image) => image?.status ?? "gone",
+      () => "not known",
+    );
+    return status === "creating" || status === "not known";
+  }
+
+  runsHere(hostId: string): boolean {
+    return this.#carryingOn.has(hostId) || this.#builds.isMakingInThisProcess(hostId);
+  }
+
+  async saved(hostId: string): Promise<SavedBuild | null> {
+    return (await this.#storage?.get<SavedBuild>(savedKey(hostId))) ?? null;
+  }
+
+  async waitsForItsSnapshot(hostId: string): Promise<boolean> {
+    return this.#leftForItsSnapshot(hostId);
+  }
+
+  async deleteLeft(record: HostRecord, signal?: AbortSignal): Promise<void> {
+    await this.#builds.delete(record.hostId, signal);
+    await this.#storage?.delete(savedKey(record.hostId));
   }
 
   async isBuilding(hostId: string): Promise<boolean> {
     return (await this.#builds.records()).some((record) => record.hostId === hostId);
   }
 
-  async resumable(architecture: Architecture): Promise<{ record: HostRecord; saved: SavedBuild } | null> {
+  async resumable(architecture: Architecture, appSha256: string | null = null): Promise<{ record: HostRecord; saved: SavedBuild } | null> {
     if (!this.#storage) return null;
     for (const record of await this.#builds.records()) {
       if (record.state !== "ready" || this.#builds.isMakingInThisProcess(record.hostId) || this.#carryingOn.has(record.hostId)) continue;
       const saved = await this.#storage.get<SavedBuild>(savedKey(record.hostId));
-      if (saved && saved.architecture === architecture && saved.fingerprint === this.#fingerprint()) return { record, saved };
+      const sameApp = appSha256 === null || saved?.appSha256 === null || saved?.appSha256 === appSha256;
+      if (saved && saved.architecture === architecture && saved.fingerprint === this.#fingerprint() && sameApp) return { record, saved };
     }
     return null;
   }
@@ -436,15 +488,17 @@ export class HostImages {
   async #follow(record: HostRecord, remote: RemoteBuild, log: (line: string) => void, sleep: (ms: number, signal?: AbortSignal) => Promise<void>, signal: AbortSignal, buildLog: BuildLog): Promise<void> {
     let fromByte = 0;
     let tail: string[] = [];
-    let unanswered = 0;
-    for (let waited = 0; waited <= BUILD_WITHIN_MS; waited += BUILD_POLL_MS) {
+    const wait = new Wait({ now: this.#now, sleep, withinMs: BUILD_WITHIN_MS });
+    const sinceAnswered = () => new Wait({ now: this.#now, sleep: (ms, during) => wait.pause(ms, during), withinMs: BUILD_UNANSWERED_MS });
+    let silence = sinceAnswered();
+    while (!wait.over) {
       signal.throwIfAborted();
       const progress = await remote.progress(record, fromByte, signal).catch((error: unknown) => {
         if (bbBoxIsStopping(error, signal)) throw error;
         return null;
       });
       if (progress) {
-        unanswered = 0;
+        silence = sinceAnswered();
         fromByte = progress.nextByte;
         for (const line of progress.log.split(/\r?\n|\r/)) {
           if (!line.trim()) continue;
@@ -454,19 +508,20 @@ export class HostImages {
         }
         if (progress.exitCode === 0) return;
         if (progress.exitCode !== null) throw new Error(`The image build on ${record.serverName} exited with ${progress.exitCode}: ${tail.join(" ") || "no output"}. Its whole output is in ${buildLog.path}.`);
-      } else if (++unanswered >= BUILD_UNANSWERED_POLLS) {
-        throw new Error(`The build server ${record.serverName} did not answer for ${Math.round((BUILD_UNANSWERED_POLLS * BUILD_POLL_MS) / 60_000)} minutes while it built the images.`);
+      } else if (silence.over) {
+        throw new Error(`The build server ${record.serverName} did not answer for ${BUILD_UNANSWERED_MS / 60_000} minutes while it built the images.`);
       }
-      await sleep(BUILD_POLL_MS, signal);
+      await silence.pause(BUILD_POLL_MS, signal);
     }
     throw new Error(`The image build on ${record.serverName} did not finish within ${BUILD_WITHIN_MS / 3_600_000} hours.`);
   }
 
   async #untilMade(imageId: number, sleep: (ms: number, signal?: AbortSignal) => Promise<void>, signal: AbortSignal): Promise<void> {
-    for (let waited = 0; waited < SNAPSHOT_WAIT_MS; waited += SNAPSHOT_POLL_MS) {
+    const wait = new Wait({ now: this.#now, sleep, withinMs: SNAPSHOT_WAIT_MS });
+    while (!wait.over) {
       const made = await this.#api.image(imageId, signal);
       if (!made || made.status !== "creating") return;
-      await sleep(SNAPSHOT_POLL_MS, signal);
+      await wait.pause(SNAPSHOT_POLL_MS, signal);
     }
   }
 
@@ -481,23 +536,36 @@ export class HostImages {
 
   async #untilDockerAnswers(record: HostRecord, cli: DockerCli, sleep: (ms: number, signal?: AbortSignal) => Promise<void>, signal: AbortSignal): Promise<void> {
     let last = "";
-    for (let waited = 0; waited <= DOCKER_ANSWERS_WITHIN_MS; waited += DOCKER_POLL_MS) {
+    const wait = new Wait({ now: this.#now, sleep, withinMs: DOCKER_ANSWERS_WITHIN_MS });
+    for (;;) {
       const info = await cli.run(["info", "--format", "{{.ServerVersion}}"], { timeoutMs: 30_000, signal }).catch((error: unknown) => ({ exitCode: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) }));
       if (info.exitCode === 0) return;
       last = info.stderr.trim().split("\n").pop() ?? "";
-      await sleep(DOCKER_POLL_MS, signal);
+      if (wait.over) break;
+      await wait.pause(DOCKER_POLL_MS, signal);
     }
     throw new Error(`The build server ${record.serverName} ran, but its Docker did not answer within ${DOCKER_ANSWERS_WITHIN_MS / 60_000} minutes: ${last}`);
   }
 
   async #shutDown(record: HostRecord, sleep: (ms: number, signal?: AbortSignal) => Promise<void>, signal: AbortSignal): Promise<void> {
     await this.#api.shutDown(record.serverId!, signal);
-    for (let waited = 0; waited < SHUTDOWN_WITHIN_MS; waited += 5_000) {
+    const wait = new Wait({ now: this.#now, sleep, withinMs: SHUTDOWN_WITHIN_MS });
+    while (!wait.over) {
       if ((await this.#api.server(record.serverId!, signal))?.status === "off") return;
-      await sleep(5_000, signal);
+      await wait.pause(SHUTDOWN_POLL_MS, signal);
     }
     await this.#api.powerOff(record.serverId!, signal);
   }
+}
+
+function deletedUnlessRefused(deleting: Promise<unknown>, signal: AbortSignal | undefined): Promise<boolean> {
+  return deleting.then(
+    () => true,
+    (error: unknown) => {
+      if (signal?.aborted) throw error;
+      return false;
+    },
+  );
 }
 
 function leftKey(hostId: string): string {

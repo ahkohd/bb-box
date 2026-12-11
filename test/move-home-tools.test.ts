@@ -317,7 +317,7 @@ test("move-home-tools.sh check says what it would do and changes nothing (#1583)
   assert.deepEqual(box.downloads(), []);
 });
 
-test("move-home-tools.sh moves Pi from ~/.local, where npm's bin was Claude Code's, to npm's own folder at the version it has, and gives npm that folder (124)", () => {
+test("move-home-tools.sh moves Pi from ~/.local, where npm's bin was Claude Code's, to npm's own folder at the version it has, and gives npm that folder (125)", () => {
   const box = oldBox();
   const shared = sharedPi(box, "1.9.5");
   const settings = box.settings();
@@ -342,7 +342,7 @@ test("move-home-tools.sh moves Pi from ~/.local, where npm's bin was Claude Code
   assert.deepEqual(box.tree(), before, "a second run changes nothing");
 });
 
-test("move-home-tools.sh check says it would move Pi from ~/.local and give npm its own folder, and changes nothing (124)", () => {
+test("move-home-tools.sh check says it would move Pi from ~/.local and give npm its own folder, and changes nothing (125)", () => {
   const box = oldBox();
   const shared = sharedPi(box, "1.9.5");
   const before = box.tree();
@@ -356,7 +356,7 @@ test("move-home-tools.sh check says it would move Pi from ~/.local and give npm 
   assert.match(words, /Pi: would move 1\.9\.5 from ~\/\.local, as it is, to npm's own folder, ~\/\.npm-global\. Would put ~\/\.npm-global\/bin on the box user's PATH in .*bb-box-npm-global\.sh\. Would put ~\/\.npm-global\/bin on the box user's PATH in .*\/etc\/environment\. Would set npm's global prefix to ~\/\.npm-global in .*npmrc\./);
 });
 
-test("move-home-tools.sh leaves Pi's old copy in ~/.local while a Pi started from there runs, and that Pi keeps running; a later run removes it (124)", async () => {
+test("move-home-tools.sh leaves Pi's old copy in ~/.local while a Pi started from there runs, and that Pi keeps running; a later run removes it (125)", async () => {
   const box = oldBox();
   const shared = sharedPi(box, "1.9.5");
   const link = join(box.home, ".local", "bin", "pi");
@@ -384,7 +384,7 @@ test("move-home-tools.sh leaves Pi's old copy in ~/.local while a Pi started fro
   assert.equal(run(box, "pi"), "1.9.5");
 });
 
-test("move-home-tools.sh leaves Pi's old copy in ~/.local while a Pi runs under the process title pi, as Pi names itself, whatever it started from (124)", async () => {
+test("move-home-tools.sh leaves Pi's old copy in ~/.local while a Pi runs under the process title pi, as Pi names itself, whatever it started from (125)", async () => {
   const box = oldBox();
   const shared = sharedPi(box, "1.9.5");
   const titled = spawn("bash", ["-c", "exec -a pi sleep 600"], { stdio: "ignore", detached: true });
@@ -514,7 +514,7 @@ function loginSession(box: OldBox): NodeJS.ProcessEnv {
 
 const piIn = (env: NodeJS.ProcessEnv) => execFileSync("sh", ["-c", 'p=$(command -v pi) && echo "$p $(pi --version)"'], { env, encoding: "utf8" }).trim();
 
-test("move-home-tools.sh leaves /usr/local/bin/pi leading to the box user's Pi, so a session started before the move still finds Pi, while a login shell finds ~/.npm-global/bin/pi first (124)", () => {
+test("move-home-tools.sh leaves /usr/local/bin/pi leading to the box user's Pi, so a session started before the move still finds Pi, while a login shell finds ~/.npm-global/bin/pi first (125)", () => {
   const box = oldBox();
   assert.equal(piIn(oldSession(box)), `${box.bindir}/pi 1.3.0`, "before the move, an open session runs the root-owned Pi");
   const checked = box.run("check");
@@ -537,7 +537,7 @@ test("move-home-tools.sh leaves /usr/local/bin/pi leading to the box user's Pi, 
   assert.deepEqual(box.tree(), before, "a later run keeps the link");
 });
 
-test("move-home-tools.sh links /usr/local/bin/pi to the moved Pi when it takes Pi out of ~/.local/bin, where an open session found it (124)", () => {
+test("move-home-tools.sh links /usr/local/bin/pi to the moved Pi when it takes Pi out of ~/.local/bin, where an open session found it (125)", () => {
   const box = oldBox();
   rmSync(join(box.bindir, "pi"));
   rmSync(join(box.prefix, "pi-1.3.0"), { recursive: true });
@@ -553,7 +553,7 @@ test("move-home-tools.sh links /usr/local/bin/pi to the moved Pi when it takes P
   assert.equal(piIn(loginSession(box)), `${box.home}/.npm-global/bin/pi 1.9.5`);
 });
 
-test("move-home-tools.sh leaves a /usr/local/bin/pi it did not make as it is (124)", () => {
+test("move-home-tools.sh leaves a /usr/local/bin/pi it did not make as it is (125)", () => {
   const box = oldBox();
   rmSync(join(box.bindir, "pi"));
   program(join(box.bindir, "pi"), "the person's own pi");
@@ -600,7 +600,7 @@ function npmGlobalPi(box: OldBox, version: string): void {
   symlinkSync(`../lib/node_modules/${PI_PACKAGE}/dist/cli.js`, join(box.home, ".npm-global", "bin", "pi"));
 }
 
-test("move-home-tools.sh moves a newer Pi in ~/.local over an older one in ~/.npm-global, as after a run stopped part way and an update by npm, and never downgrades it (124)", () => {
+test("move-home-tools.sh moves a newer Pi in ~/.local over an older one in ~/.npm-global, as after a run stopped part way and an update by npm, and never downgrades it (125)", () => {
   const box = oldBox();
   npmGlobalPi(box, "1.9.0");
   const shared = sharedPi(box, "1.9.1");
@@ -614,7 +614,7 @@ test("move-home-tools.sh moves a newer Pi in ~/.local over an older one in ~/.np
   npmSettled(box);
 });
 
-test("move-home-tools.sh keeps a newer Pi in ~/.npm-global over an older one in ~/.local (124)", () => {
+test("move-home-tools.sh keeps a newer Pi in ~/.npm-global over an older one in ~/.local (125)", () => {
   const box = oldBox();
   npmGlobalPi(box, "1.9.5");
   const shared = sharedPi(box, "1.9.1");
@@ -812,7 +812,7 @@ test("bb box doctor names the boxes whose tools are still root owned, your machi
   assert.deepEqual([result!.box, result!.ok, result!.moves.map((one) => one.home)], [machine.name, true, ["kept", "kept", "kept"]]);
 });
 
-test("bb box doctor's read names a Linux box whose npm global packages are still in ~/.local, beside Claude Code's own command, and not once they are moved (124)", () => {
+test("bb box doctor's read names a Linux box whose npm global packages are still in ~/.local, beside Claude Code's own command, and not once they are moved (125)", () => {
   const box = oldBox();
   const read = () => parseOldTools(execFileSync("bash", ["-c", oldToolsRead("linux")], { env: { ...box.env, HOME: box.home }, encoding: "utf8" }));
   assert.deepEqual(read(), { tools: ["claude-code", "codex", "pi"], sharedNpm: true }, "npm's prefix is ~/.local");

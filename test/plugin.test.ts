@@ -3547,6 +3547,9 @@ test("box_resize refuses a size with no room, and a failed resize is recorded, w
   backend.resizeRoom = { ok: false, message: "The host has 1 GiB of memory free, less than the 4 GiB more the box needs.", warm: null, hosts: [] };
   const full = await tool("box_resize", { box: box.name, memory_gib: 8 });
   assert.match(text(full), /^The host has 1 GiB of memory free, less than the 4 GiB more the box needs\.\n\nNext: Try again later/);
+  backend.resizeRoom = { ok: false, message: "A host holds boxes of at most 8 cores and 13 GiB memory.", warm: null, hosts: [], largestItHolds: { cores: 8, memoryMiB: 13 * 1024, diskGiB: null } };
+  const never = await tool("box_resize", { box: box.name, memory_gib: 16 });
+  assert.equal(text(never), "A host holds boxes of at most 8 cores and 13 GiB memory.\n\nNext: Pick a preset, or a custom size within the largest. box_list shows each kind's sizes.");
   backend.resizeRoom = { ok: true, message: null, warm: null, hosts: [] };
 
   backend.resizeFault = new Error("The provider said no.");
@@ -5095,6 +5098,17 @@ test("a box without a desktop has no desktop to control", async (t) => {
     [[THREAD, box.id]],
     "the Boxes page lists a server box too, not only desktops",
   );
+});
+
+test("box_list and bb box kinds show a backend's largest box where it is smaller than a kind's sizes, and say nothing where it holds them all (#1572)", async (t) => {
+  const { harness, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  world.backend!.largestBoxSaid = { cores: 8, memoryMiB: 13 * 1024, diskGiB: null };
+  assert.match(text(await tool("box_list", {})), /- linux: .* Sizes: small .*; custom up to 16 cores, 32 GiB memory, 256 GiB disk, and on Fake host up to 8 cores, 13 GiB memory\./);
+  assert.match((await harness.behavior.runCli(["kinds"])).stdout ?? "", /\n {2}largest: 16 cores, 32 GiB memory, 256 GiB disk\n {2}largest on Fake host: 8 cores, 13 GiB memory\n/);
+  world.backend!.largestBoxSaid = { cores: 64, memoryMiB: 256 * 1024, diskGiB: null };
+  assert.doesNotMatch(text(await tool("box_list", {})), /and on Fake host up to/);
+  assert.doesNotMatch((await harness.behavior.runCli(["kinds"])).stdout ?? "", /largest on Fake host/);
 });
 
 test("bb box lists kinds and boxes, and acquires and releases for the thread it runs in", async (t) => {

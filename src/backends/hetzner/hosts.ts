@@ -1,6 +1,7 @@
 import { randomInt } from "node:crypto";
 import type { BackendStorage } from "../types.ts";
 import { HetznerError, type Hetzner, type HetznerServer, type Labels } from "./api.ts";
+import type { AccountLimitOutcomes } from "./account-limit.ts";
 
 export const LABEL = {
   install: "bbbox-install",
@@ -75,6 +76,8 @@ export class HetznerHosts {
   readonly #role: string;
   readonly #rolesManagedElsewhere: readonly string[];
   readonly #readyAbandonedAfterMs: number | null;
+  readonly #accountLimit: AccountLimitOutcomes | null;
+  readonly #log: (line: string) => void;
   #sweeping: Promise<SweepOutcome> | null = null;
 
   constructor(options: {
@@ -86,6 +89,8 @@ export class HetznerHosts {
     role?: string;
     rolesManagedElsewhere?: readonly string[];
     readyAbandonedAfterMs?: number;
+    accountLimit?: AccountLimitOutcomes;
+    log?: (line: string) => void;
   }) {
     this.#api = options.api;
     this.#storage = options.storage;
@@ -95,6 +100,8 @@ export class HetznerHosts {
     this.#role = options.role ?? "host";
     this.#rolesManagedElsewhere = options.rolesManagedElsewhere ?? [];
     this.#readyAbandonedAfterMs = options.readyAbandonedAfterMs ?? null;
+    this.#accountLimit = options.accountLimit ?? null;
+    this.#log = options.log ?? (() => {});
   }
 
   get #recordPrefix(): string {
@@ -181,9 +188,14 @@ export class HetznerHosts {
     try {
       await this.#save(record);
       try {
-        const server = await this.#createOrFindServer(record, spec, signal);
+        const server = await this.#createOrFindServer(record, spec, signal).catch(async (error: unknown) => {
+          if (error instanceof HetznerError && error.overLimit) await this.#accountLimit?.refused(error.said, spec.serverType);
+          throw error;
+        });
+        await this.#accountLimit?.made(spec.serverType);
         record = { ...record, serverId: server.server.id, ipv4: server.server.ipv4, ipv6: server.server.ipv6 };
         await this.#save(record);
+        await this.#labelPrimaryIps(record, server.server.primaryIpIds, signal);
         for (const action of server.startActions) await this.#api.waitAction(action, signal);
         const running = await this.#api.waitUntilRunning(server.server.id, signal);
         record = { ...record, state: "ready", ipv4: running.ipv4, ipv6: running.ipv6 };
@@ -195,6 +207,15 @@ export class HetznerHosts {
       }
     } finally {
       this.#inThisProcess.delete(hostId);
+    }
+  }
+
+  async #labelPrimaryIps(record: HostRecord, ids: readonly number[], signal?: AbortSignal): Promise<void> {
+    for (const id of ids) {
+      await this.#api.setPrimaryIpLabels(id, this.labelsOf(record.hostId), signal).catch((error: unknown) => {
+        if (signal?.aborted) throw error;
+        this.#log(`Hetzner Cloud did not label primary IP ${id} of server ${record.serverName}, so the sweep labels it: ${error instanceof Error ? error.message : String(error)}`);
+      });
     }
   }
 
@@ -281,8 +302,12 @@ export class HetznerHosts {
     return servers.filter((server) => records.get(server.labels[LABEL.host] ?? "")?.serverName !== server.name);
   }
 
+  labelsOf(hostId: string): Labels {
+    return { ...this.installLabels, [LABEL.host]: hostId, [LABEL.role]: this.#role };
+  }
+
   async #createOrFindServer(record: HostRecord, spec: HostSpec, signal?: AbortSignal): Promise<{ server: HetznerServer; startActions: number[] }> {
-    const labels = { ...this.installLabels, [LABEL.host]: record.hostId, [LABEL.role]: this.#role, [LABEL.image]: spec.imageLabel };
+    const labels = { ...this.labelsOf(record.hostId), [LABEL.image]: spec.imageLabel };
     try {
       return await this.#api.createServer(
         {
