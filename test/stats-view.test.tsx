@@ -40,6 +40,8 @@ function totals(patch: Partial<StatsTotals> = {}): StatsTotals {
     failed: { acquires: 0, starts: 0, releases: 0 },
     boxHours: 0,
     backfilledHours: 0,
+    unpricedHours: 0,
+    notBilledHours: 0,
     peak: 0,
     ready: {},
     cost: [],
@@ -98,6 +100,7 @@ function answer(ask: StatsAsk, patch: Partial<StatsAnswer> = {}): StatsAnswer {
     ],
     peakAcrossHolders: [],
     notShared: [],
+    costEstimates: [],
     choices: {
       backends: [
         { id: "docker-1", label: "Docker on build-1" },
