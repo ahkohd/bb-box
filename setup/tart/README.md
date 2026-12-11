@@ -545,7 +545,10 @@ snapshot. Nothing is installed for them on the Mac; they use the Mac's
   in the same nightly run
   ([054](../../docs/decisions/054-windows-images-are-refreshed-in-a-box-of-the-current-build.md)).
   [`../windows/refresh.ps1`](../windows/refresh.ps1) installs Windows'
-  updates and the pinned tools, a trial box runs `check.ps1`, and the new
+  updates and the pinned tools, then removes Windows' superseded
+  components and Edge's installer files
+  ([117](../../docs/decisions/117-a-refreshed-windows-image-removes-superseded-components.md)).
+  A trial box runs `check.ps1`, and the new
   build becomes current only if every check passes. Older builds go during
   BB Box's regular upkeep once no box, snapshot or restore cut short stands
   on them, as well as at the next replace. The build before stays
