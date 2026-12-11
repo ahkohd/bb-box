@@ -713,6 +713,30 @@ const statsTransfers = (width) => ({
     await wait(800);
   },
 });
+const STATS_SPARES = statsTotals({ made: 42, from: { cold: 42, spare: 0, warm: 0, fork: 0 }, boxHours: 96.4, peak: 4, ready: { cold: { count: 42, medianSeconds: 3.1, p90Seconds: 6 } } });
+const statsSparesAnswer = (ask) => {
+  const plain = statsAnswer(ask);
+  return {
+    ...plain,
+    notShared: [],
+    holders: [
+      ...plain.holders.slice(0, 2),
+      { holder: "spares", totals: STATS_SPARES, allTime: STATS_SPARES, periods: statsPeriods(), groups: [{ key: "linux", label: "Linux", totals: STATS_SPARES }] },
+    ],
+  };
+};
+const statsSpares = (width) => ({
+  slot: "boxes-page",
+  width,
+  ...(width < 600 ? { height: 1500 } : {}),
+  props: { subPath: "stats" },
+  rpc: { ...rpc([]), stats: statsSparesAnswer },
+  after: async () => {
+    await wait(500);
+    click(document, "radio", "Spares");
+    await wait(500);
+  },
+});
 const statsByBackend = (width, viewport) => ({
   slot: "boxes-page",
   width,
@@ -742,6 +766,7 @@ export const scenes = {
   "stats-by-backend-edge": statsByBackend(716),
   "stats-transfers-panel": statsTransfers(360),
   "stats-transfers-page": statsTransfers(1000),
+  "stats-spares-panel": statsSpares(360),
   "box-page-history": {
     slot: "boxes-page",
     width: 360,

@@ -119,13 +119,13 @@ test("the migration counts the transfers the box log already holds, with the giv
   const before = storage(folder);
   openBoxFiles(before, { log: BOX_LOG_MIGRATIONS.slice(0, BOX_LOG_MIGRATIONS.indexOf(BOX_TRANSFERS_MIGRATION)), history: [] });
   const db = before.handle();
-  const insertEvent = db.prepare("INSERT INTO boxlog.box_events (box, thread, name, at, kind, who, facts) VALUES (?, ?, 'lively-fern', ?, ?, 'command', ?)");
+  const insertEvent = db.prepare("INSERT INTO boxlog.box_events (box, thread, name, at, kind, who, facts) VALUES (?, ?, 'amber-fox', ?, ?, 'command', ?)");
   const facts = (value: object | null) => (value ? JSON.stringify(value) : null);
   const life = db.prepare("INSERT INTO boxlog.box_lives (box, thread, project, made_at, seen_at, first_at, backend, kind, os) VALUES (?, ?, ?, ?, ?, ?, 'fake', 'linux', 'linux')");
   const span = db.prepare("INSERT INTO boxlog.box_spans (life, started_at, ended_at, thread, project) VALUES ((SELECT id FROM boxlog.box_lives WHERE box = ?), ?, ?, ?, ?)");
-  life.run("bxfern", OTHER, "prj_two", at("2026-12-11T07:00:00Z"), at("2026-12-11T09:00:00Z"), at("2026-12-11T07:00:00Z"));
-  insertEvent.run("bxfern", THREAD, at("2026-12-11T07:00:00Z"), "made", facts({ ...FACTS }));
-  insertEvent.run("bxfern", THREAD, at("2026-12-11T08:17:00Z"), "transferred", facts({ thread: OTHER, project: "prj_two" }));
+  life.run("bxgiven", OTHER, "prj_two", at("2026-12-11T07:00:00Z"), at("2026-12-11T09:00:00Z"), at("2026-12-11T07:00:00Z"));
+  insertEvent.run("bxgiven", THREAD, at("2026-12-11T07:00:00Z"), "made", facts({ ...FACTS }));
+  insertEvent.run("bxgiven", THREAD, at("2026-12-11T08:30:00Z"), "transferred", facts({ thread: OTHER, project: "prj_two" }));
   life.run("bxspan", OPERATOR, null, at("2026-12-09T07:00:00Z"), at("2026-12-11T09:00:00Z"), at("2026-12-09T07:00:00Z"));
   span.run("bxspan", at("2026-12-09T07:00:00Z"), at("2026-12-10T07:00:00Z"), THREAD, "prj_three");
   insertEvent.run("bxspan", THREAD, at("2026-12-10T07:00:00Z"), "transferred", facts({ thread: OPERATOR, project: null }));
@@ -142,13 +142,36 @@ test("the migration counts the transfers the box log already holds, with the giv
   const transfers = log.lives(0, Number.MAX_SAFE_INTEGER).transfers.map((each) => [each.box, each.holder, each.thread, each.project, each.at, each.way]);
   assert.deepEqual(transfers, [
     ["bxspan", "threads", THREAD, "prj_three", at("2026-12-10T07:00:00Z"), "threadToMachines"],
-    ["bxfern", "threads", THREAD, "prj_one", at("2026-12-11T08:17:00Z"), "threadToThread"],
+    ["bxgiven", "threads", THREAD, "prj_one", at("2026-12-11T08:30:00Z"), "threadToThread"],
   ]);
   after.close();
   const again = storage(folder);
   const reopened = openBoxFiles(again, { log: BOX_LOG_MIGRATIONS, history: [] });
   assert.equal(reopened.log.migrationsRun, 0);
   assert.equal(new BoxLogStore({ file: reopened.log }).lives(0, Number.MAX_SAFE_INTEGER).transfers.length, 2, "opening again adds none");
+});
+
+test("an install that had no box stats counts the transfers its box log holds when its first sweep backfills, and a transfer folded as it was written once (#1604)", () => {
+  const source = storage(tempDir("box-stats-transfers-backfill"));
+  const files = openBoxFiles(source, { log: BOX_LOG_MIGRATIONS, history: [] });
+  const db = source.handle();
+  const insertEvent = db.prepare("INSERT INTO boxlog.box_events (box, thread, name, at, kind, who, power, facts) VALUES (?, ?, 'amber-fox', ?, ?, 'command', ?, ?)");
+  insertEvent.run("bxold", THREAD, at("2026-12-08T09:00:00Z"), "made", "running", JSON.stringify({ ...FACTS }));
+  insertEvent.run("bxold", THREAD, at("2026-12-08T10:00:00Z"), "transferred", null, JSON.stringify({ thread: OTHER, project: "prj_two" }));
+  insertEvent.run("bxold", OTHER, at("2026-12-08T11:00:00Z"), "released", "none", null);
+  const clock = { now: at("2026-12-10T12:00:00Z") };
+  const log = new BoxLogStore({ file: files.log, now: () => clock.now, timeZone: () => "UTC" });
+  log.record(event("bxnew", at("2026-12-09T09:00:00Z"), "made", { power: "running", facts: { ...FACTS } }));
+  log.record(event("bxnew", at("2026-12-09T10:00:00Z"), "transferred", { facts: { thread: OPERATOR, project: null } }));
+  log.reconcile([], () => [], clock.now);
+  const transfers = () => log.lives(0, Number.MAX_SAFE_INTEGER).transfers.map((each) => [each.box, each.thread, each.project, each.way]);
+  const counted = [
+    ["bxold", THREAD, "prj_one", "threadToThread"],
+    ["bxnew", THREAD, "prj_one", "threadToMachines"],
+  ];
+  assert.deepEqual(transfers(), counted);
+  log.reconcile([], () => [], clock.now);
+  assert.deepEqual(transfers(), counted, "a later sweep adds none");
 });
 
 test("bb box stats shows transfers as a column and a line for each holder, and its JSON splits them three ways (#1604)", async () => {
@@ -161,6 +184,7 @@ test("bb box stats shows transfers as a column and a line for each holder, and i
   assert.match(text, /^Of the 2 transferred: 1 to another thread, 1 to your machines\.$/m);
   assert.match(text, /^Your machines\nMonth +Made +Failed +Transferred /m);
   assert.match(text, /^Of the 1 transferred: 1 to a thread\.$/m);
+  assert.match(text, /^Spares\nMonth +Made +Failed +Box hours +Most at once /m, "a spare is never handed on, so Spares have no Transferred column");
   const quietBut = world();
   quietBut.made("bxquiet", at("2026-11-02T09:00:00Z"), { thread: OPERATOR, project: null });
   quietBut.log.record(event("bxquiet", at("2026-11-02T10:00:00Z"), "stopped", { thread: OPERATOR, power: "stopped" }));

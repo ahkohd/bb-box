@@ -5,7 +5,7 @@ import { OPERATOR, SPARES } from "../core/boxes.ts";
 import { addDays, civilOf, dayKey, longDay, nextPeriod, parseDayKey, periodOf, type CivilDate, type PeriodUnit } from "../core/calendar.ts";
 import { formatMiB } from "../core/sizes.ts";
 import { heavierFirst, HOLDERS, statsReport, STATS_GROUPS, STATS_UNITS, type HolderStats, type StatsCost, type StatsFilters, type StatsGroup, type StatsGroupRow, type StatsLabels, type StatsPeriod, type StatsQuery, type StatsReport, type StatsTotals } from "../core/stats-report.ts";
-import { notKnownWords, transferParts, transferredCount } from "../core/stats-figures.ts";
+import { completeFromWords, givesTransfers, notKnownWords, transferParts, transferredCount } from "../core/stats-figures.ts";
 import { PRODUCT } from "../brand.ts";
 import type { BoxLogStore } from "./box-log-store.ts";
 import type { ProjectChoice } from "./config-edits.ts";
@@ -228,7 +228,6 @@ const HOLDER_TITLES: Readonly<Record<Holder, string>> = { threads: "Thread boxes
 const PERIOD_WORDS: Readonly<Record<PeriodUnit, string>> = { day: "Day", week: "Week", month: "Month", year: "Year" };
 const LEFT_OUT_WORDS: Readonly<Record<PeriodUnit, string>> = { day: "Days", week: "Weeks", month: "Months", year: "Years" };
 const GROUP_WORDS: Readonly<Record<StatsGroup, string>> = { os: "OS", kind: "kind", backend: "backend", project: "project", size: "size", thread: "thread", model: "model" };
-const COLUMNS = ["Made", "Failed", "Transferred", "Box hours", "Most at once", "Median ready (new, spare)", "Estimated cost"];
 
 const withoutYear = (day: CivilDate) => longDay(day).replace(/ \d+$/, "");
 
@@ -278,9 +277,24 @@ function readyCell(ready: StatsTotals["ready"]): string {
   return `${seconds(cold)}, ${seconds(spare)}`;
 }
 
-function cells(name: string, totals: StatsTotals): string[] {
-  const failed = totals.failed.acquires + totals.failed.starts + totals.failed.releases;
-  return [name, totals.made.toLocaleString("en-GB"), failed.toLocaleString("en-GB"), transferredCount(totals.transfers).toLocaleString("en-GB"), totals.boxHours.toLocaleString("en-GB", { maximumFractionDigits: 1, minimumFractionDigits: 1 }), totals.peak === null ? "not kept" : String(totals.peak), readyCell(totals.ready), costCell(totals.cost)];
+interface Column {
+  readonly heading: string;
+  readonly cell: (totals: StatsTotals) => string;
+  readonly shownFor?: (holder: Holder) => boolean;
+}
+
+const COLUMNS: readonly Column[] = [
+  { heading: "Made", cell: (totals) => totals.made.toLocaleString("en-GB") },
+  { heading: "Failed", cell: (totals) => (totals.failed.acquires + totals.failed.starts + totals.failed.releases).toLocaleString("en-GB") },
+  { heading: "Transferred", cell: (totals) => transferredCount(totals.transfers).toLocaleString("en-GB"), shownFor: givesTransfers },
+  { heading: "Box hours", cell: (totals) => totals.boxHours.toLocaleString("en-GB", { maximumFractionDigits: 1, minimumFractionDigits: 1 }) },
+  { heading: "Most at once", cell: (totals) => (totals.peak === null ? "not kept" : String(totals.peak)) },
+  { heading: "Median ready (new, spare)", cell: (totals) => readyCell(totals.ready) },
+  { heading: "Estimated cost", cell: (totals) => costCell(totals.cost) },
+];
+
+function columnsFor(holder: Holder): readonly Column[] {
+  return COLUMNS.filter((column) => column.shownFor?.(holder) ?? true);
 }
 
 function table(rows: readonly string[][]): string[] {
@@ -323,7 +337,9 @@ export function statsText(report: StatsReport): string {
   for (const holder of HOLDERS) {
     const stats = shown.find((each) => each.holder === holder);
     if (!stats) continue;
-    const rows = [[PERIOD_WORDS[report.by], ...COLUMNS]];
+    const columns = columnsFor(holder);
+    const cells = (name: string, totals: StatsTotals) => [name, ...columns.map((column) => column.cell(totals))];
+    const rows = [[PERIOD_WORDS[report.by], ...columns.map((column) => column.heading)]];
     for (const period of stats.periods) {
       if (quiet(period.totals)) {
         periodsLeftOut = true;
@@ -363,7 +379,7 @@ function historyLines(report: StatsReport): string[] {
   const { startsAt, completeFrom, livesFrom } = report.history;
   if (startsAt === null) return ["There is no history yet: no box has been made since box stats began."];
   const lines = [`History starts on ${longDay(civilOf(Date.parse(startsAt), report.timeZone))}.`];
-  if (completeFrom !== null) lines.push(`Counts are complete from ${longDay(civilOf(Date.parse(completeFrom), report.timeZone))}. Boxes released before then are not counted.`);
+  if (completeFrom !== null) lines.push(completeFromWords(longDay(civilOf(Date.parse(completeFrom), report.timeZone))));
   const notKnown = report.group && report.holders.some((holder) => (holder.groups ?? []).some((group) => group.key === null)) ? notKnownWords(report.group, completeFrom === null ? null : longDay(civilOf(Date.parse(completeFrom), report.timeZone))) : null;
   if (notKnown) lines.push(notKnown);
   const livesDay = livesFrom !== null ? parseDayKey(livesFrom) : null;

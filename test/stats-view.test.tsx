@@ -155,7 +155,7 @@ test("the Boxes page opens Stats at its route, with the thread boxes' totals as 
   expect(figure("Transferred")).toBe("Transferred32 to another thread, 1 to your machines");
   expect(screen.queryByRole("region", { name: "Estimated cost" })).toBeNull();
   expect(document.querySelector("[data-history-line]")!.textContent).toBe(
-    "History starts on 2 September 2026. Counts are complete from 20 November 2026. Boxes released before then are not counted. Acquires refused before a box was made are not counted. Days are in UTC.",
+    "History starts on 2 September 2026. Counts are complete from 20 November 2026. Before then, they count only the boxes the box log still held. Acquires refused before a box was made are not counted. Days are in UTC.",
   );
 });
 
@@ -242,7 +242,7 @@ test("under a table with a Not known row by OS, kind, backend or size, a line sa
   fireEvent.click(screen.getByRole("radio", { name: "Your machines" }));
   await waitFor(() => expect(document.querySelector("[data-not-known]")?.textContent).toBe('"Not known" counts boxes from before 20 November 2026 whose OS was not recorded.'));
   await choose("Group by", "Size");
-  await waitFor(() => expect(document.querySelector("[data-not-known]")?.textContent).toBe('"Not known" counts boxes from before 20 November 2026 whose size was not recorded.'));
+  await waitFor(() => expect(document.querySelector("[data-not-known]")?.textContent).toBe('"Not known" counts boxes whose size was not recorded: boxes from before 20 November 2026, and boxes whose record was rebuilt after it was lost.'));
   await choose("Group by", "Project");
   await waitFor(() => expect(screen.getByRole("heading", { name: "By project" })).toBeTruthy());
   expect(document.querySelector("[data-not-known]")).toBeNull();
@@ -257,6 +257,19 @@ test("a holder whose only figure is a transfer shows its figures, not the empty 
   await screen.findByRole("region", { name: "Boxes made" });
   fireEvent.click(screen.getByRole("radio", { name: "Your machines" }));
   expect(figure("Transferred")).toBe("Transferred11 to a thread");
+});
+
+test("Spares show no Transferred figure or column, as a spare is never handed on (#1604)", async () => {
+  page((ask) => {
+    const plain = answer(ask);
+    const made = totals({ made: 2, from: { cold: 2, spare: 0, warm: 0, fork: 0 }, boxHours: 3, peak: 2 });
+    return { ...plain, holders: plain.holders.map((each) => (each.holder === "spares" ? { ...each, totals: made, groups: [group("linux", "Linux", { made: 2, boxHours: 3, peak: 2 })] } : each)) };
+  });
+  await screen.findByRole("region", { name: "Boxes made" });
+  fireEvent.click(screen.getByRole("radio", { name: "Spares" }));
+  expect(figure("Boxes made")).toBe("Boxes made22 new");
+  expect(screen.queryByRole("region", { name: "Transferred" })).toBeNull();
+  await waitFor(() => expect(within(screen.getByRole("table")).getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(["OS", "Made", "Box hours", "Most at once", "Median ready", "Failed"]));
 });
 
 test("estimated cost shows as a figure, a column and a line only when the stats JSON has a cost (115)", async () => {

@@ -15,7 +15,7 @@ Open **Boxes** in BB's sidebar, then **Stats**. From the Box panel, choose **Box
 - The chart shows boxes made or box hours over time, each bar split by OS. Point at a bar, or tab to the chart and use the arrow keys, to read its numbers.
 - The table gives the same figures for each OS, or for each kind, backend, project, size, thread or model with **Group by**.
 - The line under the chart says where history starts and what is not counted.
-- Where the table has a "Not known" row by OS, kind, backend or size, a line under it says what it holds: boxes from before counts became complete whose OS, kind, backend or size was not recorded.
+- Where the table has a "Not known" row by OS, kind, backend or size, a line under it says what it holds: boxes from before counts became complete whose OS, kind, backend or size was not recorded. By size, it also holds boxes whose record was rebuilt after it was lost, as those records keep no size.
 
 ## What it shows
 
@@ -37,7 +37,7 @@ Each table has a row for each day, week, month or year, then a total for the dat
 | --- | --- |
 | Made | Boxes made, failed acquires included. An acquire refused before a box was recorded, such as when no backend had room, is not counted |
 | Failed | Acquires, starts and releases that failed |
-| Transferred | Boxes this holder handed to a thread or to your machines. A line under the table splits them by where they went |
+| Transferred | Boxes this holder handed to a thread or to your machines. A line under the table splits them by where they went. Spares have no Transferred column, as a spare is never handed on |
 | Box hours | Hours boxes ran |
 | Most at once | The most boxes running at the same moment |
 | Median ready (new, spare) | The median time to ready of new boxes, then of boxes claimed from a spare |
@@ -97,7 +97,7 @@ bb box stats --backend "Docker on build-1" --project "My project"
 The first time BB Box swept with box stats, it read the boxes it had then and what its box log still held. The last lines of the output say:
 
 - where history starts: the earliest box it knows of
-- from when counts are complete: boxes released before then are not counted
+- from when counts are complete: before then, they count only the boxes the box log still held
 
 A box that had already gone when box stats began has no backend in its record. Each sweep takes it from the box's events, where they name one backend that one backend in your settings has now. Its hours stay under "Not known" when:
 
@@ -113,7 +113,7 @@ Such a box has no OS or kind in its record either. Each sweep fills them from wh
 
 This reaches the boxes box stats already hold, and the months kept as totals, with no new backfill.
 
-Grouped by OS, kind, backend or size, the output says what "Not known" holds: boxes from before counts became complete whose OS, kind, backend or size was not recorded.
+Grouped by OS, kind, backend or size, the output says what "Not known" holds: boxes from before counts became complete whose OS, kind, backend or size was not recorded. By size, it also holds boxes whose record BB Box rebuilt after it was lost, as a rebuilt record keeps no size.
 
 `bb box doctor`'s "Box stats" line says how many box lives and box hours of the last 30 days have no known backend, and how many have no known OS, and says nothing when none have.
 

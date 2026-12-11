@@ -1,5 +1,5 @@
 import type { Holder } from "../core/box-stats.ts";
-import { notKnownWords, transferParts, transferredCount } from "../core/stats-figures.ts";
+import { completeFromWords, notKnownWords, transferParts, transferredCount } from "../core/stats-figures.ts";
 import type { StatsFilters, StatsGroup, StatsPeriod, StatsTotals } from "../core/stats-report.ts";
 import type { StatsAnswer } from "../plugin/stats.ts";
 
@@ -273,7 +273,7 @@ export function historyWords(answer: Pick<StatsAnswer, "history" | "timeZone">):
   if (startsAt === null) return [];
   const starts = dayKeyIn(startsAt, answer.timeZone);
   const lines = [`History starts on ${longDay(starts)}.`];
-  if (completeFrom !== null) lines.push(`Counts are complete from ${longDay(dayKeyIn(completeFrom, answer.timeZone))}. Boxes released before then are not counted.`);
+  if (completeFrom !== null) lines.push(completeFromWords(longDay(dayKeyIn(completeFrom, answer.timeZone))));
   if (livesFrom !== null && livesFrom > starts) lines.push(`Before ${longDay(livesFrom)}, stats are kept by month only.`);
   lines.push(`Acquires refused before a box was made are not counted. Days are in ${answer.timeZone}.`);
   return lines;

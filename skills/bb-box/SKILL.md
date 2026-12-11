@@ -685,9 +685,10 @@ agent mostly needs:
   for the thread or holder that made or claimed it: a transfer is not a made
   for the new holder. A transfer counts once, for the holder, thread and
   project that gave the box, as `threadToThread`, `threadToMachines` or
-  `machinesToThread` in each `transfers`. "Not known" in a group by OS,
-  kind, backend or size is boxes from before counts became complete whose
-  value was not recorded. Acquires refused before a box was recorded are not
+  `machinesToThread` in each `transfers`; spares never transfer. "Not
+  known" in a group by OS, kind, backend or size is boxes from before
+  counts became complete whose value was not recorded, and by size also
+  boxes whose record was rebuilt after it was lost. Acquires refused before a box was recorded are not
   counted. A backend, OS or project it does not know is refused, with the
   names it knows. The text leaves out empty periods and holders. The JSON
   keeps them, and with `--group` gives each holder's totals by group over

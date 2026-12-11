@@ -194,11 +194,21 @@ const TRANSFER_COLUMNS: Readonly<Record<TransferWay, string>> = {
   machinesToThread: "transfers_machines_to_thread",
 };
 
-const GIVER_PROJECT_IN_EVENTS = `(SELECT json_extract(p.facts, '$.project') FROM ${SCHEMA}.box_events AS p
-  WHERE p.box = e.box AND p.seq < e.seq AND p.kind IN ('made', 'transferred') AND json_valid(p.facts) AND json_extract(p.facts, '$.thread') = e.thread AND json_type(p.facts, '$.project') IS NOT NULL
-  ORDER BY p.seq DESC LIMIT 1)`;
+type TransferTable = "box_events" | "box_spans" | "box_lives" | "box_transfers";
 
-const GIVER_PROJECT_IN_SPANS = `(SELECT s.project FROM ${SCHEMA}.box_spans AS s WHERE s.life = l.id AND s.thread = e.thread AND s.started_at <= e.at ORDER BY s.started_at DESC, s.rowid DESC LIMIT 1)`;
+function transfersInLog(t: (name: TransferTable) => string): string {
+  const giverProjectInEvents = `(SELECT json_extract(p.facts, '$.project') FROM ${t("box_events")} AS p
+    WHERE p.box = e.box AND p.seq < e.seq AND p.kind IN ('made', 'transferred') AND json_valid(p.facts) AND json_extract(p.facts, '$.thread') = e.thread AND json_type(p.facts, '$.project') IS NOT NULL
+    ORDER BY p.seq DESC LIMIT 1)`;
+  const giverProjectInSpans = `(SELECT s.project FROM ${t("box_spans")} AS s WHERE s.life = l.id AND s.thread = e.thread AND s.started_at <= e.at ORDER BY s.started_at DESC, s.rowid DESC LIMIT 1)`;
+  return `INSERT INTO ${t("box_transfers")} (life, at, thread, project, to_thread)
+   SELECT l.id, e.at, e.thread, COALESCE(${giverProjectInEvents}, ${giverProjectInSpans}), json_extract(e.facts, '$.thread')
+   FROM ${t("box_events")} AS e JOIN ${t("box_lives")} AS l ON l.box = e.box
+   WHERE e.kind = 'transferred' AND json_valid(e.facts) AND json_type(e.facts, '$.thread') = 'text' AND length(CAST(json_extract(e.facts, '$.thread') AS BLOB)) <= ${SHORT_BYTES}
+     AND e.thread <> json_extract(e.facts, '$.thread') AND e.thread <> '${SPARES}' AND (l.folded_to IS NULL OR e.at >= l.folded_to)
+     AND NOT EXISTS (SELECT 1 FROM ${t("box_transfers")} AS counted WHERE counted.life = l.id AND counted.at = e.at AND counted.thread = e.thread)
+   ORDER BY e.seq`;
+}
 
 export const BOX_TRANSFERS_MIGRATION = [
   `CREATE TABLE ${SCHEMA}.box_transfers (
@@ -210,12 +220,7 @@ export const BOX_TRANSFERS_MIGRATION = [
   )`,
   `CREATE INDEX ${SCHEMA}.box_transfers_by_time ON box_transfers(at)`,
   ...Object.values(TRANSFER_COLUMNS).map((column) => `ALTER TABLE ${SCHEMA}.box_months ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`),
-  `INSERT INTO ${SCHEMA}.box_transfers (life, at, thread, project, to_thread)
-   SELECT l.id, e.at, e.thread, COALESCE(${GIVER_PROJECT_IN_EVENTS}, ${GIVER_PROJECT_IN_SPANS}), json_extract(e.facts, '$.thread')
-   FROM ${SCHEMA}.box_events AS e JOIN ${SCHEMA}.box_lives AS l ON l.box = e.box
-   WHERE e.kind = 'transferred' AND json_valid(e.facts) AND json_type(e.facts, '$.thread') = 'text' AND length(CAST(json_extract(e.facts, '$.thread') AS BLOB)) <= ${SHORT_BYTES}
-     AND e.thread <> json_extract(e.facts, '$.thread') AND e.thread <> '${SPARES}' AND (l.folded_to IS NULL OR e.at >= l.folded_to)
-   ORDER BY e.seq`,
+  transfersInLog((name) => `${SCHEMA}.${name}`),
 ].join(";\n");
 
 const ENDS_A_LIFE: ReadonlySet<string> = new Set<LifeEnd>(["released", "forgotten", "acquire-failed"]);
@@ -739,12 +744,13 @@ export class BoxStatsTables {
       }
     }
     const months = this.#t("box_months");
-    const untoldMonths = (db.prepare(`SELECT * FROM ${months} WHERE os = '' OR kind = ''`).all() as MonthDbRow[]).map(monthOf);
+    const untoldMonths = db.prepare(`SELECT * FROM ${months} WHERE os = '' OR kind = ''`).all() as MonthDbRow[];
     const forget = db.prepare(`DELETE FROM ${months} WHERE month = ? AND holder = ? AND os = ? AND kind = ? AND backend = ? AND size = ? AND project = ?`);
-    for (const row of untoldMonths) {
+    for (const stored of untoldMonths) {
+      const row = monthOf(stored);
       const told = toldOf(row, [], made);
       if (told.kind === row.kind && told.os === row.os) continue;
-      forget.run(...monthDbKey(row));
+      forget.run(stored.month, stored.holder, stored.os, stored.kind, stored.backend, stored.size, stored.project);
       this.#addMonth({ ...row, kind: short(told.kind), os: short(told.os) });
     }
   }
@@ -817,6 +823,7 @@ export class BoxStatsTables {
       if (life) this.#merge(life, record, oldBox);
       else this.#backfilled(record, releasedOf.get(box) ?? null, oldBox, now, box);
     }
+    db.prepare(transfersInLog((name) => this.#t(name))).run();
   }
 
   #merge(life: LifeRow, record: RecordSeen | null, old: OldBox | null): void {

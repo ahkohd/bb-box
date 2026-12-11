@@ -92,6 +92,17 @@ test("months kept as totals with no OS take it from the backend the same way, an
   assert.deepEqual(db.prepare("SELECT os, backend, made, box_ms, transfers_thread_to_thread AS moved, ready FROM boxlog.box_months ORDER BY backend, os").all(), rows, "a second reconcile changes nothing");
 });
 
+test("a month total whose stored size does not read back the same moves to its OS once, and does not grow on each sweep (#1604)", () => {
+  const { files, db } = stored();
+  db.prepare("INSERT INTO boxlog.box_months (month, holder, os, kind, backend, size, project, time_zone, made, box_ms) VALUES ('2025-01', 'threads', '', '', 'docker', 'odd', '', 'UTC', 2, ?)").run(3 * HOUR);
+  const log = new BoxLogStore({ file: files.log, now: () => 1_000 });
+  const totals = () => db.prepare("SELECT COUNT(*) AS rows, SUM(made) AS made, SUM(box_ms) AS ms, SUM(os = 'linux') AS linux FROM boxlog.box_months").get();
+  log.reconcile([], () => [], 1_000, new Set(), [], whatDriversMake());
+  assert.deepEqual(totals(), { rows: 1, made: 2, ms: 3 * HOUR, linux: 1 });
+  log.reconcile([], () => [], 1_000, new Set(), [], whatDriversMake());
+  assert.deepEqual(totals(), { rows: 1, made: 2, ms: 3 * HOUR, linux: 1 }, "a second reconcile changes nothing");
+});
+
 test("the Box stats check says how many lives with no known OS ran in the last 30 days, and for how many box hours (#1604)", () => {
   const now = 100 * DAY;
   const { files } = stored();
@@ -118,6 +129,8 @@ test("bb box stats grouped by OS, kind, backend or size says what Not known mean
   const words = async (group: string) => statsText(await boxStats(sources, { since: "all", by: "year", group }));
   assert.match(await words("os"), /^"Not known" counts boxes from before 1 January 1970 whose OS was not recorded\.$/m, "the backfill's mark, at 500 ms after the epoch, says when");
   assert.match(await words("backend"), /^"Not known" counts boxes from before .* whose backend was not recorded\.$/m);
+  assert.match(await words("os"), /^Counts are complete from 1 January 1970\. Before then, they count only the boxes the box log still held\.$/m, "the line above says what was counted before then");
+  assert.match(await words("size"), /^"Not known" counts boxes whose size was not recorded: boxes from before 1 January 1970, and boxes whose record was rebuilt after it was lost\.$/m, "a box made after the backfill can have no size");
   assert.doesNotMatch(await words("project"), /"Not known" counts/);
   const knownOnly = stored();
   const knownLog = new BoxLogStore({ file: knownOnly.files.log, now: () => now, timeZone: () => "UTC" });
