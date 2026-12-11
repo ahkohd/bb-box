@@ -276,7 +276,9 @@ doctor` names each one under "Coding agent tools". `bb box tools move <box>`
 installs the tools the box user lacks from the pins, removes the links or
 machine PATH entries that shadow them, and removes each old copy no program
 runs from. It keeps a tool already in its updater's layout, and stops
-nothing. `--check` says what it would do, `--machine` takes one of the
+nothing. On Linux it also moves a Pi from `~/.local` to npm's own folder,
+`~/.npm-global`, at its own version, and sets npm's prefix there, so BB
+counts Claude Code in `~/.local/bin` as its native install. `--check` says what it would do, `--machine` takes one of the
 person's machines, and `--all` takes every one of their Linux and Windows
 machines. Run it again to remove an old copy it left in use.
 
