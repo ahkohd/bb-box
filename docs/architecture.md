@@ -794,11 +794,12 @@ rebuilt each night. A project can add a script on top.
   older tool before the build takes the image's name. Windows images are
   not refreshed yet (#450). One run goes at a time, under the image lock
   in the plugin's storage: the run, the bb-box instance that runs it and
-  that instance's heartbeat, renewed every minute. BB loads a new instance
-  before it stops the old one, and storage refuses the old one once it has
-  stopped, so stopping releases the lock at once rather than when the run
-  next returns. A lock whose heartbeat is 5 minutes old is a run that
-  ended without finishing, and the next run takes it.
+  that instance's heartbeat, renewed every minute. Storage refuses an
+  instance once it has stopped, so a run that ends after that cannot
+  release the lock. Stopping therefore aborts the run, waits up to 5 s for
+  it to end, and then releases the lock itself if the run has not. A lock
+  whose heartbeat is 5 minutes old counts as ended, and the next run takes
+  it.
 - **Pins** (`src/backends/pin-files.ts`). Every file that pins Claude Code,
   Codex, pi, gh or Chrome, for Linux, Windows and macOS, is listed there
   with how to read and write its pins. `npm run pins` (`scripts/pins.ts`)

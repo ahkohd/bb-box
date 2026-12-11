@@ -16,6 +16,7 @@ import { compareVersions, FOLLOWED, resolveVersions, type Versions } from "../ba
 import { refreshImage, type RefreshResult } from "../core/refresh.ts";
 import { defaultSize, kindSizes } from "../core/sizes.ts";
 import type { ImageBakes } from "./bakes.ts";
+import { within } from "./drain.ts";
 
 /** The days after which a standard image is due (049): a week for Linux, a month for macOS and Windows. */
 import { PRODUCT } from "../brand.ts";
@@ -27,6 +28,7 @@ const NIGHTLY_WARN_DAYS = 8;
 const LOCK_BEAT_MS = 60_000;
 const MISSED_BEATS_BEFORE_A_LOCK_COUNTS_AS_ENDED = 5;
 const LOCK_STALE_MS = MISSED_BEATS_BEFORE_A_LOCK_COUNTS_AS_ENDED * LOCK_BEAT_MS;
+export const STOPPED_RUN_END_WAIT_MS = 5_000;
 const DAY_MS = 24 * 60 * 60_000;
 const DUE_EARLY_AS_A_NIGHTS_BUILD_ENDS_AFTER_ITS_RUN_STARTS_MS = 12 * 60 * 60_000;
 const STATE = "images/state/";
@@ -60,7 +62,7 @@ function lastBeat(lock: ImageLock): number {
   return lock.beat ?? lock.at;
 }
 
-function instanceWords(lock: ImageLock, whose: "this" | "another" | "a stopped"): string {
+function instanceWords(lock: ImageLock, whose: "this" | "another"): string {
   return `${whose} instance of ${PRODUCT}${lock.owner ? `, ${lock.owner},` : ""}`;
 }
 
@@ -475,9 +477,15 @@ export class ImageJobs {
 
   /** Stops a run: the image being refreshed fails, its old build stays, and no other starts. */
   async stop(): Promise<void> {
-    this.#running?.stop.abort(new Error(`${PRODUCT} is stopping.`));
+    const running = this.#running;
+    running?.stop.abort(new Error(`${PRODUCT} is stopping.`));
     this.#stopBeat();
+    if (running) await within(running.done.catch(() => null), STOPPED_RUN_END_WAIT_MS);
     await this.#release();
+  }
+
+  #whose(lock: ImageLock): "this" | "another" {
+    return lock.owner === this.#instance ? "this" : "another";
   }
 
   #heldElsewhere(lock: ImageLock): boolean {
@@ -524,7 +532,8 @@ export class ImageJobs {
     if (lock && this.#heldElsewhere(lock)) {
       return { ok: false, lines: [{ name: "images", outcome: "not started", detail: this.#refusal(lock) }], seconds: 0 };
     }
-    if (lock) say(`${lockRunWords(lock)} by ${instanceWords(lock, "a stopped")} held the image lock from ${utc(lock.at)}, and was last heard from at ${utc(lastBeat(lock))}. This run takes the lock.`);
+    if (signal.aborted) return { ok: false, lines: [{ name: "images", outcome: "not started", detail: "the run was stopped" }], seconds: 0 };
+    if (lock) say(`${lockRunWords(lock)} by ${instanceWords(lock, this.#whose(lock))} held the image lock from ${utc(lock.at)}, and was last heard from at ${utc(lastBeat(lock))}. This run takes the lock.`);
     await this.#deps.storage.set(LOCK, { at: started, owner: this.#instance, beat: started, ...(options.only ? { only: options.only } : {}), ...(options.image ? { image: options.image } : {}) } satisfies ImageLock);
     this.#startBeat();
     const lines: RunLine[] = [];
@@ -676,15 +685,13 @@ export class ImageJobs {
 
   #lockCheck(lock: ImageLock): DoctorCheck {
     const check = { id: "images.lock", name: "Image run lock" } as const;
+    const held = `${lockRunWords(lock)} by ${instanceWords(lock, this.#whose(lock))} has held it since ${utc(lock.at)}.`;
     const heard = `It was last heard from at ${utc(lastBeat(lock))}`;
-    if (lock.owner === this.#instance && this.#running) return { ...check, status: "ok", detail: `${lockRunWords(lock)} by ${instanceWords(lock, "this")} has held it since ${utc(lock.at)}.`, fix: null };
-    if (this.#heldElsewhere(lock)) return { ...check, status: "ok", detail: `${lockRunWords(lock)} by ${instanceWords(lock, "another")} has held it since ${utc(lock.at)}. ${heard}, so it still runs.`, fix: null };
-    return {
-      ...check,
-      status: "warn",
-      detail: `${lockRunWords(lock)} by ${instanceWords(lock, "a stopped")} has held it since ${utc(lock.at)}. ${heard}, so it ended without finishing. The next run starts at once and removes what it left.`,
-      fix: "Run bb box images refresh.",
-    };
+    const endsAt = utc(lastBeat(lock) + LOCK_STALE_MS);
+    if (lock.owner === this.#instance && this.#running) return { ...check, status: "ok", detail: held, fix: null };
+    if (this.#heldElsewhere(lock)) return { ...check, status: "ok", detail: `${held} ${heard}, and counts as ended if it is not heard from by ${endsAt}.`, fix: null };
+    const ended = lock.owner === this.#instance ? "That run has ended, but its lock stayed." : `${heard}, so it has counted as ended since ${endsAt}.`;
+    return { ...check, status: "warn", detail: `${held} ${ended} The next run takes the lock and removes the boxes that run left.`, fix: "Run bb box images refresh." };
   }
 
   /** The doctor's checks (049): "Nightly rebuilds", and each image whose last rebuild failed or waits for room. */

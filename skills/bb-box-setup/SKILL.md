@@ -264,12 +264,12 @@ in the image. A project's own image, a script run on the
 standard image, is in the `bb-box` skill, under "A project's image".
 
 One run of `bb box images refresh` goes at a time, under an image lock. A
-run is refused while another instance of BB Box's run holds the lock, and
+run is refused while a run in another instance of BB Box holds the lock, and
 says which run holds it, since when, and when that instance was last heard
 from. A lock that its instance has not renewed for 5 minutes counts as
 ended, and the next run takes it. Stopping or reloading BB Box ends its run
 and releases its lock. `bb box doctor`'s Image run lock line says who holds
-the lock and whether they are still heard from.
+the lock, when they were last heard from, and when the lock counts as ended.
 
 `bb box images versions` says what each tool's pin is for: the oldest
 version a Linux build takes, and the version Windows images and the pool's
