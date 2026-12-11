@@ -617,7 +617,101 @@ const HISTORY = [
   historyEvent(4, "snapshot-deleted", { is: "bb-box", why: "its keep ended" }, '"before-migration" (sn_4kq2m8): it freed 1.2 GB on pve'),
 ];
 
+const statsTotals = (patch = {}) => ({
+  made: 0,
+  from: { cold: 0, spare: 0, warm: 0, fork: 0 },
+  failed: { acquires: 0, starts: 0, releases: 0 },
+  boxHours: 0,
+  backfilledHours: 0,
+  unpricedHours: 0,
+  notBilledHours: 0,
+  peak: 0,
+  ready: {},
+  cost: [],
+  ...patch,
+});
+const usd = (amount) => [{ currency: "USD", amount, estimated: true }];
+const STATS_DAYS = Array.from({ length: 30 }, (_, index) => new Date(Date.UTC(2026, 10, 11 + index)).toISOString().slice(0, 10));
+const STATS_BACKENDS = [
+  { key: "hetzner:a", label: "Hetzner Cloud (a)", totals: statsTotals({ made: 41, from: { cold: 29, spare: 12, warm: 0, fork: 0 }, failed: { acquires: 2, starts: 0, releases: 0 }, boxHours: 212.4, peak: 6, ready: { cold: { count: 29, medianSeconds: 38.2, p90Seconds: 61 }, spare: { count: 12, medianSeconds: 0.41, p90Seconds: 0.6 } }, cost: usd(14.87) }) },
+  { key: "namespace:a", label: "Namespace (a)", totals: statsTotals({ made: 23, from: { cold: 23, spare: 0, warm: 0, fork: 0 }, failed: { acquires: 1, starts: 0, releases: 0 }, boxHours: 96.5, peak: 4, ready: { cold: { count: 23, medianSeconds: 12.6, p90Seconds: 20 } }, cost: usd(40.53) }) },
+  { key: "namespace:b", label: "Namespace (b)", totals: statsTotals({ made: 9, from: { cold: 9, spare: 0, warm: 0, fork: 0 }, boxHours: 31.2, peak: 2, ready: { cold: { count: 9, medianSeconds: 14.1, p90Seconds: 22 } }, cost: usd(13.1) }) },
+  { key: "proxmox-lxc", label: "Proxmox LXC on pve1", totals: statsTotals({ made: 118, from: { cold: 64, spare: 54, warm: 0, fork: 0 }, failed: { acquires: 3, starts: 1, releases: 0 }, boxHours: 640.8, peak: 11, ready: { cold: { count: 64, medianSeconds: 2.2, p90Seconds: 4 }, spare: { count: 54, medianSeconds: 0.18, p90Seconds: 0.3 } } }) },
+  { key: null, label: "Not known", totals: statsTotals({ made: 7, from: { cold: 7, spare: 0, warm: 0, fork: 0 }, boxHours: 18.3, peak: 2 }) },
+];
+const STATS_OS = [
+  { key: "linux", label: "Linux", totals: statsTotals({ made: 168, boxHours: 880.1, peak: 14, cost: usd(29.97) }) },
+  { key: "macos", label: "macOS", totals: statsTotals({ made: 30, boxHours: 119.1, peak: 4, cost: usd(38.53) }) },
+];
+const STATS_THREADS = statsTotals({ made: 198, from: { cold: 132, spare: 66, warm: 0, fork: 0 }, failed: { acquires: 6, starts: 1, releases: 0 }, boxHours: 999.2, peak: 15, ready: { cold: { count: 132, medianSeconds: 4.8, p90Seconds: 40 }, spare: { count: 66, medianSeconds: 0.2, p90Seconds: 0.5 } }, cost: usd(68.5) });
+const statsPeriods = () =>
+  STATS_DAYS.map((day, index) => {
+    const linux = index % 7 === 5 ? 0 : 4 + ((index * 5) % 9);
+    const macos = index % 3 === 0 ? 1 + (index % 4) : 0;
+    return {
+      start: day,
+      end: day,
+      totals: statsTotals({ made: linux + macos, boxHours: linux * 4.4 + macos * 4 }),
+      groups: [
+        ...(linux ? [{ key: "linux", label: "Linux", totals: statsTotals({ made: linux, boxHours: linux * 4.4 }) }] : []),
+        ...(macos ? [{ key: "macos", label: "macOS", totals: statsTotals({ made: macos, boxHours: macos * 4 }) }] : []),
+      ],
+    };
+  });
+const STATS_NOT_SHARED = [
+  { backend: "hetzner:a", label: "Hetzner Cloud (a)", currency: "USD", amount: 1.92 },
+  { backend: "namespace:a", label: "Namespace (a)", currency: "USD", amount: 0.36 },
+];
+const statsAnswer = (ask) => ({
+  from: STATS_DAYS[0],
+  to: STATS_DAYS.at(-1),
+  by: ask.by,
+  group: ask.group ?? null,
+  timeZone: "UTC",
+  filters: {},
+  filterLabels: {},
+  history: { startsAt: "2026-09-02T08:14:00Z", completeFrom: "2026-11-20T10:00:00Z", livesFrom: "2026-09-02" },
+  holders: [
+    { holder: "threads", totals: STATS_THREADS, allTime: STATS_THREADS, periods: statsPeriods(), groups: ask.group === "backend" ? STATS_BACKENDS : STATS_OS },
+    { holder: "machines", totals: statsTotals(), allTime: statsTotals(), periods: [], groups: [] },
+    { holder: "spares", totals: statsTotals({ peak: null }), allTime: statsTotals({ peak: null }), periods: [], groups: [] },
+  ],
+  peakAcrossHolders: [],
+  notShared: STATS_NOT_SHARED,
+  costEstimates: [],
+  choices: {
+    backends: STATS_BACKENDS.filter((each) => each.key).map((each) => ({ id: each.key, label: each.label })),
+    systems: STATS_OS.map((each) => ({ id: each.key, label: each.label })),
+    projects: [{ id: "proj_1", label: "Example" }],
+  },
+});
+const statsByBackend = (width, viewport) => ({
+  slot: "boxes-page",
+  width,
+  ...(width < 600 ? { height: 1560 } : {}),
+  ...(viewport ? { viewport } : {}),
+  props: { subPath: "stats" },
+  rpc: { ...rpc([]), stats: statsAnswer },
+  after: async () => {
+    await wait(600);
+    document.querySelector('[role="combobox"][aria-label="Group by"]')?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    await wait(300);
+    const option = [...document.querySelectorAll('[role="option"]')].find((each) => each.textContent.trim() === "Backend");
+    if (!option) throw new Error('No option "Backend"');
+    option.focus();
+    option.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await wait(600);
+    const scroller = document.querySelector("[data-stats]")?.parentElement;
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    await wait(200);
+  },
+});
+
 export const scenes = {
+  "stats-by-backend-panel": statsByBackend(360),
+  "stats-by-backend-narrow-window": statsByBackend(360, 392),
+  "stats-by-backend-page": statsByBackend(1000),
+  "stats-by-backend-edge": statsByBackend(716),
   "box-page-history": {
     slot: "boxes-page",
     width: 360,

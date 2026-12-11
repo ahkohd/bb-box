@@ -26,7 +26,7 @@ export const CHECKS = {
   "box-files": { name: "Files for every box", from: ["bb-box"], what: `The files ${PRODUCT} writes into each box as it joins BB, and whether the last write worked.` },
   "box-history": { name: "Box history's file", from: ["bb-box"], what: `Where ${PRODUCT} will keep each box's readings over time (069): box-history.db beside its database, attached with its own cap, or its database itself where BB's handle refused to attach the file.` },
   "box-log": { name: "Box log", from: ["bb-box"], what: `Where ${PRODUCT} keeps who stopped, started, resized and released each box (069): box-log.db beside its database, or its database itself where BB's handle refused to attach the file; and whether its writes failed.` },
-  "box-stats": { name: "Box stats", from: ["bb-box"], what: `The lives and running time of every box that box stats are made from (115), kept in box-log.db beside the box log's events: how many, since when counts are complete, and how many events stats missed.` },
+  "box-stats": { name: "Box stats", from: ["bb-box"], what: `The lives and running time of every box that box stats are made from (115), kept in box-log.db beside the box log's events: how many, since when counts are complete, how many events stats missed, and how many box lives and box hours of the last 30 days have no known backend.` },
   "snapshots": { name: "Snapshots' records", from: ["bb-box"], what: `Where ${PRODUCT} keeps its records of snapshots and their operations (070): snapshots.db beside its database, or its database itself where BB's handle refused to attach the file; and whether its writes failed. While it cannot write them, ${PRODUCT} takes and deletes no snapshots.` },
   "snapshots.locked.<box>": {
     name: "<box> locked",

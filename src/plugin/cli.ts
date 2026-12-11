@@ -483,7 +483,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             until: { type: "string", description: "The last day, as YYYY-MM-DD, on or after --since. Defaults to today. A week, month or year it cuts short counts only its days up to then." },
             by: { type: "enum", values: STATS_UNITS, description: "One row for each day, week, month or year. Defaults to day." },
             group: { type: "enum", values: STATS_GROUPS, description: "Split each row by OS, kind, backend, project, size, thread or the asking agent's model." },
-            backend: { type: "string", description: "Only boxes from this backend, by its name from bb box kinds, such as \"Docker on build-1\", or its ID. One box stats do not know is refused, with the names they know." },
+            backend: { type: "string", description: "Only boxes from this backend, by the name box stats print for it, such as \"Docker on build-1\" or \"Namespace (a)\", or by its ID. A name box stats do not know, or one two backends share, is refused, with the names to give instead." },
             os: { type: "string", description: "Only boxes of this OS: Linux, macOS, Windows, iOS or Android. Another is refused." },
             project: { type: "string", description: "Only boxes of this project, by its name or ID. One box stats do not know is refused, with the names they know." },
             ...jsonOption,
