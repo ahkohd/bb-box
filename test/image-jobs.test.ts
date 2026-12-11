@@ -426,15 +426,13 @@ test("a full run asked for during a BB update's run waits for it, then runs ever
 
 test("Rebuild now starts the night's refresh, shows it image by image with its build's step, and refuses a second while it runs", async () => {
   const lxc = backend("proxmox-lxc", [build("9100", "linux", record(10)), build("9101", "linux-desktop-cpu", record(10)), build("9102", "linux-desktop-wayland-cpu", record(1))]);
-  let open: () => void = () => {};
-  const held = new Promise<void>((resolve) => (open = resolve));
+  const gate = heldOpen();
   const changes = { count: 0 };
-  const { job } = jobs([lxc.backend], { gate: () => held, fail: ["9101"], changes });
+  const { job } = jobs([lxc.backend], { gate: gate.wait, fail: ["9101"], changes });
   assert.equal(job.progress(), null);
   assert.deepEqual(job.startNow(), { started: true, message: null });
-  let during = job.progress();
-  for (let wait = 0; wait < 50 && !during?.images[0]?.line; wait++) await new Promise((resolve) => setImmediate(resolve));
-  during = job.progress()!;
+  await building(gate, job.refreshAll());
+  const during = job.progress()!;
   assert.equal(during.ended, null);
   assert.deepEqual(
     during.images.map((image) => [image.name, image.state]),
@@ -447,7 +445,7 @@ test("Rebuild now starts the night's refresh, shows it image by image with its b
   assert.deepEqual(during.images[0]!.step, { at: 3, of: 9 });
   assert.equal(during.images[0]!.line, "#7 [linux 3/9] RUN apt-get install");
   assert.deepEqual(job.startNow(), { started: false, message: "A rebuild has gone on since 02:00 UTC, one image at a time. Start another once it ends." });
-  open();
+  gate.open();
   const result = await job.refreshAll();
   assert.equal(result.ok, false);
   const after = job.progress()!;
@@ -536,10 +534,25 @@ class ReloadedStorage implements BackendStorage {
   }
 }
 
-function heldOpen(): { held: Promise<void>; open: () => void } {
+function heldOpen(): { wait: () => Promise<void>; reached: Promise<void>; open: () => void } {
   let open: () => void = () => {};
+  let reach: () => void = () => {};
   const held = new Promise<void>((resolve) => (open = resolve));
-  return { held, open };
+  const reached = new Promise<void>((resolve) => (reach = resolve));
+  return {
+    wait: () => {
+      reach();
+      return held;
+    },
+    reached,
+    open,
+  };
+}
+
+async function building(gate: { reached: Promise<void> }, run: Promise<unknown>): Promise<void> {
+  let built = false;
+  await Promise.race([gate.reached.then(() => void (built = true)), run.then(() => undefined, () => undefined)]);
+  assert.ok(built, "the run ended before it built");
 }
 
 async function until(what: string, ready: () => boolean | Promise<boolean>): Promise<void> {
@@ -558,9 +571,10 @@ test("a reload mid-run: the stopped instance releases the image lock before BB t
   const old = new ReloadedStorage(shared);
   const gate = heldOpen();
   const clock = { now: NOW };
-  const before = jobs([lxc.backend], { storage: old, gate: () => gate.held, clock });
+  const before = jobs([lxc.backend], { storage: old, gate: gate.wait, clock });
   const run = before.job.refreshAll();
-  await until("the old instance's run holds the lock and builds", async () => before.refreshed.length === 1 && (await lockOf(shared)) !== undefined);
+  await building(gate, run);
+  assert.notEqual(await lockOf(shared), undefined, "the old instance's run holds the lock as it builds");
 
   await before.job.stop();
   old.poison();
@@ -601,10 +615,10 @@ test("a live run in another instance keeps the image lock with its heartbeat, so
   const clock = { now: NOW };
   const gate = heldOpen();
   t.after(gate.open);
-  const first = jobs([lxc.backend], { storage: shared, gate: () => gate.held, clock });
+  const first = jobs([lxc.backend], { storage: shared, gate: gate.wait, clock });
   const second = jobs([lxc.backend], { storage: shared, clock });
   const run = first.job.refreshAll();
-  await until("the first instance's run builds", () => first.refreshed.length === 1);
+  await building(gate, run);
   for (let minute = 1; minute <= 30; minute++) {
     clock.now += 60_000;
     t.mock.timers.tick(60_000);
@@ -624,13 +638,13 @@ test("a stopped run that ends after another instance took the image lock leaves 
   const shared = new MemoryStorage();
   const clock = { now: NOW };
   const [oldGate, newGate] = [heldOpen(), heldOpen()];
-  const before = jobs([lxc.backend], { storage: shared, gate: () => oldGate.held, clock });
-  const after = jobs([lxc.backend], { storage: shared, gate: () => newGate.held, clock });
+  const before = jobs([lxc.backend], { storage: shared, gate: oldGate.wait, clock });
+  const after = jobs([lxc.backend], { storage: shared, gate: newGate.wait, clock });
   const oldRun = before.job.refreshAll();
-  await until("the old run builds", () => before.refreshed.length === 1);
+  await building(oldGate, oldRun);
   await before.job.stop();
   const newRun = after.job.refreshAll();
-  await until("the new run builds", () => after.refreshed.length === 1);
+  await building(newGate, newRun);
   const taken = await lockOf(shared);
   oldGate.open();
   await oldRun;
@@ -645,12 +659,12 @@ test("the doctor says which run holds the image lock, since when, by which insta
   const shared = new MemoryStorage();
   const clock = { now: NOW };
   const gate = heldOpen();
-  const running = jobs([lxc.backend], { storage: shared, gate: () => gate.held, clock });
+  const running = jobs([lxc.backend], { storage: shared, gate: gate.wait, clock });
   const other = jobs([lxc.backend], { storage: shared, clock });
   const lockCheck = async (job: ImageJobs) => (await job.checks()).find((check) => check.id === "images.lock");
   assert.equal(await lockCheck(other.job), undefined, "no lock, no check");
   const run = running.job.refreshAll({ image: "proxmox-lxc/9100" });
-  await until("the run builds", () => running.refreshed.length === 1);
+  await building(gate, run);
   const owner = (await lockOf(shared))!.owner!;
   assert.deepEqual(await lockCheck(running.job), { id: "images.lock", name: "Image run lock", status: "ok", detail: `A rebuild of proxmox-lxc/9100 by this instance of BB Box, ${owner}, has held it since 2026-10-03 02:00:00 UTC.`, fix: null });
   assert.deepEqual(
