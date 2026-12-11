@@ -50,9 +50,9 @@ import {
   type BilledCharge,
   type BoxMeter,
 } from "../types.ts";
-import { Hetzner, HetznerError, type EurosBeforeVat, type HetznerFetch, type ServerType } from "./api.ts";
-import { HetznerHosts, IMAGE_BUILD_ROLE, serverNamePrefix, serverNamePrefixBeforeHz, type HostRecord } from "./hosts.ts";
-import { billedBetween, euros, serverAndIpv4, spentThisMonth, startOfMonthUtc, type BilledServer } from "./spend.ts";
+import { Hetzner, HetznerError, type EurosBeforeVat, type HetznerFetch, type HetznerImage, type HetznerPricing, type HetznerPrimaryIp, type HetznerServer, type HetznerVolume, type ServerType } from "./api.ts";
+import { HetznerHosts, IMAGE_BUILD_ROLE, LABEL, serverNamePrefix, serverNamePrefixBeforeHz, type HostRecord } from "./hosts.ts";
+import { billedBetween, billedThisMonth, euros, serverAndIpv4, spentThisMonth, startOfMonthUtc, type BilledServer } from "./spend.ts";
 import { PRODUCT } from "../../brand.ts";
 import { AccountLimit, refusedWords, type AccountLimitRefusal } from "./account-limit.ts";
 import { sizesCheck } from "../fit.ts";
@@ -573,6 +573,7 @@ export class HetznerBackend implements Backend {
     await this.#hostImages.reconcile((line) => this.#context.log?.(line), signal).catch((error) => this.#context.logError("reconcile host image snapshots", error));
     await this.#hostImages.builds.sweep(signal);
     await this.#removeFromTailnet("every one this install has no host for", signal);
+    await this.#labelOwnPrimaryIps(signal).catch((error) => this.#context.logError("label the primary IPs of this install's Hetzner Cloud servers", error));
     const idleMs = this.#config.idleMinutes * 60_000;
     for (const record of await this.hostRecords.records()) {
       if (record.state !== "ready" || this.hostRecords.isMakingInThisProcess(record.hostId)) continue;
@@ -656,6 +657,8 @@ export class HetznerBackend implements Backend {
       push("hetzner.hosts", "Hosts", "ok", `${lines.join("; ")}.`);
     }
 
+    await this.#resourceChecks(push, signal);
+
     const spent = await this.#spentThisMonth(signal).catch(() => null);
     if (spent !== null) {
       const limit = this.#config.monthlyLimitEurosBeforeVat;
@@ -677,6 +680,89 @@ export class HetznerBackend implements Backend {
 
     const failed = checks.find((each) => each.status === "fail");
     return { ok: !failed, summary: failed ? `${failed.name}: ${failed.detail}` : `${this.label}: ${live.length} host${live.length === 1 ? "" : "s"}`, checks, notes };
+  }
+
+  async #labelOwnPrimaryIps(signal?: AbortSignal): Promise<void> {
+    const install = this.hostRecords.installLabels;
+    const ours = new Map((await this.#api.servers(install, signal)).map((server) => [server.id, server]));
+    for (const ip of await this.#api.primaryIps({}, signal)) {
+      const owner = ip.assigneeId === null ? undefined : ours.get(ip.assigneeId);
+      if (!owner || ip.labels[LABEL.install] !== undefined) continue;
+      const ownerLabels = Object.fromEntries([LABEL.install, LABEL.host, LABEL.role].flatMap((key) => (owner.labels[key] === undefined ? [] : [[key, owner.labels[key]!]])));
+      await this.#api.setPrimaryIpLabels(ip.id, { ...ip.labels, ...ownerLabels }, signal);
+      this.#context.log?.(`Labelled primary IP ${ip.ip} of Hetzner Cloud server ${owner.name} with ${LABEL.install}=${this.#context.installId}, as ${PRODUCT} made it with the server.`);
+    }
+  }
+
+  async #resourceChecks(push: (id: CheckId, name: string, status: DoctorCheck["status"], detail: string, fix?: string | null) => void, signal?: AbortSignal): Promise<void> {
+    const install = this.hostRecords.installLabels;
+    let found: { servers: HetznerServer[]; ips: HetznerPrimaryIp[]; volumes: HetznerVolume[]; snapshots: HetznerImage[]; pricing: HetznerPricing | null };
+    try {
+      const [servers, ips, volumes, snapshots] = await Promise.all([this.#api.servers({}, signal), this.#api.primaryIps({}, signal), this.#api.volumes({}, signal), this.#api.snapshots(install, signal)]);
+      found = { servers, ips, volumes, snapshots, pricing: await this.#api.pricing(signal).catch(() => null) };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      push("hetzner.resources", RESOURCES_CHECK, "skipped", `Hetzner Cloud did not list the project's servers, primary IPs and volumes: ${message(error)}`);
+      push("hetzner.unlabelled", UNLABELLED_CHECK, "skipped", "Skipped until the project's resources can be listed.");
+      return;
+    }
+    const now = this.#now();
+    const isOurs = (labels: Readonly<Record<string, string>>) => labels[LABEL.install] === this.#context.installId;
+    const ourServers = new Map(found.servers.filter((server) => isOurs(server.labels)).map((server) => [server.id, server]));
+    const ipIsOurs = (ip: HetznerPrimaryIp) => isOurs(ip.labels) || (ip.assigneeId !== null && ourServers.has(ip.assigneeId));
+    const price = (byLocation: Readonly<Record<string, EurosBeforeVat>> | undefined, location: string) => byLocation?.[location] ?? null;
+    const serverPrice = (server: HetznerServer) => price(found.pricing?.serverTypes[server.serverType], server.location);
+    const ipPrice = (ip: HetznerPrimaryIp) => price(found.pricing?.primaryIps[ip.type], ip.location);
+    const volumePrice = (volume: HetznerVolume) => (found.pricing?.volumePerGBMonth != null ? volume.sizeGB * found.pricing.volumePerGBMonth : null);
+    const billed = (createdAtMs: number, each: EurosBeforeVat | null) => (each ? `${perHour(each.hourly)}, ${euros(billedThisMonth({ hostId: "", startedAtMs: createdAtMs, endedAtMs: null }, each, now))} so far this month` : "its price not known");
+    const serverWords = (server: HetznerServer) => `${server.name} (${server.serverType}${server.labels[LABEL.role] === IMAGE_BUILD_ROLE ? ", a host image build" : ""}), ${billed(server.createdAtMs, serverPrice(server))}`;
+    const ipWords = (ip: HetznerPrimaryIp) => {
+      const on = ip.assigneeId === null ? "on no server" : `on ${found.servers.find((server) => server.id === ip.assigneeId)?.name ?? `server ${ip.assigneeId}`}`;
+      return `${ip.ip} (${ip.type === "ipv4" ? "IPv4" : "IPv6"}, ${on}), ${billed(ip.createdAtMs, ipPrice(ip))}`;
+    };
+    const volumeWords = (volume: HetznerVolume) => {
+      const monthly = volumePrice(volume);
+      return `${volume.name} (${volume.sizeGB} GB), ${monthly === null ? "its price not known" : `about ${euros(monthly)} a month`}`;
+    };
+    const snapshotWords = (snapshot: HetznerImage) => {
+      const perGB = found.pricing?.imagePerGBMonth ?? null;
+      const size = snapshot.compressedSizeGB;
+      return `${snapshot.id} (${size === null ? "size not known yet" : `${size.toFixed(1)} GB`}), ${size === null || perGB === null ? "its price not known" : `about ${euros(size * perGB)} a month`}`;
+    };
+    const group = (what: string, items: readonly string[]) => `${what}: ${items.length ? items.join("; ") : "none"}.`;
+    const ourIps = found.ips.filter(ipIsOurs);
+    const ourVolumes = found.volumes.filter((volume) => isOurs(volume.labels));
+    const hourly = [...ourServers.values()].reduce((sum, server) => sum + (serverPrice(server)?.hourly ?? 0), 0) + ourIps.reduce((sum, ip) => sum + (ipPrice(ip)?.hourly ?? 0), 0);
+    push(
+      "hetzner.resources",
+      RESOURCES_CHECK,
+      "ok",
+      [
+        group("Servers", [...ourServers.values()].map(serverWords)),
+        group("Primary IPs", ourIps.map(ipWords)),
+        group("Volumes", ourVolumes.map(volumeWords)),
+        group("Snapshots", found.snapshots.map(snapshotWords)),
+        `Its servers and primary IPs cost ${perHour(hourly)} now.`,
+      ].join(" "),
+    );
+    const labelled = (labels: Readonly<Record<string, string>>) => labels[LABEL.install] !== undefined;
+    const age = (createdAtMs: number) => `made ${new Date(createdAtMs).toISOString()}, ${ageWords(now - createdAtMs)} ago`;
+    const unlabelled = [
+      ...found.servers.filter((server) => !labelled(server.labels)).map((server) => `${server.name}, a ${server.serverType} server ${age(server.createdAtMs)}, ${billed(server.createdAtMs, serverPrice(server))}`),
+      ...found.ips.filter((ip) => !labelled(ip.labels) && !ipIsOurs(ip)).map((ip) => `${ip.name || ip.ip}, a primary ${ip.type === "ipv4" ? "IPv4" : "IPv6"} address ${ip.ip} ${ip.assigneeId === null ? "on no server" : `on ${found.servers.find((server) => server.id === ip.assigneeId)?.name ?? `server ${ip.assigneeId}`}`}, ${age(ip.createdAtMs)}, ${billed(ip.createdAtMs, ipPrice(ip))}`),
+      ...found.volumes.filter((volume) => !labelled(volume.labels)).map((volume) => `${volume.name}, a ${volume.sizeGB} GB volume ${age(volume.createdAtMs)}, ${volumePrice(volume) === null ? "its price not known" : `about ${euros(volumePrice(volume)!)} a month`}`),
+    ];
+    if (!unlabelled.length) {
+      push("hetzner.unlabelled", UNLABELLED_CHECK, "ok", `Every server, primary IP and volume in the project carries a ${LABEL.install} label.`);
+      return;
+    }
+    push(
+      "hetzner.unlabelled",
+      UNLABELLED_CHECK,
+      "warn",
+      `${unlabelled.join("; ")}. ${unlabelled.length === 1 ? "It carries" : "They carry"} no ${LABEL.install} label, so ${PRODUCT} cannot tell whether ${unlabelled.length === 1 ? "it is" : "they are"} yours. ${PRODUCT} never deletes ${unlabelled.length === 1 ? "it" : "them"}.`,
+      "Check each in Hetzner's Console, and delete any you do not need.",
+    );
   }
 
   async #accountLimitCheck(push: (id: CheckId, name: string, status: DoctorCheck["status"], detail: string, fix?: string | null) => void): Promise<void> {
@@ -1331,6 +1417,19 @@ export class HetznerBackend implements Backend {
       if (each && (each.endedAtMs ?? goneAtMs) < before) await this.#context.storage.delete(key);
     }
   }
+}
+
+const RESOURCES_CHECK = "What this install has";
+const UNLABELLED_CHECK = "Resources with no label";
+
+function perHour(amount: number): string {
+  return `EUR ${amount.toFixed(4)} an hour`;
+}
+
+function ageWords(ms: number): string {
+  const hours = Math.floor(ms / 3_600_000);
+  if (hours < 48) return `${hours} hour${hours === 1 ? "" : "s"}`;
+  return `${Math.floor(hours / 24)} days`;
 }
 
 function coolingDownWords(refusal: AccountLimitRefusal): string {

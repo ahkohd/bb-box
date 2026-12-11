@@ -24,7 +24,7 @@ A box's own snapshots are different: they stay on its host's disk and cost nothi
 
 Building the host image takes 10 to 30 minutes on a server of its own, or about 13 minutes for the Arm one, which costs one hour of that server. BB Box builds a new one each week, when BB updates its app, or when BB Box's image scripts change, but only while Hetzner boxes are in use or wanted:
 
-- A host of that architecture runs, or a box of it was asked for in the last 3 days. The first box asked for after a quiet spell starts the build at BB Box's next check, usually within 10 minutes.
+- A host of that architecture runs, or a box of it was asked for in the last 3 days. The first box asked for after a quiet spell starts the build at BB Box's next check, within about 3 minutes.
 - Hetzner has not refused a server for the account's limit in the cool-down before. See [Hetzner's limit on vCPUs](#hetzners-limit-on-vcpus).
 - The last 3 builds did not all fail. After 3 failures in a row, no build starts until BB Box's image scripts, BB's app or the backend's settings change, or a box is asked for after the last failure.
 
@@ -148,12 +148,15 @@ See [Snapshots](snapshots.md#hetzner-cloud-and-namespace) for the rest.
 
 ## Check that nothing is left running
 
-BB Box labels everything it makes in the project with `bbbox-install=` and this install's ID. `bb box install-id` shows the ID.
+BB Box labels everything it makes in the project with `bbbox-install=` and this install's ID: its servers, host image build servers among them, the primary IP addresses Hetzner makes with each server, its snapshots, its SSH key and its firewall. It makes no volumes. Hetzner cannot label a server's primary IPs as it makes them, so BB Box labels them just after. At each check it also labels any primary IP on one of its servers that has no label, such as one made before BB Box labelled them. `bb box install-id` shows the ID.
+
+`bb box doctor` lists what the install has, under **What this install has**: each server, primary IP, volume and snapshot with its label, with what it costs an hour and so far this month, or a month for volumes and snapshots. Under **Resources with no label**, it warns of any server, primary IP or volume in the project with no `bbbox-install` label, with its name, age and cost. BB Box cannot tell whether such a thing is yours, so it never deletes it. Delete in Hetzner's Console any you do not need.
 
 In Hetzner's Console, the project's **Servers** should list only the hosts that `bb box doctor` shows under **Hosts**, and, while a host image is built, a server with the label `bbbox-role=image-build`. With Hetzner's command line, `hcloud`:
 
 ```sh
 hcloud server list -l bbbox-install=<install ID>
+hcloud primary-ip list -l bbbox-install=<install ID>
 ```
 
 BB Box checks every few minutes. It deletes:

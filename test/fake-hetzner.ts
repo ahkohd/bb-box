@@ -23,6 +23,29 @@ export interface FakeServer {
   sshKeys: number[];
   firewalls: number[];
   ipv4: string | null;
+  primaryIps: number[];
+}
+
+export interface FakePrimaryIp {
+  id: number;
+  name: string;
+  ip: string;
+  type: "ipv4" | "ipv6";
+  location: string;
+  created: string;
+  labels: Record<string, string>;
+  assigneeId: number | null;
+  autoDelete: boolean;
+}
+
+export interface FakeVolume {
+  id: number;
+  name: string;
+  size: number;
+  location: string;
+  created: string;
+  labels: Record<string, string>;
+  serverId: number | null;
 }
 
 interface FakeAction {
@@ -65,6 +88,8 @@ export class FakeHetzner {
   readonly firewalls = new Map<number, Labelled & { rules: unknown[] }>();
   readonly images = new Map<number, FakeImage>();
   readonly actions = new Map<number, FakeAction>();
+  readonly primaryIps = new Map<number, FakePrimaryIp>();
+  readonly volumes = new Map<number, FakeVolume>();
   readonly calls: FakeHetznerCall[] = [];
   pollsUntilCreatedServerRuns = 2;
   pollsUntilOtherActionsFinish = 1;
@@ -87,6 +112,26 @@ export class FakeHetzner {
 
   get now(): number {
     return this.#clock;
+  }
+
+  addServer(made: Omit<FakeServer, "id" | "created" | "sshKeys" | "firewalls" | "primaryIps" | "image" | "status"> & { createdAtMs?: number }): FakeServer {
+    const id = this.#id();
+    const server: FakeServer = { status: "running", image: 1, sshKeys: [], firewalls: [], primaryIps: [], ...made, id, created: this.#iso(made.createdAtMs) };
+    this.servers.set(id, server);
+    return server;
+  }
+
+  addPrimaryIp(made: Omit<FakePrimaryIp, "id" | "created" | "autoDelete"> & { createdAtMs?: number; autoDelete?: boolean }): FakePrimaryIp {
+    const ip: FakePrimaryIp = { autoDelete: false, ...made, id: this.#id(), created: this.#iso(made.createdAtMs) };
+    this.primaryIps.set(ip.id, ip);
+    if (ip.assigneeId !== null) this.servers.get(ip.assigneeId)?.primaryIps.push(ip.id);
+    return ip;
+  }
+
+  addVolume(made: Omit<FakeVolume, "id" | "created"> & { createdAtMs?: number }): FakeVolume {
+    const volume: FakeVolume = { ...made, id: this.#id(), created: this.#iso(made.createdAtMs) };
+    this.volumes.set(volume.id, volume);
+    return volume;
   }
 
   readonly fetch: HetznerFetch = async (url, init) => {
@@ -137,7 +182,14 @@ export class FakeHetzner {
       }
       if (method === "DELETE") {
         found.status = "deleting";
-        const action = this.#action("delete_server", this.pollsUntilOtherActionsFinish, () => this.servers.delete(found.id));
+        const action = this.#action("delete_server", this.pollsUntilOtherActionsFinish, () => {
+          this.servers.delete(found.id);
+          for (const id of found.primaryIps) {
+            const ip = this.primaryIps.get(id);
+            if (ip?.autoDelete) this.primaryIps.delete(id);
+            else if (ip) ip.assigneeId = null;
+          }
+        });
         return this.#ok({ action: this.#actionJson(action) });
       }
     }
@@ -190,6 +242,23 @@ export class FakeHetzner {
       }
       return this.#labelled(call, this.firewalls, "firewall", (input) => ({ rules: (input.rules as unknown[]) ?? [] }));
     }
+    if (method === "GET" && path === "/primary_ips") {
+      const all = [...this.primaryIps.values()].filter((each) => selectorMatches(each.labels, query.label_selector));
+      return this.#page(all.map((each) => this.#primaryIp(each)), "primary_ips", query);
+    }
+    if ((match = /^\/primary_ips\/(\d+)$/.exec(path))) {
+      const found = this.primaryIps.get(Number(match[1]));
+      if (!found) return this.#failure(404, "not_found", "primary ip not found");
+      if (method === "GET") return this.#ok({ primary_ip: this.#primaryIp(found) });
+      if (method === "PUT") {
+        if (body?.labels) found.labels = { ...(body.labels as Record<string, string>) };
+        return this.#ok({ primary_ip: this.#primaryIp(found) });
+      }
+    }
+    if (method === "GET" && path === "/volumes") {
+      const all = [...this.volumes.values()].filter((each) => selectorMatches(each.labels, query.label_selector));
+      return this.#page(all.map((each) => this.#volume(each)), "volumes", query);
+    }
     if (method === "GET" && path === "/images") {
       const all = [...this.images.values()].filter((each) => (query.type === undefined || query.type === "snapshot") && selectorMatches(each.labels, query.label_selector));
       return this.#page(all.map((each) => this.#image(each)), "images", query);
@@ -222,6 +291,8 @@ export class FakeHetzner {
           currency: "EUR",
           vat_rate: "19.00",
           server_types: FAKE_SERVER_TYPES.map((each, index) => ({ id: index + 1, name: each.name, prices: FAKE_LOCATIONS.map((location) => this.#price(location, each)) })),
+          image: { price_per_gb_month: { net: "0.0119000000", gross: "0.0141610000" } },
+          volume: { price_per_gb_month: { net: "0.0440000000", gross: "0.0523600000" } },
           primary_ips: [
             { type: "ipv4", prices: FAKE_LOCATIONS.map((location) => ({ location, price_hourly: { net: "0.0008000000", gross: "0.0009520000" }, price_monthly: { net: "0.5000000000", gross: "0.5950000000" } })) },
             { type: "ipv6", prices: FAKE_LOCATIONS.map((location) => ({ location, price_hourly: { net: "0.0000000000", gross: "0.0000000000" }, price_monthly: { net: "0.0000000000", gross: "0.0000000000" } })) },
@@ -252,6 +323,7 @@ export class FakeHetzner {
     const firewalls = ((body.firewalls as { firewall: number }[] | undefined) ?? []).map((each) => each.firewall);
     for (const id of firewalls) if (!this.firewalls.has(id)) return this.#failure(400, "invalid_input", "firewall not found");
     const id = this.#id();
+    const publicNet = body.public_net as { enable_ipv4?: boolean; enable_ipv6?: boolean } | undefined;
     const made: FakeServer = {
       id,
       name,
@@ -264,9 +336,13 @@ export class FakeHetzner {
       userData: typeof body.user_data === "string" ? body.user_data : undefined,
       sshKeys: ((body.ssh_keys as string[] | undefined) ?? []).map(Number),
       firewalls,
-      ipv4: (body.public_net as { enable_ipv4?: boolean } | undefined)?.enable_ipv4 === false ? null : `203.0.113.${(id % 250) + 1}`,
+      ipv4: publicNet?.enable_ipv4 === false ? null : `203.0.113.${(id % 250) + 1}`,
+      primaryIps: [],
     };
     this.servers.set(id, made);
+    const madeWith = (type: "ipv4" | "ipv6", ip: string) => this.addPrimaryIp({ name: `primary_ip-${id}-${type}`, ip, type, location, labels: {}, assigneeId: id, autoDelete: true, createdAtMs: this.#clock });
+    if (made.ipv4) madeWith("ipv4", made.ipv4);
+    if (publicNet?.enable_ipv6 !== false) madeWith("ipv6", `2001:db8:${id.toString(16)}::/64`);
     const action = this.#action("create_server", this.pollsUntilCreatedServerRuns, () => {
       if (this.servers.has(id)) made.status = "running";
       this.#creatingAction.delete(id);
@@ -317,11 +393,29 @@ export class FakeHetzner {
       status: each.status,
       created: each.created,
       labels: each.labels,
-      public_net: { ipv4: each.ipv4 ? { ip: each.ipv4 } : null, ipv6: { ip: `2001:db8:${each.id.toString(16)}::/64` } },
+      public_net: this.#publicNet(each),
       server_type: { name: type.name, cores: type.cores, memory: type.memory, disk: type.disk },
       datacenter: { name: `${each.location}-dc3`, location: { name: each.location } },
       image: each.image === null ? null : { id: each.image },
     };
+  }
+
+  #publicNet(each: FakeServer): Record<string, unknown> {
+    const ofType = (type: "ipv4" | "ipv6") => each.primaryIps.map((id) => this.primaryIps.get(id)).find((ip) => ip?.type === type);
+    const ipv4 = ofType("ipv4");
+    const ipv6 = ofType("ipv6");
+    return {
+      ipv4: each.ipv4 ? { ip: each.ipv4, ...(ipv4 ? { id: ipv4.id } : {}) } : null,
+      ipv6: { ip: `2001:db8:${each.id.toString(16)}::/64`, ...(ipv6 ? { id: ipv6.id } : {}) },
+    };
+  }
+
+  #primaryIp(each: FakePrimaryIp): Record<string, unknown> {
+    return { id: each.id, name: each.name, ip: each.ip, type: each.type, created: each.created, labels: each.labels, location: { name: each.location }, assignee_id: each.assigneeId, assignee_type: each.assigneeId === null ? "unassigned" : "server", auto_delete: each.autoDelete };
+  }
+
+  #volume(each: FakeVolume): Record<string, unknown> {
+    return { id: each.id, name: each.name, size: each.size, created: each.created, labels: each.labels, location: { name: each.location }, server: each.serverId, assignee: each.serverId === null ? null : { id: each.serverId, type: "server" } };
   }
 
   #image(each: FakeImage): Record<string, unknown> {
@@ -367,8 +461,8 @@ export class FakeHetzner {
     return ++this.#nextId;
   }
 
-  #iso(): string {
-    return new Date(this.#clock).toISOString().replace(/\.\d{3}Z$/, "+00:00");
+  #iso(atMs = this.#clock): string {
+    return new Date(atMs).toISOString().replace(/\.\d{3}Z$/, "+00:00");
   }
 
   #headers(extra: Record<string, string> = {}): Record<string, string> {

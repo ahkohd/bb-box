@@ -43,6 +43,10 @@ grep '^HCLOUD_TOKEN=' "$BB_THREAD_STORAGE/bb-box.env" | \
   check fails with Hetzner's words.
 - A box larger than one host of the server type holds is refused at once,
   naming the largest. Choose a larger `server-type` to offer larger boxes.
+- bb-box labels its servers, their primary IPs and its snapshots with
+  `bbbox-install`. The doctor lists them with their cost, and warns of any
+  server, primary IP or volume in the project with no such label, which
+  bb-box never deletes.
 - Prove it with `bb box acquire linux --on hetzner`, then release it. The
   host stays for `idle-minutes`, and is billed by the started hour.
 

@@ -122,3 +122,4 @@ which records still stand as written. The current design as a whole is in
 | [115](115-box-stats-come-from-a-lasting-roll-up-of-the-box-log.md) | Box stats come from a lasting roll-up of the box log | Accepted; extends 069 and 111; first build in [115 results](115-results.md) |
 | [116](116-failed-and-gone-boxes-go-an-hour-after-they-end.md) | Failed and gone boxes go an hour after they end | Accepted; extends 069 and 115 |
 | [117](117-hetzner-cloud-backs-off-at-the-account-limit-and-builds-host-images-only-when-wanted.md) | Hetzner Cloud backs off at the account's limit and builds host images only when wanted | Accepted; extends 055 |
+| [118](118-hetzner-cloud-labels-all-it-makes-and-reports-what-carries-no-label.md) | Hetzner Cloud labels all it makes and reports what carries no label | Accepted; extends 055 and 117 |

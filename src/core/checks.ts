@@ -184,6 +184,8 @@ export const CHECKS = {
   "hetzner.arm-sizes": { name: "Room for each Arm kind", from: ["hetzner"], what: "A host of the Arm server type holds a box of each Arm kind at its default size." },
   "hetzner.arm-image": { name: "Arm host image", from: ["hetzner"], what: "The snapshot new Arm hosts start from: its age, the snapshots kept and their cost, and the last build." },
   "hetzner.hosts": { name: "Hosts", from: ["hetzner"], what: `Each host ${PRODUCT} made: its state, age, boxes and cost this month.` },
+  "hetzner.resources": { name: "What this install has", from: ["hetzner"], what: `Every server, primary IP, volume and snapshot in the project with this install's bbbox-install label, with its cost: by the hour and so far this month for servers and primary IPs, by the month for volumes and snapshots.` },
+  "hetzner.unlabelled": { name: "Resources with no label", from: ["hetzner"], what: `Any server, primary IP or volume in the project with no bbbox-install label, with its name, age and cost. ${PRODUCT} cannot tell whether it is the person's own, so it warns, and never deletes it.` },
   "hetzner.spend": { name: "This month's spend", from: ["hetzner"], what: "What the hosts cost this month before VAT, against the monthly limit." },
   "hetzner.host.<host>": { name: "Docker on <host>", from: ["hetzner"], what: "A host's Docker, as the Docker backend's checks find it." },
   "hetzner.snapshots.<host>": { name: "Snapshots on <host>", from: ["hetzner"], what: "On a host where a box took snapshots: Docker's snapshot lines for that host, with how full its disk is, and that Keep is off as a release deletes them." },

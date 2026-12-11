@@ -192,6 +192,7 @@ export class HetznerHosts {
         await this.#accountLimit?.made();
         record = { ...record, serverId: server.server.id, ipv4: server.server.ipv4, ipv6: server.server.ipv6 };
         await this.#save(record);
+        for (const id of server.server.primaryIpIds) await this.#api.setPrimaryIpLabels(id, this.labelsOf(record.hostId), signal);
         for (const action of server.startActions) await this.#api.waitAction(action, signal);
         const running = await this.#api.waitUntilRunning(server.server.id, signal);
         record = { ...record, state: "ready", ipv4: running.ipv4, ipv6: running.ipv6 };
@@ -289,8 +290,12 @@ export class HetznerHosts {
     return servers.filter((server) => records.get(server.labels[LABEL.host] ?? "")?.serverName !== server.name);
   }
 
+  labelsOf(hostId: string): Labels {
+    return { ...this.installLabels, [LABEL.host]: hostId, [LABEL.role]: this.#role };
+  }
+
   async #createOrFindServer(record: HostRecord, spec: HostSpec, signal?: AbortSignal): Promise<{ server: HetznerServer; startActions: number[] }> {
-    const labels = { ...this.installLabels, [LABEL.host]: record.hostId, [LABEL.role]: this.#role, [LABEL.image]: spec.imageLabel };
+    const labels = { ...this.labelsOf(record.hostId), [LABEL.image]: spec.imageLabel };
     try {
       return await this.#api.createServer(
         {

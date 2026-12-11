@@ -186,6 +186,8 @@ What `bb box doctor`, and each backend's check on the settings page, can report,
 | `hetzner.arm-sizes` | Room for each Arm kind | A host of the Arm server type holds a box of each Arm kind at its default size. |
 | `hetzner.arm-image` | Arm host image | The snapshot new Arm hosts start from: its age, the snapshots kept and their cost, and the last build. |
 | `hetzner.hosts` | Hosts | Each host BB Box made: its state, age, boxes and cost this month. |
+| `hetzner.resources` | What this install has | Every server, primary IP, volume and snapshot in the project with this install's bbbox-install label, with its cost: by the hour and so far this month for servers and primary IPs, by the month for volumes and snapshots. |
+| `hetzner.unlabelled` | Resources with no label | Any server, primary IP or volume in the project with no bbbox-install label, with its name, age and cost. BB Box cannot tell whether it is the person's own, so it warns, and never deletes it. |
 | `hetzner.spend` | This month's spend | What the hosts cost this month before VAT, against the monthly limit. |
 | `hetzner.host.<host>` | Docker on &lt;host> | A host's Docker, as the Docker backend's checks find it. |
 | `hetzner.snapshots.<host>` | Snapshots on &lt;host> | On a host where a box took snapshots: Docker's snapshot lines for that host, with how full its disk is, and that Keep is off as a release deletes them. |

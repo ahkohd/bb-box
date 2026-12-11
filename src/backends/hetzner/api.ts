@@ -96,6 +96,35 @@ export interface HetznerServer {
   readonly serverType: string;
   readonly location: string;
   readonly imageId: number | null;
+  readonly primaryIpIds: readonly number[];
+}
+
+export interface HetznerPrimaryIp {
+  readonly id: number;
+  readonly name: string;
+  readonly ip: string;
+  readonly type: "ipv4" | "ipv6";
+  readonly location: string;
+  readonly createdAtMs: number;
+  readonly labels: Labels;
+  readonly assigneeId: number | null;
+}
+
+export interface HetznerVolume {
+  readonly id: number;
+  readonly name: string;
+  readonly sizeGB: number;
+  readonly location: string;
+  readonly createdAtMs: number;
+  readonly labels: Labels;
+  readonly serverId: number | null;
+}
+
+export interface HetznerPricing {
+  readonly serverTypes: Readonly<Record<string, Readonly<Record<string, EurosBeforeVat>>>>;
+  readonly primaryIps: Readonly<Record<string, Readonly<Record<string, EurosBeforeVat>>>>;
+  readonly imagePerGBMonth: number | null;
+  readonly volumePerGBMonth: number | null;
 }
 
 export interface HetznerAction {
@@ -170,6 +199,7 @@ export function selectorMatchingAll(labels: Labels): string {
   return Object.entries(labels).map(([key, value]) => `${key}=${value}`).join(",");
 }
 
+
 export class Hetzner {
   readonly #base: string;
   readonly #auth: string;
@@ -200,6 +230,18 @@ export class Hetzner {
 
   async servers(labels: Labels, signal?: AbortSignal): Promise<HetznerServer[]> {
     return (await this.#list("/servers", "servers", { label_selector: selectorMatchingAll(labels) }, signal)).map(server);
+  }
+
+  async primaryIps(labels: Labels, signal?: AbortSignal): Promise<HetznerPrimaryIp[]> {
+    return (await this.#list("/primary_ips", "primary_ips", { label_selector: selectorMatchingAll(labels) }, signal)).map(primaryIp);
+  }
+
+  async setPrimaryIpLabels(id: number, labels: Labels, signal?: AbortSignal): Promise<void> {
+    await this.#request("PUT", `/primary_ips/${id}`, { labels }, signal);
+  }
+
+  async volumes(labels: Labels, signal?: AbortSignal): Promise<HetznerVolume[]> {
+    return (await this.#list("/volumes", "volumes", { label_selector: selectorMatchingAll(labels) }, signal)).map(volume);
   }
 
   async serverNamed(name: string, signal?: AbortSignal): Promise<HetznerServer | null> {
@@ -351,6 +393,18 @@ export class Hetzner {
     return { server: eurosBeforeVat(serverPrice), ipv4: ipv4Price ? eurosBeforeVat(ipv4Price) : { hourly: 0, monthly: 0 } };
   }
 
+  async pricing(signal?: AbortSignal): Promise<HetznerPricing> {
+    const data = await this.#request<Json>("GET", "/pricing", undefined, signal);
+    const pricing = (data.pricing ?? {}) as Json;
+    const byLocation = (prices: unknown) => Object.fromEntries(((prices as Json[] | undefined) ?? []).map((each) => [String(each.location), eurosBeforeVat(each)]));
+    const byName = (entries: unknown, key: string) => Object.fromEntries(((entries as Json[] | undefined) ?? []).map((each) => [String(each[key]), byLocation(each.prices)]));
+    const perGBMonth = (entry: unknown) => {
+      const net = Number((((entry ?? {}) as Json).price_per_gb_month as Json | undefined)?.net);
+      return Number.isFinite(net) ? net : null;
+    };
+    return { serverTypes: byName(pricing.server_types, "name"), primaryIps: byName(pricing.primary_ips, "type"), imagePerGBMonth: perGBMonth(pricing.image), volumePerGBMonth: perGBMonth(pricing.volume) };
+  }
+
   async #list(path: string, key: string, query: Record<string, string>, signal?: AbortSignal): Promise<Json[]> {
     const all: Json[] = [];
     for (let page: number | null = 1; page !== null; ) {
@@ -443,6 +497,7 @@ function server(data: Json): HetznerServer {
   const type = (data.server_type ?? {}) as Json;
   const location = (((data.datacenter ?? {}) as Json).location ?? data.location ?? {}) as Json;
   const imageId = (data.image as Json | null | undefined)?.id;
+  const primaryIpIds = [net.ipv4, net.ipv6].map((each) => (each as Json | null | undefined)?.id).filter((id): id is number => typeof id === "number");
   return {
     id: Number(data.id),
     name: String(data.name ?? ""),
@@ -454,6 +509,36 @@ function server(data: Json): HetznerServer {
     serverType: String(type.name ?? ""),
     location: String(location.name ?? ""),
     imageId: typeof imageId === "number" ? imageId : null,
+    primaryIpIds,
+  };
+}
+
+function primaryIp(data: Json): HetznerPrimaryIp {
+  const location = (((data.datacenter ?? {}) as Json).location ?? data.location ?? {}) as Json;
+  return {
+    id: Number(data.id),
+    name: String(data.name ?? ""),
+    ip: String(data.ip ?? ""),
+    type: data.type === "ipv6" ? "ipv6" : "ipv4",
+    location: String(location.name ?? ""),
+    createdAtMs: time(data.created),
+    labels: labelsOf(data.labels),
+    assigneeId: typeof data.assignee_id === "number" ? data.assignee_id : null,
+  };
+}
+
+function volume(data: Json): HetznerVolume {
+  const location = (data.location ?? {}) as Json;
+  const assignee = (data.assignee ?? null) as Json | null;
+  const serverId = typeof assignee?.id === "number" ? assignee.id : typeof data.server === "number" ? data.server : null;
+  return {
+    id: Number(data.id),
+    name: String(data.name ?? ""),
+    sizeGB: Number(data.size ?? 0),
+    location: String(location.name ?? ""),
+    createdAtMs: time(data.created),
+    labels: labelsOf(data.labels),
+    serverId,
   };
 }
 
