@@ -1087,7 +1087,7 @@ test("a single build stopped by a stop or reload records no failure, and the com
   assert.deepEqual(await job.failures(), []);
 });
 
-test("a single build whose command ends says it stopped as the command ended", async () => {
+test("a single build whose command ends, as with Ctrl-C, records no failure, and says it stopped as the command ended", async () => {
   const gate = heldOpen({ endsOnStop: true });
   const { job } = jobs([aSingleBuild().backend], { gate: gate.wait, refreshEndsOnStop: true });
   const command = new AbortController();
@@ -1095,6 +1095,7 @@ test("a single build whose command ends says it stopped as the command ended", a
   await building(gate, single);
   command.abort();
   assert.equal(singleBuildText("proxmox-lxc/9100", await single), "stopped in 5 s, as the command ended: proxmox-lxc/9100 keeps its build");
+  assert.deepEqual(await job.failures(), []);
 });
 
 test("Rebuild now and Try again refuse while another instance holds the image lock, and say which run holds it", async () => {
