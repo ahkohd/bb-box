@@ -638,23 +638,28 @@ test("an agent holding one of the user's machines is told to ask the user before
   await app.boxes.update(held, () => ({ usersMachine: true }));
   const warning = /It is one of the user's machines\. Releasing it deletes it and its disk, so ask the user before you release it\./;
 
+  const configuration = JSON.stringify(await harness.behavior.resolveAgentConfiguration({ threadId: THREAD, projectId: PROJECT } as never));
+  assert.match(configuration, /one of the user's machines transferred to the thread, which only the user releases/);
+  assert.match(configuration, /Refused for one of the user's machines transferred to this thread: ask the user\./);
+  assert.doesNotMatch(configuration, /transfer it back|goes back with box_transfer|back with box_transfer/);
+
   const status = text(await tool("box_status", { box: held.name }));
   assert.match(status, warning);
-  assert.match(status, /transfer it back with box_transfer, to "machines"/);
+  assert.doesNotMatch(status, /box_transfer|transfer it back/);
   assert.doesNotMatch(status, /Call box_release/);
 
   const refused = await tool("box_release", { box: held.name });
   assert.ok(isError(refused), text(refused));
   assert.match(text(refused), new RegExp(`Box ${held.name} is one of the user's machines, transferred to this thread\\. Releasing it deletes it and its disk, so box_release does not release it: ask the user, who can release it from the Boxes page\\.`));
-  assert.doesNotMatch(text(refused), /its owner releases or stops it|bb box release/);
+  assert.doesNotMatch(text(refused), /its owner releases or stops it|bb box release|box_transfer|transfer it back/);
   assert.equal((await app.boxes.find(held.id))?.state, "ready", "the box is not released");
 
   const stopped = text(await tool("box_stop", { box: held.name }));
   assert.match(stopped, warning);
-  assert.doesNotMatch(stopped, /box_release if you do not/);
+  assert.doesNotMatch(stopped, /box_release if you do not|box_transfer|transfer it back/);
   const stoppedStatus = text(await tool("box_status", { box: held.name }));
   assert.match(stoppedStatus, warning);
-  assert.match(stoppedStatus, /transfer it back with box_transfer, to "machines"/);
+  assert.doesNotMatch(stoppedStatus, /box_transfer|transfer it back/);
 
   await app.boxes.update(held, () => ({ state: "failed", error: "It broke." }));
   const failedStatus = text(await tool("box_status", { box: held.name }));

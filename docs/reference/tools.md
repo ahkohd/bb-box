@@ -185,7 +185,7 @@ Record a desktop box's screen, to show your work in the thread as a short video 
 
 ## box_release
 
-Release a box you no longer need. Its disk and everything on it are deleted. Copy out anything you want to keep first. Refused for one of the user's machines transferred to this thread: ask the user, or transfer it back with box_transfer.
+Release a box you no longer need. Its disk and everything on it are deleted. Copy out anything you want to keep first. Refused for one of the user's machines transferred to this thread: ask the user.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
