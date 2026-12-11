@@ -848,15 +848,12 @@ export const USERS_MACHINE_WARNING = `It is one of the user's machines. Releasin
 
 export const ASK_TO_RELEASE_USERS_MACHINE = `It is one of the user's machines, so ask the user to release it.`;
 
-export const GIVE_BACK_USERS_MACHINE = `When this thread is done with it, transfer it back with box_transfer, to "machines".`;
-
 function isDead(box: Pick<BoxRecord, "state">): boolean {
   return box.state === "failed" || box.state === "gone";
 }
 
-export function usersMachineRefusal(box: Pick<BoxRecord, "name" | "state">): BoxError {
-  const refused = `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it deletes it and its disk, so box_release does not release it: ask the user, who can release it from the Boxes page.`;
-  const words = isDead(box) ? refused : `${refused} ${GIVE_BACK_USERS_MACHINE}`;
+export function usersMachineRefusal(box: Pick<BoxRecord, "name">): BoxError {
+  const words = `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it deletes it and its disk, so box_release does not release it: ask the user, who can release it from the Boxes page.`;
   return new BoxError("not_owner", words, words);
 }
 
