@@ -62,9 +62,11 @@ The text's last lines say:
 - how many box hours were not billed, such as on a free trial
 - the charges not shared to any box, by backend and currency
 
+Charges not shared to any box, such as an image build's host hours, belong to no holder, so the holder tables never count them. Grouped by backend, they get a table of their own after the holder tables: each period, with a line for each backend under it, then a total. A backend's cost in the holder tables and its line in this table make up its estimated bill for the period. The table replaces the last line on these charges. The panel shows them under the table by backend, for the dates it shows, whichever holder you choose.
+
 Snapshot storage is not in the cost: the snapshot ledger shows it.
 
-In the JSON, each `totals` has `cost`, a list of `{ "currency", "amount", "estimated" }`, `unpricedHours` and `notBilledHours`. The report has `notShared`, the charges of no box by backend and currency, and `costEstimates`, each backend's words on what its cost leaves out.
+In the JSON, each `totals` has `cost`, a list of `{ "currency", "amount", "estimated" }`, `unpricedHours` and `notBilledHours`. The report has `notShared`, the charges of no box by backend and currency, and `costEstimates`, each backend's words on what its cost leaves out. Grouped by backend, it also has `notSharedPeriods`: for each period, its `start` and `end`, the charges of no box in it as `cost`, and `groups`, each backend's `key`, `label` and `cost`.
 
 ## Choosing what to see
 
@@ -81,6 +83,7 @@ bb box stats --backend "Docker on build-1" --project "My project"
 - `--by` takes day, week, month or year.
 - `--group` splits each row by OS, kind, backend, project, size, thread or the asking agent's model. Threads are shown by their titles, and your machines as "Your machines".
 - `--backend`, `--os` and `--project` keep only those boxes. Give a backend by its name, as `bb box kinds` shows it, or its ID, and a project by its name or ID. A name box stats do not know is refused, and the error lists the names they know, so you can type it again.
+- Box stats name a backend as its boxes and `bb box kinds` do, such as "Proxmox LXC on build-1". Where two backends have the same name, such as two Namespace accounts, each is followed by the part of its ID after the colon, such as "Namespace (a)" for `namespace:a`. Where that part does not tell them apart, each is followed by its whole ID. This holds in the tables, the cost lines, the JSON and the panel's filters. `--backend` takes that name and the ID.
 - `--json` gives the numbers for scripts, with every period, empty ones too. With `--group`, each holder also has `groups`: the totals of each group over all the dates. `choices` lists the backends, OSes and projects box stats know, with their IDs and names, which the panel's filters offer. Each period has a `start` and an `end`, the first and last days it covers. The JSON keeps the IDs of backends, projects and threads, with their names beside them: `label` on each group, and `filterLabels` for the filters. The [command-line reference](../reference/cli.md#bb-box-stats) lists every option.
 
 ## Where history starts
@@ -89,6 +92,12 @@ The first time BB Box swept with box stats, it read the boxes it had then and wh
 
 - where history starts: the earliest box it knows of
 - from when counts are complete: boxes released before then are not counted
+
+A box that had already gone when box stats began has no backend in its record. Each sweep takes it from the box's events, where they name one backend that one backend in your settings has now. Its hours stay under "Not known" when:
+
+- its events name no backend, or a name two backends share
+- a backend in your settings is not fully set up, or its settings are wrong: no box of that type, such as any Namespace box, gets a backend until you fix it
+- the name its backend gives boxes has changed, such as a Docker host renamed in BB: its events carry the old name, which no backend gives now
 
 ## How long the detail is kept
 

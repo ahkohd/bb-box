@@ -4,7 +4,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import type { Holder } from "../core/box-stats.ts";
-import type { StatsFilters, StatsGroup, StatsGroupRow, StatsTotals } from "../core/stats-report.ts";
+import type { NotSharedCharge, StatsFilters, StatsGroup, StatsGroupRow, StatsTotals } from "../core/stats-report.ts";
 import type { Contract } from "../plugin/contract.ts";
 import type { StatsAnswer, StatsChoice } from "../plugin/stats.ts";
 import { CHART_COLOURS, CHART_TONES } from "./activity.tsx";
@@ -32,6 +32,8 @@ import {
   measureOf,
   measureWords,
   MEASURES,
+  NOT_SHARED_TITLE,
+  NOT_SHARED_WORDS,
   originWords,
   peakWords,
   periodTick,
@@ -255,7 +257,29 @@ function ChartCard({ answer, holder, span, measure, onMeasure, history }: { answ
   );
 }
 
-function GroupTable({ rows, group, onGroup, withCost, reading }: { rows: readonly StatsGroupRow[]; group: StatsGroup; onGroup: (group: StatsGroup) => void; withCost: boolean; reading: boolean }) {
+function NotSharedCharges({ charges }: { charges: readonly NotSharedCharge[] }) {
+  const backends = [...new Map(charges.map((charge) => [charge.backend, charge.label]))].map(([backend, label]) => ({
+    backend,
+    label,
+    cost: charges.filter((charge) => charge.backend === backend).map((charge) => ({ currency: charge.currency, amount: charge.amount, estimated: true })),
+  }));
+  return (
+    <div data-not-shared className="border-t border-border px-4 py-2 text-xs">
+      <h3 className="text-xs font-normal text-foreground">{NOT_SHARED_TITLE}</h3>
+      <p className="mt-0.5 text-subtle-foreground">{NOT_SHARED_WORDS}</p>
+      <dl className="mt-1.5 space-y-1">
+        {backends.map((each) => (
+          <div key={each.backend} className="flex flex-wrap justify-between gap-x-3">
+            <dt className="min-w-0 break-words text-foreground">{each.label}</dt>
+            <dd className="ml-auto tabular-nums text-foreground">{costWords(each.cost)}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+}
+
+function GroupTable({ rows, group, onGroup, withCost, reading, notShared }: { rows: readonly StatsGroupRow[]; group: StatsGroup; onGroup: (group: StatsGroup) => void; withCost: boolean; reading: boolean; notShared: readonly NotSharedCharge[] }) {
   const columns = ["Made", "Box hours", "Most at once", "Median ready", "Failed", ...(withCost ? ["Cost"] : [])];
   const cells = (totals: StatsTotals) => [countWords(totals.made), hoursWords(totals.boxHours), peakWords(totals.peak), readyCell(totals), countWords(failedCount(totals)), ...(withCost ? [costWords(totals.cost) ?? "-"] : [])];
   return (
@@ -310,6 +334,7 @@ function GroupTable({ rows, group, onGroup, withCost, reading }: { rows: readonl
       ) : (
         <p className="px-4 py-3 text-xs text-subtle-foreground">No boxes in these dates.</p>
       )}
+      {group === "backend" && notShared.length ? <NotSharedCharges charges={notShared} /> : null}
     </section>
   );
 }
@@ -379,7 +404,7 @@ export function StatsView() {
         <>
           <Figures totals={stats.totals} />
           <ChartCard answer={answer} holder={holder} span={span} measure={measure} onMeasure={setMeasure} history={history} />
-          {table.error ? <LoadFailed what="The table" error={table.error} onRetry={table.retry} /> : <GroupTable rows={tableRows} group={group} onGroup={setGroup} withCost={withCost} reading={table.reading} />}
+          {table.error ? <LoadFailed what="The table" error={table.error} onRetry={table.retry} /> : <GroupTable rows={tableRows} group={group} onGroup={setGroup} withCost={withCost} reading={table.reading} notShared={table.answer?.notShared ?? []} />}
         </>
       )}
     </div>

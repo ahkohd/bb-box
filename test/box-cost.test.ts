@@ -165,6 +165,46 @@ test("a day's shared charges are shared among that day's boxes of the backend by
   assert.equal(eur(w.threads()), 1.2, "copying a day again replaces it");
 });
 
+test("grouped by backend, each period lists the charges not shared to any box whose day falls in it, by backend, apart from the holders, whose totals stay as they are (118)", async () => {
+  const w = world();
+  const start = at("2026-12-01T00:00:00Z");
+  w.made("bxone", start + 8 * HOUR, { backend: "hetzner", price: null });
+  w.released("bxone", start + 11 * HOUR);
+  hetznerDay(w, "2026-11-30", [{ amount: 0.5, currency: "EUR", sharedAmongTheDaysBoxes: false }]);
+  hetznerDay(w, "2026-12-01", [
+    { amount: 1.8, currency: "EUR", sharedAmongTheDaysBoxes: true },
+    { amount: 0.84, currency: "EUR", sharedAmongTheDaysBoxes: false },
+  ]);
+  hetznerDay(w, "2026-12-02", [{ amount: 1, currency: "EUR", sharedAmongTheDaysBoxes: true }]);
+  const days = { from: day("2026-11-30"), to: day("2026-12-02"), by: "day" as const };
+  const byBackend = w.report({ ...days, group: "backend" });
+  const euros = (amount: number) => [{ currency: "EUR", amount, estimated: true }];
+  assert.deepEqual(byBackend.notSharedPeriods, [
+    { start: "2026-11-30", end: "2026-11-30", cost: euros(0.5), groups: [{ key: "hetzner", label: "Hetzner Cloud", cost: euros(0.5) }] },
+    { start: "2026-12-01", end: "2026-12-01", cost: euros(0.84), groups: [{ key: "hetzner", label: "Hetzner Cloud", cost: euros(0.84) }] },
+    { start: "2026-12-02", end: "2026-12-02", cost: euros(1), groups: [{ key: "hetzner", label: "Hetzner Cloud", cost: euros(1) }] },
+  ], "each day's charges no box carries, the shared EUR 1.00 of a day with no boxes too");
+  const ungrouped = w.report(days);
+  assert.deepEqual(byBackend.holders.map((holder) => holder.totals), ungrouped.holders.map((holder) => holder.totals), "the holders' totals are as they are without the group");
+  assert.deepEqual(eur(byBackend.holders[0]!.totals), 1.8, "thread boxes carry only the shared charge of a day with their box");
+  assert.equal(ungrouped.notSharedPeriods, undefined, "only grouped by backend");
+
+  const text = statsText(byBackend);
+  assert.match(text, /\nCharges not shared to any box\nDay +Estimated cost\n30 November 2026 +EUR 0\.50\n {2}Hetzner Cloud +EUR 0\.50\n1 December 2026 +EUR 0\.84\n {2}Hetzner Cloud +EUR 0\.84\n2 December 2026 +EUR 1\.00\n {2}Hetzner Cloud +EUR 1\.00\nTotal +EUR 2\.34\n/);
+  assert.doesNotMatch(text, /Charges not shared to any box: /, "the table replaces the line");
+  assert.match(statsText(w.report({ ...days, group: "os" })), /Charges not shared to any box: Hetzner Cloud EUR 2\.34\./, "other groups keep the line");
+  assert.doesNotMatch(statsText(w.report({ ...days, group: "os" })), /\nCharges not shared to any box\n/);
+});
+
+test("a backend that is off with no lives but with charges not shared is named in their table by its name, not its ID (118)", async () => {
+  const w = world();
+  hetznerDay(w, "2026-12-01", [{ amount: 0.84, currency: "EUR", sharedAmongTheDaysBoxes: false }]);
+  const sources = { boxLog: w.log, backends: () => [{ id: "hetzner", label: "Hetzner Cloud", state: "off" }], projects: async () => [], now: () => w.clock.now };
+  const report = await boxStats(sources, { since: "2026-12-01", until: "2026-12-01", group: "backend" });
+  assert.deepEqual(report.notSharedPeriods?.[0]?.groups.map((group) => group.label), ["Hetzner Cloud"]);
+  assert.match(statsText(report), /\n {2}Hetzner Cloud +EUR 0\.84\n/);
+});
+
 test("the month fold keeps cost: priced hours, shared charges and charges not shared count the same before and after (115)", () => {
   const w = world();
   const start = at("2025-01-10T00:00:00Z");

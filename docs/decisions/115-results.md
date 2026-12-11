@@ -476,3 +476,71 @@ name changed to "build-1" on the page.
   gives.
 - A fresh BB has Docker only, so the real run shows one OS. The tests cover
   a bar of two.
+
+## Backend names
+
+Fixed on 11 December 2026, from issue #1571.
+
+### What was wrong
+
+- Most box hours were under "Not known" by backend. The backfill takes a
+  life's backend only from its box record, so a box that had already gone
+  when box stats first ran had none. On one install, 299 of 398 lives had
+  no backend. 160 of them had events that named one backend, and those held
+  almost all the hours under "Not known".
+- Stats named a backend by its name in settings, such as "Namespace",
+  rather than the name its boxes carry, such as "Namespace (example)". Several
+  Namespace accounts showed as several rows called "Namespace", with a cost
+  line each that read the same.
+
+### What changed
+
+- **A backend from the box's events.** Each sweep's reconcile gives a life
+  with no backend the backend its events name, where they name exactly one,
+  and exactly one backend in settings could give that name, a built one.
+  That name is the one a backend gives its boxes, the name `bb box kinds`
+  shows. A backend in settings that is not built could give any name that
+  starts with its driver's name. A life whose events name none, two, an
+  unknown one or one two backends could give keeps no backend. Kind and OS
+  stay unknown. It runs on every reconcile, so it reaches lives already
+  backfilled, and changes nothing when run again.
+- **Backends named as their boxes name them,** in the tables, the JSON,
+  `choices`, the cost lines and the charges not shared. Two backends whose
+  names read the same, in any case, are each followed by the part of their
+  ID after the colon, as the settings page tells them apart, such as
+  "Namespace (a)" for `namespace:a`. Where that does not tell them apart,
+  each is followed by its whole ID. `--backend` takes that name and the ID,
+  and refuses the shared name, listing the names it takes.
+
+### What it cannot fill
+
+- A backend whose boxes' name changed, such as a Docker host renamed in BB
+  or a Proxmox backend moved to another node, leaves its older lives under
+  "Not known". Their events carry the old name, which no backend gives now.
+- A backend removed from settings cannot be seen, so another backend in
+  settings that gives its boxes the same name can take its lives with no
+  backend. [Decision 118](118-charges-not-shared-to-any-box-are-shown-by-backend-apart-from-the-holders.md#backends-for-lives-with-none)
+  says why that is unlikely.
+- A life that gets a backend that bills has its stretches with no price
+  counted as unpriced hours, as any other life on that backend.
+
+### Tests
+
+`test/box-stats.test.ts`, `test/box-stats-report.test.ts` and a test in
+`test/plugin.test.ts` run against the fakes. A script on the test box made
+each of these 8 reverts on its own, and a test failed each time:
+
+- no backend taken from events; a shared name taken; two names taken; a
+  life with a backend changed
+- the sweep matching backends by their names in settings; stats printing
+  names from settings
+- names that clash not told apart; names that differ only in case not told
+  apart
+
+A later round added 4 more, and a test failed for each:
+
+- the store not counting a backend in settings that is not built
+- the sweep passing only built backends
+- names that clash followed by their whole IDs, not the part after the
+  colon
+- the part after the colon used where it reads as another backend's name

@@ -119,6 +119,7 @@ which records still stand as written. The current design as a whole is in
 | [112](112-an-image-is-due-12-hours-before-its-interval-ends.md) | An image is due 12 hours before its interval ends | Accepted; partly supersedes 049 |
 | [113](113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md) | Harness CLIs are installed under the box user in their updaters' own layouts | Accepted; extends 049 and 054 |
 | [114](114-a-boat-sandbox-that-failed-reads-as-stopped.md) | A boat.dev sandbox that failed reads as stopped | Accepted; supersedes 068's `unknown` power for boat's `error` state |
-| [115](115-box-stats-come-from-a-lasting-roll-up-of-the-box-log.md) | Box stats come from a lasting roll-up of the box log | Accepted; extends 069 and 111; first build in [115 results](115-results.md) |
+| [115](115-box-stats-come-from-a-lasting-roll-up-of-the-box-log.md) | Box stats come from a lasting roll-up of the box log | Accepted; extends 069 and 111; extended by 118; first build in [115 results](115-results.md) |
 | [116](116-failed-and-gone-boxes-go-an-hour-after-they-end.md) | Failed and gone boxes go an hour after they end | Accepted; extends 069 and 115 |
 | [117](117-a-refreshed-windows-image-removes-superseded-components.md) | A refreshed Windows image removes superseded components | Accepted; extends 054 |
+| [118](118-charges-not-shared-to-any-box-are-shown-by-backend-apart-from-the-holders.md) | Charges not shared to any box are shown by backend, apart from the holders | Accepted; extends 115; built in [118 results](118-results.md) |

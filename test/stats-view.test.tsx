@@ -242,6 +242,31 @@ test("estimated cost shows as a figure, a column and a line only when the stats 
   expect(document.querySelector("[data-history-line]")!.textContent).toContain("Cost is an estimate before VAT, in each backend's own currency.");
 });
 
+test("grouped by backend, the table lists each backend's charges not shared to any box under its rows, apart from the holder's rows, and only then (118)", async () => {
+  const notShared = [
+    { backend: "cloud:a", label: "A cloud (cloud:a)", currency: "EUR", amount: 0.84 },
+    { backend: "cloud:b", label: "A cloud (cloud:b)", currency: "EUR", amount: 1.5 },
+    { backend: "cloud:b", label: "A cloud (cloud:b)", currency: "USD", amount: 0.2 },
+  ];
+  page((ask) => answer(ask, { notShared }));
+  await screen.findByRole("table");
+  expect(document.querySelector("[data-not-shared]")).toBeNull();
+  await choose("Group by", "Backend");
+  const block = await waitFor(() => {
+    const found = document.querySelector("[data-not-shared]");
+    expect(found).toBeTruthy();
+    return found as HTMLElement;
+  });
+  expect(within(block).getByRole("heading", { name: "Charges not shared to any box" })).toBeTruthy();
+  const lines = Array.from(block.querySelectorAll("dl > div")).map((line) => [line.querySelector("dt")!.textContent, line.querySelector("dd")!.textContent]);
+  expect(lines).toEqual([
+    ["A cloud (cloud:a)", "\u20ac0.84"],
+    ["A cloud (cloud:b)", "\u20ac1.50, US$0.20"],
+  ]);
+  expect(within(screen.getByRole("table")).getAllByRole("row")).toHaveLength(2);
+  expect(figure("Boxes made")).toContain("5");
+});
+
 test("Stats says when there is no history yet, says what went wrong when stats do not load, and reads again (115)", async () => {
   let fail = true;
   page((ask) => {

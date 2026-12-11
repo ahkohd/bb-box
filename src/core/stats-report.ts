@@ -57,6 +57,19 @@ export interface NotSharedCharge {
   readonly amount: number;
 }
 
+export interface NotSharedGroup {
+  readonly key: string;
+  readonly label: string;
+  readonly cost: readonly StatsCost[];
+}
+
+export interface NotSharedPeriod {
+  readonly start: string;
+  readonly end: string;
+  readonly cost: readonly StatsCost[];
+  readonly groups: readonly NotSharedGroup[];
+}
+
 export interface CostEstimate {
   readonly backend: string;
   readonly label: string;
@@ -96,6 +109,7 @@ export interface StatsReport {
   readonly holders: readonly HolderStats[];
   readonly peakAcrossHolders: readonly { readonly start: string; readonly end: string; readonly peak: number | null }[];
   readonly notShared: readonly NotSharedCharge[];
+  readonly notSharedPeriods?: readonly NotSharedPeriod[];
   readonly costEstimates: readonly CostEstimate[];
 }
 
@@ -438,6 +452,7 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
     const wholeRange: Window = { key: windows[0]?.key ?? dayKey(from), lastKey: windows.at(-1)?.lastKey ?? dayKey(query.to), start: range.start, end: range.end };
     return { holder, totals, allTime, periods, groups: groupsOf(inRange, holder, wholeRange, monthsInRange) };
   });
+  const notSharedPeriods = query.group === "backend" ? windows.map((window) => notSharedPeriod(window, notSharedIn(data, shares, query.filters, window, (month) => monthWithin(month, window), labels))) : null;
   const peakAcrossHolders = windows.map((window, index) => ({ start: window.key, end: window.lastKey, peak: totalsOf(tallyFor(inWindow[index]!, null, window.start, window.end, (month) => monthWithin(month, window), undefined)).peak }));
   return {
     from: windows[0]?.key ?? dayKey(from),
@@ -455,6 +470,7 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
     holders,
     peakAcrossHolders,
     notShared: notSharedIn(data, shares, query.filters, range, monthsInRange, labels),
+    ...(notSharedPeriods ? { notSharedPeriods } : {}),
     costEstimates: [],
   };
 }
@@ -473,4 +489,17 @@ function notSharedIn(data: StatsData, shares: DayShares, filters: StatsFilters, 
   return [...sums]
     .sort(([a], [b]) => a.localeCompare(b))
     .flatMap(([backend, money]) => moneyList(money).map(({ currency, amount }) => ({ backend, label: labels.backend?.(backend) ?? backend, currency, amount })));
+}
+
+function notSharedPeriod(window: Window, charges: readonly NotSharedCharge[]): NotSharedPeriod {
+  const total: Record<string, number> = {};
+  const byBackend = new Map<string, { label: string; money: Record<string, number> }>();
+  for (const charge of charges) {
+    addMoney(total, charge.currency, charge.amount);
+    const backend = byBackend.get(charge.backend) ?? { label: charge.label, money: {} };
+    addMoney(backend.money, charge.currency, charge.amount);
+    byBackend.set(charge.backend, backend);
+  }
+  const groups = [...byBackend].map(([key, { label, money }]) => ({ key, label, cost: moneyList(money) })).sort((a, b) => a.label.localeCompare(b.label));
+  return { start: window.key, end: window.lastKey, cost: moneyList(total), groups };
 }
