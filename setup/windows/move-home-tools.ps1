@@ -14,6 +14,8 @@ $LayoutOf = @{
 $DownloadTries = 3
 $WindowsSharingViolation = 32
 $UnixLockHeld = 11
+$RunName = '^[0-9a-f]{12}$'
+$MinutesARunTakesToStart = 30
 
 function Write-Fields([string[]] $fields) { $fields -join "`t" }
 
@@ -86,19 +88,38 @@ function Lock-Move([string] $stage) {
   }
 }
 
+function Remove-EndedRuns {
+  $runs = Split-Path $PSScriptRoot -Parent
+  if ((Split-Path $runs -Leaf) -ne 'move-tools') { return }
+  $startedBefore = (Get-Date).AddMinutes(-$MinutesARunTakesToStart)
+  foreach ($dir in @(Get-ChildItem -LiteralPath $runs -Directory -ErrorAction SilentlyContinue)) {
+    if ($dir.FullName -eq $PSScriptRoot -or $dir.Name -notmatch $RunName -or $dir.LastWriteTime -gt $startedBefore) { continue }
+    if (@(Get-Process -ErrorAction SilentlyContinue | Where-Object { "$($_.CommandLine)".Contains($dir.FullName) }).Count) { continue }
+    Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+
 function Move-HomeTools([string] $mode, [string] $pinsFile) {
   $stage = Join-Path ([IO.Path]::GetTempPath()) 'bb-box-move-tools'
-  $lock = if ($mode -eq 'move') { Lock-Move $stage }
   try {
-    if ($lock) { New-Item -ItemType Directory -Force $stage | Out-Null }
-    foreach ($pin in (Get-Content -LiteralPath $pinsFile -Raw | ConvertFrom-Json).tools) {
-      if ($MachineCopyOf.ContainsKey($pin.name)) { Move-HomeTool $pin $mode $stage }
+    $lock = if ($mode -eq 'move') { Lock-Move $stage }
+    try {
+      if ($lock) {
+        New-Item -ItemType Directory -Force $stage | Out-Null
+        Remove-EndedRuns
+      }
+      foreach ($pin in (Get-Content -LiteralPath $pinsFile -Raw | ConvertFrom-Json).tools) {
+        if ($MachineCopyOf.ContainsKey($pin.name)) { Move-HomeTool $pin $mode $stage }
+      }
+    } finally {
+      if ($lock) {
+        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+        $lock.Dispose()
+      }
     }
-  } finally {
-    if ($lock) {
-      Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-      $lock.Dispose()
-    }
+  } catch {
+    [Console]::Error.WriteLine("move-home-tools: $($_.Exception.Message)")
+    exit 1
   }
   'moved tools read'
 }

@@ -652,8 +652,9 @@ agent mostly needs:
   older image left root-owned copies. It installs a missing tool from the
   pins as the box user, keeps one already in its updater's layout, removes
   what shadows it, and removes each old copy no program runs from. On Linux
-  it moves Pi from `~/.local` to `~/.npm-global` and sets npm's prefix
-  there. It stops nothing and leaves settings and sign-ins alone. `--check` changes nothing.
+  it moves Pi from `~/.local` to `~/.npm-global`, sets npm's prefix there,
+  and leaves `/usr/local/bin/pi` leading to it for shells open before the
+  move. Run it again to finish a move that was stopped. It stops nothing and leaves settings and sign-ins alone. `--check` changes nothing.
   It is refused in a stopped box, in a macOS box, and where the box gives no
   root.
 - `bb plugin logs bb-box`, which says why each box was released, and how long

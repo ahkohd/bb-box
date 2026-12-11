@@ -37,6 +37,15 @@ export interface NpmSetting {
   readonly changed: boolean;
 }
 
+export type LinkKind = "command" | "open-sessions";
+
+export interface AddedLink {
+  readonly kind: LinkKind;
+  readonly path: string;
+  readonly target: string;
+  readonly added: boolean;
+}
+
 export interface ToolMove {
   readonly tool: HomeTool;
   readonly home: HomeCopy;
@@ -47,6 +56,7 @@ export interface ToolMove {
   readonly shadows: readonly OldPart[];
   readonly old: readonly OldPart[];
   readonly settings: readonly NpmSetting[];
+  readonly links: readonly AddedLink[];
 }
 
 export interface OldTools {
@@ -131,6 +141,8 @@ const HOME_COPIES = new Set<string>(["kept", "installed", "would-install", "move
 const PART_STATES = new Set<string>(["removed", "would-remove", "in-use", "left"]);
 const SETTING_STATES = new Set<string>(["changed", "would-change"]);
 const SETTING_KINDS = new Set<string>(["prefix", "path"]);
+const LINK_STATES = new Set<string>(["added", "would-add"]);
+const LINK_KIND_OF: Readonly<Record<string, LinkKind>> = { link: "command", bridge: "open-sessions" };
 const DONE_COPIES = new Set<HomeCopy>(["kept", "installed", "moved"]);
 
 export function parseMove(output: string): ToolMove[] | null {
@@ -153,6 +165,7 @@ export function parseMove(output: string): ToolMove[] | null {
         shadows: [],
         old: [],
         settings: [],
+        links: [],
       });
       continue;
     }
@@ -161,6 +174,12 @@ export function parseMove(output: string): ToolMove[] | null {
     if (type === "setting") {
       const [kind, path] = rest;
       if (SETTING_STATES.has(state) && kind && SETTING_KINDS.has(kind) && path) move.settings = [...move.settings, { kind: kind as NpmSettingKind, path, changed: state === "changed" }];
+      continue;
+    }
+    const linkKind = LINK_KIND_OF[type];
+    if (linkKind) {
+      const [path, target] = rest;
+      if (LINK_STATES.has(state) && path && target) move.links = [...move.links, { kind: linkKind, path, target, added: state === "added" }];
       continue;
     }
     if (!PART_STATES.has(state)) continue;
@@ -240,8 +259,10 @@ function toolLine(os: MovingOs, check: boolean, move: ToolMove): string {
     failed: `not installed${version}: ${(move.why ?? "").replace(/\.$/, "")}. Its old copy stays.`,
   }[move.home];
   const parts = [
+    ...move.links.filter((link) => link.kind === "command").map((link) => linkWords(name, link, false)),
     ...move.settings.map((setting) => settingWords(setting)),
     ...move.shadows.map((part) => (part.state === "removed" ? `Removed ${shadowWords(os, part.path)}.` : `Would remove ${shadowWords(os, part.path)}.`)),
+    ...move.links.filter((link) => link.kind === "open-sessions").map((link) => linkWords(name, link, move.shadows.some((part) => part.shared))),
     ...move.old.map((part) =>
       part.state === "removed"
         ? `Removed the old copy ${part.path}.`
@@ -263,6 +284,13 @@ const SETTING_WORDS: Readonly<Record<NpmSettingKind, { readonly done: string; re
 function settingWords(setting: NpmSetting): string {
   const words = SETTING_WORDS[setting.kind];
   return `${setting.changed ? words.done : words.would} ${setting.path}.`;
+}
+
+function linkWords(name: string, link: AddedLink, leftHomeBin: boolean): string {
+  const linked = `${link.added ? "Linked" : "Would link"} ${link.path} to ${link.target}`;
+  if (link.kind === "command") return `${linked}, as its command was missing.`;
+  const remembered = leftHomeBin ? ` A shell that already ran ${name} remembers ~/.local/bin/${link.path.split("/").at(-1)}: run hash -r in it, or open a new one.` : "";
+  return `${linked}. A shell or program started before the move finds ${name} there; one started after it finds ${name} in ~/.npm-global/bin first.${remembered}`;
 }
 
 export type MoveOwner = { readonly machine: true } | { readonly thread: string };
@@ -290,15 +318,32 @@ export function moveWords(box: string, os: MovingOs, owner: MoveOwner, check: bo
   return [head, ...moves.map((move) => toolLine(os, check, move)), nextWords(box, owner, check, moves)].join("\n");
 }
 
-export function moveFailedWords(box: string, output: string, exitCode: number | null): string {
+const SCRIPT_SAYS = "move-home-tools: ";
+const TIMED_OUT = 124;
+const KILLED_BY_A_SIGNAL = 128;
+
+export interface MoveEnd {
+  readonly exitCode: number | null;
+  readonly timedOut: boolean;
+}
+
+function stoppedBeforeTheEnd(end: MoveEnd): boolean {
+  return end.timedOut || end.exitCode === null || end.exitCode === TIMED_OUT || end.exitCode > KILLED_BY_A_SIGNAL;
+}
+
+export function moveFailedWords(box: string, owner: MoveOwner, output: string, end: MoveEnd): string {
   const lines = output
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter(Boolean);
+    .filter((line) => line && !line.includes("\t"));
   const said = lines.find((line) => /sudo|password|not permitted|denied/i.test(line));
   if (said) return `${PRODUCT} could not move the tools in box ${box}: it lets ${PRODUCT} run nothing as root (${said.replace(/\.$/, "")}). Nothing changed.`;
-  const last = lines.at(-1)?.replace(/^move-home-tools: /, "").replace(/\.$/, "");
-  return `${PRODUCT} could not move the tools in box ${box}: ${last || `exit code ${exitCode ?? "unknown"}`}.`;
+  const scriptSaid = lines.filter((line) => line.startsWith(SCRIPT_SAYS)).at(-1)?.slice(SCRIPT_SAYS.length);
+  if (!scriptSaid && stoppedBeforeTheEnd(end)) {
+    return `The move of the tools in box ${box} was stopped before it finished. What it did stays done. Run ${moveCommandFor(box, owner)} again to finish it.`;
+  }
+  const last = (scriptSaid ?? lines.at(-1))?.replace(/\.$/, "");
+  return `${PRODUCT} could not move the tools in box ${box}: ${last || `exit code ${end.exitCode}`}.`;
 }
 
 export function oldToolsWords(tools: readonly HomeTool[]): string {

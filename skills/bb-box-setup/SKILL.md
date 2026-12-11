@@ -308,7 +308,9 @@ nothing. On Linux it also moves a Pi from `~/.local` to npm's own folder,
 `~/.npm-global`, at its own version, and sets npm's prefix there, so BB
 counts Claude Code in `~/.local/bin` as its native install. `--check` says what it would do, `--machine` takes one of the
 person's machines, and `--all` takes every one of their Linux and Windows
-machines. Run it again to remove an old copy it left in use.
+machines. Run it again to remove an old copy it left in use, or to finish a
+move that was stopped. A shell open before the move finds Pi through
+`/usr/local/bin/pi`, which leads to `~/.npm-global/bin/pi`.
 
 ## When it goes wrong
 

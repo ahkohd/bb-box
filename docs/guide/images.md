@@ -66,12 +66,12 @@ bb box tools move --all             # every one of your Linux and Windows machin
 For each tool, it works like this:
 
 - A tool already in its updater's layout, as when its own updater installed it, stays as it is, at its version.
-- On Linux, a Pi in `~/.local` is copied as it is to `~/.npm-global`, at its own version, and npm's prefix and the box user's PATH are set to that folder.
+- On Linux, a Pi in `~/.local` is copied as it is to `~/.npm-global`, at its own version, and npm's prefix and the box user's PATH are set to that folder. When both folders have a Pi, the newer one is kept.
 - Any other is installed as the box user from the pins of this BB Box, checked against their SHA-256, as a new image installs it.
-- Then the old copy stops shadowing it. On Linux, the links in `/usr/local/bin` into `/opt/bb-box-tools` go, and so does `~/.local/bin/pi`. On Windows, the machine PATH's `bb-box-tools` entries go, and the box user's folders go first on the user PATH.
+- Then the old copy stops shadowing it. On Linux, the links in `/usr/local/bin` into `/opt/bb-box-tools` go, and so does `~/.local/bin/pi`. `/usr/local/bin/pi` then leads to `~/.npm-global/bin/pi`, so a terminal, SSH connection or desktop session that was open before the move still finds Pi. A new one finds it in `~/.npm-global/bin` first. A shell that already ran Pi from `~/.local/bin` remembers that place: run `hash -r` in it, or open a new one. On Windows, the machine PATH's `bb-box-tools` entries go, and the box user's folders go first on the user PATH.
 - The old copy is removed once no program runs from it. A Codex or Pi that runs from it keeps running, and the command leaves the copy and says so. Run the command again once that program has ended. A BB daemon that is already running finds Pi in its new folder without a restart.
 
-It stops and restarts nothing, and never touches the tools' settings or sign-ins, in `~/.claude`, `~/.codex` and `~/.pi`. Running it again changes nothing that is done. It took about 25 s on a Linux box and a minute on a Windows one, most of it downloads and npm. It needs root in the box: sudo on Linux. Afterwards, BB's "Update all" and each tool's own updater, run as the box user, update them.
+It stops and restarts nothing, and never touches the tools' settings or sign-ins, in `~/.claude`, `~/.codex` and `~/.pi`. Running it again changes nothing that is done. A move that is stopped part way, as at BB's time limit, says so; run it again to finish it. It took about 25 s on a Linux box and a minute on a Windows one, most of it downloads and npm. It needs root in the box: sudo on Linux. Afterwards, BB's "Update all" and each tool's own updater, run as the box user, update them.
 
 ## Tool versions and their pins
 

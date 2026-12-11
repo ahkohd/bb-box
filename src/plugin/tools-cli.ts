@@ -1,5 +1,5 @@
 import { PluginCliError, cliCommand, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
-import { BoxError, OPERATOR, describeError, type BoxRecord, type BoxWithOldTools } from "../core/boxes.ts";
+import { BoxError, OPERATOR, describeError, moveOwnerOf, type BoxRecord, type BoxWithOldTools } from "../core/boxes.ts";
 import { moveCommandFor, moveWords, movesToolsOn, oldToolsWords, type HomeTool, type MoveOwner, type ToolMove } from "../core/home-tools.ts";
 import type { DoctorCheck } from "../backends/types.ts";
 import type { BbBox } from "./setup.ts";
@@ -15,10 +15,6 @@ interface MoveResult {
 
 const ACTION = "Moving the coding agent tools";
 const YOUR_MACHINE: MoveOwner = { machine: true };
-
-function moveOwnerOf(threadId: string): MoveOwner {
-  return threadId === OPERATOR ? YOUR_MACHINE : { thread: threadId };
-}
 
 function ownerOf(options: { readonly machine?: boolean; readonly all?: boolean; readonly thread?: string }, ctx: PluginCliContext): string {
   if (options.machine || options.all) return OPERATOR;
@@ -49,8 +45,9 @@ export function toolsCommands(app: BbBox) {
         `For each tool not already in its updater's layout, ${PRODUCT} downloads its pinned version, checks its SHA-256, and installs it as the box user, as new images do; a tool already there is kept as it is, at whatever version it has. ` +
         "On Linux it gives npm's global packages their own folder, ~/.npm-global, on the box user's PATH after ~/.local/bin, and copies a Pi in ~/.local there at the version it has. " +
         "Then it removes what shadows the box user's copy: on Linux the links in /usr/local/bin into /opt/bb-box-tools and ~/.local/bin/pi, on Windows the machine PATH's bb-box-tools entries. " +
+          "On Linux it leaves /usr/local/bin/pi leading to ~/.npm-global/bin/pi, so a shell started before the move still finds Pi. " +
         "It removes each old copy that no process runs from, and leaves one that a process runs from, for a later run. " +
-        "It stops, restarts and signals nothing, and never touches the tools' settings or sign-ins. Running it again changes nothing that is done. Several boxes are moved one at a time. " +
+        "It stops, restarts and signals nothing, and never touches the tools' settings or sign-ins. Running it again changes nothing that is done, and finishes a move that was stopped. Several boxes are moved one at a time. " +
         "It refuses a stopped box, a macOS box, and a box that gives it no root.",
       positionals: [{ name: "box", description: "The box's name or ID. Several, with spaces between, are moved one at a time.", required: false, variadic: true }],
       options: {

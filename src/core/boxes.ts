@@ -142,7 +142,7 @@ import {
   type UserspaceUpdate,
   type UserspaceUpdateStep,
 } from "./gpu-userspace.ts";
-import { moveCommand, moveFailedWords, moveFiles, movesToolsOn, newMoveRun, MOVE_TIMEOUT_MS, OLD_TOOLS_READ_MS, OLD_TOOLS_READS_AT_ONCE, OLD_TOOLS_UNREAD_WAIT_MS, npmLeftShared, oldToolsRead, parseMove, parseOldTools, toolsLeftOld, type HomeTool, type MovingOs, type OldTools, type ToolMove } from "./home-tools.ts";
+import { moveCommand, moveFailedWords, moveFiles, movesToolsOn, newMoveRun, MOVE_TIMEOUT_MS, OLD_TOOLS_READ_MS, OLD_TOOLS_READS_AT_ONCE, OLD_TOOLS_UNREAD_WAIT_MS, npmLeftShared, oldToolsRead, parseMove, parseOldTools, toolsLeftOld, type HomeTool, type MoveOwner, type MovingOs, type OldTools, type ToolMove } from "./home-tools.ts";
 import { CARD_CHECK_COMMAND, judgeCardCheck } from "../backends/card-check.ts";
 
 export type BoxState =
@@ -570,6 +570,10 @@ export const SPARES = "spare";
 
 /** The thread of your machines: boxes you own, kept as BB machines (036). BB's thread IDs never take this form either. */
 export const OPERATOR = "operator";
+
+export function moveOwnerOf(threadId: string): MoveOwner {
+  return threadId === OPERATOR ? { machine: true } : { thread: threadId };
+}
 
 /** Whether boxes of `threadId` belong to a thread, as opposed to the spares or your machines. */
 export function ownedByThread(threadId: string): boolean {
@@ -4462,7 +4466,7 @@ export class Boxes {
     }
     const result = await this.runOwn(current, moveCommand(os, check, run), { timeoutMs: MOVE_TIMEOUT_MS, maxOutputBytes: 64 * 1024, signal: options.signal });
     const moves = parseMove(result.stdout);
-    if (!moves) throw new BoxError("failed", moveFailedWords(current.name, `${result.stdout}\n${result.stderr}`, result.exitCode));
+    if (!moves) throw new BoxError("failed", moveFailedWords(current.name, moveOwnerOf(current.threadId), `${result.stdout}\n${result.stderr}`, result));
     if (!check) this.#deps.log?.(`Moved the coding agent tools in ${describeBox(current)}: ${moves.map((move) => `${move.tool} ${move.home}`).join(", ")}.`);
     const reading: Partial<BoxRecord> = { oldTools: { tools: toolsLeftOld(moves), sharedNpm: npmLeftShared(moves), at: this.#now() }, oldToolsUnreadAt: null };
     const recorded = await this.update(current, (now) => (now.restoring ? {} : reading));

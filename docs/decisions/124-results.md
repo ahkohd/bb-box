@@ -64,6 +64,35 @@ On each box, the BB daemon's and each running Pi's process ID and start
 time were the same before the move, after it and after the updates. A
 SHA-256 over every file in `~/.pi` was the same throughout.
 
+## Sessions open before the move
+
+Measured on 11 December 2026 on a Proxmox LXC box from the standard Linux
+image, a BB machine, with Claude Code 2.1.345, Codex 0.177.1 and Pi 1.9.0
+in `~/.local` from npm, and npm's prefix in `~/.local`. Before the move, a
+tmux session was started, and a Pi from `~/.local/bin/pi` in another. The
+move took 0.8 s. It copied Pi 1.9.0 to `~/.npm-global`, linked
+`/usr/local/bin/pi` to `~/.npm-global/bin/pi`, removed `~/.local/bin/pi`,
+and left Pi's old package, as the running Pi used it.
+
+- A `box_run` through the SSH connection opened before the move, with a
+  `PATH` of `~/.local/bin` and `/usr/local/bin`, found `/usr/local/bin/pi`,
+  and `pi --version` said 1.9.0. Without the link, review measured no Pi
+  there until the connection ended.
+- A new window in the tmux server from before the move found
+  `~/.npm-global/bin/pi`, as its login shell reads `/etc/profile.d`.
+- The tmux shell that had run Pi before the move said
+  `~/.local/bin/pi: No such file or directory` each time, as bash keeps the
+  path of a command it has run. `hash -r` or a new shell ends this.
+- BB, from a daemon started 32 minutes before, read Claude Code as its native
+  install with the native channel's latest, 2.1.345, and Pi as an npm global
+  install in `~/.npm-global/bin`, as the daemon reads the login shell's
+  `PATH` again when its reading is over 10 s old. BB's update of Pi then
+  took it from 1.9.0 to 1.9.1 with npm, into `~/.npm-global`. A move after
+  that kept Pi 1.9.1, changed no file, and BB read the same.
+- The daemon's and the running Pi's process IDs and start times were the
+  same throughout. Once that Pi had ended, a move removed its old package,
+  and `bb box doctor`'s read found nothing old, with the link in place.
+
 ## Tests
 
 `test/move-home-tools.test.ts`, `test/refresh.test.ts`,

@@ -167,11 +167,9 @@ usermod -aG docker,adm,sudo "$user"
 # npm's global packages. The box user's go in its ~/.npm-global, whose bin is
 # on the PATH of its commands, terminals and BB's daemon, after ~/.local/bin:
 # `npm install -g`, as BB's updater runs it for an agent CLI, needs no root.
-# Not ~/.local, as BB takes every command in npm's bin folder for an npm
-# install, and Claude Code's native one is in ~/.local/bin (124). Root's go in
-# /usr/local, from root's own npmrc: sudo sets HOME to /root. The box user's
-# prefix is in the global npmrc rather than ~/.npmrc, which npm also reads as a
-# project's when a command runs in the home directory, sudo's too.
+# Root's go in /usr/local, from root's own npmrc: sudo sets HOME to /root. The
+# box user's prefix is in the global npmrc rather than ~/.npmrc, which npm also
+# reads as a project's when a command runs in the home directory, sudo's too.
 box_home=$(getent passwd "$user" | cut -d: -f6)
 runuser -u "$user" -- mkdir -p "$box_home/.local/bin" "$box_home/.npm-global/bin" "$box_home/.npm-global/lib"
 printf 'prefix=%s/.npm-global\nupdate-notifier=false\nfund=false\n' "$box_home" >"$node_prefix/etc/npmrc"

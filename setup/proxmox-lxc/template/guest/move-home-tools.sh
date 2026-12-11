@@ -12,6 +12,9 @@ bindir=${5:-$root/usr/local/bin}
 here=$(cd "$(dirname "$0")" && pwd)
 proc=${BB_BOX_PROC:-/proc}
 download_limits=(--connect-timeout 30 --speed-limit 10240 --speed-time 30 --max-time 1800 --retry 3 --retry-max-time 1800)
+runs=$(dirname "$here")
+run_name='^[0-9a-f]{12}$'
+minutes_a_run_takes_to_start=30
 
 die() {
   echo "move-home-tools: $*" >&2
@@ -65,6 +68,18 @@ if [ "$mode" = move ]; then
   trap 'stop 143' TERM
 fi
 
+remove_ended_runs() {
+  local dir
+  [ "$(basename "$runs")" = move-tools ] || return 0
+  for dir in "$runs"/*/; do
+    dir=${dir%/}
+    [ "$dir" != "$here" ] && [[ "$(basename "$dir")" =~ $run_name ]] || continue
+    [ -n "$(find "$dir" -maxdepth 0 -mmin +"$minutes_a_run_takes_to_start" 2>/dev/null)" ] || continue
+    user_of "$dir" >/dev/null && continue
+    runuser -u "$user" -- env PATH=/usr/bin:/bin rm -rf -- "$dir" || :
+  done
+}
+
 command_of() {
   case $1 in claude-native) echo claude ;; *) echo "$2" ;; esac
 }
@@ -95,8 +110,24 @@ copy_in() {
   echo "$real"
 }
 
+codex_root=$home/.codex/packages/standalone
+codex_link=$home/.local/bin/codex
+
 home_copy_of() {
-  copy_in "$(bin_of "$1")" "$2" "$home"
+  copy_in "$(bin_of "$1")" "$2" "$home" && return
+  [ "$1" = codex-standalone ] || return 1
+  copy_in "$codex_root/current/bin" "$2" "$codex_root/releases"
+}
+
+restore_codex_link() {
+  copy_in "$home/.local/bin" codex "$home" >/dev/null && return
+  [ ! -e "$codex_link" ] || [ -L "$codex_link" ] || return 0
+  if [ "$mode" = check ]; then
+    printf 'link\tcodex\twould-add\t%s\t%s\n' "$codex_link" "$codex_root/current/bin/codex"
+    return
+  fi
+  runuser -u "$user" -- env PATH=/usr/bin:/bin bash -euc 'mkdir -p "$(dirname "$1")" && ln -sfn ../../.codex/packages/standalone/current/bin/codex "$1"' sh "$codex_link"
+  printf 'link\tcodex\tadded\t%s\t%s\n' "$codex_link" "$codex_root/current/bin/codex"
 }
 
 user_of() {
@@ -114,6 +145,14 @@ user_of() {
     fi
   done
   return 1
+}
+
+package_version_of() {
+  jq -r '.version // empty' "$1/package.json" 2>/dev/null || true
+}
+
+newer_than() {
+  [ -n "$1" ] && [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
 }
 
 version_of() {
@@ -204,6 +243,20 @@ npm_settings() {
   done < <(npmrcs_with_shared_prefix)
 }
 
+open_session_link_of() {
+  local link=$bindir/$1 target=$npm_prefix/bin/$1
+  if [ -e "$link" ] || [ -L "$link" ]; then
+    case "$(readlink "$link" 2>/dev/null)" in "$prefix/$name"-[0-9]*) ;; *) return 0 ;; esac
+  fi
+  if [ "$mode" = check ]; then
+    printf 'bridge\t%s\twould-add\t%s\t%s\n' "$name" "$link" "$target"
+    return
+  fi
+  mkdir -p "$bindir"
+  ln -sfn "$target" "$link.new" && mv -Tf "$link.new" "$link" || die "could not link $link to $target"
+  printf 'bridge\t%s\tadded\t%s\t%s\n' "$name" "$link" "$target"
+}
+
 old_links_of() {
   local name=$1 link
   for link in "$bindir"/*; do
@@ -211,6 +264,8 @@ old_links_of() {
     case "$(readlink "$link")" in "$prefix/$name"-[0-9]*) echo "$link" ;; esac
   done
 }
+
+[ "$mode" != move ] || remove_ended_runs
 
 count=$(jq -er --arg arch "$arch" '[.tools[] | select(.arch == $arch and .home != null)] | length' "$pins")
 for index in $(seq 0 $((count - 1))); do
@@ -229,8 +284,12 @@ for index in $(seq 0 $((count - 1))); do
     shared=$(copy_in "$shared_prefix/bin" "$command" "$shared_dir") || shared=
   fi
 
-  if have=$(home_copy_of "$layout" "$command"); then
+  shared_is_newer=
+  if [ -n "$shared" ] && newer_than "$(package_version_of "$shared_dir")" "$(package_version_of "$layout_dir")"; then shared_is_newer=1; fi
+
+  if [ -z "$shared_is_newer" ] && have=$(home_copy_of "$layout" "$command"); then
     printf 'tool\t%s\tkept\t%s\t%s\n' "$name" "$(version_of "$have")" "$have"
+    [ "$layout" != codex-standalone ] || restore_codex_link
   elif by=$(user_of "$layout_dir"); then
     printf 'tool\t%s\tbusy\t\t%s\t%s\n' "$name" "$layout_dir" "$by"
     continue
@@ -251,15 +310,20 @@ for index in $(seq 0 $((count - 1))); do
   fi
 
   [ "$layout" != npm-global ] || npm_settings "$name"
-  while IFS= read -r link; do
-    [ -n "$link" ] || continue
+  mapfile -t old_links < <(old_links_of "$name")
+  shared_links=()
+  [ -z "$shared_dir" ] || mapfile -t shared_links < <(shared_links_of "$(package_of "$url")")
+  if [ "$layout" = npm-global ] && [ $((${#old_links[@]} + ${#shared_links[@]})) -gt 0 ]; then
+    open_session_link_of "$command"
+  fi
+  for link in "${old_links[@]}"; do
     if [ "$mode" = check ]; then
       printf 'shadow\t%s\twould-remove\t%s\n' "$name" "$link"
     else
-      rm -f "$link"
+      [ "$(readlink "$link" 2>/dev/null)" = "$npm_prefix/bin/$command" ] || rm -f "$link"
       printf 'shadow\t%s\tremoved\t%s\n' "$name" "$link"
     fi
-  done < <(old_links_of "$name")
+  done
   for old in "$prefix/$name"-[0-9]*; do
     [ -d "$old" ] || continue
     if by=$(user_of "$old"); then
@@ -272,15 +336,14 @@ for index in $(seq 0 $((count - 1))); do
     fi
   done
   [ -n "$shared_dir" ] || continue
-  while IFS= read -r link; do
-    [ -n "$link" ] || continue
+  for link in "${shared_links[@]}"; do
     if [ "$mode" = check ]; then
       printf 'shared-shadow\t%s\twould-remove\t%s\n' "$name" "$link"
     else
       rm -f "$link"
       printf 'shared-shadow\t%s\tremoved\t%s\n' "$name" "$link"
     fi
-  done < <(shared_links_of "$(package_of "$url")")
+  done
   [ -d "$shared_dir" ] || continue
   if by=$(user_of "$shared_dir" "$shared_prefix/bin/$command" "$command"); then
     printf 'shared-old\t%s\tin-use\t%s\t%s\n' "$name" "$shared_dir" "$by"

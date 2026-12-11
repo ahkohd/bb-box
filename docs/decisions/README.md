@@ -126,5 +126,5 @@ which records still stand as written. The current design as a whole is in
 | [119](119-what-an-agent-reads-about-a-transfer-says-what-is-and-what-is-refused.md) | What an agent reads about a transfer says what is, and what is refused | Accepted; partly supersedes 111 |
 | [120](120-a-backend-can-offer-only-some-of-its-kinds.md) | A backend can offer only some of its kinds | Accepted; extends 092 |
 | [122](122-the-image-lock-ends-with-its-run-and-a-run-spares-live-single-builds.md) | The image lock ends with its run, and a run spares live single builds | Accepted; extends 049 |
-| [123](123-existing-boxes-move-their-harness-clis-in-place-when-a-person-asks.md) | Existing boxes move their harness CLIs in place when a person asks | Accepted; extends 113; extended by 124 |
+| [123](123-existing-boxes-move-their-harness-clis-in-place-when-a-person-asks.md) | Existing boxes move their harness CLIs in place when a person asks | Accepted; extends 113; extended by 124; [results](123-results.md) |
 | [124](124-the-box-users-npm-global-packages-have-a-folder-of-their-own.md) | The box user's npm global packages have a folder of their own | Accepted; partly supersedes 113; extends 123; [results](124-results.md) |
