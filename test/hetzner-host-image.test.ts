@@ -34,12 +34,13 @@ function builder(options: { failOn?: string } = {}) {
   };
 }
 
-async function wantBoxes(hetzner: HetznerBackend, kinds: readonly string[] = ["linux"]): Promise<void> {
-  for (const kind of kinds) await hetzner.capacity(kind, { cores: 2, memoryMiB: 4096, diskGiB: null }, [], signal());
-}
-
 let counter = 0;
 const box = (): BoxIdentity => ({ boxId: `bximg${String(++counter).padStart(8, "0")}`, threadId: "thr_abc123", name: `calm-otter-${counter}`, kind: "linux", createdAt: 1_790_000_000_000, size: { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "none" } });
+
+async function wantBoxes(hetzner: HetznerBackend, kinds: readonly string[] = ["linux"]): Promise<void> {
+  const noHostHoldsIt = { cores: 64, memoryMiB: 4096, diskGiB: null, gpu: "none" } as const;
+  for (const kind of kinds) await assert.rejects(hetzner.acquire({ ...box(), kind, size: noHostHoldsIt }, null, hooks, signal()), /the largest box a \S+ host holds/);
+}
 
 test("a host image is built on a server of its own from the base image, with every kind's image, cleaned, shut down, snapshotted with its labels, and the server deleted", async () => {
   const { api, backend } = hetznerWorld();
@@ -521,9 +522,15 @@ test("a box refused room while BB Box's own build is taking its snapshot waits f
   const { api, backend } = hetznerWorld();
   const { options } = builder();
   const lines: string[] = [];
-  const hetzner = backend(hetznerConfig({ hostImage: "ubuntu-26.04", hostImageLabel: "ubuntu-26.04" }), new MemoryStorage(), "test", { ...options, sleep: () => new Promise((resolve) => setTimeout(resolve, 5)) }, { log: (line: string) => void lines.push(line) });
+  let snapshotMade = true;
+  const sleep = async () => {
+    do await new Promise((resolve) => setTimeout(resolve, 5));
+    while (!snapshotMade);
+  };
+  const hetzner = backend(hetznerConfig({ hostImage: "ubuntu-26.04", hostImageLabel: "ubuntu-26.04" }), new MemoryStorage(), "test", { ...options, sleep }, { log: (line: string) => void lines.push(line) });
   api.pollsUntilSnapshotMade = 5_000;
   await hetzner.buildHostImage("there is no host image yet", signal());
+  snapshotMade = false;
   const [snapshot] = api.images.values();
   const [build] = buildServers(api);
   assert.equal(snapshot!.status, "creating");
@@ -535,6 +542,7 @@ test("a box refused room while BB Box's own build is taking its snapshot waits f
   snapshot!.status = "available";
   snapshot!.imageSize = 31.5;
   await hetzner.maintain(signal());
+  snapshotMade = true;
   const guest = await acquiring;
   assert.equal(buildServers(api).length, 0);
   assert.ok([...api.servers.values()].some((server) => server.name === guest.host));
@@ -584,6 +592,47 @@ test("a box refused room that a snapshotting build holds past the wait is refuse
   assert.ok(api.servers.has(server!.id), "a server taking its snapshot is never deleted for a box");
 });
 
+test("a box refused room waits at most 10 minutes for BB Box's own build taking its snapshot, asking Hetzner Cloud for no server meanwhile (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
+  const { options } = builder();
+  let slept = 0;
+  const hetzner = backend(hetznerConfig({ hostImage: "ubuntu-26.04", hostImageLabel: "ubuntu-26.04" }), new MemoryStorage(), "test", { ...options, sleep: async (ms: number) => void (slept += ms) });
+  api.pollsUntilSnapshotMade = 5_000;
+  await hetzner.buildHostImage("there is no host image yet", signal());
+  slept = 0;
+  api.accountRefuses = "shared core limit exceeded";
+  const creates = () => api.calls.filter((call) => call.method === "POST" && call.path === "/servers").length;
+  const before = creates();
+  await assert.rejects(hetzner.acquire(box(), null, hooks, signal()), /the account is at Hetzner's limit/);
+  assert.equal(creates(), before + 1, "only the first ask");
+  assert.ok(slept <= 10 * 60_000, `waited ${slept} ms`);
+});
+
+test("once BB Box's own build has freed its room, a box refused room is asked for only within the minute Hetzner Cloud takes to free it (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
+  const { options } = builder();
+  let slept = 0;
+  let acquiring = false;
+  let snapshotDone = false;
+  let hetzner: HetznerBackend | null = null;
+  const sleep = async (ms: number) => {
+    slept += ms;
+    if (!acquiring || snapshotDone || !hetzner) return;
+    snapshotDone = true;
+    for (const image of api.images.values()) Object.assign(image, { status: "available", imageSize: 31.5 });
+    await hetzner.maintain(signal());
+  };
+  hetzner = backend(hetznerConfig({ hostImage: "ubuntu-26.04", hostImageLabel: "ubuntu-26.04" }), new MemoryStorage(), "test", { ...options, sleep });
+  api.pollsUntilSnapshotMade = 5_000;
+  await hetzner.buildHostImage("there is no host image yet", signal());
+  slept = 0;
+  acquiring = true;
+  api.accountRefuses = "shared core limit exceeded";
+  await assert.rejects(hetzner.acquire(box(), null, hooks, signal()), /the account is at Hetzner's limit/);
+  assert.equal(buildServers(api).length, 0, "the build's server went once its snapshot was made");
+  assert.ok(slept <= 15_000 + 60_000, `waited ${slept} ms`);
+});
+
 test("no host image build starts while no host runs and no box was asked for in the last 3 days, and the doctor says so; a box asked for starts one at the next maintain (#1572)", async () => {
   const { api, backend } = hetznerWorld();
   let fingerprint = "fp1";
@@ -606,7 +655,21 @@ test("no host image build starts while no host runs and no box was asked for in 
   assert.match(await image(), /A new one is due, as BB Box's image scripts changed since the host image was built\. No build starts, as no host runs/);
 });
 
-test("after three failed builds in a row no build starts until something changes: BB Box's image scripts, or a box asked for after the last failure (#1572)", async () => {
+test("a box's room asked for alone, as the new box form does, starts no build; an acquire does (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
+  const { options } = builder();
+  const hetzner = backend(hetznerConfig({ hostImage: "ubuntu-26.04", hostImageLabel: "ubuntu-26.04", monthlyLimitEurosBeforeVat: 50 }), new MemoryStorage(), "test", options);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+  await hetzner.capacity("linux", { cores: 2, memoryMiB: 4096, diskGiB: null }, [], signal());
+  await hetzner.maintain(signal());
+  await settle();
+  assert.equal(buildServers(api).length + api.images.size, 0, "no build for a look at the room");
+  await wantBoxes(hetzner);
+  await hetzner.maintain(signal());
+  await until(() => api.images.size === 1);
+});
+
+test("after three failed builds in a row no build starts until something changes: BB Box's image scripts at once, or a box asked for since the last failure at most once in 24 hours (#1572)", async () => {
   const { api, backend } = hetznerWorld();
   let fingerprint = "fp1";
   const { options } = builder({ failOn: "desktop" });
@@ -622,29 +685,68 @@ test("after three failed builds in a row no build starts until something changes
     api.advanceClock(HOUR);
     await assert.rejects(hetzner.buildHostImage("there is no host image yet", signal()), /build\.sh failed on desktop/);
   }
+  const thirdFailedAt = api.now;
   let before = creates();
   api.advanceClock(HOUR);
   await hetzner.maintain(signal());
   await settle();
   assert.equal(creates(), before, "no fourth build with nothing changed");
   const detail = (await hetzner.doctor(signal())).checks.find((each) => each.id === "hetzner.image")!.detail;
-  assert.match(detail, /No build starts, as the last 3 builds failed\. BB Box builds again once its image scripts, BB's app or the backend's settings change, or a box is asked for\./);
+  assert.match(detail, new RegExp(`No build starts, as the last 3 builds failed\\. BB Box builds again once its image scripts, BB's app or the backend's settings change, or after ${new Date(thirdFailedAt + 24 * 3_600_000).toISOString()} once a box has been asked for since the last failure\\.`));
   assert.match(detail, /, the 3rd failure in a row\.$/, "no time to try again is given");
   fingerprint = "fp2";
   await hetzner.maintain(signal());
   await settle();
-  assert.equal(creates(), before + 1, "a change to the image scripts starts one");
+  assert.equal(creates(), before + 1, "a change to the image scripts starts one at once");
   await failedBuildEnds();
   before = creates();
   api.advanceClock(HOUR);
-  await hetzner.maintain(signal());
-  await settle();
-  assert.equal(creates(), before, "stopped again after that failure");
   await wantBoxes(hetzner);
   await hetzner.maintain(signal());
   await settle();
-  assert.equal(creates(), before + 1, "a box asked for after the last failure starts one");
+  assert.equal(creates(), before, "a box asked for within 24 hours of the last failure starts none");
+  api.advanceClock(22 * HOUR);
+  await wantBoxes(hetzner);
+  await hetzner.maintain(signal());
+  await settle();
+  assert.equal(creates(), before, "nor one just under 24 hours after it");
+  api.advanceClock(HOUR);
+  await hetzner.maintain(signal());
+  await settle();
+  assert.equal(creates(), before + 1, "24 hours after the last failure, a box asked for since starts one");
   await failedBuildEnds();
+  before = creates();
+  api.advanceClock(HOUR);
+  await wantBoxes(hetzner);
+  await hetzner.maintain(signal());
+  await settle();
+  assert.equal(creates(), before, "stopped again after that failure, though boxes are still asked for");
+});
+
+test("after three failed builds, a failure to read BB's app is no change, and a new build of the app starts one (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
+  const { options } = builder({ failOn: "desktop" });
+  let app: string | Error = "a".repeat(64);
+  const context = { bbUrl: () => "https://bb.example.test", images: { pins: async () => null, bbApp: async () => (app instanceof Error ? Promise.reject(app) : app) } };
+  const hetzner = backend(hetznerConfig({ hostImage: "ubuntu-26.04", hostImageLabel: "ubuntu-26.04", monthlyLimitEurosBeforeVat: 50 }), new MemoryStorage(), "test", options, context);
+  const creates = () => api.calls.filter((call) => call.method === "POST" && call.path === "/servers").length;
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+  const HOUR = 61 * 60_000;
+  await wantBoxes(hetzner);
+  for (let i = 0; i < 3; i++) {
+    api.advanceClock(HOUR);
+    await assert.rejects(hetzner.buildHostImage("there is no host image yet", signal()), /build\.sh failed on desktop/);
+  }
+  const before = creates();
+  app = new Error("BB's server did not answer");
+  api.advanceClock(HOUR);
+  await hetzner.maintain(signal());
+  await settle();
+  assert.equal(creates(), before, "an unread app starts no build");
+  app = "b".repeat(64);
+  await hetzner.maintain(signal());
+  await settle();
+  assert.equal(creates(), before + 1, "another build of BB's app starts one");
 });
 
 test("a failed build deletes the snapshot Hetzner Cloud did not make, with its server (#1572)", async () => {

@@ -12,7 +12,7 @@ bb-box labelled its servers, snapshots, SSH key and firewall. It did not label t
 
 ## Decision
 
-- Every server bb-box makes, a host image build server too, has its primary IPs labelled with `bbbox-install`, its host and its role, by `PUT /primary_ips/{id}` just after the create. A failed label fails the create, which deletes the server, as a server whose making fails is deleted.
+- Every server bb-box makes, a host image build server too, has its primary IPs labelled with `bbbox-install`, its host and its role, by `PUT /primary_ips/{id}` just after the create. A failed label is logged, and the host is kept: deleting a server Hetzner made would still bill its started hour, and the sweep labels the primary IP later. The doctor counts a primary IP on one of this install's servers as the install's own meanwhile.
 - At each sweep, bb-box labels any primary IP on one of its labelled servers that has no `bbbox-install` label, such as one made before this.
 - bb-box makes no volumes.
 - The doctor's **What this install has** check (`hetzner.resources`) lists every server, primary IP, volume and snapshot with this install's label, with its cost: by the hour and so far this month for servers and primary IPs, from their price and the hours since they were made this month, and by the month for volumes and snapshots, from their size.
@@ -23,4 +23,4 @@ bb-box labelled its servers, snapshots, SSH key and firewall. It did not label t
 
 - A person can see from the doctor what in the project costs money, and which of it bb-box made.
 - The doctor makes 4 more list calls to Hetzner: all servers, all primary IPs, all volumes and the prices.
-- A primary IP bb-box made before this carries no label until the next sweep, within about 3 minutes. The doctor treats it as the install's own meanwhile, as it is on one of its servers.
+- A primary IP bb-box made before this, or one whose label failed, carries no label until the next sweep, within about 3 minutes. The doctor treats it as the install's own meanwhile, as it is on one of its servers.

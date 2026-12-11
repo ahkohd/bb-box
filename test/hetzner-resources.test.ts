@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AcquireHooks, BoxIdentity } from "../src/backends/types.ts";
 import { MemoryStorage } from "./helpers.ts";
+import { respond } from "./fake-hetzner.ts";
 import { hetznerConfig, hetznerWorld } from "./fake-hetzner-world.ts";
 
 const hooks: AcquireHooks = { claim: async () => {}, starting: async () => {}, timing: () => {} };
@@ -43,6 +44,31 @@ test("the primary IPs Hetzner makes with a host or a host image build server car
   assert.equal(unlabelled.status, "ok", "an address on this install's own server is its own");
   await hetzner.maintain(signal());
   for (const ip of ipsOf(host.id)) assert.deepEqual(ip.labels, { "bbbox-install": "test", "bbbox-host": host.labels["bbbox-host"], "bbbox-role": "host" });
+});
+
+test("a host whose primary IP Hetzner does not label is kept and used, the failure is logged, and the sweep labels the IP later (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
+  const lines: string[] = [];
+  const hetzner = backend(hetznerConfig(), new MemoryStorage(), "test", {}, { log: (line: string) => void lines.push(line) });
+  api.intercept = (call) => (call.method === "PUT" && call.path.startsWith("/primary_ips/") ? { respond: respond(422, "Unprocessable Entity", { error: { code: "invalid_input", message: "labels could not be set" } }) } : undefined);
+  const guest = await hetzner.acquire(identity(), null, hooks, signal());
+  const host = [...api.servers.values()].find((server) => server.name === guest.host)!;
+  assert.ok(host, "the host is kept");
+  assert.equal(api.calls.filter((call) => call.method === "DELETE" && call.path.startsWith("/servers/")).length, 0, "no server is deleted");
+  assert.ok(lines.some((line) => line.startsWith(`Hetzner Cloud did not label primary IP `) && line.includes(`of server ${host.name}, so the sweep labels it: `)), lines.join("\n"));
+  api.intercept = undefined;
+  await hetzner.maintain(signal());
+  for (const ip of [...api.primaryIps.values()].filter((each) => each.assigneeId === host.id)) assert.equal(ip.labels["bbbox-install"], "test");
+});
+
+test("the Host image check prices kept snapshots from Hetzner Cloud's pricing, as the resources check does (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
+  const hetzner = backend(hetznerConfig({ hostImage: "ubuntu-26.04", hostImageLabel: "ubuntu-26.04" }), new MemoryStorage(), "test", builds);
+  api.snapshotEurosAGBAMonth = 0.1;
+  await hetzner.buildHostImage("there is no host image yet", signal());
+  const checks = (await hetzner.doctor(signal())).checks;
+  assert.match(checks.find((each) => each.id === "hetzner.image")!.detail, / 1 kept, 4\.2 GB, about EUR 0\.42 a month\./);
+  assert.match(checks.find((each) => each.id === "hetzner.resources")!.detail, /Snapshots: \d+ \(4\.2 GB\), about EUR 0\.42 a month\./);
 });
 
 test("the doctor lists this install's servers, primary IPs, volumes and snapshots with their cost by the hour, so far this month, or by the month (#1572)", async () => {

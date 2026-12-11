@@ -124,7 +124,7 @@ test("each architecture has its own host image: an Arm build on an Arm server wi
 test("maintain builds a host image for each architecture that has none, one after the other", async () => {
   const { api, backend } = armWorld();
   const hetzner = backend();
-  for (const kind of ["linux", "linux-arm64"]) await hetzner.capacity(kind, box4, [], signal());
+  for (const kind of ["linux", "linux-arm64"]) await assert.rejects(hetzner.acquire({ ...identity(kind), size: { ...box4, cores: 64, gpu: "none" } }, null, hooks().value, signal()), /the largest box a \S+ host holds/);
   await hetzner.maintain(signal());
   for (let i = 0; i < 400 && (api.images.size < 1 || api.servers.size > 0); i++) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.deepEqual([...api.images.values()].map((each) => each.labels["bbbox-arch"]), ["x86"]);

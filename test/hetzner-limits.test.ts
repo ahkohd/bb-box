@@ -72,6 +72,22 @@ test("refusals in a row make the cool-down 15, 30, 60 and then 120 minutes, and 
   }
 });
 
+test("a refusal more than 24 hours after the last one starts the cool-down again at 15 minutes (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
+  const hetzner = backend();
+  api.accountRefuses = SHARED_CORES;
+  for (const minutes of [15, 30, 60, 120]) {
+    await assert.rejects(hetzner.acquire(identity(), null, hooks, signal()), /the account is at Hetzner's limit/);
+    api.advanceClock(minutes * 60_000);
+  }
+  api.advanceClock(24 * 3_600_000 - 120 * 60_000);
+  await assert.rejects(hetzner.acquire(identity(), null, hooks, signal()), /the account is at Hetzner's limit/);
+  assert.match((await hetzner.capacity("linux", box4, [], signal())).message!, new RegExp(`is asked for one again after ${at(api.now + 120 * 60_000)}\\.$`), "within 24 hours it is still in a row");
+  api.advanceClock(24 * 3_600_000 + 60_000);
+  await assert.rejects(hetzner.acquire(identity(), null, hooks, signal()), /the account is at Hetzner's limit/);
+  assert.match((await hetzner.capacity("linux", box4, [], signal())).message!, new RegExp(`is asked for one again after ${at(api.now + 15 * 60_000)}\\.$`));
+});
+
 test("a refusal during a cool-down, as from a build already asking, does not lengthen it (#1572)", async () => {
   const { api, backend } = hetznerWorld();
   const hetzner = backend();

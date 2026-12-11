@@ -26,7 +26,7 @@ Building the host image takes 10 to 30 minutes on a server of its own, or about 
 
 - A host of that architecture runs, or a box of it was asked for in the last 3 days. The first box asked for after a quiet spell starts the build at BB Box's next check, within about 3 minutes.
 - Hetzner has not refused a server for the account's limit in the cool-down before. See [Hetzner's limit on vCPUs](#hetzners-limit-on-vcpus).
-- The last 3 builds did not all fail. After 3 failures in a row, no build starts until BB Box's image scripts, BB's app or the backend's settings change, or a box is asked for after the last failure.
+- The last 3 builds did not all fail. After 3 failures in a row, no build starts until BB Box's image scripts, BB's app or the backend's settings change. A box asked for after the last failure starts one too, but not within 24 hours of that failure.
 
 The doctor's **Host image** check says which of these holds a build back.
 
@@ -51,7 +51,9 @@ When Hetzner refuses a server for the account's limit, BB Box stops asking for o
 - no host image build starts
 - the doctor's **Account's limit** check fails, with Hetzner's words and when BB Box asks again
 
-The first box after the cool-down asks Hetzner again. A server Hetzner makes ends the cool-downs.
+The first box after the cool-down asks Hetzner again. A server Hetzner makes ends the cool-downs, and a refusal more than 24 hours after the last one starts again at 15 minutes. One cool-down covers x86 and Arm hosts, as Hetzner's limit is one for the account.
+
+When BB Box's own host image build holds some of the room, a box Hetzner refuses takes it. A build still building stops, and BB Box asks again for up to a minute while Hetzner frees its vCPUs. A build taking its snapshot keeps its server until the snapshot is made, and the box waits for it, up to 10 minutes. If Hetzner still refuses after that, other projects hold the room, and the box is refused.
 
 To raise the limit, open your account's **Limits** page in Hetzner's Console and ask for more.
 

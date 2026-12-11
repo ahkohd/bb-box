@@ -184,7 +184,7 @@ What `bb box doctor`, and each backend's check on the settings page, can report,
 | `hetzner.image` | Host image | The snapshot new hosts start from, with Docker, Tailscale and the box images in it: its age, the snapshots kept and their cost, the last build, and why a build that is due does not start. |
 | `hetzner.arm-type` | Server type &lt;type> | The Arm hosts' server type, for linux-arm64 boxes, is an Arm type sold at the location, with its size and price. |
 | `hetzner.arm-sizes` | Room for each Arm kind | A host of the Arm server type holds a box of each Arm kind at its default size. |
-| `hetzner.arm-image` | Arm host image | The snapshot new Arm hosts start from: its age, the snapshots kept and their cost, and the last build. |
+| `hetzner.arm-image` | Arm host image | The snapshot new Arm hosts start from: its age, the snapshots kept and their cost, the last build, and why a build that is due does not start. |
 | `hetzner.hosts` | Hosts | Each host BB Box made: its state, age, boxes and cost this month. |
 | `hetzner.resources` | What this install has | Every server, primary IP, volume and snapshot in the project with this install's bbbox-install label, with its cost: by the hour and so far this month for servers and primary IPs, by the month for volumes and snapshots. |
 | `hetzner.unlabelled` | Resources with no label | Any server, primary IP or volume in the project with no bbbox-install label, with its name, age and cost. BB Box cannot tell whether it is the person's own, so it warns, and never deletes it. |

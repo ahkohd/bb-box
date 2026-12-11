@@ -29,7 +29,17 @@ For a cool-down after a refusal, the backend makes no new server:
 - No host image build starts. A build an earlier run left is carried on, as it holds its server already.
 - The doctor's **Account's limit** check (`hetzner.limit`) fails, with Hetzner's words and the time of the next try.
 
-The cool-down is 15 minutes after the first refusal, then 30, 60 and 120 minutes after each refusal in a row. A refusal during a cool-down, as from a build that was already asking, does not lengthen it. The first box after it asks Hetzner again. A server Hetzner makes ends the record.
+The cool-down is 15 minutes after the first refusal, then 30, 60 and 120 minutes after each refusal in a row. A refusal during a cool-down, as from a build that was already asking, does not lengthen it. The first box after it asks Hetzner again. A server Hetzner makes ends the record. A refusal more than 24 hours after the last one starts again at 15 minutes, as the limit that bound then has most likely lifted and bound again.
+
+The cool-down is one for the whole backend. A refusal of an Arm server holds back x86 hosts too, and the other way round, as Hetzner's limit on shared vCPUs is one for the account, whatever the architecture.
+
+The refusal that starts a cool-down can come while bb-box's own host image build holds some of the room. Then the backend asks again only while that build is what holds it:
+
+- A build still at its building step stops and its server is deleted. The backend asks again every 5 seconds for up to 1 minute, while Hetzner frees the build's vCPUs.
+- A build taking its snapshot keeps its server until the snapshot is made. The backend asks Hetzner for no server meanwhile, and waits at most 10 minutes. Once the build's server is gone, it asks again for up to 1 minute, as above.
+- Still refused after that, the box is refused, as other projects in the account hold the room.
+
+Why 10 minutes: the box's acquire waits all that time, and bb-box gives a new host from the base image 10 minutes to answer, so a longer wait costs the box more than a new host would. The wait cannot tell whether the build's room alone is enough, as other projects may hold the rest. A snapshot that takes longer, as one of a 320 GB disk can, still ends; the box is refused, and the cool-down sends the boxes after it to another backend.
 
 Why these lengths: a refusal costs nothing, but each one fails a box and keeps a worker waiting on an answer that is not coming. The limit lifts when servers elsewhere in the account go or Hetzner raises it, which takes from minutes to days. A first cool-down of 15 minutes catches the short cases, such as another project's server that is about to go, and keeps a box from waiting long for room that came back. Doubling to 2 hours means a limit that lasts asks Hetzner about 12 times a day, rather than at every acquire, and a person who raises the limit waits at most 2 hours for bb-box to notice. A box needing Hetzner meanwhile goes to another backend.
 
@@ -38,8 +48,8 @@ Why these lengths: a refusal costs nothing, but each one fails a box and keeps a
 A host image build starts only when all of these hold, besides the rules it had:
 
 1. No cool-down from the account's limit is running.
-2. Hetzner boxes are in use or wanted: a host of that architecture runs, or a box of that architecture was asked for in the last 3 days. The backend records when `capacity()` or `acquire()` is asked for each architecture's kinds, at most once a minute. Spares are asked for through `capacity()`, so they count; Hetzner keeps no warm boxes.
-3. The last 3 builds did not all fail. After 3 failures in a row, no build starts until something changes: bb-box's image scripts, BB's app, the backend's settings that shape the build (server type, location, base image and box images), or a box asked for after the last failure. Each change gives one more try.
+2. Hetzner boxes are in use or wanted: a host of that architecture runs, or a box of that architecture was asked for in the last 3 days. The backend records when `acquire()` is called for each architecture's kinds, at most once a minute. Spares are made through `acquire()`, so they count; Hetzner keeps no warm boxes. A call to `capacity()` alone does not count, as the new box form and the provider profile ask it only to show the room.
+3. The last 3 builds did not all fail. After 3 failures in a row, no build starts until something changes: bb-box's image scripts, BB's app, or the backend's settings that shape the build (server type, location, base image and box images). Each change gives one more try at once. A box asked for after the last failure gives one more try too, but only once 24 hours have passed since that failure, so on an install in use a build that keeps failing costs at most one server hour a day. When BB's app cannot be read, it counts as unchanged, so a failure to reach BB's server does not lift the stop.
 
 The 3 days cover a weekend, so a team that works through the week comes back on Monday to a current image. An install that stopped using Hetzner stops building within 3 days. An image that is a little old still works: a host starts from it, and pulls or builds what is missing.
 
@@ -60,5 +70,7 @@ The doctor's **Room for each kind** checks (`hetzner.sizes` and `hetzner.arm-siz
 - A Hetzner account at its limit costs one refused create per cool-down, and a box goes elsewhere at once, or is refused at once with Hetzner's words.
 - A person who raises the limit waits up to 2 hours for bb-box to ask again, less after a short spell at the limit.
 - An install that uses Hetzner only now and then has an older host image when it comes back, and a first box that may wait for a build already under way.
-- A build that keeps failing costs one server hour per change, not one an hour for good.
+- A build that keeps failing costs one server hour per change, and at most one a day while boxes are asked for, not one an hour for good.
+- A box that meets the account's limit while bb-box's own build takes its snapshot waits up to 10 minutes for it, then is refused, rather than up to 30 minutes.
+- A refusal for one architecture's server stops new hosts of both, as Hetzner counts them against one limit.
 - Any backend can say a size never fits through `largestItHolds`. Only Hetzner Cloud does now; the others still refuse such a size as no room.

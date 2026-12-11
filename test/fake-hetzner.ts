@@ -96,6 +96,7 @@ export class FakeHetzner {
   pollsUntilSnapshotMade: number | null = null;
   projectServerLimit = 10;
   accountRefuses: string | null = null;
+  snapshotEurosAGBAMonth = 0.0119;
   readonly soldOutTypeAtLocation = new Set<string>();
   requestsLeftThisHour = 3600;
   readonly requestsPerHour = 3600;
@@ -291,7 +292,7 @@ export class FakeHetzner {
           currency: "EUR",
           vat_rate: "19.00",
           server_types: FAKE_SERVER_TYPES.map((each, index) => ({ id: index + 1, name: each.name, prices: FAKE_LOCATIONS.map((location) => this.#price(location, each)) })),
-          image: { price_per_gb_month: { net: "0.0119000000", gross: "0.0141610000" } },
+          image: { price_per_gb_month: { net: this.snapshotEurosAGBAMonth.toFixed(10), gross: (this.snapshotEurosAGBAMonth * 1.19).toFixed(10) } },
           volume: { price_per_gb_month: { net: "0.0440000000", gross: "0.0523600000" } },
           primary_ips: [
             { type: "ipv4", prices: FAKE_LOCATIONS.map((location) => ({ location, price_hourly: { net: "0.0008000000", gross: "0.0009520000" }, price_monthly: { net: "0.5000000000", gross: "0.5950000000" } })) },

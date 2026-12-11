@@ -77,6 +77,7 @@ export class HetznerHosts {
   readonly #rolesManagedElsewhere: readonly string[];
   readonly #readyAbandonedAfterMs: number | null;
   readonly #accountLimit: AccountLimitOutcomes | null;
+  readonly #log: (line: string) => void;
   #sweeping: Promise<SweepOutcome> | null = null;
 
   constructor(options: {
@@ -89,6 +90,7 @@ export class HetznerHosts {
     rolesManagedElsewhere?: readonly string[];
     readyAbandonedAfterMs?: number;
     accountLimit?: AccountLimitOutcomes;
+    log?: (line: string) => void;
   }) {
     this.#api = options.api;
     this.#storage = options.storage;
@@ -99,6 +101,7 @@ export class HetznerHosts {
     this.#rolesManagedElsewhere = options.rolesManagedElsewhere ?? [];
     this.#readyAbandonedAfterMs = options.readyAbandonedAfterMs ?? null;
     this.#accountLimit = options.accountLimit ?? null;
+    this.#log = options.log ?? (() => {});
   }
 
   get #recordPrefix(): string {
@@ -192,7 +195,7 @@ export class HetznerHosts {
         await this.#accountLimit?.made();
         record = { ...record, serverId: server.server.id, ipv4: server.server.ipv4, ipv6: server.server.ipv6 };
         await this.#save(record);
-        for (const id of server.server.primaryIpIds) await this.#api.setPrimaryIpLabels(id, this.labelsOf(record.hostId), signal);
+        await this.#labelPrimaryIps(record, server.server.primaryIpIds, signal);
         for (const action of server.startActions) await this.#api.waitAction(action, signal);
         const running = await this.#api.waitUntilRunning(server.server.id, signal);
         record = { ...record, state: "ready", ipv4: running.ipv4, ipv6: running.ipv6 };
@@ -204,6 +207,15 @@ export class HetznerHosts {
       }
     } finally {
       this.#inThisProcess.delete(hostId);
+    }
+  }
+
+  async #labelPrimaryIps(record: HostRecord, ids: readonly number[], signal?: AbortSignal): Promise<void> {
+    for (const id of ids) {
+      await this.#api.setPrimaryIpLabels(id, this.labelsOf(record.hostId), signal).catch((error: unknown) => {
+        if (signal?.aborted) throw error;
+        this.#log(`Hetzner Cloud did not label primary IP ${id} of server ${record.serverName}, so the sweep labels it: ${error instanceof Error ? error.message : String(error)}`);
+      });
     }
   }
 

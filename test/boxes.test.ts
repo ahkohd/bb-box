@@ -2325,6 +2325,20 @@ test("a spare gives its room to a thread's box that finds none, and comes back o
   assert.deepEqual(world.errors, []);
 });
 
+test("a spare gives no room to a box larger than its backend can ever hold (#1572)", async () => {
+  const logs: string[] = [];
+  const world = setup({ maxGuests: 2, largest: { cores: 4, memoryMiB: 8 * GiB, diskGiB: 64 } }, { log: (line) => logs.push(line) });
+  world.backend.saysLargestItHolds = true;
+  world.general = { ...world.general, spares: { linux: 1 } };
+  await world.boxes.keepSpares();
+  await world.boxes.idle();
+  const [spare] = await world.boxes.list(SPARES);
+  assert.equal(spare?.enrol.state, "enrolled");
+  await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux-desktop", size: { cores: 12 } }), (error: unknown) => error instanceof BoxError && error.code === "invalid_size");
+  assert.deepEqual((await world.boxes.list(SPARES)).map((box) => box.id), [spare.id], "the spare is kept");
+  assert.ok(!logs.some((line) => line.startsWith("Releasing spare box")), logs.join("\n"));
+});
+
 test("a claimed spare's guest is relabelled for its new owner, and renamed when its name changes (036)", async () => {
   const world = setup();
   world.general = { ...world.general, spares: { linux: 2 } };

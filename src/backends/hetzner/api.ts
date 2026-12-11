@@ -199,7 +199,6 @@ export function selectorMatchingAll(labels: Labels): string {
   return Object.entries(labels).map(([key, value]) => `${key}=${value}`).join(",");
 }
 
-
 export class Hetzner {
   readonly #base: string;
   readonly #auth: string;
