@@ -92,7 +92,7 @@ A backend's kinds field lists the kinds it offers. Left empty, it offers every k
 - A backend kept for projects still comes first for its projects' threads, but only for the kinds it offers. Linux boxes for those threads come from the next backend.
 - A spare already made there of a kind it no longer offers is released, and a backend that offers the kind makes the next one.
 - A warm count for a kind it no longer offers is kept but unused, and its warm boxes are released. They come back if the backend offers the kind again.
-- A fork of a box of a kind it no longer offers is refused there, as a fork stays on its source's backend. The box itself keeps working, and can stop, start, be snapshotted and be released.
+- A fork of a box of a kind it no longer offers is refused there, as a fork stays on its source's backend. The box itself keeps working. It can stop, start, grow, shrink, be snapshotted, be restored, even onto a new guest, and be released.
 - Its builds of projects' images for those kinds are not used or made again, and the night's rebuild leaves its standard images of those kinds. `bb box images build` still rebuilds one by name.
 
 Turning a kind off in the Kinds list above is different: it stops every backend offering it.
