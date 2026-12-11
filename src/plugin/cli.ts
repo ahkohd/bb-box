@@ -473,7 +473,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             }),
         }),
         stats: cliCommand({
-          summary: `How you used boxes over time: for thread boxes, your machines and spares apart, the boxes made, how many failed, box hours, the most running at once, the median time to ready, and where history starts. By default the last ${DEFAULT_DAYS} days by day, in the BB machine's time zone, with weeks from Monday. Days, weeks, threads, models and most at once with a filter or group are kept about 400 days; before that, stats are kept by month. --json gives the same as the Stats view reads.`,
+          summary: `How you used boxes over time: for thread boxes, your machines and spares apart, the boxes made, how many failed, box hours, the most running at once, the median time to ready, the estimated cost before VAT in each backend's own currency, and where history starts. Cost counts only backends whose bill ${PRODUCT} can see, never adds currencies, and says what it leaves out. By default the last ${DEFAULT_DAYS} days by day, in the BB machine's time zone, with weeks from Monday. Days, weeks, threads, models and most at once with a filter or group are kept about 400 days; before that, stats are kept by month. --json gives the same as the Stats view reads.`,
           options: {
             since: { type: "string", description: `The first day, as YYYY-MM-DD, or all for all history. Defaults to ${DEFAULT_DAYS - 1} days before --until. A week, month or year it cuts short counts only its days from then.` },
             until: { type: "string", description: "The last day, as YYYY-MM-DD, on or after --since. Defaults to today. A week, month or year it cuts short counts only its days up to then." },

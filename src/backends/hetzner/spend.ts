@@ -29,6 +29,23 @@ export function spentThisMonth(servers: readonly BilledServer[], price: EurosBef
   return servers.reduce((sum, server) => sum + billedThisMonth(server, price, nowMs), 0);
 }
 
+function billedInMonthUpTo(server: BilledServer, price: EurosBeforeVat, monthStartMs: number, atMs: number): number {
+  const from = Math.max(server.startedAtMs, monthStartMs);
+  const to = Math.min(server.endedAtMs ?? atMs, atMs);
+  if (to <= from) return 0;
+  return Math.min(price.monthly, Math.ceil((to - from) / HOUR_MS) * price.hourly);
+}
+
+export function billedBetween(server: BilledServer, price: EurosBeforeVat, fromMs: number, toMs: number): number {
+  let sum = 0;
+  for (let month = startOfMonthUtc(fromMs); month < toMs; month = startOfNextMonthUtc(month)) {
+    const from = Math.max(fromMs, month);
+    const to = Math.min(toMs, startOfNextMonthUtc(month));
+    sum += billedInMonthUpTo(server, price, month, to) - billedInMonthUpTo(server, price, month, from);
+  }
+  return sum;
+}
+
 export function nextHourOf(servers: number, price: EurosBeforeVat): number {
   return servers * price.hourly;
 }

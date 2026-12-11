@@ -47,10 +47,12 @@ import {
   type ReleaseHooks,
   type ResizePlan,
   type Resizing,
+  type BilledCharge,
+  type BoxMeter,
 } from "../types.ts";
 import { Hetzner, HetznerError, type EurosBeforeVat, type HetznerFetch, type ServerType } from "./api.ts";
 import { HetznerHosts, IMAGE_BUILD_ROLE, serverNamePrefix, serverNamePrefixBeforeHz, type HostRecord } from "./hosts.ts";
-import { euros, serverAndIpv4, spentThisMonth, startOfMonthUtc, type BilledServer } from "./spend.ts";
+import { billedBetween, euros, serverAndIpv4, spentThisMonth, startOfMonthUtc, type BilledServer } from "./spend.ts";
 import { PRODUCT } from "../../brand.ts";
 
 export interface HetznerConfig {
@@ -104,7 +106,11 @@ interface HostRoom {
 
 interface BilledServerOfType extends BilledServer {
   readonly serverType?: string;
+  readonly heldBoxes?: boolean;
 }
+
+export const HETZNER_COST_ESTIMATE =
+  "each host's started hours each day, at most its monthly price with its IPv4, at the price when box stats copied the day, shared among that day's boxes by their hours. A host that held no boxes, such as an image build, is not shared. Today counts up to the last sweep.";
 
 const HOST_KEY = "hetznerHost";
 export const HETZNER_KEEP_OFF = `a box's snapshots stay on its Hetzner Cloud host and go when the box is released, as ${PRODUCT} never keeps a host running to hold a snapshot`;
@@ -210,6 +216,7 @@ export class HetznerBackend implements Backend {
   readonly id: string;
   readonly nature = "virtual" as const;
   readonly hostOs = "linux" as const;
+  readonly meter: BoxMeter = { chargesForTheDay: (from, to, signal) => this.#chargesForTheDay(from, to, signal), howEstimated: HETZNER_COST_ESTIMATE };
   readonly #config: HetznerConfig;
   readonly #context: BackendContext;
   readonly #options: HetznerBackendOptions;
@@ -241,12 +248,12 @@ export class HetznerBackend implements Backend {
       storage: context.storage,
       installId: context.installId,
       now: this.#now,
-      whenGone: (record, goneAtMs) => this.#billEnded(record, goneAtMs),
+      whenGone: (record, goneAtMs) => this.#billEnded(record, goneAtMs, true),
       rolesManagedElsewhere: [IMAGE_BUILD_ROLE],
     });
     this.#hostImages = new HostImages({
       api: this.#api,
-      builds: new HetznerHosts({ api: this.#api, storage: context.storage, installId: context.installId, now: this.#now, whenGone: (record, goneAtMs) => this.#billEnded(record, goneAtMs), role: IMAGE_BUILD_ROLE, readyAbandonedAfterMs: BUILD_ABANDONED_AFTER_MS }),
+      builds: new HetznerHosts({ api: this.#api, storage: context.storage, installId: context.installId, now: this.#now, whenGone: (record, goneAtMs) => this.#billEnded(record, goneAtMs, false), role: IMAGE_BUILD_ROLE, readyAbandonedAfterMs: BUILD_ABANDONED_AFTER_MS }),
       installLabels: { "bbbox-install": context.installId },
       storage: context.storage,
       now: this.#now,
@@ -1161,17 +1168,33 @@ export class HetznerBackend implements Backend {
 
   async #spentThisMonth(signal?: AbortSignal): Promise<number> {
     const now = this.#now();
-    const ended = (await Promise.all((await this.#context.storage.list(BILLED_PREFIX)).map((key) => this.#context.storage.get<BilledServerOfType>(key)))).filter((each): each is BilledServerOfType => each !== undefined);
-    const records = [...(await this.hostRecords.records()), ...(await this.#hostImages.builds.records())];
-    const running: BilledServerOfType[] = records.filter((record) => record.serverId !== null || record.state === "ready").map((record) => ({ hostId: record.hostId, startedAtMs: record.claimedAtMs, endedAtMs: null, serverType: record.serverType }));
     let sum = 0;
-    for (const server of [...ended, ...running]) sum += spentThisMonth([server], await this.#price(server.serverType ?? this.#config.serverType, signal), now);
+    for (const server of await this.#billedServers()) sum += spentThisMonth([server], await this.#price(server.serverType ?? this.#config.serverType, signal), now);
     return sum;
   }
 
-  async #billEnded(record: HostRecord, goneAtMs: number): Promise<void> {
+  async #billedServers(): Promise<BilledServerOfType[]> {
+    const ended = (await Promise.all((await this.#context.storage.list(BILLED_PREFIX)).map((key) => this.#context.storage.get<BilledServerOfType>(key)))).filter((each): each is BilledServerOfType => each !== undefined);
+    const running = (records: readonly HostRecord[], heldBoxes: boolean): BilledServerOfType[] =>
+      records.filter((record) => record.serverId !== null || record.state === "ready").map((record) => ({ hostId: record.hostId, startedAtMs: record.claimedAtMs, endedAtMs: null, serverType: record.serverType, heldBoxes }));
+    const endedIds = new Set(ended.map((each) => each.hostId));
+    const live = [...running(await this.hostRecords.records(), true), ...running(await this.#hostImages.builds.records(), false)].filter((each) => !endedIds.has(each.hostId));
+    return [...ended, ...live];
+  }
+
+  async #chargesForTheDay(from: number, to: number, signal?: AbortSignal): Promise<readonly BilledCharge[]> {
+    const charges: BilledCharge[] = [];
+    for (const server of await this.#billedServers()) {
+      if (server.startedAtMs >= to || (server.endedAtMs !== null && server.endedAtMs <= from)) continue;
+      const amount = billedBetween(server, await this.#price(server.serverType ?? this.#config.serverType, signal), from, to);
+      if (amount > 0) charges.push({ amount, currency: "EUR", sharedAmongTheDaysBoxes: server.heldBoxes ?? true });
+    }
+    return charges;
+  }
+
+  async #billEnded(record: HostRecord, goneAtMs: number, heldBoxes: boolean): Promise<void> {
     if (record.serverId === null) return;
-    await this.#context.storage.set(BILLED_PREFIX + record.hostId, { hostId: record.hostId, startedAtMs: record.claimedAtMs, endedAtMs: goneAtMs, serverType: record.serverType } satisfies BilledServerOfType);
+    await this.#context.storage.set(BILLED_PREFIX + record.hostId, { hostId: record.hostId, startedAtMs: record.claimedAtMs, endedAtMs: goneAtMs, serverType: record.serverType, heldBoxes } satisfies BilledServerOfType);
     const before = startOfMonthUtc(startOfMonthUtc(goneAtMs) - 1);
     for (const key of await this.#context.storage.list(BILLED_PREFIX)) {
       const each = await this.#context.storage.get<BilledServer>(key);

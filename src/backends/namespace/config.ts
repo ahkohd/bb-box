@@ -22,7 +22,18 @@ export interface NamespaceConfig {
   readonly machines: number;
   readonly longestLifeHours: number;
   readonly largestMachine: MacShape | null;
+  readonly machinePrices?: readonly MachinePrice[];
   readonly iosHosts?: NamespaceIosHosts;
+}
+
+export const PRICED_SYSTEMS = ["macos", "linux"] as const;
+export type PricedSystem = (typeof PRICED_SYSTEMS)[number];
+
+export interface MachinePrice {
+  readonly os: PricedSystem;
+  readonly cores: number;
+  readonly memoryGB: number;
+  readonly dollarsAnHour: number;
 }
 
 export const NAMESPACE_IOS_HOSTS_DEFAULTS: NamespaceIosHosts = { on: true, most: null, ahead: 1, resettingMost: 2, diskReserveGiB: 20 };
@@ -46,6 +57,7 @@ export const NAMESPACE_KEYS = {
   machines: "machines",
   longestLifeHours: "longest-life-hours",
   largestMachine: "largest-machine",
+  machinePrices: "machine-prices",
   iosHostsOn: "ios-hosts-on",
   iosHostsMost: "ios-hosts-most",
   iosHostsAhead: "ios-hosts-ahead",
@@ -95,6 +107,13 @@ export const NAMESPACE_FIELDS: Readonly<Record<string, FieldDescriptor>> = {
     description: `The largest Mac ${PRODUCT} asks for, as cores x memory in GB, such as 6x14. A box that needs a larger one is refused before ${PRODUCT} asks Namespace, so another backend can take it. Empty: the largest the workspace allows, which ${PRODUCT} reads from Namespace when the token may, or learns the first time Namespace refuses a Mac for its size.`,
     group: "boxes",
   },
+  [NAMESPACE_KEYS.machinePrices]: {
+    type: "string",
+    label: "Price a machine hour",
+    description:
+      `What Namespace bills an hour for each machine shape, in US dollars before tax, for box stats' cost. Give the OS, cores x memory in GB, then the price, such as macos 6x14=0.42, linux 4x8=0.08. Namespace bills by the minute while a machine exists, stopped or not. ${PRODUCT} records the price when a box is made, so a change counts from then on. Empty: Namespace's box hours count as unpriced.`,
+    group: "boxes",
+  },
   [NAMESPACE_KEYS.iosHostsOn]: {
     type: "boolean",
     label: "Shared iOS hosts",
@@ -134,6 +153,19 @@ export const NAMESPACE_FIELDS: Readonly<Record<string, FieldDescriptor>> = {
 
 const VERSION = /^[0-9]{2}(\.[0-9x]+)?$/;
 const SHAPE = /^([0-9]+)\s*x\s*([0-9]+)$/i;
+
+const MACHINE_PRICE = /^(macos|linux)\s+([0-9]+)\s*x\s*([0-9]+)\s*=\s*([0-9]+(?:\.[0-9]+)?)$/i;
+
+export function parseMachinePrices(text: string): readonly MachinePrice[] | null {
+  const parts = text.split(",").map((part) => part.trim()).filter(Boolean);
+  const prices: MachinePrice[] = [];
+  for (const part of parts) {
+    const match = MACHINE_PRICE.exec(part);
+    if (!match) return null;
+    prices.push({ os: match[1]!.toLowerCase() as PricedSystem, cores: Number(match[2]), memoryGB: Number(match[3]), dollarsAnHour: Number(match[4]) });
+  }
+  return prices;
+}
 
 export function parseMacShape(text: string): MacShape | null {
   const match = SHAPE.exec(text.trim());
@@ -176,6 +208,8 @@ export function parseNamespacePart(part: BackendPart): ParsedBackend<NamespaceCo
   const largestText = text(values, NAMESPACE_KEYS.largestMachine);
   const largestMachine = largestText ? parseMacShape(largestText) : null;
   if (largestText && !largestMachine) problem(NAMESPACE_KEYS.largestMachine, "Namespace: the largest machine is not one such as 6x14, cores x memory in GB.");
+  const machinePrices = parseMachinePrices(text(values, NAMESPACE_KEYS.machinePrices));
+  if (!machinePrices) problem(NAMESPACE_KEYS.machinePrices, "Namespace: give each machine's price as the OS, cores x memory in GB and dollars an hour, separated by commas, such as macos 6x14=0.42, linux 4x8=0.08.");
 
   const on = values[NAMESPACE_KEYS.iosHostsOn];
   const mostText = values[NAMESPACE_KEYS.iosHostsMost];
@@ -189,5 +223,5 @@ export function parseNamespacePart(part: BackendPart): ParsedBackend<NamespaceCo
   const iosHosts: NamespaceIosHosts = { on: on === undefined || on === null ? NAMESPACE_IOS_HOSTS_DEFAULTS.on : on === true || on === "true", most, ahead, resettingMost, diskReserveGiB };
 
   if (problems.length || !isRegion(region)) return { ok: false, problems };
-  return { ok: true, config: { token, region, macosVersion, machines, longestLifeHours, largestMachine, iosHosts } };
+  return { ok: true, config: { token, region, macosVersion, machines, longestLifeHours, largestMachine, machinePrices: machinePrices ?? [], iosHosts } };
 }

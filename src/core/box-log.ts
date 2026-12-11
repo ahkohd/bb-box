@@ -140,12 +140,15 @@ export type Power = (typeof POWERS)[number];
 export const BOX_ORIGINS = ["cold", "spare", "warm", "fork"] as const;
 export type BoxOrigin = (typeof BOX_ORIGINS)[number];
 
-export interface BoxPrice {
-  readonly perHour: number;
-  readonly currency: string;
-  readonly bills: "running" | "existing";
-  readonly rounds: string;
-}
+export const BILLINGS = ["running", "existing"] as const;
+export type Billing = (typeof BILLINGS)[number];
+export const ROUNDINGS = ["second", "minute", "hour"] as const;
+export type Rounding = (typeof ROUNDINGS)[number];
+
+export type BoxPrice =
+  | { readonly is: "priced"; readonly perHour: number; readonly currency: string; readonly bills: Billing; readonly rounds: Rounding }
+  | { readonly is: "unpriced"; readonly bills: Billing }
+  | { readonly is: "not-billed"; readonly bills: Billing; readonly why: string };
 
 export interface FactSize {
   readonly cores: number;

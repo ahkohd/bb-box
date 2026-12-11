@@ -89,6 +89,7 @@ import { openBoxFiles, unopenedFiles } from "./attached-files.ts";
 import { BOX_LOG_GAPS_KEY, BOX_LOG_MIGRATIONS, BoxLogStore } from "./box-log-store.ts";
 import { askerOf } from "./asker.ts";
 import { recordSeen, releasedSeen } from "../core/box-stats.ts";
+import { backendsThatPriceBoxes, copyBilledCharges, priceFromMeter } from "../core/box-charges.ts";
 import { BOX_HISTORY_MIGRATIONS, BoxHistoryStore } from "./box-history-store.ts";
 import { createBoxHistory, type BoxHistoryApp } from "./box-history.ts";
 import { SNAPSHOT_MIGRATIONS, SnapshotStore } from "./snapshot-store.ts";
@@ -98,7 +99,7 @@ import { FakeSnapshotPrices, MachineRestores, SnapshotHolds, ZfsOrder } from "./
 import { registerSnapshotTools } from "./snapshot-tools.ts";
 import { TurnHold } from "./turn-hold.ts";
 import { ReachCheck } from "../core/reach.ts";
-import { byBbBox, type Actor } from "../core/box-log.ts";
+import { byBbBox, type Actor, type BoxPrice } from "../core/box-log.ts";
 import { RecordingInputs } from "../core/record-input.ts";
 import { recordingChecks } from "../core/record-support.ts";
 import { ClipFfmpegLedger } from "./record-device.ts";
@@ -247,6 +248,7 @@ export interface BbBox {
   /** The projects' images a box can choose (049), marked as `project`'s or not, with their projects' names and builds. */
   imageOptions(project: string | null): Promise<ImageOptionView[]>;
   backendViews(): BackendView[];
+  costEstimates(): readonly { readonly backend: string; readonly words: string }[];
   /** A provider's profile for the New box form's (i): one capacity call to the provider, made only when asked. */
   providerProfile(backendId: string, signal?: AbortSignal): Promise<ProviderProfile>;
   offerRooms(kindId: string, size?: SizeRequest): Promise<OfferRoom[]>;
@@ -1248,6 +1250,15 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     },
   });
 
+  const pricedForStats = (box: BoxRecord): BoxPrice | null => {
+    try {
+      return priceFromMeter(backends.get(box.backend), box.kind, box.size);
+    } catch (error) {
+      logError("price a box for box stats", error);
+      return null;
+    }
+  };
+
   bb.background.service("sweeper", {
     async start(signal) {
       // Each step ends its wait when the plugin stops: BB may no longer answer
@@ -1268,8 +1279,10 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         if (signal.aborted) break;
         await step("reconcile box stats", async () => {
           const listedAt = Date.now();
-          boxLog.reconcile((await boxes.all()).map(recordSeen), () => releasedSeen(snapshotStore.records()), listedAt);
+          const seen = (await boxes.all()).map((box) => ({ ...recordSeen(box), price: pricedForStats(box) }));
+          boxLog.reconcile(seen, () => releasedSeen(snapshotStore.records()), listedAt, backendsThatPriceBoxes(backends.active()));
         });
+        await step("copy billed charges for box stats", () => copyBilledCharges(backends.active(), boxLog, Date.now(), signal));
         await step("prune the box log", async () => boxLog.prune(new Set((await boxes.all()).map((box) => box.id))));
         await step("sweep enrolment", () => enrolment.sweep(signal));
         // An abort during a sweep came before this sleep began: sleep sees it at once.
@@ -1684,6 +1697,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         }),
       );
     },
+    costEstimates: () => backends.active().flatMap((backend) => (backend.meter ? [{ backend: backend.id, words: backend.meter.howEstimated }] : [])),
     backendViews: () =>
       backends.statuses().map((backend) => ({
         ...backend,
