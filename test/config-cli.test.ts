@@ -74,6 +74,10 @@ async function start(options: { failDoctor?: () => string | undefined; boat?: bo
     document: () => withoutSecretVersions(app.configuration.exported()),
     revision: () => app.configuration.document.revision,
     rpc: <T,>(method: string, input: unknown) => harness.behavior.callRpc(method as never, input as never) as Promise<T>,
+    tool: async (name: string, input: unknown) => {
+      const result = await harness.behavior.callAgentTool(name, input, { threadId: THREAD, projectId: "prj_cli" });
+      return typeof result === "string" ? result : result.content.map((part) => ("text" in part ? part.text : "")).join("");
+    },
   };
 }
 
@@ -997,4 +1001,36 @@ test("backend set --projects keeps a backend for BB projects by name or ID, stor
   assert.equal(cleared.exitCode, 0, cleared.stderr);
   assert.match(cleared.stdout ?? "", /  backends\.fake\.projects: prj_cli, prj_home → every project\n/);
   assert.equal(document().backends[0]!.projects, undefined);
+});
+
+test("backend set --field kinds= sets the kinds a backend offers, refuses one its type cannot make, and --unset kinds offers every kind again; the CLI, the doctor and box_list show it (#1587)", async () => {
+  const { cli, document, tool } = await start();
+  assert.equal((await cli(["backend", "add", "fake", "--projects", "client work", "--no-doctor"])).exitCode, 0);
+
+  const set = await cli(["backend", "set", "fake", "--field", "kinds=linux-desktop", "--no-doctor"]);
+  assert.equal(set.exitCode, 0, set.stderr);
+  assert.match(set.stdout ?? "", /  backends\.fake\.kinds: every kind it can → linux-desktop\n/);
+  assert.deepEqual(document().backends.find((backend) => backend.id === "fake")!.kinds, ["linux-desktop"]);
+  assert.ok(!("kinds" in document().backends.find((backend) => backend.id === "fake")!.fields), "kinds is the backend's setting, not one of its driver's fields");
+
+  const refused = await cli(["backend", "set", "fake", "--field", "kinds=macos"]);
+  assert.equal(refused.exitCode, 1);
+  assert.match(`${refused.stdout ?? ""}${refused.stderr ?? ""}`, /Fake host cannot offer macos boxes\. Fake host can offer linux, linux-desktop\./);
+  assert.deepEqual(document().backends.find((backend) => backend.id === "fake")!.kinds, ["linux-desktop"], "a refusal changes nothing");
+
+  assert.match((await cli(["backend", "list"])).stdout ?? "", /fake \(Fake host[^\n]*offers linux-desktop \(set in its kinds field\)/);
+  assert.match((await cli(["backend", "fields", "fake"])).stdout ?? "", /\n  kinds \(kinds, separated by commas\) \[kinds\]: Kinds it offers\. Of linux, linux-desktop; another backend makes the rest\. Now: linux-desktop\./);
+  const kinds = (await cli(["kinds", "--thread", THREAD])).stdout ?? "";
+  assert.match(kinds, /\nfake offers linux-desktop \(set in its kinds field\)\.\n/);
+  assert.ok(!kinds.split("\n").some((line) => line.startsWith("linux:")), "linux is not offered by the backend that does not offer it");
+  assert.match((await cli(["doctor"])).stdout ?? "", /fake offers linux-desktop \(set in its kinds field\)\. Other kinds come from the next backend that offers them\./);
+  const listed = await tool("box_list", {});
+  assert.match(listed, /\n\nProviders that make only some kinds:\n- [^\n]+ makes only linux-desktop boxes\./);
+  assert.doesNotMatch(listed, /kinds field|--field/, "an agent reads what the provider makes, not how to change it");
+
+  const cleared = await cli(["backend", "set", "fake", "--unset", "kinds", "--no-doctor"]);
+  assert.equal(cleared.exitCode, 0, cleared.stderr);
+  assert.match(cleared.stdout ?? "", /  backends\.fake\.kinds: linux-desktop → every kind it can\n/);
+  assert.equal(document().backends.find((backend) => backend.id === "fake")!.kinds, undefined);
+  assert.doesNotMatch(await tool("box_list", {}), /Providers that make only some kinds/);
 });

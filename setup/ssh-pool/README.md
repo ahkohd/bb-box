@@ -244,7 +244,7 @@ It takes the same options as `setup.sh`, except `--reset-hook`.
   owns its copies in `~/.local`, `~/.codex` and npm's own folder,
   `~/.npm-global`, and their own updaters work
   ([113](../../docs/decisions/113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md),
-  [121](../../docs/decisions/121-the-box-users-npm-global-packages-have-a-folder-of-their-own.md)).
+  [124](../../docs/decisions/124-the-box-users-npm-global-packages-have-a-folder-of-their-own.md)).
   The Mac's waiting box user and its spare iOS slots, ready or being made,
   get the new ones when the setup ends. Then the setup removes the copies an
   older setup put in `/usr/local/lib/bb-box`, unless a box holds the Mac or

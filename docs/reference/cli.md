@@ -7,7 +7,7 @@
 | Command | What it does |
 | --- | --- |
 | [`bb box doctor`](#bb-box-doctor) | Check each backend's settings and host, and say how to fix what is wrong. |
-| [`bb box kinds`](#bb-box-kinds) | List the kinds of box the active backends offer. In a thread, or with `--thread`, only those of the backends that serve its project. |
+| [`bb box kinds`](#bb-box-kinds) | List the kinds of box the active backends offer, and the backends whose kinds field limits what they offer. In a thread, or with `--thread`, only those of the backends that serve its project. |
 | [`bb box list`](#bb-box-list) | List a thread's boxes, or every box with `--all`. With `--json`, each box names its thread. |
 | [`bb box acquire`](#bb-box-acquire) | Acquire a box for a thread and wait until it answers. |
 | [`bb box status`](#bb-box-status) | Show one box, checking its power state with the backend. |
@@ -32,7 +32,7 @@
 | [`bb box image show`](#bb-box-image-show) | Print a project's image's script, and its check, as BB Box keeps them (049). |
 | [`bb box image try`](#bb-box-image-try) | Try a project's image's script as a build runs it (049), on a kind it covers, and remove what the try made. It prints each check's result and the build's last lines, and exits 1 if one failed. |
 | [`bb box images list`](#bb-box-images-list) | List the standard images BB Box rebuilds (049): each one's build and age, why it is due, and what its last rebuild did, most needed first. Then the images a backend builds and refreshes by itself, such as each Namespace backend's Linux images in its workspace's registry and each boat.dev backend's templates; `--json` gives only the first. |
-| [`bb box images refresh`](#bb-box-images-refresh) | Rebuild the standard images that are due (049), one at a time, most needed first, and start none after the time limit. A BB script automation runs it each night. It ends with a line per image, and exits 1 if one failed. Should this command end first, the run goes on. |
+| [`bb box images refresh`](#bb-box-images-refresh) | Rebuild the standard images that are due (049), one at a time, most needed first, and start none after the time limit. A BB script automation runs it each night. It ends with a line per image, and exits 1 if one failed. Should this command end first, the run goes on, unless BB Box stopped or reloaded. |
 | [`bb box images build`](#bb-box-images-build) | Rebuild one standard image now, due or not, and whatever its last rebuild did (049), and replace it when its trial box passes. `--try` checks a new build and keeps the old one. |
 | [`bb box images versions`](#bb-box-images-versions) | Show what each followed tool's pin is for. A rebuild of the standard Linux images takes upstream's latest stable Claude Code, Codex, pi, gh and Chrome, each with the SHA-256 it publishes, and the day's apt snapshot, never older than this BB Box's pins (049). Windows images and the pool's Macs install the pins as they are. It also says which versions the standard images carry now. |
 | [`bb box setup docker`](#bb-box-setup-docker) | Set up Docker for boxes, as the Box panel's first run does: on the BB machine that runs BB, or `--machine`, turn Docker on with the Linux image alone and wait while it builds, usually 5 to 12 min. Where something stands in the way, it gives that machine's line to fix it. `--no-wait` starts it and says how far the build is; run it again to see. |
@@ -47,7 +47,7 @@
 | [`bb box backend types`](#bb-box-backend-types) | List the types of backend BB Box has: what each is for, what setting it up needs, the kinds it makes, and its setup guide and scripts in BB Box's repository. |
 | [`bb box backend fields`](#bb-box-backend-fields) | List a backend type's fields, or a backend's with their values now: each key, what it takes, whether it is a secret, and the first line of its help. Secrets show only as set or not. |
 | [`bb box backend add`](#bb-box-backend-add) | Add a backend, on unless `--off`, through the same checked save as the settings page, then run its checks. Secrets come only from a dotenv file or stdin. Exits 2 when it saved and its checks failed. |
-| [`bb box backend set`](#bb-box-backend-set) | Change a backend: its fields, secrets, switch, name, warm boxes or the projects it is kept for, through the same checked save as the settings page, then run its checks. Exits 2 when it saved and its checks failed. |
+| [`bb box backend set`](#bb-box-backend-set) | Change a backend: its fields, secrets, switch, name, warm boxes, the projects it is kept for, or the kinds it offers with `--field` kinds=, through the same checked save as the settings page, then run its checks. Exits 2 when it saved and its checks failed. |
 | [`bb box backend remove`](#bb-box-backend-remove) | Remove a backend: its settings, its secrets, which cannot be got back, and its warm boxes. Refused while it has boxes, as on the settings page. Asks for `--yes`. |
 | [`bb box backend host add`](#bb-box-backend-host-add) | Add a host to a backend whose hosts are set up alike, such as a Mac to Tart. The SSH host pool lists its machines in its machines field instead: bb box backend set ssh-pool `--add-line`. |
 | [`bb box backend host set`](#bb-box-backend-host-set) | Change a backend's host: its fields, or its switch. Off, it takes no new boxes, and its boxes keep working. |
@@ -90,7 +90,7 @@ Options:
 
 ## bb box kinds
 
-List the kinds of box the active backends offer. In a thread, or with `--thread`, only those of the backends that serve its project.
+List the kinds of box the active backends offer, and the backends whose kinds field limits what they offer. In a thread, or with `--thread`, only those of the backends that serve its project.
 
 ```text
 Usage:
@@ -374,7 +374,7 @@ Options:
   --until <value>             The last day, as YYYY-MM-DD, on or after --since. Defaults to today. A week, month or year it cuts short counts only its days up to then.
   --by <day|week|month|year>  One row for each day, week, month or year. Defaults to day.
   --group <os|kind|backend|project|size|thread|model>  Split each row by OS, kind, backend, project, size, thread or the asking agent's model.
-  --backend <value>           Only boxes from this backend, by its name from bb box kinds, such as "Docker on build-1", or its ID. One box stats do not know is refused, with the names they know.
+  --backend <value>           Only boxes from this backend, by the name box stats print for it, such as "Docker on build-1" or "Namespace (a)", or by its ID. A name box stats do not know, or one two backends share, is refused, with the names to give instead.
   --os <value>                Only boxes of this OS: Linux, macOS, Windows, iOS or Android. Another is refused.
   --project <value>           Only boxes of this project, by its name or ID. One box stats do not know is refused, with the names they know.
   --json                      Print JSON.
@@ -542,7 +542,7 @@ Options:
 
 ## bb box images refresh
 
-Rebuild the standard images that are due (049), one at a time, most needed first, and start none after the time limit. A BB script automation runs it each night. It ends with a line per image, and exits 1 if one failed. Should this command end first, the run goes on.
+Rebuild the standard images that are due (049), one at a time, most needed first, and start none after the time limit. A BB script automation runs it each night. It ends with a line per image, and exits 1 if one failed. Should this command end first, the run goes on, unless BB Box stopped or reloaded.
 
 ```text
 Usage:
@@ -783,7 +783,7 @@ Options:
 
 ## bb box backend set
 
-Change a backend: its fields, secrets, switch, name, warm boxes or the projects it is kept for, through the same checked save as the settings page, then run its checks. Exits 2 when it saved and its checks failed.
+Change a backend: its fields, secrets, switch, name, warm boxes, the projects it is kept for, or the kinds it offers with `--field` kinds=, through the same checked save as the settings page, then run its checks. Exits 2 when it saved and its checks failed.
 
 ```text
 Usage:

@@ -133,6 +133,7 @@ import {
   type WithheldKind,
   type IdentitySource,
   type ForkArming,
+  ALREADY_REMOVED,
 } from "../types.ts";
 import { sizesCheck } from "../fit.ts";
 import { WINDOWS_HARDWARE_CURSOR, judgeImage, recordFromJson, recordInDescription } from "../images.ts";
@@ -2971,11 +2972,11 @@ export class ProxmoxQemuBackend implements Backend {
   }
 
   /** Removes an image box or a captured build of this install's, and nothing else. */
-  async #removeImage(ref: string, signal?: AbortSignal): Promise<void> {
+  async #removeImage(ref: string, signal?: AbortSignal): Promise<typeof ALREADY_REMOVED | void> {
     const vmid = Number(ref);
     const api = await this.client();
     const config = await this.#guestConfig(api, vmid, signal);
-    if (!config) return;
+    if (!config) return ALREADY_REMOVED;
     const tags = parseTags(config.tags);
     const ours = tags.includes(installTag(this.#context.installId)) && (tags.includes(IMAGE_BOX) || tags.some((tag) => tag.startsWith(IMAGE_TAG)));
     if (this.#allTemplates().includes(vmid) || !ours || !this.#inRange(vmid)) throw new Error(`VM ${vmid} is not an image box or build of this install's, so ${PRODUCT} leaves it.`);

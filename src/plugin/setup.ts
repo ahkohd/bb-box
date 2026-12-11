@@ -27,13 +27,14 @@ import { namedImage, projectImage, withImage } from "../core/project-images.ts";
 import { readableState } from "./monitor.ts";
 import { BoxError, Boxes, SPARES, forgetRefusal, ownedByThread, type BoxRecord, type ThreadAnswer , type ResizeAnswer } from "../core/boxes.ts";
 import { EVERYONE, reservedChecks, threadAudience, type Audience } from "../core/reserved.ts";
+import { kindsSetChecks, withKindsSet, type BackendKinds } from "../core/backend-kinds.ts";
 import type { ProjectChoice } from "./config-edits.ts";
 import type { SizeRequest } from "../core/sizes.ts";
 import { boxFiles as boxFilesOf } from "../core/box-files.ts";
 import { Computer, swayKeyboardScript, swayRestoreScript, swayStageScript, type ComputerDeps } from "../core/computer.ts";
 import { DeviceComputer } from "../core/device-computer.ts";
 import type { GeneralConfig } from "../core/config.ts";
-import { GENERAL_DEFAULTS, emptyDocument, type BackendConfig, type ConfigDocument, type ImageConfig, type InUse } from "../core/document.ts";
+import { GENERAL_DEFAULTS, backendOffersKind, emptyDocument, type BackendConfig, type ConfigDocument, type ImageConfig, type InUse } from "../core/document.ts";
 import { INSTALL_ID_KEY, loadInstallId, requireInstallId, storeInstallId } from "../core/install.ts";
 import { CLEARED_KEY, DOCUMENT_KEY, clearSettings, earlierSettings, moveSettings } from "../core/move.ts";
 import { LINUX_LEAST_MEMORY_GIB, presetMemoryChecks } from "../core/sizes.ts";
@@ -251,6 +252,7 @@ export interface BbBox {
   joinAgain(threadId: string, ref: string, options?: { readonly waitMs?: number; readonly signal?: AbortSignal }): Promise<JoinAgain>;
   /** With each kind's sizes from bb-box's settings. */
   kinds(audience?: Audience): Promise<KindView[]>;
+  kindsSet(audience?: Audience): readonly (BackendKinds & { readonly name: string })[];
   /** The projects' images a box can choose (049), marked as `project`'s or not, with their projects' names and builds. */
   imageOptions(project: string | null): Promise<ImageOptionView[]>;
   backendViews(): BackendView[];
@@ -810,9 +812,11 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     onError: (error) => logError("project names", error),
   });
   // Projects' images, baked where their boxes start (049).
+  const offersKind = (backendId: string, kind: string) => backendOffersKind({ kinds: backends.chosenKinds(backendId) }, kind);
   const imageBakes: ImageBakes = new ImageBakes({
     backends: () => backends.on(),
     images: () => configuration.document.images ?? {},
+    offersKind,
     storage: kv,
     setup: pins,
     log: (line) => bb.log.info(line),
@@ -1162,6 +1166,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
   // The nightly rebuilds (049): bb box images refresh starts a run here.
   const imageJobs = new ImageJobs({
     backends: () => backends.on(),
+    offersKind,
     setup: pins,
     bbUrl: () => bb.server.experimental_appUrl,
     facts: images,
@@ -1656,6 +1661,13 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       }
       return options.sort((a, b) => Number(b.mine) - Number(a.mine) || a.name.localeCompare(b.name));
     },
+    kindsSet: (audience = EVERYONE) =>
+      withKindsSet(
+        backends
+          .on()
+          .filter((backend) => boxes.serves(backend.id, audience))
+          .map((backend) => ({ id: backend.id, label: backend.label, kinds: backends.chosenKinds(backend.id), name: providerName({ label: backends.driverLabel(backend.id), hosts: backend.hosts ?? [], id: backend.id }) })),
+      ),
     kinds: async (audience = EVERYONE) => {
       const config = await general();
       const offered = boxes.offers(audience);
@@ -1770,10 +1782,11 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         sections.push({ title: "Projects", report: { ok: true, summary: "The backends kept for certain projects, which only those projects' threads see.", checks, notes: [] } });
       }
       const offers = offerChecks(backends.kinds());
-      if (offers.length) {
+      const kindsSet = kindsSetChecks(configuration.document.backends.filter((backend) => boxes.serves(backend.id, audience)).map((backend) => ({ id: backend.id, label: `${backends.statuses().find((status) => status.id === backend.id)?.label ?? backend.id} (${backend.id})`, kinds: backend.kinds ?? [], ...(backend.warm ? { warm: backend.warm } : {}) })));
+      if (offers.length || kindsSet.length) {
         sections.push({
           title: "Kinds",
-          report: { ok: true, summary: "Offers of each kind agree.", checks: offers, notes: [] },
+          report: { ok: true, summary: kindsSet.length ? "Offers of each kind agree, and the backends whose kinds field lists the kinds they offer." : "Offers of each kind agree.", checks: [...kindsSet, ...offers], notes: [] },
         });
       }
       const resetChecks = await boxes.identityResetChecks();

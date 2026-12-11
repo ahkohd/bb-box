@@ -7,6 +7,7 @@ import { isAbsolute, resolve } from "node:path";
 import { PluginCliError, cliCommand, defineCli, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import { BoxError, OPERATOR, describeError, isAcquiring, type BoxRecord } from "../core/boxes.ts";
 import { EVERYONE, NONE_SERVES_THREAD } from "../core/reserved.ts";
+import { kindsSetWords } from "../core/backend-kinds.ts";
 import { BY_COMMAND } from "../core/box-log.ts";
 import type { DoctorReport } from "../backends/types.ts";
 import { withoutSecretVersions, type ImageBake, type Problem } from "../core/document.ts";
@@ -14,6 +15,7 @@ import { LIVE_CHECKS_VARIABLE, type ReplyDrops } from "./live-checks.ts";
 import { PRESETS } from "../core/sizes.ts";
 import { SHARED_MACOS_WORDS } from "../core/device-host.ts";
 import { BUILD_FREE_GB } from "./docker-images.ts";
+import { singleBuildText } from "./images.ts";
 import type { BbBox } from "./setup.ts";
 import { adminText, boxDetail, historyText, transferWords, TO_YOUR_MACHINES, joinAgainWords, dockerText, kindResizeText, kindSnapshotText, resizeText, boxLine, configText, doctorText, idleWords, imageLine, ownImageLines, movedText, problemsText, startingWords, tryText, userspaceFixLine, versionsText } from "./views.ts";
 import { listensOnEveryAddress, reachableUrl, setupDocker, type ListenOffer } from "./setup-docker.ts";
@@ -63,6 +65,7 @@ function providersOf(text: string): string | string[] {
   return names.length === 1 ? names[0]! : names;
 }
 const CLI_JOIN_WAIT_MS = 2 * 60_000;
+const REFRESH_COMMAND_ENDED = `The command ended. The run goes on unless ${PRODUCT} stopped or reloaded too, which stops the run, and bb box images list shows its results.`;
 const boxPositional = [{ name: "box", description: "The box's name or ID.", required: true }] as const;
 const machineOption = { machine: { type: "boolean", description: "The box is one of your machines, from bb box machines, not a thread's." } } as const;
 
@@ -255,12 +258,14 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           },
         }),
         kinds: cliCommand({
-          summary: "List the kinds of box the active backends offer. In a thread, or with --thread, only those of the backends that serve its project.",
+          summary: "List the kinds of box the active backends offer, and the backends whose kinds field limits what they offer. In a thread, or with --thread, only those of the backends that serve its project.",
           options: { ...threadOption, ...jsonOption },
           async run({ options }, ctx) {
             const threadId = options.thread ?? ctx.threadId;
-            const kinds = await app.kinds(threadId ? await app.boxes.audienceNow(threadId, await projectOfThread(app, threadId, options.thread, ctx)) : EVERYONE);
+            const audience = threadId ? await app.boxes.audienceNow(threadId, await projectOfThread(app, threadId, options.thread, ctx)) : EVERYONE;
+            const kinds = await app.kinds(audience);
             if (options.json) return json(kinds);
+            const kindsSet = app.kindsSet(audience).map(kindsSetWords);
             if (!kinds.length && app.boxes.kinds().length) return out(NONE_SERVES_THREAD);
             if (!kinds.length) return out(`No backend is on, so there are no kinds. bb box setup docker sets up Docker on the machine that runs BB; or add one with bb box backend add <type>, or in ${PRODUCT}'s settings.`);
             return out(
@@ -269,6 +274,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
                   const presets = kind.presets.map((preset) => `  ${preset.name}${preset.name === kind.defaultPreset ? " (default)" : ""}: ${preset.words}`);
                   return [`${kind.id}: ${kind.label}${kind.gpu ? " (GPU)" : ""}, on ${kind.offers.map((offer) => offer.name).join(", ")}. ${kind.description} ${[adminText(kind), dockerText(kind), kindResizeText(kind), kindSnapshotText(kind)].filter(Boolean).join(" ")}`, ...presets, `  largest: ${kind.largest.words}`].join("\n");
                 })
+                .concat(kindsSet)
                 .join("\n"),
             );
           },
@@ -480,7 +486,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             until: { type: "string", description: "The last day, as YYYY-MM-DD, on or after --since. Defaults to today. A week, month or year it cuts short counts only its days up to then." },
             by: { type: "enum", values: STATS_UNITS, description: "One row for each day, week, month or year. Defaults to day." },
             group: { type: "enum", values: STATS_GROUPS, description: "Split each row by OS, kind, backend, project, size, thread or the asking agent's model." },
-            backend: { type: "string", description: "Only boxes from this backend, by its name from bb box kinds, such as \"Docker on build-1\", or its ID. One box stats do not know is refused, with the names they know." },
+            backend: { type: "string", description: "Only boxes from this backend, by the name box stats print for it, such as \"Docker on build-1\" or \"Namespace (a)\", or by its ID. A name box stats do not know, or one two backends share, is refused, with the names to give instead." },
             os: { type: "string", description: "Only boxes of this OS: Linux, macOS, Windows, iOS or Android. Another is refused." },
             project: { type: "string", description: "Only boxes of this project, by its name or ID. One box stats do not know is refused, with the names they know." },
             ...jsonOption,
@@ -669,7 +675,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
         }),
         "images refresh": cliCommand({
           summary:
-            "Rebuild the standard images that are due (049), one at a time, most needed first, and start none after the time limit. A BB script automation runs it each night. It ends with a line per image, and exits 1 if one failed. Should this command end first, the run goes on.",
+            `Rebuild the standard images that are due (049), one at a time, most needed first, and start none after the time limit. A BB script automation runs it each night. It ends with a line per image, and exits 1 if one failed. Should this command end first, the run goes on, unless ${PRODUCT} stopped or reloaded.`,
           options: {
             pinned: { type: "boolean", description: "Build from the repository's pins alone." },
             hours: { type: "string", description: "Start no image after this many hours: 4 by default." },
@@ -681,7 +687,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const run = app.imageJobs.refreshAll({ pinned: !!options.pinned, limitMs: hours * 60 * 60_000 });
               const result = await new Promise<Awaited<typeof run>>((resolve, reject) => {
                 run.then(resolve, reject);
-                ctx.signal?.addEventListener("abort", () => reject(new Error("The command ended; the run goes on, and bb box images list shows its results.")), { once: true });
+                ctx.signal?.addEventListener("abort", () => reject(new Error(REFRESH_COMMAND_ENDED)), { once: true });
               });
               const text = result.lines.map((line) => `${line.name}: ${line.outcome}, ${line.detail}`).join("\n") || "No image is due.";
               return { exitCode: result.ok ? 0 : 1, stdout: `${text}\n` };
@@ -694,12 +700,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           run: ({ positionals, options }, ctx) =>
             guard("Building the image", async () => {
               const result = await app.imageJobs.build(positionals.image, { pinned: !!options.pinned, try: !!options.try, signal: ctx.signal ?? new AbortController().signal });
-              const lines = [
-                `${result.ok ? "ok" : "FAILED"} in ${result.seconds} s${result.build ? `: ${positionals.image} is now ${result.build.build}` : ""}`,
-                ...result.checks.map((check) => `${check.ok ? "ok  " : "FAIL"} ${check.name}: ${check.detail}`),
-                ...(result.reason ? [result.reason, "", ...result.output.slice(-20)] : []),
-              ];
-              return { exitCode: result.ok ? 0 : 1, stdout: `${lines.join("\n")}\n` };
+              return { exitCode: result.ok ? 0 : 1, stdout: `${singleBuildText(positionals.image, result)}\n` };
             }),
         }),
         "images versions": cliCommand({

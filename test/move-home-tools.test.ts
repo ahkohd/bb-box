@@ -316,7 +316,7 @@ test("move-home-tools.sh check says what it would do and changes nothing (#1583)
   assert.deepEqual(box.downloads(), []);
 });
 
-test("move-home-tools.sh moves Pi from ~/.local, where npm's bin was Claude Code's, to npm's own folder at the version it has, and gives npm that folder (121)", () => {
+test("move-home-tools.sh moves Pi from ~/.local, where npm's bin was Claude Code's, to npm's own folder at the version it has, and gives npm that folder (124)", () => {
   const box = oldBox();
   const shared = sharedPi(box, "1.9.5");
   const settings = box.settings();
@@ -341,7 +341,7 @@ test("move-home-tools.sh moves Pi from ~/.local, where npm's bin was Claude Code
   assert.deepEqual(box.tree(), before, "a second run changes nothing");
 });
 
-test("move-home-tools.sh check says it would move Pi from ~/.local and give npm its own folder, and changes nothing (121)", () => {
+test("move-home-tools.sh check says it would move Pi from ~/.local and give npm its own folder, and changes nothing (124)", () => {
   const box = oldBox();
   const shared = sharedPi(box, "1.9.5");
   const before = box.tree();
@@ -355,7 +355,7 @@ test("move-home-tools.sh check says it would move Pi from ~/.local and give npm 
   assert.match(words, /Pi: would move 1\.9\.5 from ~\/\.local, as it is, to npm's own folder, ~\/\.npm-global\. Would put ~\/\.npm-global\/bin on the box user's PATH in .*bb-box-npm-global\.sh\. Would put ~\/\.npm-global\/bin on the box user's PATH in .*\/etc\/environment\. Would set npm's global prefix to ~\/\.npm-global in .*npmrc\./);
 });
 
-test("move-home-tools.sh leaves Pi's old copy in ~/.local while a Pi started from there runs, and that Pi keeps running; a later run removes it (121)", async () => {
+test("move-home-tools.sh leaves Pi's old copy in ~/.local while a Pi started from there runs, and that Pi keeps running; a later run removes it (124)", async () => {
   const box = oldBox();
   const shared = sharedPi(box, "1.9.5");
   const link = join(box.home, ".local", "bin", "pi");
@@ -383,7 +383,7 @@ test("move-home-tools.sh leaves Pi's old copy in ~/.local while a Pi started fro
   assert.equal(run(box, "pi"), "1.9.5");
 });
 
-test("move-home-tools.sh leaves Pi's old copy in ~/.local while a Pi runs under the process title pi, as Pi names itself, whatever it started from (121)", async () => {
+test("move-home-tools.sh leaves Pi's old copy in ~/.local while a Pi runs under the process title pi, as Pi names itself, whatever it started from (124)", async () => {
   const box = oldBox();
   const shared = sharedPi(box, "1.9.5");
   const titled = spawn("bash", ["-c", "exec -a pi sleep 600"], { stdio: "ignore", detached: true });
@@ -639,7 +639,7 @@ test("bb box doctor names the boxes whose tools are still root owned, your machi
   assert.deepEqual([result!.box, result!.ok, result!.moves.map((one) => one.home)], [machine.name, true, ["kept", "kept", "kept"]]);
 });
 
-test("bb box doctor's read names a Linux box whose npm global packages are still in ~/.local, beside Claude Code's own command, and not once they are moved (121)", () => {
+test("bb box doctor's read names a Linux box whose npm global packages are still in ~/.local, beside Claude Code's own command, and not once they are moved (124)", () => {
   const box = oldBox();
   const read = () => parseOldTools(execFileSync("bash", ["-c", oldToolsRead("linux")], { env: { ...box.env, HOME: box.home }, encoding: "utf8" }));
   assert.deepEqual(read(), { tools: ["claude-code", "codex", "pi"], sharedNpm: true }, "npm's prefix is ~/.local");

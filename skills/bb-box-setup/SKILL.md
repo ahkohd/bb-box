@@ -112,7 +112,7 @@ reference file here. Read it when a step fails or the person asks why.
 | Command | What it changes |
 | --- | --- |
 | `bb box backend add <type> [--id <name>]` | A new backend, on unless `--off` |
-| `bb box backend set <id>` | A backend's fields, secrets, switch, name, warm boxes and the projects it is kept for |
+| `bb box backend set <id>` | A backend's fields, secrets, switch, name, warm boxes, the projects it is kept for and the kinds it offers |
 | `bb box backend remove <id> --yes` | Removes a backend, with its secrets. Refused while it has boxes |
 | `bb box backend host add\|set\|remove <id> <host>` | The hosts of a backend that has them, such as Tart's Macs |
 | `bb box kind set <kind>` | A kind's switch, sizes, default size, largest size and spares, or makes it the default kind |
@@ -136,6 +136,15 @@ They take these options:
   Ask which projects first: it is the person's choice, such as a work
   account kept for work. `bb box doctor` warns when none of its projects is
   still in BB.
+- `--field kinds=macos,macos-desktop,ios` makes a backend offer only those
+  kinds, and `--unset kinds` gives it every kind it can again. The next
+  backend in the list makes the others, even for the projects it is kept
+  for: a paid cloud account kept for a project's Macs, with its Linux from a
+  server of the person's own. Its spares of the others are released, and
+  its warm counts for them are kept but unused. A kind it cannot make is
+  refused, with the kinds it can. Ask which kinds first: it is the person's
+  choice. `bb box kind set <kind> --off` is different: it stops every
+  backend offering the kind.
 - `--check` saves nothing. It says what would change, lists the problems
   and runs the backend's checks.
 - `--revision n` saves only while the configuration is at revision `n`.
@@ -262,6 +271,25 @@ not retried. A check line "first docker command" that says "slow both
 times" means Docker was slow at two fresh starts: a busy host, or a delay
 in the image. A project's own image, a script run on the
 standard image, is in the `bb-box` skill, under "A project's image".
+
+One run of `bb box images refresh` goes at a time, under an image lock. A
+run is refused while a run in another instance of BB Box holds the lock, and
+says which run holds it, since when, and when that instance was last heard
+from. A lock that its instance has not renewed for 5 minutes counts as
+ended, and the next run takes it. Stopping or reloading BB Box ends its run
+and releases its lock. The image that run was rebuilding keeps its old
+build and does not count as failed, so the next run rebuilds it. `bb box
+doctor`'s Image run lock line, and the Images page, say who holds the lock,
+when they were last heard from, and when the lock counts as ended.
+
+A single build, `bb box images build <name>`, reads no lock, so it runs beside
+a run. Try again on the Images page is a run of one image, so it is refused while
+a run holds the lock. A single build keeps a record in the same way as the lock, renewed every
+minute. While any single build goes on, in any instance, a run
+leaves the image boxes and builds that runs and builds left, and says so in a
+`clean-up: skipped` line of its result; a later run removes them. A single build not heard from for 5 minutes counts as
+ended. The Image run lock line lists single builds too. When a build's own
+box is gone as it cleans up, the build says it was already removed.
 
 `bb box images versions` says what each tool's pin is for: the oldest
 version a Linux build takes, and the version Windows images and the pool's

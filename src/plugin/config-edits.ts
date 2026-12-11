@@ -74,6 +74,32 @@ function withProjects(backend: BackendConfig, projects: readonly string[]): Back
   return projects.length ? { ...rest, projects } : rest;
 }
 
+export const KINDS_FIELD = "kinds";
+
+function kindsIn(text: string): string[] {
+  return [...new Set(text.split(",").map((each) => each.trim()).filter((each) => each.length))];
+}
+
+function kindsWords(kinds: readonly string[]): string {
+  return kinds.length ? kinds.join(", ") : "every kind it can";
+}
+
+function kindsSetting(driver: DriverShape, edit: FieldEdits): { readonly kinds: readonly string[] | undefined; readonly rest: FieldEdits } {
+  if (driver.fields.some((field) => field.key === KINDS_FIELD)) return { kinds: undefined, rest: edit };
+  const set = (edit.set ?? []).filter(([key]) => key === KINDS_FIELD);
+  const cleared = (edit.unset ?? []).includes(KINDS_FIELD);
+  const last = set.at(-1);
+  const kinds = last ? kindsIn(last[1]) : cleared ? [] : undefined;
+  return { kinds, rest: { ...edit, set: (edit.set ?? []).filter(([key]) => key !== KINDS_FIELD), unset: (edit.unset ?? []).filter((key) => key !== KINDS_FIELD) } };
+}
+
+function kindsChange(backend: BackendConfig, kinds: readonly string[] | undefined, path: string): { readonly backend: BackendConfig; readonly changes: Change[] } {
+  const before = backend.kinds ?? [];
+  if (kinds === undefined || (before.length === kinds.length && before.every((kind, at) => kinds[at] === kind))) return { backend, changes: [] };
+  const { kinds: _before, ...rest } = backend;
+  return { backend: kinds.length ? { ...rest, kinds } : rest, changes: [{ path: `${path}.kinds`, words: `${kindsWords(before)} → ${kindsWords(kinds)}` }] };
+}
+
 export interface DriverShape {
   readonly type: string;
   readonly label: string;
@@ -322,14 +348,16 @@ export function addBackend(document: ConfigDocument, drivers: readonly DriverSha
   }
   const path = `backends.${id}`;
   const base: BackendConfig = { id, type, enabled: edit.enabled ?? true, fields: {} };
-  const fields = editedFields({}, driver.fields, edit, `Backend ${id}`, path, true);
+  const asked = kindsSetting(driver, edit);
+  const fields = editedFields({}, driver.fields, asked.rest, `Backend ${id}`, path, true);
   const warm = warmChanges(base, driver, edit.warm, path);
   const label = edit.label?.trim();
   const projects = projectsChange(base, edit.projects, path);
-  const backend = withProjects(withoutEmpty({ ...base, ...(label ? { label } : {}), fields: fields.fields, warm: warm.warm }, "warm"), projects.projects);
+  const kinds = kindsChange(withProjects(withoutEmpty({ ...base, ...(label ? { label } : {}), fields: fields.fields, warm: warm.warm }, "warm"), projects.projects), asked.kinds, path);
+  const backend = kinds.backend;
   return {
     document: { ...document, backends: [...document.backends, backend] },
-    changes: [{ path, words: `added, ${backend.enabled ? "on" : "off"}` }, ...fields.changes, ...warm.changes, ...projects.changes],
+    changes: [{ path, words: `added, ${backend.enabled ? "on" : "off"}` }, ...fields.changes, ...warm.changes, ...projects.changes, ...kinds.changes],
   };
 }
 
@@ -349,12 +377,13 @@ export function setBackend(document: ConfigDocument, drivers: readonly DriverSha
     if (next !== label) changes.push({ path: `${path}.label`, words: `${label ? JSON.stringify(label) : "the type's name"} → ${next ? JSON.stringify(next) : "the type's name"}` });
     label = next;
   }
-  const fields = editedFields(backend.fields, driver.fields, edit, `Backend ${backend.id}`, path, true);
+  const asked = kindsSetting(driver, edit);
+  const fields = editedFields(backend.fields, driver.fields, asked.rest, `Backend ${backend.id}`, path, true);
   const warm = warmChanges(backend, driver, edit.warm, path);
   const { label: _dropped, ...rest } = backend;
   const projects = projectsChange(backend, edit.projects, path);
-  const next = withProjects(withoutEmpty({ ...rest, ...(label ? { label } : {}), enabled, fields: fields.fields, warm: warm.warm }, "warm"), projects.projects);
-  return { document: withBackend(document, next), changes: [...changes, ...fields.changes, ...warm.changes, ...projects.changes] };
+  const kinds = kindsChange(withProjects(withoutEmpty({ ...rest, ...(label ? { label } : {}), enabled, fields: fields.fields, warm: warm.warm }, "warm"), projects.projects), asked.kinds, path);
+  return { document: withBackend(document, kinds.backend), changes: [...changes, ...fields.changes, ...warm.changes, ...projects.changes, ...kinds.changes] };
 }
 
 export function removeBackend(document: ConfigDocument, ref: string): Edited {

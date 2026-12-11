@@ -64,7 +64,7 @@ test("init makes the first box user, hidden and in _developer, from the home tem
   assert.match(mac.file("/Users/bbx-0/.zshenv")!, /path_helper/);
   const zshenv = mac.file("/Users/bbx-0/.zshenv")!;
   assert.ok(zshenv.indexOf('PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:$PATH"') > zshenv.lastIndexOf("/opt/homebrew"), "the box user's own CLIs first, then npm's, prepended after Homebrew's and Node's");
-  assert.match(zshenv, /^export NPM_CONFIG_PREFIX="\$HOME\/\.npm-global"$/m, "npm installs and updates globals in a folder of their own, apart from Claude Code's command (121)");
+  assert.match(zshenv, /^export NPM_CONFIG_PREFIX="\$HOME\/\.npm-global"$/m, "npm installs and updates globals in a folder of their own, apart from Claude Code's command (124)");
   assert.match(mac.file("/Users/bbx-0/Library/LaunchAgents/com.trycua.cua-driver.plist")!, /<string>serve<\/string>/);
   assert.match(
     mac.file("/Users/bbx-0/Library/Preferences/ByHost/com.apple.screensaver.0A1B2C3D-0000-4000-8000-000000000001.plist")!,
@@ -142,7 +142,7 @@ test("init gives a free Mac's waiting box user the home template's agent CLIs ag
   assert.deepEqual(readdirSync(join(waiting, ".local/share/claude/versions")), ["2.1.283"], "the versions the template no longer has are gone");
   assert.deepEqual(readdirSync(join(waiting, ".codex/packages/standalone/releases")), ["0.157.1-aarch64-apple-darwin"], "and Codex's older releases and a staging folder a failed install left");
   assert.deepEqual(readdirSync(join(waiting, pi)), ["new.js"], "Pi's package is replaced, not merged, so a new pin's files do not mix with the old");
-  assert.deepEqual([existsSync(join(waiting, sharedPi)), existsSync(join(waiting, ".local/bin/pi"))], [false, false], "and Pi from before 121, beside Claude Code's command, goes");
+  assert.deepEqual([existsSync(join(waiting, sharedPi)), existsSync(join(waiting, ".local/bin/pi"))], [false, false], "and Pi from before 124, beside Claude Code's command, goes");
   assert.equal(mac.file("/Users/bbx-0/.zshenv"), mac.file("/usr/local/share/bb-box/home/.zshenv"), "the new PATH");
   assert.equal(existsSync(join(waiting, "from-setup")), false, "only the agent CLIs and .zshenv come again");
   const newOwners = mac.lines("owners").slice(owned);
@@ -712,7 +712,7 @@ test("setup-mac.sh makes the admin user, installs the helper, template, Homebrew
   symlinkSync("../lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", join(oldTemplate, "bin/pi"));
   const result = mac.setup(["--key", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPoolKeyForTests bb-box"]);
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual([existsSync(join(oldTemplate, "bin/pi")), existsSync(join(oldTemplate, "lib/node_modules"))], [false, false], "an older template's Pi, beside Claude Code's command, goes (121)");
+  assert.deepEqual([existsSync(join(oldTemplate, "bin/pi")), existsSync(join(oldTemplate, "lib/node_modules"))], [false, false], "an older template's Pi, beside Claude Code's command, goes (124)");
   assert.match(result.stdout, /^Installing Homebrew as person\.\nThis Mac is ready for bb-box's SSH host pool, at reset generation 0, once a person has done the steps below\.\n/);
   assert.ok(result.stdout.includes("\n  mac-mini bbbox-admin@192.0.2.30 macos,macos-desktop\n"), result.stdout);
   assert.ok(result.stdout.includes("\n  192.0.2.30 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMacHostKeyForTests\n"));
@@ -1415,7 +1415,7 @@ test("setup-mac.sh gives the iOS slots' home the template's agent CLIs and .zshe
   assert.equal(readlinkSync(join(slotHome, ".local/bin/claude")), `../share/claude/versions/${CLAUDE}`, "a slot's user has the box users' own Claude Code, as /usr/local/bin has none");
   assert.deepEqual(readdirSync(join(slotHome, ".local/share/claude/versions")), [`${CLAUDE}`], "and only the template's versions");
   assert.equal(readlinkSync(join(slotHome, ".codex/packages/standalone/current")), `releases/${CODEX}-aarch64-apple-darwin`, "and its Codex");
-  assert.ok(existsSync(join(slotHome, ".npm-global/bin/pi")), "and its Pi, in npm's own folder (121)");
+  assert.ok(existsSync(join(slotHome, ".npm-global/bin/pi")), "and its Pi, in npm's own folder (124)");
   assert.equal(mac.file("/usr/local/share/bb-box/slot-home/.zshenv"), readFileSync(fileURLToPath(new URL("../setup/ssh-pool/mac-home/.zshenv", import.meta.url)), "utf8"), "and the PATH that finds them");
 });
 

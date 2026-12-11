@@ -1,9 +1,9 @@
-# 121. The box user's npm global packages have a folder of their own
+# 124. The box user's npm global packages have a folder of their own
 
 Status: Accepted  
 Date: 2026-12-11  
 Partly supersedes: [113](113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md), on the box user's npm prefix on Linux and macOS  
-Extends: [120](120-existing-boxes-move-their-harness-clis-in-place-when-a-person-asks.md)
+Extends: [123](123-existing-boxes-move-their-harness-clis-in-place-when-a-person-asks.md)
 
 ## Context
 
@@ -24,7 +24,7 @@ The box user's npm global prefix is `~/.npm-global`, on Linux and on the Macs in
 
 - Linux images set `prefix=~/.npm-global` in Node's global npmrc, put `~/.npm-global/bin` after `~/.local/bin` in `/etc/environment`, which SSH sessions, desktop sessions and BB's daemon start with, and install `/etc/profile.d/bb-box-npm-global.sh`, which puts it on a login shell's `PATH` when it is missing. `install-home-tools.sh` installs npm-global tools there. A refresh of an older image removes the copy of each pinned npm-global tool, and its links, from `~/.local`.
 - The Macs' `.zshenv` sets `NPM_CONFIG_PREFIX` to `~/.npm-global` and puts its bin after `~/.local/bin`. `setup-mac.sh` installs Pi in the box users' home template's `.npm-global` and removes the old one from its `.local`. A waiting box user's and a spare iOS slot's home lose `~/.local/bin/pi` and Pi's package in `~/.local/lib/node_modules` when they get the new agent CLIs.
-- `bb box tools move` moves a Linux box to this layout, as 120 says. For Pi in `~/.local`, it copies Pi's package, as it is, to `~/.npm-global` and links its command there as npm does, so the version stays and nothing is downloaded. It sets the npmrc's prefix and both `PATH` entries first, then removes `~/.local/bin/pi`, and removes Pi's old package once no process runs from it, counting a process whose command line names `~/.local/bin/pi` and any process titled `pi`, as a running Pi names itself. Pi loads parts of itself from its package as it runs, so a Pi started from there keeps its files until it ends.
+- `bb box tools move` moves a Linux box to this layout, as 123 says. For Pi in `~/.local`, it copies Pi's package, as it is, to `~/.npm-global` and links its command there as npm does, so the version stays and nothing is downloaded. It sets the npmrc's prefix and both `PATH` entries first, then removes `~/.local/bin/pi`, and removes Pi's old package once no process runs from it, counting a process whose command line names `~/.local/bin/pi` and any process titled `pi`, as a running Pi names itself. Pi loads parts of itself from its package as it runs, so a Pi started from there keeps its files until it ends.
 - `bb box doctor` names a Linux box whose npmrc still says `~/.local`, or that still has Pi's package in `~/.local`.
 
 `~/.npm-global` is the folder npm's own guide suggests for a user's global packages. A folder of npm's own keeps every npm global command out of `~/.local/bin`, so no other tool's native install there is taken for npm's.

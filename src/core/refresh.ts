@@ -15,7 +15,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { BuildLog } from "./build-log.ts";
 import { IMAGE_CONTRACT, WINDOWS_HARDWARE_CURSOR, WINDOWS_PASSWORD_NEVER_EXPIRES, identityResetFor, parseImageRecord, pinsDigest, type ImageRecord } from "../backends/images.ts";
 import { KIND_INFO } from "../backends/kinds.ts";
-import { BackendError, type BackendImages, type ImageBox, type ImageBuild } from "../backends/types.ts";
+import { ALREADY_REMOVED, BackendError, type BackendImages, type ImageBox, type ImageBuild } from "../backends/types.ts";
 import { compareVersions, resolveVersions, stageSetup } from "../backends/versions.ts";
 import { quote } from "../transports/process.ts";
 import { isSignallablePid } from "../transports/spawns.ts";
@@ -633,7 +633,10 @@ export async function refreshImage(options: RefreshOptions): Promise<RefreshResu
     return end(false, null, error instanceof Error ? error.message : String(error));
   } finally {
     // What the refresh made and did not hand over goes, the newest first.
-    for (const ref of made.reverse()) await images.remove(ref).catch((error) => say(`could not remove ${ref}: ${error instanceof Error ? error.message : String(error)}`));
+    for (const ref of made.reverse()) {
+      const removed = await images.remove(ref).catch((error) => say(`could not remove ${ref}: ${error instanceof Error ? error.message : String(error)}`));
+      if (removed === ALREADY_REMOVED) say(`${ref} was already removed`);
+    }
     await rm(staged, { recursive: true, force: true });
   }
 }

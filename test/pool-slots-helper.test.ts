@@ -111,7 +111,7 @@ test("refresh-homes gives the spare slots' users the slots' home agent CLIs and 
     assert.deepEqual(readdirSync(join(home(id), ".local/share/claude/versions")), ["2.1.283"], `slot ${id}'s older Claude Code goes`);
     assert.equal(readlinkSync(join(home(id), ".local/bin/claude")), "../share/claude/versions/2.1.283");
     assert.deepEqual(readdirSync(join(home(id), pi)), ["new.js"], `slot ${id}'s Pi is replaced, not merged`);
-    assert.equal(existsSync(join(home(id), sharedPi)), false, `slot ${id}'s Pi from before 121, beside Claude Code's command, goes`);
+    assert.equal(existsSync(join(home(id), sharedPi)), false, `slot ${id}'s Pi from before 124, beside Claude Code's command, goes`);
     assert.equal(readlinkSync(join(home(id), ".codex/packages/standalone/current")), "releases/0.157.1-aarch64-apple-darwin");
     assert.ok(existsSync(join(home(id), ".local/state/kept")), "what is not an agent CLI stays");
     assert.equal(host.file(`/Users/bbd-${id}/.zshenv`), `new zshenv\nexport BB_PORT_BASE=${host.slot(id)!.ports} BB_PORT_COUNT=100\n`, "the new PATH, with the slot's own ports");

@@ -19,13 +19,14 @@ export const CHECKS = {
   "config.<path>": { name: "Settings", from: ["bb-box"], what: `A part of ${PRODUCT}'s configuration that needs fixing, by its path, such as general.defaultKind.` },
   "offers.<kind>": { name: "Offers of <kind>", from: ["bb-box"], what: "Where several backends offer a kind: they agree on what the kind promises, and each has the features it requires." },
   "overlap.<backend>.<backend>": { name: "<backend> and <backend>", from: ["bb-box"], what: "Two backends whose boxes could take the same guest IDs or addresses." },
+  "kinds.<backend>": { name: "Kinds of <backend>", from: ["bb-box"], what: "A backend whose kinds field lists the kinds it offers (#1587): those kinds, and any warm count kept for a kind it does not offer." },
   "projects.<backend>": { name: "Projects of <backend>", from: ["bb-box"], what: "A backend kept for certain BB projects (#1458): the projects it serves, and a warning when none of them is still in BB, so no thread can use it." },
   "warm.<kinds>": { name: "Warm pool of <kinds>", from: ["bb-box"], what: "A warm pool that has fewer ready boxes than its count asks for, and no room for another." },
   "sizes.<kind>.<preset>": { name: "Box sizes", from: ["bb-box"], what: "A Linux preset with less than 2 GiB memory, so its boxes can run out of memory as they become BB machines." },
   "box-files": { name: "Files for every box", from: ["bb-box"], what: `The files ${PRODUCT} writes into each box as it joins BB, and whether the last write worked.` },
   "box-history": { name: "Box history's file", from: ["bb-box"], what: `Where ${PRODUCT} will keep each box's readings over time (069): box-history.db beside its database, attached with its own cap, or its database itself where BB's handle refused to attach the file.` },
   "box-log": { name: "Box log", from: ["bb-box"], what: `Where ${PRODUCT} keeps who stopped, started, resized and released each box (069): box-log.db beside its database, or its database itself where BB's handle refused to attach the file; and whether its writes failed.` },
-  "box-stats": { name: "Box stats", from: ["bb-box"], what: `The lives and running time of every box that box stats are made from (115), kept in box-log.db beside the box log's events: how many, since when counts are complete, and how many events stats missed.` },
+  "box-stats": { name: "Box stats", from: ["bb-box"], what: `The lives and running time of every box that box stats are made from (115), kept in box-log.db beside the box log's events: how many, since when counts are complete, how many events stats missed, and how many box lives and box hours of the last 30 days have no known backend.` },
   "snapshots": { name: "Snapshots' records", from: ["bb-box"], what: `Where ${PRODUCT} keeps its records of snapshots and their operations (070): snapshots.db beside its database, or its database itself where BB's handle refused to attach the file; and whether its writes failed. While it cannot write them, ${PRODUCT} takes and deletes no snapshots.` },
   "snapshots.locked.<box>": {
     name: "<box> locked",
@@ -50,7 +51,7 @@ export const CHECKS = {
   "agent-tools.<box>": {
     name: "Coding agent tools in <box>",
     from: ["bb-box"],
-    what: `A Linux or Windows box, above all one of your machines, that still has root-owned copies of Claude Code, Codex or Pi from an image made before they were installed under the box user (113), so BB's updates of them fail there, or a Linux box whose npm global packages are still in ~/.local, beside Claude Code's own command, so BB's update of Claude Code does nothing there (121). ${PRODUCT} reads each running box once, again after a snapshot restore, and again at each check while it finds old copies; a box that did not answer is read again after 30 minutes, and a stopped box is named as it last read it. It says the command that moves them: bb box tools move.`,
+    what: `A Linux or Windows box, above all one of your machines, that still has root-owned copies of Claude Code, Codex or Pi from an image made before they were installed under the box user (113), so BB's updates of them fail there, or a Linux box whose npm global packages are still in ~/.local, beside Claude Code's own command, so BB's update of Claude Code does nothing there (124). ${PRODUCT} reads each running box once, again after a snapshot restore, and again at each check while it finds old copies; a box that did not answer is read again after 30 minutes, and a stopped box is named as it last read it. It says the command that moves them: bb box tools move.`,
   },
   "join.<box>": {
     name: "<box> joining BB",
@@ -64,6 +65,7 @@ export const CHECKS = {
   },
   "images.nightly": { name: "Nightly rebuilds", from: ["bb-box"], what: "When bb box images refresh last ended. It warns when no run ended for 8 days." },
   "images.bb-update": { name: "Refresh after a BB update", from: ["bb-box"], what: "After a BB update, which Linux images have another build of BB's app than BB's server gives, and when their refresh starts. Only while Rebuild each night is on." },
+  "images.lock": { name: "Image run lock", from: ["bb-box"], what: "Which run of bb box images refresh holds the lock that lets one run at a time, since when, and which instance of BB Box runs it. It also lists each single build of bb box images build that goes on, since when and in which instance. It warns when a run or build was not heard from for 5 minutes, or when this instance holds a lock or record with no run or build going on. The next run with no single build going on then removes the boxes of what has ended." },
   "images.<backend>/<ref>": { name: "Rebuild of <backend>/<ref>", from: ["bb-box"], what: "A standard image whose last rebuild failed, or waits for room." },
   "images.bake.<image>.<backend>.<kind>": { name: "Build of <image> for <kind> on <backend>", from: ["bb-box"], what: "A project image whose last build failed. Its boxes run its script as they start meanwhile." },
   "device-hub.<box>": {

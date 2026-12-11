@@ -68,7 +68,7 @@ import {
 import { TransportError, type ByteChannel, type CommandTransport, type RunResult } from "../transports/types.ts";
 import type { GeneralConfig } from "./config.ts";
 import type { CheckId } from "./checks.ts";
-import type { ImageConfig } from "./document.ts";
+import { backendOffersKind, type ImageConfig } from "./document.ts";
 import { quote } from "../transports/process.ts";
 import { accessFileRewrite, command, envScript, jobScript, timedOutExits, type Access, type Session } from "./in-box.ts";
 import { generateName, isFriendlyName, isMachineName } from "./names.ts";
@@ -606,6 +606,7 @@ export interface BoxesDeps {
     /** The built backends that are on, so an `on` naming one that is off is told so (044). */
     on?(): Backend[];
     projects?(id: string): readonly string[];
+    chosenKinds?(id: string): readonly string[];
     inSettings?(id: string): boolean;
   };
   general(): Promise<GeneralConfig>;
@@ -2628,6 +2629,11 @@ export class Boxes {
         (spare.state === "stopped" && !this.#waitsStopped(spare)) ||
         spare.enrol.state === "failed" ||
         (spare.state === "ready" && spare.enrol.state === "off" && !spare.restoredAt && (await this.#enrols(spare)));
+      const unoffered = !failed && !backendOffersKind({ kinds: this.#deps.backends.chosenKinds?.(spare.backend) ?? [] }, spare.kind);
+      if (unoffered) {
+        await this.#release(spare, `${spare.backend} does not offer ${spare.kind} boxes now`);
+        continue;
+      }
       const image = spare.image;
       const want = image ? wantOf(spare) : null;
       // An image's spare is wanted while its build there is current and the image in use, one per backend and kind.

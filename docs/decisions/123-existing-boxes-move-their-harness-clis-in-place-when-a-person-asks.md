@@ -1,9 +1,9 @@
-# 120. Existing boxes move their harness CLIs in place when a person asks
+# 123. Existing boxes move their harness CLIs in place when a person asks
 
 Status: Accepted  
 Date: 2026-12-11  
 Extends: [113](113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md), on boxes made before it  
-Extended by: [121](121-the-box-users-npm-global-packages-have-a-folder-of-their-own.md), which moves Pi and npm's prefix out of `~/.local`
+Extended by: [124](124-the-box-users-npm-global-packages-have-a-folder-of-their-own.md), which moves Pi and npm's prefix out of `~/.local`
 
 ## Context
 
@@ -17,8 +17,8 @@ Such a box is often busy. An agent may be running Codex or Pi from the old copy,
 
 For each tool, in this order:
 
-1. A tool already in the box user's home is kept as it is, at its version. On Linux, that is `~/.local/bin/<command>`, or for Pi `~/.npm-global/bin/pi` (121), resolving to a file under the home, whatever installed it. On Windows, it is Claude Code's `.local\bin\claude.exe`, the release Codex's `current` names, read without following the junction, or an npm copy in `%APPDATA%\npm`. A version its updater installed is never replaced by the pin, so the move never downgrades.
-2. On Linux, a Pi in `~/.local`, where 113's images and earlier moves put it, is copied as it is to `~/.npm-global`, at its own version, and nothing is downloaded (121).
+1. A tool already in the box user's home is kept as it is, at its version. On Linux, that is `~/.local/bin/<command>`, or for Pi `~/.npm-global/bin/pi` (124), resolving to a file under the home, whatever installed it. On Windows, it is Claude Code's `.local\bin\claude.exe`, the release Codex's `current` names, read without following the junction, or an npm copy in `%APPDATA%\npm`. A version its updater installed is never replaced by the pin, so the move never downgrades.
+2. On Linux, a Pi in `~/.local`, where 113's images and earlier moves put it, is copied as it is to `~/.npm-global`, at its own version, and nothing is downloaded (124).
 3. A tool that is not there is installed as images install it. Its pinned file comes from this bb-box's `pins.json`, checked against its SHA-256, and goes to the same script: `install-home-tools.sh` on Linux and `home-tools.ps1` on Windows. A tool whose updater's folder has a process running from it is left, and named, as installing would replace a file in use.
 4. Once the box user's copy is there, what shadows it goes. On Linux, that is each link in `/usr/local/bin` into `/opt/bb-box-tools/<tool>-*`, so no `PATH` finds the old copy first, and for Pi, `~/.local/bin/pi`, once npm's prefix and the `PATH` entries for `~/.npm-global/bin` are set. On Windows, it is the machine `PATH`'s entries for the tool's `bb-box-tools` folder. The box user's folders go first on the user `PATH`, with `codex-elevated` after Codex's own bin, as 113 says.
 5. The old copy is removed only when no process runs from it. On Linux, that means no `/proc/*/exe`, open map or command line under it, and for Pi's old package in `~/.local`, no command line that names `~/.local/bin/pi` and no process titled `pi` either. A running Pi replaces its command line with that title, so any running Pi keeps the old package, wherever it started from. On Windows, it means no process whose path is in it. Otherwise the copy stays, the result names the program, and a later run removes it. A program running from it keeps its files.
@@ -31,7 +31,7 @@ When a Linux move is stopped, as BB stops a command at its time limit, it stops 
 
 The move stops, restarts and signals nothing that it did not start. `home-tools.ps1` takes `-LeaveRunning` for it: where it would stop a program, it leaves the program and refuses that step instead. So the move never takes the path that stops Codex to replace a release. It never touches `~/.claude`, `~/.claude.json`, `~/.pi`, or `~/.codex` outside `packages/standalone`, or their Windows equivalents. Each run converges, so a second run changes nothing that the first finished.
 
-`bb box doctor` names the boxes still in the old layout, and the Linux boxes whose npm prefix or Pi is still in `~/.local` (121), the person's machines first, with the command for each. It reads each running Linux and Windows box with a command of a few lines, no root needed, and keeps the answer on the box's record. A box it once found without old copies is not read again, until a snapshot restore replaces its disk: the restore clears the reading, as the snapshot may hold the old copies. A box it found with old copies is read again at each check, so a move or a release clears it. A box that does not answer is not read again for 30 minutes, so a silent box costs one check its read time, up to 15 seconds, not every check. A stopped box is named as it was last read. The move records its own result the same way. A reading or a move that ends after a restore of the box began is not recorded, as the restore may bring the old copies back.
+`bb box doctor` names the boxes still in the old layout, and the Linux boxes whose npm prefix or Pi is still in `~/.local` (124), the person's machines first, with the command for each. It reads each running Linux and Windows box with a command of a few lines, no root needed, and keeps the answer on the box's record. A box it once found without old copies is not read again, until a snapshot restore replaces its disk: the restore clears the reading, as the snapshot may hold the old copies. A box it found with old copies is read again at each check, so a move or a release clears it. A box that does not answer is not read again for 30 minutes, so a silent box costs one check its read time, up to 15 seconds, not every check. A stopped box is named as it was last read. The move records its own result the same way. A reading or a move that ends after a restore of the box began is not recorded, as the restore may bring the old copies back.
 
 ## Consequences
 

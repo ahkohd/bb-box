@@ -97,7 +97,7 @@ which records still stand as written. The current design as a whole is in
 | [089](089-windows-snapshots-on-tart-copy-a-disk-windows-shut-down.md) | Windows snapshots on Tart copy a disk Windows shut down | Accepted; extends 070 to Windows on Tart; fork and Keep wait for a Windows identity reset; image refreshes keep every build a box, snapshot or restore cut short stands on |
 | [090](090-pool-machines-say-whether-they-snapshot.md) | Pool machines say whether they snapshot: home folders where they clone, or an operator's hook | Accepted, unit 1 of 5 built: machines report, and no pool snapshot is taken yet; extends 070 for the SSH host pool |
 | [091](091-a-namespace-machine-with-snapshots-lives-while-its-box-has-a-container.md) | A Namespace machine with snapshots lives while its box has a container | Accepted; extends 082 with a release's scope, and Namespace's keep-alive, empty-machine and Docker outage rules |
-| [092](092-a-backend-can-be-kept-for-bb-projects.md) | A backend can be kept for BB projects | Accepted |
+| [092](092-a-backend-can-be-kept-for-bb-projects.md) | A backend can be kept for BB projects | Accepted; extended by 120 for the kinds a backend offers |
 | [093](093-each-boat-dev-account-is-a-backend-that-labels-what-it-makes.md) | Each boat.dev account is a backend that labels what it makes | Accepted; follows 087 for boat.dev; extended by 094 for tailnet names too long |
 | [094](094-a-tailnet-name-too-long-is-shortened-with-a-code.md) | A tailnet name too long is shortened with a code | Accepted; extends 087 and 093 |
 | [095](095-namespaces-macs-grant-macos-permissions-through-the-mac-helper.md) | Namespace's Macs grant macOS permissions through the Mac helper, measured per Mac | Accepted; extends 058; [results](095-results.md) |
@@ -117,12 +117,14 @@ which records still stand as written. The current design as a whole is in
 | [110](110-windows-boot-address-runs-at-normal-priority-without-wmi-or-dad.md) | Windows boot address runs at normal priority without WMI or DAD | Accepted; extends 039 and 054 |
 | [111](111-a-box-can-change-hands-between-threads-and-your-machines.md) | A box can change hands between threads and your machines | Accepted; extends 036; partly superseded by 119 |
 | [112](112-an-image-is-due-12-hours-before-its-interval-ends.md) | An image is due 12 hours before its interval ends | Accepted; partly supersedes 049 |
-| [113](113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md) | Harness CLIs are installed under the box user in their updaters' own layouts | Accepted; extends 049 and 054; extended by 120; partly superseded by 121, on the box user's npm prefix |
+| [113](113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md) | Harness CLIs are installed under the box user in their updaters' own layouts | Accepted; extends 049 and 054; extended by 123; partly superseded by 124, on the box user's npm prefix |
 | [114](114-a-boat-sandbox-that-failed-reads-as-stopped.md) | A boat.dev sandbox that failed reads as stopped | Accepted; supersedes 068's `unknown` power for boat's `error` state |
 | [115](115-box-stats-come-from-a-lasting-roll-up-of-the-box-log.md) | Box stats come from a lasting roll-up of the box log | Accepted; extends 069 and 111; extended by 118; first build in [115 results](115-results.md) |
 | [116](116-failed-and-gone-boxes-go-an-hour-after-they-end.md) | Failed and gone boxes go an hour after they end | Accepted; extends 069 and 115 |
 | [117](117-a-refreshed-windows-image-removes-superseded-components.md) | A refreshed Windows image removes superseded components | Accepted; extends 054 |
 | [118](118-charges-not-shared-to-any-box-are-shown-by-backend-apart-from-the-holders.md) | Charges not shared to any box are shown by backend, apart from the holders | Accepted; extends 115; built in [118 results](118-results.md) |
 | [119](119-what-an-agent-reads-about-a-transfer-says-what-is-and-what-is-refused.md) | What an agent reads about a transfer says what is, and what is refused | Accepted; partly supersedes 111 |
-| [120](120-existing-boxes-move-their-harness-clis-in-place-when-a-person-asks.md) | Existing boxes move their harness CLIs in place when a person asks | Accepted; extends 113; extended by 121 |
-| [121](121-the-box-users-npm-global-packages-have-a-folder-of-their-own.md) | The box user's npm global packages have a folder of their own | Accepted; partly supersedes 113; extends 120; [results](121-results.md) |
+| [120](120-a-backend-can-offer-only-some-of-its-kinds.md) | A backend can offer only some of its kinds | Accepted; extends 092 |
+| [122](122-the-image-lock-ends-with-its-run-and-a-run-spares-live-single-builds.md) | The image lock ends with its run, and a run spares live single builds | Accepted; extends 049 |
+| [123](123-existing-boxes-move-their-harness-clis-in-place-when-a-person-asks.md) | Existing boxes move their harness CLIs in place when a person asks | Accepted; extends 113; extended by 124 |
+| [124](124-the-box-users-npm-global-packages-have-a-folder-of-their-own.md) | The box user's npm global packages have a folder of their own | Accepted; partly supersedes 113; extends 123; [results](124-results.md) |

@@ -1446,8 +1446,9 @@ test("image operations: a box from the Windows template, its capture as a templa
   const trial = await images.box(captured, "trial of build.20261007-030000-5e1f", signal());
   assert.equal(trial.ref, "9701");
   assert.equal(proxmox.calls.find((call) => call.path.endsWith("/clone") && call.params.newid === "9701")?.path, "/nodes/pve/qemu/9700/clone");
-  await images.remove(trial.ref, signal());
+  assert.equal(await images.remove(trial.ref, signal()), undefined);
   assert.equal(proxmox.guests.has(9701), false);
+  assert.equal(await images.remove(trial.ref, signal()), "already removed", "a box already gone is said to be");
   await assert.rejects(images.remove("9104", signal()), /VM 9104 is not an image box or build of this install's/);
 
   // The replace: 9104 is kept as a rollback, then goes, the build is cloned into its VMID and made a template, and the build goes.

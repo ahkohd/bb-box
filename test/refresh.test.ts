@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { pinsDigest, type ImageRecord } from "../src/backends/images.ts";
-import { BackendError, type BackendImages, type ImageBox, type ImageBuild } from "../src/backends/types.ts";
+import { ALREADY_REMOVED, BackendError, type BackendImages, type ImageBox, type ImageBuild } from "../src/backends/types.ts";
 import { buildScript, recordChecks, refreshImage, trialCheck, windowsRecord } from "../src/core/refresh.ts";
 import { resolveVersions, type FetchText } from "../src/backends/versions.ts";
 import { TransportError, type CommandTransport, type RunResult } from "../src/transports/types.ts";
@@ -172,6 +172,15 @@ test("a try builds and checks, then removes the build, and the image stays", asy
   assert.deepEqual([result.ok, result.build], [true, null]);
   assert.ok(!made.events.some((event) => event.startsWith("replace")));
   assert.equal(made.events.at(-1), "remove 7000", "the build goes");
+});
+
+test("a refresh whose box was removed by another says so as it cleans up", async () => {
+  const failed = fake({ buildExit: 1 });
+  const images: BackendImages = { ...failed.images, remove: async () => ALREADY_REMOVED };
+  const lines: string[] = [];
+  const result = await refreshImage({ images, current: CURRENT, setup: SETUP, bbUrl: "https://bb.example.com", bbApp: APP, pinned: true, signal: AbortSignal.timeout(60_000), now: failed.now, log: (line) => void lines.push(line) });
+  assert.equal(result.ok, false);
+  assert.ok(lines.includes("7000 was already removed"), lines.join("\n"));
 });
 
 test("a failed build, or a failed check, keeps the image and removes what the refresh made", async () => {
@@ -777,7 +786,7 @@ test("install-home-tools.sh installs Claude Code, Codex and Pi in the box user's
   const release = `.codex/packages/standalone/releases/0.157.1-${CODEX_TARGET}`;
   assert.match(String(first.stdout), new RegExp(`^installed claude-code 2\\.1\\.283 for \\S+ in ${home}/\\.local/share/claude/versions/2\\.1\\.283\\n`));
   assert.ok(String(first.stdout).includes(`installed codex 0.157.1 for ${userInfo().username} in ${home}/${release}\n`));
-  assert.ok(String(first.stdout).includes(`installed pi 0.87.1 for ${userInfo().username} in ${home}/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent\n`), "npm's own folder, apart from Claude Code's (121)");
+  assert.ok(String(first.stdout).includes(`installed pi 0.87.1 for ${userInfo().username} in ${home}/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent\n`), "npm's own folder, apart from Claude Code's (124)");
 
   assert.equal(readlinkSync(join(home, ".local/bin/claude")), "../share/claude/versions/2.1.283", "where claude update looks");
   assert.equal(readlinkSync(join(home, ".codex/packages/standalone/current")), `releases/0.157.1-${CODEX_TARGET}`, "where codex update looks");
@@ -785,7 +794,7 @@ test("install-home-tools.sh installs Claude Code, Codex and Pi in the box user's
   assert.equal(statSync(join(home, release)).mode & 0o777, 0o755, "a release folder others may read, as Codex's own installer makes it");
   assert.equal(readlinkSync(join(home, ".local/bin/codex")), "../../.codex/packages/standalone/current/bin/codex");
   assert.equal(readlinkSync(join(home, ".npm-global/bin/pi")), "../lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", "npm's own global install, so pi update --self uses npm");
-  assert.equal(existsSync(join(home, ".local/bin/pi")), false, "nothing of npm's beside Claude Code's own command (121)");
+  assert.equal(existsSync(join(home, ".local/bin/pi")), false, "nothing of npm's beside Claude Code's own command (124)");
   const bins = `${join(home, ".local/bin")}:${join(home, ".npm-global/bin")}`;
   const run = (command: string) => execFileSync(command, ["--version"], { env: { PATH: `${bins}:/usr/bin:/bin` }, encoding: "utf8" }).trim();
   assert.deepEqual([run("claude"), run("codex"), run("pi")], ["2.1.283 (Claude Code)", "codex-cli 0.157.1", "0.87.1"]);

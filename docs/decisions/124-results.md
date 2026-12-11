@@ -1,6 +1,6 @@
-# 121 results
+# 124 results
 
-What the build of [121](121-the-box-users-npm-global-packages-have-a-folder-of-their-own.md)
+What the build of [124](124-the-box-users-npm-global-packages-have-a-folder-of-their-own.md)
 checked. Built on 11 December 2026 with BB 0.52.0, on Proxmox LXC boxes from
 the standard Linux image, Ubuntu 24.04 on x86_64.
 

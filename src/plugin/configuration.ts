@@ -22,6 +22,7 @@ import {
   knownKinds,
   readDraft,
   upgradeDocument,
+  offerableKinds,
   withSecretChanges,
   withoutSecrets,
   type ConfigDocument,
@@ -55,6 +56,7 @@ export interface DriverView {
   readonly nature: MachineNature;
   /** The kinds its backends can make. */
   readonly kinds: readonly string[];
+  readonly offerable: readonly string[];
   readonly warmKinds: readonly string[];
   readonly fields: readonly FieldView[];
   readonly hostFields: readonly FieldView[];
@@ -414,6 +416,7 @@ export class Configuration {
         description: driver.description,
         nature: driver.nature,
         kinds: driver.kinds,
+        offerable: offerableKinds(driver),
         warmKinds: driver.warmKinds ?? [],
         fields: driverFields(driver, drivers),
         hostFields: fieldViews(driver.hostFields),

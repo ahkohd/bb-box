@@ -271,7 +271,7 @@ export function historyWords(answer: Pick<StatsAnswer, "history" | "timeZone">):
 
 export const NOT_SHARED_TITLE = "Charges not shared to any box";
 
-export const NOT_SHARED_WORDS = "Charges no box carries, such as an image build. They belong to no holder, so the rows above do not count them.";
+export const NOT_SHARED_WORDS = "Charges no box carries, such as an image build. They belong to no holder, so the rows above do not count them. A backend's cost in the table and its line here make up its estimated bill.";
 
 export const COST_LEFT_OUT = "Cost is an estimate before VAT, in each backend's own currency. It leaves out plan allowances and snapshot storage.";
 
