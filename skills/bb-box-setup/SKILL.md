@@ -263,6 +263,25 @@ times" means Docker was slow at two fresh starts: a busy host, or a delay
 in the image. A project's own image, a script run on the
 standard image, is in the `bb-box` skill, under "A project's image".
 
+One run of `bb box images refresh` goes at a time, under an image lock. A
+run is refused while a run in another instance of BB Box holds the lock, and
+says which run holds it, since when, and when that instance was last heard
+from. A lock that its instance has not renewed for 5 minutes counts as
+ended, and the next run takes it. Stopping or reloading BB Box ends its run
+and releases its lock. The image that run was rebuilding keeps its old
+build and does not count as failed, so the next run rebuilds it. `bb box
+doctor`'s Image run lock line, and the Images page, say who holds the lock,
+when they were last heard from, and when the lock counts as ended.
+
+A single build, `bb box images build <name>`, reads no lock, so it runs beside
+a run. Try again on the Images page is a run of one image, so it is refused while
+a run holds the lock. A single build keeps a record in the same way as the lock, renewed every
+minute. While any single build goes on, in any instance, a run
+leaves the image boxes and builds that runs and builds left, and says so in a
+`clean-up: skipped` line of its result; a later run removes them. A single build not heard from for 5 minutes counts as
+ended. The Image run lock line lists single builds too. When a build's own
+box is gone as it cleans up, the build says it was already removed.
+
 `bb box images versions` says what each tool's pin is for: the oldest
 version a Linux build takes, and the version Windows images and the pool's
 Macs install as it is. It also says which versions the standard images

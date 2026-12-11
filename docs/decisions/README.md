@@ -126,3 +126,4 @@ which records still stand as written. The current design as a whole is in
 | [119](119-what-an-agent-reads-about-a-transfer-says-what-is-and-what-is-refused.md) | What an agent reads about a transfer says what is, and what is refused | Accepted; partly supersedes 111 |
 | [120](120-hetzner-cloud-backs-off-at-the-account-limit-and-builds-host-images-only-when-wanted.md) | Hetzner Cloud backs off at the account's limit and builds host images only when wanted | Accepted; extends 055 |
 | [121](121-hetzner-cloud-labels-all-it-makes-and-reports-what-carries-no-label.md) | Hetzner Cloud labels all it makes and reports what carries no label | Accepted; extends 055 and 120 |
+| [122](122-the-image-lock-ends-with-its-run-and-a-run-spares-live-single-builds.md) | The image lock ends with its run, and a run spares live single builds | Accepted; extends 049 |

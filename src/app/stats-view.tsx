@@ -54,7 +54,7 @@ import {
 
 const CARD = "overflow-hidden rounded-lg border border-border bg-card";
 
-const FIGURE_GRID = "-mb-px -mr-px grid grid-cols-2 sm:grid-cols-3 [&>*]:border-b [&>*]:border-r [&>*]:border-border max-sm:[&>*:last-child:nth-child(odd)]:col-span-2 sm:[&>*:last-child:nth-child(3n+2)]:col-span-2";
+const FIGURE_GRID = "-mb-px -mr-px grid grid-cols-2 @2xl:grid-cols-3 [&>*]:border-b [&>*]:border-r [&>*]:border-border @max-2xl:[&>*:last-child:nth-child(odd)]:col-span-2 @2xl:[&>*:last-child:nth-child(3n+2)]:col-span-2";
 
 const CHART_HEIGHT = 160;
 
@@ -303,7 +303,7 @@ function GroupTable({ rows, group, onGroup, withCost, reading, notShared }: { ro
       </div>
       {rows.length ? (
         <table className="w-full text-xs">
-          <thead className="max-sm:sr-only">
+          <thead className="@max-2xl:sr-only">
             <tr className="text-left text-subtle-foreground">
               <th scope="col" className="px-4 py-2 font-normal">
                 {TABLE_GROUP_LABELS[group]}
@@ -317,13 +317,13 @@ function GroupTable({ rows, group, onGroup, withCost, reading, notShared }: { ro
           </thead>
           <tbody className="divide-y divide-border">
             {rows.map((row) => (
-              <tr key={row.key ?? "unknown"} className="max-sm:flex max-sm:flex-wrap max-sm:gap-x-3 max-sm:gap-y-0.5 max-sm:px-4 max-sm:py-2">
-                <th scope="row" className="break-words px-4 py-2 text-left font-normal text-foreground max-sm:w-full max-sm:p-0">
+              <tr key={row.key ?? "unknown"} className="@max-2xl:flex @max-2xl:flex-wrap @max-2xl:gap-x-3 @max-2xl:gap-y-0.5 @max-2xl:px-4 @max-2xl:py-2">
+                <th scope="row" className="break-words px-4 py-2 text-left font-normal text-foreground @max-2xl:w-full @max-2xl:p-0">
                   {row.label}
                 </th>
                 {cells(row.totals).map((cell, index) => (
-                  <td key={columns[index]} className="px-3 py-2 text-right tabular-nums text-foreground last:pr-4 max-sm:p-0 max-sm:text-left">
-                    <span className="text-subtle-foreground sm:hidden">{columns[index]} </span>
+                  <td key={columns[index]} className="px-3 py-2 text-right tabular-nums text-foreground last:pr-4 @max-2xl:p-0 @max-2xl:text-left">
+                    <span className="text-subtle-foreground @2xl:hidden">{columns[index]} </span>
                     {cell}
                   </td>
                 ))}
@@ -387,7 +387,7 @@ export function StatsView() {
   const tableRows = table.answer?.holders.find((each) => each.holder === holder)?.groups ?? [];
   const setFilter = (field: keyof StatsFilters) => (value: string | undefined) => setFilters((current) => ({ ...current, [field]: value }));
   return (
-    <div data-stats className={cn("space-y-4", CHART_TONES)} aria-busy={chart.reading || undefined}>
+    <div data-stats className={cn("@container space-y-4", CHART_TONES)} aria-busy={chart.reading || undefined}>
       <div className="flex flex-wrap items-center gap-2">
         <ChoiceGroup label="Dates" options={SPANS.map((id) => ({ id, label: SPAN_LABELS[id] }))} value={span} onChange={setSpan} />
         <FilterSelect label="Backend" every="All backends" choices={answer.choices.backends} value={filters.backend} onChange={setFilter("backend")} />

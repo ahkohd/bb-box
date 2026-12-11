@@ -1958,8 +1958,9 @@ test("image operations: a box from a template, its capture as a template with it
   const trial = await images.box(captured, "trial of build.20261003-021500-3f9c", signal());
   assert.equal(trial.ref, "7001");
   assert.equal(proxmox.guests.get(7001)!.config.rootfs!.split(",")[0], "local-lvm:base-7000-disk-0/vm-7001-disk-0");
-  await images.remove(trial.ref, signal());
+  assert.equal(await images.remove(trial.ref, signal()), undefined);
   assert.equal(proxmox.guests.has(7001), false);
+  assert.equal(await images.remove(trial.ref, signal()), "already removed", "a box already gone is said to be");
   await assert.rejects(images.remove("9000", signal()), /CT 9000 is not an image box or build of this install's/);
 
   // The replace: 9000 goes, the build is cloned into its VMID and made a template, and the build goes.

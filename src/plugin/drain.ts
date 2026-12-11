@@ -117,7 +117,7 @@ export class Drain {
 }
 
 /** True when `task` settles within `ms`. */
-async function within(task: Promise<unknown>, ms: number): Promise<boolean> {
+export async function within(task: Promise<unknown>, ms: number): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<false>((resolve) => {
     timer = setTimeout(() => resolve(false), ms);

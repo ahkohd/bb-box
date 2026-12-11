@@ -4,6 +4,7 @@ import type { FilesTree } from "../core/files-tree.ts";
 import type { Busy } from "../monitor/busy.ts";
 import type { MachineAccessProblem, MachineSetup } from "./setup-offer.ts";
 import type { RunProgress } from "./images.ts";
+import type { DoctorCheck } from "../backends/types.ts";
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import type { FilesHome, FilesList, FilesNames, FilesOk, FilesRange, FilesRead, FilesSearch, FilesWrite } from "../core/box-fs.ts";
 import { z } from "zod";
@@ -86,8 +87,14 @@ export interface ImagesStatus {
   readonly progress: RunProgress | null;
   /** When the run going on started, or null. */
   readonly running: number | null;
+  readonly lock: ImageLockStatus | null;
   readonly failures: readonly ImageFailure[];
 }
+
+export type ImageLockStatus = Pick<DoctorCheck, "status" | "detail"> & {
+  readonly ownBuild: boolean;
+  readonly next: string | null;
+};
 
 export interface ImageFailure {
   readonly of: "standard" | "project";
@@ -383,7 +390,7 @@ export const contract = defineRpcContract({
   /** The standard images bb-box rebuilds, most needed first, with why each is due (Rebuild now). Lists each backend's images. */
   "images.list": { input: z.null(), output: z.custom<{ readonly images: ImagesStatus["images"] }>() },
   /** Where a refresh run is, image by image, at once: the run going on, or the last one. */
-  "images.progress": { input: z.null(), output: z.custom<Pick<ImagesStatus, "progress" | "running" | "failures">>() },
+  "images.progress": { input: z.null(), output: z.custom<Pick<ImagesStatus, "progress" | "running" | "lock" | "failures">>() },
   /** Starts the night's refresh now; refused, with why, while a run goes on. */
   "images.refresh": { input: z.null(), output: z.custom<{ readonly started: boolean; readonly message: string | null }>() },
   "images.build": { input: z.object({ image: z.string().min(1) }), output: z.custom<{ readonly started: boolean; readonly message: string | null }>() },

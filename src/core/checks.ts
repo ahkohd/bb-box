@@ -25,7 +25,7 @@ export const CHECKS = {
   "box-files": { name: "Files for every box", from: ["bb-box"], what: `The files ${PRODUCT} writes into each box as it joins BB, and whether the last write worked.` },
   "box-history": { name: "Box history's file", from: ["bb-box"], what: `Where ${PRODUCT} will keep each box's readings over time (069): box-history.db beside its database, attached with its own cap, or its database itself where BB's handle refused to attach the file.` },
   "box-log": { name: "Box log", from: ["bb-box"], what: `Where ${PRODUCT} keeps who stopped, started, resized and released each box (069): box-log.db beside its database, or its database itself where BB's handle refused to attach the file; and whether its writes failed.` },
-  "box-stats": { name: "Box stats", from: ["bb-box"], what: `The lives and running time of every box that box stats are made from (115), kept in box-log.db beside the box log's events: how many, since when counts are complete, and how many events stats missed.` },
+  "box-stats": { name: "Box stats", from: ["bb-box"], what: `The lives and running time of every box that box stats are made from (115), kept in box-log.db beside the box log's events: how many, since when counts are complete, how many events stats missed, and how many box lives and box hours of the last 30 days have no known backend.` },
   "snapshots": { name: "Snapshots' records", from: ["bb-box"], what: `Where ${PRODUCT} keeps its records of snapshots and their operations (070): snapshots.db beside its database, or its database itself where BB's handle refused to attach the file; and whether its writes failed. While it cannot write them, ${PRODUCT} takes and deletes no snapshots.` },
   "snapshots.locked.<box>": {
     name: "<box> locked",
@@ -59,6 +59,7 @@ export const CHECKS = {
   },
   "images.nightly": { name: "Nightly rebuilds", from: ["bb-box"], what: "When bb box images refresh last ended. It warns when no run ended for 8 days." },
   "images.bb-update": { name: "Refresh after a BB update", from: ["bb-box"], what: "After a BB update, which Linux images have another build of BB's app than BB's server gives, and when their refresh starts. Only while Rebuild each night is on." },
+  "images.lock": { name: "Image run lock", from: ["bb-box"], what: "Which run of bb box images refresh holds the lock that lets one run at a time, since when, and which instance of BB Box runs it. It also lists each single build of bb box images build that goes on, since when and in which instance. It warns when a run or build was not heard from for 5 minutes, or when this instance holds a lock or record with no run or build going on. The next run with no single build going on then removes the boxes of what has ended." },
   "images.<backend>/<ref>": { name: "Rebuild of <backend>/<ref>", from: ["bb-box"], what: "A standard image whose last rebuild failed, or waits for room." },
   "images.bake.<image>.<backend>.<kind>": { name: "Build of <image> for <kind> on <backend>", from: ["bb-box"], what: "A project image whose last build failed. Its boxes run its script as they start meanwhile." },
   "device-hub.<box>": {

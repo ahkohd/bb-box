@@ -18,6 +18,8 @@ export function stateWords(image: RunImage): string {
       return `Rebuilt, ${image.detail ?? "a new build"}`;
     case "failed":
       return `Failed: ${image.detail ?? "no reason given"}`;
+    case "stopped":
+      return `Stopped: ${image.detail ?? "the run was stopped"}`;
     case "waiting":
       return `Waits: ${image.detail ?? "no room"}`;
     case "skipped":
@@ -32,6 +34,7 @@ export const RUN_TONE: Readonly<Record<RunImage["state"], Tone>> = {
   refreshing: "busy",
   refreshed: "ok",
   failed: "bad",
+  stopped: "off",
   waiting: "warn",
   skipped: "off",
   "not started": "off",

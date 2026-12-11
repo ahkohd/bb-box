@@ -22,9 +22,18 @@ import { SCHEMA, type AttachedFile } from "./attached-files.ts";
 import { BOX_COST_MIGRATION, BOX_FAILURES_MIGRATION, BOX_MADE_UNDER_MIGRATION, BOX_MONTHS_MIGRATION, BOX_STATS_MIGRATION, BoxStatsTables, SHARED_LIFE_CAP, storedFacts, type BackendInSettings } from "./box-stats-store.ts";
 import type { DayChargesRead } from "../core/box-charges.ts";
 import { PRODUCT } from "../brand.ts";
-import { longMoment } from "../core/calendar.ts";
+import { addDays, civilOf, longMoment, startOfCivil } from "../core/calendar.ts";
+import { DEFAULT_DAYS } from "./stats.ts";
 
 const thousands = (value: number) => value.toLocaleString("en-GB");
+
+const HOUR_MS = 3_600_000;
+
+function boxHoursWords(ms: number): string {
+  const rounded = Math.round((ms / HOUR_MS) * 10) / 10;
+  if (rounded === 0) return "under 0.1 box hours";
+  return `${rounded.toLocaleString("en-GB", { maximumFractionDigits: 1, minimumFractionDigits: 1 })} box ${rounded === 1 ? "hour" : "hours"}`;
+}
 
 export const BOX_LOG_GAPS_KEY = "box-log/gaps";
 const WHY_BYTES = 256;
@@ -552,6 +561,15 @@ export class BoxLogStore implements BoxLog {
     return this.#timeZone();
   }
 
+  #withNoBackendLately(): string | null {
+    const now = this.#now();
+    const timeZone = this.#timeZone();
+    const from = startOfCivil(addDays(civilOf(now, timeZone), 1 - DEFAULT_DAYS), timeZone);
+    const { lives, ms } = this.#stats.withNoBackend(from, now);
+    if (ms <= 0) return null;
+    return `In the last ${DEFAULT_DAYS} days, ${thousands(lives)} box ${lives === 1 ? "life" : "lives"} with no known backend ran for ${boxHoursWords(ms)}, so box stats show ${lives === 1 ? "it" : "them"} under "Not known".`;
+  }
+
   #statsCheck(): DoctorCheck {
     const missed = this.#foldFailures;
     const fix = `Check that BB's data folder has room and that ${PRODUCT}'s files in it are writable. The sweep corrects box stats from the box records within a few minutes.`;
@@ -569,7 +587,8 @@ export class BoxLogStore implements BoxLog {
       const { lives, spans } = this.#stats.counts();
       const backfilled = this.#stats.backfilledAt();
       const since = backfilled === null ? "The sweep reads the box records into them when it first runs." : `Counts are complete from ${longMoment(backfilled)}.`;
-      return { id: "box-stats", name: "Box stats", status: "ok", detail: `${thousands(lives)} box ${lives === 1 ? "life" : "lives"} and ${thousands(spans)} ${spans === 1 ? "stretch" : "stretches"} of running time, at most ${thousands(this.#lifeCap)} lives. ${since}`, fix: null };
+      const notKnown = this.#withNoBackendLately();
+      return { id: "box-stats", name: "Box stats", status: "ok", detail: [`${thousands(lives)} box ${lives === 1 ? "life" : "lives"} and ${thousands(spans)} ${spans === 1 ? "stretch" : "stretches"} of running time, at most ${thousands(this.#lifeCap)} lives.`, since, ...(notKnown ? [notKnown] : [])].join(" "), fix: null };
     } catch (error) {
       return { id: "box-stats", name: "Box stats", status: "fail", detail: `${PRODUCT} could not read its box stats: ${sentence(error instanceof Error ? error.message : String(error))}`, fix };
     }
