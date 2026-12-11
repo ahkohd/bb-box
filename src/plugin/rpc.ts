@@ -564,6 +564,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
       return {
         progress: app.imageJobs.progress(),
         running: app.imageJobs.running(),
+        lock: await app.imageJobs.lockStatus().catch(() => null),
         failures: [...standard.map((failure) => ({ of: "standard" as const, ...failure })), ...projects.map((failure) => ({ of: "project" as const, ...failure }))],
       };
     },

@@ -62,6 +62,7 @@ function providersOf(text: string): string | string[] {
   return names.length === 1 ? names[0]! : names;
 }
 const CLI_JOIN_WAIT_MS = 2 * 60_000;
+const REFRESH_COMMAND_ENDED = `The command ended. The run goes on unless ${PRODUCT} stopped or reloaded too, which stops the run, and bb box images list shows its results.`;
 const boxPositional = [{ name: "box", description: "The box's name or ID.", required: true }] as const;
 const machineOption = { machine: { type: "boolean", description: "The box is one of your machines, from bb box machines, not a thread's." } } as const;
 
@@ -668,7 +669,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
         }),
         "images refresh": cliCommand({
           summary:
-            "Rebuild the standard images that are due (049), one at a time, most needed first, and start none after the time limit. A BB script automation runs it each night. It ends with a line per image, and exits 1 if one failed. Should this command end first, the run goes on.",
+            `Rebuild the standard images that are due (049), one at a time, most needed first, and start none after the time limit. A BB script automation runs it each night. It ends with a line per image, and exits 1 if one failed. Should this command end first, the run goes on, unless ${PRODUCT} stopped or reloaded.`,
           options: {
             pinned: { type: "boolean", description: "Build from the repository's pins alone." },
             hours: { type: "string", description: "Start no image after this many hours: 4 by default." },
@@ -680,7 +681,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const run = app.imageJobs.refreshAll({ pinned: !!options.pinned, limitMs: hours * 60 * 60_000 });
               const result = await new Promise<Awaited<typeof run>>((resolve, reject) => {
                 run.then(resolve, reject);
-                ctx.signal?.addEventListener("abort", () => reject(new Error("The command ended; the run goes on, and bb box images list shows its results.")), { once: true });
+                ctx.signal?.addEventListener("abort", () => reject(new Error(REFRESH_COMMAND_ENDED)), { once: true });
               });
               const text = result.lines.map((line) => `${line.name}: ${line.outcome}, ${line.detail}`).join("\n") || "No image is due.";
               return { exitCode: result.ok ? 0 : 1, stdout: `${text}\n` };

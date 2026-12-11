@@ -36,6 +36,12 @@ const LAST_RUN = "images/last-run";
 const LOCK = "images/lock";
 const BUILDS = "images/builds/";
 const BB_UPDATE = "images/bb-update";
+const STOPPING = `${PRODUCT} is stopping.`;
+const STOPPED_RUN: RunResult = { ok: false, lines: [{ name: "images", outcome: "not started", detail: "the run was stopped" }], seconds: 0 };
+
+function stoppedWithoutABuild(result: RefreshResult, signal: AbortSignal): boolean {
+  return !result.ok && signal.aborted;
+}
 /**
  * After BB's server gives another build of BB's app, as after a BB update, the images that carry the old one are
  * refreshed this long after bb-box notices, rather than at night (the operator, 11 October 2026): time for BB to settle,
@@ -69,6 +75,16 @@ function lockRunWords(lock: ImageLock): string {
 
 function lastBeat(lock: Heard): number {
   return lock.beat ?? lock.at;
+}
+
+function lastHeardWords(heard: Heard): string {
+  return heard.beat === undefined ? `It was taken at ${utc(heard.at)}, with no heartbeat` : `It was last heard from at ${utc(heard.beat)}`;
+}
+
+function endWords(heard: Heard, ended: boolean): string {
+  const at = utc(lastBeat(heard) + LOCK_STALE_MS);
+  if (ended) return `${lastHeardWords(heard)}, so it has counted as ended since ${at}`;
+  return heard.beat === undefined ? `${lastHeardWords(heard)}, so it counts as ended at ${at}` : `${lastHeardWords(heard)}, and counts as ended if it is not heard from by ${at}`;
 }
 
 function instanceWords(lock: Heard, whose: "this" | "another"): string {
@@ -188,11 +204,12 @@ export interface RunProgress {
   readonly ended: number | null;
   /** "bb-app" for a BB update's run. */
   readonly only: "bb-app" | null;
+  readonly cleanUp: string | null;
   /** The images it takes, in turn. */
   readonly images: readonly {
     readonly name: string;
     readonly kind: string;
-    readonly state: "next" | "refreshing" | "refreshed" | "failed" | "waiting" | "skipped" | "not started";
+    readonly state: "next" | "refreshing" | "refreshed" | "failed" | "stopped" | "waiting" | "skipped" | "not started";
     readonly detail: string | null;
     /** While it refreshes: when it started, its last line, and the step a Docker build last started. */
     readonly since?: number;
@@ -203,7 +220,7 @@ export interface RunProgress {
 
 export interface RunLine {
   readonly name: string;
-  readonly outcome: "refreshed" | "baked" | "removed" | "failed" | "skipped" | "waiting" | "not started";
+  readonly outcome: "refreshed" | "baked" | "removed" | "failed" | "stopped" | "skipped" | "waiting" | "not started";
   readonly detail: string;
 }
 
@@ -240,6 +257,7 @@ export class ImageJobs {
   readonly #instance = randomBytes(4).toString("hex");
   readonly #beats = new Map<string, ReturnType<typeof setInterval>>();
   readonly #builds = new Map<string, { readonly done: Promise<unknown>; readonly stop: AbortController }>();
+  #stopped = false;
 
   constructor(deps: ImageJobsDeps) {
     this.#deps = deps;
@@ -400,6 +418,7 @@ export class ImageJobs {
    * rebuild failed is not tried again until what it is built from changes.
    */
   refreshAll(options: RunOptions = {}): Promise<RunResult> {
+    if (this.#stopped) return Promise.resolve(STOPPED_RUN);
     const running = this.#running;
     // A full run asked for during a BB update's run waits for it, then runs: that run took only the images with BB's old app.
     if (running?.only && !options.only) return running.done.then(() => this.refreshAll(options));
@@ -466,12 +485,9 @@ export class ImageJobs {
    * Rebuild now (the operator, 11 October 2026): starts the night's refresh, unless a run goes on, which is not joined
    * but refused, with when it started, so the page says so rather than showing another's run as its own.
    */
-  startNow(): { readonly started: boolean; readonly message: string | null } {
-    const running = this.#running;
-    if (running) {
-      const what = running.only === "bb-app" ? "A refresh after a BB update" : "A rebuild";
-      return { started: false, message: `${what} has gone on since ${new Date(running.started).toISOString().slice(11, 16)} UTC, one image at a time. Start another once it ends.` };
-    }
+  async startNow(): Promise<{ readonly started: boolean; readonly message: string | null }> {
+    const refused = await this.#refusedStart();
+    if (refused) return { started: false, message: refused };
     void this.refreshAll().catch(() => null);
     return { started: true, message: null };
   }
@@ -479,15 +495,26 @@ export class ImageJobs {
   async startOne(name: string): Promise<{ readonly started: boolean; readonly message: string | null }> {
     const views = await this.list().catch(() => [] as ImageView[]);
     if (!views.some((view) => view.name === name)) return { started: false, message: `There is no image ${name} on a backend that is on.` };
-    const running = this.#running;
-    if (running) return this.startNow();
+    const refused = await this.#refusedStart();
+    if (refused) return { started: false, message: refused };
     void this.refreshAll({ image: name }).catch(() => null);
     return { started: true, message: null };
   }
 
-  /** Stops a run and each single build: the image being refreshed fails, its old build stays, and no other starts. */
+  async #refusedStart(): Promise<string | null> {
+    const lock = await this.#deps.storage.get<ImageLock>(LOCK);
+    const running = this.#running;
+    if (running) {
+      const what = running.only === "bb-app" ? "A refresh after a BB update" : "A rebuild";
+      return `${what} has gone on since ${new Date(running.started).toISOString().slice(11, 16)} UTC, one image at a time. Start another once it ends.`;
+    }
+    if (this.#stopped) return STOPPING;
+    return lock && this.#heldElsewhere(lock) ? `${this.#refusal(lock)} Start another once it ends.` : null;
+  }
+
   async stop(): Promise<void> {
-    const stopping = new Error(`${PRODUCT} is stopping.`);
+    this.#stopped = true;
+    const stopping = new Error(STOPPING);
     const running = this.#running;
     const builds = [...this.#builds.entries()];
     running?.stop.abort(stopping);
@@ -495,7 +522,7 @@ export class ImageJobs {
     for (const key of [...this.#beats.keys()]) this.#stopBeat(key);
     const jobs = [...(running ? [running.done] : []), ...builds.map(([, build]) => build.done)];
     if (jobs.length) await within(Promise.allSettled(jobs), STOPPED_RUN_END_WAIT_MS);
-    for (const key of [LOCK, ...builds.map(([key]) => key)]) await this.#release(key);
+    for (const key of [LOCK, ...builds.map(([key]) => key)]) await this.#release(key).catch((error: unknown) => this.#deps.log?.(`images: could not release ${key} as ${PRODUCT} stopped: ${error instanceof Error ? error.message : String(error)}`));
   }
 
   #whose(heard: Heard): "this" | "another" {
@@ -553,11 +580,14 @@ export class ImageJobs {
     return `${build.image} by ${instanceWords(build, this.#whose(build))} since ${utc(build.at)}`;
   }
 
-  async #cleanUpEndedJobs(say: (line: string) => void, signal: AbortSignal): Promise<void> {
+  async #cleanUpEndedJobs(say: (line: string) => void, signal: AbortSignal): Promise<string | null> {
     const left: { backend: Backend; refs: string[] }[] = [];
     for (const backend of this.#deps.backends()) {
       if (!backend.images) continue;
-      const listed = await backend.images.list(signal).catch(() => ({ boxes: [] as string[], builds: [] as ImageBuild[] }));
+      const listed = await backend.images.list(signal).catch((error: unknown) => {
+        say(`${backend.id} did not list the image boxes and builds left behind: ${error instanceof Error ? error.message : String(error)}`);
+        return { boxes: [] as string[], builds: [] as ImageBuild[] };
+      });
       const refs = [...listed.boxes, ...listed.builds.filter((build) => !build.current && build.image === "standard").map((build) => build.ref)];
       if (refs.length) left.push({ backend, refs });
     }
@@ -566,8 +596,10 @@ export class ImageJobs {
     const live = builds.filter((one) => one.live);
     if (live.length) {
       const names = left.flatMap(({ backend, refs }) => refs.map((ref) => `${backend.id}/${ref}`));
-      if (names.length) say(`leaving ${names.join(", ")} for a later run, as ${live.length === 1 ? "a single build goes" : "single builds go"} on: ${live.map(({ build }) => this.#buildWords(build)).join("; ")}`);
-      return;
+      if (!names.length) return null;
+      const why = `for a later run, as ${live.length === 1 ? "a single build goes" : "single builds go"} on: ${live.map(({ build }) => this.#buildWords(build)).join("; ")}`;
+      say(`leaving ${names.join(", ")} ${why}`);
+      return `left ${names.join(", ")} ${why}`;
     }
     for (const { backend, refs } of left) {
       for (const ref of refs) {
@@ -575,10 +607,11 @@ export class ImageJobs {
         await backend.images!.remove(ref, signal).catch((error: unknown) => say(`could not remove ${backend.id}/${ref}: ${error instanceof Error ? error.message : String(error)}`));
       }
     }
+    return null;
   }
 
   #refusal(lock: ImageLock): string {
-    return `${lockRunWords(lock)} by ${instanceWords(lock, "another")} has held the image lock since ${utc(lock.at)}. It was last heard from at ${utc(lastBeat(lock))}, and counts as ended if it is not heard from by ${utc(lastBeat(lock) + LOCK_STALE_MS)}.`;
+    return `${lockRunWords(lock)} by ${instanceWords(lock, "another")} has held the image lock since ${utc(lock.at)}. ${endWords(lock, false)}.`;
   }
 
   async #run(options: RunOptions, signal: AbortSignal): Promise<RunResult> {
@@ -591,16 +624,18 @@ export class ImageJobs {
     if (lock && this.#heldElsewhere(lock)) {
       return { ok: false, lines: [{ name: "images", outcome: "not started", detail: this.#refusal(lock) }], seconds: 0 };
     }
-    if (signal.aborted) return { ok: false, lines: [{ name: "images", outcome: "not started", detail: "the run was stopped" }], seconds: 0 };
-    if (lock) say(`${lockRunWords(lock)} by ${instanceWords(lock, this.#whose(lock))} held the image lock from ${utc(lock.at)}, and was last heard from at ${utc(lastBeat(lock))}. This run takes the lock.`);
+    if (signal.aborted) return STOPPED_RUN;
+    if (lock) say(`${lockRunWords(lock)} by ${instanceWords(lock, this.#whose(lock))} held the image lock from ${utc(lock.at)}. ${lastHeardWords(lock)}. This run takes the lock.`);
     await this.#deps.storage.set(LOCK, { at: started, owner: this.#instance, beat: started, ...(options.only ? { only: options.only } : {}), ...(options.image ? { image: options.image } : {}) } satisfies ImageLock);
-    this.#startBeat(LOCK);
     const lines: RunLine[] = [];
     try {
+      if (signal.aborted) return STOPPED_RUN;
+      this.#startBeat(LOCK);
       // Image boxes and refresh builds left by a run or a bake that did not end, while no bake makes any.
       const bakes = this.#deps.bakes;
-      const alone = (work: () => Promise<void>) => (bakes ? bakes.exclusive(work) : work());
-      await alone(() => this.#cleanUpEndedJobs(say, signal));
+      const cleanUp = () => this.#cleanUpEndedJobs(say, signal);
+      const kept = await (bakes ? bakes.exclusive(cleanUp) : cleanUp());
+      if (kept) lines.push({ name: "clean-up", outcome: "skipped", detail: kept });
       const versions = await (this.#deps.versions ?? resolveVersions)(this.#deps.setup, { pinned: !!options.pinned, signal }).catch(() => null);
       const app = await this.#deps.facts.bbApp(signal).catch(() => null);
       const views = await this.list(signal);
@@ -612,7 +647,7 @@ export class ImageJobs {
         lines.push(line);
         this.#setImage(line.name, { state: line.outcome, detail: line.detail, line: null });
       };
-      this.#setProgress({ started, ended: null, only: options.only ?? null, images: views.filter(taken).map((view) => ({ name: view.name, kind: view.build.kind, state: "next", detail: view.due })) });
+      this.#setProgress({ started, ended: null, only: options.only ?? null, cleanUp: kept, images: views.filter(taken).map((view) => ({ name: view.name, kind: view.build.kind, state: "next", detail: view.due })) });
       for (const view of views) {
         if (!taken(view)) continue;
         if (signal.aborted || this.#now() >= limit) {
@@ -666,13 +701,17 @@ export class ImageJobs {
             if (moved) this.#deps.changed?.();
           },
         });
-        this.#setImage(view.name, result.ok ? { state: "refreshed", detail: `now ${result.build?.build ?? "a new build"}, in ${result.seconds} s`, line: null } : { state: "failed", detail: result.reason ?? "no reason given", line: null });
-        lines.push(result.ok ? { name: view.name, outcome: "refreshed", detail: `now ${result.build?.build ?? "a new build"}, in ${result.seconds} s` } : { name: view.name, outcome: "failed", detail: result.reason ?? "no reason given" });
+        const outcome: RunLine & { outcome: RunProgress["images"][number]["state"] } = result.ok
+          ? { name: view.name, outcome: "refreshed", detail: `now ${result.build?.build ?? "a new build"}, in ${result.seconds} s` }
+          : stoppedWithoutABuild(result, signal)
+            ? { name: view.name, outcome: "stopped", detail: "the run was stopped before it ended" }
+            : { name: view.name, outcome: "failed", detail: result.reason ?? "no reason given" };
+        note(outcome);
       }
       if (!options.image) for (const view of views) if (!taken(view)) lines.push({ name: view.name, outcome: "skipped", detail: view.due ? "it is due for another reason than a BB update: the night refreshes it" : "not due" });
       if (bakes && options.only !== "bb-app" && !options.image) lines.push(...(await bakes.maintain({ until: limit, signal })));
       const ok = !lines.some((line) => line.outcome === "failed");
-      await this.#deps.storage.set(LAST_RUN, { at: this.#now(), ok, lines });
+      if (!signal.aborted) await this.#deps.storage.set(LAST_RUN, { at: this.#now(), ok, lines });
       if (this.#progress) this.#setProgress({ ...this.#progress, ended: this.#now() });
       return { ok, lines, seconds: Math.round((this.#now() - started) / 1000) };
     } finally {
@@ -708,7 +747,7 @@ export class ImageJobs {
       log: options.log,
     });
     // A try changes nothing, so it records nothing.
-    if (options.replace) {
+    if (options.replace && !stoppedWithoutABuild(result, options.signal)) {
       await this.#record(view.name, { at: this.#now(), ok: result.ok, reason: result.reason, build: result.build?.build ?? view.build.build, seconds: result.seconds, output: result.output, from: options.from, kind: view.build.kind });
     }
     return result;
@@ -716,6 +755,7 @@ export class ImageJobs {
 
   /** Rebuilds one image now, due or not, and whatever its last rebuild did: `bb box images build <name>`. */
   async build(name: string, options: { pinned?: boolean; try?: boolean; signal: AbortSignal; log?: (line: string) => void }): Promise<RefreshResult> {
+    if (this.#stopped) throw new Error(STOPPING);
     const key = `${BUILDS}${randomBytes(4).toString("hex")}`;
     const stop = new AbortController();
     const done = this.#buildAsKnown(key, name, { ...options, signal: AbortSignal.any([options.signal, stop.signal]) });
@@ -739,8 +779,9 @@ export class ImageJobs {
     options.signal.throwIfAborted();
     const started = this.#now();
     await this.#deps.storage.set(key, { at: started, owner: this.#instance, beat: started, image: name } satisfies SingleBuild);
-    this.#startBeat(key);
     try {
+      options.signal.throwIfAborted();
+      this.#startBeat(key);
       return await this.#refreshOne(backend, view, { pinned: !!options.pinned, replace: !options.try, signal: options.signal, from, log: options.log ?? (() => {}) });
     } finally {
       this.#stopBeat(key);
@@ -749,14 +790,12 @@ export class ImageJobs {
   }
 
   #heardWords(heard: Heard, ownLive: boolean, what: "run" | "build"): { readonly words: string; readonly ended: boolean } {
-    const last = `It was last heard from at ${utc(lastBeat(heard))}`;
-    const endsAt = utc(lastBeat(heard) + LOCK_STALE_MS);
     if (heard.owner === this.#instance) return ownLive ? { words: "", ended: false } : { words: ` That ${what} has ended, but its ${what === "run" ? "lock" : "record"} stayed.`, ended: true };
-    if (this.#heardWithin(heard)) return { words: ` ${last}, and counts as ended if it is not heard from by ${endsAt}.`, ended: false };
-    return { words: ` ${last}, so it has counted as ended since ${endsAt}.`, ended: true };
+    const ended = !this.#heardWithin(heard);
+    return { words: ` ${endWords(heard, ended)}.`, ended };
   }
 
-  #lockCheck(lock: ImageLock | undefined, builds: readonly { readonly key: string; readonly build: SingleBuild }[]): DoctorCheck {
+  #lockCheck(lock: ImageLock | undefined, builds: readonly { readonly key: string; readonly build: SingleBuild; readonly live: boolean }[]): DoctorCheck {
     const sentences: string[] = [];
     let ended = false;
     if (lock) {
@@ -771,7 +810,17 @@ export class ImageJobs {
     }
     const check = { id: "images.lock", name: "Image run lock", detail: sentences.join(" ") } as const;
     if (!ended) return { ...check, status: "ok", fix: null };
+    if (builds.some(({ live }) => live)) {
+      return { ...check, detail: `${check.detail} Runs leave the boxes of what has ended while a single build goes on.`, status: "warn", fix: "Run bb box images refresh once no single build goes on." };
+    }
     return { ...check, detail: `${check.detail} The next run removes the boxes of what has ended.`, status: "warn", fix: "Run bb box images refresh." };
+  }
+
+  async lockStatus(): Promise<DoctorCheck | null> {
+    const lock = await this.#deps.storage.get<ImageLock>(LOCK);
+    const builds = await this.#singleBuilds();
+    const shown = lock && !(lock.owner === this.#instance && this.#running) ? lock : undefined;
+    return shown || builds.length ? this.#lockCheck(shown, builds) : null;
   }
 
   /** The doctor's checks (049): "Nightly rebuilds", and each image whose last rebuild failed or waits for room. */
