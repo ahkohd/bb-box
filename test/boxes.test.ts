@@ -4694,7 +4694,8 @@ test("a transfer is refused, and the box stays, when BB cannot say which project
   const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
   const refused = await refusal(world.boxes.transfer(THREAD, box.name, PROJECT_LOOKUP_FAILS));
   assert.equal(refused.code, "try_again");
-  assert.match(refused.message, new RegExp(`^BB could not say which project thread ${PROJECT_LOOKUP_FAILS} is in, so box ${box.name} stays where it is\\. Try again in a moment\\.`));
+  assert.match(refused.message, new RegExp(`^BB could not say which project thread ${PROJECT_LOOKUP_FAILS} is in, so box ${box.name} stays where it is\\. Try again in a moment\\. \\S`));
+  assert.equal(refused.agentMessage, refused.message.replace(" Try again in a moment.", ""));
   assert.equal((await world.boxes.find(box.id))?.threadId, THREAD);
   assert.deepEqual(moved, []);
 });
@@ -4865,7 +4866,7 @@ test("the receiver is told when the box ends, and is told again near its end, as
   const answer = await world.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
   assert.equal(answer.box.endToldAt, null);
   const at = new Date(endsAt).toISOString().slice(0, 16).replace("T", " ");
-  assert.ok(told[0]!.text.endsWith(` It ends at ${at} UTC, as ${box.backendLabel} does not let a machine live longer. Copy out what you need before then.`), told[0]!.text);
+  assert.ok(told[0]!.text.endsWith(` It ends at ${at} UTC, as ${box.backendLabel} does not let a machine live longer.`), told[0]!.text);
   await world.boxes.sweep();
   assert.deepEqual(told.map((one) => one.threadId), ["thr_two", "thr_two"]);
   assert.match(told[1]!.text, new RegExp(`^Box ${box.name} \\(.*\\) ends at \\d{2}:\\d{2} UTC, in \\d+ minutes`));

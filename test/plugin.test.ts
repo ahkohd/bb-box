@@ -677,6 +677,7 @@ test("an agent holding one of the user's machines is told only the user releases
       const said = await tool(name, input);
       assert.ok(isError(said), `${state} ${name}: ${text(said)}`);
       assert.match(text(said), /only the user releases it/, `${state} ${name}: ${text(said)}`);
+      assert.doesNotMatch(text(said), /Next:/, `${state} ${name}: ${text(said)}`);
       assert.doesNotMatch(text(said), /Release it|transfer it back|its owner releases/, `${state} ${name}: ${text(said)}`);
     }
   }
@@ -8629,6 +8630,10 @@ test("box_transfer transfers a box to another thread with its snapshots and runn
   const job = /as job ([0-9a-f]{12})/.exec(text(long))?.[1];
   assert.ok(job, text(long));
 
+  await app.boxes.update(box, () => ({ state: "starting" }));
+  const busy = await tool("box_transfer", { box: box.name, to: RECEIVER });
+  assert.equal(text(busy), `Box ${box.name} is starting, so it stays with thread ${THREAD} for now. Commands running in the box do not stop a transfer.`);
+  await app.boxes.update(box, () => ({ state: "ready" }));
   const transferred = await tool("box_transfer", { box: box.name, to: RECEIVER });
   assert.equal(isError(transferred), false, text(transferred));
   assert.match(text(transferred), new RegExp(`^Box ${box.name} is now held by thread ${RECEIVER}, from thread ${THREAD}\\. .*It is released when thread ${RECEIVER} is archived or deleted, not with thread ${THREAD}\\.$`));

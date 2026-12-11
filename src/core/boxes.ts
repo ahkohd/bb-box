@@ -1068,7 +1068,7 @@ function holdsSomething(box: BoxRecord, listed: ListedGuests): boolean {
 export const END_NOTICE_MS = 3600_000;
 
 function endsAtWords(box: Pick<BoxRecord, "backendLabel">, endsAt: number): string {
-  return `It ends at ${new Date(endsAt).toISOString().slice(0, 16).replace("T", " ")} UTC, as ${box.backendLabel} does not let a machine live longer. Copy out what you need before then.`;
+  return `It ends at ${new Date(endsAt).toISOString().slice(0, 16).replace("T", " ")} UTC, as ${box.backendLabel} does not let a machine live longer.`;
 }
 
 export function endingWords(box: Pick<BoxRecord, "name" | "kindLabel" | "backendLabel">, endsAt: number, now: number): string {

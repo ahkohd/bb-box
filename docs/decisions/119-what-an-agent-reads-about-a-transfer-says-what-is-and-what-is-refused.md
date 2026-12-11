@@ -19,12 +19,13 @@ The owner decided that a tool should not suggest how it is used. What agents rea
 
 1. The `box_transfer` description, the `bb box transfer` help and the bb-box skill say what a transfer does and when a box is released. They do not mention transferring a box back.
 2. The `box_transfer` answer says who holds the box now, that it is as it was, and when it is released. It has no `Next:` line.
-3. Each transfer refusal an agent reads says what is refused and why, and who holds the box where that is the reason. It says nothing about what to do next, and no hint is added to it.
-4. A thread that holds one of your machines is told that it is one of your machines, that releasing it deletes it and its disk, and that only you release it. `box_status`, `box_stop` and the refusals of `box_release`, `box_run` and `box_start` say the same. None of them tells the agent to ask you. This replaces "so to ask the user before releasing it" in 111.
-5. People still read what to do next. The CLI's answers and refusals, and the panel's, keep their next steps, including the command that transfers one of your machines back (111, point 6).
+3. A thread that receives a box is told what the box is, who transferred it, that it is as it was, and when it is released, with any time its backend ends it. It is not told which tools to use, to release it when done, or to copy anything out.
+4. Each transfer refusal an agent reads says what is refused and why, and who holds the box where that is the reason. It says nothing about what to do next, and no hint is added to it.
+5. A thread that holds one of your machines is told that it is one of your machines, that releasing it deletes it and its disk, and that only you release it. `box_status`, `box_stop` and the refusals of `box_release`, `box_run` and `box_start` say the same. None of them tells the agent to ask you. This replaces "so to ask the user before releasing it" in 111.
+6. People still read what to do next. The CLI's answers and refusals, and the panel's, keep their next steps, including the command that transfers one of your machines back (111, point 6).
 
 ## Consequences
 
 - An agent that needs another box, or wants a box back, decides that from the facts it is given.
-- Every refusal that an agent and a person both read has two texts: the person's ends with the next step, the agent's stops at the fact.
+- A transfer refusal that tells people what to do next has a second text for agents, which stops at the fact. A refusal that only states a fact, such as a box being held by that thread already, has one text for both.
 - Other tools still end their answers with a `Next:` line, and their refusals still get a hint by error code. The same rule would remove them, and that needs its own decision ([#1575](https://github.com/ahkohd/bb-box/issues/1575)).
