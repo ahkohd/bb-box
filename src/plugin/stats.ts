@@ -311,11 +311,26 @@ export function statsText(report: StatsReport): string {
     if (origins) lines.push(origins);
   }
   if (!shown.length) lines.push("", "No boxes were made or ran in these dates.");
+  lines.push(...notSharedTable(report));
   const peaks = report.peakAcrossHolders.filter((_, index) => busy.has(index));
   if (peaks.length) lines.push("", "Most running at once, across all three", ...table([[PERIOD_WORDS[report.by], "Most at once"], ...peaks.map((each) => [periodName(each, report.by), each.peak === null ? "not kept" : String(each.peak)])]));
   const leftOut = shown.length ? leftOutLine(report, periodsLeftOut, HOLDERS.filter((holder) => !shown.some((stats) => stats.holder === holder))) : null;
   lines.push(...(leftOut ? ["", leftOut] : []), "", ...historyLines(report), "", ...costLines(report, shown));
   return lines.join("\n");
+}
+
+function notSharedTable(report: StatsReport): string[] {
+  const periods = (report.notSharedPeriods ?? []).filter((period) => period.cost.length);
+  if (!periods.length) return [];
+  const total: Record<string, number> = {};
+  for (const charge of report.notShared) total[charge.currency] = (total[charge.currency] ?? 0) + charge.amount;
+  const rows = [[PERIOD_WORDS[report.by], "Estimated cost"]];
+  for (const period of periods) {
+    rows.push([periodName(period, report.by), costCell(period.cost)]);
+    for (const group of period.groups) rows.push([`  ${group.label}`, costCell(group.cost)]);
+  }
+  rows.push(["Total", costCell(Object.entries(total).sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount, estimated: true })))]);
+  return ["", "Charges not shared to any box", ...table(rows), "These are each backend's charges that no box carries, such as an image build. They belong to no holder, so the tables above do not count them. A backend's cost in those tables and its line here make up its estimated bill."];
 }
 
 function historyLines(report: StatsReport): string[] {
@@ -340,6 +355,6 @@ function costLines(report: StatsReport, shown: readonly HolderStats[]): string[]
   if (unpriced > 0) lines.push(`${hoursWords(unpriced)} on backends that bill have no price, so they are not in the cost. Set their price in the backend's settings to count them from then on.`);
   const notBilled = shown.reduce((sum, stats) => sum + stats.totals.notBilledHours, 0);
   if (notBilled > 0) lines.push(`${hoursWords(notBilled)} were not billed, such as on a free trial.`);
-  if (report.notShared.length) lines.push(`Charges not shared to any box: ${joinedNames(report.notShared.map((each) => `${each.label} ${moneyWords(each.currency, each.amount)}`))}.`);
+  if (report.notShared.length && !report.notSharedPeriods) lines.push(`Charges not shared to any box: ${joinedNames(report.notShared.map((each) => `${each.label} ${moneyWords(each.currency, each.amount)}`))}.`);
   return lines;
 }

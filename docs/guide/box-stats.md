@@ -62,9 +62,11 @@ The text's last lines say:
 - how many box hours were not billed, such as on a free trial
 - the charges not shared to any box, by backend and currency
 
+Charges not shared to any box, such as an image build's host hours, belong to no holder, so the holder tables never count them. Grouped by backend, they get a table of their own after the holder tables: each period, with a line for each backend under it, then a total. A backend's cost in the holder tables and its line in this table make up its estimated bill for the period. The table replaces the last line on these charges. The panel shows them under the table by backend, for the dates it shows, whichever holder you choose.
+
 Snapshot storage is not in the cost: the snapshot ledger shows it.
 
-In the JSON, each `totals` has `cost`, a list of `{ "currency", "amount", "estimated" }`, `unpricedHours` and `notBilledHours`. The report has `notShared`, the charges of no box by backend and currency, and `costEstimates`, each backend's words on what its cost leaves out.
+In the JSON, each `totals` has `cost`, a list of `{ "currency", "amount", "estimated" }`, `unpricedHours` and `notBilledHours`. The report has `notShared`, the charges of no box by backend and currency, and `costEstimates`, each backend's words on what its cost leaves out. Grouped by backend, it also has `notSharedPeriods`: for each period, its `start` and `end`, the charges of no box in it as `cost`, and `groups`, each backend's `key`, `label` and `cost`.
 
 ## Choosing what to see
 

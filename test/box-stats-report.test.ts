@@ -404,7 +404,8 @@ test("bb box stats tells apart backends that have the same name by their IDs, in
   assert.match(text, /^ {2}Namespace \(namespace:a\) +1 /m);
   assert.match(text, /^ {2}Namespace \(namespace:b\) +1 /m);
   assert.match(text, /^Namespace \(namespace:b\): by the minute\.$/m);
-  assert.match(text, /Charges not shared to any box: Namespace \(namespace:a\) \$0\.50\./);
+  assert.match(text, /\nCharges not shared to any box\n(?:.*\n)*? {2}Namespace \(namespace:a\) +\$0\.50\n/);
+  assert.deepEqual(report.notSharedPeriods!.flatMap((period) => period.groups.map((each) => each.label)), ["Namespace (namespace:a)"]);
 
   assert.equal((await boxStats(sources, { backend: "Namespace (namespace:b)" })).filters.backend, "namespace:b", "the name it prints is taken");
   assert.equal((await boxStats(sources, { backend: "namespace:a" })).filters.backend, "namespace:a", "the ID is taken");
