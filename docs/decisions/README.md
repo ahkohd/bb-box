@@ -97,7 +97,7 @@ which records still stand as written. The current design as a whole is in
 | [089](089-windows-snapshots-on-tart-copy-a-disk-windows-shut-down.md) | Windows snapshots on Tart copy a disk Windows shut down | Accepted; extends 070 to Windows on Tart; fork and Keep wait for a Windows identity reset; image refreshes keep every build a box, snapshot or restore cut short stands on |
 | [090](090-pool-machines-say-whether-they-snapshot.md) | Pool machines say whether they snapshot: home folders where they clone, or an operator's hook | Accepted, unit 1 of 5 built: machines report, and no pool snapshot is taken yet; extends 070 for the SSH host pool |
 | [091](091-a-namespace-machine-with-snapshots-lives-while-its-box-has-a-container.md) | A Namespace machine with snapshots lives while its box has a container | Accepted; extends 082 with a release's scope, and Namespace's keep-alive, empty-machine and Docker outage rules |
-| [092](092-a-backend-can-be-kept-for-bb-projects.md) | A backend can be kept for BB projects | Accepted |
+| [092](092-a-backend-can-be-kept-for-bb-projects.md) | A backend can be kept for BB projects | Accepted; extended by 120 for the kinds a backend offers |
 | [093](093-each-boat-dev-account-is-a-backend-that-labels-what-it-makes.md) | Each boat.dev account is a backend that labels what it makes | Accepted; follows 087 for boat.dev; extended by 094 for tailnet names too long |
 | [094](094-a-tailnet-name-too-long-is-shortened-with-a-code.md) | A tailnet name too long is shortened with a code | Accepted; extends 087 and 093 |
 | [095](095-namespaces-macs-grant-macos-permissions-through-the-mac-helper.md) | Namespace's Macs grant macOS permissions through the Mac helper, measured per Mac | Accepted; extends 058; [results](095-results.md) |
@@ -124,4 +124,5 @@ which records still stand as written. The current design as a whole is in
 | [117](117-a-refreshed-windows-image-removes-superseded-components.md) | A refreshed Windows image removes superseded components | Accepted; extends 054 |
 | [118](118-charges-not-shared-to-any-box-are-shown-by-backend-apart-from-the-holders.md) | Charges not shared to any box are shown by backend, apart from the holders | Accepted; extends 115; built in [118 results](118-results.md) |
 | [119](119-what-an-agent-reads-about-a-transfer-says-what-is-and-what-is-refused.md) | What an agent reads about a transfer says what is, and what is refused | Accepted; partly supersedes 111 |
+| [120](120-a-backend-can-offer-only-some-of-its-kinds.md) | A backend can offer only some of its kinds | Accepted; extends 092 |
 | [122](122-the-image-lock-ends-with-its-run-and-a-run-spares-live-single-builds.md) | The image lock ends with its run, and a run spares live single builds | Accepted; extends 049 |
