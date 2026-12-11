@@ -228,6 +228,8 @@ Every download is checked against a pinned SHA-256, and kept in
   installed as the box user, in `~/.local` and `~/.codex`, where their own
   updaters and BB's provider CLI updates work
   ([113](../../docs/decisions/113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md)).
+  `bb box tools move` moves a box made before that, in place
+  ([120](../../docs/decisions/120-existing-boxes-move-their-harness-clis-in-place-when-a-person-asks.md)).
   Pi's pin is its npm tarball, checked like the rest. npm installs its
   dependencies from the registry when the image is built, without running
   their scripts. A Pi release with an `npm-shrinkwrap.json` locks them to

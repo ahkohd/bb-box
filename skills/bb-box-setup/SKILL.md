@@ -270,6 +270,16 @@ carry. Pins move when someone runs `npm run pins` in a checkout of BB Box
 and a person reviews and merges the change. Once BB Box is updated, the
 next refresh takes them.
 
+A box made before images installed Claude Code, Codex and Pi under the box
+user keeps root-owned copies, which BB's updates cannot replace. `bb box
+doctor` names each one under "Coding agent tools". `bb box tools move <box>`
+installs the tools the box user lacks from the pins, removes the links or
+machine PATH entries that shadow them, and removes each old copy no program
+runs from. It keeps a tool already in its updater's layout, and stops
+nothing. `--check` says what it would do, `--machine` takes one of the
+person's machines, and `--all` takes every one of their Linux and Windows
+machines. Run it again to remove an old copy it left in use.
+
 ## When it goes wrong
 
 - **Refused with problems**: each problem names its field, such as

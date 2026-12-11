@@ -50,7 +50,23 @@ A Windows image is refreshed in a box of its current build, which installs Windo
 
 A standard image installs Claude Code, Codex and Pi as the box user, in `~/.local` and `~/.codex`, or the matching folders in the user's profile on Windows. Their own updaters, and BB's provider CLI updates, keep them current on a box between rebuilds. So a box can run a newer version than its image's record says. A rebuild moves an older image's copies there, and a new box starts with the versions the image pins.
 
-A box made before that rebuild keeps the copies its image had, owned by root or, on Windows, on the machine's PATH, so BB's updates of them still fail there. To get the new layout, release the box and acquire a new one. To keep a Linux box with work in it, install the tools again as the box user, each with its own installer, and Pi with `npm install -g --prefix ~/.local @earendil-works/pi-coding-agent`. `~/.local/bin` comes first on the box's PATH, so those copies take over.
+A box made before that rebuild keeps the copies its image had, owned by root or, on Windows, on the machine's PATH, so BB's updates of them fail there. `bb box doctor` names these boxes, your machines first. Move a box's tools without remaking it:
+
+```sh
+bb box tools move <box> --check     # says what it would do, and changes nothing
+bb box tools move <box>             # a thread's box, in the thread or with --thread <id>
+bb box tools move <machine> --machine
+bb box tools move --all             # every one of your Linux and Windows machines
+```
+
+For each tool, it works like this:
+
+- A tool already in its updater's layout, as when its own updater installed it, stays as it is, at its version.
+- Any other is installed as the box user from the pins of this BB Box, checked against their SHA-256, as a new image installs it.
+- Then the old copy stops shadowing it. On Linux, the links in `/usr/local/bin` into `/opt/bb-box-tools` go. On Windows, the machine PATH's `bb-box-tools` entries go, and the box user's folders go first on the user PATH.
+- The old copy is removed once no program runs from it. A Codex or Pi that runs from it keeps running, and the command leaves the copy and says so. Run the command again once that program has ended.
+
+It stops and restarts nothing, and never touches the tools' settings or sign-ins, in `~/.claude`, `~/.codex` and `~/.pi`. Running it again changes nothing that is done. It took about 25 s on a Linux box and a minute on a Windows one, most of it downloads and npm. It needs root in the box: sudo on Linux. Afterwards, BB's "Update all" and each tool's own updater, run as the box user, update them.
 
 ## Tool versions and their pins
 
