@@ -48,9 +48,11 @@ function Add-MachinePath($path) {
 }
 
 $Dism = "$env:SystemRoot\System32\Dism.exe"
-$ComponentStoreAwaitsRestart = 0x800F082F
+$DismAsksForRestart = @(0x800F082F, 0x800F0806, 3010)
+$DismLog = "$env:SystemRoot\Logs\DISM\dism.log"
 $EdgeRoot = "${env:ProgramFiles(x86)}\Microsoft"
 $EdgeInstallerLeftovers = 'Edge\Temp', 'EdgeUpdate\Download'
+$EdgeInstallerNames = 'setup', 'MicrosoftEdge_*'
 $EdgeUpdateWaitSeconds = 600
 
 function Get-FreeBytes { [IO.DriveInfo]::new($env:SystemDrive).AvailableFreeSpace }
@@ -58,15 +60,15 @@ function Step-Freed($what, $before) { Step ('{0}: {1:N1} GB freed' -f $what, (((
 
 function Remove-SupersededComponents {
   $before = Get-FreeBytes
-  & $Dism /English /Online /Cleanup-Image /StartComponentCleanup /ResetBase | Out-Null
-  if ($LASTEXITCODE -eq $ComponentStoreAwaitsRestart) { Step 'Component store: Windows must restart before its superseded components can go'; $script:restart = $true; return }
-  if ($LASTEXITCODE) { throw ('DISM could not remove superseded components: exit 0x{0:X8}' -f $LASTEXITCODE) }
+  $said = @(& $Dism /English /Online /Cleanup-Image /StartComponentCleanup /ResetBase | ForEach-Object { "$_".Trim() } | Where-Object { $_ -and $_ -notmatch '^\[' })
+  if ($DismAsksForRestart -contains $LASTEXITCODE) { Step 'Component store: Windows asks for a restart first'; $script:restart = $true; return }
+  if ($LASTEXITCODE) { throw ('DISM could not remove superseded components (exit 0x{0:X8}): {1} {2} says more.' -f $LASTEXITCODE, (($said | Select-Object -Last 2) -join ' '), $DismLog) }
   Step-Freed 'Component store: superseded components removed' $before
 }
 
 function Get-EdgeInstallers {
   $within = $EdgeRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-  @(Get-Process setup -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($within, 'OrdinalIgnoreCase') })
+  @(Get-Process $EdgeInstallerNames -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($within, 'OrdinalIgnoreCase') })
 }
 
 function Remove-EdgeInstallerLeftovers {
