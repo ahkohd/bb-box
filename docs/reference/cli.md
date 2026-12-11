@@ -19,7 +19,7 @@
 | [`bb box machines remove`](#bb-box-machines-remove) | Remove one of your machines: its box is released and its disk deleted. A machine a thread is working on is refused unless `--force`. Snapshots you kept are copied first, so they outlive it, unless `--delete-kept`. |
 | [`bb box thread`](#bb-box-thread) | Start a child thread of a thread on one of its boxes, as a BB machine, with the thread's project. |
 | [`bb box release`](#bb-box-release) | Release a box. Its disk is deleted. A box a thread is working on is refused unless `--force`. Snapshots you kept are copied first, so they outlive it, unless `--delete-kept`. |
-| [`bb box transfer`](#bb-box-transfer) | Transfer a thread's box, or with `--machine` one of your machines, to another thread or to your machines. The box stays as it is, with its disk, processes, snapshots and BB machine. It then follows the thread that received it, and is released when that thread is archived or deleted, unless it is transferred back first. |
+| [`bb box transfer`](#bb-box-transfer) | Transfer a thread's box, or with `--machine` one of your machines, to another thread or to your machines. The box stays as it is, with its disk, processes, snapshots and BB machine. It then follows the thread that received it, and is released when that thread is archived or deleted. |
 | [`bb box history`](#bb-box-history) | List the events of a thread's box, or with `--machine` of one of your machines, newest first: when, what happened, who asked and what BB Box recorded. Only the box's holder sees them. `--json` gives them as recorded. |
 | [`bb box stats`](#bb-box-stats) | How you used boxes over time: for thread boxes, your machines and spares apart, the boxes made, how many failed, box hours, the most running at once, the median time to ready, the estimated cost before VAT in each backend's own currency, and where history starts. Cost counts only backends whose bill BB Box can see, never adds currencies, and says what it leaves out. By default the last 30 days by day, in the BB machine's time zone, with weeks from Monday. Days, weeks, threads, models and most at once with a filter or group are kept about 400 days; before that, stats are kept by month. `--json` gives the same as the Stats view reads. |
 | [`bb box stop`](#bb-box-stop) | Stop a thread's box, or with `--machine` one of your machines, keeping its disk. A box a thread is working on is refused unless `--force`. |
@@ -325,7 +325,7 @@ Options:
 
 ## bb box transfer
 
-Transfer a thread's box, or with `--machine` one of your machines, to another thread or to your machines. The box stays as it is, with its disk, processes, snapshots and BB machine. It then follows the thread that received it, and is released when that thread is archived or deleted, unless it is transferred back first.
+Transfer a thread's box, or with `--machine` one of your machines, to another thread or to your machines. The box stays as it is, with its disk, processes, snapshots and BB machine. It then follows the thread that received it, and is released when that thread is archived or deleted.
 
 ```text
 Usage:

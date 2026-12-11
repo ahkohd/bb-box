@@ -185,7 +185,7 @@ Record a desktop box's screen, to show your work in the thread as a short video 
 
 ## box_release
 
-Release a box you no longer need. Its disk and everything on it are deleted. Copy out anything you want to keep first. Refused for one of the user's machines transferred to this thread: ask the user.
+Release a box you no longer need. Its disk and everything on it are deleted. Copy out anything you want to keep first. Refused for one of the user's machines transferred to this thread, which only the user releases.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -295,7 +295,7 @@ Start a child thread on a box, as a BB machine, in this thread's project, with t
 
 ## box_transfer
 
-Transfer one of this thread's boxes to another thread, or to the user's own machines with to "machines", as it is: its disk, running processes, snapshots and BB machine stay, and commands still running in it go on. The box then follows the receiving thread: that thread is told it holds the box, and the box is released when that thread is archived or deleted, unless it is transferred back first. This thread can no longer use it, and archiving this thread does nothing to it. A box on the user's machines is released by no thread ending. Refused for a spare, this thread's own BB machine, a box being released, gone or failed, a box with BB Box work in progress on it, a receiving thread that is archived, deleted, missing or at its box limit, and a thread in a project the box's backend does not serve.
+Transfer one of this thread's boxes to another thread, or to the user's own machines with to "machines", as it is: its disk, running processes, snapshots and BB machine stay, and commands still running in it go on. The box then follows the receiving thread: that thread is told it holds the box, and the box is released when that thread is archived or deleted. This thread can no longer use it, and archiving this thread does nothing to it. A box on the user's machines is released by no thread ending. Refused for a spare, this thread's own BB machine, a box being released, gone or failed, a box with BB Box work in progress on it, a receiving thread that is archived, deleted, missing or at its box limit, and a thread in a project the box's backend does not serve.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |

@@ -630,17 +630,17 @@ test("an agent acquires a box, runs commands, copies files both ways and release
   assert.match(text(await tool("box_list", {})), /This thread has no boxes/);
 });
 
-test("an agent holding one of the user's machines is told to ask the user before releasing it, and box_release refuses it", async (t) => {
+test("an agent holding one of the user's machines is told only the user releases it, and box_release refuses it", async (t) => {
   const { harness, app, tool } = await start();
   t.after(() => harness.lifecycle.dispose());
   assert.ok(!isError(await tool("box_acquire", {})));
   const held = await only(app);
   await app.boxes.update(held, () => ({ usersMachine: true }));
-  const warning = /It is one of the user's machines\. Releasing it deletes it and its disk, so ask the user before you release it\./;
+  const warning = /It is one of the user's machines\. Releasing it deletes it and its disk, and box_release refuses it: only the user releases it\./;
 
   const configuration = JSON.stringify(await harness.behavior.resolveAgentConfiguration({ threadId: THREAD, projectId: PROJECT } as never));
   assert.match(configuration, /one of the user's machines transferred to the thread, which only the user releases/);
-  assert.match(configuration, /Refused for one of the user's machines transferred to this thread: ask the user\./);
+  assert.match(configuration, /Refused for one of the user's machines transferred to this thread, which only the user releases\./);
   assert.doesNotMatch(configuration, /transfer it back|goes back with box_transfer|back with box_transfer/);
 
   const status = text(await tool("box_status", { box: held.name }));
@@ -650,7 +650,7 @@ test("an agent holding one of the user's machines is told to ask the user before
 
   const refused = await tool("box_release", { box: held.name });
   assert.ok(isError(refused), text(refused));
-  assert.match(text(refused), new RegExp(`Box ${held.name} is one of the user's machines, transferred to this thread\\. Releasing it deletes it and its disk, so box_release does not release it: ask the user, who can release it from the Boxes page\\.`));
+  assert.match(text(refused), new RegExp(`Box ${held.name} is one of the user's machines, transferred to this thread\\. Releasing it deletes it and its disk, so box_release does not release it: only the user releases it, from the Boxes page\\.`));
   assert.doesNotMatch(text(refused), /its owner releases or stops it|bb box release|box_transfer|transfer it back/);
   assert.equal((await app.boxes.find(held.id))?.state, "ready", "the box is not released");
 
@@ -663,7 +663,7 @@ test("an agent holding one of the user's machines is told to ask the user before
 
   await app.boxes.update(held, () => ({ state: "failed", error: "It broke." }));
   const failedStatus = text(await tool("box_status", { box: held.name }));
-  assert.match(failedStatus, /It is one of the user's machines, so ask the user to release it\./);
+  assert.match(failedStatus, /It is one of the user's machines: only the user releases it\./);
   assert.doesNotMatch(failedStatus, /box_release/);
 
   for (const state of ["failed", "gone"] as const) {
@@ -676,7 +676,7 @@ test("an agent holding one of the user's machines is told to ask the user before
     ] as const) {
       const said = await tool(name, input);
       assert.ok(isError(said), `${state} ${name}: ${text(said)}`);
-      assert.match(text(said), /ask the user/, `${state} ${name}: ${text(said)}`);
+      assert.match(text(said), /only the user releases it/, `${state} ${name}: ${text(said)}`);
       assert.doesNotMatch(text(said), /Release it|transfer it back|its owner releases/, `${state} ${name}: ${text(said)}`);
     }
   }
@@ -8631,7 +8631,7 @@ test("box_transfer transfers a box to another thread with its snapshots and runn
 
   const transferred = await tool("box_transfer", { box: box.name, to: RECEIVER });
   assert.equal(isError(transferred), false, text(transferred));
-  assert.match(text(transferred), new RegExp(`^Box ${box.name} is now held by thread ${RECEIVER}, from thread ${THREAD}\\. .*It is released when thread ${RECEIVER} is archived or deleted, not with thread ${THREAD}\\.`));
+  assert.match(text(transferred), new RegExp(`^Box ${box.name} is now held by thread ${RECEIVER}, from thread ${THREAD}\\. .*It is released when thread ${RECEIVER} is archived or deleted, not with thread ${THREAD}\\.$`));
 
   for (const [name, input] of [
     ["box_status", { box: box.name }],
@@ -8648,11 +8648,11 @@ test("box_transfer transfers a box to another thread with its snapshots and runn
   assert.deepEqual([giversTab.box, giversTab.transferredTo], [null, { name: box.name, holder: 'the thread "Carry on with QA"' }]);
   assert.deepEqual(await harness.behavior.callRpc("handBack", { threadId: THREAD, box: box.id }), { box: null, error: `Box ${box.name} was transferred to the thread "Carry on with QA", so this tab no longer shows it.` });
   assert.deepEqual(await harness.behavior.callRpc("desktop.sharp", { threadId: THREAD, box: box.id, on: true }), { error: `Box ${box.name} was transferred to the thread "Carry on with QA", so this tab no longer shows it.` });
-  const transferredAway = `Box ${box.name} was transferred to thread ${RECEIVER}, so this thread no longer has it. Ask thread ${RECEIVER} to do it.`;
+  const transferredAway = `Box ${box.name} was transferred to thread ${RECEIVER}, so this thread no longer has it.`;
   assert.equal(text(await tool("box_stop", { box: box.name })), transferredAway, "no hint to list what the giver no longer has");
   assert.equal(text(await tool("box_snapshots", { box: box.name })), transferredAway);
   const nowhere = await tool("box_transfer", { box: box.name, to: "thr_nowhere" }, RECEIVER);
-  assert.equal(text(nowhere), "BB has no thread thr_nowhere. Name the thread by its ID, as bb thread list shows it.");
+  assert.equal(text(nowhere), "BB has no thread thr_nowhere.");
   assert.match(text(await tool("box_snapshots", { box: box.name }, RECEIVER)), /\n  "before" \(sn/);
   assert.deepEqual(app.snapshotStore.records({ box: box.id }).map((record) => record.box.thread), [RECEIVER]);
   const event = app.boxLog.events(box.id).find((one) => one.kind === "transferred");
@@ -8665,7 +8665,7 @@ test("box_transfer transfers a box to another thread with its snapshots and runn
   const second = (await app.boxes.list(THREAD))[0]!;
   const full = await tool("box_transfer", { box: second.name, to: RECEIVER });
   assert.equal(isError(full), true);
-  assert.match(text(full), new RegExp(`^Thread ${RECEIVER} already has 1 box, the most allowed: ${box.name}\\..*\\n\\nNext: Ask the user\\.$`, "s"));
+  assert.equal(text(full), `Thread ${RECEIVER} already has 1 box, the most allowed: ${box.name}.`);
   assert.equal((await harness.behavior.runCli(["option", "set", "general.boxesPerThread=0"])).exitCode, 0);
 
   const toMachines = await harness.behavior.runCli(["transfer", box.name, "--thread", RECEIVER, "--to", "machines"]);
@@ -8681,13 +8681,28 @@ test("box_transfer transfers a box to another thread with its snapshots and runn
   assert.equal((JSON.parse(back.stdout ?? "{}") as { from: string }).from, OPERATOR);
   assert.equal((await app.boxes.find(box.id))?.threadId, THREAD);
   const passedOn = await tool("box_transfer", { box: box.name, to: RECEIVER });
-  assert.equal(text(passedOn).split("\n\n")[0], `Box ${box.name} is now held by thread ${RECEIVER}, from thread ${THREAD}. Its disk, processes and snapshots are as they were. It is one of the user's machines, and is released, disk and all, when thread ${RECEIVER} is archived or deleted, not with thread ${THREAD}.`);
+  assert.equal(text(passedOn), `Box ${box.name} is now held by thread ${RECEIVER}, from thread ${THREAD}. Its disk, processes and snapshots are as they were. It is one of the user's machines, and is released, disk and all, when thread ${RECEIVER} is archived or deleted, not with thread ${THREAD}.`);
   const toTheUsersMachines = await tool("box_transfer", { box: box.name, to: "machines" }, RECEIVER);
   assert.equal(isError(toTheUsersMachines), false, text(toTheUsersMachines));
-  assert.equal(text(toTheUsersMachines).split("\n\n")[0], `Box ${box.name} is now held by the user's machines, from thread ${RECEIVER}. Its disk, processes and snapshots are as they were. No thread ending releases it now.`);
+  assert.equal(text(toTheUsersMachines), `Box ${box.name} is now held by the user's machines, from thread ${RECEIVER}. Its disk, processes and snapshots are as they were. No thread ending releases it now.`);
   const again = await harness.behavior.runCli(["transfer", box.name, "--machine", "--to", "machines"]);
   assert.equal(again.exitCode, 1);
   assert.equal(again.stderr, `Box ${box.name} is held by your machines already. (invalid_value)\n`);
+});
+
+test("what agents read about box_transfer says what it does and what it refuses, with no hint of how to use it", async (t) => {
+  const { harness } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  const selected = (await harness.behavior.resolveAgentConfiguration({ threadId: THREAD, projectId: PROJECT } as never)) as unknown as { tools: { name: string; description?: string }[] };
+  const description = selected.tools.find((each) => each.name === "box_transfer")?.description ?? "";
+  const help = await harness.behavior.runCli(["--help"]);
+  const summary = `${help.stdout ?? ""}`.split("\n").find((line) => line.trim().startsWith("bb box transfer")) ?? "";
+  const skill = readFileSync(join(import.meta.dirname, "..", "skills", "bb-box", "SKILL.md"), "utf8");
+  const transferInSkill = skill.slice(skill.indexOf("`box_transfer` transfers"), skill.indexOf("A transfer is refused")).replace(/\s+/g, " ");
+  for (const [where, words] of [["the description", description], ["the CLI help", summary], ["the skill", transferInSkill]] as const) {
+    assert.match(words, /archived or deleted/, where);
+    assert.doesNotMatch(words, /transferred back|transfer it back|[Aa]sk the user|when you are done/, where);
+  }
 });
 
 test("bb box history lists a box's events newest first for its holder only, and box_status gives the most recent five", async (t) => {

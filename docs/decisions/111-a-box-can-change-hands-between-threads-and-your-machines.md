@@ -1,6 +1,6 @@
 # 111. A box can change hands between threads and your machines
 
-Status: Accepted  
+Status: Accepted. Partly superseded by [119](119-what-an-agent-reads-about-a-transfer-says-what-is-and-what-is-refused.md): what a thread that holds one of your machines is told  
 Date: 2026-12-10  
 Extends: [036](036-your-machines-are-boxes-you-own.md)
 
