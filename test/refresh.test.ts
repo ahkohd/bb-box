@@ -777,27 +777,29 @@ test("install-home-tools.sh installs Claude Code, Codex and Pi in the box user's
   const release = `.codex/packages/standalone/releases/0.157.1-${CODEX_TARGET}`;
   assert.match(String(first.stdout), new RegExp(`^installed claude-code 2\\.1\\.283 for \\S+ in ${home}/\\.local/share/claude/versions/2\\.1\\.283\\n`));
   assert.ok(String(first.stdout).includes(`installed codex 0.157.1 for ${userInfo().username} in ${home}/${release}\n`));
-  assert.ok(String(first.stdout).includes(`installed pi 0.87.1 for ${userInfo().username} in ${home}/.local/lib/node_modules/@earendil-works/pi-coding-agent\n`));
+  assert.ok(String(first.stdout).includes(`installed pi 0.87.1 for ${userInfo().username} in ${home}/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent\n`), "npm's own folder, apart from Claude Code's (121)");
 
   assert.equal(readlinkSync(join(home, ".local/bin/claude")), "../share/claude/versions/2.1.283", "where claude update looks");
   assert.equal(readlinkSync(join(home, ".codex/packages/standalone/current")), `releases/0.157.1-${CODEX_TARGET}`, "where codex update looks");
   assert.equal(readlinkSync(join(home, release, "codex")), "bin/codex");
   assert.equal(statSync(join(home, release)).mode & 0o777, 0o755, "a release folder others may read, as Codex's own installer makes it");
   assert.equal(readlinkSync(join(home, ".local/bin/codex")), "../../.codex/packages/standalone/current/bin/codex");
-  assert.equal(readlinkSync(join(home, ".local/bin/pi")), "../lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", "npm's own global install, so pi update --self uses npm");
-  const run = (command: string) => execFileSync(join(home, ".local/bin", command), ["--version"], { encoding: "utf8" }).trim();
+  assert.equal(readlinkSync(join(home, ".npm-global/bin/pi")), "../lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js", "npm's own global install, so pi update --self uses npm");
+  assert.equal(existsSync(join(home, ".local/bin/pi")), false, "nothing of npm's beside Claude Code's own command (121)");
+  const bins = `${join(home, ".local/bin")}:${join(home, ".npm-global/bin")}`;
+  const run = (command: string) => execFileSync(command, ["--version"], { env: { PATH: `${bins}:/usr/bin:/bin` }, encoding: "utf8" }).trim();
   assert.deepEqual([run("claude"), run("codex"), run("pi")], ["2.1.283 (Claude Code)", "codex-cli 0.157.1", "0.87.1"]);
 
   const headless = readFileSync(join(SETUP, "proxmox-lxc", "template", "guest", "check-headless.sh"), "utf8").split("\n");
   const helper = headless.find((line) => line.startsWith("t() "))!;
   const check = (name: string, path: string) =>
     execFileSync("bash", ["-c", `${helper}\n${headless.find((line) => line.startsWith(`t "${name}"`))!}`], { env: { HOME: home, PATH: `${path}:/usr/bin:/bin` }, encoding: "utf8" });
-  assert.match(check("agent CLIs the box user owns", join(home, ".local/bin")), /^agent CLIs the box user owns\s+ok   claude, codex and pi in /);
-  assert.match(check("codex code-mode host", join(home, ".local/bin")), new RegExp(`^codex code-mode host\\s+ok   ${home}/${release}/bin/codex-code-mode-host\\n$`));
+  assert.match(check("agent CLIs the box user owns", bins), /^agent CLIs the box user owns\s+ok   claude, codex and pi in /);
+  assert.match(check("codex code-mode host", bins), new RegExp(`^codex code-mode host\\s+ok   ${home}/${release}/bin/codex-code-mode-host\\n$`));
   const shadow = join(tempDir("machine-bin"), "bin");
   mkdirSync(shadow);
   writeFileSync(join(shadow, "claude"), "#!/bin/sh\n", { mode: 0o755 });
-  assert.match(check("agent CLIs the box user owns", `${shadow}:${join(home, ".local/bin")}`), new RegExp(`^agent CLIs the box user owns\\s+FAIL claude runs ${shadow}/claude, outside `));
+  assert.match(check("agent CLIs the box user owns", `${shadow}:${bins}`), new RegExp(`^agent CLIs the box user owns\\s+FAIL claude runs ${shadow}/claude, outside `));
   assert.ok(readFileSync(join(SETUP, "..", "src", "backends", "docker", "backend.ts"), "utf8").includes(headless.find((line) => line.startsWith('t "agent CLIs the box user owns"'))!), "Docker's image checks it too");
 
   mkdirSync(join(home, ".codex/packages/standalone/releases/.staging.left-by-a-failed-install/bin"), { recursive: true });

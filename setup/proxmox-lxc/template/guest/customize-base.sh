@@ -164,19 +164,33 @@ fi
 # install". Its rule asks for a password, but sudoers reads sudoers.d last, so
 # the user's own NOPASSWD rule below wins.
 usermod -aG docker,adm,sudo "$user"
-# npm's global packages. The box user's go in its ~/.local, whose bin is first
-# on the PATH of its commands, terminals and BB's daemon: `npm install -g`, as
-# BB's updater runs it for an agent CLI, needs no root, and the command it
-# installs takes over from the pinned one in /usr/local/bin. Root's go in
+# npm's global packages. The box user's go in its ~/.npm-global, whose bin is
+# on the PATH of its commands, terminals and BB's daemon, after ~/.local/bin:
+# `npm install -g`, as BB's updater runs it for an agent CLI, needs no root.
+# Not ~/.local, as BB takes every command in npm's bin folder for an npm
+# install, and Claude Code's native one is in ~/.local/bin (121). Root's go in
 # /usr/local, from root's own npmrc: sudo sets HOME to /root. The box user's
 # prefix is in the global npmrc rather than ~/.npmrc, which npm also reads as a
 # project's when a command runs in the home directory, sudo's too.
 box_home=$(getent passwd "$user" | cut -d: -f6)
-runuser -u "$user" -- mkdir -p "$box_home/.local/bin" "$box_home/.local/lib"
-printf 'prefix=%s/.local\nupdate-notifier=false\nfund=false\n' "$box_home" >"$node_prefix/etc/npmrc"
+runuser -u "$user" -- mkdir -p "$box_home/.local/bin" "$box_home/.npm-global/bin" "$box_home/.npm-global/lib"
+printf 'prefix=%s/.npm-global\nupdate-notifier=false\nfund=false\n' "$box_home" >"$node_prefix/etc/npmrc"
+install -m 0644 "$build/guest/npm-global-path.sh" /etc/profile.d/bb-box-npm-global.sh
 { grep -v '^prefix=' /root/.npmrc 2>/dev/null || :; echo "prefix=/usr/local"; } >/root/.npmrc.new
 mv /root/.npmrc.new /root/.npmrc
 bash "$build/guest/install-home-tools.sh" "$build/pins.json" "$build/artifacts" "$user"
+jq -r '.tools[] | select(.home == "npm-global") | .url' "$build/pins.json" | sed -n 's|^https://registry\.npmjs\.org/\(.*\)/-/.*|\1|p' | sort -u |
+  while IFS= read -r package; do
+    runuser -u "$user" -- env PATH=/usr/bin:/bin bash -c '
+      old=$HOME/.local/lib/node_modules/$1
+      [ -d "$old" ] || exit 0
+      for link in "$HOME"/.local/bin/*; do
+        [ -L "$link" ] && case "$(readlink "$link")" in ../lib/node_modules/"$1"/*) true ;; *) false ;; esac && rm -f "$link"
+      done
+      rm -rf "$old"
+      rmdir "$(dirname "$old")" 2>/dev/null || :
+    ' sh "$package"
+  done
 passwd -l "$user" >/dev/null
 passwd -l root >/dev/null
 # sudo resets the environment, which drops the DEBIAN_FRONTEND bb-box's
@@ -312,12 +326,15 @@ esac
 # where a later step may have put another directory first.
 [[ ":$(sed -n 's/^PATH="\([^"]*\)"$/\1/p' /etc/environment):" == *":/home/$user/.local/bin:"* ]] ||
   sed -i "s|^PATH=\"|PATH=\"/home/$user/.local/bin:|" /etc/environment
+[[ ":$(sed -n 's/^PATH="\([^"]*\)"$/\1/p' /etc/environment):" == *":/home/$user/.npm-global/bin:"* ]] ||
+  sed -i "/^PATH=/s|/home/$user/.local/bin:|/home/$user/.local/bin:/home/$user/.npm-global/bin:|" /etc/environment
 
 # Every command BB and agents use must be on the box user's PATH over SSH,
 # where pam_env sets PATH from /etc/environment.
 box_path=$(sed -n 's/^PATH="\([^"]*\)"$/\1/p' /etc/environment)
 [[ ":$box_path:" == *:/usr/local/bin:* ]] || die "/etc/environment PATH lacks /usr/local/bin"
 [[ ":$box_path:" == *:/home/$user/.local/bin:* ]] || die "/etc/environment PATH lacks ~/.local/bin"
+[[ ":$box_path:" == *:/home/$user/.local/bin:/home/$user/.npm-global/bin:* ]] || die "/etc/environment PATH lacks ~/.npm-global/bin after ~/.local/bin"
 # shellcheck disable=SC2016
 for command in git git-lfs gh node npm npx pnpm yarn python3 pip3 uv uvx rg fd jj claude codex pi curl wget jq \
   zip unzip zstd rsync tree bc socat netstat make gcc pkg-config sudo sshd runuser docker psql redis-cli sqlite3 \
@@ -333,7 +350,7 @@ runuser -u "$user" -- env PATH="$box_path" sh -c 'codex=$(command -v codex) && r
   die "codex-code-mode-host is not an executable file beside codex"
 # With a PATH of their own, as npm runs node by name: pct exec gives a 26.04
 # CT a PATH without /usr/local/bin.
-[ "$(runuser -u "$user" -- env HOME="$box_home" PATH="$box_path" npm config get prefix)" = "$box_home/.local" ] || die "npm's global prefix for $user is not $box_home/.local"
+[ "$(runuser -u "$user" -- env HOME="$box_home" PATH="$box_path" npm config get prefix)" = "$box_home/.npm-global" ] || die "npm's global prefix for $user is not $box_home/.npm-global"
 [ "$(env HOME=/root PATH=/usr/local/bin:/usr/bin:/bin npm config get prefix)" = /usr/local ] || die "npm's global prefix for root is not /usr/local"
 docker compose version >/dev/null
 docker buildx version >/dev/null

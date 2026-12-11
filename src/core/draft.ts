@@ -136,8 +136,8 @@ echo "== local"
 newer /usr/local/bin /usr/local/sbin /opt | while read -r p; do case $(readlink -f "$p") in /usr/local/lib/node_modules/*) ;; *) echo "$p" ;; esac; done
 echo "== npm"
 image_home_packages=$(jq -r '.tools[] | select(.home == "npm-global") | .url | capture("^https://registry\\.npmjs\\.org/(?<name>.+)/-/").name' /usr/share/bb-box/template-pins.json 2>/dev/null)
-for d in $(newer /usr/local/lib/node_modules ~/.local/lib/node_modules; for s in /usr/local/lib/node_modules/@* ~/.local/lib/node_modules/@*; do [ -d "$s" ] && newer "$s"; done); do
-  for name in $image_home_packages; do [ "$d" = "$HOME/.local/lib/node_modules/$name" ] && continue 2; done
+for d in $(newer /usr/local/lib/node_modules ~/.npm-global/lib/node_modules ~/.local/lib/node_modules; for s in /usr/local/lib/node_modules/@* ~/.npm-global/lib/node_modules/@* ~/.local/lib/node_modules/@*; do [ -d "$s" ] && newer "$s"; done); do
+  for name in $image_home_packages; do case $d in "$HOME/.npm-global/lib/node_modules/$name" | "$HOME/.local/lib/node_modules/$name") continue 2 ;; esac; done
   [ -f "$d/package.json" ] && node -p 'const p = require(process.argv[1]); p.name + "@" + p.version' "$d/package.json" 2>/dev/null
 done
 echo "== mise"
