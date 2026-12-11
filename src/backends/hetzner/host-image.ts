@@ -11,6 +11,7 @@ import { hostSetupScript } from "./cloud-init.ts";
 import { LABEL, type HetznerHosts, type HostRecord, type HostSpec } from "./hosts.ts";
 import { timedSpawn } from "../../transports/spawns.ts";
 import { PRODUCT } from "../../brand.ts";
+import { Wait } from "./wait.ts";
 
 export const HOST_IMAGE_ROLE = "host-image";
 export const BUILD_LABEL = "bbbox-build";
@@ -29,6 +30,7 @@ export const HOST_IMAGE_REBUILT_AFTER_MS = 7 * 24 * 3_600_000;
 const DOCKER_ANSWERS_WITHIN_MS = 15 * 60_000;
 const DOCKER_POLL_MS = 5_000;
 const SHUTDOWN_WITHIN_MS = 3 * 60_000;
+const SHUTDOWN_POLL_MS = 5_000;
 export const SNAPSHOT_WAIT_MS = 60 * 60_000;
 export const SNAPSHOT_GIVEN_UP_AFTER_MS = 2 * 3_600_000;
 export const SNAPSHOT_POLL_MS = 15_000;
@@ -410,8 +412,7 @@ export class HostImages {
     const snapshotting: HostRecord[] = [];
     for (const record of await this.#builds.records()) {
       if (record.state !== "ready") continue;
-      const phase = (await this.#storage?.get<SavedBuild>(savedKey(record.hostId)))?.phase ?? "building";
-      if (phase !== "building" || (await this.#storage?.get<boolean>(leftKey(record.hostId)))) {
+      if (await this.#snapshotBeingMade(record.hostId, signal)) {
         snapshotting.push(record);
         continue;
       }
@@ -421,6 +422,17 @@ export class HostImages {
       stopped.push(record);
     }
     return { stopped, snapshotting };
+  }
+
+  async #snapshotBeingMade(hostId: string, signal?: AbortSignal): Promise<boolean> {
+    if (await this.#leftForItsSnapshot(hostId)) return true;
+    const saved = await this.#storage?.get<SavedBuild>(savedKey(hostId));
+    if (saved?.phase !== "snapshotting" || saved.imageId === null) return false;
+    const status = await this.#api.image(saved.imageId, signal).then(
+      (image) => image?.status ?? "gone",
+      () => "not known",
+    );
+    return status === "creating" || status === "not known";
   }
 
   runsHere(hostId: string): boolean {
@@ -459,7 +471,8 @@ export class HostImages {
     let fromByte = 0;
     let tail: string[] = [];
     let unanswered = 0;
-    for (let waited = 0; waited <= BUILD_WITHIN_MS; waited += BUILD_POLL_MS) {
+    const wait = new Wait({ now: this.#now, sleep, withinMs: BUILD_WITHIN_MS });
+    while (!wait.over) {
       signal.throwIfAborted();
       const progress = await remote.progress(record, fromByte, signal).catch((error: unknown) => {
         if (bbBoxIsStopping(error, signal)) throw error;
@@ -479,16 +492,17 @@ export class HostImages {
       } else if (++unanswered >= BUILD_UNANSWERED_POLLS) {
         throw new Error(`The build server ${record.serverName} did not answer for ${Math.round((BUILD_UNANSWERED_POLLS * BUILD_POLL_MS) / 60_000)} minutes while it built the images.`);
       }
-      await sleep(BUILD_POLL_MS, signal);
+      await wait.pause(BUILD_POLL_MS, signal);
     }
     throw new Error(`The image build on ${record.serverName} did not finish within ${BUILD_WITHIN_MS / 3_600_000} hours.`);
   }
 
   async #untilMade(imageId: number, sleep: (ms: number, signal?: AbortSignal) => Promise<void>, signal: AbortSignal): Promise<void> {
-    for (let waited = 0; waited < SNAPSHOT_WAIT_MS; waited += SNAPSHOT_POLL_MS) {
+    const wait = new Wait({ now: this.#now, sleep, withinMs: SNAPSHOT_WAIT_MS });
+    while (!wait.over) {
       const made = await this.#api.image(imageId, signal);
       if (!made || made.status !== "creating") return;
-      await sleep(SNAPSHOT_POLL_MS, signal);
+      await wait.pause(SNAPSHOT_POLL_MS, signal);
     }
   }
 
@@ -503,20 +517,23 @@ export class HostImages {
 
   async #untilDockerAnswers(record: HostRecord, cli: DockerCli, sleep: (ms: number, signal?: AbortSignal) => Promise<void>, signal: AbortSignal): Promise<void> {
     let last = "";
-    for (let waited = 0; waited <= DOCKER_ANSWERS_WITHIN_MS; waited += DOCKER_POLL_MS) {
+    const wait = new Wait({ now: this.#now, sleep, withinMs: DOCKER_ANSWERS_WITHIN_MS });
+    for (;;) {
       const info = await cli.run(["info", "--format", "{{.ServerVersion}}"], { timeoutMs: 30_000, signal }).catch((error: unknown) => ({ exitCode: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) }));
       if (info.exitCode === 0) return;
       last = info.stderr.trim().split("\n").pop() ?? "";
-      await sleep(DOCKER_POLL_MS, signal);
+      if (wait.over) break;
+      await wait.pause(DOCKER_POLL_MS, signal);
     }
     throw new Error(`The build server ${record.serverName} ran, but its Docker did not answer within ${DOCKER_ANSWERS_WITHIN_MS / 60_000} minutes: ${last}`);
   }
 
   async #shutDown(record: HostRecord, sleep: (ms: number, signal?: AbortSignal) => Promise<void>, signal: AbortSignal): Promise<void> {
     await this.#api.shutDown(record.serverId!, signal);
-    for (let waited = 0; waited < SHUTDOWN_WITHIN_MS; waited += 5_000) {
+    const wait = new Wait({ now: this.#now, sleep, withinMs: SHUTDOWN_WITHIN_MS });
+    while (!wait.over) {
       if ((await this.#api.server(record.serverId!, signal))?.status === "off") return;
-      await sleep(5_000, signal);
+      await wait.pause(SHUTDOWN_POLL_MS, signal);
     }
     await this.#api.powerOff(record.serverId!, signal);
   }

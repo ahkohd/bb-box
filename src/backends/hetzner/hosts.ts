@@ -189,10 +189,10 @@ export class HetznerHosts {
       await this.#save(record);
       try {
         const server = await this.#createOrFindServer(record, spec, signal).catch(async (error: unknown) => {
-          if (error instanceof HetznerError && error.overLimit) await this.#accountLimit?.refused(error.said);
+          if (error instanceof HetznerError && error.overLimit) await this.#accountLimit?.refused(error.said, spec.serverType);
           throw error;
         });
-        await this.#accountLimit?.made();
+        await this.#accountLimit?.made(spec.serverType);
         record = { ...record, serverId: server.server.id, ipv4: server.server.ipv4, ipv6: server.server.ipv6 };
         await this.#save(record);
         await this.#labelPrimaryIps(record, server.server.primaryIpIds, signal);

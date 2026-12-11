@@ -1,5 +1,6 @@
 import { freshFetch } from "../../core/fresh-fetch.ts";
 import { sleep } from "../proxmox/api.ts";
+import { Wait } from "./wait.ts";
 
 export interface HetznerResponse {
   readonly ok: boolean;
@@ -19,6 +20,7 @@ export interface HetznerOptions {
   readonly apiUrl?: string;
   readonly fetch?: HetznerFetch;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly now?: () => number;
   readonly actionPollMs?: number;
   readonly actionTimeoutMs?: number;
   readonly requestTimeoutMs?: number;
@@ -60,6 +62,10 @@ export class HetznerError extends Error {
 
   get unavailable(): boolean {
     return this.code === "resource_unavailable";
+  }
+
+  get noRoomForANewServer(): boolean {
+    return this.method === "POST" && this.path === "/servers" && (this.overLimit || this.unavailable);
   }
 
   get rateLimited(): boolean {
@@ -205,6 +211,7 @@ export class Hetzner {
   readonly #token: string;
   readonly #fetch: HetznerFetch;
   readonly #sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly #now: () => number;
   readonly #actionPollMs: number;
   readonly #actionTimeoutMs: number;
   readonly #requestTimeoutMs: number;
@@ -217,6 +224,7 @@ export class Hetzner {
     this.#auth = `Bearer ${options.token}`;
     this.#fetch = options.fetch ?? freshFetch("Hetzner Cloud", options.log);
     this.#sleep = options.sleep ?? sleep;
+    this.#now = options.now ?? Date.now;
     this.#actionPollMs = Math.max(ONE_REQUEST_REFILL_MS, options.actionPollMs ?? ONE_REQUEST_REFILL_MS);
     this.#actionTimeoutMs = options.actionTimeoutMs ?? 600_000;
     this.#requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
@@ -299,24 +307,26 @@ export class Hetzner {
 
   async waitAction(id: number, signal?: AbortSignal, timeoutMs = this.#actionTimeoutMs, pollMs = this.#actionPollMs): Promise<HetznerAction> {
     const every = Math.max(this.#actionPollMs, pollMs);
-    for (let waited = 0; ; waited += every) {
+    const wait = new Wait({ now: this.#now, sleep: this.#sleep, withinMs: timeoutMs });
+    for (;;) {
       const each = await this.action(id, signal);
       if (each.status === "success") return each;
       if (each.status === "error") {
         throw new HetznerError("GET", `/actions/${id}`, 200, each.error?.code ?? "action_failed", `${each.command} failed: ${this.#redact(each.error?.message ?? "no reason given")}`);
       }
-      if (waited >= timeoutMs) throw new HetznerError("GET", `/actions/${id}`, 0, "timeout", `${each.command} did not finish in ${Math.round(timeoutMs / 1000)} s`);
-      await this.#sleep(every, signal);
+      if (wait.over) throw new HetznerError("GET", `/actions/${id}`, 0, "timeout", `${each.command} did not finish in ${Math.round(timeoutMs / 1000)} s`);
+      await wait.pause(every, signal);
     }
   }
 
   async waitUntilRunning(id: number, signal?: AbortSignal): Promise<HetznerServer> {
-    for (let waited = 0; ; waited += this.#actionPollMs) {
+    const wait = new Wait({ now: this.#now, sleep: this.#sleep, withinMs: this.#actionTimeoutMs });
+    for (;;) {
       const found = await this.server(id, signal);
       if (!found) throw new HetznerError("GET", `/servers/${id}`, 404, "not_found", "the server went before it ran");
       if (found.status === "running") return found;
-      if (waited >= this.#actionTimeoutMs) throw new HetznerError("GET", `/servers/${id}`, 0, "timeout", `${found.name} was not running after ${Math.round(this.#actionTimeoutMs / 1000)} s`);
-      await this.#sleep(this.#actionPollMs, signal);
+      if (wait.over) throw new HetznerError("GET", `/servers/${id}`, 0, "timeout", `${found.name} was not running after ${Math.round(this.#actionTimeoutMs / 1000)} s`);
+      await wait.pause(this.#actionPollMs, signal);
     }
   }
 

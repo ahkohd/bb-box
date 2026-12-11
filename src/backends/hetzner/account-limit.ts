@@ -9,11 +9,12 @@ export interface AccountLimitRefusal {
   readonly said: string;
   readonly inARow: number;
   readonly untilMs: number;
+  readonly serverType?: string;
 }
 
 export interface AccountLimitOutcomes {
-  refused(said: string): Promise<void>;
-  made(): Promise<void>;
+  refused(said: string, serverType: string): Promise<void>;
+  made(serverType: string): Promise<void>;
 }
 
 export class AccountLimit implements AccountLimitOutcomes {
@@ -34,21 +35,22 @@ export class AccountLimit implements AccountLimitOutcomes {
     return last && this.#now() < last.untilMs ? last : null;
   }
 
-  async refused(said: string): Promise<void> {
+  async refused(said: string, serverType: string): Promise<void> {
     const now = this.#now();
     const last = await this.last();
     if (last && now < last.untilMs) {
-      await this.#storage.set(ACCOUNT_LIMIT_KEY, { ...last, atMs: now, said } satisfies AccountLimitRefusal);
+      await this.#storage.set(ACCOUNT_LIMIT_KEY, { ...last, atMs: now, said, serverType } satisfies AccountLimitRefusal);
       return;
     }
     const stillInARow = last && now - last.atMs <= REFUSALS_IN_A_ROW_FORGOTTEN_AFTER_MS ? last.inARow : 0;
     const inARow = stillInARow + 1;
     const coolDownMs = ACCOUNT_LIMIT_COOL_DOWNS_MS[Math.min(inARow, ACCOUNT_LIMIT_COOL_DOWNS_MS.length) - 1]!;
-    await this.#storage.set(ACCOUNT_LIMIT_KEY, { atMs: now, said, inARow, untilMs: now + coolDownMs } satisfies AccountLimitRefusal);
+    await this.#storage.set(ACCOUNT_LIMIT_KEY, { atMs: now, said, inARow, untilMs: now + coolDownMs, serverType } satisfies AccountLimitRefusal);
   }
 
-  async made(): Promise<void> {
-    if (await this.last()) await this.#storage.delete(ACCOUNT_LIMIT_KEY);
+  async made(serverType: string): Promise<void> {
+    const last = await this.last();
+    if (last && (last.serverType === undefined || last.serverType === serverType)) await this.#storage.delete(ACCOUNT_LIMIT_KEY);
   }
 }
 

@@ -43,7 +43,9 @@ grep '^HCLOUD_TOKEN=' "$BB_THREAD_STORAGE/bb-box.env" | \
   Boxes go to another backend meanwhile, and the doctor's Account's limit
   check fails with Hetzner's words.
 - A box larger than one host of the server type holds is refused at once,
-  naming the largest. Choose a larger `server-type` to offer larger boxes.
+  naming the largest. The doctor's Room for each kind check names each
+  preset that never fits. Choose a larger `server-type` to offer larger
+  boxes.
 - bb-box labels its servers, their primary IPs and its snapshots with
   `bbbox-install`. The doctor lists them with their cost, and warns of any
   server, primary IP or volume in the project with no such label, which

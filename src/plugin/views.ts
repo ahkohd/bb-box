@@ -17,7 +17,7 @@ import type { Problem } from "../core/document.ts";
 import type { MovedCopy } from "../core/move.ts";
 import { claimOf, configuredGpu, gpuPartsOffered, gpuWhenNotAsked, holdsCard, recordedGpu, userspaceOf, type GpuWhenNotAsked, type NvidiaUserspace } from "../core/gpu.ts";
 import { USERSPACE_INSTALL_SECONDS, agentUserspaceWords, gpuPartToRetry, readingWords, unfinishedUpdate, updateLeftWords, userspaceState, type UserspaceReading, type UserspaceState, type UserspaceUpdate } from "../core/gpu-userspace.ts";
-import { PRESETS, describeSize, formatMiB, kindSizes, type Preset, type SizeChange, type SizeChanges } from "../core/sizes.ts";
+import { PRESETS, describeSize, fits, formatMiB, kindSizes, type Preset, type SizeChange, type SizeChanges } from "../core/sizes.ts";
 import type { ConfigState } from "./configuration.ts";
 import type { ThreadOnBox } from "./contract.ts";
 import type { DisplayProtocol } from "../transports/types.ts";
@@ -319,6 +319,7 @@ export interface OfferView {
   readonly gpuRoom: GpuRoom | null;
   readonly gpuParts?: readonly GpuPart[];
   readonly cardReach?: string;
+  readonly largest?: SizeView;
 }
 
 /** A kind's spare boxes (032): how many it keeps, and how many are ready or being made. */
@@ -370,6 +371,7 @@ export function kindViews(
     const type = backend.id.split(":")[0]!;
     const label = labelOf(backend.id);
     const hosts = backend.hosts ?? [];
+    const largest = backend.largestBox?.(kind.id) ?? null;
     const offer: OfferView = {
       backend: backend.id,
       name: providerName({ label, hosts, id: backend.id }),
@@ -392,6 +394,7 @@ export function kindViews(
       gpuRoom: gpus[key] ?? null,
       gpuParts: gpuPartsOffered(kind),
       ...cardReachOf(gpus[key]?.reach ?? backend.cardReach?.(kind.id) ?? null),
+      ...(largest && !fits(kindSizes(kind.id, changes).largest, largest) ? { largest: sizeView(largest) } : {}),
     };
     const computerUse = kind.capabilities.computerUse !== null;
     const offerDevices = kind.capabilities.device;

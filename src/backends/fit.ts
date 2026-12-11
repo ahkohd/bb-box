@@ -65,6 +65,6 @@ export function sizesCheck(room: HostRoom): DoctorCheck | null {
 }
 
 /** For example "a, b and c". */
-function list(items: readonly string[], last: "and" | "or"): string {
+export function list(items: readonly string[], last: "and" | "or"): string {
   return items.length < 2 ? (items[0] ?? "") : `${items.slice(0, -1).join(", ")} ${last} ${items.at(-1)}`;
 }

@@ -746,6 +746,7 @@ export interface Backend {
    * names a machine. Null when it has nothing to add.
    */
   offerNote?(kind: string): string | null;
+  largestBox?(kind: string): MachineSize | null;
 
   /**
    * Whether one more box of `kind` and `size` fits. `pending` gives the kind
@@ -1542,7 +1543,11 @@ export interface KindSettings {
   /** The size of a box made with no size asked for. */
   readonly defaultSize: MachineSize;
   /** Every preset's size, the default's among them, smallest first. */
-  readonly presets: readonly MachineSize[];
+  readonly presets: readonly PresetSize[];
+}
+
+export interface PresetSize extends MachineSize {
+  readonly preset?: string;
 }
 
 /** A driver's settings parsed from flat keys, as its tests and the smoke script give them. */

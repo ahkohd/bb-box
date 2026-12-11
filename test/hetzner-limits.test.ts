@@ -4,7 +4,12 @@ import { test } from "node:test";
 import type { AcquireHooks, BoxIdentity, KindSettings, MachineSize } from "../src/backends/types.ts";
 import { MemoryStorage } from "./helpers.ts";
 import { respond } from "./fake-hetzner.ts";
-import { hetznerConfig, hetznerWorld } from "./fake-hetzner-world.ts";
+import { CPX42_MEMORY_MiB, hetznerConfig, hetznerWorld } from "./fake-hetzner-world.ts";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DockerCli } from "../src/backends/docker/cli.ts";
+import type { HostRecord } from "../src/backends/hetzner/hosts.ts";
+import { fakeDockerHost, type FakeDockerHost } from "./fake-docker.ts";
 
 const GiB = 1024;
 const box4: MachineSize = { cores: 2, memoryMiB: 4 * GiB, diskGiB: null };
@@ -183,11 +188,185 @@ test("the doctor says whether a host of the server type holds each kind at its d
   const { backend } = hetznerWorld();
   const roomy = (await backend().doctor(signal())).checks.find((each) => each.id === "hetzner.sizes")!;
   assert.equal(roomy.status, "ok");
-  assert.match(roomy.detail, /^A cpx42 host holds linux.* boxes at the default sizes?\.$/);
+  assert.equal(
+    roomy.detail,
+    "A cpx42 host holds linux, linux-desktop-cpu and linux-desktop-wayland-cpu boxes at the default sizes. The largest box it holds is 8 cores and 13 GiB memory, so these presets never fit: linux large (8 cores, 16 GiB memory); linux-desktop-cpu medium (8 cores, 16 GiB memory) and large (16 cores, 32 GiB memory); linux-desktop-wayland-cpu medium (8 cores, 16 GiB memory) and large (16 cores, 32 GiB memory).",
+  );
+  const roomier = (await backend(hetznerConfig({ serverType: "cpx52" })).doctor(signal())).checks.find((each) => each.id === "hetzner.sizes")!;
+  assert.doesNotMatch(roomier.detail, /linux large/, "a cpx52 holds a large linux box");
   const mediumByDefault: KindSettings = { enabled: true, defaultSize: { cores: 4, memoryMiB: 8 * GiB, diskGiB: null }, presets: [{ cores: 2, memoryMiB: 4 * GiB, diskGiB: null }, { cores: 4, memoryMiB: 8 * GiB, diskGiB: null }] };
   const report = await backend(hetznerConfig({ serverType: "cpx32" }), new MemoryStorage(), "test", {}, { kind: () => mediumByDefault }).doctor(signal());
   const small = report.checks.find((each) => each.id === "hetzner.sizes")!;
   assert.equal(small.status, "warn");
   assert.match(small.detail, /^A cpx32 host has 4 cores and 8 GB memory, and keeps 3 GiB free\. It cannot hold a linux box at its default size, 4 cores, 8 GiB memory, only at 2 cores, 4 GiB memory\./);
   assert.equal(small.fix, "Choose a larger server type in the backend's settings, or make the kinds' presets smaller in BB Box's settings, under Kinds.");
+});
+
+test("the largest box a host holds is known for each kind once the sweep has read the server types, and is none for a kind Hetzner Cloud does not offer (#1572)", async () => {
+  const { backend } = hetznerWorld();
+  const hetzner = backend(hetznerConfig({ armServerType: "cax31" }));
+  assert.equal(hetzner.largestBox("linux"), null, "nothing is read before the first sweep");
+  await hetzner.maintain(signal());
+  assert.deepEqual(hetzner.largestBox("linux"), { cores: 8, memoryMiB: 13 * GiB, diskGiB: null });
+  assert.deepEqual(hetzner.largestBox("linux-arm64"), { cores: 8, memoryMiB: 13 * GiB, diskGiB: null });
+  assert.equal(hetzner.largestBox("macos"), null);
+});
+
+const until = async (done: () => boolean) => {
+  for (let i = 0; i < 2_000 && !done(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+};
+
+function heldFirstImageBuild() {
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let builds = 0;
+  let images = "";
+  const prepare = (host: { root: string }) => {
+    images = readFileSync(join(host.root, "images.json"), "utf8");
+    writeFileSync(join(host.root, "images.json"), "{}");
+  };
+  const buildImage = async (root: string) => {
+    builds++;
+    if (builds === 1) await held;
+    writeFileSync(join(root, "images.json"), images);
+  };
+  return { prepare, buildImage, release: () => release(), builds: () => builds };
+}
+
+test("a box placed on a host counts against its room until its acquire ends, so a box after it that does not fit beside it gets another host (#1572)", async () => {
+  const held = heldFirstImageBuild();
+  const { api, dockerHosts, backend } = hetznerWorld({}, held.prepare);
+  const hetzner = backend(hetznerConfig({ mostHosts: 3 }), new MemoryStorage(), "test", { buildImage: async (record: HostRecord) => held.buildImage(dockerHosts.get(record.hostId)!.root) });
+  try {
+    const first = hetzner.acquire(identity(box4), null, hooks, signal());
+    await until(() => held.builds() === 1);
+    const large = hetzner.acquire(identity({ cores: 8, memoryMiB: 11 * GiB, diskGiB: null }), null, hooks, signal());
+    await until(() => held.builds() === 2 || serversAskedFor(api) === 2);
+    held.release();
+    const [small, big] = await Promise.all([first, large]);
+    assert.notEqual(big.host, small.host, "4 GiB and 11 GiB do not fit together on a host that holds 13 GiB");
+    assert.equal(serversAskedFor(api), 2);
+  } finally {
+    held.release();
+  }
+});
+
+test("a box that joined a host being made counts against its room once it is ready, so the box after it that does not fit beside it gets another host (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
+  const hosts = new Map<string, FakeDockerHost>();
+  const order: string[] = [];
+  let firstRuns = { pending: 0, gate: Promise.resolve() };
+  class FirstHostCli extends DockerCli {
+    async run(args: readonly string[], options?: Parameters<DockerCli["run"]>[1]) {
+      firstRuns.pending++;
+      try {
+        await firstRuns.gate;
+        return await super.run(args, options);
+      } finally {
+        firstRuns.pending--;
+      }
+    }
+  }
+  const reachHost = (record: HostRecord) => {
+    if (!hosts.has(record.hostId)) {
+      const host = fakeDockerHost({ name: record.serverName, cpus: 8, memoryMiB: CPX42_MEMORY_MiB });
+      if (order.length === 1) writeFileSync(join(host.root, "images.json"), "{}");
+      hosts.set(record.hostId, host);
+      order.push(record.hostId);
+    }
+    const socket = `unix:///run/bb-box/hetzner/${record.hostId}.sock`;
+    return record.hostId === order[0] ? new FirstHostCli(socket, hosts.get(record.hostId)!.binary, async () => {}) : new DockerCli(socket, hosts.get(record.hostId)!.binary, async () => {});
+  };
+  const images = readFileSync(join(fakeDockerHost().root, "images.json"), "utf8");
+  let releaseBuild: () => void = () => {};
+  const build = new Promise<void>((resolve) => (releaseBuild = resolve));
+  let builds = 0;
+  const buildImage = async (record: HostRecord) => {
+    builds++;
+    await build;
+    writeFileSync(join(hosts.get(record.hostId)!.root, "images.json"), images);
+  };
+  let creating = false;
+  let heldSleeps = 0;
+  const sleep = async () => {
+    while (creating) {
+      heldSleeps++;
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+  };
+  const settled = () => new Promise((resolve) => setImmediate(resolve));
+  const hetzner = backend(hetznerConfig({ mostHosts: 3 }), new MemoryStorage(), "test", { reachHost, buildImage, sleep });
+  try {
+    await hetzner.acquire(identity({ cores: 2, memoryMiB: 8 * GiB, diskGiB: null }), null, hooks, signal());
+    creating = true;
+    await hetzner.acquire(identity({ cores: 2, memoryMiB: 5 * GiB, diskGiB: null }), null, hooks, signal());
+    await until(() => serversAskedFor(api) === 2 && heldSleeps > 0);
+    let openFirst: () => void = () => {};
+    firstRuns = { pending: 0, gate: new Promise<void>((resolve) => (openFirst = resolve)) };
+    const joins = hetzner.acquire(identity(box4), null, hooks, signal());
+    await until(() => firstRuns.pending > 0);
+    const large = hetzner.acquire(identity({ cores: 8, memoryMiB: 11 * GiB, diskGiB: null }), null, hooks, signal());
+    openFirst();
+    for (let quiet = 0; quiet < 3; ) {
+      await settled();
+      quiet = firstRuns.pending === 0 ? quiet + 1 : 0;
+    }
+    creating = false;
+    await until(() => builds > 0 && serversAskedFor(api) === 3);
+    releaseBuild();
+    const [small, big] = await Promise.all([joins, large]);
+    assert.notEqual(big.host, small.host, "4 GiB and 11 GiB do not fit together on a host that holds 13 GiB");
+  } finally {
+    creating = false;
+    releaseBuild();
+  }
+});
+
+test("a host's wait for its Docker to answer is measured by the clock, so probes that each take 10 s end it near its limit, not after as many probes as the limit holds polls (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
+  const down = fakeDockerHost({ down: true });
+  class SlowCli extends DockerCli {
+    async run(args: readonly string[], options?: Parameters<DockerCli["run"]>[1]) {
+      api.advanceClock(10_000);
+      return super.run(args, options);
+    }
+  }
+  const within = 60_000;
+  const hetzner = backend(hetznerConfig(), new MemoryStorage(), "test", { reachHost: (record) => new SlowCli(`unix:///run/bb-box/hetzner/${record.hostId}.sock`, down.binary, async () => {}), hostAnswersWithinMs: within, pollMs: 2_000 });
+  const started = api.now;
+  await assert.rejects(hetzner.acquire(identity(), null, hooks, signal()), /did not answer within 60 s/);
+  const took = api.now - started;
+  assert.ok(took < 2 * within, `gave up after ${took / 1000} s on the clock`);
+});
+
+test("a server made of another type than the one Hetzner refused keeps the refusals in a row, so the next refusal of the refused type cools down for longer (#1572)", async () => {
+  const { api, dockerHosts, backend } = hetznerWorld();
+  const buildImage = async (record: HostRecord, _cli: unknown, image: string) => {
+    const path = join(dockerHosts.get(record.hostId)!.root, "images.json");
+    const images = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    writeFileSync(path, JSON.stringify({ ...images, [image]: images[image.replace(/-arm64$/, "")] }));
+  };
+  const hetzner = backend(hetznerConfig({ armServerType: "cax31" }), new MemoryStorage(), "test", { buildImage });
+  api.accountRefuses = SHARED_CORES;
+  await assert.rejects(hetzner.acquire(identity(), null, hooks, signal()), /the account is at Hetzner's limit/);
+  api.advanceClock(15 * 60_000);
+  api.accountRefuses = null;
+  await hetzner.acquire(identity(box4, "linux-arm64"), null, hooks, signal());
+  const limit = (await hetzner.doctor(signal())).checks.find((each) => each.id === "hetzner.limit")!;
+  assert.match(limit.detail, /^Hetzner Cloud refused a new server for the account's limit at /, "an Arm host made says nothing of room for an x86 one");
+  api.accountRefuses = SHARED_CORES;
+  await assert.rejects(hetzner.acquire(identity(), null, hooks, signal()), /the account is at Hetzner's limit/);
+  assert.match((await hetzner.capacity("linux", box4, [], signal())).message!, new RegExp(`is asked for one again after ${at(api.now + 30 * 60_000)}\\.$`));
+  api.advanceClock(30 * 60_000);
+  api.accountRefuses = null;
+  await hetzner.acquire(identity(), null, hooks, signal());
+  assert.equal((await hetzner.doctor(signal())).checks.find((each) => each.id === "hetzner.limit")!.detail, "Hetzner Cloud refused no server for the account's limit since it last made one.");
+});
+
+test("the Hosts check says 1 minute old, not 1 minutes (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
+  const hetzner = backend();
+  await hetzner.acquire(identity(), null, hooks, signal());
+  api.advanceClock(60_000);
+  assert.match((await hetzner.doctor(signal())).checks.find((each) => each.id === "hetzner.hosts")!.detail, /: ready, 1 minute old, 1 box, /);
 });

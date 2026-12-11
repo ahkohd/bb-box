@@ -9,6 +9,8 @@ import { HOST_IMAGE_REBUILT_AFTER_MS, PREPARE_FOR_SNAPSHOT, progressScript, read
 import { setupDir } from "../src/backends/setup-dir.ts";
 import type { AcquireHooks, BoxIdentity } from "../src/backends/types.ts";
 import { MemoryStorage, tempDir } from "./helpers.ts";
+import { DockerCli } from "../src/backends/docker/cli.ts";
+import { fakeDockerHost } from "./fake-docker.ts";
 import { respond } from "./fake-hetzner.ts";
 import { hetznerConfig, hetznerWorld } from "./fake-hetzner-world.ts";
 
@@ -857,9 +859,108 @@ test("when Hetzner Cloud refuses a build for the account's limit, the log and th
   const next = left.backend(left.config, left.storage, "test", { ...left.options, hostImageFingerprint: () => "fp2" }, { log: (line: string) => void lines.push(line) });
   left.api.accountRefuses = "shared core limit exceeded";
   await next.buildHostImage("BB Box's image scripts changed since the host image was built", signal());
-  const named = `BB Box's own host image build servers hold some of the account's vCPUs: ${left.server.name}, a cpx42 of 8 vCPUs, since \\S+, left with no build to take it, which no build uses, so the sweep deletes it\\.`;
+  const named = `BB Box's own host image build servers hold some of the account's vCPUs: ${left.server.name}, a cpx42 of 8 vCPUs, since \\S+, left with no build to take it, so the sweep deletes it\\.`;
   assert.ok(lines.some((line) => new RegExp(`^The x86 host image waits for room in the Hetzner Cloud project: .*shared core limit exceeded.* ${named}$`).test(line)), lines.join("\n"));
   const limit = (await next.doctor(signal())).checks.find((each) => each.id === "hetzner.limit")!;
   assert.equal(limit.status, "fail");
   assert.match(limit.detail, new RegExp(` ${named}$`));
+});
+
+test("the build servers' sweep runs even when the hosts' sweep fails, and the build sweep's own failure does not keep the sweep from deleting a build server no build uses; maintain then throws each failure (#1572)", async () => {
+  const left = await leftBuild();
+  const next = left.backend(left.config, left.storage, "test", { ...left.options, hostImageFingerprint: () => "fp2" });
+  left.api.advanceClock(11 * 60_000);
+  const listsBuilds = (call: { method: string; path: string; query: Record<string, string> }) => call.method === "GET" && call.path === "/servers" && String(call.query.label_selector ?? "").includes("bbbox-role=image-build");
+  const listsHosts = (call: { method: string; path: string; query: Record<string, string> }) => call.method === "GET" && call.path === "/servers" && !String(call.query.label_selector ?? "").includes("bbbox-role");
+  const refused = (said: string) => ({ respond: respond(422, "Unprocessable Entity", { error: { code: "invalid_input", message: said } }) });
+  let buildListsRefused = 0;
+  left.api.intercept = (call) => {
+    if (listsHosts(call)) return refused("the hosts could not be listed");
+    if (listsBuilds(call) && buildListsRefused++ === 0) return refused("the build servers could not be listed");
+    return undefined;
+  };
+  await assert.rejects(next.maintain(signal()), (error: Error) => {
+    assert.match(error.message, /the hosts could not be listed.* Also: .*the build servers could not be listed/);
+    return true;
+  });
+  assert.ok(!left.api.servers.has(left.server.id), "the build server no build uses is deleted");
+  await next.dispose();
+});
+
+test("a build Hetzner Cloud refuses a snapshot for a limit is a failed build, not one waiting for room, and starts no cool-down (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
+  const { options } = builder();
+  const storage = new MemoryStorage();
+  const hetzner = backend(hetznerConfig({ hostImage: "ubuntu-26.04", hostImageLabel: "ubuntu-26.04" }), storage, "test", options);
+  api.intercept = (call) => (call.method === "POST" && call.path.endsWith("/actions/create_image") ? { respond: respond(403, "Forbidden", { error: { code: "resource_limit_exceeded", message: "image limit exceeded" } }) } : undefined);
+  await assert.rejects(hetzner.buildHostImage("there is no host image yet", signal()), /image limit exceeded/);
+  assert.equal((await storage.get<{ inARow: number }>("host-image-failed-at:x86"))?.inARow, 1);
+  assert.equal(await storage.get("host-image-waiting"), undefined);
+  assert.equal(buildServers(api).length, 0, "the build server is deleted");
+  assert.equal((await hetzner.capacity("linux", { cores: 2, memoryMiB: 4096, diskGiB: null }, [], signal())).ok, true, "no cool-down");
+});
+
+test("a build server a stopped run left is deleted at the first sweep after 10 minutes when its build would not be carried on now: past the monthly limit, or while the last failure's wait runs (#1572)", async () => {
+  const cases = [
+    { why: /as a build would take this month's spend past the EUR 0\.01 limit\.$/, config: { monthlyLimitEurosBeforeVat: 0.01 } },
+    { why: /as the last build failed, and BB Box builds again after \S+\.$/, failed: true },
+  ];
+  for (const each of cases) {
+    const left = await leftBuild();
+    left.api.advanceClock(11 * 60_000);
+    if (each.failed) await left.storage.set("host-image-failed-at:x86", { atMs: left.api.now, inARow: 1 });
+    const lines: string[] = [];
+    const next = left.backend({ ...left.config, ...each.config }, left.storage, "test", left.options, { log: (line: string) => void lines.push(line) });
+    await next.maintain(signal());
+    assert.ok(!left.api.servers.has(left.server.id), String(each.why));
+    assert.ok(lines.some((line) => line.startsWith(`Deleting host image build server ${left.server.name}, which an earlier run of BB Box left, `) && each.why.test(line)), lines.join("\n"));
+    await next.dispose();
+  }
+});
+
+test("a box refused room does not wait on a build an earlier run left past its building step whose snapshot is not being made: the build server goes, and the box gets its room (#1572)", async () => {
+  const left = await leftBuild();
+  const hostId = left.server.labels["bbbox-host"]!;
+  const saved = await left.storage.get<Record<string, unknown>>(`host-image-build:${hostId}`);
+  await left.storage.set(`host-image-build:${hostId}`, { ...saved, phase: "prepared" });
+  let slept = 0;
+  const next = left.backend(left.config, left.storage, "test", { ...left.options, sleep: async (ms: number) => void (slept += ms) });
+  left.api.projectServerLimit = 1;
+  const guest = await next.acquire(box(), null, hooks, signal());
+  assert.ok(!left.api.servers.has(left.server.id), "the build server is gone");
+  assert.ok([...left.api.servers.values()].some((server) => server.name === guest.host));
+  assert.ok(slept <= 60_000, `waited ${slept} ms`);
+  await next.dispose();
+});
+
+test("the doctor says a build server being deleted is being deleted, not being built (#1572)", async () => {
+  const left = await leftBuild();
+  const next = left.backend(left.config, left.storage, "test", { ...left.options, hostImageFingerprint: () => "fp2" });
+  left.api.advanceClock(11 * 60_000);
+  left.api.intercept = (call) => (call.method === "DELETE" && call.path === `/servers/${left.server.id}` ? "hang" : undefined);
+  const stop = new AbortController();
+  const sweeping = next.maintain(stop.signal).catch(() => undefined);
+  await until(() => left.api.calls.some((call) => call.method === "DELETE" && call.path === `/servers/${left.server.id}`));
+  const resources = (await next.doctor(signal())).checks.find((each) => each.id === "hetzner.resources")!;
+  assert.match(resources.detail, new RegExp(`${left.server.name} \\(cpx42, a host image build being deleted\\), EUR`));
+  stop.abort();
+  await sweeping;
+  await next.dispose();
+});
+
+test("a build server's wait for its Docker to answer is measured by the clock, so probes that each take a minute end it near its 15 minutes (#1572)", async () => {
+  const { api, backend } = hetznerWorld();
+  const { options } = builder();
+  const down = fakeDockerHost({ down: true });
+  class SlowCli extends DockerCli {
+    async run(args: readonly string[], runOptions?: Parameters<DockerCli["run"]>[1]) {
+      api.advanceClock(60_000);
+      return super.run(args, runOptions);
+    }
+  }
+  const hetzner = backend(hetznerConfig({ hostImage: "ubuntu-26.04", hostImageLabel: "ubuntu-26.04" }), new MemoryStorage(), "test", { ...options, reachHost: (record: HostRecord) => new SlowCli(`unix:///run/bb-box/hetzner/${record.hostId}.sock`, down.binary, async () => {}) });
+  const started = api.now;
+  await assert.rejects(hetzner.buildHostImage("there is no host image yet", signal()), /did not answer within 15 minutes/);
+  const took = api.now - started;
+  assert.ok(took < 30 * 60_000, `gave up after ${took / 60_000} minutes on the clock`);
 });

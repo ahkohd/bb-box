@@ -308,6 +308,7 @@ export class FakeBackend implements Backend {
   /** The room planResize finds for a box's growth. */
   resizeRoom: Capacity = { ok: true, message: null, warm: null, hosts: [] };
   saysLargestItHolds = false;
+  largestBoxSaid: MachineSize | null = null;
   /** Each box resize, in order. */
   readonly resized: { ref: string; to: MachineSize; restart: boolean }[] = [];
   /** The next box resize fails with this, and changes nothing. */
@@ -421,6 +422,10 @@ export class FakeBackend implements Backend {
 
   kinds(): BoxKind[] {
     return [...this.#kinds];
+  }
+
+  largestBox(): MachineSize | null {
+    return this.largestBoxSaid;
   }
 
   async capacity(kind: string, size: MachineSize, pending: readonly { readonly kind: string; readonly size: MachineSize }[]): Promise<Capacity> {

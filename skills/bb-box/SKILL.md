@@ -182,7 +182,8 @@ be forked there or start a child thread.
   soon as you are done. Hetzner Cloud's Linux boxes are containers on hosts
   BB Box makes as boxes need them: a box on a host with room is ready in
   seconds, and one that needs a new host in about a minute. It refuses a
-  box larger than one host holds, naming the largest, and, for 15 minutes
+  box larger than one host holds, naming the largest, which `box_list`
+  shows beside the kind's sizes, and, for 15 minutes
   to 2 hours after Hetzner refuses a server for the account's limit, a box
   that needs a new host, naming when it asks Hetzner again. A Namespace Mac
   is a Mac of its own, ready in about 20 s, or about a minute with its

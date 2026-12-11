@@ -5,7 +5,7 @@
 // comes from the preset, or else the default preset.
 
 import { currentKindId, isEarlierKindId, kindInfo } from "../backends/kinds.ts";
-import type { BoxSize, MachineSize, DoctorCheck } from "../backends/types.ts";
+import type { BoxSize, MachineSize, DoctorCheck, PresetSize } from "../backends/types.ts";
 import type { AndroidModelName } from "./device-models.ts";
 import { raiseLargestWords, type LargestPart } from "./largest-words.ts";
 import { PRODUCT } from "../brand.ts";
@@ -160,8 +160,8 @@ export function kindSizes(kind: string, changes: SizeChanges = {}): KindSizes {
 }
 
 /** A kind's presets, smallest first: by cores, then memory. */
-export function presetSizes(sizes: KindSizes): MachineSize[] {
-  return PRESETS.map((preset) => sizes.presets[preset]).sort((a, b) => a.cores - b.cores || a.memoryMiB - b.memoryMiB);
+export function presetSizes(sizes: KindSizes): PresetSize[] {
+  return PRESETS.map((preset) => ({ ...sizes.presets[preset], preset })).sort((a, b) => a.cores - b.cores || a.memoryMiB - b.memoryMiB);
 }
 
 /** The size a box of a kind gets when none is asked for. */

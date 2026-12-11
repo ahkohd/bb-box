@@ -5059,6 +5059,17 @@ test("a box without a desktop has no desktop to control", async (t) => {
   );
 });
 
+test("box_list and bb box kinds show a backend's largest box where it is smaller than a kind's sizes, and say nothing where it holds them all (#1572)", async (t) => {
+  const { harness, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  world.backend!.largestBoxSaid = { cores: 8, memoryMiB: 13 * 1024, diskGiB: null };
+  assert.match(text(await tool("box_list", {})), /- linux: .* Sizes: small .*; custom up to 16 cores, 32 GiB memory, 256 GiB disk, and on Fake host up to 8 cores, 13 GiB memory\./);
+  assert.match((await harness.behavior.runCli(["kinds"])).stdout ?? "", /\n {2}largest: 16 cores, 32 GiB memory, 256 GiB disk\n {2}largest on Fake host: 8 cores, 13 GiB memory\n/);
+  world.backend!.largestBoxSaid = { cores: 64, memoryMiB: 256 * 1024, diskGiB: null };
+  assert.doesNotMatch(text(await tool("box_list", {})), /and on Fake host up to/);
+  assert.doesNotMatch((await harness.behavior.runCli(["kinds"])).stdout ?? "", /largest on Fake host/);
+});
+
 test("bb box lists kinds and boxes, and acquires and releases for the thread it runs in", async (t) => {
   const { harness, app } = await start();
   t.after(() => harness.lifecycle.dispose());
