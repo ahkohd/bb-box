@@ -248,6 +248,7 @@ export interface BbBox {
   /** The projects' images a box can choose (049), marked as `project`'s or not, with their projects' names and builds. */
   imageOptions(project: string | null): Promise<ImageOptionView[]>;
   backendViews(): BackendView[];
+  backendsAsBoxesNameThem(): readonly { readonly id: string; readonly label: string; readonly state: BackendView["state"] }[];
   costEstimates(): readonly { readonly backend: string; readonly words: string }[];
   /** A provider's profile for the New box form's (i): one capacity call to the provider, made only when asked. */
   providerProfile(backendId: string, signal?: AbortSignal): Promise<ProviderProfile>;
@@ -1280,7 +1281,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         await step("reconcile box stats", async () => {
           const listedAt = Date.now();
           const seen = (await boxes.all()).map((box) => ({ ...recordSeen(box), price: pricedForStats(box) }));
-          boxLog.reconcile(seen, () => releasedSeen(snapshotStore.records()), listedAt, backendsThatPriceBoxes(backends.active()));
+          boxLog.reconcile(seen, () => releasedSeen(snapshotStore.records()), listedAt, backendsThatPriceBoxes(backends.active()), backends.active());
         });
         await step("copy billed charges for box stats", () => copyBilledCharges(backends.active(), boxLog, Date.now(), signal));
         await step("prune the box log", async () => boxLog.prune(new Set((await boxes.all()).map((box) => box.id))));
@@ -1703,6 +1704,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         ...backend,
         setup: drivers.find((driver) => driver.type === backend.type)?.setup ?? { guide: "", scripts: [] },
       })),
+    backendsAsBoxesNameThem: () => backends.statuses().map((status) => ({ id: status.id, label: backends.get(status.id)?.label ?? status.label, state: status.state })),
     async doctor(signal, audience = EVERYONE) {
       const sections: { title: string; report: DoctorReport }[] = [];
       // The general and kinds parts are checked on every write; one the move brought may still need fixing.

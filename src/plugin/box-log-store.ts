@@ -19,7 +19,7 @@ import {
 } from "../core/box-log.ts";
 import type { LivesRead, RecordSeen, ReleasedSeen, StatsData } from "../core/box-stats.ts";
 import { SCHEMA, type AttachedFile } from "./attached-files.ts";
-import { BOX_COST_MIGRATION, BOX_FAILURES_MIGRATION, BOX_MADE_UNDER_MIGRATION, BOX_MONTHS_MIGRATION, BOX_STATS_MIGRATION, BoxStatsTables, SHARED_LIFE_CAP, storedFacts } from "./box-stats-store.ts";
+import { BOX_COST_MIGRATION, BOX_FAILURES_MIGRATION, BOX_MADE_UNDER_MIGRATION, BOX_MONTHS_MIGRATION, BOX_STATS_MIGRATION, BoxStatsTables, SHARED_LIFE_CAP, storedFacts, type NamedBackend } from "./box-stats-store.ts";
 import type { DayChargesRead } from "../core/box-charges.ts";
 import { PRODUCT } from "../brand.ts";
 import { longMoment } from "../core/calendar.ts";
@@ -527,8 +527,8 @@ export class BoxLogStore implements BoxLog {
     }
   }
 
-  reconcile(records: readonly RecordSeen[], released: () => readonly ReleasedSeen[], listedAt: number, billing: ReadonlySet<string> = new Set()): void {
-    this.#stats.reconcile(records, released, listedAt, this.#now(), billing);
+  reconcile(records: readonly RecordSeen[], released: () => readonly ReleasedSeen[], listedAt: number, billing: ReadonlySet<string> = new Set(), named: readonly NamedBackend[] = []): void {
+    this.#stats.reconcile(records, released, listedAt, this.#now(), billing, named);
   }
 
   chargesCopiedTo(backend: string): number | null {

@@ -81,6 +81,7 @@ bb box stats --backend "Docker on build-1" --project "My project"
 - `--by` takes day, week, month or year.
 - `--group` splits each row by OS, kind, backend, project, size, thread or the asking agent's model. Threads are shown by their titles, and your machines as "Your machines".
 - `--backend`, `--os` and `--project` keep only those boxes. Give a backend by its name, as `bb box kinds` shows it, or its ID, and a project by its name or ID. A name box stats do not know is refused, and the error lists the names they know, so you can type it again.
+- Box stats name a backend as its boxes and `bb box kinds` do, such as "Proxmox LXC on build-1". Where two backends have the same name, such as two Namespace accounts, each is followed by its ID, such as "Namespace (namespace:a)", in the tables, the cost lines, the JSON and the panel's filters. `--backend` takes that name.
 - `--json` gives the numbers for scripts, with every period, empty ones too. With `--group`, each holder also has `groups`: the totals of each group over all the dates. `choices` lists the backends, OSes and projects box stats know, with their IDs and names, which the panel's filters offer. Each period has a `start` and an `end`, the first and last days it covers. The JSON keeps the IDs of backends, projects and threads, with their names beside them: `label` on each group, and `filterLabels` for the filters. The [command-line reference](../reference/cli.md#bb-box-stats) lists every option.
 
 ## Where history starts
@@ -89,6 +90,8 @@ The first time BB Box swept with box stats, it read the boxes it had then and wh
 
 - where history starts: the earliest box it knows of
 - from when counts are complete: boxes released before then are not counted
+
+A box that had already gone when box stats began has no backend in its record. Each sweep takes it from the box's events, where they name one backend that one backend in your settings has now. Where they name none, or a name two backends share, its hours are under "Not known".
 
 ## How long the detail is kept
 

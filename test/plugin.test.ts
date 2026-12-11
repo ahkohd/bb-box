@@ -8933,6 +8933,29 @@ test("bb box stats gives box stats as text and JSON, the panel's stats RPC gives
   assert.match(byThread.stdout ?? "", /^ {2}Fix the build +1 /m);
 });
 
+test("box stats name a backend as its boxes do, not as settings name it, and the sweep gives a life with no backend the one its events name (#1571)", async (t) => {
+  const { harness, app } = await start();
+  let sweeper: ReturnType<typeof harness.behavior.runService> | null = null;
+  t.after(async () => {
+    if (sweeper) {
+      sweeper.controller.abort(new Error("the test ends"));
+      await sweeper.done;
+    }
+    await harness.lifecycle.dispose();
+  });
+  const before = app.configuration.exported();
+  const renamed = await app.configuration.apply({ ...before, backends: before.backends.map((backend) => ({ ...backend, label: "Lab" })) }, before.revision);
+  assert.ok(renamed.ok, JSON.stringify(renamed));
+  assert.equal(app.backendViews().find((backend) => backend.id === "fake")?.label, "Lab", "settings name the backend Lab");
+  const released: BoxEvent = { box: "bxold", thread: THREAD, name: "amber-fox", at: Date.now() - 60_000, kind: "released", by: { is: "command" }, power: "none", backend: "Fake host" };
+  app.boxLog.record(released);
+  assert.equal(app.boxLog.lives(0, Number.MAX_SAFE_INTEGER).lives.find((life) => life.box === "bxold")?.backend, null);
+  sweeper = harness.behavior.runService("sweeper");
+  await until("the sweep to give the life its backend", async () => app.boxLog.lives(0, Number.MAX_SAFE_INTEGER).lives.find((life) => life.box === "bxold")?.backend === "fake");
+  const stats = JSON.parse((await harness.behavior.runCli(["stats", "--json", "--since", "all", "--by", "year", "--group", "backend"])).stdout ?? "{}") as { choices: { backends: { id: string; label: string }[] } };
+  assert.deepEqual(stats.choices.backends, [{ id: "fake", label: "Fake host" }]);
+});
+
 test("bb box sweep says how many failed and gone boxes it removed (#1530)", async (t) => {
   const { harness, app, world, tool } = await start();
   t.after(() => harness.lifecycle.dispose());

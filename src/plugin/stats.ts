@@ -77,10 +77,10 @@ function sizeWords(size: { cores: number; memoryMiB: number; diskGiB: number | n
   return parts.join(", ");
 }
 
-export function statsSources(threads: { get(input: { threadId: string }): Promise<BbThread> }, app: Pick<BbBox, "boxLog" | "backendViews" | "projects" | "costEstimates">): StatsSources {
+export function statsSources(threads: { get(input: { threadId: string }): Promise<BbThread> }, app: Pick<BbBox, "boxLog" | "backendsAsBoxesNameThem" | "projects" | "costEstimates">): StatsSources {
   return {
     boxLog: app.boxLog,
-    backends: () => app.backendViews(),
+    backends: () => app.backendsAsBoxesNameThem(),
     projects: () => app.projects(),
     costEstimates: () => app.costEstimates(),
     threadTitle: async (threadId) => chosenThreadTitle(await threads.get({ threadId })),
@@ -116,6 +116,13 @@ function seenIn(data: StatsData): SeenInStats {
 function withSeen(named: readonly Named[], seen: ReadonlySet<string>): Named[] {
   const ids = new Set(named.map((each) => each.id));
   return [...named, ...[...seen].filter((id) => !ids.has(id)).map((id) => ({ id, label: id }))];
+}
+
+function toldApart(named: readonly Named[]): Named[] {
+  const sharing = new Map<string, number>();
+  const key = (each: Named) => each.label.toLowerCase();
+  for (const each of named) sharing.set(key(each), (sharing.get(key(each)) ?? 0) + 1);
+  return named.map((each) => (sharing.get(key(each))! > 1 ? { ...each, label: `${each.label} (${each.id})` } : each));
 }
 
 function chosen(text: string | undefined, choices: readonly Named[], what: string, option: string): string | undefined {
@@ -165,7 +172,7 @@ export async function boxStats(sources: StatsSources, options: StatsOptions): Pr
   const data = sources.boxLog.statsData();
   const seen = seenIn(data);
   const inUse = sources.backends().filter((each) => each.state !== "off" || seen.backend.has(each.id));
-  const backends = withSeen(inUse.map((each) => ({ id: each.id, label: each.label })), seen.backend);
+  const backends = toldApart(withSeen(inUse.map((each) => ({ id: each.id, label: each.label })), seen.backend));
   const projects = withSeen(seen.project.size || options.project !== undefined ? (await sources.projects().catch(() => [])).map((each) => ({ id: each.id, label: each.name })) : [], seen.project);
   const systems = withSeen(Object.entries(OS_NAMES).map(([id, label]) => ({ id, label })), seen.os);
   const backend = chosen(options.backend, backends, "backend", "--backend");

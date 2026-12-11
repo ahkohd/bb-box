@@ -476,3 +476,49 @@ name changed to "build-1" on the page.
   gives.
 - A fresh BB has Docker only, so the real run shows one OS. The tests cover
   a bar of two.
+
+## Backend names
+
+Fixed on 11 December 2026, from issue #1571.
+
+### What was wrong
+
+- Most box hours were under "Not known" by backend. The backfill takes a
+  life's backend only from its box record, so a box that had already gone
+  when box stats first ran had none. On one install, 299 of 398 lives had
+  no backend. 160 of them had events that named one backend, and those held
+  almost all the hours under "Not known".
+- Stats named a backend by its name in settings, such as "Namespace",
+  rather than the name its boxes carry, such as "Namespace (work)". Several
+  Namespace accounts showed as several rows called "Namespace", with a cost
+  line each that read the same.
+
+### What changed
+
+- **A backend from the box's events.** Each sweep's reconcile gives a life
+  with no backend the backend its events name, where they name exactly one,
+  and exactly one built backend has that name now. That name is the one a
+  backend gives its boxes, the name `bb box kinds` shows. A life whose
+  events name none, two, an unknown one or one two backends share keeps no
+  backend. Kind and OS stay unknown. It runs on every reconcile, so it
+  reaches lives already backfilled, and changes nothing when run again.
+- **Backends named as their boxes name them,** in the tables, the JSON,
+  `choices`, the cost lines and the charges not shared. Two backends whose
+  names read the same, in any case, are each followed by their ID, such as
+  "Namespace (namespace:a)". `--backend` takes that name and the ID, and
+  refuses the shared name, listing the names it takes.
+- A life that gets a backend that bills has its stretches with no price
+  counted as unpriced hours, as any other life on that backend.
+
+### Tests
+
+`test/box-stats.test.ts`, `test/box-stats-report.test.ts` and a test in
+`test/plugin.test.ts` run against the fakes. A script on the test box made
+each of these 8 reverts on its own, and a test failed each time:
+
+- no backend taken from events; a shared name taken; two names taken; a
+  life with a backend changed
+- the sweep matching backends by their names in settings; stats printing
+  names from settings
+- names that clash not told apart; names that differ only in case not told
+  apart
