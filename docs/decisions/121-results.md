@@ -35,8 +35,8 @@ the updated versions.
 
 ## What BB read after
 
-On all three boxes, from a BB daemon that had not restarted since before the
-move:
+On all three boxes, and on the two moved ones from a BB daemon that had not
+restarted since before the move:
 
 | CLI | BB read | Where | Latest |
 | --- | --- | --- | --- |
