@@ -15,7 +15,7 @@ import { leaveModifiedClick } from "./modified-click.ts";
 import { BoxRowsSkeleton, LoadFailed, WhileLoading } from "./loading-states.tsx";
 import { threadGroupHeading, useThreadTitles } from "./desktop.tsx";
 import { useBoxesNav } from "./box-nav.tsx";
-import { boxPage } from "./box-route.ts";
+import { boxPage, STATS } from "./box-route.ts";
 import { IMAGE_REQUEST, NewBox, useDesktopOnDemand, useDesktopProblemShownOnce, type SizeRequest } from "./new-box.tsx";
 
 /** bb-box's page under BB's settings. */
@@ -49,7 +49,7 @@ export function BoxesPanel({ threadId }: { threadId: string }) {
 
   const keptOutOfFold = (each: (typeof rows)[number], foldOpen: boolean) => each.held !== null || (!foldOpen && open === each.box.id);
   const row = ({ box, held }: (typeof rows)[number]) => (
-    <BoxRow key={box.id} box={box} threadId={threadId} opening={{ details: open === box.id, toggle: () => setOpen((current) => (current === box.id ? null : box.id)) }} act={act} now={now} held={held} onBoxesPage={() => nav.go(boxPage(box.id))} />
+    <BoxRow key={box.id} box={box} threadId={threadId} opening={{ details: open === box.id, toggle: () => setOpen((current) => (current === box.id ? null : box.id)) }} act={act} now={now} held={held} onBoxesPage={() => nav.go(boxPage(box.id))} onBoxStats={() => nav.go(STATS)} />
   );
 
   const settle = async (result: Promise<BoxResult>, onThreads?: (threads: readonly ThreadOnBox[]) => void): Promise<string | null> => {

@@ -1,5 +1,7 @@
 import { experimental_Icon as Icon, experimental_usePluginId, useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import { useRef, useState, type ReactNode, type RefObject } from "react";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { ChartColumnIcon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
 import { BoxDialog, DialogButton, useDialogAction } from "./box-dialog.tsx";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -86,6 +88,7 @@ export function BoxMenu({
   onResizing,
   place = "row",
   onBoxesPage,
+  onBoxStats,
   asking,
   onAsking,
   takeSnapshot,
@@ -100,6 +103,7 @@ export function BoxMenu({
   onResizing: (resizing: boolean) => void;
   place?: MenuPlace;
   onBoxesPage?: () => void;
+  onBoxStats?: () => void;
   asking?: MenuAsk;
   onAsking?: (ask: MenuAsk) => void;
   takeSnapshot?: { readonly why: string | null; readonly take: () => void } | null;
@@ -139,7 +143,7 @@ export function BoxMenu({
   const offersNewThread = !!thread && thread.offersThread && !thread.held && ready && box.enrol.state === "enrolled";
   const offersTerminal = !onPage && canOpenTerminal(box);
   const offersTheFiles = !onPage && canOpenFiles(box);
-  const opensSomething = viewsOpen || offersTerminal || offersTheFiles || !!onBoxesPage || !!box.address || offersNewThread;
+  const opensSomething = viewsOpen || offersTerminal || offersTheFiles || !!onBoxesPage || !!onBoxStats || !!box.address || offersNewThread;
   const stop = machine ? machine.stop : () => thread?.act("stop");
   const start = machine ? machine.start : () => thread?.act("start");
   const check = machine ? machine.check : () => thread?.act("refresh");
@@ -204,6 +208,12 @@ export function BoxMenu({
             <DropdownMenuItem onSelect={onBoxesPage}>
               <Icon name="ArrowUpRight" aria-hidden />
               Details
+            </DropdownMenuItem>
+          ) : null}
+          {onBoxStats ? (
+            <DropdownMenuItem onSelect={onBoxStats}>
+              <HugeiconsIcon icon={ChartColumnIcon} aria-hidden />
+              Box stats
             </DropdownMenuItem>
           ) : null}
           {box.address ? (

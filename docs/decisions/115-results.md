@@ -287,3 +287,79 @@ and a test failed each time:
 - the fold keeping failure rows from before its boundary
 - the migration moving no counts
 - the backfill, or the fold of an event, writing a failure at the made time
+
+## The Stats view
+
+Built on 11 December 2026.
+
+### What it adds
+
+- **A Stats tab on the Boxes page,** at `stats`, and "Box stats" in each
+  box's menu in the Box panel, after "Details", which opens it.
+- **A Day, Month and Year switch,** Thread boxes, Your machines and Spares,
+  filters for backend, OS and project as BB's select, the figures, a bar
+  chart of boxes made or box hours stacked by OS, a table by group with
+  Group by, and a line on where history starts and what is not counted.
+  [The panel's design](../design/panel.md#the-stats-view) says how each looks.
+- **Two additions to the JSON** of `bb box stats --json` and the `stats` RPC,
+  which the view needs and the decision's JSON did not have:
+  - `groups` on each holder, with `--group`: each group's totals over all
+    the dates. Medians and the most at once cannot be added up from the
+    periods, so the table needs them from the report.
+  - `choices`: the backends, OSes and projects box stats know, with their IDs
+    and names, the ones a filter takes. The filters offer them.
+- **Months by the BB machine's date.** The view asks for the last 12 months
+  from the browser's date, then asks again if the answer's `to`, the BB
+  machine's date, starts another month.
+- **Cost** shows as a figure, a table column and a sentence in the line
+  only when a `cost` list has an entry. While the meters are not built, the
+  view shows nothing for cost.
+
+### Tests
+
+`test/stats-view.test.tsx`, new tests in `test/box-stats-report.test.ts` and
+the Box panel's menu test in `test/app.test.tsx` run against the fakes. A
+script on the test box made each of these 26 reverts on its own, and a test
+failed each time:
+
+- holder groups over the dates, only the groups inside them, and threads
+  named by their titles in them
+- `choices` in the answer
+- "Box stats" in the Box panel's menu, and the `stats` route
+- the last 12 months, asked again by the BB machine's date, and Year asking
+  for every year
+- the holder switch, filters asking by ID, the OS colours and their order in
+  a bar
+- the chart read out on focus, the arrow keys, Escape and the box hours
+  measure
+- the table asking for another group
+- the cost figure and the cost sentence only with a cost
+- the median ready words, the history line, no history yet, a holder with no
+  boxes, and Try again after an error
+
+### On a real BB
+
+A fresh BB 0.52.0 ran on a Linux desktop box with Docker, with bb-box from
+the branch. It made 5 threads in 2 projects, then:
+
+- 4 Linux boxes for 3 threads, 3 of them running at once, ready in a median
+  of 432 ms, and released 3 of them
+- 1 machine, ready in 425 ms
+- 1 acquire refused for want of memory, which made no box and is not counted
+
+The Stats tab showed 4 thread boxes made, all new, at most 3 at once, and
+1 machine, as `bb box stats` did. The screenshots below are from headless
+Chrome at 360 px and 1,280 px wide, in both themes, with the BB machine's
+name changed to "build-1" on the page.
+
+![Stats, dark, wide](115-stats-view/stats-dark-wide.png)
+![Stats, light, wide, a bar focused](115-stats-view/stats-light-wide-bar.png)
+![Stats, dark, 360 px, a bar focused](115-stats-view/stats-dark-360-bar.png)
+![Stats, light, 360 px](115-stats-view/stats-light-360.png)
+
+### Not in this build
+
+- Cost, which the meters' change adds. The view already shows what it
+  gives.
+- A fresh BB has Docker only, so the real run shows one OS. The tests cover
+  a bar of two.

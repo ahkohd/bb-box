@@ -1149,6 +1149,7 @@ test("the panel lists the thread's boxes as rows, opens a row's details, and ope
     "Open terminal",
     "Open files",
     "Details",
+    "Box stats",
     "Copy address",
     "New thread…",
     "Stop",
@@ -1157,6 +1158,9 @@ test("the panel lists the thread's boxes as rows, opens a row's details, and ope
   ]);
   fireEvent.click(within(menu).getByRole("menuitem", { name: "Details" }));
   expect(slot.inspection.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "desktop", options: { subPath: "box/box_2" } });
+  menu = await openMenu(slot.getByRole("button", { name: "bold-heron actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Box stats" }));
+  expect(slot.inspection.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "desktop", options: { subPath: "stats" } });
   menu = await openMenu(slot.getByRole("button", { name: "bold-heron actions" }));
   fireEvent.click(within(menu).getByRole("menuitem", { name: "Open in browser" }));
   // A full URL: BB's openUrl opens only http(s) URLs, by the person's browser preference, and returns false for a path.
@@ -2334,7 +2338,7 @@ test("the panel stops and starts a box that can, and not one that cannot", async
   await fixed.findByText("real-box");
   expect(fixed.queryByRole("button", { name: "Stop" })).toBeNull();
   const menu = await openMenu(fixed.getByRole("button", { name: "real-box actions" }));
-  expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Open terminal", "Open files", "Details", "Copy address", "New thread…", "Check now", "Release…"]);
+  expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Open terminal", "Open files", "Details", "Box stats", "Copy address", "New thread…", "Check now", "Release…"]);
 });
 
 test("a row starts a child thread on its box, and opens it", async () => {
@@ -8035,6 +8039,7 @@ test("the Boxes page has a Machines tab and a Threads tab with counts, opens on 
     ["Machines1", "true"],
     ["Threads1", "false"],
     ["Snapshots", "false"],
+    ["Stats", "false"],
   ]);
   expect(list.getAllByRole("button", { name: "Open desktop" })).toHaveLength(1);
   expect(list.queryByRole("button", { name: "Open thread" })).toBeNull();
@@ -8078,7 +8083,7 @@ test("the panel lists the box this thread runs on first in the one list with a B
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   const menu = await openMenu(slot.getByRole("button", { name: "build-1 actions" }));
   expect(within(menu).queryByRole("menuitem", { name: "Stop" })).toBeNull();
-  expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Open desktop", "Open in browser", "Open terminal", "Open files", "Details", "Copy address", "Check now"]);
+  expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Open desktop", "Open in browser", "Open terminal", "Open files", "Details", "Box stats", "Copy address", "Check now"]);
 
   cleanup();
   // Only the machine it runs on, no boxes of its own: the list, not the empty state.

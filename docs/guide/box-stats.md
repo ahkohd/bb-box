@@ -2,7 +2,19 @@
 
 Box stats say how you used boxes over time: how many you made, how many failed, how long they ran, how many ran at once and how fast they were ready. They count released boxes too.
 
-Run `bb box stats` from a terminal or a thread. The panel's Stats view will read the same numbers.
+Run `bb box stats` from a terminal or a thread, or open Stats on the Boxes page. The panel shows the same numbers.
+
+## In the panel
+
+Open **Boxes** in BB's sidebar, then **Stats**. From the Box panel, choose **Box stats** in a box's menu.
+
+- **Day**, **Month** and **Year** show the last 30 days, the last 12 months or every year since history starts.
+- **Backend**, **OS** and **Project** keep only those boxes.
+- **Thread boxes**, **Your machines** and **Spares** choose whose boxes the figures, the chart and the table count.
+- The figures give boxes made, box hours, the most running at once, the median time to ready and what failed. Estimated cost shows when a backend you use bills.
+- The chart shows boxes made or box hours over time, each bar split by OS. Point at a bar, or tab to the chart and use the arrow keys, to read its numbers.
+- The table gives the same figures for each OS, or for each kind, backend, project, size, thread or model with **Group by**.
+- The line under the chart says where history starts and what is not counted.
 
 ## What it shows
 
@@ -44,7 +56,7 @@ bb box stats --backend "Docker on build-1" --project "My project"
 - `--by` takes day, week, month or year.
 - `--group` splits each row by OS, kind, backend, project, size, thread or the asking agent's model. Threads are shown by their titles, and your machines as "Your machines".
 - `--backend`, `--os` and `--project` keep only those boxes. Give a backend by its name, as `bb box kinds` shows it, or its ID, and a project by its name or ID. A name box stats do not know is refused, and the error lists the names they know, so you can type it again.
-- `--json` gives the numbers for scripts, with every period, empty ones too. Each period has a `start` and an `end`, the first and last days it covers. The JSON keeps the IDs of backends, projects and threads, with their names beside them: `label` on each group, and `filterLabels` for the filters. The [command-line reference](../reference/cli.md#bb-box-stats) lists every option.
+- `--json` gives the numbers for scripts, with every period, empty ones too. With `--group`, each holder also has `groups`: the totals of each group over all the dates. `choices` lists the backends, OSes and projects box stats know, with their IDs and names, which the panel's filters offer. Each period has a `start` and an `end`, the first and last days it covers. The JSON keeps the IDs of backends, projects and threads, with their names beside them: `label` on each group, and `filterLabels` for the filters. The [command-line reference](../reference/cli.md#bb-box-stats) lists every option.
 
 ## Where history starts
 

@@ -655,7 +655,9 @@ agent mostly needs:
   for the new holder. Acquires refused before a box was recorded are not
   counted. A backend, OS or project it does not know is refused, with the
   names it knows. The text leaves out empty periods and holders. The JSON
-  keeps them.
+  keeps them, and with `--group` gives each holder's totals by group over
+  all the dates as `groups`. The Boxes page's Stats tab shows the same, and
+  "Box stats" in a box's menu in the Box panel opens it.
 
 The Files view opens one folder level first, then fills quick open in the background. Cached folders refresh quietly. Its tree is on the right on wide windows; the create menu sits beside the path. These panel calls remain unavailable to agents.
 

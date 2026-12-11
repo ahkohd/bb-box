@@ -95,6 +95,7 @@ export function BoxRow({
   extra = null,
   threading: offersThread = true,
   onBoxesPage,
+  onBoxStats,
 }: {
   box: BoxView;
   threadId: string;
@@ -112,6 +113,7 @@ export function BoxRow({
   extra?: ReactNode;
   threading?: boolean;
   onBoxesPage?: () => void;
+  onBoxStats?: () => void;
 }) {
   const navigate = useBbNavigate();
   const openInPanel = useOpenScreen(threadId);
@@ -244,7 +246,7 @@ export function BoxRow({
       <span data-row-action className="flex shrink-0 cursor-default items-center gap-0.5">
         {compact ? quickActions.slice(0, 1) : quickActions}
         {extra}
-        <BoxMenu box={box} of={{ owner: "thread", threadId, held: held !== null, offersThread, act: (method, options) => void run(method, options) }} opens={{ screen: openScreen, terminal: openTerminal, files: openFiles }} resizing={resizing} onResizing={setResizing} onBoxesPage={onBoxesPage} />
+        <BoxMenu box={box} of={{ owner: "thread", threadId, held: held !== null, offersThread, act: (method, options) => void run(method, options) }} opens={{ screen: openScreen, terminal: openTerminal, files: openFiles }} resizing={resizing} onResizing={setResizing} onBoxesPage={onBoxesPage} onBoxStats={onBoxStats} />
       </span>
     </div>
   );
