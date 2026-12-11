@@ -19,7 +19,7 @@ import {
 } from "../core/box-log.ts";
 import type { LivesRead, RecordSeen, ReleasedSeen, StatsData } from "../core/box-stats.ts";
 import { SCHEMA, type AttachedFile } from "./attached-files.ts";
-import { BOX_COST_MIGRATION, BOX_FAILURES_MIGRATION, BOX_MADE_UNDER_MIGRATION, BOX_MONTHS_MIGRATION, BOX_STATS_MIGRATION, BoxStatsTables, SHARED_LIFE_CAP, storedFacts, type BackendInSettings } from "./box-stats-store.ts";
+import { BOX_COST_MIGRATION, BOX_FAILURES_MIGRATION, BOX_MADE_UNDER_MIGRATION, BOX_MONTHS_MIGRATION, BOX_STATS_MIGRATION, BOX_TRANSFERS_MIGRATION, BoxStatsTables, SHARED_LIFE_CAP, storedFacts, type BackendInSettings, type WhatBackendsMake } from "./box-stats-store.ts";
 import type { DayChargesRead } from "../core/box-charges.ts";
 import { PRODUCT } from "../brand.ts";
 import { addDays, civilOf, longMoment, startOfCivil } from "../core/calendar.ts";
@@ -34,6 +34,8 @@ function boxHoursWords(ms: number): string {
   if (rounded === 0) return "under 0.1 box hours";
   return `${rounded.toLocaleString("en-GB", { maximumFractionDigits: 1, minimumFractionDigits: 1 })} box ${rounded === 1 ? "hour" : "hours"}`;
 }
+
+const FIELD_WORDS: Readonly<Record<"backend" | "os", string>> = { backend: "backend", os: "OS" };
 
 export const BOX_LOG_GAPS_KEY = "box-log/gaps";
 const WHY_BYTES = 256;
@@ -146,6 +148,7 @@ export const BOX_LOG_MIGRATIONS: readonly string[] = [
   BOX_FAILURES_MIGRATION,
   BOX_MADE_UNDER_MIGRATION,
   BOX_COST_MIGRATION,
+  BOX_TRANSFERS_MIGRATION,
 ];
 
 export const ATTACHED_ROW_CAP = 20_000;
@@ -536,8 +539,8 @@ export class BoxLogStore implements BoxLog {
     }
   }
 
-  reconcile(records: readonly RecordSeen[], released: () => readonly ReleasedSeen[], listedAt: number, billing: ReadonlySet<string> = new Set(), inSettings: readonly BackendInSettings[] = []): void {
-    this.#stats.reconcile(records, released, listedAt, this.#now(), billing, inSettings);
+  reconcile(records: readonly RecordSeen[], released: () => readonly ReleasedSeen[], listedAt: number, billing: ReadonlySet<string> = new Set(), inSettings: readonly BackendInSettings[] = [], made?: WhatBackendsMake): void {
+    this.#stats.reconcile(records, released, listedAt, this.#now(), billing, inSettings, made);
   }
 
   chargesCopiedTo(backend: string): number | null {
@@ -561,13 +564,13 @@ export class BoxLogStore implements BoxLog {
     return this.#timeZone();
   }
 
-  #withNoBackendLately(): string | null {
+  #withNothingKnownLately(field: "backend" | "os"): string | null {
     const now = this.#now();
     const timeZone = this.#timeZone();
     const from = startOfCivil(addDays(civilOf(now, timeZone), 1 - DEFAULT_DAYS), timeZone);
-    const { lives, ms } = this.#stats.withNoBackend(from, now);
+    const { lives, ms } = this.#stats.withNothingKnown(field, from, now);
     if (ms <= 0) return null;
-    return `In the last ${DEFAULT_DAYS} days, ${thousands(lives)} box ${lives === 1 ? "life" : "lives"} with no known backend ran for ${boxHoursWords(ms)}, so box stats show ${lives === 1 ? "it" : "them"} under "Not known".`;
+    return `In the last ${DEFAULT_DAYS} days, ${thousands(lives)} box ${lives === 1 ? "life" : "lives"} with no known ${FIELD_WORDS[field]} ran for ${boxHoursWords(ms)}, so box stats show ${lives === 1 ? "it" : "them"} under "Not known".`;
   }
 
   #statsCheck(): DoctorCheck {
@@ -587,8 +590,8 @@ export class BoxLogStore implements BoxLog {
       const { lives, spans } = this.#stats.counts();
       const backfilled = this.#stats.backfilledAt();
       const since = backfilled === null ? "The sweep reads the box records into them when it first runs." : `Counts are complete from ${longMoment(backfilled)}.`;
-      const notKnown = this.#withNoBackendLately();
-      return { id: "box-stats", name: "Box stats", status: "ok", detail: [`${thousands(lives)} box ${lives === 1 ? "life" : "lives"} and ${thousands(spans)} ${spans === 1 ? "stretch" : "stretches"} of running time, at most ${thousands(this.#lifeCap)} lives.`, since, ...(notKnown ? [notKnown] : [])].join(" "), fix: null };
+      const notKnown = (["backend", "os"] as const).flatMap((field) => this.#withNothingKnownLately(field) ?? []);
+      return { id: "box-stats", name: "Box stats", status: "ok", detail: [`${thousands(lives)} box ${lives === 1 ? "life" : "lives"} and ${thousands(spans)} ${spans === 1 ? "stretch" : "stretches"} of running time, at most ${thousands(this.#lifeCap)} lives.`, since, ...notKnown].join(" "), fix: null };
     } catch (error) {
       return { id: "box-stats", name: "Box stats", status: "fail", detail: `${PRODUCT} could not read its box stats: ${sentence(error instanceof Error ? error.message : String(error))}`, fix };
     }

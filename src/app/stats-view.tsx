@@ -32,6 +32,7 @@ import {
   measureOf,
   measureWords,
   MEASURES,
+  notKnownMeaning,
   NOT_SHARED_TITLE,
   NOT_SHARED_WORDS,
   originWords,
@@ -47,6 +48,8 @@ import {
   TABLE_GROUP_HEADINGS,
   TABLE_GROUP_LABELS,
   TABLE_GROUPS,
+  transfersCount,
+  transfersWords,
   type StatsAsk,
   type StatsMeasure,
   type StatsSpan,
@@ -198,6 +201,7 @@ function Figures({ totals }: { totals: StatsTotals }) {
           <Figure label="Most at once" value={peakWords(totals.peak)} foot={totals.peak === null ? "Not kept with a filter for months kept as totals" : "Running at the same moment"} />
           <Figure label="Median time to ready" value={ready.value} foot={ready.foot} />
           <Figure label="Failed" value={countWords(failed)} foot={failedWords(totals)} />
+          <Figure label="Transferred" value={countWords(transfersCount(totals))} foot={transfersWords(totals)} />
           {cost ? <Figure label="Estimated cost" value={cost} foot="Before VAT" /> : null}
         </div>
       </div>
@@ -279,9 +283,9 @@ function NotSharedCharges({ charges }: { charges: readonly NotSharedCharge[] }) 
   );
 }
 
-function GroupTable({ rows, group, onGroup, withCost, reading, notShared }: { rows: readonly StatsGroupRow[]; group: StatsGroup; onGroup: (group: StatsGroup) => void; withCost: boolean; reading: boolean; notShared: readonly NotSharedCharge[] }) {
-  const columns = ["Made", "Box hours", "Most at once", "Median ready", "Failed", ...(withCost ? ["Cost"] : [])];
-  const cells = (totals: StatsTotals) => [countWords(totals.made), hoursWords(totals.boxHours), peakWords(totals.peak), readyCell(totals), countWords(failedCount(totals)), ...(withCost ? [costWords(totals.cost) ?? "-"] : [])];
+function GroupTable({ rows, group, onGroup, withCost, reading, notShared, notKnown }: { rows: readonly StatsGroupRow[]; group: StatsGroup; onGroup: (group: StatsGroup) => void; withCost: boolean; reading: boolean; notShared: readonly NotSharedCharge[]; notKnown: string | null }) {
+  const columns = ["Made", "Box hours", "Most at once", "Median ready", "Failed", "Transferred", ...(withCost ? ["Cost"] : [])];
+  const cells = (totals: StatsTotals) => [countWords(totals.made), hoursWords(totals.boxHours), peakWords(totals.peak), readyCell(totals), countWords(failedCount(totals)), countWords(transfersCount(totals)), ...(withCost ? [costWords(totals.cost) ?? "-"] : [])];
   return (
     <section aria-labelledby="stats-table-heading" aria-busy={reading || undefined} className={CARD}>
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border px-4 py-2">
@@ -334,6 +338,11 @@ function GroupTable({ rows, group, onGroup, withCost, reading, notShared }: { ro
       ) : (
         <p className="px-4 py-3 text-xs text-subtle-foreground">No boxes in these dates.</p>
       )}
+      {notKnown && rows.some((row) => row.key === null) ? (
+        <p data-not-known className="border-t border-border px-4 py-2 text-xs text-subtle-foreground">
+          {notKnown}
+        </p>
+      ) : null}
       {group === "backend" && notShared.length ? <NotSharedCharges charges={notShared} /> : null}
     </section>
   );
@@ -404,7 +413,7 @@ export function StatsView() {
         <>
           <Figures totals={stats.totals} />
           <ChartCard answer={answer} holder={holder} span={span} measure={measure} onMeasure={setMeasure} history={history} />
-          {table.error ? <LoadFailed what="The table" error={table.error} onRetry={table.retry} /> : <GroupTable rows={tableRows} group={group} onGroup={setGroup} withCost={withCost} reading={table.reading} notShared={table.answer?.notShared ?? []} />}
+          {table.error ? <LoadFailed what="The table" error={table.error} onRetry={table.retry} /> : <GroupTable rows={tableRows} group={group} onGroup={setGroup} withCost={withCost} reading={table.reading} notShared={table.answer?.notShared ?? []} notKnown={notKnownMeaning(answer, group)} />}
         </>
       )}
     </div>

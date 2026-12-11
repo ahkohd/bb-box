@@ -5,6 +5,7 @@ import { OPERATOR, SPARES } from "../core/boxes.ts";
 import { addDays, civilOf, dayKey, longDay, nextPeriod, parseDayKey, periodOf, type CivilDate, type PeriodUnit } from "../core/calendar.ts";
 import { formatMiB } from "../core/sizes.ts";
 import { heavierFirst, HOLDERS, statsReport, STATS_GROUPS, STATS_UNITS, type HolderStats, type StatsCost, type StatsFilters, type StatsGroup, type StatsGroupRow, type StatsLabels, type StatsPeriod, type StatsQuery, type StatsReport, type StatsTotals } from "../core/stats-report.ts";
+import { notKnownWords, transferParts, transferredCount } from "../core/stats-figures.ts";
 import { PRODUCT } from "../brand.ts";
 import type { BoxLogStore } from "./box-log-store.ts";
 import type { ProjectChoice } from "./config-edits.ts";
@@ -109,7 +110,7 @@ function seenIn(data: StatsData): SeenInStats {
     add("project", each.project);
   }
   for (const life of data.lives) add("project", life.madeUnder.project);
-  for (const each of [...data.spans, ...data.failures]) add("project", each.project);
+  for (const each of [...data.spans, ...data.failures, ...data.transfers]) add("project", each.project);
   return seen;
 }
 
@@ -227,7 +228,7 @@ const HOLDER_TITLES: Readonly<Record<Holder, string>> = { threads: "Thread boxes
 const PERIOD_WORDS: Readonly<Record<PeriodUnit, string>> = { day: "Day", week: "Week", month: "Month", year: "Year" };
 const LEFT_OUT_WORDS: Readonly<Record<PeriodUnit, string>> = { day: "Days", week: "Weeks", month: "Months", year: "Years" };
 const GROUP_WORDS: Readonly<Record<StatsGroup, string>> = { os: "OS", kind: "kind", backend: "backend", project: "project", size: "size", thread: "thread", model: "model" };
-const COLUMNS = ["Made", "Failed", "Box hours", "Most at once", "Median ready (new, spare)", "Estimated cost"];
+const COLUMNS = ["Made", "Failed", "Transferred", "Box hours", "Most at once", "Median ready (new, spare)", "Estimated cost"];
 
 const withoutYear = (day: CivilDate) => longDay(day).replace(/ \d+$/, "");
 
@@ -248,7 +249,7 @@ function periodName(period: Pick<StatsPeriod, "start" | "end">, by: PeriodUnit):
 }
 
 function quiet(totals: StatsTotals): boolean {
-  return totals.made === 0 && totals.failed.acquires + totals.failed.starts + totals.failed.releases === 0 && totals.boxHours === 0 && !totals.peak && !totals.cost.some((each) => each.amount > 0);
+  return totals.made === 0 && totals.failed.acquires + totals.failed.starts + totals.failed.releases === 0 && transferredCount(totals.transfers) === 0 && totals.boxHours === 0 && !totals.peak && !totals.cost.some((each) => each.amount > 0);
 }
 
 const CURRENCY_SIGNS: Readonly<Record<string, string>> = { USD: "$" };
@@ -279,7 +280,7 @@ function readyCell(ready: StatsTotals["ready"]): string {
 
 function cells(name: string, totals: StatsTotals): string[] {
   const failed = totals.failed.acquires + totals.failed.starts + totals.failed.releases;
-  return [name, totals.made.toLocaleString("en-GB"), failed.toLocaleString("en-GB"), totals.boxHours.toLocaleString("en-GB", { maximumFractionDigits: 1, minimumFractionDigits: 1 }), totals.peak === null ? "not kept" : String(totals.peak), readyCell(totals.ready), costCell(totals.cost)];
+  return [name, totals.made.toLocaleString("en-GB"), failed.toLocaleString("en-GB"), transferredCount(totals.transfers).toLocaleString("en-GB"), totals.boxHours.toLocaleString("en-GB", { maximumFractionDigits: 1, minimumFractionDigits: 1 }), totals.peak === null ? "not kept" : String(totals.peak), readyCell(totals.ready), costCell(totals.cost)];
 }
 
 function table(rows: readonly string[][]): string[] {
@@ -292,6 +293,11 @@ function originsLine(totals: StatsTotals): string | null {
   if (!from.length) return null;
   const words: Readonly<Record<BoxOrigin, string>> = { cold: "new", spare: "from a spare", warm: "from a warm pool", fork: "forked" };
   return `Of the ${totals.made.toLocaleString("en-GB")} made: ${from.map(([origin, count]) => `${count.toLocaleString("en-GB")} ${words[origin]}`).join(", ")}.`;
+}
+
+function transfersLine(totals: StatsTotals): string | null {
+  const parts = transferParts(totals.transfers);
+  return parts.length ? `Of the ${transferredCount(totals.transfers).toLocaleString("en-GB")} transferred: ${parts.join(", ")}.` : null;
 }
 
 function joinedNames(names: readonly string[]): string {
@@ -328,8 +334,7 @@ export function statsText(report: StatsReport): string {
     }
     rows.push(cells("Total", stats.totals), cells("All time", stats.allTime));
     lines.push("", HOLDER_TITLES[holder], ...table(rows));
-    const origins = originsLine(stats.totals);
-    if (origins) lines.push(origins);
+    lines.push(...[originsLine(stats.totals), transfersLine(stats.totals)].filter((line): line is string => line !== null));
   }
   if (!shown.length) lines.push("", "No boxes were made or ran in these dates.");
   lines.push(...notSharedTable(report));
@@ -359,6 +364,8 @@ function historyLines(report: StatsReport): string[] {
   if (startsAt === null) return ["There is no history yet: no box has been made since box stats began."];
   const lines = [`History starts on ${longDay(civilOf(Date.parse(startsAt), report.timeZone))}.`];
   if (completeFrom !== null) lines.push(`Counts are complete from ${longDay(civilOf(Date.parse(completeFrom), report.timeZone))}. Boxes released before then are not counted.`);
+  const notKnown = report.group && report.holders.some((holder) => (holder.groups ?? []).some((group) => group.key === null)) ? notKnownWords(report.group, completeFrom === null ? null : longDay(civilOf(Date.parse(completeFrom), report.timeZone))) : null;
+  if (notKnown) lines.push(notKnown);
   const livesDay = livesFrom !== null ? parseDayKey(livesFrom) : null;
   if (livesDay && livesFrom! > dayKey(civilOf(Date.parse(startsAt), report.timeZone))) {
     lines.push(`Before ${longDay(livesDay)}, box stats are kept by month only: days, weeks, threads, models and most at once with a filter or group start then. A month kept that way counts only when the dates take in all of it.`);

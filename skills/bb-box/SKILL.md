@@ -670,7 +670,7 @@ agent mostly needs:
 - `bb plugin logs bb-box`, which says why each box was released, and how long
   each step of joining BB took.
 - `bb box stats`, which says how boxes were used over time: boxes made,
-  failures, box hours, the most running at once, the median time to ready
+  failures, transfers, box hours, the most running at once, the median time to ready
   and the estimated cost, for thread boxes, your machines and spares apart.
   Cost is before VAT, one figure per currency, never added across
   currencies, and only for boat.dev, Namespace and Hetzner Cloud. Hours
@@ -683,7 +683,11 @@ agent mostly needs:
   to `--until`, so a week, month or year they cut short counts only its days
   inside them. JSON periods have a `start` and an `end`. A box counts as made
   for the thread or holder that made or claimed it: a transfer is not a made
-  for the new holder. Acquires refused before a box was recorded are not
+  for the new holder. A transfer counts once, for the holder, thread and
+  project that gave the box, as `threadToThread`, `threadToMachines` or
+  `machinesToThread` in each `transfers`. "Not known" in a group by OS,
+  kind, backend or size is boxes from before counts became complete whose
+  value was not recorded. Acquires refused before a box was recorded are not
   counted. A backend, OS or project it does not know is refused, with the
   names it knows. The text leaves out empty periods and holders. The JSON
   keeps them, and with `--group` gives each holder's totals by group over

@@ -38,6 +38,7 @@ function totals(patch: Partial<StatsTotals> = {}): StatsTotals {
     made: 0,
     from: { cold: 0, spare: 0, warm: 0, fork: 0 },
     failed: { acquires: 0, starts: 0, releases: 0 },
+    transfers: { threadToThread: 0, threadToMachines: 0, machinesToThread: 0 },
     boxHours: 0,
     backfilledHours: 0,
     unpricedHours: 0,
@@ -67,6 +68,7 @@ const THREAD_TOTALS = totals({
   made: 5,
   from: { cold: 3, spare: 2, warm: 0, fork: 0 },
   failed: { acquires: 1, starts: 0, releases: 0 },
+  transfers: { threadToThread: 2, threadToMachines: 1, machinesToThread: 0 },
   boxHours: 7.5,
   peak: 3,
   ready: { cold: { count: 3, medianSeconds: 48, p90Seconds: 60 }, spare: { count: 2, medianSeconds: 0.036, p90Seconds: 0.04 } },
@@ -81,7 +83,7 @@ function holder(name: Holder, holderTotals: StatsTotals, periods: StatsPeriod[],
 function answer(ask: StatsAsk, patch: Partial<StatsAnswer> = {}): StatsAnswer {
   const quietPeriods = DAYS.map((day) => ({ start: day, end: day, totals: totals(), groups: [] }));
   const tableGroups: Record<string, StatsGroupRow[]> = {
-    os: [group("linux", "Linux", { made: 4, boxHours: 7, peak: 2, ready: { cold: { count: 2, medianSeconds: 48, p90Seconds: 60 } } }), group("macos", "macOS", { made: 1, boxHours: 0.5, peak: 1 })],
+    os: [group("linux", "Linux", { made: 4, boxHours: 7, peak: 2, ready: { cold: { count: 2, medianSeconds: 48, p90Seconds: 60 } }, transfers: { threadToThread: 2, threadToMachines: 0, machinesToThread: 0 } }), group("macos", "macOS", { made: 1, boxHours: 0.5, peak: 1 })],
     backend: [group("docker-1", "Docker on build-1", { made: 5, boxHours: 7.5, peak: 3, failed: { acquires: 1, starts: 0, releases: 0 } })],
   };
   return {
@@ -150,6 +152,7 @@ test("the Boxes page opens Stats at its route, with the thread boxes' totals as 
   expect(figure("Most at once")).toBe("Most at once3Running at the same moment");
   expect(figure("Median time to ready")).toBe("Median time to ready48 sNew boxes. 36 ms from a spare");
   expect(figure("Failed")).toBe("Failed11 acquire");
+  expect(figure("Transferred")).toBe("Transferred32 to another thread, 1 to your machines");
   expect(screen.queryByRole("region", { name: "Estimated cost" })).toBeNull();
   expect(document.querySelector("[data-history-line]")!.textContent).toBe(
     "History starts on 2 September 2026. Counts are complete from 20 November 2026. Boxes released before then are not counted. Acquires refused before a box was made are not counted. Days are in UTC.",
@@ -172,6 +175,7 @@ test("Thread boxes, Your machines and Spares switch the totals without asking ag
   const before = asked.length;
   fireEvent.click(screen.getByRole("radio", { name: "Your machines" }));
   expect(figure("Box hours")).toBe("Box hours72hoursTime boxes ran");
+  expect(figure("Transferred")).toBe("Transferred0None handed on");
   fireEvent.click(screen.getByRole("radio", { name: "Spares" }));
   expect(screen.getByText("No spare was made or ran in the last 30 days.")).toBeTruthy();
   expect(screen.queryByRole("region", { name: "Boxes made" })).toBeNull();
@@ -220,15 +224,39 @@ test("the table by group gives the same figures for each group, and Group by ask
   const rows = () => within(screen.getByRole("table")).getAllByRole("row").map((row) => Array.from(row.querySelectorAll("th, td")).map((cell) => cell.textContent));
   expect(screen.getByRole("heading", { name: "By OS" })).toBeTruthy();
   expect(rows()).toEqual([
-    ["OS", "Made", "Box hours", "Most at once", "Median ready", "Failed"],
-    ["Linux", "Made 4", "Box hours 7", "Most at once 2", "Median ready 48 s", "Failed 0"],
-    ["macOS", "Made 1", "Box hours 0.5", "Most at once 1", "Median ready -", "Failed 0"],
+    ["OS", "Made", "Box hours", "Most at once", "Median ready", "Failed", "Transferred"],
+    ["Linux", "Made 4", "Box hours 7", "Most at once 2", "Median ready 48 s", "Failed 0", "Transferred 2"],
+    ["macOS", "Made 1", "Box hours 0.5", "Most at once 1", "Median ready -", "Failed 0", "Transferred 0"],
   ]);
   expect(table).toBeTruthy();
   await choose("Group by", "Backend");
   await waitFor(() => expect(asked.at(-1)).toEqual({ by: "day", group: "backend" }));
-  await waitFor(() => expect(rows()[1]).toEqual(["Docker on build-1", "Made 5", "Box hours 7.5", "Most at once 3", "Median ready -", "Failed 1"]));
+  await waitFor(() => expect(rows()[1]).toEqual(["Docker on build-1", "Made 5", "Box hours 7.5", "Most at once 3", "Median ready -", "Failed 1", "Transferred 0"]));
   expect(screen.getByRole("heading", { name: "By backend" })).toBeTruthy();
+});
+
+test("under a table with a Not known row by OS, kind, backend or size, a line says what Not known means, from when counts became complete (#1604)", async () => {
+  page((ask) => answer(ask));
+  await screen.findByRole("table");
+  expect(document.querySelector("[data-not-known]")).toBeNull();
+  fireEvent.click(screen.getByRole("radio", { name: "Your machines" }));
+  await waitFor(() => expect(document.querySelector("[data-not-known]")?.textContent).toBe('"Not known" counts boxes from before 20 November 2026 whose OS was not recorded.'));
+  await choose("Group by", "Size");
+  await waitFor(() => expect(document.querySelector("[data-not-known]")?.textContent).toBe('"Not known" counts boxes from before 20 November 2026 whose size was not recorded.'));
+  await choose("Group by", "Project");
+  await waitFor(() => expect(screen.getByRole("heading", { name: "By project" })).toBeTruthy());
+  expect(document.querySelector("[data-not-known]")).toBeNull();
+});
+
+test("a holder whose only figure is a transfer shows its figures, not the empty line (#1604)", async () => {
+  page((ask) => {
+    const plain = answer(ask);
+    const handedOn = totals({ peak: null, transfers: { threadToThread: 0, threadToMachines: 0, machinesToThread: 1 } });
+    return { ...plain, holders: plain.holders.map((each) => (each.holder === "machines" ? { ...each, totals: handedOn } : each)) };
+  });
+  await screen.findByRole("region", { name: "Boxes made" });
+  fireEvent.click(screen.getByRole("radio", { name: "Your machines" }));
+  expect(figure("Transferred")).toBe("Transferred11 to a thread");
 });
 
 test("estimated cost shows as a figure, a column and a line only when the stats JSON has a cost (115)", async () => {

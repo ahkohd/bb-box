@@ -2,6 +2,7 @@ import type { BoxOrigin, BoxFacts, BoxPrice, FactSize, Power } from "./box-log.t
 import { SPARES, type BoxRecord, type BoxState } from "./boxes.ts";
 import type { SnapshotRecord } from "./snapshot.ts";
 import type { DayCharge, Money, MonthCharge } from "./box-cost.ts";
+import type { TransferCounts, TransferWay } from "./stats-figures.ts";
 
 export type Holder = "threads" | "machines" | "spares";
 
@@ -103,10 +104,20 @@ export interface BoxFailure {
   readonly kind: FailureKind;
 }
 
+export interface BoxTransfer {
+  readonly box: string;
+  readonly holder: Holder;
+  readonly thread: string;
+  readonly project: string | null;
+  readonly at: number;
+  readonly way: TransferWay;
+}
+
 export interface LivesRead {
   readonly lives: BoxLife[];
   readonly spans: BoxSpan[];
   readonly failures: BoxFailure[];
+  readonly transfers: BoxTransfer[];
 }
 
 export const FAILED_COUNT: Readonly<Record<FailureKind, "acquires" | "starts" | "releases">> = {
@@ -144,6 +155,7 @@ export interface MonthTotals {
   readonly made: number;
   readonly from: Readonly<Record<BoxOrigin, number>>;
   readonly failed: { readonly acquires: number; readonly starts: number; readonly releases: number };
+  readonly transfers: TransferCounts;
   readonly boxMs: number;
   readonly backfilledMs: number;
   readonly ready: ReadyBins;

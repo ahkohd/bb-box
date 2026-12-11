@@ -1,6 +1,7 @@
 import { BOX_ORIGINS, type BoxOrigin, type FactSize } from "./box-log.ts";
 import { emptyBins, mostAtOnce, sizeKey } from "./box-months.ts";
-import { FAILED_COUNT, failuresOf, madeEntries, readyBin, READY_BIN_SECONDS, type BoxFailure, type BoxLife, type BoxSpan, type Holder, type MadeEntry, type MonthRow, type StatsData } from "./box-stats.ts";
+import { FAILED_COUNT, failuresOf, madeEntries, readyBin, READY_BIN_SECONDS, type BoxFailure, type BoxLife, type BoxSpan, type BoxTransfer, type Holder, type MadeEntry, type MonthRow, type StatsData } from "./box-stats.ts";
+import { NOT_KNOWN, noTransfers, TRANSFER_WAYS, type TransferCounts, type TransferWay } from "./stats-figures.ts";
 import { addDays, civilOf, dayKey, nextPeriod, parseMonthKey, periodOf, startOfCivil, type CivilDate, type PeriodUnit } from "./calendar.ts";
 import { addCost, addMoney, addPricedPiece, billedWhile, DayShares, moneyList, newCostTally, type CostTally } from "./box-cost.ts";
 
@@ -35,6 +36,7 @@ export interface StatsTotals {
   readonly made: number;
   readonly from: Readonly<Record<BoxOrigin, number>>;
   readonly failed: { readonly acquires: number; readonly starts: number; readonly releases: number };
+  readonly transfers: TransferCounts;
   readonly boxHours: number;
   readonly backfilledHours: number;
   readonly unpricedHours: number;
@@ -122,8 +124,6 @@ export interface StatsLabels {
   readonly size?: (size: FactSize) => string;
 }
 
-export const NOT_KNOWN = "Not known";
-
 interface Span {
   readonly start: number;
   readonly end: number;
@@ -133,6 +133,7 @@ interface Tally {
   made: number;
   from: Record<BoxOrigin, number>;
   failed: { acquires: number; starts: number; releases: number };
+  transfers: Record<TransferWay, number>;
   boxMs: number;
   backfilledMs: number;
   readyMs: Partial<Record<BoxOrigin, number[]>>;
@@ -148,6 +149,7 @@ function newTally(): Tally {
     made: 0,
     from: Object.fromEntries(BOX_ORIGINS.map((origin) => [origin, 0])) as Record<BoxOrigin, number>,
     failed: { acquires: 0, starts: 0, releases: 0 },
+    transfers: noTransfers(),
     boxMs: 0,
     backfilledMs: 0,
     readyMs: {},
@@ -204,6 +206,7 @@ function totalsOf(tally: Tally): StatsTotals {
     made: tally.made,
     from: tally.from,
     failed: tally.failed,
+    transfers: tally.transfers,
     boxHours: round(tally.boxMs / HOUR_MS, 2),
     backfilledHours: round(tally.backfilledMs / HOUR_MS, 2),
     unpricedHours: round(tally.cost.unpricedMs / HOUR_MS, 2),
@@ -218,6 +221,7 @@ interface Items {
   readonly entries: { readonly entry: MadeEntry; readonly keyed: Keyed }[];
   readonly spans: { readonly span: BoxSpan; readonly keyed: Keyed; readonly end: number }[];
   readonly failures: { readonly failure: BoxFailure; readonly keyed: Keyed }[];
+  readonly transfers: { readonly transfer: BoxTransfer; readonly keyed: Keyed }[];
 }
 
 interface Window {
@@ -321,6 +325,7 @@ function addMonth(tally: Tally, row: MonthRow, peaksKept: boolean, peak: number 
   tally.failed.acquires += row.failed.acquires;
   tally.failed.starts += row.failed.starts;
   tally.failed.releases += row.failed.releases;
+  for (const way of TRANSFER_WAYS) tally.transfers[way] += row.transfers[way];
   tally.boxMs += row.boxMs;
   tally.backfilledMs += row.backfilledMs;
   addCost(tally.cost, { money: row.cost, unpricedMs: row.unpricedMs, notBilledMs: row.notBilledMs });
@@ -363,12 +368,18 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
       return life ? [{ failure, keyed: heldKeyed(life, failure) }] : [];
     })
     .filter(({ keyed }) => matches(keyed, query.filters));
+  const transfers = data.transfers
+    .flatMap((transfer) => {
+      const life = lifeOf.get(transfer.box);
+      return life && transfer.at >= (life.foldedTo ?? -Infinity) ? [{ transfer, keyed: heldKeyed(life, transfer) }] : [];
+    })
+    .filter(({ keyed }) => matches(keyed, query.filters));
   const shares = new DayShares(
     data.charges,
     data.spans.map((span) => ({ backend: lifeOf.get(span.box)?.backend ?? null, start: span.start, end: span.end ?? now, running: span.running })),
   );
-  const all: Items = { entries, spans, failures };
-  const inWindow: Items[] = windows.map(() => ({ entries: [], spans: [], failures: [] }));
+  const all: Items = { entries, spans, failures, transfers };
+  const inWindow: Items[] = windows.map(() => ({ entries: [], spans: [], failures: [], transfers: [] }));
   const windowAt = (at: number): number => {
     let low = 0;
     let high = windows.length - 1;
@@ -390,6 +401,10 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
     const index = windowAt(item.failure.at);
     if (index >= 0) inWindow[index]!.failures.push(item);
   }
+  for (const item of transfers) {
+    const index = windowAt(item.transfer.at);
+    if (index >= 0) inWindow[index]!.transfers.push(item);
+  }
   for (const item of spans) {
     for (let index = Math.max(0, windowAt(item.span.start)); index < windows.length && windows[index]!.start < Math.min(item.end, now); index++) {
       if (windows[index]!.end > item.span.start) inWindow[index]!.spans.push(item);
@@ -410,6 +425,9 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
     for (const { failure, keyed } of items.failures) {
       if ((holder === null || failure.holder === holder) && failure.at >= start && failure.at < end && inGroup(keyed)) tally.failed[FAILED_COUNT[failure.kind]]++;
     }
+    for (const { transfer, keyed } of items.transfers) {
+      if ((holder === null || transfer.holder === holder) && transfer.at >= start && transfer.at < end && inGroup(keyed)) tally.transfers[transfer.way]++;
+    }
     const months = data.months.filter((row) => monthsIn(row.month) && (holder === null || row.holder === holder) && matches(monthKeyed(row), query.filters));
     const groupedMonths = group === undefined ? months : ONLY_IN_LIVES.has(query.group!) ? (group === null ? months : []) : months.filter((row) => groupKey(monthKeyed(row), query.group!) === group);
     for (const row of groupedMonths) addMonth(tally, row, monthPeaks, undefined);
@@ -427,6 +445,7 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
     for (const { entry, keyed } of items.entries) if (entry.holder === holder) keys.set(groupKey(keyed, group), keyed);
     for (const { span, keyed } of items.spans) if (span.holder === holder) keys.set(groupKey(keyed, group), keyed);
     for (const { failure, keyed } of items.failures) if (failure.holder === holder) keys.set(groupKey(keyed, group), keyed);
+    for (const { transfer, keyed } of items.transfers) if (transfer.holder === holder) keys.set(groupKey(keyed, group), keyed);
     for (const row of data.months) if (row.holder === holder && monthsIn(row.month) && matches(monthKeyed(row), query.filters)) keys.set(ONLY_IN_LIVES.has(group) ? null : groupKey(monthKeyed(row), group), monthKeyed(row));
     return [...keys]
       .map(([key, keyed]) => ({ key, label: labelOf(group, key, keyed, labels), totals: totalsOf(tallyFor(items, holder, window.start, window.end, monthsIn, key)) }))
@@ -439,6 +458,7 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
     entries: entries.filter(({ entry }) => entry.at >= range.start && entry.at < range.end),
     spans: spans.filter(({ span, end }) => span.start < Math.min(range.end, now) && end > range.start),
     failures: failures.filter(({ failure }) => failure.at >= range.start && failure.at < range.end),
+    transfers: transfers.filter(({ transfer }) => transfer.at >= range.start && transfer.at < range.end),
   };
   const holders: HolderStats[] = HOLDERS.map((holder) => {
     const periods = windows.map((window, index) => {

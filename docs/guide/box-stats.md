@@ -1,6 +1,6 @@
 # Box stats
 
-Box stats say how you used boxes over time: how many you made, how many failed, how long they ran, how many ran at once, how fast they were ready and about what they cost. They count released boxes too.
+Box stats say how you used boxes over time: how many you made, how many failed, how many were transferred, how long they ran, how many ran at once, how fast they were ready and about what they cost. They count released boxes too.
 
 Run `bb box stats` from a terminal or a thread, or open Stats on the Boxes page. The panel shows the same numbers.
 
@@ -11,10 +11,11 @@ Open **Boxes** in BB's sidebar, then **Stats**. From the Box panel, choose **Box
 - **Day**, **Month** and **Year** show the last 30 days, the last 12 months or every year since history starts.
 - **Backend**, **OS** and **Project** keep only those boxes.
 - **Thread boxes**, **Your machines** and **Spares** choose whose boxes the figures, the chart and the table count.
-- The figures give boxes made, box hours, the most running at once, the median time to ready and what failed. Estimated cost shows when a backend you use bills.
+- The figures give boxes made, box hours, the most running at once, the median time to ready, what failed and the boxes transferred. Estimated cost shows when a backend you use bills.
 - The chart shows boxes made or box hours over time, each bar split by OS. Point at a bar, or tab to the chart and use the arrow keys, to read its numbers.
 - The table gives the same figures for each OS, or for each kind, backend, project, size, thread or model with **Group by**.
 - The line under the chart says where history starts and what is not counted.
+- Where the table has a "Not known" row by OS, kind, backend or size, a line under it says what it holds: boxes from before counts became complete whose OS, kind, backend or size was not recorded.
 
 ## What it shows
 
@@ -28,12 +29,15 @@ Holders are never added together. A spare a thread claims ends its time as a spa
 
 A box counts as made, with its time to ready, for the holder, thread and project it was made for, or that claimed it from a spare. A box moved to another thread or to your machines is not made again: the new holder gets only its box hours from the move.
 
+A transfer counts once, for the holder, thread and project that gave the box, on the day it happened. So Thread boxes count transfers from a thread to another thread and from a thread to your machines, and Your machines count transfers from your machines to a thread. Grouped by thread, a thread that handed boxes on shows them. The backend and OS filters and groups go by the box. A thread claiming a spare is not a transfer: it counts as made from a spare.
+
 Each table has a row for each day, week, month or year, then a total for the dates you asked for and an all-time total. The text leaves out days, weeks, months or years with no boxes, and holders with none in those dates, and a line says so. Each row gives:
 
 | Column | What it means |
 | --- | --- |
 | Made | Boxes made, failed acquires included. An acquire refused before a box was recorded, such as when no backend had room, is not counted |
 | Failed | Acquires, starts and releases that failed |
+| Transferred | Boxes this holder handed to a thread or to your machines. A line under the table splits them by where they went |
 | Box hours | Hours boxes ran |
 | Most at once | The most boxes running at the same moment |
 | Median ready (new, spare) | The median time to ready of new boxes, then of boxes claimed from a spare |
@@ -86,7 +90,7 @@ bb box stats --backend "Docker on build-1" --project "My project"
 - `--group` splits each row by OS, kind, backend, project, size, thread or the asking agent's model. Threads are shown by their titles, and your machines as "Your machines".
 - `--backend`, `--os` and `--project` keep only those boxes. Give a backend by the name box stats print for it, or its ID, and a project by its name or ID. A name box stats do not know is refused, and the error lists the names they know, so you can type it again. A name two backends share, such as "Namespace", is refused too, and the error lists the name stats print and the ID of each.
 - Box stats name a backend as its boxes and `bb box kinds` do, such as "Proxmox LXC on build-1". Where two backends have the same name, such as two Namespace accounts, each is followed by the part of its ID after the colon, such as "Namespace (a)" for `namespace:a`. Where that part does not tell them apart, each is followed by its whole ID. This holds in the tables, the cost lines, the JSON and the panel's filters. `--backend` takes that name and the ID.
-- `--json` gives the numbers for scripts, with every period, empty ones too. With `--group`, each holder also has `groups`: the totals of each group over all the dates. `choices` lists the backends, OSes and projects box stats know, with their IDs and names, which the panel's filters offer. Each period has a `start` and an `end`, the first and last days it covers. The JSON keeps the IDs of backends, projects and threads, with their names beside them: `label` on each group, and `filterLabels` for the filters. The [command-line reference](../reference/cli.md#bb-box-stats) lists every option.
+- `--json` gives the numbers for scripts, with every period, empty ones too. With `--group`, each holder also has `groups`: the totals of each group over all the dates. `choices` lists the backends, OSes and projects box stats know, with their IDs and names, which the panel's filters offer. Each period has a `start` and an `end`, the first and last days it covers. Each `totals` has `transfers`, with the count of each kind: `threadToThread`, `threadToMachines` and `machinesToThread`. The JSON keeps the IDs of backends, projects and threads, with their names beside them: `label` on each group, and `filterLabels` for the filters. The [command-line reference](../reference/cli.md#bb-box-stats) lists every option.
 
 ## Where history starts
 
@@ -101,11 +105,21 @@ A box that had already gone when box stats began has no backend in its record. E
 - a backend in your settings is not fully set up, or its settings are wrong: no box of that type, such as any Namespace box, gets a backend until you fix it
 - the name its backend gives boxes has changed, such as a Docker host renamed in BB: its events carry the old name, which no backend gives now
 
-`bb box doctor`'s "Box stats" line says how many box lives and box hours of the last 30 days are under "Not known", and says nothing when none are.
+Such a box has no OS or kind in its record either. Each sweep fills them from what is known, and never guesses:
+
+- an event that names the box's kind gives the kind, and the kind gives the OS
+- a backend type whose kinds all have one OS, such as Docker, Proxmox LXC and microsandbox, all Linux, gives that OS
+- a backend type that makes several OSes, such as Proxmox QEMU, Tart and the SSH host pool, gives none, so with no event naming the kind, the OS and kind stay "Not known"
+
+This reaches the boxes box stats already hold, and the months kept as totals, with no new backfill.
+
+Grouped by OS, kind, backend or size, the output says what "Not known" holds: boxes from before counts became complete whose OS, kind, backend or size was not recorded.
+
+`bb box doctor`'s "Box stats" line says how many box lives and box hours of the last 30 days have no known backend, and how many have no known OS, and says nothing when none have.
 
 ## How long the detail is kept
 
-Box stats keep each box for about 400 days after it ends, up to about 19,000 boxes. After that, whole calendar months are kept as month totals: boxes made, failures, hours, times to ready, cost and the most running at once for each holder.
+Box stats keep each box for about 400 days after it ends, up to about 19,000 boxes. After that, whole calendar months are kept as month totals: boxes made, failures, transfers, hours, times to ready, cost and the most running at once for each holder.
 
 Before the date the output gives, you can see months and years only. Days and weeks, groups by thread or model, and the most at once with a filter or a group are not kept there, and the output says so. A month kept as a total counts only when the dates you ask for take in all of it.
 
