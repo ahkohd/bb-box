@@ -1239,7 +1239,9 @@ time without its tools.
 
 **Until then.** bb-box waits only 5 s for running commands at a reload. A
 command still running then goes on in its box as a job, and the agent gets
-the job's ID for `box_job`.
+the job's ID for `box_job`. While an image run or a single image build goes
+on, the reload can take up to 5 s more: bb-box stops it and waits for it to
+release its image lock or record while its storage still answers.
 
 ## 32. Give live agent sessions a plugin's tools back after it reloads
 

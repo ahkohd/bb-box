@@ -1349,6 +1349,8 @@ export interface ImageBuild {
   readonly current: boolean;
 }
 
+export const ALREADY_REMOVED = "already removed";
+
 /**
  * A backend's image operations (049). A build runs in a box from a build:
  * the kind's current one for a refresh. The box is captured as a new build,
@@ -1368,7 +1370,7 @@ export interface BackendImages {
   /** Puts `build` in `current`'s place, under its reference, so boxes of the kind start from it. `build` itself goes. */
   replace(build: ImageBuild, current: ImageBuild, signal: AbortSignal): Promise<ImageBuild>;
   /** Removes an image box or a build that is not current. */
-  remove(ref: string, signal?: AbortSignal): Promise<void>;
+  remove(ref: string, signal?: AbortSignal): Promise<typeof ALREADY_REMOVED | void>;
   /**
    * Builds a new build of a standard image from `setup`, a copy of the
    * plugin's setup/ with the versions a rebuild takes, without a box: for a

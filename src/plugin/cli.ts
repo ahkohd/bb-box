@@ -14,6 +14,7 @@ import { LIVE_CHECKS_VARIABLE, type ReplyDrops } from "./live-checks.ts";
 import { PRESETS } from "../core/sizes.ts";
 import { SHARED_MACOS_WORDS } from "../core/device-host.ts";
 import { BUILD_FREE_GB } from "./docker-images.ts";
+import { singleBuildText } from "./images.ts";
 import type { BbBox } from "./setup.ts";
 import { adminText, boxDetail, historyText, transferWords, TO_YOUR_MACHINES, joinAgainWords, dockerText, kindResizeText, kindSnapshotText, resizeText, boxLine, configText, doctorText, idleWords, imageLine, ownImageLines, movedText, problemsText, startingWords, tryText, userspaceFixLine, versionsText } from "./views.ts";
 import { listensOnEveryAddress, reachableUrl, setupDocker, type ListenOffer } from "./setup-docker.ts";
@@ -62,6 +63,7 @@ function providersOf(text: string): string | string[] {
   return names.length === 1 ? names[0]! : names;
 }
 const CLI_JOIN_WAIT_MS = 2 * 60_000;
+const REFRESH_COMMAND_ENDED = `The command ended. The run goes on unless ${PRODUCT} stopped or reloaded too, which stops the run, and bb box images list shows its results.`;
 const boxPositional = [{ name: "box", description: "The box's name or ID.", required: true }] as const;
 const machineOption = { machine: { type: "boolean", description: "The box is one of your machines, from bb box machines, not a thread's." } } as const;
 
@@ -668,7 +670,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
         }),
         "images refresh": cliCommand({
           summary:
-            "Rebuild the standard images that are due (049), one at a time, most needed first, and start none after the time limit. A BB script automation runs it each night. It ends with a line per image, and exits 1 if one failed. Should this command end first, the run goes on.",
+            `Rebuild the standard images that are due (049), one at a time, most needed first, and start none after the time limit. A BB script automation runs it each night. It ends with a line per image, and exits 1 if one failed. Should this command end first, the run goes on, unless ${PRODUCT} stopped or reloaded.`,
           options: {
             pinned: { type: "boolean", description: "Build from the repository's pins alone." },
             hours: { type: "string", description: "Start no image after this many hours: 4 by default." },
@@ -680,7 +682,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const run = app.imageJobs.refreshAll({ pinned: !!options.pinned, limitMs: hours * 60 * 60_000 });
               const result = await new Promise<Awaited<typeof run>>((resolve, reject) => {
                 run.then(resolve, reject);
-                ctx.signal?.addEventListener("abort", () => reject(new Error("The command ended; the run goes on, and bb box images list shows its results.")), { once: true });
+                ctx.signal?.addEventListener("abort", () => reject(new Error(REFRESH_COMMAND_ENDED)), { once: true });
               });
               const text = result.lines.map((line) => `${line.name}: ${line.outcome}, ${line.detail}`).join("\n") || "No image is due.";
               return { exitCode: result.ok ? 0 : 1, stdout: `${text}\n` };
@@ -693,12 +695,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           run: ({ positionals, options }, ctx) =>
             guard("Building the image", async () => {
               const result = await app.imageJobs.build(positionals.image, { pinned: !!options.pinned, try: !!options.try, signal: ctx.signal ?? new AbortController().signal });
-              const lines = [
-                `${result.ok ? "ok" : "FAILED"} in ${result.seconds} s${result.build ? `: ${positionals.image} is now ${result.build.build}` : ""}`,
-                ...result.checks.map((check) => `${check.ok ? "ok  " : "FAIL"} ${check.name}: ${check.detail}`),
-                ...(result.reason ? [result.reason, "", ...result.output.slice(-20)] : []),
-              ];
-              return { exitCode: result.ok ? 0 : 1, stdout: `${lines.join("\n")}\n` };
+              return { exitCode: result.ok ? 0 : 1, stdout: `${singleBuildText(positionals.image, result)}\n` };
             }),
         }),
         "images versions": cliCommand({

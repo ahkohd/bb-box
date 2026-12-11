@@ -6,7 +6,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { cn } from "@/lib/utils";
 import type { ImageBake, ImageConfig } from "../core/document.ts";
 import type { ConfigState } from "../plugin/configuration.ts";
-import type { Contract, ImageFailure, ImagesStatus } from "../plugin/contract.ts";
+import type { Contract, ImageFailure, ImageLockStatus, ImagesStatus } from "../plugin/contract.ts";
 import type { RunProgress } from "../plugin/images.ts";
 import type { ImageOptionView } from "../plugin/views.ts";
 import { ago } from "./box-words.ts";
@@ -20,7 +20,7 @@ import { backendLabel, hostChip, kindName, plural, type StatusItem } from "./set
 import { refusedInstant } from "./settings-saving.tsx";
 
 export type StandardImage = ImagesStatus["images"][number];
-type ImagesProgress = Pick<ImagesStatus, "progress" | "running" | "failures">;
+type ImagesProgress = Pick<ImagesStatus, "progress" | "running" | "lock" | "failures">;
 
 export const BAKE_WORDS: Readonly<Record<ImageBake, string>> = {
   auto: "Built when used often",
@@ -35,6 +35,7 @@ const RUN_COUNT_WORDS: Readonly<Record<RunImage["state"], string>> = {
   refreshing: "rebuilding",
   refreshed: "rebuilt",
   failed: "failed",
+  stopped: "stopped",
   waiting: "waited for room",
   skipped: "skipped",
   "not started": "not started",
@@ -207,7 +208,7 @@ function lastRunWords(progress: RunProgress | null, now: number): string | null 
   if (isRunning(progress)) return "A rebuild is going on.";
   const counts = new Map<RunImage["state"], number>();
   for (const image of progress.images) counts.set(image.state, (counts.get(image.state) ?? 0) + 1);
-  const parts = (["refreshed", "waiting", "failed", "skipped", "not started"] as const).filter((each) => counts.get(each)).map((each) => `${counts.get(each)} ${RUN_COUNT_WORDS[each]}`);
+  const parts = (["refreshed", "waiting", "failed", "stopped", "skipped", "not started"] as const).filter((each) => counts.get(each)).map((each) => `${counts.get(each)} ${RUN_COUNT_WORDS[each]}`);
   const ended = `The last rebuild ended ${ago(progress.ended ?? now, now)}`;
   return parts.length ? `${ended}: ${parts.join(", ")}.` : `${ended}, with nothing to rebuild.`;
 }
@@ -230,6 +231,7 @@ interface StandardImagesData {
   readonly list: readonly StandardImage[] | null;
   readonly problem: string | null;
   readonly progress: RunProgress | null;
+  readonly lock: ImageLockStatus | null;
   readonly rows: readonly StandardRow[];
   readonly askAgain: () => void;
 }
@@ -257,7 +259,7 @@ function useStandardImages(): StandardImagesData {
       current = false;
     };
   }, [rpc, ended, asked]);
-  return { list, problem, progress, rows: list ? standardRows(list, progress) : [], askAgain: () => setAsked((count) => count + 1) };
+  return { list, problem, progress, lock: live?.lock ?? null, rows: list ? standardRows(list, progress) : [], askAgain: () => setAsked((count) => count + 1) };
 }
 
 function dueIn(rows: readonly StandardRow[]): number {
@@ -287,8 +289,32 @@ function UpToDateFold({ rows, now, running, onStarted }: { rows: readonly Standa
   );
 }
 
+function ImageLockRow({ lock }: { lock: ImageLockStatus }) {
+  const ended = lock.status !== "ok";
+  return (
+    <div className="px-4 py-2.5" data-row-key="image-run-lock">
+      <p className="text-sm text-foreground">Image run lock</p>
+      {ended || lock.ownBuild ? (
+        <StateLine tone={ended ? "warn" : "busy"} words={lock.detail} className="mt-0.5 [&_span]:break-words" />
+      ) : (
+        <p className="mt-0.5 text-xs leading-snug break-words text-muted-foreground">{lock.detail}</p>
+      )}
+      {ended && lock.next ? <p className="mt-1 text-xs leading-snug text-subtle-foreground">{lock.next}</p> : null}
+    </div>
+  );
+}
+
+function CleanUpLeft({ progress }: { progress: RunProgress }) {
+  if (!progress.cleanUp) return null;
+  return (
+    <p className="px-4 py-2.5 text-xs leading-snug break-words text-muted-foreground" data-row-key="image-clean-up">
+      {isRunning(progress) ? "This rebuild" : "The last rebuild"} {progress.cleanUp}.
+    </p>
+  );
+}
+
 function StandardImages({ nightly }: { nightly: ReactNode }) {
-  const { list, problem, progress, rows, askAgain } = useStandardImages();
+  const { list, problem, progress, lock, rows, askAgain } = useStandardImages();
   const now = Date.now();
   const running = isRunning(progress);
   const due = dueIn(rows);
@@ -310,7 +336,9 @@ function StandardImages({ nightly }: { nightly: ReactNode }) {
             <StandardImageRow key={row.name} row={row} now={now} running={running} onStarted={askAgain} />
           ))}
           {upToDate.length ? <UpToDateFold rows={upToDate} now={now} running={running} onStarted={askAgain} /> : null}
+          {lock ? <ImageLockRow lock={lock} /> : null}
           {list !== null && rows.length ? <RebuildNow progress={progress} due={due} onStarted={askAgain} /> : null}
+          {progress ? <CleanUpLeft progress={progress} /> : null}
         </Rows>
       </Card>
     </Group>
