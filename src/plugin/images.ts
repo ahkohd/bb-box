@@ -8,7 +8,7 @@
  * BB update, the Linux images with BB's old app are refreshed within the
  * hour rather than at night (afterBbUpdate).
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { judgeImage, prepareDigest, type ImageFacts, type PinSet } from "../backends/images.ts";
 import type { Backend, BackendStorage, DoctorCheck, ImageBuild, OwnImage } from "../backends/types.ts";
 import type { PinArch, PinFamily } from "../backends/pin-files.ts";
@@ -24,8 +24,9 @@ const INTERVAL_DAYS = { linux: 7, android: 30, macos: 30, ios: 30, windows: 30 }
 export const RUN_LIMIT_MS = 4 * 60 * 60_000;
 /** The doctor warns when no run has ended for this long (049). */
 const NIGHTLY_WARN_DAYS = 8;
-/** A run's lock older than this is a run that died. */
-const LOCK_MS = 6 * 60 * 60_000;
+const LOCK_BEAT_MS = 60_000;
+const MISSED_BEATS_BEFORE_A_LOCK_COUNTS_AS_ENDED = 5;
+const LOCK_STALE_MS = MISSED_BEATS_BEFORE_A_LOCK_COUNTS_AS_ENDED * LOCK_BEAT_MS;
 const DAY_MS = 24 * 60 * 60_000;
 const DUE_EARLY_AS_A_NIGHTS_BUILD_ENDS_AFTER_ITS_RUN_STARTS_MS = 12 * 60 * 60_000;
 const STATE = "images/state/";
@@ -38,6 +39,30 @@ const BB_UPDATE = "images/bb-update";
  * and, with a look every few minutes, well within the hour.
  */
 export const BB_UPDATE_DELAY_MS = 15 * 60_000;
+
+interface ImageLock {
+  readonly at: number;
+  readonly owner?: string;
+  readonly beat?: number;
+  readonly only?: "bb-app";
+  readonly image?: string;
+}
+
+function utc(at: number): string {
+  return `${new Date(at).toISOString().slice(0, 19).replace("T", " ")} UTC`;
+}
+
+function lockRunWords(lock: ImageLock): string {
+  return lock.image ? `A rebuild of ${lock.image}` : lock.only === "bb-app" ? "A refresh after a BB update" : "A rebuild";
+}
+
+function lastBeat(lock: ImageLock): number {
+  return lock.beat ?? lock.at;
+}
+
+function instanceWords(lock: ImageLock, whose: "this" | "another" | "a stopped"): string {
+  return `${whose} instance of ${PRODUCT}${lock.owner ? `, ${lock.owner},` : ""}`;
+}
 
 /** A BB update bb-box noticed: the app's build, when it noticed, and when its refresh started. */
 interface BbUpdate {
@@ -201,6 +226,8 @@ export class ImageJobs {
   readonly #deps: ImageJobsDeps;
   #running: { readonly started: number; readonly done: Promise<RunResult>; readonly stop: AbortController; readonly only?: "bb-app" } | null = null;
   #progress: RunProgress | null = null;
+  readonly #instance = randomBytes(4).toString("hex");
+  #beat: ReturnType<typeof setInterval> | null = null;
 
   constructor(deps: ImageJobsDeps) {
     this.#deps = deps;
@@ -447,8 +474,44 @@ export class ImageJobs {
   }
 
   /** Stops a run: the image being refreshed fails, its old build stays, and no other starts. */
-  stop(): void {
+  async stop(): Promise<void> {
     this.#running?.stop.abort(new Error(`${PRODUCT} is stopping.`));
+    this.#stopBeat();
+    await this.#release();
+  }
+
+  #heldElsewhere(lock: ImageLock): boolean {
+    return lock.owner !== this.#instance && this.#now() - lastBeat(lock) < LOCK_STALE_MS;
+  }
+
+  #startBeat(): void {
+    const beat = setInterval(() => void this.#renew(beat), LOCK_BEAT_MS);
+    beat.unref?.();
+    this.#beat = beat;
+  }
+
+  #stopBeat(): void {
+    if (this.#beat) clearInterval(this.#beat);
+    this.#beat = null;
+  }
+
+  async #renew(beat: ReturnType<typeof setInterval>): Promise<void> {
+    try {
+      const lock = await this.#deps.storage.get<ImageLock>(LOCK);
+      if (lock?.owner !== this.#instance || this.#beat !== beat) return;
+      await this.#deps.storage.set(LOCK, { ...lock, beat: this.#now() } satisfies ImageLock);
+    } catch (error) {
+      this.#deps.log?.(`images: could not renew the image lock: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  async #release(): Promise<void> {
+    const lock = await this.#deps.storage.get<ImageLock>(LOCK);
+    if (lock?.owner === this.#instance) await this.#deps.storage.delete(LOCK);
+  }
+
+  #refusal(lock: ImageLock): string {
+    return `${lockRunWords(lock)} by ${instanceWords(lock, "another")} has held the image lock since ${utc(lock.at)}. It was last heard from at ${utc(lastBeat(lock))}, and counts as ended if it is not heard from by ${utc(lastBeat(lock) + LOCK_STALE_MS)}.`;
   }
 
   async #run(options: RunOptions, signal: AbortSignal): Promise<RunResult> {
@@ -457,11 +520,13 @@ export class ImageJobs {
       options.log?.(line);
       this.#deps.log?.(`images: ${line}`);
     };
-    const lock = await this.#deps.storage.get<{ at: number }>(LOCK);
-    if (lock && started - lock.at < LOCK_MS) {
-      return { ok: false, lines: [{ name: "images", outcome: "not started", detail: `Another run started at ${new Date(lock.at).toISOString()} and has not ended.` }], seconds: 0 };
+    const lock = await this.#deps.storage.get<ImageLock>(LOCK);
+    if (lock && this.#heldElsewhere(lock)) {
+      return { ok: false, lines: [{ name: "images", outcome: "not started", detail: this.#refusal(lock) }], seconds: 0 };
     }
-    await this.#deps.storage.set(LOCK, { at: started });
+    if (lock) say(`${lockRunWords(lock)} by ${instanceWords(lock, "a stopped")} held the image lock from ${utc(lock.at)}, and was last heard from at ${utc(lastBeat(lock))}. This run takes the lock.`);
+    await this.#deps.storage.set(LOCK, { at: started, owner: this.#instance, beat: started, ...(options.only ? { only: options.only } : {}), ...(options.image ? { image: options.image } : {}) } satisfies ImageLock);
+    this.#startBeat();
     const lines: RunLine[] = [];
     try {
       // Image boxes and refresh builds left by a run or a bake that did not end, while no bake makes any.
@@ -553,7 +618,8 @@ export class ImageJobs {
       if (this.#progress) this.#setProgress({ ...this.#progress, ended: this.#now() });
       return { ok, lines, seconds: Math.round((this.#now() - started) / 1000) };
     } finally {
-      await this.#deps.storage.delete(LOCK);
+      this.#stopBeat();
+      await this.#release().catch((error: unknown) => this.#deps.log?.(`images: could not release the image lock: ${error instanceof Error ? error.message : String(error)}`));
       // A run that threw ends too: what it did not reach did not start.
       const progress = this.#progress;
       if (progress && progress.ended === null) {
@@ -608,6 +674,19 @@ export class ImageJobs {
     });
   }
 
+  #lockCheck(lock: ImageLock): DoctorCheck {
+    const check = { id: "images.lock", name: "Image run lock" } as const;
+    const heard = `It was last heard from at ${utc(lastBeat(lock))}`;
+    if (lock.owner === this.#instance && this.#running) return { ...check, status: "ok", detail: `${lockRunWords(lock)} by ${instanceWords(lock, "this")} has held it since ${utc(lock.at)}.`, fix: null };
+    if (this.#heldElsewhere(lock)) return { ...check, status: "ok", detail: `${lockRunWords(lock)} by ${instanceWords(lock, "another")} has held it since ${utc(lock.at)}. ${heard}, so it still runs.`, fix: null };
+    return {
+      ...check,
+      status: "warn",
+      detail: `${lockRunWords(lock)} by ${instanceWords(lock, "a stopped")} has held it since ${utc(lock.at)}. ${heard}, so it ended without finishing. The next run starts at once and removes what it left.`,
+      fix: "Run bb box images refresh.",
+    };
+  }
+
   /** The doctor's checks (049): "Nightly rebuilds", and each image whose last rebuild failed or waits for room. */
   async checks(signal?: AbortSignal): Promise<DoctorCheck[]> {
     const views = await this.list(signal).catch(() => [] as ImageView[]);
@@ -639,6 +718,8 @@ export class ImageJobs {
         fix: null,
       });
     }
+    const lock = await this.#deps.storage.get<ImageLock>(LOCK);
+    if (lock) checks.push(this.#lockCheck(lock));
     for (const view of views) {
       if (!view.last || view.last.ok) continue;
       const when = new Date(view.last.at).toISOString().slice(0, 10);

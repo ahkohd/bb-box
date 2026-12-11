@@ -59,6 +59,7 @@ export const CHECKS = {
   },
   "images.nightly": { name: "Nightly rebuilds", from: ["bb-box"], what: "When bb box images refresh last ended. It warns when no run ended for 8 days." },
   "images.bb-update": { name: "Refresh after a BB update", from: ["bb-box"], what: "After a BB update, which Linux images have another build of BB's app than BB's server gives, and when their refresh starts. Only while Rebuild each night is on." },
+  "images.lock": { name: "Image run lock", from: ["bb-box"], what: "Which run of bb box images refresh holds the lock that lets one run at a time, since when, and which instance of BB Box runs it. It warns when that instance was not heard from for 5 minutes: its run ended without finishing, and the next run takes the lock at once." },
   "images.<backend>/<ref>": { name: "Rebuild of <backend>/<ref>", from: ["bb-box"], what: "A standard image whose last rebuild failed, or waits for room." },
   "images.bake.<image>.<backend>.<kind>": { name: "Build of <image> for <kind> on <backend>", from: ["bb-box"], what: "A project image whose last build failed. Its boxes run its script as they start meanwhile." },
   "device-hub.<box>": {

@@ -44,6 +44,8 @@ With **Rebuild each night** on, on the Images page of [settings](settings.md#ima
 - a Windows image is due after a month
 - a Linux or Android image is due when a file it is built from changes: any file in the guest folder its build copies, its backend's build script, or, for Docker and microsandbox, any file that `setup/docker/image-sources` lists. Hidden files count too. Only the `.DS_Store` and `._` files a Mac adds to a copy do not
 
+One run goes at a time. A run that starts while another goes on in the same BB Box joins it. Each run holds an image lock, which it renews every minute. When BB Box stops or reloads during a run, the run stops and the lock goes, so the next run starts at once. If BB Box ends without stopping, as when BB's server is killed, its lock counts as ended once it has not been renewed for 5 minutes. The next run then removes the build and trial boxes the ended run left. A run refused while another holds the lock says which run, since when, and when it was last heard from. `bb box doctor` says the same, under **Image run lock**.
+
 An image counts as due from 12 hours before its week or month is up. A build ends some minutes after the night's run starts, so a Linux image is rebuilt on the seventh night, not the eighth.
 
 A Windows image is refreshed in a box of its current build, which installs Windows' updates and the pinned tools. The build before stays as a rollback until the next refresh succeeds. How to go back to it is in the [Proxmox QEMU](../../setup/proxmox-qemu/README.md#update) and [Tart](../../setup/tart/README.md#update) guides. Proxmox QEMU's Linux images are refreshed the same way, in a box, with the build before kept as a rollback.

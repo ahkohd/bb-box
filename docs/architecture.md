@@ -792,7 +792,13 @@ rebuilt each night. A project can add a script on top.
   4 hours. A trial box of the new build must pass the kind's check,
   have BB's app and the record, answer no more than 5 s slower and have no
   older tool before the build takes the image's name. Windows images are
-  not refreshed yet (#450).
+  not refreshed yet (#450). One run goes at a time, under the image lock
+  in the plugin's storage: the run, the bb-box instance that runs it and
+  that instance's heartbeat, renewed every minute. BB loads a new instance
+  before it stops the old one, and storage refuses the old one once it has
+  stopped, so stopping releases the lock at once rather than when the run
+  next returns. A lock whose heartbeat is 5 minutes old is a run that
+  ended without finishing, and the next run takes it.
 - **Pins** (`src/backends/pin-files.ts`). Every file that pins Claude Code,
   Codex, pi, gh or Chrome, for Linux, Windows and macOS, is listed there
   with how to read and write its pins. `npm run pins` (`scripts/pins.ts`)
