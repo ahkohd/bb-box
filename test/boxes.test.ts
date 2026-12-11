@@ -4369,7 +4369,7 @@ test("a transfer moves a box's record to the receiving thread and its project, k
   assert.deepEqual(moved, [{ box: box.id, from: THREAD, to: "thr_two" }]);
   assert.equal(told.length, 1);
   assert.equal(told[0]!.threadId, "thr_two");
-  assert.match(told[0]!.text, new RegExp(`^This thread now holds box ${box.name} \\(.*\\), transferred from thread ${THREAD}\\. .*box_run.*box_release`));
+  assert.match(told[0]!.text, new RegExp(`^This thread now holds box ${box.name} \\(.*\\), transferred from thread ${THREAD}\\. Its disk, running processes and snapshots are as they were\\. It is released when this thread is archived or deleted\\.$`));
   const event = log.events.find((one) => one.kind === "transferred");
   assert.deepEqual([event?.box, event?.thread, event?.name, event?.by, event?.words], [box.id, THREAD, box.name, byAgent(THREAD), `From thread ${THREAD} to thread thr_two.`]);
   await assert.rejects(world.boxes.get(THREAD, box.name), new RegExp(`was transferred to thread thr_two, so thread ${THREAD} no longer has it\\. To act on it, run the command again with --thread thr_two\\.$`));
@@ -4390,14 +4390,14 @@ test("after a transfer, archiving the transferring thread leaves the box, and ar
   assert.deepEqual(await world.backend.held(), []);
 });
 
-test("one of your machines is transferred to a thread and back, keeping its name, and only the thread is told, with that releasing it deletes the user's machine so it asks the user first", async () => {
+test("one of your machines is transferred to a thread and back, keeping its name, and only the thread is told, with that releasing it deletes the user's machine and only the user releases it", async () => {
   const { world, told } = transferWorld();
   const machine = await ready(world.boxes, await world.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "build-1" }));
   const toThread = await world.boxes.transfer(OPERATOR, "build-1", "thr_two", BY_COMMAND);
   assert.deepEqual([toThread.box.threadId, toThread.box.projectId, toThread.box.name], ["thr_two", "prj", "build-1"]);
   assert.match(told[0]!.text, /, transferred from the user's machines\. /);
-  assert.match(told[0]!.text, / It is one of the user's machines\. Releasing it deletes it and its disk, so ask the user before you release it\. It is also released, disk and all, when this thread is archived or deleted\.$/);
-  assert.doesNotMatch(told[0]!.text, /when you are done|your machines|transferred back/);
+  assert.match(told[0]!.text, / It is one of the user's machines\. Releasing it deletes it and its disk, and box_release refuses it: only the user releases it\. It is also released, disk and all, when this thread is archived or deleted\.$/);
+  assert.doesNotMatch(told[0]!.text, /when you are done|your machines|transferred back|box_run|[Aa]sk the user/);
   assert.deepEqual(await world.boxes.list(OPERATOR), []);
   const back = await world.boxes.transfer("thr_two", "build-1", OPERATOR, BY_COMMAND);
   assert.deepEqual([back.box.threadId, back.box.projectId, back.box.name, back.from], [OPERATOR, null, "build-1", "thr_two"]);
@@ -4408,7 +4408,7 @@ test("one of your machines is transferred to a thread and back, keeping its name
 test("one of your machines passed from thread to thread stays one of the user's machines in each receiver's message, until it comes back to your machines", async () => {
   const { world, told } = transferWorld();
   const machine = await ready(world.boxes, await world.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "build-1" }));
-  const usersMachineWords = / It is one of the user's machines\. Releasing it deletes it and its disk, so ask the user before you release it\. /;
+  const usersMachineWords = / It is one of the user's machines\. Releasing it deletes it and its disk, and box_release refuses it: only the user releases it\. /;
   await world.boxes.transfer(OPERATOR, "build-1", "thr_two", BY_COMMAND);
   await world.boxes.transfer("thr_two", "build-1", "thr_three", byAgent("thr_two"));
   assert.deepEqual(told.map((one) => one.threadId), ["thr_two", "thr_three"]);
@@ -4426,7 +4426,7 @@ test("one of your machines passed from thread to thread stays one of the user's 
   const threads = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
   await world.boxes.transfer(THREAD, threads.name, "thr_two", byAgent(THREAD));
   await world.boxes.transfer("thr_two", threads.name, "thr_three", byAgent("thr_two"));
-  assert.match(told.at(-1)!.text, /release it with box_release when you are done\. /);
+  assert.match(told.at(-1)!.text, /It is released when this thread is archived or deleted\.$/);
   assert.doesNotMatch(told.at(-1)!.text, /user's machines/);
   assert.equal((await world.boxes.find(threads.id))?.usersMachine, false);
 });
@@ -4447,7 +4447,7 @@ test("a lost record of one of your machines that a thread holds comes back from 
 
   await world.boxes.transfer("thr_two", restored!.name, "thr_three", byAgent("thr_two"));
   assert.equal(told.at(-1)!.threadId, "thr_three");
-  assert.match(told.at(-1)!.text, / It is one of the user's machines\. Releasing it deletes it and its disk, so ask the user before you release it\. /);
+  assert.match(told.at(-1)!.text, / It is one of the user's machines\. Releasing it deletes it and its disk, and box_release refuses it: only the user releases it\. /);
 
   await world.boxes.transfer("thr_three", restored!.name, OPERATOR, BY_COMMAND);
   assert.deepEqual([(await ownerOnGuest())?.threadId, (await ownerOnGuest())?.usersMachine], [OPERATOR, false]);
@@ -4469,15 +4469,23 @@ test("a box whose name the receiver has already is renamed, and the answer and t
 test("a transfer is refused for spares, a thread's own machine, the holder itself and the spares as receiver, and a box being released, gone or failed", async () => {
   const { world, moved } = transferWorld();
   const own = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux", role: "machine" }));
-  assert.match((await refusal(world.boxes.transfer(THREAD, own.name, "thr_two"))).message, /own BB machine, which BB removes with the thread/);
+  const ownRefusal = await refusal(world.boxes.transfer(THREAD, own.name, "thr_two"));
+  assert.match(ownRefusal.message, /own BB machine, which BB removes with the thread, so it cannot change hands\. Acquire a box for the other thread instead\.$/);
+  assert.equal(ownRefusal.agentMessage, `Box ${own.name} is thread ${THREAD}'s own BB machine, which BB removes with the thread, so it cannot change hands.`);
   const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
   assert.equal((await refusal(world.boxes.transfer(THREAD, box.name, THREAD))).message, `Box ${box.name} is held by thread thr_one already.`);
   const toSpares = await refusal(world.boxes.transfer(THREAD, box.name, SPARES));
   assert.equal(toSpares.message, "A box goes to a thread or to your machines, not to the spares.");
   assert.equal(toSpares.agentMessage, "A box goes to a thread or to the user's machines, not to the spares.");
-  for (const [state, words] of [["releasing", /is being released/], ["gone", /deleted outside/], ["failed", /failed, so there is nothing to transfer/]] as const) {
+  for (const [state, words, fact] of [
+    ["releasing", /is being released/, `Box ${box.name} is being released, so it cannot change hands.`],
+    ["gone", /deleted outside/, `Box ${box.name}'s guest was deleted outside BB Box, so there is nothing to transfer.`],
+    ["failed", /failed, so there is nothing to transfer/, `Box ${box.name} failed, so there is nothing to transfer.`],
+  ] as const) {
     await world.boxes.update(box, () => ({ state }));
-    assert.match((await refusal(world.boxes.transfer(THREAD, box.name, "thr_two"))).message, words);
+    const refused = await refusal(world.boxes.transfer(THREAD, box.name, "thr_two"));
+    assert.match(refused.message, words);
+    assert.equal(refused.agentMessage, fact);
   }
   await world.boxes.update(box, () => ({ state: "releasing" }));
   const releasingToMachines = await refusal(world.boxes.transfer(THREAD, box.name, OPERATOR));
@@ -4488,7 +4496,9 @@ test("a transfer is refused for spares, a thread's own machine, the holder itsel
   await world.kv.set(`box/${SPARES}/${box.id}`, { ...record, threadId: SPARES });
   await world.kv.delete(`box/${THREAD}/${box.id}`);
   await world.kv.set(`index/${box.id}`, SPARES);
-  assert.match((await refusal(world.boxes.transfer(SPARES, box.name, "thr_two"))).message, /is a spare/);
+  const spareRefusal = await refusal(world.boxes.transfer(SPARES, box.name, "thr_two"));
+  assert.match(spareRefusal.message, /is a spare, which no one holds until an acquire claims it\. Acquire a box for the thread instead\.$/);
+  assert.equal(spareRefusal.agentMessage, `Box ${box.name} is a spare, which no one holds until an acquire claims it.`);
   assert.deepEqual(moved, []);
 });
 
@@ -4496,15 +4506,23 @@ test("a transfer is refused to a thread that is archived, deleted or missing, or
   const { world, moved } = transferWorld();
   const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
   world.threads.set("thr_ended", "ended");
-  assert.match((await refusal(world.boxes.transfer(THREAD, box.name, "thr_ended"))).message, /^Thread thr_ended is archived or deleted/);
+  const ended = await refusal(world.boxes.transfer(THREAD, box.name, "thr_ended"));
+  assert.equal(ended.message, `Thread thr_ended is archived or deleted, so it cannot take box ${box.name}. Name a thread that is still open.`);
+  assert.equal(ended.agentMessage, `Thread thr_ended is archived or deleted, so it cannot take box ${box.name}.`);
   world.threads.set("thr_gone", "missing");
-  assert.match((await refusal(world.boxes.transfer(THREAD, box.name, "thr_gone"))).message, /^BB has no thread thr_gone/);
+  const missing = await refusal(world.boxes.transfer(THREAD, box.name, "thr_gone"));
+  assert.equal(missing.message, "BB has no thread thr_gone. Name the thread by its ID, as bb thread list shows it.");
+  assert.equal(missing.agentMessage, "BB has no thread thr_gone.");
   world.threads.set("thr_unsure", "unknown");
-  assert.equal((await refusal(world.boxes.transfer(THREAD, box.name, "thr_unsure"))).code, "try_again");
+  const unsure = await refusal(world.boxes.transfer(THREAD, box.name, "thr_unsure"));
+  assert.equal(unsure.code, "try_again");
+  assert.equal(unsure.message, `BB could not say whether thread thr_unsure is open, so box ${box.name} stays where it is. Try again in a moment.`);
+  assert.equal(unsure.agentMessage, `BB could not say whether thread thr_unsure is open, so box ${box.name} stays where it is.`);
 
   world.projects.set(box.backend, ["prj"]);
   const kept = await refusal(world.boxes.transfer(THREAD, box.name, "thr_other_project"));
   assert.match(kept.message, /is kept for certain projects, and thread thr_other_project is not in one of them, so box \S+ cannot go there\. Ask the user\.$/);
+  assert.equal(kept.agentMessage, kept.message.replace(" Ask the user.", ""));
   assert.equal((await world.boxes.transfer(THREAD, box.name, "thr_same_project", BY_COMMAND)).box.threadId, "thr_same_project", "a thread of a project it serves takes it");
   world.projects.delete(box.backend);
 
@@ -4513,6 +4531,7 @@ test("a transfer is refused to a thread that is archived, deleted or missing, or
   const full = await refusal(world.boxes.transfer("thr_same_project", box.name, "thr_full"));
   assert.equal(full.code, "limit_reached");
   assert.match(full.message, new RegExp(`^Thread thr_full already has 1 box, the most allowed: ${theirs.name}\\.`));
+  assert.equal(full.agentMessage, `Thread thr_full already has 1 box, the most allowed: ${theirs.name}.`);
   assert.equal((await world.boxes.find(box.id))?.threadId, "thr_same_project");
   assert.deepEqual(moved.map((one) => one.to), ["thr_same_project"]);
 });
@@ -4538,6 +4557,7 @@ test("a transfer waits for bb-box's own work on the box, saying which, but not f
     assert.equal(held.code, "try_again");
     assert.match(held.message, words);
     assert.match(held.message, /stays with thread thr_one for now\. Try again once that is done\./);
+    assert.equal(held.agentMessage, held.message.replace(" Try again once that is done.", ""));
     await world.kv.set(`box/${THREAD}/${box.id}`, before);
   }
   busy = "is having a snapshot taken";
@@ -4674,7 +4694,8 @@ test("a transfer is refused, and the box stays, when BB cannot say which project
   const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux" }));
   const refused = await refusal(world.boxes.transfer(THREAD, box.name, PROJECT_LOOKUP_FAILS));
   assert.equal(refused.code, "try_again");
-  assert.match(refused.message, new RegExp(`^BB could not say which project thread ${PROJECT_LOOKUP_FAILS} is in, so box ${box.name} stays where it is\\. Try again in a moment\\.`));
+  assert.match(refused.message, new RegExp(`^BB could not say which project thread ${PROJECT_LOOKUP_FAILS} is in, so box ${box.name} stays where it is\\. Try again in a moment\\. \\S`));
+  assert.equal(refused.agentMessage, refused.message.replace(" Try again in a moment.", ""));
   assert.equal((await world.boxes.find(box.id))?.threadId, THREAD);
   assert.deepEqual(moved, []);
 });
@@ -4766,7 +4787,9 @@ test("a transfer checks again under both locks: work begun, or the receiver arch
   await holding;
   assert.match((await stoppingMeanwhile).message, new RegExp(`^Box ${busy.name} is stopping, so it stays with thread ${THREAD} for now\\.`));
   assert.equal((await archivedMeanwhile).message, `Thread thr_four is archived or deleted, so it cannot take box ${late.name}. Name a thread that is still open.`);
-  assert.equal((await releasedMeanwhile).message, `Box ${releasing.name} is being released, so it cannot change hands. Thread thr_two can acquire a box of its own instead.`);
+  const releasedRefusal = await releasedMeanwhile;
+  assert.equal(releasedRefusal.message, `Box ${releasing.name} is being released, so it cannot change hands. Thread thr_two can acquire a box of its own instead.`);
+  assert.equal(releasedRefusal.agentMessage, `Box ${releasing.name} is being released, so it cannot change hands.`);
   assert.deepEqual(moved.map((one) => one.box), [first.id]);
 });
 
@@ -4843,7 +4866,7 @@ test("the receiver is told when the box ends, and is told again near its end, as
   const answer = await world.boxes.transfer(THREAD, box.name, "thr_two", BY_COMMAND);
   assert.equal(answer.box.endToldAt, null);
   const at = new Date(endsAt).toISOString().slice(0, 16).replace("T", " ");
-  assert.ok(told[0]!.text.endsWith(` It ends at ${at} UTC, as ${box.backendLabel} does not let a machine live longer. Copy out what you need before then.`), told[0]!.text);
+  assert.ok(told[0]!.text.endsWith(` It ends at ${at} UTC, as ${box.backendLabel} does not let a machine live longer.`), told[0]!.text);
   await world.boxes.sweep();
   assert.deepEqual(told.map((one) => one.threadId), ["thr_two", "thr_two"]);
   assert.match(told[1]!.text, new RegExp(`^Box ${box.name} \\(.*\\) ends at \\d{2}:\\d{2} UTC, in \\d+ minutes`));
@@ -4888,7 +4911,7 @@ test("a stop or start the giver asks for after a transfer finished says who hold
   const words = `Box twin was transferred to thread thr_two and renamed ${answer.box.name} there, so thread ${THREAD} no longer has it. To act on it, run the command again with --thread thr_two and the name ${answer.box.name}.`;
   const stopping = await refusal(world.boxes.stop(THREAD, "twin"));
   assert.equal(stopping.message, words);
-  assert.equal(stopping.agentMessage, `Box twin was transferred to thread thr_two and renamed ${answer.box.name} there, so this thread no longer has it. Ask thread thr_two to do it.`);
+  assert.equal(stopping.agentMessage, `Box twin was transferred to thread thr_two and renamed ${answer.box.name} there, so this thread no longer has it.`);
   assert.equal((await refusal(world.boxes.start(THREAD, box.id))).message, words);
   assert.match((await refusal(world.boxes.stop(THREAD, "never-had"))).message, /^This thread has no box "never-had"/);
 });
@@ -4899,7 +4922,7 @@ test("a box your machines transferred, or that went to your machines, is refused
   await world.boxes.transfer(THREAD, box.name, OPERATOR, BY_COMMAND);
   const toMachines = await refusal(world.boxes.stop(THREAD, box.name));
   assert.equal(toMachines.message, `Box ${box.name} was transferred to your machines, so thread ${THREAD} no longer has it. To act on it, run the command again with --machine.`);
-  assert.equal(toMachines.agentMessage, `Box ${box.name} was transferred to the user's machines, so this thread no longer has it. Ask the user, who holds it now.`);
+  assert.equal(toMachines.agentMessage, `Box ${box.name} was transferred to the user's machines, so this thread no longer has it.`);
   await world.boxes.transfer(OPERATOR, box.name, "thr_two", BY_COMMAND);
   const transferred = await refusal(world.boxes.stop(OPERATOR, box.name));
   assert.equal(transferred.message, `Box ${box.name} was transferred to thread thr_two, so your machines no longer have it. To act on it, run the command again with --thread thr_two.`);

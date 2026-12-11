@@ -1218,7 +1218,7 @@ test("a snapshot delete, keep or fork that the giver asked for, run after the bo
   const words = `Box ${box.name} was transferred to thread thr_two and renamed ${answer.box.name} there before this could run, so nothing was done. To act on it, run the command again with --thread thr_two and the name ${answer.box.name}.`;
   const refusals = await Promise.all(queued);
   assert.deepEqual(refusals.map((refused) => refused.message), [words, words, words, words]);
-  assert.equal(refusals[0]!.agentMessage, `Box ${box.name} was transferred to thread thr_two and renamed ${answer.box.name} there before this could run, so nothing was done. Ask thread thr_two to do it.`);
+  assert.equal(refusals[0]!.agentMessage, `Box ${box.name} was transferred to thread thr_two and renamed ${answer.box.name} there before this could run, so nothing was done.`);
   assert.deepEqual(state.store.records().map((record) => [record.name, record.keptUntil]), [["before", null]]);
   assert.equal((await state.boxes.list("thr_two")).length, 2, "no fork was made");
   assert.deepEqual(await state.boxes.list(THREAD), []);
