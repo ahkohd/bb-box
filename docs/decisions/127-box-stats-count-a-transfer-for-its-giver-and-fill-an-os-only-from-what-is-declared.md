@@ -21,6 +21,7 @@ Box stats also showed most box hours of the first month under "Not known" by OS.
    The core names no provider ([001](001-provider-agnostic-core.md)): each backend driver declares its kinds, and each kind its OS.
 4. The fill runs on every sweep and changes only what is unknown, so it reaches the lives and month totals already stored, and a second run changes nothing. It needs no mark and no new backfill.
 5. "Not known" in a group by OS, kind, backend or size is said to be the boxes from before counts became complete whose value was not recorded, with the date the store recorded the backfill. By size, it also names boxes whose record was rebuilt after it was lost, as a rebuilt record keeps no size. The line above it says that before that date, counts take only the boxes the box log still held. The doctor counts the box hours with no known OS, as it does for backends.
+6. Each life keeps the name its backend gave the box, from the newest event that carries one, and each month total keeps it from the lives it folds, so the name outlives the events. A backend no longer in settings is named from that stored name, then from the events the box log still holds, then from its driver's name, then by its ID, and told apart from names it shares as [118](118-charges-not-shared-to-any-box-are-shown-by-backend-apart-from-the-holders.md) says.
 
 ## Consequences
 
