@@ -24,7 +24,7 @@ import { driverFields } from "../src/plugin/configuration.ts";
 import { generateKeyPair } from "../src/transports/ssh.ts";
 import { TransportError } from "../src/transports/types.ts";
 import { FAKE_TOKEN, FakeProxmox, TOKEN_ROLE } from "./fake-proxmox.ts";
-import { EXPIRED_ON, FAKE_SSH_BINARY, KEY, MemoryStorage, NOT_SET_NEVER_TO_EXPIRE, fakeSsh, lxcConfig, tempDir, testContext, windowsWithExpiringPassword } from "./helpers.ts";
+import { EXPIRED_ON, FAKE_SSH_BINARY, KEY, MemoryStorage, NOT_SET_NEVER_TO_EXPIRE, fakeSsh, lxcConfig, oneBoxFitsMiB, tempDir, testContext, windowsWithExpiringPassword } from "./helpers.ts";
 
 const GiB = 2 ** 30;
 const KIND = "windows-desktop";
@@ -671,6 +671,8 @@ test("capacity keeps the memory and disk reserves, and counts a larger disk agai
   const low = await backend.capacity(KIND, sized(), [{ kind: KIND, size: sized() }], signal());
   assert.equal(low.ok, false);
   assert.match(low.message!, /^pve has 2 GiB of memory free, less than a windows-desktop box with 8 GiB memory needs\. Release a box or ask for less memory\./);
+  assert.equal(oneBoxFitsMiB(await backend.capacity(KIND, sized(), [], signal())), 6 * 1024);
+  assert.equal(oneBoxFitsMiB(await backend.capacity(KIND, sized({ cores: 64 }), [], signal())), undefined, "refused for its cores too");
 });
 
 test("release deletes the VM, and held lists this install's VMs with their owners", async () => {
@@ -1530,6 +1532,11 @@ test("a Windows VM's disk grows live with C: extended over it, and its cores and
   assert.deepEqual(plan.parts.map((part) => [part.part, part.way]), [["cores", "restart"], ["memory", "restart"], ["disk", "live"]]);
   assert.equal(plan.downSeconds, 40, "a clean shutdown and a boot: 30 s measured");
   assert.equal(plan.room.ok, true);
+  const short = await backend.planResize(guest, KIND, { ...to, memoryMiB: 60 * 1024 }, [], signal());
+  const limit = short.room.hosts[0]!.limits.find((each) => each.resource === "memory")!;
+  assert.equal(short.room.ok, false);
+  assert.equal(oneBoxFitsMiB(short.room), from.memoryMiB + limit.total! - limit.used - limit.reserve);
+  assert.equal(oneBoxFitsMiB((await backend.planResize(guest, KIND, { ...to, cores: 64, memoryMiB: 60 * 1024 }, [], signal())).room), undefined, "refused for its cores too");
 
   // The disk alone: live, with C: extended, and no shutdown.
   const disk = await backend.resize(guest, KIND, { ...from, diskGiB: from.diskGiB! + 8 }, { restart: false }, signal());

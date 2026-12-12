@@ -61,6 +61,7 @@ import {
   type HeldGuest,
   type HostCapacity,
   type Limit,
+  withMemoryFit,
   type PowerState,
   type ReleaseHooks,
   type CopyHooks,
@@ -1275,20 +1276,26 @@ export class MsbBackend implements Backend {
       ...(state.availableMiB === null ? [] : [{ resource: "memory", id: "in use", used: facts.memoryMiB - state.availableMiB, total: facts.memoryMiB, reserve, unit: "MiB" } satisfies Limit]),
     ];
     const box = `a box with ${formatMiB(size.memoryMiB)}`;
+    const startsNow = state.availableMiB === null ? null : state.availableMiB - starting - reserve;
+    const startable = (mib: number) => (startsNow === null || startsNow >= START_MIB ? mib : Math.min(mib, startsNow));
     let why: string | null = null;
+    let fitsMiB: number | null = null;
     if (facts.cpus && size.cores > facts.cpus) {
       why = `${host} has ${facts.cpus} cores, fewer than the ${size.cores} asked for. Ask for at most ${facts.cpus} cores`;
     } else if (guests >= this.#config.boxes) {
       why = `${host} has ${guests} of the ${this.#config.boxes} ${PRODUCT} microVMs it may have, counting stopped boxes and other installs' boxes. Release a box, or raise the most boxes in ${PRODUCT}'s settings`;
     } else if (overcommit !== 1 && memoryUsed + size.memoryMiB > ceiling - reserve) {
+      fitsMiB = startable(ceiling - reserve - memoryUsed);
       why =
         `the boxes on ${host} may have ${formatMiB(ceiling - reserve)} of memory in all, at a memory overcommit of ${overcommit}, and have ${formatMiB(memoryUsed)}, so ${box} does not fit. ` +
         `Ask for less memory, release a box, or raise the memory overcommit in ${PRODUCT}'s settings`;
     } else if (state.availableMiB !== null && state.availableMiB - starting - reserve < need) {
+      fitsMiB = state.availableMiB - starting - reserve;
       why =
         `${host} has ${formatMiB(state.availableMiB)} of memory available now${starting ? `, ${formatMiB(starting)} of it for boxes still starting,` : ""} and keeps ${formatMiB(reserve)} free, ` +
         `so it cannot start ${box}, which takes up to ${formatMiB(need)} as it starts. Its boxes are busy: try again later, or release a box`;
     } else if (overcommit === 1 && memoryFree - size.memoryMiB < reserve) {
+      fitsMiB = startable(memoryFree - reserve);
       why =
         size.memoryMiB > memoryFree
           ? `${host} has ${formatMiB(Math.max(0, memoryFree))} of memory free, less than ${box} needs. Ask for less memory or release a box`
@@ -1297,7 +1304,7 @@ export class MsbBackend implements Backend {
     } else if (size.diskGiB !== null && size.diskGiB > facts.freeGiB) {
       why = `${host} has ${facts.freeGiB} GiB free, less than the ${size.diskGiB} GiB disk asked for. Ask for a smaller disk`;
     }
-    return { capacity: { host, ok: why === null, limits }, why };
+    return { capacity: { host, ok: why === null, limits: withMemoryFit(limits, size.diskGiB !== null && size.diskGiB > facts.freeGiB ? null : fitsMiB) }, why };
   }
 
   #full(kind: string, why: string): string {
@@ -1556,14 +1563,16 @@ export class MsbBackend implements Backend {
     const grow = to.memoryMiB - from.memoryMiB;
     const disk = to.diskGiB !== null ? Math.max(0, to.diskGiB - (from.diskGiB ?? to.diskGiB)) : 0;
     let why: string | null = null;
+    let fitsMiB: number | null = null;
     if (facts.cpus && to.cores > facts.cpus) {
       why = `${host} has ${facts.cpus} cores, fewer than the ${to.cores} asked for. Ask for at most ${facts.cpus} cores.`;
     } else if (grow > 0 && memoryUsed + grow > ceiling - reserve) {
+      fitsMiB = from.memoryMiB + ceiling - reserve - memoryUsed;
       why = `the boxes on ${host} may have ${formatMiB(ceiling - reserve)} of memory in all and have ${formatMiB(memoryUsed)}, so the ${formatMiB(grow)} more the box needs does not fit. Ask for less memory or release a box.`;
     } else if (disk > facts.freeGiB) {
       why = `${host} has ${facts.freeGiB} GiB free, less than the ${disk} GiB more the disk needs. Ask for a smaller disk.`;
     }
-    return { ok: why === null, message: why, warm: null, hosts: [{ host, ok: why === null, limits }] };
+    return { ok: why === null, message: why, warm: null, hosts: [{ host, ok: why === null, limits: withMemoryFit(limits, disk > facts.freeGiB ? null : fitsMiB) }] };
   }
 
   async stop(guest: Guest, signal?: AbortSignal): Promise<void> {

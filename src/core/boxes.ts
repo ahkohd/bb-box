@@ -50,7 +50,6 @@ import {
   type HeldGuest,
   type KindCapabilities,
   type LeasedAddressNow,
-  type Limit,
   type MachineNature,
   type NvidiaHost,
   type PowerState,
@@ -1027,10 +1026,13 @@ function eachBackendInOrder<T extends { readonly backend: { readonly id: string 
   return [...byBackend.values()];
 }
 
+const ON_LEFT_OUT = 'Leave "on" out for the first with room.';
+const ON_LEFT_OUT_FOR_AGENT = "Without on, the box goes to the first with room.";
+
 class Unplaced extends BoxError {
   readonly full: readonly string[];
-  constructor(code: BoxErrorCode, message: string, full: readonly string[]) {
-    super(code, message);
+  constructor(code: BoxErrorCode, message: string, full: readonly string[], agentMessage: string | null = null) {
+    super(code, message, agentMessage);
     this.full = full;
   }
 }
@@ -1208,26 +1210,16 @@ export function describeErrorForAgent(error: unknown, action: string): string {
   return factsOnly(said, `${action} was refused.`);
 }
 
-function memoryFitsWords(room: Pick<Capacity, "hosts">, asking: string, to: MachineSize, from: MachineSize | null = null): string | null {
-  const hasMiB = from?.memoryMiB ?? 0;
-  if (to.memoryMiB <= hasMiB) return null;
-  const roomFor = (limit: Limit): boolean => {
-    if (limit.resource === "memory" || limit.resource === "gpu-memory" || limit.total === null) return true;
-    const free = limit.total - limit.used - limit.reserve;
-    if (limit.resource === "cpu") return free >= to.cores - (from?.cores ?? 0);
-    if (limit.resource === "disk") return free >= ((to.diskGiB ?? 0) - (from?.diskGiB ?? 0)) * 1024;
-    return free >= (from ? 0 : 1);
-  };
+function memoryFitsWords(room: Pick<Capacity, "hosts">, asking: string, askedMiB: number): string | null {
   const fits = room.hosts.flatMap((host) => {
-    const memory = host.limits.filter((limit) => limit.resource === "memory" && limit.unit === "MiB" && limit.total !== null);
-    if (host.ok || !memory.length || !host.limits.every(roomFor)) return [];
-    const fitsMiB = hasMiB + Math.min(...memory.map((limit) => limit.total! - limit.used - limit.reserve));
-    return fitsMiB < to.memoryMiB ? [{ host: host.host, fitsMiB }] : [];
+    const told = host.ok ? [] : host.limits.flatMap((limit) => (limit.resource === "memory" && limit.oneBoxFitsMiB !== undefined ? [limit.oneBoxFitsMiB] : []));
+    const fitsMiB = told.length ? Math.min(...told) : null;
+    return fitsMiB !== null && fitsMiB < askedMiB ? [{ host: host.host, fitsMiB }] : [];
   });
   const most = fits.reduce<(typeof fits)[number] | null>((best, each) => (best && best.fitsMiB >= each.fitsMiB ? best : each), null);
   if (!most) return null;
-  const fitsGiB = Math.floor(Math.max(0, most.fitsMiB) / 1024);
-  return `${asking} asks for ${formatMiB(to.memoryMiB)} memory, and ${fitsGiB ? `at most ${fitsGiB} GiB` : "less than 1 GiB"} fits on ${most.host} now.`;
+  const fitsGiB = Math.floor(most.fitsMiB / 1024);
+  return `${asking} asks for ${formatMiB(askedMiB)} memory, and ${fitsGiB ? `at most ${fitsGiB} GiB` : "less than 1 GiB"} fits on ${most.host} now.`;
 }
 
 export function errorForAgent(box: Pick<BoxRecord, "error" | "agentError">): string | null {
@@ -1961,7 +1953,8 @@ export class Boxes {
     if (!everywhere.length) {
       const lacking = features.map(featureWord).join(" or ");
       const from = [...new Set(ofKind.map((candidate) => candidate.backend.label))].join(" and ");
-      throw new BoxError("unknown_kind", `No backend offers ${input.kind} now: ${wanted} boxes from ${from} have no ${lacking}. Ask for ${wanted} if the box can do without it.`);
+      const why = `No backend offers ${input.kind} now: ${wanted} boxes from ${from} have no ${lacking}.`;
+      throw new BoxError("unknown_kind", `${why} Ask for ${wanted} if the box can do without it.`, `${why} A ${wanted} box is made without it.`);
     }
     const withDevice = askedDevice ? everywhere.filter((candidate) => offersModel(candidate.kind.capabilities.device, askedDevice)) : everywhere;
     if (!withDevice.length) {
@@ -2894,7 +2887,8 @@ export class Boxes {
     if (offers.length) return { ...named, offers };
     const lacking = [...new Set(named.offers.map((candidate) => this.#providerName(candidate.backend)))];
     const having = [...new Set(withDevice.map((candidate) => this.#providerName(candidate.backend)))];
-    throw new BoxError("unknown_device", `${listWords(lacking, "and")} ${lacking.length === 1 ? "has" : "have"} no ${device}. The ${device} comes from: ${having.join(", ")}. Leave "on" out for the first with room.`);
+    const why = `${listWords(lacking, "and")} ${lacking.length === 1 ? "has" : "have"} no ${device}. The ${device} comes from: ${having.join(", ")}.`;
+    throw new BoxError("unknown_device", `${why} ${ON_LEFT_OUT}`, `${why} ${ON_LEFT_OUT_FOR_AGENT}`);
   }
 
   #offeredKinds(backend: Backend): readonly BoxKind[] {
@@ -2946,20 +2940,22 @@ export class Boxes {
     const names = (typeof on === "string" ? [on] : on).map((name) => name.trim()).filter((name) => name.length);
     const others = offered.map((candidate) => this.#providerName(candidate.backend));
     if (!names.length) {
-      throw new BoxError("unknown_provider", `Name a provider in "on", or leave it out for the first with room. ${kind} comes from: ${others.join(", ")}.`);
+      throw new BoxError("unknown_provider", `Name a provider in "on", or leave it out for the first with room. ${kind} comes from: ${others.join(", ")}.`, `on holds no provider's name. ${kind} comes from: ${others.join(", ")}.`);
     }
     const providers = this.#deps.backends.active();
     const chosen = new Map<string, Backend>();
     for (const name of names) {
       const matched = this.#providersCalled(name, providers);
       if (!matched.length) {
-        throw new BoxError("unknown_provider", `No provider is called "${name}". ${kind} comes from: ${others.join(", ")}. Leave "on" out for the first with room.`);
+        const why = `No provider is called "${name}". ${kind} comes from: ${others.join(", ")}.`;
+        throw new BoxError("unknown_provider", `${why} ${ON_LEFT_OUT}`, why);
       }
       if (matched.length > 1) {
         throw new BoxError("unknown_provider", `"${name}" names ${matched.length} providers: ${matched.map((backend) => backend.id).join(", ")}. Give the ID.`);
       }
       if (!this.serves(matched[0]!.id, audience)) {
-        throw new BoxError("unknown_provider", `${keptForOthersWords(`"${name}"`, audience)} ${kind} comes from: ${others.join(", ")}. Leave "on" out for the first with room.`);
+        const why = `${keptForOthersWords(`"${name}"`, audience)} ${kind} comes from: ${others.join(", ")}.`;
+        throw new BoxError("unknown_provider", `${why} ${ON_LEFT_OUT}`, why);
       }
       chosen.set(matched[0]!.id, matched[0]!);
     }
@@ -3033,7 +3029,8 @@ export class Boxes {
     }
     const kind = everywhere[0]!.kind.id;
     const others = everywhere.filter((candidate) => !input.named!.ids.has(candidate.backend.id)).map((candidate) => this.#providerName(candidate.backend));
-    throw new BoxError("no_capacity", `${reasons.join(" ")}${others.length ? ` ${kind} also comes from ${others.join(", ")}. Leave "on" out for the first with room.` : ""}`);
+    const also = others.length ? ` ${kind} also comes from ${others.join(", ")}.` : "";
+    throw new BoxError("no_capacity", `${reasons.join(" ")}${also}${also ? ` ${ON_LEFT_OUT}` : ""}`, `${reasons.join(" ")}${also}${also ? ` ${ON_LEFT_OUT_FOR_AGENT}` : ""}`);
   }
 
   /** The first backend with room for a box of the kind and size, and still the features asked for, or the reasons none has. */
@@ -3048,7 +3045,7 @@ export class Boxes {
         const capacity = await candidate.backend.capacity(candidate.kind.id, { ...size, gpu: gpuFor(candidate.kind) }, pending, undefined, threadId === null ? undefined : { threadId });
         if (!capacity.ok) {
           const said = (forAgent ? capacity.agentMessage : null) ?? capacity.message ?? `${candidate.backend.label} has no room.`;
-          const fits = forAgent ? memoryFitsWords(capacity, "The box", size) : null;
+          const fits = forAgent ? memoryFitsWords(capacity, "The box", size.memoryMiB) : null;
           reasons.push(fits ? `${said} ${fits}` : said);
           if (capacity.largestItHolds) tooLarge++;
           else full.push(candidate.backend.id);
@@ -3067,7 +3064,7 @@ export class Boxes {
     }
     // No room makes a box wait; a feature no offer has is no matter of room.
     if (lacking === offered.length) {
-      throw new Unplaced("unknown_kind", `${reasons.join(" ")} Ask for ${offered[0]!.kind.id} if the box can do without it.`, full);
+      throw new Unplaced("unknown_kind", `${reasons.join(" ")} Ask for ${offered[0]!.kind.id} if the box can do without it.`, full, `${reasons.join(" ")} A ${offered[0]!.kind.id} box is made without it.`);
     }
     if (tooLarge > 0 && tooLarge + lacking === offered.length) throw new Unplaced("invalid_size", reasons.join(" "), full);
     throw new Unplaced("no_capacity", reasons.join(" "), full);
@@ -4064,7 +4061,7 @@ export class Boxes {
       if (options.check) return { box: current, from, to, plan, changed: false, ...told };
       if (!plan.room.ok) {
         const said = plan.room.message ?? `${current.backendLabel} has no room for box ${current.name} to grow.`;
-        const fits = memoryFitsWords(plan.room, "The resize", to, from);
+        const fits = memoryFitsWords(plan.room, "The resize", to.memoryMiB);
         throw new BoxError(plan.room.largestItHolds ? "invalid_size" : "no_capacity", said, fits ? `${plan.room.agentMessage ?? said} ${fits}` : (plan.room.agentMessage ?? null));
       }
       const gpuRestarts = gpuChanges && plan.gpu?.way === "restart";

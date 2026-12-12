@@ -138,6 +138,7 @@ import {
   type ImageBox,
   type ImageBuild,
   type Limit,
+  withMemoryFit,
   type PoolMember,
   type PowerState,
   type ReleaseHooks,
@@ -1980,13 +1981,15 @@ export class ProxmoxLxcBackend implements Backend {
     }
     const cloned = [...memory(memoryMiB, false), ...sized, ...fresh];
     const problems = warmMiB === null ? cloned : [...memory(memoryMiB - warmMiB, true), ...sized];
+    const memoryRefused = warmMiB === null ? memory(memoryMiB, false) : memory(memoryMiB - warmMiB, true);
+    const fitsMiB = memoryRefused.length && problems.length === memoryRefused.length ? (warmMiB === null ? memoryFree - keepMemoryMiB : warmMiB + memoryFree - reserve.memoryMiB) : null;
     const ok = problems.length === 0;
     return {
       ok,
       message: ok ? null : problems[0]!,
       ...(!ok && problems[0] === choice.problem && choice.agentProblem ? { agentMessage: choice.agentProblem } : {}),
       warm,
-      hosts: [{ host: api.node, ok: cloned.length === 0, limits }],
+      hosts: [{ host: api.node, ok: cloned.length === 0, limits: withMemoryFit(limits, fitsMiB) }],
     };
   }
 
@@ -3185,6 +3188,7 @@ export class ProxmoxLxcBackend implements Backend {
     if (node.cpus !== null && to.cores > node.cpus) {
       problems.push(`${api.node} has ${node.cpus} CPU threads, fewer than the ${to.cores} cores asked for. Ask for at most ${node.cpus} cores.`);
     }
+    const refusedBefore = problems.length;
     if (restart && memoryTotal > 0 && to.memoryMiB + effectiveMargin > memoryTotal) {
       problems.push(
         `${api.node} has ${formatMiB(memoryTotal)} of memory and keeps a ${formatMiB(effectiveMargin)} start memory margin, ` +
@@ -3207,6 +3211,7 @@ export class ProxmoxLxcBackend implements Backend {
         );
       }
     }
+    const memoryRefused = problems.length - refusedBefore;
     const grow = to.diskGiB !== null ? Math.max(0, to.diskGiB - (from.diskGiB ?? to.diskGiB)) : 0;
     if (disk) {
       const diskTotal = Math.floor(disk.total / MiB);
@@ -3222,7 +3227,8 @@ export class ProxmoxLxcBackend implements Backend {
       }
     }
     const ok = problems.length === 0;
-    return { ok, message: ok ? null : problems[0]!, warm: null, hosts: [{ host: api.node, ok, limits }] };
+    const fitsMiB = refusedBefore === 0 && memoryRefused > 0 && problems.length === memoryRefused ? Math.min(from.memoryMiB + memoryFree - keepMemoryMiB, restart ? memoryTotal - effectiveMargin : Infinity) : null;
+    return { ok, message: ok ? null : problems[0]!, warm: null, hosts: [{ host: api.node, ok, limits: withMemoryFit(limits, fitsMiB) }] };
   }
 
   /** Closes the shared SSH connection to a guest that is stopping or going, as another guest may take its address. */

@@ -15,7 +15,7 @@ import { buildImageRef, canonicalRepositoryOf, isBuildOf, isRestoreDigestOf, msb
 import { BackendError, type AcquireHooks, type BoxIdentity, type MachineSize, type FieldValue, type Guest, type MachineAccess, type ReleaseHooks, type SnapshotHooks } from "../src/backends/types.ts";
 import { dockerConfig } from "./fake-docker.ts";
 import { fakeMsbHost, imageLabels, msbConfig } from "./fake-msb.ts";
-import { MemoryStorage, testContext } from "./helpers.ts";
+import { MemoryStorage, oneBoxFitsMiB, testContext } from "./helpers.ts";
 
 const SMALL: MachineSize = { cores: 2, memoryMiB: 4096, diskGiB: null };
 
@@ -319,6 +319,9 @@ test("counts every install's microVMs and the memory of running ones, and refuse
   assert.deepEqual(room.hosts[0]!.limits.map((limit) => [limit.resource, limit.used, limit.total]), [["guests", 2, 3], ["memory", 8192, 16384]]);
   const big = await backend.capacity("linux", { cores: 2, memoryMiB: 8192, diskGiB: null }, []);
   assert.match(big.message ?? "", /has 8 GiB of memory free and keeps 4 GiB free, so a box with 8 GiB does not fit/);
+  assert.equal(oneBoxFitsMiB(big), 4096);
+  assert.equal(oneBoxFitsMiB(await backend.capacity("linux", { cores: 12, memoryMiB: 8192, diskGiB: null }, [])), undefined, "refused for its cores too");
+  assert.equal(oneBoxFitsMiB(await backend.capacity("linux", { cores: 2, memoryMiB: 8192, diskGiB: 900 }, [])), undefined, "refused for its disk too");
   assert.match((await backend.capacity("linux", { cores: 12, memoryMiB: 2048, diskGiB: null }, [])).message ?? "", /has 8 cores, fewer than the 12 asked for/);
   await backend.stop!(mine);
   const stopped = await backend.capacity("linux", SMALL, [{ kind: "linux", size: SMALL }]);
@@ -356,11 +359,28 @@ test("above 1, the boxes' sizes may add up to the overcommit times the host's me
   fake.facts({ available_kib: String(5 * 1024 * 1024) });
   const busy = await backend.capacity("linux", SMALL, []);
   assert.match(busy.message ?? "", /has 5 GiB of memory available now and keeps 4 GiB free, so it cannot start a box with 4 GiB, which takes up to 2 GiB as it starts\. Its boxes are busy: try again later, or release a box/);
+  assert.equal(oneBoxFitsMiB(busy), 1024, "a box of 1 GiB takes only its size as it starts");
   // A smaller box needs only its size.
   assert.equal((await backend.capacity("linux", { cores: 1, memoryMiB: 1024, diskGiB: null }, [])).ok, true);
   // A box still starting counts at what it takes as it starts.
   const starting = await backend.capacity("linux", { cores: 1, memoryMiB: 1024, diskGiB: null }, [{ kind: "linux", size: { cores: 1, memoryMiB: 2048, diskGiB: null } }]);
   assert.match(starting.message ?? "", /has 5 GiB of memory available now, 2 GiB of it for boxes still starting, and keeps 4 GiB free/);
+});
+
+test("at an overcommit of 2, the memory one box fits is what the boxes' sizes leave, as a box takes only 2 GiB as it starts (128)", async () => {
+  const { fake, backend } = setup({ boxes: 10, "reserve-memory-mib": 4096, "memory-overcommit": 2 });
+  fake.facts({ cpus: "8", memory_kib: String(16 * 1024 * 1024), available_kib: String(7 * 1024 * 1024) });
+  for (let i = 0; i < 4; i++) await backend.acquire(identity(), null, hooks().hooks, signal());
+  const twelve = await backend.capacity("linux", { cores: 2, memoryMiB: 12 * 1024, diskGiB: null }, []);
+  assert.equal(twelve.ok, false);
+  assert.equal(oneBoxFitsMiB(twelve), 8 * 1024);
+  assert.equal((await backend.capacity("linux", { cores: 2, memoryMiB: 8 * 1024, diskGiB: null }, [])).ok, true);
+  const guest = (await backend.held())[0]!;
+  const grown = await backend.planResize(guest, "linux", { cores: 2, memoryMiB: 16 * 1024, diskGiB: guest.size?.diskGiB ?? null }, [], signal());
+  assert.equal(grown.room.ok, false);
+  assert.equal(oneBoxFitsMiB(grown.room), 12 * 1024);
+  assert.equal(oneBoxFitsMiB((await backend.planResize(guest, "linux", { cores: 12, memoryMiB: 16 * 1024, diskGiB: guest.size?.diskGiB ?? null }, [], signal())).room), undefined, "refused for its cores too");
+  assert.equal(oneBoxFitsMiB((await backend.planResize(guest, "linux", { cores: 2, memoryMiB: 16 * 1024, diskGiB: 100_000 }, [], signal())).room), undefined, "refused for its disk too");
 });
 
 test("on a Mac, which keeps the memory a box has used, each box counts at its full size whatever the overcommit, and the doctor says so (#557)", async () => {

@@ -3591,39 +3591,29 @@ test("an agent refused room for memory reads how much the box or resize asks for
   await tool("box_acquire", { kind: "linux" });
   const box = await only(app);
   const host = "build-1";
-  backend.resizeRoom = { ok: false, message: "build-1 has 1 GiB of memory free, less than the 4 GiB more the box needs. Release a box or ask for less memory.", warm: null, hosts: [{ host, ok: false, limits: [{ resource: "memory", used: 15 * 1024, total: 16 * 1024, reserve: 0, unit: "MiB" }] }] };
+  backend.resizeRoom = { ok: false, message: "build-1 has 1 GiB of memory free, less than the 4 GiB more the box needs. Release a box or ask for less memory.", warm: null, hosts: [{ host, ok: false, limits: [{ resource: "memory", used: 15 * 1024, total: 16 * 1024, reserve: 0, unit: "MiB", oneBoxFitsMiB: 5 * 1024 }] }] };
   assert.equal(text(await tool("box_resize", { box: box.name, memory_gib: 8 })), "build-1 has 1 GiB of memory free, less than the 4 GiB more the box needs. The resize asks for 8 GiB memory, and at most 5 GiB fits on build-1 now.");
-  const full = { ok: false, message: "build-1 has 3 GiB of memory free and keeps 1 GiB free, so a box with 8 GiB does not fit. Ask for less memory, release a box, or lower the memory kept free in BB Box's settings.", warm: null, hosts: [{ host, ok: false, limits: [{ resource: "memory" as const, used: 13 * 1024, total: 16 * 1024, reserve: 1024, unit: "MiB" as const }] }] };
+  const full = { ok: false, message: "build-1 has 3 GiB of memory free and keeps 1 GiB free, so a box with 8 GiB does not fit. Ask for less memory, release a box, or lower the memory kept free in BB Box's settings.", warm: null, hosts: [{ host, ok: false, limits: [{ resource: "memory" as const, used: 13 * 1024, total: 16 * 1024, reserve: 1024, unit: "MiB" as const, oneBoxFitsMiB: 2 * 1024 }] }] };
   (backend as unknown as { capacity: Backend["capacity"] }).capacity = async () => full;
   const refused = text(await tool("box_acquire", { kind: "linux", memory_gib: 8 }));
   assert.match(refused, /^build-1 has 3 GiB of memory free and keeps 1 GiB free, so a box with 8 GiB does not fit\. The box asks for 8 GiB memory, and at most 2 GiB fits on build-1 now\./);
   assert.doesNotMatch(refused, /[Aa]sk for less memory/);
 });
 
-test("an agent's memory fact takes the smallest fit on each host, then the largest across hosts refused only for memory (128)", async (t) => {
+test("an agent's memory fact is the backend's smallest fit on a host, then the largest across hosts, and none where no backend gives one (128)", async (t) => {
   const { harness, world, tool } = await start();
   t.after(() => harness.lifecycle.dispose());
   const backend = world.backend!;
   let room: Capacity = { ok: false, message: "build-1 has no room for a box with 12 GiB.", warm: null, hosts: [] };
   (backend as unknown as { capacity: Backend["capacity"] }).capacity = async () => room;
-  const guests = (used: number) => ({ resource: "guests" as const, used, total: 10, reserve: 0, unit: "count" as const });
-  const memory = (id: string, used: number, total: number) => ({ resource: "memory" as const, id, used: used * 1024, total: total * 1024, reserve: 0, unit: "MiB" as const });
-  room = { ...room, hosts: [{ host: "build-1", ok: false, limits: [guests(5), memory("committed", 20, 24), memory("in use", 4, 12)] }] };
+  const guests = { resource: "guests" as const, used: 10, total: 10, reserve: 0, unit: "count" as const };
+  const memory = (id: string, fitsGiB?: number) => ({ resource: "memory" as const, id, used: 0, total: 64 * 1024, reserve: 0, unit: "MiB" as const, ...(fitsGiB === undefined ? {} : { oneBoxFitsMiB: fitsGiB * 1024 }) });
+  room = { ...room, hosts: [{ host: "build-1", ok: false, limits: [memory("committed", 4), memory("in use", 8)] }] };
   assert.match(text(await tool("box_acquire", { kind: "linux", memory_gib: 12 })), /The box asks for 12 GiB memory, and at most 4 GiB fits on build-1 now\./);
-  room = { ...room, hosts: [{ host: "build-1", ok: false, limits: [guests(5), memory("committed", 22, 24)] }, { host: "build-2", ok: false, limits: [guests(10), memory("committed", 18, 24)] }] };
+  room = { ...room, hosts: [{ host: "build-1", ok: false, limits: [memory("committed", 2)] }, { host: "build-2", ok: false, limits: [guests, memory("committed")] }, { host: "build-3", ok: false, limits: [memory("committed", 1)] }] };
   assert.match(text(await tool("box_acquire", { kind: "linux", memory_gib: 12 })), /The box asks for 12 GiB memory, and at most 2 GiB fits on build-1 now\./);
-});
-
-test("an agent refused a cores-only resize reads no memory fact, though the host is below its memory reserve (128)", async (t) => {
-  const { harness, app, world, tool } = await start();
-  t.after(() => harness.lifecycle.dispose());
-  const backend = world.backend!;
-  backend.resizeWays = { cores: "live", memory: "live", disk: "no", shrinks: true };
-  await tool("box_acquire", { kind: "linux" });
-  const box = await only(app);
-  const said = "build-1 has 2 cores free, fewer than the 6 more the box needs.";
-  backend.resizeRoom = { ok: false, message: said, warm: null, hosts: [{ host: "build-1", ok: false, limits: [{ resource: "memory", used: 15.5 * 1024, total: 16 * 1024, reserve: 1024, unit: "MiB" }] }] };
-  assert.equal(text(await tool("box_resize", { box: box.name, cores: 8 })), said);
+  room = { ...room, hosts: [{ host: "build-2", ok: false, limits: [guests, memory("committed")] }] };
+  assert.doesNotMatch(text(await tool("box_acquire", { kind: "linux", memory_gib: 12 })), /asks for 12 GiB memory/);
 });
 
 test("box_acquire, box_status, box_start and box_fork read an agent a guest's facts without the next steps people read (126)", async (t) => {
@@ -7427,7 +7417,7 @@ test("an agent reads a device's failure as facts in box_acquire, box_status and 
     at: 0,
   };
   Object.assign(app.devices, { recorded: () => undefined, view: () => ({ is: "connected", version: 5, protocol: 1, state }), control: async () => ({ id: "a", ok: false, error: { code: "not-booted", words: "The iPhone 17 has not booted." }, state }) });
-  const stateWords = facts.replace(/\.$/, "");
+  const stateWords = facts;
   const acquired = text(await tool("box_acquire", { kind: "ios" }));
   assert.ok(acquired.includes(`\nThe iPhone 17 did not boot: ${facts}`), acquired);
   assert.ok(acquired.includes(`\nDevice state: failed: ${stateWords}\n`), acquired);
@@ -7493,6 +7483,15 @@ test("box_device switch in a shared ios box is refused before it reaches the dev
   assert.equal(text(refused), `Box ${phone.name}: A shared ios box has only the iPhone 18 Pro, the model every slot is made with, so it cannot switch to the iPhone 17. An ios box with dedicated: true is a VM of its own, which switches between every model box_list gives, the iPhone 17 among them.`);
   assert.match(text(await tool("box_device", { box: phone.name, action: "switch", device: "Pixel 8" })), /is not an iOS device|has no Pixel 8/);
   assert.deepEqual(sent, [], "no switch reaches a slot's device");
+});
+
+test("an agent refused gpu none for a kind that always has a GPU reads the fact and no Next: line (128)", async (t) => {
+  const linux: BoxKind = { ...FAKE_KINDS[0]!, gpuParts: ["shared"], capabilities: { ...FAKE_KINDS[0]!.capabilities, gpu: true } };
+  const { harness, tool } = await start(undefined, { kinds: [linux] });
+  t.after(() => harness.lifecycle.dispose());
+  const refused = await tool("box_acquire", { kind: "linux", gpu: "none" });
+  assert.ok(isError(refused));
+  assert.match(text(refused), /Without gpu, a linux box gets the GPU its kind has when not asked for\. BB Box changed nothing\.$/);
 });
 
 test("box_record and box_run in a shared macos box read an agent which box has a desktop (128)", async (t) => {

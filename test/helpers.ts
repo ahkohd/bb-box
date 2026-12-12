@@ -48,6 +48,10 @@ export function disposedOnceTheFileEnds(): <T extends { dispose(): Promise<void>
 }
 
 /** A fresh directory, removed when the test process exits. */
+export function oneBoxFitsMiB(capacity: { readonly hosts: readonly { readonly limits: readonly { readonly oneBoxFitsMiB?: number }[] }[] }): number | undefined {
+  return capacity.hosts.flatMap((host) => host.limits).find((limit) => limit.oneBoxFitsMiB !== undefined)?.oneBoxFitsMiB;
+}
+
 export function tempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), `bb-box-${prefix}-`));
   temporary.push(dir);

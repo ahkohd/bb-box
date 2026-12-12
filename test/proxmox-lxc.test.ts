@@ -19,7 +19,7 @@ import { judgeGpuHelper, parseGpuHelper } from "../src/backends/proxmox-lxc/gpu-
 import { FAKE_TOKEN, FakeProxmox, TOKEN_ROLE } from "./fake-proxmox.ts";
 import { factsOnly } from "../src/core/advice.ts";
 import { CARD_A, CARD_B, FakeNode, REPORT_VMID, cardLines, marker } from "./gpu-helper/node.ts";
-import { FAKE_SSH_BINARY, MemoryStorage, fakeSsh, lxcConfig, lxcWarm, tempDir, testContext } from "./helpers.ts";
+import { FAKE_SSH_BINARY, MemoryStorage, fakeSsh, lxcConfig, lxcWarm, oneBoxFitsMiB, tempDir, testContext } from "./helpers.ts";
 
 const GiB = 2 ** 30;
 
@@ -223,6 +223,8 @@ test("capacity refuses more cores than the node has, more memory than is free an
   const memory = await backend.capacity("linux", { cores: 2, memoryMiB: 48 * 1024, diskGiB: null }, waiting(), signal());
   assert.equal(memory.ok, false);
   assert.match(memory.message!, /pve has 48 GiB of memory free and keeps 4 GiB free, so a linux box with 48 GiB memory does not fit/);
+  assert.equal(oneBoxFitsMiB(memory), 44 * 1024);
+  assert.equal(oneBoxFitsMiB(await backend.capacity("linux", { cores: 32, memoryMiB: 48 * 1024, diskGiB: null }, waiting(), signal())), undefined, "refused for its cores too");
 
   proxmox.storage.set("local-lvm", { total: 900 * GiB, avail: 100 * GiB });
   assert.equal((await backend.capacity("linux", { cores: 2, memoryMiB: 4096, diskGiB: 50 }, waiting(), signal())).ok, true, "42 GiB more leaves 58 GiB free");
@@ -2251,6 +2253,8 @@ test("a container resizes live in every part, with room for what it grows by, an
   assert.equal(tight.room.ok, false);
   assert.equal(tight.room.message, "pve has 7 GiB of memory free and keeps 4 GiB free, so the 4 GiB more the box needs does not fit. Release a box, ask for less memory, or lower the memory kept free in BB Box's settings.");
   assert.equal((await backend.planResize(guest, "linux", { ...to, memoryMiB: 4096 }, [], signal())).room.ok, true, "the same memory needs none");
+  assert.equal(oneBoxFitsMiB(tight.room), 7 * 1024);
+  assert.equal(oneBoxFitsMiB((await backend.planResize(guest, "linux", { ...to, cores: 32 }, [], signal())).room), undefined, "refused for its cores too");
   proxmox.memory = { total: 64 * GiB, available: 48 * GiB };
   assert.equal((await backend.planResize(guest, "linux", { ...to, cores: 32 }, [], signal())).room.message, "pve has 16 CPU threads, fewer than the 32 cores asked for. Ask for at most 16 cores.");
   proxmox.storage.set("local-lvm", { total: 900 * GiB, avail: 55 * GiB });

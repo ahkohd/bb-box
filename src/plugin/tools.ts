@@ -80,7 +80,7 @@ export const HINTS: Record<BoxErrorCode, string | null> = {
 
 const NO_HINT = "";
 
-const REFUSAL_DIRECTS = /\b(?:A box with gpu \w+ (?:has|shares)|The box keeps its|A linux-desktop-cpu box has|Without gpu,|A fork with gpu)\b/;
+const REFUSAL_DIRECTS = /\b(?:A box with gpu \w+ (?:has|shares)|The box keeps its|A linux-desktop-cpu box has|A fork with gpu)\b|\bWithout gpu,/;
 const REFUSAL_NAMES_ITS_TOOL = /(?:^|[.:] )box_[a-z_]+ (?:with [^.]*? )?[a-z]+s\b|\bbb box [a-z]/m;
 
 function refusalTakesNoHint(said: string): boolean {
@@ -105,7 +105,7 @@ export function failure(error: unknown, action: string): PluginAgentToolResult {
   return { content: [{ type: "text", text: agentErrorText(error, action, hint) }], isError: true };
 }
 
-function withoutStop(text: string): string {
+export function withoutStop(text: string): string {
   return text.replace(/[.!?]+$/, "");
 }
 
@@ -120,7 +120,7 @@ export function seenByAgent(box: BoxRecord): BoxRecord {
 
 export function deviceSeenByAgent(state: DeviceState): DeviceState {
   const power = state.power;
-  return power.is === "failed" ? ({ ...state, power: { ...power, error: { ...power.error, words: withoutStop(factsOnly(power.error.words, "It failed.")) } } } as DeviceState) : state;
+  return power.is === "failed" ? ({ ...state, power: { ...power, error: { ...power.error, words: factsOnly(power.error.words, "It failed.") } } } as DeviceState) : state;
 }
 
 /** box_run's answer when bb-box restarted while its command ran: `sure` when bb-box stopped it itself (#405). */

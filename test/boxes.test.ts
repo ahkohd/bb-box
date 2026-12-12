@@ -1877,6 +1877,7 @@ test("an acquire may name its provider, by name, ID or host, without case; only 
 
   // A name that matches none, or a provider without the kind, or two providers.
   await assert.rejects(acquire("elsewhere"), /No provider is called "elsewhere"\. linux comes from: Fake host, Fake host on devpc\. Leave "on" out for the first with room\./);
+  await assert.rejects(acquire("elsewhere"), (error: unknown) => error instanceof BoxError && error.agentMessage === 'No provider is called "elsewhere". linux comes from: Fake host, Fake host on devpc.');
   await assert.rejects(acquire("devpc", "no-such-kind"), /There is no "no-such-kind" kind/);
   const second = new FakeBackend({ root: tempDir("boxes-third"), storage: scopedStorage(world.kv, "backend/fake:third/"), id: "fake:third", hosts: ["lab"], kinds: [FAKE_KINDS[1]!] }) as unknown as Backend;
   world.others = [other, second];
@@ -1890,6 +1891,7 @@ test("an acquire may name its provider, by name, ID or host, without case; only 
   // A provider that is off is said to be off; one that is full refuses with its words and names the others.
   world.off.add("fake:second");
   await assert.rejects(acquire("devpc"), /Fake host on devpc is off; turn it on in BB Box's settings\. linux also comes from Fake host\. Leave "on" out for the first with room\.$/);
+  await assert.rejects(acquire("devpc"), (error: unknown) => error instanceof BoxError && /linux also comes from Fake host\. Without on, the box goes to the first with room\.$/.test(error.agentMessage ?? ""));
   world.off.delete("fake:second");
   const full = new FakeBackend({ root: tempDir("boxes-full"), storage: scopedStorage(world.kv, "backend/fake:full/"), id: "fake:full", hosts: ["lab2"], maxGuests: 0 }) as unknown as Backend;
   world.others = [other, second, full];
@@ -1932,6 +1934,7 @@ test("linux-kvm asks for a VM with KVM, and is refused, naming KVM, where no VM 
   const vm: BoxKind = { ...FAKE_KINDS[0]!, capabilities: { ...FAKE_KINDS[0]!.capabilities, features: ["docker", "kernel"] } };
   const without = setup({ kinds: [vm] });
   await assert.rejects(without.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux-kvm" }), /have no KVM\. Ask for linux if the box can do without it\./);
+  await assert.rejects(without.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux-kvm" }), (error: unknown) => error instanceof BoxError && /have no KVM\. A linux box is made without it\.$/.test(error.agentMessage ?? ""));
   const kvm: BoxKind = { ...vm, capabilities: { ...vm.capabilities, features: ["docker", "kernel", "kvm"] } };
   const world = setup({ kinds: [kvm] });
   const plain = new FakeBackend({ root: tempDir("boxes-plain-kvm"), storage: scopedStorage(world.kv, "backend/fake:plain/"), id: "fake:plain", hosts: ["devpc"] }) as unknown as Backend;
@@ -1957,6 +1960,7 @@ test("an acquire may name several providers: the first with room among them in a
   // A mistake anywhere refuses the whole acquire, and so does an empty list.
   await assert.rejects(acquire(["devpc", "elsewhere"]), /No provider is called "elsewhere"\. linux comes from: Fake host, Fake host on devpc, Fake host on lab2\. Leave "on" out for the first with room\./);
   await assert.rejects(acquire([]), /Name a provider in "on", or leave it out for the first with room\. linux comes from: Fake host, Fake host on devpc, Fake host on lab2\.$/);
+  await assert.rejects(acquire([]), (error: unknown) => error instanceof BoxError && error.agentMessage === "on holds no provider's name. linux comes from: Fake host, Fake host on devpc, Fake host on lab2.");
   await assert.rejects(acquire([" ", ""]), /Name a provider in "on"/);
   assert.equal((await world.boxes.list(THREAD)).length, before, "nothing was placed");
 
@@ -2797,7 +2801,8 @@ test("an offer must still have an alias's features once its room is checked, a b
     (error: unknown) =>
       error instanceof BoxError &&
       error.code === "unknown_kind" &&
-      error.message === `linux boxes from ${world.backend.label} have no Docker. Ask for linux if the box can do without it.`,
+      error.message === `linux boxes from ${world.backend.label} have no Docker. Ask for linux if the box can do without it.` &&
+      error.agentMessage === `linux boxes from ${world.backend.label} have no Docker. A linux box is made without it.`,
   );
   assert.deepEqual(await world.boxes.list(THREAD), [], "nothing was made");
   assert.deepEqual((await world.boxes.list(SPARES)).map((box) => box.id), [spare.id], "the spare gave no room for nothing");
@@ -3383,6 +3388,7 @@ test("an acquire with a device tries only the offers whose image has it, and the
   assert.equal((await world.boxes.get(THREAD, fold.name)).askedDevice, "Pixel Fold", "as stored");
   await assert.rejects(acquire("Pixel Tablet"), refusedWith("unknown_device", /^No backend offers the Pixel Tablet now\. The android devices offered are: Pixel 8, Pixel Fold\.$/));
   await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "android", device: "Pixel Fold", on: world.backend.id }), refusedWith("unknown_device", /^Fake host has no Pixel Fold\. The Pixel Fold comes from: Fake host on lab\. Leave "on" out for the first with room\.$/));
+  await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "android", device: "Pixel Fold", on: world.backend.id }), agentReads("unknown_device", "Fake host has no Pixel Fold. The Pixel Fold comes from: Fake host on lab. Without on, the box goes to the first with room."));
   assert.equal((await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "android", device: "Pixel 8", on: world.backend.id })).backend, world.backend.id);
   await world.boxes.idle();
 });

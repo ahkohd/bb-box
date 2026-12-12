@@ -20,7 +20,7 @@ import { BackendError, type AcquireHooks, type Backend, type BoxIdentity, type M
 import { backendPart } from "../src/core/document.ts";
 import { TransportError } from "../src/transports/types.ts";
 import { dockerConfig, fakeDockerHost } from "./fake-docker.ts";
-import { MemoryStorage, lxcConfig, tempDir, testContext } from "./helpers.ts";
+import { MemoryStorage, lxcConfig, oneBoxFitsMiB, tempDir, testContext } from "./helpers.ts";
 
 const MiB = 2 ** 20;
 /** The linux kinds' small preset (028). */
@@ -788,6 +788,8 @@ test("counts every install's containers and the memory limits of running ones", 
   const big = await backend.capacity("linux", { cores: 4, memoryMiB: 12289, diskGiB: null }, [], signal());
   assert.equal(big.ok, false);
   assert.match(big.message!, /has 16 GiB of memory free and keeps 4 GiB free, so a box with 12 GiB does not fit/);
+  assert.equal(oneBoxFitsMiB(big), 12288);
+  assert.equal(oneBoxFitsMiB(await backend.capacity("linux", { cores: 8, memoryMiB: 12289, diskGiB: null }, [], signal())), undefined, "refused for its cores too");
   const cores = await backend.capacity("linux", { cores: 8, memoryMiB: 4096, diskGiB: null }, [], signal());
   assert.match(cores.message!, /has 4 cores, fewer than the 8 asked for/);
   const disk = await backend.capacity("linux", { ...SMALL, diskGiB: 32 }, [], signal());
@@ -1530,6 +1532,8 @@ test("a container's cores and memory resize live with docker update, with room f
   const tight = await backend.planResize(guest, "linux", { ...to, memoryMiB: 13 * 1024 }, [], signal());
   assert.equal(tight.room.message, "fake-docker has 12 GiB of memory free and keeps 4 GiB free, so the 9 GiB more the box needs does not fit. Ask for less memory, release a box, or lower the memory kept free in BB Box's settings.");
   assert.equal((await backend.planResize(guest, "linux", { ...to, memoryMiB: 12 * 1024 }, [], signal())).room.ok, true);
+  assert.equal(oneBoxFitsMiB(tight.room), 12 * 1024);
+  assert.equal(oneBoxFitsMiB((await backend.planResize(guest, "linux", { ...to, cores: 10, memoryMiB: 13 * 1024 }, [], signal())).room), undefined, "refused for its cores too");
   assert.equal((await backend.planResize(guest, "linux", { ...to, cores: 10 }, [], signal())).room.message, "fake-docker has 8 cores, fewer than the 10 asked for. Ask for at most 8 cores.");
 
   const grown = await backend.resize(guest, "linux", to, { restart: false }, signal());

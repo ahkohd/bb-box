@@ -157,6 +157,7 @@ test("naming a reserved backend in on, from a thread outside its projects, is re
         assert.ok(error instanceof BoxError);
         assert.equal(error.code, "unknown_provider");
         assert.match(error.message, /is kept for certain projects, and this thread('s project is not one of them| has no project), so it cannot make this box\. linux comes from: Fake host on devpc\./);
+        assert.match(error.agentMessage ?? "", /so it cannot make this box\. linux comes from: Fake host on devpc\.$/);
         assert.ok(!error.message.includes(WORK), "the projects are not named");
         return true;
       });

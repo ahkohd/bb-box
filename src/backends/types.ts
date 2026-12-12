@@ -576,6 +576,12 @@ export interface Limit {
   /** The part kept back for the host. */
   readonly reserve: number;
   readonly unit: "MiB" | "count";
+  readonly oneBoxFitsMiB?: number;
+}
+
+export function withMemoryFit(limits: readonly Limit[], oneBoxFitsMiB: number | null): Limit[] {
+  const first = limits.findIndex((limit) => limit.resource === "memory");
+  return limits.map((limit, at) => (oneBoxFitsMiB === null || at !== first ? limit : { ...limit, oneBoxFitsMiB: Math.max(0, oneBoxFitsMiB) }));
 }
 
 /** How the thread's own machine reaches a box. */

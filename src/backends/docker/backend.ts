@@ -71,6 +71,7 @@ import {
   type LeasedAddressNow,
   type ImageBuild,
   type Limit,
+  withMemoryFit,
   type MachineAccess,
   type PowerState,
   type ReleaseHooks,
@@ -1168,6 +1169,7 @@ export class DockerBackend implements Backend {
     ];
 
     let why: string | null = null;
+    let fitsMiB: number | null = null;
     if (size.diskGiB !== null) {
       why = `a Docker box shares the host's disk, so ${PRODUCT} cannot give it a ${size.diskGiB} GiB disk of its own. Ask for the base disk`;
     } else if (info.cpus && size.cores > info.cpus) {
@@ -1177,6 +1179,7 @@ export class DockerBackend implements Backend {
         `${host} has ${guests} of the ${this.#config.boxes} ${PRODUCT} containers it may have, counting stopped boxes and other installs' boxes. ` +
         `Release a box, or raise the most boxes in ${PRODUCT}'s settings`;
     } else if (memoryFree - size.memoryMiB < reserve) {
+      fitsMiB = memoryFree - reserve;
       // Leads with what binds: the box when it needs more than is free, otherwise the memory kept free.
       const box = `a box with ${formatMiB(size.memoryMiB)}`;
       why =
@@ -1187,7 +1190,7 @@ export class DockerBackend implements Backend {
               ? `Ask for less memory, release a box, or lower the memory kept free in ${PRODUCT}'s settings`
               : `Release a box, or lower the memory kept free in ${PRODUCT}'s settings`);
     }
-    return { capacity: { host, ok: why === null, limits }, why };
+    return { capacity: { host, ok: why === null, limits: withMemoryFit(limits, fitsMiB) }, why };
   }
 
   #full(kind: string, why: string): string {
@@ -1950,16 +1953,18 @@ export class DockerBackend implements Backend {
     const limits: Limit[] = [{ resource: "memory", used: memoryUsed, total: info.memoryMiB, reserve, unit: "MiB" }];
     const grow = to.memoryMiB - from.memoryMiB;
     let why: string | null = null;
+    let fitsMiB: number | null = null;
     if (info.cpus && to.cores > info.cpus) {
       why = `${host} has ${info.cpus} cores, fewer than the ${to.cores} asked for. Ask for at most ${info.cpus} cores.`;
     } else if (grow > 0 && memoryFree - grow < reserve) {
+      fitsMiB = from.memoryMiB + memoryFree - reserve;
       why =
         grow > memoryFree
           ? `${host} has ${formatMiB(Math.max(0, memoryFree))} of memory free, less than the ${formatMiB(grow)} more the box needs. Ask for less memory or release a box.`
           : `${host} has ${formatMiB(memoryFree)} of memory free and keeps ${formatMiB(reserve)} free, so the ${formatMiB(grow)} more the box needs does not fit. ` +
             `Ask for less memory, release a box, or lower the memory kept free in ${PRODUCT}'s settings.`;
     }
-    return { ok: why === null, message: why, warm: null, hosts: [{ host, ok: why === null, limits }] };
+    return { ok: why === null, message: why, warm: null, hosts: [{ host, ok: why === null, limits: withMemoryFit(limits, fitsMiB) }] };
   }
 
   async gpuRoom(kind: string): Promise<GpuRoom> {

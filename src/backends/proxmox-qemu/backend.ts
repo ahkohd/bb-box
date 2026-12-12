@@ -108,6 +108,7 @@ import {
   type ImageBox,
   type ImageBuild,
   type Limit,
+  withMemoryFit,
   type PoolMember,
   type PowerState,
   type ReleaseHooks,
@@ -1199,7 +1200,8 @@ export class ProxmoxQemuBackend implements Backend {
       problems.push(`Every VMID from ${first} to ${last} is in use. Release a box, or widen the VMID range in ${PRODUCT}'s settings.`);
     }
     const ok = problems.length === 0;
-    return { ok, message: ok ? null : problems[0]!, warm, hosts: [{ host: api.node, ok, limits }] };
+    const fitsMiB = memoryProblem && problems.length === 1 ? memoryFree - keepMemoryMiB : null;
+    return { ok, message: ok ? null : problems[0]!, warm, hosts: [{ host: api.node, ok, limits: withMemoryFit(limits, fitsMiB) }] };
   }
 
   /**
@@ -1576,6 +1578,7 @@ export class ProxmoxQemuBackend implements Backend {
     const limits: Limit[] = [{ resource: "memory", used: memoryUsed, total: memoryTotal, reserve: keepMemoryMiB, unit: "MiB" }];
     const problems: string[] = [];
     if (node.cpus !== null && to.cores > node.cpus) problems.push(`${api.node} has ${node.cpus} CPU threads, fewer than the ${to.cores} cores asked for. Ask for at most ${node.cpus} cores.`);
+    const refusedBefore = problems.length;
     if (restart && memoryTotal > 0 && to.memoryMiB + effectiveMargin > memoryTotal) {
       problems.push(
         `${api.node} has ${formatMiB(memoryTotal)} of memory and keeps a ${formatMiB(effectiveMargin)} start memory margin, ` +
@@ -1598,6 +1601,7 @@ export class ProxmoxQemuBackend implements Backend {
         );
       }
     }
+    const memoryRefused = problems.length - refusedBefore;
     const grow = to.diskGiB !== null ? Math.max(0, to.diskGiB - (from.diskGiB ?? to.diskGiB)) : 0;
     if (disk) {
       const diskTotal = Math.floor(disk.total / MiB);
@@ -1613,7 +1617,8 @@ export class ProxmoxQemuBackend implements Backend {
       }
     }
     const ok = problems.length === 0;
-    return { ok, message: ok ? null : problems[0]!, warm: null, hosts: [{ host: api.node, ok, limits }] };
+    const fitsMiB = refusedBefore === 0 && memoryRefused > 0 && problems.length === memoryRefused ? Math.min(from.memoryMiB + memoryFree - keepMemoryMiB, restart ? memoryTotal - effectiveMargin : Infinity) : null;
+    return { ok, message: ok ? null : problems[0]!, warm: null, hosts: [{ host: api.node, ok, limits: withMemoryFit(limits, fitsMiB) }] };
   }
 
   /** A stop hibernates the VM to disk, which frees its memory, and a start resumes it. */
