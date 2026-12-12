@@ -93,6 +93,14 @@ export function moneyWords(amount: number, currency: Currency | null): string {
   return currency === "EUR" ? `EUR ${figure}` : `$${figure}`;
 }
 
+export function heldPriceWords(held: Pick<HeldRate, "currency" | "count" | "monthly" | "unknown">, estimate = false): string {
+  const known = held.count - held.unknown;
+  const figure = `about ${moneyWords(held.monthly, held.currency)} a month${held.unknown ? ` for ${known} of them` : ""}${estimate ? ", an estimate" : ""}`;
+  if (!held.unknown) return figure;
+  if (!known) return `at ${held.unknown === 1 ? "a price" : "prices"} ${PRODUCT} does not know`;
+  return `${figure}, and ${held.unknown} at a price ${PRODUCT} does not know`;
+}
+
 const A_CHANGE: Readonly<Record<CeilingChange, string>> = {
   take: "a take",
   undo: "an undo",
@@ -103,6 +111,10 @@ const A_CHANGE: Readonly<Record<CeilingChange, string>> = {
 
 function unknownPriceWords(input: CeilingInput): string {
   return `${PRODUCT} does not know what a snapshot on ${input.backend} costs, so ${A_CHANGE[input.change]} there is a person's to make, not an agent's.`;
+}
+
+function unknownHeldWords(input: CeilingInput, unknown: number): string {
+  return `${PRODUCT} does not know what ${unknown === 1 ? "1 snapshot" : `${unknown} snapshots`} held on ${input.backend} ${unknown === 1 ? "costs" : "cost"}, so it cannot tell whether ${A_CHANGE[input.change]} keeps within your ceiling, and ${A_CHANGE[input.change]} there is a person's to make, not an agent's.`;
 }
 
 const ONLY_YOU_CAN: Readonly<Record<CeilingChange, string>> = {
@@ -129,6 +141,7 @@ export function ceilingVerdict(input: CeilingInput): Verdict {
   if (!input.price) return { ok: true };
   if (!input.price.known && !input.byPerson) return { ok: false, why: unknownPriceWords(input) };
   if (!input.held) return { ok: false, why: `${PRODUCT} cannot read what ${input.backend} bills for snapshots just now, so it cannot tell what this would cost, and does not ${ONLY_YOU_CAN[input.change]} there now. It reads the bill again each time.` };
+  if (input.held.unknown && !input.byPerson) return { ok: false, why: unknownHeldWords(input, input.held.unknown) };
   const addsNothing = input.change === "keep" || input.change === "renew";
   const billed = input.held.billed;
   const adds = addsNothing ? 0 : billed ? (billed.used + 1 > billed.included ? billed.dailyEach * DAYS_A_MONTH : 0) : monthlyRate(input.price, input.bytes);

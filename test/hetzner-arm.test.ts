@@ -145,13 +145,24 @@ test("during the account limit's cool-down, an idle host of the other architectu
   assert.deepEqual([...api.servers.values()].map((server) => server.serverType), ["cax31"]);
 });
 
-test("the hosts' hours at list price count each host at its own type's price", async () => {
+test("the hours at list price count each host at its own type's price", async () => {
   const { backend } = armWorld();
   const hetzner = backend();
   await hetzner.acquire(identity("linux-arm64"), null, hooks().value, signal());
   const hours = (await hetzner.doctor(signal())).checks.find((each) => each.id === "hetzner.spend")!.detail;
-  assert.match(hours, /^The hosts' hours so far this month at list price, with IPv4: EUR 0\.03 before VAT/, "a cax31's hour, not a cpx42's");
+  assert.match(hours, /^The hours of hosts and image builds so far this month at list price, with IPv4: EUR 0\.03 before VAT/, "a cax31's hour, not a cpx42's");
   assert.match((await hetzner.doctor(signal())).checks.find((each) => each.id === "hetzner.hosts")!.detail, /\(cax31\): ready/);
+});
+
+test("where a new host's list price cannot be read, the doctor says what an hour more would come to is not known, and gives no figure for it", async () => {
+  const { api, backend } = armWorld();
+  const hetzner = backend();
+  await hetzner.acquire(identity("linux-arm64"), null, hooks().value, signal());
+  api.unpriced.add("cpx42");
+  const hours = (await hetzner.doctor(signal())).checks.find((each) => each.id === "hetzner.spend")!.detail;
+  assert.match(hours, /: EUR 0\.03 before VAT/, "the hours so far still have their figure");
+  assert.match(hours, /\. BB Box could not read the list price of a new host, so what an hour more of the 1 host and a new one would take it to is not known\.$/);
+  assert.doesNotMatch(hours, /would take it to EUR/);
 });
 
 test("the settings take an Arm server type, and refuse an x86 type there or an Arm type for the x86 hosts", () => {

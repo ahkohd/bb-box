@@ -76,7 +76,7 @@ function setup(options: { paid?: boolean; identityBootScript?: string } = {}) {
   } else fake.planKey = "trial";
   const storage = new MemoryStorage();
   const context = testContext(storage, "inst1", { id: "boat" });
-  const backend = disposed(
+  const made = () => disposed(
     new BoatBackend(CONFIG, context, {
       fetch: fake.fetch,
       sshBinary: FAKE_SSH_BINARY,
@@ -94,10 +94,11 @@ function setup(options: { paid?: boolean; identityBootScript?: string } = {}) {
       templates: { fingerprint: () => "fp1", setupArchive: async () => Buffer.from("") },
     }),
   );
+  const backend = made();
   const template = fake.add({ labels: { [LABELS.install]: "inst1", [LABELS.role]: TEMPLATE_ROLE, [LABELS.kind]: "linux", [LABELS.key]: "fp1" }, state: "archived", type: "default" });
   const record: TemplateRecord = { kind: "linux", sandbox: template.id, key: "fp1", builtAt: START, buildMs: 600_000, usedAt: null };
   void storage.set("template/linux", record);
-  return { fake, backend, storage, tick: (ms: number) => (clock += ms) };
+  return { fake, backend, storage, restarted: made, tick: (ms: number) => (clock += ms) };
 }
 
 function box(id = BOX): BoxIdentity {
@@ -136,7 +137,8 @@ test("a saved snapshot's price is boat's own, and not known where boat gives non
   assert.deepEqual(boatOffer(limits, null).price, notGiven);
   const allowance = { included: 10, used: 3, extra: 0, extraDailyDollars: 0, dailyEach: 0.0448 };
   assert.deepEqual(savedPrice(limits, allowance), { amount: 0.0448, currency: "USD", per: "day", known: true, included: 10 });
-  assert.deepEqual(savedPrice(limitsFrom(RECORDED_PAID_LIMITS), allowance), { amount: 0.056, currency: "USD", per: "day", known: true, included: 10 }, "the plan's own overage price first");
+  assert.deepEqual(savedPrice(limitsFrom(RECORDED_PAID_LIMITS), allowance), { amount: 0.0448, currency: "USD", per: "day", known: true, included: 10 }, "the allowance's price, which is the bill's, first");
+  assert.deepEqual(savedPrice(limitsFrom(RECORDED_PAID_LIMITS), null), { amount: 0.056, currency: "USD", per: "day", known: true }, "the plan's overage price where the allowance is not read");
 });
 
 test("boat's recorded answers: the paid plan allows saved snapshots at $0.056 a day past the 10 it includes; the trial and an unread plan do not", () => {
@@ -256,6 +258,38 @@ test("the list holds this install's saved snapshots only, with their state, and 
   assert.equal(backend.snapshotting("linux")!.price!.included, 10);
   fake.allowanceShown = false;
   await assert.rejects(backend.snapshotBill(), /no allowance/);
+});
+
+const turnOver = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("the price shown is the one the bill counts: boat's allowance, where it differs from its limits", async () => {
+  const { fake, backend } = setup();
+  fake.allowanceDayDollars = 0.0448;
+  await boxOn(backend);
+  const bill = await backend.snapshotBill();
+  assert.equal(bill.dailyEach, 0.0448);
+  assert.deepEqual(backend.snapshotting("linux")!.price, { amount: 0.0448, currency: "USD", per: "day", known: true, included: 10 });
+});
+
+test("a boat price is held only while boat gives it: a later listing without the allowance, or a restart, leaves it not known", async () => {
+  const { fake, backend, restarted } = setup();
+  fake.limitsDayDollars = null;
+  await boxOn(backend);
+  await backend.heldSnapshots();
+  assert.equal(backend.snapshotting("linux")!.price!.amount, 0.056);
+  fake.allowanceDayDollars = 0.0448;
+  await backend.heldSnapshots();
+  assert.equal(backend.snapshotting("linux")!.price!.amount, 0.0448, "a new rate with the same count");
+  const after = restarted();
+  await turnOver();
+  assert.equal(after.snapshotting("linux")!.price!.known, false, "no rate from before the restart");
+  await after.heldSnapshots();
+  assert.equal(after.snapshotting("linux")!.price!.amount, 0.0448);
+  fake.allowanceShown = false;
+  await after.heldSnapshots();
+  assert.equal(after.snapshotting("linux")!.price!.known, false, "no rate boat stopped giving");
+  await assert.rejects(backend.snapshotBill(), /no allowance/);
+  assert.equal(backend.snapshotting("linux")!.price!.known, false);
 });
 
 test("a delete removes the saved snapshot and confirms it gone; a name not of this install is never deleted", async () => {

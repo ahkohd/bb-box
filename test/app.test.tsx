@@ -10943,7 +10943,7 @@ test("a release whose failure the log lost still says it did not finish, with Re
 
 const SNAPSHOT_DOCUMENT: ConfigDocument = { schema: 1, revision: 4, backends: [{ id: "fake", type: "fake", enabled: true, fields: { url: "https://192.0.2.10:8006", token: { set: true }, key: { set: true } } }], kinds: {}, general: {} };
 
-function snapshotServer(paid: { past?: boolean; ceiling?: number; included?: { included: number; used: number }; billing?: "billed" | "estimate"; monthly?: number; count?: number } | null) {
+function snapshotServer(paid: { past?: boolean; ceiling?: number; included?: { included: number; used: number }; billing?: "billed" | "estimate"; monthly?: number; count?: number; unknown?: number } | null) {
   applied = SNAPSHOT_DOCUMENT;
   const backends = configState({}).backends.map((backend) => ({
     ...backend,
@@ -10951,7 +10951,7 @@ function snapshotServer(paid: { past?: boolean; ceiling?: number; included?: { i
     snapshots: {
       offers: [{ kinds: ["linux", "linux-desktop"], words: paid ? "its disk, or its disk and memory, while it runs · $0.056 a day each" : "its disk, or its disk and memory, while it runs · no charge" }],
       price: paid ? { amount: 0.056, currency: "USD" as const, per: "day" as const, known: true } : null,
-      paid: paid ? { currency: "USD" as const, count: paid.count ?? 2, unknown: 0, monthly: paid.monthly ?? 3.36, ceiling: paid.ceiling ?? 5, past: paid.past ?? false, included: paid.included ?? null, billing: paid.billing ?? null } : null,
+      paid: paid ? { currency: "USD" as const, count: paid.count ?? 2, unknown: paid.unknown ?? 0, monthly: paid.monthly ?? 3.36, ceiling: paid.ceiling ?? 5, past: paid.past ?? false, included: paid.included ?? null, billing: paid.billing ?? null } : null,
     },
   }));
   return server([], { config: { backends } });
@@ -12229,6 +12229,19 @@ test("070 unit 11: Settings say how many saved snapshots the account holds and t
   expect(await slot.findByText(/could not read what .* bills just now, so it counts each of the 3 saved snapshots it knows of at full price: about \$5\.04 a month, an estimate\./)).toBeTruthy();
   expect(document.querySelector("[data-bill-slot]")?.className).toContain("min-h-[3lh]");
   expect(slot.queryByText(/Spent this month so far/)).toBeNull();
+});
+
+test("Settings show no figure for snapshots whose price BB Box does not know, and say how many there are", async () => {
+  let slot = settings(snapshotServer({ billing: "estimate", monthly: 0, count: 1, unknown: 1 }).handlers, "#option/snapshots");
+  expect(await slot.findByText(/could not read what .* bills just now\. Held now: 1 saved snapshot, at a price BB Box does not know\./)).toBeTruthy();
+  expect(slot.queryByText(/\$0\.00/)).toBeNull();
+  cleanup();
+  slot = settings(snapshotServer({ billing: "estimate", monthly: 1.68, count: 3, unknown: 2 }).handlers, "#option/snapshots");
+  expect(await slot.findByText(/could not read what .* bills just now\. Held now: 3 saved snapshots, about \$1\.68 a month for 1 of them, an estimate, and 2 at a price BB Box does not know\./)).toBeTruthy();
+  cleanup();
+  slot = settings(snapshotServer({ monthly: 0, count: 2, unknown: 2 }).handlers, "#option/snapshots");
+  expect(await slot.findByText(/Held now: 2 snapshots, at prices BB Box does not know\./)).toBeTruthy();
+  expect(slot.queryByText(/\$0\.00/)).toBeNull();
 });
 
 const GPU_DRIVER: ConfigState["drivers"][number] = {

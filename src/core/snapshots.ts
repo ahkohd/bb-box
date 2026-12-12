@@ -1093,7 +1093,13 @@ export class Snapshots {
       const said = `${PRODUCT} cannot take a snapshot of box ${box.name} with its memory: ${why}`;
       throw new BoxError("unsupported", said, `${factsOnly(`${PRODUCT} cannot take a snapshot of box ${box.name} with its memory: ${plan.take.memoryWhyForAgent ?? why}`)} box_snapshot with memory false takes one of its disk.`);
     }
-    return { box: { ...box, guest: box.guest }, backend, offer, plan, memory };
+    return { box: { ...box, guest: box.guest }, backend, offer: this.#offerAsPlanned(backend, box, box.guest), plan, memory };
+  }
+
+  #offerAsPlanned(backend: Backend, box: BoxRecord, guest: Guest): Snapshotting {
+    const offer = this.offerFor(backend, box.kind);
+    if (!offer) throw new BoxError("unsupported", noSnapshotsWords(backend, box, guest));
+    return offer;
   }
 
   #admit(caller: Caller, standing: Standing, context: TakeContext, spends: readonly TakeSpend[], now: number): { readonly refused: BoxError } | { readonly evicts: SnapshotRecord | null } {
@@ -2640,7 +2646,7 @@ export class Snapshots {
         `${PRODUCT} would copy box ${box.name} in full as the undo of this restore, and it makes such a copy only of a box whose identity reset works now, so that a copy that started before it is disarmed gives up the box's identity. Box ${box.name} has none that ${PRODUCT} could read${box.state === "ready" ? "" : ", as it is stopped"}.${caller.is === "agent" ? "" : " Restore without an undo, with --no-undo, or start the box first."}`,
       );
     }
-    return { box: { ...box, guest: box.guest }, target, backend, offer, plan, byCopy, swap, fromSnapshot, anyway, forkSafe, through: route.through, onAMachine: seen.onAMachine, losses: seen.losses };
+    return { box: { ...box, guest: box.guest }, target, backend, offer: this.#offerAsPlanned(backend, box, box.guest), plan, byCopy, swap, fromSnapshot, anyway, forkSafe, through: route.through, onAMachine: seen.onAMachine, losses: seen.losses };
   }
 
   async checkFork(caller: Caller, box: Pick<BoxRecord, "id">, standing: Standing, ref: string, input: ForkInput = {}): Promise<ForkCheck> {
@@ -4174,6 +4180,7 @@ export class Snapshots {
           ...(record.storage === null && held.storage ? { storage: held.storage } : {}),
           ...(later ? { keptUntil: held.keptUntil, keptAt: record.keptAt ?? now, owner: "person" as const } : {}),
           ...(held.dependsOn && !sameIds(held.dependsOn, record.dependsOn) ? { dependsOn: held.dependsOn } : {}),
+          ...this.#providerPriceNow(backend, record),
           ...back,
         };
         if (Object.keys(change).length) {
@@ -4213,6 +4220,12 @@ export class Snapshots {
     for (const thread of touched) this.#notify(thread);
     const copying = new Set(ledger.unsettled().flatMap((operation) => [operation.guests?.old?.ref, operation.guests?.new?.ref].filter((ref): ref is string => !!ref)));
     return listing.filter((held) => held.where === "held-copy" && held.state !== "complete" && preferred.get(held.id) !== held && !copying.has(held.guest.ref) && ledger.record(held.id)?.livesOn.ref !== held.guest.ref);
+  }
+
+  #providerPriceNow(backend: Backend, record: SnapshotRecord): { readonly price?: Price } {
+    const offer = this.offerFor(backend, record.box.kind);
+    if (!record.price || offer?.lives !== "provider" || !offer.price || JSON.stringify(offer.price) === JSON.stringify(record.price)) return {};
+    return { price: offer.price };
   }
 
   #priceOfFound(backend: Backend, kind: string | null): Price | null {

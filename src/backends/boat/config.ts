@@ -7,7 +7,7 @@ export type BoatKind = (typeof BOAT_TEMPLATE_KINDS)[number];
 export const BOAT_KINDS: readonly BoatKind[] = ["linux", "linux-desktop-cpu", "android"];
 
 function listPricesWords(): string {
-  return SIZE_SHAPES.map((shape, index) => (index === 0 ? `$${shape.dollarsPerHour.toFixed(3)} an hour for ${shape.cores} cores and ${shape.memoryGB} GB` : `$${shape.dollarsPerHour.toFixed(3)} for ${shape.cores} and ${shape.memoryGB}`)).join(", ");
+  return SIZE_SHAPES.map((shape) => `${shape.size}, ${shape.cores} cores and ${shape.memoryGB} GB, $${shape.dollarsPerHour.toFixed(3)} an hour`).join("; ");
 }
 
 export interface BoatConfig {

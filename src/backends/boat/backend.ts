@@ -83,7 +83,6 @@ export const LABELS = {
 } as const;
 
 const SAVE_TASK = "save:";
-const ALLOWANCE_KEY = "saved-allowance";
 const STAGING_ABANDONED_MS = 60 * 60_000;
 const DELETE_TASK = "delete:";
 const GUEST_TOKEN_LETTERS = "abcdefghijkmnpqrstuvwxyz23456789";
@@ -417,9 +416,6 @@ export class BoatBackend implements Backend {
       ...options.templates,
     });
     void this.#readAndroidOffer().catch((error) => context.logError("read boat's Android template", error));
-    void context.storage.get<SavedAllowance>(ALLOWANCE_KEY).then((kept) => {
-      if (kept && !this.#lastAllowance) this.#lastAllowance = kept;
-    }, (error: unknown) => context.logError("read boat's saved snapshot allowance", error));
   }
 
   get #logName(): string {
@@ -748,8 +744,8 @@ export class BoatBackend implements Backend {
 
   async snapshotBill(signal?: AbortSignal): Promise<SnapshotBill> {
     const listed = await this.#api.savedSnapshots(signal);
+    this.#lastAllowance = listed.allowance;
     if (!listed.allowance) throw new Error("boat's list of saved snapshots gave no allowance to count the bill by.");
-    await this.#keepAllowance(listed.allowance);
     return billOf(listed.allowance, listed.snapshots.map((saved) => saved.name));
   }
 
@@ -765,12 +761,6 @@ export class BoatBackend implements Backend {
 
   #templatesItMayBuild(): readonly BoatKind[] {
     return this.#offered().filter((kind) => kind !== "android" || this.#config.androidLicence);
-  }
-
-  async #keepAllowance(allowance: SavedAllowance): Promise<void> {
-    const changed = this.#lastAllowance?.included !== allowance.included;
-    this.#lastAllowance = allowance;
-    if (changed) await this.#context.storage.set(ALLOWANCE_KEY, allowance).catch((error: unknown) => this.#context.logError("keep boat's saved snapshot allowance", error));
   }
 
   async planSnapshots(guest: Guest, kind: string, target: SnapshotRef | null, signal?: AbortSignal): Promise<SnapshotPlan> {
@@ -881,7 +871,7 @@ export class BoatBackend implements Backend {
 
   async heldSnapshots(signal?: AbortSignal): Promise<readonly HeldSnapshot[]> {
     const listed = await this.#api.savedSnapshots(signal);
-    if (listed.allowance) await this.#keepAllowance(listed.allowance);
+    this.#lastAllowance = listed.allowance;
     const mine = listed.snapshots.flatMap((saved) => {
       const parsed = parseSavedName(saved.name);
       return parsed && parsed.install === this.#owner.scope ? [{ saved, parsed }] : [];

@@ -20,7 +20,7 @@ import { SNAPSHOT_TABLES, migrateFile, moveFromMain, openBoxFiles, unopenedFiles
 import { BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
 import { SNAPSHOT_MIGRATIONS, SnapshotStore } from "../src/plugin/snapshot-store.ts";
 import { backendSnapshotsView, takenText } from "../src/plugin/snapshot-words.ts";
-import { bulkApply } from "../src/plugin/snapshots-tab.ts";
+import { bulkApply, snapshotsTab } from "../src/plugin/snapshots-tab.ts";
 import { costUntilDeletedWords } from "../src/app/snapshot-words.ts";
 import { FakeBackend } from "./fake-backend.ts";
 import { FakeSnapshots as Provider, type Held } from "./fake-snapshots.ts";
@@ -217,6 +217,12 @@ test("a price BB Box does not know is admitted for the person, and refused for a
   assert.equal(atPriceWords(unknown), "at a price BB Box does not know");
   assert.equal(costUntilDeletedWords(unknown), "Its price is not known.");
   assert.equal(costUntilDeletedWords({ ...unknown, amount: 0.0448, known: true }), "It costs $0.0448 a day until it is deleted.");
+  assert.deepEqual(snapshotsTab(state.snapshots, [box], state.now).line.paid, ["Fake host 1 held, at a price BB Box does not know"], "no number for a rate BB Box does not know");
+  state.price = { amount: 0.056, currency: "USD", per: "day", known: true };
+  state.settings = { ceilings: { [state.backend.id]: 100 } };
+  assert.equal((await rejection(state.snapshots.take(agent, box, standing(box)))).message, "BB Box does not know what 1 snapshot held on Fake host costs, so it cannot tell whether a take keeps within your ceiling, and a take there is a person's to make, not an agent's.", "the unknown one is not counted as free");
+  assert.equal((await state.snapshots.take(COMMAND, box, standing(box), { name: "known" })).snapshot?.state, "ready");
+  assert.deepEqual(snapshotsTab(state.snapshots, [box], state.now).line.paid, ["Fake host 2 held, about $1.68 a month for 1 of them, and 1 at a price BB Box does not know"]);
 });
 
 test("a locked guest and a plan that cannot take are refused with their words, before anything is recorded", async () => {

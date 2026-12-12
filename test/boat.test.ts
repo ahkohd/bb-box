@@ -59,7 +59,7 @@ const LABEL_KEYS = { install: LABELS.install, role: LABELS.role, kind: LABELS.ki
 
 test("the most boxes setting lists every boat size's list price, xlarge included", () => {
   const help = BOAT_FIELDS[BOAT_KEYS.mostBoxes]!.description ?? "";
-  assert.match(help, /billed by the second while it runs: \$0\.018 an hour for 2 cores and 4 GB, \$0\.036 for 4 and 8, \$0\.072 for 8 and 16, \$0\.200 for 16 and 32\. A stopped box costs nothing\./);
+  assert.match(help, /billed by the second while it runs: small, 2 cores and 4 GB, \$0\.018 an hour; default, 4 cores and 8 GB, \$0\.036 an hour; large, 8 cores and 16 GB, \$0\.072 an hour; xlarge, 16 cores and 32 GB, \$0\.200 an hour\. A stopped box costs nothing\./);
   assert.deepEqual(SIZE_SHAPES.map((shape) => shape.size), ["small", "default", "large", "xlarge"]);
 });
 

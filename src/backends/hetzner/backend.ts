@@ -761,10 +761,11 @@ export class HetznerBackend implements Backend {
       const limit = this.#config.monthlyLimitEurosBeforeVat;
       const status = limit !== null && hours >= limit ? "warn" : "ok";
       const running = live.length;
-      const projected = hours + (await this.#nextHourWithANewHost("x86", signal).catch(() => 0));
-      const projection = `An hour more of ${running ? `the ${running} host${running === 1 ? "" : "s"} and ` : ""}a new one would take it to ${euros(projected)}${limit !== null && projected > limit ? ", past the limit, so no new host is made now" : ""}.`;
+      const nextHour = await this.#nextHourWithANewHost("x86", signal).catch(() => null);
+      const more = `an hour more of ${running ? `the ${running} host${running === 1 ? "" : "s"} and ` : ""}a new one`;
+      const projection = nextHour === null ? `${PRODUCT} could not read the list price of a new host, so what ${more} would take it to is not known.` : `${more.charAt(0).toUpperCase()}${more.slice(1)} would take it to ${euros(hours + nextHour)}${limit !== null && hours + nextHour > limit ? ", past the limit, so no new host is made now" : ""}.`;
       const counted = `${HOURS_AT_LIST_PRICE.charAt(0).toUpperCase()}${HOURS_AT_LIST_PRICE.slice(1)}: ${euros(hours)} before VAT${limit === null ? ", with no limit set" : `, of the ${euros(limit)} limit`}. It leaves out ${HOURS_LEAVE_OUT}.`;
-      push("hetzner.spend", "Hosts' hours at list price", status, `${counted} ${projection}`, status === "warn" ? `${PRODUCT} makes no host past the limit. Raise it in the backend's settings, or wait for next month.` : null);
+      push("hetzner.spend", "Hours of hosts and image builds at list price", status, `${counted} ${projection}`, status === "warn" ? `${PRODUCT} makes no host past the limit. Raise it in the backend's settings, or wait for next month.` : null);
     }
 
     for (const record of live.filter((each) => each.state === "ready")) {

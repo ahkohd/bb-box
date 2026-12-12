@@ -27,7 +27,7 @@ export function parseSavedName(name: string): { readonly install: string; readon
 const PRICE_NOT_GIVEN: Price = { amount: 0, currency: "USD", per: "day", known: false };
 
 export function savedPrice(limits: BoatLimits | null, allowance: SavedAllowance | null): Price {
-  const amount = limits?.savedSnapshotDayDollars ?? allowance?.dailyEach ?? null;
+  const amount = allowance?.dailyEach ?? limits?.savedSnapshotDayDollars ?? null;
   if (amount === null) return PRICE_NOT_GIVEN;
   return { amount, currency: "USD", per: "day", known: true, ...(allowance ? { included: allowance.included } : {}) };
 }

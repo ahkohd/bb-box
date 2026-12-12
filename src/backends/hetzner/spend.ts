@@ -59,5 +59,5 @@ export function euros(amount: number): string {
   return `EUR ${amount.toFixed(2)}`;
 }
 
-export const HOURS_AT_LIST_PRICE = "the hosts' hours so far this month at list price, with IPv4";
+export const HOURS_AT_LIST_PRICE = "the hours of hosts and image builds so far this month at list price, with IPv4";
 export const HOURS_LEAVE_OUT = `volumes, snapshot images, primary IPs on no server, traffic and servers ${PRODUCT} has no record of`;

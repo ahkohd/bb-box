@@ -191,7 +191,7 @@ What `bb box doctor`, and each backend's check on the settings page, can report,
 | `hetzner.hosts` | Hosts | Each host BB Box made: its state, age, boxes, and what its hours so far this month come to at list price, with IPv4. |
 | `hetzner.resources` | What this install has | Every server, primary IP, volume and snapshot in the project with this install's bbbox-install label, with its cost: by the hour and so far this month for servers and primary IPs, by the month for volumes and snapshots. |
 | `hetzner.unlabelled` | Resources with no label | Any server, primary IP or volume in the project with no bbbox-install label, with its name, age and cost. BB Box cannot tell whether it is the person's own, so it warns, and never deletes it. |
-| `hetzner.spend` | Hosts' hours at list price | The hosts' hours so far this month at list price, with IPv4, before VAT, against the monthly limit. It leaves out volumes, snapshot images, primary IPs on no server, traffic and servers BB Box has no record of. |
+| `hetzner.spend` | Hours of hosts and image builds at list price | The hours of hosts and image builds so far this month at list price, with IPv4, before VAT, against the monthly limit. It leaves out volumes, snapshot images, primary IPs on no server, traffic and servers BB Box has no record of. |
 | `hetzner.host.<host>` | Docker on &lt;host> | A host's Docker, as the Docker backend's checks find it. |
 | `hetzner.snapshots.<host>` | Snapshots on &lt;host> | On a host where a box took snapshots: Docker's snapshot lines for that host, with how full its disk is, and that Keep is off as a release deletes them. |
 
