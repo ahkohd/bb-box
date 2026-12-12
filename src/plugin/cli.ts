@@ -5,7 +5,7 @@ import { wholeCardsOn } from "./whole-cards.ts";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { PluginCliError, cliCommand, defineCli, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
-import { BoxError, OPERATOR, describeError, isAcquiring, type BoxRecord } from "../core/boxes.ts";
+import { BoxError, OPERATOR, SPARES, describeError, holderWords, isAcquiring, type BoxRecord } from "../core/boxes.ts";
 import { EVERYONE, NONE_SERVES_THREAD } from "../core/reserved.ts";
 import { kindsSetWords } from "../core/backend-kinds.ts";
 import { BY_COMMAND } from "../core/box-log.ts";
@@ -93,6 +93,10 @@ function portOf(url: string | null | undefined): number | null {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
   const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
   return Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
+}
+
+function listHolderWords(threadId: string): string {
+  return threadId === SPARES ? "spare" : holderWords(threadId);
 }
 
 export function bbServerPort(appUrl: string | null | undefined, machineServerUrl: string | null | undefined): number | null {
@@ -286,7 +290,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             const list = options.all ? await boxes.all() : await boxes.list(threadOf(options.thread, ctx));
             if (options.json) return json(list.map((box) => ({ ...app.view(box), thread: box.threadId })));
             if (!list.length) return out(options.all ? "There are no boxes." : "This thread has no boxes.");
-            return out(list.map((box) => (options.all ? `${boxLine(box)} [thread ${box.threadId}]` : boxLine(box))).join("\n"));
+            return out(list.map((box) => (options.all ? `${boxLine(box)} [${listHolderWords(box.threadId)}]` : boxLine(box))).join("\n"));
           },
         }),
         acquire: cliCommand({
