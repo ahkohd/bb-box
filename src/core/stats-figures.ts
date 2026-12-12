@@ -1,5 +1,6 @@
 import type { Holder } from "./box-stats.ts";
 import type { StatsGroup, StatsReport } from "./stats-report.ts";
+import type { PeriodUnit } from "./calendar.ts";
 
 export const NOT_KNOWN = "Not known";
 
@@ -37,18 +38,23 @@ export function transferParts(transfers: TransferCounts): string[] {
   return TRANSFER_WAYS.filter((way) => transfers[way] > 0).map((way) => `${transfers[way].toLocaleString("en-GB")} ${TRANSFER_WORDS[way]}`);
 }
 
+export const UNITS_KEPT_ONLY_WITH_LIVES: ReadonlySet<PeriodUnit> = new Set(["day", "week"]);
+
 export interface DaysBeforeTheRange {
   readonly completeFrom: string | null;
   readonly monthsOnlyBefore: string | null;
 }
 
-export function daysBeforeTheRange(report: Pick<StatsReport, "from" | "history">, dayOf: (at: string) => string): DaysBeforeTheRange {
+export function daysBeforeTheRange(report: Pick<StatsReport, "from" | "by" | "history">, dayOf: (at: string) => string): DaysBeforeTheRange {
   const { startsAt, completeFrom, livesFrom } = report.history;
   if (startsAt === null) return { completeFrom: null, monthsOnlyBefore: null };
   const complete = completeFrom === null ? null : dayOf(completeFrom);
   const monthsOnly = livesFrom !== null && livesFrom > dayOf(startsAt) ? livesFrom : null;
-  const reachedBy = (day: string | null) => (day !== null && report.from <= day ? day : null);
-  return { completeFrom: reachedBy(complete), monthsOnlyBefore: reachedBy(monthsOnly) };
+  const startsOnOrBefore = (day: string | null) => (day !== null && report.from <= day ? day : null);
+  const startsBefore = (day: string) => report.from < day;
+  const daysAndWeeksCutAt = (day: string) => UNITS_KEPT_ONLY_WITH_LIVES.has(report.by) && report.from === day;
+  const monthsOnlyBefore = monthsOnly !== null && (startsBefore(monthsOnly) || daysAndWeeksCutAt(monthsOnly)) ? monthsOnly : null;
+  return { completeFrom: startsOnOrBefore(complete), monthsOnlyBefore };
 }
 
 export function completeFromWords(completeFrom: string): string {

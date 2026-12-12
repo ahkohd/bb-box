@@ -14,7 +14,7 @@ Open **Boxes** in BB's sidebar, then **Stats**. From the Box panel, choose **Box
 - The figures give boxes made, box hours, the most running at once, the median time to ready, what failed and the boxes transferred.
 - The chart shows boxes made or box hours over time, each bar split by OS. Point at a bar, or tab to the chart and use the arrow keys, to read its numbers.
 - The table gives the same figures for each OS, or for each kind, backend, project, size, thread or model with **Group by**.
-- A line under the chart says from when counts are complete, and before when stats are kept by month only. Each part shows only when the dates shown start on or before its date. With dates after both, there is no line.
+- A line under the chart says from when counts are complete, and before when stats are kept by month only. The first part shows when the dates shown start on or before the day counts became complete. The second shows when they start before the date stats are kept by month only, or show days or weeks that start on it, as days and weeks before it are left out. With dates after both, there is no line.
 - Where the table has a "Not known" row by OS, kind, backend or size, a line under it says what it holds: boxes from before counts became complete whose OS, kind, backend or size was not recorded. By size, it also holds boxes whose record was rebuilt after it was lost, as those records keep no size.
 
 ## What it shows
@@ -69,7 +69,7 @@ bb box stats --backend "Docker on build-1" --project "My project"
 
 ## Where history starts
 
-The first time BB Box swept with box stats, it read the boxes it had then and what its box log still held. Counts are complete from then. Before then, they count only the boxes the box log still held. The last lines of the text, and the line under the panel's chart, say so when the dates shown start on or before that day. History starts with the earliest box box stats know of, where the chart and the tables start with `--since all` or Year.
+The first time BB Box swept with box stats, it read the boxes it had then and what its box log still held. Counts are complete from then. Before then, they count only the boxes the box log still held. The last lines of the text, and the line under the panel's chart, say so when the dates shown start on or before the day counts became complete. History starts with the earliest box box stats know of, where the chart and the tables start with `--since all` or Year.
 
 A box that had already gone when box stats began has no backend in its record. Each sweep takes it from the box's events, where they name one backend that one backend in your settings has now. Its hours stay under "Not known" when:
 
@@ -93,6 +93,6 @@ Grouped by OS, kind, backend or size, the output says what "Not known" holds: bo
 
 Box stats keep each box for about 400 days after it ends, up to about 19,000 boxes. After that, whole calendar months are kept as month totals: boxes made, failures, transfers, hours, times to ready and the most running at once for each holder.
 
-Before the date the output gives, you can see months and years only. The output gives it when the dates shown start on or before it. Days and weeks, groups by thread or model, and the most at once with a filter or a group are not kept there, and the output says so. A month kept as a total counts only when the dates you ask for take in all of it.
+Before the date the output gives, you can see months and years only. The output gives it when the dates shown start before it, or show days or weeks that start on it. Days and weeks, groups by thread or model, and the most at once with a filter or a group are not kept there, and the output says so. A month kept as a total counts only when the dates you ask for take in all of it.
 
 A box that runs for longer than that, such as one of your machines, is still counted once: its hours are cut at the start of each month that is kept as totals.

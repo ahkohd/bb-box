@@ -263,7 +263,7 @@ function dayKeyIn(at: string, timeZone: string): string {
   return `${part("year")}-${part("month")}-${part("day")}`;
 }
 
-export function historyWords(answer: Pick<StatsAnswer, "from" | "history" | "timeZone">): string[] {
+export function historyWords(answer: Pick<StatsAnswer, "from" | "by" | "history" | "timeZone">): string[] {
   const before = daysBeforeTheRange(answer, (at) => dayKeyIn(at, answer.timeZone));
   return [
     ...(before.completeFrom !== null ? [completeFromWords(longDay(before.completeFrom))] : []),

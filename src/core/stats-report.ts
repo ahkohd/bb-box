@@ -1,7 +1,7 @@
 import { BOX_ORIGINS, type BoxOrigin, type FactSize } from "./box-log.ts";
 import { emptyBins, mostAtOnce, sizeKey } from "./box-months.ts";
 import { FAILED_COUNT, failuresOf, madeEntries, readyBin, READY_BIN_SECONDS, type BoxFailure, type BoxLife, type BoxSpan, type BoxTransfer, type Holder, type MadeEntry, type MonthRow, type StatsData } from "./box-stats.ts";
-import { NOT_KNOWN, noTransfers, TRANSFER_WAYS, type TransferCounts, type TransferWay } from "./stats-figures.ts";
+import { NOT_KNOWN, noTransfers, TRANSFER_WAYS, UNITS_KEPT_ONLY_WITH_LIVES, type TransferCounts, type TransferWay } from "./stats-figures.ts";
 import { addDays, civilOf, dayKey, nextPeriod, parseMonthKey, periodOf, startOfCivil, type CivilDate, type PeriodUnit } from "./calendar.ts";
 
 export const STATS_GROUPS = ["os", "kind", "backend", "project", "size", "thread", "model"] as const;
@@ -9,7 +9,6 @@ export type StatsGroup = (typeof STATS_GROUPS)[number];
 export const STATS_UNITS = ["day", "week", "month", "year"] as const;
 export const HOLDERS: readonly Holder[] = ["threads", "machines", "spares"];
 const ONLY_IN_LIVES: ReadonlySet<StatsGroup> = new Set(["thread", "model"]);
-const FINE_UNITS: ReadonlySet<PeriodUnit> = new Set(["day", "week"]);
 
 export interface StatsFilters {
   readonly backend?: string;
@@ -304,11 +303,12 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
   const startsAt = earliest(data);
   const from = query.from === "all" ? (startsAt === null ? query.to : civilOf(startsAt, timeZone)) : query.from;
   const livesFrom = data.livesFrom ?? null;
-  const windows = windowsOf(from, query.to, query.by, timeZone).filter((window) => !FINE_UNITS.has(query.by) || livesFrom === null || window.end > livesFrom);
+  const windows = windowsOf(from, query.to, query.by, timeZone).filter((window) => !UNITS_KEPT_ONLY_WITH_LIVES.has(query.by) || livesFrom === null || window.end > livesFrom);
   const filtered = query.filters.backend !== undefined || query.filters.os !== undefined || query.filters.project !== undefined;
   const lifeOf = new Map(data.lives.map((life) => [life.box, life]));
   const entries = data.lives.flatMap((life) => madeEntries(life).filter((entry) => entry.at >= (life.foldedTo ?? -Infinity)).map((entry) => ({ entry, keyed: entryKeyed(life, entry) }))).filter(({ keyed }) => matches(keyed, query.filters));
   const spans = data.spans
+    .filter((span) => span.running)
     .flatMap((span) => {
       const life = lifeOf.get(span.box);
       return life ? [{ span, keyed: heldKeyed(life, span), end: span.end ?? now }] : [];

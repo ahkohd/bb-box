@@ -85,6 +85,7 @@ export interface BoxSpan {
   readonly project: string | null;
   readonly start: number;
   readonly end: number | null;
+  readonly running: boolean;
   readonly backfilled: boolean;
 }
 

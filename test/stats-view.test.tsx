@@ -153,19 +153,21 @@ test("the Boxes page opens Stats at its route, with the thread boxes' totals as 
   expect(document.querySelector("[data-stats]")!.textContent).not.toMatch(/cost|VAT|price|charges/i);
 });
 
-async function footerFor(from: string): Promise<string | null> {
+async function footerFor(from: string, by: StatsAnswer["by"] = "month"): Promise<string | null> {
   cleanup();
-  page((ask) => answer(ask, { from, history: { startsAt: "2026-06-01T08:14:00Z", completeFrom: "2026-11-20T10:00:00Z", livesFrom: "2026-09-01" } }));
+  page((ask) => answer(ask, { from, by, history: { startsAt: "2026-06-01T08:14:00Z", completeFrom: "2026-11-20T10:00:00Z", livesFrom: "2026-09-01" } }));
   await screen.findByRole("region", { name: "Boxes made" });
   return document.querySelector("[data-history-line]")?.textContent ?? null;
 }
 
-test("the line under the chart says counts are complete from a date, or stats before a date are kept by month only, only when the dates shown reach back to it, and is not shown otherwise (129)", async () => {
+test("the line under the chart says counts are complete from a date when the dates shown start on or before that day, and stats before a date are kept by month only when they start before that date or days start on it, and is not shown otherwise (129)", async () => {
   expect(await footerFor("2026-12-08")).toBeNull();
   expect(await footerFor("2026-11-21")).toBeNull();
   expect(await footerFor("2026-11-20")).toBe("Counts are complete from 20 November 2026. Before then, they count only the boxes the box log still held.");
   expect(await footerFor("2026-09-02")).toBe("Counts are complete from 20 November 2026. Before then, they count only the boxes the box log still held.");
-  expect(await footerFor("2026-09-01")).toBe("Counts are complete from 20 November 2026. Before then, they count only the boxes the box log still held. Before 1 September 2026, stats are kept by month only.");
+  expect(await footerFor("2026-09-01")).toBe("Counts are complete from 20 November 2026. Before then, they count only the boxes the box log still held.");
+  expect(await footerFor("2026-08-31")).toBe("Counts are complete from 20 November 2026. Before then, they count only the boxes the box log still held. Before 1 September 2026, stats are kept by month only.");
+  expect(await footerFor("2026-09-01", "day"), "days that start on the date may have been cut there").toBe("Counts are complete from 20 November 2026. Before then, they count only the boxes the box log still held. Before 1 September 2026, stats are kept by month only.");
   expect(await footerFor("2026-06-01")).not.toMatch(/History starts|refused|Days are in/);
 });
 

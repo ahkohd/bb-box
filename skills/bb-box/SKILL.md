@@ -675,8 +675,10 @@ agent mostly needs:
   `--group os|kind|backend|project|size|thread|model`, `--since`, `--until`
   and `--json`. Before about 400 days ago it answers by month and year only.
   The JSON's `history` gives where history starts, from when counts are complete
-  and from when days are kept; the text says the last two only when the dates
-  start on or before them. It counts only the days from `--since`
+  and from when days are kept; the text says counts are complete from a day
+  only when the dates start on or before it, and stats are kept by month only
+  before a date only when the dates start before it, or are days or weeks
+  that start on it. It counts only the days from `--since`
   to `--until`, so a week, month or year they cut short counts only its days
   inside them. JSON periods have a `start` and an `end`. A box counts as made
   for the thread or holder that made or claimed it: a transfer is not a made

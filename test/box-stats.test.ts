@@ -40,7 +40,7 @@ function event(box: string, at: number, kind: BoxEventKind, more: Partial<BoxEve
 const MADE_FACTS: BoxFacts = { backend: "fake", kind: "linux", os: "linux", size: { cores: 2, memoryMiB: 4096, diskGiB: 20, gpu: "none" }, thread: THREAD, project: null, from: "cold" };
 
 function stretches(read: LivesRead, box?: string): [string, number, number | null][] {
-  return read.spans.filter((span) => box === undefined || span.box === box).map((span) => [span.holder, span.start, span.end]);
+  return read.spans.filter((span) => span.running && (box === undefined || span.box === box)).map((span) => [span.holder, span.start, span.end]);
 }
 
 function failed(read: LivesRead, box: string): [string, number, string][] {
@@ -125,9 +125,9 @@ test("a restore that leaves the box stopped closes its stretch of running time (
   assert.equal((await state.boxes.find(box.id))?.state, "stopped");
   const failed = state.log.latest(box.id, ["restore-failed"])!;
   assert.equal(failed.power, "stopped");
-  const spans = state.log.lives(0, ALL_TIME).spans.filter((span) => span.box === box.id);
+  const spans = state.log.lives(0, ALL_TIME).spans.filter((span) => span.box === box.id && span.running);
   assert.ok(spans.length > 0);
-  assert.ok(spans.every((span) => span.end !== null), "no stretch runs on");
+  assert.ok(spans.every((span) => span.end !== null), "no stretch of running time runs on");
   assert.equal(spans.at(-1)!.end, failed.at);
 });
 
@@ -191,6 +191,37 @@ test("the sweep's reconcile starts and stops a stretch where the record's power 
   now = 200;
   log.reconcile([{ ...record, power: "running", stoppedAt: null }], () => [], 200);
   assert.deepEqual(stretches(log.lives(0, ALL_TIME)), [["threads", 10, 50], ["threads", 200, null]]);
+});
+
+test("a box that stopped, went missing from its records and came back running counts no box hours for the time it was stopped (129)", () => {
+  const hour = 60 * 60_000;
+  const midnight = Date.parse("2026-12-01T00:00:00Z");
+  let now = midnight + hour;
+  const { files } = opened();
+  const log = new BoxLogStore({ file: files.log, now: () => now, timeZone: () => "UTC" });
+  const facts: BoxFacts = { ...MADE_FACTS, backend: "namespace:a", kind: "macos", os: "macos" };
+  log.record(event("bxmac", now, "made", { power: "running", facts }));
+  now = midnight + 2 * hour;
+  log.record(event("bxmac", now, "stopped", { power: "stopped" }));
+  const record: RecordSeen = { box: "bxmac", thread: THREAD, project: null, madeAt: midnight + hour, readyAt: midnight + hour, stoppedAt: now, power: "stopped", dead: null, backend: "namespace:a", kind: "macos", os: "macos", size: null, from: "cold" };
+  log.reconcile([record], () => [], now);
+  now = midnight + 3 * hour;
+  log.reconcile([], () => [], now);
+  assert.equal(log.lives(0, ALL_TIME).lives[0]!.ended, "not-known", "the sweep ends a life whose record went missing");
+  now = midnight + 5 * hour;
+  log.reconcile([{ ...record, power: "running", stoppedAt: null }], () => [], now);
+  now = midnight + 6 * hour;
+  const report = statsReport(log.statsData(), { from: parseDayKey("2026-12-01")!, to: parseDayKey("2026-12-01")!, by: "day", group: null, filters: {} }, now, "UTC");
+  const threads = report.holders.find((each) => each.holder === "threads")!;
+  assert.equal(threads.totals.boxHours, 2, "1 hour running before the stop and 1 since it came back");
+  assert.match(log.checks().find((each) => each.id === "box-stats")!.detail, /^1 box life and 2 stretches of running time, /);
+  log.record(event("bxmac", now, "released", { power: "none" }));
+  now = Date.parse("2027-01-15T00:00:00Z");
+  const folding = new BoxLogStore({ file: files.log, now: () => now, timeZone: () => "UTC", lifeCap: 0 });
+  folding.prune(new Set());
+  assert.deepEqual(folding.lives(0, ALL_TIME).spans, [], "the month fold took the box's stretches");
+  const folded = statsReport(folding.statsData(), { from: parseDayKey("2026-12-01")!, to: parseDayKey("2026-12-31")!, by: "month", group: null, filters: {} }, now, "UTC");
+  assert.equal(folded.holders.find((each) => each.holder === "threads")!.totals.boxHours, 2, "the month total counts running time only");
 });
 
 test("a fold that fails keeps its event, and the Box stats check says how many events stats missed (115)", () => {
@@ -816,7 +847,7 @@ test("a store holding box stats' old cost columns and rows opens, reads and swee
   assert.equal(files.log.migrationsRun, 1);
   const handle = after.handle();
   const columns = (table: string) => (handle.prepare(`PRAGMA boxlog.table_info(${table})`).all() as { name: string }[]).map((column) => column.name);
-  assert.deepEqual([columns("box_spans"), columns("box_lives"), columns("box_months")].flat().filter((column) => /price|running|cost|unpriced|billed/.test(column)), [], "no cost column is left");
+  assert.deepEqual([columns("box_spans"), columns("box_lives"), columns("box_months")].flat().filter((column) => /price|cost|unpriced|billed/.test(column)), [], "no cost column is left");
   assert.deepEqual(handle.prepare("SELECT name FROM boxlog.sqlite_master WHERE name LIKE '%charges%'").all(), [], "no charges table is left");
   assert.deepEqual(handle.prepare("SELECT name FROM boxlog.box_stats_marks").all(), [{ name: "backfilled" }]);
   assert.deepEqual(handle.prepare("SELECT facts FROM boxlog.box_events WHERE facts LIKE '%price%'").all(), [], "no event keeps a price");
@@ -824,9 +855,10 @@ test("a store holding box stats' old cost columns and rows opens, reads and swee
   const now = start + 5 * hour;
   const errors: string[] = [];
   const log = new BoxLogStore({ file: files.log, now: () => now, timeZone: () => "UTC", lifeCap: 0, logError: (operation, error) => errors.push(`${operation}: ${String(error)}`) });
-  assert.deepEqual(stretches(log.lives(0, ALL_TIME)), [["threads", start, start + 2 * hour]], "the time the box existed stopped is gone; its running time stays");
+  const spans = () => log.lives(0, ALL_TIME).spans.map((each) => [each.start, each.end, each.running]);
+  assert.deepEqual(spans(), [[start, start + 2 * hour, true], [start + 2 * hour, null, false]], "the stretch the box was stopped stays, apart from its running time");
   log.record(event("bxmac", start + 4 * hour, "started", { power: "running" }));
-  assert.deepEqual(stretches(log.lives(0, ALL_TIME)), [["threads", start, start + 2 * hour], ["threads", start + 4 * hour, null]], "a start opens a stretch of running time");
+  assert.deepEqual(spans(), [[start, start + 2 * hour, true], [start + 2 * hour, start + 4 * hour, false], [start + 4 * hour, null, true]], "a start ends the stopped stretch and opens one of running time");
   const record: RecordSeen = { box: "bxmac", thread: THREAD, project: null, madeAt: start, readyAt: start, stoppedAt: null, power: "running", dead: null, backend: "namespace:a", kind: "macos", os: "macos", size: null, from: "cold" };
   log.reconcile([record], () => [], now);
   log.prune(new Set(["bxmac"]));

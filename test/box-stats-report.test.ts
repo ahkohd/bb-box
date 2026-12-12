@@ -108,7 +108,7 @@ test("past the cap of lives, the fold takes whole months early, and stats still 
   assert.match(statsText(days), /Before 1 November 2026, box stats are kept by month only/);
 });
 
-test("the text's closing lines say counts are complete from a date, or stats before a date are kept by month only, only when the dates reach back to it, and are left out otherwise (129)", () => {
+test("the text's closing lines say counts are complete from a date when the dates start on or before that day, and stats before a date are kept by month only when they start before that date, and are left out otherwise (129)", () => {
   const w = world("UTC", 2);
   w.made("bxa", at("2026-09-02T00:00:00Z"));
   w.released("bxa", at("2026-09-02T02:00:00Z"));
@@ -129,6 +129,11 @@ test("the text's closing lines say counts are complete from a date, or stats bef
   const fromComplete = statsText(w.report({ from: day("2026-11-20"), by: "day" }));
   assert.match(fromComplete, complete);
   assert.doesNotMatch(fromComplete, monthsOnly);
+  const fromMonthsOnly = statsText(w.report({ from: day("2026-11-01"), by: "month" }));
+  assert.match(fromMonthsOnly, complete);
+  assert.doesNotMatch(fromMonthsOnly, monthsOnly, "dates that start on the months-only date hold nothing before it");
+  const fromTheDayBefore = statsText(w.report({ from: day("2026-10-31"), by: "month" }));
+  assert.match(fromTheDayBefore, monthsOnly, "dates that start the day before the months-only date hold a day before it");
   const fromMonths = statsText(w.report({ from: day("2026-10-01"), by: "month" }));
   assert.match(fromMonths, complete);
   assert.match(fromMonths, monthsOnly);

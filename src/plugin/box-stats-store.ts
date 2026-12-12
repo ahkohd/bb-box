@@ -231,8 +231,6 @@ export const BOX_BACKEND_NAMES_MIGRATION = [
 ].join(";\n");
 
 export const BOX_NO_COST_MIGRATION = [
-  `DELETE FROM ${SCHEMA}.box_spans WHERE running = 0`,
-  `ALTER TABLE ${SCHEMA}.box_spans DROP COLUMN running`,
   `ALTER TABLE ${SCHEMA}.box_spans DROP COLUMN price`,
   `ALTER TABLE ${SCHEMA}.box_lives DROP COLUMN price`,
   `ALTER TABLE ${SCHEMA}.box_months DROP COLUMN cost`,
@@ -243,6 +241,8 @@ export const BOX_NO_COST_MIGRATION = [
   `DELETE FROM ${SCHEMA}.box_stats_marks WHERE name LIKE '${CHARGES_COPIED_TO}%'`,
   `UPDATE ${SCHEMA}.box_events SET facts = json_remove(facts, '$.price') WHERE json_valid(facts) AND json_type(facts, '$.price') IS NOT NULL`,
 ].join(";\n");
+
+const SPAN_WHILE: Readonly<Record<Power, "running" | "stopped" | null>> = { running: "running", stopped: "stopped", none: null };
 
 const ENDS_A_LIFE: ReadonlySet<string> = new Set<LifeEnd>(["released", "forgotten", "acquire-failed"]);
 const GONE: string = "gone";
@@ -291,6 +291,7 @@ interface SpanRow {
   ended_at: number | null;
   thread: string;
   project: string | null;
+  running: number;
   backfilled: number;
 }
 
@@ -411,6 +412,7 @@ function spanOf(row: SpanRow & { box: string }): BoxSpan {
     project: row.project,
     start: row.started_at,
     end: row.ended_at,
+    running: row.running === 1,
     backfilled: row.backfilled === 1,
   };
 }
@@ -537,8 +539,10 @@ export class BoxStatsTables {
     return (this.#db().prepare(`SELECT rowid, * FROM ${this.#t("box_spans")} WHERE life = ? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1`).get(life) as SpanRow | undefined) ?? null;
   }
 
-  #openAt(life: number, at: number, stretch: Stretch): void {
-    this.#db().prepare(`INSERT INTO ${this.#t("box_spans")} (life, started_at, ended_at, thread, project, backfilled) VALUES (?, ?, NULL, ?, ?, 0)`).run(life, at, stretch.thread, stretch.project);
+  #openAt(life: number, at: number, stretch: Stretch, running: boolean): void {
+    this.#db()
+      .prepare(`INSERT INTO ${this.#t("box_spans")} (life, started_at, ended_at, thread, project, running, backfilled) VALUES (?, ?, NULL, ?, ?, ?, 0)`)
+      .run(life, at, stretch.thread, stretch.project, running ? 1 : 0);
   }
 
   #failed(life: number, at: number, kind: RecordedFailure, held: { readonly thread: string; readonly project: string | null }): void {
@@ -560,15 +564,16 @@ export class BoxStatsTables {
     const open = this.#openSpan(life);
     if (!open) return;
     this.#closeAt(open, at);
-    this.#openAt(life, Math.max(at, open.started_at), stretch);
+    this.#openAt(life, Math.max(at, open.started_at), stretch, open.running === 1);
   }
 
   #follow(life: number, power: Power, at: number, stretch: Stretch): void {
     const open = this.#openSpan(life);
-    const running = power === "running";
-    if (running === (open !== null)) return;
+    const wanted = SPAN_WHILE[power];
+    const now = open === null ? null : open.running === 1 ? "running" : "stopped";
+    if (wanted === now) return;
     if (open) this.#closeAt(open, at);
-    else this.#openAt(life, at, stretch);
+    if (wanted) this.#openAt(life, open ? Math.max(at, open.started_at) : at, stretch, wanted === "running");
   }
 
   #end(life: LifeRow, at: number, how: LifeEnd): void {
@@ -881,14 +886,14 @@ export class BoxStatsTables {
 
   counts(): { readonly lives: number; readonly spans: number } {
     const db = this.#db();
-    const count = (table: "box_lives" | "box_spans") => (db.prepare(`SELECT COUNT(*) AS count FROM ${this.#t(table)}`).get() as { count: number }).count;
-    return { lives: count("box_lives"), spans: count("box_spans") };
+    const count = (table: "box_lives" | "box_spans", where = "") => (db.prepare(`SELECT COUNT(*) AS count FROM ${this.#t(table)} ${where}`).get() as { count: number }).count;
+    return { lives: count("box_lives"), spans: count("box_spans", "WHERE running = 1") };
   }
 
   withNothingKnown(field: "backend" | "os", from: number, until: number): { readonly lives: number; readonly ms: number } {
     const row = this.#db()
       .prepare(
-        `SELECT COUNT(DISTINCT s.life) AS lives, COALESCE(SUM(MIN(COALESCE(s.ended_at, ?), ?) - MAX(s.started_at, ?)), 0) AS ms FROM ${this.#t("box_spans")} AS s JOIN ${this.#t("box_lives")} AS l ON l.id = s.life WHERE l.${field} IS NULL AND s.started_at < ? AND (s.ended_at IS NULL OR s.ended_at > ?)`,
+        `SELECT COUNT(DISTINCT s.life) AS lives, COALESCE(SUM(MIN(COALESCE(s.ended_at, ?), ?) - MAX(s.started_at, ?)), 0) AS ms FROM ${this.#t("box_spans")} AS s JOIN ${this.#t("box_lives")} AS l ON l.id = s.life WHERE l.${field} IS NULL AND s.running = 1 AND s.started_at < ? AND (s.ended_at IS NULL OR s.ended_at > ?)`,
       )
       .get(until, until, from, until, from) as { lives: number; ms: number };
     return { lives: row.lives, ms: row.ms };

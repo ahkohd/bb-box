@@ -107,7 +107,7 @@ export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[],
   for (const span of spans) {
     const life = lifeOf.get(span.box);
     const end = Math.min(span.end ?? boundary, boundary);
-    if (!life || span.start >= end) continue;
+    if (!life || !span.running || span.start >= end) continue;
     for (const piece of monthsOf(span.start, end, timeZone)) {
       const account = accountOf({ ...keyOf(life, piece.start, span.holder, span.project), month: piece.month });
       account.boxMs += piece.end - piece.start;
