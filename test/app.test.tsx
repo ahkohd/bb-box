@@ -10951,7 +10951,7 @@ function snapshotServer(paid: { past?: boolean; ceiling?: number; included?: { i
     snapshots: {
       offers: [{ kinds: ["linux", "linux-desktop"], words: paid ? "its disk, or its disk and memory, while it runs · $0.056 a day each" : "its disk, or its disk and memory, while it runs · no charge" }],
       price: paid ? { amount: 0.056, currency: "USD" as const, per: "day" as const, known: true } : null,
-      paid: paid ? { currency: "USD" as const, count: paid.count ?? 2, unknown: 0, monthly: paid.monthly ?? 3.36, spent: 0.39, ceiling: paid.ceiling ?? 5, past: paid.past ?? false, included: paid.included ?? null, billing: paid.billing ?? null } : null,
+      paid: paid ? { currency: "USD" as const, count: paid.count ?? 2, unknown: 0, monthly: paid.monthly ?? 3.36, ceiling: paid.ceiling ?? 5, past: paid.past ?? false, included: paid.included ?? null, billing: paid.billing ?? null } : null,
     },
   }));
   return server([], { config: { backends } });
@@ -10965,7 +10965,8 @@ test("070 unit 4: Settings' Snapshots page saves the limit, the room and each pa
   const ceiling = slot.getByRole("textbox", { name: "Fake host, in dollars a month" }) as HTMLInputElement;
   expect([perBox.value, room.value, ceiling.value]).toEqual(["5", "85", "5"]);
   expect(ceiling.getAttribute("inputmode")).toBe("decimal");
-  expect(slot.getByText(/\$0\.056 a day for each snapshot\. Held now: 2 snapshots, about \$3\.36 a month\. Spent this month so far, deleted ones included: \$0\.39\./)).toBeTruthy();
+  expect(slot.getByText(/\$0\.056 a day for each snapshot\. Held now: 2 snapshots, about \$3\.36 a month\./)).toBeTruthy();
+  expect(slot.queryByText(/Spent this month/)).toBeNull();
   expect(slot.getByText(/A new snapshot is refused past this, or past 80% of a thin pool's metadata\. Past 92%, BB Box deletes agents' snapshots/)).toBeTruthy();
   expect(slot.getByText("Its disk, or its disk and memory, while it runs · $0.056 a day each")).toBeTruthy();
   expect(slot.getByText("fast (LVM-thin) restores any snapshot.")).toBeTruthy();

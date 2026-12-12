@@ -10,7 +10,7 @@ import { BY_COMMAND, type BoxEventKind } from "../src/core/box-log.ts";
 import { BoxError, Boxes, describeErrorForAgent, type BoxRecord } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import { checkDocument, emptyDocument, snapshotConfig, type SnapshotSettings } from "../src/core/document.ts";
-import { LOST_AFTER_MISSING_MS, keptUntilAfter, snapshotLine, type Caller, type SnapshotOperation, type Standing } from "../src/core/snapshot.ts";
+import { LOST_AFTER_MISSING_MS, OPERATIONS_KEPT_MS, atPriceWords, keptUntilAfter, snapshotLine, type Caller, type SnapshotOperation, type Standing } from "../src/core/snapshot.ts";
 import { Snapshots, type HoldStep } from "../src/core/snapshots.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -19,7 +19,9 @@ import { quote } from "../src/transports/process.ts";
 import { SNAPSHOT_TABLES, migrateFile, moveFromMain, openBoxFiles, unopenedFiles, type DatabaseSource } from "../src/plugin/attached-files.ts";
 import { BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
 import { SNAPSHOT_MIGRATIONS, SnapshotStore } from "../src/plugin/snapshot-store.ts";
+import { backendSnapshotsView, takenText } from "../src/plugin/snapshot-words.ts";
 import { bulkApply } from "../src/plugin/snapshots-tab.ts";
+import { costUntilDeletedWords } from "../src/app/snapshot-words.ts";
 import { FakeBackend } from "./fake-backend.ts";
 import { FakeSnapshots as Provider, type Held } from "./fake-snapshots.ts";
 import { MemoryStorage, tempDir } from "./helpers.ts";
@@ -174,7 +176,7 @@ test("Settings' room: a take is refused past it, and past 5 points below it of t
   assert.match(state.log.events(box.id).at(-1)!.words ?? "", /the agent's/);
 });
 
-test("G10: the paid ceiling bounds the monthly rate held: a take that would pass it is refused before anything is recorded, a lowered ceiling warns and deletes nothing, and a delete keeps the month's spend", async () => {
+test("G10: the paid ceiling bounds the monthly rate held: a take that would pass it is refused before anything is recorded, and a lowered ceiling warns and deletes nothing", async () => {
   const state = world();
   const box = await readyBox(state);
   state.price = { amount: 0.056, currency: "USD", per: "day", known: true };
@@ -197,25 +199,24 @@ test("G10: the paid ceiling bounds the monthly rate held: a take that would pass
   assert.match((await rejection(state.snapshots.take(COMMAND, box, standing(box)))).message, /to about \$5\.04 a month, past your ceiling of \$3\.00/);
   state.settings = { ceilings: { [state.backend.id]: 5.04 } };
   assert.equal((await state.snapshots.take(COMMAND, box, standing(box), { name: "three" })).snapshot?.state, "ready", "a rate equal to the ceiling is within it");
-  state.tick(12 * HOUR);
-  const one = state.store.records().find((record) => record.name === "one")!;
-  await state.snapshots.delete(COMMAND, standing(box), one.id);
-  state.tick(6 * HOUR);
-  const spent = state.snapshots.paidOn(state.backend.id).spent;
-  assert.equal(spent.toFixed(4), (0.056 * 0.5 + 0.056 * 0.75 * 2).toFixed(4), "the deleted one's half day is still spent");
-  await state.restart();
-  assert.equal(state.snapshots.paidOn(state.backend.id).spent.toFixed(4), spent.toFixed(4), "the month's spend outlives a restart");
 });
 
 test("a price BB Box does not know is admitted for the person, and refused for an agent", async () => {
   const state = world();
   const box = await readyBox(state);
-  state.price = { amount: 0, currency: "USD", per: "day", known: false };
+  const unknown: Price = { amount: 0, currency: "USD", per: "day", known: false };
+  state.price = unknown;
   const agent: Caller = { is: "agent", threadId: THREAD };
-  assert.equal((await rejection(state.snapshots.take(agent, box, standing(box)))).message, "BB Box does not know what a snapshot on Fake host costs, so only you can take one there.");
-  assert.equal((await state.snapshots.take(COMMAND, box, standing(box))).snapshot?.state, "ready");
+  assert.equal((await rejection(state.snapshots.take(agent, box, standing(box)))).message, "BB Box does not know what a snapshot on Fake host costs, so a take there is a person's to make, not an agent's.");
+  const taken = await state.snapshots.take(COMMAND, box, standing(box));
+  assert.equal(taken.snapshot?.state, "ready");
   const paid = state.snapshots.paidOn(state.backend.id);
   assert.deepEqual([paid.held.count, paid.held.unknown, paid.held.monthly], [1, 1, 0]);
+  assert.match(takenText(taken, box.name, 5), /\nSize: [^\n]+\. Price: not known\.\n/);
+  assert.match(backendSnapshotsView(state.backend, [box.kind], state.snapshots).offers[0]!.words, / · price unknown$/);
+  assert.equal(atPriceWords(unknown), "at a price BB Box does not know");
+  assert.equal(costUntilDeletedWords(unknown), "Its price is not known.");
+  assert.equal(costUntilDeletedWords({ ...unknown, amount: 0.0448, known: true }), "It costs $0.0448 a day until it is deleted.");
 });
 
 test("a locked guest and a plan that cannot take are refused with their words, before anything is recorded", async () => {
@@ -1042,6 +1043,68 @@ test("records kept in BB Box's database while its handle refused to attach move 
   assert.equal(second.snapshotsMoved, 1);
   assert.equal(new SnapshotStore({ file: second.snapshots }).operation("opbeforemoving")?.state, "done");
   assert.equal(moveFromMain(open(), second.snapshots.spec, SNAPSHOT_TABLES), 0, "nothing is left to move");
+});
+
+function doneTake(id: string): SnapshotOperation {
+  return { id, request: null, requestDigest: null, kind: "take", box: "bxcharges", guest: "1", snapshots: [], by: { is: "person" }, consent: null, undo: null, guests: null, step: "done", task: null, state: "done", reserved: null, error: null, startedAt: 1, endedAt: 2, snapshotsGoneAt: null };
+}
+
+function tablesIn(db: Database.Database, schema: string): string[] {
+  return (db.prepare(`SELECT name FROM ${schema}.sqlite_master WHERE type = 'table'`).all() as { name: string }[]).map((row) => row.name);
+}
+
+const OLD_CHARGE = "INSERT INTO snapshot_charges (snapshot, backend, currency, daily, held_from, held_until) VALUES ('snold', 'boat', 'USD', 0.056, 1, NULL)";
+
+test("a store that still holds the old snapshot charges opens without them and sweeps, from snapshots.db and from BB Box's database", () => {
+  const before = SNAPSHOT_MIGRATIONS.slice(0, -1);
+  const sweptAt = 2 + OPERATIONS_KEPT_MS + 1;
+  const errors: string[] = [];
+  const logError = (operation: string, error: unknown) => errors.push(`${operation}: ${String(error)}`);
+
+  const root = tempDir("snapshots-charges-file");
+  let handle: Database.Database | null = null;
+  const open = () => (handle?.open ? handle : (handle = new Database(join(root, "data.db"))));
+  const old = openBoxFiles({ database: open as never }, { log: BOX_LOG_MIGRATIONS, history: [], snapshots: before });
+  assert.equal(old.snapshots.attached, true);
+  old.snapshots.db().exec(OLD_CHARGE.replace("INTO snapshot_charges", `INTO ${old.snapshots.table("snapshot_charges")}`));
+  handle!.close();
+  const reopened = openBoxFiles({ database: open as never }, { log: BOX_LOG_MIGRATIONS, history: [], snapshots: SNAPSHOT_MIGRATIONS });
+  assert.equal(reopened.snapshots.problem, null);
+  assert.equal(reopened.snapshots.migrationsRun, 1);
+  assert.ok(!tablesIn(open(), reopened.snapshots.schema).includes("snapshot_charges"), "snapshots.db no longer holds the charges");
+  const store = new SnapshotStore({ file: reopened.snapshots, logError });
+  store.insertOperation(doneTake("opinthefile"));
+  assert.equal(store.prune(sweptAt), 1, "the sweep prunes as before");
+
+  const mainRoot = tempDir("snapshots-charges-main");
+  let plain: Database.Database | null = null;
+  const openPlain = () => (plain?.open ? plain : (plain = new Database(join(mainRoot, "data.db"))));
+  const refusing: DatabaseSource = {
+    database: () =>
+      new Proxy(openPlain(), {
+        get(target, key) {
+          if (key === "prepare") return (sql: string) => {
+            if (/^ATTACH/i.test(sql)) throw new Error("this handle attaches nothing");
+            return target.prepare(sql);
+          };
+          const value = Reflect.get(target, key);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }) as never,
+  };
+  const inMain = openBoxFiles(refusing, { log: BOX_LOG_MIGRATIONS, history: [], snapshots: before });
+  assert.equal(inMain.snapshots.attached, false);
+  openPlain().exec(OLD_CHARGE);
+  new SnapshotStore({ file: inMain.snapshots }).insertOperation(doneTake("opinmain"));
+  const moved = openBoxFiles({ database: openPlain as never }, { log: BOX_LOG_MIGRATIONS, history: [], snapshots: SNAPSHOT_MIGRATIONS });
+  assert.equal(moved.snapshots.problem, null);
+  assert.equal(moved.snapshotsMoved, 1, "the operation moves into snapshots.db");
+  assert.ok(!tablesIn(openPlain(), "main").includes("snapshot_charges"), "BB Box's database no longer holds the charges");
+  assert.ok(!tablesIn(openPlain(), moved.snapshots.schema).includes("snapshot_charges"));
+  const movedStore = new SnapshotStore({ file: moved.snapshots, logError });
+  assert.equal(movedStore.operation("opinmain")?.state, "done");
+  assert.equal(movedStore.prune(sweptAt), 1);
+  assert.deepEqual(errors, []);
 });
 
 test("box_status counts every snapshot against the limit while naming only those the caller may see", async () => {

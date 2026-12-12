@@ -119,7 +119,7 @@ export interface BackendState {
   readonly changed: number;
   readonly hostEstimates?: Readonly<Record<string, Readonly<Record<string, number>>>>;
   readonly hosts?: readonly string[];
-  /** What its kinds' snapshots hold and cost, and on a backend that charges, the rate held and this month's spend (070). */
+  /** What its kinds' snapshots hold and cost, and on a backend that charges, the rate held against the ceiling (070). */
   readonly snapshots?: BackendSnapshotsView | null;
 }
 
@@ -134,7 +134,6 @@ export interface BackendSnapshotsView {
     readonly count: number;
     readonly unknown: number;
     readonly monthly: number;
-    readonly spent: number;
     readonly ceiling: number;
     readonly past: boolean;
     readonly included: { readonly included: number; readonly used: number } | null;

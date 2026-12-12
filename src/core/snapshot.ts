@@ -2,7 +2,6 @@ import { PRODUCT } from "../brand.ts";
 import type { Guest, Holds, PauseBasis, Price, SnapshotGuest, SnapshotScope, SnapshotSize, TakePause, TaskRef } from "../backends/types.ts";
 import { snapshotGpuWordsFor, type SnapshotGpu } from "./gpu.ts";
 import type { Actor, BoxEvent, BoxEventKind } from "./box-log.ts";
-import type { Charge } from "./snapshot-cost.ts";
 import type { HeldIdentity, NotForkSafe } from "./identity.ts";
 
 export const SNAPSHOT_STATES = ["taking", "ready", "failed", "incomplete", "deleting", "unavailable", "lost"] as const;
@@ -152,7 +151,6 @@ export interface SnapshotLedger {
   removeRecord(id: string): void;
   insertOperation(operation: SnapshotOperation): void;
   updateOperation(id: string, change: Partial<SnapshotOperation>): SnapshotOperation | null;
-  charges(backend?: string): Charge[];
   prune(now: number): number;
   putPicture(picture: StoredPicture): boolean;
   picture(snapshot: string): StoredPicture | null;
@@ -603,6 +601,10 @@ export function priceWords(price: Price | null): string {
   const symbol = price.currency === "USD" ? "$" : "EUR ";
   const per = price.per === "GB-month" ? "a GB a month" : `a ${price.per}`;
   return `${symbol}${price.amount} ${per}${price.included ? ` past the plan's ${price.included}` : ""}`;
+}
+
+export function atPriceWords(price: Price): string {
+  return price.known ? `at ${priceWords(price)}` : `at a price ${PRODUCT} does not know`;
 }
 
 export function stateWords(snapshot: Pick<SnapshotRecord, "state" | "error" | "host" | "backend">): string {

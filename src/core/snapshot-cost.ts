@@ -3,21 +3,11 @@ import { heldByProvider, type SnapshotRecord, type Verdict } from "./snapshot.ts
 import { PRODUCT } from "../brand.ts";
 
 export const DAYS_A_MONTH = 30;
-const DAY_MS = 24 * 60 * 60_000;
 
 export const CEILING_CHANGES = ["take", "undo", "keep", "renew", "held-copy"] as const;
 export type CeilingChange = (typeof CEILING_CHANGES)[number];
 
 export type Currency = Price["currency"];
-
-export interface Charge {
-  readonly snapshot: string;
-  readonly backend: string;
-  readonly currency: Currency;
-  readonly daily: number;
-  readonly from: number;
-  readonly until: number | null;
-}
 
 export interface HeldRate {
   readonly currency: Currency | null;
@@ -94,29 +84,6 @@ export function heldRate(records: readonly SnapshotRecord[], backendId: string):
   return { currency, count, monthly, unknown };
 }
 
-export function chargeOf(record: SnapshotRecord, from: number): Charge | null {
-  if (!record.price) return null;
-  const daily = dailyPrice(record.price, sizeOf(record));
-  if (daily === null) return null;
-  return { snapshot: record.id, backend: record.backend.id, currency: record.price.currency, daily, from, until: null };
-}
-
-export function monthStart(now: number): number {
-  const at = new Date(now);
-  return Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1);
-}
-
-export function spentThisMonth(charges: readonly Charge[], now: number): number {
-  const start = monthStart(now);
-  let spent = 0;
-  for (const charge of charges) {
-    const from = Math.max(charge.from, start);
-    const until = Math.min(charge.until ?? now, now);
-    if (until > from) spent += (charge.daily * (until - from)) / DAY_MS;
-  }
-  return spent;
-}
-
 function cents(amount: number): number {
   return Math.round(amount * 100);
 }
@@ -124,6 +91,18 @@ function cents(amount: number): number {
 export function moneyWords(amount: number, currency: Currency | null): string {
   const figure = (cents(amount) / 100).toFixed(2);
   return currency === "EUR" ? `EUR ${figure}` : `$${figure}`;
+}
+
+const A_CHANGE: Readonly<Record<CeilingChange, string>> = {
+  take: "a take",
+  undo: "an undo",
+  keep: "a keep",
+  renew: "a renewal",
+  "held-copy": "a held copy",
+};
+
+function unknownPriceWords(input: CeilingInput): string {
+  return `${PRODUCT} does not know what a snapshot on ${input.backend} costs, so ${A_CHANGE[input.change]} there is a person's to make, not an agent's.`;
 }
 
 const ONLY_YOU_CAN: Readonly<Record<CeilingChange, string>> = {
@@ -148,13 +127,14 @@ const RAISE_IT = "Delete one, or raise the ceiling in Settings, Snapshots, Paid 
 
 export function ceilingVerdict(input: CeilingInput): Verdict {
   if (!input.price) return { ok: true };
+  if (!input.price.known && !input.byPerson) return { ok: false, why: unknownPriceWords(input) };
   if (!input.held) return { ok: false, why: `${PRODUCT} cannot read what ${input.backend} bills for snapshots just now, so it cannot tell what this would cost, and does not ${ONLY_YOU_CAN[input.change]} there now. It reads the bill again each time.` };
   const addsNothing = input.change === "keep" || input.change === "renew";
   const billed = input.held.billed;
   const adds = addsNothing ? 0 : billed ? (billed.used + 1 > billed.included ? billed.dailyEach * DAYS_A_MONTH : 0) : monthlyRate(input.price, input.bytes);
   if (adds === null) {
     if (input.byPerson) return { ok: true };
-    return { ok: false, why: `${PRODUCT} does not know what a snapshot on ${input.backend} costs, so only you can ${ONLY_YOU_CAN[input.change]} there.` };
+    return { ok: false, why: unknownPriceWords(input) };
   }
   const currency = input.held.currency ?? input.price.currency;
   const after = input.held.monthly + adds;

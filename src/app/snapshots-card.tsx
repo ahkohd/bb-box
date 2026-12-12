@@ -25,6 +25,7 @@ import { PRODUCT } from "./product.ts";
 import {
   aboutWords,
   attentionWords,
+  costUntilDeletedWords,
   footerWords,
   forkWhyNot,
   freesWords,
@@ -459,7 +460,7 @@ export function TakeSnapshotDialog({ box, view, now, onClose, onChanged, returnT
     ...(check ? [{ label: "Takes", value: `About ${aboutWords(check.aboutMs)}. ${pauseWords(check.pause, box.name)}` }] : []),
     { label: "Snapshots", value: `${view.counted + 1} of ${view.perBox} for ${box.name} after this.` },
     ...(view.screen ? [{ label: "Picture", value: view.pictures ? "A picture of its screen around now is kept with it." : "Pictures are off in Settings, Snapshots." }] : []),
-    { label: "Cost", value: offer.price ? `It costs ${snapshotPriceWords(offer.price)} until it is deleted.` : "No charge: it is on the host's own storage." },
+    { label: "Cost", value: offer.price ? costUntilDeletedWords(offer.price) : "No charge: it is on the host's own storage." },
   ];
   return (
     <Shell

@@ -75,7 +75,7 @@ function PaidRow({ draft, state, config, live }: { draft: Draft; state: ConfigSt
         </span>
       ) : (
         <>
-          Held now: {count(paid.count, "snapshot")}, about {money(paid.monthly)} a month.{unknown} Spent this month so far, deleted ones included: {money(paid.spent)}.
+          Held now: {count(paid.count, "snapshot")}, about {money(paid.monthly)} a month.{unknown}
         </>
       )}
       {paid.past ? <span className="mt-1 block text-warning-text">The rate held is past this ceiling: {PRODUCT} refuses new paid snapshots, undos, Keep and renewals there until you raise it or delete some. It deletes none by itself.</span> : null}

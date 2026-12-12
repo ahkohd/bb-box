@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { allowanceFrom, limitsFrom } from "../src/backends/boat/api.ts";
 import { BoatBackend, IDENTITY_BOOT_SCRIPT, LABELS, LIMITS_KEPT_MS } from "../src/backends/boat/backend.ts";
 import { IDENTITY_TOOL } from "../src/core/identity.ts";
-import { BOAT_FORK_SAFE_FROM, SAVED_FACTS_KEY, TRIAL_NO_SAVED, forkStartWords, parseSavedName, savedName, startCostWords } from "../src/backends/boat/snapshots.ts";
+import { BOAT_FORK_SAFE_FROM, SAVED_FACTS_KEY, TRIAL_NO_SAVED, boatOffer, forkStartWords, parseSavedName, savedName, savedPrice, startCostWords } from "../src/backends/boat/snapshots.ts";
 import { TEMPLATE_ROLE, type TemplateRecord } from "../src/backends/boat/templates.ts";
 import { SnapshotFailed, SnapshotIncomplete, type AcquireHooks, type BoxIdentity, type CopyHooks, type Guest, type SnapshotHooks, type TaskRef } from "../src/backends/types.ts";
 import { FAKE_BOAT_KEY, FakeBoat } from "./fake-boat.ts";
@@ -125,6 +125,19 @@ function snapshotHooks(): SnapshotHooks & { readonly tasks: TaskRef[]; readonly 
 async function boxOn(backend: BoatBackend, id = BOX): Promise<Guest> {
   return backend.acquire(box(id), null, acquireHooks(), new AbortController().signal);
 }
+
+test("a saved snapshot's price is boat's own, and not known where boat gives none: never a price BB Box made up", () => {
+  const limits = limitsFrom({ ...RECORDED_PAID_LIMITS, overagePrices: { vmHourDollars: 0.036 } });
+  assert.equal(limits.savedSnapshots, true);
+  assert.equal(limits.savedSnapshotDayDollars, null);
+  const notGiven = { amount: 0, currency: "USD", per: "day", known: false };
+  assert.deepEqual(savedPrice(limits, null), notGiven);
+  assert.deepEqual(savedPrice(null, null), notGiven);
+  assert.deepEqual(boatOffer(limits, null).price, notGiven);
+  const allowance = { included: 10, used: 3, extra: 0, extraDailyDollars: 0, dailyEach: 0.0448 };
+  assert.deepEqual(savedPrice(limits, allowance), { amount: 0.0448, currency: "USD", per: "day", known: true, included: 10 });
+  assert.deepEqual(savedPrice(limitsFrom(RECORDED_PAID_LIMITS), allowance), { amount: 0.056, currency: "USD", per: "day", known: true, included: 10 }, "the plan's own overage price first");
+});
 
 test("boat's recorded answers: the paid plan allows saved snapshots at $0.056 a day past the 10 it includes; the trial and an unread plan do not", () => {
   const paid = limitsFrom(RECORDED_PAID_LIMITS);

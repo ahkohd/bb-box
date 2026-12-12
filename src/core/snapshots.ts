@@ -44,7 +44,7 @@ import { pictureOfScreen, withinWait, type ScreenPicture } from "./snapshot-pict
 import { UNKNOWN_ACTOR, BY_OUTSIDE, byBbBox, type Actor, type BoxEventKind, type BoxLog, type Power } from "./box-log.ts";
 import { powerOfState } from "./box-stats.ts";
 import { ceilingOf, SNAPSHOT_LIMITS, snapshotConfig, type SnapshotConfig } from "./document.ts";
-import { accountAtFullPrice, billedRate, ceilingVerdict, heldRate, pastCeiling, pendingOn, spentThisMonth, type HeldRate } from "./snapshot-cost.ts";
+import { accountAtFullPrice, billedRate, ceilingVerdict, heldRate, pastCeiling, pendingOn, type HeldRate } from "./snapshot-cost.ts";
 import {
   FAILED_KEPT_MS,
   LOST_AFTER_MISSING_MS,
@@ -190,7 +190,6 @@ export const BILL_FRESH_MS = 10 * 60_000;
 
 export interface PaidOnBackend {
   readonly held: HeldRate;
-  readonly spent: number;
   readonly ceiling: number;
   readonly past: boolean;
 }
@@ -872,10 +871,9 @@ export class Snapshots {
   }
 
   paidOn(backendId: string): PaidOnBackend {
-    const ledger = this.#deps.ledger;
     const held = this.#heldShown(backendId);
     const ceiling = ceilingOf(this.settings, backendId);
-    return { held, spent: spentThisMonth(ledger.charges(backendId), this.#now()), ceiling, past: pastCeiling(held, ceiling) };
+    return { held, ceiling, past: pastCeiling(held, ceiling) };
   }
 
   #event(record: SnapshotRecord, kind: BoxEventKind, by: Actor, words: string, power: Power | null = null): void {
