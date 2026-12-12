@@ -945,8 +945,9 @@ switch (command) {
         }
         break;
       }
+      const references = filters.filter((filter) => filter.startsWith("reference=")).map((filter) => new RegExp(`^${filter.slice("reference=".length).replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", "[^/]*")}$`));
       for (const [name, labels] of Object.entries(images)) {
-        if (matchesLabelFilters(labels, filters)) console.log(name);
+        if (matchesLabelFilters(labels, filters) && references.every((reference) => reference.test(name))) console.log(name);
       }
     } else if (sub === "prune") {
       const filters = [];

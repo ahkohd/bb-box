@@ -2782,7 +2782,7 @@ export class DockerBackend implements Backend {
     return DOCKER_KINDS.some((kind) => this.#config.images[kind] && ref.startsWith(`${this.#config.images[kind]!.replace(/:[^:/]*$/, "")}:refresh-`));
   }
 
-  /** The configured images, as standard builds, and this install's captured images and image boxes. */
+  /** The configured images and their refresh builds, as standard builds, and this install's captured images and image boxes. */
   async #imageList(signal?: AbortSignal): Promise<{ builds: ImageBuild[]; boxes: string[] }> {
     await this.#cli.prepare(signal);
     const install = this.#context.installId;
@@ -2793,12 +2793,13 @@ export class DockerBackend implements Backend {
       const kind = DOCKER_KINDS.find((candidate) => this.#config.images[candidate] === image)!;
       builds.push(labels ? this.#imageBuild(image, kind, "standard", labels, true) : { ref: image, image: "standard", kind, build: null, record: null, current: true });
     }
+    builds.push(...(await this.#refreshBuilds(signal)));
     const listed = await this.#cli.ok(
       ["image", "ls", "--filter", `label=${LABELS.install}=${install}`, "--filter", `label=${LABELS.image}`, "--format", "{{.Repository}}:{{.Tag}}"],
       { timeoutMs: 30_000, signal },
     );
     for (const ref of listed.split("\n").map((line) => line.trim()).filter(Boolean)) {
-      if (!this.#isCapturedTag(ref) && !this.#isRefreshTag(ref)) continue;
+      if (!this.#isCapturedTag(ref)) continue;
       const labels = await this.#imageLabels(ref, signal);
       const image = labels?.[LABELS.image];
       if (labels && typeof image === "string" && image && image !== "standard") {
@@ -2807,6 +2808,24 @@ export class DockerBackend implements Backend {
     }
     const boxes = await this.#cli.list({ [LABELS.backend]: "docker", [LABELS.install]: install, [LABELS.imageBox]: install }, signal);
     return { builds, boxes: boxes.map((container) => container.name) };
+  }
+
+  async #refreshBuilds(signal?: AbortSignal): Promise<ImageBuild[]> {
+    const kindOfRepository = new Map<string, DockerKind>();
+    for (const kind of DOCKER_KINDS) {
+      const image = this.#config.images[kind];
+      const repository = image?.replace(/:[^:/]*$/, "");
+      if (repository && !kindOfRepository.has(repository)) kindOfRepository.set(repository, kind);
+    }
+    const builds: ImageBuild[] = [];
+    for (const [repository, kind] of kindOfRepository) {
+      const listed = await this.#cli.ok(["image", "ls", "--filter", `reference=${repository}:refresh-*`, "--format", "{{.Repository}}:{{.Tag}}"], { timeoutMs: 30_000, signal });
+      for (const ref of listed.split("\n").map((line) => line.trim()).filter(Boolean)) {
+        const labels = await this.#imageLabels(ref, signal);
+        if (labels) builds.push(this.#imageBuild(ref, kind, "standard", labels, false));
+      }
+    }
+    return builds;
   }
 
   /** A container from a build's image, made as a box of its kind is, at its default size, labelled so that no sweep takes it. */
