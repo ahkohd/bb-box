@@ -2694,7 +2694,9 @@ test("a backend's page turns each kind it offers on or off, saves the kinds left
   expect(saved().kinds).toEqual(["linux-desktop"]);
   expect(await slot.findByText("1 of 2 kinds only")).toBeTruthy();
   const desktop = slot.getByRole("switch", { name: "Fake host offers Linux desktop" });
-  expect([desktop.getAttribute("aria-checked"), desktop.getAttribute("aria-disabled"), desktop.getAttribute("title")]).toEqual(["true", "true", "A backend offers at least one kind. Turn the backend off instead."]);
+  expect([desktop.getAttribute("aria-checked"), desktop.getAttribute("aria-disabled")]).toEqual(["true", "true"]);
+  expect(slot.getByText("A backend offers at least one kind. Turn the backend off instead.")).toBeTruthy();
+  expect(document.getElementById(desktop.getAttribute("aria-describedby") ?? "")?.textContent).toBe("A backend offers at least one kind. Turn the backend off instead.");
   const linuxNow = () => slot.getByRole("switch", { name: "Fake host offers Linux" });
   await waitFor(() => expect(linuxNow().getAttribute("aria-disabled")).toBeNull());
 
@@ -2705,6 +2707,7 @@ test("a backend's page turns each kind it offers on or off, saves the kinds left
   await waitFor(() => expect(changes.filter((change) => change.startsWith("apply "))).toHaveLength(2));
   expect(saved().kinds).toBeUndefined();
   expect(await slot.findByText("Every kind it can")).toBeTruthy();
+  expect(slot.queryByText("A backend offers at least one kind. Turn the backend off instead.")).toBeNull();
 });
 
 test("status says a check's age, never ready for a pass over an hour old, and Check all runs every backend that is on", async () => {

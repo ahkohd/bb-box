@@ -164,7 +164,7 @@ test("a backend's kinds must be kinds its type can make, and an empty list offer
   );
   const unknown = read(["made-up"]).problems;
   assert.equal(unknown[0]?.message, 'There is no kind "made-up". Fake host can offer linux, linux-desktop.');
-  assert.match(unknown[0]?.unnamed?.message ?? "", /^One of the kinds given is not a kind\. Fake host can offer linux, linux-desktop\./);
+  assert.equal(unknown[0]?.unnamed, undefined, "a list of kinds is never secret, so the CLI names the kind that is not one");
   assert.equal(read("linux").problems[0]?.message, "kinds is a list of kind IDs, or empty for every kind the backend can offer.");
   const lending = readDraft({ ...documentWith({}), backends: [{ id: "fake", type: "fake", enabled: true, fields: {}, kinds: ["linux-desktop", "ios"] }] }, [{ ...kindsDriver(), sharedKinds: ["ios"] }]);
   assert.deepEqual([lending.problems, lending.document.backends[0]!.kinds], [[], ["linux-desktop", "ios"]], "a kind the type lends on shared hosts, as Namespace lends ios, can be listed");

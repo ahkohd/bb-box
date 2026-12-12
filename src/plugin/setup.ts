@@ -1803,7 +1803,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       if (offers.length || kindsSet.length) {
         sections.push({
           title: "Kinds",
-          report: { ok: true, summary: kindsSet.length ? "Offers of each kind agree, and the backends whose kinds field lists the kinds they offer." : "Offers of each kind agree.", checks: [...kindsSet, ...offers], notes: [] },
+          report: { ok: true, summary: kindsSet.length ? "The backends that offer only some kinds, and whether backends that offer the same kind agree on it." : "Whether backends that offer the same kind agree on it.", checks: [...kindsSet, ...offers], notes: [] },
         });
       }
       const resetChecks = await boxes.identityResetChecks();

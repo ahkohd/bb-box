@@ -1,3 +1,4 @@
+import { useId } from "react";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import type { BackendConfig } from "../core/document.ts";
@@ -24,6 +25,7 @@ export function kindsAfter(offered: readonly string[], canOffer: readonly string
 
 export function BackendKinds({ config, driver, label }: { config: BackendConfig; driver: DriverView; label: string }) {
   const { state, instant, writes } = useSettings();
+  const lastKindId = useId();
   const key = switchKey.backendKinds(config.id);
   const offered = instant.pendingValue<readonly string[]>(key) ?? config.kinds ?? [];
   const canOffer = driver.offerable;
@@ -51,12 +53,19 @@ export function BackendKinds({ config, driver, label }: { config: BackendConfig;
             const last = on && onCount === 1;
             return (
               <label key={kind} className="flex items-center justify-between gap-4 px-4 py-2.5 text-xs text-foreground">
-                <span className="min-w-0 break-words">{nameOf(kind)}</span>
+                <span className="flex min-w-0 flex-col gap-0.5">
+                  <span className="break-words">{nameOf(kind)}</span>
+                  {last ? (
+                    <span id={lastKindId} className="text-muted-foreground">
+                      {LAST_KIND_STAYS_ON}
+                    </span>
+                  ) : null}
+                </span>
                 <RowControl>
                   <Switch
                     aria-label={`${label} offers ${nameOf(kind)}`}
                     checked={on}
-                    title={last ? LAST_KIND_STAYS_ON : undefined}
+                    aria-describedby={last ? lastKindId : undefined}
                     className={cn(last && "cursor-not-allowed opacity-50")}
                     aria-disabled={last || instant.pending !== null || undefined}
                     onCheckedChange={(next) => !last && choose(kind, next)}
