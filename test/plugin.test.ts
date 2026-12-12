@@ -670,6 +670,19 @@ test("an agent acquires a box, runs commands, copies files both ways and release
   assert.match(text(await tool("box_list", {})), /This thread has no boxes/);
 });
 
+test("box_run on a box being released says so, and points at box_status, not box_start (#1607)", async (t) => {
+  const { harness, app, tool, world } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  assert.ok(!isError(await tool("box_acquire", {})));
+  const box = await only(app);
+  world.backend!.faults.release = new Error("the host is busy");
+  await tool("box_release", { box: box.name });
+  assert.equal((await app.boxes.find(box.id))?.state, "releasing");
+  const refused = await tool("box_run", { box: box.name, command: "true" });
+  assert.ok(isError(refused));
+  assert.equal(text(refused), `Box ${box.name} is being released. box_status gives its state.`);
+});
+
 test("an agent holding one of the user's machines is told only the user releases it, and box_release refuses it", async (t) => {
   const { harness, app, tool } = await start();
   t.after(() => harness.lifecycle.dispose());
@@ -3883,6 +3896,25 @@ test("with no backend on, the plugin asks for its settings, and a saved configur
   assert.match(text(await tool("box_list", {})), /No backend is set up/);
   const refused = await tool("box_acquire", {});
   assert.match(text(refused), /No backend is set up, so there are no boxes to acquire/);
+
+  const off = await harness.behavior.callRpc("config.apply", { draft: { backends: [{ id: "fake", type: "fake", enabled: false }] }, revision: app.configuration.document.revision });
+  assert.equal((off as { ok: boolean }).ok, true);
+  const refusedOff = await tool("box_acquire", {});
+  assert.ok(isError(refusedOff));
+  assert.equal(text(refusedOff), "Every backend this thread can use is off, so there are no boxes to acquire: Fake host (fake). With the user's go-ahead, bb box backend set <id> --on turns one on; or the user turns one on in BB Box's settings.");
+  assert.match(text(await tool("box_list", {})), /\n\nEvery backend this thread can use is off, so there are no kinds: Fake host \(fake\)\. With the user's go-ahead, bb box backend set <id> --on turns one on; or the user turns one on in BB Box's settings\.\n\nNext:/);
+
+  const elsewhere = await harness.behavior.callRpc("config.apply", { draft: { backends: [{ id: "fake", type: "fake", enabled: false, projects: ["prj_other"] }] }, revision: app.configuration.document.revision });
+  assert.equal((elsewhere as { ok: boolean }).ok, true);
+  for (const said of [text(await tool("box_acquire", {})), text(await tool("box_list", {}))]) {
+    assert.match(said, /Every backend here is kept for certain projects, and none for this thread's, so it has no kinds to acquire\./);
+    assert.doesNotMatch(said, /Fake host|\(fake\)|is off/, "another project's backend is not named");
+  }
+
+  const kindsOff = await harness.behavior.callRpc("config.apply", { draft: { kinds: { "linux-desktop": { enabled: false } }, backends: [{ id: "fake", type: "fake", enabled: true, kinds: ["linux-desktop"] }] }, revision: app.configuration.document.revision });
+  assert.equal((kindsOff as { ok: boolean }).ok, true, JSON.stringify(kindsOff));
+  assert.equal(text(await tool("box_acquire", { kind: "linux" })), "Every kind that Fake host (fake) offers is off, so there are no boxes to acquire. With the user's go-ahead, bb box kind set <kind> --on turns a kind on; or the user turns one on in BB Box's settings.");
+  assert.match(text(await tool("box_list", {})), /\n\nEvery kind that Fake host \(fake\) offers is off, so there are no kinds\. /);
 
   const { revision } = app.configuration.document;
   const applied = await harness.behavior.callRpc("config.apply", { draft: { backends: [{ id: "fake", type: "fake", enabled: true }] }, revision });
@@ -7417,7 +7449,7 @@ test("box_acquire and bb box acquire take a device, refuse it on other kinds, an
   assert.match(text(ios), /^No backend offers ios boxes \(iOS Simulator\) now\. The kinds you can acquire are: linux, linux-desktop\.\n\nNext: box_list lists the kinds this thread can acquire\.$/);
   const linux = await tool("box_acquire", { kind: "linux", device: "iPhone 18 Pro" });
   assert.ok(isError(linux));
-  assert.match(text(linux), /A linux box has no device\. device is only for ios and android boxes, such as iPhone 18 Pro or Pixel 8\./);
+  assert.equal(text(linux), "A linux box has no device. device is only for ios and android boxes, such as iPhone 18 Pro or Pixel 8.\n\nNext: box_list lists the kinds this thread can acquire.");
   const wrong = await tool("box_acquire", { kind: "android", device: "iPhone 17" });
   assert.match(text(wrong), /The iPhone 17 is an iOS device, not an Android one\. The Android devices are: Pixel 8, Pixel Fold, Pixel Tablet\.\n\nNext: device takes one of the devices this names\. Without it, the box has the kind's first\.$/);
   const cli = await harness.behavior.runCli(["acquire", "linux", "--thread", THREAD, "--device", "Pixel 8"]);

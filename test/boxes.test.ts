@@ -339,6 +339,23 @@ test("an unknown kind lists the kinds, and no backend says to set one up", async
   await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" }), /No backend is set up/);
 });
 
+test("with no kind to acquire, box_acquire names only the backends that serve the thread, and says which are off and which offer only kinds that are off (#1607)", async () => {
+  const world = setup({ kinds: [] });
+  world.others.push(new FakeBackend({ root: tempDir("off-boxes"), storage: scopedStorage(world.kv, "backend/off/"), id: "fake:off" }));
+  world.off.add("fake:off");
+  await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" }), refusedWith("unknown_kind", /^Every kind that Fake host \(fake\) offers is off, and Fake host \(fake:off\) is off, so there are no boxes to acquire\. With the user's go-ahead, bb box kind set <kind> --on turns a kind on;/));
+  world.projects.set("fake:off", ["prj_p"]);
+  await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: "prj_q", kind: "linux" }), refusedWith("unknown_kind", /^Every kind that Fake host \(fake\) offers is off, so there are no boxes to acquire\./));
+  world.projects.set("fake", ["prj_p"]);
+  await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: "prj_q", kind: "linux" }), (error: BoxError) => {
+    assert.equal(error.message, "Every backend here is kept for certain projects, and none for this thread's, so it has no kinds to acquire. A person chooses each backend's projects in BB Box's settings.");
+    return true;
+  });
+  await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: "prj_p", kind: "linux" }), refusedWith("unknown_kind", /^Every kind that Fake host \(fake\) offers is off, and Fake host \(fake:off\) is off,/));
+  world.off.add("fake");
+  await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: "prj_p", kind: "linux" }), refusedWith("unknown_kind", /^Every backend this thread can use is off, so there are no boxes to acquire: Fake host \(fake\), Fake host \(fake:off\)\./));
+});
+
 test("there is no per-thread limit by default, and a set limit names the boxes", async () => {
   const world = setup();
   for (let i = 0; i < 3; i++) await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" });
