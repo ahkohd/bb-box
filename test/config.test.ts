@@ -1018,6 +1018,26 @@ test("a saved voxl setting, from the voxl option the owner withdrew (072), is re
   assert.deepEqual(document.backends.find((backend) => backend.id === "proxmox-lxc")?.fields, { "vmid-first": 3000 });
 });
 
+test("a saved Namespace price a machine hour, from the cost box stats no longer show (129), is read and dropped, never a problem", () => {
+  const fields = { machines: 2, "machine-prices": "macos 6x14=0.42, linux 4x8=0.08" };
+  const { document, problems } = readDraft(
+    {
+      schema: 1,
+      backends: [
+        { id: "namespace", type: "namespace", enabled: true, fields },
+        { id: "namespace:b", type: "namespace", enabled: true, fields: { ...fields, "machine-prices": "not a price" } },
+      ],
+      kinds: {},
+      general: {},
+    },
+    DRIVERS,
+  );
+  assert.deepEqual(problems, []);
+  const tokens = { namespace: { token: "nsct_one" }, "namespace:b": { token: "nsct_two" } };
+  assert.deepEqual(checkDocument(document, tokens, DRIVERS), []);
+  assert.deepEqual(document.backends.map((backend) => [backend.fields.machines, "machine-prices" in backend.fields]), [[2, false], [2, false]]);
+});
+
 test("the configuration takes several Docker backends, one per host, and still one of any other type (042)", () => {
   const docker = (id: string, host?: string) => ({ id, type: "docker", enabled: true, fields: host === undefined ? {} : { host } });
   const problems = (backends: unknown[]) =>

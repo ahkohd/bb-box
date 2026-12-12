@@ -795,8 +795,8 @@ From the top:
 4. The figures, in a card split by borders, two to a row where the view is
    under 672 px wide, as in a 360 px panel, and three where it is wider: Boxes made (where they came from under it), Box hours,
    Most at once, Median time to ready (new boxes, then from a spare), Failed
-   (which steps) and, only when the JSON's `cost` has an entry, Estimated
-   cost.
+   (which steps) and Transferred, for thread boxes and your machines. Box
+   stats show no cost ([129](../decisions/129-box-stats-show-no-cost-because-they-could-not-be-accurate.md)).
 5. "Over time, by OS": one bar chart of boxes made or box hours, a switch in
    its header, each bar stacked by OS in the Activity view's chart colours:
    Linux in its CPU colour, macOS in its upload colour, Windows in its
@@ -809,11 +809,13 @@ From the top:
    ticks read the same. The chart takes the
    focus: it then reads out the last bar, Left and Right move a bar, Home and
    End go to the first and last, and Escape hides the tip.
-6. Under the chart, one line: where history starts, from when counts are
-   complete, where detail by day starts if it is later, that refused acquires
-   are not counted, and the time zone of the days. When there is a cost, it
-   adds that cost is an estimate before VAT that leaves out plan allowances
-   and snapshot storage.
+6. Under the chart, one line: from when counts are complete, and before when
+   stats are kept by month only. The first part shows when the dates shown
+   start on or before the day counts became complete, the second when the
+   dates asked for start before the date stats are kept by month only. With
+   dates after both, there is no line. The chart and
+   the table already show where history starts, and the guide says that
+   refused acquires are not counted and which time zone the days are in.
 7. A table by group, "By OS" by default, with Group by to choose OS, kind,
    backend, project, size, thread or model. Its columns are the figures'.
    Where the view is under 672 px wide, each row wraps: the group's name on

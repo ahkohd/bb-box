@@ -141,16 +141,6 @@ export type Power = (typeof POWERS)[number];
 export const BOX_ORIGINS = ["cold", "spare", "warm", "fork"] as const;
 export type BoxOrigin = (typeof BOX_ORIGINS)[number];
 
-export const BILLINGS = ["running", "existing"] as const;
-export type Billing = (typeof BILLINGS)[number];
-export const ROUNDINGS = ["second", "minute", "hour"] as const;
-export type Rounding = (typeof ROUNDINGS)[number];
-
-export type BoxPrice =
-  | { readonly is: "priced"; readonly perHour: number; readonly currency: string; readonly bills: Billing; readonly rounds: Rounding }
-  | { readonly is: "unpriced"; readonly bills: Billing }
-  | { readonly is: "not-billed"; readonly bills: Billing; readonly why: string };
-
 export interface FactSize {
   readonly cores: number;
   readonly memoryMiB: number;
@@ -166,7 +156,6 @@ export interface BoxFacts {
   readonly thread?: string;
   readonly project?: string | null;
   readonly from?: BoxOrigin;
-  readonly price?: BoxPrice | null;
   readonly provider?: string | null;
   readonly model?: string | null;
   readonly waitedMs?: number;

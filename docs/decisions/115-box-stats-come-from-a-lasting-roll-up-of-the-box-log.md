@@ -4,7 +4,8 @@ Status: Accepted
 Date: 2026-12-10  
 Extends: [069](069-boxes-page.md), [111](111-a-box-can-change-hands-between-threads-and-your-machines.md)  
 Extended by [118](118-charges-not-shared-to-any-box-are-shown-by-backend-apart-from-the-holders.md): grouped by backend, charges not shared to any box are shown for each period and backend in a table of their own, which replaces their last line  
-Extended by [127](127-box-stats-count-a-transfer-for-its-giver-and-fill-an-os-only-from-what-is-declared.md): transfers are counted in the roll-up for the holder that gave the box, and a life's OS and kind are filled only from what is recorded or declared
+Extended by [127](127-box-stats-count-a-transfer-for-its-giver-and-fill-an-os-only-from-what-is-declared.md): transfers are counted in the roll-up for the holder that gave the box, and a life's OS and kind are filled only from what is recorded or declared  
+Partly superseded by: [129](129-box-stats-show-no-cost-because-they-could-not-be-accurate.md), on cost: the Cost section, prices on spans, lives and events, cost in the month totals, `cost`, `unpricedHours` and `notShared` in the JSON, and Estimated cost in the Stats view; on stretches while a box is stopped, which every box now has, not only one billed while it exists; and on the lines under the stats, which no longer say where history starts
 
 ## Context
 

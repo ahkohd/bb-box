@@ -6,7 +6,7 @@ Partly supersedes: [070](070-snapshots.md), section 8, on this month's spend bes
 
 ## Context
 
-The owner ruled on 12 December 2026 that BB Box shows no price that is not accurate. A change of its own takes cost out of box stats. Four other places showed a price or a figure that was not what it said:
+The owner ruled on 12 December 2026 that BB Box shows no price that is not accurate. [Decision 129](129-box-stats-show-no-cost-because-they-could-not-be-accurate.md) takes cost out of box stats. Four other places showed a price or a figure that was not what it said:
 
 - Hetzner Cloud's doctor called a figure "This month's spend", the Hosts check gave each host's "EUR x this month", and the monthly limit's refusals said "this month's spend". The figure comes from BB Box's own host records: each host's started hours this month, at the location's current price for its server type and an IPv4 address. It leaves out volumes, snapshot images, primary IPs on no server, traffic and servers BB Box has no record of. It is not the bill.
 - Settings, Snapshots, Paid snapshots said "Spent this month so far, deleted ones included". Its ledger, the `snapshot_charges` table, charged every boat.dev saved snapshot at its full daily price, and left out the snapshots boat.dev's plan includes, which cost nothing.

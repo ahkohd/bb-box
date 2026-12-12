@@ -19,8 +19,7 @@ import {
 } from "../core/box-log.ts";
 import type { LivesRead, RecordSeen, ReleasedSeen, StatsData } from "../core/box-stats.ts";
 import { SCHEMA, type AttachedFile } from "./attached-files.ts";
-import { BOX_BACKEND_NAMES_MIGRATION, BOX_COST_MIGRATION, BOX_FAILURES_MIGRATION, BOX_MADE_UNDER_MIGRATION, BOX_MONTHS_MIGRATION, BOX_STATS_MIGRATION, BOX_TRANSFERS_MIGRATION, BoxStatsTables, SHARED_LIFE_CAP, storedFacts, type BackendInSettings, type WhatBackendsMake } from "./box-stats-store.ts";
-import type { DayChargesRead } from "../core/box-charges.ts";
+import { BOX_BACKEND_NAMES_MIGRATION, BOX_COST_MIGRATION, BOX_FAILURES_MIGRATION, BOX_MADE_UNDER_MIGRATION, BOX_MONTHS_MIGRATION, BOX_NO_COST_MIGRATION, BOX_STATS_MIGRATION, BOX_TRANSFERS_MIGRATION, BoxStatsTables, SHARED_LIFE_CAP, storedFacts, type BackendInSettings, type WhatBackendsMake } from "./box-stats-store.ts";
 import { PRODUCT } from "../brand.ts";
 import { addDays, civilOf, longMoment, startOfCivil } from "../core/calendar.ts";
 import { DEFAULT_DAYS } from "./stats.ts";
@@ -150,6 +149,7 @@ export const BOX_LOG_MIGRATIONS: readonly string[] = [
   BOX_COST_MIGRATION,
   BOX_TRANSFERS_MIGRATION,
   BOX_BACKEND_NAMES_MIGRATION,
+  BOX_NO_COST_MIGRATION,
 ];
 
 export const ATTACHED_ROW_CAP = 20_000;
@@ -540,16 +540,8 @@ export class BoxLogStore implements BoxLog {
     }
   }
 
-  reconcile(records: readonly RecordSeen[], released: () => readonly ReleasedSeen[], listedAt: number, billing: ReadonlySet<string> = new Set(), inSettings: readonly BackendInSettings[] = [], made?: WhatBackendsMake): void {
-    this.#stats.reconcile(records, released, listedAt, this.#now(), billing, inSettings, made);
-  }
-
-  chargesCopiedTo(backend: string): number | null {
-    return this.#stats.chargesCopiedTo(backend);
-  }
-
-  copyCharges(backend: string, days: readonly DayChargesRead[], copiedTo: number): void {
-    this.#stats.copyCharges(backend, days, copiedTo);
+  reconcile(records: readonly RecordSeen[], released: () => readonly ReleasedSeen[], listedAt: number, inSettings: readonly BackendInSettings[] = [], made?: WhatBackendsMake): void {
+    this.#stats.reconcile(records, released, listedAt, this.#now(), inSettings, made);
   }
 
   lives(from: number, until: number): LivesRead {

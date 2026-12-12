@@ -2,7 +2,6 @@ import { BOX_ORIGINS, type BoxOrigin } from "./box-log.ts";
 import { FAILED_COUNT, failuresOf, madeEntries, readyBin, READY_BIN_SECONDS, type BoxFailure, type BoxLife, type BoxSpan, type BoxTransfer, type Holder, type MonthKey, type MonthPeak, type MonthRow, type ReadyBins } from "./box-stats.ts";
 import { noTransfers, type TransferWay } from "./stats-figures.ts";
 import { civilOf, monthKey, nextMonthStart } from "./calendar.ts";
-import { addPricedPiece, billedWhile, DayShares, newCostTally, type CostTally, type DayCharge, type MonthCharge } from "./box-cost.ts";
 
 interface MonthAccount {
   key: MonthKey;
@@ -13,13 +12,11 @@ interface MonthAccount {
   boxMs: number;
   backfilledMs: number;
   ready: ReadyBins;
-  cost: CostTally;
 }
 
 export interface MonthFold {
   readonly rows: MonthRow[];
   readonly peaks: MonthPeak[];
-  readonly notShared: MonthCharge[];
 }
 
 const noOrigins = (): Record<BoxOrigin, number> => Object.fromEntries(BOX_ORIGINS.map((origin) => [origin, 0])) as Record<BoxOrigin, number>;
@@ -64,7 +61,7 @@ export function monthsOf(start: number, end: number, timeZone: string): { readon
   return pieces;
 }
 
-export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[], failures: readonly BoxFailure[], transfers: readonly BoxTransfer[], boundary: number, timeZone: string, charges: readonly DayCharge[] = []): MonthFold {
+export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[], failures: readonly BoxFailure[], transfers: readonly BoxTransfer[], boundary: number, timeZone: string): MonthFold {
   const accounts = new Map<string, MonthAccount>();
   const lifeOf = new Map(lives.map((life) => [life.box, life]));
   const backendNames = new Map(lives.flatMap((life) => (life.backend !== null && life.backendName !== null ? [[life.backend, life.backendName] as const] : [])));
@@ -72,7 +69,7 @@ export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[],
     const id = accountKey(key);
     let account = accounts.get(id);
     if (!account) {
-      account = { key, made: 0, from: noOrigins(), failed: { acquires: 0, starts: 0, releases: 0 }, transfers: noTransfers(), boxMs: 0, backfilledMs: 0, ready: {}, cost: newCostTally() };
+      account = { key, made: 0, from: noOrigins(), failed: { acquires: 0, starts: 0, releases: 0 }, transfers: noTransfers(), boxMs: 0, backfilledMs: 0, ready: {} };
       accounts.set(id, account);
     }
     return account;
@@ -106,31 +103,17 @@ export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[],
     if (!life || transfer.at < (life.foldedTo ?? -Infinity) || transfer.at >= boundary) continue;
     accountOf(keyOf(life, transfer.at, transfer.holder, transfer.project)).transfers[transfer.way]++;
   }
-  const shares = new DayShares(
-    charges,
-    spans.map((span) => ({ backend: lifeOf.get(span.box)?.backend ?? null, start: span.start, end: Math.min(span.end ?? boundary, boundary), running: span.running })),
-  );
   const pieces: { holder: Holder; start: number; end: number }[] = [];
   for (const span of spans) {
     const life = lifeOf.get(span.box);
     const end = Math.min(span.end ?? boundary, boundary);
-    if (!life || span.start >= end) continue;
+    if (!life || !span.running || span.start >= end) continue;
     for (const piece of monthsOf(span.start, end, timeZone)) {
       const account = accountOf({ ...keyOf(life, piece.start, span.holder, span.project), month: piece.month });
-      if (billedWhile(span)) addPricedPiece(account.cost, span, span.end ?? boundary, piece.start, piece.end);
-      if (!span.running) continue;
-      shares.addShare(account.cost, life.backend, piece.start, piece.end);
       account.boxMs += piece.end - piece.start;
       if (span.backfilled) account.backfilledMs += piece.end - piece.start;
       pieces.push({ holder: span.holder, start: piece.start, end: piece.end });
     }
-  }
-  const notSharedByMonth = new Map<string, MonthCharge>();
-  for (const charge of shares.notShared) {
-    const month = monthKey(civilOf(charge.start, timeZone));
-    const id = JSON.stringify([month, charge.backend, charge.currency]);
-    const before = notSharedByMonth.get(id);
-    notSharedByMonth.set(id, { month, backend: charge.backend, currency: charge.currency, amount: (before?.amount ?? 0) + charge.amount, timeZone });
   }
   const byMonth = new Map<string, typeof pieces>();
   for (const piece of pieces) {
@@ -156,9 +139,6 @@ export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[],
     boxMs: account.boxMs,
     backfilledMs: account.backfilledMs,
     ready: account.ready,
-    cost: account.cost.money,
-    unpricedMs: account.cost.unpricedMs,
-    notBilledMs: account.cost.notBilledMs,
   }));
-  return { rows, peaks, notShared: [...notSharedByMonth.values()] };
+  return { rows, peaks };
 }

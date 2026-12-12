@@ -1,7 +1,6 @@
-import type { BoxOrigin, BoxFacts, BoxPrice, FactSize, Power } from "./box-log.ts";
+import type { BoxOrigin, BoxFacts, FactSize, Power } from "./box-log.ts";
 import { SPARES, type BoxRecord, type BoxState } from "./boxes.ts";
 import type { SnapshotRecord } from "./snapshot.ts";
-import type { DayCharge, Money, MonthCharge } from "./box-cost.ts";
 import type { TransferCounts, TransferWay } from "./stats-figures.ts";
 
 export type Holder = "threads" | "machines" | "spares";
@@ -42,7 +41,6 @@ export function madeFacts(box: BoxRecord, from: BoxOrigin, asker: Asker | null, 
     thread: box.threadId,
     project: box.projectId,
     from,
-    price: null,
     provider: asker?.provider ?? null,
     model: asker?.model ?? null,
     ...more,
@@ -87,7 +85,6 @@ export interface BoxSpan {
   readonly project: string | null;
   readonly start: number;
   readonly end: number | null;
-  readonly price: BoxPrice | null;
   readonly running: boolean;
   readonly backfilled: boolean;
 }
@@ -160,9 +157,6 @@ export interface MonthTotals {
   readonly boxMs: number;
   readonly backfilledMs: number;
   readonly ready: ReadyBins;
-  readonly cost: Money;
-  readonly unpricedMs: number;
-  readonly notBilledMs: number;
 }
 
 export interface MonthRow extends MonthKey, MonthTotals {
@@ -186,8 +180,6 @@ export interface StatsData extends LivesRead {
   readonly backendNamesInEvents: BackendName[];
   readonly months: MonthRow[];
   readonly peaks: MonthPeak[];
-  readonly charges: DayCharge[];
-  readonly monthCharges: MonthCharge[];
   readonly backfilledAt: number | null;
   readonly livesFrom: number | null;
 }
@@ -236,7 +228,6 @@ export interface RecordSeen {
   readonly os: string;
   readonly size: FactSize | null;
   readonly from: BoxOrigin;
-  readonly price?: BoxPrice | null;
 }
 
 export interface ReleasedSeen {

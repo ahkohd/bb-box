@@ -44,7 +44,6 @@ db.transaction(() => {
       thread,
       project: `prj_${String(n % PROJECTS).padStart(8, "0")}`,
       from: n % 3 ? "cold" : "fork",
-      price: null,
       provider: "claude-code",
       model: "a-model",
     };
