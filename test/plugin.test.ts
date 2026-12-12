@@ -5115,6 +5115,33 @@ test("box_list and bb box kinds show a backend's largest box where it is smaller
   assert.doesNotMatch((await harness.behavior.runCli(["kinds"])).stdout ?? "", /largest on Fake host/);
 });
 
+test("bb box list --all names each box's holder: a thread, your machines or spare (#1528)", async (t) => {
+  const { harness, app } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  for (const _ of [1, 2]) assert.equal((await harness.behavior.runCli(["acquire", "linux", "--thread", THREAD])).exitCode, 0);
+  const [kept, mine] = await app.boxes.list(THREAD);
+  await until("the box to join", async () => (await app.boxes.find(mine!.id))?.enrol.state === "enrolled");
+  const moved = await harness.behavior.runCli(["transfer", mine!.name, "--thread", THREAD, "--to", "machines"]);
+  assert.equal(moved.exitCode, 0, moved.stderr);
+  const { kinds: _, ...rest } = app.configuration.exported();
+  assert.ok(((await harness.behavior.callRpc("config.apply", { draft: { ...rest, kinds: { linux: { spares: 1 } } }, revision: rest.revision })) as { ok: boolean }).ok);
+  const spare = await until("a spare", async () => (await app.boxes.list(SPARES)).find((box) => box.enrol.state === "enrolled"));
+
+  const lines = ((await harness.behavior.runCli(["list", "--all"])).stdout ?? "").split("\n");
+  const holderOf = (name: string) => lines.find((line) => line.startsWith(`- ${name}: `))?.match(/ \[([^\]]+)\]$/)?.[1];
+  assert.deepEqual([holderOf(kept!.name), holderOf(mine!.name), holderOf(spare.name)], [`thread ${THREAD}`, "your machines", "spare"]);
+  const allJson = JSON.parse((await harness.behavior.runCli(["list", "--all", "--json"])).stdout ?? "") as { name: string; thread: string }[];
+  assert.deepEqual(
+    new Map(allJson.map((view) => [view.name, view.thread])),
+    new Map([
+      [kept!.name, THREAD],
+      [mine!.name, OPERATOR],
+      [spare.name, SPARES],
+    ]),
+    "the JSON names each holder by its ID, as before",
+  );
+});
+
 test("bb box lists kinds and boxes, and acquires and releases for the thread it runs in", async (t) => {
   const { harness, app } = await start();
   t.after(() => harness.lifecycle.dispose());
