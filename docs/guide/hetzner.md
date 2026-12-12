@@ -35,7 +35,7 @@ The doctor's **Host image** check says which of these holds a build back.
 Hetzner has no spending limit of its own. BB Box has 3:
 
 - **Most hosts**: how many hosts BB Box may have at once, 2 by default. When every host is full, BB Box tries the next backend that offers the kind, and refuses the box if none has room.
-- **Monthly limit (EUR)**: BB Box makes no host when this calendar month's spend so far, and an hour more of every host with the new one, would pass this limit. It is EUR 20 by default. A host busy when the limit is reached keeps running until it is idle, so the month's spend can pass the limit by what busy hosts cost until then.
+- **Monthly limit (EUR)**: a limit on the hosts' hours so far this calendar month at list price, with IPv4, before VAT. BB Box counts each host it has a record of, by its started hours at the location's current price for its server type and an IPv4 address. BB Box makes no host when that figure, and an hour more of every host with the new one, would pass this limit. It is EUR 20 by default. The figure is not the bill: it leaves out volumes, snapshot images, primary IPs on no server, traffic and servers BB Box has no record of. A host busy when the limit is reached keeps running until it is idle, so the figure can pass the limit by busy hosts' hours until then.
 - **Idle minutes**: how long a host with no box lives, 30 by default. Hetzner bills started hours, so a shorter time saves little and makes boxes wait for a new host more often.
 
 These count x86 and Arm hosts together.
@@ -100,7 +100,7 @@ Under **Kinds**, make sure these are on: **Linux**, **Linux desktop** and **Linu
 bb box doctor
 ```
 
-The doctor checks that Hetzner accepts the token, whether Hetzner refused a server for the account's limit, each server type and its price, whether a host holds each kind at its default size, how BB Box reaches hosts, each host image, the hosts BB Box has, and this month's spend against the limit.
+The doctor checks that Hetzner accepts the token, whether Hetzner refused a server for the account's limit, each server type and its price, whether a host holds each kind at its default size, how BB Box reaches hosts, each host image, the hosts BB Box has, and the hosts' hours so far this month at list price, with IPv4, against the limit.
 
 Once the first box is asked for, BB Box starts building the first host image, up to 30 minutes, and once the first Arm box is, the first Arm one, about 13 minutes. The doctor's **Host image** check says when it is ready. Until then, a new host installs Docker and Tailscale and builds the images it needs as it starts, so the first box takes about 6 minutes. A build that fails is tried again 10 minutes later, then after 20 and 40 minutes, and the check says when it last failed and when it is tried again. After 3 failures in a row, no build starts until something changes, as [What it costs](#what-it-costs) says. A restart of bb-box, as for an update, does not end a build, which runs on a build server of its own. The next run carries on with it, if it can: the image scripts, BB's app and the architecture are the same, a box of that architecture is in use or wanted, and nothing else holds a build back now, such as the monthly limit or the wait after a failed build. If not, the sweep deletes the build server 10 minutes after it was made, and a build server is deleted 3 hours after it was made in any case. The doctor's **What this install has** check says what each build server is doing, and **Servers no host claims** warns of one that no build uses.
 

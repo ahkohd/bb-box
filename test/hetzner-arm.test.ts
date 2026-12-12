@@ -145,12 +145,12 @@ test("during the account limit's cool-down, an idle host of the other architectu
   assert.deepEqual([...api.servers.values()].map((server) => server.serverType), ["cax31"]);
 });
 
-test("the month's spend counts each host at its own type's price", async () => {
+test("the hosts' hours at list price count each host at its own type's price", async () => {
   const { backend } = armWorld();
   const hetzner = backend();
   await hetzner.acquire(identity("linux-arm64"), null, hooks().value, signal());
-  const spend = (await hetzner.doctor(signal())).checks.find((each) => each.id === "hetzner.spend")!.detail;
-  assert.match(spend, /^EUR 0\.03 before VAT so far this month/, "a cax31's hour, not a cpx42's");
+  const hours = (await hetzner.doctor(signal())).checks.find((each) => each.id === "hetzner.spend")!.detail;
+  assert.match(hours, /^The hosts' hours so far this month at list price, with IPv4: EUR 0\.03 before VAT/, "a cax31's hour, not a cpx42's");
   assert.match((await hetzner.doctor(signal())).checks.find((each) => each.id === "hetzner.hosts")!.detail, /\(cax31\): ready/);
 });
 

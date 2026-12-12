@@ -893,7 +893,7 @@ test("a build Hetzner Cloud refuses a snapshot for a limit is a failed build, no
 
 test("a build server a stopped run left is deleted at the first sweep after 10 minutes when its build would not be carried on now: past the monthly limit, or while the last failure's wait runs (#1572)", async () => {
   const cases = [
-    { why: /as a build would take this month's spend past the EUR 0\.01 limit\.$/, config: { monthlyLimitEurosBeforeVat: 0.01 } },
+    { why: /as a build would take the hosts' hours so far this month at list price, with IPv4, past the EUR 0\.01 limit\.$/, config: { monthlyLimitEurosBeforeVat: 0.01 } },
     { why: /as the last build failed, and BB Box builds again after \S+\.$/, failed: true },
   ];
   for (const each of cases) {

@@ -5,8 +5,8 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeF
 import { tmpdir } from "node:os";
 import { dirname, join, normalize } from "node:path";
 import { test } from "node:test";
-import { BoatApi, limitsFrom, reachFrom, sandboxFrom } from "../src/backends/boat/api.ts";
-import { BOAT_KEYS, parseBoatPart } from "../src/backends/boat/config.ts";
+import { BoatApi, SIZE_SHAPES, limitsFrom, reachFrom, sandboxFrom } from "../src/backends/boat/api.ts";
+import { BOAT_FIELDS, BOAT_KEYS, parseBoatPart } from "../src/backends/boat/config.ts";
 import { BoatBackend, LABELS, knownHostsLine, ownKeyScript, powerOf, sandboxName, sizeFor } from "../src/backends/boat/backend.ts";
 import { ARCHIVE_WITHIN_MS, BoatTemplates, BuildLeftRunning, FAILED_BUILD_RETRY_MS, LEFT_BUILD_WHY, TEMPLATE_FILES, TEMPLATE_ROLE, TRIAL_ROLE, buildWaitWords, failedChecks, guestBuildFrom, guestStep, templateArchive, templateFingerprint, templateName, type Reached, type TemplateDeps, type TemplateRecord } from "../src/backends/boat/templates.ts";
 import { BackendError, type AcquireHooks, type BoxIdentity, type Guest } from "../src/backends/types.ts";
@@ -56,6 +56,12 @@ function hooks() {
 
 const signal = () => new AbortController().signal;
 const LABEL_KEYS = { install: LABELS.install, role: LABELS.role, kind: LABELS.kind, key: LABELS.key, template: LABELS.template };
+
+test("the most boxes setting lists every boat size's list price, xlarge included", () => {
+  const help = BOAT_FIELDS[BOAT_KEYS.mostBoxes]!.description ?? "";
+  assert.match(help, /billed by the second while it runs: \$0\.018 an hour for 2 cores and 4 GB, \$0\.036 for 4 and 8, \$0\.072 for 8 and 16, \$0\.200 for 16 and 32\. A stopped box costs nothing\./);
+  assert.deepEqual(SIZE_SHAPES.map((shape) => shape.size), ["small", "default", "large", "xlarge"]);
+});
 
 test("a box takes boat's smallest size with its cores, memory and disk, among the sizes the plan allows", () => {
   assert.equal(sizeFor({ cores: 2, memoryMiB: 4096, diskGiB: null })?.size, "small");

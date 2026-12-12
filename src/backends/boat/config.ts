@@ -1,9 +1,14 @@
 import type { BackendPart, FieldDescriptor, FieldProblem, ParsedBackend } from "../types.ts";
 import { PRODUCT } from "../../brand.ts";
+import { SIZE_SHAPES } from "./api.ts";
 
 export const BOAT_TEMPLATE_KINDS = ["linux", "linux-desktop-cpu", "android"] as const;
 export type BoatKind = (typeof BOAT_TEMPLATE_KINDS)[number];
 export const BOAT_KINDS: readonly BoatKind[] = ["linux", "linux-desktop-cpu", "android"];
+
+function listPricesWords(): string {
+  return SIZE_SHAPES.map((shape, index) => (index === 0 ? `$${shape.dollarsPerHour.toFixed(3)} an hour for ${shape.cores} cores and ${shape.memoryGB} GB` : `$${shape.dollarsPerHour.toFixed(3)} for ${shape.cores} and ${shape.memoryGB}`)).join(", ");
+}
 
 export interface BoatConfig {
   readonly key: string;
@@ -39,7 +44,7 @@ export const BOAT_FIELDS: Readonly<Record<string, FieldDescriptor>> = {
     type: "number",
     label: "Most boxes",
     description:
-      `The most boat sandboxes ${PRODUCT} runs at once, a template being built included. Each box is one sandbox, billed by the second while it runs: $0.018 an hour for 2 cores and 4 GB, $0.036 for 4 and 8, $0.072 for 8 and 16. A stopped box costs nothing. The free trial allows 2 at once.`,
+      `The most boat sandboxes ${PRODUCT} runs at once, a template being built included. Each box is one sandbox, billed by the second while it runs: ${listPricesWords()}. A stopped box costs nothing. The free trial allows 2 at once.`,
     group: "boxes",
     default: BOAT_DEFAULTS.mostBoxes,
   },

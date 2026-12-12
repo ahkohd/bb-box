@@ -52,7 +52,7 @@ import {
 } from "../types.ts";
 import { Hetzner, HetznerError, type EurosBeforeVat, type HetznerFetch, type HetznerImage, type HetznerPricing, type HetznerPrimaryIp, type HetznerServer, type HetznerVolume, type ServerType } from "./api.ts";
 import { HetznerHosts, IMAGE_BUILD_ROLE, LABEL, UNCLAIMED_SERVER_GRACE_MS, serverNamePrefix, serverNamePrefixBeforeHz, type HostRecord } from "./hosts.ts";
-import { billedBetween, billedThisMonth, euros, serverAndIpv4, spentThisMonth, startOfMonthUtc, type BilledServer } from "./spend.ts";
+import { HOURS_AT_LIST_PRICE, HOURS_LEAVE_OUT, billedBetween, billedThisMonth, euros, serverAndIpv4, spentThisMonth, startOfMonthUtc, type BilledServer } from "./spend.ts";
 import { PRODUCT } from "../../brand.ts";
 import { AccountLimit, refusedWords, type AccountLimitRefusal } from "./account-limit.ts";
 import { list, sizesCheck } from "../fit.ts";
@@ -747,23 +747,24 @@ export class HetznerBackend implements Backend {
         const part = record.state === "ready" ? await this.#partOf(record.hostId, signal).catch(() => null) : null;
         const boxes = part ? await part.docker.held(signal).then((held) => held.length).catch(() => null) : null;
         const price = await this.#price(record.serverType, signal).catch(() => null);
-        const cost = price ? euros(spentThisMonth([{ hostId: record.hostId, startedAtMs: record.claimedAtMs, endedAtMs: null }], price, this.#now())) : "an unknown cost";
+        const hours = price ? `${euros(spentThisMonth([{ hostId: record.hostId, startedAtMs: record.claimedAtMs, endedAtMs: null }], price, this.#now()))} for its hours so far this month at list price, with IPv4` : `its hours this month, at a list price ${PRODUCT} could not read`;
         const state = record.state === "deleting" ? "being deleted" : record.state;
-        lines.push(`${record.serverName} (${record.serverType}): ${state}, ${hostAgeWords(this.#now() - record.claimedAtMs)}, ${boxes === null ? "boxes unknown" : `${boxes} box${boxes === 1 ? "" : "es"}`}, ${cost} this month`);
+        lines.push(`${record.serverName} (${record.serverType}): ${state}, ${hostAgeWords(this.#now() - record.claimedAtMs)}, ${boxes === null ? "boxes unknown" : `${boxes} box${boxes === 1 ? "" : "es"}`}, ${hours}`);
       }
       push("hetzner.hosts", "Hosts", "ok", `${lines.join("; ")}.`);
     }
 
     await this.#resourceChecks(push, signal);
 
-    const spent = await this.#spentThisMonth(signal).catch(() => null);
-    if (spent !== null) {
+    const hours = await this.#hostHoursAtListPrice(signal).catch(() => null);
+    if (hours !== null) {
       const limit = this.#config.monthlyLimitEurosBeforeVat;
-      const status = limit !== null && spent >= limit ? "warn" : "ok";
+      const status = limit !== null && hours >= limit ? "warn" : "ok";
       const running = live.length;
-      const projected = spent + (await this.#nextHourWithANewHost("x86", signal).catch(() => 0));
+      const projected = hours + (await this.#nextHourWithANewHost("x86", signal).catch(() => 0));
       const projection = `An hour more of ${running ? `the ${running} host${running === 1 ? "" : "s"} and ` : ""}a new one would take it to ${euros(projected)}${limit !== null && projected > limit ? ", past the limit, so no new host is made now" : ""}.`;
-      push("hetzner.spend", "This month's spend", status, `${euros(spent)} before VAT so far this month${limit === null ? ", with no limit set" : ` of the ${euros(limit)} limit`}. ${projection}`, status === "warn" ? `${PRODUCT} makes no host past the limit. Raise it in the backend's settings, or wait for next month.` : null);
+      const counted = `${HOURS_AT_LIST_PRICE.charAt(0).toUpperCase()}${HOURS_AT_LIST_PRICE.slice(1)}: ${euros(hours)} before VAT${limit === null ? ", with no limit set" : `, of the ${euros(limit)} limit`}. It leaves out ${HOURS_LEAVE_OUT}.`;
+      push("hetzner.spend", "Hosts' hours at list price", status, `${counted} ${projection}`, status === "warn" ? `${PRODUCT} makes no host past the limit. Raise it in the backend's settings, or wait for next month.` : null);
     }
 
     for (const record of live.filter((each) => each.state === "ready")) {
@@ -972,10 +973,10 @@ export class HetznerBackend implements Backend {
     if (options.hostLimit !== false && live.length >= this.#config.mostHosts) return `it has the ${this.#config.mostHosts} host${this.#config.mostHosts === 1 ? "" : "s"} it may have at once. Release a box, or raise the most hosts in the backend's settings`;
     const limit = this.#config.monthlyLimitEurosBeforeVat;
     if (limit !== null) {
-      const spent = await this.#spentThisMonth(signal).catch(() => null);
+      const hours = await this.#hostHoursAtListPrice(signal).catch(() => null);
       const more = await this.#nextHourWithANewHost(architecture, signal).catch(() => null);
-      if (spent === null || more === null) return `${PRODUCT} could not read Hetzner Cloud's prices to keep to the monthly limit`;
-      if (spent + more > limit) return `another host would take this month's spend from ${euros(spent)} to ${euros(spent + more)} within the hour, past the ${euros(limit)} limit`;
+      if (hours === null || more === null) return `${PRODUCT} could not read Hetzner Cloud's prices to keep to the monthly limit`;
+      if (hours + more > limit) return `another host would take ${HOURS_AT_LIST_PRICE}, from ${euros(hours)} to ${euros(hours + more)} within the hour, past the ${euros(limit)} limit`;
     }
     return null;
   }
@@ -1438,9 +1439,9 @@ export class HetznerBackend implements Backend {
     const limit = this.#config.monthlyLimitEurosBeforeVat;
     if (limit !== null) {
       const price = await this.#price(this.#typeOf(architecture), signal).catch(() => null);
-      const spent = await this.#spentThisMonth(signal).catch(() => null);
-      if (!price || spent === null) return { notNow: `${PRODUCT} could not read Hetzner Cloud's prices to keep to the monthly limit` };
-      if (spent + HOST_IMAGE_BUILD_HOURS * price.hourly > limit) return { notNow: `a build would take this month's spend past the ${euros(limit)} limit` };
+      const hours = await this.#hostHoursAtListPrice(signal).catch(() => null);
+      if (!price || hours === null) return { notNow: `${PRODUCT} could not read Hetzner Cloud's prices to keep to the monthly limit` };
+      if (hours + HOST_IMAGE_BUILD_HOURS * price.hourly > limit) return { notNow: `a build would take ${HOURS_AT_LIST_PRICE}, past the ${euros(limit)} limit` };
     }
     return { due };
   }
@@ -1626,7 +1627,7 @@ export class HetznerBackend implements Backend {
     return price;
   }
 
-  async #spentThisMonth(signal?: AbortSignal): Promise<number> {
+  async #hostHoursAtListPrice(signal?: AbortSignal): Promise<number> {
     const now = this.#now();
     let sum = 0;
     for (const server of await this.#billedServers()) sum += spentThisMonth([server], await this.#price(server.serverType ?? this.#config.serverType, signal), now);
