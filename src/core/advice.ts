@@ -12,7 +12,7 @@ interface AdviceWords {
 const CLAUSE = String.raw`(?:^\s*|[.!?:;,]\s+|\{\}\s+|\b(?:then|or|and|so)\s+)`;
 
 const ADVICE_WORDS: readonly AdviceWords[] = [
-  { name: "try again", opensClause: true, words: String.raw`(?:please )?try (?:it |this |that )?(?:again|once more)\b|retry\b(?! (?:count|limit|attempts?)\b)|try box_\w+ again|(?:call|run|resize|start|ask|observe|type) (?:[\w"{}-]+ ){0,6}again\b` },
+  { name: "try again", opensClause: true, words: String.raw`(?:please )?try (?:it |this |that )?(?:again|once more)\b|retry\b(?! (?:count|limit|attempts?)\b)|try box_\w+ again|(?:call|run|resize|restore|start|ask|observe|type) (?:[\w"{}-]+ ){0,6}again\b` },
   { name: "wait", opensClause: true, words: String.raw`wait\b(?!,)|check (?:its status|back|again) in\b|come back\b|try (?:it )?later\b` },
   { name: "ask someone", opensClause: false, words: String.raw`\b(?:ask|tell|check with) (?:the user|the person|a person|them|its owner|the owner|(?:the|its|a) (?:[\w']+ )?operator)\b(?!')` },
   { name: "replace the box", opensClause: true, words: String.raw`release (?:it|one(?! of)|boxes|a box|the box|another|one of (?:them|your|the)|or stop|a [\w-]+ box)\b|(?:stop or )?release a box\b|acquire (?:a new|another)\b|make a new box\b` },
@@ -21,9 +21,9 @@ const ADVICE_WORDS: readonly AdviceWords[] = [
   { name: "change settings", opensClause: true, words: String.raw`(?:raise|lower|widen|change|adjust|list|put|turn|set) [^.;:]*\b(?:settings|ssh-pool-machines)\b|to allow more\b` },
   { name: "carry on", opensClause: true, words: String.raw`carry on\b|end your turn\b|leave (?:the device |the box |it )?alone\b` },
   { name: "do it first", opensClause: true, words: String.raw`(?:start|stop|release|delete|tar|call|copy|save|free|click) (?:[\w"\x60:-]+ ){1,4}?first\b|\x60[^\x60]+\x60 first\b(?=,|\s+then\b)` },
-  { name: "do not", opensClause: true, words: String.raw`do not\b` },
+  { name: "do not", opensClause: true, words: String.raw`do (?:not|what)\b` },
   { name: "restart it", opensClause: true, words: String.raw`stop and start\b` },
-  { name: "do it this way", opensClause: true, words: String.raw`prefer\b|redirect\b|take (?:a new|one)\b|check the\b|use \w+ when\b|(?:read|open) [^.;:,]{1,40}? with (?:box|computer)_\w+\b` },
+  { name: "do it this way", opensClause: true, words: String.raw`prefer\b|redirect\b|take (?:a new|one)\b|check the\b|choose\b|use \x60?\w+\x60? (?:when|to)\b|(?:read|open) [^.;:,]{1,40}? with \x60?(?:box|computer)_\w+\b` },
   { name: "use another instead", opensClause: true, words: String.raw`(?:use|send|run|call) [^.;:,]{1,40}? instead\b` },
 ];
 

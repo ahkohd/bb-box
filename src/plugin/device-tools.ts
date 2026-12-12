@@ -7,7 +7,7 @@ import { DEVICE_ACTIONS, IOS_CONTENT_SIZES, ORIENTATIONS, deviceModel, modelName
 import { inSlot, slotSwitchRefusal } from "../core/device-host.ts";
 import { toolsForPurposes } from "./purposes.ts";
 import type { BbBox } from "./setup.ts";
-import { boxParam, failure, thread } from "./tools.ts";
+import { boxParam, deviceSeenByAgent, failure, thread } from "./tools.ts";
 import { next } from "./views.ts";
 import { factsOnly } from "../core/advice.ts";
 import { HOLDS_CONTROL } from "../core/computer.ts";
@@ -32,7 +32,7 @@ function modelOf(app: BbBox, box: BoxRecord): ModelName {
 }
 
 function refusal(box: BoxRecord, answer: Extract<DeviceAnswer, { ok: false }>): PluginAgentToolResult {
-  const now = answer.state && answer.error.code !== "outcome-unknown" ? ` The ${answer.state.model} is ${deviceStateWords(answer.state)}.` : "";
+  const now = answer.state && answer.error.code !== "outcome-unknown" ? ` The ${answer.state.model} is ${deviceStateWords(deviceSeenByAgent(answer.state))}.` : "";
   const hint = HINTS[answer.error.code];
   return { content: [{ type: "text", text: `Box ${box.name}: ${factsOnly(answer.error.words)}${now}${hint ? next(hint) : ""}` }], isError: true };
 }

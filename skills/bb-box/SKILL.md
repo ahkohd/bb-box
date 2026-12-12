@@ -60,8 +60,8 @@ refused, and so is a fork of such a kind there.
 - A kind's providers say what their boxes are, in brackets after each
   name, where that differs: VMs, containers, or an SSH host pool's
   physical machines, each lent whole with its own cores, memory and, on a
-  Mac, GPU and Xcode. Choose a physical Mac for its whole GPU and speed, and
-  a VM for root or a size of your own. `on` takes the
+  Mac, GPU and Xcode. A physical Mac gives its whole GPU and speed, and a
+  VM gives root or a size of your own. `on` takes the
   name, with or without the brackets. `box_acquire` and `box_status` say a
   box's form on their Form line, such as "a physical Mac, lent whole".
 - A box can change size after it is made with `box_resize`, where its
@@ -402,9 +402,9 @@ A person opens a box's own files from the box's row, its page, or the Files tab 
 
 ## Desktops and computer use
 
-Open an app or a URL with `computer_launch`, then read a window with
-`computer_observe`, act on it with `computer_act` and type with
-`computer_type`. Their descriptions say how. Beyond those:
+`computer_launch` opens an app or a URL, `computer_observe` reads a
+window, `computer_act` acts on it and `computer_type` types. Their
+descriptions say how. Beyond those:
 
 - A person can take control of a desktop from BB. While they hold it, every
   computer tool refuses at once; call `computer_take_control` only when they
@@ -467,7 +467,7 @@ host: use `box_run` for the host.
   point, in about 0.4 s, and lists its links, fields and text in a `web
   view` before the app's own controls. An element smaller than the points'
   spacing, 30 points down and a sixth of the screen across, may be
-  missing: use `computer_screenshot` to see the whole page. Chrome on
+  missing: `computer_screenshot` shows the whole page. Chrome on
   Android shows a page's contents only some of the time; otherwise the
   tree has a `web view` whose value says the page is not in it.
 - An app just started, such as Safari for up to 9 s after its first
@@ -547,8 +547,8 @@ the device.
 ## Recording a desktop or a device
 
 `box_record` records a desktop box's screen, on Linux, macOS or Windows,
-so you can show your work in the thread rather than describe it. Start it, do what the
-video should show, then stop it. Its answer gives a line that plays the
+so the thread sees the work rather than a description of it. A clip holds
+what happens between its start and its stop. Its answer gives a line that plays the
 clip in the thread: put it on its own in your reply. The line shows a file
 of the storage folder of the thread it is in, so BB Box copies the clip to
 your parent threads too: a parent can pass the line on in its own report as

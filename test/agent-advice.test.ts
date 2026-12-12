@@ -83,6 +83,11 @@ test("the advice an agent never reads is found where it is written, and only the
     "Use computer_screenshot when appearance matters.",
     "Read a window with computer_observe.",
     "Open another app with computer_launch.",
+    "Open an app or a URL with `computer_launch`, then read a window with `computer_observe`.",
+    "An element may be missing: use `computer_screenshot` to see the whole page.",
+    "Choose a physical Mac for its whole GPU and speed, and a VM for root or a size of your own.",
+    "Start it, do what the video should show, then stop it.",
+    "To use it, restore it to a snapshot again, or release it.",
   ]) assert.notDeepEqual(adviceIn(advice), [], advice);
   for (const fact of [
     "box_status says when it is ready.",
@@ -104,6 +109,11 @@ test("the advice an agent never reads is found where it is written, and only the
     "A take shuts Windows down, which closes its apps and loses work they have not saved.",
     "References from computer_observe do not depend on where things are drawn.",
     "computer_screenshot with window 3 gives a new image of it.",
+    "`computer_launch` opens an app or a URL, and `computer_observe` reads a window.",
+    "An element may be missing: `computer_screenshot` shows the whole page.",
+    "A physical Mac gives its whole GPU and speed, and a VM gives root or a size of your own.",
+    "A clip holds what happens between its start and its stop.",
+    "A new restore first takes a fresh undo, of this part-restored disk.",
   ]) assert.deepEqual(adviceIn(fact), [], fact);
 });
 

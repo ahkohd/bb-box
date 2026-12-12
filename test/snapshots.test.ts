@@ -7,7 +7,7 @@ import Database from "better-sqlite3";
 import { scopedStorage } from "../src/backends/index.ts";
 import type { Backend, Price } from "../src/backends/types.ts";
 import { BY_COMMAND, type BoxEventKind } from "../src/core/box-log.ts";
-import { BoxError, Boxes, type BoxRecord } from "../src/core/boxes.ts";
+import { BoxError, Boxes, describeErrorForAgent, type BoxRecord } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import { checkDocument, emptyDocument, snapshotConfig, type SnapshotSettings } from "../src/core/document.ts";
 import { LOST_AFTER_MISSING_MS, keptUntilAfter, snapshotLine, type Caller, type SnapshotOperation, type Standing } from "../src/core/snapshot.ts";
@@ -916,6 +916,19 @@ test("a memory take checks and reserves the storage Proxmox saves the memory on,
   assert.equal(
     (await rejection(state.snapshots.take(COMMAND, box, standing(box), { memory: true }))).message,
     `BB Box cannot take a snapshot of box ${box.name} with its memory: Proxmox would save its memory on one of a, b, and BB Box cannot tell which.`,
+  );
+});
+
+test("a memory take refused for where the memory would go tells an agent the take that works, and people the backend's whole step (126)", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  state.provider.memoryStorage = null;
+  state.provider.memoryWhy = "Proxmox would save its memory on one of a, b, and BB Box cannot tell which. Set vmstatestorage on the VM, or take one without memory.";
+  const refused = await rejection(state.snapshots.take(COMMAND, box, standing(box), { memory: true }));
+  assert.equal(refused.message, `BB Box cannot take a snapshot of box ${box.name} with its memory: ${state.provider.memoryWhy}`);
+  assert.equal(
+    describeErrorForAgent(refused, "Taking a snapshot"),
+    `BB Box cannot take a snapshot of box ${box.name} with its memory: Proxmox would save its memory on one of a, b, and BB Box cannot tell which. Set vmstatestorage on the VM. box_snapshot with memory false takes one of its disk.`,
   );
 });
 

@@ -3251,7 +3251,7 @@ test("a thread that runs on one of your machines sees it in box_list, uses it wi
   for (const name of ["box_release", "box_stop"]) {
     const refused = await tool(name, { box: "build-1" });
     assert.ok(isError(refused), name);
-    assert.match(text(refused), /^Box build-1 is your machine, which this thread runs on\. Remove or stop it on the Boxes page, under Machines\.\n\nNext: box_run, box_copy and the other box tools work on it\. Its owner releases or stops it\.$/);
+    assert.match(text(refused), /^Box build-1 is your machine, which this thread runs on\. Only the user removes or stops it, on the Boxes page, under Machines\.\n\nNext: box_run, box_copy and the other box tools work on it\. Its owner releases or stops it\.$/);
   }
   assert.equal((await app.boxes.find(machine.id))?.state, "ready");
 });
@@ -3563,6 +3563,34 @@ test("box_resize refuses a size with no room, and a failed resize is recorded, w
   const record = (await app.boxes.find(box.id))!;
   assert.deepEqual([record.resize?.state, record.resize?.error, record.size?.memoryMiB], ["failed", "The provider said no.", 4096]);
   assert.match(text(await tool("box_status", { box: box.name })), /\nSize: 2 cores, 4 GiB memory\n[\s\S]*\nLast resize: to 2 cores, 8 GiB memory, at .* UTC, failed: The provider said no\./);
+});
+
+test("box_status reads an agent the facts of a failed resize, and the box keeps the words people read (126)", async (t) => {
+  const { harness, app, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  world.backend!.resizeWays = { cores: "live", memory: "live", disk: "no", shrinks: true };
+  await tool("box_acquire", { kind: "linux" });
+  const box = await only(app);
+  const said = "Not resized: the host is busy. Try again later, or release a box.";
+  world.backend!.resizeFault = new Error(said);
+  assert.ok(isError(await tool("box_resize", { box: box.name, memory_gib: 8 })));
+  assert.equal((await app.boxes.find(box.id))?.resize?.error, said);
+  assert.match(text(await tool("box_status", { box: box.name })), /\nLast resize: to 2 cores, 8 GiB memory, at [^\n]* UTC, failed: Not resized: the host is busy\.\n/);
+});
+
+test("box_status reads an agent a guest's facts without the next steps people read (126)", async (t) => {
+  const { harness, app, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  await tool("box_acquire", { kind: "linux" });
+  const box = await only(app);
+  assert.ok(!isError(await tool("box_stop", { box: box.name })));
+  const fact = { label: "Root file system", value: "Not grown over its disk: growpart failed with exit code 2. Run growpart and resize2fs in the box, or resize its disk again." };
+  world.backend!.startFacts = [fact];
+  assert.ok(!isError(await tool("box_start", { box: box.name })));
+  assert.deepEqual((await app.boxes.find(box.id))?.guest?.facts, [fact]);
+  const status = text(await tool("box_status", { box: box.name }));
+  assert.match(status, /\nRoot file system: Not grown over its disk: growpart failed with exit code 2\. Run growpart and resize2fs in the box\.\n/);
+  assert.doesNotMatch(status, /resize its disk again/);
 });
 
 test("a resize BB Box restarted in the middle of ends at the next sweep with the size the guest says (061)", async (t) => {
@@ -7323,6 +7351,33 @@ test("box_device sends a control with its own parameters only, answers in words 
   assert.ok(!isError(await tool("box_acquire", { kind: FAKE_KINDS[0]!.id })));
   const plain = (await app.boxes.list(THREAD)).find((box) => box.kind !== "ios")!;
   assert.match(text(await tool("box_device", { box: plain.name, action: "home" })), /has no device: box_device works on ios and android boxes\./);
+});
+
+test("an agent reads a device's failure as facts in box_acquire, box_status and box_device (126)", async (t) => {
+  const runtime = { platform: "ios", os: "27.0", build: "24A434", xcode: "27.0", companion: "1.7.7" };
+  const offer = { platform: "ios", devices: [{ model: "iPhone 17", native: "phone-17", runtime }] };
+  const kind: BoxKind = { ...FAKE_KINDS[0]!, id: "ios", label: "iOS Simulator", capabilities: { ...FAKE_KINDS[0]!.capabilities, displays: [DEVICE_DISPLAY], device: offer as never } };
+  const { harness, app, tool } = await start(undefined, { kinds: [kind] });
+  t.after(() => harness.lifecycle.dispose());
+  const words = "The iPhone 17 stopped twice within 10 minutes, so BB Box leaves it stopped. Reboot it with box_device reboot to start it again, or release the box for a new one: a shared box cannot be restarted.";
+  const facts = "The iPhone 17 stopped twice within 10 minutes, so BB Box leaves it stopped. Reboot it with box_device reboot to start it again.";
+  const state = {
+    platform: "ios",
+    model: "iPhone 17",
+    power: { is: "failed", error: { code: "boot-failed", words }, since: 0 },
+    geometry: null,
+    settings: { appearance: { known: false, why: "" }, textSize: { known: false, why: "" }, location: { set: null, at: null }, statusBar: { set: null, at: null } },
+    at: 0,
+  };
+  Object.assign(app.devices, { recorded: () => undefined, view: () => ({ is: "connected", version: 5, protocol: 1, state }), control: async () => ({ id: "a", ok: false, error: { code: "not-booted", words: "The iPhone 17 has not booted." }, state }) });
+  const acquired = text(await tool("box_acquire", { kind: "ios" }));
+  assert.ok(acquired.includes(`\nThe iPhone 17 did not boot: ${facts}`), acquired);
+  assert.ok(acquired.includes(`\nDevice state: failed: ${facts}\n`), acquired);
+  const box = await only(app);
+  assert.ok(text(await tool("box_status", { box: box.name })).includes(`\nDevice state: failed: ${facts}\n`));
+  const refused = text(await tool("box_device", { box: box.name, action: "home" }));
+  assert.ok(refused.includes(`The iPhone 17 is failed: ${facts}.`), refused);
+  for (const said of [acquired, refused]) assert.doesNotMatch(said, /release the box/);
 });
 
 test("box_status asks the device server to read the device's settings first, so a change made outside BB Box shows with no viewer watching (F-7)", async (t) => {
