@@ -28,7 +28,7 @@ Box stats give no cost: not in the Stats view, the text of `bb box stats` or its
 - Box stats keep no prices. A migration of the box log drops the price of each life and span, the cost of each month total, the tables of daily and monthly charges, the marks of how far charges were copied, and the price in each event's facts. Box hours and the most at once counted running time only, so none of them change.
 - The stretches a box existed while stopped stay, and every box now gets one when it stops, not only a box billed while it exists. They count towards no figure. They mark that the box was stopped, so a box whose record goes missing after it stops, and comes back running, is not counted as running while it was gone.
 
-Everything else that names a price stays, as it says what exists now or what a person sets, not an estimate of a bill: the doctor's list of Hetzner Cloud resources with their prices, Hetzner Cloud's spend this month and its monthly limit, boat.dev's sizes with their prices, and the snapshot ledger's storage cost.
+Everything else that names a price stays, as it says what exists now or what a person sets, not an estimate of a bill: the doctor's list of Hetzner Cloud resources with their prices, the Hetzner monthly limit and the hosts' hours at list price it is checked against, boat.dev's sizes with their prices, and the snapshot ledger's storage cost.
 
 ### The lines under the stats
 
