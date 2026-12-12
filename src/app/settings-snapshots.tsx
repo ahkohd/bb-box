@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { SNAPSHOT_LIMITS, snapshotConfig, type BackendConfig } from "../core/document.ts";
-import { heldPriceWords, moneyWords, type HeldRate } from "../core/snapshot-cost.ts";
+import { BILL_FRESH_MS, heldPriceWords, moneyWords, type HeldRate } from "../core/snapshot-cost.ts";
 import { UNDOS_PER_BOX, priceWords, roomThresholds } from "../core/snapshot.ts";
 import type { BackendState, ConfigState } from "../plugin/configuration.ts";
 import { useSettings } from "./settings-context.tsx";
@@ -60,7 +60,7 @@ function billedSentence(included: { readonly included: number; readonly used: nu
 }
 
 function unreadSentence(label: string, paid: Pick<HeldRate, "currency" | "count" | "monthly" | "unknown">): string {
-  const unread = `${PRODUCT} could not read what ${label} bills just now, so it does not know the price and takes no snapshot there until it can.`;
+  const unread = `${PRODUCT} has not read what ${label} bills for snapshots in the last ${BILL_FRESH_MS / 60_000} minutes, so it does not know the price. A take there reads it first.`;
   return paid.count ? `${unread} Held now: ${count(paid.count, "saved snapshot")}, ${heldPriceWords(paid)}.` : unread;
 }
 

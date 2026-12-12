@@ -44,7 +44,7 @@ import { pictureOfScreen, withinWait, type ScreenPicture } from "./snapshot-pict
 import { UNKNOWN_ACTOR, BY_OUTSIDE, byBbBox, type Actor, type BoxEventKind, type BoxLog, type Power } from "./box-log.ts";
 import { powerOfState } from "./box-stats.ts";
 import { ceilingOf, SNAPSHOT_LIMITS, snapshotConfig, type SnapshotConfig } from "./document.ts";
-import { BILL_FRESH_MS, billedRate, billPrice, billUnread, ceilingVerdict, heldRate, pastCeiling, pendingOn, type HeldRate } from "./snapshot-cost.ts";
+import { BILL_FRESH_MS, billedRate, billPrice, billUnread, ceilingVerdict, heldRate, pastCeiling, pendingOn, priceNotKnown, type HeldRate } from "./snapshot-cost.ts";
 import {
   FAILED_KEPT_MS,
   LOST_AFTER_MISSING_MS,
@@ -847,7 +847,7 @@ export class Snapshots {
 
   #billedPrice(backendId: string, offered: Price): Price {
     const bill = this.#freshBill(backendId);
-    return bill ? billPrice(bill) : { amount: 0, currency: offered.currency, per: offered.per, known: false };
+    return bill ? billPrice(bill) : priceNotKnown(offered);
   }
 
   bills(backendId: string): boolean {
@@ -4235,9 +4235,24 @@ export class Snapshots {
     return listing.filter((held) => held.where === "held-copy" && held.state !== "complete" && preferred.get(held.id) !== held && !copying.has(held.guest.ref) && ledger.record(held.id)?.livesOn.ref !== held.guest.ref);
   }
 
+  shown(record: SnapshotRecord): SnapshotRecord {
+    const price = this.#priceNow(record);
+    return price === record.price ? record : { ...record, price };
+  }
+
+  #priceNow(record: SnapshotRecord): Price | null {
+    const backend = this.#deps.backends.get(record.backend.id);
+    if (!backend) return record.price && priceNotKnown(record.price);
+    return this.#providerPrice(backend, record) ?? record.price;
+  }
+
+  #providerPrice(backend: Backend, record: SnapshotRecord): Price | null {
+    if (!heldByProvider(record) || !backend.kinds().some((kind) => this.offerFor(backend, kind.id)?.lives === "provider")) return null;
+    return this.#priceOfFound(backend, record.box.kind);
+  }
+
   #providerPriceNow(backend: Backend, record: SnapshotRecord): { readonly price?: Price } {
-    if (!heldByProvider(record) || !backend.kinds().some((kind) => this.offerFor(backend, kind.id)?.lives === "provider")) return {};
-    const price = this.#priceOfFound(backend, record.box.kind);
+    const price = this.#providerPrice(backend, record);
     return price && JSON.stringify(price) !== JSON.stringify(record.price) ? { price } : {};
   }
 
@@ -4559,8 +4574,8 @@ export class Snapshots {
     const known = held.filter((record) => record.size !== null);
     const bytes = known.reduce((sum, record) => sum + record.size!.bytes, 0);
     const size = known.length === held.length ? gbWords(bytes) : known.length ? `at least ${gbWords(bytes)}` : "an unknown size";
-    const priced = held.filter((record) => record.price !== null);
-    const price = priced.length ? `, ${priced.map((record) => priceWords(record.price)).join(" and ")}` : ", at no charge";
+    const priced = held.map((record) => this.#priceNow(record)).filter((price) => price !== null);
+    const price = priced.length ? `, ${priced.map((each) => priceWords(each)).join(" and ")}` : ", at no charge";
     const hosts = [...new Set(held.map(where))].join(" and ");
     return { count: held.length, words: `${held.length} ${held.length === 1 ? "snapshot" : "snapshots"} on ${hosts}, ${size}${price}` };
   }

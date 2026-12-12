@@ -39,6 +39,10 @@ export function billPrice(bill: SnapshotBill): Price {
   return { amount: bill.dailyEach, currency: bill.currency, per: "day", known: true, included: bill.included };
 }
 
+export function priceNotKnown(price: Price): Price {
+  return { amount: 0, currency: price.currency, per: price.per, known: false };
+}
+
 export function pendingOn(records: readonly SnapshotRecord[], bill: SnapshotBill): number {
   const counted = new Set(bill.refs);
   return records.filter((record) => heldByProvider(record) && !(record.ref !== null && counted.has(record.ref))).length;

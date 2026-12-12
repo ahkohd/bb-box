@@ -54,7 +54,7 @@ function boxSnapshotsText(app: BbBox, threadId: string, box: BoxRecord, standing
   const hidden = seen.hidden ? `, and ${seen.hidden === 1 ? "one" : seen.hidden} you cannot see` : "";
   const heading = `Box ${box.name} (${box.id}), ${box.backendLabel}: ${offer ? `snapshots of ${offerSnapshotWords(offer)}` : "its backend takes no snapshots"}.`;
   if (!seen.records.length) return `${heading}\n  No snapshots${hidden}.`;
-  return [heading, ...seen.records.map((record) => `  ${snapshotLine(record)}`), `  ${seen.counted} of ${perBox} for this box${hidden}.`].join("\n");
+  return [heading, ...seen.records.map((record) => `  ${snapshotLine(app.snapshots.shown(record))}`), `  ${seen.counted} of ${perBox} for this box${hidden}.`].join("\n");
 }
 
 function takenNote(answer: { readonly evicted?: { readonly name: string } | null; readonly evictionRefused?: string | null }, perBox: number): string {

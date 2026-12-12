@@ -8117,6 +8117,35 @@ async function untilForm(harness: Awaited<ReturnType<typeof start>>["harness"], 
   return form;
 }
 
+test("while the provider's bill and its list of snapshots cannot be read, box_snapshots, bb box snapshot list and the Box panel say a billed snapshot's price is not known, never the price saved with it", async (t) => {
+  const { harness, app, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  const provider = new FakeSnapshots();
+  provider.attach(world.backend!, Date.now);
+  provider.onProvider = { price: { amount: 0.056, currency: "USD", per: "day", known: true, included: 2 }, forkWhy: "a fork of one could act as its source" };
+  provider.restoreWay = "new-guest";
+  provider.bill = { currency: "USD", included: 2, used: 0, dailyEach: 0.056, refs: [] };
+  provider.billed();
+  await tool("box_acquire", {});
+  const box = await only(app);
+  const taken = await harness.behavior.runCli(["snapshot", "take", box.name, "--thread", THREAD, "--name", "then"]);
+  assert.equal(taken.exitCode, 0, taken.stderr);
+  assert.match((await harness.behavior.runCli(["snapshot", "list", "--thread", THREAD])).stdout ?? "", /\$0\.056 a day past the plan's 2/);
+  provider.bill = new Error("boat did not answer");
+  provider.listing = new Error("boat did not answer");
+  await app.snapshots.sweep();
+  const listed = text(await tool("box_snapshots", { box: box.name }));
+  assert.match(listed, / · price unknown\b/);
+  assert.doesNotMatch(listed, /\$0\.056/);
+  const cli = (await harness.behavior.runCli(["snapshot", "list", "--thread", THREAD])).stdout ?? "";
+  assert.match(cli, / · price unknown\b/);
+  assert.doesNotMatch(cli, /\$0\.056/);
+  const json = JSON.parse((await harness.behavior.runCli(["snapshot", "list", box.name, "--thread", THREAD, "--json"])).stdout ?? "[]") as { price: { known: boolean } | null }[];
+  assert.deepEqual(json.map((record) => record.price?.known), [false]);
+  const page = (await harness.behavior.callRpc("boxPage", { box: box.id })) as BoxPageState;
+  assert.deepEqual(page.snapshots?.records.map((record) => record.price?.known), [false]);
+});
+
 test("box_snapshot, box_snapshots and box_snapshot_delete: an agent takes, lists and deletes its own, its take past the limit replaces its oldest, and another thread can list, see, restore and delete none of them (070 unit 5, G12)", async (t) => {
   const { harness, app, world, tool } = await start();
   t.after(() => harness.lifecycle.dispose());

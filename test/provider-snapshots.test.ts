@@ -9,7 +9,7 @@ import { BY_COMMAND } from "../src/core/box-log.ts";
 import { snapshotLine } from "../src/core/snapshot.ts";
 import { BILL_FRESH_MS, billedRate, billedWords, ceilingVerdict, heldRate, pendingOn } from "../src/core/snapshot-cost.ts";
 import { snapshotsTab } from "../src/plugin/snapshots-tab.ts";
-import type { Backend, Guest } from "../src/backends/types.ts";
+import type { Backend, Guest, Price } from "../src/backends/types.ts";
 import { COMMAND, THREAD, armedWorld, readyBox, rejection, standing, untilHeld, world, type World } from "./snapshot-world.ts";
 
 const PRICE = { amount: 0.056, currency: "USD" as const, per: "day" as const, known: true, included: 2 };
@@ -98,6 +98,60 @@ test("a sweep prices each snapshot the provider holds at the price in the provid
   await state.snapshots.sweep();
   assert.equal(state.store.record(taken.id)!.price!.known, false);
   assert.match(snapshotLine(state.store.record(taken.id)!), /price unknown/);
+});
+
+function shownPrices(state: World, box: BoxRecord, id: string): { readonly row: Price | null; readonly line: string } {
+  const row = snapshotsTab(state.snapshots, [box]).groups.flatMap((group) => group.rows).find((each) => each.id === id)!;
+  return { row: row.price, line: snapshotLine(state.snapshots.shown(state.store.record(id)!)) };
+}
+
+const NOT_KNOWN = { amount: 0, currency: "USD", per: "day", known: false };
+
+test("while neither the provider's bill nor its list of snapshots can be read, a snapshot's row and line say its price is not known, never the price saved with it", async () => {
+  const state = world();
+  onProvider(state);
+  const box = await readyBox(state);
+  const taken = (await state.snapshots.take(COMMAND, box, standing(box), { name: "then" })).snapshot!;
+  assert.deepEqual(shownPrices(state, box, taken.id).row, PRICE);
+  state.provider.bill = new Error("boat did not answer");
+  state.provider.listing = new Error("boat did not answer");
+  for (let sweep = 0; sweep < 5; sweep++) {
+    state.tick(10 * 60_000);
+    await state.snapshots.sweep();
+  }
+  assert.equal(state.store.record(taken.id)!.price!.known, true, "the sweep could not list it, so its saved price stays");
+  const shown = shownPrices(state, box, taken.id);
+  assert.deepEqual(shown.row, NOT_KNOWN);
+  assert.match(shown.line, /price unknown/);
+  assert.doesNotMatch(shown.line, /\$0\.056/);
+});
+
+test("after a restart and before the first read of the provider's bill, a snapshot's row and line say its price is not known", async () => {
+  const state = world();
+  onProvider(state);
+  const box = await readyBox(state);
+  const taken = (await state.snapshots.take(COMMAND, box, standing(box), { name: "then" })).snapshot!;
+  await state.snapshots.sweep();
+  assert.deepEqual(state.store.record(taken.id)!.price, PRICE);
+  await state.restart();
+  state.provider.billed();
+  const shown = shownPrices(state, box, taken.id);
+  assert.deepEqual(shown.row, NOT_KNOWN);
+  assert.match(shown.line, /price unknown/);
+  await state.snapshots.sweep();
+  assert.deepEqual(shownPrices(state, box, taken.id).row, PRICE, "the first sweep reads the bill");
+});
+
+test("with its backend turned off, a snapshot's row and line say its price is not known, as no provider gives it now", async () => {
+  const state = world();
+  onProvider(state);
+  const box = await readyBox(state);
+  const taken = (await state.snapshots.take(COMMAND, box, standing(box), { name: "then" })).snapshot!;
+  state.active = false;
+  const shown = shownPrices(state, box, taken.id);
+  assert.deepEqual(shown.row, NOT_KNOWN);
+  assert.match(shown.line, /price unknown/);
+  assert.match(state.snapshots.heldOn("fake")!.words, /, price unknown$/);
 });
 
 function keptOnProvider(): World {

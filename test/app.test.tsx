@@ -12226,7 +12226,7 @@ test("070 unit 11: Settings say how many saved snapshots the account holds and t
   expect(slot.queryByText(/12 of the 10/)).toBeNull();
   cleanup();
   slot = settings(snapshotServer({ ceiling: 5, billing: "unread", monthly: 0, count: 3, unknown: 3 }).handlers, "#option/snapshots");
-  expect(await slot.findByText(/could not read what .* bills just now, so it does not know the price and takes no snapshot there until it can\. Held now: 3 saved snapshots, at prices BB Box does not know\./)).toBeTruthy();
+  expect(await slot.findByText(/has not read what .* bills for snapshots in the last 10 minutes, so it does not know the price\. A take there reads it first\. Held now: 3 saved snapshots, at prices BB Box does not know\./)).toBeTruthy();
   expect(slot.queryByText(/full price|\$0\.00/)).toBeNull();
   expect(document.querySelector("[data-bill-slot]")?.className).toContain("min-h-[3lh]");
   expect(slot.queryByText(/Spent this month so far/)).toBeNull();
@@ -12234,11 +12234,11 @@ test("070 unit 11: Settings say how many saved snapshots the account holds and t
 
 test("Settings show no figure for snapshots whose price BB Box does not know, and say how many there are", async () => {
   let slot = settings(snapshotServer({ billing: "unread", monthly: 0, count: 1, unknown: 1 }).handlers, "#option/snapshots");
-  expect(await slot.findByText(/could not read what .* bills just now, so it does not know the price and takes no snapshot there until it can\. Held now: 1 saved snapshot, at a price BB Box does not know\./)).toBeTruthy();
+  expect(await slot.findByText(/has not read what .* bills for snapshots in the last 10 minutes, so it does not know the price\. A take there reads it first\. Held now: 1 saved snapshot, at a price BB Box does not know\./)).toBeTruthy();
   expect(slot.queryByText(/\$0\.00/)).toBeNull();
   cleanup();
   slot = settings(snapshotServer({ billing: "unread", monthly: 0, count: 0, unknown: 0 }).handlers, "#option/snapshots");
-  expect(await slot.findByText(/could not read what .* bills just now, so it does not know the price and takes no snapshot there until it can\.$/)).toBeTruthy();
+  expect(await slot.findByText(/has not read what .* bills for snapshots in the last 10 minutes, so it does not know the price\. A take there reads it first\.$/)).toBeTruthy();
   expect(slot.queryByText(/\$0\.00|only you take/)).toBeNull();
   cleanup();
   slot = settings(snapshotServer({ monthly: 0, count: 2, unknown: 2 }).handlers, "#option/snapshots");
