@@ -811,9 +811,9 @@ From the top:
    End go to the first and last, and Escape hides the tip.
 6. Under the chart, one line: from when counts are complete, and before when
    stats are kept by month only. The first part shows when the dates shown
-   start on or before the day counts became complete, the second when they
-   start before the date stats are kept by month only, or show days that
-   start on it. With dates after both, there is no line. The chart and
+   start on or before the day counts became complete, the second when the
+   dates asked for start before the date stats are kept by month only. With
+   dates after both, there is no line. The chart and
    the table already show where history starts, and the guide says that
    refused acquires are not counted and which time zone the days are in.
 7. A table by group, "By OS" by default, with Group by to choose OS, kind,

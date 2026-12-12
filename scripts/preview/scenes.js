@@ -657,6 +657,7 @@ const statsPeriods = () =>
   });
 const statsAnswer = (ask) => ({
   from: STATS_DAYS[0],
+  askedFrom: STATS_DAYS[0],
   to: STATS_DAYS.at(-1),
   by: ask.by,
   group: ask.group ?? null,

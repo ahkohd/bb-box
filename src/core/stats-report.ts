@@ -64,6 +64,7 @@ export interface HolderStats {
 
 export interface StatsReport {
   readonly from: string;
+  readonly askedFrom: string;
   readonly to: string;
   readonly by: PeriodUnit;
   readonly group: StatsGroup | null;
@@ -288,12 +289,14 @@ function addMonth(tally: Tally, row: MonthRow, peaksKept: boolean, peak: number 
   else tally.monthPeak = Math.max(tally.monthPeak, peak ?? 0);
 }
 
+function leastOf(times: Iterable<number>): number | null {
+  let least: number | null = null;
+  for (const time of times) if (least === null || time < least) least = time;
+  return least;
+}
+
 function earliest(data: StatsData): number | null {
-  const times = [
-    ...data.lives.map((life) => life.madeAt ?? life.claimedAt ?? life.readyAt ?? life.endedAt ?? life.seenAt),
-    ...data.spans.map((span) => span.start),
-  ];
-  const fromLives = times.length ? Math.min(...times) : null;
+  const fromLives = leastOf([...data.lives.map((life) => life.madeAt ?? life.claimedAt ?? life.readyAt ?? life.endedAt ?? life.seenAt), ...data.spans.map((span) => span.start)]);
   const firstMonth = data.months[0];
   const fromMonths = firstMonth ? startOfCivil(parseMonthKey(firstMonth.month), firstMonth.timeZone) : null;
   return fromLives === null ? fromMonths : fromMonths === null ? fromLives : Math.min(fromLives, fromMonths);
@@ -423,6 +426,7 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
   const peakAcrossHolders = windows.map((window, index) => ({ start: window.key, end: window.lastKey, peak: totalsOf(tallyFor(inWindow[index]!, null, window.start, window.end, (month) => monthWithin(month, window), undefined)).peak }));
   return {
     from: windows[0]?.key ?? dayKey(from),
+    askedFrom: dayKey(from),
     to: dayKey(query.to),
     by: query.by,
     group: query.group,

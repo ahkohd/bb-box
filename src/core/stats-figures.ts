@@ -45,16 +45,14 @@ export interface DaysBeforeTheRange {
   readonly monthsOnlyBefore: string | null;
 }
 
-export function daysBeforeTheRange(report: Pick<StatsReport, "from" | "by" | "history">, dayOf: (at: string) => string): DaysBeforeTheRange {
+export function daysBeforeTheRange(report: Pick<StatsReport, "from" | "askedFrom" | "history">, dayOf: (at: string) => string): DaysBeforeTheRange {
   const { startsAt, completeFrom, livesFrom } = report.history;
   if (startsAt === null) return { completeFrom: null, monthsOnlyBefore: null };
   const complete = completeFrom === null ? null : dayOf(completeFrom);
   const monthsOnly = livesFrom !== null && livesFrom > dayOf(startsAt) ? livesFrom : null;
-  const startsOnOrBefore = (day: string | null) => (day !== null && report.from <= day ? day : null);
-  const startsBefore = (day: string) => report.from < day;
-  const daysAndWeeksCutAt = (day: string) => UNITS_KEPT_ONLY_WITH_LIVES.has(report.by) && report.from === day;
-  const monthsOnlyBefore = monthsOnly !== null && (startsBefore(monthsOnly) || daysAndWeeksCutAt(monthsOnly)) ? monthsOnly : null;
-  return { completeFrom: startsOnOrBefore(complete), monthsOnlyBefore };
+  const shownFromOnOrBefore = (day: string | null) => (day !== null && report.from <= day ? day : null);
+  const askedFromBefore = (day: string | null) => (day !== null && report.askedFrom < day ? day : null);
+  return { completeFrom: shownFromOnOrBefore(complete), monthsOnlyBefore: askedFromBefore(monthsOnly) };
 }
 
 export function completeFromWords(completeFrom: string): string {

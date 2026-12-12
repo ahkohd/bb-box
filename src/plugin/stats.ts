@@ -282,7 +282,7 @@ function columnsFor(holder: Holder): readonly Column[] {
 }
 
 function table(rows: readonly string[][]): string[] {
-  const widths = rows[0]!.map((_, column) => Math.max(...rows.map((row) => row[column]!.length)));
+  const widths = rows[0]!.map((_, column) => rows.reduce((widest, row) => Math.max(widest, row[column]!.length), 0));
   return rows.map((row) => row.map((cell, column) => (column === 0 ? cell.padEnd(widths[column]!) : cell.padStart(widths[column]!))).join("  ").trimEnd());
 }
 
@@ -314,7 +314,7 @@ export function statsText(report: StatsReport): string {
   const range = report.from === report.to ? longDay(parseDayKey(report.from)!) : `${longDay(parseDayKey(report.from)!)} to ${longDay(parseDayKey(report.to)!)}`;
   const named = report.filterLabels;
   const filters = [named.backend && `backend ${named.backend}`, named.os && `OS ${named.os}`, named.project && `project ${named.project}`].filter(Boolean);
-  const lines = [`Box stats from ${range}, by ${report.by}${report.group ? `, grouped by ${GROUP_WORDS[report.group]}` : ""}${filters.length ? `, for ${filters.join(", ")} only` : ""}.`];
+  let lines = [`Box stats from ${range}, by ${report.by}${report.group ? `, grouped by ${GROUP_WORDS[report.group]}` : ""}${filters.length ? `, for ${filters.join(", ")} only` : ""}.`];
   const shown = report.holders.filter((stats) => !quiet(stats.totals));
   const busy = new Set(report.peakAcrossHolders.map((_, index) => index).filter((index) => shown.some((stats) => !quiet(stats.periods[index]!.totals))));
   let periodsLeftOut = false;
@@ -333,12 +333,11 @@ export function statsText(report: StatsReport): string {
       for (const group of period.groups ?? []) rows.push(cells(`  ${group.label}`, group.totals));
     }
     rows.push(cells("Total", stats.totals), cells("All time", stats.allTime));
-    lines.push("", HOLDER_TITLES[holder], ...table(rows));
-    lines.push(...[originsLine(stats.totals), transfersLine(stats.totals)].filter((line): line is string => line !== null));
+    lines = lines.concat("", HOLDER_TITLES[holder], table(rows), [originsLine(stats.totals), transfersLine(stats.totals)].filter((line): line is string => line !== null));
   }
   if (!shown.length) lines.push("", "No boxes were made or ran in these dates.");
   const peaks = report.peakAcrossHolders.filter((_, index) => busy.has(index));
-  if (peaks.length) lines.push("", "Most running at once, across all three", ...table([[PERIOD_WORDS[report.by], "Most at once"], ...peaks.map((each) => [periodName(each, report.by), each.peak === null ? "not kept" : String(each.peak)])]));
+  if (peaks.length) lines = lines.concat("", "Most running at once, across all three", table([[PERIOD_WORDS[report.by], "Most at once"], ...peaks.map((each) => [periodName(each, report.by), each.peak === null ? "not kept" : String(each.peak)])]));
   const leftOut = shown.length ? leftOutLine(report, periodsLeftOut, HOLDERS.filter((holder) => !shown.some((stats) => stats.holder === holder))) : null;
   const closing = historyLines(report);
   lines.push(...(leftOut ? ["", leftOut] : []), ...(closing.length ? ["", ...closing] : []));

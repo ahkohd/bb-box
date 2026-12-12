@@ -868,3 +868,29 @@ test("a store holding box stats' old cost columns and rows opens, reads and swee
   assert.deepEqual(threads.periods.map((period) => [period.start, period.totals.made, period.totals.boxHours]), [["2026-11-01", 1, 3], ["2026-12-01", 1, 3]], "a month total keeps its box hours, and a life counts 2 running hours and 1 since its start");
   assert.equal(JSON.stringify(report).match(/cost|price|charge|unpriced|billed/i), null);
 });
+
+test("a box with no price that stopped before the no-cost migration has no stretch while stopped, so when it goes missing and comes back running its stopped time counts as before the migration (129)", () => {
+  const hour = 60 * 60_000;
+  const midnight = Date.parse("2026-12-01T00:00:00Z");
+  const folder = tempDir("box-stats-old-stop");
+  const before = storage(folder);
+  openBoxFiles(before, { log: BOX_LOG_MIGRATIONS.slice(0, BOX_LOG_MIGRATIONS.indexOf(BOX_NO_COST_MIGRATION)), history: [] });
+  const db = before.handle();
+  db.prepare("INSERT INTO boxlog.box_events (box, thread, name, at, kind, who, power, facts) VALUES ('bxold', ?, 'amber-fox', ?, 'made', 'command', 'running', ?)").run(THREAD, midnight + hour, JSON.stringify(MADE_FACTS));
+  db.prepare("INSERT INTO boxlog.box_events (box, thread, name, at, kind, who, power) VALUES ('bxold', ?, 'amber-fox', ?, 'stopped', 'command', 'stopped')").run(THREAD, midnight + 2 * hour);
+  db.prepare("INSERT INTO boxlog.box_lives (box, thread, made_at, first_at, seen_at, backend, kind, os, origin) VALUES ('bxold', ?, ?, ?, ?, 'fake', 'linux', 'linux', 'cold')").run(THREAD, midnight + hour, midnight + hour, midnight + 2 * hour);
+  db.prepare("INSERT INTO boxlog.box_spans (life, started_at, ended_at, thread, running) VALUES ((SELECT id FROM boxlog.box_lives WHERE box = 'bxold'), ?, ?, ?, 1)").run(midnight + hour, midnight + 2 * hour, THREAD);
+  before.close();
+
+  const files = openBoxFiles(storage(folder), { log: BOX_LOG_MIGRATIONS, history: [] });
+  let now = midnight + 3 * hour;
+  const log = new BoxLogStore({ file: files.log, now: () => now, timeZone: () => "UTC" });
+  log.reconcile([], () => [], now);
+  assert.equal(log.lives(0, ALL_TIME).lives[0]!.ended, "not-known", "the sweep ends a life whose record went missing");
+  now = midnight + 5 * hour;
+  const record: RecordSeen = { box: "bxold", thread: THREAD, project: null, madeAt: midnight + hour, readyAt: midnight + hour, stoppedAt: null, power: "running", dead: null, backend: "fake", kind: "linux", os: "linux", size: null, from: "cold" };
+  log.reconcile([record], () => [], now);
+  now = midnight + 6 * hour;
+  const report = statsReport(log.statsData(), { from: parseDayKey("2026-12-01")!, to: parseDayKey("2026-12-01")!, by: "day", group: null, filters: {} }, now, "UTC");
+  assert.equal(report.holders.find((each) => each.holder === "threads")!.totals.boxHours, 5, "the stop has no stretch to mark it, so the hours from 01:00 to 06:00 count, as they did before the migration");
+});

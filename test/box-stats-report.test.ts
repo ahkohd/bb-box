@@ -138,6 +138,35 @@ test("the text's closing lines say counts are complete from a date when the date
   assert.match(fromMonths, complete);
   assert.match(fromMonths, monthsOnly);
   assert.doesNotMatch(fromMonths, /History starts|refused|Days are in/);
+  const daysFromMonthsOnly = w.report({ from: day("2026-11-01"), by: "day" });
+  assert.equal(daysFromMonthsOnly.from, "2026-11-01");
+  assert.doesNotMatch(statsText(daysFromMonthsOnly), monthsOnly, "days asked for from the months-only date leave out no day asked for");
+  const daysFromBefore = w.report({ from: day("2026-10-15"), by: "day" });
+  assert.deepEqual([daysFromBefore.askedFrom, daysFromBefore.from], ["2026-10-15", "2026-11-01"], "days asked for before the months-only date start on it");
+  assert.match(statsText(daysFromBefore), monthsOnly, "days asked for before the months-only date leave out the days before it");
+});
+
+test("a report over more lives and stretches than a call takes as arguments says where history starts (129)", () => {
+  const w = world();
+  w.made("bxone", at("2026-12-01T00:00:00Z"));
+  w.clock.now = at("2026-12-10T00:00:00Z");
+  const data = w.log.statsData();
+  const later = at("2026-12-02T00:00:00Z");
+  const stopped = Array.from({ length: 500_000 }, (_, index) => ({ ...data.spans[0]!, start: later + index, end: later + index + 1, running: false }));
+  const report = statsReport({ ...data, spans: [...stopped, ...data.spans] }, { from: "all", to: day("2026-12-10"), by: "month", group: null, filters: {} }, w.clock.now, "UTC");
+  assert.equal(report.history.startsAt, "2026-12-01T00:00:00.000Z");
+  assert.equal(threads(report).totals.boxHours, 9 * 24);
+});
+
+test("the text gives a table with more rows than a call takes as arguments (129)", () => {
+  const w = world();
+  w.made("bxone", at("2026-12-01T00:00:00Z"));
+  w.clock.now = at("2026-12-10T00:00:00Z");
+  const report = w.report({ from: day("2026-12-01"), by: "day" });
+  const rows = 200_000;
+  const big = { ...report, holders: report.holders.map((each) => (each.holder === "threads" ? { ...each, periods: Array.from({ length: rows }, () => each.periods[0]!) } : each)) };
+  const lines = statsText(big).split("\n");
+  assert.equal(lines.filter((line) => line.startsWith("1 December 2026")).length, rows + 1, "each day in the threads' table, and the first in the most at once");
 });
 
 test("the month fold keeps the most running at once by holder and across holders, and not with a filter (115)", () => {
@@ -187,7 +216,7 @@ test("stats count a spare as made for the spares and a claim as made from a spar
   const spares = report.holders.find((each) => each.holder === "spares")!.totals;
   assert.deepEqual([spares.made, spares.from.cold, spares.ready.cold?.medianSeconds], [1, 1, 20]);
   assert.equal(report.history.startsAt, "2026-12-01T09:00:00.000Z");
-  assert.deepEqual(Object.keys(report).sort(), ["by", "filterLabels", "filters", "from", "group", "history", "holders", "peakAcrossHolders", "timeZone", "to"], "the report carries no cost (129)");
+  assert.deepEqual(Object.keys(report).sort(), ["askedFrom", "by", "filterLabels", "filters", "from", "group", "history", "holders", "peakAcrossHolders", "timeZone", "to"], "the report carries no cost (129)");
 });
 
 test("bb box stats defaults to the last 30 days by day, takes names for backends and projects, and refuses a date it cannot read (115)", async () => {
