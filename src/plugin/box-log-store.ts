@@ -19,7 +19,7 @@ import {
 } from "../core/box-log.ts";
 import type { LivesRead, RecordSeen, ReleasedSeen, StatsData } from "../core/box-stats.ts";
 import { SCHEMA, type AttachedFile } from "./attached-files.ts";
-import { BOX_COST_MIGRATION, BOX_FAILURES_MIGRATION, BOX_MADE_UNDER_MIGRATION, BOX_MONTHS_MIGRATION, BOX_STATS_MIGRATION, BOX_TRANSFERS_MIGRATION, BoxStatsTables, SHARED_LIFE_CAP, storedFacts, type BackendInSettings, type WhatBackendsMake } from "./box-stats-store.ts";
+import { BOX_BACKEND_NAMES_MIGRATION, BOX_COST_MIGRATION, BOX_FAILURES_MIGRATION, BOX_MADE_UNDER_MIGRATION, BOX_MONTHS_MIGRATION, BOX_STATS_MIGRATION, BOX_TRANSFERS_MIGRATION, BoxStatsTables, SHARED_LIFE_CAP, storedFacts, type BackendInSettings, type WhatBackendsMake } from "./box-stats-store.ts";
 import type { DayChargesRead } from "../core/box-charges.ts";
 import { PRODUCT } from "../brand.ts";
 import { addDays, civilOf, longMoment, startOfCivil } from "../core/calendar.ts";
@@ -149,6 +149,7 @@ export const BOX_LOG_MIGRATIONS: readonly string[] = [
   BOX_MADE_UNDER_MIGRATION,
   BOX_COST_MIGRATION,
   BOX_TRANSFERS_MIGRATION,
+  BOX_BACKEND_NAMES_MIGRATION,
 ];
 
 export const ATTACHED_ROW_CAP = 20_000;

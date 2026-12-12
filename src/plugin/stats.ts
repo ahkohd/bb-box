@@ -50,9 +50,10 @@ export class StatsRefusal extends Error {
 
 export interface StatsSources {
   readonly boxLog: Pick<BoxLogStore, "statsData" | "timeZone">;
-  readonly backends: () => readonly { readonly id: string; readonly label: string; readonly state?: string }[];
+  readonly backends: () => readonly { readonly id: string; readonly label: string; readonly state?: string; readonly inSettings?: boolean }[];
   readonly projects: () => Promise<readonly ProjectChoice[]>;
   readonly costEstimates?: () => readonly { readonly backend: string; readonly words: string }[];
+  readonly driverLabel?: (backendId: string) => string;
   readonly threadTitle?: (threadId: string) => Promise<string | null>;
   readonly now?: () => number;
 }
@@ -78,12 +79,13 @@ function sizeWords(size: { cores: number; memoryMiB: number; diskGiB: number | n
   return parts.join(", ");
 }
 
-export function statsSources(threads: { get(input: { threadId: string }): Promise<BbThread> }, app: Pick<BbBox, "boxLog" | "backendsAsBoxesNameThem" | "projects" | "costEstimates">): StatsSources {
+export function statsSources(threads: { get(input: { threadId: string }): Promise<BbThread> }, app: Pick<BbBox, "boxLog" | "backendsAsBoxesNameThem" | "projects" | "costEstimates" | "driverLabel">): StatsSources {
   return {
     boxLog: app.boxLog,
     backends: () => app.backendsAsBoxesNameThem(),
     projects: () => app.projects(),
     costEstimates: () => app.costEstimates(),
+    driverLabel: (backendId) => app.driverLabel(backendId),
     threadTitle: async (threadId) => chosenThreadTitle(await threads.get({ threadId })),
   };
 }
@@ -114,9 +116,15 @@ function seenIn(data: StatsData): SeenInStats {
   return seen;
 }
 
-function withSeen(named: readonly Named[], seen: ReadonlySet<string>): Named[] {
+function withSeen(named: readonly Named[], seen: ReadonlySet<string>, nameOf: (id: string) => string = (id) => id): Named[] {
   const ids = new Set(named.map((each) => each.id));
-  return [...named, ...[...seen].filter((id) => !ids.has(id)).map((id) => ({ id, label: id }))];
+  return [...named, ...[...seen].filter((id) => !ids.has(id)).map((id) => ({ id, label: nameOf(id) }))];
+}
+
+function backendNamesBefore(data: StatsData): Map<string, string> {
+  const names = new Map(data.backendNamesInEvents.map((each) => [each.backend, each.name]));
+  for (const each of [...data.months, ...data.lives]) if (each.backend !== null && each.backendName !== null) names.set(each.backend, each.backendName);
+  return names;
 }
 
 function countsOf(labels: readonly string[]): Map<string, number> {
@@ -193,7 +201,8 @@ export async function boxStats(sources: StatsSources, options: StatsOptions): Pr
   const seen = seenIn(data);
   const charged = new Set([...data.charges, ...data.monthCharges].map((charge) => charge.backend));
   const inUse = sources.backends().filter((each) => each.state !== "off" || seen.backend.has(each.id) || charged.has(each.id));
-  const backendsInSettings = withSeen(inUse.map((each) => ({ id: each.id, label: each.label })), seen.backend);
+  const namesBefore = backendNamesBefore(data);
+  const backendsInSettings = withSeen(inUse.map((each) => ({ id: each.id, label: each.inSettings === false ? (namesBefore.get(each.id) ?? each.label) : each.label })), new Set([...seen.backend, ...charged]), (id) => namesBefore.get(id) ?? sources.driverLabel?.(id) ?? id);
   const backends = toldApart(backendsInSettings);
   const projects = withSeen(seen.project.size || options.project !== undefined ? (await sources.projects().catch(() => [])).map((each) => ({ id: each.id, label: each.name })) : [], seen.project);
   const systems = withSeen(Object.entries(OS_NAMES).map(([id, label]) => ({ id, label })), seen.os);

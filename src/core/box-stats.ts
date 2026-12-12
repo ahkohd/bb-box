@@ -68,6 +68,7 @@ export interface BoxLife extends Held {
   readonly goneAt: number | null;
   readonly seenAt: number;
   readonly backend: string | null;
+  readonly backendName: string | null;
   readonly kind: string | null;
   readonly os: string | null;
   readonly size: FactSize | null;
@@ -165,6 +166,7 @@ export interface MonthTotals {
 }
 
 export interface MonthRow extends MonthKey, MonthTotals {
+  readonly backendName: string | null;
   readonly timeZone: string;
 }
 
@@ -175,7 +177,13 @@ export interface MonthPeak {
   readonly timeZone: string;
 }
 
+export interface BackendName {
+  readonly backend: string;
+  readonly name: string;
+}
+
 export interface StatsData extends LivesRead {
+  readonly backendNamesInEvents: BackendName[];
   readonly months: MonthRow[];
   readonly peaks: MonthPeak[];
   readonly charges: DayCharge[];

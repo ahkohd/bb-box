@@ -9125,6 +9125,26 @@ test("the sweep gives a stored life with no OS the one OS its backend's driver m
   assert.equal(life()?.kind, null, "the fake driver makes two kinds, so the kind stays unknown");
 });
 
+test("box stats name a removed backend whose ID is its type by the name its boxes carried, not its driver's name, once no backend of its type is in settings, and one whose boxes carried no name by its driver's name (#1584)", async (t) => {
+  const another = { ...fakeDriver(tempDir("another-fake"), { backend: null }), type: "another-fake", earlier: undefined };
+  const { harness, app } = await start(undefined, { drivers: [another] });
+  t.after(() => harness.lifecycle.dispose());
+  const before = app.configuration.exported();
+  const removed = await app.configuration.apply({ ...before, backends: [{ id: "another-fake", type: "another-fake", enabled: false, fields: { address: "broken" } }] }, before.revision);
+  assert.ok(removed.ok, JSON.stringify(removed));
+  assert.deepEqual(app.backendsAsBoxesNameThem().find((each) => each.id === "fake"), { id: "fake", label: "Fake host", state: "off", inSettings: false }, "the fake driver is listed with its own name, with no backend in settings");
+  const facts = { backend: "fake", kind: "linux", os: "linux", thread: THREAD, project: null, from: "cold" } as const;
+  app.boxLog.record({ box: "bxold", thread: THREAD, name: "amber-fox", at: Date.now() - 120_000, kind: "made", by: { is: "command" }, power: "running", backend: "Fake on build-9", facts });
+  app.boxLog.record({ box: "bxold", thread: THREAD, name: "amber-fox", at: Date.now() - 60_000, kind: "released", by: { is: "command" }, power: "none", backend: "Fake on build-9" });
+  app.boxLog.record({ box: "bxgone", thread: THREAD, name: "calm-otter", at: Date.now() - 120_000, kind: "made", by: { is: "command" }, power: "running", facts: { ...facts, backend: "fake:gone" } });
+  app.boxLog.record({ box: "bxgone", thread: THREAD, name: "calm-otter", at: Date.now() - 60_000, kind: "released", by: { is: "command" }, power: "none" });
+  const stats = JSON.parse((await harness.behavior.runCli(["stats", "--json", "--since", "all", "--by", "year", "--group", "backend"])).stdout ?? "{}") as { choices: { backends: { id: string; label: string }[] } };
+  assert.deepEqual(stats.choices.backends, [
+    { id: "fake:gone", label: "Fake host" },
+    { id: "fake", label: "Fake on build-9" },
+  ]);
+});
+
 test("the sweep leaves a life's backend unknown where a backend in settings that is not built could give the name its events carry (#1571)", async (t) => {
   const another = { ...fakeDriver(tempDir("another-fake"), { backend: null }), type: "another-fake", earlier: undefined };
   const { harness, app } = await start(undefined, { drivers: [another] });
