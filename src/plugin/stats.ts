@@ -114,9 +114,9 @@ function seenIn(data: StatsData): SeenInStats {
   return seen;
 }
 
-function withSeen(named: readonly Named[], seen: ReadonlySet<string>): Named[] {
+function withSeen(named: readonly Named[], seen: ReadonlySet<string>, namesBefore: ReadonlyMap<string, string> = new Map()): Named[] {
   const ids = new Set(named.map((each) => each.id));
-  return [...named, ...[...seen].filter((id) => !ids.has(id)).map((id) => ({ id, label: id }))];
+  return [...named, ...[...seen].filter((id) => !ids.has(id)).map((id) => ({ id, label: namesBefore.get(id) ?? id }))];
 }
 
 function countsOf(labels: readonly string[]): Map<string, number> {
@@ -193,7 +193,7 @@ export async function boxStats(sources: StatsSources, options: StatsOptions): Pr
   const seen = seenIn(data);
   const charged = new Set([...data.charges, ...data.monthCharges].map((charge) => charge.backend));
   const inUse = sources.backends().filter((each) => each.state !== "off" || seen.backend.has(each.id) || charged.has(each.id));
-  const backendsInSettings = withSeen(inUse.map((each) => ({ id: each.id, label: each.label })), seen.backend);
+  const backendsInSettings = withSeen(inUse.map((each) => ({ id: each.id, label: each.label })), seen.backend, new Map(data.backendNames.map((each) => [each.backend, each.name])));
   const backends = toldApart(backendsInSettings);
   const projects = withSeen(seen.project.size || options.project !== undefined ? (await sources.projects().catch(() => [])).map((each) => ({ id: each.id, label: each.name })) : [], seen.project);
   const systems = withSeen(Object.entries(OS_NAMES).map(([id, label]) => ({ id, label })), seen.os);

@@ -175,7 +175,13 @@ export interface MonthPeak {
   readonly timeZone: string;
 }
 
+export interface BackendName {
+  readonly backend: string;
+  readonly name: string;
+}
+
 export interface StatsData extends LivesRead {
+  readonly backendNames: BackendName[];
   readonly months: MonthRow[];
   readonly peaks: MonthPeak[];
   readonly charges: DayCharge[];

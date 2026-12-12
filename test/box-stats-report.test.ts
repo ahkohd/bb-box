@@ -435,6 +435,36 @@ test("bb box stats tells apart backends with one name by their IDs where the par
   assert.equal((await boxStats(sources, { backend: "Namespace (b)" })).filters.backend, "namespace:c");
 });
 
+test("bb box stats name a backend removed from settings by the newest name its boxes' events carry, told apart from a name it shares, in groups, choices, the JSON and --backend (#1584)", async () => {
+  const w = world();
+  const madeNamed = (box: string, from: string, backend: string, madeAs: string, readyAs: string) => {
+    w.log.record(event(box, at(from), "made", { power: "running", backend: madeAs, facts: { ...FACTS, backend } }));
+    w.log.record(event(box, at(from) + 30_000, "ready", { backend: readyAs }));
+    w.released(box, at(from) + HOUR);
+  };
+  madeNamed("bxa", "2026-12-09T10:00:00Z", "namespace:a", "Namespace (old)", "Namespace");
+  madeAndEnded(w, "bxb", "2026-12-09T11:00:00Z", { backend: "namespace:b" });
+  madeNamed("bxold", "2026-12-09T12:00:00Z", "docker-old", "Docker on build-9", "Docker on build-9");
+  madeAndEnded(w, "bxcloud", "2026-12-09T13:00:00Z", { backend: "cloud:old" });
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  const sources = { ...sourcesOf(w), backends: () => [{ id: "namespace:b", label: "Namespace", state: "active" }] };
+  const report = await boxStats(sources, { by: "month", group: "backend" });
+  const named = [
+    { id: "cloud:old", label: "cloud:old" },
+    { id: "docker-old", label: "Docker on build-9" },
+    { id: "namespace:a", label: "Namespace (a)" },
+    { id: "namespace:b", label: "Namespace (b)" },
+  ];
+  assert.deepEqual(threads(report).groups!.map((group) => ({ id: group.key, label: group.label })).sort((a, b) => a.id!.localeCompare(b.id!)), named, "a removed backend whose events carry no name keeps its ID");
+  assert.deepEqual(JSON.parse(JSON.stringify(report)).choices.backends, named, "the JSON and the Stats view read the same names");
+  const text = statsText(report);
+  assert.match(text, /^ {2}Docker on build-9 +1 /m);
+  assert.match(text, /^ {2}Namespace \(a\) +1 /m);
+  assert.equal((await boxStats(sources, { backend: "Docker on build-9" })).filters.backend, "docker-old");
+  assert.equal((await boxStats(sources, { backend: "Namespace (a)" })).filterLabels.backend, "Namespace (a)");
+  await assert.rejects(boxStats(sources, { backend: "Namespace" }), { message: '"Namespace" is the name of 2 backends. Give the name box stats print for one of them, or its ID: Namespace (b), ID namespace:b; Namespace (a), ID namespace:a.' });
+});
+
 test("the cost lines say no cost is counted only when the report shows none, even with no backend in settings that has a bill (#1571)", async () => {
   const removedBackend = { ...sourcesOf(world()), backends: () => [], costEstimates: () => [] };
   const noCostCounted = /No backend in these stats has a bill BB Box can see, so no cost is counted\./;

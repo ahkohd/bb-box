@@ -1,7 +1,7 @@
 import { BOX_ORIGINS, POWERS, utf8Prefix, type BoxEvent, type BoxEventKind, type BoxFacts, type BoxOrigin, type BoxPrice, type FactSize, type Power } from "../core/box-log.ts";
 import type { DayChargesRead } from "../core/box-charges.ts";
 import { addMoney, type DayCharge, type Money, type MonthCharge } from "../core/box-cost.ts";
-import { LIFE_ENDS, RECORDED_FAILURES, type BoxFailure, type BoxLife, type BoxSpan, type BoxTransfer, type Holder, type LifeEnd, type LivesRead, type MonthKey, type MonthPeak, type MonthRow, type ReadyBins, type RecordedFailure, type RecordSeen, type ReleasedSeen, type StatsData } from "../core/box-stats.ts";
+import { LIFE_ENDS, RECORDED_FAILURES, type BackendName, type BoxFailure, type BoxLife, type BoxSpan, type BoxTransfer, type Holder, type LifeEnd, type LivesRead, type MonthKey, type MonthPeak, type MonthRow, type ReadyBins, type RecordedFailure, type RecordSeen, type ReleasedSeen, type StatsData } from "../core/box-stats.ts";
 import { TRANSFER_WAYS, transferWay, type TransferWay } from "../core/stats-figures.ts";
 import { foldMonths } from "../core/box-months.ts";
 import { monthStart, nextMonthStart } from "../core/calendar.ts";
@@ -1057,8 +1057,16 @@ export class BoxStatsTables {
     })();
   }
 
+  #backendNames(): BackendName[] {
+    return this.#db()
+      .prepare(
+        `SELECT backend, name FROM (SELECT l.backend, e.backend AS name, ROW_NUMBER() OVER (PARTITION BY l.backend ORDER BY e.at DESC, e.seq DESC) AS newest FROM ${this.#t("box_lives")} AS l JOIN ${this.#t("box_events")} AS e ON e.box = l.box WHERE l.backend IS NOT NULL AND e.backend IS NOT NULL) WHERE newest = 1 ORDER BY backend`,
+      )
+      .all() as BackendName[];
+  }
+
   statsData(): StatsData {
-    return { ...this.lives(-Infinity, Infinity), ...this.months(), ...this.charges(), backfilledAt: this.backfilledAt(), livesFrom: this.livesFrom() };
+    return { ...this.lives(-Infinity, Infinity), backendNames: this.#backendNames(), ...this.months(), ...this.charges(), backfilledAt: this.backfilledAt(), livesFrom: this.livesFrom() };
   }
 
 }
