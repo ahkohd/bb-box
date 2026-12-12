@@ -1638,7 +1638,7 @@ test("a Linux VM whose root file system cannot be grown is still a box, and its 
   assert.match(tools.log(), /^growpart \/dev\/sda \S*\n$/, "no resize2fs over a partition that did not grow");
   const fact = guest.facts?.find((candidate) => candidate.label === ROOT_FACT);
   assert.ok(fact, "the box's facts say so");
-  assert.match(fact.value, /^Not grown over its disk: growpart \/dev\/sda \S* failed with exit code 2\. Run growpart and resize2fs in the box, or resize its disk again\.$/);
+  assert.match(fact.value, /^Not grown over its disk: growpart \/dev\/sda \S* failed with exit code 2\. It grows with growpart and resize2fs in the box, or with another resize of its disk\.$/);
   tools.growpartFails(false);
   const grown = await backend.resize(guest, "linux", { ...guest.size!, diskGiB: 128 }, { restart: false }, signal());
   assert.deepEqual(grown.facts, [], "a resize that grows it takes the fact away, with a list of facts the box's record keeps");

@@ -3,7 +3,8 @@
 Status: Accepted  
 Date: 2026-12-11  
 Extends: [119](119-what-an-agent-reads-about-a-transfer-says-what-is-and-what-is-refused.md), from transfers to every tool  
-Partly supersedes: [070](070-snapshots.md), on telling the agent to end its turn after asking for a restore's yes
+Partly supersedes: [070](070-snapshots.md), on telling the agent to end its turn after asking for a restore's yes  
+Partly superseded by: [128](128-what-an-agent-reads-keeps-no-imperative-step.md), points 2 and 4, on the steps `factsOnly` keeps
 
 ## Context
 

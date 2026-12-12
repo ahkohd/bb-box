@@ -252,6 +252,7 @@ export class FakeBackend implements Backend {
   startSteps: Readonly<Record<string, number>> = { boot: 1_200 };
   /** The facts a start finds, as a GPU desktop's display mode after it fell back to the CPU (#597); null for none. */
   startFacts: readonly GuestFact[] | null = null;
+  guestFacts: readonly GuestFact[] | null = null;
   startFault: Error | null = null;
   startAddress: string | null = null;
   startClaim: CardClaim | null | undefined = undefined;
@@ -775,8 +776,9 @@ export class FakeBackend implements Backend {
   #guest(ref: string, generation: number | null, box: string | null, asked: MachineSize | null): Guest {
     const size = asked && machineSizeOf(asked);
     const address = this.machines().find((machine) => machine.ref === ref)?.address ?? null;
-    if (generation !== null) return { ref, host: HOST, address, size, data: { generation } };
-    return box === null ? { ref, host: HOST, address, size } : { ref, host: HOST, address, size, data: { box } };
+    const facts = this.guestFacts ? { facts: this.guestFacts } : {};
+    if (generation !== null) return { ref, host: HOST, address, size, ...facts, data: { generation } };
+    return box === null ? { ref, host: HOST, address, size, ...facts } : { ref, host: HOST, address, size, ...facts, data: { box } };
   }
 
   async cards(): Promise<FakeCard[]> {

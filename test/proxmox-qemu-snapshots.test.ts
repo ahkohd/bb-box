@@ -203,6 +203,7 @@ test("a memory snapshot is planned on the storage Proxmox saves it to, at twice 
   const ambiguous = await state.backend.planSnapshots(guest, "linux", null);
   assert.equal(ambiguous.take.memory, null);
   assert.equal(ambiguous.take.memoryWhy, "Proxmox would save its memory on one of local-lvm, second, and BB Box cannot tell which. Set vmstatestorage on the VM, or take one without memory.");
+  assert.equal(ambiguous.take.memoryWhyForAgent, "Proxmox would save its memory on one of local-lvm, second, and BB Box cannot tell which.", "an agent reads no step only a person can take (126)");
   assert.equal(ambiguous.take.ok, true, "a disk take is still planned");
   addStorage(state.proxmox, "ceph", "rbd", { shared: 1 });
   state.proxmox.guests.get(vmid)!.config.scsi2 = `ceph:vm-${vmid}-disk-6,size=8G`;

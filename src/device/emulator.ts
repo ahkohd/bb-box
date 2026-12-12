@@ -294,7 +294,7 @@ export class Emulator {
 
   async start(avd: string, options: { readonly cold: boolean; readonly signal: AbortSignal }): Promise<{ readonly cold: boolean; readonly unsaved: boolean }> {
     const refused = await this.firewallInPlace();
-    if (refused) throw new EmulatorRefused("firewall-missing", `The device's firewall is not in place, so the emulator does not start: ${refused}. Run sudo systemctl restart bb-box-device-firewall in the box, or acquire another box.`);
+    if (refused) throw new EmulatorRefused("firewall-missing", `The device's firewall is not in place, so the emulator does not start: ${refused}. sudo systemctl restart bb-box-device-firewall in the box puts it in place, and another box has its own.`);
     await mkdir(this.#options.dir, { recursive: true, mode: 0o700 });
     const unsaved = await this.endedUnsaved(avd);
     const cold = options.cold || unsaved;

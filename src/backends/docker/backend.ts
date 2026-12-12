@@ -857,12 +857,12 @@ export class DockerBackend implements Backend {
   }
 
   #partRefusal(kind: string, part: GpuPart): GpuRefusal | null {
-    if (part === "none") return kind === "linux-desktop" ? { person: `${this.label} gives linux-desktop boxes a GPU. Ask for a linux-desktop-cpu box for a desktop drawn by the CPU.`, agent: `Not made: a linux-desktop on Docker always has a GPU. Ask for a linux-desktop-cpu box. ${PRODUCT} changed nothing.` } : null;
+    if (part === "none") return kind === "linux-desktop" ? { person: `${this.label} gives linux-desktop boxes a GPU. Ask for a linux-desktop-cpu box for a desktop drawn by the CPU.`, agent: `Not made: a linux-desktop on Docker always has a GPU. A linux-desktop-cpu box has a desktop drawn by the CPU. ${PRODUCT} changed nothing.` } : null;
     if (!this.#gpuParts(kind)?.includes(part)) {
       if (part === "whole" && this.#gpuParts(kind)?.includes("shared")) return wholeCardsOff(this);
       return {
         person: `${this.label} gives ${kind} boxes no GPU${this.#config.gpus ? "" : ": GPU boxes are off in its settings"}. Ask for gpu none.`,
-        agent: `Not made: ${this.label} gives ${kind} boxes no GPU. Ask for gpu none. ${PRODUCT} changed nothing.`,
+        agent: `Not made: ${this.label} gives ${kind} boxes no GPU. A box with gpu none has no GPU. ${PRODUCT} changed nothing.`,
       };
     }
     return null;
@@ -1029,7 +1029,7 @@ export class DockerBackend implements Backend {
         is: "refused",
         refusal: {
           person: `${capitalise(host)} cannot give a box a GPU now: ${why}. Run bb box doctor.`,
-          agent: `Not made: ${host} cannot give a box a GPU now: ${why}. Ask for gpu none. ${PRODUCT} changed nothing.`,
+          agent: `Not made: ${host} cannot give a box a GPU now: ${why}. A box with gpu none has no GPU. ${PRODUCT} changed nothing.`,
         },
         limits: [],
       };
@@ -1136,7 +1136,7 @@ export class DockerBackend implements Backend {
     if (other === null) return null;
     return {
       person: `${this.label} reaches the same Docker daemon as the backend ${other}, so ${PRODUCT} places no GPU box through it: two backends on one daemon would each count only their own boxes on its cards. Ask for gpu none here, or remove one of them in BB Box's settings.`,
-      agent: `Not made: ${this.label} reaches the same Docker daemon as another backend, so ${PRODUCT} places no GPU box through it. Ask for gpu none, or for another provider. ${PRODUCT} changed nothing.`,
+      agent: `Not made: ${this.label} reaches the same Docker daemon as another backend, so ${PRODUCT} places no GPU box through it. A box with gpu none has no GPU, and box_list says which providers have cards. ${PRODUCT} changed nothing.`,
     };
   }
 
@@ -1859,7 +1859,7 @@ export class DockerBackend implements Backend {
     if (to === "whole" && known && !known.uuidKnown) {
       const refusal: GpuRefusal = {
         person: `No card is free for ${name} alone: ${PRODUCT} could not read ${named}, so it cannot tell what uses it. Keep the GPU shared, or run bb box doctor.`,
-        agent: `Not resized: no card is free for ${name} alone: ${PRODUCT} could not read ${named}. Keep the GPU shared. ${PRODUCT} changed nothing.`,
+        agent: `Not resized: no card is free for ${name} alone: ${PRODUCT} could not read ${named}. The box keeps its shared GPU. ${PRODUCT} changed nothing.`,
       };
       return change("live", refusal.person, refusal);
     }
@@ -1877,7 +1877,7 @@ export class DockerBackend implements Backend {
       const on = (audience: "person" | "agent") => `${capitalise(named!)} has ${listOf(list(audience))} on it, and on Docker a box cannot move to another card`;
       const refusal: GpuRefusal = {
         person: `No card is free for ${name} alone. ${on("person")}. Release ${holders.length === 1 ? "it" : "one of them"}, or keep the GPU shared.`,
-        agent: `Not resized: no card is free for ${name} alone. ${on("agent")}. Keep the GPU shared. ${PRODUCT} changed nothing.`,
+        agent: `Not resized: no card is free for ${name} alone. ${on("agent")}. The box keeps its shared GPU. ${PRODUCT} changed nothing.`,
       };
       return change("live", refusal.person, refusal, others);
     }

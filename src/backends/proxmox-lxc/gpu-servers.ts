@@ -22,13 +22,13 @@ export interface Refusal {
 export function serverRefusal(node: string, why: string, personFix: string): Refusal {
   return {
     person: `${node} cannot give a server a shared GPU now: ${why}. ${personFix}`,
-    agent: `Not made: ${node} cannot give a server a shared GPU now: ${why}. Ask for gpu none. ${PRODUCT} changed nothing.`,
+    agent: `Not made: ${node} cannot give a server a shared GPU now: ${why}. A box with gpu none has no GPU. ${PRODUCT} changed nothing.`,
   };
 }
 
 export function wholeRefusal(node: string, why: string, personFix: string): Refusal {
   return {
     person: `${node} cannot give a box a whole card now: ${why}. ${personFix}`,
-    agent: `Not made: ${node} cannot give a box a whole card now: ${why}. Ask for gpu shared. ${PRODUCT} changed nothing.`,
+    agent: `Not made: ${node} cannot give a box a whole card now: ${why}. A box with gpu shared shares a card with other boxes. ${PRODUCT} changed nothing.`,
   };
 }

@@ -1,7 +1,7 @@
 import { factsOnly } from "../core/advice.ts";
 import { byAgent } from "../core/box-log.ts";
 import { mayReadEvent, type Caller, type Standing } from "../core/snapshot.ts";
-import { inSlot, noDesktopRefusal, SHARED_MACOS_WORDS } from "../core/device-host.ts";
+import { inSlot, noDesktopRefusal, noDesktopRefusalForAgent, SHARED_MACOS_WORDS } from "../core/device-host.ts";
 import { toolsForPurposes } from "./purposes.ts";
 import type { BbPluginApi, PluginAgentToolResult } from "@get-bb/plugin-sdk";
 import { createHash } from "node:crypto";
@@ -16,7 +16,7 @@ import { boxFileSum, readStream, settlePart, writePart, type FileSum } from "../
 import { SCAN_SCRIPT, draftImage } from "../core/draft.ts";
 import { JOB_DAYS, JOB_ID, newJobId } from "../core/in-box.ts";
 import { describeSize } from "../core/sizes.ts";
-import { listWords } from "../core/device.ts";
+import { listWords, type DeviceState } from "../core/device.ts";
 import { wholeCardsOffInList } from "../core/gpu.ts";
 import { fontFiles } from "../core/record-font.ts";
 import { RECORD_DIR, RECORD_LIMIT_S, RECORD_START_EXITS, RECORD_STEP_EXITS, RECORD_STOP_EXITS, SCENE_BUNDLE, boxClockScript, chaptersOf, clockOffset, parsePrepared, parseRecordResult, planClip, previewFrameHeight, recordMakeScript, recordPage, recordPrepareScript, recordStartScript, recordStepScript, sceneBundle, driverDrawsAgentCursor, withAgentCursorHidden, withInputs, type Chapter, type ClipPlan, type ClockReading } from "../core/record.ts";
@@ -79,7 +79,7 @@ export const HINTS: Record<BoxErrorCode, string | null> = {
 
 const NO_HINT = "";
 
-const REFUSAL_DIRECTS = /\b(?:Ask for|Fork it with|Keep the GPU|Keep it with|Leave gpu out)\b/;
+const REFUSAL_DIRECTS = /\b(?:A box with gpu \w+ (?:has|shares)|The box keeps its|A linux-desktop-cpu box has|Without gpu,|A fork with gpu)\b/;
 const REFUSAL_NAMES_ITS_TOOL = /(?:^|[.:] )box_[a-z_]+ (?:with [^.]*? )?[a-z]+s\b|\bbb box [a-z]/m;
 
 function refusalTakesNoHint(said: string): boolean {
@@ -111,7 +111,17 @@ function withoutStop(text: string): string {
 }
 
 export function seenByAgent(box: BoxRecord): BoxRecord {
-  return { ...box, error: errorForAgent(box) };
+  return {
+    ...box,
+    error: errorForAgent(box),
+    resize: box.resize?.error ? { ...box.resize, error: factsOnly(box.resize.error, "") || null } : box.resize,
+    guest: box.guest?.facts ? { ...box.guest, facts: box.guest.facts.map((fact) => ({ ...fact, value: factsOnly(fact.value, "") })).filter((fact) => fact.value) } : box.guest,
+  };
+}
+
+export function deviceSeenByAgent(state: DeviceState): DeviceState {
+  const power = state.power;
+  return power.is === "failed" ? ({ ...state, power: { ...power, error: { ...power.error, words: withoutStop(factsOnly(power.error.words, "It failed.")) } } } as DeviceState) : state;
 }
 
 /** box_run's answer when bb-box restarted while its command ran: `sure` when bb-box stopped it itself (#405). */
@@ -315,7 +325,7 @@ const DEVICE_POLL_MS = 250;
 
 function deviceText(app: BbBox, box: BoxRecord): string {
   const view = app.devices.view(box.id);
-  const state = view.is === "connected" ? view.state : null;
+  const state = view.is === "connected" ? deviceSeenByAgent(view.state) : null;
   const server =
     view.is === "down"
       ? `not known: its device server is down: ${view.words}`
@@ -344,7 +354,7 @@ async function deviceBooted(app: BbBox, box: BoxRecord, signal: AbortSignal, aft
       const switched = claimSwitch?.is === "switched" ? `, switched from the spare's ${claimSwitch.from} in ${(claimSwitch.ms / 1000).toFixed(1)} s` : "";
       return `\nThe ${view.state.model} ${after} ${((Date.now() - began) / 1000).toFixed(1)} s after the box was ready${switched}${view.state.platform === "android" && firstBootHere ? `, ${ANDROID_ID_FIRST_BOOT_WORDS}` : ""}.`;
     }
-    if (view.is === "connected" && view.state.power.is === "failed") return `\nThe ${view.state.model} did not boot: ${view.state.power.error.words}`;
+    if (view.is === "connected" && view.state.power.is === "failed") return `\nThe ${view.state.model} did not boot: ${factsOnly(view.state.power.error.words, "It failed.")}`;
     await new Promise((resolve) => setTimeout(resolve, DEVICE_POLL_MS));
   }
   const view = app.devices.view(box.id);
@@ -448,7 +458,7 @@ export function gpuPartsText(kind: KindView, now = Date.now()): string {
         const read = room.at ? `, when read ${ago(now - room.at)}` : "";
         const needs = room.neededMiB ? `; a new box needs ${room.neededMiB} MiB free on its card` : "";
         const asks = room.parts.filter((part) => part !== "none").map((part) => `gpu ${part}`);
-        const parts = `${listWords(room.parts, "or")}; ask with ${asks.join(" or ")}`;
+        const parts = `${listWords(room.parts, "or")}; box_acquire takes ${asks.join(" or ")}`;
         words.push(` GPU${on}: ${parts} (${room.host ?? offer.name}: ${room.cards.length} ${room.cards.length === 1 ? "card" : "cards"}; ${cards.join("; ")}${read}${needs}).`);
         if (room.wholeOff) words.push(` ${wholeCardsOffInList(offer.name)}`);
       } else if (room?.parts && !room.parts.includes("shared") && room.withheld && offer.gpuParts?.includes("shared")) {
@@ -474,8 +484,8 @@ export function cardReachText(kind: KindView): string {
 /** Why the box this thread runs on, but does not own, is not released or stopped from here (036). */
 function runsOnRefusal(box: BoxRecord, action: "release" | "stop"): BoxError {
   // A spare a thread started on becomes your machine at the next spare upkeep (036).
-  if (box.threadId === SPARES) return new BoxError("not_owner", `Box ${box.name} is a spare, which becomes your machine, and this thread runs on it. Remove or stop it on the Boxes page, under Machines, once it is yours.`);
-  if (box.threadId === OPERATOR) return new BoxError("not_owner", `Box ${box.name} is your machine, which this thread runs on. Remove or stop it on the Boxes page, under Machines.`);
+  if (box.threadId === SPARES) return new BoxError("not_owner", `Box ${box.name} is a spare, which becomes your machine, and this thread runs on it. Once it is, only the user removes or stops it, on the Boxes page, under Machines.`);
+  if (box.threadId === OPERATOR) return new BoxError("not_owner", `Box ${box.name} is your machine, which this thread runs on. Only the user removes or stops it, on the Boxes page, under Machines.`);
   return new BoxError("not_owner", `Box ${box.name} is thread ${box.threadId}'s, and this thread runs on it. ${action === "release" ? "Release" : "Stop"} it from that thread.`);
 }
 
@@ -572,12 +582,12 @@ export function acquireParameters(wholeCards: boolean) {
     on: z
       .union([z.string().min(1), z.array(z.string().min(1))])
       .optional()
-      .describe("Where the box goes, from box_list: a provider such as Docker on devpc, or a list of them for the first with room among them. Leave it out for the first with room: the providers kept for this thread's project first, then the shared ones. A provider kept for other projects is refused, and so is a provider for a kind it does not make."),
+      .describe("Where the box goes, from box_list: a provider such as Docker on devpc, or a list of them for the first with room among them. Left out, the box goes to the first with room: the providers kept for this thread's project first, then the shared ones. A provider kept for other projects is refused, and so is a provider for a kind it does not make."),
     image: z
       .string()
       .min(1)
       .optional()
-      .describe('The image the box starts from, from box_list: a project\'s image by name, or "standard" for bb-box\'s own. Leave it out for this project\'s image for the kind, or the standard one.'),
+      .describe('The image the box starts from, from box_list: a project\'s image by name, or "standard" for bb-box\'s own. Left out, it is this project\'s image for the kind, or the standard one.'),
     device: z
       .string()
       .min(1)
@@ -587,14 +597,14 @@ export function acquireParameters(wholeCards: boolean) {
       .boolean()
       .optional()
       .describe(
-        "For an ios box: its iOS Simulator runs without the services a device box does not need, such as widgets, Siri, iCloud, Health and Wallet, for about a quarter of the memory and almost no idle CPU. Defaults to true. Set false for an app that uses one of them.",
+        "For an ios box: its iOS Simulator runs without the services a device box does not need, such as widgets, Siri, iCloud, Health and Wallet, for about a quarter of the memory and almost no idle CPU. Defaults to true. An app that uses one of them needs false.",
       ),
     gpu: gpuParameter(wholeCards),
     dedicated: z
       .boolean()
       .optional()
       .describe(
-        "For an ios box: a macOS VM of its own, with sudo, brew install, its own cores, ports and desktop, instead of a macOS user on a shared host. It takes one of the Mac's two VMs, so it may wait for one. Without it, an ios box is shared where a shared iOS host has room, and a VM of its own otherwise. Give it with a size, cores, memory_gib or disk_gib: where a shared iOS host is set up, a size without it is refused.",
+        "For an ios box: a macOS VM of its own, with sudo, brew install, its own cores, ports and desktop, instead of a macOS user on a shared host. It takes one of the Mac's two VMs, so it may wait for one. Without it, an ios box is shared where a shared iOS host has room, and a VM of its own otherwise. A size, cores, memory_gib or disk_gib needs it: where a shared iOS host is set up, a size without it is refused.",
       ),
     shared: z
       .boolean()
@@ -740,7 +750,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         // box_run would wait for enrolment anyway, so the result can say how it went.
         const enrolled = await boxes.enrolled(settled, signal);
         const booted = await deviceBooted(app, enrolled, signal);
-        return `${boxDetail(enrolled, app.control(enrolled))}${deviceText(app, enrolled)}${spareRestoreWords(enrolled)}${booted}${next(...using(enrolled))}`;
+        return `${boxDetail(seenByAgent(enrolled), app.control(enrolled))}${deviceText(app, enrolled)}${spareRestoreWords(enrolled)}${booted}${next(...using(enrolled))}`;
       } catch (error) {
         return failure(error, "Acquiring a box", ACQUIRE_HINTS);
       }
@@ -1051,7 +1061,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
   registerTool({
     name: "box_record",
     description:
-      `Record a desktop box's screen, to show your work in the thread as a short video (059). start begins recording and returns at once: then do what the video should show, with the computer tools and box_run. While recording, step captions what you test next ("It keeps the draft when saving fails"), and result gives its outcome with passed true or false ("Draft kept; no error toast"); both are burned into the clip and listed as chapters, at the top of the video, or at the bottom with position "bottom" at start, which suits a check near the top of the screen, such as a menu bar or a window's title. A step whose captions would cover more of what changes during it than the other side would has them on the other side. A cut still stretch shows "▶▶ 18 s later" in a corner, and a faster clip its speed. The clip draws a larger pointer that glides to each click, a ring where each click lands, a pill for each shortcut or special key and one "Typing" pill for typing into an element by its ref, never the text typed; nothing shows for a password, or for typing whose field ${PRODUCT} cannot tell, as into a window, single keys, or a person's typing. It zooms in gently where you click, drag and type by ref, and shows the screen inset on a plain background (073): zoom false or frame false at stop turns either off. stop ends it and makes the clip in this thread's storage folder, with a page that plays it in the thread. Idle stretches, where nothing moves but a blinking caret or a clock, are cut to half a second unless stills is "keep", so a pause between steps does not reach the viewer. A recording ends by itself after ${RECORD_LIMIT_S / 60} minutes, and stop still gives its clip. Linux desktops, on X11 and Wayland, macOS and Windows desktops. On an ios or android box it records the device's own screen, not the host's: the device in its frame, turning as it turns, with touches shown as circles and the captions in a band above or below it; a stretch the device or its server lost is captioned in the clip. The clip is made in the box with ffmpeg: where the box has none fit for a clip, as on an Android box or an iOS box on a shared Namespace Mac, start first fetches ${PRODUCT}'s pinned ffmpeg into the box user's home, about 10 s once per box, or says why it cannot.`,
+      `Record a desktop box's screen, to show your work in the thread as a short video (059). start begins recording and returns at once, and the clip holds what the computer tools and box_run do until stop. While recording, step captions what you test next ("It keeps the draft when saving fails"), and result gives its outcome with passed true or false ("Draft kept; no error toast"); both are burned into the clip and listed as chapters, at the top of the video, or at the bottom with position "bottom" at start, which suits a check near the top of the screen, such as a menu bar or a window's title. A step whose captions would cover more of what changes during it than the other side would has them on the other side. A cut still stretch shows "▶▶ 18 s later" in a corner, and a faster clip its speed. The clip draws a larger pointer that glides to each click, a ring where each click lands, a pill for each shortcut or special key and one "Typing" pill for typing into an element by its ref, never the text typed; nothing shows for a password, or for typing whose field ${PRODUCT} cannot tell, as into a window, single keys, or a person's typing. It zooms in gently where you click, drag and type by ref, and shows the screen inset on a plain background (073): zoom false or frame false at stop turns either off. stop ends it and makes the clip in this thread's storage folder, with a page that plays it in the thread. Idle stretches, where nothing moves but a blinking caret or a clock, are cut to half a second unless stills is "keep", so a pause between steps does not reach the viewer. A recording ends by itself after ${RECORD_LIMIT_S / 60} minutes, and stop still gives its clip. Linux desktops, on X11 and Wayland, macOS and Windows desktops. On an ios or android box it records the device's own screen, not the host's: the device in its frame, turning as it turns, with touches shown as circles and the captions in a band above or below it; a stretch the device or its server lost is captioned in the clip. The clip is made in the box with ffmpeg: where the box has none fit for a clip, as on an Android box or an iOS box on a shared Namespace Mac, start first fetches ${PRODUCT}'s pinned ffmpeg into the box user's home, about 10 s once per box, or says why it cannot.`,
     presentation: { label: { pending: "Recording the screen", completed: "Recorded the screen" } },
     parameters: z.object({
       box: boxParam,
@@ -1063,7 +1073,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         .union([z.literal(1), z.literal(2), z.literal(4)])
         .optional()
         .describe("With stop: the clip plays this many times faster. Defaults to 1."),
-      stills: z.enum(["cut", "keep"]).optional().describe("With stop: cut each idle stretch to half a second (the default), or keep it."),
+      stills: z.enum(["cut", "keep"]).optional().describe("With stop: cut, the default, cuts each idle stretch to half a second, and keep keeps them."),
       zoom: z.boolean().optional().describe("With stop: zoom in gently where you click, drag and type, and out between (the default), or false for the whole screen throughout."),
       frame: z.boolean().optional().describe("With stop: show the screen inset on a plain background with rounded corners (the default), or false for the screen edge to edge."),
     }),
@@ -1073,7 +1083,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const { owner, box: found } = await app.resolve(id, ref, signal);
         const onDevice = recordsDevice(found);
         const hasDesktop = desktopDisplays(found.capabilities.displays).length > 0;
-        if (!onDevice && !hasDesktop) throw new BoxError("unsupported", inSlot(found) ? noDesktopRefusal(found.name, found.kind) : `Box ${found.name} has no desktop to record.`);
+        if (!onDevice && !hasDesktop) throw new BoxError("unsupported", inSlot(found) ? noDesktopRefusal(found.name, found.kind) : `Box ${found.name} has no desktop to record.`, inSlot(found) ? noDesktopRefusalForAgent(found.name, found.kind) : null);
         // On Windows both run in the desktop session: gdigrab reads the desktop it runs in, and the stop closes its window.
         const os = found.capabilities.os;
         const session = (os === "windows" || os === "macos") && hasDesktop ? ("desktop" as const) : undefined;
@@ -1252,7 +1262,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const { owner, box: found } = await app.resolve(thread(threadId), ref, signal);
         const box = await boxes.enrolled(await boxes.start(owner, found.id, signal, byAgent(thread(threadId))), signal);
         const back = await deviceBooted(app, box, signal, "came back");
-        return `${boxDetail(box, app.control(box))}${deviceText(app, box)}${back}${next(...using(box))}`;
+        return `${boxDetail(seenByAgent(box), app.control(box))}${deviceText(app, box)}${back}${next(...using(box))}`;
       } catch (error) {
         return failure(error, "Starting the box");
       }
