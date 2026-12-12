@@ -142,9 +142,9 @@ refused, and so is a fork of such a kind there.
   `xcrun simctl install booted App.app` and
   `xcrun simctl launch booted <bundle id>`. Build for the simulator, with
   `-sdk iphonesimulator`. The device is slim: widgets, Siri, iCloud,
-  Health, Wallet and the like are off, for a quarter of the memory. Ask for
-  `slim: false` for an app that uses one of them; its first boot then takes
-  about a minute more. Device Hub on the host takes the device's
+  Health, Wallet and the like are off, for a quarter of the memory.
+  `slim: false` turns them on, for an app that uses one of them; its first
+  boot then takes about a minute more. Device Hub on the host takes the device's
   clipboard, and BB Box closes it.
 - Where `box_list` says a shared iOS host is set up, an `ios` box is shared
   by default: a macOS user on a Mac or VM shared with other ios boxes, ready
@@ -157,7 +157,7 @@ refused, and so is a fork of such a kind there.
   localhost in a shared box are reachable from every box on its host: start
   yours on your box's ports, from `BB_PORT_BASE`, such as Metro with
   `--port $BB_PORT_BASE`; the common dev ports are held and answer an error.
-  Ask for `dedicated: true` when the box must have a VM of its own: a build
+  `dedicated: true` gives the box a VM of its own, as for a build
   that needs the cores, `brew install` or sudo, an app that needs fixed
   ports, Xcode's window, another device than the first, or a project with
   its own ios image. Give `dedicated: true` with a `size`, `cores`,
@@ -171,9 +171,9 @@ refused, and so is a fork of such a kind there.
   sudo, Homebrew installs, desktop, app windows, screenshots, computer use
   or `box_grant`, and its cores, ports and processes are shared: start
   servers on its ports, from `BB_PORT_BASE`. It has no device of its own;
-  make one with `simctl create`. Leave `shared` out for a build that needs
-  the cores, sudo or `brew install`, or acquire `macos-desktop` for app
-  windows and macOS UI tests.
+  make one with `simctl create`. Without `shared`, a macos box is a VM of its
+  own, with its own cores, sudo and `brew install`, and a `macos-desktop`
+  box has app windows, for macOS UI tests.
 - An `android` box is a Linux VM with one Android emulator device booted,
   a Pixel 8, Pixel Fold or Pixel Tablet, shown to the person in the panel.
   It has no desktop. `device` picks the model as for `ios`, and the device

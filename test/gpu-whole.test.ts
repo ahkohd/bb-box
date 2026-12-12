@@ -177,7 +177,7 @@ test("071 unit 8 gate: two whole acquires at once for one free card make one box
     error.message,
     /^No card on pve is free for a whole card now: card 0 (is kept whole for whole-box-\d+, which BB Box is making|is whole-box-\d+'s whole card); card 1 has CT 7060 of another install running\. Release a box on one of the cards, ask for gpu shared, or ask for gpu none\.$/,
   );
-  assert.match(error.agentMessage ?? "", /^Not made: no card on pve is free for a whole card now: .* Ask for gpu shared\. BB Box changed nothing\.$/);
+  assert.match(error.agentMessage ?? "", /^Not made: no card on pve is free for a whole card now: .* A box with gpu shared shares a card with other boxes\. BB Box changed nothing\.$/);
   assert.equal(clones(bridge), before + 1, "the refused acquire copied nothing");
   bridge.pass();
   assert.equal(bridge.node.reportLines().filter((line) => / granted whole /.test(line)).length, 1, bridge.node.reportLines().join("\n"));
@@ -196,19 +196,19 @@ test("071 unit 8: a whole card refused while boxes run on the cards names them: 
   await assert.rejects(backend.acquire(box("linux", "whole", "thr_agent"), null, hooks(), signal()), (error: unknown) => {
     assert.ok(error instanceof BackendError);
     assert.equal(error.message, `No card on pve is free for a whole card now: card 0 has lone-pine (in thread "Train the model") running; card 1 is quiet-elm's whole card (in thread "Long job"). ${WHOLE_FIX}`);
-    assert.equal(error.agentMessage, "Not made: no card on pve is free for a whole card now: card 0 has lone-pine running; card 1 is quiet-elm's whole card. Ask for gpu shared. BB Box changed nothing.");
+    assert.equal(error.agentMessage, "Not made: no card on pve is free for a whole card now: card 0 has lone-pine running; card 1 is quiet-elm's whole card. A box with gpu shared shares a card with other boxes. BB Box changed nothing.");
     return true;
   });
   await assert.rejects(backend.acquire(box("linux", "whole", "thr_train"), null, hooks(), signal()), (error: unknown) => {
     assert.ok(error instanceof BackendError);
-    assert.equal(error.agentMessage, "Not made: no card on pve is free for a whole card now: card 0 has lone-pine running; card 1 is quiet-elm's whole card. This thread's lone-pine holds a place on card 0. Ask for gpu shared. BB Box changed nothing.");
+    assert.equal(error.agentMessage, "Not made: no card on pve is free for a whole card now: card 0 has lone-pine running; card 1 is quiet-elm's whole card. This thread's lone-pine holds a place on card 0. A box with gpu shared shares a card with other boxes. BB Box changed nothing.");
     assert.doesNotMatch(error.agentMessage!, /Train the model|Long job|quiet-elm\)|settings/);
     return true;
   });
   assert.equal(clones(bridge), before, "refused before any copy");
   const room = await backend.capacity("linux", { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "whole" }, [], undefined, { threadId: "thr_job" });
   assert.equal(room.ok, false);
-  assert.equal(room.agentMessage, "Not made: no card on pve is free for a whole card now: card 0 has lone-pine running; card 1 is quiet-elm's whole card. This thread's quiet-elm holds a place on card 1. Ask for gpu shared. BB Box changed nothing.");
+  assert.equal(room.agentMessage, "Not made: no card on pve is free for a whole card now: card 0 has lone-pine running; card 1 is quiet-elm's whole card. This thread's quiet-elm holds a place on card 1. A box with gpu shared shares a card with other boxes. BB Box changed nothing.");
   const desktop = await backend.capacity("linux-desktop", { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "whole" }, []);
   assert.match(desktop.message!, /^No card on pve is free for a whole card now: card 0 has lone-pine \(in thread "Train the model"\) running; card 1 is quiet-elm's whole card/);
 });
@@ -275,7 +275,7 @@ test("071 unit 8: whole is refused, with words for each audience and before any 
   for (const kind of ["linux", "linux-desktop"]) {
     const room = await backend.capacity(kind, { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "whole" }, []);
     assert.equal(room.message, "pve cannot give a box a whole card now: its GPU helper has writes off, so it gives no box a card. Turn writes on with host/setup-gpu.sh --writes on --check, then --writes on, as root on pve.", kind);
-    assert.equal(room.agentMessage, "Not made: pve cannot give a box a whole card now: its GPU helper has writes off, so it gives no box a card. Ask for gpu shared. BB Box changed nothing.", kind);
+    assert.equal(room.agentMessage, "Not made: pve cannot give a box a whole card now: its GPU helper has writes off, so it gives no box a card. A box with gpu shared shares a card with other boxes. BB Box changed nothing.", kind);
   }
   const before = clones(off);
   await assert.rejects(backend.acquire(box("linux-desktop", "whole"), null, hooks(), signal()), /pve cannot give a box a whole card now: its GPU helper has writes off/);
@@ -286,7 +286,7 @@ test("071 unit 8: whole is refused, with words for each audience and before any 
   bare.timerReport();
   const timer = bare.backend();
   const room = await timer.capacity("linux-desktop", { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "whole" }, []);
-  assert.equal(room.agentMessage, "Not made: pve cannot give a box a whole card now: it has no GPU helper to give a box a card. Ask for gpu shared. BB Box changed nothing.");
+  assert.equal(room.agentMessage, "Not made: pve cannot give a box a whole card now: it has no GPU helper to give a box a card. A box with gpu shared shares a card with other boxes. BB Box changed nothing.");
 });
 
 test("071 unit 8: a fork with a whole card is placed and its card kept whole before anything is copied, and refused with the fork's own words when no card is free", async () => {
@@ -394,7 +394,7 @@ test("071 unit 8, lead: whole cards are off unless the install turns them on: no
   assert.match(gpuPartsText(linux, 1_000), /: none or shared; ask with gpu shared \(.*\)\. Whole cards are off on [^:]+: a person turns them on in BB Box's settings\.$/);
   const refused = await backend.capacity("linux", { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "whole" }, []);
   assert.equal(refused.message, "Whole cards are off on Proxmox LXC on pve, so no box gets a card to itself there. Ask for gpu shared, or turn Whole cards on in Proxmox LXC on pve's GPUs section in BB Box's settings, or with bb box backend set proxmox-lxc --field whole-cards=true.");
-  assert.equal(refused.agentMessage, "Not made: whole cards are off on Proxmox LXC on pve. Ask for gpu shared. BB Box changed nothing.");
+  assert.equal(refused.agentMessage, "Not made: whole cards are off on Proxmox LXC on pve. A box with gpu shared shares a card with other boxes. BB Box changed nothing.");
   const before = clones(bridge);
   await assert.rejects(backend.acquire(box("linux", "whole"), null, hooks(), signal()), (error: unknown) => error instanceof BackendError && error.code === "unsupported" && error.agentMessage === refused.agentMessage);
   await assert.rejects(backend.placeForkGpu(box("linux-desktop", "whole"), "whole"), { agentMessage: "Not forked: whole cards are off on Proxmox LXC on pve. Fork it with gpu shared or none. BB Box copied nothing." });
@@ -530,7 +530,7 @@ test("071 unit 8, round 2, Astra 1: with whole cards on, whole is refused while 
   for (const kind of ["linux", "linux-desktop"]) {
     const room = await backend.capacity(kind, { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "whole" }, []);
     assert.equal(room.message, `${why} Upgrade the helper with host/setup-gpu.sh from a BB Box release with bb-box-gpu 0.4.3 or later, as root on pve.`, kind);
-    assert.equal(room.agentMessage, `Not made: ${why} Ask for gpu shared. BB Box changed nothing.`, kind);
+    assert.equal(room.agentMessage, `Not made: ${why} A box with gpu shared shares a card with other boxes. BB Box changed nothing.`, kind);
     assert.doesNotMatch(room.agentMessage!, /setup-gpu|upgrade/i);
   }
   const before = clones(bridge);

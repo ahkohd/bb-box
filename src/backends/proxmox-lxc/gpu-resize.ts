@@ -127,7 +127,7 @@ export function cardsWords(blocks: readonly CardBlock[], namer: CardNamer, to: "
 export function noWholeCardRefusal(box: PlanBox, blocks: readonly CardBlock[], namer: CardNamer, asking: string | null): GpuRefusal {
   const person = cardsWords(blocks, namer, "person", null).map(capitalised);
   const agent = cardsWords(blocks, namer, "agent", asking);
-  const own = agentChoices(blocks, namer, asking, "keep the GPU shared");
+  const own = agentChoices(blocks, namer, asking, "the box keeps its shared GPU");
   return {
     person: `No card is free for ${box.name} alone.${person.length ? ` ${person.join(". ")}.` : ""} Release one of them, or keep the GPU shared.`,
     agent: `Not resized: no card is free for ${box.name} alone.${agent.length ? ` ${capitalised(agent.join("; "))}.` : ""} ${own} ${PRODUCT} changed nothing.`,
@@ -147,7 +147,7 @@ export function noSharedCardRefusal(node: string, box: PlanBox, blocks: readonly
 export function helperNotReadyRefusal(node: string, box: PlanBox, why: string, fix: string): GpuRefusal {
   return {
     person: `${node} cannot change ${box.name}'s GPU now: ${why}. ${fix}`,
-    agent: `Not resized: ${node} cannot change ${box.name}'s GPU now: ${why}. Keep its GPU as it is. ${PRODUCT} changed nothing.`,
+    agent: `Not resized: ${node} cannot change ${box.name}'s GPU now: ${why}. The box keeps its GPU as it is. ${PRODUCT} changed nothing.`,
   };
 }
 

@@ -192,7 +192,7 @@ test("071 unit 10: a host whose GPU helper reports no NVIDIA driver is refused b
   const plan = await backend.planResize(guest, "linux", size("shared"), [], signal());
   assert.deepEqual(plan.gpu?.refusal, {
     person: "pve cannot change quiet-elm's GPU now: its GPU helper reports no NVIDIA driver, so BB Box cannot tell which userspace a card needs. Run bb box doctor.",
-    agent: "Not resized: pve cannot change quiet-elm's GPU now: its GPU helper reports no NVIDIA driver, so BB Box cannot tell which userspace a card needs. Keep its GPU as it is. BB Box changed nothing.",
+    agent: "Not resized: pve cannot change quiet-elm's GPU now: its GPU helper reports no NVIDIA driver, so BB Box cannot tell which userspace a card needs. The box keeps its GPU as it is. BB Box changed nothing.",
   });
   assert.equal(plan.gpu?.installs, null);
 });

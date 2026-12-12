@@ -553,7 +553,7 @@ export function placementText(kind: Pick<KindView, "placement">): string {
     return (
       " Shared by default: a macOS user on a Mac or VM shared with other ios boxes, ready in seconds, with its own device, files and keychain, but no sudo, and cores and processes shared;" +
       " where no shared iOS host has room, a VM of its own. Servers on localhost are reachable from every box on the host: use your box's ports, from BB_PORT_BASE." +
-      " Ask for dedicated: true for a VM of its own, with sudo, brew install and its own cores, ports and desktop; a size needs it. Another device than the first, or slim: false, gets a VM of its own."
+      " With dedicated: true, an ios box is a VM of its own, with sudo, brew install and its own cores, ports and desktop; a size needs it. Another device than the first, or slim: false, gets a VM of its own."
     );
   }
   if (kind.placement.shared) {
@@ -619,7 +619,7 @@ export function dockerText({ id, docker, os }: Pick<KindView, "id" | "docker" | 
   if (os !== "linux") return "";
   if (docker !== null) return docker ? "Docker: yes." : "Docker: no.";
   const alias = kindAliases().find((each) => each.kind === id && each.features.includes("docker"));
-  return alias ? `Docker: on some of its backends. Ask for ${alias.id} to be sure of it.` : "Docker: on some of its backends; box_status says for each box.";
+  return alias ? `Docker: on some of its backends. ${alias.id} boxes always have it.` : "Docker: on some of its backends; box_status says for each box.";
 }
 
 /** Whether this box's user can become root, or Administrator on Windows. */

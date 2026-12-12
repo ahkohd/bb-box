@@ -9,7 +9,7 @@ import { BoxError, describeError, describeErrorForAgent, errorForAgent } from ".
 import { failure } from "../src/plugin/tools.ts";
 import { readFileSync } from "node:fs";
 import { endingWords, restoringWords } from "../src/core/boxes.ts";
-import { restartRefusal, resizeRefusal, stopRefusal } from "../src/core/device-host.ts";
+import { restartRefusal, restartRefusalForAgent, resizeRefusal, resizeRefusalForAgent, stopRefusal, stopRefusalForAgent } from "../src/core/device-host.ts";
 import { startingWords } from "../src/plugin/views.ts";
 import { stillEnrollingWords } from "../src/plugin/setup.ts";
 
@@ -88,17 +88,25 @@ test("the advice an agent never reads is found where it is written, and only the
     "Choose a physical Mac for its whole GPU and speed, and a VM for root or a size of your own.",
     "Start it, do what the video should show, then stop it.",
     "To use it, restore it to a snapshot again, or release it.",
+    "Ask for gpu none.",
+    "Ask for less memory.",
+    "Ask for dedicated: true with a size.",
+    "Acquire a macos box without shared for a VM of its own.",
+    "Leave gpu out.",
+    "Leave kind out to ask the user's default kind.",
+    "Keep the GPU shared.",
   ]) assert.notDeepEqual(adviceIn(advice), [], advice);
   for (const fact of [
     "box_status says when it is ready.",
     "box_job with box \"build-1\" and job \"0123456789ab\" gives its exit code and output once it ends.",
-    "Ask for gpu none.",
+    "A box with gpu none has no GPU.",
+    "The box keeps its shared GPU.",
     `${"BB Box"} tries again by itself when the failure can pass. box_enrol tries at once.`,
     "It starts its shared host again by itself, usually within a minute.",
     "A box fits within the largest size this names.",
     "It was not resized: wait, the box's I/O wait, was 90%.",
     "The undo holds what you want to keep.",
-    "Leave kind out to ask the user's default kind.",
+    "Without kind, the box is the user's default kind.",
     "The lock was not taken. Retry count exceeded after 5 attempts, last error: timeout.",
     "It does not pause. BB Box always takes an undo first.",
     "The box did not get its card, so BB Box released it ({}). {} gpu none makes a box without one.",
@@ -120,21 +128,21 @@ test("the advice an agent never reads is found where it is written, and only the
 test("an agent reads only the facts of a refusal that tells people what to do next", () => {
   assert.equal(factsOnly(ROOM_REFUSAL), ROOM_FACT);
   assert.equal(factsOnly("Its boxes are busy: try again later, or release a box."), "Its boxes are busy.");
-  assert.equal(factsOnly("build-1 has 1 GiB of memory free, less than the box needs. Ask for less memory or release a box."), "build-1 has 1 GiB of memory free, less than the box needs. Ask for less memory.");
+  assert.equal(factsOnly("build-1 has 1 GiB of memory free, less than the box needs. Ask for less memory or release a box."), "build-1 has 1 GiB of memory free, less than the box needs.");
   assert.equal(factsOnly("Not made: the host is full.\nTry again later.\nIt changed nothing."), "Not made: the host is full.\nIt changed nothing.");
   assert.equal(factsOnly("Box build-1 is ready. box_run runs commands in it."), "Box build-1 is ready. box_run runs commands in it.");
 });
 
-test("an agent reads no next step from a list of them, whatever their order, and keeps the values a tool takes (126)", () => {
+test("an agent reads no next step from a list of them, whatever their order, and no step that tells it how to use a tool (126)", () => {
   const MEMORY = "build-1 has 1 GiB of memory free and keeps 2 GiB free, so the box does not fit.";
   for (const [said, facts] of [
-    [`${MEMORY} Ask for less memory, release a box, or lower the memory kept free in BB Box's settings`, `${MEMORY} Ask for less memory.`],
-    [`${MEMORY} Release a box, ask for less memory, or lower the start memory margin in BB Box's settings.`, `${MEMORY} Ask for less memory.`],
-    [`${MEMORY} Release a box or ask for less memory.`, `${MEMORY} Ask for less memory.`],
-    [`${MEMORY} Ask for less memory or release a box.`, `${MEMORY} Ask for less memory.`],
-    ["local-lvm has 4 GiB free. Ask for a smaller disk, release boxes, or lower the disk kept free in BB Box's settings.", "local-lvm has 4 GiB free. Ask for a smaller disk."],
+    [`${MEMORY} Ask for less memory, release a box, or lower the memory kept free in BB Box's settings`, MEMORY],
+    [`${MEMORY} Release a box, ask for less memory, or lower the start memory margin in BB Box's settings.`, MEMORY],
+    [`${MEMORY} Release a box or ask for less memory.`, MEMORY],
+    [`${MEMORY} Ask for less memory or release a box.`, MEMORY],
+    ["local-lvm has 4 GiB free. Ask for a smaller disk, release boxes, or lower the disk kept free in BB Box's settings.", "local-lvm has 4 GiB free."],
     ["GPU 0 has 4 of 4 boxes. Release boxes on the card, or raise the boxes per card in BB Box's Docker settings.", "GPU 0 has 4 of 4 boxes."],
-    ["No card is free. Release a box on one of the cards, ask for gpu shared, or ask for gpu none.", "No card is free. Ask for gpu shared, or ask for gpu none."],
+    ["No card is free. Release a box on one of the cards, ask for gpu shared, or ask for gpu none.", "No card is free."],
     ["Its boxes are busy: try again later. box_status gives the box's state.", "Its boxes are busy. box_status gives the box's state."],
     ["Not forked: every VMID is in use. Try again later, or release a box or widen the VMID range in BB Box's settings to make room for the copy.", "Not forked: every VMID is in use."],
   ] as const) {
@@ -150,7 +158,7 @@ test("an agent reads a kept pointer as it was written, with its own join word an
     'Box build-1 is being restored to snapshot "before-upgrade", or BB Box could not confirm that restore. bb box doctor says why, and bb box sweep checks again now.',
   );
   assert.equal(factsOnly("Its boxes are busy. Try again later, or box_status gives its state."), "Its boxes are busy. box_status gives its state.");
-  assert.equal(factsOnly("Its boxes are busy. Try again later, or ask for gpu none."), "Its boxes are busy. Ask for gpu none.");
+  assert.equal(factsOnly("Its boxes are busy. Try again later, or ask for gpu none."), "Its boxes are busy.");
 });
 
 test("an agent reads no opening clause whose main clause was advice, and a stop and start is one step (126)", () => {
@@ -161,11 +169,24 @@ test("an agent reads no opening clause whose main clause was advice, and a stop 
   assert.equal(factsOnly("It left the box as it was: if you want a GPU, release the box."), "It left the box as it was.");
 });
 
-test("an agent reads a shared box's refusals with the value that gives a box of its own, and the tool that works on it (126)", () => {
-  assert.equal(factsOnly(restartRefusal("ios")), "A shared ios box cannot be restarted on its own: it shares its host with other boxes. Ask for dedicated. box_device reboot reboots its device.");
-  assert.equal(factsOnly(stopRefusal("ios")), "A shared ios box cannot be stopped on its own: it shares its host with other boxes. Ask for dedicated.");
-  assert.equal(factsOnly(resizeRefusal("ios")), "A shared ios box has no size of its own, so it cannot be resized. Ask for dedicated: true with a size.");
-  assert.equal(factsOnly(stopRefusal("macos")), "A shared macos box cannot be stopped on its own: it shares its host with other boxes. Acquire a macos box without shared for a VM of its own.");
+test("an agent reads a shared box's refusals with what a box of its own is, as a fact, and the tool that works on it (126)", () => {
+  assert.equal(factsOnly(restartRefusal("ios")), "A shared ios box cannot be restarted on its own: it shares its host with other boxes. box_device reboot reboots its device.");
+  assert.equal(restartRefusalForAgent("ios"), "A shared ios box cannot be restarted on its own: it shares its host with other boxes. An ios box with dedicated: true is a VM of its own, which restarts on its own. box_device reboot reboots its device.");
+  assert.equal(stopRefusalForAgent("ios"), "A shared ios box cannot be stopped on its own: it shares its host with other boxes. An ios box with dedicated: true is a VM of its own, which stops on its own.");
+  assert.equal(resizeRefusalForAgent("ios"), "A shared ios box has no size of its own, so it cannot be resized. An ios box with dedicated: true is a VM of its own, with a size of its own.");
+  assert.equal(stopRefusalForAgent("macos"), "A shared macos box cannot be stopped on its own: it shares its host with other boxes. A macos box without shared is a VM of its own, which stops on its own.");
+  for (const said of [restartRefusalForAgent("ios"), stopRefusalForAgent("ios"), resizeRefusalForAgent("ios"), stopRefusalForAgent("macos")]) assert.equal(factsOnly(said), said);
+  assert.equal(factsOnly(stopRefusal("ios")), "A shared ios box cannot be stopped on its own: it shares its host with other boxes.");
+  assert.equal(factsOnly(resizeRefusal("ios")), "A shared ios box has no size of its own, so it cannot be resized.");
+});
+
+test("facts that read like advice at a glance reach an agent whole (126)", () => {
+  for (const fact of [
+    "prefer-ipv4 is on in the box.",
+    "Redirect loop seen at https://example.com/login.",
+    "Start tries again at 10:05 UTC.",
+    "Boxes on the host share its address and do not have ports of their own.",
+  ]) assert.equal(factsOnly(fact), fact, fact);
 });
 
 test("an agent reads how long a box takes to become a BB machine, without the step people read", () => {

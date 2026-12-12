@@ -144,9 +144,9 @@ test("071 unit 11: shared boxes per card count stopped boxes, boxes being made a
   const full = await backend.capacity("linux", { ...SMALL, gpu: "shared" }, [], signal(), { threadId: "thr_abc123" });
   assert.equal(full.ok, false);
   assert.equal(full.message, "No card on fake-docker can take a shared GPU now: card 0 has 1 box, the most a card may have (lone-pine in thread \"Train the model\"). Release a box on a card, ask for gpu none, or raise the boxes per card in BB Box's Docker settings.");
-  assert.equal(full.agentMessage, "Not made: no card on fake-docker can take a shared GPU now: card 0 has 1 box, the most a card may have (lone-pine). This thread's lone-pine holds a place on card 0. Ask for gpu none. BB Box changed nothing.");
+  assert.equal(full.agentMessage, "Not made: no card on fake-docker can take a shared GPU now: card 0 has 1 box, the most a card may have (lone-pine). This thread's lone-pine holds a place on card 0. A box with gpu none has no GPU. BB Box changed nothing.");
   const other = await backend.capacity("linux", { ...SMALL, gpu: "shared" }, [], signal(), { threadId: "thr_other" });
-  assert.equal(other.agentMessage, "Not made: no card on fake-docker can take a shared GPU now: card 0 has 1 box, the most a card may have (lone-pine). Ask for gpu none. BB Box changed nothing.");
+  assert.equal(other.agentMessage, "Not made: no card on fake-docker can take a shared GPU now: card 0 has 1 box, the most a card may have (lone-pine). A box with gpu none has no GPU. BB Box changed nothing.");
   await assert.rejects(backend.acquire(identity("linux", "shared"), null, hooks(), signal()), (error: unknown) => error instanceof BackendError && error.code === "no_capacity" && /^Not made: no card/.test(error.agentMessage ?? ""));
   await backend.release(mine, { resetting: async () => {}, timing: () => {} }, signal());
   const theirs = make("other-install");
@@ -178,11 +178,11 @@ test("071 unit 11: a whole box takes a card no box holds, and the card then take
   assert.equal(next.claim?.card, CARD_A, "a card held whole takes no shared box");
   const refused = await backend.capacity("linux", { ...SMALL, gpu: "whole" }, [], signal(), { threadId: "thr_abc123" });
   assert.equal(refused.message, "No card on fake-docker is free for a whole card now: card 0 has lone-pine and quiet-elm-" + String(counter) + " running and card 1 is quiet-elm's whole card (in thread \"Long job\"). Release a box on one of the cards, or ask for gpu shared.");
-  assert.equal(refused.agentMessage, "Not made: no card on fake-docker is free for a whole card now: card 0 has lone-pine and quiet-elm-" + String(counter) + " running and card 1 is quiet-elm's whole card. This thread's lone-pine and quiet-elm-" + String(counter) + " hold places on card 0. Ask for gpu shared. BB Box changed nothing.");
+  assert.equal(refused.agentMessage, "Not made: no card on fake-docker is free for a whole card now: card 0 has lone-pine and quiet-elm-" + String(counter) + " running and card 1 is quiet-elm's whole card. This thread's lone-pine and quiet-elm-" + String(counter) + " hold places on card 0. A box with gpu shared shares a card with other boxes. BB Box changed nothing.");
   const off = setup().backend;
   const said = await off.capacity("linux", { ...SMALL, gpu: "whole" }, [], signal());
   assert.equal(said.message, "Whole cards are off on Docker, so no box gets a card to itself there. Ask for gpu shared, or turn Whole cards on in Docker's GPUs section in BB Box's settings, or with bb box backend set test --field whole-cards=true.");
-  assert.equal(said.agentMessage, "Not made: whole cards are off on Docker. Ask for gpu shared. BB Box changed nothing.");
+  assert.equal(said.agentMessage, "Not made: whole cards are off on Docker. A box with gpu shared shares a card with other boxes. BB Box changed nothing.");
   await assert.rejects(off.acquire(identity("linux", "whole"), null, hooks(), signal()), (error: unknown) => error instanceof BackendError && /whole cards are off/.test(error.agentMessage ?? ""));
 });
 
@@ -215,7 +215,7 @@ test("071 unit 11: shared to whole and back are live on Docker: the plan says so
   const refused = await backend.planResize(back, "linux", { ...SMALL, gpu: "whole" }, [], signal());
   assert.deepEqual(refused.gpu?.refusal, {
     person: "No card is free for amber-fox alone. Card 0 has lone-pine on it, and on Docker a box cannot move to another card. Release it, or keep the GPU shared.",
-    agent: "Not resized: no card is free for amber-fox alone. Card 0 has lone-pine on it, and on Docker a box cannot move to another card. Keep the GPU shared. BB Box changed nothing.",
+    agent: "Not resized: no card is free for amber-fox alone. Card 0 has lone-pine on it, and on Docker a box cannot move to another card. The box keeps its shared GPU. BB Box changed nothing.",
   });
   await assert.rejects(backend.resize(back, "linux", { ...SMALL, gpu: "whole" }, { restart: false }, signal()), (error: unknown) => error instanceof BackendError && error.code === "no_capacity");
   const fixed = await backend.planResize(other, "linux", { ...SMALL, gpu: "none" }, [], signal());
@@ -260,7 +260,7 @@ test("071 unit 11: a fresh box whose CUDA finds no card, as cuInit 100 says, is 
   await assert.rejects(one.backend.acquire(identity("linux", "shared", "thr_abc123", "tidy-glade"), null, hooks(), signal()), (error: unknown) => {
     assert.ok(error instanceof BackendError);
     assert.match(error.message, /^tidy-glade did not get its card on fake-docker: card 0: CUDA in it found no card .*\. BB Box removed what it made, and new boxes leave card 0 out for 10 minutes\. No other card could take it: No card on fake-docker can take a shared GPU now: card 0 is left out for now, as a box lately did not see it\. Release a box on a card, ask for gpu none/);
-    assert.match(error.agentMessage ?? "", /^Not made: tidy-glade did not get its card: card 0: .*\. BB Box removed what it made\. No other card could take it: no card on fake-docker can take a shared GPU now: card 0 is left out for now, as a box lately did not see it\. Ask for gpu none\.$/);
+    assert.match(error.agentMessage ?? "", /^Not made: tidy-glade did not get its card: card 0: .*\. BB Box removed what it made\. No other card could take it: no card on fake-docker can take a shared GPU now: card 0 is left out for now, as a box lately did not see it\. A box with gpu none has no GPU\.$/);
     return true;
   });
   assert.deepEqual(one.fake.containers(), []);
@@ -286,7 +286,7 @@ test("071 unit 11: two backends of one install on one Docker daemon share its ca
   await first.release(whole, { resetting: async () => {}, timing: () => {} }, signal());
   const refused = await second.capacity("linux", { ...SMALL, gpu: "shared" }, [], signal());
   assert.equal(refused.message, "Docker on fake-docker reaches the same Docker daemon as the backend docker, so BB Box places no GPU box through it: two backends on one daemon would each count only their own boxes on its cards. Ask for gpu none here, or remove one of them in BB Box's settings.");
-  assert.equal(refused.agentMessage, "Not made: Docker on fake-docker reaches the same Docker daemon as another backend, so BB Box places no GPU box through it. Ask for gpu none, or for another provider. BB Box changed nothing.");
+  assert.equal(refused.agentMessage, "Not made: Docker on fake-docker reaches the same Docker daemon as another backend, so BB Box places no GPU box through it. A box with gpu none has no GPU. BB Box changed nothing.");
   await assert.rejects(second.acquire(identity("linux", "shared"), null, hooks(), signal()), (error: unknown) => error instanceof BackendError && /places no GPU box through it/.test(error.message));
   assert.equal((await first.capacity("linux", { ...SMALL, gpu: "shared" }, [], signal())).ok, true);
   const doctor = async (backend: DockerBackend) => (await backend.doctor(signal())).checks.find((check) => check.id === "docker.one-backend");
@@ -746,7 +746,7 @@ test("071 unit 11: with no reading at all, a box's card is matched by its device
   const lost = await restarted.capacity("linux", { ...SMALL, gpu: "shared" }, [], signal());
   assert.equal(lost.ok, false);
   assert.match(lost.message!, /^Fake-docker cannot give a box a GPU now: quiet-elm holds a card whole that BB Box cannot match to a card it reads now, as it could not read the cards: .*\. Run bb box doctor\.$/);
-  assert.match(lost.agentMessage!, /^Not made: fake-docker cannot give a box a GPU now: quiet-elm holds a card whole .* Ask for gpu none\. BB Box changed nothing\.$/);
+  assert.match(lost.agentMessage!, /^Not made: fake-docker cannot give a box a GPU now: quiet-elm holds a card whole .* A box with gpu none has no GPU\. BB Box changed nothing\.$/);
   assert.equal((await restarted.capacity("linux", { ...SMALL, gpu: "none" }, [], signal())).ok, true);
   const doctor = (await restarted.doctor(signal())).checks.find((check) => check.id === "docker.gpus")!;
   assert.equal(doctor.status, "fail");
@@ -786,7 +786,7 @@ test("071 unit 11: devices named by index whose cards could not be read still ta
   assert.deepEqual((await backend.held(signal())).map((each) => each.data?.part).sort(), ["shared", "shared"]);
   assert.match((await backend.capacity("linux", { ...SMALL, gpu: "whole" }, [], signal())).message!, /^No card on fake-docker is free for a whole card now: card 0 has .* running and card 1 has .* running\./);
   const plan = await backend.planResize(desktop, "linux-desktop", { ...SMALL, gpu: "whole" }, [], signal());
-  assert.match(plan.gpu?.refusal?.agent ?? "", /^Not resized: no card is free for quiet-elm-\d+ alone: BB Box could not read card 0\. Keep the GPU shared\. BB Box changed nothing\.$/);
+  assert.match(plan.gpu?.refusal?.agent ?? "", /^Not resized: no card is free for quiet-elm-\d+ alone: BB Box could not read card 0\. The box keeps its shared GPU\. BB Box changed nothing\.$/);
   const empty = setup({}, { gpus: ["nvidia.com/gpu=0"], probeFails: "docker: Error response from daemon: unknown" }, { whole: true });
   assert.match((await empty.backend.capacity("linux", { ...SMALL, gpu: "whole" }, [], signal())).message!, /card 0's free memory could not be read/);
 });
@@ -932,7 +932,7 @@ test("071 unit 11: placement's order: shared goes to the fewest boxes, then the 
   const refused = placeCard({ ...ask, part: "whole", holders: [holder(CARD_A), making] });
   assert.equal(refused.is, "refused");
   const words = placementRefusal("docker-1", "whole", "server", refused.is === "refused" ? refused.blocks : [], new Map(), null);
-  assert.equal(words.agent, "Not made: no card on docker-1 is free for a whole card now: card 0 has x running and card 1 has x, which BB Box is making. Ask for gpu shared. BB Box changed nothing.");
+  assert.equal(words.agent, "Not made: no card on docker-1 is free for a whole card now: card 0 has x running and card 1 has x, which BB Box is making. A box with gpu shared shares a card with other boxes. BB Box changed nothing.");
 });
 
 test("071 unit 11: the card check names a CUDA that picks no card or another, and passes a box with no Python on nvidia-smi alone; a cuInit of 100 with the card listed is a wrong card", () => {

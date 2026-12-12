@@ -3501,7 +3501,7 @@ test("a box in a slot has the slot's capabilities, says where it is, and refuses
   assert.equal(stored.capabilities.enrol, true, "a slot box still joins BB");
   const detail = boxDetail(stored);
   assert.match(detail, /\nWhere: On a shared iOS host \(a Tart VM\), slot 3 of 8\. Ports 20200 to 20299, in BB_PORT_BASE and BB_PORT_COUNT\.\n/);
-  assert.match(detail, /\nRoot: no, the box user cannot use sudo or brew install on a shared host\. Ask for dedicated: true for a VM of its own\n/);
+  assert.match(detail, /\nRoot: no, the box user cannot use sudo or brew install on a shared host\. An ios box with dedicated: true is a VM of its own, with sudo\n/);
   assert.doesNotMatch(detail, /\nSize: /, "no size of its own");
   assert.equal(world.boxes.canStopStart(stored), false);
   assert.equal(boxView(stored, world.boxes.canStopStart(stored), { owner: "none", holder: null }).canStopStart, false);
@@ -3544,7 +3544,7 @@ test("with shared the default, an ios box asked for with nothing else takes a sl
   assert.deepEqual(world.boxes.sharedHosts(), { on: true, why: null, byDefault: true });
   const [kind] = kindViews(world.boxes.kinds().map((each) => ({ kind: each, backend: world.backend })), {}, {}, {}, {}, {}, undefined, {}, world.boxes.sharedHostsByKind());
   assert.equal(kind!.placement?.sizeNeedsDedicated, true);
-  assert.match(placementText(kind!), /^ Shared by default: a macOS user on a Mac or VM shared with other ios boxes, ready in seconds, .*; where no shared iOS host has room, a VM of its own\. .* Ask for dedicated: true for a VM of its own, .*; a size needs it\./);
+  assert.match(placementText(kind!), /^ Shared by default: a macOS user on a Mac or VM shared with other ios boxes, ready in seconds, .*; where no shared iOS host has room, a VM of its own\. .* With dedicated: true, an ios box is a VM of its own, .*; a size needs it\./);
   const acquire = (more: { dedicated?: boolean; shared?: boolean; slim?: boolean; size?: { preset?: string } } = {}) => world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "ios", ...more });
   const first = await ready(world.boxes, await acquire());
   assert.equal(placementOf(first).on, "slot");
@@ -3638,8 +3638,8 @@ test("with a backend lending slots, shared: true places a macos box in a slot in
   assert.equal(box.capabilities.device, null, "no device: the slot's is deleted at the claim");
   const detail = boxDetail(box);
   assert.match(detail, /\nWhere: On a shared iOS host \(a Tart VM\), slot 1 of 8\. Ports 20000 to 20099, in BB_PORT_BASE and BB_PORT_COUNT\.\n/);
-  assert.match(detail, /\nRoot: no, the box user cannot use sudo or brew install on a shared host\. Acquire a macos box without shared for a VM of its own\n/);
-  assert.match(detail, /\nDesktop: none\. A shared macos box has no console session: no app windows, screenshots, computer use or macOS permission grants\. Acquire a macos box without shared for a VM of its own\n/);
+  assert.match(detail, /\nRoot: no, the box user cannot use sudo or brew install on a shared host\. A macos box without shared is a VM of its own, with sudo\n/);
+  assert.match(detail, /\nDesktop: none\. A shared macos box has no console session: no app windows, screenshots, computer use or macOS permission grants\. A macos box without shared is a VM of its own\n/);
   assert.doesNotMatch(detail, /\nSize: /);
   assert.doesNotMatch(detail, /dedicated/, "dedicated is for ios boxes only");
   assert.match(detail, /\nForm: a macOS user on a shared iOS host\n/);
@@ -3814,7 +3814,7 @@ test("071 unit 7: a GPU no provider gives is refused before any box, never turne
   const world = gpuWorld(false);
   await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", gpu: "shared", who: AGENT }), (error: unknown) => {
     assert.ok(error instanceof BoxError && error.code === "unsupported");
-    assert.equal(error.message, "Not made: no provider here gives linux boxes a shared GPU: Fake host (plain) gives linux boxes no GPU. Ask for gpu none. BB Box changed nothing.");
+    assert.equal(error.message, "Not made: no provider here gives linux boxes a shared GPU: Fake host (plain) gives linux boxes no GPU. A box with gpu none has no GPU. BB Box changed nothing.");
     return true;
   });
   await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", gpu: "shared", who: { is: "person" } }), {
@@ -3823,7 +3823,7 @@ test("071 unit 7: a GPU no provider gives is refused before any box, never turne
   assert.deepEqual(await world.boxes.list(THREAD), [], "no box was made");
   const desktops = setup({ id: "fake:gpu", kinds: [{ ...FAKE_KINDS[1]!, id: "linux-desktop", capabilities: { ...FAKE_KINDS[1]!.capabilities, gpu: true } }] });
   await assert.rejects(desktops.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux-desktop", gpu: "none", who: AGENT }), {
-    message: "Not made: no provider here gives linux-desktop boxes no GPU: linux-desktop boxes from Fake host (gpu) always have a GPU. Ask for linux-desktop-cpu for a desktop drawn by the CPU. BB Box changed nothing.",
+    message: "Not made: no provider here gives linux-desktop boxes no GPU: linux-desktop boxes from Fake host (gpu) always have a GPU. A linux-desktop-cpu box has a desktop drawn by the CPU. BB Box changed nothing.",
   });
 });
 
@@ -3858,7 +3858,7 @@ test("071 unit 8, lead: gpu whole is refused while whole cards are off on this i
   world.backend = new Counting({ root: tempDir("gpu-whole-off"), storage: scopedStorage(world.kv, "backend/fake/"), id: "fake:plain", kinds: [{ ...FAKE_KINDS[0]!, gpuParts: ["none", "shared", "whole"] }], cards: GPU_CARDS });
   await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", gpu: "whole", who: AGENT }), {
     code: "unsupported",
-    message: "Not made: whole cards are off on this install. Ask for gpu shared. BB Box changed nothing.",
+    message: "Not made: whole cards are off on this install. A box with gpu shared shares a card with other boxes. BB Box changed nothing.",
   });
   await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", gpu: "whole", who: { is: "person" } }), {
     message: "Whole cards are off on this install, so no box gets a card to itself. Ask for gpu shared, or turn Whole cards on in the backend's GPUs section in BB Box's settings, or with bb box backend set <backend> --field whole-cards=true.",
@@ -3875,7 +3875,7 @@ test("071 unit 8: a whole card no provider gives is refused before any box, and 
   world.backend = new FakeBackend({ root: tempDir("gpu-shared-whole"), storage: scopedStorage(world.kv, "backend/fake/"), id: "fake:plain", kinds: [{ ...FAKE_KINDS[0]!, gpuParts: ["none", "shared"] }], cards: GPU_CARDS });
   await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", gpu: "whole", who: AGENT }), {
     code: "unsupported",
-    message: "Not made: no provider here gives linux boxes a whole card: Fake host (plain) gives linux boxes a shared GPU, not a whole card. Ask for gpu shared. BB Box changed nothing.",
+    message: "Not made: no provider here gives linux boxes a whole card: Fake host (plain) gives linux boxes a shared GPU, not a whole card. A box with gpu shared shares a card with other boxes. BB Box changed nothing.",
   });
   await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", gpu: "whole", who: { is: "person" } }), {
     message: "No provider gives linux boxes a whole card: Fake host (plain) gives linux boxes a shared GPU, not a whole card. Ask for gpu shared.",
@@ -3886,19 +3886,19 @@ test("071 unit 8: a whole card no provider gives is refused before any box, and 
 test("071 unit 7: a provider's own refusal reaches an agent in the words it gives an agent, and the person in theirs", async () => {
   class Refusing extends FakeBackend {
     override async capacity() {
-      return { ok: false, message: "No card has room. Release a box on a card.", agentMessage: "Not made: no card has room. Ask for gpu none. BB Box changed nothing.", warm: null, hosts: [] };
+      return { ok: false, message: "No card has room. Release a box on a card.", agentMessage: "Not made: no card has room. A box with gpu none has no GPU. BB Box changed nothing.", warm: null, hosts: [] };
     }
   }
   const world = setup({ id: "fake:plain" });
   world.backend = new Refusing({ root: tempDir("gpu-refusing"), storage: scopedStorage(world.kv, "backend/fake/"), id: "fake:plain", kinds: [{ ...FAKE_KINDS[0]!, gpuParts: ["none", "shared"] }] });
-  await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", gpu: "shared", who: AGENT }), { code: "no_capacity", message: "Not made: no card has room. Ask for gpu none. BB Box changed nothing." });
+  await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", gpu: "shared", who: AGENT }), { code: "no_capacity", message: "Not made: no card has room. A box with gpu none has no GPU. BB Box changed nothing." });
   await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", gpu: "shared", who: { is: "person" } }), { code: "no_capacity", message: "No card has room. Release a box on a card." });
 });
 
 test("071 unit 7, Astra 8 and Fable 4: a box whose acquire is refused keeps the person's words and the agent's, and an agent's tools show the agent's", async () => {
   class RefusedLate extends FakeBackend {
     override async acquire(): Promise<never> {
-      throw new BackendError("no_capacity", "No card has room. Release a box on a card.", "Not made: no card has room. Ask for gpu none. BB Box changed nothing.");
+      throw new BackendError("no_capacity", "No card has room. Release a box on a card.", "Not made: no card has room. A box with gpu none has no GPU. BB Box changed nothing.");
     }
   }
   const world = setup({ id: "fake:plain" });
@@ -3906,7 +3906,7 @@ test("071 unit 7, Astra 8 and Fable 4: a box whose acquire is refused keeps the 
   const failed = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: AGENT }));
   assert.equal(failed.state, "failed");
   assert.equal(failed.error, "No card has room. Release a box on a card.");
-  assert.equal(errorForAgent(failed), "Not made: no card has room. Ask for gpu none. BB Box changed nothing.");
+  assert.equal(errorForAgent(failed), "Not made: no card has room. A box with gpu none has no GPU. BB Box changed nothing.");
   assert.match(boxDetail(seenByAgent(failed)), /State: failed\. Not made: no card has room\./);
   assert.match(boxLine(seenByAgent(failed)), /Not made: no card has room\./);
   assert.match(boxDetail(failed), /Release a box on a card\./, "the person's page keeps the person's words");
@@ -3986,7 +3986,7 @@ test("071 unit 11: box_resize refuses, for each audience and changing nothing, a
     assert.equal(error.agentMessage, `Not resized: ${box.guest!.ref} cannot change its GPU here. BB Box changed nothing.`);
     return true;
   });
-  cards.wholeRefusal = { person: "No card is free for it alone.", agent: "Not resized: no card is free for it alone. Keep the GPU shared. BB Box changed nothing." };
+  cards.wholeRefusal = { person: "No card is free for it alone.", agent: "Not resized: no card is free for it alone. The box keeps its shared GPU. BB Box changed nothing." };
   const shown = await world.boxes.resize(THREAD, box.name, { gpu: "whole" }, { check: true, reportPlan: true });
   assert.equal(shown.changed, false);
   assert.equal(shown.plan?.gpu?.refusal?.person, "No card is free for it alone.");
@@ -3998,7 +3998,7 @@ test("071 unit 11: box_resize refuses, for each audience and changing nothing, a
   await assert.rejects(world.boxes.resize(THREAD, box.name, { gpu: "whole" }, {}), {
     code: "unsupported",
     message: "Not resized: whole cards are off on this install. Keep the GPU shared, or turn Whole cards on in the backend's GPUs section in BB Box's settings, or with bb box backend set <backend> --field whole-cards=true. BB Box changed nothing.",
-    agentMessage: "Not resized: whole cards are off on this install. Keep the GPU shared. BB Box changed nothing.",
+    agentMessage: "Not resized: whole cards are off on this install. The box keeps its shared GPU. BB Box changed nothing.",
   });
   const plain = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: AGENT }));
   assert.equal(plain.backend, "fake:plain");
@@ -4340,7 +4340,7 @@ test("071 unit 15, review: a kind's configured GPU is a requirement: a provider 
   world.general = { ...world.general, gpuWhenNotAsked: { linux: "shared" } };
   await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: AGENT }), {
     code: "unsupported",
-    message: "Not made: no provider here gives linux boxes a shared GPU, the GPU the user set for linux boxes that do not ask for one: Fake host (plain) gives linux boxes no GPU. Ask for gpu none. BB Box changed nothing.",
+    message: "Not made: no provider here gives linux boxes a shared GPU, the GPU the user set for linux boxes that do not ask for one: Fake host (plain) gives linux boxes no GPU. A box with gpu none has no GPU. BB Box changed nothing.",
   });
   await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: { is: "person" } }), {
     message: "No provider gives linux boxes a shared GPU, linux's GPU when not asked for in BB Box's settings: Fake host (plain) gives linux boxes no GPU. Ask for gpu none, or change linux's GPU when not asked for in BB Box's settings, or with bb box kind set linux --gpu <none|shared|whole>.",

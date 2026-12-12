@@ -1088,6 +1088,7 @@ export interface SnapshotPlan {
     readonly pause: TakePause;
     readonly memory: { readonly storage: SnapshotStorage; readonly addsBytes: number; readonly pause: TakePause } | null;
     readonly memoryWhy: string | null;
+    readonly memoryWhyForAgent?: string | null;
   };
   readonly restore: {
     readonly way: RestoreWay;

@@ -187,12 +187,12 @@ test("071 unit 9, section 8, running: shared to whole with another box running o
   const refused = await backend.planResize(fox.guest, "linux", size("whole"), [], signal());
   assert.deepEqual(refused.gpu?.refusal, {
     person: "No card is free for amber-fox alone. Card 0 has lone-pine (in thread \"Train the model\") running. Card 1 has CT 7063 of another install running. Release one of them, or keep the GPU shared.",
-    agent: "Not resized: no card is free for amber-fox alone. Card 0 has lone-pine running; card 1 has CT 7063 of another install running. Keep the GPU shared. BB Box changed nothing.",
+    agent: "Not resized: no card is free for amber-fox alone. Card 0 has lone-pine running; card 1 has CT 7063 of another install running. The box keeps its shared GPU. BB Box changed nothing.",
   });
   await assert.rejects(backend.resize(fox.guest, "linux", size("whole"), { restart: true }, signal()), (error: unknown) => error instanceof BackendError && error.agentMessage === refused.gpu!.refusal!.agent);
   assert.deepEqual(bridge.configs(), configs, "no guest changed");
   const pineAsks = await backend.planResize(pine.guest, "linux", size("whole"), [], signal());
-  assert.equal(pineAsks.gpu?.refusal?.agent, "Not resized: no card is free for lone-pine alone. Card 0 has amber-fox running; card 1 has CT 7063 of another install running. Keep the GPU shared. BB Box changed nothing.");
+  assert.equal(pineAsks.gpu?.refusal?.agent, "Not resized: no card is free for lone-pine alone. Card 0 has amber-fox running; card 1 has CT 7063 of another install running. The box keeps its shared GPU. BB Box changed nothing.");
   bridge.proxmox.guests.delete(7063);
   bridge.pass();
   const before = bridge.node.powerLog().length;
@@ -397,7 +397,7 @@ test("071 unit 9: a GPU change is refused before anything changes, for each audi
   const plain = await server(off, offBackend, "none", "calm-reef");
   assert.deepEqual((await offBackend.planResize(plain.guest, "linux", size("shared"), [], signal())).gpu?.refusal, {
     person: "pve cannot change calm-reef's GPU now: its GPU helper has writes off, so it gives no box a card. Turn writes on with host/setup-gpu.sh --writes on --check, then --writes on, as root on pve.",
-    agent: "Not resized: pve cannot change calm-reef's GPU now: its GPU helper has writes off, so it gives no box a card. Keep its GPU as it is. BB Box changed nothing.",
+    agent: "Not resized: pve cannot change calm-reef's GPU now: its GPU helper has writes off, so it gives no box a card. The box keeps its GPU as it is. BB Box changed nothing.",
   });
   await assert.rejects(offBackend.resize(plain.guest, "linux", size("shared"), { restart: true }, signal()), /its GPU helper has writes off/);
 
@@ -422,14 +422,14 @@ test("071 unit 9: a GPU change is refused before anything changes, for each audi
   const shared = await server(bridge, backend, "shared", "quiet-elm");
   const wholeOff = bridge.backend({ wholeCards: false });
   const offPlan = await wholeOff.planResize(shared.guest, "linux", size("whole"), [], signal());
-  assert.equal(offPlan.gpu?.refusal?.agent, "Not resized: whole cards are off on Proxmox LXC on pve. Keep the GPU shared. BB Box changed nothing.");
+  assert.equal(offPlan.gpu?.refusal?.agent, "Not resized: whole cards are off on Proxmox LXC on pve. The box keeps its shared GPU. BB Box changed nothing.");
 
   const timer = new ClaimsBridge();
   withUserspace(timer);
   const timerBackend = timer.backend();
   const lone = await server(timer, timerBackend, "none", "lone-pine");
   timer.timerReport();
-  assert.equal((await timerBackend.planResize(lone.guest, "linux", size("shared"), [], signal())).gpu?.refusal?.agent, "Not resized: pve cannot change lone-pine's GPU now: it has no GPU helper to give a box a card. Keep its GPU as it is. BB Box changed nothing.");
+  assert.equal((await timerBackend.planResize(lone.guest, "linux", size("shared"), [], signal())).gpu?.refusal?.agent, "Not resized: pve cannot change lone-pine's GPU now: it has no GPU helper to give a box a card. The box keeps its GPU as it is. BB Box changed nothing.");
 });
 
 test("071 unit 9, section 8, desktops: a GPU desktop that loses its card restarts on the CPU's words and keeps no GPU fact, and gets a card again with a restart", async () => {

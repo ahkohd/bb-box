@@ -50,8 +50,8 @@ Get a fresh box for this thread: a Linux or macOS computer for commands, builds,
 | `memory_gib` | integer | no | Memory in GiB, for a custom size: at least 2 for a Linux box. |
 | `disk_gib` | integer | no | Root disk in GiB, for a custom size. Presets keep the kind's own disk. |
 | `wait` | boolean | no | Whether it waits until the box answers, and up to 20 s more while it becomes a BB machine. Defaults to true. |
-| `on` | string or array of string | no | Where the box goes, from box_list: a provider such as Docker on devpc, or a list of them for the first with room among them. Leave it out for the first with room: the providers kept for this thread's project first, then the shared ones. A provider kept for other projects is refused, and so is a provider for a kind it does not make. |
-| `image` | string | no | The image the box starts from, from box_list: a project's image by name, or "standard" for bb-box's own. Leave it out for this project's image for the kind, or the standard one. |
+| `on` | string or array of string | no | Where the box goes, from box_list: a provider such as Docker on devpc, or a list of them for the first with room among them. Left out, the box goes to the first with room: the providers kept for this thread's project first, then the shared ones. A provider kept for other projects is refused, and so is a provider for a kind it does not make. |
+| `image` | string | no | The image the box starts from, from box_list: a project's image by name, or "standard" for bb-box's own. Left out, it is this project's image for the kind, or the standard one. |
 | `device` | string | no | For an ios or android box, the device it boots, from box_list, such as iPhone 18 Pro or Pixel Fold. Defaults to the kind's first. |
 | `slim` | boolean | no | For an ios box: its iOS Simulator runs without the services a device box does not need, such as widgets, Siri, iCloud, Health and Wallet, for about a quarter of the memory and almost no idle CPU. Defaults to true. Set false for an app that uses one of them. |
 | `gpu` | `none`, `shared`, `whole` | no | The box's GPU: none; shared, one card other boxes may share; or whole, a card to itself, on which bb-box places no other box, where its provider has whole cards on. Left out: the kind's GPU when not asked for, which box_list gives; shared for linux-desktop and none for linux unless the user changed it. Only linux and linux-desktop take one, where a provider has cards; box_list says which do, the room on each card, and whether whole cards are on. |
@@ -79,9 +79,9 @@ Control an ios or android box's device, as the panel's toolbar does: Home, Back 
 | `action` | `home`, `back`, `recents`, `lock`, `wake`, `rotate`, `posture`, `appearance`, `text_size`, `location`, `status_bar`, `battery`, `network`, `install`, `switch`, `reboot` | yes | What to do. iOS has no back, recents, posture or network; only foldables take posture. box_status lists the device's actions. |
 | `turn` | `left`, `right` | no | rotate: a quarter turn from where the device is, the way the toolbar's arrows point. |
 | `to` | string or number | no | rotate: upright, turned-left, upside-down, turned-right. posture: closed, half-open, open. appearance: light, dark. text_size: larger, smaller, default, or a step of the platform: an iOS content size from extra-small to accessibility-extra-extra-extra-large, such as accessibility-large, or an Android font scale such as 1.3. status_bar: clean, live. network: online, offline, slow. |
-| `latitude` | number | no | location: with longitude, from -90 to 90. Leave both out to clear the simulated location. |
+| `latitude` | number | no | location: with longitude, from -90 to 90. Without both, it clears the simulated location. |
 | `longitude` | number | no | location: with latitude, from -180 to 180. |
-| `level` | number | no | battery: with charging, a whole number from 0 to 100. Leave both out for the device's own. On iOS only the status bar's picture changes. |
+| `level` | number | no | battery: with charging, a whole number from 0 to 100. Without both, the battery shown is the device's own. On iOS only the status bar's picture changes. |
 | `charging` | boolean | no | battery: with level, whether it charges. |
 | `paths` | array of string | no | install: in the box, as box_copy puts them there. On iOS one .app folder built for the simulator; on Android one .apk, or the split APKs of one app. |
 | `device` | string | no | switch: a model this box offers, from box_list, such as iPhone 17. Each model keeps its own apps and data. |
@@ -179,7 +179,7 @@ Record a desktop box's screen, to show your work in the thread as a short video 
 | `passed` | boolean | no | With result: whether the check passed. |
 | `position` | `top`, `bottom` | no | With start: where step captions usually go. Defaults to "top"; "bottom" when what you check is near the top of the screen. A step moves its captions to the other side when theirs would cover more of what it changes. |
 | `speed` | number or number or number | no | With stop: the clip plays this many times faster. Defaults to 1. |
-| `stills` | `cut`, `keep` | no | With stop: cut each idle stretch to half a second (the default), or keep it. |
+| `stills` | `cut`, `keep` | no | With stop: cut, the default, cuts each idle stretch to half a second, and keep keeps them. |
 | `zoom` | boolean | no | With stop: zoom in gently where you click, drag and type, and out between (the default), or false for the whole screen throughout. |
 | `frame` | boolean | no | With stop: show the screen inset on a plain background with rounded corners (the default), or false for the screen edge to edge. |
 

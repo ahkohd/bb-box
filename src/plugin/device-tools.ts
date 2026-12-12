@@ -57,9 +57,9 @@ export function registerDeviceTools(bb: BbPluginApi, app: BbBox): void {
         .describe(
           `rotate: ${ORIENTATIONS.join(", ")}. posture: closed, half-open, open. appearance: light, dark. text_size: larger, smaller, default, or a step of the platform: an iOS content size from ${IOS_CONTENT_SIZES[0]} to ${IOS_CONTENT_SIZES.at(-1)}, such as accessibility-large, or an Android font scale such as 1.3. status_bar: clean, live. network: online, offline, slow.`,
         ),
-      latitude: z.number().optional().describe("location: with longitude, from -90 to 90. Leave both out to clear the simulated location."),
+      latitude: z.number().optional().describe("location: with longitude, from -90 to 90. Without both, it clears the simulated location."),
       longitude: z.number().optional().describe("location: with latitude, from -180 to 180."),
-      level: z.number().optional().describe("battery: with charging, a whole number from 0 to 100. Leave both out for the device's own. On iOS only the status bar's picture changes."),
+      level: z.number().optional().describe("battery: with charging, a whole number from 0 to 100. Without both, the battery shown is the device's own. On iOS only the status bar's picture changes."),
       charging: z.boolean().optional().describe("battery: with level, whether it charges."),
       paths: z
         .array(z.string().min(1))

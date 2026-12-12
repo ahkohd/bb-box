@@ -1085,8 +1085,9 @@ export class Snapshots {
     if (plan.busy) throw new BoxError("try_again", `${PRODUCT} cannot take a snapshot of box ${box.name} now: ${plan.busy}`);
     if (!plan.take.ok) throw new BoxError("unsupported", `${PRODUCT} cannot take a snapshot of box ${box.name} now: ${plan.take.why ?? `${backend.label} refused it.`}`);
     if (memory && !plan.take.memory) {
-      const said = `${PRODUCT} cannot take a snapshot of box ${box.name} with its memory: ${plan.take.memoryWhy ?? "its backend did not say where the memory would go."}`;
-      throw new BoxError("unsupported", said, `${factsOnly(said)} box_snapshot with memory false takes one of its disk.`);
+      const why = plan.take.memoryWhy ?? "its backend did not say where the memory would go.";
+      const said = `${PRODUCT} cannot take a snapshot of box ${box.name} with its memory: ${why}`;
+      throw new BoxError("unsupported", said, `${factsOnly(`${PRODUCT} cannot take a snapshot of box ${box.name} with its memory: ${plan.take.memoryWhyForAgent ?? why}`)} box_snapshot with memory false takes one of its disk.`);
     }
     return { box: { ...box, guest: box.guest }, backend, offer, plan, memory };
   }

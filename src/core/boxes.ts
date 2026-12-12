@@ -83,6 +83,13 @@ import {
   lostWords,
   placedOnSharedHost,
   noDesktopRefusal,
+  noDesktopRefusalForAgent,
+  grantRefusalForAgent,
+  resizeRefusalForAgent,
+  restartRefusalForAgent,
+  sharedRefusalForAgent,
+  sizeRefusalForAgent,
+  stopRefusalForAgent,
   resizeRefusal,
   restartRefusal,
   sharedHostsOn,
@@ -1200,6 +1207,14 @@ export function describeErrorForAgent(error: unknown, action: string): string {
   return factsOnly(said, `${action} was refused.`);
 }
 
+function memoryFitsWords(room: Pick<Capacity, "hosts">, asking: string, askedMiB: number, hasMiB = 0): string | null {
+  const free = room.hosts.flatMap((host) => host.limits.flatMap((limit) => (limit.resource === "memory" && limit.unit === "MiB" && limit.total !== null ? [{ host: host.host, fitsMiB: hasMiB + limit.total - limit.used - limit.reserve }] : [])));
+  const most = free.reduce<(typeof free)[number] | null>((best, each) => (best && best.fitsMiB >= each.fitsMiB ? best : each), null);
+  if (!most || most.fitsMiB >= askedMiB) return null;
+  const fitsGiB = Math.floor(Math.max(0, most.fitsMiB) / 1024);
+  return `${asking} asks for ${formatMiB(askedMiB)} memory, and ${fitsGiB ? `at most ${fitsGiB} GiB` : "less than 1 GiB"} fits on ${most.host} now.`;
+}
+
 export function errorForAgent(box: Pick<BoxRecord, "error" | "agentError">): string | null {
   const words = box.agentError && box.agentError.of === box.error ? box.agentError.words : box.error;
   return words === null ? null : factsOnly(words, "It failed.");
@@ -1797,13 +1812,13 @@ export class Boxes {
       throw new BoxError("unsupported", `dedicated is only for ios boxes, which may one day share a Mac or VM with other ios boxes. A ${kind} box is a machine of its own already.`);
     }
     if (input.shared !== undefined && !isSlotKind(kind)) throw new BoxError("unsupported", `shared is only for ios and macos boxes, which can be a macOS user on a shared iOS host. A ${kind} box cannot.`);
-    if (input.dedicated === true && input.shared === true) throw new BoxError("unsupported", "Ask for dedicated or shared, not both: dedicated is a VM of its own, shared a macOS user on a host shared with other boxes.");
+    if (input.dedicated === true && input.shared === true) throw new BoxError("unsupported", "Ask for dedicated or shared, not both: dedicated is a VM of its own, shared a macOS user on a host shared with other boxes.", "A box takes dedicated or shared, not both: dedicated is a VM of its own, shared a macOS user on a host shared with other boxes.");
     if (input.shared === true && isSlotKind(kind) && !lendersOf(offers, kind).length) {
-      throw new BoxError("no_capacity", sharedRefusal(kind));
+      throw new BoxError("no_capacity", sharedRefusal(kind), sharedRefusalForAgent(kind));
     }
     if (input.shared === true && impliedOwnVm) throw new BoxError("unsupported", "This box is a VM of its own, as a spare, one of your machines, a box from a build or one with a project's image is, so it cannot be shared.");
-    if (input.shared === true && sizeAsked(input.size)) throw new BoxError("invalid_size", sizeRefusal(kind));
-    if (kind === "ios" && this.sharedHosts().byDefault && lendersOf(offers, "ios").length && input.dedicated !== true && !impliedOwnVm && sizeAsked(input.size)) throw new BoxError("invalid_size", SIZE_NEEDS_DEDICATED);
+    if (input.shared === true && sizeAsked(input.size)) throw new BoxError("invalid_size", sizeRefusal(kind), sizeRefusalForAgent(kind));
+    if (kind === "ios" && this.sharedHosts().byDefault && lendersOf(offers, "ios").length && input.dedicated !== true && !impliedOwnVm && sizeAsked(input.size)) throw new BoxError("invalid_size", SIZE_NEEDS_DEDICATED, sizeRefusalForAgent("ios"));
   }
 
   #slotByDefault(input: { readonly dedicated?: boolean; readonly shared?: boolean; readonly size?: SizeRequest; readonly slim?: boolean }, kind: string, impliedOwnVm: boolean, offers: readonly OfferedKind[]): boolean {
@@ -2896,7 +2911,8 @@ export class Boxes {
     const why = gpu === "none" ? `${kind} boxes from ${providers} always have a GPU` : shared ? `${providers} ${gives} ${kind} boxes a shared GPU, not a whole card` : `${providers} ${gives} ${kind} boxes no GPU`;
     const instead = gpu === "none" ? (kind === "linux-desktop" ? "Ask for linux-desktop-cpu for a desktop drawn by the CPU" : "Leave gpu out") : shared ? "Ask for gpu shared" : asked ? "Ask for gpu none" : `Ask for gpu none, or for another kind`;
     const setting = fromSetting ? `, the GPU the user set for ${kind} boxes that do not ask for one` : "";
-    if (forAgent) throw new BoxError("unsupported", `Not made: no provider here gives ${kind} boxes ${gpuPartWords(gpu)}${setting}: ${why}. ${instead}. ${PRODUCT} changed nothing.`);
+    const fact = gpu === "none" ? (kind === "linux-desktop" ? "A linux-desktop-cpu box has a desktop drawn by the CPU" : `Without gpu, a ${kind} box gets the GPU its kind has when not asked for`) : shared ? "A box with gpu shared shares a card with other boxes" : "A box with gpu none has no GPU";
+    if (forAgent) throw new BoxError("unsupported", `Not made: no provider here gives ${kind} boxes ${gpuPartWords(gpu)}${setting}: ${why}. ${fact}. ${PRODUCT} changed nothing.`);
     const change = fromSetting ? `, or change ${kind}'s GPU when not asked for in BB Box's settings, or with bb box kind set ${kind} --gpu <none|shared|whole>` : "";
     throw new BoxError("unsupported", `No provider gives ${kind} boxes ${gpuPartWords(gpu)}${fromSetting ? `, ${kind}'s GPU when not asked for in BB Box's settings` : ""}: ${why}. ${instead}${change}.`);
   }
@@ -3016,7 +3032,9 @@ export class Boxes {
       try {
         const capacity = await candidate.backend.capacity(candidate.kind.id, { ...size, gpu: gpuFor(candidate.kind) }, pending, undefined, threadId === null ? undefined : { threadId });
         if (!capacity.ok) {
-          reasons.push((forAgent ? capacity.agentMessage : null) ?? capacity.message ?? `${candidate.backend.label} has no room.`);
+          const said = (forAgent ? capacity.agentMessage : null) ?? capacity.message ?? `${candidate.backend.label} has no room.`;
+          const fits = forAgent ? memoryFitsWords(capacity, "The box", size.memoryMiB) : null;
+          reasons.push(fits ? `${said} ${fits}` : said);
           if (capacity.largestItHolds) tooLarge++;
           else full.push(candidate.backend.id);
           continue;
@@ -3771,7 +3789,7 @@ export class Boxes {
   }
 
   #stopStart(box: BoxRecord, hostRestart = false): { stop: NonNullable<Backend["stop"]>; start: NonNullable<Backend["start"]> } {
-    if (inSlot(box) && !hostRestart) throw new BoxError("unsupported", stopRefusal(box.kind));
+    if (inSlot(box) && !hostRestart) throw new BoxError("unsupported", stopRefusal(box.kind), stopRefusalForAgent(box.kind));
     const backend = this.#backend(box);
     if (!backend.stop || !backend.start) {
       throw new BoxError("unsupported", `${box.backendLabel} cannot stop and start its boxes, so box ${box.name} keeps running until it is released.`);
@@ -3962,7 +3980,7 @@ export class Boxes {
     queued: boolean,
   ): Promise<ResizeAnswer> {
     if (!ownedByThread(box.threadId) && box.threadId !== OPERATOR) throw new BoxError("unsupported", `Box ${box.name} is a spare, which takes its size when it is claimed.`);
-    if (inSlot(box)) throw new BoxError("unsupported", options.restart ? restartRefusal(box.kind) : resizeRefusal(box.kind));
+    if (inSlot(box)) throw new BoxError("unsupported", options.restart ? restartRefusal(box.kind) : resizeRefusal(box.kind), options.restart ? restartRefusalForAgent(box.kind) : resizeRefusalForAgent(box.kind));
     const backend = this.#deps.backends.get(box.backend);
     const resizingOfBox = backend?.resizing?.(box.kind) ?? null;
     if (!backend?.planResize || !backend.resize || !resizingOfBox || (resizingOfBox.cores === "no" && resizingOfBox.memory === "no" && resizingOfBox.disk === "no")) {
@@ -4029,7 +4047,11 @@ export class Boxes {
       const shrinking = plan.parts.find((part) => part.part === "memory" && part.way === "live" && part.from !== null && part.to < part.from);
       if (shrinking && current.state === "ready") await this.#roomToShrink(current, to.memoryMiB, options.signal);
       if (options.check) return { box: current, from, to, plan, changed: false, ...told };
-      if (!plan.room.ok) throw new BoxError(plan.room.largestItHolds ? "invalid_size" : "no_capacity", plan.room.message ?? `${current.backendLabel} has no room for box ${current.name} to grow.`, plan.room.agentMessage ?? null);
+      if (!plan.room.ok) {
+        const said = plan.room.message ?? `${current.backendLabel} has no room for box ${current.name} to grow.`;
+        const fits = memoryFitsWords(plan.room, "The resize", to.memoryMiB, from.memoryMiB);
+        throw new BoxError(plan.room.largestItHolds ? "invalid_size" : "no_capacity", said, fits ? `${plan.room.agentMessage ?? said} ${fits}` : (plan.room.agentMessage ?? null));
+      }
       const gpuRestarts = gpuChanges && plan.gpu?.way === "restart";
       const restart = plan.parts.some((part) => part.way === "restart") || gpuRestarts;
       if (restart && !options.restart) {
@@ -4782,7 +4804,7 @@ export class Boxes {
   /** Grants a program in a ready box macOS permissions (058). */
   async grant(threadId: string, ref: string, request: GrantRequest, signal?: AbortSignal): Promise<{ box: BoxRecord; answer: GrantAnswer }> {
     const box = await this.get(threadId, ref);
-    if (inSlot(box)) throw new BoxError("unsupported", grantRefusal(box.kind));
+    if (inSlot(box)) throw new BoxError("unsupported", grantRefusal(box.kind), grantRefusalForAgent(box.kind));
     const backend = this.#backend(box);
     if (!backend.grant) throw new BoxError("unsupported", `${box.backendLabel} cannot grant macOS permissions: only macOS boxes on Tart and Namespace, and Macs of the SSH host pool with SIP off, can.`);
     this.#require(box, "ready");
@@ -4884,7 +4906,7 @@ export class Boxes {
     const box = options.waitForEnrolment === false ? found : await this.enrolled(found, options.signal);
     const capabilities = box.capabilities;
     if (options.session === "desktop" && !desktopDisplays(capabilities.displays).length) {
-      throw new BoxError("unsupported", inSlot(box) ? noDesktopRefusal(box.name, box.kind) : `Box ${box.name} has no desktop. Run the command without session "desktop", or use a desktop box.`);
+      throw new BoxError("unsupported", inSlot(box) ? noDesktopRefusal(box.name, box.kind) : `Box ${box.name} has no desktop. Run the command without session "desktop", or use a desktop box.`, inSlot(box) ? noDesktopRefusalForAgent(box.name, box.kind) : null);
     }
     // A transport that already runs commands in the desktop session needs no wrapper.
     const session = options.session === "desktop" && !capabilities.command?.inDesktopSession ? "desktop" : "default";

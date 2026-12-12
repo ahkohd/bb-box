@@ -331,9 +331,9 @@ export interface Instead {
 }
 
 export function insteadOf(part: CardPart, what: BoxWhat): Instead {
-  if (part === "whole") return { person: "Release a box on one of the cards, or ask for gpu shared.", agent: "ask for gpu shared" };
-  if (what === "desktop") return { person: "Release a box on a card, ask for a linux-desktop-cpu box, or raise the boxes per card in BB Box's Docker settings.", agent: "ask for a linux-desktop-cpu box" };
-  return { person: "Release a box on a card, ask for gpu none, or raise the boxes per card in BB Box's Docker settings.", agent: "ask for gpu none" };
+  if (part === "whole") return { person: "Release a box on one of the cards, or ask for gpu shared.", agent: "a box with gpu shared shares a card with other boxes" };
+  if (what === "desktop") return { person: "Release a box on a card, ask for a linux-desktop-cpu box, or raise the boxes per card in BB Box's Docker settings.", agent: "a linux-desktop-cpu box has a desktop drawn by the CPU" };
+  return { person: "Release a box on a card, ask for gpu none, or raise the boxes per card in BB Box's Docker settings.", agent: "a box with gpu none has no GPU" };
 }
 
 export function placementRefusal(host: string, part: CardPart, what: BoxWhat, blocks: readonly CardBlock[], titles: ThreadTitles, threadId: string | null): GpuRefusal {
@@ -349,7 +349,7 @@ export function placementRefusal(host: string, part: CardPart, what: BoxWhat, bl
 
 export function noCardsRefusal(host: string, why: string, what: BoxWhat): GpuRefusal {
   const person = what === "desktop" ? "or ask for a linux-desktop-cpu box" : "or ask for gpu none";
-  const agent = what === "desktop" ? "Ask for a linux-desktop-cpu box" : "Ask for gpu none";
+  const agent = what === "desktop" ? "A linux-desktop-cpu box has a desktop drawn by the CPU" : "A box with gpu none has no GPU";
   return {
     person: `${capitalised(host)} cannot give a box a GPU now: ${why}. Install the NVIDIA Container Toolkit and generate its CDI spec (setup/docker/README.md), ${person}.`,
     agent: `Not made: ${host} cannot give a box a GPU now: ${why}. ${agent}. ${PRODUCT} changed nothing.`,

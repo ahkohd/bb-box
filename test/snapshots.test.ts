@@ -919,16 +919,17 @@ test("a memory take checks and reserves the storage Proxmox saves the memory on,
   );
 });
 
-test("a memory take refused for where the memory would go tells an agent the take that works, and people the backend's whole step (126)", async () => {
+test("a memory take refused for where the memory would go tells an agent the backend's facts and the take that works, and people the backend's whole step (126)", async () => {
   const state = world();
   const box = await readyBox(state);
   state.provider.memoryStorage = null;
   state.provider.memoryWhy = "Proxmox would save its memory on one of a, b, and BB Box cannot tell which. Set vmstatestorage on the VM, or take one without memory.";
+  state.provider.memoryWhyForAgent = "Proxmox would save its memory on one of a, b, and BB Box cannot tell which.";
   const refused = await rejection(state.snapshots.take(COMMAND, box, standing(box), { memory: true }));
   assert.equal(refused.message, `BB Box cannot take a snapshot of box ${box.name} with its memory: ${state.provider.memoryWhy}`);
   assert.equal(
     describeErrorForAgent(refused, "Taking a snapshot"),
-    `BB Box cannot take a snapshot of box ${box.name} with its memory: Proxmox would save its memory on one of a, b, and BB Box cannot tell which. Set vmstatestorage on the VM. box_snapshot with memory false takes one of its disk.`,
+    `BB Box cannot take a snapshot of box ${box.name} with its memory: Proxmox would save its memory on one of a, b, and BB Box cannot tell which. box_snapshot with memory false takes one of its disk.`,
   );
 });
 

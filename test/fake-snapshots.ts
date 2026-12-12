@@ -112,6 +112,7 @@ export class FakeSnapshots {
   storageKey = "fake:fast";
   memoryStorage: SnapshotStorage | null = null;
   memoryWhy: string | null = null;
+  memoryWhyForAgent: string | null = null;
   locked: SnapshotPlan["locked"] = null;
   busy: string | null = null;
   takeWhy: string | null = null;
@@ -201,6 +202,7 @@ export class FakeSnapshots {
         pause: this.pause,
         memory: this.memoryWhy ? null : { storage: this.memoryStorage ?? this.storage(), addsBytes: (4096 * 2 + 500) * MiB, pause: this.memoryPause },
         memoryWhy: this.memoryWhy,
+        memoryWhyForAgent: this.memoryWhyForAgent,
       },
       restore: {
         way: this.restoreWay,
