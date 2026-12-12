@@ -1017,13 +1017,18 @@ test("backend set --field kinds= sets the kinds a backend offers, refuses one it
   assert.equal(refused.exitCode, 1);
   assert.match(`${refused.stdout ?? ""}${refused.stderr ?? ""}`, /Fake host cannot offer macos boxes\. Fake host can offer linux, linux-desktop\./);
   assert.deepEqual(document().backends.find((backend) => backend.id === "fake")!.kinds, ["linux-desktop"], "a refusal changes nothing");
+  const unknown = await cli(["backend", "set", "fake", "--field", "kinds=macOS,linux,Androd"]);
+  assert.equal(unknown.exitCode, 1);
+  assert.match(`${unknown.stdout ?? ""}${unknown.stderr ?? ""}`, /There is no kind "macOS"\. Fake host can offer linux, linux-desktop\.[\s\S]*There is no kind "Androd"\./);
 
   assert.match((await cli(["backend", "list"])).stdout ?? "", /fake \(Fake host[^\n]*offers linux-desktop \(set in its kinds field\)/);
-  assert.match((await cli(["backend", "fields", "fake"])).stdout ?? "", /\n  kinds \(kinds, separated by commas\) \[kinds\]: Kinds it offers\. Of linux, linux-desktop; another backend makes the rest\. Now: linux-desktop\./);
+  assert.match((await cli(["backend", "fields", "fake"])).stdout ?? "", /\n  kinds \(kinds, separated by commas\) \[kinds\]: Kinds it offers\. It can offer linux, linux-desktop\. Other kinds come from the next backend that offers them\. Now: linux-desktop\./);
   const kinds = (await cli(["kinds", "--thread", THREAD])).stdout ?? "";
   assert.match(kinds, /\nfake offers linux-desktop \(set in its kinds field\)\.\n/);
   assert.ok(!kinds.split("\n").some((line) => line.startsWith("linux:")), "linux is not offered by the backend that does not offer it");
-  assert.match((await cli(["doctor"])).stdout ?? "", /fake offers linux-desktop \(set in its kinds field\)\. Other kinds come from the next backend that offers them\./);
+  const doctor = (await cli(["doctor"])).stdout ?? "";
+  assert.match(doctor, /fake offers linux-desktop \(set in its kinds field\)\. Other kinds come from the next backend that offers them\./);
+  assert.match(doctor, /\nKinds: The backends that offer only some kinds, and whether backends that offer the same kind agree on it\.\n/);
   const listed = await tool("box_list", {});
   assert.match(listed, /\n\nProviders that make only some kinds:\n- [^\n]+ makes only linux-desktop boxes\./);
   assert.doesNotMatch(listed, /kinds field|--field/, "an agent reads what the provider makes, not how to change it");

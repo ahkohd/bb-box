@@ -364,7 +364,7 @@ export function fieldLine(field: FieldView, value: unknown, replaced?: unknown):
 
 function kindsFieldLine(driver: DriverView, backend: BackendConfig | null): string {
   const now = backend?.kinds?.length ? backend.kinds.join(", ") : "unset, so every kind it can";
-  return `  ${KINDS_FIELD} (kinds, separated by commas) [kinds]: Kinds it offers. Of ${driver.offerable.join(", ")}; another backend makes the rest. Now: ${now}.`;
+  return `  ${KINDS_FIELD} (kinds, separated by commas) [kinds]: Kinds it offers. It can offer ${driver.offerable.join(", ")}. Other kinds come from the next backend that offers them. Now: ${now}.`;
 }
 
 function backendLine(state: ConfigState, id: string): string {

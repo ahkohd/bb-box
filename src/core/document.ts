@@ -956,7 +956,7 @@ function readBackendKinds(path: string, value: unknown, driver: BackendDriver<an
   for (const kind of kinds) {
     if (isEarlierKindId(kind)) problem(path, earlierWords(kind));
     else if (KIND_INFO[kind] && !offerable.includes(kind)) problem(path, `${driver.label} cannot offer ${kind} boxes. ${canOffer}`);
-    else if (!offerable.includes(kind)) problem(path, `There is no kind "${kind}". ${canOffer}`, unnamedValue(path, `One of the kinds given is not a kind. ${canOffer}`));
+    else if (!offerable.includes(kind)) problem(path, `There is no kind "${kind}". ${canOffer}`);
   }
   return kinds;
 }
