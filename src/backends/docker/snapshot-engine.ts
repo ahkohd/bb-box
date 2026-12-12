@@ -330,7 +330,7 @@ export class DockerSnapshotEngine {
       committed = true;
     } catch (error) {
       await this.#context.storage.set(this.#key(take.id), { ...state, phase: "failed" });
-      throw error;
+      throw signal?.aborted ? error : new SnapshotFailed(error instanceof Error ? error.message : String(error));
     } finally {
       this.#active.delete(take.id);
       if (pausedAt !== null) {
