@@ -532,7 +532,11 @@ function seconds(ms: number): string {
 export function boxLine(box: BoxRecord): string {
   const size = sizeWords(box);
   const parts = [`${box.name}: ${box.kindLabel} (${box.kind}${holdsCard(recordedGpu(box)) ? `, GPU ${recordedGpu(box)}` : ""}${size ? `, ${size}` : ""}), ${STATE_WORDS[box.state]}`];
-  if (box.state === "ready" && box.timings.total !== undefined) parts.push(`ready in ${seconds(box.timings.total)}`);
+  if (box.state === "ready") {
+    const lastStart = box.timings[`${START}total`];
+    if (lastStart !== undefined) parts.push(`ready in ${seconds(lastStart)} at its last start`);
+    else if (box.timings.total !== undefined) parts.push(`ready in ${seconds(box.timings.total)}`);
+  }
   if (box.role === "machine") parts.push("this thread's machine");
   else if (box.enrol.state === "enrolled") parts.push(`enrolled as a BB machine${box.timings.enrol !== undefined ? ` in ${seconds(box.timings.enrol)}` : ""}`);
   const model = box.device?.model ?? box.askedDevice;

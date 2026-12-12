@@ -1426,6 +1426,19 @@ test("stop and start, and a stopped box says so instead of timing out", async ()
   assert.match(boxDetail(again), /\nLast start: resume 0\.3 s, total [^\n]+$/);
 });
 
+test("the box list gives a box started once its acquire's time, and a box started again its last start's time (#1538)", async () => {
+  const world = setup();
+  const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" }));
+  const once = await world.boxes.update(box, () => ({ timings: { ...box.timings, total: 900 } }));
+  assert.match(boxLine(once!), /, ready; ready in 0\.9 s(;|$)/);
+  await world.boxes.stop(THREAD, box.name);
+  await world.boxes.start(THREAD, box.name);
+  const again = await world.boxes.update(box, ({ timings }) => ({ timings: { ...timings, "start.total": 15_000 } }));
+  assert.equal(again!.timings.total, 900, "the acquire's time is kept");
+  assert.match(boxLine(again!), /, ready; ready in 15\.0 s at its last start(;|$)/);
+  assert.doesNotMatch(boxLine(again!), /0\.9 s/);
+});
+
 test("the facts a start finds replace the box's, so its status says what it has now (#597)", async () => {
   const world = setup();
   const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" }));
