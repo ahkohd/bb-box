@@ -130,5 +130,6 @@ which records still stand as written. The current design as a whole is in
 | [123](123-hetzner-cloud-backs-off-at-the-account-limit-and-builds-host-images-only-when-wanted.md) | Hetzner Cloud backs off at the account's limit and builds host images only when wanted | Accepted; extends 055 |
 | [124](124-existing-boxes-move-their-harness-clis-in-place-when-a-person-asks.md) | Existing boxes move their harness CLIs in place when a person asks | Accepted; extends 113; extended by 125; [results](124-results.md) |
 | [125](125-the-box-users-npm-global-packages-have-a-folder-of-their-own.md) | The box user's npm global packages have a folder of their own | Accepted; partly supersedes 113; extends 124; [results](125-results.md) |
-| [126](126-what-an-agent-reads-states-facts-and-pointers-not-advice.md) | What an agent reads states facts and pointers, not advice | Accepted; extends 119; partly supersedes 070 |
+| [126](126-what-an-agent-reads-states-facts-and-pointers-not-advice.md) | What an agent reads states facts and pointers, not advice | Accepted; extends 119; partly supersedes 070; partly superseded by 128, on the steps `factsOnly` keeps |
 | [127](127-box-stats-count-a-transfer-for-its-giver-and-fill-an-os-only-from-what-is-declared.md) | Box stats count a transfer for its giver, and fill an OS only from what is recorded or declared | Accepted; extends 115 |
+| [128](128-what-an-agent-reads-keeps-no-imperative-step.md) | What an agent reads keeps no imperative step | Accepted; partly supersedes 126 |
