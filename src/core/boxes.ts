@@ -1365,8 +1365,21 @@ function namesWithoutTrailingBrackets(name: string): string[] {
   return names;
 }
 
-function backendsOffWords(off: readonly Backend[]): string {
-  return `Every backend that is set up is off, so there are no boxes to acquire: ${off.map((backend) => `${backend.label} (${backend.id})`).join(", ")}. With the user's go-ahead, bb box backend set <id> --on turns one on; or the user turns one on in ${PRODUCT}'s settings.`;
+function backendNames(backends: readonly Backend[]): string {
+  return backends.map((backend) => `${backend.label} (${backend.id})`).join(", ");
+}
+
+function noBackendWords(none: string): string {
+  return `No backend is set up, so there are no ${none}. With the user's go-ahead, bb box setup docker sets up Docker on the machine that runs BB, as the Box panel's first run does; or the user sets a backend up in ${PRODUCT}'s settings.`;
+}
+
+function backendsOffWords(off: readonly Backend[], none: string): string {
+  return `Every backend this thread can use is off, so there are no ${none}: ${backendNames(off)}. With the user's go-ahead, bb box backend set <id> --on turns one on; or the user turns one on in ${PRODUCT}'s settings.`;
+}
+
+function kindsOffWords(on: readonly Backend[], off: readonly Backend[], none: string): string {
+  const alsoOff = off.length ? `, and ${backendNames(off)} ${off.length === 1 ? "is" : "are"} off` : "";
+  return `Every kind that ${backendNames(on)} ${on.length === 1 ? "offers" : "offer"} is off${alsoOff}, so there are no ${none}. With the user's go-ahead, bb box kind set <kind> --on turns a kind on; or the user turns one on in ${PRODUCT}'s settings.`;
 }
 
 function withheldRefusal(kind: string, withheld: readonly WithheldOffer[], providerName: (backend: Backend) => string): BoxError {
@@ -1783,9 +1796,14 @@ export class Boxes {
     return withheld.filter((offer) => this.serves(offer.backend.id, audience));
   }
 
-  #backendsOff(): Backend[] {
-    const on = this.#deps.backends.on?.();
-    return on ? this.#deps.backends.active().filter((backend) => !on.includes(backend)) : [];
+  noKindsWords(audience: Audience, none: string): string {
+    const built = this.#deps.backends.active();
+    const serving = built.filter((backend) => this.serves(backend.id, audience));
+    if (!serving.length) return built.length ? NONE_SERVES_THREAD : noBackendWords(none);
+    const on = this.#deps.backends.on?.() ?? serving;
+    const servingOn = serving.filter((backend) => on.includes(backend));
+    const servingOff = serving.filter((backend) => !on.includes(backend));
+    return servingOn.length ? kindsOffWords(servingOn, servingOff, none) : backendsOffWords(servingOff, none);
   }
 
   #askedDevice(name: string | undefined, kind: string, platform: DevicePlatform | null, offers: readonly OfferedKind[]): ModelName | null {
@@ -1931,16 +1949,7 @@ export class Boxes {
     if (!ofKind.length) {
       const kinds = this.kinds(audience).map((kind) => kind.id);
       if (platform && kinds.length) throw new BoxError("unknown_kind", `No backend offers ${wanted} boxes (${KIND_INFO[wanted]?.label ?? wanted}) now. The kinds you can acquire are: ${kinds.join(", ")}.`);
-      if (!kinds.length && this.kinds(EVERYONE).length) throw new BoxError("unknown_kind", NONE_SERVES_THREAD);
-      const off = this.#backendsOff();
-      throw new BoxError(
-        "unknown_kind",
-        kinds.length
-          ? `There is no "${input.kind}" kind. The kinds are: ${kinds.join(", ")}.`
-          : off.length
-            ? backendsOffWords(off)
-            : "No backend is set up, so there are no boxes to acquire. With the user's go-ahead, bb box setup docker sets up Docker on the machine that runs BB, as the Box panel's first run does; or the user sets a backend up in BB Box's settings.",
-      );
+      throw new BoxError("unknown_kind", kinds.length ? `There is no "${input.kind}" kind. The kinds are: ${kinds.join(", ")}.` : this.noKindsWords(audience, "boxes to acquire"));
     }
     if (!everywhere.length) {
       const lacking = features.map(featureWord).join(" or ");

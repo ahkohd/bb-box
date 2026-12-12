@@ -3901,7 +3901,20 @@ test("with no backend on, the plugin asks for its settings, and a saved configur
   assert.equal((off as { ok: boolean }).ok, true);
   const refusedOff = await tool("box_acquire", {});
   assert.ok(isError(refusedOff));
-  assert.equal(text(refusedOff), "Every backend that is set up is off, so there are no boxes to acquire: Fake host (fake). With the user's go-ahead, bb box backend set <id> --on turns one on; or the user turns one on in BB Box's settings.");
+  assert.equal(text(refusedOff), "Every backend this thread can use is off, so there are no boxes to acquire: Fake host (fake). With the user's go-ahead, bb box backend set <id> --on turns one on; or the user turns one on in BB Box's settings.");
+  assert.match(text(await tool("box_list", {})), /\n\nEvery backend this thread can use is off, so there are no kinds: Fake host \(fake\)\. With the user's go-ahead, bb box backend set <id> --on turns one on; or the user turns one on in BB Box's settings\.\n\nNext:/);
+
+  const elsewhere = await harness.behavior.callRpc("config.apply", { draft: { backends: [{ id: "fake", type: "fake", enabled: false, projects: ["prj_other"] }] }, revision: app.configuration.document.revision });
+  assert.equal((elsewhere as { ok: boolean }).ok, true);
+  for (const said of [text(await tool("box_acquire", {})), text(await tool("box_list", {}))]) {
+    assert.match(said, /Every backend here is kept for certain projects, and none for this thread's, so it has no kinds to acquire\./);
+    assert.doesNotMatch(said, /Fake host|\(fake\)|is off/, "another project's backend is not named");
+  }
+
+  const kindsOff = await harness.behavior.callRpc("config.apply", { draft: { kinds: { "linux-desktop": { enabled: false } }, backends: [{ id: "fake", type: "fake", enabled: true, kinds: ["linux-desktop"] }] }, revision: app.configuration.document.revision });
+  assert.equal((kindsOff as { ok: boolean }).ok, true, JSON.stringify(kindsOff));
+  assert.equal(text(await tool("box_acquire", { kind: "linux" })), "Every kind that Fake host (fake) offers is off, so there are no boxes to acquire. With the user's go-ahead, bb box kind set <kind> --on turns a kind on; or the user turns one on in BB Box's settings.");
+  assert.match(text(await tool("box_list", {})), /\n\nEvery kind that Fake host \(fake\) offers is off, so there are no kinds\. /);
 
   const { revision } = app.configuration.document;
   const applied = await harness.behavior.callRpc("config.apply", { draft: { backends: [{ id: "fake", type: "fake", enabled: true }] }, revision });

@@ -11,7 +11,6 @@ import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { z } from "zod";
 import { ONLY_THE_USER_RELEASES, ONLY_THE_USER_RELEASES_USERS_MACHINE, BoxError, ChangedHands, OPERATOR, SPARES, USERS_MACHINE_WARNING, describeErrorForAgent, errorForAgent, isAcquiring, usersMachineRefusal, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
-import { NONE_SERVES_THREAD } from "../core/reserved.ts";
 import { kindsSetForAgent } from "../core/backend-kinds.ts";
 import { boxFileSum, readStream, settlePart, writePart, type FileSum } from "../core/copy.ts";
 import { SCAN_SCRIPT, draftImage } from "../core/draft.ts";
@@ -769,9 +768,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         lines.push(
           kinds.length
             ? `Kinds:\n${kinds.map((kind) => `- ${kind.id}: ${kind.label}${kind.gpu ? " (GPU)" : ""}. ${kind.description} Sizes: ${kindSizesText(kind)}. ${[adminText(kind), dockerText(kind), kindResizeText(kind), kindSnapshotText(kind)].filter(Boolean).join(" ")} On: ${offersText(kind)}.${placementText(kind)}${devicesText(kind)}${gpuRoomText(kind, kinds)}${gpuPartsText(kind)}${cardReachText(kind)}${imagesText(images, kind.id)}`).join("\n")}`
-            : boxes.kinds().length
-              ? NONE_SERVES_THREAD
-              : "No backend is set up, so there are no kinds. With the user's go-ahead, bb box setup docker sets up Docker on the machine that runs BB, as the Box panel's first run does; or the user sets a backend up in BB Box's settings.",
+            : boxes.noKindsWords(audience, "kinds"),
         );
         const kindsSet = app.kindsSet(audience);
         if (kindsSet.length) lines.push(`Providers that make only some kinds:\n${kindsSet.map((backend) => `- ${kindsSetForAgent(backend.name, backend.kinds)}`).join("\n")}`);
