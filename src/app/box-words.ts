@@ -128,11 +128,18 @@ export interface ReleaseFailure {
   readonly words: string;
 }
 
+const RELEASE_DID_NOT_FINISH = "Release did not finish";
+
+function withoutReleaseTitle(words: string): string {
+  const title = `${RELEASE_DID_NOT_FINISH}: `;
+  return words.startsWith(title) ? words.slice(title.length) : words;
+}
+
 export function releaseFailure(box: Pick<BoxView, "state" | "log" | "error">): ReleaseFailure | null {
   if (box.state !== "releasing") return null;
   const failed = box.log?.lastFailed;
-  if (failed?.operation === "release") return { at: failed.at, words: failed.words ?? box.error ?? "" };
-  return box.error ? { at: null, words: box.error } : null;
+  if (failed?.operation === "release") return { at: failed.at, words: withoutReleaseTitle(failed.words ?? box.error ?? "") };
+  return box.error ? { at: null, words: withoutReleaseTitle(box.error) } : null;
 }
 
 export function releaseUnfinished(box: Pick<BoxView, "state" | "log" | "error">): boolean {
@@ -186,7 +193,7 @@ function lastSeen(box: BoxView, at: number | null, now: number): string {
 
 export function headline(box: BoxView, now: number, titles: ThreadTitles): Headline {
   const release = releaseFailure(box);
-  if (release) return { tone: "bad", words: "Release did not finish", detail: release.at !== null ? [ago(release.at, now)] : [] };
+  if (release) return { tone: "bad", words: RELEASE_DID_NOT_FINISH, detail: release.at !== null ? [ago(release.at, now)] : [] };
   if ((box.reach?.is === "not-in-settings" || box.reach?.is === "backend-silent") && box.state !== "releasing") return { tone: "warn", words: "Not checked", detail: [lastSeen(box, box.reach.lastAnswered, now)] };
   const silent = notAnswering(box);
   if (silent) return { tone: "warn", words: "Not answering", detail: [silent.lastAnswered !== null ? lastSeen(box, silent.lastAnswered, now) : `since ${clock(silent.since)}`] };
@@ -215,7 +222,7 @@ export function headline(box: BoxView, now: number, titles: ThreadTitles): Headl
   }
 }
 
-const OPERATION_TITLES: Readonly<Record<LastFailed["operation"], string>> = { stop: "Stop failed", start: "Start failed", resize: "Resize failed", release: "Release did not finish" };
+const OPERATION_TITLES: Readonly<Record<LastFailed["operation"], string>> = { stop: "Stop failed", start: "Start failed", resize: "Resize failed", release: RELEASE_DID_NOT_FINISH };
 
 export function observedWords(observed: Observation | null, operation: LastFailed["operation"] = "stop"): string {
   if (!observed || observed.state === "unknown") return `${PRODUCT} could not confirm its state.`;

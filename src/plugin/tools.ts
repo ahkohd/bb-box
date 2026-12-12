@@ -100,8 +100,10 @@ function withHint(said: string, hint: string): string {
   return `${said}${hint === NO_HINT || refusalTakesNoHint(said) ? "" : next(hint)}`;
 }
 
-export function failure(error: unknown, action: string): PluginAgentToolResult {
-  const hint = error instanceof BoxError ? (HINTS[error.code] ?? NO_HINT) : "box_status gives the box's state.";
+const ACQUIRE_HINTS: Partial<Record<BoxErrorCode, string>> = { unsupported: HINTS.unknown_kind! };
+
+export function failure(error: unknown, action: string, hints: Partial<Record<BoxErrorCode, string>> = {}): PluginAgentToolResult {
+  const hint = error instanceof BoxError ? (hints[error.code] ?? HINTS[error.code] ?? NO_HINT) : "box_status gives the box's state.";
   return { content: [{ type: "text", text: agentErrorText(error, action, hint) }], isError: true };
 }
 
@@ -741,7 +743,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const booted = await deviceBooted(app, enrolled, signal);
         return `${boxDetail(enrolled, app.control(enrolled))}${deviceText(app, enrolled)}${spareRestoreWords(enrolled)}${booted}${next(...using(enrolled))}`;
       } catch (error) {
-        return failure(error, "Acquiring a box");
+        return failure(error, "Acquiring a box", ACQUIRE_HINTS);
       }
     },
   });

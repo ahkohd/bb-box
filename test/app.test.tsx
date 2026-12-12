@@ -16,7 +16,7 @@ import type { ApplyResult, BoxEntry, BulkCheck, MonitorReach, MonitorSnapshot, B
 import type { BoxEvent, EndedBox } from "../src/core/box-log.ts";
 import type { Busy } from "../src/monitor/busy.ts";
 import { busyNow, busyUntil, rowLine, rowReasons, rowWords } from "../src/app/row-line.ts";
-import { busyWords } from "../src/app/box-words.ts";
+import { busyWords, failedNotice } from "../src/app/box-words.ts";
 import { deadWords } from "../src/app/dead-boxes.tsx";
 import type { ConfigDocument, Problem, SaveReceipt } from "../src/core/document.ts";
 import type { BackendView, BoxView, DoctorView, KindView, ProviderProfile } from "../src/plugin/views.ts";
@@ -11630,6 +11630,17 @@ function busyFor(reason: Busy["reason"], value: number | null, minutes: number, 
 function shownBusy(reason: Busy["reason"], value: number | null, minutes: number): Busy {
   return busyUntil(busyFor(reason, value, minutes), Date.now())!;
 }
+
+test("a release that did not finish says Release did not finish once, though its error starts with those words (#1607)", () => {
+  const now = Date.now();
+  const words = 'Release did not finish: BB Box could not copy "kept one", which you kept.';
+  const failed = { operation: "release" as const, at: now - MIN, words, observed: null, parts: [] };
+  const logged = box({ state: "releasing", error: `${words} BB Box tries again in a few minutes.`, log: { lastStart: null, lastStop: null, lastFailed: failed } });
+  expect(rowReasons(rowLine(logged, { now }))).toEqual(['Release did not finish: BB Box could not copy "kept one", which you kept.']);
+  expect(failedNotice(logged, now)?.words).toBe('BB Box could not copy "kept one", which you kept.');
+  const unlogged = box({ state: "releasing", error: `${words} BB Box tries again in a few minutes.`, log: null });
+  expect(rowReasons(rowLine(unlogged, { now }))).toEqual(['Release did not finish: BB Box could not copy "kept one", which you kept. BB Box tries again in a few minutes.']);
+});
 
 test("a row's second line says how the box is now: the state, what needs attention in its order, how long, then cores and memory (069 unit 4)", () => {
   const now = Date.now();

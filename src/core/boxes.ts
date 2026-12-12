@@ -897,6 +897,8 @@ const RELEASE_AND_ACQUIRE = "Release it and acquire another.";
 
 const RELEASE_REMOVES_IT = "box_release removes it.";
 
+const RELEASING_BOX_STATE = "box_status gives its state.";
+
 const FROM_THE_USERS_MACHINES = [
   USERS_MACHINE_WARNING,
   `It is also released, disk and all, when this thread is archived or deleted.`,
@@ -1363,6 +1365,10 @@ function namesWithoutTrailingBrackets(name: string): string[] {
   return names;
 }
 
+function backendsOffWords(off: readonly Backend[]): string {
+  return `Every backend that is set up is off, so there are no boxes to acquire: ${off.map((backend) => `${backend.label} (${backend.id})`).join(", ")}. With the user's go-ahead, bb box backend set <id> --on turns one on; or the user turns one on in ${PRODUCT}'s settings.`;
+}
+
 function withheldRefusal(kind: string, withheld: readonly WithheldOffer[], providerName: (backend: Backend) => string): BoxError {
   const reasons = withheld.map((offer) => `${providerName(offer.backend)} offers them, but not now: ${offer.why}`);
   const passing = withheld.some((offer) => offer.passing);
@@ -1777,6 +1783,11 @@ export class Boxes {
     return withheld.filter((offer) => this.serves(offer.backend.id, audience));
   }
 
+  #backendsOff(): Backend[] {
+    const on = this.#deps.backends.on?.();
+    return on ? this.#deps.backends.active().filter((backend) => !on.includes(backend)) : [];
+  }
+
   #askedDevice(name: string | undefined, kind: string, platform: DevicePlatform | null, offers: readonly OfferedKind[]): ModelName | null {
     if (name === undefined) return null;
     const offered = offers.length > 0;
@@ -1921,11 +1932,14 @@ export class Boxes {
       const kinds = this.kinds(audience).map((kind) => kind.id);
       if (platform && kinds.length) throw new BoxError("unknown_kind", `No backend offers ${wanted} boxes (${KIND_INFO[wanted]?.label ?? wanted}) now. The kinds you can acquire are: ${kinds.join(", ")}.`);
       if (!kinds.length && this.kinds(EVERYONE).length) throw new BoxError("unknown_kind", NONE_SERVES_THREAD);
+      const off = this.#backendsOff();
       throw new BoxError(
         "unknown_kind",
         kinds.length
           ? `There is no "${input.kind}" kind. The kinds are: ${kinds.join(", ")}.`
-          : "No backend is set up, so there are no boxes to acquire. With the user's go-ahead, bb box setup docker sets up Docker on the machine that runs BB, as the Box panel's first run does; or the user sets a backend up in BB Box's settings.",
+          : off.length
+            ? backendsOffWords(off)
+            : "No backend is set up, so there are no boxes to acquire. With the user's go-ahead, bb box setup docker sets up Docker on the machine that runs BB, as the Box panel's first run does; or the user sets a backend up in BB Box's settings.",
       );
     }
     if (!everywhere.length) {
@@ -4691,7 +4705,8 @@ export class Boxes {
       releasing: `Box ${box.name} is being released.`,
     });
     const said = reasons(RELEASE_AND_ACQUIRE)[box.state];
-    throw new BoxError("not_ready", said, isDead(box) ? reasons(box.usersMachine ? ONLY_THE_USER_RELEASES_USERS_MACHINE : RELEASE_REMOVES_IT)[box.state] : null);
+    const agent = isDead(box) ? reasons(box.usersMachine ? ONLY_THE_USER_RELEASES_USERS_MACHINE : RELEASE_REMOVES_IT)[box.state] : box.state === "releasing" ? `${said} ${RELEASING_BOX_STATE}` : null;
+    throw new BoxError("not_ready", said, agent);
   }
 
   /** Reads the guest's power and updates the box to match. */
