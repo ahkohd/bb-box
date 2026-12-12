@@ -275,6 +275,7 @@ export interface BbBox {
   backendViews(): BackendView[];
   backendsAsBoxesNameThem(): readonly { readonly id: string; readonly label: string; readonly state: BackendView["state"]; readonly inSettings: boolean }[];
   costEstimates(): readonly { readonly backend: string; readonly words: string }[];
+  driverLabel(backendId: string): string;
   /** A provider's profile for the New box form's (i): one capacity call to the provider, made only when asked. */
   providerProfile(backendId: string, signal?: AbortSignal): Promise<ProviderProfile>;
   offerRooms(kindId: string, size?: SizeRequest): Promise<OfferRoom[]>;
@@ -1734,6 +1735,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       );
     },
     costEstimates: () => backends.active().flatMap((backend) => (backend.meter ? [{ backend: backend.id, words: backend.meter.howEstimated }] : [])),
+    driverLabel: (backendId) => backends.driverLabel(backendId),
     backendViews: () =>
       backends.statuses().map((backend) => ({
         ...backend,

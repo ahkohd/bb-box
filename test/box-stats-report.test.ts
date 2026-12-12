@@ -442,7 +442,7 @@ const madeNamed = (w: ReturnType<typeof world>, box: string, from: string, backe
   w.released(box, at(from) + HOUR);
 };
 
-test("bb box stats name a backend removed from settings by the newest name its boxes' events carry, told apart from a name it shares, in groups, choices, the JSON and --backend (#1584)", async () => {
+test("bb box stats name a backend removed from settings by the newest name stored with its lives, told apart from a name it shares, in groups, choices, the JSON and --backend (#1584)", async () => {
   const w = world();
   madeNamed(w, "bxa", "2026-12-09T10:00:00Z", "namespace:a", "Namespace (old)", "Namespace");
   madeAndEnded(w, "bxb", "2026-12-09T11:00:00Z", { backend: "namespace:b" });
@@ -492,6 +492,42 @@ test("bb box stats name a removed backend whose ID is its type by the name its b
   const labelOf = async (backend: { id: string; label: string; state: string; inSettings: boolean }) => (await boxStats({ ...sourcesOf(w), backends: () => [backend] }, { group: "backend" })).choices.backends;
   assert.deepEqual(await labelOf({ id: "docker", label: "Docker", state: "off", inSettings: false }), [{ id: "docker", label: "Docker on build-9" }]);
   assert.deepEqual(await labelOf({ id: "docker", label: "Docker on build-1", state: "active", inSettings: true }), [{ id: "docker", label: "Docker on build-1" }]);
+});
+
+test("bb box stats name a removed backend from its boxes' events where its lives keep no name (#1584)", async () => {
+  const w = world();
+  madeNamed(w, "bxold", "2026-12-09T10:00:00Z", "docker-old", "Docker on build-9");
+  w.source.handle().prepare("UPDATE boxlog.box_lives SET backend_name = NULL").run();
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  assert.deepEqual(w.log.lives(0, Number.MAX_SAFE_INTEGER).lives.map((life) => life.backendName), [null]);
+  const report = await boxStats({ ...sourcesOf(w), backends: () => [] }, { group: "backend" });
+  assert.deepEqual(report.choices.backends, [{ id: "docker-old", label: "Docker on build-9" }]);
+});
+
+test("bb box stats name a removed backend with no stored name and no events by its driver's name, told apart from the backends in settings, and by its ID only when no driver is known (#1584)", async () => {
+  const w = world();
+  madeAndEnded(w, "bxfolded", "2025-01-15T10:00:00Z", { backend: "namespace:a" });
+  madeAndEnded(w, "bxrecent", "2026-12-07T10:00:00Z", { backend: "namespace:a" });
+  madeAndEnded(w, "bxunknown", "2026-12-07T12:00:00Z", { backend: "cloud:old" });
+  const dayStart = at("2026-12-09T00:00:00Z");
+  w.log.copyCharges("namespace:c", [{ day: "2026-12-09", start: dayStart, end: dayStart + DAY, charges: [{ amount: 0.5, currency: "USD", sharedAmongTheDaysBoxes: false }] }], dayStart + DAY);
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  w.log.prune(new Set());
+  const handle = w.source.handle();
+  assert.equal((handle.prepare("SELECT COUNT(*) AS count FROM boxlog.box_events").get() as { count: number }).count, 0, "the prune removed the released boxes' events");
+  assert.deepEqual(handle.prepare("SELECT backend, backend_name FROM boxlog.box_months").all(), [{ backend: "namespace:a", backend_name: null }]);
+  assert.deepEqual(w.log.lives(0, Number.MAX_SAFE_INTEGER).lives.map((life) => [life.box, life.backendName]), [
+    ["bxrecent", null],
+    ["bxunknown", null],
+  ]);
+  const sources = { ...sourcesOf(w), backends: () => [{ id: "namespace:b", label: "Namespace", state: "active" }], driverLabel: (id: string) => (id.startsWith("namespace:") ? "Namespace" : id) };
+  const report = await boxStats(sources, { since: "all", by: "year", group: "backend" });
+  assert.deepEqual(report.choices.backends, [
+    { id: "cloud:old", label: "cloud:old" },
+    { id: "namespace:a", label: "Namespace (a)" },
+  ]);
+  assert.deepEqual(threads(report).groups!.map((group) => group.label).sort(), ["Namespace (a)", "cloud:old"]);
+  assert.deepEqual(report.notShared.map((each) => each.label), ["Namespace (c)"], "a removed backend known only from its charges takes its driver's name too");
 });
 
 test("the migration keeps with each life the newest backend name its events carry (#1584)", () => {
