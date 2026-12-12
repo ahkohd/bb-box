@@ -247,8 +247,8 @@ export function backendSnapshotsView(backend: Backend, kinds: readonly string[],
             monthly: paid.held.monthly,
             ceiling: paid.ceiling,
             past: paid.past,
-            included: paid.held.billed && !paid.held.estimate ? { included: paid.held.billed.included, used: paid.held.billed.used } : null,
-            billing: backend.snapshotBill ? (paid.held.estimate ? "estimate" : "billed") : null,
+            included: paid.held.billed ? { included: paid.held.billed.included, used: paid.held.billed.used } : null,
+            billing: backend.snapshotBill ? (paid.held.unread ? "unread" : "billed") : null,
           }
         : null,
   };

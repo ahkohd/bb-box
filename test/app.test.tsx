@@ -10943,14 +10943,14 @@ test("a release whose failure the log lost still says it did not finish, with Re
 
 const SNAPSHOT_DOCUMENT: ConfigDocument = { schema: 1, revision: 4, backends: [{ id: "fake", type: "fake", enabled: true, fields: { url: "https://192.0.2.10:8006", token: { set: true }, key: { set: true } } }], kinds: {}, general: {} };
 
-function snapshotServer(paid: { past?: boolean; ceiling?: number; included?: { included: number; used: number }; billing?: "billed" | "estimate"; monthly?: number; count?: number; unknown?: number } | null) {
+function snapshotServer(paid: { past?: boolean; ceiling?: number; included?: { included: number; used: number }; billing?: "billed" | "unread"; monthly?: number; count?: number; unknown?: number } | null) {
   applied = SNAPSHOT_DOCUMENT;
   const backends = configState({}).backends.map((backend) => ({
     ...backend,
     doctor: { at: 1_790_000_000_000, revision: 4, report: { ok: true, summary: "Fake host", checks: [{ id: "proxmox.snapshots" as const, name: "Snapshots", status: "warn" as const, detail: "fast (LVM-thin) restores any snapshot.", fix: "Watch the pool's metadata on the host." }], notes: [] } },
     snapshots: {
       offers: [{ kinds: ["linux", "linux-desktop"], words: paid ? "its disk, or its disk and memory, while it runs · $0.056 a day each" : "its disk, or its disk and memory, while it runs · no charge" }],
-      price: paid ? { amount: 0.056, currency: "USD" as const, per: "day" as const, known: true } : null,
+      price: paid ? { amount: paid.billing === "unread" ? 0 : 0.056, currency: "USD" as const, per: "day" as const, known: paid.billing !== "unread" } : null,
       paid: paid ? { currency: "USD" as const, count: paid.count ?? 2, unknown: paid.unknown ?? 0, monthly: paid.monthly ?? 3.36, ceiling: paid.ceiling ?? 5, past: paid.past ?? false, included: paid.included ?? null, billing: paid.billing ?? null } : null,
     },
   }));
@@ -12214,7 +12214,7 @@ test("070 unit 11: a boat restore's dialog says the new guest, what it costs in 
   expect(within(dialog).getByRole("checkbox", { name: /It costs \$0\.056 a day past the plan's 10 until it is deleted\./ })).toBeTruthy();
 });
 
-test("070 unit 11: Settings say how many saved snapshots the account holds and the plan includes, what is billed, and when the figure is an estimate", async () => {
+test("070 unit 11: Settings say how many saved snapshots the account holds and the plan includes, what is billed, and give no figure while the bill is unread", async () => {
   let slot = settings(snapshotServer({ ceiling: 1, included: { included: 10, used: 3 }, billing: "billed", monthly: 0 }).handlers, "#option/snapshots");
   expect(await slot.findByText(/The account holds 3 saved snapshots and the plan includes 10, so none are billed\./)).toBeTruthy();
   expect(document.querySelector("[data-bill-slot]")?.className).toContain("min-h-[3lh]");
@@ -12225,19 +12225,21 @@ test("070 unit 11: Settings say how many saved snapshots the account holds and t
   expect(await slot.findByText(/The account holds 12 saved snapshots and the plan includes 10, so 2 are billed: about \$3\.36 a month\./)).toBeTruthy();
   expect(slot.queryByText(/12 of the 10/)).toBeNull();
   cleanup();
-  slot = settings(snapshotServer({ ceiling: 5, billing: "estimate", monthly: 5.04, count: 3 }).handlers, "#option/snapshots");
-  expect(await slot.findByText(/could not read what .* bills just now, so it counts each of the 3 saved snapshots it knows of at full price: about \$5\.04 a month, an estimate\./)).toBeTruthy();
+  slot = settings(snapshotServer({ ceiling: 5, billing: "unread", monthly: 0, count: 3, unknown: 3 }).handlers, "#option/snapshots");
+  expect(await slot.findByText(/could not read what .* bills just now, so it does not know the price and takes no snapshot there until it can\. Held now: 3 saved snapshots, at prices BB Box does not know\./)).toBeTruthy();
+  expect(slot.queryByText(/full price|\$0\.00/)).toBeNull();
   expect(document.querySelector("[data-bill-slot]")?.className).toContain("min-h-[3lh]");
   expect(slot.queryByText(/Spent this month so far/)).toBeNull();
 });
 
 test("Settings show no figure for snapshots whose price BB Box does not know, and say how many there are", async () => {
-  let slot = settings(snapshotServer({ billing: "estimate", monthly: 0, count: 1, unknown: 1 }).handlers, "#option/snapshots");
-  expect(await slot.findByText(/could not read what .* bills just now\. Held now: 1 saved snapshot, at a price BB Box does not know\./)).toBeTruthy();
+  let slot = settings(snapshotServer({ billing: "unread", monthly: 0, count: 1, unknown: 1 }).handlers, "#option/snapshots");
+  expect(await slot.findByText(/could not read what .* bills just now, so it does not know the price and takes no snapshot there until it can\. Held now: 1 saved snapshot, at a price BB Box does not know\./)).toBeTruthy();
   expect(slot.queryByText(/\$0\.00/)).toBeNull();
   cleanup();
-  slot = settings(snapshotServer({ billing: "estimate", monthly: 1.68, count: 3, unknown: 2 }).handlers, "#option/snapshots");
-  expect(await slot.findByText(/could not read what .* bills just now\. Held now: 3 saved snapshots, about \$1\.68 a month for 1 of them, an estimate, and 2 at a price BB Box does not know\./)).toBeTruthy();
+  slot = settings(snapshotServer({ billing: "unread", monthly: 0, count: 0, unknown: 0 }).handlers, "#option/snapshots");
+  expect(await slot.findByText(/could not read what .* bills just now, so it does not know the price and takes no snapshot there until it can\.$/)).toBeTruthy();
+  expect(slot.queryByText(/\$0\.00|only you take/)).toBeNull();
   cleanup();
   slot = settings(snapshotServer({ monthly: 0, count: 2, unknown: 2 }).handlers, "#option/snapshots");
   expect(await slot.findByText(/Held now: 2 snapshots, at prices BB Box does not know\./)).toBeTruthy();

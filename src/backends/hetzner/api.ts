@@ -392,14 +392,14 @@ export class Hetzner {
     return found.length ? serverType(found[0]!) : null;
   }
 
-  async pricesBeforeVat(type: string, location: string, signal?: AbortSignal): Promise<{ server: EurosBeforeVat; ipv4: EurosBeforeVat } | null> {
+  async pricesBeforeVat(type: string, location: string, signal?: AbortSignal): Promise<{ server: EurosBeforeVat; ipv4: EurosBeforeVat | null } | null> {
     const data = await this.#request<Json>("GET", "/pricing", undefined, signal);
     const pricing = (data.pricing ?? {}) as Json;
     const at = (entries: unknown) => ((entries as Json[] | undefined) ?? []).find((each) => each.location === location);
     const serverPrice = at(((pricing.server_types as Json[] | undefined) ?? []).find((each) => each.name === type)?.prices);
     if (!serverPrice) return null;
     const ipv4Price = at(((pricing.primary_ips as Json[] | undefined) ?? []).find((each) => each.type === "ipv4")?.prices);
-    return { server: eurosBeforeVat(serverPrice), ipv4: ipv4Price ? eurosBeforeVat(ipv4Price) : { hourly: 0, monthly: 0 } };
+    return { server: eurosBeforeVat(serverPrice), ipv4: ipv4Price ? eurosBeforeVat(ipv4Price) : null };
   }
 
   async pricing(signal?: AbortSignal): Promise<HetznerPricing> {

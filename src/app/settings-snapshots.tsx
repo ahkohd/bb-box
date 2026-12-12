@@ -59,10 +59,9 @@ function billedSentence(included: { readonly included: number; readonly used: nu
   return over ? `${holds}, so ${over} ${over === 1 ? "is" : "are"} billed: about ${monthly} a month.` : `${holds}, so none are billed.`;
 }
 
-function estimateSentence(label: string, paid: Pick<HeldRate, "currency" | "count" | "monthly" | "unknown">): string {
-  const unread = `${PRODUCT} could not read what ${label} bills just now`;
-  if (paid.unknown) return `${unread}. Held now: ${count(paid.count, "saved snapshot")}, ${heldPriceWords(paid, true)}.`;
-  return `${unread}, so it counts each of the ${count(paid.count, "saved snapshot")} it knows of at full price: ${heldPriceWords(paid, true)}.`;
+function unreadSentence(label: string, paid: Pick<HeldRate, "currency" | "count" | "monthly" | "unknown">): string {
+  const unread = `${PRODUCT} could not read what ${label} bills just now, so it does not know the price and takes no snapshot there until it can.`;
+  return paid.count ? `${unread} Held now: ${count(paid.count, "saved snapshot")}, ${heldPriceWords(paid)}.` : unread;
 }
 
 function PaidRow({ draft, state, config, live }: { draft: Draft; state: ConfigState; config: BackendConfig; live: BackendState }) {
@@ -71,12 +70,12 @@ function PaidRow({ draft, state, config, live }: { draft: Draft; state: ConfigSt
   const money = (amount: number) => moneyWords(amount, paid.currency);
   const description: ReactNode = (
     <>
-      {view.price ? `${view.price.known ? `${priceWords(view.price)} for each snapshot.` : `${PRODUCT} does not know its price, so only you take snapshots there.`} ` : ""}
+      {view.price && (view.price.known || paid.billing !== "unread") ? `${view.price.known ? `${priceWords(view.price)} for each snapshot.` : `${PRODUCT} does not know its price, so only you take snapshots there.`} ` : ""}
       {paid.billing ? (
         <span data-bill-slot className="block min-h-[3lh]">
           {paid.billing === "billed" && paid.included
             ? billedSentence(paid.included, money(paid.monthly))
-            : estimateSentence(backendLabel(state, config), paid)}
+            : unreadSentence(backendLabel(state, config), paid)}
         </span>
       ) : (
         <>

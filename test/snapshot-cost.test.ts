@@ -13,7 +13,7 @@ function held(monthly: number, count = 2): HeldRate {
 }
 
 function verdict(change: CeilingChange, monthly: number, ceiling = 5, price: Price | null = BOAT, byPerson = true) {
-  return ceilingVerdict({ change, backend: "boat.dev", held: held(monthly), price, bytes: null, ceiling, byPerson });
+  return ceilingVerdict({ change, backend: "boat.dev", held: held(monthly), price, bytes: null, ceiling, byPerson, bills: false });
 }
 
 test("the ceiling admits take, undo and held copy only if the rate after them is within it, and Keep and renewal only while the rate is", () => {
@@ -48,13 +48,26 @@ test("a price BB Box does not know is admitted only for the person; per-GB price
 test("an unknown price refuses an agent's take, undo and held copy even where the provider's bill is read, and leaves a person's to the bill", () => {
   const unknown: Price = { amount: 0, currency: "USD", per: "day", known: false };
   const billed: HeldRate = { currency: "USD", count: 1, monthly: 0, unknown: 0, billed: { included: 10, used: 1, dailyEach: 0.0448 } };
-  const judge = (change: CeilingChange, byPerson: boolean) => ceilingVerdict({ change, backend: "boat.dev", held: billed, price: unknown, bytes: null, ceiling: 5, byPerson });
+  const judge = (change: CeilingChange, byPerson: boolean) => ceilingVerdict({ change, backend: "boat.dev", held: billed, price: unknown, bytes: null, ceiling: 5, byPerson, bills: true });
   const named = { take: "a take", undo: "an undo", "held-copy": "a held copy" } as const;
   for (const change of ["take", "undo", "held-copy"] as const) {
     assert.deepEqual(judge(change, false), { ok: false, why: `BB Box does not know what a snapshot on boat.dev costs, so ${named[change]} there is a person's to make, not an agent's.` });
     assert.deepEqual(judge(change, true), { ok: true }, `a person's ${change} within the plan's included snapshots`);
   }
-  assert.equal(ceilingVerdict({ change: "take", backend: "boat.dev", held: { ...billed, billed: { included: 1, used: 1, dailyEach: 0.0448 } }, price: unknown, bytes: null, ceiling: 1, byPerson: true }).ok, false, "a person's take past the ceiling by the bill's price");
+  assert.equal(ceilingVerdict({ change: "take", backend: "boat.dev", held: { ...billed, billed: { included: 1, used: 1, dailyEach: 0.0448 } }, price: unknown, bytes: null, ceiling: 1, byPerson: true, bills: true }).ok, false, "a person's take past the ceiling by the bill's price");
+});
+
+test("a snapshot with no price on a backend that bills snapshots is judged by the bill, never as free", () => {
+  const billed: HeldRate = { currency: "USD", count: 12, monthly: 3.36, unknown: 0, billed: { included: 10, used: 12, dailyEach: 0.056 } };
+  for (const byPerson of [true, false]) {
+    for (const change of ["keep", "renew", "take"] as const) {
+      const unread = ceilingVerdict({ change, backend: "boat.dev", held: null, price: null, bytes: null, ceiling: 100, byPerson, bills: true });
+      assert.match(unread.ok ? "" : unread.why, /^BB Box cannot read what boat\.dev bills for snapshots just now/, `${change}, with the bill unread`);
+      const past = ceilingVerdict({ change, backend: "boat.dev", held: billed, price: null, bytes: null, ceiling: 3, byPerson, bills: true });
+      assert.equal(past.ok, false, `${change}, past the ceiling by the bill`);
+    }
+  }
+  assert.ok(ceilingVerdict({ change: "keep", backend: "boat.dev", held: billed, price: null, bytes: null, ceiling: 5, byPerson: false, bills: true }).ok, "within the ceiling by the bill");
 });
 
 test("the rate held counts every paid snapshot the provider holds, taking ones included, and never failed or lost ones", () => {

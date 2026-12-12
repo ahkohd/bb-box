@@ -123,3 +123,23 @@ test("the doctor warns of a server, primary IP or volume with no label, with its
   );
   assert.equal(warned.fix, "Check each in Hetzner's Console, and delete any you do not need.");
 });
+
+test("where Hetzner Cloud gives no IPv4 price or a snapshot's size, the doctor says how many parts are not known and gives no total that counts them as nothing", async () => {
+  const { api, backend } = hetznerWorld();
+  const hetzner = backend(hetznerConfig({ monthlyLimitEurosBeforeVat: 50 }));
+  await hetzner.acquire(identity(), null, hooks, signal());
+  const image = (id: number, imageSize: number | null) => api.images.set(id, { id, description: "host image", status: "available", created: "2026-10-22T09:00:00+00:00", labels: { "bbbox-install": "test", "bbbox-role": "host-image" }, imageSize, createdFrom: 1 });
+  image(4242, 4.2);
+  image(4243, null);
+  api.ipv4Priced = false;
+  api.advanceClock(2 * 3_600_000);
+  const checks = (await hetzner.doctor(signal())).checks;
+  const detail = (id: string) => checks.find((each) => each.id === id)!.detail;
+  assert.match(detail("hetzner.resources"), /IPv4, on \S+\), its price not known;/);
+  assert.match(detail("hetzner.resources"), / The 2 of its servers and primary IPs whose list price BB Box could read cost EUR 0\.1114 an hour now\. It could not read the list price of 1, so what they all cost now is not known\.$/);
+  assert.match(detail("hetzner.image"), / 2 kept\. The 1 whose size is known hold 4\.2 GB, about EUR 0\.05 a month\. The size of 1 is not known yet, so what they all cost is not known\./);
+  const hours = checks.find((each) => each.id === "hetzner.spend")!;
+  assert.equal(hours.status, "warn");
+  assert.match(hours.detail, /^BB Box cannot count the hours of hosts and image builds so far this month at list price, with IPv4: Hetzner Cloud gives no price for an IPv4 address in \S+, so the list price of a host with IPv4 is not known\.$/);
+  assert.doesNotMatch(hours.detail, /EUR/);
+});

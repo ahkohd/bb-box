@@ -44,7 +44,7 @@ import { pictureOfScreen, withinWait, type ScreenPicture } from "./snapshot-pict
 import { UNKNOWN_ACTOR, BY_OUTSIDE, byBbBox, type Actor, type BoxEventKind, type BoxLog, type Power } from "./box-log.ts";
 import { powerOfState } from "./box-stats.ts";
 import { ceilingOf, SNAPSHOT_LIMITS, snapshotConfig, type SnapshotConfig } from "./document.ts";
-import { accountAtFullPrice, billedRate, ceilingVerdict, heldRate, pastCeiling, pendingOn, type HeldRate } from "./snapshot-cost.ts";
+import { BILL_FRESH_MS, billedRate, billPrice, billUnread, ceilingVerdict, heldRate, pastCeiling, pendingOn, type HeldRate } from "./snapshot-cost.ts";
 import {
   FAILED_KEPT_MS,
   LOST_AFTER_MISSING_MS,
@@ -186,7 +186,6 @@ export interface SnapshotsDeps {
   readonly timeZone?: string;
 }
 
-export const BILL_FRESH_MS = 10 * 60_000;
 
 export interface PaidOnBackend {
   readonly held: HeldRate;
@@ -814,7 +813,7 @@ export class Snapshots {
   readonly #outsideRunning = new Set<string>();
   readonly #outsideSince = new Map<string, number>();
   readonly #stopping = new AbortController();
-  readonly #bills = new Map<string, { readonly at: number; readonly bill: SnapshotBill | null; readonly good: SnapshotBill | null }>();
+  readonly #bills = new Map<string, { readonly at: number; readonly bill: SnapshotBill | null }>();
 
   constructor(deps: SnapshotsDeps) {
     this.#deps = deps;
@@ -836,7 +835,23 @@ export class Snapshots {
 
   offerFor(backend: Backend | null | undefined, kind: string): Snapshotting | null {
     const offer = backend?.snapshotting?.(kind) ?? null;
-    return offer && backend && this.#deps.priced ? this.#deps.priced(backend, offer) : offer;
+    if (!offer || !backend) return offer;
+    const billed = backend.snapshotBill && offer.price ? { ...offer, price: this.#billedPrice(backend.id, offer.price) } : offer;
+    return this.#deps.priced ? this.#deps.priced(backend, billed) : billed;
+  }
+
+  #freshBill(backendId: string): SnapshotBill | null {
+    const known = this.#bills.get(backendId);
+    return known?.bill && this.#now() - known.at <= BILL_FRESH_MS ? known.bill : null;
+  }
+
+  #billedPrice(backendId: string, offered: Price): Price {
+    const bill = this.#freshBill(backendId);
+    return bill ? billPrice(bill) : { amount: 0, currency: offered.currency, per: offered.per, known: false };
+  }
+
+  bills(backendId: string): boolean {
+    return Boolean(this.#deps.backends.get(backendId)?.snapshotBill);
   }
 
   async readBill(backend: Backend): Promise<void> {
@@ -845,29 +860,23 @@ export class Snapshots {
     try {
       const read = await backend.snapshotBill(this.#stopping.signal);
       const bill = this.#deps.billed ? this.#deps.billed(backend, read) : read;
-      this.#bills.set(backend.id, { at, bill, good: bill });
+      this.#bills.set(backend.id, { at, bill });
     } catch (error) {
       if (this.#stopping.signal.aborted) throw error;
-      const good = this.#bills.get(backend.id)?.good ?? null;
-      this.#bills.set(backend.id, { at, bill: null, good });
+      this.#bills.set(backend.id, { at, bill: null });
       this.#deps.log?.(`Could not read what ${backend.label} bills for snapshots, so bb-box takes, undoes and keeps no paid snapshot there until it can: ${message(error)}`);
     }
   }
 
   #heldOn(backendId: string): HeldRate | null {
     const records = this.#deps.ledger.records({ backend: backendId });
-    if (!this.#deps.backends.get(backendId)?.snapshotBill) return heldRate(records, backendId);
-    const known = this.#bills.get(backendId);
-    if (!known?.bill || this.#now() - known.at > BILL_FRESH_MS) return null;
-    return billedRate(known.bill, pendingOn(records, known.bill));
+    if (!this.bills(backendId)) return heldRate(records, backendId);
+    const bill = this.#freshBill(backendId);
+    return bill ? billedRate(bill, pendingOn(records, bill)) : null;
   }
 
   #heldShown(backendId: string): HeldRate {
-    const held = this.#heldOn(backendId);
-    if (held) return held;
-    const records = this.#deps.ledger.records({ backend: backendId });
-    const good = this.#bills.get(backendId)?.good ?? null;
-    return good ? accountAtFullPrice(good, pendingOn(records, good)) : { ...heldRate(records, backendId), estimate: true };
+    return this.#heldOn(backendId) ?? billUnread(this.#deps.ledger.records({ backend: backendId }), backendId);
   }
 
   paidOn(backendId: string): PaidOnBackend {
@@ -1132,6 +1141,7 @@ export class Snapshots {
       bytes: memory && plan.take.memory ? plan.take.memory.addsBytes : (plan.take.addsBytes ?? null),
       ceiling: ceilingOf(settings, backend.id),
       byPerson: caller.is !== "agent",
+      bills: this.bills(backend.id),
     });
     return paid.ok ? { evicts } : { refused: new BoxError("limit_reached", paid.why) };
   }
@@ -1363,14 +1373,16 @@ export class Snapshots {
     }
     const renews = current.keptUntil !== null;
     await this.readBill(backend);
+    const price = this.bills(backend.id) ? (this.offerFor(backend, current.box.kind)?.price ?? null) : current.price;
     const paid = ceilingVerdict({
       change: renews ? "renew" : "keep",
       backend: backend.label,
       held: this.#heldOn(backend.id),
-      price: current.price,
+      price,
       bytes: null,
       ceiling: ceilingOf(this.settings, backend.id),
       byPerson: true,
+      bills: this.bills(backend.id),
     });
     if (!paid.ok) throw new BoxError("limit_reached", paid.why);
     return {
@@ -1386,7 +1398,7 @@ export class Snapshots {
       unsharedBytes,
       host: current.livesOn.host ?? current.host,
       storage,
-      price: current.price,
+      price,
       warning,
     };
   }
@@ -2919,6 +2931,7 @@ export class Snapshots {
       bytes: undoBytes || null,
       ceiling: ceilingOf(settings, backend.id),
       byPerson: caller.is !== "agent",
+      bills: this.bills(backend.id),
     });
     return paid.ok ? null : new BoxError("limit_reached", `${PRODUCT} would take an undo of box ${box.name} before restoring it. ${paid.why}${instead}`);
   }
@@ -4223,9 +4236,9 @@ export class Snapshots {
   }
 
   #providerPriceNow(backend: Backend, record: SnapshotRecord): { readonly price?: Price } {
-    const offer = this.offerFor(backend, record.box.kind);
-    if (!record.price || offer?.lives !== "provider" || !offer.price || JSON.stringify(offer.price) === JSON.stringify(record.price)) return {};
-    return { price: offer.price };
+    if (!heldByProvider(record) || !backend.kinds().some((kind) => this.offerFor(backend, kind.id)?.lives === "provider")) return {};
+    const price = this.#priceOfFound(backend, record.box.kind);
+    return price && JSON.stringify(price) !== JSON.stringify(record.price) ? { price } : {};
   }
 
   #priceOfFound(backend: Backend, kind: string | null): Price | null {

@@ -32,7 +32,7 @@ export function savedPrice(limits: BoatLimits | null, allowance: SavedAllowance 
   return { amount, currency: "USD", per: "day", known: true, ...(allowance ? { included: allowance.included } : {}) };
 }
 
-export function boatOffer(limits: BoatLimits | null, allowance: SavedAllowance | null): Snapshotting {
+export function boatOffer(limits: BoatLimits | null, price: Price): Snapshotting {
   const trial = limits !== null && isTrial(limits);
   return {
     scope: "box",
@@ -43,7 +43,7 @@ export function boatOffer(limits: BoatLimits | null, allowance: SavedAllowance |
     forkSafeFrom: BOAT_FORK_SAFE_FROM,
     keepsPastRelease: trial ? "no" : "as-is",
     lives: "provider",
-    price: trial ? null : savedPrice(limits, allowance),
+    price: trial ? null : price,
     excludes: BOAT_EXCLUDES,
     ...(trial ? { forkWhy: TRIAL_NO_SAVED } : {}),
   };

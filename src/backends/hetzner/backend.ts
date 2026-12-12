@@ -756,8 +756,11 @@ export class HetznerBackend implements Backend {
 
     await this.#resourceChecks(push, signal);
 
-    const hours = await this.#hostHoursAtListPrice(signal).catch(() => null);
-    if (hours !== null) {
+    const hours = await this.#hostHoursAtListPrice(signal).catch((error: unknown) => asError(error));
+    if (hours instanceof Error) {
+      const limited = this.#config.monthlyLimitEurosBeforeVat !== null;
+      push("hetzner.spend", "Hours of hosts and image builds at list price", limited ? "warn" : "ok", `${PRODUCT} cannot count ${HOURS_AT_LIST_PRICE}: ${message(hours)}`, limited ? `${PRODUCT} makes no host while it cannot read the prices to keep to the monthly limit.` : null);
+    } else {
       const limit = this.#config.monthlyLimitEurosBeforeVat;
       const status = limit !== null && hours >= limit ? "warn" : "ok";
       const running = live.length;
@@ -836,7 +839,7 @@ export class HetznerBackend implements Backend {
     const group = (what: string, items: readonly string[]) => `${what}: ${items.length ? items.join("; ") : "none"}.`;
     const ourIps = found.ips.filter(ipIsOurs);
     const ourVolumes = found.volumes.filter((volume) => isOurs(volume.labels));
-    const hourly = [...ourServers.values()].reduce((sum, server) => sum + (serverPrice(server)?.hourly ?? 0), 0) + ourIps.reduce((sum, ip) => sum + (ipPrice(ip)?.hourly ?? 0), 0);
+    const hourlyPrices = [...[...ourServers.values()].map(serverPrice), ...ourIps.map(ipPrice)];
     push(
       "hetzner.resources",
       RESOURCES_CHECK,
@@ -846,7 +849,7 @@ export class HetznerBackend implements Backend {
         group("Primary IPs", ourIps.map(ipWords)),
         group("Volumes", ourVolumes.map(volumeWords)),
         group("Snapshots", found.snapshots.map(snapshotWords)),
-        `Its servers and primary IPs cost ${perHour(hourly)} now.`,
+        hourlyWords(hourlyPrices),
       ].join(" "),
     );
     const labelled = (labels: Readonly<Record<string, string>>) => labels[LABEL.install] !== undefined;
@@ -1352,9 +1355,8 @@ export class HetznerBackend implements Backend {
     const failures = await this.#failures(architecture);
     const failedAt = failures?.atMs;
     const newest = snapshots[0] ?? null;
-    const sizes = snapshots.reduce((sum, each) => sum + (each.compressedSizeGB ?? 0), 0);
     const perGB = snapshots.length ? ((await this.#pricingNow(signal).catch(() => null))?.imagePerGBMonth ?? null) : null;
-    const kept = snapshots.length ? ` ${snapshots.length} kept, ${sizes.toFixed(1)} GB, ${perGB === null ? "their price not known" : `about ${euros(sizes * perGB)} a month`}.` : "";
+    const kept = snapshots.length ? ` ${keptImagesWords(snapshots.map((each) => each.compressedSizeGB), perGB)}` : "";
     const making = this.#buildingHostImage.has(architecture) ? null : await this.#hostImages.beingMade(signal, architecture).catch(() => null);
     const building = this.#buildingHostImage.has(architecture) ? " A new one is being built." : making ? ` Hetzner Cloud is making a new one, snapshot ${making.id}, which ${PRODUCT} takes once it is ready.` : "";
     const stopped = failures ? await this.#stoppedAfterFailures(architecture, signal) : null;
@@ -1623,7 +1625,8 @@ export class HetznerBackend implements Backend {
     if (cached && this.#now() - cached.at < PRICE_CACHE_MS) return cached.price;
     const prices = await this.#api.pricesBeforeVat(serverType, this.#config.location, signal);
     if (!prices) throw new Error(`Hetzner Cloud sells no ${serverType} in ${this.#config.location}.`);
-    const price = serverAndIpv4(prices);
+    if (!prices.ipv4) throw new Error(`Hetzner Cloud gives no price for an IPv4 address in ${this.#config.location}, so the list price of a host with IPv4 is not known.`);
+    const price = serverAndIpv4({ server: prices.server, ipv4: prices.ipv4 });
     this.#prices.set(serverType, { at: this.#now(), price });
     return price;
   }
@@ -1670,6 +1673,26 @@ const UNLABELLED_CHECK = "Resources with no label";
 
 function perHour(amount: number): string {
   return `EUR ${amount.toFixed(4)} an hour`;
+}
+
+export function hourlyWords(prices: readonly (EurosBeforeVat | null)[]): string {
+  const known = prices.filter((each): each is EurosBeforeVat => each !== null);
+  const unknown = prices.length - known.length;
+  const hourly = known.reduce((sum, each) => sum + each.hourly, 0);
+  if (!unknown) return `Its servers and primary IPs cost ${perHour(hourly)} now.`;
+  const notKnown = `so what they all cost now is not known`;
+  if (!known.length) return `${PRODUCT} could not read the list price of any of its ${prices.length} servers and primary IPs, ${notKnown}.`;
+  return `The ${known.length} of its servers and primary IPs whose list price ${PRODUCT} could read ${known.length === 1 ? "costs" : "cost"} ${perHour(hourly)} now. It could not read the list price of ${unknown}, ${notKnown}.`;
+}
+
+export function keptImagesWords(sizes: readonly (number | null)[], perGB: number | null): string {
+  const known = sizes.filter((each): each is number => each !== null);
+  const unknown = sizes.length - known.length;
+  const total = known.reduce((sum, each) => sum + each, 0);
+  const price = perGB === null ? "their price not known" : `about ${euros(total * perGB)} a month`;
+  if (!unknown) return `${sizes.length} kept, ${total.toFixed(1)} GB, ${price}.`;
+  if (!known.length) return `${sizes.length} kept, their size not known yet, so their price is not known.`;
+  return `${sizes.length} kept. The ${known.length} whose size is known hold ${total.toFixed(1)} GB, ${price}. The size of ${unknown} is not known yet, so what they all cost is not known.`;
 }
 
 function hostAgeWords(ms: number): string {

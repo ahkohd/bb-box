@@ -137,7 +137,7 @@ export interface BackendSnapshotsView {
     readonly ceiling: number;
     readonly past: boolean;
     readonly included: { readonly included: number; readonly used: number } | null;
-    readonly billing: "billed" | "estimate" | null;
+    readonly billing: "billed" | "unread" | null;
   } | null;
 }
 

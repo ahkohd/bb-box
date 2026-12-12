@@ -128,7 +128,7 @@ function lineOf(snapshots: Snapshots, records: readonly SnapshotRecord[], now: n
   }
   const paid: string[] = [];
   const attention: string[] = [];
-  for (const backendId of new Set(held.filter((record) => record.price).map((record) => record.backend.id))) {
+  for (const backendId of new Set(held.filter((record) => record.price || snapshots.bills(record.backend.id)).map((record) => record.backend.id))) {
     const rate = snapshots.paidOn(backendId);
     const label = held.find((record) => record.backend.id === backendId)!.backend.label;
     paid.push(`${label} ${billedWords(rate.held) ?? heldWords(rate.held)}`);

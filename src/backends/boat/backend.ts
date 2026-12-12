@@ -11,6 +11,7 @@ import { KeyFile, Ssh, SshTransport } from "../../transports/ssh.ts";
 import { MIN_DESKTOP, type CommandTransport, type Display, type SshAccess } from "../../transports/types.ts";
 import { deviceModels, type DeviceOffer } from "../../core/device.ts";
 import { fitsDevice, leastSize } from "../../core/sizes.ts";
+import { BILL_FRESH_MS } from "../../core/snapshot-cost.ts";
 import { setupDir } from "../setup-dir.ts";
 import {
   BackendError,
@@ -379,7 +380,8 @@ export class BoatBackend implements Backend {
   #ssh: Promise<{ ssh: Ssh; publicKey: string }> | null = null;
   #limits: { readonly at: number; readonly limits: Promise<BoatLimits> } | null = null;
   #lastLimits: BoatLimits | null = null;
-  #lastAllowance: SavedAllowance | null = null;
+  #lastLimitsAt = 0;
+  #lastAllowance: { readonly at: number; readonly allowance: SavedAllowance | null } | null = null;
   #bbReach: { readonly at: number; readonly reach: Promise<BbReach> } | null = null;
   #androidOffer: DeviceOffer | null = null;
   #androidLeftOut: readonly string[] = [];
@@ -739,12 +741,18 @@ export class BoatBackend implements Backend {
 
   snapshotting(kind: string): Snapshotting | null {
     if (!(this.#offered() as readonly string[]).includes(kind)) return null;
-    return withDesktopForkSafety(kind, boatOffer(this.#lastLimits, this.#lastAllowance));
+    const fresh = this.#lastLimits && this.#now() - this.#lastLimitsAt < LIMITS_KEPT_MS ? this.#lastLimits : null;
+    return withDesktopForkSafety(kind, boatOffer(this.#lastLimits, savedPrice(fresh, this.#freshAllowance())));
+  }
+
+  #freshAllowance(): SavedAllowance | null {
+    const last = this.#lastAllowance;
+    return last && this.#now() - last.at <= BILL_FRESH_MS ? last.allowance : null;
   }
 
   async snapshotBill(signal?: AbortSignal): Promise<SnapshotBill> {
     const listed = await this.#api.savedSnapshots(signal);
-    this.#lastAllowance = listed.allowance;
+    this.#lastAllowance = { at: this.#now(), allowance: listed.allowance };
     if (!listed.allowance) throw new Error("boat's list of saved snapshots gave no allowance to count the bill by.");
     return billOf(listed.allowance, listed.snapshots.map((saved) => saved.name));
   }
@@ -776,7 +784,7 @@ export class BoatBackend implements Backend {
     const starts = startCostWords(limits);
     const forkStarts = forkStartWords(limits);
     const restoreWhy = refused ?? gone ?? failed ?? (target && !saved ? `boat has no saved snapshot ${target.ref} any more.` : saved && saved.status !== "ready" ? `boat's saved snapshot ${saved.name} is ${saved.status}${saved.error ? `: ${saved.error}` : ""}.` : null) ?? (starts.ok ? null : `${starts.words}.`);
-    const price = refused ? null : savedPrice(limits, this.#lastAllowance);
+    const price = refused ? null : savedPrice(limits, this.#freshAllowance());
     const back = saved?.size ? shapeOf(saved.size) : null;
     const forkShape = target ? back : shapeOf(sandbox?.size ?? null);
     const forkWhy =
@@ -871,7 +879,7 @@ export class BoatBackend implements Backend {
 
   async heldSnapshots(signal?: AbortSignal): Promise<readonly HeldSnapshot[]> {
     const listed = await this.#api.savedSnapshots(signal);
-    this.#lastAllowance = listed.allowance;
+    this.#lastAllowance = { at: this.#now(), allowance: listed.allowance };
     const mine = listed.snapshots.flatMap((saved) => {
       const parsed = parseSavedName(saved.name);
       return parsed && parsed.install === this.#owner.scope ? [{ saved, parsed }] : [];
@@ -1265,6 +1273,7 @@ export class BoatBackend implements Backend {
     this.#limits = { at: this.#now(), limits: pending };
     pending.then((limits) => {
       this.#lastLimits = limits;
+      this.#lastLimitsAt = this.#now();
     }, () => {
       if (this.#limits?.limits === pending) this.#limits = null;
     });
