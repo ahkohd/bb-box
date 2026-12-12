@@ -47,7 +47,7 @@ function androidRestore(plan: SnapshotPlan): SnapshotPlan["restore"] {
 export function androidSnapshotPlan(plan: SnapshotPlan): SnapshotPlan {
   return {
     storage: plan.storage,
-    take: { ...plan.take, memoryAboutMs: null, memory: null, memoryWhy: ANDROID_DISK_ONLY },
+    take: { ...plan.take, memoryAboutMs: null, memory: null, memoryWhy: ANDROID_DISK_ONLY, memoryWhyForAgent: null },
     restore: androidRestore(plan),
     keep: {
       way: "no",

@@ -60,8 +60,8 @@ refused, and so is a fork of such a kind there.
 - A kind's providers say what their boxes are, in brackets after each
   name, where that differs: VMs, containers, or an SSH host pool's
   physical machines, each lent whole with its own cores, memory and, on a
-  Mac, GPU and Xcode. Choose a physical Mac for its whole GPU and speed, and
-  a VM for root or a size of your own. `on` takes the
+  Mac, GPU and Xcode. A physical Mac gives its whole GPU and speed, and a
+  VM gives root or a size of your own. `on` takes the
   name, with or without the brackets. `box_acquire` and `box_status` say a
   box's form on their Form line, such as "a physical Mac, lent whole".
 - A box can change size after it is made with `box_resize`, where its
@@ -107,7 +107,7 @@ refused, and so is a fork of such a kind there.
   billed by the minute. A plain `linux` box starts sooner than
   either.
 - A `linux` or `linux-desktop` box on x86_64 can have an NVIDIA card, where
-  its provider has cards. Ask with `gpu`: `none`, `shared`, one card other
+  its provider has cards. `gpu` takes `none`, `shared`, one card other
   boxes may share, or `whole`, a card to itself, where its provider has
   whole cards on. Left out, the box gets its kind's GPU when not asked for,
   which `box_list` gives: shared for `linux-desktop` and none for `linux`
@@ -142,9 +142,9 @@ refused, and so is a fork of such a kind there.
   `xcrun simctl install booted App.app` and
   `xcrun simctl launch booted <bundle id>`. Build for the simulator, with
   `-sdk iphonesimulator`. The device is slim: widgets, Siri, iCloud,
-  Health, Wallet and the like are off, for a quarter of the memory. Ask for
-  `slim: false` for an app that uses one of them; its first boot then takes
-  about a minute more. Device Hub on the host takes the device's
+  Health, Wallet and the like are off, for a quarter of the memory.
+  `slim: false` turns them on, for an app that uses one of them; its first
+  boot then takes about a minute more. Device Hub on the host takes the device's
   clipboard, and BB Box closes it.
 - Where `box_list` says a shared iOS host is set up, an `ios` box is shared
   by default: a macOS user on a Mac or VM shared with other ios boxes, ready
@@ -157,12 +157,12 @@ refused, and so is a fork of such a kind there.
   localhost in a shared box are reachable from every box on its host: start
   yours on your box's ports, from `BB_PORT_BASE`, such as Metro with
   `--port $BB_PORT_BASE`; the common dev ports are held and answer an error.
-  Ask for `dedicated: true` when the box must have a VM of its own: a build
+  `dedicated: true` gives the box a VM of its own, as for a build
   that needs the cores, `brew install` or sudo, an app that needs fixed
   ports, Xcode's window, another device than the first, or a project with
-  its own ios image. Give `dedicated: true` with a `size`, `cores`,
-  `memory_gib` or `disk_gib` for an ios box: a shared box has no size, and
-  where a shared iOS host is set up, a size without it is refused.
+  its own ios image. A `size`, `cores`, `memory_gib` or `disk_gib` for an
+  ios box needs `dedicated: true`: a shared box has no size, and where a
+  shared iOS host is set up, a size without it is refused.
   `box_status` says where the box is, on its Where line.
 - A `macos` box is a macOS VM of its own unless it asks for `shared: true`,
   where `box_list` says so on the macos kind's line. A shared macos box is a
@@ -171,9 +171,9 @@ refused, and so is a fork of such a kind there.
   sudo, Homebrew installs, desktop, app windows, screenshots, computer use
   or `box_grant`, and its cores, ports and processes are shared: start
   servers on its ports, from `BB_PORT_BASE`. It has no device of its own;
-  make one with `simctl create`. Leave `shared` out for a build that needs
-  the cores, sudo or `brew install`, or acquire `macos-desktop` for app
-  windows and macOS UI tests.
+  make one with `simctl create`. Without `shared`, a macos box is a VM of its
+  own, with its own cores, sudo and `brew install`, and a `macos-desktop`
+  box has app windows, for macOS UI tests.
 - An `android` box is a Linux VM with one Android emulator device booted,
   a Pixel 8, Pixel Fold or Pixel Tablet, shown to the person in the panel.
   It has no desktop. `device` picks the model as for `ios`, and the device
@@ -402,9 +402,9 @@ A person opens a box's own files from the box's row, its page, or the Files tab 
 
 ## Desktops and computer use
 
-Open an app or a URL with `computer_launch`, then read a window with
-`computer_observe`, act on it with `computer_act` and type with
-`computer_type`. Their descriptions say how. Beyond those:
+`computer_launch` opens an app or a URL, `computer_observe` reads a
+window, `computer_act` acts on it and `computer_type` types. Their
+descriptions say how. Beyond those:
 
 - A person can take control of a desktop from BB. While they hold it, every
   computer tool refuses at once; call `computer_take_control` only when they
@@ -467,7 +467,7 @@ host: use `box_run` for the host.
   point, in about 0.4 s, and lists its links, fields and text in a `web
   view` before the app's own controls. An element smaller than the points'
   spacing, 30 points down and a sixth of the screen across, may be
-  missing: use `computer_screenshot` to see the whole page. Chrome on
+  missing: `computer_screenshot` shows the whole page. Chrome on
   Android shows a page's contents only some of the time; otherwise the
   tree has a `web view` whose value says the page is not in it.
 - An app just started, such as Safari for up to 9 s after its first
@@ -518,8 +518,8 @@ the device.
   every override, the battery's too. On Android a clean status bar shows
   9:41, full signal and the battery as `battery` set it, and `battery` sets
   what apps read: level, and charging or not.
-- `location` sets the simulated location. Leave out both `latitude` and
-  `longitude` to clear it. iOS cannot read it back, so the state shows what
+- `location` sets the simulated location, and clears it without both
+  `latitude` and `longitude`. iOS cannot read it back, so the state shows what
   BB Box set. An Android emulator always has a location, so clearing it
   gives back the emulator's own.
 - `network` on Android takes `online`, `offline` (airplane mode) or `slow`
@@ -547,8 +547,8 @@ the device.
 ## Recording a desktop or a device
 
 `box_record` records a desktop box's screen, on Linux, macOS or Windows,
-so you can show your work in the thread rather than describe it. Start it, do what the
-video should show, then stop it. Its answer gives a line that plays the
+so the thread sees the work rather than a description of it. A clip holds
+what happens between its start and its stop. Its answer gives a line that plays the
 clip in the thread: put it on its own in your reply. The line shows a file
 of the storage folder of the thread it is in, so BB Box copies the clip to
 your parent threads too: a parent can pass the line on in its own report as

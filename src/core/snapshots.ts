@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { PRODUCT } from "../brand.ts";
+import { factsOnly } from "./advice.ts";
 import {
   BackendError,
   RestoreChanged,
@@ -515,9 +516,15 @@ export function unflushedOf(operation: Pick<SnapshotOperation, "consent">): stri
   return consentOf(operation).unflushedWhy;
 }
 
-function forkGpuRefused(backend: Backend, kind: string): string | null {
-  if (currentKindId(kind) !== "linux-desktop") return `Not forked: a fork of a ${kind} box takes gpu none, as only a linux-desktop fork may have a card now. Fork it with gpu none. ${PRODUCT} copied nothing.`;
-  if (!backend.placeForkGpu) return `Not forked: ${backend.label} gives a fork no GPU. Fork it with gpu none. ${PRODUCT} copied nothing.`;
+function forkGpuRefused(backend: Backend, kind: string): { readonly person: string; readonly agent: string } | null {
+  if (currentKindId(kind) !== "linux-desktop") {
+    const why = `Not forked: a fork of a ${kind} box takes gpu none, as only a linux-desktop fork may have a card now.`;
+    return { person: `${why} Fork it with gpu none. ${PRODUCT} copied nothing.`, agent: `${why} ${PRODUCT} copied nothing.` };
+  }
+  if (!backend.placeForkGpu) {
+    const why = `Not forked: ${backend.label} gives a fork no GPU.`;
+    return { person: `${why} Fork it with gpu none. ${PRODUCT} copied nothing.`, agent: `${why} A fork with gpu none takes no card. ${PRODUCT} copied nothing.` };
+  }
   return null;
 }
 
@@ -1083,7 +1090,11 @@ export class Snapshots {
     if (plan.locked) throw new BoxError("locked", `${backend.label} left box ${box.name} locked (${plan.locked.lock}), so it takes no snapshot. ${plan.locked.fix}`);
     if (plan.busy) throw new BoxError("try_again", `${PRODUCT} cannot take a snapshot of box ${box.name} now: ${plan.busy}`);
     if (!plan.take.ok) throw new BoxError("unsupported", `${PRODUCT} cannot take a snapshot of box ${box.name} now: ${plan.take.why ?? `${backend.label} refused it.`}`);
-    if (memory && !plan.take.memory) throw new BoxError("unsupported", `${PRODUCT} cannot take a snapshot of box ${box.name} with its memory: ${plan.take.memoryWhy ?? "its backend did not say where the memory would go."}`);
+    if (memory && !plan.take.memory) {
+      const why = plan.take.memoryWhy ?? "its backend did not say where the memory would go.";
+      const said = `${PRODUCT} cannot take a snapshot of box ${box.name} with its memory: ${why}`;
+      throw new BoxError("unsupported", said, `${factsOnly(`${PRODUCT} cannot take a snapshot of box ${box.name} with its memory: ${plan.take.memoryWhyForAgent ?? why}`)} box_snapshot with memory false takes one of its disk.`);
+    }
     return { box: { ...box, guest: box.guest }, backend, offer, plan, memory };
   }
 
@@ -2798,7 +2809,7 @@ export class Snapshots {
     if (!offer || offer.fork !== "copy" || !backend.forkSnapshot || !backend.armFork || !backend.planSnapshots || !backend.guestIdentity || (heldCopy && !backend.copyPlan)) throw new BoxError("unsupported", `${backend.label} does not fork ${kind} boxes.`);
     if (input.gpu === "whole" && !(await this.#deps.boxes.wholeCards?.())) throw new BoxError("unsupported", caller.is === "agent" ? WHOLE_CARDS_OFF_FOR_FORK.agent : WHOLE_CARDS_OFF_FOR_FORK.person, WHOLE_CARDS_OFF_FOR_FORK.agent);
     const gpuRefused = input.gpu === "shared" || input.gpu === "whole" ? forkGpuRefused(backend, kind) : null;
-    if (gpuRefused) throw new BoxError("unsupported", gpuRefused);
+    if (gpuRefused) throw new BoxError("unsupported", gpuRefused.person, gpuRefused.agent);
     const safeFrom = offer.forkSafeFrom ?? 1;
     if (target.forkSafe < safeFrom) {
       throw new BoxError(

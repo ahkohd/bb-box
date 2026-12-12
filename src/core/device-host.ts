@@ -549,7 +549,7 @@ export function slotModelRefusal(slotModel: string, asked: string): string {
 }
 
 export function slotSwitchRefusal(slotModel: string, asked: string): string {
-  return `A shared ios box has only the ${slotModel}, the model every slot is made with, so it cannot switch to the ${asked}. Acquire an ios box with dedicated: true for the ${asked}: a VM of its own, which switches between every model box_list gives.`;
+  return `A shared ios box has only the ${slotModel}, the model every slot is made with, so it cannot switch to the ${asked}. An ios box with dedicated: true is a VM of its own, which switches between every model box_list gives, the ${asked} among them.`;
 }
 
 const HOST_WORDS: Readonly<Record<HostKind, string>> = {
@@ -566,6 +566,40 @@ export function placementWords(placement: Placement): string {
 
 export function sharedBoxWords(kind: string): string {
   return `A shared ${kind} box`;
+}
+
+function ownVm(kind: string): string {
+  return kind === "macos" ? "A macos box without shared is a VM of its own" : "An ios box with dedicated: true is a VM of its own";
+}
+
+export function stopRefusalForAgent(kind: string): string {
+  return `${sharedBoxWords(kind)} cannot be stopped on its own: it shares its host with other boxes. ${ownVm(kind)}, which stops on its own.`;
+}
+
+export function restartRefusalForAgent(kind: string): string {
+  return `${sharedBoxWords(kind)} cannot be restarted on its own: it shares its host with other boxes. ${ownVm(kind)}, which restarts on its own.${kind === "ios" ? " box_device reboot reboots its device." : ""}`;
+}
+
+export function resizeRefusalForAgent(kind: string): string {
+  return `${sharedBoxWords(kind)} has no size of its own, so it cannot be resized. ${ownVm(kind)}, with a size of its own.`;
+}
+
+export function grantRefusalForAgent(kind: string): string {
+  return `${sharedBoxWords(kind)} has no console session, so there is nothing to grant macOS permissions to. ${ownVm(kind)}, with a console session.`;
+}
+
+export function noDesktopRefusalForAgent(name: string, kind: string): string {
+  const own = kind === "macos" ? "A macos-desktop box is a VM with a desktop." : `${ownVm(kind)}, with a desktop.`;
+  return `Box ${name} is ${sharedBoxWords(kind).toLowerCase()}, a macOS user on a shared iOS host with no console session: it has no desktop, so nothing it runs can open a window, take a screenshot or be driven by the computer tools. ${own}`;
+}
+
+export function sizeRefusalForAgent(kind: string): string {
+  return `${sharedBoxWords(kind)} has no size of its own. ${ownVm(kind)}, with a size of its own.`;
+}
+
+export function sharedRefusalForAgent(kind: SlotKind): string {
+  const own = kind === "ios" ? "An ios box without shared, or with dedicated: true, is a VM of its own." : `${ownVm(kind)}.`;
+  return `${NO_SHARED_IOS_HOST}, so ${kind === "ios" ? "an" : "a"} ${kind} box cannot have a slot on one yet. ${own}`;
 }
 
 function ownVmAsking(kind: string): string {
@@ -596,11 +630,10 @@ export function noDesktopRefusal(name: string, kind: string): string {
 }
 
 export function rootRefusalWords(kind: string): string {
-  const asking = kind === "macos" ? "Acquire a macos box without shared for a VM of its own" : "Ask for dedicated: true for a VM of its own";
-  return `no, the box user cannot use sudo or brew install on a shared host. ${asking}`;
+  return `no, the box user cannot use sudo or brew install on a shared host. ${ownVm(kind)}, with sudo`;
 }
 
-export const SHARED_MACOS_DESKTOP_WORDS = "none. A shared macos box has no console session: no app windows, screenshots, computer use or macOS permission grants. Acquire a macos box without shared for a VM of its own";
+export const SHARED_MACOS_DESKTOP_WORDS = "none. A shared macos box has no console session: no app windows, screenshots, computer use or macOS permission grants. A macos box without shared is a VM of its own";
 
 export const SHARED_MACOS_WORDS =
   "a macOS user on a Mac or VM shared with ios boxes, ready in seconds, for commands, builds and the iOS Simulator, with its own files and keychain, but no sudo, Homebrew installs, desktop or app windows, and cores, ports and processes shared";

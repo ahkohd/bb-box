@@ -50,6 +50,7 @@ import { VideoWants } from "./video-wants.ts";
 import { ServerWebSocket, type WsMessage } from "./ws.ts";
 
 export const KEPT_ANSWERS = 200;
+export const STALE_POINT_WORDS = "The device turned or changed since that point was taken. A new screenshot gives points for the screen as it is now.";
 export const DEADLINES_MS = CONTROL_DEADLINES_MS;
 const FIRST_FRAME_MS = 10_000;
 const VIDEO = 4;
@@ -1070,10 +1071,10 @@ export class DeviceServer {
     const driver = this.#options.driver;
     const generation = this.#state.geometry?.generation;
     const current = () => {
-      if (this.#geometryWait || this.#state.geometry?.generation !== generation) throw new Refused("stale-geometry", "The device turned or changed since that point was taken. Take another screenshot.");
+      if (this.#geometryWait || this.#state.geometry?.generation !== generation) throw new Refused("stale-geometry", STALE_POINT_WORDS);
     };
     const point = (at: { readonly x: number; readonly y: number; readonly generation: number }): TouchContact => {
-      if (at.generation !== generation) throw new Refused("stale-geometry", "The device turned or changed since that point was taken. Take another screenshot.");
+      if (at.generation !== generation) throw new Refused("stale-geometry", STALE_POINT_WORDS);
       current();
       return { id: 0, x: at.x, y: at.y };
     };

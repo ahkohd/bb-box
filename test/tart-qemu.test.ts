@@ -16,7 +16,7 @@ import { parseQemuState, qemuPruneBuildsScript, qemuReplaceScript, qemuStartScri
 import type { AcquireHooks, BoxIdentity, MachineSize, Guest, ReleaseHooks } from "../src/backends/types.ts";
 import { CUA_PIPE, NAME_WINDOWS_SCRIPT, parseNamed } from "../src/backends/windows.ts";
 import { FAKE_DISK_GIB, FAKE_MAC, FAKE_WINDOWS_IMAGE, WINDOWS_TOOLS, addImage, addWindowsImage, fakeMacTools, fakeQemu, fakeSwift, imageRecord, tartConfig } from "./fake-mac.ts";
-import { EXPIRED_ON, FAKE_SSH_BINARY, MemoryStorage, NOT_SET_NEVER_TO_EXPIRE, fakeSsh, testContext, windowsWithExpiringPassword } from "./helpers.ts";
+import { EXPIRED_ON, FAKE_SSH_BINARY, MemoryStorage, NOT_SET_NEVER_TO_EXPIRE, fakeSsh, oneBoxFitsMiB, testContext, windowsWithExpiringPassword } from "./helpers.ts";
 
 const MAC = FAKE_MAC;
 /** Where the fake ssh runs what BB Box sends a Windows VM, which it reaches at 127.0.0.1 through the Mac. */
@@ -514,6 +514,12 @@ test("a Windows VM resizes with a restart: Windows shuts down, its config and ov
     { part: "disk", from: 64, to: 80, way: "restart" },
   ]);
   assert.equal(plan.downSeconds, 40);
+  const short = await backend.planResize(guest, KIND, { ...to, memoryMiB: 1024 * GiB }, [], signal());
+  const limit = short.room.hosts[0]!.limits.find((each) => each.resource === "memory")!;
+  assert.equal(short.room.ok, false);
+  assert.equal(oneBoxFitsMiB(short.room), SMALL.memoryMiB + limit.total! - limit.used - limit.reserve);
+  assert.equal(oneBoxFitsMiB((await backend.planResize(guest, KIND, { ...to, cores: 1024, memoryMiB: 1024 * GiB }, [], signal())).room), undefined, "refused for its cores too");
+  assert.equal(oneBoxFitsMiB((await backend.planResize(guest, KIND, { ...to, memoryMiB: 1024 * GiB, diskGiB: 100_000 }, [], signal())).room), undefined, "refused for its disk too");
   await assert.rejects(backend.planResize(guest, KIND, { ...to, diskGiB: 40 }, [], signal()), /disk only grows, and this one's is 64 GiB/);
 
   const resized = await backend.resize(guest, KIND, to, { restart: true }, signal());
@@ -567,6 +573,9 @@ test("a Windows box's disk may grow by what the Mac has free beyond the disk kep
     new RegExp(`mac1 has [\\d.]+ GiB of disk free and keeps ${reserve} GiB free, so a 72 GiB disk, 8 GiB more than the Windows image's, does not fit\\. Ask for a smaller disk`),
   );
   assert.match((await backend.capacity("macos", disk(66), [], signal())).message!, /a Tart box keeps its image's disk/);
+  const both = await backend.capacity(KIND, { ...disk(72), memoryMiB: 1024 * GiB }, [], signal());
+  assert.match(both.message!, /of memory free/);
+  assert.equal(oneBoxFitsMiB(both), undefined, "refused for its disk too");
 });
 
 test("a Windows fill needs its memory free on disk beyond the disk kept free, for its save; a box does not", async () => {
@@ -799,6 +808,7 @@ test("a running Windows VM counts its memory and 2 GiB for QEMU, and not against
   const full = await backend.capacity(KIND, sized(101), [], signal());
   assert.equal(full.ok, false);
   assert.match(full.message!, /mac1 has 118 GiB of memory free and keeps 16 GiB free, so a box with 101 GiB, and 2 GiB for QEMU, does not fit/);
+  assert.equal(oneBoxFitsMiB(full), 100 * GiB, "the box's memory, less QEMU's 2 GiB");
 
   await backend.stop(guest, signal());
   assert.equal(memory(await backend.capacity(KIND, sized(101), [], signal())), 0, "a saved VM takes no memory");

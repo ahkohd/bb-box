@@ -322,7 +322,7 @@ export class ProxmoxSnapshotting {
     };
   }
 
-  #memoryTarget(config: Record<string, unknown>, configs: ReadonlyMap<string, StorageConfig> | Error): { readonly name: string } | { readonly why: string } {
+  #memoryTarget(config: Record<string, unknown>, configs: ReadonlyMap<string, StorageConfig> | Error): { readonly name: string } | { readonly why: string; readonly agentWhy?: string } {
     const set = typeof config.vmstatestorage === "string" && config.vmstatestorage ? config.vmstatestorage : null;
     if (set) return { name: set };
     if (configs instanceof Error) return { why: `${PRODUCT} cannot read the storage settings Proxmox chooses a memory snapshot's storage by: ${configs.message.replace(/\.$/, "")}` };
@@ -334,7 +334,10 @@ export class ProxmoxSnapshotting {
     if (!pool.length) return { why: `it has no disk on a storage, so ${PRODUCT} cannot tell where Proxmox would save its memory` };
     const files = pool.filter((name) => configs.get(name)!.path !== null);
     const candidates = files.length ? files : pool;
-    if (candidates.length > 1) return { why: `Proxmox would save its memory on one of ${candidates.join(", ")}, and ${PRODUCT} cannot tell which. Set vmstatestorage on the VM, or take one without memory` };
+    if (candidates.length > 1) {
+      const which = `Proxmox would save its memory on one of ${candidates.join(", ")}, and ${PRODUCT} cannot tell which`;
+      return { why: `${which}. Set vmstatestorage on the VM, or take one without memory`, agentWhy: which };
+    }
     return { name: candidates[0]! };
   }
 
@@ -396,9 +399,13 @@ export class ProxmoxSnapshotting {
     }
     let memory: SnapshotPlan["take"]["memory"] = null;
     let memoryWhy: string | null = null;
+    let memoryWhyForAgent: string | null = null;
     if (this.#holds.includes("disk-and-memory")) {
       const target = this.#memoryTarget(config, configs);
-      if ("why" in target) memoryWhy = `${target.why}.`;
+      if ("why" in target) {
+        memoryWhy = `${target.why}.`;
+        memoryWhyForAgent = target.agentWhy ? `${target.agentWhy}.` : null;
+      }
       else {
         const memoryStorage = target.name === storageName ? storage : await this.#storage(api, target.name, configs, signal);
         if (!memoryStorage) memoryWhy = `${PRODUCT} cannot read storage ${target.name}, where Proxmox would save its memory.`;
@@ -417,6 +424,7 @@ export class ProxmoxSnapshotting {
         pause: mayRun(status) ? PAUSES_FOR_AN_UNKNOWN_TIME : NO_PAUSE,
         memory,
         memoryWhy,
+        memoryWhyForAgent,
       },
       restore: await this.#restorePlan(api, guest, config, { type, restores, privileges, lock, lockWhy, takeWhy: reasons[0] ?? null }, target, signal),
       keep: await this.#keepPlan(api, vmid, fork, status?.diskUsed ?? null, signal),

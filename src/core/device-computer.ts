@@ -279,7 +279,7 @@ export class DeviceComputer {
 
   #window(window: WindowRef | undefined): void {
     if (window === undefined || window === "desktop" || window === DEVICE_WINDOW) return;
-    throw new ComputerError("stale", `A device box has one window, ${DEVICE_WINDOW}, the device's screen: there is no window ${window}.`, `Give window ${DEVICE_WINDOW}, or leave window out.`);
+    throw new ComputerError("stale", `A device box has one window, ${DEVICE_WINDOW}, the device's screen: there is no window ${window}.`, `A call with window ${DEVICE_WINDOW}, or without window, acts on the device's screen.`);
   }
 
   #gate(box: BoxRecord): void {

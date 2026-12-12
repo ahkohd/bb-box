@@ -27,6 +27,7 @@ describe("the SSH host pool's Mac lends iOS slots (064 unit 5)", { timeout: 300_
     const capacity = await backend.capacity("ios", sizeOf("ios"), [], wait());
     assert.equal(capacity.ok, false);
     assert.match(capacity.message!, /lends ios boxes only as slots on its Macs/);
+    assert.equal(capacity.agentMessage, "The SSH host pool lends ios boxes only as slots on its Macs, each a macOS user with its own device. An ios box with shared: true takes one.");
     assert.match(backend.offerNote("ios")!, /^iOS slots on 1 physical Mac \(8 cores, 16 GiB\), up to 12 on each, only with shared: true/);
     assert.equal(backend.free("ios"), null);
   });

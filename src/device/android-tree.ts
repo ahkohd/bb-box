@@ -314,7 +314,7 @@ function identifierOf(id: string, pkg: string): string | null {
   return id.startsWith(`${pkg}:id/`) ? id.slice(pkg.length + 4) : id;
 }
 
-export const PAGE_NOT_SHOWN_WORDS = "its page is not in the tree: Chrome is not showing the page to accessibility now. Use computer_screenshot to see it";
+export const PAGE_NOT_SHOWN_WORDS = "its page is not in the tree: Chrome is not showing the page to accessibility now, and computer_screenshot shows it";
 
 function isPageNotShown(node: AndroidNode): boolean {
   return node.description === "Web View" && !node.children.length;

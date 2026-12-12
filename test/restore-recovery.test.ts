@@ -2,7 +2,8 @@ import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SnapshotFailed, type Backend, type Guest, type SnapshotHooks, type SnapshotRef, type TaskOutcome } from "../src/backends/types.ts";
-import type { BoxRecord } from "../src/core/boxes.ts";
+import { errorForAgent, type BoxRecord } from "../src/core/boxes.ts";
+import { factsOnly } from "../src/core/advice.ts";
 import type { Caller, SnapshotOperation } from "../src/core/snapshot.ts";
 import { COMMAND, THREAD, armedWorld, readIn, readyBox, rejection, standing, untilHeld, untilStep, world, writeIn, type World } from "./snapshot-world.ts";
 
@@ -562,6 +563,16 @@ async function endsStoppedAndFailed(state: World, box: BoxRecord, operation: Sna
   assert.equal(rollbacksRun(state), rollbacks, "no further rollback at a later sweep");
   assert.equal(await state.backend.power((await current(state, box)).guest!), "stopped");
 }
+
+test("an agent reads that a box is part-restored, without the person's call to restore it again or release it (126)", async () => {
+  const state = world();
+  const box = await targetBox(state);
+  const operation = await rollbackCutShort(state, box, { state: "missing", words: "Proxmox has no task t1." });
+  assert.equal(await state.snapshots.recover(), 1);
+  const facts = /BB Box does not roll it back again on its own\. A new restore first takes a fresh undo, of this part-restored disk\.$/;
+  assert.match(factsOnly(state.store.operation(operation.id)!.error!), facts);
+  assert.match(errorForAgent(await current(state, box))!, facts);
+});
 
 test("with no node restart, a rollback task that failed is not rolled back again, at once or after BB Box restarts", async () => {
   const state = world();

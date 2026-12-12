@@ -47,7 +47,7 @@ function windowsDesktopRestore(plan: SnapshotPlan): SnapshotPlan["restore"] {
 export function windowsDesktopSnapshotPlan(plan: SnapshotPlan): SnapshotPlan {
   return {
     storage: plan.storage,
-    take: { ...plan.take, memoryAboutMs: null, memory: null, memoryWhy: WINDOWS_DISK_ONLY },
+    take: { ...plan.take, memoryAboutMs: null, memory: null, memoryWhy: WINDOWS_DISK_ONLY, memoryWhyForAgent: null },
     restore: windowsDesktopRestore(plan),
     keep: {
       way: "no",

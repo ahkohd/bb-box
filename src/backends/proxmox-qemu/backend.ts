@@ -108,6 +108,7 @@ import {
   type ImageBox,
   type ImageBuild,
   type Limit,
+  withMemoryFit,
   type PoolMember,
   type PowerState,
   type ReleaseHooks,
@@ -236,7 +237,7 @@ const LINUX_KIND: BoxKind = {
   id: "linux",
   label: "Linux",
   description:
-    "A Linux VM with its own kernel, for kernel modules, systemd as on a machine, and work a container cannot do. It starts slower than a container, so ask for it as linux-vm, or as linux-kvm for KVM inside where the host allows it; a linux box elsewhere starts sooner.",
+    "A Linux VM with its own kernel, for kernel modules, systemd as on a machine, and work a container cannot do. It starts slower than a container, and is the kind linux-vm, or linux-kvm for KVM inside where the host allows it; a linux box elsewhere starts sooner.",
   requires: [],
   capabilities: {
     os: "linux",
@@ -264,7 +265,7 @@ const LINUX_DESKTOP_KIND: BoxKind = {
   id: "linux-desktop-cpu",
   label: "Linux desktop",
   description:
-    "A Linux desktop VM drawn by the CPU, with its own kernel, for computer use and browsers where the box needs kernel modules or systemd as on a machine. It starts slower than a container, so ask for it by its provider; a linux-desktop-cpu box elsewhere starts sooner.",
+    "A Linux desktop VM drawn by the CPU, with its own kernel, for computer use and browsers where the box needs kernel modules or systemd as on a machine. It starts slower than a container, and box_acquire gives one with on set to its provider; a linux-desktop-cpu box elsewhere starts sooner.",
   requires: [],
   capabilities: {
     ...LINUX_KIND.capabilities,
@@ -425,7 +426,7 @@ export const ROOT_FACT = "Root file system";
 
 function rootNotGrown(error: unknown): GuestFact {
   const why = error instanceof Error ? error.message : String(error);
-  return { label: ROOT_FACT, value: `Not grown over its disk: ${why.replace(/\.?$/, ".")} Run growpart and resize2fs in the box, or resize its disk again.` };
+  return { label: ROOT_FACT, value: `Not grown over its disk: ${why.replace(/\.?$/, ".")} It grows with growpart and resize2fs in the box, or with another resize of its disk.` };
 }
 
 function withRootFact(guest: Guest, unfilled: GuestFact | null): Guest {
@@ -1199,7 +1200,8 @@ export class ProxmoxQemuBackend implements Backend {
       problems.push(`Every VMID from ${first} to ${last} is in use. Release a box, or widen the VMID range in ${PRODUCT}'s settings.`);
     }
     const ok = problems.length === 0;
-    return { ok, message: ok ? null : problems[0]!, warm, hosts: [{ host: api.node, ok, limits }] };
+    const fitsMiB = memoryProblem && problems.length === 1 ? memoryFree - keepMemoryMiB : null;
+    return { ok, message: ok ? null : problems[0]!, warm, hosts: [{ host: api.node, ok, limits: withMemoryFit(limits, fitsMiB) }] };
   }
 
   /**
@@ -1576,6 +1578,7 @@ export class ProxmoxQemuBackend implements Backend {
     const limits: Limit[] = [{ resource: "memory", used: memoryUsed, total: memoryTotal, reserve: keepMemoryMiB, unit: "MiB" }];
     const problems: string[] = [];
     if (node.cpus !== null && to.cores > node.cpus) problems.push(`${api.node} has ${node.cpus} CPU threads, fewer than the ${to.cores} cores asked for. Ask for at most ${node.cpus} cores.`);
+    const refusedBefore = problems.length;
     if (restart && memoryTotal > 0 && to.memoryMiB + effectiveMargin > memoryTotal) {
       problems.push(
         `${api.node} has ${formatMiB(memoryTotal)} of memory and keeps a ${formatMiB(effectiveMargin)} start memory margin, ` +
@@ -1598,6 +1601,7 @@ export class ProxmoxQemuBackend implements Backend {
         );
       }
     }
+    const memoryRefused = problems.length - refusedBefore;
     const grow = to.diskGiB !== null ? Math.max(0, to.diskGiB - (from.diskGiB ?? to.diskGiB)) : 0;
     if (disk) {
       const diskTotal = Math.floor(disk.total / MiB);
@@ -1613,7 +1617,8 @@ export class ProxmoxQemuBackend implements Backend {
       }
     }
     const ok = problems.length === 0;
-    return { ok, message: ok ? null : problems[0]!, warm: null, hosts: [{ host: api.node, ok, limits }] };
+    const fitsMiB = refusedBefore === 0 && memoryRefused > 0 && problems.length === memoryRefused ? Math.min(from.memoryMiB + memoryFree - keepMemoryMiB, restart ? memoryTotal - effectiveMargin : Infinity) : null;
+    return { ok, message: ok ? null : problems[0]!, warm: null, hosts: [{ host: api.node, ok, limits: withMemoryFit(limits, fitsMiB) }] };
   }
 
   /** A stop hibernates the VM to disk, which frees its memory, and a start resumes it. */

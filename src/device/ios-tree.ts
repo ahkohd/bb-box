@@ -104,7 +104,7 @@ export function iosTree(raw: unknown, scale: number): readonly DeviceElement[] {
 export const SCREEN_BY_POINTS = { across: 6, downPoints: 30, atOnce: 8 } as const;
 export const READ_BY_POINTS_WORDS = "read point by point, as iOS named no app in front";
 export const STARTING_WORDS = "still starting: iOS shows none of its elements yet, so observe again in a few seconds";
-export const PAGE_BY_POINTS_WORDS = "its page, read point by point, as iOS lists a web page's elements only that way: an element smaller than the points' spacing may be missing, so use computer_screenshot to see the whole page";
+export const PAGE_BY_POINTS_WORDS = "its page, read point by point, as iOS lists a web page's elements only that way: an element smaller than the points' spacing may be missing, and computer_screenshot shows the whole page";
 
 function coversScreen(element: DeviceElement, screen: { readonly width: number; readonly height: number }): boolean {
   return !element.label && element.frame.width * element.frame.height >= screen.width * screen.height * 0.9;

@@ -77,7 +77,7 @@ test("the plan reads the root disk's storage, its use and its thin metadata, and
   const { guest } = await box(state);
   const plan = await state.backend.planSnapshots(guest, "linux", null);
   assert.deepEqual(plan.storage, { key: "proxmox:pve:local-lvm", name: "local-lvm", type: "lvmthin", percentFull: 33.3, metadataPercentFull: 9.8, metadataUnread: null, totalBytes: 900 * 2 ** 30, usedBytes: 300 * 2 ** 30 });
-  assert.deepEqual(plan.take, { ok: true, why: null, aboutMs: 1000, memoryAboutMs: null, addsBytes: 0, pause: { pauses: true, aboutMs: null, basis: null }, memory: null, memoryWhy: null });
+  assert.deepEqual(plan.take, { ok: true, why: null, aboutMs: 1000, memoryAboutMs: null, addsBytes: 0, pause: { pauses: true, aboutMs: null, basis: null }, memory: null, memoryWhy: null, memoryWhyForAgent: null });
   assert.equal(plan.locked, null);
   assert.equal(plan.restore.way, "rollback");
   assert.equal(plan.restore.undo, "snapshot");

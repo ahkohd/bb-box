@@ -71,6 +71,7 @@ import {
   type LeasedAddressNow,
   type ImageBuild,
   type Limit,
+  withMemoryFit,
   type MachineAccess,
   type PowerState,
   type ReleaseHooks,
@@ -857,12 +858,12 @@ export class DockerBackend implements Backend {
   }
 
   #partRefusal(kind: string, part: GpuPart): GpuRefusal | null {
-    if (part === "none") return kind === "linux-desktop" ? { person: `${this.label} gives linux-desktop boxes a GPU. Ask for a linux-desktop-cpu box for a desktop drawn by the CPU.`, agent: `Not made: a linux-desktop on Docker always has a GPU. Ask for a linux-desktop-cpu box. ${PRODUCT} changed nothing.` } : null;
+    if (part === "none") return kind === "linux-desktop" ? { person: `${this.label} gives linux-desktop boxes a GPU. Ask for a linux-desktop-cpu box for a desktop drawn by the CPU.`, agent: `Not made: a linux-desktop on Docker always has a GPU. A linux-desktop-cpu box has a desktop drawn by the CPU. ${PRODUCT} changed nothing.` } : null;
     if (!this.#gpuParts(kind)?.includes(part)) {
       if (part === "whole" && this.#gpuParts(kind)?.includes("shared")) return wholeCardsOff(this);
       return {
         person: `${this.label} gives ${kind} boxes no GPU${this.#config.gpus ? "" : ": GPU boxes are off in its settings"}. Ask for gpu none.`,
-        agent: `Not made: ${this.label} gives ${kind} boxes no GPU. Ask for gpu none. ${PRODUCT} changed nothing.`,
+        agent: `Not made: ${this.label} gives ${kind} boxes no GPU. A box with gpu none has no GPU. ${PRODUCT} changed nothing.`,
       };
     }
     return null;
@@ -1029,7 +1030,7 @@ export class DockerBackend implements Backend {
         is: "refused",
         refusal: {
           person: `${capitalise(host)} cannot give a box a GPU now: ${why}. Run bb box doctor.`,
-          agent: `Not made: ${host} cannot give a box a GPU now: ${why}. Ask for gpu none. ${PRODUCT} changed nothing.`,
+          agent: `Not made: ${host} cannot give a box a GPU now: ${why}. A box with gpu none has no GPU. ${PRODUCT} changed nothing.`,
         },
         limits: [],
       };
@@ -1136,7 +1137,7 @@ export class DockerBackend implements Backend {
     if (other === null) return null;
     return {
       person: `${this.label} reaches the same Docker daemon as the backend ${other}, so ${PRODUCT} places no GPU box through it: two backends on one daemon would each count only their own boxes on its cards. Ask for gpu none here, or remove one of them in BB Box's settings.`,
-      agent: `Not made: ${this.label} reaches the same Docker daemon as another backend, so ${PRODUCT} places no GPU box through it. Ask for gpu none, or for another provider. ${PRODUCT} changed nothing.`,
+      agent: `Not made: ${this.label} reaches the same Docker daemon as another backend, so ${PRODUCT} places no GPU box through it. A box with gpu none has no GPU, and box_list says which providers have cards. ${PRODUCT} changed nothing.`,
     };
   }
 
@@ -1168,6 +1169,7 @@ export class DockerBackend implements Backend {
     ];
 
     let why: string | null = null;
+    let fitsMiB: number | null = null;
     if (size.diskGiB !== null) {
       why = `a Docker box shares the host's disk, so ${PRODUCT} cannot give it a ${size.diskGiB} GiB disk of its own. Ask for the base disk`;
     } else if (info.cpus && size.cores > info.cpus) {
@@ -1177,6 +1179,7 @@ export class DockerBackend implements Backend {
         `${host} has ${guests} of the ${this.#config.boxes} ${PRODUCT} containers it may have, counting stopped boxes and other installs' boxes. ` +
         `Release a box, or raise the most boxes in ${PRODUCT}'s settings`;
     } else if (memoryFree - size.memoryMiB < reserve) {
+      fitsMiB = memoryFree - reserve;
       // Leads with what binds: the box when it needs more than is free, otherwise the memory kept free.
       const box = `a box with ${formatMiB(size.memoryMiB)}`;
       why =
@@ -1187,7 +1190,7 @@ export class DockerBackend implements Backend {
               ? `Ask for less memory, release a box, or lower the memory kept free in ${PRODUCT}'s settings`
               : `Release a box, or lower the memory kept free in ${PRODUCT}'s settings`);
     }
-    return { capacity: { host, ok: why === null, limits }, why };
+    return { capacity: { host, ok: why === null, limits: withMemoryFit(limits, fitsMiB) }, why };
   }
 
   #full(kind: string, why: string): string {
@@ -1859,7 +1862,7 @@ export class DockerBackend implements Backend {
     if (to === "whole" && known && !known.uuidKnown) {
       const refusal: GpuRefusal = {
         person: `No card is free for ${name} alone: ${PRODUCT} could not read ${named}, so it cannot tell what uses it. Keep the GPU shared, or run bb box doctor.`,
-        agent: `Not resized: no card is free for ${name} alone: ${PRODUCT} could not read ${named}. Keep the GPU shared. ${PRODUCT} changed nothing.`,
+        agent: `Not resized: no card is free for ${name} alone: ${PRODUCT} could not read ${named}. The box keeps its shared GPU. ${PRODUCT} changed nothing.`,
       };
       return change("live", refusal.person, refusal);
     }
@@ -1877,7 +1880,7 @@ export class DockerBackend implements Backend {
       const on = (audience: "person" | "agent") => `${capitalise(named!)} has ${listOf(list(audience))} on it, and on Docker a box cannot move to another card`;
       const refusal: GpuRefusal = {
         person: `No card is free for ${name} alone. ${on("person")}. Release ${holders.length === 1 ? "it" : "one of them"}, or keep the GPU shared.`,
-        agent: `Not resized: no card is free for ${name} alone. ${on("agent")}. Keep the GPU shared. ${PRODUCT} changed nothing.`,
+        agent: `Not resized: no card is free for ${name} alone. ${on("agent")}. The box keeps its shared GPU. ${PRODUCT} changed nothing.`,
       };
       return change("live", refusal.person, refusal, others);
     }
@@ -1950,16 +1953,18 @@ export class DockerBackend implements Backend {
     const limits: Limit[] = [{ resource: "memory", used: memoryUsed, total: info.memoryMiB, reserve, unit: "MiB" }];
     const grow = to.memoryMiB - from.memoryMiB;
     let why: string | null = null;
+    let fitsMiB: number | null = null;
     if (info.cpus && to.cores > info.cpus) {
       why = `${host} has ${info.cpus} cores, fewer than the ${to.cores} asked for. Ask for at most ${info.cpus} cores.`;
     } else if (grow > 0 && memoryFree - grow < reserve) {
+      fitsMiB = from.memoryMiB + memoryFree - reserve;
       why =
         grow > memoryFree
           ? `${host} has ${formatMiB(Math.max(0, memoryFree))} of memory free, less than the ${formatMiB(grow)} more the box needs. Ask for less memory or release a box.`
           : `${host} has ${formatMiB(memoryFree)} of memory free and keeps ${formatMiB(reserve)} free, so the ${formatMiB(grow)} more the box needs does not fit. ` +
             `Ask for less memory, release a box, or lower the memory kept free in ${PRODUCT}'s settings.`;
     }
-    return { ok: why === null, message: why, warm: null, hosts: [{ host, ok: why === null, limits }] };
+    return { ok: why === null, message: why, warm: null, hosts: [{ host, ok: why === null, limits: withMemoryFit(limits, fitsMiB) }] };
   }
 
   async gpuRoom(kind: string): Promise<GpuRoom> {

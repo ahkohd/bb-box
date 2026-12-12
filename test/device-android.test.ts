@@ -24,6 +24,7 @@ import { decode, encode } from "../src/device/protobuf.ts";
 import { EMULATOR_SCHEMA, GRPC_METHODS } from "../src/device/schemas.ts";
 import type { Ran, Runner } from "../src/device/simctl.ts";
 import { deviceModel } from "../src/core/device.ts";
+import { factsOnly } from "../src/core/advice.ts";
 import type { BoxRecord } from "../src/core/boxes.ts";
 import { wantsDevice } from "../src/plugin/devices.ts";
 import { deviceLines, devicesText } from "../src/plugin/views.ts";
@@ -462,7 +463,7 @@ describe("the Android driver", () => {
     await until("failed", () => driver.readBack().then((state) => state.power.is === "failed"));
     const failed = (await driver.readBack()).power;
     assert.equal(failed.is === "failed" && failed.error.code, "device-exited");
-    assert.match(failed.is === "failed" ? failed.error.words : "", /stopped twice within 5 minutes/);
+    assert.match(failed.is === "failed" ? failed.error.words : "", /stopped twice within 5 minutes, so BB Box leaves it stopped\. A reboot of the device, or a restart of the box, starts it again\.$/);
     assert.ok(lines.some((line) => /ended without being asked/.test(line)));
     await driver.control({ action: "reboot" }, AbortSignal.timeout(5000), { personHasControl: false });
     assert.deepEqual(emulator.calls.slice(2), ["start pixel_8 cold"]);
@@ -1002,7 +1003,7 @@ describe("the emulator's service", () => {
     const seen: string[] = [];
     let firewall: Partial<Ran> = { code: 1, stderr: "bb-box-device-firewall: the table inet bb_box_device is not loaded" };
     const emulator = new Emulator({ dir, home, alive: () => true, log: () => {}, manager: async () => "systemd", run: async (program, args, options) => (program.endsWith("firewall") ? { code: 0, stdout: "", stderr: "", ...firewall } : runner({}, seen)(program, args, options)) });
-    await assert.rejects(emulator.start("pixel_8", { cold: false, signal: AbortSignal.timeout(1000) }), (error: unknown) => error instanceof EmulatorRefused && error.failure === "firewall-missing" && /not loaded/.test(error.message));
+    await assert.rejects(emulator.start("pixel_8", { cold: false, signal: AbortSignal.timeout(1000) }), (error: unknown) => error instanceof EmulatorRefused && error.failure === "firewall-missing" && /not loaded/.test(error.message) && factsOnly(error.message) === error.message);
     firewall = { code: 0 };
     assert.deepEqual(await emulator.start("pixel_8", { cold: false, signal: AbortSignal.timeout(1000) }), { cold: false, unsaved: false });
     assert.ok(existsSync(join(dir, "emulator-unsaved-pixel_8")));

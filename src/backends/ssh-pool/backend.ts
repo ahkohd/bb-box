@@ -173,6 +173,7 @@ function macOffer(desktop: boolean, features: readonly string[], video = false):
 }
 
 const SLOTS_ONLY_WORDS = "The SSH host pool lends ios boxes only as slots on its Macs, each a macOS user with its own device. Ask for shared: true.";
+const SLOTS_ONLY_AGENT_WORDS = "The SSH host pool lends ios boxes only as slots on its Macs, each a macOS user with its own device. An ios box with shared: true takes one.";
 
 function slotOffer(device: DeviceOffer): BoxKind {
   return {
@@ -678,7 +679,7 @@ export class SshPoolBackend implements Backend {
 
   async capacity(kind: string, size: MachineSize, pending: readonly Acquiring[], signal?: AbortSignal): Promise<Capacity> {
     this.#offer(kind);
-    if (kind === SLOT_KIND) return { ok: false, message: SLOTS_ONLY_WORDS, warm: null, hosts: [{ host: POOL_HOST, ok: false, limits: [] }] };
+    if (kind === SLOT_KIND) return { ok: false, message: SLOTS_ONLY_WORDS, agentMessage: SLOTS_ONLY_AGENT_WORDS, warm: null, hosts: [{ host: POOL_HOST, ok: false, limits: [] }] };
     const all = await this.#survey(signal);
     const views = all.filter((view) => this.#lists(view.machine, kind));
     // Acquires that have not claimed a machine take theirs first, as their claims would; those that have claimed one show as held.

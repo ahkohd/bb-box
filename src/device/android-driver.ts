@@ -381,7 +381,7 @@ export class AndroidDriver implements DeviceDriver {
       const ended = this.#running?.pid;
       this.#running = null;
       if (again) {
-        const said = `The ${target.model} stopped twice within ${DEVICE_EXITS_WINDOW_MS / 60_000} minutes, so ${PRODUCT} leaves it stopped. Reboot the device, or restart the box, to start it again.`;
+        const said = `The ${target.model} stopped twice within ${DEVICE_EXITS_WINDOW_MS / 60_000} minutes, so ${PRODUCT} leaves it stopped. A reboot of the device, or a restart of the box, starts it again.`;
         this.#log(`device: ${said}`);
         this.#power = { is: "failed", error: { code: "device-exited", words: said }, since: now };
         this.#changed();

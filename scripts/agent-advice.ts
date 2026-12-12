@@ -77,6 +77,10 @@ function nameOf(node: ts.Node): string | null {
 
 const PERSON_PROPERTY = /^(?:person|people|personMessage)$/;
 
+function kindDescription(node: ts.Node): boolean {
+  return ts.isPropertyAssignment(node) && nameOf(node) === "description" && ts.isObjectLiteralExpression(node.parent) && node.parent.properties.some((property) => nameOf(property) === "label") && node.parent.properties.some((property) => nameOf(property) === "capabilities");
+}
+
 function walk(node: ts.Node, visit: (node: ts.Node) => void): void {
   visit(node);
   ts.forEachChild(node, (child) => walk(child, visit));
@@ -179,6 +183,7 @@ export function agentTexts(): AgentText[] {
         if (said) take(source, said, "refusal, agent's text");
       } else if (ts.isVariableDeclaration(node) && AGENT_VARIABLE.test(nameOf(node) ?? "") && node.initializer) take(source, node.initializer, "hints");
       else if (ts.isPropertyAssignment(node) && AGENT_PROPERTY.test(nameOf(node) ?? "")) take(source, node.initializer, `${nameOf(node)} text`);
+      else if (kindDescription(node)) take(source, (node as ts.PropertyAssignment).initializer, "kind description in box_list");
       else if ((ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) && AGENT_FUNCTION.test(nameOf(node) ?? "") && node.body) take(source, node.body, `${nameOf(node)}()`);
       else if (ts.isConditionalExpression(node) && AGENT_CONDITION.test(node.condition.getText(source.tree))) take(source, node.whenTrue, "agent's side");
     });

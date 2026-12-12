@@ -8,7 +8,7 @@ import { toolsForPurposes } from "./purposes.ts";
 import { RESTORE_FORM, RESTORE_FORM_TIMEOUT_MS, isRestoreYes, restoreFormPayload, restoreFormTitle, type RestoreFormPayload } from "./restore-form.ts";
 import type { BbBox } from "./setup.ts";
 import { deletedText, forkMayMissWords, offerSnapshotWords, restoredText, takeCheckText, takenText } from "./snapshot-words.ts";
-import { agentErrorText, boxParam, failure, ready, runsOnBox, thread, using } from "./tools.ts";
+import { agentErrorText, boxParam, failure, ready, runsOnBox, seenByAgent, thread, using } from "./tools.ts";
 import { boxDetail, startingWords } from "./views.ts";
 import { forkedFromWords, isAcquiring, isMachineName } from "../core/boxes.ts";
 
@@ -228,7 +228,7 @@ export function registerSnapshotTools(bb: BbPluginApi, app: BbBox): void {
         }
         const enrolled = await app.boxes.enrolled(settled, signal);
         const mayMiss = answer.snapshot ? forkMayMissWords(answer.snapshot) : null;
-        return `${before}${boxDetail(enrolled, app.control(enrolled))}${mayMiss ? `\n${mayMiss}` : ""}${next(...using(enrolled))}`;
+        return `${before}${boxDetail(seenByAgent(enrolled), app.control(enrolled))}${mayMiss ? `\n${mayMiss}` : ""}${next(...using(enrolled))}`;
       } catch (error) {
         return snapshotFailure(error, "Forking the box");
       }

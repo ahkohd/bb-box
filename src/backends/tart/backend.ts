@@ -100,6 +100,7 @@ import {
   type ImageBox,
   type ImageBuild,
   type Limit,
+  withMemoryFit,
   type MacEncoder,
   type PoolMember,
   type PowerState,
@@ -1323,6 +1324,7 @@ export class TartBackend implements Backend {
       { resource: "disk", ...(otherVolume(state.disk) ? { id: state.disk.volume } : {}), used: state.disk.totalMiB - state.disk.freeMiB, total: state.disk.totalMiB, reserve: diskReserveMiB, unit: "MiB" },
     ];
     let why: string | null = null;
+    let fitsMiB: number | null = null;
     if (size.diskGiB !== null && os !== "windows") {
       // Growing a macOS VM's disk needs its recovery partition removed and its APFS container grown inside the guest.
       why = `a Tart box keeps its image's disk, so ${PRODUCT} cannot give it a ${size.diskGiB} GiB disk yet. Ask for the base disk`;
@@ -1338,6 +1340,7 @@ export class TartBackend implements Backend {
         `${this.#config.vmsPerHost === 2 ? "Two" : this.#config.vmsPerHost} macOS VMs already run on ${host.name}, Apple's limit${names ? ` (${names})` : ""}. ` +
         "Release or stop a macOS box, or stop another VM there";
     } else if (memoryFree - needed < reserve.memoryMiB) {
+      fitsMiB = memoryFree - reserve.memoryMiB - (needed - size.memoryMiB);
       // Leads with what binds: the box when it needs more than is free, otherwise the memory kept free.
       const box = `a box with ${os === "windows" ? `${formatMiB(size.memoryMiB)}, and ${formatMiB(QEMU_OVERHEAD_MIB)} for QEMU,` : formatMiB(size.memoryMiB)}`;
       why =
@@ -1364,7 +1367,8 @@ export class TartBackend implements Backend {
           ? `${host.name} has ${diskFree(state.disk)}, less than ${vm} needs`
           : `${host.name} has ${diskFree(state.disk)} and keeps ${formatMiB(diskReserveMiB)} free, so ${vm} does not fit`;
     }
-    return { capacity: { host: host.name, ok: why === null, limits }, why };
+    const diskShort = state.disk.freeMiB - grow * MiB_PER_GiB < diskReserveMiB;
+    return { capacity: { host: host.name, ok: why === null, limits: withMemoryFit(limits, diskShort ? null : fitsMiB) }, why };
   }
 
   /** The Macs that take new boxes now: a Mac that is off keeps its boxes and takes no more (029). */
@@ -2064,9 +2068,11 @@ export class TartBackend implements Backend {
     const grow = to.memoryMiB - from.memoryMiB;
     const disk = to.diskGiB !== null ? Math.max(0, to.diskGiB - (from.diskGiB ?? to.diskGiB)) : 0;
     let why: string | null = null;
+    let fitsMiB: number | null = null;
     if (state.cpus && to.cores > state.cpus) {
       why = `${host.name} has ${state.cpus} cores, fewer than the ${to.cores} asked for. Ask for at most ${state.cpus} cores.`;
     } else if (grow > 0 && memoryFree - grow < reserve.memoryMiB) {
+      fitsMiB = from.memoryMiB + memoryFree - reserve.memoryMiB;
       why =
         grow > memoryFree
           ? `${host.name} has ${formatMiB(Math.max(0, memoryFree))} of memory free, less than the ${formatMiB(grow)} more the box needs. Ask for less memory or release a box.`
@@ -2075,7 +2081,7 @@ export class TartBackend implements Backend {
     } else if (disk > 0 && state.disk.freeMiB - disk * MiB_PER_GiB < diskReserveMiB) {
       why = `${host.name} has ${diskFree(state.disk)} and keeps ${formatMiB(diskReserveMiB)} free, so ${disk} GiB more disk does not fit. Ask for a smaller disk or release boxes.`;
     }
-    return { ok: why === null, message: why, warm: null, hosts: [{ host: host.name, ok: why === null, limits }] };
+    return { ok: why === null, message: why, warm: null, hosts: [{ host: host.name, ok: why === null, limits: withMemoryFit(limits, disk > 0 && state.disk.freeMiB - disk * MiB_PER_GiB < diskReserveMiB ? null : fitsMiB) }] };
   }
 
   /** A stop suspends a macOS VM, and saves a Windows one through QEMU, which frees its memory and its slot. A Linux VM shuts down. */

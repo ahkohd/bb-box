@@ -200,21 +200,21 @@ function offOn(provider: Provider | null): string {
 export function wholeCardsOff(provider: Provider | null = null): WholeCardsOffWords {
   return {
     person: `Whole cards are off ${offOn(provider)}, so no box gets a card to itself${provider ? " there" : ""}. Ask for gpu shared, or ${turnWholeOn(provider)}.`,
-    agent: `Not made: whole cards are off ${offOn(provider)}. Ask for gpu shared. ${PRODUCT} changed nothing.`,
+    agent: `Not made: whole cards are off ${offOn(provider)}. A box with gpu shared shares a card with other boxes. ${PRODUCT} changed nothing.`,
   };
 }
 
 export function wholeCardsOffForFork(provider: Provider | null = null): WholeCardsOffWords {
   return {
     person: `Not forked: whole cards are off ${offOn(provider)}. Fork it with gpu shared or none, or ${turnWholeOn(provider)}. ${PRODUCT} copied nothing.`,
-    agent: `Not forked: whole cards are off ${offOn(provider)}. Fork it with gpu shared or none. ${PRODUCT} copied nothing.`,
+    agent: `Not forked: whole cards are off ${offOn(provider)}. A fork with gpu shared or none takes no whole card. ${PRODUCT} copied nothing.`,
   };
 }
 
 export function wholeCardsOffForResize(provider: Provider | null = null): WholeCardsOffWords {
   return {
     person: `Not resized: whole cards are off ${offOn(provider)}. Keep the GPU shared, or ${turnWholeOn(provider)}. ${PRODUCT} changed nothing.`,
-    agent: `Not resized: whole cards are off ${offOn(provider)}. Keep the GPU shared. ${PRODUCT} changed nothing.`,
+    agent: `Not resized: whole cards are off ${offOn(provider)}. The box keeps its GPU as it is. ${PRODUCT} changed nothing.`,
   };
 }
 

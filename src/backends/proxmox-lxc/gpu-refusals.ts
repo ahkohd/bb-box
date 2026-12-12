@@ -214,6 +214,6 @@ export function placementRefusal(input: {
 }
 
 export const WHOLE_PERSON_FIX = "Release a box on one of the cards, ask for gpu shared, or ask for gpu none.";
-export const WHOLE_AGENT_INSTEAD = "ask for gpu shared";
+export const WHOLE_AGENT_INSTEAD = "a box with gpu shared shares a card with other boxes";
 export const SHARED_PERSON_FIX = "Release a box on a card, ask for gpu none, or raise the boxes per card in BB Box's settings.";
-export const SHARED_AGENT_INSTEAD = "ask for gpu none";
+export const SHARED_AGENT_INSTEAD = "a box with gpu none has no GPU";

@@ -733,7 +733,7 @@ test("071 unit 8: a fork's room refused by its provider reaches an agent in the 
   const refused = await rejection(state.snapshots.checkForkOfBox(agent, box, standing(box), { gpu: "whole" }));
   assert.equal(refused.code, "no_capacity");
   assert.match(refused.message, /lone-pine \(in thread "Train the model"\) running\. Fork it with gpu shared or none\. BB Box copied nothing\.$/);
-  assert.equal((refused as BoxError).agentMessage, "Not forked: Fake host has no room for the fork: no card on pve is free for a whole card now: card 0 has lone-pine running. Fork it with gpu shared or none. BB Box copied nothing.");
+  assert.equal((refused as BoxError).agentMessage, "Not forked: Fake host has no room for the fork: no card on pve is free for a whole card now: card 0 has lone-pine running. A fork with gpu shared or none takes no whole card. BB Box copied nothing.");
   assert.deepEqual(asked, [THREAD]);
   const person = await rejection(state.snapshots.checkForkOfBox(COMMAND, box, standing(box), { gpu: "whole" }));
   assert.equal((person as BoxError).agentMessage, null, "the person's refusal carries no agent's words");
@@ -748,12 +748,12 @@ test("071 unit 8, lead: a fork with a whole card is refused while whole cards ar
   const live = await rejection(state.snapshots.checkForkOfBox(agent, box, standing(box), { gpu: "whole" }));
   assert.equal(live.code, "unsupported");
   assert.equal(live.message, "Not forked: whole cards are off on this install. Fork it with gpu shared or none, or turn Whole cards on in the backend's GPUs section in BB Box's settings, or with bb box backend set <backend> --field whole-cards=true. BB Box copied nothing.");
-  assert.equal((live as BoxError).agentMessage, "Not forked: whole cards are off on this install. Fork it with gpu shared or none. BB Box copied nothing.");
+  assert.equal((live as BoxError).agentMessage, "Not forked: whole cards are off on this install. A fork with gpu shared or none takes no whole card. BB Box copied nothing.");
   assert.equal(state.store.records().length, records, "nothing was taken");
   assert.equal((await state.boxes.list(THREAD)).length, 1, "no fork's record was made");
   await state.snapshots.take(agent, box, standing(box), { name: "set up" });
   const ofSnapshot = await rejection(state.snapshots.checkFork(agent, box, standing(box), "set up", { gpu: "whole" }));
-  assert.equal(ofSnapshot.message, "Not forked: whole cards are off on this install. Fork it with gpu shared or none. BB Box copied nothing.");
+  assert.equal(ofSnapshot.message, "Not forked: whole cards are off on this install. A fork with gpu shared or none takes no whole card. BB Box copied nothing.");
 });
 
 test("070 unit 7 re-review: a fork's guest is disarmed before each attempt to delete it, when the fork fails and at each sweep after", async () => {
@@ -877,13 +877,13 @@ test("071 unit 7 round 2, Astra 4: a fork whose card the backend refuses keeps t
   const box = await readyBox(state);
   await state.snapshots.take(COMMAND, box, standing(box), { name: "set up" });
   (state.backend as unknown as Record<string, unknown>).placeForkGpu = async () => {
-    throw new BackendError("no_capacity", "Not forked: no card has room. Release a desktop box. BB Box copied nothing.", "Not forked: no card has room. Fork it with gpu none. BB Box copied nothing.");
+    throw new BackendError("no_capacity", "Not forked: no card has room. Release a desktop box. BB Box copied nothing.", "Not forked: no card has room. A fork with gpu none takes no card. BB Box copied nothing.");
   };
   const answer = await state.snapshots.fork(COMMAND, box, standing(box), "set up");
   const fork = await forked(state, answer.box);
   assert.equal(fork.state, "failed");
   assert.match(fork.error ?? "", /^Not forked: no card has room\. Release a desktop box\./);
-  assert.match(errorForAgent(fork) ?? "", /^Not forked: no card has room\. Fork it with gpu none\. BB Box copied nothing\. BB Box released it, so nothing of it acts as /);
+  assert.match(errorForAgent(fork) ?? "", /^Not forked: no card has room\. A fork with gpu none takes no card\. BB Box copied nothing\. BB Box released it, so nothing of it acts as /);
   assert.doesNotMatch(errorForAgent(fork) ?? "", /release a desktop/i);
 });
 
