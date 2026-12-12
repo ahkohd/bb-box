@@ -8,6 +8,8 @@ import { DockerBackend } from "../src/backends/docker/backend.ts";
 import { fakeDockerHost, dockerConfig } from "./fake-docker.ts";
 import { testContext } from "./helpers.ts";
 import type { Guest } from "../src/backends/types.ts";
+import { BY_COMMAND } from "../src/core/box-log.ts";
+import { COMMAND, THREAD, readyBox, rejection, standing, world } from "./snapshot-world.ts";
 
 async function setup(anonymous = false) {
   const fake = fakeDockerHost();
@@ -61,6 +63,21 @@ test("Docker unpauses after a failed commit", async () => {
   await assert.rejects(engine.take(guest, { id: "sn123", box: "bx123", memory: false }, hooks), /commit failed/);
   assert.equal(fake.inspect(guest.ref).State.Status, "running");
   assert.deepEqual(await engine.listed(), []);
+});
+
+test("A Docker take whose commit fails ends as failed at once, and the box can then be released", async () => {
+  const fake = fakeDockerHost();
+  const state = world({ markersOn: false, backend: (storage) => new DockerBackend(dockerConfig(), testContext(storage, "test", { id: "fake" }), { binary: fake.binary, readyTimeoutMs: 2_000 }) as never });
+  const box = await readyBox(state);
+  fake.set({ failSnapshotCommit: true });
+
+  const refused = await rejection(state.snapshots.take(COMMAND, box, standing(box), { name: "A" }));
+
+  assert.equal(refused.code, "failed");
+  assert.match(refused.message, /commit failed/);
+  assert.deepEqual(state.store.records({ box: box.id }).map((record) => record.state), ["failed"]);
+  await state.boxes.release(THREAD, box.id, "done with it", BY_COMMAND);
+  assert.deepEqual(fake.containers(), []);
 });
 
 test("Docker refuses unsupported writable mounts before pausing", async () => {
