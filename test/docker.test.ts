@@ -16,6 +16,7 @@ import { dockerDriver } from "../src/backends/docker/index.ts";
 import { offerChecks } from "../src/backends/index.ts";
 import { ProxmoxLxcBackend } from "../src/backends/proxmox-lxc/backend.ts";
 import { ImageJobs } from "../src/plugin/images.ts";
+import type { RefreshOptions, RefreshResult } from "../src/core/refresh.ts";
 import { BackendError, type AcquireHooks, type Backend, type BoxIdentity, type MachineSize, type FieldValue, type GpuPart, type Guest, type ImageBuild, type ReleaseHooks } from "../src/backends/types.ts";
 import { backendPart } from "../src/core/document.ts";
 import { TransportError } from "../src/transports/types.ts";
@@ -1965,6 +1966,83 @@ test("a docker commit of a box container under a user tag survives refreshAll an
     assert.ok(execFileSync(fake.binary, ["image", "inspect", "--format", "{{.Id}}", tag], { encoding: "utf8" }).trim());
     await assert.rejects(backend.images.remove(tag, signal()), /is not an image build of this install's/);
   }
+});
+
+function refreshTagWorld() {
+  const fake = fakeDockerHost();
+  const record = JSON.stringify({ contract: 1, image: "standard", kind: "linux", arch: "x86_64", build: "build.20261211-020000-abcd", built: new Date().toISOString(), os: "Ubuntu 24.04.5 LTS", tools: {} });
+  const imagesPath = join(fake.root, "images.json");
+  const tag = (ref: string) => writeFileSync(imagesPath, JSON.stringify({ ...JSON.parse(readFileSync(imagesPath, "utf8")), [ref]: { "bbbox.image-version": "1", "bbbox.image-record": record } }));
+  const tags = () => Object.keys(JSON.parse(readFileSync(imagesPath, "utf8")));
+  const backend = new DockerBackend(dockerConfig(), testContext(), {
+    binary: fake.binary,
+    readyTimeoutMs: 2_000,
+    script: async (_script, args) => {
+      tag(args[args.indexOf("--tag") + 1]!);
+      return 0;
+    },
+  });
+  const storage = new MemoryStorage();
+  const instance = (refresh?: (options: RefreshOptions) => Promise<RefreshResult>) =>
+    new ImageJobs({ backends: () => [backend], setup: "/plugin/setup", bbUrl: () => null, facts: { pins: async () => null, bbApp: async () => null }, storage, ...(refresh ? { refresh: refresh as never } : {}) });
+  const holdingRefresh = () => {
+    let reached!: () => void;
+    let open!: () => void;
+    const made: string[] = [];
+    const building = new Promise<void>((resolve) => (reached = resolve));
+    const held = new Promise<void>((resolve) => (open = resolve));
+    const refresh = async (options: RefreshOptions): Promise<RefreshResult> => {
+      const build = await options.images.build!(options.current, options.setup, { bbUrl: null, log: () => {}, signal: options.signal });
+      made.push(build.ref);
+      reached();
+      await held;
+      return { ok: false, build: null, checks: [], reason: "the build was held", output: [], seconds: 0 };
+    };
+    return { refresh, building, open, made };
+  };
+  const cleaner = instance();
+  const cleanUp = () => cleaner.refreshAll({ limitMs: 0 });
+  return { backend, tag, tags, instance, holdingRefresh, cleanUp, linux: `${backend.id}/bbbox/linux:1` };
+}
+
+test("Docker lists refresh tags as standard builds that are not current, so the next run's clean-up removes those a dead run left (#1585)", async () => {
+  const { backend, tag, tags, cleanUp } = refreshTagWorld();
+  tag("bbbox/linux:refresh-dead1");
+  tag("bbbox/linux-desktop:refresh-dead2");
+  const listed = (await backend.images.list(signal())).builds;
+  assert.deepEqual(
+    listed.filter((build) => !build.current).map((build) => [build.ref, build.image, build.kind]),
+    [["bbbox/linux:refresh-dead1", "standard", "linux"], ["bbbox/linux-desktop:refresh-dead2", "standard", "linux-desktop-cpu"]],
+  );
+  await cleanUp();
+  assert.deepEqual(tags().filter((ref) => ref.includes(":refresh-")), [], "a dead run's refresh tags go");
+  assert.ok(tags().includes("bbbox/linux:1"), "the configured image stays");
+});
+
+test("a live run's refresh tag stays at another instance's run, and goes at the first run after it ends (#1585)", async () => {
+  const { tags, instance, holdingRefresh, cleanUp, linux } = refreshTagWorld();
+  const run = holdingRefresh();
+  const running = instance(run.refresh).refreshAll({ image: linux });
+  await run.building;
+  await cleanUp();
+  assert.ok(tags().includes(run.made[0]!), "a live run's refresh tag stays");
+  run.open();
+  await running;
+  await cleanUp();
+  assert.equal(tags().includes(run.made[0]!), false, "once that run has ended, the next run removes its tag");
+});
+
+test("a live single build's refresh tag stays at a run, and goes at the first run after the build ends (#1585)", async () => {
+  const { tags, instance, holdingRefresh, cleanUp, linux } = refreshTagWorld();
+  const single = holdingRefresh();
+  const building = instance(single.refresh).build(linux, { signal: signal() });
+  await single.building;
+  await cleanUp();
+  assert.ok(tags().includes(single.made[0]!), "a live single build's refresh tag stays");
+  single.open();
+  await building;
+  await cleanUp();
+  assert.equal(tags().includes(single.made[0]!), false, "once that build has ended, the next run removes its tag");
 });
 
 test("dangling image prune failures log an error and leave orphan cleanup running", async () => {
