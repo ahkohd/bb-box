@@ -50,7 +50,7 @@ export class StatsRefusal extends Error {
 
 export interface StatsSources {
   readonly boxLog: Pick<BoxLogStore, "statsData" | "timeZone">;
-  readonly backends: () => readonly { readonly id: string; readonly label: string; readonly state?: string }[];
+  readonly backends: () => readonly { readonly id: string; readonly label: string; readonly state?: string; readonly inSettings?: boolean }[];
   readonly projects: () => Promise<readonly ProjectChoice[]>;
   readonly costEstimates?: () => readonly { readonly backend: string; readonly words: string }[];
   readonly threadTitle?: (threadId: string) => Promise<string | null>;
@@ -117,6 +117,12 @@ function seenIn(data: StatsData): SeenInStats {
 function withSeen(named: readonly Named[], seen: ReadonlySet<string>, namesBefore: ReadonlyMap<string, string> = new Map()): Named[] {
   const ids = new Set(named.map((each) => each.id));
   return [...named, ...[...seen].filter((id) => !ids.has(id)).map((id) => ({ id, label: namesBefore.get(id) ?? id }))];
+}
+
+function backendNamesBefore(data: StatsData): Map<string, string> {
+  const names = new Map(data.backendNamesInEvents.map((each) => [each.backend, each.name]));
+  for (const each of [...data.months, ...data.lives]) if (each.backend !== null && each.backendName !== null) names.set(each.backend, each.backendName);
+  return names;
 }
 
 function countsOf(labels: readonly string[]): Map<string, number> {
@@ -193,7 +199,8 @@ export async function boxStats(sources: StatsSources, options: StatsOptions): Pr
   const seen = seenIn(data);
   const charged = new Set([...data.charges, ...data.monthCharges].map((charge) => charge.backend));
   const inUse = sources.backends().filter((each) => each.state !== "off" || seen.backend.has(each.id) || charged.has(each.id));
-  const backendsInSettings = withSeen(inUse.map((each) => ({ id: each.id, label: each.label })), seen.backend, new Map(data.backendNames.map((each) => [each.backend, each.name])));
+  const namesBefore = backendNamesBefore(data);
+  const backendsInSettings = withSeen(inUse.map((each) => ({ id: each.id, label: each.inSettings === false ? (namesBefore.get(each.id) ?? each.label) : each.label })), seen.backend, namesBefore);
   const backends = toldApart(backendsInSettings);
   const projects = withSeen(seen.project.size || options.project !== undefined ? (await sources.projects().catch(() => [])).map((each) => ({ id: each.id, label: each.name })) : [], seen.project);
   const systems = withSeen(Object.entries(OS_NAMES).map(([id, label]) => ({ id, label })), seen.os);

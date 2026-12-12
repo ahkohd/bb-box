@@ -273,7 +273,7 @@ export interface BbBox {
   /** The projects' images a box can choose (049), marked as `project`'s or not, with their projects' names and builds. */
   imageOptions(project: string | null): Promise<ImageOptionView[]>;
   backendViews(): BackendView[];
-  backendsAsBoxesNameThem(): readonly { readonly id: string; readonly label: string; readonly state: BackendView["state"] }[];
+  backendsAsBoxesNameThem(): readonly { readonly id: string; readonly label: string; readonly state: BackendView["state"]; readonly inSettings: boolean }[];
   costEstimates(): readonly { readonly backend: string; readonly words: string }[];
   /** A provider's profile for the New box form's (i): one capacity call to the provider, made only when asked. */
   providerProfile(backendId: string, signal?: AbortSignal): Promise<ProviderProfile>;
@@ -1739,7 +1739,10 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         ...backend,
         setup: drivers.find((driver) => driver.type === backend.type)?.setup ?? { guide: "", scripts: [] },
       })),
-    backendsAsBoxesNameThem: () => backends.statuses().map((status) => ({ id: status.id, label: backends.get(status.id)?.label ?? status.label, state: status.state })),
+    backendsAsBoxesNameThem: () => {
+      const inSettings = new Set(backends.allInSettings().map((each) => each.id));
+      return backends.statuses().map((status) => ({ id: status.id, label: backends.get(status.id)?.label ?? status.label, state: status.state, inSettings: inSettings.has(status.id) }));
+    },
     async doctor(signal, audience = EVERYONE) {
       const sections: { title: string; report: DoctorReport }[] = [];
       // The general and kinds parts are checked on every write; one the move brought may still need fixing.

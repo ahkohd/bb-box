@@ -7,6 +7,7 @@ import { parseDayKey } from "../src/core/calendar.ts";
 import { statsReport, type StatsQuery, type StatsTotals } from "../src/core/stats-report.ts";
 import { openBoxFiles } from "../src/plugin/attached-files.ts";
 import { BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
+import { BOX_BACKEND_NAMES_MIGRATION } from "../src/plugin/box-stats-store.ts";
 import { boxStats, statsText } from "../src/plugin/stats.ts";
 import { tempDir } from "./helpers.ts";
 import { storage } from "./box-files.ts";
@@ -435,16 +436,17 @@ test("bb box stats tells apart backends with one name by their IDs where the par
   assert.equal((await boxStats(sources, { backend: "Namespace (b)" })).filters.backend, "namespace:c");
 });
 
+const madeNamed = (w: ReturnType<typeof world>, box: string, from: string, backend: string, madeAs: string, readyAs: string | null = madeAs) => {
+  w.log.record(event(box, at(from), "made", { power: "running", backend: madeAs, facts: { ...FACTS, backend } }));
+  w.log.record(event(box, at(from) + 30_000, "ready", { backend: readyAs }));
+  w.released(box, at(from) + HOUR);
+};
+
 test("bb box stats name a backend removed from settings by the newest name its boxes' events carry, told apart from a name it shares, in groups, choices, the JSON and --backend (#1584)", async () => {
   const w = world();
-  const madeNamed = (box: string, from: string, backend: string, madeAs: string, readyAs: string) => {
-    w.log.record(event(box, at(from), "made", { power: "running", backend: madeAs, facts: { ...FACTS, backend } }));
-    w.log.record(event(box, at(from) + 30_000, "ready", { backend: readyAs }));
-    w.released(box, at(from) + HOUR);
-  };
-  madeNamed("bxa", "2026-12-09T10:00:00Z", "namespace:a", "Namespace (old)", "Namespace");
+  madeNamed(w, "bxa", "2026-12-09T10:00:00Z", "namespace:a", "Namespace (old)", "Namespace");
   madeAndEnded(w, "bxb", "2026-12-09T11:00:00Z", { backend: "namespace:b" });
-  madeNamed("bxold", "2026-12-09T12:00:00Z", "docker-old", "Docker on build-9", "Docker on build-9");
+  madeNamed(w, "bxold", "2026-12-09T12:00:00Z", "docker-old", "Docker on build-9");
   madeAndEnded(w, "bxcloud", "2026-12-09T13:00:00Z", { backend: "cloud:old" });
   w.clock.now = at("2026-12-10T12:00:00Z");
   const sources = { ...sourcesOf(w), backends: () => [{ id: "namespace:b", label: "Namespace", state: "active" }] };
@@ -463,6 +465,55 @@ test("bb box stats name a backend removed from settings by the newest name its b
   assert.equal((await boxStats(sources, { backend: "Docker on build-9" })).filters.backend, "docker-old");
   assert.equal((await boxStats(sources, { backend: "Namespace (a)" })).filterLabels.backend, "Namespace (a)");
   await assert.rejects(boxStats(sources, { backend: "Namespace" }), { message: '"Namespace" is the name of 2 backends. Give the name box stats print for one of them, or its ID: Namespace (b), ID namespace:b; Namespace (a), ID namespace:a.' });
+});
+
+test("bb box stats keep a removed backend's name with its lives once the prune has removed its boxes' events, and with the month rows its lives fold into (#1584)", async () => {
+  const w = world();
+  madeNamed(w, "bxfolded", "2025-01-15T10:00:00Z", "docker-gone", "Docker on build-8");
+  madeNamed(w, "bxrecent", "2026-12-07T10:00:00Z", "docker-old", "Docker on build-9", null);
+  const handle = w.source.handle();
+  handle.prepare("INSERT INTO boxlog.box_months (month, holder, os, kind, backend, size, project, time_zone, made) VALUES ('2025-01', 'threads', 'linux', 'linux', 'docker-gone', '2/4096/20/none', 'prj_one', 'UTC', 1)").run();
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  w.log.prune(new Set());
+  assert.equal((handle.prepare("SELECT COUNT(*) AS count FROM boxlog.box_events").get() as { count: number }).count, 0, "the prune removed the released boxes' events");
+  assert.deepEqual(w.log.lives(0, Number.MAX_SAFE_INTEGER).lives.map((life) => [life.box, life.backendName]), [["bxrecent", "Docker on build-9"]], "the older life was folded into its month");
+  assert.deepEqual(handle.prepare("SELECT month, backend, backend_name, made FROM boxlog.box_months").all(), [{ month: "2025-01", backend: "docker-gone", backend_name: "Docker on build-8", made: 2 }], "a month row from before it kept names takes the name the fold brings");
+  const report = await boxStats({ ...sourcesOf(w), backends: () => [] }, { since: "all", by: "year", group: "backend" });
+  assert.deepEqual(report.choices.backends, [
+    { id: "docker-gone", label: "Docker on build-8" },
+    { id: "docker-old", label: "Docker on build-9" },
+  ]);
+});
+
+test("bb box stats name a removed backend whose ID is its type by the name its boxes carried, not its driver's name, while a backend in settings keeps its own name (#1584)", async () => {
+  const w = world();
+  madeNamed(w, "bxdocker", "2026-12-09T10:00:00Z", "docker", "Docker on build-9");
+  w.clock.now = at("2026-12-10T12:00:00Z");
+  const labelOf = async (backend: { id: string; label: string; state: string; inSettings: boolean }) => (await boxStats({ ...sourcesOf(w), backends: () => [backend] }, { group: "backend" })).choices.backends;
+  assert.deepEqual(await labelOf({ id: "docker", label: "Docker", state: "off", inSettings: false }), [{ id: "docker", label: "Docker on build-9" }]);
+  assert.deepEqual(await labelOf({ id: "docker", label: "Docker on build-1", state: "active", inSettings: true }), [{ id: "docker", label: "Docker on build-1" }]);
+});
+
+test("the migration keeps with each life the newest backend name its events carry (#1584)", () => {
+  const folder = tempDir("box-stats-backend-names-migration");
+  const before = storage(folder);
+  openBoxFiles(before, { log: BOX_LOG_MIGRATIONS.slice(0, BOX_LOG_MIGRATIONS.indexOf(BOX_BACKEND_NAMES_MIGRATION)), history: [] });
+  const db = before.handle();
+  const life = db.prepare("INSERT INTO boxlog.box_lives (box, thread, seen_at, first_at, backend) VALUES (?, ?, 100, 100, ?)");
+  const insertEvent = db.prepare("INSERT INTO boxlog.box_events (box, thread, name, at, kind, who, backend) VALUES (?, ?, 'amber-fox', ?, ?, 'command', ?)");
+  life.run("bxnamed", THREAD, "namespace:a");
+  insertEvent.run("bxnamed", THREAD, 100, "made", "Namespace (old)");
+  insertEvent.run("bxnamed", THREAD, 900, "released", "Namespace");
+  insertEvent.run("bxnamed", THREAD, 950, "ready", null);
+  life.run("bxunnamed", THREAD, "docker-old");
+  insertEvent.run("bxunnamed", THREAD, 100, "made", null);
+  before.close();
+
+  const after = storage(folder);
+  const files = openBoxFiles(after, { log: BOX_LOG_MIGRATIONS, history: [] });
+  assert.equal(files.log.migrationsRun, BOX_LOG_MIGRATIONS.length - BOX_LOG_MIGRATIONS.indexOf(BOX_BACKEND_NAMES_MIGRATION));
+  const log = new BoxLogStore({ file: files.log, now: () => 1_000 });
+  assert.deepEqual(Object.fromEntries(log.lives(0, Number.MAX_SAFE_INTEGER).lives.map((each) => [each.box, each.backendName])), { bxnamed: "Namespace", bxunnamed: null });
 });
 
 test("the cost lines say no cost is counted only when the report shows none, even with no backend in settings that has a bill (#1571)", async () => {

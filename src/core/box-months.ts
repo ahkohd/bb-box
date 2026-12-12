@@ -67,6 +67,7 @@ export function monthsOf(start: number, end: number, timeZone: string): { readon
 export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[], failures: readonly BoxFailure[], transfers: readonly BoxTransfer[], boundary: number, timeZone: string, charges: readonly DayCharge[] = []): MonthFold {
   const accounts = new Map<string, MonthAccount>();
   const lifeOf = new Map(lives.map((life) => [life.box, life]));
+  const backendNames = new Map(lives.flatMap((life) => (life.backend !== null && life.backendName !== null ? [[life.backend, life.backendName] as const] : [])));
   const accountOf = (key: MonthKey): MonthAccount => {
     const id = accountKey(key);
     let account = accounts.get(id);
@@ -146,6 +147,7 @@ export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[],
   }
   const rows: MonthRow[] = [...accounts.values()].map((account) => ({
     ...account.key,
+    backendName: account.key.backend === null ? null : (backendNames.get(account.key.backend) ?? null),
     timeZone,
     made: account.made,
     from: account.from,

@@ -306,6 +306,11 @@ test("a backfilled life with no backend takes it from its events where they carr
   log.reconcile([kept], () => [], now);
   assert.ok(log.statsBackfilledAt() !== null, "the backfill has run and saved its mark, as on an install from before this change");
   assert.deepEqual(backendOf(), { bxone: null, bxexample: null, bxnone: null, bxshared: null, bxunknown: null, bxtwo: null, bxkept: "docker" });
+  assert.deepEqual(
+    Object.fromEntries(log.lives(0, ALL_TIME).lives.map((life) => [life.box, life.backendName])),
+    { bxone: "Proxmox LXC on build-1", bxexample: "Namespace (example)", bxnone: null, bxshared: "Namespace", bxunknown: "Tart on build-2", bxtwo: "Proxmox LXC on build-1", bxkept: "Proxmox LXC on build-1" },
+    "the backfill keeps with each life the newest name its events carry (#1584)",
+  );
 
   const named = [
     { id: "proxmox-lxc", built: true, label: "Proxmox LXC on build-1" },
