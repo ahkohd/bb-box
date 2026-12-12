@@ -58,7 +58,6 @@ import {
   type ReleaseHooks,
   type ResizePlan,
   type Resizing,
-  type BoxMeter,
   type Started,
   type StopReason,
 } from "../src/backends/types.ts";
@@ -305,7 +304,6 @@ export class FakeBackend implements Backend {
   resizeGate: Promise<void> | null = null;
   /** What a box resize (061) can do here; null, the default, resizes nothing. */
   resizeWays: Resizing | null = null;
-  meter: BoxMeter | undefined = undefined;
   /** The room planResize finds for a box's growth. */
   resizeRoom: Capacity = { ok: true, message: null, warm: null, hosts: [] };
   saysLargestItHolds = false;

@@ -9221,7 +9221,7 @@ test("bb box stats gives box stats as text and JSON, the panel's stats RPC gives
 
   const text = await harness.behavior.runCli(["stats"]);
   assert.equal(text.exitCode, 0, text.stderr);
-  assert.match(text.stdout ?? "", /^Box stats from .+, by day\. Days are in .+\.\n\nThread boxes\nDay +Made/);
+  assert.match(text.stdout ?? "", /^Box stats from .+, by day\.\n\nThread boxes\nDay +Made/);
   assert.match(text.stdout ?? "", /\nAll time +1 +0 /);
   const asJson = JSON.parse((await harness.behavior.runCli(["stats", "--json", "--by", "month", "--group", "os"])).stdout ?? "{}") as { by: string; holders: { holder: string; allTime: { made: number }; periods: { groups: { key: string; label: string }[] }[] }[] };
   assert.equal(asJson.by, "month");

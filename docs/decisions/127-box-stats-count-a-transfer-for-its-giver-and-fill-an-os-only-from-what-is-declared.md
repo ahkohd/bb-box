@@ -2,7 +2,8 @@
 
 Status: Accepted  
 Date: 2026-12-11  
-Extends: [115](115-box-stats-come-from-a-lasting-roll-up-of-the-box-log.md)
+Extends: [115](115-box-stats-come-from-a-lasting-roll-up-of-the-box-log.md)  
+Partly superseded by: [129](129-box-stats-show-no-cost-because-they-could-not-be-accurate.md), point 5, on the line that counts are complete from a date, which shows only when the dates shown start on or before it
 
 ## Context
 

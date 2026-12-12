@@ -51,7 +51,7 @@ test("a stored life with no OS takes it from a backend whose kinds all have one 
   kindEvent.run("bxtwokinds", THREAD, 150, JSON.stringify({ kind: "linux-arm64" }));
   const log = new BoxLogStore({ file: files.log, now: () => 1_000 });
   const told = () => Object.fromEntries(log.lives(0, ALL_TIME).lives.map((each) => [each.box, [each.kind, each.os]]));
-  log.reconcile([], () => [], 1_000, new Set(), [], whatDriversMake());
+  log.reconcile([], () => [], 1_000, [], whatDriversMake());
   const filled = {
     bxdocker: [null, "linux"],
     bxlxc: [null, "linux"],
@@ -70,7 +70,7 @@ test("a stored life with no OS takes it from a backend whose kinds all have one 
   assert.deepEqual(told(), filled);
   assert.equal(log.statsBackfilledAt(), 500, "the fill needs no new backfill");
   const before = log.lives(0, ALL_TIME);
-  log.reconcile([], () => [], 1_000, new Set(), [], whatDriversMake());
+  log.reconcile([], () => [], 1_000, [], whatDriversMake());
   assert.deepEqual(log.lives(0, ALL_TIME), before, "a second reconcile changes nothing");
   assert.equal((db.prepare("SELECT COUNT(*) AS count FROM boxlog.box_lives").get() as { count: number }).count, 13);
 });
@@ -82,13 +82,13 @@ test("months kept as totals with no OS take it from the backend the same way, an
   month.run("linux", "docker", 1, HOUR, 0, JSON.stringify({ cold: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }));
   month.run("", "tart", 4, 5 * HOUR, 0, null);
   const log = new BoxLogStore({ file: files.log, now: () => 1_000 });
-  log.reconcile([], () => [], 1_000, new Set(), [], whatDriversMake());
+  log.reconcile([], () => [], 1_000, [], whatDriversMake());
   const rows = db.prepare("SELECT os, backend, made, box_ms, transfers_thread_to_thread AS moved, ready FROM boxlog.box_months ORDER BY backend, os").all();
   assert.deepEqual(rows, [
     { os: "linux", backend: "docker", made: 3, box_ms: 4 * HOUR, moved: 1, ready: JSON.stringify({ cold: [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }) },
     { os: "", backend: "tart", made: 4, box_ms: 5 * HOUR, moved: 0, ready: null },
   ]);
-  log.reconcile([], () => [], 1_000, new Set(), [], whatDriversMake());
+  log.reconcile([], () => [], 1_000, [], whatDriversMake());
   assert.deepEqual(db.prepare("SELECT os, backend, made, box_ms, transfers_thread_to_thread AS moved, ready FROM boxlog.box_months ORDER BY backend, os").all(), rows, "a second reconcile changes nothing");
 });
 
@@ -97,9 +97,9 @@ test("a month total whose stored size does not read back the same moves to its O
   db.prepare("INSERT INTO boxlog.box_months (month, holder, os, kind, backend, size, project, time_zone, made, box_ms) VALUES ('2025-01', 'threads', '', '', 'docker', 'odd', '', 'UTC', 2, ?)").run(3 * HOUR);
   const log = new BoxLogStore({ file: files.log, now: () => 1_000 });
   const totals = () => db.prepare("SELECT COUNT(*) AS rows, SUM(made) AS made, SUM(box_ms) AS ms, SUM(os = 'linux') AS linux FROM boxlog.box_months").get();
-  log.reconcile([], () => [], 1_000, new Set(), [], whatDriversMake());
+  log.reconcile([], () => [], 1_000, [], whatDriversMake());
   assert.deepEqual(totals(), { rows: 1, made: 2, ms: 3 * HOUR, linux: 1 });
-  log.reconcile([], () => [], 1_000, new Set(), [], whatDriversMake());
+  log.reconcile([], () => [], 1_000, [], whatDriversMake());
   assert.deepEqual(totals(), { rows: 1, made: 2, ms: 3 * HOUR, linux: 1 }, "a second reconcile changes nothing");
 });
 

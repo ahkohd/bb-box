@@ -108,6 +108,33 @@ test("past the cap of lives, the fold takes whole months early, and stats still 
   assert.match(statsText(days), /Before 1 November 2026, box stats are kept by month only/);
 });
 
+test("the text's closing lines say counts are complete from a date, or stats before a date are kept by month only, only when the dates reach back to it, and are left out otherwise (129)", () => {
+  const w = world("UTC", 2);
+  w.made("bxa", at("2026-09-02T00:00:00Z"));
+  w.released("bxa", at("2026-09-02T02:00:00Z"));
+  w.made("bxb", at("2026-10-05T00:00:00Z"));
+  w.released("bxb", at("2026-10-05T03:00:00Z"));
+  w.made("bxc", at("2026-11-05T00:00:00Z"));
+  w.released("bxc", at("2026-11-05T01:00:00Z"));
+  w.made("bxrun", at("2026-12-01T00:00:00Z"));
+  w.clock.now = at("2026-12-10T00:00:00Z");
+  w.log.prune(new Set(["bxrun"]));
+  w.source.handle().prepare("INSERT INTO boxlog.box_stats_marks (name, value) VALUES ('backfilled', ?)").run(at("2026-11-20T10:00:00Z"));
+  const complete = /^Counts are complete from 20 November 2026\. Before then, they count only the boxes the box log still held\.$/m;
+  const monthsOnly = /^Before 1 November 2026, box stats are kept by month only: /m;
+  const after = statsText(w.report({ from: day("2026-11-21"), by: "day" }));
+  assert.match(after, /\nMost running at once, across all three\nDay +Most at once(?:\n\d+ [A-Z][a-z]+ 2026 +\d+)+(?:\n\nDays with no boxes are left out\.[^\n]*)?$/, "the text ends with the last table and the days left out, with no closing lines");
+  assert.doesNotMatch(after, complete);
+  assert.doesNotMatch(after, monthsOnly);
+  const fromComplete = statsText(w.report({ from: day("2026-11-20"), by: "day" }));
+  assert.match(fromComplete, complete);
+  assert.doesNotMatch(fromComplete, monthsOnly);
+  const fromMonths = statsText(w.report({ from: day("2026-10-01"), by: "month" }));
+  assert.match(fromMonths, complete);
+  assert.match(fromMonths, monthsOnly);
+  assert.doesNotMatch(fromMonths, /History starts|refused|Days are in/);
+});
+
 test("the month fold keeps the most running at once by holder and across holders, and not with a filter (115)", () => {
   const w = world();
   w.made("bxa", at("2025-03-01T00:00:00Z"), {}, 0);
@@ -151,12 +178,11 @@ test("stats count a spare as made for the spares and a claim as made from a spar
   assert.deepEqual(totals.failed, { acquires: 1, starts: 0, releases: 0 });
   assert.deepEqual(totals.ready.cold, { count: 2, medianSeconds: 40, p90Seconds: 60 });
   assert.deepEqual(totals.ready.spare, { count: 1, medianSeconds: 3, p90Seconds: 3 });
-  assert.deepEqual(totals.cost, []);
-  assert.deepEqual([totals.unpricedHours, totals.notBilledHours], [0, 0]);
+  assert.deepEqual(Object.keys(totals).sort(), ["backfilledHours", "boxHours", "failed", "from", "made", "peak", "ready", "transfers"], "totals carry no cost (129)");
   const spares = report.holders.find((each) => each.holder === "spares")!.totals;
   assert.deepEqual([spares.made, spares.from.cold, spares.ready.cold?.medianSeconds], [1, 1, 20]);
   assert.equal(report.history.startsAt, "2026-12-01T09:00:00.000Z");
-  assert.deepEqual(report.notShared, []);
+  assert.deepEqual(Object.keys(report).sort(), ["by", "filterLabels", "filters", "from", "group", "history", "holders", "peakAcrossHolders", "timeZone", "to"], "the report carries no cost (129)");
 });
 
 test("bb box stats defaults to the last 30 days by day, takes names for backends and projects, and refuses a date it cannot read (115)", async () => {
@@ -171,12 +197,12 @@ test("bb box stats defaults to the last 30 days by day, takes names for backends
   assert.deepEqual(threads(filtered).periods.at(-2)!.groups!.map((group) => group.label), ["Garden"]);
   await assert.rejects(boxStats(sources, { since: "last week" }), /--since takes a date as YYYY-MM-DD/);
   const text = statsText(report);
-  assert.match(text, /^Box stats from 11 November 2026 to 10 December 2026, by day\. Days are in Europe\/London\.$/m);
-  assert.match(text, /^Thread boxes\nDay +Made +Failed +Transferred +Box hours +Most at once +Median ready \(new, spare\) +Estimated cost$/m);
-  assert.match(text, /^9 December 2026 +1 +0 +0 +14\.0 +1 +30 s, - +-$/m);
-  assert.match(text, /^All time +1 +0 +0 +26\.0 +1 +30 s, - +-$/m);
-  assert.match(text, /^Most running at once, across all three$/m);
-  assert.match(text, /History starts on 9 December 2026\.\n\nCost is an estimate before VAT, in each backend's own currency\. .*\nNo backend in these stats has a bill BB Box can see, so no cost is counted\.$/);
+  assert.match(text, /^Box stats from 11 November 2026 to 10 December 2026, by day\.$/m);
+  assert.match(text, /^Thread boxes\nDay +Made +Failed +Transferred +Box hours +Most at once +Median ready \(new, spare\)$/m);
+  assert.match(text, /^9 December 2026 +1 +0 +0 +14\.0 +1 +30 s, -$/m);
+  assert.match(text, /^All time +1 +0 +0 +26\.0 +1 +30 s, -$/m);
+  assert.match(text, /^Most running at once, across all three\nDay +Most at once\n9 December 2026 +1$/m, "the text ends with the last table");
+  assert.doesNotMatch(text, /cost|VAT|price|bill|History starts|Days are in|refused/i, "no cost, and no line on history, refused acquires or time zone (129)");
 });
 
 test("bb box stats keeps a spare's claim time to the millisecond and names a group as people see it (115)", async () => {
@@ -187,8 +213,8 @@ test("bb box stats keeps a spare's claim time to the millisecond and names a gro
   const report = await boxStats(sources, { group: "os" });
   assert.deepEqual(threads(report).totals.ready.spare, { count: 1, medianSeconds: 0.036, p90Seconds: 0.036 });
   const text = statsText(report);
-  assert.match(text, /^Box stats from 11 November 2026 to 10 December 2026, by day, grouped by OS\. /m);
-  assert.match(text, /^All time +1 +0 +0 +[\d.]+ +1 +-, 36 ms +-$/m);
+  assert.match(text, /^Box stats from 11 November 2026 to 10 December 2026, by day, grouped by OS\.$/m);
+  assert.match(text, /^All time +1 +0 +0 +[\d.]+ +1 +-, 36 ms$/m);
 });
 
 const machines = (report: ReturnType<ReturnType<typeof world>["report"]>) => report.holders.find((each) => each.holder === "machines")!;
@@ -360,7 +386,7 @@ test("bb box stats names backends, OSes, projects and threads as people see them
   const filtered = await boxStats(sources, { backend: "docker on BUILD-1", os: "linux", project: "Garden" });
   assert.deepEqual(filtered.filters, { backend: "docker-1", os: "linux", project: "prj_one" });
   assert.deepEqual(filtered.filterLabels, { backend: "Docker on build-1", os: "Linux", project: "Garden" });
-  assert.match(statsText(filtered), /, for backend Docker on build-1, OS Linux, project Garden only\. /);
+  assert.match(statsText(filtered), /, for backend Docker on build-1, OS Linux, project Garden only\.$/m);
 
   const byThread = await boxStats(sources, { group: "thread" });
   const groups = byThread.holders.map((holder) => holder.periods.flatMap((period) => (period.groups ?? []).map((group) => [group.key, group.label])));
@@ -369,14 +395,12 @@ test("bb box stats names backends, OSes, projects and threads as people see them
   assert.match(statsText(byThread), /^ {2}Your machines +1 /m);
 });
 
-test("bb box stats tells apart backends that have the same name by the part of their IDs after the colon, else their IDs, in groups, choices, cost lines and charges not shared, and takes the name it prints (#1571)", async () => {
+test("bb box stats tells apart backends that have the same name by the part of their IDs after the colon, else their IDs, in groups and choices, and takes the name it prints (#1571)", async () => {
   const w = world();
   madeAndEnded(w, "bxa", "2026-12-09T10:00:00Z", { backend: "namespace:a" });
   madeAndEnded(w, "bxb", "2026-12-09T11:00:00Z", { backend: "namespace:b" });
   madeAndEnded(w, "bxdocker", "2026-12-09T12:00:00Z", { backend: "docker-1" });
   madeAndEnded(w, "bxdocker2", "2026-12-09T13:00:00Z", { backend: "docker-2" });
-  const dayStart = at("2026-12-09T00:00:00Z");
-  w.log.copyCharges("namespace:a", [{ day: "2026-12-09", start: dayStart, end: dayStart + DAY, charges: [{ amount: 0.5, currency: "USD", sharedAmongTheDaysBoxes: false }] }], dayStart + DAY);
   w.clock.now = at("2026-12-10T12:00:00Z");
   const sources = {
     ...sourcesOf(w),
@@ -385,10 +409,6 @@ test("bb box stats tells apart backends that have the same name by the part of t
       { id: "namespace:b", label: "Namespace", state: "active" },
       { id: "docker-1", label: "Docker on build-1", state: "active" },
       { id: "docker-2", label: "DOCKER on build-1", state: "active" },
-    ],
-    costEstimates: () => [
-      { backend: "namespace:a", words: "by the minute." },
-      { backend: "namespace:b", words: "by the minute." },
     ],
   };
   const report = await boxStats(sources, { by: "month", group: "backend" });
@@ -399,14 +419,9 @@ test("bb box stats tells apart backends that have the same name by the part of t
     ["namespace:b", "Namespace (b)"],
   ]);
   assert.deepEqual(report.choices.backends.map((each) => each.label), ["Docker on build-1 (docker-1)", "DOCKER on build-1 (docker-2)", "Namespace (a)", "Namespace (b)"], "names that differ only in case are told apart too, as --backend takes either case");
-  assert.deepEqual(report.costEstimates.map((each) => each.label), ["Namespace (a)", "Namespace (b)"]);
-  assert.deepEqual(report.notShared.map((each) => each.label), ["Namespace (a)"]);
   const text = statsText(report);
   assert.match(text, /^ {2}Namespace \(a\) +1 /m);
   assert.match(text, /^ {2}Namespace \(b\) +1 /m);
-  assert.match(text, /^Namespace \(b\): by the minute\.$/m);
-  assert.match(text, /\nCharges not shared to any box\n(?:.*\n)*? {2}Namespace \(a\) +\$0\.50\n/);
-  assert.deepEqual(report.notSharedPeriods!.flatMap((period) => period.groups.map((each) => each.label)), ["Namespace (a)"]);
 
   assert.equal((await boxStats(sources, { backend: "Namespace (b)" })).filters.backend, "namespace:b", "the name it prints is taken");
   assert.equal((await boxStats(sources, { backend: "namespace:a" })).filters.backend, "namespace:a", "the ID is taken");
@@ -509,8 +524,6 @@ test("bb box stats name a removed backend with no stored name and no events by i
   madeAndEnded(w, "bxfolded", "2025-01-15T10:00:00Z", { backend: "namespace:a" });
   madeAndEnded(w, "bxrecent", "2026-12-07T10:00:00Z", { backend: "namespace:a" });
   madeAndEnded(w, "bxunknown", "2026-12-07T12:00:00Z", { backend: "cloud:old" });
-  const dayStart = at("2026-12-09T00:00:00Z");
-  w.log.copyCharges("namespace:c", [{ day: "2026-12-09", start: dayStart, end: dayStart + DAY, charges: [{ amount: 0.5, currency: "USD", sharedAmongTheDaysBoxes: false }] }], dayStart + DAY);
   w.clock.now = at("2026-12-10T12:00:00Z");
   w.log.prune(new Set());
   const handle = w.source.handle();
@@ -527,7 +540,6 @@ test("bb box stats name a removed backend with no stored name and no events by i
     { id: "namespace:a", label: "Namespace (a)" },
   ]);
   assert.deepEqual(threads(report).groups!.map((group) => group.label).sort(), ["Namespace (a)", "cloud:old"]);
-  assert.deepEqual(report.notShared.map((each) => each.label), ["Namespace (c)"], "a removed backend known only from its charges takes its driver's name too");
 });
 
 test("the migration keeps with each life the newest backend name its events carry (#1584)", () => {
@@ -550,33 +562,6 @@ test("the migration keeps with each life the newest backend name its events carr
   assert.equal(files.log.migrationsRun, BOX_LOG_MIGRATIONS.length - BOX_LOG_MIGRATIONS.indexOf(BOX_BACKEND_NAMES_MIGRATION));
   const log = new BoxLogStore({ file: files.log, now: () => 1_000 });
   assert.deepEqual(Object.fromEntries(log.lives(0, Number.MAX_SAFE_INTEGER).lives.map((each) => [each.box, each.backendName])), { bxnamed: "Namespace", bxunnamed: null });
-});
-
-test("the cost lines say no cost is counted only when the report shows none, even with no backend in settings that has a bill (#1571)", async () => {
-  const removedBackend = { ...sourcesOf(world()), backends: () => [], costEstimates: () => [] };
-  const noCostCounted = /No backend in these stats has a bill BB Box can see, so no cost is counted\./;
-
-  const priced = world();
-  priced.made("bxpriced", at("2026-12-09T10:00:00Z"), { backend: "cloud:old", price: { is: "priced", perHour: 0.5, currency: "USD", bills: "running", rounds: "second" } });
-  priced.released("bxpriced", at("2026-12-09T12:00:00Z"));
-  priced.clock.now = at("2026-12-10T12:00:00Z");
-  const pricedText = statsText(await boxStats({ ...removedBackend, boxLog: priced.log, now: () => priced.clock.now }, {}));
-  assert.match(pricedText, /^Total .* \$1\.00$/m);
-  assert.doesNotMatch(pricedText, noCostCounted);
-
-  const charged = world();
-  madeAndEnded(charged, "bxplain", "2026-12-09T10:00:00Z", { backend: "cloud:old" });
-  const dayStart = at("2026-12-09T00:00:00Z");
-  charged.log.copyCharges("cloud:old", [{ day: "2026-12-09", start: dayStart, end: dayStart + DAY, charges: [{ amount: 0.5, currency: "USD", sharedAmongTheDaysBoxes: false }] }], dayStart + DAY);
-  charged.clock.now = at("2026-12-10T12:00:00Z");
-  const chargedText = statsText(await boxStats({ ...removedBackend, boxLog: charged.log, now: () => charged.clock.now }, {}));
-  assert.match(chargedText, /^Charges not shared to any box: cloud:old \$0\.50\.$/m);
-  assert.doesNotMatch(chargedText, noCostCounted);
-
-  const plain = world();
-  madeAndEnded(plain, "bxplain", "2026-12-09T10:00:00Z", { backend: "cloud:old" });
-  plain.clock.now = at("2026-12-10T12:00:00Z");
-  assert.match(statsText(await boxStats({ ...removedBackend, boxLog: plain.log, now: () => plain.clock.now }, {})), noCostCounted);
 });
 
 test("bb box stats refuses --until before --since and says what to give (115)", async () => {

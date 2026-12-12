@@ -47,12 +47,10 @@ import {
   type ReleaseHooks,
   type ResizePlan,
   type Resizing,
-  type BilledCharge,
-  type BoxMeter,
 } from "../types.ts";
 import { Hetzner, HetznerError, type EurosBeforeVat, type HetznerFetch, type HetznerImage, type HetznerPricing, type HetznerPrimaryIp, type HetznerServer, type HetznerVolume, type ServerType } from "./api.ts";
 import { HetznerHosts, IMAGE_BUILD_ROLE, LABEL, UNCLAIMED_SERVER_GRACE_MS, serverNamePrefix, serverNamePrefixBeforeHz, type HostRecord } from "./hosts.ts";
-import { billedBetween, billedThisMonth, euros, serverAndIpv4, spentThisMonth, startOfMonthUtc, type BilledServer } from "./spend.ts";
+import { billedThisMonth, euros, serverAndIpv4, spentThisMonth, startOfMonthUtc, type BilledServer } from "./spend.ts";
 import { PRODUCT } from "../../brand.ts";
 import { AccountLimit, refusedWords, type AccountLimitRefusal } from "./account-limit.ts";
 import { list, sizesCheck } from "../fit.ts";
@@ -116,11 +114,7 @@ interface HostRoom {
 
 interface BilledServerOfType extends BilledServer {
   readonly serverType?: string;
-  readonly heldBoxes?: boolean;
 }
-
-export const HETZNER_COST_ESTIMATE =
-  "each host's started hours each day, at most its monthly price with its IPv4, at the price when box stats copied the day, shared among that day's boxes by their hours. A host that held no boxes, such as an image build, is not shared. Today counts up to the last sweep.";
 
 const HOST_KEY = "hetznerHost";
 export const HETZNER_KEEP_OFF = `a box's snapshots stay on its Hetzner Cloud host and go when the box is released, as ${PRODUCT} never keeps a host running to hold a snapshot`;
@@ -288,7 +282,6 @@ export class HetznerBackend implements Backend {
   readonly id: string;
   readonly nature = "virtual" as const;
   readonly hostOs = "linux" as const;
-  readonly meter: BoxMeter = { chargesForTheDay: (from, to, signal) => this.#chargesForTheDay(from, to, signal), howEstimated: HETZNER_COST_ESTIMATE };
   readonly #config: HetznerConfig;
   readonly #context: BackendContext;
   readonly #options: HetznerBackendOptions;
@@ -328,14 +321,14 @@ export class HetznerBackend implements Backend {
       storage: context.storage,
       installId: context.installId,
       now: this.#now,
-      whenGone: (record, goneAtMs) => this.#billEnded(record, goneAtMs, true),
+      whenGone: (record, goneAtMs) => this.#billEnded(record, goneAtMs),
       rolesManagedElsewhere: [IMAGE_BUILD_ROLE],
       accountLimit: this.#accountLimit,
       log: (line) => context.log?.(line),
     });
     this.#hostImages = new HostImages({
       api: this.#api,
-      builds: new HetznerHosts({ api: this.#api, storage: context.storage, installId: context.installId, now: this.#now, whenGone: (record, goneAtMs) => this.#billEnded(record, goneAtMs, false), role: IMAGE_BUILD_ROLE, readyAbandonedAfterMs: BUILD_ABANDONED_AFTER_MS, accountLimit: this.#accountLimit, log: (line) => context.log?.(line) }),
+      builds: new HetznerHosts({ api: this.#api, storage: context.storage, installId: context.installId, now: this.#now, whenGone: (record, goneAtMs) => this.#billEnded(record, goneAtMs), role: IMAGE_BUILD_ROLE, readyAbandonedAfterMs: BUILD_ABANDONED_AFTER_MS, accountLimit: this.#accountLimit, log: (line) => context.log?.(line) }),
       installLabels: { "bbbox-install": context.installId },
       storage: context.storage,
       now: this.#now,
@@ -1635,26 +1628,16 @@ export class HetznerBackend implements Backend {
 
   async #billedServers(): Promise<BilledServerOfType[]> {
     const ended = (await Promise.all((await this.#context.storage.list(BILLED_PREFIX)).map((key) => this.#context.storage.get<BilledServerOfType>(key)))).filter((each): each is BilledServerOfType => each !== undefined);
-    const running = (records: readonly HostRecord[], heldBoxes: boolean): BilledServerOfType[] =>
-      records.filter((record) => record.serverId !== null || record.state === "ready").map((record) => ({ hostId: record.hostId, startedAtMs: record.claimedAtMs, endedAtMs: null, serverType: record.serverType, heldBoxes }));
+    const running = (records: readonly HostRecord[]): BilledServerOfType[] =>
+      records.filter((record) => record.serverId !== null || record.state === "ready").map((record) => ({ hostId: record.hostId, startedAtMs: record.claimedAtMs, endedAtMs: null, serverType: record.serverType }));
     const endedIds = new Set(ended.map((each) => each.hostId));
-    const live = [...running(await this.hostRecords.records(), true), ...running(await this.#hostImages.builds.records(), false)].filter((each) => !endedIds.has(each.hostId));
+    const live = [...running(await this.hostRecords.records()), ...running(await this.#hostImages.builds.records())].filter((each) => !endedIds.has(each.hostId));
     return [...ended, ...live];
   }
 
-  async #chargesForTheDay(from: number, to: number, signal?: AbortSignal): Promise<readonly BilledCharge[]> {
-    const charges: BilledCharge[] = [];
-    for (const server of await this.#billedServers()) {
-      if (server.startedAtMs >= to || (server.endedAtMs !== null && server.endedAtMs <= from)) continue;
-      const amount = billedBetween(server, await this.#price(server.serverType ?? this.#config.serverType, signal), from, to);
-      if (amount > 0) charges.push({ amount, currency: "EUR", sharedAmongTheDaysBoxes: server.heldBoxes ?? true });
-    }
-    return charges;
-  }
-
-  async #billEnded(record: HostRecord, goneAtMs: number, heldBoxes: boolean): Promise<void> {
+  async #billEnded(record: HostRecord, goneAtMs: number): Promise<void> {
     if (record.serverId === null) return;
-    await this.#context.storage.set(BILLED_PREFIX + record.hostId, { hostId: record.hostId, startedAtMs: record.claimedAtMs, endedAtMs: goneAtMs, serverType: record.serverType, heldBoxes } satisfies BilledServerOfType);
+    await this.#context.storage.set(BILLED_PREFIX + record.hostId, { hostId: record.hostId, startedAtMs: record.claimedAtMs, endedAtMs: goneAtMs, serverType: record.serverType } satisfies BilledServerOfType);
     const before = startOfMonthUtc(startOfMonthUtc(goneAtMs) - 1);
     for (const key of await this.#context.storage.list(BILLED_PREFIX)) {
       const each = await this.#context.storage.get<BilledServer>(key);

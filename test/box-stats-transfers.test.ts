@@ -180,7 +180,7 @@ test("bb box stats shows transfers as a column and a line for each holder, and i
   const report = await boxStats(sources, { since: "2026-12-01", until: "2026-12-10", by: "month" });
   assert.deepEqual(JSON.parse(JSON.stringify(holderOf(report, "threads").totals)).transfers, { threadToThread: 1, threadToMachines: 1, machinesToThread: 0 });
   const text = statsText(report);
-  assert.match(text, /^Thread boxes\nMonth +Made +Failed +Transferred +Box hours +Most at once +Median ready \(new, spare\) +Estimated cost$/m);
+  assert.match(text, /^Thread boxes\nMonth +Made +Failed +Transferred +Box hours +Most at once +Median ready \(new, spare\)$/m);
   assert.match(text, /^Of the 2 transferred: 1 to another thread, 1 to your machines\.$/m);
   assert.match(text, /^Your machines\nMonth +Made +Failed +Transferred /m);
   assert.match(text, /^Of the 1 transferred: 1 to a thread\.$/m);

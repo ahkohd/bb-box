@@ -624,27 +624,23 @@ const statsTotals = (patch = {}) => ({
   transfers: { threadToThread: 0, threadToMachines: 0, machinesToThread: 0 },
   boxHours: 0,
   backfilledHours: 0,
-  unpricedHours: 0,
-  notBilledHours: 0,
   peak: 0,
   ready: {},
-  cost: [],
   ...patch,
 });
-const usd = (amount) => [{ currency: "USD", amount, estimated: true }];
 const STATS_DAYS = Array.from({ length: 30 }, (_, index) => new Date(Date.UTC(2026, 10, 11 + index)).toISOString().slice(0, 10));
 const STATS_BACKENDS = [
-  { key: "hetzner:a", label: "Hetzner Cloud (a)", totals: statsTotals({ made: 41, from: { cold: 29, spare: 12, warm: 0, fork: 0 }, failed: { acquires: 2, starts: 0, releases: 0 }, boxHours: 212.4, peak: 6, ready: { cold: { count: 29, medianSeconds: 38.2, p90Seconds: 61 }, spare: { count: 12, medianSeconds: 0.41, p90Seconds: 0.6 } }, cost: usd(14.87) }) },
-  { key: "namespace:a", label: "Namespace (a)", totals: statsTotals({ made: 23, from: { cold: 23, spare: 0, warm: 0, fork: 0 }, failed: { acquires: 1, starts: 0, releases: 0 }, boxHours: 96.5, peak: 4, ready: { cold: { count: 23, medianSeconds: 12.6, p90Seconds: 20 } }, cost: usd(40.53) }) },
-  { key: "namespace:b", label: "Namespace (b)", totals: statsTotals({ made: 9, from: { cold: 9, spare: 0, warm: 0, fork: 0 }, boxHours: 31.2, peak: 2, ready: { cold: { count: 9, medianSeconds: 14.1, p90Seconds: 22 } }, cost: usd(13.1) }) },
+  { key: "hetzner:a", label: "Hetzner Cloud (a)", totals: statsTotals({ made: 41, from: { cold: 29, spare: 12, warm: 0, fork: 0 }, failed: { acquires: 2, starts: 0, releases: 0 }, boxHours: 212.4, peak: 6, ready: { cold: { count: 29, medianSeconds: 38.2, p90Seconds: 61 }, spare: { count: 12, medianSeconds: 0.41, p90Seconds: 0.6 } } }) },
+  { key: "namespace:a", label: "Namespace (a)", totals: statsTotals({ made: 23, from: { cold: 23, spare: 0, warm: 0, fork: 0 }, failed: { acquires: 1, starts: 0, releases: 0 }, boxHours: 96.5, peak: 4, ready: { cold: { count: 23, medianSeconds: 12.6, p90Seconds: 20 } } }) },
+  { key: "namespace:b", label: "Namespace (b)", totals: statsTotals({ made: 9, from: { cold: 9, spare: 0, warm: 0, fork: 0 }, boxHours: 31.2, peak: 2, ready: { cold: { count: 9, medianSeconds: 14.1, p90Seconds: 22 } } }) },
   { key: "proxmox-lxc", label: "Proxmox LXC on pve1", totals: statsTotals({ made: 118, from: { cold: 64, spare: 54, warm: 0, fork: 0 }, failed: { acquires: 3, starts: 1, releases: 0 }, boxHours: 640.8, peak: 11, ready: { cold: { count: 64, medianSeconds: 2.2, p90Seconds: 4 }, spare: { count: 54, medianSeconds: 0.18, p90Seconds: 0.3 } } }) },
   { key: null, label: "Not known", totals: statsTotals({ made: 7, from: { cold: 7, spare: 0, warm: 0, fork: 0 }, boxHours: 18.3, peak: 2 }) },
 ];
 const STATS_OS = [
-  { key: "linux", label: "Linux", totals: statsTotals({ made: 168, boxHours: 880.1, peak: 14, cost: usd(29.97) }) },
-  { key: "macos", label: "macOS", totals: statsTotals({ made: 30, boxHours: 119.1, peak: 4, cost: usd(38.53) }) },
+  { key: "linux", label: "Linux", totals: statsTotals({ made: 168, boxHours: 880.1, peak: 14 }) },
+  { key: "macos", label: "macOS", totals: statsTotals({ made: 30, boxHours: 119.1, peak: 4 }) },
 ];
-const STATS_THREADS = statsTotals({ made: 198, from: { cold: 132, spare: 66, warm: 0, fork: 0 }, failed: { acquires: 6, starts: 1, releases: 0 }, boxHours: 999.2, peak: 15, ready: { cold: { count: 132, medianSeconds: 4.8, p90Seconds: 40 }, spare: { count: 66, medianSeconds: 0.2, p90Seconds: 0.5 } }, cost: usd(68.5) });
+const STATS_THREADS = statsTotals({ made: 198, from: { cold: 132, spare: 66, warm: 0, fork: 0 }, failed: { acquires: 6, starts: 1, releases: 0 }, boxHours: 999.2, peak: 15, ready: { cold: { count: 132, medianSeconds: 4.8, p90Seconds: 40 }, spare: { count: 66, medianSeconds: 0.2, p90Seconds: 0.5 } } });
 const statsPeriods = () =>
   STATS_DAYS.map((day, index) => {
     const linux = index % 7 === 5 ? 0 : 4 + ((index * 5) % 9);
@@ -659,10 +655,6 @@ const statsPeriods = () =>
       ],
     };
   });
-const STATS_NOT_SHARED = [
-  { backend: "hetzner:a", label: "Hetzner Cloud (a)", currency: "USD", amount: 1.92 },
-  { backend: "namespace:a", label: "Namespace (a)", currency: "USD", amount: 0.36 },
-];
 const statsAnswer = (ask) => ({
   from: STATS_DAYS[0],
   to: STATS_DAYS.at(-1),
@@ -678,8 +670,6 @@ const statsAnswer = (ask) => ({
     { holder: "spares", totals: statsTotals({ peak: null }), allTime: statsTotals({ peak: null }), periods: [], groups: [] },
   ],
   peakAcrossHolders: [],
-  notShared: STATS_NOT_SHARED,
-  costEstimates: [],
   choices: {
     backends: STATS_BACKENDS.filter((each) => each.key).map((each) => ({ id: each.key, label: each.label })),
     systems: STATS_OS.map((each) => ({ id: each.key, label: each.label })),
@@ -691,12 +681,11 @@ const STATS_OS_NOT_KNOWN = [
   { key: null, label: "Not known", totals: statsTotals({ made: 61, boxHours: 383.8, backfilledHours: 383.8, peak: 9 }) },
   { key: "macos", label: "macOS", totals: statsTotals({ made: 30, boxHours: 119.1, peak: 4, transfers: { threadToThread: 1, threadToMachines: 0, machinesToThread: 0 } }) },
 ];
-const STATS_HANDED_ON = statsTotals({ ...STATS_THREADS, cost: [], transfers: { threadToThread: 6, threadToMachines: 2, machinesToThread: 0 } });
+const STATS_HANDED_ON = statsTotals({ ...STATS_THREADS, transfers: { threadToThread: 6, threadToMachines: 2, machinesToThread: 0 } });
 const statsTransfersAnswer = (ask) => {
   const plain = statsAnswer(ask);
   return {
     ...plain,
-    notShared: [],
     holders: [
       { holder: "threads", totals: STATS_HANDED_ON, allTime: STATS_HANDED_ON, periods: statsPeriods(), groups: STATS_OS_NOT_KNOWN },
       ...plain.holders.slice(1),
@@ -718,7 +707,6 @@ const statsSparesAnswer = (ask) => {
   const plain = statsAnswer(ask);
   return {
     ...plain,
-    notShared: [],
     holders: [
       ...plain.holders.slice(0, 2),
       { holder: "spares", totals: STATS_SPARES, allTime: STATS_SPARES, periods: statsPeriods(), groups: [{ key: "linux", label: "Linux", totals: STATS_SPARES }] },

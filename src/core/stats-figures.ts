@@ -1,5 +1,5 @@
 import type { Holder } from "./box-stats.ts";
-import type { StatsGroup } from "./stats-report.ts";
+import type { StatsGroup, StatsReport } from "./stats-report.ts";
 
 export const NOT_KNOWN = "Not known";
 
@@ -35,6 +35,20 @@ const TRANSFER_WORDS: Readonly<Record<TransferWay, string>> = { threadToThread: 
 
 export function transferParts(transfers: TransferCounts): string[] {
   return TRANSFER_WAYS.filter((way) => transfers[way] > 0).map((way) => `${transfers[way].toLocaleString("en-GB")} ${TRANSFER_WORDS[way]}`);
+}
+
+export interface DaysBeforeTheRange {
+  readonly completeFrom: string | null;
+  readonly monthsOnlyBefore: string | null;
+}
+
+export function daysBeforeTheRange(report: Pick<StatsReport, "from" | "history">, dayOf: (at: string) => string): DaysBeforeTheRange {
+  const { startsAt, completeFrom, livesFrom } = report.history;
+  if (startsAt === null) return { completeFrom: null, monthsOnlyBefore: null };
+  const complete = completeFrom === null ? null : dayOf(completeFrom);
+  const monthsOnly = livesFrom !== null && livesFrom > dayOf(startsAt) ? livesFrom : null;
+  const reachedBy = (day: string | null) => (day !== null && report.from <= day ? day : null);
+  return { completeFrom: reachedBy(complete), monthsOnlyBefore: reachedBy(monthsOnly) };
 }
 
 export function completeFromWords(completeFrom: string): string {
