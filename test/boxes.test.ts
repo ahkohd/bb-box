@@ -3300,6 +3300,13 @@ const refusedWith = (code: string, words: RegExp) => (error: unknown) => {
   return true;
 };
 
+const agentReads = (code: string, words: string) => (error: unknown) => {
+  assert.ok(error instanceof BoxError, String(error));
+  assert.equal(error.code, code);
+  assert.equal(error.agentMessage, words);
+  return true;
+};
+
 test("an acquire of a device kind no backend offers is refused, naming no offer, and device is refused on other kinds and for unknown models (063)", async () => {
   const world = setup();
   const acquire = (kind: string, device?: string) => world.boxes.acquire({ threadId: THREAD, projectId: null, kind, ...(device !== undefined ? { device } : {}) });
@@ -3482,6 +3489,7 @@ test("an ios box with dedicated true is today's box, a VM of its own; with share
   await assert.rejects(acquire("ios", { shared: true }), refusedWith("no_capacity", /^No shared iOS host is set up, so an ios box cannot have a slot on one yet\. Leave shared out, or ask for dedicated: true, for a VM of its own\.$/));
   await assert.rejects(acquire("macos", { shared: true }), refusedWith("no_capacity", /^No shared iOS host is set up, so a macos box cannot have a slot on one yet\. Leave shared out for a VM of its own\.$/));
   await assert.rejects(acquire("ios", { dedicated: true, shared: true }), refusedWith("unsupported", /^Ask for dedicated or shared, not both/));
+  await assert.rejects(acquire("ios", { dedicated: true, shared: true }), agentReads("unsupported", "A box takes dedicated or shared, not both: dedicated is a VM of its own, shared a macOS user on a host shared with other boxes."));
   await assert.rejects(acquire("macos", { dedicated: true }), refusedWith("unsupported", /^dedicated is only for ios boxes.* A macos box is a machine of its own already\.$/));
   await assert.rejects(acquire("linux", { shared: true }), refusedWith("unsupported", /^shared is only for ios and macos boxes.* A linux box cannot\.$/));
   const machine = await world.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "ios", size: { preset: "large" } });
@@ -3510,6 +3518,9 @@ test("a box in a slot has the slot's capabilities, says where it is, and refuses
   await assert.rejects(world.boxes.resize(THREAD, box.name, { preset: "large" }), refusedWith("unsupported", /^A shared ios box has no size of its own, so it cannot be resized\. Release it, and ask for dedicated: true with a size\.$/));
   await assert.rejects(world.boxes.resize(THREAD, box.name, { preset: "large" }, { restart: true }), refusedWith("unsupported", /^A shared ios box cannot be restarted on its own.* box_device reboot reboots its device\.$/));
   await assert.rejects(world.boxes.grant(THREAD, box.name, { program: "/bin/sh", permissions: ["accessibility"] }), refusedWith("unsupported", /^A shared ios box has no console session.*Ask for dedicated: true for a VM of its own\.$/));
+  await assert.rejects(world.boxes.stop(THREAD, box.name), agentReads("unsupported", "A shared ios box cannot be stopped on its own: it shares its host with other boxes. An ios box with dedicated: true is a VM of its own, which stops on its own."));
+  await assert.rejects(world.boxes.resize(THREAD, box.name, { preset: "large" }), agentReads("unsupported", "A shared ios box has no size of its own, so it cannot be resized. An ios box with dedicated: true is a VM of its own, with a size of its own."));
+  await assert.rejects(world.boxes.grant(THREAD, box.name, { program: "/bin/sh", permissions: ["accessibility"] }), agentReads("unsupported", "A shared ios box has no console session, so there is nothing to grant macOS permissions to. An ios box with dedicated: true is a VM of its own, with a console session."));
   assert.deepEqual(world.errors, []);
 });
 
@@ -3557,6 +3568,7 @@ test("with shared the default, an ios box asked for with nothing else takes a sl
   assert.equal(third.capabilities.command?.admin, true);
   await assert.rejects(acquire({ shared: true }), refusedWith("no_capacity", /^The shared host fake-host-1 has all its 2 slots held\.$/), "shared: true still refuses rather than give a VM");
   await assert.rejects(acquire({ size: { preset: "large" } }), refusedWith("invalid_size", /^A shared ios box has no size of its own\. Ask for dedicated: true with a size\.$/));
+  await assert.rejects(acquire({ size: { preset: "large" } }), agentReads("invalid_size", "A shared ios box has no size of its own. An ios box with dedicated: true is a VM of its own, with a size of its own."));
   await world.boxes.release(THREAD, first.name, "the test is done with it");
   await until(async () => (await world.boxes.get(THREAD, first.name).catch(() => null))?.state !== "releasing");
   const unslim = await ready(world.boxes, await acquire({ slim: false }));
@@ -3626,7 +3638,7 @@ test("with a backend lending slots, shared: true places a macos box in a slot in
   const macos = kindViews(world.boxes.kinds().map((each) => ({ kind: each, backend: world.backend })), {}, {}, {}, {}, {}, undefined, {}, world.boxes.sharedHostsByKind()).find((each) => each.id === "macos")!;
   assert.equal(
     placementText(macos),
-    " Each box is a macOS VM of its own, with sudo, brew install and its own cores and ports, unless it asks for shared: true: then a macOS user on a Mac or VM shared with ios boxes, ready in seconds, for commands, builds and the iOS Simulator, with its own files and keychain, but no sudo, Homebrew installs, desktop or app windows, and cores, ports and processes shared. Servers on localhost are reachable from every box on the host: use your box's ports, from BB_PORT_BASE.",
+    " Each box is a macOS VM of its own, with sudo, brew install and its own cores and ports, unless it asks for shared: true: then a macOS user on a Mac or VM shared with ios boxes, ready in seconds, for commands, builds and the iOS Simulator, with its own files and keychain, but no sudo, Homebrew installs, desktop or app windows, and cores, ports and processes shared. Servers on localhost are reachable from every box on the host, and each box's own ports start at BB_PORT_BASE.",
   );
   const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "macos", shared: true }));
   assert.equal(box.state, "ready");
@@ -3652,8 +3664,10 @@ test("with a backend lending slots, shared: true places a macos box in a slot in
   await assert.rejects(world.boxes.resize(THREAD, box.name, { preset: "large" }, { restart: true }), refusedWith("unsupported", /^A shared macos box cannot be restarted on its own: it shares its host with other boxes\. Release it, or acquire a macos box without shared for a VM of its own\.$/));
   await assert.rejects(world.boxes.grant(THREAD, box.name, { program: "/bin/sh", permissions: ["accessibility"] }), refusedWith("unsupported", /^A shared macos box has no console session, so there is nothing to grant macOS permissions to\. Acquire a macos box without shared for a VM of its own, or macos-desktop for one with a desktop\.$/));
   await assert.rejects(world.boxes.run(THREAD, box.name, "true", { session: "desktop" }), refusedWith("unsupported", /^Box .* is a shared macos box, a macOS user on a shared iOS host with no console session: it has no desktop, so nothing it runs can open a window, take a screenshot or be driven by the computer tools\. Run commands without desktop, or acquire macos-desktop for a VM with a desktop\.$/));
+  await assert.rejects(world.boxes.run(THREAD, box.name, "true", { session: "desktop" }), agentReads("unsupported", `Box ${box.name} is a shared macos box, a macOS user on a shared iOS host with no console session: it has no desktop, so nothing it runs can open a window, take a screenshot or be driven by the computer tools. A macos-desktop box is a VM with a desktop.`));
   assert.equal((await world.boxes.run(THREAD, box.name, "echo built")).result.stdout, "built\n", "commands run");
   await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "macos", shared: true, size: { preset: "large" } }), refusedWith("invalid_size", /^A shared macos box has no size of its own\. Leave shared out for a VM of its own at that size\.$/));
+  await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "macos", shared: true, size: { preset: "large" } }), agentReads("invalid_size", "A shared macos box has no size of its own. A macos box without shared is a VM of its own, with a size of its own."));
   await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "macos", shared: true, dedicated: true }), refusedWith("unsupported", /^dedicated is only for ios boxes/));
   const plain = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "macos" }));
   assert.deepEqual(placementOf(plain), { on: "vm" }, "without shared, a macos box is a VM of its own");
@@ -3824,6 +3838,13 @@ test("071 unit 7: a GPU no provider gives is refused before any box, never turne
   const desktops = setup({ id: "fake:gpu", kinds: [{ ...FAKE_KINDS[1]!, id: "linux-desktop", capabilities: { ...FAKE_KINDS[1]!.capabilities, gpu: true } }] });
   await assert.rejects(desktops.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux-desktop", gpu: "none", who: AGENT }), {
     message: "Not made: no provider here gives linux-desktop boxes no GPU: linux-desktop boxes from Fake host (gpu) always have a GPU. A linux-desktop-cpu box has a desktop drawn by the CPU. BB Box changed nothing.",
+  });
+});
+
+test("an agent refused the GPU its kind has when not asked for reads that box_list gives each kind's GPU (128)", async () => {
+  const world = setup({ id: "fake:whole", kinds: [{ ...FAKE_KINDS[1]!, id: "linux-desktop", gpuParts: ["none", "whole"], capabilities: { ...FAKE_KINDS[1]!.capabilities, gpu: true } }] });
+  await assert.rejects(world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux-desktop", who: AGENT }), {
+    message: "Not made: no provider here gives linux-desktop boxes a shared GPU: Fake host (whole) gives linux-desktop boxes no GPU. A box with gpu none has no GPU, and box_list gives each kind's GPU. BB Box changed nothing.",
   });
 });
 
@@ -3998,7 +4019,7 @@ test("071 unit 11: box_resize refuses, for each audience and changing nothing, a
   await assert.rejects(world.boxes.resize(THREAD, box.name, { gpu: "whole" }, {}), {
     code: "unsupported",
     message: "Not resized: whole cards are off on this install. Keep the GPU shared, or turn Whole cards on in the backend's GPUs section in BB Box's settings, or with bb box backend set <backend> --field whole-cards=true. BB Box changed nothing.",
-    agentMessage: "Not resized: whole cards are off on this install. The box keeps its shared GPU. BB Box changed nothing.",
+    agentMessage: "Not resized: whole cards are off on this install. The box keeps its GPU as it is. BB Box changed nothing.",
   });
   const plain = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: AGENT }));
   assert.equal(plain.backend, "fake:plain");

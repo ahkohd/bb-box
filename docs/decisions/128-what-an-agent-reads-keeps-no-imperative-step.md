@@ -15,16 +15,18 @@ The review of [#1608](https://github.com/ahkohd/bb-box/issues/1608) found that t
 1. What an agent reads keeps no imperative step. Steps such as "ask for less memory", "ask for dedicated", "acquire a macos box without shared", "leave gpu out" and "keep the GPU shared" are advice, and `src/core/advice.ts` holds their patterns with the rest.
 2. From a list of next steps, `factsOnly` keeps only a step that starts with a tool's name or `bb box`, such as "box_status gives its state". Every other step goes.
 3. Where a step for people carries a value an agent needs, the refusal's agent version states that value as a fact:
-   - A refusal for room in memory, when a box is acquired or resized, says how much memory the box or the resize asks for and the most that fits now, in GiB, as box_acquire and box_resize take it. bb-box works it out in the core from the provider's memory limits, such as "The box asks for 8 GiB memory, and at most 2 GiB fits on build-1 now."
+   - A refusal for room in memory, when a box is acquired or resized, says how much memory the box or the resize asks for and the most that fits now, in GiB, as box_acquire and box_resize take it. bb-box works it out in the core from the provider's memory limits, such as "The box asks for 8 GiB memory, and at most 2 GiB fits on build-1 now." On each host it takes the smallest fit across the host's memory limits, then names the host with the most, among hosts refused for memory alone. A refusal for something else, such as a box count or a resize of cores only, says nothing of memory.
    - A shared ios or macos box's refusal to stop, restart, resize, grant, show a desktop, take a size or take a slot says what a box of its own is, such as "An ios box with dedicated: true is a VM of its own, which stops on its own."
    - A GPU refusal says what a value gives, such as "A box with gpu none has no GPU." or "A linux-desktop-cpu box has a desktop drawn by the CPU."
    - A refusal that holds a step only a person can take gives agents its facts without it, as Proxmox's memory snapshot refusal leaves out "Set vmstatestorage on the VM".
 4. Text written only for agents, the tools' descriptions and parameters, and the bb-box skill state each use as a fact, such as "Left out, the box goes to the first with room" and "`slim: false` turns them on".
 5. The patterns leave out facts that read like advice at a glance, such as "prefer-ipv4", "Redirect loop", "Start tries again at" and "and do not have ports".
+6. `factsOnly` finds advice by its patterns, so a step that matches none reaches an agent whole. Text that reaches agents, words that people and agents both read from a backend or a device server among them, is written as facts, such as "box_device reboot starts it again." and "It grows with growpart and resize2fs in the box". The patterns check that text; they are not how advice leaves it.
 
 ## Consequences
 
 - A refusal written only as steps for people, with no facts and no agent version, leaves an agent "X was refused." and nothing more, such as "Acquiring a box was refused.".
 - A step for people that carries a value an agent needs takes an agent's version of its own refusal, written from facts, not filtered from the person's words.
 - The memory fact needs the provider's memory limits. A provider whose limits say the box fits, as where memory is overcommitted, adds none.
+- Words a device server sends change with the server's version, so a box with an older device server still sends its older words until the new version reaches it.
 - A refusal from a backend that has no agent version, such as the waiting words of a shared iOS host's slot model, gives an agent its facts only.

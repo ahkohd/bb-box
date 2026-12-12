@@ -516,9 +516,15 @@ export function unflushedOf(operation: Pick<SnapshotOperation, "consent">): stri
   return consentOf(operation).unflushedWhy;
 }
 
-function forkGpuRefused(backend: Backend, kind: string): string | null {
-  if (currentKindId(kind) !== "linux-desktop") return `Not forked: a fork of a ${kind} box takes gpu none, as only a linux-desktop fork may have a card now. Fork it with gpu none. ${PRODUCT} copied nothing.`;
-  if (!backend.placeForkGpu) return `Not forked: ${backend.label} gives a fork no GPU. Fork it with gpu none. ${PRODUCT} copied nothing.`;
+function forkGpuRefused(backend: Backend, kind: string): { readonly person: string; readonly agent: string } | null {
+  if (currentKindId(kind) !== "linux-desktop") {
+    const why = `Not forked: a fork of a ${kind} box takes gpu none, as only a linux-desktop fork may have a card now.`;
+    return { person: `${why} Fork it with gpu none. ${PRODUCT} copied nothing.`, agent: `${why} ${PRODUCT} copied nothing.` };
+  }
+  if (!backend.placeForkGpu) {
+    const why = `Not forked: ${backend.label} gives a fork no GPU.`;
+    return { person: `${why} Fork it with gpu none. ${PRODUCT} copied nothing.`, agent: `${why} A fork with gpu none takes no card. ${PRODUCT} copied nothing.` };
+  }
   return null;
 }
 
@@ -2803,7 +2809,7 @@ export class Snapshots {
     if (!offer || offer.fork !== "copy" || !backend.forkSnapshot || !backend.armFork || !backend.planSnapshots || !backend.guestIdentity || (heldCopy && !backend.copyPlan)) throw new BoxError("unsupported", `${backend.label} does not fork ${kind} boxes.`);
     if (input.gpu === "whole" && !(await this.#deps.boxes.wholeCards?.())) throw new BoxError("unsupported", caller.is === "agent" ? WHOLE_CARDS_OFF_FOR_FORK.agent : WHOLE_CARDS_OFF_FOR_FORK.person, WHOLE_CARDS_OFF_FOR_FORK.agent);
     const gpuRefused = input.gpu === "shared" || input.gpu === "whole" ? forkGpuRefused(backend, kind) : null;
-    if (gpuRefused) throw new BoxError("unsupported", gpuRefused);
+    if (gpuRefused) throw new BoxError("unsupported", gpuRefused.person, gpuRefused.agent);
     const safeFrom = offer.forkSafeFrom ?? 1;
     if (target.forkSafe < safeFrom) {
       throw new BoxError(

@@ -4,7 +4,7 @@ import "./check-test-machine.mjs";
 // and settings.
 
 import assert from "node:assert/strict";
-import type { Backend, BackendContext, BackendImages, ImageBuild } from "../src/backends/types.ts";
+import type { Backend, BackendContext, BackendImages, Capacity, ImageBuild } from "../src/backends/types.ts";
 import { manifestSkills } from "../src/plugin/tool-selection.ts";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -53,6 +53,8 @@ import { FakeSelkies } from "./fake-selkies.ts";
 import { fakeDaemon, fakeFfmpeg, joined, tempDir, testContext } from "./helpers.ts";
 import { dockerConfig, fakeDockerHost } from "./fake-docker.ts";
 import { DockerBackend } from "../src/backends/docker/backend.ts";
+import { stoppedTwiceWords } from "../src/device/ios-driver.ts";
+import { wholeCardsOffForFork } from "../src/core/gpu.ts";
 
 const THREAD = "thr_one";
 const PROJECT = "prj_one";
@@ -3598,11 +3600,37 @@ test("an agent refused room for memory reads how much the box or resize asks for
   assert.doesNotMatch(refused, /[Aa]sk for less memory/);
 });
 
+test("an agent's memory fact takes the smallest fit on each host, then the largest across hosts refused only for memory (128)", async (t) => {
+  const { harness, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  const backend = world.backend!;
+  let room: Capacity = { ok: false, message: "build-1 has no room for a box with 12 GiB.", warm: null, hosts: [] };
+  (backend as unknown as { capacity: Backend["capacity"] }).capacity = async () => room;
+  const guests = (used: number) => ({ resource: "guests" as const, used, total: 10, reserve: 0, unit: "count" as const });
+  const memory = (id: string, used: number, total: number) => ({ resource: "memory" as const, id, used: used * 1024, total: total * 1024, reserve: 0, unit: "MiB" as const });
+  room = { ...room, hosts: [{ host: "build-1", ok: false, limits: [guests(5), memory("committed", 20, 24), memory("in use", 4, 12)] }] };
+  assert.match(text(await tool("box_acquire", { kind: "linux", memory_gib: 12 })), /The box asks for 12 GiB memory, and at most 4 GiB fits on build-1 now\./);
+  room = { ...room, hosts: [{ host: "build-1", ok: false, limits: [guests(5), memory("committed", 22, 24)] }, { host: "build-2", ok: false, limits: [guests(10), memory("committed", 18, 24)] }] };
+  assert.match(text(await tool("box_acquire", { kind: "linux", memory_gib: 12 })), /The box asks for 12 GiB memory, and at most 2 GiB fits on build-1 now\./);
+});
+
+test("an agent refused a cores-only resize reads no memory fact, though the host is below its memory reserve (128)", async (t) => {
+  const { harness, app, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  const backend = world.backend!;
+  backend.resizeWays = { cores: "live", memory: "live", disk: "no", shrinks: true };
+  await tool("box_acquire", { kind: "linux" });
+  const box = await only(app);
+  const said = "build-1 has 2 cores free, fewer than the 6 more the box needs.";
+  backend.resizeRoom = { ok: false, message: said, warm: null, hosts: [{ host: "build-1", ok: false, limits: [{ resource: "memory", used: 15.5 * 1024, total: 16 * 1024, reserve: 1024, unit: "MiB" }] }] };
+  assert.equal(text(await tool("box_resize", { box: box.name, cores: 8 })), said);
+});
+
 test("box_acquire, box_status, box_start and box_fork read an agent a guest's facts without the next steps people read (126)", async (t) => {
   const { harness, app, world, tool } = await start();
   t.after(() => harness.lifecycle.dispose());
-  const fact = { label: "Root file system", value: "Not grown over its disk: growpart failed with exit code 2. Run growpart and resize2fs in the box, or resize its disk again." };
-  const facts = /\nRoot file system: Not grown over its disk: growpart failed with exit code 2\. Run growpart and resize2fs in the box\.\n/;
+  const fact = { label: "Root file system", value: "Not grown over its disk: growpart failed with exit code 2. It grows with growpart and resize2fs in the box. Resize its disk again." };
+  const facts = /\nRoot file system: Not grown over its disk: growpart failed with exit code 2\. It grows with growpart and resize2fs in the box\.\n/;
   world.backend!.guestFacts = [fact];
   const acquired = text(await tool("box_acquire", { kind: "linux" }));
   const box = await only(app);
@@ -3618,7 +3646,7 @@ test("box_acquire, box_status, box_start and box_fork read an agent a guest's fa
   const forked = text(await tool("box_fork", { box: box.name, snapshot: "one" }));
   for (const [tool, said] of Object.entries({ acquired, started, status, forked })) {
     assert.match(said, facts, tool);
-    assert.doesNotMatch(said, /resize its disk again/, tool);
+    assert.doesNotMatch(said, /Resize its disk again/, tool);
   }
 });
 
@@ -3682,7 +3710,7 @@ test("a spare a thread started on reads as becoming yours until it is, and is no
   assert.match(text(await tool("box_list", {})), new RegExp(`^The machine this thread runs on:\\n- ${spare.name}: .*; a spare, which becomes your machine`));
   const refused = await tool("box_release", { box: spare.name });
   assert.ok(isError(refused));
-  assert.match(text(refused), new RegExp(`^Box ${spare.name} is a spare, which becomes your machine, and this thread runs on it\\.`));
+  assert.match(text(refused), new RegExp(`^Box ${spare.name} is a spare, which becomes your machine, and this thread runs on it\\. Once it is, only the user removes or stops it, on the Boxes page, under Machines\\.`));
   const state = (await harness.behavior.callRpc("state", { threadId: THREAD })) as { runsOn: { owner: string } };
   assert.equal(state.runsOn.owner, "yours");
 });
@@ -7388,8 +7416,8 @@ test("an agent reads a device's failure as facts in box_acquire, box_status and 
   const kind: BoxKind = { ...FAKE_KINDS[0]!, id: "ios", label: "iOS Simulator", capabilities: { ...FAKE_KINDS[0]!.capabilities, displays: [DEVICE_DISPLAY], device: offer as never } };
   const { harness, app, tool } = await start(undefined, { kinds: [kind] });
   t.after(() => harness.lifecycle.dispose());
-  const words = "The iPhone 17 stopped twice within 10 minutes, so BB Box leaves it stopped. Reboot it with box_device reboot to start it again, or release the box for a new one: a shared box cannot be restarted.";
-  const facts = "The iPhone 17 stopped twice within 10 minutes, so BB Box leaves it stopped. Reboot it with box_device reboot to start it again.";
+  const facts = stoppedTwiceWords("iPhone 17", true);
+  const words = `${facts} Release the box for a new one.`;
   const state = {
     platform: "ios",
     model: "iPhone 17",
@@ -7407,7 +7435,7 @@ test("an agent reads a device's failure as facts in box_acquire, box_status and 
   assert.ok(text(await tool("box_status", { box: box.name })).includes(`\nDevice state: failed: ${stateWords}\n`));
   const refused = text(await tool("box_device", { box: box.name, action: "home" }));
   assert.ok(refused.includes(`The iPhone 17 is failed: ${facts}\n`), refused);
-  for (const said of [acquired, refused]) assert.doesNotMatch(said, /release the box/);
+  for (const said of [acquired, refused]) assert.doesNotMatch(said, /release the box/i);
 });
 
 test("box_status asks the device server to read the device's settings first, so a change made outside BB Box shows with no viewer watching (F-7)", async (t) => {
@@ -7465,6 +7493,20 @@ test("box_device switch in a shared ios box is refused before it reaches the dev
   assert.equal(text(refused), `Box ${phone.name}: A shared ios box has only the iPhone 18 Pro, the model every slot is made with, so it cannot switch to the iPhone 17. An ios box with dedicated: true is a VM of its own, which switches between every model box_list gives, the iPhone 17 among them.`);
   assert.match(text(await tool("box_device", { box: phone.name, action: "switch", device: "Pixel 8" })), /is not an iOS device|has no Pixel 8/);
   assert.deepEqual(sent, [], "no switch reaches a slot's device");
+});
+
+test("box_record and box_run in a shared macos box read an agent which box has a desktop (128)", async (t) => {
+  const kind: BoxKind = { ...FAKE_KINDS[0]!, id: "macos", label: "macOS", capabilities: { ...FAKE_KINDS[0]!.capabilities, os: "macos", displays: [] } };
+  const { harness, app, tool } = await start(undefined, { kinds: [kind], slots: { kinds: ["macos"], most: 8 } });
+  t.after(() => harness.lifecycle.dispose());
+  assert.ok(!isError(await tool("box_acquire", { kind: "macos", shared: true })));
+  const box = (await app.boxes.list(THREAD)).find((each) => each.kind === "macos")!;
+  assert.ok(inSlot(box));
+  const facts = `Box ${box.name} is a shared macos box, a macOS user on a shared iOS host with no console session: it has no desktop, so nothing it runs can open a window, take a screenshot or be driven by the computer tools. A macos-desktop box is a VM with a desktop.`;
+  for (const refused of [await tool("box_record", { box: box.name, action: "start" }), await tool("box_run", { box: box.name, command: "true", desktop: true })]) {
+    assert.ok(isError(refused));
+    assert.ok(text(refused).startsWith(facts), text(refused));
+  }
 });
 
 test("box_acquire and bb box acquire take a device, refuse it on other kinds, and refuse a device kind no backend offers (063)", async (t) => {
@@ -8123,7 +8165,7 @@ test("snapshot tools never add release or settings advice to fork and restore ca
   new FakeSnapshots().attach(world.backend!, Date.now);
   await tool("box_acquire", {});
   const box = await only(app);
-  app.snapshots.fork = async () => { throw new BoxError("no_capacity", "Not forked: no card has room. Fork it with gpu none. BB Box copied nothing."); };
+  app.snapshots.fork = async () => { throw new BoxError("unsupported", wholeCardsOffForFork().person, wholeCardsOffForFork().agent); };
   app.snapshots.restore = async () => { throw new BoxError("no_capacity", "Every VMID is in use, so BB Box has none for the copy a restore needs."); };
   for (const [name, input] of [["box_fork", { box: box.name, snapshot: "one", gpu: "shared" }], ["box_restore", { box: box.name, snapshot: "one", replace: true }]] as const) {
     const answer = text(await tool(name, input));
@@ -8157,14 +8199,14 @@ test("071 unit 8: box_acquire takes gpu whole and box_fork too; the provider's r
   const forked: unknown[] = [];
   app.snapshots.fork = async (_caller, _box, _standing, _ref, input) => {
     forked.push(input?.gpu);
-    throw new BoxError("no_capacity", "Not forked: no card on the fake host is free for a whole card now. Fork it with gpu shared or none. BB Box copied nothing.");
+    throw new BoxError("no_capacity", "Not forked: no card on the fake host is free for a whole card now. A fork with gpu shared or none takes no whole card. BB Box copied nothing.");
   };
   (app.snapshots as unknown as Record<string, unknown>).checkForkOfBox = async () => {};
   const booted = await app.boxes.acquire({ threadId: THREAD, projectId: PROJECT, kind: "linux" });
   await app.boxes.settled(booted);
   const fork = text(await tool("box_fork", { box: booted.name, snapshot: "one", gpu: "whole" }));
   assert.deepEqual(forked, ["whole"]);
-  assert.match(fork, /Fork it with gpu shared or none\. BB Box copied nothing\./);
+  assert.match(fork, /A fork with gpu shared or none takes no whole card\. BB Box copied nothing\./);
 });
 
 test("071 unit 10: box_resize gives an agent its own words when the check after an install failed, and no person's command", async (t) => {

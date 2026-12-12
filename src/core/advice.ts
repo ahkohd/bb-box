@@ -23,8 +23,8 @@ const ADVICE_WORDS: readonly AdviceWords[] = [
   { name: "do it first", opensClause: true, words: String.raw`(?:start|stop|release|delete|tar|call|copy|save|free|click) (?:[\w"\x60:-]+ ){1,4}?first\b|\x60[^\x60]+\x60 first\b(?=,|\s+then\b)` },
   { name: "do not", opensClause: true, words: String.raw`do (?:not\b(?! have\b)|what\b)` },
   { name: "restart it", opensClause: true, words: String.raw`stop and start\b` },
-  { name: "do it this way", opensClause: true, words: String.raw`prefer\b(?!-)|redirect\b(?! loops?\b)|take (?:a new|one)\b|check the\b|choose\b|use \x60?\w+\x60? (?:when|to)\b|(?:read|open) [^.;:,]{1,40}? with \x60?(?:box|computer)_\w+\b` },
-  { name: "ask for it", opensClause: true, words: String.raw`ask for\b|acquire (?:a |an )?[\w-]+ box\b|leave [\w"]+ out\b|keep (?:the|it|its)\b` },
+  { name: "do it this way", opensClause: true, words: String.raw`prefer\b(?!-)|redirect\b(?! loops?\b)|take (?:a new|one)\b|check the\b|choose\b|use \x60?\w+\x60? (?:when|to)\b|use your\b|(?:read|open) [^.;:,]{1,40}? with \x60?(?:box|computer)_\w+\b` },
+  { name: "ask for it", opensClause: true, words: String.raw`ask (?:for|with)\b|acquire (?:a |an )?[\w-]+ box\b|leave (?:[\w"]+ out\b|out (?:both )?\x60)|keep (?:the|it|its)\b|(?:give|fork) (?:it|\x60[^\x60]+\x60) with\b|set (?:it )?(?:true|false)\b` },
   { name: "use another instead", opensClause: true, words: String.raw`(?:use|send|run|call) [^.;:,]{1,40}? instead\b` },
 ];
 

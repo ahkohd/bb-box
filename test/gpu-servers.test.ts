@@ -314,7 +314,7 @@ test("071 unit 7: box_list says per kind which providers give a GPU, the room on
   } as unknown as KindView;
   assert.equal(
     gpuPartsText(linux, now),
-    " GPU on Proxmox LXC on pve: none or shared; ask with gpu shared (pve: 2 cards; card 0, shared, 1 of 4 boxes, 93.8 GiB free; card 1 held whole, when read just now; a new box needs 1024 MiB free on its card).",
+    " GPU on Proxmox LXC on pve: none or shared; box_acquire takes gpu shared (pve: 2 cards; card 0, shared, 1 of 4 boxes, 93.8 GiB free; card 1 held whole, when read just now; a new box needs 1024 MiB free on its card).",
   );
   const withheld = { desktop: false, offers: [offer({ readings: [], fullUntil: null, parts: ["none"], withheld: "pve: its GPU helper has writes off, so it gives no box a card" }, ["none", "shared"])] } as unknown as KindView;
   assert.equal(gpuPartsText(withheld, now), " No GPU on Proxmox LXC on pve now: pve: its GPU helper has writes off, so it gives no box a card.");
@@ -564,7 +564,7 @@ test("071 unit 7 round 2, Astra 4: a start's move and a fork's placement keep th
   await assert.rejects(backend.placeForkGpu(box("linux-desktop", "shared"), "shared", signal()), (error: unknown) => {
     assert.ok(error instanceof BackendError);
     assert.match(error.message, /^Not forked: /);
-    assert.match(error.agentMessage ?? "", /^Not forked: No card on pve can take another box now: .* Fork it with gpu none\. BB Box copied nothing\.$/);
+    assert.match(error.agentMessage ?? "", /^Not forked: No card on pve can take another box now: .* A fork with gpu none takes no card\. BB Box copied nothing\.$/);
     assert.doesNotMatch(error.agentMessage!, /release|raise|settings/i);
     return true;
   });

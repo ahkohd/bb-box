@@ -306,7 +306,7 @@ test("071 unit 9, section 8, the plan made again: a live switch that now needs a
   const before = bridge.configs();
   await assert.rejects(backend.resize(fox.guest, "linux", size("shared"), { restart: true, agreed: add.gpu! }, signal()), (error: unknown) => {
     assert.ok(error instanceof BackendError);
-    assert.equal(error.agentMessage, "Not resized: no card on pve can take a shared GPU for amber-fox now: card 0 has 1 of this install's boxes, the most a card may have (quiet-elm); card 1 has 1 of this install's boxes, the most a card may have (tidy-glade). This thread's quiet-elm holds a place on card 0. Keep it with no GPU. BB Box changed nothing.");
+    assert.equal(error.agentMessage, "Not resized: no card on pve can take a shared GPU for amber-fox now: card 0 has 1 of this install's boxes, the most a card may have (quiet-elm); card 1 has 1 of this install's boxes, the most a card may have (tidy-glade). This thread's quiet-elm holds a place on card 0. The box keeps its GPU as it is. BB Box changed nothing.");
     return true;
   });
   assert.deepEqual(bridge.configs(), before, "a card taken meanwhile changes nothing");
@@ -422,7 +422,7 @@ test("071 unit 9: a GPU change is refused before anything changes, for each audi
   const shared = await server(bridge, backend, "shared", "quiet-elm");
   const wholeOff = bridge.backend({ wholeCards: false });
   const offPlan = await wholeOff.planResize(shared.guest, "linux", size("whole"), [], signal());
-  assert.equal(offPlan.gpu?.refusal?.agent, "Not resized: whole cards are off on Proxmox LXC on pve. The box keeps its shared GPU. BB Box changed nothing.");
+  assert.equal(offPlan.gpu?.refusal?.agent, "Not resized: whole cards are off on Proxmox LXC on pve. The box keeps its GPU as it is. BB Box changed nothing.");
 
   const timer = new ClaimsBridge();
   withUserspace(timer);

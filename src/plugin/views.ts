@@ -545,21 +545,21 @@ export function boxLine(box: BoxRecord): string {
 export function placementText(kind: Pick<KindView, "placement">): string {
   if (!kind.placement) return "";
   if (kind.placement.kind === "macos") {
-    return ` Each box is a macOS VM of its own, with sudo, brew install and its own cores and ports, unless it asks for shared: true: then ${SHARED_MACOS_WORDS}. Servers on localhost are reachable from every box on the host: use your box's ports, from BB_PORT_BASE.`;
+    return ` Each box is a macOS VM of its own, with sudo, brew install and its own cores and ports, unless it asks for shared: true: then ${SHARED_MACOS_WORDS}. Servers on localhost are reachable from every box on the host, and each box's own ports start at BB_PORT_BASE.`;
   }
   const why = kind.placement.why ?? "";
   const asking = kind.placement.sizeNeedsDedicated ? "dedicated: true asks for one, and a size needs it" : "dedicated: true asks for one";
   if (kind.placement.shared && kind.placement.sizeNeedsDedicated) {
     return (
       " Shared by default: a macOS user on a Mac or VM shared with other ios boxes, ready in seconds, with its own device, files and keychain, but no sudo, and cores and processes shared;" +
-      " where no shared iOS host has room, a VM of its own. Servers on localhost are reachable from every box on the host: use your box's ports, from BB_PORT_BASE." +
+      " where no shared iOS host has room, a VM of its own. Servers on localhost are reachable from every box on the host, and each box's own ports start at BB_PORT_BASE." +
       " With dedicated: true, an ios box is a VM of its own, with sudo, brew install and its own cores, ports and desktop; a size needs it. Another device than the first, or slim: false, gets a VM of its own."
     );
   }
   if (kind.placement.shared) {
     return (
       ` Each box is a macOS VM of its own, with sudo, brew install and its own cores, ports and desktop, unless it asks for shared: true: then a macOS user on a Mac or VM shared with other ios boxes, ready in seconds,` +
-      " with its own device, files and keychain, but no sudo, and cores and processes shared. Servers on localhost are reachable from every box on the host: use your box's ports, from BB_PORT_BASE." +
+      " with its own device, files and keychain, but no sudo, and cores and processes shared. Servers on localhost are reachable from every box on the host, and each box's own ports start at BB_PORT_BASE." +
       ` ${asking.charAt(0).toUpperCase()}${asking.slice(1)}.`
     );
   }

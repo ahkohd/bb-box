@@ -286,7 +286,7 @@ test("071 unit 11: two backends of one install on one Docker daemon share its ca
   await first.release(whole, { resetting: async () => {}, timing: () => {} }, signal());
   const refused = await second.capacity("linux", { ...SMALL, gpu: "shared" }, [], signal());
   assert.equal(refused.message, "Docker on fake-docker reaches the same Docker daemon as the backend docker, so BB Box places no GPU box through it: two backends on one daemon would each count only their own boxes on its cards. Ask for gpu none here, or remove one of them in BB Box's settings.");
-  assert.equal(refused.agentMessage, "Not made: Docker on fake-docker reaches the same Docker daemon as another backend, so BB Box places no GPU box through it. A box with gpu none has no GPU. BB Box changed nothing.");
+  assert.equal(refused.agentMessage, "Not made: Docker on fake-docker reaches the same Docker daemon as another backend, so BB Box places no GPU box through it. A box with gpu none has no GPU, and box_list says which providers have cards. BB Box changed nothing.");
   await assert.rejects(second.acquire(identity("linux", "shared"), null, hooks(), signal()), (error: unknown) => error instanceof BackendError && /places no GPU box through it/.test(error.message));
   assert.equal((await first.capacity("linux", { ...SMALL, gpu: "shared" }, [], signal())).ok, true);
   const doctor = async (backend: DockerBackend) => (await backend.doctor(signal())).checks.find((check) => check.id === "docker.one-backend");

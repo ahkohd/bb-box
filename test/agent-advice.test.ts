@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import { endingWords, restoringWords } from "../src/core/boxes.ts";
 import { restartRefusal, restartRefusalForAgent, resizeRefusal, resizeRefusalForAgent, stopRefusal, stopRefusalForAgent } from "../src/core/device-host.ts";
 import { startingWords } from "../src/plugin/views.ts";
+import { stoppedTwiceWords } from "../src/device/ios-driver.ts";
 import { stillEnrollingWords } from "../src/plugin/setup.ts";
 
 const ROOM_REFUSAL = "build-1 has 6 of the 6 BB Box containers it may have, counting stopped boxes and other installs' boxes. Release a box, or raise the most boxes in BB Box's settings";
@@ -95,6 +96,12 @@ test("the advice an agent never reads is found where it is written, and only the
     "Leave gpu out.",
     "Leave kind out to ask the user's default kind.",
     "Keep the GPU shared.",
+    "Fork it with gpu none.",
+    "none or shared; ask with gpu shared",
+    "Defaults to true. Set false for an app that uses one of them.",
+    "Give it with a size, cores, memory_gib or disk_gib.",
+    "Servers on localhost are reachable from every box on the host: use your box's ports, from BB_PORT_BASE.",
+    "Leave out both `latitude` and `longitude` to clear it.",
   ]) assert.notDeepEqual(adviceIn(advice), [], advice);
   for (const fact of [
     "box_status says when it is ready.",
@@ -186,6 +193,8 @@ test("facts that read like advice at a glance reach an agent whole (126)", () =>
     "Redirect loop seen at https://example.com/login.",
     "Start tries again at 10:05 UTC.",
     "Boxes on the host share its address and do not have ports of their own.",
+    stoppedTwiceWords("iPhone 17", true),
+    stoppedTwiceWords("iPhone 17", false),
   ]) assert.equal(factsOnly(fact), fact, fact);
 });
 

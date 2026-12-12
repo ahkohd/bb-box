@@ -61,7 +61,7 @@ import {
 } from "../proxmox/api.ts";
 import { poolPrivileges, snapshotsCheck, type GuestDiskStorage } from "../proxmox/snapshots.ts";
 import { withDesktopForkSafety } from "../../core/identity.ts";
-import { forkCapacityWords, forkRefusalWords } from "../../core/snapshot-refusals.ts";
+import { forkCapacityWords, forkCapacityWordsForAgent, forkRefusalWords, forkRefusalWordsForAgent } from "../../core/snapshot-refusals.ts";
 import { gpuPartsOffered, wholeCardsOff, wholeCardsOffForFork, wholeCardsOffForResize, gpuPlanChangedWords, holdsCard, kindWithGpu, offersGpuPart, sameGpuPlan } from "../../core/gpu.ts";
 import { isDriverVersion } from "../../core/gpu-userspace.ts";
 import { GPU_RESTART_SECONDS, helperNotReadyRefusal, noDriverRefusal, noSharedCardRefusal, noWholeCardRefusal, placementOf, plannedChange, startFirstRefusal, unmarkedRefusal, type OtherOnCard, type PlanBox } from "./gpu-resize.ts";
@@ -1725,7 +1725,7 @@ export class ProxmoxLxcBackend implements Backend {
   async placeForkGpu(box: BoxIdentity, gpu: GpuPart, signal?: AbortSignal): Promise<void> {
     this.clearForkGpu(box.boxId);
     const desktop = currentKindId(box.kind) === "linux-desktop";
-    if (gpu !== "none" && !desktop) throw new BackendError("unsupported", `A fork of a ${box.kind} box takes gpu none. Fork it with gpu none. ${PRODUCT} copied nothing.`);
+    if (gpu !== "none" && !desktop) throw new BackendError("unsupported", `A fork of a ${box.kind} box takes gpu none. Fork it with gpu none. ${PRODUCT} copied nothing.`, `A fork of a ${box.kind} box takes gpu none. ${PRODUCT} copied nothing.`);
     if (gpu === "whole" && !this.#wholeOn()) throw new BackendError("unsupported", wholeCardsOffForFork(this).person, wholeCardsOffForFork(this).agent);
     if (gpu === "none") {
       if (desktop) this.#forkGpu.set(box.boxId, { part: "none", card: null, reservation: null, node: "" });
@@ -1733,14 +1733,14 @@ export class ProxmoxLxcBackend implements Backend {
     }
     const api = await this.client();
     const offer = this.#offers().find((candidate) => candidate.flavour === "desktop");
-    if (!offer) throw new BackendError("unsupported", `Not forked: ${api.node} has no GPU desktop to place a fork on. Fork it with gpu none. ${PRODUCT} copied nothing.`);
+    if (!offer) throw new BackendError("unsupported", `Not forked: ${api.node} has no GPU desktop to place a fork on. Fork it with gpu none. ${PRODUCT} copied nothing.`, `Not forked: ${api.node} has no GPU desktop to place a fork on. A fork with gpu none takes no card. ${PRODUCT} copied nothing.`);
     try {
       const placed = await this.#placeNew(api, offer, makingOf(box), new Set(), new Set(), signal, cardPartOf(gpu));
       this.#forkGpu.set(box.boxId, { part: placed.part, card: placed.card.uuid, reservation: placed.reservation, node: this.#cardKey(api) });
     } catch (error) {
       const words = error instanceof Error ? error.message : String(error);
-      if (error instanceof PlacementRefused) throw new BackendError("no_capacity", forkRefusalWords(error.reasons.person, gpu), forkRefusalWords(error.reasons.agent, gpu));
-      throw new BackendError("no_capacity", forkCapacityWords(words, gpu), forkCapacityWords(agentMessageOf(error)?.replace(/^Not made: /, "") ?? words, gpu));
+      if (error instanceof PlacementRefused) throw new BackendError("no_capacity", forkRefusalWords(error.reasons.person, gpu), forkRefusalWordsForAgent(error.reasons.agent, gpu));
+      throw new BackendError("no_capacity", forkCapacityWords(words, gpu), forkCapacityWordsForAgent(agentMessageOf(error)?.replace(/^Not made: /, "") ?? words, gpu));
     }
   }
 

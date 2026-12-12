@@ -236,7 +236,7 @@ const LINUX_KIND: BoxKind = {
   id: "linux",
   label: "Linux",
   description:
-    "A Linux VM with its own kernel, for kernel modules, systemd as on a machine, and work a container cannot do. It starts slower than a container, so ask for it as linux-vm, or as linux-kvm for KVM inside where the host allows it; a linux box elsewhere starts sooner.",
+    "A Linux VM with its own kernel, for kernel modules, systemd as on a machine, and work a container cannot do. It starts slower than a container, and is the kind linux-vm, or linux-kvm for KVM inside where the host allows it; a linux box elsewhere starts sooner.",
   requires: [],
   capabilities: {
     os: "linux",
@@ -264,7 +264,7 @@ const LINUX_DESKTOP_KIND: BoxKind = {
   id: "linux-desktop-cpu",
   label: "Linux desktop",
   description:
-    "A Linux desktop VM drawn by the CPU, with its own kernel, for computer use and browsers where the box needs kernel modules or systemd as on a machine. It starts slower than a container, so ask for it by its provider; a linux-desktop-cpu box elsewhere starts sooner.",
+    "A Linux desktop VM drawn by the CPU, with its own kernel, for computer use and browsers where the box needs kernel modules or systemd as on a machine. It starts slower than a container, and box_acquire gives one with on set to its provider; a linux-desktop-cpu box elsewhere starts sooner.",
   requires: [],
   capabilities: {
     ...LINUX_KIND.capabilities,
@@ -425,7 +425,7 @@ export const ROOT_FACT = "Root file system";
 
 function rootNotGrown(error: unknown): GuestFact {
   const why = error instanceof Error ? error.message : String(error);
-  return { label: ROOT_FACT, value: `Not grown over its disk: ${why.replace(/\.?$/, ".")} Run growpart and resize2fs in the box, or resize its disk again.` };
+  return { label: ROOT_FACT, value: `Not grown over its disk: ${why.replace(/\.?$/, ".")} It grows with growpart and resize2fs in the box, or with another resize of its disk.` };
 }
 
 function withRootFact(guest: Guest, unfilled: GuestFact | null): Guest {

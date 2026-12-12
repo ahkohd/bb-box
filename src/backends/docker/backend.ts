@@ -1136,7 +1136,7 @@ export class DockerBackend implements Backend {
     if (other === null) return null;
     return {
       person: `${this.label} reaches the same Docker daemon as the backend ${other}, so ${PRODUCT} places no GPU box through it: two backends on one daemon would each count only their own boxes on its cards. Ask for gpu none here, or remove one of them in BB Box's settings.`,
-      agent: `Not made: ${this.label} reaches the same Docker daemon as another backend, so ${PRODUCT} places no GPU box through it. A box with gpu none has no GPU. ${PRODUCT} changed nothing.`,
+      agent: `Not made: ${this.label} reaches the same Docker daemon as another backend, so ${PRODUCT} places no GPU box through it. A box with gpu none has no GPU, and box_list says which providers have cards. ${PRODUCT} changed nothing.`,
     };
   }
 

@@ -107,7 +107,7 @@ refused, and so is a fork of such a kind there.
   billed by the minute. A plain `linux` box starts sooner than
   either.
 - A `linux` or `linux-desktop` box on x86_64 can have an NVIDIA card, where
-  its provider has cards. Ask with `gpu`: `none`, `shared`, one card other
+  its provider has cards. `gpu` takes `none`, `shared`, one card other
   boxes may share, or `whole`, a card to itself, where its provider has
   whole cards on. Left out, the box gets its kind's GPU when not asked for,
   which `box_list` gives: shared for `linux-desktop` and none for `linux`
@@ -160,9 +160,9 @@ refused, and so is a fork of such a kind there.
   `dedicated: true` gives the box a VM of its own, as for a build
   that needs the cores, `brew install` or sudo, an app that needs fixed
   ports, Xcode's window, another device than the first, or a project with
-  its own ios image. Give `dedicated: true` with a `size`, `cores`,
-  `memory_gib` or `disk_gib` for an ios box: a shared box has no size, and
-  where a shared iOS host is set up, a size without it is refused.
+  its own ios image. A `size`, `cores`, `memory_gib` or `disk_gib` for an
+  ios box needs `dedicated: true`: a shared box has no size, and where a
+  shared iOS host is set up, a size without it is refused.
   `box_status` says where the box is, on its Where line.
 - A `macos` box is a macOS VM of its own unless it asks for `shared: true`,
   where `box_list` says so on the macos kind's line. A shared macos box is a
@@ -518,8 +518,8 @@ the device.
   every override, the battery's too. On Android a clean status bar shows
   9:41, full signal and the battery as `battery` set it, and `battery` sets
   what apps read: level, and charging or not.
-- `location` sets the simulated location. Leave out both `latitude` and
-  `longitude` to clear it. iOS cannot read it back, so the state shows what
+- `location` sets the simulated location, and clears it without both
+  `latitude` and `longitude`. iOS cannot read it back, so the state shows what
   BB Box set. An Android emulator always has a location, so clearing it
   gives back the emulator's own.
 - `network` on Android takes `online`, `offline` (airplane mode) or `slow`

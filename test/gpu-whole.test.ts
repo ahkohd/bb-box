@@ -307,10 +307,10 @@ test("071 unit 8: a fork with a whole card is placed and its card kept whole bef
   await assert.rejects(backend.placeForkGpu(box("linux-desktop", "whole", "thr_fork"), "whole"), (error: unknown) => {
     assert.ok(error instanceof BackendError && error.code === "no_capacity");
     assert.equal(error.message, "Not forked: No card on pve is free for a whole card now: card 0 has lone-pine running; card 1 has CT 7062 of another install running. Fork it with gpu shared or none. BB Box copied nothing.");
-    assert.equal(error.agentMessage, "Not forked: No card on pve is free for a whole card now: card 0 has lone-pine running; card 1 has CT 7062 of another install running. Fork it with gpu shared or none. BB Box copied nothing.");
+    assert.equal(error.agentMessage, "Not forked: No card on pve is free for a whole card now: card 0 has lone-pine running; card 1 has CT 7062 of another install running. A fork with gpu shared or none takes no whole card. BB Box copied nothing.");
     return true;
   });
-  await assert.rejects(backend.placeForkGpu(box("linux", "whole"), "whole"), (error: unknown) => error instanceof BackendError && error.code === "unsupported");
+  await assert.rejects(backend.placeForkGpu(box("linux", "whole"), "whole"), (error: unknown) => error instanceof BackendError && error.code === "unsupported" && error.agentMessage === "A fork of a linux box takes gpu none. BB Box copied nothing.");
 });
 
 test("071 unit 8: box_list says which cards are free for a whole card, and whose whole card each other one is", async () => {
@@ -331,7 +331,7 @@ test("071 unit 8: box_list says which cards are free for a whole card, and whose
   const linux = { desktop: false, offers: [{ name: "Proxmox LXC on pve", gpuParts: ["none", "shared", "whole"], gpuRoom: { ...room, at: 1_000 } }] } as unknown as KindView;
   assert.equal(
     gpuPartsText(linux, 1_000),
-    " GPU on Proxmox LXC on pve: none, shared or whole; ask with gpu shared or gpu whole (pve: 2 cards; card 0 whole, quiet-elm's; card 1, shared, 0 of 4 boxes, 87.9 GiB free, free for a whole card, when read just now; a new box needs 1024 MiB free on its card).",
+    " GPU on Proxmox LXC on pve: none, shared or whole; box_acquire takes gpu shared or gpu whole (pve: 2 cards; card 0 whole, quiet-elm's; card 1, shared, 0 of 4 boxes, 87.9 GiB free, free for a whole card, when read just now; a new box needs 1024 MiB free on its card).",
   );
   const other = { desktop: false, offers: [{ name: "Proxmox LXC on pve", gpuParts: ["none", "shared", "whole"], gpuRoom: { ...room, at: 1_000, cards: [{ ...room.cards![0]!, wholeBy: "CT 214 of another install" }] } }] } as unknown as KindView;
   assert.match(gpuPartsText(other, 1_000), /\(pve: 1 card; card 0 held whole by CT 214 of another install, when read just now;/);
@@ -391,13 +391,13 @@ test("071 unit 8, lead: whole cards are off unless the install turns them on: no
   assert.equal(room.wholeOff, true);
   assert.ok(room.cards?.every((card) => !card.freeForWhole));
   const linux = { desktop: false, offers: [{ name: "Proxmox LXC on pve", gpuParts: ["none", "shared"], gpuRoom: { ...room, at: 1_000 } }] } as unknown as KindView;
-  assert.match(gpuPartsText(linux, 1_000), /: none or shared; ask with gpu shared \(.*\)\. Whole cards are off on [^:]+: a person turns them on in BB Box's settings\.$/);
+  assert.match(gpuPartsText(linux, 1_000), /: none or shared; box_acquire takes gpu shared \(.*\)\. Whole cards are off on [^:]+: a person turns them on in BB Box's settings\.$/);
   const refused = await backend.capacity("linux", { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "whole" }, []);
   assert.equal(refused.message, "Whole cards are off on Proxmox LXC on pve, so no box gets a card to itself there. Ask for gpu shared, or turn Whole cards on in Proxmox LXC on pve's GPUs section in BB Box's settings, or with bb box backend set proxmox-lxc --field whole-cards=true.");
   assert.equal(refused.agentMessage, "Not made: whole cards are off on Proxmox LXC on pve. A box with gpu shared shares a card with other boxes. BB Box changed nothing.");
   const before = clones(bridge);
   await assert.rejects(backend.acquire(box("linux", "whole"), null, hooks(), signal()), (error: unknown) => error instanceof BackendError && error.code === "unsupported" && error.agentMessage === refused.agentMessage);
-  await assert.rejects(backend.placeForkGpu(box("linux-desktop", "whole"), "whole"), { agentMessage: "Not forked: whole cards are off on Proxmox LXC on pve. Fork it with gpu shared or none. BB Box copied nothing." });
+  await assert.rejects(backend.placeForkGpu(box("linux-desktop", "whole"), "whole"), { agentMessage: "Not forked: whole cards are off on Proxmox LXC on pve. A fork with gpu shared or none takes no whole card. BB Box copied nothing." });
   assert.equal(clones(bridge), before);
   assert.equal((await backend.capacity("linux", { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "shared" }, [])).ok, true, "shared is as before");
 });
@@ -549,14 +549,14 @@ test("071 unit 8, round 2, Astra 1: with whole cards on, whole is refused while 
   for (const kind of ["linux", "linux-desktop"]) assert.equal((await off.gpuRoom(kind)).wholeOff, false, `${kind}: with whole cards off too, nothing is said of them where the helper could not give one`);
 });
 
-test("071 unit 8, round 2, Fable 4: box_list gives a desktop with cards one GPU line, and none that says ask with gpu shared while no card has room for a desktop", () => {
+test("071 unit 8, round 2, Fable 4: box_list gives a desktop with cards one GPU line, and none that says box_acquire takes gpu shared while no card has room for a desktop", () => {
   const room = { readings: [{ id: "GPU-a", freeMiB: 300, totalMiB: 97_887, at: 1_000, neededMiB: 384, source: "host" as const }], fullUntil: null, parts: ["none", "shared"], cards: [{ index: 0, boxes: 1, whole: false, freeMiB: 300, totalMiB: 97_887 }], host: "pve", limit: 4, at: 1_000, neededMiB: 384 };
   const desktop = (gpuRoom: object) => ({ desktop: true, os: "linux", arch: "x86_64", windowing: "x11", gpu: true, offers: [{ name: "Proxmox LXC on pve", gpuParts: ["none", "shared"], gpuRoom }] }) as unknown as KindView;
   assert.equal(gpuRoomText(desktop(room), [], 1_000), "", "the cards line carries the memory");
-  assert.match(gpuPartsText(desktop(room), 1_000), /^ GPU on Proxmox LXC on pve: none or shared; ask with gpu shared \(pve: 1 card; /);
+  assert.match(gpuPartsText(desktop(room), 1_000), /^ GPU on Proxmox LXC on pve: none or shared; box_acquire takes gpu shared \(pve: 1 card; /);
   const full = { ...room, fullUntil: 1_000 + 5 * 60_000 };
   assert.match(gpuRoomText(desktop(full), [], 1_000), /^ No GPU has room for a desktop now \(GPU-a 300 MiB free/);
-  assert.doesNotMatch(gpuPartsText(desktop(full), 1_000), /ask with gpu shared/);
+  assert.doesNotMatch(gpuPartsText(desktop(full), 1_000), /box_acquire takes gpu shared/);
 });
 
 test("071 unit 8, round 3, Astra 1: with helper 0.4.2, a whole server whose start check finds no card is left stopped, and no whole claim is asked on another card, where another install's box could yield", async () => {

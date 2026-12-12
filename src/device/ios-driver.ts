@@ -77,7 +77,7 @@ export interface IosDriverClock {
 }
 
 export function stoppedTwiceWords(model: string, hostManaged: boolean): string {
-  const again = hostManaged ? "Reboot it with box_device reboot to start it again, or release the box for a new one: a shared box cannot be restarted." : "Restart the box to start it again.";
+  const again = hostManaged ? "box_device reboot starts it again, and a new box has a new one: a shared box cannot be restarted." : "A restart of the box starts it again.";
   return `The ${model} stopped twice within ${DEVICE_EXITS_WINDOW_MS / 60_000} minutes, so ${PRODUCT} leaves it stopped. ${again}`;
 }
 

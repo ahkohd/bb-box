@@ -80,7 +80,7 @@ export const HINTS: Record<BoxErrorCode, string | null> = {
 
 const NO_HINT = "";
 
-const REFUSAL_DIRECTS = /\b(?:A box with gpu \w+ (?:has|shares)|The box keeps its|A linux-desktop-cpu box has|Without gpu,|Fork it with|Keep it with)\b/;
+const REFUSAL_DIRECTS = /\b(?:A box with gpu \w+ (?:has|shares)|The box keeps its|A linux-desktop-cpu box has|Without gpu,|A fork with gpu)\b/;
 const REFUSAL_NAMES_ITS_TOOL = /(?:^|[.:] )box_[a-z_]+ (?:with [^.]*? )?[a-z]+s\b|\bbb box [a-z]/m;
 
 function refusalTakesNoHint(said: string): boolean {
@@ -457,7 +457,7 @@ export function gpuPartsText(kind: KindView, now = Date.now()): string {
         const read = room.at ? `, when read ${ago(now - room.at)}` : "";
         const needs = room.neededMiB ? `; a new box needs ${room.neededMiB} MiB free on its card` : "";
         const asks = room.parts.filter((part) => part !== "none").map((part) => `gpu ${part}`);
-        const parts = `${listWords(room.parts, "or")}; ask with ${asks.join(" or ")}`;
+        const parts = `${listWords(room.parts, "or")}; box_acquire takes ${asks.join(" or ")}`;
         words.push(` GPU${on}: ${parts} (${room.host ?? offer.name}: ${room.cards.length} ${room.cards.length === 1 ? "card" : "cards"}; ${cards.join("; ")}${read}${needs}).`);
         if (room.wholeOff) words.push(` ${wholeCardsOffInList(offer.name)}`);
       } else if (room?.parts && !room.parts.includes("shared") && room.withheld && offer.gpuParts?.includes("shared")) {
@@ -596,14 +596,14 @@ export function acquireParameters(wholeCards: boolean) {
       .boolean()
       .optional()
       .describe(
-        "For an ios box: its iOS Simulator runs without the services a device box does not need, such as widgets, Siri, iCloud, Health and Wallet, for about a quarter of the memory and almost no idle CPU. Defaults to true. Set false for an app that uses one of them.",
+        "For an ios box: its iOS Simulator runs without the services a device box does not need, such as widgets, Siri, iCloud, Health and Wallet, for about a quarter of the memory and almost no idle CPU. Defaults to true. An app that uses one of them needs false.",
       ),
     gpu: gpuParameter(wholeCards),
     dedicated: z
       .boolean()
       .optional()
       .describe(
-        "For an ios box: a macOS VM of its own, with sudo, brew install, its own cores, ports and desktop, instead of a macOS user on a shared host. It takes one of the Mac's two VMs, so it may wait for one. Without it, an ios box is shared where a shared iOS host has room, and a VM of its own otherwise. Give it with a size, cores, memory_gib or disk_gib: where a shared iOS host is set up, a size without it is refused.",
+        "For an ios box: a macOS VM of its own, with sudo, brew install, its own cores, ports and desktop, instead of a macOS user on a shared host. It takes one of the Mac's two VMs, so it may wait for one. Without it, an ios box is shared where a shared iOS host has room, and a VM of its own otherwise. A size, cores, memory_gib or disk_gib needs it: where a shared iOS host is set up, a size without it is refused.",
       ),
     shared: z
       .boolean()
