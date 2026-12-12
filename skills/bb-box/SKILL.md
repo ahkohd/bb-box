@@ -670,16 +670,16 @@ agent mostly needs:
 - `bb plugin logs bb-box`, which says why each box was released, and how long
   each step of joining BB took.
 - `bb box stats`, which says how boxes were used over time: boxes made,
-  failures, transfers, box hours, the most running at once, the median time to ready
-  and the estimated cost, for thread boxes, your machines and spares apart.
-  Cost is before VAT, one figure per currency, never added across
-  currencies, and only for boat.dev, Namespace and Hetzner Cloud. Hours
-  with no price are `unpricedHours`, a free trial's are `notBilledHours`,
-  and charges of no box, such as a Hetzner image build, are `notShared`.
-  The text's last lines say what each backend's cost leaves out. `--by day|week|month|year`,
+  failures, transfers, box hours, the most running at once and the median time to ready,
+  for thread boxes, your machines and spares apart. It gives no cost. `--by day|week|month|year`,
   `--group os|kind|backend|project|size|thread|model`, `--since`, `--until`
-  and `--json`. Before about 400 days ago it answers by month and year only,
-  and it says where history starts. It counts only the days from `--since`
+  and `--json`. Before about 400 days ago it answers by month and year only.
+  The JSON's `history` gives where history starts, from when counts are complete
+  and from when days are kept; the text says counts are complete from a day
+  only when the dates start on or before it, and stats are kept by month only
+  before a date only when the dates asked for start before it. `askedFrom`
+  is the first day asked for, and `from` the first day shown, as days and
+  weeks start no earlier than that date. It counts only the days from `--since`
   to `--until`, so a week, month or year they cut short counts only its days
   inside them. JSON periods have a `start` and an `end`. A box counts as made
   for the thread or holder that made or claimed it: a transfer is not a made

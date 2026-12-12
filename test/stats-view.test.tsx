@@ -41,11 +41,8 @@ function totals(patch: Partial<StatsTotals> = {}): StatsTotals {
     transfers: { threadToThread: 0, threadToMachines: 0, machinesToThread: 0 },
     boxHours: 0,
     backfilledHours: 0,
-    unpricedHours: 0,
-    notBilledHours: 0,
     peak: 0,
     ready: {},
-    cost: [],
     ...patch,
   };
 }
@@ -88,6 +85,7 @@ function answer(ask: StatsAsk, patch: Partial<StatsAnswer> = {}): StatsAnswer {
   };
   return {
     from: DAYS[0]!,
+    askedFrom: DAYS[0]!,
     to: DAYS[2]!,
     by: ask.by as StatsAnswer["by"],
     group: ask.group ?? null,
@@ -101,8 +99,6 @@ function answer(ask: StatsAsk, patch: Partial<StatsAnswer> = {}): StatsAnswer {
       holder("spares", totals({ peak: null }), quietPeriods, []),
     ],
     peakAcrossHolders: [],
-    notShared: [],
-    costEstimates: [],
     choices: {
       backends: [
         { id: "docker-1", label: "Docker on build-1" },
@@ -142,7 +138,7 @@ async function choose(combobox: string, option: string) {
   fireEvent.click(await screen.findByRole("option", { name: option }));
 }
 
-test("the Boxes page opens Stats at its route, with the thread boxes' totals as figures and a line saying where history starts (115)", async () => {
+test("the Boxes page opens Stats at its route, with the thread boxes' totals as figures and no cost (115, 129)", async () => {
   const { asked } = page((ask) => answer(ask));
   await screen.findByRole("region", { name: "Boxes made" });
   expect(screen.getByRole("tab", { name: "Stats" }).getAttribute("aria-selected")).toBe("true");
@@ -154,9 +150,28 @@ test("the Boxes page opens Stats at its route, with the thread boxes' totals as 
   expect(figure("Failed")).toBe("Failed11 acquire");
   expect(figure("Transferred")).toBe("Transferred32 to another thread, 1 to your machines");
   expect(screen.queryByRole("region", { name: "Estimated cost" })).toBeNull();
-  expect(document.querySelector("[data-history-line]")!.textContent).toBe(
-    "History starts on 2 September 2026. Counts are complete from 20 November 2026. Before then, they count only the boxes the box log still held. Acquires refused before a box was made are not counted. Days are in UTC.",
-  );
+  await waitFor(() => expect(within(screen.getByRole("table")).getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(["OS", "Made", "Box hours", "Most at once", "Median ready", "Failed", "Transferred"]));
+  expect(document.querySelector("[data-stats]")!.textContent).not.toMatch(/cost|VAT|price|charges/i);
+});
+
+async function footerFor(from: string, by: StatsAnswer["by"] = "month", askedFrom = from): Promise<string | null> {
+  cleanup();
+  page((ask) => answer(ask, { from, askedFrom, by, history: { startsAt: "2026-06-01T08:14:00Z", completeFrom: "2026-11-20T10:00:00Z", livesFrom: "2026-09-01" } }));
+  await screen.findByRole("region", { name: "Boxes made" });
+  return document.querySelector("[data-history-line]")?.textContent ?? null;
+}
+
+test("the line under the chart says counts are complete from a date when the dates shown start on or before that day, and stats before a date are kept by month only when the dates asked for start before that date, and is not shown otherwise (129)", async () => {
+  expect(await footerFor("2026-12-08")).toBeNull();
+  expect(await footerFor("2026-11-21")).toBeNull();
+  expect(await footerFor("2026-11-20")).toBe("Counts are complete from 20 November 2026. Before then, they count only the boxes the box log still held.");
+  expect(await footerFor("2026-09-02")).toBe("Counts are complete from 20 November 2026. Before then, they count only the boxes the box log still held.");
+  expect(await footerFor("2026-09-01")).toBe("Counts are complete from 20 November 2026. Before then, they count only the boxes the box log still held.");
+  expect(await footerFor("2026-08-31")).toBe("Counts are complete from 20 November 2026. Before then, they count only the boxes the box log still held. Before 1 September 2026, stats are kept by month only.");
+  expect(await footerFor("2026-09-01", "day"), "days asked for from the date were not cut").toBe("Counts are complete from 20 November 2026. Before then, they count only the boxes the box log still held.");
+  expect(await footerFor("2026-09-01", "day", "2026-08-20"), "days asked for before the date were cut to it").toBe("Counts are complete from 20 November 2026. Before then, they count only the boxes the box log still held. Before 1 September 2026, stats are kept by month only.");
+  expect(await footerFor("2026-09-01", "week", "2026-08-20"), "weeks asked for before the date were cut to it").toBe("Counts are complete from 20 November 2026. Before then, they count only the boxes the box log still held. Before 1 September 2026, stats are kept by month only.");
+  expect(await footerFor("2026-06-01")).not.toMatch(/History starts|refused|Days are in/);
 });
 
 test("Day, Month and Year ask for the last 30 days, the last 12 months by the BB machine's date, and every year (115)", async () => {
@@ -272,43 +287,6 @@ test("Spares show no Transferred figure or column, as a spare is never handed on
   await waitFor(() => expect(within(screen.getByRole("table")).getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(["OS", "Made", "Box hours", "Most at once", "Median ready", "Failed"]));
 });
 
-test("estimated cost shows as a figure, a column and a line only when the stats JSON has a cost (115)", async () => {
-  page((ask) => {
-    const plain = answer(ask);
-    const cost = [{ currency: "USD", amount: 1.2, estimated: true }];
-    return { ...plain, holders: plain.holders.map((each) => (each.holder === "threads" ? { ...each, totals: { ...each.totals, cost }, groups: each.groups!.map((row) => ({ ...row, totals: { ...row.totals, cost } })) } : each)) };
-  });
-  expect((await screen.findByRole("region", { name: "Estimated cost" })).textContent).toBe("Estimated costUS$1.20Before VAT");
-  expect(within(screen.getByRole("table")).getAllByRole("columnheader").at(-1)!.textContent).toBe("Cost");
-  expect(document.querySelector("[data-history-line]")!.textContent).toContain("Cost is an estimate before VAT, in each backend's own currency.");
-});
-
-test("grouped by backend, the table lists each backend's charges not shared to any box under its rows, apart from the holder's rows, and only then (118)", async () => {
-  const notShared = [
-    { backend: "cloud:a", label: "A cloud (cloud:a)", currency: "EUR", amount: 0.84 },
-    { backend: "cloud:b", label: "A cloud (cloud:b)", currency: "EUR", amount: 1.5 },
-    { backend: "cloud:b", label: "A cloud (cloud:b)", currency: "USD", amount: 0.2 },
-  ];
-  page((ask) => answer(ask, { notShared }));
-  await screen.findByRole("table");
-  expect(document.querySelector("[data-not-shared]")).toBeNull();
-  await choose("Group by", "Backend");
-  const block = await waitFor(() => {
-    const found = document.querySelector("[data-not-shared]");
-    expect(found).toBeTruthy();
-    return found as HTMLElement;
-  });
-  expect(within(block).getByRole("heading", { name: "Charges not shared to any box" })).toBeTruthy();
-  expect(block.textContent).toContain("A backend's cost in the table and its line here make up its estimated bill.");
-  const lines = Array.from(block.querySelectorAll("dl > div")).map((line) => [line.querySelector("dt")!.textContent, line.querySelector("dd")!.textContent]);
-  expect(lines).toEqual([
-    ["A cloud (cloud:a)", "\u20ac0.84"],
-    ["A cloud (cloud:b)", "\u20ac1.50, US$0.20"],
-  ]);
-  expect(within(screen.getByRole("table")).getAllByRole("row")).toHaveLength(2);
-  expect(figure("Boxes made")).toContain("5");
-});
-
 const WINDOW_WIDTH_VARIANT = /^(?:max-)?(?:sm|md|lg|xl|2xl):/;
 
 function classesIn(root: Element): string[] {
@@ -316,14 +294,10 @@ function classesIn(root: Element): string[] {
 }
 
 test("the Stats view lays out by its own width, not the window's, so a narrow panel in a wide window wraps its table rows (#1571)", async () => {
-  page((ask) => {
-    const plain = answer(ask);
-    const cost = [{ currency: "USD", amount: 1.2, estimated: true }];
-    return { ...plain, holders: plain.holders.map((each) => (each.holder === "threads" ? { ...each, totals: { ...each.totals, cost }, groups: each.groups!.map((row) => ({ ...row, totals: { ...row.totals, cost } })) } : each)) };
-  });
+  page((ask) => answer(ask));
   await screen.findByRole("table");
   await choose("Group by", "Backend");
-  await waitFor(() => expect(within(screen.getByRole("table")).getAllByRole("columnheader").at(-1)!.textContent).toBe("Cost"));
+  await waitFor(() => expect(within(screen.getByRole("table")).getAllByRole("rowheader").map((cell) => cell.textContent)).toEqual(["Docker on build-1"]));
   const view = document.querySelector("[data-stats]")!;
   expect(view.classList.contains("@container")).toBe(true);
   expect(classesIn(view).filter((each) => WINDOW_WIDTH_VARIANT.test(each))).toEqual([]);

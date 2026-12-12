@@ -5,7 +5,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import type { Holder } from "../core/box-stats.ts";
 import { givesTransfers } from "../core/stats-figures.ts";
-import type { NotSharedCharge, StatsFilters, StatsGroup, StatsGroupRow, StatsTotals } from "../core/stats-report.ts";
+import type { StatsFilters, StatsGroup, StatsGroupRow, StatsTotals } from "../core/stats-report.ts";
 import type { Contract } from "../plugin/contract.ts";
 import type { StatsAnswer, StatsChoice } from "../plugin/stats.ts";
 import { CHART_COLOURS, CHART_TONES } from "./activity.tsx";
@@ -13,13 +13,10 @@ import { EmptyPanel, message } from "./common.tsx";
 import { LoadFailed, WhileLoading } from "./loading-states.tsx";
 import { StatsChart, type StatsBar } from "./stats-chart.tsx";
 import {
-  anyCost,
   askedAgain,
   askFor,
   CHART_GROUP,
   chartAxis,
-  COST_LEFT_OUT,
-  costWords,
   countWords,
   emptyWords,
   failedCount,
@@ -34,8 +31,6 @@ import {
   measureWords,
   MEASURES,
   notKnownMeaning,
-  NOT_SHARED_TITLE,
-  NOT_SHARED_WORDS,
   originWords,
   peakWords,
   periodTick,
@@ -192,7 +187,6 @@ function Figure({ label, value, unit, foot }: { label: string; value: string; un
 function Figures({ totals, transfers }: { totals: StatsTotals; transfers: boolean }) {
   const ready = readyShown(totals);
   const failed = failedCount(totals);
-  const cost = costWords(totals.cost);
   return (
     <div className={CARD}>
       <div className="overflow-hidden">
@@ -203,7 +197,6 @@ function Figures({ totals, transfers }: { totals: StatsTotals; transfers: boolea
           <Figure label="Median time to ready" value={ready.value} foot={ready.foot} />
           <Figure label="Failed" value={countWords(failed)} foot={failedWords(totals)} />
           {transfers ? <Figure label="Transferred" value={countWords(transfersCount(totals))} foot={transfersWords(totals)} /> : null}
-          {cost ? <Figure label="Estimated cost" value={cost} foot="Before VAT" /> : null}
         </div>
       </div>
     </div>
@@ -262,31 +255,9 @@ function ChartCard({ answer, holder, span, measure, onMeasure, history }: { answ
   );
 }
 
-function NotSharedCharges({ charges }: { charges: readonly NotSharedCharge[] }) {
-  const backends = [...new Map(charges.map((charge) => [charge.backend, charge.label]))].map(([backend, label]) => ({
-    backend,
-    label,
-    cost: charges.filter((charge) => charge.backend === backend).map((charge) => ({ currency: charge.currency, amount: charge.amount, estimated: true })),
-  }));
-  return (
-    <div data-not-shared className="border-t border-border px-4 py-2 text-xs">
-      <h3 className="text-xs font-normal text-foreground">{NOT_SHARED_TITLE}</h3>
-      <p className="mt-0.5 text-subtle-foreground">{NOT_SHARED_WORDS}</p>
-      <dl className="mt-1.5 space-y-1">
-        {backends.map((each) => (
-          <div key={each.backend} className="flex flex-wrap justify-between gap-x-3">
-            <dt className="min-w-0 break-words text-foreground">{each.label}</dt>
-            <dd className="ml-auto tabular-nums text-foreground">{costWords(each.cost)}</dd>
-          </div>
-        ))}
-      </dl>
-    </div>
-  );
-}
-
-function GroupTable({ rows, group, onGroup, withCost, withTransfers, reading, notShared, notKnown }: { rows: readonly StatsGroupRow[]; group: StatsGroup; onGroup: (group: StatsGroup) => void; withCost: boolean; withTransfers: boolean; reading: boolean; notShared: readonly NotSharedCharge[]; notKnown: string | null }) {
-  const columns = ["Made", "Box hours", "Most at once", "Median ready", "Failed", ...(withTransfers ? ["Transferred"] : []), ...(withCost ? ["Cost"] : [])];
-  const cells = (totals: StatsTotals) => [countWords(totals.made), hoursWords(totals.boxHours), peakWords(totals.peak), readyCell(totals), countWords(failedCount(totals)), ...(withTransfers ? [countWords(transfersCount(totals))] : []), ...(withCost ? [costWords(totals.cost) ?? "-"] : [])];
+function GroupTable({ rows, group, onGroup, withTransfers, reading, notKnown }: { rows: readonly StatsGroupRow[]; group: StatsGroup; onGroup: (group: StatsGroup) => void; withTransfers: boolean; reading: boolean; notKnown: string | null }) {
+  const columns = ["Made", "Box hours", "Most at once", "Median ready", "Failed", ...(withTransfers ? ["Transferred"] : [])];
+  const cells = (totals: StatsTotals) => [countWords(totals.made), hoursWords(totals.boxHours), peakWords(totals.peak), readyCell(totals), countWords(failedCount(totals)), ...(withTransfers ? [countWords(transfersCount(totals))] : [])];
   return (
     <section aria-labelledby="stats-table-heading" aria-busy={reading || undefined} className={CARD}>
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border px-4 py-2">
@@ -344,7 +315,6 @@ function GroupTable({ rows, group, onGroup, withCost, withTransfers, reading, no
           {notKnown}
         </p>
       ) : null}
-      {group === "backend" && notShared.length ? <NotSharedCharges charges={notShared} /> : null}
     </section>
   );
 }
@@ -392,8 +362,7 @@ export function StatsView() {
     );
   }
   const stats = answer.holders.find((each) => each.holder === holder)!;
-  const withCost = anyCost(answer);
-  const history = [...historyWords(answer), ...(withCost ? [COST_LEFT_OUT] : [])];
+  const history = historyWords(answer);
   const tableRows = table.answer?.holders.find((each) => each.holder === holder)?.groups ?? [];
   const setFilter = (field: keyof StatsFilters) => (value: string | undefined) => setFilters((current) => ({ ...current, [field]: value }));
   return (
@@ -414,7 +383,7 @@ export function StatsView() {
         <>
           <Figures totals={stats.totals} transfers={givesTransfers(holder)} />
           <ChartCard answer={answer} holder={holder} span={span} measure={measure} onMeasure={setMeasure} history={history} />
-          {table.error ? <LoadFailed what="The table" error={table.error} onRetry={table.retry} /> : <GroupTable rows={tableRows} group={group} onGroup={setGroup} withCost={withCost} withTransfers={givesTransfers(holder)} reading={table.reading} notShared={table.answer?.notShared ?? []} notKnown={notKnownMeaning(answer, group)} />}
+          {table.error ? <LoadFailed what="The table" error={table.error} onRetry={table.retry} /> : <GroupTable rows={tableRows} group={group} onGroup={setGroup} withTransfers={givesTransfers(holder)} reading={table.reading} notKnown={notKnownMeaning(answer, group)} />}
         </>
       )}
     </div>

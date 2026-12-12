@@ -2,7 +2,8 @@
 
 Status: Accepted  
 Date: 2026-12-11  
-Extends: [115](115-box-stats-come-from-a-lasting-roll-up-of-the-box-log.md)
+Extends: [115](115-box-stats-come-from-a-lasting-roll-up-of-the-box-log.md)  
+Partly superseded by: [129](129-box-stats-show-no-cost-because-they-could-not-be-accurate.md), on everything but "Backends for lives with none": box stats show no charges, so none are shown by backend
 
 ## Context
 

@@ -1,16 +1,14 @@
 import { BOX_ORIGINS, type BoxOrigin, type FactSize } from "./box-log.ts";
 import { emptyBins, mostAtOnce, sizeKey } from "./box-months.ts";
 import { FAILED_COUNT, failuresOf, madeEntries, readyBin, READY_BIN_SECONDS, type BoxFailure, type BoxLife, type BoxSpan, type BoxTransfer, type Holder, type MadeEntry, type MonthRow, type StatsData } from "./box-stats.ts";
-import { NOT_KNOWN, noTransfers, TRANSFER_WAYS, type TransferCounts, type TransferWay } from "./stats-figures.ts";
+import { NOT_KNOWN, noTransfers, TRANSFER_WAYS, UNITS_KEPT_ONLY_WITH_LIVES, type TransferCounts, type TransferWay } from "./stats-figures.ts";
 import { addDays, civilOf, dayKey, nextPeriod, parseMonthKey, periodOf, startOfCivil, type CivilDate, type PeriodUnit } from "./calendar.ts";
-import { addCost, addMoney, addPricedPiece, billedWhile, DayShares, moneyList, newCostTally, type CostTally } from "./box-cost.ts";
 
 export const STATS_GROUPS = ["os", "kind", "backend", "project", "size", "thread", "model"] as const;
 export type StatsGroup = (typeof STATS_GROUPS)[number];
 export const STATS_UNITS = ["day", "week", "month", "year"] as const;
 export const HOLDERS: readonly Holder[] = ["threads", "machines", "spares"];
 const ONLY_IN_LIVES: ReadonlySet<StatsGroup> = new Set(["thread", "model"]);
-const FINE_UNITS: ReadonlySet<PeriodUnit> = new Set(["day", "week"]);
 
 export interface StatsFilters {
   readonly backend?: string;
@@ -39,43 +37,8 @@ export interface StatsTotals {
   readonly transfers: TransferCounts;
   readonly boxHours: number;
   readonly backfilledHours: number;
-  readonly unpricedHours: number;
-  readonly notBilledHours: number;
   readonly peak: number | null;
   readonly ready: Partial<Record<BoxOrigin, ReadyFigures>>;
-  readonly cost: readonly StatsCost[];
-}
-
-export interface StatsCost {
-  readonly currency: string;
-  readonly amount: number;
-  readonly estimated: boolean;
-}
-
-export interface NotSharedCharge {
-  readonly backend: string;
-  readonly label: string;
-  readonly currency: string;
-  readonly amount: number;
-}
-
-export interface NotSharedGroup {
-  readonly key: string;
-  readonly label: string;
-  readonly cost: readonly StatsCost[];
-}
-
-export interface NotSharedPeriod {
-  readonly start: string;
-  readonly end: string;
-  readonly cost: readonly StatsCost[];
-  readonly groups: readonly NotSharedGroup[];
-}
-
-export interface CostEstimate {
-  readonly backend: string;
-  readonly label: string;
-  readonly words: string;
 }
 
 export interface StatsGroupRow {
@@ -101,6 +64,7 @@ export interface HolderStats {
 
 export interface StatsReport {
   readonly from: string;
+  readonly askedFrom: string;
   readonly to: string;
   readonly by: PeriodUnit;
   readonly group: StatsGroup | null;
@@ -110,9 +74,6 @@ export interface StatsReport {
   readonly history: { readonly startsAt: string | null; readonly completeFrom: string | null; readonly livesFrom: string | null };
   readonly holders: readonly HolderStats[];
   readonly peakAcrossHolders: readonly { readonly start: string; readonly end: string; readonly peak: number | null }[];
-  readonly notShared: readonly NotSharedCharge[];
-  readonly notSharedPeriods?: readonly NotSharedPeriod[];
-  readonly costEstimates: readonly CostEstimate[];
 }
 
 export interface StatsLabels {
@@ -141,7 +102,6 @@ interface Tally {
   peakKnown: boolean;
   monthPeak: number;
   stretches: Span[];
-  cost: CostTally;
 }
 
 function newTally(): Tally {
@@ -157,7 +117,6 @@ function newTally(): Tally {
     peakKnown: true,
     monthPeak: 0,
     stretches: [],
-    cost: newCostTally(),
   };
 }
 
@@ -209,11 +168,8 @@ function totalsOf(tally: Tally): StatsTotals {
     transfers: tally.transfers,
     boxHours: round(tally.boxMs / HOUR_MS, 2),
     backfilledHours: round(tally.backfilledMs / HOUR_MS, 2),
-    unpricedHours: round(tally.cost.unpricedMs / HOUR_MS, 2),
-    notBilledHours: round(tally.cost.notBilledMs / HOUR_MS, 2),
     peak: tally.peakKnown ? Math.max(tally.monthPeak, mostAtOnce(tally.stretches)) : null,
     ready,
-    cost: moneyList(tally.cost.money),
   };
 }
 
@@ -309,11 +265,8 @@ function addEntry(tally: Tally, entry: MadeEntry): void {
   if (entry.from && entry.readyMs !== null) (tally.readyMs[entry.from] ??= []).push(entry.readyMs);
 }
 
-function addSpan(tally: Tally, span: BoxSpan, spanEnd: number, backend: string | null, shares: DayShares, start: number, end: number): void {
+function addSpan(tally: Tally, span: BoxSpan, start: number, end: number): void {
   if (end <= start) return;
-  if (billedWhile(span)) addPricedPiece(tally.cost, span, spanEnd, start, end);
-  if (!span.running) return;
-  shares.addShare(tally.cost, backend, start, end);
   tally.boxMs += end - start;
   if (span.backfilled) tally.backfilledMs += end - start;
   tally.stretches.push({ start, end });
@@ -328,7 +281,6 @@ function addMonth(tally: Tally, row: MonthRow, peaksKept: boolean, peak: number 
   for (const way of TRANSFER_WAYS) tally.transfers[way] += row.transfers[way];
   tally.boxMs += row.boxMs;
   tally.backfilledMs += row.backfilledMs;
-  addCost(tally.cost, { money: row.cost, unpricedMs: row.unpricedMs, notBilledMs: row.notBilledMs });
   for (const [origin, bins] of Object.entries(row.ready) as [BoxOrigin, number[]][]) {
     const into = (tally.readyBins[origin] ??= emptyBins());
     bins.forEach((count, index) => (into[index]! += count));
@@ -337,12 +289,14 @@ function addMonth(tally: Tally, row: MonthRow, peaksKept: boolean, peak: number 
   else tally.monthPeak = Math.max(tally.monthPeak, peak ?? 0);
 }
 
+function leastOf(times: Iterable<number>): number | null {
+  let least: number | null = null;
+  for (const time of times) if (least === null || time < least) least = time;
+  return least;
+}
+
 function earliest(data: StatsData): number | null {
-  const times = [
-    ...data.lives.map((life) => life.madeAt ?? life.claimedAt ?? life.readyAt ?? life.endedAt ?? life.seenAt),
-    ...data.spans.map((span) => span.start),
-  ];
-  const fromLives = times.length ? Math.min(...times) : null;
+  const fromLives = leastOf([...data.lives.map((life) => life.madeAt ?? life.claimedAt ?? life.readyAt ?? life.endedAt ?? life.seenAt), ...data.spans.map((span) => span.start)]);
   const firstMonth = data.months[0];
   const fromMonths = firstMonth ? startOfCivil(parseMonthKey(firstMonth.month), firstMonth.timeZone) : null;
   return fromLives === null ? fromMonths : fromMonths === null ? fromLives : Math.min(fromLives, fromMonths);
@@ -352,11 +306,12 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
   const startsAt = earliest(data);
   const from = query.from === "all" ? (startsAt === null ? query.to : civilOf(startsAt, timeZone)) : query.from;
   const livesFrom = data.livesFrom ?? null;
-  const windows = windowsOf(from, query.to, query.by, timeZone).filter((window) => !FINE_UNITS.has(query.by) || livesFrom === null || window.end > livesFrom);
+  const windows = windowsOf(from, query.to, query.by, timeZone).filter((window) => !UNITS_KEPT_ONLY_WITH_LIVES.has(query.by) || livesFrom === null || window.end > livesFrom);
   const filtered = query.filters.backend !== undefined || query.filters.os !== undefined || query.filters.project !== undefined;
   const lifeOf = new Map(data.lives.map((life) => [life.box, life]));
   const entries = data.lives.flatMap((life) => madeEntries(life).filter((entry) => entry.at >= (life.foldedTo ?? -Infinity)).map((entry) => ({ entry, keyed: entryKeyed(life, entry) }))).filter(({ keyed }) => matches(keyed, query.filters));
   const spans = data.spans
+    .filter((span) => span.running)
     .flatMap((span) => {
       const life = lifeOf.get(span.box);
       return life ? [{ span, keyed: heldKeyed(life, span), end: span.end ?? now }] : [];
@@ -374,10 +329,6 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
       return life && transfer.at >= (life.foldedTo ?? -Infinity) ? [{ transfer, keyed: heldKeyed(life, transfer) }] : [];
     })
     .filter(({ keyed }) => matches(keyed, query.filters));
-  const shares = new DayShares(
-    data.charges,
-    data.spans.map((span) => ({ backend: lifeOf.get(span.box)?.backend ?? null, start: span.start, end: span.end ?? now, running: span.running })),
-  );
   const all: Items = { entries, spans, failures, transfers };
   const inWindow: Items[] = windows.map(() => ({ entries: [], spans: [], failures: [], transfers: [] }));
   const windowAt = (at: number): number => {
@@ -420,7 +371,7 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
       if ((holder === null || entry.holder === holder) && entry.at >= start && entry.at < end && inGroup(keyed)) addEntry(tally, entry);
     }
     for (const { span, keyed, end: spanEnd } of items.spans) {
-      if ((holder === null || span.holder === holder) && inGroup(keyed)) addSpan(tally, span, spanEnd, keyed.backend, shares, Math.max(span.start, start), Math.min(spanEnd, end, now));
+      if ((holder === null || span.holder === holder) && inGroup(keyed)) addSpan(tally, span, Math.max(span.start, start), Math.min(spanEnd, end, now));
     }
     for (const { failure, keyed } of items.failures) {
       if ((holder === null || failure.holder === holder) && failure.at >= start && failure.at < end && inGroup(keyed)) tally.failed[FAILED_COUNT[failure.kind]]++;
@@ -472,10 +423,10 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
     const wholeRange: Window = { key: windows[0]?.key ?? dayKey(from), lastKey: windows.at(-1)?.lastKey ?? dayKey(query.to), start: range.start, end: range.end };
     return { holder, totals, allTime, periods, groups: groupsOf(inRange, holder, wholeRange, monthsInRange) };
   });
-  const notSharedPeriods = query.group === "backend" ? windows.map((window) => notSharedPeriod(window, notSharedIn(data, shares, query.filters, window, (month) => monthWithin(month, window), labels))) : null;
   const peakAcrossHolders = windows.map((window, index) => ({ start: window.key, end: window.lastKey, peak: totalsOf(tallyFor(inWindow[index]!, null, window.start, window.end, (month) => monthWithin(month, window), undefined)).peak }));
   return {
     from: windows[0]?.key ?? dayKey(from),
+    askedFrom: dayKey(from),
     to: dayKey(query.to),
     by: query.by,
     group: query.group,
@@ -489,37 +440,5 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
     },
     holders,
     peakAcrossHolders,
-    notShared: notSharedIn(data, shares, query.filters, range, monthsInRange, labels),
-    ...(notSharedPeriods ? { notSharedPeriods } : {}),
-    costEstimates: [],
   };
-}
-
-function notSharedIn(data: StatsData, shares: DayShares, filters: StatsFilters, range: { readonly start: number; readonly end: number }, monthsIn: (month: string) => boolean, labels: StatsLabels): NotSharedCharge[] {
-  if (filters.os !== undefined || filters.project !== undefined) return [];
-  const sums = new Map<string, Record<string, number>>();
-  const add = (backend: string, currency: string, amount: number) => {
-    if (filters.backend !== undefined && filters.backend !== backend) return;
-    const money = sums.get(backend) ?? {};
-    addMoney(money, currency, amount);
-    sums.set(backend, money);
-  };
-  for (const charge of shares.notShared) if (charge.start >= range.start && charge.start < range.end) add(charge.backend, charge.currency, charge.amount);
-  for (const charge of data.monthCharges) if (monthsIn(charge.month)) add(charge.backend, charge.currency, charge.amount);
-  return [...sums]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .flatMap(([backend, money]) => moneyList(money).map(({ currency, amount }) => ({ backend, label: labels.backend?.(backend) ?? backend, currency, amount })));
-}
-
-function notSharedPeriod(window: Window, charges: readonly NotSharedCharge[]): NotSharedPeriod {
-  const total: Record<string, number> = {};
-  const byBackend = new Map<string, { label: string; money: Record<string, number> }>();
-  for (const charge of charges) {
-    addMoney(total, charge.currency, charge.amount);
-    const backend = byBackend.get(charge.backend) ?? { label: charge.label, money: {} };
-    addMoney(backend.money, charge.currency, charge.amount);
-    byBackend.set(charge.backend, backend);
-  }
-  const groups = [...byBackend].map(([key, { label, money }]) => ({ key, label, cost: moneyList(money) })).sort((a, b) => a.label.localeCompare(b.label));
-  return { start: window.key, end: window.lastKey, cost: moneyList(total), groups };
 }

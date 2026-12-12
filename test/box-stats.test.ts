@@ -12,7 +12,9 @@ import type { GeneralConfig } from "../src/core/config.ts";
 import { openBoxFiles, type AttachedFile } from "../src/plugin/attached-files.ts";
 import { askerOf } from "../src/plugin/asker.ts";
 import { ATTACHED_LIFE_CAP, BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
-import { BOX_FAILURES_MIGRATION, BOX_MADE_UNDER_MIGRATION } from "../src/plugin/box-stats-store.ts";
+import { BOX_FAILURES_MIGRATION, BOX_MADE_UNDER_MIGRATION, BOX_NO_COST_MIGRATION } from "../src/plugin/box-stats-store.ts";
+import { parseDayKey } from "../src/core/calendar.ts";
+import { statsReport } from "../src/core/stats-report.ts";
 import { eventLine, type BoxView } from "../src/plugin/views.ts";
 import { headline } from "../src/app/box-words.ts";
 import { FakeBackend } from "./fake-backend.ts";
@@ -38,7 +40,7 @@ function event(box: string, at: number, kind: BoxEventKind, more: Partial<BoxEve
 const MADE_FACTS: BoxFacts = { backend: "fake", kind: "linux", os: "linux", size: { cores: 2, memoryMiB: 4096, diskGiB: 20, gpu: "none" }, thread: THREAD, project: null, from: "cold" };
 
 function stretches(read: LivesRead, box?: string): [string, number, number | null][] {
-  return read.spans.filter((span) => box === undefined || span.box === box).map((span) => [span.holder, span.start, span.end]);
+  return read.spans.filter((span) => span.running && (box === undefined || span.box === box)).map((span) => [span.holder, span.start, span.end]);
 }
 
 function failed(read: LivesRead, box: string): [string, number, string][] {
@@ -123,9 +125,9 @@ test("a restore that leaves the box stopped closes its stretch of running time (
   assert.equal((await state.boxes.find(box.id))?.state, "stopped");
   const failed = state.log.latest(box.id, ["restore-failed"])!;
   assert.equal(failed.power, "stopped");
-  const spans = state.log.lives(0, ALL_TIME).spans.filter((span) => span.box === box.id);
+  const spans = state.log.lives(0, ALL_TIME).spans.filter((span) => span.box === box.id && span.running);
   assert.ok(spans.length > 0);
-  assert.ok(spans.every((span) => span.end !== null), "no stretch runs on");
+  assert.ok(spans.every((span) => span.end !== null), "no stretch of running time runs on");
   assert.equal(spans.at(-1)!.end, failed.at);
 });
 
@@ -189,6 +191,37 @@ test("the sweep's reconcile starts and stops a stretch where the record's power 
   now = 200;
   log.reconcile([{ ...record, power: "running", stoppedAt: null }], () => [], 200);
   assert.deepEqual(stretches(log.lives(0, ALL_TIME)), [["threads", 10, 50], ["threads", 200, null]]);
+});
+
+test("a box that stopped, went missing from its records and came back running counts no box hours for the time it was stopped (129)", () => {
+  const hour = 60 * 60_000;
+  const midnight = Date.parse("2026-12-01T00:00:00Z");
+  let now = midnight + hour;
+  const { files } = opened();
+  const log = new BoxLogStore({ file: files.log, now: () => now, timeZone: () => "UTC" });
+  const facts: BoxFacts = { ...MADE_FACTS, backend: "namespace:a", kind: "macos", os: "macos" };
+  log.record(event("bxmac", now, "made", { power: "running", facts }));
+  now = midnight + 2 * hour;
+  log.record(event("bxmac", now, "stopped", { power: "stopped" }));
+  const record: RecordSeen = { box: "bxmac", thread: THREAD, project: null, madeAt: midnight + hour, readyAt: midnight + hour, stoppedAt: now, power: "stopped", dead: null, backend: "namespace:a", kind: "macos", os: "macos", size: null, from: "cold" };
+  log.reconcile([record], () => [], now);
+  now = midnight + 3 * hour;
+  log.reconcile([], () => [], now);
+  assert.equal(log.lives(0, ALL_TIME).lives[0]!.ended, "not-known", "the sweep ends a life whose record went missing");
+  now = midnight + 5 * hour;
+  log.reconcile([{ ...record, power: "running", stoppedAt: null }], () => [], now);
+  now = midnight + 6 * hour;
+  const report = statsReport(log.statsData(), { from: parseDayKey("2026-12-01")!, to: parseDayKey("2026-12-01")!, by: "day", group: null, filters: {} }, now, "UTC");
+  const threads = report.holders.find((each) => each.holder === "threads")!;
+  assert.equal(threads.totals.boxHours, 2, "1 hour running before the stop and 1 since it came back");
+  assert.match(log.checks().find((each) => each.id === "box-stats")!.detail, /^1 box life and 2 stretches of running time, /);
+  log.record(event("bxmac", now, "released", { power: "none" }));
+  now = Date.parse("2027-01-15T00:00:00Z");
+  const folding = new BoxLogStore({ file: files.log, now: () => now, timeZone: () => "UTC", lifeCap: 0 });
+  folding.prune(new Set());
+  assert.deepEqual(folding.lives(0, ALL_TIME).spans, [], "the month fold took the box's stretches");
+  const folded = statsReport(folding.statsData(), { from: parseDayKey("2026-12-01")!, to: parseDayKey("2026-12-31")!, by: "month", group: null, filters: {} }, now, "UTC");
+  assert.equal(folded.holders.find((each) => each.holder === "threads")!.totals.boxHours, 2, "the month total counts running time only");
 });
 
 test("a fold that fails keeps its event, and the Box stats check says how many events stats missed (115)", () => {
@@ -319,12 +352,12 @@ test("a backfilled life with no backend takes it from its events where they carr
     { id: "namespace:c", built: true, label: "Namespace (example)" },
   ] as const;
   now = 2_000;
-  log.reconcile([kept], () => [], now, new Set(), named);
+  log.reconcile([kept], () => [], now, named);
   const filled = { bxone: "proxmox-lxc", bxexample: "namespace:c", bxnone: null, bxshared: null, bxunknown: null, bxtwo: null, bxkept: "docker" };
   assert.deepEqual(backendOf(), filled, "one name one backend has fills the backend; no name, a shared name, an unknown name or two names leave it unknown; a known backend stays");
   const before = log.lives(0, ALL_TIME);
   now = 3_000;
-  log.reconcile([kept], () => [], now, new Set(), named);
+  log.reconcile([kept], () => [], now, named);
   assert.deepEqual(log.lives(0, ALL_TIME).lives.map(({ seenAt: _, ...rest }) => rest), before.lives.map(({ seenAt: _, ...rest }) => rest), "a second reconcile changes nothing");
 });
 
@@ -338,7 +371,7 @@ test("a name a backend in settings that is not built could give is never used to
     ["bxlab", 900, "released", "Proxmox LXC on build-1"],
   ] as const) insert.run(box, THREAD, at, kind, backend);
   const log = new BoxLogStore({ file: files.log, now: () => 1_000 });
-  log.reconcile([], () => [], 1_000, new Set(), [
+  log.reconcile([], () => [], 1_000, [
     { id: "namespace:a", built: true, label: "Namespace (example)" },
     { id: "namespace:b", built: false, driverLabel: "Namespace" },
     { id: "proxmox-lxc", built: true, label: "Proxmox LXC on build-1" },
@@ -535,7 +568,7 @@ test("a made event carries what the box is and the asking agent's provider and m
   assert.equal(made.power, "running");
   assert.deepEqual(
     { ...made.facts, size: undefined },
-    { backend: box.backend, kind: "linux", os: "linux", size: undefined, thread: THREAD, project: null, from: "cold", price: null, provider: "claude-code", model: "a-model" },
+    { backend: box.backend, kind: "linux", os: "linux", size: undefined, thread: THREAD, project: null, from: "cold", provider: "claude-code", model: "a-model" },
   );
   const [life] = state.log.lives(0, ALL_TIME).lives;
   assert.deepEqual([life!.provider, life!.model, life!.backend, life!.from, life!.partial], ["claude-code", "a-model", box.backend, "cold", false]);
@@ -760,8 +793,7 @@ test("the Box stats check says how many lives with no known backend ran in the l
   assert.doesNotMatch(detail(), /known backend/, "a known backend, and lives before the 30 days, say nothing");
   lived("bxacross", firstDay - hour, firstDay + 2 * hour, noBackend);
   lived("bxrunning", now - hour / 2, null, noBackend);
-  const billedWhileItExists: BoxFacts = { ...noBackend, price: { is: "priced", perHour: 1, currency: "USD", bills: "existing", rounds: "minute" } };
-  log.record(event("bxstopped", now - 10 * hour, "made", { power: "running", facts: billedWhileItExists }));
+  log.record(event("bxstopped", now - 10 * hour, "made", { power: "running", facts: noBackend }));
   log.record(event("bxstopped", now - 9 * hour, "stopped", { power: "stopped" }));
   log.record(event("bxstopped", now - 4 * hour, "released", { power: "none" }));
   assert.match(detail(), / In the last 30 days, 3 box lives with no known backend ran for 3\.5 box hours, so box stats show them under "Not known"\.$/);
@@ -789,29 +821,76 @@ test("when the file is full, the box log folds old lives into months before it p
   assert.equal((db.prepare("SELECT made FROM boxlog.box_months").get() as { made: number }).made, 3_000);
 });
 
-test("a box made, claimed or resized carries its backend's price for its kind and size, which its stretches keep (115)", async () => {
-  const state = boxesWorld();
-  const priced: [string, number][] = [];
-  state.backend.meter = {
-    howEstimated: "",
-    price: (kind, size) => {
-      priced.push([kind, size.cores]);
-      return { is: "priced", perHour: size.cores * 0.01, currency: "USD", bills: "running", rounds: "second" };
-    },
-  };
-  state.setClock(1_000);
-  const box = await readyBox(state);
-  const small = { is: "priced", perHour: 0.02, currency: "USD", bills: "running", rounds: "second" };
-  assert.deepEqual(state.log.latest(box.id, ["made"])?.facts?.price, small);
-  state.backend.resizeWays = { cores: "live", memory: "live", disk: "no", shrinks: true };
-  state.setClock(2_000);
-  await state.boxes.resize(THREAD, box.id, { cores: 4, memoryGiB: 8 }, { who: BY_PERSON });
-  const large = { is: "priced", perHour: 0.04, currency: "USD", bills: "running", rounds: "second" };
-  assert.deepEqual(state.log.latest(box.id, ["resized"])?.facts?.price, large);
-  assert.deepEqual(state.log.lives(0, ALL_TIME).spans.map((span) => [span.start, span.end, span.price]), [
-    [1_000, 2_000, small],
-    [2_000, null, large],
-  ]);
-  assert.deepEqual(priced.at(-1), ["linux", 4]);
-  assert.deepEqual(state.errors, []);
+test("a store holding box stats' old cost columns and rows opens, reads and sweeps, with box hours from running time only and no cost left (129)", () => {
+  const hour = 60 * 60_000;
+  const start = Date.parse("2026-12-01T00:00:00Z");
+  const folder = tempDir("box-stats-no-cost");
+  const before = storage(folder);
+  openBoxFiles(before, { log: BOX_LOG_MIGRATIONS.slice(0, BOX_LOG_MIGRATIONS.indexOf(BOX_NO_COST_MIGRATION)), history: [] });
+  const db = before.handle();
+  const price = JSON.stringify({ is: "priced", perHour: 0.42, currency: "USD", bills: "existing", rounds: "minute" });
+  db.prepare("INSERT INTO boxlog.box_events (box, thread, name, at, kind, who, power, facts) VALUES ('bxmac', ?, 'amber-fox', ?, ?, 'command', ?, ?)").run(THREAD, start, "made", "running", JSON.stringify({ ...MADE_FACTS, backend: "namespace:a", price: JSON.parse(price) }));
+  db.prepare("INSERT INTO boxlog.box_events (box, thread, name, at, kind, who, power) VALUES ('bxmac', ?, 'amber-fox', ?, 'stopped', 'command', 'stopped')").run(THREAD, start + 2 * hour);
+  db.prepare("INSERT INTO boxlog.box_lives (box, thread, made_at, first_at, seen_at, backend, kind, os, origin, price) VALUES ('bxmac', ?, ?, ?, ?, 'namespace:a', 'macos', 'macos', 'cold', ?)").run(THREAD, start, start, start + 2 * hour, price);
+  const span = db.prepare("INSERT INTO boxlog.box_spans (life, started_at, ended_at, thread, price, running) VALUES ((SELECT id FROM boxlog.box_lives WHERE box = 'bxmac'), ?, ?, ?, ?, ?)");
+  span.run(start, start + 2 * hour, THREAD, price, 1);
+  span.run(start + 2 * hour, null, THREAD, price, 0);
+  db.prepare("INSERT INTO boxlog.box_months (month, holder, os, kind, backend, size, project, time_zone, made, box_ms, cost, unpriced_ms, not_billed_ms) VALUES ('2026-11', 'threads', 'linux', 'linux', 'hetzner', '', '', 'UTC', 1, ?, '{\"EUR\":0.73}', ?, ?)").run(3 * hour, hour, hour);
+  db.prepare("INSERT INTO boxlog.box_charges (backend, day, started_at, ended_at, currency, shared, amount) VALUES ('hetzner', '2026-11-30', ?, ?, 'EUR', 0, 2.69)").run(start - 24 * hour, start);
+  db.prepare("INSERT INTO boxlog.box_month_charges (month, backend, currency, amount, time_zone) VALUES ('2026-11', 'hetzner', 'EUR', 45.79, 'UTC')").run();
+  db.prepare("INSERT INTO boxlog.box_stats_marks (name, value) VALUES ('charges-copied-to:hetzner', ?), ('backfilled', ?)").run(start, start);
+  before.close();
+
+  const after = storage(folder);
+  const files = openBoxFiles(after, { log: BOX_LOG_MIGRATIONS, history: [] });
+  assert.equal(files.log.problem, null);
+  assert.equal(files.log.migrationsRun, 1);
+  const handle = after.handle();
+  const columns = (table: string) => (handle.prepare(`PRAGMA boxlog.table_info(${table})`).all() as { name: string }[]).map((column) => column.name);
+  assert.deepEqual([columns("box_spans"), columns("box_lives"), columns("box_months")].flat().filter((column) => /price|cost|unpriced|billed/.test(column)), [], "no cost column is left");
+  assert.deepEqual(handle.prepare("SELECT name FROM boxlog.sqlite_master WHERE name LIKE '%charges%'").all(), [], "no charges table is left");
+  assert.deepEqual(handle.prepare("SELECT name FROM boxlog.box_stats_marks").all(), [{ name: "backfilled" }]);
+  assert.deepEqual(handle.prepare("SELECT facts FROM boxlog.box_events WHERE facts LIKE '%price%'").all(), [], "no event keeps a price");
+
+  const now = start + 5 * hour;
+  const errors: string[] = [];
+  const log = new BoxLogStore({ file: files.log, now: () => now, timeZone: () => "UTC", lifeCap: 0, logError: (operation, error) => errors.push(`${operation}: ${String(error)}`) });
+  const spans = () => log.lives(0, ALL_TIME).spans.map((each) => [each.start, each.end, each.running]);
+  assert.deepEqual(spans(), [[start, start + 2 * hour, true], [start + 2 * hour, null, false]], "the stretch the box was stopped stays, apart from its running time");
+  log.record(event("bxmac", start + 4 * hour, "started", { power: "running" }));
+  assert.deepEqual(spans(), [[start, start + 2 * hour, true], [start + 2 * hour, start + 4 * hour, false], [start + 4 * hour, null, true]], "a start ends the stopped stretch and opens one of running time");
+  const record: RecordSeen = { box: "bxmac", thread: THREAD, project: null, madeAt: start, readyAt: start, stoppedAt: null, power: "running", dead: null, backend: "namespace:a", kind: "macos", os: "macos", size: null, from: "cold" };
+  log.reconcile([record], () => [], now);
+  log.prune(new Set(["bxmac"]));
+  assert.deepEqual([log.failures, errors], [null, []], "the sweep and the month fold read and write the store");
+  const report = statsReport(log.statsData(), { from: "all", to: parseDayKey("2026-12-01")!, by: "month", group: null, filters: {} }, now, "UTC");
+  const threads = report.holders.find((each) => each.holder === "threads")!;
+  assert.deepEqual(threads.periods.map((period) => [period.start, period.totals.made, period.totals.boxHours]), [["2026-11-01", 1, 3], ["2026-12-01", 1, 3]], "a month total keeps its box hours, and a life counts 2 running hours and 1 since its start");
+  assert.equal(JSON.stringify(report).match(/cost|price|charge|unpriced|billed/i), null);
+});
+
+test("a box with no price that stopped before the no-cost migration has no stretch while stopped, so when it goes missing and comes back running its stopped time counts as before the migration (129)", () => {
+  const hour = 60 * 60_000;
+  const midnight = Date.parse("2026-12-01T00:00:00Z");
+  const folder = tempDir("box-stats-old-stop");
+  const before = storage(folder);
+  openBoxFiles(before, { log: BOX_LOG_MIGRATIONS.slice(0, BOX_LOG_MIGRATIONS.indexOf(BOX_NO_COST_MIGRATION)), history: [] });
+  const db = before.handle();
+  db.prepare("INSERT INTO boxlog.box_events (box, thread, name, at, kind, who, power, facts) VALUES ('bxold', ?, 'amber-fox', ?, 'made', 'command', 'running', ?)").run(THREAD, midnight + hour, JSON.stringify(MADE_FACTS));
+  db.prepare("INSERT INTO boxlog.box_events (box, thread, name, at, kind, who, power) VALUES ('bxold', ?, 'amber-fox', ?, 'stopped', 'command', 'stopped')").run(THREAD, midnight + 2 * hour);
+  db.prepare("INSERT INTO boxlog.box_lives (box, thread, made_at, first_at, seen_at, backend, kind, os, origin) VALUES ('bxold', ?, ?, ?, ?, 'fake', 'linux', 'linux', 'cold')").run(THREAD, midnight + hour, midnight + hour, midnight + 2 * hour);
+  db.prepare("INSERT INTO boxlog.box_spans (life, started_at, ended_at, thread, running) VALUES ((SELECT id FROM boxlog.box_lives WHERE box = 'bxold'), ?, ?, ?, 1)").run(midnight + hour, midnight + 2 * hour, THREAD);
+  before.close();
+
+  const files = openBoxFiles(storage(folder), { log: BOX_LOG_MIGRATIONS, history: [] });
+  let now = midnight + 3 * hour;
+  const log = new BoxLogStore({ file: files.log, now: () => now, timeZone: () => "UTC" });
+  log.reconcile([], () => [], now);
+  assert.equal(log.lives(0, ALL_TIME).lives[0]!.ended, "not-known", "the sweep ends a life whose record went missing");
+  now = midnight + 5 * hour;
+  const record: RecordSeen = { box: "bxold", thread: THREAD, project: null, madeAt: midnight + hour, readyAt: midnight + hour, stoppedAt: null, power: "running", dead: null, backend: "fake", kind: "linux", os: "linux", size: null, from: "cold" };
+  log.reconcile([record], () => [], now);
+  now = midnight + 6 * hour;
+  const report = statsReport(log.statsData(), { from: parseDayKey("2026-12-01")!, to: parseDayKey("2026-12-01")!, by: "day", group: null, filters: {} }, now, "UTC");
+  assert.equal(report.holders.find((each) => each.holder === "threads")!.totals.boxHours, 5, "the stop has no stretch to mark it, so the hours from 01:00 to 06:00 count, as they did before the migration");
 });

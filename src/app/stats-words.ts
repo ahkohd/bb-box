@@ -1,5 +1,5 @@
 import type { Holder } from "../core/box-stats.ts";
-import { completeFromWords, notKnownWords, transferParts, transferredCount } from "../core/stats-figures.ts";
+import { completeFromWords, daysBeforeTheRange, notKnownWords, transferParts, transferredCount } from "../core/stats-figures.ts";
 import type { StatsFilters, StatsGroup, StatsPeriod, StatsTotals } from "../core/stats-report.ts";
 import type { StatsAnswer } from "../plugin/stats.ts";
 
@@ -216,11 +216,6 @@ export function peakWords(peak: number | null): string {
   return peak === null ? "Not kept" : countWords(peak);
 }
 
-export function costWords(cost: StatsTotals["cost"]): string | null {
-  if (!cost.length) return null;
-  return cost.map((each) => new Intl.NumberFormat("en-GB", { style: "currency", currency: each.currency }).format(each.amount)).join(", ");
-}
-
 export function quiet(totals: StatsTotals): boolean {
   return totals.made === 0 && failedCount(totals) === 0 && transfersCount(totals) === 0 && totals.boxHours === 0 && !totals.peak;
 }
@@ -268,28 +263,15 @@ function dayKeyIn(at: string, timeZone: string): string {
   return `${part("year")}-${part("month")}-${part("day")}`;
 }
 
-export function historyWords(answer: Pick<StatsAnswer, "history" | "timeZone">): string[] {
-  const { startsAt, completeFrom, livesFrom } = answer.history;
-  if (startsAt === null) return [];
-  const starts = dayKeyIn(startsAt, answer.timeZone);
-  const lines = [`History starts on ${longDay(starts)}.`];
-  if (completeFrom !== null) lines.push(completeFromWords(longDay(dayKeyIn(completeFrom, answer.timeZone))));
-  if (livesFrom !== null && livesFrom > starts) lines.push(`Before ${longDay(livesFrom)}, stats are kept by month only.`);
-  lines.push(`Acquires refused before a box was made are not counted. Days are in ${answer.timeZone}.`);
-  return lines;
+export function historyWords(answer: Pick<StatsAnswer, "from" | "askedFrom" | "history" | "timeZone">): string[] {
+  const before = daysBeforeTheRange(answer, (at) => dayKeyIn(at, answer.timeZone));
+  return [
+    ...(before.completeFrom !== null ? [completeFromWords(longDay(before.completeFrom))] : []),
+    ...(before.monthsOnlyBefore !== null ? [`Before ${longDay(before.monthsOnlyBefore)}, stats are kept by month only.`] : []),
+  ];
 }
 
 export function notKnownMeaning(answer: Pick<StatsAnswer, "history" | "timeZone">, group: StatsGroup): string | null {
   const { completeFrom } = answer.history;
   return notKnownWords(group, completeFrom === null ? null : longDay(dayKeyIn(completeFrom, answer.timeZone)));
-}
-
-export const NOT_SHARED_TITLE = "Charges not shared to any box";
-
-export const NOT_SHARED_WORDS = "Charges no box carries, such as an image build. They belong to no holder, so the rows above do not count them. A backend's cost in the table and its line here make up its estimated bill.";
-
-export const COST_LEFT_OUT = "Cost is an estimate before VAT, in each backend's own currency. It leaves out plan allowances and snapshot storage.";
-
-export function anyCost(answer: Pick<StatsAnswer, "holders">): boolean {
-  return answer.holders.some((holder) => holder.totals.cost.length > 0);
 }
