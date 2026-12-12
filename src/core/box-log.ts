@@ -110,7 +110,8 @@ export const EVENT_WHAT: Readonly<Record<BoxEventKind, string>> = {
 
 function endedSentence(words: string): string {
   const trimmed = words.trim();
-  return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+  const endsWithOutputLines = trimmed.includes("\n");
+  return /[.!?]$/.test(trimmed) || endsWithOutputLines ? trimmed : `${trimmed}.`;
 }
 
 const WHAT_NAMES_WHO: ReadonlySet<BoxEventKind> = new Set(["gone"]);

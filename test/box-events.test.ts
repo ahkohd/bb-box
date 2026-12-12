@@ -5,7 +5,7 @@ import { test } from "node:test";
 import Database from "better-sqlite3";
 import { scopedStorage } from "../src/backends/index.ts";
 import { BackendError, type Backend, type PowerState, type ReleaseHooks } from "../src/backends/types.ts";
-import { BY_COMMAND, BY_PERSON, byAgent, type BoxEventKind } from "../src/core/box-log.ts";
+import { BY_COMMAND, BY_PERSON, byAgent, type BoxEvent, type BoxEventKind } from "../src/core/box-log.ts";
 import { Boxes, COLLECT_AFTER_MS, SETTLE_BACK_AFTER_MS, SPARES, type BoxRecord, type BoxState, type BoxesDeps, type ForkOrigin, type ResizeRecord } from "../src/core/boxes.ts";
 import { recordSeen } from "../src/core/box-stats.ts";
 import type { UserspaceUpdate } from "../src/core/gpu-userspace.ts";
@@ -14,7 +14,7 @@ import { REACH_DELAYS_MS, ReachCheck } from "../src/core/reach.ts";
 import { openBoxFiles } from "../src/plugin/attached-files.ts";
 import { BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
 import { FakeBackend } from "./fake-backend.ts";
-import { eventLine } from "../src/plugin/views.ts";
+import { eventForAgent, eventLine, historyText, RECENT_EVENTS } from "../src/plugin/views.ts";
 import { MemoryStorage, tempDir } from "./helpers.ts";
 
 const THREAD = "thr_one";
@@ -556,6 +556,13 @@ test("an acquire that fails writes acquire-failed once, by who asked, with the e
   await state.boxes.update(failed!, () => ({ enrol: { state: "failed", hostId: null, error: "It never joined BB." } }));
   await state.boxes.sweep();
   only(state, box.id, "acquire-failed");
+});
+
+test("an event whose words end with a script's last lines gets no full stop after them, in bb box history and box_status", () => {
+  const event: BoxEvent = { box: "box_1", thread: THREAD, name: "bold-heron", at: Date.UTC(2026, 0, 1), kind: "acquire-failed", by: BY_PERSON, words: "standard's script exited with 1. Its last lines:\nsetting up" };
+  const line = "2026-01-01 00:00 UTC: Acquire failed by you. standard's script exited with 1. Its last lines:\nsetting up";
+  assert.equal(historyText(event, [event]), `Box bold-heron's events, newest first:\n  ${line}`);
+  assert.equal(historyText(event, [eventForAgent(event)], RECENT_EVENTS), `Recent events, newest first:\n  ${line}`);
 });
 
 test("an acquire cut short by a restart and finished by the next one writes no acquire-failed", async () => {

@@ -13168,6 +13168,16 @@ test("a box's page says in words that its acquire failed, and that its guest was
   await waitFor(() => expect(rows()).toEqual(["Deleted outside BB Box.", "Acquire failed by you. The host ran out of memory."]));
 });
 
+test("a box's page adds no full stop after an event's words that end with a script's last lines", async () => {
+  const at = Date.now() - 60 * 60_000;
+  const events: BoxEvent[] = [{ seq: 1, box: "box_2", thread: THREAD, name: "bold-heron", at, kind: "acquire-failed", by: { is: "person" }, words: "standard's script exited with 1. Its last lines:\nsetting up", backend: "Fake host" }];
+  const { handlers } = server([desktopBox()], { events });
+  const [page] = app.navPanels;
+  const slot = renderSlot(page!, { subPath: "box/box_2" }, { rpc: handlers, pluginId: "bb-box" });
+  const history = await slot.findByRole("region", { name: "History" });
+  await waitFor(() => expect(within(history).getByRole("listitem").querySelector("p")!.textContent).toBe("Acquire failed by you. standard's script exited with 1. Its last lines:\nsetting up"));
+});
+
 test("a box's page names an untitled holder in a transfer by its ID, not as the box's own thread in quotes", async () => {
   const at = Date.now() - 60 * 60_000;
   const events: BoxEvent[] = [{ seq: 1, box: "box_2", thread: THREAD, name: "bold-heron", at, kind: "transferred", by: { is: "person" }, words: `From thread thr_giver to thread ${THREAD}.` }];
