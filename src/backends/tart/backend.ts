@@ -415,10 +415,7 @@ interface Placing {
 
 /** The longest a standard image's prepare script may run. */
 const BUILD_TIMEOUT_MS = 60 * 60_000;
-const MACOS_IMAGE_SETUP_PATHS = ["ssh-pool/mac-stream.swift", "ssh-pool/mac-chrome.sh"];
-const LINUX_IMAGE_SETUP_PATHS = ["proxmox-lxc"];
-const IOS_IMAGE_SETUP_PATHS = ["ssh-pool/mac-home/.zshenv", "android/build-h264.sh", "android/pins.json", "android/bb-box-h264"];
-const IMAGE_BUILD_SETUP_PATHS = ["tart", ...MACOS_IMAGE_SETUP_PATHS, ...LINUX_IMAGE_SETUP_PATHS, ...IOS_IMAGE_SETUP_PATHS];
+const WHOLE_SETUP_FOLDER = ".";
 /** How old an image refresh's build VM or an image box is before the upkeep removes it as left over: older than any refresh or try runs. */
 const LEFTOVER_MS = 4 * 60 * 60_000;
 /** How long the Mac may be out of reach while its prepare script runs, before the build counts as lost (#707). */
@@ -4015,7 +4012,7 @@ export class TartBackend implements Backend {
     const ios = current.kind === IOS_IMAGE_KIND;
     const macosImage = this.#config.kinds.macos.image ?? this.#config.kinds["macos-desktop"].image;
     if (ios && !macosImage) throw new Error(`The iOS image is built on the macOS image, and ${PRODUCT}'s Tart settings name none.`);
-    const tar = spawnSync("tar", ["-C", setup, "-czf", "-", ...IMAGE_BUILD_SETUP_PATHS], { maxBuffer: 64 * 1024 * 1024 });
+    const tar = spawnSync("tar", ["-C", setup, "-czf", "-", WHOLE_SETUP_FOLDER], { maxBuffer: 64 * 1024 * 1024 });
     if (tar.status !== 0) throw new Error(`tar could not pack the setup files: ${tar.stderr.toString().trim()}`);
     const mac = new SshTransport(ssh, await this.#mac(host), "macos");
     const owner = ownerText({ install: this.#context.installId, kind: current.kind, "image-build": "standard", created: Date.now() });
