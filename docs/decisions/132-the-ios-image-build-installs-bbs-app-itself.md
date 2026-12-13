@@ -10,7 +10,7 @@ The iOS Tart image is built on the macOS Tart image by `setup/tart/prepare-ios-i
 
 During an image refresh, `refreshImage` checks BB's app in a trial box against both the captured image record and the server's digest. When the server had a newer build of BB's app than the macOS base carried, the iOS image rebuild inherited the older app from its base and failed the trial check.
 
-Under [decision 049](049-a-project-image-is-a-script-on-the-standard-image-and-images-are-rebuilt-when-stale.md), only Linux and Android images are due when BB's app changes, because rebuilding a Linux Docker image for BB's app updates only its last layer. A macOS Tart image rebuild clones and customises a full macOS VM, which is far heavier, so macOS images stay not due for another build of BB's app and instead pick it up on their monthly schedule or pin changes.
+Under [decision 049](049-a-project-image-is-a-script-on-the-standard-image-and-images-are-rebuilt-when-stale.md), only Linux and Android images are due when BB's app changes, because rebuilding a Linux Docker image for BB's app updates only its last layer. A macOS Tart image rebuild clones and customises a full macOS VM, which is far heavier, so a new build of BB's app does not make a macOS image due. A macOS image picks it up when it is rebuilt after 30 days or for other pins.
 
 ## Decision
 
@@ -19,7 +19,7 @@ Under [decision 049](049-a-project-image-is-a-script-on-the-standard-image-and-i
 3. Given `--bb-url`, `setup/tart/prepare-ios-image.sh` runs `guest/install-bb-app.sh` in the iOS build VM before `bb-box-check-ios`. Without `--bb-url`, it keeps the macOS base's installed app.
 4. `setup/tart/prepare-ios-image.sh` reads `host-artifact.sha256` from the iOS build VM and passes it to `setup/tart/ios/record-ios.py` as `--bb-app`. `record-ios.py` records that digest rather than copying `bbApp` from the macOS image's record.
 5. `iosPrepareCommand` passes `--bb-url` when an iOS image rebuild has one.
-6. macOS images stay not due for another build of BB's app, keeping [decision 049](049-a-project-image-is-a-script-on-the-standard-image-and-images-are-rebuilt-when-stale.md) unchanged for macOS.
+6. A new build of BB's app does not make a macOS image due, keeping [decision 049](049-a-project-image-is-a-script-on-the-standard-image-and-images-are-rebuilt-when-stale.md) unchanged for macOS.
 
 ## Consequences
 

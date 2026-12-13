@@ -72,16 +72,15 @@ It clones `bb-box-macos` to `bb-box-ios-build`, boots it, and runs
    app is not kept in the image, as it would be stale after BB's next update:
    bb-box puts the server's build in each host's slots' home as the host
    runs (`keep-app`, below);
-6. with `--bb-url`, installs the server's BB app in the image user's home,
-   removing any stale install and every other host folder under
-   `~/.bb-machines` from the macOS base so the install leaves only the
-   server's folder; without `--bb-url`, it keeps the base's app. The carried
-   slots still keep no BB app, as above;
+6. with `--bb-url`, installs the server's BB app in the image user's home
+   and removes every other folder under `~/.bb-machines`. Without it, the
+   image keeps the macOS image's app. The carried slots still keep no BB
+   app, as above;
 7. clears the devices' pasteboards, CoreSimulator's logs, Device Hub's
    preferences and idb's state.
 
-Then it runs `bb-box-check-ios`, records the build VM's `bbApp` digest (not
-the macOS base's) in the image's record, shuts the VM down and names it
+Then it runs `bb-box-check-ios`, records the digest of the BB app in the
+build VM in the image's record, shuts the VM down and names it
 `bb-box-ios`. It takes about 17 minutes: 7 for the devices' first boots and
 slimming, and 10 for the check.
 
