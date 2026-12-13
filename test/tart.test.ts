@@ -1455,6 +1455,32 @@ test("the iOS image: listed when set, built by prepare-ios-image.sh on the macOS
   await assert.rejects(images.remove("mac1/bb-box-ios", signal()), /bb-box-ios on mac1 is not an image box or build of this install's/);
 });
 
+test("an image build sends the Mac a whole copy of setup/, so the real prepare-ios-image.sh gets past its file check and sends the build VM every file it needs (#1520)", async () => {
+  const { mac, context } = setup({ "tart-ios-image": "bb-box-ios" });
+  addImage(mac, "bb-box-ios");
+  writeFileSync(join(mac, ".bb-box", "tart", "images", "bb-box-ios.json"), `${imageRecord("ios", { build: "build.20261003-040000-1111", base: "build.20261003-021500", devices: IOS_DEVICES, tools: { idb_companion: "1.7.7" } })}\n`);
+  const backend = new TartBackend(tartConfig({ "tart-ios-image": "bb-box-ios" }), context, FAKES);
+  made.push(backend);
+  const ios = (await backend.images.list()).builds.find((build) => build.ref === "mac1/bb-box-ios")!;
+  const sentToGuest = join(mac, ".fake-tart-exec-input");
+  mkdirSync(sentToGuest);
+
+  const lines: string[] = [];
+  const repoSetup = join(import.meta.dirname, "..", "setup");
+  await assert.rejects(backend.images.build!(ios, repoSetup, { bbUrl: null, log: (line) => lines.push(line), signal: signal() }), /The prepare script on mac1 exited with 1/);
+  assert.doesNotMatch(lines.join("\n"), /found no|tar:/, lines.join("\n"));
+  assert.match(lines.join("\n"), /prepare-ios-image: the image's record was not made/, "the real script ran to its record, which the fake guest does not make");
+
+  const tarballs = readdirSync(sentToGuest).map((name) => readFileSync(join(sentToGuest, name))).filter((input) => input[0] === 0x1f && input[1] === 0x8b);
+  assert.equal(tarballs.length, 1);
+  const guestSetup = spawnSync("tar", ["-tzf", "-"], { input: tarballs[0], encoding: "utf8" }).stdout.split("\n");
+  const filesUnder = (folder: string, asSent: string) =>
+    readdirSync(join(repoSetup, folder), { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => join(asSent, entry.parentPath.slice(join(repoSetup, folder).length), entry.name));
+  const needed = [...filesUnder("tart/ios", "ios"), ...filesUnder("android/bb-box-h264", "android/bb-box-h264"), "mac-home/.zshenv", "android/build-h264.sh", "android/pins.json"];
+  assert.ok(needed.includes("ios/build-ios.sh") && needed.includes("android/bb-box-h264/simulator.m"));
+  assert.deepEqual(needed.filter((path) => !guestSetup.includes(path)), [], "the build VM gets every file");
+});
+
 test("offers ios once a Mac's iOS image lists its devices: a box clones that image, keeps no warm VM, and opens only its desktop by RFB, as the device has a display of its own (063, 4.2)", async () => {
   const { mac, context } = setup({ "tart-ios-image": "bb-box-ios" });
   addImage(mac, "bb-box-ios");
