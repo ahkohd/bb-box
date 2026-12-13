@@ -47,6 +47,23 @@ function setup(values: Record<string, unknown> = {}) {
   return { ssh, mac, owners, context, make, backend: make() };
 }
 
+const SETUP_FILES_IMAGE_BUILDS_READ: Readonly<Record<string, string>> = {
+  "ssh-pool/mac-stream.swift": "// bb-box-stream\n",
+  "ssh-pool/mac-chrome.sh": "# Chrome\n",
+  "ssh-pool/mac-home/.zshenv": "# home\n",
+  "android/build-h264.sh": "# bb-box-h264\n",
+  "android/pins.json": "{}\n",
+  "android/bb-box-h264/main.c": "int main(void) { return 0; }\n",
+};
+
+function fakeSetupCopy(setupDir: string): void {
+  for (const sub of ["tart", "proxmox-lxc"]) mkdirSync(join(setupDir, sub), { recursive: true });
+  for (const [path, text] of Object.entries(SETUP_FILES_IMAGE_BUILDS_READ)) {
+    mkdirSync(join(setupDir, path, ".."), { recursive: true });
+    writeFileSync(join(setupDir, path), text);
+  }
+}
+
 /** The macOS kinds' small preset (028). */
 const SMALL: MachineSize = { cores: 4, memoryMiB: 8192, diskGiB: null };
 
@@ -832,11 +849,7 @@ test("image operations on a Mac: an image box, its capture with its record besid
 
   // A new build by the prepare script, from a copy of setup/ on the Mac, as the user BB Box logs in as.
   const setupDir = join(dir, "setup");
-  mkdirSync(join(setupDir, "tart"), { recursive: true });
-  mkdirSync(join(setupDir, "proxmox-lxc"), { recursive: true });
-  mkdirSync(join(setupDir, "ssh-pool"), { recursive: true });
-  writeFileSync(join(setupDir, "ssh-pool", "mac-stream.swift"), "// bb-box-stream\n");
-  writeFileSync(join(setupDir, "ssh-pool", "mac-chrome.sh"), "# Chrome\n");
+  fakeSetupCopy(setupDir);
   writeFileSync(
     join(setupDir, "tart", "prepare-image.sh"),
     [
@@ -886,9 +899,7 @@ test("a standard image's prepare script runs detached on the Mac, so its build o
   const standard = (await images.list()).builds.find((build) => build.ref === "mac1/bb-box-macos")!;
   const record = JSON.stringify({ contract: 1, image: "standard", kind: "macos", arch: "arm64", build: "build.20261017-090000-ab12", built: new Date().toISOString(), os: "macOS 27.0", tools: {} });
   const setupDir = join(mac, "..", `detached-${counter++}`, "setup");
-  for (const sub of ["tart", "proxmox-lxc", "ssh-pool"]) mkdirSync(join(setupDir, sub), { recursive: true });
-  writeFileSync(join(setupDir, "ssh-pool", "mac-stream.swift"), "// bb-box-stream\n");
-  writeFileSync(join(setupDir, "ssh-pool", "mac-chrome.sh"), "# Chrome\n");
+  fakeSetupCopy(setupDir);
   // The Mac drops off the network for 2 s mid-build, as a Mac's link over Tailscale can.
   writeFileSync(
     join(setupDir, "tart", "prepare-image.sh"),
@@ -1425,9 +1436,7 @@ test("the iOS image: listed when set, built by prepare-ios-image.sh on the macOS
   writeFileSync(join(mac, ".bb-box", "tart", "images", "bb-box-ios.json"), `${iosRecord("build.20261003-040000-1111")}\n`);
 
   const setupDir = join(mac, "..", `ios-image-${counter++}`, "setup");
-  for (const sub of ["tart", "proxmox-lxc", "ssh-pool"]) mkdirSync(join(setupDir, sub), { recursive: true });
-  writeFileSync(join(setupDir, "ssh-pool", "mac-stream.swift"), "// bb-box-stream\n");
-  writeFileSync(join(setupDir, "ssh-pool", "mac-chrome.sh"), "# Chrome\n");
+  fakeSetupCopy(setupDir);
   writeFileSync(
     join(setupDir, "tart", "prepare-ios-image.sh"),
     [
@@ -1453,6 +1462,30 @@ test("the iOS image: listed when set, built by prepare-ios-image.sh on the macOS
   assert.ok(existsSync(join(mac, ".tart", "vms", "bb-box-macos")), "the macOS image it is built on stays");
   assert.ok(!tartCalls(mac).some((call) => call[1] === "delete" && call[2] === "bb-box-macos"));
   await assert.rejects(images.remove("mac1/bb-box-ios", signal()), /bb-box-ios on mac1 is not an image box or build of this install's/);
+});
+
+test("an iOS image build packs every file prepare-ios-image.sh checks for and sends to the build VM, so the real script gets past both on the Mac (#1520)", async () => {
+  const { mac, context } = setup({ "tart-ios-image": "bb-box-ios" });
+  addImage(mac, "bb-box-ios");
+  writeFileSync(join(mac, ".bb-box", "tart", "images", "bb-box-ios.json"), `${imageRecord("ios", { build: "build.20261003-040000-1111", base: "build.20261003-021500", devices: IOS_DEVICES, tools: { idb_companion: "1.7.7" } })}\n`);
+  const backend = new TartBackend(tartConfig({ "tart-ios-image": "bb-box-ios" }), context, FAKES);
+  made.push(backend);
+  const ios = (await backend.images.list()).builds.find((build) => build.ref === "mac1/bb-box-ios")!;
+  const sentToGuest = join(mac, ".fake-tart-exec-input");
+  mkdirSync(sentToGuest);
+
+  const lines: string[] = [];
+  const repoSetup = join(import.meta.dirname, "..", "setup");
+  await assert.rejects(backend.images.build!(ios, repoSetup, { bbUrl: null, log: (line) => lines.push(line), signal: signal() }), /The prepare script on mac1 exited with 1/);
+  assert.doesNotMatch(lines.join("\n"), /found no|tar:/, lines.join("\n"));
+  assert.match(lines.join("\n"), /prepare-ios-image: the image's record was not made/, "the real script ran to its record, which the fake guest does not make");
+
+  const tarballs = readdirSync(sentToGuest).map((name) => readFileSync(join(sentToGuest, name))).filter((input) => input[0] === 0x1f && input[1] === 0x8b);
+  assert.equal(tarballs.length, 1);
+  const guestSetup = spawnSync("tar", ["-tzf", "-"], { input: tarballs[0], encoding: "utf8" }).stdout.split("\n");
+  for (const path of ["ios/build-ios.sh", "ios/host-ios.sh", "mac-home/.zshenv", "android/build-h264.sh", "android/pins.json", "android/bb-box-h264/main.c"]) {
+    assert.ok(guestSetup.includes(path), `the build VM gets ${path}`);
+  }
 });
 
 test("offers ios once a Mac's iOS image lists its devices: a box clones that image, keeps no warm VM, and opens only its desktop by RFB, as the device has a display of its own (063, 4.2)", async () => {

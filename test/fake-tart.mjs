@@ -167,6 +167,8 @@ function tart() {
       // Answers while the VM runs, as its guest agent does.
       const name = rest.find((arg) => !arg.startsWith("-"));
       if (!running(name)) fail(`the VM "${name}" is not running`);
+      const keptInputs = join(home, ".fake-tart-exec-input");
+      if (rest.includes("-i") && existsSync(keptInputs)) writeFileSync(join(keptInputs, `${Date.now()}-${process.pid}`), readFileSync(0));
       process.exit(0);
     }
     case "ip": {
