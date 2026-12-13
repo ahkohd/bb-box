@@ -1,11 +1,14 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fakeShasum } from "./fake-mac.ts";
 import { judgeImage, parseImageRecord, pinsDigest } from "../src/backends/images.ts";
 import { HELD_PORTS } from "../src/backends/tart/device-host.ts";
 import { DEVICE_MODELS } from "../src/core/device-models.ts";
@@ -68,11 +71,11 @@ test("the image's pins digest is the build's: pins, then devices.tsv, as prepare
   assert.match(readFileSync(join(SETUP, "tart", "prepare-ios-image.sh"), "utf8"), /cat "\$here\/ios\/pins" "\$here\/ios\/devices\.tsv" \| shasum -a 256/);
 });
 
-test("the record the build writes is the macOS image's, with kind ios, the macOS build as its base, idb_companion, and each device with its runtime and slimming list", (t) => {
+test("the record the build writes takes the build VM's bbApp digest, not the macOS base's, with kind ios, idb_companion, and each device with its runtime and slimming list", (t) => {
   const python = spawnSync("python3", ["--version"]);
   if (python.status !== 0) return t.skip("no python3");
   const dir = mkdtempSync(join(tmpdir(), "ios-record-"));
-  const base = { contract: 1, image: "standard", kind: "macos", arch: "arm64", build: "build.20261022-033224-9658", built: "2026-10-22T03:32:24Z", base: null, os: "macOS 27.0", aptSnapshot: null, pins: "p", bbApp: "app", tools: { xcode: "27.0", node: "24.21.0" }, nvidia: null, layer: null, sizeGiB: null };
+  const base = { contract: 1, image: "standard", kind: "macos", arch: "arm64", build: "build.20261022-033224-9658", built: "2026-10-22T03:32:24Z", base: null, os: "macOS 27.0", aptSnapshot: null, pins: "p", bbApp: "old-app", tools: { xcode: "27.0", node: "24.21.0" }, nvidia: null, layer: null, sizeGiB: null };
   writeFileSync(join(dir, "macos.json"), JSON.stringify(base));
   const sha = "b".repeat(64);
   writeFileSync(
@@ -85,18 +88,22 @@ test("the record the build writes is the macOS image's, with kind ios, the macOS
       "",
     ].join("\n"),
   );
-  const made = spawnSync("python3", ["-I", join(IOS, "record-ios.py"), join(dir, "macos.json"), join(dir, "build.txt"), "build.20261026-071000-abcd", "2026-10-26T07:10:00Z", "pins"], { encoding: "utf8" });
+  const made = spawnSync("python3", ["-I", join(IOS, "record-ios.py"), join(dir, "macos.json"), join(dir, "build.txt"), "build.20261026-071000-abcd", "2026-10-26T07:10:00Z", "pins", "--bb-app", "new-app"], { encoding: "utf8" });
   assert.equal(made.status, 0, made.stderr);
   const record = parseImageRecord(JSON.parse(made.stdout));
   assert.ok(record);
-  assert.deepEqual([record.kind, record.base, record.build, record.pins, record.bbApp, record.tools.idb_companion, record.tools.xcode], ["ios", base.build, "build.20261026-071000-abcd", "pins", "app", "1.7.7", "27.0"]);
+  assert.deepEqual([record.kind, record.base, record.build, record.pins, record.bbApp, record.tools.idb_companion, record.tools.xcode], ["ios", base.build, "build.20261026-071000-abcd", "pins", "new-app", "1.7.7", "27.0"]);
   assert.deepEqual(
     record.devices?.map((device) => [device.model, device.runtime.platform === "ios" && device.runtime.companion, "slim" in device && device.slim]),
     devices.map(([model]) => [model, "1.7.7", { list: "ios-27.0-24A434", labels: 112, sha256: sha }]),
   );
-  assert.equal(judgeImage(record, { os: "ios", pins: "pins", bbApp: "app", macosBuild: base.build, now: Date.parse("2026-10-27T00:00:00Z") }, "rebuild").status, "ok");
+  assert.equal(judgeImage(record, { os: "ios", pins: "pins", bbApp: "new-app", macosBuild: base.build, now: Date.parse("2026-10-27T00:00:00Z") }, "rebuild").status, "ok");
   assert.deepEqual(record.encoders, { hardware: false, software: "openh264 2.6.0" }, "the build's VM measured its encoders (065)");
   assert.equal(record.tools["bb-box-h264"], "openh264 2.6.0");
+
+  const withoutApp = spawnSync("python3", ["-I", join(IOS, "record-ios.py"), join(dir, "macos.json"), join(dir, "build.txt"), "build.20261026-071000-abcd", "2026-10-26T07:10:00Z", "pins"], { encoding: "utf8" });
+  assert.equal(withoutApp.status, 0, withoutApp.stderr);
+  assert.equal(parseImageRecord(JSON.parse(withoutApp.stdout))?.bbApp, null);
 });
 
 test("an iOS device's slimming list is read where records are read, and refused on Android devices or when malformed", () => {
@@ -197,4 +204,250 @@ test("a slot's clipboard: the image's check and the pool's setup run one script 
   assert.match(pool, /said=\$\(\/bin\/sh "\$ios\/slot-clipboard\.sh" "\$admin" "\$udid" 2>&1\)/);
   assert.match(pool, /if \[ -z "\$\{HOST_SETTINGS:-\}" \]; then\n  step "checking that a slot's user/, "on the pool's kept Mac only, so a Namespace host starts no slower");
   assert.match(pool, /echo "warning=A slot cannot set or read its device's clipboard/);
+});
+
+test("install-bb-app.sh swaps BB's app for the server's build, removes other host folders after the swap, and keeps the old install when verification or npm fails", async (t) => {
+  const tartSetup = join(SETUP, "tart");
+  const installScript = join(tartSetup, "guest", "install-bb-app.sh");
+
+  for (const script of [installScript, join(tartSetup, "guest", "customize.sh"), join(tartSetup, "prepare-image.sh"), join(tartSetup, "prepare-ios-image.sh")]) {
+    const parsed = spawnSync("sh", ["-n", script], { encoding: "utf8" });
+    assert.equal(parsed.status, 0, `${script}: ${parsed.stderr}`);
+  }
+
+  const root = mkdtempSync(join(tmpdir(), "bb-app-install-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, "home");
+  const bin = join(root, "bin");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  symlinkSync(process.execPath, join(bin, "node"));
+  writeFileSync(
+    join(bin, "npm"),
+    [
+      "#!/bin/sh",
+      "set -eu",
+      '[ "${FAIL_NPM:-0}" = 0 ] || { echo "npm failed" >&2; exit 1; }',
+      'prefix=""',
+      'while [ $# -gt 0 ]; do case $1 in --prefix) prefix=$2; shift 2 ;; *) tgz=$1; shift ;; esac; done',
+      'mkdir -p "$prefix/lib/node_modules/bb-app"',
+      'cat "$tgz" > "$prefix/lib/node_modules/bb-app/installed.txt"',
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  fakeShasum(bin);
+
+  let body = Buffer.from("old-archive");
+  let headerDigest = createHash("sha256").update(body).digest("hex");
+  const server = createServer((req, res) => {
+    assert.equal(req.url, "/install/bb-app.tgz");
+    res.writeHead(200, { "X-BB-Artifact-Sha256": headerDigest });
+    res.end(body);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const port = (server.address() as AddressInfo).port;
+  const bbUrl = `http://127.0.0.1:${port}`;
+  const hostDirName = `127.0.0.1-${port}`;
+  const dataDir = join(home, ".bb-machines", hostDirName);
+  const baseEnv = { HOME: home, PATH: `${bin}:/usr/bin:/bin` };
+
+  const runInstall = (extraEnv: Record<string, string> = {}) =>
+    new Promise<{ status: number | null; stderr: string }>((resolve) => {
+      const child = spawn("/bin/sh", [installScript, bbUrl], { env: { ...baseEnv, ...extraEnv } });
+      let stderr = "";
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString();
+      });
+      child.on("close", (status) => resolve({ status, stderr }));
+    });
+
+  const first = await runInstall();
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(readFileSync(join(dataDir, "host-artifact.sha256"), "utf8"), `${headerDigest}\n`);
+  assert.equal(readFileSync(join(dataDir, "npm", "lib", "node_modules", "bb-app", "installed.txt"), "utf8"), "old-archive");
+  writeFileSync(join(dataDir, "npm", "stale-from-base"), "stale");
+  const staleOtherHost = join(home, ".bb-machines", "0.example.com");
+  mkdirSync(join(staleOtherHost, "npm"), { recursive: true });
+  writeFileSync(join(staleOtherHost, "host-artifact.sha256"), "stale-other-digest\n");
+
+  const secondBody = Buffer.from("new-archive");
+  const newDigest = createHash("sha256").update(secondBody).digest("hex");
+  body = secondBody;
+  headerDigest = newDigest;
+  const second = await runInstall();
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(existsSync(join(dataDir, "npm", "stale-from-base")), false);
+  assert.deepEqual(readdirSync(join(home, ".bb-machines")), [hostDirName]);
+  assert.equal(readFileSync(join(dataDir, "host-artifact.sha256"), "utf8"), `${newDigest}\n`);
+  assert.equal(lstatSync(join(dataDir, "host-artifact.sha256")).mode & 0o777, 0o600);
+  assert.equal(readFileSync(join(dataDir, "npm", "lib", "node_modules", "bb-app", "installed.txt"), "utf8"), "new-archive");
+
+  headerDigest = "0".repeat(64);
+  const badSha = await runInstall();
+  assert.notEqual(badSha.status, 0);
+  assert.equal(readFileSync(join(dataDir, "host-artifact.sha256"), "utf8"), `${newDigest}\n`);
+  assert.equal(readFileSync(join(dataDir, "npm", "lib", "node_modules", "bb-app", "installed.txt"), "utf8"), "new-archive");
+
+  const thirdBody = Buffer.from("broken-npm-archive");
+  body = thirdBody;
+  headerDigest = createHash("sha256").update(thirdBody).digest("hex");
+  mkdirSync(staleOtherHost, { recursive: true });
+  writeFileSync(join(staleOtherHost, "host-artifact.sha256"), "stale-other-digest\n");
+  const failedNpm = await runInstall({ FAIL_NPM: "1" });
+  assert.notEqual(failedNpm.status, 0);
+  assert.equal(readFileSync(join(dataDir, "host-artifact.sha256"), "utf8"), `${newDigest}\n`);
+  assert.equal(readFileSync(join(dataDir, "npm", "lib", "node_modules", "bb-app", "installed.txt"), "utf8"), "new-archive");
+  assert.equal(existsSync(join(staleOtherHost, "host-artifact.sha256")), true);
+});
+
+test("prepare-image.sh packs customize.sh and install-bb-app.sh into the VM and runs customize.sh with BB_URL, which installs BB's app", async (t) => {
+  const tartSetup = join(SETUP, "tart");
+  const root = mkdtempSync(join(tmpdir(), "bb-mac-prepare-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const mac = join(root, "mac");
+  const bin = join(root, "bin");
+  const guestRoot = join(root, "guest-root");
+  const guestHome = join(root, "guest-home");
+  mkdirSync(mac, { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(guestRoot, { recursive: true });
+  mkdirSync(guestHome, { recursive: true });
+
+  const body = Buffer.from("mac-base-bb-app");
+  const expectedDigest = createHash("sha256").update(body).digest("hex");
+  const server = createServer((req, res) => {
+    assert.equal(req.url, "/install/bb-app.tgz");
+    res.writeHead(200, { "X-BB-Artifact-Sha256": expectedDigest });
+    res.end(body);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const port = (server.address() as AddressInfo).port;
+  const bbUrl = `http://127.0.0.1:${port}`;
+
+  symlinkSync(process.execPath, join(bin, "node"));
+  fakeShasum(bin);
+  writeFileSync(join(bin, "uname"), "#!/bin/sh\necho arm64\n", { mode: 0o755 });
+  writeFileSync(
+    join(bin, "curl"),
+    [
+      "#!/bin/sh",
+      "set -eu",
+      'for arg in "$@"; do case "$arg" in http://127.0.0.1:*) exec /usr/bin/curl "$@" ;; esac; done',
+      'echo "offline test" >&2',
+      "exit 22",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    join(bin, "npm"),
+    [
+      "#!/bin/sh",
+      "set -eu",
+      'prefix=""',
+      'while [ $# -gt 0 ]; do case $1 in --prefix) prefix=$2; shift 2 ;; *) tgz=$1; shift ;; esac; done',
+      'mkdir -p "$prefix/lib/node_modules/bb-app"',
+      'cat "$tgz" > "$prefix/lib/node_modules/bb-app/installed.txt"',
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+
+  const eventsLog = join(root, "events.log");
+  writeFileSync(
+    join(bin, "tart"),
+    [
+      "#!/usr/bin/env node",
+      "const { spawnSync } = require('node:child_process');",
+      "const { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');",
+      "const { join } = require('node:path');",
+      "const args = process.argv.slice(2);",
+      "const cmd = args[0];",
+      `const vms = ${JSON.stringify(join(mac, ".tart", "vms"))};`,
+      `const guestRoot = ${JSON.stringify(guestRoot)};`,
+      `const guestHome = ${JSON.stringify(guestHome)};`,
+      `const eventsLog = ${JSON.stringify(eventsLog)};`,
+      `const binDir = ${JSON.stringify(bin)};`,
+      "if (cmd === 'clone') { mkdirSync(join(vms, args[2]), { recursive: true }); writeFileSync(join(vms, args[2], 'config.json'), '{}'); process.exit(0); }",
+      "if (cmd === 'delete') { rmSync(join(vms, args[1]), { recursive: true, force: true }); process.exit(0); }",
+      "if (cmd === 'run') { const vm = args[args.length - 1]; writeFileSync(join(vms, vm, 'fake-run.pid'), String(process.pid)); process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000); }",
+      "if (cmd === 'stop') { const p = join(vms, args[1], 'fake-run.pid'); if (existsSync(p)) { try { process.kill(Number(readFileSync(p, 'utf8')), 'SIGTERM'); } catch {} rmSync(p, { force: true }); } process.exit(0); }",
+      "if (cmd === 'exec') {",
+      "  const rest = args.slice(1).filter((a) => a !== '-i');",
+      "  const cmdArgs = rest.slice(1);",
+      "  const mapPath = (p) => p.startsWith('/tmp/bb-box-macos-setup') || p.startsWith('/usr/local/') ? join(guestRoot, p.slice(1)) : p;",
+      "  if (cmdArgs[0] === 'true' || cmdArgs[0] === 'sync' || cmdArgs[0] === 'rm') process.exit(0);",
+      "  if (cmdArgs[0] === '/bin/sh' && cmdArgs[1] === '-c' && cmdArgs[2].includes('tar -xzf')) {",
+      "    const target = mapPath('/tmp/bb-box-macos-setup');",
+      "    rmSync(target, { recursive: true, force: true });",
+      "    mkdirSync(target, { recursive: true });",
+      "    const r = spawnSync('tar', ['-xzf', '-', '-C', target], { input: readFileSync(0), stdio: ['pipe', 'inherit', 'inherit'] });",
+      "    appendFileSync(eventsLog, 'tar-unpacked\\n');",
+      "    process.exit(r.status || 0);",
+      "  }",
+      "  if (cmdArgs[0] === 'env' && cmdArgs.some((a) => a.endsWith('/guest/customize.sh'))) {",
+      "    const scriptIdx = cmdArgs.findIndex((a) => a.endsWith('/guest/customize.sh'));",
+      "    const bbUrlArg = cmdArgs.find((a) => a.startsWith('BB_URL=')) || 'BB_URL=';",
+      "    const bbUrlVal = bbUrlArg.slice('BB_URL='.length);",
+      "    appendFileSync(eventsLog, `customize:${bbUrlVal}\\n`);",
+      "    const customizePath = mapPath(cmdArgs[scriptIdx]);",
+      "    const customizeSrc = readFileSync(customizePath, 'utf8');",
+      "    const start = customizeSrc.indexOf('if [ -n \"${BB_URL:-}\" ]; then');",
+      "    const end = customizeSrc.indexOf('\\nfi', start) + 3;",
+      "    const block = customizeSrc.slice(start, end);",
+      "    const r = spawnSync('/bin/sh', ['-c', `set -eu\\n${block}`, customizePath], { env: { ...process.env, HOME: guestHome, PATH: `${binDir}:/usr/bin:/bin`, BB_URL: bbUrlVal }, stdio: 'inherit' });",
+      "    process.exit(r.status || 0);",
+      "  }",
+      "  if (cmdArgs[0] === '/bin/sh' && cmdArgs[1] === '-s') { process.stdout.write('xcode=27.0\\nios-simulator=27.0\\nmetal=32023.598\\n'); process.exit(0); }",
+      "  if (cmdArgs[0] === 'sudo' && cmdArgs.includes('/bin/sh')) { process.stdout.write('chrome=140.0.0.0\\n'); process.exit(0); }",
+      "  if (cmdArgs[0] === 'sw_vers') { process.stdout.write('27.0\\n'); process.exit(0); }",
+      "  if (cmdArgs[0] === '/bin/zsh') { process.stdout.write('v24.21.0\\n'); process.exit(0); }",
+      "  if (cmdArgs[0] === '/bin/sh' && cmdArgs[1] === '-c' && cmdArgs[2].includes('host-artifact.sha256')) {",
+      "    const r = spawnSync('/bin/sh', ['-c', cmdArgs[2]], { env: { ...process.env, HOME: guestHome }, stdio: ['ignore', 'pipe', 'pipe'] });",
+      "    process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status || 0);",
+      "  }",
+      "  if (cmdArgs[0] === 'sudo' && cmdArgs.some((a) => a.includes('/usr/local/share/bb-box/image.json'))) {",
+      "    const out = mapPath('/usr/local/share/bb-box/image.json');",
+      "    mkdirSync(require('node:path').dirname(out), { recursive: true });",
+      "    writeFileSync(out, readFileSync(0));",
+      "    process.exit(0);",
+      "  }",
+      "  process.exit(0);",
+      "}",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+
+  const env = { HOME: mac, PATH: `${bin}:/usr/bin:/bin` };
+  const runPrepare = (args: string[]) =>
+    new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
+      const child = spawn("/bin/sh", [join(tartSetup, "prepare-image.sh"), ...args], { env });
+      let [stdout, stderr] = ["", ""];
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString();
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString();
+      });
+      child.on("close", (status) => resolve({ status, stdout, stderr }));
+    });
+
+  const withUrl = await runPrepare(["--from", "base", "--name", "bb-box-macos", "--key", "ssh-ed25519 AAAA", "--bb-url", bbUrl]);
+  assert.notEqual(withUrl.status, 0);
+  const events = readFileSync(eventsLog, "utf8").trim().split("\n");
+  assert.deepEqual(events, ["tar-unpacked", `customize:${bbUrl}`]);
+  const dataDir = join(guestHome, ".bb-machines", `127.0.0.1-${port}`);
+  assert.equal(readFileSync(join(dataDir, "host-artifact.sha256"), "utf8"), `${expectedDigest}\n`);
+  const withUrlRecord = JSON.parse(readFileSync(join(guestRoot, "usr", "local", "share", "bb-box", "image.json"), "utf8"));
+  assert.equal(withUrlRecord.bbApp, expectedDigest);
+
+  rmSync(guestHome, { recursive: true, force: true });
+  mkdirSync(guestHome, { recursive: true });
+  writeFileSync(eventsLog, "");
+  const withoutUrl = await runPrepare(["--from", "base", "--name", "bb-box-macos-no-url", "--key", "ssh-ed25519 AAAA"]);
+  assert.notEqual(withoutUrl.status, 0);
+  assert.deepEqual(readFileSync(eventsLog, "utf8").trim().split("\n"), ["tar-unpacked", "customize:"]);
+  assert.equal(existsSync(join(guestHome, ".bb-machines")), false);
+  const withoutUrlRecord = JSON.parse(readFileSync(join(guestRoot, "usr", "local", "share", "bb-box", "image.json"), "utf8"));
+  assert.equal(withoutUrlRecord.bbApp, null);
 });

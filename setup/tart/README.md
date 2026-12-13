@@ -34,6 +34,7 @@ Mac. A clone boots to SSH in about 10 s and to a logged-in desktop in about
 | `ios/` | What that script adds, and the iOS image's check: [its guide](ios/README.md) |
 | `windows/` | What that script adds to the Proxmox Windows template's files |
 | `guest/customize.sh` | Runs inside the image's VM while it is built |
+| `guest/install-bb-app.sh` | Installs BB's host app inside a macOS or iOS image while it is built |
 | `guest/launcher.sh` | Builds bb-box's launcher for desktop commands in the image, with its permissions (#628) |
 | `grant-tcc.sh` | Grants Cua Driver its permissions in a stopped VM's disk |
 
@@ -238,14 +239,16 @@ is arm64: amd64 container images and x86_64 binaries do not run there.
 #### iOS
 
 ```sh
-./prepare-ios-image.sh
+./prepare-ios-image.sh --bb-url https://bb.example.com
 ```
 
-It clones the macOS image and adds idb_companion and a booted-once, slimmed
-iPhone 18 Pro, iPhone 17 and iPad Pro 13-inch (M5), in about 17 minutes. With
-the Tart backend's `ios-image` set to it, bb-box offers ios boxes, each a clone
-of it with one device booted. [The iOS image's guide](ios/README.md) says what
-it has, and how it is checked and refreshed.
+It clones the macOS image and adds idb_companion, a booted-once, slimmed
+iPhone 18 Pro, iPhone 17 and iPad Pro 13-inch (M5), and with `--bb-url` the
+server's BB app, in about 17 minutes. Without `--bb-url`, it keeps the macOS
+image's BB app. With the Tart backend's `ios-image` set to it, bb-box offers
+ios boxes, each a clone of it with one device booted.
+[The iOS image's guide](ios/README.md) says what it has, and how it is checked
+and refreshed.
 
 #### Shared iOS hosts
 

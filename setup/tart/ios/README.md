@@ -49,7 +49,7 @@ As the host user on each Mac, from a copy of `setup/`:
 
 ```sh
 cd setup/tart
-./prepare-ios-image.sh
+./prepare-ios-image.sh --bb-url https://bb.example.com
 ```
 
 It clones `bb-box-macos` to `bb-box-ios-build`, boots it, and runs
@@ -72,17 +72,23 @@ It clones `bb-box-macos` to `bb-box-ios-build`, boots it, and runs
    app is not kept in the image, as it would be stale after BB's next update:
    bb-box puts the server's build in each host's slots' home as the host
    runs (`keep-app`, below);
-6. clears the devices' pasteboards, CoreSimulator's logs, Device Hub's
+6. with `--bb-url`, installs the server's BB app in the image user's home
+   and removes every other folder under `~/.bb-machines`. Without it, the
+   image keeps the macOS image's app. The carried slots still keep no BB
+   app, as above;
+7. clears the devices' pasteboards, CoreSimulator's logs, Device Hub's
    preferences and idb's state.
 
-Then it runs `bb-box-check-ios`, writes the image's record, shuts the VM
-down and names it `bb-box-ios`. It takes about 17 minutes: 7 for the
-devices' first boots and slimming, and 10 for the check.
+Then it runs `bb-box-check-ios`, records the digest of the BB app in the
+build VM in the image's record, shuts the VM down and names it
+`bb-box-ios`. It takes about 17 minutes: 7 for the devices' first boots and
+slimming, and 10 for the check.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--from` | `bb-box-macos` | The macOS image to build on |
 | `--name` | `bb-box-ios` | The image to make |
+| `--bb-url` | none | BB's server URL, to install the server's BB app in the image rather than keeping the macOS base's |
 | `--replace` | off | Replace an image of that name. Boxes cloned from the old one keep running |
 | `--skip-check` | off | Build without running the check. For a build you then check by hand |
 
@@ -178,8 +184,10 @@ model names, separated by commas, to check only those:
 
 The nightly job refreshes the iOS image as it does the macOS image (049):
 after 30 days, or when the macOS image has a newer build than the one the
-iOS image is built on, or when this bb-box's pins differ. It runs
-`prepare-ios-image.sh` on the Mac, starts a trial box from the new build,
+iOS image is built on, or when this bb-box's pins differ. It passes `--bb-url`
+to `prepare-ios-image.sh` on the Mac when BB's server has one, so the iOS
+build installs the server's BB app itself rather than inheriting a stale one
+from the macOS image. It then starts a trial box from the new build,
 runs the check there, and gives the build the image's name only if it
 passes. It never pulls a base, and never removes the macOS image.
 
