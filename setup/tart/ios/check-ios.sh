@@ -96,6 +96,7 @@ keyboard_defaults_hold() {
     [ "$value" = 0 ] || { echo "${setting#*:} is ${value:-unset}, not off"; return 1; }
   done
   [ "$("$simctl_as" spawn "$udid" defaults read com.apple.Preferences DidShowContinuousPathIntroduction 2>/dev/null)" = 1 ] ||
+    [ "$("$simctl_as" spawn "$udid" defaults read com.apple.keyboard.preferences DidShowContinuousPathIntroduction 2>/dev/null)" = 1 ] ||
     { echo "the keyboard's slide to type sheet is not answered"; return 1; }
   echo "autocorrect, smart punctuation, predictions and slide to type off"
 }

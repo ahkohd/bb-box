@@ -62,8 +62,10 @@ It clones `bb-box-macos` to `bb-box-ios-build`, boots it, and runs
    them for what each Mac offers;
 2. removes the simulator devices Xcode made, so the only devices are
    bb-box's, named as its models;
-3. for each model: makes its device, boots it the first time (21 to 28 s),
-   writes its keyboard defaults, slims it, and shuts it down;
+3. for each model: makes its device, boots it the first time (on macOS 27.0,
+   104 to 111 s for the first device while CoreSimulator starts and seeds
+   its runtime, and 27 to 30 s for each later device), writes its keyboard
+   defaults, slims it, and shuts it down;
 4. answers Xcode's Components sheet, and gives the Simulator and Device Hub
    the microphone, which is BlackHole in the macOS image, so neither asks;
 5. runs [`host-ios.sh`](host-ios.sh) as root, which installs `device-host`
@@ -274,24 +276,26 @@ slots, so it does not close.
   match the current boot session UUID (logging a timeout to
   `~/.bb-box/device/server.log`, as the plist has no `StandardErrorPath`),
   and a new version starts when the old one exits.
-- **Helper version and rollout.** `device-host` is version 8 and reports
+- **Helper version and rollout.** `device-host` is version 8. It reports
   `sim_shmem_ready=1` in `summary` and `status` only when
   `/var/run/bb-box-sim-shmem.ready` matches `kern.bootsessionuuid` and
   `apple.sim.cfprefs.user.daemonv` is `root:_developer`, mode `0660`, and at
-  least 16384 bytes. Fresh Tart hosts get the boot daemon from a refreshed iOS
-  image and also receive the current helper when BB Box starts them (`init`);
-  an already-serving Tart host on an older helper, or whose shared memory is
-  not ready for the current boot, stops lending new `ios` and shared `macos`
-  slots while its held boxes stay reachable and releasable; BB Box deletes it
-  when its last box is released, or, for a host that never held a box and has
-  no promises or boxes being made for it, at BB Box's upkeep once any handover
-  window ends (`vacate`), so a fresh host starts. Pool Macs pick up version 8 when an
-  operator reruns `setup-mac.sh` with its original arguments (or `mac-ios.sh`,
-  which touches no key; a Mac with open slots normally needs a run, a restart,
-  and a second run). Namespace hosts receive the current setup archive each
-  time one is made, and an already-serving Namespace host on an older helper
-  or without ready shared memory stops lending new `ios` slots until its boxes
-  are released.
+  least 16384 bytes.
+  - **Tart hosts:** fresh hosts get the boot daemon from a refreshed iOS image
+    and receive the current helper when BB Box starts them (`init`). An
+    already-serving host with an older helper, or whose shared memory is not
+    ready for the current boot, stops lending new `ios` and shared `macos`
+    slots. Its held boxes stay reachable and releasable. BB Box deletes the
+    host when its last box is released. If it never held a box and has no
+    promises or boxes being made for it, BB Box's upkeep deletes it with
+    `vacate` once any handover window ends, so a fresh host starts.
+  - **Pool Macs:** Macs in the SSH host pool pick up version 8 when an operator
+    reruns `setup-mac.sh` with its original arguments, or runs `mac-ios.sh`,
+    which touches no key. A Mac with open slots normally needs one run, a
+    restart once no box holds it, and a second run to finish the update.
+  - **Namespace hosts:** each new host receives the current setup archive when
+    it is made. An already-serving host with an older helper or without ready
+    shared memory stops lending new `ios` slots until its boxes are released.
 - **A release stops a slot gently:** its daemons, its devices through
   `simctl shutdown`, every process but its `containermanagerd` by SIGTERM,
   a second's pause, then its launchd domain and SIGKILL for what is left.

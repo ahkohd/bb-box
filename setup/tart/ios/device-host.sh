@@ -56,7 +56,7 @@ SWEEPS_KEPT=20
 KEYBOARD_DEFAULTS="com.apple.keyboard.preferences:KeyboardAutocorrection:NO com.apple.keyboard.preferences:KeyboardPeriodShortcut:NO
 com.apple.keyboard.preferences:SmartTyping:NO com.apple.keyboard.predictive:KeyboardPrediction:NO
 com.apple.keyboard.predictive:KeyboardInlineCompletion:NO com.apple.keyboard.ContinuousPath:KeyboardContinuousPathEnabled:NO
-com.apple.Preferences:DidShowContinuousPathIntroduction:YES"
+com.apple.Preferences:DidShowContinuousPathIntroduction:YES com.apple.keyboard.preferences:DidShowContinuousPathIntroduction:YES"
 DAEMON_PATH=/opt/homebrew/opt/node@24/bin:/opt/homebrew/opt/node/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 EXIT_LOST=3
 EXIT_NOT_OURS=4

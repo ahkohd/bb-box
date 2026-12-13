@@ -47,6 +47,7 @@ const SLOT_KEYBOARD_DEFAULTS = [
   "com.apple.keyboard.predictive KeyboardInlineCompletion -bool NO",
   "com.apple.keyboard.ContinuousPath KeyboardContinuousPathEnabled -bool NO",
   "com.apple.Preferences DidShowContinuousPathIntroduction -bool YES",
+  "com.apple.keyboard.preferences DidShowContinuousPathIntroduction -bool YES",
 ];
 
 function keyboardDefaultsInFiles(host: FakeDeviceHost, user: string, udid: string): string[] {

@@ -680,3 +680,52 @@ test("prepare-image.sh packs customize.sh and install-bb-app.sh into the VM and 
   const withoutUrlRecord = JSON.parse(readFileSync(join(guestRoot, "usr", "local", "share", "bb-box", "image.json"), "utf8"));
   assert.equal(withoutUrlRecord.bbApp, null);
 });
+
+test("build-ios writes DidShowContinuousPathIntroduction to both domains and check-ios accepts it in either", () => {
+  const build = read("build-ios.sh");
+  assert.match(build, /spawn "\$udid" defaults write com\.apple\.Preferences DidShowContinuousPathIntroduction -bool YES/);
+  assert.match(build, /spawn "\$udid" defaults write com\.apple\.keyboard\.preferences DidShowContinuousPathIntroduction -bool YES/);
+
+  const fullCheck = read("check-ios.sh");
+  const runnerStart = fullCheck.indexOf('\ncheck "device-host"');
+  assert.ok(runnerStart > 0);
+  const dir = mkdtempSync(join(tmpdir(), "check-ios-kbd-"));
+  const bin = join(dir, "bin");
+  mkdirSync(bin, { recursive: true });
+  const libPath = join(dir, "check-lib.sh");
+  writeFileSync(libPath, `${fullCheck.slice(0, runnerStart)}\n`);
+  writeFileSync(
+    join(bin, "xcrun"),
+    [
+      "#!/bin/sh",
+      'if [ "$1" = simctl ] && [ "$2" = spawn ] && [ "$4" = defaults ] && [ "$5" = read ]; then',
+      '  domain=$6; key=$7',
+      '  case $key in',
+      '    KeyboardAutocorrection | SmartTyping | KeyboardPeriodShortcut | KeyboardPrediction | KeyboardContinuousPathEnabled) echo 0; exit 0 ;;',
+      '    DidShowContinuousPathIntroduction)',
+      '      [ "${FAKE_SLIDE_DOMAIN:-}" = "$domain" ] || [ "${FAKE_SLIDE_DOMAIN:-}" = both ] && { echo 1; exit 0; }',
+      '      exit 1 ;;',
+      '  esac',
+      'fi',
+      'exit 1',
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+
+  const runKbd = (slideDomain: string) =>
+    spawnSync("/bin/sh", ["-c", `. '${libPath}' && keyboard_defaults_hold FAKE-UDID`], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, FAKE_SLIDE_DOMAIN: slideDomain },
+    });
+
+  const onlyMigrated = runKbd("com.apple.keyboard.preferences");
+  assert.equal(onlyMigrated.status, 0, onlyMigrated.stderr || onlyMigrated.stdout);
+
+  const onlyPrefs = runKbd("com.apple.Preferences");
+  assert.equal(onlyPrefs.status, 0, onlyPrefs.stderr || onlyPrefs.stdout);
+
+  const missing = runKbd("none");
+  assert.equal(missing.status, 1);
+  assert.match(missing.stdout, /the keyboard's slide to type sheet is not answered/);
+});

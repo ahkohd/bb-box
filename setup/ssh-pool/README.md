@@ -334,9 +334,12 @@ off its line to keep it for whole boxes.
   store of disabled services must have every label of the list off. It
   takes a few minutes the first time, and is kept after
 - adds `bbbox-admin` to `_developer` and checks that it can open
-  `apple.sim.cfprefs.user.daemonv` read-write. Any local account that runs
-  iOS simulators on a shared host must be in `_developer`; an account
-  outside `_developer` gets `EACCES`
+  `apple.sim.cfprefs.user.daemonv` read-write. `setup-mac.sh` turns on
+  Developer mode (`DevToolsSecurity -enable`) when Xcode is installed, which
+  nests `admin` and `staff` inside `_developer`. That lets every login account
+  on the Mac read, write and unlink the object, while accounts outside
+  `_developer`, `staff` and `admin` (such as `nobody` and service accounts)
+  get `EACCES`
   ([decision 133](../../docs/decisions/133-simulator-preferences-shmem-is-shared-with-the-developer-group.md))
 - sets the helper up as a kept host, never deleted, closed until bb-box
   opens it
@@ -617,26 +620,27 @@ starting, which a pool cannot do.
   keeps the reset generation. With 2 bb-box installs, give every install's
   key each time.
 - Updating a Mac that lends iOS slots to helper version 8 normally takes three
-  steps while slots are open (because a spare or held slot's simulator is
-  running and holds `apple.sim.cfprefs.user.daemonv` with mode `0644`):
-  1. Copy the whole `setup` folder to the Mac and run `setup-mac.sh` with its
-     original arguments, including every bb-box install's public key (or run
-     `mac-ios.sh`, which touches no key, as [iOS slots on a Mac](#ios-slots-on-a-mac)
-     shows). It installs helper 8, loads the `app.bb-box.device-host.sim-shmem`
-     boot daemon, rewrites every existing iOS slot's device daemon plist to wait
-     for it at boot without restarting them, and stops rather than unlinking the
-     object under a running simulator.
-  2. Restart the Mac so `app.bb-box.device-host.sim-shmem` prepares
-     `apple.sim.cfprefs.user.daemonv` before any simulator starts.
-  3. Run `setup-mac.sh` (with its original arguments) or `mac-ios.sh` again to
-     finish the update (checking the admin account's shared memory access and
-     rewriting any slot made during the first run).
-  From the bb-box update until the Mac reports helper version 8 and ready
-  shared memory for the current boot (after the restart, once
-  `app.bb-box.device-host.sim-shmem` runs), the Mac lends no new `ios` or
-  shared `macos` box; boxes already held on it keep working and can still be
-  released. Lending resumes once the Mac reports ready for this boot, and the
-  second run finishes the update.
+  steps while slots are open. That happens when a spare or held slot's simulator
+  is running and holds `apple.sim.cfprefs.user.daemonv` with mode `0644`.
+  1. Copy the whole `setup` folder to the Mac. Run `setup-mac.sh` with its
+     original arguments, including every bb-box install's public key, or run
+     `mac-ios.sh` as [iOS slots on a Mac](#ios-slots-on-a-mac) shows (it touches
+     no key). This installs helper 8, loads the
+     `app.bb-box.device-host.sim-shmem` boot daemon, and rewrites every existing
+     iOS slot's device daemon plist to wait for it at boot without restarting
+     them. It then stops rather than unlinking the object under a running
+     simulator.
+  2. Restart the Mac once no box holds it, so `app.bb-box.device-host.sim-shmem`
+     prepares `apple.sim.cfprefs.user.daemonv` before any simulator starts.
+     A restart stops everything running in boxes held on the Mac, including
+     builds, servers and simulators.
+  3. Run `setup-mac.sh` with its original arguments, or run `mac-ios.sh`, again
+     to finish the update. The second run checks the admin account's shared
+     memory access and rewrites any slot made during the first run.
+  Between the first update run and the restart, the Mac lends no new `ios` or
+  shared `macos` box. Boxes already held on it keep their slots and can still
+  be released before the restart. Lending resumes once the Mac restarts and
+  reports helper version 8 with ready shared memory for that boot.
 - On a Mac, update Xcode by hand, from the App Store or Apple's developer
   site, then run `setup-mac.sh` again. It accepts the new licence, runs the
   first launch and notes the new runtimes. Until then, the kinds the Mac
@@ -660,9 +664,9 @@ starting, which a pool cannot do.
 1. Release any box on it. With iOS slots, release every ios box and wait for
    the doctor's `iOS slots` check to say none is sweeping.
 2. Remove its line from the machines setting, and its host keys.
-3. With iOS slots, stop and remove the slots' daemons before restarting the
-   Mac, so `app.bb-box.device-host.sim-shmem` does not recreate
-   `apple.sim.cfprefs.user.daemonv` on restart:
+3. With iOS slots, stop and remove `device-host`'s own daemons before
+   restarting the Mac, so `app.bb-box.device-host.sim-shmem` does not
+   recreate `apple.sim.cfprefs.user.daemonv` on restart:
 
    ```sh
    sudo launchctl bootout system/app.bb-box.device-host

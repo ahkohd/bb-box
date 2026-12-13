@@ -103,6 +103,7 @@ keyboard_defaults() {
   spawn "$udid" defaults write com.apple.keyboard.predictive KeyboardInlineCompletion -bool NO
   spawn "$udid" defaults write com.apple.keyboard.ContinuousPath KeyboardContinuousPathEnabled -bool NO
   spawn "$udid" defaults write com.apple.Preferences DidShowContinuousPathIntroduction -bool YES
+  spawn "$udid" defaults write com.apple.keyboard.preferences DidShowContinuousPathIntroduction -bool YES
 }
 
 apply_slimming() {
