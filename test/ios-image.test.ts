@@ -2,7 +2,7 @@ import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -197,4 +197,171 @@ test("a slot's clipboard: the image's check and the pool's setup run one script 
   assert.match(pool, /said=\$\(\/bin\/sh "\$ios\/slot-clipboard\.sh" "\$admin" "\$udid" 2>&1\)/);
   assert.match(pool, /if \[ -z "\$\{HOST_SETTINGS:-\}" \]; then\n  step "checking that a slot's user/, "on the pool's kept Mac only, so a Namespace host starts no slower");
   assert.match(pool, /echo "warning=A slot cannot set or read its device's clipboard/);
+});
+
+test("host-ios installs the simulator preferences shmem boot daemon and runs it before carried slots, and check-ios verifies it", () => {
+  const host = read("host-ios.sh");
+  assert.match(host, /\/Library\/LaunchDaemons\/dev\.bb-box\.sim-cfprefs-shmem\.plist/);
+  assert.match(host, /<string>sim-shmem<\/string>/);
+  const shmemAt = host.indexOf('"$helper" sim-shmem');
+  const carryAt = host.indexOf('"$helper" carry');
+  assert.ok(shmemAt > 0 && carryAt > shmemAt);
+  const check = read("check-ios.sh");
+  assert.match(check, /check "simulator preferences shmem" sim_cfprefs_shmem_shared/);
+});
+
+test("check-ios prints the plain verdict first and the useful tail of xcodebuild's log on XCUITest failure, and checks simulator preferences shmem", (t) => {
+  const probe = spawnSync("python3", ["-I", "-c", "import _posixshmem"], { encoding: "utf8" });
+  if (probe.status !== 0) return t.skip("no python3 _posixshmem");
+  const dir = mkdtempSync(join(tmpdir(), "check-ios-uitest-"));
+  const share = join(dir, "share");
+  const bin = join(dir, "bin");
+  mkdirSync(join(share, "ios", "probe"), { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(share, "ios", "probe", "placeholder"), "probe\n");
+  const plist = join(dir, "dev.bb-box.sim-cfprefs-shmem.plist");
+  writeFileSync(plist, "<plist/>\n");
+
+  const fullCheck = read("check-ios.sh");
+  const runnerStart = fullCheck.indexOf('\ncheck "device-host"');
+  assert.ok(runnerStart > 0);
+  const library = fullCheck.slice(0, runnerStart).replace(/^share=.*$/m, `share='${share}'`);
+  const libPath = join(dir, "check-lib.sh");
+  writeFileSync(libPath, `${library}\n`);
+
+  const fakeXcodebuild = join(bin, "xcodebuild");
+  writeFileSync(
+    fakeXcodebuild,
+    [
+      "#!/bin/sh",
+      'case "$*" in',
+      '  *build-for-testing*)',
+      '    if [ "${FAKE_BUILD_FAIL:-0}" = 1 ]; then',
+      '      echo "error: signing failed for BBProbeUITests"',
+      "      exit 65",
+      "    fi",
+      "    exit 0",
+      "    ;;",
+      "  *test-without-building*)",
+      '    cat "$FAKE_XCODEBUILD_LOG"',
+      '    exit "${FAKE_TEST_EXIT:-0}"',
+      "    ;;",
+      "esac",
+    ].join("\n") + "\n",
+  );
+  chmodSync(fakeXcodebuild, 0o755);
+
+  const runCheck = (body: string, extraEnv: Record<string, string> = {}) =>
+    spawnSync("/bin/sh", ["-c", `. '${libPath}'\nprobe_work=$(mktemp -d)\n${body}\nexit "$failed"`], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, SIM_CFPREFS_SHMEM_PLIST: plist, ...extraEnv },
+    });
+
+  const shmName = `bbbox-check-shm-${process.pid}-${Date.now()}`;
+  const setShm = (mode: number) => {
+    const out = spawnSync(
+      "python3",
+      [
+        "-I",
+        "-c",
+        "import _posixshmem, os, sys\ntry:\n _posixshmem.shm_unlink(sys.argv[1])\nexcept FileNotFoundError:\n pass\nold = os.umask(0)\ntry:\n fd = _posixshmem.shm_open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_EXCL, int(sys.argv[2], 8))\nfinally:\n os.umask(old)\nos.ftruncate(fd, 16384)\nos.close(fd)\n",
+        shmName,
+        mode.toString(8),
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(out.status, 0, out.stderr);
+  };
+  const unlinkShm = () => {
+    spawnSync("python3", ["-I", "-c", "import _posixshmem, sys\ntry:\n _posixshmem.shm_unlink(sys.argv[1])\nexcept FileNotFoundError:\n pass\n", shmName]);
+  };
+
+  try {
+    const failLog = join(dir, "fail.log");
+    writeFileSync(
+      failLog,
+      [
+        "Command line invocation:",
+        "    /Applications/Xcode_27.app/Contents/Developer/usr/bin/xcodebuild test-without-building",
+        "",
+        "2026-12-13 04:56:15.427752+0000 BBProbeUITests-Runner[4673:19952] [Default] Running tests...",
+        '2026-12-13 04:57:20.709950+0000 BBProbeUITests-Runner[4673:19952] [Default] Failed to initialize for UI testing: Error Domain=XCTDaemonErrorDomain Code=18 "Timed out waiting for AX loaded notification"',
+        "",
+        "Testing failed:",
+        "\tBBProbeUITests-Runner (4673) encountered an error (The test runner failed to initialize for UI testing. (Underlying Error: Timed out waiting for AX loaded notification))",
+        "",
+        "** TEST EXECUTE FAILED **",
+      ].join("\n") + "\n",
+    );
+    const failedRun = runCheck('check "iPhone 18 Pro xcuitest launch" uitest_launch_within 81811189', {
+      FAKE_XCODEBUILD_LOG: failLog,
+      FAKE_TEST_EXIT: "65",
+    });
+    assert.equal(failedRun.status, 1);
+    const failLines = failedRun.stdout.trimEnd().split("\n");
+    assert.equal(failLines[0], "iPhone 18 Pro xcuitest launch FAIL   the UI test showed no launch and automation session");
+    assert.ok(failLines.length > 1);
+    assert.ok(failLines.slice(1).every((line) => line.startsWith("  ")));
+    assert.ok(failLines.some((line) => line.includes("Timed out waiting for AX loaded notification")));
+    assert.ok(failLines.some((line) => line.includes("** TEST EXECUTE FAILED **")));
+    assert.equal(failLines.filter((line) => /\bFAIL\b/.test(line)).length, 1);
+
+    const buildFail = runCheck('check "iPhone 18 Pro xcuitest launch" uitest_launch_within 81811189', {
+      FAKE_BUILD_FAIL: "1",
+      FAKE_XCODEBUILD_LOG: failLog,
+    });
+    assert.equal(buildFail.status, 1);
+    const buildLines = buildFail.stdout.trimEnd().split("\n");
+    assert.equal(buildLines[0], "iPhone 18 Pro xcuitest launch FAIL   the probe app did not build");
+    assert.ok(buildLines.some((line) => line.includes("error: signing failed for BBProbeUITests")));
+
+    const passLog = join(dir, "pass.log");
+    writeFileSync(
+      passLog,
+      [
+        "Test Case '-[BBProbeUITests.BBProbeUITests testLaunchAndTap]' started.",
+        "    t =     0.18s     Launch dev.bb-box.probe",
+        "    t =     1.28s         Setting up automation session",
+        "Test Case '-[BBProbeUITests.BBProbeUITests testLaunchAndTap]' passed (5.823 seconds).",
+      ].join("\n") + "\n",
+    );
+    const passedRun = runCheck('check "iPhone 18 Pro xcuitest launch" uitest_launch_within 81811189', {
+      FAKE_XCODEBUILD_LOG: passLog,
+      FAKE_TEST_EXIT: "0",
+    });
+    assert.equal(passedRun.status, 0, passedRun.stderr);
+    assert.equal(passedRun.stdout, "iPhone 18 Pro xcuitest launch ok   an XCUITest launch reached its automation session in 1.1 s, within 3 s\n");
+
+    const slowLog = join(dir, "slow.log");
+    writeFileSync(
+      slowLog,
+      [
+        "Test Case '-[BBProbeUITests.BBProbeUITests testLaunchAndTap]' started.",
+        "    t =     0.10s     Launch dev.bb-box.probe",
+        "    t =     4.60s         Setting up automation session",
+        "Test Case '-[BBProbeUITests.BBProbeUITests testLaunchAndTap]' passed (8.100 seconds).",
+      ].join("\n") + "\n",
+    );
+    const slowRun = runCheck('check "iPhone 18 Pro xcuitest launch" uitest_launch_within 81811189', {
+      FAKE_XCODEBUILD_LOG: slowLog,
+      FAKE_TEST_EXIT: "0",
+    });
+    assert.equal(slowRun.status, 1);
+    const slowLines = slowRun.stdout.trimEnd().split("\n");
+    assert.equal(slowLines[0], "iPhone 18 Pro xcuitest launch FAIL   an XCUITest launch took 4.5 s to reach its automation session, over 3 s");
+    assert.ok(slowLines.some((line) => line.includes("Setting up automation session")));
+
+    setShm(0o666);
+    const shmOk = runCheck('check "simulator preferences shmem" sim_cfprefs_shmem_shared', { SIM_CFPREFS_SHMEM_NAME: shmName });
+    assert.equal(shmOk.status, 0, shmOk.stdout + shmOk.stderr);
+    assert.match(shmOk.stdout, /^simulator preferences shmem ok   .*0666, 16384 bytes, writable across users\n$/);
+
+    setShm(0o644);
+    const shmPrivate = runCheck('check "simulator preferences shmem" sim_cfprefs_shmem_shared', { SIM_CFPREFS_SHMEM_NAME: shmName });
+    assert.equal(shmPrivate.status, 1);
+    assert.match(shmPrivate.stdout, /^simulator preferences shmem FAIL   .*mode 0644/);
+  } finally {
+    unlinkShm();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -22,6 +22,8 @@ INSTALLED=/usr/local/libexec/bb-box/device-host
 PORTS_PROGRAM=/usr/local/libexec/bb-box/device-host-ports
 HOST_LABEL=app.bb-box.device-host
 PORTS_LABEL=app.bb-box.device-host.ports
+SIM_CFPREFS_SHMEM=apple.sim.cfprefs.user.daemonv
+SIM_CFPREFS_SHMEM_SIZE=16384
 DEVICE_LABEL=app.bb-box.device
 BB_LABEL=app.bb-box.bb
 PREFIX=bbd-
@@ -373,10 +375,58 @@ device_udid() { field "$(slot_dir "$1")/device" udid; }
 
 device_booted() { simctl "$(slot_user "$1")" list devices 2>/dev/null | grep -F "($2)" | grep -q '(Booted)'; }
 
+ensure_sim_cfprefs_shmem() {
+  name=${SIM_CFPREFS_SHMEM_NAME:-$SIM_CFPREFS_SHMEM}
+  if [ -n "$ROOT" ] && [ -z "${SIM_CFPREFS_SHMEM_NAME:-}" ]; then return 0; fi
+  running=0
+  [ -z "$(booted_devices)" ] || running=1
+  python3 -I -c '
+import _posixshmem, errno, os, sys, time
+name, size, running = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1"
+mode = 0o666
+def is_shared():
+    try:
+        fd = _posixshmem.shm_open(name, os.O_RDWR, 0)
+    except OSError as err:
+        if err.errno == errno.ENOENT:
+            return None
+        raise
+    try:
+        st = os.fstat(fd)
+        return (st.st_mode & mode) == mode and st.st_size >= size
+    finally:
+        os.close(fd)
+state = is_shared()
+if state is True:
+    sys.exit(0)
+if state is False:
+    if running:
+        sys.exit(0)
+    try:
+        _posixshmem.shm_unlink(name)
+    except FileNotFoundError:
+        pass
+old = os.umask(0)
+try:
+    fd = _posixshmem.shm_open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, mode)
+except FileExistsError:
+    os.umask(old)
+    time.sleep(0.05)
+    sys.exit(0 if is_shared() is True else 1)
+else:
+    os.umask(old)
+try:
+    os.ftruncate(fd, size)
+finally:
+    os.close(fd)
+' "$name" "$SIM_CFPREFS_SHMEM_SIZE" "$running"
+}
+
 boot_device() {
   id=$1
   user=$(slot_user "$id") udid=$(device_udid "$id")
   [ -n "$udid" ] || { echo "Slot $id has no device." >&2; return 1; }
+  ensure_sim_cfprefs_shmem || :
   device_booted "$id" "$udid" || simctl "$user" boot "$udid" >/dev/null 2>&1 || device_booted "$id" "$udid" ||
     { echo "simctl did not boot $user's device $udid." >&2; return 1; }
   simctl "$user" bootstatus "$udid" -b >/dev/null 2>&1 || { echo "$user's device $udid did not finish booting." >&2; return 1; }
@@ -786,6 +836,7 @@ init() {
   number "$(cat "$HOST/generation" 2>/dev/null)" || echo 0 | put "$HOST/generation"
   host_daemon_plists
   keep_host_daemons_loaded || fail "launchd did not load the host's daemons."
+  ensure_sim_cfprefs_shmem || :
   for key in most ahead resetting-most disk-reserve-gib; do echo "$key=$(setting "$key")"; done
   if kept_host; then echo kept=yes && echo "closed=$(closed && echo yes || echo no)"; fi
 }
@@ -802,6 +853,7 @@ open_host() {
   rm -f "$CLOSED_MARK"
   host_daemon_plists
   keep_host_daemons_loaded || fail "launchd did not load the held ports' daemon."
+  ensure_sim_cfprefs_shmem || :
   top_up ''
   echo open=yes
   for key in most ahead resetting-most disk-reserve-gib; do echo "$key=$(setting "$key")"; done
@@ -1037,6 +1089,7 @@ carry() {
     place=$((place + 1))
   done
   unlock_host
+  ensure_sim_cfprefs_shmem || :
   for id in $CARRIED_SLOTS; do
     [ -f "$(slot_dir "$id")/slot" ] || continue
     carry_on "$id"
@@ -1471,6 +1524,7 @@ clear_bb_state_after_boot() {
 
 resume() {
   [ ! -t 0 ] || exec </dev/null
+  ensure_sim_cfprefs_shmem || :
   clear_bb_state_after_boot
   for id in $(stale_work); do later /bin/sh "$SELF" continue "$id"; done
   if sweep_waiting && ! held_elsewhere "$HOST/sweep.lock"; then later /bin/sh "$SELF" reset; fi
@@ -1706,6 +1760,7 @@ case $verb in
   measure) measure "$@" ;;
   keep-app) keep_app ;;
   refresh-homes) refresh_homes "$@" ;;
+  sim-shmem) ensure_sim_cfprefs_shmem ;;
   version) echo "$VERSION" ;;
   *) quit 2 "usage: device-host status | summary | init | install | open | close | make | carry | promise | unpromise | vacate | claim <slot> | release <slot> | restart <slot> | reset | daemon <slot> | resume | keep-app | refresh-homes | version" ;;
 esac

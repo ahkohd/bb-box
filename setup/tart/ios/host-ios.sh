@@ -67,5 +67,21 @@ chmod -R a+rX "$share/ios" "$share/slot-home"
 step "writing device-host's daemons, loaded only by init"
 "$helper" install </dev/null >&2
 
+step "writing the simulator preferences shmem boot daemon"
+shmem_plist=/Library/LaunchDaemons/dev.bb-box.sim-cfprefs-shmem.plist
+cat >"$shmem_plist.new" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>dev.bb-box.sim-cfprefs-shmem</string>
+<key>ProgramArguments</key><array><string>/bin/sh</string><string>$helper</string><string>sim-shmem</string></array>
+<key>RunAtLoad</key><true/>
+</dict></plist>
+PLIST
+chown root:wheel "$shmem_plist.new"
+chmod 0644 "$shmem_plist.new"
+mv -f "$shmem_plist.new" "$shmem_plist"
+"$helper" sim-shmem </dev/null >&2
+
 step "making the carried slots"
 "$helper" carry </dev/null

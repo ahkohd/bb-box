@@ -1229,3 +1229,86 @@ test("a claim that tops up the host lends the slot it claimed, and a release tha
   await releasing.until("slot 3 made ahead", () => releasing.slot("3")?.is === "ready");
   await swept(releasing);
 });
+
+test("sim-shmem makes the simulator preferences shared memory world-writable, keeps it while a simulator runs, and replaces a private one when none runs", (t) => {
+  const probe = spawnSync("python3", ["-I", "-c", "import _posixshmem"], { encoding: "utf8" });
+  if (probe.status !== 0) return t.skip("no python3 _posixshmem");
+  const host = fakeDeviceHost();
+  const helper = join(host.root, "../host/device-host");
+  const name = `bbbox-test-shm-${process.pid}-${Date.now()}`;
+  const runWithShm = (args: readonly string[], input = "") =>
+    spawnSync("/bin/sh", [helper, ...args], { input, encoding: "utf8", env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: name }, timeout: 60_000 });
+  const statShm = (): { mode: number; size: number; firstByte: number } => {
+    const out = spawnSync(
+      "python3",
+      [
+        "-I",
+        "-c",
+        "import _posixshmem, json, os, sys; fd = _posixshmem.shm_open(sys.argv[1], os.O_RDWR, 0); st = os.fstat(fd); data = os.pread(fd, 1, 0); os.close(fd); print(json.dumps({'mode': st.st_mode & 0o777, 'size': st.st_size, 'firstByte': data[0] if data else -1}))",
+        name,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(out.status, 0, out.stderr);
+    return JSON.parse(out.stdout);
+  };
+  const makePrivateShm = () => {
+    const out = spawnSync(
+      "python3",
+      [
+        "-I",
+        "-c",
+        "import _posixshmem, os, sys\ntry:\n _posixshmem.shm_unlink(sys.argv[1])\nexcept FileNotFoundError:\n pass\nold = os.umask(0)\ntry:\n fd = _posixshmem.shm_open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)\nfinally:\n os.umask(old)\nos.ftruncate(fd, 16384)\nos.pwrite(fd, b'\\x2a', 0)\nos.close(fd)\n",
+        name,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(out.status, 0, out.stderr);
+  };
+  const writeByte = (value: number) => {
+    const out = spawnSync(
+      "python3",
+      [
+        "-I",
+        "-c",
+        "import _posixshmem, os, sys; fd = _posixshmem.shm_open(sys.argv[1], os.O_RDWR, 0); os.pwrite(fd, bytes([int(sys.argv[2])]), 0); os.close(fd)",
+        name,
+        String(value),
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(out.status, 0, out.stderr);
+  };
+  const unlinkShm = () => {
+    spawnSync("python3", ["-I", "-c", "import _posixshmem, sys\ntry:\n _posixshmem.shm_unlink(sys.argv[1])\nexcept FileNotFoundError:\n pass\n", name]);
+  };
+
+  try {
+    unlinkShm();
+    const created = runWithShm(["sim-shmem"]);
+    assert.equal(created.status, 0, created.stderr);
+    assert.deepEqual(statShm(), { mode: 0o666, size: 16384, firstByte: 0 });
+
+    writeByte(7);
+    const kept = runWithShm(["sim-shmem"]);
+    assert.equal(kept.status, 0, kept.stderr);
+    assert.deepEqual(statShm(), { mode: 0o666, size: 16384, firstByte: 7 });
+
+    const initialized = runWithShm(["init"], "ahead=0\n");
+    assert.equal(initialized.status, 0, initialized.stderr);
+    made(host);
+    makePrivateShm();
+    assert.equal(statShm().mode, 0o644);
+
+    const whileBooted = runWithShm(["sim-shmem"]);
+    assert.equal(whileBooted.status, 0, whileBooted.stderr);
+    assert.deepEqual(statShm(), { mode: 0o644, size: 16384, firstByte: 42 });
+
+    writeFileSync(join(host.state, "processes"), "");
+    const replaced = runWithShm(["resume"]);
+    assert.equal(replaced.status, 0, replaced.stderr);
+    assert.deepEqual(statShm(), { mode: 0o666, size: 16384, firstByte: 0 });
+  } finally {
+    unlinkShm();
+  }
+});

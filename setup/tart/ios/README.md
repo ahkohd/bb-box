@@ -67,7 +67,9 @@ It clones `bb-box-macos` to `bb-box-ios-build`, boots it, and runs
 4. answers Xcode's Components sheet, and gives the Simulator and Device Hub
    the microphone, which is BlackHole in the macOS image, so neither asks;
 5. runs [`host-ios.sh`](host-ios.sh) as root, which installs `device-host`
-   and its held ports, keeps each iOS runtime's `disabled.plist` from the
+   and its held ports, installs `/Library/LaunchDaemons/dev.bb-box.sim-cfprefs-shmem.plist`
+   so every boot creates `apple.sim.cfprefs.user.daemonv` with mode 0666 before
+   any simulator starts, keeps each iOS runtime's `disabled.plist` from the
    image's slim devices, and makes the two carried slots (about 55 s). BB's
    app is not kept in the image, as it would be stale after BB's next update:
    bb-box puts the server's build in each host's slots' home as the host
@@ -155,7 +157,7 @@ Device Hub is not running. For each device it checks:
 | status bar | an override of the time and battery is not listed, or is still listed once cleared | box_device sets it and reads it back |
 | lock state | `notifyutil` does not read the lock state, or reads it locked just after boot | the device's awake state comes from it |
 | idle cpu | the device's processes use more than 0.1 of a core over a minute, after a minute to settle | a service can fail loudly, as without `sleepd` |
-| xcuitest launch | an XCUITest launch takes over 3 s to reach its automation session, or the test fails | a service can fail quietly, as without `gamed` |
+| xcuitest launch | an XCUITest launch takes over 3 s to reach its automation session, or the test fails; on failure it prints the last 20 non-empty lines of xcodebuild's log | a service can fail quietly, as without `gamed` |
 
 For a shared host it checks:
 
@@ -164,6 +166,7 @@ For a shared host it checks:
 | device-host | the helper is not installed, or does not run as root |
 | device-host daemons | `install` did not write the plists of `app.bb-box.device-host` and its held ports, or launchd has either loaded before `init` |
 | held ports free | anything listens at 3000, 4200, 5000, 5173, 8000, 8080, 8081 or 19000, on 127.0.0.1 or ::1: a dedicated box keeps them for its own servers |
+| simulator preferences shmem | `/Library/LaunchDaemons/dev.bb-box.sim-cfprefs-shmem.plist` is missing, or `apple.sim.cfprefs.user.daemonv` is not mode 0666 and at least 16384 bytes; on iOS 27.0, simulator `cfprefsd` uses that one global POSIX shared memory name across users, so a narrower mode blocks later users' cross-process preference refreshes and XCUITest launches |
 | carried slots | `bbd-i1` or `bbd-i2` is missing, not ready, its device not seeded, or booted |
 | slot uids | any file on the Data volume is owned by a UID from 80000 to 89999, or from 79990 to 79999 but the carried users' own |
 | slot clipboard | `bbd-i1`'s device, booted for the check, cannot have its clipboard set and read back intact through a launchd job in `bbd-i1`'s own session, with macOS's pasteboard server loaded there, as the device server sets it (F-17). The device is shut down again after |
