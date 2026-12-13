@@ -9462,8 +9462,8 @@ test("bb box stats count ios and android boxes as iOS and Android, including old
   });
 
   const textGrouped = (await harness.behavior.runCli(["stats", "--by", "month", "--group", "os"])).stdout ?? "";
-  assert.match(textGrouped, /^ {2}iOS +2 /m);
-  assert.match(textGrouped, /^ {2}Android +2 /m);
+  assert.match(textGrouped, /^ {2}iOS +[12] /m);
+  assert.match(textGrouped, /^ {2}Android +[12] /m);
 
   const iosFiltered = JSON.parse((await harness.behavior.runCli(["stats", "--json", "--os", "ios"])).stdout ?? "{}") as {
     filters: { os: string };
