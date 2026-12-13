@@ -216,3 +216,36 @@ esac`,
     chmodSync(options.software, 0o755);
   }
 }
+
+export function fakeShasum(bin: string): void {
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(
+    join(bin, "shasum"),
+    [
+      "#!/bin/sh",
+      "set -eu",
+      "n=$#",
+      "skip=0",
+      'for arg in "$@"; do',
+      '  if [ "$skip" -eq 1 ]; then',
+      '    [ "$arg" = 256 ] || exit 2',
+      "    skip=0",
+      "    continue",
+      "  fi",
+      '  case "$arg" in',
+      "    -a) skip=1 ;;",
+      "    -a256) ;;",
+      '    *) set -- "$@" "$arg" ;;',
+      "  esac",
+      "done",
+      '[ "$skip" -eq 0 ] || exit 2',
+      'shift "$n"',
+      "if command -v sha256sum >/dev/null 2>&1; then",
+      '  exec sha256sum "$@"',
+      "fi",
+      'exec /usr/bin/shasum -a 256 "$@"',
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+}

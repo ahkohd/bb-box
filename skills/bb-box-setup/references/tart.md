@@ -47,7 +47,7 @@ when they plan more than their own use.
    ```sh
    tart pull ghcr.io/cirruslabs/macos-golden-gate-xcode:27     # about 69 GB
    ./prepare-image.sh --key 'ssh-ed25519 AAAA... bb-box' --bb-url https://bb.example.com
-   ./prepare-ios-image.sh                                      # about 17 minutes, for ios
+   ./prepare-ios-image.sh --bb-url https://bb.example.com      # about 17 minutes, for ios
    ./prepare-linux-image.sh --key 'ssh-ed25519 AAAA... bb-box'  # for linux-arm64
    ```
 

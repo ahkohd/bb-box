@@ -50,6 +50,7 @@ done
 [ -n "$key" ] || die "give bb-box's public key with --key, as bb box doctor shows it"
 
 here=$(cd "$(dirname "$0")" && pwd)
+[ -f "$here/guest/customize.sh" ] && [ -f "$here/guest/install-bb-app.sh" ] || die "found no $here/guest/customize.sh or $here/guest/install-bb-app.sh: run this from a whole copy of setup/"
 stream_source=$here/../ssh-pool/mac-stream.swift
 [ -f "$stream_source" ] || die "found no $stream_source: run this from a whole copy of setup/"
 chrome_source=$here/../ssh-pool/mac-chrome.sh
@@ -117,9 +118,11 @@ tart clone "$from" "$build"
 step "booting $build"
 boot
 step "customising $build"
-tart exec -i "$build" env BBBOX_SSH_PUBLIC_KEY="$key" CUA_VERSION="$CUA_VERSION" CUA_SHA256="$CUA_SHA256" \
-  BLACKHOLE_VERSION="$BLACKHOLE_VERSION" BLACKHOLE_SHA256="$BLACKHOLE_SHA256" BB_URL="$bb_url" /bin/sh -s \
-  <"$here/guest/customize.sh"
+guest_setup=/tmp/bb-box-macos-setup
+tar -C "$here" -czf - guest/customize.sh guest/install-bb-app.sh | tart exec -i "$build" /bin/sh -c "rm -rf $guest_setup && mkdir -p $guest_setup && tar -xzf - -C $guest_setup"
+tart exec "$build" env BBBOX_SSH_PUBLIC_KEY="$key" CUA_VERSION="$CUA_VERSION" CUA_SHA256="$CUA_SHA256" \
+  BLACKHOLE_VERSION="$BLACKHOLE_VERSION" BLACKHOLE_SHA256="$BLACKHOLE_SHA256" BB_URL="$bb_url" /bin/sh "$guest_setup/guest/customize.sh"
+tart exec "$build" rm -rf "$guest_setup"
 step "setting Xcode up in $build"
 tart exec -i "$build" /bin/sh -s <"$here/guest/xcode.sh" >"$work/xcode.txt" || { cat "$work/xcode.txt"; die "setting Xcode up failed"; }
 grep -v '^[a-z-]*=' "$work/xcode.txt" || :

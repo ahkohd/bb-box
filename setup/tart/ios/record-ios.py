@@ -1,3 +1,4 @@
+import argparse
 import json
 import sys
 
@@ -6,7 +7,7 @@ def fields(line, key):
     return line[len(key) + 1:].rstrip("\n").split("\t")
 
 
-def ios_record(base, build_lines, build_id, built, pins, size_gib):
+def ios_record(base, build_lines, build_id, built, pins, bb_app=None, size_gib=None):
     runtime = slim = encoders = None
     devices = []
     for line in build_lines:
@@ -39,7 +40,7 @@ def ios_record(base, build_lines, build_id, built, pins, size_gib):
         "os": base.get("os"),
         "aptSnapshot": None,
         "pins": pins,
-        "bbApp": base.get("bbApp"),
+        "bbApp": bb_app or None,
         "tools": tools,
         "nvidia": None,
         "layer": None,
@@ -50,10 +51,17 @@ def ios_record(base, build_lines, build_id, built, pins, size_gib):
 
 
 def main():
-    base_path, build_output, build_id, built, pins = sys.argv[1:6]
-    size_gib = float(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] else None
-    with open(base_path) as base_file, open(build_output) as lines:
-        record = ios_record(json.load(base_file), lines.readlines(), build_id, built, pins, size_gib)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("base_path")
+    parser.add_argument("build_output")
+    parser.add_argument("build_id")
+    parser.add_argument("built")
+    parser.add_argument("pins")
+    parser.add_argument("size_gib", nargs="?", type=float, default=None)
+    parser.add_argument("--bb-app", default="")
+    args = parser.parse_args()
+    with open(args.base_path) as base_file, open(args.build_output) as lines:
+        record = ios_record(json.load(base_file), lines.readlines(), args.build_id, args.built, args.pins, args.bb_app, args.size_gib)
     print(json.dumps(record, separators=(",", ":")))
 
 
