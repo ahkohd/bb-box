@@ -12,7 +12,7 @@ import type { SshTransport } from "../../transports/ssh.ts";
 import { setupDir } from "../setup-dir.ts";
 import { BackendError, type AcquireHooks, type BoxIdentity, type BoxTransports, type DoctorCheck, type Guest, type HeldGuest, type PowerState, type StopReason } from "../types.ts";
 import type { IosHostsConfig, TartConfig, TartHost } from "./config.ts";
-import { DEVICE_HOST_EXITS, DEVICE_HOST_HELPER, claimantInput, helperCommand, keepServerApp, keptAppWords, parseHostStatus, slotDaemonKeptByHost, type HostStatus, type ServerApp, type SlotClaimant } from "./device-host.ts";
+import { DEVICE_HOST_EXITS, DEVICE_HOST_HELPER, DEVICE_HOST_HELPER_VERSION, claimantInput, helperCommand, keepServerApp, keptAppWords, parseHostStatus, slotDaemonKeptByHost, type HostStatus, type ServerApp, type SlotClaimant } from "./device-host.ts";
 import { claimScript, ownerText, parseFields, script, type HostState } from "./host.ts";
 import { PRODUCT } from "../../brand.ts";
 
@@ -493,6 +493,10 @@ export class IosHosts implements SlotLender {
         continue;
       }
       if (!status || status.deletingSince !== null) continue;
+      if (status.helper < DEVICE_HOST_HELPER_VERSION) {
+        words.push(`The shared iOS host ${owner.vm} on ${owner.mac.name} runs helper version ${status.helper}; this ${PRODUCT} needs version ${DEVICE_HOST_HELPER_VERSION}, so it lends no new iOS slot.`);
+        continue;
+      }
       const draining = owner.build !== null && owner.build !== this.#currentBuild(states.get(owner.mac.name));
       if (draining && this.#newHostWhy(owner.mac, states, owners, leaving) === null) continue;
       if (this.#order.slotForNewBox(owner.vm, status.slots, this.#acquiringBoxes)) {
@@ -1158,10 +1162,13 @@ export class IosHosts implements SlotLender {
           .filter((slot) => slot.is === "held")
           .map((slot) => `slot ${slot.id} (box ${slot.box ?? "?"}): ${slot.cores.toFixed(2)} cores, ${(slot.memoryMiB / 1024).toFixed(1)} GiB${slot.homeMiB !== null ? `, home ${(slot.homeMiB / 1024).toFixed(1)} GiB` : ""}`);
         const build = owner.build && owner.build !== this.#currentBuild(states.get(mac.name)) ? ` On build ${owner.build}, older than the iOS image's, so it lends only while no host on the new build can start.` : "";
-        return `${owner.vm}: ${count("held")} held, ${count("ready")} ready, ${count("making")} making, ${status.sweeping} sweeping, of ${status.most}; ${status.diskGiB ?? "?"} GiB disk free (keeps ${status.diskReserveGiB}), ${status.memoryFreePercent ?? "?"}% memory free.${build} ${slotAppWords(status)}${load.length ? ` ${load.join("; ")}.` : ""}`;
+        const olderHelper = status.helper < DEVICE_HOST_HELPER_VERSION ? ` Runs helper version ${status.helper}; this ${PRODUCT} needs version ${DEVICE_HOST_HELPER_VERSION}, so it lends no new iOS slot.` : "";
+        return `${owner.vm}: ${count("held")} held, ${count("ready")} ready, ${count("making")} making, ${status.sweeping} sweeping, of ${status.most}; ${status.diskGiB ?? "?"} GiB disk free (keeps ${status.diskReserveGiB}), ${status.memoryFreePercent ?? "?"}% memory free.${build}${olderHelper} ${slotAppWords(status)}${load.length ? ` ${load.join("; ")}.` : ""}`;
       });
-      const failing = here.some((each) => each.owner.phase === "failed" || each.why);
-      return { id: `ios-hosts.${mac.name}`, name: `Shared iOS hosts on ${mac.name}`, status: failing ? "warn" : "ok", detail: `${lines.join(" ")}${sized}`, fix: null };
+      const olderHelpers = here.some((each) => each.status && each.status.helper < DEVICE_HOST_HELPER_VERSION);
+      const failing = here.some((each) => each.owner.phase === "failed" || each.why) || olderHelpers;
+      const fix = olderHelpers ? `Release the boxes on the older shared iOS host so ${PRODUCT} deletes it and starts a fresh host with helper version ${DEVICE_HOST_HELPER_VERSION}.` : null;
+      return { id: `ios-hosts.${mac.name}`, name: `Shared iOS hosts on ${mac.name}`, status: failing ? "warn" : "ok", detail: `${lines.join(" ")}${sized}`, fix };
     });
   }
 

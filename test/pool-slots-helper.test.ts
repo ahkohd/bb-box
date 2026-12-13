@@ -237,7 +237,7 @@ test("a kept host, as the pool's Mac is, starts closed with no carried slots, ho
   const values = lines(summary.stdout);
   assert.deepEqual(
     ["helper", "kept", "closed", "deleting", "most", "ahead", "held", "ready", "waiting", "sweeping", "runtime", "model", "labels"].map((key) => values.get(key)),
-    ["7", "1", "", "", "12", "1", "0", values.get("ready"), "0", "0", `${RUNTIME}\t27.0\t24A434\t${LIST}`, "iPhone 18 Pro\tcom.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro", undefined],
+    ["8", "1", "", "", "12", "1", "0", values.get("ready"), "0", "0", `${RUNTIME}\t27.0\t24A434\t${LIST}`, "iPhone 18 Pro\tcom.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro", undefined],
   );
   assert.equal(host.status().values.get("kept"), "1");
 
@@ -463,4 +463,63 @@ test("mac-ios.sh warns when a user with no desktop session cannot set and read a
   const never = spawnSync("/bin/sh", [script, "bbbox-admin", udid], { encoding: "utf8", env: { ...desktop.env, SLOT_CLIPBOARD_GAP_S: "0" } });
   assert.equal(never.status, 1);
   assert.deepEqual([never.stdout, never.stderr], ["", "simctl pbcopy exited with 60 in gui/499: The operation couldn't be completed. Operation timed out \n"], "its words on standard error, which its callers keep");
+});
+
+test("mac-ios.sh adds the admin account to _developer, verifies read-write open of shmem, and guides restart when a running simulator holds a broken object (133)", () => {
+  const host = fakeDeviceHost({ slim: true, template: false });
+  const pool = iosSetup(host);
+  const shmName = `bbmi-${process.pid % 100000}-1`;
+  const runPy = (code: string, ...args: string[]) => {
+    const out = spawnSync("python3", ["-I", "-c", code, ...args], { encoding: "utf8" });
+    assert.equal(out.status, 0, out.stderr);
+  };
+  const setShm = (mode: number) =>
+    runPy(
+      "import _posixshmem, os, sys\ntry:\n _posixshmem.shm_unlink(sys.argv[1])\nexcept FileNotFoundError:\n pass\nold = os.umask(0)\ntry:\n fd = _posixshmem.shm_open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_EXCL, int(sys.argv[2], 8))\nfinally:\n os.umask(old)\nos.ftruncate(fd, 16384)\nos.close(fd)\n",
+      shmName,
+      mode.toString(8),
+    );
+  const unlinkShm = () =>
+    spawnSync("python3", ["-I", "-c", "import _posixshmem, sys\ntry:\n _posixshmem.shm_unlink(sys.argv[1])\nexcept FileNotFoundError:\n pass\n", shmName]);
+
+  try {
+    unlinkShm();
+    const ok = spawnSync("/bin/sh", [join(pool, "mac-ios.sh"), pool, "bbbox-admin"], {
+      encoding: "utf8",
+      env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: shmName },
+    });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.ok(host.members("_developer").includes("bbbox-admin"));
+    assert.ok(host.calls().some((line) => line.startsWith("sudo -n -H -u bbbox-admin -- python3 ")));
+
+    setShm(0o644);
+    writeFileSync(join(host.state, "processes"), "29999 80001 launchd_sim 1\n");
+    const blocked = spawnSync("/bin/sh", [join(pool, "mac-ios.sh"), pool, "bbbox-admin"], {
+      encoding: "utf8",
+      env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: shmName },
+    });
+    assert.equal(blocked.status, 1);
+    assert.match(blocked.stderr, /Restart this Mac so the boot daemon prepares it before any simulator starts, then run setup-mac\.sh \(or mac-ios\.sh\) again\./);
+    assert.ok(host.daemons().includes(SHMEM_DAEMON));
+
+    writeFileSync(join(host.state, "processes"), "");
+    const stubPython = join(host.env.FAKE_MAC_BIN!, "python3");
+    writeFileSync(
+      stubPython,
+      '#!/bin/sh\nif [ "${FAKE_AS:-root}" = bbbox-admin ]; then echo "shm_open EACCES" >&2; exit 1; fi\nexec /usr/bin/python3 "$@"\n',
+      { mode: 0o755 },
+    );
+    try {
+      const denied = spawnSync("/bin/sh", [join(pool, "mac-ios.sh"), pool, "bbbox-admin"], {
+        encoding: "utf8",
+        env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: shmName },
+      });
+      assert.equal(denied.status, 1);
+      assert.match(denied.stderr, /bbbox-admin could not open apple\.sim\.cfprefs\.user\.daemonv read-write; add bbbox-admin to _developer/);
+    } finally {
+      rmSync(stubPython, { force: true });
+    }
+  } finally {
+    unlinkShm();
+  }
 });

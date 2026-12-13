@@ -260,6 +260,12 @@ case $tool in
           echo "$uid ${load##* }"
         done <"$F/processes"
         ;;
+      "-axo comm=")
+        while read -r pid uid name kills; do
+          [ -n "$pid" ] || continue
+          echo "$name"
+        done <"$F/processes"
+        ;;
       *) exit 1 ;;
     esac
     ;;

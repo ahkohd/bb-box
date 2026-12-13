@@ -6,7 +6,7 @@ import type { DeviceRoom } from "../../core/mac-capabilities.ts";
 import { pause, waitUntilAnswers } from "../../transports/ready.ts";
 import type { SshTransport } from "../../transports/ssh.ts";
 import type { RunResult, SshAccess } from "../../transports/types.ts";
-import { DEVICE_HOST_EXITS, SLOT_INSTALLER_ENVIRONMENT, claimantInput, keepServerApp, keptAppWords, parseHostStatus, type HostStatus, type ServerApp } from "../tart/device-host.ts";
+import { DEVICE_HOST_EXITS, DEVICE_HOST_HELPER_VERSION, SLOT_INSTALLER_ENVIRONMENT, claimantInput, keepServerApp, keptAppWords, parseHostStatus, type HostStatus, type ServerApp } from "../tart/device-host.ts";
 import { BackendError, type AcquireHooks, type BoxIdentity, type BoxTransports, type DoctorCheck, type Guest, type HeldGuest, type PoolMember, type PowerState } from "../types.ts";
 import { SLOT_KIND, type PoolSlotsConfig, type SshPoolMachine } from "./config.ts";
 import { SLOTS_HELPER_VERSION, fields, slotsBusy, type MachineStatus, type SlotsSummary } from "./protocol.ts";
@@ -183,7 +183,9 @@ export class PoolSlots implements SlotLender {
     if (status.marker === "owner") return `The pool's Mac ${name} is lent whole to a box, so it lends no iOS slot until that box is released.`;
     if (status.marker === "resetting") return `The pool's Mac ${name} is resetting after a box it was lent whole to, so it lends no iOS slot until its reset ends.`;
     if (view.state === "out-of-service") return `The pool's Mac ${name} is out of service: ${view.reason ?? "a reset failed."}`;
-    if (!slotsSetUp(status)) return `The pool's Mac ${name} has no iOS slots set up. Run this ${PRODUCT}'s setup-mac.sh on it, with the whole setup folder and Xcode's iOS platform.`;
+    const summary = slotsSetUp(status);
+    if (!summary) return `The pool's Mac ${name} has no iOS slots set up. Run this ${PRODUCT}'s setup-mac.sh on it, with the whole setup folder and Xcode's iOS platform.`;
+    if (summary.helper < DEVICE_HOST_HELPER_VERSION) return `The pool's Mac ${name} runs iOS slots helper version ${summary.helper}; this ${PRODUCT} needs version ${DEVICE_HOST_HELPER_VERSION}, so it lends no new iOS slot. Copy the whole setup folder to ${name} and run setup/ssh-pool/setup-mac.sh on it with sudo.`;
     return null;
   }
 
@@ -235,6 +237,10 @@ export class PoolSlots implements SlotLender {
         status = await this.#status(view.machine, signal);
       } catch (error) {
         words.push(error instanceof Error ? error.message : String(error));
+        continue;
+      }
+      if (status.helper < DEVICE_HOST_HELPER_VERSION) {
+        words.push(`The pool's Mac ${name} runs iOS slots helper version ${status.helper}; this ${PRODUCT} needs version ${DEVICE_HOST_HELPER_VERSION}, so it lends no new iOS slot. Copy the whole setup folder to ${name} and run setup/ssh-pool/setup-mac.sh on it with sudo.`);
         continue;
       }
       if (heldCount(status)) held = true;
@@ -551,7 +557,7 @@ export class PoolSlots implements SlotLender {
       const name = view.machine.name;
       try {
         if (listsSlots(view.machine)) {
-          if (view.state === "out-of-service") continue;
+          if (view.state === "out-of-service" || summary.helper < DEVICE_HOST_HELPER_VERSION) continue;
           this.#keepAppAside(view.machine);
           const short = summary.ready + summary.making - summary.waiting < summary.ahead;
           if (summary.closedSince === null && !this.#settingsDiffer(summary, view.machine) && !short) continue;
@@ -624,6 +630,13 @@ export class PoolSlots implements SlotLender {
     if (!summary) {
       const why = !status.slots ? "Its iOS slots are not set up" : !status.slots.runtime ? "Its iOS slots have no iOS runtime with a slimming list and seed" : "Its iOS slots are not set up as a kept host";
       return { status: "warn", detail: `${why}, so the Mac lends no ios box.`, fix: setup };
+    }
+    if (summary.helper < DEVICE_HOST_HELPER_VERSION) {
+      return {
+        status: "warn",
+        detail: `Its iOS slots helper is version ${summary.helper}; this ${PRODUCT} needs version ${DEVICE_HOST_HELPER_VERSION}, so the Mac lends no new iOS slot.`,
+        fix: `Copy the whole setup folder to ${name}, then run setup/ssh-pool/setup-mac.sh on it with sudo. If a simulator is running, restart ${name} first, then run setup-mac.sh again.`,
+      };
     }
     const runtime = `iOS ${summary.runtime!.os} (${summary.runtime!.build}), the ${summary.model!.name}, idb_companion ${summary.companion ?? "of unknown version"}`;
     const counts = `${summary.held} held, ${summary.ready} ready, ${summary.making} making, ${summary.sweeping} sweeping, of ${summary.most}`;

@@ -1,7 +1,7 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEVICE_HOST_EXITS } from "../src/backends/tart/device-host.ts";
+import { DEVICE_HOST_EXITS, DEVICE_HOST_HELPER_VERSION } from "../src/backends/tart/device-host.ts";
 import type { Instance } from "../src/backends/namespace/api.ts";
 import { HOST_RECORD_KEY, NamespaceHosts, UNPACK_SETUP, hostSetupScript, namespaceDeviceOffer, namespaceSlotOf, type NamespaceHostRecord, type NamespaceHostsAccess } from "../src/backends/namespace/ios-hosts.ts";
 import type { AcquireHooks, BoxIdentity, Guest } from "../src/backends/types.ts";
@@ -37,6 +37,7 @@ class StubHost {
   promises: string[] = [];
   most = 4;
   generation = 0;
+  helperVersion = DEVICE_HOST_HELPER_VERSION;
   setUp = false;
   setUpFailures = 0;
 
@@ -49,7 +50,7 @@ class StubHost {
   }
 
   status(): string {
-    const lines = [`helper=5`, `boot=b`, `most=${this.most}`, `ahead=1`, `resetting-most=2`, `disk-reserve-gib=20`, `generation=${this.generation}`, `disk=80`, `counted=${this.slots.length}`];
+    const lines = [`helper=${this.helperVersion}`, `boot=b`, `most=${this.most}`, `ahead=1`, `resetting-most=2`, `disk-reserve-gib=20`, `generation=${this.generation}`, `disk=80`, `counted=${this.slots.length}`];
     for (const box of this.promises) lines.push(`promise=${box}\tinst1\t1`);
     for (const slot of this.slots) {
       lines.push(`slot=${slot.id}\tbbd-${slot.id}\t${80000 + Number(slot.id)}\t0\t${20000 + 100 * (Number(slot.id) - 1)}\t${slot.is}\t\t${slot.box ?? ""}\t${slot.madeFor ?? ""}\t1\tiPhone 17\tU-${slot.id}\t1\t1\t0.1\t500\t`);
@@ -419,4 +420,27 @@ test("no host starts while the workspace's Mac is taken, or before a Namespace M
   const unmeasured = harness({ report: null });
   assert.equal(unmeasured.hosts.lends("ios"), false);
   assert.match("words" in (await unmeasured.hosts.offer("ios", null, signal())) ? ((await unmeasured.hosts.offer("ios", null, signal())) as { words: string }).words : "", /has not measured a Namespace Mac yet/);
+});
+
+test("a Namespace host running the previous helper version refuses new iOS slots and warns in doctor while keeping held boxes recoverable and releasable (133)", async () => {
+  const { hosts, host, destroyed } = harness();
+  const promised = await hosts.take(await hosts.offer("ios", null, signal()), box("b1"), signal());
+  await serving(hosts);
+  const slot = await hosts.acquire(box("b1"), promised as Guest, hooks, signal());
+
+  host.helperVersion = DEVICE_HOST_HELPER_VERSION - 1;
+
+  const refused = await hosts.offer("ios", null, signal());
+  assert.equal(refused.tier, "wait");
+  assert.match("words" in refused ? refused.words : "", /The Namespace host runs helper version 7; this BB Box needs version 8, so it lends no new iOS slot\./);
+
+  const check = await hosts.doctor(signal());
+  assert.equal(check.status, "warn");
+  assert.match(check.detail, /runs helper version 7; this BB Box needs version 8, so it lends no new iOS slot\./);
+  assert.match(check.fix ?? "", /Release the boxes on the Namespace host/);
+
+  const held = await hosts.held(signal());
+  assert.deepEqual(held.map((each) => each.owner?.boxId), ["b1"]);
+  await hosts.release(slot, signal());
+  assert.deepEqual(destroyed, ["ns-1"]);
 });

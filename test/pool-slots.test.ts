@@ -1,5 +1,7 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { placementOf, placementWords } from "../src/core/device-host.ts";
 import { poolSlotOf, sweepWords } from "../src/backends/ssh-pool/slots.ts";
@@ -171,5 +173,43 @@ describe("the SSH host pool's Mac lends iOS slots only where it can stream a dev
     const warned = (await refusing.doctor(wait())).checks.find((each) => each.id === "devices.mac-1");
     assert.equal(warned?.status, "warn");
     assert.match(warned!.detail, /It lends no ios slot\.$/);
+  });
+});
+
+describe("a pool Mac running the previous iOS slots helper version (133)", { timeout: 120_000 }, () => {
+  it("refuses to offer new iOS slots and warns in doctor with the setup command while keeping held boxes recoverable and releasable", async () => {
+    const pool = fakePoolMac();
+    const backend = pool.backend();
+    await backend.members(wait());
+    const box = identity("ios");
+    const offer = await backend.slots!.offer("ios", null, wait());
+    assert.equal(offer.tier, "make");
+    const taken = await backend.slots!.take(offer, box, wait());
+    assert.ok(!("lost" in taken));
+    const guest = await backend.acquire(box, taken, recordingHooks().hooks, wait());
+
+    for (const helperPath of [join(pool.mac.root, "../host/device-host"), join(pool.mac.data, "usr/local/libexec/bb-box/device-host")]) {
+      writeFileSync(helperPath, readFileSync(helperPath, "utf8").replace(/^VERSION=8$/m, "VERSION=7"), { mode: 0o755 });
+    }
+
+    const refused = await backend.slots!.offer("ios", null, wait());
+    assert.equal(refused.tier, "wait");
+    assert.match("words" in refused ? refused.words : "", /runs iOS slots helper version 7; this BB Box needs version 8, so it lends no new iOS slot/);
+
+    const check = (await backend.doctor(wait())).checks.find((each) => each.id === "machine.mac-1.slots");
+    assert.equal(check?.status, "warn");
+    assert.match(check?.detail ?? "", /Its iOS slots helper is version 7; this BB Box needs version 8, so the Mac lends no new iOS slot\./);
+    assert.match(check?.fix ?? "", /setup\/ssh-pool\/setup-mac\.sh/);
+
+    const held = await backend.held(wait());
+    assert.deepEqual(held.filter((each) => each.owner).map((each) => [each.ref, each.owner?.boxId]), [[guest.ref, box.boxId]]);
+    assert.equal(await backend.power(guest, wait()), "running");
+    await backend.release(guest, releaseHooks().hooks, wait());
+    assert.equal(await backend.power(guest, wait()), null);
+
+    await backend.slots!.maintain([], wait());
+    assert.equal(pool.mac.run(["close"], "install=test\n").status, 0);
+    await backend.maintain(wait());
+    assert.match(pool.mac.file("/var/db/bb-box/host/closed") ?? "", /^since=/);
   });
 });

@@ -1,6 +1,7 @@
 #!/bin/sh
 set -u
 
+ROOT=
 share=/usr/local/share/bb-box
 devices=$share/ios/devices.tsv
 boot_limit_s=${BOOT_LIMIT_S:-60}
@@ -377,15 +378,26 @@ held_ports_free() {
   echo "nothing listens at 3000, 4200, 5000, 5173, 8000, 8080, 8081 or 19000, on 127.0.0.1 or ::1"
 }
 
-sim_cfprefs_shmem_plist=${SIM_CFPREFS_SHMEM_PLIST:-/Library/LaunchDaemons/app.bb-box.device-host.sim-shmem.plist}
-sim_cfprefs_shmem_name=${SIM_CFPREFS_SHMEM_NAME:-apple.sim.cfprefs.user.daemonv}
-sim_cfprefs_shmem_group=${SIM_CFPREFS_SHMEM_GROUP:-_developer}
+sim_cfprefs_shmem_plist=/Library/LaunchDaemons/app.bb-box.device-host.sim-shmem.plist
+sim_cfprefs_shmem_name=apple.sim.cfprefs.user.daemonv
+sim_cfprefs_shmem_group=_developer
 
 sim_cfprefs_shmem_shared() {
-  [ -s "$sim_cfprefs_shmem_plist" ] || { echo "$sim_cfprefs_shmem_plist is missing"; return 1; }
+  if [ -n "$ROOT" ]; then
+    sim_plist=${SIM_CFPREFS_SHMEM_PLIST:-$ROOT$sim_cfprefs_shmem_plist}
+    sim_name=${SIM_CFPREFS_SHMEM_NAME:-$sim_cfprefs_shmem_name}
+    sim_group=${SIM_CFPREFS_SHMEM_GROUP:-$sim_cfprefs_shmem_group}
+    sim_require_root=0
+  else
+    sim_plist=$sim_cfprefs_shmem_plist
+    sim_name=$sim_cfprefs_shmem_name
+    sim_group=$sim_cfprefs_shmem_group
+    sim_require_root=1
+  fi
+  [ -s "$sim_plist" ] || { echo "$sim_plist is missing"; return 1; }
   python3 -I -c '
 import _posixshmem, errno, grp, os, sys
-name, group_name = sys.argv[1], sys.argv[2]
+name, group_name, require_root = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 try:
     target_gid = grp.getgrnam(group_name).gr_gid
 except KeyError:
@@ -401,12 +413,11 @@ try:
 finally:
     os.close(fd)
 mode = st.st_mode & 0o777
-require_root = name == "apple.sim.cfprefs.user.daemonv"
 if (require_root and st.st_uid != 0) or st.st_gid != target_gid or mode != 0o660 or st.st_size < 16384:
     print(f"{name} is uid {st.st_uid}, gid {st.st_gid}, mode {mode:04o} and {st.st_size} bytes, not root:{group_name} (gid {target_gid}), mode 0660 and at least 16384")
     sys.exit(1)
 print(f"{name} is uid {st.st_uid}, group {group_name}, mode {mode:04o}, {st.st_size} bytes, writable by {group_name}")
-' "$sim_cfprefs_shmem_name" "$sim_cfprefs_shmem_group"
+' "$sim_name" "$sim_group" "$sim_require_root"
 }
 
 check "device-host" sudo -n "$helper" version

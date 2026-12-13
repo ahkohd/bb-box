@@ -65,7 +65,10 @@ test("a slot's device server runs under the host's daemon: delivered, it starts 
   const home = tempDir("slot-home");
   mkdirSync(join(home, ".bb-box/device"), { recursive: true });
   writeFileSync(join(home, ".bb-box/device/host-managed"), "1\n");
-  const keepAlive = spawn("/bin/sh", ["-c", `while :; do /bin/sh -c '${DEVICE_SERVER_WAIT.replaceAll("'", `'\\''`)}'; sleep 1; done`], {
+  const shmemReady = join(home, "sim-shmem.ready");
+  writeFileSync(shmemReady, "unknown\n");
+  const waitScript = DEVICE_SERVER_WAIT.replace("/var/run/bb-box-sim-shmem.ready", shmemReady);
+  const keepAlive = spawn("/bin/sh", ["-c", `while :; do /bin/sh -c '${waitScript.replaceAll("'", `'\\''`)}'; sleep 1; done`], {
     env: { ...process.env, HOME: home },
     stdio: "ignore",
     detached: true,

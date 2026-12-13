@@ -223,7 +223,7 @@ test("check-ios scopes failure tails to XCUITest, caps them at 20 lines, and ver
   const fullCheck = read("check-ios.sh");
   const runnerStart = fullCheck.indexOf('\ncheck "device-host"');
   assert.ok(runnerStart > 0);
-  const library = fullCheck.slice(0, runnerStart).replace(/^share=.*$/m, `share='${share}'`);
+  const library = fullCheck.slice(0, runnerStart).replace(/^ROOT=$/m, `ROOT='${dir}'`).replace(/^share=.*$/m, `share='${share}'`);
   const libPath = join(dir, "check-lib.sh");
   writeFileSync(libPath, `${library}\n`);
 
@@ -403,6 +403,32 @@ test("check-ios scopes failure tails to XCUITest, caps them at 20 lines, and ver
     });
     assert.equal(shmBadGroup.status, 1);
     assert.match(shmBadGroup.stdout, /^simulator preferences shmem FAIL   group no_such_group_bbbox does not exist/);
+
+    const prodDir = join(dir, "prod");
+    const prodBin = join(prodDir, "bin");
+    mkdirSync(prodBin, { recursive: true });
+    const prodPlist = join(prodDir, "sim-shmem.plist");
+    writeFileSync(prodPlist, "<plist/>\n");
+    const stubPython = join(prodBin, "python3");
+    writeFileSync(stubPython, '#!/bin/sh\nprintf "%s\\n" "$4|$5|$6"\n', { mode: 0o755 });
+    const prodLib = join(prodDir, "check-prod-lib.sh");
+    writeFileSync(
+      prodLib,
+      fullCheck
+        .slice(0, runnerStart)
+        .replace(/^sim_cfprefs_shmem_plist=.*$/m, `sim_cfprefs_shmem_plist='${prodPlist}'`),
+    );
+    const prodCheck = spawnSync("/bin/sh", ["-c", `. '${prodLib}'\nsim_cfprefs_shmem_shared`], {
+      encoding: "utf8",
+      env: {
+        PATH: `${prodBin}:/usr/bin:/bin`,
+        SIM_CFPREFS_SHMEM_PLIST: join(prodDir, "attacker.plist"),
+        SIM_CFPREFS_SHMEM_NAME: "attacker-shm",
+        SIM_CFPREFS_SHMEM_GROUP: "attacker-group",
+      },
+    });
+    assert.equal(prodCheck.status, 0, prodCheck.stdout + prodCheck.stderr);
+    assert.equal(prodCheck.stdout, "apple.sim.cfprefs.user.daemonv|_developer|1\n");
   } finally {
     unlinkShm();
     rmSync(dir, { recursive: true, force: true });
