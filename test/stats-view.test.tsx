@@ -250,6 +250,61 @@ test("the table by group gives the same figures for each group, and Group by ask
   expect(screen.getByRole("heading", { name: "By backend" })).toBeTruthy();
 });
 
+test("the Stats view shows iOS and Android in their own chart colours, legend, table and OS filter", async () => {
+  const { asked } = page((ask) =>
+    answer(ask, {
+      choices: {
+        backends: [{ id: "tart-1", label: "Tart on mac1" }],
+        systems: [
+          { id: "android", label: "Android" },
+          { id: "ios", label: "iOS" },
+          { id: "linux", label: "Linux" },
+        ],
+        projects: [],
+      },
+      holders: [
+        holder(
+          "threads",
+          THREAD_TOTALS,
+          [
+            { start: DAYS[0]!, end: DAYS[0]!, totals: totals(), groups: [] },
+            { start: DAYS[1]!, end: DAYS[1]!, totals: totals(), groups: [] },
+            {
+              start: DAYS[2]!,
+              end: DAYS[2]!,
+              totals: totals({ made: 3, boxHours: 4.5 }),
+              groups: [group("linux", "Linux", { made: 1, boxHours: 1.5 }), group("ios", "iOS", { made: 1, boxHours: 2 }), group("android", "Android", { made: 1, boxHours: 1 })],
+            },
+          ],
+          [
+            group("ios", "iOS", { made: 1, boxHours: 2, peak: 1 }),
+            group("linux", "Linux", { made: 1, boxHours: 1.5, peak: 1 }),
+            group("android", "Android", { made: 1, boxHours: 1, peak: 1 }),
+          ],
+        ),
+        holder("machines", totals(), [], []),
+        holder("spares", totals({ peak: null }), [], []),
+      ],
+    }),
+  );
+  const chart = await screen.findByRole("application", { name: "Boxes made, the last 30 days" });
+  const last = document.querySelector('[data-bar="2026-12-10"]')!;
+  expect(Array.from(last.querySelectorAll("[data-part]")).map((part) => [part.getAttribute("data-part"), (part as HTMLElement).style.backgroundColor])).toEqual([
+    ["linux", "var(--chart-cpu)"],
+    ["ios", "var(--chart-memory)"],
+    ["android", "var(--chart-gpu-2)"],
+  ]);
+  const legend = screen.getByRole("list", { name: "OS" });
+  expect(Array.from(legend.querySelectorAll("li")).map((item) => item.textContent)).toEqual(["Linux", "iOS", "Android"]);
+  fireEvent.focus(chart);
+  expect(chart.querySelector("[data-read-out]")!.textContent).toBe("10 December 2026: Linux 1 box, iOS 1 box, Android 1 box. 3 boxes in all.");
+  expect(within(screen.getByRole("table")).getAllByRole("rowheader").map((cell) => cell.textContent)).toEqual(["iOS", "Linux", "Android"]);
+  await choose("OS", "iOS");
+  await waitFor(() => expect(asked.at(-1)).toEqual({ by: "day", group: "os", os: "ios" }));
+  await choose("OS", "Android");
+  await waitFor(() => expect(asked.at(-1)).toEqual({ by: "day", group: "os", os: "android" }));
+});
+
 test("under a table with a Not known row by OS, kind, backend or size, a line says what Not known means, from when counts became complete (#1604)", async () => {
   page((ask) => answer(ask));
   await screen.findByRole("table");

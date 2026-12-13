@@ -17,7 +17,7 @@ import {
   type ObservedState,
   type Power,
 } from "../core/box-log.ts";
-import type { LivesRead, RecordSeen, ReleasedSeen, StatsData } from "../core/box-stats.ts";
+import { withDerivedSystems, type LivesRead, type RecordSeen, type ReleasedSeen, type StatsData } from "../core/box-stats.ts";
 import { SCHEMA, type AttachedFile } from "./attached-files.ts";
 import { BOX_BACKEND_NAMES_MIGRATION, BOX_COST_MIGRATION, BOX_FAILURES_MIGRATION, BOX_MADE_UNDER_MIGRATION, BOX_MONTHS_MIGRATION, BOX_NO_COST_MIGRATION, BOX_STATS_MIGRATION, BOX_TRANSFERS_MIGRATION, BoxStatsTables, SHARED_LIFE_CAP, storedFacts, type BackendInSettings, type WhatBackendsMake } from "./box-stats-store.ts";
 import { PRODUCT } from "../brand.ts";
@@ -550,7 +550,7 @@ export class BoxLogStore implements BoxLog {
 
   statsData(): StatsData {
     if (this.#file.problem) throw new Error(this.#file.problem);
-    return this.#stats.statsData();
+    return withDerivedSystems(this.#stats.statsData());
   }
 
   get timeZone(): string {

@@ -137,3 +137,62 @@ test("bb box stats grouped by OS, kind, backend or size says what Not known mean
   knownLog.record(event("bxnew", Date.parse("2026-12-10T09:00:00Z"), "made", { power: "running", facts: { backend: "fake", kind: "linux", os: "linux", thread: THREAD, project: null, from: "cold" } }));
   assert.doesNotMatch(statsText(await boxStats({ ...sources, boxLog: knownLog }, { since: "all", by: "year", group: "os" })), /"Not known" counts/, "with every OS known, nothing is said");
 });
+
+test("box stats count device kinds as iOS and Android, including older lives and month rows stored as macOS or Linux, without changing stored data", async () => {
+  const now = Date.parse("2026-12-11T12:00:00Z");
+  const { files, db } = stored();
+  const insertLife = db.prepare("INSERT INTO boxlog.box_lives (box, thread, made_at, ready_at, ended_at, ended, seen_at, backend, kind, os, origin, backfilled) VALUES (?, ?, ?, ?, ?, 'released', ?, 'fake', ?, ?, 'cold', 1)");
+  const insertSpan = db.prepare("INSERT INTO boxlog.box_spans (life, started_at, ended_at, thread, running) VALUES ((SELECT id FROM boxlog.box_lives WHERE box = ?), ?, ?, ?, 1)");
+  const recent = Date.parse("2026-12-10T10:00:00Z");
+  insertLife.run("bxoldios", THREAD, recent, recent + 1_000, recent + 2 * HOUR, recent + 2 * HOUR, "ios", "macos");
+  insertSpan.run("bxoldios", recent + 1_000, recent + 2 * HOUR, THREAD);
+  insertLife.run("bxoldandroid", THREAD, recent, recent + 1_000, recent + HOUR, recent + HOUR, "android", "linux");
+  insertSpan.run("bxoldandroid", recent + 1_000, recent + HOUR, THREAD);
+  insertLife.run("bxoldmac", THREAD, recent, recent + 1_000, recent + 3 * HOUR, recent + 3 * HOUR, null, "macos");
+  insertSpan.run("bxoldmac", recent + 1_000, recent + 3 * HOUR, THREAD);
+  insertLife.run("bxlinux", THREAD, recent, recent + 1_000, recent + 4 * HOUR, recent + 4 * HOUR, "linux", "linux");
+  insertSpan.run("bxlinux", recent + 1_000, recent + 4 * HOUR, THREAD);
+  const insertMonth = db.prepare("INSERT INTO boxlog.box_months (month, holder, os, kind, backend, size, project, time_zone, made, box_ms) VALUES ('2025-01', 'threads', ?, ?, 'fake', '', '', 'UTC', ?, ?)");
+  insertMonth.run("macos", "ios", 2, 5 * HOUR);
+  insertMonth.run("linux", "android", 1, 3 * HOUR);
+  insertMonth.run("linux", "", 3, 6 * HOUR);
+
+  const log = new BoxLogStore({ file: files.log, now: () => now, timeZone: () => "UTC" });
+  const sources = { boxLog: log, backends: () => [], projects: async () => [], now: () => now };
+  const grouped = await boxStats(sources, { since: "all", by: "year", group: "os" });
+  assert.deepEqual(grouped.choices.systems, [
+    { id: "android", label: "Android" },
+    { id: "ios", label: "iOS" },
+    { id: "linux", label: "Linux" },
+    { id: "macos", label: "macOS" },
+  ]);
+  const summary = (report: typeof grouped) =>
+    Object.fromEntries((report.holders.find((each) => each.holder === "threads")!.groups ?? []).map((row) => [row.key, { label: row.label, made: row.totals.made, hours: Math.round(row.totals.boxHours) }]));
+  assert.deepEqual(summary(grouped), {
+    android: { label: "Android", made: 2, hours: 4 },
+    ios: { label: "iOS", made: 3, hours: 7 },
+    linux: { label: "Linux", made: 4, hours: 10 },
+    macos: { label: "macOS", made: 1, hours: 3 },
+  });
+  const iosOnly = await boxStats(sources, { since: "all", by: "year", os: "ios" });
+  const androidOnly = await boxStats(sources, { since: "all", by: "year", os: "android" });
+  const macOnly = await boxStats(sources, { since: "all", by: "year", os: "macos" });
+  const linuxOnly = await boxStats(sources, { since: "all", by: "year", os: "linux" });
+  assert.equal(iosOnly.holders.find((each) => each.holder === "threads")!.totals.made, 3);
+  assert.equal(androidOnly.holders.find((each) => each.holder === "threads")!.totals.made, 2);
+  assert.equal(macOnly.holders.find((each) => each.holder === "threads")!.totals.made, 1);
+  assert.equal(linuxOnly.holders.find((each) => each.holder === "threads")!.totals.made, 4);
+  assert.equal((db.prepare("SELECT os FROM boxlog.box_lives WHERE box = 'bxoldios'").get() as { os: string }).os, "macos");
+  assert.equal((db.prepare("SELECT os FROM boxlog.box_lives WHERE box = 'bxoldandroid'").get() as { os: string }).os, "linux");
+  assert.equal((db.prepare("SELECT os FROM boxlog.box_months WHERE month = '2025-01' AND kind = 'ios'").get() as { os: string }).os, "macos");
+});
+
+test("a stored life with a device kind and no OS takes iOS or Android on reconcile", () => {
+  const { files, life } = stored();
+  life.run("bxiosnull", THREAD, "tart", "ios", null);
+  life.run("bxandroidnull", THREAD, "proxmox-qemu", "android", null);
+  const log = new BoxLogStore({ file: files.log, now: () => 1_000 });
+  log.reconcile([], () => [], 1_000, [], whatDriversMake());
+  const byBox = Object.fromEntries(log.lives(0, ALL_TIME).lives.map((each) => [each.box, [each.kind, each.os]]));
+  assert.deepEqual(byBox, { bxiosnull: ["ios", "ios"], bxandroidnull: ["android", "android"] });
+});

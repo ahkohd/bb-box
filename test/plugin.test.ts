@@ -9418,6 +9418,76 @@ test("the sweep gives a stored life with no OS the one OS its backend's driver m
   assert.equal(life()?.kind, null, "the fake driver makes two kinds, so the kind stays unknown");
 });
 
+test("bb box stats count ios and android boxes as iOS and Android, including older boxes stored as macOS or Linux, and filter by --os ios and --os android", async (t) => {
+  const iosOffer = testDeviceOffer("ios");
+  const androidOffer = testDeviceOffer("android");
+  const macosKind: BoxKind = { ...FAKE_KINDS[0]!, id: "macos", label: "macOS", capabilities: { ...FAKE_KINDS[0]!.capabilities, os: "macos" } };
+  const iosKind: BoxKind = { ...FAKE_KINDS[0]!, id: "ios", label: "iOS Simulator", capabilities: { ...FAKE_KINDS[0]!.capabilities, os: "macos", displays: [DEVICE_DISPLAY], device: iosOffer as never } };
+  const androidKind: BoxKind = { ...FAKE_KINDS[0]!, id: "android", label: "Android emulator", capabilities: { ...FAKE_KINDS[0]!.capabilities, os: "linux", displays: [DEVICE_DISPLAY], device: androidOffer as never } };
+  const linuxDeviceKind: BoxKind = { ...FAKE_KINDS[1]!, id: "linux-desktop", label: "Linux desktop", capabilities: { ...FAKE_KINDS[1]!.capabilities, os: "linux", device: androidOffer as never } };
+  const { harness, app, tool } = await start(undefined, { kinds: [FAKE_KINDS[0]!, linuxDeviceKind, macosKind, iosKind, androidKind] });
+  t.after(() => harness.lifecycle.dispose());
+
+  for (const kind of ["linux", "linux-desktop", "macos", "ios", "android"]) {
+    const res = await tool("box_acquire", { kind });
+    assert.ok(!isError(res), text(res));
+  }
+  const acquired = await app.boxes.list(THREAD);
+  assert.equal(acquired.length, 5);
+
+  const past = Date.now() - 120_000;
+  app.boxLog.record({ box: "bxoldios", thread: THREAD, name: "old-ios", at: past, kind: "made", by: { is: "command" }, power: "running", facts: { backend: "fake", kind: "ios", os: "macos", thread: THREAD, project: PROJECT, from: "cold" } });
+  app.boxLog.record({ box: "bxoldios", thread: THREAD, name: "old-ios", at: past + 60_000, kind: "released", by: { is: "command" }, power: "none" });
+  app.boxLog.record({ box: "bxoldandroid", thread: THREAD, name: "old-android", at: past, kind: "made", by: { is: "command" }, power: "running", facts: { backend: "fake", kind: "android", os: "linux", thread: THREAD, project: PROJECT, from: "cold" } });
+  app.boxLog.record({ box: "bxoldandroid", thread: THREAD, name: "old-android", at: past + 60_000, kind: "released", by: { is: "command" }, power: "none" });
+  app.boxLog.record({ box: "bxoldmac", thread: THREAD, name: "old-mac", at: past, kind: "made", by: { is: "command" }, power: "running", facts: { backend: "fake", os: "macos", thread: THREAD, project: PROJECT, from: "cold" } });
+  app.boxLog.record({ box: "bxoldmac", thread: THREAD, name: "old-mac", at: past + 60_000, kind: "released", by: { is: "command" }, power: "none" });
+
+  const grouped = JSON.parse((await harness.behavior.runCli(["stats", "--json", "--by", "month", "--group", "os"])).stdout ?? "{}") as {
+    choices: { systems: { id: string; label: string }[] };
+    holders: { holder: string; groups: { key: string; label: string; totals: { made: number } }[] }[];
+  };
+  assert.deepEqual(grouped.choices.systems, [
+    { id: "android", label: "Android" },
+    { id: "ios", label: "iOS" },
+    { id: "linux", label: "Linux" },
+    { id: "macos", label: "macOS" },
+  ]);
+  const counts = Object.fromEntries(grouped.holders[0]!.groups.map((each) => [each.key, [each.label, each.totals.made]]));
+  assert.deepEqual(counts, {
+    android: ["Android", 2],
+    ios: ["iOS", 2],
+    linux: ["Linux", 2],
+    macos: ["macOS", 2],
+  });
+
+  const textGrouped = (await harness.behavior.runCli(["stats", "--by", "month", "--group", "os"])).stdout ?? "";
+  assert.match(textGrouped, /^ {2}iOS +2 /m);
+  assert.match(textGrouped, /^ {2}Android +2 /m);
+
+  const iosFiltered = JSON.parse((await harness.behavior.runCli(["stats", "--json", "--os", "ios"])).stdout ?? "{}") as {
+    filters: { os: string };
+    filterLabels: { os: string };
+    holders: { totals: { made: number } }[];
+  };
+  assert.deepEqual([iosFiltered.filters.os, iosFiltered.filterLabels.os, iosFiltered.holders[0]!.totals.made], ["ios", "iOS", 2]);
+
+  const androidFiltered = JSON.parse((await harness.behavior.runCli(["stats", "--json", "--os", "android"])).stdout ?? "{}") as {
+    filters: { os: string };
+    filterLabels: { os: string };
+    holders: { totals: { made: number } }[];
+  };
+  assert.deepEqual([androidFiltered.filters.os, androidFiltered.filterLabels.os, androidFiltered.holders[0]!.totals.made], ["android", "Android", 2]);
+
+  const macFiltered = JSON.parse((await harness.behavior.runCli(["stats", "--json", "--os", "macos"])).stdout ?? "{}") as { holders: { totals: { made: number } }[] };
+  const linuxFiltered = JSON.parse((await harness.behavior.runCli(["stats", "--json", "--os", "linux"])).stdout ?? "{}") as { holders: { totals: { made: number } }[] };
+  assert.equal(macFiltered.holders[0]!.totals.made, 2);
+  assert.equal(linuxFiltered.holders[0]!.totals.made, 2);
+
+  const oldLives = Object.fromEntries(app.boxLog.lives(0, Number.MAX_SAFE_INTEGER).lives.filter((each) => each.box === "bxoldios" || each.box === "bxoldandroid").map((each) => [each.box, each.os]));
+  assert.deepEqual(oldLives, { bxoldios: "macos", bxoldandroid: "linux" });
+});
+
 test("box stats name a removed backend whose ID is its type by the name its boxes carried, not its driver's name, once no backend of its type is in settings, and one whose boxes carried no name by its driver's name (#1584)", async (t) => {
   const another = { ...fakeDriver(tempDir("another-fake"), { backend: null }), type: "another-fake", earlier: undefined };
   const { harness, app } = await start(undefined, { drivers: [another] });
