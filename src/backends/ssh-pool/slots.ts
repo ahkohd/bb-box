@@ -138,7 +138,7 @@ function olderHelperRefusal(name: string, version: number): string {
 }
 
 function shmemNotReadyRefusal(name: string): string {
-  return `The pool's Mac ${name}'s simulator preferences shared memory is not ready for this boot, so it lends no new ios or shared macos slot.`;
+  return `The simulator preferences shared memory on the pool's Mac ${name} is not ready for this boot, so it lends no new ios or shared macos slot.`;
 }
 
 export class PoolSlots implements SlotLender {
@@ -570,13 +570,17 @@ export class PoolSlots implements SlotLender {
       const name = view.machine.name;
       try {
         if (listsSlots(view.machine)) {
-          if (view.state === "out-of-service" || summary.helper < DEVICE_HOST_HELPER_VERSION || !summary.simShmemReady) continue;
-          this.#keepAppAside(view.machine);
+          if (view.state === "out-of-service" || summary.helper < DEVICE_HOST_HELPER_VERSION) continue;
+          if (!summary.simShmemReady && summary.closedSince === null) continue;
+          if (summary.simShmemReady) this.#keepAppAside(view.machine);
           const short = summary.ready + summary.making - summary.waiting < summary.ahead;
           if (summary.closedSince === null && !this.#settingsDiffer(summary, view.machine) && !short) continue;
           const opened = await this.#open(view.machine, signal);
           if (opened.exitCode !== DEVICE_HOST_EXITS.done && opened.exitCode !== DEVICE_HOST_EXITS.deleting) this.#access.log(`The pool's Mac ${name} did not open its iOS slots: ${said(opened)}`);
-          else if (summary.closedSince !== null && opened.exitCode === DEVICE_HOST_EXITS.done) this.#access.log(`The pool's Mac ${name} lends iOS slots again, as it is not lent whole.`);
+          else if (summary.closedSince !== null && opened.exitCode === DEVICE_HOST_EXITS.done) {
+            this.#keepAppAside(view.machine);
+            this.#access.log(`The pool's Mac ${name} lends iOS slots again, as it is not lent whole.`);
+          }
         } else if (summary.closedSince === null && slotsBusy(summary) === 0) {
           const closed = await this.#access.helper(view.machine, ["slot", "close"], `install=${this.#access.installId}\n`, QUICK_MS, signal);
           if (closed.exitCode === DEVICE_HOST_EXITS.done) this.#access.log(`The pool's Mac ${name} lends no iOS slot now, as its line does not list ios.`);

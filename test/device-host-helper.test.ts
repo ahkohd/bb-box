@@ -5,6 +5,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
 import { join } from "node:path";
 import { test } from "node:test";
 import { DEVICE_HOST_EXITS, HELD_PORTS, parseHostStatus, slotDaemonKeptByHost } from "../src/backends/tart/device-host.ts";
+import { adviceIn } from "../src/core/advice.ts";
 import { MAKING_STEPS, RESETTING_STEPS, slotPorts, slotUid, slotUser, type SlotName } from "../src/core/device-host.ts";
 import type { CommandTransport, RunOptions } from "../src/transports/types.ts";
 import { fakeDeviceHost, LIST, RUNTIME, type FakeDeviceHost } from "./fake-device-host.ts";
@@ -872,7 +873,7 @@ test("BB Box reads the helper's status whole: settings, promises, every slot, a 
   assert.deepEqual(
     { ...status, boot: "", promises: status.promises.map((promise) => promise.box), claims: status.claims.map((claim) => [claim.slot, claim.box]), slots: status.slots.map((slot) => [slot.id, slot.is, slot.box, slot.portBase, slot.booted, slot.daemonsLoaded]), sweeps: status.sweeps.map((sweep) => [sweep.uid, sweep.uidsInPass]) },
     {
-      helper: 8, boot: "", simShmemReady: true, deletingSince: null, kept: false, closedSince: null, most: 4, ahead: 0, resettingMost: 4, diskReserveGiB: 10, generation: 2, cores: 8, memoryMiB: 16384, diskGiB: 100, memoryFreePercent: 60, bbApp: null, bbAppKept: false,
+      helper: 8, boot: "", uptimeSeconds: null, simShmemReady: true, deletingSince: null, kept: false, closedSince: null, most: 4, ahead: 0, resettingMost: 4, diskReserveGiB: 10, generation: 2, cores: 8, memoryMiB: 16384, diskGiB: 100, memoryFreePercent: 60, bbApp: null, bbAppKept: false,
       runtime: RUNTIME, model: "iPhone 18 Pro", counted: 1, promises: ["box_p"], claims: [["1", "box_a"]], slots: [["1", "held", "box_a", 20000, true, true]], secondDevices: [], deviceWords: [], sweeping: 0, sweeps: [[80002, 1]],
     },
   );
@@ -1390,7 +1391,7 @@ test("install, init, open, carry, make, warm and ios claim all prepare shmem and
     assert.match(failedWarm.stderr, /mode 0644/);
     const failedClaim = runWithShm(carrier, ["claim", "i1"], CLAIM("box_ios", "ios"));
     assert.equal(failedClaim.status, 1);
-    assert.match(failedClaim.stderr, /mode 0644/);
+    assert.match(failedClaim.stderr, /simulator preferences shared memory on this host is not ready for this boot/);
     assert.equal(carrier.slot("i1")?.is, "ready");
     const failedMake = runWithShm(carrier, ["make"], "install=inst_a\n");
     assert.equal(failedMake.status, 1);
@@ -1398,7 +1399,10 @@ test("install, init, open, carry, make, warm and ios claim all prepare shmem and
     assert.deepEqual(shm.statShm(), { mode: 0o644, size: 16384, firstByte: 14 });
 
     const macosClaim = runWithShm(carrier, ["claim", "i2"], CLAIM("box_mac", "macos"));
-    assert.equal(macosClaim.status, 0, macosClaim.stderr);
+    assert.equal(macosClaim.status, 1);
+    assert.match(macosClaim.stderr, /simulator preferences shared memory on this host is not ready for this boot/);
+    assert.equal(carrier.slot("i2")?.is, "ready");
+    assert.equal(carrier.file(`${HOST}/slots/i2/claim`), null);
 
     writeFileSync(join(carrier.state, "processes"), "");
     shm.createShm(0o644, 16384, 15);
@@ -1729,6 +1733,162 @@ test("summary and status report sim_shmem_ready from both the current boot marke
     assert.equal(host.file("/var/run/bb-box-sim-shmem.ready"), null);
     assert.equal(summaryReady(), "0");
     assert.equal(statusReady(), false);
+  } finally {
+    shm.unlinkShm();
+  }
+});
+
+test("install waits for an in-flight slot make and rewrites its installed plist after the worker finishes its daemon step", async () => {
+  const host = quiet();
+  assert.equal(internal(host, ["eval", 'lock_host 60; echo 1 | put "$HOST/generation"; new_slot 1 0 "" host ""']).status, 0);
+  const label = "app.bb-box.device.bbd-1";
+  const slotDir = join(host.root, HOST, "slots/1");
+  const installedPlist = join(host.root, "Library/LaunchDaemons", `${label}.plist`);
+  const oldPlist = `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict>\n  <key>Label</key><string>${label}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>/bin/sh</string>\n    <string>-c</string>\n    <string>exec /bin/sh "$HOME/.bb-box/device/current/src/device/bb-box-device.sh" serve</string>\n  </array>\n</dict>\n</plist>\n`;
+  const workerScript = [
+    'use Fcntl ":flock";',
+    '$| = 1;',
+    'my ($lock, $host_lock, $state, $slot_plist, $installed, $loaded, $content) = @ARGV;',
+    'open(my $f, ">>", $lock) or die $!;',
+    'flock($f, LOCK_EX) or die $!;',
+    'print "locked\\n";',
+    'scalar <STDIN>;',
+    'for my $path ($slot_plist, $installed) { open(my $out, ">", $path) or die $!; print {$out} $content; close $out; }',
+    'open(my $l, ">", $loaded) or die $!; close $l;',
+    'open(my $h, ">>", $host_lock) or die $!;',
+    'flock($h, LOCK_EX) or die $!;',
+    'open(my $s, ">", $state) or die $!; print {$s} "is=ready\\nsince=1\\n"; close $s;',
+    'close $h;',
+    'close $f;',
+  ].join("\n");
+  mkdirSync(join(slotDir, "daemons"), { recursive: true });
+  mkdirSync(join(host.root, "Library/LaunchDaemons"), { recursive: true });
+  const worker = spawn(
+    "perl",
+    ["-e", workerScript, join(slotDir, "lock"), join(host.root, HOST, "lock"), join(slotDir, "state"), join(slotDir, "daemons", `${label}.plist`), installedPlist, join(slotDir, "loaded"), oldPlist],
+    { stdio: ["pipe", "pipe", "inherit"] },
+  );
+  let install: ReturnType<typeof spawn> | null = null;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      worker.stdout!.on("data", (chunk) => {
+        if (String(chunk).includes("locked")) resolve();
+      });
+      worker.on("exit", (code) => reject(new Error(`worker exited early: ${code}`)));
+    });
+
+    install = spawn("/bin/sh", [join(host.root, "../host/device-host"), "install"], { env: { ...host.env }, stdio: ["ignore", "pipe", "pipe"] });
+    let installOut = "";
+    let installErr = "";
+    let installExited = false;
+    install.stdout!.on("data", (chunk) => (installOut += String(chunk)));
+    install.stderr!.on("data", (chunk) => (installErr += String(chunk)));
+    const installDone = new Promise<number | null>((resolve) => {
+      install!.on("exit", (code) => {
+        installExited = true;
+        resolve(code);
+      });
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(installExited, false, "install waits while the worker holds the making slot's lock");
+
+    worker.stdin!.end();
+    assert.equal(await new Promise<number | null>((resolve) => worker.on("exit", resolve)), 0);
+    assert.equal(await installDone, 0, `${installOut}\n${installErr}`);
+    assert.equal(host.slot("1")?.is, "ready");
+    assert.match(host.file(`${HOST}/slots/1/daemons/${label}.plist`) ?? "", /bb-box-sim-shmem\.ready/);
+    assert.match(host.file(`/Library/LaunchDaemons/${label}.plist`) ?? "", /bb-box-sim-shmem\.ready/);
+  } finally {
+    worker.stdin?.end();
+    if (worker.exitCode === null) worker.kill();
+    if (install && install.exitCode === null) install.kill();
+  }
+});
+
+test("a macos claim racing install removes loaded and never gets its device plist written back", async () => {
+  const host = quiet();
+  const slot = made(host).get("slot")!;
+  const label = `app.bb-box.device.bbd-${slot}`;
+  const slotDir = join(host.root, HOST, "slots", slot);
+  const oldPlist = `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict>\n  <key>Label</key><string>${label}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>/bin/sh</string>\n    <string>-c</string>\n    <string>exec /bin/sh "$HOME/.bb-box/device/current/src/device/bb-box-device.sh" serve</string>\n  </array>\n</dict>\n</plist>\n`;
+  writeFileSync(join(slotDir, "daemons", `${label}.plist`), oldPlist);
+  writeFileSync(join(host.root, "Library/LaunchDaemons", `${label}.plist`), oldPlist);
+
+  assert.equal(internal(host, ["eval", 'lock_host 60; echo 2 | put "$HOST/generation"; new_slot 2 1 "" host ""']).status, 0);
+  const makingDir = join(host.root, HOST, "slots/2");
+  const holder = spawn(
+    "perl",
+    ["-e", 'use Fcntl ":flock"; $| = 1; open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; print "locked\\n"; <STDIN>;', join(makingDir, "lock")],
+    { stdio: ["pipe", "pipe", "inherit"] },
+  );
+  let install: ReturnType<typeof spawn> | null = null;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      holder.stdout!.on("data", (chunk) => {
+        if (String(chunk).includes("locked")) resolve();
+      });
+      holder.on("exit", (code) => reject(new Error(`holder exited early: ${code}`)));
+    });
+
+    install = spawn("/bin/sh", [join(host.root, "../host/device-host"), "install"], { env: { ...host.env }, stdio: ["ignore", "pipe", "pipe"] });
+    let installErr = "";
+    install.stderr!.on("data", (chunk) => (installErr += String(chunk)));
+    const installDone = new Promise<number | null>((resolve) => install!.on("exit", resolve));
+    await host.until("install waits on making slot after first pass", () => (host.file(`${HOST}/slots/${slot}/daemons/${label}.plist`) ?? "").includes("bb-box-sim-shmem.ready"));
+
+    const claimed = host.run(["claim", slot], CLAIM("box_mac", "macos"));
+    assert.equal(claimed.status, 0, claimed.stderr);
+    assert.equal(host.file(`${HOST}/slots/${slot}/loaded`), null);
+    assert.equal(host.slot(slot)?.loaded, false);
+    assert.equal(host.file(`${HOST}/slots/${slot}/daemons/${label}.plist`), null);
+    assert.equal(host.file(`/Library/LaunchDaemons/${label}.plist`), null);
+
+    assert.equal(internal(host, ["eval", 'lock_host 60; set_state 2 is=ready; unlock_host']).status, 0);
+    holder.stdin!.end();
+    assert.equal(await installDone, 0, installErr);
+    assert.equal(host.file(`${HOST}/slots/${slot}/daemons/${label}.plist`), null);
+    assert.equal(host.file(`/Library/LaunchDaemons/${label}.plist`), null);
+  } finally {
+    holder.stdin?.end();
+    if (holder.exitCode === null) holder.kill();
+    if (install && install.exitCode === null) install.kill();
+  }
+});
+
+test("direct macos and ios claims against an open host with a ready spare and a wrong live shmem object fail with facts only and leave the spare ready", () => {
+  const name = `bbdh-${process.pid % 100000}-7`;
+  const shm = shmHelpers(name);
+  const host = fakeDeviceHost();
+  const runWithShm = (args: readonly string[], input = "") =>
+    spawnSync("/bin/sh", [join(host.root, "../host/device-host"), ...args], {
+      input,
+      encoding: "utf8",
+      env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: name },
+      timeout: 60_000,
+    });
+
+  try {
+    assert.equal(runWithShm(["init"], "kept=yes\nmost=4\nahead=0\n").status, 0);
+    assert.equal(runWithShm(["open"], "install=inst_a\nmost=4\nahead=0\n").status, 0);
+    const macSpare = answer(runWithShm(["make"], "install=inst_a\n").stdout).get("slot")!;
+    const iosSpare = answer(runWithShm(["make"], "install=inst_a\n").stdout).get("slot")!;
+    assert.equal(answer(runWithShm(["summary"]).stdout).get("sim_shmem_ready"), "1");
+
+    shm.createShm(0o644, 16384, 42);
+    assert.equal(answer(runWithShm(["summary"]).stdout).get("sim_shmem_ready"), "0");
+
+    for (const [slot, kind, box] of [
+      [macSpare, "macos", "box_mac"],
+      [iosSpare, "ios", "box_ios"],
+    ] as const) {
+      const refused = runWithShm(["claim", slot], CLAIM(box, kind));
+      assert.equal(refused.status, 1, `${kind} claim must fail`);
+      assert.match(refused.stderr, /simulator preferences shared memory on this host is not ready for this boot/);
+      assert.deepEqual(adviceIn(refused.stderr), [], `facts only on stderr: ${refused.stderr}`);
+      assert.equal(host.slot(slot)?.is, "ready");
+      assert.equal(host.file(`${HOST}/slots/${slot}/claim`), null);
+    }
   } finally {
     shm.unlinkShm();
   }

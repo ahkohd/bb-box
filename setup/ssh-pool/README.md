@@ -629,10 +629,14 @@ starting, which a pool cannot do.
   2. Restart the Mac so `app.bb-box.device-host.sim-shmem` prepares
      `apple.sim.cfprefs.user.daemonv` before any simulator starts.
   3. Run `setup-mac.sh` (with its original arguments) or `mac-ios.sh` again to
-     finish the setup.
-  From the bb-box update until those steps finish, the Mac lends no new `ios`
-  or shared `macos` box; boxes already held on it keep working and can still be
-  released.
+     finish the update (checking the admin account's shared memory access and
+     rewriting any slot made during the first run).
+  From the bb-box update until the Mac reports helper version 8 and ready
+  shared memory for the current boot (after the restart, once
+  `app.bb-box.device-host.sim-shmem` runs), the Mac lends no new `ios` or
+  shared `macos` box; boxes already held on it keep working and can still be
+  released. Lending resumes once the Mac reports ready for this boot, and the
+  second run finishes the update.
 - On a Mac, update Xcode by hand, from the App Store or Apple's developer
   site, then run `setup-mac.sh` again. It accepts the new licence, runs the
   first launch and notes the new runtimes. Until then, the kinds the Mac

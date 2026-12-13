@@ -236,7 +236,7 @@ through sudo as the image's user. Input is one `name=value` a line on stdin.
 | `resume` | carries on every slot whose step was cut short, and the sweep queue. Run at every boot by the helper's own daemon, on a host that has run `init`; in any other VM that daemon's `run` returns at once |
 | `carry` | the image build's: makes the carried slots `i1` and `i2`, their devices shut down and their daemons written but not loaded |
 | `install` | writes the helper's daemon, `app.bb-box.device-host`, the held ports' daemon, `app.bb-box.device-host.ports`, and the simulator preferences shared memory boot daemon, `app.bb-box.device-host.sim-shmem`, and rewrites every existing iOS slot's device daemon plist (in the slot's `daemons` folder and, if loaded, `/Library/LaunchDaemons`) without restarting it. It loads `app.bb-box.device-host.sim-shmem` and prepares `apple.sim.cfprefs.user.daemonv` everywhere; it loads the other two only on a host that has run `init`, and takes them out of launchd elsewhere, so a dedicated box from the image keeps the common dev ports free |
-| `sim-shmem` | prepares `apple.sim.cfprefs.user.daemonv` owned by `root`, group `_developer`, mode 0660, 16384 bytes under `/var/db/bb-box/host/sim-shmem.lock` and writes the boot session UUID to `/var/run/bb-box-sim-shmem.ready`; replaces an existing object with wrong ownership, mode or size only while no `launchd_sim` runs, and exits 1 if any running simulator holds one. Run at boot by `app.bb-box.device-host.sim-shmem` (logging errors to `/var/log/bb-box-device-host.log`), and before `install`, `init`, `open`, `carry`, `claim` (for `ios`), `make` and `warm` |
+| `sim-shmem` | prepares `apple.sim.cfprefs.user.daemonv` owned by `root`, group `_developer`, mode 0660, 16384 bytes under `/var/db/bb-box/host/sim-shmem.lock` and writes the boot session UUID to `/var/run/bb-box-sim-shmem.ready`; replaces an existing object with wrong ownership, mode or size only while no `launchd_sim` runs, and exits 1 if any running simulator holds one. Run at boot by `app.bb-box.device-host.sim-shmem` (logging errors to `/var/log/bb-box-device-host.log`), and before `install`, `init`, `open`, `carry`, `make`, `warm` and `ios` `lend`; `claim` refuses both `ios` and `macos` when `sim_shmem_ready` is 0 |
 
 Exit codes: 0 done; 1 failed, with words; 2 usage; 3 lost a race, ask
 again; 4 not this box's; 5 no room; 6 the slot is not ready; 7 the host is
@@ -282,8 +282,10 @@ slots, so it does not close.
   image and also receive the current helper when BB Box starts them (`init`);
   an already-serving Tart host on an older helper, or whose shared memory is
   not ready for the current boot, stops lending new `ios` and shared `macos`
-  slots while its held boxes stay reachable and releasable, and is deleted
-  once empty so a fresh host starts. Pool Macs pick up version 8 when an
+  slots while its held boxes stay reachable and releasable; BB Box deletes it
+  when its last box is released, or, for a host that never held a box and has
+  no promises or boxes being made for it, at BB Box's upkeep once any handover
+  window ends (`vacate`), so a fresh host starts. Pool Macs pick up version 8 when an
   operator reruns `setup-mac.sh` with its original arguments (or `mac-ios.sh`,
   which touches no key; a Mac with open slots normally needs a run, a restart,
   and a second run). Namespace hosts receive the current setup archive each

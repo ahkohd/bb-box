@@ -51,6 +51,7 @@ SECOND_DEVICE_MOST_S=600
 WATCH_EVERY_S=5
 STEP_TRIES=2
 CLAIM_WARM_WAIT_S=300
+INSTALL_MAKE_WAIT_S=120
 SWEEPS_KEPT=20
 KEYBOARD_DEFAULTS="com.apple.keyboard.preferences:KeyboardAutocorrection:NO com.apple.keyboard.preferences:KeyboardPeriodShortcut:NO
 com.apple.keyboard.preferences:SmartTyping:NO com.apple.keyboard.predictive:KeyboardPrediction:NO
@@ -635,22 +636,79 @@ install_daemon_plist() {
   mkdir -p "$DAEMONS" && cp "$plist" "$installed.new.$$" && chown root:wheel "$installed.new.$$" && chmod 644 "$installed.new.$$" && mv -f "$installed.new.$$" "$installed"
 }
 
+plist_has_shmem_wait() {
+  [ -f "$1" ] && grep -qF 'bb-box-sim-shmem.ready' "$1"
+}
+
+slot_needs_device_daemon_rewrite() {
+  id=$1
+  user=$(slot_user "$id")
+  label=$DEVICE_LABEL.$user
+  plist=$(slot_dir "$id")/daemons/$label.plist
+  installed=$DAEMONS/$label.plist
+  [ -f "$plist" ] || [ -f "$installed" ] || [ -e "$(slot_dir "$id")/loaded" ] || return 1
+  ! plist_has_shmem_wait "$plist" && return 0
+  if [ -e "$(slot_dir "$id")/loaded" ] || [ -f "$installed" ]; then
+    ! plist_has_shmem_wait "$installed" && return 0
+  fi
+  return 1
+}
+
+rewrite_slot_device_daemon() {
+  id=$1
+  case $(state "$id" is) in ready | held) ;; *) return 0 ;; esac
+  [ "$(state "$id" kind)" = macos ] && return 0
+  number "$(fact "$id" place)" || return 0
+  user=$(slot_user "$id")
+  label=$DEVICE_LABEL.$user
+  plist=$(slot_dir "$id")/daemons/$label.plist
+  [ -f "$plist" ] || [ -f "$DAEMONS/$label.plist" ] || [ -e "$(slot_dir "$id")/loaded" ] || return 0
+  write_device_daemon "$id" || return 1
+  if [ -e "$(slot_dir "$id")/loaded" ] || [ -f "$DAEMONS/$label.plist" ]; then
+    install_daemon_plist "$plist" || return 1
+  fi
+}
+
+wait_for_making_slots() {
+  deadline=$(($(now) + INSTALL_MAKE_WAIT_S))
+  while :; do
+    waited=0
+    for id in $(slot_ids); do
+      [ "$(state "$id" is)" = making ] || continue
+      lock=$(slot_dir "$id")/lock
+      held_elsewhere "$lock" || continue
+      left=$((deadline - $(now)))
+      [ "$left" -gt 0 ] || return 0
+      waited=1
+      if take_lock 8 "$lock" "$left"; then
+        exec 8>&-
+      else
+        exec 8>&-
+        return 0
+      fi
+    done
+    [ "$waited" = 1 ] || return 0
+    [ "$(now)" -lt "$deadline" ] || return 0
+  done
+}
+
 rewrite_slot_device_daemons() {
   lock_host 60
   for id in $(slot_ids); do
-    case $(state "$id" is) in ready | held) ;; *) continue ;; esac
-    [ "$(state "$id" kind)" = macos ] && continue
-    number "$(fact "$id" place)" || continue
-    user=$(slot_user "$id")
-    label=$DEVICE_LABEL.$user
-    plist=$(slot_dir "$id")/daemons/$label.plist
-    [ -f "$plist" ] || [ -f "$DAEMONS/$label.plist" ] || [ -e "$(slot_dir "$id")/loaded" ] || continue
-    write_device_daemon "$id" || { unlock_host; return 1; }
-    if [ -e "$(slot_dir "$id")/loaded" ] || [ -f "$DAEMONS/$label.plist" ]; then
-      install_daemon_plist "$plist" || { unlock_host; return 1; }
-    fi
+    rewrite_slot_device_daemon "$id" || { unlock_host; return 1; }
   done
   unlock_host
+  wait_for_making_slots
+  for id in $(slot_ids); do
+    case $(state "$id" is) in ready | held) ;; *) continue ;; esac
+    [ "$(state "$id" kind)" = macos ] && continue
+    lock=$(slot_dir "$id")/lock
+    if held_elsewhere "$lock" || slot_needs_device_daemon_rewrite "$id"; then
+      take_lock 8 "$lock" 60 || { exec 8>&-; return 1; }
+      rewrite_slot_device_daemon "$id" || { exec 8>&-; return 1; }
+      exec 8>&-
+    fi
+  done
 }
 
 load_daemon() {
@@ -1300,7 +1358,7 @@ lend() {
     chmod 700 "$home/.ssh" && chmod 600 "$home/.ssh/authorized_keys" && chown -R "$uid:20" "$home/.ssh" || return 1
   if [ "$kind" = macos ]; then
     unload_daemon "$DEVICE_LABEL.$user"
-    rm -f "$(slot_dir "$id")/daemons/$DEVICE_LABEL.$user.plist"
+    rm -f "$(slot_dir "$id")/daemons/$DEVICE_LABEL.$user.plist" "$(slot_dir "$id")/loaded"
     simctl "$user" shutdown all >/dev/null 2>&1
     simctl "$user" delete all >/dev/null 2>&1 || return 1
     rm -f "$(slot_dir "$id")/device"
@@ -1330,13 +1388,13 @@ claim() {
     *) quit 2 "The claim needs key=, an OpenSSH public key." ;;
   esac
   case ${kind:-ios} in ios | macos) kind=${kind:-ios} ;; *) quit 2 "A slot lends kind ios or macos, not $kind." ;; esac
-  [ "$kind" = macos ] || ensure_sim_cfprefs_shmem || fail "Could not prepare the simulator preferences shared memory."
   dir=$(slot_dir "$id")
   lock_host 30
   refuse_if_deleting
   [ -f "$dir/slot" ] || quit "$EXIT_LOST" "This host has no slot $id; ask again."
   is=$(state "$id" is)
   [ "$is" = ready ] || quit "$EXIT_NOT_READY" "Slot $id is $is, not ready."
+  sim_shmem_ready || fail "The simulator preferences shared memory on this host is not ready for this boot, so it lends no slot."
   printf 'install=%s\nbox=%s\nthread=%s\nname=%s\nkind=%s\ncreated=%s\nclaimed=%s\n' "$install" "$box" "$thread" "$name" "$kind" "$created" "$(now)" >"$dir/claim.new.$$"
   if ! ln "$dir/claim.new.$$" "$dir/claim" 2>/dev/null; then
     rm -f "$dir/claim.new.$$"
@@ -1754,10 +1812,19 @@ memory_by_uid() {
   fi
 }
 
+uptime_seconds() {
+  booted=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*sec = \([0-9][0-9]*\).*/\1/p')
+  number "$booted" || return 0
+  since_boot=$(($(now) - booted))
+  [ "$since_boot" -ge 0 ] && echo "$since_boot"
+}
+
 status() {
   [ $# -eq 0 ] || quit 2 "usage: device-host status"
   echo "helper=$VERSION"
   echo "boot=$(boot_id)"
+  up_s=$(uptime_seconds)
+  [ -z "$up_s" ] || echo "uptime=$up_s"
   if sim_shmem_ready; then echo sim_shmem_ready=1; else echo sim_shmem_ready=0; fi
   if deleting; then echo "deleting=$(field "$HOST/deleting" since)"; else echo deleting=; fi
   if kept_host; then echo kept=1; else echo kept=0; fi

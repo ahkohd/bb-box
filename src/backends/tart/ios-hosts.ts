@@ -39,6 +39,7 @@ const APP_TRIED_AGAIN_MS = 30 * 60_000;
 const APP_INSTALL_MS = 5 * 60_000;
 const SERVER_APP_REUSED_MS = 2 * 60_000;
 export const DOCTOR_HOST_MS = 15_000;
+const SHMEM_BOOT_WAIT_MS = 30_000;
 const CHAIN_WAIT_LOGGED_MS = 2_000;
 
 export type HostPhase = "starting" | "serving" | "failed";
@@ -317,6 +318,7 @@ export class IosHosts implements SlotLender {
   readonly #appTried = new Map<string, { readonly digest: string; readonly at: number }>();
   #serverAppRead: { readonly app: ServerApp | null; readonly at: number } | null = null;
   readonly #boots = new Map<string, Promise<void>>();
+  readonly #bootedAt = new Map<string, number>();
   readonly #deletions = new Map<string, Promise<void>>();
   readonly #releasing = new Map<string, number>();
   #hostsSeen = false;
@@ -498,7 +500,18 @@ export class IosHosts implements SlotLender {
         continue;
       }
       if (!status.simShmemReady) {
-        words.push(`The shared iOS host ${owner.vm} on ${owner.mac.name}'s simulator preferences shared memory is not ready for this boot, so it lends no new ios or shared macos slot.`);
+        const waitLeftMs = this.#shmemBootWaitLeftMs(owner.vm, status, now);
+        const draining = owner.build !== null && owner.build !== this.#currentBuild(states.get(owner.mac.name));
+        if (waitLeftMs !== null && !(draining && this.#newHostWhy(owner.mac, states, owners, leaving) === null)) {
+          const full = noRoomWords(owner.vm, status);
+          if (!full) {
+            tiers.push({ tier: "join", host: owner.vm, waitMs: Math.max(5_000, waitLeftMs) });
+            continue;
+          }
+          words.push(full);
+          continue;
+        }
+        words.push(`The simulator preferences shared memory on the shared iOS host ${owner.vm} on ${owner.mac.name} is not ready for this boot, so it lends no new ios or shared macos slot.`);
         continue;
       }
       const draining = owner.build !== null && owner.build !== this.#currentBuild(states.get(owner.mac.name));
@@ -671,7 +684,10 @@ export class IosHosts implements SlotLender {
     const began = performance.now();
     const boot = this.#access
       .boot(mac, vm, null, Date.now() + HOST_READY_MS, this.#stopping.signal)
-      .then(() => this.#access.log(`Shared iOS host ${vm} on ${mac.name} runs again, ${((performance.now() - began) / 1000).toFixed(1)} s after bb-box started it.`))
+      .then(() => {
+        this.#bootedAt.set(vm, Date.now());
+        this.#access.log(`Shared iOS host ${vm} on ${mac.name} runs again, ${((performance.now() - began) / 1000).toFixed(1)} s after bb-box started it.`);
+      })
       .finally(() => this.#boots.delete(vm));
     this.#boots.set(vm, boot);
     return boot;
@@ -905,6 +921,13 @@ export class IosHosts implements SlotLender {
         const placement = slotPlacement(vm, line.id, line.portBase, status.most);
         if (placement) return this.#slotGuest(mac, vm, address, box.boxId, placement, line.id);
       }
+      if (!status.simShmemReady) {
+        if (this.#shmemBootWaitLeftMs(vm, status, Date.now()) !== null) {
+          await this.#sleep(POLL_MS, signal);
+          continue;
+        }
+        throw new Error(`The simulator preferences shared memory on the shared iOS host ${vm} is not ready for this boot.`);
+      }
       if (status.deletingSince !== null) throw new Error(`The shared iOS host ${vm} was being deleted before box ${box.name} got a slot.`);
       if (Date.now() > deadline) throw new Error(`The shared iOS host ${vm} gave box ${box.name} no slot within ${SLOT_READY_MS / 60_000} minutes.`);
       const ready = this.#order.slotFor(vm, box.boxId, status.slots, this.#acquiringBoxes);
@@ -1135,6 +1158,14 @@ export class IosHosts implements SlotLender {
 
   #startedElsewhere(owner: HostOwner, now: number): boolean {
     return owner.startBy !== null && owner.startBy !== this.#instance && owner.startBeat !== null && now - owner.startBeat * 1000 < START_LIVE_MS;
+  }
+
+  #shmemBootWaitLeftMs(vm: string, status: HostStatus, now: number): number | null {
+    const fromUptime = status.uptimeSeconds !== null ? SHMEM_BOOT_WAIT_MS - status.uptimeSeconds * 1000 : null;
+    const bootedAt = this.#bootedAt.get(vm);
+    const fromBoot = bootedAt !== undefined ? SHMEM_BOOT_WAIT_MS - (now - bootedAt) : null;
+    const left = Math.max(fromUptime ?? 0, fromBoot ?? 0);
+    return left > 0 ? left : null;
   }
 
   #handingOver(owner: HostOwner, now: number): boolean {

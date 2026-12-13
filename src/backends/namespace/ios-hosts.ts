@@ -348,7 +348,7 @@ export class NamespaceHosts implements SlotLender {
         return { tier: "wait", words: `The Namespace host runs helper version ${status.helper}; this ${PRODUCT} needs version ${DEVICE_HOST_HELPER_VERSION}, so it lends no new iOS slot.` };
       }
       if (!status.simShmemReady) {
-        return { tier: "wait", words: "The Namespace host's simulator preferences shared memory is not ready for this boot, so it lends no new iOS slot." };
+        return { tier: "wait", words: "The simulator preferences shared memory on the Namespace host is not ready for this boot, so it lends no new iOS slot." };
       }
       if (this.#order.slotForNewBox(record.tag, status.slots, this.#acquiringBoxes)) return { tier: "ready", host: record.tag, waitMs: CLAIM_WAIT_MS };
       if (status.slots.some((slot) => spareMaking(slot, null))) return { tier: "join", host: record.tag, waitMs: SLOT_MAKING_MS / 2 };
@@ -856,7 +856,7 @@ export class NamespaceHosts implements SlotLender {
         id,
         name,
         status: "warn",
-        detail: `The Namespace host on ${record.instance}'s simulator preferences shared memory is not ready for this boot, so it lends no new iOS slot.`,
+        detail: `The simulator preferences shared memory on the Namespace host on ${record.instance} is not ready for this boot, so it lends no new iOS slot.`,
         fix: `Check /var/log/bb-box-device-host.log on ${record.instance}, or release the boxes on the Namespace host so ${PRODUCT} removes it and starts a fresh one.`,
       };
     }

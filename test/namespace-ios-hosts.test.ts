@@ -456,11 +456,11 @@ test("a Namespace host whose simulator preferences shared memory is not ready re
 
   const refused = await hosts.offer("ios", null, signal());
   assert.equal(refused.tier, "wait");
-  assert.match("words" in refused ? refused.words : "", /The Namespace host's simulator preferences shared memory is not ready for this boot, so it lends no new iOS slot\./);
+  assert.match("words" in refused ? refused.words : "", /The simulator preferences shared memory on the Namespace host is not ready for this boot, so it lends no new iOS slot\./);
 
   const check = await hosts.doctor(signal());
   assert.equal(check.status, "warn");
-  assert.match(check.detail, /simulator preferences shared memory is not ready for this boot, so it lends no new iOS slot\./);
+  assert.match(check.detail, /The simulator preferences shared memory on the Namespace host on ns-1 is not ready for this boot, so it lends no new iOS slot\./);
   assert.match(check.fix ?? "", /Check \/var\/log\/bb-box-device-host\.log on ns-1/);
 
   const held = await hosts.held(signal());

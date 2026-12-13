@@ -699,7 +699,7 @@ test("a serving Tart shared host whose simulator preferences shared memory is no
   for (const kind of ["ios", "macos"] as const) {
     const refused = await backend.slots!.offer(kind, null, signal());
     assert.equal(refused.tier, "wait");
-    assert.match("words" in refused ? refused.words : "", /simulator preferences shared memory is not ready for this boot, so it lends no new ios or shared macos slot\./);
+    assert.match("words" in refused ? refused.words : "", /The simulator preferences shared memory on the shared iOS host .* on mac1 is not ready for this boot, so it lends no new ios or shared macos slot\./);
   }
 
   const check = (await backend.doctor(signal())).checks.find((each) => each.id === "ios-hosts.mac1");
@@ -711,4 +711,45 @@ test("a serving Tart shared host whose simulator preferences shared memory is no
   assert.deepEqual(held.filter((each) => each.owner).map((each) => [each.ref, each.owner?.boxId]), [[guest.ref, box.boxId]]);
   await backend.release(guest, releasing, signal());
   assert.deepEqual(hosts(), []);
+});
+
+test("a Tart shared host that just restarted within the shmem boot window is treated as waiting rather than starting a second host needlessly (133)", async () => {
+  const { backend, mac, device, hosts, clones, ssh, context } = setup({ "tart-ios-hosts-per-mac": 2 });
+  const first = identity();
+  const placed = await place(backend, first);
+  const one = await backend.acquire(first, placed.guest, hooks().hooks, signal());
+  const vm = slotRefOf(one)!.vm;
+
+  rmSync(join(mac, ".tart", "vms", vm, "running"));
+  writeFileSync(join(device.state, "boot"), "BOOT-RESTARTED\n");
+  await backend.maintain(signal());
+  await until(() => context.logs.some((line) => line.startsWith(`Shared iOS host ${vm} on mac1 runs again,`)), "the stopped shared host finishes booting again");
+
+  const secondOffer = await backend.slots!.offer("ios", null, signal());
+  assert.equal(secondOffer.tier, "join");
+  assert.equal(secondOffer.tier === "join" ? secondOffer.host : "", vm);
+  assert.equal(clones().length, 1, "no second shared host VM is made");
+
+  const second = identity();
+  const taken = await backend.slots!.take(secondOffer, second, signal());
+  assert.ok(!("lost" in taken));
+  const vmHome = ssh.home("192.168.64.2");
+  const wrapper = join(vmHome, "bin/sudo");
+  const originalWrapper = readFileSync(wrapper, "utf8");
+  writeFileSync(
+    wrapper,
+    originalWrapper.replace(
+      'if [ "$1" = /usr/local/libexec/bb-box/device-host ]; then shift;',
+      `if [ "$1" = /usr/local/libexec/bb-box/device-host ]; then shift; if [ "$1" = status ]; then printf x >> "$HOME/status-polls"; [ $(wc -c < "$HOME/status-polls") -ge 2 ] && printf "BOOT-RESTARTED\\n" > "${join(device.root, "var/run/bb-box-sim-shmem.ready")}"; fi;`,
+    ),
+    { mode: 0o755 },
+  );
+  const two = await backend.acquire(second, taken, hooks().hooks, signal());
+  writeFileSync(wrapper, originalWrapper, { mode: 0o755 });
+  assert.equal(slotRefOf(two)!.vm, vm);
+  assert.equal(hosts().length, 1);
+  assert.equal(clones().length, 1);
+
+  await backend.release(one, releasing, signal());
+  await backend.release(two, releasing, signal());
 });
