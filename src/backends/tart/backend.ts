@@ -3222,7 +3222,7 @@ export class TartBackend implements Backend {
     const macosImage = this.#config.kinds.macos.image ?? this.#config.kinds["macos-desktop"].image;
     const rebuild = `Build it again on ${host.name} with setup/tart/prepare-ios-image.sh --from ${macosImage ?? "<the macOS image>"} --name ${image} --replace --bb-url <BB's server URL>.`;
     if (!state.vms.some((vm) => vm.name === image)) {
-      push(id, name, "fail", `${host.name} has no Tart VM ${image}.`, `Build it with setup/tart/prepare-ios-image.sh${macosImage ? ` --from ${macosImage}` : ""} --name ${image}, or clear the iOS image in ${PRODUCT}'s settings.`);
+      push(id, name, "fail", `${host.name} has no Tart VM ${image}.`, `Build it with setup/tart/prepare-ios-image.sh${macosImage ? ` --from ${macosImage}` : ""} --name ${image} --bb-url <BB's server URL>, or clear the iOS image in ${PRODUCT}'s settings.`);
       return;
     }
     const macosBuild = macosImage ? (state.records.get(macosImage)?.build ?? null) : null;

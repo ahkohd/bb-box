@@ -1,5 +1,6 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,7 +10,7 @@ import { TartBackend, hostnameOf, macClockScript, nameScript, powerOffScript, sp
 import { parseHosts, parseTartSettings } from "../src/backends/tart/config.ts";
 import { RUN_LOCK_HOLDERS_PL, TART_LISTS_SH, baseScript, crashSummary, endReason, ownerText, parseEnded, parseState, parseVnc, pruneBaseScript, startScript, stateScript, type RunEnd } from "../src/backends/tart/host.ts";
 import { BackendError, type AcquireHooks, type BoxIdentity, type MachineSize, type Guest, type ReleaseHooks } from "../src/backends/types.ts";
-import { FAKE_IMAGE, FAKE_MAC, addImage, fakeMacTools, fakeXcode, imageRecord, runVmElsewhere, tartConfig } from "./fake-mac.ts";
+import { FAKE_IMAGE, FAKE_MAC, addImage, fakeMacTools, fakeShasum, fakeXcode, imageRecord, runVmElsewhere, tartConfig } from "./fake-mac.ts";
 import { VNC_BRIDGE_PY } from "../src/backends/tart/vnc-holder.ts";
 import { layeredStorage } from "../src/backends/index.ts";
 import { FakeTart, Viewer } from "./fake-tart-vnc.ts";
@@ -998,12 +999,19 @@ test("the doctor judges each Tart image by the record beside it (049)", async ()
 });
 
 test("doctor says what is missing on the Mac", async () => {
-  const { ssh, backend, make } = setup({ "tart-macos-desktop-image": "bb-box-missing" });
+  const { ssh, backend, make } = setup({ "tart-macos-desktop-image": "bb-box-missing", "tart-ios-image": "bb-box-ios-missing" });
   const report = await backend.doctor();
   assert.equal(report.ok, false);
   const image = report.checks.find((check) => check.id === "image.mac1.macos-desktop")!;
   assert.equal(image.status, "fail");
   assert.match(image.fix!, /prepare-image\.sh/);
+  const ios = report.checks.find((check) => check.id === "image.mac1.ios")!;
+  assert.equal(ios.status, "fail");
+  assert.equal(ios.detail, "mac1 has no Tart VM bb-box-ios-missing.");
+  assert.equal(
+    ios.fix,
+    "Build it with setup/tart/prepare-ios-image.sh --from bb-box-macos --name bb-box-ios-missing --bb-url <BB's server URL>, or clear the iOS image in BB Box's settings.",
+  );
   assert.ok(report.notes.some((note) => /authorized_keys: ssh-ed25519 /.test(note)));
   const sizes = report.checks.find((check) => check.id === "sizes.mac1")!;
   assert.deepEqual([sizes.name, sizes.status], ["Box sizes on mac1", "ok"]);
@@ -1486,13 +1494,15 @@ test("an image build sends the Mac a whole copy of setup/, so the real prepare-i
   assert.deepEqual(needed.filter((path) => !guestSetup.includes(path)), [], "the build VM gets every file");
 });
 
-test("prepare-ios-image.sh installs BB's app with --bb-url before the check and records the build VM's digest, while keeping the base's without --bb-url", async () => {
+test("prepare-ios-image.sh installs BB's app with --bb-url before the check, removes other host folders and records the new digest, while keeping the base's without --bb-url", async () => {
   const mac = tempDir("ios-prepare-bb-app");
   addImage(mac);
   const repoTart = join(import.meta.dirname, "..", "setup", "tart");
   const bin = join(mac, "test-bin");
   mkdirSync(bin, { recursive: true });
   const guestHome = join(mac, "fake-guest-home");
+  mkdirSync(join(guestHome, ".bb-machines", "a.example.com"), { recursive: true });
+  writeFileSync(join(guestHome, ".bb-machines", "a.example.com", "host-artifact.sha256"), "stale-other-digest\n");
   mkdirSync(join(guestHome, ".bb-machines", "bb.example.com"), { recursive: true });
   writeFileSync(join(guestHome, ".bb-machines", "bb.example.com", "host-artifact.sha256"), "old-base-digest\n");
   const guestRoot = join(mac, "fake-guest-root");
@@ -1501,6 +1511,36 @@ test("prepare-ios-image.sh installs BB's app with --bb-url before the check and 
     join(guestRoot, "usr", "local", "share", "bb-box", "image.json"),
     JSON.stringify({ contract: 1, image: "standard", kind: "macos", arch: "arm64", build: "build.macos-1", built: "2026-10-03T02:15:00Z", base: null, os: "macOS 27.0", aptSnapshot: null, pins: "p", bbApp: "old-base-digest", tools: { xcode: "27.0" }, nvidia: null, layer: null, sizeGiB: null }),
   );
+  const body = Buffer.from("new-server-bb-app");
+  const newServerDigest = createHash("sha256").update(body).digest("hex");
+  const tgzFixture = join(mac, "bb-app.tgz");
+  writeFileSync(tgzFixture, body);
+  symlinkSync(process.execPath, join(bin, "node"));
+  writeFileSync(
+    join(bin, "curl"),
+    [
+      "#!/bin/sh",
+      "set -eu",
+      'headers=""; out=""',
+      'while [ $# -gt 0 ]; do case $1 in -D) headers=$2; shift 2 ;; -o) out=$2; shift 2 ;; -*) shift ;; *) shift ;; esac; done',
+      `printf 'HTTP/1.1 200 OK\\r\\nX-BB-Artifact-Sha256: ${newServerDigest}\\r\\n\\r\\n' > "$headers"`,
+      `cp ${JSON.stringify(tgzFixture)} "$out"`,
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    join(bin, "npm"),
+    [
+      "#!/bin/sh",
+      "set -eu",
+      'prefix=""',
+      'while [ $# -gt 0 ]; do case $1 in --prefix) prefix=$2; shift 2 ;; *) tgz=$1; shift ;; esac; done',
+      'mkdir -p "$prefix/lib/node_modules/bb-app"',
+      'cat "$tgz" > "$prefix/lib/node_modules/bb-app/installed.txt"',
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  fakeShasum(bin);
   const realPython3 = spawnSync("which", ["python3"], { encoding: "utf8" }).stdout.trim() || "/usr/bin/python3";
   const eventsLog = join(mac, "ios-prepare-events.log");
   writeFileSync(
@@ -1517,6 +1557,7 @@ test("prepare-ios-image.sh installs BB's app with --bb-url before the check and 
       `const guestHome = ${JSON.stringify(guestHome)};`,
       `const eventsLog = ${JSON.stringify(eventsLog)};`,
       `const realPython3 = ${JSON.stringify(realPython3)};`,
+      `const binDir = ${JSON.stringify(bin)};`,
       "if (cmd === 'clone') { mkdirSync(join(vms, args[2]), { recursive: true }); writeFileSync(join(vms, args[2], 'config.json'), '{}'); process.exit(0); }",
       "if (cmd === 'delete') { rmSync(join(vms, args[1]), { recursive: true, force: true }); process.exit(0); }",
       "if (cmd === 'rename') { require('node:fs').renameSync(join(vms, args[1]), join(vms, args[2])); process.exit(0); }",
@@ -1554,8 +1595,8 @@ test("prepare-ios-image.sh installs BB's app with --bb-url before the check and 
       "  }",
       "  if (cmdArgs[0] === '/bin/sh' && cmdArgs[1].endsWith('/guest/install-bb-app.sh')) {",
       "    appendFileSync(eventsLog, `install-bb-app:${cmdArgs[2]}\\n`);",
-      "    writeFileSync(join(guestHome, '.bb-machines', 'bb.example.com', 'host-artifact.sha256'), 'new-server-digest\\n');",
-      "    process.exit(0);",
+      "    const r = spawnSync('/bin/sh', [mapped[1], cmdArgs[2]], { env: { ...process.env, HOME: guestHome, PATH: `${binDir}:/usr/bin:/bin` }, stdio: 'inherit' });",
+      "    process.exit(r.status || 0);",
       "  }",
       "  if (cmdArgs[0] === '/usr/local/bin/bb-box-check-ios') {",
       "    appendFileSync(eventsLog, 'check-ios\\n');",
@@ -1575,21 +1616,20 @@ test("prepare-ios-image.sh installs BB's app with --bb-url before the check and 
     ].join("\n"),
     { mode: 0o755 },
   );
-  if (spawnSync("shasum", ["--version"]).status !== 0) {
-    writeFileSync(join(bin, "shasum"), '#!/bin/sh\nexec sha256sum "$@"\n', { mode: 0o755 });
-  }
 
   const env = { HOME: mac, PATH: `${bin}:/usr/bin:/bin` };
-  const withUrl = spawnSync("/bin/sh", [join(repoTart, "prepare-ios-image.sh"), "--from", FAKE_IMAGE, "--name", "bb-box-ios-with-url", "--bb-url", "https://bb.example.com"], { env, encoding: "utf8" });
+  const withUrl = spawnSync("/bin/sh", [join(repoTart, "prepare-ios-image.sh"), "--from", FAKE_IMAGE, "--name", "bb-box-ios-with-url", "--bb-url", "https://b.example.com"], { env, encoding: "utf8" });
   assert.equal(withUrl.status, 0, withUrl.stderr + withUrl.stdout);
   const events = readFileSync(eventsLog, "utf8").trim().split("\n");
   assert.equal(events[0], "build-ios");
-  assert.equal(events[1], "install-bb-app:https://bb.example.com");
+  assert.equal(events[1], "install-bb-app:https://b.example.com");
   assert.equal(events[2], "check-ios");
+  assert.deepEqual(readdirSync(join(guestHome, ".bb-machines")), ["b.example.com"]);
+  assert.equal(readFileSync(join(guestHome, ".bb-machines", "b.example.com", "host-artifact.sha256"), "utf8"), `${newServerDigest}\n`);
   const withUrlRecord = JSON.parse(readFileSync(join(mac, ".bb-box", "tart", "images", "bb-box-ios-with-url.json"), "utf8"));
-  assert.equal(withUrlRecord.bbApp, "new-server-digest");
+  assert.equal(withUrlRecord.bbApp, newServerDigest);
 
-  writeFileSync(join(guestHome, ".bb-machines", "bb.example.com", "host-artifact.sha256"), "old-base-digest\n");
+  writeFileSync(join(guestHome, ".bb-machines", "b.example.com", "host-artifact.sha256"), "old-base-digest\n");
   writeFileSync(eventsLog, "");
   const withoutUrl = spawnSync("/bin/sh", [join(repoTart, "prepare-ios-image.sh"), "--from", FAKE_IMAGE, "--name", "bb-box-ios-no-url"], { env, encoding: "utf8" });
   assert.equal(withoutUrl.status, 0, withoutUrl.stderr + withoutUrl.stdout);

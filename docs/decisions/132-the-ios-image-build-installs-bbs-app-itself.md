@@ -14,7 +14,7 @@ Under [decision 049](049-a-project-image-is-a-script-on-the-standard-image-and-i
 
 ## Decision
 
-1. Move the BB app installation from `setup/tart/guest/customize.sh` into one shared script, `setup/tart/guest/install-bb-app.sh`, which both `customize.sh` and `prepare-ios-image.sh` run. The script removes any stale install for the same BB host and replaces it with the server's build, verified against its SHA-256 header.
+1. Move the BB app installation from `setup/tart/guest/customize.sh` into one shared script, `setup/tart/guest/install-bb-app.sh`, which both `customize.sh` and `prepare-ios-image.sh` run. The script replaces the install for the server's BB host with the server's build, verified against its SHA-256 header, and after the swap removes every other folder under `$HOME/.bb-machines` (as an image holds no enrolment) so the install leaves only the server's folder.
 2. `setup/tart/prepare-image.sh` packs only `guest/customize.sh` and `guest/install-bb-app.sh` into the macOS build VM.
 3. Given `--bb-url`, `setup/tart/prepare-ios-image.sh` runs `guest/install-bb-app.sh` in the iOS build VM before `bb-box-check-ios`. Without `--bb-url`, it keeps the macOS base's installed app.
 4. `setup/tart/prepare-ios-image.sh` reads `host-artifact.sha256` from the iOS build VM and passes it to `setup/tart/ios/record-ios.py` as `--bb-app`. `record-ios.py` records that digest rather than copying `bbApp` from the macOS image's record.
@@ -23,7 +23,7 @@ Under [decision 049](049-a-project-image-is-a-script-on-the-standard-image-and-i
 
 ## Consequences
 
-- Rebuilding the iOS image no longer fails when its macOS base carries an older build of BB's app.
+- Rebuilding the iOS image no longer fails when its macOS base carries an older build of BB's app, including when the macOS base was built against a different BB server URL, because the install leaves only the server's folder.
 - macOS images avoid unnecessary full-VM rebuilds after every BB server update.
 - Dedicated iOS boxes get the server's current BB app when built with `--bb-url`, while carried shared slots still hold no BB app and receive it from the host helper.
 - Running `prepare-ios-image.sh` without `--bb-url` keeps the macOS base's app and still records the digest present in the build VM.

@@ -73,9 +73,10 @@ It clones `bb-box-macos` to `bb-box-ios-build`, boots it, and runs
    bb-box puts the server's build in each host's slots' home as the host
    runs (`keep-app`, below);
 6. with `--bb-url`, installs the server's BB app in the image user's home,
-   removing any stale install for the same BB host from the macOS base;
-   without `--bb-url`, it keeps the base's app. The carried slots still keep no
-   BB app, as above;
+   removing any stale install and every other host folder under
+   `~/.bb-machines` from the macOS base so the install leaves only the
+   server's folder; without `--bb-url`, it keeps the base's app. The carried
+   slots still keep no BB app, as above;
 7. clears the devices' pasteboards, CoreSimulator's logs, Device Hub's
    preferences and idb's state.
 

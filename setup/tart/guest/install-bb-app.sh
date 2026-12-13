@@ -27,3 +27,7 @@ npm install -g --no-fund --no-audit --allow-scripts=better-sqlite3,node-pty,@par
 rm -rf "$data_dir/npm" "$data_dir/host-artifact.sha256"
 mv "$data_dir/npm.new" "$data_dir/npm"
 (umask 077 && printf '%s\n' "$digest" >"$data_dir/host-artifact.sha256")
+for other in "$HOME/.bb-machines"/*; do
+  [ -e "$other" ] || [ -L "$other" ] || continue
+  [ "$other" = "$data_dir" ] || rm -rf -- "$other"
+done
