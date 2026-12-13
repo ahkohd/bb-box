@@ -52,6 +52,7 @@ WATCH_EVERY_S=5
 STEP_TRIES=2
 CLAIM_WARM_WAIT_S=300
 INSTALL_MAKE_WAIT_S=120
+INSTALL_SLOT_LOCK_WAIT_S=60
 SWEEPS_KEPT=20
 KEYBOARD_DEFAULTS="com.apple.keyboard.preferences:KeyboardAutocorrection:NO com.apple.keyboard.preferences:KeyboardPeriodShortcut:NO
 com.apple.keyboard.preferences:SmartTyping:NO com.apple.keyboard.predictive:KeyboardPrediction:NO
@@ -669,6 +670,16 @@ rewrite_slot_device_daemon() {
   fi
 }
 
+making_slot_still_locked() {
+  for id in $(slot_ids); do
+    [ "$(state "$id" is)" = making ] || continue
+    held_elsewhere "$(slot_dir "$id")/lock" || continue
+    echo "$id"
+    return 0
+  done
+  return 1
+}
+
 wait_for_making_slots() {
   deadline=$(($(now) + INSTALL_MAKE_WAIT_S))
   while :; do
@@ -678,17 +689,27 @@ wait_for_making_slots() {
       lock=$(slot_dir "$id")/lock
       held_elsewhere "$lock" || continue
       left=$((deadline - $(now)))
-      [ "$left" -gt 0 ] || return 0
+      if [ "$left" -le 0 ]; then
+        echo "Slot $id is still being made after ${INSTALL_MAKE_WAIT_S} s." >&2
+        return 1
+      fi
       waited=1
       if take_lock 8 "$lock" "$left"; then
         exec 8>&-
       else
         exec 8>&-
-        return 0
+        if [ "$(state "$id" is)" = making ]; then
+          echo "Slot $id is still being made after ${INSTALL_MAKE_WAIT_S} s." >&2
+          return 1
+        fi
       fi
     done
     [ "$waited" = 1 ] || return 0
-    [ "$(now)" -lt "$deadline" ] || return 0
+    if [ "$(now)" -ge "$deadline" ]; then
+      still=$(making_slot_still_locked) || return 0
+      echo "Slot $still is still being made after ${INSTALL_MAKE_WAIT_S} s." >&2
+      return 1
+    fi
   done
 }
 
@@ -698,13 +719,23 @@ rewrite_slot_device_daemons() {
     rewrite_slot_device_daemon "$id" || { unlock_host; return 1; }
   done
   unlock_host
-  wait_for_making_slots
+  wait_for_making_slots || return 1
   for id in $(slot_ids); do
     case $(state "$id" is) in ready | held) ;; *) continue ;; esac
     [ "$(state "$id" kind)" = macos ] && continue
     lock=$(slot_dir "$id")/lock
     if held_elsewhere "$lock" || slot_needs_device_daemon_rewrite "$id"; then
-      take_lock 8 "$lock" 60 || { exec 8>&-; return 1; }
+      if ! take_lock 8 "$lock" "$INSTALL_SLOT_LOCK_WAIT_S"; then
+        exec 8>&-
+        case $(state "$id" is) in
+          ready | held)
+            [ "$(state "$id" kind)" = macos ] && continue
+            echo "Slot $id's lock stayed held for ${INSTALL_SLOT_LOCK_WAIT_S} s." >&2
+            return 1
+            ;;
+          *) continue ;;
+        esac
+      fi
       rewrite_slot_device_daemon "$id" || { exec 8>&-; return 1; }
       exec 8>&-
     fi
@@ -1812,19 +1843,10 @@ memory_by_uid() {
   fi
 }
 
-uptime_seconds() {
-  booted=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*sec = \([0-9][0-9]*\).*/\1/p')
-  number "$booted" || return 0
-  since_boot=$(($(now) - booted))
-  [ "$since_boot" -ge 0 ] && echo "$since_boot"
-}
-
 status() {
   [ $# -eq 0 ] || quit 2 "usage: device-host status"
   echo "helper=$VERSION"
   echo "boot=$(boot_id)"
-  up_s=$(uptime_seconds)
-  [ -z "$up_s" ] || echo "uptime=$up_s"
   if sim_shmem_ready; then echo sim_shmem_ready=1; else echo sim_shmem_ready=0; fi
   if deleting; then echo "deleting=$(field "$HOST/deleting" since)"; else echo deleting=; fi
   if kept_host; then echo kept=1; else echo kept=0; fi

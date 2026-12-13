@@ -628,8 +628,10 @@ starting, which a pool cannot do.
      no key). This installs helper 8, loads the
      `app.bb-box.device-host.sim-shmem` boot daemon, and rewrites every existing
      iOS slot's device daemon plist to wait for it at boot without restarting
-     them. It then stops rather than unlinking the object under a running
-     simulator.
+     them. If a slot is still being made after 120 s, setup stops before
+     checking shared memory: run `setup-mac.sh` (or `mac-ios.sh`) again once
+     that slot is done, before restarting the Mac. Otherwise it stops rather
+     than unlinking the object under a running simulator.
   2. Restart the Mac once no box holds it, so `app.bb-box.device-host.sim-shmem`
      prepares `apple.sim.cfprefs.user.daemonv` before any simulator starts.
      A restart stops everything running in boxes held on the Mac, including

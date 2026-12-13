@@ -531,3 +531,39 @@ test("mac-ios.sh adds the admin account to _developer, verifies read-write open 
     unlinkShm();
   }
 });
+
+test("mac-ios.sh stops before the shm check and tells the operator to run setup again when a slot is still being made (133)", async () => {
+  const host = fakeDeviceHost({ slim: true, template: false });
+  assert.equal(host.run(["init"], "kept=yes\nahead=0\n").status, 0);
+  rmSync(join(host.root, "var/run/bb-box-sim-shmem.ready"), { force: true });
+  const helper = join(host.root, "../host/device-host");
+  writeFileSync(helper, readFileSync(helper, "utf8").replace(/^INSTALL_MAKE_WAIT_S=.*$/m, "INSTALL_MAKE_WAIT_S=1"), { mode: 0o755 });
+  const pool = iosSetup(host);
+  inHelper(host, 'lock_host 60; echo 1 | put "$HOST/generation"; new_slot 1 0 "" host ""');
+  const lockPath = join(host.root, HOST, "slots/1/lock");
+  const holder = spawn(
+    "perl",
+    ["-e", 'use Fcntl ":flock"; $| = 1; open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; print "locked\\n"; <STDIN>;', lockPath],
+    { stdio: ["pipe", "pipe", "inherit"] },
+  );
+  try {
+    await new Promise<void>((resolve, reject) => {
+      holder.stdout!.on("data", (chunk) => {
+        if (String(chunk).includes("locked")) resolve();
+      });
+      holder.on("exit", (code) => reject(new Error(`holder exited early: ${code}`)));
+    });
+    const result = spawnSync("/bin/sh", [join(pool, "mac-ios.sh"), pool, "bbbox-admin"], {
+      encoding: "utf8",
+      env: { ...host.env },
+      timeout: 60_000,
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Slot 1 is still being made/);
+    assert.match(result.stderr, /a slot is still being made, so setup stopped before checking apple\.sim\.cfprefs\.user\.daemonv\. Run setup-mac\.sh \(or mac-ios\.sh\) again once it is done, before restarting this Mac\./);
+    assert.equal(host.file("/var/run/bb-box-sim-shmem.ready"), null);
+  } finally {
+    holder.stdin?.end();
+    if (holder.exitCode === null) holder.kill();
+  }
+});

@@ -58,7 +58,6 @@ export interface HostClaim {
 export interface HostStatus {
   readonly helper: number;
   readonly boot: string;
-  readonly uptimeSeconds: number | null;
   readonly simShmemReady: boolean;
   readonly deletingSince: number | null;
   readonly kept: boolean;
@@ -177,7 +176,6 @@ export function parseHostStatus(stdout: string): HostStatus | null {
   return {
     helper,
     boot: values.get("boot") ?? "",
-    uptimeSeconds: wholeOrNull(values.get("uptime")),
     simShmemReady: values.get("sim_shmem_ready") === "1",
     deletingSince: wholeOrNull(values.get("deleting")),
     kept: values.get("kept") === "1",

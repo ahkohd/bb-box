@@ -874,7 +874,7 @@ test("BB Box reads the helper's status whole: settings, promises, every slot, a 
   assert.deepEqual(
     { ...status, boot: "", promises: status.promises.map((promise) => promise.box), claims: status.claims.map((claim) => [claim.slot, claim.box]), slots: status.slots.map((slot) => [slot.id, slot.is, slot.box, slot.portBase, slot.booted, slot.daemonsLoaded]), sweeps: status.sweeps.map((sweep) => [sweep.uid, sweep.uidsInPass]) },
     {
-      helper: 8, boot: "", uptimeSeconds: null, simShmemReady: true, deletingSince: null, kept: false, closedSince: null, most: 4, ahead: 0, resettingMost: 4, diskReserveGiB: 10, generation: 2, cores: 8, memoryMiB: 16384, diskGiB: 100, memoryFreePercent: 60, bbApp: null, bbAppKept: false,
+      helper: 8, boot: "", simShmemReady: true, deletingSince: null, kept: false, closedSince: null, most: 4, ahead: 0, resettingMost: 4, diskReserveGiB: 10, generation: 2, cores: 8, memoryMiB: 16384, diskGiB: 100, memoryFreePercent: 60, bbApp: null, bbAppKept: false,
       runtime: RUNTIME, model: "iPhone 18 Pro", counted: 1, promises: ["box_p"], claims: [["1", "box_a"]], slots: [["1", "held", "box_a", 20000, true, true]], secondDevices: [], deviceWords: [], sweeping: 0, sweeps: [[80002, 1]],
     },
   );
@@ -1892,5 +1892,114 @@ test("direct macos and ios claims against an open host with a ready spare and a 
     }
   } finally {
     shm.unlinkShm();
+  }
+});
+
+test("install fails before the shm step and names the slot when a slot make outlasts its wait (133)", async () => {
+  const name = `bbdh-${process.pid % 100000}-8`;
+  const shm = shmHelpers(name);
+  const host = fakeDeviceHost();
+  tune(host, "INSTALL_MAKE_WAIT_S", "1");
+  assert.equal(internal(host, ["eval", 'lock_host 60; echo 1 | put "$HOST/generation"; new_slot 1 0 "" host ""']).status, 0);
+  const lockPath = join(host.root, HOST, "slots/1/lock");
+  const holder = spawn(
+    "perl",
+    ["-e", 'use Fcntl ":flock"; $| = 1; open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; print "locked\\n"; <STDIN>;', lockPath],
+    { stdio: ["pipe", "pipe", "inherit"] },
+  );
+  try {
+    await new Promise<void>((resolve, reject) => {
+      holder.stdout!.on("data", (chunk) => {
+        if (String(chunk).includes("locked")) resolve();
+      });
+      holder.on("exit", (code) => reject(new Error(`holder exited early: ${code}`)));
+    });
+    shm.createShm(0o644, 16384, 51);
+    const failed = spawnSync("/bin/sh", [join(host.root, "../host/device-host"), "install"], {
+      encoding: "utf8",
+      env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: name },
+      timeout: 60_000,
+    });
+    assert.equal(failed.status, 1);
+    assert.match(failed.stderr, /Slot 1 is still being made/);
+    assert.deepEqual(adviceIn(failed.stderr), [], `facts only on stderr: ${failed.stderr}`);
+    assert.equal(host.file("/var/run/bb-box-sim-shmem.ready"), null);
+    assert.equal(host.daemons().includes(SHMEM_DAEMON), false);
+    assert.deepEqual(shm.statShm(), { mode: 0o644, size: 16384, firstByte: 51 });
+  } finally {
+    holder.stdin?.end();
+    if (holder.exitCode === null) holder.kill();
+    shm.unlinkShm();
+  }
+});
+
+test("install's rescan skips a slot whose state leaves ready or held while its lock wait expires, and fails if it stays held", async () => {
+  const host = quiet();
+  tune(host, "INSTALL_SLOT_LOCK_WAIT_S", "2");
+  const slot = made(host).get("slot")!;
+  assert.equal(host.run(["claim", slot], CLAIM("box_a", "ios")).status, 0);
+  const label = `app.bb-box.device.bbd-${slot}`;
+  const slotDir = join(host.root, HOST, "slots", slot);
+  const oldPlist = `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict>\n  <key>Label</key><string>${label}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>/bin/sh</string>\n    <string>-c</string>\n    <string>exec /bin/sh "$HOME/.bb-box/device/current/src/device/bb-box-device.sh" serve</string>\n  </array>\n</dict>\n</plist>\n`;
+  writeFileSync(join(slotDir, "daemons", `${label}.plist`), oldPlist);
+  writeFileSync(join(host.root, "Library/LaunchDaemons", `${label}.plist`), oldPlist);
+
+  assert.equal(internal(host, ["eval", 'lock_host 60; echo 2 | put "$HOST/generation"; new_slot 2 1 "" host ""']).status, 0);
+  const lockPerl = 'use Fcntl ":flock"; $| = 1; open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; print "locked\\n"; <STDIN>;';
+  const makingHolder = spawn("perl", ["-e", lockPerl, join(host.root, HOST, "slots/2/lock")], { stdio: ["pipe", "pipe", "inherit"] });
+  let slotHolder: ReturnType<typeof spawn> | null = null;
+  let install: ReturnType<typeof spawn> | null = null;
+  const waitLocked = (child: ReturnType<typeof spawn>) =>
+    new Promise<void>((resolve, reject) => {
+      child.stdout!.on("data", (chunk) => {
+        if (String(chunk).includes("locked")) resolve();
+      });
+      child.on("exit", (code) => reject(new Error(`holder exited early: ${code}`)));
+    });
+  try {
+    await waitLocked(makingHolder);
+    install = spawn("/bin/sh", [join(host.root, "../host/device-host"), "install"], { env: { ...host.env }, stdio: ["ignore", "pipe", "pipe"] });
+    let installErr = "";
+    let installExited = false;
+    install.stderr!.on("data", (chunk) => (installErr += String(chunk)));
+    const installDone = new Promise<number | null>((resolve) => {
+      install!.on("exit", (code) => {
+        installExited = true;
+        resolve(code);
+      });
+    });
+
+    await host.until("pass 1 finishes before wait_for_making_slots", () => (host.file(`${HOST}/slots/${slot}/daemons/${label}.plist`) ?? "").includes("bb-box-sim-shmem.ready"));
+    slotHolder = spawn("perl", ["-e", lockPerl, join(slotDir, "lock")], { stdio: ["pipe", "pipe", "inherit"] });
+    await waitLocked(slotHolder);
+
+    assert.equal(internal(host, ["eval", 'lock_host 60; set_state 2 is=ready; unlock_host']).status, 0);
+    makingHolder.stdin!.end();
+    assert.equal(await new Promise<number | null>((resolve) => makingHolder.on("exit", resolve)), 0);
+
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(installExited, false, "rescan waits on the held slot's lock");
+    assert.equal(internal(host, ["eval", `lock_host 60; set_state ${slot} is=resetting step=processes; unlock_host`]).status, 0);
+    assert.equal(await installDone, 0, installErr);
+
+    slotHolder.stdin!.end();
+    assert.equal(await new Promise<number | null>((resolve) => slotHolder!.on("exit", resolve)), 0);
+    assert.equal(internal(host, ["eval", `lock_host 60; set_state ${slot} is=held box=box_a kind=ios; unlock_host`]).status, 0);
+    slotHolder = spawn("perl", ["-e", lockPerl, join(slotDir, "lock")], { stdio: ["pipe", "pipe", "inherit"] });
+    await waitLocked(slotHolder);
+
+    const stillHeld = spawnSync("/bin/sh", [join(host.root, "../host/device-host"), "install"], {
+      encoding: "utf8",
+      env: { ...host.env },
+      timeout: 60_000,
+    });
+    assert.equal(stillHeld.status, 1);
+    assert.match(stillHeld.stderr, new RegExp(`Slot ${slot}'s lock stayed held for 2 s\\.`));
+  } finally {
+    makingHolder.stdin?.end();
+    if (makingHolder.exitCode === null) makingHolder.kill();
+    slotHolder?.stdin?.end();
+    if (slotHolder && slotHolder.exitCode === null) slotHolder.kill();
+    if (install && install.exitCode === null) install.kill();
   }
 });

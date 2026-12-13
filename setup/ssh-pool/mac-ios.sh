@@ -223,6 +223,9 @@ run_device_host_setup() {
     *"while a simulator runs"*)
       die "a running simulator holds apple.sim.cfprefs.user.daemonv with the wrong permissions. Restart this Mac so the boot daemon prepares it before any simulator starts, then run setup-mac.sh (or mac-ios.sh) again."
       ;;
+    *"is still being made"*)
+      die "a slot is still being made, so setup stopped before checking apple.sim.cfprefs.user.daemonv. Run setup-mac.sh (or mac-ios.sh) again once it is done, before restarting this Mac."
+      ;;
     *)
       die "device-host $verb failed."
       ;;
