@@ -333,6 +333,14 @@ off its line to keep it for whole boxes.
   seed: a device made, booted and slimmed twice as `bbbox-admin`, whose
   store of disabled services must have every label of the list off. It
   takes a few minutes the first time, and is kept after
+- adds `bbbox-admin` to `_developer` and checks that it can open
+  `apple.sim.cfprefs.user.daemonv` read-write. `setup-mac.sh` turns on
+  Developer mode (`DevToolsSecurity -enable`) when Xcode is installed, which
+  nests `admin` and `staff` inside `_developer`. That lets every login account
+  on the Mac read, write and unlink the object, while accounts outside
+  `_developer`, `staff` and `admin` (such as `nobody` and service accounts)
+  get `EACCES`
+  ([decision 133](../../docs/decisions/133-simulator-preferences-shmem-is-shared-with-the-developer-group.md))
 - sets the helper up as a kept host, never deleted, closed until bb-box
   opens it
 - checks that a user with no desktop session, as a slot's user is, can set
@@ -371,10 +379,19 @@ helper back and remove what `mac-ios.sh` added:
 ```sh
 sudo launchctl bootout system/app.bb-box.device-host
 sudo launchctl bootout system/app.bb-box.device-host.ports
-sudo rm -f /Library/LaunchDaemons/app.bb-box.device-host.plist /Library/LaunchDaemons/app.bb-box.device-host.ports.plist
-sudo rm -rf /var/db/bb-box/host /usr/local/libexec/bb-box/device-host /usr/local/libexec/bb-box/device-host-ports /usr/local/share/bb-box/ios /usr/local/share/bb-box/slot-home
+sudo launchctl bootout system/app.bb-box.device-host.sim-shmem
+sudo rm -f /Library/LaunchDaemons/app.bb-box.device-host.plist /Library/LaunchDaemons/app.bb-box.device-host.ports.plist /Library/LaunchDaemons/app.bb-box.device-host.sim-shmem.plist
+sudo rm -rf /var/db/bb-box/host /usr/local/libexec/bb-box/device-host /usr/local/libexec/bb-box/device-host-ports /usr/local/share/bb-box/ios /usr/local/share/bb-box/slot-home /var/run/bb-box-sim-shmem.ready
 sudo cp -p /var/root/bb-box-backup/machine /usr/local/libexec/bb-box/machine.new
 sudo mv -f /usr/local/libexec/bb-box/machine.new /usr/local/libexec/bb-box/machine
+```
+
+Once all simulators on the Mac are shut down (no `launchd_sim` running),
+unlink the shared memory object so macOS recreates it with its default
+permissions next time, or restart the Mac instead:
+
+```sh
+sudo python3 -I -c 'import _posixshmem; _posixshmem.shm_unlink("apple.sim.cfprefs.user.daemonv")' 2>/dev/null || true
 ```
 
 idb_companion stays in `/usr/local/lib`, linked from `/usr/local/bin`.
@@ -602,6 +619,30 @@ starting, which a pool cannot do.
 - Run `setup.sh` or `setup-mac.sh` again to update the helper or the key. It
   keeps the reset generation. With 2 bb-box installs, give every install's
   key each time.
+- Updating a Mac that lends iOS slots to helper version 8 normally takes three
+  steps while slots are open. That happens when a spare or held slot's simulator
+  is running and holds `apple.sim.cfprefs.user.daemonv` with mode `0644`.
+  1. Copy the whole `setup` folder to the Mac. Run `setup-mac.sh` with its
+     original arguments, including every bb-box install's public key, or run
+     `mac-ios.sh` as [iOS slots on a Mac](#ios-slots-on-a-mac) shows (it touches
+     no key). This installs helper 8, loads the
+     `app.bb-box.device-host.sim-shmem` boot daemon, and rewrites every existing
+     iOS slot's device daemon plist to wait for it at boot without restarting
+     them. If a slot is still being made after 120 s, setup stops before
+     checking shared memory: run `setup-mac.sh` (or `mac-ios.sh`) again once
+     that slot is done, before restarting the Mac. Otherwise it stops rather
+     than unlinking the object under a running simulator.
+  2. Restart the Mac once no box holds it, so `app.bb-box.device-host.sim-shmem`
+     prepares `apple.sim.cfprefs.user.daemonv` before any simulator starts.
+     A restart stops everything running in boxes held on the Mac, including
+     builds, servers and simulators.
+  3. Run `setup-mac.sh` with its original arguments, or run `mac-ios.sh`, again
+     to finish the update. The second run checks the admin account's shared
+     memory access and rewrites any slot made during the first run.
+  Between the first update run and the restart, the Mac lends no new `ios` or
+  shared `macos` box. Boxes already held on it keep their slots and can still
+  be released before the restart. Lending resumes once the Mac restarts and
+  reports helper version 8 with ready shared memory for that boot.
 - On a Mac, update Xcode by hand, from the App Store or Apple's developer
   site, then run `setup-mac.sh` again. It accepts the new licence, runs the
   first launch and notes the new runtimes. Until then, the kinds the Mac
@@ -622,11 +663,24 @@ starting, which a pool cannot do.
 
 ### A Mac
 
-1. Release any box on it.
+1. Release any box on it. With iOS slots, release every ios box and wait for
+   the doctor's `iOS slots` check to say none is sweeping.
 2. Remove its line from the machines setting, and its host keys.
-3. On the Mac, turn the automatic login off in System Settings, Users and
-   Groups, then restart the Mac.
-4. Delete the box user, which is hidden. The first command lists it:
+3. With iOS slots, stop and remove `device-host`'s own daemons before
+   restarting the Mac, so `app.bb-box.device-host.sim-shmem` does not
+   recreate `apple.sim.cfprefs.user.daemonv` on restart:
+
+   ```sh
+   sudo launchctl bootout system/app.bb-box.device-host
+   sudo launchctl bootout system/app.bb-box.device-host.ports
+   sudo launchctl bootout system/app.bb-box.device-host.sim-shmem
+   sudo rm -f /Library/LaunchDaemons/app.bb-box.device-host.plist /Library/LaunchDaemons/app.bb-box.device-host.ports.plist /Library/LaunchDaemons/app.bb-box.device-host.sim-shmem.plist
+   ```
+
+4. On the Mac, turn the automatic login off in System Settings, Users and
+   Groups, then restart the Mac. The restart signs out the box user and
+   clears `apple.sim.cfprefs.user.daemonv` and `/var/run/bb-box-sim-shmem.ready`.
+5. Delete the box user, which is hidden. The first command lists it:
 
    ```sh
    dscl . -list /Users | grep '^bbx-'
@@ -634,16 +688,6 @@ starting, which a pool cannot do.
    ```
 
    Here `bbx-3` stands for the name the first command prints.
-5. With iOS slots, release every ios box on it first, wait for the
-   doctor's `iOS slots` check to say none is sweeping, then stop the slots'
-   daemons:
-
-   ```sh
-   sudo launchctl bootout system/app.bb-box.device-host
-   sudo launchctl bootout system/app.bb-box.device-host.ports
-   sudo rm -f /Library/LaunchDaemons/app.bb-box.device-host.plist /Library/LaunchDaemons/app.bb-box.device-host.ports.plist
-   ```
-
 6. Remove what `setup-mac.sh` added:
 
    ```sh

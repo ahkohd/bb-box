@@ -143,6 +143,8 @@ chown "$uid:$gid" "$ROOT$home" "$ROOT$home/.ssh" "$ROOT$home/.ssh/authorized_key
 if dscl . -read /Groups/com.apple.access_ssh >/dev/null 2>&1; then
   dseditgroup -o edit -a "$admin" -t user com.apple.access_ssh
 fi
+dseditgroup -o edit -a "$admin" -t user _developer
+dsmemberutil flushcache >/dev/null 2>&1 || true
 
 # The helper and the box users' home template.
 mkdir -p "$ROOT$LIBEXEC" "$ROOT$SHARE/home"

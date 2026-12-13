@@ -19,6 +19,7 @@ const OPEN = (ahead = 0, most = 12) => `install=inst_a\nmost=${most}\nahead=${ah
 const HOST = "/var/db/bb-box/host";
 const HELPER_DAEMON = "app.bb-box.device-host";
 const PORTS_DAEMON = "app.bb-box.device-host.ports";
+const SHMEM_DAEMON = "app.bb-box.device-host.sim-shmem";
 
 function lines(stdout: string): Map<string, string> {
   return new Map(stdout.trim().split("\n").filter(Boolean).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
@@ -216,7 +217,7 @@ test("a kept host, as the pool's Mac is, starts closed with no carried slots, ho
   const host = kept();
   assert.equal(host.file(`${HOST}/kept`), "");
   assert.match(host.file(`${HOST}/closed`)!, /^since=\d+\n$/);
-  assert.deepEqual(host.daemons(), [HELPER_DAEMON], "its own daemon, for resume and the sweeps, and no held ports while closed");
+  assert.deepEqual(host.daemons(), [HELPER_DAEMON, SHMEM_DAEMON], "its own daemon, for resume and the sweeps, its simulator shmem daemon, and no held ports while closed");
   assert.deepEqual(host.run(["carry"]), { status: 2, stdout: "", stderr: "A kept host, such as the pool's Mac, has no carried slots.\n" });
   for (const [args, input] of [[["make"], ""], [["promise"], BOX()], [["claim", "1"], SLOT_CLAIM()]] as const) {
     const refused = host.run(args, input);
@@ -228,15 +229,15 @@ test("a kept host, as the pool's Mac is, starts closed with no carried slots, ho
   const open = host.run(["open"], OPEN(0, 6));
   assert.deepEqual(open, { status: 0, stdout: "open=yes\nmost=6\nahead=0\nresetting-most=4\ndisk-reserve-gib=40\n", stderr: "" });
   assert.equal(host.file(`${HOST}/closed`), null);
-  assert.deepEqual(host.daemons(), [HELPER_DAEMON, PORTS_DAEMON]);
+  assert.deepEqual(host.daemons(), [HELPER_DAEMON, PORTS_DAEMON, SHMEM_DAEMON]);
   assert.equal(lines(host.run(["open"], OPEN(1, 12)).stdout).get("most"), "12", "the pool's Mac takes BB Box's settings at each open, as it is never made again");
 
   const summary = host.run(["summary"]);
   assert.equal(summary.status, 0, summary.stderr);
   const values = lines(summary.stdout);
   assert.deepEqual(
-    ["helper", "kept", "closed", "deleting", "most", "ahead", "held", "ready", "waiting", "sweeping", "runtime", "model", "labels"].map((key) => values.get(key)),
-    ["7", "1", "", "", "12", "1", "0", values.get("ready"), "0", "0", `${RUNTIME}\t27.0\t24A434\t${LIST}`, "iPhone 18 Pro\tcom.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro", undefined],
+    ["helper", "sim_shmem_ready", "kept", "closed", "deleting", "most", "ahead", "held", "ready", "waiting", "sweeping", "runtime", "model", "labels"].map((key) => values.get(key)),
+    ["8", "1", "1", "", "", "12", "1", "0", values.get("ready"), "0", "0", `${RUNTIME}\t27.0\t24A434\t${LIST}`, "iPhone 18 Pro\tcom.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro", undefined],
   );
   assert.equal(host.status().values.get("kept"), "1");
 
@@ -280,13 +281,13 @@ test("close refuses while a slot is held or a box waits, and otherwise removes t
   const close = host.run(["close"], "install=inst_a\n");
   assert.deepEqual(close, { status: 0, stdout: `closed=yes\nremoved=${spare}\n`, stderr: "" });
   assert.equal(host.user(user), null, "the spare's user is removed before the Mac is lent whole");
-  assert.deepEqual(host.daemons(), [HELPER_DAEMON]);
+  assert.deepEqual(host.daemons(), [HELPER_DAEMON, SHMEM_DAEMON]);
   for (const [args, input] of [[["claim", spare], SLOT_CLAIM("box_b")], [["promise"], BOX("box_c")], [["make"], "install=inst_a\n"]] as const) {
     assert.equal(host.run(args, input).status, EXIT.deleting, args.join(" "));
   }
   assert.equal(host.run(["close"], "install=inst_a\n").status, 0, "run again, it is closed still");
   assert.equal(host.run(["open"], OPEN()).status, 0);
-  assert.deepEqual(host.daemons(), [HELPER_DAEMON, PORTS_DAEMON]);
+  assert.deepEqual(host.daemons(), [HELPER_DAEMON, PORTS_DAEMON, SHMEM_DAEMON]);
   await swept(host);
 });
 
@@ -385,6 +386,8 @@ test("mac-ios.sh installs idb_companion from its pin, the slots' helper and home
   assert.equal(host.file(`${HOST}/kept`), "", "set up as a kept host");
   assert.match(host.file(`${HOST}/closed`)!, /^since=/, "closed until BB Box opens it");
   assert.match(host.file(`${HOST}/settings`)!, /^most=12\nahead=1\nresetting-most=4\ndisk-reserve-gib=40\n/);
+  assert.deepEqual(host.daemons(), [HELPER_DAEMON, SHMEM_DAEMON]);
+  assert.match(host.file(`/Library/LaunchDaemons/${SHMEM_DAEMON}.plist`)!, /<string>sim-shmem<\/string>/);
 
   assert.ok(!result.stdout.includes("warning="), "no sshd on the fake Mac, so nothing to warn of");
   assert.match(result.stderr, /mac-ios\.sh: bbbox-admin set and read its device's clipboard, UTF-8 intact, in its own session, user\/499, with macOS's pasteboard server loaded there, in [\d.]+ s\n/);
@@ -426,6 +429,7 @@ test("mac-ios.sh lends only the models the Mac's Xcode can make, and sets up a h
   assert.match(result.stderr, /setting it up as a host bb-box deletes after its last box/);
   assert.equal(host.file(`${HOST}/kept`), null, "not kept");
   assert.match(host.file(`${HOST}/settings`)!, /^most=4\nahead=1\nresetting-most=2\ndisk-reserve-gib=20\n/);
+  assert.deepEqual(host.daemons(), [HELPER_DAEMON, PORTS_DAEMON, SHMEM_DAEMON]);
   assert.match(result.stderr, /found no setup\/android beside setup\/ssh-pool, so no bb-box-h264/);
 });
 
@@ -459,4 +463,107 @@ test("mac-ios.sh warns when a user with no desktop session cannot set and read a
   const never = spawnSync("/bin/sh", [script, "bbbox-admin", udid], { encoding: "utf8", env: { ...desktop.env, SLOT_CLIPBOARD_GAP_S: "0" } });
   assert.equal(never.status, 1);
   assert.deepEqual([never.stdout, never.stderr], ["", "simctl pbcopy exited with 60 in gui/499: The operation couldn't be completed. Operation timed out \n"], "its words on standard error, which its callers keep");
+});
+
+test("mac-ios.sh adds the admin account to _developer, verifies read-write open of shmem, and guides restart when a running simulator holds a broken object (133)", () => {
+  const host = fakeDeviceHost({ slim: true, template: false });
+  const pool = iosSetup(host);
+  const shmName = `bbmi-${process.pid % 100000}-1`;
+  const runPy = (code: string, ...args: string[]) => {
+    const out = spawnSync("python3", ["-I", "-c", code, ...args], { encoding: "utf8" });
+    assert.equal(out.status, 0, out.stderr);
+  };
+  const setShm = (mode: number) =>
+    runPy(
+      "import _posixshmem, os, sys\ntry:\n _posixshmem.shm_unlink(sys.argv[1])\nexcept FileNotFoundError:\n pass\nold = os.umask(0)\ntry:\n fd = _posixshmem.shm_open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_EXCL, int(sys.argv[2], 8))\nfinally:\n os.umask(old)\nos.ftruncate(fd, 16384)\nos.close(fd)\n",
+      shmName,
+      mode.toString(8),
+    );
+  const unlinkShm = () =>
+    spawnSync("python3", ["-I", "-c", "import _posixshmem, sys\ntry:\n _posixshmem.shm_unlink(sys.argv[1])\nexcept FileNotFoundError:\n pass\n", shmName]);
+
+  try {
+    unlinkShm();
+    const ok = spawnSync("/bin/sh", [join(pool, "mac-ios.sh"), pool, "bbbox-admin"], {
+      encoding: "utf8",
+      env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: shmName },
+    });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.ok(host.members("_developer").includes("bbbox-admin"));
+    assert.ok(host.calls().some((line) => line.startsWith("sudo -n -H -u bbbox-admin -- python3 ")));
+
+    setShm(0o644);
+    writeFileSync(join(host.state, "processes"), "29999 80001 launchd_sim 1\n");
+    const blocked = spawnSync("/bin/sh", [join(pool, "mac-ios.sh"), pool, "bbbox-admin"], {
+      encoding: "utf8",
+      env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: shmName },
+    });
+    assert.equal(blocked.status, 1);
+    assert.match(blocked.stderr, /Restart this Mac so the boot daemon prepares it before any simulator starts, then run setup-mac\.sh \(or mac-ios\.sh\) again\./);
+    assert.ok(host.daemons().includes(SHMEM_DAEMON));
+
+    writeFileSync(join(host.state, "processes"), "");
+    const missingGroup = spawnSync("/bin/sh", [join(pool, "mac-ios.sh"), pool, "bbbox-admin"], {
+      encoding: "utf8",
+      env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: shmName, SIM_CFPREFS_SHMEM_GROUP: "no_such_group_bbbox" },
+    });
+    assert.equal(missingGroup.status, 1);
+    assert.match(missingGroup.stderr, /Group no_such_group_bbbox does not exist\./);
+    assert.match(missingGroup.stderr, /mac-ios\.sh: device-host install failed\./);
+    assert.doesNotMatch(missingGroup.stderr, /Restart this Mac/);
+    const stubPython = join(host.env.FAKE_MAC_BIN!, "python3");
+    writeFileSync(
+      stubPython,
+      '#!/bin/sh\nif [ "${FAKE_AS:-root}" = bbbox-admin ]; then echo "shm_open EACCES" >&2; exit 1; fi\nexec /usr/bin/python3 "$@"\n',
+      { mode: 0o755 },
+    );
+    try {
+      const denied = spawnSync("/bin/sh", [join(pool, "mac-ios.sh"), pool, "bbbox-admin"], {
+        encoding: "utf8",
+        env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: shmName },
+      });
+      assert.equal(denied.status, 1);
+      assert.match(denied.stderr, /bbbox-admin could not open apple\.sim\.cfprefs\.user\.daemonv read-write; add bbbox-admin to _developer/);
+    } finally {
+      rmSync(stubPython, { force: true });
+    }
+  } finally {
+    unlinkShm();
+  }
+});
+
+test("mac-ios.sh stops before the shm check and tells the operator to run setup again when a slot is still being made (133)", async () => {
+  const host = fakeDeviceHost({ slim: true, template: false });
+  assert.equal(host.run(["init"], "kept=yes\nahead=0\n").status, 0);
+  rmSync(join(host.root, "var/run/bb-box-sim-shmem.ready"), { force: true });
+  const helper = join(host.root, "../host/device-host");
+  writeFileSync(helper, readFileSync(helper, "utf8").replace(/^INSTALL_MAKE_WAIT_S=.*$/m, "INSTALL_MAKE_WAIT_S=1"), { mode: 0o755 });
+  const pool = iosSetup(host);
+  inHelper(host, 'lock_host 60; echo 1 | put "$HOST/generation"; new_slot 1 0 "" host ""');
+  const lockPath = join(host.root, HOST, "slots/1/lock");
+  const holder = spawn(
+    "perl",
+    ["-e", 'use Fcntl ":flock"; $| = 1; open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; print "locked\\n"; <STDIN>;', lockPath],
+    { stdio: ["pipe", "pipe", "inherit"] },
+  );
+  try {
+    await new Promise<void>((resolve, reject) => {
+      holder.stdout!.on("data", (chunk) => {
+        if (String(chunk).includes("locked")) resolve();
+      });
+      holder.on("exit", (code) => reject(new Error(`holder exited early: ${code}`)));
+    });
+    const result = spawnSync("/bin/sh", [join(pool, "mac-ios.sh"), pool, "bbbox-admin"], {
+      encoding: "utf8",
+      env: { ...host.env },
+      timeout: 60_000,
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Slot 1 is still being made/);
+    assert.match(result.stderr, /a slot is still being made, so setup stopped before checking apple\.sim\.cfprefs\.user\.daemonv\. Run setup-mac\.sh \(or mac-ios\.sh\) again once it is done, before restarting this Mac\./);
+    assert.equal(host.file("/var/run/bb-box-sim-shmem.ready"), null);
+  } finally {
+    holder.stdin?.end();
+    if (holder.exitCode === null) holder.kill();
+  }
 });

@@ -65,8 +65,18 @@ test("a slot's device server runs under the host's daemon: delivered, it starts 
   const home = tempDir("slot-home");
   mkdirSync(join(home, ".bb-box/device"), { recursive: true });
   writeFileSync(join(home, ".bb-box/device/host-managed"), "1\n");
-  const keepAlive = spawn("/bin/sh", ["-c", `while :; do /bin/sh -c '${DEVICE_SERVER_WAIT.replaceAll("'", `'\\''`)}'; sleep 1; done`], {
-    env: { ...process.env, HOME: home },
+  const stubBin = join(home, "bin");
+  mkdirSync(stubBin, { recursive: true });
+  writeFileSync(
+    join(stubBin, "sysctl"),
+    '#!/bin/sh\nif [ "$1" = -n ] && [ "$2" = kern.bootsessionuuid ]; then echo test-boot-id; exit 0; fi\nif [ -x /usr/sbin/sysctl ]; then exec /usr/sbin/sysctl "$@"; fi\nexit 1\n',
+    { mode: 0o755 },
+  );
+  const shmemReady = join(home, "sim-shmem.ready");
+  writeFileSync(shmemReady, "test-boot-id\n");
+  const waitScript = DEVICE_SERVER_WAIT.replace("/var/run/bb-box-sim-shmem.ready", shmemReady);
+  const keepAlive = spawn("/bin/sh", ["-c", `while :; do /bin/sh -c '${waitScript.replaceAll("'", `'\\''`)}'; sleep 1; done`], {
+    env: { ...process.env, HOME: home, PATH: `${stubBin}:${process.env.PATH ?? ""}` },
     stdio: "ignore",
     detached: true,
   });
@@ -92,6 +102,7 @@ test("a slot's device server runs under the host's daemon: delivered, it starts 
   assert.equal(restart.code, 0, restart.stderr);
   for (version = null; version !== 42; ) version = await runningVersion(home);
   const log = readFileSync(join(home, ".bb-box/device/server.log"), "utf8");
+  assert.doesNotMatch(log, /timed out waiting for/);
   assert.ok((log.match(/^bb-box-device: start .* by host$/gm)?.length ?? 0) >= 2, log);
   assert.doesNotMatch(log, / by (launchd|systemd|supervisor)$/m, "started by the host's daemon, never by launchctl, systemd or a supervisor");
 });

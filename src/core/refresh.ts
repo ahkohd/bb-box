@@ -596,7 +596,7 @@ export async function refreshImage(options: RefreshOptions): Promise<RefreshResu
     checks.push({ name: "answers as quickly", ...answered });
     const check = trialCheck(images, kind, windowsCheck);
     const ran = await trial.command.run(check.script, { timeoutMs: 10 * 60_000, signal, maxOutputBytes: 256 * 1024 });
-    const failed = ran.stdout.split("\n").filter((line) => /\bFAIL\b/.test(line));
+    const failed = ran.stdout.split("\n").filter((line) => !/^\s/.test(line) && /\bFAIL\b/.test(line));
     for (const line of ran.stdout.split("\n").filter((line) => line.trim())) say(`check: ${line}`);
     checks.push({
       name: check.name,

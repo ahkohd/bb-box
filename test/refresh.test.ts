@@ -1427,3 +1427,24 @@ test("boot.ps1 Get-SmbiosSerial parses SMBIOS tables under pwsh", (t) => {
     truncatedHeader: null,
   });
 });
+
+test("refresh ignores indented continuation lines containing FAIL when counting failed trial checks", async () => {
+  const indentedFailOnPass = fake({
+    check: "iPhone 18 Pro boots ok   booted in 8.0 s\n  note: previous FAIL cleared\n",
+  });
+  const passed = await refresh(indentedFailOnPass);
+  assert.equal(passed.ok, true, passed.reason ?? "");
+
+  const indentedFailOnFailure = fake({
+    check: [
+      "iPhone 18 Pro xcuitest launch FAIL   the UI test showed no launch and automation session",
+      "  2026-12-13 04:57:20 BBProbeUITests-Runner FAIL in helper",
+      "  ** TEST EXECUTE FAILED **",
+      "",
+    ].join("\n"),
+  });
+  const failed = await refresh(indentedFailOnFailure);
+  assert.equal(failed.ok, false);
+  assert.match(failed.reason ?? "", /iPhone 18 Pro xcuitest launch FAIL   the UI test showed no launch and automation session/);
+  assert.doesNotMatch(failed.reason ?? "", /BBProbeUITests-Runner FAIL in helper/);
+});

@@ -64,7 +64,7 @@ done <"$runtimes"
 mv -f "$share/ios/runtimes.tsv.new" "$share/ios/runtimes.tsv"
 chmod -R a+rX "$share/ios" "$share/slot-home"
 
-step "writing device-host's daemons, loaded only by init"
+step "writing device-host's daemons, loading only its simulator preferences shmem boot daemon"
 "$helper" install </dev/null >&2
 
 step "making the carried slots"

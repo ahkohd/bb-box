@@ -4,6 +4,7 @@ import type { CommandTransport, RunResult } from "../../transports/types.ts";
 import type { DaemonKeptByHost } from "../types.ts";
 
 export const DEVICE_HOST_HELPER = "/usr/local/libexec/bb-box/device-host";
+export const DEVICE_HOST_HELPER_VERSION = 8;
 export const DEVICE_HOST_EXITS = { done: 0, failed: 1, usage: 2, lost: 3, notOurs: 4, full: 5, notReady: 6, deleting: 7, lending: 8 } as const;
 export const SLOT_INSTALLER_ENVIRONMENT: Readonly<Record<string, string>> = { BB_INSTALL_SKIP_SERVICE: "1" };
 export const HELD_PORTS = [3000, 4200, 5000, 5173, 8000, 8080, 8081, 19000] as const;
@@ -57,6 +58,7 @@ export interface HostClaim {
 export interface HostStatus {
   readonly helper: number;
   readonly boot: string;
+  readonly simShmemReady: boolean;
   readonly deletingSince: number | null;
   readonly kept: boolean;
   readonly closedSince: number | null;
@@ -174,6 +176,7 @@ export function parseHostStatus(stdout: string): HostStatus | null {
   return {
     helper,
     boot: values.get("boot") ?? "",
+    simShmemReady: values.get("sim_shmem_ready") === "1",
     deletingSince: wholeOrNull(values.get("deleting")),
     kept: values.get("kept") === "1",
     closedSince: wholeOrNull(values.get("closed")),

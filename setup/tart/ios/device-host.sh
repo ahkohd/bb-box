@@ -7,7 +7,7 @@ export PATH LC_ALL
 
 ROOT=
 
-VERSION=7
+VERSION=8
 HOST=$ROOT/var/db/bb-box/host
 SHARE=$ROOT/usr/local/share/bb-box
 IOS_SHARE=$SHARE/ios
@@ -22,6 +22,12 @@ INSTALLED=/usr/local/libexec/bb-box/device-host
 PORTS_PROGRAM=/usr/local/libexec/bb-box/device-host-ports
 HOST_LABEL=app.bb-box.device-host
 PORTS_LABEL=app.bb-box.device-host.ports
+SHMEM_LABEL=app.bb-box.device-host.sim-shmem
+SHMEM_READY_PATH=/var/run/bb-box-sim-shmem.ready
+SHMEM_READY=$ROOT$SHMEM_READY_PATH
+SIM_CFPREFS_SHMEM=apple.sim.cfprefs.user.daemonv
+SIM_CFPREFS_GROUP=_developer
+SIM_CFPREFS_SHMEM_SIZE=16384
 DEVICE_LABEL=app.bb-box.device
 BB_LABEL=app.bb-box.bb
 PREFIX=bbd-
@@ -45,11 +51,13 @@ SECOND_DEVICE_MOST_S=600
 WATCH_EVERY_S=5
 STEP_TRIES=2
 CLAIM_WARM_WAIT_S=300
+INSTALL_MAKE_WAIT_S=120
+INSTALL_SLOT_LOCK_WAIT_S=60
 SWEEPS_KEPT=20
 KEYBOARD_DEFAULTS="com.apple.keyboard.preferences:KeyboardAutocorrection:NO com.apple.keyboard.preferences:KeyboardPeriodShortcut:NO
 com.apple.keyboard.preferences:SmartTyping:NO com.apple.keyboard.predictive:KeyboardPrediction:NO
 com.apple.keyboard.predictive:KeyboardInlineCompletion:NO com.apple.keyboard.ContinuousPath:KeyboardContinuousPathEnabled:NO
-com.apple.Preferences:DidShowContinuousPathIntroduction:YES"
+com.apple.Preferences:DidShowContinuousPathIntroduction:YES com.apple.keyboard.preferences:DidShowContinuousPathIntroduction:YES"
 DAEMON_PATH=/opt/homebrew/opt/node@24/bin:/opt/homebrew/opt/node/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 EXIT_LOST=3
 EXIT_NOT_OURS=4
@@ -81,7 +89,7 @@ attribute() { dscl . -read "/Users/$1" "$2" 2>/dev/null | sed -n -e "s/^$2: //p"
 xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 
 later() {
-  nohup "$@" </dev/null >/dev/null 2>&1 9>&- 8>&- 7>&- &
+  nohup "$@" </dev/null >/dev/null 2>&1 9>&- 8>&- 7>&- 6>&- &
 }
 
 background() {
@@ -373,10 +381,153 @@ device_udid() { field "$(slot_dir "$1")/device" udid; }
 
 device_booted() { simctl "$(slot_user "$1")" list devices 2>/dev/null | grep -F "($2)" | grep -q '(Booted)'; }
 
+simulator_running() {
+  ps -axo comm= 2>/dev/null | awk '/(^|\/)launchd_sim$/ { found = 1; exit } END { exit !found }'
+}
+
+write_shmem_ready() {
+  mkdir -p "$(dirname "$SHMEM_READY")"
+  printf '%s\n' "$(boot_id)" | put "$SHMEM_READY"
+  chmod 644 "$SHMEM_READY"
+}
+
+sim_shmem_ready() (
+  [ "$(cat "$SHMEM_READY" 2>/dev/null)" = "$(boot_id)" ] || exit 1
+  if [ -n "$ROOT" ]; then
+    [ -n "${SIM_CFPREFS_SHMEM_NAME:-}" ] || exit 0
+    name=$SIM_CFPREFS_SHMEM_NAME
+    group=${SIM_CFPREFS_SHMEM_GROUP:-}
+  else
+    name=$SIM_CFPREFS_SHMEM
+    group=$SIM_CFPREFS_GROUP
+  fi
+  python3 -I -c '
+import _posixshmem, grp, os, sys
+name, group_name, size = sys.argv[1], sys.argv[2], int(sys.argv[3])
+euid = os.geteuid()
+if group_name:
+    try:
+        target_gid = grp.getgrnam(group_name).gr_gid
+    except KeyError:
+        sys.exit(1)
+else:
+    target_gid = os.getegid()
+try:
+    fd = _posixshmem.shm_open(name, os.O_RDONLY, 0)
+except OSError:
+    sys.exit(1)
+try:
+    st = os.fstat(fd)
+finally:
+    os.close(fd)
+ok = (euid != 0 or st.st_uid == 0) and st.st_gid == target_gid and (st.st_mode & 0o777) == 0o660 and st.st_size >= size
+sys.exit(0 if ok else 1)
+' "$name" "$group" "$SIM_CFPREFS_SHMEM_SIZE" 2>/dev/null
+)
+
+ensure_sim_cfprefs_shmem() (
+  take_lock 6 "$HOST/sim-shmem.lock" 60 || { echo "Another bb-box command holds the simulator preferences shared memory lock." >&2; exit 1; }
+  if [ -n "$ROOT" ]; then
+    if [ -z "${SIM_CFPREFS_SHMEM_NAME:-}" ]; then
+      write_shmem_ready
+      exit 0
+    fi
+    name=$SIM_CFPREFS_SHMEM_NAME
+    group=${SIM_CFPREFS_SHMEM_GROUP:-}
+  else
+    name=$SIM_CFPREFS_SHMEM
+    group=$SIM_CFPREFS_GROUP
+  fi
+  running=0
+  simulator_running && running=1
+  python3 -I -c '
+import _posixshmem, errno, grp, os, sys
+name, group_name, size, running = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] == "1"
+mode = 0o660
+euid = os.geteuid()
+egid = os.getegid()
+if group_name:
+    try:
+        target_gid = grp.getgrnam(group_name).gr_gid
+    except KeyError:
+        print(f"Group {group_name} does not exist.", file=sys.stderr)
+        sys.exit(1)
+else:
+    target_gid = egid
+def inspect():
+    try:
+        fd = _posixshmem.shm_open(name, os.O_RDONLY, 0)
+    except OSError as err:
+        if err.errno == errno.ENOENT:
+            return None
+        if err.errno == errno.EACCES:
+            return (-1, -1, 0, 0)
+        raise
+    try:
+        st = os.fstat(fd)
+        return st.st_uid, st.st_gid, st.st_mode & 0o777, st.st_size
+    finally:
+        os.close(fd)
+def matches(info):
+    uid, gid, got_mode, got_size = info
+    if euid == 0 and uid != 0:
+        return False
+    return gid == target_gid and got_mode == mode and got_size >= size
+info = inspect()
+if info is not None and matches(info):
+    sys.exit(0)
+if info is not None:
+    if running:
+        uid, gid, got_mode, got_size = info
+        print(f"{name} is uid {uid}, gid {gid}, mode {got_mode:04o} and {got_size} bytes while a simulator runs; expected gid {target_gid}, mode {mode:04o} and at least {size} bytes.", file=sys.stderr)
+        sys.exit(1)
+    try:
+        _posixshmem.shm_unlink(name)
+    except FileNotFoundError:
+        pass
+old_umask = os.umask(0)
+changed_gid = False
+try:
+    if euid == 0 and target_gid != egid:
+        os.setegid(target_gid)
+        changed_gid = True
+    try:
+        fd = _posixshmem.shm_open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, mode)
+    except FileExistsError:
+        after = inspect()
+        if after is not None and matches(after):
+            sys.exit(0)
+        print(f"{name} appeared concurrently with the wrong permissions.", file=sys.stderr)
+        sys.exit(1)
+    try:
+        os.ftruncate(fd, size)
+    except Exception:
+        os.close(fd)
+        try:
+            _posixshmem.shm_unlink(name)
+        except FileNotFoundError:
+            pass
+        raise
+    os.close(fd)
+finally:
+    if changed_gid:
+        os.setegid(egid)
+    os.umask(old_umask)
+' "$name" "$group" "$SIM_CFPREFS_SHMEM_SIZE" "$running"
+  status=$?
+  if [ "$status" = 0 ]; then
+    write_shmem_ready
+  else
+    rm -f "$SHMEM_READY"
+  fi
+  exit "$status"
+)
+
 boot_device() {
   id=$1
   user=$(slot_user "$id") udid=$(device_udid "$id")
   [ -n "$udid" ] || { echo "Slot $id has no device." >&2; return 1; }
+  ensure_sim_cfprefs_shmem || return 1
   device_booted "$id" "$udid" || simctl "$user" boot "$udid" >/dev/null 2>&1 || device_booted "$id" "$udid" ||
     { echo "simctl did not boot $user's device $udid." >&2; return 1; }
   simctl "$user" bootstatus "$udid" -b >/dev/null 2>&1 || { echo "$user's device $udid did not finish booting." >&2; return 1; }
@@ -454,12 +605,16 @@ plist_environment() {
   printf '  </dict>\n'
 }
 
-DEVICE_SERVER_WAIT='d="$HOME/.bb-box/device"; until [ -f "$d/current/src/device/bb-box-device.sh" ] && [ -f "$d/devices.json" ]; do sleep 1; done; exec /bin/sh "$d/current/src/device/bb-box-device.sh" serve'
+DEVICE_SERVER_WAIT='d="$HOME/.bb-box/device"; until [ -f "$d/current/src/device/bb-box-device.sh" ] && [ -f "$d/devices.json" ]; do sleep 1; done; ready=/var/run/bb-box-sim-shmem.ready; boot=$(sysctl -n kern.bootsessionuuid 2>/dev/null || echo unknown); waited=0; while [ "$(cat "$ready" 2>/dev/null)" != "$boot" ] && [ "$waited" -lt 120 ]; do sleep 0.25; waited=$((waited + 1)); done; if [ "$(cat "$ready" 2>/dev/null)" != "$boot" ]; then mkdir -p "$d"; printf "bb-box-device: timed out waiting for %s (boot %s); starting anyway\n" "$ready" "$boot" >>"$d/server.log"; fi; exec /bin/sh "$d/current/src/device/bb-box-device.sh" serve'
 
 write_device_daemon() {
   id=$1
   user=$(slot_user "$id")
   home=/Users/$user
+  device_wait=$DEVICE_SERVER_WAIT
+  if [ -n "$ROOT" ]; then
+    device_wait=$(printf '%s' "$DEVICE_SERVER_WAIT" | sed -e "s|ready=$SHMEM_READY_PATH|ready=\"$SHMEM_READY\"|" -e 's|-lt 120|-lt "${SIM_SHMEM_WAIT_TICKS:-120}"|')
+  fi
   mkdir -p "$(slot_dir "$id")/daemons"
   {
     plist_head
@@ -467,7 +622,7 @@ write_device_daemon() {
     plist_string UserName "$user"
     plist_string GroupName staff
     plist_environment HOME "$home" USER "$user" LOGNAME "$user" PATH "$DAEMON_PATH" BB_PORT_BASE "$(port_base "$id")" BB_PORT_COUNT "$PORT_COUNT"
-    plist_arguments /bin/sh -c "$DEVICE_SERVER_WAIT"
+    plist_arguments /bin/sh -c "$device_wait"
     plist_string WorkingDirectory "$home"
     printf '  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n  <key>ThrottleInterval</key><integer>1</integer>\n'
     plist_string ProcessType Interactive
@@ -475,11 +630,123 @@ write_device_daemon() {
   } | put "$(slot_dir "$id")/daemons/$DEVICE_LABEL.$user.plist"
 }
 
+install_daemon_plist() {
+  plist=$1
+  label=$(basename "$plist" .plist)
+  installed=$DAEMONS/$label.plist
+  mkdir -p "$DAEMONS" && cp "$plist" "$installed.new.$$" && chown root:wheel "$installed.new.$$" && chmod 644 "$installed.new.$$" && mv -f "$installed.new.$$" "$installed"
+}
+
+plist_has_shmem_wait() {
+  [ -f "$1" ] && grep -qF 'bb-box-sim-shmem.ready' "$1"
+}
+
+slot_needs_device_daemon_rewrite() {
+  id=$1
+  user=$(slot_user "$id")
+  label=$DEVICE_LABEL.$user
+  plist=$(slot_dir "$id")/daemons/$label.plist
+  installed=$DAEMONS/$label.plist
+  [ -f "$plist" ] || [ -f "$installed" ] || [ -e "$(slot_dir "$id")/loaded" ] || return 1
+  ! plist_has_shmem_wait "$plist" && return 0
+  if [ -e "$(slot_dir "$id")/loaded" ] || [ -f "$installed" ]; then
+    ! plist_has_shmem_wait "$installed" && return 0
+  fi
+  return 1
+}
+
+rewrite_slot_device_daemon() {
+  id=$1
+  case $(state "$id" is) in ready | held) ;; *) return 0 ;; esac
+  [ "$(state "$id" kind)" = macos ] && return 0
+  number "$(fact "$id" place)" || return 0
+  user=$(slot_user "$id")
+  label=$DEVICE_LABEL.$user
+  plist=$(slot_dir "$id")/daemons/$label.plist
+  [ -f "$plist" ] || [ -f "$DAEMONS/$label.plist" ] || [ -e "$(slot_dir "$id")/loaded" ] || return 0
+  write_device_daemon "$id" || return 1
+  if [ -e "$(slot_dir "$id")/loaded" ] || [ -f "$DAEMONS/$label.plist" ]; then
+    install_daemon_plist "$plist" || return 1
+  fi
+}
+
+making_slot_still_locked() {
+  for id in $(slot_ids); do
+    [ "$(state "$id" is)" = making ] || continue
+    held_elsewhere "$(slot_dir "$id")/lock" || continue
+    echo "$id"
+    return 0
+  done
+  return 1
+}
+
+wait_for_making_slots() {
+  deadline=$(($(now) + INSTALL_MAKE_WAIT_S))
+  while :; do
+    waited=0
+    for id in $(slot_ids); do
+      [ "$(state "$id" is)" = making ] || continue
+      lock=$(slot_dir "$id")/lock
+      held_elsewhere "$lock" || continue
+      left=$((deadline - $(now)))
+      if [ "$left" -le 0 ]; then
+        echo "Slot $id is still being made after ${INSTALL_MAKE_WAIT_S} s." >&2
+        return 1
+      fi
+      waited=1
+      if take_lock 8 "$lock" "$left"; then
+        exec 8>&-
+      else
+        exec 8>&-
+        if [ "$(state "$id" is)" = making ]; then
+          echo "Slot $id is still being made after ${INSTALL_MAKE_WAIT_S} s." >&2
+          return 1
+        fi
+      fi
+    done
+    [ "$waited" = 1 ] || return 0
+    if [ "$(now)" -ge "$deadline" ]; then
+      still=$(making_slot_still_locked) || return 0
+      echo "Slot $still is still being made after ${INSTALL_MAKE_WAIT_S} s." >&2
+      return 1
+    fi
+  done
+}
+
+rewrite_slot_device_daemons() {
+  lock_host 60
+  for id in $(slot_ids); do
+    rewrite_slot_device_daemon "$id" || { unlock_host; return 1; }
+  done
+  unlock_host
+  wait_for_making_slots || return 1
+  for id in $(slot_ids); do
+    case $(state "$id" is) in ready | held) ;; *) continue ;; esac
+    [ "$(state "$id" kind)" = macos ] && continue
+    lock=$(slot_dir "$id")/lock
+    if held_elsewhere "$lock" || slot_needs_device_daemon_rewrite "$id"; then
+      if ! take_lock 8 "$lock" "$INSTALL_SLOT_LOCK_WAIT_S"; then
+        exec 8>&-
+        case $(state "$id" is) in
+          ready | held)
+            [ "$(state "$id" kind)" = macos ] && continue
+            echo "Slot $id's lock stayed held for ${INSTALL_SLOT_LOCK_WAIT_S} s." >&2
+            return 1
+            ;;
+          *) continue ;;
+        esac
+      fi
+      rewrite_slot_device_daemon "$id" || { exec 8>&-; return 1; }
+      exec 8>&-
+    fi
+  done
+}
+
 load_daemon() {
   plist=$1
   label=$(basename "$plist" .plist)
   installed=$DAEMONS/$label.plist
-  cp "$plist" "$installed.new.$$" && chown root:wheel "$installed.new.$$" && chmod 644 "$installed.new.$$" && mv -f "$installed.new.$$" "$installed" || return 1
+  install_daemon_plist "$plist" || return 1
   launchctl bootout "system/$label" >/dev/null 2>&1
   tries=0
   until launchctl bootstrap system "$installed" >/dev/null 2>&1; do
@@ -786,6 +1053,7 @@ init() {
   number "$(cat "$HOST/generation" 2>/dev/null)" || echo 0 | put "$HOST/generation"
   host_daemon_plists
   keep_host_daemons_loaded || fail "launchd did not load the host's daemons."
+  ensure_sim_cfprefs_shmem || fail "Could not prepare the simulator preferences shared memory."
   for key in most ahead resetting-most disk-reserve-gib; do echo "$key=$(setting "$key")"; done
   if kept_host; then echo kept=yes && echo "closed=$(closed && echo yes || echo no)"; fi
 }
@@ -798,6 +1066,7 @@ open_host() {
   read_input "install most ahead resetting-most disk-reserve-gib"
   lock_host 60
   refuse_unless_kept "open"
+  ensure_sim_cfprefs_shmem || fail "Could not prepare the simulator preferences shared memory."
   write_settings
   rm -f "$CLOSED_MARK"
   host_daemon_plists
@@ -845,6 +1114,7 @@ close_host() {
 summary() {
   [ $# -eq 0 ] || quit 2 "usage: device-host summary"
   echo "helper=$VERSION"
+  if sim_shmem_ready; then echo sim_shmem_ready=1; else echo sim_shmem_ready=0; fi
   if kept_host; then echo kept=1; else echo kept=0; fi
   echo "closed=$(field "$CLOSED_MARK" since)"
   if deleting; then echo "deleting=$(field "$HOST/deleting" since)"; else echo deleting=; fi
@@ -1037,6 +1307,7 @@ carry() {
     place=$((place + 1))
   done
   unlock_host
+  ensure_sim_cfprefs_shmem || fail "Could not prepare the simulator preferences shared memory."
   for id in $CARRIED_SLOTS; do
     [ -f "$(slot_dir "$id")/slot" ] || continue
     carry_on "$id"
@@ -1118,15 +1389,16 @@ lend() {
     chmod 700 "$home/.ssh" && chmod 600 "$home/.ssh/authorized_keys" && chown -R "$uid:20" "$home/.ssh" || return 1
   if [ "$kind" = macos ]; then
     unload_daemon "$DEVICE_LABEL.$user"
-    rm -f "$(slot_dir "$id")/daemons/$DEVICE_LABEL.$user.plist"
+    rm -f "$(slot_dir "$id")/daemons/$DEVICE_LABEL.$user.plist" "$(slot_dir "$id")/loaded"
     simctl "$user" shutdown all >/dev/null 2>&1
     simctl "$user" delete all >/dev/null 2>&1 || return 1
     rm -f "$(slot_dir "$id")/device"
     return 0
   fi
+  ensure_sim_cfprefs_shmem || return 1
   copy_server "$id" "$from" || return 1
   write_keyboard_defaults "$id" || :
-  [ -e "$(slot_dir "$id")/loaded" ] || load_slot_daemons "$id"
+  [ -e "$(slot_dir "$id")/loaded" ] || { write_device_daemon "$id" && load_slot_daemons "$id"; }
 }
 
 warm_carried_after() {
@@ -1153,6 +1425,7 @@ claim() {
   [ -f "$dir/slot" ] || quit "$EXIT_LOST" "This host has no slot $id; ask again."
   is=$(state "$id" is)
   [ "$is" = ready ] || quit "$EXIT_NOT_READY" "Slot $id is $is, not ready."
+  sim_shmem_ready || fail "The simulator preferences shared memory on this host is not ready for this boot, so it lends no slot."
   printf 'install=%s\nbox=%s\nthread=%s\nname=%s\nkind=%s\ncreated=%s\nclaimed=%s\n' "$install" "$box" "$thread" "$name" "$kind" "$created" "$(now)" >"$dir/claim.new.$$"
   if ! ln "$dir/claim.new.$$" "$dir/claim" 2>/dev/null; then
     rm -f "$dir/claim.new.$$"
@@ -1192,6 +1465,7 @@ warm() {
   [ "$(state "$id" is)" = ready ] && [ ! -e "$dir/loaded" ] || exit 0
   boot_device "$id" || fail "Could not boot slot $id's device."
   write_keyboard_defaults "$id" || :
+  write_device_daemon "$id" || fail "Could not write slot $id's device daemon."
   load_slot_daemons "$id" || fail "Could not load slot $id's daemons."
   echo "warmed=$id"
 }
@@ -1471,6 +1745,7 @@ clear_bb_state_after_boot() {
 
 resume() {
   [ ! -t 0 ] || exec </dev/null
+  ensure_sim_cfprefs_shmem || echo "Could not prepare the simulator preferences shared memory." >&2
   clear_bb_state_after_boot
   for id in $(stale_work); do later /bin/sh "$SELF" continue "$id"; done
   if sweep_waiting && ! held_elsewhere "$HOST/sweep.lock"; then later /bin/sh "$SELF" reset; fi
@@ -1572,6 +1847,7 @@ status() {
   [ $# -eq 0 ] || quit 2 "usage: device-host status"
   echo "helper=$VERSION"
   echo "boot=$(boot_id)"
+  if sim_shmem_ready; then echo sim_shmem_ready=1; else echo sim_shmem_ready=0; fi
   if deleting; then echo "deleting=$(field "$HOST/deleting" since)"; else echo deleting=; fi
   if kept_host; then echo kept=1; else echo kept=0; fi
   echo "closed=$(field "$CLOSED_MARK" since)"
@@ -1639,11 +1915,20 @@ host_daemon_plists() {
     printf '  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n  <key>ThrottleInterval</key><integer>5</integer>\n'
     plist_tail
   } | put "$HOST/$PORTS_LABEL.plist"
+  {
+    plist_head
+    plist_string Label "$SHMEM_LABEL"
+    plist_arguments /bin/sh "$INSTALLED" sim-shmem
+    printf '  <key>RunAtLoad</key><true/>\n'
+    plist_string StandardErrorPath /var/log/bb-box-device-host.log
+    plist_tail
+  } | put "$HOST/$SHMEM_LABEL.plist"
 }
 
 ports_held_here() { ! kept_host || ! closed; }
 
 keep_host_daemons_loaded() {
+  keep_loaded "$HOST/$SHMEM_LABEL.plist" || return 1
   if ports_held_here; then keep_loaded "$HOST/$PORTS_LABEL.plist" || return 1; else unload_daemon "$PORTS_LABEL"; fi
   keep_loaded "$HOST/$HOST_LABEL.plist"
 }
@@ -1658,20 +1943,23 @@ install() {
   mkdir -p "$HOST/slots" "$HOST/promises" "$HOST/sweep"
   chmod 700 "$HOST"
   host_daemon_plists
-  echo "written=$HOST_LABEL $PORTS_LABEL"
+  rewrite_slot_device_daemons || fail "Could not update the existing slots' device daemon plists."
+  load_daemon "$HOST/$SHMEM_LABEL.plist" || fail "launchd did not load the simulator preferences shmem daemon."
+  ensure_sim_cfprefs_shmem || fail "Could not prepare the simulator preferences shared memory."
+  echo "written=$HOST_LABEL $PORTS_LABEL $SHMEM_LABEL"
   if initialised && ! ports_held_here; then
     unload_daemon "$PORTS_LABEL"
     load_daemon "$HOST/$HOST_LABEL.plist" || fail "launchd did not load the helper's daemon."
-    echo "loaded=$HOST_LABEL"
+    echo "loaded=$HOST_LABEL $SHMEM_LABEL"
     echo "held_ports="
   elif initialised; then
     load_daemon "$HOST/$PORTS_LABEL.plist" || fail "launchd did not load the held ports' daemon."
     load_daemon "$HOST/$HOST_LABEL.plist" || fail "launchd did not load the helper's daemon."
-    echo "loaded=$HOST_LABEL $PORTS_LABEL"
+    echo "loaded=$HOST_LABEL $PORTS_LABEL $SHMEM_LABEL"
     echo "held_ports=$HELD_PORTS"
   else
     unload_host_daemons
-    echo "loaded="
+    echo "loaded=$SHMEM_LABEL"
     echo "held_ports="
   fi
 }
@@ -1706,6 +1994,7 @@ case $verb in
   measure) measure "$@" ;;
   keep-app) keep_app ;;
   refresh-homes) refresh_homes "$@" ;;
+  sim-shmem) ensure_sim_cfprefs_shmem ;;
   version) echo "$VERSION" ;;
-  *) quit 2 "usage: device-host status | summary | init | install | open | close | make | carry | promise | unpromise | vacate | claim <slot> | release <slot> | restart <slot> | reset | daemon <slot> | resume | keep-app | refresh-homes | version" ;;
+  *) quit 2 "usage: device-host status | summary | init | install | open | close | make | carry | promise | unpromise | vacate | claim <slot> | release <slot> | restart <slot> | reset | daemon <slot> | resume | keep-app | refresh-homes | sim-shmem | version" ;;
 esac

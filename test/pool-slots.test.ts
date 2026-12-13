@@ -1,5 +1,8 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { placementOf, placementWords } from "../src/core/device-host.ts";
 import { poolSlotOf, sweepWords } from "../src/backends/ssh-pool/slots.ts";
@@ -171,5 +174,147 @@ describe("the SSH host pool's Mac lends iOS slots only where it can stream a dev
     const warned = (await refusing.doctor(wait())).checks.find((each) => each.id === "devices.mac-1");
     assert.equal(warned?.status, "warn");
     assert.match(warned!.detail, /It lends no ios slot\.$/);
+  });
+});
+
+describe("a pool Mac running the previous iOS slots helper version (133)", { timeout: 120_000 }, () => {
+  it("refuses to offer new ios and shared macos slots with facts only and warns in doctor with the full procedure while keeping held boxes recoverable and releasable", async () => {
+    const pool = fakePoolMac();
+    const backend = pool.backend();
+    await backend.members(wait());
+    const box = identity("ios");
+    const offer = await backend.slots!.offer("ios", null, wait());
+    assert.equal(offer.tier, "make");
+    const taken = await backend.slots!.take(offer, box, wait());
+    assert.ok(!("lost" in taken));
+    const guest = await backend.acquire(box, taken, recordingHooks().hooks, wait());
+
+    for (const helperPath of [join(pool.mac.root, "../host/device-host"), join(pool.mac.data, "usr/local/libexec/bb-box/device-host")]) {
+      writeFileSync(helperPath, readFileSync(helperPath, "utf8").replace(/^VERSION=8$/m, "VERSION=7"), { mode: 0o755 });
+    }
+
+    for (const kind of ["ios", "macos"] as const) {
+      const refused = await backend.slots!.offer(kind, null, wait());
+      assert.equal(refused.tier, "wait");
+      const words = "words" in refused ? refused.words : "";
+      assert.match(words, /runs iOS slots helper version 7; this BB Box needs version 8, so it lends no new ios or shared macos slot\./);
+      assert.doesNotMatch(words, /Copy the whole setup folder|setup-mac\.sh/);
+    }
+
+    const check = (await backend.doctor(wait())).checks.find((each) => each.id === "machine.mac-1.slots");
+    assert.equal(check?.status, "warn");
+    assert.match(check?.detail ?? "", /Its iOS slots helper is version 7; this BB Box needs version 8, so the Mac lends no new ios or shared macos slot\./);
+    assert.match(check?.fix ?? "", /setup\/ssh-pool\/setup-mac\.sh with sudo and its original arguments, including every BB Box install's public key/);
+    assert.match(check?.fix ?? "", /setup\/ssh-pool\/mac-ios\.sh, which touches no key/);
+    assert.match(check?.fix ?? "", /restart mac-1 and run the script again/);
+
+    const held = await backend.held(wait());
+    assert.deepEqual(held.filter((each) => each.owner).map((each) => [each.ref, each.owner?.boxId]), [[guest.ref, box.boxId]]);
+    assert.equal(await backend.power(guest, wait()), "running");
+    await backend.release(guest, releaseHooks().hooks, wait());
+    assert.equal(await backend.power(guest, wait()), null);
+
+    await backend.slots!.maintain([], wait());
+    assert.equal(pool.mac.run(["close"], "install=test\n").status, 0);
+    await backend.maintain(wait());
+    assert.match(pool.mac.file("/var/db/bb-box/host/closed") ?? "", /^since=/);
+  });
+});
+
+describe("a pool Mac whose simulator preferences shared memory is not ready for this boot (133)", { timeout: 120_000 }, () => {
+  it("refuses new ios and shared macos slots during the interval between a failed update install and restart, warns in doctor, and keeps held boxes working", async () => {
+    const shmName = `bbps-${process.pid % 100000}-1`;
+    const runPy = (code: string) => {
+      const res = spawnSync("python3", ["-I", "-c", code, shmName], { encoding: "utf8" });
+      assert.equal(res.status, 0, res.stderr);
+    };
+    const createShm = (mode: number) =>
+      runPy(
+        `import _posixshmem, os, sys\ntry:\n _posixshmem.shm_unlink(sys.argv[1])\nexcept FileNotFoundError:\n pass\nu = os.umask(0)\ntry:\n fd = _posixshmem.shm_open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_EXCL, ${mode})\nfinally:\n os.umask(u)\ntry:\n os.ftruncate(fd, 16384)\nfinally:\n os.close(fd)\n`,
+      );
+    const unlinkShm = () =>
+      spawnSync("python3", ["-I", "-c", "import _posixshmem, sys\ntry:\n _posixshmem.shm_unlink(sys.argv[1])\nexcept FileNotFoundError:\n pass\n", shmName]);
+
+    const pool = fakePoolMac();
+    const runHost = (args: readonly string[], input = "") =>
+      spawnSync("/bin/sh", [join(pool.mac.root, "../host/device-host"), ...args], {
+        input,
+        encoding: "utf8",
+        env: { ...pool.mac.env, SIM_CFPREFS_SHMEM_NAME: shmName },
+        timeout: 60_000,
+      });
+    try {
+      assert.equal(runHost(["sim-shmem"]).status, 0);
+      const backend = pool.backend({}, undefined, { helperCommand: pool.helperCommand.replace(/^env /, `env SIM_CFPREFS_SHMEM_NAME=${shmName} `) });
+      await backend.members(wait());
+      const box = identity("ios");
+      const offer = await backend.slots!.offer("ios", null, wait());
+      assert.equal(offer.tier, "make");
+      const taken = await backend.slots!.take(offer, box, wait());
+      assert.ok(!("lost" in taken));
+      const guest = await backend.acquire(box, taken, recordingHooks().hooks, wait());
+
+      createShm(0o644);
+      writeFileSync(join(pool.mac.state, "processes"), "29999 80001 launchd_sim 1\n");
+      rmSync(join(pool.mac.root, "var/run/bb-box-sim-shmem.ready"), { force: true });
+
+      for (const kind of ["ios", "macos"] as const) {
+        const refused = await backend.slots!.offer(kind, null, wait());
+        assert.equal(refused.tier, "wait");
+        const words = "words" in refused ? refused.words : "";
+        assert.match(words, /The simulator preferences shared memory on the pool's Mac mac-1 is not ready for this boot, so it lends no new ios or shared macos slot\./);
+        assert.doesNotMatch(words, /restart|setup-mac\.sh/i);
+      }
+
+      const check = (await backend.doctor(wait())).checks.find((each) => each.id === "machine.mac-1.slots");
+      assert.equal(check?.status, "warn");
+      assert.match(check?.detail ?? "", /Its simulator preferences shared memory is not ready for this boot, so the Mac lends no new ios or shared macos slot\./);
+      assert.match(check?.fix ?? "", /restart mac-1/);
+      assert.match(check?.fix ?? "", /device-host sim-shmem/);
+
+      const held = await backend.held(wait());
+      assert.deepEqual(held.filter((each) => each.owner).map((each) => [each.ref, each.owner?.boxId]), [[guest.ref, box.boxId]]);
+      assert.equal(await backend.power(guest, wait()), "running");
+      await backend.release(guest, releaseHooks().hooks, wait());
+      assert.equal(await backend.power(guest, wait()), null);
+
+      writeFileSync(join(pool.mac.state, "processes"), "29999 80001 launchd_sim 1\n");
+      assert.equal(runHost(["close"], "install=test\n").status, 0);
+      await backend.maintain(wait());
+      assert.match(pool.mac.file("/var/db/bb-box/host/closed") ?? "", /^since=/);
+
+      writeFileSync(join(pool.mac.state, "processes"), "");
+      assert.equal(runHost(["sim-shmem"]).status, 0);
+      const recovered = await backend.slots!.offer("ios", null, wait());
+      assert.equal(recovered.tier, "make");
+    } finally {
+      unlinkShm();
+    }
+  });
+
+  it("calls open on a closed, not-ready Mac so open repairs shmem when no simulator runs, while keeping open not-ready Macs skipped", async () => {
+    const pool = fakePoolMac();
+    const backend = pool.backend();
+    await backend.members(wait());
+
+    writeFileSync(join(pool.mac.state, "boot"), "BOOT-AFTER-OPEN\n");
+    const openCallsBefore = pool.mac.calls().filter((line) => line.includes("device-host") && line.includes("open")).length;
+    await backend.maintain(wait());
+    const openCallsAfterOpenSkip = pool.mac.calls().filter((line) => line.includes("device-host") && line.includes("open")).length;
+    assert.equal(openCallsAfterOpenSkip, openCallsBefore, "an open, not-ready Mac is skipped");
+
+    assert.equal(pool.mac.run(["sim-shmem"]).status, 0);
+    assert.equal(pool.mac.run(["close"], "install=test\n").status, 0);
+    assert.ok(pool.mac.file("/var/db/bb-box/host/closed"));
+
+    writeFileSync(join(pool.mac.state, "boot"), "BOOT-WHILE-CLOSED\n");
+    const refused = await backend.slots!.offer("ios", null, wait());
+    assert.equal(refused.tier, "wait");
+
+    await backend.maintain(wait());
+    assert.equal(pool.mac.file("/var/db/bb-box/host/closed"), null, "maintain opens a closed, not-ready Mac");
+    assert.equal(pool.mac.file("/var/run/bb-box-sim-shmem.ready"), "BOOT-WHILE-CLOSED\n");
+    const reopened = await backend.slots!.offer("ios", null, wait());
+    assert.equal(reopened.tier, "make");
   });
 });

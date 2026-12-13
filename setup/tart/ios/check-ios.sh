@@ -1,6 +1,7 @@
 #!/bin/sh
 set -u
 
+ROOT=
 share=/usr/local/share/bb-box
 devices=$share/ios/devices.tsv
 boot_limit_s=${BOOT_LIMIT_S:-60}
@@ -15,7 +16,25 @@ failed=0
 line() { printf '%s %s   %s\n' "$1" "$2" "$3"; }
 ok() { line "$1" ok "$2"; }
 fail() { line "$1" FAIL "$2"; failed=1; }
-check() { name=$1; shift; if out=$("$@" 2>&1); then ok "$name" "$(echo "$out" | head -n 1)"; else fail "$name" "$(echo "$out" | head -n 1)"; fi; }
+check() {
+  name=$1
+  shift
+  if out=$("$@" 2>&1); then
+    ok "$name" "$(printf '%s\n' "$out" | head -n 1)"
+  else
+    fail "$name" "$(printf '%s\n' "$out" | head -n 1)"
+  fi
+}
+check_with_tail() {
+  name=$1
+  shift
+  if out=$("$@" 2>&1); then
+    ok "$name" "$(printf '%s\n' "$out" | head -n 1)"
+  else
+    fail "$name" "$(printf '%s\n' "$out" | head -n 1)"
+    printf '%s\n' "$out" | tail -n +2 | head -n 20 | sed 's/^/  /'
+  fi
+}
 now() { python3 -c 'import time; print(f"{time.time():.3f}")'; }
 simctl() { perl -e 'alarm shift; exec @ARGV' "$simctl_most_s" xcrun simctl "$@"; }
 
@@ -77,6 +96,7 @@ keyboard_defaults_hold() {
     [ "$value" = 0 ] || { echo "${setting#*:} is ${value:-unset}, not off"; return 1; }
   done
   [ "$("$simctl_as" spawn "$udid" defaults read com.apple.Preferences DidShowContinuousPathIntroduction 2>/dev/null)" = 1 ] ||
+    [ "$("$simctl_as" spawn "$udid" defaults read com.apple.keyboard.preferences DidShowContinuousPathIntroduction 2>/dev/null)" = 1 ] ||
     { echo "the keyboard's slide to type sheet is not answered"; return 1; }
   echo "autocorrect, smart punctuation, predictions and slide to type off"
 }
@@ -199,19 +219,39 @@ stopped_after() {
   wait "$pid" 2>/dev/null
 }
 
-probe_built=
+probe_work=
+cleanup_probe() { [ -z "${probe_work:-}" ] || rm -rf "$probe_work"; }
+trap cleanup_probe EXIT
+
+log_tail() {
+  python3 -c '
+import sys
+lines = [line.rstrip() for line in open(sys.argv[1], errors="replace") if line.strip()]
+if not lines:
+    print("xcodebuild wrote no log")
+else:
+    for line in lines[-20:]:
+        print(line)
+' "$1"
+}
+
 build_probe() {
-  [ -n "$probe_built" ] && return 0
-  probe_work=$(mktemp -d)
+  [ -n "$probe_work" ] || probe_work=$(mktemp -d)
+  [ -f "$probe_work/.built" ] && return 0
+  rm -rf "$probe_work/probe" "$probe_work/derived"
   cp -R "$share/ios/probe" "$probe_work/probe"
   xcodebuild -project "$probe_work/probe/BBProbe.xcodeproj" -scheme BBProbe -destination "generic/platform=iOS Simulator" \
-    -derivedDataPath "$probe_work/derived" build-for-testing -quiet >"$probe_work/build.log" 2>&1 || { tail -n 5 "$probe_work/build.log"; return 1; }
-  probe_built=1
+    -derivedDataPath "$probe_work/derived" build-for-testing -quiet >"$probe_work/build.log" 2>&1 || return 1
+  : >"$probe_work/.built"
 }
 
 uitest_launch_within() {
   udid=$1
-  build_probe || { echo "the probe app did not build"; return 1; }
+  if ! build_probe; then
+    echo "the probe app did not build"
+    log_tail "$probe_work/build.log"
+    return 1
+  fi
   log=$probe_work/test-$udid.log
   xcodebuild test-without-building -project "$probe_work/probe/BBProbe.xcodeproj" -scheme BBProbe -destination "id=$udid" \
     -derivedDataPath "$probe_work/derived" -collect-test-diagnostics never \
@@ -219,15 +259,31 @@ uitest_launch_within() {
   stopped_after "$!" "$uitest_most_s"
   python3 -c '
 import re, sys
-text = open(sys.argv[1]).read()
+text = open(sys.argv[1], errors="replace").read()
+def print_tail():
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        print("xcodebuild wrote no log")
+    else:
+        for line in lines[-20:]:
+            print(line)
 launch = re.search(r"t = +([0-9.]+)s +Launch ", text)
 session = re.search(r"t = +([0-9.]+)s +Setting up automation session", text)
 passed = re.search(r"Test Case .*testLaunchAndTap\]. passed", text) is not None
 if not (launch and session):
-    print("the UI test showed no launch and automation session"); sys.exit(1)
+    print("the UI test showed no launch and automation session")
+    print_tail()
+    sys.exit(1)
 took, limit = float(session.group(1)) - float(launch.group(1)), float(sys.argv[2])
-print(f"an XCUITest launch reached its automation session in {took:.1f} s, within {limit:.0f} s" if took <= limit else f"an XCUITest launch took {took:.1f} s to reach its automation session, over {limit:.0f} s")
-sys.exit(0 if took <= limit and passed else 1)
+if took > limit:
+    print(f"an XCUITest launch took {took:.1f} s to reach its automation session, over {limit:.0f} s")
+    print_tail()
+    sys.exit(1)
+if not passed:
+    print(f"the UI test reached its automation session in {took:.1f} s, but did not pass")
+    print_tail()
+    sys.exit(1)
+print(f"an XCUITest launch reached its automation session in {took:.1f} s, within {limit:.0f} s")
 ' "$log" "$launch_limit_s"
 }
 
@@ -323,9 +379,52 @@ held_ports_free() {
   echo "nothing listens at 3000, 4200, 5000, 5173, 8000, 8080, 8081 or 19000, on 127.0.0.1 or ::1"
 }
 
+sim_cfprefs_shmem_plist=/Library/LaunchDaemons/app.bb-box.device-host.sim-shmem.plist
+sim_cfprefs_shmem_name=apple.sim.cfprefs.user.daemonv
+sim_cfprefs_shmem_group=_developer
+
+sim_cfprefs_shmem_shared() {
+  if [ -n "$ROOT" ]; then
+    sim_plist=${SIM_CFPREFS_SHMEM_PLIST:-$ROOT$sim_cfprefs_shmem_plist}
+    sim_name=${SIM_CFPREFS_SHMEM_NAME:-$sim_cfprefs_shmem_name}
+    sim_group=${SIM_CFPREFS_SHMEM_GROUP:-$sim_cfprefs_shmem_group}
+    sim_require_root=0
+  else
+    sim_plist=$sim_cfprefs_shmem_plist
+    sim_name=$sim_cfprefs_shmem_name
+    sim_group=$sim_cfprefs_shmem_group
+    sim_require_root=1
+  fi
+  [ -s "$sim_plist" ] || { echo "$sim_plist is missing"; return 1; }
+  python3 -I -c '
+import _posixshmem, errno, grp, os, sys
+name, group_name, require_root = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+try:
+    target_gid = grp.getgrnam(group_name).gr_gid
+except KeyError:
+    print(f"group {group_name} does not exist")
+    sys.exit(1)
+try:
+    fd = _posixshmem.shm_open(name, os.O_RDWR, 0)
+except OSError as err:
+    print(f"{name} could not be opened read-write: {err.strerror or errno.errorcode.get(err.errno, err.errno)}")
+    sys.exit(1)
+try:
+    st = os.fstat(fd)
+finally:
+    os.close(fd)
+mode = st.st_mode & 0o777
+if (require_root and st.st_uid != 0) or st.st_gid != target_gid or mode != 0o660 or st.st_size < 16384:
+    print(f"{name} is uid {st.st_uid}, gid {st.st_gid}, mode {mode:04o} and {st.st_size} bytes, not root:{group_name} (gid {target_gid}), mode 0660 and at least 16384")
+    sys.exit(1)
+print(f"{name} is uid {st.st_uid}, group {group_name}, mode {mode:04o}, {st.st_size} bytes, writable by {group_name}")
+' "$sim_name" "$sim_group" "$sim_require_root"
+}
+
 check "device-host" sudo -n "$helper" version
 check "device-host daemons" daemons_written_not_loaded
 check "held ports free" held_ports_free
+check "simulator preferences shmem" sim_cfprefs_shmem_shared
 check "carried slots" carried_slots_ready
 check "slot uids" slot_uids_only_carried
 check "slot clipboard" carried_slot_clipboard_works
@@ -340,6 +439,7 @@ list=$(ls "$share"/ios/ios-*.txt 2>/dev/null | head -n 1)
 
 tab=$(printf '\t')
 models=${1:-}
+probe_work=$(mktemp -d)
 while IFS="$tab" read -r model type width height; do
   [ -n "$model" ] || continue
   if [ -n "$models" ] && ! printf '%s\n' "$models" | tr ',' '\n' | grep -qxF "$model"; then continue; fi
@@ -362,8 +462,7 @@ while IFS="$tab" read -r model type width height; do
   check "$model status bar" status_bar_reads_back "$udid"
   check "$model lock state" lock_state_reads "$udid"
   check "$model idle cpu" idle_cpu_within "$udid"
-  check "$model xcuitest launch" uitest_launch_within "$udid"
+  check_with_tail "$model xcuitest launch" uitest_launch_within "$udid"
   [ -n "$was_booted" ] || simctl shutdown "$udid" 2>/dev/null || fail "$model shuts down" "simctl shutdown did not end within $simctl_most_s s"
 done <"$devices"
-[ -z "${probe_work:-}" ] || rm -rf "$probe_work"
 exit "$failed"

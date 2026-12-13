@@ -32,6 +32,11 @@ idb_sha256=$(pin IDB_SHA256)
 as_admin() { (cd / && sudo -n -H -u "$admin" -- "$@"); }
 simctl() { as_admin xcrun simctl "$@"; }
 
+if dscl . -read /Groups/_developer >/dev/null 2>&1; then
+  dseditgroup -o edit -a "$admin" -t user _developer
+  dsmemberutil flushcache >/dev/null 2>&1 || true
+fi
+
 install_companion() {
   target=$companion_root/idb_companion-$idb_version
   if [ -x "$ROOT$target/idb_companion" ] && [ "$(cat "$ROOT$share/ios/companion" 2>/dev/null)" = "$idb_version" ]; then return 0; fi
@@ -204,14 +209,57 @@ rm -f "$sorted"
 printf '%s\t%s\t%s\t%s\n' "$runtime" "$os" "$build" "$list" >"$ROOT$share/ios/runtimes.tsv"
 chmod -R a+rX "$ROOT$share/ios" "$ROOT$share/slot-home"
 
-/bin/sh "$ROOT$helper" install </dev/null >/dev/null
+run_device_host_setup() {
+  verb=$1
+  err_file=$(mktemp)
+  if /bin/sh "$ROOT$helper" "$verb" >/dev/null 2>"$err_file"; then
+    rm -f "$err_file"
+    return 0
+  fi
+  err=$(cat "$err_file")
+  rm -f "$err_file"
+  [ -z "$err" ] || printf '%s\n' "$err" >&2
+  case $err in
+    *"while a simulator runs"*)
+      die "a running simulator holds apple.sim.cfprefs.user.daemonv with the wrong permissions. Restart this Mac so the boot daemon prepares it before any simulator starts, then run setup-mac.sh (or mac-ios.sh) again."
+      ;;
+    *"is still being made"*)
+      die "a slot is still being made, so setup stopped before checking apple.sim.cfprefs.user.daemonv. Run setup-mac.sh (or mac-ios.sh) again once it is done, before restarting this Mac."
+      ;;
+    *)
+      die "device-host $verb failed."
+      ;;
+  esac
+}
+
+verify_admin_sim_shmem() {
+  if [ -n "$ROOT" ]; then
+    [ -n "${SIM_CFPREFS_SHMEM_NAME:-}" ] || return 0
+    shm_name=$SIM_CFPREFS_SHMEM_NAME
+  else
+    shm_name=apple.sim.cfprefs.user.daemonv
+  fi
+  as_admin python3 -I -c '
+import _posixshmem, errno, os, sys
+name, account = sys.argv[1], sys.argv[2]
+try:
+    fd = _posixshmem.shm_open(name, os.O_RDWR, 0)
+except OSError as err:
+    print(f"{name} could not be opened read-write as {account}: {err.strerror or errno.errorcode.get(err.errno, err.errno)}", file=sys.stderr)
+    sys.exit(1)
+os.close(fd)
+' "$shm_name" "$admin"
+}
+
+run_device_host_setup install </dev/null
 if [ -n "${HOST_SETTINGS:-}" ]; then
   step "writing device-host's daemons and setting it up as a host bb-box deletes after its last box"
-  printf '%s\n' "$HOST_SETTINGS" | /bin/sh "$ROOT$helper" init >/dev/null
+  printf '%s\n' "$HOST_SETTINGS" | run_device_host_setup init
 else
   step "writing device-host's daemons and setting it up as a kept host, closed until bb-box opens it"
-  printf 'kept=yes\nmost=12\nahead=1\nresetting-most=4\ndisk-reserve-gib=40\n' | /bin/sh "$ROOT$helper" init >/dev/null
+  printf 'kept=yes\nmost=12\nahead=1\nresetting-most=4\ndisk-reserve-gib=40\n' | run_device_host_setup init
 fi
+verify_admin_sim_shmem || die "$admin could not open apple.sim.cfprefs.user.daemonv read-write; add $admin to _developer and run this script again."
 if [ -z "${HOST_SETTINGS:-}" ]; then
   step "checking that a slot's user, with no desktop session, can set and read its device's clipboard"
   if said=$(slot_clipboard_works); then

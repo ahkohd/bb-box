@@ -725,6 +725,7 @@ test("setup-mac.sh makes the admin user, installs the helper, template, Homebrew
 
   const admin = mac.user("bbbox-admin")!;
   assert.deepEqual([admin.RealName, admin.IsHidden, admin.NFSHomeDirectory], ["bb-box admin", "1", "/private/var/bbbox-admin"]);
+  assert.ok(mac.members("_developer").includes("bbbox-admin"));
   assert.equal(statSync(join(mac.root, "private/var/bbbox-admin")).mode & 0o777, 0o700, "closed to box users, in staff (047)");
   // bb-box-own, which runs a granted program as its own responsible process (058).
   assert.ok(statSync(join(mac.root, "usr/local/bin/bb-box-own")).mode & 0o111, "bb-box-own is built");
@@ -1323,7 +1324,7 @@ interface SlotsAnswer {
 function withSlots(mac: FakeMacos, answer: SlotsAnswer): string {
   const { held = 0, ready = 0, making = 0, releasing = 0, waiting = 0, summaryExit = 0, silent = false, refreshExit = 0 } = answer;
   const said = join(mac.state, "device-host-calls");
-  const counts = silent ? "" : `printf 'helper=7\\nkept=1\\nheld=${held}\\nready=${ready}\\nmaking=${making}\\nreleasing=${releasing}\\nresetting=0\\nwaiting=${waiting}\\n'`;
+  const counts = silent ? "" : `printf 'helper=8\\nkept=1\\nheld=${held}\\nready=${ready}\\nmaking=${making}\\nreleasing=${releasing}\\nresetting=0\\nwaiting=${waiting}\\n'`;
   mkdirSync(join(mac.root, "usr/local/libexec/bb-box"), { recursive: true });
   writeFileSync(
     join(mac.root, "usr/local/libexec/bb-box/device-host"),
