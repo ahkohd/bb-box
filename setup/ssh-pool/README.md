@@ -371,7 +371,8 @@ helper back and remove what `mac-ios.sh` added:
 ```sh
 sudo launchctl bootout system/app.bb-box.device-host
 sudo launchctl bootout system/app.bb-box.device-host.ports
-sudo rm -f /Library/LaunchDaemons/app.bb-box.device-host.plist /Library/LaunchDaemons/app.bb-box.device-host.ports.plist
+sudo launchctl bootout system/app.bb-box.device-host.sim-shmem
+sudo rm -f /Library/LaunchDaemons/app.bb-box.device-host.plist /Library/LaunchDaemons/app.bb-box.device-host.ports.plist /Library/LaunchDaemons/app.bb-box.device-host.sim-shmem.plist
 sudo rm -rf /var/db/bb-box/host /usr/local/libexec/bb-box/device-host /usr/local/libexec/bb-box/device-host-ports /usr/local/share/bb-box/ios /usr/local/share/bb-box/slot-home
 sudo cp -p /var/root/bb-box-backup/machine /usr/local/libexec/bb-box/machine.new
 sudo mv -f /usr/local/libexec/bb-box/machine.new /usr/local/libexec/bb-box/machine
@@ -641,7 +642,8 @@ starting, which a pool cannot do.
    ```sh
    sudo launchctl bootout system/app.bb-box.device-host
    sudo launchctl bootout system/app.bb-box.device-host.ports
-   sudo rm -f /Library/LaunchDaemons/app.bb-box.device-host.plist /Library/LaunchDaemons/app.bb-box.device-host.ports.plist
+   sudo launchctl bootout system/app.bb-box.device-host.sim-shmem
+   sudo rm -f /Library/LaunchDaemons/app.bb-box.device-host.plist /Library/LaunchDaemons/app.bb-box.device-host.ports.plist /Library/LaunchDaemons/app.bb-box.device-host.sim-shmem.plist
    ```
 
 6. Remove what `setup-mac.sh` added:

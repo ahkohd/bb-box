@@ -199,27 +199,18 @@ test("a slot's clipboard: the image's check and the pool's setup run one script 
   assert.match(pool, /echo "warning=A slot cannot set or read its device's clipboard/);
 });
 
-test("host-ios installs the simulator preferences shmem boot daemon and runs it before carried slots, and check-ios verifies it", () => {
-  const host = read("host-ios.sh");
-  assert.match(host, /\/Library\/LaunchDaemons\/dev\.bb-box\.sim-cfprefs-shmem\.plist/);
-  assert.match(host, /<string>sim-shmem<\/string>/);
-  const shmemAt = host.indexOf('"$helper" sim-shmem');
-  const carryAt = host.indexOf('"$helper" carry');
-  assert.ok(shmemAt > 0 && carryAt > shmemAt);
-  const check = read("check-ios.sh");
-  assert.match(check, /check "simulator preferences shmem" sim_cfprefs_shmem_shared/);
-});
-
-test("check-ios prints the plain verdict first and the useful tail of xcodebuild's log on XCUITest failure, and checks simulator preferences shmem", (t) => {
+test("check-ios scopes failure tails to XCUITest, caps them at 20 lines, and verifies the simulator preferences shmem", () => {
   const probe = spawnSync("python3", ["-I", "-c", "import _posixshmem"], { encoding: "utf8" });
-  if (probe.status !== 0) return t.skip("no python3 _posixshmem");
+  assert.equal(probe.status, 0, probe.stderr);
+  const groupName = spawnSync("id", ["-gn"], { encoding: "utf8" }).stdout.trim();
+  assert.ok(groupName.length > 0);
   const dir = mkdtempSync(join(tmpdir(), "check-ios-uitest-"));
   const share = join(dir, "share");
   const bin = join(dir, "bin");
   mkdirSync(join(share, "ios", "probe"), { recursive: true });
   mkdirSync(bin, { recursive: true });
   writeFileSync(join(share, "ios", "probe", "placeholder"), "probe\n");
-  const plist = join(dir, "dev.bb-box.sim-cfprefs-shmem.plist");
+  const plist = join(dir, "app.bb-box.device-host.sim-shmem.plist");
   writeFileSync(plist, "<plist/>\n");
 
   const fullCheck = read("check-ios.sh");
@@ -254,19 +245,27 @@ test("check-ios prints the plain verdict first and the useful tail of xcodebuild
   const runCheck = (body: string, extraEnv: Record<string, string> = {}) =>
     spawnSync("/bin/sh", ["-c", `. '${libPath}'\nprobe_work=$(mktemp -d)\n${body}\nexit "$failed"`], {
       encoding: "utf8",
-      env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, SIM_CFPREFS_SHMEM_PLIST: plist, ...extraEnv },
+      env: {
+        ...process.env,
+        PATH: `${bin}:/usr/bin:/bin`,
+        SIM_CFPREFS_SHMEM_PLIST: plist,
+        SIM_CFPREFS_SHMEM_GROUP: groupName,
+        ...extraEnv,
+      },
     });
 
-  const shmName = `bbbox-check-shm-${process.pid}-${Date.now()}`;
-  const setShm = (mode: number) => {
+  const shmName = `bbchk-${process.pid % 100000}-${Date.now() % 100000}`;
+  assert.ok(shmName.length < 30);
+  const setShm = (mode: number, size = 16384) => {
     const out = spawnSync(
       "python3",
       [
         "-I",
         "-c",
-        "import _posixshmem, os, sys\ntry:\n _posixshmem.shm_unlink(sys.argv[1])\nexcept FileNotFoundError:\n pass\nold = os.umask(0)\ntry:\n fd = _posixshmem.shm_open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_EXCL, int(sys.argv[2], 8))\nfinally:\n os.umask(old)\nos.ftruncate(fd, 16384)\nos.close(fd)\n",
+        "import _posixshmem, os, sys\ntry:\n _posixshmem.shm_unlink(sys.argv[1])\nexcept FileNotFoundError:\n pass\nold = os.umask(0)\ntry:\n fd = _posixshmem.shm_open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_EXCL, int(sys.argv[2], 8))\nfinally:\n os.umask(old)\nos.ftruncate(fd, int(sys.argv[3]))\nos.close(fd)\n",
         shmName,
         mode.toString(8),
+        String(size),
       ],
       { encoding: "utf8" },
     );
@@ -277,6 +276,18 @@ test("check-ios prints the plain verdict first and the useful tail of xcodebuild
   };
 
   try {
+    const plainMultiLine = runCheck('noisy() { printf "first verdict\\nuser=alice thread=thr_secret\\n"; return 1; }\ncheck "carried slots" noisy');
+    assert.equal(plainMultiLine.status, 1);
+    assert.equal(plainMultiLine.stdout, "carried slots FAIL   first verdict\n");
+
+    const cappedTail = runCheck('verbose() { echo "top verdict"; i=1; while [ "$i" -le 30 ]; do echo "line-$i"; i=$((i + 1)); done; return 1; }\ncheck_with_tail "iPhone 18 Pro xcuitest launch" verbose');
+    assert.equal(cappedTail.status, 1);
+    const cappedLines = cappedTail.stdout.trimEnd().split("\n");
+    assert.equal(cappedLines.length, 21);
+    assert.equal(cappedLines[0], "iPhone 18 Pro xcuitest launch FAIL   top verdict");
+    assert.equal(cappedLines[1], "  line-1");
+    assert.equal(cappedLines[20], "  line-20");
+
     const failLog = join(dir, "fail.log");
     writeFileSync(
       failLog,
@@ -293,7 +304,7 @@ test("check-ios prints the plain verdict first and the useful tail of xcodebuild
         "** TEST EXECUTE FAILED **",
       ].join("\n") + "\n",
     );
-    const failedRun = runCheck('check "iPhone 18 Pro xcuitest launch" uitest_launch_within 81811189', {
+    const failedRun = runCheck('check_with_tail "iPhone 18 Pro xcuitest launch" uitest_launch_within 81811189', {
       FAKE_XCODEBUILD_LOG: failLog,
       FAKE_TEST_EXIT: "65",
     });
@@ -304,9 +315,9 @@ test("check-ios prints the plain verdict first and the useful tail of xcodebuild
     assert.ok(failLines.slice(1).every((line) => line.startsWith("  ")));
     assert.ok(failLines.some((line) => line.includes("Timed out waiting for AX loaded notification")));
     assert.ok(failLines.some((line) => line.includes("** TEST EXECUTE FAILED **")));
-    assert.equal(failLines.filter((line) => /\bFAIL\b/.test(line)).length, 1);
+    assert.equal(failLines.filter((line) => !/^\s/.test(line) && /\bFAIL\b/.test(line)).length, 1);
 
-    const buildFail = runCheck('check "iPhone 18 Pro xcuitest launch" uitest_launch_within 81811189', {
+    const buildFail = runCheck('check_with_tail "iPhone 18 Pro xcuitest launch" uitest_launch_within 81811189', {
       FAKE_BUILD_FAIL: "1",
       FAKE_XCODEBUILD_LOG: failLog,
     });
@@ -325,7 +336,7 @@ test("check-ios prints the plain verdict first and the useful tail of xcodebuild
         "Test Case '-[BBProbeUITests.BBProbeUITests testLaunchAndTap]' passed (5.823 seconds).",
       ].join("\n") + "\n",
     );
-    const passedRun = runCheck('check "iPhone 18 Pro xcuitest launch" uitest_launch_within 81811189', {
+    const passedRun = runCheck('check_with_tail "iPhone 18 Pro xcuitest launch" uitest_launch_within 81811189', {
       FAKE_XCODEBUILD_LOG: passLog,
       FAKE_TEST_EXIT: "0",
     });
@@ -342,7 +353,7 @@ test("check-ios prints the plain verdict first and the useful tail of xcodebuild
         "Test Case '-[BBProbeUITests.BBProbeUITests testLaunchAndTap]' passed (8.100 seconds).",
       ].join("\n") + "\n",
     );
-    const slowRun = runCheck('check "iPhone 18 Pro xcuitest launch" uitest_launch_within 81811189', {
+    const slowRun = runCheck('check_with_tail "iPhone 18 Pro xcuitest launch" uitest_launch_within 81811189', {
       FAKE_XCODEBUILD_LOG: slowLog,
       FAKE_TEST_EXIT: "0",
     });
@@ -351,15 +362,40 @@ test("check-ios prints the plain verdict first and the useful tail of xcodebuild
     assert.equal(slowLines[0], "iPhone 18 Pro xcuitest launch FAIL   an XCUITest launch took 4.5 s to reach its automation session, over 3 s");
     assert.ok(slowLines.some((line) => line.includes("Setting up automation session")));
 
-    setShm(0o666);
+    setShm(0o660, 16384);
     const shmOk = runCheck('check "simulator preferences shmem" sim_cfprefs_shmem_shared', { SIM_CFPREFS_SHMEM_NAME: shmName });
     assert.equal(shmOk.status, 0, shmOk.stdout + shmOk.stderr);
-    assert.match(shmOk.stdout, /^simulator preferences shmem ok   .*0666, 16384 bytes, writable across users\n$/);
+    assert.match(shmOk.stdout, new RegExp(`^simulator preferences shmem ok   ${shmName} is uid \\d+, group ${groupName}, mode 0660, 16384 bytes, writable by ${groupName}\\n$`));
 
-    setShm(0o644);
+    setShm(0o644, 16384);
     const shmPrivate = runCheck('check "simulator preferences shmem" sim_cfprefs_shmem_shared', { SIM_CFPREFS_SHMEM_NAME: shmName });
     assert.equal(shmPrivate.status, 1);
     assert.match(shmPrivate.stdout, /^simulator preferences shmem FAIL   .*mode 0644/);
+
+    setShm(0o666, 16384);
+    const shmWorld = runCheck('check "simulator preferences shmem" sim_cfprefs_shmem_shared', { SIM_CFPREFS_SHMEM_NAME: shmName });
+    assert.equal(shmWorld.status, 1);
+    assert.match(shmWorld.stdout, /^simulator preferences shmem FAIL   .*mode 0666/);
+
+    setShm(0o660, 4096);
+    const shmSmall = runCheck('check "simulator preferences shmem" sim_cfprefs_shmem_shared', { SIM_CFPREFS_SHMEM_NAME: shmName });
+    assert.equal(shmSmall.status, 1);
+    assert.match(shmSmall.stdout, /^simulator preferences shmem FAIL   .*4096 bytes/);
+
+    setShm(0o660, 16384);
+    const shmMissingPlist = runCheck('check "simulator preferences shmem" sim_cfprefs_shmem_shared', {
+      SIM_CFPREFS_SHMEM_NAME: shmName,
+      SIM_CFPREFS_SHMEM_PLIST: join(dir, "missing.plist"),
+    });
+    assert.equal(shmMissingPlist.status, 1);
+    assert.match(shmMissingPlist.stdout, /^simulator preferences shmem FAIL   .*missing\.plist is missing/);
+
+    const shmBadGroup = runCheck('check "simulator preferences shmem" sim_cfprefs_shmem_shared', {
+      SIM_CFPREFS_SHMEM_NAME: shmName,
+      SIM_CFPREFS_SHMEM_GROUP: "no_such_group_bbbox",
+    });
+    assert.equal(shmBadGroup.status, 1);
+    assert.match(shmBadGroup.stdout, /^simulator preferences shmem FAIL   group no_such_group_bbbox does not exist/);
   } finally {
     unlinkShm();
     rmSync(dir, { recursive: true, force: true });

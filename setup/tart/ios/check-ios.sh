@@ -22,7 +22,16 @@ check() {
     ok "$name" "$(printf '%s\n' "$out" | head -n 1)"
   else
     fail "$name" "$(printf '%s\n' "$out" | head -n 1)"
-    printf '%s\n' "$out" | tail -n +2 | sed 's/^/  /'
+  fi
+}
+check_with_tail() {
+  name=$1
+  shift
+  if out=$("$@" 2>&1); then
+    ok "$name" "$(printf '%s\n' "$out" | head -n 1)"
+  else
+    fail "$name" "$(printf '%s\n' "$out" | head -n 1)"
+    printf '%s\n' "$out" | tail -n +2 | head -n 20 | sed 's/^/  /'
   fi
 }
 now() { python3 -c 'import time; print(f"{time.time():.3f}")'; }
@@ -368,14 +377,20 @@ held_ports_free() {
   echo "nothing listens at 3000, 4200, 5000, 5173, 8000, 8080, 8081 or 19000, on 127.0.0.1 or ::1"
 }
 
-sim_cfprefs_shmem_plist=${SIM_CFPREFS_SHMEM_PLIST:-/Library/LaunchDaemons/dev.bb-box.sim-cfprefs-shmem.plist}
+sim_cfprefs_shmem_plist=${SIM_CFPREFS_SHMEM_PLIST:-/Library/LaunchDaemons/app.bb-box.device-host.sim-shmem.plist}
 sim_cfprefs_shmem_name=${SIM_CFPREFS_SHMEM_NAME:-apple.sim.cfprefs.user.daemonv}
+sim_cfprefs_shmem_group=${SIM_CFPREFS_SHMEM_GROUP:-_developer}
 
 sim_cfprefs_shmem_shared() {
   [ -s "$sim_cfprefs_shmem_plist" ] || { echo "$sim_cfprefs_shmem_plist is missing"; return 1; }
   python3 -I -c '
-import _posixshmem, errno, os, sys
-name = sys.argv[1]
+import _posixshmem, errno, grp, os, sys
+name, group_name = sys.argv[1], sys.argv[2]
+try:
+    target_gid = grp.getgrnam(group_name).gr_gid
+except KeyError:
+    print(f"group {group_name} does not exist")
+    sys.exit(1)
 try:
     fd = _posixshmem.shm_open(name, os.O_RDWR, 0)
 except OSError as err:
@@ -386,11 +401,12 @@ try:
 finally:
     os.close(fd)
 mode = st.st_mode & 0o777
-if (mode & 0o666) != 0o666 or st.st_size < 16384:
-    print(f"{name} is mode {mode:04o} and {st.st_size} bytes, not 0666 and at least 16384")
+require_root = name == "apple.sim.cfprefs.user.daemonv"
+if (require_root and st.st_uid != 0) or st.st_gid != target_gid or mode != 0o660 or st.st_size < 16384:
+    print(f"{name} is uid {st.st_uid}, gid {st.st_gid}, mode {mode:04o} and {st.st_size} bytes, not root:{group_name} (gid {target_gid}), mode 0660 and at least 16384")
     sys.exit(1)
-print(f"{name} is mode {mode:04o}, {st.st_size} bytes, writable across users")
-' "$sim_cfprefs_shmem_name"
+print(f"{name} is uid {st.st_uid}, group {group_name}, mode {mode:04o}, {st.st_size} bytes, writable by {group_name}")
+' "$sim_cfprefs_shmem_name" "$sim_cfprefs_shmem_group"
 }
 
 check "device-host" sudo -n "$helper" version
@@ -434,7 +450,7 @@ while IFS="$tab" read -r model type width height; do
   check "$model status bar" status_bar_reads_back "$udid"
   check "$model lock state" lock_state_reads "$udid"
   check "$model idle cpu" idle_cpu_within "$udid"
-  check "$model xcuitest launch" uitest_launch_within "$udid"
+  check_with_tail "$model xcuitest launch" uitest_launch_within "$udid"
   [ -n "$was_booted" ] || simctl shutdown "$udid" 2>/dev/null || fail "$model shuts down" "simctl shutdown did not end within $simctl_most_s s"
 done <"$devices"
 exit "$failed"

@@ -19,6 +19,7 @@ const OPEN = (ahead = 0, most = 12) => `install=inst_a\nmost=${most}\nahead=${ah
 const HOST = "/var/db/bb-box/host";
 const HELPER_DAEMON = "app.bb-box.device-host";
 const PORTS_DAEMON = "app.bb-box.device-host.ports";
+const SHMEM_DAEMON = "app.bb-box.device-host.sim-shmem";
 
 function lines(stdout: string): Map<string, string> {
   return new Map(stdout.trim().split("\n").filter(Boolean).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
@@ -216,7 +217,7 @@ test("a kept host, as the pool's Mac is, starts closed with no carried slots, ho
   const host = kept();
   assert.equal(host.file(`${HOST}/kept`), "");
   assert.match(host.file(`${HOST}/closed`)!, /^since=\d+\n$/);
-  assert.deepEqual(host.daemons(), [HELPER_DAEMON], "its own daemon, for resume and the sweeps, and no held ports while closed");
+  assert.deepEqual(host.daemons(), [HELPER_DAEMON, SHMEM_DAEMON], "its own daemon, for resume and the sweeps, its simulator shmem daemon, and no held ports while closed");
   assert.deepEqual(host.run(["carry"]), { status: 2, stdout: "", stderr: "A kept host, such as the pool's Mac, has no carried slots.\n" });
   for (const [args, input] of [[["make"], ""], [["promise"], BOX()], [["claim", "1"], SLOT_CLAIM()]] as const) {
     const refused = host.run(args, input);
@@ -228,7 +229,7 @@ test("a kept host, as the pool's Mac is, starts closed with no carried slots, ho
   const open = host.run(["open"], OPEN(0, 6));
   assert.deepEqual(open, { status: 0, stdout: "open=yes\nmost=6\nahead=0\nresetting-most=4\ndisk-reserve-gib=40\n", stderr: "" });
   assert.equal(host.file(`${HOST}/closed`), null);
-  assert.deepEqual(host.daemons(), [HELPER_DAEMON, PORTS_DAEMON]);
+  assert.deepEqual(host.daemons(), [HELPER_DAEMON, PORTS_DAEMON, SHMEM_DAEMON]);
   assert.equal(lines(host.run(["open"], OPEN(1, 12)).stdout).get("most"), "12", "the pool's Mac takes BB Box's settings at each open, as it is never made again");
 
   const summary = host.run(["summary"]);
@@ -280,13 +281,13 @@ test("close refuses while a slot is held or a box waits, and otherwise removes t
   const close = host.run(["close"], "install=inst_a\n");
   assert.deepEqual(close, { status: 0, stdout: `closed=yes\nremoved=${spare}\n`, stderr: "" });
   assert.equal(host.user(user), null, "the spare's user is removed before the Mac is lent whole");
-  assert.deepEqual(host.daemons(), [HELPER_DAEMON]);
+  assert.deepEqual(host.daemons(), [HELPER_DAEMON, SHMEM_DAEMON]);
   for (const [args, input] of [[["claim", spare], SLOT_CLAIM("box_b")], [["promise"], BOX("box_c")], [["make"], "install=inst_a\n"]] as const) {
     assert.equal(host.run(args, input).status, EXIT.deleting, args.join(" "));
   }
   assert.equal(host.run(["close"], "install=inst_a\n").status, 0, "run again, it is closed still");
   assert.equal(host.run(["open"], OPEN()).status, 0);
-  assert.deepEqual(host.daemons(), [HELPER_DAEMON, PORTS_DAEMON]);
+  assert.deepEqual(host.daemons(), [HELPER_DAEMON, PORTS_DAEMON, SHMEM_DAEMON]);
   await swept(host);
 });
 
@@ -385,6 +386,8 @@ test("mac-ios.sh installs idb_companion from its pin, the slots' helper and home
   assert.equal(host.file(`${HOST}/kept`), "", "set up as a kept host");
   assert.match(host.file(`${HOST}/closed`)!, /^since=/, "closed until BB Box opens it");
   assert.match(host.file(`${HOST}/settings`)!, /^most=12\nahead=1\nresetting-most=4\ndisk-reserve-gib=40\n/);
+  assert.deepEqual(host.daemons(), [HELPER_DAEMON, SHMEM_DAEMON]);
+  assert.match(host.file(`/Library/LaunchDaemons/${SHMEM_DAEMON}.plist`)!, /<string>sim-shmem<\/string>/);
 
   assert.ok(!result.stdout.includes("warning="), "no sshd on the fake Mac, so nothing to warn of");
   assert.match(result.stderr, /mac-ios\.sh: bbbox-admin set and read its device's clipboard, UTF-8 intact, in its own session, user\/499, with macOS's pasteboard server loaded there, in [\d.]+ s\n/);
@@ -426,6 +429,7 @@ test("mac-ios.sh lends only the models the Mac's Xcode can make, and sets up a h
   assert.match(result.stderr, /setting it up as a host bb-box deletes after its last box/);
   assert.equal(host.file(`${HOST}/kept`), null, "not kept");
   assert.match(host.file(`${HOST}/settings`)!, /^most=4\nahead=1\nresetting-most=2\ndisk-reserve-gib=20\n/);
+  assert.deepEqual(host.daemons(), [HELPER_DAEMON, PORTS_DAEMON, SHMEM_DAEMON]);
   assert.match(result.stderr, /found no setup\/android beside setup\/ssh-pool, so no bb-box-h264/);
 });
 

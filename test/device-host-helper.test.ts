@@ -14,7 +14,8 @@ const EXIT = DEVICE_HOST_EXITS;
 const CLAIM = (box = "box_a", kind = "ios", install = "inst_a") => `install=${install}\nbox=${box}\nthread=thr_a\nname=ios-box\nkind=${kind}\ncreated=1790000000000\nkey=${KEY}\n`;
 const BOX = (box = "box_a", install = "inst_a") => `install=${install}\nbox=${box}\n`;
 const HOST = "/var/db/bb-box/host";
-const HOST_DAEMONS = ["app.bb-box.device-host", "app.bb-box.device-host.ports"];
+const SHMEM_DAEMON = "app.bb-box.device-host.sim-shmem";
+const HOST_DAEMONS = ["app.bb-box.device-host", "app.bb-box.device-host.ports", SHMEM_DAEMON];
 
 function quiet(settings = ""): FakeDeviceHost {
   const host = fakeDeviceHost();
@@ -413,7 +414,7 @@ test("carry makes the image's two slots, each seeded and first booted, then shut
     assert.equal(device?.state, "Shutdown");
     assert.ok(host.file(`/var/db/bb-box/host/slots/${id}/daemons/app.bb-box.device.bbd-${id}.plist`));
   }
-  assert.deepEqual(host.daemons(), [], "nothing boots in the image, and nothing holds the ports");
+  assert.deepEqual(host.daemons(), [SHMEM_DAEMON], "only the shmem boot job is loaded in the image, and nothing holds the ports");
   assert.equal(host.run(["init"], "ahead=0\n").status, 0);
   assert.deepEqual(host.daemons(), HOST_DAEMONS, "a host's start loads the host's daemons and no slot's");
   assert.equal(host.run(["carry"]).status, 0, "run again, it keeps them");
@@ -775,13 +776,22 @@ function restart(host: FakeDeviceHost): void {
   for (const name of readdirSync(installed)) if (name.endsWith(".plist")) writeFileSync(join(loaded, name.slice(0, -".plist".length)), readFileSync(join(installed, name)));
 }
 
-test("install writes the helper's daemon and the held ports' daemon but loads neither, so a dedicated box keeps the common dev ports free (064 F-6)", () => {
+test("install writes the helper's daemons and loads only the simulator preferences shmem boot daemon, so a dedicated box keeps the common dev ports free (064 F-6, 133)", () => {
   const host = fakeDeviceHost();
   const install = host.run(["install"]);
-  assert.deepEqual(install, { status: 0, stdout: "written=app.bb-box.device-host app.bb-box.device-host.ports\nloaded=\nheld_ports=\n", stderr: "" });
-  assert.deepEqual(host.daemons(), []);
+  assert.deepEqual(install, {
+    status: 0,
+    stdout: `written=app.bb-box.device-host app.bb-box.device-host.ports ${SHMEM_DAEMON}\nloaded=${SHMEM_DAEMON}\nheld_ports=\n`,
+    stderr: "",
+  });
+  assert.deepEqual(host.daemons(), [SHMEM_DAEMON]);
   assert.equal(host.file("/Library/LaunchDaemons/app.bb-box.device-host.ports.plist"), null);
   assert.equal(host.file("/Library/LaunchDaemons/app.bb-box.device-host.plist"), null);
+  const shmem = host.file(`/Library/LaunchDaemons/${SHMEM_DAEMON}.plist`)!;
+  assert.equal(shmem, host.file(`${HOST}/${SHMEM_DAEMON}.plist`));
+  assert.match(shmem, /<string>\/bin\/sh<\/string>\n    <string>\/usr\/local\/libexec\/bb-box\/device-host<\/string>\n    <string>sim-shmem<\/string>/);
+  assert.match(shmem, /<key>RunAtLoad<\/key><true\/>/);
+  assert.match(shmem, /<key>StandardErrorPath<\/key><string>\/var\/log\/bb-box-device-host\.log<\/string>/);
   const helper = host.file(`${HOST}/app.bb-box.device-host.plist`)!;
   assert.match(helper, /<string>\/bin\/sh<\/string>\n    <string>\/usr\/local\/libexec\/bb-box\/device-host<\/string>\n    <string>run<\/string>/);
   assert.match(helper, /<key>RunAtLoad<\/key><true\/>/);
@@ -791,7 +801,7 @@ test("install writes the helper's daemon and the held ports' daemon but loads ne
   assert.deepEqual([...ports.matchAll(/^    <string>(\d+)<\/string>$/gm)].map((match) => Number(match[1])), [3000, 4200, 5000, 5173, 8000, 8080, 8081, 19000]);
   assert.equal(statSync(join(host.root, HOST)).mode & 0o777, 0o700, "no box reads the host's state");
   restart(host);
-  assert.deepEqual(host.daemons(), [], "nothing holds the ports after a dedicated box's restart");
+  assert.deepEqual(host.daemons(), [SHMEM_DAEMON], "nothing holds the ports after a dedicated box's restart");
 });
 
 test("install takes the host's daemons out of launchd in a VM that an older image's install loaded them in", () => {
@@ -802,9 +812,9 @@ test("install takes the host's daemons out of launchd in a VM that an older imag
     writeFileSync(join(host.state, "daemons", label), "an older install's plist\n");
   }
   assert.equal(host.run(["install"]).status, 0);
-  assert.deepEqual(host.daemons(), []);
+  assert.deepEqual(host.daemons(), [SHMEM_DAEMON]);
   restart(host);
-  assert.deepEqual(host.daemons(), []);
+  assert.deepEqual(host.daemons(), [SHMEM_DAEMON]);
 });
 
 test("run does nothing in a VM that never ran init", () => {
@@ -829,7 +839,11 @@ test("init loads the held ports' daemon and the helper's, keeps them across the 
   assert.equal(count(host, "launchctl bootout system/app.bb-box.device-host"), bootouts, "a second init does not let the ports go");
   assert.deepEqual(host.daemons(), HOST_DAEMONS);
   const reinstall = host.run(["install"]);
-  assert.deepEqual(reinstall, { status: 0, stdout: "written=app.bb-box.device-host app.bb-box.device-host.ports\nloaded=app.bb-box.device-host app.bb-box.device-host.ports\nheld_ports=3000 4200 5000 5173 8000 8080 8081 19000\n", stderr: "" });
+  assert.deepEqual(reinstall, {
+    status: 0,
+    stdout: `written=app.bb-box.device-host app.bb-box.device-host.ports ${SHMEM_DAEMON}\nloaded=app.bb-box.device-host app.bb-box.device-host.ports ${SHMEM_DAEMON}\nheld_ports=3000 4200 5000 5173 8000 8080 8081 19000\n`,
+    stderr: "",
+  });
   assert.deepEqual(host.daemons(), HOST_DAEMONS, "install on a host loads the new helper's daemons");
   restart(host);
   assert.deepEqual(host.daemons(), HOST_DAEMONS);
@@ -837,7 +851,7 @@ test("init loads the held ports' daemon and the helper's, keeps them across the 
 
 test("the helper refuses to run as anyone but root, and its usage names its commands", () => {
   const host = fakeDeviceHost();
-  assert.match(host.run(["bogus"]).stderr, /^usage: device-host status \| summary \| init \| install \| open \| close \| make \| carry \| promise \| unpromise \| vacate \| claim <slot> \| release <slot> \| restart <slot> \| reset \| daemon <slot> \| resume \| keep-app \| refresh-homes \| version\n$/);
+  assert.match(host.run(["bogus"]).stderr, /^usage: device-host status \| summary \| init \| install \| open \| close \| make \| carry \| promise \| unpromise \| vacate \| claim <slot> \| release <slot> \| restart <slot> \| reset \| daemon <slot> \| resume \| keep-app \| refresh-homes \| sim-shmem \| version\n$/);
   assert.equal(host.run(["version"]).stdout, "7\n");
   const text = readFileSync(new URL("../setup/tart/ios/device-host.sh", import.meta.url), "utf8");
   assert.match(text, /\[ "\$\(id -u\)" = 0 \] \|\| quit 2 "Run it as root, through sudo\."/);
@@ -1230,21 +1244,17 @@ test("a claim that tops up the host lends the slot it claimed, and a release tha
   await swept(releasing);
 });
 
-test("sim-shmem makes the simulator preferences shared memory world-writable, keeps it while a simulator runs, and replaces a private one when none runs", (t) => {
-  const probe = spawnSync("python3", ["-I", "-c", "import _posixshmem"], { encoding: "utf8" });
-  if (probe.status !== 0) return t.skip("no python3 _posixshmem");
-  const host = fakeDeviceHost();
-  const helper = join(host.root, "../host/device-host");
-  const name = `bbbox-test-shm-${process.pid}-${Date.now()}`;
-  const runWithShm = (args: readonly string[], input = "") =>
-    spawnSync("/bin/sh", [helper, ...args], { input, encoding: "utf8", env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: name }, timeout: 60_000 });
+function shmHelpers(name: string) {
+  assert.ok(name.length < 30, `POSIX shm name ${name} must fit within Darwin's 31-byte limit`);
+  const probe = spawnSync("python3", ["-I", "-c", "import _posixshmem, mmap"], { encoding: "utf8" });
+  assert.equal(probe.status, 0, probe.stderr);
   const statShm = (): { mode: number; size: number; firstByte: number } => {
     const out = spawnSync(
       "python3",
       [
         "-I",
         "-c",
-        "import _posixshmem, json, os, sys; fd = _posixshmem.shm_open(sys.argv[1], os.O_RDWR, 0); st = os.fstat(fd); data = os.pread(fd, 1, 0); os.close(fd); print(json.dumps({'mode': st.st_mode & 0o777, 'size': st.st_size, 'firstByte': data[0] if data else -1}))",
+        "import _posixshmem, json, mmap, os, sys\nfd = _posixshmem.shm_open(sys.argv[1], os.O_RDONLY, 0)\nst = os.fstat(fd)\nfirst = -1\nif st.st_size > 0:\n m = mmap.mmap(fd, st.st_size, mmap.MAP_SHARED, mmap.PROT_READ)\n first = m[0]\n m.close()\nos.close(fd)\nprint(json.dumps({'mode': st.st_mode & 0o777, 'size': st.st_size, 'firstByte': first}))\n",
         name,
       ],
       { encoding: "utf8" },
@@ -1252,14 +1262,17 @@ test("sim-shmem makes the simulator preferences shared memory world-writable, ke
     assert.equal(out.status, 0, out.stderr);
     return JSON.parse(out.stdout);
   };
-  const makePrivateShm = () => {
+  const createShm = (mode: number, size: number, byte: number) => {
     const out = spawnSync(
       "python3",
       [
         "-I",
         "-c",
-        "import _posixshmem, os, sys\ntry:\n _posixshmem.shm_unlink(sys.argv[1])\nexcept FileNotFoundError:\n pass\nold = os.umask(0)\ntry:\n fd = _posixshmem.shm_open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)\nfinally:\n os.umask(old)\nos.ftruncate(fd, 16384)\nos.pwrite(fd, b'\\x2a', 0)\nos.close(fd)\n",
+        "import _posixshmem, mmap, os, sys\ntry:\n _posixshmem.shm_unlink(sys.argv[1])\nexcept FileNotFoundError:\n pass\nold = os.umask(0)\ntry:\n fd = _posixshmem.shm_open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_EXCL, int(sys.argv[2], 8))\nfinally:\n os.umask(old)\nsize = int(sys.argv[3])\nos.ftruncate(fd, size)\nif size > 0:\n m = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)\n m[0] = int(sys.argv[4])\n m.close()\nos.close(fd)\n",
         name,
+        mode.toString(8),
+        String(size),
+        String(byte),
       ],
       { encoding: "utf8" },
     );
@@ -1271,7 +1284,7 @@ test("sim-shmem makes the simulator preferences shared memory world-writable, ke
       [
         "-I",
         "-c",
-        "import _posixshmem, os, sys; fd = _posixshmem.shm_open(sys.argv[1], os.O_RDWR, 0); os.pwrite(fd, bytes([int(sys.argv[2])]), 0); os.close(fd)",
+        "import _posixshmem, mmap, os, sys\nfd = _posixshmem.shm_open(sys.argv[1], os.O_RDWR, 0)\nst = os.fstat(fd)\nm = mmap.mmap(fd, st.st_size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)\nm[0] = int(sys.argv[2])\nm.close()\nos.close(fd)\n",
         name,
         String(value),
       ],
@@ -1282,33 +1295,229 @@ test("sim-shmem makes the simulator preferences shared memory world-writable, ke
   const unlinkShm = () => {
     spawnSync("python3", ["-I", "-c", "import _posixshmem, sys\ntry:\n _posixshmem.shm_unlink(sys.argv[1])\nexcept FileNotFoundError:\n pass\n", name]);
   };
+  return { statShm, createShm, writeByte, unlinkShm };
+}
+
+test("sim-shmem creates 0660 shared memory, refuses to break a running simulator when wrong, and repairs when idle (133)", () => {
+  const host = fakeDeviceHost();
+  const helper = join(host.root, "../host/device-host");
+  const name = `bbdh-${process.pid % 100000}-1`;
+  const shm = shmHelpers(name);
+  const runWithShm = (args: readonly string[], input = "", extraEnv: Record<string, string> = {}) =>
+    spawnSync("/bin/sh", [helper, ...args], { input, encoding: "utf8", env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: name, ...extraEnv }, timeout: 60_000 });
 
   try {
-    unlinkShm();
+    shm.unlinkShm();
+    const badGroup = runWithShm(["sim-shmem"], "", { SIM_CFPREFS_SHMEM_GROUP: "no_such_group_bbbox" });
+    assert.equal(badGroup.status, 1);
+    assert.match(badGroup.stderr, /Group no_such_group_bbbox does not exist\./);
+
     const created = runWithShm(["sim-shmem"]);
     assert.equal(created.status, 0, created.stderr);
-    assert.deepEqual(statShm(), { mode: 0o666, size: 16384, firstByte: 0 });
+    assert.deepEqual(shm.statShm(), { mode: 0o660, size: 16384, firstByte: 0 });
 
-    writeByte(7);
+    shm.writeByte(7);
     const kept = runWithShm(["sim-shmem"]);
     assert.equal(kept.status, 0, kept.stderr);
-    assert.deepEqual(statShm(), { mode: 0o666, size: 16384, firstByte: 7 });
+    assert.deepEqual(shm.statShm(), { mode: 0o660, size: 16384, firstByte: 7 });
 
     const initialized = runWithShm(["init"], "ahead=0\n");
     assert.equal(initialized.status, 0, initialized.stderr);
     made(host);
-    makePrivateShm();
-    assert.equal(statShm().mode, 0o644);
+    shm.createShm(0o644, 16384, 42);
 
     const whileBooted = runWithShm(["sim-shmem"]);
-    assert.equal(whileBooted.status, 0, whileBooted.stderr);
-    assert.deepEqual(statShm(), { mode: 0o644, size: 16384, firstByte: 42 });
+    assert.equal(whileBooted.status, 1);
+    assert.match(whileBooted.stderr, /mode 0644 and 16384 bytes while a simulator runs/);
+    assert.deepEqual(shm.statShm(), { mode: 0o644, size: 16384, firstByte: 42 });
+
+    shm.createShm(0o660, 4096, 19);
+    const shortWhileBooted = runWithShm(["sim-shmem"]);
+    assert.equal(shortWhileBooted.status, 1);
+    assert.match(shortWhileBooted.stderr, /4096 bytes while a simulator runs/);
+    assert.deepEqual(shm.statShm(), { mode: 0o660, size: 4096, firstByte: 19 });
 
     writeFileSync(join(host.state, "processes"), "");
-    const replaced = runWithShm(["resume"]);
-    assert.equal(replaced.status, 0, replaced.stderr);
-    assert.deepEqual(statShm(), { mode: 0o666, size: 16384, firstByte: 0 });
+    shm.createShm(0o666, 16384, 99);
+    const tightened = runWithShm(["sim-shmem"]);
+    assert.equal(tightened.status, 0, tightened.stderr);
+    assert.deepEqual(shm.statShm(), { mode: 0o660, size: 16384, firstByte: 0 });
   } finally {
-    unlinkShm();
+    shm.unlinkShm();
   }
+});
+
+test("install, init, open, carry, make, warm and ios claim all prepare shmem and fail loudly if a running simulator holds a broken one (133)", () => {
+  const name = `bbdh-${process.pid % 100000}-2`;
+  const shm = shmHelpers(name);
+  const runWithShm = (host: FakeDeviceHost, args: readonly string[], input = "") =>
+    spawnSync("/bin/sh", [join(host.root, "../host/device-host"), ...args], {
+      input,
+      encoding: "utf8",
+      env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: name },
+      timeout: 60_000,
+    });
+  const fakeBooted = (host: FakeDeviceHost) => {
+    writeFileSync(join(host.state, "processes"), "29999 80001 launchd_sim 1\n");
+    writeFileSync(join(host.state, "commands", "29999"), `launchd_sim ${host.root}/Users/bbd-1/Library/Developer/CoreSimulator/Devices/AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/data/var/run/launchd_bootstrap.plist\n`);
+  };
+
+  try {
+    const carrier = fakeDeviceHost();
+    fakeBooted(carrier);
+    shm.createShm(0o644, 16384, 11);
+    assert.equal(runWithShm(carrier, ["install"]).status, 1);
+    assert.equal(runWithShm(carrier, ["init"], "ahead=0\n").status, 1);
+    assert.equal(runWithShm(carrier, ["carry"]).status, 1);
+    assert.deepEqual(shm.statShm(), { mode: 0o644, size: 16384, firstByte: 11 });
+
+    writeFileSync(join(carrier.state, "processes"), "");
+    assert.equal(runWithShm(carrier, ["install"]).status, 0);
+    assert.equal(shm.statShm().mode, 0o660);
+
+    shm.createShm(0o644, 16384, 12);
+    assert.equal(runWithShm(carrier, ["carry"]).status, 0);
+    assert.equal(shm.statShm().mode, 0o660);
+
+    shm.createShm(0o644, 16384, 13);
+    assert.equal(runWithShm(carrier, ["init"], "ahead=0\n").status, 0);
+    assert.equal(shm.statShm().mode, 0o660);
+
+    fakeBooted(carrier);
+    shm.createShm(0o644, 16384, 14);
+    const failedWarm = runWithShm(carrier, ["warm", "i1"]);
+    assert.equal(failedWarm.status, 1);
+    assert.match(failedWarm.stderr, /mode 0644/);
+    const failedClaim = runWithShm(carrier, ["claim", "i1"], CLAIM("box_ios", "ios"));
+    assert.equal(failedClaim.status, 1);
+    assert.match(failedClaim.stderr, /mode 0644/);
+    assert.equal(carrier.slot("i1")?.is, "ready");
+    const failedMake = runWithShm(carrier, ["make"], "install=inst_a\n");
+    assert.equal(failedMake.status, 1);
+    assert.match(failedMake.stderr, /mode 0644/);
+    assert.deepEqual(shm.statShm(), { mode: 0o644, size: 16384, firstByte: 14 });
+
+    const macosClaim = runWithShm(carrier, ["claim", "i2"], CLAIM("box_mac", "macos"));
+    assert.equal(macosClaim.status, 0, macosClaim.stderr);
+
+    writeFileSync(join(carrier.state, "processes"), "");
+    shm.createShm(0o644, 16384, 15);
+    assert.equal(runWithShm(carrier, ["warm", "i1"]).status, 0);
+    assert.equal(shm.statShm().mode, 0o660);
+    assert.equal(runWithShm(carrier, ["claim", "i1"], CLAIM("box_ios", "ios")).status, 0);
+
+    const keptHost = fakeDeviceHost();
+    assert.equal(runWithShm(keptHost, ["init"], "kept=yes\nahead=0\n").status, 0);
+    fakeBooted(keptHost);
+    shm.createShm(0o644, 16384, 16);
+    const failedOpen = runWithShm(keptHost, ["open"], "install=inst_a\nmost=4\nahead=0\n");
+    assert.equal(failedOpen.status, 1);
+    assert.match(failedOpen.stderr, /mode 0644/);
+    writeFileSync(join(keptHost.state, "processes"), "");
+    assert.equal(runWithShm(keptHost, ["open"], "install=inst_a\nmost=4\nahead=0\n").status, 0);
+    assert.equal(shm.statShm().mode, 0o660);
+
+    const resuming = quiet();
+    made(resuming);
+    const data = join(resuming.root, "Users/bbd-1/.bb-machines/bb.example.test");
+    mkdirSync(join(data, "daemon.lock.lock"), { recursive: true });
+    ownedByTheSlot(resuming, "/Users/bbd-1/.bb-machines", "bb.example.test");
+    writeFileSync(join(resuming.state, "boot"), "BOOT-SHMEM\n");
+    shm.createShm(0o644, 16384, 17);
+    const resumedBroken = runWithShm(resuming, ["resume"]);
+    assert.equal(resumedBroken.status, 0);
+    assert.match(resumedBroken.stderr, /mode 0644/);
+    assert.equal(existsSync(join(data, "daemon.lock.lock")), false);
+    assert.deepEqual(shm.statShm(), { mode: 0o644, size: 16384, firstByte: 17 });
+  } finally {
+    shm.unlinkShm();
+  }
+});
+
+test("sim-shmem serialises under its lock so a concurrent caller rechecks and keeps a finished object (133)", async () => {
+  const host = fakeDeviceHost();
+  const helper = join(host.root, "../host/device-host");
+  const name = `bbdh-${process.pid % 100000}-3`;
+  const shm = shmHelpers(name);
+  const lockFile = join(host.root, HOST, "sim-shmem.lock");
+  mkdirSync(join(host.root, HOST), { recursive: true });
+
+  try {
+    shm.createShm(0o644, 16384, 33);
+    const holder = spawn(
+      "perl",
+      ["-e", 'use Fcntl ":flock"; open(my $f, ">>", $ARGV[0]) or exit 1; flock($f, LOCK_EX) or exit 1; $| = 1; print "locked\n"; <STDIN>;', lockFile],
+      { stdio: ["pipe", "pipe", "inherit"] },
+    );
+    try {
+      await new Promise<void>((resolve, reject) => {
+        holder.stdout!.on("data", (chunk) => {
+          if (String(chunk).includes("locked")) resolve();
+        });
+        holder.on("exit", (code) => reject(new Error(`lock holder exited early: ${code}`)));
+      });
+
+      const waiter = spawn("/bin/sh", [helper, "sim-shmem"], {
+        env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: name },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let waiterExited = false;
+      let waiterStderr = "";
+      waiter.stderr!.on("data", (chunk) => {
+        waiterStderr += String(chunk);
+      });
+      const waiterDone = new Promise<number | null>((resolve) => {
+        waiter.on("exit", (code) => {
+          waiterExited = true;
+          resolve(code);
+        });
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      assert.equal(waiterExited, false);
+      assert.deepEqual(shm.statShm(), { mode: 0o644, size: 16384, firstByte: 33 });
+
+      shm.createShm(0o660, 16384, 90);
+      holder.stdin!.end();
+      await new Promise((resolve) => holder.on("exit", resolve));
+
+      assert.equal(await waiterDone, 0, waiterStderr);
+      assert.deepEqual(shm.statShm(), { mode: 0o660, size: 16384, firstByte: 90 });
+    } finally {
+      holder.stdin?.end();
+      if (holder.exitCode === null) holder.kill();
+    }
+  } finally {
+    shm.unlinkShm();
+  }
+});
+
+test("sim-shmem ignores SIM_CFPREFS_SHMEM_NAME and SIM_CFPREFS_SHMEM_GROUP when ROOT is unset (133)", () => {
+  const host = fakeDeviceHost();
+  const dir = join(host.root, "..", "prod-shmem");
+  const bin = join(dir, "bin");
+  mkdirSync(bin, { recursive: true });
+  const stubId = join(bin, "id");
+  writeFileSync(stubId, "#!/bin/sh\necho 0\n", { mode: 0o755 });
+  const stubPs = join(bin, "ps");
+  writeFileSync(stubPs, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const stubPython = join(bin, "python3");
+  writeFileSync(stubPython, '#!/bin/sh\nprintf "%s\\n" "$4|$5|$6|$7"\n', { mode: 0o755 });
+  const script = readFileSync(new URL("../setup/tart/ios/device-host.sh", import.meta.url), "utf8")
+    .replace(/^PATH=.*$/m, `PATH=${bin}:/usr/bin:/bin`)
+    .replace(/^HOST=\$ROOT\/var\/db\/bb-box\/host$/m, `HOST='${join(dir, "host")}'`);
+  const copy = join(dir, "device-host");
+  writeFileSync(copy, script, { mode: 0o755 });
+
+  const result = spawnSync("/bin/sh", [copy, "sim-shmem"], {
+    encoding: "utf8",
+    env: {
+      PATH: `${bin}:/usr/bin:/bin`,
+      LC_ALL: "C",
+      SIM_CFPREFS_SHMEM_NAME: "attacker-shmem",
+      SIM_CFPREFS_SHMEM_GROUP: "attacker-group",
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "apple.sim.cfprefs.user.daemonv|_developer|16384|0\n");
 });

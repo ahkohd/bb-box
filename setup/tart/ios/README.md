@@ -67,13 +67,14 @@ It clones `bb-box-macos` to `bb-box-ios-build`, boots it, and runs
 4. answers Xcode's Components sheet, and gives the Simulator and Device Hub
    the microphone, which is BlackHole in the macOS image, so neither asks;
 5. runs [`host-ios.sh`](host-ios.sh) as root, which installs `device-host`
-   and its held ports, installs `/Library/LaunchDaemons/dev.bb-box.sim-cfprefs-shmem.plist`
-   so every boot creates `apple.sim.cfprefs.user.daemonv` with mode 0666 before
-   any simulator starts, keeps each iOS runtime's `disabled.plist` from the
-   image's slim devices, and makes the two carried slots (about 55 s). BB's
-   app is not kept in the image, as it would be stale after BB's next update:
-   bb-box puts the server's build in each host's slots' home as the host
-   runs (`keep-app`, below);
+   and its held ports, loads `/Library/LaunchDaemons/app.bb-box.device-host.sim-shmem.plist`
+   so every boot creates `apple.sim.cfprefs.user.daemonv` owned by `root:_developer`
+   with mode 0660 before any simulator starts
+   ([133](../../../docs/decisions/133-simulator-preferences-shmem-is-shared-with-the-developer-group.md)),
+   keeps each iOS runtime's `disabled.plist` from the image's slim devices,
+   and makes the two carried slots (about 55 s). BB's app is not kept in the
+   image, as it would be stale after BB's next update: bb-box puts the
+   server's build in each host's slots' home as the host runs (`keep-app`, below);
 6. clears the devices' pasteboards, CoreSimulator's logs, Device Hub's
    preferences and idb's state.
 
@@ -166,7 +167,7 @@ For a shared host it checks:
 | device-host | the helper is not installed, or does not run as root |
 | device-host daemons | `install` did not write the plists of `app.bb-box.device-host` and its held ports, or launchd has either loaded before `init` |
 | held ports free | anything listens at 3000, 4200, 5000, 5173, 8000, 8080, 8081 or 19000, on 127.0.0.1 or ::1: a dedicated box keeps them for its own servers |
-| simulator preferences shmem | `/Library/LaunchDaemons/dev.bb-box.sim-cfprefs-shmem.plist` is missing, or `apple.sim.cfprefs.user.daemonv` is not mode 0666 and at least 16384 bytes; on iOS 27.0, simulator `cfprefsd` uses that one global POSIX shared memory name across users, so a narrower mode blocks later users' cross-process preference refreshes and XCUITest launches |
+| simulator preferences shmem | `/Library/LaunchDaemons/app.bb-box.device-host.sim-shmem.plist` is missing, or `apple.sim.cfprefs.user.daemonv` is not owned by `root` and group `_developer`, mode 0660, and at least 16384 bytes; on iOS 27.0, simulator `cfprefsd` uses that one global POSIX shared memory name across users, so a narrower mode blocks later users' cross-process preference refreshes and XCUITest launches ([133](../../../docs/decisions/133-simulator-preferences-shmem-is-shared-with-the-developer-group.md)) |
 | carried slots | `bbd-i1` or `bbd-i2` is missing, not ready, its device not seeded, or booted |
 | slot uids | any file on the Data volume is owned by a UID from 80000 to 89999, or from 79990 to 79999 but the carried users' own |
 | slot clipboard | `bbd-i1`'s device, booted for the check, cannot have its clipboard set and read back intact through a launchd job in `bbd-i1`'s own session, with macOS's pasteboard server loaded there, as the device server sets it (F-17). The device is shut down again after |
@@ -226,7 +227,8 @@ through sudo as the image's user. Input is one `name=value` a line on stdin.
 | `reset` | runs the sweep queue: one `find` over the Data volume a pass, for at most `resetting-most` UIDs |
 | `resume` | carries on every slot whose step was cut short, and the sweep queue. Run at every boot by the helper's own daemon, on a host that has run `init`; in any other VM that daemon's `run` returns at once |
 | `carry` | the image build's: makes the carried slots `i1` and `i2`, their devices shut down and their daemons written but not loaded |
-| `install` | writes the helper's daemon, `app.bb-box.device-host`, and the held ports' daemon, `app.bb-box.device-host.ports`. It loads them only on a host that has run `init`, and takes them out of launchd elsewhere, so a dedicated box from the image keeps the common dev ports free |
+| `install` | writes the helper's daemon, `app.bb-box.device-host`, the held ports' daemon, `app.bb-box.device-host.ports`, and the simulator preferences shared memory boot daemon, `app.bb-box.device-host.sim-shmem`. It loads `app.bb-box.device-host.sim-shmem` and prepares `apple.sim.cfprefs.user.daemonv` everywhere; it loads the other two only on a host that has run `init`, and takes them out of launchd elsewhere, so a dedicated box from the image keeps the common dev ports free |
+| `sim-shmem` | prepares `apple.sim.cfprefs.user.daemonv` owned by `root`, group `_developer`, mode 0660, 16384 bytes under `/var/db/bb-box/host/sim-shmem.lock`; replaces an existing object with wrong ownership, mode or size only while no simulator runs, and exits 1 if a running simulator holds one. Run at boot by `app.bb-box.device-host.sim-shmem` (logging errors to `/var/log/bb-box-device-host.log`), and before `install`, `init`, `open`, `carry`, `claim` (for `ios`), `make` and `warm` |
 
 Exit codes: 0 done; 1 failed, with words; 2 usage; 3 lost a race, ask
 again; 4 not this box's; 5 no room; 6 the slot is not ready; 7 the host is
