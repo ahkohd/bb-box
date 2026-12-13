@@ -132,7 +132,7 @@ export function snapshotCommands(app: BbBox) {
             const ids = new Set((await boxes.list(ownerOf(options, ctx))).map((box) => box.id));
             records = snapshots.ledger.records().filter((record) => ids.has(record.box.id));
           }
-          const list = shown(records, options.kept === true).map((record) => snapshots.shown(record));
+          const list = shown(records, options.kept === true);
           if (options.json) return json(list);
           if (!list.length) return out(options.kept ? "There are no kept snapshots." : "There are no snapshots.");
           return out(listText(list, app.snapshots.settings.perBox));

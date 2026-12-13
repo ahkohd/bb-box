@@ -8146,6 +8146,112 @@ test("while the provider's bill and its list of snapshots cannot be read, box_sn
   assert.deepEqual(page.snapshots?.records.map((record) => record.price?.known), [false]);
 });
 
+const SAVED_PRICE = { amount: 0.056, currency: "USD", per: "day", known: true } as const;
+const SAVED_FIGURES = /0\.056\b|\$1\.68\b/;
+const BILLED_DAILY = 0.0448;
+
+type Harness = Awaited<ReturnType<typeof start>>["harness"];
+type App = Awaited<ReturnType<typeof start>>["app"];
+type Tool = Awaited<ReturnType<typeof start>>["tool"];
+
+async function cliSaid(harness: Harness, args: readonly string[]): Promise<string> {
+  const ran = await harness.behavior.runCli(["snapshot", ...args]);
+  return `${ran.stdout ?? ""}${ran.stderr ?? ""}`;
+}
+
+function jsonOrNull(said: string): unknown {
+  try {
+    return JSON.parse(said);
+  } catch {
+    return null;
+  }
+}
+
+function priceOf(value: unknown): unknown {
+  return (value as { price?: unknown } | null)?.price;
+}
+
+async function snapshotSurfaces(harness: Harness, app: App, tool: Tool, box: BoxRecord, name: string): Promise<Record<string, string>> {
+  const at = ["--thread", THREAD];
+  const tab = (await harness.behavior.callRpc("snapshots.tab", null)) as { groups: { rows: { name: string; price: unknown }[] }[]; line: { paid: string[] } };
+  const page = (await harness.behavior.callRpc("boxPage", { box: box.id })) as BoxPageState;
+  const settings = (await app.configuration.state()).backends.find((backend) => backend.id === "fake");
+  const keepCheck = jsonOrNull(await cliSaid(harness, ["keep", box.name, name, ...at, "--days", "10", "--check", "--json"])) as { price: unknown; snapshot: unknown } | null;
+  return {
+    "tab row": JSON.stringify(tab.groups.flatMap((group) => group.rows).find((row) => row.name === name)?.price),
+    "tab summary": tab.line.paid.join("; "),
+    "panel card": JSON.stringify(page.snapshots?.records.find((record) => record.name === name)?.price),
+    settings: JSON.stringify(settings?.snapshots ?? null),
+    box_snapshots: text(await tool("box_snapshots", { box: box.name })),
+    "snapshot list": await cliSaid(harness, ["list", ...at]),
+    "snapshot list --json": JSON.stringify((JSON.parse(await cliSaid(harness, ["list", box.name, ...at, "--json"])) as { name: string }[]).find((record) => record.name === name)),
+    "keep --check": await cliSaid(harness, ["keep", box.name, name, ...at, "--days", "10", "--check"]),
+    "keep --check --json": JSON.stringify([priceOf(keepCheck), priceOf(keepCheck?.snapshot)]),
+    "held words": app.snapshots.heldOn("fake")?.words ?? "",
+    "held rate": JSON.stringify(app.snapshots.paidOn("fake").held),
+  };
+}
+
+function shownNoSavedPrice(surfaces: Record<string, string>, when: string): void {
+  for (const [surface, said] of Object.entries(surfaces)) assert.doesNotMatch(said, SAVED_FIGURES, `${when}: ${surface} shows the price saved with the snapshot`);
+}
+
+test("no surface shows the price saved with a billed snapshot: with a fresh bill at another price, an unread bill, a trial offer with no price, or a lost snapshot", async (t) => {
+  const { harness, app, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  const provider = new FakeSnapshots();
+  provider.attach(world.backend!, Date.now);
+  const offered = { amount: BILLED_DAILY, currency: "USD" as const, per: "day" as const, known: true, included: 2 };
+  provider.onProvider = { price: offered, forkSafeFrom: 7 };
+  provider.restoreWay = "new-guest";
+  provider.bill = { currency: "USD", included: 2, used: 0, dailyEach: BILLED_DAILY, refs: [] };
+  provider.billed();
+  await tool("box_acquire", {});
+  const box = await only(app);
+  const at = ["--thread", THREAD];
+  const taken = JSON.parse(await cliSaid(harness, ["take", box.name, ...at, "--name", "then", "--json"])) as { snapshot: { id: string; price: unknown } };
+  assert.deepEqual(taken.snapshot.price, offered, "take");
+  const id = taken.snapshot.id;
+  const saved = () => app.snapshotStore.updateRecord(id, { price: SAVED_PRICE, forkSafe: 7 });
+  saved();
+
+  const fresh = await snapshotSurfaces(harness, app, tool, box, "then");
+  shownNoSavedPrice(fresh, "with a fresh bill");
+  for (const surface of ["tab row", "panel card", "snapshot list --json"]) assert.match(fresh[surface]!, /"amount":0\.0448/, surface);
+  for (const surface of ["box_snapshots", "snapshot list"]) assert.match(fresh[surface]!, /\$0\.0448 a day past the plan's 2/, surface);
+  assert.equal(fresh["keep --check --json"], JSON.stringify([offered, offered]));
+  assert.match(fresh["keep --check"]!, /at \$0\.0448 a day past the plan's 2/);
+  assert.match(fresh["held words"]!, /\$0\.0448 a day past the plan's 2$/);
+  const kept = JSON.parse(await cliSaid(harness, ["keep", box.name, "then", ...at, "--days", "10", "--json"])) as { snapshot: unknown; check: { price: unknown } };
+  assert.deepEqual([priceOf(kept.snapshot), kept.check.price], [offered, offered], "keep --json");
+  saved();
+  assert.deepEqual(priceOf(JSON.parse(await cliSaid(harness, ["unkeep", box.name, "then", ...at, "--json"]))), offered, "unkeep --json");
+  saved();
+  const restored = await cliSaid(harness, ["restore", box.name, "then", ...at, "--replace", "--json"]);
+  const answer = JSON.parse(restored) as { snapshot: unknown; undo: unknown };
+  assert.deepEqual([priceOf(answer.snapshot), priceOf(answer.undo)], [offered, offered], `restore --json: ${restored}`);
+  const restoredBox = (await app.boxes.find(box.id))!;
+  saved();
+
+  provider.bill = new Error("boat did not answer");
+  await app.snapshots.sweep();
+  const unread = await snapshotSurfaces(harness, app, tool, restoredBox, "then");
+  shownNoSavedPrice(unread, "with the bill unread");
+  assert.match(unread["snapshot list"]!, /"then".* · price unknown\b/);
+  assert.match(unread["tab summary"]!, /held, at prices? BB Box does not know/);
+
+  provider.onProvider = { price: null, forkSafeFrom: 7 };
+  shownNoSavedPrice(await snapshotSurfaces(harness, app, tool, restoredBox, "then"), "with a trial offer that gives no price");
+  provider.onProvider = { price: offered, forkSafeFrom: 7 };
+
+  provider.bill = { currency: "USD", included: 2, used: 0, dailyEach: BILLED_DAILY, refs: [] };
+  await app.snapshots.sweep();
+  app.snapshotStore.updateRecord(id, { state: "lost", price: SAVED_PRICE });
+  const lost = await snapshotSurfaces(harness, app, tool, restoredBox, "then");
+  shownNoSavedPrice(lost, "lost");
+  assert.match(lost["snapshot list"]!, /"then".* · price unknown\b/);
+});
+
 test("box_snapshot, box_snapshots and box_snapshot_delete: an agent takes, lists and deletes its own, its take past the limit replaces its oldest, and another thread can list, see, restore and delete none of them (070 unit 5, G12)", async (t) => {
   const { harness, app, world, tool } = await start();
   t.after(() => harness.lifecycle.dispose());

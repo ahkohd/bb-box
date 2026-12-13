@@ -169,7 +169,7 @@ export function rowOf(snapshots: Snapshots, record: SnapshotRecord, now: number)
     size: record.size,
     storage: record.storage,
     host: record.host,
-    price: snapshots.shown(record).price,
+    price: record.price,
     keptUntil: record.keptUntil,
     guest: record.guest,
     undoOf: undoOperation ? { at: undoOperation.startedAt, to: undoTarget?.name ?? null } : null,

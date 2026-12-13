@@ -39,7 +39,9 @@ export function billPrice(bill: SnapshotBill): Price {
   return { amount: bill.dailyEach, currency: bill.currency, per: "day", known: true, included: bill.included };
 }
 
-export function priceNotKnown(price: Price): Price {
+export const UNKNOWN_DAILY: Pick<Price, "currency" | "per"> = { currency: "USD", per: "day" };
+
+export function priceNotKnown(price: Pick<Price, "currency" | "per">): Price {
   return { amount: 0, currency: price.currency, per: price.per, known: false };
 }
 

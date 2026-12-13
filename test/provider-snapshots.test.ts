@@ -79,7 +79,7 @@ test("the ceiling judges the offer as the plan leaves it: an offer with no price
   assert.match((await rejection(state.snapshots.checkRestore(agent, box, standing(box), target.id))).message, /^BB Box would take an undo of box \S+ before restoring it\. BB Box cannot read what Fake host bills/);
 });
 
-test("a sweep prices each snapshot the provider holds at the price in the provider's bill now, and at a price not known while the bill is unread, whatever the offer last said", async () => {
+test("each snapshot the provider holds shows the price in the provider's bill now, and a price not known while the bill is unread, whatever the offer last said", async () => {
   const state = world();
   onProvider(state);
   const box = await readyBox(state);
@@ -89,20 +89,20 @@ test("a sweep prices each snapshot the provider holds at the price in the provid
   state.tick(60_000);
   state.provider.bill = { currency: "USD", included: 2, used: 0, dailyEach: 0.0448, refs: [] };
   await state.snapshots.sweep();
-  assert.deepEqual(state.store.record(taken.id)!.price, { amount: 0.0448, currency: "USD", per: "day", known: true, included: 2 });
-  assert.match(snapshotLine(state.store.record(taken.id)!), /\$0\.0448 a day past the plan's 2/);
+  assert.deepEqual(state.snapshots.ledger.record(taken.id)!.price, { amount: 0.0448, currency: "USD", per: "day", known: true, included: 2 });
+  assert.match(snapshotLine(state.snapshots.ledger.record(taken.id)!), /\$0\.0448 a day past the plan's 2/);
   state.store.updateRecord(taken.id, { price: OLD_FALLBACK });
   state.tick(60_000);
   state.provider.bill = new Error("boat's list of saved snapshots gave no allowance to count the bill by.");
   assert.equal(state.provider.onProvider!.price!.known, true, "the offer still gives a price");
   await state.snapshots.sweep();
-  assert.equal(state.store.record(taken.id)!.price!.known, false);
-  assert.match(snapshotLine(state.store.record(taken.id)!), /price unknown/);
+  assert.equal(state.snapshots.ledger.record(taken.id)!.price!.known, false);
+  assert.match(snapshotLine(state.snapshots.ledger.record(taken.id)!), /price unknown/);
 });
 
 function shownPrices(state: World, box: BoxRecord, id: string): { readonly row: Price | null; readonly line: string } {
   const row = snapshotsTab(state.snapshots, [box]).groups.flatMap((group) => group.rows).find((each) => each.id === id)!;
-  return { row: row.price, line: snapshotLine(state.snapshots.shown(state.store.record(id)!)) };
+  return { row: row.price, line: snapshotLine(state.snapshots.ledger.record(id)!) };
 }
 
 const NOT_KNOWN = { amount: 0, currency: "USD", per: "day", known: false };
@@ -142,16 +142,20 @@ test("after a restart and before the first read of the provider's bill, a snapsh
   assert.deepEqual(shownPrices(state, box, taken.id).row, PRICE, "the first sweep reads the bill");
 });
 
-test("with its backend turned off, a snapshot's row and line say its price is not known, as no provider gives it now", async () => {
+test("with its backend turned off, a snapshot's row, line, the tab's summary and the rate held say its price is not known, as no provider gives it now", async () => {
   const state = world();
   onProvider(state);
   const box = await readyBox(state);
   const taken = (await state.snapshots.take(COMMAND, box, standing(box), { name: "then" })).snapshot!;
+  state.store.updateRecord(taken.id, { price: { amount: 0.056, currency: "USD", per: "day", known: true } });
   state.active = false;
   const shown = shownPrices(state, box, taken.id);
   assert.deepEqual(shown.row, NOT_KNOWN);
   assert.match(shown.line, /price unknown/);
   assert.match(state.snapshots.heldOn("fake")!.words, /, price unknown$/);
+  assert.deepEqual(state.snapshots.paidOn("fake").held, { currency: "USD", count: 1, monthly: 0, unknown: 1 });
+  assert.deepEqual(snapshotsTab(state.snapshots, [box]).line.paid, ["Fake host 1 held, at a price BB Box does not know"]);
+  assert.deepEqual(state.snapshots.ledger.records().map((record) => record.price), [NOT_KNOWN]);
 });
 
 function keptOnProvider(): World {
@@ -163,7 +167,7 @@ function keptOnProvider(): World {
   return state;
 }
 
-test("a paid snapshot saved with no price is counted and judged by the provider's bill, never as free, and the sweep gives it the bill's price", async () => {
+test("a paid snapshot saved with no price is counted and judged by the provider's bill, never as free, and shown at the bill's price", async () => {
   const state = keptOnProvider();
   const box = await readyBox(state);
   const first = (await state.snapshots.take(COMMAND, box, standing(box), { name: "one" })).snapshot!;
@@ -178,7 +182,7 @@ test("a paid snapshot saved with no price is counted and judged by the provider'
   state.provider.bill = { currency: "USD", included: 1, used: 0, dailyEach: 0.0448, refs: [] };
   state.tick(60_000);
   await state.snapshots.sweep();
-  assert.deepEqual(state.store.record(unpriced.id)!.price, { amount: 0.0448, currency: "USD", per: "day", known: true, included: 1 });
+  assert.deepEqual(state.snapshots.ledger.record(unpriced.id)!.price, { amount: 0.0448, currency: "USD", per: "day", known: true, included: 1 });
 });
 
 test("Keep and renewal quote the price the provider's bill gives as they are judged, not the price saved with the snapshot", async () => {
@@ -191,6 +195,18 @@ test("Keep and renewal quote the price the provider's bill gives as they are jud
   await state.snapshots.keep(COMMAND, standing(box), taken.id, { days: 1 });
   state.store.updateRecord(taken.id, { price: { amount: 0.056, currency: "USD", per: "day", known: true } });
   assert.deepEqual((await state.snapshots.checkKeep(COMMAND, standing(box), taken.id, { days: 30 })).price, billed, "a renewal");
+});
+
+test("when the bill's rate changed since its last read, Keep's check gives the new rate for the snapshot as well as for the keep", async () => {
+  const state = keptOnProvider();
+  state.provider.bill = { currency: "USD", included: 1, used: 0, dailyEach: 0.056, refs: [] };
+  const box = await readyBox(state);
+  const taken = (await state.snapshots.take(COMMAND, box, standing(box), { name: "one" })).snapshot!;
+  assert.equal(taken.price!.amount, 0.056);
+  state.provider.bill = { currency: "USD", included: 1, used: 0, dailyEach: 0.0448, refs: [] };
+  const check = await state.snapshots.checkKeep(COMMAND, standing(box), taken.id);
+  const billed = { amount: 0.0448, currency: "USD", per: "day", known: true, included: 1 };
+  assert.deepEqual([check.price, check.snapshot.price], [billed, billed]);
 });
 
 test("the ceiling admits takes within the plan's included snapshots and refuses the one past them, from the provider's own bill", async () => {
