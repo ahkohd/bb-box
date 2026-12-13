@@ -1,6 +1,6 @@
 import { OPERATOR, describeError, type BoxRecord } from "../core/boxes.ts";
 import { eligible, gbWords, heldByProvider, keepEndsWithin, KEEP_ENDS_WITHIN_DAYS, utcDay, type SnapshotRecord } from "../core/snapshot.ts";
-import { billedWords, moneyWords } from "../core/snapshot-cost.ts";
+import { billedWords, heldPriceWords, moneyWords, type HeldRate } from "../core/snapshot-cost.ts";
 import { freedWords, standingOfRecord, type KeepInput, type Snapshots } from "../core/snapshots.ts";
 import { PERSON, rowOf, type SnapshotRowView } from "./snapshot-card.ts";
 import { keepCostWords } from "./snapshot-words.ts";
@@ -111,6 +111,10 @@ export function snapshotsTab(snapshots: Snapshots, boxes: readonly BoxRecord[], 
   return { groups, line: lineOf(snapshots, records, now), keepDays: snapshots.settings.keepDays, none: [] };
 }
 
+function heldWords(held: HeldRate): string {
+  return held.unknown ? `${held.count} held, ${heldPriceWords(held)}` : `${moneyWords(held.monthly, held.currency)} a month held`;
+}
+
 function lineOf(snapshots: Snapshots, records: readonly SnapshotRecord[], now: number): TabLine {
   const held = records.filter(heldByProvider);
   const undos = held.filter((record) => record.undoOf !== null && record.keptUntil === null).length;
@@ -124,10 +128,10 @@ function lineOf(snapshots: Snapshots, records: readonly SnapshotRecord[], now: n
   }
   const paid: string[] = [];
   const attention: string[] = [];
-  for (const backendId of new Set(held.filter((record) => record.price).map((record) => record.backend.id))) {
+  for (const backendId of new Set(held.filter((record) => record.price || snapshots.bills(record.backend.id)).map((record) => record.backend.id))) {
     const rate = snapshots.paidOn(backendId);
     const label = held.find((record) => record.backend.id === backendId)!.backend.label;
-    paid.push(`${label} ${billedWords(rate.held) ?? `${moneyWords(rate.held.monthly, rate.held.currency)} a month held`}`);
+    paid.push(`${label} ${billedWords(rate.held) ?? heldWords(rate.held)}`);
     if (rate.past) attention.push(`${label} is past its ceiling`);
   }
   const ending = held.filter((record) => keepEndsWithin(record, now, KEEP_ENDS_WITHIN_DAYS)).length;

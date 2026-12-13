@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AcquireHooks, BoxIdentity, MachineSize, Guest, ReleaseHooks } from "../src/backends/types.ts";
 import { billedThisMonth, nextHourOf, spentThisMonth } from "../src/backends/hetzner/spend.ts";
+import { HETZNER_FIELDS, HETZNER_KEYS } from "../src/backends/hetzner/config.ts";
+import { CHECKS } from "../src/core/checks.ts";
 import { MemoryStorage } from "./helpers.ts";
 import { FAKE_HETZNER_TOKEN, respond } from "./fake-hetzner.ts";
 import { hetznerConfig, hetznerWorld } from "./fake-hetzner-world.ts";
@@ -105,11 +107,11 @@ test("a box bigger than a host of the type can hold is refused with the largest 
   assert.equal(api.calls.filter((call) => call.method === "POST" && call.path === "/servers").length, 0);
 });
 
-test("the monthly limit refuses a host when the month's spend so far, and an hour more of every host with it, would pass the limit", async () => {
+test("the monthly limit refuses a host when the hours of hosts and image builds so far this month at list price, and an hour more of every host with it, would pass the limit", async () => {
   const { api, backend } = hetznerWorld();
   const low = await backend(hetznerConfig({ monthlyLimitEurosBeforeVat: 0.1 })).capacity("linux", box4, [], signal());
   assert.equal(low.ok, false);
-  assert.match(low.message!, /another host would take this month's spend from EUR 0\.00 to EUR 0\.11 within the hour, past the EUR 0\.10 limit/);
+  assert.match(low.message!, /another host would take the hours of hosts and image builds so far this month at list price, with IPv4, from EUR 0\.00 to EUR 0\.11 within the hour, past the EUR 0\.10 limit/);
   const ten = backend(hetznerConfig({ monthlyLimitEurosBeforeVat: 10, mostHosts: 2 }));
   assert.equal((await ten.capacity("linux", box4, [], signal())).ok, true, "a low limit still lets a host be made, as hosts go when idle");
   for (let i = 0; i < 4; i++) await ten.acquire(identity(), null, hooks().value, signal());
@@ -192,7 +194,14 @@ test("a restart finds its hosts and boxes from storage", async () => {
   await after.release(guest, releasing, signal());
 });
 
-test("the doctor lists each host with its age, boxes and cost, the month's spend, and warns of a server no host claims, never showing the token", async () => {
+test("the monthly limit's help and the doctor's checks say what the figure counts, and never call it spend", () => {
+  const help = HETZNER_FIELDS[HETZNER_KEYS.monthlyLimit]!.description ?? "";
+  assert.match(help, /^A limit, in euros before VAT, on the hours of hosts and image builds so far this month at list price, with IPv4\. /);
+  assert.match(help, /The figure leaves out volumes, snapshot images, primary IPs on no server, traffic and servers BB Box has no record of\./);
+  for (const words of [help, CHECKS["hetzner.spend"].name, CHECKS["hetzner.spend"].what, CHECKS["hetzner.hosts"].what]) assert.doesNotMatch(words, /spen[dt]/i);
+});
+
+test("the doctor lists each host with its age, boxes and hours at list price, the hours of hosts and image builds this month against the limit, and warns of a server no host claims, never showing the token", async () => {
   const { api, backend } = hetznerWorld();
   const hetzner = backend(hetznerConfig({ monthlyLimitEurosBeforeVat: 100 }));
   await hetzner.acquire(identity(), null, hooks().value, signal());
@@ -208,10 +217,16 @@ test("the doctor lists each host with its age, boxes and cost, the month's spend
   const report = await hetzner.doctor(signal());
   const byId = new Map(report.checks.map((each) => [each.id, each]));
   assert.equal(byId.get("hetzner.api")!.status, "ok");
-  assert.match(byId.get("hetzner.hosts")!.detail, /bb-box-hz-test-[a-z0-9]{8} \(cpx42\): ready, 90 minutes old, 1 box, EUR 0\.\d\d this month/);
+  assert.match(byId.get("hetzner.hosts")!.detail, /bb-box-hz-test-[a-z0-9]{8} \(cpx42\): ready, 90 minutes old, 1 box, EUR 0\.\d\d for its hours so far this month at list price, with IPv4\./);
   assert.equal(byId.get("hetzner.unclaimed")!.status, "warn");
   assert.match(byId.get("hetzner.unclaimed")!.detail, /bb-box-test-stray0001/);
-  assert.match(byId.get("hetzner.spend")!.detail, /EUR 0\.\d\d before VAT so far this month of the EUR 100\.00 limit\. An hour more of the 1 host and a new one would take it to EUR 0\.\d\d\./);
+  const hours = byId.get("hetzner.spend")!;
+  assert.equal(hours.name, "Hours of hosts and image builds at list price");
+  assert.match(
+    hours.detail,
+    /^The hours of hosts and image builds so far this month at list price, with IPv4: EUR 0\.\d\d before VAT, of the EUR 100\.00 limit\. It leaves out volumes, snapshot images, primary IPs on no server, traffic and servers BB Box has no record of\. An hour more of the 1 host and a new one would take it to EUR 0\.\d\d\.$/,
+  );
+  assert.doesNotMatch(`${hours.name} ${hours.detail}`, /spen[dt]/i);
   assert.match(byId.get("hetzner.type")!.detail, /8 cores, 16 GB memory, 320 GB disk in nbg1, EUR 0\.11 an hour and at most EUR 69\.99 a month with its IPv4, before VAT/);
   assert.ok([...byId.keys()].some((id) => id.startsWith("hetzner.host.bb-box-hz-test-")));
   assert.doesNotMatch(JSON.stringify(report), new RegExp(FAKE_HETZNER_TOKEN));
@@ -319,5 +334,5 @@ test("the Hosts check lists a host whose delete failed as being deleted, so it a
   await hetzner.maintain(signal()).catch(() => undefined);
   const checks = (await hetzner.doctor(signal())).checks;
   assert.equal(checks.find((each) => each.id === "hetzner.api")!.detail, "The token reads the project: 1 host of this install.");
-  assert.match(checks.find((each) => each.id === "hetzner.hosts")!.detail, new RegExp(`^${guest.host} \\(cpx42\\): being deleted, 31 minutes old, boxes unknown, EUR [\\d.]+ this month\\.$`));
+  assert.match(checks.find((each) => each.id === "hetzner.hosts")!.detail, new RegExp(`^${guest.host} \\(cpx42\\): being deleted, 31 minutes old, boxes unknown, EUR [\\d.]+ for its hours so far this month at list price, with IPv4\\.$`));
 });

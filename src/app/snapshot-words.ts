@@ -190,12 +190,16 @@ export function otherLosses(preview: RestorePreview): Loss[] {
   return losses;
 }
 
+export function costUntilDeletedWords(price: Price): string {
+  return price.known ? `It costs ${snapshotPriceWords(price)} until it is deleted.` : "Its price is not known.";
+}
+
 export function undoLabel(preview: RestorePreview): string {
   const undo = preview.check?.undo;
   if (undo?.kind === "held-copy") return `Copy it once stopped, so you can undo this: about ${aboutWords(undo.aboutMs)}${undo.bytes ? ` and ${gbWords(undo.bytes)}` : ""}.`;
-  const price = undo?.price ? snapshotPriceWords(undo.price) : null;
+  const cost = undo?.price ? ` ${costUntilDeletedWords(undo.price)}` : "";
   const once = preview.check?.capture === "suspend" ? "once suspended, with its memory" : "once stopped";
-  return `Take a snapshot of it, ${once}, so you can undo this.${undo ? ` About ${aboutWords(undo.aboutMs)}.` : ""}${price ? ` It costs ${price} until it is deleted.` : ""}`;
+  return `Take a snapshot of it, ${once}, so you can undo this.${undo ? ` About ${aboutWords(undo.aboutMs)}.` : ""}${cost}`;
 }
 
 export function requestId(): string {

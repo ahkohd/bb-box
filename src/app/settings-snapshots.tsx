@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { SNAPSHOT_LIMITS, snapshotConfig, type BackendConfig } from "../core/document.ts";
-import { moneyWords } from "../core/snapshot-cost.ts";
+import { heldPriceWords, moneyWords, type HeldRate } from "../core/snapshot-cost.ts";
 import { UNDOS_PER_BOX, priceWords, roomThresholds } from "../core/snapshot.ts";
 import type { BackendState, ConfigState } from "../plugin/configuration.ts";
 import { useSettings } from "./settings-context.tsx";
@@ -59,23 +59,27 @@ function billedSentence(included: { readonly included: number; readonly used: nu
   return over ? `${holds}, so ${over} ${over === 1 ? "is" : "are"} billed: about ${monthly} a month.` : `${holds}, so none are billed.`;
 }
 
+function unreadSentence(label: string, paid: Pick<HeldRate, "currency" | "count" | "monthly" | "unknown">): string {
+  const unread = `${PRODUCT} has no current bill from ${label}, so it does not know the price of a snapshot there. A take there reads the bill first.`;
+  return paid.count ? `${unread} Held now: ${count(paid.count, "saved snapshot")}, ${heldPriceWords(paid)}.` : unread;
+}
+
 function PaidRow({ draft, state, config, live }: { draft: Draft; state: ConfigState; config: BackendConfig; live: BackendState }) {
   const view = live.snapshots!;
   const paid = view.paid!;
   const money = (amount: number) => moneyWords(amount, paid.currency);
-  const unknown = paid.unknown ? ` ${count(paid.unknown, "snapshot")} at a price ${PRODUCT} does not know, left out.` : "";
   const description: ReactNode = (
     <>
-      {view.price ? `${view.price.known ? `${priceWords(view.price)} for each snapshot.` : `${PRODUCT} does not know its price, so only you take snapshots there.`} ` : ""}
+      {view.price && (view.price.known || paid.billing !== "unread") ? `${view.price.known ? `${priceWords(view.price)} for each snapshot.` : `${PRODUCT} does not know its price, so only you take snapshots there.`} ` : ""}
       {paid.billing ? (
         <span data-bill-slot className="block min-h-[3lh]">
           {paid.billing === "billed" && paid.included
             ? billedSentence(paid.included, money(paid.monthly))
-            : `${PRODUCT} could not read what ${backendLabel(state, config)} bills just now, so it counts each of the ${count(paid.count, "saved snapshot")} it knows of at full price: about ${money(paid.monthly)} a month, an estimate.`}
+            : unreadSentence(backendLabel(state, config), paid)}
         </span>
       ) : (
         <>
-          Held now: {count(paid.count, "snapshot")}, about {money(paid.monthly)} a month.{unknown} Spent this month so far, deleted ones included: {money(paid.spent)}.
+          Held now: {count(paid.count, "snapshot")}, {heldPriceWords(paid)}.
         </>
       )}
       {paid.past ? <span className="mt-1 block text-warning-text">The rate held is past this ceiling: {PRODUCT} refuses new paid snapshots, undos, Keep and renewals there until you raise it or delete some. It deletes none by itself.</span> : null}

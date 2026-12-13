@@ -83,6 +83,8 @@ export class FakeBoat {
   nextStartDollars: number | null = 0;
   startsLeftThisHour = 24;
   allowanceShown = true;
+  allowanceDayDollars = 0.056;
+  limitsDayDollars: number | null = 0.056;
   #next = 0;
   readonly #now: () => number;
 
@@ -161,7 +163,8 @@ export class FakeBoat {
   allowance(): Record<string, unknown> {
     const used = this.saved.size + this.otherSaved;
     const extra = Math.max(0, used - this.included);
-    return { org: null, orgName: null, included: this.included, free: this.included, used, extra, extraMonthlyDollars: extra * 1.68, extraDailyDollars: extra * 0.056, pricePerExtraMonthlyDollars: 1.68, pricePerExtraDailyDollars: 0.056 };
+    const daily = this.allowanceDayDollars;
+    return { org: null, orgName: null, included: this.included, free: this.included, used, extra, extraMonthlyDollars: extra * daily * 30, extraDailyDollars: extra * daily, pricePerExtraMonthlyDollars: daily * 30, pricePerExtraDailyDollars: daily };
   }
 
   #savedRoute(method: string, name: string | null, body: Record<string, unknown>, reply: (status: number, value: Record<string, unknown>) => Awaited<ReturnType<BoatFetch>>, refuse: (status: number, code: string) => Awaited<ReturnType<BoatFetch>>): Awaited<ReturnType<BoatFetch>> {
@@ -251,7 +254,7 @@ export class FakeBoat {
           accessTier: this.tier,
           currentLimits: { activeSandboxes: this.activeSandboxes },
           ...(this.planKey ? { sandboxPlanKey: this.planKey } : {}),
-          overagePrices: { vmHourDollars: 0.036, savedSnapshotDayDollars: 0.056, startBrackets: [{ aboveMultiple: 1, upToMultiple: 1.5, dollars: 0.03 }] },
+          overagePrices: { vmHourDollars: 0.036, ...(this.limitsDayDollars === null ? {} : { savedSnapshotDayDollars: this.limitsDayDollars }), startBrackets: [{ aboveMultiple: 1, upToMultiple: 1.5, dollars: 0.03 }] },
           nextStartDollars: this.nextStartDollars,
           starts: { minute: { limit: 5, used: 5 - this.startsLeftThisMinute, remaining: this.startsLeftThisMinute }, hour: { limit: 25, used: 25 - this.startsLeftThisHour, remaining: this.startsLeftThisHour }, day: { limit: 75, used: 1, remaining: 74 } },
           trialComputeUsedSeconds: this.computeUsedSeconds,

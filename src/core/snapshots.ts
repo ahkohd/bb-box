@@ -44,7 +44,8 @@ import { pictureOfScreen, withinWait, type ScreenPicture } from "./snapshot-pict
 import { UNKNOWN_ACTOR, BY_OUTSIDE, byBbBox, type Actor, type BoxEventKind, type BoxLog, type Power } from "./box-log.ts";
 import { powerOfState } from "./box-stats.ts";
 import { ceilingOf, SNAPSHOT_LIMITS, snapshotConfig, type SnapshotConfig } from "./document.ts";
-import { accountAtFullPrice, billedRate, ceilingVerdict, heldRate, pastCeiling, pendingOn, spentThisMonth, type HeldRate } from "./snapshot-cost.ts";
+import { BILL_FRESH_MS, billedRate, billPrice, billUnread, ceilingVerdict, heldRate, pastCeiling, pendingOn, priceNotKnown, UNKNOWN_DAILY, type HeldRate } from "./snapshot-cost.ts";
+import { ledgerAtPriceNow } from "./shown-ledger.ts";
 import {
   FAILED_KEPT_MS,
   LOST_AFTER_MISSING_MS,
@@ -186,11 +187,9 @@ export interface SnapshotsDeps {
   readonly timeZone?: string;
 }
 
-export const BILL_FRESH_MS = 10 * 60_000;
 
 export interface PaidOnBackend {
   readonly held: HeldRate;
-  readonly spent: number;
   readonly ceiling: number;
   readonly past: boolean;
 }
@@ -807,7 +806,8 @@ function stillStanding(now: BoxRecord | null, standing: Standing): void {
 }
 
 export class Snapshots {
-  readonly #deps: SnapshotsDeps;
+  readonly #deps: Omit<SnapshotsDeps, "ledger">;
+  readonly #ledger: SnapshotLedger;
   readonly #now: () => number;
   readonly #random: (bytes: number) => Uint8Array;
   readonly #running = new Set<string>();
@@ -815,16 +815,17 @@ export class Snapshots {
   readonly #outsideRunning = new Set<string>();
   readonly #outsideSince = new Map<string, number>();
   readonly #stopping = new AbortController();
-  readonly #bills = new Map<string, { readonly at: number; readonly bill: SnapshotBill | null; readonly good: SnapshotBill | null }>();
+  readonly #bills = new Map<string, { readonly at: number; readonly bill: SnapshotBill | null }>();
 
   constructor(deps: SnapshotsDeps) {
     this.#deps = deps;
+    this.#ledger = ledgerAtPriceNow(deps.ledger, (saved) => this.#atPriceNow(saved));
     this.#now = deps.now ?? Date.now;
     this.#random = deps.random ?? ((bytes) => randomBytes(bytes));
   }
 
   get ledger(): SnapshotLedger {
-    return this.#deps.ledger;
+    return this.#ledger;
   }
 
   get settings(): SnapshotConfig {
@@ -837,7 +838,23 @@ export class Snapshots {
 
   offerFor(backend: Backend | null | undefined, kind: string): Snapshotting | null {
     const offer = backend?.snapshotting?.(kind) ?? null;
-    return offer && backend && this.#deps.priced ? this.#deps.priced(backend, offer) : offer;
+    if (!offer || !backend) return offer;
+    const billed = backend.snapshotBill && offer.price ? { ...offer, price: this.#billedPrice(backend.id, offer.price) } : offer;
+    return this.#deps.priced ? this.#deps.priced(backend, billed) : billed;
+  }
+
+  #freshBill(backendId: string): SnapshotBill | null {
+    const known = this.#bills.get(backendId);
+    return known?.bill && this.#now() - known.at <= BILL_FRESH_MS ? known.bill : null;
+  }
+
+  #billedPrice(backendId: string, offered: Price): Price {
+    const bill = this.#freshBill(backendId);
+    return bill ? billPrice(bill) : priceNotKnown(offered);
+  }
+
+  bills(backendId: string): boolean {
+    return Boolean(this.#deps.backends.get(backendId)?.snapshotBill);
   }
 
   async readBill(backend: Backend): Promise<void> {
@@ -846,36 +863,29 @@ export class Snapshots {
     try {
       const read = await backend.snapshotBill(this.#stopping.signal);
       const bill = this.#deps.billed ? this.#deps.billed(backend, read) : read;
-      this.#bills.set(backend.id, { at, bill, good: bill });
+      this.#bills.set(backend.id, { at, bill });
     } catch (error) {
       if (this.#stopping.signal.aborted) throw error;
-      const good = this.#bills.get(backend.id)?.good ?? null;
-      this.#bills.set(backend.id, { at, bill: null, good });
+      this.#bills.set(backend.id, { at, bill: null });
       this.#deps.log?.(`Could not read what ${backend.label} bills for snapshots, so bb-box takes, undoes and keeps no paid snapshot there until it can: ${message(error)}`);
     }
   }
 
   #heldOn(backendId: string): HeldRate | null {
-    const records = this.#deps.ledger.records({ backend: backendId });
-    if (!this.#deps.backends.get(backendId)?.snapshotBill) return heldRate(records, backendId);
-    const known = this.#bills.get(backendId);
-    if (!known?.bill || this.#now() - known.at > BILL_FRESH_MS) return null;
-    return billedRate(known.bill, pendingOn(records, known.bill));
+    const records = this.#ledger.records({ backend: backendId });
+    if (!this.bills(backendId)) return heldRate(records, backendId);
+    const bill = this.#freshBill(backendId);
+    return bill ? billedRate(bill, pendingOn(records, bill)) : null;
   }
 
   #heldShown(backendId: string): HeldRate {
-    const held = this.#heldOn(backendId);
-    if (held) return held;
-    const records = this.#deps.ledger.records({ backend: backendId });
-    const good = this.#bills.get(backendId)?.good ?? null;
-    return good ? accountAtFullPrice(good, pendingOn(records, good)) : { ...heldRate(records, backendId), estimate: true };
+    return this.#heldOn(backendId) ?? billUnread(this.#ledger.records({ backend: backendId }), backendId);
   }
 
   paidOn(backendId: string): PaidOnBackend {
-    const ledger = this.#deps.ledger;
     const held = this.#heldShown(backendId);
     const ceiling = ceilingOf(this.settings, backendId);
-    return { held, spent: spentThisMonth(ledger.charges(backendId), this.#now()), ceiling, past: pastCeiling(held, ceiling) };
+    return { held, ceiling, past: pastCeiling(held, ceiling) };
   }
 
   #event(record: SnapshotRecord, kind: BoxEventKind, by: Actor, words: string, power: Power | null = null): void {
@@ -896,12 +906,12 @@ export class Snapshots {
 
   visible(caller: Caller, standing: Standing): SnapshotRecord[] {
     if (!standing.box) return [];
-    return this.#deps.ledger.records({ box: standing.box.id }).filter((record) => mayAct(caller, "see", standing, record).ok);
+    return this.#ledger.records({ box: standing.box.id }).filter((record) => mayAct(caller, "see", standing, record).ok);
   }
 
   seen(caller: Caller, standing: Standing): { readonly records: SnapshotRecord[]; readonly hidden: number; readonly counted: number } {
     const records = this.visible(caller, standing);
-    const all = standing.box ? this.#deps.ledger.records({ box: standing.box.id }) : [];
+    const all = standing.box ? this.#ledger.records({ box: standing.box.id }) : [];
     return { records, hidden: all.length - records.length, counted: all.filter(countsAgainstLimit).length };
   }
 
@@ -914,7 +924,7 @@ export class Snapshots {
   }
 
   #requireStore(action: string): void {
-    const problem = this.#deps.ledger.problem;
+    const problem = this.#ledger.problem;
     if (problem) throw new BoxError("unreachable", `${problem} So ${PRODUCT} ${action} no snapshot until it can.`);
   }
 
@@ -937,20 +947,20 @@ export class Snapshots {
   }
 
   #earlier(by: Actor, request: string, digest: string | null): SnapshotOperation | null {
-    const earlier = this.#deps.ledger.byRequest(requestKey(by, request));
+    const earlier = this.#ledger.byRequest(requestKey(by, request));
     if (!earlier) return null;
     if (earlier.requestDigest !== digest) throw reusedRequest(request);
     return earlier;
   }
 
   #repeat(operation: SnapshotOperation): TakeAnswer {
-    const record = this.#deps.ledger.record(operation.snapshots[0] ?? "");
-    const counted = this.#deps.ledger.records({ box: operation.box }).filter(countsAgainstLimit).length;
+    const record = this.#ledger.record(operation.snapshots[0] ?? "");
+    const counted = this.#ledger.records({ box: operation.box }).filter(countsAgainstLimit).length;
     return { snapshot: record, operation, counted, repeated: true };
   }
 
   async #take(caller: Caller, asked: AskedBox, standing: Standing, input: TakeInput, by: Actor, digest: string | null): Promise<TakeAnswer> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     if (input.request) {
       const earlier = this.#earlier(by, input.request, digest);
       if (earlier) return this.#repeat(earlier);
@@ -1047,7 +1057,7 @@ export class Snapshots {
   }
 
   async #finishEviction(operationId: string, record: SnapshotRecord, perBox: number): Promise<{ readonly evicted: { readonly name: string; readonly id: string } | null; readonly evictionRefused: string | null }> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const operation = ledger.operation(operationId);
     const victim = operation ? ledger.record(consentOf(operation).evicts ?? "") : null;
     let answer: { readonly evicted: { readonly name: string; readonly id: string } | null; readonly evictionRefused: string | null } = { evicted: null, evictionRefused: null };
@@ -1095,12 +1105,18 @@ export class Snapshots {
       const said = `${PRODUCT} cannot take a snapshot of box ${box.name} with its memory: ${why}`;
       throw new BoxError("unsupported", said, `${factsOnly(`${PRODUCT} cannot take a snapshot of box ${box.name} with its memory: ${plan.take.memoryWhyForAgent ?? why}`)} box_snapshot with memory false takes one of its disk.`);
     }
-    return { box: { ...box, guest: box.guest }, backend, offer, plan, memory };
+    return { box: { ...box, guest: box.guest }, backend, offer: this.#offerAsPlanned(backend, box, box.guest), plan, memory };
+  }
+
+  #offerAsPlanned(backend: Backend, box: BoxRecord, guest: Guest): Snapshotting {
+    const offer = this.offerFor(backend, box.kind);
+    if (!offer) throw new BoxError("unsupported", noSnapshotsWords(backend, box, guest));
+    return offer;
   }
 
   #admit(caller: Caller, standing: Standing, context: TakeContext, spends: readonly TakeSpend[], now: number): { readonly refused: BoxError } | { readonly evicts: SnapshotRecord | null } {
     const { box, backend, offer, plan, memory } = context;
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const settings = this.settings;
     const ofBox = ledger.records({ box: box.id });
     const counted = ofBox.filter(countsAgainstLimit);
@@ -1128,6 +1144,7 @@ export class Snapshots {
       bytes: memory && plan.take.memory ? plan.take.memory.addsBytes : (plan.take.addsBytes ?? null),
       ceiling: ceilingOf(settings, backend.id),
       byPerson: caller.is !== "agent",
+      bills: this.bills(backend.id),
     });
     return paid.ok ? { evicts } : { refused: new BoxError("limit_reached", paid.why) };
   }
@@ -1169,9 +1186,9 @@ export class Snapshots {
     const outcome = await this.#screenPicture(box);
     if (!outcome) return;
     try {
-      const kept = outcome.picture ? this.#deps.ledger.putPicture({ snapshot: snapshotId, jpeg: outcome.picture.jpeg, width: outcome.picture.width, height: outcome.picture.height, at: this.#now() }) : true;
+      const kept = outcome.picture ? this.#ledger.putPicture({ snapshot: snapshotId, jpeg: outcome.picture.jpeg, width: outcome.picture.width, height: outcome.picture.height, at: this.#now() }) : true;
       if (!kept) this.#deps.log?.(`Kept no picture of box ${box.name}'s screen: pictures of kept snapshots fill the 48 MB bb-box holds for them.`);
-      this.#deps.ledger.updateRecord(snapshotId, { picture: kept ? outcome.state : "failed" });
+      this.#ledger.updateRecord(snapshotId, { picture: kept ? outcome.state : "failed" });
     } catch (error) {
       this.#deps.logError("keep a snapshot's picture", error);
     }
@@ -1181,7 +1198,7 @@ export class Snapshots {
     const target = this.find(caller, standing, ref);
     const allowed = mayAct(caller, "see-picture", standing, target);
     if (!allowed.ok) throw new BoxError("not_owner", allowed.why);
-    return target.picture === "taken" ? this.#deps.ledger.picture(target.id) : null;
+    return target.picture === "taken" ? this.#ledger.picture(target.id) : null;
   }
 
   async rename(caller: Caller, standing: Standing, ref: string, name: string): Promise<SnapshotRecord> {
@@ -1255,7 +1272,7 @@ export class Snapshots {
 
   async unkeepForRelease(box: Pick<BoxRecord, "id" | "name">, by: Actor): Promise<SnapshotRecord[]> {
     this.#requireStore("stops keeping");
-    const waiting = this.#deps.ledger.records({ box: box.id }).filter((record) => record.keptUntil !== null && record.guest !== "held-copy");
+    const waiting = this.#ledger.records({ box: box.id }).filter((record) => record.keptUntil !== null && record.guest !== "held-copy");
     const unkept: SnapshotRecord[] = [];
     for (const record of waiting) unkept.push(await this.#deps.boxes.inTurn(box.id, () => this.#unkeepNow(record.id, by, `box ${box.name} was released with it, as you asked`)));
     return unkept;
@@ -1309,7 +1326,7 @@ export class Snapshots {
   }
 
   async #keepCheck(record: SnapshotRecord, input: KeepInput): Promise<KeepCheck> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const now = this.#now();
     const current = ledger.record(record.id) ?? record;
     const verdict = eligible(current, "keep", { pin: ledger.pins().get(current.id) ?? null, now });
@@ -1359,18 +1376,20 @@ export class Snapshots {
     }
     const renews = current.keptUntil !== null;
     await this.readBill(backend);
+    const price = this.#atPriceNow(current).price;
     const paid = ceilingVerdict({
       change: renews ? "renew" : "keep",
       backend: backend.label,
       held: this.#heldOn(backend.id),
-      price: current.price,
+      price,
       bytes: null,
       ceiling: ceilingOf(this.settings, backend.id),
       byPerson: true,
+      bills: this.bills(backend.id),
     });
     if (!paid.ok) throw new BoxError("limit_reached", paid.why);
     return {
-      snapshot: current,
+      snapshot: { ...current, price },
       keptUntil,
       renews,
       shortens: current.keptUntil !== null && keptUntil < current.keptUntil,
@@ -1382,13 +1401,13 @@ export class Snapshots {
       unsharedBytes,
       host: current.livesOn.host ?? current.host,
       storage,
-      price: current.price,
+      price,
       warning,
     };
   }
 
   async #keepNow(id: string, by: Actor, input: KeepInput): Promise<KeepAnswer> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const record = ledger.record(id);
     if (!record) throw new BoxError("not_found", `${PRODUCT} has no snapshot ${id}: it was deleted.`);
     const check = await this.#keepCheck(record, input);
@@ -1398,7 +1417,7 @@ export class Snapshots {
   }
 
   async #writeKeep(record: SnapshotRecord, by: Actor, to: number | null, why: string | null): Promise<SnapshotRecord> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const signal = this.#stopping.signal;
     const backend = this.#deps.backends.get(record.backend.id);
     if (!backend?.labelKept) throw new BoxError("backend_off", `${PRODUCT} cannot reach the ${record.backend.label} backend that holds ${quoted(record)}, so it cannot write its keep date there.`);
@@ -1457,7 +1476,7 @@ export class Snapshots {
   }
 
   #keepRecorded(operation: SnapshotOperation, record: SnapshotRecord, to: number | null, after: string): SnapshotRecord {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const now = this.#now();
     const why = keepConsentOf(operation)?.why ?? null;
     const done = ledger.transaction(() => {
@@ -1477,7 +1496,7 @@ export class Snapshots {
   }
 
   #recoverKeep(operation: SnapshotOperation, listing: readonly HeldSnapshot[]): boolean {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const record = ledger.record(operation.snapshots[0] ?? "");
     const keep = keepConsentOf(operation);
     const now = this.#now();
@@ -1497,7 +1516,7 @@ export class Snapshots {
   }
 
   async #settleKeeps(backend: Backend, box: Pick<BoxRecord, "id" | "name">): Promise<void> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const cut = ledger.unsettled().filter((operation) => operation.kind === "keep" && operation.box === box.id && !this.#running.has(operation.id));
     if (!cut.length) return;
     const cannot = (why: string) => new BoxError("unreachable", `${PRODUCT} could not confirm a change to the keep date of a snapshot of box ${box.name}, so it deleted nothing: ${why}`);
@@ -1513,7 +1532,7 @@ export class Snapshots {
   }
 
   async #unkeepNow(id: string, by: Actor, why: string | null): Promise<SnapshotRecord> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const record = ledger.record(id);
     if (!record) throw new BoxError("not_found", `${PRODUCT} has no snapshot ${id}: it was deleted.`);
     const verdict = eligible(record, "unkeep", { pin: ledger.pins().get(id) ?? null, now: this.#now() });
@@ -1523,7 +1542,7 @@ export class Snapshots {
   }
 
   async holdKept(box: BoxRecord, by: Actor): Promise<void> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const backend = this.#deps.backends.get(box.backend);
     const offer = this.offerFor(backend, box.kind);
     if (outlivesGuest(offer) && backend && box.guest) await this.#dropWithRelease(box, backend);
@@ -1598,7 +1617,7 @@ export class Snapshots {
   }
 
   async #dropProviderSnapshots(backend: Backend, boxId: string, guest: Guest, by: Actor): Promise<string | null> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     if (!backend.deleteSnapshot) return `${backend.label} cannot delete its snapshots.`;
     const listed = await this.#listedFor(backend, boxId, guest);
     if (typeof listed === "string") return listed;
@@ -1647,7 +1666,7 @@ export class Snapshots {
   }
 
   async holdKeptOn(backendId: string, guestRef: string, by: Actor, boxId: string | null = null): Promise<string | null> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     if (ledger.problem) return `${PRODUCT} cannot read its snapshots' records (${ledger.problem.replace(/\.$/, "")}), so it keeps every guest that may hold one`;
     const backend = this.#deps.backends.get(backendId);
     if (backend && !backend.snapshot) return null;
@@ -1685,7 +1704,7 @@ export class Snapshots {
   }
 
   leftoverReleased(backendId: string, guestRef: string, boxId: string | null, why: string): void {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     try {
       const backend = this.#deps.backends.get(backendId);
       if (backend && this.#livesOnProvider(backend)) return;
@@ -1709,7 +1728,7 @@ export class Snapshots {
   }
 
   async #holdCopy(record: SnapshotRecord, box: BoxRecord | null, by: Actor, existing: SnapshotOperation | null): Promise<SnapshotRecord> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const signal = this.#stopping.signal;
     const backend = this.#deps.backends.get(record.backend.id);
     const copier = backend?.copySnapshot && backend.disarmCopy && backend.templateCopy && backend.copyState && backend.deleteCopy ? backend : null;
@@ -1844,7 +1863,7 @@ export class Snapshots {
   }
 
   async #copyTaskSeen(operation: SnapshotOperation, backend: Backend, source: Guest): Promise<"running" | "ok" | null> {
-    const current = this.#deps.ledger.operation(operation.id) ?? operation;
+    const current = this.#ledger.operation(operation.id) ?? operation;
     if (current.step !== "copy-submitting" && current.step !== "copy-task") return null;
     const task = await this.#taskOf(current, backend, source, this.#stopping.signal, "copy");
     if (task?.state === "running" || task?.state === "unreadable") return "running";
@@ -1865,7 +1884,7 @@ export class Snapshots {
   async #resumeCopy(record: SnapshotRecord, operation: SnapshotOperation, backend: Backend, source: Guest, after: string): Promise<{ readonly made: SnapshotRecord } | { readonly finish: Guest } | null> {
     const signal = this.#stopping.signal;
     const unsure = (words: string): never => {
-      this.#deps.ledger.updateOperation(operation.id, { state: "unknown", error: words });
+      this.#ledger.updateOperation(operation.id, { state: "unknown", error: words });
       throw new ReleaseWaits("try_again", `${PRODUCT} could not confirm the held copy of ${quoted(record)}: ${words} It checks again at its next sweep.`);
     };
     let clonedWell = false;
@@ -1876,7 +1895,7 @@ export class Snapshots {
       clonedWell = task?.state === "ok";
     }
     const waitedOut = this.#waitedOut.delete(operation.id);
-    const copy = this.#deps.ledger.operation(operation.id)?.guests?.new ?? null;
+    const copy = this.#ledger.operation(operation.id)?.guests?.new ?? null;
     if (!copy) return null;
     const plan = backend.copyPlan ? await backend.copyPlan(copy, signal).catch(() => null) : { state: await backend.copyState!(copy, signal).catch(() => "gone" as const), size: null, running: false };
     if (!plan) return unsure(`${PRODUCT} could not read its copy, guest ${copy.ref}.`);
@@ -1894,7 +1913,7 @@ export class Snapshots {
   }
 
   #copyMade(record: SnapshotRecord, operation: SnapshotOperation, copy: Guest, how: string): SnapshotRecord {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const now = this.#now();
     const moved = ledger.transaction(() => {
       const updated = ledger.updateRecord(record.id, { guest: "held-copy", livesOn: copy, host: copy.host, ref: copy.ref, holds: "disk", stateAt: now, missingSince: null, error: null });
@@ -1908,7 +1927,7 @@ export class Snapshots {
   }
 
   async #recoverHoldCopy(operation: SnapshotOperation): Promise<boolean> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const record = ledger.record(operation.snapshots[0] ?? "");
     if (!record || record.guest === "held-copy") {
       ledger.updateOperation(operation.id, record ? { state: "done", step: "done", endedAt: this.#now(), error: null } : { state: "failed", endedAt: this.#now(), error: "Its snapshot's record is gone." });
@@ -1935,7 +1954,7 @@ export class Snapshots {
     const allowed = mayAct(caller, change, standing, target);
     if (!allowed.ok) throw new BoxError("not_owner", allowed.why);
     this.#requireStore(change === "rename" ? "renames" : "notes");
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const now = eligible(target, change, { pin: ledger.pins().get(target.id) ?? null, now: this.#now() });
     if (!now.ok) throw new BoxError("in_use", now.why);
     const outcome = await this.#deps.boxes.inTurn(target.box.id, async () =>
@@ -1955,7 +1974,7 @@ export class Snapshots {
   }
 
   lastRestore(boxId: string): { readonly operation: SnapshotOperation; readonly running: boolean } | null {
-    const operation = this.#deps.ledger.operations({ box: boxId, kind: "restore" }).at(-1);
+    const operation = this.#ledger.operations({ box: boxId, kind: "restore" }).at(-1);
     return operation ? { operation, running: this.#running.has(operation.id) } : null;
   }
 
@@ -2065,17 +2084,17 @@ export class Snapshots {
   #hooks(operation: SnapshotOperation): SnapshotHooks {
     return {
       submitting: async () => {
-        this.#deps.ledger.updateOperation(operation.id, { step: "submitting" });
+        this.#ledger.updateOperation(operation.id, { step: "submitting" });
       },
       task: async (task) => {
-        this.#deps.ledger.updateOperation(operation.id, { step: "task", task });
+        this.#ledger.updateOperation(operation.id, { step: "task", task });
         await this.#deps.hold?.(operation, "task", this.#stopping.signal);
       },
     };
   }
 
   async #runTake(record: SnapshotRecord, operation: SnapshotOperation, box: BoxRecord, backend: Backend, counted: number): Promise<TakeAnswer> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     this.#running.add(operation.id);
     try {
       await this.#deps.hold?.(operation, "planned", this.#stopping.signal);
@@ -2124,7 +2143,7 @@ export class Snapshots {
   }
 
   #takeFailed(record: SnapshotRecord, operation: SnapshotOperation, error: unknown): BoxError {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const now = this.#now();
     const words = sentence(message(error));
     if (error instanceof SnapshotFailed || error instanceof SnapshotIncomplete) {
@@ -2166,11 +2185,11 @@ export class Snapshots {
   }
 
   #deletedBefore(operation: SnapshotOperation): DeleteAnswer {
-    return { snapshot: this.#deps.ledger.record(operation.snapshots[0] ?? ""), operation, repeated: true };
+    return { snapshot: this.#ledger.record(operation.snapshots[0] ?? ""), operation, repeated: true };
   }
 
   findGone(boxRef: string, ref: string): SnapshotRecord {
-    const ofBox = this.#deps.ledger.records().filter((record) => record.boxGone !== null && (record.box.id === boxRef || record.box.name === boxRef));
+    const ofBox = this.#ledger.records().filter((record) => record.boxGone !== null && (record.box.id === boxRef || record.box.name === boxRef));
     const found = ofBox.find((record) => record.id === ref) ?? ofBox.find((record) => record.name === ref);
     if (!found) throw new BoxError("not_found", `${PRODUCT} has no snapshot "${ref}" of a box ${boxRef} that is gone.`);
     return found;
@@ -2185,7 +2204,7 @@ export class Snapshots {
   }
 
   async #delete(id: string, by: Actor, change: Change, request: { readonly key: string; readonly given: string; readonly digest: string } | null): Promise<DeleteAnswer> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     if (request) {
       const earlier = this.#earlier(by, request.given, request.digest);
       if (earlier) return this.#deletedBefore(earlier);
@@ -2249,7 +2268,7 @@ export class Snapshots {
   }
 
   async #runDelete(record: SnapshotRecord, operation: SnapshotOperation, backend: Backend, box: BoxRecord | null, before: SnapshotRecord["state"]): Promise<DeleteAnswer> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     this.#running.add(operation.id);
     try {
       await this.#deps.hold?.(operation, "planned", this.#stopping.signal);
@@ -2280,7 +2299,7 @@ export class Snapshots {
   }
 
   async #deleteEarlierIfEmpty(record: SnapshotRecord, backend: Backend): Promise<void> {
-    const left = this.#deps.ledger.records({ box: record.box.id }).filter((other) => other.guest === "earlier" && other.livesOn.ref === record.livesOn.ref);
+    const left = this.#ledger.records({ box: record.box.id }).filter((other) => other.guest === "earlier" && other.livesOn.ref === record.livesOn.ref);
     if (left.length || !backend.deleteCopy) return;
     try {
       await backend.deleteCopy(record.livesOn, this.#stopping.signal);
@@ -2292,7 +2311,7 @@ export class Snapshots {
   }
 
   #deleteFailed(record: SnapshotRecord, operation: SnapshotOperation, before: SnapshotRecord["state"], error: unknown): BoxError {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const now = this.#now();
     const words = sentence(message(error));
     if (error instanceof SnapshotFailed || error instanceof SnapshotIncomplete) {
@@ -2316,7 +2335,7 @@ export class Snapshots {
 
   busyWith(boxId: string): string | null {
     try {
-      const running = this.#deps.ledger.unsettled().find((operation) => operation.box === boxId && operation.state === "running");
+      const running = this.#ledger.unsettled().find((operation) => operation.box === boxId && operation.state === "running");
       return running ? OPERATION_HOLDS[running.kind] : null;
     } catch (error) {
       this.#deps.logError("read the snapshot operations of a box", error);
@@ -2325,7 +2344,7 @@ export class Snapshots {
   }
 
   boxTransferred(box: Pick<BoxRecord, "id" | "name" | "threadId">, from: string): void {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     try {
       ledger.transaction(() => {
         for (const record of ledger.records({ box: box.id })) {
@@ -2341,7 +2360,7 @@ export class Snapshots {
   }
 
   async #followHolders(signal?: AbortSignal): Promise<void> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     if (ledger.problem) return;
     const live = ledger.records().filter((record) => record.boxGone === null);
     for (const id of new Set(live.map((record) => record.box.id))) {
@@ -2354,7 +2373,7 @@ export class Snapshots {
   }
 
   boxEnded(box: Pick<BoxRecord, "id" | "name" | "threadId">, how: "released" | "forgotten"): void {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     try {
       const records = ledger.records({ box: box.id });
       if (!records.length) return;
@@ -2418,7 +2437,7 @@ export class Snapshots {
   }
 
   holdsUnkept(boxId: string): boolean {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     if (ledger.problem) return true;
     try {
       return ledger.records({ box: boxId }).some((record) => record.keptUntil === null && heldByProvider(record));
@@ -2429,7 +2448,7 @@ export class Snapshots {
   }
 
   holdsGuest(backendId: string, guestRef: string, ended = false): string | null {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     if (ledger.problem) return `${PRODUCT} cannot read its snapshots' records (${ledger.problem.replace(/\.$/, "")}), so it keeps every guest that may hold one`;
     const pins = ledger.pins();
     const using = ledger.unsettled().find((operation) => operation.guests?.old?.ref === guestRef || operation.guests?.new?.ref === guestRef);
@@ -2474,7 +2493,7 @@ export class Snapshots {
   }
 
   #restoredBefore(operation: SnapshotOperation): RestoreAnswer {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     return {
       snapshot: ledger.record(operation.snapshots[0] ?? ""),
       undo: operation.undo ? ledger.record(operation.undo) : null,
@@ -2489,7 +2508,7 @@ export class Snapshots {
   }
 
   async #restore(caller: Caller, standing: Standing, asked: AskedBox, targetId: string, input: RestoreInput, by: Actor, digest: string | null): Promise<RestoreAnswer> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     if (input.request) {
       const earlier = this.#earlier(by, input.request, digest);
       if (earlier) return this.#restoredBefore(earlier);
@@ -2600,7 +2619,7 @@ export class Snapshots {
   }
 
   async #prepare(caller: Caller, standing: Standing, asked: AskedBox, targetId: string, input: RestoreInput): Promise<Prepared> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const box = await this.#deps.boxes.find(asked.id);
     if (!box) throw new BoxError("released", "That box was released, so it restores nothing.");
     stillStanding(box, standing);
@@ -2642,7 +2661,7 @@ export class Snapshots {
         `${PRODUCT} would copy box ${box.name} in full as the undo of this restore, and it makes such a copy only of a box whose identity reset works now, so that a copy that started before it is disarmed gives up the box's identity. Box ${box.name} has none that ${PRODUCT} could read${box.state === "ready" ? "" : ", as it is stopped"}.${caller.is === "agent" ? "" : " Restore without an undo, with --no-undo, or start the box first."}`,
       );
     }
-    return { box: { ...box, guest: box.guest }, target, backend, offer, plan, byCopy, swap, fromSnapshot, anyway, forkSafe, through: route.through, onAMachine: seen.onAMachine, losses: seen.losses };
+    return { box: { ...box, guest: box.guest }, target, backend, offer: this.#offerAsPlanned(backend, box, box.guest), plan, byCopy, swap, fromSnapshot, anyway, forkSafe, through: route.through, onAMachine: seen.onAMachine, losses: seen.losses };
   }
 
   async checkFork(caller: Caller, box: Pick<BoxRecord, "id">, standing: Standing, ref: string, input: ForkInput = {}): Promise<ForkCheck> {
@@ -2682,7 +2701,7 @@ export class Snapshots {
       const source = prepared.box ?? { id: target.box.id, name: target.box.name, threadId: target.box.thread, kind: target.box.kind, guest: null };
       const backend = prepared.backend;
       const sourceMacs = Object.values((await backend.guestIdentity!(target.livesOn, this.#stopping.signal)).macs);
-      const ledger = this.#deps.ledger;
+      const ledger = this.#ledger;
       const now = this.#now();
       const forkId = newBoxId(this.#random);
       const operation: SnapshotOperation = {
@@ -2776,7 +2795,7 @@ export class Snapshots {
 
   async #forkedBefore(operation: SnapshotOperation): Promise<ForkAnswer> {
     const fork = forkConsentOf(operation);
-    return { box: fork ? await this.#deps.boxes.find(fork.box) : null, snapshot: this.#deps.ledger.record(operation.snapshots[0] ?? ""), operation, repeated: true };
+    return { box: fork ? await this.#deps.boxes.find(fork.box) : null, snapshot: this.#ledger.record(operation.snapshots[0] ?? ""), operation, repeated: true };
   }
 
   async #prepareFork(caller: Caller, standing: Standing, ref: string, input: ForkInput) {
@@ -2845,13 +2864,13 @@ export class Snapshots {
 
   forkEnded(box: BoxRecord): void {
     const operationId = box.fork?.operation;
-    const operation = operationId ? this.#deps.ledger.operation(operationId) : null;
+    const operation = operationId ? this.#ledger.operation(operationId) : null;
     if (!operation || operation.kind !== "fork" || (operation.state !== "running" && operation.state !== "unknown")) return;
     this.#settleFork(operation, box);
   }
 
   #settleFork(operation: SnapshotOperation, box: BoxRecord | null): void {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const now = this.#now();
     const target = ledger.record(operation.snapshots[0] ?? "");
     const fork = forkConsentOf(operation);
@@ -2890,7 +2909,7 @@ export class Snapshots {
   }
 
   #restoreHolding(box: BoxRecord): BoxError | null {
-    const cutShort = this.#deps.ledger.unsettled().find((operation) => operation.box === box.id && operation.kind === "restore" && !this.#running.has(operation.id));
+    const cutShort = this.#ledger.unsettled().find((operation) => operation.box === box.id && operation.kind === "restore" && !this.#running.has(operation.id));
     if (cutShort) {
       return new BoxError("not_ready", `${PRODUCT} could not confirm ${operationWords(cutShort)} on box ${box.name}: ${cutShort.error ?? "it was cut short"} It checks again at each sweep; bb box sweep checks now, and bb box doctor says why.`);
     }
@@ -2902,7 +2921,7 @@ export class Snapshots {
   }
 
   #undoRefused(caller: Caller, box: BoxRecord, backend: Backend, offer: Snapshotting, plan: SnapshotPlan, undoBytes: number): BoxError | null {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const settings = this.settings;
     const instead = caller.is === "agent" ? "" : " Or restore without an undo, with --no-undo.";
     const room = this.#roomProblem(box, plan.storage, ledger.reservedBytes(plan.storage.key) + undoBytes, false, settings.roomPercent);
@@ -2915,6 +2934,7 @@ export class Snapshots {
       bytes: undoBytes || null,
       ceiling: ceilingOf(settings, backend.id),
       byPerson: caller.is !== "agent",
+      bills: this.bills(backend.id),
     });
     return paid.ok ? null : new BoxError("limit_reached", `${PRODUCT} would take an undo of box ${box.name} before restoring it. ${paid.why}${instead}`);
   }
@@ -2943,10 +2963,10 @@ export class Snapshots {
     const refused = input.undo === false ? null : this.#undoRefused(caller, prepared.box, prepared.backend, prepared.offer, prepared.plan, undoBytes);
     if (refused && !answer.undoRefusal) throw refused;
     const restore = prepared.plan.restore;
-    const ofBox = this.#deps.ledger.records({ box: prepared.box.id });
+    const ofBox = this.#ledger.records({ box: prepared.box.id });
     const onGuest = prepared.swap && !prepared.fromSnapshot ? ofBox.filter((record) => record.guest === "current" && record.livesOn.ref === prepared.box.guest?.ref).length : 0;
     const undos = ofBox.filter((record) => record.undoOf !== null && record.keptUntil === null && heldByProvider(record));
-    const replaces = input.undo !== false && undos.length + 1 > UNDOS_PER_BOX ? (undoToReplace(ofBox.filter((record) => record.id !== prepared.target.id), this.#deps.ledger.pins(), this.#now())?.name ?? null) : null;
+    const replaces = input.undo !== false && undos.length + 1 > UNDOS_PER_BOX ? (undoToReplace(ofBox.filter((record) => record.id !== prepared.target.id), this.#ledger.pins(), this.#now())?.name ?? null) : null;
     const undo: RestoreCheck["undo"] =
       input.undo === false || refused
         ? null
@@ -3068,7 +3088,7 @@ export class Snapshots {
   }
 
   #stepHooks(operation: SnapshotOperation, part: "undo" | "rollback", waiting?: (words: string | null) => Promise<void>): SnapshotHooks {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const journaled = part === "rollback";
     const attempts = () => (ledger.operation(operation.id) ?? operation).attempts;
     return {
@@ -3097,7 +3117,7 @@ export class Snapshots {
   }
 
   async #runRestore(context: Restoring, from: RestoreStep): Promise<RestoreAnswer> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const { operation, target, backend } = context;
     const signal = this.#stopping.signal;
     const reach = stepAt(from);
@@ -3475,7 +3495,7 @@ export class Snapshots {
   }
 
   async #recordedClaim(context: Restoring, guest: Guest, signal: AbortSignal): Promise<GpuHandoff | null> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const current = ledger.operation(context.operation.id) ?? context.operation;
     const recorded = gpuHandoffOf(current);
     if (recorded || !context.backend.readGpuClaim) return recorded;
@@ -3485,7 +3505,7 @@ export class Snapshots {
   }
 
   async #holdCard(context: Restoring, guest: Guest, signal: AbortSignal): Promise<void> {
-    const held = gpuHandoffOf(this.#deps.ledger.operation(context.operation.id) ?? context.operation);
+    const held = gpuHandoffOf(this.#ledger.operation(context.operation.id) ?? context.operation);
     if (holdsACard(held) && context.backend.holdGpuCard) await context.backend.holdGpuCard(guest, held, signal);
   }
 
@@ -3504,7 +3524,7 @@ export class Snapshots {
   }
 
   async #recordClearing(context: Restoring, guest: Guest, signal: AbortSignal): Promise<void> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const current = ledger.operation(context.operation.id) ?? context.operation;
     if (clearingOf(current)) return;
     const bootsWithNode = context.backend.bootsWithNode ? await context.backend.bootsWithNode(guest, signal) : null;
@@ -3512,7 +3532,7 @@ export class Snapshots {
   }
 
   async #claimBack(context: Restoring, box: BoxRecord, guest: Guest, step: RestoreStep, words: string): Promise<void> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const current = ledger.operation(context.operation.id) ?? context.operation;
     const held = gpuHandoffOf(current);
     const clearing = context.swap ? clearingOf(current) : null;
@@ -3539,7 +3559,7 @@ export class Snapshots {
   async #discardAdoption(box: BoxRecord, backend: Backend, made: Guest | null): Promise<boolean> {
     if (!made) return true;
     const current = (await this.#deps.boxes.find(box.id))?.guest?.ref ?? null;
-    if (made.ref === current || this.#deps.ledger.records().some((record) => record.livesOn.ref === made.ref && record.backend.id === backend.id)) {
+    if (made.ref === current || this.#ledger.records().some((record) => record.livesOn.ref === made.ref && record.backend.id === backend.id)) {
       this.#deps.log?.(`Left guest ${made.ref} of box ${box.name} alone: it is the box's guest, or a snapshot lives on it, so it is not a new guest made part way.`);
       return true;
     }
@@ -3561,7 +3581,7 @@ export class Snapshots {
   }
 
   async #swapBack(context: Restoring, box: BoxRecord, words: string): Promise<never> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const guests = ledger.operation(context.operation.id)?.guests;
     const old = guests?.old ?? null;
     const fresh = guests?.new ?? null;
@@ -3601,7 +3621,7 @@ export class Snapshots {
   }
 
   #decideToStopAndFail(context: Restoring, why: string): void {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const current = ledger.operation(context.operation.id) ?? context.operation;
     if (stopAndFailOf(current)) return;
     const decided: StopAndFail = { why };
@@ -3643,13 +3663,13 @@ export class Snapshots {
       throw this.#restoreUnsure(context, box, "undo-ready", `${PRODUCT} could not check that the undo "${undo.name}" is still there: ${sentence(message(error))}`);
     }
     if (there) return;
-    this.#deps.ledger.updateRecord(undo.id, { state: "lost", error: words, stateAt: this.#now() });
+    this.#ledger.updateRecord(undo.id, { state: "lost", error: words, stateAt: this.#now() });
     this.#event(undo, "snapshot-lost", UNKNOWN_ACTOR, `"${undo.name}" (${undo.id}), the undo of a restore: ${words}.`);
     await this.#putBack(context, box, "undo-ready", `Its undo "${undo.name}" was not there when ${PRODUCT} went on with the restore: ${words}.`);
   }
 
   async #replaceUndos(boxId: string, target: string): Promise<string[]> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const replaced: string[] = [];
     for (;;) {
       const records = ledger.records({ box: boxId });
@@ -3672,7 +3692,7 @@ export class Snapshots {
   }
 
   #restoreGone(context: Restoring): BoxError {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const now = this.#now();
     ledger.transaction(() => {
       ledger.updateOperation(context.operation.id, { state: "failed", endedAt: now, error: "Its box is gone." });
@@ -3695,7 +3715,7 @@ export class Snapshots {
   }
 
   async #putBackHolding(context: Restoring, box: BoxRecord, step: RestoreStep, words: string): Promise<never> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const { operation, backend, target } = context;
     const guest = box.guest!;
     const ran = box.restoring?.ran ?? true;
@@ -3730,7 +3750,7 @@ export class Snapshots {
   }
 
   async #leftStopped(context: Restoring, box: BoxRecord, step: RestoreStep, words: string, restored: boolean, settled: { readonly next?: string; readonly power?: "stopped" | null } = {}): Promise<never> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const { operation, backend, target } = context;
     const guest = box.guest!;
     const next = settled.next ?? "";
@@ -3753,7 +3773,7 @@ export class Snapshots {
   }
 
   #restoreUnsure(context: Restoring, box: BoxRecord, step: RestoreStep, words: string): BoxError {
-    this.#deps.ledger.updateOperation(context.operation.id, { state: "unknown", error: `It was at ${RESTORE_STEP_WORDS[step]} when ${PRODUCT} lost track of it: ${words}` });
+    this.#ledger.updateOperation(context.operation.id, { state: "unknown", error: `It was at ${RESTORE_STEP_WORDS[step]} when ${PRODUCT} lost track of it: ${words}` });
     this.#deps.log?.(`Could not confirm the restore of box ${box.name} to snapshot ${context.target.id}, at ${RESTORE_STEP_WORDS[step]}: ${words}`);
     return new BoxError(
       "unreachable",
@@ -3762,7 +3782,7 @@ export class Snapshots {
   }
 
   async #recoverRestore(operation: SnapshotOperation, backend: Backend, byId: ReadonlyMap<string, HeldSnapshot>, signal?: AbortSignal): Promise<boolean> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const target = ledger.record(operation.snapshots[0] ?? "");
     const undo = operation.undo ? ledger.record(operation.undo) : null;
     const box = await this.#deps.boxes.find(operation.box);
@@ -3885,7 +3905,7 @@ export class Snapshots {
   }
 
   async #neverBegan(context: Restoring, box: BoxRecord, words: string): Promise<boolean> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const now = this.#now();
     ledger.transaction(() => {
       ledger.updateOperation(context.operation.id, { state: "failed", endedAt: now, error: words });
@@ -3898,7 +3918,7 @@ export class Snapshots {
   }
 
   async recover(signal?: AbortSignal): Promise<number> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     if (ledger.problem) return 0;
     const waiting = ledger.unsettled().filter((operation) => !this.#running.has(operation.id));
     const forks = waiting.filter((operation) => operation.kind === "fork");
@@ -3910,7 +3930,7 @@ export class Snapshots {
   }
 
   async #clearStaleMarks(): Promise<void> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     for (const box of await this.#deps.boxes.all()) {
       const mark = box.restoring;
       if (!mark || this.#running.has(mark.operation)) continue;
@@ -3922,7 +3942,7 @@ export class Snapshots {
   }
 
   async #recoverWaiting(waiting: readonly SnapshotOperation[], signal?: AbortSignal): Promise<number> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const byBackend = new Map<string, SnapshotOperation[]>();
     for (const operation of waiting) {
       const record = ledger.record(operation.snapshots[0] ?? "");
@@ -3986,7 +4006,7 @@ export class Snapshots {
         const thisAttempt = operation.kind === "restore" || operation.kind === "hold-copy";
         const earlier = new Set((operation.attempts ?? []).slice(0, -1).flatMap((attempt) => (attempt.task ? [attempt.task.ref] : [])));
         const since = thisAttempt ? (operation.stepAt ?? operation.startedAt) : operation.startedAt;
-        const candidates = (await backend.findTasks(guest, kind, since, signal)).filter((candidate) => !earlier.has(candidate.ref) && !this.#deps.ledger.operationWithTask(candidate.ref));
+        const candidates = (await backend.findTasks(guest, kind, since, signal)).filter((candidate) => !earlier.has(candidate.ref) && !this.#ledger.operationWithTask(candidate.ref));
         if (thisAttempt && candidates.length > 1) return { state: "unreadable", words: `${backend.label} lists ${candidates.length} tasks that could be this step's, so ${PRODUCT} cannot tell which is` };
         ref = candidates[0] ?? null;
       } catch (error) {
@@ -3994,7 +4014,7 @@ export class Snapshots {
         return { state: "unreadable", words: message(error) };
       }
       const journaled = operation.kind === "hold-copy" || operation.step === "rollback-submitting";
-      if (ref) this.#deps.ledger.updateOperation(operation.id, { step: operation.step.replace(/submitting$/, "task"), task: ref, ...(journaled ? { attempts: withAttemptTask(operation.attempts, ref) } : {}) });
+      if (ref) this.#ledger.updateOperation(operation.id, { step: operation.step.replace(/submitting$/, "task"), task: ref, ...(journaled ? { attempts: withAttemptTask(operation.attempts, ref) } : {}) });
     }
     if (!ref) return null;
     if (!backend.providerTask) return { state: "unreadable", words: `${backend.label} cannot read its tasks` };
@@ -4007,7 +4027,7 @@ export class Snapshots {
   }
 
   async #recoverOne(operationId: string, backend: Backend, byId: ReadonlyMap<string, HeldSnapshot>, listing: readonly HeldSnapshot[], signal?: AbortSignal): Promise<boolean> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const operation = ledger.operation(operationId);
     if (!operation || (operation.state !== "running" && operation.state !== "unknown") || this.#running.has(operation.id)) return false;
     if (operation.kind === "restore") return this.#recoverRestore(operation, backend, byId, signal);
@@ -4106,7 +4126,7 @@ export class Snapshots {
   }
 
   async reconcile(signal?: AbortSignal): Promise<void> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     if (ledger.problem) return;
     const checked = new Set<string>();
     for (const backend of this.#deps.backends.active()) {
@@ -4134,7 +4154,7 @@ export class Snapshots {
   }
 
   #unreachable(backendId: string, words: string, at: number): void {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const pins = ledger.pins();
     for (const record of ledger.records({ backend: backendId })) {
       if (record.state !== "ready" || pins.has(record.id) || record.stateAt >= at) continue;
@@ -4156,7 +4176,7 @@ export class Snapshots {
   }
 
   #reconcileWith(backend: Backend, listing: readonly HeldSnapshot[], listedAt: number, boxes: ReadonlyMap<string, BoxRecord>): HeldSnapshot[] {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const pins = ledger.pins();
     const now = this.#now();
     const preferred = preferredById(listing);
@@ -4217,6 +4237,19 @@ export class Snapshots {
     return listing.filter((held) => held.where === "held-copy" && held.state !== "complete" && preferred.get(held.id) !== held && !copying.has(held.guest.ref) && ledger.record(held.id)?.livesOn.ref !== held.guest.ref);
   }
 
+  #atPriceNow(saved: SnapshotRecord): SnapshotRecord {
+    const price = this.#priceNow(saved);
+    return price === saved.price ? saved : { ...saved, price };
+  }
+
+  #priceNow(saved: SnapshotRecord): Price | null {
+    const backend = this.#deps.backends.get(saved.backend.id);
+    if (!backend) return saved.price && priceNotKnown(saved.price);
+    if (!backend.snapshotBill) return saved.price;
+    const bill = heldByProvider(saved) ? this.#freshBill(backend.id) : null;
+    return bill ? billPrice(bill) : priceNotKnown(saved.price ?? this.#priceOfFound(backend, saved.box.kind) ?? UNKNOWN_DAILY);
+  }
+
   #priceOfFound(backend: Backend, kind: string | null): Price | null {
     const ofKind = kind ? this.offerFor(backend, kind)?.price : undefined;
     if (ofKind !== undefined) return ofKind;
@@ -4226,7 +4259,7 @@ export class Snapshots {
   #recordAgain(backend: Backend, held: HeldSnapshot, box: BoxRecord | null, now: number): SnapshotRecord {
     const live = box !== null && box.backend === backend.id;
     const takenAt = held.takenAt ?? now;
-    const names = new Set(this.#deps.ledger.records({ box: held.box }).map((record) => record.name));
+    const names = new Set(this.#ledger.records({ box: held.box }).map((record) => record.name));
     const kept = held.keptUntil !== null && held.keptUntil > now;
     const dated = held.keptUntil !== null && (kept || this.#livesOnProvider(backend));
     const owner = held.owner;
@@ -4269,7 +4302,7 @@ export class Snapshots {
   }
 
   async tidy(signal?: AbortSignal): Promise<void> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     if (ledger.problem) return;
     const now = this.#now();
     const pins = ledger.pins();
@@ -4298,7 +4331,7 @@ export class Snapshots {
   }
 
   async #deleteGuestsOfGoneBoxes(signal?: AbortSignal): Promise<void> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const pins = ledger.pins();
     const byGuest = new Map<string, SnapshotRecord[]>();
     for (const record of ledger.records()) {
@@ -4342,7 +4375,7 @@ export class Snapshots {
   }
 
   async #sweepRoom(signal?: AbortSignal): Promise<void> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const byStorage = new Map<string, SnapshotRecord[]>();
     for (const record of roomCandidates(ledger.records(), ledger.pins(), this.#now())) {
       if (!record.storage) continue;
@@ -4368,13 +4401,13 @@ export class Snapshots {
   #anUnansweredRequestMayOwn(box: BoxRecord, rollback: OutsideRollback): boolean {
     if (rollback.ours !== true) return false;
     const now = this.#now();
-    return this.#deps.ledger
+    return this.#ledger
       .operations({ box: box.id, kind: "restore" })
       .some((operation) => (operation.attempts ?? []).some((attempt) => attempt.task === null && startedWhileItWasOpen(rollback.startedAt, attempt.at, operation.endedAt ?? now)));
   }
 
   async outsideRestores(signal?: AbortSignal): Promise<void> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     if (ledger.problem) return;
     for (const backend of this.#deps.backends.active()) {
       signal?.throwIfAborted();
@@ -4447,7 +4480,7 @@ export class Snapshots {
   }
 
   #runningOn(boxId: string): boolean {
-    for (const id of this.#running) if (this.#deps.ledger.operation(id)?.box === boxId) return true;
+    for (const id of this.#running) if (this.#ledger.operation(id)?.box === boxId) return true;
     return false;
   }
 
@@ -4495,7 +4528,7 @@ export class Snapshots {
   }
 
   async restoreChecks(signal?: AbortSignal): Promise<DoctorCheck[]> {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     if (ledger.problem) return [];
     const checks: DoctorCheck[] = [];
     for (const operation of ledger.unsettled()) {
@@ -4530,19 +4563,19 @@ export class Snapshots {
   }
 
   heldOn(backendId: string): HeldOnBackend | null {
-    const held = this.#deps.ledger.records({ backend: backendId }).filter(heldByProvider);
+    const held = this.#ledger.records({ backend: backendId }).filter(heldByProvider);
     if (!held.length) return null;
     const known = held.filter((record) => record.size !== null);
     const bytes = known.reduce((sum, record) => sum + record.size!.bytes, 0);
     const size = known.length === held.length ? gbWords(bytes) : known.length ? `at least ${gbWords(bytes)}` : "an unknown size";
-    const priced = held.filter((record) => record.price !== null);
-    const price = priced.length ? `, ${priced.map((record) => priceWords(record.price)).join(" and ")}` : ", at no charge";
+    const priced = held.map((record) => record.price).filter((price) => price !== null);
+    const price = priced.length ? `, ${priced.map((each) => priceWords(each)).join(" and ")}` : ", at no charge";
     const hosts = [...new Set(held.map(where))].join(" and ");
     return { count: held.length, words: `${held.length} ${held.length === 1 ? "snapshot" : "snapshots"} on ${hosts}, ${size}${price}` };
   }
 
   forgetBackend(backendId: string): SnapshotRecord[] {
-    const ledger = this.#deps.ledger;
+    const ledger = this.#ledger;
     const records = ledger.records({ backend: backendId });
     const now = this.#now();
     ledger.transaction(() => {

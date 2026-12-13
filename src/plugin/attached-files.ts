@@ -92,7 +92,8 @@ export interface BoxFiles {
   readonly snapshotsMoved: number;
 }
 
-export const SNAPSHOT_TABLES = ["snapshots", "snapshot_operations", "snapshot_charges", "snapshot_pictures"] as const;
+export const SNAPSHOT_TABLES = ["snapshots", "snapshot_operations", "snapshot_pictures"] as const;
+export const RETIRED_SNAPSHOT_TABLES = ["snapshot_charges"] as const;
 
 export interface FileMigrations {
   readonly log: readonly string[];
@@ -140,12 +141,14 @@ function columnsOf(db: Database, schema: string, table: string): string[] {
   return (db.prepare(`PRAGMA ${schema}.table_info(${table})`).all() as { name: string }[]).map((row) => row.name);
 }
 
-export function moveFromMain(db: Database, spec: FileSpec, tables: readonly string[]): number {
+export function moveFromMain(db: Database, spec: FileSpec, tables: readonly string[], retired: readonly string[] = []): number {
   const present = new Set((db.prepare("SELECT name FROM main.sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((row) => row.name));
   const found = tables.filter((table) => present.has(table));
-  if (!found.length) return 0;
+  const gone = retired.filter((table) => present.has(table));
+  if (!found.length && !gone.length) return 0;
   let moved = 0;
   db.transaction(() => {
+    for (const table of gone) db.exec(`DROP TABLE main.${table}`);
     for (const table of found) {
       const into = new Set(columnsOf(db, spec.schema, table));
       const columns = columnsOf(db, "main", table).filter((column) => into.has(column));
@@ -249,6 +252,6 @@ export function openBoxFiles(storage: DatabaseSource, migrations: FileMigrations
       ? closed(snapshots.problem)
       : fileOf(SNAPSHOTS_FILE, migrations.snapshots ?? [], snapshots.is === "shared", snapshots.is === "shared" ? snapshots.refusal : null);
   let snapshotsMoved = 0;
-  if (snapshots.is === "attached" && !snapshotsFile.problem) snapshotsMoved = moveFromMain(current, SNAPSHOTS_FILE, SNAPSHOT_TABLES);
+  if (snapshots.is === "attached" && !snapshotsFile.problem) snapshotsMoved = moveFromMain(current, SNAPSHOTS_FILE, SNAPSHOT_TABLES, RETIRED_SNAPSHOT_TABLES);
   return { log: fileOf(BOX_LOG_FILE, migrations.log, shared, refusal), history: fileOf(BOX_HISTORY_FILE, migrations.history, shared, refusal), snapshots: snapshotsFile, shared, snapshotsMoved };
 }

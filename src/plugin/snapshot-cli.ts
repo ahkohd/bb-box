@@ -379,7 +379,7 @@ export function snapshotCommands(app: BbBox) {
             summary: `For live checks, with ${LIVE_CHECKS_VARIABLE}=1 on BB's server: snapshots taken on a backend from now on carry a made-up price in US dollars a day, so the ceiling on paid snapshots can be checked where no backend charges. Until ${PRODUCT} restarts.`,
             positionals: [
               { name: "backend", description: "The backend's ID, as bb box config show lists it.", required: true },
-              { name: "amount", description: "Dollars a day for each snapshot, such as 0.056; or off.", required: true },
+              { name: "amount", description: "Dollars a day for each snapshot, such as 0.5; or off.", required: true },
             ],
             async run({ positionals }) {
               const backend = positionals.backend!;
@@ -389,7 +389,7 @@ export function snapshotCommands(app: BbBox) {
                 return out(`Snapshots taken on ${backend} from now on carry its own price.`);
               }
               const daily = Number(positionals.amount);
-              if (!Number.isFinite(daily) || daily <= 0) throw new PluginCliError(`Give an amount a day above 0, such as 0.056, or off; not "${positionals.amount}".`, { code: "invalid_value" });
+              if (!Number.isFinite(daily) || daily <= 0) throw new PluginCliError(`Give an amount a day above 0, such as 0.5, or off; not "${positionals.amount}".`, { code: "invalid_value" });
               prices.set(backend, daily);
               return out(`Snapshots taken on ${backend} from now on carry a made-up price of $${daily} a day, for live checks, until ${PRODUCT} restarts.`);
             },

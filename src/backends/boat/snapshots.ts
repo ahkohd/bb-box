@@ -3,7 +3,6 @@ import type { BoxOwner, HeldSnapshot, HeldSnapshotState, Price, SnapshotBill, Sn
 import { isTrial, perWindow, type BoatLimits, type SavedAllowance, type SavedSnapshot, type StartWindow } from "./api.ts";
 import { PRODUCT } from "../../brand.ts";
 
-export const SAVED_DAY_DOLLARS = 0.056;
 export const SAVE_RUNNING_ABOUT_MS = 60_000;
 export const SAVE_STOPPED_ABOUT_MS = 10_000;
 export const SAVE_WAIT_MS = 15 * 60_000;
@@ -25,12 +24,15 @@ export function parseSavedName(name: string): { readonly install: string; readon
   return found ? { install: found[1]!, box: found[2]!, snapshot: found[3]! } : null;
 }
 
+const PRICE_NOT_GIVEN: Price = { amount: 0, currency: "USD", per: "day", known: false };
+
 export function savedPrice(limits: BoatLimits | null, allowance: SavedAllowance | null): Price {
-  const amount = limits?.savedSnapshotDayDollars ?? allowance?.dailyEach ?? SAVED_DAY_DOLLARS;
+  const amount = allowance?.dailyEach ?? limits?.savedSnapshotDayDollars ?? null;
+  if (amount === null) return PRICE_NOT_GIVEN;
   return { amount, currency: "USD", per: "day", known: true, ...(allowance ? { included: allowance.included } : {}) };
 }
 
-export function boatOffer(limits: BoatLimits | null, allowance: SavedAllowance | null): Snapshotting {
+export function boatOffer(limits: BoatLimits | null, price: Price): Snapshotting {
   const trial = limits !== null && isTrial(limits);
   return {
     scope: "box",
@@ -41,7 +43,7 @@ export function boatOffer(limits: BoatLimits | null, allowance: SavedAllowance |
     forkSafeFrom: BOAT_FORK_SAFE_FROM,
     keepsPastRelease: trial ? "no" : "as-is",
     lives: "provider",
-    price: trial ? null : savedPrice(limits, allowance),
+    price: trial ? null : price,
     excludes: BOAT_EXCLUDES,
     ...(trial ? { forkWhy: TRIAL_NO_SAVED } : {}),
   };

@@ -23,6 +23,11 @@ unknown, and a rollback request with no answer is sent again once at most.
 supersedes telling the agent to end its turn after `box_restore` asks for
 a yes: what the agent reads says that the restore waits for the yes.
 
+[130](130-bb-box-shows-a-price-only-where-it-is-accurate.md) supersedes
+section 8's month's spend beside each paid ceiling, and the ledger that
+kept deleted snapshots' charges: BB Box shows the rate held only. It also
+says how a price BB Box does not know is shown and admitted.
+
 Research: [Snapshots of boxes](../research/box-snapshots.md), with its
 measurements on Proxmox LXC and QEMU, Docker, Tart, microsandbox, boat.dev,
 Hetzner, Namespace and device boxes. This note does not repeat them; it

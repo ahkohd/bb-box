@@ -3,10 +3,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Price } from "../src/backends/types.ts";
 import { SNAPSHOT_DEFAULTS, ceilingOf, readDraft, snapshotConfig } from "../src/core/document.ts";
-import { CEILING_CHANGES, ceilingVerdict, heldRate, monthlyRate, moneyWords, spentThisMonth, type CeilingChange, type HeldRate } from "../src/core/snapshot-cost.ts";
+import { CEILING_CHANGES, ceilingVerdict, heldRate, monthlyRate, moneyWords, type CeilingChange, type HeldRate } from "../src/core/snapshot-cost.ts";
 import { roomThresholds } from "../src/core/snapshot.ts";
 
-const DAY = 24 * 60 * 60_000;
 const BOAT: Price = { amount: 0.056, currency: "USD", per: "day", known: true };
 
 function held(monthly: number, count = 2): HeldRate {
@@ -14,7 +13,7 @@ function held(monthly: number, count = 2): HeldRate {
 }
 
 function verdict(change: CeilingChange, monthly: number, ceiling = 5, price: Price | null = BOAT, byPerson = true) {
-  return ceilingVerdict({ change, backend: "boat.dev", held: held(monthly), price, bytes: null, ceiling, byPerson });
+  return ceilingVerdict({ change, backend: "boat.dev", held: held(monthly), price, bytes: null, ceiling, byPerson, bills: false });
 }
 
 test("the ceiling admits take, undo and held copy only if the rate after them is within it, and Keep and renewal only while the rate is", () => {
@@ -37,13 +36,38 @@ test("the ceiling admits take, undo and held copy only if the rate after them is
 test("a price BB Box does not know is admitted only for the person; per-GB prices need the size", () => {
   const unknown: Price = { amount: 0, currency: "USD", per: "day", known: false };
   assert.equal(verdict("take", 0, 5, unknown, true).ok, true);
-  assert.deepEqual(verdict("undo", 0, 5, unknown, false), { ok: false, why: "BB Box does not know what a snapshot on boat.dev costs, so only you can take an undo there." });
+  assert.deepEqual(verdict("undo", 0, 5, unknown, false), { ok: false, why: "BB Box does not know what a snapshot on boat.dev costs, so an undo there is a person's to make, not an agent's." });
   const perGb: Price = { amount: 0.05, currency: "EUR", per: "GB-month", known: true };
   assert.equal(monthlyRate(perGb, 20e9), 1);
   assert.equal(monthlyRate(perGb, null), null);
   assert.equal(monthlyRate({ amount: 2, currency: "USD", per: "month", known: true }, null), 2);
   assert.equal(moneyWords(5.035, "EUR"), "EUR 5.04");
   assert.equal(moneyWords(5, "USD"), "$5.00");
+});
+
+test("an unknown price refuses an agent's take, undo and held copy even where the provider's bill is read, and leaves a person's to the bill", () => {
+  const unknown: Price = { amount: 0, currency: "USD", per: "day", known: false };
+  const billed: HeldRate = { currency: "USD", count: 1, monthly: 0, unknown: 0, billed: { included: 10, used: 1, dailyEach: 0.0448 } };
+  const judge = (change: CeilingChange, byPerson: boolean) => ceilingVerdict({ change, backend: "boat.dev", held: billed, price: unknown, bytes: null, ceiling: 5, byPerson, bills: true });
+  const named = { take: "a take", undo: "an undo", "held-copy": "a held copy" } as const;
+  for (const change of ["take", "undo", "held-copy"] as const) {
+    assert.deepEqual(judge(change, false), { ok: false, why: `BB Box does not know what a snapshot on boat.dev costs, so ${named[change]} there is a person's to make, not an agent's.` });
+    assert.deepEqual(judge(change, true), { ok: true }, `a person's ${change} within the plan's included snapshots`);
+  }
+  assert.equal(ceilingVerdict({ change: "take", backend: "boat.dev", held: { ...billed, billed: { included: 1, used: 1, dailyEach: 0.0448 } }, price: unknown, bytes: null, ceiling: 1, byPerson: true, bills: true }).ok, false, "a person's take past the ceiling by the bill's price");
+});
+
+test("a snapshot with no price on a backend that bills snapshots is judged by the bill, never as free", () => {
+  const billed: HeldRate = { currency: "USD", count: 12, monthly: 3.36, unknown: 0, billed: { included: 10, used: 12, dailyEach: 0.056 } };
+  for (const byPerson of [true, false]) {
+    for (const change of ["keep", "renew", "take"] as const) {
+      const unread = ceilingVerdict({ change, backend: "boat.dev", held: null, price: null, bytes: null, ceiling: 100, byPerson, bills: true });
+      assert.match(unread.ok ? "" : unread.why, /^BB Box cannot read what boat\.dev bills for snapshots just now/, `${change}, with the bill unread`);
+      const past = ceilingVerdict({ change, backend: "boat.dev", held: billed, price: null, bytes: null, ceiling: 3, byPerson, bills: true });
+      assert.equal(past.ok, false, `${change}, past the ceiling by the bill`);
+    }
+  }
+  assert.ok(ceilingVerdict({ change: "keep", backend: "boat.dev", held: billed, price: null, bytes: null, ceiling: 5, byPerson: false, bills: true }).ok, "within the ceiling by the bill");
 });
 
 test("the rate held counts every paid snapshot the provider holds, taking ones included, and never failed or lost ones", () => {
@@ -61,17 +85,6 @@ test("the rate held counts every paid snapshot the provider holds, taking ones i
   assert.equal(rate.count, 3);
   assert.equal(rate.unknown, 1);
   assert.equal(rate.monthly.toFixed(2), "3.36");
-});
-
-test("this month's spend counts each charge's days within the calendar month, ended ones included", () => {
-  const now = Date.UTC(2026, 10, 3, 12);
-  const start = Date.UTC(2026, 10, 1);
-  const charges = [
-    { snapshot: "a", backend: "boat", currency: "USD" as const, daily: 1, from: start - 5 * DAY, until: start + DAY },
-    { snapshot: "b", backend: "boat", currency: "USD" as const, daily: 2, from: start + DAY, until: null },
-    { snapshot: "c", backend: "boat", currency: "USD" as const, daily: 9, from: start - 9 * DAY, until: start - DAY },
-  ];
-  assert.equal(spentThisMonth(charges, now), 1 + 2 * 1.5);
 });
 
 test("the snapshot settings: defaults, the room's thresholds, and the configuration's checks", () => {

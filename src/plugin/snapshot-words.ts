@@ -1,6 +1,6 @@
 import type { Backend, HeldSnapshot, Snapshotting } from "../backends/types.ts";
 import { OPERATOR, forkedFromWords, type BoxRecord } from "../core/boxes.ts";
-import { aboutSecondsWords, countsAgainstLimit, dayWords, gbWords, goneWords, holdsWords, pausedWords, pauseWords, priceWords, sizeWords, snapshotLine, snapshottingWords, stateWords, unflushedWords, utcDay, type SnapshotRecord } from "../core/snapshot.ts";
+import { aboutSecondsWords, atPriceWords, countsAgainstLimit, dayWords, gbWords, goneWords, holdsWords, pausedWords, pauseWords, priceWords, sizeWords, snapshotLine, snapshottingWords, stateWords, unflushedWords, utcDay, type SnapshotRecord } from "../core/snapshot.ts";
 import { describeSize } from "../core/sizes.ts";
 import { freedWords, type DeleteAnswer, type ForkAnswer, type ForkCheck, type KeepAnswer, type KeepCheck, type RestoreAnswer, type RestoreCheck, type Snapshots, type TakeAnswer, type TakeCheck } from "../core/snapshots.ts";
 import type { BackendSnapshotsView } from "./configuration.ts";
@@ -22,7 +22,7 @@ export function takenText(answer: TakeAnswer, boxName: string, perBox: number): 
   const leaves = snapshot.excludes ? ` It leaves out ${snapshot.excludes}.` : "";
   return [
     `Took snapshot "${snapshot.name}" (${snapshot.id}) of box ${boxName}${took}: it holds its ${holdsWords(snapshot)}.${leaves}`,
-    `Size: ${sizeWords(snapshot.size)}. Price: ${priceWords(snapshot.price)}.`,
+    `Size: ${sizeWords(snapshot.size)}. Price: ${snapshot.price?.known === false ? "not known" : priceWords(snapshot.price)}.`,
     ...nonNull(pausedWords(snapshot, boxName)),
     ...(snapshot.unflushed ? [`${unflushedWords(snapshot.unflushed)}.`] : []),
     ...(answer.notResumed ? [answer.notResumed] : []),
@@ -91,12 +91,12 @@ function keptAsIsSpaceWords(check: KeepCheck, on: string): string {
 export function keepCostWords(check: KeepCheck): string {
   const on = `${check.host ? `${check.host}'s ` : ""}${check.storage ?? "its storage"}`;
   const until = panelDay(check.keptUntil);
-  if (check.gone && check.way === "as-is") return `Its box was released, and it stays where it is${check.host ? ` on ${check.host}` : ""} until ${PRODUCT} deletes it after ${until}${check.price ? `, at ${priceWords(check.price)}` : ""}.`;
+  if (check.gone && check.way === "as-is") return `Its box was released, and it stays where it is${check.host ? ` on ${check.host}` : ""} until ${PRODUCT} deletes it after ${until}${check.price ? `, ${atPriceWords(check.price)}` : ""}.`;
   if (check.gone) return `Its box was released, so it lives on as a held copy, guest ${check.snapshot.livesOn.ref}, a template that cannot start${check.host ? ` on ${check.host}` : ""}, which ${PRODUCT} deletes after ${until}.`;
-  if (check.way === "as-is") return `If ${check.snapshot.box.name} is released, it stays where it is until ${until}${check.price ? `, at ${priceWords(check.price)}` : ""}${keptAsIsSpaceWords(check, on)}.`;
+  if (check.way === "as-is") return `If ${check.snapshot.box.name} is released, it stays where it is until ${until}${check.price ? `, ${atPriceWords(check.price)}` : ""}${keptAsIsSpaceWords(check, on)}.`;
   const space = check.usedBytes !== null ? `about ${gbWords(check.usedBytes)}${check.bytes !== null && check.bytes > check.usedBytes ? `, at most ${gbWords(check.bytes)},` : ""}` : check.bytes !== null ? `up to ${gbWords(check.bytes)}` : "the space its disk uses";
   const time = check.aboutMs !== null ? `up to about ${seconds(check.aboutMs)}` : "a while";
-  return `If ${check.snapshot.box.name} is released, ${PRODUCT} first copies this snapshot in full into a template that cannot start: ${time}, and ${space} on ${on} until ${until}${check.price ? `, at ${priceWords(check.price)}` : ", at no charge"}.`;
+  return `If ${check.snapshot.box.name} is released, ${PRODUCT} first copies this snapshot in full into a template that cannot start: ${time}, and ${space} on ${on} until ${until}${check.price ? `, ${atPriceWords(check.price)}` : ", at no charge"}.`;
 }
 
 export function keepCheckText(check: KeepCheck): string {
@@ -164,7 +164,7 @@ export function restoreCheckText(check: RestoreCheck): string {
     lines.push(`- copy it in full, stopped, as its undo "${check.undo.name}": a held copy that cannot start, about ${seconds(check.undo.aboutMs)}${bytes};`);
   } else if (check.undo) {
     const held = check.capture === "suspend" ? "a snapshot of it suspended, with its memory, so undoing brings it back running as it is now" : "a snapshot of it stopped";
-    lines.push(`- take its undo "${check.undo.name}", ${held}, about ${seconds(check.undo.aboutMs)}${check.undo.price ? `, at ${priceWords(check.undo.price)}` : ""};`);
+    lines.push(`- take its undo "${check.undo.name}", ${held}, about ${seconds(check.undo.aboutMs)}${check.undo.price ? `, ${atPriceWords(check.undo.price)}` : ""};`);
   } else lines.push("- take no undo, so this cannot be undone;");
   if (check.fromSnapshot) {
     lines.push(`- make it a new guest from that snapshot, with the box's own identity, start it, and delete its old guest${check.costWords ? `. ${check.costWords.replace(/\.$/, "")}` : ""};`);
@@ -220,6 +220,7 @@ export function offerSnapshotWords(offer: Snapshotting): string {
 }
 
 function eachWords(price: NonNullable<Snapshotting["price"]>): string {
+  if (!price.known) return priceWords(price);
   return price.included ? `${priceWords({ ...price, included: 0 })} each past the plan's ${price.included}` : `${priceWords(price)} each`;
 }
 
@@ -244,11 +245,10 @@ export function backendSnapshotsView(backend: Backend, kinds: readonly string[],
             count: paid.held.count,
             unknown: paid.held.unknown,
             monthly: paid.held.monthly,
-            spent: paid.spent,
             ceiling: paid.ceiling,
             past: paid.past,
-            included: paid.held.billed && !paid.held.estimate ? { included: paid.held.billed.included, used: paid.held.billed.used } : null,
-            billing: backend.snapshotBill ? (paid.held.estimate ? "estimate" : "billed") : null,
+            included: paid.held.billed ? { included: paid.held.billed.included, used: paid.held.billed.used } : null,
+            billing: backend.snapshotBill ? (paid.held.unread ? "unread" : "billed") : null,
           }
         : null,
   };

@@ -6,9 +6,10 @@ import { test } from "node:test";
 import { COLLECT_AFTER_MS, type BoxRecord } from "../src/core/boxes.ts";
 import { recordSeen } from "../src/core/box-stats.ts";
 import { BY_COMMAND } from "../src/core/box-log.ts";
-import { BILL_FRESH_MS } from "../src/core/snapshots.ts";
-import { accountAtFullPrice, billedRate, billedWords, ceilingVerdict, heldRate, pendingOn } from "../src/core/snapshot-cost.ts";
-import type { Guest } from "../src/backends/types.ts";
+import { snapshotLine } from "../src/core/snapshot.ts";
+import { BILL_FRESH_MS, billedRate, billedWords, ceilingVerdict, heldRate, pendingOn } from "../src/core/snapshot-cost.ts";
+import { snapshotsTab } from "../src/plugin/snapshots-tab.ts";
+import type { Backend, Guest, Price } from "../src/backends/types.ts";
 import { COMMAND, THREAD, armedWorld, readyBox, rejection, standing, untilHeld, world, type World } from "./snapshot-world.ts";
 
 const PRICE = { amount: 0.056, currency: "USD" as const, per: "day" as const, known: true, included: 2 };
@@ -38,20 +39,174 @@ test("a bill counts only what is past the plan's included snapshots, and a take 
   const within = billedRate({ currency: "USD", included: 10, used: 3, dailyEach: 0.056, refs: [] }, 0);
   assert.equal(within.monthly, 0);
   assert.equal(billedWords(within), "3 saved, none billed");
-  assert.ok(ceilingVerdict({ change: "take", backend: "boat.dev", held: within, price: PRICE, bytes: null, ceiling: 0, byPerson: false }).ok, "the fourth of ten costs nothing, so even a ceiling of 0 admits it");
+  assert.ok(ceilingVerdict({ change: "take", backend: "boat.dev", held: within, price: PRICE, bytes: null, ceiling: 0, byPerson: false, bills: true }).ok, "the fourth of ten costs nothing, so even a ceiling of 0 admits it");
   const full = billedRate({ currency: "USD", included: 10, used: 9, dailyEach: 0.056, refs: [] }, 1);
   assert.equal(full.billed!.used, 10, "a take boat has not counted yet is counted");
-  const refused = ceilingVerdict({ change: "take", backend: "boat.dev", held: full, price: PRICE, bytes: null, ceiling: 1, byPerson: true });
+  const refused = ceilingVerdict({ change: "take", backend: "boat.dev", held: full, price: PRICE, bytes: null, ceiling: 1, byPerson: true, bills: true });
   assert.deepEqual(refused, { ok: false, why: "It would bring snapshots held on boat.dev to about $1.68 a month, past your ceiling of $1.00. It would be saved snapshot 11 there, and the plan includes 10. Delete one, or raise the ceiling in Settings, Snapshots, Paid snapshots." });
   const past = billedRate({ currency: "USD", included: 10, used: 12, dailyEach: 0.056, refs: [] }, 0);
   assert.equal(Math.round(past.monthly * 100), 336);
   assert.equal(billedWords(past), "12 saved, 2 billed, about $3.36 a month");
-  const estimate = accountAtFullPrice({ currency: "USD", included: 10, used: 12, dailyEach: 0.056, refs: [] }, 1);
-  assert.equal(Math.round(estimate.monthly * 100), 2184, "an estimate counts all 13 at full price");
-  assert.equal(billedWords(estimate), "about $21.84 a month, estimated at full price for the account's 13");
-  assert.equal(ceilingVerdict({ change: "take", backend: "boat.dev", held: null, price: PRICE, bytes: null, ceiling: 100, byPerson: true }).ok, false, "with no bill to go by, a paid take is refused");
-  assert.equal(ceilingVerdict({ change: "keep", backend: "boat.dev", held: past, price: PRICE, bytes: null, ceiling: 3, byPerson: true }).ok, false, "past the ceiling, Keep is refused though it adds nothing");
+  assert.equal(ceilingVerdict({ change: "take", backend: "boat.dev", held: null, price: PRICE, bytes: null, ceiling: 100, byPerson: true, bills: true }).ok, false, "with no bill to go by, a paid take is refused");
+  assert.equal(ceilingVerdict({ change: "keep", backend: "boat.dev", held: past, price: PRICE, bytes: null, ceiling: 3, byPerson: true, bills: true }).ok, false, "past the ceiling, Keep is refused though it adds nothing");
   assert.equal(heldRate([], "boat").billed, undefined);
+});
+
+function pricedOnlyOncePlanned(state: World): void {
+  state.provider.onProvider = { price: null, forkWhy: NOT_YET };
+  const planning = state.backend as unknown as Required<Pick<Backend, "planSnapshots">>;
+  const plan = planning.planSnapshots.bind(planning);
+  planning.planSnapshots = async (...args: Parameters<typeof plan>) => {
+    state.provider.onProvider = { price: PRICE, forkWhy: NOT_YET };
+    const planned = await plan(...args);
+    return { ...planned, restore: { ...planned.restore, way: "new-guest", undo: "snapshot" } };
+  };
+}
+
+test("the ceiling judges the offer as the plan leaves it: an offer with no price until the plan read the provider is not admitted as free", async () => {
+  const state = world();
+  onProvider(state);
+  const box = await readyBox(state);
+  const target = (await state.snapshots.take(COMMAND, box, standing(box), { name: "then" })).snapshot!;
+  state.settings = { ceilings: { fake: 0 } };
+  state.provider.bill = new Error("boat's list of saved snapshots gave no allowance to count the bill by.");
+  pricedOnlyOncePlanned(state);
+  const agent = { is: "agent" as const, threadId: THREAD };
+  const unread = /^BB Box cannot read what Fake host bills for snapshots just now/;
+  assert.match((await rejection(state.snapshots.take(agent, box, standing(box)))).message, unread);
+  assert.deepEqual([...state.provider.held.keys()], [target.id], "the provider saved nothing");
+  pricedOnlyOncePlanned(state);
+  assert.match((await rejection(state.snapshots.checkRestore(agent, box, standing(box), target.id))).message, /^BB Box would take an undo of box \S+ before restoring it\. BB Box cannot read what Fake host bills/);
+});
+
+test("each snapshot the provider holds shows the price in the provider's bill now, and a price not known while the bill is unread, whatever the offer last said", async () => {
+  const state = world();
+  onProvider(state);
+  const box = await readyBox(state);
+  const taken = (await state.snapshots.take(COMMAND, box, standing(box), { name: "then" })).snapshot!;
+  const OLD_FALLBACK = { amount: 0.056, currency: "USD" as const, per: "day" as const, known: true };
+  state.store.updateRecord(taken.id, { price: OLD_FALLBACK });
+  state.tick(60_000);
+  state.provider.bill = { currency: "USD", included: 2, used: 0, dailyEach: 0.0448, refs: [] };
+  await state.snapshots.sweep();
+  assert.deepEqual(state.snapshots.ledger.record(taken.id)!.price, { amount: 0.0448, currency: "USD", per: "day", known: true, included: 2 });
+  assert.match(snapshotLine(state.snapshots.ledger.record(taken.id)!), /\$0\.0448 a day past the plan's 2/);
+  state.store.updateRecord(taken.id, { price: OLD_FALLBACK });
+  state.tick(60_000);
+  state.provider.bill = new Error("boat's list of saved snapshots gave no allowance to count the bill by.");
+  assert.equal(state.provider.onProvider!.price!.known, true, "the offer still gives a price");
+  await state.snapshots.sweep();
+  assert.equal(state.snapshots.ledger.record(taken.id)!.price!.known, false);
+  assert.match(snapshotLine(state.snapshots.ledger.record(taken.id)!), /price unknown/);
+});
+
+function shownPrices(state: World, box: BoxRecord, id: string): { readonly row: Price | null; readonly line: string } {
+  const row = snapshotsTab(state.snapshots, [box]).groups.flatMap((group) => group.rows).find((each) => each.id === id)!;
+  return { row: row.price, line: snapshotLine(state.snapshots.ledger.record(id)!) };
+}
+
+const NOT_KNOWN = { amount: 0, currency: "USD", per: "day", known: false };
+
+test("while neither the provider's bill nor its list of snapshots can be read, a snapshot's row and line say its price is not known, never the price saved with it", async () => {
+  const state = world();
+  onProvider(state);
+  const box = await readyBox(state);
+  const taken = (await state.snapshots.take(COMMAND, box, standing(box), { name: "then" })).snapshot!;
+  assert.deepEqual(shownPrices(state, box, taken.id).row, PRICE);
+  state.provider.bill = new Error("boat did not answer");
+  state.provider.listing = new Error("boat did not answer");
+  for (let sweep = 0; sweep < 5; sweep++) {
+    state.tick(10 * 60_000);
+    await state.snapshots.sweep();
+  }
+  assert.equal(state.store.record(taken.id)!.price!.known, true, "the sweep could not list it, so its saved price stays");
+  const shown = shownPrices(state, box, taken.id);
+  assert.deepEqual(shown.row, NOT_KNOWN);
+  assert.match(shown.line, /price unknown/);
+  assert.doesNotMatch(shown.line, /\$0\.056/);
+});
+
+test("after a restart and before the first read of the provider's bill, a snapshot's row and line say its price is not known", async () => {
+  const state = world();
+  onProvider(state);
+  const box = await readyBox(state);
+  const taken = (await state.snapshots.take(COMMAND, box, standing(box), { name: "then" })).snapshot!;
+  await state.snapshots.sweep();
+  assert.deepEqual(state.store.record(taken.id)!.price, PRICE);
+  await state.restart();
+  state.provider.billed();
+  const shown = shownPrices(state, box, taken.id);
+  assert.deepEqual(shown.row, NOT_KNOWN);
+  assert.match(shown.line, /price unknown/);
+  await state.snapshots.sweep();
+  assert.deepEqual(shownPrices(state, box, taken.id).row, PRICE, "the first sweep reads the bill");
+});
+
+test("with its backend turned off, a snapshot's row, line, the tab's summary and the rate held say its price is not known, as no provider gives it now", async () => {
+  const state = world();
+  onProvider(state);
+  const box = await readyBox(state);
+  const taken = (await state.snapshots.take(COMMAND, box, standing(box), { name: "then" })).snapshot!;
+  state.store.updateRecord(taken.id, { price: { amount: 0.056, currency: "USD", per: "day", known: true } });
+  state.active = false;
+  const shown = shownPrices(state, box, taken.id);
+  assert.deepEqual(shown.row, NOT_KNOWN);
+  assert.match(shown.line, /price unknown/);
+  assert.match(state.snapshots.heldOn("fake")!.words, /, price unknown$/);
+  assert.deepEqual(state.snapshots.paidOn("fake").held, { currency: "USD", count: 1, monthly: 0, unknown: 1 });
+  assert.deepEqual(snapshotsTab(state.snapshots, [box]).line.paid, ["Fake host 1 held, at a price BB Box does not know"]);
+  assert.deepEqual(state.snapshots.ledger.records().map((record) => record.price), [NOT_KNOWN]);
+});
+
+function keptOnProvider(): World {
+  const state = armedWorld();
+  state.provider.onProvider = { price: PRICE, forkSafeFrom: 8 };
+  state.provider.restoreWay = "new-guest";
+  state.provider.bill = { currency: "USD", included: 1, used: 0, dailyEach: 0.0448, refs: [] };
+  state.provider.billed();
+  return state;
+}
+
+test("a paid snapshot saved with no price is counted and judged by the provider's bill, never as free, and shown at the bill's price", async () => {
+  const state = keptOnProvider();
+  const box = await readyBox(state);
+  const first = (await state.snapshots.take(COMMAND, box, standing(box), { name: "one" })).snapshot!;
+  const unpriced = (await state.snapshots.take(COMMAND, box, standing(box), { name: "two" })).snapshot!;
+  for (const each of [first, unpriced]) state.store.updateRecord(each.id, { price: null });
+  assert.deepEqual(snapshotsTab(state.snapshots, [box]).line.paid, ["Fake host 2 saved, 1 billed, about $1.34 a month"]);
+  state.settings = { ceilings: { fake: 1 } };
+  assert.match((await rejection(state.snapshots.checkKeep(COMMAND, standing(box), unpriced.id))).message, /^Snapshots held on Fake host cost about \$1\.34 a month, past your ceiling of \$1\.00, so BB Box does not keep a paid snapshot there\./);
+  state.settings = { ceilings: { fake: 100 } };
+  state.provider.bill = new Error("boat did not answer");
+  assert.match((await rejection(state.snapshots.checkKeep(COMMAND, standing(box), unpriced.id))).message, /^BB Box cannot read what Fake host bills for snapshots just now/);
+  state.provider.bill = { currency: "USD", included: 1, used: 0, dailyEach: 0.0448, refs: [] };
+  state.tick(60_000);
+  await state.snapshots.sweep();
+  assert.deepEqual(state.snapshots.ledger.record(unpriced.id)!.price, { amount: 0.0448, currency: "USD", per: "day", known: true, included: 1 });
+});
+
+test("Keep and renewal quote the price the provider's bill gives as they are judged, not the price saved with the snapshot", async () => {
+  const state = keptOnProvider();
+  const box = await readyBox(state);
+  const taken = (await state.snapshots.take(COMMAND, box, standing(box), { name: "one" })).snapshot!;
+  state.store.updateRecord(taken.id, { price: { amount: 0.056, currency: "USD", per: "day", known: true } });
+  const billed = { amount: 0.0448, currency: "USD", per: "day", known: true, included: 1 };
+  assert.deepEqual((await state.snapshots.checkKeep(COMMAND, standing(box), taken.id)).price, billed);
+  await state.snapshots.keep(COMMAND, standing(box), taken.id, { days: 1 });
+  state.store.updateRecord(taken.id, { price: { amount: 0.056, currency: "USD", per: "day", known: true } });
+  assert.deepEqual((await state.snapshots.checkKeep(COMMAND, standing(box), taken.id, { days: 30 })).price, billed, "a renewal");
+});
+
+test("when the bill's rate changed since its last read, Keep's check gives the new rate for the snapshot as well as for the keep", async () => {
+  const state = keptOnProvider();
+  state.provider.bill = { currency: "USD", included: 1, used: 0, dailyEach: 0.056, refs: [] };
+  const box = await readyBox(state);
+  const taken = (await state.snapshots.take(COMMAND, box, standing(box), { name: "one" })).snapshot!;
+  assert.equal(taken.price!.amount, 0.056);
+  state.provider.bill = { currency: "USD", included: 1, used: 0, dailyEach: 0.0448, refs: [] };
+  const check = await state.snapshots.checkKeep(COMMAND, standing(box), taken.id);
+  const billed = { amount: 0.0448, currency: "USD", per: "day", known: true, included: 1 };
+  assert.deepEqual([check.price, check.snapshot.price], [billed, billed]);
 });
 
 test("the ceiling admits takes within the plan's included snapshots and refuses the one past them, from the provider's own bill", async () => {
@@ -68,7 +223,7 @@ test("the ceiling admits takes within the plan's included snapshots and refuses 
   assert.ok(state.provider.billReads >= 3, "each take reads the bill first");
 });
 
-test("when the provider's bill cannot be read just now, no paid take is admitted, and Settings show an estimate at full price", async () => {
+test("when the provider's bill cannot be read just now, no paid take is admitted, and no figure is shown for what is held: not one from an earlier bill", async () => {
   const state = world();
   onProvider(state, 10);
   state.settings = { ceilings: { fake: 2 } };
@@ -77,13 +232,14 @@ test("when the provider's bill cannot be read just now, no paid take is admitted
   state.provider.bill = new Error("boat did not answer");
   const refused = await rejection(state.snapshots.take(COMMAND, box, standing(box), { name: "two" }));
   assert.match(refused.message, /cannot read what .* bills for snapshots just now/);
-  assert.equal(state.snapshots.paidOn("fake").held.estimate, true);
-  assert.equal(Math.round(state.snapshots.paidOn("fake").held.monthly * 100), 168, "the estimate counts the one held at full price");
+  assert.deepEqual(state.snapshots.paidOn("fake").held, { currency: "USD", count: 1, monthly: 0, unknown: 1, unread: true });
+  assert.match(snapshotsTab(state.snapshots, [box]).line.paid.join(" "), /^Fake host 1 held, at a price BB Box does not know$/);
   assert.ok(state.logs.some((line) => line.startsWith("Could not read what")));
   state.provider.bill = { currency: "USD", included: 10, used: 0, dailyEach: 0.056, refs: [] };
   await state.snapshots.take(COMMAND, box, standing(box), { name: "two" });
+  assert.equal(state.snapshots.paidOn("fake").held.unread, undefined);
   state.tick(BILL_FRESH_MS + 1);
-  assert.equal(state.snapshots.paidOn("fake").held.estimate, true, "a bill older than ten minutes counts the account at full price");
+  assert.deepEqual(state.snapshots.paidOn("fake").held, { currency: "USD", count: 2, monthly: 0, unknown: 2, unread: true }, "a bill older than ten minutes gives no figure");
 });
 
 test("a provider's new-guest restore stops the box, takes its undo, makes a new guest from the snapshot, deletes the old one and starts the new one as the same box", async () => {
@@ -98,7 +254,7 @@ test("a provider's new-guest restore stops the box, takes its undo, makes a new 
   assert.equal(check.fromSnapshot, true);
   assert.equal(check.leavesOnEarlierGuest, 0);
   assert.equal(check.undo?.kind, "snapshot");
-  assert.deepEqual(check.undo?.price, PRICE);
+  assert.deepEqual(check.undo?.price, { ...PRICE, included: 10 }, "the bill's price");
   const answer = await state.snapshots.restore(COMMAND, box, standing(box), target.id);
   assert.equal(answer.newGuest, true);
   assert.equal(answer.earlier, null);
@@ -287,7 +443,7 @@ test("Astra 5: a snapshot found again after its records were lost keeps its back
   const taken = (await state.snapshots.take(COMMAND, box, standing(box), { name: "one" })).snapshot!;
   state.forgetRecords();
   await state.snapshots.reconcile();
-  assert.deepEqual(state.store.record(taken.id)?.price, PRICE);
+  assert.deepEqual(state.store.record(taken.id)?.price, { ...PRICE, included: 10 }, "the bill's price");
 });
 
 test("Astra 6: a release deletes the box's snapshots the provider lists though BB Box's records lost them, and confirms them gone", async () => {

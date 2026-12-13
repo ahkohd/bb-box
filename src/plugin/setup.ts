@@ -1020,7 +1020,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
   snapshotsHeld = () => {
     const held = new Map<string, { count: number; words: string }>();
     try {
-      for (const id of new Set(snapshotStore.records().map((record) => record.backend.id))) {
+      for (const id of new Set(snapshots.ledger.records().map((record) => record.backend.id))) {
         const on = snapshots.heldOn(id);
         if (on) held.set(id, on);
       }
@@ -1038,7 +1038,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       const charges = Boolean(backend.snapshotBill) || offers.some((offer) => offer?.price);
       try {
         const listed = (await backend.heldSnapshots()).filter((each) => each.where !== "held-copy");
-        held.set(id, { count: listed.length, words: providerSnapshotWords(listed, (snapshot) => snapshotStore.record(snapshot)), charges });
+        held.set(id, { count: listed.length, words: providerSnapshotWords(listed, (snapshot) => snapshots.ledger.record(snapshot)), charges });
       } catch (error) {
         held.set(id, { unread: error instanceof Error ? error.message : String(error), charges });
       }
@@ -1299,7 +1299,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         await step("reconcile box stats", async () => {
           const listedAt = Date.now();
           const seen = (await boxes.all()).map(recordSeen);
-          boxLog.reconcile(seen, () => releasedSeen(snapshotStore.records()), listedAt, backendsInSettings(backends), whatDriversMake(backends.drivers));
+          boxLog.reconcile(seen, () => releasedSeen(snapshots.ledger.records()), listedAt, backendsInSettings(backends), whatDriversMake(backends.drivers));
         });
         await step("prune the box log", async () => boxLog.prune(new Set((await boxes.all()).map((box) => box.id))));
         await step("sweep enrolment", () => enrolment.sweep(signal));

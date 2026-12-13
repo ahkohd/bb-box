@@ -2,6 +2,7 @@ import { DOCKER_FIELDS, DOCKER_KEYS, parseDockerPart } from "../docker/config.ts
 import type { BackendPart, FieldDescriptor, FieldProblem, ParsedBackend } from "../types.ts";
 import type { HetznerConfig } from "./backend.ts";
 import { PRODUCT } from "../../brand.ts";
+import { HOURS_AT_LIST_PRICE, HOURS_LEAVE_OUT } from "./spend.ts";
 
 export const HETZNER_KINDS = ["linux", "linux-desktop-cpu", "linux-desktop-wayland-cpu", "linux-arm64", "linux-arm64-desktop-cpu"] as const;
 
@@ -74,7 +75,7 @@ export const HETZNER_FIELDS: Readonly<Record<string, FieldDescriptor>> = {
   [HETZNER_KEYS.monthlyLimit]: {
     type: "number",
     label: "Monthly limit (EUR)",
-    description: `The most ${PRODUCT} may spend on Hetzner in a calendar month, in euros before VAT. It makes no host when this month's spend so far, and an hour more of every host with the new one, would pass it. A busy host keeps running until it is idle. 0 sets no limit. Hetzner has no limit of its own: set a cost alert in its Console too.`,
+    description: `A limit, in euros before VAT, on ${HOURS_AT_LIST_PRICE}. ${PRODUCT} makes no host when that figure, and an hour more of every host with the new one, would pass it. The figure leaves out ${HOURS_LEAVE_OUT}. A busy host keeps running until it is idle. 0 sets no limit. Hetzner has no limit of its own: set a cost alert in its Console too.`,
     group: "boxes",
     default: HETZNER_DEFAULTS.monthlyLimitEurosBeforeVat,
   },

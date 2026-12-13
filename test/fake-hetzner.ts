@@ -97,6 +97,8 @@ export class FakeHetzner {
   projectServerLimit = 10;
   accountRefuses: string | null = null;
   snapshotEurosAGBAMonth = 0.0119;
+  ipv4Priced = true;
+  readonly unpriced = new Set<string>();
   readonly soldOutTypeAtLocation = new Set<string>();
   requestsLeftThisHour = 3600;
   readonly requestsPerHour = 3600;
@@ -282,7 +284,7 @@ export class FakeHetzner {
         disk: each.disk,
         architecture: (each as { architecture?: string }).architecture ?? "x86",
         deprecation: null,
-        prices: FAKE_LOCATIONS.map((location) => this.#price(location, each)),
+        prices: this.#prices(each),
       }));
       return this.#page(all, "server_types", query);
     }
@@ -291,11 +293,11 @@ export class FakeHetzner {
         pricing: {
           currency: "EUR",
           vat_rate: "19.00",
-          server_types: FAKE_SERVER_TYPES.map((each, index) => ({ id: index + 1, name: each.name, prices: FAKE_LOCATIONS.map((location) => this.#price(location, each)) })),
+          server_types: FAKE_SERVER_TYPES.map((each, index) => ({ id: index + 1, name: each.name, prices: this.#prices(each) })),
           image: { price_per_gb_month: { net: this.snapshotEurosAGBAMonth.toFixed(10), gross: (this.snapshotEurosAGBAMonth * 1.19).toFixed(10) } },
           volume: { price_per_gb_month: { net: "0.0440000000", gross: "0.0523600000" } },
           primary_ips: [
-            { type: "ipv4", prices: FAKE_LOCATIONS.map((location) => ({ location, price_hourly: { net: "0.0008000000", gross: "0.0009520000" }, price_monthly: { net: "0.5000000000", gross: "0.5950000000" } })) },
+            ...(this.ipv4Priced ? [{ type: "ipv4", prices: FAKE_LOCATIONS.map((location) => ({ location, price_hourly: { net: "0.0008000000", gross: "0.0009520000" }, price_monthly: { net: "0.5000000000", gross: "0.5950000000" } })) }] : []),
             { type: "ipv6", prices: FAKE_LOCATIONS.map((location) => ({ location, price_hourly: { net: "0.0000000000", gross: "0.0000000000" }, price_monthly: { net: "0.0000000000", gross: "0.0000000000" } })) },
           ],
         },
@@ -421,6 +423,10 @@ export class FakeHetzner {
 
   #image(each: FakeImage): Record<string, unknown> {
     return { id: each.id, type: "snapshot", description: each.description, status: each.status, created: each.created, labels: each.labels, image_size: each.imageSize, created_from: { id: each.createdFrom } };
+  }
+
+  #prices(type: (typeof FAKE_SERVER_TYPES)[number]): Record<string, unknown>[] {
+    return this.unpriced.has(type.name) ? [] : FAKE_LOCATIONS.map((location) => this.#price(location, type));
   }
 
   #price(location: string, type: (typeof FAKE_SERVER_TYPES)[number]): Record<string, unknown> {

@@ -1268,7 +1268,8 @@ Code in [src/backends/tart/](../src/backends/tart/): settings in
 Code in [src/backends/hetzner/](../src/backends/hetzner/): the API client
 in `api.ts`, host records and the sweep in `hosts.ts`, how bb-box reaches
 a host in `reach.ts`, the host image in `host-image.ts`, first-boot data in
-`cloud-init.ts`, and the month's spend in `spend.ts`. Set up by
+`cloud-init.ts`, and the hours of hosts and image builds at list price
+in `spend.ts`. Set up by
 [the Hetzner Cloud guide](guide/hetzner.md)
 ([055](decisions/055-cloud-boxes-run-on-cloud-hosts-first-and-a-cloud-vm-per-box-later.md)).
 
