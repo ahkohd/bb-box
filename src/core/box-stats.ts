@@ -1,3 +1,4 @@
+import { KIND_INFO, currentKindId } from "../backends/kinds.ts";
 import type { BoxOrigin, BoxFacts, FactSize, Power } from "./box-log.ts";
 import { SPARES, type BoxRecord, type BoxState } from "./boxes.ts";
 import type { SnapshotRecord } from "./snapshot.ts";
@@ -30,6 +31,24 @@ export function powerOfState(state: BoxState): Power {
 
 export function factSize(size: BoxRecord["size"] | null | undefined): FactSize | null {
   return size ? { cores: size.cores, memoryMiB: size.memoryMiB, diskGiB: size.diskGiB, gpu: size.gpu ?? "none" } : null;
+}
+
+function statsOs(kind: string | null, os: string | null): string | null {
+  const device = kind === null ? null : (KIND_INFO[currentKindId(kind)]?.device ?? null);
+  return device ?? os;
+}
+
+function withRowOs<T extends { readonly kind: string | null; readonly os: string | null }>(row: T): T {
+  const os = statsOs(row.kind, row.os);
+  return os === row.os ? row : { ...row, os };
+}
+
+export function withDerivedSystems(data: StatsData): StatsData {
+  return {
+    ...data,
+    lives: data.lives.map(withRowOs),
+    months: data.months.map(withRowOs),
+  };
 }
 
 export function madeFacts(box: BoxRecord, from: BoxOrigin, asker: Asker | null, more: Partial<BoxFacts> = {}): BoxFacts {
