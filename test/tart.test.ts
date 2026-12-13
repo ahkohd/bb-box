@@ -1483,9 +1483,11 @@ test("an iOS image build packs every file prepare-ios-image.sh checks for and se
   const tarballs = readdirSync(sentToGuest).map((name) => readFileSync(join(sentToGuest, name))).filter((input) => input[0] === 0x1f && input[1] === 0x8b);
   assert.equal(tarballs.length, 1);
   const guestSetup = spawnSync("tar", ["-tzf", "-"], { input: tarballs[0], encoding: "utf8" }).stdout.split("\n");
-  for (const path of ["ios/build-ios.sh", "ios/host-ios.sh", "mac-home/.zshenv", "android/build-h264.sh", "android/pins.json", "android/bb-box-h264/main.c"]) {
-    assert.ok(guestSetup.includes(path), `the build VM gets ${path}`);
-  }
+  const filesUnder = (folder: string, asSent: string) =>
+    readdirSync(join(repoSetup, folder), { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => join(asSent, entry.parentPath.slice(join(repoSetup, folder).length), entry.name));
+  const needed = [...filesUnder("tart/ios", "ios"), ...filesUnder("android/bb-box-h264", "android/bb-box-h264"), "mac-home/.zshenv", "android/build-h264.sh", "android/pins.json"];
+  assert.ok(needed.includes("ios/build-ios.sh") && needed.includes("android/bb-box-h264/simulator.m"));
+  assert.deepEqual(needed.filter((path) => !guestSetup.includes(path)), [], "the build VM gets every file");
 });
 
 test("offers ios once a Mac's iOS image lists its devices: a box clones that image, keeps no warm VM, and opens only its desktop by RFB, as the device has a display of its own (063, 4.2)", async () => {
