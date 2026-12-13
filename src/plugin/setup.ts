@@ -92,7 +92,7 @@ import { boxView, gpuRooms, kindViews, threadsWords, type BackendView, type BoxV
 import { openBoxFiles, unopenedFiles } from "./attached-files.ts";
 import { BOX_LOG_GAPS_KEY, BOX_LOG_MIGRATIONS, BoxLogStore } from "./box-log-store.ts";
 import { askerOf } from "./asker.ts";
-import { recordSeen, releasedSeen, statsOs } from "../core/box-stats.ts";
+import { recordSeen, releasedSeen } from "../core/box-stats.ts";
 import { BOX_HISTORY_MIGRATIONS, BoxHistoryStore } from "./box-history-store.ts";
 import { createBoxHistory, type BoxHistoryApp } from "./box-history.ts";
 import { SNAPSHOT_MIGRATIONS, SnapshotStore } from "./snapshot-store.ts";
@@ -138,7 +138,7 @@ export function whatDriversMake(drivers: readonly BackendDriver<any>[] = DRIVERS
     kind: (id) => {
       const current = currentKindId(id);
       const info = KIND_INFO[current];
-      return info ? { id: current, os: statsOs(current, info.os) } : null;
+      return info ? { id: current, os: info.os } : null;
     },
   };
 }

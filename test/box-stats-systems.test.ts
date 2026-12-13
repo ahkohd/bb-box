@@ -34,6 +34,7 @@ test("a stored life with no OS takes it from a backend whose kinds all have one 
     ["bxdocker", "docker:build-1", null, null],
     ["bxlxc", "proxmox-lxc", null, null],
     ["bxmsb", "microsandbox", null, null],
+    ["bxboat", "boat", null, null],
     ["bxqemu", "proxmox-qemu", null, null],
     ["bxtart", "tart:build-2", null, null],
     ["bxpool", "ssh-pool", null, null],
@@ -56,6 +57,7 @@ test("a stored life with no OS takes it from a backend whose kinds all have one 
     bxdocker: [null, "linux"],
     bxlxc: [null, "linux"],
     bxmsb: [null, "linux"],
+    bxboat: [null, "linux"],
     bxqemu: [null, null],
     bxtart: [null, null],
     bxpool: [null, null],
@@ -72,7 +74,7 @@ test("a stored life with no OS takes it from a backend whose kinds all have one 
   const before = log.lives(0, ALL_TIME);
   log.reconcile([], () => [], 1_000, [], whatDriversMake());
   assert.deepEqual(log.lives(0, ALL_TIME), before, "a second reconcile changes nothing");
-  assert.equal((db.prepare("SELECT COUNT(*) AS count FROM boxlog.box_lives").get() as { count: number }).count, 13);
+  assert.equal((db.prepare("SELECT COUNT(*) AS count FROM boxlog.box_lives").get() as { count: number }).count, 14);
 });
 
 test("months kept as totals with no OS take it from the backend the same way, and join the month's row for that OS (#1604)", () => {
@@ -187,12 +189,14 @@ test("box stats count device kinds as iOS and Android, including older lives and
   assert.equal((db.prepare("SELECT os FROM boxlog.box_months WHERE month = '2025-01' AND kind = 'ios'").get() as { os: string }).os, "macos");
 });
 
-test("a stored life with a device kind and no OS takes iOS or Android on reconcile", () => {
+test("a stored life with a device kind and no OS keeps its host's OS on reconcile, and box stats count it as iOS or Android", async () => {
   const { files, life } = stored();
   life.run("bxiosnull", THREAD, "tart", "ios", null);
   life.run("bxandroidnull", THREAD, "proxmox-qemu", "android", null);
-  const log = new BoxLogStore({ file: files.log, now: () => 1_000 });
+  const log = new BoxLogStore({ file: files.log, now: () => 1_000, timeZone: () => "UTC" });
   log.reconcile([], () => [], 1_000, [], whatDriversMake());
   const byBox = Object.fromEntries(log.lives(0, ALL_TIME).lives.map((each) => [each.box, [each.kind, each.os]]));
-  assert.deepEqual(byBox, { bxiosnull: ["ios", "ios"], bxandroidnull: ["android", "android"] });
+  assert.deepEqual(byBox, { bxiosnull: ["ios", "macos"], bxandroidnull: ["android", "linux"] });
+  const report = await boxStats({ boxLog: log, backends: () => [], projects: async () => [], now: () => 1_000 }, { since: "all", by: "year", group: "os" });
+  assert.deepEqual(report.choices.systems.map((each) => each.id), ["android", "ios"]);
 });

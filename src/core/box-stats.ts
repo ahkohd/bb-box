@@ -33,9 +33,7 @@ export function factSize(size: BoxRecord["size"] | null | undefined): FactSize |
   return size ? { cores: size.cores, memoryMiB: size.memoryMiB, diskGiB: size.diskGiB, gpu: size.gpu ?? "none" } : null;
 }
 
-export function statsOs(kind: string, os: string): string;
-export function statsOs(kind: string | null, os: string | null): string | null;
-export function statsOs(kind: string | null, os: string | null): string | null {
+function statsOs(kind: string | null, os: string | null): string | null {
   const device = kind === null ? null : (KIND_INFO[currentKindId(kind)]?.device ?? null);
   return device ?? os;
 }
@@ -57,7 +55,7 @@ export function madeFacts(box: BoxRecord, from: BoxOrigin, asker: Asker | null, 
   return {
     backend: box.backend,
     kind: box.kind,
-    os: statsOs(box.kind, box.capabilities.os),
+    os: box.capabilities.os,
     size: factSize(box.size),
     thread: box.threadId,
     project: box.projectId,
@@ -272,7 +270,7 @@ export function recordSeen(box: BoxRecord): RecordSeen {
     dead: box.state === "failed" ? "acquire-failed" : box.state === "gone" ? "gone" : null,
     backend: box.backend,
     kind: box.kind,
-    os: statsOs(box.kind, box.capabilities.os),
+    os: box.capabilities.os,
     size: factSize(box.size),
     from: box.fork ? "fork" : box.timings.spare !== undefined ? "spare" : "cold",
   };
@@ -283,7 +281,7 @@ export function releasedSeen(records: readonly SnapshotRecord[]): ReleasedSeen[]
   for (const record of records) {
     if (!record.boxGone) continue;
     const how = record.boxGone.how === "unknown" ? "not-known" : record.boxGone.how;
-    released.set(record.box.id, { box: record.box.id, thread: record.box.thread, kind: record.box.kind, os: statsOs(record.box.kind, record.box.system), at: record.boxGone.at, how });
+    released.set(record.box.id, { box: record.box.id, thread: record.box.thread, kind: record.box.kind, os: record.box.system, at: record.boxGone.at, how });
   }
   return [...released.values()];
 }

@@ -135,3 +135,4 @@ which records still stand as written. The current design as a whole is in
 | [128](128-what-an-agent-reads-keeps-no-imperative-step.md) | What an agent reads keeps no imperative step | Accepted; partly supersedes 126 |
 | [129](129-box-stats-show-no-cost-because-they-could-not-be-accurate.md) | Box stats show no cost, because they could not be accurate | Accepted; partly supersedes 115, 118 and 127 |
 | [130](130-bb-box-shows-a-price-only-where-it-is-accurate.md) | BB Box shows a price only where it is accurate | Accepted; partly supersedes 070 |
+| [131](131-box-stats-count-ios-and-android-boxes-as-their-own-os.md) | Box stats count iOS and Android boxes as their own OS | Accepted; extends 115 and 127 |
