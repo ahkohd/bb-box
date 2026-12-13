@@ -1,8 +1,10 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -68,11 +70,11 @@ test("the image's pins digest is the build's: pins, then devices.tsv, as prepare
   assert.match(readFileSync(join(SETUP, "tart", "prepare-ios-image.sh"), "utf8"), /cat "\$here\/ios\/pins" "\$here\/ios\/devices\.tsv" \| shasum -a 256/);
 });
 
-test("the record the build writes is the macOS image's, with kind ios, the macOS build as its base, idb_companion, and each device with its runtime and slimming list", (t) => {
+test("the record the build writes takes the build VM's bbApp digest, not the macOS base's, with kind ios, idb_companion, and each device with its runtime and slimming list", (t) => {
   const python = spawnSync("python3", ["--version"]);
   if (python.status !== 0) return t.skip("no python3");
   const dir = mkdtempSync(join(tmpdir(), "ios-record-"));
-  const base = { contract: 1, image: "standard", kind: "macos", arch: "arm64", build: "build.20261022-033224-9658", built: "2026-10-22T03:32:24Z", base: null, os: "macOS 27.0", aptSnapshot: null, pins: "p", bbApp: "app", tools: { xcode: "27.0", node: "24.21.0" }, nvidia: null, layer: null, sizeGiB: null };
+  const base = { contract: 1, image: "standard", kind: "macos", arch: "arm64", build: "build.20261022-033224-9658", built: "2026-10-22T03:32:24Z", base: null, os: "macOS 27.0", aptSnapshot: null, pins: "p", bbApp: "old-app", tools: { xcode: "27.0", node: "24.21.0" }, nvidia: null, layer: null, sizeGiB: null };
   writeFileSync(join(dir, "macos.json"), JSON.stringify(base));
   const sha = "b".repeat(64);
   writeFileSync(
@@ -85,18 +87,22 @@ test("the record the build writes is the macOS image's, with kind ios, the macOS
       "",
     ].join("\n"),
   );
-  const made = spawnSync("python3", ["-I", join(IOS, "record-ios.py"), join(dir, "macos.json"), join(dir, "build.txt"), "build.20261026-071000-abcd", "2026-10-26T07:10:00Z", "pins"], { encoding: "utf8" });
+  const made = spawnSync("python3", ["-I", join(IOS, "record-ios.py"), join(dir, "macos.json"), join(dir, "build.txt"), "build.20261026-071000-abcd", "2026-10-26T07:10:00Z", "pins", "--bb-app", "new-app"], { encoding: "utf8" });
   assert.equal(made.status, 0, made.stderr);
   const record = parseImageRecord(JSON.parse(made.stdout));
   assert.ok(record);
-  assert.deepEqual([record.kind, record.base, record.build, record.pins, record.bbApp, record.tools.idb_companion, record.tools.xcode], ["ios", base.build, "build.20261026-071000-abcd", "pins", "app", "1.7.7", "27.0"]);
+  assert.deepEqual([record.kind, record.base, record.build, record.pins, record.bbApp, record.tools.idb_companion, record.tools.xcode], ["ios", base.build, "build.20261026-071000-abcd", "pins", "new-app", "1.7.7", "27.0"]);
   assert.deepEqual(
     record.devices?.map((device) => [device.model, device.runtime.platform === "ios" && device.runtime.companion, "slim" in device && device.slim]),
     devices.map(([model]) => [model, "1.7.7", { list: "ios-27.0-24A434", labels: 112, sha256: sha }]),
   );
-  assert.equal(judgeImage(record, { os: "ios", pins: "pins", bbApp: "app", macosBuild: base.build, now: Date.parse("2026-10-27T00:00:00Z") }, "rebuild").status, "ok");
+  assert.equal(judgeImage(record, { os: "ios", pins: "pins", bbApp: "new-app", macosBuild: base.build, now: Date.parse("2026-10-27T00:00:00Z") }, "rebuild").status, "ok");
   assert.deepEqual(record.encoders, { hardware: false, software: "openh264 2.6.0" }, "the build's VM measured its encoders (065)");
   assert.equal(record.tools["bb-box-h264"], "openh264 2.6.0");
+
+  const withoutApp = spawnSync("python3", ["-I", join(IOS, "record-ios.py"), join(dir, "macos.json"), join(dir, "build.txt"), "build.20261026-071000-abcd", "2026-10-26T07:10:00Z", "pins"], { encoding: "utf8" });
+  assert.equal(withoutApp.status, 0, withoutApp.stderr);
+  assert.equal(parseImageRecord(JSON.parse(withoutApp.stdout))?.bbApp, null);
 });
 
 test("an iOS device's slimming list is read where records are read, and refused on Android devices or when malformed", () => {
@@ -197,4 +203,94 @@ test("a slot's clipboard: the image's check and the pool's setup run one script 
   assert.match(pool, /said=\$\(\/bin\/sh "\$ios\/slot-clipboard\.sh" "\$admin" "\$udid" 2>&1\)/);
   assert.match(pool, /if \[ -z "\$\{HOST_SETTINGS:-\}" \]; then\n  step "checking that a slot's user/, "on the pool's kept Mac only, so a Namespace host starts no slower");
   assert.match(pool, /echo "warning=A slot cannot set or read its device's clipboard/);
+});
+
+test("customize.sh and the iOS build run one guest script to install BB's app, replacing any stale install for the same host, and prepare-image.sh packs only what it needs", async (t) => {
+  const tartSetup = join(SETUP, "tart");
+  const installScript = join(tartSetup, "guest", "install-bb-app.sh");
+  const customize = readFileSync(join(tartSetup, "guest", "customize.sh"), "utf8");
+  const prepareMac = readFileSync(join(tartSetup, "prepare-image.sh"), "utf8");
+  const prepareIos = readFileSync(join(tartSetup, "prepare-ios-image.sh"), "utf8");
+
+  for (const script of [installScript, join(tartSetup, "guest", "customize.sh"), join(tartSetup, "prepare-image.sh"), join(tartSetup, "prepare-ios-image.sh")]) {
+    const parsed = spawnSync("sh", ["-n", script], { encoding: "utf8" });
+    assert.equal(parsed.status, 0, `${script}: ${parsed.stderr}`);
+  }
+
+  assert.match(customize, /install-bb-app\.sh/);
+  assert.doesNotMatch(customize, /bb-app\.tgz|host-artifact\.sha256/);
+  assert.match(prepareIos, /install-bb-app\.sh/);
+  assert.match(prepareMac, /tar -C "\$here" -czf - guest\/customize\.sh guest\/install-bb-app\.sh\b/);
+
+  const root = mkdtempSync(join(tmpdir(), "bb-app-install-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, "home");
+  const bin = join(root, "bin");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  symlinkSync(process.execPath, join(bin, "node"));
+  writeFileSync(
+    join(bin, "npm"),
+    [
+      "#!/bin/sh",
+      "set -eu",
+      'prefix=""',
+      'while [ $# -gt 0 ]; do case $1 in --prefix) prefix=$2; shift 2 ;; *) tgz=$1; shift ;; esac; done',
+      'mkdir -p "$prefix/lib/node_modules/bb-app"',
+      'cat "$tgz" > "$prefix/lib/node_modules/bb-app/installed.txt"',
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  if (spawnSync("shasum", ["--version"]).status !== 0) {
+    writeFileSync(join(bin, "shasum"), '#!/bin/sh\nexec sha256sum "$@"\n', { mode: 0o755 });
+  }
+
+  let body = Buffer.from("old-archive");
+  let headerDigest = createHash("sha256").update(body).digest("hex");
+  const server = createServer((req, res) => {
+    assert.equal(req.url, "/install/bb-app.tgz");
+    res.writeHead(200, { "X-BB-Artifact-Sha256": headerDigest });
+    res.end(body);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const port = (server.address() as AddressInfo).port;
+  const bbUrl = `http://127.0.0.1:${port}`;
+  const dataDir = join(home, ".bb-machines", `127.0.0.1-${port}`);
+  const env = { HOME: home, PATH: `${bin}:/usr/bin:/bin` };
+
+  const runInstall = () =>
+    new Promise<{ status: number | null; stderr: string }>((resolve) => {
+      const child = spawn("/bin/sh", [installScript, bbUrl], { env });
+      let stderr = "";
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString();
+      });
+      child.on("close", (status) => resolve({ status, stderr }));
+    });
+
+  const first = await runInstall();
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(readFileSync(join(dataDir, "host-artifact.sha256"), "utf8"), `${headerDigest}\n`);
+  assert.equal(readFileSync(join(dataDir, "npm", "lib", "node_modules", "bb-app", "installed.txt"), "utf8"), "old-archive");
+  writeFileSync(join(dataDir, "npm", "stale-from-base"), "stale");
+
+  const secondBody = Buffer.from("new-archive");
+  const newDigest = createHash("sha256").update(secondBody).digest("hex");
+  body = secondBody;
+  headerDigest = newDigest;
+  const second = await runInstall();
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(existsSync(join(dataDir, "npm", "stale-from-base")), false);
+  assert.equal(readFileSync(join(dataDir, "host-artifact.sha256"), "utf8"), `${newDigest}\n`);
+  assert.equal(lstatSync(join(dataDir, "host-artifact.sha256")).mode & 0o777, 0o600);
+  assert.equal(readFileSync(join(dataDir, "npm", "lib", "node_modules", "bb-app", "installed.txt"), "utf8"), "new-archive");
+
+  headerDigest = "0".repeat(64);
+  const bad = await runInstall();
+  assert.notEqual(bad.status, 0);
+  assert.equal(readFileSync(join(dataDir, "host-artifact.sha256"), "utf8"), `${newDigest}\n`);
+  assert.equal(readFileSync(join(dataDir, "npm", "lib", "node_modules", "bb-app", "installed.txt"), "utf8"), "new-archive");
+
+  chmodSync(installScript, 0o755);
 });

@@ -154,14 +154,8 @@ killall usernoted NotificationCenter 2>/dev/null || :
 # BB's host daemon package, where BB's installer looks for it, so enrolment
 # skips its download and npm install. A newer server build downloads as usual.
 if [ -n "${BB_URL:-}" ]; then
-  bb_host=$(node -e 'process.stdout.write(new URL(process.argv[1]).host.replace(/[^a-zA-Z0-9.-]/gu, "-"))' "$BB_URL")
-  data_dir=$home/.bb-machines/$bb_host
-  mkdir -p "$data_dir"
-  curl -fsS -D "$home/bb-app.headers" -o "$home/bb-app.tgz" "${BB_URL%/}/install/bb-app.tgz"
-  digest=$(sed -n 's/^x-bb-artifact-sha256: *\([a-f0-9]\{64\}\).*/\1/Ip' "$home/bb-app.headers" | tr -d '\r' | tail -1)
-  echo "$digest  $home/bb-app.tgz" | shasum -a 256 -c --quiet - || die "bb-app.tgz does not match the server's digest"
-  npm install -g --no-fund --no-audit --allow-scripts=better-sqlite3,node-pty,@parcel/watcher --prefix "$data_dir/npm" "$home/bb-app.tgz"
-  (umask 077 && printf '%s\n' "$digest" >"$data_dir/host-artifact.sha256")
-  rm -f "$home/bb-app.tgz" "$home/bb-app.headers"
+  guest_dir=$(cd "$(dirname "$0")" && pwd)
+  [ -f "$guest_dir/install-bb-app.sh" ] || die "found no $guest_dir/install-bb-app.sh"
+  /bin/sh "$guest_dir/install-bb-app.sh" "$BB_URL"
 fi
 echo "customize: done"

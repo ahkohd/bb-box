@@ -1445,8 +1445,13 @@ test("the iOS image: listed when set, built by prepare-ios-image.sh on the macOS
   );
   const built = await images.build!(ios, setupDir, { bbUrl: "https://bb.example.com", log: () => {}, signal: signal() });
   const args = readFileSync(join(mac, "prepare-ios-args"), "utf8").trim().split("\n");
-  assert.deepEqual(args, ["--from", "bb-box-macos", "--name", built.ref.slice(5)], "no key, no BB URL and no pull: it is a clone of the macOS image");
+  assert.deepEqual(args, ["--from", "bb-box-macos", "--name", built.ref.slice(5), "--bb-url", "https://bb.example.com"]);
   assert.deepEqual([built.kind, built.build], ["ios", "build.20261004-040000-2222"]);
+
+  const withoutUrl = await images.build!(ios, setupDir, { bbUrl: null, log: () => {}, signal: signal() });
+  const argsWithoutUrl = readFileSync(join(mac, "prepare-ios-args"), "utf8").trim().split("\n");
+  assert.deepEqual(argsWithoutUrl, ["--from", "bb-box-macos", "--name", withoutUrl.ref.slice(5)]);
+  await images.remove(withoutUrl.ref, signal());
 
   const replaced = await images.replace(built, ios, signal());
   assert.deepEqual([replaced.ref, replaced.current, replaced.build], ["mac1/bb-box-ios", true, "build.20261004-040000-2222"]);
@@ -1476,9 +1481,122 @@ test("an image build sends the Mac a whole copy of setup/, so the real prepare-i
   const guestSetup = spawnSync("tar", ["-tzf", "-"], { input: tarballs[0], encoding: "utf8" }).stdout.split("\n");
   const filesUnder = (folder: string, asSent: string) =>
     readdirSync(join(repoSetup, folder), { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => join(asSent, entry.parentPath.slice(join(repoSetup, folder).length), entry.name));
-  const needed = [...filesUnder("tart/ios", "ios"), ...filesUnder("android/bb-box-h264", "android/bb-box-h264"), "mac-home/.zshenv", "android/build-h264.sh", "android/pins.json"];
+  const needed = [...filesUnder("tart/ios", "ios"), ...filesUnder("android/bb-box-h264", "android/bb-box-h264"), "guest/install-bb-app.sh", "mac-home/.zshenv", "android/build-h264.sh", "android/pins.json"];
   assert.ok(needed.includes("ios/build-ios.sh") && needed.includes("android/bb-box-h264/simulator.m"));
   assert.deepEqual(needed.filter((path) => !guestSetup.includes(path)), [], "the build VM gets every file");
+});
+
+test("prepare-ios-image.sh installs BB's app with --bb-url before the check and records the build VM's digest, while keeping the base's without --bb-url", async () => {
+  const mac = tempDir("ios-prepare-bb-app");
+  addImage(mac);
+  const repoTart = join(import.meta.dirname, "..", "setup", "tart");
+  const bin = join(mac, "test-bin");
+  mkdirSync(bin, { recursive: true });
+  const guestHome = join(mac, "fake-guest-home");
+  mkdirSync(join(guestHome, ".bb-machines", "bb.example.com"), { recursive: true });
+  writeFileSync(join(guestHome, ".bb-machines", "bb.example.com", "host-artifact.sha256"), "old-base-digest\n");
+  const guestRoot = join(mac, "fake-guest-root");
+  mkdirSync(join(guestRoot, "usr", "local", "share", "bb-box"), { recursive: true });
+  writeFileSync(
+    join(guestRoot, "usr", "local", "share", "bb-box", "image.json"),
+    JSON.stringify({ contract: 1, image: "standard", kind: "macos", arch: "arm64", build: "build.macos-1", built: "2026-10-03T02:15:00Z", base: null, os: "macOS 27.0", aptSnapshot: null, pins: "p", bbApp: "old-base-digest", tools: { xcode: "27.0" }, nvidia: null, layer: null, sizeGiB: null }),
+  );
+  const realPython3 = spawnSync("which", ["python3"], { encoding: "utf8" }).stdout.trim() || "/usr/bin/python3";
+  const eventsLog = join(mac, "ios-prepare-events.log");
+  writeFileSync(
+    join(bin, "tart"),
+    [
+      "#!/usr/bin/env node",
+      "const { spawnSync } = require('node:child_process');",
+      "const { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');",
+      "const { join } = require('node:path');",
+      "const args = process.argv.slice(2);",
+      "const cmd = args[0];",
+      `const vms = ${JSON.stringify(join(mac, ".tart", "vms"))};`,
+      `const guestRoot = ${JSON.stringify(guestRoot)};`,
+      `const guestHome = ${JSON.stringify(guestHome)};`,
+      `const eventsLog = ${JSON.stringify(eventsLog)};`,
+      `const realPython3 = ${JSON.stringify(realPython3)};`,
+      "if (cmd === 'clone') { mkdirSync(join(vms, args[2]), { recursive: true }); writeFileSync(join(vms, args[2], 'config.json'), '{}'); process.exit(0); }",
+      "if (cmd === 'delete') { rmSync(join(vms, args[1]), { recursive: true, force: true }); process.exit(0); }",
+      "if (cmd === 'rename') { require('node:fs').renameSync(join(vms, args[1]), join(vms, args[2])); process.exit(0); }",
+      "if (cmd === 'run') { const vm = args[args.length - 1]; writeFileSync(join(vms, vm, 'fake-run.pid'), String(process.pid)); process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000); }",
+      "if (cmd === 'stop') { const p = join(vms, args[1], 'fake-run.pid'); if (existsSync(p)) { try { process.kill(Number(readFileSync(p, 'utf8')), 'SIGTERM'); } catch {} rmSync(p, { force: true }); } process.exit(0); }",
+      "if (cmd === 'exec') {",
+      "  const rest = args.slice(1).filter((a) => a !== '-i');",
+      "  const cmdArgs = rest.slice(1);",
+      "  const mapPath = (p) => p.startsWith('/tmp/bb-box-ios-setup') ? join(guestRoot, p.slice(1)) : p.startsWith('/usr/local/') ? join(guestRoot, p.slice(1)) : p;",
+      "  const mapped = cmdArgs.map(mapPath);",
+      "  if (cmdArgs[0] === 'true' || cmdArgs[0] === 'sync' || cmdArgs[0] === 'rm') process.exit(0);",
+      "  if (cmdArgs[0] === 'pgrep' || (cmdArgs[0] === '/bin/sh' && (cmdArgs[2] || '').includes('pgrep'))) process.exit(0);",
+      "  if (cmdArgs[0] === 'test') process.exit(existsSync(mapPath(cmdArgs[2])) ? 0 : 1);",
+      "  if (cmdArgs[0] === 'cp') { mkdirSync(require('node:path').dirname(mapPath(cmdArgs[2])), { recursive: true }); writeFileSync(mapPath(cmdArgs[2]), readFileSync(mapPath(cmdArgs[1]))); process.exit(0); }",
+      "  if (cmdArgs[0] === '/bin/sh' && cmdArgs[1] === '-c' && cmdArgs[2].includes('tar -xzf')) {",
+      "    const target = mapPath('/tmp/bb-box-ios-setup');",
+      "    rmSync(target, { recursive: true, force: true });",
+      "    mkdirSync(target, { recursive: true });",
+      "    const r = spawnSync('tar', ['-xzf', '-', '-C', target], { input: readFileSync(0), stdio: ['pipe', 'inherit', 'inherit'] });",
+      "    process.exit(r.status || 0);",
+      "  }",
+      "  if (cmdArgs[0] === '/bin/sh' && cmdArgs[1] === '-c' && cmdArgs[2].startsWith('cat >')) {",
+      "    const out = mapPath(cmdArgs[2].slice(5));",
+      "    writeFileSync(out, readFileSync(0));",
+      "    process.exit(0);",
+      "  }",
+      "  if (cmdArgs[0] === 'sudo' && cmdArgs.includes('cat >/usr/local/share/bb-box/image.json && chmod 0644 /usr/local/share/bb-box/image.json')) {",
+      "    writeFileSync(mapPath('/usr/local/share/bb-box/image.json'), readFileSync(0));",
+      "    process.exit(0);",
+      "  }",
+      "  if (cmdArgs[0] === '/usr/bin/env' && cmdArgs.some((a) => a.endsWith('/ios/build-ios.sh'))) {",
+      "    appendFileSync(eventsLog, 'build-ios\\n');",
+      "    process.stdout.write('device=iPhone 18 Pro\\tcom.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro\\tUDID\\t20.0\\t50.0\\t112\\nruntime=27.0\\t24A434\\t27.0\\t1.7.7\\tcom.apple.CoreSimulator.SimRuntime.iOS-27-0\\n');",
+      "    process.exit(0);",
+      "  }",
+      "  if (cmdArgs[0] === '/bin/sh' && cmdArgs[1].endsWith('/guest/install-bb-app.sh')) {",
+      "    appendFileSync(eventsLog, `install-bb-app:${cmdArgs[2]}\\n`);",
+      "    writeFileSync(join(guestHome, '.bb-machines', 'bb.example.com', 'host-artifact.sha256'), 'new-server-digest\\n');",
+      "    process.exit(0);",
+      "  }",
+      "  if (cmdArgs[0] === '/usr/local/bin/bb-box-check-ios') {",
+      "    appendFileSync(eventsLog, 'check-ios\\n');",
+      "    process.exit(0);",
+      "  }",
+      "  if (cmdArgs[0] === '/bin/sh' && cmdArgs[1] === '-c' && cmdArgs[2].includes('host-artifact.sha256')) {",
+      "    const r = spawnSync('/bin/sh', ['-c', cmdArgs[2]], { env: { ...process.env, HOME: guestHome }, stdio: ['ignore', 'pipe', 'pipe'] });",
+      "    process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status || 0);",
+      "  }",
+      "  if (cmdArgs[0] === 'python3' && cmdArgs[1].endsWith('/ios/record-ios.py')) {",
+      "    appendFileSync(eventsLog, `record-ios:${JSON.stringify(mapped.slice(2))}\\n`);",
+      "    const r = spawnSync(realPython3, ['-I', ...mapped.slice(1)], { stdio: ['ignore', 'pipe', 'inherit'] });",
+      "    process.stdout.write(r.stdout); process.exit(r.status || 0);",
+      "  }",
+      "  process.exit(0);",
+      "}",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  if (spawnSync("shasum", ["--version"]).status !== 0) {
+    writeFileSync(join(bin, "shasum"), '#!/bin/sh\nexec sha256sum "$@"\n', { mode: 0o755 });
+  }
+
+  const env = { HOME: mac, PATH: `${bin}:/usr/bin:/bin` };
+  const withUrl = spawnSync("/bin/sh", [join(repoTart, "prepare-ios-image.sh"), "--from", FAKE_IMAGE, "--name", "bb-box-ios-with-url", "--bb-url", "https://bb.example.com"], { env, encoding: "utf8" });
+  assert.equal(withUrl.status, 0, withUrl.stderr + withUrl.stdout);
+  const events = readFileSync(eventsLog, "utf8").trim().split("\n");
+  assert.equal(events[0], "build-ios");
+  assert.equal(events[1], "install-bb-app:https://bb.example.com");
+  assert.equal(events[2], "check-ios");
+  const withUrlRecord = JSON.parse(readFileSync(join(mac, ".bb-box", "tart", "images", "bb-box-ios-with-url.json"), "utf8"));
+  assert.equal(withUrlRecord.bbApp, "new-server-digest");
+
+  writeFileSync(join(guestHome, ".bb-machines", "bb.example.com", "host-artifact.sha256"), "old-base-digest\n");
+  writeFileSync(eventsLog, "");
+  const withoutUrl = spawnSync("/bin/sh", [join(repoTart, "prepare-ios-image.sh"), "--from", FAKE_IMAGE, "--name", "bb-box-ios-no-url"], { env, encoding: "utf8" });
+  assert.equal(withoutUrl.status, 0, withoutUrl.stderr + withoutUrl.stdout);
+  const noUrlEvents = readFileSync(eventsLog, "utf8").trim().split("\n");
+  assert.ok(!noUrlEvents.some((line) => line.startsWith("install-bb-app:")));
+  const noUrlRecord = JSON.parse(readFileSync(join(mac, ".bb-box", "tart", "images", "bb-box-ios-no-url.json"), "utf8"));
+  assert.equal(noUrlRecord.bbApp, "old-base-digest");
 });
 
 test("offers ios once a Mac's iOS image lists its devices: a box clones that image, keeps no warm VM, and opens only its desktop by RFB, as the device has a display of its own (063, 4.2)", async () => {

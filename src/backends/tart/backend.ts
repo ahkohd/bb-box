@@ -340,8 +340,8 @@ export function macWindowsCheck(check: string, clock: string): string {
 
 export const IOS_CHECK = "/usr/local/bin/bb-box-check-ios";
 
-function iosPrepareCommand(macosImage: string, vm: string): string[] {
-  return ["./prepare-ios-image.sh", "--from", macosImage, "--name", vm];
+function iosPrepareCommand(macosImage: string, vm: string, bbUrl: string | null): string[] {
+  return ["./prepare-ios-image.sh", "--from", macosImage, "--name", vm, ...(bbUrl ? ["--bb-url", bbUrl] : [])];
 }
 
 /** The check a trial box of each kind runs; none of Tart's own for Windows, whose shared check.ps1 runs, adapted (adaptCheck). */
@@ -3220,7 +3220,7 @@ export class TartBackend implements Backend {
     const id = `image.${host.name}.${IOS_IMAGE_KIND}` as const;
     const name = `${IOS_IMAGE_KIND} image on ${host.name}`;
     const macosImage = this.#config.kinds.macos.image ?? this.#config.kinds["macos-desktop"].image;
-    const rebuild = `Build it again on ${host.name} with setup/tart/prepare-ios-image.sh --from ${macosImage ?? "<the macOS image>"} --name ${image} --replace.`;
+    const rebuild = `Build it again on ${host.name} with setup/tart/prepare-ios-image.sh --from ${macosImage ?? "<the macOS image>"} --name ${image} --replace --bb-url <BB's server URL>.`;
     if (!state.vms.some((vm) => vm.name === image)) {
       push(id, name, "fail", `${host.name} has no Tart VM ${image}.`, `Build it with setup/tart/prepare-ios-image.sh${macosImage ? ` --from ${macosImage}` : ""} --name ${image}, or clear the iOS image in ${PRODUCT}'s settings.`);
       return;
@@ -4027,7 +4027,7 @@ export class TartBackend implements Backend {
         const pulled = await this.#run(host, baseScript(from, this.#config.reserve.diskGiB, this.#context.installId), { timeoutMs: 3 * 60 * 60_000, signal: options.signal });
         for (const line of pulled.stdout.split("\n")) if (line.trim()) options.log(line);
       }
-      const args = ios ? iosPrepareCommand(from, vm) : [
+      const args = ios ? iosPrepareCommand(from, vm, options.bbUrl) : [
         os === "macos" ? "./prepare-image.sh" : "./prepare-linux-image.sh",
         ...(current.kind === "linux-arm64-desktop-cpu" ? ["--desktop"] : []),
         "--key", key,
