@@ -872,7 +872,7 @@ test("BB Box reads the helper's status whole: settings, promises, every slot, a 
   assert.deepEqual(
     { ...status, boot: "", promises: status.promises.map((promise) => promise.box), claims: status.claims.map((claim) => [claim.slot, claim.box]), slots: status.slots.map((slot) => [slot.id, slot.is, slot.box, slot.portBase, slot.booted, slot.daemonsLoaded]), sweeps: status.sweeps.map((sweep) => [sweep.uid, sweep.uidsInPass]) },
     {
-      helper: 8, boot: "", deletingSince: null, kept: false, closedSince: null, most: 4, ahead: 0, resettingMost: 4, diskReserveGiB: 10, generation: 2, cores: 8, memoryMiB: 16384, diskGiB: 100, memoryFreePercent: 60, bbApp: null, bbAppKept: false,
+      helper: 8, boot: "", simShmemReady: true, deletingSince: null, kept: false, closedSince: null, most: 4, ahead: 0, resettingMost: 4, diskReserveGiB: 10, generation: 2, cores: 8, memoryMiB: 16384, diskGiB: 100, memoryFreePercent: 60, bbApp: null, bbAppKept: false,
       runtime: RUNTIME, model: "iPhone 18 Pro", counted: 1, promises: ["box_p"], claims: [["1", "box_a"]], slots: [["1", "held", "box_a", 20000, true, true]], secondDevices: [], deviceWords: [], sweeping: 0, sweeps: [[80002, 1]],
     },
   );
@@ -1612,6 +1612,124 @@ test("a held slot's device daemon waits at boot for sim-shmem's ready marker and
   });
   assert.equal(timedOut.status, 0, timedOut.stderr);
   assert.equal(readFileSync(startedFile, "utf8"), "serve\n");
-  assert.match(timedOut.stderr, /bb-box-device: timed out waiting for .*bb-box-sim-shmem\.ready \(boot BOOT-NEVER-READY\); starting anyway/);
+  assert.equal(timedOut.stderr, "");
   assert.match(readFileSync(join(deviceDir, "server.log"), "utf8"), /bb-box-device: timed out waiting for .*bb-box-sim-shmem\.ready \(boot BOOT-NEVER-READY\); starting anyway/);
+});
+
+test("install rewrites every existing iOS slot's device daemon plist without restarting it, even before failing for a running simulator (133)", () => {
+  const name = `bbdh-${process.pid % 100000}-5`;
+  const shm = shmHelpers(name);
+  const oldPlist = (user: string) =>
+    `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict>\n  <key>Label</key><string>app.bb-box.device.${user}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>/bin/sh</string>\n    <string>-c</string>\n    <string>exec /bin/sh "$HOME/.bb-box/device/current/src/device/bb-box-device.sh" serve</string>\n  </array>\n</dict>\n</plist>\n`;
+  const runWithShm = (host: FakeDeviceHost, args: readonly string[]) =>
+    spawnSync("/bin/sh", [join(host.root, "../host/device-host"), ...args], {
+      encoding: "utf8",
+      env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: name },
+      timeout: 60_000,
+    });
+
+  try {
+    const host = quiet();
+    assert.equal(host.run(["carry"]).status, 0);
+    const heldId = made(host).get("slot")!;
+    const spareId = made(host).get("slot")!;
+    const macId = made(host).get("slot")!;
+    assert.equal(host.run(["claim", heldId], CLAIM("box_ios", "ios")).status, 0);
+    assert.equal(host.run(["claim", macId], CLAIM("box_mac", "macos")).status, 0);
+
+    for (const id of [heldId, spareId]) {
+      const label = `app.bb-box.device.bbd-${id}`;
+      writeFileSync(join(host.root, HOST, "slots", id, "daemons", `${label}.plist`), oldPlist(`bbd-${id}`));
+      writeFileSync(join(host.root, "Library/LaunchDaemons", `${label}.plist`), oldPlist(`bbd-${id}`));
+    }
+    writeFileSync(join(host.root, HOST, "slots/i1/daemons/app.bb-box.device.bbd-i1.plist"), oldPlist("bbd-i1"));
+
+    shm.createShm(0o644, 16384, 77);
+    const callsBeforeFail = host.calls().length;
+    const failed = runWithShm(host, ["install"]);
+    assert.equal(failed.status, 1);
+    assert.match(failed.stderr, /while a simulator runs/);
+
+    for (const id of [heldId, spareId]) {
+      const label = `app.bb-box.device.bbd-${id}`;
+      assert.match(host.file(`${HOST}/slots/${id}/daemons/${label}.plist`) ?? "", /bb-box-sim-shmem\.ready/);
+      assert.match(host.file(`/Library/LaunchDaemons/${label}.plist`) ?? "", /bb-box-sim-shmem\.ready/);
+    }
+    assert.match(host.file(`${HOST}/slots/i1/daemons/app.bb-box.device.bbd-i1.plist`) ?? "", /bb-box-sim-shmem\.ready/);
+    assert.equal(host.file("/Library/LaunchDaemons/app.bb-box.device.bbd-i1.plist"), null);
+    assert.equal(host.file(`${HOST}/slots/${macId}/daemons/app.bb-box.device.bbd-${macId}.plist`), null);
+    assert.equal(host.file(`/Library/LaunchDaemons/app.bb-box.device.bbd-${macId}.plist`), null);
+    assert.deepEqual(
+      host.calls().slice(callsBeforeFail).filter((line) => /^launchctl (bootout|bootstrap|kickstart).*app\.bb-box\.device\./.test(line)),
+      [],
+    );
+
+    for (const id of [heldId, spareId]) {
+      const label = `app.bb-box.device.bbd-${id}`;
+      writeFileSync(join(host.root, HOST, "slots", id, "daemons", `${label}.plist`), oldPlist(`bbd-${id}`));
+      writeFileSync(join(host.root, "Library/LaunchDaemons", `${label}.plist`), oldPlist(`bbd-${id}`));
+    }
+    writeFileSync(join(host.state, "processes"), "");
+    const callsBeforeOk = host.calls().length;
+    const ok = runWithShm(host, ["install"]);
+    assert.equal(ok.status, 0, ok.stderr);
+    for (const id of [heldId, spareId]) {
+      const label = `app.bb-box.device.bbd-${id}`;
+      assert.match(host.file(`${HOST}/slots/${id}/daemons/${label}.plist`) ?? "", /bb-box-sim-shmem\.ready/);
+      assert.match(host.file(`/Library/LaunchDaemons/${label}.plist`) ?? "", /bb-box-sim-shmem\.ready/);
+    }
+    assert.deepEqual(
+      host.calls().slice(callsBeforeOk).filter((line) => /^launchctl (bootout|bootstrap|kickstart).*app\.bb-box\.device\./.test(line)),
+      [],
+    );
+  } finally {
+    shm.unlinkShm();
+  }
+});
+
+test("summary and status report sim_shmem_ready from both the current boot marker and the live shared memory object (133)", () => {
+  const name = `bbdh-${process.pid % 100000}-6`;
+  const shm = shmHelpers(name);
+  const host = fakeDeviceHost();
+  const runWithShm = (args: readonly string[], input = "") =>
+    spawnSync("/bin/sh", [join(host.root, "../host/device-host"), ...args], {
+      input,
+      encoding: "utf8",
+      env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: name },
+      timeout: 60_000,
+    });
+  const summaryReady = () => answer(runWithShm(["summary"]).stdout).get("sim_shmem_ready");
+  const statusReady = () => parseHostStatus(runWithShm(["status"]).stdout)?.simShmemReady;
+
+  try {
+    shm.unlinkShm();
+    assert.equal(runWithShm(["init"], "ahead=0\n").status, 0);
+    assert.equal(summaryReady(), "1");
+    assert.equal(statusReady(), true);
+
+    shm.createShm(0o644, 16384, 5);
+    assert.equal(summaryReady(), "0");
+    assert.equal(statusReady(), false);
+
+    shm.createShm(0o660, 16384, 5);
+    assert.equal(summaryReady(), "1");
+    assert.equal(statusReady(), true);
+
+    writeFileSync(join(host.state, "boot"), "BOOT-NEXT\n");
+    assert.equal(summaryReady(), "0");
+    assert.equal(statusReady(), false);
+
+    assert.equal(runWithShm(["sim-shmem"]).status, 0);
+    assert.equal(summaryReady(), "1");
+    assert.equal(statusReady(), true);
+
+    shm.createShm(0o644, 16384, 9);
+    writeFileSync(join(host.state, "processes"), "29999 80001 launchd_sim 1\n");
+    assert.equal(runWithShm(["install"]).status, 1);
+    assert.equal(host.file("/var/run/bb-box-sim-shmem.ready"), null);
+    assert.equal(summaryReady(), "0");
+    assert.equal(statusReady(), false);
+  } finally {
+    shm.unlinkShm();
+  }
 });

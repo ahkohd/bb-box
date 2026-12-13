@@ -86,6 +86,7 @@ export interface SlotsRuntime {
 
 export interface SlotsSummary {
   readonly helper: number;
+  readonly simShmemReady: boolean;
   readonly kept: boolean;
   readonly closedSince: number | null;
   readonly most: number;
@@ -121,6 +122,7 @@ function parseSlotsSummary(values: ReadonlyMap<string, string>): SlotsSummary | 
   const sha = value("list_sha256") ?? "";
   return {
     helper,
+    simShmemReady: value("sim_shmem_ready") === "1",
     kept: value("kept") === "1",
     closedSince: whole(value("closed")),
     most: count("most"),

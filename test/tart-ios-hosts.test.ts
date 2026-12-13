@@ -662,7 +662,7 @@ test("a Mac whose encoder is measured missing starts no shared host until its iO
   assert.equal(world.backend.macCapabilities()[0]?.capabilities.softwareEncoder.is, "yes");
 });
 
-test("a serving Tart shared host running the previous helper version refuses new iOS slots and warns in doctor while keeping held boxes recoverable and releasable (133)", async () => {
+test("a serving Tart shared host running the previous helper version refuses new ios and shared macos slots and warns in doctor while keeping held boxes recoverable and releasable (133)", async () => {
   const { backend, device, hosts } = setup();
   const box = identity();
   const placed = await place(backend, box);
@@ -671,14 +671,41 @@ test("a serving Tart shared host running the previous helper version refuses new
   const helperPath = join(device.root, "../host/device-host");
   writeFileSync(helperPath, readFileSync(helperPath, "utf8").replace(/^VERSION=8$/m, "VERSION=7"), { mode: 0o755 });
 
-  const refused = await backend.slots!.offer("ios", null, signal());
-  assert.equal(refused.tier, "wait");
-  assert.match("words" in refused ? refused.words : "", /runs helper version 7; this BB Box needs version 8, so it lends no new iOS slot\./);
+  for (const kind of ["ios", "macos"] as const) {
+    const refused = await backend.slots!.offer(kind, null, signal());
+    assert.equal(refused.tier, "wait");
+    assert.match("words" in refused ? refused.words : "", /runs helper version 7; this BB Box needs version 8, so it lends no new ios or shared macos slot\./);
+  }
 
   const check = (await backend.doctor(signal())).checks.find((each) => each.id === "ios-hosts.mac1");
   assert.equal(check?.status, "warn");
-  assert.match(check?.detail ?? "", /Runs helper version 7; this BB Box needs version 8, so it lends no new iOS slot\./);
+  assert.match(check?.detail ?? "", /Runs helper version 7; this BB Box needs version 8, so it lends no new ios or shared macos slot\./);
   assert.match(check?.fix ?? "", /Release the boxes on the older shared iOS host/);
+
+  const held = await backend.held(signal());
+  assert.deepEqual(held.filter((each) => each.owner).map((each) => [each.ref, each.owner?.boxId]), [[guest.ref, box.boxId]]);
+  await backend.release(guest, releasing, signal());
+  assert.deepEqual(hosts(), []);
+});
+
+test("a serving Tart shared host whose simulator preferences shared memory is not ready refuses new ios and shared macos slots and warns in doctor while keeping held boxes recoverable and releasable (133)", async () => {
+  const { backend, device, hosts } = setup();
+  const box = identity();
+  const placed = await place(backend, box);
+  const guest = await backend.acquire(box, placed.guest, hooks().hooks, signal());
+
+  writeFileSync(join(device.state, "boot"), "BOOT-AFTER-FAILED-SHMEM\n");
+
+  for (const kind of ["ios", "macos"] as const) {
+    const refused = await backend.slots!.offer(kind, null, signal());
+    assert.equal(refused.tier, "wait");
+    assert.match("words" in refused ? refused.words : "", /simulator preferences shared memory is not ready for this boot, so it lends no new ios or shared macos slot\./);
+  }
+
+  const check = (await backend.doctor(signal())).checks.find((each) => each.id === "ios-hosts.mac1");
+  assert.equal(check?.status, "warn");
+  assert.match(check?.detail ?? "", /Its simulator preferences shared memory is not ready for this boot, so it lends no new ios or shared macos slot\./);
+  assert.match(check?.fix ?? "", /Check \/var\/log\/bb-box-device-host\.log on the shared iOS host/);
 
   const held = await backend.held(signal());
   assert.deepEqual(held.filter((each) => each.owner).map((each) => [each.ref, each.owner?.boxId]), [[guest.ref, box.boxId]]);

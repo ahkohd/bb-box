@@ -347,6 +347,9 @@ export class NamespaceHosts implements SlotLender {
       if (status.helper < DEVICE_HOST_HELPER_VERSION) {
         return { tier: "wait", words: `The Namespace host runs helper version ${status.helper}; this ${PRODUCT} needs version ${DEVICE_HOST_HELPER_VERSION}, so it lends no new iOS slot.` };
       }
+      if (!status.simShmemReady) {
+        return { tier: "wait", words: "The Namespace host's simulator preferences shared memory is not ready for this boot, so it lends no new iOS slot." };
+      }
       if (this.#order.slotForNewBox(record.tag, status.slots, this.#acquiringBoxes)) return { tier: "ready", host: record.tag, waitMs: CLAIM_WAIT_MS };
       if (status.slots.some((slot) => spareMaking(slot, null))) return { tier: "join", host: record.tag, waitMs: SLOT_MAKING_MS / 2 };
       if (status.counted + status.promises.length < status.most && (status.diskGiB === null || status.diskGiB >= status.diskReserveGiB)) return { tier: "make", host: record.tag, waitMs: SLOT_MAKING_MS };
@@ -846,6 +849,15 @@ export class NamespaceHosts implements SlotLender {
         status: "warn",
         detail: `The Namespace host on ${record.instance} runs helper version ${status.helper}; this ${PRODUCT} needs version ${DEVICE_HOST_HELPER_VERSION}, so it lends no new iOS slot.`,
         fix: `Release the boxes on the Namespace host so ${PRODUCT} removes it and starts a fresh one with helper version ${DEVICE_HOST_HELPER_VERSION}.`,
+      };
+    }
+    if (!status.simShmemReady) {
+      return {
+        id,
+        name,
+        status: "warn",
+        detail: `The Namespace host on ${record.instance}'s simulator preferences shared memory is not ready for this boot, so it lends no new iOS slot.`,
+        fix: `Check /var/log/bb-box-device-host.log on ${record.instance}, or release the boxes on the Namespace host so ${PRODUCT} removes it and starts a fresh one.`,
       };
     }
     const count = (is: string) => status.slots.filter((slot) => slot.is === is).length;

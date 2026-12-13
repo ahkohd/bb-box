@@ -220,7 +220,7 @@ run_device_host_setup() {
   rm -f "$err_file"
   [ -z "$err" ] || printf '%s\n' "$err" >&2
   case $err in
-    *"while a simulator runs"* | *"simulator preferences shared memory"*)
+    *"while a simulator runs"*)
       die "a running simulator holds apple.sim.cfprefs.user.daemonv with the wrong permissions. Restart this Mac so the boot daemon prepares it before any simulator starts, then run setup-mac.sh (or mac-ios.sh) again."
       ;;
     *)

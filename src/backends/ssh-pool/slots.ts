@@ -133,6 +133,14 @@ function unreached(result: RunResult): boolean {
   return result.exitCode === SSH_FAILED || result.timedOut;
 }
 
+function olderHelperRefusal(name: string, version: number): string {
+  return `The pool's Mac ${name} runs iOS slots helper version ${version}; this ${PRODUCT} needs version ${DEVICE_HOST_HELPER_VERSION}, so it lends no new ios or shared macos slot.`;
+}
+
+function shmemNotReadyRefusal(name: string): string {
+  return `The pool's Mac ${name}'s simulator preferences shared memory is not ready for this boot, so it lends no new ios or shared macos slot.`;
+}
+
 export class PoolSlots implements SlotLender {
   readonly on = "pool-mac" as const;
   readonly #access: PoolSlotsAccess;
@@ -185,7 +193,8 @@ export class PoolSlots implements SlotLender {
     if (view.state === "out-of-service") return `The pool's Mac ${name} is out of service: ${view.reason ?? "a reset failed."}`;
     const summary = slotsSetUp(status);
     if (!summary) return `The pool's Mac ${name} has no iOS slots set up. Run this ${PRODUCT}'s setup-mac.sh on it, with the whole setup folder and Xcode's iOS platform.`;
-    if (summary.helper < DEVICE_HOST_HELPER_VERSION) return `The pool's Mac ${name} runs iOS slots helper version ${summary.helper}; this ${PRODUCT} needs version ${DEVICE_HOST_HELPER_VERSION}, so it lends no new iOS slot. Copy the whole setup folder to ${name} and run setup/ssh-pool/setup-mac.sh on it with sudo.`;
+    if (summary.helper < DEVICE_HOST_HELPER_VERSION) return olderHelperRefusal(name, summary.helper);
+    if (!summary.simShmemReady) return shmemNotReadyRefusal(name);
     return null;
   }
 
@@ -240,7 +249,11 @@ export class PoolSlots implements SlotLender {
         continue;
       }
       if (status.helper < DEVICE_HOST_HELPER_VERSION) {
-        words.push(`The pool's Mac ${name} runs iOS slots helper version ${status.helper}; this ${PRODUCT} needs version ${DEVICE_HOST_HELPER_VERSION}, so it lends no new iOS slot. Copy the whole setup folder to ${name} and run setup/ssh-pool/setup-mac.sh on it with sudo.`);
+        words.push(olderHelperRefusal(name, status.helper));
+        continue;
+      }
+      if (!status.simShmemReady) {
+        words.push(shmemNotReadyRefusal(name));
         continue;
       }
       if (heldCount(status)) held = true;
@@ -557,7 +570,7 @@ export class PoolSlots implements SlotLender {
       const name = view.machine.name;
       try {
         if (listsSlots(view.machine)) {
-          if (view.state === "out-of-service" || summary.helper < DEVICE_HOST_HELPER_VERSION) continue;
+          if (view.state === "out-of-service" || summary.helper < DEVICE_HOST_HELPER_VERSION || !summary.simShmemReady) continue;
           this.#keepAppAside(view.machine);
           const short = summary.ready + summary.making - summary.waiting < summary.ahead;
           if (summary.closedSince === null && !this.#settingsDiffer(summary, view.machine) && !short) continue;
@@ -634,13 +647,20 @@ export class PoolSlots implements SlotLender {
     if (summary.helper < DEVICE_HOST_HELPER_VERSION) {
       return {
         status: "warn",
-        detail: `Its iOS slots helper is version ${summary.helper}; this ${PRODUCT} needs version ${DEVICE_HOST_HELPER_VERSION}, so the Mac lends no new iOS slot.`,
-        fix: `Copy the whole setup folder to ${name}, then run setup/ssh-pool/setup-mac.sh on it with sudo. If a simulator is running, restart ${name} first, then run setup-mac.sh again.`,
+        detail: `Its iOS slots helper is version ${summary.helper}; this ${PRODUCT} needs version ${DEVICE_HOST_HELPER_VERSION}, so the Mac lends no new ios or shared macos slot.`,
+        fix: `Copy the whole setup folder to ${name} and run setup/ssh-pool/setup-mac.sh with sudo and its original arguments, including every ${PRODUCT} install's public key (or run setup/ssh-pool/mac-ios.sh, which touches no key, as setup/ssh-pool/README.md shows). If it reports that a running simulator holds apple.sim.cfprefs.user.daemonv with the wrong permissions, restart ${name} and run the script again.`,
       };
     }
     const runtime = `iOS ${summary.runtime!.os} (${summary.runtime!.build}), the ${summary.model!.name}, idb_companion ${summary.companion ?? "of unknown version"}`;
     const counts = `${summary.held} held, ${summary.ready} ready, ${summary.making} making, ${summary.sweeping} sweeping, of ${summary.most}`;
     const slots = await this.#status(view.machine, signal).catch(() => null);
+    if (!summary.simShmemReady || (slots !== null && !slots.simShmemReady)) {
+      return {
+        status: "warn",
+        detail: `Its simulator preferences shared memory is not ready for this boot, so the Mac lends no new ios or shared macos slot.`,
+        fix: `If you updated the helper while a simulator was running, restart ${name} so app.bb-box.device-host.sim-shmem prepares apple.sim.cfprefs.user.daemonv before any simulator starts, then run setup/ssh-pool/setup-mac.sh (with its original arguments, including every ${PRODUCT} install's public key) or setup/ssh-pool/mac-ios.sh again. Otherwise check /var/log/bb-box-device-host.log on ${name} and run sudo /usr/local/libexec/bb-box/device-host sim-shmem.`,
+      };
+    }
     const swept = slots ? sweepWords(slots) : "";
     if (status.marker === "owner") return { status: "ok", detail: `Lent whole to a box now, so it lends no iOS slot until that box is released. Its slots: ${runtime}.${sized}${swept}`, fix: null };
     if (summary.closedSince !== null) return { status: "ok", detail: `Closed: it lends no iOS slot until ${PRODUCT} opens it, at its next upkeep while it is not lent whole. Its slots: ${runtime}.${sized}${swept}`, fix: null };

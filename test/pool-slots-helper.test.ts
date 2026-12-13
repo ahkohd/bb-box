@@ -236,8 +236,8 @@ test("a kept host, as the pool's Mac is, starts closed with no carried slots, ho
   assert.equal(summary.status, 0, summary.stderr);
   const values = lines(summary.stdout);
   assert.deepEqual(
-    ["helper", "kept", "closed", "deleting", "most", "ahead", "held", "ready", "waiting", "sweeping", "runtime", "model", "labels"].map((key) => values.get(key)),
-    ["8", "1", "", "", "12", "1", "0", values.get("ready"), "0", "0", `${RUNTIME}\t27.0\t24A434\t${LIST}`, "iPhone 18 Pro\tcom.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro", undefined],
+    ["helper", "sim_shmem_ready", "kept", "closed", "deleting", "most", "ahead", "held", "ready", "waiting", "sweeping", "runtime", "model", "labels"].map((key) => values.get(key)),
+    ["8", "1", "1", "", "", "12", "1", "0", values.get("ready"), "0", "0", `${RUNTIME}\t27.0\t24A434\t${LIST}`, "iPhone 18 Pro\tcom.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro", undefined],
   );
   assert.equal(host.status().values.get("kept"), "1");
 
@@ -503,6 +503,14 @@ test("mac-ios.sh adds the admin account to _developer, verifies read-write open 
     assert.ok(host.daemons().includes(SHMEM_DAEMON));
 
     writeFileSync(join(host.state, "processes"), "");
+    const missingGroup = spawnSync("/bin/sh", [join(pool, "mac-ios.sh"), pool, "bbbox-admin"], {
+      encoding: "utf8",
+      env: { ...host.env, SIM_CFPREFS_SHMEM_NAME: shmName, SIM_CFPREFS_SHMEM_GROUP: "no_such_group_bbbox" },
+    });
+    assert.equal(missingGroup.status, 1);
+    assert.match(missingGroup.stderr, /Group no_such_group_bbbox does not exist\./);
+    assert.match(missingGroup.stderr, /mac-ios\.sh: device-host install failed\./);
+    assert.doesNotMatch(missingGroup.stderr, /Restart this Mac/);
     const stubPython = join(host.env.FAKE_MAC_BIN!, "python3");
     writeFileSync(
       stubPython,

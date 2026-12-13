@@ -38,6 +38,7 @@ class StubHost {
   most = 4;
   generation = 0;
   helperVersion = DEVICE_HOST_HELPER_VERSION;
+  simShmemReady = true;
   setUp = false;
   setUpFailures = 0;
 
@@ -50,7 +51,7 @@ class StubHost {
   }
 
   status(): string {
-    const lines = [`helper=${this.helperVersion}`, `boot=b`, `most=${this.most}`, `ahead=1`, `resetting-most=2`, `disk-reserve-gib=20`, `generation=${this.generation}`, `disk=80`, `counted=${this.slots.length}`];
+    const lines = [`helper=${this.helperVersion}`, `boot=b`, `sim_shmem_ready=${this.simShmemReady ? 1 : 0}`, `most=${this.most}`, `ahead=1`, `resetting-most=2`, `disk-reserve-gib=20`, `generation=${this.generation}`, `disk=80`, `counted=${this.slots.length}`];
     for (const box of this.promises) lines.push(`promise=${box}\tinst1\t1`);
     for (const slot of this.slots) {
       lines.push(`slot=${slot.id}\tbbd-${slot.id}\t${80000 + Number(slot.id)}\t0\t${20000 + 100 * (Number(slot.id) - 1)}\t${slot.is}\t\t${slot.box ?? ""}\t${slot.madeFor ?? ""}\t1\tiPhone 17\tU-${slot.id}\t1\t1\t0.1\t500\t`);
@@ -438,6 +439,29 @@ test("a Namespace host running the previous helper version refuses new iOS slots
   assert.equal(check.status, "warn");
   assert.match(check.detail, /runs helper version 7; this BB Box needs version 8, so it lends no new iOS slot\./);
   assert.match(check.fix ?? "", /Release the boxes on the Namespace host/);
+
+  const held = await hosts.held(signal());
+  assert.deepEqual(held.map((each) => each.owner?.boxId), ["b1"]);
+  await hosts.release(slot, signal());
+  assert.deepEqual(destroyed, ["ns-1"]);
+});
+
+test("a Namespace host whose simulator preferences shared memory is not ready refuses new iOS slots and warns in doctor while keeping held boxes recoverable and releasable (133)", async () => {
+  const { hosts, host, destroyed } = harness();
+  const promised = await hosts.take(await hosts.offer("ios", null, signal()), box("b1"), signal());
+  await serving(hosts);
+  const slot = await hosts.acquire(box("b1"), promised as Guest, hooks, signal());
+
+  host.simShmemReady = false;
+
+  const refused = await hosts.offer("ios", null, signal());
+  assert.equal(refused.tier, "wait");
+  assert.match("words" in refused ? refused.words : "", /The Namespace host's simulator preferences shared memory is not ready for this boot, so it lends no new iOS slot\./);
+
+  const check = await hosts.doctor(signal());
+  assert.equal(check.status, "warn");
+  assert.match(check.detail, /simulator preferences shared memory is not ready for this boot, so it lends no new iOS slot\./);
+  assert.match(check.fix ?? "", /Check \/var\/log\/bb-box-device-host\.log on ns-1/);
 
   const held = await hosts.held(signal());
   assert.deepEqual(held.map((each) => each.owner?.boxId), ["b1"]);
