@@ -310,6 +310,44 @@ test("stopping the worker mid-request ends the tree of a dial-stdio still runnin
   assert.deepEqual(child.kills, []);
 });
 
+test("a worker stop waits 1 s for a dial-stdio to exit after its stdin closes before it ends the dial's tree", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fake = dialing("answer-and-stay");
+  const harness = worker({ dial: fake.dial, endTree: fake.endTree, dialGraceMs: 60_000 });
+  const answer = await harness.experimental_call("docker", {});
+  assert.equal(answer.found, true);
+  const child = await fake.dialed;
+  let stopped = false;
+  const stopping = harness.experimental_dispose().then(() => (stopped = true));
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  for (let turn = 0; turn < 5; turn++) await settle();
+  t.mock.timers.tick(999);
+  for (let turn = 0; turn < 5; turn++) await settle();
+  assert.deepEqual(fake.ended, [], "not before 1 s");
+  assert.equal(stopped, false);
+  t.mock.timers.tick(1);
+  await stopping;
+  assert.deepEqual(fake.ended, [child]);
+});
+
+test("a Docker check still finding its endpoint when the worker stops starts no wsl.exe", async () => {
+  const fake = dialing("answer-and-exit");
+  let found!: () => void;
+  const gate = new Promise<void>((resolve) => (found = resolve));
+  const harness = worker({ dial: fake.dial, endTree: fake.endTree, endpoint: async () => {
+      await gate;
+      return { wsl: { distro: "archlinux", user: null } };
+    },
+  });
+  const asked = harness.experimental_call("docker", {}).catch((error: Error) => ({ found: false, reason: error.message }));
+  await new Promise((resolve) => setImmediate(resolve));
+  await harness.experimental_dispose();
+  found();
+  const answer = await asked;
+  assert.equal(answer.found, false);
+  assert.deepEqual(fake.children, []);
+});
+
 test("on Windows a dial's tree ends with taskkill of its pid and every process under it, and a failed taskkill falls back to kill", () => {
   const runs: { file: string; args: readonly string[] }[] = [];
   const child = new FakeDial("answer-and-stay");

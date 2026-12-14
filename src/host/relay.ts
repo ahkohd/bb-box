@@ -345,7 +345,9 @@ export function relayHandlers(options: RelayOptions = {}) {
   const muxes = new Set<Mux>();
   const live = new Set<DialStdio>();
   const { end: endDial, endAll } = dialEnder(options.endTree ?? endProcessTree, options.dialGraceMs ?? DIAL_GRACE_MS);
+  let stopping = false;
   const dialStdio = (wsl: WslDocker) => {
+    if (stopping) throw new Error("The worker is stopping, so it starts no wsl.exe.");
     const child = (options.dial ?? wslDial)(wsl);
     live.add(child);
     child.stdin.on("error", () => {});
@@ -447,6 +449,7 @@ export function relayHandlers(options: RelayOptions = {}) {
       },
     },
     async dispose() {
+      stopping = true;
       for (const mux of muxes) mux.close("the worker stopped");
       const running = [...live];
       live.clear();
