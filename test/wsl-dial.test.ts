@@ -6,17 +6,20 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import { hostEntry } from "../src/host/entry.ts";
-import { WSL_PROBE_FRESH_MS, type DialStdio, type RelayOptions } from "../src/host/relay.ts";
+import { DIAL_GRACE_MS, WSL_PROBE_FRESH_MS, endProcessTree, type DialStdio, type RelayOptions } from "../src/host/relay.ts";
 import { RelayHub } from "../src/relay/hub.ts";
 import { joined, tempDir } from "./helpers.ts";
 
-type OnStdinEnd = "answer-and-exit" | "answer-and-stay" | "fail";
+type OnStdinEnd = "answer-and-exit" | "answer-and-stay" | "fail" | "flood-then-exit";
+
+const FLOOD_BYTES = 8 * 1024 * 1024;
+const FLOOD_PART_BYTES = 64 * 1024;
 
 class FakeDial extends EventEmitter implements DialStdio {
   readonly stdin = new PassThrough();
   readonly stdout = new PassThrough();
   readonly stderr = new PassThrough();
-  readonly pid = 4242;
+  pid: number | undefined = 4242;
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
   readonly kills: (NodeJS.Signals | undefined)[] = [];
@@ -24,6 +27,26 @@ class FakeDial extends EventEmitter implements DialStdio {
 
   constructor(onStdinEnd: OnStdinEnd) {
     super();
+    if (onStdinEnd === "flood-then-exit") {
+      let flooded = false;
+      let written = 0;
+      const writeNext = () => {
+        if (written >= FLOOD_BYTES) {
+          flooded = true;
+          if (this.stdinEnded) this.exit(0);
+          return;
+        }
+        written += FLOOD_PART_BYTES;
+        this.stdout.write(Buffer.alloc(FLOOD_PART_BYTES), writeNext);
+      };
+      writeNext();
+      this.stdin.resume();
+      this.stdin.on("end", () => {
+        this.stdinEnded = true;
+        if (flooded) this.exit(0);
+      });
+      return;
+    }
     this.stdin.resume();
     this.stdin.on("end", () => {
       this.stdinEnded = true;
@@ -53,6 +76,7 @@ class FakeDial extends EventEmitter implements DialStdio {
 function dialing(onStdinEnd: OnStdinEnd) {
   const children: FakeDial[] = [];
   const ended: DialStdio[] = [];
+  const stdinEndedAtTreeEnd: boolean[] = [];
   let endedOne: () => void = () => {};
   const treeEnded = new Promise<void>((resolve) => (endedOne = resolve));
   let dialedOne: (child: FakeDial) => void = () => {};
@@ -60,6 +84,7 @@ function dialing(onStdinEnd: OnStdinEnd) {
   return {
     children,
     ended,
+    stdinEndedAtTreeEnd,
     treeEnded,
     dialed,
     dial: () => {
@@ -70,6 +95,7 @@ function dialing(onStdinEnd: OnStdinEnd) {
     },
     endTree: (child: DialStdio) => {
       ended.push(child);
+      stdinEndedAtTreeEnd.push((child as FakeDial).stdinEnded || (child as FakeDial).stdin.writableEnded);
       endedOne();
     },
   };
@@ -92,16 +118,19 @@ test("the docker check lets a dial-stdio that answered end on its own, and never
   assert.deepEqual(fake.ended, []);
 });
 
-test("the docker check ends the whole tree of a dial-stdio that answered but did not exit within the grace", async (t) => {
+test("the docker check ends the whole tree of a dial-stdio that answered but did not exit within the grace, once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const fake = dialing("answer-and-stay");
-  const harness = worker({ dial: fake.dial, endTree: fake.endTree, dialGraceMs: 20 });
-  t.after(() => harness.experimental_dispose());
+  const harness = worker({ dial: fake.dial, endTree: fake.endTree });
   const answer = await harness.experimental_call("docker", {});
   assert.equal(answer.found, true);
   const [child] = fake.children;
+  t.mock.timers.tick(DIAL_GRACE_MS - 1);
   assert.deepEqual(fake.ended, [], "not before the grace");
-  await fake.treeEnded;
+  t.mock.timers.tick(1);
   assert.deepEqual(fake.ended, [child]);
+  await harness.experimental_dispose();
+  assert.deepEqual(fake.ended, [child], "stopping the worker does not end the same tree again");
   assert.deepEqual(child!.kills, []);
 });
 
@@ -160,7 +189,7 @@ test("a relay channel's dial-stdio ends on its own when the client is done, and 
   assert.deepEqual(fake.ended, []);
 });
 
-test("a relay that closes while its dial-stdio stays ends that dial's tree after the grace, with its stdin closed first", async (t) => {
+test("a relay that closes while its dial-stdio stays ends that dial's tree after the grace", async (t) => {
   const fake = dialing("answer-and-stay");
   process.env.BB_SERVER_URL ??= "https://bb.example.com";
   let hub!: RelayHub;
@@ -191,7 +220,7 @@ test("a relay that closes mid-request closes its dial-stdio's stdin, and a dial 
   process.env.BB_SERVER_URL ??= "https://bb.example.com";
   let hub!: RelayHub;
   const { connectTo } = joined(() => hub);
-  const harness = worker({ connect: connectTo, dial: fake.dial, endTree: fake.endTree, dialGraceMs: 60_000 });
+  const harness = worker({ connect: connectTo, dial: fake.dial, endTree: fake.endTree, dialGraceMs: 2_000 });
   t.after(() => harness.experimental_dispose());
   hub = new RelayHub({ dir: tempDir("relay-hub"), open: (_hostId, secret) => harness.experimental_call("relay", { secret, path: "/api/v1/plugins/bb-box/http/docker-relay" }), keep: async () => false, logError: () => {} });
   const socketPath = (await hub.endpoint("host_wsl_mid")).slice("unix://".length);
@@ -200,18 +229,69 @@ test("a relay that closes mid-request closes its dial-stdio's stdin, and a dial 
   socket.write("GET /_ping HTTP/1.1\r\n");
   const child = await fake.dialed;
   await hub.dispose();
-  if (child.exitCode === null) await once(child, "exit");
+  if (child.exitCode === null) await Promise.race([once(child, "exit"), fake.treeEnded]);
   socket.destroy();
   assert.equal(child.stdinEnded, true);
   assert.deepEqual(child.kills, []);
   assert.deepEqual(fake.ended, []);
 });
 
-test("stopping the worker ends the tree of every dial-stdio still running", async () => {
-  const fake = dialing("answer-and-stay");
-  const harness = worker({ dial: fake.dial, endTree: fake.endTree, dialGraceMs: 60_000 });
-  assert.equal((await harness.experimental_call("docker", {})).found, true);
+test("a relay that closes while its dial-stdio still has output drains it, so the dial exits on its own and is never killed", async (t) => {
+  const fake = dialing("flood-then-exit");
+  process.env.BB_SERVER_URL ??= "https://bb.example.com";
+  let hub!: RelayHub;
+  const { connectTo } = joined(() => hub);
+  const harness = worker({ connect: connectTo, dial: fake.dial, endTree: fake.endTree, dialGraceMs: 2_000 });
+  t.after(() => harness.experimental_dispose());
+  hub = new RelayHub({ dir: tempDir("relay-hub"), open: (_hostId, secret) => harness.experimental_call("relay", { secret, path: "/api/v1/plugins/bb-box/http/docker-relay" }), keep: async () => false, logError: () => {} });
+  const socketPath = (await hub.endpoint("host_wsl_flood")).slice("unix://".length);
+  const socket = connect({ path: socketPath, allowHalfOpen: true });
+  socket.on("error", () => {});
+  socket.pause();
+  socket.write("GET /containers/x/logs?follow=1 HTTP/1.1\r\n");
+  const child = await fake.dialed;
+  await hub.dispose();
+  if (child.exitCode === null) await Promise.race([once(child, "exit"), fake.treeEnded]);
+  socket.destroy();
+  assert.equal(child.exitCode, 0);
+  assert.deepEqual(child.kills, []);
   assert.deepEqual(fake.ended, []);
+});
+
+test("stopping the worker mid-request closes each dial-stdio's stdin, then ends its tree at once", async () => {
+  const fake = dialing("answer-and-stay");
+  process.env.BB_SERVER_URL ??= "https://bb.example.com";
+  let hub!: RelayHub;
+  const { connectTo } = joined(() => hub);
+  const harness = worker({ connect: connectTo, dial: fake.dial, endTree: fake.endTree, dialGraceMs: 60_000 });
+  hub = new RelayHub({ dir: tempDir("relay-hub"), open: (_hostId, secret) => harness.experimental_call("relay", { secret, path: "/api/v1/plugins/bb-box/http/docker-relay" }), keep: async () => false, logError: () => {} });
+  const socketPath = (await hub.endpoint("host_wsl_stop")).slice("unix://".length);
+  const socket = connect({ path: socketPath, allowHalfOpen: true });
+  socket.on("error", () => {});
+  socket.write("GET /_ping HTTP/1.1\r\n");
+  const child = await fake.dialed;
   await harness.experimental_dispose();
-  assert.deepEqual(fake.ended, fake.children);
+  socket.destroy();
+  await hub.dispose();
+  assert.deepEqual(fake.ended, [child]);
+  assert.deepEqual(fake.stdinEndedAtTreeEnd, [true]);
+  assert.deepEqual(child.kills, []);
+});
+
+test("on Windows a dial's tree ends with taskkill of its pid and every process under it, and a failed taskkill falls back to kill", () => {
+  const runs: { file: string; args: readonly string[] }[] = [];
+  const child = new FakeDial("answer-and-stay");
+  endProcessTree(child, "win32", (file, args, _options, done) => {
+    runs.push({ file, args });
+    done(new Error("taskkill failed"));
+  });
+  assert.deepEqual(runs, [{ file: "taskkill.exe", args: ["/PID", "4242", "/T", "/F"] }]);
+  assert.deepEqual(child.kills, [undefined]);
+  const unknown = new FakeDial("answer-and-stay");
+  unknown.pid = undefined;
+  endProcessTree(unknown, "win32", () => assert.fail("taskkill needs a pid"));
+  assert.deepEqual(unknown.kills, [undefined]);
+  const elsewhere = new FakeDial("answer-and-stay");
+  endProcessTree(elsewhere, "linux", () => assert.fail("taskkill runs only on Windows"));
+  assert.deepEqual(elsewhere.kills, [undefined]);
 });

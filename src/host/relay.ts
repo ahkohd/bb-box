@@ -93,12 +93,14 @@ export function wslDial(wsl: WslDocker): DialStdio {
 export const DIAL_GRACE_MS = 3_000;
 export const WSL_PROBE_FRESH_MS = 30_000;
 
-export function endProcessTree(child: DialStdio, platform: NodeJS.Platform = process.platform): void {
+type RunFile = (file: string, args: readonly string[], options: { windowsHide: boolean }, done: (error: Error | null) => void) => unknown;
+
+export function endProcessTree(child: DialStdio, platform: NodeJS.Platform = process.platform, run: RunFile = execFile): void {
   if (platform !== "win32" || child.pid === undefined) {
     child.kill();
     return;
   }
-  execFile("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (error) => {
+  run("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (error) => {
     if (error) child.kill();
   });
 }
@@ -111,29 +113,38 @@ type EndDial = (child: DialStdio) => void;
 
 function dialEnder(endTree: (child: DialStdio) => void, graceMs: number): { readonly end: EndDial; readonly endNow: (child: DialStdio) => void } {
   const ending = new WeakSet<DialStdio>();
+  const treeEnded = new WeakSet<DialStdio>();
   const graces = new Map<DialStdio, ReturnType<typeof setTimeout>>();
   const stopGrace = (child: DialStdio) => {
     clearTimeout(graces.get(child));
     graces.delete(child);
   };
+  const endTreeOnce = (child: DialStdio) => {
+    stopGrace(child);
+    if (exited(child) || treeEnded.has(child)) return;
+    treeEnded.add(child);
+    endTree(child);
+  };
+  const closeStdin = (child: DialStdio) => {
+    if (ending.has(child)) return;
+    ending.add(child);
+    child.stdin.end();
+    child.stdout.resume();
+    child.once("exit", () => stopGrace(child));
+  };
   return {
     end(child) {
       if (exited(child) || ending.has(child)) return;
-      ending.add(child);
-      child.stdin.end();
+      closeStdin(child);
       graces.set(
         child,
-        setTimeout(() => {
-          graces.delete(child);
-          if (!exited(child)) endTree(child);
-        }, graceMs),
+        setTimeout(() => endTreeOnce(child), graceMs),
       );
-      child.once("exit", () => stopGrace(child));
     },
     endNow(child) {
-      stopGrace(child);
-      ending.add(child);
-      if (!exited(child)) endTree(child);
+      if (exited(child)) return;
+      closeStdin(child);
+      endTreeOnce(child);
     },
   };
 }
@@ -427,9 +438,9 @@ export function relayHandlers(options: RelayOptions = {}) {
     },
     async dispose() {
       for (const mux of muxes) mux.close("the worker stopped");
-      for (const lease of leases) await lease.dispose();
       for (const child of live) endNow(child);
       live.clear();
+      for (const lease of leases) await lease.dispose();
     },
   };
 }
