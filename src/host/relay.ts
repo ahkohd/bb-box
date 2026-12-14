@@ -51,6 +51,7 @@ export interface RelayOptions {
   readonly dial?: (wsl: WslDocker) => DialStdio;
   readonly endTree?: (child: DialStdio) => void;
   readonly dialGraceMs?: number;
+  readonly stopGraceMs?: number;
   readonly now?: () => number;
   readonly pingMs?: number;
   readonly deadMs?: number;
@@ -92,6 +93,7 @@ export function wslDial(wsl: WslDocker): DialStdio {
 
 export const DIAL_GRACE_MS = 3_000;
 export const WSL_PROBE_FRESH_MS = 30_000;
+export const STOP_GRACE_MS = 1_000;
 
 type RunFile = (file: string, args: readonly string[], options: { windowsHide: boolean }, done: (error: Error | null) => void) => unknown;
 
@@ -111,7 +113,11 @@ function exited(child: DialStdio): boolean {
 
 type EndDial = (child: DialStdio) => void;
 
-function dialEnder(endTree: (child: DialStdio) => void, graceMs: number): { readonly end: EndDial; readonly endNow: (child: DialStdio) => void } {
+function exitOf(child: DialStdio): Promise<void> {
+  return exited(child) ? Promise.resolve() : new Promise((resolve) => child.once("exit", () => resolve()));
+}
+
+function dialEnder(endTree: (child: DialStdio) => void, graceMs: number): { readonly end: EndDial; readonly endAll: (children: readonly DialStdio[], stopGraceMs: number) => Promise<void> } {
   const ending = new WeakSet<DialStdio>();
   const treeEnded = new WeakSet<DialStdio>();
   const graces = new Map<DialStdio, ReturnType<typeof setTimeout>>();
@@ -141,10 +147,14 @@ function dialEnder(endTree: (child: DialStdio) => void, graceMs: number): { read
         setTimeout(() => endTreeOnce(child), graceMs),
       );
     },
-    endNow(child) {
-      if (exited(child)) return;
-      closeStdin(child);
-      endTreeOnce(child);
+    async endAll(children, stopGraceMs) {
+      const running = children.filter((child) => !exited(child) && !treeEnded.has(child));
+      if (!running.length) return;
+      for (const child of running) closeStdin(child);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([Promise.all(running.map(exitOf)), new Promise<void>((resolve) => (timer = setTimeout(resolve, stopGraceMs)))]);
+      clearTimeout(timer);
+      for (const child of running) endTreeOnce(child);
     },
   };
 }
@@ -334,7 +344,7 @@ export function relayHandlers(options: RelayOptions = {}) {
   const leases = new Set<ExperimentalHostWorkerLease>();
   const muxes = new Set<Mux>();
   const live = new Set<DialStdio>();
-  const { end: endDial, endNow } = dialEnder(options.endTree ?? endProcessTree, options.dialGraceMs ?? DIAL_GRACE_MS);
+  const { end: endDial, endAll } = dialEnder(options.endTree ?? endProcessTree, options.dialGraceMs ?? DIAL_GRACE_MS);
   const dialStdio = (wsl: WslDocker) => {
     const child = (options.dial ?? wslDial)(wsl);
     live.add(child);
@@ -438,8 +448,9 @@ export function relayHandlers(options: RelayOptions = {}) {
     },
     async dispose() {
       for (const mux of muxes) mux.close("the worker stopped");
-      for (const child of live) endNow(child);
+      const running = [...live];
       live.clear();
+      await endAll(running, options.stopGraceMs ?? STOP_GRACE_MS);
       for (const lease of leases) await lease.dispose();
     },
   };

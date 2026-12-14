@@ -277,14 +277,13 @@ test("a relay that closes while its dial-stdio still has output drains it, so th
   assert.deepEqual(fake.ended, []);
 });
 
-test("stopping the worker mid-request closes each dial-stdio's stdin, then ends its tree at once", async () => {
-  const fake = dialing("answer-and-stay");
+async function stopMidRequest(fake: ReturnType<typeof dialing>, stopGraceMs: number, hostId: string): Promise<FakeDial> {
   process.env.BB_SERVER_URL ??= "https://bb.example.com";
   let hub!: RelayHub;
   const { connectTo } = joined(() => hub);
-  const harness = worker({ connect: connectTo, dial: fake.dial, endTree: fake.endTree, dialGraceMs: 60_000 });
+  const harness = worker({ connect: connectTo, dial: fake.dial, endTree: fake.endTree, dialGraceMs: 60_000, stopGraceMs });
   hub = new RelayHub({ dir: tempDir("relay-hub"), open: (_hostId, secret) => harness.experimental_call("relay", { secret, path: "/api/v1/plugins/bb-box/http/docker-relay" }), keep: async () => false, logError: () => {} });
-  const socketPath = (await hub.endpoint("host_wsl_stop")).slice("unix://".length);
+  const socketPath = (await hub.endpoint(hostId)).slice("unix://".length);
   const socket = connect({ path: socketPath, allowHalfOpen: true });
   socket.on("error", () => {});
   socket.write("GET /_ping HTTP/1.1\r\n");
@@ -292,6 +291,20 @@ test("stopping the worker mid-request closes each dial-stdio's stdin, then ends 
   await harness.experimental_dispose();
   socket.destroy();
   await hub.dispose();
+  return child;
+}
+
+test("stopping the worker mid-request closes each dial-stdio's stdin, and a dial that then exits is never killed", async () => {
+  const fake = dialing("answer-and-exit");
+  const child = await stopMidRequest(fake, 60_000, "host_wsl_stop_clean");
+  assert.equal(child.exitCode, 0);
+  assert.deepEqual(fake.ended, []);
+  assert.deepEqual(child.kills, []);
+});
+
+test("stopping the worker mid-request ends the tree of a dial-stdio still running after the stop's grace, with its stdin closed first", async () => {
+  const fake = dialing("answer-and-stay");
+  const child = await stopMidRequest(fake, 20, "host_wsl_stop_stuck");
   assert.deepEqual(fake.ended, [child]);
   assert.deepEqual(fake.stdinEndedAtTreeEnd, [true]);
   assert.deepEqual(child.kills, []);
