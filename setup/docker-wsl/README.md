@@ -37,9 +37,10 @@ How it works:
   forwarder: `wsl.exe` runs `docker system dial-stdio` in the distribution,
   and the daemon's reply comes back on the process's stdout.
 - Each `wsl.exe` ends with its connection. bb-box closes its stdin, which
-  lets dial-stdio and `wsl.exe` exit on their own. A `wsl.exe` still running
-  3 s later is ended with every process under it, so no `wslhost.exe` is left
-  behind. A check that found Docker is reused for 30 s, so the settings page
+  lets dial-stdio and `wsl.exe` exit on their own. For a `wsl.exe` still
+  running 3 s later, bb-box runs `taskkill /T` to end it and every process
+  under it, `wslhost.exe` included. If taskkill fails, bb-box ends `wsl.exe`
+  alone. A check that found Docker is reused for 30 s, so the settings page
   does not start a `wsl.exe` each time it asks.
 - A rule in the Hyper-V firewall, which filters WSL's traffic, lets port 2222
   in. The Windows firewall can stay on.

@@ -6,11 +6,11 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import { hostEntry } from "../src/host/entry.ts";
-import { DIAL_GRACE_MS, WSL_PROBE_FRESH_MS, endProcessTree, type DialStdio, type RelayOptions } from "../src/host/relay.ts";
+import { endProcessTree, type DialStdio, type RelayOptions } from "../src/host/relay.ts";
 import { RelayHub } from "../src/relay/hub.ts";
 import { joined, tempDir } from "./helpers.ts";
 
-type OnStdinEnd = "answer-and-exit" | "answer-and-stay" | "fail" | "flood-then-exit";
+type OnStdinEnd = "answer-and-exit" | "answer-and-stay" | "fail" | "flood-then-exit" | "silent";
 
 const FLOOD_BYTES = 8 * 1024 * 1024;
 const FLOOD_PART_BYTES = 64 * 1024;
@@ -50,6 +50,7 @@ class FakeDial extends EventEmitter implements DialStdio {
     this.stdin.resume();
     this.stdin.on("end", () => {
       this.stdinEnded = true;
+      if (onStdinEnd === "silent") return;
       if (onStdinEnd === "fail") {
         this.stderr.end("no such distro");
         this.exit(1);
@@ -125,13 +126,31 @@ test("the docker check ends the whole tree of a dial-stdio that answered but did
   const answer = await harness.experimental_call("docker", {});
   assert.equal(answer.found, true);
   const [child] = fake.children;
-  t.mock.timers.tick(DIAL_GRACE_MS - 1);
+  t.mock.timers.tick(2_999);
   assert.deepEqual(fake.ended, [], "not before the grace");
   t.mock.timers.tick(1);
   assert.deepEqual(fake.ended, [child]);
   await harness.experimental_dispose();
   assert.deepEqual(fake.ended, [child], "stopping the worker does not end the same tree again");
   assert.deepEqual(child!.kills, []);
+});
+
+test("a docker check that gets no answer fails after 3 s, closes the dial's stdin, and ends its tree after the grace", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fake = dialing("silent");
+  const harness = worker({ dial: fake.dial, endTree: fake.endTree });
+  const asked = harness.experimental_call("docker", {});
+  const child = await fake.dialed;
+  t.mock.timers.tick(3_000);
+  const answer = await asked;
+  assert.equal(answer.found, false);
+  assert.match(answer.reason ?? "", /did not answer within 3 s/);
+  assert.equal(child.stdin.writableEnded, true);
+  assert.deepEqual(fake.ended, []);
+  t.mock.timers.tick(3_000);
+  assert.deepEqual(fake.ended, [child]);
+  await harness.experimental_dispose();
+  assert.deepEqual(fake.ended, [child]);
 });
 
 test("concurrent docker checks of one wsl host share a dial, a found Docker is reused for 30 s, and a failure is not", async (t) => {
@@ -142,7 +161,7 @@ test("concurrent docker checks of one wsl host share a dial, a found Docker is r
   const both = await Promise.all([harness.experimental_call("docker", {}), harness.experimental_call("docker", {})]);
   assert.deepEqual(both.map((answer) => answer.found), [true, true]);
   assert.equal(found.children.length, 1);
-  clock += WSL_PROBE_FRESH_MS - 1;
+  clock += 29_999;
   assert.equal((await harness.experimental_call("docker", {})).found, true);
   assert.equal(found.children.length, 1);
   clock += 1;
