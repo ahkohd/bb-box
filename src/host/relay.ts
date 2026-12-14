@@ -25,9 +25,13 @@ export interface DialStdio {
   stdin: NodeJS.WritableStream;
   stdout: NodeJS.ReadableStream;
   stderr: NodeJS.ReadableStream;
+  readonly pid?: number | undefined;
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
   kill(signal?: NodeJS.Signals): boolean;
   once(event: "error", listener: (error: Error) => void): unknown;
   once(event: "close", listener: (code: number | null) => void): unknown;
+  once(event: "exit", listener: (code: number | null) => void): unknown;
 }
 
 /** The WebSocket the worker opens; the global one, or a stand-in in tests. */
@@ -45,6 +49,10 @@ export interface RelayOptions {
   /** Where Docker is. By default as the docker CLI would find it. */
   readonly endpoint?: () => Promise<DockerEndpoint>;
   readonly dial?: (wsl: WslDocker) => DialStdio;
+  readonly endTree?: (child: DialStdio) => void;
+  readonly dialGraceMs?: number;
+  readonly stopGraceMs?: number;
+  readonly now?: () => number;
   readonly pingMs?: number;
   readonly deadMs?: number;
 }
@@ -81,6 +89,74 @@ export function wslDial(wsl: WslDocker): DialStdio {
   const child = spawn("wsl.exe", wslArgs(wsl, ["docker", "system", "dial-stdio"]), { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   if (!child.stdin || !child.stdout || !child.stderr) throw new Error("wsl.exe did not open its pipes");
   return child as DialStdio;
+}
+
+export const DIAL_GRACE_MS = 3_000;
+export const WSL_PROBE_FRESH_MS = 30_000;
+export const STOP_GRACE_MS = 1_000;
+
+type RunFile = (file: string, args: readonly string[], options: { windowsHide: boolean }, done: (error: Error | null) => void) => unknown;
+
+export function endProcessTree(child: DialStdio, platform: NodeJS.Platform = process.platform, run: RunFile = execFile): void {
+  if (platform !== "win32" || child.pid === undefined) {
+    child.kill();
+    return;
+  }
+  run("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (error) => {
+    if (error) child.kill();
+  });
+}
+
+function exited(child: DialStdio): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+type EndDial = (child: DialStdio) => void;
+
+function exitOf(child: DialStdio): Promise<void> {
+  return exited(child) ? Promise.resolve() : new Promise((resolve) => child.once("exit", () => resolve()));
+}
+
+function dialEnder(endTree: (child: DialStdio) => void, graceMs: number): { readonly end: EndDial; readonly endAll: (children: readonly DialStdio[], stopGraceMs: number) => Promise<void> } {
+  const ending = new WeakSet<DialStdio>();
+  const treeEnded = new WeakSet<DialStdio>();
+  const graces = new Map<DialStdio, ReturnType<typeof setTimeout>>();
+  const stopGrace = (child: DialStdio) => {
+    clearTimeout(graces.get(child));
+    graces.delete(child);
+  };
+  const endTreeOnce = (child: DialStdio) => {
+    stopGrace(child);
+    if (exited(child) || treeEnded.has(child)) return;
+    treeEnded.add(child);
+    endTree(child);
+  };
+  const closeStdin = (child: DialStdio) => {
+    if (ending.has(child)) return;
+    ending.add(child);
+    child.stdin.end();
+    child.stdout.resume();
+    child.once("exit", () => stopGrace(child));
+  };
+  return {
+    end(child) {
+      if (exited(child) || ending.has(child)) return;
+      closeStdin(child);
+      graces.set(
+        child,
+        setTimeout(() => endTreeOnce(child), graceMs),
+      );
+    },
+    async endAll(children, stopGraceMs) {
+      const running = children.filter((child) => !exited(child) && !treeEnded.has(child));
+      if (!running.length) return;
+      for (const child of running) closeStdin(child);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([Promise.all(running.map(exitOf)), new Promise<void>((resolve) => (timer = setTimeout(resolve, stopGraceMs)))]);
+      clearTimeout(timer);
+      for (const child of running) endTreeOnce(child);
+    },
+  };
 }
 
 /** Where the docker CLI here would go: DOCKER_HOST, then the current context's endpoint, then the default. */
@@ -186,8 +262,10 @@ export async function setupFacts(endpoint: DockerEndpoint | null, platform: Node
 }
 
 /** Connects to Docker's endpoint and closes at once: whether it is there to relay to, and if not, why and whether it refused BB's daemon. */
-function reachable(endpoint: DockerEndpoint, dial: (wsl: WslDocker) => DialStdio, timeoutMs = 3_000): Promise<{ reason: string; refused: boolean } | null> {
-  if ("wsl" in endpoint) return reachableWsl(endpoint.wsl, dial, timeoutMs);
+type Unreachable = { reason: string; refused: boolean } | null;
+
+function reachable(endpoint: DockerEndpoint, dial: (wsl: WslDocker) => DialStdio, end: EndDial, timeoutMs = 3_000): Promise<Unreachable> {
+  if ("wsl" in endpoint) return reachableWsl(endpoint.wsl, dial, end, timeoutMs);
   return new Promise((resolve) => {
     const socket = connect(endpoint as NetConnectOpts);
     const done = (failed: { reason: string; refused: boolean } | null) => {
@@ -204,7 +282,7 @@ function reachable(endpoint: DockerEndpoint, dial: (wsl: WslDocker) => DialStdio
   });
 }
 
-function reachableWsl(wsl: WslDocker, dial: (wsl: WslDocker) => DialStdio, timeoutMs: number): Promise<{ reason: string; refused: boolean } | null> {
+function reachableWsl(wsl: WslDocker, dial: (wsl: WslDocker) => DialStdio, end: EndDial, timeoutMs: number): Promise<Unreachable> {
   return new Promise((resolve) => {
     let child: DialStdio;
     try {
@@ -220,7 +298,7 @@ function reachableWsl(wsl: WslDocker, dial: (wsl: WslDocker) => DialStdio, timeo
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      child.kill();
+      end(child);
       resolve(failed);
     };
     const timer = setTimeout(() => done({ reason: `docker system dial-stdio in ${where} did not answer within ${timeoutMs / 1000} s`, refused: false }), timeoutMs);
@@ -234,15 +312,15 @@ function reachableWsl(wsl: WslDocker, dial: (wsl: WslDocker) => DialStdio, timeo
   });
 }
 
-function pipeDial(channel: Channel, child: DialStdio, where: string): void {
+function pipeDial(channel: Channel, child: DialStdio, where: string, end: EndDial): void {
   let stderr = "";
   child.stderr.on("data", (chunk: Buffer) => {
     stderr = (stderr + chunk.toString("utf8")).slice(-400);
   });
   child.stdin.on("error", () => {});
   child.once("error", (error) => channel.destroy(new Error(`wsl.exe for ${where}: ${error.message}`)));
-  channel.on("error", () => child.kill());
-  channel.on("close", () => child.kill());
+  channel.on("error", () => end(child));
+  channel.on("close", () => end(child));
   child.stdout.pipe(channel, { end: false });
   channel.pipe(child.stdin);
   child.once("close", (code) => {
@@ -265,7 +343,33 @@ async function endpointAsked(dockerHost: string | undefined, fallback: RelayOpti
 export function relayHandlers(options: RelayOptions = {}) {
   const leases = new Set<ExperimentalHostWorkerLease>();
   const muxes = new Set<Mux>();
-  const dialStdio = options.dial ?? wslDial;
+  const live = new Set<DialStdio>();
+  const { end: endDial, endAll } = dialEnder(options.endTree ?? endProcessTree, options.dialGraceMs ?? DIAL_GRACE_MS);
+  let stopping = false;
+  const dialStdio = (wsl: WslDocker) => {
+    if (stopping) throw new Error("The worker is stopping, so it starts no wsl.exe.");
+    const child = (options.dial ?? wslDial)(wsl);
+    live.add(child);
+    child.stdin.on("error", () => {});
+    child.once("exit", () => live.delete(child));
+    child.once("close", () => live.delete(child));
+    return child;
+  };
+  const now = options.now ?? Date.now;
+  const wslProbes = new Map<string, { readonly at: number; readonly result: Promise<Unreachable> }>();
+  const probe = (endpoint: DockerEndpoint): Promise<Unreachable> => {
+    if (!("wsl" in endpoint)) return reachable(endpoint, dialStdio, endDial);
+    const where = describe(endpoint);
+    const known = wslProbes.get(where);
+    if (known && now() - known.at < WSL_PROBE_FRESH_MS) return known.result;
+    const result = reachable(endpoint, dialStdio, endDial);
+    const entry = { at: now(), result };
+    wslProbes.set(where, entry);
+    void result.then((failed) => {
+      if (failed !== null && wslProbes.get(where) === entry) wslProbes.delete(where);
+    });
+    return result;
+  };
   const forwarders = new Map<string, { readonly at: number; readonly result: Promise<string | null> }>();
   const forwarderAt = (endpoint: DockerEndpoint): Promise<string | null> => {
     if (!("host" in endpoint) || !isLocalhost(endpoint.host) || machinePlatform() !== "windows") return Promise.resolve(null);
@@ -295,7 +399,7 @@ export function relayHandlers(options: RelayOptions = {}) {
           channel.destroy(new Error(error instanceof Error ? error.message : String(error)));
           return;
         }
-        pipeDial(channel, child, describe(endpoint));
+        pipeDial(channel, child, describe(endpoint), endDial);
         return;
       }
       joinSocket(channel, endpoint);
@@ -318,7 +422,7 @@ export function relayHandlers(options: RelayOptions = {}) {
         } catch (error) {
           return { endpoint: "", found: false, reason: error instanceof Error ? error.message : String(error), platform: machinePlatform(), setup: await setupFacts(null) };
         }
-        const failed = await reachable(endpoint, dialStdio);
+        const failed = await probe(endpoint);
         if (failed === null) {
           const dropped = await forwarderAt(endpoint);
           if (dropped) return { endpoint: describe(endpoint), found: true, reason: dropped, attached: false, platform: machinePlatform(), setup: await setupFacts(endpoint) };
@@ -345,7 +449,11 @@ export function relayHandlers(options: RelayOptions = {}) {
       },
     },
     async dispose() {
+      stopping = true;
       for (const mux of muxes) mux.close("the worker stopped");
+      const running = [...live];
+      live.clear();
+      await endAll(running, options.stopGraceMs ?? STOP_GRACE_MS);
       for (const lease of leases) await lease.dispose();
     },
   };
