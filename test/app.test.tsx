@@ -2658,6 +2658,25 @@ test("the settings overview shows an honest status, each backend with its state 
   expect(slot.inspection.navigateCalls.at(-1)).toEqual({ method: "toPluginPanel", path: "desktop", options: { subPath: "machines" } });
 });
 
+test("a backend's page turns Only when named on and off, saves at once, and notes paused warm counts (#1661)", async () => {
+  const { handlers, changes } = server([]);
+  const slot = settings(handlers, "#backend/fake");
+
+  const toggle = await slot.findByRole("switch", { name: "Fake host: only when named" });
+  expect(toggle.getAttribute("aria-checked")).toBe("false");
+  fireEvent.click(toggle);
+
+  await waitFor(() => expect(changes.filter((change) => change.startsWith("apply "))).toHaveLength(1));
+  const saved = JSON.parse(changes.at(-1)!.slice(changes.at(-1)!.indexOf("{")));
+  expect(saved.backends[0].onlyWhenNamed).toBe(true);
+  cleanup();
+
+  const document: ConfigDocument = { schema: 1, revision: 4, backends: [{ id: "fake", type: "fake", enabled: true, fields: { token: { set: true } }, onlyWhenNamed: true, warm: { linux: 1 } }], kinds: {}, general: {} };
+  const on = settings(server([], { config: { document } }).handlers, "#backend/fake");
+  expect((await on.findByRole("switch", { name: "Fake host: only when named" })).getAttribute("aria-checked")).toBe("true");
+  expect(on.getByText("Warm counts stay saved, unused, while this switch is on.")).toBeTruthy();
+});
+
 test("a backend's page lists BB's projects by name, saves the IDs of those it is kept for at once, and warns when none of them is still in BB (#1458)", async () => {
   const projects = [{ id: "proj_work", name: "Work" }, { id: "proj_home", name: "Home" }];
   const { handlers, changes } = server([], { projects });

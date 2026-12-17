@@ -2,6 +2,7 @@
 
 Status: accepted
 Date: 11 November 2026
+Partly superseded by: [135](135-a-backend-can-be-offered-only-when-named.md), on the point that a backend used only when named is not built
 
 ## Context
 
@@ -23,7 +24,7 @@ BB gives a plugin the project of each thread: the agent tools and the CLI get it
 - The doctor lists each reserved backend's projects by name, and warns when none of them is still in BB. Run in a thread, it says only whether a backend serves that thread's project, without naming any project.
 - A box already made stays with its thread when the thread moves to another project or the backend's projects change. It keeps running, and can stop, start, shrink, be snapshotted, be restored in place and be released. It cannot take more from the backend: a resize or GPU change that adds capacity, a restore that makes a new guest, a fork onto the backend and a child thread on the box are refused, as for a new box.
 - The setting is chosen on a backend's settings page, from BB's projects by name, and with `bb box backend set <id> --projects`, by name or ID.
-- A backend used only when named is not built. It relies on every agent knowing the name, and does not stop one that names it. Order and cost already cover backends to use only deliberately, and special hardware is a kind.
+- A backend used only when named is not built. It relies on every agent knowing the name, and does not stop one that names it. Order and cost already cover backends to use only deliberately, and special hardware is a kind. (Superseded by [135](135-a-backend-can-be-offered-only-when-named.md).)
 
 ## Consequences
 

@@ -1039,3 +1039,37 @@ test("backend set --field kinds= sets the kinds a backend offers, refuses one it
   assert.equal(document().backends.find((backend) => backend.id === "fake")!.kinds, undefined);
   assert.doesNotMatch(await tool("box_list", {}), /Providers that make only some kinds/);
 });
+
+test("backend set --only-when-named toggles onlyWhenNamed, refuses both flags, and shows in backend list, kinds, doctor and box_list (#1661)", async () => {
+  const { cli, document, tool } = await start();
+  assert.equal((await cli(["backend", "add", "fake", "--warm", "linux=1", "--no-doctor"])).exitCode, 0);
+
+  const both = await cli(["backend", "set", "fake", "--only-when-named", "--no-only-when-named"]);
+  assert.equal(both.exitCode, 1);
+  assert.match(both.stderr ?? "", /Give --only-when-named or --no-only-when-named, not both\./);
+
+  const set = await cli(["backend", "set", "fake", "--only-when-named", "--no-doctor"]);
+  assert.equal(set.exitCode, 0, set.stderr);
+  assert.match(set.stdout ?? "", /  backends\.fake\.onlyWhenNamed: off → on\n/);
+  assert.equal(document().backends.find((backend) => backend.id === "fake")!.onlyWhenNamed, true);
+
+  assert.match((await cli(["backend", "list"])).stdout ?? "", /fake \(Fake host[^\n]*only when named/);
+  const kinds = (await cli(["kinds"])).stdout ?? "";
+  assert.match(kinds, /Offered only by naming a backend: [^\n]*Fake host/);
+  assert.match(kinds, /\nfake is offered only when named\.\n/);
+
+  const doctor = (await cli(["doctor"])).stdout ?? "";
+  assert.match(doctor, /\nOnly when named: The backends offered only to acquires that name them\.\n/);
+  assert.match(doctor, /fake is offered only when named: unnamed acquires, spares, warm boxes and fallbacks skip it\. Its warm linux count is kept, unused/);
+
+  const listed = await tool("box_list", {});
+  assert.match(listed, /\(only when named\)/);
+  assert.match(listed, /Offered only by naming a backend: [^\n]*Fake host/);
+  assert.match(listed, /\n\nProviders offered only when named:\n- [^\n]*Fake host/);
+
+  const cleared = await cli(["backend", "set", "fake", "--no-only-when-named", "--no-doctor"]);
+  assert.equal(cleared.exitCode, 0, cleared.stderr);
+  assert.match(cleared.stdout ?? "", /  backends\.fake\.onlyWhenNamed: on → off\n/);
+  assert.equal(document().backends.find((backend) => backend.id === "fake")!.onlyWhenNamed, undefined);
+  assert.doesNotMatch(await tool("box_list", {}), /Providers offered only when named/);
+});
