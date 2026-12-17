@@ -6,7 +6,7 @@ import { COPY_BUTTON, EXPORT_BUTTON, OPEN_IMPORT } from "./settings-configuratio
 import { ADD_FILE } from "./settings-files.tsx";
 import { BAKE_WORDS, type StandardImage } from "./settings-images.tsx";
 import { runsOn } from "./settings-kinds.tsx";
-import { backendEnabledPath, backendFieldPath, backendLabelPath, ceilingPath, filePath, hostEnabledPath, hostFieldPath, hostNoun, hostPath, imageBakePath, kindPath, sizeName, sizePath, snapshotPath, standardImagePath, tailnetPath, TAILNET_SECRET_LABELS, warmPath, type Path, type SizeName, type SizePart } from "./settings-paths.ts";
+import { backendEnabledPath, backendFieldPath, backendLabelPath, backendOnlyWhenNamedPath, ceilingPath, filePath, hostEnabledPath, hostFieldPath, hostNoun, hostPath, imageBakePath, kindPath, sizeName, sizePath, snapshotPath, standardImagePath, tailnetPath, TAILNET_SECRET_LABELS, warmPath, type Path, type SizeName, type SizePart } from "./settings-paths.ts";
 import type { SettingsView } from "./settings-route.ts";
 import { paidBackends } from "./settings-snapshots.tsx";
 import { PRODUCT } from "./product.ts";
@@ -124,6 +124,7 @@ function backendEntries(state: ConfigState, config: BackendConfig): FindEntry[] 
   const entries: FindEntry[] = [
     page,
     entry({ key: `backend ${config.id} enabled`, label: "Takes new boxes", where: label, value: onOff(config.enabled), opens: { view, path: backendEnabledPath(config.id) }, words: `${driver.label} backend`, turns: true }),
+    entry({ key: `backend ${config.id} onlyWhenNamed`, label: "Only when named", where: label, value: onOff(config.onlyWhenNamed === true), opens: { view, path: backendOnlyWhenNamedPath(config.id) }, words: `${driver.label} backend placement explicit named on`, turns: true }),
     entry({ key: `backend ${config.id} label`, label: "Name", where: label, value: config.label ?? label, opens: { view, path: backendLabelPath(config.id) }, labels: ["rename"], words: `${driver.label} backend` }),
   ];
   const fields = driver.fields.filter((field) => !(isMachineDocker(config) && field.key === "host"));

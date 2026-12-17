@@ -206,6 +206,7 @@ export function ProviderInfo({
                 ))}
               </Row>
               <Row label="Usually">{usuallyWords(loaded.profile)}</Row>
+              {loaded.profile.onlyWhenNamed ? <Row label="Placement">Offered only when named</Row> : null}
               <Row label="Status">{statusWords(loaded.profile, now())}</Row>
             </dl>
           </div>

@@ -12,6 +12,7 @@ import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { z } from "zod";
 import { ONLY_THE_USER_RELEASES, ONLY_THE_USER_RELEASES_USERS_MACHINE, BoxError, ChangedHands, OPERATOR, SPARES, USERS_MACHINE_WARNING, describeErrorForAgent, errorForAgent, isAcquiring, usersMachineRefusal, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
 import { kindsSetForAgent } from "../core/backend-kinds.ts";
+import { namedOnlyKindLine } from "../core/only-when-named.ts";
 import { boxFileSum, readStream, settlePart, writePart, type FileSum } from "../core/copy.ts";
 import { SCAN_SCRIPT, draftImage } from "../core/draft.ts";
 import { JOB_DAYS, JOB_ID, newJobId } from "../core/in-box.ts";
@@ -51,7 +52,7 @@ const RUN_TIMEOUT_MAX_S = 60 * 60;
 export const HINTS: Record<BoxErrorCode, string | null> = {
   not_found: "box_list lists this thread's boxes.",
   unknown_kind: "box_list lists the kinds this thread can acquire.",
-  unknown_provider: "box_list ends each kind's line with its providers, in the words \"on\" takes, one or a list. Without \"on\", a box goes to the first provider with room.",
+  unknown_provider: "box_list ends each kind's line with its providers, in the words \"on\" takes, one or a list. Without \"on\", a box goes to the first provider with room, skipping providers offered only when named.",
   invalid_size: "A box fits within the largest size this names. box_list gives each kind's presets and largest custom size, and a provider can hold less than a preset.",
   limit_reached: null,
   no_capacity: null,
@@ -390,7 +391,7 @@ export function offersText(kind: KindView): string {
   const differ = new Set(kind.offers.map((offer) => offer.form)).size > 1;
   return kind.offers
     .map((offer) => {
-      const what = [offer.note ?? (differ && offer.form ? FORM_PLURAL[offer.form] : null), offer.devices ?? null].filter((part): part is string => part !== null).join("; ");
+      const what = [offer.note ?? (differ && offer.form ? FORM_PLURAL[offer.form] : null), offer.onlyWhenNamed ? "only when named" : null, offer.devices ?? null].filter((part): part is string => part !== null).join("; ");
       return what ? `${offer.name} (${what})` : offer.name;
     })
     .join(", ");
@@ -582,7 +583,7 @@ export function acquireParameters(wholeCards: boolean) {
     on: z
       .union([z.string().min(1), z.array(z.string().min(1))])
       .optional()
-      .describe("Where the box goes, from box_list: a provider such as Docker on devpc, or a list of them for the first with room among them. Left out, the box goes to the first with room: the providers kept for this thread's project first, then the shared ones. A provider kept for other projects is refused, and so is a provider for a kind it does not make."),
+      .describe("Where the box goes, from box_list: a provider such as Docker on devpc, or a list of them for the first with room among them. Left out, the box goes to the first with room among providers that are not set to only when named: the providers kept for this thread's project first, then the shared ones. A provider kept for other projects is refused, and so is a provider for a kind it does not make."),
     image: z
       .string()
       .min(1)
@@ -777,11 +778,13 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         lines.push(list.length ? `This thread's boxes:\n${list.map((box) => boxLine(seenByAgent(box))).join("\n")}` : "This thread has no boxes.");
         lines.push(
           kinds.length
-            ? `Kinds:\n${kinds.map((kind) => `- ${kind.id}: ${kind.label}${kind.gpu ? " (GPU)" : ""}. ${kind.description} Sizes: ${kindSizesText(kind)}. ${[adminText(kind), dockerText(kind), kindResizeText(kind), kindSnapshotText(kind)].filter(Boolean).join(" ")} On: ${offersText(kind)}.${placementText(kind)}${devicesText(kind)}${gpuRoomText(kind, kinds)}${gpuPartsText(kind)}${cardReachText(kind)}${imagesText(images, kind.id)}`).join("\n")}`
+            ? `Kinds:\n${kinds.map((kind) => `- ${kind.id}: ${kind.label}${kind.gpu ? " (GPU)" : ""}. ${kind.description} Sizes: ${kindSizesText(kind)}. ${[adminText(kind), dockerText(kind), kindResizeText(kind), kindSnapshotText(kind)].filter(Boolean).join(" ")} On: ${offersText(kind)}.${kind.onlyWhenNamed ? ` ${namedOnlyKindLine(kind.offers.map((offer) => offer.name))}` : ""}${placementText(kind)}${devicesText(kind)}${gpuRoomText(kind, kinds)}${gpuPartsText(kind)}${cardReachText(kind)}${imagesText(images, kind.id)}`).join("\n")}`
             : boxes.noKindsWords(audience, "kinds"),
         );
         const kindsSet = app.kindsSet(audience);
         if (kindsSet.length) lines.push(`Providers that make only some kinds:\n${kindsSet.map((backend) => `- ${kindsSetForAgent(backend.name, backend.kinds)}`).join("\n")}`);
+        const namedOnly = app.onlyWhenNamed?.(audience) ?? [];
+        if (namedOnly.length) lines.push(`Providers offered only when named:\n${namedOnly.map((backend) => `- ${backend.name}`).join("\n")}`);
         if (withheld.length) lines.push(`Kinds you cannot acquire now:\n${withheld.map((kind) => `- ${kind.kind}: ${kind.label}. ${factsOnly(kind.words)}`).join("\n")}`);
         const hints = list.length
           ? ["box_status gives a box's details.", "box_acquire gets another box, at a preset or a custom size."]

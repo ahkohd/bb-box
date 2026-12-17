@@ -246,6 +246,7 @@ export function OfferWords({ offer, ready = offer.ready > 0, reason = null }: { 
   const parts: ReactNode[] = [];
   const form = formWords(offer);
   if (form) parts.push(<span key="form">{form}</span>);
+  if (offer.onlyWhenNamed) parts.push(<span key="only-when-named">only when named</span>);
   if (reason !== null) {
     parts.push(<span key="reason">{reason}</span>);
   } else {
@@ -418,6 +419,7 @@ export function ProviderRow({
   optionRef,
   info,
   unavailable = null,
+  tabIndex,
 }: {
   offer: OfferView;
   /** The kind's other offers, whose names this row's must not repeat. */
@@ -428,6 +430,7 @@ export function ProviderRow({
   optionRef?: (element: HTMLButtonElement | null) => void;
   info?: ReactNode;
   unavailable?: string | null;
+  tabIndex?: number;
 }) {
   const blocked = unavailable !== null;
   return (
@@ -438,7 +441,7 @@ export function ProviderRow({
         role="radio"
         aria-checked={selected}
         aria-disabled={blocked || undefined}
-        tabIndex={selected ? 0 : -1}
+        tabIndex={tabIndex ?? (selected ? 0 : -1)}
         onClick={() => {
           if (!blocked) onClick();
         }}

@@ -97,7 +97,7 @@ which records still stand as written. The current design as a whole is in
 | [089](089-windows-snapshots-on-tart-copy-a-disk-windows-shut-down.md) | Windows snapshots on Tart copy a disk Windows shut down | Accepted; extends 070 to Windows on Tart; fork and Keep wait for a Windows identity reset; image refreshes keep every build a box, snapshot or restore cut short stands on |
 | [090](090-pool-machines-say-whether-they-snapshot.md) | Pool machines say whether they snapshot: home folders where they clone, or an operator's hook | Accepted, unit 1 of 5 built: machines report, and no pool snapshot is taken yet; extends 070 for the SSH host pool |
 | [091](091-a-namespace-machine-with-snapshots-lives-while-its-box-has-a-container.md) | A Namespace machine with snapshots lives while its box has a container | Accepted; extends 082 with a release's scope, and Namespace's keep-alive, empty-machine and Docker outage rules |
-| [092](092-a-backend-can-be-kept-for-bb-projects.md) | A backend can be kept for BB projects | Accepted; extended by 120 for the kinds a backend offers |
+| [092](092-a-backend-can-be-kept-for-bb-projects.md) | A backend can be kept for BB projects | Accepted; extended by 120 for the kinds a backend offers; partly superseded by 135 on backends used only when named |
 | [093](093-each-boat-dev-account-is-a-backend-that-labels-what-it-makes.md) | Each boat.dev account is a backend that labels what it makes | Accepted; follows 087 for boat.dev; extended by 094 for tailnet names too long |
 | [094](094-a-tailnet-name-too-long-is-shortened-with-a-code.md) | A tailnet name too long is shortened with a code | Accepted; extends 087 and 093 |
 | [095](095-namespaces-macs-grant-macos-permissions-through-the-mac-helper.md) | Namespace's Macs grant macOS permissions through the Mac helper, measured per Mac | Accepted; extends 058; [results](095-results.md) |
@@ -139,3 +139,4 @@ which records still stand as written. The current design as a whole is in
 | [132](132-the-ios-image-build-installs-bbs-app-itself.md) | The iOS image build installs BB's app itself | Accepted; extends 049 and 063 |
 | [133](133-simulator-preferences-shmem-is-shared-with-the-developer-group.md) | Simulator preferences shared memory is shared with the developer group | Accepted; extends 064 |
 | [134](134-low-free-swap-holds-a-proxmox-start-only-with-another-sign-of-pressure.md) | Low free swap holds a Proxmox start only with another sign of pressure | Accepted; partly supersedes 106 |
+| [135](135-a-backend-can-be-offered-only-when-named.md) | A backend can be offered only when named | Accepted; extends 092 and 120; partly supersedes 092 on backends used only when named |

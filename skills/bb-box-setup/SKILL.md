@@ -112,7 +112,7 @@ reference file here. Read it when a step fails or the person asks why.
 | Command | What it changes |
 | --- | --- |
 | `bb box backend add <type> [--id <name>]` | A new backend, on unless `--off` |
-| `bb box backend set <id>` | A backend's fields, secrets, switch, name, warm boxes, the projects it is kept for and the kinds it offers |
+| `bb box backend set <id>` | A backend's fields, secrets, switch, name, warm boxes, the projects it is kept for, whether it is offered only when named and the kinds it offers |
 | `bb box backend remove <id> --yes` | Removes a backend, with its secrets. Refused while it has boxes |
 | `bb box backend host add\|set\|remove <id> <host>` | The hosts of a backend that has them, such as Tart's Macs |
 | `bb box kind set <kind>` | A kind's switch, sizes, default size, largest size and spares, or makes it the default kind |
@@ -145,6 +145,11 @@ They take these options:
   refused, with the kinds it can. Ask which kinds first: it is the person's
   choice. `bb box kind set <kind> --off` is different: it stops every
   backend offering the kind.
+- `--only-when-named` keeps a backend out of unnamed acquires, spares, warm
+  boxes, on-demand desktops and fallbacks, even for projects it is kept
+  for. Acquires that name it in `on` (or `--on`) still use it, within its
+  `projects` list if set. `--no-only-when-named` turns it back off.
+  Existing spares on it are released, and warm counts stay saved, unused.
 - `--check` saves nothing. It says what would change, lists the problems
   and runs the backend's checks.
 - `--revision n` saves only while the configuration is at revision `n`.

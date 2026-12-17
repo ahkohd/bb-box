@@ -29,6 +29,7 @@ import { readableState } from "./monitor.ts";
 import { BoxError, Boxes, SPARES, forgetRefusal, ownedByThread, type BoxRecord, type ThreadAnswer , type ResizeAnswer } from "../core/boxes.ts";
 import { EVERYONE, reservedChecks, threadAudience, type Audience } from "../core/reserved.ts";
 import { kindsSetChecks, withKindsSet, type BackendKinds } from "../core/backend-kinds.ts";
+import { onlyWhenNamedChecks, withOnlyWhenNamed, type NamedOnlyBackend } from "../core/only-when-named.ts";
 import type { ProjectChoice } from "./config-edits.ts";
 import type { SizeRequest } from "../core/sizes.ts";
 import { boxFiles as boxFilesOf } from "../core/box-files.ts";
@@ -269,6 +270,7 @@ export interface BbBox {
   /** With each kind's sizes from bb-box's settings. */
   kinds(audience?: Audience): Promise<KindView[]>;
   kindsSet(audience?: Audience): readonly (BackendKinds & { readonly name: string })[];
+  onlyWhenNamed?(audience?: Audience): readonly (NamedOnlyBackend & { readonly name: string })[];
   /** The projects' images a box can choose (049), marked as `project`'s or not, with their projects' names and builds. */
   imageOptions(project: string | null): Promise<ImageOptionView[]>;
   backendViews(): BackendView[];
@@ -1674,16 +1676,23 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
           .filter((backend) => boxes.serves(backend.id, audience))
           .map((backend) => ({ id: backend.id, label: backend.label, kinds: backends.chosenKinds(backend.id), name: providerName({ label: backends.driverLabel(backend.id), hosts: backend.hosts ?? [], id: backend.id }) })),
       ),
+    onlyWhenNamed: (audience = EVERYONE) =>
+      withOnlyWhenNamed(
+        backends
+          .on()
+          .filter((backend) => boxes.serves(backend.id, audience))
+          .map((backend) => ({ id: backend.id, label: backend.label, onlyWhenNamed: backends.onlyWhenNamed(backend.id), name: providerName({ label: backends.driverLabel(backend.id), hosts: backend.hosts ?? [], id: backend.id }) })),
+      ),
     kinds: async (audience = EVERYONE) => {
       const config = await general();
       const offered = boxes.offers(audience);
-      return kindViews(offered, config.sizes, await boxes.spareCounts(), config.spares, await boxes.typicalReady(), await boxes.spareReadyByBackend(), (id) => backends.driverLabel(id), await gpuRooms(offered), boxes.sharedHostsByKind(), config.gpuWhenNotAsked);
+      return kindViews(offered, config.sizes, await boxes.spareCounts(), config.spares, await boxes.typicalReady(), await boxes.spareReadyByBackend(), (id) => backends.driverLabel(id), await gpuRooms(offered), boxes.sharedHostsByKind(), config.gpuWhenNotAsked, (id) => backends.onlyWhenNamed(id));
     },
     async providerProfile(backendId, signal) {
       const status = backends.statuses().find((candidate) => candidate.id === backendId);
       if (!status) throw new Error(`No provider has the ID ${backendId}.`);
       const config = await general();
-      const views = kindViews(backends.kinds(), config.sizes, await boxes.spareCounts(), config.spares, await boxes.typicalReady(), await boxes.spareReadyByBackend(), (id) => backends.driverLabel(id));
+      const views = kindViews(backends.kinds(), config.sizes, await boxes.spareCounts(), config.spares, await boxes.typicalReady(), await boxes.spareReadyByBackend(), (id) => backends.driverLabel(id), {}, {}, {}, (id) => backends.onlyWhenNamed(id));
       const offers = views.flatMap((kind) => kind.offers.filter((offer) => offer.backend === backendId).map((offer) => ({ kind, offer })));
       const first = offers[0];
       const built = backends.get(backendId);
@@ -1695,6 +1704,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         name: first?.offer.name ?? providerName({ label: backends.driverLabel(backendId), hosts, id: backendId }),
         technology: drivers.find((driver) => driver.type === status.type)?.description ?? status.label,
         nature: status.nature,
+        ...((first ? first.offer.onlyWhenNamed : backends.onlyWhenNamed(backendId)) ? { onlyWhenNamed: true } : {}),
         hosts,
         hostOs: built?.hostOs ?? first?.offer.hostOs ?? null,
         // The GPU desktop is named as box_list names it, so two Linux desktops read apart.
@@ -1789,6 +1799,20 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         const existing = await listProjects().then((projects) => new Map(projects.map((project) => [project.id, project.name])), () => null);
         const checks = reservedChecks(kept, existing, audience);
         sections.push({ title: "Projects", report: { ok: true, summary: "The backends kept for certain projects, which only those projects' threads see.", checks, notes: [] } });
+      }
+      const namedOnly = onlyWhenNamedChecks(
+        configuration.document.backends
+          .filter((backend) => boxes.serves(backend.id, audience))
+          .map((backend) => ({
+            id: backend.id,
+            label: `${backends.statuses().find((status) => status.id === backend.id)?.label ?? backend.id} (${backend.id})`,
+            onlyWhenNamed: backend.onlyWhenNamed === true,
+            ...(backend.kinds ? { kinds: backend.kinds } : {}),
+            ...(backend.warm ? { warm: backend.warm } : {}),
+          })),
+      );
+      if (namedOnly.length) {
+        sections.push({ title: "Only when named", report: { ok: true, summary: "The backends offered only to acquires that name them.", checks: namedOnly, notes: [] } });
       }
       const offers = offerChecks(backends.kinds());
       const kindsSet = kindsSetChecks(configuration.document.backends.filter((backend) => boxes.serves(backend.id, audience)).map((backend) => ({ id: backend.id, label: `${backends.statuses().find((status) => status.id === backend.id)?.label ?? backend.id} (${backend.id})`, kinds: backend.kinds ?? [], ...(backend.warm ? { warm: backend.warm } : {}) })));

@@ -34,6 +34,7 @@ export interface BackendEdit extends FieldEdits {
   readonly label?: string | null;
   readonly warm?: readonly (readonly [string, number])[];
   readonly projects?: readonly string[];
+  readonly onlyWhenNamed?: boolean;
 }
 
 export interface ProjectChoice {
@@ -72,6 +73,13 @@ function sameProjects(a: readonly string[], b: readonly string[]): boolean {
 function withProjects(backend: BackendConfig, projects: readonly string[]): BackendConfig {
   const { projects: _before, ...rest } = backend;
   return projects.length ? { ...rest, projects } : rest;
+}
+
+function onlyWhenNamedChange(backend: BackendConfig, onlyWhenNamed: boolean | undefined, path: string): { readonly backend: BackendConfig; readonly changes: Change[] } {
+  const before = backend.onlyWhenNamed === true;
+  if (onlyWhenNamed === undefined || before === onlyWhenNamed) return { backend, changes: [] };
+  const { onlyWhenNamed: _before, ...rest } = backend;
+  return { backend: onlyWhenNamed ? { ...rest, onlyWhenNamed: true } : rest, changes: [{ path: `${path}.onlyWhenNamed`, words: onlyWhenNamed ? "off → on" : "on → off" }] };
 }
 
 export const KINDS_FIELD = "kinds";
@@ -354,10 +362,11 @@ export function addBackend(document: ConfigDocument, drivers: readonly DriverSha
   const label = edit.label?.trim();
   const projects = projectsChange(base, edit.projects, path);
   const kinds = kindsChange(withProjects(withoutEmpty({ ...base, ...(label ? { label } : {}), fields: fields.fields, warm: warm.warm }, "warm"), projects.projects), asked.kinds, path);
-  const backend = kinds.backend;
+  const named = onlyWhenNamedChange(kinds.backend, edit.onlyWhenNamed, path);
+  const backend = named.backend;
   return {
     document: { ...document, backends: [...document.backends, backend] },
-    changes: [{ path, words: `added, ${backend.enabled ? "on" : "off"}` }, ...fields.changes, ...warm.changes, ...projects.changes, ...kinds.changes],
+    changes: [{ path, words: `added, ${backend.enabled ? "on" : "off"}` }, ...fields.changes, ...warm.changes, ...projects.changes, ...kinds.changes, ...named.changes],
   };
 }
 
@@ -383,7 +392,8 @@ export function setBackend(document: ConfigDocument, drivers: readonly DriverSha
   const { label: _dropped, ...rest } = backend;
   const projects = projectsChange(backend, edit.projects, path);
   const kinds = kindsChange(withProjects(withoutEmpty({ ...rest, ...(label ? { label } : {}), enabled, fields: fields.fields, warm: warm.warm }, "warm"), projects.projects), asked.kinds, path);
-  return { document: withBackend(document, kinds.backend), changes: [...changes, ...fields.changes, ...warm.changes, ...projects.changes, ...kinds.changes] };
+  const named = onlyWhenNamedChange(kinds.backend, edit.onlyWhenNamed, path);
+  return { document: withBackend(document, named.backend), changes: [...changes, ...fields.changes, ...warm.changes, ...projects.changes, ...kinds.changes, ...named.changes] };
 }
 
 export function removeBackend(document: ConfigDocument, ref: string): Edited {

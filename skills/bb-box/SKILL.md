@@ -57,6 +57,15 @@ other kinds: the next provider in order makes those, even for a project
 the first is kept for. `on` that names one for a kind it does not make is
 refused, and so is a fork of such a kind there.
 
+A provider may be set to only when named. `box_list` marks such a provider
+`(only when named)` and lists it under "Providers offered only when named".
+An acquire without `on` skips it, even when it is kept for the thread's
+project or when other providers are full. It holds no spares or warm boxes.
+When every provider of a kind is only when named, `box_list` states that
+the kind is offered only by naming a backend, and an acquire without `on`
+is refused with `unknown_provider`. Naming it in `on` reaches it, subject
+to any projects list the user set on it.
+
 - A kind's providers say what their boxes are, in brackets after each
   name, where that differs: VMs, containers, or an SSH host pool's
   physical machines, each lent whole with its own cores, memory and, on a

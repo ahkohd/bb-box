@@ -57,6 +57,8 @@ A secret, such as a password or an API token, never shows its value. Its field s
 
 A backend with NVIDIA cards, Proxmox LXC or Docker, has a GPUs section: boxes per card, whole cards, and the GPU memory a new box needs, then the list of its cards and the boxes on each. Whole cards is a switch, and saves at once; the rest waits for **Save**. These set limits and defaults only, and a lower limit stops nothing that runs. See [GPU boxes](gpu-boxes.md#settings).
 
+Only when named keeps a backend out of unnamed acquires, spares, warm boxes, on-demand desktops and fallbacks. Turn it on when a backend holds scarce machines that should only be used when named explicitly, such as a pool of physical Macs booked outside BB Box. It saves at once. See [backends offered only when named](#backends-offered-only-when-named).
+
 Projects lists your BB projects, each with a switch. While none is on, every project uses the backend, as a new backend does. Turn on the projects a backend is for, such as a work account billed to your employer or a server bought for one project, to keep it for them. Each switch saves at once. See [backends kept for projects](#backends-kept-for-projects).
 
 Kinds lists the kinds the backend can make, each with a switch. While every switch is on, it offers every kind it can, as a new backend does. Turn a kind off to have the next backend in the list make it instead, such as a paid cloud account kept for Macs while Linux comes from your own server. The last kind left on stays on: turn the backend off instead. Each switch saves at once. See [the kinds a backend offers](#the-kinds-a-backend-offers).
@@ -105,6 +107,17 @@ bb box backend set namespace:a --unset kinds
 ```
 
 A kind the backend cannot make is refused, with the kinds it can. `bb box backend list`, `bb box kinds` and `bb box doctor` show the list, such as "namespace:a offers macos, macos-desktop, ios (set in its kinds field)". In a thread, they show only backends that serve its project.
+
+### Backends offered only when named
+
+Turn on **Only when named** on a backend's page, or run `bb box backend set <id> --only-when-named`, when a backend should only serve acquires that name it in `on` (or `--on`). Clear it with `--no-only-when-named`.
+
+- Unnamed acquires never pick it, even when it is kept for the thread's project in Projects, and even when every other backend is full or refuses.
+- Shared iOS and macOS slots, on-demand desktops and the New box thread-machine provider skip it unless named (New box takes no backend name, so it always skips it).
+- Spares (for kinds and for projects' images) and warm boxes are not kept on it. Existing spares are released at the next upkeep; warm counts stay saved, unused, until you turn the switch off.
+- Acquires that name it still use it, within its Projects list if set. Unlike Projects, Only when named does not shut out threads of other projects that name it.
+- Existing boxes stay working and can still grow, be restored onto a new guest, be forked, host child threads and be transferred (still subject to Projects and Kinds).
+- `bb box kinds` and `box_list` mark the backend `(only when named)`, and list any kind offered only by such backends as offered only by naming a backend. `bb box doctor` reports each such backend and any paused warm counts.
 
 ### Adding a backend
 
@@ -190,6 +203,6 @@ If someone saves the settings while you are changing a form, BB Box reloads the 
 
 ## From the command line
 
-You can see and change the same settings from a terminal. `bb box backend add`, `bb box backend set` and `bb box backend remove` change a backend, and `bb box backend set <id> --projects "Work, Client"` keeps one for projects by name, or for every project again with `--projects ""`. `bb box backend set <id> --field kinds=macos,ios` sets the kinds it offers, and `--unset kinds` gives it every kind again. `bb box kind set` a kind, and `bb box option set` the options under Options. Each makes one checked save, as the page does: it is refused for the same reasons, and it says what it changed and how the backend's checks went. `bb box config show` prints the whole configuration, and `bb box config apply` saves a whole file. `bb box doctor` runs every health check. See the [command-line reference](../reference/cli.md) and [health checks](../reference/checks.md).
+You can see and change the same settings from a terminal. `bb box backend add`, `bb box backend set` and `bb box backend remove` change a backend, and `bb box backend set <id> --projects "Work, Client"` keeps one for projects by name, or for every project again with `--projects ""`. `bb box backend set <id> --field kinds=macos,ios` sets the kinds it offers, and `--unset kinds` gives it every kind again. `bb box backend set <id> --only-when-named` keeps unnamed acquires, spares, warm boxes and fallbacks off it, and `--no-only-when-named` turns that back off. `bb box kind set` a kind, and `bb box option set` the options under Options. Each makes one checked save, as the page does: it is refused for the same reasons, and it says what it changed and how the backend's checks went. `bb box config show` prints the whole configuration, and `bb box config apply` saves a whole file. `bb box doctor` runs every health check. See the [command-line reference](../reference/cli.md) and [health checks](../reference/checks.md).
 
 To have an agent set bb-box up for you, ask it in a thread, such as "set up Docker boxes here". bb-box gives agents the `bb-box-setup` skill, which says what to ask you, which scripts to run where, how to take a secret from you without seeing it, and how to prove it worked with a first box.
