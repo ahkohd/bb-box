@@ -1692,7 +1692,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       const status = backends.statuses().find((candidate) => candidate.id === backendId);
       if (!status) throw new Error(`No provider has the ID ${backendId}.`);
       const config = await general();
-      const views = kindViews(backends.kinds(), config.sizes, await boxes.spareCounts(), config.spares, await boxes.typicalReady(), await boxes.spareReadyByBackend(), (id) => backends.driverLabel(id));
+      const views = kindViews(backends.kinds(), config.sizes, await boxes.spareCounts(), config.spares, await boxes.typicalReady(), await boxes.spareReadyByBackend(), (id) => backends.driverLabel(id), {}, {}, {}, (id) => backends.onlyWhenNamed(id));
       const offers = views.flatMap((kind) => kind.offers.filter((offer) => offer.backend === backendId).map((offer) => ({ kind, offer })));
       const first = offers[0];
       const built = backends.get(backendId);
@@ -1704,6 +1704,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         name: first?.offer.name ?? providerName({ label: backends.driverLabel(backendId), hosts, id: backendId }),
         technology: drivers.find((driver) => driver.type === status.type)?.description ?? status.label,
         nature: status.nature,
+        ...(first?.offer.onlyWhenNamed || backends.onlyWhenNamed(backendId) ? { onlyWhenNamed: true } : {}),
         hosts,
         hostOs: built?.hostOs ?? first?.offer.hostOs ?? null,
         // The GPU desktop is named as box_list names it, so two Linux desktops read apart.

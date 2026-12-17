@@ -106,6 +106,8 @@ bb box backend set namespace:a --field kinds=macos,macos-desktop,ios
 bb box backend set namespace:a --unset kinds
 ```
 
+A kind the backend cannot make is refused, with the kinds it can. `bb box backend list`, `bb box kinds` and `bb box doctor` show the list, such as "namespace:a offers macos, macos-desktop, ios (set in its kinds field)". In a thread, they show only backends that serve its project.
+
 ### Backends offered only when named
 
 Turn on **Only when named** on a backend's page, or run `bb box backend set <id> --only-when-named`, when a backend should only serve acquires that name it in `on` (or `--on`). Clear it with `--no-only-when-named`.
@@ -116,8 +118,6 @@ Turn on **Only when named** on a backend's page, or run `bb box backend set <id>
 - Acquires that name it still use it, within its Projects list if set. Unlike Projects, Only when named does not shut out threads of other projects that name it.
 - Existing boxes stay working and can still grow, be restored onto a new guest, be forked, host child threads and be transferred (still subject to Projects and Kinds).
 - `bb box kinds` and `box_list` mark the backend `(only when named)`, and list any kind offered only by such backends as offered only by naming a backend. `bb box doctor` reports each such backend and any paused warm counts.
-
-A kind the backend cannot make is refused, with the kinds it can. `bb box backend list`, `bb box kinds` and `bb box doctor` show the list, such as "namespace:a offers macos, macos-desktop, ios (set in its kinds field)". In a thread, they show only backends that serve its project.
 
 ### Adding a backend
 

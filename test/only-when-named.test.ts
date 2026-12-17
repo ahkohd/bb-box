@@ -302,3 +302,32 @@ test("onlyWhenNamedChecks reports placement and paused warm counts", () => {
   const refusal = namedOnlyRefusal("macos", ["Fake host on pool-1"]);
   assert.equal(factsOnly(refusal.agent), refusal.agent);
 });
+
+test("spare upkeep skips a kind offered only by onlyWhenNamed backends without recording a shortfall and spareChecks states the fact", async () => {
+  const { boxes, state } = world([
+    { id: "fake:pool-1", hosts: ["pool-1"], kinds: [MACOS_KIND], onlyWhenNamed: true },
+  ]);
+  state.general = { ...state.general, spares: { macos: 1 } };
+
+  await boxes.keepSpares();
+  assert.equal((await boxes.list(SPARES)).length, 0);
+
+  const checks = await boxes.spareChecks();
+  assert.equal(checks.length, 1);
+  assert.equal(checks[0]!.id, "spares.macos");
+  assert.equal(checks[0]!.status, "ok");
+  assert.equal(checks[0]!.fix, null);
+  assert.equal(checks[0]!.detail, "No spare macos box is kept because its backend is offered only when named.");
+  assert.equal(factsOnly(checks[0]!.detail), checks[0]!.detail);
+
+  const two = world([
+    { id: "fake:pool-1", hosts: ["pool-1"], kinds: [MACOS_KIND], onlyWhenNamed: true },
+    { id: "fake:pool-2", hosts: ["pool-2"], kinds: [MACOS_KIND], onlyWhenNamed: true },
+  ]);
+  two.state.general = { ...two.state.general, spares: { macos: 1 } };
+  await two.boxes.keepSpares();
+  const twoChecks = await two.boxes.spareChecks();
+  assert.equal(twoChecks[0]!.status, "ok");
+  assert.equal(twoChecks[0]!.fix, null);
+  assert.equal(twoChecks[0]!.detail, "No spare macos box is kept because its backends are offered only when named.");
+});

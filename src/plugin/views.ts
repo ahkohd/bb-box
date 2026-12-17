@@ -476,6 +476,7 @@ export interface ProviderProfile {
   /** The driver's description: what the technology is. */
   readonly technology: string;
   readonly nature: "virtual" | "real";
+  readonly onlyWhenNamed?: boolean;
   readonly hosts: readonly string[];
   /** What the machine its boxes run on runs, or null until known. */
   readonly hostOs: GuestOs | null;

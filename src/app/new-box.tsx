@@ -824,7 +824,7 @@ export function NewBox({
                   className={rowClass(onOffer === null)}
                 >
                   <span className="block text-xs text-foreground">First with room</span>
-                  <span className="mt-0.5 block text-2xs text-muted-foreground">{autoTakers.length === 0 ? "None below can take it now" : autoTakers.length < takers.length ? `${autoTakers.length} of the ${takers.length} below; only-when-named skipped` : autoTakers.length === 1 ? "The one below" : `Any of the ${autoTakers.length} below, in order`}</span>
+                  <span className="mt-0.5 block text-2xs text-muted-foreground">{autoTakers.length === 0 ? "None below can take it now" : autoTakers.length < takers.length ? `${autoTakers.length} of the ${takers.length} below; offered only when named, not counted` : autoTakers.length === 1 ? "The one below" : `Any of the ${autoTakers.length} below, in order`}</span>
                 </button>
               ) : null}
               {shown.map((offer, index) => (

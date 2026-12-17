@@ -27,6 +27,8 @@ import type { MachineAccessProblem, MachineSetup } from "../src/plugin/setup-off
 import type { ImagesStatus } from "../src/plugin/contract.ts";
 import type { SettingsCards } from "../src/plugin/gpu-settings.ts";
 import { buildPlace, roughly } from "../src/app/first-run.tsx";
+import { OfferWords } from "../src/app/box-form.tsx";
+import { ProviderInfo } from "../src/app/provider-profile.tsx";
 import { boxTitleBadges, fitTitle, forgetLive, isArm64Badge, lacksDocker, Meta, useLive } from "../src/app/common.tsx";
 import { BoxLine, DEVICE_PASTE_FIELD_WORDS, DesktopSession, HIGH_RESOLUTION_WORDS, PASTE_CHORD_DELAY_MS, SETTLE_MS, WINDOWS_HIGH_RESOLUTION_WORDS, forgetInsecurePageNote, forgetStreams, forgetThreadTitles, streamChoiceKey, threadGroupHeading } from "../src/app/desktop.tsx";
 import { rgbaPng } from "../src/core/png.ts";
@@ -8379,17 +8381,83 @@ test("New box keeps First with room selected when every ordinary provider is ful
   fireEvent.click(within(list).getByRole("radio", { name: /^SSH host pool/ }));
   fireEvent.click(screen.getByRole("button", { name: "Create box" }));
   await waitFor(() => expect(chosen.changes.filter((change) => change.startsWith("acquire"))).toEqual(["acquire macos on ssh-pool"]));
-  cleanup();
+});
 
-  const sole: KindView = { ...macos, offers: [pool], forms: ["Physical"], onlyWhenNamed: true };
-  const single = server([], { kinds: [sole] });
-  const third = panel(single.handlers);
-  await third.findByText("No boxes yet");
-  fireEvent.click(third.getByRole("button", { name: "New box" }));
-  await screen.findByRole("radiogroup", { name: "Provider" });
-  expect(screen.queryByRole("radio", { name: /^First with room/ })).toBeNull();
+test("New box hides First with room when every offer is offered only when named (#1661)", async () => {
+  const poolA = { ...POOLED.offers[1]!, backend: "ssh-pool:a", name: "SSH host pool (a)", onlyWhenNamed: true, free: 1 };
+  const poolB = { ...POOLED.offers[1]!, backend: "ssh-pool:b", name: "SSH host pool (b)", onlyWhenNamed: true, free: 1 };
+  const macos: KindView = { ...KINDS[0]!, id: "macos", label: "macOS", os: "macos", arch: "arm64", offers: [poolA, poolB], forms: ["Physical"], onlyWhenNamed: true };
+  const { handlers, changes } = server([], { kinds: [macos] });
+  const slot = panel(handlers);
+  await slot.findByText("No boxes yet");
+  fireEvent.click(slot.getByRole("button", { name: "New box" }));
+  const providers = await screen.findByRole("radiogroup", { name: "Provider" });
+  expect(within(providers).queryByRole("radio", { name: /^First with room/ })).toBeNull();
+  expect(within(providers).getAllByRole("radio").map((option) => option.getAttribute("aria-checked"))).toEqual(["true", "false"]);
   fireEvent.click(screen.getByRole("button", { name: "Create box" }));
-  await waitFor(() => expect(single.changes.filter((change) => change.startsWith("acquire"))).toEqual(["acquire macos on ssh-pool"]));
+  await waitFor(() => expect(changes.filter((change) => change.startsWith("acquire"))).toEqual(["acquire macos on ssh-pool:a"]));
+});
+
+test("New box sends on for a single only-when-named offer (#1661)", async () => {
+  const pool = { ...POOLED.offers[1]!, backend: "ssh-pool", name: "SSH host pool", onlyWhenNamed: true, free: 1 };
+  const sole: KindView = { ...KINDS[0]!, id: "macos", label: "macOS", os: "macos", arch: "arm64", offers: [pool], forms: ["Physical"], onlyWhenNamed: true };
+  const { handlers, changes } = server([], { kinds: [sole] });
+  const slot = panel(handlers);
+  await slot.findByText("No boxes yet");
+  fireEvent.click(slot.getByRole("button", { name: "New box" }));
+  await screen.findByRole("radiogroup", { name: "Provider" });
+  fireEvent.click(screen.getByRole("button", { name: "Create box" }));
+  await waitFor(() => expect(changes.filter((change) => change.startsWith("acquire"))).toEqual(["acquire macos on ssh-pool"]));
+});
+
+test("New box drops only-when-named providers from the filtered First with room list (#1661)", async () => {
+  const mixed: KindView = {
+    ...KINDS[0]!,
+    admin: null,
+    forms: ["LXC", "VM", "Physical"],
+    offers: [
+      KINDS[0]!.offers[0]!,
+      { backend: "tart", name: "Tart on mac-1", type: "tart", label: "Tart", hosts: ["mac-1"], form: "VM", ready: 0, free: null, admin: true, resizable: false, typicalReadyMs: null, docker: true, hostOs: "macos", gpuRoom: null },
+      { backend: "ssh-pool", name: "SSH host pool", type: "ssh-pool", label: "SSH host pool", hosts: [], form: "Physical", ready: 0, free: 1, admin: false, resizable: false, typicalReadyMs: null, docker: false, hostOs: "macos", gpuRoom: null, onlyWhenNamed: true },
+    ],
+  };
+  const { handlers, changes } = server([], { kinds: [mixed, KINDS[1]!] });
+  const slot = panel(handlers);
+  await slot.findByText("No boxes yet");
+  fireEvent.click(slot.getByRole("button", { name: "New box" }));
+  await screen.findByRole("radiogroup", { name: "Provider" });
+  await choose("Runs on", "a Mac");
+  fireEvent.click(screen.getByRole("button", { name: "Create box" }));
+  await waitFor(() => expect(changes.filter((change) => change.startsWith("acquire"))).toEqual(["acquire linux on tart"]));
+});
+
+test("New box shows N of M below wording when some providers with room are offered only when named (#1661)", async () => {
+  const ordinary = { ...KINDS[0]!.offers[0]!, backend: "tart", name: "Tart on mac-1", type: "tart", label: "Tart", hosts: ["mac-1"], form: "VM" as const, typicalReadyMs: null };
+  const pool = { ...POOLED.offers[1]!, backend: "ssh-pool", name: "SSH host pool", onlyWhenNamed: true, free: 1 };
+  const macos: KindView = { ...KINDS[0]!, id: "macos", label: "macOS", os: "macos", arch: "arm64", offers: [ordinary, pool], forms: ["VM", "Physical"] };
+  const { handlers } = server([], { kinds: [macos] });
+  const slot = panel(handlers);
+  await slot.findByText("No boxes yet");
+  fireEvent.click(slot.getByRole("button", { name: "New box" }));
+  const providers = await screen.findByRole("radiogroup", { name: "Provider" });
+  expect(within(providers).getByRole("radio", { name: /^First with room/ }).textContent).toBe("First with room1 of the 2 below; offered only when named, not counted");
+});
+
+test("OfferWords labels an only-when-named offer as only when named (#1661)", () => {
+  const ordinary = { ...POOLED.offers[1]!, backend: "ssh-pool", name: "SSH host pool", free: 1 };
+  const namedOnly = { ...ordinary, onlyWhenNamed: true };
+  const { rerender, container } = render(<OfferWords offer={namedOnly} />);
+  expect(container.textContent).toContain("only when named");
+  rerender(<OfferWords offer={ordinary} />);
+  expect(container.textContent).not.toContain("only when named");
+});
+
+test("ProviderInfo popover shows Placement when a provider is offered only when named (#1661)", async () => {
+  const offer = { ...POOLED.offers[1]!, backend: "ssh-pool", name: "SSH host pool", onlyWhenNamed: true, free: 1 };
+  const profile: ProviderProfile = { backend: "ssh-pool", name: "SSH host pool", technology: "SSH host pool", nature: "real", onlyWhenNamed: true, hosts: ["pool-1"], hostOs: "macos", makes: [], boxes: 0, room: null, status: { state: "active", problem: null, ok: true, summary: null, checkedAt: null } };
+  render(<ProviderInfo offer={offer} loaded={{ profile, error: null, loading: false }} load={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "About SSH host pool" }));
+  expect(await screen.findByText("Offered only when named")).toBeTruthy();
 });
 
 test("the providers are checked at the size chosen, again after it changes: a cloud that refuses the default size takes another", async () => {

@@ -2564,6 +2564,11 @@ export class Boxes {
         continue;
       }
       const now = counts[kind] ?? { ready: 0, making: 0 };
+      if (offers.every((offer) => this.onlyWhenNamed(offer.backend.id))) {
+        const noun = offers.length === 1 ? "backend is" : "backends are";
+        checks.push({ id: `spares.${kind}`, name, status: "ok", detail: `No spare ${kind} box is kept because its ${noun} offered only when named.`, fix: null });
+        continue;
+      }
       const keeps = `${PRODUCT} keeps ${wanted} spare ${kind} ${wanted === 1 ? "box" : "boxes"}: ${now.ready} ready, ${now.making} being made. ${cost}`;
       const shortfall = this.#spareShortfalls.get(kind);
       if (shortfall && now.ready + now.making < wanted) {
@@ -2746,6 +2751,12 @@ export class Boxes {
     }
     for (const kind of [...this.#spareShortfalls.keys()]) if (!general.spares[kind]) this.#spareShortfalls.delete(kind);
     for (const [kind, wanted] of Object.entries(general.spares)) {
+      const offersOfKind = this.#deps.backends.kinds().filter((offer) => offer.kind.id === kind);
+      if (offersOfKind.length > 0 && offersOfKind.every((offer) => this.onlyWhenNamed(offer.backend.id))) {
+        this.#spareShortfalls.delete(kind);
+        this.#spareSettleFailedAt.delete(kind);
+        continue;
+      }
       const settleFailedAt = this.#spareSettleFailedAt.get(kind);
       if (settleFailedAt !== undefined && this.#now() - settleFailedAt < SPARE_SETTLE_RETRY_MS) continue;
       this.#spareSettleFailedAt.delete(kind);
