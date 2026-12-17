@@ -8350,6 +8350,48 @@ test("a provider that cannot take the box now is greyed, after the ones that can
   await waitFor(() => expect(changes.filter((change) => change.startsWith("acquire"))).toEqual(["acquire linux"]));
 });
 
+test("New box keeps First with room selected when every ordinary provider is full and an only-when-named provider has room (#1661)", async () => {
+  const ordinary = { ...KINDS[0]!.offers[0]!, backend: "tart", name: "Tart on mac-1", type: "tart", label: "Tart", hosts: ["mac-1"], form: "VM" as const, typicalReadyMs: null };
+  const pool = { ...POOLED.offers[1]!, backend: "ssh-pool", name: "SSH host pool", onlyWhenNamed: true, free: 1 };
+  const macos: KindView = { ...KINDS[0]!, id: "macos", label: "macOS", os: "macos", arch: "arm64", offers: [ordinary, pool], forms: ["VM", "Physical"] };
+  const { handlers, changes } = server([], { kinds: [macos], rooms: { tart: "Tart on mac-1 has no room" } });
+  const slot = panel(handlers);
+  await slot.findByText("No boxes yet");
+  fireEvent.click(slot.getByRole("button", { name: "New box" }));
+  const providers = await screen.findByRole("radiogroup", { name: "Provider" });
+  await waitFor(() =>
+    expect(within(providers).getAllByRole("radio").map((option) => `${option.textContent}:${option.getAttribute("aria-checked")}`)).toEqual([
+      "First with roomNone below can take it now:true",
+      "SSH host poolPhysical · only when named · 1 free:false",
+      "mac-1VM · Tart on mac-1 has no room:false",
+    ]),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Create box" }));
+  await waitFor(() => expect(changes.filter((change) => change.startsWith("acquire"))).toEqual(["acquire macos"]));
+  cleanup();
+
+  const chosen = server([], { kinds: [macos], rooms: { tart: "Tart on mac-1 has no room" } });
+  const second = panel(chosen.handlers);
+  await second.findByText("No boxes yet");
+  fireEvent.click(second.getByRole("button", { name: "New box" }));
+  const list = await screen.findByRole("radiogroup", { name: "Provider" });
+  await waitFor(() => expect(within(list).getByRole("radio", { name: /^First with room/ }).getAttribute("aria-checked")).toBe("true"));
+  fireEvent.click(within(list).getByRole("radio", { name: /^SSH host pool/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Create box" }));
+  await waitFor(() => expect(chosen.changes.filter((change) => change.startsWith("acquire"))).toEqual(["acquire macos on ssh-pool"]));
+  cleanup();
+
+  const sole: KindView = { ...macos, offers: [pool], forms: ["Physical"], onlyWhenNamed: true };
+  const single = server([], { kinds: [sole] });
+  const third = panel(single.handlers);
+  await third.findByText("No boxes yet");
+  fireEvent.click(third.getByRole("button", { name: "New box" }));
+  await screen.findByRole("radiogroup", { name: "Provider" });
+  expect(screen.queryByRole("radio", { name: /^First with room/ })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Create box" }));
+  await waitFor(() => expect(single.changes.filter((change) => change.startsWith("acquire"))).toEqual(["acquire macos on ssh-pool"]));
+});
+
 test("the providers are checked at the size chosen, again after it changes: a cloud that refuses the default size takes another", async () => {
   const cloud = { ...KINDS[0]!.offers[0]!, backend: "namespace", name: "Namespace", type: "namespace", label: "Namespace", hosts: [], form: "VM" as const, typicalReadyMs: null };
   const two: KindView = { ...KINDS[0]!, offers: [KINDS[0]!.offers[0]!, cloud], forms: ["LXC", "VM"] };

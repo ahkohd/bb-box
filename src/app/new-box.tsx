@@ -394,7 +394,7 @@ export function NewBox({
   const autoTakers = takers.filter((offer) => !offer.onlyWhenNamed);
   // One offer is no choice: its row stands alone, checked, and nothing goes as `on` (044's first with room is that one).
   const choiceless = offers.length <= 1;
-  const allowAuto = !choiceless && shown.some((offer) => !offer.onlyWhenNamed) && (autoTakers.length > 0 || takers.length === 0);
+  const allowAuto = !choiceless && shown.some((offer) => !offer.onlyWhenNamed);
   const onOffer = choiceless ? (shown[0] ?? null) : (takers.find((offer) => offer.backend === on) ?? (allowAuto ? null : (takers[0] ?? null)));
   const gpuPreview = onOffer ? [onOffer] : filtered.filter((offer) => blockedWhy(offer) === null);
   const presets = kind?.presets ?? [];
