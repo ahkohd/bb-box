@@ -77,8 +77,12 @@ export function newBoxProvider(deps: NewBoxDeps): PluginMachineProviderDeclarati
     ephemeral: true,
     inputs: newBoxInputs,
     validate({ inputs }) {
-      const kind = boxes.kinds().find((candidate) => candidate.id === inputs.kind);
+      const offers = boxes.offers().filter((candidate) => candidate.kind.id === inputs.kind);
+      const kind = offers[0]?.kind;
       if (!kind) return { action: "refuse", message: `${PRODUCT} has no ${inputs.kind} boxes on offer now.` };
+      if (!offers.some((candidate) => !boxes.onlyWhenNamed(candidate.backend.id))) {
+        return { action: "refuse", message: `${inputs.kind} boxes are offered only when a backend is named, and New box does not name one.` };
+      }
       // BB adds a new box's machine through bb-box's provider, with its installer for Linux and macOS only. A Windows box joins
       // BB as a machine of BB's manual provider, which BB does not make for a thread's new box (#539).
       if (kind.capabilities.os === "windows") {

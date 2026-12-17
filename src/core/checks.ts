@@ -21,6 +21,7 @@ export const CHECKS = {
   "overlap.<backend>.<backend>": { name: "<backend> and <backend>", from: ["bb-box"], what: "Two backends whose boxes could take the same guest IDs or addresses." },
   "kinds.<backend>": { name: "Kinds of <backend>", from: ["bb-box"], what: "A backend whose kinds field lists the kinds it offers (#1587): those kinds, and any warm count kept for a kind it does not offer." },
   "projects.<backend>": { name: "Projects of <backend>", from: ["bb-box"], what: "A backend kept for certain BB projects (#1458): the projects it serves, and a warning when none of them is still in BB, so no thread can use it." },
+  "only-when-named.<backend>": { name: "Placement of <backend>", from: ["bb-box"], what: "A backend offered only when named (#1661): unnamed acquires, spares, warm boxes and fallbacks skip it, and any warm count kept for it stays unused while the switch is on." },
   "warm.<kinds>": { name: "Warm pool of <kinds>", from: ["bb-box"], what: "A warm pool that has fewer ready boxes than its count asks for, and no room for another." },
   "sizes.<kind>.<preset>": { name: "Box sizes", from: ["bb-box"], what: "A Linux preset with less than 2 GiB memory, so its boxes can run out of memory as they become BB machines." },
   "box-files": { name: "Files for every box", from: ["bb-box"], what: `The files ${PRODUCT} writes into each box as it joins BB, and whether the last write worked.` },

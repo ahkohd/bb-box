@@ -114,6 +114,7 @@ import { factSize, madeFacts, powerOfState, type Asker } from "./box-stats.ts";
 import { POWER_CHECK_GAP_MS } from "./reach.ts";
 import { forkCapacityWords, forkCapacityWordsForAgent } from "./snapshot-refusals.ts";
 import { EVERYONE, NONE_SERVES_THREAD, inAcquireOrder, isShared, keptForOthersWords, reservedRank, servesAudience, threadAudience, tiersFor, type Audience } from "./reserved.ts";
+import { namedOnlyRefusal } from "./only-when-named.ts";
 import { WHOLE_CARDS_OFF, WHOLE_CARDS_OFF_FOR_FORK, WHOLE_CARDS_OFF_FOR_RESIZE, chooseGpu, claimOf, configuredGpu, gpuForSpare, gpuBeforeGpuParts, gpuOnOffer, gpuPartWords, gpuResizingWords, hasGpuPart, holdsCard, kindWithGpu, machineSizeOf, offersGpuPart, recordedGpu, withGpu, withRecordedGpu, type NvidiaUserspace, type RecordedSize } from "./gpu.ts";
 import {
   DESKTOP_GPU_CHECK,
@@ -618,6 +619,7 @@ export interface BoxesDeps {
     on?(): Backend[];
     projects?(id: string): readonly string[];
     chosenKinds?(id: string): readonly string[];
+    onlyWhenNamed?(id: string): boolean;
     inSettings?(id: string): boolean;
   };
   general(): Promise<GeneralConfig>;
@@ -1803,6 +1805,10 @@ export class Boxes {
     return !isShared(this.#projectsOf(backendId));
   }
 
+  onlyWhenNamed(backendId: string): boolean {
+    return this.#deps.backends.onlyWhenNamed?.(backendId) === true;
+  }
+
   async #withheldFor(kind: string, audience: Audience, signal?: AbortSignal): Promise<readonly WithheldOffer[]> {
     const withheld = (await this.#deps.backends.withheld?.(kind, signal)) ?? [];
     return withheld.filter((offer) => this.serves(offer.backend.id, audience));
@@ -1986,7 +1992,14 @@ export class Boxes {
     // The named providers are the only ones tried, in acquire order (044).
     const namedForKind = input.on !== undefined ? this.#on(input.on, input.kind, everywhere, audience) : null;
     const named = namedForKind && askedDevice ? this.#namedWithDevice(namedForKind, askedDevice, withDevice) : namedForKind;
-    const offered = this.#takingGpu(named ? named.offers : withDevice, wanted, askedGpu, gpuAsked, forAgent, gpuFromSetting);
+    const baseOffers = named ? named.offers : withDevice;
+    const eligible = named && input.threadId !== SPARES ? baseOffers : baseOffers.filter((candidate) => !this.onlyWhenNamed(candidate.backend.id));
+    if ((!named || input.threadId === SPARES) && !eligible.length) {
+      const names = [...new Set(baseOffers.map((candidate) => this.#providerName(candidate.backend)))];
+      const refusal = namedOnlyRefusal(input.kind, names);
+      throw new BoxError("unknown_provider", refusal.person, refusal.agent);
+    }
+    const offered = this.#takingGpu(eligible, wanted, askedGpu, gpuAsked, forAgent, gpuFromSetting);
     const tiers = named ? null : tiersFor(offered, this.#projectsOf, audience);
     const { first, fallback } = tiers ? reservedFirst(tiers) : { first: offered, fallback: [] };
     const slotGroups = tiers ? [...eachBackendInOrder(tiers.reserved), tiers.shared] : [offered];
@@ -2678,6 +2691,10 @@ export class Boxes {
         await this.#release(spare, `${spare.backend} does not offer ${spare.kind} boxes now`);
         continue;
       }
+      if (!failed && this.onlyWhenNamed(spare.backend)) {
+        await this.#release(spare, `${spare.backend} is offered only when named`);
+        continue;
+      }
       const image = spare.image;
       const want = image ? wantOf(spare) : null;
       // An image's spare is wanted while its build there is current and the image in use, one per backend and kind.
@@ -2748,7 +2765,7 @@ export class Boxes {
       }
     }
     for (const want of wants ?? []) {
-      if (this.#disposed || (kept.get(slotOf({ image: want, backend: want.backend, kind: want.kind })) ?? 0) >= 1) continue;
+      if (this.#disposed || this.onlyWhenNamed(want.backend) || (kept.get(slotOf({ image: want, backend: want.backend, kind: want.kind })) ?? 0) >= 1) continue;
       const failed = await this.#deps.kv.get<{ ref: string; at: number }>(spareFailedKey(want.name, want.backend, want.kind));
       if (failed && failed.ref === want.ref && this.#now() - failed.at < SPARE_RETRY_MS) continue;
       try {
@@ -2912,6 +2929,11 @@ export class Boxes {
     return providerName(this.#providerWords(backend));
   }
 
+  #providerChoiceName(backend: Backend): string {
+    const name = this.#providerName(backend);
+    return this.onlyWhenNamed(backend.id) ? `${name} (only when named)` : name;
+  }
+
   #providerWords(backend: Backend): ProviderWords {
     return { label: this.#deps.backends.driverLabel?.(backend.id) ?? backend.label, hosts: backend.hosts ?? [], id: backend.id };
   }
@@ -2951,9 +2973,11 @@ export class Boxes {
    */
   #on(on: string | readonly string[], kind: string, offered: OfferedKind[], audience: Audience): Named {
     const names = (typeof on === "string" ? [on] : on).map((name) => name.trim()).filter((name) => name.length);
-    const others = offered.map((candidate) => this.#providerName(candidate.backend));
+    const others = offered.map((candidate) => this.#providerChoiceName(candidate.backend));
+    const hasAuto = offered.some((candidate) => !this.onlyWhenNamed(candidate.backend.id));
     if (!names.length) {
-      throw new BoxError("unknown_provider", `Name a provider in "on", or leave it out for the first with room. ${kind} comes from: ${others.join(", ")}.`, `on holds no provider's name. ${kind} comes from: ${others.join(", ")}.`);
+      const autoHint = hasAuto ? ", or leave it out for the first with room" : "";
+      throw new BoxError("unknown_provider", `Name a provider in "on"${autoHint}. ${kind} comes from: ${others.join(", ")}.`, `on holds no provider's name. ${kind} comes from: ${others.join(", ")}.`);
     }
     const providers = this.#deps.backends.active();
     const chosen = new Map<string, Backend>();
@@ -2961,14 +2985,14 @@ export class Boxes {
       const matched = this.#providersCalled(name, providers);
       if (!matched.length) {
         const why = `No provider is called "${name}". ${kind} comes from: ${others.join(", ")}.`;
-        throw new BoxError("unknown_provider", `${why} ${ON_LEFT_OUT}`, why);
+        throw new BoxError("unknown_provider", hasAuto ? `${why} ${ON_LEFT_OUT}` : why, why);
       }
       if (matched.length > 1) {
         throw new BoxError("unknown_provider", `"${name}" names ${matched.length} providers: ${matched.map((backend) => backend.id).join(", ")}. Give the ID.`);
       }
       if (!this.serves(matched[0]!.id, audience)) {
         const why = `${keptForOthersWords(`"${name}"`, audience)} ${kind} comes from: ${others.join(", ")}.`;
-        throw new BoxError("unknown_provider", `${why} ${ON_LEFT_OUT}`, why);
+        throw new BoxError("unknown_provider", hasAuto ? `${why} ${ON_LEFT_OUT}` : why, why);
       }
       chosen.set(matched[0]!.id, matched[0]!);
     }
@@ -3041,9 +3065,11 @@ export class Boxes {
       reasons = input.named.out;
     }
     const kind = everywhere[0]!.kind.id;
-    const others = everywhere.filter((candidate) => !input.named!.ids.has(candidate.backend.id)).map((candidate) => this.#providerName(candidate.backend));
+    const remaining = everywhere.filter((candidate) => !input.named!.ids.has(candidate.backend.id));
+    const others = remaining.map((candidate) => this.#providerChoiceName(candidate.backend));
+    const hasAuto = remaining.some((candidate) => !this.onlyWhenNamed(candidate.backend.id));
     const also = others.length ? ` ${kind} also comes from ${others.join(", ")}.` : "";
-    throw new BoxError("no_capacity", `${reasons.join(" ")}${also}${also ? ` ${ON_LEFT_OUT}` : ""}`, `${reasons.join(" ")}${also}${also ? ` ${ON_LEFT_OUT_FOR_AGENT}` : ""}`);
+    throw new BoxError("no_capacity", `${reasons.join(" ")}${also}${hasAuto ? ` ${ON_LEFT_OUT}` : ""}`, `${reasons.join(" ")}${also}${hasAuto ? ` ${ON_LEFT_OUT_FOR_AGENT}` : ""}`);
   }
 
   /** The first backend with room for a box of the kind and size, and still the features asked for, or the reasons none has. */

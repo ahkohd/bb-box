@@ -76,6 +76,12 @@ export interface BackendConfig {
    * can make. Spares already made of another kind are released; warm counts for another kind stay, unused.
    */
   readonly kinds?: readonly string[];
+  /**
+   * When true, this backend is picked only when an acquire names it in on (#1661). Unnamed acquires, spares,
+   * warm boxes, on-demand desktops and fallbacks skip it. Left out or false, it joins ordinary placement.
+   * Projects still decide which threads may name it. Spares already on it are released; warm counts stay, unused.
+   */
+  readonly onlyWhenNamed?: boolean;
   /** For a driver with host fields. */
   readonly hosts?: readonly HostConfig[];
 }
@@ -512,7 +518,7 @@ const IMAGE_SETTINGS = "It has kinds, script, check, bake, projects, source and 
 const SIZE_SETTINGS = "A size has cores, memoryMiB and diskGiB.";
 const PRESET_NAMES = "The presets are small, medium and large.";
 const KIND_SETTINGS = "A kind has enabled, presets, default, largest, spares and gpu.";
-const BACKEND_SETTINGS = "A backend has id, type, label, enabled, fields, warm, projects, kinds and hosts.";
+const BACKEND_SETTINGS = "A backend has id, type, label, enabled, fields, warm, projects, kinds, onlyWhenNamed and hosts.";
 const HOST_SETTINGS = "A host has name, enabled and fields.";
 const IMAGE_NAME_RULE = 'Name an image with a lower-case letter first, then letters, digits and "-", up to 40, and not "standard".';
 
@@ -885,8 +891,8 @@ function readBackend(
     return null;
   }
   const path = `backends.${id}`;
-  const known = new Set(["id", "type", "label", "enabled", "fields", "warm", "projects", "kinds", "hosts"]);
-  for (const key of Object.keys(value)) if (!known.has(key)) problem(`${path}.${key}`, `A backend has id, type, label, enabled, fields, warm, projects, kinds and hosts, not "${key}".`, unknownKey(path, Object.keys(value), key, BACKEND_SETTINGS));
+  const known = new Set(["id", "type", "label", "enabled", "fields", "warm", "projects", "kinds", "onlyWhenNamed", "hosts"]);
+  for (const key of Object.keys(value)) if (!known.has(key)) problem(`${path}.${key}`, `A backend has id, type, label, enabled, fields, warm, projects, kinds, onlyWhenNamed and hosts, not "${key}".`, unknownKey(path, Object.keys(value), key, BACKEND_SETTINGS));
   let label: string | undefined;
   if (value.label !== undefined && value.label !== null) {
     if (typeof value.label === "string" && value.label.trim() && value.label.length <= 64) label = value.label.trim();
@@ -914,6 +920,7 @@ function readBackend(
 
   const projects = readBackendProjects(`${path}.projects`, value.projects, problem);
   const kinds = readBackendKinds(`${path}.kinds`, value.kinds, driver, problem);
+  if (value.onlyWhenNamed !== undefined && typeof value.onlyWhenNamed !== "boolean") problem(`${path}.onlyWhenNamed`, "onlyWhenNamed is true or false.");
 
   let hosts: HostConfig[] | undefined;
   if (value.hosts !== undefined && value.hosts !== null) {
@@ -940,6 +947,7 @@ function readBackend(
     ...(Object.keys(warm).length ? { warm } : {}),
     ...(projects.length ? { projects } : {}),
     ...(kinds.length ? { kinds } : {}),
+    ...(value.onlyWhenNamed === true ? { onlyWhenNamed: true } : {}),
     ...(hosts ? { hosts } : {}),
   };
 }

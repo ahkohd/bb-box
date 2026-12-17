@@ -354,7 +354,7 @@ export class Backends {
       warm: (kind) => {
         const document = this.#document;
         const backend = document?.backends.find((candidate) => candidate.id === id);
-        if (!document || !backend?.enabled || !offeredOn(document, backend, kind)) return 0;
+        if (!document || !backend?.enabled || backend.onlyWhenNamed || !offeredOn(document, backend, kind)) return 0;
         // Where a stopped box keeps its session, a spare waits stopped: a warm box that is a BB machine already, so it takes a warm one's place (#539).
         const spares = this.get(id)?.keepsSession?.(kind) ? (document.kinds[kind]?.spares ?? 0) : 0;
         return Math.max(0, (backend.warm?.[kind] ?? 0) - spares);
@@ -518,6 +518,10 @@ export class Backends {
 
   chosenKinds(id: string): readonly string[] {
     return this.#config(id)?.kinds ?? [];
+  }
+
+  onlyWhenNamed(id: string): boolean {
+    return this.#config(id)?.onlyWhenNamed === true;
   }
 
   async #dockerDaemonsReached(signal?: AbortSignal): Promise<readonly DockerDaemonReached[] | null> {

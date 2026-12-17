@@ -241,7 +241,7 @@ export function desktopsOnDemand(document: ConfigDocument, audience: Audience = 
   const kinds = Object.keys(DESKTOPS_ON_DEMAND) as DesktopOnDemandKind[];
   return document.backends.flatMap((backend) => {
     const host = typeof backend.fields.host === "string" ? /^bb:(.+)$/.exec(backend.fields.host)?.[1] : undefined;
-    if (backend.type !== "docker" || !backend.enabled || !host || !servesAudience(backend.projects ?? [], audience)) return [];
+    if (backend.type !== "docker" || !backend.enabled || backend.onlyWhenNamed || !host || !servesAudience(backend.projects ?? [], audience)) return [];
     return kinds.filter((kind) => offeredOn(document, backend, kind) && backend.fields[DESKTOPS_ON_DEMAND[kind]] === "").map((kind) => ({ hostId: host, backend: backend.id, kind }));
   });
 }
