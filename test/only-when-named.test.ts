@@ -268,7 +268,10 @@ test("desktopsOnDemand skips onlyWhenNamed backends and newBoxProvider refuses n
   const provider = newBoxProvider({ boxes, thread: async () => null, bootstrap: async () => ({ hostId: "h1" }) });
   const verdict = await provider.validate!({ inputs: { kind: "macos" }, key: "k", signal: new AbortController().signal } as never);
   assert.equal(verdict.action, "refuse");
-  if (verdict.action === "refuse") assert.match(verdict.message, /only when a backend is named/);
+  if (verdict.action === "refuse") {
+    assert.match(verdict.message, /^macOS boxes are offered only when a backend is named/);
+    assert.match(verdict.message, /bb box acquire macos --on/);
+  }
 });
 
 test("kindViews marks onlyWhenNamed offers last and sets onlyWhenNamed on kind only when every offer is onlyWhenNamed", () => {

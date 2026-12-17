@@ -14,8 +14,8 @@ export function withOnlyWhenNamed<T extends NamedOnlyBackend>(backends: readonly
   return backends.filter((backend) => backend.onlyWhenNamed);
 }
 
-export function onlyWhenNamedWords(backend: Pick<NamedOnlyBackend, "id">): string {
-  return `${backend.id} is offered only when named.`;
+export function onlyWhenNamedWords(backend: { readonly name: string }): string {
+  return `${backend.name} is offered only when named.`;
 }
 
 function pausedWarm(backend: NamedOnlyBackend): string[] {

@@ -243,6 +243,13 @@ function InUseCard({ state, config }: { state: ConfigState; config: BackendConfi
       value: warm.length ? (
         <span className="flex flex-col items-end gap-0.5">
           {warm.map(([kind, count]) => {
+            if (config.onlyWhenNamed) {
+              return (
+                <span key={kind} className="text-muted-foreground">
+                  {count} {nameOf(kind)}, unused while only when named
+                </span>
+              );
+            }
             const short = live?.warmShort.find((each) => each.kinds.includes(kind));
             return (
               <span key={kind} className={cn(short && "text-warning-text")}>
@@ -405,7 +412,7 @@ export function BackendOnlyWhenNamed({ config, label }: { config: BackendConfig;
   return (
     <Group
       title="Only when named"
-      description="When on, only acquires that name this backend use it. Unnamed acquires, spares, warm boxes and fallbacks skip it. Projects still decide which threads may name it."
+      description="When on, only boxes that name this backend are made on it. Boxes that do not name a backend, spares, warm boxes and fallbacks skip it. Projects still decide which threads may name it."
       action={<SavedTick show={instant.isSaved(key)} />}
     >
       <Card>

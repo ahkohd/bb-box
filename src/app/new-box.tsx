@@ -396,7 +396,9 @@ export function NewBox({
   // One offer is no choice: its row stands alone, checked, and nothing goes as `on` (044's first with room is that one).
   const choiceless = offers.length <= 1;
   const allowAuto = !choiceless && shown.some((offer) => !offer.onlyWhenNamed);
-  const onOffer = choiceless ? (shown[0] ?? null) : (takers.find((offer) => offer.backend === on) ?? (allowAuto ? null : (takers[0] ?? null)));
+  const singleShown = !allowAuto && shown.length === 1 ? (takers[0] ?? null) : null;
+  const onOffer = choiceless ? (shown[0] ?? null) : (takers.find((offer) => offer.backend === on) ?? singleShown);
+  const needsChoice = !choiceless && !allowAuto && shown.length > 0 && onOffer === null;
   const gpuPreview = onOffer ? [onOffer] : filtered.filter((offer) => blockedWhy(offer) === null);
   const presets = kind?.presets ?? [];
   const choices: Choice2[] = [...presets.map((preset) => preset.name), CUSTOM];
@@ -503,7 +505,7 @@ export function NewBox({
   /** Filters that leave no provider: nothing to create. */
   const noMatch = !choiceless && !shown.length;
   const submit = async () => {
-    if (!kind || making || noMatch || (size === CUSTOM && !custom) || nameWrong) return;
+    if (!kind || making || noMatch || needsChoice || (size === CUSTOM && !custom) || nameWrong) return;
     setMaking(true);
     try {
       const request: SizeRequest | undefined = size === CUSTOM ? (custom ?? undefined) : size === kind.defaultPreset ? undefined : { preset: size };
@@ -553,7 +555,9 @@ export function NewBox({
     problem ??
     (noMatch
       ? "No provider matches these filters."
-      : buildingFirst
+      : needsChoice
+        ? "Choose a provider."
+        : buildingFirst
         ? `BB Box builds the ${buildingFirst.kind.windowing === "wayland" ? "Wayland desktop image" : "desktop image"} on ${onDemand!.machine} first, ${estimate(buildingFirst.took, DESKTOP_BUILD_WORDS)}, then makes the box.`
         : null);
   const rowClass = (selected: boolean) =>
@@ -899,7 +903,7 @@ export function NewBox({
             ) : (
               <span />
             )}
-            <Button type="submit" size="sm" className="shrink-0 font-normal" disabled={!kind || making || noMatch || (size === CUSTOM && !custom) || nameWrong !== null || gpuLine?.blocked === true}>
+            <Button type="submit" size="sm" className="shrink-0 font-normal" disabled={!kind || making || noMatch || needsChoice || (size === CUSTOM && !custom) || nameWrong !== null || gpuLine?.blocked === true}>
               {making ? <Icon name="Loading" className="animate-spin" aria-hidden /> : null}
               {machine && !primary ? (buildsFirst ? "Build and add" : "Add machine") : buildsFirst ? "Build and create" : "Create box"}
             </Button>

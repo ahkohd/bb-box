@@ -2677,6 +2677,7 @@ test("a backend's page turns Only when named on and off, saves at once, and note
   const on = settings(server([], { config: { document } }).handlers, "#backend/fake");
   expect((await on.findByRole("switch", { name: "Fake host: only when named" })).getAttribute("aria-checked")).toBe("true");
   expect(on.getByText("Warm counts stay saved, unused, while this switch is on.")).toBeTruthy();
+  expect(on.getByText("1 Linux, unused while only when named")).toBeTruthy();
 });
 
 test("a backend's page lists BB's projects by name, saves the IDs of those it is kept for at once, and warns when none of them is still in BB (#1458)", async () => {
@@ -8393,9 +8394,14 @@ test("New box hides First with room when every offer is offered only when named 
   fireEvent.click(slot.getByRole("button", { name: "New box" }));
   const providers = await screen.findByRole("radiogroup", { name: "Provider" });
   expect(within(providers).queryByRole("radio", { name: /^First with room/ })).toBeNull();
-  expect(within(providers).getAllByRole("radio").map((option) => option.getAttribute("aria-checked"))).toEqual(["true", "false"]);
-  fireEvent.click(screen.getByRole("button", { name: "Create box" }));
-  await waitFor(() => expect(changes.filter((change) => change.startsWith("acquire"))).toEqual(["acquire macos on ssh-pool:a"]));
+  expect(within(providers).getAllByRole("radio").map((option) => option.getAttribute("aria-checked"))).toEqual(["false", "false"]);
+  const create = screen.getByRole("button", { name: "Create box" }) as HTMLButtonElement;
+  expect(create.disabled).toBe(true);
+  expect(screen.getByText("Choose a provider.")).toBeTruthy();
+  fireEvent.click(within(providers).getAllByRole("radio")[1]!);
+  expect(create.disabled).toBe(false);
+  fireEvent.click(create);
+  await waitFor(() => expect(changes.filter((change) => change.startsWith("acquire"))).toEqual(["acquire macos on ssh-pool:b"]));
 });
 
 test("New box sends on for a single only-when-named offer (#1661)", async () => {

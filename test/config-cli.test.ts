@@ -1056,7 +1056,8 @@ test("backend set --only-when-named toggles onlyWhenNamed, refuses both flags, a
   assert.match((await cli(["backend", "list"])).stdout ?? "", /fake \(Fake host[^\n]*only when named/);
   const kinds = (await cli(["kinds"])).stdout ?? "";
   assert.match(kinds, /Offered only by naming a backend: [^\n]*Fake host/);
-  assert.match(kinds, /\nfake is offered only when named\.\n/);
+  assert.match(kinds, /\nFake host[^\n]* is offered only when named\.\n/);
+  assert.doesNotMatch(kinds, /\nfake is offered only when named\.\n/);
 
   const doctor = (await cli(["doctor"])).stdout ?? "";
   assert.match(doctor, /\nOnly when named: The backends offered only to acquires that name them\.\n/);
