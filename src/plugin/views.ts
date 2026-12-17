@@ -259,6 +259,7 @@ export interface KindView {
   readonly computerUse: boolean;
   readonly devices: KindDevices | null;
   readonly placement?: KindPlacement | null;
+  readonly onlyWhenNamed?: boolean;
 }
 
 export interface KindPlacement {
@@ -322,6 +323,7 @@ export interface OfferView {
   readonly gpuParts?: readonly GpuPart[];
   readonly cardReach?: string;
   readonly largest?: SizeView;
+  readonly onlyWhenNamed?: boolean;
 }
 
 /** A kind's spare boxes (032): how many it keeps, and how many are ready or being made. */
@@ -358,12 +360,13 @@ export function kindViews(
   gpus: Readonly<Record<string, GpuRoom>> = {},
   shared: SharedHostsByKind = {},
   gpuDefaults: GpuWhenNotAsked = {},
+  isOnlyWhenNamed: (backendId: string) => boolean = () => false,
 ): KindView[] {
   const views = new Map<string, KindView>();
   // Each kind's offers in the order a plain acquire tries them (057), the kinds where they first come.
   const first = new Map<string, number>();
   offered.forEach(({ kind }, index) => first.has(kind.id) || first.set(kind.id, index));
-  const ordered = vmOffersLast(offered).sort((a, b) => first.get(a.kind.id)! - first.get(b.kind.id)! || Number(a.kind.slotsOnly === true) - Number(b.kind.slotsOnly === true));
+  const ordered = vmOffersLast(offered).sort((a, b) => first.get(a.kind.id)! - first.get(b.kind.id)! || Number(isOnlyWhenNamed(a.backend.id)) - Number(isOnlyWhenNamed(b.backend.id)) || Number(a.kind.slotsOnly === true) - Number(b.kind.slotsOnly === true));
   for (const { kind, backend } of ordered) {
     const existing = views.get(kind.id);
     const admin = kind.capabilities.command?.admin ?? false;
@@ -374,6 +377,7 @@ export function kindViews(
     const label = labelOf(backend.id);
     const hosts = backend.hosts ?? [];
     const largest = backend.largestBox?.(kind.id) ?? null;
+    const onlyWhenNamed = isOnlyWhenNamed(backend.id);
     const offer: OfferView = {
       backend: backend.id,
       name: providerName({ label, hosts, id: backend.id }),
@@ -397,13 +401,15 @@ export function kindViews(
       gpuParts: gpuPartsOffered(kind),
       ...cardReachOf(gpus[key]?.reach ?? backend.cardReach?.(kind.id) ?? null),
       ...(largest && !fits(kindSizes(kind.id, changes).largest, largest) ? { largest: sizeView(largest) } : {}),
+      ...(onlyWhenNamed ? { onlyWhenNamed: true } : {}),
     };
     const computerUse = kind.capabilities.computerUse !== null;
     const offerDevices = kind.capabilities.device;
     const models = offerDevices ? offerDevices.devices.map((device) => device.model as string) : [];
     if (existing) {
+      const { onlyWhenNamed: existingNamedOnly, ...rest } = existing;
       views.set(kind.id, {
-        ...existing,
+        ...rest,
         admin: existing.admin === admin ? admin : null,
         docker: existing.docker === docker ? docker : null,
         backends: [...existing.backends, backend.label],
@@ -411,6 +417,7 @@ export function kindViews(
         offers: [...existing.offers, offer],
         computerUse: existing.computerUse && computerUse,
         devices: existing.devices ? { ...existing.devices, models: [...existing.devices.models, ...models.filter((model) => !existing.devices!.models.includes(model))] } : offerDevices ? { platform: offerDevices.platform, models } : null,
+        ...(existingNamedOnly && onlyWhenNamed ? { onlyWhenNamed: true } : {}),
       });
       continue;
     }
@@ -442,6 +449,7 @@ export function kindViews(
       computerUse,
       devices: offerDevices ? { platform: offerDevices.platform, models } : null,
       placement: kindPlacement(kind.id, shared),
+      ...(onlyWhenNamed ? { onlyWhenNamed: true } : {}),
     });
   }
   return [...views.values()];

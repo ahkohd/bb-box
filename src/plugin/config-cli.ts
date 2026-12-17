@@ -117,6 +117,11 @@ function switchOf(options: { on?: boolean; off?: boolean }): boolean | undefined
   return options.on ? true : options.off ? false : undefined;
 }
 
+function onlyWhenNamedOf(options: { "only-when-named"?: boolean; "no-only-when-named"?: boolean }): boolean | undefined {
+  if (options["only-when-named"] && options["no-only-when-named"]) throw new PluginCliError("Give --only-when-named or --no-only-when-named, not both.", { code: "invalid_input" });
+  return options["only-when-named"] ? true : options["no-only-when-named"] ? false : undefined;
+}
+
 interface SecretInput {
   readonly secret?: unknown;
   readonly "secret-file"?: unknown;
@@ -376,7 +381,7 @@ function backendLine(state: ConfigState, id: string): string {
     ? "not checked yet"
     : `last checked ${new Date(doctor.at).toISOString()}${doctor.revision !== null ? ` at revision ${doctor.revision}` : ""}: ${doctor.report.ok ? "passed" : "failed"}${doctor.revision !== null && backend.changed > doctor.revision ? ", and changed since" : ""}`;
   const lines = [
-    `${id} (${backend.label}${backend.form ? `, ${backend.form}` : ""}): ${stored.enabled ? "on" : "off"}, ${words}${backend.kinds.length ? `, offers ${backend.kinds.join(", ")}${stored.kinds?.length ? " (set in its kinds field)" : ""}` : ""}${backend.boxes ? `, ${backend.boxes} ${backend.boxes === 1 ? "box" : "boxes"}` : ""}; ${check}.`,
+    `${id} (${backend.label}${backend.form ? `, ${backend.form}` : ""}): ${stored.enabled ? "on" : "off"}, ${words}${stored.onlyWhenNamed ? ", only when named" : ""}${backend.kinds.length ? `, offers ${backend.kinds.join(", ")}${stored.kinds?.length ? " (set in its kinds field)" : ""}` : ""}${backend.boxes ? `, ${backend.boxes} ${backend.boxes === 1 ? "box" : "boxes"}` : ""}; ${check}.`,
   ];
   const warm = Object.entries(stored.warm ?? {});
   if (warm.length) lines.push(`  warm: ${warm.map(([kind, count]) => `${count} ${kind}`).join(", ")}`);
@@ -391,7 +396,7 @@ function driverView(state: ConfigState, type: string): DriverView {
 }
 
 function backendOptions() {
-  return { ...saveOptions, ...fieldOptions, ...secretOptions, ...switchOptions, label: { type: "string", description: "Its name in the settings and in box_list, such as Docker on build-1. Empty gives back the type's name." }, warm: { type: "string", repeatable: true, placeholder: "kind=count", description: "Ready boxes of a kind to keep waiting here, such as linux=1; 0 keeps none." }, projects: { type: "string", placeholder: "names", description: "The BB projects it is kept for, by name or ID, separated by commas. Only their threads see it and get boxes, spares and forks from it, before the shared backends. Empty serves every project, as by default." }, "no-doctor": { type: "boolean", description: "Do not run the backend's checks after saving." } } as const;
+  return { ...saveOptions, ...fieldOptions, ...secretOptions, ...switchOptions, label: { type: "string", description: "Its name in the settings and in box_list, such as Docker on build-1. Empty gives back the type's name." }, warm: { type: "string", repeatable: true, placeholder: "kind=count", description: "Ready boxes of a kind to keep waiting here, such as linux=1; 0 keeps none." }, projects: { type: "string", placeholder: "names", description: "The BB projects it is kept for, by name or ID, separated by commas. Only their threads see it and get boxes, spares and forks from it, before the shared backends. Empty serves every project, as by default." }, "only-when-named": { type: "boolean", description: "Offer this backend only to acquires that name it. Unnamed acquires, spares, warm boxes and fallbacks skip it." }, "no-only-when-named": { type: "boolean", description: "Let unnamed acquires, spares, warm boxes and fallbacks use this backend again." }, "no-doctor": { type: "boolean", description: "Do not run the backend's checks after saving." } } as const;
 }
 
 function warmOf(value: unknown): [string, number][] {
@@ -478,12 +483,13 @@ export function configCommands(configuration: Configuration, projects: () => Pro
         if (options.on && options.off) throw new PluginCliError("Give --on or --off, not both.", { code: "invalid_input" });
         const { edits, submission } = await fieldEdits(options, ctx);
         const kept = await projectsOf(options.projects, projects);
-        const edit: BackendEdit = { ...edits, enabled, ...(options.label !== undefined ? { label: options.label } : {}), warm: warmOf(options.warm), ...(kept !== undefined ? { projects: kept } : {}) };
+        const onlyWhenNamed = onlyWhenNamedOf(options);
+        const edit: BackendEdit = { ...edits, enabled, ...(options.label !== undefined ? { label: options.label } : {}), warm: warmOf(options.warm), ...(kept !== undefined ? { projects: kept } : {}), ...(onlyWhenNamed !== undefined ? { onlyWhenNamed } : {}) };
         return save(
           configuration,
           {
             command: "backend add",
-            submission: { type: positionals.type, id, enabled, label: options.label, warm: edit.warm, projects: kept, fields: submission },
+            submission: { type: positionals.type, id, enabled, label: options.label, warm: edit.warm, projects: kept, onlyWhenNamed, fields: submission },
             build: (document, state) => addBackend(document, state.drivers, positionals.type, id, edit),
             backend: () => id,
             options,
@@ -494,20 +500,21 @@ export function configCommands(configuration: Configuration, projects: () => Pro
       },
     }),
     "backend set": cliCommand({
-      summary: "Change a backend: its fields, secrets, switch, name, warm boxes, the projects it is kept for, or the kinds it offers with --field kinds=, through the same checked save as the settings page, then run its checks. Exits 2 when it saved and its checks failed.",
+      summary: "Change a backend: its fields, secrets, switch, name, warm boxes, the projects it is kept for, whether it is offered only when named, or the kinds it offers with --field kinds=, through the same checked save as the settings page, then run its checks. Exits 2 when it saved and its checks failed.",
       positionals: [{ name: "backend", description: "The backend's ID, from bb box backend list.", required: true }],
       options: backendOptions(),
       run: async ({ positionals, options }, ctx) => {
         const enabled = switchOf(options);
+        const onlyWhenNamed = onlyWhenNamedOf(options);
         const { edits, submission } = await fieldEdits(options, ctx);
         const kept = await projectsOf(options.projects, projects);
-        const edit: BackendEdit = { ...edits, ...(enabled !== undefined ? { enabled } : {}), ...(options.label !== undefined ? { label: options.label || null } : {}), warm: warmOf(options.warm), ...(kept !== undefined ? { projects: kept } : {}) };
+        const edit: BackendEdit = { ...edits, ...(enabled !== undefined ? { enabled } : {}), ...(options.label !== undefined ? { label: options.label || null } : {}), warm: warmOf(options.warm), ...(kept !== undefined ? { projects: kept } : {}), ...(onlyWhenNamed !== undefined ? { onlyWhenNamed } : {}) };
         let id: string | null = null;
         return save(
           configuration,
           {
             command: "backend set",
-            submission: { backend: positionals.backend, enabled, label: options.label, warm: edit.warm, projects: kept, fields: submission },
+            submission: { backend: positionals.backend, enabled, label: options.label, warm: edit.warm, projects: kept, onlyWhenNamed, fields: submission },
             build: (document, state) => {
               id = findBackend(document, positionals.backend).id;
               return setBackend(document, state.drivers, positionals.backend, edit);

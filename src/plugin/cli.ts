@@ -8,6 +8,7 @@ import { PluginCliError, cliCommand, defineCli, type BbPluginApi, type PluginCli
 import { BoxError, OPERATOR, SPARES, describeError, holderWords, isAcquiring, type BoxRecord } from "../core/boxes.ts";
 import { EVERYONE, NONE_SERVES_THREAD } from "../core/reserved.ts";
 import { kindsSetWords } from "../core/backend-kinds.ts";
+import { namedOnlyKindLine, onlyWhenNamedWords } from "../core/only-when-named.ts";
 import { BY_COMMAND } from "../core/box-log.ts";
 import type { DoctorReport } from "../backends/types.ts";
 import { withoutSecretVersions, type ImageBake, type Problem } from "../core/document.ts";
@@ -57,7 +58,7 @@ const sizeOptions = {
 } as const;
 /** Where a box goes (044): a provider by its name from bb box kinds, its backend ID or its one host. */
 const onOption = {
-  on: { type: "string", description: "The provider to use, from bb box kinds, such as \"Docker on devpc\", or several with commas between (pve1,devpc) for the first with room among them: only they are tried. Without it, the first with room: those kept for the thread's project first, then the shared ones. One kept for other projects is refused." },
+  on: { type: "string", description: "The provider to use, from bb box kinds, such as \"Docker on devpc\", or several with commas between (pve1,devpc) for the first with room among them: only they are tried. Without it, the first with room among providers not set to only when named: those kept for the thread's project first, then the shared ones. One kept for other projects is refused." },
 } as const;
 /** --on's names, one or several with commas between (044). */
 function providersOf(text: string): string | string[] {
@@ -262,7 +263,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           },
         }),
         kinds: cliCommand({
-          summary: "List the kinds of box the active backends offer, and the backends whose kinds field limits what they offer. In a thread, or with --thread, only those of the backends that serve its project.",
+          summary: "List the kinds of box the active backends offer, the backends whose kinds field limits what they offer, and the backends offered only when named. In a thread, or with --thread, only those of the backends that serve its project.",
           options: { ...threadOption, ...jsonOption },
           async run({ options }, ctx) {
             const threadId = options.thread ?? ctx.threadId;
@@ -270,15 +271,17 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             const kinds = await app.kinds(audience);
             if (options.json) return json(kinds);
             const kindsSet = app.kindsSet(audience).map(kindsSetWords);
+            const namedOnly = (app.onlyWhenNamed?.(audience) ?? []).map(onlyWhenNamedWords);
             if (!kinds.length && app.boxes.kinds().length) return out(NONE_SERVES_THREAD);
             if (!kinds.length) return out(`No backend is on, so there are no kinds. bb box setup docker sets up Docker on the machine that runs BB; or add one with bb box backend add <type>, or in ${PRODUCT}'s settings.`);
             return out(
               kinds
                 .map((kind) => {
                   const presets = kind.presets.map((preset) => `  ${preset.name}${preset.name === kind.defaultPreset ? " (default)" : ""}: ${preset.words}`);
-                  return [`${kind.id}: ${kind.label}${kind.gpu ? " (GPU)" : ""}, on ${kind.offers.map((offer) => offer.name).join(", ")}. ${kind.description} ${[adminText(kind), dockerText(kind), kindResizeText(kind), kindSnapshotText(kind)].filter(Boolean).join(" ")}`, ...presets, `  largest: ${kind.largest.words}`, ...kind.offers.flatMap((offer) => (offer.largest ? [`  largest on ${offer.name}: ${offer.largest.words}`] : []))].join("\n");
+                  return [`${kind.id}: ${kind.label}${kind.gpu ? " (GPU)" : ""}, on ${kind.offers.map((offer) => (offer.onlyWhenNamed ? `${offer.name} (only when named)` : offer.name)).join(", ")}.${kind.onlyWhenNamed ? ` ${namedOnlyKindLine(kind.offers.map((offer) => offer.name))}` : ""} ${kind.description} ${[adminText(kind), dockerText(kind), kindResizeText(kind), kindSnapshotText(kind)].filter(Boolean).join(" ")}`, ...presets, `  largest: ${kind.largest.words}`, ...kind.offers.flatMap((offer) => (offer.largest ? [`  largest on ${offer.name}: ${offer.largest.words}`] : []))].join("\n");
                 })
                 .concat(kindsSet)
+                .concat(namedOnly)
                 .join("\n"),
             );
           },
