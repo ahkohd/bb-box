@@ -1227,6 +1227,7 @@ test("a failed read of the node's VMs admits nothing, keeps waiting, and fails a
   api.now = clock.now;
   api.addTemplate(9000);
   api.memory = { total: 64 * GIB, available: 48 * GIB };
+  api.memoryPressure = null;
   const lxc = makeClient(api, "lxc");
   await lxc.cloneLinked({ template: 9000, vmid: 7101, hostname: "unread-1", pool: "bbbox" });
   await lxc.cloneLinked({ template: 9000, vmid: 7102, hostname: "unread-2", pool: "bbbox" });
@@ -1371,6 +1372,7 @@ test("a read Proxmox refuses for good fails the start at once, and a read it doe
   api.now = clock.now;
   api.addTemplate(9000);
   api.memory = { total: 64 * GIB, available: 48 * GIB };
+  api.memoryPressure = null;
   const lxc = makeClient(api, "lxc");
   await lxc.cloneLinked({ template: 9000, vmid: 7401, hostname: "refused", pool: "bbbox" });
   const gate = new ProxmoxStartGate();
@@ -1615,6 +1617,7 @@ test("swap: floor caps at 5% of total swap, small swap admits, nearly full swap 
   api.now = clock.now;
   api.addTemplate(9000);
   api.memory = { total: 64 * GIB, available: 48 * GIB };
+  api.memoryPressure = null;
   const lxc = makeClient(api, "lxc");
   for (const vmid of [7610, 7611, 7612, 7613, 7614]) {
     await lxc.cloneLinked({ template: 9000, vmid, hostname: `swap-${vmid}`, pool: "bbbox" });
@@ -1687,6 +1690,207 @@ test("swap: floor caps at 5% of total swap, small swap admits, nearly full swap 
     sleep: clock.sleep,
   });
   assert.equal(api.guests.get(7613)!.status, "running");
+});
+
+test("swap with PSI: full swap starts when RAM is free and stalls are low, and waits with another sign or without a usable stall reading", async () => {
+  const mib = 2 ** 20;
+  const clock = new FakeClock();
+  const api = new FakeProxmox();
+  api.now = clock.now;
+  api.addTemplate(9000);
+  api.memory = { total: Math.round(251.2 * GIB), available: Math.round(26.6 * GIB) };
+  api.swap = { total: 72 * GIB, free: 339 * mib };
+  api.memoryPressure = 0.7;
+  api.memoryPressureAgeSeconds = 60;
+  const lxc = makeClient(api, "lxc");
+  for (const vmid of [7631, 7632, 7633, 7634, 7635, 7636, 7637, 7638]) {
+    await lxc.cloneLinked({ template: 9000, vmid, hostname: `swap-psi-${vmid}`, pool: "bbbox" });
+  }
+
+  const gate = new ProxmoxStartGate();
+  const canOk339 = await gate.canStartNow(lxc, { memoryMiB: 4096, priority: "acquire", config: DEFAULT_GATE, now: clock.now });
+  assert.equal(canOk339.ok, true);
+  await gate.start(lxc, {
+    vmid: 7631,
+    memoryMiB: 4096,
+    priority: "acquire",
+    config: DEFAULT_GATE,
+    now: clock.now,
+    sleep: clock.sleep,
+  });
+  assert.equal(api.guests.get(7631)!.status, "running");
+
+  api.swap = { total: 72 * GIB, free: 1 * mib };
+  const canOk1 = await gate.canStartNow(lxc, { memoryMiB: 4096, priority: "acquire", config: DEFAULT_GATE, now: clock.now });
+  assert.equal(canOk1.ok, true);
+  await gate.start(lxc, {
+    vmid: 7632,
+    memoryMiB: 4096,
+    priority: "acquire",
+    config: DEFAULT_GATE,
+    now: clock.now,
+    sleep: clock.sleep,
+  });
+  assert.equal(api.guests.get(7632)!.status, "running");
+
+  await clock.advance(PRESSURE_CACHE_MS);
+  api.swap = { total: 72 * GIB, free: 339 * mib };
+  api.memoryPressure = 8;
+  const canHighStall = await gate.canStartNow(lxc, { memoryMiB: 4096, priority: "acquire", config: DEFAULT_GATE, now: clock.now });
+  assert.equal(canHighStall.ok, false);
+  if (!canHighStall.ok) {
+    assert.match(canHighStall.reason, /memory stalls 8%, at most 5%/);
+    assert.match(canHighStall.reason, /free swap 339 MiB of 72 GiB, needs at least 2 GiB/);
+  }
+
+  const stallProgress: (string | null)[] = [];
+  const stallFails = gate.start(lxc, {
+    vmid: 7633,
+    memoryMiB: 4096,
+    priority: "acquire",
+    config: { ...DEFAULT_GATE, memoryWaitSeconds: 20 },
+    now: clock.now,
+    sleep: clock.sleep,
+    waiting: async (words) => void stallProgress.push(words),
+  }).catch((error: unknown) => error);
+  await flushMicrotasks();
+  assert.equal(stallProgress[0], "Waiting for memory on pve: memory stalls 8%, at most 5%; free swap 339 MiB, needs at least 2 GiB.");
+  await clock.advance(20_000);
+  const stallError = await stallFails;
+  assert.ok(stallError instanceof BackendError);
+  assert.match(stallError.message, /memory stalls 8%, at most 5%/);
+  assert.match(stallError.message, /free swap 339 MiB of 72 GiB, needs at least 2 GiB/);
+  assert.match(stallError.message, /raise the start memory stall limit/);
+  assert.doesNotMatch(stallError.message, /swap limit/);
+  assert.equal(api.guests.get(7633)!.status, "stopped");
+
+  await clock.advance(PRESSURE_CACHE_MS);
+  api.memoryPressure = 0.7;
+  api.memory = { total: Math.round(251.2 * GIB), available: 18 * GIB };
+  const canShortRam = await gate.canStartNow(lxc, { memoryMiB: 4096, priority: "acquire", config: DEFAULT_GATE, now: clock.now });
+  assert.equal(canShortRam.ok, false);
+  if (!canShortRam.ok) {
+    assert.match(canShortRam.reason, /short by 2 GiB of free memory/);
+    assert.match(canShortRam.reason, /free swap 339 MiB of 72 GiB, needs at least 2 GiB/);
+  }
+
+  const ramProgress: (string | null)[] = [];
+  const ramFails = gate.start(lxc, {
+    vmid: 7634,
+    memoryMiB: 4096,
+    priority: "acquire",
+    config: { ...DEFAULT_GATE, memoryWaitSeconds: 20 },
+    now: clock.now,
+    sleep: clock.sleep,
+    waiting: async (words) => void ramProgress.push(words),
+  }).catch((error: unknown) => error);
+  await flushMicrotasks();
+  assert.equal(
+    ramProgress[0],
+    "Waiting for free memory on pve: needs 20 GiB (4 GiB plus 16 GiB margin), 18 GiB available; free swap 339 MiB, needs at least 2 GiB.",
+  );
+  await clock.advance(20_000);
+  const ramError = await ramFails;
+  assert.ok(ramError instanceof BackendError);
+  assert.match(ramError.message, /short by 2 GiB of free memory/);
+  assert.match(ramError.message, /free swap 339 MiB of 72 GiB, needs at least 2 GiB/);
+  assert.match(ramError.message, /lower the start memory margin/);
+  assert.doesNotMatch(ramError.message, /swap limit/);
+  assert.equal(api.guests.get(7634)!.status, "stopped");
+
+  await clock.advance(PRESSURE_CACHE_MS);
+  api.memory = { total: Math.round(251.2 * GIB), available: Math.round(26.6 * GIB) };
+  api.memoryPressure = null;
+  const canVe8 = await gate.canStartNow(lxc, { memoryMiB: 4096, priority: "acquire", config: DEFAULT_GATE, now: clock.now });
+  assert.equal(canVe8.ok, false);
+  if (!canVe8.ok) {
+    assert.match(canVe8.reason, /free swap 339 MiB of 72 GiB, needs at least 2 GiB/);
+  }
+
+  const ve8Progress: (string | null)[] = [];
+  const ve8Fails = gate.start(lxc, {
+    vmid: 7635,
+    memoryMiB: 4096,
+    priority: "acquire",
+    config: { ...DEFAULT_GATE, memoryWaitSeconds: 20 },
+    now: clock.now,
+    sleep: clock.sleep,
+    waiting: async (words) => void ve8Progress.push(words),
+  }).catch((error: unknown) => error);
+  await flushMicrotasks();
+  assert.equal(ve8Progress[0], "Waiting for memory on pve: free swap 339 MiB, needs at least 2 GiB.");
+  await clock.advance(20_000);
+  const ve8Error = await ve8Fails;
+  assert.ok(ve8Error instanceof BackendError);
+  assert.match(ve8Error.message, /free swap 339 MiB of 72 GiB, needs at least 2 GiB/);
+  assert.match(ve8Error.message, /lower the free swap limit/);
+  assert.equal(api.guests.get(7635)!.status, "stopped");
+
+  await clock.advance(PRESSURE_CACHE_MS);
+  api.memoryPressure = 0.7;
+  api.memoryPressureAgeSeconds = 240;
+  const canStale = await gate.canStartNow(lxc, { memoryMiB: 4096, priority: "acquire", config: DEFAULT_GATE, now: clock.now });
+  assert.equal(canStale.ok, false);
+  if (!canStale.ok) assert.match(canStale.reason, /free swap 339 MiB of 72 GiB/);
+
+  api.memoryPressureAgeSeconds = 60;
+  const canOff = await gate.canStartNow(lxc, {
+    memoryMiB: 4096,
+    priority: "acquire",
+    config: { ...DEFAULT_GATE, memoryPressurePercent: 0 },
+    now: clock.now,
+  });
+  assert.equal(canOff.ok, false);
+  if (!canOff.ok) assert.match(canOff.reason, /free swap 339 MiB of 72 GiB/);
+
+  await clock.advance(PRESSURE_CACHE_MS);
+  api.intercept = (call) => (call.path === "/nodes/pve/rrddata" ? SERVER_ERROR : undefined);
+  const freshErrorGate = new ProxmoxStartGate();
+  const canErr = await freshErrorGate.canStartNow(lxc, { memoryMiB: 4096, priority: "acquire", config: DEFAULT_GATE, now: clock.now });
+  assert.equal(canErr.ok, false);
+  if (!canErr.ok) assert.match(canErr.reason, /free swap 339 MiB of 72 GiB/);
+  api.intercept = undefined;
+
+  const backend = new ProxmoxLxcBackend(
+    lxcConfig({ "proxmox-lxc-token-id": FAKE_TOKEN.tokenId, "proxmox-lxc-token-secret": FAKE_TOKEN.tokenSecret }),
+    testContext(new MemoryStorage(), "test", { id: "proxmox-lxc" }),
+    { fetch: api.fetch, sleep: async () => {}, now: clock.now, sshBinary: FAKE_SSH_BINARY, portCheck: async () => true, readyTimeoutMs: 0 },
+  );
+  madeBackends.push(backend);
+
+  api.memory = { total: Math.round(251.2 * GIB), available: Math.round(26.6 * GIB) };
+  api.swap = { total: 72 * GIB, free: 339 * mib };
+  api.memoryPressure = 0.7;
+  api.memoryPressureAgeSeconds = 60;
+  const dec17Doctor = (await backend.doctor()).checks.find((entry) => entry.id === "proxmox.memory");
+  assert.equal(dec17Doctor?.status, "ok");
+  assert.equal(dec17Doctor?.fix, null);
+  assert.match(
+    dec17Doctor?.detail ?? "",
+    /Swap: 339 MiB of 72 GiB free \(below 2 GiB, does not hold starts while memory stalls are within the limit and available memory covers the guest plus the start memory margin\)/,
+  );
+
+  api.swap = { total: 72 * GIB, free: 1 * mib };
+  const dec17Doctor1MiB = (await backend.doctor()).checks.find((entry) => entry.id === "proxmox.memory");
+  assert.equal(dec17Doctor1MiB?.status, "ok");
+  assert.equal(dec17Doctor1MiB?.fix, null);
+
+  api.swap = { total: 72 * GIB, free: 339 * mib };
+  api.memoryPressure = null;
+  const ve8Doctor = (await backend.doctor()).checks.find((entry) => entry.id === "proxmox.memory");
+  assert.equal(ve8Doctor?.status, "warn");
+  assert.match(ve8Doctor?.fix ?? "", /Free swap is below the effective floor.*new starts will wait/);
+
+  api.memoryPressure = 8;
+  const highStallDoctor = (await backend.doctor()).checks.find((entry) => entry.id === "proxmox.memory");
+  assert.equal(highStallDoctor?.status, "warn");
+  assert.match(highStallDoctor?.fix ?? "", /Free swap is below the effective floor and memory stalls are above the limit.*new starts will wait/);
+
+  api.memoryPressure = 0.7;
+  api.memory = { total: Math.round(251.2 * GIB), available: 14 * GIB };
+  const lowMarginDoctor = (await backend.doctor()).checks.find((entry) => entry.id === "proxmox.memory");
+  assert.equal(lowMarginDoctor?.status, "warn");
+  assert.match(lowMarginDoctor?.fix ?? "", /Free swap is below the effective floor and available memory is below the start memory margin.*new starts will wait/);
 });
 
 test("pressure and swap rules set to 0 admit, and missing readings are skipped", async () => {
@@ -1842,12 +2046,24 @@ test("pressure and swap settings validate on both Proxmox backends and doctor re
   }
 
   api.swap = { total: 8 * GIB, free: 100 * mib };
+  const lowSwapLowStall = (await lxc.doctor()).checks.find((entry) => entry.id === "proxmox.memory");
+  assert.equal(lowSwapLowStall?.status, "ok");
+  assert.match(
+    lowSwapLowStall?.detail ?? "",
+    /Swap: 100 MiB of 8 GiB free \(below 409 MiB, capped at 5% of total swap from 2 GiB, does not hold starts while memory stalls are within the limit and available memory covers the guest plus the start memory margin\)/,
+  );
+
+  api.memoryPressure = null;
   const swapWarn = (await lxc.doctor()).checks.find((entry) => entry.id === "proxmox.memory");
   assert.equal(swapWarn?.status, "warn");
   assert.match(swapWarn?.fix ?? "", /Free swap is below the effective floor/);
 
-  api.swap = { total: 8 * GIB, free: 6 * GIB };
   api.memoryPressure = 8;
+  const swapAndStallWarn = (await qemu.doctor()).checks.find((entry) => entry.id === "proxmox.memory");
+  assert.equal(swapAndStallWarn?.status, "warn");
+  assert.match(swapAndStallWarn?.fix ?? "", /Free swap is below the effective floor and memory stalls are above the limit/);
+
+  api.swap = { total: 8 * GIB, free: 6 * GIB };
   const pressureWarn = (await qemu.doctor()).checks.find((entry) => entry.id === "proxmox.memory");
   assert.equal(pressureWarn?.status, "warn");
   assert.match(pressureWarn?.fix ?? "", /Memory stalls are above the limit/);

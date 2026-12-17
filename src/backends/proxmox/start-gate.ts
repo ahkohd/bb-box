@@ -104,11 +104,32 @@ interface NodeReading {
   readonly recent: readonly RecentStart[];
 }
 
-interface StressBlock {
+interface SwapHold {
+  readonly freeBytes: number;
+  readonly totalBytes: number;
+  readonly limitMiB: number;
+  readonly holdsAlone: boolean;
+}
+
+interface SwapEvaluation {
+  readonly configuredMiB: number;
+  readonly effectiveMiB: number;
+  readonly low: boolean;
+  readonly holds: boolean;
+}
+
+interface MemoryHold {
+  readonly admission: Admission | null;
   readonly pressureReason: string | null;
-  readonly swapFreeBytes: number | null;
-  readonly swapTotalBytes: number | null;
-  readonly swapLimitMiB: number | null;
+  readonly swap: SwapHold | null;
+}
+
+interface MemoryGateEvaluation {
+  readonly hold: MemoryHold | null;
+  readonly admission: Admission;
+  readonly hasUsablePressure: boolean;
+  readonly pressureOver: boolean;
+  readonly swap: SwapEvaluation;
 }
 
 interface CachedPressure {
@@ -265,15 +286,25 @@ function needsPressureReading(config: StartGateConfig): boolean {
   return limit > 0;
 }
 
-function evaluateStress(nodeStatus: NodeStatus, pressure: NodeMemoryPressure, config: StartGateConfig): StressBlock | null {
-  const pressureLimit = config.memoryPressurePercent ?? START_MEMORY_PRESSURE_PERCENT_DEFAULT;
-  const swapConfiguredMiB = config.swapFreeMiB ?? START_SWAP_FREE_DEFAULT_MIB;
+function evaluateMemoryGate(
+  nodeStatus: NodeStatus,
+  recentHeldBytes: number,
+  memoryMiB: number,
+  pressure: NodeMemoryPressure,
+  config: Pick<StartGateConfig, "memoryMarginMiB" | "memoryPressurePercent" | "swapFreeMiB">,
+): MemoryGateEvaluation {
+  const effectiveMarginMiB = effectiveStartMemoryMarginMiB(config.memoryMarginMiB, nodeStatus.memoryTotal);
+  const admission = evaluateAdmission(nodeStatus.memoryAvailable, recentHeldBytes, memoryMiB, effectiveMarginMiB);
+  const memoryShort = !admission.ok;
 
-  const pressureOver = pressureLimit > 0 && pressure.percent !== null && pressure.percent > pressureLimit;
+  const pressureLimit = config.memoryPressurePercent ?? START_MEMORY_PRESSURE_PERCENT_DEFAULT;
+  const hasUsablePressure = pressureLimit > 0 && pressure.percent !== null;
+  const pressureOver = hasUsablePressure && pressure.percent! > pressureLimit;
   const pressureReason = pressureOver
     ? `memory stalls ${formatPercent(pressure.percent!)}, at most ${formatPercent(pressureLimit)}`
     : null;
 
+  const swapConfiguredMiB = config.swapFreeMiB ?? START_SWAP_FREE_DEFAULT_MIB;
   const effectiveSwapMiB = nodeStatus.swapTotal !== null
     ? effectiveStartSwapFreeMiB(swapConfiguredMiB, nodeStatus.swapTotal)
     : 0;
@@ -281,43 +312,117 @@ function evaluateStress(nodeStatus: NodeStatus, pressure: NodeMemoryPressure, co
     effectiveSwapMiB > 0 &&
     nodeStatus.swapFree !== null &&
     nodeStatus.swapFree < effectiveSwapMiB * MIB;
+  const swapHolds = swapLow && (!hasUsablePressure || memoryShort || pressureOver);
 
-  if (!pressureReason && !swapLow) return null;
+  const hold =
+    memoryShort || pressureOver || swapHolds
+      ? {
+          admission: memoryShort ? admission : null,
+          pressureReason,
+          swap: swapHolds
+            ? {
+                freeBytes: nodeStatus.swapFree!,
+                totalBytes: nodeStatus.swapTotal!,
+                limitMiB: effectiveSwapMiB,
+                holdsAlone: !hasUsablePressure,
+              }
+            : null,
+        }
+      : null;
 
   return {
-    pressureReason,
-    swapFreeBytes: swapLow ? nodeStatus.swapFree : null,
-    swapTotalBytes: swapLow ? nodeStatus.swapTotal : null,
-    swapLimitMiB: swapLow ? effectiveSwapMiB : null,
+    hold,
+    admission,
+    hasUsablePressure,
+    pressureOver,
+    swap: {
+      configuredMiB: swapConfiguredMiB,
+      effectiveMiB: effectiveSwapMiB,
+      low: swapLow,
+      holds: swapHolds,
+    },
   };
 }
 
-function stressWaitWords(node: string, block: StressBlock): string {
+function stressPartsForWait(hold: MemoryHold): string[] {
   const parts: string[] = [];
-  if (block.pressureReason) parts.push(block.pressureReason);
-  if (block.swapFreeBytes !== null && block.swapLimitMiB !== null) {
-    parts.push(`free swap ${formatSwapBytes(block.swapFreeBytes)}, needs at least ${formatMiB(block.swapLimitMiB)}`);
+  if (hold.pressureReason) parts.push(hold.pressureReason);
+  if (hold.swap) {
+    parts.push(`free swap ${formatSwapBytes(hold.swap.freeBytes)}, needs at least ${formatMiB(hold.swap.limitMiB)}`);
   }
-  return `Waiting for memory on ${node}: ${parts.join("; ")}.`;
+  return parts;
 }
 
-function stressTimeoutError(node: string, block: StressBlock, waitSeconds: number): BackendError {
-  const waited = waitSeconds > 0 ? ` after waiting ${waitSeconds} s` : "";
+function gateWaitWords(node: string, hold: MemoryHold): string {
+  const stressParts = stressPartsForWait(hold);
+  if (!hold.admission) {
+    return `Waiting for memory on ${node}: ${stressParts.join("; ")}.`;
+  }
+  const need = formatGiBFromBytes(hold.admission.needBytes);
+  const guest = formatGiBFromBytes(hold.admission.guestBytes);
+  const margin = formatGiBFromBytes(hold.admission.marginBytes);
+  const available = formatGiBFromBytes(hold.admission.availableBytes);
+  const recent = formatGiBFromBytes(hold.admission.recentHeldBytes);
+  const needDetail = hold.admission.marginBytes > 0 ? `${need} (${guest} plus ${margin} margin)` : need;
+  const heldDetail = hold.admission.recentHeldBytes > 0 ? ` (${recent} still held by recent starts)` : "";
+  const extra = stressParts.length > 0 ? `; ${stressParts.join("; ")}` : "";
+  return `Waiting for free memory on ${node}: needs ${needDetail}, ${available} available${heldDetail}${extra}.`;
+}
+
+function stressPartsForError(hold: MemoryHold): string[] {
   const parts: string[] = [];
-  if (block.pressureReason) parts.push(`${block.pressureReason} (minute's mean of Proxmox VE 9's 10-second samples)`);
-  if (block.swapFreeBytes !== null && block.swapTotalBytes !== null && block.swapLimitMiB !== null) {
+  if (hold.pressureReason) parts.push(`${hold.pressureReason} (minute's mean of Proxmox VE 9's 10-second samples)`);
+  if (hold.swap) {
     parts.push(
-      `free swap ${formatSwapBytes(block.swapFreeBytes)} of ${formatSwapBytes(block.swapTotalBytes)}, needs at least ${formatMiB(block.swapLimitMiB)}`,
+      `free swap ${formatSwapBytes(hold.swap.freeBytes)} of ${formatSwapBytes(hold.swap.totalBytes)}, needs at least ${formatMiB(hold.swap.limitMiB)}`,
     );
   }
+  return parts;
+}
 
-  const fix = block.pressureReason && block.swapFreeBytes !== null
-    ? `Wait for host load to fall, stop or release a box on ${node}, or adjust the start memory stall and swap limits in ${PRODUCT}'s settings.`
-    : block.pressureReason
-      ? `Wait for host load to fall, stop or release a box on ${node}, or raise the start memory stall limit in ${PRODUCT}'s settings.`
-      : `Stop or release a box on ${node}, or lower the free swap limit in ${PRODUCT}'s settings.`;
+function gateFixWords(node: string, hold: MemoryHold): string {
+  const swapLimitHelps = hold.swap?.holdsAlone === true;
+  if (hold.admission) {
+    if (hold.pressureReason && swapLimitHelps) {
+      return `Wait for host load to fall, stop or release a box on ${node}, ask for less memory, or adjust the start memory margin, stall limit and swap limit in ${PRODUCT}'s settings.`;
+    }
+    if (hold.pressureReason) {
+      return `Wait for host load to fall, stop or release a box on ${node}, ask for less memory, or adjust the start memory margin and stall limit in ${PRODUCT}'s settings.`;
+    }
+    if (swapLimitHelps) {
+      return `Stop or release a box on ${node}, ask for less memory, or adjust the start memory margin and free swap limit in ${PRODUCT}'s settings.`;
+    }
+    return `Stop or release a box on ${node}, ask for less memory, or lower the start memory margin in ${PRODUCT}'s settings.`;
+  }
+  if (hold.pressureReason && swapLimitHelps) {
+    return `Wait for host load to fall, stop or release a box on ${node}, or adjust the start memory stall and swap limits in ${PRODUCT}'s settings.`;
+  }
+  if (hold.pressureReason) {
+    return `Wait for host load to fall, stop or release a box on ${node}, or raise the start memory stall limit in ${PRODUCT}'s settings.`;
+  }
+  return `Stop or release a box on ${node}, or lower the free swap limit in ${PRODUCT}'s settings.`;
+}
 
-  return new BackendError("no_capacity", `${node} could not start the guest${waited}: ${parts.join("; ")}. ${fix}`);
+function gateTimeoutError(node: string, hold: MemoryHold, waitSeconds: number): BackendError {
+  const waited = waitSeconds > 0 ? ` after waiting ${waitSeconds} s` : "";
+  const stressParts = stressPartsForError(hold);
+  const fix = gateFixWords(node, hold);
+  if (!hold.admission) {
+    return new BackendError("no_capacity", `${node} could not start the guest${waited}: ${stressParts.join("; ")}. ${fix}`);
+  }
+  const shortfall = formatGiBFromBytes(hold.admission.shortfallBytes, true);
+  const need = formatGiBFromBytes(hold.admission.needBytes);
+  const guest = formatGiBFromBytes(hold.admission.guestBytes);
+  const margin = formatGiBFromBytes(hold.admission.marginBytes);
+  const available = formatGiBFromBytes(hold.admission.availableBytes);
+  const recent = formatGiBFromBytes(hold.admission.recentHeldBytes);
+  const marginPart = hold.admission.marginBytes > 0 ? `${guest} for the guest plus ${margin} margin` : `${guest} for the guest`;
+  const heldPart = hold.admission.recentHeldBytes > 0 ? `, with ${recent} still held by recent starts` : "";
+  const extra = stressParts.length > 0 ? `; ${stressParts.join("; ")}` : "";
+  return new BackendError(
+    "no_capacity",
+    `${node} is short by ${shortfall} of free memory${waited} (needs ${need}: ${marginPart}; ${available} available${heldPart})${extra}. ${fix}`,
+  );
 }
 
 export function nodeMemoryGateDoctorReport(input: {
@@ -326,34 +431,12 @@ export function nodeMemoryGateDoctorReport(input: {
   readonly pressure: NodeMemoryPressure | null;
   readonly pressureError: string | null;
   readonly now: number;
-  readonly config: Pick<StartGateConfig, "memoryPressurePercent" | "swapFreeMiB">;
+  readonly config: Pick<StartGateConfig, "memoryMarginMiB" | "memoryPressurePercent" | "swapFreeMiB">;
 }): { readonly notes: string; readonly warningFix: string | null } {
   const { node, status, pressure, pressureError, now, config } = input;
-  const swapConfiguredMiB = config.swapFreeMiB ?? START_SWAP_FREE_DEFAULT_MIB;
   const pressureLimit = config.memoryPressurePercent ?? START_MEMORY_PRESSURE_PERCENT_DEFAULT;
 
-  let swapWarning = false;
-  let swapNote: string;
-  if (status.swapTotal === null || status.swapFree === null) {
-    swapNote = "Swap was not reported by Proxmox, so the swap rule is skipped.";
-  } else if (status.swapTotal === 0) {
-    swapNote = "Swap: none configured (swap rule skipped).";
-  } else if (swapConfiguredMiB <= 0) {
-    swapNote = `Swap: ${formatSwapBytes(status.swapFree)} of ${formatSwapBytes(status.swapTotal)} free (swap rule off).`;
-  } else {
-    const effectiveSwapMiB = effectiveStartSwapFreeMiB(swapConfiguredMiB, status.swapTotal);
-    const capped = effectiveSwapMiB < swapConfiguredMiB
-      ? `, capped at 5% of total swap from ${formatMiB(swapConfiguredMiB)}`
-      : "";
-    if (effectiveSwapMiB === 0) {
-      swapNote = `Swap: ${formatSwapBytes(status.swapFree)} of ${formatSwapBytes(status.swapTotal)} free (effective floor 0 MiB${capped}, swap rule skipped).`;
-    } else {
-      swapNote = `Swap: ${formatSwapBytes(status.swapFree)} of ${formatSwapBytes(status.swapTotal)} free (needs at least ${formatMiB(effectiveSwapMiB)}${capped}).`;
-      if (status.swapFree < effectiveSwapMiB * MIB) swapWarning = true;
-    }
-  }
-
-  let pressureWarning = false;
+  let usablePressure = EMPTY_PRESSURE;
   let pressureNote: string;
   if (pressureError !== null) {
     pressureNote = `Memory stalls could not be read from RRD (${pressureError}), so the stall rule is skipped.`;
@@ -367,13 +450,45 @@ export function nodeMemoryGateDoctorReport(input: {
       pressureNote = `Memory stalls: ${formatPercent(pressure.percent)} (minute's mean of 10-second samples in RRD, rule off).`;
     } else {
       pressureNote = `Memory stalls: ${formatPercent(pressure.percent)} (minute's mean of 10-second samples in RRD, up to 2 minutes old, at most ${formatPercent(pressureLimit)}).`;
-      if (pressure.percent > pressureLimit) pressureWarning = true;
+      usablePressure = pressure;
     }
   }
 
+  const evaluation = evaluateMemoryGate(status, 0, 0, usablePressure, config);
+  const swapConfiguredMiB = evaluation.swap.configuredMiB;
+  const effectiveSwapMiB = evaluation.swap.effectiveMiB;
+
+  let swapWarning = false;
+  let swapNote: string;
+  if (status.swapTotal === null || status.swapFree === null) {
+    swapNote = "Swap was not reported by Proxmox, so the swap rule is skipped.";
+  } else if (status.swapTotal === 0) {
+    swapNote = "Swap: none configured (swap rule skipped).";
+  } else if (swapConfiguredMiB <= 0) {
+    swapNote = `Swap: ${formatSwapBytes(status.swapFree)} of ${formatSwapBytes(status.swapTotal)} free (swap rule off).`;
+  } else {
+    const capped = effectiveSwapMiB < swapConfiguredMiB
+      ? `, capped at 5% of total swap from ${formatMiB(swapConfiguredMiB)}`
+      : "";
+    if (effectiveSwapMiB === 0) {
+      swapNote = `Swap: ${formatSwapBytes(status.swapFree)} of ${formatSwapBytes(status.swapTotal)} free (effective floor 0 MiB${capped}, swap rule skipped).`;
+    } else if (evaluation.swap.low && !evaluation.swap.holds) {
+      swapNote = `Swap: ${formatSwapBytes(status.swapFree)} of ${formatSwapBytes(status.swapTotal)} free (below ${formatMiB(effectiveSwapMiB)}${capped}, does not hold starts while memory stalls are within the limit and available memory covers the guest plus the start memory margin).`;
+    } else {
+      swapNote = `Swap: ${formatSwapBytes(status.swapFree)} of ${formatSwapBytes(status.swapTotal)} free (needs at least ${formatMiB(effectiveSwapMiB)}${capped}).`;
+      swapWarning = evaluation.swap.holds;
+    }
+  }
+
+  const pressureWarning = evaluation.pressureOver;
+  const memoryUnderMargin = !evaluation.admission.ok;
   let warningFix: string | null = null;
   if (swapWarning && pressureWarning) {
-    warningFix = `Free swap is below the effective floor and memory stalls are above the limit, so new starts will wait. Wait for host load to fall, stop or release a box on ${node}, or adjust the start memory stall and swap limits in ${PRODUCT}'s settings.`;
+    warningFix = memoryUnderMargin
+      ? `Free swap is below the effective floor, memory stalls are above the limit and available memory is below the start memory margin, so new starts will wait. Wait for host load to fall, stop or release a box on ${node}, or adjust the start memory margin, stall limit and swap limit in ${PRODUCT}'s settings.`
+      : `Free swap is below the effective floor and memory stalls are above the limit, so new starts will wait. Wait for host load to fall, stop or release a box on ${node}, or adjust the start memory stall and swap limits in ${PRODUCT}'s settings.`;
+  } else if (swapWarning && memoryUnderMargin) {
+    warningFix = `Free swap is below the effective floor and available memory is below the start memory margin, so new starts will wait. Stop or release a box on ${node}, or lower the start memory margin or free swap limit in ${PRODUCT}'s settings.`;
   } else if (swapWarning) {
     warningFix = `Free swap is below the effective floor, so new starts will wait. Stop or release a box on ${node}, or lower the free swap limit in ${PRODUCT}'s settings.`;
   } else if (pressureWarning) {
@@ -451,17 +566,6 @@ function evaluateAdmission(availableBytes: number, recentHeldBytes: number, memo
   };
 }
 
-function memoryWaitWords(node: string, admission: Admission): string {
-  const need = formatGiBFromBytes(admission.needBytes);
-  const guest = formatGiBFromBytes(admission.guestBytes);
-  const margin = formatGiBFromBytes(admission.marginBytes);
-  const available = formatGiBFromBytes(admission.availableBytes);
-  const recent = formatGiBFromBytes(admission.recentHeldBytes);
-  const needDetail = admission.marginBytes > 0 ? `${need} (${guest} plus ${margin} margin)` : need;
-  const heldDetail = admission.recentHeldBytes > 0 ? ` (${recent} still held by recent starts)` : "";
-  return `Waiting for free memory on ${node}: needs ${needDetail}, ${available} available${heldDetail}.`;
-}
-
 function heavyWaitWords(node: string, remainingSeconds: number): string {
   return `Waiting ${remainingSeconds} s for a recent heavy VM start on ${node} to settle.`;
 }
@@ -491,23 +595,6 @@ function unreadWaitWords(node: string): string {
 function unreadNodeError(node: string, error: unknown): BackendError {
   const why = error instanceof Error ? error.message : String(error);
   return new BackendError("no_capacity", `${PRODUCT} could not read ${node}'s memory and recent VM starts, so it did not start the guest: ${why}`);
-}
-
-function noCapacityError(node: string, admission: Admission, waitSeconds: number): BackendError {
-  const shortfall = formatGiBFromBytes(admission.shortfallBytes, true);
-  const need = formatGiBFromBytes(admission.needBytes);
-  const guest = formatGiBFromBytes(admission.guestBytes);
-  const margin = formatGiBFromBytes(admission.marginBytes);
-  const available = formatGiBFromBytes(admission.availableBytes);
-  const recent = formatGiBFromBytes(admission.recentHeldBytes);
-  const waited = waitSeconds > 0 ? ` after waiting ${waitSeconds} s` : "";
-  const marginPart = admission.marginBytes > 0 ? `${guest} for the guest plus ${margin} margin` : `${guest} for the guest`;
-  const heldPart = admission.recentHeldBytes > 0 ? `, with ${recent} still held by recent starts` : "";
-  return new BackendError(
-    "no_capacity",
-    `${node} is short by ${shortfall} of free memory${waited} (needs ${need}: ${marginPart}; ${available} available${heldPart}). ` +
-      `Stop or release a box on ${node}, ask for less memory, or lower the start memory margin in ${PRODUCT}'s settings.`,
-  );
 }
 
 function kindFromTags(tags: readonly string[]): string | undefined {
@@ -598,16 +685,15 @@ export class ProxmoxStartGate {
       return { ok: false, reason: heavyWaitWords(api.node, settleSeconds) };
     }
 
-    const effectiveMarginMiB = effectiveStartMemoryMarginMiB(request.config.memoryMarginMiB, reading.nodeStatus.memoryTotal);
-    const recentHeldBytes = heldBytesForReading(reading, request.vmid);
-    const admission = evaluateAdmission(reading.nodeStatus.memoryAvailable, recentHeldBytes, request.memoryMiB, effectiveMarginMiB);
-    if (!admission.ok) {
-      return { ok: false, reason: noCapacityError(api.node, admission, 0).message };
-    }
-
-    const stress = evaluateStress(reading.nodeStatus, reading.pressure, request.config);
-    if (stress) {
-      return { ok: false, reason: stressTimeoutError(api.node, stress, 0).message };
+    const evaluation = evaluateMemoryGate(
+      reading.nodeStatus,
+      heldBytesForReading(reading, request.vmid),
+      request.memoryMiB,
+      reading.pressure,
+      request.config,
+    );
+    if (evaluation.hold) {
+      return { ok: false, reason: gateTimeoutError(api.node, evaluation.hold, 0).message };
     }
 
     return { ok: true };
@@ -869,12 +955,14 @@ export class ProxmoxStartGate {
         const settleSeconds = settleRemainingForReading(reading, candidate.vmid, candidate.heavy, candidate.config.heavySettleSeconds);
         if (settleSeconds > 0) continue;
 
-        const effectiveMarginMiB = effectiveStartMemoryMarginMiB(candidate.config.memoryMarginMiB, reading.nodeStatus.memoryTotal);
-        const recentHeldBytes = heldBytesForReading(reading, candidate.vmid);
-        const admission = evaluateAdmission(reading.nodeStatus.memoryAvailable, recentHeldBytes, candidate.memoryMiB, effectiveMarginMiB);
-        if (!admission.ok) continue;
-
-        if (evaluateStress(reading.nodeStatus, reading.pressure, candidate.config)) continue;
+        const evaluation = evaluateMemoryGate(
+          reading.nodeStatus,
+          heldBytesForReading(reading, candidate.vmid),
+          candidate.memoryMiB,
+          reading.pressure,
+          candidate.config,
+        );
+        if (evaluation.hold) continue;
 
         if (!this.#remove(candidate)) continue;
         const permit = {} as StartPermit;
@@ -904,19 +992,16 @@ export class ProxmoxStartGate {
           continue;
         }
 
-        const effectiveMarginMiB = effectiveStartMemoryMarginMiB(waiter.config.memoryMarginMiB, reading.nodeStatus.memoryTotal);
-        const recentHeldBytes = heldBytesForReading(reading, waiter.vmid);
-        const admission = evaluateAdmission(reading.nodeStatus.memoryAvailable, recentHeldBytes, waiter.memoryMiB, effectiveMarginMiB);
-        if (!admission.ok) {
-          if (timedOut) await this.#expire(waiter, noCapacityError(waiter.api.node, admission, waiter.config.memoryWaitSeconds));
-          else await this.#reportWaiting(waiter, memoryWaitWords(waiter.api.node, admission));
-          continue;
-        }
-
-        const stress = evaluateStress(reading.nodeStatus, reading.pressure, waiter.config);
-        if (stress) {
-          if (timedOut) await this.#expire(waiter, stressTimeoutError(waiter.api.node, stress, waiter.config.memoryWaitSeconds));
-          else await this.#reportWaiting(waiter, stressWaitWords(waiter.api.node, stress));
+        const evaluation = evaluateMemoryGate(
+          reading.nodeStatus,
+          heldBytesForReading(reading, waiter.vmid),
+          waiter.memoryMiB,
+          reading.pressure,
+          waiter.config,
+        );
+        if (evaluation.hold) {
+          if (timedOut) await this.#expire(waiter, gateTimeoutError(waiter.api.node, evaluation.hold, waiter.config.memoryWaitSeconds));
+          else await this.#reportWaiting(waiter, gateWaitWords(waiter.api.node, evaluation.hold));
           continue;
         }
 

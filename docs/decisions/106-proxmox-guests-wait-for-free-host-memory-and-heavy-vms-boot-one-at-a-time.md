@@ -1,7 +1,8 @@
 # 106. Proxmox guests wait for free host memory, and heavy VMs boot one at a time
 
 Status: Accepted  
-Date: 2026-11-27
+Date: 2026-11-27  
+Partly superseded by: [134](134-low-free-swap-holds-a-proxmox-start-only-with-another-sign-of-pressure.md), on when low free swap holds a start
 
 ## Context
 
@@ -30,6 +31,6 @@ Every Proxmox guest start on a node passes through one shared start gate (`src/b
 
 Even when `MemAvailable` still looks large, a node can be thrashing under direct reclaim, low free swap and fragmented per-bank (NUMA) memory, causing fresh heavy VMs to stall during boot. Checking the Proxmox VE 8 and 9 API source (`pve-manager`, `pve-cluster` and `pve-common`) showed what the existing API token (`Sys.Audit` on `/nodes/{node}`) can and cannot read without new host access:
 
-- **Free swap:** `/nodes/{node}/status` reports `swap.free` and `swap.total` on Proxmox VE 8 and 9. When the node has swap, the gate requires free swap of at least `start-swap-free-mib` (default 2048 MiB; 0 turns the rule off), capped at 5% of the node's total swap so a small swap partition can always pass while a nearly full swap still waits. Nodes without swap, or answers without swap fields, skip the rule.
+- **Free swap:** `/nodes/{node}/status` reports `swap.free` and `swap.total` on Proxmox VE 8 and 9. When the node has swap, the gate requires free swap of at least `start-swap-free-mib` (default 2048 MiB; 0 turns the rule off), capped at 5% of the node's total swap so a small swap partition can always pass while a nearly full swap still waits. Nodes without swap, or answers without swap fields, skip the rule. (Partly superseded by [134](134-low-free-swap-holds-a-proxmox-start-only-with-another-sign-of-pressure.md): when a usable memory stall reading exists, low free swap holds a start only together with short memory or memory stalls over the limit; without one, it still holds on its own.)
 - **Memory stalls (PSI):** `/nodes/{node}/status` does not include PSI, and Proxmox VE 8 does not record it. On Proxmox VE 9, `/nodes/{node}/rrddata?timeframe=hour` uses a 60-second RRD step (`RRA:AVERAGE:0.5:1:1440` and `RRA:MAX:0.5:1:1440` consolidate one point per minute, so `cf=MAX` and `cf=AVERAGE` return the same value). The gate makes one `cf=AVERAGE` request (with a 5-second timeout of its own) and compares the newest completed minute's `pressurememorysome` (the minute's mean of Proxmox's 10-second samples, up to two minutes old, or up to three minutes old with the gate's 60-second cache) against `start-memory-pressure-percent` (default 5%, 0 off, up to 99%). Each node's RRD pressure reading is cached for 60 seconds between gate polls because RRD updates once a minute. A reading older than 3 minutes is ignored as stale. On an `rrddata` error, the gate keeps the last good reading while it is under 3 minutes old; otherwise it treats the reading as missing without caching the error so the next poll retries. On Proxmox VE 8, or when fields are missing, the rule is skipped.
 - **Per-bank (NUMA) free memory and doctor:** No Proxmox VE 8 or 9 API endpoint exposes per-NUMA node free memory. This decision adds no host-side reporter yet; `proxmox.memory` in `bb box doctor` reports the effective swap floor and RRD memory stall reading with its limit (noting when stale or skipped), warns when free swap is below the effective floor or memory stalls are above the limit, and states that per-bank (NUMA) free memory is not read because Proxmox's API does not report it. Live sub-minute PSI and per-bank free memory remain a future host-side addition.
