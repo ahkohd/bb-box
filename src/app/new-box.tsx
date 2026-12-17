@@ -392,6 +392,7 @@ export function NewBox({
   }, [open, cardMenu, kindId, cards !== undefined, cardTry]);
   const takers = shown.filter((offer) => blockedWhy(offer) === null);
   const autoTakers = takers.filter((offer) => !offer.onlyWhenNamed);
+  const namedOnlyTakers = takers.length - autoTakers.length;
   // One offer is no choice: its row stands alone, checked, and nothing goes as `on` (044's first with room is that one).
   const choiceless = offers.length <= 1;
   const allowAuto = !choiceless && shown.some((offer) => !offer.onlyWhenNamed);
@@ -824,7 +825,7 @@ export function NewBox({
                   className={rowClass(onOffer === null)}
                 >
                   <span className="block text-xs text-foreground">First with room</span>
-                  <span className="mt-0.5 block text-2xs text-muted-foreground">{autoTakers.length === 0 ? "None below can take it now" : autoTakers.length < takers.length ? `${autoTakers.length} of the ${takers.length} below; offered only when named, not counted` : autoTakers.length === 1 ? "The one below" : `Any of the ${autoTakers.length} below, in order`}</span>
+                  <span className="mt-0.5 block text-2xs text-muted-foreground">{autoTakers.length === 0 ? "None below can take it now" : namedOnlyTakers > 0 ? `${autoTakers.length} of the ${takers.length} below. ${namedOnlyTakers === 1 ? "The other is" : `The other ${namedOnlyTakers} are`} offered only when named.` : autoTakers.length === 1 ? "The one below" : `Any of the ${autoTakers.length} below, in order`}</span>
                 </button>
               ) : null}
               {shown.map((offer, index) => (

@@ -1073,3 +1073,24 @@ test("backend set --only-when-named toggles onlyWhenNamed, refuses both flags, a
   assert.equal(document().backends.find((backend) => backend.id === "fake")!.onlyWhenNamed, undefined);
   assert.doesNotMatch(await tool("box_list", {}), /Providers offered only when named/);
 });
+
+test("provider RPC returns onlyWhenNamed: true for an only-when-named backend and omits it for an ordinary one (#1661)", async () => {
+  const { cli, rpc } = await start();
+  const added = await cli(["backend", "add", "fake", "--no-doctor"]);
+  assert.equal(added.exitCode, 0, added.stderr);
+
+  const ordinary = await rpc<{ onlyWhenNamed?: boolean }>("provider", { backend: "fake" });
+  assert.equal(ordinary.onlyWhenNamed, undefined);
+  assert.equal("onlyWhenNamed" in ordinary, false);
+
+  const enabled = await cli(["backend", "set", "fake", "--only-when-named", "--no-doctor"]);
+  assert.equal(enabled.exitCode, 0, enabled.stderr);
+  const namedOnly = await rpc<{ onlyWhenNamed?: boolean }>("provider", { backend: "fake" });
+  assert.equal(namedOnly.onlyWhenNamed, true);
+
+  const cleared = await cli(["backend", "set", "fake", "--no-only-when-named", "--no-doctor"]);
+  assert.equal(cleared.exitCode, 0, cleared.stderr);
+  const back = await rpc<{ onlyWhenNamed?: boolean }>("provider", { backend: "fake" });
+  assert.equal(back.onlyWhenNamed, undefined);
+  assert.equal("onlyWhenNamed" in back, false);
+});

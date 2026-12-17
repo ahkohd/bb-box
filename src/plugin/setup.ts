@@ -1704,7 +1704,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         name: first?.offer.name ?? providerName({ label: backends.driverLabel(backendId), hosts, id: backendId }),
         technology: drivers.find((driver) => driver.type === status.type)?.description ?? status.label,
         nature: status.nature,
-        ...(first?.offer.onlyWhenNamed || backends.onlyWhenNamed(backendId) ? { onlyWhenNamed: true } : {}),
+        ...((first ? first.offer.onlyWhenNamed : backends.onlyWhenNamed(backendId)) ? { onlyWhenNamed: true } : {}),
         hosts,
         hostOs: built?.hostOs ?? first?.offer.hostOs ?? null,
         // The GPU desktop is named as box_list names it, so two Linux desktops read apart.

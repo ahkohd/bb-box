@@ -8440,7 +8440,16 @@ test("New box shows N of M below wording when some providers with room are offer
   await slot.findByText("No boxes yet");
   fireEvent.click(slot.getByRole("button", { name: "New box" }));
   const providers = await screen.findByRole("radiogroup", { name: "Provider" });
-  expect(within(providers).getByRole("radio", { name: /^First with room/ }).textContent).toBe("First with room1 of the 2 below; offered only when named, not counted");
+  expect(within(providers).getByRole("radio", { name: /^First with room/ }).textContent).toBe("First with room1 of the 2 below. The other is offered only when named.");
+  cleanup();
+
+  const poolB = { ...pool, backend: "ssh-pool:b", name: "SSH host pool (b)" };
+  const three: KindView = { ...macos, offers: [ordinary, pool, poolB] };
+  const second = panel(server([], { kinds: [three] }).handlers);
+  await second.findByText("No boxes yet");
+  fireEvent.click(second.getByRole("button", { name: "New box" }));
+  const more = await screen.findByRole("radiogroup", { name: "Provider" });
+  expect(within(more).getByRole("radio", { name: /^First with room/ }).textContent).toBe("First with room1 of the 3 below. The other 2 are offered only when named.");
 });
 
 test("OfferWords labels an only-when-named offer as only when named (#1661)", () => {

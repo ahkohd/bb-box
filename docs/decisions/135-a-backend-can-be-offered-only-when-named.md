@@ -1,8 +1,8 @@
 # 135. A backend can be offered only when named
 
-Status: accepted
-Date: 17 December 2026
-Partly supersedes: [092](092-a-backend-can-be-kept-for-bb-projects.md), on the point that a backend used only when named is not built
+Status: accepted  
+Date: 17 December 2026  
+Partly supersedes: [092](092-a-backend-can-be-kept-for-bb-projects.md), on the point that a backend used only when named is not built  
 Extends: [092](092-a-backend-can-be-kept-for-bb-projects.md) and [120](120-a-backend-can-offer-only-some-of-its-kinds.md)
 
 ## Context
