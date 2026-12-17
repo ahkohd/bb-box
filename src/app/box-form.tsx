@@ -246,6 +246,7 @@ export function OfferWords({ offer, ready = offer.ready > 0, reason = null }: { 
   const parts: ReactNode[] = [];
   const form = formWords(offer);
   if (form) parts.push(<span key="form">{form}</span>);
+  if (offer.onlyWhenNamed) parts.push(<span key="only-when-named">only when named</span>);
   if (reason !== null) {
     parts.push(<span key="reason">{reason}</span>);
   } else {

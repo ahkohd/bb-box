@@ -28,7 +28,7 @@ import { BackendProjects } from "./settings-backend-projects.tsx";
 import { BackendKinds } from "./settings-backend-kinds.tsx";
 import { GpusGroup } from "./settings-gpus.tsx";
 import { Card, Group, NotHere, PageHeader, ProviderGlyph, RowControl, RowNote, Rows, SavedTick } from "./settings-parts.tsx";
-import { backendAt, backendEnabledPath, backendLabelPath, candidateOf, hostPath, type Path, type PathEdit } from "./settings-paths.ts";
+import { backendAt, backendEnabledPath, backendLabelPath, backendOnlyWhenNamedPath, candidateOf, hostPath, type Path, type PathEdit } from "./settings-paths.ts";
 import { refusedInstant, RestoredNote, SAVING_RULE, SaveBar, useDraft, type Draft } from "./settings-saving.tsx";
 import { backendHealth, backendLabel, hostChip, isMachineDocker, kindName, onBbMachine, plural, warningsIn, withWarnings, type BackendHealth } from "./settings-status.ts";
 
@@ -396,6 +396,42 @@ export function draftEdits(draft: Draft): PathEdit[] {
   return [...draft.entry.edits].map(([path, edit]) => ({ path, ...edit }));
 }
 
+export function BackendOnlyWhenNamed({ config, label }: { config: BackendConfig; label: string }) {
+  const { state, instant, writes } = useSettings();
+  const key = switchKey.backendOnlyWhenNamed(config.id);
+  const pending = instant.pendingValue<boolean>(key);
+  const checked = pending ?? config.onlyWhenNamed === true;
+  const hasWarm = Object.values(config.warm ?? {}).some((count) => count > 0);
+  return (
+    <Group
+      title="Only when named"
+      description="When on, only acquires that name this backend use it. Unnamed acquires, spares, warm boxes and fallbacks skip it. Projects still decide which threads may name it."
+      action={<SavedTick show={instant.isSaved(key)} />}
+    >
+      <Card>
+        <Rows>
+          <label className="flex items-center justify-between gap-4 px-4 py-2.5 text-xs text-foreground">
+            <span className="min-w-0 break-words">Only when named</span>
+            <RowControl>
+              <Switch
+                data-draft-path={backendOnlyWhenNamedPath(config.id)}
+                aria-label={`${label}: only when named`}
+                checked={checked}
+                aria-disabled={instant.pending !== null || undefined}
+                onCheckedChange={(on) => void instant.run(writes.backendOnlyWhenNamed(state, config, on, `${label}: only when named`))}
+              />
+            </RowControl>
+          </label>
+          {checked && hasWarm ? (
+            <p className="px-4 py-2.5 text-xs text-muted-foreground">Warm counts stay saved, unused, while this switch is on.</p>
+          ) : null}
+        </Rows>
+      </Card>
+      <RowNote note={instant.note(key)} />
+    </Group>
+  );
+}
+
 export function placedPaths(form: BackendForm, fields: readonly FieldView[]): Path[] {
   const id = form.config.id;
   const placed: Path[] = fields.map((field) => `backends/${id}/fields/${field.key}`);
@@ -483,6 +519,7 @@ function BackendEditor({ config }: { config: BackendConfig }) {
           <>
             {chip ? <Badge>{chip}</Badge> : null}
             {onBbMachine(config) ? <Badge>BB machine</Badge> : null}
+            {config.onlyWhenNamed ? <Badge>Only when named</Badge> : null}
           </>
         }
         description={
@@ -547,6 +584,7 @@ function BackendEditor({ config }: { config: BackendConfig }) {
       </Group>
       {machine ? <MachineCard config={config} machines={machines} onCheck={runCheck} checking={running} /> : null}
       <InUseCard state={form.state} config={form.config} />
+      <BackendOnlyWhenNamed config={form.config} label={label} />
       <BackendProjects config={form.config} label={label} />
       <BackendKinds config={form.config} driver={driver} label={label} />
       <FieldCards form={form} groups={groups} forced={forced} custom={(group) => (group.id === "gpus" ? <GpusGroup form={form} title={group.title} fields={group.fields} /> : null)} />

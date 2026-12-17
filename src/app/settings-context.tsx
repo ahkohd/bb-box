@@ -5,7 +5,7 @@ import { gpuWhenNotAsked, isGpuPart } from "../core/gpu.ts";
 import type { ApplyResult, ConfigState } from "../plugin/contract.ts";
 import type { DockerHostView } from "../plugin/docker-hosts.ts";
 import { submittedWrite, type InstantWrite, type Operation } from "./settings-drafts.ts";
-import { backendFieldPath, backendKindsPath, backendPath, backendProjectsPath, kindsText, projectsText, candidateOf, fileIsStored, filePath, hostPath, imageBakePath, imagePath, plain, snapshotPath, storedAt, type EditValue, type Path, type PlainValue } from "./settings-paths.ts";
+import { backendFieldPath, backendKindsPath, backendOnlyWhenNamedPath, backendPath, backendProjectsPath, kindsText, projectsText, candidateOf, fileIsStored, filePath, hostPath, imageBakePath, imagePath, plain, snapshotPath, storedAt, type EditValue, type Path, type PlainValue } from "./settings-paths.ts";
 import type { Instant } from "./settings-saving.tsx";
 import type { SettingsNav } from "./settings-nav.ts";
 import { machineHostId } from "./settings-status.ts";
@@ -42,6 +42,7 @@ export interface SettingsWrites {
   backendLabel(state: ConfigState, config: BackendConfig, label: string, what: string): InstantWrite;
   backendProjects(state: ConfigState, config: BackendConfig, projects: readonly string[], what: string, say: (projects: readonly string[]) => string): InstantWrite;
   backendKinds(state: ConfigState, config: BackendConfig, kinds: readonly string[], what: string, say: (kinds: readonly string[]) => string): InstantWrite;
+  backendOnlyWhenNamed(state: ConfigState, config: BackendConfig, on: boolean, what: string): InstantWrite;
   removeBackend(state: ConfigState, config: BackendConfig, what: string): InstantWrite;
   hostOn(state: ConfigState, config: BackendConfig, host: string, on: boolean, what: string): InstantWrite;
   kindOn(state: ConfigState, id: string, on: boolean, what: string): InstantWrite;
@@ -61,6 +62,7 @@ export const switchKey = {
   backendLabel: (id: string) => `backend-label:${id}`,
   backendProjects: (id: string) => `backend-projects:${id}`,
   backendKinds: (id: string) => `backend-kinds:${id}`,
+  backendOnlyWhenNamed: (id: string) => `backend-only-when-named:${id}`,
   removeBackend: (id: string) => `remove-backend:${id}`,
   host: (id: string, name: string) => `host:${id}:${name}`,
   kind: (id: string) => `kind:${id}`,
@@ -119,6 +121,10 @@ export function settingsWrites(rpc: { call: (...args: never[]) => Promise<unknow
     backendKinds(state, config, kinds, what, say) {
       const path = backendKindsPath(config.id);
       return pathWrite(state, switchKey.backendKinds(config.id), what, path, plain(kindsText(kinds)), kinds, (latest) => say(latest.document.backends.find((backend) => backend.id === config.id)?.kinds ?? []));
+    },
+    backendOnlyWhenNamed(state, config, on, what) {
+      const path = backendOnlyWhenNamedPath(config.id);
+      return pathWrite(state, switchKey.backendOnlyWhenNamed(config.id), what, path, plain(on), on, settingWords(path, onOff));
     },
     removeBackend(state, config, what) {
       const path = backendPath(config.id);

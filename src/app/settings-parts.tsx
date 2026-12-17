@@ -215,6 +215,7 @@ export function BackendChips({ state, config }: { state: ConfigState; config: Ba
     <>
       {chip ? <Badge>{chip}</Badge> : null}
       {onBbMachine(config) ? <Badge>BB machine</Badge> : null}
+      {config.onlyWhenNamed ? <Badge>Only when named</Badge> : null}
     </>
   );
 }

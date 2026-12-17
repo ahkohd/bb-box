@@ -391,9 +391,11 @@ export function NewBox({
     };
   }, [open, cardMenu, kindId, cards !== undefined, cardTry]);
   const takers = shown.filter((offer) => blockedWhy(offer) === null);
+  const autoTakers = takers.filter((offer) => !offer.onlyWhenNamed);
   // One offer is no choice: its row stands alone, checked, and nothing goes as `on` (044's first with room is that one).
   const choiceless = offers.length <= 1;
-  const onOffer = choiceless ? (shown[0] ?? null) : (takers.find((offer) => offer.backend === on) ?? null);
+  const allowAuto = !choiceless && shown.some((offer) => !offer.onlyWhenNamed) && (autoTakers.length > 0 || takers.length === 0);
+  const onOffer = choiceless ? (shown[0] ?? null) : (takers.find((offer) => offer.backend === on) ?? (allowAuto ? null : (takers[0] ?? null)));
   const gpuPreview = onOffer ? [onOffer] : filtered.filter((offer) => blockedWhy(offer) === null);
   const presets = kind?.presets ?? [];
   const choices: Choice2[] = [...presets.map((preset) => preset.name), CUSTOM];
@@ -487,14 +489,15 @@ export function NewBox({
   const typedName = name.trim();
   const nameWrong = machine ? nameProblem(typedName) : null;
   // "First with room" with every provider shown names none; with the filters hiding some, it names the shown ones, as a list when there are several, so the box never lands outside the filter (044).
+  const autoShown = shown.filter((offer) => !offer.onlyWhenNamed);
   const sendOn: string | string[] | undefined = choiceless
-    ? undefined
+    ? onOffer?.onlyWhenNamed ? onOffer.backend : undefined
     : onOffer
       ? onOffer.backend
-      : shown.length && shown.length < offers.length
-        ? shown.length === 1
-          ? shown[0]!.backend
-          : shown.map((offer) => offer.backend)
+      : shown.length && shown.length < offers.length && autoShown.length
+        ? autoShown.length === 1
+          ? autoShown[0]!.backend
+          : autoShown.map((offer) => offer.backend)
         : undefined;
   /** Filters that leave no provider: nothing to create. */
   const noMatch = !choiceless && !shown.length;
@@ -540,7 +543,7 @@ export function NewBox({
     );
   };
   // The provider choice: "First with room" when there is one to make, then the rows the filters leave.
-  const providerValues: (string | null)[] = [...(choiceless || !shown.length ? [] : [null]), ...takers.map((offer) => offer.backend)];
+  const providerValues: (string | null)[] = [...(allowAuto ? [null] : []), ...takers.map((offer) => offer.backend)];
   const providerIndex = Math.max(0, providerValues.indexOf(onOffer?.backend ?? null));
   const kindOptions = FORM_FILTERS.map((option) => ({ value: option.id, label: option.label, disabled: option.id !== "all" && !offers.some((offer) => formFilterOf(offer) === option.id) }));
   const runsOnChoiceList = [{ value: "any", label: "Any machine" }, ...runsOnChoices.map((os) => ({ value: os, label: RUNS_ON_WORDS[os] }))];
@@ -808,7 +811,7 @@ export function NewBox({
               ) : null}
             </div>
             <div role="radiogroup" aria-label="Provider" className="space-y-2" onKeyDown={(event) => arrows(event, providerValues.length, providerIndex, (position) => { setOn(providerValues[position] ?? null); providerOptions.current[position]?.focus(); })}>
-              {!choiceless && shown.length ? (
+              {allowAuto ? (
                 <button
                   ref={(element) => {
                     providerOptions.current[0] = element;
@@ -821,7 +824,7 @@ export function NewBox({
                   className={rowClass(onOffer === null)}
                 >
                   <span className="block text-xs text-foreground">First with room</span>
-                  <span className="mt-0.5 block text-2xs text-muted-foreground">{takers.length === 0 ? "None below can take it now" : takers.length === 1 ? "The one below" : `Any of the ${takers.length} below, in order`}</span>
+                  <span className="mt-0.5 block text-2xs text-muted-foreground">{autoTakers.length === 0 ? "None below can take it now" : autoTakers.length < takers.length ? `${autoTakers.length} of the ${takers.length} below; only-when-named skipped` : autoTakers.length === 1 ? "The one below" : `Any of the ${autoTakers.length} below, in order`}</span>
                 </button>
               ) : null}
               {shown.map((offer, index) => (
@@ -834,7 +837,7 @@ export function NewBox({
                   unavailable={(cardMenu ? gpuRowReason(forGpu(offer), chosenGpu) : null) ?? blockedWhy(offer)}
                   onClick={() => setOn(offer.backend)}
                   optionRef={(element) => {
-                    providerOptions.current[index + (choiceless ? 0 : 1)] = element;
+                    providerOptions.current[index + (allowAuto ? 1 : 0)] = element;
                   }}
                   info={profile ? <ProviderInfo offer={offer} among={offers} loaded={profiles.get(offer.backend)} load={() => loadProfile(offer.backend)} /> : undefined}
                 />
