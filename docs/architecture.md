@@ -993,7 +993,7 @@ the API client, ownership tags, TLS pin and settings. Set up by
   ballooned VMs never count as held. The remaining available memory must cover
   the guest's memory plus the effective `start-memory-margin-mib` (16 GiB by
   default, capped at a quarter of the node's total memory and enforced at
-  placement too). The gate also requires free swap of at least
+  placement too). The gate also checks free swap against
   `start-swap-free-mib` (2048 MiB by default, capped at 5% of total swap, 0
   off, skipped when the node has no swap) from `/nodes/{node}/status`, and on
   Proxmox VE 9 checks memory stalls (`pressurememorysome`) from
@@ -1003,7 +1003,10 @@ the API client, ownership tags, TLS pin and settings. Set up by
   cache) at most `start-memory-pressure-percent` (5%, 0 off, up to 99%).
   Readings over 3 minutes old are ignored; on an `rrddata` error the gate keeps
   the last good reading while under 3 minutes old and otherwise retries on the
-  next poll without caching; Proxmox VE 8 or missing fields skip the stall rule. A thread's starts start in arrival order without
+  next poll without caching; Proxmox VE 8 or missing fields skip the stall rule.
+  With a usable stall reading, low free swap holds a start only together with
+  short available memory or stalls over the limit; without a usable stall
+  reading, low free swap holds a start on its own (decision 134). A thread's starts start in arrival order without
   head-of-line blocking, and no refill starts while one waits, polling every 10 s up to
   `start-memory-wait-seconds` (600 s). Heavy VMs boot one at a time per node
   until no running heavy VM has an uptime under `heavy-start-settle-seconds`

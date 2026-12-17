@@ -110,7 +110,7 @@ which records still stand as written. The current design as a whole is in
 | [103](103-a-mac-measurement-that-does-not-finish-says-not-known-and-never-replaces-one-that-did.md) | A Mac measurement that does not finish says not known, and never replaces one that did | Accepted; extends 065; [results](103-results.md) |
 | [104](104-a-card-nvidia-smi-did-not-read-is-not-known-yet-and-blocks-only-itself.md) | A card nvidia-smi did not read is not known yet, and blocks only itself | Accepted; supersedes 071's rule for incomplete readings |
 | [105](105-the-live-agent-pointer-changes-shape-by-the-rules-recordings-use.md) | The live agent pointer changes shape by the rules recordings use | Accepted; extends 073 and 102 |
-| [106](106-proxmox-guests-wait-for-free-host-memory-and-heavy-vms-boot-one-at-a-time.md) | Proxmox guests wait for free host memory, and heavy VMs boot one at a time | Accepted |
+| [106](106-proxmox-guests-wait-for-free-host-memory-and-heavy-vms-boot-one-at-a-time.md) | Proxmox guests wait for free host memory, and heavy VMs boot one at a time | Partly superseded by 134 |
 | [107](107-proxmox-qemu-boxes-enable-the-virtio-balloon-device.md) | Proxmox QEMU boxes enable the virtio balloon device | Accepted; extends 106 |
 | [108](108-proxmox-lxc-boxes-get-swap-in-proportion-to-their-memory.md) | Proxmox LXC boxes get swap in proportion to their memory | Accepted |
 | [109](109-proxmox-lxc-reclaims-idle-page-cache-through-cgroup-memory-reclaim.md) | Proxmox LXC reclaims cold page cache from idle containers through cgroup memory.reclaim | Accepted |
@@ -138,3 +138,4 @@ which records still stand as written. The current design as a whole is in
 | [131](131-box-stats-count-ios-and-android-boxes-as-their-own-os.md) | Box stats count iOS and Android boxes as their own OS | Accepted; extends 115 and 127 |
 | [132](132-the-ios-image-build-installs-bbs-app-itself.md) | The iOS image build installs BB's app itself | Accepted; extends 049 and 063 |
 | [133](133-simulator-preferences-shmem-is-shared-with-the-developer-group.md) | Simulator preferences shared memory is shared with the developer group | Accepted; extends 064 |
+| [134](134-low-free-swap-holds-a-proxmox-start-only-with-another-sign-of-pressure.md) | Low free swap holds a Proxmox start only with another sign of pressure | Accepted; partly supersedes 106 |

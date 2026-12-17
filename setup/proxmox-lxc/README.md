@@ -639,7 +639,7 @@ fields against the host; Save and turn on saves them. From a terminal,
 | `start-memory-margin-mib` | `16384` | free host memory that must remain after a guest starts, capped at a quarter of node RAM |
 | `start-memory-wait-seconds` | `600` | seconds a start waits for free memory, low memory stalls and free swap before failing, checked every 10 s; 0 refuses at once |
 | `start-memory-pressure-percent` | `5` | highest memory stall percentage allowed before a start, from the newest completed minute's mean (`cf=AVERAGE`) of Proxmox VE 9's 10-second samples in RRD data (up to two minutes old, or three minutes with the 60 s cache); skipped on Proxmox VE 8 or when stale or missing; 0 turns the rule off |
-| `start-swap-free-mib` | `2048` | free swap, in MiB, required on the node before a start, capped at 5% of total swap; skipped when the node has no swap; 0 turns the rule off |
+| `start-swap-free-mib` | `2048` | free swap, in MiB, required on the node before a start, capped at 5% of total swap (holds alone only without a usable Proxmox VE 9 memory stall reading); skipped when the node has no swap; 0 turns the rule off |
 | `swap-percent` | `25` | swap given to each container as a percentage of its memory, from 0 to 100, with a floor of 512 MiB; 0 gives 512 MiB |
 | `idle-cache-reclaim` | `true` | reclaim cold page cache from idle containers during upkeep through cgroup `memory.reclaim` with `swappiness=0` |
 | `idle-cache-minutes` | `15` | minutes a running container must stay at low CPU before its cold page cache is reclaimed (1 to 1440) |
@@ -683,21 +683,23 @@ fields against the host; Save and turn on saves them. From a terminal,
   ballooned VMs do not count as held. The remaining memory must cover the
   guest's memory plus the effective `start-memory-margin-mib` (16 GiB by
   default, capped at a quarter of the node's total memory and checked before
-  cloning as well). When the node has swap, free swap must also be at least
-  `start-swap-free-mib` (2048 MiB by default, capped at 5% of total swap, 0
-  off). On Proxmox VE 9, the gate also checks memory stalls
+  cloning as well). On Proxmox VE 9, the gate checks memory stalls
   (`pressurememorysome`) from RRD data (`cf=AVERAGE`, 5 s timeout), cached for
   60 s per node: the newest completed minute's mean of Proxmox's 10-second
   samples (up to two minutes old, or up to three minutes with the cache) at most
   `start-memory-pressure-percent` (5%, 0 off). Readings over 3 minutes old are
   ignored; on an `rrddata` error, the last good reading stays in use while under
   3 minutes old and otherwise the next poll tries again. Proxmox VE 8 or missing
-  fields skip the stall rule, and `bb box doctor` reports each reading, its
-  effective limit, any skipped or stale rule, warns if swap or stalls are
-  currently blocking starts, and notes that per-bank (NUMA) free memory is not
-  read from Proxmox's API. When memory
-  is short, stalls are high or swap is low, the start waits and checks every
-  10 s for up to `start-memory-wait-seconds` (600 s by default), showing why on
+  fields skip the stall rule. When the node has swap, the gate also checks free
+  swap against `start-swap-free-mib` (2048 MiB by default, capped at 5% of total
+  swap, 0 off): with a usable stall reading, low free swap holds a start only
+  together with short memory or stalls over the limit; without a usable stall
+  reading, low free swap holds a start on its own (decision 134). `bb box
+  doctor` reports each reading, its effective limit, any skipped or stale rule,
+  warns when stalls, short memory or swap currently hold starts, and notes that
+  per-bank (NUMA) free memory is not read from Proxmox's API. When any holding
+  sign is active, the start waits and checks every 10 s for up to
+  `start-memory-wait-seconds` (600 s by default), showing every holding sign on
   the box's progress, then fails rather than starting anyway.
   Among a thread's starts, the gate starts the first that fits, in arrival
   order, so a large waiting VM does not block smaller containers that fit. A
@@ -712,10 +714,11 @@ fields against the host; Save and turn on saves them. From a terminal,
   also updates its swap to the current `swap-percent`. Per-container swap caps
   can add up to more than the host's swap (for example, five 64 GiB containers
   at 25% can swap up to 80 GiB on a host with 72 GiB of swap). Full swap does
-  not drain by itself: once free swap falls below `start-swap-free-mib`, new
-  starts and warm refills wait and then fail until a box is stopped or
-  released, and containers that cannot swap fall back to file cache reclaim. On
-  hosts whose swap is zram, swapped pages consume host RAM outside any
+  not drain by itself: when free swap falls below `start-swap-free-mib`, new
+  starts and warm refills wait only if memory stalls are over the limit,
+  available memory is short, or no usable memory stall reading exists (such as
+  on Proxmox VE 8), and containers that cannot swap fall back to file cache
+  reclaim. On hosts whose swap is zram, swapped pages consume host RAM outside any
   container's memory limit, which only the start gate's free-memory rule sees.
   Lower `swap-percent` when the containers' swap caps add up to more than the
   host's swap.

@@ -87,7 +87,7 @@ checks give its public key; the templates must then be built with it.
 | `start-memory-margin-mib` | Free host memory, in MiB, that must remain after a guest starts, capped at a quarter of node RAM. Untouched RAM of running heavy VMs under 10 minutes old counts against it. 16384 (16 GiB) unless set. On both Proxmox LXC and Proxmox QEMU |
 | `start-memory-wait-seconds` | Seconds a guest start waits for free host memory, low memory stalls and free swap before failing, polled every 10 s. 600 unless set; 0 refuses at once. On both Proxmox LXC and Proxmox QEMU |
 | `start-memory-pressure-percent` | Highest memory stall percentage allowed before a guest starts, from the newest completed minute's mean (`cf=AVERAGE`) of Proxmox VE 9's 10-second samples in RRD data (up to two minutes old, or three minutes with the 60 s cache). Skipped on Proxmox VE 8 or when stale or missing. 5 unless set; 0 off; up to 99. On both Proxmox LXC and Proxmox QEMU |
-| `start-swap-free-mib` | Free swap, in MiB, required on the node before a guest starts, capped at 5% of total swap; skipped when the node has no swap. 2048 unless set; 0 off. On both Proxmox LXC and Proxmox QEMU |
+| `start-swap-free-mib` | Free swap, in MiB, required on the node before a guest starts, capped at 5% of total swap (holds alone only without a usable Proxmox VE 9 memory stall reading); skipped when the node has no swap. 2048 unless set; 0 off. On both Proxmox LXC and Proxmox QEMU |
 | `swap-percent` | Swap given to each container as a percentage of its memory, from 0 to 100, with a floor of 512 MiB. 25 unless set; 0 gives 512 MiB. Containers made with another value pick it up on a resize that changes their size, a restore or when made again. Lower it when containers' swap caps add up to more than host swap. On Proxmox LXC |
 | `idle-cache-reclaim` | Reclaim cold inactive page cache from idle containers during upkeep (after warm top-ups) through cgroup `memory.reclaim` with `swappiness=0`, keeping 128 MiB of non-shmem file cache warm and leaving busy boxes, warm boxes, spares, active file pages, anonymous memory and shmem untouched. On (`true`) unless set. On Proxmox LXC |
 | `idle-cache-minutes` | Minutes a running container must stay at low CPU before its cold page cache is reclaimed. 15 unless set; accepts 1 to 1440. On Proxmox LXC |
@@ -99,11 +99,13 @@ recent heavy VMs and their untouched RAM are read from the node's running QEMU
 VMs (covering multiple installs and manual starts), containers and ballooned
 VMs never count as held, the effective margin is capped at a quarter of node
 RAM and enforced at placement and in `bb box doctor`, free swap (capped at 5%
-of total swap) and Proxmox VE 9 RRD memory stalls (cached for 60 s per node,
+of total swap; holding alone only when no usable Proxmox VE 9 memory stall
+reading exists) and Proxmox VE 9 RRD memory stalls (cached for 60 s per node,
 ignored when over 3 minutes old, skipped when absent) are checked before
-admission and reported by `bb box doctor` (warning when currently blocking,
-alongside a note that per-bank NUMA free memory is not read from Proxmox's
-API), fitting guests bypass larger waiting ones without head-of-line blocking,
+admission and reported by `bb box doctor` (warning when currently holding
+starts, alongside a note that per-bank NUMA free memory is not read from
+Proxmox's API), fitting guests bypass larger waiting ones without head-of-line
+blocking,
 and warm and spare refills check the gate before cloning with a wait of 0 s.
 
 ## GPU boxes

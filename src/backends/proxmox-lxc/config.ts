@@ -459,7 +459,7 @@ const LATER_SETTINGS: Readonly<Record<string, PluginSettingDescriptor>> = {
     type: "number",
     label: "Proxmox LXC: free swap required to start (MiB)",
     description:
-      "Free swap, in MiB, required on the node before a guest starts, capped at 5% of total swap. Skipped when the node has no swap. 0 turns the rule off.",
+      "Free swap, in MiB, required on the node before a guest starts, capped at 5% of total swap. With a fresh Proxmox VE 9 memory stall reading, low swap holds a start only together with short memory or high stalls; without one (such as on Proxmox VE 8), it holds a start on its own. Skipped when the node has no swap. 0 turns the rule off.",
     default: LXC_DEFAULTS.startSwapFreeMiB,
   },
   [LXC_KEYS.swapPercent]: {
