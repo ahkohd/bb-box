@@ -108,6 +108,7 @@ interface SwapHold {
   readonly freeBytes: number;
   readonly totalBytes: number;
   readonly limitMiB: number;
+  readonly holdsAlone: boolean;
 }
 
 interface SwapEvaluation {
@@ -323,6 +324,7 @@ function evaluateMemoryGate(
                 freeBytes: nodeStatus.swapFree!,
                 totalBytes: nodeStatus.swapTotal!,
                 limitMiB: effectiveSwapMiB,
+                holdsAlone: !hasUsablePressure,
               }
             : null,
         }
@@ -379,19 +381,20 @@ function stressPartsForError(hold: MemoryHold): string[] {
 }
 
 function gateFixWords(node: string, hold: MemoryHold): string {
+  const swapLimitHelps = hold.swap?.holdsAlone === true;
   if (hold.admission) {
-    if (hold.pressureReason && hold.swap) {
+    if (hold.pressureReason && swapLimitHelps) {
       return `Wait for host load to fall, stop or release a box on ${node}, ask for less memory, or adjust the start memory margin, stall limit and swap limit in ${PRODUCT}'s settings.`;
     }
     if (hold.pressureReason) {
       return `Wait for host load to fall, stop or release a box on ${node}, ask for less memory, or adjust the start memory margin and stall limit in ${PRODUCT}'s settings.`;
     }
-    if (hold.swap) {
+    if (swapLimitHelps) {
       return `Stop or release a box on ${node}, ask for less memory, or adjust the start memory margin and free swap limit in ${PRODUCT}'s settings.`;
     }
     return `Stop or release a box on ${node}, ask for less memory, or lower the start memory margin in ${PRODUCT}'s settings.`;
   }
-  if (hold.pressureReason && hold.swap) {
+  if (hold.pressureReason && swapLimitHelps) {
     return `Wait for host load to fall, stop or release a box on ${node}, or adjust the start memory stall and swap limits in ${PRODUCT}'s settings.`;
   }
   if (hold.pressureReason) {
@@ -470,7 +473,7 @@ export function nodeMemoryGateDoctorReport(input: {
     if (effectiveSwapMiB === 0) {
       swapNote = `Swap: ${formatSwapBytes(status.swapFree)} of ${formatSwapBytes(status.swapTotal)} free (effective floor 0 MiB${capped}, swap rule skipped).`;
     } else if (evaluation.swap.low && !evaluation.swap.holds) {
-      swapNote = `Swap: ${formatSwapBytes(status.swapFree)} of ${formatSwapBytes(status.swapTotal)} free (below ${formatMiB(effectiveSwapMiB)}${capped}, does not hold starts while memory stalls are within the limit).`;
+      swapNote = `Swap: ${formatSwapBytes(status.swapFree)} of ${formatSwapBytes(status.swapTotal)} free (below ${formatMiB(effectiveSwapMiB)}${capped}, does not hold starts while memory stalls are within the limit and available memory covers the guest plus the start memory margin).`;
     } else {
       swapNote = `Swap: ${formatSwapBytes(status.swapFree)} of ${formatSwapBytes(status.swapTotal)} free (needs at least ${formatMiB(effectiveSwapMiB)}${capped}).`;
       swapWarning = evaluation.swap.holds;

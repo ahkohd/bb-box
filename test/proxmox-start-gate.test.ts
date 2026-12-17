@@ -1760,6 +1760,8 @@ test("swap with PSI: full swap starts when RAM is free and stalls are low, and w
   assert.ok(stallError instanceof BackendError);
   assert.match(stallError.message, /memory stalls 8%, at most 5%/);
   assert.match(stallError.message, /free swap 339 MiB of 72 GiB, needs at least 2 GiB/);
+  assert.match(stallError.message, /raise the start memory stall limit/);
+  assert.doesNotMatch(stallError.message, /swap limit/);
   assert.equal(api.guests.get(7633)!.status, "stopped");
 
   await clock.advance(PRESSURE_CACHE_MS);
@@ -1792,6 +1794,8 @@ test("swap with PSI: full swap starts when RAM is free and stalls are low, and w
   assert.ok(ramError instanceof BackendError);
   assert.match(ramError.message, /short by 2 GiB of free memory/);
   assert.match(ramError.message, /free swap 339 MiB of 72 GiB, needs at least 2 GiB/);
+  assert.match(ramError.message, /lower the start memory margin/);
+  assert.doesNotMatch(ramError.message, /swap limit/);
   assert.equal(api.guests.get(7634)!.status, "stopped");
 
   await clock.advance(PRESSURE_CACHE_MS);
@@ -1819,6 +1823,7 @@ test("swap with PSI: full swap starts when RAM is free and stalls are low, and w
   const ve8Error = await ve8Fails;
   assert.ok(ve8Error instanceof BackendError);
   assert.match(ve8Error.message, /free swap 339 MiB of 72 GiB, needs at least 2 GiB/);
+  assert.match(ve8Error.message, /lower the free swap limit/);
   assert.equal(api.guests.get(7635)!.status, "stopped");
 
   await clock.advance(PRESSURE_CACHE_MS);
@@ -1862,7 +1867,7 @@ test("swap with PSI: full swap starts when RAM is free and stalls are low, and w
   assert.equal(dec17Doctor?.fix, null);
   assert.match(
     dec17Doctor?.detail ?? "",
-    /Swap: 339 MiB of 72 GiB free \(below 2 GiB, does not hold starts while memory stalls are within the limit\)/,
+    /Swap: 339 MiB of 72 GiB free \(below 2 GiB, does not hold starts while memory stalls are within the limit and available memory covers the guest plus the start memory margin\)/,
   );
 
   api.swap = { total: 72 * GIB, free: 1 * mib };
@@ -2045,7 +2050,7 @@ test("pressure and swap settings validate on both Proxmox backends and doctor re
   assert.equal(lowSwapLowStall?.status, "ok");
   assert.match(
     lowSwapLowStall?.detail ?? "",
-    /Swap: 100 MiB of 8 GiB free \(below 409 MiB, capped at 5% of total swap from 2 GiB, does not hold starts while memory stalls are within the limit\)/,
+    /Swap: 100 MiB of 8 GiB free \(below 409 MiB, capped at 5% of total swap from 2 GiB, does not hold starts while memory stalls are within the limit and available memory covers the guest plus the start memory margin\)/,
   );
 
   api.memoryPressure = null;
