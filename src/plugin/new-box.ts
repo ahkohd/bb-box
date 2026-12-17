@@ -83,7 +83,7 @@ export function newBoxProvider(deps: NewBoxDeps): PluginMachineProviderDeclarati
       if (!offers.some((candidate) => !boxes.onlyWhenNamed(candidate.backend.id))) {
         return {
           action: "refuse",
-          message: `${kind.label} boxes are offered only when a backend is named, and New box does not name one. Choose the backend in the Box panel's New box form, or run bb box acquire ${kind.id} --on <backend>.`,
+          message: `A thread cannot start on a new ${kind.label} box: ${kind.label} boxes are offered only when a backend is named, and New box does not name one. Start the thread elsewhere, then get a box from the named backend with the Box panel's New box form or bb box acquire ${kind.id} --on <backend>.`,
         };
       }
       // BB adds a new box's machine through bb-box's provider, with its installer for Linux and macOS only. A Windows box joins

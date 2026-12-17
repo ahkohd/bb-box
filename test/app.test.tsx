@@ -8394,14 +8394,30 @@ test("New box hides First with room when every offer is offered only when named 
   fireEvent.click(slot.getByRole("button", { name: "New box" }));
   const providers = await screen.findByRole("radiogroup", { name: "Provider" });
   expect(within(providers).queryByRole("radio", { name: /^First with room/ })).toBeNull();
-  expect(within(providers).getAllByRole("radio").map((option) => option.getAttribute("aria-checked"))).toEqual(["false", "false"]);
+  const radios = within(providers).getAllByRole("radio");
+  expect(radios.map((option) => option.getAttribute("aria-checked"))).toEqual(["false", "false"]);
+  expect(radios.map((option) => option.tabIndex)).toEqual([0, -1]);
   const create = screen.getByRole("button", { name: "Create box" }) as HTMLButtonElement;
   expect(create.disabled).toBe(true);
   expect(screen.getByText("Choose a provider.")).toBeTruthy();
-  fireEvent.click(within(providers).getAllByRole("radio")[1]!);
+  radios[0]!.focus();
+  fireEvent.keyDown(providers, { key: "ArrowDown" });
+  expect(radios.map((option) => option.getAttribute("aria-checked"))).toEqual(["false", "true"]);
+  expect(radios.map((option) => option.tabIndex)).toEqual([-1, 0]);
+  expect(document.activeElement).toBe(radios[1]);
   expect(create.disabled).toBe(false);
   fireEvent.click(create);
   await waitFor(() => expect(changes.filter((change) => change.startsWith("acquire"))).toEqual(["acquire macos on ssh-pool:b"]));
+  cleanup();
+
+  const full = server([], { kinds: [macos], rooms: { "ssh-pool:a": "Full", "ssh-pool:b": "Full" } });
+  const blocked = panel(full.handlers);
+  await blocked.findByText("No boxes yet");
+  fireEvent.click(blocked.getByRole("button", { name: "New box" }));
+  await screen.findByRole("radiogroup", { name: "Provider" });
+  expect(await screen.findByText("None below can take it now.")).toBeTruthy();
+  expect(screen.queryByText("Choose a provider.")).toBeNull();
+  expect((screen.getByRole("button", { name: "Create box" }) as HTMLButtonElement).disabled).toBe(true);
 });
 
 test("New box sends on for a single only-when-named offer (#1661)", async () => {

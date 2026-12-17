@@ -269,7 +269,8 @@ test("desktopsOnDemand skips onlyWhenNamed backends and newBoxProvider refuses n
   const verdict = await provider.validate!({ inputs: { kind: "macos" }, key: "k", signal: new AbortController().signal } as never);
   assert.equal(verdict.action, "refuse");
   if (verdict.action === "refuse") {
-    assert.match(verdict.message, /^macOS boxes are offered only when a backend is named/);
+    assert.match(verdict.message, /^A thread cannot start on a new macOS box:/);
+    assert.match(verdict.message, /Start the thread elsewhere/);
     assert.match(verdict.message, /bb box acquire macos --on/);
   }
 });

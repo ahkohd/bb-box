@@ -556,7 +556,9 @@ export function NewBox({
     (noMatch
       ? "No provider matches these filters."
       : needsChoice
-        ? "Choose a provider."
+        ? takers.length > 0
+          ? "Choose a provider."
+          : "None below can take it now."
         : buildingFirst
         ? `BB Box builds the ${buildingFirst.kind.windowing === "wayland" ? "Wayland desktop image" : "desktop image"} on ${onDemand!.machine} first, ${estimate(buildingFirst.took, DESKTOP_BUILD_WORDS)}, then makes the box.`
         : null);
@@ -839,6 +841,7 @@ export function NewBox({
                   among={offers}
                   ready={readyOn(offer)}
                   selected={onOffer?.backend === offer.backend}
+                  tabIndex={onOffer?.backend === offer.backend || (needsChoice && takers[0]?.backend === offer.backend) ? 0 : -1}
                   unavailable={(cardMenu ? gpuRowReason(forGpu(offer), chosenGpu) : null) ?? blockedWhy(offer)}
                   onClick={() => setOn(offer.backend)}
                   optionRef={(element) => {

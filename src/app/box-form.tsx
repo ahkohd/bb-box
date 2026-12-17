@@ -419,6 +419,7 @@ export function ProviderRow({
   optionRef,
   info,
   unavailable = null,
+  tabIndex,
 }: {
   offer: OfferView;
   /** The kind's other offers, whose names this row's must not repeat. */
@@ -429,6 +430,7 @@ export function ProviderRow({
   optionRef?: (element: HTMLButtonElement | null) => void;
   info?: ReactNode;
   unavailable?: string | null;
+  tabIndex?: number;
 }) {
   const blocked = unavailable !== null;
   return (
@@ -439,7 +441,7 @@ export function ProviderRow({
         role="radio"
         aria-checked={selected}
         aria-disabled={blocked || undefined}
-        tabIndex={selected ? 0 : -1}
+        tabIndex={tabIndex ?? (selected ? 0 : -1)}
         onClick={() => {
           if (!blocked) onClick();
         }}
