@@ -261,7 +261,7 @@ Add only the namespace flag combinations and mount syscalls the installed
 Bubblewrap needs. Diagnostic amd64 traces showed these clone flags:
 
 - Claude Code 2.1.341 dependency trial: `CLONE_NEWNS`, `CLONE_NEWUSER`,
-  `CLONE_NEWNE`T and `SIGCHLD` (`0x50020011`).
+  `CLONE_NEWNET` and `SIGCHLD` (`0x50020011`).
 - Claude Code 2.1.341 sandboxed Bash: adds `CLONE_NEWPID` (`0x70020011`).
 - Codex: also includes `CLONE_NEWIPC` (`0x78020011`).
 
