@@ -1087,8 +1087,11 @@ export function movedText(copy: MovedCopy): string {
 
 export const RECENT_EVENTS = 5;
 
-export function eventForAgent(event: BoxEvent): BoxEvent {
-  return event.words ? { ...event, words: factsOnly(event.words.replaceAll(holderWords(OPERATOR), agentHolderWords(OPERATOR)), "") || null } : event;
+export function eventForAgent(event: BoxEvent, legacyError?: BoxRecord["agentError"]): BoxEvent {
+  const { agentWords, ...shown } = event;
+  const legacyWords = event.kind === "acquire-failed" && legacyError && legacyError.of === event.words ? legacyError.words : null;
+  const words = agentWords ?? legacyWords ?? shown.words;
+  return { ...shown, words: words ? factsOnly(words.replaceAll(holderWords(OPERATOR), agentHolderWords(OPERATOR)), "") || null : null };
 }
 
 export function eventLine(event: BoxEvent): string {

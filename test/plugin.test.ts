@@ -52,6 +52,7 @@ import { openSignIn, readDesktopFile, tasksDesktop, writeDesktopFile, type FakeD
 import { FakeSelkies } from "./fake-selkies.ts";
 import { fakeDaemon, fakeFfmpeg, joined, tempDir, testContext } from "./helpers.ts";
 import { dockerConfig, fakeDockerHost } from "./fake-docker.ts";
+import { dockerDriver } from "../src/backends/docker/index.ts";
 import { DockerBackend } from "../src/backends/docker/backend.ts";
 import { stoppedTwiceWords } from "../src/device/ios-driver.ts";
 import { wholeCardsOffForFork } from "../src/core/gpu.ts";
@@ -9226,6 +9227,48 @@ test("box_status gives an agent an event's facts without the next steps people r
   assert.doesNotMatch(status, /Release a box|raise the most boxes/);
   const history = (await harness.behavior.runCli(["history", failed.name, "--thread", THREAD])).stdout ?? "";
   assert.match(history, new RegExp(`UTC: Acquire failed by the agent in thread ${THREAD}\\. The host ran out of memory\\. Release a box, or raise the most boxes in BB Box's settings\\.\n`));
+});
+
+test("box_status keeps a failed Docker Bubblewrap acquire factual without changing human history", async (t) => {
+  const docker = fakeDockerHost({ apparmor: true, sandboxMissing: true });
+  const policy = join(docker.root, "seccomp.json");
+  writeFileSync(policy, JSON.stringify({ defaultAction: "SCMP_ACT_ERRNO", syscalls: [] }));
+  const { harness, app, tool } = await start({ "fake-enabled": false }, {
+    drivers: [{ ...dockerDriver, create: (config, context) => new DockerBackend(config, context, { binary: docker.binary, readyTimeoutMs: 2_000 }) }],
+  });
+  t.after(() => harness.lifecycle.dispose());
+  const before = app.configuration.exported();
+  const applied = await app.configuration.apply({
+    ...before, backends: [{
+      id: "docker", type: "docker", enabled: true,
+      fields: { privileged: false, "sandbox-apparmor-profile": "bbbox-test", "sandbox-seccomp-profile": policy },
+    }],
+  }, before.revision);
+  assert.ok(applied.ok, JSON.stringify(applied));
+
+  await tool("box_acquire", { kind: "linux", on: "docker" });
+  const failed = await app.boxes.settled(await only(app));
+  assert.equal(failed?.state, "failed");
+  assert.match(failed.error ?? "", /Rebuild the box image or install its bubblewrap package/);
+  const failure = app.boxLog.events(failed.id).find((event) => event.kind === "acquire-failed");
+  assert.ok(failure);
+  assert.match(failure?.agentWords ?? "", /Bubblewrap \(bwrap\) is missing/);
+  const status = text(await tool("box_status", { box: failed.name }));
+  const [, recent] = status.split("Recent events, newest first:\n");
+  assert.ok(recent, status);
+  assert.match(recent, /Acquire failed[^\n]*Bubblewrap \(bwrap\) is missing/);
+  assert.doesNotMatch(recent, /Rebuild the box image|install its bubblewrap package|seccomp file where the Docker CLI runs/);
+  const history = (await harness.behavior.runCli(["history", failed.name, "--thread", THREAD])).stdout ?? "";
+  assert.match(history, /Acquire failed[^\n]*Bubblewrap \(bwrap\) is missing[^\n]*Rebuild the box image or install its bubblewrap package/);
+  await app.boxes.update(failed, () => ({ error: null, agentError: null }));
+  const withoutCurrentError = text(await tool("box_status", { box: failed.name }));
+  assert.match(withoutCurrentError, /Acquire failed[^\n]*Bubblewrap \(bwrap\) is missing/);
+  assert.doesNotMatch(withoutCurrentError, /Rebuild the box image|install its bubblewrap package/);
+  await app.boxes.update(failed, () => ({ error: failed.error, agentError: failed.agentError }));
+  app.boxLog.record({ ...failure, agentWords: undefined });
+  const withLegacyEvent = text(await tool("box_status", { box: failed.name }));
+  assert.equal((withLegacyEvent.match(/Acquire failed[^\n]*Bubblewrap \(bwrap\) is missing/g) ?? []).length, 2);
+  assert.doesNotMatch(withLegacyEvent, /Rebuild the box image|install its bubblewrap package/);
 });
 
 test("a desktop tab says a box was transferred only to the thread that transferred it", async (t) => {

@@ -150,6 +150,7 @@ export const BOX_LOG_MIGRATIONS: readonly string[] = [
   BOX_TRANSFERS_MIGRATION,
   BOX_BACKEND_NAMES_MIGRATION,
   BOX_NO_COST_MIGRATION,
+  `ALTER TABLE ${SCHEMA}.box_events ADD COLUMN agent_words TEXT CHECK(agent_words IS NULL OR length(CAST(agent_words AS BLOB)) <= ${EVENT_WORDS_BYTES})`,
 ];
 
 export const ATTACHED_ROW_CAP = 20_000;
@@ -183,6 +184,7 @@ interface Row {
   agent: string | null;
   why: string | null;
   words: string | null;
+  agent_words: string | null;
   observed: ObservedState | null;
   observed_at: number | null;
   observed_from: string | null;
@@ -214,6 +216,7 @@ function eventOf(row: Row): BoxEvent {
     kind: row.kind,
     by: actorOf(row),
     words: row.words,
+    ...(row.agent_words === null ? {} : { agentWords: row.agent_words }),
     observed: row.observed && row.observed_at !== null ? { state: row.observed, at: row.observed_at, from: row.observed_from ?? "" } : null,
     parts: row.parts ? (row.parts.split(",") as SizePart[]) : null,
     backend: row.backend,
@@ -334,10 +337,11 @@ export class BoxLogStore implements BoxLog {
       short(event.state),
       event.power ?? null,
       storedFacts(event.facts),
+      short(event.agentWords, EVENT_WORDS_BYTES),
     ];
     const insert = () =>
       db.prepare(
-        `INSERT INTO ${this.#table()} (box, thread, name, at, kind, who, agent, why, words, observed, observed_at, observed_from, parts, backend, state, power, facts) VALUES (${values.map(() => "?").join(", ")})`,
+        `INSERT INTO ${this.#table()} (box, thread, name, at, kind, who, agent, why, words, observed, observed_at, observed_from, parts, backend, state, power, facts, agent_words) VALUES (${values.map(() => "?").join(", ")})`,
       ).run(...values);
     const folding = db.transaction(() => {
       insert();

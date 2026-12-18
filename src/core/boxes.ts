@@ -1570,7 +1570,7 @@ export class Boxes {
     this.#deps.notify(box.threadId);
   }
 
-  #event(box: Pick<BoxRecord, "id" | "threadId" | "name">, kind: BoxEventKind, who: Actor, more: Partial<Pick<BoxEvent, "words" | "observed" | "parts" | "backend" | "state" | "at" | "power" | "facts">> = {}): void {
+  #event(box: Pick<BoxRecord, "id" | "threadId" | "name">, kind: BoxEventKind, who: Actor, more: Partial<Pick<BoxEvent, "words" | "agentWords" | "observed" | "parts" | "backend" | "state" | "at" | "power" | "facts">> = {}): void {
     try {
       this.#deps.events?.record({ box: box.id, thread: box.threadId, name: box.name, kind, by: who, power: POWER_OF_KIND[kind] ?? null, ...more, at: more.at ?? this.#now() });
     } catch (error) {
@@ -1613,12 +1613,15 @@ export class Boxes {
   }
 
   #logEnd(box: BoxRecord): void {
-    if (box.state === "failed") this.#acquireFailed(box, box.error);
+    if (box.state === "failed") this.#acquireFailed(box);
     if (box.state === "gone") this.#event(box, "gone", BY_OUTSIDE, { observed: { state: "gone", at: this.#now(), from: box.backendLabel }, backend: box.backendLabel });
   }
 
-  #acquireFailed(box: BoxRecord, words: string | null): void {
-    this.#event(box, "acquire-failed", this.#deps.events?.latest(box.id, ["made"])?.by ?? UNKNOWN_ACTOR, { words, backend: box.backendLabel });
+  #acquireFailed(box: BoxRecord): void {
+    const agentWords = box.agentError?.of === box.error ? box.agentError.words : null;
+    this.#event(box, "acquire-failed", this.#deps.events?.latest(box.id, ["made"])?.by ?? UNKNOWN_ACTOR, {
+      words: box.error, agentWords, backend: box.backendLabel,
+    });
   }
 
   async list(threadId: string): Promise<BoxRecord[]> {
