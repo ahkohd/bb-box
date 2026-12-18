@@ -3,7 +3,7 @@ import { z } from "zod";
 import { PRODUCT } from "../brand.ts";
 import { BoxError, describeError, describeErrorForAgent, errorForAgent, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
 import { countsAgainstLimit, snapshotLine, type Caller, type Standing } from "../core/snapshot.ts";
-import { YesNeeded, type RestoreAnswer } from "../core/snapshots.ts";
+import { YesNeeded, restoreErrorForAgent, type RestoreAnswer } from "../core/snapshots.ts";
 import { toolsForPurposes } from "./purposes.ts";
 import { RESTORE_FORM, RESTORE_FORM_TIMEOUT_MS, isRestoreYes, restoreFormPayload, restoreFormTitle, type RestoreFormPayload } from "./restore-form.ts";
 import type { BbBox } from "./setup.ts";
@@ -64,7 +64,7 @@ function takenNote(answer: { readonly evicted?: { readonly name: string } | null
 }
 
 function restoredForAgent(answer: RestoreAnswer, box: BoxRecord, yes: boolean): string {
-  const lines = [restoredText(answer, box.name)];
+  const lines = [restoredText({ ...answer, operation: { ...answer.operation, error: restoreErrorForAgent(answer.operation) } }, box.name)];
   if (yes) lines.push("It was restored on a yes given in this thread.");
   const undo = answer.undo ? `box_restore with "${answer.undo.name}" undoes it.` : "";
   return `${lines.join("\n")}${next(...[undo, `box_status with box "${box.name}" gives its state.`].filter(Boolean))}`;

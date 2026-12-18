@@ -494,10 +494,11 @@ interface Consent {
   readonly unflushed: "stop" | "go-on";
   readonly unflushedWhy: string | null;
   readonly swapBack: string | null;
+  readonly swapBackAgent: string | null;
 }
 
 function consentOf(operation: Pick<SnapshotOperation, "consent">): Consent {
-  const consent = operation.consent as { force?: unknown; anyway?: unknown; agreed?: unknown; yes?: YesInTheThread; evicts?: unknown; unflushed?: unknown; unflushedWhy?: unknown; swapBack?: unknown } | null;
+  const consent = operation.consent as { force?: unknown; anyway?: unknown; agreed?: unknown; yes?: YesInTheThread; evicts?: unknown; unflushed?: unknown; unflushedWhy?: unknown; swapBack?: unknown; swapBackAgent?: unknown } | null;
   const anyway = texts(consent?.anyway);
   return {
     force: consent?.force === true,
@@ -508,7 +509,17 @@ function consentOf(operation: Pick<SnapshotOperation, "consent">): Consent {
     unflushed: consent?.unflushed === "go-on" ? "go-on" : "stop",
     unflushedWhy: typeof consent?.unflushedWhy === "string" ? consent.unflushedWhy : null,
     swapBack: typeof consent?.swapBack === "string" ? consent.swapBack : null,
+    swapBackAgent: typeof consent?.swapBackAgent === "string" ? consent.swapBackAgent : null,
   };
+}
+
+function restoreFailure(operation: SnapshotOperation, words: string, agentWords: string | null): Pick<SnapshotOperation, "error" | "consent"> {
+  return { error: words, consent: { ...((operation.consent as object | null) ?? {}), agentError: agentWords === null ? null : { of: words, words: agentWords } } };
+}
+
+export function restoreErrorForAgent(operation: SnapshotOperation): string | null {
+  const agent = (operation.consent as { agentError?: Partial<NonNullable<BoxRecord["agentError"]>> } | null)?.agentError;
+  return agent?.of === operation.error && typeof agent?.words === "string" ? agent.words : operation.error;
 }
 
 export function unflushedOf(operation: Pick<SnapshotOperation, "consent">): string | null {
@@ -541,6 +552,7 @@ function withGpuClaim(operation: Pick<SnapshotOperation, "consent">, held: GpuHa
 interface PuttingBack {
   readonly step: RestoreStep;
   readonly words: string;
+  readonly agentWords: string | null;
 }
 
 const ROLLBACKS_A_RESTORE_SENDS = 2;
@@ -593,7 +605,7 @@ const BACKEND_NOT_IN_SETTINGS = `Its backend is not in ${PRODUCT}'s settings, so
 function puttingBackOf(operation: Pick<SnapshotOperation, "consent">): PuttingBack | null {
   const back = (operation.consent as { putBack?: Partial<PuttingBack> } | null)?.putBack;
   if (!back || typeof back.words !== "string" || typeof back.step !== "string" || !RESTORE_STEPS.includes(back.step)) return null;
-  return { step: back.step, words: back.words };
+  return { step: back.step, words: back.words, agentWords: typeof back.agentWords === "string" ? back.agentWords : null };
 }
 
 interface ClaimClearing {
@@ -888,9 +900,9 @@ export class Snapshots {
     return { held, ceiling, past: pastCeiling(held, ceiling) };
   }
 
-  #event(record: SnapshotRecord, kind: BoxEventKind, by: Actor, words: string, power: Power | null = null): void {
+  #event(record: SnapshotRecord, kind: BoxEventKind, by: Actor, words: string, power: Power | null = null, agentWords: string | null = null): void {
     try {
-      this.#deps.events?.record({ box: record.box.id, thread: record.box.thread, name: record.box.name, at: this.#now(), kind, by, words, backend: record.backend.label, power });
+      this.#deps.events?.record({ box: record.box.id, thread: record.box.thread, name: record.box.name, at: this.#now(), kind, by, words, agentWords, backend: record.backend.label, power });
     } catch (error) {
       this.#deps.logError("box log", error);
     }
@@ -2879,7 +2891,7 @@ export class Snapshots {
       const pending = `Its guest ${box.guest.ref} is not deleted yet; ${PRODUCT} tries again at each sweep.`;
       if (operation.error !== pending) {
         ledger.updateOperation(operation.id, { state: "unknown", error: pending });
-        if (target) this.#event(target, "fork-failed", operation.by, `"${target.name}" into ${named}: ${sentence(box.error ?? "it failed")}`);
+        if (target) this.#forkFailedEvent(target, operation.by, named, box.error ?? "it failed", box);
       }
       return;
     }
@@ -2890,9 +2902,15 @@ export class Snapshots {
     } else {
       const why = box ? (box.state === "failed" ? (box.error ?? "it failed") : `it was ${box.state === "releasing" ? "released" : box.state} before it was ready`) : "its box is gone";
       ledger.updateOperation(operation.id, { state: "failed", step: "done", endedAt: now, error: sentence(why) });
-      if (target) this.#event(target, "fork-failed", operation.by, `"${target.name}" into ${named}: ${sentence(why)}`);
+      if (target) this.#forkFailedEvent(target, operation.by, named, why, box);
     }
     if (target) this.#notify(target.box.thread);
+  }
+
+  #forkFailedEvent(target: SnapshotRecord, by: Actor, named: string, why: string, box: BoxRecord | null): void {
+    const say = (words: string) => `"${target.name}" into ${named}: ${sentence(words)}`;
+    const agent = box?.agentError;
+    this.#event(target, "fork-failed", by, say(why), null, agent?.of === why ? say(agent.words) : null);
   }
 
   async #recoverForks(waiting: readonly SnapshotOperation[]): Promise<number> {
@@ -3417,7 +3435,11 @@ export class Snapshots {
           if (signal.aborted) throw error;
           if (accessFailed && context.fromSnapshot) return await this.#swapBack(context, box, `${PRODUCT} could not write its new guest's access file: ${sentence(message(accessFailed))}`);
           if (accessFailed) return await this.#leftStopped(context, box, "access", accessFailedWords(accessFailed), true);
-          if (context.fromSnapshot) return await this.#swapBack(context, box, `Its new guest did not start: ${sentence(message(error))}`);
+          if (context.fromSnapshot) {
+            const say = (words: string) => `Its new guest did not start: ${sentence(words)}`;
+            const agent = agentMessageOf(error);
+            return await this.#swapBack(context, box, say(message(error)), agent === null ? null : say(agent));
+          }
           return await this.#leftStopped(context, box, "starting", `It was restored, but did not start: ${sentence(message(error))}`, true);
         }
         await this.#deps.hold?.(operation, "started", signal);
@@ -3531,7 +3553,7 @@ export class Snapshots {
     ledger.updateOperation(context.operation.id, { consent: { ...((current.consent as object | null) ?? {}), clearing: { bootsWithNode } } });
   }
 
-  async #claimBack(context: Restoring, box: BoxRecord, guest: Guest, step: RestoreStep, words: string): Promise<void> {
+  async #claimBack(context: Restoring, box: BoxRecord, guest: Guest, step: RestoreStep, words: string, agentWords: string | null): Promise<void> {
     const ledger = this.#ledger;
     const current = ledger.operation(context.operation.id) ?? context.operation;
     const held = gpuHandoffOf(current);
@@ -3541,14 +3563,10 @@ export class Snapshots {
       await context.backend.armReturned(guest, held, clearing.bootsWithNode, this.#stopping.signal);
     } catch (error) {
       if (this.#stopping.signal.aborted) throw error;
-      ledger.updateOperation(context.operation.id, { step: "claim-back", consent: { ...((current.consent as object | null) ?? {}), putBack: { step, words } } });
+      ledger.updateOperation(context.operation.id, { step: "claim-back", consent: { ...((current.consent as object | null) ?? {}), putBack: { step, words, agentWords } } });
       if (box.state !== "stopped") await this.#moved(box, { state: "stopped" });
-      throw this.#restoreUnsure(
-        context,
-        box,
-        "claim-back",
-        `${words} ${PRODUCT} could not give its GPU claim back to its old guest ${guest.ref}: ${sentence(message(error)).replace(/\.$/, "")}. It stays stopped, as it would start with no card, and ${PRODUCT} tries again at its next sweep.`,
-      );
+      const tail = ` ${PRODUCT} could not give its GPU claim back to its old guest ${guest.ref}: ${sentence(message(error)).replace(/\.$/, "")}. It stays stopped, as it would start with no card, and ${PRODUCT} tries again at its next sweep.`;
+      throw this.#restoreUnsure(context, box, "claim-back", words + tail, agentWords === null ? null : agentWords + tail);
     }
   }
 
@@ -3580,22 +3598,26 @@ export class Snapshots {
     }
   }
 
-  async #swapBack(context: Restoring, box: BoxRecord, words: string): Promise<never> {
+  async #swapBack(context: Restoring, box: BoxRecord, words: string, agentWords: string | null = null): Promise<never> {
     const ledger = this.#ledger;
-    const guests = ledger.operation(context.operation.id)?.guests;
-    const old = guests?.old ?? null;
-    const fresh = guests?.new ?? null;
-    if (!old || !fresh) throw this.#restoreUnsure(context, box, "swap-back", `${words} ${PRODUCT} has no record of the box's old or new guest to put back.`);
-    const said = consentOf(ledger.operation(context.operation.id) ?? context.operation).swapBack ?? words;
-    ledger.updateOperation(context.operation.id, { step: "swap-back", consent: { ...(ledger.operation(context.operation.id)?.consent as object), swapBack: said } });
+    const current = ledger.operation(context.operation.id) ?? context.operation;
+    const old = current.guests?.old ?? null;
+    const fresh = current.guests?.new ?? null;
+    const consent = consentOf(current);
+    const said = consent.swapBack ?? words;
+    const agent = consent.swapBack === null ? agentWords : consent.swapBackAgent;
+    const unsure = (tail: string) => this.#restoreUnsure(context, box, "swap-back", said + tail, agent === null ? null : agent + tail);
+    if (!old || !fresh) throw unsure(` ${PRODUCT} has no record of the box's old or new guest to put back.`);
+    ledger.updateOperation(current.id, { step: "swap-back", consent: { ...(current.consent as object), swapBack: said, swapBackAgent: agent } });
     if (!(await this.#confirmGone(context.backend, fresh, box))) {
-      throw this.#restoreUnsure(context, box, "swap-back", `${said} ${PRODUCT} could not confirm the new guest ${fresh.ref} gone or stopped, so it does not start the old guest ${old.ref} again: both would act as the box. It tries again at its next sweep.`);
+      throw unsure(` ${PRODUCT} could not confirm the new guest ${fresh.ref} gone or stopped, so it does not start the old guest ${old.ref} again: both would act as the box. It tries again at its next sweep.`);
     }
     ledger.transaction(() => {
       for (const record of ledger.records({ box: box.id })) if (record.guest === "current" && record.livesOn.ref === fresh.ref) ledger.updateRecord(record.id, { livesOn: old });
     });
     const back = box.guest?.ref === old.ref ? box : await this.#moved(box, { guest: { ...old, facts: box.guest?.facts } });
-    return this.#putBack(context, back, "swap-back", `${said} ${PRODUCT} deleted the new guest and kept the old one.`);
+    const tail = ` ${PRODUCT} deleted the new guest and kept the old one.`;
+    return this.#putBack(context, back, "swap-back", said + tail, agent === null ? null : agent + tail);
   }
 
   async #dropOldGuest(box: BoxRecord, backend: Backend, old: Guest): Promise<void> {
@@ -3706,21 +3728,22 @@ export class Snapshots {
     return power === null ? `${PRODUCT} then found its guest gone` : power === "unknown" ? `${PRODUCT} could not then read whether it runs` : `${PRODUCT} then found it ${power}`;
   }
 
-  async #putBack(context: Restoring, box: BoxRecord, step: RestoreStep, words: string): Promise<never> {
+  async #putBack(context: Restoring, box: BoxRecord, step: RestoreStep, words: string, agentWords: string | null = null): Promise<never> {
     try {
-      return await this.#putBackHolding(context, box, step, words);
+      return await this.#putBackHolding(context, box, step, words, agentWords);
     } finally {
       context.backend.dropGpuCard?.(context.operation.box);
     }
   }
 
-  async #putBackHolding(context: Restoring, box: BoxRecord, step: RestoreStep, words: string): Promise<never> {
+  async #putBackHolding(context: Restoring, box: BoxRecord, step: RestoreStep, words: string, agentWords: string | null): Promise<never> {
     const ledger = this.#ledger;
     const { operation, backend, target } = context;
     const guest = box.guest!;
     const ran = box.restoring?.ran ?? true;
-    await this.#claimBack(context, box, guest, step, words);
+    await this.#claimBack(context, box, guest, step, words, agentWords);
     let back: string;
+    let agentBack: string | null = null;
     if (ran) {
       try {
         await this.#holdCard(context, guest, this.#stopping.signal);
@@ -3730,8 +3753,13 @@ export class Snapshots {
         this.#deps.boxes.machineBack(box);
       } catch (error) {
         if (this.#stopping.signal.aborted) throw error;
-        box = await this.#moved(box, { state: "stopped", error: sentence(message(error)) });
-        back = `${PRODUCT} could not start box ${box.name} again: ${sentence(message(error)).replace(/\.$/, "")}`;
+        const words = sentence(message(error));
+        const agent = agentMessageOf(error);
+        const agentError = agent === null ? null : { of: words, words: sentence(agent) };
+        box = await this.#moved(box, { state: "stopped", error: words, agentError });
+        const say = (reason: string) => `${PRODUCT} could not start box ${box.name} again: ${reason.replace(/\.$/, "")}`;
+        back = say(words);
+        agentBack = agentError === null ? null : say(agentError.words);
       }
     } else {
       box = await this.#moved(box, { state: "stopped" });
@@ -3739,14 +3767,17 @@ export class Snapshots {
     }
     const now = this.#now();
     ledger.transaction(() => {
-      ledger.updateOperation(operation.id, { state: "failed", endedAt: now, error: words });
+      ledger.updateOperation(operation.id, { state: "failed", endedAt: now, ...restoreFailure(ledger.operation(operation.id) ?? operation, words, agentWords) });
       if (context.undo && ledger.record(context.undo.id)?.state === "taking") ledger.removeRecord(context.undo.id);
     });
     await this.#moved(box, { restoring: null });
     const observed = await this.#observedWords(backend, guest);
-    this.#event(target, "restore-failed", operation.by, `At ${RESTORE_STEP_WORDS[step]}${context.after}: ${words} Nothing on its disk changed; ${back}. ${sentence(observed)}`, powerOfState(box.state));
+    const history = (reason: string, result: string) => `At ${RESTORE_STEP_WORDS[step]}${context.after}: ${reason} Nothing on its disk changed; ${result}. ${sentence(observed)}`;
+    const refusal = (reason: string, result: string) => `${PRODUCT} did not restore box ${box.name} to ${quoted(target)}: ${reason} Nothing on its disk changed, and ${result}.`;
+    const split = agentWords !== null || agentBack !== null;
+    this.#event(target, "restore-failed", operation.by, history(words, back), powerOfState(box.state), split ? history(agentWords ?? words, agentBack ?? back) : null);
     this.#notify(box.threadId);
-    throw new BoxError("failed", `${PRODUCT} did not restore box ${box.name} to ${quoted(target)}: ${words} Nothing on its disk changed, and ${back}.`);
+    throw new BoxError("failed", refusal(words, back), split ? refusal(agentWords ?? words, agentBack ?? back) : null);
   }
 
   async #leftStopped(context: Restoring, box: BoxRecord, step: RestoreStep, words: string, restored: boolean, settled: { readonly next?: string; readonly power?: "stopped" | null } = {}): Promise<never> {
@@ -3772,12 +3803,16 @@ export class Snapshots {
     );
   }
 
-  #restoreUnsure(context: Restoring, box: BoxRecord, step: RestoreStep, words: string): BoxError {
-    this.#ledger.updateOperation(context.operation.id, { state: "unknown", error: `It was at ${RESTORE_STEP_WORDS[step]} when ${PRODUCT} lost track of it: ${words}` });
+  #restoreUnsure(context: Restoring, box: BoxRecord, step: RestoreStep, words: string, agentWords: string | null = null): BoxError {
+    const observed = (reason: string) => `It was at ${RESTORE_STEP_WORDS[step]} when ${PRODUCT} lost track of it: ${reason}`;
+    const current = this.#ledger.operation(context.operation.id) ?? context.operation;
+    this.#ledger.updateOperation(current.id, { state: "unknown", ...restoreFailure(current, observed(words), agentWords === null ? null : observed(agentWords)) });
     this.#deps.log?.(`Could not confirm the restore of box ${box.name} to snapshot ${context.target.id}, at ${RESTORE_STEP_WORDS[step]}: ${words}`);
+    const unsure = (reason: string) => `${PRODUCT} could not confirm the restore of box ${box.name} to ${quoted(context.target)}: it was at ${RESTORE_STEP_WORDS[step]}, and ${reason.replace(/^./, (first) => first.toLowerCase())}`;
     return new BoxError(
       "unreachable",
-      `${PRODUCT} could not confirm the restore of box ${box.name} to ${quoted(context.target)}: it was at ${RESTORE_STEP_WORDS[step]}, and ${words.replace(/^./, (first) => first.toLowerCase())} It checks again at its next sweep, within a few minutes; bb box sweep checks now.`,
+      `${unsure(words)} It checks again at its next sweep, within a few minutes; bb box sweep checks now.`,
+      agentWords === null ? null : unsure(agentWords),
     );
   }
 
@@ -3820,7 +3855,7 @@ export class Snapshots {
     if (step === "swap-back") return settle(() => this.#swapBack(context, box, `${PRODUCT} restarted while it put the box's old guest back.`));
     if (step === "claim-back") {
       const back = puttingBackOf(operation);
-      return settle(() => this.#putBack(context, box, back?.step ?? "claim-back", back?.words ?? `${PRODUCT} restarted while it gave the box's GPU claim back to its old guest.`));
+      return settle(() => this.#putBack(context, box, back?.step ?? "claim-back", back?.words ?? `${PRODUCT} restarted while it gave the box's GPU claim back to its old guest.`, back?.agentWords));
     }
     if (step === "planned") return this.#neverBegan(context, box, `${PRODUCT} restarted before the restore began.`);
     if (step === "stopping") {
