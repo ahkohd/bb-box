@@ -99,6 +99,7 @@ test("parses the fields, with the setup guide's defaults", () => {
     images: { linux: "bbbox/linux:1", "linux-desktop-cpu": "bbbox/linux-desktop:1", "linux-desktop": null, "linux-desktop-wayland-cpu": "bbbox/linux-desktop-wayland:1" },
     // Docker in boxes is on unless set (041).
     docker: true,
+    codexSandbox: null,
     network: "bbbox",
     boxes: 10,
     gpus: false,
@@ -287,6 +288,8 @@ test("reads the daemon's facts and its containers", () => {
   );
   assert.deepEqual(container, {
     id: "abc",
+    privileged: null,
+    securityOptions: null,
     name: "bbbox-bx1",
     labels: { "bbbox.box": "bx1" },
     status: "running",
@@ -530,6 +533,7 @@ function containerSettings(box: ReturnType<typeof identity>, over: Partial<BoxCo
     placement: { gpu: null, card: null, part: "none", cpus: [0, 1] },
     lxcfs: null,
     privileged: true,
+    codexSandbox: null,
     network: "bbbox",
     firstStart: "runs-its-services",
     fromSnapshot: null,

@@ -38,7 +38,7 @@ fi
 apt=(-o Acquire::https::CaInfo=/mnt/ca-certificates.crt)
 [ "$(dpkg --print-architecture)" != amd64 ] || apt+=(-o "APT::Snapshot=$(cat /mnt/template/apt-snapshot)")
 apt_update "${apt[@]}" -q --error-on=any
-apt_install "${apt[@]}" -y -q --no-install-recommends ca-certificates
+apt_install "${apt[@]}" -y -q --no-install-recommends ca-certificates bubblewrap
 
 install -d -m 0700 "$build"
 cp -r /mnt/template/guest /mnt/template/pins.json /mnt/template/desktop-pins.tsv \

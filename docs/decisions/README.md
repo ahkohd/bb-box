@@ -140,3 +140,4 @@ which records still stand as written. The current design as a whole is in
 | [133](133-simulator-preferences-shmem-is-shared-with-the-developer-group.md) | Simulator preferences shared memory is shared with the developer group | Accepted; extends 064 |
 | [134](134-low-free-swap-holds-a-proxmox-start-only-with-another-sign-of-pressure.md) | Low free swap holds a Proxmox start only with another sign of pressure | Accepted; partly supersedes 106 |
 | [135](135-a-backend-can-be-offered-only-when-named.md) | A backend can be offered only when named | Accepted; extends 092 and 120; partly supersedes 092 on backends used only when named |
+| [136](136-nested-bubblewrap-on-docker-uses-two-explicit-profiles.md) | Nested Bubblewrap on Docker uses two explicit profiles | Proposed; extends 041 and 042 |

@@ -1,5 +1,6 @@
 import type { BoxIdentity, GpuPart } from "../types.ts";
 import { IDENTITY_VARIABLE } from "../../core/identity.ts";
+import { codexSandboxArgs, type CodexSandboxProfiles } from "./codex-sandbox.ts";
 import { LABELS } from "./cli.ts";
 import { formatCpuList, type CpuList } from "./cpus.ts";
 import { ALL_CARDS_DEVICE, cudaVisible } from "./gpus.ts";
@@ -47,6 +48,7 @@ export interface BoxContainerSettings {
   };
   readonly lxcfs: LxcfsOnHost | null;
   readonly privileged: boolean;
+  readonly codexSandbox: CodexSandboxProfiles | null;
   readonly network: string;
   readonly firstStart: FirstStart;
   readonly fromSnapshot: string | null;
@@ -103,6 +105,7 @@ export function labelsOf(settings?: BoxContainerSettings): Record<string, string
     [LABELS.gpuCard]: placement?.gpu ? placement.card ?? "" : "",
     [LABELS.gpuPart]: placement?.gpu && placement.card ? placement.part : "",
     [LABELS.fromSnapshot]: settings?.fromSnapshot ?? "",
+    [LABELS.sandboxAppArmor]: settings?.codexSandbox?.apparmor ?? "",
   };
 }
 
@@ -145,6 +148,7 @@ export interface ImageContainerSettings {
   readonly cores: number;
   readonly memoryMiB: number;
   readonly privileged: boolean;
+  readonly codexSandbox: CodexSandboxProfiles | null;
   readonly network: string;
 }
 
@@ -162,6 +166,8 @@ function resourceArgs(cores: number, memoryMiB: number): readonly string[] {
 }
 
 export function createArgs(settings: BoxContainerSettings | ImageContainerSettings): readonly string[] {
+  if (settings.privileged && settings.codexSandbox) throw new Error("Nested Bubblewrap requires Docker in boxes to be off.");
+  const sandboxArgs = codexSandboxArgs(settings.codexSandbox);
   if ("imageBox" in settings) {
     const labels = {
       [LABELS.backend]: "docker",
@@ -176,6 +182,7 @@ export function createArgs(settings: BoxContainerSettings | ImageContainerSettin
       "--hostname", "bb-box-image",
       ...resourceArgs(settings.cores, settings.memoryMiB),
       "--network", settings.network,
+      ...sandboxArgs,
       ...(settings.privileged ? ["--privileged", ...given("BBBOX_DOCKERD", "1"), "--volume", DOCKER_DATA] : []),
       settings.image, BOX_START,
     ];
@@ -197,6 +204,7 @@ export function createArgs(settings: BoxContainerSettings | ImageContainerSettin
     ...firstStartArgs(settings.firstStart),
     "--network", settings.network,
     ...dockerArgs(settings),
+    ...sandboxArgs,
     ...gpuArgs(settings),
     settings.image,
     BOX_START,

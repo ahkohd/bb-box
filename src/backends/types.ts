@@ -913,6 +913,8 @@ export interface Backend {
    */
   fromCurrentBuild?(guest: Guest, kind: string, signal?: AbortSignal): Promise<boolean | null>;
 
+  spareMatchesSettings?(guest: Guest): Promise<boolean>;
+
   /** What its boxes take that another backend's must not, for the doctor. */
   footprint?(): Footprint;
 

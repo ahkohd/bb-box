@@ -1570,7 +1570,7 @@ export class Boxes {
     this.#deps.notify(box.threadId);
   }
 
-  #event(box: Pick<BoxRecord, "id" | "threadId" | "name">, kind: BoxEventKind, who: Actor, more: Partial<Pick<BoxEvent, "words" | "observed" | "parts" | "backend" | "state" | "at" | "power" | "facts">> = {}): void {
+  #event(box: Pick<BoxRecord, "id" | "threadId" | "name">, kind: BoxEventKind, who: Actor, more: Partial<Pick<BoxEvent, "words" | "agentWords" | "observed" | "parts" | "backend" | "state" | "at" | "power" | "facts">> = {}): void {
     try {
       this.#deps.events?.record({ box: box.id, thread: box.threadId, name: box.name, kind, by: who, power: POWER_OF_KIND[kind] ?? null, ...more, at: more.at ?? this.#now() });
     } catch (error) {
@@ -1613,12 +1613,15 @@ export class Boxes {
   }
 
   #logEnd(box: BoxRecord): void {
-    if (box.state === "failed") this.#acquireFailed(box, box.error);
+    if (box.state === "failed") this.#acquireFailed(box);
     if (box.state === "gone") this.#event(box, "gone", BY_OUTSIDE, { observed: { state: "gone", at: this.#now(), from: box.backendLabel }, backend: box.backendLabel });
   }
 
-  #acquireFailed(box: BoxRecord, words: string | null): void {
-    this.#event(box, "acquire-failed", this.#deps.events?.latest(box.id, ["made"])?.by ?? UNKNOWN_ACTOR, { words, backend: box.backendLabel });
+  #acquireFailed(box: BoxRecord): void {
+    const agentWords = box.agentError?.of === box.error ? box.agentError.words : null;
+    this.#event(box, "acquire-failed", this.#deps.events?.latest(box.id, ["made"])?.by ?? UNKNOWN_ACTOR, {
+      words: box.error, agentWords, backend: box.backendLabel,
+    });
   }
 
   async list(threadId: string): Promise<BoxRecord[]> {
@@ -2283,6 +2286,11 @@ export class Boxes {
             stale = true;
             continue;
           }
+          if (!(await this.#spareMatchesSettings(spare))) {
+            this.#deps.log?.(`Skipped spare box ${spare.name}: it does not match its backend's settings or cannot be checked. The upkeep replaces it.`);
+            stale = true;
+            continue;
+          }
           try {
             if (this.#deps.spareThread && (await this.#deps.spareThread(spare)) !== null) {
               this.#deps.log?.(`Skipped spare box ${spare.name}: a thread uses its BB machine.`);
@@ -2708,6 +2716,10 @@ export class Boxes {
       const resized = !sameMachineSize(await this.#size(spare), defaultSize(kindSizes(spare.kind, general.sizes)));
       // A kind's spare from a build of its image that a refresh has replaced since (049): a claim would take the old build.
       const old = !image && !failed && !unwanted && !resized && (await this.#oldBuild(spare));
+      if (!failed && !unwanted && !resized && !old && !(await this.#spareMatchesSettings(spare))) {
+        await this.#release(spare, "it does not match its backend's settings or cannot be checked");
+        continue;
+      }
       const waitedPastRestore = !failed && !unwanted && !resized && !old ? this.#waitedPastRestore(spare) : null;
       if (waitedPastRestore) {
         await this.#release(spare, waitedPastRestore);
@@ -2792,6 +2804,18 @@ export class Boxes {
         // No room is not a failure of the build: the next upkeep tries again.
         if (!(error instanceof BoxError && error.code === "no_capacity")) await this.#spareFailed(want.name, want.backend, want.kind, want.ref);
       }
+    }
+  }
+
+  async #spareMatchesSettings(spare: BoxRecord): Promise<boolean> {
+    const backend = this.#deps.backends.get(spare.backend);
+    if (!backend?.spareMatchesSettings || (spare.state !== "ready" && spare.state !== "stopped")) return true;
+    if (!spare.guest) return false;
+    try {
+      return (await backend.spareMatchesSettings(spare.guest)) === true;
+    } catch (error) {
+      this.#deps.logError("checking spare settings", error);
+      return false;
     }
   }
 
@@ -3951,7 +3975,11 @@ export class Boxes {
     } catch (error) {
       await this.update(current, (latest) => (latest.waitingOn ? { waitingOn: null } : {}));
       const observation = await this.#observedAfterFailure(current, signal, true);
-      this.#event(current, "start-failed", who, { words: describeError(error, "Starting the box"), observed: observation });
+      this.#event(current, "start-failed", who, {
+        words: describeError(error, "Starting the box"),
+        agentWords: agentMessageOf(error) === null ? null : describeErrorForAgent(error, "Starting the box"),
+        observed: observation,
+      });
       const found = await this.#read(current.threadId, current.id);
       if (found?.state === "ready") {
         this.#event(found, "started", who, { words: `${PRODUCT} found it running after its start failed.` });
