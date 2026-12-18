@@ -76,12 +76,16 @@ const PROC_MOUNT_FAILURES = ["/proc", "/newroot/proc"].flatMap((mount) =>
 ).join("|");
 
 const PROBE = `set -eu
-fail() { printf '%s\\n' "$*" >&2; exit 1; }
-bwrap=$(command -v bwrap) || fail "Bubblewrap (bwrap) is missing. Rebuild the box image or install its bubblewrap package."
-[ ! -u "$bwrap" ] || fail "Bubblewrap is setuid. Use the non-setuid bubblewrap package."
+fail() {
+  printf 'Bubblewrap failure: %s\\n' "$1"
+  printf '%s\\n' "$*" >&2
+  exit 1
+}
+bwrap=$(command -v bwrap) || fail "Bubblewrap (bwrap) is missing." "Rebuild the box image or install its bubblewrap package."
+[ ! -u "$bwrap" ] || fail "Bubblewrap is setuid." "Use the non-setuid bubblewrap package."
 profile=$(cat "/proc/$$/attr/apparmor/current" 2>/dev/null || cat "/proc/$$/attr/current" 2>/dev/null) ||
-  fail "Cannot read the AppArmor profile from /proc. Check AppArmor support and access to the box user's own process profile."
-[ "$profile" = "$1 (enforce)" ] || fail "AppArmor profile $1 is not enforcing in the container. Load it in enforce mode on the Docker host."
+  fail "Cannot read the AppArmor profile from /proc." "Check AppArmor support and access to the box user's own process profile."
+[ "$profile" = "$1 (enforce)" ] || fail "AppArmor profile $1 is not enforcing in the container." "Load it in enforce mode on the Docker host."
 grep -Eq '^Seccomp:[[:space:]]+2$' "/proc/$$/status" || fail "Seccomp filter mode is not active in the container."
 probe_bwrap() {
   ipc=$1
@@ -99,11 +103,11 @@ if first=$(probe_bwrap --unshare-ipc --proc /proc 2>&1); then
   printf '%s\\n' "${FRESH_PROC}"
 elif ! proc_denied "$first"; then
   printf '%s\\n' "$first" >&2
-  fail "Bubblewrap could not create the required namespaces and mounts. Check the host audit log and both profiles."
+  fail "Bubblewrap could not create the required namespaces and mounts." "Check the host audit log and both profiles."
 else
   if ! again=$(probe_bwrap --unshare-ipc 2>&1); then
     printf '%s\\n' "$first" "$again" >&2
-    fail "Bubblewrap also failed without a fresh procfs mount. Check the host audit log and both profiles."
+    fail "Bubblewrap also failed without a fresh procfs mount." "Check the host audit log and both profiles."
   fi
   printf '%s\\n' "${EXISTING_PROC}"
 fi
@@ -124,7 +128,12 @@ fi
 
 async function probe(cli: DockerCli, args: readonly string[], profile: string, mode: "doctor" | "box", signal?: AbortSignal): Promise<string> {
   const result = await cli.run([...args, "-c", PROBE, "bbbox-codex-sandbox", profile, mode], { timeoutMs: 30_000, signal });
-  if (result.exitCode !== 0 || result.timedOut) throw cli.error("The Bubblewrap check", result);
+  if (result.exitCode !== 0 || result.timedOut) {
+    const reason = result.stdoutTruncated ? undefined : /^Bubblewrap failure: ([^\r\n]+)$/.exec(result.stdout.trim())?.[1];
+    const agent = result.timedOut ? "The Bubblewrap check did not finish in time."
+      : reason ?? "The required Bubblewrap check failed without reporting a reason.";
+    throw new AudienceError(cli.error("The Bubblewrap check", result).message, agent);
+  }
   const [detail] = result.stdout.trim().split("\n", 1);
   if (!result.stdoutTruncated && (detail === FRESH_PROC || detail === EXISTING_PROC)) {
     return result.stdout.trim().replaceAll("\n", " ");

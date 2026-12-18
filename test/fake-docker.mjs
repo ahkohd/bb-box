@@ -308,8 +308,8 @@ function sandboxProbe([, script, marker, profile, mode], options) {
     },
     encoding: "utf8",
   });
-  if (result.status !== 0) fail(result.stderr.trim(), result.status ?? 1);
   if (!host.sandboxDropsOutput) process.stdout.write(result.stdout);
+  if (result.status !== 0) fail(result.stderr.trim(), result.status ?? 1);
 }
 
 function run(rest) {

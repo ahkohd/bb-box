@@ -8,7 +8,7 @@ import { DockerCli } from "../src/backends/docker/cli.ts";
 import { codexSandboxArgs, requireMatchingCodexSandbox } from "../src/backends/docker/codex-sandbox.ts";
 import { parseDockerPart } from "../src/backends/docker/config.ts";
 import type { AcquireHooks, BoxIdentity, FieldValue } from "../src/backends/types.ts";
-import { Boxes, SPARES, describeError, describeErrorForAgent } from "../src/core/boxes.ts";
+import { Boxes, SPARES, describeError, describeErrorForAgent, errorForAgent } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import { dockerConfig, fakeDockerHost } from "./fake-docker.ts";
 import { MemoryStorage, tempDir, testContext } from "./helpers.ts";
@@ -416,9 +416,30 @@ test("Claude-specific prerequisites are informational in doctor and never gate a
   assert.equal(fake.inspect(guest.ref).State.Status, "running");
 });
 
+test("a failed Bubblewrap acquire stores repair advice only for people", async () => {
+  const { fake, fields } = setup({ sandboxMissing: true });
+  const state = world({ backend: (storage) => new DockerBackend(
+    dockerConfig(fields), testContext(storage, "test", { id: "fake" }), { binary: fake.binary, readyTimeoutMs: 2_000 },
+  ) });
+  const box = await state.boxes.acquire({ threadId: BOX.threadId, projectId: null, kind: "linux" });
+  const failed = await state.boxes.settled(box);
+  assert.equal(failed?.state, "failed");
+  assert.match(failed.error ?? "", /Bubblewrap .* is missing.*Rebuild the box image.*seccomp file where the Docker CLI runs/);
+  const agent = errorForAgent(failed) ?? "";
+  assert.match(agent, /Bubblewrap .* is missing/);
+  assert.doesNotMatch(agent, /Rebuild|install|seccomp file where the Docker CLI runs/);
+  assert.deepEqual(fake.containers(), []);
+});
+
 test("a policy denial fails acquire, removes the failed box and does not retry without the profiles", async () => {
   const { fake, make } = setup({ sandboxError: "bwrap: Failed to make / slave: Permission denied" });
-  await assert.rejects(make().acquire(BOX, null, hooks, signal()), /Permission denied.*seccomp file where the Docker CLI runs/);
+  await assert.rejects(make().acquire(BOX, null, hooks, signal()), (error: unknown) => {
+    assert.match(describeError(error, "Acquiring the box"), /Permission denied.*Check the host audit log.*seccomp file where the Docker CLI runs/);
+    const agent = describeErrorForAgent(error, "Acquiring the box");
+    assert.match(agent, /Bubblewrap could not create the required namespaces and mounts/);
+    assert.doesNotMatch(agent, /Check the host audit log|Failed to make|seccomp file where the Docker CLI runs/);
+    return true;
+  });
   assert.deepEqual(fake.containers(), []);
   const creates = fake.calls().filter((args) => args[0] === "container" && args[1] === "create");
   assert.equal(creates.length, 1);
@@ -432,8 +453,23 @@ test("a restart of an opted-in box still tests its original policy and stops on 
   const guest = await backend.acquire(BOX, null, hooks, signal());
   await backend.stop(guest, signal());
   fake.set({ apparmor: false });
-  await assert.rejects(make(dockerConfig(BACKEND_FIELDS)).start(guest, signal()), /AppArmor profile .* is not enforcing/);
+  await assert.rejects(make(dockerConfig(BACKEND_FIELDS)).start(guest, signal()), (error: unknown) => {
+    assert.match(describeError(error, "Starting the box"), /AppArmor profile .* is not enforcing.*Load it in enforce mode/);
+    const agent = describeErrorForAgent(error, "Starting the box");
+    assert.match(agent, /AppArmor profile .* is not enforcing/);
+    assert.doesNotMatch(agent, /Load it|seccomp file where the Docker CLI runs/);
+    return true;
+  });
   assert.equal(fake.inspect(guest.ref).State.Status, "exited");
+});
+
+test("a lifecycle probe with missing output reports an unconfirmed sandbox to agents", async () => {
+  const { make } = setup({ sandboxDropsOutput: true });
+  await assert.rejects(make().acquire(BOX, null, hooks, signal()), (error: unknown) => {
+    assert.match(describeError(error, "Acquiring the box"), /ended without confirming.*seccomp file where the Docker CLI runs/);
+    assert.equal(describeErrorForAgent(error, "Acquiring the box"), "Acquiring the box failed: The required Bubblewrap check did not confirm that the sandbox started.");
+    return true;
+  });
 });
 
 test("a build box applies the same profiles before it runs a project image script", async () => {

@@ -34,6 +34,8 @@ import { setTimeout as pause } from "node:timers/promises";
 import { LEFT_TO_STREAM_SERVER, MIN_DESKTOP, type BoxPointer, type Display, type DisplaySize } from "../../transports/types.ts";
 import {
   type GuestOs,
+  agentMessageOf,
+  AudienceError,
   BackendError,
   type AcquireHooks,
   type Backend,
@@ -2493,7 +2495,10 @@ export class DockerBackend implements Backend {
       await probeCodexSandboxBox(this.#cli, ref, profile, signal);
     } catch (error) {
       if (signal?.aborted) throw error;
-      throw new Error(`${message(error)} ${CODEX_SANDBOX_FIX}`);
+      throw new AudienceError(
+        `${message(error)} ${CODEX_SANDBOX_FIX}`,
+        agentMessageOf(error) ?? "The required Bubblewrap check did not confirm that the sandbox started.",
+      );
     }
   }
 
