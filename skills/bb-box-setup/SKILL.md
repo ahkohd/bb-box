@@ -107,11 +107,9 @@ git clone <url> bb-box && git -C bb-box checkout <commit>
 Each backend's guide, such as `setup/docker/README.md`, says more than its
 reference file here. Read it when a step fails or the person asks why.
 
-The [Docker guide](../../setup/docker/README.md#codex-and-claude-code-bubblewrap) covers
-nested Bubblewrap for Codex and Claude Code. It uses two backend profile settings and needs
-**Docker in boxes** off. The seccomp file belongs where the Docker CLI
-runs. The enforcing AppArmor profile belongs on the Docker host. The
-doctor checks both with a Bubblewrap probe.
+The [Docker guide](../../setup/docker/README.md#codex-and-claude-code-bubblewrap)
+covers the paired administrator-supplied profiles for nested Bubblewrap
+with **Docker in boxes** off.
 
 ## The commands
 

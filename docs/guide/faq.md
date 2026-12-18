@@ -10,8 +10,9 @@ Give boxes only machines that hold nothing you would not show them. Turn off **D
 
 ## Can Codex and Claude Code sandbox commands inside a Docker box?
 
-Yes, on an unprivileged Docker backend with compatible seccomp and AppArmor
-profiles. Installing Bubblewrap alone does not change Docker's policies.
+Nested Bubblewrap needs compatible seccomp and AppArmor profiles on an
+unprivileged Docker backend. Installing Bubblewrap alone does not change
+Docker's policies.
 See [Codex and Claude Code Bubblewrap](../../setup/docker/README.md#codex-and-claude-code-bubblewrap)
 for the opt-in settings, what the doctor checks and how to verify each CLI.
 

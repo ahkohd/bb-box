@@ -2338,31 +2338,18 @@ export class DockerBackend implements Backend {
       if (this.#config.codexSandbox) {
         const profiles = this.#config.codexSandbox;
         const failures: string[] = [];
-        const codexExistingProcfs: string[] = [];
-        const claudeExistingProcfs: string[] = [];
+        const details: string[] = [];
         for (const image of existingImages) {
           try {
-            const procfs = await probeCodexSandboxImage(this.#cli, image, profiles, signal);
-            if (procfs.codex === "existing") codexExistingProcfs.push(image);
-            if (procfs.claude === "existing") claudeExistingProcfs.push(image);
+            details.push(`${image}: ${await probeCodexSandboxImage(this.#cli, image, profiles, signal)}`);
           } catch (error) {
             if (signal?.aborted) throw error;
             failures.push(`${image}: ${message(error)}`);
           }
         }
         if (failures.length) push(...CODEX_SANDBOX_CHECK, "fail", failures.join(" "), CODEX_SANDBOX_FIX);
-        else if (!existingImages.length) skip(...CODEX_SANDBOX_CHECK);
-        else {
-          const passed = `The Codex and Claude Code Bubblewrap probes ran as the box user with seccomp and the named AppArmor profile enforcing in ${existingImages.join(", ")}.`;
-          const codex = codexExistingProcfs.length ? ` The Codex probe used the container's existing procfs in ${codexExistingProcfs.join(", ")}.` : "";
-          if (claudeExistingProcfs.length) {
-            const claude = ` Claude Code's default sandbox may fail in ${claudeExistingProcfs.join(", ")} because the Bash probe could not mount fresh procfs.`;
-            push(...CODEX_SANDBOX_CHECK, "warn", passed + codex + claude,
-              "See setup/docker/README.md#verify-claude-code-bash-in-a-disposable-box for the optional enableWeakerNestedSandbox setting and its process visibility trade-off.");
-          } else {
-            push(...CODEX_SANDBOX_CHECK, "ok", passed + codex);
-          }
-        }
+        else if (!details.length) skip(...CODEX_SANDBOX_CHECK);
+        else push(...CODEX_SANDBOX_CHECK, "ok", details.join(" ") + " Neither CLI was run.");
       }
 
       this.#checkOneBackend(push);

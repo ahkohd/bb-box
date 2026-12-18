@@ -20,28 +20,22 @@ profile loaded on its host. The BB relay carries the API, not the path
 host policy nor supplies a relaxed policy. Operators review profiles for
 their engine, kernel and Bubblewrap version.
 
-The standard Docker images include Bubblewrap and socat. The doctor checks each
-available configured image offline, as the box user. A new box checks the
-actual container before handover. If the Codex probe reports only a known fresh
-procfs mount failure, the probe retries with the container's existing
-procfs. The retry keeps the namespaces, read-only root and Docker profiles.
-The same check exercises the Claude Code dependency trial with socat and
-the distinct Bash namespace combination. It warns when fresh procfs is
-unavailable for Claude Code. It does not run Claude's seccomp helper,
-verify its proxy, or change its sandbox settings.
+Standard images include Bubblewrap and socat. Doctor probes the configured
+images offline. The box lifecycle checks the required namespaces and mounts
+under the requested Docker policies before use. After a known fresh procfs
+denial, the probe may retry with existing procfs, keeping the namespaces
+and read-only root. Claude-specific trials give information in doctor only.
 
-A snapshot holds neither profile: a restore or fork uses current settings.
-An existing box keeps the settings it was made with. An interrupted acquire
-reuses a container only when Docker's recorded security options match the
-requested AppArmor name and the seccomp JSON on the CLI's filesystem.
-For direct WSL, BB Box reads the file in the CLI's distribution as the same
-user. The comparison ignores whitespace between JSON tokens.
+Snapshots hold neither policy. A restore or fork uses current settings.
+Existing boxes keep their profiles. Interrupted acquire checks the
+recorded Docker security options against the requested AppArmor name and
+seccomp JSON on the CLI filesystem before reuse.
 
 ## Consequences
 
 The default configuration, privileges and sandbox settings do not change.
 A daemon without enforcing AppArmor cannot use this opt-in. The probe does
-not verify every Codex mode or the scope of the policies. The existing
+not run either CLI or verify the scope of the policies. The existing
 procfs can show the outer container's processes. Recovery refuses a changed
 or unverifiable policy. It checks AppArmor by name and enforce mode, not
 by the contents of the loaded policy.

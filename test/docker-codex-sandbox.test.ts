@@ -27,7 +27,6 @@ const PROBE_WITHOUT_PROC = [...ISOLATION, "--", "/bin/true"];
 const CLAUDE_PROBE = ["--unshare-user", "--unshare-net", "--dev-bind", "/", "/", "--", "socat", "-V"].join(" ");
 const CLAUDE_ISOLATION = ISOLATION.filter((arg) => arg !== "--unshare-ipc");
 const CLAUDE_WITH_PROC = [...CLAUDE_ISOLATION, "--proc", "/proc", "--", "/bin/true"].join(" ");
-const CLAUDE_WITHOUT_PROC = [...CLAUDE_ISOLATION, "--", "/bin/true"].join(" ");
 const BOX: BoxIdentity = {
   boxId: "bx000000000001", threadId: "thr_123", name: "calm-otter", kind: "linux", createdAt: 1,
   size: { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "none" },
@@ -168,34 +167,26 @@ test("recovery cannot verify a client file that vanished", async () => {
   await assert.rejects(requireMatchingCodexSandbox(cli, container, profiles, signal()), /seccomp policy cannot be checked/);
 });
 
-test("a padded seccomp file that Docker accepts on create also works on recovery", async () => {
-  const { fake, make, path } = setup();
-  writeFileSync(path, PADDED_POLICY);
-  const backend = make();
-  const previous = await backend.acquire(BOX, null, hooks, signal());
-  const created = fake.inspect(previous.ref);
-  assert.deepEqual(created.HostConfig.SecurityOpt, [`seccomp=${JSON.stringify(POLICY)}`, `apparmor=${PROFILE}`]);
-  const recovered = await backend.acquire(BOX, previous, hooks, signal());
-  assert.equal(fake.inspect(recovered.ref).Id, created.Id);
-});
+function writeInspectedContainer(root: string, name: string, id: string, policy: string, labels: Record<string, string>) {
+  const dir = join(root, "containers", name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "config.json"), JSON.stringify({
+    Id: id, Name: "/" + name, Config: { Labels: labels },
+    HostConfig: { Privileged: false, SecurityOpt: ["seccomp=" + policy, "apparmor=" + PROFILE] },
+  }));
+}
 
 test("Docker splits truncated multi-container inspect output without splitting normal calls", async () => {
   const fake = fakeDockerHost();
-  const large = `seccomp=${JSON.stringify({ ...POLICY, comment: "x".repeat(900 * 1024) })}`;
-  const refs = Array.from({ length: 10 }, (_, index) => `box-${index}`);
+  const large = JSON.stringify({ ...POLICY, comment: "x".repeat(900 * 1024) });
+  const refs = Array.from({ length: 10 }, (_, index) => "box-" + index);
   for (const [index, ref] of refs.entries()) {
-    const dir = join(fake.root, "containers", ref);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "config.json"), JSON.stringify({
-      Id: (index + 1).toString(16).padStart(64, "0"), Name: `/${ref}`,
-      Config: { Labels: { "bbbox.install": "test" } },
-      HostConfig: { Privileged: false, SecurityOpt: [large, `apparmor=${PROFILE}`] },
-    }));
+    writeInspectedContainer(fake.root, ref, (index + 1).toString(16).padStart(64, "0"), large, { "bbbox.install": "test" });
   }
   const cli = new DockerCli(null, fake.binary);
   const inspected = await cli.list({ "bbbox.install": "test" }, signal());
   assert.deepEqual(inspected.map(({ name }) => name).sort(), refs);
-  assert.ok(inspected.every(({ securityOptions }) => securityOptions?.includes(large)));
+  assert.ok(inspected.every(({ securityOptions }) => securityOptions?.includes("seccomp=" + large)));
 
   const inspectCalls = () => fake.calls().filter((args) => args[0] === "container" && args[1] === "inspect");
   assert.deepEqual(inspectCalls().map((args) => args.length - 2), [10, 5, 5]);
@@ -205,16 +196,10 @@ test("Docker splits truncated multi-container inspect output without splitting n
 
 test("Docker retries a single large inspect with a bounded larger capture", async () => {
   const { fake, path } = setup();
-  const dir = join(fake.root, "containers", "big");
-  mkdirSync(dir, { recursive: true });
   const putPolicy = (commentMiB: number) => {
     const policy = JSON.stringify({ ...POLICY, comment: "x".repeat(commentMiB * 1024 * 1024) });
     writeFileSync(path, policy);
-    writeFileSync(join(dir, "config.json"), JSON.stringify({
-      Id: "b".repeat(64), Name: "/big",
-      Config: { Labels: { "bbbox.sandbox-apparmor": PROFILE } },
-      HostConfig: { Privileged: false, SecurityOpt: ["seccomp=" + policy, "apparmor=" + PROFILE] },
-    }));
+    writeInspectedContainer(fake.root, "big", "b".repeat(64), policy, { "bbbox.sandbox-apparmor": PROFILE });
   };
   const cli = new DockerCli(null, fake.binary);
   putPolicy(9);
@@ -251,8 +236,7 @@ test("doctor tries the configured profiles as box, offline, and requires a confi
     [{ sandboxMissing: false, sandboxError: "bwrap: creating namespaces: Operation not permitted" }, /Operation not permitted/],
     [{ apparmor: false, sandboxError: null }, /AppArmor profile .* is not enforcing/],
     [{ apparmor: true, sandboxNoSeccomp: true }, /Seccomp filter mode is not active/],
-    [{ sandboxNoSeccomp: false, sandboxMissingSocat: true }, /socat is missing.*Claude Code/],
-    [{ sandboxMissingSocat: false, sandboxDropsOutput: true }, /ended without confirming/],
+    [{ sandboxNoSeccomp: false, sandboxDropsOutput: true }, /ended without confirming/],
   ] as const) {
     fake.set(host);
     const failed = await check();
@@ -265,25 +249,25 @@ test("doctor tries the configured profiles as box, offline, and requires a confi
   assert.match((await check()).detail, /opening seccomp profile.*failed/);
 });
 
-for (const mount of ["/proc", "/newroot/proc"]) {
-  for (const reason of ["Operation not permitted", "Permission denied", "Invalid argument"]) {
-    test(`a fresh procfs mount failure permits a retry without changing namespaces or other mounts: ${mount}: ${reason}`, async () => {
-      const { fake, make } = setup({ sandboxProcError: `bwrap: Can't mount proc on ${mount}: ${reason}` });
-      const backend = make();
-      const report = await backend.doctor(signal());
-      const check = report.checks.find((each) => each.id === CHECK);
+test("known fresh procfs denials allow a probe retry with the same namespaces and mounts", async () => {
+  const { fake, make } = setup();
+  const backend = make();
+  for (const mount of ["/proc", "/newroot/proc"]) {
+    for (const reason of ["Operation not permitted", "Permission denied", "Invalid argument"]) {
+      fake.set({ sandboxProcError: "bwrap: Can't mount proc on " + mount + ": " + reason });
+      const check = (await backend.doctor(signal())).checks.find((each) => each.id === CHECK);
       assert.ok(check);
-      assert.equal(check.status, "warn", check.detail);
-      assert.match(check.detail, /used the container's existing procfs/i);
-      await backend.acquire(BOX, null, hooks, signal());
-      assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [
-        PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "), CLAUDE_PROBE, CLAUDE_WITH_PROC, CLAUDE_WITHOUT_PROC,
-        PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "), CLAUDE_PROBE, CLAUDE_WITH_PROC, CLAUDE_WITHOUT_PROC,
-      ]);
-      assert.equal(fake.calls().filter((args) => args[0] === "container" && args[1] === "create").length, 1);
-    });
+      assert.equal(check.status, "ok", check.detail);
+      assert.match(check.detail, /existing procfs.*outer container's processes/i);
+    }
   }
-}
+  const before = readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n").length;
+  await backend.acquire(BOX, null, hooks, signal());
+  assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n").slice(before), [
+    PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "),
+  ]);
+  assert.equal(fake.calls().filter((args) => args[0] === "container" && args[1] === "create").length, 1);
+});
 
 for (const denial of [
   "bwrap: creating namespaces: Operation not permitted",
@@ -311,40 +295,24 @@ test("a failure on the procfs retry reports both denials and does not hand over 
   assert.deepEqual(fake.containers(), []);
 });
 
-test("a Claude Code trial denial fails acquire after the Codex probe passed", async () => {
-  const { fake, make } = setup({ sandboxClaudeError: "bwrap: No permissions to create new namespace" });
-  await assert.rejects(make().acquire(BOX, null, hooks, signal()), /No permissions to create new namespace.*Claude Code.*trial/);
-  assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [
-    PROBE_WITH_PROC.join(" "), CLAUDE_PROBE,
-  ]);
-  assert.deepEqual(fake.containers(), []);
-});
-
-test("doctor and acquire fail if only the Claude Code Bash namespace combination is denied", async () => {
-  const { fake, make } = setup({ sandboxClaudeBashError: "bwrap: creating namespaces: Operation not permitted" });
+test("Claude-specific prerequisites are informational in doctor and never gate acquire", async () => {
+  const { fake, make } = setup();
   const backend = make();
-  const report = await backend.doctor(signal());
-  const check = report.checks.find((each) => each.id === CHECK);
-  assert.ok(check);
-  assert.equal(check.status, "fail");
-  const why = /creating namespaces: Operation not permitted.*Claude Code Bash/;
-  assert.match(check.detail, why);
-  await assert.rejects(backend.acquire(BOX, null, hooks, signal()), why);
-  assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [
-    PROBE_WITH_PROC.join(" "), CLAUDE_PROBE, CLAUDE_WITH_PROC,
-    PROBE_WITH_PROC.join(" "), CLAUDE_PROBE, CLAUDE_WITH_PROC,
-  ]);
-  assert.deepEqual(fake.containers(), []);
-});
-
-test("doctor warns when only Claude Code Bash cannot mount fresh procfs", async () => {
-  const { make } = setup({ sandboxClaudeProcError: PROC_DENIAL });
-  const report = await make().doctor(signal());
-  const check = report.checks.find((each) => each.id === CHECK);
-  assert.ok(check);
-  assert.equal(check.status, "warn");
-  assert.match(check.detail, /Claude Code's default sandbox may fail/);
-  assert.match(check.fix ?? "", /enableWeakerNestedSandbox.*process/);
+  for (const [host, why] of [
+    [{ sandboxMissingSocat: true }, /Claude Code.*socat is missing/],
+    [{ sandboxMissingSocat: false, sandboxClaudeError: "namespace denied" }, /Claude Code.*dependency trial failed/],
+    [{ sandboxClaudeError: null, sandboxClaudeBashError: "namespace denied" }, /Claude Code.*Bash namespace or mount probe failed/],
+    [{ sandboxClaudeBashError: null, sandboxClaudeProcError: PROC_DENIAL }, /Claude Code.*Bash probe could not mount fresh procfs/],
+  ] as const) {
+    fake.set(host);
+    const check = (await backend.doctor(signal())).checks.find((each) => each.id === CHECK);
+    assert.ok(check);
+    assert.equal(check.status, "ok", check.detail);
+    assert.match(check.detail, why);
+  }
+  fake.set({ sandboxMissingSocat: true, sandboxClaudeBashError: "namespace denied" });
+  const guest = await backend.acquire(BOX, null, hooks, signal());
+  assert.equal(fake.inspect(guest.ref).State.Status, "running");
 });
 
 test("a policy denial fails acquire, removes the failed box and does not retry without the profiles", async () => {
@@ -383,7 +351,7 @@ test("a build box applies the same profiles before it runs a project image scrip
 test("resuming an acquire does not adopt a box made without its requested profiles", async () => {
   const { fake, make } = setup();
   const previous = await make(dockerConfig(BACKEND_FIELDS)).acquire(BOX, null, hooks, signal());
-  await assert.rejects(make().acquire(BOX, previous, hooks, signal()), /made without the configured Codex sandbox profiles/);
+  await assert.rejects(make().acquire(BOX, previous, hooks, signal()), /made without the configured sandbox profiles/);
   assert.deepEqual(fake.containers(), []);
 });
 
@@ -403,12 +371,12 @@ for (const samePath of [true, false]) {
   });
 }
 
-test("resuming accepts the same seccomp JSON at a different path with different whitespace", async () => {
+test("resuming accepts the same seccomp JSON at a different path with more than 1 MiB of padding", async () => {
   const { fake, make, fields, path } = setup();
   const policy = { ...POLICY, syscalls: [{ names: ["read"], action: "SCMP_ACT_ALLOW" }] };
   const spellWithEscape = (json: string) => json.replace('"read"', '"\\u0072ead"');
   const compact = spellWithEscape(JSON.stringify(policy));
-  writeFileSync(path, compact);
+  writeFileSync(path, compact.padEnd(1024 * 1024 + compact.length, " "));
   const previous = await make().acquire(BOX, null, hooks, signal());
   const created = fake.inspect(previous.ref);
   assert.deepEqual(created.HostConfig.SecurityOpt, ["seccomp=" + compact, "apparmor=" + PROFILE]);

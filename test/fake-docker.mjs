@@ -269,7 +269,7 @@ function securityOptions(rest) {
   });
 }
 
-function sandboxProbe(script, profile, options) {
+function sandboxProbe([, script, marker, profile, mode], options) {
   const bin = join(root, "sandbox-bin");
   mkdirSync(bin, { recursive: true });
   const shim = (name, body) => writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
@@ -280,25 +280,21 @@ function sandboxProbe(script, profile, options) {
   if (host.sandboxMissing) rmSync(join(bin, "bwrap"), { force: true });
   else shim("bwrap", [
     'printf "%s\\n" "$*" >> "$FAKE_BWRAP_ATTEMPTS"',
-    'if [ -n "$FAKE_BWRAP_PROC_DENIAL" ]; then',
-    '  for arg do',
-    '    [ "$arg" != "--proc" ] || { printf "%s\\n" "$FAKE_BWRAP_PROC_DENIAL" >&2; exit 1; }',
-    '  done',
-    'fi',
-    '[ -z "$FAKE_BWRAP_DENIAL" ] || { printf "%s\\n" "$FAKE_BWRAP_DENIAL" >&2; exit 1; }',
     'case " $* " in',
-    '  *" --unshare-ipc "*) ;;',
+    '  *" --unshare-ipc "*) proc_denial=$FAKE_BWRAP_PROC_DENIAL ;;',
     '  *" --unshare-pid "*)',
     '    [ -z "$FAKE_CLAUDE_BASH_DENIAL" ] || { printf "%s\\n" "$FAKE_CLAUDE_BASH_DENIAL" >&2; exit 1; }',
-    '    case " $* " in',
-    '      *" --proc "*) [ -z "$FAKE_CLAUDE_PROC_DENIAL" ] || { printf "%s\\n" "$FAKE_CLAUDE_PROC_DENIAL" >&2; exit 1; } ;;',
-    '    esac ;;',
+    '    proc_denial=$FAKE_CLAUDE_PROC_DENIAL ;;',
     '  *" --dev-bind "*)',
     '    [ -z "$FAKE_CLAUDE_DENIAL" ] || { printf "%s\\n" "$FAKE_CLAUDE_DENIAL" >&2; exit 1; }',
     '    exec socat -V ;;',
     'esac',
+    'case " $* " in',
+    '  *" --proc "*) [ -z "$proc_denial" ] || { printf "%s\\n" "$proc_denial" >&2; exit 1; } ;;',
+    'esac',
+    '[ -z "$FAKE_BWRAP_DENIAL" ] || { printf "%s\\n" "$FAKE_BWRAP_DENIAL" >&2; exit 1; }',
   ].join("\n"));
-  const result = spawnSync("/bin/sh", ["-c", script, "bbbox-codex-sandbox", profile], {
+  const result = spawnSync("/bin/sh", ["-c", script, marker, profile, mode], {
     env: {
       PATH: bin,
       FAKE_APPARMOR: host.apparmor && options.includes(`apparmor=${profile}`) ? `${profile} (enforce)` : "unconfined",
@@ -367,7 +363,7 @@ function run(rest) {
     return;
   }
   if (!(image in read("images.json", {}))) fail(`Unable to find image '${image}' locally\ndocker: Error response from daemon: No such image: ${image}`, 125);
-  if (command.at(-2) === "bbbox-codex-sandbox") return sandboxProbe(command.at(-3), command.at(-1), securityOptions(rest.slice(0, at)));
+  if (command.at(-3) === "bbbox-codex-sandbox") return sandboxProbe(command.slice(-5), securityOptions(rest.slice(0, at)));
   if (command.includes("/usr/sbin/unix_chkpwd")) {
     if (host.apparmorRefusesSetgid) fail("/usr/sbin/unix_chkpwd: error while loading shared libraries: /usr/lib/x86_64-linux-gnu/libc.so.6: cannot apply additional memory protection after relocation: Permission denied", 127);
     return console.log("-1");
@@ -746,7 +742,7 @@ function exec(rest) {
   if (lxcfsBroken && (found.HostConfig.Mounts ?? []).some((mount) => mount.Target === "/proc/meminfo") && rest.slice(i + 1).includes("/proc/meminfo")) {
     fail("head: cannot open '/proc/meminfo' for reading: Transport endpoint is not connected", 1);
   }
-  if (rest.at(-2) === "bbbox-codex-sandbox") return sandboxProbe(rest.at(-3), rest.at(-1), found.HostConfig.SecurityOpt ?? []);
+  if (rest.at(-3) === "bbbox-codex-sandbox") return sandboxProbe(rest.slice(-5), found.HostConfig.SecurityOpt ?? []);
   const name = found.Name.slice(1);
   if (host.holdExecUntil && new RegExp(host.holdExecMatching ?? "").test([name, ...rest.slice(i + 1)].join(" "))) waitFor(host.holdExecUntil);
   const home = join(dir(name), "home");

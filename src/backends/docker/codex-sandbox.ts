@@ -6,7 +6,7 @@ export interface CodexSandboxProfiles {
   readonly apparmor: string;
 }
 
-export const CODEX_SANDBOX_CHECK = ["docker.codex-sandbox", "Codex and Claude Code Bubblewrap"] as const;
+export const CODEX_SANDBOX_CHECK = ["docker.codex-sandbox", "Nested Bubblewrap"] as const;
 
 export const CODEX_SANDBOX_FIX = "See setup/docker/README.md: check the seccomp file where the Docker CLI runs and the enforcing AppArmor profile and user namespace policy on the Docker host.";
 
@@ -19,16 +19,10 @@ function compactPolicy(json: string): string | null {
     const value: unknown = JSON.parse(json);
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
     let quoted = false;
-    let offset = 0;
-    let compact = "";
-    for (const { 0: token, index } of json.matchAll(/"|\\.|[ \t\r\n]+/g)) {
+    return json.replace(/"|\\.|[ \t\r\n]+/g, (token) => {
       if (token === '"') quoted = !quoted;
-      else if (!quoted && !token.startsWith("\\")) {
-        compact += json.slice(offset, index);
-        offset = index + token.length;
-      }
-    }
-    return compact + json.slice(offset);
+      return !quoted && /^[ \t\r\n]/.test(token) ? "" : token;
+    });
   } catch {
     return null;
   }
@@ -39,14 +33,14 @@ export async function requireMatchingCodexSandbox(
 ): Promise<void> {
   const labelled = container.labels[LABELS.sandboxAppArmor] || null;
   if (labelled !== (requested?.apparmor ?? null)) {
-    throw new Error("The existing container was made without the configured Codex sandbox profiles. The profiles are set when a container is created.");
+    throw new Error("The existing container was made without the configured sandbox profiles. The profiles are set when a container is created.");
   }
   if (!requested) return;
   const options = container.securityOptions;
   const seccomp = options?.find((option) => option.startsWith("seccomp="))?.slice("seccomp=".length);
   const applied = seccomp ? compactPolicy(seccomp) : null;
   if (container.privileged !== false || options?.length !== 2 || !options.includes(`apparmor=${requested.apparmor}`) || !applied) {
-    throw new Error("The existing container's Codex sandbox profiles cannot be verified from Docker. The profiles are set when a container is created.");
+    throw new Error("The existing container's sandbox profiles cannot be verified from Docker. The profiles are set when a container is created.");
   }
 
   let desired: string | null;
@@ -64,7 +58,8 @@ export async function requireMatchingCodexSandbox(
   }
 }
 
-const PROBE_PASSED = "BB Box Bubblewrap check passed";
+const FRESH_PROC = "Nested Bubblewrap ran with fresh procfs.";
+const EXISTING_PROC = "Nested Bubblewrap ran with the container's existing procfs, which can show the outer container's processes.";
 const PROC_MOUNT_FAILURES = ["/proc", "/newroot/proc"].flatMap((mount) =>
   ["Operation not permitted", "Permission denied", "Invalid argument"].map((reason) => `"Can't mount proc on ${mount}: ${reason}"`),
 ).join("|");
@@ -83,55 +78,56 @@ probe_bwrap() {
   LC_ALL=C "$bwrap" --new-session --die-with-parent --unshare-user \${ipc:+"$ipc"} --unshare-pid --unshare-net \\
     --ro-bind / / --dev /dev "$@" -- /bin/true
 }
-probe_mounts() {
-  name=$1
-  shift
-  if first=$(probe_bwrap "$@" --proc /proc 2>&1); then
-    printf '%s\\n' fresh
-    return
-  fi
-  case "\${first#bwrap: }" in
-    ${PROC_MOUNT_FAILURES}) ;;
-    *)
-      printf '%s\\n' "$first" >&2
-      fail "$name Bubblewrap could not create namespaces and mounts. Check the host audit log and both profiles."
-      ;;
+proc_denied() {
+  case "\${1#bwrap: }" in
+    ${PROC_MOUNT_FAILURES}) return 0 ;;
+    *) return 1 ;;
   esac
-  if ! again=$(probe_bwrap "$@" 2>&1); then
-    printf '%s\\n' "$first" "$again" >&2
-    fail "$name Bubblewrap also failed without a fresh procfs mount. Check the host audit log and both profiles."
-  fi
-  printf '%s\\n' existing
 }
-codex_proc=$(probe_mounts Codex --unshare-ipc) || exit 1
-command -v socat >/dev/null || fail "socat is missing. Claude Code uses it for the sandbox proxy. Install it in the box image."
-if ! claude=$(LC_ALL=C "$bwrap" --unshare-user --unshare-net --dev-bind / / -- socat -V 2>&1); then
-  printf '%s\\n' "$claude" >&2
-  fail "The Claude Code Bubblewrap trial failed. Check the user and network namespaces and the device bind in both profiles."
+if first=$(probe_bwrap --unshare-ipc --proc /proc 2>&1); then
+  printf '%s\\n' "${FRESH_PROC}"
+elif ! proc_denied "$first"; then
+  printf '%s\\n' "$first" >&2
+  fail "Bubblewrap could not create the required namespaces and mounts. Check the host audit log and both profiles."
+else
+  if ! again=$(probe_bwrap --unshare-ipc 2>&1); then
+    printf '%s\\n' "$first" "$again" >&2
+    fail "Bubblewrap also failed without a fresh procfs mount. Check the host audit log and both profiles."
+  fi
+  printf '%s\\n' "${EXISTING_PROC}"
 fi
-claude_proc=$(probe_mounts "Claude Code Bash" "") || exit 1
-printf '%s\\n' "${PROBE_PASSED}" "$codex_proc" "$claude_proc"
+if [ "$2" = doctor ]; then
+  if ! command -v socat >/dev/null; then
+    echo "Claude Code: socat is missing."
+  elif ! LC_ALL=C "$bwrap" --unshare-user --unshare-net --dev-bind / / -- socat -V >/dev/null 2>&1; then
+    echo "Claude Code: the Bubblewrap dependency trial failed."
+  elif bash_probe=$(probe_bwrap "" --proc /proc 2>&1); then
+    echo "Claude Code: the dependency and Bash mount trials passed."
+  elif proc_denied "$bash_probe"; then
+    echo "Claude Code: the Bash probe could not mount fresh procfs."
+  else
+    echo "Claude Code: the Bash namespace or mount probe failed."
+  fi
+fi
 `;
 
-type Procfs = "fresh" | "existing";
-type SandboxProcfs = { readonly codex: Procfs; readonly claude: Procfs };
-
-async function probe(cli: DockerCli, args: readonly string[], profile: string, signal?: AbortSignal): Promise<SandboxProcfs> {
-  const result = await cli.run([...args, "-c", PROBE, "bbbox-codex-sandbox", profile], { timeoutMs: 30_000, signal });
-  if (result.exitCode !== 0) throw cli.error("The Bubblewrap check", result);
-  const [passed, codex, claude, ...extra] = result.stdout.trim().split("\n");
-  if (passed === PROBE_PASSED && !extra.length &&
-      (codex === "fresh" || codex === "existing") && (claude === "fresh" || claude === "existing")) return { codex, claude };
+async function probe(cli: DockerCli, args: readonly string[], profile: string, mode: "doctor" | "box", signal?: AbortSignal): Promise<string> {
+  const result = await cli.run([...args, "-c", PROBE, "bbbox-codex-sandbox", profile, mode], { timeoutMs: 30_000, signal });
+  if (result.exitCode !== 0 || result.timedOut) throw cli.error("The Bubblewrap check", result);
+  const [detail] = result.stdout.trim().split("\n", 1);
+  if (!result.stdoutTruncated && (detail === FRESH_PROC || detail === EXISTING_PROC)) {
+    return result.stdout.trim().replaceAll("\n", " ");
+  }
   throw new Error("The Bubblewrap check ended without confirming that the sandbox started.");
 }
 
-export function probeCodexSandboxImage(cli: DockerCli, image: string, profiles: CodexSandboxProfiles, signal?: AbortSignal): Promise<SandboxProcfs> {
+export function probeCodexSandboxImage(cli: DockerCli, image: string, profiles: CodexSandboxProfiles, signal?: AbortSignal): Promise<string> {
   return probe(cli, [
     "container", "run", "--rm", "--pull", "never", "--network", "none", "--user", BOX_USER, "--entrypoint", "/bin/sh",
     ...codexSandboxArgs(profiles), image,
-  ], profiles.apparmor, signal);
+  ], profiles.apparmor, "doctor", signal);
 }
 
 export async function probeCodexSandboxBox(cli: DockerCli, ref: string, profile: string, signal?: AbortSignal): Promise<void> {
-  await probe(cli, ["exec", "--user", BOX_USER, ref, "/bin/sh"], profile, signal);
+  await probe(cli, ["exec", "--user", BOX_USER, ref, "/bin/sh"], profile, "box", signal);
 }

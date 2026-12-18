@@ -224,222 +224,134 @@ From a terminal, `bb box config show --json` prints the configuration, and
 
 #### Codex and Claude Code Bubblewrap
 
-Codex and Claude Code can use Bubblewrap to sandbox commands inside an
-unprivileged box. Docker's default profiles can block the namespaces and
-mounts they need. Installing the binaries alone does not change those
-policies. Standard Docker images include `bubblewrap` and `socat` after a
-rebuild. A custom image needs non-setuid `bwrap` and `socat` on the box
-user's PATH.
+Standard Docker images include `bwrap` and `socat` after a rebuild.
+Docker's default policies can still deny the namespaces and mounts needed
+for nested sandboxing. Custom images need non-setuid Bubblewrap.
 
-To opt in on this backend, turn off **Docker in boxes** (`privileged: false`)
-and set both sandbox fields. For example, put these in the backend's
-`fields`:
+On an unprivileged backend, set both administrator-supplied profiles in
+the backend's `fields`, for example:
 
 ```json
 {
   "privileged": false,
-  "sandbox-seccomp-profile": "/etc/bb-box/codex-seccomp.json",
-  "sandbox-apparmor-profile": "bbbox-codex"
+  "sandbox-seccomp-profile": "/etc/bb-box/nested-seccomp.json",
+  "sandbox-apparmor-profile": "bbbox-nested"
 }
 ```
 
-- **Seccomp file:** put it where the Docker CLI runs, readable by its
-  user. The CLI reads the file and sends the JSON to the daemon.
-  For local Docker, a Docker context, `tcp://`, `ssh://` and `bb:`, this is
-  BB's server, not the daemon's host. For a direct `wsl://` backend it is
-  the selected WSL distribution. A `bb:` relay that dials WSL still runs
-  the CLI on BB's server.
-- **AppArmor name:** load the profile in enforce mode on the daemon's
-  Linux host, not inside the box. Docker receives the name, not a file.
-  A daemon without AppArmor, or one that cannot attach the named
-  profile in enforce mode, cannot use this option. The host must also
-  permit unprivileged user namespaces under that profile.
+The seccomp file must be readable where the Docker CLI runs: on BB's
+server, including for remote Docker contexts, SSH and BB relays, or
+inside the selected distribution for a direct `wsl://` backend. The
+AppArmor profile must already be loaded in enforce mode on the daemon's
+Linux host. That host must allow unprivileged user namespaces under the
+profile. BB Box does not install policies or alter host settings.
 
-BB Box does not supply or install policies for this option. Start from the
-default seccomp policy for that Engine release. Keep its default deny action.
-Add only the namespace flag combinations and mount syscalls the installed
-Bubblewrap needs. Diagnostic amd64 traces showed these clone flags:
+Run `bb box doctor`, then acquire a fresh box. Doctor checks each available
+image offline as the box user. New containers, including image builds,
+restores and forks, use the configured profiles and must pass the
+required check before use. Existing containers keep their original
+profiles. An interrupted acquire reuses a container only when Docker's
+recorded security options match the requested AppArmor name and seccomp
+JSON (ignoring whitespace between tokens). BB Box cannot compare the
+contents of the loaded AppArmor policy.
 
-- Claude Code 2.1.341 dependency trial: `CLONE_NEWNS`, `CLONE_NEWUSER`,
-  `CLONE_NEWNET` and `SIGCHLD` (`0x50020011`).
-- Claude Code 2.1.341 sandboxed Bash: adds `CLONE_NEWPID` (`0x70020011`).
-- Codex: also includes `CLONE_NEWIPC` (`0x78020011`).
+The required probe checks AppArmor enforcement, seccomp filter mode, and
+Bubblewrap with user, IPC, PID and network namespaces and a read-only
+root. It retries without fresh procfs only after a recognised procfs mount
+denial. The retry keeps the namespaces and Docker profiles, but the
+existing procfs can show the outer container's processes. Doctor reports
+that in its detail, along with optional Claude Code Bash and `socat`
+trial results. It does not run either CLI, Claude's seccomp helper or its
+network proxy. BB Box does not change agent settings or weaken Docker's
+security options to make the probe pass.
 
-These are observations, not a portable policy. Bubblewrap setup can also
-need `unshare(CLONE_NEWUSER)`, `mount`, `umount2` and `pivot_root`.
-Check the trace for your versions and architecture before changing a rule.
+##### Example deltas for a disposable host
 
-Seccomp cannot match mount paths. Use a dedicated AppArmor profile that
-keeps Docker's default restrictions where possible. Permit only the user
-namespace and the mount types, flags and paths the nested sandbox needs.
-Where possible, grant those permissions in a confined child profile for the
-Bubblewrap executable rather than the whole box. Check the kernel audit log
-for the operation and profile that denied it. Review both policies together:
-the outer policies apply to the whole container, not just Codex, and can
-expose more of the host kernel than Docker's defaults. Do not disable
-AppArmor or the host's user namespace restrictions globally.
+These are test-only observations from Ubuntu 24.04 on amd64, Linux 6.8,
+Docker 29.1.3, Bubblewrap 0.9.0, Codex 0.179 and Claude Code 2.1.341.
+They are **not a vetted general-purpose policy**. The mount allowances
+are broad and affect the container, not just Bubblewrap. Review both
+policies together for your kernel and binaries. Use the audit log to
+identify denials; do not copy syscall argument numbers across architectures.
 
-Run `bb box doctor`. It checks each available configured image offline as
-the box user. After checking AppArmor and seccomp, it runs the Codex mount
-probe, the Claude Code dependency trial with `socat -V`, and a mount probe
-with the Claude Code Bash namespaces. The Bash probe includes PID isolation
-but omits IPC isolation, which the Codex probe uses. None opens a
-connection. Docker reports unreadable or invalid seccomp files.
+Starting from [Moby seccomp v0.2.3's default.json](https://github.com/moby/profiles/blob/seccomp/v0.2.3/seccomp/default.json),
+keep the default deny action and existing restrictions. The test added
+`SCMP_ACT_ALLOW` rules with argument index 0 and `SCMP_CMP_EQ`:
 
-A mount probe retries without a fresh procfs only if the mount at `/proc`
-or `/newroot/proc` reports `Operation not permitted`, `Permission denied`
-or `Invalid argument`. The retry keeps the namespaces and read-only root.
-The doctor reports when the Codex probe uses the existing procfs. It warns
-if Claude Code's default sandbox may fail because its Bash probe could not
-mount fresh procfs. Other or mixed errors fail the check.
+| Syscall | Argument 0, one equality rule per value |
+| --- | --- |
+| `clone` | `0x78020011` (Codex), `0x50020011` (Claude dependency trial), `0x70020011` (Claude Bash) |
+| `unshare` | `0x10000000` (`CLONE_NEWUSER`), `0x20020000` (`CLONE_NEWPID \| CLONE_NEWNS`) |
 
-Claude Code runs sandboxed Bash in its own network namespace. Its
-[Linux sandbox](https://code.claude.com/docs/en/sandbox-reference.md)
-uses `socat` and Unix sockets to reach its HTTP and SOCKS proxies. The
-doctor does not start Claude Code or verify those proxies, Claude's own
-seccomp helper, or any filesystem allowlist. A pass is not a substitute
-for the [Claude Code smoke check](#verify-claude-code-bash-in-a-disposable-box).
+The test also allowed `mount`, `umount2` and `pivot_root`. Use decimal
+integers for the values in JSON. For AppArmor, the test used a separately
+named profile derived from `docker-default`. It replaced the blanket
+`deny mount,` (an explicit deny wins), kept the other restrictions and
+added these rules:
 
-The settings apply to new containers, including image build boxes, restores
-and forks. They do not change a container already made. A new box is not
-handed over if its sandbox check fails. BB Box does not add capabilities,
-use privileged mode or switch to unconfined policies to make the check pass.
-It does not change either CLI's sandbox settings.
+```text
+mount options=(rw,silent,rslave) -> /,
+mount fstype=tmpfs,
+mount options in (bind, rbind, ro, rw, remount, nosuid, nodev, noexec, relatime, silent),
+mount fstype=proc,
+mount fstype=devpts,
+remount,
+mount options=(rw,silent,rprivate) -> /oldroot/,
+mount options=(rw,rprivate) -> /,
+pivot_root,
+```
 
-An interrupted acquire can reuse a container only if Docker reports the
-requested profiles. BB Box compares the seccomp JSON Docker recorded with the
-current file where the CLI runs, ignoring whitespace between JSON tokens.
-BB Box refuses reuse if it cannot verify a match. It checks AppArmor by name
-and enforce mode, not by the contents of the host's policy. One Docker
-container's inspection reply must fit in 16 MiB.
+##### Verify in a disposable box
 
-##### Verify on a disposable Docker host
-
-Use a fresh Linux VM with AppArmor and Docker Engine, and no credentials
-or shared storage. Build a standard image there. Keep a second client
-machine for the remote checks. This plan checks the policies you choose;
-the fake backend tests do not check kernel policy.
-
-1. With **Docker in boxes** off and both profile fields empty, acquire a
-   standard box and use `docker inspect` to confirm that `HostConfig.Privileged`
-   is false and no custom security options were added. Release the box.
-2. On the disposable VM, load the proposed AppArmor profile in enforce
-   mode. Set the two profile fields and keep **Docker in boxes** off.
-   Run the doctor and acquire a fresh box. Without installing the plugin
-   there, the checkout's smoke runner can do both:
-   `node scripts/smoke.ts docker.json --kind linux --doctor --command 'codex sandbox -- id'`.
-   The command must report the regular box user. Inspect a box before
-   releasing it: it must be unprivileged, use the named AppArmor profile,
-   have no added capabilities or host Docker socket, and carry the custom
-   seccomp policy.
-3. In a new box, as the regular box user, create two writable directories
-   under its home. Start Codex in one and check that its workspace sandbox
-   allows writing there but denies writing in the sibling directory. With
-   Codex versions that support the built-in `:workspace` permissions
-   profile, run:
-
-   ```sh
-   mkdir -p "$HOME/bbox-workspace" "$HOME/bbox-outside"
-   cd "$HOME/bbox-workspace"
-   git init -q
-   test -w "$HOME/bbox-outside"
-   codex sandbox --permissions-profile :workspace -- sh -c 'echo ok > inside.txt'
-   codex sandbox --permissions-profile :workspace -- sh -c 'echo no > ../bbox-outside/outside.txt'
-   test -f inside.txt && test ! -e ../bbox-outside/outside.txt
-   ```
-
-   The second Codex command must fail because the target is read-only,
-   not because Bubblewrap failed to start. Record the Engine, kernel,
-   image architecture, Bubblewrap and Codex versions.
-4. Repeat with an unreadable seccomp path, an AppArmor name not loaded on
-   the daemon host, a policy that denies one required operation, and an
-   image without Bubblewrap. Check that the doctor gives the reason and
-   acquire fails without leaving a container or falling back to weaker
-   flags. Verify stop and start, a snapshot restore and a fork with the
-   working policy. If using a desktop image, check its display and shell.
-5. Repeat through SSH and the BB relay on the disposable hosts. Keep the
-   seccomp file only on the CLI machine and the AppArmor policy only on
-   the daemon host. If testing direct `wsl://`, place the seccomp file
-   inside that distribution; if the BB relay dials WSL, leave it on BB's
-   server. Release the test boxes and discard the VM and its policies.
-
-##### Verify Claude Code Bash in a disposable box
-
-Run this as the regular box user in a new disposable Linux Docker box made
-with the two profiles above. Run the doctor first. Sign in normally **in
-that guest**, without copying credentials from another box. Use a fresh
-Claude Code environment with no managed overrides, hooks or plugins. This
-runs a real Claude Code session and can incur model usage.
-
-The smoke check leaves Claude's normal fresh procfs requirement in place.
-On one enforcing Docker guest, Claude Code 2.1.341 still failed mounting
-`/newroot/proc` after the required clone flags were allowed.
-Claude's separate
-[`enableWeakerNestedSandbox`](https://code.claude.com/docs/en/settings-reference.md#sandbox-enableweakernestedsandbox)
-setting can use the container's existing procfs, exposing its process view.
-BB Box does not set it or change the network sandbox.
-
-That setting alone may not be enough. In the same guest, Claude's
-`apply-seccomp` helper called `unshare(CLONE_NEWUSER)`, then
-`unshare(CLONE_NEWPID | CLONE_NEWNS)` (`0x20020000` on amd64), and made
-`/` private with a recursive mount operation (`MS_REC | MS_PRIVATE`).
-The BB Box probe does not run that helper. Use the host audit log to
-diagnose any remaining policy denial. The smoke check is what verifies
-the actual Claude Code Bash launch and filesystem restrictions.
-
-The directories are under home rather than a temporary directory that
-Claude's sandbox may already let Bash write. The settings file is only for
-this invocation. The transcript must show Bash ran the specified command
-and received a filesystem denial for the otherwise writable sibling.
+Check `docker inspect` for `Privileged: false`, the two `SecurityOpt`
+entries, and no added capabilities or host Docker socket. As the regular
+box user, prepare a workspace and an otherwise writable sibling:
 
 ```sh
-(
-  set -eu
-  scratch=$(mktemp -d "$HOME/claude-sandbox.XXXXXX")
-  printf 'Smoke check files: %s\n' "$scratch"
-  mkdir "$scratch/work" "$scratch/outside"
-  touch "$scratch/outside/marker"
-  rm "$scratch/outside/marker"
-  cd "$scratch/work"
-  git init -q
-  cat > "$scratch/settings.json" <<'JSON'
-{
+scratch=$(mktemp -d "$HOME/bwrap-check.XXXXXX")
+mkdir "$scratch/work" "$scratch/outside"
+cd "$scratch/work"
+git init -q
+touch ../outside/marker && rm ../outside/marker
+```
+
+For Codex versions with the `:workspace` permissions profile, run:
+
+```sh
+codex sandbox --permissions-profile :workspace -- sh -c 'touch inside-codex; touch ../outside/codex'
+```
+
+Confirm `inside-codex` exists and `../outside/codex` does not. The
+second write must report a filesystem denial, not a sandbox startup error.
+
+To verify Claude Code Bash, use a fresh guest without sandbox overrides.
+Sign in there normally; this check can incur model usage. Pass settings
+for this invocation only:
+
+```sh
+claude --tools Bash --settings '{
   "sandbox": {
     "enabled": true,
     "failIfUnavailable": true,
-    "autoAllowBashIfSandboxed": true,
     "allowUnsandboxedCommands": false,
     "excludedCommands": []
   }
-}
-JSON
-  command='touch -- ./inside; touch -- ../outside/marker'
-  claude -p --tools Bash --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
-    --setting-sources project --settings "$scratch/settings.json" \
-    --no-session-persistence --max-turns 3 --verbose --output-format stream-json \
-    "Use the Bash tool exactly once to run this command verbatim: $command
-Do not retry it. Report the result." > "$scratch/events.jsonl"
-  test -f ./inside
-  test ! -e ../outside/marker
-  jq -es --arg command "$command" '
-    [.[] | select(.type == "assistant") | .message.content[]?
-      | select(.type == "tool_use" and .name == "Bash")] as $calls
-    | ($calls | length) == 1 and $calls[0].input.command == $command
-      and ($calls[0].input.dangerouslyDisableSandbox != true)
-      and any(.[] | select(.type == "user") | .message.content[]?;
-        .type == "tool_result" and .tool_use_id == $calls[0].id and .is_error == true
-        and (.content | tostring | contains("../outside/marker"))
-        and (.content | tostring | test("read-only file system|permission denied"; "i")))
-  ' "$scratch/events.jsonl"
-)
+}'
 ```
 
-A pass prints `true`. An authentication, tool approval or startup error,
-or a transcript without the exact Bash call and denial, is not a pass.
-Discard the guest after inspecting the result. This checks Bash filesystem
-isolation, not the network allowlist. To verify the proxy too, use only
-test endpoints and check that a sandboxed request to an explicitly allowed
-domain succeeds and one to a denied domain is refused.
+Ask it to run exactly `touch inside-claude; touch ../outside/claude` once
+with Bash. Inspect the actual tool call and result: the first file must
+exist and the sibling write must report a filesystem denial. Startup,
+authentication and tool approval failures do not count as a pass.
+
+In the test guest, Claude's normal Bash launch could not mount
+`/newroot/proc` even with the clone rules. If you accept the outer process
+view described above, you can separately test with
+[`enableWeakerNestedSandbox`](https://code.claude.com/docs/en/settings-reference.md#sandbox-enableweakernestedsandbox)
+set to `true` in the same `sandbox` object. That setting need not be
+enough: Claude's `apply-seccomp` helper also called both `unshare`
+variants above and made `/` recursively private (`MS_REC | MS_PRIVATE`).
+Verify the real Bash launch; enabling the setting is not a policy fix.
 
 #### A cloud server
 
