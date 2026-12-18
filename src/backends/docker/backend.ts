@@ -2338,10 +2338,13 @@ export class DockerBackend implements Backend {
       if (this.#config.codexSandbox) {
         const profiles = this.#config.codexSandbox;
         const failures: string[] = [];
-        const existingProcfs: string[] = [];
+        const codexExistingProcfs: string[] = [];
+        const claudeExistingProcfs: string[] = [];
         for (const image of existingImages) {
           try {
-            if (await probeCodexSandboxImage(this.#cli, image, profiles, signal) === "existing") existingProcfs.push(image);
+            const procfs = await probeCodexSandboxImage(this.#cli, image, profiles, signal);
+            if (procfs.codex === "existing") codexExistingProcfs.push(image);
+            if (procfs.claude === "existing") claudeExistingProcfs.push(image);
           } catch (error) {
             if (signal?.aborted) throw error;
             failures.push(`${image}: ${message(error)}`);
@@ -2350,8 +2353,15 @@ export class DockerBackend implements Backend {
         if (failures.length) push(...CODEX_SANDBOX_CHECK, "fail", failures.join(" "), CODEX_SANDBOX_FIX);
         else if (!existingImages.length) skip(...CODEX_SANDBOX_CHECK);
         else {
-          const procfs = existingProcfs.length ? ` The Codex probe used the container's existing procfs in ${existingProcfs.join(", ")}.` : "";
-          push(...CODEX_SANDBOX_CHECK, "ok", `The Codex and Claude Code Bubblewrap probes ran as the box user with seccomp and the named AppArmor profile enforcing in ${existingImages.join(", ")}.${procfs}`);
+          const passed = `The Codex and Claude Code Bubblewrap probes ran as the box user with seccomp and the named AppArmor profile enforcing in ${existingImages.join(", ")}.`;
+          const codex = codexExistingProcfs.length ? ` The Codex probe used the container's existing procfs in ${codexExistingProcfs.join(", ")}.` : "";
+          if (claudeExistingProcfs.length) {
+            const claude = ` Claude Code's default sandbox may fail in ${claudeExistingProcfs.join(", ")} because the Bash probe could not mount fresh procfs.`;
+            push(...CODEX_SANDBOX_CHECK, "warn", passed + codex + claude,
+              "See setup/docker/README.md#verify-claude-code-bash-in-a-disposable-box for the optional enableWeakerNestedSandbox setting and its process visibility trade-off.");
+          } else {
+            push(...CODEX_SANDBOX_CHECK, "ok", passed + codex);
+          }
         }
       }
 

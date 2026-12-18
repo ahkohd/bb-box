@@ -25,8 +25,10 @@ available configured image offline, as the box user. A new box checks the
 actual container before handover. If the Codex probe reports only a known fresh
 procfs mount failure, the probe retries with the container's existing
 procfs. The retry keeps the namespaces, read-only root and Docker profiles.
-The same check exercises the Claude Code namespace trial with socat. It
-does not start the CLI, verify its proxy, or change its sandbox settings.
+The same check exercises the Claude Code dependency trial with socat and
+the distinct Bash namespace combination. It warns when fresh procfs is
+unavailable for Claude Code. It does not run Claude's seccomp helper,
+verify its proxy, or change its sandbox settings.
 
 A snapshot holds neither profile: a restore or fork uses current settings.
 An existing box keeps the settings it was made with. An interrupted acquire

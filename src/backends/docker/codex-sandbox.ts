@@ -65,7 +65,6 @@ export async function requireMatchingCodexSandbox(
 }
 
 const PROBE_PASSED = "BB Box Bubblewrap check passed";
-const PROBE_PASSED_WITH_EXISTING_PROC = "BB Box Bubblewrap check passed with the container's existing procfs";
 const PROC_MOUNT_FAILURES = ["/proc", "/newroot/proc"].flatMap((mount) =>
   ["Operation not permitted", "Permission denied", "Invalid argument"].map((reason) => `"Can't mount proc on ${mount}: ${reason}"`),
 ).join("|");
@@ -79,44 +78,54 @@ profile=$(cat "/proc/$$/attr/apparmor/current" 2>/dev/null || cat "/proc/$$/attr
 [ "$profile" = "$1 (enforce)" ] || fail "AppArmor profile $1 is not enforcing in the container. Load it in enforce mode on the Docker host."
 grep -Eq '^Seccomp:[[:space:]]+2$' "/proc/$$/status" || fail "Seccomp filter mode is not active in the container."
 probe_bwrap() {
-  LC_ALL=C "$bwrap" --new-session --die-with-parent --unshare-user --unshare-ipc --unshare-pid --unshare-net \\
+  ipc=$1
+  shift
+  LC_ALL=C "$bwrap" --new-session --die-with-parent --unshare-user \${ipc:+"$ipc"} --unshare-pid --unshare-net \\
     --ro-bind / / --dev /dev "$@" -- /bin/true
 }
-if ! first=$(probe_bwrap --proc /proc 2>&1); then
+probe_mounts() {
+  name=$1
+  shift
+  if first=$(probe_bwrap "$@" --proc /proc 2>&1); then
+    printf '%s\\n' fresh
+    return
+  fi
   case "\${first#bwrap: }" in
     ${PROC_MOUNT_FAILURES}) ;;
     *)
       printf '%s\\n' "$first" >&2
-      fail "Bubblewrap could not create namespaces and mounts. Check the host audit log and both profiles."
+      fail "$name Bubblewrap could not create namespaces and mounts. Check the host audit log and both profiles."
       ;;
   esac
-  if ! again=$(probe_bwrap 2>&1); then
+  if ! again=$(probe_bwrap "$@" 2>&1); then
     printf '%s\\n' "$first" "$again" >&2
-    fail "Bubblewrap also failed without a fresh procfs mount. Check the host audit log and both profiles."
+    fail "$name Bubblewrap also failed without a fresh procfs mount. Check the host audit log and both profiles."
   fi
-  passed="${PROBE_PASSED_WITH_EXISTING_PROC}"
-else
-  passed="${PROBE_PASSED}"
-fi
+  printf '%s\\n' existing
+}
+codex_proc=$(probe_mounts Codex --unshare-ipc) || exit 1
 command -v socat >/dev/null || fail "socat is missing. Claude Code uses it for the sandbox proxy. Install it in the box image."
 if ! claude=$(LC_ALL=C "$bwrap" --unshare-user --unshare-net --dev-bind / / -- socat -V 2>&1); then
   printf '%s\\n' "$claude" >&2
   fail "The Claude Code Bubblewrap trial failed. Check the user and network namespaces and the device bind in both profiles."
 fi
-printf '%s\\n' "$passed"
+claude_proc=$(probe_mounts "Claude Code Bash" "") || exit 1
+printf '%s\\n' "${PROBE_PASSED}" "$codex_proc" "$claude_proc"
 `;
 
 type Procfs = "fresh" | "existing";
+type SandboxProcfs = { readonly codex: Procfs; readonly claude: Procfs };
 
-async function probe(cli: DockerCli, args: readonly string[], profile: string, signal?: AbortSignal): Promise<Procfs> {
+async function probe(cli: DockerCli, args: readonly string[], profile: string, signal?: AbortSignal): Promise<SandboxProcfs> {
   const result = await cli.run([...args, "-c", PROBE, "bbbox-codex-sandbox", profile], { timeoutMs: 30_000, signal });
   if (result.exitCode !== 0) throw cli.error("The Bubblewrap check", result);
-  if (result.stdout.trim() === PROBE_PASSED) return "fresh";
-  if (result.stdout.trim() === PROBE_PASSED_WITH_EXISTING_PROC) return "existing";
+  const [passed, codex, claude, ...extra] = result.stdout.trim().split("\n");
+  if (passed === PROBE_PASSED && !extra.length &&
+      (codex === "fresh" || codex === "existing") && (claude === "fresh" || claude === "existing")) return { codex, claude };
   throw new Error("The Bubblewrap check ended without confirming that the sandbox started.");
 }
 
-export function probeCodexSandboxImage(cli: DockerCli, image: string, profiles: CodexSandboxProfiles, signal?: AbortSignal): Promise<Procfs> {
+export function probeCodexSandboxImage(cli: DockerCli, image: string, profiles: CodexSandboxProfiles, signal?: AbortSignal): Promise<SandboxProcfs> {
   return probe(cli, [
     "container", "run", "--rm", "--pull", "never", "--network", "none", "--user", BOX_USER, "--entrypoint", "/bin/sh",
     ...codexSandboxArgs(profiles), image,

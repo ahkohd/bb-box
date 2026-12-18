@@ -25,6 +25,9 @@ const ISOLATION = [
 const PROBE_WITH_PROC = [...ISOLATION, "--proc", "/proc", "--", "/bin/true"];
 const PROBE_WITHOUT_PROC = [...ISOLATION, "--", "/bin/true"];
 const CLAUDE_PROBE = ["--unshare-user", "--unshare-net", "--dev-bind", "/", "/", "--", "socat", "-V"].join(" ");
+const CLAUDE_ISOLATION = ISOLATION.filter((arg) => arg !== "--unshare-ipc");
+const CLAUDE_WITH_PROC = [...CLAUDE_ISOLATION, "--proc", "/proc", "--", "/bin/true"].join(" ");
+const CLAUDE_WITHOUT_PROC = [...CLAUDE_ISOLATION, "--", "/bin/true"].join(" ");
 const BOX: BoxIdentity = {
   boxId: "bx000000000001", threadId: "thr_123", name: "calm-otter", kind: "linux", createdAt: 1,
   size: { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "none" },
@@ -240,7 +243,7 @@ test("doctor tries the configured profiles as box, offline, and requires a confi
   assert.deepEqual(options(probe), [`seccomp=${path}`, `apparmor=${PROFILE}`]);
   assertUnprivileged(probe);
   assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [
-    PROBE_WITH_PROC.join(" "), CLAUDE_PROBE,
+    PROBE_WITH_PROC.join(" "), CLAUDE_PROBE, CLAUDE_WITH_PROC,
   ]);
 
   for (const [host, reason] of [
@@ -270,12 +273,12 @@ for (const mount of ["/proc", "/newroot/proc"]) {
       const report = await backend.doctor(signal());
       const check = report.checks.find((each) => each.id === CHECK);
       assert.ok(check);
-      assert.equal(check.status, "ok", check.detail);
+      assert.equal(check.status, "warn", check.detail);
       assert.match(check.detail, /used the container's existing procfs/i);
       await backend.acquire(BOX, null, hooks, signal());
       assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [
-        PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "), CLAUDE_PROBE,
-        PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "), CLAUDE_PROBE,
+        PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "), CLAUDE_PROBE, CLAUDE_WITH_PROC, CLAUDE_WITHOUT_PROC,
+        PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "), CLAUDE_PROBE, CLAUDE_WITH_PROC, CLAUDE_WITHOUT_PROC,
       ]);
       assert.equal(fake.calls().filter((args) => args[0] === "container" && args[1] === "create").length, 1);
     });
@@ -315,6 +318,33 @@ test("a Claude Code trial denial fails acquire after the Codex probe passed", as
     PROBE_WITH_PROC.join(" "), CLAUDE_PROBE,
   ]);
   assert.deepEqual(fake.containers(), []);
+});
+
+test("doctor and acquire fail if only the Claude Code Bash namespace combination is denied", async () => {
+  const { fake, make } = setup({ sandboxClaudeBashError: "bwrap: creating namespaces: Operation not permitted" });
+  const backend = make();
+  const report = await backend.doctor(signal());
+  const check = report.checks.find((each) => each.id === CHECK);
+  assert.ok(check);
+  assert.equal(check.status, "fail");
+  const why = /creating namespaces: Operation not permitted.*Claude Code Bash/;
+  assert.match(check.detail, why);
+  await assert.rejects(backend.acquire(BOX, null, hooks, signal()), why);
+  assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [
+    PROBE_WITH_PROC.join(" "), CLAUDE_PROBE, CLAUDE_WITH_PROC,
+    PROBE_WITH_PROC.join(" "), CLAUDE_PROBE, CLAUDE_WITH_PROC,
+  ]);
+  assert.deepEqual(fake.containers(), []);
+});
+
+test("doctor warns when only Claude Code Bash cannot mount fresh procfs", async () => {
+  const { make } = setup({ sandboxClaudeProcError: PROC_DENIAL });
+  const report = await make().doctor(signal());
+  const check = report.checks.find((each) => each.id === CHECK);
+  assert.ok(check);
+  assert.equal(check.status, "warn");
+  assert.match(check.detail, /Claude Code's default sandbox may fail/);
+  assert.match(check.fix ?? "", /enableWeakerNestedSandbox.*process/);
 });
 
 test("a policy denial fails acquire, removes the failed box and does not retry without the profiles", async () => {

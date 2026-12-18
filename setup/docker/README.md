@@ -258,11 +258,16 @@ and set both sandbox fields. For example, put these in the backend's
 BB Box does not supply or install policies for this option. Start from the
 default seccomp policy for that Engine release. Keep its default deny action.
 Add only the namespace flag combinations and mount syscalls the installed
-Bubblewrap needs. In the [issue's amd64 trace](https://github.com/ahkohd/bb-box/issues/1666),
-the seccomp additions were `clone` with flags `0x78020011`,
-`unshare(CLONE_NEWUSER)`, `mount`, `umount2` and `pivot_root`.
-That is evidence for one setup, not a portable policy. Do not copy syscall
-argument numbers between architectures without checking them.
+Bubblewrap needs. Diagnostic amd64 traces showed these clone flags:
+
+- Claude Code 2.1.341 dependency trial: `CLONE_NEWNS`, `CLONE_NEWUSER`,
+  `CLONE_NEWNE`T and `SIGCHLD` (`0x50020011`).
+- Claude Code 2.1.341 sandboxed Bash: adds `CLONE_NEWPID` (`0x70020011`).
+- Codex: also includes `CLONE_NEWIPC` (`0x78020011`).
+
+These are observations, not a portable policy. Bubblewrap setup can also
+need `unshare(CLONE_NEWUSER)`, `mount`, `umount2` and `pivot_root`.
+Check the trace for your versions and architecture before changing a rule.
 
 Seccomp cannot match mount paths. Use a dedicated AppArmor profile that
 keeps Docker's default restrictions where possible. Permit only the user
@@ -275,18 +280,18 @@ expose more of the host kernel than Docker's defaults. Do not disable
 AppArmor or the host's user namespace restrictions globally.
 
 Run `bb box doctor`. It checks each available configured image offline as
-the box user. It checks AppArmor enforce mode and seccomp filter mode, then
-runs the Codex mount probe and the Claude Code namespace trial. The latter
-uses Bubblewrap's user and network namespaces and device bind to run
-`socat -V`. It does not open a connection. Docker reports unreadable or
-invalid seccomp files.
+the box user. After checking AppArmor and seccomp, it runs the Codex mount
+probe, the Claude Code dependency trial with `socat -V`, and a mount probe
+with the Claude Code Bash namespaces. The Bash probe includes PID isolation
+but omits IPC isolation, which the Codex probe uses. None opens a
+connection. Docker reports unreadable or invalid seccomp files.
 
-The Codex probe can retry without a fresh procfs when Bubblewrap
-reports `Operation not permitted`, `Permission denied` or `Invalid argument`
-for a proc mount at `/proc` or `/newroot/proc`. It keeps all namespaces and
-the read-only root. The doctor reports when it uses the existing procfs,
-which can show the outer container's processes. Other or mixed errors fail
-the check.
+A mount probe retries without a fresh procfs only if the mount at `/proc`
+or `/newroot/proc` reports `Operation not permitted`, `Permission denied`
+or `Invalid argument`. The retry keeps the namespaces and read-only root.
+The doctor reports when the Codex probe uses the existing procfs. It warns
+if Claude Code's default sandbox may fail because its Bash probe could not
+mount fresh procfs. Other or mixed errors fail the check.
 
 Claude Code runs sandboxed Bash in its own network namespace. Its
 [Linux sandbox](https://code.claude.com/docs/en/sandbox-reference.md)
@@ -367,12 +372,20 @@ Claude Code environment with no managed overrides, hooks or plugins. This
 runs a real Claude Code session and can incur model usage.
 
 The smoke check leaves Claude's normal fresh procfs requirement in place.
-If the doctor reports the Codex probe used the existing procfs and Claude
-reports a procfs mount error, the default Claude mode is not verified on
-that host. Claude's separate
+On one enforcing Docker guest, Claude Code 2.1.341 still failed mounting
+`/newroot/proc` after the required clone flags were allowed.
+Claude's separate
 [`enableWeakerNestedSandbox`](https://code.claude.com/docs/en/settings-reference.md#sandbox-enableweakernestedsandbox)
 setting can use the container's existing procfs, exposing its process view.
 BB Box does not set it or change the network sandbox.
+
+That setting alone may not be enough. In the same guest, Claude's
+`apply-seccomp` helper called `unshare(CLONE_NEWUSER)`, then
+`unshare(CLONE_NEWPID | CLONE_NEWNS)` (`0x20020000` on amd64), and made
+`/` private with a recursive mount operation (`MS_REC | MS_PRIVATE`).
+The BB Box probe does not run that helper. Use the host audit log to
+diagnose any remaining policy denial. The smoke check is what verifies
+the actual Claude Code Bash launch and filesystem restrictions.
 
 The directories are under home rather than a temporary directory that
 Claude's sandbox may already let Bash write. The settings file is only for
