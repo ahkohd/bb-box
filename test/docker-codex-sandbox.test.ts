@@ -24,6 +24,7 @@ const ISOLATION = [
 ];
 const PROBE_WITH_PROC = [...ISOLATION, "--proc", "/proc", "--", "/bin/true"];
 const PROBE_WITHOUT_PROC = [...ISOLATION, "--", "/bin/true"];
+const CLAUDE_PROBE = ["--unshare-user", "--unshare-net", "--dev-bind", "/", "/", "--", "socat", "-V"].join(" ");
 const BOX: BoxIdentity = {
   boxId: "bx000000000001", threadId: "thr_123", name: "calm-otter", kind: "linux", createdAt: 1,
   size: { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "none" },
@@ -238,14 +239,17 @@ test("doctor tries the configured profiles as box, offline, and requires a confi
   assert.deepEqual(probe.slice(0, 11), ["container", "run", "--rm", "--pull", "never", "--network", "none", "--user", "box", "--entrypoint", "/bin/sh"]);
   assert.deepEqual(options(probe), [`seccomp=${path}`, `apparmor=${PROFILE}`]);
   assertUnprivileged(probe);
-  assert.deepEqual(readFileSync(join(fake.root, "bwrap-args"), "utf8").trim().split("\n"), PROBE_WITH_PROC);
+  assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [
+    PROBE_WITH_PROC.join(" "), CLAUDE_PROBE,
+  ]);
 
   for (const [host, reason] of [
     [{ sandboxMissing: true }, /Bubblewrap \(bwrap\) is missing/],
     [{ sandboxMissing: false, sandboxError: "bwrap: creating namespaces: Operation not permitted" }, /Operation not permitted/],
     [{ apparmor: false, sandboxError: null }, /AppArmor profile .* is not enforcing/],
     [{ apparmor: true, sandboxNoSeccomp: true }, /Seccomp filter mode is not active/],
-    [{ sandboxNoSeccomp: false, sandboxDropsOutput: true }, /ended without confirming/],
+    [{ sandboxNoSeccomp: false, sandboxMissingSocat: true }, /socat is missing.*Claude Code/],
+    [{ sandboxMissingSocat: false, sandboxDropsOutput: true }, /ended without confirming/],
   ] as const) {
     fake.set(host);
     const failed = await check();
@@ -270,8 +274,8 @@ for (const mount of ["/proc", "/newroot/proc"]) {
       assert.match(check.detail, /used the container's existing procfs/i);
       await backend.acquire(BOX, null, hooks, signal());
       assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [
-        PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "),
-        PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "),
+        PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "), CLAUDE_PROBE,
+        PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "), CLAUDE_PROBE,
       ]);
       assert.equal(fake.calls().filter((args) => args[0] === "container" && args[1] === "create").length, 1);
     });
@@ -300,6 +304,15 @@ test("a failure on the procfs retry reports both denials and does not hand over 
     error.message.includes(PROC_DENIAL) && error.message.includes(denial));
   assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [
     PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "),
+  ]);
+  assert.deepEqual(fake.containers(), []);
+});
+
+test("a Claude Code trial denial fails acquire after the Codex probe passed", async () => {
+  const { fake, make } = setup({ sandboxClaudeError: "bwrap: No permissions to create new namespace" });
+  await assert.rejects(make().acquire(BOX, null, hooks, signal()), /No permissions to create new namespace.*Claude Code.*trial/);
+  assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [
+    PROBE_WITH_PROC.join(" "), CLAUDE_PROBE,
   ]);
   assert.deepEqual(fake.containers(), []);
 });
@@ -443,7 +456,9 @@ test("a fork checks the sandbox while the first start still holds its services",
   assert.ok(index >= 0 && services !== undefined && index + 1 < services, "the probe runs before the fork's services");
 });
 
-test("the shared Docker image customisation installs Bubblewrap", () => {
+test("the standard Docker images install Bubblewrap and socat", () => {
   const customise = readFileSync(new URL("../setup/docker/customize.sh", import.meta.url), "utf8");
   assert.match(customise, /apt_install [^\n]*\bbubblewrap\b/);
+  const baseline = readFileSync(new URL("../setup/proxmox-lxc/template/baseline-packages.txt", import.meta.url), "utf8");
+  assert.match(baseline, /^socat$/m);
 });

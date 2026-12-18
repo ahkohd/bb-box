@@ -105,8 +105,8 @@ to any projects list the user set on it.
 - `linux-docker` is a `linux` box that always has Docker: it skips offers
   without it. A box in Docker runs no systemd, so `systemctl` does not work
   there.
-- Docker images include Bubblewrap. Nested Codex sandboxing depends on
-  the Docker backend's [sandbox profiles](../../setup/docker/README.md#codex-bubblewrap)
+- Docker images include Bubblewrap and socat. Nested Codex and Claude Code
+  sandboxing depends on the Docker backend's [sandbox profiles](../../setup/docker/README.md#codex-and-claude-code-bubblewrap)
   and is off by default. A namespace or mount denial can be a host policy
   restriction even when `bwrap` is installed.
 - Docker snapshots pause the box while copying its disk and Docker data, for about as long as `box_snapshot` with `check` says. They hold no memory or running programs. Take, list, delete, restore and fork are available, and the person can keep one: it stays on the box's Docker engine after the release, until its date. A restore makes a new container with the box's ID and name, after an undo, and deletes the old one once the new one runs. A fork is a new container with the fork's own ID, from a snapshot taken with identity reset version 7, or 9 for a desktop, of a box made from an image built with the fork hold, and it has no GPU. Nothing in a fork runs, not even its inner Docker or its desktop, until BB Box's check passes. Release deletes the snapshots nobody kept. Other writable mounts are refused before pausing.

@@ -126,14 +126,14 @@ export const DOCKER_FIELDS: Readonly<Record<string, FieldDescriptor>> = {
   },
   [DOCKER_KEYS.sandboxSeccomp]: {
     type: "string",
-    label: "Codex sandbox seccomp file",
+    label: "Sandbox seccomp file",
     description: "Absolute path to a seccomp JSON file where the Docker CLI runs. Set both sandbox profiles and turn off Docker in boxes to allow nested Bubblewrap. Empty leaves Docker's defaults.",
     group: "advanced",
     default: "",
   },
   [DOCKER_KEYS.sandboxAppArmor]: {
     type: "string",
-    label: "Codex sandbox AppArmor profile",
+    label: "Sandbox AppArmor profile",
     description: "Name of a dedicated enforcing AppArmor profile loaded on the Docker daemon's Linux host. Set both sandbox profiles and turn off Docker in boxes to allow nested Bubblewrap. Empty leaves Docker's defaults.",
     group: "advanced",
     default: "",

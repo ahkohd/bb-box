@@ -2350,8 +2350,8 @@ export class DockerBackend implements Backend {
         if (failures.length) push(...CODEX_SANDBOX_CHECK, "fail", failures.join(" "), CODEX_SANDBOX_FIX);
         else if (!existingImages.length) skip(...CODEX_SANDBOX_CHECK);
         else {
-          const procfs = existingProcfs.length ? ` Used the container's existing procfs in ${existingProcfs.join(", ")}.` : "";
-          push(...CODEX_SANDBOX_CHECK, "ok", `Bubblewrap ran as the box user with seccomp and the named AppArmor profile enforcing in ${existingImages.join(", ")}.${procfs}`);
+          const procfs = existingProcfs.length ? ` The Codex probe used the container's existing procfs in ${existingProcfs.join(", ")}.` : "";
+          push(...CODEX_SANDBOX_CHECK, "ok", `The Codex and Claude Code Bubblewrap probes ran as the box user with seccomp and the named AppArmor profile enforcing in ${existingImages.join(", ")}.${procfs}`);
         }
       }
 

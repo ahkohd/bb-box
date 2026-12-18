@@ -8,12 +8,12 @@ No. BB Box assumes one trusted user, and it is not a sandbox for code you do not
 
 Give boxes only machines that hold nothing you would not show them. Turn off **Docker in boxes**, or use rootless Docker, and Docker boxes run unprivileged, without Docker of their own. See [the Docker settings](../reference/configuration.md#docker) and [the SSH host pool](../../setup/ssh-pool/README.md).
 
-## Can Codex sandbox commands inside a Docker box?
+## Can Codex and Claude Code sandbox commands inside a Docker box?
 
 Yes, on an unprivileged Docker backend with compatible seccomp and AppArmor
 profiles. Installing Bubblewrap alone does not change Docker's policies.
-See [Codex Bubblewrap](../../setup/docker/README.md#codex-bubblewrap) for
-the opt-in settings, what the doctor checks and how to verify the policies.
+See [Codex and Claude Code Bubblewrap](../../setup/docker/README.md#codex-and-claude-code-bubblewrap)
+for the opt-in settings, what the doctor checks and how to verify each CLI.
 
 ## How does BB Box handle keys and tokens?
 

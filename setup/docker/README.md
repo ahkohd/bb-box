@@ -209,7 +209,7 @@ fields, press Check, then Save and turn on.
 | `wayland-desktop-image` | `bbbox/linux-desktop-wayland:1` | The image of linux-desktop-wayland-cpu boxes. Empty turns them off |
 | `privileged` | on | Each box is a privileged container with a Docker daemon of its own. Off, boxes have no Docker |
 | `sandbox-seccomp-profile` | empty | Absolute path to a seccomp JSON file where the Docker CLI runs. Set both sandbox fields and turn off Docker in boxes |
-| `sandbox-apparmor-profile` | empty | Name of a dedicated enforcing AppArmor profile loaded on the Linux Docker host. See [Codex Bubblewrap](#codex-bubblewrap) |
+| `sandbox-apparmor-profile` | empty | Name of a dedicated enforcing AppArmor profile loaded on the Linux Docker host. See [Codex and Claude Code Bubblewrap](#codex-and-claude-code-bubblewrap) |
 | `gpus` | off | GPU boxes: offers linux boxes with a GPU and linux-desktop boxes, on the cards the NVIDIA Container Toolkit lists. Unset, the replaced `gpu-desktops` is read |
 | `boxes-per-card` | 4 | Boxes per card: the most boxes on one card, servers and desktops, running or stopped, of every install. At least 1. Unset, the replaced `desktops-per-gpu` is read |
 | `whole-cards` | unset | Whether a box may have a card to itself. Unset, the install-wide option `general.wholeCards` says, which is off unless set |
@@ -222,13 +222,14 @@ From a terminal, `bb box config show --json` prints the configuration, and
 `bb box config apply <file>` saves it. The Docker backend's entry is
 `{ "id": "docker", "type": "docker", "enabled": true, "fields": {} }`.
 
-#### Codex Bubblewrap
+#### Codex and Claude Code Bubblewrap
 
-Codex can use Bubblewrap to sandbox commands inside an unprivileged box.
-Docker's default profiles can block the namespaces and mounts it needs.
-Installing the binary alone does not change those policies. Standard Docker
-images include the `bubblewrap` package after a rebuild. A custom image needs
-a non-setuid `bwrap` on the box user's PATH.
+Codex and Claude Code can use Bubblewrap to sandbox commands inside an
+unprivileged box. Docker's default profiles can block the namespaces and
+mounts they need. Installing the binaries alone does not change those
+policies. Standard Docker images include `bubblewrap` and `socat` after a
+rebuild. A custom image needs non-setuid `bwrap` and `socat` on the box
+user's PATH.
 
 To opt in on this backend, turn off **Docker in boxes** (`privileged: false`)
 and set both sandbox fields. For example, put these in the backend's
@@ -273,26 +274,32 @@ the outer policies apply to the whole container, not just Codex, and can
 expose more of the host kernel than Docker's defaults. Do not disable
 AppArmor or the host's user namespace restrictions globally.
 
-Run `bb box doctor`. It runs a short offline Bubblewrap probe as the box
-user in each available configured image with the selected profiles. It
-distinguishes a missing binary, a missing or non-enforcing AppArmor
-profile, and a failure to create namespaces and mounts. Docker reports
-unreadable or invalid seccomp files. The check confirms the named AppArmor
-profile is enforcing and seccomp filter mode is active; it does not review
-your policies or prove that every Codex mode works.
+Run `bb box doctor`. It checks each available configured image offline as
+the box user. It checks AppArmor enforce mode and seccomp filter mode, then
+runs the Codex mount probe and the Claude Code namespace trial. The latter
+uses Bubblewrap's user and network namespaces and device bind to run
+`socat -V`. It does not open a connection. Docker reports unreadable or
+invalid seccomp files.
 
-Like Codex, the probe can retry without a fresh procfs when Bubblewrap
+The Codex probe can retry without a fresh procfs when Bubblewrap
 reports `Operation not permitted`, `Permission denied` or `Invalid argument`
 for a proc mount at `/proc` or `/newroot/proc`. It keeps all namespaces and
 the read-only root. The doctor reports when it uses the existing procfs,
 which can show the outer container's processes. Other or mixed errors fail
 the check.
 
+Claude Code runs sandboxed Bash in its own network namespace. Its
+[Linux sandbox](https://code.claude.com/docs/en/sandbox-reference.md)
+uses `socat` and Unix sockets to reach its HTTP and SOCKS proxies. The
+doctor does not start Claude Code or verify those proxies, Claude's own
+seccomp helper, or any filesystem allowlist. A pass is not a substitute
+for the [Claude Code smoke check](#verify-claude-code-bash-in-a-disposable-box).
+
 The settings apply to new containers, including image build boxes, restores
 and forks. They do not change a container already made. A new box is not
 handed over if its sandbox check fails. BB Box does not add capabilities,
 use privileged mode or switch to unconfined policies to make the check pass.
-It does not change Codex's own sandbox settings.
+It does not change either CLI's sandbox settings.
 
 An interrupted acquire can reuse a container only if Docker reports the
 requested profiles. BB Box compares the seccomp JSON Docker recorded with the
@@ -350,6 +357,76 @@ the fake backend tests do not check kernel policy.
    the daemon host. If testing direct `wsl://`, place the seccomp file
    inside that distribution; if the BB relay dials WSL, leave it on BB's
    server. Release the test boxes and discard the VM and its policies.
+
+##### Verify Claude Code Bash in a disposable box
+
+Run this as the regular box user in a new disposable Linux Docker box made
+with the two profiles above. Run the doctor first. Sign in normally **in
+that guest**, without copying credentials from another box. Use a fresh
+Claude Code environment with no managed overrides, hooks or plugins. This
+runs a real Claude Code session and can incur model usage.
+
+The smoke check leaves Claude's normal fresh procfs requirement in place.
+If the doctor reports the Codex probe used the existing procfs and Claude
+reports a procfs mount error, the default Claude mode is not verified on
+that host. Claude's separate
+[`enableWeakerNestedSandbox`](https://code.claude.com/docs/en/settings-reference.md#sandbox-enableweakernestedsandbox)
+setting can use the container's existing procfs, exposing its process view.
+BB Box does not set it or change the network sandbox.
+
+The directories are under home rather than a temporary directory that
+Claude's sandbox may already let Bash write. The settings file is only for
+this invocation. The transcript must show Bash ran the specified command
+and received a filesystem denial for the otherwise writable sibling.
+
+```sh
+(
+  set -eu
+  scratch=$(mktemp -d "$HOME/claude-sandbox.XXXXXX")
+  printf 'Smoke check files: %s\n' "$scratch"
+  mkdir "$scratch/work" "$scratch/outside"
+  touch "$scratch/outside/marker"
+  rm "$scratch/outside/marker"
+  cd "$scratch/work"
+  git init -q
+  cat > "$scratch/settings.json" <<'JSON'
+{
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "autoAllowBashIfSandboxed": true,
+    "allowUnsandboxedCommands": false,
+    "excludedCommands": []
+  }
+}
+JSON
+  command='touch -- ./inside; touch -- ../outside/marker'
+  claude -p --tools Bash --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
+    --setting-sources project --settings "$scratch/settings.json" \
+    --no-session-persistence --max-turns 3 --verbose --output-format stream-json \
+    "Use the Bash tool exactly once to run this command verbatim: $command
+Do not retry it. Report the result." > "$scratch/events.jsonl"
+  test -f ./inside
+  test ! -e ../outside/marker
+  jq -es --arg command "$command" '
+    [.[] | select(.type == "assistant") | .message.content[]?
+      | select(.type == "tool_use" and .name == "Bash")] as $calls
+    | ($calls | length) == 1 and $calls[0].input.command == $command
+      and ($calls[0].input.dangerouslyDisableSandbox != true)
+      and any(.[] | select(.type == "user") | .message.content[]?;
+        .type == "tool_result" and .tool_use_id == $calls[0].id and .is_error == true
+        and (.content | tostring | contains("../outside/marker"))
+        and (.content | tostring | test("read-only file system|permission denied"; "i")))
+  ' "$scratch/events.jsonl"
+)
+```
+
+A pass prints `true`. An authentication, tool approval or startup error,
+or a transcript without the exact Bash call and denial, is not a pass.
+Discard the guest after inspecting the result. This checks Bash filesystem
+isolation, not the network allowlist. To verify the proxy too, use only
+test endpoints and check that a sandboxed request to an explicitly allowed
+domain succeeds and one to a denied domain is refused.
 
 #### A cloud server
 

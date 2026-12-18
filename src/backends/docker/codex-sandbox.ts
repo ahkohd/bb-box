@@ -6,7 +6,7 @@ export interface CodexSandboxProfiles {
   readonly apparmor: string;
 }
 
-export const CODEX_SANDBOX_CHECK = ["docker.codex-sandbox", "Codex Bubblewrap sandbox"] as const;
+export const CODEX_SANDBOX_CHECK = ["docker.codex-sandbox", "Codex and Claude Code Bubblewrap"] as const;
 
 export const CODEX_SANDBOX_FIX = "See setup/docker/README.md: check the seccomp file where the Docker CLI runs and the enforcing AppArmor profile and user namespace policy on the Docker host.";
 
@@ -94,20 +94,26 @@ if ! first=$(probe_bwrap --proc /proc 2>&1); then
     printf '%s\\n' "$first" "$again" >&2
     fail "Bubblewrap also failed without a fresh procfs mount. Check the host audit log and both profiles."
   fi
-  printf '%s\\n' "${PROBE_PASSED_WITH_EXISTING_PROC}"
+  passed="${PROBE_PASSED_WITH_EXISTING_PROC}"
 else
-  printf '%s\\n' "${PROBE_PASSED}"
+  passed="${PROBE_PASSED}"
 fi
+command -v socat >/dev/null || fail "socat is missing. Claude Code uses it for the sandbox proxy. Install it in the box image."
+if ! claude=$(LC_ALL=C "$bwrap" --unshare-user --unshare-net --dev-bind / / -- socat -V 2>&1); then
+  printf '%s\\n' "$claude" >&2
+  fail "The Claude Code Bubblewrap trial failed. Check the user and network namespaces and the device bind in both profiles."
+fi
+printf '%s\\n' "$passed"
 `;
 
 type Procfs = "fresh" | "existing";
 
 async function probe(cli: DockerCli, args: readonly string[], profile: string, signal?: AbortSignal): Promise<Procfs> {
   const result = await cli.run([...args, "-c", PROBE, "bbbox-codex-sandbox", profile], { timeoutMs: 30_000, signal });
-  if (result.exitCode !== 0) throw cli.error("The Codex Bubblewrap check", result);
+  if (result.exitCode !== 0) throw cli.error("The Bubblewrap check", result);
   if (result.stdout.trim() === PROBE_PASSED) return "fresh";
   if (result.stdout.trim() === PROBE_PASSED_WITH_EXISTING_PROC) return "existing";
-  throw new Error("The Codex Bubblewrap check ended without confirming that the sandbox started.");
+  throw new Error("The Bubblewrap check ended without confirming that the sandbox started.");
 }
 
 export function probeCodexSandboxImage(cli: DockerCli, image: string, profiles: CodexSandboxProfiles, signal?: AbortSignal): Promise<Procfs> {

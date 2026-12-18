@@ -4,7 +4,7 @@ Status: proposed, 18 December 2026.
 
 ## Context
 
-Codex runs in unprivileged Docker boxes, but Docker's default seccomp and
+Codex and Claude Code run in unprivileged Docker boxes, but Docker's default seccomp and
 AppArmor profiles deny operations Bubblewrap needs. Installing Bubblewrap
 does not change those profiles. A privileged container is not the answer
 for a backend that has deliberately turned Docker in boxes off
@@ -20,11 +20,13 @@ profile loaded on its host. The BB relay carries the API, not the path
 host policy nor supplies a relaxed policy. Operators review profiles for
 their engine, kernel and Bubblewrap version.
 
-The standard Docker images include Bubblewrap. The doctor checks each
+The standard Docker images include Bubblewrap and socat. The doctor checks each
 available configured image offline, as the box user. A new box checks the
-actual container before handover. If Bubblewrap reports only a known fresh
+actual container before handover. If the Codex probe reports only a known fresh
 procfs mount failure, the probe retries with the container's existing
 procfs. The retry keeps the namespaces, read-only root and Docker profiles.
+The same check exercises the Claude Code namespace trial with socat. It
+does not start the CLI, verify its proxy, or change its sandbox settings.
 
 A snapshot holds neither profile: a restore or fork uses current settings.
 An existing box keeps the settings it was made with. An interrupted acquire
