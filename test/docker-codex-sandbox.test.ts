@@ -8,8 +8,10 @@ import { DockerCli } from "../src/backends/docker/cli.ts";
 import { codexSandboxArgs, requireMatchingCodexSandbox } from "../src/backends/docker/codex-sandbox.ts";
 import { parseDockerPart } from "../src/backends/docker/config.ts";
 import type { AcquireHooks, BoxIdentity, FieldValue } from "../src/backends/types.ts";
+import { Boxes, SPARES, describeError, describeErrorForAgent } from "../src/core/boxes.ts";
+import type { GeneralConfig } from "../src/core/config.ts";
 import { dockerConfig, fakeDockerHost } from "./fake-docker.ts";
-import { tempDir, testContext } from "./helpers.ts";
+import { MemoryStorage, tempDir, testContext } from "./helpers.ts";
 import { COMMAND, readyBox, standing, world } from "./snapshot-world.ts";
 
 const PROFILE = "bbbox-codex";
@@ -112,6 +114,93 @@ for (const host of ["ssh://box@docker.example", "tcp://192.0.2.10:2376", "bb:hos
   });
 }
 
+for (const change of ["enabled", "disabled", "AppArmor changed", "seccomp changed", "unverifiable", "unreadable", "named image", "unchanged"] as const) {
+  test("ready spare policy eligibility: " + change, async () => {
+    const { fake, fields, make, path } = setup();
+    const named = change === "named image";
+    const image = "project:built";
+    if (named) {
+      const images = join(fake.root, "images.json");
+      writeFileSync(images, JSON.stringify({ ...JSON.parse(readFileSync(images, "utf8")), [image]: {} }));
+    }
+    const config = (optedIn: boolean) => dockerConfig(optedIn ? fields : BACKEND_FIELDS);
+    let backend = make(config(change !== "enabled"));
+    const boxes = new Boxes({
+      kv: new MemoryStorage(),
+      backends: {
+        get: (id) => id === backend.id ? backend : null,
+        active: () => [backend],
+        kinds: () => backend.kinds().map((kind) => ({ kind, backend })),
+      },
+      general: async () => ({ perThreadLimit: null, enrol: false, sizes: {}, spares: named ? {} : { linux: 1 } }) as GeneralConfig,
+      ...(named ? {
+        image: () => ({ name: "project", image: { script: "true", kinds: ["linux"], projects: [] } }),
+        baked: async () => ({ ref: image, build: null }),
+        imageSpares: async () => [{ name: "project", backend: backend.id, kind: "linux", ref: image }],
+      } : {}),
+      notify: () => {},
+      thread: async () => ({ state: "live", said: "live" }),
+      logError: () => {},
+    });
+    try {
+      await boxes.keepSpares();
+      await boxes.idle();
+      const [old] = await boxes.list(SPARES);
+      assert.equal(old?.state, "ready", old?.error ?? "");
+      assert.ok(old.guest);
+      if (named) assert.equal(old.image?.from, image);
+
+      if (change === "enabled" || change === "disabled") backend = make(config(change === "enabled"));
+      if (change === "AppArmor changed") backend = make(dockerConfig({ ...fields, "sandbox-apparmor-profile": "another-profile" }));
+      if (change === "seccomp changed" || named) writeFileSync(path, JSON.stringify({ ...POLICY, defaultErrnoRet: 13 }));
+      if (change === "unverifiable") {
+        const stored = fake.inspect(old.guest.ref);
+        writeFileSync(join(fake.root, "containers", old.guest.ref, "config.json"), JSON.stringify({
+          ...stored, HostConfig: { ...stored.HostConfig, SecurityOpt: null },
+        }));
+      }
+
+      if (change === "unreadable") unlinkSync(path);
+
+      const acquired = await boxes.acquire({ threadId: BOX.threadId, projectId: null, kind: "linux", ...(named ? { image: "project" } : {}) });
+      const ready = await boxes.settled(acquired);
+      if (change === "unreadable") {
+        assert.equal(ready?.state, "failed");
+        assert.match(ready.error ?? "", /opening seccomp profile/);
+        writeFileSync(path, JSON.stringify(POLICY));
+      } else {
+        assert.equal(ready?.state, "ready", ready?.error ?? "");
+      }
+      if (change === "unchanged") {
+        assert.equal(acquired.id, old.id);
+        assert.equal(typeof acquired.timings.spare, "number");
+      } else {
+        assert.notEqual(acquired.id, old.id);
+        assert.equal(acquired.timings.spare, undefined);
+        await boxes.keepSpares();
+        await boxes.idle();
+        const [replacement] = await boxes.list(SPARES);
+        assert.equal(replacement?.state, "ready", replacement?.error ?? "");
+        assert.notEqual(replacement.id, old.id);
+        assert.ok(!fake.containers().includes(old.guest.ref));
+        assert.ok(replacement.guest);
+        const security = fake.inspect(replacement.guest.ref).HostConfig.SecurityOpt;
+        assert.deepEqual(security, change === "disabled" ? [] : [
+          "seccomp=" + JSON.stringify(JSON.parse(readFileSync(path, "utf8"))),
+          "apparmor=" + (change === "AppArmor changed" ? "another-profile" : PROFILE),
+        ]);
+        if (named) {
+          const claimed = await boxes.acquire({ threadId: "thr_next", projectId: null, kind: "linux", image: "project" });
+          assert.equal(claimed.id, replacement.id, "a compatible named spare uses its own build");
+        }
+      }
+    } finally {
+      await boxes.keepSpares();
+      await boxes.dispose();
+    }
+  });
+}
+
 test("a direct WSL backend passes the unchanged profile path to the CLI in its distribution", () => {
   const path = "/etc/bb-box/seccomp profile.json";
   const args = new DockerCli("wsl://box@docker").argv([
@@ -156,6 +245,18 @@ test("a direct WSL backend verifies recovery using the CLI distribution and user
   }
 });
 
+function recoveryWords(reason: RegExp): (error: unknown) => boolean {
+  return (error) => {
+    const person = describeError(error, "Acquiring the box");
+    const agent = describeErrorForAgent(error, "Acquiring the box");
+    assert.match(person, reason);
+    assert.match(person, /check the sandbox profile settings, then create a new box/i);
+    assert.match(agent, reason);
+    assert.doesNotMatch(agent, /check the sandbox profile settings|create a new box|use a readable JSON profile/i);
+    return true;
+  };
+}
+
 test("recovery cannot verify a client file that vanished", async () => {
   const { fake, make, path } = setup();
   const previous = await make().acquire(BOX, null, hooks, signal());
@@ -164,7 +265,7 @@ test("recovery cannot verify a client file that vanished", async () => {
   assert.ok(container);
   const profiles = { seccomp: path, apparmor: PROFILE };
   unlinkSync(path);
-  await assert.rejects(requireMatchingCodexSandbox(cli, container, profiles, signal()), /seccomp policy cannot be checked/);
+  await assert.rejects(requireMatchingCodexSandbox(cli, container, profiles, signal()), recoveryWords(/seccomp policy cannot be checked/));
 });
 
 function writeInspectedContainer(root: string, name: string, id: string, policy: string, labels: Record<string, string>) {
@@ -351,7 +452,7 @@ test("a build box applies the same profiles before it runs a project image scrip
 test("resuming an acquire does not adopt a box made without its requested profiles", async () => {
   const { fake, make } = setup();
   const previous = await make(dockerConfig(BACKEND_FIELDS)).acquire(BOX, null, hooks, signal());
-  await assert.rejects(make().acquire(BOX, previous, hooks, signal()), /made without the configured sandbox profiles/);
+  await assert.rejects(make().acquire(BOX, previous, hooks, signal()), recoveryWords(/configured sandbox profiles/));
   assert.deepEqual(fake.containers(), []);
 });
 
@@ -364,7 +465,7 @@ for (const samePath of [true, false]) {
     const before = fake.calls().length;
     await assert.rejects(
       make(dockerConfig({ ...fields, "sandbox-seccomp-profile": changed })).acquire(BOX, previous, hooks, signal()),
-      /existing container.*seccomp/i,
+      recoveryWords(/existing container.*seccomp/i),
     );
     assert.ok(!fake.calls().slice(before).some((args) => args[0] === "container" && args[1] === "start"));
     assert.deepEqual(fake.containers(), []);
@@ -402,7 +503,7 @@ for (const bad of ["missing seccomp", "unknown seccomp", "different AppArmor", "
       ...stored, HostConfig: { ...stored.HostConfig, ...security },
     }));
     const before = fake.calls().length;
-    await assert.rejects(make().acquire(BOX, previous, hooks, signal()), /existing container.*(profiles|seccomp)/i);
+    await assert.rejects(make().acquire(BOX, previous, hooks, signal()), recoveryWords(/existing container.*(profiles|seccomp)/i));
     assert.ok(!fake.calls().slice(before).some((args) => args[0] === "container" && args[1] === "start"));
   });
 }
@@ -411,7 +512,7 @@ test("resuming refuses a previously opted-in container when the profiles are rem
   const { fake, make } = setup();
   const previous = await make().acquire(BOX, null, hooks, signal());
   const before = fake.calls().length;
-  await assert.rejects(make(dockerConfig(BACKEND_FIELDS)).acquire(BOX, previous, hooks, signal()), /existing container.*profiles/i);
+  await assert.rejects(make(dockerConfig(BACKEND_FIELDS)).acquire(BOX, previous, hooks, signal()), recoveryWords(/existing container.*profiles/i));
   assert.ok(!fake.calls().slice(before).some((args) => args[0] === "container" && args[1] === "start"));
 });
 

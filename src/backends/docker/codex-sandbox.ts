@@ -1,3 +1,4 @@
+import { AudienceError } from "../types.ts";
 import { LABELS, type ContainerInfo, type DockerCli } from "./cli.ts";
 import { BOX_USER } from "./transport.ts";
 
@@ -31,31 +32,41 @@ function compactPolicy(json: string): string | null {
 export async function requireMatchingCodexSandbox(
   cli: DockerCli, container: ContainerInfo, requested: CodexSandboxProfiles | null, signal: AbortSignal,
 ): Promise<void> {
+  const problem = await sandboxProfileProblem(cli, container, requested, signal);
+  if (problem) {
+    throw new AudienceError(problem + " Check the sandbox profile settings, then create a new box.", problem);
+  }
+}
+
+export async function sandboxProfileProblem(
+  cli: DockerCli, container: ContainerInfo, requested: CodexSandboxProfiles | null, signal?: AbortSignal,
+): Promise<string | null> {
   const labelled = container.labels[LABELS.sandboxAppArmor] || null;
   if (labelled !== (requested?.apparmor ?? null)) {
-    throw new Error("The existing container was made without the configured sandbox profiles. The profiles are set when a container is created.");
+    return "The existing container was made without the configured sandbox profiles. The profiles are set when a container is created.";
   }
-  if (!requested) return;
+  if (!requested) return null;
   const options = container.securityOptions;
   const seccomp = options?.find((option) => option.startsWith("seccomp="))?.slice("seccomp=".length);
   const applied = seccomp ? compactPolicy(seccomp) : null;
   if (container.privileged !== false || options?.length !== 2 || !options.includes(`apparmor=${requested.apparmor}`) || !applied) {
-    throw new Error("The existing container's sandbox profiles cannot be verified from Docker. The profiles are set when a container is created.");
+    return "The existing container's sandbox profiles cannot be verified from Docker. The profiles are set when a container is created.";
   }
 
   let desired: string | null;
   try {
     desired = compactPolicy(await cli.readClientFile(requested.seccomp, signal));
   } catch (error) {
-    if (signal.aborted) throw error;
+    if (signal?.aborted) throw error;
     desired = null;
   }
   if (desired === null) {
-    throw new Error("The existing container's seccomp policy cannot be checked against the configured file. Use a readable JSON profile where the Docker CLI runs.");
+    return "The existing container's seccomp policy cannot be checked against the configured file. The file is unreadable or is not a JSON profile where the Docker CLI runs.";
   }
   if (applied !== desired) {
-    throw new Error("The existing container uses a different seccomp policy. The profiles are set when a container is created.");
+    return "The existing container uses a different seccomp policy. The profiles are set when a container is created.";
   }
+  return null;
 }
 
 const FRESH_PROC = "Nested Bubblewrap ran with fresh procfs.";

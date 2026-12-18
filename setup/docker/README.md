@@ -252,8 +252,10 @@ restores and forks, use the configured profiles and must pass the
 required check before use. Existing containers keep their original
 profiles. An interrupted acquire reuses a container only when Docker's
 recorded security options match the requested AppArmor name and seccomp
-JSON (ignoring whitespace between tokens). BB Box cannot compare the
-contents of the loaded AppArmor policy.
+JSON (ignoring whitespace between tokens). BB Box applies the same
+comparison before claiming a spare, including a project's image spare.
+It replaces incompatible or unverifiable spares. BB Box cannot compare
+the contents of the loaded AppArmor policy.
 
 The required probe checks AppArmor enforcement, seccomp filter mode, and
 Bubblewrap with user, IPC, PID and network namespaces and a read-only

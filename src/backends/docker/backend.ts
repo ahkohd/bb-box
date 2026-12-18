@@ -17,7 +17,7 @@
 // - Every call that acts on a container inspects it first and acts only on
 //   one whose labels name this install and the box (018).
 
-import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, probeCodexSandboxBox, probeCodexSandboxImage, requireMatchingCodexSandbox } from "./codex-sandbox.ts";
+import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, probeCodexSandboxBox, probeCodexSandboxImage, requireMatchingCodexSandbox, sandboxProfileProblem } from "./codex-sandbox.ts";
 import { DockerSnapshotEngine, type RestorableSnapshot } from "./snapshot-engine.ts";
 import { dockerOffer, FORK_HOLD_MISSING, isBoxContainerName, restoredName, SNAPSHOT_LABEL } from "./snapshots.ts";
 import { doctorDockerImageStorage } from "./image-storage.ts";
@@ -2043,6 +2043,11 @@ export class DockerBackend implements Backend {
       return { uuid: card.uuid, index: card.index, model: card.model, totalMiB: card.totalMiB, freeMiB: card.freeMiB, holders: holdings, counted: on.length };
     });
     return { is: "read", host, source: "docker", at: cards.readAt, limit: this.#config.boxesPerCard, counts: "every-install", cards: inUse };
+  }
+
+  async spareMatchesSettings(guest: Guest): Promise<boolean> {
+    const found = await this.#owned(guest.ref, this.#boxOf(guest));
+    return found !== null && (await sandboxProfileProblem(this.#cli, found, this.#config.codexSandbox)) === null;
   }
 
   /** Whether a container comes from the build its kind's image names now: false once a refresh has moved the tag (049); null without either. */
