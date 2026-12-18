@@ -2592,9 +2592,9 @@ export class DockerBackend implements Backend {
    * null. Without a box ID, the box its labels name must be the one its name
    * gives.
    */
-  async #owned(ref: string, boxId: string | null, signal?: AbortSignal): Promise<ContainerInfo | null> {
-    const [found] = await this.#cli.inspect([ref], signal);
-    if (!found) return null;
+  async #owned(ref: string, boxId: string | null, signal?: AbortSignal, forRemoval = false): Promise<ContainerInfo | null> {
+    const found = forRemoval ? await this.#cli.inspectForRemoval(ref, signal) : (await this.#cli.inspect([ref], signal))[0];
+    if (!found?.id) return null;
     const labels = found.labels;
     if (labels[LABELS.backend] !== "docker" || labels[LABELS.install] !== this.#context.installId) return null;
     const box = labels[LABELS.box];
@@ -2604,7 +2604,7 @@ export class DockerBackend implements Backend {
 
   /** Removes the box's container and its volumes, if it is this install's and the box's. */
   async #remove(ref: string, boxId: string | null, signal?: AbortSignal): Promise<string | null> {
-    const found = await this.#owned(ref, boxId, signal);
+    const found = await this.#owned(ref, boxId, signal, true);
 
     if (!found) {
       if (boxId !== null) await this.#removeLabelledVolumes(ref, signal);
@@ -2969,7 +2969,7 @@ export class DockerBackend implements Backend {
   async #removeImage(ref: string, signal?: AbortSignal): Promise<void> {
     await this.#cli.prepare(signal);
     const install = this.#context.installId;
-    const [container] = await this.#cli.inspect([ref], signal);
+    const container = await this.#cli.inspectForRemoval(ref, signal);
     if (container) {
       if (container.labels[LABELS.imageBox] !== install) throw new Error(`The container ${ref} is not an image box of this install's, so ${PRODUCT} leaves it.`);
       await this.#cli.run(["container", "rm", "--force", "--volumes", container.id], { timeoutMs: 120_000, signal });

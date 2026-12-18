@@ -315,6 +315,53 @@ test("Docker retries a single large inspect with a bounded larger capture", asyn
   assert.equal(fake.calls().filter((args) => args[0] === "container" && args[1] === "inspect").length, 4);
 });
 
+test("acquire cleans up a box when Docker's escaped policy exceeds the inspect limit", async () => {
+  const { fake, make, path } = setup();
+  const policy = JSON.stringify({ ...POLICY, comment: "\\".repeat(4.5 * 1024 * 1024) });
+  assert.ok(Buffer.byteLength(policy) < 16 * 1024 * 1024);
+  writeFileSync(path, policy);
+
+  const state = world({ backend: (storage) => make(undefined, testContext(storage, "test", { id: "fake" })) });
+  const box = await state.boxes.acquire({ threadId: BOX.threadId, projectId: null, kind: "linux" });
+  const failed = await state.boxes.settled(box);
+  assert.equal(failed?.state, "failed");
+  assert.match(failed.error ?? "", /returned more than 16 MiB.*smaller seccomp JSON.*save.*release/i);
+  assert.match(errorForAgent(failed) ?? "", /returned more than 16 MiB/i);
+  assert.doesNotMatch(errorForAgent(failed) ?? "", /smaller seccomp|save|release|create a new box/i);
+  assert.ok(fake.calls().some((args) => args[0] === "container" && args[1] === "start"));
+  assert.deepEqual(fake.containers(), []);
+});
+
+test("an existing oversized box stays listed and can only be removed with matching ownership", async () => {
+  const { fake, make } = setup();
+  const backend = make();
+  const guest = await backend.acquire(BOX, null, hooks, signal());
+  const normal = await backend.acquire({ ...BOX, boxId: "bx000000000002", name: "other-box" }, null, hooks, signal());
+  const stored = fake.inspect(guest.ref);
+  const policy = JSON.stringify({ ...POLICY, comment: "x".repeat(17 * 1024 * 1024) });
+  writeFileSync(join(fake.root, "containers", guest.ref, "config.json"), JSON.stringify({
+    ...stored, HostConfig: { ...stored.HostConfig, SecurityOpt: ["seccomp=" + policy, "apparmor=" + PROFILE] },
+  }));
+
+  const cli = new DockerCli(null, fake.binary);
+  const listed = await cli.list({ "bbbox.install": "test" }, signal());
+  assert.deepEqual(listed.map((entry) => entry.name).sort(), [guest.ref, normal.ref].sort());
+  const oversized = listed.find((entry) => entry.name === guest.ref);
+  assert.equal(oversized?.status, "running");
+  assert.equal(oversized?.labels["bbbox.box"], BOX.boxId);
+  assert.equal(oversized?.memoryMiB, BOX.size.memoryMiB);
+  assert.equal(oversized?.securityOptions, null, "inventory must not claim to have verified the policy");
+  assert.ok(listed.find((entry) => entry.name === normal.ref)?.securityOptions?.includes("apparmor=" + PROFILE));
+  await assert.rejects(cli.inspect([guest.ref], signal()), /returned more than 16 MiB/i);
+
+  await backend.release({ ...guest, data: { box: "bx-other" } }, { resetting: async () => {}, timing: () => {} }, signal());
+  assert.equal(fake.inspect(guest.ref).Id, stored.Id);
+  await backend.release(guest, { resetting: async () => {}, timing: () => {} }, signal());
+  const removed = fake.calls().filter((args) => args[0] === "container" && args[1] === "rm");
+  assert.deepEqual(removed.map((args) => args.at(-1)), [stored.Id]);
+  assert.deepEqual(fake.containers(), [normal.ref]);
+});
+
 test("doctor tries the configured profiles as box, offline, and requires a confirmed result", async () => {
   const { fake, make, path } = setup();
   const backend = make();

@@ -591,9 +591,19 @@ function container(command, rest) {
       return;
     }
     case "inspect": {
-      const refs = rest.filter((ref) => !ref.startsWith("-"));
+      const at = rest.indexOf("--format");
+      const format = at === -1 ? null : rest[at + 1];
+      const refs = rest.filter((ref, index) => !ref.startsWith("-") && (at === -1 || index !== at + 1));
       const found = refs.map((ref) => [ref, find(ref)]);
-      console.log(JSON.stringify(found.filter(([, entry]) => entry).map(([, entry]) => ({ ...entry, SizeRw: host.snapshotLayerBytes ?? 4096, Mounts: host.snapshotMounts ?? (entry.HostConfig.Mounts ?? []).map((mount) => ({ Type: mount.Type, Name: mount.Name, Destination: mount.Target, RW: !mount.ReadOnly })) })), null, 2));
+      const entries = found.filter(([, entry]) => entry).map(([, entry]) => ({ ...entry, SizeRw: host.snapshotLayerBytes ?? 4096, Mounts: host.snapshotMounts ?? (entry.HostConfig.Mounts ?? []).map((mount) => ({ Type: mount.Type, Name: mount.Name, Destination: mount.Target, RW: !mount.ReadOnly })) }));
+      if (format) {
+        for (const entry of entries) {
+          console.log(format.replace(/{{json (\.[\w.]+)}}/g, (_, field) =>
+            JSON.stringify(field.slice(1).split(".").reduce((value, key) => value?.[key], entry) ?? null)));
+        }
+      } else {
+        console.log(JSON.stringify(entries, null, 2));
+      }
       const missing = found.find(([, entry]) => !entry);
       if (missing) fail(`Error response from daemon: No such container: ${missing[0]}`);
       return;

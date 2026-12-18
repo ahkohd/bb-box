@@ -13,6 +13,7 @@ import { abortable } from "../../core/abortable.ts";
 import { wslArgs, wslFrom } from "../../host/relay.ts";
 import { parseCpuList } from "./cpus.ts";
 import { mountsLxcfs } from "./lxcfs.ts";
+import { AudienceError } from "../types.ts";
 
 export interface DockerResult {
   /** Null when the CLI was killed. */
@@ -122,6 +123,23 @@ export interface ContainerInfo {
 
 const MiB = 1024 * 1024;
 const LARGE_INSPECT_MIB = 16;
+
+const CONTAINER_METADATA_FORMAT = [
+  '{"Id":{{json .Id}},"Name":{{json .Name}},"Image":{{json .Image}},',
+  '"Config":{"Labels":{{json .Config.Labels}}},"State":{{json .State}},',
+  '"NetworkSettings":{{json .NetworkSettings}},"HostConfig":{',
+  '"Privileged":{{json .HostConfig.Privileged}},"NanoCpus":{{json .HostConfig.NanoCpus}},',
+  '"Memory":{{json .HostConfig.Memory}},"CpusetCpus":{{json .HostConfig.CpusetCpus}},',
+  '"Mounts":{{json .HostConfig.Mounts}}}}',
+].join("");
+
+function inspectLimitError(): AudienceError {
+  const fact = "Inspecting one Docker container returned more than " + LARGE_INSPECT_MIB + " MiB.";
+  return new AudienceError(
+    fact + " If you use a custom seccomp profile, use a smaller seccomp JSON file with the same restrictions. If the affected box is still listed, save any data you need with docker cp, then release that box before creating a new one.",
+    fact,
+  );
+}
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
@@ -377,19 +395,42 @@ export class DockerCli {
 
   /** The containers among `refs` that exist. */
   async inspect(refs: readonly string[], signal?: AbortSignal): Promise<ContainerInfo[]> {
+    return this.#inspect(refs, signal, false);
+  }
+
+  async inspectForRemoval(ref: string, signal?: AbortSignal): Promise<ContainerInfo | null> {
+    return (await this.#inspect([ref], signal, true))[0] ?? null;
+  }
+
+  async #inspect(refs: readonly string[], signal: AbortSignal | undefined, metadataOnOverflow: boolean): Promise<ContainerInfo[]> {
     if (!refs.length) return [];
     const result = await this.#inspectContainers(refs, signal);
     if (!result.stdoutTruncated) return parseContainers(result.stdout);
+    if (refs.length === 1) {
+      if (metadataOnOverflow) return this.#inspectMetadata(refs[0]!, signal);
+      throw inspectLimitError();
+    }
     const middle = Math.floor(refs.length / 2);
     return [
-      ...await this.inspect(refs.slice(0, middle), signal),
-      ...await this.inspect(refs.slice(middle), signal),
+      ...await this.#inspect(refs.slice(0, middle), signal, metadataOnOverflow),
+      ...await this.#inspect(refs.slice(middle), signal, metadataOnOverflow),
     ];
   }
 
   async inspectContainerWithSize(ref: string, signal?: AbortSignal) {
-    const { stdout } = await this.#inspectContainers([ref], signal, true);
-    return snapshotContainersSchema.parse(JSON.parse(stdout))[0] ?? null;
+    const result = await this.#inspectContainers([ref], signal, true);
+    if (result.stdoutTruncated) throw inspectLimitError();
+    return snapshotContainersSchema.parse(JSON.parse(result.stdout))[0] ?? null;
+  }
+
+  async #inspectMetadata(ref: string, signal?: AbortSignal): Promise<ContainerInfo[]> {
+    const result = await this.run(["container", "inspect", "--format", CONTAINER_METADATA_FORMAT, ref], { timeoutMs: 30_000, signal });
+    if (result.timedOut || result.exitCode !== 0) {
+      if (!result.timedOut && NO_SUCH.test(result.stderr) && !UNREACHABLE.test(result.stderr)) return [];
+      throw this.error("docker container inspect", result);
+    }
+    if (result.stdoutTruncated) throw inspectLimitError();
+    return parseContainers("[" + result.stdout.trim() + "]");
   }
 
   async #inspectContainers(refs: readonly string[], signal?: AbortSignal, withSize = false): Promise<DockerResult> {
@@ -404,15 +445,12 @@ export class DockerCli {
     if (result.timedOut || (result.exitCode !== 0 && !missing)) {
       throw this.error("docker container inspect", result);
     }
-    if (refs.length === 1 && result.stdoutTruncated) {
-      throw new DockerError("Inspecting one Docker container returned more than " + LARGE_INSPECT_MIB + " MiB.");
-    }
     return result;
   }
 
   /** Every container with all of `labels`, running or not. */
   async list(labels: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<ContainerInfo[]> {
-    return this.inspect(await this.ids(labels, signal), signal);
+    return this.#inspect(await this.ids(labels, signal), signal, true);
   }
 
   async ids(labels: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<string[]> {
