@@ -9229,8 +9229,8 @@ test("box_status gives an agent an event's facts without the next steps people r
   assert.match(history, new RegExp(`UTC: Acquire failed by the agent in thread ${THREAD}\\. The host ran out of memory\\. Release a box, or raise the most boxes in BB Box's settings\\.\n`));
 });
 
-test("box_status keeps a failed Docker Bubblewrap acquire factual without changing human history", async (t) => {
-  const docker = fakeDockerHost({ apparmor: true, sandboxMissing: true });
+async function startWithDockerSandbox(t: TestContext, host: Record<string, unknown> = {}) {
+  const docker = fakeDockerHost({ apparmor: true, ...host });
   const policy = join(docker.root, "seccomp.json");
   writeFileSync(policy, JSON.stringify({ defaultAction: "SCMP_ACT_ERRNO", syscalls: [] }));
   const { harness, app, tool } = await start({ "fake-enabled": false }, {
@@ -9245,6 +9245,11 @@ test("box_status keeps a failed Docker Bubblewrap acquire factual without changi
     }],
   }, before.revision);
   assert.ok(applied.ok, JSON.stringify(applied));
+  return { docker, harness, app, tool };
+}
+
+test("box_status keeps a failed Docker Bubblewrap acquire factual without changing human history", async (t) => {
+  const { harness, app, tool } = await startWithDockerSandbox(t, { sandboxMissing: true });
 
   await tool("box_acquire", { kind: "linux", on: "docker" });
   const failed = await app.boxes.settled(await only(app));
@@ -9269,6 +9274,27 @@ test("box_status keeps a failed Docker Bubblewrap acquire factual without changi
   const withLegacyEvent = text(await tool("box_status", { box: failed.name }));
   assert.equal((withLegacyEvent.match(/Acquire failed[^\n]*Bubblewrap \(bwrap\) is missing/g) ?? []).length, 2);
   assert.doesNotMatch(withLegacyEvent, /Rebuild the box image|install its bubblewrap package/);
+});
+
+test("box_status keeps a failed Docker Bubblewrap start factual without changing human history", async (t) => {
+  const { docker, harness, app, tool } = await startWithDockerSandbox(t);
+  const acquired = await tool("box_acquire", { kind: "linux", on: "docker" });
+  assert.equal(isError(acquired), false, text(acquired));
+  const box = await only(app);
+  const stopped = await tool("box_stop", { box: box.name });
+  assert.equal(isError(stopped), false, text(stopped));
+  docker.set({ sandboxMissing: true });
+
+  const refused = await tool("box_start", { box: box.name });
+  assert.ok(isError(refused));
+  assert.match(text(refused), /Bubblewrap \(bwrap\) is missing/);
+  assert.doesNotMatch(text(refused), /Rebuild the box image|install its bubblewrap package/);
+  assert.equal((await only(app)).state, "stopped");
+  const status = text(await tool("box_status", { box: box.name }));
+  assert.match(status, /Start failed[^\n]*Bubblewrap \(bwrap\) is missing/);
+  assert.doesNotMatch(status, /Rebuild the box image|install its bubblewrap package/);
+  const history = (await harness.behavior.runCli(["history", box.name, "--thread", THREAD])).stdout ?? "";
+  assert.match(history, /Start failed[^\n]*Bubblewrap \(bwrap\) is missing[^\n]*Rebuild the box image or install its bubblewrap package/);
 });
 
 test("a desktop tab says a box was transferred only to the thread that transferred it", async (t) => {

@@ -3975,7 +3975,11 @@ export class Boxes {
     } catch (error) {
       await this.update(current, (latest) => (latest.waitingOn ? { waitingOn: null } : {}));
       const observation = await this.#observedAfterFailure(current, signal, true);
-      this.#event(current, "start-failed", who, { words: describeError(error, "Starting the box"), observed: observation });
+      this.#event(current, "start-failed", who, {
+        words: describeError(error, "Starting the box"),
+        agentWords: agentMessageOf(error) === null ? null : describeErrorForAgent(error, "Starting the box"),
+        observed: observation,
+      });
       const found = await this.#read(current.threadId, current.id);
       if (found?.state === "ready") {
         this.#event(found, "started", who, { words: `${PRODUCT} found it running after its start failed.` });
