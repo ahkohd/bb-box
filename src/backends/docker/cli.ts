@@ -64,6 +64,7 @@ export const LABELS = {
   /** On an image bb-box captured from an image box (049): the image's name. */
   image: "bbbox.image",
   fromSnapshot: "bbbox.from-snapshot",
+  sandboxAppArmor: "bbbox.sandbox-apparmor",
 } as const;
 
 export interface DockerInfo {

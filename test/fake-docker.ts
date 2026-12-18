@@ -26,6 +26,7 @@ export interface FakeContainer {
     readonly MemorySwap: number;
     readonly ShmSize: number;
     readonly Privileged: boolean;
+    readonly SecurityOpt: readonly string[];
     readonly Init: boolean;
     readonly RestartPolicy: { readonly Name: string };
     readonly Devices: string[];

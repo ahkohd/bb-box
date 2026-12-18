@@ -244,6 +244,41 @@ function runCopy(found) {
   write("volumes.json", volumes);
 }
 
+function securityOptions(rest) {
+  return rest.flatMap((arg, index) => {
+    if (rest[index - 1] !== "--security-opt") return [];
+    if (!arg.startsWith("seccomp=")) return [arg];
+    const path = arg.slice("seccomp=".length);
+    try {
+      return [`seccomp=${JSON.stringify(JSON.parse(readFileSync(path, "utf8")))}`];
+    } catch (error) {
+      fail(`opening seccomp profile (${path}) failed: ${error.message}`, 125);
+    }
+  });
+}
+
+function sandboxProbe(script, profile, options) {
+  const bin = join(root, "sandbox-bin");
+  mkdirSync(bin, { recursive: true });
+  const shim = (name, body) => writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  shim("cat", 'printf "%s\\n" "$FAKE_APPARMOR"');
+  shim("grep", '[ "$FAKE_SECCOMP" = 2 ]');
+  if (host.sandboxMissing) rmSync(join(bin, "bwrap"), { force: true });
+  else shim("bwrap", 'printf "%s\\n" "$@" > "$FAKE_BWRAP_ARGS"; [ -z "$FAKE_BWRAP_DENIAL" ] || { printf "%s\\n" "$FAKE_BWRAP_DENIAL" >&2; exit 1; }');
+  const result = spawnSync("/bin/sh", ["-c", script, "bbbox-codex-sandbox", profile], {
+    env: {
+      PATH: bin,
+      FAKE_APPARMOR: host.apparmor && options.includes(`apparmor=${profile}`) ? `${profile} (enforce)` : "unconfined",
+      FAKE_SECCOMP: options.some((arg) => arg.startsWith("seccomp={")) && !host.sandboxNoSeccomp ? "2" : "0",
+      FAKE_BWRAP_ARGS: join(root, "bwrap-args"),
+      FAKE_BWRAP_DENIAL: host.sandboxError ?? "",
+    },
+    encoding: "utf8",
+  });
+  if (result.status !== 0) fail(result.stderr.trim(), result.status ?? 1);
+  if (!host.sandboxDropsOutput) process.stdout.write(result.stdout);
+}
+
 function run(rest) {
   if (rest.at(-1) === "du -sk /from") return console.log(`${host.snapshotVolumeKiB ?? 1024} /from`);
   if (rest.at(-1) === "df -Pk /space") return console.log(`Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/fake 1000000 ${host.snapshotUsedKiB ?? 100000} 900000 10% /space`);
@@ -295,6 +330,7 @@ function run(rest) {
     return;
   }
   if (!(image in read("images.json", {}))) fail(`Unable to find image '${image}' locally\ndocker: Error response from daemon: No such image: ${image}`, 125);
+  if (command.at(-2) === "bbbox-codex-sandbox") return sandboxProbe(command.at(-3), command.at(-1), securityOptions(rest.slice(0, at)));
   if (command.includes("/usr/sbin/unix_chkpwd")) {
     if (host.apparmorRefusesSetgid) fail("/usr/sbin/unix_chkpwd: error while loading shared libraries: /usr/lib/x86_64-linux-gnu/libc.so.6: cannot apply additional memory protection after relocation: Permission denied", 127);
     return console.log("-1");
@@ -349,6 +385,7 @@ function create(rest) {
     else options[flag] = value();
   }
   const [image, ...command] = rest.slice(i);
+  const security = securityOptions(rest.slice(0, i));
   const name = options["--name"];
   checkCpus(options["--cpuset-cpus"]);
   checkMounts(mounts);
@@ -386,6 +423,7 @@ function create(rest) {
       MemorySwap: Number.parseInt(options["--memory-swap"], 10) * MiB,
       ShmSize: Number.parseInt(options["--shm-size"], 10) * MiB,
       Privileged: options["--privileged"] === true,
+      SecurityOpt: security,
       Init: options["--init"] === true,
       RestartPolicy: { Name: options["--restart"] },
       Devices: devices,
@@ -671,6 +709,7 @@ function exec(rest) {
   if (lxcfsBroken && (found.HostConfig.Mounts ?? []).some((mount) => mount.Target === "/proc/meminfo") && rest.slice(i + 1).includes("/proc/meminfo")) {
     fail("head: cannot open '/proc/meminfo' for reading: Transport endpoint is not connected", 1);
   }
+  if (rest.at(-2) === "bbbox-codex-sandbox") return sandboxProbe(rest.at(-3), rest.at(-1), found.HostConfig.SecurityOpt ?? []);
   const name = found.Name.slice(1);
   if (host.holdExecUntil && new RegExp(host.holdExecMatching ?? "").test([name, ...rest.slice(i + 1)].join(" "))) waitFor(host.holdExecUntil);
   const home = join(dir(name), "home");

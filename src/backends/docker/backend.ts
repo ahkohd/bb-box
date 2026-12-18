@@ -17,6 +17,7 @@
 // - Every call that acts on a container inspects it first and acts only on
 //   one whose labels name this install and the box (018).
 
+import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, probeCodexSandboxBox, probeCodexSandboxImage } from "./codex-sandbox.ts";
 import { DockerSnapshotEngine, type RestorableSnapshot } from "./snapshot-engine.ts";
 import { dockerOffer, FORK_HOLD_MISSING, isBoxContainerName, restoredName, SNAPSHOT_LABEL } from "./snapshots.ts";
 import { doctorDockerImageStorage } from "./image-storage.ts";
@@ -1429,6 +1430,8 @@ export class DockerBackend implements Backend {
         await step("ready", () => this.#ready(name, deadline, signal));
         const [container] = await this.#cli.inspect([name], signal);
         if (!container) throw new Error(`The container ${name} went from ${host} as it started.`);
+        const profile = this.#config.codexSandbox?.apparmor ?? container.labels[LABELS.sandboxAppArmor];
+        if (profile) await step("sandbox check", () => this.#checkBoxSandbox(container.id, profile, signal));
         const checked = await this.#cardFacts(box, container, made, placedCard, step, signal);
         if (checked.is === "facts") {
           const ready: Guest = {
@@ -1669,6 +1672,8 @@ export class DockerBackend implements Backend {
     if (!found) throw this.#gone(guest);
     await this.#cli.ok(["container", "start", found.id], { timeoutMs: 120_000, signal });
     await this.#ready(found.id, deadline, signal, HELD_FILE);
+    const profile = found.labels[LABELS.sandboxAppArmor];
+    if (profile) await this.#checkBoxSandbox(found.id, profile, signal);
   }
 
   async armFork(guest: Guest, arming: ForkArming, signal?: AbortSignal): Promise<void> {
@@ -1720,6 +1725,7 @@ export class DockerBackend implements Backend {
         placement: { gpu: made.gpu, card: made.card, part: made.part, cpus },
         lxcfs: await this.#lxcfsOnHost(signal),
         privileged,
+        codexSandbox: this.#config.codexSandbox,
         network: this.#config.network,
         firstStart,
         fromSnapshot: snapshot.id,
@@ -1776,6 +1782,18 @@ export class DockerBackend implements Backend {
     if (!found) throw this.#gone(guest);
     await this.#cli.ok(["container", "start", found.id], { timeoutMs: 120_000, signal });
     await this.#ready(found.id, deadline, signal);
+    const profile = found.labels[LABELS.sandboxAppArmor];
+    if (profile) {
+      try {
+        await this.#checkBoxSandbox(found.id, profile, signal);
+      } catch (error) {
+        if (!ACTIVE.has(found.status)) {
+          await this.#cli.ok(["container", "stop", "--time", "10", found.id], { timeoutMs: 60_000 })
+            .catch((cause) => this.#context.logError("stopping a box after its sandbox check failed", cause));
+        }
+        throw error;
+      }
+    }
     const held = typeof guest.data?.card === "string" ? guestCard(guest) : null;
     if (!held) return;
     const stored = await this.#partOf(found);
@@ -2317,6 +2335,22 @@ export class DockerBackend implements Backend {
         );
       }
 
+      if (this.#config.codexSandbox) {
+        const profiles = this.#config.codexSandbox;
+        const failures: string[] = [];
+        for (const image of existingImages) {
+          try {
+            await probeCodexSandboxImage(this.#cli, image, profiles, signal);
+          } catch (error) {
+            if (signal?.aborted) throw error;
+            failures.push(`${image}: ${message(error)}`);
+          }
+        }
+        if (failures.length) push(...CODEX_SANDBOX_CHECK, "fail", failures.join(" "), CODEX_SANDBOX_FIX);
+        else if (!existingImages.length) skip(...CODEX_SANDBOX_CHECK);
+        else push(...CODEX_SANDBOX_CHECK, "ok", `Bubblewrap ran as the box user with seccomp and the named AppArmor profile enforcing in ${existingImages.join(", ")}.`);
+      }
+
       this.#checkOneBackend(push);
       if (this.#config.gpus) await this.#checkCards(state, push, signal);
 
@@ -2357,6 +2391,7 @@ export class DockerBackend implements Backend {
     } else {
       for (const image of images) skip(`image.${image}`, `Image ${image}`);
       skip("docker.image-storage", "Image storage");
+      if (this.#config.codexSandbox) skip(...CODEX_SANDBOX_CHECK);
     }
 
     if (checks.some((check) => check.id === "docker.daemon" && check.status === "ok")) {
@@ -2446,6 +2481,15 @@ export class DockerBackend implements Backend {
   }
 
   // The host's side.
+
+  async #checkBoxSandbox(ref: string, profile: string, signal?: AbortSignal): Promise<void> {
+    try {
+      await probeCodexSandboxBox(this.#cli, ref, profile, signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      throw new Error(`${message(error)} ${CODEX_SANDBOX_FIX}`);
+    }
+  }
 
   async #checkAppArmor(info: DockerInfo, push: (id: CheckId, name: string, status: DoctorCheck["status"], detail: string, fix?: string | null) => void, signal?: AbortSignal): Promise<void> {
     const name = "Programs in boxes under the host's AppArmor";
@@ -2736,6 +2780,7 @@ export class DockerBackend implements Backend {
         placement: { gpu, card, part, cpus },
         lxcfs,
         privileged,
+        codexSandbox: this.#config.codexSandbox,
         network: this.#config.network,
         firstStart: "runs-its-services",
         fromSnapshot: null,
@@ -2748,6 +2793,9 @@ export class DockerBackend implements Backend {
     if (/Conflict|already in use/i.test(result.stderr)) {
       const found = await this.#owned(name, box.boxId, signal);
       if (!found) throw new Error(`The container ${name} on ${this.#host} belongs to another box, so ${PRODUCT} left it alone.`);
+      if (this.#config.codexSandbox && found.labels[LABELS.sandboxAppArmor] !== this.#config.codexSandbox.apparmor) {
+        throw new Error("The existing container was made without the configured Codex sandbox profiles. The profiles are set when a container is created.");
+      }
       const foundGpu = found.labels[LABELS.gpu] ?? null;
       const foundCard = foundGpu ? (found.labels[LABELS.gpuCard] ?? deviceCard(foundGpu)) : null;
       return { gpu: foundGpu, card: foundCard, part: foundCard ? partOfLabel(found.labels[LABELS.gpuPart]) : "none" };
@@ -2851,12 +2899,14 @@ export class DockerBackend implements Backend {
       cores,
       memoryMiB,
       privileged,
+      codexSandbox: this.#config.codexSandbox,
       network: this.#config.network,
     });
     try {
       await this.#cli.ok(args, { timeoutMs: 120_000, signal });
       await this.#cli.ok(["container", "start", name], { timeoutMs: 120_000, signal });
       await this.#ready(name, Date.now() + (this.#options.readyTimeoutMs ?? kind.readyTimeoutMs), signal);
+      if (this.#config.codexSandbox) await this.#checkBoxSandbox(name, this.#config.codexSandbox.apparmor, signal);
       return { ref: name, command: new DockerTransport(this.#cli, name) };
     } catch (error) {
       await this.#cli.run(["container", "rm", "--force", "--volumes", name], { timeoutMs: 120_000 }).catch(() => undefined);

@@ -208,6 +208,8 @@ fields, press Check, then Save and turn on.
 | `desktop-image` | `bbbox/linux-desktop:1` | The image of linux-desktop-cpu and linux-desktop boxes. Empty turns them off |
 | `wayland-desktop-image` | `bbbox/linux-desktop-wayland:1` | The image of linux-desktop-wayland-cpu boxes. Empty turns them off |
 | `privileged` | on | Each box is a privileged container with a Docker daemon of its own. Off, boxes have no Docker |
+| `sandbox-seccomp-profile` | empty | Absolute path to a seccomp JSON file where the Docker CLI runs. Set both sandbox fields and turn off Docker in boxes |
+| `sandbox-apparmor-profile` | empty | Name of a dedicated enforcing AppArmor profile loaded on the Linux Docker host. See [Codex Bubblewrap](#codex-bubblewrap) |
 | `gpus` | off | GPU boxes: offers linux boxes with a GPU and linux-desktop boxes, on the cards the NVIDIA Container Toolkit lists. Unset, the replaced `gpu-desktops` is read |
 | `boxes-per-card` | 4 | Boxes per card: the most boxes on one card, servers and desktops, running or stopped, of every install. At least 1. Unset, the replaced `desktops-per-gpu` is read |
 | `whole-cards` | unset | Whether a box may have a card to itself. Unset, the install-wide option `general.wholeCards` says, which is off unless set |
@@ -219,6 +221,121 @@ fields, press Check, then Save and turn on.
 From a terminal, `bb box config show --json` prints the configuration, and
 `bb box config apply <file>` saves it. The Docker backend's entry is
 `{ "id": "docker", "type": "docker", "enabled": true, "fields": {} }`.
+
+#### Codex Bubblewrap
+
+Codex can use Bubblewrap to sandbox commands inside an unprivileged box.
+Docker's default profiles can block the namespaces and mounts it needs.
+Installing the binary alone does not change those policies. Standard Docker
+images include the `bubblewrap` package after a rebuild. A custom image needs
+a non-setuid `bwrap` on the box user's PATH.
+
+To opt in on this backend, turn off **Docker in boxes** (`privileged: false`)
+and set both sandbox fields. For example, put these in the backend's
+`fields`:
+
+```json
+{
+  "privileged": false,
+  "sandbox-seccomp-profile": "/etc/bb-box/codex-seccomp.json",
+  "sandbox-apparmor-profile": "bbbox-codex"
+}
+```
+
+- **Seccomp file:** put it where the Docker CLI runs, readable by its
+  user. The CLI reads the file and sends the JSON to the daemon.
+  For local Docker, a Docker context, `tcp://`, `ssh://` and `bb:`, this is
+  BB's server, not the daemon's host. For a direct `wsl://` backend it is
+  the selected WSL distribution. A `bb:` relay that dials WSL still runs
+  the CLI on BB's server.
+- **AppArmor name:** load the profile in enforce mode on the daemon's
+  Linux host, not inside the box. Docker receives the name, not a file.
+  A daemon without AppArmor, or one that cannot attach the named
+  profile in enforce mode, cannot use this option. The host must also
+  permit unprivileged user namespaces under that profile.
+
+BB Box does not supply or install policies for this option. Start from the
+default seccomp policy for that Engine release. Keep its default deny action.
+Add only the namespace flag combinations and mount syscalls the installed
+Bubblewrap needs. In the [issue's amd64 trace](https://github.com/ahkohd/bb-box/issues/1666),
+the seccomp additions were `clone` with flags `0x78020011`,
+`unshare(CLONE_NEWUSER)`, `mount`, `umount2` and `pivot_root`.
+That is evidence for one setup, not a portable policy. Do not copy syscall
+argument numbers between architectures without checking them.
+
+Seccomp cannot match mount paths. Use a dedicated AppArmor profile that
+keeps Docker's default restrictions where possible. Permit only the user
+namespace and the mount types, flags and paths the nested sandbox needs.
+Where possible, grant those permissions in a confined child profile for the
+Bubblewrap executable rather than the whole box. Check the kernel audit log
+for the operation and profile that denied it. Review both policies together:
+the outer policies apply to the whole container, not just Codex, and can
+expose more of the host kernel than Docker's defaults. Do not disable
+AppArmor or the host's user namespace restrictions globally.
+
+Run `bb box doctor`. It runs a short offline Bubblewrap probe as the box
+user in each available configured image with the selected profiles. It
+distinguishes a missing binary, a missing or non-enforcing AppArmor
+profile, and a failure to create namespaces and mounts. Docker reports
+unreadable or invalid seccomp files. The check confirms the named AppArmor
+profile is enforcing and seccomp filter mode is active; it does not review
+your policies or prove that every Codex mode works.
+
+The settings apply to new containers, including image build boxes, restores
+and forks. They do not change a container already made. A new box is not
+handed over if its sandbox check fails. BB Box does not add capabilities,
+use privileged mode or switch to unconfined policies to make the check pass.
+It does not change Codex's own sandbox settings.
+
+##### Verify on a disposable Docker host
+
+Use a fresh Linux VM with AppArmor and Docker Engine, and no credentials
+or shared storage. Build a standard image there. Keep a second client
+machine for the remote checks. This plan checks the policies you choose;
+the fake backend tests do not check kernel policy.
+
+1. With **Docker in boxes** off and both profile fields empty, acquire a
+   standard box and use `docker inspect` to confirm that `HostConfig.Privileged`
+   is false and no custom security options were added. Release the box.
+2. On the disposable VM, load the proposed AppArmor profile in enforce
+   mode. Set the two profile fields and keep **Docker in boxes** off.
+   Run the doctor and acquire a fresh box. Without installing the plugin
+   there, the checkout's smoke runner can do both:
+   `node scripts/smoke.ts docker.json --kind linux --doctor --command 'codex sandbox -- id'`.
+   The command must report the regular box user. Inspect a box before
+   releasing it: it must be unprivileged, use the named AppArmor profile,
+   have no added capabilities or host Docker socket, and carry the custom
+   seccomp policy.
+3. In a new box, as the regular box user, create two writable directories
+   under its home. Start Codex in one and check that its workspace sandbox
+   allows writing there but denies writing in the sibling directory. With
+   Codex versions that support the built-in `:workspace` permissions
+   profile, run:
+
+   ```sh
+   mkdir -p "$HOME/bbox-workspace" "$HOME/bbox-outside"
+   cd "$HOME/bbox-workspace"
+   git init -q
+   test -w "$HOME/bbox-outside"
+   codex sandbox --permissions-profile :workspace -- sh -c 'echo ok > inside.txt'
+   codex sandbox --permissions-profile :workspace -- sh -c 'echo no > ../bbox-outside/outside.txt'
+   test -f inside.txt && test ! -e ../bbox-outside/outside.txt
+   ```
+
+   The second Codex command must fail because the target is read-only,
+   not because Bubblewrap failed to start. Record the Engine, kernel,
+   image architecture, Bubblewrap and Codex versions.
+4. Repeat with an unreadable seccomp path, an AppArmor name not loaded on
+   the daemon host, a policy that denies one required operation, and an
+   image without Bubblewrap. Check that the doctor gives the reason and
+   acquire fails without leaving a container or falling back to weaker
+   flags. Verify stop and start, a snapshot restore and a fork with the
+   working policy. If using a desktop image, check its display and shell.
+5. Repeat through SSH and the BB relay on the disposable hosts. Keep the
+   seccomp file only on the CLI machine and the AppArmor policy only on
+   the daemon host. If testing direct `wsl://`, place the seccomp file
+   inside that distribution; if the BB relay dials WSL, leave it on BB's
+   server. Release the test boxes and discard the VM and its policies.
 
 #### A cloud server
 
