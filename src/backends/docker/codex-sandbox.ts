@@ -1,4 +1,5 @@
 import { LABELS, type ContainerInfo, type DockerCli } from "./cli.ts";
+import { BOX_USER } from "./transport.ts";
 
 export interface CodexSandboxProfiles {
   readonly seccomp: string;
@@ -17,7 +18,17 @@ function compactPolicy(json: string): string | null {
   try {
     const value: unknown = JSON.parse(json);
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-    return json.replace(/"(?:[^"\\]|\\.)*"|[ \t\r\n]+/g, (token) => token.startsWith('"') ? token : "");
+    let quoted = false;
+    let offset = 0;
+    let compact = "";
+    for (const { 0: token, index } of json.matchAll(/"|\\.|[ \t\r\n]+/g)) {
+      if (token === '"') quoted = !quoted;
+      else if (!quoted && !token.startsWith("\\")) {
+        compact += json.slice(offset, index);
+        offset = index + token.length;
+      }
+    }
+    return compact + json.slice(offset);
   } catch {
     return null;
   }
@@ -46,7 +57,7 @@ export async function requireMatchingCodexSandbox(
     desired = null;
   }
   if (desired === null) {
-    throw new Error("The existing container's seccomp policy cannot be checked against the configured file. Use a readable JSON file no larger than 1 MiB where the Docker CLI runs.");
+    throw new Error("The existing container's seccomp policy cannot be checked against the configured file. Use a readable JSON profile where the Docker CLI runs.");
   }
   if (applied !== desired) {
     throw new Error("The existing container uses a different seccomp policy. The profiles are set when a container is created.");
@@ -55,7 +66,9 @@ export async function requireMatchingCodexSandbox(
 
 const PROBE_PASSED = "BB Box Bubblewrap check passed";
 const PROBE_PASSED_WITH_EXISTING_PROC = "BB Box Bubblewrap check passed with the container's existing procfs";
-const PROC_MOUNT_DENIAL = "bwrap: Can't mount proc on /newroot/proc: Operation not permitted";
+const PROC_MOUNT_FAILURES = ["/proc", "/newroot/proc"].flatMap((mount) =>
+  ["Operation not permitted", "Permission denied", "Invalid argument"].map((reason) => `"Can't mount proc on ${mount}: ${reason}"`),
+).join("|");
 
 const PROBE = `set -eu
 fail() { printf '%s\\n' "$*" >&2; exit 1; }
@@ -70,10 +83,13 @@ probe_bwrap() {
     --ro-bind / / --dev /dev "$@" -- /bin/true
 }
 if ! first=$(probe_bwrap --proc /proc 2>&1); then
-  if [ "$first" != "${PROC_MOUNT_DENIAL}" ]; then
-    printf '%s\\n' "$first" >&2
-    fail "Bubblewrap could not create namespaces and mounts. Check the host audit log and both profiles."
-  fi
+  case "\${first#bwrap: }" in
+    ${PROC_MOUNT_FAILURES}) ;;
+    *)
+      printf '%s\\n' "$first" >&2
+      fail "Bubblewrap could not create namespaces and mounts. Check the host audit log and both profiles."
+      ;;
+  esac
   if ! again=$(probe_bwrap 2>&1); then
     printf '%s\\n' "$first" "$again" >&2
     fail "Bubblewrap also failed without a fresh procfs mount. Check the host audit log and both profiles."
@@ -96,11 +112,11 @@ async function probe(cli: DockerCli, args: readonly string[], profile: string, s
 
 export function probeCodexSandboxImage(cli: DockerCli, image: string, profiles: CodexSandboxProfiles, signal?: AbortSignal): Promise<Procfs> {
   return probe(cli, [
-    "container", "run", "--rm", "--pull", "never", "--network", "none", "--user", "box", "--entrypoint", "/bin/sh",
+    "container", "run", "--rm", "--pull", "never", "--network", "none", "--user", BOX_USER, "--entrypoint", "/bin/sh",
     ...codexSandboxArgs(profiles), image,
   ], profiles.apparmor, signal);
 }
 
 export async function probeCodexSandboxBox(cli: DockerCli, ref: string, profile: string, signal?: AbortSignal): Promise<void> {
-  await probe(cli, ["exec", "--user", "box", ref, "/bin/sh"], profile, signal);
+  await probe(cli, ["exec", "--user", BOX_USER, ref, "/bin/sh"], profile, signal);
 }

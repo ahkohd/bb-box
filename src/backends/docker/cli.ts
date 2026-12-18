@@ -18,6 +18,7 @@ export interface DockerResult {
   /** Null when the CLI was killed. */
   readonly exitCode: number | null;
   readonly stdout: string;
+  readonly stdoutTruncated: boolean;
   readonly stderr: string;
   readonly timedOut: boolean;
 }
@@ -120,6 +121,7 @@ export interface ContainerInfo {
 }
 
 const MiB = 1024 * 1024;
+const LARGE_INSPECT_MIB = 16;
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
@@ -247,25 +249,16 @@ export function sshReuse(host: string | null, ssh = "ssh", signal?: AbortSignal)
 export interface RunOptions {
   readonly stdin?: string;
   readonly timeoutMs?: number;
+  readonly maxStdoutBytes?: number;
   readonly signal?: AbortSignal;
 }
-
-const CLIENT_FILE_LIMIT = 1024 * 1024;
 
 async function readLocalClientFile(path: string, signal?: AbortSignal): Promise<Buffer> {
   signal?.throwIfAborted();
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     if (!(await file.stat()).isFile()) throw new Error("The Docker CLI profile is not a regular file.");
-    const buffer = Buffer.alloc(CLIENT_FILE_LIMIT + 1);
-    let offset = 0;
-    while (offset < buffer.length) {
-      signal?.throwIfAborted();
-      const { bytesRead } = await file.read(buffer, offset, buffer.length - offset);
-      if (!bytesRead) break;
-      offset += bytesRead;
-    }
-    return buffer.subarray(0, offset);
+    return await file.readFile({ signal });
   } finally {
     await file.close();
   }
@@ -312,14 +305,13 @@ export class DockerCli {
     const data = wsl
       ? await new Promise<Buffer>((resolve, reject) => {
         const args = wslArgs(wsl, [
-          "sh", "-c", '[ -f "$1" ] && exec head -c "$2" -- "$1"', "bbbox-client-file", path, String(CLIENT_FILE_LIMIT + 1),
+          "sh", "-c", '[ -f "$1" ] && exec cat -- "$1"', "bbbox-client-file", path,
         ]);
-        execFile("wsl.exe", args, { encoding: "buffer", maxBuffer: CLIENT_FILE_LIMIT + 1, signal, timeout: 30_000, windowsHide: true },
+        execFile("wsl.exe", args, { encoding: "buffer", maxBuffer: Infinity, signal, timeout: 30_000, windowsHide: true },
           (error, stdout) => error ? reject(error) : resolve(stdout));
       })
       : await readLocalClientFile(path, signal);
     signal?.throwIfAborted();
-    if (data.length > CLIENT_FILE_LIMIT) throw new Error("The Docker CLI profile exceeds 1 MiB.");
     return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
   }
 
@@ -331,7 +323,7 @@ export class DockerCli {
 
   #spawn(args: readonly string[], options: RunOptions): Promise<DockerResult> {
     const [binary, ...rest] = this.argv(args);
-    const stdout = new Capture(8 * MiB);
+    const stdout = new Capture(options.maxStdoutBytes ?? 8 * MiB);
     const stderr = new Capture(64 * 1024);
     return new Promise((resolve, reject) => {
       options.signal?.throwIfAborted();
@@ -359,7 +351,7 @@ export class DockerCli {
       child.once("close", (code) => {
         done();
         if (options.signal?.aborted && !timedOut) return reject(options.signal.reason);
-        resolve({ exitCode: code, stdout: stdout.text(), stderr: stderr.text(), timedOut });
+        resolve({ exitCode: code, stdout: stdout.text(), stdoutTruncated: stdout.truncated, stderr: stderr.text(), timedOut });
       });
       child.stdin.end(options.stdin ?? "");
     });
@@ -386,12 +378,23 @@ export class DockerCli {
   /** The containers among `refs` that exist. */
   async inspect(refs: readonly string[], signal?: AbortSignal): Promise<ContainerInfo[]> {
     if (!refs.length) return [];
-    const result = await this.run(["container", "inspect", ...refs], { timeoutMs: 30_000, signal });
+    const args = ["container", "inspect", ...refs];
+    const options = { timeoutMs: 30_000, signal };
+    let result = await this.run(args, options);
+    if (refs.length === 1 && !result.timedOut && result.exitCode === 0 && result.stdoutTruncated) {
+      result = await this.run(args, { ...options, maxStdoutBytes: LARGE_INSPECT_MIB * MiB });
+    }
     // A missing container fails the command, but the others are still printed.
-    if (result.exitCode !== 0 && !(NO_SUCH.test(result.stderr) && !UNREACHABLE.test(result.stderr))) {
+    if (result.timedOut || (result.exitCode !== 0 && !(NO_SUCH.test(result.stderr) && !UNREACHABLE.test(result.stderr)))) {
       throw this.error("docker container inspect", result);
     }
-    return parseContainers(result.stdout);
+    if (!result.stdoutTruncated) return parseContainers(result.stdout);
+    if (refs.length === 1) throw new DockerError("Inspecting one Docker container returned more than " + LARGE_INSPECT_MIB + " MiB.");
+    const middle = Math.floor(refs.length / 2);
+    return [
+      ...await this.inspect(refs.slice(0, middle), signal),
+      ...await this.inspect(refs.slice(middle), signal),
+    ];
   }
 
   /** Every container with all of `labels`, running or not. */

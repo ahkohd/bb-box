@@ -1,6 +1,6 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
-import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { DockerBackend } from "../src/backends/docker/backend.ts";
@@ -17,6 +17,7 @@ const POLICY = { defaultAction: "SCMP_ACT_ERRNO", syscalls: [] };
 const BACKEND_FIELDS = { privileged: false, "desktop-image": "", "wayland-desktop-image": "" };
 const CHECK = "docker.codex-sandbox";
 const PROC_DENIAL = "bwrap: Can't mount proc on /newroot/proc: Operation not permitted";
+const PADDED_POLICY = JSON.stringify(POLICY).padEnd(1024 * 1024 + 1, " ");
 const ISOLATION = [
   "--new-session", "--die-with-parent", "--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net",
   "--ro-bind", "/", "/", "--dev", "/dev",
@@ -128,7 +129,7 @@ test("a direct WSL backend verifies recovery using the CLI distribution and user
   const remotePath = "/etc/bb-box/cli-only seccomp.json";
   const call = join(bin, "call.json");
   const fixture = join(bin, "policy.json");
-  writeFileSync(fixture, JSON.stringify(POLICY));
+  writeFileSync(fixture, PADDED_POLICY);
   writeFileSync(join(bin, "wsl.exe"), [
     `#!${process.execPath}`,
     'const { readFileSync, writeFileSync } = require("node:fs");',
@@ -152,7 +153,7 @@ test("a direct WSL backend verifies recovery using the CLI distribution and user
   }
 });
 
-test("recovery cannot verify a client file that vanished or exceeds the comparison limit", async () => {
+test("recovery cannot verify a client file that vanished", async () => {
   const { fake, make, path } = setup();
   const previous = await make().acquire(BOX, null, hooks, signal());
   const cli = new DockerCli(null, fake.binary);
@@ -161,8 +162,65 @@ test("recovery cannot verify a client file that vanished or exceeds the comparis
   const profiles = { seccomp: path, apparmor: PROFILE };
   unlinkSync(path);
   await assert.rejects(requireMatchingCodexSandbox(cli, container, profiles, signal()), /seccomp policy cannot be checked/);
-  writeFileSync(path, JSON.stringify(POLICY).padEnd(1024 * 1024 + 1, " "));
-  await assert.rejects(requireMatchingCodexSandbox(cli, container, profiles, signal()), /seccomp policy cannot be checked/);
+});
+
+test("a padded seccomp file that Docker accepts on create also works on recovery", async () => {
+  const { fake, make, path } = setup();
+  writeFileSync(path, PADDED_POLICY);
+  const backend = make();
+  const previous = await backend.acquire(BOX, null, hooks, signal());
+  const created = fake.inspect(previous.ref);
+  assert.deepEqual(created.HostConfig.SecurityOpt, [`seccomp=${JSON.stringify(POLICY)}`, `apparmor=${PROFILE}`]);
+  const recovered = await backend.acquire(BOX, previous, hooks, signal());
+  assert.equal(fake.inspect(recovered.ref).Id, created.Id);
+});
+
+test("Docker splits truncated multi-container inspect output without splitting normal calls", async () => {
+  const fake = fakeDockerHost();
+  const large = `seccomp=${JSON.stringify({ ...POLICY, comment: "x".repeat(900 * 1024) })}`;
+  const refs = Array.from({ length: 10 }, (_, index) => `box-${index}`);
+  for (const [index, ref] of refs.entries()) {
+    const dir = join(fake.root, "containers", ref);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "config.json"), JSON.stringify({
+      Id: (index + 1).toString(16).padStart(64, "0"), Name: `/${ref}`,
+      Config: { Labels: { "bbbox.install": "test" } },
+      HostConfig: { Privileged: false, SecurityOpt: [large, `apparmor=${PROFILE}`] },
+    }));
+  }
+  const cli = new DockerCli(null, fake.binary);
+  const inspected = await cli.list({ "bbbox.install": "test" }, signal());
+  assert.deepEqual(inspected.map(({ name }) => name).sort(), refs);
+  assert.ok(inspected.every(({ securityOptions }) => securityOptions?.includes(large)));
+
+  const inspectCalls = () => fake.calls().filter((args) => args[0] === "container" && args[1] === "inspect");
+  assert.deepEqual(inspectCalls().map((args) => args.length - 2), [10, 5, 5]);
+  assert.deepEqual((await cli.inspect(refs.slice(0, 2), signal())).map(({ name }) => name), refs.slice(0, 2));
+  assert.deepEqual(inspectCalls().map((args) => args.length - 2), [10, 5, 5, 2]);
+});
+
+test("Docker retries a single large inspect with a bounded larger capture", async () => {
+  const { fake, path } = setup();
+  const dir = join(fake.root, "containers", "big");
+  mkdirSync(dir, { recursive: true });
+  const putPolicy = (commentMiB: number) => {
+    const policy = JSON.stringify({ ...POLICY, comment: "x".repeat(commentMiB * 1024 * 1024) });
+    writeFileSync(path, policy);
+    writeFileSync(join(dir, "config.json"), JSON.stringify({
+      Id: "b".repeat(64), Name: "/big",
+      Config: { Labels: { "bbbox.sandbox-apparmor": PROFILE } },
+      HostConfig: { Privileged: false, SecurityOpt: ["seccomp=" + policy, "apparmor=" + PROFILE] },
+    }));
+  };
+  const cli = new DockerCli(null, fake.binary);
+  putPolicy(9);
+  const [found] = await cli.inspect(["big"], signal());
+  assert.equal(found?.name, "big");
+  await requireMatchingCodexSandbox(cli, found!, { seccomp: path, apparmor: PROFILE }, signal());
+
+  putPolicy(17);
+  await assert.rejects(cli.inspect(["big"], signal()), /inspecting one Docker container.*16 MiB/i);
+  assert.equal(fake.calls().filter((args) => args[0] === "container" && args[1] === "inspect").length, 4);
 });
 
 test("doctor tries the configured profiles as box, offline, and requires a confirmed result", async () => {
@@ -200,26 +258,31 @@ test("doctor tries the configured profiles as box, offline, and requires a confi
   assert.match((await check()).detail, /opening seccomp profile.*failed/);
 });
 
-test("only a fresh procfs mount denial permits a retry without changing namespaces or other mounts", async () => {
-  const { fake, make } = setup({ sandboxProcError: PROC_DENIAL });
-  const backend = make();
-  const report = await backend.doctor(signal());
-  const check = report.checks.find((each) => each.id === CHECK);
-  assert.ok(check);
-  assert.equal(check.status, "ok", check.detail);
-  assert.match(check.detail, /used the container's existing procfs/i);
-  await backend.acquire(BOX, null, hooks, signal());
-  assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [
-    PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "),
-    PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "),
-  ]);
-  assert.equal(fake.calls().filter((args) => args[0] === "container" && args[1] === "create").length, 1);
-});
+for (const mount of ["/proc", "/newroot/proc"]) {
+  for (const reason of ["Operation not permitted", "Permission denied", "Invalid argument"]) {
+    test(`a fresh procfs mount failure permits a retry without changing namespaces or other mounts: ${mount}: ${reason}`, async () => {
+      const { fake, make } = setup({ sandboxProcError: `bwrap: Can't mount proc on ${mount}: ${reason}` });
+      const backend = make();
+      const report = await backend.doctor(signal());
+      const check = report.checks.find((each) => each.id === CHECK);
+      assert.ok(check);
+      assert.equal(check.status, "ok", check.detail);
+      assert.match(check.detail, /used the container's existing procfs/i);
+      await backend.acquire(BOX, null, hooks, signal());
+      assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [
+        PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "),
+        PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "),
+      ]);
+      assert.equal(fake.calls().filter((args) => args[0] === "container" && args[1] === "create").length, 1);
+    });
+  }
+}
 
 for (const denial of [
   "bwrap: creating namespaces: Operation not permitted",
   "bwrap: Can't mount tmpfs on /newroot/dev: Operation not permitted",
-  "bwrap: Can't mount proc on /newroot/proc: Invalid argument",
+  "bwrap: Can't mount proc on /newroot/proc-other: Invalid argument",
+  "bwrap: Can't mount proc on /newroot/proc: Input/output error",
   `${PROC_DENIAL}\nbwrap: Failed to make / slave: Permission denied`,
 ]) {
   test(`the sandbox probe does not retry an unrelated failure: ${denial.replaceAll("\n", "; ")}`, async () => {
@@ -298,13 +361,18 @@ for (const samePath of [true, false]) {
 }
 
 test("resuming accepts the same seccomp JSON at a different path with different whitespace", async () => {
-  const { fake, make, fields } = setup();
+  const { fake, make, fields, path } = setup();
+  const policy = { ...POLICY, syscalls: [{ names: ["read"], action: "SCMP_ACT_ALLOW" }] };
+  const spellWithEscape = (json: string) => json.replace('"read"', '"\\u0072ead"');
+  const compact = spellWithEscape(JSON.stringify(policy));
+  writeFileSync(path, compact);
   const previous = await make().acquire(BOX, null, hooks, signal());
-  const id = fake.inspect(previous.ref).Id;
+  const created = fake.inspect(previous.ref);
+  assert.deepEqual(created.HostConfig.SecurityOpt, ["seccomp=" + compact, "apparmor=" + PROFILE]);
   const equivalent = join(tempDir("codex-sandbox"), "same policy.json");
-  writeFileSync(equivalent, JSON.stringify(POLICY, null, "\t") + "\n");
+  writeFileSync(equivalent, spellWithEscape(JSON.stringify(policy, null, "\t")) + "\n");
   const guest = await make(dockerConfig({ ...fields, "sandbox-seccomp-profile": equivalent })).acquire(BOX, previous, hooks, signal());
-  assert.equal(fake.inspect(guest.ref).Id, id);
+  assert.equal(fake.inspect(guest.ref).Id, created.Id);
 });
 
 for (const bad of ["missing seccomp", "unknown seccomp", "different AppArmor", "privileged"] as const) {

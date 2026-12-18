@@ -1,8 +1,6 @@
 # 136: Nested Bubblewrap on Docker uses two explicit profiles
 
-Status: proposed, 18 December 2026. Refined by
-[137](137-docker-verifies-sandbox-policies-on-recovery.md) on procfs probing
-and recovery.
+Status: proposed, 18 December 2026.
 
 ## Context
 
@@ -23,15 +21,23 @@ host policy nor supplies a relaxed policy. Operators review profiles for
 their engine, kernel and Bubblewrap version.
 
 The standard Docker images include Bubblewrap. The doctor checks each
-available configured image offline, as the box user. A new box checks
-the actual container before it is handed over. A snapshot holds neither
-profile: a restore or fork uses the current backend settings. An existing
-box keeps the settings it was made with.
+available configured image offline, as the box user. A new box checks the
+actual container before handover. If Bubblewrap reports only a known fresh
+procfs mount failure, the probe retries with the container's existing
+procfs. The retry keeps the namespaces, read-only root and Docker profiles.
+
+A snapshot holds neither profile: a restore or fork uses current settings.
+An existing box keeps the settings it was made with. An interrupted acquire
+reuses a container only when Docker's recorded security options match the
+requested AppArmor name and the seccomp JSON on the CLI's filesystem.
+For direct WSL, BB Box reads the file in the CLI's distribution as the same
+user. The comparison ignores whitespace between JSON tokens.
 
 ## Consequences
 
 The default configuration, privileges and sandbox settings do not change.
-An opted-in backend does not fall back to weaker settings when its check
-fails. The probe checks one namespace and mount setup, not the whole
-Codex sandbox or the scope of the operator's policies. A daemon without
-enforcing AppArmor cannot use this opt-in.
+A daemon without enforcing AppArmor cannot use this opt-in. The probe does
+not verify every Codex mode or the scope of the policies. The existing
+procfs can show the outer container's processes. Recovery refuses a changed
+or unverifiable policy. It checks AppArmor by name and enforce mode, not
+by the contents of the loaded policy.

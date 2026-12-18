@@ -250,7 +250,19 @@ function securityOptions(rest) {
     if (!arg.startsWith("seccomp=")) return [arg];
     const path = arg.slice("seccomp=".length);
     try {
-      return [`seccomp=${JSON.stringify(JSON.parse(readFileSync(path, "utf8")))}`];
+      const json = readFileSync(path, "utf8");
+      JSON.parse(json);
+      let quoted = false;
+      let offset = 0;
+      let compact = "";
+      for (const { 0: token, index } of json.matchAll(/"|\\.|[ \t\r\n]+/g)) {
+        if (token === '"') quoted = !quoted;
+        else if (!quoted && !token.startsWith("\\")) {
+          compact += json.slice(offset, index);
+          offset = index + token.length;
+        }
+      }
+      return ["seccomp=" + compact + json.slice(offset)];
     } catch (error) {
       fail(`opening seccomp profile (${path}) failed: ${error.message}`, 125);
     }
