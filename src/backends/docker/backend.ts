@@ -17,7 +17,7 @@
 // - Every call that acts on a container inspects it first and acts only on
 //   one whose labels name this install and the box (018).
 
-import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, probeCodexSandboxBox, probeCodexSandboxImage } from "./codex-sandbox.ts";
+import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, probeCodexSandboxBox, probeCodexSandboxImage, requireMatchingCodexSandbox } from "./codex-sandbox.ts";
 import { DockerSnapshotEngine, type RestorableSnapshot } from "./snapshot-engine.ts";
 import { dockerOffer, FORK_HOLD_MISSING, isBoxContainerName, restoredName, SNAPSHOT_LABEL } from "./snapshots.ts";
 import { doctorDockerImageStorage } from "./image-storage.ts";
@@ -2338,9 +2338,10 @@ export class DockerBackend implements Backend {
       if (this.#config.codexSandbox) {
         const profiles = this.#config.codexSandbox;
         const failures: string[] = [];
+        const existingProcfs: string[] = [];
         for (const image of existingImages) {
           try {
-            await probeCodexSandboxImage(this.#cli, image, profiles, signal);
+            if (await probeCodexSandboxImage(this.#cli, image, profiles, signal) === "existing") existingProcfs.push(image);
           } catch (error) {
             if (signal?.aborted) throw error;
             failures.push(`${image}: ${message(error)}`);
@@ -2348,7 +2349,10 @@ export class DockerBackend implements Backend {
         }
         if (failures.length) push(...CODEX_SANDBOX_CHECK, "fail", failures.join(" "), CODEX_SANDBOX_FIX);
         else if (!existingImages.length) skip(...CODEX_SANDBOX_CHECK);
-        else push(...CODEX_SANDBOX_CHECK, "ok", `Bubblewrap ran as the box user with seccomp and the named AppArmor profile enforcing in ${existingImages.join(", ")}.`);
+        else {
+          const procfs = existingProcfs.length ? ` Used the container's existing procfs in ${existingProcfs.join(", ")}.` : "";
+          push(...CODEX_SANDBOX_CHECK, "ok", `Bubblewrap ran as the box user with seccomp and the named AppArmor profile enforcing in ${existingImages.join(", ")}.${procfs}`);
+        }
       }
 
       this.#checkOneBackend(push);
@@ -2793,9 +2797,7 @@ export class DockerBackend implements Backend {
     if (/Conflict|already in use/i.test(result.stderr)) {
       const found = await this.#owned(name, box.boxId, signal);
       if (!found) throw new Error(`The container ${name} on ${this.#host} belongs to another box, so ${PRODUCT} left it alone.`);
-      if (this.#config.codexSandbox && found.labels[LABELS.sandboxAppArmor] !== this.#config.codexSandbox.apparmor) {
-        throw new Error("The existing container was made without the configured Codex sandbox profiles. The profiles are set when a container is created.");
-      }
+      await requireMatchingCodexSandbox(this.#cli, found, this.#config.codexSandbox, signal);
       const foundGpu = found.labels[LABELS.gpu] ?? null;
       const foundCard = foundGpu ? (found.labels[LABELS.gpuCard] ?? deviceCard(foundGpu)) : null;
       return { gpu: foundGpu, card: foundCard, part: foundCard ? partOfLabel(found.labels[LABELS.gpuPart]) : "none" };

@@ -288,6 +288,8 @@ test("reads the daemon's facts and its containers", () => {
   );
   assert.deepEqual(container, {
     id: "abc",
+    privileged: null,
+    securityOptions: null,
     name: "bbbox-bx1",
     labels: { "bbbox.box": "bx1" },
     status: "running",

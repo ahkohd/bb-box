@@ -5,6 +5,8 @@
 
 import { z } from "zod";
 import { execFile } from "node:child_process";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
 import { startChild } from "../../transports/forker.ts";
 import { Capture } from "../../transports/process.ts";
 import { abortable } from "../../core/abortable.ts";
@@ -98,6 +100,8 @@ export interface DockerInfo {
 
 export interface ContainerInfo {
   readonly id: string;
+  readonly privileged: boolean | null;
+  readonly securityOptions: readonly string[] | null;
   /** Without Docker's leading "/". */
   readonly name: string;
   readonly labels: Readonly<Record<string, string>>;
@@ -186,6 +190,9 @@ export function parseContainers(text: string): ContainerInfo[] {
     const memory = Number(host.Memory) || 0;
     return {
       id: String(container.Id ?? ""),
+      privileged: typeof host.Privileged === "boolean" ? host.Privileged : null,
+      securityOptions: Array.isArray(host.SecurityOpt) && host.SecurityOpt.every((option) => typeof option === "string")
+        ? host.SecurityOpt : null,
       name: String(container.Name ?? "").replace(/^\//, ""),
       labels: strings(record(container.Config).Labels),
       status: typeof state.Status === "string" ? state.Status : "",
@@ -243,6 +250,27 @@ export interface RunOptions {
   readonly signal?: AbortSignal;
 }
 
+const CLIENT_FILE_LIMIT = 1024 * 1024;
+
+async function readLocalClientFile(path: string, signal?: AbortSignal): Promise<Buffer> {
+  signal?.throwIfAborted();
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    if (!(await file.stat()).isFile()) throw new Error("The Docker CLI profile is not a regular file.");
+    const buffer = Buffer.alloc(CLIENT_FILE_LIMIT + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await file.read(buffer, offset, buffer.length - offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    return buffer.subarray(0, offset);
+  } finally {
+    await file.close();
+  }
+}
+
 export class DockerCli {
   readonly #binary: string;
   /** The -H address, or null for the CLI's own default. */
@@ -277,6 +305,22 @@ export class DockerCli {
     const wsl = this.host ? wslFrom(this.host) : null;
     if (wsl) return ["wsl.exe", ...wslArgs(wsl, ["docker", ...args])];
     return [this.#binary, ...(this.host ? ["-H", this.host] : []), ...args];
+  }
+
+  async readClientFile(path: string, signal?: AbortSignal): Promise<string> {
+    const wsl = this.host ? wslFrom(this.host) : null;
+    const data = wsl
+      ? await new Promise<Buffer>((resolve, reject) => {
+        const args = wslArgs(wsl, [
+          "sh", "-c", '[ -f "$1" ] && exec head -c "$2" -- "$1"', "bbbox-client-file", path, String(CLIENT_FILE_LIMIT + 1),
+        ]);
+        execFile("wsl.exe", args, { encoding: "buffer", maxBuffer: CLIENT_FILE_LIMIT + 1, signal, timeout: 30_000, windowsHide: true },
+          (error, stdout) => error ? reject(error) : resolve(stdout));
+      })
+      : await readLocalClientFile(path, signal);
+    signal?.throwIfAborted();
+    if (data.length > CLIENT_FILE_LIMIT) throw new Error("The Docker CLI profile exceeds 1 MiB.");
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
   }
 
   async run(args: readonly string[], options: RunOptions = {}): Promise<DockerResult> {

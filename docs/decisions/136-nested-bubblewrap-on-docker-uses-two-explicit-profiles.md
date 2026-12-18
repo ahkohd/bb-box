@@ -1,6 +1,8 @@
 # 136: Nested Bubblewrap on Docker uses two explicit profiles
 
-Status: proposed, 18 December 2026.
+Status: proposed, 18 December 2026. Refined by
+[137](137-docker-verifies-sandbox-policies-on-recovery.md) on procfs probing
+and recovery.
 
 ## Context
 

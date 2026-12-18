@@ -264,13 +264,24 @@ function sandboxProbe(script, profile, options) {
   shim("cat", 'printf "%s\\n" "$FAKE_APPARMOR"');
   shim("grep", '[ "$FAKE_SECCOMP" = 2 ]');
   if (host.sandboxMissing) rmSync(join(bin, "bwrap"), { force: true });
-  else shim("bwrap", 'printf "%s\\n" "$@" > "$FAKE_BWRAP_ARGS"; [ -z "$FAKE_BWRAP_DENIAL" ] || { printf "%s\\n" "$FAKE_BWRAP_DENIAL" >&2; exit 1; }');
+  else shim("bwrap", [
+    'printf "%s\\n" "$@" > "$FAKE_BWRAP_ARGS"',
+    'printf "%s\\n" "$*" >> "$FAKE_BWRAP_ATTEMPTS"',
+    'if [ -n "$FAKE_BWRAP_PROC_DENIAL" ]; then',
+    '  for arg do',
+    '    [ "$arg" != "--proc" ] || { printf "%s\\n" "$FAKE_BWRAP_PROC_DENIAL" >&2; exit 1; }',
+    '  done',
+    'fi',
+    '[ -z "$FAKE_BWRAP_DENIAL" ] || { printf "%s\\n" "$FAKE_BWRAP_DENIAL" >&2; exit 1; }',
+  ].join("\n"));
   const result = spawnSync("/bin/sh", ["-c", script, "bbbox-codex-sandbox", profile], {
     env: {
       PATH: bin,
       FAKE_APPARMOR: host.apparmor && options.includes(`apparmor=${profile}`) ? `${profile} (enforce)` : "unconfined",
       FAKE_SECCOMP: options.some((arg) => arg.startsWith("seccomp={")) && !host.sandboxNoSeccomp ? "2" : "0",
       FAKE_BWRAP_ARGS: join(root, "bwrap-args"),
+      FAKE_BWRAP_ATTEMPTS: join(root, "bwrap-attempts"),
+      FAKE_BWRAP_PROC_DENIAL: host.sandboxProcError ?? "",
       FAKE_BWRAP_DENIAL: host.sandboxError ?? "",
     },
     encoding: "utf8",

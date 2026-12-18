@@ -281,11 +281,24 @@ unreadable or invalid seccomp files. The check confirms the named AppArmor
 profile is enforcing and seccomp filter mode is active; it does not review
 your policies or prove that every Codex mode works.
 
+Like Codex, the probe can use the container's existing procfs if Bubblewrap
+gets `Operation not permitted` mounting a fresh one. The doctor reports this
+case. The retry keeps the user, IPC, PID and network namespaces and the
+read-only root. The existing procfs can still show the outer container's
+process view. Other namespace and mount errors fail the check.
+
 The settings apply to new containers, including image build boxes, restores
 and forks. They do not change a container already made. A new box is not
 handed over if its sandbox check fails. BB Box does not add capabilities,
 use privileged mode or switch to unconfined policies to make the check pass.
 It does not change Codex's own sandbox settings.
+
+An interrupted acquire can reuse a container only if Docker reports the
+requested profiles. BB Box compares the seccomp JSON Docker recorded with the
+current file where the CLI runs, ignoring whitespace between JSON tokens.
+A changed, unreadable or unverifiable policy refuses reuse. Recovery checks
+files up to 1 MiB. AppArmor is checked by name and enforce mode, not by the
+contents of the host's AppArmor policy.
 
 ##### Verify on a disposable Docker host
 

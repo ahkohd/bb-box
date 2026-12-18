@@ -1,4 +1,4 @@
-import type { DockerCli } from "./cli.ts";
+import { LABELS, type ContainerInfo, type DockerCli } from "./cli.ts";
 
 export interface CodexSandboxProfiles {
   readonly seccomp: string;
@@ -13,7 +13,49 @@ export function codexSandboxArgs(profiles: CodexSandboxProfiles | null): readonl
   return profiles ? ["--security-opt", `seccomp=${profiles.seccomp}`, "--security-opt", `apparmor=${profiles.apparmor}`] : [];
 }
 
+function compactPolicy(json: string): string | null {
+  try {
+    const value: unknown = JSON.parse(json);
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    return json.replace(/"(?:[^"\\]|\\.)*"|[ \t\r\n]+/g, (token) => token.startsWith('"') ? token : "");
+  } catch {
+    return null;
+  }
+}
+
+export async function requireMatchingCodexSandbox(
+  cli: DockerCli, container: ContainerInfo, requested: CodexSandboxProfiles | null, signal: AbortSignal,
+): Promise<void> {
+  const labelled = container.labels[LABELS.sandboxAppArmor] || null;
+  if (labelled !== (requested?.apparmor ?? null)) {
+    throw new Error("The existing container was made without the configured Codex sandbox profiles. The profiles are set when a container is created.");
+  }
+  if (!requested) return;
+  const options = container.securityOptions;
+  const seccomp = options?.find((option) => option.startsWith("seccomp="))?.slice("seccomp=".length);
+  const applied = seccomp ? compactPolicy(seccomp) : null;
+  if (container.privileged !== false || options?.length !== 2 || !options.includes(`apparmor=${requested.apparmor}`) || !applied) {
+    throw new Error("The existing container's Codex sandbox profiles cannot be verified from Docker. The profiles are set when a container is created.");
+  }
+
+  let desired: string | null;
+  try {
+    desired = compactPolicy(await cli.readClientFile(requested.seccomp, signal));
+  } catch (error) {
+    if (signal.aborted) throw error;
+    desired = null;
+  }
+  if (desired === null) {
+    throw new Error("The existing container's seccomp policy cannot be checked against the configured file. Use a readable JSON file no larger than 1 MiB where the Docker CLI runs.");
+  }
+  if (applied !== desired) {
+    throw new Error("The existing container uses a different seccomp policy. The profiles are set when a container is created.");
+  }
+}
+
 const PROBE_PASSED = "BB Box Bubblewrap check passed";
+const PROBE_PASSED_WITH_EXISTING_PROC = "BB Box Bubblewrap check passed with the container's existing procfs";
+const PROC_MOUNT_DENIAL = "bwrap: Can't mount proc on /newroot/proc: Operation not permitted";
 
 const PROBE = `set -eu
 fail() { printf '%s\\n' "$*" >&2; exit 1; }
@@ -23,24 +65,42 @@ profile=$(cat "/proc/$$/attr/apparmor/current" 2>/dev/null || cat "/proc/$$/attr
   fail "Cannot read the AppArmor profile from /proc. Check AppArmor support and access to the box user's own process profile."
 [ "$profile" = "$1 (enforce)" ] || fail "AppArmor profile $1 is not enforcing in the container. Load it in enforce mode on the Docker host."
 grep -Eq '^Seccomp:[[:space:]]+2$' "/proc/$$/status" || fail "Seccomp filter mode is not active in the container."
-"$bwrap" --new-session --die-with-parent --unshare-user --unshare-ipc --unshare-pid --unshare-net \\
-  --ro-bind / / --dev /dev --proc /proc -- /bin/true || fail "Bubblewrap could not create namespaces and mounts. Check the host audit log and both profiles."
-printf '%s\\n' "${PROBE_PASSED}"
+probe_bwrap() {
+  LC_ALL=C "$bwrap" --new-session --die-with-parent --unshare-user --unshare-ipc --unshare-pid --unshare-net \\
+    --ro-bind / / --dev /dev "$@" -- /bin/true
+}
+if ! first=$(probe_bwrap --proc /proc 2>&1); then
+  if [ "$first" != "${PROC_MOUNT_DENIAL}" ]; then
+    printf '%s\\n' "$first" >&2
+    fail "Bubblewrap could not create namespaces and mounts. Check the host audit log and both profiles."
+  fi
+  if ! again=$(probe_bwrap 2>&1); then
+    printf '%s\\n' "$first" "$again" >&2
+    fail "Bubblewrap also failed without a fresh procfs mount. Check the host audit log and both profiles."
+  fi
+  printf '%s\\n' "${PROBE_PASSED_WITH_EXISTING_PROC}"
+else
+  printf '%s\\n' "${PROBE_PASSED}"
+fi
 `;
 
-async function probe(cli: DockerCli, args: readonly string[], profile: string, signal?: AbortSignal): Promise<void> {
+type Procfs = "fresh" | "existing";
+
+async function probe(cli: DockerCli, args: readonly string[], profile: string, signal?: AbortSignal): Promise<Procfs> {
   const result = await cli.run([...args, "-c", PROBE, "bbbox-codex-sandbox", profile], { timeoutMs: 30_000, signal });
   if (result.exitCode !== 0) throw cli.error("The Codex Bubblewrap check", result);
-  if (result.stdout.trim() !== PROBE_PASSED) throw new Error("The Codex Bubblewrap check ended without confirming that the sandbox started.");
+  if (result.stdout.trim() === PROBE_PASSED) return "fresh";
+  if (result.stdout.trim() === PROBE_PASSED_WITH_EXISTING_PROC) return "existing";
+  throw new Error("The Codex Bubblewrap check ended without confirming that the sandbox started.");
 }
 
-export function probeCodexSandboxImage(cli: DockerCli, image: string, profiles: CodexSandboxProfiles, signal?: AbortSignal): Promise<void> {
+export function probeCodexSandboxImage(cli: DockerCli, image: string, profiles: CodexSandboxProfiles, signal?: AbortSignal): Promise<Procfs> {
   return probe(cli, [
     "container", "run", "--rm", "--pull", "never", "--network", "none", "--user", "box", "--entrypoint", "/bin/sh",
     ...codexSandboxArgs(profiles), image,
   ], profiles.apparmor, signal);
 }
 
-export function probeCodexSandboxBox(cli: DockerCli, ref: string, profile: string, signal?: AbortSignal): Promise<void> {
-  return probe(cli, ["exec", "--user", "box", ref, "/bin/sh"], profile, signal);
+export async function probeCodexSandboxBox(cli: DockerCli, ref: string, profile: string, signal?: AbortSignal): Promise<void> {
+  await probe(cli, ["exec", "--user", "box", ref, "/bin/sh"], profile, signal);
 }
