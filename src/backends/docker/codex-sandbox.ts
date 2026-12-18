@@ -69,8 +69,8 @@ export async function sandboxProfileProblem(
   return null;
 }
 
-const FRESH_PROC = "Nested Bubblewrap ran with fresh procfs.";
-const EXISTING_PROC = "Nested Bubblewrap ran with the container's existing procfs, which can show the outer container's processes.";
+const FRESH_PROC = "Ran with fresh procfs.";
+const EXISTING_PROC = "Ran with the container's existing procfs, which can show the outer container's processes.";
 const PROC_MOUNT_FAILURES = ["/proc", "/newroot/proc"].flatMap((mount) =>
   ["Operation not permitted", "Permission denied", "Invalid argument"].map((reason) => `"Can't mount proc on ${mount}: ${reason}"`),
 ).join("|");
@@ -89,8 +89,9 @@ profile=$(cat "/proc/$$/attr/apparmor/current" 2>/dev/null || cat "/proc/$$/attr
 grep -Eq '^Seccomp:[[:space:]]+2$' "/proc/$$/status" || fail "Seccomp filter mode is not active in the container."
 probe_bwrap() {
   ipc=$1
-  shift
-  LC_ALL=C "$bwrap" --new-session --die-with-parent --unshare-user \${ipc:+"$ipc"} --unshare-pid --unshare-net \\
+  net=$2
+  shift 2
+  LC_ALL=C "$bwrap" --new-session --die-with-parent --unshare-user \${ipc:+"$ipc"} --unshare-pid \${net:+"$net"} \\
     --ro-bind / / --dev /dev "$@" -- /bin/true
 }
 proc_denied() {
@@ -99,24 +100,31 @@ proc_denied() {
     *) return 1 ;;
   esac
 }
-if first=$(probe_bwrap --unshare-ipc --proc /proc 2>&1); then
-  printf '%s\\n' "${FRESH_PROC}"
-elif ! proc_denied "$first"; then
-  printf '%s\\n' "$first" >&2
-  fail "Bubblewrap could not create the required namespaces and mounts." "Check the host audit log and both profiles."
-else
-  if ! again=$(probe_bwrap --unshare-ipc 2>&1); then
-    printf '%s\\n' "$first" "$again" >&2
-    fail "Bubblewrap also failed without a fresh procfs mount." "Check the host audit log and both profiles."
+probe_mounts() {
+  if first=$(probe_bwrap "$@" --proc /proc 2>&1); then
+    printf '%s\\n' "${FRESH_PROC}"
+  elif ! proc_denied "$first"; then
+    printf '%s\\n' "$first" >&2
+    fail "Bubblewrap could not create the required namespaces and mounts." "Check the host audit log and both profiles."
+  else
+    if ! again=$(probe_bwrap "$@" 2>&1); then
+      printf '%s\\n' "$first" "$again" >&2
+      fail "Bubblewrap also failed without a fresh procfs mount." "Check the host audit log and both profiles."
+    fi
+    printf '%s\\n' "${EXISTING_PROC}"
   fi
-  printf '%s\\n' "${EXISTING_PROC}"
+}
+if [ "$2" = shared ]; then
+  probe_mounts --unshare-ipc ""
+else
+  probe_mounts --unshare-ipc --unshare-net
 fi
 if [ "$2" = doctor ]; then
   if ! command -v socat >/dev/null; then
     echo "Claude Code: socat is missing."
   elif ! LC_ALL=C "$bwrap" --unshare-user --unshare-net --dev-bind / / -- socat -V >/dev/null 2>&1; then
     echo "Claude Code: the Bubblewrap dependency trial failed."
-  elif bash_probe=$(probe_bwrap "" --proc /proc 2>&1); then
+  elif bash_probe=$(probe_bwrap "" --unshare-net --proc /proc 2>&1); then
     echo "Claude Code: the dependency and Bash mount trials passed."
   elif proc_denied "$bash_probe"; then
     echo "Claude Code: the Bash probe could not mount fresh procfs."
@@ -126,8 +134,8 @@ if [ "$2" = doctor ]; then
 fi
 `;
 
-async function probe(cli: DockerCli, args: readonly string[], profile: string, mode: "doctor" | "box", signal?: AbortSignal): Promise<string> {
-  const result = await cli.run([...args, "-c", PROBE, "bbbox-codex-sandbox", profile, mode], { timeoutMs: 30_000, signal });
+async function probe(cli: DockerCli, args: readonly string[], profile: string, mode: "doctor" | "box" | "shared", signal?: AbortSignal): Promise<string> {
+  const result = await cli.run([...args, "-c", PROBE, "bbbox-codex-sandbox", profile, mode], { timeoutMs: mode === "shared" ? 10_000 : 30_000, signal });
   if (result.exitCode !== 0 || result.timedOut) {
     const reason = result.stdoutTruncated ? undefined : /^Bubblewrap failure: ([^\r\n]+)$/.exec(result.stdout.trim())?.[1];
     const agent = result.timedOut ? "The Bubblewrap check did not finish in time."
@@ -141,11 +149,20 @@ async function probe(cli: DockerCli, args: readonly string[], profile: string, m
   throw new Error("The Bubblewrap check ended without confirming that the sandbox started.");
 }
 
-export function probeCodexSandboxImage(cli: DockerCli, image: string, profiles: CodexSandboxProfiles, signal?: AbortSignal): Promise<string> {
-  return probe(cli, [
+export async function probeCodexSandboxImage(cli: DockerCli, image: string, profiles: CodexSandboxProfiles, signal?: AbortSignal): Promise<string> {
+  const args = [
     "container", "run", "--rm", "--pull", "never", "--network", "none", "--user", BOX_USER, "--entrypoint", "/bin/sh",
     ...codexSandboxArgs(profiles), image,
-  ], profiles.apparmor, "doctor", signal);
+  ];
+  const isolated = await probe(cli, args, profiles.apparmor, "doctor", signal);
+  let shared: string;
+  try {
+    shared = await probe(cli, args, profiles.apparmor, "shared", signal);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    shared = "Unavailable. " + (error instanceof Error ? error.message : String(error));
+  }
+  return "Network-isolated Bubblewrap: " + isolated + " Shared-network Bubblewrap: " + shared;
 }
 
 export async function probeCodexSandboxBox(cli: DockerCli, ref: string, profile: string, signal?: AbortSignal): Promise<void> {

@@ -26,6 +26,8 @@ const ISOLATION = [
 ];
 const PROBE_WITH_PROC = [...ISOLATION, "--proc", "/proc", "--", "/bin/true"];
 const PROBE_WITHOUT_PROC = [...ISOLATION, "--", "/bin/true"];
+const SHARED_WITH_PROC = PROBE_WITH_PROC.filter((arg) => arg !== "--unshare-net").join(" ");
+const SHARED_WITHOUT_PROC = PROBE_WITHOUT_PROC.filter((arg) => arg !== "--unshare-net").join(" ");
 const CLAUDE_PROBE = ["--unshare-user", "--unshare-net", "--dev-bind", "/", "/", "--", "socat", "-V"].join(" ");
 const CLAUDE_ISOLATION = ISOLATION.filter((arg) => arg !== "--unshare-ipc");
 const CLAUDE_WITH_PROC = [...CLAUDE_ISOLATION, "--proc", "/proc", "--", "/bin/true"].join(" ");
@@ -322,14 +324,18 @@ test("doctor tries the configured profiles as box, offline, and requires a confi
     assert.ok(found);
     return found;
   };
-  assert.equal((await check()).status, "ok");
-  const probe = fake.calls().find((args) => args.includes("bbbox-codex-sandbox"));
+  const result = await check();
+  assert.equal(result.status, "ok");
+  assert.match(result.detail, /Network-isolated Bubblewrap: .*fresh procfs/);
+  assert.match(result.detail, /Shared-network Bubblewrap: .*fresh procfs/);
+  const [probe, sharedProbe] = fake.calls().filter((args) => args.includes("bbbox-codex-sandbox"));
   assert.ok(probe);
+  assert.deepEqual(sharedProbe, [...probe.slice(0, -1), "shared"]);
   assert.deepEqual(probe.slice(0, 11), ["container", "run", "--rm", "--pull", "never", "--network", "none", "--user", "box", "--entrypoint", "/bin/sh"]);
   assert.deepEqual(options(probe), [`seccomp=${path}`, `apparmor=${PROFILE}`]);
   assertUnprivileged(probe);
   assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [
-    PROBE_WITH_PROC.join(" "), CLAUDE_PROBE, CLAUDE_WITH_PROC,
+    PROBE_WITH_PROC.join(" "), CLAUDE_PROBE, CLAUDE_WITH_PROC, SHARED_WITH_PROC,
   ]);
 
   for (const [host, reason] of [
@@ -348,6 +354,29 @@ test("doctor tries the configured profiles as box, offline, and requires a confi
 
   writeFileSync(path, "not JSON");
   assert.match((await check()).detail, /opening seccomp profile.*failed/);
+});
+
+test("shared-network denial is informational and does not change the required lifecycle probe", async () => {
+  const { fake, make } = setup({ sandboxSharedError: "bwrap: creating namespaces: Operation not permitted" });
+  const backend = make();
+  const check = (await backend.doctor(signal())).checks.find((each) => each.id === CHECK);
+  assert.equal(check?.status, "ok");
+  assert.match(check.detail, /Network-isolated Bubblewrap: .*fresh procfs/);
+  assert.match(check.detail, /Shared-network Bubblewrap: .*creating namespaces: Operation not permitted/);
+  const attempts = () => readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n");
+  assert.deepEqual(attempts(), [PROBE_WITH_PROC.join(" "), CLAUDE_PROBE, CLAUDE_WITH_PROC, SHARED_WITH_PROC]);
+  await backend.acquire(BOX, null, hooks, signal());
+  assert.deepEqual(attempts().slice(4), [PROBE_WITH_PROC.join(" ")]);
+});
+
+test("doctor reports existing procfs when only shared-network Bubblewrap needs the retry", async () => {
+  const { fake, make } = setup({ sandboxSharedProcError: PROC_DENIAL });
+  const check = (await make().doctor(signal())).checks.find((each) => each.id === CHECK);
+  assert.equal(check?.status, "ok");
+  assert.match(check.detail, /Network-isolated Bubblewrap: .*fresh procfs/);
+  assert.match(check.detail, /Shared-network Bubblewrap: .*existing procfs.*outer container's processes/);
+  const attempts = readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n");
+  assert.deepEqual(attempts.slice(-2), [SHARED_WITH_PROC, SHARED_WITHOUT_PROC]);
 });
 
 test("known fresh procfs denials allow a probe retry with the same namespaces and mounts", async () => {

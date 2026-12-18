@@ -261,11 +261,23 @@ The required probe checks AppArmor enforcement, seccomp filter mode, and
 Bubblewrap with user, IPC, PID and network namespaces and a read-only
 root. It retries without fresh procfs only after a recognised procfs mount
 denial. The retry keeps the namespaces and Docker profiles, but the
-existing procfs can show the outer container's processes. Doctor reports
-that in its detail, along with optional Claude Code Bash and `socat`
-trial results. It does not run either CLI, Claude's seccomp helper or its
-network proxy. BB Box does not change agent settings or weaken Docker's
-security options to make the probe pass.
+existing procfs can show the outer container's processes.
+
+After the required trial passes, Doctor runs an informational trial
+without `--unshare-net` in a separate offline container with the same
+profiles. It reports both network variants and whether each used fresh
+or existing procfs. A shared-network failure does not fail the required
+check. The trial
+models BB's Codex **Accept Edits** mode (`workspace-write` with
+`networkAccess: true`). Sandboxed commands in that mode share the box's
+network and can reach what the box can reach. The filesystem sandbox
+still applies. The trial itself runs with Docker networking disabled and
+does not test connectivity.
+
+Doctor also reports optional Claude Code Bash and `socat` trials. It
+does not run either CLI, Claude's seccomp helper or its network proxy.
+BB Box does not change agent settings or weaken Docker's security
+options to make any probe pass.
 
 ##### Example deltas for a disposable host
 
@@ -282,8 +294,24 @@ keep the default deny action and existing restrictions. The test added
 
 | Syscall | Argument 0, one equality rule per value |
 | --- | --- |
-| `clone` | `0x78020011` (Codex), `0x50020011` (Claude dependency trial), `0x70020011` (Claude Bash) |
+| `clone` | `0x78020011` (Codex, isolated network), `0x50020011` (Claude dependency trial), `0x70020011` (Claude Bash) |
 | `unshare` | `0x10000000` (`CLONE_NEWUSER`), `0x20020000` (`CLONE_NEWPID \| CLONE_NEWNS`) |
+
+A later live test on amd64 Linux 6.18.15 and Docker 29.6.2 used an earlier
+BB Box build (`fef0235f`). Doctor passed the isolated trial, but a real
+BB Accept Edits thread with Codex 0.179.0 failed at `clone` with
+`EPERM`. Its flags were `CLONE_NEWNS`, `CLONE_NEWIPC`, `CLONE_NEWUSER`,
+`CLONE_NEWPID` and `SIGCHLD`: `0x38020011`, without `CLONE_NEWNET`.
+Adding a separate exact `clone` equality rule for that value and
+recreating the box fixed the launch. Allow it only if the intended
+workload needs the shared-network variant; it is not a replacement for
+the isolated rule.
+
+On that earlier build, real BB Codex and Claude Code 2.1.353 threads
+created workspace files and reported the parent directory protected.
+Codex shared the box network. Claude used `enableWeakerNestedSandbox: true`
+and a separate network namespace. This verifies the workloads on that
+build, not the Doctor trial.
 
 The test also allowed `mount`, `umount2` and `pivot_root`. Use decimal
 integers for the values in JSON. For AppArmor, the test used a separately
