@@ -378,23 +378,36 @@ export class DockerCli {
   /** The containers among `refs` that exist. */
   async inspect(refs: readonly string[], signal?: AbortSignal): Promise<ContainerInfo[]> {
     if (!refs.length) return [];
-    const args = ["container", "inspect", ...refs];
-    const options = { timeoutMs: 30_000, signal };
-    let result = await this.run(args, options);
-    if (refs.length === 1 && !result.timedOut && result.exitCode === 0 && result.stdoutTruncated) {
-      result = await this.run(args, { ...options, maxStdoutBytes: LARGE_INSPECT_MIB * MiB });
-    }
-    // A missing container fails the command, but the others are still printed.
-    if (result.timedOut || (result.exitCode !== 0 && !(NO_SUCH.test(result.stderr) && !UNREACHABLE.test(result.stderr)))) {
-      throw this.error("docker container inspect", result);
-    }
+    const result = await this.#inspectContainers(refs, signal);
     if (!result.stdoutTruncated) return parseContainers(result.stdout);
-    if (refs.length === 1) throw new DockerError("Inspecting one Docker container returned more than " + LARGE_INSPECT_MIB + " MiB.");
     const middle = Math.floor(refs.length / 2);
     return [
       ...await this.inspect(refs.slice(0, middle), signal),
       ...await this.inspect(refs.slice(middle), signal),
     ];
+  }
+
+  async inspectContainerWithSize(ref: string, signal?: AbortSignal) {
+    const { stdout } = await this.#inspectContainers([ref], signal, true);
+    return snapshotContainersSchema.parse(JSON.parse(stdout))[0] ?? null;
+  }
+
+  async #inspectContainers(refs: readonly string[], signal?: AbortSignal, withSize = false): Promise<DockerResult> {
+    const args = ["container", "inspect", ...(withSize ? ["--size"] : []), ...refs];
+    const options = { timeoutMs: withSize ? 60_000 : 30_000, signal };
+    let result = await this.run(args, options);
+    if (refs.length === 1 && !result.timedOut && result.exitCode === 0 && result.stdoutTruncated) {
+      result = await this.run(args, { ...options, maxStdoutBytes: LARGE_INSPECT_MIB * MiB });
+    }
+    // A missing container fails the command, but the others are still printed.
+    const missing = !withSize && NO_SUCH.test(result.stderr) && !UNREACHABLE.test(result.stderr);
+    if (result.timedOut || (result.exitCode !== 0 && !missing)) {
+      throw this.error("docker container inspect", result);
+    }
+    if (refs.length === 1 && result.stdoutTruncated) {
+      throw new DockerError("Inspecting one Docker container returned more than " + LARGE_INSPECT_MIB + " MiB.");
+    }
+    return result;
   }
 
   /** Every container with all of `labels`, running or not. */
@@ -414,7 +427,7 @@ export class DockerCli {
 
 const snapshotLabelSchema = z.record(z.string(), z.string()).nullable().transform((labels) => labels ?? {});
 
-export const snapshotContainersSchema = z.array(z.object({
+const snapshotContainersSchema = z.array(z.object({
   Id: z.string(),
   Image: z.string(),
   SizeRw: z.number().nonnegative(),

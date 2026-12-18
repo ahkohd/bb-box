@@ -4,7 +4,7 @@ import { endOfUtcDay, gbWords, utcDay } from "../../core/snapshot.ts";
 import { NO_PAUSE, SnapshotFailed, type BoxOwner, type SnapshotStorage, type BackendContext, type DoctorCheck, type Guest, type HeldSnapshot, type MachineSize, type SnapshotHooks, type SnapshotPlan, type SnapshotRef, type SnapshotTake, type SnapshotTaken, type TaskOutcome, type TaskRef } from "../types.ts";
 import type { z } from "zod";
 import type { VolumeLeftByACopy } from "./restore-copies.ts";
-import { DockerCli, LABELS, snapshotContainersSchema, snapshotImagesSchema, snapshotVolumesSchema, snapshotStoreSchema } from "./cli.ts";
+import { DockerCli, LABELS, snapshotImagesSchema, snapshotVolumesSchema, snapshotStoreSchema } from "./cli.ts";
 import { commitChanges, FORK_HOLD_MISSING, holdsForks, keepTagsToRemove, keptTag, keptTagsOf, keptUntilWith, KILL_ABOUT_MS, type KeepChange, layerRefusal, mountRefusal, pauseEstimate, pausedTooLong, restoreAboutMs, retainedOnEngine, sizeFromLabels, sizeTakenAt, snapshotImage, snapshotLabels, snapshotVolume, SNAPSHOT_BOX_NAME, SNAPSHOT_INSTALL, SNAPSHOT_THREAD, takePause, type ImageStore, type RetainedOnEngine } from "./snapshots.ts";
 
 interface TakeState {
@@ -15,8 +15,6 @@ interface TakeState {
   readonly estimateMs: number;
   readonly phase: "taking" | "failed" | "failed-resumed" | "complete";
 }
-
-type InspectedContainer = z.infer<typeof snapshotContainersSchema>[number];
 
 export interface RestorableSnapshot {
   readonly id: string;
@@ -127,9 +125,8 @@ export class DockerSnapshotEngine {
     this.#keepOffBecause = keepOffBecause;
   }
 
-  async #container(guest: Guest, signal?: AbortSignal): Promise<InspectedContainer> {
-    const values = snapshotContainersSchema.parse(JSON.parse(await this.#cli.ok(["container", "inspect", "--size", guest.ref], { signal })));
-    const found = values[0];
+  async #container(guest: Guest, signal?: AbortSignal) {
+    const found = await this.#cli.inspectContainerWithSize(guest.ref, signal);
     if (!found || found.Config.Labels[LABELS.install] !== this.#context.installId || found.Config.Labels[LABELS.box] !== guest.data?.box) {
       throw new Error("This box is gone. List boxes and choose one that still exists.");
     }
