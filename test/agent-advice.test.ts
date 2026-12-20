@@ -7,7 +7,7 @@ import { adviceIn, factsOnly } from "../src/core/advice.ts";
 import { BackendError } from "../src/backends/types.ts";
 import { BoxError, describeError, describeErrorForAgent, errorForAgent } from "../src/core/boxes.ts";
 import { failure } from "../src/plugin/tools.ts";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { endingWords, restoringWords } from "../src/core/boxes.ts";
 import { restartRefusal, restartRefusalForAgent, resizeRefusal, resizeRefusalForAgent, stopRefusal, stopRefusalForAgent } from "../src/core/device-host.ts";
 import { startingWords } from "../src/plugin/views.ts";
@@ -226,12 +226,15 @@ test("what an agent reads from helpers other files print, and the messages sent 
 });
 
 test("the bb-box skill states facts, limits and pointers, and does not advise the agent that reads it (126)", () => {
-  const skill = readFileSync(new URL("../skills/bb-box/SKILL.md", import.meta.url), "utf8");
-  const hits = skill
-    .split(/\n\s*\n|\n(?=\s*- )/)
-    .map((paragraph) => paragraph.replace(/^\s*- /, "").replace(/\s*\n\s*/g, " "))
-    .filter((paragraph) => adviceIn(paragraph).length)
-    .map((paragraph) => `[${adviceIn(paragraph).join(", ")}] ${paragraph}`);
+  const folder = new URL("../skills/bb-box/", import.meta.url);
+  const files = ["SKILL.md", ...readdirSync(new URL("references/", folder)).sort().map((file) => `references/${file}`)];
+  const hits = files.flatMap((file) =>
+    readFileSync(new URL(file, folder), "utf8")
+      .split(/\n\s*\n|\n(?=\s*- )/)
+      .map((paragraph) => paragraph.replace(/^\s*- /, "").replace(/\s*\n\s*/g, " "))
+      .filter((paragraph) => adviceIn(paragraph).length)
+      .map((paragraph) => `${file}: [${adviceIn(paragraph).join(", ")}] ${paragraph}`),
+  );
   assert.deepEqual(hits, []);
 });
 
