@@ -244,13 +244,19 @@ function runCopy(found) {
   write("volumes.json", volumes);
 }
 
-function securityOptions(rest) {
+function securityOptions(rest, subcommand = "create") {
+  const footer = `\n\nRun 'docker ${subcommand} --help' for more information`;
   return rest.flatMap((arg, index) => {
     if (rest[index - 1] !== "--security-opt") return [];
     if (!arg.startsWith("seccomp=")) return [arg];
     const path = arg.slice("seccomp=".length);
+    let json;
     try {
-      const json = readFileSync(path, "utf8");
+      json = readFileSync(path, "utf8");
+    } catch (error) {
+      fail(`docker: opening seccomp profile (${path}) failed: ${error.message}${footer}`, 125);
+    }
+    try {
       JSON.parse(json);
       let quoted = false;
       let offset = 0;
@@ -264,7 +270,7 @@ function securityOptions(rest) {
       }
       return ["seccomp=" + compact + json.slice(offset)];
     } catch (error) {
-      fail(`opening seccomp profile (${path}) failed: ${error.message}`, 125);
+      fail(`docker: compacting json for seccomp profile (${path}) failed: ${error.message}${footer}`, 125);
     }
   });
 }
@@ -372,7 +378,7 @@ function run(rest) {
     return;
   }
   if (!(image in read("images.json", {}))) fail(`Unable to find image '${image}' locally\ndocker: Error response from daemon: No such image: ${image}`, 125);
-  if (command.at(-3) === "bbbox-codex-sandbox") return sandboxProbe(command.slice(-5), securityOptions(rest.slice(0, at)));
+  if (command.at(-3) === "bbbox-codex-sandbox") return sandboxProbe(command.slice(-5), securityOptions(rest.slice(0, at), "run"));
   if (command.includes("/usr/sbin/unix_chkpwd")) {
     if (host.apparmorRefusesSetgid) fail("/usr/sbin/unix_chkpwd: error while loading shared libraries: /usr/lib/x86_64-linux-gnu/libc.so.6: cannot apply additional memory protection after relocation: Permission denied", 127);
     return console.log("-1");
@@ -427,7 +433,7 @@ function create(rest) {
     else options[flag] = value();
   }
   const [image, ...command] = rest.slice(i);
-  const security = securityOptions(rest.slice(0, i));
+  const security = securityOptions(rest.slice(0, i), "create");
   const name = options["--name"];
   checkCpus(options["--cpuset-cpus"]);
   checkMounts(mounts);

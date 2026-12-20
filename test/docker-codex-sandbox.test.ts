@@ -400,7 +400,9 @@ test("doctor tries the configured profiles as box, offline, and requires a confi
   }
 
   writeFileSync(path, "not JSON");
-  assert.match((await check()).detail, /opening seccomp profile.*failed/);
+  const badJson = await check();
+  assert.match(badJson.detail, /compacting json for seccomp profile.*failed/);
+  assert.doesNotMatch(badJson.detail, /Run 'docker .*--help'/);
 });
 
 test("shared-network denial is informational and does not change the required lifecycle probe", async () => {

@@ -9360,6 +9360,19 @@ test("box_image_try reports a failed build-box Bubblewrap check factually withou
   assert.doesNotMatch(cli.stdout ?? "", /The script failed|the script, in the build box: FAIL/);
 });
 
+test("box_acquire and box_status omit Docker's help footer when a seccomp file is missing", async (t) => {
+  const { docker, app, tool } = await startWithDockerSandbox(t);
+  rmSync(join(docker.root, "seccomp.json"));
+  const acquired = await tool("box_acquire", { kind: "linux", on: "docker" });
+  const failed = await app.boxes.settled(await only(app));
+  assert.equal(failed?.state, "failed");
+  const status = text(await tool("box_status", { box: failed.name }));
+  for (const shown of [text(acquired), status]) {
+    assert.match(shown, /opening seccomp profile/);
+    assert.doesNotMatch(shown, /Run 'docker create --help'|--help/);
+  }
+});
+
 test("a desktop tab says a box was transferred only to the thread that transferred it", async (t) => {
   const { harness, app, world, tool } = await start({ "fake-enabled": true });
   t.after(() => harness.lifecycle.dispose());

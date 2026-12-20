@@ -26,6 +26,7 @@ export interface DockerResult {
 
 /** What the CLI prints when it cannot reach the Docker daemon. */
 const UNREACHABLE = /Cannot connect to the Docker daemon|error during connect|failed to connect to the docker API|Is the docker daemon running/i;
+const DOCKER_CLI_HELP_FOOTER = /^(?:Run|See) 'docker [^']*--help'/;
 /** What the daemon says of a container, or a name, that does not exist. */
 export const NO_SUCH = /No such (container|object|image)/i;
 
@@ -385,7 +386,13 @@ export class DockerCli {
 
   error(action: string, result: DockerResult): DockerError {
     if (result.timedOut) return new DockerError(`${action} did not finish in time.`);
-    const said = result.stderr.trim().split("\n").slice(-3).join(" ").slice(0, 600);
+    const said = result.stderr
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line && !DOCKER_CLI_HELP_FOOTER.test(line))
+      .slice(-3)
+      .join(" ")
+      .slice(0, 600);
     return new DockerError(`${action} failed: ${said || `exit code ${result.exitCode}`}`, UNREACHABLE.test(said));
   }
 
