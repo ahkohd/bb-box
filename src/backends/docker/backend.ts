@@ -17,7 +17,7 @@
 // - Every call that acts on a container inspects it first and acts only on
 //   one whose labels name this install and the box (018).
 
-import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, probeCodexSandboxBox, probeCodexSandboxOptional, probeCodexSandboxRequired, requireMatchingCodexSandbox, seccompFileBomProblem, spareSandboxSettingsCheck, throwIfSeccompBom, type CodexSandboxProfiles, type CodexSandboxRequiredResult } from "./codex-sandbox.ts";
+import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, CODEX_SANDBOX_TIMEOUT_FIX, probeCodexSandboxBox, probeCodexSandboxOptional, probeCodexSandboxRequired, requireMatchingCodexSandbox, seccompFileBomProblem, spareSandboxSettingsCheck, throwIfSeccompBom, type CodexSandboxBudgets, type CodexSandboxProfiles, type CodexSandboxRequiredResult } from "./codex-sandbox.ts";
 import { DockerSnapshotEngine, type RestorableSnapshot } from "./snapshot-engine.ts";
 import { dockerOffer, FORK_HOLD_MISSING, isBoxContainerName, restoredName, SNAPSHOT_LABEL } from "./snapshots.ts";
 import { doctorDockerImageStorage } from "./image-storage.ts";
@@ -212,6 +212,7 @@ export interface DockerBackendOptions {
   /** The longest an acquire may take, instead of the kind's. */
   readonly readyTimeoutMs?: number;
   readonly now?: () => number;
+  readonly sandboxBudgets?: CodexSandboxBudgets;
   /** Runs setup/docker/build.sh with `args`, for tests; bash by default. Resolves with its exit code. */
   readonly script?: (script: string, args: readonly string[], env: NodeJS.ProcessEnv, onLine: (line: string) => void, signal: AbortSignal) => Promise<number | null>;
   readonly keepOffBecause?: string;
@@ -2157,7 +2158,7 @@ export class DockerBackend implements Backend {
   }
 
   async doctor(signal?: AbortSignal): Promise<DoctorReport> {
-    const doctorStartedAt = Date.now();
+    const doctorStartedAt = this.#now();
     const doctorDeadlineMs = doctorDeadlineOf(signal) ?? (doctorStartedAt + 30_000);
     const checks: DoctorCheck[] = [];
     let sandboxPending: { readonly index: number; readonly profiles: CodexSandboxProfiles; readonly required: CodexSandboxRequiredResult } | null = null;
@@ -2385,17 +2386,26 @@ export class DockerBackend implements Backend {
             this.#cli,
             existingImages,
             profiles,
-            { installId: this.#context.installId, deadlineMs: doctorDeadlineMs },
+            {
+              installId: this.#context.installId,
+              deadlineMs: doctorDeadlineMs,
+              now: () => this.#now(),
+              budgets: this.#options.sandboxBudgets,
+            },
             signal,
           );
           if (required.failures.length) {
-            push(...CODEX_SANDBOX_CHECK, "fail", required.failures.join(" "), CODEX_SANDBOX_FIX);
+            push(
+              ...CODEX_SANDBOX_CHECK,
+              "fail",
+              required.details.join(" "),
+              required.timedOut ? CODEX_SANDBOX_TIMEOUT_FIX : CODEX_SANDBOX_FIX,
+            );
           } else if (!required.passed.length) {
             skip(...CODEX_SANDBOX_CHECK);
           } else {
             sandboxPending = { index: checks.length, profiles, required };
-            const requiredSummary = required.passed.map(({ image, isolated }) => `${image}: Network-isolated Bubblewrap: ${isolated}`).join(" ");
-            push(...CODEX_SANDBOX_CHECK, "ok", requiredSummary + " Neither CLI was run.");
+            push(...CODEX_SANDBOX_CHECK, "ok", required.details.join(" ") + " Neither CLI was run.");
           }
         }
       }
@@ -2456,7 +2466,13 @@ export class DockerBackend implements Backend {
         this.#cli,
         sandboxPending.required.passed,
         sandboxPending.profiles,
-        { installId: this.#context.installId, deadlineMs: doctorDeadlineMs, maxProbeMs: sandboxPending.required.maxProbeMs },
+        {
+          installId: this.#context.installId,
+          deadlineMs: doctorDeadlineMs,
+          maxProbeMs: sandboxPending.required.maxProbeMs,
+          now: () => this.#now(),
+          budgets: this.#options.sandboxBudgets,
+        },
         signal,
       );
       checks[sandboxPending.index] = {

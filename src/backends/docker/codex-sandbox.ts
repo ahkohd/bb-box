@@ -13,14 +13,27 @@ export interface PassedRequiredSandboxProbe {
   readonly isolated: string;
 }
 
+export interface CodexSandboxBudgets {
+  readonly requiredReserveMs?: number;
+  readonly requiredCleanupReserveMs?: number;
+  readonly optionalBudgetMs?: number;
+  readonly optionalFloorMs?: number;
+  readonly optionalCleanupMarginMs?: number;
+  readonly cleanupReserveMs?: number;
+}
+
 export interface CodexSandboxRequiredOptions {
   readonly installId: string;
   readonly deadlineMs: number;
+  readonly now?: () => number;
+  readonly budgets?: CodexSandboxBudgets;
 }
 
 export interface CodexSandboxRequiredResult {
   readonly passed: readonly PassedRequiredSandboxProbe[];
   readonly failures: readonly string[];
+  readonly details: readonly string[];
+  readonly timedOut: boolean;
   readonly maxProbeMs: number;
 }
 
@@ -28,6 +41,8 @@ export interface CodexSandboxOptionalOptions {
   readonly installId: string;
   readonly deadlineMs: number;
   readonly maxProbeMs: number;
+  readonly now?: () => number;
+  readonly budgets?: CodexSandboxBudgets;
 }
 
 export interface SeccompBomProblem {
@@ -39,20 +54,23 @@ export const CODEX_SANDBOX_CHECK = ["docker.codex-sandbox", "Nested Bubblewrap"]
 
 export const CODEX_SANDBOX_FIX = "See setup/docker/README.md: check the seccomp file where the Docker CLI runs and the enforcing AppArmor profile and user namespace policy on the Docker host.";
 
+export const CODEX_SANDBOX_TIMEOUT_FIX = "Check whether the Docker connection is slow or Bubblewrap hangs in the image, as well as the seccomp file where the Docker CLI runs and the enforcing AppArmor profile and user namespace policy on the Docker host (see setup/docker/README.md).";
+
 const UTF8_BOM = "\uFEFF";
 const REQUIRED_PROBE_TIMEOUT_MS = 30_000;
-const REQUIRED_DOCTOR_BUDGET_MS = 10_000;
 const REQUIRED_DOCTOR_RESERVE_MS = 5_000;
 const REQUIRED_CLEANUP_RESERVE_MS = 2_500;
 const MIN_REQUIRED_PROBE_MS = 250;
 const OPTIONAL_PROBE_TIMEOUT_MS = 10_000;
 const OPTIONAL_PROBES_BUDGET_MS = 10_000;
+const OPTIONAL_PROBE_FLOOR_MS = 3_000;
 const MIN_OPTIONAL_PROBE_MS = 250;
 const CLEANUP_RESERVE_MS = 1_500;
 const CLEANUP_DOCKER_CALLS = 2;
 const CLEANUP_MARGIN_MS = 500;
 const OPTIONAL_CLEANUP_MARGIN_MS = 1_000;
 const OPTIONAL_TRIAL_HEADROOM = 1.1;
+const REQUIRED_DOCTOR_TIMEOUT_DETAIL = "The Bubblewrap check did not finish within doctor's time limit.";
 
 export function codexSandboxArgs(profiles: CodexSandboxProfiles | null): readonly string[] {
   return profiles ? ["--security-opt", `seccomp=${profiles.seccomp}`, "--security-opt", `apparmor=${profiles.apparmor}`] : [];
@@ -141,44 +159,64 @@ async function readRequestedSeccomp(cli: DockerCli, path: string, signal?: Abort
   return { ok: true, policy };
 }
 
-export async function sandboxProfileProblem(
-  cli: DockerCli, container: ContainerInfo, requested: CodexSandboxProfiles | null, signal?: AbortSignal,
-): Promise<string | null> {
+type SandboxProfileComparison =
+  | { readonly matches: true }
+  | { readonly matches: false; readonly agentProblem: string; readonly releaseReason?: string };
+
+async function compareSandboxProfiles(
+  cli: DockerCli,
+  container: ContainerInfo,
+  requested: CodexSandboxProfiles | null,
+  signal?: AbortSignal,
+): Promise<SandboxProfileComparison> {
   const labelled = container.labels[LABELS.sandboxAppArmor] || null;
   if (labelled !== (requested?.apparmor ?? null)) {
-    return "The existing container was made without the configured sandbox profiles. The profiles are set when a container is created.";
+    return {
+      matches: false,
+      agentProblem: "The existing container was made without the configured sandbox profiles. The profiles are set when a container is created.",
+    };
   }
-  if (!requested) return null;
+  if (!requested) return { matches: true };
   const options = container.securityOptions;
   const seccomp = options?.find((option) => option.startsWith("seccomp="))?.slice("seccomp=".length);
   const applied = seccomp ? compactPolicy(seccomp) : null;
   if (container.privileged !== false || options?.length !== 2 || !options.includes(`apparmor=${requested.apparmor}`) || !applied) {
-    return "The existing container's sandbox profiles cannot be verified from Docker. The profiles are set when a container is created.";
+    return {
+      matches: false,
+      agentProblem: "The existing container's sandbox profiles cannot be verified from Docker. The profiles are set when a container is created.",
+    };
   }
 
   const desired = await readRequestedSeccomp(cli, requested.seccomp, signal);
-  if (!desired.ok) return desired.agentProblem;
-  if (applied !== desired.policy) {
-    return "The existing container uses a different seccomp policy. The profiles are set when a container is created.";
+  if (!desired.ok) {
+    return {
+      matches: false,
+      agentProblem: desired.agentProblem,
+      releaseReason: desired.releaseReason,
+    };
   }
-  return null;
+  if (applied !== desired.policy) {
+    return {
+      matches: false,
+      agentProblem: "The existing container uses a different seccomp policy. The profiles are set when a container is created.",
+    };
+  }
+  return { matches: true };
+}
+
+export async function sandboxProfileProblem(
+  cli: DockerCli, container: ContainerInfo, requested: CodexSandboxProfiles | null, signal?: AbortSignal,
+): Promise<string | null> {
+  const comparison = await compareSandboxProfiles(cli, container, requested, signal);
+  return comparison.matches ? null : comparison.agentProblem;
 }
 
 export async function spareSandboxSettingsCheck(
   cli: DockerCli, container: ContainerInfo, requested: CodexSandboxProfiles | null, signal?: AbortSignal,
 ): Promise<SpareSettingsCheck> {
-  const labelled = container.labels[LABELS.sandboxAppArmor] || null;
-  if (labelled !== (requested?.apparmor ?? null)) return { is: "mismatch" };
-  if (!requested) return { is: "matches" };
-  const options = container.securityOptions;
-  const seccomp = options?.find((option) => option.startsWith("seccomp="))?.slice("seccomp=".length);
-  const applied = seccomp ? compactPolicy(seccomp) : null;
-  if (container.privileged !== false || options?.length !== 2 || !options.includes(`apparmor=${requested.apparmor}`) || !applied) {
-    return { is: "mismatch" };
-  }
-  const desired = await readRequestedSeccomp(cli, requested.seccomp, signal);
-  if (!desired.ok) return { is: "mismatch", reason: desired.releaseReason };
-  return applied === desired.policy ? { is: "matches" } : { is: "mismatch" };
+  const comparison = await compareSandboxProfiles(cli, container, requested, signal);
+  if (comparison.matches) return { is: "matches" };
+  return comparison.releaseReason ? { is: "mismatch", reason: comparison.releaseReason } : { is: "mismatch" };
 }
 
 const FRESH_PROC = "Ran with fresh procfs.";
@@ -263,13 +301,25 @@ function isTimeoutAbort(signal?: AbortSignal): boolean {
   return !!signal?.aborted && signal.reason instanceof Error && signal.reason.name === "TimeoutError";
 }
 
+class ProbeTimeoutError extends AudienceError {
+  constructor(human: string, agent: string) {
+    super(human, agent);
+  }
+}
+
 type ProbeCleanup = {
   readonly name: string;
   readonly installId: string;
   readonly waitUntilMs?: number;
+  readonly now: () => number;
 };
 
-async function waitForProbeCleanup(removing: Promise<void>, waitUntilMs: number | undefined, signal?: AbortSignal): Promise<void> {
+async function waitForProbeCleanup(
+  removing: Promise<void>,
+  waitUntilMs: number | undefined,
+  now: () => number,
+  signal?: AbortSignal,
+): Promise<void> {
   if (isTimeoutAbort(signal)) {
     void removing;
     return;
@@ -278,7 +328,7 @@ async function waitForProbeCleanup(removing: Promise<void>, waitUntilMs: number 
     await removing;
     return;
   }
-  const remainingMs = waitUntilMs - Date.now();
+  const remainingMs = waitUntilMs - now();
   if (remainingMs <= 0) {
     void removing;
     return;
@@ -319,18 +369,19 @@ async function probe(
     result = await cli.run([...args, "-c", PROBE, "bbbox-codex-sandbox", profile, mode], { timeoutMs, signal });
   } catch (error) {
     if (cleanup) {
-      await waitForProbeCleanup(removeProbeContainer(cli, cleanup.name, cleanup.installId), cleanup.waitUntilMs, signal);
+      await waitForProbeCleanup(removeProbeContainer(cli, cleanup.name, cleanup.installId), cleanup.waitUntilMs, cleanup.now, signal);
     }
     throw error;
   }
   if (result.timedOut && cleanup) {
-    await waitForProbeCleanup(removeProbeContainer(cli, cleanup.name, cleanup.installId), cleanup.waitUntilMs, signal);
+    await waitForProbeCleanup(removeProbeContainer(cli, cleanup.name, cleanup.installId), cleanup.waitUntilMs, cleanup.now, signal);
   }
   if (result.exitCode !== 0 || result.timedOut) {
     const reason = result.stdoutTruncated ? undefined : /^Bubblewrap failure: ([^\r\n]+)$/.exec(result.stdout.trim())?.[1];
     const agent = result.timedOut ? "The Bubblewrap check did not finish in time."
       : reason ?? "The required Bubblewrap check failed without reporting a reason.";
-    throw new AudienceError(cli.error("The Bubblewrap check", result).message, agent);
+    const human = cli.error("The Bubblewrap check", result).message;
+    throw result.timedOut ? new ProbeTimeoutError(human, agent) : new AudienceError(human, agent);
   }
   const [detail] = result.stdout.trim().split("\n", 1);
   if (!result.stdoutTruncated && (mode === "claude" ? detail?.startsWith(CLAUDE_PREFIX) : detail === FRESH_PROC || detail === EXISTING_PROC)) {
@@ -339,11 +390,11 @@ async function probe(
   throw new Error("The Bubblewrap check ended without confirming that the sandbox started.");
 }
 
-function sliceOptionalTimeout(deadline: number, remainingProbes: number, minTrialMs: number, now: number): number {
+function sliceOptionalTimeout(deadline: number, remainingProbes: number, minTrialMs: number, floorMs: number, now: number): number {
   const remainingMs = deadline - now;
   if (remainingMs < minTrialMs) return 0;
   const share = Math.floor(remainingMs / Math.max(1, remainingProbes));
-  return Math.min(OPTIONAL_PROBE_TIMEOUT_MS, remainingMs, Math.max(minTrialMs, share));
+  return Math.min(OPTIONAL_PROBE_TIMEOUT_MS, remainingMs, Math.max(minTrialMs, floorMs, share));
 }
 
 async function runImageProbe(
@@ -354,6 +405,7 @@ async function runImageProbe(
   mode: ProbeMode,
   timeoutMs: number,
   cleanupWaitUntilMs: number,
+  now: () => number,
   signal?: AbortSignal,
 ): Promise<string> {
   const name = `bbbox-sandbox-probe-${randomBytes(6).toString("hex")}`;
@@ -366,13 +418,13 @@ async function runImageProbe(
     "--user", BOX_USER, "--entrypoint", "/bin/sh",
     ...codexSandboxArgs(profiles), image,
   ];
-  return probe(cli, args, profiles.apparmor, mode, timeoutMs, signal, { name, installId, waitUntilMs: cleanupWaitUntilMs });
+  return probe(cli, args, profiles.apparmor, mode, timeoutMs, signal, { name, installId, waitUntilMs: cleanupWaitUntilMs, now });
 }
 
-function sliceRequiredTimeout(deadline: number, remainingImages: number, now: number): number {
+function sliceRequiredTimeout(deadline: number, now: number): number {
   const remainingMs = deadline - now;
   if (remainingMs < MIN_REQUIRED_PROBE_MS) return 0;
-  return Math.min(REQUIRED_PROBE_TIMEOUT_MS, Math.floor(remainingMs / Math.max(1, remainingImages)));
+  return Math.min(REQUIRED_PROBE_TIMEOUT_MS, remainingMs);
 }
 
 export async function probeCodexSandboxRequired(
@@ -382,36 +434,48 @@ export async function probeCodexSandboxRequired(
   options: CodexSandboxRequiredOptions,
   signal?: AbortSignal,
 ): Promise<CodexSandboxRequiredResult> {
+  const now = options.now ?? (() => Date.now());
+  const requiredReserveMs = options.budgets?.requiredReserveMs ?? REQUIRED_DOCTOR_RESERVE_MS;
+  const requiredCleanupReserveMs = options.budgets?.requiredCleanupReserveMs ?? REQUIRED_CLEANUP_RESERVE_MS;
   const failures: string[] = [];
   const passed: PassedRequiredSandboxProbe[] = [];
-  const requiredDeadline = Math.min(Date.now() + REQUIRED_DOCTOR_BUDGET_MS, options.deadlineMs - REQUIRED_DOCTOR_RESERVE_MS);
-  const cleanupWaitUntilMs = options.deadlineMs - REQUIRED_CLEANUP_RESERVE_MS;
-  let remainingImages = images.length;
+  const details: string[] = [];
+  const requiredDeadline = options.deadlineMs - requiredReserveMs;
+  const cleanupWaitUntilMs = options.deadlineMs - requiredCleanupReserveMs;
   let maxProbeMs = 0;
+  let timedOut = false;
   let budgetExhausted = isTimeoutAbort(signal);
   for (const image of images) {
-    const sliceMs = budgetExhausted ? 0 : sliceRequiredTimeout(requiredDeadline, remainingImages, Date.now());
-    remainingImages--;
+    const sliceMs = budgetExhausted ? 0 : sliceRequiredTimeout(requiredDeadline, now());
     if (sliceMs === 0) {
-      failures.push(`${image}: The Bubblewrap check did not finish in time.`);
+      timedOut = true;
+      const entry = `${image}: ${REQUIRED_DOCTOR_TIMEOUT_DETAIL}`;
+      failures.push(entry);
+      details.push(entry);
       continue;
     }
-    const started = Date.now();
+    const started = now();
     try {
-      const isolated = await runImageProbe(cli, image, profiles, options.installId, "box", sliceMs, cleanupWaitUntilMs, signal);
-      maxProbeMs = Math.max(maxProbeMs, Date.now() - started);
+      const isolated = await runImageProbe(cli, image, profiles, options.installId, "box", sliceMs, cleanupWaitUntilMs, now, signal);
+      maxProbeMs = Math.max(maxProbeMs, Math.max(0, now() - started));
       passed.push({ image, isolated });
+      details.push(`${image}: Network-isolated Bubblewrap: ${isolated}`);
     } catch (error) {
       if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
-      if (isTimeoutAbort(signal)) {
-        budgetExhausted = true;
-        failures.push(`${image}: The Bubblewrap check did not finish in time.`);
+      if (isTimeoutAbort(signal) || error instanceof ProbeTimeoutError) {
+        timedOut = true;
+        if (isTimeoutAbort(signal)) budgetExhausted = true;
+        const entry = `${image}: ${REQUIRED_DOCTOR_TIMEOUT_DETAIL}`;
+        failures.push(entry);
+        details.push(entry);
       } else {
-        failures.push(`${image}: ${error instanceof Error ? error.message : String(error)}`);
+        const entry = `${image}: ${error instanceof Error ? error.message : String(error)}`;
+        failures.push(entry);
+        details.push(entry);
       }
     }
   }
-  return { passed, failures, maxProbeMs };
+  return { passed, failures, details, timedOut, maxProbeMs };
 }
 
 export async function probeCodexSandboxOptional(
@@ -421,22 +485,27 @@ export async function probeCodexSandboxOptional(
   options: CodexSandboxOptionalOptions,
   signal?: AbortSignal,
 ): Promise<readonly string[]> {
-  const cleanupReserveMs = Math.max(CLEANUP_RESERVE_MS, options.maxProbeMs * CLEANUP_DOCKER_CALLS + CLEANUP_MARGIN_MS);
+  const now = options.now ?? (() => Date.now());
+  const optionalBudgetMs = options.budgets?.optionalBudgetMs ?? OPTIONAL_PROBES_BUDGET_MS;
+  const optionalFloorMs = options.budgets?.optionalFloorMs ?? OPTIONAL_PROBE_FLOOR_MS;
+  const cleanupReserveBaseMs = options.budgets?.cleanupReserveMs ?? CLEANUP_RESERVE_MS;
+  const optionalCleanupMarginMs = options.budgets?.optionalCleanupMarginMs ?? OPTIONAL_CLEANUP_MARGIN_MS;
+  const cleanupReserveMs = Math.max(cleanupReserveBaseMs, options.maxProbeMs * CLEANUP_DOCKER_CALLS + CLEANUP_MARGIN_MS);
   const minTrialMs = Math.max(MIN_OPTIONAL_PROBE_MS, Math.ceil(options.maxProbeMs * OPTIONAL_TRIAL_HEADROOM));
-  const optionalDeadline = Math.min(Date.now() + OPTIONAL_PROBES_BUDGET_MS, options.deadlineMs - cleanupReserveMs);
-  const cleanupWaitUntilMs = options.deadlineMs - OPTIONAL_CLEANUP_MARGIN_MS;
+  const optionalDeadline = Math.min(now() + optionalBudgetMs, options.deadlineMs - cleanupReserveMs);
+  const cleanupWaitUntilMs = options.deadlineMs - optionalCleanupMarginMs;
   let remainingProbes = passed.length * 2;
   let budgetExhausted = isTimeoutAbort(signal);
   const details: string[] = [];
   for (const { image, isolated } of passed) {
-    const claudeTimeout = budgetExhausted ? 0 : sliceOptionalTimeout(optionalDeadline, remainingProbes, minTrialMs, Date.now());
+    const claudeTimeout = budgetExhausted ? 0 : sliceOptionalTimeout(optionalDeadline, remainingProbes, minTrialMs, optionalFloorMs, now());
     remainingProbes--;
     let claude: string;
     if (claudeTimeout === 0) {
       claude = `${CLAUDE_PREFIX}skipped after the optional checks reached their time limit.`;
     } else {
       try {
-        claude = await runImageProbe(cli, image, profiles, options.installId, "claude", claudeTimeout, cleanupWaitUntilMs, signal);
+        claude = await runImageProbe(cli, image, profiles, options.installId, "claude", claudeTimeout, cleanupWaitUntilMs, now, signal);
       } catch (error) {
         if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
         if (isTimeoutAbort(signal)) {
@@ -448,14 +517,14 @@ export async function probeCodexSandboxOptional(
       }
     }
 
-    const sharedTimeout = budgetExhausted ? 0 : sliceOptionalTimeout(optionalDeadline, remainingProbes, minTrialMs, Date.now());
+    const sharedTimeout = budgetExhausted ? 0 : sliceOptionalTimeout(optionalDeadline, remainingProbes, minTrialMs, optionalFloorMs, now());
     remainingProbes--;
     let shared: string;
     if (sharedTimeout === 0) {
       shared = "Skipped after the optional checks reached their time limit.";
     } else {
       try {
-        shared = await runImageProbe(cli, image, profiles, options.installId, "shared", sharedTimeout, cleanupWaitUntilMs, signal);
+        shared = await runImageProbe(cli, image, profiles, options.installId, "shared", sharedTimeout, cleanupWaitUntilMs, now, signal);
       } catch (error) {
         if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
         if (isTimeoutAbort(signal)) {
