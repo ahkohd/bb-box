@@ -633,6 +633,60 @@ test("boundedDoctor preserves completed required results on a slow Docker connec
   assert.deepEqual(fake.containers(), []);
 });
 
+test("boundedDoctor preserves completed required results when timed-out optional probe cleanup outruns the deadline", async () => {
+  const { fake, path } = setup({ sandboxHangMode: "claude" });
+  let releaseCleanup!: () => void;
+  const cleanupGate = new Promise<void>((resolve) => {
+    releaseCleanup = resolve;
+  });
+  let finishRemoval!: () => void;
+  const removalDone = new Promise<void>((resolve) => {
+    finishRemoval = resolve;
+  });
+  let probeName: string | null = null;
+  let probeId: string | null = null;
+
+  class SlowCleanupCli extends DockerCli {
+    override async run(args: readonly string[], options: RunOptions = {}): Promise<DockerResult> {
+      const inspected = args[0] === "container" && args[1] === "inspect"
+        ? args.find((arg) => arg.startsWith("bbbox-sandbox-probe-"))
+        : undefined;
+      if (inspected) {
+        probeName = inspected;
+        probeId = fake.inspect(inspected).Id;
+        await cleanupGate;
+      }
+      const result = await super.run(args, options);
+      if (args[0] === "container" && args[1] === "rm") finishRemoval();
+      return result;
+    }
+  }
+
+  const backend = new DockerBackend(
+    dockerConfig({ privileged: false, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: new SlowCleanupCli(null, fake.binary), readyTimeoutMs: 2_000 },
+  );
+  try {
+    const report = await boundedDoctor((bounded) => backend.doctor(bounded), 8_000);
+    assert.equal(report.ok, true, JSON.stringify(report.checks));
+    assert.doesNotMatch(JSON.stringify(report.checks), /The checks took longer than/);
+    const check = report.checks.find((entry) => entry.id === CHECK);
+    assert.equal(check?.status, "ok");
+    for (const image of ["bbbox/linux:1", "bbbox/linux-desktop:1", "bbbox/linux-desktop-wayland:1"]) {
+      assert.match(check.detail, new RegExp(`${image.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: Network-isolated Bubblewrap: Ran with fresh procfs\\.`));
+    }
+    assert.match(check.detail, /Claude Code: The Bubblewrap check did not finish in time\./);
+    assert.ok(report.checks.some((entry) => entry.id === "docker.snapshots"));
+    assert.ok(probeName && fake.containers().includes(probeName));
+  } finally {
+    releaseCleanup();
+  }
+  await removalDone;
+  assert.deepEqual(fake.containers(), []);
+  assert.ok(probeId && fake.calls().some((args) => args[0] === "container" && args[1] === "rm" && args[2] === "--force" && args[3] === probeId));
+});
+
 for (const imageSet of [
   { name: "one image", extra: BACKEND_FIELDS, expected: ["bbbox/linux:1"] },
   { name: "three images", extra: { privileged: false }, expected: ["bbbox/linux:1", "bbbox/linux-desktop:1", "bbbox/linux-desktop-wayland:1"] },
