@@ -239,8 +239,9 @@ the backend's `fields`, for example:
 }
 ```
 
-The seccomp file must be readable where the Docker CLI runs: on BB's
-server, including for remote Docker contexts, SSH and BB relays, or
+The seccomp file must be plain UTF-8 JSON without a byte order mark
+(BOM), which Docker rejects, and readable where the Docker CLI runs: on
+BB's server, including for remote Docker contexts, SSH and BB relays, or
 inside the selected distribution for a direct `wsl://` backend. The
 AppArmor profile must already be loaded in enforce mode on the daemon's
 Linux host. That host must allow unprivileged user namespaces under the
@@ -254,8 +255,12 @@ profiles. An interrupted acquire reuses a container only when Docker's
 recorded security options match the requested AppArmor name and seccomp
 JSON (ignoring whitespace between tokens). BB Box applies the same
 comparison before claiming a spare, including a project's image spare.
-It replaces incompatible or unverifiable spares. BB Box cannot compare
-the contents of the loaded AppArmor policy.
+It replaces incompatible or unverifiable spares, and keeps spares when
+the Docker daemon is temporarily unreachable so an outage does not drop
+them. Selecting an enrolled spare directly from BB's machine picker
+keeps its existing container policy; acquiring a box through BB Box
+checks the policy before claiming a spare. BB Box cannot compare the
+contents of the loaded AppArmor policy.
 
 The required probe checks AppArmor enforcement, seccomp filter mode, and
 Bubblewrap with user, IPC, PID and network namespaces and a read-only
@@ -263,18 +268,17 @@ root. It retries without fresh procfs only after a recognised procfs mount
 denial. The retry keeps the namespaces and Docker profiles, but the
 existing procfs can show the outer container's processes.
 
-After the required trial passes, Doctor runs an informational trial
-without `--unshare-net` in a separate offline container with the same
-profiles. It reports both network variants and whether each used fresh
-or existing procfs. A shared-network failure does not fail the required
-check. The trial
-models BB's Codex **Accept Edits** mode (`workspace-write` with
-`networkAccess: true`). Sandboxed commands in that mode share the box's
-network and can reach what the box can reach. The filesystem sandbox
-still applies. The trial itself runs with Docker networking disabled and
-does not test connectivity.
-
-Doctor also reports optional Claude Code Bash and `socat` trials. It
+After the required trial passes, Doctor runs optional Claude Code Bash
+and `socat` trials and an optional shared-network trial without
+`--unshare-net`, each in its own labelled offline container with its own
+timeout. A failure or timeout in an optional trial does not fail the
+required check, and Doctor removes any timed-out probe container by ID.
+Doctor reports both network variants and whether each used fresh or
+existing procfs. The shared-network trial models BB's Codex **Accept
+Edits** mode (`workspace-write` with `networkAccess: true`). Sandboxed
+commands in that mode share the box's network and can reach what the box
+can reach. The filesystem sandbox still applies. The trial itself runs
+with Docker networking disabled and does not test connectivity. Doctor
 does not run either CLI, Claude's seccomp helper or its network proxy.
 BB Box does not change agent settings or weaken Docker's security
 options to make any probe pass.

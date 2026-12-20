@@ -20,16 +20,23 @@ profile loaded on its host. The BB relay carries the API, not the path
 host policy nor supplies a relaxed policy. Operators review profiles for
 their engine, kernel and Bubblewrap version.
 
-Standard images include Bubblewrap and socat. Doctor probes the configured
-images offline. The box lifecycle checks the required namespaces and mounts
-under the requested Docker policies before use. After a known fresh procfs
-denial, the probe may retry with existing procfs, keeping the namespaces
-and read-only root. Claude-specific trials give information in doctor only.
+Standard images include Bubblewrap and socat. Doctor refuses a UTF-8 BOM
+in the seccomp file with a plain message because Docker rejects it, and
+probes the configured images offline in labelled containers, removing any
+timed-out probe by ID. The box lifecycle checks the required namespaces
+and mounts under the requested Docker policies before use. After a known
+fresh procfs denial, the probe may retry with existing procfs, keeping
+the namespaces and read-only root. Optional Claude Code and
+shared-network trials run in separate containers with their own timeouts
+and give information in doctor only.
 
 Snapshots hold neither policy. A restore or fork uses current settings.
-Existing boxes keep their profiles. Interrupted acquire checks the
-recorded Docker security options against the requested AppArmor name and
-seccomp JSON on the CLI filesystem before reuse.
+Existing boxes keep their profiles. Interrupted acquire and spare claims
+check the recorded Docker security options against the requested AppArmor
+name and seccomp JSON on the CLI filesystem before reuse. When both
+sandbox fields are unset, spare checks skip extra inspection; when the
+daemon is temporarily unreachable, upkeep keeps ready spares and claims
+skip them as unchecked rather than mismatched.
 
 ## Consequences
 
