@@ -71,6 +71,7 @@ const CLEANUP_MARGIN_MS = 500;
 const OPTIONAL_CLEANUP_MARGIN_MS = 1_000;
 const OPTIONAL_TRIAL_HEADROOM = 1.1;
 const REQUIRED_DOCTOR_TIMEOUT_DETAIL = "The Bubblewrap check did not finish within doctor's time limit.";
+const REQUIRED_DOCTOR_SKIPPED_DETAIL = "The Bubblewrap check did not run before doctor's time limit.";
 
 export function codexSandboxArgs(profiles: CodexSandboxProfiles | null): readonly string[] {
   return profiles ? ["--security-opt", `seccomp=${profiles.seccomp}`, "--security-opt", `apparmor=${profiles.apparmor}`] : [];
@@ -421,10 +422,11 @@ async function runImageProbe(
   return probe(cli, args, profiles.apparmor, mode, timeoutMs, signal, { name, installId, waitUntilMs: cleanupWaitUntilMs, now });
 }
 
-function sliceRequiredTimeout(deadline: number, now: number): number {
+function sliceRequiredTimeout(deadline: number, remainingImages: number, now: number): number {
   const remainingMs = deadline - now;
-  if (remainingMs < MIN_REQUIRED_PROBE_MS) return 0;
-  return Math.min(REQUIRED_PROBE_TIMEOUT_MS, remainingMs);
+  const share = Math.floor(remainingMs / Math.max(1, remainingImages));
+  if (share < MIN_REQUIRED_PROBE_MS) return 0;
+  return Math.min(REQUIRED_PROBE_TIMEOUT_MS, share);
 }
 
 export async function probeCodexSandboxRequired(
@@ -442,14 +444,16 @@ export async function probeCodexSandboxRequired(
   const details: string[] = [];
   const requiredDeadline = options.deadlineMs - requiredReserveMs;
   const cleanupWaitUntilMs = options.deadlineMs - requiredCleanupReserveMs;
+  let remainingImages = images.length;
   let maxProbeMs = 0;
   let timedOut = false;
   let budgetExhausted = isTimeoutAbort(signal);
   for (const image of images) {
-    const sliceMs = budgetExhausted ? 0 : sliceRequiredTimeout(requiredDeadline, now());
+    const sliceMs = budgetExhausted ? 0 : sliceRequiredTimeout(requiredDeadline, remainingImages, now());
+    remainingImages--;
     if (sliceMs === 0) {
       timedOut = true;
-      const entry = `${image}: ${REQUIRED_DOCTOR_TIMEOUT_DETAIL}`;
+      const entry = `${image}: ${REQUIRED_DOCTOR_SKIPPED_DETAIL}`;
       failures.push(entry);
       details.push(entry);
       continue;
