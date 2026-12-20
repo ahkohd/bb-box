@@ -633,6 +633,32 @@ test("boundedDoctor preserves completed required results on a slow Docker connec
   assert.deepEqual(fake.containers(), []);
 });
 
+for (const imageSet of [
+  { name: "one image", extra: BACKEND_FIELDS, expected: ["bbbox/linux:1"] },
+  { name: "three images", extra: { privileged: false }, expected: ["bbbox/linux:1", "bbbox/linux-desktop:1", "bbbox/linux-desktop-wayland:1"] },
+] as const) {
+  test(`boundedDoctor keeps all checks and reports Nested Bubblewrap timeout when a required probe hangs (${imageSet.name})`, async () => {
+    const { fake, path } = setup({ sandboxHangMode: "box" });
+    const backend = new DockerBackend(
+      dockerConfig({ ...imageSet.extra, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+      testContext(),
+      { binary: fake.binary, readyTimeoutMs: 2_000 },
+    );
+    const report = await boundedDoctor((bounded) => backend.doctor(bounded), 30_000);
+    assert.equal(report.ok, false);
+    assert.doesNotMatch(JSON.stringify(report.checks), /The checks took longer than 30 s\./);
+    const check = report.checks.find((entry) => entry.id === CHECK);
+    assert.equal(check?.status, "fail");
+    for (const image of imageSet.expected) {
+      assert.match(check.detail, new RegExp(`${image.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: The Bubblewrap check did not finish in time\\.`));
+    }
+    assert.ok(report.checks.some((entry) => entry.id === "docker.cli" && entry.status === "ok"));
+    assert.ok(report.checks.some((entry) => entry.id === "docker.daemon" && entry.status === "ok"));
+    assert.ok(report.checks.some((entry) => entry.id === "docker.snapshots"));
+    assert.deepEqual(fake.containers(), []);
+  });
+}
+
 test("doctor and recovery refuse a UTF-8 BOM in the seccomp file with a plain message", async () => {
   const { fake, make, path } = setup();
   const backend = make();

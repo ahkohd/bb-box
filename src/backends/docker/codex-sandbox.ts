@@ -13,6 +13,11 @@ export interface PassedRequiredSandboxProbe {
   readonly isolated: string;
 }
 
+export interface CodexSandboxRequiredOptions {
+  readonly installId: string;
+  readonly deadlineMs: number;
+}
+
 export interface CodexSandboxRequiredResult {
   readonly passed: readonly PassedRequiredSandboxProbe[];
   readonly failures: readonly string[];
@@ -36,6 +41,9 @@ export const CODEX_SANDBOX_FIX = "See setup/docker/README.md: check the seccomp 
 
 const UTF8_BOM = "\uFEFF";
 const REQUIRED_PROBE_TIMEOUT_MS = 30_000;
+const REQUIRED_DOCTOR_BUDGET_MS = 10_000;
+const REQUIRED_DOCTOR_RESERVE_MS = 5_000;
+const MIN_REQUIRED_PROBE_MS = 250;
 const OPTIONAL_PROBE_TIMEOUT_MS = 10_000;
 const OPTIONAL_PROBES_BUDGET_MS = 10_000;
 const MIN_OPTIONAL_PROBE_MS = 250;
@@ -308,25 +316,45 @@ async function runImageProbe(
   return probe(cli, args, profiles.apparmor, mode, timeoutMs, signal, { name, installId });
 }
 
+function sliceRequiredTimeout(deadline: number, remainingImages: number, now: number): number {
+  const remainingMs = deadline - now;
+  if (remainingMs < MIN_REQUIRED_PROBE_MS) return 0;
+  return Math.min(REQUIRED_PROBE_TIMEOUT_MS, Math.floor(remainingMs / Math.max(1, remainingImages)));
+}
+
 export async function probeCodexSandboxRequired(
   cli: DockerCli,
   images: readonly string[],
   profiles: CodexSandboxProfiles,
-  installId: string,
+  options: CodexSandboxRequiredOptions,
   signal?: AbortSignal,
 ): Promise<CodexSandboxRequiredResult> {
   const failures: string[] = [];
   const passed: PassedRequiredSandboxProbe[] = [];
+  const requiredDeadline = Math.min(Date.now() + REQUIRED_DOCTOR_BUDGET_MS, options.deadlineMs - REQUIRED_DOCTOR_RESERVE_MS);
+  let remainingImages = images.length;
   let maxProbeMs = 0;
+  let budgetExhausted = isTimeoutAbort(signal);
   for (const image of images) {
+    const sliceMs = budgetExhausted ? 0 : sliceRequiredTimeout(requiredDeadline, remainingImages, Date.now());
+    remainingImages--;
+    if (sliceMs === 0) {
+      failures.push(`${image}: The Bubblewrap check did not finish in time.`);
+      continue;
+    }
     const started = Date.now();
     try {
-      const isolated = await runImageProbe(cli, image, profiles, installId, "box", REQUIRED_PROBE_TIMEOUT_MS, signal);
+      const isolated = await runImageProbe(cli, image, profiles, options.installId, "box", sliceMs, signal);
       maxProbeMs = Math.max(maxProbeMs, Date.now() - started);
       passed.push({ image, isolated });
     } catch (error) {
-      if (signal?.aborted) throw error;
-      failures.push(`${image}: ${error instanceof Error ? error.message : String(error)}`);
+      if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+      if (isTimeoutAbort(signal)) {
+        budgetExhausted = true;
+        failures.push(`${image}: The Bubblewrap check did not finish in time.`);
+      } else {
+        failures.push(`${image}: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
   }
   return { passed, failures, maxProbeMs };

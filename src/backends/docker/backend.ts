@@ -2377,7 +2377,13 @@ export class DockerBackend implements Backend {
         } else if (!existingImages.length) {
           skip(...CODEX_SANDBOX_CHECK);
         } else {
-          const required = await probeCodexSandboxRequired(this.#cli, existingImages, profiles, this.#context.installId, signal);
+          const required = await probeCodexSandboxRequired(
+            this.#cli,
+            existingImages,
+            profiles,
+            { installId: this.#context.installId, deadlineMs: doctorDeadlineMs },
+            signal,
+          );
           if (required.failures.length) {
             push(...CODEX_SANDBOX_CHECK, "fail", required.failures.join(" "), CODEX_SANDBOX_FIX);
           } else if (!required.passed.length) {
