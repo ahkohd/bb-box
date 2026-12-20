@@ -215,7 +215,7 @@ for (const optedIn of [false, true]) {
         active: () => [backend],
         kinds: () => backend.kinds().map((kind) => ({ kind, backend })),
       },
-      general: async () => ({ perThreadLimit: null, enrol: false, sizes: {}, spares: { linux: 1 } }) as GeneralConfig,
+      general: async () => ({ perThreadLimit: null, enrol: false, defaultKind: "linux", sizes: {}, spares: { linux: 1 } }),
       notify: () => {},
       thread: async () => ({ state: "live", said: "live" }),
       log: (line) => logs.push(line),
