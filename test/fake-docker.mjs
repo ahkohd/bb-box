@@ -275,7 +275,24 @@ function securityOptions(rest, subcommand = "create") {
   });
 }
 
-function sandboxProbe([, script, marker, profile, mode], options) {
+function sandboxProbe([, script, marker, profile, mode], options, runMeta = null) {
+  let probeName = null;
+  if (runMeta?.name) {
+    probeName = runMeta.name;
+    mkdirSync(dir(probeName), { recursive: true });
+    save({
+      Id: randomBytes(32).toString("hex"),
+      Name: `/${probeName}`,
+      Image: runMeta.image,
+      Config: { Labels: runMeta.labels, Env: [] },
+      State: { Status: "running", Running: true, ExitCode: 0 },
+      HostConfig: { AutoRemove: runMeta.autoRemove, Privileged: false, NanoCpus: 0, Memory: 0, CpusetCpus: "", SecurityOpt: options },
+      NetworkSettings: { Networks: {} },
+    });
+  }
+  if (host.sandboxHangMode === mode) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
+  }
   const bin = join(root, "sandbox-bin");
   mkdirSync(bin, { recursive: true });
   const shim = (name, body) => writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
@@ -323,6 +340,7 @@ function sandboxProbe([, script, marker, profile, mode], options) {
     },
     encoding: "utf8",
   });
+  if (probeName && runMeta?.autoRemove) rmSync(dir(probeName), { recursive: true, force: true });
   if (!host.sandboxDropsOutput) process.stdout.write(result.stdout);
   if (result.status !== 0) fail(result.stderr.trim(), result.status ?? 1);
 }
@@ -378,7 +396,17 @@ function run(rest) {
     return;
   }
   if (!(image in read("images.json", {}))) fail(`Unable to find image '${image}' locally\ndocker: Error response from daemon: No such image: ${image}`, 125);
-  if (command.at(-3) === "bbbox-codex-sandbox") return sandboxProbe(command.slice(-5), securityOptions(rest.slice(0, at), "run"));
+  if (command.at(-3) === "bbbox-codex-sandbox") {
+    const flags = rest.slice(0, at);
+    const nameAt = flags.indexOf("--name");
+    const labels = Object.fromEntries(flags.flatMap((arg, i) => (flags[i - 1] === "--label" ? [arg.split(/=(.*)/s).slice(0, 2)] : [])));
+    return sandboxProbe(command.slice(-5), securityOptions(flags, "run"), {
+      name: nameAt >= 0 ? flags[nameAt + 1] : null,
+      image,
+      labels,
+      autoRemove: flags.includes("--rm"),
+    });
+  }
   if (command.includes("/usr/sbin/unix_chkpwd")) {
     if (host.apparmorRefusesSetgid) fail("/usr/sbin/unix_chkpwd: error while loading shared libraries: /usr/lib/x86_64-linux-gnu/libc.so.6: cannot apply additional memory protection after relocation: Permission denied", 127);
     return console.log("-1");
@@ -582,7 +610,7 @@ function container(command, rest) {
     case "create":
       return create(rest);
     case "run":
-      return run(rest.filter((arg) => arg !== "--rm"));
+      return run(rest);
     case "ls": {
       const filters = [];
       for (let i = 0; i < rest.length; i++) if (rest[i] === "--filter") filters.push(rest[++i].replace(/^label=/, ""));

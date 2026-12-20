@@ -70,6 +70,7 @@ export const LABELS = {
   image: "bbbox.image",
   fromSnapshot: "bbbox.from-snapshot",
   sandboxAppArmor: "bbbox.sandbox-apparmor",
+  sandboxProbe: "bbbox.sandbox-probe",
 } as const;
 
 export interface DockerInfo {

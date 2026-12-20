@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { AudienceError } from "../types.ts";
 import { LABELS, type ContainerInfo, type DockerCli } from "./cli.ts";
 import { BOX_USER } from "./transport.ts";
@@ -7,12 +8,42 @@ export interface CodexSandboxProfiles {
   readonly apparmor: string;
 }
 
+export interface CodexSandboxProbeOptions {
+  readonly installId: string;
+  readonly timeoutMs?: number;
+  readonly optionalTimeoutMs?: number;
+}
+
+export interface SeccompBomProblem {
+  readonly detail: string;
+  readonly fix: string;
+}
+
 export const CODEX_SANDBOX_CHECK = ["docker.codex-sandbox", "Nested Bubblewrap"] as const;
 
 export const CODEX_SANDBOX_FIX = "See setup/docker/README.md: check the seccomp file where the Docker CLI runs and the enforcing AppArmor profile and user namespace policy on the Docker host.";
 
+const UTF8_BOM = "\uFEFF";
+const REQUIRED_PROBE_TIMEOUT_MS = 30_000;
+const OPTIONAL_PROBE_TIMEOUT_MS = 10_000;
+
 export function codexSandboxArgs(profiles: CodexSandboxProfiles | null): readonly string[] {
   return profiles ? ["--security-opt", `seccomp=${profiles.seccomp}`, "--security-opt", `apparmor=${profiles.apparmor}`] : [];
+}
+
+export async function seccompFileBomProblem(cli: DockerCli, path: string, signal?: AbortSignal): Promise<SeccompBomProblem | null> {
+  let content: string | null;
+  try {
+    content = await cli.readClientFile(path, signal);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return null;
+  }
+  if (!content.startsWith(UTF8_BOM)) return null;
+  return {
+    detail: `The seccomp file ${path} starts with a UTF-8 byte order mark (BOM), which Docker rejects.`,
+    fix: "Save the seccomp JSON file as plain UTF-8 without a byte order mark, then run bb box doctor again.",
+  };
 }
 
 function compactPolicy(json: string): string | null {
@@ -53,13 +84,17 @@ export async function sandboxProfileProblem(
     return "The existing container's sandbox profiles cannot be verified from Docker. The profiles are set when a container is created.";
   }
 
-  let desired: string | null;
+  let raw: string | null;
   try {
-    desired = compactPolicy(await cli.readClientFile(requested.seccomp, signal));
+    raw = await cli.readClientFile(requested.seccomp, signal);
   } catch (error) {
     if (signal?.aborted) throw error;
-    desired = null;
+    raw = null;
   }
+  if (raw !== null && raw.startsWith(UTF8_BOM)) {
+    return "The configured seccomp file starts with a UTF-8 byte order mark (BOM), which Docker rejects.";
+  }
+  const desired = raw === null ? null : compactPolicy(raw);
   if (desired === null) {
     return "The existing container's seccomp policy cannot be checked against the configured file. The file is unreadable or is not a JSON profile where the Docker CLI runs.";
   }
@@ -71,6 +106,7 @@ export async function sandboxProfileProblem(
 
 const FRESH_PROC = "Ran with fresh procfs.";
 const EXISTING_PROC = "Ran with the container's existing procfs, which can show the outer container's processes.";
+const CLAUDE_PREFIX = "Claude Code: ";
 const PROC_MOUNT_FAILURES = ["/proc", "/newroot/proc"].flatMap((mount) =>
   ["Operation not permitted", "Permission denied", "Invalid argument"].map((reason) => `"Can't mount proc on ${mount}: ${reason}"`),
 ).join("|");
@@ -114,12 +150,7 @@ probe_mounts() {
     printf '%s\\n' "${EXISTING_PROC}"
   fi
 }
-if [ "$2" = shared ]; then
-  probe_mounts --unshare-ipc ""
-else
-  probe_mounts --unshare-ipc --unshare-net
-fi
-if [ "$2" = doctor ]; then
+if [ "$2" = claude ]; then
   if ! command -v socat >/dev/null; then
     echo "Claude Code: socat is missing."
   elif ! LC_ALL=C "$bwrap" --unshare-user --unshare-net --dev-bind / / -- socat -V >/dev/null 2>&1; then
@@ -131,11 +162,43 @@ if [ "$2" = doctor ]; then
   else
     echo "Claude Code: the Bash namespace or mount probe failed."
   fi
+elif [ "$2" = shared ]; then
+  probe_mounts --unshare-ipc ""
+else
+  probe_mounts --unshare-ipc --unshare-net
 fi
 `;
 
-async function probe(cli: DockerCli, args: readonly string[], profile: string, mode: "doctor" | "box" | "shared", signal?: AbortSignal): Promise<string> {
-  const result = await cli.run([...args, "-c", PROBE, "bbbox-codex-sandbox", profile, mode], { timeoutMs: mode === "shared" ? 10_000 : 30_000, signal });
+type ProbeMode = "box" | "claude" | "shared";
+
+async function removeProbeContainer(cli: DockerCli, name: string, installId: string): Promise<void> {
+  const found = await cli.inspectForRemoval(name).catch(() => null);
+  if (
+    !found ||
+    found.labels[LABELS.backend] !== "docker" ||
+    found.labels[LABELS.install] !== installId ||
+    found.labels[LABELS.sandboxProbe] !== installId
+  ) return;
+  await cli.run(["container", "rm", "--force", found.id], { timeoutMs: 30_000 }).catch(() => undefined);
+}
+
+async function probe(
+  cli: DockerCli,
+  args: readonly string[],
+  profile: string,
+  mode: ProbeMode,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  cleanup?: { readonly name: string; readonly installId: string },
+): Promise<string> {
+  let result;
+  try {
+    result = await cli.run([...args, "-c", PROBE, "bbbox-codex-sandbox", profile, mode], { timeoutMs, signal });
+  } catch (error) {
+    if (cleanup) await removeProbeContainer(cli, cleanup.name, cleanup.installId);
+    throw error;
+  }
+  if (result.timedOut && cleanup) await removeProbeContainer(cli, cleanup.name, cleanup.installId);
   if (result.exitCode !== 0 || result.timedOut) {
     const reason = result.stdoutTruncated ? undefined : /^Bubblewrap failure: ([^\r\n]+)$/.exec(result.stdout.trim())?.[1];
     const agent = result.timedOut ? "The Bubblewrap check did not finish in time."
@@ -143,28 +206,61 @@ async function probe(cli: DockerCli, args: readonly string[], profile: string, m
     throw new AudienceError(cli.error("The Bubblewrap check", result).message, agent);
   }
   const [detail] = result.stdout.trim().split("\n", 1);
-  if (!result.stdoutTruncated && (detail === FRESH_PROC || detail === EXISTING_PROC)) {
+  if (!result.stdoutTruncated && (mode === "claude" ? detail?.startsWith(CLAUDE_PREFIX) : detail === FRESH_PROC || detail === EXISTING_PROC)) {
     return result.stdout.trim().replaceAll("\n", " ");
   }
   throw new Error("The Bubblewrap check ended without confirming that the sandbox started.");
 }
 
-export async function probeCodexSandboxImage(cli: DockerCli, image: string, profiles: CodexSandboxProfiles, signal?: AbortSignal): Promise<string> {
+async function runImageProbe(
+  cli: DockerCli,
+  image: string,
+  profiles: CodexSandboxProfiles,
+  options: CodexSandboxProbeOptions,
+  mode: ProbeMode,
+  signal?: AbortSignal,
+): Promise<string> {
+  const name = `bbbox-sandbox-probe-${randomBytes(6).toString("hex")}`;
   const args = [
-    "container", "run", "--rm", "--pull", "never", "--network", "none", "--user", BOX_USER, "--entrypoint", "/bin/sh",
+    "container", "run", "--rm", "--pull", "never", "--network", "none",
+    "--name", name,
+    "--label", `${LABELS.backend}=docker`,
+    "--label", `${LABELS.install}=${options.installId}`,
+    "--label", `${LABELS.sandboxProbe}=${options.installId}`,
+    "--user", BOX_USER, "--entrypoint", "/bin/sh",
     ...codexSandboxArgs(profiles), image,
   ];
-  const isolated = await probe(cli, args, profiles.apparmor, "doctor", signal);
+  const timeoutMs = mode === "box"
+    ? (options.timeoutMs ?? REQUIRED_PROBE_TIMEOUT_MS)
+    : (options.optionalTimeoutMs ?? OPTIONAL_PROBE_TIMEOUT_MS);
+  return probe(cli, args, profiles.apparmor, mode, timeoutMs, signal, { name, installId: options.installId });
+}
+
+export async function probeCodexSandboxImage(
+  cli: DockerCli,
+  image: string,
+  profiles: CodexSandboxProfiles,
+  options: CodexSandboxProbeOptions,
+  signal?: AbortSignal,
+): Promise<string> {
+  const isolated = await runImageProbe(cli, image, profiles, options, "box", signal);
+  let claude: string;
+  try {
+    claude = await runImageProbe(cli, image, profiles, options, "claude", signal);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    claude = `${CLAUDE_PREFIX}${error instanceof Error ? error.message : String(error)}`;
+  }
   let shared: string;
   try {
-    shared = await probe(cli, args, profiles.apparmor, "shared", signal);
+    shared = await runImageProbe(cli, image, profiles, options, "shared", signal);
   } catch (error) {
     if (signal?.aborted) throw error;
     shared = "Unavailable. " + (error instanceof Error ? error.message : String(error));
   }
-  return "Network-isolated Bubblewrap: " + isolated + " Shared-network Bubblewrap: " + shared;
+  return "Network-isolated Bubblewrap: " + isolated + " " + claude + " Shared-network Bubblewrap: " + shared;
 }
 
 export async function probeCodexSandboxBox(cli: DockerCli, ref: string, profile: string, signal?: AbortSignal): Promise<void> {
-  await probe(cli, ["exec", "--user", BOX_USER, ref, "/bin/sh"], profile, "box", signal);
+  await probe(cli, ["exec", "--user", BOX_USER, ref, "/bin/sh"], profile, "box", REQUIRED_PROBE_TIMEOUT_MS, signal);
 }

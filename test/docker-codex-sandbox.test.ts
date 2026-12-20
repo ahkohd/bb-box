@@ -442,12 +442,19 @@ test("doctor tries the configured profiles as box, offline, and requires a confi
   assert.equal(result.status, "ok");
   assert.match(result.detail, /Network-isolated Bubblewrap: .*fresh procfs/);
   assert.match(result.detail, /Shared-network Bubblewrap: .*fresh procfs/);
-  const [probe, sharedProbe] = fake.calls().filter((args) => args.includes("bbbox-codex-sandbox"));
-  assert.ok(probe);
-  assert.deepEqual(sharedProbe, [...probe.slice(0, -1), "shared"]);
-  assert.deepEqual(probe.slice(0, 11), ["container", "run", "--rm", "--pull", "never", "--network", "none", "--user", "box", "--entrypoint", "/bin/sh"]);
-  assert.deepEqual(options(probe), [`seccomp=${path}`, `apparmor=${PROFILE}`]);
-  assertUnprivileged(probe);
+  const [probe, claudeProbe, sharedProbe] = fake.calls().filter((args) => args.includes("bbbox-codex-sandbox"));
+  assert.ok(probe && claudeProbe && sharedProbe);
+  assert.equal(probe.at(-1), "box");
+  assert.equal(claudeProbe.at(-1), "claude");
+  assert.equal(sharedProbe.at(-1), "shared");
+  for (const runArgs of [probe, claudeProbe, sharedProbe]) {
+    assert.deepEqual(runArgs.slice(0, 7), ["container", "run", "--rm", "--pull", "never", "--network", "none"]);
+    assert.match(runArgs[runArgs.indexOf("--name") + 1] ?? "", /^bbbox-sandbox-probe-[0-9a-f]{12}$/);
+    const labels = runArgs.flatMap((arg, i) => runArgs[i - 1] === "--label" ? [arg] : []);
+    assert.deepEqual(labels, ["bbbox.backend=docker", "bbbox.install=test", "bbbox.sandbox-probe=test"]);
+    assert.deepEqual(options(runArgs), [`seccomp=${path}`, `apparmor=${PROFILE}`]);
+    assertUnprivileged(runArgs);
+  }
   assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [
     PROBE_WITH_PROC.join(" "), CLAUDE_PROBE, CLAUDE_WITH_PROC, SHARED_WITH_PROC,
   ]);
@@ -470,6 +477,63 @@ test("doctor tries the configured profiles as box, offline, and requires a confi
   const badJson = await check();
   assert.match(badJson.detail, /compacting json for seccomp profile.*failed/);
   assert.doesNotMatch(badJson.detail, /Run 'docker .*--help'/);
+});
+
+test("timed-out doctor probes remove their labelled container by ID and isolate optional trials", async () => {
+  const { fake, fields } = setup();
+  const backend = new DockerBackend(dockerConfig(fields), testContext(), {
+    binary: fake.binary,
+    readyTimeoutMs: 2_000,
+    sandboxProbeTimeoutMs: 150,
+    sandboxOptionalProbeTimeoutMs: 150,
+  });
+
+  fake.set({ sandboxHangMode: "claude" });
+  const claudeTimedOut = (await backend.doctor(signal())).checks.find((entry) => entry.id === CHECK);
+  assert.equal(claudeTimedOut?.status, "ok");
+  assert.match(claudeTimedOut.detail, /Network-isolated Bubblewrap: Ran with fresh procfs\./);
+  assert.match(claudeTimedOut.detail, /Claude Code: The Bubblewrap check did not finish in time\./);
+  assert.match(claudeTimedOut.detail, /Shared-network Bubblewrap: Ran with fresh procfs\./);
+  assert.deepEqual(fake.containers(), []);
+  assert.ok(fake.calls().some((args) => args[0] === "container" && args[1] === "rm" && args[2] === "--force" && /^[0-9a-f]{64}$/.test(args[3] ?? "")));
+
+  const rmBeforeShared = fake.calls().filter((args) => args[0] === "container" && args[1] === "rm").length;
+  fake.set({ sandboxHangMode: "shared" });
+  const sharedTimedOut = (await backend.doctor(signal())).checks.find((entry) => entry.id === CHECK);
+  assert.equal(sharedTimedOut?.status, "ok");
+  assert.match(sharedTimedOut.detail, /Shared-network Bubblewrap: Unavailable\. The Bubblewrap check did not finish in time\./);
+  assert.deepEqual(fake.containers(), []);
+  assert.equal(fake.calls().filter((args) => args[0] === "container" && args[1] === "rm").length, rmBeforeShared + 1);
+
+  const rmBeforeRequired = fake.calls().filter((args) => args[0] === "container" && args[1] === "rm").length;
+  fake.set({ sandboxHangMode: "box" });
+  const requiredTimedOut = (await backend.doctor(signal())).checks.find((entry) => entry.id === CHECK);
+  assert.equal(requiredTimedOut?.status, "fail");
+  assert.match(requiredTimedOut.detail, /The Bubblewrap check did not finish in time\./);
+  assert.deepEqual(fake.containers(), []);
+  assert.equal(fake.calls().filter((args) => args[0] === "container" && args[1] === "rm").length, rmBeforeRequired + 1);
+});
+
+test("doctor and recovery refuse a UTF-8 BOM in the seccomp file with a plain message", async () => {
+  const { fake, make, path } = setup();
+  const backend = make();
+  const previous = await backend.acquire(BOX, null, hooks, signal());
+  const cli = new DockerCli(null, fake.binary);
+  const [container] = await cli.inspect([previous.ref], signal());
+  assert.ok(container);
+
+  writeFileSync(path, "\uFEFF" + JSON.stringify(POLICY));
+  const probesBefore = fake.calls().filter((args) => args.includes("bbbox-codex-sandbox")).length;
+  const check = (await backend.doctor(signal())).checks.find((entry) => entry.id === CHECK);
+  assert.equal(check?.status, "fail");
+  assert.match(check.detail, /UTF-8 byte order mark \(BOM\)/);
+  assert.match(check.fix ?? "", /without a byte order mark/);
+  assert.equal(fake.calls().filter((args) => args.includes("bbbox-codex-sandbox")).length, probesBefore);
+
+  await assert.rejects(
+    requireMatchingCodexSandbox(cli, container, { seccomp: path, apparmor: PROFILE }, signal()),
+    recoveryWords(/UTF-8 byte order mark \(BOM\)/),
+  );
 });
 
 test("shared-network denial is informational and does not change the required lifecycle probe", async () => {
