@@ -844,7 +844,7 @@ test("a store holding box stats' old cost columns and rows opens, reads and swee
   const after = storage(folder);
   const files = openBoxFiles(after, { log: BOX_LOG_MIGRATIONS, history: [] });
   assert.equal(files.log.problem, null);
-  assert.equal(files.log.migrationsRun, 1);
+  assert.equal(files.log.migrationsRun, BOX_LOG_MIGRATIONS.length - BOX_LOG_MIGRATIONS.indexOf(BOX_NO_COST_MIGRATION));
   const handle = after.handle();
   const columns = (table: string) => (handle.prepare(`PRAGMA boxlog.table_info(${table})`).all() as { name: string }[]).map((column) => column.name);
   assert.deepEqual([columns("box_spans"), columns("box_lives"), columns("box_months")].flat().filter((column) => /price|cost|unpriced|billed/.test(column)), [], "no cost column is left");
