@@ -9344,6 +9344,22 @@ test("box_status keeps a failed Docker Bubblewrap fork factual on the source box
   assert.match(history, /Fork failed[^\n]*Bubblewrap \(bwrap\) is missing[^\n]*Rebuild the box image or install its bubblewrap package/);
 });
 
+test("box_image_try reports a failed build-box Bubblewrap check factually without blaming the script", async (t) => {
+  const { harness, tool } = await startWithDockerSandbox(t, { sandboxMissing: true });
+  const tried = await tool("box_image_try", { kind: "linux", on: "docker", script: "true\n" });
+  assert.ok(isError(tried));
+  const agentOut = text(tried);
+  assert.match(agentOut, /^The try on docker \(linux\) did not finish, after \d+ s: Bubblewrap \(bwrap\) is missing\./);
+  assert.doesNotMatch(agentOut, /The script failed|the script, in the build box: FAIL|Rebuild the box image|install its bubblewrap package|seccomp file where the Docker CLI runs/);
+
+  const set = await tool("box_image_set", { name: "probe-try", kinds: ["linux"], script: "true\n" });
+  assert.equal(isError(set), false, text(set));
+  const cli = await harness.behavior.runCli(["image", "try", "probe-try", "--on", "docker"]);
+  assert.equal(cli.exitCode, 1);
+  assert.match(cli.stdout ?? "", /^The try on docker \(linux\) did not finish, after \d+ s: [^\n]*Bubblewrap \(bwrap\) is missing\. Rebuild the box image or install its bubblewrap package/);
+  assert.doesNotMatch(cli.stdout ?? "", /The script failed|the script, in the build box: FAIL/);
+});
+
 test("a desktop tab says a box was transferred only to the thread that transferred it", async (t) => {
   const { harness, app, world, tool } = await start({ "fake-enabled": true });
   t.after(() => harness.lifecycle.dispose());

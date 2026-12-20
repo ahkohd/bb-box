@@ -1450,7 +1450,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
           ...(result.kept?.box ? [`Box "${result.kept.box}" holds what it built: box_run works in it, and box_release deletes it.`] : []),
           ...(result.ok ? ["box_image_set registers the files as the project's image."] : []),
         ];
-        return { content: [{ type: "text", text: `${tryText(result)}${next(...hints)}` }], ...(result.ok ? {} : { isError: true }) };
+        return { content: [{ type: "text", text: `${tryText(result, "agent")}${next(...hints)}` }], ...(result.ok ? {} : { isError: true }) };
       } catch (error) {
         return failure(error, "Trying the script");
       }
