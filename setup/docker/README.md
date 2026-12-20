@@ -323,10 +323,13 @@ build, not the Doctor trial.
 The test also allowed `mount`, `umount2` and `pivot_root`. Use decimal
 integers for the values in JSON. For AppArmor, the test used a separately
 named profile derived from `docker-default`. It replaced the blanket
-`deny mount,` (an explicit deny wins), kept the other restrictions and
-added these rules:
+`deny mount,` (an explicit deny wins), kept the other restrictions
+including `signal (receive) peer=runc,` and `signal (receive) peer=crun,`
+from current `docker-default`, and added these rules:
 
 ```text
+signal (receive) peer=runc,
+signal (receive) peer=crun,
 mount options=(rw,silent,rslave) -> /,
 mount fstype=tmpfs,
 mount options in (bind, rbind, ro, rw, remount, nosuid, nodev, noexec, relatime, silent),
@@ -337,6 +340,11 @@ mount options=(rw,silent,rprivate) -> /oldroot/,
 mount options=(rw,rprivate) -> /,
 pivot_root,
 ```
+
+Keep both `signal (receive)` lines in the derived profile. Without them,
+AppArmor denies `runc`'s kill signal, so `docker rm -f` takes about 10 s
+instead of 0.1 s and a timed-out doctor probe's container stays running
+for about 10 s after `bb box doctor` returns.
 
 ##### Verify in a disposable box
 
