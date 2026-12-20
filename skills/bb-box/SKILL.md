@@ -29,6 +29,15 @@ the receiver reads a `box_run` job with `box_job`. `box_status` ends with
 the box's last 5 events, such as who transferred it to your thread, stopped
 it or took a snapshot.
 
+- Never release, stop or resize another thread's box to free a GPU card.
+- After an interrupted restore leaves a box's disk part-restored, starting
+  it, restoring it again and releasing it are the person's call, not the
+  agent's.
+- `bb box setup docker` makes privileged containers (root on the machine
+  that runs BB), so it needs the user's yes.
+- Never answer one of BB Box's forms yourself, with `bb thread
+  interactions` or any other way. Only the person answers them.
+
 Most tools' answers end with a `Next:` line that names the tools that work
 on the box next, and values they take. Answers and refusals state facts and pointers,
 with no advice. The
@@ -101,6 +110,7 @@ to any projects list the user set on it.
   LLVM (`clang`), Rust (`cargo`, `rustc`), Node.js, and the Claude Code,
   Codex and Pi CLIs. They have no GPU: DirectX apps render on WARP,
   Windows' software renderer.
+- Cloud providers cost money while a box exists, until it is released.
 
 ## Running commands
 
@@ -127,14 +137,12 @@ BB Box restarts. Beyond those:
 
 ## References
 
-Read only the file for what you are doing:
-
 - [references/devices.md](references/devices.md): iOS and Android boxes, simulator and emulator setup, computer use on a device, and `box_device` controls.
 - [references/desktops.md](references/desktops.md): desktop computer use (`computer_windows`, `computer_launch`, `computer_observe`, `computer_screenshot`, `computer_act`, `computer_type`, `computer_take_control`) and the Files view.
 - [references/recording.md](references/recording.md): recording a desktop or device screen with `box_record`.
 - [references/snapshots.md](references/snapshots.md): `box_snapshot`, `box_snapshots`, `box_snapshot_delete`, `box_restore`, and `box_fork`.
 - [references/images.md](references/images.md): project images (`box_image_draft`, `box_image_try`, `box_image_set`) and deleting images.
-- [references/gpu-and-resize.md](references/gpu-and-resize.md): resizing boxes with `box_resize`, NVIDIA GPUs, and Docker data volumes.
-- [references/platforms.md](references/platforms.md): macOS shared and dedicated boxes, macOS permissions (`box_grant`), Windows details, and cloud providers.
-- [references/bb-machines.md](references/bb-machines.md): BB machine enrolment (`box_enrol`), `box_start` wait behaviour, child threads (`box_thread`), and environment variables.
+- [references/gpu-and-resize.md](references/gpu-and-resize.md): resizing boxes with `box_resize`, the `gpu` parameter and NVIDIA GPUs, and Docker data volumes.
+- [references/platforms.md](references/platforms.md): macOS shared and dedicated boxes, `BB_PORT_BASE`, the macOS keychain, macOS permissions (`box_grant`), Windows details, and cloud providers.
+- [references/bb-machines.md](references/bb-machines.md): GitHub access, git identity and project variables in a box; the enrolment wait for `box_acquire`, `box_run` and `box_start`; BB machine enrolment (`box_enrol`); and child threads (`box_thread`).
 - [references/cli.md](references/cli.md): the `bb box` command (`doctor`, `setup docker`, `tools move`, `stats`) and `bb plugin logs bb-box`.

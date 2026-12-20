@@ -227,7 +227,7 @@ test("what an agent reads from helpers other files print, and the messages sent 
 
 test("the bb-box skill states facts, limits and pointers, and does not advise the agent that reads it (126)", () => {
   const folder = new URL("../skills/bb-box/", import.meta.url);
-  const files = ["SKILL.md", ...readdirSync(new URL("references/", folder)).sort().map((file) => `references/${file}`)];
+  const files = ["SKILL.md", ...readdirSync(new URL("references/", folder)).filter((file) => file.endsWith(".md")).sort().map((file) => `references/${file}`)];
   const hits = files.flatMap((file) =>
     readFileSync(new URL(file, folder), "utf8")
       .split(/\n\s*\n|\n(?=\s*- )/)
