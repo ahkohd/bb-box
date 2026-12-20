@@ -124,14 +124,15 @@ export interface ContainerInfo {
 
 const MiB = 1024 * 1024;
 const LARGE_INSPECT_MIB = 16;
+const SECURITY_OPTIONS_OMITTED = null;
 
-const CONTAINER_METADATA_FORMAT = [
+const CONTAINER_METADATA_WITHOUT_SECURITY_OPTIONS_FORMAT = [
   '{"Id":{{json .Id}},"Name":{{json .Name}},"Image":{{json .Image}},',
   '"Config":{"Labels":{{json .Config.Labels}}},"State":{{json .State}},',
   '"NetworkSettings":{{json .NetworkSettings}},"HostConfig":{',
   '"Privileged":{{json .HostConfig.Privileged}},"NanoCpus":{{json .HostConfig.NanoCpus}},',
   '"Memory":{{json .HostConfig.Memory}},"CpusetCpus":{{json .HostConfig.CpusetCpus}},',
-  '"Mounts":{{json .HostConfig.Mounts}}}}',
+  '"Mounts":{{json (index .HostConfig "Mounts")}}}}',
 ].join("");
 
 function inspectLimitError(): AudienceError {
@@ -213,7 +214,7 @@ export function parseContainers(text: string): ContainerInfo[] {
       id: String(container.Id ?? ""),
       privileged: typeof host.Privileged === "boolean" ? host.Privileged : null,
       securityOptions: Array.isArray(host.SecurityOpt) && host.SecurityOpt.every((option) => typeof option === "string")
-        ? host.SecurityOpt : null,
+        ? host.SecurityOpt : SECURITY_OPTIONS_OMITTED,
       name: String(container.Name ?? "").replace(/^\//, ""),
       labels: strings(record(container.Config).Labels),
       status: typeof state.Status === "string" ? state.Status : "",
@@ -409,18 +410,18 @@ export class DockerCli {
     return (await this.#inspect([ref], signal, true))[0] ?? null;
   }
 
-  async #inspect(refs: readonly string[], signal: AbortSignal | undefined, metadataOnOverflow: boolean): Promise<ContainerInfo[]> {
+  async #inspect(refs: readonly string[], signal: AbortSignal | undefined, omitSecurityOptionsOnOverflow: boolean): Promise<ContainerInfo[]> {
     if (!refs.length) return [];
     const result = await this.#inspectContainers(refs, signal);
     if (!result.stdoutTruncated) return parseContainers(result.stdout);
     if (refs.length === 1) {
-      if (metadataOnOverflow) return this.#inspectMetadata(refs[0]!, signal);
+      if (omitSecurityOptionsOnOverflow) return this.#inspectWithoutSecurityOptions(refs[0]!, signal);
       throw inspectLimitError();
     }
     const middle = Math.floor(refs.length / 2);
     return [
-      ...await this.#inspect(refs.slice(0, middle), signal, metadataOnOverflow),
-      ...await this.#inspect(refs.slice(middle), signal, metadataOnOverflow),
+      ...await this.#inspect(refs.slice(0, middle), signal, omitSecurityOptionsOnOverflow),
+      ...await this.#inspect(refs.slice(middle), signal, omitSecurityOptionsOnOverflow),
     ];
   }
 
@@ -430,8 +431,8 @@ export class DockerCli {
     return snapshotContainersSchema.parse(JSON.parse(result.stdout))[0] ?? null;
   }
 
-  async #inspectMetadata(ref: string, signal?: AbortSignal): Promise<ContainerInfo[]> {
-    const result = await this.run(["container", "inspect", "--format", CONTAINER_METADATA_FORMAT, ref], { timeoutMs: 30_000, signal });
+  async #inspectWithoutSecurityOptions(ref: string, signal?: AbortSignal): Promise<ContainerInfo[]> {
+    const result = await this.run(["container", "inspect", "--format", CONTAINER_METADATA_WITHOUT_SECURITY_OPTIONS_FORMAT, ref], { timeoutMs: 30_000, signal });
     if (result.timedOut || result.exitCode !== 0) {
       if (!result.timedOut && NO_SUCH.test(result.stderr) && !UNREACHABLE.test(result.stderr)) return [];
       throw this.error("docker container inspect", result);

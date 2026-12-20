@@ -475,7 +475,7 @@ function create(rest) {
       Init: options["--init"] === true,
       RestartPolicy: { Name: options["--restart"] },
       Devices: devices,
-      Mounts: mounts,
+      ...(mounts.length ? { Mounts: mounts } : {}),
     },
     NetworkSettings: { Networks: { [network]: { IPAddress: "" } } },
   });
@@ -603,9 +603,23 @@ function container(command, rest) {
       const found = refs.map((ref) => [ref, find(ref)]);
       const entries = found.filter(([, entry]) => entry).map(([, entry]) => ({ ...entry, SizeRw: host.snapshotLayerBytes ?? 4096, Mounts: host.snapshotMounts ?? (entry.HostConfig.Mounts ?? []).map((mount) => ({ Type: mount.Type, Name: mount.Name, Destination: mount.Target, RW: !mount.ReadOnly })) }));
       if (format) {
+        const lookup = (rootValue, path, optional) => {
+          let current = rootValue;
+          for (let index = 0; index < path.length; index++) {
+            const key = path[index];
+            if (current === null || current === undefined || typeof current !== "object" || !(key in current)) {
+              if (optional && index === path.length - 1) return null;
+              fail(`template parsing error: template: :1: executing "" at <.${path.slice(0, index + 1).join(".")}>: map has no entry for key "${key}"`);
+            }
+            current = current[key];
+          }
+          return current;
+        };
         for (const entry of entries) {
-          console.log(format.replace(/{{json (\.[\w.]+)}}/g, (_, field) =>
-            JSON.stringify(field.slice(1).split(".").reduce((value, key) => value?.[key], entry) ?? null)));
+          console.log(format.replace(/{{json (?:\(index (\.[\w.]+) "([^"]+)"\)|(\.[\w.]+))}}/g, (_, indexed, key, field) => {
+            if (indexed) return JSON.stringify(lookup(entry, [...indexed.slice(1).split("."), key], true));
+            return JSON.stringify(lookup(entry, field.slice(1).split("."), false));
+          }));
         }
       } else {
         console.log(JSON.stringify(entries, null, 2));

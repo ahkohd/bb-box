@@ -399,12 +399,18 @@ test("an existing oversized box stays listed and can only be removed with matchi
   const guest = await backend.acquire(BOX, null, hooks, signal());
   const normal = await backend.acquire({ ...BOX, boxId: "bx000000000002", name: "other-box" }, null, hooks, signal());
   const stored = fake.inspect(guest.ref);
+  assert.equal("Mounts" in stored.HostConfig, false, "mountless container omits HostConfig.Mounts as Docker does");
   const policy = JSON.stringify({ ...POLICY, comment: "x".repeat(17 * 1024 * 1024) });
   writeFileSync(join(fake.root, "containers", guest.ref, "config.json"), JSON.stringify({
     ...stored, HostConfig: { ...stored.HostConfig, SecurityOpt: ["seccomp=" + policy, "apparmor=" + PROFILE] },
   }));
 
   const cli = new DockerCli(null, fake.binary);
+  const directMissing = await cli.run(["container", "inspect", "--format", "{{json .HostConfig.Mounts}}", guest.ref], { signal: signal() });
+  assert.notEqual(directMissing.exitCode, 0);
+  assert.match(directMissing.stderr, /map has no entry for key "Mounts"/);
+  const indexedMissing = await cli.ok(["container", "inspect", "--format", '{{json (index .HostConfig "Mounts")}}', guest.ref], { signal: signal() });
+  assert.equal(indexedMissing.trim(), "null");
   const listed = await cli.list({ "bbbox.install": "test" }, signal());
   assert.deepEqual(listed.map((entry) => entry.name).sort(), [guest.ref, normal.ref].sort());
   const oversized = listed.find((entry) => entry.name === guest.ref);
