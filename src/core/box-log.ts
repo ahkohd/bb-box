@@ -178,6 +178,7 @@ export interface BoxEvent {
   readonly kind: BoxEventKind;
   readonly by: Actor;
   readonly words?: string | null;
+  readonly agentWords?: string | null;
   readonly observed?: Observation | null;
   readonly parts?: readonly SizePart[] | null;
   readonly backend?: string | null;

@@ -1,5 +1,7 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { DockerCli } from "../src/backends/docker/cli.ts";
 import { DockerSnapshotEngine } from "../src/backends/docker/snapshot-engine.ts";
@@ -54,6 +56,28 @@ test("Docker snapshots retain disk and Docker data, and can be deleted", async (
 
   await engine.remove({ id: "sn123", ref: taken.ref, guest }, hooks);
   assert.deepEqual(await engine.listed(), []);
+});
+
+test("Docker plans and takes snapshots when sized inspect needs the larger capture", async () => {
+  const { engine, guest, hooks, fake } = await setup();
+  const stored = fake.inspect(guest.ref);
+  const putPolicy = (commentMiB: number) => {
+    const policy = JSON.stringify({ defaultAction: "SCMP_ACT_ERRNO", comment: "x".repeat(commentMiB * 1024 * 1024) });
+    writeFileSync(join(fake.root, "containers", guest.ref, "config.json"), JSON.stringify({
+      ...stored, HostConfig: { ...stored.HostConfig, SecurityOpt: ["seccomp=" + policy] },
+    }));
+  };
+  const sizedInspects = () => fake.calls().filter((args) => args[0] === "container" && args[1] === "inspect" && args.includes("--size"));
+
+  putPolicy(9);
+  assert.equal((await engine.plan(guest, null)).take.ok, true);
+  assert.equal(sizedInspects().length, 2);
+  assert.equal((await engine.take(guest, { id: "sn123", box: "bx123", memory: false }, hooks)).holds, "disk");
+  assert.equal(sizedInspects().length, 4);
+
+  putPolicy(17);
+  await assert.rejects(engine.plan(guest, null), /inspecting one Docker container.*16 MiB/i);
+  assert.equal(sizedInspects().length, 6);
 });
 
 test("Docker unpauses after a failed commit", async () => {

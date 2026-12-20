@@ -87,7 +87,7 @@ function volumeLabels(binary: string, name: string): Record<string, string> {
   return parsed as Record<string, string>;
 }
 
-function fileMounts(mounts: readonly { Type: string; Source: string; Target: string }[]) {
+function fileMounts(mounts: readonly { Type: string; Source: string; Target: string }[] = []) {
   return mounts.filter((mount) => mount.Type !== "volume");
 }
 
@@ -99,6 +99,7 @@ test("parses the fields, with the setup guide's defaults", () => {
     images: { linux: "bbbox/linux:1", "linux-desktop-cpu": "bbbox/linux-desktop:1", "linux-desktop": null, "linux-desktop-wayland-cpu": "bbbox/linux-desktop-wayland:1" },
     // Docker in boxes is on unless set (041).
     docker: true,
+    codexSandbox: null,
     network: "bbbox",
     boxes: 10,
     gpus: false,
@@ -287,6 +288,8 @@ test("reads the daemon's facts and its containers", () => {
   );
   assert.deepEqual(container, {
     id: "abc",
+    privileged: null,
+    securityOptions: null,
     name: "bbbox-bx1",
     labels: { "bbbox.box": "bx1" },
     status: "running",
@@ -398,7 +401,7 @@ test("keeps a new box's Docker data on a named volume labelled as that box, and 
   assert.ok(volumeAt >= 0 && volumeAt < containerAt);
   assert.equal(after(calls[containerAt]!, "--volume"), `${volume}:/var/lib/docker`);
   assert.deepEqual(volumeLabels(fake.binary, volume), { "bbbox.volume-of": guest.ref, "bbbox.install": "test" });
-  const mounted = fake.inspect(guest.ref).HostConfig.Mounts.find((mount) => mount.Target === "/var/lib/docker");
+  const mounted = fake.inspect(guest.ref).HostConfig.Mounts?.find((mount) => mount.Target === "/var/lib/docker");
   assert.equal(mounted?.Source, volume);
 
   await backend.stop(guest, signal());
@@ -419,7 +422,7 @@ test("keeps a new box's Docker data on a named volume labelled as that box, and 
   const plain = setup({ privileged: false });
   const unprivileged = await plain.backend.acquire(identity(), null, hooks().hooks, signal());
   assert.equal(plain.fake.calls().some((args) => args[0] === "volume"), false);
-  assert.equal(plain.fake.inspect(unprivileged.ref).HostConfig.Mounts.some((mount) => mount.Target === "/var/lib/docker"), false);
+  assert.equal((plain.fake.inspect(unprivileged.ref).HostConfig.Mounts ?? []).some((mount) => mount.Target === "/var/lib/docker"), false);
 });
 
 test("a box made with an anonymous Docker volume keeps it, and a release still removes it", async () => {
@@ -446,7 +449,7 @@ test("a box made with an anonymous Docker volume keeps it, and a release still r
   const guest = await backend.acquire(box, null, hooks().hooks, signal());
   assert.equal(guest.ref, name);
   assert.deepEqual(volumeNames(fake.binary), before);
-  assert.equal(fake.inspect(name).HostConfig.Mounts.find((mount) => mount.Target === "/var/lib/docker")?.Source, before[0]);
+  assert.equal(fake.inspect(name).HostConfig.Mounts?.find((mount) => mount.Target === "/var/lib/docker")?.Source, before[0]);
 
   const neighbour = "bbbox-neighbour-docker";
   execFileSync(fake.binary, ["volume", "create", "--label", "bbbox.volume-of=bbbox-neighbour", "--label", "bbbox.install=test", neighbour]);
@@ -530,6 +533,7 @@ function containerSettings(box: ReturnType<typeof identity>, over: Partial<BoxCo
     placement: { gpu: null, card: null, part: "none", cpus: [0, 1] },
     lxcfs: null,
     privileged: true,
+    codexSandbox: null,
     network: "bbbox",
     firstStart: "runs-its-services",
     fromSnapshot: null,
@@ -640,7 +644,7 @@ test("on rootless Docker, offers no Docker once the daemon has said so, and make
   assert.equal(fake.inspect(guest.ref).HostConfig.Privileged, false);
   assert.ok(!fake.inspect(guest.ref).Config.Env.includes("BBBOX_DOCKERD=1"));
   assert.equal(fake.calls().some((args) => args[0] === "volume"), false);
-  assert.equal(fake.inspect(guest.ref).HostConfig.Mounts.some((mount) => mount.Target === "/var/lib/docker"), false);
+  assert.equal((fake.inspect(guest.ref).HostConfig.Mounts ?? []).some((mount) => mount.Target === "/var/lib/docker"), false);
 });
 
 test("gives the address only where BB's server reaches the bridge", async () => {

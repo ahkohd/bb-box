@@ -11,7 +11,8 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { recordFromJson, type ImageRecord } from "../backends/images.ts";
-import type { Backend, BackendStorage, DoctorCheck, ImageBox, ImageBuild } from "../backends/types.ts";
+import { agentMessageOf, type Backend, type BackendStorage, type DoctorCheck, type ImageBox, type ImageBuild } from "../backends/types.ts";
+import { factsOnly } from "../core/advice.ts";
 import { BoxError, LOAD_ENVIRONMENT, type BoxRecord } from "../core/boxes.ts";
 import type { ImageConfig } from "../core/document.ts";
 import { trialCheck } from "../core/refresh.ts";
@@ -115,8 +116,9 @@ export interface TryResult {
   readonly output: readonly string[];
   /** Why it could not try, as a box that would not start, or null. */
   readonly reason: string | null;
+  readonly agentReason?: string | null;
   /** The box kept for the thread, when asked to keep one, or why there is none. */
-  readonly kept?: { readonly box: string | null; readonly detail: string };
+  readonly kept?: { readonly box: string | null; readonly detail: string; readonly agentDetail?: string };
 }
 
 /** What a bake or the nightly upkeep did to an image's build, as a line of the nightly run. */
@@ -151,6 +153,10 @@ export function scriptHash(image: ImageConfig): string {
 }
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const agentMessage = (error: unknown) => {
+  const words = agentMessageOf(error);
+  return words !== null ? factsOnly(words, "It failed.") : factsOnly(message(error), "It failed.");
+};
 /** Runs an image's check as the box user in a box of its build. */
 /**
  * How a check went, in a few words for the try's line: its time when it
@@ -363,7 +369,7 @@ export class ImageBakes {
     backend: Backend,
     kind: string,
     standard: ImageBuild,
-    options: { readonly signal: AbortSignal; readonly made: string[]; readonly output: string[]; readonly lines: number; readonly state?: { box?: ImageBox } },
+    options: { readonly signal: AbortSignal; readonly made: string[]; readonly output: string[]; readonly lines: number; readonly state?: { box?: ImageBox; scriptStarted?: boolean; scriptMs?: number } },
   ): Promise<Built> {
     const { signal, made, output } = options;
     const images = backend.images!;
@@ -380,6 +386,7 @@ export class ImageBakes {
     const time = new Date(started).toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
     const buildId = `build.${time}-${Math.floor(Math.random() * 0x10000).toString(16).padStart(4, "0")}`;
     const at = this.#now();
+    if (options.state) options.state.scriptStarted = true;
     const ran = await box.command.run(bakeScript(name, kind, backend.id, buildId, !!image.check), { timeoutMs: SCRIPT_MS + CHECK_MS, signal, maxOutputBytes: 512 * 1024 });
     const ms = this.#now() - at;
     output.push(...ran.stdout.trimEnd().split("\n").slice(-options.lines));
@@ -400,6 +407,7 @@ export class ImageBakes {
     };
     const wrote = await box.command.run(`printf '%s\\n' ${quote(JSON.stringify(record))} | sudo -n tee /usr/share/bb-box/image.json >/dev/null`, { timeoutMs: 15_000, signal });
     if (wrote.exitCode !== 0) throw new Error(`The image's record could not be written: ${wrote.stderr.trim()}`);
+    if (options.state) options.state.scriptMs = ms;
     const captured = await images.capture(box, standard, name, signal);
     made.splice(made.indexOf(box.ref), 1, captured.ref);
     if (options.state) delete options.state.box;
@@ -445,7 +453,7 @@ export class ImageBakes {
     const image: ImageConfig = { kinds: [input.kind], script: input.script, ...(input.check ? { check: input.check } : {}), projects: [] };
     // The result, which the box kept after it (#451) is added to.
     let ended: { -readonly [K in keyof TryResult]: TryResult[K] } | null = null;
-    const end = (reason: string | null): TryResult =>
+    const end = (reason: string | null, agentReason: string | null = reason): TryResult =>
       (ended = {
         ok: reason === null && checks.every((check) => check.ok),
         backend: backend.id,
@@ -454,8 +462,10 @@ export class ImageBakes {
         checks,
         output,
         reason,
+        ...(agentReason !== reason ? { agentReason } : {}),
       });
-    const state: { box?: ImageBox } = {};
+    const state: { box?: ImageBox; scriptStarted?: boolean; scriptMs?: number } = {};
+    const scriptCheckName = input.check ? "the script and the check, in the build box" : "the script, in the build box";
     let standard: ImageBuild | null = null;
     let built: Built | null = null;
     try {
@@ -464,10 +474,17 @@ export class ImageBakes {
       try {
         built = await this.#build(input.name, image, backend, input.kind, standard, { signal, made, output, lines: 200, state });
       } catch (error) {
-        checks.push({ name: input.check ? "the script and the check, in the build box" : "the script, in the build box", ok: false, detail: message(error) });
-        return end(null);
+        if (state.scriptMs !== undefined) {
+          checks.push({ name: scriptCheckName, ok: true, detail: `${Math.round(state.scriptMs / 1000)} s, with finalizing` });
+          return end(message(error), agentMessage(error));
+        }
+        if (state.scriptStarted) {
+          checks.push({ name: scriptCheckName, ok: false, detail: message(error) });
+          return end(null);
+        }
+        return end(message(error), agentMessage(error));
       }
-      checks.push({ name: input.check ? "the script and the check, in the build box" : "the script, in the build box", ok: true, detail: `${Math.round(built.ms / 1000)} s, with finalizing` });
+      checks.push({ name: scriptCheckName, ok: true, detail: `${Math.round(built.ms / 1000)} s, with finalizing` });
       if (input.check) {
         const checked = await imageCheck(built.trial, input.check, signal);
         checks.push({ name: "the check, on a box of the build", ok: checked.exitCode === 0, detail: checkDetail(checked) });
@@ -483,7 +500,7 @@ export class ImageBakes {
       });
       return end(null);
     } catch (error) {
-      return end(message(error));
+      return end(message(error), agentMessage(error));
     } finally {
       const result = ended as { kept?: TryResult["kept"] } | null;
       if (input.keep && standard && result) result.kept = await this.#keep(input, backend, standard, built, state.box ?? null, made, signal);
@@ -506,7 +523,9 @@ export class ImageBakes {
         made.splice(made.indexOf(failed.ref), 1, build.ref);
       } else return { box: null, detail: "No box was made, so there is nothing to keep." };
     } catch (error) {
-      return { box: null, detail: `The build box could not be kept: ${message(error)}` };
+      const detail = `The build box could not be kept: ${message(error)}`;
+      const agentDetail = `The build box could not be kept: ${agentMessage(error)}`;
+      return { box: null, detail, ...(agentDetail !== detail ? { agentDetail } : {}) };
     }
     if (!this.#deps.keep) return { box: null, detail: `This ${PRODUCT} keeps no box of a try.` };
     try {
@@ -515,7 +534,9 @@ export class ImageBakes {
       await this.#deps.storage.set(`${KEPT}${backend.id}/${build.ref}`, box.id);
       return { box: box.name, detail: built ? "a box of the build" : "a box of the build box as the script left it" };
     } catch (error) {
-      return { box: null, detail: `The box could not start: ${message(error)}` };
+      const detail = `The box could not start: ${message(error)}`;
+      const agentDetail = `The box could not start: ${agentMessage(error)}`;
+      return { box: null, detail, ...(agentDetail !== detail ? { agentDetail } : {}) };
     }
   }
 

@@ -100,6 +100,8 @@ to any projects list the user set on it.
 - `linux-docker` is a `linux` box that always has Docker: it skips offers
   without it. A box in Docker runs no systemd, so `systemctl` does not work
   there.
+- Docker images include Bubblewrap and socat. Nested Bubblewrap depends
+  on the backend's [sandbox profiles](../../setup/docker/README.md#codex-and-claude-code-bubblewrap).
 - `linux-vm` has a kernel of its own: it loads kernel modules, and runs
   systemd as on a real machine. `linux-kvm` runs VMs or emulators itself, through `/dev/kvm`: a VM on
   Proxmox, which starts in about 10 s,

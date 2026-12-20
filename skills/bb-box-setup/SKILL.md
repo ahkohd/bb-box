@@ -107,6 +107,10 @@ git clone <url> bb-box && git -C bb-box checkout <commit>
 Each backend's guide, such as `setup/docker/README.md`, says more than its
 reference file here. Read it when a step fails or the person asks why.
 
+The [Docker guide](../../setup/docker/README.md#codex-and-claude-code-bubblewrap)
+covers the paired administrator-supplied profiles for nested Bubblewrap
+with **Docker in boxes** off.
+
 ## The commands
 
 | Command | What it changes |

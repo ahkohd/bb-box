@@ -244,6 +244,107 @@ function runCopy(found) {
   write("volumes.json", volumes);
 }
 
+function securityOptions(rest, subcommand = "create") {
+  const footer = `\n\nRun 'docker ${subcommand} --help' for more information`;
+  return rest.flatMap((arg, index) => {
+    if (rest[index - 1] !== "--security-opt") return [];
+    if (!arg.startsWith("seccomp=")) return [arg];
+    const path = arg.slice("seccomp=".length);
+    let json;
+    try {
+      json = readFileSync(path, "utf8");
+    } catch (error) {
+      fail(`docker: opening seccomp profile (${path}) failed: ${error.message}${footer}`, 125);
+    }
+    try {
+      JSON.parse(json);
+      let quoted = false;
+      let offset = 0;
+      let compact = "";
+      for (const { 0: token, index } of json.matchAll(/"|\\.|[ \t\r\n]+/g)) {
+        if (token === '"') quoted = !quoted;
+        else if (!quoted && !token.startsWith("\\")) {
+          compact += json.slice(offset, index);
+          offset = index + token.length;
+        }
+      }
+      return ["seccomp=" + compact + json.slice(offset)];
+    } catch (error) {
+      fail(`docker: compacting json for seccomp profile (${path}) failed: ${error.message}${footer}`, 125);
+    }
+  });
+}
+
+function sandboxProbe([, script, marker, profile, mode], options, runMeta = null) {
+  let probeName = null;
+  if (runMeta?.name) {
+    probeName = runMeta.name;
+    mkdirSync(dir(probeName), { recursive: true });
+    save({
+      Id: randomBytes(32).toString("hex"),
+      Name: `/${probeName}`,
+      Image: runMeta.image,
+      Config: { Labels: runMeta.labels, Env: [] },
+      State: { Status: "running", Running: true, ExitCode: 0 },
+      HostConfig: { AutoRemove: runMeta.autoRemove, Privileged: false, NanoCpus: 0, Memory: 0, CpusetCpus: "", SecurityOpt: options },
+      NetworkSettings: { Networks: {} },
+    });
+  }
+  if (host.sandboxHangMode === mode) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
+  }
+  const bin = join(root, "sandbox-bin");
+  mkdirSync(bin, { recursive: true });
+  const shim = (name, body) => writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  shim("cat", 'printf "%s\\n" "$FAKE_APPARMOR"');
+  shim("grep", '[ "$FAKE_SECCOMP" = 2 ]');
+  if (host.sandboxMissingSocat) rmSync(join(bin, "socat"), { force: true });
+  else shim("socat", '[ "$1" = "-V" ]');
+  if (host.sandboxMissing) rmSync(join(bin, "bwrap"), { force: true });
+  else shim("bwrap", [
+    'printf "%s\\n" "$*" >> "$FAKE_BWRAP_ATTEMPTS"',
+    'case " $* " in',
+    '  *" --unshare-ipc "*)',
+    '    proc_denial=$FAKE_BWRAP_PROC_DENIAL',
+    '    case " $* " in',
+    '      *" --unshare-net "*) ;;',
+    '      *)',
+    '        [ -z "$FAKE_SHARED_DENIAL" ] || { printf "%s\\n" "$FAKE_SHARED_DENIAL" >&2; exit 1; }',
+    '        proc_denial=${FAKE_SHARED_PROC_DENIAL:-$proc_denial} ;;',
+    '    esac ;;',
+    '  *" --unshare-pid "*)',
+    '    [ -z "$FAKE_CLAUDE_BASH_DENIAL" ] || { printf "%s\\n" "$FAKE_CLAUDE_BASH_DENIAL" >&2; exit 1; }',
+    '    proc_denial=$FAKE_CLAUDE_PROC_DENIAL ;;',
+    '  *" --dev-bind "*)',
+    '    [ -z "$FAKE_CLAUDE_DENIAL" ] || { printf "%s\\n" "$FAKE_CLAUDE_DENIAL" >&2; exit 1; }',
+    '    exec socat -V ;;',
+    'esac',
+    'case " $* " in',
+    '  *" --proc "*) [ -z "$proc_denial" ] || { printf "%s\\n" "$proc_denial" >&2; exit 1; } ;;',
+    'esac',
+    '[ -z "$FAKE_BWRAP_DENIAL" ] || { printf "%s\\n" "$FAKE_BWRAP_DENIAL" >&2; exit 1; }',
+  ].join("\n"));
+  const result = spawnSync("/bin/sh", ["-c", script, marker, profile, mode], {
+    env: {
+      PATH: bin,
+      FAKE_APPARMOR: host.apparmor && options.includes(`apparmor=${profile}`) ? `${profile} (enforce)` : "unconfined",
+      FAKE_SECCOMP: options.some((arg) => arg.startsWith("seccomp={")) && !host.sandboxNoSeccomp ? "2" : "0",
+      FAKE_BWRAP_ATTEMPTS: join(root, "bwrap-attempts"),
+      FAKE_BWRAP_PROC_DENIAL: host.sandboxProcError ?? "",
+      FAKE_BWRAP_DENIAL: host.sandboxError ?? "",
+      FAKE_SHARED_DENIAL: host.sandboxSharedError ?? "",
+      FAKE_SHARED_PROC_DENIAL: host.sandboxSharedProcError ?? "",
+      FAKE_CLAUDE_DENIAL: host.sandboxClaudeError ?? "",
+      FAKE_CLAUDE_BASH_DENIAL: host.sandboxClaudeBashError ?? "",
+      FAKE_CLAUDE_PROC_DENIAL: host.sandboxClaudeProcError ?? "",
+    },
+    encoding: "utf8",
+  });
+  if (probeName && runMeta?.autoRemove) rmSync(dir(probeName), { recursive: true, force: true });
+  if (!host.sandboxDropsOutput) process.stdout.write(result.stdout);
+  if (result.status !== 0) fail(result.stderr.trim(), result.status ?? 1);
+}
+
 function run(rest) {
   if (rest.at(-1) === "du -sk /from") return console.log(`${host.snapshotVolumeKiB ?? 1024} /from`);
   if (rest.at(-1) === "df -Pk /space") return console.log(`Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/fake 1000000 ${host.snapshotUsedKiB ?? 100000} 900000 10% /space`);
@@ -295,6 +396,17 @@ function run(rest) {
     return;
   }
   if (!(image in read("images.json", {}))) fail(`Unable to find image '${image}' locally\ndocker: Error response from daemon: No such image: ${image}`, 125);
+  if (command.at(-3) === "bbbox-codex-sandbox") {
+    const flags = rest.slice(0, at);
+    const nameAt = flags.indexOf("--name");
+    const labels = Object.fromEntries(flags.flatMap((arg, i) => (flags[i - 1] === "--label" ? [arg.split(/=(.*)/s).slice(0, 2)] : [])));
+    return sandboxProbe(command.slice(-5), securityOptions(flags, "run"), {
+      name: nameAt >= 0 ? flags[nameAt + 1] : null,
+      image,
+      labels,
+      autoRemove: flags.includes("--rm"),
+    });
+  }
   if (command.includes("/usr/sbin/unix_chkpwd")) {
     if (host.apparmorRefusesSetgid) fail("/usr/sbin/unix_chkpwd: error while loading shared libraries: /usr/lib/x86_64-linux-gnu/libc.so.6: cannot apply additional memory protection after relocation: Permission denied", 127);
     return console.log("-1");
@@ -349,6 +461,7 @@ function create(rest) {
     else options[flag] = value();
   }
   const [image, ...command] = rest.slice(i);
+  const security = securityOptions(rest.slice(0, i), "create");
   const name = options["--name"];
   checkCpus(options["--cpuset-cpus"]);
   checkMounts(mounts);
@@ -386,10 +499,11 @@ function create(rest) {
       MemorySwap: Number.parseInt(options["--memory-swap"], 10) * MiB,
       ShmSize: Number.parseInt(options["--shm-size"], 10) * MiB,
       Privileged: options["--privileged"] === true,
+      SecurityOpt: security,
       Init: options["--init"] === true,
       RestartPolicy: { Name: options["--restart"] },
       Devices: devices,
-      Mounts: mounts,
+      ...(mounts.length ? { Mounts: mounts } : {}),
     },
     NetworkSettings: { Networks: { [network]: { IPAddress: "" } } },
   });
@@ -496,7 +610,7 @@ function container(command, rest) {
     case "create":
       return create(rest);
     case "run":
-      return run(rest.filter((arg) => arg !== "--rm"));
+      return run(rest);
     case "ls": {
       const filters = [];
       for (let i = 0; i < rest.length; i++) if (rest[i] === "--filter") filters.push(rest[++i].replace(/^label=/, ""));
@@ -511,9 +625,33 @@ function container(command, rest) {
       return;
     }
     case "inspect": {
-      const refs = rest.filter((ref) => !ref.startsWith("-"));
+      const at = rest.indexOf("--format");
+      const format = at === -1 ? null : rest[at + 1];
+      const refs = rest.filter((ref, index) => !ref.startsWith("-") && (at === -1 || index !== at + 1));
       const found = refs.map((ref) => [ref, find(ref)]);
-      console.log(JSON.stringify(found.filter(([, entry]) => entry).map(([, entry]) => ({ ...entry, SizeRw: host.snapshotLayerBytes ?? 4096, Mounts: host.snapshotMounts ?? (entry.HostConfig.Mounts ?? []).map((mount) => ({ Type: mount.Type, Name: mount.Name, Destination: mount.Target, RW: !mount.ReadOnly })) })), null, 2));
+      const entries = found.filter(([, entry]) => entry).map(([, entry]) => ({ ...entry, SizeRw: host.snapshotLayerBytes ?? 4096, Mounts: host.snapshotMounts ?? (entry.HostConfig.Mounts ?? []).map((mount) => ({ Type: mount.Type, Name: mount.Name, Destination: mount.Target, RW: !mount.ReadOnly })) }));
+      if (format) {
+        const lookup = (rootValue, path, optional) => {
+          let current = rootValue;
+          for (let index = 0; index < path.length; index++) {
+            const key = path[index];
+            if (current === null || current === undefined || typeof current !== "object" || !(key in current)) {
+              if (optional && index === path.length - 1) return null;
+              fail(`template parsing error: template: :1: executing "" at <.${path.slice(0, index + 1).join(".")}>: map has no entry for key "${key}"`);
+            }
+            current = current[key];
+          }
+          return current;
+        };
+        for (const entry of entries) {
+          console.log(format.replace(/{{json (?:\(index (\.[\w.]+) "([^"]+)"\)|(\.[\w.]+))}}/g, (_, indexed, key, field) => {
+            if (indexed) return JSON.stringify(lookup(entry, [...indexed.slice(1).split("."), key], true));
+            return JSON.stringify(lookup(entry, field.slice(1).split("."), false));
+          }));
+        }
+      } else {
+        console.log(JSON.stringify(entries, null, 2));
+      }
       const missing = found.find(([, entry]) => !entry);
       if (missing) fail(`Error response from daemon: No such container: ${missing[0]}`);
       return;
@@ -671,6 +809,7 @@ function exec(rest) {
   if (lxcfsBroken && (found.HostConfig.Mounts ?? []).some((mount) => mount.Target === "/proc/meminfo") && rest.slice(i + 1).includes("/proc/meminfo")) {
     fail("head: cannot open '/proc/meminfo' for reading: Transport endpoint is not connected", 1);
   }
+  if (rest.at(-3) === "bbbox-codex-sandbox") return sandboxProbe(rest.slice(-5), found.HostConfig.SecurityOpt ?? []);
   const name = found.Name.slice(1);
   if (host.holdExecUntil && new RegExp(host.holdExecMatching ?? "").test([name, ...rest.slice(i + 1)].join(" "))) waitFor(host.holdExecUntil);
   const home = join(dir(name), "home");

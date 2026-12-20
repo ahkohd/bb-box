@@ -697,6 +697,21 @@ export function agentMessageOf(error: unknown): string | null {
 export type IdentitySource = "eth" | "device" | "value";
 export type ForkArming = "network" | "boot";
 
+const DOCTOR_DEADLINES = new WeakMap<AbortSignal, number>();
+
+export function setDoctorDeadline(signal: AbortSignal, deadlineMs: number): void {
+  DOCTOR_DEADLINES.set(signal, deadlineMs);
+}
+
+export function doctorDeadlineOf(signal?: AbortSignal): number | null {
+  return signal ? (DOCTOR_DEADLINES.get(signal) ?? null) : null;
+}
+
+export type SpareSettingsCheck =
+  | { readonly is: "matches" }
+  | { readonly is: "mismatch"; readonly reason?: string }
+  | { readonly is: "unchecked" };
+
 export interface Backend {
   /** Unique among active backends, stable across restarts. Stored with each box. */
   readonly id: string;
@@ -912,6 +927,8 @@ export interface Backend {
    * cannot tell either, and keeps the spare.
    */
   fromCurrentBuild?(guest: Guest, kind: string, signal?: AbortSignal): Promise<boolean | null>;
+
+  spareMatchesSettings?(guest: Guest, signal?: AbortSignal): Promise<SpareSettingsCheck>;
 
   /** What its boxes take that another backend's must not, for the doctor. */
   footprint?(): Footprint;

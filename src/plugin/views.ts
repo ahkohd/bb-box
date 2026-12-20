@@ -938,12 +938,15 @@ export function draftText(draft: Draft): string {
 }
 
 /** What a try of a script did (049): a line per check, then the build's last lines. */
-export function tryText(result: TryResult): string {
+export function tryText(result: TryResult, audience: "person" | "agent" = "person"): string {
   // The first check is the script's own, in the build box; a later one failing means the script passed, and says which to fix.
   const where = `on ${result.backend} (${result.kind}), in ${result.seconds} s, as a build runs it`;
+  const reason = audience === "agent"
+    ? (result.agentReason !== undefined ? result.agentReason : result.reason ? factsOnly(result.reason, "It failed.") : null)
+    : result.reason;
   const failed = result.checks.find((check) => !check.ok);
-  const head = result.reason
-    ? `The try on ${result.backend} (${result.kind}) did not finish, after ${result.seconds} s: ${result.reason}`
+  const head = reason
+    ? `The try on ${result.backend} (${result.kind}) did not finish, after ${result.seconds} s: ${reason}`
     : result.ok || !failed
       ? `The script ${result.ok ? "passed" : "failed"} ${where}.`
       : failed === result.checks[0]
@@ -951,7 +954,10 @@ export function tryText(result: TryResult): string {
         : `The script passed ${where}, but this failed: ${failed.name}.`;
   const checks = result.checks.map((check) => `- ${check.name}: ${check.ok ? "ok" : "FAIL"}, ${check.detail}`);
   const lines = result.output.length ? ["", `The build's last ${result.output.length} lines:`, ...result.output] : [];
-  const kept = result.kept ? [result.kept.box ? `Kept box ${result.kept.box} (${result.kept.detail}).` : `Kept no box: ${result.kept.detail}`] : [];
+  const keptDetail = result.kept
+    ? (audience === "agent" ? (result.kept.agentDetail ?? factsOnly(result.kept.detail, "It failed.")) : result.kept.detail)
+    : null;
+  const kept = result.kept ? [result.kept.box ? `Kept box ${result.kept.box} (${keptDetail}).` : `Kept no box: ${keptDetail}`] : [];
   return [head, ...checks, ...kept, ...lines].join("\n");
 }
 
@@ -1087,8 +1093,11 @@ export function movedText(copy: MovedCopy): string {
 
 export const RECENT_EVENTS = 5;
 
-export function eventForAgent(event: BoxEvent): BoxEvent {
-  return event.words ? { ...event, words: factsOnly(event.words.replaceAll(holderWords(OPERATOR), agentHolderWords(OPERATOR)), "") || null } : event;
+export function eventForAgent(event: BoxEvent, legacyError?: BoxRecord["agentError"]): BoxEvent {
+  const { agentWords, ...shown } = event;
+  const legacyWords = event.kind === "acquire-failed" && legacyError && legacyError.of === event.words ? legacyError.words : null;
+  const words = agentWords ?? legacyWords ?? shown.words;
+  return { ...shown, words: words ? factsOnly(words.replaceAll(holderWords(OPERATOR), agentHolderWords(OPERATOR)), "") || null : null };
 }
 
 export function eventLine(event: BoxEvent): string {

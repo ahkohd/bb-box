@@ -9,7 +9,8 @@ import { BY_COMMAND } from "../src/core/box-log.ts";
 import { snapshotLine } from "../src/core/snapshot.ts";
 import { BILL_FRESH_MS, billedRate, billedWords, ceilingVerdict, heldRate, pendingOn } from "../src/core/snapshot-cost.ts";
 import { snapshotsTab } from "../src/plugin/snapshots-tab.ts";
-import type { Backend, Guest, Price } from "../src/backends/types.ts";
+import { AudienceError, type Backend, type Guest, type Price } from "../src/backends/types.ts";
+import { restoreErrorForAgent } from "../src/core/snapshots.ts";
 import { COMMAND, THREAD, armedWorld, readyBox, rejection, standing, untilHeld, world, type World } from "./snapshot-world.ts";
 
 const PRICE = { amount: 0.056, currency: "USD" as const, per: "day" as const, known: true, included: 2 };
@@ -325,11 +326,11 @@ function onlyOldGuest(state: World, old: Guest): void {
   };
 }
 
-function startsOnly(state: World, old: Guest): void {
+function startsOnly(state: World, old: Guest, failure = new Error("boat cancelled the sandbox")): void {
   const target = state.backend as unknown as Record<string, unknown>;
   const start = target.start as (guest: Guest, ...rest: unknown[]) => Promise<unknown>;
   target.start = async (guest: Guest, ...rest: unknown[]) => {
-    if (guest.ref !== old.ref) throw new Error("boat cancelled the sandbox");
+    if (guest.ref !== old.ref) throw failure;
     return start(guest, ...rest);
   };
 }
@@ -373,10 +374,17 @@ test("Astra 2: a new guest that does not start and cannot be confirmed gone star
   const box = await readyBox(state);
   const target = (await state.snapshots.take(COMMAND, box, standing(box), { name: "then" })).snapshot!;
   const old = box.guest!;
-  startsOnly(state, old);
+  startsOnly(state, old, new AudienceError("Bubblewrap is missing. Rebuild the box image.", "Bubblewrap is missing."));
   onlyOldGuest(state, old);
   const refused = await rejection(state.snapshots.restore(COMMAND, box, standing(box), target.id));
   assert.equal(refused.code, "unreachable");
+  assert.match(refused.message, /Rebuild the box image/);
+  assert.match(refused.agentMessage ?? "", /Bubblewrap is missing.*could not confirm the new guest/);
+  assert.doesNotMatch(refused.agentMessage ?? "", /Rebuild the box image/);
+  const pending = state.store.unsettled().find((each) => each.kind === "restore")!;
+  assert.match(pending.error ?? "", /Rebuild the box image/);
+  assert.match(restoreErrorForAgent(pending) ?? "", /Bubblewrap is missing.*could not confirm the new guest/);
+  assert.doesNotMatch(restoreErrorForAgent(pending) ?? "", /Rebuild the box image/);
   assert.equal(await state.backend.power(old), "stopped", "the old guest is not started while the new one may still run");
 });
 
@@ -511,7 +519,7 @@ test("R5: a restart while putting the old guest back resumes it from its journal
   const box = await readyBox(state);
   const target = (await state.snapshots.take(COMMAND, box, standing(box), { name: "target" })).snapshot!;
   const old = box.guest!;
-  startsOnly(state, old);
+  startsOnly(state, old, new AudienceError("Bubblewrap is missing. Rebuild the box image.", "Bubblewrap is missing."));
   const update = state.boxes.update.bind(state.boxes);
   let crashed = false;
   state.boxes.update = (async (...args: Parameters<typeof update>) => {
@@ -531,6 +539,14 @@ test("R5: a restart while putting the old guest back resumes it from its journal
   onProvider(state, 10);
   await state.snapshots.recover();
   assert.equal(state.store.operation(cut.id)!.state, "failed");
+  const restored = state.store.operation(cut.id)!;
+  assert.match(restored.error ?? "", /Rebuild the box image/);
+  assert.match(restoreErrorForAgent(restored) ?? "", /Bubblewrap is missing.*deleted the new guest/);
+  assert.doesNotMatch(restoreErrorForAgent(restored) ?? "", /Rebuild the box image/);
+  const event = state.log.events(box.id).find((event) => event.kind === "restore-failed");
+  assert.match(event?.words ?? "", /Rebuild the box image/);
+  assert.match(event?.agentWords ?? "", /Bubblewrap is missing.*deleted the new guest/);
+  assert.doesNotMatch(event?.agentWords ?? "", /Rebuild the box image/);
   const after = (await state.boxes.find(box.id))!;
   assert.equal(after.guest!.ref, old.ref);
   assert.equal(after.state, "ready");

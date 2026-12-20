@@ -7,6 +7,8 @@
 // runs an image the setup guide builds from the same guest scripts as the
 // Proxmox LXC templates (setup/docker/README.md).
 
+import { posix, win32 } from "node:path";
+import type { CodexSandboxProfiles } from "./codex-sandbox.ts";
 import { endpointOf } from "../../host/relay.ts";
 import { BOXES_PER_CARD, DESKTOP_GPU_MIB, MOST_GPU_MEMORY_MIB, SERVER_GPU_MIB } from "../card-check.ts";
 import type { BackendPart, FieldDescriptor, FieldProblem, ParsedBackend } from "../types.ts";
@@ -32,6 +34,7 @@ export interface DockerConfig {
   readonly images: Readonly<Record<DockerKind, string | null>>;
   /** Whether boxes are privileged containers with their own Docker daemon: on unless set (041). */
   readonly docker: boolean;
+  readonly codexSandbox: CodexSandboxProfiles | null;
   /** The network bb-box makes for its boxes and keeps them on. */
   readonly network: string;
   /** The most bb-box containers on the host, counting every install's. */
@@ -62,6 +65,8 @@ export const DOCKER_KEYS = {
   desktopImage: "desktop-image",
   waylandImage: "wayland-desktop-image",
   privileged: "privileged",
+  sandboxSeccomp: "sandbox-seccomp-profile",
+  sandboxAppArmor: "sandbox-apparmor-profile",
   gpus: "gpus",
   boxesPerCard: "boxes-per-card",
   wholeCards: "whole-cards",
@@ -118,6 +123,20 @@ export const DOCKER_FIELDS: Readonly<Record<string, FieldDescriptor>> = {
       "Gives each box its own Docker daemon, started by its first docker command. Each box then runs as a privileged container, which can take over the Docker host. Off, or on rootless Docker, boxes say No Docker.",
     group: "boxes",
     default: true,
+  },
+  [DOCKER_KEYS.sandboxSeccomp]: {
+    type: "string",
+    label: "Sandbox seccomp file",
+    description: "Absolute path to a seccomp JSON file where the Docker CLI runs. Set both sandbox profiles and turn off Docker in boxes to allow nested Bubblewrap. Empty leaves Docker's defaults.",
+    group: "advanced",
+    default: "",
+  },
+  [DOCKER_KEYS.sandboxAppArmor]: {
+    type: "string",
+    label: "Sandbox AppArmor profile",
+    description: "Name of a dedicated enforcing AppArmor profile loaded on the Docker daemon's Linux host. Set both sandbox profiles and turn off Docker in boxes to allow nested Bubblewrap. Empty leaves Docker's defaults.",
+    group: "advanced",
+    default: "",
   },
   [DOCKER_KEYS.gpus]: {
     type: "boolean",
@@ -249,6 +268,23 @@ export function parseDockerPart(part: BackendPart): ParsedBackend<DockerConfig> 
   if (!linux && !desktop && !wayland) problem(DOCKER_KEYS.linuxImage, "Docker: give a linux or a desktop image.");
   // On unless set to false (041).
   const privileged = values[DOCKER_KEYS.privileged] !== false;
+  const seccomp = text(values, DOCKER_KEYS.sandboxSeccomp);
+  const apparmor = text(values, DOCKER_KEYS.sandboxAppArmor);
+  for (const key of [DOCKER_KEYS.sandboxSeccomp, DOCKER_KEYS.sandboxAppArmor]) {
+    if (isSet(values[key]) && typeof values[key] !== "string") problem(key, "Docker: give a profile as text, or leave it empty.");
+  }
+  if (seccomp || apparmor) {
+    if (!seccomp) problem(DOCKER_KEYS.sandboxSeccomp, "Docker: give a seccomp file as well as an AppArmor profile for nested Bubblewrap.");
+    if (!apparmor) problem(DOCKER_KEYS.sandboxAppArmor, "Docker: give an AppArmor profile as well as a seccomp file for nested Bubblewrap.");
+    if (privileged) problem(DOCKER_KEYS.privileged, "Docker: turn off Docker in boxes to use nested Bubblewrap.");
+  }
+  if (seccomp && (!(posix.isAbsolute(seccomp) || /^[A-Za-z]:/.test(seccomp) && win32.isAbsolute(seccomp)) || /[\x00-\x1f\x7f]/.test(seccomp))) {
+    problem(DOCKER_KEYS.sandboxSeccomp, "Docker: give an absolute path to the seccomp JSON file where the Docker CLI runs.");
+  }
+  if (apparmor && (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(apparmor) || /^(unconfined|docker-default)$/i.test(apparmor))) {
+    problem(DOCKER_KEYS.sandboxAppArmor, "Docker: give the name of a dedicated enforcing AppArmor profile loaded on the Docker host, not a path or a Docker default.");
+  }
+  const codexSandbox = seccomp && apparmor ? { seccomp, apparmor } : null;
   const gpu = (isSet(values[DOCKER_KEYS.gpus]) ? values[DOCKER_KEYS.gpus] : values[DOCKER_KEYS.gpuDesktops]) === true;
   const images: Record<DockerKind, string | null> = {
     linux: linux || null,
@@ -271,7 +307,7 @@ export function parseDockerPart(part: BackendPart): ParsedBackend<DockerConfig> 
   if (!(reserveMemoryMiB >= 0)) problem(DOCKER_KEYS.reserveMemoryMiB, "Docker: the memory kept free cannot be negative.");
 
   if (problems.length) return { ok: false, problems };
-  return { ok: true, config: { host: host || null, machine: machineId, images, docker: privileged, network, boxes, gpus: gpu, boxesPerCard, gpuMemoryMiB, reserveMemoryMiB, machineDockerHost: machineTarget || null } };
+  return { ok: true, config: { host: host || null, machine: machineId, images, docker: privileged, codexSandbox, network, boxes, gpus: gpu, boxesPerCard, gpuMemoryMiB, reserveMemoryMiB, machineDockerHost: machineTarget || null } };
 }
 
 export function machineDockerHost(backends: readonly { readonly type: string; readonly fields: Readonly<Record<string, unknown>> }[], hostId: string): string | null {

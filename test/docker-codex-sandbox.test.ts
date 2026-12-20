@@ -1,0 +1,1252 @@
+import "./check-test-machine.mjs";
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { delimiter, join } from "node:path";
+import { test } from "node:test";
+import { DockerBackend } from "../src/backends/docker/backend.ts";
+import { DockerCli, type DockerResult, type RunOptions } from "../src/backends/docker/cli.ts";
+import { codexSandboxArgs, requireMatchingCodexSandbox } from "../src/backends/docker/codex-sandbox.ts";
+import { parseDockerPart } from "../src/backends/docker/config.ts";
+import { setDoctorDeadline, type AcquireHooks, type BoxIdentity, type FieldValue } from "../src/backends/types.ts";
+import { Boxes, SPARES, describeError, describeErrorForAgent, errorForAgent } from "../src/core/boxes.ts";
+import type { GeneralConfig } from "../src/core/config.ts";
+import { boundedDoctor } from "../src/plugin/configuration.ts";
+import { dockerConfig, fakeDockerHost } from "./fake-docker.ts";
+import { MemoryStorage, tempDir, testContext } from "./helpers.ts";
+import { COMMAND, readyBox, standing, world } from "./snapshot-world.ts";
+
+const PROFILE = "bbbox-codex";
+const POLICY = { defaultAction: "SCMP_ACT_ERRNO", syscalls: [] };
+const BACKEND_FIELDS = { privileged: false, "desktop-image": "", "wayland-desktop-image": "" };
+const CHECK = "docker.codex-sandbox";
+const PROC_DENIAL = "bwrap: Can't mount proc on /newroot/proc: Operation not permitted";
+const PADDED_POLICY = JSON.stringify(POLICY).padEnd(1024 * 1024 + 1, " ");
+const ISOLATION = [
+  "--new-session", "--die-with-parent", "--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net",
+  "--ro-bind", "/", "/", "--dev", "/dev",
+];
+const PROBE_WITH_PROC = [...ISOLATION, "--proc", "/proc", "--", "/bin/true"];
+const PROBE_WITHOUT_PROC = [...ISOLATION, "--", "/bin/true"];
+const SHARED_WITH_PROC = PROBE_WITH_PROC.filter((arg) => arg !== "--unshare-net").join(" ");
+const SHARED_WITHOUT_PROC = PROBE_WITHOUT_PROC.filter((arg) => arg !== "--unshare-net").join(" ");
+const CLAUDE_PROBE = ["--unshare-user", "--unshare-net", "--dev-bind", "/", "/", "--", "socat", "-V"].join(" ");
+const CLAUDE_ISOLATION = ISOLATION.filter((arg) => arg !== "--unshare-ipc");
+const CLAUDE_WITH_PROC = [...CLAUDE_ISOLATION, "--proc", "/proc", "--", "/bin/true"].join(" ");
+const BOX: BoxIdentity = {
+  boxId: "bx000000000001", threadId: "thr_123", name: "calm-otter", kind: "linux", createdAt: 1,
+  size: { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "none" },
+};
+const hooks: AcquireHooks = { claim: async () => {}, starting: async () => {}, timing: () => {} };
+const signal = () => AbortSignal.timeout(30_000);
+
+function setup(host: Record<string, unknown> = {}, backend: Record<string, FieldValue> = {}) {
+  const fake = fakeDockerHost({ apparmor: true, ...host });
+  const path = join(tempDir("codex-sandbox"), "seccomp profile.json");
+  writeFileSync(path, JSON.stringify(POLICY, null, 2));
+  const fields = { ...BACKEND_FIELDS, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE, ...backend };
+  const make = (config = dockerConfig(fields), context = testContext()) =>
+    new DockerBackend(config, context, { binary: fake.binary, readyTimeoutMs: 2_000 });
+  return { fake, fields, path, make };
+}
+
+function options(args: readonly string[]): string[] {
+  return args.flatMap((arg, i) => args[i - 1] === "--security-opt" ? [arg] : []);
+}
+
+function assertUnprivileged(args: readonly string[]): void {
+  for (const flag of ["--privileged", "--cap-add", "--volume"]) assert.ok(!args.includes(flag), flag);
+  assert.doesNotMatch(args.join(" "), /unconfined|\/var\/run\/docker\.sock/);
+}
+
+test("sandbox profiles are opt-in, paired, named and for unprivileged Docker boxes only", () => {
+  const parse = (fields: Record<string, FieldValue>) => parseDockerPart({ id: "docker", hosts: [], fields });
+  const seccomp = { "sandbox-seccomp-profile": "/etc/bb-box/seccomp.json" };
+  const apparmor = { "sandbox-apparmor-profile": PROFILE };
+  assert.equal(dockerConfig().codexSandbox, null);
+  assert.equal(dockerConfig({ privileged: false }).codexSandbox, null);
+  assert.deepEqual(dockerConfig({ privileged: false, ...seccomp, ...apparmor }).codexSandbox, { seccomp: seccomp["sandbox-seccomp-profile"], apparmor: PROFILE });
+  for (const [fields, problem] of [
+    [{ ...seccomp, ...apparmor }, "privileged"],
+    [{ privileged: false, ...seccomp }, "sandbox-apparmor-profile"],
+    [{ privileged: false, ...apparmor }, "sandbox-seccomp-profile"],
+    [{ privileged: false, ...apparmor, "sandbox-seccomp-profile": "unconfined" }, "sandbox-seccomp-profile"],
+    [{ privileged: false, ...apparmor, "sandbox-seccomp-profile": true }, "sandbox-seccomp-profile"],
+    [{ privileged: false, ...seccomp, "sandbox-apparmor-profile": "unconfined" }, "sandbox-apparmor-profile"],
+    [{ privileged: false, ...seccomp, "sandbox-apparmor-profile": "/etc/apparmor.d/example" }, "sandbox-apparmor-profile"],
+    [{ privileged: false, ...seccomp, "sandbox-apparmor-profile": "docker-default" }, "sandbox-apparmor-profile"],
+  ] as const) {
+    const parsed = parse(fields);
+    assert.ok(!parsed.ok && parsed.problems.some((each) => each.path === problem), JSON.stringify(parsed));
+  }
+});
+
+test("an ordinary unprivileged box keeps Docker's defaults and runs no sandbox probe", async () => {
+  const { fake, make } = setup();
+  const backend = make(dockerConfig(BACKEND_FIELDS));
+  const guest = await backend.acquire(BOX, null, hooks, signal());
+  assert.equal(fake.inspect(guest.ref).HostConfig.Privileged, false);
+  assert.deepEqual(fake.inspect(guest.ref).HostConfig.SecurityOpt, []);
+  assert.ok(!(await backend.doctor(signal())).checks.some((check) => check.id === CHECK));
+  assert.ok(!fake.calls().some((args) => args.includes("bbbox-codex-sandbox")));
+});
+
+for (const host of ["ssh://box@docker.example", "tcp://192.0.2.10:2376", "bb:host_m1"]) {
+  test(`the calling Docker CLI reads seccomp and passes the AppArmor name for ${host}`, async () => {
+    const { fake, make, path, fields } = setup();
+    const relay = "unix:///tmp/bb-box-relay/host_m1.sock";
+    let relayed = 0;
+    const context = { ...testContext(), machines: {
+      dockerHost: () => relay, ready: async () => { relayed++; }, name: () => "Docker server", connected: async () => true,
+    } };
+    const backend = make(dockerConfig({ ...fields, host }), context);
+    const guest = await backend.acquire(BOX, null, hooks, signal());
+    const raw = readFileSync(join(fake.root, "log"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
+    const create = raw.find((args) => args[2] === "container" && args[3] === "create");
+    assert.ok(create);
+    assert.deepEqual(create.slice(0, 2), ["-H", host.startsWith("bb:") ? relay : host]);
+    assert.deepEqual(options(create), [`seccomp=${path}`, `apparmor=${PROFILE}`]);
+    assertUnprivileged(create);
+    const container = fake.inspect(guest.ref);
+    assert.equal(container.HostConfig.Privileged, false);
+    assert.deepEqual(container.HostConfig.SecurityOpt, [`seccomp=${JSON.stringify(POLICY)}`, `apparmor=${PROFILE}`]);
+    assert.equal(container.Config.Labels["bbbox.sandbox-apparmor"], PROFILE);
+    assert.ok(fake.calls().some((args) => args[0] === "exec" && args[1] === "--user" && args[2] === "box" && args.includes("bbbox-codex-sandbox")));
+    assert.equal(relayed > 0, host.startsWith("bb:"));
+    const recovered = await backend.acquire(BOX, guest, hooks, signal());
+    assert.equal(fake.inspect(recovered.ref).Id, container.Id);
+  });
+}
+
+for (const change of ["enabled", "disabled", "AppArmor changed", "seccomp changed", "unverifiable", "unreadable", "named image", "unchanged"] as const) {
+  test("ready spare policy eligibility: " + change, async () => {
+    const { fake, fields, make, path } = setup();
+    const named = change === "named image";
+    const image = "project:built";
+    if (named) {
+      const images = join(fake.root, "images.json");
+      writeFileSync(images, JSON.stringify({ ...JSON.parse(readFileSync(images, "utf8")), [image]: {} }));
+    }
+    const config = (optedIn: boolean) => dockerConfig(optedIn ? fields : BACKEND_FIELDS);
+    let backend = make(config(change !== "enabled"));
+    const boxes = new Boxes({
+      kv: new MemoryStorage(),
+      backends: {
+        get: (id) => id === backend.id ? backend : null,
+        active: () => [backend],
+        kinds: () => backend.kinds().map((kind) => ({ kind, backend })),
+      },
+      general: async () => ({ perThreadLimit: null, enrol: false, sizes: {}, spares: named ? {} : { linux: 1 } }) as GeneralConfig,
+      ...(named ? {
+        image: () => ({ name: "project", image: { script: "true", kinds: ["linux"], projects: [] } }),
+        baked: async () => ({ ref: image, build: null }),
+        imageSpares: async () => [{ name: "project", backend: backend.id, kind: "linux", ref: image }],
+      } : {}),
+      notify: () => {},
+      thread: async () => ({ state: "live", said: "live" }),
+      logError: () => {},
+    });
+    try {
+      await boxes.keepSpares();
+      await boxes.idle();
+      const [old] = await boxes.list(SPARES);
+      assert.equal(old?.state, "ready", old?.error ?? "");
+      assert.ok(old.guest);
+      if (named) assert.equal(old.image?.from, image);
+
+      if (change === "enabled" || change === "disabled") backend = make(config(change === "enabled"));
+      if (change === "AppArmor changed") backend = make(dockerConfig({ ...fields, "sandbox-apparmor-profile": "another-profile" }));
+      if (change === "seccomp changed" || named) writeFileSync(path, JSON.stringify({ ...POLICY, defaultErrnoRet: 13 }));
+      if (change === "unverifiable") {
+        const stored = fake.inspect(old.guest.ref);
+        writeFileSync(join(fake.root, "containers", old.guest.ref, "config.json"), JSON.stringify({
+          ...stored, HostConfig: { ...stored.HostConfig, SecurityOpt: null },
+        }));
+      }
+
+      if (change === "unreadable") unlinkSync(path);
+
+      const acquired = await boxes.acquire({ threadId: BOX.threadId, projectId: null, kind: "linux", ...(named ? { image: "project" } : {}) });
+      const ready = await boxes.settled(acquired);
+      if (change === "unreadable") {
+        assert.equal(ready?.state, "failed");
+        assert.match(ready.error ?? "", /opening seccomp profile/);
+        writeFileSync(path, JSON.stringify(POLICY));
+      } else {
+        assert.equal(ready?.state, "ready", ready?.error ?? "");
+      }
+      if (change === "unchanged") {
+        assert.equal(acquired.id, old.id);
+        assert.equal(typeof acquired.timings.spare, "number");
+      } else {
+        assert.notEqual(acquired.id, old.id);
+        assert.equal(acquired.timings.spare, undefined);
+        await boxes.keepSpares();
+        await boxes.idle();
+        const [replacement] = await boxes.list(SPARES);
+        assert.equal(replacement?.state, "ready", replacement?.error ?? "");
+        assert.notEqual(replacement.id, old.id);
+        assert.ok(!fake.containers().includes(old.guest.ref));
+        assert.ok(replacement.guest);
+        const security = fake.inspect(replacement.guest.ref).HostConfig.SecurityOpt;
+        assert.deepEqual(security, change === "disabled" ? [] : [
+          "seccomp=" + JSON.stringify(JSON.parse(readFileSync(path, "utf8"))),
+          "apparmor=" + (change === "AppArmor changed" ? "another-profile" : PROFILE),
+        ]);
+        if (named) {
+          const claimed = await boxes.acquire({ threadId: "thr_next", projectId: null, kind: "linux", image: "project" });
+          assert.equal(claimed.id, replacement.id, "a compatible named spare uses its own build");
+        }
+      }
+    } finally {
+      await boxes.keepSpares();
+      await boxes.dispose();
+    }
+  });
+}
+
+for (const optedIn of [false, true]) {
+  test(`a brief Docker outage keeps ready spares (${optedIn ? "sandbox on" : "sandbox off"})`, async () => {
+    const { fake, fields, make } = setup();
+    const backend = make(dockerConfig(optedIn ? fields : BACKEND_FIELDS));
+    const logs: string[] = [];
+    const boxes = new Boxes({
+      kv: new MemoryStorage(),
+      backends: {
+        get: (id) => id === backend.id ? backend : null,
+        active: () => [backend],
+        kinds: () => backend.kinds().map((kind) => ({ kind, backend })),
+      },
+      general: async () => ({ perThreadLimit: null, enrol: false, defaultKind: "linux", sizes: {}, spares: { linux: 1 } }),
+      notify: () => {},
+      thread: async () => ({ state: "live", said: "live" }),
+      log: (line) => logs.push(line),
+      logError: () => {},
+    });
+    try {
+      await boxes.keepSpares();
+      await boxes.idle();
+      const [ready] = await boxes.list(SPARES);
+      assert.equal(ready?.state, "ready", ready?.error ?? "");
+      assert.ok(ready.guest);
+
+      if (!optedIn) {
+        const before = fake.calls().length;
+        assert.deepEqual(await backend.spareMatchesSettings(ready.guest), { is: "matches" });
+        assert.equal(fake.calls().length, before, "unset sandbox fields skip container inspection");
+      }
+
+      fake.set({ down: true });
+      await boxes.keepSpares();
+      await boxes.idle();
+      const [duringOutage] = await boxes.list(SPARES);
+      assert.equal(duringOutage?.id, ready.id);
+      assert.equal(duringOutage?.state, "ready");
+      assert.ok(!logs.some((line) => line.includes("Releasing spare box")));
+
+      fake.set({ down: false });
+      await boxes.keepSpares();
+      await boxes.idle();
+      const [afterOutage] = await boxes.list(SPARES);
+      assert.equal(afterOutage?.id, ready.id);
+      assert.equal(afterOutage?.state, "ready");
+      assert.ok(fake.containers().includes(ready.guest.ref));
+
+      if (optedIn) {
+        fake.set({ down: true });
+        await assert.rejects(boxes.acquire({ threadId: BOX.threadId, projectId: null, kind: "linux" }));
+        assert.ok(logs.some((line) => line.includes(`Skipped spare box ${ready.name}: its settings could not be checked.`)), logs.join("\n"));
+        assert.ok(!logs.some((line) => line.includes("does not match its backend's settings")), logs.join("\n"));
+        assert.ok(!logs.some((line) => line.includes("The upkeep replaces it")), logs.join("\n"));
+      }
+    } finally {
+      fake.set({ down: false });
+      await boxes.dispose();
+    }
+  });
+}
+
+for (const fault of [
+  { name: "missing", breakFile: (file: string) => unlinkSync(file), expected: /is unreadable where the Docker CLI runs/ },
+  { name: "BOM", breakFile: (file: string) => writeFileSync(file, "\uFEFF" + JSON.stringify(POLICY)), expected: /starts with a UTF-8 byte order mark \(BOM\), which Docker rejects/ },
+  { name: "not JSON", breakFile: (file: string) => writeFileSync(file, "not json"), expected: /is not a JSON profile where the Docker CLI runs/ },
+] as const) {
+  test(`upkeep names the unreadable seccomp file when releasing a spare (${fault.name})`, async () => {
+    const { fields, make, path } = setup();
+    const backend = make(dockerConfig(fields));
+    const logs: string[] = [];
+    const boxes = new Boxes({
+      kv: new MemoryStorage(),
+      backends: {
+        get: (id) => id === backend.id ? backend : null,
+        active: () => [backend],
+        kinds: () => backend.kinds().map((kind) => ({ kind, backend })),
+      },
+      general: async () => ({ perThreadLimit: null, enrol: false, defaultKind: "linux", sizes: {}, spares: { linux: 1 } }),
+      notify: () => {},
+      thread: async () => ({ state: "live", said: "live" }),
+      log: (line) => logs.push(line),
+      logError: () => {},
+    });
+    try {
+      await boxes.keepSpares();
+      await boxes.idle();
+      const [ready] = await boxes.list(SPARES);
+      assert.equal(ready?.state, "ready", ready?.error ?? "");
+
+      fault.breakFile(path);
+      await boxes.keepSpares();
+      await boxes.idle();
+      const releaseLog = logs.find((line) => line.includes(`Releasing spare box ${ready.name}:`));
+      assert.ok(releaseLog, logs.join("\n"));
+      assert.ok(releaseLog.includes(path), releaseLog);
+      assert.match(releaseLog, fault.expected);
+    } finally {
+      writeFileSync(path, JSON.stringify(POLICY));
+      await boxes.dispose();
+    }
+  });
+}
+
+test("a direct WSL backend passes the unchanged profile path to the CLI in its distribution", () => {
+  const path = "/etc/bb-box/seccomp profile.json";
+  const args = new DockerCli("wsl://box@docker").argv([
+    "container", "create", ...codexSandboxArgs({ seccomp: path, apparmor: PROFILE }), "bbbox/linux:1",
+  ]);
+  assert.deepEqual(args, [
+    "wsl.exe", "-d", "docker", "-u", "box", "-e", "docker", "container", "create",
+    "--security-opt", `seccomp=${path}`, "--security-opt", `apparmor=${PROFILE}`, "bbbox/linux:1",
+  ]);
+});
+
+test("a direct WSL backend verifies recovery using the CLI distribution and user", { skip: process.platform === "win32" }, async () => {
+  const { fake, fields } = setup();
+  const previous = await new DockerBackend(dockerConfig(fields), testContext(), { binary: fake.binary }).acquire(BOX, null, hooks, signal());
+  const [container] = await new DockerCli(null, fake.binary).inspect([previous.ref], signal());
+  assert.ok(container);
+  const bin = tempDir("fake-wsl-cli");
+  const remotePath = "/etc/bb-box/cli-only seccomp.json";
+  const call = join(bin, "call.json");
+  const fixture = join(bin, "policy.json");
+  writeFileSync(fixture, PADDED_POLICY);
+  writeFileSync(join(bin, "wsl.exe"), [
+    `#!${process.execPath}`,
+    'const { readFileSync, writeFileSync } = require("node:fs");',
+    `writeFileSync(${JSON.stringify(call)}, JSON.stringify(process.argv.slice(2)));`,
+    `process.stdout.write(readFileSync(${JSON.stringify(fixture)}));`,
+  ].join("\n"), { mode: 0o755 });
+  const savedPath = process.env.PATH;
+  process.env.PATH = bin + (savedPath ? delimiter + savedPath : "");
+  try {
+    const cli = new DockerCli("wsl://box@docker");
+    const profiles = { seccomp: remotePath, apparmor: PROFILE };
+    await requireMatchingCodexSandbox(cli, container, profiles, signal());
+    const args = JSON.parse(readFileSync(call, "utf8")) as string[];
+    assert.deepEqual(args.slice(0, 7), ["-d", "docker", "-u", "box", "-e", "sh", "-c"]);
+    assert.ok(args.slice(8).includes(remotePath));
+    writeFileSync(fixture, JSON.stringify({ ...POLICY, defaultErrnoRet: 13 }));
+    await assert.rejects(requireMatchingCodexSandbox(cli, container, profiles, signal()), /different seccomp policy/);
+  } finally {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+  }
+});
+
+function recoveryWords(reason: RegExp): (error: unknown) => boolean {
+  return (error) => {
+    const person = describeError(error, "Acquiring the box");
+    const agent = describeErrorForAgent(error, "Acquiring the box");
+    assert.match(person, reason);
+    assert.match(person, /check the sandbox profile settings, then create a new box/i);
+    assert.match(agent, reason);
+    assert.doesNotMatch(agent, /check the sandbox profile settings|create a new box|use a readable JSON profile/i);
+    return true;
+  };
+}
+
+test("recovery cannot verify a client file that vanished", async () => {
+  const { fake, make, path } = setup();
+  const previous = await make().acquire(BOX, null, hooks, signal());
+  const cli = new DockerCli(null, fake.binary);
+  const [container] = await cli.inspect([previous.ref], signal());
+  assert.ok(container);
+  const profiles = { seccomp: path, apparmor: PROFILE };
+  unlinkSync(path);
+  await assert.rejects(requireMatchingCodexSandbox(cli, container, profiles, signal()), recoveryWords(/seccomp policy cannot be checked/));
+});
+
+function writeInspectedContainer(root: string, name: string, id: string, policy: string, labels: Record<string, string>) {
+  const dir = join(root, "containers", name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "config.json"), JSON.stringify({
+    Id: id, Name: "/" + name, Config: { Labels: labels },
+    HostConfig: { Privileged: false, SecurityOpt: ["seccomp=" + policy, "apparmor=" + PROFILE] },
+  }));
+}
+
+test("Docker splits truncated multi-container inspect output without splitting normal calls", async () => {
+  const fake = fakeDockerHost();
+  const large = JSON.stringify({ ...POLICY, comment: "x".repeat(900 * 1024) });
+  const refs = Array.from({ length: 10 }, (_, index) => "box-" + index);
+  for (const [index, ref] of refs.entries()) {
+    writeInspectedContainer(fake.root, ref, (index + 1).toString(16).padStart(64, "0"), large, { "bbbox.install": "test" });
+  }
+  const cli = new DockerCli(null, fake.binary);
+  const inspected = await cli.list({ "bbbox.install": "test" }, signal());
+  assert.deepEqual(inspected.map(({ name }) => name).sort(), refs);
+  assert.ok(inspected.every(({ securityOptions }) => securityOptions?.includes("seccomp=" + large)));
+
+  const inspectCalls = () => fake.calls().filter((args) => args[0] === "container" && args[1] === "inspect");
+  assert.deepEqual(inspectCalls().map((args) => args.length - 2), [10, 5, 5]);
+  assert.deepEqual((await cli.inspect(refs.slice(0, 2), signal())).map(({ name }) => name), refs.slice(0, 2));
+  assert.deepEqual(inspectCalls().map((args) => args.length - 2), [10, 5, 5, 2]);
+});
+
+test("Docker retries a single large inspect with a bounded larger capture", async () => {
+  const { fake, path } = setup();
+  const putPolicy = (commentMiB: number) => {
+    const policy = JSON.stringify({ ...POLICY, comment: "x".repeat(commentMiB * 1024 * 1024) });
+    writeFileSync(path, policy);
+    writeInspectedContainer(fake.root, "big", "b".repeat(64), policy, { "bbbox.sandbox-apparmor": PROFILE });
+  };
+  const cli = new DockerCli(null, fake.binary);
+  putPolicy(9);
+  const [found] = await cli.inspect(["big"], signal());
+  assert.equal(found?.name, "big");
+  await requireMatchingCodexSandbox(cli, found!, { seccomp: path, apparmor: PROFILE }, signal());
+
+  putPolicy(17);
+  await assert.rejects(cli.inspect(["big"], signal()), /inspecting one Docker container.*16 MiB/i);
+  assert.equal(fake.calls().filter((args) => args[0] === "container" && args[1] === "inspect").length, 4);
+});
+
+test("acquire cleans up a box when Docker's escaped policy exceeds the inspect limit", async () => {
+  const { fake, make, path } = setup();
+  const policy = JSON.stringify({ ...POLICY, comment: "\\".repeat(4.5 * 1024 * 1024) });
+  assert.ok(Buffer.byteLength(policy) < 16 * 1024 * 1024);
+  writeFileSync(path, policy);
+
+  const state = world({ backend: (storage) => make(undefined, testContext(storage, "test", { id: "fake" })) });
+  const box = await state.boxes.acquire({ threadId: BOX.threadId, projectId: null, kind: "linux" });
+  const failed = await state.boxes.settled(box);
+  assert.equal(failed?.state, "failed");
+  assert.match(failed.error ?? "", /returned more than 16 MiB.*smaller seccomp JSON.*save.*release/i);
+  assert.match(errorForAgent(failed) ?? "", /returned more than 16 MiB/i);
+  assert.doesNotMatch(errorForAgent(failed) ?? "", /smaller seccomp|save|release|create a new box/i);
+  assert.ok(fake.calls().some((args) => args[0] === "container" && args[1] === "start"));
+  assert.deepEqual(fake.containers(), []);
+});
+
+test("an existing oversized box stays listed and can only be removed with matching ownership", async () => {
+  const { fake, make } = setup();
+  const backend = make();
+  const guest = await backend.acquire(BOX, null, hooks, signal());
+  const normal = await backend.acquire({ ...BOX, boxId: "bx000000000002", name: "other-box" }, null, hooks, signal());
+  const stored = fake.inspect(guest.ref);
+  assert.equal("Mounts" in stored.HostConfig, false, "mountless container omits HostConfig.Mounts as Docker does");
+  const policy = JSON.stringify({ ...POLICY, comment: "x".repeat(17 * 1024 * 1024) });
+  writeFileSync(join(fake.root, "containers", guest.ref, "config.json"), JSON.stringify({
+    ...stored, HostConfig: { ...stored.HostConfig, SecurityOpt: ["seccomp=" + policy, "apparmor=" + PROFILE] },
+  }));
+
+  const cli = new DockerCli(null, fake.binary);
+  const directMissing = await cli.run(["container", "inspect", "--format", "{{json .HostConfig.Mounts}}", guest.ref], { signal: signal() });
+  assert.notEqual(directMissing.exitCode, 0);
+  assert.match(directMissing.stderr, /map has no entry for key "Mounts"/);
+  const indexedMissing = await cli.ok(["container", "inspect", "--format", '{{json (index .HostConfig "Mounts")}}', guest.ref], { signal: signal() });
+  assert.equal(indexedMissing.trim(), "null");
+  const listed = await cli.list({ "bbbox.install": "test" }, signal());
+  assert.deepEqual(listed.map((entry) => entry.name).sort(), [guest.ref, normal.ref].sort());
+  const oversized = listed.find((entry) => entry.name === guest.ref);
+  assert.equal(oversized?.status, "running");
+  assert.equal(oversized?.labels["bbbox.box"], BOX.boxId);
+  assert.equal(oversized?.memoryMiB, BOX.size.memoryMiB);
+  assert.equal(oversized?.securityOptions, null, "inventory must not claim to have verified the policy");
+  assert.ok(listed.find((entry) => entry.name === normal.ref)?.securityOptions?.includes("apparmor=" + PROFILE));
+  await assert.rejects(cli.inspect([guest.ref], signal()), /returned more than 16 MiB/i);
+
+  await backend.release({ ...guest, data: { box: "bx-other" } }, { resetting: async () => {}, timing: () => {} }, signal());
+  assert.equal(fake.inspect(guest.ref).Id, stored.Id);
+  await backend.release(guest, { resetting: async () => {}, timing: () => {} }, signal());
+  const removed = fake.calls().filter((args) => args[0] === "container" && args[1] === "rm");
+  assert.deepEqual(removed.map((args) => args.at(-1)), [stored.Id]);
+  assert.deepEqual(fake.containers(), [normal.ref]);
+});
+
+test("doctor tries the configured profiles as box, offline, and requires a confirmed result", async () => {
+  const { fake, make, path } = setup();
+  const backend = make();
+  const check = async () => {
+    const report = await backend.doctor(signal());
+    const found = report.checks.find((entry) => entry.id === CHECK);
+    assert.ok(found);
+    return found;
+  };
+  const result = await check();
+  assert.equal(result.status, "ok");
+  assert.match(result.detail, /Network-isolated Bubblewrap: .*fresh procfs/);
+  assert.match(result.detail, /Shared-network Bubblewrap: .*fresh procfs/);
+  const [probe, claudeProbe, sharedProbe] = fake.calls().filter((args) => args.includes("bbbox-codex-sandbox"));
+  assert.ok(probe && claudeProbe && sharedProbe);
+  assert.equal(probe.at(-1), "box");
+  assert.equal(claudeProbe.at(-1), "claude");
+  assert.equal(sharedProbe.at(-1), "shared");
+  for (const runArgs of [probe, claudeProbe, sharedProbe]) {
+    assert.deepEqual(runArgs.slice(0, 7), ["container", "run", "--rm", "--pull", "never", "--network", "none"]);
+    assert.match(runArgs[runArgs.indexOf("--name") + 1] ?? "", /^bbbox-sandbox-probe-[0-9a-f]{12}$/);
+    const labels = runArgs.flatMap((arg, i) => runArgs[i - 1] === "--label" ? [arg] : []);
+    assert.deepEqual(labels, ["bbbox.backend=docker", "bbbox.install=test", "bbbox.sandbox-probe=test"]);
+    assert.deepEqual(options(runArgs), [`seccomp=${path}`, `apparmor=${PROFILE}`]);
+    assertUnprivileged(runArgs);
+  }
+  assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [
+    PROBE_WITH_PROC.join(" "), CLAUDE_PROBE, CLAUDE_WITH_PROC, SHARED_WITH_PROC,
+  ]);
+
+  for (const [host, reason] of [
+    [{ sandboxMissing: true }, /Bubblewrap \(bwrap\) is missing/],
+    [{ sandboxMissing: false, sandboxError: "bwrap: creating namespaces: Operation not permitted" }, /Operation not permitted/],
+    [{ apparmor: false, sandboxError: null }, /AppArmor profile .* is not enforcing/],
+    [{ apparmor: true, sandboxNoSeccomp: true }, /Seccomp filter mode is not active/],
+    [{ sandboxNoSeccomp: false, sandboxDropsOutput: true }, /ended without confirming/],
+  ] as const) {
+    fake.set(host);
+    const failed = await check();
+    assert.equal(failed.status, "fail");
+    assert.match(failed.detail, reason);
+    assert.match(failed.fix ?? "", /where the Docker CLI runs.*on the Docker host/);
+  }
+
+  writeFileSync(path, "not JSON");
+  const badJson = await check();
+  assert.match(badJson.detail, /compacting json for seccomp profile.*failed/);
+  assert.doesNotMatch(badJson.detail, /Run 'docker .*--help'/);
+});
+
+test("timed-out doctor probes remove their labelled container by ID and isolate optional trials", async () => {
+  const { fake, fields } = setup();
+  let hangMode: "box" | "claude" | "shared" | null = null;
+  const timedOutIds: string[] = [];
+
+  class ProbeTimeoutCli extends DockerCli {
+    override async run(args: readonly string[], options: RunOptions = {}): Promise<DockerResult> {
+      const mode = args.at(-1);
+      const nameAt = args.indexOf("--name");
+      const name = nameAt >= 0 ? args[nameAt + 1] : null;
+      if (args.includes("bbbox-codex-sandbox") && name && mode === hangMode) {
+        const controller = new AbortController();
+        const combined = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+        const watcher = setInterval(() => {
+          if (fake.containers().includes(name)) {
+            clearInterval(watcher);
+            timedOutIds.push(fake.inspect(name).Id);
+            controller.abort();
+          }
+        }, 5);
+        try {
+          return await super.run(args, { ...options, signal: combined });
+        } catch (error) {
+          if (controller.signal.aborted && !options.signal?.aborted) {
+            return { exitCode: null, stdout: "", stdoutTruncated: false, stderr: "", timedOut: true };
+          }
+          throw error;
+        } finally {
+          clearInterval(watcher);
+        }
+      }
+      return super.run(args, options);
+    }
+  }
+
+  const backend = new DockerBackend(dockerConfig(fields), testContext(), {
+    cliReachingAHostAnotherBackendMade: new ProbeTimeoutCli(null, fake.binary),
+    readyTimeoutMs: 2_000,
+  });
+
+  hangMode = "claude";
+  fake.set({ sandboxHangMode: "claude" });
+  const claudeTimedOut = (await backend.doctor(signal())).checks.find((entry) => entry.id === CHECK);
+  assert.equal(claudeTimedOut?.status, "ok");
+  assert.match(claudeTimedOut.detail, /Network-isolated Bubblewrap: Ran with fresh procfs\./);
+  assert.match(claudeTimedOut.detail, /Claude Code: The Bubblewrap check did not finish in time\./);
+  assert.match(claudeTimedOut.detail, /Shared-network Bubblewrap: Ran with fresh procfs\./);
+  assert.deepEqual(fake.containers(), []);
+  assert.equal(timedOutIds.length, 1);
+  assert.ok(fake.calls().some((args) => args[0] === "container" && args[1] === "rm" && args[2] === "--force" && args[3] === timedOutIds[0]));
+
+  hangMode = "shared";
+  fake.set({ sandboxHangMode: "shared" });
+  const sharedTimedOut = (await backend.doctor(signal())).checks.find((entry) => entry.id === CHECK);
+  assert.equal(sharedTimedOut?.status, "ok");
+  assert.match(sharedTimedOut.detail, /Shared-network Bubblewrap: Unavailable\. The Bubblewrap check did not finish in time\./);
+  assert.deepEqual(fake.containers(), []);
+  assert.equal(timedOutIds.length, 2);
+  assert.ok(fake.calls().some((args) => args[0] === "container" && args[1] === "rm" && args[2] === "--force" && args[3] === timedOutIds[1]));
+
+  hangMode = "box";
+  fake.set({ sandboxHangMode: "box" });
+  const requiredTimedOut = (await backend.doctor(signal())).checks.find((entry) => entry.id === CHECK);
+  assert.equal(requiredTimedOut?.status, "fail");
+  assert.match(requiredTimedOut.detail, /The Bubblewrap check did not finish within doctor's time limit\./);
+  assert.match(requiredTimedOut.fix ?? "", /Docker connection is slow or Bubblewrap hangs.*setup\/docker\/README\.md/);
+  assert.deepEqual(fake.containers(), []);
+  assert.equal(timedOutIds.length, 3);
+  assert.ok(fake.calls().some((args) => args[0] === "container" && args[1] === "rm" && args[2] === "--force" && args[3] === timedOutIds[2]));
+});
+
+interface RecordedProbe {
+  readonly mode: string;
+  readonly image: string;
+  readonly timeoutMs: number | undefined;
+}
+
+function controlledDoctorCli(
+  fake: ReturnType<typeof fakeDockerHost>,
+  options: {
+    readonly advance: (ms: number) => void;
+    readonly stepMs?: (args: readonly string[]) => number;
+    readonly hangMode?: "box" | "claude" | "shared";
+    readonly hangImage?: string;
+    readonly onProbeInspect?: (name: string, id: string) => Promise<void> | void;
+    readonly onProbeRm?: () => void;
+  },
+) {
+  const probes: RecordedProbe[] = [];
+  const timedOutIds: string[] = [];
+
+  class ControlledDoctorCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      const inspected = args[0] === "container" && args[1] === "inspect"
+        ? args.find((arg) => arg.startsWith("bbbox-sandbox-probe-"))
+        : undefined;
+      if (inspected && options.onProbeInspect) {
+        await options.onProbeInspect(inspected, fake.inspect(inspected).Id);
+      }
+
+      if (args.includes("bbbox-codex-sandbox")) {
+        const mode = args.at(-1) ?? "";
+        const image = args[args.indexOf("-c") - 1] ?? "";
+        probes.push({ mode, image, timeoutMs: runOptions.timeoutMs });
+        const nameAt = args.indexOf("--name");
+        const name = nameAt >= 0 ? args[nameAt + 1] : null;
+        const shouldHang = Boolean(name && mode === options.hangMode && (!options.hangImage || image === options.hangImage));
+        if (shouldHang && name) {
+          if (options.hangImage) fake.set({ sandboxHangMode: options.hangMode });
+          const controller = new AbortController();
+          const combined = runOptions.signal ? AbortSignal.any([runOptions.signal, controller.signal]) : controller.signal;
+          const watcher = setInterval(() => {
+            if (fake.containers().includes(name)) {
+              clearInterval(watcher);
+              timedOutIds.push(fake.inspect(name).Id);
+              options.advance(runOptions.timeoutMs ?? 0);
+              controller.abort();
+            }
+          }, 5);
+          try {
+            return await super.run(args, { ...runOptions, signal: combined });
+          } catch (error) {
+            if (controller.signal.aborted && !runOptions.signal?.aborted) {
+              return { exitCode: null, stdout: "", stdoutTruncated: false, stderr: "", timedOut: true };
+            }
+            throw error;
+          } finally {
+            clearInterval(watcher);
+            if (options.hangImage) fake.set({ sandboxHangMode: null });
+          }
+        }
+      }
+
+      const result = await super.run(args, runOptions);
+      if (args[0] === "container" && args[1] === "rm") options.onProbeRm?.();
+      options.advance(options.stepMs ? options.stepMs(args) : 50);
+      return result;
+    }
+  }
+
+  return { cli: new ControlledDoctorCli(null, fake.binary), probes, timedOutIds };
+}
+
+test("boundedDoctor returns all required results for three default images when optional Claude trials stall", async () => {
+  const { fake, path } = setup({ sandboxHangMode: "claude" });
+  let clock = 1_000_000;
+  const { cli, probes, timedOutIds } = controlledDoctorCli(fake, {
+    advance: (ms) => { clock += ms; },
+    hangMode: "claude",
+  });
+  const backend = new DockerBackend(
+    dockerConfig({ privileged: false, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: () => clock },
+  );
+  const outer = new AbortController();
+  setDoctorDeadline(outer.signal, clock + 30_000);
+  const report = await boundedDoctor((bounded) => backend.doctor(bounded), 30_000, outer.signal);
+  assert.equal(report.ok, true, JSON.stringify(report.checks));
+  assert.deepEqual(probes.slice(0, 3).map((entry) => entry.mode), ["box", "box", "box"]);
+  assert.ok(probes.slice(3).every((entry) => entry.mode === "claude" || entry.mode === "shared"));
+  assert.equal(probes[3]?.timeoutMs, 3_000);
+  assert.ok((probes.at(-1)?.timeoutMs ?? 0) < 3_000);
+  const check = report.checks.find((entry) => entry.id === CHECK);
+  assert.equal(check?.status, "ok");
+  for (const image of ["bbbox/linux:1", "bbbox/linux-desktop:1", "bbbox/linux-desktop-wayland:1"]) {
+    assert.match(check.detail, new RegExp(`${image.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: Network-isolated Bubblewrap: Ran with fresh procfs\\. Claude Code: The Bubblewrap check did not finish in time\\. Shared-network Bubblewrap: Ran with fresh procfs\\.`));
+  }
+  assert.ok(report.checks.some((entry) => entry.id === "docker.snapshots" && entry.status !== "warn"));
+  assert.ok(report.checks.some((entry) => entry.id === "docker.snapshot-leftovers" && entry.status === "ok"));
+  assert.deepEqual(fake.containers(), []);
+  assert.equal(timedOutIds.length, 3);
+  for (const id of timedOutIds) {
+    assert.ok(fake.calls().some((args) => args[0] === "container" && args[1] === "rm" && args[2] === "--force" && args[3] === id));
+  }
+});
+
+test("boundedDoctor preserves completed required results on a slow Docker connection and skips optional trials", async () => {
+  const { fake, path } = setup();
+  let clock = 1_000_000;
+  const deadline = clock + 30_000;
+  const { cli, probes } = controlledDoctorCli(fake, {
+    advance: (ms) => { clock += ms; },
+    stepMs: (args) => {
+      if (args[0] === "network" && args[1] === "inspect") {
+        clock = deadline - 10_000;
+        return 0;
+      }
+      if (args.includes("bbbox-codex-sandbox")) return 1_550;
+      return 50;
+    },
+  });
+  const backend = new DockerBackend(
+    dockerConfig({ privileged: false, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: () => clock },
+  );
+  const outer = new AbortController();
+  setDoctorDeadline(outer.signal, deadline);
+  const report = await boundedDoctor((bounded) => backend.doctor(bounded), 30_000, outer.signal);
+  assert.equal(report.ok, true, JSON.stringify(report.checks));
+  assert.deepEqual(probes.map((entry) => entry.mode), ["box", "box", "box"]);
+  const check = report.checks.find((entry) => entry.id === CHECK);
+  assert.equal(check?.status, "ok");
+  for (const image of ["bbbox/linux:1", "bbbox/linux-desktop:1", "bbbox/linux-desktop-wayland:1"]) {
+    assert.match(check.detail, new RegExp(`${image.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: Network-isolated Bubblewrap: Ran with fresh procfs\\. Claude Code: skipped after the optional checks reached their time limit\\. Shared-network Bubblewrap: Skipped after the optional checks reached their time limit\\.`));
+  }
+  assert.ok(report.checks.some((entry) => entry.id === "docker.snapshots" && entry.status !== "warn"));
+  assert.ok(report.checks.some((entry) => entry.id === "docker.snapshot-leftovers" && entry.status === "ok"));
+  assert.deepEqual(fake.containers(), []);
+});
+
+test("required doctor probes use the remaining outer deadline instead of a fixed 10 s slice", async () => {
+  const { fake, path } = setup();
+  let clock = 1_000_000;
+  const { cli, probes } = controlledDoctorCli(fake, {
+    advance: (ms) => { clock += ms; },
+    stepMs: (args) => (args.includes("bbbox-codex-sandbox") && args.at(-1) === "box" ? 5_000 : 50),
+  });
+  const backend = new DockerBackend(
+    dockerConfig({ privileged: false, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: () => clock },
+  );
+  const outer = new AbortController();
+  setDoctorDeadline(outer.signal, clock + 30_000);
+  const report = await boundedDoctor((bounded) => backend.doctor(bounded), 30_000, outer.signal);
+  assert.equal(report.ok, true, JSON.stringify(report.checks));
+  const required = probes.filter((entry) => entry.mode === "box");
+  assert.equal(required.length, 3);
+  for (const entry of required) {
+    assert.ok((entry.timeoutMs ?? 0) > 7_000, `expected > 7 s fair share, got ${entry.timeoutMs}`);
+  }
+  assert.ok((required[1]?.timeoutMs ?? 0) > (required[0]?.timeoutMs ?? 0));
+  assert.ok((required[2]?.timeoutMs ?? 0) > (required[1]?.timeoutMs ?? 0));
+  const check = report.checks.find((entry) => entry.id === CHECK);
+  assert.equal(check?.status, "ok");
+  for (const image of ["bbbox/linux:1", "bbbox/linux-desktop:1", "bbbox/linux-desktop-wayland:1"]) {
+    assert.match(check.detail, new RegExp(`${image.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: Network-isolated Bubblewrap: Ran with fresh procfs\\.`));
+  }
+  assert.deepEqual(fake.containers(), []);
+});
+
+test("boundedDoctor preserves completed required results when timed-out optional probe cleanup outruns the deadline", async () => {
+  const { fake, path } = setup({ sandboxHangMode: "claude" });
+  let clock = 1_000_000;
+  const deadline = clock + 30_000;
+  let releaseCleanup!: () => void;
+  const cleanupGate = new Promise<void>((resolve) => {
+    releaseCleanup = resolve;
+  });
+  let finishRemoval!: () => void;
+  const removalDone = new Promise<void>((resolve) => {
+    finishRemoval = resolve;
+  });
+  let probeName: string | null = null;
+  let probeId: string | null = null;
+
+  const { cli, probes } = controlledDoctorCli(fake, {
+    advance: (ms) => { clock += ms; },
+    hangMode: "claude",
+    onProbeInspect: async (name, id) => {
+      probeName = name;
+      probeId = id;
+      clock = deadline - 1_020;
+      await cleanupGate;
+    },
+    onProbeRm: () => finishRemoval(),
+  });
+
+  const backend = new DockerBackend(
+    dockerConfig({ privileged: false, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: () => clock },
+  );
+  const outer = new AbortController();
+  setDoctorDeadline(outer.signal, deadline);
+  try {
+    const report = await boundedDoctor((bounded) => backend.doctor(bounded), 5_000, outer.signal);
+    assert.equal(report.ok, true, JSON.stringify(report.checks));
+    assert.doesNotMatch(JSON.stringify(report.checks), /The checks took longer than/);
+    assert.deepEqual(probes.map((entry) => entry.mode), ["box", "box", "box", "claude"]);
+    const check = report.checks.find((entry) => entry.id === CHECK);
+    assert.equal(check?.status, "ok");
+    for (const image of ["bbbox/linux:1", "bbbox/linux-desktop:1", "bbbox/linux-desktop-wayland:1"]) {
+      assert.match(check.detail, new RegExp(`${image.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: Network-isolated Bubblewrap: Ran with fresh procfs\\.`));
+    }
+    assert.match(check.detail, /Claude Code: The Bubblewrap check did not finish in time\./);
+    assert.match(check.detail, /Shared-network Bubblewrap: Skipped after the optional checks reached their time limit\./);
+    assert.ok(report.checks.some((entry) => entry.id === "docker.snapshots" && entry.status !== "warn"));
+    assert.ok(report.checks.some((entry) => entry.id === "docker.snapshot-leftovers" && entry.status === "ok"));
+    assert.ok(probeName && fake.containers().includes(probeName));
+  } finally {
+    releaseCleanup();
+  }
+  await removalDone;
+  assert.deepEqual(fake.containers(), []);
+  assert.ok(probeId && fake.calls().some((args) => args[0] === "container" && args[1] === "rm" && args[2] === "--force" && args[3] === probeId));
+});
+
+for (const imageSet of [
+  { name: "one image", extra: BACKEND_FIELDS, expected: ["bbbox/linux:1"] },
+  { name: "three images", extra: { privileged: false }, expected: ["bbbox/linux:1", "bbbox/linux-desktop:1", "bbbox/linux-desktop-wayland:1"] },
+] as const) {
+  test(`boundedDoctor keeps all checks and reports Nested Bubblewrap timeout when a required probe hangs (${imageSet.name})`, async () => {
+    const { fake, path } = setup({ sandboxHangMode: "box" });
+    let clock = 1_000_000;
+    const { cli, probes, timedOutIds } = controlledDoctorCli(fake, {
+      advance: (ms) => { clock += ms; },
+      hangMode: "box",
+    });
+    const backend = new DockerBackend(
+      dockerConfig({ ...imageSet.extra, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+      testContext(),
+      { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: () => clock },
+    );
+    const outer = new AbortController();
+    setDoctorDeadline(outer.signal, clock + 30_000);
+    const report = await boundedDoctor((bounded) => backend.doctor(bounded), 30_000, outer.signal);
+    assert.equal(report.ok, false);
+    assert.doesNotMatch(JSON.stringify(report.checks), /The checks took longer than 30 s\./);
+    assert.ok(probes.every((entry) => entry.mode === "box"));
+    const check = report.checks.find((entry) => entry.id === CHECK);
+    assert.equal(check?.status, "fail");
+    for (const image of imageSet.expected) {
+      assert.match(check.detail, new RegExp(`${image.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: The Bubblewrap check did not finish within doctor's time limit\\.`));
+    }
+    assert.match(check.fix ?? "", /Docker connection is slow or Bubblewrap hangs.*setup\/docker\/README\.md/);
+    assert.ok(report.checks.some((entry) => entry.id === "docker.cli" && entry.status === "ok"));
+    assert.ok(report.checks.some((entry) => entry.id === "docker.daemon" && entry.status === "ok"));
+    assert.ok(report.checks.some((entry) => entry.id === "docker.snapshots" && entry.status !== "warn"));
+    assert.ok(report.checks.some((entry) => entry.id === "docker.snapshot-leftovers" && entry.status === "ok"));
+    assert.deepEqual(fake.containers(), []);
+    assert.equal(timedOutIds.length, imageSet.expected.length);
+    for (const id of timedOutIds) {
+      assert.ok(fake.calls().some((args) => args[0] === "container" && args[1] === "rm" && args[2] === "--force" && args[3] === id));
+    }
+  });
+}
+
+test("when the first image hangs on the required check, later healthy images are still probed and reported", async () => {
+  const { fake, path } = setup();
+  let clock = 1_000_000;
+  const { cli, probes, timedOutIds } = controlledDoctorCli(fake, {
+    advance: (ms) => { clock += ms; },
+    hangMode: "box",
+    hangImage: "bbbox/linux:1",
+  });
+  const backend = new DockerBackend(
+    dockerConfig({ privileged: false, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: () => clock },
+  );
+  const outer = new AbortController();
+  setDoctorDeadline(outer.signal, clock + 30_000);
+  const report = await boundedDoctor((bounded) => backend.doctor(bounded), 30_000, outer.signal);
+  assert.equal(report.ok, false);
+  assert.deepEqual(
+    probes.map((entry) => `${entry.mode}:${entry.image}`),
+    ["box:bbbox/linux:1", "box:bbbox/linux-desktop:1", "box:bbbox/linux-desktop-wayland:1"],
+  );
+  const check = report.checks.find((entry) => entry.id === CHECK);
+  assert.equal(check?.status, "fail");
+  assert.match(check.detail, /bbbox\/linux:1: The Bubblewrap check did not finish within doctor's time limit\./);
+  assert.match(check.detail, /bbbox\/linux-desktop:1: Network-isolated Bubblewrap: Ran with fresh procfs\./);
+  assert.match(check.detail, /bbbox\/linux-desktop-wayland:1: Network-isolated Bubblewrap: Ran with fresh procfs\./);
+  assert.match(check.fix ?? "", /Docker connection is slow or Bubblewrap hangs.*setup\/docker\/README\.md/);
+  assert.deepEqual(fake.containers(), []);
+  assert.equal(timedOutIds.length, 1);
+  assert.ok(fake.calls().some((args) => args[0] === "container" && args[1] === "rm" && args[2] === "--force" && args[3] === timedOutIds[0]));
+});
+
+test("an image that gets no required probe time before doctor's time limit reports that it did not run", async () => {
+  const { fake, path } = setup();
+  let clock = 1_000_000;
+  const deadline = clock + 30_000;
+  const { cli, probes } = controlledDoctorCli(fake, {
+    advance: (ms) => { clock += ms; },
+    stepMs: (args) => {
+      if (args[0] === "network" && args[1] === "inspect") {
+        clock = deadline - 7_000;
+        return 0;
+      }
+      if (args.includes("bbbox-codex-sandbox")) return 2_500;
+      return 50;
+    },
+  });
+  const backend = new DockerBackend(
+    dockerConfig({ privileged: false, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: () => clock },
+  );
+  const outer = new AbortController();
+  setDoctorDeadline(outer.signal, deadline);
+  const report = await boundedDoctor((bounded) => backend.doctor(bounded), 30_000, outer.signal);
+  assert.equal(report.ok, false);
+  assert.deepEqual(probes.map((entry) => `${entry.mode}:${entry.image}`), ["box:bbbox/linux:1"]);
+  const check = report.checks.find((entry) => entry.id === CHECK);
+  assert.equal(check?.status, "fail");
+  assert.match(check.detail, /bbbox\/linux:1: Network-isolated Bubblewrap: Ran with fresh procfs\./);
+  assert.match(check.detail, /bbbox\/linux-desktop:1: The Bubblewrap check did not run before doctor's time limit\./);
+  assert.match(check.detail, /bbbox\/linux-desktop-wayland:1: The Bubblewrap check did not run before doctor's time limit\./);
+  assert.doesNotMatch(check.detail, /did not finish within doctor's time limit/);
+  assert.match(check.fix ?? "", /Docker connection is slow or Bubblewrap hangs.*setup\/docker\/README\.md/);
+  assert.deepEqual(fake.containers(), []);
+});
+
+test("when one image fails the required check, Nested Bubblewrap includes passing images' details too", async () => {
+  const { fake, path } = setup();
+  class DesktopMissingBwrapCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      const desktopProbe = args.includes("bbbox-codex-sandbox") && args[args.indexOf("-c") - 1] === "bbbox/linux-desktop:1";
+      if (desktopProbe) fake.set({ sandboxMissing: true });
+      try {
+        return await super.run(args, runOptions);
+      } finally {
+        if (desktopProbe) fake.set({ sandboxMissing: false });
+      }
+    }
+  }
+  const backend = new DockerBackend(
+    dockerConfig({ privileged: false, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: new DesktopMissingBwrapCli(null, fake.binary), readyTimeoutMs: 2_000 },
+  );
+  const report = await backend.doctor(signal());
+  assert.equal(report.ok, false);
+  const check = report.checks.find((entry) => entry.id === CHECK);
+  assert.equal(check?.status, "fail");
+  assert.match(check.detail, /bbbox\/linux:1: Network-isolated Bubblewrap: Ran with fresh procfs\./);
+  assert.match(check.detail, /bbbox\/linux-desktop:1: .*Bubblewrap \(bwrap\) is missing/);
+  assert.match(check.detail, /bbbox\/linux-desktop-wayland:1: Network-isolated Bubblewrap: Ran with fresh procfs\./);
+  assert.doesNotMatch(check.fix ?? "", /Docker connection is slow/);
+  assert.ok(!fake.calls().some((args) => args.includes("bbbox-codex-sandbox") && args.at(-1) !== "box"));
+});
+
+test("doctor and recovery refuse a UTF-8 BOM in the seccomp file with a plain message", async () => {
+  const { fake, make, path } = setup();
+  const backend = make();
+  const previous = await backend.acquire(BOX, null, hooks, signal());
+  const cli = new DockerCli(null, fake.binary);
+  const [container] = await cli.inspect([previous.ref], signal());
+  assert.ok(container);
+
+  writeFileSync(path, "\uFEFF" + JSON.stringify(POLICY));
+  const probesBefore = fake.calls().filter((args) => args.includes("bbbox-codex-sandbox")).length;
+  const check = (await backend.doctor(signal())).checks.find((entry) => entry.id === CHECK);
+  assert.equal(check?.status, "fail");
+  assert.match(check.detail, /UTF-8 byte order mark \(BOM\)/);
+  assert.match(check.fix ?? "", /without a byte order mark/);
+  assert.equal(fake.calls().filter((args) => args.includes("bbbox-codex-sandbox")).length, probesBefore);
+
+  await assert.rejects(
+    requireMatchingCodexSandbox(cli, container, { seccomp: path, apparmor: PROFILE }, signal()),
+    recoveryWords(/UTF-8 byte order mark \(BOM\)/),
+  );
+});
+
+test("shared-network denial is informational and does not change the required lifecycle probe", async () => {
+  const { fake, make } = setup({ sandboxSharedError: "bwrap: creating namespaces: Operation not permitted" });
+  const backend = make();
+  const check = (await backend.doctor(signal())).checks.find((each) => each.id === CHECK);
+  assert.equal(check?.status, "ok");
+  assert.match(check.detail, /Network-isolated Bubblewrap: .*fresh procfs/);
+  assert.match(check.detail, /Shared-network Bubblewrap: .*creating namespaces: Operation not permitted/);
+  const attempts = () => readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n");
+  assert.deepEqual(attempts(), [PROBE_WITH_PROC.join(" "), CLAUDE_PROBE, CLAUDE_WITH_PROC, SHARED_WITH_PROC]);
+  await backend.acquire(BOX, null, hooks, signal());
+  assert.deepEqual(attempts().slice(4), [PROBE_WITH_PROC.join(" ")]);
+});
+
+test("doctor reports existing procfs when only shared-network Bubblewrap needs the retry", async () => {
+  const { fake, make } = setup({ sandboxSharedProcError: PROC_DENIAL });
+  const check = (await make().doctor(signal())).checks.find((each) => each.id === CHECK);
+  assert.equal(check?.status, "ok");
+  assert.match(check.detail, /Network-isolated Bubblewrap: .*fresh procfs/);
+  assert.match(check.detail, /Shared-network Bubblewrap: .*existing procfs.*outer container's processes/);
+  const attempts = readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n");
+  assert.deepEqual(attempts.slice(-2), [SHARED_WITH_PROC, SHARED_WITHOUT_PROC]);
+});
+
+test("known fresh procfs denials allow a probe retry with the same namespaces and mounts", async () => {
+  const { fake, make } = setup();
+  const backend = make();
+  for (const mount of ["/proc", "/newroot/proc"]) {
+    for (const reason of ["Operation not permitted", "Permission denied", "Invalid argument"]) {
+      fake.set({ sandboxProcError: "bwrap: Can't mount proc on " + mount + ": " + reason });
+      const check = (await backend.doctor(signal())).checks.find((each) => each.id === CHECK);
+      assert.ok(check);
+      assert.equal(check.status, "ok", check.detail);
+      assert.match(check.detail, /existing procfs.*outer container's processes/i);
+    }
+  }
+  const before = readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n").length;
+  await backend.acquire(BOX, null, hooks, signal());
+  assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n").slice(before), [
+    PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "),
+  ]);
+  assert.equal(fake.calls().filter((args) => args[0] === "container" && args[1] === "create").length, 1);
+});
+
+for (const denial of [
+  "bwrap: creating namespaces: Operation not permitted",
+  "bwrap: Can't mount tmpfs on /newroot/dev: Operation not permitted",
+  "bwrap: Can't mount proc on /newroot/proc-other: Invalid argument",
+  "bwrap: Can't mount proc on /newroot/proc: Input/output error",
+  `${PROC_DENIAL}\nbwrap: Failed to make / slave: Permission denied`,
+]) {
+  test(`the sandbox probe does not retry an unrelated failure: ${denial.replaceAll("\n", "; ")}`, async () => {
+    const { fake, make } = setup({ sandboxProcError: denial });
+    await assert.rejects(make().acquire(BOX, null, hooks, signal()), (error: Error) => error.message.includes(denial.split("\n")[0]!));
+    assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [PROBE_WITH_PROC.join(" ")]);
+    assert.deepEqual(fake.containers(), []);
+  });
+}
+
+test("a failure on the procfs retry reports both denials and does not hand over a box", async () => {
+  const denial = "bwrap: Failed to make / slave: Permission denied";
+  const { fake, make } = setup({ sandboxProcError: PROC_DENIAL, sandboxError: denial });
+  await assert.rejects(make().acquire(BOX, null, hooks, signal()), (error: Error) =>
+    error.message.includes(PROC_DENIAL) && error.message.includes(denial));
+  assert.deepEqual(readFileSync(join(fake.root, "bwrap-attempts"), "utf8").trim().split("\n"), [
+    PROBE_WITH_PROC.join(" "), PROBE_WITHOUT_PROC.join(" "),
+  ]);
+  assert.deepEqual(fake.containers(), []);
+});
+
+test("Claude-specific prerequisites are informational in doctor and never gate acquire", async () => {
+  const { fake, make } = setup();
+  const backend = make();
+  for (const [host, why] of [
+    [{ sandboxMissingSocat: true }, /Claude Code.*socat is missing/],
+    [{ sandboxMissingSocat: false, sandboxClaudeError: "namespace denied" }, /Claude Code.*dependency trial failed/],
+    [{ sandboxClaudeError: null, sandboxClaudeBashError: "namespace denied" }, /Claude Code.*Bash namespace or mount probe failed/],
+    [{ sandboxClaudeBashError: null, sandboxClaudeProcError: PROC_DENIAL }, /Claude Code.*Bash probe could not mount fresh procfs/],
+  ] as const) {
+    fake.set(host);
+    const check = (await backend.doctor(signal())).checks.find((each) => each.id === CHECK);
+    assert.ok(check);
+    assert.equal(check.status, "ok", check.detail);
+    assert.match(check.detail, why);
+  }
+  fake.set({ sandboxMissingSocat: true, sandboxClaudeBashError: "namespace denied" });
+  const guest = await backend.acquire(BOX, null, hooks, signal());
+  assert.equal(fake.inspect(guest.ref).State.Status, "running");
+});
+
+test("a failed Bubblewrap acquire stores repair advice only for people", async () => {
+  const { fake, fields } = setup({ sandboxMissing: true });
+  const state = world({ backend: (storage) => new DockerBackend(
+    dockerConfig(fields), testContext(storage, "test", { id: "fake" }), { binary: fake.binary, readyTimeoutMs: 2_000 },
+  ) });
+  const box = await state.boxes.acquire({ threadId: BOX.threadId, projectId: null, kind: "linux" });
+  const failed = await state.boxes.settled(box);
+  assert.equal(failed?.state, "failed");
+  assert.match(failed.error ?? "", /Bubblewrap .* is missing.*Rebuild the box image.*seccomp file where the Docker CLI runs/);
+  const agent = errorForAgent(failed) ?? "";
+  assert.match(agent, /Bubblewrap .* is missing/);
+  assert.doesNotMatch(agent, /Rebuild|install|seccomp file where the Docker CLI runs/);
+  assert.deepEqual(fake.containers(), []);
+});
+
+test("a policy denial fails acquire, removes the failed box and does not retry without the profiles", async () => {
+  const { fake, make } = setup({ sandboxError: "bwrap: Failed to make / slave: Permission denied" });
+  await assert.rejects(make().acquire(BOX, null, hooks, signal()), (error: unknown) => {
+    assert.match(describeError(error, "Acquiring the box"), /Permission denied.*Check the host audit log.*seccomp file where the Docker CLI runs/);
+    const agent = describeErrorForAgent(error, "Acquiring the box");
+    assert.match(agent, /Bubblewrap could not create the required namespaces and mounts/);
+    assert.doesNotMatch(agent, /Check the host audit log|Failed to make|seccomp file where the Docker CLI runs/);
+    return true;
+  });
+  assert.deepEqual(fake.containers(), []);
+  const creates = fake.calls().filter((args) => args[0] === "container" && args[1] === "create");
+  assert.equal(creates.length, 1);
+  assert.equal(options(creates[0]!).length, 2);
+  assertUnprivileged(creates[0]!);
+});
+
+test("a restart of an opted-in box still tests its original policy and stops on failure", async () => {
+  const { fake, make } = setup();
+  const backend = make();
+  const guest = await backend.acquire(BOX, null, hooks, signal());
+  await backend.stop(guest, signal());
+  fake.set({ apparmor: false });
+  await assert.rejects(make(dockerConfig(BACKEND_FIELDS)).start(guest, signal()), (error: unknown) => {
+    assert.match(describeError(error, "Starting the box"), /AppArmor profile .* is not enforcing.*Load it in enforce mode/);
+    const agent = describeErrorForAgent(error, "Starting the box");
+    assert.match(agent, /AppArmor profile .* is not enforcing/);
+    assert.doesNotMatch(agent, /Load it|seccomp file where the Docker CLI runs/);
+    return true;
+  });
+  assert.equal(fake.inspect(guest.ref).State.Status, "exited");
+});
+
+test("a lifecycle probe with missing output reports an unconfirmed sandbox to agents", async () => {
+  const { make } = setup({ sandboxDropsOutput: true });
+  await assert.rejects(make().acquire(BOX, null, hooks, signal()), (error: unknown) => {
+    assert.match(describeError(error, "Acquiring the box"), /ended without confirming.*seccomp file where the Docker CLI runs/);
+    assert.equal(describeErrorForAgent(error, "Acquiring the box"), "Acquiring the box failed: The required Bubblewrap check did not confirm that the sandbox started.");
+    return true;
+  });
+});
+
+test("a build box applies the same profiles before it runs a project image script", async () => {
+  const { fake, make, path } = setup();
+  const images = make().images;
+  const [build] = (await images.list(signal())).builds;
+  assert.ok(build);
+  const started = await images.box(build, "a project image", signal());
+  const create = fake.calls().find((args) => args[0] === "container" && args[1] === "create" && args.includes(started.ref));
+  assert.ok(create);
+  assertUnprivileged(create);
+  assert.deepEqual(options(create), [`seccomp=${path}`, `apparmor=${PROFILE}`]);
+  assert.ok(fake.calls().some((args) => args[0] === "exec" && args.includes(started.ref) && args.includes("bbbox-codex-sandbox")));
+});
+
+test("resuming an acquire does not adopt a box made without its requested profiles", async () => {
+  const { fake, make } = setup();
+  const previous = await make(dockerConfig(BACKEND_FIELDS)).acquire(BOX, null, hooks, signal());
+  await assert.rejects(make().acquire(BOX, previous, hooks, signal()), recoveryWords(/configured sandbox profiles/));
+  assert.deepEqual(fake.containers(), []);
+});
+
+for (const samePath of [true, false]) {
+  test(`resuming rejects changed seccomp content ${samePath ? "at the same path" : "at another path"} with the same AppArmor name`, async () => {
+    const { fake, make, fields, path } = setup();
+    const previous = await make().acquire(BOX, null, hooks, signal());
+    const changed = samePath ? path : join(tempDir("codex-sandbox"), "another profile.json");
+    writeFileSync(changed, JSON.stringify({ ...POLICY, defaultErrnoRet: 13 }));
+    const before = fake.calls().length;
+    await assert.rejects(
+      make(dockerConfig({ ...fields, "sandbox-seccomp-profile": changed })).acquire(BOX, previous, hooks, signal()),
+      recoveryWords(/existing container.*seccomp/i),
+    );
+    assert.ok(!fake.calls().slice(before).some((args) => args[0] === "container" && args[1] === "start"));
+    assert.deepEqual(fake.containers(), []);
+  });
+}
+
+test("resuming accepts the same seccomp JSON at a different path with more than 1 MiB of padding", async () => {
+  const { fake, make, fields, path } = setup();
+  const policy = { ...POLICY, syscalls: [{ names: ["read"], action: "SCMP_ACT_ALLOW" }] };
+  const spellWithEscape = (json: string) => json.replace('"read"', '"\\u0072ead"');
+  const compact = spellWithEscape(JSON.stringify(policy));
+  writeFileSync(path, compact.padEnd(1024 * 1024 + compact.length, " "));
+  const previous = await make().acquire(BOX, null, hooks, signal());
+  const created = fake.inspect(previous.ref);
+  assert.deepEqual(created.HostConfig.SecurityOpt, ["seccomp=" + compact, "apparmor=" + PROFILE]);
+  const equivalent = join(tempDir("codex-sandbox"), "same policy.json");
+  writeFileSync(equivalent, spellWithEscape(JSON.stringify(policy, null, "\t")) + "\n");
+  const guest = await make(dockerConfig({ ...fields, "sandbox-seccomp-profile": equivalent })).acquire(BOX, previous, hooks, signal());
+  assert.equal(fake.inspect(guest.ref).Id, created.Id);
+});
+
+for (const bad of ["missing seccomp", "unknown seccomp", "different AppArmor", "privileged"] as const) {
+  test(`resuming refuses unverifiable or inconsistent daemon metadata: ${bad}`, async () => {
+    const { fake, make } = setup();
+    const previous = await make().acquire(BOX, null, hooks, signal());
+    const stored = fake.inspect(previous.ref);
+    const security = {
+      Privileged: bad === "privileged",
+      SecurityOpt: [
+        ...(bad === "missing seccomp" ? [] : [bad === "unknown seccomp" ? "seccomp=default" : `seccomp=${JSON.stringify(POLICY)}`]),
+        `apparmor=${bad === "different AppArmor" ? "another-profile" : PROFILE}`,
+      ],
+    };
+    writeFileSync(join(fake.root, "containers", previous.ref, "config.json"), JSON.stringify({
+      ...stored, HostConfig: { ...stored.HostConfig, ...security },
+    }));
+    const before = fake.calls().length;
+    await assert.rejects(make().acquire(BOX, previous, hooks, signal()), recoveryWords(/existing container.*(profiles|seccomp)/i));
+    assert.ok(!fake.calls().slice(before).some((args) => args[0] === "container" && args[1] === "start"));
+  });
+}
+
+test("resuming refuses a previously opted-in container when the profiles are removed", async () => {
+  const { fake, make } = setup();
+  const previous = await make().acquire(BOX, null, hooks, signal());
+  const before = fake.calls().length;
+  await assert.rejects(make(dockerConfig(BACKEND_FIELDS)).acquire(BOX, previous, hooks, signal()), recoveryWords(/existing container.*profiles/i));
+  assert.ok(!fake.calls().slice(before).some((args) => args[0] === "container" && args[1] === "start"));
+});
+
+test("a restored snapshot is created with the current sandbox settings and is checked before use", async () => {
+  const { fake, fields, path } = setup();
+  const state = world({ markersOn: false, backend: (storage) => new DockerBackend(
+    dockerConfig(fields), testContext(storage, "test", { id: "fake" }), { binary: fake.binary, readyTimeoutMs: 2_000 },
+  ) });
+  const box = await readyBox(state);
+  const target = (await state.snapshots.take(COMMAND, box, standing(box), { name: "saved" })).snapshot!;
+  const before = fake.calls().length;
+  await state.snapshots.restore(COMMAND, box, standing(box), target.id);
+  const fresh = (await state.boxes.find(box.id))!.guest!.ref;
+  assert.notEqual(fresh, box.guest!.ref);
+  const calls = fake.calls().slice(before);
+  const create = calls.find((args) => args[0] === "container" && args[1] === "create" && args.includes(fresh));
+  assert.ok(create);
+  assertUnprivileged(create);
+  assert.deepEqual(options(create), [`seccomp=${path}`, `apparmor=${PROFILE}`]);
+  const inspected = fake.inspect(fresh);
+  assert.ok(calls.some((args) => args[0] === "exec" && args.includes(inspected.Id) && args.includes("bbbox-codex-sandbox")));
+});
+
+test("a fork checks the sandbox while the first start still holds its services", async () => {
+  const { fake, fields } = setup();
+  fake.withIdentityReset("bbbox/linux:1");
+  const state = world({ backend: (storage) => new DockerBackend(
+    dockerConfig(fields), testContext(storage, "test", { id: "fake" }), { binary: fake.binary, readyTimeoutMs: 2_000 },
+  ) });
+  const box = await readyBox(state);
+  const target = (await state.snapshots.take(COMMAND, box, standing(box), { name: "saved" })).snapshot!;
+  const result = await state.snapshots.fork(COMMAND, box, standing(box), target.id, { name: "fork" });
+  assert.ok(result.box);
+  const fork = await state.boxes.settled(result.box);
+  assert.equal(fork?.state, "ready", fork?.error ?? "");
+  const ref = fork!.guest!.ref;
+  const inspected = fake.inspect(ref);
+  const index = fake.calls().findIndex((args) => args[0] === "exec" && args.includes(inspected.Id) && args.includes("bbbox-codex-sandbox"));
+  const [services] = fake.servicesStarted(ref);
+  assert.ok(index >= 0 && services !== undefined && index + 1 < services, "the probe runs before the fork's services");
+});
+
+test("the standard Docker images install Bubblewrap and socat", () => {
+  const customise = readFileSync(new URL("../setup/docker/customize.sh", import.meta.url), "utf8");
+  assert.match(customise, /apt_install [^\n]*\bbubblewrap\b/);
+  const baseline = readFileSync(new URL("../setup/proxmox-lxc/template/baseline-packages.txt", import.meta.url), "utf8");
+  assert.match(baseline, /^socat$/m);
+});

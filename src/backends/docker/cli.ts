@@ -5,23 +5,28 @@
 
 import { z } from "zod";
 import { execFile } from "node:child_process";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
 import { startChild } from "../../transports/forker.ts";
 import { Capture } from "../../transports/process.ts";
 import { abortable } from "../../core/abortable.ts";
 import { wslArgs, wslFrom } from "../../host/relay.ts";
 import { parseCpuList } from "./cpus.ts";
 import { mountsLxcfs } from "./lxcfs.ts";
+import { AudienceError } from "../types.ts";
 
 export interface DockerResult {
   /** Null when the CLI was killed. */
   readonly exitCode: number | null;
   readonly stdout: string;
+  readonly stdoutTruncated: boolean;
   readonly stderr: string;
   readonly timedOut: boolean;
 }
 
 /** What the CLI prints when it cannot reach the Docker daemon. */
 const UNREACHABLE = /Cannot connect to the Docker daemon|error during connect|failed to connect to the docker API|Is the docker daemon running/i;
+const DOCKER_CLI_HELP_FOOTER = /^(?:Run|See) 'docker [^']*--help'/;
 /** What the daemon says of a container, or a name, that does not exist. */
 export const NO_SUCH = /No such (container|object|image)/i;
 
@@ -64,6 +69,8 @@ export const LABELS = {
   /** On an image bb-box captured from an image box (049): the image's name. */
   image: "bbbox.image",
   fromSnapshot: "bbbox.from-snapshot",
+  sandboxAppArmor: "bbbox.sandbox-apparmor",
+  sandboxProbe: "bbbox.sandbox-probe",
 } as const;
 
 export interface DockerInfo {
@@ -97,6 +104,8 @@ export interface DockerInfo {
 
 export interface ContainerInfo {
   readonly id: string;
+  readonly privileged: boolean | null;
+  readonly securityOptions: readonly string[] | null;
   /** Without Docker's leading "/". */
   readonly name: string;
   readonly labels: Readonly<Record<string, string>>;
@@ -115,6 +124,25 @@ export interface ContainerInfo {
 }
 
 const MiB = 1024 * 1024;
+const LARGE_INSPECT_MIB = 16;
+const SECURITY_OPTIONS_OMITTED = null;
+
+const CONTAINER_METADATA_WITHOUT_SECURITY_OPTIONS_FORMAT = [
+  '{"Id":{{json .Id}},"Name":{{json .Name}},"Image":{{json .Image}},',
+  '"Config":{"Labels":{{json .Config.Labels}}},"State":{{json .State}},',
+  '"NetworkSettings":{{json .NetworkSettings}},"HostConfig":{',
+  '"Privileged":{{json .HostConfig.Privileged}},"NanoCpus":{{json .HostConfig.NanoCpus}},',
+  '"Memory":{{json .HostConfig.Memory}},"CpusetCpus":{{json .HostConfig.CpusetCpus}},',
+  '"Mounts":{{json (index .HostConfig "Mounts")}}}}',
+].join("");
+
+function inspectLimitError(): AudienceError {
+  const fact = "Inspecting one Docker container returned more than " + LARGE_INSPECT_MIB + " MiB.";
+  return new AudienceError(
+    fact + " If you use a custom seccomp profile, use a smaller seccomp JSON file with the same restrictions. If the affected box is still listed, save any data you need with docker cp, then release that box before creating a new one.",
+    fact,
+  );
+}
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
@@ -185,6 +213,9 @@ export function parseContainers(text: string): ContainerInfo[] {
     const memory = Number(host.Memory) || 0;
     return {
       id: String(container.Id ?? ""),
+      privileged: typeof host.Privileged === "boolean" ? host.Privileged : null,
+      securityOptions: Array.isArray(host.SecurityOpt) && host.SecurityOpt.every((option) => typeof option === "string")
+        ? host.SecurityOpt : SECURITY_OPTIONS_OMITTED,
       name: String(container.Name ?? "").replace(/^\//, ""),
       labels: strings(record(container.Config).Labels),
       status: typeof state.Status === "string" ? state.Status : "",
@@ -239,7 +270,19 @@ export function sshReuse(host: string | null, ssh = "ssh", signal?: AbortSignal)
 export interface RunOptions {
   readonly stdin?: string;
   readonly timeoutMs?: number;
+  readonly maxStdoutBytes?: number;
   readonly signal?: AbortSignal;
+}
+
+async function readLocalClientFile(path: string, signal?: AbortSignal): Promise<Buffer> {
+  signal?.throwIfAborted();
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    if (!(await file.stat()).isFile()) throw new Error("The Docker CLI profile is not a regular file.");
+    return await file.readFile({ signal });
+  } finally {
+    await file.close();
+  }
 }
 
 export class DockerCli {
@@ -278,6 +321,21 @@ export class DockerCli {
     return [this.#binary, ...(this.host ? ["-H", this.host] : []), ...args];
   }
 
+  async readClientFile(path: string, signal?: AbortSignal): Promise<string> {
+    const wsl = this.host ? wslFrom(this.host) : null;
+    const data = wsl
+      ? await new Promise<Buffer>((resolve, reject) => {
+        const args = wslArgs(wsl, [
+          "sh", "-c", '[ -f "$1" ] && exec cat -- "$1"', "bbbox-client-file", path,
+        ]);
+        execFile("wsl.exe", args, { encoding: "buffer", maxBuffer: Infinity, signal, timeout: 30_000, windowsHide: true },
+          (error, stdout) => error ? reject(error) : resolve(stdout));
+      })
+      : await readLocalClientFile(path, signal);
+    signal?.throwIfAborted();
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
+  }
+
   async run(args: readonly string[], options: RunOptions = {}): Promise<DockerResult> {
     // The CLI's own version needs no daemon.
     if (args[0] !== "--version") await this.prepare(options.signal);
@@ -286,7 +344,7 @@ export class DockerCli {
 
   #spawn(args: readonly string[], options: RunOptions): Promise<DockerResult> {
     const [binary, ...rest] = this.argv(args);
-    const stdout = new Capture(8 * MiB);
+    const stdout = new Capture(options.maxStdoutBytes ?? 8 * MiB);
     const stderr = new Capture(64 * 1024);
     return new Promise((resolve, reject) => {
       options.signal?.throwIfAborted();
@@ -314,7 +372,7 @@ export class DockerCli {
       child.once("close", (code) => {
         done();
         if (options.signal?.aborted && !timedOut) return reject(options.signal.reason);
-        resolve({ exitCode: code, stdout: stdout.text(), stderr: stderr.text(), timedOut });
+        resolve({ exitCode: code, stdout: stdout.text(), stdoutTruncated: stdout.truncated, stderr: stderr.text(), timedOut });
       });
       child.stdin.end(options.stdin ?? "");
     });
@@ -330,7 +388,13 @@ export class DockerCli {
 
   error(action: string, result: DockerResult): DockerError {
     if (result.timedOut) return new DockerError(`${action} did not finish in time.`);
-    const said = result.stderr.trim().split("\n").slice(-3).join(" ").slice(0, 600);
+    const said = result.stderr
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line && !DOCKER_CLI_HELP_FOOTER.test(line))
+      .slice(-3)
+      .join(" ")
+      .slice(0, 600);
     return new DockerError(`${action} failed: ${said || `exit code ${result.exitCode}`}`, UNREACHABLE.test(said));
   }
 
@@ -340,18 +404,62 @@ export class DockerCli {
 
   /** The containers among `refs` that exist. */
   async inspect(refs: readonly string[], signal?: AbortSignal): Promise<ContainerInfo[]> {
+    return this.#inspect(refs, signal, false);
+  }
+
+  async inspectForRemoval(ref: string, signal?: AbortSignal): Promise<ContainerInfo | null> {
+    return (await this.#inspect([ref], signal, true))[0] ?? null;
+  }
+
+  async #inspect(refs: readonly string[], signal: AbortSignal | undefined, omitSecurityOptionsOnOverflow: boolean): Promise<ContainerInfo[]> {
     if (!refs.length) return [];
-    const result = await this.run(["container", "inspect", ...refs], { timeoutMs: 30_000, signal });
-    // A missing container fails the command, but the others are still printed.
-    if (result.exitCode !== 0 && !(NO_SUCH.test(result.stderr) && !UNREACHABLE.test(result.stderr))) {
+    const result = await this.#inspectContainers(refs, signal);
+    if (!result.stdoutTruncated) return parseContainers(result.stdout);
+    if (refs.length === 1) {
+      if (omitSecurityOptionsOnOverflow) return this.#inspectWithoutSecurityOptions(refs[0]!, signal);
+      throw inspectLimitError();
+    }
+    const middle = Math.floor(refs.length / 2);
+    return [
+      ...await this.#inspect(refs.slice(0, middle), signal, omitSecurityOptionsOnOverflow),
+      ...await this.#inspect(refs.slice(middle), signal, omitSecurityOptionsOnOverflow),
+    ];
+  }
+
+  async inspectContainerWithSize(ref: string, signal?: AbortSignal) {
+    const result = await this.#inspectContainers([ref], signal, true);
+    if (result.stdoutTruncated) throw inspectLimitError();
+    return snapshotContainersSchema.parse(JSON.parse(result.stdout))[0] ?? null;
+  }
+
+  async #inspectWithoutSecurityOptions(ref: string, signal?: AbortSignal): Promise<ContainerInfo[]> {
+    const result = await this.run(["container", "inspect", "--format", CONTAINER_METADATA_WITHOUT_SECURITY_OPTIONS_FORMAT, ref], { timeoutMs: 30_000, signal });
+    if (result.timedOut || result.exitCode !== 0) {
+      if (!result.timedOut && NO_SUCH.test(result.stderr) && !UNREACHABLE.test(result.stderr)) return [];
       throw this.error("docker container inspect", result);
     }
-    return parseContainers(result.stdout);
+    if (result.stdoutTruncated) throw inspectLimitError();
+    return parseContainers("[" + result.stdout.trim() + "]");
+  }
+
+  async #inspectContainers(refs: readonly string[], signal?: AbortSignal, withSize = false): Promise<DockerResult> {
+    const args = ["container", "inspect", ...(withSize ? ["--size"] : []), ...refs];
+    const options = { timeoutMs: withSize ? 60_000 : 30_000, signal };
+    let result = await this.run(args, options);
+    if (refs.length === 1 && !result.timedOut && result.exitCode === 0 && result.stdoutTruncated) {
+      result = await this.run(args, { ...options, maxStdoutBytes: LARGE_INSPECT_MIB * MiB });
+    }
+    // A missing container fails the command, but the others are still printed.
+    const missing = !withSize && NO_SUCH.test(result.stderr) && !UNREACHABLE.test(result.stderr);
+    if (result.timedOut || (result.exitCode !== 0 && !missing)) {
+      throw this.error("docker container inspect", result);
+    }
+    return result;
   }
 
   /** Every container with all of `labels`, running or not. */
   async list(labels: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<ContainerInfo[]> {
-    return this.inspect(await this.ids(labels, signal), signal);
+    return this.#inspect(await this.ids(labels, signal), signal, true);
   }
 
   async ids(labels: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<string[]> {
@@ -366,7 +474,7 @@ export class DockerCli {
 
 const snapshotLabelSchema = z.record(z.string(), z.string()).nullable().transform((labels) => labels ?? {});
 
-export const snapshotContainersSchema = z.array(z.object({
+const snapshotContainersSchema = z.array(z.object({
   Id: z.string(),
   Image: z.string(),
   SizeRw: z.number().nonnegative(),

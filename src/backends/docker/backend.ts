@@ -17,6 +17,7 @@
 // - Every call that acts on a container inspects it first and acts only on
 //   one whose labels name this install and the box (018).
 
+import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, CODEX_SANDBOX_TIMEOUT_FIX, probeCodexSandboxBox, probeCodexSandboxOptional, probeCodexSandboxRequired, requireMatchingCodexSandbox, seccompFileBomProblem, spareSandboxSettingsCheck, throwIfSeccompBom, type CodexSandboxBudgets, type CodexSandboxProfiles, type CodexSandboxRequiredResult } from "./codex-sandbox.ts";
 import { DockerSnapshotEngine, type RestorableSnapshot } from "./snapshot-engine.ts";
 import { dockerOffer, FORK_HOLD_MISSING, isBoxContainerName, restoredName, SNAPSHOT_LABEL } from "./snapshots.ts";
 import { doctorDockerImageStorage } from "./image-storage.ts";
@@ -33,7 +34,10 @@ import { setTimeout as pause } from "node:timers/promises";
 import { LEFT_TO_STREAM_SERVER, MIN_DESKTOP, type BoxPointer, type Display, type DisplaySize } from "../../transports/types.ts";
 import {
   type GuestOs,
+  agentMessageOf,
+  AudienceError,
   BackendError,
+  doctorDeadlineOf,
   type AcquireHooks,
   type Backend,
   type BackendContext,
@@ -53,6 +57,7 @@ import {
   type GpuRoom,
   type GuestFact,
   type ResizeTarget,
+  type SpareSettingsCheck,
   type Started,
   type BoxOwner,
   type MachineSize,
@@ -207,6 +212,7 @@ export interface DockerBackendOptions {
   /** The longest an acquire may take, instead of the kind's. */
   readonly readyTimeoutMs?: number;
   readonly now?: () => number;
+  readonly sandboxBudgets?: CodexSandboxBudgets;
   /** Runs setup/docker/build.sh with `args`, for tests; bash by default. Resolves with its exit code. */
   readonly script?: (script: string, args: readonly string[], env: NodeJS.ProcessEnv, onLine: (line: string) => void, signal: AbortSignal) => Promise<number | null>;
   readonly keepOffBecause?: string;
@@ -430,7 +436,13 @@ function withSize(record: ImageRecord | null, sizeBytes: number | null): ImageRe
 function dataOf(container: ContainerInfo, card: string | null, part: GpuPart): Record<string, string> {
   const box = container.labels[LABELS.box];
   const gpu = container.labels[LABELS.gpu];
-  return { ...(box ? { box } : {}), ...(gpu ? { gpu, part } : {}), ...(card ? { card } : {}) };
+  const sandboxAppArmor = container.labels[LABELS.sandboxAppArmor];
+  return {
+    ...(box ? { box } : {}),
+    ...(gpu ? { gpu, part } : {}),
+    ...(card ? { card } : {}),
+    ...(sandboxAppArmor ? { sandboxAppArmor } : {}),
+  };
 }
 
 function guestCard(guest: Guest): { readonly card: string; readonly part: CardPart } | null {
@@ -1401,12 +1413,17 @@ export class DockerBackend implements Backend {
       placedCard = placed.card;
       made = madeOnCard(placed.card, placed.part);
     }
-    const guest = (address: string | null, size: MachineSize | null = null): Guest => ({
+    const guest = (address: string | null, size: MachineSize | null = null, sandboxAppArmor: string | null = this.#config.codexSandbox?.apparmor ?? null): Guest => ({
       ref: name,
       host,
       address,
       size,
-      data: { box: box.boxId, ...(made.gpu ? { gpu: made.gpu, part: made.part } : {}), ...(made.card ? { card: made.card } : {}) },
+      data: {
+        box: box.boxId,
+        ...(made.gpu ? { gpu: made.gpu, part: made.part } : {}),
+        ...(made.card ? { card: made.card } : {}),
+        ...(sandboxAppArmor ? { sandboxAppArmor } : {}),
+      },
     });
     const missed: WrongCard[] = [];
     try {
@@ -1429,10 +1446,12 @@ export class DockerBackend implements Backend {
         await step("ready", () => this.#ready(name, deadline, signal));
         const [container] = await this.#cli.inspect([name], signal);
         if (!container) throw new Error(`The container ${name} went from ${host} as it started.`);
+        const profile = this.#config.codexSandbox?.apparmor ?? container.labels[LABELS.sandboxAppArmor];
+        if (profile) await step("sandbox check", () => this.#checkBoxSandbox(container.id, profile, signal));
         const checked = await this.#cardFacts(box, container, made, placedCard, step, signal);
         if (checked.is === "facts") {
           const ready: Guest = {
-            ...guest(this.#address(container), sizeOf(container)),
+            ...guest(this.#address(container), sizeOf(container), container.labels[LABELS.sandboxAppArmor] || null),
             ...(checked.facts.length ? { facts: checked.facts } : {}),
             ...(made.card && made.part !== "none" ? { claim: claimOf(made.card, made.part, 1) } : {}),
           };
@@ -1669,6 +1688,8 @@ export class DockerBackend implements Backend {
     if (!found) throw this.#gone(guest);
     await this.#cli.ok(["container", "start", found.id], { timeoutMs: 120_000, signal });
     await this.#ready(found.id, deadline, signal, HELD_FILE);
+    const profile = found.labels[LABELS.sandboxAppArmor];
+    if (profile) await this.#checkBoxSandbox(found.id, profile, signal);
   }
 
   async armFork(guest: Guest, arming: ForkArming, signal?: AbortSignal): Promise<void> {
@@ -1710,7 +1731,7 @@ export class DockerBackend implements Backend {
       await this.#copies.copy(snapshot, dockerVolume, name, signal);
     }
 
-    await this.#cli.ok(
+    const created = await this.#cli.run(
       createArgs({
         box,
         installId: this.#context.installId,
@@ -1720,12 +1741,17 @@ export class DockerBackend implements Backend {
         placement: { gpu: made.gpu, card: made.card, part: made.part, cpus },
         lxcfs: await this.#lxcfsOnHost(signal),
         privileged,
+        codexSandbox: this.#config.codexSandbox,
         network: this.#config.network,
         firstStart,
         fromSnapshot: snapshot.id,
       }),
       { timeoutMs: 120_000, signal },
     );
+    if (created.exitCode !== 0) {
+      await throwIfSeccompBom(this.#cli, this.#config.codexSandbox, signal);
+      throw this.#cli.error("docker container create", created);
+    }
   }
 
   async release(guest: Guest, hooks: ReleaseHooks, signal?: AbortSignal): Promise<void> {
@@ -1776,6 +1802,18 @@ export class DockerBackend implements Backend {
     if (!found) throw this.#gone(guest);
     await this.#cli.ok(["container", "start", found.id], { timeoutMs: 120_000, signal });
     await this.#ready(found.id, deadline, signal);
+    const profile = found.labels[LABELS.sandboxAppArmor];
+    if (profile) {
+      try {
+        await this.#checkBoxSandbox(found.id, profile, signal);
+      } catch (error) {
+        if (!ACTIVE.has(found.status)) {
+          await this.#cli.ok(["container", "stop", "--time", "10", found.id], { timeoutMs: 60_000 })
+            .catch((cause) => this.#context.logError("stopping a box after its sandbox check failed", cause));
+        }
+        throw error;
+      }
+    }
     const held = typeof guest.data?.card === "string" ? guestCard(guest) : null;
     if (!held) return;
     const stored = await this.#partOf(found);
@@ -2027,6 +2065,22 @@ export class DockerBackend implements Backend {
     return { is: "read", host, source: "docker", at: cards.readAt, limit: this.#config.boxesPerCard, counts: "every-install", cards: inUse };
   }
 
+  async spareMatchesSettings(guest: Guest, signal?: AbortSignal): Promise<SpareSettingsCheck> {
+    const recordedAppArmor = typeof guest.data?.sandboxAppArmor === "string" && guest.data.sandboxAppArmor ? guest.data.sandboxAppArmor : null;
+    if (!this.#config.codexSandbox) return recordedAppArmor === null ? { is: "matches" } : { is: "mismatch" };
+    if (recordedAppArmor !== this.#config.codexSandbox.apparmor) return { is: "mismatch" };
+    let found: ContainerInfo | null;
+    try {
+      found = await this.#owned(guest.ref, this.#boxOf(guest), signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (error instanceof AudienceError) return { is: "mismatch" };
+      return { is: "unchecked" };
+    }
+    if (found === null) return { is: "mismatch" };
+    return spareSandboxSettingsCheck(this.#cli, found, this.#config.codexSandbox, signal);
+  }
+
   /** Whether a container comes from the build its kind's image names now: false once a refresh has moved the tag (049); null without either. */
   async fromCurrentBuild(guest: Guest, kind: string, signal?: AbortSignal): Promise<boolean | null> {
     const image = this.#config.images[kind as DockerKind];
@@ -2048,7 +2102,7 @@ export class DockerBackend implements Backend {
     this.#shareOf(info);
     return Promise.all(
       // An image box (049) is no box's: its build removes it.
-      containers.filter((container) => !container.labels[LABELS.imageBox]).map(async (container) => {
+      containers.filter((container) => !container.labels[LABELS.imageBox] && !container.labels[LABELS.sandboxProbe]).map(async (container) => {
         const owner = ownerOf(container.labels);
         const relabelled = owner ? await this.#relabelled(container) : undefined;
         const card = container.labels[LABELS.gpu] ? (container.labels[LABELS.gpuCard] ?? null) : null;
@@ -2104,7 +2158,10 @@ export class DockerBackend implements Backend {
   }
 
   async doctor(signal?: AbortSignal): Promise<DoctorReport> {
+    const doctorStartedAt = this.#now();
+    const doctorDeadlineMs = doctorDeadlineOf(signal) ?? (doctorStartedAt + 30_000);
     const checks: DoctorCheck[] = [];
+    let sandboxPending: { readonly index: number; readonly profiles: CodexSandboxProfiles; readonly required: CodexSandboxRequiredResult } | null = null;
     const notes: string[] = [`This install's ID is ${this.#context.installId}. Its containers carry the label ${LABELS.install}=${this.#context.installId}.`];
     const push = (id: CheckId, name: string, status: DoctorCheck["status"], detail: string, fix: string | null = null) =>
       checks.push({ id, name, status, detail, fix });
@@ -2317,6 +2374,42 @@ export class DockerBackend implements Backend {
         );
       }
 
+      if (this.#config.codexSandbox) {
+        const profiles = this.#config.codexSandbox;
+        const bom = existingImages.length ? await seccompFileBomProblem(this.#cli, profiles.seccomp, signal) : null;
+        if (bom) {
+          push(...CODEX_SANDBOX_CHECK, "fail", bom.detail, bom.fix);
+        } else if (!existingImages.length) {
+          skip(...CODEX_SANDBOX_CHECK);
+        } else {
+          const required = await probeCodexSandboxRequired(
+            this.#cli,
+            existingImages,
+            profiles,
+            {
+              installId: this.#context.installId,
+              deadlineMs: doctorDeadlineMs,
+              now: () => this.#now(),
+              budgets: this.#options.sandboxBudgets,
+            },
+            signal,
+          );
+          if (required.failures.length) {
+            push(
+              ...CODEX_SANDBOX_CHECK,
+              "fail",
+              required.details.join(" "),
+              required.timedOut ? CODEX_SANDBOX_TIMEOUT_FIX : CODEX_SANDBOX_FIX,
+            );
+          } else if (!required.passed.length) {
+            skip(...CODEX_SANDBOX_CHECK);
+          } else {
+            sandboxPending = { index: checks.length, profiles, required };
+            push(...CODEX_SANDBOX_CHECK, "ok", required.details.join(" ") + " Neither CLI was run.");
+          }
+        }
+      }
+
       this.#checkOneBackend(push);
       if (this.#config.gpus) await this.#checkCards(state, push, signal);
 
@@ -2357,6 +2450,7 @@ export class DockerBackend implements Backend {
     } else {
       for (const image of images) skip(`image.${image}`, `Image ${image}`);
       skip("docker.image-storage", "Image storage");
+      if (this.#config.codexSandbox) skip(...CODEX_SANDBOX_CHECK);
     }
 
     if (checks.some((check) => check.id === "docker.daemon" && check.status === "ok")) {
@@ -2365,6 +2459,29 @@ export class DockerBackend implements Backend {
       } catch (error) {
         push("docker.snapshots", "Snapshots", "warn", message(error), "Check Docker's disk and try the doctor again.");
       }
+    }
+
+    if (sandboxPending) {
+      const details = await probeCodexSandboxOptional(
+        this.#cli,
+        sandboxPending.required.passed,
+        sandboxPending.profiles,
+        {
+          installId: this.#context.installId,
+          deadlineMs: doctorDeadlineMs,
+          maxProbeMs: sandboxPending.required.maxProbeMs,
+          now: () => this.#now(),
+          budgets: this.#options.sandboxBudgets,
+        },
+        signal,
+      );
+      checks[sandboxPending.index] = {
+        id: CODEX_SANDBOX_CHECK[0],
+        name: CODEX_SANDBOX_CHECK[1],
+        status: "ok",
+        detail: details.join(" ") + " Neither CLI was run.",
+        fix: null,
+      };
     }
 
     const ok = checks.every((check) => check.status !== "fail");
@@ -2446,6 +2563,18 @@ export class DockerBackend implements Backend {
   }
 
   // The host's side.
+
+  async #checkBoxSandbox(ref: string, profile: string, signal?: AbortSignal): Promise<void> {
+    try {
+      await probeCodexSandboxBox(this.#cli, ref, profile, signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      throw new AudienceError(
+        `${message(error)} ${CODEX_SANDBOX_FIX}`,
+        agentMessageOf(error) ?? "The required Bubblewrap check did not confirm that the sandbox started.",
+      );
+    }
+  }
 
   async #checkAppArmor(info: DockerInfo, push: (id: CheckId, name: string, status: DoctorCheck["status"], detail: string, fix?: string | null) => void, signal?: AbortSignal): Promise<void> {
     const name = "Programs in boxes under the host's AppArmor";
@@ -2537,9 +2666,9 @@ export class DockerBackend implements Backend {
    * null. Without a box ID, the box its labels name must be the one its name
    * gives.
    */
-  async #owned(ref: string, boxId: string | null, signal?: AbortSignal): Promise<ContainerInfo | null> {
-    const [found] = await this.#cli.inspect([ref], signal);
-    if (!found) return null;
+  async #owned(ref: string, boxId: string | null, signal?: AbortSignal, forRemoval = false): Promise<ContainerInfo | null> {
+    const found = forRemoval ? await this.#cli.inspectForRemoval(ref, signal) : (await this.#cli.inspect([ref], signal))[0];
+    if (!found?.id) return null;
     const labels = found.labels;
     if (labels[LABELS.backend] !== "docker" || labels[LABELS.install] !== this.#context.installId) return null;
     const box = labels[LABELS.box];
@@ -2549,7 +2678,7 @@ export class DockerBackend implements Backend {
 
   /** Removes the box's container and its volumes, if it is this install's and the box's. */
   async #remove(ref: string, boxId: string | null, signal?: AbortSignal): Promise<string | null> {
-    const found = await this.#owned(ref, boxId, signal);
+    const found = await this.#owned(ref, boxId, signal, true);
 
     if (!found) {
       if (boxId !== null) await this.#removeLabelledVolumes(ref, signal);
@@ -2736,6 +2865,7 @@ export class DockerBackend implements Backend {
         placement: { gpu, card, part, cpus },
         lxcfs,
         privileged,
+        codexSandbox: this.#config.codexSandbox,
         network: this.#config.network,
         firstStart: "runs-its-services",
         fromSnapshot: null,
@@ -2748,6 +2878,7 @@ export class DockerBackend implements Backend {
     if (/Conflict|already in use/i.test(result.stderr)) {
       const found = await this.#owned(name, box.boxId, signal);
       if (!found) throw new Error(`The container ${name} on ${this.#host} belongs to another box, so ${PRODUCT} left it alone.`);
+      await requireMatchingCodexSandbox(this.#cli, found, this.#config.codexSandbox, signal);
       const foundGpu = found.labels[LABELS.gpu] ?? null;
       const foundCard = foundGpu ? (found.labels[LABELS.gpuCard] ?? deviceCard(foundGpu)) : null;
       return { gpu: foundGpu, card: foundCard, part: foundCard ? partOfLabel(found.labels[LABELS.gpuPart]) : "none" };
@@ -2760,6 +2891,7 @@ export class DockerBackend implements Backend {
           : `${this.#host} has no image ${image}, and ${PRODUCT} never pulls one. Build it with setup/docker/build.sh (setup/docker/README.md).`,
       );
     }
+    await throwIfSeccompBom(this.#cli, this.#config.codexSandbox, signal);
     throw this.#cli.error("docker container create", result);
   }
 
@@ -2851,12 +2983,18 @@ export class DockerBackend implements Backend {
       cores,
       memoryMiB,
       privileged,
+      codexSandbox: this.#config.codexSandbox,
       network: this.#config.network,
     });
     try {
-      await this.#cli.ok(args, { timeoutMs: 120_000, signal });
+      const created = await this.#cli.run(args, { timeoutMs: 120_000, signal });
+      if (created.exitCode !== 0) {
+        await throwIfSeccompBom(this.#cli, this.#config.codexSandbox, signal);
+        throw this.#cli.error("docker container create", created);
+      }
       await this.#cli.ok(["container", "start", name], { timeoutMs: 120_000, signal });
       await this.#ready(name, Date.now() + (this.#options.readyTimeoutMs ?? kind.readyTimeoutMs), signal);
+      if (this.#config.codexSandbox) await this.#checkBoxSandbox(name, this.#config.codexSandbox.apparmor, signal);
       return { ref: name, command: new DockerTransport(this.#cli, name) };
     } catch (error) {
       await this.#cli.run(["container", "rm", "--force", "--volumes", name], { timeoutMs: 120_000 }).catch(() => undefined);
@@ -2910,7 +3048,7 @@ export class DockerBackend implements Backend {
   async #removeImage(ref: string, signal?: AbortSignal): Promise<void> {
     await this.#cli.prepare(signal);
     const install = this.#context.installId;
-    const [container] = await this.#cli.inspect([ref], signal);
+    const container = await this.#cli.inspectForRemoval(ref, signal);
     if (container) {
       if (container.labels[LABELS.imageBox] !== install) throw new Error(`The container ${ref} is not an image box of this install's, so ${PRODUCT} leaves it.`);
       await this.#cli.run(["container", "rm", "--force", "--volumes", container.id], { timeoutMs: 120_000, signal });

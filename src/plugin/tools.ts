@@ -824,7 +824,9 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const grants = await boxes.grants(box, signal);
         if (box.state === "ready") await app.devices.freshSettings(box);
         const read = app.boxLog.newestEvents(box.id, RECENT_EVENTS);
-        const events = (read?.events ?? []).map((event) => (event.words && !mayReadEvent(caller, standing, event) ? { ...event, words: null } : eventForAgent(event)));
+        const events = (read?.events ?? []).map((event) => mayReadEvent(caller, standing, event)
+          ? eventForAgent(event, box.agentError)
+          : eventForAgent({ ...event, words: null, agentWords: null }));
         const recent = read && events.length ? `\n${historyText(box, events, RECENT_EVENTS, read.total)}` : "";
         return `${boxDetail(seenByAgent(box), app.control(box))}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
       } catch (error) {
@@ -1448,7 +1450,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
           ...(result.kept?.box ? [`Box "${result.kept.box}" holds what it built: box_run works in it, and box_release deletes it.`] : []),
           ...(result.ok ? ["box_image_set registers the files as the project's image."] : []),
         ];
-        return { content: [{ type: "text", text: `${tryText(result)}${next(...hints)}` }], ...(result.ok ? {} : { isError: true }) };
+        return { content: [{ type: "text", text: `${tryText(result, "agent")}${next(...hints)}` }], ...(result.ok ? {} : { isError: true }) };
       } catch (error) {
         return failure(error, "Trying the script");
       }

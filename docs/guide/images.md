@@ -21,7 +21,7 @@ The agent:
 
 Setting the image changes every new box of those kinds in the project, so the agent asks you first.
 
-To see a project's images, run `bb box image list` or `bb box image show`. To remove one, run `bb box image remove`. See the [command-line reference](../reference/cli.md).
+To see a project's images, run `bb box image list` or `bb box image show`. To try a project's image yourself, run `bb box image try <name>`: when the build box fails before the setup script runs, the try ends with the reason it did not finish rather than reporting a failed script check. To remove an image, run `bb box image remove`. See the [command-line reference](../reference/cli.md).
 
 ### How a box gets the project's image
 

@@ -208,6 +208,8 @@ fields, press Check, then Save and turn on.
 | `desktop-image` | `bbbox/linux-desktop:1` | The image of linux-desktop-cpu and linux-desktop boxes. Empty turns them off |
 | `wayland-desktop-image` | `bbbox/linux-desktop-wayland:1` | The image of linux-desktop-wayland-cpu boxes. Empty turns them off |
 | `privileged` | on | Each box is a privileged container with a Docker daemon of its own. Off, boxes have no Docker |
+| `sandbox-seccomp-profile` | empty | Absolute path to a seccomp JSON file where the Docker CLI runs. Set both sandbox fields and turn off Docker in boxes |
+| `sandbox-apparmor-profile` | empty | Name of a dedicated enforcing AppArmor profile loaded on the Linux Docker host. See [Codex and Claude Code Bubblewrap](#codex-and-claude-code-bubblewrap) |
 | `gpus` | off | GPU boxes: offers linux boxes with a GPU and linux-desktop boxes, on the cards the NVIDIA Container Toolkit lists. Unset, the replaced `gpu-desktops` is read |
 | `boxes-per-card` | 4 | Boxes per card: the most boxes on one card, servers and desktops, running or stopped, of every install. At least 1. Unset, the replaced `desktops-per-gpu` is read |
 | `whole-cards` | unset | Whether a box may have a card to itself. Unset, the install-wide option `general.wholeCards` says, which is off unless set |
@@ -219,6 +221,184 @@ fields, press Check, then Save and turn on.
 From a terminal, `bb box config show --json` prints the configuration, and
 `bb box config apply <file>` saves it. The Docker backend's entry is
 `{ "id": "docker", "type": "docker", "enabled": true, "fields": {} }`.
+
+#### Codex and Claude Code Bubblewrap
+
+Standard Docker images include `bwrap` and `socat` after a rebuild.
+Docker's default policies can still deny the namespaces and mounts needed
+for nested sandboxing. Custom images need non-setuid Bubblewrap.
+
+On an unprivileged backend, set both administrator-supplied profiles in
+the backend's `fields`, for example:
+
+```json
+{
+  "privileged": false,
+  "sandbox-seccomp-profile": "/etc/bb-box/nested-seccomp.json",
+  "sandbox-apparmor-profile": "bbbox-nested"
+}
+```
+
+The seccomp file must be plain UTF-8 JSON without a byte order mark
+(BOM), which Docker rejects, and readable where the Docker CLI runs: on
+BB's server, including for remote Docker contexts, SSH and BB relays, or
+inside the selected distribution for a direct `wsl://` backend. The
+AppArmor profile must already be loaded in enforce mode on the daemon's
+Linux host. That host must allow unprivileged user namespaces under the
+profile. BB Box does not install policies or alter host settings.
+
+Run `bb box doctor`, then acquire a fresh box. Doctor checks each available
+image offline as the box user. New containers, including image builds,
+restores and forks, use the configured profiles and must pass the
+required check before use. Existing containers keep their original
+profiles. Starting a box made with sandbox profiles checks Bubblewrap
+each time and stops the container again if the check fails, so a box
+whose Bubblewrap is broken inside will not start and its files stay
+reachable only with `docker cp`. An interrupted acquire reuses a container only when Docker's
+recorded security options match the requested AppArmor name and seccomp
+JSON (ignoring whitespace between tokens). BB Box applies the same
+comparison before claiming a spare, including a project's image spare.
+It replaces incompatible or unverifiable spares, and keeps spares when
+the Docker daemon is temporarily unreachable so an outage does not drop
+them. Selecting an enrolled spare directly from BB's machine picker
+keeps its existing container policy; acquiring a box through BB Box
+checks the policy before claiming a spare. BB Box cannot compare the
+contents of the loaded AppArmor policy.
+
+The required probe checks AppArmor enforcement, seccomp filter mode, and
+Bubblewrap with user, IPC, PID and network namespaces and a read-only
+root. It retries without fresh procfs only after a recognised procfs mount
+denial. The retry keeps the namespaces and Docker profiles, but the
+existing procfs can show the outer container's processes.
+
+After the required trial passes, Doctor runs optional Claude Code Bash
+and `socat` trials and an optional shared-network trial without
+`--unshare-net`, each in its own labelled offline container with its own
+timeout. The optional trials share what is left of Doctor's time after
+the required checks (up to 10 seconds) and may be skipped when little
+time remains. A failure or timeout in an optional trial does not fail the
+required check, and Doctor removes any timed-out probe container by ID.
+Doctor reports both network variants and whether each used fresh or
+existing procfs. The shared-network trial models BB's Codex **Accept
+Edits** mode (`workspace-write` with `networkAccess: true`). Sandboxed
+commands in that mode share the box's network and can reach what the box
+can reach. The filesystem sandbox still applies. The trial itself runs
+with Docker networking disabled and does not test connectivity. Doctor
+does not run either CLI, Claude's seccomp helper or its network proxy.
+BB Box does not change agent settings or weaken Docker's security
+options to make any probe pass.
+
+##### Example deltas for a disposable host
+
+These are test-only observations from Ubuntu 24.04 on amd64, Linux 6.8,
+Docker 29.1.3, Bubblewrap 0.9.0, Codex 0.179 and Claude Code 2.1.341.
+They are **not a vetted general-purpose policy**. The mount allowances
+are broad and affect the container, not just Bubblewrap. Review both
+policies together for your kernel and binaries. Use the audit log to
+identify denials; do not copy syscall argument numbers across architectures.
+
+Starting from [Moby seccomp v0.2.3's default.json](https://github.com/moby/profiles/blob/seccomp/v0.2.3/seccomp/default.json),
+keep the default deny action and existing restrictions. The test added
+`SCMP_ACT_ALLOW` rules with argument index 0 and `SCMP_CMP_EQ`:
+
+| Syscall | Argument 0, one equality rule per value |
+| --- | --- |
+| `clone` | `0x78020011` (Codex, isolated network), `0x50020011` (Claude dependency trial), `0x70020011` (Claude Bash) |
+| `unshare` | `0x10000000` (`CLONE_NEWUSER`), `0x20020000` (`CLONE_NEWPID \| CLONE_NEWNS`) |
+
+A later live test on amd64 Linux 6.18.15 and Docker 29.6.2 used an earlier
+BB Box build (`fef0235f`). Doctor passed the isolated trial, but a real
+BB Accept Edits thread with Codex 0.179.0 failed at `clone` with
+`EPERM`. Its flags were `CLONE_NEWNS`, `CLONE_NEWIPC`, `CLONE_NEWUSER`,
+`CLONE_NEWPID` and `SIGCHLD`: `0x38020011`, without `CLONE_NEWNET`.
+Adding a separate exact `clone` equality rule for that value and
+recreating the box fixed the launch. Allow it only if the intended
+workload needs the shared-network variant; it is not a replacement for
+the isolated rule.
+
+On that earlier build, real BB Codex and Claude Code 2.1.353 threads
+created workspace files and reported the parent directory protected.
+Codex shared the box network. Claude used `enableWeakerNestedSandbox: true`
+and a separate network namespace. This verifies the workloads on that
+build, not the Doctor trial.
+
+The test also allowed `mount`, `umount2` and `pivot_root`. Use decimal
+integers for the values in JSON. For AppArmor, the test used a separately
+named profile derived from `docker-default`. It replaced the blanket
+`deny mount,` (an explicit deny wins), kept the other restrictions
+including `signal (receive) peer=runc,` and `signal (receive) peer=crun,`
+from current `docker-default`, and added these rules:
+
+```text
+signal (receive) peer=runc,
+signal (receive) peer=crun,
+mount options=(rw,silent,rslave) -> /,
+mount fstype=tmpfs,
+mount options in (bind, rbind, ro, rw, remount, nosuid, nodev, noexec, relatime, silent),
+mount fstype=proc,
+mount fstype=devpts,
+remount,
+mount options=(rw,silent,rprivate) -> /oldroot/,
+mount options=(rw,rprivate) -> /,
+pivot_root,
+```
+
+Keep both `signal (receive)` lines in the derived profile. Without them,
+AppArmor denies `runc`'s kill signal, so `docker rm -f` takes about 10 s
+instead of 0.1 s and a timed-out doctor probe's container stays running
+for about 10 s after `bb box doctor` returns.
+
+##### Verify in a disposable box
+
+Check `docker inspect` for `Privileged: false`, the two `SecurityOpt`
+entries, and no added capabilities or host Docker socket. As the regular
+box user, prepare a workspace and an otherwise writable sibling:
+
+```sh
+scratch=$(mktemp -d "$HOME/bwrap-check.XXXXXX")
+mkdir "$scratch/work" "$scratch/outside"
+cd "$scratch/work"
+git init -q
+touch ../outside/marker && rm ../outside/marker
+```
+
+For Codex versions with the `:workspace` permissions profile, run:
+
+```sh
+codex sandbox --permissions-profile :workspace -- sh -c 'touch inside-codex; touch ../outside/codex'
+```
+
+Confirm `inside-codex` exists and `../outside/codex` does not. The
+second write must report a filesystem denial, not a sandbox startup error.
+
+To verify Claude Code Bash, use a fresh guest without sandbox overrides.
+Sign in there normally; this check can incur model usage. Pass settings
+for this invocation only:
+
+```sh
+claude --tools Bash --settings '{
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "excludedCommands": []
+  }
+}'
+```
+
+Ask it to run exactly `touch inside-claude; touch ../outside/claude` once
+with Bash. Inspect the actual tool call and result: the first file must
+exist and the sibling write must report a filesystem denial. Startup,
+authentication and tool approval failures do not count as a pass.
+
+In the test guest, Claude's normal Bash launch could not mount
+`/newroot/proc` even with the clone rules. If you accept the outer process
+view described above, you can separately test with
+[`enableWeakerNestedSandbox`](https://code.claude.com/docs/en/settings-reference.md#sandbox-enableweakernestedsandbox)
+set to `true` in the same `sandbox` object. That setting need not be
+enough: Claude's `apply-seccomp` helper also called both `unshare`
+variants above and made `/` recursively private (`MS_REC | MS_PRIVATE`).
+Verify the real Bash launch; enabling the setting is not a policy fix.
 
 #### A cloud server
 
