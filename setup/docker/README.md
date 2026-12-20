@@ -251,7 +251,10 @@ Run `bb box doctor`, then acquire a fresh box. Doctor checks each available
 image offline as the box user. New containers, including image builds,
 restores and forks, use the configured profiles and must pass the
 required check before use. Existing containers keep their original
-profiles. An interrupted acquire reuses a container only when Docker's
+profiles. Starting a box made with sandbox profiles checks Bubblewrap
+each time and stops the container again if the check fails, so a box
+whose Bubblewrap is broken inside will not start and its files stay
+reachable only with `docker cp`. An interrupted acquire reuses a container only when Docker's
 recorded security options match the requested AppArmor name and seccomp
 JSON (ignoring whitespace between tokens). BB Box applies the same
 comparison before claiming a spare, including a project's image spare.

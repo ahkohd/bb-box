@@ -33,10 +33,11 @@ and give information in doctor only.
 Snapshots hold neither policy. A restore or fork uses current settings.
 Existing boxes keep their profiles. Interrupted acquire and spare claims
 check the recorded Docker security options against the requested AppArmor
-name and seccomp JSON on the CLI filesystem before reuse. When both
-sandbox fields are unset, spare checks skip extra inspection; when the
-daemon is temporarily unreachable, upkeep keeps ready spares and claims
-skip them as unchecked rather than mismatched.
+name and seccomp JSON on the CLI filesystem before reuse. When both sandbox fields are unset, spare checks skip extra inspection
+and a ready spare is handed out as before even if the daemon is
+temporarily unreachable. When profiles are configured and the daemon is
+temporarily unreachable, upkeep keeps ready spares and claims skip them
+as unchecked rather than mismatched.
 
 ## Consequences
 
