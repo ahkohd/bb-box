@@ -57,6 +57,7 @@ import {
   type ResizePlan,
   type Resizing,
   type SizePart,
+  type SpareSettingsCheck,
   type Started,
   type StopReason,
   GpuPlanChanged,
@@ -2287,12 +2288,12 @@ export class Boxes {
             continue;
           }
           const matchesSettings = await this.#spareMatchesSettings(spare);
-          if (matchesSettings === false) {
-            this.#deps.log?.(`Skipped spare box ${spare.name}: it does not match its backend's settings. The upkeep replaces it.`);
+          if (matchesSettings.is === "mismatch") {
+            this.#deps.log?.(`Skipped spare box ${spare.name}: ${matchesSettings.reason ?? "it does not match its backend's settings"}. The upkeep replaces it.`);
             stale = true;
             continue;
           }
-          if (matchesSettings === null) {
+          if (matchesSettings.is === "unchecked") {
             this.#deps.log?.(`Skipped spare box ${spare.name}: its settings could not be checked.`);
             continue;
           }
@@ -2721,8 +2722,9 @@ export class Boxes {
       const resized = !sameMachineSize(await this.#size(spare), defaultSize(kindSizes(spare.kind, general.sizes)));
       // A kind's spare from a build of its image that a refresh has replaced since (049): a claim would take the old build.
       const old = !image && !failed && !unwanted && !resized && (await this.#oldBuild(spare));
-      if (!failed && !unwanted && !resized && !old && (await this.#spareMatchesSettings(spare)) === false) {
-        await this.#release(spare, "it does not match its backend's settings");
+      const settingsCheck = !failed && !unwanted && !resized && !old ? await this.#spareMatchesSettings(spare) : { is: "matches" as const };
+      if (settingsCheck.is === "mismatch") {
+        await this.#release(spare, settingsCheck.reason ?? "it does not match its backend's settings");
         continue;
       }
       const waitedPastRestore = !failed && !unwanted && !resized && !old ? this.#waitedPastRestore(spare) : null;
@@ -2812,15 +2814,15 @@ export class Boxes {
     }
   }
 
-  async #spareMatchesSettings(spare: BoxRecord): Promise<boolean | null> {
+  async #spareMatchesSettings(spare: BoxRecord): Promise<SpareSettingsCheck> {
     const backend = this.#deps.backends.get(spare.backend);
-    if (!backend?.spareMatchesSettings || (spare.state !== "ready" && spare.state !== "stopped")) return true;
-    if (!spare.guest) return false;
+    if (!backend?.spareMatchesSettings || (spare.state !== "ready" && spare.state !== "stopped")) return { is: "matches" };
+    if (!spare.guest) return { is: "mismatch" };
     try {
       return await backend.spareMatchesSettings(spare.guest);
     } catch (error) {
       this.#deps.logError("checking spare settings", error);
-      return null;
+      return { is: "unchecked" };
     }
   }
 

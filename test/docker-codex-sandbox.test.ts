@@ -231,7 +231,7 @@ for (const optedIn of [false, true]) {
 
       if (!optedIn) {
         const before = fake.calls().length;
-        assert.equal(await backend.spareMatchesSettings(ready.guest), true);
+        assert.deepEqual(await backend.spareMatchesSettings(ready.guest), { is: "matches" });
         assert.equal(fake.calls().length, before, "unset sandbox fields skip container inspection");
       }
 
@@ -260,6 +260,48 @@ for (const optedIn of [false, true]) {
       }
     } finally {
       fake.set({ down: false });
+      await boxes.dispose();
+    }
+  });
+}
+
+for (const fault of [
+  { name: "missing", breakFile: (file: string) => unlinkSync(file), expected: /is unreadable where the Docker CLI runs/ },
+  { name: "BOM", breakFile: (file: string) => writeFileSync(file, "\uFEFF" + JSON.stringify(POLICY)), expected: /starts with a UTF-8 byte order mark \(BOM\), which Docker rejects/ },
+  { name: "not JSON", breakFile: (file: string) => writeFileSync(file, "not json"), expected: /is not a JSON profile where the Docker CLI runs/ },
+] as const) {
+  test(`upkeep names the unreadable seccomp file when releasing a spare (${fault.name})`, async () => {
+    const { fields, make, path } = setup();
+    const backend = make(dockerConfig(fields));
+    const logs: string[] = [];
+    const boxes = new Boxes({
+      kv: new MemoryStorage(),
+      backends: {
+        get: (id) => id === backend.id ? backend : null,
+        active: () => [backend],
+        kinds: () => backend.kinds().map((kind) => ({ kind, backend })),
+      },
+      general: async () => ({ perThreadLimit: null, enrol: false, defaultKind: "linux", sizes: {}, spares: { linux: 1 } }),
+      notify: () => {},
+      thread: async () => ({ state: "live", said: "live" }),
+      log: (line) => logs.push(line),
+      logError: () => {},
+    });
+    try {
+      await boxes.keepSpares();
+      await boxes.idle();
+      const [ready] = await boxes.list(SPARES);
+      assert.equal(ready?.state, "ready", ready?.error ?? "");
+
+      fault.breakFile(path);
+      await boxes.keepSpares();
+      await boxes.idle();
+      const releaseLog = logs.find((line) => line.includes(`Releasing spare box ${ready.name}:`));
+      assert.ok(releaseLog, logs.join("\n"));
+      assert.ok(releaseLog.includes(path), releaseLog);
+      assert.match(releaseLog, fault.expected);
+    } finally {
+      writeFileSync(path, JSON.stringify(POLICY));
       await boxes.dispose();
     }
   });

@@ -17,7 +17,7 @@
 // - Every call that acts on a container inspects it first and acts only on
 //   one whose labels name this install and the box (018).
 
-import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, probeCodexSandboxBox, probeCodexSandboxImages, requireMatchingCodexSandbox, sandboxProfileProblem, seccompFileBomProblem } from "./codex-sandbox.ts";
+import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, probeCodexSandboxBox, probeCodexSandboxImages, requireMatchingCodexSandbox, seccompFileBomProblem, spareSandboxSettingsCheck } from "./codex-sandbox.ts";
 import { DockerSnapshotEngine, type RestorableSnapshot } from "./snapshot-engine.ts";
 import { dockerOffer, FORK_HOLD_MISSING, isBoxContainerName, restoredName, SNAPSHOT_LABEL } from "./snapshots.ts";
 import { doctorDockerImageStorage } from "./image-storage.ts";
@@ -56,6 +56,7 @@ import {
   type GpuRoom,
   type GuestFact,
   type ResizeTarget,
+  type SpareSettingsCheck,
   type Started,
   type BoxOwner,
   type MachineSize,
@@ -2058,19 +2059,20 @@ export class DockerBackend implements Backend {
     return { is: "read", host, source: "docker", at: cards.readAt, limit: this.#config.boxesPerCard, counts: "every-install", cards: inUse };
   }
 
-  async spareMatchesSettings(guest: Guest, signal?: AbortSignal): Promise<boolean | null> {
+  async spareMatchesSettings(guest: Guest, signal?: AbortSignal): Promise<SpareSettingsCheck> {
     const recordedAppArmor = typeof guest.data?.sandboxAppArmor === "string" && guest.data.sandboxAppArmor ? guest.data.sandboxAppArmor : null;
-    if (!this.#config.codexSandbox) return recordedAppArmor === null;
-    if (recordedAppArmor !== this.#config.codexSandbox.apparmor) return false;
+    if (!this.#config.codexSandbox) return recordedAppArmor === null ? { is: "matches" } : { is: "mismatch" };
+    if (recordedAppArmor !== this.#config.codexSandbox.apparmor) return { is: "mismatch" };
     let found: ContainerInfo | null;
     try {
       found = await this.#owned(guest.ref, this.#boxOf(guest), signal);
     } catch (error) {
       if (signal?.aborted) throw error;
-      if (error instanceof AudienceError) return false;
-      return null;
+      if (error instanceof AudienceError) return { is: "mismatch" };
+      return { is: "unchecked" };
     }
-    return found !== null && (await sandboxProfileProblem(this.#cli, found, this.#config.codexSandbox, signal)) === null;
+    if (found === null) return { is: "mismatch" };
+    return spareSandboxSettingsCheck(this.#cli, found, this.#config.codexSandbox, signal);
   }
 
   /** Whether a container comes from the build its kind's image names now: false once a refresh has moved the tag (049); null without either. */

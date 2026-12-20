@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { AudienceError } from "../types.ts";
+import { AudienceError, type SpareSettingsCheck } from "../types.ts";
 import { LABELS, type ContainerInfo, type DockerCli } from "./cli.ts";
 import { BOX_USER } from "./transport.ts";
 
@@ -75,6 +75,43 @@ export async function requireMatchingCodexSandbox(
   }
 }
 
+type RequestedSeccomp =
+  | { readonly ok: true; readonly policy: string }
+  | { readonly ok: false; readonly agentProblem: string; readonly releaseReason: string };
+
+async function readRequestedSeccomp(cli: DockerCli, path: string, signal?: AbortSignal): Promise<RequestedSeccomp> {
+  let raw: string | null;
+  try {
+    raw = await cli.readClientFile(path, signal);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    raw = null;
+  }
+  if (raw === null) {
+    return {
+      ok: false,
+      agentProblem: "The existing container's seccomp policy cannot be checked against the configured file. The file is unreadable or is not a JSON profile where the Docker CLI runs.",
+      releaseReason: `the configured seccomp file ${path} is unreadable where the Docker CLI runs`,
+    };
+  }
+  if (raw.startsWith(UTF8_BOM)) {
+    return {
+      ok: false,
+      agentProblem: "The configured seccomp file starts with a UTF-8 byte order mark (BOM), which Docker rejects.",
+      releaseReason: `the configured seccomp file ${path} starts with a UTF-8 byte order mark (BOM), which Docker rejects`,
+    };
+  }
+  const policy = compactPolicy(raw);
+  if (policy === null) {
+    return {
+      ok: false,
+      agentProblem: "The existing container's seccomp policy cannot be checked against the configured file. The file is unreadable or is not a JSON profile where the Docker CLI runs.",
+      releaseReason: `the configured seccomp file ${path} is not a JSON profile where the Docker CLI runs`,
+    };
+  }
+  return { ok: true, policy };
+}
+
 export async function sandboxProfileProblem(
   cli: DockerCli, container: ContainerInfo, requested: CodexSandboxProfiles | null, signal?: AbortSignal,
 ): Promise<string | null> {
@@ -90,24 +127,29 @@ export async function sandboxProfileProblem(
     return "The existing container's sandbox profiles cannot be verified from Docker. The profiles are set when a container is created.";
   }
 
-  let raw: string | null;
-  try {
-    raw = await cli.readClientFile(requested.seccomp, signal);
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    raw = null;
-  }
-  if (raw !== null && raw.startsWith(UTF8_BOM)) {
-    return "The configured seccomp file starts with a UTF-8 byte order mark (BOM), which Docker rejects.";
-  }
-  const desired = raw === null ? null : compactPolicy(raw);
-  if (desired === null) {
-    return "The existing container's seccomp policy cannot be checked against the configured file. The file is unreadable or is not a JSON profile where the Docker CLI runs.";
-  }
-  if (applied !== desired) {
+  const desired = await readRequestedSeccomp(cli, requested.seccomp, signal);
+  if (!desired.ok) return desired.agentProblem;
+  if (applied !== desired.policy) {
     return "The existing container uses a different seccomp policy. The profiles are set when a container is created.";
   }
   return null;
+}
+
+export async function spareSandboxSettingsCheck(
+  cli: DockerCli, container: ContainerInfo, requested: CodexSandboxProfiles | null, signal?: AbortSignal,
+): Promise<SpareSettingsCheck> {
+  const labelled = container.labels[LABELS.sandboxAppArmor] || null;
+  if (labelled !== (requested?.apparmor ?? null)) return { is: "mismatch" };
+  if (!requested) return { is: "matches" };
+  const options = container.securityOptions;
+  const seccomp = options?.find((option) => option.startsWith("seccomp="))?.slice("seccomp=".length);
+  const applied = seccomp ? compactPolicy(seccomp) : null;
+  if (container.privileged !== false || options?.length !== 2 || !options.includes(`apparmor=${requested.apparmor}`) || !applied) {
+    return { is: "mismatch" };
+  }
+  const desired = await readRequestedSeccomp(cli, requested.seccomp, signal);
+  if (!desired.ok) return { is: "mismatch", reason: desired.releaseReason };
+  return applied === desired.policy ? { is: "matches" } : { is: "mismatch" };
 }
 
 const FRESH_PROC = "Ran with fresh procfs.";

@@ -697,6 +697,11 @@ export function agentMessageOf(error: unknown): string | null {
 export type IdentitySource = "eth" | "device" | "value";
 export type ForkArming = "network" | "boot";
 
+export type SpareSettingsCheck =
+  | { readonly is: "matches" }
+  | { readonly is: "mismatch"; readonly reason?: string }
+  | { readonly is: "unchecked" };
+
 export interface Backend {
   /** Unique among active backends, stable across restarts. Stored with each box. */
   readonly id: string;
@@ -913,7 +918,7 @@ export interface Backend {
    */
   fromCurrentBuild?(guest: Guest, kind: string, signal?: AbortSignal): Promise<boolean | null>;
 
-  spareMatchesSettings?(guest: Guest, signal?: AbortSignal): Promise<boolean | null>;
+  spareMatchesSettings?(guest: Guest, signal?: AbortSignal): Promise<SpareSettingsCheck>;
 
   /** What its boxes take that another backend's must not, for the doctor. */
   footprint?(): Footprint;
