@@ -10,8 +10,12 @@ export interface CodexSandboxProfiles {
 
 export interface CodexSandboxProbeOptions {
   readonly installId: string;
-  readonly timeoutMs?: number;
-  readonly optionalTimeoutMs?: number;
+  readonly now?: () => number;
+}
+
+export interface CodexSandboxImagesProbeResult {
+  readonly details: readonly string[];
+  readonly failures: readonly string[];
 }
 
 export interface SeccompBomProblem {
@@ -26,6 +30,8 @@ export const CODEX_SANDBOX_FIX = "See setup/docker/README.md: check the seccomp 
 const UTF8_BOM = "\uFEFF";
 const REQUIRED_PROBE_TIMEOUT_MS = 30_000;
 const OPTIONAL_PROBE_TIMEOUT_MS = 10_000;
+const OPTIONAL_PROBES_BUDGET_MS = 10_000;
+const MIN_OPTIONAL_PROBE_MS = 250;
 
 export function codexSandboxArgs(profiles: CodexSandboxProfiles | null): readonly string[] {
   return profiles ? ["--security-opt", `seccomp=${profiles.seccomp}`, "--security-opt", `apparmor=${profiles.apparmor}`] : [];
@@ -212,12 +218,19 @@ async function probe(
   throw new Error("The Bubblewrap check ended without confirming that the sandbox started.");
 }
 
+function sliceOptionalTimeout(deadline: number, remainingProbes: number, now: number): number {
+  const remainingMs = deadline - now;
+  if (remainingMs < MIN_OPTIONAL_PROBE_MS) return 0;
+  return Math.min(OPTIONAL_PROBE_TIMEOUT_MS, Math.floor(remainingMs / Math.max(1, remainingProbes)));
+}
+
 async function runImageProbe(
   cli: DockerCli,
   image: string,
   profiles: CodexSandboxProfiles,
-  options: CodexSandboxProbeOptions,
+  installId: string,
   mode: ProbeMode,
+  timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<string> {
   const name = `bbbox-sandbox-probe-${randomBytes(6).toString("hex")}`;
@@ -225,40 +238,69 @@ async function runImageProbe(
     "container", "run", "--rm", "--pull", "never", "--network", "none",
     "--name", name,
     "--label", `${LABELS.backend}=docker`,
-    "--label", `${LABELS.install}=${options.installId}`,
-    "--label", `${LABELS.sandboxProbe}=${options.installId}`,
+    "--label", `${LABELS.install}=${installId}`,
+    "--label", `${LABELS.sandboxProbe}=${installId}`,
     "--user", BOX_USER, "--entrypoint", "/bin/sh",
     ...codexSandboxArgs(profiles), image,
   ];
-  const timeoutMs = mode === "box"
-    ? (options.timeoutMs ?? REQUIRED_PROBE_TIMEOUT_MS)
-    : (options.optionalTimeoutMs ?? OPTIONAL_PROBE_TIMEOUT_MS);
-  return probe(cli, args, profiles.apparmor, mode, timeoutMs, signal, { name, installId: options.installId });
+  return probe(cli, args, profiles.apparmor, mode, timeoutMs, signal, { name, installId });
 }
 
-export async function probeCodexSandboxImage(
+export async function probeCodexSandboxImages(
   cli: DockerCli,
-  image: string,
+  images: readonly string[],
   profiles: CodexSandboxProfiles,
   options: CodexSandboxProbeOptions,
   signal?: AbortSignal,
-): Promise<string> {
-  const isolated = await runImageProbe(cli, image, profiles, options, "box", signal);
-  let claude: string;
-  try {
-    claude = await runImageProbe(cli, image, profiles, options, "claude", signal);
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    claude = `${CLAUDE_PREFIX}${error instanceof Error ? error.message : String(error)}`;
+): Promise<CodexSandboxImagesProbeResult> {
+  const failures: string[] = [];
+  const passed: { readonly image: string; readonly isolated: string }[] = [];
+  for (const image of images) {
+    try {
+      const isolated = await runImageProbe(cli, image, profiles, options.installId, "box", REQUIRED_PROBE_TIMEOUT_MS, signal);
+      passed.push({ image, isolated });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      failures.push(`${image}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
-  let shared: string;
-  try {
-    shared = await runImageProbe(cli, image, profiles, options, "shared", signal);
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    shared = "Unavailable. " + (error instanceof Error ? error.message : String(error));
+  if (failures.length || !passed.length) return { details: [], failures };
+
+  const clock = options.now ?? Date.now;
+  const optionalDeadline = clock() + OPTIONAL_PROBES_BUDGET_MS;
+  let remainingProbes = passed.length * 2;
+  const details: string[] = [];
+  for (const { image, isolated } of passed) {
+    const claudeTimeout = sliceOptionalTimeout(optionalDeadline, remainingProbes, clock());
+    remainingProbes--;
+    let claude: string;
+    if (claudeTimeout === 0) {
+      claude = `${CLAUDE_PREFIX}skipped after the optional checks reached their time limit.`;
+    } else {
+      try {
+        claude = await runImageProbe(cli, image, profiles, options.installId, "claude", claudeTimeout, signal);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        claude = `${CLAUDE_PREFIX}${error instanceof Error ? error.message : String(error)}`;
+      }
+    }
+
+    const sharedTimeout = sliceOptionalTimeout(optionalDeadline, remainingProbes, clock());
+    remainingProbes--;
+    let shared: string;
+    if (sharedTimeout === 0) {
+      shared = "Skipped after the optional checks reached their time limit.";
+    } else {
+      try {
+        shared = await runImageProbe(cli, image, profiles, options.installId, "shared", sharedTimeout, signal);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        shared = "Unavailable. " + (error instanceof Error ? error.message : String(error));
+      }
+    }
+    details.push(`${image}: Network-isolated Bubblewrap: ${isolated} ${claude} Shared-network Bubblewrap: ${shared}`);
   }
-  return "Network-isolated Bubblewrap: " + isolated + " " + claude + " Shared-network Bubblewrap: " + shared;
+  return { details, failures };
 }
 
 export async function probeCodexSandboxBox(cli: DockerCli, ref: string, profile: string, signal?: AbortSignal): Promise<void> {

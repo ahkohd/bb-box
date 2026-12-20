@@ -4,12 +4,13 @@ import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { DockerBackend } from "../src/backends/docker/backend.ts";
-import { DockerCli } from "../src/backends/docker/cli.ts";
+import { DockerCli, type DockerResult, type RunOptions } from "../src/backends/docker/cli.ts";
 import { codexSandboxArgs, requireMatchingCodexSandbox } from "../src/backends/docker/codex-sandbox.ts";
 import { parseDockerPart } from "../src/backends/docker/config.ts";
 import type { AcquireHooks, BoxIdentity, FieldValue } from "../src/backends/types.ts";
 import { Boxes, SPARES, describeError, describeErrorForAgent, errorForAgent } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
+import { boundedDoctor } from "../src/plugin/configuration.ts";
 import { dockerConfig, fakeDockerHost } from "./fake-docker.ts";
 import { MemoryStorage, tempDir, testContext } from "./helpers.ts";
 import { COMMAND, readyBox, standing, world } from "./snapshot-world.ts";
@@ -481,13 +482,45 @@ test("doctor tries the configured profiles as box, offline, and requires a confi
 
 test("timed-out doctor probes remove their labelled container by ID and isolate optional trials", async () => {
   const { fake, fields } = setup();
+  let hangMode: "box" | "claude" | "shared" | null = null;
+  const timedOutIds: string[] = [];
+
+  class ProbeTimeoutCli extends DockerCli {
+    override async run(args: readonly string[], options: RunOptions = {}): Promise<DockerResult> {
+      const mode = args.at(-1);
+      const nameAt = args.indexOf("--name");
+      const name = nameAt >= 0 ? args[nameAt + 1] : null;
+      if (args.includes("bbbox-codex-sandbox") && name && mode === hangMode) {
+        const controller = new AbortController();
+        const combined = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+        const watcher = setInterval(() => {
+          if (fake.containers().includes(name)) {
+            clearInterval(watcher);
+            timedOutIds.push(fake.inspect(name).Id);
+            controller.abort();
+          }
+        }, 5);
+        try {
+          return await super.run(args, { ...options, signal: combined });
+        } catch (error) {
+          if (controller.signal.aborted && !options.signal?.aborted) {
+            return { exitCode: null, stdout: "", stdoutTruncated: false, stderr: "", timedOut: true };
+          }
+          throw error;
+        } finally {
+          clearInterval(watcher);
+        }
+      }
+      return super.run(args, options);
+    }
+  }
+
   const backend = new DockerBackend(dockerConfig(fields), testContext(), {
-    binary: fake.binary,
+    cliReachingAHostAnotherBackendMade: new ProbeTimeoutCli(null, fake.binary),
     readyTimeoutMs: 2_000,
-    sandboxProbeTimeoutMs: 150,
-    sandboxOptionalProbeTimeoutMs: 150,
   });
 
+  hangMode = "claude";
   fake.set({ sandboxHangMode: "claude" });
   const claudeTimedOut = (await backend.doctor(signal())).checks.find((entry) => entry.id === CHECK);
   assert.equal(claudeTimedOut?.status, "ok");
@@ -495,23 +528,43 @@ test("timed-out doctor probes remove their labelled container by ID and isolate 
   assert.match(claudeTimedOut.detail, /Claude Code: The Bubblewrap check did not finish in time\./);
   assert.match(claudeTimedOut.detail, /Shared-network Bubblewrap: Ran with fresh procfs\./);
   assert.deepEqual(fake.containers(), []);
-  assert.ok(fake.calls().some((args) => args[0] === "container" && args[1] === "rm" && args[2] === "--force" && /^[0-9a-f]{64}$/.test(args[3] ?? "")));
+  assert.equal(timedOutIds.length, 1);
+  assert.ok(fake.calls().some((args) => args[0] === "container" && args[1] === "rm" && args[2] === "--force" && args[3] === timedOutIds[0]));
 
-  const rmBeforeShared = fake.calls().filter((args) => args[0] === "container" && args[1] === "rm").length;
+  hangMode = "shared";
   fake.set({ sandboxHangMode: "shared" });
   const sharedTimedOut = (await backend.doctor(signal())).checks.find((entry) => entry.id === CHECK);
   assert.equal(sharedTimedOut?.status, "ok");
   assert.match(sharedTimedOut.detail, /Shared-network Bubblewrap: Unavailable\. The Bubblewrap check did not finish in time\./);
   assert.deepEqual(fake.containers(), []);
-  assert.equal(fake.calls().filter((args) => args[0] === "container" && args[1] === "rm").length, rmBeforeShared + 1);
+  assert.equal(timedOutIds.length, 2);
+  assert.ok(fake.calls().some((args) => args[0] === "container" && args[1] === "rm" && args[2] === "--force" && args[3] === timedOutIds[1]));
 
-  const rmBeforeRequired = fake.calls().filter((args) => args[0] === "container" && args[1] === "rm").length;
+  hangMode = "box";
   fake.set({ sandboxHangMode: "box" });
   const requiredTimedOut = (await backend.doctor(signal())).checks.find((entry) => entry.id === CHECK);
   assert.equal(requiredTimedOut?.status, "fail");
   assert.match(requiredTimedOut.detail, /The Bubblewrap check did not finish in time\./);
   assert.deepEqual(fake.containers(), []);
-  assert.equal(fake.calls().filter((args) => args[0] === "container" && args[1] === "rm").length, rmBeforeRequired + 1);
+  assert.equal(timedOutIds.length, 3);
+  assert.ok(fake.calls().some((args) => args[0] === "container" && args[1] === "rm" && args[2] === "--force" && args[3] === timedOutIds[2]));
+});
+
+test("boundedDoctor returns all required results for three default images when optional Claude trials stall", async () => {
+  const { fake, path } = setup({ sandboxHangMode: "claude" });
+  const backend = new DockerBackend(
+    dockerConfig({ privileged: false, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { binary: fake.binary, readyTimeoutMs: 2_000 },
+  );
+  const report = await boundedDoctor((bounded) => backend.doctor(bounded), 30_000);
+  assert.equal(report.ok, true, JSON.stringify(report.checks));
+  const check = report.checks.find((entry) => entry.id === CHECK);
+  assert.equal(check?.status, "ok");
+  for (const image of ["bbbox/linux:1", "bbbox/linux-desktop:1", "bbbox/linux-desktop-wayland:1"]) {
+    assert.match(check.detail, new RegExp(`${image.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: Network-isolated Bubblewrap: Ran with fresh procfs\\. Claude Code: The Bubblewrap check did not finish in time\\. Shared-network Bubblewrap: Ran with fresh procfs\\.`));
+  }
+  assert.deepEqual(fake.containers(), []);
 });
 
 test("doctor and recovery refuse a UTF-8 BOM in the seccomp file with a plain message", async () => {

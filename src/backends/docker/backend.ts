@@ -17,7 +17,7 @@
 // - Every call that acts on a container inspects it first and acts only on
 //   one whose labels name this install and the box (018).
 
-import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, probeCodexSandboxBox, probeCodexSandboxImage, requireMatchingCodexSandbox, sandboxProfileProblem, seccompFileBomProblem } from "./codex-sandbox.ts";
+import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, probeCodexSandboxBox, probeCodexSandboxImages, requireMatchingCodexSandbox, sandboxProfileProblem, seccompFileBomProblem } from "./codex-sandbox.ts";
 import { DockerSnapshotEngine, type RestorableSnapshot } from "./snapshot-engine.ts";
 import { dockerOffer, FORK_HOLD_MISSING, isBoxContainerName, restoredName, SNAPSHOT_LABEL } from "./snapshots.ts";
 import { doctorDockerImageStorage } from "./image-storage.ts";
@@ -209,8 +209,6 @@ export interface DockerBackendOptions {
   readonly cursorHelper?: string;
   /** The longest an acquire may take, instead of the kind's. */
   readonly readyTimeoutMs?: number;
-  readonly sandboxProbeTimeoutMs?: number;
-  readonly sandboxOptionalProbeTimeoutMs?: number;
   readonly now?: () => number;
   /** Runs setup/docker/build.sh with `args`, for tests; bash by default. Resolves with its exit code. */
   readonly script?: (script: string, args: readonly string[], env: NodeJS.ProcessEnv, onLine: (line: string) => void, signal: AbortSignal) => Promise<number | null>;
@@ -2370,22 +2368,16 @@ export class DockerBackend implements Backend {
         const bom = existingImages.length ? await seccompFileBomProblem(this.#cli, profiles.seccomp, signal) : null;
         if (bom) {
           push(...CODEX_SANDBOX_CHECK, "fail", bom.detail, bom.fix);
+        } else if (!existingImages.length) {
+          skip(...CODEX_SANDBOX_CHECK);
         } else {
-          const failures: string[] = [];
-          const details: string[] = [];
-          const probeOptions = {
-            installId: this.#context.installId,
-            ...(this.#options.sandboxProbeTimeoutMs !== undefined ? { timeoutMs: this.#options.sandboxProbeTimeoutMs } : {}),
-            ...(this.#options.sandboxOptionalProbeTimeoutMs !== undefined ? { optionalTimeoutMs: this.#options.sandboxOptionalProbeTimeoutMs } : {}),
-          };
-          for (const image of existingImages) {
-            try {
-              details.push(`${image}: ${await probeCodexSandboxImage(this.#cli, image, profiles, probeOptions, signal)}`);
-            } catch (error) {
-              if (signal?.aborted) throw error;
-              failures.push(`${image}: ${message(error)}`);
-            }
-          }
+          const { details, failures } = await probeCodexSandboxImages(
+            this.#cli,
+            existingImages,
+            profiles,
+            { installId: this.#context.installId, now: () => this.#now() },
+            signal,
+          );
           if (failures.length) push(...CODEX_SANDBOX_CHECK, "fail", failures.join(" "), CODEX_SANDBOX_FIX);
           else if (!details.length) skip(...CODEX_SANDBOX_CHECK);
           else push(...CODEX_SANDBOX_CHECK, "ok", details.join(" ") + " Neither CLI was run.");
