@@ -203,6 +203,67 @@ for (const change of ["enabled", "disabled", "AppArmor changed", "seccomp change
   });
 }
 
+for (const optedIn of [false, true]) {
+  test(`a brief Docker outage keeps ready spares (${optedIn ? "sandbox on" : "sandbox off"})`, async () => {
+    const { fake, fields, make } = setup();
+    const backend = make(dockerConfig(optedIn ? fields : BACKEND_FIELDS));
+    const logs: string[] = [];
+    const boxes = new Boxes({
+      kv: new MemoryStorage(),
+      backends: {
+        get: (id) => id === backend.id ? backend : null,
+        active: () => [backend],
+        kinds: () => backend.kinds().map((kind) => ({ kind, backend })),
+      },
+      general: async () => ({ perThreadLimit: null, enrol: false, sizes: {}, spares: { linux: 1 } }) as GeneralConfig,
+      notify: () => {},
+      thread: async () => ({ state: "live", said: "live" }),
+      log: (line) => logs.push(line),
+      logError: () => {},
+    });
+    try {
+      await boxes.keepSpares();
+      await boxes.idle();
+      const [ready] = await boxes.list(SPARES);
+      assert.equal(ready?.state, "ready", ready?.error ?? "");
+      assert.ok(ready.guest);
+
+      if (!optedIn) {
+        const before = fake.calls().length;
+        assert.equal(await backend.spareMatchesSettings(ready.guest), true);
+        assert.equal(fake.calls().length, before, "unset sandbox fields skip container inspection");
+      }
+
+      fake.set({ down: true });
+      await boxes.keepSpares();
+      await boxes.idle();
+      const [duringOutage] = await boxes.list(SPARES);
+      assert.equal(duringOutage?.id, ready.id);
+      assert.equal(duringOutage?.state, "ready");
+      assert.ok(!logs.some((line) => line.includes("Releasing spare box")));
+
+      fake.set({ down: false });
+      await boxes.keepSpares();
+      await boxes.idle();
+      const [afterOutage] = await boxes.list(SPARES);
+      assert.equal(afterOutage?.id, ready.id);
+      assert.equal(afterOutage?.state, "ready");
+      assert.ok(fake.containers().includes(ready.guest.ref));
+
+      if (optedIn) {
+        fake.set({ down: true });
+        await assert.rejects(boxes.acquire({ threadId: BOX.threadId, projectId: null, kind: "linux" }));
+        assert.ok(logs.some((line) => line.includes(`Skipped spare box ${ready.name}: its settings could not be checked.`)), logs.join("\n"));
+        assert.ok(!logs.some((line) => line.includes("does not match its backend's settings")), logs.join("\n"));
+        assert.ok(!logs.some((line) => line.includes("The upkeep replaces it")), logs.join("\n"));
+      }
+    } finally {
+      fake.set({ down: false });
+      await boxes.dispose();
+    }
+  });
+}
+
 test("a direct WSL backend passes the unchanged profile path to the CLI in its distribution", () => {
   const path = "/etc/bb-box/seccomp profile.json";
   const args = new DockerCli("wsl://box@docker").argv([

@@ -433,7 +433,13 @@ function withSize(record: ImageRecord | null, sizeBytes: number | null): ImageRe
 function dataOf(container: ContainerInfo, card: string | null, part: GpuPart): Record<string, string> {
   const box = container.labels[LABELS.box];
   const gpu = container.labels[LABELS.gpu];
-  return { ...(box ? { box } : {}), ...(gpu ? { gpu, part } : {}), ...(card ? { card } : {}) };
+  const sandboxAppArmor = container.labels[LABELS.sandboxAppArmor];
+  return {
+    ...(box ? { box } : {}),
+    ...(gpu ? { gpu, part } : {}),
+    ...(card ? { card } : {}),
+    ...(sandboxAppArmor ? { sandboxAppArmor } : {}),
+  };
 }
 
 function guestCard(guest: Guest): { readonly card: string; readonly part: CardPart } | null {
@@ -1404,12 +1410,17 @@ export class DockerBackend implements Backend {
       placedCard = placed.card;
       made = madeOnCard(placed.card, placed.part);
     }
-    const guest = (address: string | null, size: MachineSize | null = null): Guest => ({
+    const guest = (address: string | null, size: MachineSize | null = null, sandboxAppArmor: string | null = this.#config.codexSandbox?.apparmor ?? null): Guest => ({
       ref: name,
       host,
       address,
       size,
-      data: { box: box.boxId, ...(made.gpu ? { gpu: made.gpu, part: made.part } : {}), ...(made.card ? { card: made.card } : {}) },
+      data: {
+        box: box.boxId,
+        ...(made.gpu ? { gpu: made.gpu, part: made.part } : {}),
+        ...(made.card ? { card: made.card } : {}),
+        ...(sandboxAppArmor ? { sandboxAppArmor } : {}),
+      },
     });
     const missed: WrongCard[] = [];
     try {
@@ -1437,7 +1448,7 @@ export class DockerBackend implements Backend {
         const checked = await this.#cardFacts(box, container, made, placedCard, step, signal);
         if (checked.is === "facts") {
           const ready: Guest = {
-            ...guest(this.#address(container), sizeOf(container)),
+            ...guest(this.#address(container), sizeOf(container), container.labels[LABELS.sandboxAppArmor] || null),
             ...(checked.facts.length ? { facts: checked.facts } : {}),
             ...(made.card && made.part !== "none" ? { claim: claimOf(made.card, made.part, 1) } : {}),
           };
@@ -2047,9 +2058,19 @@ export class DockerBackend implements Backend {
     return { is: "read", host, source: "docker", at: cards.readAt, limit: this.#config.boxesPerCard, counts: "every-install", cards: inUse };
   }
 
-  async spareMatchesSettings(guest: Guest): Promise<boolean> {
-    const found = await this.#owned(guest.ref, this.#boxOf(guest));
-    return found !== null && (await sandboxProfileProblem(this.#cli, found, this.#config.codexSandbox)) === null;
+  async spareMatchesSettings(guest: Guest, signal?: AbortSignal): Promise<boolean | null> {
+    const recordedAppArmor = typeof guest.data?.sandboxAppArmor === "string" && guest.data.sandboxAppArmor ? guest.data.sandboxAppArmor : null;
+    if (!this.#config.codexSandbox) return recordedAppArmor === null;
+    if (recordedAppArmor !== this.#config.codexSandbox.apparmor) return false;
+    let found: ContainerInfo | null;
+    try {
+      found = await this.#owned(guest.ref, this.#boxOf(guest), signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (error instanceof AudienceError) return false;
+      return null;
+    }
+    return found !== null && (await sandboxProfileProblem(this.#cli, found, this.#config.codexSandbox, signal)) === null;
   }
 
   /** Whether a container comes from the build its kind's image names now: false once a refresh has moved the tag (049); null without either. */
