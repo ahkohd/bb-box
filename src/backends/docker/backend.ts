@@ -17,7 +17,7 @@
 // - Every call that acts on a container inspects it first and acts only on
 //   one whose labels name this install and the box (018).
 
-import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, probeCodexSandboxBox, probeCodexSandboxImages, requireMatchingCodexSandbox, seccompFileBomProblem, spareSandboxSettingsCheck } from "./codex-sandbox.ts";
+import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, probeCodexSandboxBox, probeCodexSandboxOptional, probeCodexSandboxRequired, requireMatchingCodexSandbox, seccompFileBomProblem, spareSandboxSettingsCheck, type CodexSandboxProfiles, type CodexSandboxRequiredResult } from "./codex-sandbox.ts";
 import { DockerSnapshotEngine, type RestorableSnapshot } from "./snapshot-engine.ts";
 import { dockerOffer, FORK_HOLD_MISSING, isBoxContainerName, restoredName, SNAPSHOT_LABEL } from "./snapshots.ts";
 import { doctorDockerImageStorage } from "./image-storage.ts";
@@ -37,6 +37,7 @@ import {
   agentMessageOf,
   AudienceError,
   BackendError,
+  doctorDeadlineOf,
   type AcquireHooks,
   type Backend,
   type BackendContext,
@@ -2152,7 +2153,10 @@ export class DockerBackend implements Backend {
   }
 
   async doctor(signal?: AbortSignal): Promise<DoctorReport> {
+    const doctorStartedAt = Date.now();
+    const doctorDeadlineMs = doctorDeadlineOf(signal) ?? (doctorStartedAt + 30_000);
     const checks: DoctorCheck[] = [];
+    let sandboxPending: { readonly index: number; readonly profiles: CodexSandboxProfiles; readonly required: CodexSandboxRequiredResult } | null = null;
     const notes: string[] = [`This install's ID is ${this.#context.installId}. Its containers carry the label ${LABELS.install}=${this.#context.installId}.`];
     const push = (id: CheckId, name: string, status: DoctorCheck["status"], detail: string, fix: string | null = null) =>
       checks.push({ id, name, status, detail, fix });
@@ -2373,16 +2377,16 @@ export class DockerBackend implements Backend {
         } else if (!existingImages.length) {
           skip(...CODEX_SANDBOX_CHECK);
         } else {
-          const { details, failures } = await probeCodexSandboxImages(
-            this.#cli,
-            existingImages,
-            profiles,
-            { installId: this.#context.installId, now: () => this.#now() },
-            signal,
-          );
-          if (failures.length) push(...CODEX_SANDBOX_CHECK, "fail", failures.join(" "), CODEX_SANDBOX_FIX);
-          else if (!details.length) skip(...CODEX_SANDBOX_CHECK);
-          else push(...CODEX_SANDBOX_CHECK, "ok", details.join(" ") + " Neither CLI was run.");
+          const required = await probeCodexSandboxRequired(this.#cli, existingImages, profiles, this.#context.installId, signal);
+          if (required.failures.length) {
+            push(...CODEX_SANDBOX_CHECK, "fail", required.failures.join(" "), CODEX_SANDBOX_FIX);
+          } else if (!required.passed.length) {
+            skip(...CODEX_SANDBOX_CHECK);
+          } else {
+            sandboxPending = { index: checks.length, profiles, required };
+            const requiredSummary = required.passed.map(({ image, isolated }) => `${image}: Network-isolated Bubblewrap: ${isolated}`).join(" ");
+            push(...CODEX_SANDBOX_CHECK, "ok", requiredSummary + " Neither CLI was run.");
+          }
         }
       }
 
@@ -2435,6 +2439,23 @@ export class DockerBackend implements Backend {
       } catch (error) {
         push("docker.snapshots", "Snapshots", "warn", message(error), "Check Docker's disk and try the doctor again.");
       }
+    }
+
+    if (sandboxPending) {
+      const details = await probeCodexSandboxOptional(
+        this.#cli,
+        sandboxPending.required.passed,
+        sandboxPending.profiles,
+        { installId: this.#context.installId, deadlineMs: doctorDeadlineMs, maxProbeMs: sandboxPending.required.maxProbeMs },
+        signal,
+      );
+      checks[sandboxPending.index] = {
+        id: CODEX_SANDBOX_CHECK[0],
+        name: CODEX_SANDBOX_CHECK[1],
+        status: "ok",
+        detail: details.join(" ") + " Neither CLI was run.",
+        fix: null,
+      };
     }
 
     const ok = checks.every((check) => check.status !== "fail");

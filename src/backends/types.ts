@@ -697,6 +697,16 @@ export function agentMessageOf(error: unknown): string | null {
 export type IdentitySource = "eth" | "device" | "value";
 export type ForkArming = "network" | "boot";
 
+const DOCTOR_DEADLINES = new WeakMap<AbortSignal, number>();
+
+export function setDoctorDeadline(signal: AbortSignal, deadlineMs: number): void {
+  DOCTOR_DEADLINES.set(signal, deadlineMs);
+}
+
+export function doctorDeadlineOf(signal?: AbortSignal): number | null {
+  return signal ? (DOCTOR_DEADLINES.get(signal) ?? null) : null;
+}
+
 export type SpareSettingsCheck =
   | { readonly is: "matches" }
   | { readonly is: "mismatch"; readonly reason?: string }

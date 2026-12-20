@@ -5,7 +5,7 @@
 
 import { SHARED_BY_BACKENDS, layeredStorage, scopedStorage, type Backends } from "../backends/index.ts";
 import { kindInfo } from "../backends/kinds.ts";
-import type { Arch, BackendDriver, BackendStorage, MachineSize, DoctorReport, FieldDescriptor, MachineNature, BoxForm, GuestOs, Price, WarmShortfall } from "../backends/types.ts";
+import { doctorDeadlineOf, setDoctorDeadline, type Arch, type BackendDriver, type BackendStorage, type MachineSize, type DoctorReport, type FieldDescriptor, type MachineNature, type BoxForm, type GuestOs, type Price, type WarmShortfall } from "../backends/types.ts";
 import type { BoxRecord } from "../core/boxes.ts";
 import type { DevicePlatform } from "../core/device.ts";
 import {
@@ -222,6 +222,7 @@ function failedReport(detail: string): DoctorReport {
 export async function boundedDoctor(run: (signal: AbortSignal) => Promise<DoctorReport>, ms: number, outer?: AbortSignal): Promise<DoctorReport> {
   const timeout = AbortSignal.timeout(ms);
   const signal = outer ? AbortSignal.any([outer, timeout]) : timeout;
+  setDoctorDeadline(signal, Math.min(Date.now() + ms, doctorDeadlineOf(outer) ?? Infinity));
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<DoctorReport>((resolve) => {
     timer = setTimeout(() => resolve(failedReport(`The checks took longer than ${Math.round(ms / 1000)} s.`)), ms + 1_000);

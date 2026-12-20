@@ -609,6 +609,30 @@ test("boundedDoctor returns all required results for three default images when o
   assert.deepEqual(fake.containers(), []);
 });
 
+test("boundedDoctor preserves completed required results on a slow Docker connection when optional probes exceed remaining budget", async () => {
+  const { fake, path } = setup();
+  class SlowDockerCli extends DockerCli {
+    override argv(args: readonly string[]): [string, ...string[]] {
+      if (args[0] === "--version") return super.argv(args);
+      return ["/bin/sh", "-c", 'sleep 1.55; exec "$@"', "docker", ...super.argv(args)];
+    }
+  }
+  const backend = new DockerBackend(
+    dockerConfig({ privileged: false, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: new SlowDockerCli(null, fake.binary), readyTimeoutMs: 2_000 },
+  );
+  const report = await boundedDoctor((bounded) => backend.doctor(bounded), 30_000);
+  assert.equal(report.ok, true, JSON.stringify(report.checks));
+  const check = report.checks.find((entry) => entry.id === CHECK);
+  assert.equal(check?.status, "ok");
+  for (const image of ["bbbox/linux:1", "bbbox/linux-desktop:1", "bbbox/linux-desktop-wayland:1"]) {
+    assert.match(check.detail, new RegExp(`${image.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: Network-isolated Bubblewrap: Ran with fresh procfs\\.`));
+  }
+  assert.ok(report.checks.some((entry) => entry.id === "docker.snapshots"));
+  assert.deepEqual(fake.containers(), []);
+});
+
 test("doctor and recovery refuse a UTF-8 BOM in the seccomp file with a plain message", async () => {
   const { fake, make, path } = setup();
   const backend = make();
