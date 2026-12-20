@@ -9373,6 +9373,29 @@ test("box_acquire and box_status omit Docker's help footer when a seccomp file i
   }
 });
 
+test("box_acquire, box_status and box_image_try report a UTF-8 BOM seccomp file as a plain ASCII fact", async (t) => {
+  const { docker, harness, app, tool } = await startWithDockerSandbox(t);
+  const policyPath = join(docker.root, "seccomp.json");
+  writeFileSync(policyPath, "\uFEFF" + JSON.stringify({ defaultAction: "SCMP_ACT_ERRNO", syscalls: [] }));
+
+  const acquired = await tool("box_acquire", { kind: "linux", on: "docker" });
+  const failed = await app.boxes.settled(await only(app));
+  assert.equal(failed?.state, "failed");
+  const status = text(await tool("box_status", { box: failed.name }));
+  const tried = await tool("box_image_try", { kind: "linux", on: "docker", script: "true\n" });
+  assert.ok(isError(tried));
+
+  for (const shown of [text(acquired), status, text(tried)]) {
+    assert.match(shown, /starts with a UTF-8 byte order mark \(BOM\), which Docker rejects\./);
+    assert.match(shown, /^[\x20-\x7E\r\n\t]+$/);
+    assert.doesNotMatch(shown, /compacting json|Unexpected token|invalid character|Save the seccomp/);
+  }
+  assert.doesNotMatch(text(tried), /The script failed|the script, in the build box: FAIL/);
+
+  const history = (await harness.behavior.runCli(["history", failed.name, "--thread", THREAD])).stdout ?? "";
+  assert.match(history, /starts with a UTF-8 byte order mark \(BOM\), which Docker rejects\. Save the seccomp JSON file as plain UTF-8 without a byte order mark\./);
+});
+
 test("a desktop tab says a box was transferred only to the thread that transferred it", async (t) => {
   const { harness, app, world, tool } = await start({ "fake-enabled": true });
   t.after(() => harness.lifecycle.dispose());

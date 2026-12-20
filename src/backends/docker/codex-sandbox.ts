@@ -71,6 +71,14 @@ export async function seccompFileBomProblem(cli: DockerCli, path: string, signal
   };
 }
 
+export async function throwIfSeccompBom(cli: DockerCli, profiles: CodexSandboxProfiles | null, signal?: AbortSignal): Promise<void> {
+  if (!profiles) return;
+  const bom = await seccompFileBomProblem(cli, profiles.seccomp, signal);
+  if (bom) {
+    throw new AudienceError(`${bom.detail} Save the seccomp JSON file as plain UTF-8 without a byte order mark.`, bom.detail);
+  }
+}
+
 function compactPolicy(json: string): string | null {
   try {
     const value: unknown = JSON.parse(json);

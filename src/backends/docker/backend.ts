@@ -17,7 +17,7 @@
 // - Every call that acts on a container inspects it first and acts only on
 //   one whose labels name this install and the box (018).
 
-import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, probeCodexSandboxBox, probeCodexSandboxOptional, probeCodexSandboxRequired, requireMatchingCodexSandbox, seccompFileBomProblem, spareSandboxSettingsCheck, type CodexSandboxProfiles, type CodexSandboxRequiredResult } from "./codex-sandbox.ts";
+import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, probeCodexSandboxBox, probeCodexSandboxOptional, probeCodexSandboxRequired, requireMatchingCodexSandbox, seccompFileBomProblem, spareSandboxSettingsCheck, throwIfSeccompBom, type CodexSandboxProfiles, type CodexSandboxRequiredResult } from "./codex-sandbox.ts";
 import { DockerSnapshotEngine, type RestorableSnapshot } from "./snapshot-engine.ts";
 import { dockerOffer, FORK_HOLD_MISSING, isBoxContainerName, restoredName, SNAPSHOT_LABEL } from "./snapshots.ts";
 import { doctorDockerImageStorage } from "./image-storage.ts";
@@ -1730,7 +1730,7 @@ export class DockerBackend implements Backend {
       await this.#copies.copy(snapshot, dockerVolume, name, signal);
     }
 
-    await this.#cli.ok(
+    const created = await this.#cli.run(
       createArgs({
         box,
         installId: this.#context.installId,
@@ -1747,6 +1747,10 @@ export class DockerBackend implements Backend {
       }),
       { timeoutMs: 120_000, signal },
     );
+    if (created.exitCode !== 0) {
+      await throwIfSeccompBom(this.#cli, this.#config.codexSandbox, signal);
+      throw this.#cli.error("docker container create", created);
+    }
   }
 
   async release(guest: Guest, hooks: ReleaseHooks, signal?: AbortSignal): Promise<void> {
@@ -2871,6 +2875,7 @@ export class DockerBackend implements Backend {
           : `${this.#host} has no image ${image}, and ${PRODUCT} never pulls one. Build it with setup/docker/build.sh (setup/docker/README.md).`,
       );
     }
+    await throwIfSeccompBom(this.#cli, this.#config.codexSandbox, signal);
     throw this.#cli.error("docker container create", result);
   }
 
@@ -2966,7 +2971,11 @@ export class DockerBackend implements Backend {
       network: this.#config.network,
     });
     try {
-      await this.#cli.ok(args, { timeoutMs: 120_000, signal });
+      const created = await this.#cli.run(args, { timeoutMs: 120_000, signal });
+      if (created.exitCode !== 0) {
+        await throwIfSeccompBom(this.#cli, this.#config.codexSandbox, signal);
+        throw this.#cli.error("docker container create", created);
+      }
       await this.#cli.ok(["container", "start", name], { timeoutMs: 120_000, signal });
       await this.#ready(name, Date.now() + (this.#options.readyTimeoutMs ?? kind.readyTimeoutMs), signal);
       if (this.#config.codexSandbox) await this.#checkBoxSandbox(name, this.#config.codexSandbox.apparmor, signal);
