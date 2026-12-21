@@ -382,7 +382,7 @@ const IN_BOX_USERS_SESSION = 'sudo launchctl asuser "$(id -u)" sudo -u "$(id -un
 
 export function ownProcessHint(backend: string, program: string): string {
   const provider = backend.split(":")[0];
-  if (provider === "namespace") return `Start it through launchd in the box user's session, as ${IN_BOX_USERS_SESSION} launchctl submit -l <label> -o <log> -- ${program} <arguments>, so that it is its own responsible process and its grants apply; remove it the same way with launchctl remove <label>. box_run's commands on Namespace run outside that session, so launchctl submit alone fails.`;
+  if (provider === "namespace" || provider === "plugin") return `Start it through launchd in the box user's session, as ${IN_BOX_USERS_SESSION} launchctl submit -l <label> -o <log> -- ${program} <arguments>, so that it is its own responsible process and its grants apply; remove it the same way with launchctl remove <label>. box_run's commands on this backend run outside that session, so launchctl submit alone fails.`;
   if (provider === "ssh-pool") return `Run it through bb-box-own, as bb-box-own ${program} <arguments>, so that it is its own responsible process and its grants apply.`;
   return `Start it through launchd from a box_run command with desktop true, as launchctl submit -l <label> -o <log> -- ${program} <arguments>, so that it is its own responsible process and its grants apply; launchctl remove <label> when it is done.`;
 }
@@ -512,6 +512,7 @@ export const boxParam = z.string().min(1).describe("The box's name or ID, from b
 const GRANT_BLOCK_WORDS: Readonly<Record<GrantBlock, string>> = {
   "sip-on": "System Integrity Protection is on",
   "unknown-database": "its TCC database has columns BB Box does not know, as a newer macOS may have",
+  "provider-disabled": "its provider plugin does not allow writing macOS permission rows",
 };
 
 export function grantsText(grants: BoxGrants): string {
@@ -838,7 +839,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
   registerTool({
     name: "box_grant",
     description:
-      "Grant a program in a macOS box macOS permissions, such as Accessibility or Screen Recording, with no prompt. On Tart's and Namespace's macOS boxes, and on Macs of the SSH host pool with SIP off; Linux, Windows and shared boxes refuse. The program must be the box user's, or an app in /Applications, and signed: sign it with the box's identity, codesign -s \"bb-box local code signing\", so a rebuild keeps the grant; on Namespace, run codesign in the box user's session, through sudo launchctl asuser \"$(id -u)\" sudo -u \"$(id -un)\". Commands box_run runs have the microphone and camera already, except on Namespace.",
+      "Grant a program in a macOS box macOS permissions, such as Accessibility or Screen Recording, with no prompt. On Tart's and Namespace's macOS boxes, plugin macOS boxes whose provider allows TCC grants, and Macs of the SSH host pool with SIP off; Linux, Windows, shared boxes and plugin boxes without TCC grants refuse. The program must be the box user's, or an app in /Applications, and signed: sign it with the box's identity, codesign -s \"bb-box local code signing\", so a rebuild keeps the grant; on Namespace, run codesign in the box user's session, through sudo launchctl asuser \"$(id -u)\" sudo -u \"$(id -un)\". Commands box_run runs have the microphone and camera already, except on Namespace.",
     presentation: { label: { pending: "Granting permissions", completed: "Granted permissions" } },
     parameters: z.object({
       box: boxParam,

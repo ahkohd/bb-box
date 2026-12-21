@@ -11,6 +11,7 @@ import { hetznerDriver } from "./hetzner/index.ts";
 import { microsandboxDriver } from "./microsandbox/index.ts";
 import { namespaceDriver } from "./namespace/index.ts";
 import { boatDriver } from "./boat/index.ts";
+import { pluginDriver } from "./plugin/index.ts";
 import { proxmoxLxcDriver } from "./proxmox-lxc/index.ts";
 import { proxmoxQemuDriver } from "./proxmox-qemu/index.ts";
 import { sshPoolDriver } from "./ssh-pool/index.ts";
@@ -18,7 +19,7 @@ import { tartDriver } from "./tart/index.ts";
 import { GENERAL_DEFAULTS, WHOLE_CARDS_BY_DEFAULT, backendPart, backendWholeCards, kindOn, offeredOn, sizeChanges, type BackendConfig, type ConfigDocument, type Problem, type Secrets } from "../core/document.ts";
 import { defaultSize, kindSizes, presetSizes } from "../core/sizes.ts";
 import { encoderKey } from "../core/encoder-ledger.ts";
-import type { Backend, BackendContext, BackendDriver, EncoderAccess, BackendStorage, BoxKind, DockerDaemonReached, DoctorCheck, BoxForm, MachineAccess, WarmShortfall, WithheldKind } from "./types.ts";
+import type { Backend, BackendContext, BackendDriver, EncoderAccess, BackendStorage, BoxKind, DockerDaemonReached, DoctorCheck, BoxForm, MachineAccess, PluginRpcAccess, WarmShortfall, WithheldKind } from "./types.ts";
 import { DEVICE_DISPLAY, desktopDisplays } from "./types.ts";
 import type { ImageFacts } from "./images.ts";
 import { WarmShortfalls } from "./warm.ts";
@@ -27,7 +28,7 @@ import { Tailnet, type TailnetFetch } from "../core/tailnet.ts";
 import { tailnetUse } from "../core/tailnet-settings.ts";
 import { testDeviceOffer, testDevicePlatformFor } from "../core/device.ts";
 
-export const DRIVERS: readonly BackendDriver<any>[] = [proxmoxLxcDriver, proxmoxQemuDriver, sshPoolDriver, tartDriver, dockerDriver, microsandboxDriver, hetznerDriver, namespaceDriver, boatDriver];
+export const DRIVERS: readonly BackendDriver<any>[] = [proxmoxLxcDriver, proxmoxQemuDriver, sshPoolDriver, tartDriver, dockerDriver, microsandboxDriver, hetznerDriver, namespaceDriver, boatDriver, pluginDriver];
 
 export function missingBackendWords(type: string): string {
   return `${PRODUCT} has no ${type} backend. Update ${PRODUCT}, or remove this backend.`;
@@ -268,6 +269,7 @@ export class Backends {
   #secrets: Secrets = {};
   #statuses: BackendStatus[] = [];
   readonly #machines: MachineAccess | undefined;
+  readonly #plugins: PluginRpcAccess | undefined;
   readonly #images: ImageFacts | undefined;
   readonly #tailnetFetch: TailnetFetch | undefined;
   readonly #bbUrl: (() => string | null) | undefined;
@@ -287,9 +289,8 @@ export class Backends {
     /** Says a backend changed a kind's capabilities by itself, so boxes of the kind take them (BackendContext.kindsChanged). */
     kindsChanged?(): void;
     drivers?: readonly BackendDriver<any>[];
-    /** BB machines backends reach through bb-box (042). */
     machines?: MachineAccess;
-    /** What the doctor judges images by (049). */
+    plugins?: PluginRpcAccess;
     images?: ImageFacts;
     tailnetFetch?: TailnetFetch;
     bbUrl?: () => string | null;
@@ -301,6 +302,7 @@ export class Backends {
     this.#threadTitle = options.threadTitle;
     this.#tailnetFetch = options.tailnetFetch;
     this.#machines = options.machines;
+    this.#plugins = options.plugins;
     this.#images = options.images;
     this.#drivers = options.drivers ?? DRIVERS;
     this.#storage = options.storage;
@@ -350,6 +352,7 @@ export class Backends {
       logError: this.#logError,
       log: this.#log,
       ...(this.#machines ? { machines: this.#machines } : {}),
+      ...(this.#plugins ? { plugins: this.#plugins } : {}),
       ...(this.#images ? { images: this.#images } : {}),
       warm: (kind) => {
         const document = this.#document;

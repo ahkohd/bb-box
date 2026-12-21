@@ -1,6 +1,6 @@
 ---
 name: bb-box-setup
-description: Set up or change bb-box for a person from the command line. Covers its backends (Docker, Proxmox LXC and QEMU, Tart, the SSH host pool with its Macs and iOS hosts, microsandbox, Hetzner Cloud, Namespace, boat.dev), kinds and sizes, warm and spare boxes, the tailnet, images and the Monitor. Use it when asked to make boxes work somewhere, add a machine, or change bb-box's settings.
+description: Set up or change bb-box for a person from the command line. Covers its backends (Docker, Proxmox LXC and QEMU, Tart, the SSH host pool with its Macs and iOS hosts, microsandbox, Hetzner Cloud, Namespace, boat.dev, provider plugins), kinds and sizes, warm and spare boxes, the tailnet, images and the Monitor. Use it when asked to make boxes work somewhere, add a machine, or change bb-box's settings.
 ---
 
 # Setting up bb-box
@@ -87,6 +87,7 @@ backend's own checks.
 | Macs with Apple silicon, for macOS, iOS, arm64 Linux and Windows VMs | `tart` | [tart.md](references/tart.md) |
 | Their own Linux machines or Macs, each lent whole; iOS slots on a Mac | `ssh-pool` | [ssh-pool.md](references/ssh-pool.md) |
 | No machine of their own: rented by the hour, minute or second | `hetzner`, `namespace`, `boat` | [cloud.md](references/cloud.md) |
+| Machines supplied by another installed BB plugin | `plugin` | [plugin.md](references/plugin.md) |
 
 `bb box backend types` lists every type with the kinds it makes and its
 guide. `bb box backend fields <type>` lists a type's fields, what each

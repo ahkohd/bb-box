@@ -1,0 +1,28 @@
+# Provider plugin backends
+
+A `plugin` backend delegates box lifecycle to another installed BB plugin
+that implements bb-box's provider plugin contract v1 (`bbBox.v1.*`). The
+guide is `docs/guide/plugin-backends.md`, and the contract is in
+`docs/reference/provider-plugin-contract.md`.
+
+Ask the person for the provider plugin's BB ID (as `bb plugin list` shows
+it) and whether they want a queue wait limit other than the default 600
+seconds.
+
+```sh
+bb box backend add plugin --field plugin-id=<provider-plugin-id>
+```
+
+- Several `plugin` backends are allowed: add another with
+  `--id <name>`, which gives it the ID `plugin:<name>`.
+- Kinds (`linux`, `linux-arm64`, `macos`, `macos-desktop`) and sizes come
+  from the provider plugin's `bbBox.v1.describe` RPC. Use `--field kinds=...`
+  to offer only a subset.
+- `bb box doctor` checks that the provider plugin is installed and running,
+  checks contract version 1, and shows the provider plugin's own `doctor`
+  checks beneath.
+- On `macos-desktop` boxes where the provider declares `grants: "none"`,
+  `box_grant` refuses and computer use requires a person to approve the
+  macOS permission prompts once per box.
+- Prove the setup with `bb box acquire <kind> --on plugin`, run a command,
+  and release the box.

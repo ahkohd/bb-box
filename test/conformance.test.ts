@@ -11,6 +11,7 @@ import { DockerBackend } from "../src/backends/docker/backend.ts";
 import { DockerCli } from "../src/backends/docker/cli.ts";
 import { MsbBackend } from "../src/backends/microsandbox/backend.ts";
 import { NamespaceBackend } from "../src/backends/namespace/backend.ts";
+import { PluginBackend } from "../src/backends/plugin/backend.ts";
 import { ProxmoxLxcBackend } from "../src/backends/proxmox-lxc/backend.ts";
 import { TartBackend } from "../src/backends/tart/backend.ts";
 import type { CommandTransport } from "../src/transports/types.ts";
@@ -23,6 +24,7 @@ import { hetznerConfig, hetznerWorld } from "./fake-hetzner-world.ts";
 import { fakeMsbHost, msbConfig } from "./fake-msb.ts";
 import { FAKE_MAC, addImage, fakeMacTools, tartConfig } from "./fake-mac.ts";
 import { FAKE_NAMESPACE_TOKEN, FakeNamespace } from "./fake-namespace.ts";
+import { FakePluginProvider } from "./fake-plugin-provider.ts";
 import { FAKE_TOKEN, FakeProxmox } from "./fake-proxmox.ts";
 import { FAKE_MAC_HELPER, FAKE_SSH_BINARY, MemoryStorage, fakeSsh, lxcConfig, tempDir, testContext } from "./helpers.ts";
 
@@ -295,6 +297,34 @@ await conformance({
     size: "the fake ssh and the fake docker run commands on the test machine",
     images: "Namespace's Macs start from its own macOS images, and its Linux boxes from images BB Box builds into the workspace's registry, which test/namespace-linux-images.test.ts checks",
     "exact-size": "Namespace's Macs come only in fixed shapes, so a box gets the smallest with at least its cores and memory",
+  },
+  timeoutMs: 20_000,
+});
+
+const pluginProvider = new FakePluginProvider({ useCertificates: true });
+await conformance({
+  name: "Provider plugin on a fake RPC provider",
+  storage: new MemoryStorage(),
+  create: (storage, installId) =>
+    new PluginBackend({ pluginId: pluginProvider.pluginId, waitLimitSeconds: 60 }, testContext(storage, installId, { id: "plugin" }), {
+      rpc: pluginProvider.rpc,
+      sshBinary: FAKE_SSH_BINARY,
+      macHelper: FAKE_MAC_HELPER,
+      sleep: async () => {},
+      readyTimeoutMs: 20_000,
+      desktopScript: "cat >/dev/null",
+      cuaScript: ":",
+    }),
+  bb: fakeBb(),
+  skip: {
+    arch: "the fake ssh runs commands on the test machine",
+    docker: "the fake ssh runs commands on the test machine",
+    display: "the fake provider has no desktop to stream",
+    "computer-use": "the fake provider has no computer-use driver",
+    "desktop-session": "the fake ssh runs commands on the test machine, which has no launchctl",
+    size: "the fake ssh runs commands on the test machine",
+    recovery: "contract v1 list reports requestId rather than box owner labels; restart recovery on kept storage and the 10-minute unrecorded grace are checked in test/plugin-backend.test.ts",
+    "exact-size": "provider plugin machines come in provider-defined sizes",
   },
   timeoutMs: 20_000,
 });

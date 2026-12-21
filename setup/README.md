@@ -17,6 +17,7 @@ A backend is where boxes come from. You can turn on several, and a new box goes 
 | Hetzner Cloud | Linux boxes and CPU desktops, on x86 or arm64, with no machine of your own: BB Box rents Docker hosts by the hour as boxes need them, deletes them when idle, and keeps to a monthly limit | none yet | [Hetzner Cloud](../docs/guide/hetzner.md) |
 | Namespace | macOS boxes and desktops beyond your own Macs, and Linux boxes and desktops, including Linux that can run VMs: a machine for each box, rented by the minute, within the workspace's plan | none yet | [Namespace](../docs/guide/namespace.md) |
 | boat.dev | Linux boxes with KVM, CPU desktops and Android emulator devices with no machine of your own: a Linux VM for each box, forked from BB Box's template in seconds and billed by the second | on a paid plan, as saved snapshots priced on your account | [boat.dev](../docs/guide/boat.md) |
+| Provider plugin | boxes supplied by another installed BB plugin through bb-box's RPC contract, such as a queued VM pool with short-lived SSH certificates | none in contract v1 | [Provider plugin](../docs/guide/plugin-backends.md) |
 
 Where a backend takes snapshots, a box restores to one with an undo, and a Linux or macOS box can fork one into a new box. A Windows desktop on Proxmox QEMU restores its disk and does not fork. What each backend holds, restores, forks and keeps is in [snapshots](../docs/guide/snapshots.md#what-each-backend-offers).
 

@@ -52,17 +52,43 @@ export { quote } from "./process.ts";
 
 const SUM_TAIL_BYTES = 96;
 
+export const CERTIFICATE_ALGORITHMS =
+  "ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com";
+export const CA_SIGNATURE_ALGORITHMS =
+  "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256";
+export const MIN_CERTIFICATE_RENEWAL_LEAD_MS = 5 * 60_000;
+
+export function knownHostsTarget(host: string, port: number): string {
+  return port === 22 ? host : `[${host}]:${port}`;
+}
+
+export function knownHostsEntries(hop: {
+  readonly host: string;
+  readonly port: number;
+  readonly hostKeys?: readonly string[];
+  readonly hostAuthorities?: readonly string[];
+}): string[] {
+  const target = knownHostsTarget(hop.host, hop.port);
+  return [
+    ...(hop.hostKeys ?? []).map((key) => `${target} ${key}`),
+    ...(hop.hostAuthorities ?? []).map((ca) => `@cert-authority ${target} ${ca}`),
+  ];
+}
+
+export function certificateNeedsRenewal(issuedAt: number, until: number, now: number): boolean {
+  const life = until - issuedAt;
+  if (life <= 0) return true;
+  if (life <= MIN_CERTIFICATE_RENEWAL_LEAD_MS) return now >= until || now - issuedAt >= Math.max(1_000, life / 2);
+  return until - now <= Math.max(life / 3, MIN_CERTIFICATE_RENEWAL_LEAD_MS);
+}
+
 export interface SshOptions {
-  /** Path to the private key file, mode 0600. */
   readonly keyPath: string;
-  /** A known_hosts file with every pinned key, needed when an access has host keys. */
   readonly knownHostsPath?: string | null;
+  readonly certificatePath?: string | null;
   readonly binary?: string;
-  /** A directory for shared connections' sockets. Without it, every command dials. */
   readonly shareDir?: string | null;
-  /** How long a shared connection stays open with nothing using it. */
   readonly shareIdleMs?: number;
-  /** After a command's connection is lost, how long the box has to answer again before it counts as unreachable. */
   readonly lostWaitMs?: number;
 }
 
@@ -119,10 +145,6 @@ function route(access: SshAccess): string {
   return access.jump ? `${self} via ${route(access.jump)}` : self;
 }
 
-function pinned(access: SshAccess): boolean {
-  return access.hostKeys.length > 0 || (access.jump ? pinned(access.jump) : false);
-}
-
 export class Ssh {
   readonly #options: SshOptions;
   readonly #shared = new Map<string, Shared>();
@@ -143,20 +165,31 @@ export class Ssh {
     return this.#options.lostWaitMs ?? LOST_WAIT_MS;
   }
 
-  /** Options for every dial to `access`, including the jump host. */
   options(access: SshAccess): string[] {
-    const known = this.#options.knownHostsPath;
-    if (pinned(access) && !known) throw new SshError(`${access.host} has pinned host keys but no known_hosts file was given.`);
-    const hostKeys = access.hostKeys.length
-      ? ["-o", "StrictHostKeyChecking=yes", "-o", `UserKnownHostsFile=${known}`]
-      : ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"];
-    // ProxyJump would drop -i and these options for the jump host, so the
-    // jump is spelled out. ssh expands % in it, so only our own %h:%p is left
-    // bare; a nested jump's is escaped for the next ssh to expand.
-    const jump = access.jump
+    const known = access.knownHostsPath ?? this.#options.knownHostsPath;
+    const hasHostAuthorities = (access.hostAuthorities?.length ?? 0) > 0;
+    const checking = access.hostKeyChecking ?? (access.hostKeys.length > 0 || hasHostAuthorities ? "yes" : "no");
+    if ((checking === "yes" || checking === "accept-new") && !known) {
+      throw new SshError(`${access.host} has pinned host keys but no known_hosts file was given.`);
+    }
+    const hostKeys =
+      checking === "no"
+        ? ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]
+        : ["-o", `StrictHostKeyChecking=${checking}`, "-o", `UserKnownHostsFile=${known}`];
+    const certPath = access.certificatePath ?? this.#options.certificatePath ?? null;
+    const certOptions = certPath ? ["-o", `CertificateFile=${certPath}`, "-o", `PubkeyAcceptedAlgorithms=+${CERTIFICATE_ALGORITHMS}`] : [];
+    const hostCaOptions = hasHostAuthorities
+      ? ["-o", `HostKeyAlgorithms=+${CERTIFICATE_ALGORITHMS}`, "-o", `CASignatureAlgorithms=+${CA_SIGNATURE_ALGORITHMS}`]
+      : [];
+    const jumpAccess = access.jump
+      ? certPath && !access.jump.certificatePath
+        ? { ...access.jump, certificatePath: certPath }
+        : access.jump
+      : undefined;
+    const jump = jumpAccess
       ? [
           "-o",
-          `ProxyCommand=${[this.binary, ...this.options(access.jump), "-W", "%h:%p", `${access.jump.user}@${access.jump.host}`]
+          `ProxyCommand=${[this.binary, ...this.options(jumpAccess), "-W", "%h:%p", `${jumpAccess.user}@${jumpAccess.host}`]
             .map((part) => (part === "%h:%p" ? part : quote(part.replaceAll("%", "%%"))))
             .join(" ")}`,
         ]
@@ -164,15 +197,16 @@ export class Ssh {
     return [
       "-p", String(access.port),
       "-i", this.#options.keyPath,
+      ...certOptions,
       "-o", "IdentitiesOnly=yes",
       "-o", "BatchMode=yes",
       "-o", "ConnectTimeout=2",
       "-o", "ConnectionAttempts=1",
       ...hostKeys,
+      ...hostCaOptions,
       "-o", "GlobalKnownHostsFile=/dev/null",
       "-o", "LogLevel=ERROR",
       "-o", "ServerAliveInterval=5",
-      // A link that stalls for up to half a minute keeps its commands (#707).
       "-o", "ServerAliveCountMax=6",
       ...jump,
     ];
@@ -492,41 +526,113 @@ function lost(result: { exitCode: number | null; timedOut: boolean }): boolean {
   return result.exitCode === 255 || result.timedOut;
 }
 
-/** A box's CommandTransport over SSH. File copies use POSIX tools, and PowerShell on Windows. */
+export type SshAccessResolver = (signal?: AbortSignal) => Promise<SshAccess>;
+
+export interface RenewedSshAccess {
+  readonly access: SshAccess;
+  readonly issuedAt: number;
+  readonly until: number | null;
+}
+
+export class RenewingSshAccess {
+  #current: RenewedSshAccess;
+  readonly #renew: (signal?: AbortSignal) => Promise<RenewedSshAccess>;
+  readonly #now: () => number;
+  readonly #onError: ((error: unknown) => void) | undefined;
+  readonly #onReplace: ((previous: SshAccess, next: SshAccess) => Promise<void>) | undefined;
+  #inflight: Promise<SshAccess> | null = null;
+
+  constructor(options: {
+    readonly initial: RenewedSshAccess;
+    readonly renew: (signal?: AbortSignal) => Promise<RenewedSshAccess>;
+    readonly now?: () => number;
+    readonly onError?: (error: unknown) => void;
+    readonly onReplace?: (previous: SshAccess, next: SshAccess) => Promise<void>;
+  }) {
+    this.#current = options.initial;
+    this.#renew = options.renew;
+    this.#now = options.now ?? Date.now;
+    this.#onError = options.onError;
+    this.#onReplace = options.onReplace;
+  }
+
+  get current(): SshAccess {
+    return this.#current.access;
+  }
+
+  get until(): number | null {
+    return this.#current.until;
+  }
+
+  needsRenewal(): boolean {
+    return this.#current.until !== null && certificateNeedsRenewal(this.#current.issuedAt, this.#current.until, this.#now());
+  }
+
+  update(next: RenewedSshAccess): void {
+    this.#current = next;
+  }
+
+  async resolve(signal?: AbortSignal): Promise<SshAccess> {
+    if (!this.needsRenewal()) return this.#current.access;
+    if (!this.#inflight) {
+      const previous = this.#current.access;
+      const run = this.#renew(signal)
+        .then(async (next) => {
+          this.#current = next;
+          if (this.#onReplace) await this.#onReplace(previous, next.access);
+          return next.access;
+        })
+        .catch((error: unknown) => {
+          if (this.#current.until !== null && this.#now() < this.#current.until) {
+            this.#onError?.(error);
+            return this.#current.access;
+          }
+          throw error;
+        })
+        .finally(() => {
+          if (this.#inflight === run) this.#inflight = null;
+        });
+      this.#inflight = run;
+    }
+    return this.#inflight;
+  }
+}
+
 export class SshTransport implements CommandTransport {
   readonly #ssh: Ssh;
-  readonly #access: SshAccess;
+  readonly #access: SshAccess | SshAccessResolver;
   readonly #os: GuestOs;
+  #lastHost: string;
 
-  constructor(ssh: Ssh, access: SshAccess, os: GuestOs) {
+  constructor(ssh: Ssh, access: SshAccess | SshAccessResolver, os: GuestOs) {
     this.#ssh = ssh;
     this.#access = access;
     this.#os = os;
+    this.#lastHost = typeof access === "function" ? "ssh" : access.host;
   }
 
-  probe(signal?: AbortSignal): Promise<boolean> {
-    return this.#ssh.probe(this.#access, signal, this.#os);
+  async #resolve(signal?: AbortSignal): Promise<SshAccess> {
+    const resolved = typeof this.#access === "function" ? await this.#access(signal) : this.#access;
+    this.#lastHost = resolved.host;
+    return resolved;
   }
 
-  /** True when the box answers on its shared connection, which this opens. */
-  answers(signal?: AbortSignal): Promise<boolean> {
-    return this.#ssh.answers(this.#access, signal, this.#os);
+  async probe(signal?: AbortSignal): Promise<boolean> {
+    return this.#ssh.probe(await this.#resolve(signal), signal, this.#os);
+  }
+
+  async answers(signal?: AbortSignal): Promise<boolean> {
+    return this.#ssh.answers(await this.#resolve(signal), signal, this.#os);
   }
 
   #unreachable(): TransportError {
-    return new TransportError("unreachable", `The box at ${this.#access.host} did not answer on SSH.`);
+    return new TransportError("unreachable", `The box at ${this.#lastHost} did not answer on SSH.`);
   }
 
-  /** Exit 255 is also SSH's own failure, so it is checked with a probe. */
   async #reachable(exitCode: number | null, signal?: AbortSignal): Promise<void> {
     if (exitCode === 255 && !(await this.#answersAgain(signal))) throw this.#unreachable();
   }
 
-  /**
-   * Whether the box answers a probe within the Ssh's lost wait, probing
-   * every few seconds: a link that stalled answers again soon, and a box
-   * that is gone does not.
-   */
   async #answersAgain(signal?: AbortSignal): Promise<boolean> {
     const until = Date.now() + this.#ssh.lostWaitMs;
     for (;;) {
@@ -546,20 +652,20 @@ export class SshTransport implements CommandTransport {
   }
 
   async run(script: string, options: RunOptions = {}): Promise<RunResult> {
-    const result = await this.#ssh.run(this.#access, script, options, this.#os);
+    const result = await this.#ssh.run(await this.#resolve(options.signal), script, options, this.#os);
     await this.#reachable(result.exitCode, options.signal);
     return result;
   }
 
   async stream(script: string, options: StreamOptions): Promise<{ exitCode: number | null; timedOut: boolean }> {
-    const result = await this.#ssh.stream(this.#access, script, options, this.#os);
+    const result = await this.#ssh.stream(await this.#resolve(options.signal), script, options, this.#os);
     await this.#reachable(result.exitCode, options.signal);
     return result;
   }
 
   async writeFile(path: string, data: Uint8Array, options: { mode?: string; signal?: AbortSignal } = {}): Promise<void> {
     try {
-      await this.#ssh.writeFile(this.#access, path, data, options, this.#os);
+      await this.#ssh.writeFile(await this.#resolve(options.signal), path, data, options, this.#os);
     } catch (error) {
       if (error instanceof SshError && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
       throw error;
@@ -568,7 +674,7 @@ export class SshTransport implements CommandTransport {
 
   async readFile(path: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<Uint8Array> {
     try {
-      return await this.#ssh.readFile(this.#access, path, options, this.#os);
+      return await this.#ssh.readFile(await this.#resolve(options.signal), path, options, this.#os);
     } catch (error) {
       if (error instanceof SshError && !/larger than/.test(error.message) && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
       throw error;
@@ -577,7 +683,7 @@ export class SshTransport implements CommandTransport {
 
   async writeFileSummed(path: string, data: Uint8Array, options: { signal?: AbortSignal } = {}): Promise<FileSize | null> {
     try {
-      return await this.#ssh.writeFileSummed(this.#access, path, data, options, this.#os);
+      return await this.#ssh.writeFileSummed(await this.#resolve(options.signal), path, data, options, this.#os);
     } catch (error) {
       if (error instanceof SshError && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
       throw error;
@@ -586,24 +692,23 @@ export class SshTransport implements CommandTransport {
 
   async readFileSummed(path: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<{ readonly data: Uint8Array; readonly sum: FileSize } | null> {
     try {
-      return await this.#ssh.readFileSummed(this.#access, path, options, this.#os);
+      return await this.#ssh.readFileSummed(await this.#resolve(options.signal), path, options, this.#os);
     } catch (error) {
       if (error instanceof SshError && !/larger than/.test(error.message) && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
       throw error;
     }
   }
 
-  async route(port: number): Promise<Route> {
-    return this.#ssh.route(this.#access, port);
+  async route(port: number, signal?: AbortSignal): Promise<Route> {
+    return this.#ssh.route(await this.#resolve(signal), port);
   }
 
-  spawn(script: string, signal?: AbortSignal): Promise<ByteChannel> {
-    return this.#ssh.spawn(this.#access, script, signal, this.#os);
+  async spawn(script: string, signal?: AbortSignal): Promise<ByteChannel> {
+    return this.#ssh.spawn(await this.#resolve(signal), script, signal, this.#os);
   }
 
-  /** The box user's login shell over `ssh -tt`, on a PTY here. ssh passes TERM and the size on. */
-  terminal(size: TerminalSize, signal?: AbortSignal): Promise<Terminal> {
-    return this.#ssh.terminal(this.#access, size, signal);
+  async terminal(size: TerminalSize, signal?: AbortSignal): Promise<Terminal> {
+    return this.#ssh.terminal(await this.#resolve(signal), size, signal);
   }
 }
 
@@ -631,12 +736,31 @@ export class KeyFile {
     return path;
   }
 
-  /** Writes known_hosts lines for pinned host keys, and returns the file's path. */
   async knownHosts(lines: readonly string[]): Promise<string> {
     this.#refuseOnceDisposed();
     const text = lines.map((line) => line.trim()).filter(Boolean).join("\n") + "\n";
     if (!this.#dir) this.#dir = await makeTempFolder("bb-box-ssh-");
     const path = join(this.#dir, `known_hosts-${createHash("sha256").update(text).digest("hex").slice(0, 16)}`);
+    await writeFile(path, text, { mode: 0o600 });
+    return path;
+  }
+
+  async namedKnownHosts(name: string, initialLines: readonly string[] = []): Promise<string> {
+    this.#refuseOnceDisposed();
+    if (!this.#dir) this.#dir = await makeTempFolder("bb-box-ssh-");
+    const path = join(this.#dir, `known_hosts-${name}`);
+    if (!existsSync(path)) {
+      const text = initialLines.map((line) => line.trim()).filter(Boolean).join("\n");
+      await writeFile(path, text ? `${text}\n` : "", { mode: 0o600 });
+    }
+    return path;
+  }
+
+  async certificate(certificateLine: string): Promise<string> {
+    this.#refuseOnceDisposed();
+    const text = certificateLine.trim() + "\n";
+    if (!this.#dir) this.#dir = await makeTempFolder("bb-box-ssh-");
+    const path = join(this.#dir, `cert-${createHash("sha256").update(text).digest("hex").slice(0, 16)}-cert.pub`);
     await writeFile(path, text, { mode: 0o600 });
     return path;
   }

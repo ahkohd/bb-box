@@ -9,7 +9,20 @@ import { test } from "node:test";
 import { readFileScript, readFileSummedScript, scriptText, splitSummedRead, writeFileScript, writeFileSummedScript } from "../src/transports/powershell.ts";
 import { CommandLine, EndMark } from "../src/transports/process.ts";
 import { waitUntilAnswers } from "../src/transports/ready.ts";
-import { KeyFile, Ssh, SshError, SshTransport, generateKeyPair, publicKey, quote } from "../src/transports/ssh.ts";
+import {
+  CA_SIGNATURE_ALGORITHMS,
+  CERTIFICATE_ALGORITHMS,
+  KeyFile,
+  RenewingSshAccess,
+  Ssh,
+  SshError,
+  SshTransport,
+  certificateNeedsRenewal,
+  generateKeyPair,
+  knownHostsEntries,
+  publicKey,
+  quote,
+} from "../src/transports/ssh.ts";
 import { TransportError } from "../src/transports/types.ts";
 import { at, FAKE_SSH_BINARY, fakeSsh, tempDir } from "./helpers.ts";
 
@@ -694,4 +707,109 @@ test("the key file is private and yields its public key", async () => {
   assert.equal(readFileSync(known, "utf8"), "192.0.2.5 ssh-ed25519 AAAA\n");
   assert.equal(statSync(known).mode & 0o777, 0o600);
   await keys.dispose();
+});
+
+test("existing backends get byte-identical ssh options", () => {
+  const unpinned = new Ssh({ keyPath: "/k" }).options(at("192.0.2.5"));
+  assert.deepEqual(unpinned, [
+    "-p", "22",
+    "-i", "/k",
+    "-o", "IdentitiesOnly=yes",
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=2",
+    "-o", "ConnectionAttempts=1",
+    "-o", "StrictHostKeyChecking=no",
+    "-o", "UserKnownHostsFile=/dev/null",
+    "-o", "GlobalKnownHostsFile=/dev/null",
+    "-o", "LogLevel=ERROR",
+    "-o", "ServerAliveInterval=5",
+    "-o", "ServerAliveCountMax=6",
+  ]);
+
+  const pinned = new Ssh({ keyPath: "/k", knownHostsPath: "/known" }).options({
+    host: "192.0.2.5",
+    port: 2222,
+    user: "box",
+    hostKeys: ["[192.0.2.5]:2222 ssh-ed25519 AAAA"],
+  });
+  assert.deepEqual(pinned, [
+    "-p", "2222",
+    "-i", "/k",
+    "-o", "IdentitiesOnly=yes",
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=2",
+    "-o", "ConnectionAttempts=1",
+    "-o", "StrictHostKeyChecking=yes",
+    "-o", "UserKnownHostsFile=/known",
+    "-o", "GlobalKnownHostsFile=/dev/null",
+    "-o", "LogLevel=ERROR",
+    "-o", "ServerAliveInterval=5",
+    "-o", "ServerAliveCountMax=6",
+  ]);
+});
+
+test("ssh options carry CertificateFile, certificate algorithms, host CA lines and jump known_hosts", async () => {
+  const keys = new KeyFile();
+  const certPath = await keys.certificate("ssh-ed25519-cert-v01@openssh.com AAAA");
+  const lines = [
+    ...knownHostsEntries({ host: "192.0.2.5", port: 22, hostAuthorities: ["ssh-ed25519 AAAA"] }),
+    ...knownHostsEntries({ host: "bastion.example.com", port: 2222, hostKeys: ["ssh-ed25519 BBBB"] }),
+  ];
+  assert.deepEqual(lines, ["@cert-authority 192.0.2.5 ssh-ed25519 AAAA", "[bastion.example.com]:2222 ssh-ed25519 BBBB"]);
+  const knownHostsPath = await keys.knownHosts(lines);
+  assert.equal(statSync(certPath).mode & 0o777, 0o600);
+
+  const options = new Ssh({ keyPath: "/k", binary: "ssh" }).options({
+    host: "192.0.2.5",
+    port: 22,
+    user: "box",
+    hostKeys: [],
+    hostAuthorities: ["ssh-ed25519 AAAA"],
+    knownHostsPath,
+    certificatePath: certPath,
+    jump: {
+      host: "bastion.example.com",
+      port: 2222,
+      user: "jump",
+      hostKeys: ["[bastion.example.com]:2222 ssh-ed25519 BBBB"],
+      knownHostsPath,
+    },
+  });
+  assert.ok(options.includes(`CertificateFile=${certPath}`));
+  assert.ok(options.includes(`PubkeyAcceptedAlgorithms=+${CERTIFICATE_ALGORITHMS}`));
+  assert.ok(options.includes(`HostKeyAlgorithms=+${CERTIFICATE_ALGORITHMS}`));
+  assert.ok(options.includes(`CASignatureAlgorithms=+${CA_SIGNATURE_ALGORITHMS}`));
+  assert.ok(options.includes(`UserKnownHostsFile=${knownHostsPath}`));
+  const proxy = options.find((arg) => arg.startsWith("ProxyCommand="))!;
+  assert.ok(proxy.includes(`CertificateFile=${certPath}`));
+  assert.ok(proxy.includes(`UserKnownHostsFile=${knownHostsPath}`));
+  assert.ok(proxy.includes("StrictHostKeyChecking=yes"));
+  await keys.dispose();
+});
+
+test("certificateNeedsRenewal and RenewingSshAccess renew at one third life left or 5 minutes before end", async () => {
+  const start = Date.parse("2030-01-01T00:00:00Z");
+  assert.equal(certificateNeedsRenewal(start, start + 60 * 60_000, start + 39 * 60_000), false);
+  assert.equal(certificateNeedsRenewal(start, start + 60 * 60_000, start + 40 * 60_000), true);
+  assert.equal(certificateNeedsRenewal(start, start + 12 * 60_000, start + 6 * 60_000), false);
+  assert.equal(certificateNeedsRenewal(start, start + 12 * 60_000, start + 7 * 60_000), true);
+
+  let now = start;
+  let renewals = 0;
+  const renewing = new RenewingSshAccess({
+    initial: { access: { ...at("192.0.2.5"), certificatePath: "/cert-1" }, issuedAt: start, until: start + 30 * 60_000 },
+    now: () => now,
+    renew: async () => {
+      renewals++;
+      return { access: { ...at("192.0.2.5"), certificatePath: `/cert-${renewals + 1}` }, issuedAt: now, until: now + 30 * 60_000 };
+    },
+  });
+
+  assert.equal((await renewing.resolve()).certificatePath, "/cert-1");
+  assert.equal(renewals, 0);
+  now += 20 * 60_000;
+  assert.equal((await renewing.resolve()).certificatePath, "/cert-2");
+  assert.equal(renewals, 1);
+  assert.equal((await renewing.resolve()).certificatePath, "/cert-2");
+  assert.equal(renewals, 1);
 });

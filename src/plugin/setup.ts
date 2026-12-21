@@ -8,14 +8,15 @@ import { tailnetDoctor } from "../core/tailnet-doctor.ts";
 import { hostname } from "node:os";
 import { dockerFix, machineAccessProblem, machineSetups, type AccessConfig, type MachineAccessProblem, type MachineSetup } from "./setup-offer.ts";
 import type { SetupFacts } from "../host/relay.ts";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, JsonValue } from "@get-bb/plugin-sdk";
+import { z } from "zod";
 import packageJson from "../../package.json" with { type: "json" };
 import { Backends, DRIVERS, driverKinds, offerChecks, overlapChecks } from "../backends/index.ts";
 import { currentKindId, KIND_INFO } from "../backends/kinds.ts";
 import type { BackendInSettings, WhatBackendsMake } from "./box-stats-store.ts";
 import { providerName } from "../core/provider-name.ts";
 import { joinChecks, joiningWords } from "../core/join-tries.ts";
-import type { BackendDriver, DoctorReport, GpuMarking, GuestOs, MachineAccess } from "../backends/types.ts";
+import type { BackendDriver, DoctorReport, GpuMarking, GuestOs, MachineAccess, PluginRpcAccess } from "../backends/types.ts";
 import { boxResizing, recordedGpu } from "../core/gpu.ts";
 import { warmChecks } from "../backends/warm.ts";
 import { chromePin, imageProgram, pinsDigest, type ImageFacts } from "../backends/images.ts";
@@ -680,6 +681,21 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     logError,
   });
   bb.onDispose(() => ledger.dispose());
+  const plugins: PluginRpcAccess = {
+    call: (pluginId, method, input, signal) =>
+      bb.sdk.plugins.callRpc({
+        pluginId,
+        method,
+        input: input as JsonValue,
+        outputSchema: z.unknown(),
+        ...(signal ? { signal } : {}),
+      }),
+    plugin: async (pluginId, signal) => {
+      const { plugins: installed } = await bb.sdk.plugins.list(signal ? { signal } : undefined);
+      const found = installed.find((entry) => entry.id === pluginId);
+      return found ? { id: found.id, name: found.name, enabled: found.enabled, status: found.status, statusDetail: found.statusDetail } : null;
+    },
+  };
   const backends = new Backends({
     storage: kv,
     installId: await loadInstallId(kv),
@@ -689,6 +705,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     kindsChanged: () => kindsChanged(),
     drivers,
     machines,
+    plugins,
     images,
     bbUrl: () => bb.server.experimental_appUrl,
     threadTitle: async (threadId) => {

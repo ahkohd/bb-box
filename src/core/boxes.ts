@@ -1186,12 +1186,10 @@ const OUTSIDE_CHAIN = true;
 
 const POWER_READ = true;
 
-/** What a guest's power says about a box that is settled, or moving when `moving`: the change, empty for none. */
-function observed(current: BoxRecord, power: PowerState | null, moving = false): Partial<BoxRecord> {
+function observed(current: BoxRecord, power: PowerState | null, moving = false, goneReason?: string): Partial<BoxRecord> {
   const settled = current.state === "ready" || current.state === "stopped" || current.state === "gone";
   if (!settled && !(moving && leftMoving(current))) return {};
-  if (power === null) return { state: "gone", error: `The guest was deleted outside ${PRODUCT}.` };
-  // The provider cannot tell, for example a machine that does not answer: keep what we know.
+  if (power === null) return { state: "gone", error: goneReason ?? `The guest was deleted outside ${PRODUCT}.` };
   if (power === "unknown") return {};
   const state = power === "running" ? "ready" : "stopped";
   return current.state === state ? {} : { state, error: null };
@@ -4857,14 +4855,14 @@ export class Boxes {
     // 10 s). Before such a reading changes the box, ask about the guest itself.
     if (options.power !== undefined) {
       const current = await this.#read(box.threadId, box.id);
-      if (current && Object.keys(observed(current, power, moving)).length) power = await read();
+      if (current && Object.keys(observed(current, power, moving, backend.goneReason)).length) power = await read();
     }
     let unrequested = false;
     let startedOutside = false;
     let cut = null as CutShort | null;
     const updated = await this.update(box, (current) => {
       if (current.restoring || (idle && this.#work.has(current.id))) return {};
-      const change = observed(current, power, moving);
+      const change = observed(current, power, moving, backend.goneReason);
       const cutShort = idle && change.state ? cutShortOf(current) : null;
       if (cutShort && change.state && cutShort.waitsOn.includes(change.state) && this.#askedLately(current, cutShort.asked)) return {};
       // A ready box stops through stop(), which moves it to stopping first: one that did not was not asked (#406).
