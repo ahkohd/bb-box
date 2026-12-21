@@ -210,6 +210,7 @@ fields, press Check, then Save and turn on.
 | `privileged` | on | Each box is a privileged container with a Docker daemon of its own. Off, boxes have no Docker |
 | `sandbox-seccomp-profile` | empty | Absolute path to a seccomp JSON file where the Docker CLI runs. Set both sandbox fields and turn off Docker in boxes |
 | `sandbox-apparmor-profile` | empty | Name of a dedicated enforcing AppArmor profile loaded on the Linux Docker host. See [Codex and Claude Code Bubblewrap](#codex-and-claude-code-bubblewrap) |
+| `home-volume` | off | Each box made after this is on gets a named volume at `/home/box`, so its home outlives its container. See [Home volume](#home-volume) |
 | `gpus` | off | GPU boxes: offers linux boxes with a GPU and linux-desktop boxes, on the cards the NVIDIA Container Toolkit lists. Unset, the replaced `gpu-desktops` is read |
 | `boxes-per-card` | 4 | Boxes per card: the most boxes on one card, servers and desktops, running or stopped, of every install. At least 1. Unset, the replaced `desktops-per-gpu` is read |
 | `whole-cards` | unset | Whether a box may have a card to itself. Unset, the install-wide option `general.wholeCards` says, which is off unless set |
@@ -221,6 +222,61 @@ fields, press Check, then Save and turn on.
 From a terminal, `bb box config show --json` prints the configuration, and
 `bb box config apply <file>` saves it. The Docker backend's entry is
 `{ "id": "docker", "type": "docker", "enabled": true, "fields": {} }`.
+
+#### Home volume
+
+With `home-volume` on, each box has a volume `bbbox-<box ID>-home` at
+`/home/box`, labelled `bbbox.install`, `bbbox.box` and `bbbox.home`. A box's
+container can then be made again on a new image with `bb box rebuild` while
+its home, and so its BB machine, stays. The
+[guide](../../docs/guide/home-volume.md) covers the commands, the JSON they
+print and their error codes, the volume's lifecycle, and how to back it up,
+restore it and move an existing box's home into one. In short:
+
+- `bb box machines remove` keeps a machine's volume unless `--delete-home`.
+  Every other release deletes it. `bb box doctor` lists kept volumes.
+- A rebuild keeps the home and Docker volumes, and replaces the rest of the
+  container with the configured image.
+- A box with a home volume cannot be snapshotted, restored or forked.
+- It works with `privileged` on or off, with the sandbox profiles, LXCFS and
+  GPU cards, and on every host kind, as the volume is made through the same
+  `docker` CLI as the container.
+- **The image's home is a seed.** Docker copies `/home/box` from the image into
+  a volume once, at its first mount. Tools that BB updates in place stay
+  there: Claude Code, Codex and Pi, and BB's app. Install every other tool
+  system-wide, so it follows the image at each rebuild.
+
+#### Custom images
+
+`linux-image`, `desktop-image` and `wayland-desktop-image` may name an image
+you build `FROM` one of BB Box's standard images, to add system-wide tools,
+policy files under `/etc` or scripts under `/usr/local/bin`. BB Box makes each
+box on exactly the tag the field names, and a rebuild uses the same tag.
+
+BB Box never rebuilds, retags, removes or judges the age of an image it did not
+build. `build.sh` labels each image it builds with `bbbox.built-as`, the name it
+gives it. An image built `FROM` one inherits every label, so a configured image
+counts as BB Box's only when that label names it. An image without the label
+counts only when it has a standard name such as `bbbox/linux:1`. The nightly
+refresh and `bb box images list` therefore leave a custom tag alone, and the
+doctor checks only the contract below. Give a custom image a name of its own.
+
+A custom image keeps:
+
+- The labels `bbbox.image-version` (equal to the standard image's, `1`) and
+  `bbbox.fork-hold` (`1`, for forks). Building `FROM` a standard image keeps
+  them. The doctor fails without the first, and says forks are refused
+  without the second.
+- The start command, `/usr/local/sbin/bb-box-start`, and its helpers,
+  including `/usr/local/libexec/bb-box/fork-hold` and
+  `/usr/local/sbin/bb-box-identity`.
+- The `box` user, uid 1000, with its home `/home/box`, passwordless `sudo`, and
+  the agent CLIs in its home.
+- `/usr/share/bb-box/image.json`, the image's record.
+- Bubblewrap and `socat`, where nested sandboxes are used.
+
+Do not change what the image puts in `/home/box` after the standard image.
+With a home volume, whatever the image holds there is only a first-mount seed.
 
 #### Codex and Claude Code Bubblewrap
 
@@ -556,6 +612,7 @@ npm run conformance -- --backend docker --settings docker.json
    ```sh
    docker ps -a --filter label=bbbox.box              # any boxes left
    docker network rm bbbox
+   docker volume ls --filter label=bbbox.home         # kept home volumes
    docker image ls 'bbbox/*'
    docker image ls 'bbbox-image/*'                     # projects' images
    docker image rm <image>

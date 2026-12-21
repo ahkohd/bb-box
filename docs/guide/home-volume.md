@@ -1,0 +1,129 @@
+# A Docker box's home in a volume
+
+By default a Docker box keeps everything in its container: its tools, its sign-ins, its checkouts and its BB machine. Make the container again and all of it is lost. With **Home volume** on, each box also gets a named Docker volume at `/home/box`, the box user's home. The container becomes something you can replace, with `bb box rebuild`, while the home stays.
+
+Use it for a machine of your own that lives for months, on an image you build and update.
+
+## Turn it on
+
+In BB Box's settings, turn on **Home volume** for the Docker backend, or run `bb box backend set docker --field home-volume=true`. It applies to boxes made after that. A box made before keeps its home in its container until you move it (below).
+
+Each box's volume is `bbbox-<box ID>-home`. It is labelled `bbbox.install`, `bbbox.box` and `bbbox.home`. BB Box never uses or removes a volume of that name that lacks those labels.
+
+## What stays, and what goes
+
+| Where | On `bb box rebuild` |
+| --- | --- |
+| `/home/box`: sign-ins, checkouts, tools BB updates, BB's machine data in `~/.bb-machines` | Stays |
+| `/var/lib/docker`, on a box with Docker in it | Stays |
+| Everything else: apt packages, files outside the home, `/etc` changes | Replaced by the image |
+
+An image's own `/home/box` is a seed. Docker copies it into a new volume once, at its first mount, and never again. So keep tools in the home only when BB updates them there: Claude Code, Codex, Pi and BB's app. Put every other tool in `/usr/local`, `/opt` or an apt package, and it follows the image at each rebuild.
+
+## Rebuild a box on a new image
+
+```sh
+bb box machines rebuild <machine>
+bb box rebuild <box> --thread <thread>
+```
+
+The command stops the box, makes its container again from the image its kind names now, and starts it. The box keeps its name, its record, its size, its GPU card, its volumes and its BB machine, so its threads go on. It never asks a question. A box a thread is working on is refused unless you give `--force`.
+
+For a script, add `--json`. A success prints:
+
+```json
+{ "ok": true, "box": { "id": "bx1", "name": "worker", "state": "ready" }, "image": { "from": "sha256:...", "to": "sha256:..." }, "home": true, "started": false }
+```
+
+`home` says whether the new container mounts a home volume. `started` is true when a stopped box was started and stopped again to write its identity marker. A refusal exits 1. With `--json` it prints `{ "ok": false, "code": "...", "error": "..." }`, and without it the last word of the message is the code in brackets:
+
+| Code | Meaning |
+| --- | --- |
+| `home_in_container` | The box keeps its home in its container, and a rebuild would delete it. This holds with the setting on or off. Move the home into a volume first (below). |
+| `docker_data_unnamed` | The box keeps its Docker data in an unnamed volume, from before BB Box named it, which a new container would not mount. The box keeps working on its current image. Make a new box to move to a new image. |
+| `no_image` | The Docker host has no image by the name the kind's image setting gives. BB Box never pulls one. |
+| `in_use` | A thread is working on the box. |
+| `not_found` | No such box. |
+| `not_ready` | The box is not running or stopped. |
+| `unsupported` | The box's backend cannot rebuild. |
+| `failed` | The new image did not start. The box is back on its old image, or the message says it is not. |
+
+The command checks the image first. It then renames the old container to `<name>-rebuilding` and removes it only once the new one exists, so a rebuild that is cut short loses nothing. If the new container cannot be made, the old one gets its name back and starts again if it was running. If the new one is made but does not start, BB Box makes the container again from the old image and starts it, with its home as it was, and the command exits 1 with the code `failed`.
+
+## Remove a machine
+
+`bb box machines remove <machine>` keeps the machine's home volume. Add `--delete-home` to delete it with the machine. With `--json` the answer has `"home": "kept"` or `"home": "deleted"`, which is what BB Box told the backend to do. A refusal exits 1 with a code, as above.
+
+Every other release deletes the home volume with the box: a thread's box when its thread ends, and a spare replaced for a newer image. Only a person removing a machine keeps one.
+
+A kept volume stays until you remove it. `bb box doctor` lists them under **Kept home volumes**, with sizes. To remove one:
+
+```sh
+docker volume rm bbbox-<box ID>-home
+```
+
+To look inside one, mount it in a container:
+
+```sh
+docker run --rm -it --pull never --volume bbbox-<box ID>-home:/home/box <linux image> bash
+```
+
+## Snapshots
+
+A box with a home volume has no snapshots, restores or forks of its own. A snapshot holds the container's disk and its Docker data, and not other volumes. Back up the home as below. A fork of an older snapshot, taken before the box had a volume, is a new box and never mounts or copies another box's volume.
+
+## Back up and restore a home volume
+
+Stop the box first, so its files do not change while you copy them. Use the box ID from `bb box machines --json`, and the image the backend's `linux-image` names. Run these on the Docker host, or with `DOCKER_HOST` set to it.
+
+```sh
+bb box stop <machine> --machine
+BOX=<box ID>
+IMAGE=<the linux image>
+docker run --rm --user 0 --pull never --network none \
+  --volume "bbbox-$BOX-home:/home/box:ro" --volume "$PWD:/backup" \
+  --entrypoint tar "$IMAGE" -C /home/box -czpf "/backup/home-$BOX.tar.gz" .
+bb box start <machine> --machine
+```
+
+The archive keeps owners and modes. It holds the box's BB machine data, so keep it as private as the box.
+
+To put it back, stop the box, empty the volume and unpack the archive. If the volume was deleted, make it first, with the box's labels. Take the install's ID from any of its containers' `bbbox.install` label.
+
+```sh
+INSTALL=$(docker inspect --format '{{ index .Config.Labels "bbbox.install" }}' <any bb-box container>)
+docker volume create --label "bbbox.install=$INSTALL" --label "bbbox.box=$BOX" --label bbbox.home=true "bbbox-$BOX-home"
+docker run --rm --user 0 --pull never --network none \
+  --volume "bbbox-$BOX-home:/home/box" --volume "$PWD:/backup:ro" \
+  --entrypoint sh "$IMAGE" -c 'find /home/box -mindepth 1 -delete && tar -C /home/box -xzpf "/backup/home-'"$BOX"'.tar.gz"'
+bb box start <machine> --machine
+```
+
+To restore before a rebuild, restore with the box stopped, then run `bb box machines rebuild <machine>`. The rebuild mounts the volume that is there.
+
+## Move an existing box's home into a volume
+
+A box made before the setting was on keeps its home in its container. To move it once:
+
+1. Turn on **Home volume**, so new boxes get one.
+2. Stop the box with `bb box stop <machine> --machine`.
+3. Find its container and ID: `docker ps -a --filter label=bbbox.box --format '{{.Names}} {{.Label "bbbox.box"}}'`.
+4. Make the volume, with the three labels from the restore above, named `bbbox-<box ID>-home`.
+5. Copy the home in, as root, keeping owners and modes:
+
+   ```sh
+   docker cp "<container>:/home/box/." - | docker run --rm -i --user 0 --pull never --network none \
+     --volume "bbbox-$BOX-home:/to" --entrypoint tar "$IMAGE" -C /to -xpf -
+   ```
+
+6. Run `bb box machines rebuild <machine>`. The rebuild finds the volume, mounts it in the new container, and the box rejoins BB as the same machine.
+
+Until step 4 the rebuild refuses with `home_in_container`, so a skipped copy loses nothing.
+
+## What it does not do
+
+- It does not limit a volume's size. Boxes share the Docker host's disk.
+- It does not copy a home into a snapshot, or share one between boxes.
+- It does not reseed a home from a new image.
+- It does not reattach a kept volume to another box.
+- Not measured: rootless Docker's ownership of a new volume, and a rebuild through a BB machine. Everything else here was run on a rootful Docker host over SSH.

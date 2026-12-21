@@ -105,6 +105,7 @@ When the PC is not a BB machine, set `host` to `ssh://box@<pc>:2222`.
 | `host` | empty | `unix:///path/docker.sock`, `ssh://user@host`, `wsl://distro`, `tcp://host:port`, `bb:<machine ID>`, or empty for the `docker` CLI's own default |
 | `machine-docker-host` | empty | For a `bb:<machine ID>` host: `wsl://distro`, a unix socket or `tcp://host:port` on that machine. Empty leaves the machine's own `DOCKER_HOST`. On Windows set `wsl://<distro>` |
 | `linux-image`, `desktop-image`, `wayland-desktop-image` | `bbbox/...:1` | The image of each kind. Empty turns the kind off here |
+| `home-volume` | `false` | A named volume at each box's `/home/box`, kept by `bb box machines remove` unless `--delete-home` |
 | `privileged` | `true` | Boxes have Docker of their own and can take over the host |
 | `gpus` | `false` | GPU boxes: offers `linux` with a GPU and `linux-desktop` on the host's NVIDIA cards, through CDI. Unset, the replaced `gpu-desktops` is read |
 | `boxes-per-card` | 4 | The most boxes on one card, of every install, running or stopped. Unset, the replaced `desktops-per-gpu` is read |
