@@ -113,7 +113,7 @@ function leftoversCheck(pending: number, incomplete: number, dangling: number, v
 
 const SNAPSHOT_FACTS_CALLS = 6;
 const SNAPSHOT_SPACE_CALLS = 4;
-const SNAPSHOT_KEPT_CALLS_EACH = 3;
+const SNAPSHOT_KEPT_CALLS_EACH = 5;
 const MIN_SNAPSHOT_STEP_MS = 500;
 const SNAPSHOT_STEP_MARGIN_MS = 500;
 const DEADLINE_VOLUME_CLEANUP_WAIT_MS = 750;
@@ -144,21 +144,37 @@ function hasSnapshotBudget(budget: SnapshotDoctorBudget | undefined, calls: numb
   return budget.deadlineMs - budget.now() >= snapshotStepNeededMs(calls, budget.dockerCallMs);
 }
 
-async function waitBoundedVolumeRemoval(removing: Promise<unknown>, budget: SnapshotDoctorBudget): Promise<void> {
+async function awaitBoundedVolumeRemoval(
+  removing: Promise<unknown>,
+  budget: SnapshotDoctorBudget,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted && !isTimeoutAbort(signal)) {
+    await removing;
+    return;
+  }
   const graceLimitMs = budget.deadlineMs + DEADLINE_VOLUME_CLEANUP_WAIT_MS;
-  const waitMs = Math.max(0, Math.min(DEADLINE_VOLUME_CLEANUP_WAIT_MS, graceLimitMs - budget.now()));
+  const waitMs = Math.max(0, graceLimitMs - budget.now());
   if (waitMs <= 0) {
-    void removing;
+    void removing.catch(() => undefined);
     return;
   }
   const schedule = budget.schedule ?? unrefSchedule;
+  let timedOut = false;
   let cancel: (() => void) | undefined;
+  const bound = new Promise<void>((resolve) => {
+    cancel = schedule(() => {
+      timedOut = true;
+      resolve();
+    }, waitMs);
+  });
   try {
     await Promise.race([
-      removing,
-      new Promise<void>((resolve) => {
-        cancel = schedule(resolve, waitMs);
+      removing.then(() => undefined, (error: unknown) => {
+        if (timedOut) return;
+        throw error;
       }),
+      bound,
     ]);
   } finally {
     cancel?.();
@@ -218,8 +234,8 @@ export class DockerSnapshotEngine {
       df = await this.#cli.ok([...HELPER, "--volume", `${probe}:/space:ro`, helperImage, "-c", "df -Pk /space"], { signal });
     } finally {
       const removing = this.#cli.ok(["volume", "rm", probe]);
-      if (budget && isTimeoutAbort(signal)) {
-        await waitBoundedVolumeRemoval(removing.catch(() => undefined), budget);
+      if (budget) {
+        await awaitBoundedVolumeRemoval(removing, budget, signal);
       } else {
         await removing;
       }
@@ -536,13 +552,21 @@ export class DockerSnapshotEngine {
       try {
         facts = await this.#facts({ ref: box.name, host: null, address: null, size: null, data: { box: box.labels[LABELS.box] } }, signal, false, budget);
       } catch (error) {
-        if (error instanceof SnapshotSpaceSkipped) snapshotsSkipped = true;
+        if (error instanceof SnapshotSpaceSkipped || (budget && isTimeoutAbort(signal))) snapshotsSkipped = true;
         else throw error;
       }
     }
     const keptCount = listed.filter((held) => held.keptUntil !== null).length;
-    const keptSkipped = keptCount > 0 && !hasSnapshotBudget(budget, keptCount * SNAPSHOT_KEPT_CALLS_EACH, signal);
-    const retained = keptSkipped ? [] : await this.#retainedOfKept(listed, signal);
+    let keptSkipped = keptCount > 0 && !hasSnapshotBudget(budget, keptCount * SNAPSHOT_KEPT_CALLS_EACH, signal);
+    let retained: readonly (RetainedOnEngine | null)[] = [];
+    if (!keptSkipped) {
+      try {
+        retained = await this.#retainedOfKept(listed, signal);
+      } catch (error) {
+        if (budget && isTimeoutAbort(signal)) keptSkipped = true;
+        else throw error;
+      }
+    }
     return [
       snapshotsSkipped
         ? { id: "docker.snapshots", name: "Snapshots", status: "skipped", detail: SKIPPED_SNAPSHOT_TIME_LIMIT_DETAIL, fix: null }

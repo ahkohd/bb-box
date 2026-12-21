@@ -1079,7 +1079,7 @@ test("boundedDoctor accounts for snapshot space calls when a box exists on a slo
   const start = clock.now();
   const deadline = start + 30_000;
   let passedNetworkInspect = false;
-  const { cli } = controlledDoctorCli(fake, {
+  const { cli, probes, timedOutIds } = controlledDoctorCli(fake, {
     advance: (ms) => clock.advance(ms),
     hangMode: "box",
     stepMs: (args) => {
@@ -1102,11 +1102,238 @@ test("boundedDoctor accounts for snapshot space calls when a box exists on a slo
   const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, outer.signal, clock);
   assert.ok(clock.now() < deadline, `expected doctor to finish before ${deadline}, finished at ${clock.now()}`);
   assert.doesNotMatch(JSON.stringify(report.checks), /The checks took longer than 30 s\./);
-  assert.equal(report.checks.find((entry) => entry.id === CHECK)?.status, "fail");
+  assert.deepEqual(probes.map((entry) => `${entry.mode}:${entry.image}`), ["box:bbbox/linux:1"]);
+  assert.equal(timedOutIds.length, 1);
+  const sandbox = report.checks.find((entry) => entry.id === CHECK);
+  assert.equal(sandbox?.status, "fail");
+  assert.match(sandbox.detail, /did not finish within doctor's time limit/);
   assert.equal(report.checks.find((entry) => entry.id === "docker.gpus")?.status, "ok");
   const snapshots = report.checks.find((entry) => entry.id === "docker.snapshots");
-  assert.ok(snapshots && (snapshots.status === "ok" || (snapshots.status === "skipped" && /time limit/i.test(snapshots.detail))), JSON.stringify(snapshots));
+  assert.ok(snapshots && snapshots.status === "skipped" && /time limit/i.test(snapshots.detail), JSON.stringify(snapshots));
   assert.deepEqual(fake.containers(), [`bbbox-${BOX.boxId}`]);
+});
+
+test("boundedDoctor lets a healthy required probe, GPU check and snapshot checks all finish on a slow one-box host", async () => {
+  const cardId = "11111111-1111-1111-1111-111111111111";
+  const gpuDevice = `nvidia.com/gpu=GPU-${cardId}`;
+  const { fake, fields, path } = setup({
+    gpus: [gpuDevice],
+    cards: [{ index: 0, uuid: cardId, name: "RTX", totalMiB: 24576, freeMiB: 20000, device: gpuDevice }],
+  });
+  await new DockerBackend(dockerConfig(fields), testContext(), { binary: fake.binary, readyTimeoutMs: 2_000 })
+    .acquire(BOX, null, hooks, signal());
+
+  const clock = createTestClock();
+  const start = clock.now();
+  const deadline = start + 30_000;
+  let passedNetworkInspect = false;
+  const { cli, probes } = controlledDoctorCli(fake, {
+    advance: (ms) => clock.advance(ms),
+    stepMs: (args) => {
+      if (args[0] === "image" && args[1] === "inspect" && !passedNetworkInspect) return 1_250;
+      if (args[0] === "network" && args[1] === "inspect") {
+        passedNetworkInspect = true;
+        clock.advanceTo(start + 12_000 - 1_250);
+        return 1_250;
+      }
+      if (passedNetworkInspect) return 1_250;
+      return 50;
+    },
+  });
+  const backend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, gpus: true, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  const outer = new AbortController();
+  const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, outer.signal, clock);
+  assert.ok(clock.now() < deadline, `expected doctor to finish before ${deadline}, finished at ${clock.now()}`);
+  assert.equal(report.ok, true, JSON.stringify(report.checks));
+  assert.deepEqual(probes.map((entry) => `${entry.mode}:${entry.image}`), ["box:bbbox/linux:1"]);
+  assert.equal(report.checks.find((entry) => entry.id === CHECK)?.status, "ok");
+  assert.equal(report.checks.find((entry) => entry.id === "docker.gpus")?.status, "ok");
+  assert.equal(report.checks.find((entry) => entry.id === "docker.snapshots")?.status, "ok");
+  assert.equal(report.checks.find((entry) => entry.id === "docker.snapshot-leftovers")?.status, "ok");
+  assert.equal(report.checks.find((entry) => entry.id === "docker.kept-snapshots")?.status, "ok");
+  assert.equal(report.checks.find((entry) => entry.id === "docker.snapshot-layers")?.status, "ok");
+});
+
+test("snapshot volume removal that crosses doctor's deadline stays bounded inside boundedDoctor's grace period", async () => {
+  const cardId = "11111111-1111-1111-1111-111111111111";
+  const gpuDevice = `nvidia.com/gpu=GPU-${cardId}`;
+  const { fake, fields, path } = setup({
+    gpus: [gpuDevice],
+    cards: [{ index: 0, uuid: cardId, name: "RTX", totalMiB: 24576, freeMiB: 20000, device: gpuDevice }],
+  });
+  await new DockerBackend(dockerConfig(fields), testContext(), { binary: fake.binary, readyTimeoutMs: 2_000 })
+    .acquire(BOX, null, hooks, signal());
+
+  const clock = createTestClock();
+  const start = clock.now();
+  const deadline = start + 30_000;
+  let passedNetworkInspect = false;
+  let releaseVolumeRm!: () => void;
+  const volumeRmGate = new Promise<void>((resolve) => {
+    releaseVolumeRm = resolve;
+  });
+  let finishVolumeRm!: () => void;
+  const volumeRmDone = new Promise<void>((resolve) => {
+    finishVolumeRm = resolve;
+  });
+  let volumeRmStartedAt: number | null = null;
+  let doctorSettled = false;
+
+  class SlowVolumeRmCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      const guarded = { ...runOptions, timeoutMs: Math.max(runOptions.timeoutMs ?? 0, TEST_PROCESS_GUARD_MS) };
+      if (args[0] === "volume" && args[1] === "rm") {
+        volumeRmStartedAt = clock.now();
+        queueMicrotask(() => {
+          clock.advanceTo(deadline);
+          queueMicrotask(() => {
+            clock.advance(750);
+            setImmediate(() => {
+              if (!doctorSettled) clock.advance(300);
+            });
+          });
+        });
+        await volumeRmGate;
+        const removed = await super.run(args, guarded);
+        clock.advance(500);
+        finishVolumeRm();
+        return removed;
+      }
+      const result = await super.run(args, guarded);
+      if (args[0] === "image" && args[1] === "inspect" && !passedNetworkInspect) {
+        clock.advance(1_250);
+      } else if (args[0] === "network" && args[1] === "inspect") {
+        passedNetworkInspect = true;
+        clock.advanceTo(start + 12_000 - 1_250);
+        clock.advance(1_250);
+      } else if (args.at(-1) === "df -Pk /space") {
+        clock.advanceTo(deadline - 100);
+      } else if (passedNetworkInspect) {
+        clock.advance(1_250);
+      } else {
+        clock.advance(50);
+      }
+      return result;
+    }
+  }
+
+  const backend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, gpus: true, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: new SlowVolumeRmCli(null, fake.binary), readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  const outer = new AbortController();
+  try {
+    const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, outer.signal, clock);
+    doctorSettled = true;
+    assert.equal(volumeRmStartedAt, deadline - 100);
+    assert.ok(clock.now() < deadline + 1_000, `expected return before grace expires at ${deadline + 1_000}, got ${clock.now()}`);
+    assert.doesNotMatch(JSON.stringify(report.checks), /The checks took longer than 30 s\./);
+    assert.equal(report.checks.find((entry) => entry.id === CHECK)?.status, "ok");
+    assert.equal(report.checks.find((entry) => entry.id === "docker.snapshots")?.status, "ok");
+  } finally {
+    releaseVolumeRm();
+  }
+  await volumeRmDone;
+
+  class FailingVolumeRmCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      if (args[0] === "volume" && args[1] === "rm") {
+        return { exitCode: 1, stdout: "", stdoutTruncated: false, stderr: "volume rm failed on host", timedOut: false };
+      }
+      return super.run(args, runOptions);
+    }
+  }
+  const failingBackend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: new FailingVolumeRmCli(null, fake.binary), readyTimeoutMs: 2_000 },
+  );
+  const failedRemoval = await failingBackend.doctor(signal());
+  const snapshotsCheck = failedRemoval.checks.find((entry) => entry.id === "docker.snapshots");
+  assert.equal(snapshotsCheck?.status, "warn");
+  assert.match(snapshotsCheck.detail, /volume rm failed on host/);
+});
+
+test("kept snapshot budget and local timeout handling preserve already measured disk warnings", async () => {
+  const { fake, fields, path } = setup();
+  fake.withIdentityReset("bbbox/linux:1");
+  const state = world({
+    backend: (kv) => new DockerBackend(dockerConfig(fields), testContext(kv, "test", { id: "fake" }), { binary: fake.binary, readyTimeoutMs: 2_000 }),
+  });
+  const box = await readyBox(state);
+  const taken = (await state.snapshots.take(COMMAND, box, standing(box), { name: "saved" })).snapshot!;
+  await state.snapshots.keep(COMMAND, standing(box), taken.id, { days: 7 });
+  fake.set({ snapshotUsedKiB: 900_000 });
+
+  const clock = createTestClock();
+  const start = clock.now();
+  const deadline = start + 30_000;
+  let passedNetworkInspect = false;
+  let sawKeptHistoryCall = false;
+  const { cli } = controlledDoctorCli(fake, {
+    advance: (ms) => clock.advance(ms),
+    stepMs: (args) => {
+      if (args[0] === "image" && args[1] === "history") sawKeptHistoryCall = true;
+      if (args[0] === "image" && args[1] === "inspect" && !passedNetworkInspect) return 1_000;
+      if (args[0] === "network" && args[1] === "inspect") {
+        passedNetworkInspect = true;
+        clock.advanceTo(start + 11_750 - 1_000);
+        return 1_000;
+      }
+      if (passedNetworkInspect) return 1_000;
+      return 50;
+    },
+  });
+  const backend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(new MemoryStorage(), "test", { id: "fake" }),
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  const outer = new AbortController();
+  const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, outer.signal, clock);
+  assert.ok(clock.now() < deadline, `expected doctor to finish before ${deadline}, finished at ${clock.now()}`);
+  assert.equal(sawKeptHistoryCall, false, "kept snapshot check should be skipped before starting when < 5.5 s remain");
+  const snapshots = report.checks.find((entry) => entry.id === "docker.snapshots");
+  assert.equal(snapshots?.status, "warn", JSON.stringify(report.checks));
+  assert.match(snapshots.detail, /90\.0% full/);
+  assert.equal(report.checks.find((entry) => entry.id === "docker.snapshot-leftovers")?.status, "ok");
+  assert.equal(report.checks.find((entry) => entry.id === "docker.snapshot-layers")?.status, "ok");
+  const kept = report.checks.find((entry) => entry.id === "docker.kept-snapshots");
+  assert.equal(kept?.status, "skipped");
+  assert.match(kept.detail, /time limit/i);
+
+  const inflightClock = createTestClock();
+  const inflightDeadline = inflightClock.now() + 30_000;
+  let abortedInRetained = false;
+  class AbortedKeptCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      if (args[0] === "container" && args[1] === "ls" && args.some((arg) => arg.startsWith("ancestor="))) {
+        abortedInRetained = true;
+        inflightClock.advanceTo(inflightDeadline);
+        runOptions.signal?.throwIfAborted();
+      }
+      const result = await super.run(args, { ...runOptions, timeoutMs: Math.max(runOptions.timeoutMs ?? 0, TEST_PROCESS_GUARD_MS) });
+      inflightClock.advance(50);
+      return result;
+    }
+  }
+  const inflightBackend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(new MemoryStorage(), "test", { id: "fake" }),
+    { cliReachingAHostAnotherBackendMade: new AbortedKeptCli(null, fake.binary), readyTimeoutMs: 2_000, now: inflightClock.now, schedule: inflightClock.schedule },
+  );
+  const inflightReport = await boundedDoctor((bounded, deadlineMs) => inflightBackend.doctor(bounded, deadlineMs), 30_000, undefined, inflightClock);
+  assert.equal(abortedInRetained, true);
+  assert.equal(inflightReport.checks.find((entry) => entry.id === "docker.snapshots")?.status, "warn");
+  assert.match(inflightReport.checks.find((entry) => entry.id === "docker.snapshots")?.detail ?? "", /90\.0% full/);
+  assert.equal(inflightReport.checks.find((entry) => entry.id === "docker.snapshot-leftovers")?.status, "ok");
+  assert.equal(inflightReport.checks.find((entry) => entry.id === "docker.snapshot-layers")?.status, "ok");
+  assert.equal(inflightReport.checks.find((entry) => entry.id === "docker.kept-snapshots")?.status, "skipped");
 });
 
 test("snapshot doctor skips the space probe volume before creating it when remaining time drops mid-check", async () => {

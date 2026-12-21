@@ -63,6 +63,7 @@ const REQUIRED_PROBE_TIMEOUT_MS = 30_000;
 const REQUIRED_DOCTOR_RESERVE_MS = 5_000;
 const REQUIRED_CLEANUP_RESERVE_MS = 2_500;
 const MIN_REQUIRED_PROBE_MS = 250;
+const REQUIRED_ATTEMPT_HEADROOM = 1.5;
 const OPTIONAL_PROBE_TIMEOUT_MS = 10_000;
 const OPTIONAL_PROBES_BUDGET_MS = 10_000;
 const OPTIONAL_PROBE_FLOOR_MS = 3_000;
@@ -473,8 +474,15 @@ export async function probeCodexSandboxRequired(
   const dockerCallMs = Math.max(0, options.dockerCallMs ?? 0);
   const cleanupReserveMs = Math.max(CLEANUP_RESERVE_MS, dockerCallMs * CLEANUP_DOCKER_CALLS + CLEANUP_MARGIN_MS);
   const laterChecksReserveMs = Math.max(0, options.laterChecksReserveMs ?? 0);
-  const requiredReserveMs = Math.max(REQUIRED_DOCTOR_RESERVE_MS, cleanupReserveMs + laterChecksReserveMs);
-  const requiredCleanupReserveMs = Math.max(REQUIRED_CLEANUP_RESERVE_MS, laterChecksReserveMs);
+  const desiredReserveMs = Math.max(REQUIRED_DOCTOR_RESERVE_MS, cleanupReserveMs + laterChecksReserveMs);
+  const minAttemptMs = images.length * Math.max(MIN_REQUIRED_PROBE_MS, Math.ceil(dockerCallMs * REQUIRED_ATTEMPT_HEADROOM));
+  const remainingAtStartMs = Math.max(0, options.deadlineMs - now());
+  const maxReserveForAttemptMs = Math.max(cleanupReserveMs, remainingAtStartMs - minAttemptMs);
+  const requiredReserveMs = Math.min(desiredReserveMs, maxReserveForAttemptMs);
+  const requiredCleanupReserveMs = Math.min(
+    Math.max(REQUIRED_CLEANUP_RESERVE_MS, laterChecksReserveMs),
+    Math.max(0, requiredReserveMs - cleanupReserveMs),
+  );
   const failures: string[] = [];
   const passed: PassedRequiredSandboxProbe[] = [];
   const details: string[] = [];
