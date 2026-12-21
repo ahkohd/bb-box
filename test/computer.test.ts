@@ -218,7 +218,7 @@ test("a driver socket that starts with ~/ is in the home of the user the command
   const session = await McpSession.open(channel, CLIENT);
   assert.deepEqual((await session.call("list_windows", {}, { timeoutMs: 5_000 })).structuredContent?.windows, []);
   await session.close("Done.");
-  assert.equal(driverCommand("macos", "~/it's here/cua-driver.json"), `exec /usr/local/bin/cua-driver mcp --socket "$HOME"/'it'\\''s here/cua-driver.json'`);
+  assert.equal(driverCommand("macos", "~/it's here/cua-driver.json"), `cua=/usr/local/bin/cua-driver; [ -x "$cua" ] || cua=cua-driver; exec "$cua" mcp --socket "$HOME"/'it'\\''s here/cua-driver.json'`);
   assert.equal(driverCommand("windows", "~/cua.sock"), "& cua-driver mcp --socket (Join-Path $HOME 'cua.sock')");
   assert.equal(driverCommand("linux", "/tmp/~/cua.sock"), "exec cua-driver mcp --socket '/tmp/~/cua.sock'");
 });
