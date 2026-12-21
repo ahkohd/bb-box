@@ -1,10 +1,11 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { macCuaScript, macDesktopScript } from "../src/backends/mac-guest.ts";
-import { PLUGIN_GONE_REASON, PluginBackend, UNRECORDED_GRACE_MS } from "../src/backends/plugin/backend.ts";
+import { MAC_TAILSCALE, linuxTailscaleScript, macCuaScript, macDesktopScript } from "../src/backends/mac-guest.ts";
+import { PLUGIN_GONE_REASON, PLUGIN_SSH_CONNECT_TIMEOUT_SECONDS, PluginBackend, UNRECORDED_GRACE_MS } from "../src/backends/plugin/backend.ts";
 import { parsePluginPart, type PluginConfig } from "../src/backends/plugin/config.ts";
 import { PLUGIN_RPC_METHODS, PluginContractError, parseDescribe, parseDoctor, parseMachine } from "../src/backends/plugin/contract.ts";
 import { pluginDriver } from "../src/backends/plugin/index.ts";
@@ -12,8 +13,10 @@ import { BackendError, type AcquireHooks, type BoxIdentity, type Guest, type Rel
 import { Boxes } from "../src/core/boxes.ts";
 import { Backends } from "../src/backends/index.ts";
 import { emptyDocument } from "../src/core/document.ts";
+import { Tailnet, isInstallDevice } from "../src/core/tailnet.ts";
+import { Ssh } from "../src/transports/ssh.ts";
 import { FAKE_HOST_KEY, FAKE_JUMP_HOST_KEY, FakePluginProvider, fakeCertLine } from "./fake-plugin-provider.ts";
-import { FAKE_MAC_HELPER, FAKE_SSH_BINARY, MemoryStorage, disposedOnceTheFileEnds, fakeSsh, testContext } from "./helpers.ts";
+import { FAKE_MAC_HELPER, FAKE_SSH_BINARY, MemoryStorage, disposedOnceTheFileEnds, fakeSsh, tempDir, testContext } from "./helpers.ts";
 
 const disposed = disposedOnceTheFileEnds();
 
@@ -46,16 +49,23 @@ function setup(options: {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   desktopScript?: string;
   cuaScript?: string;
+  sshBinary?: string;
+  tailnet?: Tailnet | null;
+  linuxTailscaleScript?: string;
+  macTailscaleScript?: string;
 } = {}) {
   const ssh = fakeSsh();
   const provider = options.provider ?? new FakePluginProvider({ ...(options.now ? { now: options.now } : {}) });
   const storage = new MemoryStorage();
-  const context = testContext(storage, "inst1", { id: "plugin" });
+  const context = {
+    ...testContext(storage, "inst1", { id: "plugin" }),
+    ...(options.tailnet !== undefined ? { tailnet: () => options.tailnet! } : {}),
+  };
   const config: PluginConfig = { pluginId: provider.pluginId, waitLimitSeconds: 600, ...options.config };
   const backend = disposed(
     new PluginBackend(config, context, {
       rpc: provider.rpc,
-      sshBinary: FAKE_SSH_BINARY,
+      sshBinary: options.sshBinary ?? FAKE_SSH_BINARY,
       macHelper: FAKE_MAC_HELPER,
       ...(options.now ? { now: options.now } : {}),
       sleep: options.sleep ?? (async () => {}),
@@ -63,6 +73,8 @@ function setup(options: {
       readyTimeoutMs: 20_000,
       desktopScript: options.desktopScript ?? "cat >/dev/null",
       cuaScript: options.cuaScript ?? ":",
+      ...(options.linuxTailscaleScript !== undefined ? { linuxTailscaleScript: options.linuxTailscaleScript } : {}),
+      ...(options.macTailscaleScript !== undefined ? { macTailscaleScript: options.macTailscaleScript } : {}),
     }),
   );
   return { ssh, provider, storage, context, backend };
@@ -475,4 +487,204 @@ test("jump host with known keys shares a known_hosts file across both hops, and 
   assert.equal(t2.access?.ssh?.jump?.hostKeyChecking, "accept-new");
   assert.notEqual(t2.access?.ssh?.knownHostsPath, t2.access?.ssh?.jump?.knownHostsPath);
   assert.match(readFileSync(t2.access!.ssh!.knownHostsPath!, "utf8"), /^@cert-authority /);
+  const sshOptions = new Ssh({ keyPath: "/k", binary: "ssh" }).options(t1.access!.ssh!);
+  assert.ok(sshOptions.includes("IdentityAgent=none"));
+  assert.ok(sshOptions.includes("PreferredAuthentications=publickey"));
+  assert.ok(sshOptions.includes(`ConnectTimeout=${PLUGIN_SSH_CONNECT_TIMEOUT_SECONDS}`));
+  assert.equal(sshOptions.some((arg) => arg.startsWith("KexAlgorithms=")), false);
+  const proxy = sshOptions.find((arg) => arg.startsWith("ProxyCommand="))!;
+  assert.ok(proxy.includes("IdentityAgent=none"));
+  assert.ok(proxy.includes("PreferredAuthentications=publickey"));
+  assert.ok(proxy.includes(`ConnectTimeout=${PLUGIN_SSH_CONNECT_TIMEOUT_SECONDS}`));
+  assert.equal(proxy.includes("KexAlgorithms="), false);
+});
+
+test("describe keyTypes selects the first supported key type (including RSA 3072) and refuses unsupported lists", async () => {
+  assert.throws(() => parseDescribe({ contract: 1, label: "No keys", kinds: [], grants: "none" }), PluginContractError);
+  assert.throws(() => parseDescribe({ contract: 1, label: "Empty keys", kinds: [], keyTypes: [], grants: "none" }), PluginContractError);
+  assert.throws(
+    () => parseDescribe({ contract: 1, label: "Only ecdsa", kinds: [], keyTypes: ["ecdsa-sha2-nistp256"], grants: "none" }),
+    PluginContractError,
+  );
+  const parsed = parseDescribe({ contract: 1, label: "Skip unknown", kinds: [], keyTypes: ["ecdsa-sha2-nistp256", "ssh-rsa"], grants: "none" });
+  assert.deepEqual(parsed.keyTypes, ["ecdsa-sha2-nistp256", "ssh-rsa"]);
+
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({
+    now: () => now,
+    useCertificates: true,
+    certLifeMs: 30 * 60_000,
+    describe: { keyTypes: ["ssh-rsa", "ssh-ed25519"] },
+  });
+  const { backend } = setup({ provider, now: () => now });
+  const guest = await backend.acquire(box("rsa1"), null, acquireHooks().hooks, new AbortController().signal);
+  const acquireInput = provider.calls.find((call) => call.method === PLUGIN_RPC_METHODS.acquire)!.input as { publicKey: string };
+  assert.match(acquireInput.publicKey, /^ssh-rsa [A-Za-z0-9+/=]+$/);
+
+  const dir = tempDir("plugin-rsa-check");
+  const pubPath = join(dir, "id.pub");
+  writeFileSync(pubPath, `${acquireInput.publicKey}\n`);
+  const fingerprint = execFileSync("ssh-keygen", ["-lf", pubPath], { encoding: "utf8" });
+  assert.match(fingerprint, /^3072 .*\(RSA\)/);
+
+  const transports = await backend.transports(guest, "linux");
+  assert.match(transports.access?.ssh?.certificate?.text ?? "", /^ssh-rsa-cert-v01@openssh\.com /);
+
+  now += 21 * 60_000;
+  await backend.maintain(new AbortController().signal, new Set([guest.ref]));
+  const renewInput = provider.calls.find((call) => call.method === PLUGIN_RPC_METHODS.renew)!.input as { publicKey: string };
+  assert.equal(renewInput.publicKey, acquireInput.publicKey);
+});
+
+test("extend keeps renewing a certificate by certificate.until and renewal resets login back-off", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({
+    now: () => now,
+    useCertificates: true,
+    certLifeMs: 30 * 60_000,
+  });
+
+  const dir = tempDir("plugin-backoff-renew");
+  const modePath = join(dir, "mode");
+  const dialsPath = join(dir, "dials");
+  writeFileSync(modePath, "allow");
+  writeFileSync(dialsPath, "");
+  const sshBinary = join(dir, "ssh");
+  writeFileSync(
+    sshBinary,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
+if (process.argv.includes("ControlMaster=yes")) process.exit(1);
+fs.appendFileSync(${JSON.stringify(dialsPath)}, "dial\\n");
+const mode = fs.readFileSync(${JSON.stringify(modePath)}, "utf8").trim();
+if (mode === "refuse") {
+  process.stderr.write("box@192.0.2.11: Permission denied (publickey).\\n");
+  process.exit(255);
+}
+const script = process.argv.at(-1);
+const run = spawnSync("/bin/sh", ["-c", script], { stdio: "inherit" });
+process.exit(run.status ?? 0);
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+
+  const { backend } = setup({ provider, now: () => now, sshBinary });
+  const guest = await backend.acquire(box("r1"), null, acquireHooks().hooks, new AbortController().signal);
+  const transports = await backend.transports(guest, "linux");
+
+  writeFileSync(modePath, "refuse");
+  const dialsBefore = readFileSync(dialsPath, "utf8").split("\n").filter(Boolean).length;
+  await assert.rejects(transports.command!.run("echo one"));
+  const dialsAfterRefusal = readFileSync(dialsPath, "utf8").split("\n").filter(Boolean).length;
+  assert.equal(dialsAfterRefusal, dialsBefore + 1);
+
+  now += 30_000;
+  await assert.rejects(transports.command!.run("echo two"), /waiting \d+ s/);
+  assert.equal(readFileSync(dialsPath, "utf8").split("\n").filter(Boolean).length, dialsAfterRefusal);
+
+  provider.machines.get(guest.ref)!.untilMs = now + 10 * 60_000;
+  await backend.maintain(new AbortController().signal, new Set([guest.ref]));
+  assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.extend).length, 1);
+
+  writeFileSync(modePath, "allow");
+  now += 20 * 60_000;
+  const afterRenew = await transports.command!.run("echo ok");
+  assert.equal(afterRenew.exitCode, 0);
+  assert.equal(afterRenew.stdout, "ok\n");
+  assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.renew).length, 1);
+});
+
+test("with a tailnet, Linux and macOS plugin boxes install Tailscale if missing, join with ephemeral keys, leave at release and sweep stale devices", async () => {
+  const ssh = fakeSsh();
+  const log = join(ssh.dir, "tailscale.log");
+  writeFileSync(log, "");
+  const binDir = join(ssh.dir, "bin");
+  mkdirSync(binDir, { recursive: true });
+  const tool = (name: string, body: string) => writeFileSync(join(binDir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  tool("tailscale", `printf '%s\\n' "tailscale $*" >> ${log}\ncase "$1" in up) f=$(printf '%s' "$2" | sed 's/^--auth-key=file://'); printf 'key %s\\n' "$(cat "$f")" >> ${log};; ip) echo 100.64.0.10;; esac`);
+  tool("sudo", `[ "$1" = -n ] && shift\nexec "$@"`);
+
+  const minted: string[] = [];
+  const removed: string[] = [];
+  const devices = [
+    { nodeId: "stale-plg", hostname: "bb-box-plg-inst1-old-box", tags: ["tag:bb-box"], lastSeen: "2020-01-01T00:00:00Z" },
+    { nodeId: "other-inst", hostname: "bb-box-plg-inst2-old-box", tags: ["tag:bb-box"], lastSeen: "2020-01-01T00:00:00Z" },
+    { nodeId: "ns-box", hostname: "bb-box-ns-inst1-ns-box", tags: ["tag:bb-box"], lastSeen: "2020-01-01T00:00:00Z" },
+  ];
+  const tailnet = new Tailnet({
+    credentials: { clientId: "id", clientSecret: "secret" },
+    fetch: async (url, init) => {
+      const path = new URL(url).pathname;
+      const reply = (body: unknown) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
+      if (path === "/api/v2/oauth/token") return reply({ access_token: "tok", expires_in: 3600 });
+      if (path === "/api/v2/tailnet/-/keys") {
+        minted.push(JSON.parse(init.body!).description);
+        return reply({ id: `k${minted.length}`, key: `tskey-auth-one-off-${minted.length}`, expires: "2030-01-01T00:10:00Z" });
+      }
+      if (path === "/api/v2/tailnet/-/devices") return reply({ devices });
+      if (path.startsWith("/api/v2/device/")) {
+        removed.push(path.split("/").at(-1)!);
+        return reply({});
+      }
+      return { ok: false, status: 404, text: async () => "{}" };
+    },
+  });
+
+  const provider = new FakePluginProvider();
+  const storage = new MemoryStorage();
+  const context = { ...testContext(storage, "inst1", { id: "plugin" }), tailnet: () => tailnet };
+  const backend = disposed(
+    new PluginBackend(
+      { pluginId: provider.pluginId, waitLimitSeconds: 600 },
+      context,
+      {
+        rpc: provider.rpc,
+        sshBinary: FAKE_SSH_BINARY,
+        macHelper: FAKE_MAC_HELPER,
+        sleep: async () => {},
+        readyTimeoutMs: 20_000,
+        linuxTailscaleScript: `printf '%s\\n' "prepare-linux" >> ${log}`,
+        macTailscaleScript: `printf '%s\\n' "prepare-macos" >> ${log}`,
+      },
+    ),
+  );
+
+  const linuxGuest = await backend.acquire(box("tl1", "linux"), null, acquireHooks().hooks, new AbortController().signal);
+  const macGuest = await backend.acquire(box("tm1", "macos"), null, acquireHooks().hooks, new AbortController().signal);
+  assert.equal(minted.length, 2);
+
+  const calls = readFileSync(log, "utf8").trim().split("\n");
+  assert.ok(calls.includes("prepare-linux"));
+  assert.ok(calls.includes("prepare-macos"));
+  assert.ok(calls.includes("key tskey-auth-one-off-1"));
+  assert.ok(calls.includes("key tskey-auth-one-off-2"));
+  const upLines = calls.filter((line) => line.startsWith("tailscale up "));
+  assert.equal(upLines.length, 2);
+  for (const line of upLines) {
+    const match = /--hostname=([^\s]+)/.exec(line);
+    assert.ok(match, line);
+    assert.equal(isInstallDevice(match[1]!, "inst1"), true);
+  }
+
+  await backend.maintain(new AbortController().signal, new Set([linuxGuest.ref, macGuest.ref]));
+  assert.deepEqual(removed, ["stale-plg"]);
+
+  await backend.release(linuxGuest, releaseHooks(), new AbortController().signal);
+  await backend.release(macGuest, releaseHooks(), new AbortController().signal);
+  const afterRelease = readFileSync(log, "utf8").trim().split("\n");
+  assert.equal(afterRelease.filter((line) => line === "tailscale logout").length, 2);
+});
+
+test("default Linux and macOS tailnet prepare scripts install Tailscale when missing", () => {
+  const amd64 = linuxTailscaleScript("amd64");
+  assert.match(amd64, /command -v tailscale/);
+  assert.match(amd64, /pkgs\.tailscale\.com\/stable/);
+  assert.match(amd64, /amd64/);
+  const arm64 = linuxTailscaleScript("arm64");
+  assert.match(arm64, /arm64/);
+  assert.match(MAC_TAILSCALE, /command -v tailscale/);
+  assert.match(MAC_TAILSCALE, /brew install --quiet tailscale/);
+  assert.match(MAC_TAILSCALE, /tailscaled/);
 });

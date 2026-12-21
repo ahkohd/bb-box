@@ -219,7 +219,16 @@ export function keyDescription(text: string): string {
 export function isInstallDevice(hostname: string, installId: string): boolean {
   const install = tailnetHostname(installId);
   const short = shortTailnetInstall(installId);
-  return [`bb-box-${install}-`, `bb-box-hz-${install}-`, `bb-box-ns-${install}-`, `bb-box-nsb-${install}-`, `bb-box-nsb-${short}-`].some((prefix) => hostname.startsWith(prefix));
+  return [
+    `bb-box-${install}-`,
+    `bb-box-hz-${install}-`,
+    `bb-box-ns-${install}-`,
+    `bb-box-nsb-${install}-`,
+    `bb-box-nsb-${short}-`,
+    `bb-box-plg-${install}-`,
+    `bb-box-plgb-${install}-`,
+    `bb-box-plgb-${short}-`,
+  ].some((prefix) => hostname.startsWith(prefix));
 }
 
 export const TAILNET_HASH_LENGTH = 6;

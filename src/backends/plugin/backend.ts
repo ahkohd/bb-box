@@ -4,6 +4,7 @@ import { formatMiB } from "../../core/sizes.ts";
 import type { Tailnet } from "../../core/tailnet.ts";
 import {
   KeyFile,
+  LoginBackoff,
   RenewingSshAccess,
   Ssh,
   SshTransport,
@@ -60,7 +61,9 @@ import {
   parsePoll,
   parseRelease,
   parseRenew,
+  pickPluginKeyType,
   type PluginDescribe,
+  type PluginKeyType,
   type PluginKind,
   type PluginKindOffer,
   type PluginListedMachine,
@@ -75,6 +78,7 @@ export const DEFAULT_POLL_INTERVAL_MS = 5_000;
 export const MAX_POLL_INTERVAL_MS = 30_000;
 export const DEFAULT_LEASE_MINUTES = 60;
 export const DEFAULT_EXTEND_LEAD_MS = 15 * 60_000;
+export const PLUGIN_SSH_CONNECT_TIMEOUT_SECONDS = 15;
 
 const SSH_KEY_STORAGE = "ssh-key";
 const DESCRIBE_STORAGE = "describe";
@@ -83,6 +87,7 @@ const UNRECORDED_SEEN_STORAGE = "unrecorded-seen";
 const SSH_READY_TIMEOUT_MS = 5 * 60_000;
 const SSH_POLL_MS = 2_000;
 const RPC_RETRY_DELAY_MS = 2_000;
+const STALE_DEVICE_MS = 15 * 60_000;
 const MIB_PER_GIB = 1024;
 const SSH_COMMAND: CommandCapability = { transport: "ssh", shell: "sh", admin: true, inDesktopSession: false, streaming: true };
 
@@ -96,6 +101,7 @@ interface StoredPluginRecord {
   readonly size: MachineSize;
   readonly createdAt: number;
   readonly usersMachine: boolean;
+  readonly keyType?: PluginKeyType;
   readonly ticket: string | null;
   readonly ref: string | null;
   readonly machine: PluginMachine | null;
@@ -105,6 +111,7 @@ interface StoredPluginRecord {
 export interface PluginBackendOptions {
   readonly rpc?: PluginRpcAccess;
   readonly sshBinary?: string;
+  readonly sshConnectTimeoutSeconds?: number;
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly pollIntervalMs?: number;
@@ -222,9 +229,11 @@ export class PluginBackend implements Backend {
   readonly #pollIntervalMs: number;
   readonly #extendLeadMs: number;
   readonly #unrecordedGraceMs: number;
+  readonly #connectTimeoutSeconds: number;
+  readonly #loginBackoff: LoginBackoff;
   readonly #renewing = new Map<string, RenewingSshAccess>();
+  readonly #sshByType = new Map<PluginKeyType, Promise<{ readonly ssh: Ssh; readonly publicKey: string }>>();
   #described: PluginDescribe | null = null;
-  #ssh: Promise<{ readonly ssh: Ssh; readonly publicKey: string }> | null = null;
   #jumpTofuPath: Promise<string> | null = null;
   #macHelper: MacVmHelper | null = null;
   #describeLoad: Promise<void> | null = null;
@@ -240,6 +249,8 @@ export class PluginBackend implements Backend {
     this.#pollIntervalMs = Math.min(MAX_POLL_INTERVAL_MS, Math.max(1, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS));
     this.#extendLeadMs = options.extendLeadMs ?? DEFAULT_EXTEND_LEAD_MS;
     this.#unrecordedGraceMs = options.unrecordedGraceMs ?? UNRECORDED_GRACE_MS;
+    this.#connectTimeoutSeconds = options.sshConnectTimeoutSeconds ?? PLUGIN_SSH_CONNECT_TIMEOUT_SECONDS;
+    this.#loginBackoff = new LoginBackoff(this.#now);
     this.#describeLoad = this.#loadInitialDescribe();
   }
 
@@ -486,6 +497,10 @@ export class PluginBackend implements Backend {
       }
     };
 
+    const keyType = pickPluginKeyType(described.keyTypes);
+    if (!keyType) {
+      throw new BackendError("unsupported", `${this.label} offered no SSH key type ${PRODUCT} supports.`);
+    }
     const requestId = typeof previous?.data?.requestId === "string" ? previous.data.requestId : randomUUID();
     const existing = (await this.#readRecords())[requestId] ?? null;
     const baseRecord: StoredPluginRecord = {
@@ -498,6 +513,7 @@ export class PluginBackend implements Backend {
       size: sizeOfOffer(chosenSize, box.size),
       createdAt: box.createdAt,
       usersMachine: box.usersMachine === true,
+      keyType: existing?.keyType ?? keyType,
       ticket: existing?.ticket ?? null,
       ref: existing?.ref ?? null,
       machine: existing?.machine ?? null,
@@ -513,7 +529,7 @@ export class PluginBackend implements Backend {
       data: { box: box.boxId, requestId, install: this.#context.installId },
     });
 
-    const { publicKey } = await this.#keys();
+    const { publicKey } = await this.#keysFor(baseRecord.keyType ?? keyType);
     const minutes = this.#leaseMinutes(described);
     const reason = `${PRODUCT} ${box.kind} box ${box.name}`.slice(0, 200);
     const waitStarted = this.#now();
@@ -702,9 +718,14 @@ export class PluginBackend implements Backend {
     }
     const requestId = typeof guest.data?.requestId === "string" ? guest.data.requestId : null;
     const record = await this.#findRecordByRefOrRequest(guest.ref, requestId);
-    if (record?.machine && this.#context.tailnet?.()) {
+    const tailnet = this.#context.tailnet?.() ?? null;
+    if (record?.machine && tailnet) {
       const command = await this.#transportFor(record, record.machine).catch(() => null);
       if (command) await leaveGuestTailnet(command, signal);
+      const hostname = this.#owner.tailnetHostname(record.name);
+      for (const device of await tailnet.devices(signal).catch(() => [])) {
+        if (device.hostname === hostname) await tailnet.removeDevice(device.id, signal).catch(() => undefined);
+      }
     }
     const refToRelease = record?.ref ?? guest.ref;
     if (record && !record.ref && record.ticket) {
@@ -870,6 +891,29 @@ export class PluginBackend implements Backend {
     }
 
     if (seenChanged) await this.#writeUnrecordedSeen(seen);
+    await this.#removeStaleTailnetDevices(machines, records, signal).catch((error) =>
+      this.#context.logError(`remove ${this.label}'s leftover tailnet devices`, error),
+    );
+  }
+
+  async #removeStaleTailnetDevices(
+    machines: readonly PluginListedMachine[],
+    records: Readonly<Record<string, StoredPluginRecord>>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const tailnet = this.#context.tailnet?.();
+    if (!tailnet) return;
+    const live = new Set<string>();
+    for (const listed of machines) {
+      const record = records[listed.requestId] ?? Object.values(records).find((candidate) => candidate.ref === listed.ref);
+      live.add(this.#owner.tailnetHostname(record?.name ?? listed.ref));
+    }
+    for (const device of await tailnet.devices(signal)) {
+      if (!this.#owner.holdsTailnetHostname(device.hostname) || live.has(device.hostname)) continue;
+      if (device.lastSeen !== null && this.#now() - device.lastSeen < STALE_DEVICE_MS) continue;
+      await tailnet.removeDevice(device.id, signal);
+      this.#context.log?.(`Removed tailnet device ${device.hostname}, whose ${this.label} machine is gone.`);
+    }
   }
 
   async transports(guest: Guest, kind: string): Promise<BoxTransports> {
@@ -878,7 +922,7 @@ export class PluginBackend implements Backend {
     const record = await this.#findRecordByRefOrRequest(guest.ref, requestId);
     if (!record?.machine) throw new BackendError("gone", this.goneReason);
     const renewing = await this.#renewingAccessFor(record, record.machine);
-    const { ssh } = await this.#keys();
+    const { ssh } = await this.#keysFor(record.keyType ?? "ssh-ed25519");
     const os = osOf(record.kind);
     const command = new SshTransport(ssh, (signal) => renewing.resolve(signal), os);
     const displays =
@@ -1018,7 +1062,7 @@ export class PluginBackend implements Backend {
         id: "plugin.contract",
         name: "Provider contract",
         status: "ok",
-        detail: `${described.label} implements contract v1; offers ${offered}; macOS grants: ${described.grants}.`,
+        detail: `${described.label} implements contract v1; offers ${offered}; key types: ${described.keyTypes.join(", ")}; macOS grants: ${described.grants}.`,
         fix: null,
       });
     } catch (error) {
@@ -1092,6 +1136,8 @@ export class PluginBackend implements Backend {
           ...(jump.hostAuthorities?.length ? { hostAuthorities: jump.hostAuthorities } : {}),
           hostKeyChecking: "yes",
           knownHostsPath,
+          publicKeyOnly: true,
+          connectTimeoutSeconds: this.#connectTimeoutSeconds,
           ...(certPath ? { certificatePath: certPath } : {}),
         };
       } else {
@@ -1104,6 +1150,8 @@ export class PluginBackend implements Backend {
           hostKeys: [],
           hostKeyChecking: "accept-new",
           knownHostsPath: tofuPath,
+          publicKeyOnly: true,
+          connectTimeoutSeconds: this.#connectTimeoutSeconds,
           ...(certPath ? { certificatePath: certPath } : {}),
         };
       }
@@ -1119,6 +1167,8 @@ export class PluginBackend implements Backend {
       ...(machine.ssh.hostAuthorities?.length ? { hostAuthorities: machine.ssh.hostAuthorities } : {}),
       hostKeyChecking: "yes",
       knownHostsPath,
+      publicKeyOnly: true,
+      connectTimeoutSeconds: this.#connectTimeoutSeconds,
       ...(certPath ? { certificatePath: certPath } : {}),
       ...(machine.ssh.certificate ? { certificate: { text: machine.ssh.certificate.text, until: Date.parse(machine.ssh.certificate.until) } } : {}),
       ...(jumpAccess ? { jump: jumpAccess } : {}),
@@ -1136,7 +1186,7 @@ export class PluginBackend implements Backend {
     const access = await this.#buildSshAccess(machine);
     const until = machine.ssh.certificate ? Date.parse(machine.ssh.certificate.until) : null;
     const issuedAt = record.certIssuedAt ?? this.#now();
-    const { ssh } = await this.#keys();
+    const { ssh } = await this.#keysFor(record.keyType ?? "ssh-ed25519");
     const renewing = new RenewingSshAccess({
       initial: { access, issuedAt, until },
       renew: async (signal) => {
@@ -1149,7 +1199,9 @@ export class PluginBackend implements Backend {
       },
       now: this.#now,
       onError: (error) => this.#context.logError(`renew certificate for ${machine.ref} on ${this.label}`, error),
-      onReplace: async (previous) => {
+      onReplace: async (previous, next) => {
+        this.#loginBackoff.reset(previous);
+        this.#loginBackoff.reset(next);
         await ssh.forget(previous).catch(() => undefined);
       },
     });
@@ -1158,20 +1210,28 @@ export class PluginBackend implements Backend {
   }
 
   async #renewMachine(ref: string, signal?: AbortSignal): Promise<{ readonly machine: PluginMachine; readonly access: SshAccess; readonly issuedAt: number }> {
-    const { ssh, publicKey } = await this.#keys();
+    const record = await this.#findRecordByRefOrRequest(ref);
+    const described = this.#described ?? (await this.#ensureDescribe(signal).catch(() => null));
+    const listedTypes = described?.keyTypes ?? [];
+    const preferredKeyType: PluginKeyType =
+      record?.keyType && (listedTypes.length === 0 || listedTypes.includes(record.keyType))
+        ? record.keyType
+        : (pickPluginKeyType(listedTypes) ?? record?.keyType ?? "ssh-ed25519");
+    const { ssh, publicKey } = await this.#keysFor(preferredKeyType);
     const answer = await this.#call(PLUGIN_RPC_METHODS.renew, { ref, publicKey }, parseRenew, signal);
     if ("refused" in answer) {
       throw new BackendError("gone", `${this.label} refused to renew the certificate for ${ref}: ${answer.refused}`);
     }
     const issuedAt = this.#now();
-    const record = await this.#findRecordByRefOrRequest(ref);
     if (record) {
-      await this.#saveRecord({ ...record, machine: answer.machine, certIssuedAt: answer.machine.ssh.certificate ? issuedAt : null });
+      await this.#saveRecord({ ...record, keyType: preferredKeyType, machine: answer.machine, certIssuedAt: answer.machine.ssh.certificate ? issuedAt : null });
     }
     const access = await this.#buildSshAccess(answer.machine);
+    this.#loginBackoff.reset(access);
     const existing = this.#renewing.get(ref);
     if (existing) {
       const previous = existing.current;
+      this.#loginBackoff.reset(previous);
       existing.update({ access, issuedAt, until: answer.machine.ssh.certificate ? Date.parse(answer.machine.ssh.certificate.until) : null });
       await ssh.forget(previous).catch(() => undefined);
     }
@@ -1179,7 +1239,7 @@ export class PluginBackend implements Backend {
   }
 
   async #transportFor(record: StoredPluginRecord, machine: PluginMachine): Promise<SshTransport> {
-    const { ssh } = await this.#keys();
+    const { ssh } = await this.#keysFor(record.keyType ?? "ssh-ed25519");
     const renewing = await this.#renewingAccessFor(record, machine);
     return new SshTransport(ssh, (signal) => renewing.resolve(signal), osOf(record.kind));
   }
@@ -1234,32 +1294,38 @@ export class PluginBackend implements Backend {
     const renewing = this.#renewing.get(ref);
     this.#renewing.delete(ref);
     if (!renewing) return;
-    const resolved = await this.#ssh?.catch(() => null);
-    if (resolved) await resolved.ssh.forget(renewing.current).catch(() => undefined);
+    this.#loginBackoff.reset(renewing.current);
+    for (const pending of this.#sshByType.values()) {
+      const resolved = await pending.catch(() => null);
+      if (resolved) await resolved.ssh.forget(renewing.current).catch(() => undefined);
+    }
   }
 
-  #keys(): Promise<{ readonly ssh: Ssh; readonly publicKey: string }> {
-    if (!this.#ssh) {
-      const pending = (async () => {
-        const stored = await storedKeyPair(this.#context.storage, SSH_KEY_STORAGE);
-        const keyPath = await this.#keyFile.path(stored.privateKey);
-        const shareDir = await this.#keyFile.shareDir();
-        return {
-          ssh: new Ssh({ keyPath, binary: this.#options.sshBinary, shareDir }),
-          publicKey: publicKeyWithoutComment(stored.publicKey),
-        };
-      })();
-      this.#ssh = pending;
-      pending.catch(() => {
-        if (this.#ssh === pending) this.#ssh = null;
-      });
-    }
-    return this.#ssh;
+  #keysFor(keyType: PluginKeyType): Promise<{ readonly ssh: Ssh; readonly publicKey: string }> {
+    const existing = this.#sshByType.get(keyType);
+    if (existing) return existing;
+    const storageKey = keyType === "ssh-ed25519" ? SSH_KEY_STORAGE : `${SSH_KEY_STORAGE}:${keyType}`;
+    const pending = (async () => {
+      const stored = await storedKeyPair(this.#context.storage, storageKey, keyType);
+      const keyPath = await this.#keyFile.keyPath(keyType, stored.privateKey);
+      const shareDir = await this.#keyFile.shareDir();
+      return {
+        ssh: new Ssh({ keyPath, binary: this.#options.sshBinary, shareDir, loginBackoff: this.#loginBackoff }),
+        publicKey: publicKeyWithoutComment(stored.publicKey),
+      };
+    })();
+    this.#sshByType.set(keyType, pending);
+    pending.catch(() => {
+      if (this.#sshByType.get(keyType) === pending) this.#sshByType.delete(keyType);
+    });
+    return pending;
   }
 
   async dispose(): Promise<void> {
     this.#renewing.clear();
-    await (await this.#ssh?.catch(() => null))?.ssh.dispose();
+    const pending = [...this.#sshByType.values()];
+    this.#sshByType.clear();
+    await Promise.all(pending.map(async (entry) => (await entry.catch(() => null))?.ssh.dispose()));
     await this.#keyFile.dispose();
   }
 }

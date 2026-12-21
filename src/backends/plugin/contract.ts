@@ -18,6 +18,18 @@ export const PLUGIN_RPC_METHODS = {
 export const PLUGIN_SUPPORTED_KINDS = ["linux", "linux-arm64", "macos", "macos-desktop"] as const;
 export type PluginKind = (typeof PLUGIN_SUPPORTED_KINDS)[number];
 
+export const PLUGIN_SUPPORTED_KEY_TYPES = ["ssh-ed25519", "ssh-rsa"] as const;
+export type PluginKeyType = (typeof PLUGIN_SUPPORTED_KEY_TYPES)[number];
+
+export function pickPluginKeyType(keyTypes: readonly string[]): PluginKeyType | null {
+  for (const keyType of keyTypes) {
+    if ((PLUGIN_SUPPORTED_KEY_TYPES as readonly string[]).includes(keyType)) {
+      return keyType as PluginKeyType;
+    }
+  }
+  return null;
+}
+
 export const PLUGIN_GRANT_MODES = ["tcc", "none"] as const;
 export type PluginGrantMode = (typeof PLUGIN_GRANT_MODES)[number];
 
@@ -43,6 +55,7 @@ export interface PluginDescribe {
   readonly contract: 1;
   readonly label: string;
   readonly kinds: readonly PluginKindOffer[];
+  readonly keyTypes: readonly string[];
   readonly grants: PluginGrantMode;
   readonly maxMinutes?: number;
 }
@@ -123,14 +136,14 @@ export const PROVIDER_PLUGIN_CONTRACT_METHODS: readonly ContractMethodDoc[] = [
   {
     method: PLUGIN_RPC_METHODS.describe,
     input: "`null`",
-    output: "`{ contract: 1, label, kinds: [{ kind, sizes }], grants: \"tcc\" | \"none\", maxMinutes? }`",
-    does: "Declares contract version 1, the provider's display label, the kinds and sizes it offers, whether macOS guests allow TCC writes, and optional longest lease in minutes.",
+    output: "`{ contract: 1, label, kinds: [{ kind, sizes }], keyTypes: (\"ssh-ed25519\" | \"ssh-rsa\")[], grants: \"tcc\" | \"none\", maxMinutes? }`",
+    does: "Declares contract version 1, the provider's display label, the kinds and sizes it offers, preferred SSH key types in order, whether macOS guests allow TCC writes, and optional longest lease in minutes.",
   },
   {
     method: PLUGIN_RPC_METHODS.acquire,
     input: "`{ requestId, kind, size, publicKey, reason, minutes }`",
     output: "`{ ticket }` or `{ refused }`",
-    does: "Starts a non-blocking machine request keyed by `requestId` for an OpenSSH ed25519 `publicKey` without comment, returning a queue ticket or a final refusal.",
+    does: "Starts a non-blocking machine request keyed by `requestId` for an OpenSSH `publicKey` (`ssh-ed25519` or 3072-bit `ssh-rsa`, without comment) of a listed key type, returning a queue ticket or a final refusal.",
   },
   {
     method: PLUGIN_RPC_METHODS.poll,
@@ -148,7 +161,7 @@ export const PROVIDER_PLUGIN_CONTRACT_METHODS: readonly ContractMethodDoc[] = [
     method: PLUGIN_RPC_METHODS.renew,
     input: "`{ ref, publicKey }`",
     output: "`{ machine }` or `{ refused }`",
-    does: "Issues a fresh SSH user certificate for `publicKey` on an existing machine before the current certificate expires.",
+    does: "Issues a fresh SSH user certificate for `publicKey` (of a listed key type, without comment) on an existing machine before the current certificate expires.",
   },
   {
     method: PLUGIN_RPC_METHODS.extend,
@@ -418,6 +431,19 @@ export function parseDescribe(raw: unknown): PluginDescribe {
     });
     return { kind, sizes };
   });
+  if (!Array.isArray(obj.keyTypes) || obj.keyTypes.length === 0) {
+    fail("describe.keyTypes", "expected a non-empty array of SSH key types.");
+  }
+  const keyTypes: string[] = obj.keyTypes.map((entry, index) => {
+    const entryPath = `describe.keyTypes[${index}]`;
+    if (typeof entry !== "string" || !KEY_TYPE_PATTERN.test(entry)) {
+      fail(entryPath, "expected an SSH key type name.");
+    }
+    return entry;
+  });
+  if (!pickPluginKeyType(keyTypes)) {
+    fail("describe.keyTypes", `contains no supported key type; expected one of ${PLUGIN_SUPPORTED_KEY_TYPES.join(", ")}.`);
+  }
   if (typeof obj.grants !== "string" || !(PLUGIN_GRANT_MODES as readonly string[]).includes(obj.grants)) {
     fail("describe.grants", 'expected "tcc" or "none".');
   }
@@ -432,6 +458,7 @@ export function parseDescribe(raw: unknown): PluginDescribe {
     contract: 1,
     label,
     kinds,
+    keyTypes,
     grants: obj.grants as PluginGrantMode,
     ...(maxMinutes !== undefined ? { maxMinutes } : {}),
   };

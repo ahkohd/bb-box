@@ -13,9 +13,10 @@ export const FAKE_HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakePluginHos
 export const FAKE_HOST_CA = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakePluginHostCA0000000000000000000000000";
 export const FAKE_JUMP_HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakePluginJumpKey000000000000000000000000";
 
-export function fakeCertLine(seq: number): string {
+export function fakeCertLine(seq: number, keyType: "ssh-ed25519" | "ssh-rsa" = "ssh-ed25519"): string {
   const payload = Buffer.from(`fake-plugin-cert-${seq}-${"x".repeat(24)}`).toString("base64");
-  return `ssh-ed25519-cert-v01@openssh.com ${payload}`;
+  const certType = keyType === "ssh-rsa" ? "ssh-rsa-cert-v01@openssh.com" : "ssh-ed25519-cert-v01@openssh.com";
+  return `${certType} ${payload}`;
 }
 
 export interface FakePluginCall {
@@ -128,6 +129,7 @@ export class FakePluginProvider {
           ],
         },
       ],
+      keyTypes: ["ssh-ed25519", "ssh-rsa"],
       grants: "tcc",
       maxMinutes: 180,
       ...options.describe,
@@ -219,6 +221,13 @@ export class FakePluginProvider {
     }
     if (method === PLUGIN_RPC_METHODS.acquire) {
       const req = input as { requestId: string; kind: PluginKind; size: string; publicKey: string; reason: string; minutes: number };
+      const listedTypes = Array.isArray((this.describePayload as { keyTypes?: unknown }).keyTypes)
+        ? ((this.describePayload as { keyTypes: string[] }).keyTypes)
+        : [];
+      const keyParts = req.publicKey.split(" ");
+      if (keyParts.length !== 2 || (listedTypes.length > 0 && !listedTypes.includes(keyParts[0]!))) {
+        return { refused: `Unsupported public key format or type: ${keyParts[0] ?? ""}` };
+      }
       if (this.nextAcquireRefusal !== null) {
         const refused = this.nextAcquireRefusal;
         this.nextAcquireRefusal = null;
@@ -266,7 +275,8 @@ export class FakePluginProvider {
         const leaseMs = Math.min(state.minutes, maxMinutes) * 60_000;
         const untilMs = this.#now() + leaseMs;
         const certUntilMs = this.useCertificates ? Math.min(untilMs, this.#now() + this.certLifeMs) : null;
-        const certText = this.useCertificates ? fakeCertLine(++this.#certSeq) : null;
+        const keyType = state.publicKey.startsWith("ssh-rsa ") ? "ssh-rsa" : "ssh-ed25519";
+        const certText = this.useCertificates ? fakeCertLine(++this.#certSeq, keyType) : null;
         const machine: FakeMachineRecord = {
           ref,
           requestId: state.requestId,
@@ -301,6 +311,13 @@ export class FakePluginProvider {
     }
     if (method === PLUGIN_RPC_METHODS.renew) {
       const { ref, publicKey } = input as { ref: string; publicKey: string };
+      const listedTypes = Array.isArray((this.describePayload as { keyTypes?: unknown }).keyTypes)
+        ? ((this.describePayload as { keyTypes: string[] }).keyTypes)
+        : [];
+      const keyParts = publicKey.split(" ");
+      if (keyParts.length !== 2 || (listedTypes.length > 0 && !listedTypes.includes(keyParts[0]!))) {
+        return { refused: `Unsupported public key format or type: ${keyParts[0] ?? ""}` };
+      }
       if (this.nextRenewRefusal !== null) {
         const refused = this.nextRenewRefusal;
         this.nextRenewRefusal = null;
@@ -309,7 +326,8 @@ export class FakePluginProvider {
       const machine = this.machines.get(ref);
       if (!machine) return { refused: `Machine ${ref} no longer exists.` };
       machine.publicKey = publicKey;
-      machine.certText = fakeCertLine(++this.#certSeq);
+      const keyType = publicKey.startsWith("ssh-rsa ") ? "ssh-rsa" : "ssh-ed25519";
+      machine.certText = fakeCertLine(++this.#certSeq, keyType);
       machine.certUntilMs = Math.min(machine.untilMs, this.#now() + this.certLifeMs);
       return { machine: this.#machineDto(machine) };
     }

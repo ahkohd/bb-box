@@ -13,6 +13,9 @@ import {
   CA_SIGNATURE_ALGORITHMS,
   CERTIFICATE_ALGORITHMS,
   KeyFile,
+  LOGIN_BACKOFF_INITIAL_MS,
+  LOGIN_BACKOFF_MAX_MS,
+  LoginBackoff,
   RenewingSshAccess,
   Ssh,
   SshError,
@@ -812,4 +815,123 @@ test("certificateNeedsRenewal and RenewingSshAccess renew at one third life left
   assert.equal(renewals, 1);
   assert.equal((await renewing.resolve()).certificatePath, "/cert-2");
   assert.equal(renewals, 1);
+});
+
+test("generateKeyPair supports RSA 3072 while defaulting to ed25519", async () => {
+  const rsa = await generateKeyPair("ssh-keygen", "ssh-rsa");
+  assert.match(rsa.privateKey, /^-----BEGIN OPENSSH PRIVATE KEY-----\n/);
+  assert.match(rsa.publicKey, /^ssh-rsa \S+ bb-box$/);
+  const dir = tempDir("ssh-rsa-check");
+  const pubPath = join(dir, "id.pub");
+  writeFileSync(pubPath, `${rsa.publicKey}\n`);
+  const fingerprint = execFileSync("ssh-keygen", ["-lf", pubPath], { encoding: "utf8" });
+  assert.match(fingerprint, /^3072 .*\(RSA\)/);
+});
+
+test("publicKeyOnly and connectTimeoutSeconds propagate to both hops without setting KexAlgorithms", async () => {
+  const keys = new KeyFile();
+  const certPath = await keys.certificate("ssh-rsa-cert-v01@openssh.com AAAA");
+  const knownHostsPath = await keys.knownHosts([
+    ...knownHostsEntries({ host: "192.0.2.5", port: 22, hostKeys: ["ssh-rsa AAAA"] }),
+    ...knownHostsEntries({ host: "bastion.example.com", port: 2222, hostKeys: ["ssh-rsa BBBB"] }),
+  ]);
+
+  const options = new Ssh({ keyPath: "/k", binary: "ssh" }).options({
+    host: "192.0.2.5",
+    port: 22,
+    user: "box",
+    hostKeys: ["192.0.2.5 ssh-rsa AAAA"],
+    knownHostsPath,
+    certificatePath: certPath,
+    publicKeyOnly: true,
+    connectTimeoutSeconds: 15,
+    jump: {
+      host: "bastion.example.com",
+      port: 2222,
+      user: "jump",
+      hostKeys: ["[bastion.example.com]:2222 ssh-rsa BBBB"],
+      knownHostsPath,
+    },
+  });
+
+  assert.ok(options.includes("IdentitiesOnly=yes"));
+  assert.ok(options.includes("IdentityAgent=none"));
+  assert.ok(options.includes("PreferredAuthentications=publickey"));
+  assert.ok(options.includes(`CertificateFile=${certPath}`));
+  assert.ok(options.includes("ConnectTimeout=15"));
+  assert.equal(options.some((arg) => arg.startsWith("KexAlgorithms=")), false);
+  const proxy = options.find((arg) => arg.startsWith("ProxyCommand="))!;
+  assert.ok(proxy.includes("IdentitiesOnly=yes"));
+  assert.ok(proxy.includes("IdentityAgent=none"));
+  assert.ok(proxy.includes("PreferredAuthentications=publickey"));
+  assert.ok(proxy.includes(`CertificateFile=${certPath}`));
+  assert.ok(proxy.includes("ConnectTimeout=15"));
+  assert.equal(proxy.includes("KexAlgorithms="), false);
+  await keys.dispose();
+});
+
+test("login back-off waits 60 s after a refused login, doubles up to 15 minutes, and resets on certificate renewal", async () => {
+  const dir = tempDir("ssh-login-backoff");
+  const countPath = join(dir, "dials");
+  const modePath = join(dir, "mode");
+  writeFileSync(countPath, "");
+  writeFileSync(modePath, "refuse");
+  const binary = join(dir, "ssh");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(countPath)}, "dial\\n");
+const mode = fs.readFileSync(${JSON.stringify(modePath)}, "utf8").trim();
+if (mode === "refuse") {
+  process.stderr.write("box@192.0.2.40: Permission denied (publickey).\\n");
+  process.exit(255);
+}
+const script = process.argv.at(-1);
+const { spawnSync } = require("node:child_process");
+const run = spawnSync("/bin/sh", ["-c", script], { stdio: "inherit" });
+process.exit(run.status ?? 0);
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const backoff = new LoginBackoff(() => now);
+  const ssh = new Ssh({ keyPath: "/k", binary, loginBackoff: backoff });
+  const target = at("192.0.2.40");
+  const other = at("192.0.2.41");
+  const transport = new SshTransport(ssh, target, "linux");
+  const dials = () => readFileSync(countPath, "utf8").split("\n").filter(Boolean).length;
+
+  await assert.rejects(transport.run("echo hi"), (error: unknown) => error instanceof TransportError && error.code === "unreachable");
+  assert.equal(dials(), 1);
+
+  now += 59_000;
+  await assert.rejects(transport.run("echo hi"), /waiting \d+ s/);
+  assert.equal(dials(), 1);
+  assert.equal(await ssh.probe(target), false);
+  assert.equal(dials(), 1);
+
+  assert.equal(backoff.check(other), null);
+
+  now += 1_000;
+  await assert.rejects(transport.run("echo hi"), (error: unknown) => error instanceof TransportError);
+  assert.equal(dials(), 2);
+  assert.equal(backoff.check(target)?.remainingMs, LOGIN_BACKOFF_INITIAL_MS * 2);
+
+  for (const expected of [240_000, 480_000, LOGIN_BACKOFF_MAX_MS, LOGIN_BACKOFF_MAX_MS]) {
+    now += backoff.check(target)!.remainingMs;
+    await assert.rejects(transport.run("echo hi"), (error: unknown) => error instanceof TransportError);
+    assert.equal(backoff.check(target)?.remainingMs, expected);
+  }
+  const dialsBeforeReset = dials();
+  assert.equal(dialsBeforeReset, 6);
+
+  writeFileSync(modePath, "allow");
+  backoff.reset(target);
+  const ok = await transport.run("echo renewed");
+  assert.equal(ok.exitCode, 0);
+  assert.equal(ok.stdout, "renewed\n");
+  assert.equal(dials(), dialsBeforeReset + 1);
 });

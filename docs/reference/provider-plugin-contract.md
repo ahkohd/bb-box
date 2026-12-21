@@ -12,7 +12,7 @@ bb-box calls the configured provider plugin's `bb.rpc` handlers with `bb.sdk.plu
 - The provider accepts calls only when `experimental_caller` is `{ kind: "plugin", pluginId: "bb-box" }`, and refuses all other callers.
 - bb-box checks every answer against the schemas below. It refuses an unknown field type, a value out of range, or a string that could change an SSH config or `known_hosts` line (newline, carriage return, NUL, quote, backslash, `#`, leading dash in a host, or a space where none is allowed).
 - bb-box never runs anything the provider sends. Answers are used only as SSH settings, host keys, host CAs, user certificates, times and text shown to people or agents.
-- bb-box keeps the private key. The provider sees only the public key line (`ssh-ed25519 <base64>` with no comment).
+- bb-box keeps the private key. The provider sees only the public key line (`ssh-ed25519 <base64>` or 3072-bit `ssh-rsa <base64>`, with no comment, chosen from `describe`'s `keyTypes`).
 
 ## Errors
 
@@ -23,15 +23,33 @@ bb-box calls the configured provider plugin's `bb.rpc` handlers with `bb.sdk.plu
 
 | Method | Input | Output | What it does |
 | --- | --- | --- | --- |
-| `bbBox.v1.describe` | `null` | `{ contract: 1, label, kinds: [{ kind, sizes }], grants: "tcc" \| "none", maxMinutes? }` | Declares contract version 1, the provider's display label, the kinds and sizes it offers, whether macOS guests allow TCC writes, and optional longest lease in minutes. |
-| `bbBox.v1.acquire` | `{ requestId, kind, size, publicKey, reason, minutes }` | `{ ticket }` or `{ refused }` | Starts a non-blocking machine request keyed by `requestId` for an OpenSSH ed25519 `publicKey` without comment, returning a queue ticket or a final refusal. |
+| `bbBox.v1.describe` | `null` | `{ contract: 1, label, kinds: [{ kind, sizes }], keyTypes: ("ssh-ed25519" \| "ssh-rsa")[], grants: "tcc" \| "none", maxMinutes? }` | Declares contract version 1, the provider's display label, the kinds and sizes it offers, preferred SSH key types in order, whether macOS guests allow TCC writes, and optional longest lease in minutes. |
+| `bbBox.v1.acquire` | `{ requestId, kind, size, publicKey, reason, minutes }` | `{ ticket }` or `{ refused }` | Starts a non-blocking machine request keyed by `requestId` for an OpenSSH `publicKey` (`ssh-ed25519` or 3072-bit `ssh-rsa`, without comment) of a listed key type, returning a queue ticket or a final refusal. |
 | `bbBox.v1.poll` | `{ ticket }` | `{ state: "waiting", ahead?, note? }`, `{ state: "ready", machine }`, `{ state: "refused", reason }`, or `{ state: "unknown" }` | Reports a ticket's queue status, delivers the ready machine, reports a final refusal, or returns `unknown` after a provider restart. |
 | `bbBox.v1.cancel` | `{ ticket }` | `{}` | Cancels a ticket when the wait limit passes or an acquire stops, releasing any machine that became ready. Safe to repeat; an unknown ticket is not an error. |
-| `bbBox.v1.renew` | `{ ref, publicKey }` | `{ machine }` or `{ refused }` | Issues a fresh SSH user certificate for `publicKey` on an existing machine before the current certificate expires. |
+| `bbBox.v1.renew` | `{ ref, publicKey }` | `{ machine }` or `{ refused }` | Issues a fresh SSH user certificate for `publicKey` (of a listed key type, without comment) on an existing machine before the current certificate expires. |
 | `bbBox.v1.extend` | `{ ref, minutes }` | `{ until }` or `{ refused }` | Extends a machine's lease from now, returning the new ISO 8601 end time with timezone. |
 | `bbBox.v1.release` | `{ ref }` | `{}` | Releases a machine. Safe to repeat; an unknown `ref` is not an error. |
 | `bbBox.v1.list` | `null` | `{ machines: [{ ref, requestId, kind, size, until, state }] }` | Lists every machine this provider created for BB Box, including ones whose ticket has not yet been seen ready. |
 | `bbBox.v1.doctor` | `null` | `{ checks: [{ id, name, status: "ok" \| "warn" \| "fail", detail }] }` | Reports the provider's own health checks, shown under the plugin backend's checks in `bb box doctor`. |
+
+- `describe` must return a non-empty `keyTypes` list in the provider's order of preference. bb-box makes the backend's key of the first type it supports (`ssh-ed25519` or 3072-bit `ssh-rsa`) and refuses a provider whose list contains neither.
+- `extend` counts `minutes` from now. bb-box renews certificates by `certificate.until`, so a certificate that keeps the old end after an extend is renewed in time.
+
+## SSH
+
+- On both the jump hop and the machine hop, bb-box offers only the certificate and its key: `IdentitiesOnly yes`, `IdentityAgent none`, `PreferredAuthentications publickey` and `CertificateFile`.
+- bb-box does not set `KexAlgorithms`, so OpenSSH's defaults apply, including its post-quantum key exchanges.
+- bb-box does not narrow `PubkeyAcceptedAlgorithms` or `HostKeyAlgorithms` to one key type: RSA certificates (`ssh-rsa-cert-v01@openssh.com`, signed with `rsa-sha2-512` or `rsa-sha2-256`) and RSA host keys work.
+- bb-box shares one SSH connection per box for its commands, so it logs in rarely.
+- After a refused login, bb-box waits 60 seconds before logging in to that host again, doubling each time up to 15 minutes. A renewed certificate resets the wait.
+
+## Reaching BB
+
+- A box becomes a BB machine by reaching BB's server from inside the machine.
+- When bb-box's tailnet is on, bb-box joins the machine to the tailnet as it does for its other backends, and installs Tailscale in the machine first when it is missing. The machine then needs outbound internet access only.
+- When the tailnet is off and the machine cannot reach BB's server URL, the box runs commands and copies files but does not become a BB machine.
+- There is no reverse forward over SSH in version 1.
 
 ## Machine shape
 

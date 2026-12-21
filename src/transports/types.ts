@@ -224,6 +224,8 @@ export interface SshAccess {
   readonly knownHostsPath?: string;
   readonly certificatePath?: string;
   readonly certificate?: SshCertificate;
+  readonly publicKeyOnly?: boolean;
+  readonly connectTimeoutSeconds?: number;
   readonly jump?: SshAccess;
 }
 

@@ -15,9 +15,12 @@ bb box backend add plugin --field plugin-id=<provider-plugin-id>
 
 - Several `plugin` backends are allowed: add another with
   `--id <name>`, which gives it the ID `plugin:<name>`.
-- Kinds (`linux`, `linux-arm64`, `macos`, `macos-desktop`) and sizes come
+- Kinds (`linux`, `linux-arm64`, `macos`, `macos-desktop`), sizes and
+  preferred SSH `keyTypes` (`ssh-ed25519` or 3072-bit `ssh-rsa`) come
   from the provider plugin's `bbBox.v1.describe` RPC. Use `--field kinds=...`
   to offer only a subset.
+- When BB Box's tailnet is on, plugin boxes install Tailscale when missing
+  and join the tailnet so they can enrol with outbound internet access only.
 - `bb box doctor` checks that the provider plugin is installed and running,
   checks contract version 1, and shows the provider plugin's own `doctor`
   checks beneath.
