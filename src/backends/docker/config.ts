@@ -35,6 +35,7 @@ export interface DockerConfig {
   /** Whether boxes are privileged containers with their own Docker daemon: on unless set (041). */
   readonly docker: boolean;
   readonly codexSandbox: CodexSandboxProfiles | null;
+  readonly homeVolume: boolean;
   /** The network bb-box makes for its boxes and keeps them on. */
   readonly network: string;
   /** The most bb-box containers on the host, counting every install's. */
@@ -67,6 +68,7 @@ export const DOCKER_KEYS = {
   privileged: "privileged",
   sandboxSeccomp: "sandbox-seccomp-profile",
   sandboxAppArmor: "sandbox-apparmor-profile",
+  homeVolume: "home-volume",
   gpus: "gpus",
   boxesPerCard: "boxes-per-card",
   wholeCards: "whole-cards",
@@ -137,6 +139,14 @@ export const DOCKER_FIELDS: Readonly<Record<string, FieldDescriptor>> = {
     description: "Name of a dedicated enforcing AppArmor profile loaded on the Docker daemon's Linux host. Set both sandbox profiles and turn off Docker in boxes to allow nested Bubblewrap. Empty leaves Docker's defaults.",
     group: "advanced",
     default: "",
+  },
+  [DOCKER_KEYS.homeVolume]: {
+    type: "boolean",
+    label: "Home volume",
+    description:
+      `Keeps each new box's home folder in a named Docker volume. Its tools, sign-ins, checkouts and BB machine survive ${PRODUCT} making its container again on a new image (bb box rebuild). Snapshots, restores and forks of such a box are refused. A machine's volume is kept when you remove the machine, unless you delete it with it. Off, a box keeps its home in its container.`,
+    group: "boxes",
+    default: false,
   },
   [DOCKER_KEYS.gpus]: {
     type: "boolean",
@@ -284,6 +294,7 @@ export function parseDockerPart(part: BackendPart): ParsedBackend<DockerConfig> 
   if (apparmor && (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(apparmor) || /^(unconfined|docker-default)$/i.test(apparmor))) {
     problem(DOCKER_KEYS.sandboxAppArmor, "Docker: give the name of a dedicated enforcing AppArmor profile loaded on the Docker host, not a path or a Docker default.");
   }
+  if (isSet(values[DOCKER_KEYS.homeVolume]) && typeof values[DOCKER_KEYS.homeVolume] !== "boolean") problem(DOCKER_KEYS.homeVolume, "Docker: home volume is true or false.");
   const codexSandbox = seccomp && apparmor ? { seccomp, apparmor } : null;
   const gpu = (isSet(values[DOCKER_KEYS.gpus]) ? values[DOCKER_KEYS.gpus] : values[DOCKER_KEYS.gpuDesktops]) === true;
   const images: Record<DockerKind, string | null> = {
@@ -307,7 +318,7 @@ export function parseDockerPart(part: BackendPart): ParsedBackend<DockerConfig> 
   if (!(reserveMemoryMiB >= 0)) problem(DOCKER_KEYS.reserveMemoryMiB, "Docker: the memory kept free cannot be negative.");
 
   if (problems.length) return { ok: false, problems };
-  return { ok: true, config: { host: host || null, machine: machineId, images, docker: privileged, codexSandbox, network, boxes, gpus: gpu, boxesPerCard, gpuMemoryMiB, reserveMemoryMiB, machineDockerHost: machineTarget || null } };
+  return { ok: true, config: { host: host || null, machine: machineId, images, docker: privileged, codexSandbox, homeVolume: values[DOCKER_KEYS.homeVolume] === true, network, boxes, gpus: gpu, boxesPerCard, gpuMemoryMiB, reserveMemoryMiB, machineDockerHost: machineTarget || null } };
 }
 
 export function machineDockerHost(backends: readonly { readonly type: string; readonly fields: Readonly<Record<string, unknown>> }[], hostId: string): string | null {

@@ -100,6 +100,7 @@ test("parses the fields, with the setup guide's defaults", () => {
     // Docker in boxes is on unless set (041).
     docker: true,
     codexSandbox: null,
+    homeVolume: false,
     network: "bbbox",
     boxes: 10,
     gpus: false,
@@ -300,6 +301,8 @@ test("reads the daemon's facts and its containers", () => {
     lxcfs: true,
     addresses: { bbbox: "172.30.0.2" },
     imageId: "sha256:1111",
+    homeVolume: null,
+    dockerDataVolume: null,
   });
   assert.deepEqual(parseContainers(""), []);
 });
@@ -530,6 +533,7 @@ function containerSettings(box: ReturnType<typeof identity>, over: Partial<BoxCo
     name: containerName(box.boxId),
     image: "bbbox/linux:1",
     dockerVolume: `${containerName(box.boxId)}-docker`,
+    homeVolume: null,
     placement: { gpu: null, card: null, part: "none", cpus: [0, 1] },
     lxcfs: null,
     privileged: true,

@@ -62,6 +62,7 @@ export const LABELS = {
   imageRecord: "bbbox.image-record",
   /** On an image setup/docker/build.sh made: the digest of BB's app in it, or empty for none. */
   bbApp: "bbbox.bb-app",
+  builtAs: "bbbox.built-as",
   /** On a desktop image whose start points Xorg at the GPU placed, so a GPU desktop may be privileged (#283). */
   gpuBusId: "bbbox.gpu-bus-id",
   /** On a container bb-box builds or tries an image in (049): the install's ID, so no sweep takes it. */
@@ -124,6 +125,8 @@ export interface ContainerInfo {
   readonly addresses: Readonly<Record<string, string>>;
   /** The ID of the image it was made from, which a tag moved to a new build no longer names. */
   readonly imageId: string;
+  readonly homeVolume: string | null;
+  readonly dockerDataVolume: string | null;
 }
 
 const MiB = 1024 * 1024;
@@ -132,7 +135,7 @@ const SECURITY_OPTIONS_OMITTED = null;
 
 const CONTAINER_METADATA_WITHOUT_SECURITY_OPTIONS_FORMAT = [
   '{"Id":{{json .Id}},"Created":{{json .Created}},"Name":{{json .Name}},"Image":{{json .Image}},',
-  '"Config":{"Labels":{{json .Config.Labels}}},"State":{{json .State}},',
+  '"Config":{"Labels":{{json .Config.Labels}}},"State":{{json .State}},"Mounts":{{json .Mounts}},',
   '"NetworkSettings":{{json .NetworkSettings}},"HostConfig":{',
   '"Privileged":{{json .HostConfig.Privileged}},"NanoCpus":{{json .HostConfig.NanoCpus}},',
   '"Memory":{{json .HostConfig.Memory}},"CpusetCpus":{{json .HostConfig.CpusetCpus}},',
@@ -208,6 +211,11 @@ export function parseInfo(text: string): DockerInfo {
   };
 }
 
+function volumeAt(mounts: unknown, destination: string): string | null {
+  const found = (Array.isArray(mounts) ? mounts : []).map(record).find((mount) => mount.Type === "volume" && mount.Destination === destination);
+  return typeof found?.Name === "string" && found.Name ? found.Name : null;
+}
+
 export function parseContainers(text: string): ContainerInfo[] {
   const list: unknown = text.trim() ? JSON.parse(text) : [];
   return (Array.isArray(list) ? list : []).map((entry) => {
@@ -239,6 +247,8 @@ export function parseContainers(text: string): ContainerInfo[] {
       lxcfs: mountsLxcfs((Array.isArray(host.Mounts) ? host.Mounts : []).map((mount) => String(record(mount).Target ?? ""))),
       addresses,
       imageId: typeof container.Image === "string" ? container.Image : "",
+      homeVolume: volumeAt(container.Mounts, "/home/box"),
+      dockerDataVolume: volumeAt(container.Mounts, "/var/lib/docker"),
     };
   });
 }

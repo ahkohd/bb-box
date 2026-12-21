@@ -16,7 +16,9 @@
 | [`bb box machines`](#bb-box-machines) | List your machines: boxes you own, kept as BB machines, which no thread ending releases. |
 | [`bb box machines add`](#bb-box-machines-add) | Add a machine of your own: a box of the kind, kept as a BB machine under the name until you remove it. |
 | [`bb box machines resize`](#bb-box-machines-resize) | Resize one of your machines: its cores, memory, disk or GPU, where its backend can, live or with `--restart`. Parts left out stay as they are, and the disk only grows. |
-| [`bb box machines remove`](#bb-box-machines-remove) | Remove one of your machines: its box is released and its disk deleted. A machine a thread is working on is refused unless `--force`. Snapshots you kept are copied first, so they outlive it, unless `--delete-kept`. |
+| [`bb box machines rebuild`](#bb-box-machines-rebuild) | Make one of your machines again from its kind's current image, keeping its home volume, Docker data and BB machine. What it holds outside those is lost. It is refused, whatever the settings, for a machine that keeps its home in its container, as the rebuild would delete it. It stops the machine, makes its container again and starts it, and never asks anything. |
+| [`bb box machines remove`](#bb-box-machines-remove) | Remove one of your machines: its box is released and its disk deleted. Its home volume is kept unless `--delete-home`. A machine a thread is working on is refused unless `--force`. Snapshots you kept are copied first, so they outlive it, unless `--delete-kept`. |
+| [`bb box rebuild`](#bb-box-rebuild) | Make a thread's box again from its kind's current image, keeping its home volume, Docker data and BB machine. What it holds outside those is lost. It is refused, whatever the settings, for a box that keeps its home in its container, as the rebuild would delete it. It never asks anything. |
 | [`bb box thread`](#bb-box-thread) | Start a child thread of a thread on one of its boxes, as a BB machine, with the thread's project. |
 | [`bb box release`](#bb-box-release) | Release a box. Its disk is deleted. A box a thread is working on is refused unless `--force`. Snapshots you kept are copied first, so they outlive it, unless `--delete-kept`. |
 | [`bb box transfer`](#bb-box-transfer) | Transfer a thread's box, or with `--machine` one of your machines, to another thread or to your machines. The box stays as it is, with its disk, processes, snapshots and BB machine. It then follows the thread that received it, and is released when that thread is archived or deleted. |
@@ -217,6 +219,7 @@ Usage:
 Its commands:
   bb box machines add <kind>        Add a machine of your own, of the kind
   bb box machines resize <machine>  Resize one of your machines
+  bb box machines rebuild <machine>  Make a machine's container again on its current image
   bb box machines remove <machine>  Remove one of your machines and delete its disk
 Run one with --help for its options.
 
@@ -271,13 +274,30 @@ Options:
   --help, -h                   Show this help and exit
 ```
 
-## bb box machines remove
+## bb box machines rebuild
 
-Remove one of your machines: its box is released and its disk deleted. A machine a thread is working on is refused unless `--force`. Snapshots you kept are copied first, so they outlive it, unless `--delete-kept`.
+Make one of your machines again from its kind's current image, keeping its home volume, Docker data and BB machine. What it holds outside those is lost. It is refused, whatever the settings, for a machine that keeps its home in its container, as the rebuild would delete it. It stops the machine, makes its container again and starts it, and never asks anything.
 
 ```text
 Usage:
-  bb box machines remove <machine> [--force] [--delete-kept]
+  bb box machines rebuild <machine> [--force] [--json]
+
+Arguments:
+  <machine>  The machine's name or ID, from bb box machines. (required)
+
+Options:
+  --force     Rebuild it even while threads are working on it, which ends their work.
+  --json      Print JSON.
+  --help, -h  Show this help and exit
+```
+
+## bb box machines remove
+
+Remove one of your machines: its box is released and its disk deleted. Its home volume is kept unless `--delete-home`. A machine a thread is working on is refused unless `--force`. Snapshots you kept are copied first, so they outlive it, unless `--delete-kept`.
+
+```text
+Usage:
+  bb box machines remove <machine> [--force] [--delete-kept] [--delete-home] [--json]
 
 Arguments:
   <machine>  The machine's name or ID, from bb box machines. (required)
@@ -285,7 +305,27 @@ Arguments:
 Options:
   --force        Remove it even while threads are working on it, which ends their work.
   --delete-kept  Delete the snapshots of it you kept too, instead of copying them first so they outlive it.
+  --delete-home  Delete the machine's home volume too, where its backend keeps one. Without it, the volume is kept.
+  --json         Print JSON.
   --help, -h     Show this help and exit
+```
+
+## bb box rebuild
+
+Make a thread's box again from its kind's current image, keeping its home volume, Docker data and BB machine. What it holds outside those is lost. It is refused, whatever the settings, for a box that keeps its home in its container, as the rebuild would delete it. It never asks anything.
+
+```text
+Usage:
+  bb box rebuild <box> [--thread <value>] [--force] [--json]
+
+Arguments:
+  <box>  The box's name or ID. (required)
+
+Options:
+  --thread <value>  The thread whose boxes to use. Defaults to the thread this runs in.
+  --force           Rebuild it even while threads are working on it, which ends their work.
+  --json            Print JSON.
+  --help, -h        Show this help and exit
 ```
 
 ## bb box thread

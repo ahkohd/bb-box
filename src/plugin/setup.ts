@@ -325,7 +325,7 @@ export interface BbBox {
    * releasing or stopping it would end their work. Returns the idle threads
    * there, which lose their machine, for the answer to name.
    */
-  checkInUse(box: BoxRecord, action: "Releasing" | "Stopping" | "Restarting"): Promise<ThreadOnBox[]>;
+  checkInUse(box: BoxRecord, action: "Releasing" | "Stopping" | "Restarting" | "Rebuilding"): Promise<ThreadOnBox[]>;
   /**
    * Refuses a restart of a box for a resize (061) while a person holds its
    * desktop's control, and, unless `force`, while threads are working on

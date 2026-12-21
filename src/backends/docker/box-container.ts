@@ -9,6 +9,10 @@ import { lxcfsMountArgs, type LxcfsOnHost } from "./lxcfs.ts";
 const SHM_MIN_MIB = 1024;
 const DOCKER_DATA = "/var/lib/docker";
 
+export const HOME_FOLDER = "/home/box";
+
+export const HOME_LABEL = "bbbox.home";
+
 export const BOX_START = "/usr/local/sbin/bb-box-start";
 
 export const VOLUME_OF = "bbbox.volume-of";
@@ -40,6 +44,7 @@ export interface BoxContainerSettings {
   readonly name: string;
   readonly image: string;
   readonly dockerVolume: string | null;
+  readonly homeVolume: string | null;
   readonly placement: {
     readonly gpu: string | null;
     readonly card: string | null;
@@ -66,6 +71,32 @@ export function hostnameOf(name: string): string {
     .slice(0, 63)
     .replace(/-+$/, "");
   return cleaned || "box";
+}
+
+export function containerName(boxId: string): string {
+  return `bbbox-${boxId.replace(/[^A-Za-z0-9_.-]/g, "-")}`;
+}
+
+const PARKED_SUFFIX = "-rebuilding";
+
+export function parkedName(name: string): string {
+  return `${name}${PARKED_SUFFIX}`;
+}
+
+export function isParkedName(name: string): boolean {
+  return name.endsWith(PARKED_SUFFIX);
+}
+
+export function homeVolumeName(boxId: string): string {
+  return `${containerName(boxId)}-home`;
+}
+
+export function homeVolumeCreateArgs(volume: string, boxId: string, installId: string): readonly string[] {
+  return ["volume", "create", "--label", `${LABELS.install}=${installId}`, "--label", `${LABELS.box}=${boxId}`, "--label", `${HOME_LABEL}=true`, volume];
+}
+
+export function homeVolumesArgs(installId: string): readonly string[] {
+  return ["volume", "ls", "--filter", `label=${LABELS.install}=${installId}`, "--filter", `label=${HOME_LABEL}=true`, "--format", "{{.Name}}"];
 }
 
 export function boxVolumeName(containerName: string): string {
@@ -119,6 +150,7 @@ function dockerArgs(settings: BoxContainerSettings): readonly string[] {
   return [
     ...(settings.privileged ? ["--privileged", ...given("BBBOX_DOCKERD", "1")] : []),
     ...(settings.dockerVolume ? ["--volume", `${settings.dockerVolume}:${DOCKER_DATA}`] : []),
+    ...(settings.homeVolume ? ["--volume", `${settings.homeVolume}:${HOME_FOLDER}`] : []),
   ];
 }
 

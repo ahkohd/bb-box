@@ -616,6 +616,7 @@ export interface ReleaseHooks {
   /** How long a named step took, in milliseconds. */
   timing(step: string, ms: number): void;
   readonly scope?: ReleaseScope;
+  readonly home?: "keep" | "delete";
 }
 
 export type ReleaseScope = "whole-box" | "this-guest-only";
@@ -643,6 +644,26 @@ export type BackendErrorCode =
   | "unsupported"
   /** The guest no longer exists. */
   | "gone";
+
+export type RebuildRefusalCode = "no_image" | "home_in_container" | "docker_data_unnamed";
+
+export class RebuildRefusal extends Error {
+  readonly code: RebuildRefusalCode;
+  readonly agentMessage: string;
+  constructor(code: RebuildRefusalCode, message: string, agentMessage: string) {
+    super(message);
+    this.name = "RebuildRefusal";
+    this.code = code;
+    this.agentMessage = agentMessage;
+  }
+}
+
+export interface Rebuilt {
+  readonly guest: Guest;
+  readonly from: string | null;
+  readonly to: string;
+  readonly home: boolean;
+}
 
 export class BackendError extends Error {
   readonly code: BackendErrorCode;
@@ -971,6 +992,7 @@ export interface Backend {
   copyState?(copy: Guest, signal?: AbortSignal): Promise<CopyState>;
   deleteCopy?(copy: Guest, signal?: AbortSignal): Promise<void>;
   adoptCopy?(copy: Guest, box: BoxIdentity, identity: GuestIdentity, hooks: CopyHooks, signal?: AbortSignal): Promise<Guest>;
+  rebuild?(guest: Guest, box: BoxIdentity, signal?: AbortSignal): Promise<Rebuilt>;
   adoptSnapshot?(ref: SnapshotRef, box: BoxIdentity, identity: GuestIdentity, hooks: CopyHooks, signal?: AbortSignal): Promise<Guest>;
   snapshotBill?(signal?: AbortSignal): Promise<SnapshotBill>;
   retireGuest?(guest: Guest, box: BoxIdentity, signal?: AbortSignal): Promise<Guest>;
@@ -1356,6 +1378,7 @@ export interface ImageBuild {
   readonly record: ImageRecord | null;
   /** Whether boxes start from it now: a standard image in the configuration. */
   readonly current: boolean;
+  readonly builtElsewhere?: boolean;
 }
 
 export const ALREADY_REMOVED = "already removed";

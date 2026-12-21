@@ -175,6 +175,7 @@ for target in "${targets[@]}"; do
     desktop) image=bbbox/linux-desktop:$version$suffix ;;
     desktop-wayland) image=bbbox/linux-desktop-wayland:$version ;;
   esac
+  built_as=$image
   image=${tag:-$image}
   # The guest scripts install the tools built for the image's architecture.
   build=(docker build --platform "$platform" --target "$target" --build-arg BB_URL="$bb_url"
@@ -188,6 +189,6 @@ for target in "${targets[@]}"; do
   record=$(cat "$record_dir/image.json") || { rm -rf "$record_dir"; exit 1; }
   rm -rf "$record_dir"
   [ "${record:0:1}" = "{" ] && [[ $record != *$'\n'* ]] || { echo "$image: /usr/share/bb-box/image.json is not one JSON object" >&2; exit 1; }
-  "${build[@]}" --quiet --label "bbbox.image-record=$record" "$here/.." >/dev/null
+  "${build[@]}" --quiet --label "bbbox.image-record=$record" --label "bbbox.built-as=$built_as" "$here/.." >/dev/null
   echo "built $image"
 done

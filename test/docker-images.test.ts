@@ -406,7 +406,7 @@ test("build.sh labels each image with its own record, adds no bbbox.image label,
   assert.deepEqual(built.prunes, []);
   assert.equal(built.labelled.length, 2);
   for (const [i, target] of ["linux", "desktop"].entries()) {
-    assert.equal(built.labelled[i], `${built.builds[i]!.replace(/ \S+$/, "")} --quiet --label bbbox.image-record=${record} ${built.builds[i]!.split(" ").at(-1)}`, target);
+    assert.equal(built.labelled[i], `${built.builds[i]!.replace(/ \S+$/, "")} --quiet --label bbbox.image-record=${record} --label bbbox.built-as=${["bbbox/linux:1", "bbbox/linux-desktop:1"][i]} ${built.builds[i]!.split(" ").at(-1)}`, target);
     assert.equal(built.labelled[i]!.includes("bbbox.image="), false, target);
   }
 

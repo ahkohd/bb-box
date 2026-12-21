@@ -28,6 +28,8 @@ import { encoderKey, encoderKeyParts, type EncoderPlace } from "./encoder-ledger
 import { chooseModel, parseBoxDevice, parseDeviceOffer } from "./device-parse.ts";
 import {
   BackendError,
+  RebuildRefusal,
+  type Rebuilt,
   agentMessageOf,
   type AcquireHooks,
   type Backend,
@@ -259,6 +261,7 @@ export interface BoxRecord {
   readonly createdAt: number;
   readonly readyAt: number | null;
   readonly releaseRequestedAt: number | null;
+  readonly deleteHome?: boolean;
   /** When a real backend began resetting the machine, during release. */
   readonly resetAt: number | null;
   /**
@@ -943,6 +946,9 @@ export type BoxErrorCode =
   | "no_capacity"
   | "not_ready"
   | "unsupported"
+  | "no_image"
+  | "home_in_container"
+  | "docker_data_unnamed"
   | "backend_off"
   | "released"
   | "unreachable"
@@ -986,6 +992,14 @@ export class BoxError extends Error {
 }
 
 export class ReleaseWaits extends BoxError {}
+
+export interface Rebuild {
+  readonly box: BoxRecord;
+  readonly from: string | null;
+  readonly to: string;
+  readonly home: boolean;
+  readonly started: boolean;
+}
 
 export class ChangedHands extends BoxError {
   readonly from: Holding;
@@ -3591,20 +3605,21 @@ export class Boxes {
    * sweep then tries again. A spare released this way is replaced then, not
    * at the next sweep (#129). `why` says who asked, for the log.
    */
-  async release(threadId: string, ref: string, why: string, who?: Actor): Promise<BoxRecord | null> {
+  async release(threadId: string, ref: string, why: string, who?: Actor, options: { readonly deleteHome?: boolean } = {}): Promise<BoxRecord | null> {
     const box = await this.get(threadId, ref);
-    const left = await this.#release(box, why, who);
+    const left = await this.#release(box, why, who, RELEASE_GUEST, options.deleteHome === true);
     if (box.threadId === SPARES) void this.keepSpares();
     return left;
   }
 
   /** Every release starts here, and logs why: who asked, or what bb-box needed. */
-  async #release(box: BoxRecord, why: string, who: Actor = byBbBox(why), check: GuestCheck = RELEASE_GUEST): Promise<BoxRecord | null> {
+  async #release(box: BoxRecord, why: string, who: Actor = byBbBox(why), check: GuestCheck = RELEASE_GUEST, deleteHome = false): Promise<BoxRecord | null> {
     const marked = await this.update(box, (current) =>
       stillDue(current, check)
         ? {
             state: "releasing",
             releaseRequestedAt: current.releaseRequestedAt ?? this.#now(),
+            ...(deleteHome ? { deleteHome: true } : {}),
           }
         : {},
     );
@@ -3703,6 +3718,7 @@ export class Boxes {
           timings[`release.${step}`] = ms;
         },
         scope: "whole-box",
+        home: box.threadId === OPERATOR && box.deleteHome !== true ? "keep" : "delete",
       };
       try {
         const { guest } = await this.#stamped(box);
@@ -3953,6 +3969,70 @@ export class Boxes {
   async start(threadId: string, ref: string, signal?: AbortSignal, who: Actor = UNKNOWN_ACTOR): Promise<BoxRecord> {
     const box = await this.get(threadId, ref);
     return this.#chain(box.id, () => this.#start(box, signal, false, who));
+  }
+
+  async rebuild(threadId: string, ref: string, who: Actor = UNKNOWN_ACTOR, signal?: AbortSignal): Promise<Rebuild> {
+    const box = await this.get(threadId, ref);
+    return this.#chain(box.id, () => this.#rebuild(box, signal, who));
+  }
+
+  async #rebuild(box: BoxRecord, signal: AbortSignal | undefined, who: Actor): Promise<Rebuild> {
+    const backend = this.#deps.backends.get(box.backend);
+    if (!backend?.rebuild) throw new BoxError("unsupported", `Box ${box.name}'s backend, ${box.backendLabel}, cannot rebuild a box.`, `Box ${box.name}'s backend, ${box.backendLabel}, has no rebuild.`);
+    let current = await this.#stamped(await this.#stillHeld(box), signal);
+    const wasRunning = current.state === "ready";
+    if (!wasRunning) this.#require(current, "stopped");
+    else current = await this.#stop(current, signal, who);
+    const size = current.guest!.size ?? current.size;
+    if (!size) throw new BoxError("not_ready", `${PRODUCT} does not know box ${box.name}'s size.`);
+    let done: Rebuilt;
+    try {
+      done = await backend.rebuild(current.guest!, identity(current, size), signal);
+    } catch (error) {
+      if (wasRunning) await this.#start(current, signal, false, who).catch((cause) => this.#deps.logError("starting a box whose rebuild did not happen", cause));
+      if (error instanceof RebuildRefusal) throw new BoxError(error.code, error.message, error.agentMessage);
+      throw error;
+    }
+    const facts = current.guest!.facts;
+    const moved = (await this.update(current, () => ({ guest: { ...done.guest, ...(facts ? { facts } : {}) } }))) ?? current;
+    const marks = moved.identityMarkedAt != null;
+    let after = moved;
+    if (wasRunning || marks) {
+      try {
+        after = await this.#start(moved, signal, false, who);
+      } catch (error) {
+        if (signal?.aborted || !done.from || done.from === done.to) throw error;
+        throw await this.#backOnOldImage(moved, size, done.from, backend, error, signal, who, wasRunning);
+      }
+      await this.#markIdentity(after, after.guest!, backend, {}, AbortSignal.timeout(MARKER_WRITE_MS * 2));
+      if (!wasRunning) after = await this.#stop((await this.#read(after.threadId, after.id)) ?? after, signal, who);
+    }
+    return { box: (await this.#read(after.threadId, after.id)) ?? after, from: done.from, to: done.to, home: done.home, started: !wasRunning && marks };
+  }
+
+  async #backOnOldImage(box: BoxRecord, size: MachineSize, oldImage: string, backend: Backend, startError: unknown, signal: AbortSignal | undefined, who: Actor, wasRunning: boolean): Promise<BoxError> {
+    const why = describeError(startError, "Starting the box");
+    const failed = (await this.#read(box.threadId, box.id)) ?? box;
+    let again: Rebuilt;
+    try {
+      again = await backend.rebuild!(failed.guest!, { ...identity(failed, size), from: oldImage }, signal);
+    } catch (error) {
+      const left = `Box ${box.name} did not start on its new image (${why}), and ${PRODUCT} could not make its container again from the old image: ${describeError(error, "Rebuilding the box")}`;
+      return new BoxError("failed", left, left);
+    }
+    const facts = failed.guest!.facts;
+    const back = (await this.update(failed, () => ({ guest: { ...again.guest, ...(facts ? { facts } : {}) } }))) ?? failed;
+    const stopped = (await this.#move(back, "stopped")) ?? back;
+    try {
+      const started = await this.#start(stopped, signal, false, who);
+      await this.#markIdentity(started, started.guest!, backend, {}, AbortSignal.timeout(MARKER_WRITE_MS * 2));
+      if (!wasRunning) await this.#stop((await this.#read(started.threadId, started.id)) ?? started, signal, who);
+    } catch (error) {
+      const left = `Box ${box.name} did not start on its new image (${why}), and did not start on its old image either: ${describeError(error, "Starting the box")}`;
+      return new BoxError("failed", left, left);
+    }
+    const words = `Box ${box.name} did not start on its new image (${why}). It is running on its old image again, with its home intact.`;
+    return new BoxError("failed", words, words);
   }
 
   /** start(), in the box's chain. */
