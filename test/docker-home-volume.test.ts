@@ -10,8 +10,9 @@ import { createArgs, homeVolumeName, type BoxContainerSettings } from "../src/ba
 import { parseDockerPart } from "../src/backends/docker/config.ts";
 import { HOME_VOLUME_REFUSAL } from "../src/backends/docker/snapshots.ts";
 import type { AcquireHooks, BoxIdentity, FieldValue, ReleaseHooks } from "../src/backends/types.ts";
-import { BoxError, OPERATOR, SPARES, type BoxesDeps } from "../src/core/boxes.ts";
+import { BoxError, OPERATOR, SPARES, identity, type BoxRecord, type BoxesDeps } from "../src/core/boxes.ts";
 import { BY_COMMAND } from "../src/core/box-log.ts";
+import type { RunResult } from "../src/transports/types.ts";
 import { dockerConfig, fakeDockerHost, type FakeDockerHost } from "./fake-docker.ts";
 import { testContext } from "./helpers.ts";
 import { COMMAND, THREAD, readyBox, rejection, standing, world, type World } from "./snapshot-world.ts";
@@ -25,6 +26,7 @@ const release = (home?: "keep" | "delete"): ReleaseHooks => ({ resetting: async 
 const signal = () => AbortSignal.timeout(30_000);
 const ON = { "home-volume": true };
 const CUSTOM = "example.com/worker:1";
+const ATTEMPT = "00000000-0000-4000-8000-000000000001";
 
 type Volumes = Record<string, { Labels: Record<string, string> | null }>;
 
@@ -40,8 +42,8 @@ function backendOn(fake: FakeDockerHost, fields: Record<string, FieldValue> = ON
   return new DockerBackend(dockerConfig(fields), testContext(), { binary: fake.binary, readyTimeoutMs: 2_000 });
 }
 
-function worldOn(fake: FakeDockerHost, fields: Record<string, FieldValue> = ON, images?: Pick<BoxesDeps, "image" | "baked">): World {
-  return world({ markersOn: false, ...(images ? { images } : {}), backend: (storage) => new DockerBackend(dockerConfig(fields), testContext(storage, "test", { id: "fake" }), { binary: fake.binary, readyTimeoutMs: 2_000 }) as never });
+function worldOn(fake: FakeDockerHost, fields: Record<string, FieldValue> = ON, boxDeps?: Pick<BoxesDeps, "image" | "baked" | "reconnect">): World {
+  return world({ markersOn: false, boxDeps, backend: (storage) => new DockerBackend(dockerConfig(fields), testContext(storage, "test", { id: "fake" }), { binary: fake.binary, readyTimeoutMs: 2_000 }) as never });
 }
 
 async function machine(state: World) {
@@ -49,6 +51,10 @@ async function machine(state: World) {
   const settled = await state.boxes.settled(box);
   assert.equal(settled?.state, "ready", settled?.error ?? "");
   return settled!;
+}
+
+function rebuildRequest(box: BoxRecord) {
+  return { ...identity(box, box.guest!.size ?? box.size!), attempt: ATTEMPT };
 }
 
 function newBuild(fake: FakeDockerHost, image: string, id: string): void {
@@ -224,7 +230,10 @@ test("a rebuild makes the container again on the new image, keeping its ref, lab
   assert.notEqual(after.Id, before.Id);
   assert.equal(after.Image, "sha256:new-build");
   assert.equal(after.State.Status, "running");
-  assert.deepEqual(after.Config.Labels, before.Config.Labels);
+  const { "bbbox.rebuild-attempt": attempt, "bbbox.rebuild-from": original, ...labels } = after.Config.Labels;
+  assert.ok(attempt);
+  assert.equal(original, before.Id);
+  assert.deepEqual(labels, before.Config.Labels);
   assert.deepEqual([after.HostConfig.NanoCpus, after.HostConfig.Memory], [before.HostConfig.NanoCpus, before.HostConfig.Memory]);
   assert.equal(homeMount(fake, ref)?.Name, homeVolumeName(box.id));
   assert.equal(readFileSync(join(homeOf(fake, ref), "signed-in"), "utf8"), "token");
@@ -254,13 +263,15 @@ async function rebuildKeepingTheMachine(stopped: boolean) {
   return { fake, state, box, ref, marker, machine, done };
 }
 
-test("a rebuild onto an image that does not start puts the old image back, started, with its home and marker, and says so", async () => {
+test("a rebuild onto an image that does not start restarts the original container with its writable layer, home and marker", async () => {
   const fake = fakeDockerHost();
   const state = markersOn(fake);
   const box = await readyBox(state);
   const ref = box.guest!.ref;
   const before = fake.inspect(ref);
   writeFileSync(join(homeOf(fake, ref), "mine"), "kept");
+  const localFile = join(fake.root, "containers", ref, "etc", "installed-by-apt");
+  writeFileSync(localFile, "kept");
   newBuild(fake, "bbbox/linux:1", "sha256:broken");
   fake.set({ failStartImage: "^sha256:broken$" });
 
@@ -270,10 +281,12 @@ test("a rebuild onto an image that does not start puts the old image back, start
   assert.match(refused.message, /did not start on its new image/);
   assert.match(refused.message, /running on its old image again/);
   const after = fake.inspect(ref);
+  assert.equal(after.Id, before.Id);
   assert.equal(after.Image, before.Image);
   assert.equal(after.State.Status, "running");
   assert.equal(homeMount(fake, ref)?.Name, homeVolumeName(box.id));
   assert.equal(readFileSync(join(homeOf(fake, ref), "mine"), "utf8"), "kept");
+  assert.equal(readFileSync(localFile, "utf8"), "kept");
   assert.ok(existsSync(join(fake.identityRoot(ref), "etc/bb-box/identity")), "the old image's container has a marker again");
   assert.equal((await state.boxes.get(THREAD, box.id)).state, "ready");
   assert.deepEqual(fake.containers(), [ref]);
@@ -371,7 +384,9 @@ test("a rebuild of a box migrated by hand, whose container has none, mounts the 
   writeFileSync(join(homeOf(fake, guest.ref), "mine"), "kept");
   const name = homeVolumeName(BOX.boxId);
   execFileSync(fake.binary, ["volume", "create", "--label", "bbbox.install=test", "--label", `bbbox.box=${BOX.boxId}`, "--label", "bbbox.home=true", name]);
+  await backend.stop(guest, signal());
   const rebuilt = await backend.rebuild(guest, BOX, signal());
+  await backend.endRebuild(rebuilt.guest, BOX, "keep", signal());
   assert.equal(rebuilt.home, true);
   assert.equal(homeMount(fake, guest.ref)?.Name, name);
 });
@@ -380,7 +395,10 @@ test("a rebuild with the field off keeps mounting a home volume the container ha
   const fake = fakeDockerHost();
   const guest = await backendOn(fake).acquire(BOX, null, hooks, signal());
   writeFileSync(join(homeOf(fake, guest.ref), "mine"), "kept");
-  const rebuilt = await backendOn(fake, {}).rebuild(guest, BOX, signal());
+  const backend = backendOn(fake, {});
+  await backend.stop(guest, signal());
+  const rebuilt = await backend.rebuild(guest, BOX, signal());
+  await backend.endRebuild(rebuilt.guest, BOX, "keep", signal());
   assert.equal(rebuilt.home, true);
   assert.equal(readFileSync(join(homeOf(fake, guest.ref), "mine"), "utf8"), "kept");
 });
@@ -392,13 +410,14 @@ test("a rebuild makes the container again when it was lost before, and puts the 
   writeFileSync(join(homeOf(fake, guest.ref), "mine"), "kept");
   execFileSync(fake.binary, ["container", "rm", "--force", guest.ref]);
   const rebuilt = await backend.rebuild(guest, BOX, signal());
+  const replacement = await backend.endRebuild(rebuilt.guest, BOX, "keep", signal());
   assert.equal(rebuilt.from, null);
   assert.equal(readFileSync(join(homeOf(fake, guest.ref), "mine"), "utf8"), "kept");
 
   const before = fake.inspect(guest.ref).Image;
   fake.set({ failCreateMatching: "^bbbox/linux:1$" });
   newBuild(fake, "bbbox/linux:1", "sha256:broken");
-  await assert.rejects(backend.rebuild(guest, BOX, signal()));
+  await assert.rejects(backend.rebuild(replacement, BOX, signal()));
   assert.equal(fake.inspect(guest.ref).Image, before);
   assert.equal(homeMount(fake, guest.ref)?.Name, homeVolumeName(BOX.boxId));
 });
@@ -414,6 +433,28 @@ test("a rebuild whose new container cannot be made gives the old container its n
   assert.deepEqual(fake.containers(), [guest.ref]);
   assert.ok(`${guest.ref}-docker` in volumes(fake));
   assert.ok(homeVolumeName(BOX.boxId) in volumes(fake));
+});
+
+test("a replacement that cannot be inspected leaves the original container and frees the rebuild reservation", async () => {
+  const fake = fakeDockerHost();
+  const backend = backendOn(fake);
+  const guest = await backend.acquire(BOX, null, hooks, signal());
+  await backend.stop(guest, signal());
+  const before = fake.inspect(guest.ref);
+  const limits = (await backend.capacity(BOX.kind, BOX.size, [], signal())).hosts[0]?.limits;
+  assert.ok(limits?.length);
+  newBuild(fake, "bbbox/linux:1", "sha256:new-build");
+  fake.set({ failContainerInspectOnceOnImage: "sha256:new-build" });
+
+  await assert.rejects(backend.rebuild(guest, BOX, signal()), /could not inspect the new container/);
+
+  assert.deepEqual(fake.containers(), [guest.ref]);
+  assert.equal(fake.inspect(guest.ref).Id, before.Id);
+  assert.deepEqual((await backend.capacity(BOX.kind, BOX.size, [], signal())).hosts[0]?.limits, limits);
+  const rebuilt = await backend.rebuild(guest, BOX, signal());
+  await backend.endRebuild(rebuilt.guest, BOX, "keep", signal());
+  assert.equal(fake.inspect(guest.ref).Image, "sha256:new-build");
+  assert.deepEqual(fake.containers(), [guest.ref]);
 });
 
 test("a running box whose rebuild could not make its new container runs again on its old one", async () => {
@@ -444,19 +485,217 @@ test("a container parked by a rebuild that was cut short keeps the box's volumes
   assert.deepEqual(fake.containers(), [guest.ref]);
 });
 
-test("a rebuild removes a container a cut-short rebuild left parked once the box has a new one, and a release removes a parked one with the box", async () => {
+test("power and start preserve the live container when an older container was left parked", async () => {
   const fake = fakeDockerHost();
   const backend = backendOn(fake);
   const guest = await backend.acquire(BOX, null, hooks, signal());
   await backend.stop(guest, signal());
-  execFileSync(fake.binary, ["container", "rename", guest.ref, `${guest.ref}-rebuilding`]);
-  await backend.rebuild(guest, BOX, signal());
-  execFileSync(fake.binary, ["container", "create", "--name", `${guest.ref}-rebuilding`, "--label", "bbbox.backend=docker", "--label", "bbbox.install=test", "--label", `bbbox.box=${BOX.boxId}`, "--cpus", "2", "--memory", "4096m", "--network", "bbbox", "bbbox/linux:1"]);
-  await backend.rebuild(guest, BOX, signal());
+  const ref = guest.ref;
+  const parked = `${ref}-rebuilding`;
+  const old = fake.inspect(ref).Id;
+  newBuild(fake, "bbbox/linux:1", "sha256:new-build");
+  execFileSync(fake.binary, ["container", "rename", ref, parked]);
+  execFileSync(fake.binary, ["container", "create", "--name", ref, "--label", "bbbox.backend=docker", "--label", "bbbox.install=test", "--label", `bbbox.box=${BOX.boxId}`, "--cpus", "2", "--memory", "4096m", "--network", "bbbox", "bbbox/linux:1"]);
+  execFileSync(fake.binary, ["container", "start", ref]);
+  const live = fake.inspect(ref).Id;
+  const localFile = join(fake.root, "containers", ref, "etc", "local-settings");
+  writeFileSync(localFile, "kept");
+
+  const resumed = backendOn(fake);
+  const legacyGuest = { ...guest, data: { box: BOX.boxId } };
+  await resumed.maintain(signal());
+  assert.deepEqual(fake.containers(), [ref, parked]);
+  assert.ok(`${ref}-docker` in volumes(fake));
+  assert.ok(homeVolumeName(BOX.boxId) in volumes(fake));
+  assert.equal(await resumed.power(legacyGuest, signal()), "running");
+  assert.deepEqual((await resumed.held(signal())).map((held) => held.ref), [ref]);
+  await resumed.start(legacyGuest, signal());
+  assert.equal(fake.inspect(ref).Id, live);
+  assert.equal(readFileSync(localFile, "utf8"), "kept");
+  assert.equal(fake.inspect(parked).Id, old);
+  assert.deepEqual(fake.containers(), [ref, parked]);
+});
+
+test("a transport captured before rebuild cannot run commands in the staged replacement", async () => {
+  const fake = fakeDockerHost();
+  const backend = backendOn(fake);
+  const guest = await backend.acquire(BOX, null, hooks, signal());
+  const legacyGuest = { ...guest, data: { box: BOX.boxId } };
+  const captured = (await backend.transports(legacyGuest, BOX.kind)).command!;
+  await backend.stop(guest, signal());
+  newBuild(fake, "bbbox/linux:1", "sha256:new-build");
+  const rebuilt = await backend.rebuild(guest, BOX, signal());
+  await backend.start(rebuilt.guest, signal());
+
+  await assert.rejects(captured.run('echo stale > "$HOME/stale-command"'));
+  await assert.rejects(backend.transports(guest, BOX.kind));
+  await assert.rejects(backend.transports(legacyGuest, BOX.kind));
+  assert.equal(existsSync(join(homeOf(fake, guest.ref), "stale-command")), false);
+  const staged = (await backend.transports(rebuilt.guest, BOX.kind)).command!;
+  assert.equal((await staged.run("echo staged")).stdout, "staged\n");
+  await backend.endRebuild(rebuilt.guest, BOX, "keep", signal());
+  await assert.rejects(captured.run('echo stale > "$HOME/stale-command"'));
+});
+
+test("the sweep keeps a checked replacement after a rebuild is interrupted before it can keep it", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const box = await readyBox(state);
+  const ref = box.guest!.ref;
+  const parked = `${ref}-rebuilding`;
+  const original = fake.inspect(ref).Id;
+  newBuild(fake, "bbbox/linux:1", "sha256:new-build");
+  const backend = state.backend as unknown as DockerBackend;
+  backend.endRebuild = async () => {
+    throw new Error("could not keep the replacement");
+  };
+
+  await assert.rejects(state.boxes.rebuild(THREAD, box.id, BY_COMMAND), /could not keep the replacement/);
+  const replacement = fake.inspect(ref);
+  assert.equal(replacement.Image, "sha256:new-build");
+  assert.equal(fake.inspect(parked).Id, original);
+  assert.equal((await state.boxes.get(THREAD, box.id)).state, "starting");
+
+  await state.restart();
+  await state.boxes.sweep();
+
+  assert.equal((await state.boxes.get(THREAD, box.id)).state, "ready");
+  assert.equal(fake.inspect(ref).Id, replacement.Id);
+  assert.deepEqual(fake.containers(), [ref]);
+});
+
+test("the sweep retries an unchecked rebuild whose first rollback could not reach Docker", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const box = await readyBox(state);
+  const ref = box.guest!.ref;
+  const parked = `${ref}-rebuilding`;
+  const original = fake.inspect(ref).Id;
+  const localFile = join(fake.root, "containers", ref, "etc", "local-settings");
+  writeFileSync(localFile, "kept");
+  newBuild(fake, "bbbox/linux:1", "sha256:broken");
+  fake.set({ failStartImage: "^sha256:broken$" });
+  const backend = state.backend as unknown as DockerBackend;
+  const end = backend.endRebuild?.bind(backend);
+  backend.endRebuild = async (guest, request, outcome, stops) => {
+    if (outcome === "undo") throw new Error("Docker did not answer the rollback");
+    return end!(guest, request, outcome, stops);
+  };
+
+  await assert.rejects(state.boxes.rebuild(THREAD, box.id, BY_COMMAND), /Docker did not answer the rollback/);
+  const interrupted = await state.boxes.get(THREAD, box.id);
+  assert.equal(interrupted.state, "starting");
+  assert.equal(interrupted.rebuilding?.phase, "checking");
+  assert.deepEqual(fake.containers(), [ref, parked]);
+
+  await state.restart();
+  await state.boxes.sweep();
+
+  const recovered = await state.boxes.get(THREAD, box.id);
+  assert.equal(recovered.state, "ready");
+  assert.equal(recovered.rebuilding, null);
+  assert.equal(fake.inspect(ref).Id, original);
+  assert.equal(readFileSync(localFile, "utf8"), "kept");
+  assert.deepEqual(fake.containers(), [ref]);
+});
+
+test("the sweep restarts a running box whose rebuild was interrupted after stopping it", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const box = await readyBox(state);
+  const ref = box.guest!.ref;
+  const original = fake.inspect(ref).Id;
+  await state.boxes.update(box, () => ({
+    state: "stopping",
+    rebuilding: { phase: "checking", request: rebuildRequest(box), wasRunning: true },
+  }));
+  const backend = state.backend as unknown as DockerBackend;
+  await backend.stop(box.guest!, signal());
+
+  await state.restart();
+  await state.boxes.sweep();
+
+  const recovered = await state.boxes.get(THREAD, box.id);
+  assert.equal(recovered.state, "ready");
+  assert.equal(recovered.rebuilding, null);
+  assert.equal(fake.inspect(ref).Id, original);
+  assert.equal(fake.inspect(ref).State.Status, "running");
+});
+
+test("the sweep removes an unchecked replacement made before its guest was recorded when the original is gone", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const box = await readyBox(state);
+  const guest = box.guest!;
+  execFileSync(fake.binary, ["container", "rm", "--force", guest.ref]);
+  newBuild(fake, "bbbox/linux:1", "sha256:new-build");
+  const request = rebuildRequest(box);
+  await state.boxes.update(box, () => ({
+    state: "starting",
+    rebuilding: { phase: "checking", request, wasRunning: true },
+  }));
+  const backend = state.backend as unknown as DockerBackend;
+  await backend.rebuild(guest, request, signal());
   assert.deepEqual(fake.containers(), [guest.ref]);
-  execFileSync(fake.binary, ["container", "create", "--name", `${guest.ref}-rebuilding`, "--label", "bbbox.backend=docker", "--label", "bbbox.install=test", "--label", `bbbox.box=${BOX.boxId}`, "--cpus", "2", "--memory", "4096m", "--network", "bbbox", "bbbox/linux:1"]);
-  await backend.release(guest, release(), signal());
+
+  await state.restart();
+  await state.boxes.sweep();
+
+  const recovered = await state.boxes.get(THREAD, box.id);
+  assert.equal(recovered.state, "failed");
+  assert.equal(recovered.rebuilding, null);
   assert.deepEqual(fake.containers(), []);
+});
+
+test("rebuild recovery leaves a live container from a different attempt alone", async () => {
+  const fake = fakeDockerHost();
+  const backend = backendOn(fake);
+  const guest = await backend.acquire(BOX, null, hooks, signal());
+  const ref = guest.ref;
+  await backend.stop(guest, signal());
+  await backend.rebuild(guest, { ...BOX, attempt: ATTEMPT }, signal());
+  const live = fake.inspect(ref).Id;
+  const parked = `${ref}-rebuilding`;
+  const original = fake.inspect(parked).Id;
+
+  const otherAttempt = { ...BOX, attempt: "00000000-0000-4000-8000-000000000002" };
+  await assert.rejects(backendOn(fake).recoverRebuild(guest, otherAttempt, signal()), /does not match this rebuild/);
+
+  assert.deepEqual(fake.containers(), [ref, parked]);
+  assert.equal(fake.inspect(ref).Id, live);
+  assert.equal(fake.inspect(parked).Id, original);
+});
+
+test("a rebuild refuses an existing pair, and a release removes both containers", async () => {
+  const fake = fakeDockerHost();
+  const backend = backendOn(fake);
+  const guest = await backend.acquire(BOX, null, hooks, signal());
+  await backend.stop(guest, signal());
+  const parked = `${guest.ref}-rebuilding`;
+  await backend.rebuild(guest, BOX, signal());
+  assert.deepEqual(fake.containers(), [guest.ref, parked]);
+
+  const resumed = backendOn(fake);
+  const original = fake.inspect(parked).Id;
+  const replacement = fake.inspect(guest.ref).Id;
+  await assert.rejects(resumed.rebuild(guest, BOX, signal()), /already has a parked container/);
+  assert.equal(fake.inspect(parked).Id, original);
+  assert.equal(fake.inspect(guest.ref).Id, replacement);
+  assert.deepEqual(fake.containers(), [guest.ref, parked]);
+  await resumed.release(guest, release(), signal());
+  assert.deepEqual(fake.containers(), []);
+});
+
+test("releasing a box leaves a parked container labelled for another install", async () => {
+  const fake = fakeDockerHost();
+  const backend = backendOn(fake);
+  const guest = await backend.acquire(BOX, null, hooks, signal());
+  const parked = `${guest.ref}-rebuilding`;
+  execFileSync(fake.binary, ["container", "create", "--name", parked, "--label", "bbbox.backend=docker", "--label", "bbbox.install=other", "--label", `bbbox.box=${BOX.boxId}`, "--cpus", "2", "--memory", "4096m", "--network", "bbbox", "bbbox/linux:1"]);
+  const foreign = fake.inspect(parked).Id;
+  await backend.release(guest, release(), signal());
+  assert.deepEqual(fake.containers(), [parked]);
+  assert.equal(fake.inspect(parked).Id, foreign);
 });
 
 test("a rebuild refuses, before it changes anything, a box whose home is in its container while a volume of its home's name is not its", async () => {
@@ -499,14 +738,15 @@ test("a rebuild forgets what the old container's image had for video and the poi
     writeFileSync(join(helpers, helper), "#!/bin/sh\n");
     chmodSync(join(helpers, helper), 0o755);
   }
-  const offered = async () => {
-    const displays = (await backend.transports(guest, kind)).displays;
+  const offered = async (target: typeof guest) => {
+    const displays = (await backend.transports(target, kind)).displays;
     return [displays.map((display) => display.protocol), displays[0]!.followPointer !== undefined];
   };
-  assert.deepEqual(await offered(), [["rfb", "selkies"], true]);
+  assert.deepEqual(await offered(guest), [["rfb", "selkies"], true]);
   await backend.stop(guest, signal());
-  await backend.rebuild(guest, wayland, signal());
-  assert.deepEqual(await offered(), [["rfb"], false]);
+  const rebuilt = await backend.rebuild(guest, wayland, signal());
+  const kept = await backend.endRebuild(rebuilt.guest, wayland, "keep", signal());
+  assert.deepEqual(await offered(kept), [["rfb"], false]);
 });
 
 test("a rebuild refuses, before it changes anything, a box whose home is a volume a new container would not mount", async () => {
@@ -529,7 +769,9 @@ test("a rebuild refuses, before it changes anything, a box whose home is a volum
   execFileSync(strange.binary, ["network", "create", "bbbox"]);
   execFileSync(strange.binary, ["volume", "create", "--label", "bbbox.install=other", homeVolumeName(BOX.boxId)]);
   execFileSync(strange.binary, ["container", "create", "--name", name, "--label", "bbbox.backend=docker", "--label", "bbbox.install=test", "--label", `bbbox.box=${BOX.boxId}`, "--cpus", "2", "--memory", "4096m", "--network", "bbbox", "--volume", `${name}-docker:/var/lib/docker`, "--volume", `${homeVolumeName(BOX.boxId)}:/home/box`, "bbbox/linux:1"]);
-  await assert.rejects(strangeBackend.rebuild(guest, BOX, signal()), (error: Error & { code?: string }) => error.code === "volume_not_remounted" && /not labelled as its home/.test(error.message));
+  const [strangeGuest] = await strangeBackend.held(signal());
+  assert.ok(strangeGuest);
+  await assert.rejects(strangeBackend.rebuild(strangeGuest, BOX, signal()), (error: Error & { code?: string }) => error.code === "volume_not_remounted" && /not labelled as its home/.test(error.message));
 });
 
 test("a rebuild of a box of a project's image starts it from the image's current build, not the one it was made from", async () => {
@@ -552,21 +794,153 @@ test("a rebuild of a box of a project's image starts it from the image's current
   assert.deepEqual((await state.boxes.find(box.id))?.image, { name: "rust", state: "baked", build: "build2", from: "bbbox-image/rust:build2" });
 });
 
-test("a rebuild of a box of a project's image with no current build runs the image's script again on the standard image", async () => {
-  const fake = fakeDockerHost();
-  const image = { kinds: ["linux"], script: 'echo ran >>"$HOME/runs"\n', projects: ["prj"] };
-  const state = worldOn(fake, ON, {
-    image: (projectId, kind) => (projectId === "prj" && kind === "linux" ? { name: "rust", image } : null),
-    baked: async () => null,
-  });
+async function enrolledProjectBox(state: World) {
   const asked = await state.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux", who: BY_COMMAND });
   const box = (await state.boxes.settled(asked))!;
   assert.equal(box.state, "ready", box.error ?? "");
-  assert.equal(readFileSync(join(homeOf(fake, box.guest!.ref), "runs"), "utf8"), "ran\n");
-  await state.boxes.rebuild(THREAD, box.id, BY_COMMAND);
-  assert.equal(fake.inspect(box.guest!.ref).Config.Image, "bbbox/linux:1");
-  assert.equal(readFileSync(join(homeOf(fake, box.guest!.ref), "runs"), "utf8"), "ran\nran\n");
-  assert.equal((await state.boxes.find(box.id))?.image?.state, "done");
+  const enrolled = await state.boxes.update(box, () => ({ enrol: { state: "enrolled", hostId: "host-worker", error: null } }));
+  assert.ok(enrolled);
+  return enrolled;
+}
+
+function watchProjectCommands(state: World, during: (step: string, run: () => Promise<RunResult>) => Promise<RunResult>): void {
+  const transports = state.backend.transports.bind(state.backend);
+  state.backend.transports = async (guest, kind) => {
+    const found = await transports(guest, kind);
+    const command = found.command!;
+    const run = command.run.bind(command);
+    command.run = (script, options) => {
+      const step = script.match(/\/(setup|check)\.sh"/)?.[1];
+      return step ? during(step, () => run(script, options)) : run(script, options);
+    };
+    return found;
+  };
+}
+
+for (const failure of ["failed setup", "failed check", "a missing image definition", "cancellation during the check"] as const) {
+  test(`a rebuild restores the original container and its project setup after ${failure}`, async () => {
+    const fake = fakeDockerHost();
+    const image = {
+      kinds: ["linux"],
+      script: 'echo original > "${BBBOX_IDENTITY_ROOT%/identity}/etc/project-tool"\n',
+      check: 'test -s "${BBBOX_IDENTITY_ROOT%/identity}/etc/project-tool"\n',
+      projects: ["prj"],
+    };
+    let hasImage = true;
+    const abort = new AbortController();
+    const reconnected: string[] = [];
+    const state = worldOn(fake, ON, {
+      image: (projectId, kind) => (hasImage && projectId === "prj" && kind === "linux" ? { name: "rust", image } : null),
+      baked: async () => null,
+      reconnect: async (box) => {
+        reconnected.push(fake.inspect(box.guest!.ref).Id);
+      },
+    });
+    const box = await enrolledProjectBox(state);
+    const ref = box.guest!.ref;
+    const before = fake.inspect(ref);
+    const layer = join(fake.root, "containers", ref, "etc");
+    const tool = join(layer, "project-tool");
+    const localFile = join(layer, "local-settings");
+    assert.equal(box.image?.state, "done");
+    assert.equal(readFileSync(tool, "utf8"), "original\n");
+    writeFileSync(localFile, "kept");
+    newBuild(fake, "bbbox/linux:1", "sha256:new-build");
+    image.script = image.script.replace("original", "replacement");
+    const failed = 'echo project command refused; exit 23\n';
+    let message = /project command refused/;
+    switch (failure) {
+      case "failed setup":
+        image.script += failed;
+        break;
+      case "failed check":
+        image.check += failed;
+        break;
+      case "a missing image definition":
+        hasImage = false;
+        message = /project image.*no longer available/;
+        break;
+      case "cancellation during the check":
+        message = /cancelled during the project check/;
+        watchProjectCommands(state, async (step, run) => {
+          if (step === "check") abort.abort(new Error("cancelled during the project check"));
+          abort.signal.throwIfAborted();
+          return run();
+        });
+        break;
+    }
+
+    await assert.rejects(state.boxes.rebuild(THREAD, box.id, BY_COMMAND, abort.signal), message);
+
+    const after = fake.inspect(ref);
+    assert.equal(after.Id, before.Id);
+    assert.equal(after.Image, before.Image);
+    assert.equal(after.State.Status, "running");
+    assert.equal(readFileSync(tool, "utf8"), "original\n");
+    assert.equal(readFileSync(localFile, "utf8"), "kept");
+    const restored = await state.boxes.get(THREAD, box.id);
+    assert.equal(restored.state, "ready");
+    assert.equal(restored.guest?.ref, ref);
+    assert.deepEqual(restored.image, box.image);
+    assert.deepEqual(restored.enrol, box.enrol);
+    assert.deepEqual(reconnected, [before.Id]);
+    assert.equal(existsSync(join(homeOf(fake, ref), ".bb-box-image")), false);
+    assert.deepEqual(fake.containers(), [ref]);
+  });
+}
+
+test("a rebuild of an unbaked project image waits for setup and check before ready, access and reconnect", async () => {
+  const fake = fakeDockerHost();
+  const image = { kinds: ["linux"], script: 'echo ran >>"$HOME/runs"\n', check: 'test -s "$HOME/runs"\n', projects: ["prj"] };
+  const order: string[] = [];
+  const state = worldOn(fake, ON, {
+    image: (projectId, kind) => (projectId === "prj" && kind === "linux" ? { name: "rust", image } : null),
+    baked: async () => null,
+    reconnect: async (box) => {
+      order.push(`reconnect ${box.state} ${box.image?.state}`);
+    },
+  });
+  const box = await enrolledProjectBox(state);
+  const ref = box.guest!.ref;
+  assert.equal(readFileSync(join(homeOf(fake, ref), "runs"), "utf8"), "ran\n");
+  newBuild(fake, "bbbox/linux:1", "sha256:new-build");
+  const backend = state.backend as unknown as DockerBackend;
+  const stop = backend.stop.bind(backend);
+  let recordedBeforeStop: BoxRecord["rebuilding"];
+  backend.stop = async (guest, stops) => {
+    recordedBeforeStop = (await state.boxes.get(THREAD, box.id)).rebuilding;
+    await stop(guest, stops);
+  };
+  const during: { step: string; ready: boolean; access: string }[] = [];
+  watchProjectCommands(state, async (step, run) => {
+    const current = await state.boxes.get(THREAD, box.id);
+    const access = await state.boxes.reach(THREAD, box.id, async () => undefined).then(
+      () => "available",
+      (error: unknown) => error instanceof BoxError ? error.code : String(error),
+    );
+    during.push({ step, ready: current.state === "ready", access });
+    const result = await run();
+    order.push(step);
+    return result;
+  });
+
+  const done = await state.boxes.rebuild(THREAD, box.id, BY_COMMAND);
+
+  assert.deepEqual(during, [
+    { step: "setup", ready: false, access: "not_ready" },
+    { step: "check", ready: false, access: "not_ready" },
+  ]);
+  assert.deepEqual(order, ["setup", "check", "reconnect ready done"]);
+  assert.ok(recordedBeforeStop?.phase === "checking");
+  assert.equal(recordedBeforeStop.wasRunning, true);
+  assert.ok(recordedBeforeStop.request.attempt);
+  assert.equal(done.box.state, "ready");
+  assert.equal(done.box.image?.state, "done");
+  assert.equal(fake.inspect(ref).Image, "sha256:new-build");
+  assert.deepEqual(fake.containers(), [ref]);
+  const { result } = await state.boxes.reach(THREAD, box.id, (command) => command.run('cat "$HOME/runs"'));
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.stdout, "ran\nran\n");
 });
 
 test("no snapshot of a box with a home volume is taken, and none is restored onto one", async () => {

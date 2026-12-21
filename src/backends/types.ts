@@ -645,6 +645,10 @@ export type BackendErrorCode =
   /** The guest no longer exists. */
   | "gone";
 
+export type RebuildOutcome = "keep" | "undo";
+
+export type RebuildRequest = BoxIdentity & { readonly attempt?: string };
+
 export type RebuildRefusalCode = "no_image" | "home_in_container" | "volume_not_remounted";
 
 export class RebuildRefusal extends Error {
@@ -992,7 +996,9 @@ export interface Backend {
   copyState?(copy: Guest, signal?: AbortSignal): Promise<CopyState>;
   deleteCopy?(copy: Guest, signal?: AbortSignal): Promise<void>;
   adoptCopy?(copy: Guest, box: BoxIdentity, identity: GuestIdentity, hooks: CopyHooks, signal?: AbortSignal): Promise<Guest>;
-  rebuild?(guest: Guest, box: BoxIdentity, signal?: AbortSignal): Promise<Rebuilt>;
+  rebuild?(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<Rebuilt>;
+  recoverRebuild?(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<Guest | null>;
+  endRebuild?(guest: Guest, box: BoxIdentity, outcome: RebuildOutcome, signal?: AbortSignal): Promise<Guest>;
   adoptSnapshot?(ref: SnapshotRef, box: BoxIdentity, identity: GuestIdentity, hooks: CopyHooks, signal?: AbortSignal): Promise<Guest>;
   snapshotBill?(signal?: AbortSignal): Promise<SnapshotBill>;
   retireGuest?(guest: Guest, box: BoxIdentity, signal?: AbortSignal): Promise<Guest>;

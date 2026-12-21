@@ -646,6 +646,11 @@ function container(command, rest) {
       const refs = rest.filter((ref, index) => !ref.startsWith("-") && (at === -1 || index !== at + 1));
       const found = refs.map((ref) => [ref, find(ref)]);
       const entries = found.filter(([, entry]) => entry).map(([, entry]) => ({ ...entry, SizeRw: host.snapshotLayerBytes ?? 4096, Mounts: host.snapshotMounts ?? (entry.HostConfig.Mounts ?? []).map((mount) => ({ Type: mount.Type, Name: mount.Name, Destination: mount.Target, RW: !mount.ReadOnly })) }));
+      const failedInspect = join(root, "image-inspect-failed");
+      if (host.failContainerInspectOnceOnImage && entries.some((entry) => entry.Image === host.failContainerInspectOnceOnImage) && !existsSync(failedInspect)) {
+        writeFileSync(failedInspect, "");
+        fail("Error response from daemon: could not inspect the new container");
+      }
       if (format) {
         const lookup = (rootValue, path, optional) => {
           let current = rootValue;

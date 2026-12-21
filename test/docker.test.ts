@@ -1264,7 +1264,7 @@ test("streams the desktop through socat under docker exec, with the box's VNC pa
   assert.deepEqual(await display!.open(signal()), {
     route: {
       type: "command",
-      argv: [fake.binary, "exec", "-i", "-u", "box", "-w", "/home/box", "-e", "SHELL=/bin/bash", "-e", "USER=box", "-e", "LOGNAME=box", "-e", "LANG=C.UTF-8", cpu.ref, "socat", "-", "TCP:127.0.0.1:5900"],
+      argv: [fake.binary, "exec", "-i", "-u", "box", "-w", "/home/box", "-e", "SHELL=/bin/bash", "-e", "USER=box", "-e", "LOGNAME=box", "-e", "LANG=C.UTF-8", fake.inspect(cpu.ref).Id, "socat", "-", "TCP:127.0.0.1:5900"],
     },
     auth: { type: "none" },
   });

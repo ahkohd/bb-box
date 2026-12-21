@@ -3,6 +3,8 @@
 Status: Proposed, 20 December 2026  
 Extends: [041](041-every-linux-box-has-docker.md), [113](113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md), [125](125-the-box-users-npm-global-packages-have-a-folder-of-their-own.md), [136](136-nested-bubblewrap-on-docker-uses-two-explicit-profiles.md)
 
+Partly superseded by [139](139-a-rebuild-keeps-the-original-until-the-replacement-is-checked.md) on when a replacement is ready and how a rebuild rolls back.
+
 ## Context
 
 A Docker box keeps everything in its container's writable layer, apart from the

@@ -27,7 +27,7 @@ bb box machines rebuild <machine>
 bb box rebuild <box> --thread <thread>
 ```
 
-The command stops the box, makes its container again from the image its kind names now, and starts it. A box of a project's image starts from that image's current build instead. When the image has no build on the backend, the box starts from the kind's image and the image's script runs again, as it does for a new box. The box keeps its name, its record, its size, its GPU card, its volumes and its BB machine, so its threads go on. It never asks a question. A box a thread is working on is refused unless you give `--force`.
+The command stops the box and makes its container again from the image its kind names now. A box of a project's image uses that image's current build instead. When the image has no build on the backend, the replacement starts from the kind's image and runs the project's setup script and any check. BB Box makes the replacement available and reconnects its BB machine only after its startup and project checks pass. A running box starts again, and a stopped box stays stopped after any setup or marker write. The box keeps its name, its record, its size, its GPU card, its volumes and its BB machine. A box a thread is working on is refused unless you give `--force`.
 
 For a script, add `--json`. A success prints:
 
@@ -46,9 +46,9 @@ For a script, add `--json`. A success prints:
 | `not_found` | No such box. |
 | `not_ready` | The box is not running or stopped. |
 | `unsupported` | The box's backend cannot rebuild. |
-| `failed` | The new image did not start. The box is back on its old image, or the message says it is not. |
+| `failed` | The rebuild failed. The message says whether BB Box put the original container back. |
 
-The command checks the image first. It then renames the old container to `<name>-rebuilding` and removes it only once the new one exists, so a rebuild that is cut short loses nothing. If the new container cannot be made, the old one gets its name back and starts again if it was running. If the new one is made but does not start, BB Box makes the container again from the old image and starts it, with its home as it was, and the command exits 1 with the code `failed`.
+The command checks the image first. It keeps the original container under `<name>-rebuilding` until the replacement passes its checks. If creation, startup, project setup or its check fails, BB Box puts the original container back with its writable layer intact. It starts again if it was running before. Both containers use the same volumes, so changes the replacement writes to a volume stay there.
 
 ## Remove a machine
 
@@ -126,4 +126,4 @@ Until step 4 the rebuild refuses with `home_in_container`, so a skipped copy los
 - It does not copy a home into a snapshot, or share one between boxes.
 - It does not reseed a home from a new image.
 - It does not reattach a kept volume to another box.
-- Not measured: rootless Docker's ownership of a new volume, and a rebuild through a BB machine. Everything else here was run on a rootful Docker host over SSH.
+- Rootless Docker kept the home volume's owners and modes through a rebuild in a virtual machine. A rebuild through a BB machine remains unmeasured. See [the results](../decisions/138-results.md).

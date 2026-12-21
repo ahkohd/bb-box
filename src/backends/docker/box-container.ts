@@ -12,6 +12,8 @@ const DOCKER_DATA = "/var/lib/docker";
 export const HOME_FOLDER = "/home/box";
 
 export const HOME_LABEL = "bbbox.home";
+export const REBUILD_ATTEMPT_LABEL = "bbbox.rebuild-attempt";
+export const REBUILD_FROM_LABEL = "bbbox.rebuild-from";
 
 export const BOX_START = "/usr/local/sbin/bb-box-start";
 
@@ -57,6 +59,7 @@ export interface BoxContainerSettings {
   readonly network: string;
   readonly firstStart: FirstStart;
   readonly fromSnapshot: string | null;
+  readonly rebuild?: { readonly attempt: string; readonly original: string | null };
 }
 
 export function shmSize(memoryMiB: number): string {
@@ -136,6 +139,10 @@ export function labelsOf(settings?: BoxContainerSettings): Record<string, string
     [LABELS.gpuCard]: placement?.gpu ? placement.card ?? "" : "",
     [LABELS.gpuPart]: placement?.gpu && placement.card ? placement.part : "",
     [LABELS.fromSnapshot]: settings?.fromSnapshot ?? "",
+    ...(settings?.rebuild ? {
+      [REBUILD_ATTEMPT_LABEL]: settings.rebuild.attempt,
+      [REBUILD_FROM_LABEL]: settings.rebuild.original ?? "",
+    } : {}),
     [LABELS.sandboxAppArmor]: settings?.codexSandbox?.apparmor ?? "",
   };
 }

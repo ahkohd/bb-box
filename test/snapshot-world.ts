@@ -26,7 +26,7 @@ export const COMMAND: Caller = { is: "command" };
 export const HOUR = 60 * 60_000;
 export const DAY = 24 * HOUR;
 
-export function world(options: { readonly identityTool?: string; readonly identityRoot?: string; readonly markersOn?: boolean; readonly forkWaitMs?: number; readonly wholeCards?: boolean; readonly backend?: (storage: BackendStorage) => Backend; readonly projectsFromBb?: boolean; readonly images?: Pick<BoxesDeps, "image" | "baked"> } = {}) {
+export function world(options: { readonly identityTool?: string; readonly identityRoot?: string; readonly markersOn?: boolean; readonly forkWaitMs?: number; readonly wholeCards?: boolean; readonly backend?: (storage: BackendStorage) => Backend; readonly projectsFromBb?: boolean; readonly boxDeps?: Pick<BoxesDeps, "image" | "baked" | "reconnect"> } = {}) {
   const root = tempDir("snapshots");
   const kv = new MemoryStorage();
   const backendStorage = scopedStorage(kv, "backend/fake/");
@@ -121,7 +121,7 @@ export function world(options: { readonly identityTool?: string; readonly identi
       snapshotsHeld: (boxId) => state.snapshots.holdsUnkept(boxId),
       unenrol: async (box) => void state.unenrolled.push(box.id),
       ...(options.forkWaitMs !== undefined ? { forkWaitMs: options.forkWaitMs } : {}),
-      ...options.images,
+      ...options.boxDeps,
       now,
     });
     state.boxes = boxes;

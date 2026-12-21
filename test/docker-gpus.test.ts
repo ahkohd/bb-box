@@ -86,7 +86,7 @@ test("071 unit 11: a shared server gets one card as a CDI device, labelled with 
   assert.ok(!env(fake, guest.ref).includes("BBBOX_GPU=1"), "BBBOX_GPU is a desktop's display switch");
   assert.equal(environmentFile(fake, guest.ref), `CUDA_VISIBLE_DEVICES="GPU-${CARD_A}"\nNVIDIA_VISIBLE_DEVICES="GPU-${CARD_A}"\n`);
   assert.deepEqual(guest.claim, { card: CARD_A, part: "shared", generation: 1, answer: "granted" });
-  assert.deepEqual(guest.data, { box: guest.data?.box, gpu: DEVICE_A, card: CARD_A, part: "shared" });
+  assert.deepEqual(guest.data, { box: guest.data?.box, containerId: made.Id, gpu: DEVICE_A, card: CARD_A, part: "shared" });
   assert.equal(fact(guest, "GPU"), "card 0, shared, NVIDIA GeForce RTX 5090, 32 GiB");
   assert.equal(fact(guest, "GPU check"), `Run nvidia-smi -i GPU-${CARD_A} to see it; every card on the host is listed`);
   assert.equal(fact(guest, "Cards"), SERVER_REACH);
@@ -962,6 +962,7 @@ test("a rebuilt GPU box's start points CUDA at its card in the new container's /
   await backend.stop(guest, signal());
   const rebuilt = await backend.rebuild(guest, box, signal());
   await backend.start(rebuilt.guest, signal());
+  await backend.endRebuild(rebuilt.guest, box, "keep", signal());
   assert.equal(environmentFile(fake, guest.ref), `CUDA_VISIBLE_DEVICES="GPU-${CARD_A}"\nNVIDIA_VISIBLE_DEVICES="GPU-${CARD_A}"\n`);
 });
 

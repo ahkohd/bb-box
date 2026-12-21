@@ -78,6 +78,8 @@ import {
   type MachineAccess,
   type PowerState,
   type ReleaseHooks,
+  type RebuildOutcome,
+  type RebuildRequest,
   RebuildRefusal,
   type Rebuilt,
   type IdentitySource,
@@ -86,7 +88,7 @@ import { sizesCheck } from "../fit.ts";
 import { endpointOf } from "../../host/relay.ts";
 import { ATTACH_PING, forwarderReason, isLocalhost, readAfterHalfClose } from "./attach.ts";
 import { DockerCli, LABELS, NO_SUCH, abortable, sshReuse, type ContainerInfo, type DockerInfo, type DockerResult } from "./cli.ts";
-import { BOX_START, boxVolumeName, containerName, createArgs, dockerVolumeCreateArgs, dockerVolumesOfArgs, HOME_LABEL, homeVolumeCreateArgs, homeVolumeName, homeVolumesArgs, hostnameOf, isParkedName, parkedName, VOLUME_OF, type FirstStart } from "./box-container.ts";
+import { BOX_START, boxVolumeName, containerName, createArgs, dockerVolumeCreateArgs, dockerVolumesOfArgs, HOME_LABEL, homeVolumeCreateArgs, homeVolumeName, homeVolumesArgs, hostnameOf, isParkedName, parkedName, REBUILD_ATTEMPT_LABEL, REBUILD_FROM_LABEL, VOLUME_OF, type BoxContainerSettings, type FirstStart } from "./box-container.ts";
 import { containerLxcfsProbeArgs, lxcfsFromContainerProbe, lxcfsFromProbe, lxcfsProbeArgs, type LxcfsOnHost } from "./lxcfs.ts";
 import { allotCpus, cpusBothAllow, cpusToPinTo, daemonCpusFromRefusal, formatCpuList, hostCpusFromProbe, movesOntoFreeCpus, resizeCpus, type CpuList } from "./cpus.ts";
 import { builtByBbBox } from "./own-image.ts";
@@ -481,6 +483,7 @@ function dataOf(container: ContainerInfo, card: string | null, part: GpuPart): R
   const gpu = container.labels[LABELS.gpu];
   const sandboxAppArmor = container.labels[LABELS.sandboxAppArmor];
   return {
+    containerId: container.id,
     ...(box ? { box } : {}),
     ...(gpu ? { gpu, part } : {}),
     ...(card ? { card } : {}),
@@ -674,6 +677,7 @@ export class DockerBackend implements Backend {
   readonly #selkies: SelkiesPresence;
   /** Whether each Wayland box's image has bb-box-cursor (060). */
   readonly #cursor: ImageFile;
+  readonly #rebuilding: Map<string, string | null>;
   readonly #cursorHelper: string;
 
   /**
@@ -709,6 +713,7 @@ export class DockerBackend implements Backend {
     this.id = context.id;
     this.#config = config;
     this.#context = context;
+    this.#rebuilding = context.shared?.(`docker.rebuilding:${context.id}`, () => new Map<string, string | null>()) ?? new Map();
     this.#options = options;
     this.#selkies = new SelkiesPresence(options.selkiesLauncher);
     this.#cursorHelper = options.cursorHelper ?? CURSOR_HELPER;
@@ -1537,8 +1542,10 @@ export class DockerBackend implements Backend {
         if (profile) await step("sandbox check", () => this.#checkBoxSandbox(container.id, profile, signal));
         const checked = await this.#cardFacts(box, container, made, placedCard, step, signal);
         if (checked.is === "facts") {
+          const claimed = guest(this.#address(container), sizeOf(container), container.labels[LABELS.sandboxAppArmor] || null);
           const ready: Guest = {
-            ...guest(this.#address(container), sizeOf(container), container.labels[LABELS.sandboxAppArmor] || null),
+            ...claimed,
+            data: { ...claimed.data, containerId: container.id },
             ...(checked.facts.length ? { facts: checked.facts } : {}),
             ...(made.card && made.part !== "none" ? { claim: claimOf(made.card, made.part, 1) } : {}),
           };
@@ -1686,16 +1693,28 @@ export class DockerBackend implements Backend {
     return guest;
   }
 
-  async rebuild(guest: Guest, box: BoxIdentity, signal?: AbortSignal): Promise<Rebuilt> {
-    const stops = signal ?? new AbortController().signal;
+  async rebuild(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<Rebuilt> {
+    const name = guest.ref;
+    if (this.#rebuilding.has(name)) throw new Error(`Box ${box.name} already has a rebuild in progress.`);
+    this.#rebuilding.set(name, null);
+    try {
+      return await this.#stageRebuild(guest, box, box.attempt ?? randomBytes(16).toString("hex"), signal ?? UNSTOPPABLE);
+    } finally {
+      if (this.#rebuilding.get(name) === null) this.#rebuilding.delete(name);
+    }
+  }
+
+  async #stageRebuild(guest: Guest, box: BoxIdentity, attempt: string, stops: AbortSignal): Promise<Rebuilt> {
     this.#kind(box.kind);
     const image = box.from ?? this.#config.images[box.kind as DockerKind];
     if (!image) throw new RebuildRefusal("no_image", `${PRODUCT} has no image set for ${box.kind} boxes on ${this.#host}.`, `No image is set for ${box.kind} boxes on ${this.#host}.`);
     const name = guest.ref;
     const parked = parkedName(name);
-    const byName = await this.#owned(name, box.boxId, stops);
-    if (byName) await this.#dropParked(name, box.boxId, stops);
-    const found = byName ?? (await this.#unpark(parked, name, box.boxId, stops));
+    const current = await this.#owned(name, box.boxId, stops);
+    const old = await this.#owned(parked, box.boxId, stops, true);
+    if (current && old) throw new Error(`Box ${box.name} already has a parked container on ${this.#host}.`);
+    const found = current ?? old;
+    if (found && guest.data?.containerId && found.id !== guest.data.containerId) throw this.#gone(guest);
     const homeName = homeVolumeName(box.boxId);
     const homeLabels = await this.#dockerVolumeLabels(homeName, stops);
     const ownHome = !!homeLabels && this.#isOwnHome(box.boxId, homeLabels);
@@ -1733,53 +1752,149 @@ export class DockerBackend implements Backend {
     }
     const made = madeOf(guest);
     const home = !!found?.homeVolume || !!homeLabels || this.#config.homeVolume;
-    const cpus = await this.#reserveRestored(box, name, made, stops);
     try {
+      const cpus = await this.#reserveRestored(box, name, made, stops);
       const lxcfs = await this.#lxcfsOnHost(stops);
-      if (found) await this.#cli.run(["container", "rename", found.id, parked], { timeoutMs: 60_000, signal: stops }).then((result) => {
-        if (result.exitCode !== 0) throw this.#cli.error("docker container rename", result);
-      });
+      stops.throwIfAborted();
+      const rebuild = { attempt, original: found?.id ?? null };
       try {
-        await this.#create(box, image, made, cpus, lxcfs, stops, { name, home });
+        if (current) await this.#cli.ok(["container", "rename", current.id, parked], { timeoutMs: 60_000 });
+        stops.throwIfAborted();
+        const placed = await this.#create(box, image, made, cpus, lxcfs, UNSTOPPABLE, { name, home, rebuild });
+        const container = await this.#owned(name, box.boxId, stops);
+        if (container?.labels[REBUILD_ATTEMPT_LABEL] !== attempt) throw new Error(`The replacement container for box ${box.name} is missing on ${this.#host}.`);
+        stops.throwIfAborted();
+        this.#rebuilding.set(name, container.id);
+        return {
+          guest: {
+            ref: name, host: this.#host, address: null, size: sizeOf(container),
+            data: { ...dataOf(container, placed.card, placed.part), rebuildFrom: found?.id ?? "", rebuildTo: container.id },
+          },
+          from: found?.imageId ?? null,
+          to: container.imageId,
+          home: !!container.homeVolume,
+        };
       } catch (error) {
-        if (found) await this.#unpark(parked, name, box.boxId, UNSTOPPABLE).catch((cause) => this.#context.logError(`putting box ${box.name}'s old container back after its rebuild failed`, cause));
+        try {
+          await this.#recoverAttempt(guest, box.boxId, attempt, UNSTOPPABLE);
+        } catch (cause) {
+          this.#context.logError(`undoing the container changes after box ${box.name}'s rebuild failed`, cause);
+        }
         throw error;
       }
-      if (found) await this.#cli.run(["container", "rm", "--force", found.id], { timeoutMs: 120_000, signal: UNSTOPPABLE }).then((result) => {
-        if (result.exitCode !== 0 && !NO_SUCH.test(result.stderr)) this.#context.logError(`removing box ${box.name}'s old container ${parked} after its rebuild`, this.#cli.error("docker container rm", result));
-      });
     } finally {
       this.#unreserve(name);
       this.#selkies.forget(name);
       this.#cursor.forget(name);
     }
-    const [container] = await this.#cli.inspect([name], stops);
-    if (!container) throw new Error(`The container ${name} went from ${this.#host} as ${PRODUCT} made it.`);
-    return {
-      guest: { ref: name, host: this.#host, address: null, size: sizeOf(container), data: dataOf(container, made.card, made.part) },
-      from: found?.imageId ?? null,
-      to: container.imageId,
-      home: !!container.homeVolume,
-    };
   }
 
-  async #dropParked(name: string, boxId: string, signal?: AbortSignal): Promise<void> {
-    const old = await this.#owned(parkedName(name), boxId, signal);
-    if (!old) return;
-    const result = await this.#cli.run(["container", "rm", "--force", old.id], { timeoutMs: 120_000, signal });
+  async recoverRebuild(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<Guest | null> {
+    const name = guest.ref;
+    if (this.#rebuilding.has(name)) throw new Error(`Box ${box.name} already has a container change in progress.`);
+    this.#rebuilding.set(name, null);
+    try {
+      return await this.#recoverAttempt(guest, box.boxId, box.attempt, signal ?? UNSTOPPABLE);
+    } finally {
+      this.#rebuilding.delete(name);
+    }
+  }
+
+  async #recoverAttempt(guest: Guest, boxId: string, attempt: string | undefined, signal: AbortSignal): Promise<Guest | null> {
+    const name = guest.ref;
+    const current = await this.#owned(name, boxId, signal, true);
+    const previousId = guest.data?.containerId;
+    if (current && (!attempt || current.labels[REBUILD_ATTEMPT_LABEL] !== attempt)) {
+      if (current.id === previousId || (!previousId && !current.labels[REBUILD_ATTEMPT_LABEL])) {
+        return this.#withContainer(guest, current);
+      }
+      throw new Error(`The container ${name} on ${this.#host} does not match this rebuild or its original container.`);
+    }
+    const originalId = current ? current.labels[REBUILD_FROM_LABEL] : previousId;
+    const old = await this.#owned(parkedName(name), boxId, signal, true);
+    signal.throwIfAborted();
+    if (current) {
+      if (originalId && old?.id !== originalId) return null;
+      await this.#dropRebuildContainer(current.id);
+      if (!originalId) return null;
+    }
+    if (!old || (originalId && old.id !== originalId)) return null;
+    return this.#withContainer(guest, await this.#returnParked(old, name));
+  }
+
+  async endRebuild(guest: Guest, box: BoxIdentity, outcome: RebuildOutcome, signal?: AbortSignal): Promise<Guest> {
+    const name = guest.ref;
+    const { rebuildFrom, rebuildTo, ...data } = guest.data ?? {};
+    if (typeof rebuildFrom !== "string" || typeof rebuildTo !== "string" || this.#boxOf(guest) !== box.boxId) {
+      throw new Error(`Box ${box.name} has no replacement container recorded for this rebuild.`);
+    }
+    const active = this.#rebuilding.get(name);
+    if (active !== undefined && active !== rebuildTo) throw new Error(`Box ${box.name} has another container change in progress.`);
+    if (outcome === "keep") signal?.throwIfAborted();
+    this.#rebuilding.set(name, null);
+    try {
+      const current = await this.#owned(name, box.boxId, outcome === "keep" ? signal : undefined, true);
+      if (outcome === "keep") {
+        if (current?.id !== rebuildTo) throw this.#gone(guest);
+        const old = await this.#owned(parkedName(name), box.boxId, signal, true);
+        signal?.throwIfAborted();
+        if (old) {
+          if (old.id !== rebuildFrom) throw new Error(`The parked container for box ${box.name} changed during its rebuild.`);
+          await this.#dropRebuildContainer(old.id);
+        }
+        return { ...guest, data };
+      }
+      if (current && current.id !== rebuildTo && current.id !== rebuildFrom) {
+        throw new Error(`The container ${name} on ${this.#host} does not match this rebuild or its original container.`);
+      }
+      if (current?.id === rebuildFrom) return this.#withContainer(guest, current);
+      if (!rebuildFrom) {
+        if (current) await this.#dropRebuildContainer(current.id);
+        return { ...guest, data };
+      }
+      const old = await this.#owned(parkedName(name), box.boxId, undefined, true);
+      if (old?.id !== rebuildFrom) throw new BackendError("gone", `Box ${box.name}'s original container is gone from ${this.#host}.`);
+      if (current) await this.#dropRebuildContainer(current.id);
+      return this.#withContainer(guest, await this.#returnParked(old, name));
+    } catch (error) {
+      if (outcome === "keep") this.#rebuilding.set(name, rebuildTo);
+      throw error;
+    } finally {
+      if (this.#rebuilding.get(name) === null) this.#rebuilding.delete(name);
+      this.#selkies.forget(name);
+      this.#cursor.forget(name);
+    }
+  }
+
+  async #dropRebuildContainer(id: string, signal?: AbortSignal): Promise<void> {
+    const result = await this.#cli.run(["container", "rm", "--force", id], { timeoutMs: 120_000, signal });
     if (result.exitCode !== 0 && !NO_SUCH.test(result.stderr)) throw this.#cli.error("docker container rm", result);
   }
 
-  async #unpark(parked: string, name: string, boxId: string, signal: AbortSignal): Promise<ContainerInfo | null> {
-    const old = await this.#owned(parked, boxId, signal);
-    if (!old) return null;
-    const left = await this.#owned(name, boxId, signal);
-    if (left) await this.#cli.run(["container", "rm", "--force", left.id], { timeoutMs: 120_000, signal }).then((result) => {
-      if (result.exitCode !== 0 && !NO_SUCH.test(result.stderr)) throw this.#cli.error("docker container rm", result);
-    });
-    const renamed = await this.#cli.run(["container", "rename", old.id, name], { timeoutMs: 60_000, signal });
-    if (renamed.exitCode !== 0) throw this.#cli.error("docker container rename", renamed);
-    return (await this.#owned(name, boxId, signal)) ?? old;
+  #withContainer(guest: Guest, container: ContainerInfo): Guest {
+    const { card, part } = madeOf(guest);
+    return { ...guest, size: sizeOf(container), data: dataOf(container, card, part) };
+  }
+
+  async #returnParked(old: ContainerInfo, name: string, signal?: AbortSignal): Promise<ContainerInfo> {
+    signal?.throwIfAborted();
+    await this.#cli.ok(["container", "rename", old.id, name], { timeoutMs: 60_000 });
+    this.#selkies.forget(name);
+    this.#cursor.forget(name);
+    return { ...old, name };
+  }
+
+  async #recoverParked(guest: Guest, boxId: string, signal?: AbortSignal): Promise<ContainerInfo | null> {
+    const name = guest.ref;
+    if (this.#rebuilding.has(name)) return null;
+    const old = await this.#owned(parkedName(name), boxId, signal, true);
+    if (!old || this.#rebuilding.has(name) || (guest.data?.containerId && old.id !== guest.data.containerId)) return null;
+    this.#rebuilding.set(name, null);
+    try {
+      return (await this.#owned(name, boxId, signal, true)) ?? await this.#returnParked(old, name, signal);
+    } finally {
+      this.#rebuilding.delete(name);
+    }
   }
 
   async #placementOfCurrent(box: BoxIdentity, making: string, signal?: AbortSignal): Promise<MadeGpu> {
@@ -1811,6 +1926,7 @@ export class DockerBackend implements Backend {
   #reserveRestored(box: BoxIdentity, name: string, made: MadeGpu, signal?: AbortSignal): Promise<CpuList | null> {
     return this.#underPlacement(async () => {
       const cpus = await this.#allot(await this.#state(signal), name, box.size.cores, signal);
+      signal?.throwIfAborted();
       this.#reserve(name, this.#placingOf(box, made.gpu, made.card, made.part, cpus, name));
       return cpus;
     }, signal);
@@ -1942,7 +2058,15 @@ export class DockerBackend implements Backend {
     const started = performance.now();
     this.#selkies.forget(guest.ref);
     this.#cursor.forget(guest.ref);
-    const removed = await this.#remove(guest.ref, this.#boxOf(guest), signal, hooks.home ?? "delete");
+    const name = guest.ref;
+    if (this.#rebuilding.get(name) === null) throw new Error(`The container ${name} is changing and cannot be released yet.`);
+    this.#rebuilding.set(name, null);
+    let removed: string | null;
+    try {
+      removed = await this.#remove(name, this.#boxOf(guest), signal, hooks.home ?? "delete");
+    } finally {
+      this.#rebuilding.delete(name);
+    }
     await this.#context.storage.delete(relabelKey(guest.ref));
     if (removed) {
       await this.#storageOfEveryBackend.delete(GPU_PART_KEY(removed));
@@ -1970,22 +2094,30 @@ export class DockerBackend implements Backend {
   }
 
   async power(guest: Guest, signal?: AbortSignal): Promise<PowerState | null> {
-    let found: ContainerInfo | null;
+    const name = guest.ref;
+    if (this.#rebuilding.has(name)) return "unknown";
     try {
       const boxId = this.#boxOf(guest);
-      found = await this.#owned(guest.ref, boxId, signal);
-      if (!found && boxId && !this.#reservedIn.has(guest.ref)) found = await this.#unpark(parkedName(guest.ref), guest.ref, boxId, signal ?? UNSTOPPABLE);
+      const current = await this.#owned(name, boxId, signal);
+      const found = current ?? (boxId ? await this.#recoverParked(guest, boxId, signal) : null);
+      if (this.#rebuilding.has(name)) return "unknown";
+      if (found?.labels[REBUILD_ATTEMPT_LABEL] && found.id !== guest.data?.containerId) return "unknown";
+      return found ? powerOf(found.status) : null;
     } catch (error) {
       if (signal?.aborted) throw error;
       return "unknown";
     }
-    return found ? powerOf(found.status) : null;
   }
 
   async start(guest: Guest, signal?: AbortSignal): Promise<Started | void> {
     const deadline = Date.now() + (this.#options.readyTimeoutMs ?? READY_TIMEOUT_MS);
-    const found = await this.#owned(guest.ref, this.#boxOf(guest), signal);
+    const boxId = this.#boxOf(guest);
+    const current = await this.#owned(guest.ref, boxId, signal);
+    const found = current ?? (boxId ? await this.#recoverParked(guest, boxId, signal) : null);
     if (!found) throw this.#gone(guest);
+    this.#needRebuildGuest(guest, found.id);
+    const recorded = guest.data?.containerId;
+    if ((recorded || found.labels[REBUILD_ATTEMPT_LABEL]) && recorded !== found.id) throw this.#gone(guest);
     await this.#cli.ok(["container", "start", found.id], { timeoutMs: 120_000, signal });
     await this.#ready(found.id, deadline, signal);
     const profile = found.labels[LABELS.sandboxAppArmor];
@@ -2002,9 +2134,9 @@ export class DockerBackend implements Backend {
     }
     const held = typeof guest.data?.card === "string" ? guestCard(guest) : null;
     if (!held) return;
-    await this.#writeEnvironment(found.name, held.card, signal);
+    await this.#writeEnvironment(found.id, held.card, signal);
     const stored = await this.#partOf(found);
-    const check = await this.#checkCard(found.name, held.card, signal);
+    const check = await this.#checkCard(found.id, held.card, signal);
     const known = await this.#knownCard(held.card, signal);
     const kept = withoutGpuFacts(guest.facts);
     const reach = (guest.facts ?? []).filter((fact) => fact.label === CARDS_FACT);
@@ -2287,9 +2419,15 @@ export class DockerBackend implements Backend {
     ]);
     this.#info = info;
     this.#shareOf(info);
+    const parked = new Map(containers.filter((container) => isParkedName(container.name)).map((container) => [container.name, container]));
     return Promise.all(
       // An image box (049) is no box's: its build removes it.
-      containers.filter((container) => !container.labels[LABELS.imageBox] && !container.labels[LABELS.sandboxProbe] && !container.labels[LABELS.doctorProbe] && !isParkedName(container.name)).map(async (container) => {
+      containers.filter((container) =>
+        !container.labels[LABELS.imageBox] && !container.labels[LABELS.sandboxProbe] && !container.labels[LABELS.doctorProbe] &&
+        !isParkedName(container.name) && !this.#rebuilding.has(container.name) &&
+        !(container.labels[REBUILD_FROM_LABEL] &&
+          container.labels[REBUILD_FROM_LABEL] === parked.get(parkedName(container.name))?.id)
+      ).map(async (container) => {
         const owner = ownerOf(container.labels);
         const relabelled = owner ? await this.#relabelled(container) : undefined;
         const card = container.labels[LABELS.gpu] ? (container.labels[LABELS.gpuCard] ?? null) : null;
@@ -2311,7 +2449,15 @@ export class DockerBackend implements Backend {
   async transports(guest: Guest, kind: string): Promise<BoxTransports> {
     // The transport's commands go straight to the CLI, so a BB machine's relay is made ready first.
     await this.#cli.prepare();
-    const command = new DockerTransport(this.#cli, guest.ref);
+    let containerId = typeof guest.data?.containerId === "string" ? guest.data.containerId : undefined;
+    if (!containerId) {
+      this.#needRebuildGuest(guest);
+      const found = await this.#owned(guest.ref, this.#boxOf(guest));
+      if (!found || found.labels[REBUILD_ATTEMPT_LABEL]) throw this.#gone(guest);
+      containerId = found.id;
+    }
+    this.#needRebuildGuest(guest, containerId);
+    const command = new DockerTransport(this.#cli, containerId);
     const capabilities = this.kinds().find((candidate) => candidate.id === kind)?.capabilities;
     // wayvnc offers Apple's sign-in, not a VNC password (048).
     const wayland = kind === "linux-desktop-wayland-cpu";
@@ -2342,6 +2488,13 @@ export class DockerBackend implements Backend {
     );
     // No SSH server runs in a box, and its Docker is reached only through it, so only BB's server reaches it.
     return { command, displays, access: null };
+  }
+
+  #needRebuildGuest(guest: Guest, containerId?: string): void {
+    const active = this.#rebuilding.get(guest.ref);
+    if (active !== undefined && (active !== containerId || active !== guest.data?.rebuildTo)) {
+      throw new Error(`The container ${guest.ref} is changing and cannot be reached through this guest.`);
+    }
   }
 
   async doctor(signal?: AbortSignal, deadlineMs?: number): Promise<DoctorReport> {
@@ -3302,25 +3455,19 @@ export class DockerBackend implements Backend {
   async #remove(ref: string, boxId: string | null, signal?: AbortSignal, home: "keep" | "delete" = "delete"): Promise<string | null> {
     const found = await this.#owned(ref, boxId, signal, true);
     const boxOfFound = boxId ?? found?.labels[LABELS.box] ?? null;
-    if (boxOfFound) await this.#dropParked(ref, boxOfFound, signal);
-
-    if (!found) {
-      if (boxId !== null) {
-        await this.#removeLabelledVolumes(ref, signal);
-        if (home === "delete") await this.#dropHomeVolume(boxId, signal);
+    if (!boxOfFound) return found?.id ?? null;
+    const old = await this.#owned(parkedName(ref), boxOfFound, signal, true);
+    if (found) {
+      const result = await this.#cli.run(["container", "rm", "--force", "--volumes", found.id], { timeoutMs: 120_000, signal });
+      if (result.exitCode !== 0 && !NO_SUCH.test(result.stderr) && !/already in progress/i.test(result.stderr)) {
+        throw this.#cli.error("docker container rm", result);
       }
-      return null;
     }
+    if (old) await this.#dropRebuildContainer(old.id, signal);
 
-    const result = await this.#cli.run(["container", "rm", "--force", "--volumes", found.id], { timeoutMs: 120_000, signal });
-    if (result.exitCode !== 0 && !NO_SUCH.test(result.stderr) && !/already in progress/i.test(result.stderr)) {
-      throw this.#cli.error("docker container rm", result);
-    }
-
-    await this.#removeLabelledVolumes(found.name, signal);
-    const boxOf = found.labels[LABELS.box];
-    if (home === "delete" && boxOf) await this.#dropHomeVolume(boxOf, signal);
-    return found.id;
+    await this.#removeLabelledVolumes(found?.name ?? ref, signal);
+    if (home === "delete") await this.#dropHomeVolume(boxOfFound, signal);
+    return found?.id ?? old?.id ?? null;
   }
 
   async #ensureDockerVolume(containerName: string, volume: string, signal: AbortSignal): Promise<boolean> {
@@ -3508,7 +3655,7 @@ export class DockerBackend implements Backend {
    * is this box's, as after a restart, and fails if not. Returns the GPU the
    * container has.
    */
-  async #create(box: BoxIdentity, image: string, made: MadeGpu, cpus: CpuList | null, lxcfs: LxcfsOnHost | null, signal: AbortSignal, own: { readonly name?: string; readonly home?: boolean } = {}): Promise<MadeGpu> {
+  async #create(box: BoxIdentity, image: string, made: MadeGpu, cpus: CpuList | null, lxcfs: LxcfsOnHost | null, signal: AbortSignal, own: { readonly name?: string; readonly home?: boolean; readonly rebuild?: BoxContainerSettings["rebuild"] } = {}): Promise<MadeGpu> {
     const name = own.name ?? containerName(box.boxId);
     const { gpu, card, part } = made;
     if (box.kind === "linux-desktop" && gpu) await this.#readGpuBusId(signal);
@@ -3536,6 +3683,7 @@ export class DockerBackend implements Backend {
         network: this.#config.network,
         firstStart: "runs-its-services",
         fromSnapshot: null,
+        rebuild: own.rebuild,
       }),
       { timeoutMs: 120_000, signal },
     );
@@ -3546,6 +3694,7 @@ export class DockerBackend implements Backend {
     if (/Conflict|already in use/i.test(result.stderr)) {
       const found = await this.#owned(name, box.boxId, signal);
       if (!found) throw new Error(`The container ${name} on ${this.#host} belongs to another box, so ${PRODUCT} left it alone.`);
+      if (own.rebuild && found.labels[REBUILD_ATTEMPT_LABEL] !== own.rebuild.attempt) throw this.#cli.error("docker container create", result);
       await requireMatchingCodexSandbox(this.#cli, found, this.#config.codexSandbox, signal);
       const foundGpu = found.labels[LABELS.gpu] ?? null;
       const foundCard = foundGpu ? (found.labels[LABELS.gpuCard] ?? deviceCard(foundGpu)) : null;

@@ -20,7 +20,7 @@ import { factsOnly } from "./advice.ts";
 import { PRODUCT } from "../brand.ts";
 import { foldName, providerKeys, providerName, type ProviderWords } from "./provider-name.ts";
 import { waitingToJoin, type JoinTries } from "./join-tries.ts";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { OfferedKind, WithheldOffer } from "../backends/index.ts";
 import { KIND_INFO, VM_FEATURES, currentKindId, featureWord, isEarlierKindId, kindRequest, vmOffersLast } from "../backends/kinds.ts";
 import { DEVICE_PLATFORMS, TEST_DEVICE_NAME, deviceModels, isTestOffer, listWords, offeredModels, offersModel, type BoxDevice, type DevicePlatform, type ModelName } from "./device.ts";
@@ -29,6 +29,7 @@ import { chooseModel, parseBoxDevice, parseDeviceOffer } from "./device-parse.ts
 import {
   BackendError,
   RebuildRefusal,
+  type RebuildRequest,
   type Rebuilt,
   agentMessageOf,
   type AcquireHooks,
@@ -208,6 +209,19 @@ export interface BoxImage {
   readonly from?: string;
 }
 
+type RebuildCheck = {
+  readonly phase: "checking";
+  readonly request: RebuildRequest;
+  readonly wasRunning: boolean;
+  readonly originalStop?: StoppedForkSafety | null;
+  readonly originalPresent?: boolean;
+  readonly replacement?: Guest;
+};
+
+type PreparedRebuild = Pick<BoxRecord, "image" | "identityMarkedAt" | "size" | "stoppedAt" | "stopForkSafety" | "timings">;
+
+type CheckedRebuild = Omit<RebuildCheck, "phase" | "replacement"> & { readonly phase: "checked"; readonly replacement: Guest; readonly prepared: PreparedRebuild };
+
 /** Reads /etc/environment, where an image's script sets the box's PATH and variables, as a new session would (049). */
 export const LOAD_ENVIRONMENT = "set -a; [ ! -r /etc/environment ] || . /etc/environment; set +a;";
 
@@ -296,6 +310,7 @@ export interface BoxRecord {
   readonly slim?: boolean;
   readonly stoppedAt?: number | null;
   readonly stopForkSafety?: StoppedForkSafety | null;
+  readonly rebuilding?: RebuildCheck | CheckedRebuild | null;
   readonly diedAt?: number | null;
 }
 
@@ -1202,6 +1217,7 @@ const POWER_READ = true;
 
 /** What a guest's power says about a box that is settled, or moving when `moving`: the change, empty for none. */
 function observed(current: BoxRecord, power: PowerState | null, moving = false): Partial<BoxRecord> {
+  if (current.rebuilding) return {};
   const settled = current.state === "ready" || current.state === "stopped" || current.state === "gone";
   if (!settled && !(moving && leftMoving(current))) return {};
   if (power === null) return { state: "gone", error: `The guest was deleted outside ${PRODUCT}.` };
@@ -1504,6 +1520,7 @@ export class Boxes {
   readonly #acquiring = new Map<string, AbortController>();
   readonly #updating = new Map<string, AbortController>();
   readonly #resizing = new Map<string, AbortController>();
+  readonly #rebuilds = new Map<string, AbortController>();
   /** Reconnects of BB machines after a start or a claim in this process, while they run. */
   readonly #reconnects = new Map<string, Promise<void>>();
   /** By box, the jobs whose results bb-box has, which its next command removes, and whether a command has pruned old ones since this process started (#405). */
@@ -3465,22 +3482,20 @@ export class Boxes {
    * user (049). Throws with the output's last lines when either fails. An
    * image removed since the box was asked for runs nothing.
    */
-  async #runImage(box: BoxRecord, guest: Guest, backend: Backend, timings: Record<string, number>, signal: AbortSignal): Promise<void> {
+  async #runImage(box: BoxRecord, guest: Guest, backend: Backend, timings: Record<string, number>, signal: AbortSignal, rebuilding = false): Promise<BoxImage | null> {
     const found = box.image ? this.#deps.image?.(box.projectId, box.kind, box.image.name) : null;
     if (!found || found.name !== box.image?.name) {
+      if (rebuilding) throw new BoxError("failed", `Box ${box.name}'s project image ${box.image?.name} is no longer available.`);
       await this.update(box, () => ({ image: null }));
-      return;
+      return null;
     }
     const { name, image } = found;
     const started = this.#now();
-    await this.update(box, (current) => ({ image: { name, state: "running" as const } }));
+    if (!rebuilding) await this.update(box, () => ({ image: { name, state: "running" } }));
     const command = (await backend.transports(guest, box.kind)).command;
     if (!command) throw new BoxError("unsupported", `A ${box.kindLabel} box takes no commands, so it cannot run ${name}'s script.`);
     const text = new TextEncoder();
-    await command.writeFile(`${IMAGE_DIR}/setup.sh`, text.encode(image.script), { mode: "0700", signal });
-    if (image.check) await command.writeFile(`${IMAGE_DIR}/check.sh`, text.encode(image.check), { mode: "0700", signal });
     const tools = Object.entries(this.#deps.imageTools ?? {});
-    for (const [tool, body] of tools) await command.writeFile(`${IMAGE_DIR}/bin/${tool}`, text.encode(body), { mode: "0755", signal });
     const path = tools.length ? `PATH="$HOME/${IMAGE_DIR}/bin:$PATH" ` : "";
     const env = Object.entries({ BB_BOX_IMAGE: name, BB_BOX_KIND: box.kind, BB_BOX_BACKEND: backend.id, BB_BOX_ARCH: box.capabilities.arch })
       .map(([key, value]) => `${key}=${quote(value)}`)
@@ -3489,33 +3504,50 @@ export class Boxes {
       const lines = ran.stdout.trimEnd().split("\n").slice(-IMAGE_LINES).join("\n");
       return new Error(`${name}'s ${what} ${ran.timedOut ? `ran out of time after ${limitMs / 60_000} minutes` : `exited with ${ran.exitCode}`}. Its last lines:\n${lines}`);
     };
-    const ran = await command.run(`sudo -n env ${path}${env} bash "$HOME/${IMAGE_DIR}/setup.sh" 2>&1`, { timeoutMs: IMAGE_SCRIPT_MS, signal, maxOutputBytes: 256 * 1024 });
-    if (ran.exitCode !== 0) throw failed("script", ran, IMAGE_SCRIPT_MS);
-    if (image.check) {
-      // With the PATH and variables the script set, which a session on a shared connection has not read yet.
-      const checked = await command.run(`${LOAD_ENVIRONMENT} env ${env} bash "$HOME/${IMAGE_DIR}/check.sh" 2>&1`, { timeoutMs: IMAGE_CHECK_MS, signal, maxOutputBytes: 256 * 1024 });
-      if (checked.exitCode !== 0) throw failed("check", checked, IMAGE_CHECK_MS);
+    let passed = false;
+    try {
+      await command.writeFile(`${IMAGE_DIR}/setup.sh`, text.encode(image.script), { mode: "0700", signal });
+      if (image.check) await command.writeFile(`${IMAGE_DIR}/check.sh`, text.encode(image.check), { mode: "0700", signal });
+      for (const [tool, body] of tools) await command.writeFile(`${IMAGE_DIR}/bin/${tool}`, text.encode(body), { mode: "0755", signal });
+      const ran = await command.run(`sudo -n env ${path}${env} bash "$HOME/${IMAGE_DIR}/setup.sh" 2>&1`, { timeoutMs: IMAGE_SCRIPT_MS, signal, maxOutputBytes: 256 * 1024 });
+      if (ran.exitCode !== 0) throw failed("script", ran, IMAGE_SCRIPT_MS);
+      if (image.check) {
+        const checked = await command.run(`${LOAD_ENVIRONMENT} env ${env} bash "$HOME/${IMAGE_DIR}/check.sh" 2>&1`, { timeoutMs: IMAGE_CHECK_MS, signal, maxOutputBytes: 256 * 1024 });
+        if (checked.exitCode !== 0) throw failed("check", checked, IMAGE_CHECK_MS);
+      }
+      passed = true;
+    } finally {
+      if (passed || rebuilding) await command.run(`rm -rf "$HOME/${IMAGE_DIR}"`, { timeoutMs: 30_000, ...(rebuilding ? {} : { signal }) }).catch(() => undefined);
     }
-    await command.run(`rm -rf "$HOME/${IMAGE_DIR}"`, { timeoutMs: 30_000, signal }).catch(() => undefined);
     const ms = this.#now() - started;
     timings.image = ms;
-    await this.update(box, () => ({ image: { name, state: "done" as const, seconds: Math.round(ms / 1000) } }));
+    const installed: BoxImage = { name, state: "done", seconds: Math.round(ms / 1000) };
+    if (!rebuilding) await this.update(box, () => ({ image: installed }));
+    return installed;
   }
 
   async #markIdentity(box: BoxRecord, guest: Guest, backend: Backend, timings: Record<string, number>, signal: AbortSignal): Promise<void> {
+    const identityMarkedAt = await this.#writeIdentity(box, guest, backend, timings, signal);
+    if (identityMarkedAt !== null) await this.update(box, () => ({ identityMarkedAt })).catch((error) => {
+      if (!signal.aborted) this.#deps.logError("identity marker", error);
+    });
+  }
+
+  async #writeIdentity(box: BoxRecord, guest: Guest, backend: Backend, timings: Record<string, number>, signal: AbortSignal): Promise<number | null> {
     const source = forksOn(box.capabilities.os) ? (backend.identitySource?.(box.kind) ?? null) : null;
-    if (!source || !(await this.#deps.general()).identityResetBackends?.includes(backend.id)) return;
+    if (!source || !(await this.#deps.general()).identityResetBackends?.includes(backend.id)) return null;
     const started = this.#now();
     try {
       const command = (await backend.transports(guest, box.kind)).command;
-      if (!command) return;
+      if (!command) return null;
       const written = await writeIdentityMarker(command, box.id, source, signal);
       timings.identity = this.#now() - started;
-      if (written.written) await this.update(box, () => ({ identityMarkedAt: this.#now() }));
-      else this.#deps.log?.(`Wrote no identity marker in box ${box.name}, so a copy of it would not reset, and its snapshots cannot be forked: ${written.why}.`);
+      if (written.written) return this.#now();
+      this.#deps.log?.(`Wrote no identity marker in box ${box.name}, so a copy of it would not reset, and its snapshots cannot be forked: ${written.why}.`);
     } catch (error) {
       if (!signal.aborted) this.#deps.logError("identity marker", error);
     }
+    return null;
   }
 
   async #markIdentityAgain(box: BoxRecord, signal?: AbortSignal): Promise<void> {
@@ -3631,6 +3663,7 @@ export class Boxes {
     if (marked.state !== "releasing") return marked;
     this.#resizing.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
     this.#updating.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
+    this.#rebuilds.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
     this.#deps.log?.(`Releasing ${describeBox(box)}: ${why}.`);
     this.#event(marked, "release-asked", who, { backend: marked.backendLabel, state: box.state });
     this.#acquiring.get(box.id)?.abort(new BoxError("released", `Box ${box.name} was released.`));
@@ -3973,44 +4006,188 @@ export class Boxes {
 
   async rebuild(threadId: string, ref: string, who: Actor = UNKNOWN_ACTOR, signal?: AbortSignal): Promise<Rebuild> {
     const box = await this.get(threadId, ref);
-    return this.#chain(box.id, () => this.#rebuild(box, signal, who));
+    return this.#chain(box.id, async () => {
+      if (this.#disposed) throw new BoxError("restarting", `${PRODUCT} is stopping.`);
+      const controller = new AbortController();
+      this.#rebuilds.set(box.id, controller);
+      try {
+        return await this.#rebuild(box, who, signal ? AbortSignal.any([signal, controller.signal]) : controller.signal);
+      } finally {
+        this.#rebuilds.delete(box.id);
+      }
+    });
   }
 
-  async #rebuild(box: BoxRecord, signal: AbortSignal | undefined, who: Actor): Promise<Rebuild> {
+  async #rebuild(box: BoxRecord, who: Actor, signal: AbortSignal): Promise<Rebuild> {
     const backend = this.#deps.backends.get(box.backend);
-    if (!backend?.rebuild) throw new BoxError("unsupported", `Box ${box.name}'s backend, ${box.backendLabel}, cannot rebuild a box.`, `Box ${box.name}'s backend, ${box.backendLabel}, has no rebuild.`);
-    let current = await this.#stamped(await this.#stillHeld(box), signal);
+    if (!backend?.rebuild || !backend.endRebuild || !backend.recoverRebuild) throw new BoxError("unsupported", `Box ${box.name}'s backend, ${box.backendLabel}, cannot rebuild a box.`, `Box ${box.name}'s backend, ${box.backendLabel}, has no rebuild.`);
+    const current = await this.#stamped(await this.#stillHeld(box), signal);
+    if (current.rebuilding) throw new BoxError("not_ready", `${PRODUCT} is rebuilding box ${box.name}.`);
     const wasRunning = current.state === "ready";
-    if (!wasRunning) this.#require(current, "stopped");
-    else current = await this.#stop(current, signal, who);
+    this.#require(current, wasRunning ? "ready" : "stopped");
     const size = current.guest!.size ?? current.size;
     if (!size) throw new BoxError("not_ready", `${PRODUCT} does not know box ${box.name}'s size.`);
     const target = await this.#rebuildTarget(current, backend);
     const { from: _created, ...made } = identity(current, size);
-    let done: Rebuilt;
+    const request: RebuildRequest = { ...made, ...(target.from ? { from: target.from } : {}), attempt: randomUUID() };
+    let checking: RebuildCheck = { phase: "checking", request, wasRunning, originalStop: current.stopForkSafety };
+    let done: Rebuilt | undefined;
+    let checked: CheckedRebuild;
+    let recorded = false;
+    signal.throwIfAborted();
+    let action = "could not prepare its new image";
     try {
-      done = await backend.rebuild(current.guest!, { ...made, ...(target.from ? { from: target.from } : {}) }, signal);
-    } catch (error) {
-      if (wasRunning) await this.#start(current, signal, false, who).catch((cause) => this.#deps.logError("starting a box whose rebuild did not happen", cause));
-      if (error instanceof RebuildRefusal) throw new BoxError(error.code, error.message, error.agentMessage);
-      throw error;
-    }
-    const facts = current.guest!.facts;
-    const moved = (await this.update(current, () => ({ guest: { ...done.guest, ...(facts ? { facts } : {}) }, ...(target.image !== undefined ? { image: target.image } : {}) }))) ?? current;
-    const marks = moved.identityMarkedAt != null;
-    let after = moved;
-    if (wasRunning || marks || target.runsScript) {
-      try {
-        after = await this.#start(moved, signal, false, who);
-      } catch (error) {
-        if (signal?.aborted || !done.from || done.from === done.to) throw error;
-        throw await this.#backOnOldImage(moved, size, done.from, backend, error, signal, who, wasRunning, current.image ?? null);
+      await this.#recordRebuild(current, checking, wasRunning ? "ready" : "stopped");
+      recorded = true;
+      if (wasRunning) await this.#stop(current, undefined, who);
+      signal.throwIfAborted();
+      await this.#recordRebuild(current, checking);
+      done = await backend.rebuild(current.guest!, request, signal);
+      checking = { ...checking, originalPresent: done.from !== null, replacement: done.guest };
+      const pending = await this.#recordRebuild(current, checking);
+      const facts = current.guest!.facts;
+      const replacement = { ...done.guest, ...(facts ? { facts } : {}) };
+      const marks = current.identityMarkedAt != null;
+      const needsStart = wasRunning || marks || target.runsScript;
+      const timings = { ...(needsStart ? withoutStartSteps(current.timings) : current.timings) };
+      let prepared: PreparedRebuild = { image: target.image ?? null, identityMarkedAt: null, size: current.size, stoppedAt: current.stoppedAt, stopForkSafety: null, timings };
+      let started = replacement;
+      if (needsStart) {
+        const { start, stop } = this.#stopStart(pending);
+        action = "did not start on its new image";
+        const began = this.#now();
+        if (wasRunning) this.#event(current, "start-asked", who);
+        const changed = await start(replacement, signal, (step, ms) => {
+          timings[`start.${step}`] = ms;
+        });
+        timings["start.total"] = this.#now() - began;
+        started = startedGuest(replacement, changed);
+        const gpu = startedGpu(changed);
+        if (gpu && prepared.size) prepared = { ...prepared, size: { ...prepared.size, gpu } };
+        const starting = { ...pending, guest: started, image: prepared.image };
+        if (target.runsScript) {
+          action = "could not finish its project image setup";
+          prepared = { ...prepared, image: await this.#runImage(starting, started, backend, timings, signal, true) };
+        }
+        const markerTimeout = AbortSignal.timeout(MARKER_WRITE_MS * 2);
+        action = "could not prepare its new image";
+        prepared = { ...prepared, identityMarkedAt: await this.#writeIdentity(starting, started, backend, timings, AbortSignal.any([signal, markerTimeout])) };
+        if (!wasRunning) {
+          action = "could not stop after checking its new image";
+          const reading = await this.#forkSafetyAtStop(starting, signal);
+          await stop(started, signal);
+          prepared = { ...prepared, stoppedAt: this.#now(), stopForkSafety: reading ? await this.#keptAtStop(starting, reading, signal) : null };
+        }
       }
-      if (target.runsScript) await this.#runImageAgain(after, backend, signal, wasRunning, who);
-      await this.#markIdentity(after, after.guest!, backend, {}, AbortSignal.timeout(MARKER_WRITE_MS * 2));
-      if (!wasRunning) after = await this.#stop((await this.#read(after.threadId, after.id)) ?? after, signal, who);
+      signal.throwIfAborted();
+      action = "could not keep its replacement";
+      checked = { ...checking, phase: "checked", replacement: started, prepared };
+      await this.#recordRebuild(current, checked);
+    } catch (error) {
+      if (!recorded) throw error;
+      const why = `Box ${box.name} ${action}. ${describeError(error, "The rebuild")}`;
+      const { restored, words } = await this.#undoRebuild(current, backend, checking, why, who);
+      if (signal.aborted && restored) throw signal.reason;
+      if (error instanceof RebuildRefusal) throw new BoxError(error.code, restored ? error.message : words, restored ? error.agentMessage : words);
+      throw new BoxError("failed", words, words);
     }
-    return { box: (await this.#read(after.threadId, after.id)) ?? after, from: done.from, to: done.to, home: done.home, started: !wasRunning && marks };
+
+    const after = await this.#keepRebuild(current, backend, checked, who);
+    return { box: after, from: done.from, to: done.to, home: done.home, started: !wasRunning && current.identityMarkedAt != null };
+  }
+
+  async #recordRebuild(box: BoxRecord, rebuilding: RebuildCheck | CheckedRebuild, state: "ready" | "stopped" | "starting" = "starting"): Promise<BoxRecord> {
+    const current = await this.update(box, (latest) => latest.state === "releasing" ? {} : { state, error: null, waitingOn: null, rebuilding });
+    if (!current) throw new BoxError("not_found", `Box ${box.name} has no record.`);
+    this.#require(current, state);
+    return current;
+  }
+
+  async #keepRebuild(box: BoxRecord, backend: Backend, checked: CheckedRebuild, who: Actor): Promise<BoxRecord> {
+    let guest: Guest;
+    try {
+      guest = await backend.endRebuild!(checked.replacement, checked.request, "keep");
+    } catch (error) {
+      const why = `Box ${box.name} could not keep its replacement. ${describeError(error, "The rebuild")}`;
+      if (!(error instanceof BackendError) || error.code !== "gone") {
+        const words = `${why} ${PRODUCT}'s sweep will finish keeping the checked replacement.`;
+        throw new BoxError("failed", words, words);
+      }
+      const checking: RebuildCheck = { ...checked, phase: "checking" };
+      const { words } = await this.#undoRebuild(box, backend, checking, why, who);
+      throw new BoxError("failed", words, words);
+    }
+    const published = await this.update(box, (current) => ({
+      ...checked.prepared,
+      guest,
+      rebuilding: null,
+      ...(current.state === "releasing" ? {} : { state: checked.wasRunning ? "ready" : "stopped" }),
+    }));
+    if (!published) throw new BoxError("not_found", `Box ${box.name} has no record.`);
+    if (published.state !== "ready") return published;
+    this.#event(published, "started", who);
+    return this.#afterStart(published);
+  }
+
+  async #undoRebuild(box: BoxRecord, backend: Backend, checking: RebuildCheck, why: string, who: Actor): Promise<{ restored: boolean; words: string }> {
+    let original: Guest | null;
+    try {
+      original = await this.#recoverOriginal(box.guest!, backend, checking);
+    } catch (error) {
+      const words = `${why} ${describeError(error, "Restoring the original guest")} ${PRODUCT}'s sweep will check the rebuild again.`;
+      await this.update(box, (current) => current.state === "releasing" ? {} : { state: "starting", error: words, rebuilding: checking, waitingOn: null });
+      return { restored: false, words };
+    }
+
+    if (!original) {
+      const words = `${why} Its original guest is gone.`;
+      await this.update(box, (current) => ({ rebuilding: null, ...(current.state === "releasing" ? {} : { state: "failed", error: words }) }));
+      return { restored: false, words };
+    }
+
+    const guest = { ...original, ...(box.guest?.facts ? { facts: box.guest.facts } : {}) };
+    const restored = await this.update(box, (current) => ({
+      guest, rebuilding: null, error: null, waitingOn: null,
+      ...(current.state === "releasing" || current.state === "ready" ? {} : { state: "stopped", stopForkSafety: checking.originalStop }),
+    }));
+    if (restored?.state === "stopped" && checking.wasRunning) {
+      try {
+        await this.#start(restored, undefined, false, who);
+      } catch (error) {
+        return { restored: false, words: `${why} Its original guest is back. ${describeError(error, "Restarting it")}` };
+      }
+    }
+    const words = restored?.state === "releasing" ? why : checking.wasRunning
+      ? `${why} It is running on its old image again, with its original writable layer.`
+      : `${why} Its original guest is back and stopped.`;
+    return { restored: true, words };
+  }
+
+  async #recoverOriginal(guest: Guest, backend: Backend, checking: RebuildCheck): Promise<Guest | null> {
+    if (checking.replacement) {
+      try {
+        const undone = await backend.endRebuild!(checking.replacement, checking.request, "undo");
+        return checking.originalPresent ? undone : null;
+      } catch (error) {
+        if (!(error instanceof BackendError) || error.code !== "gone") throw error;
+      }
+    }
+    return backend.recoverRebuild!(guest, checking.request);
+  }
+
+  async #recoverRebuild(box: BoxRecord): Promise<void> {
+    const current = await this.#read(box.threadId, box.id);
+    if (!current?.rebuilding || current.state === "releasing") return;
+    const backend = this.#deps.backends.get(current.backend);
+    if (!backend?.endRebuild || !backend.recoverRebuild) return;
+    const rebuild = current.rebuilding;
+    if (rebuild.phase === "checked") {
+      await this.#keepRebuild(current, backend, rebuild, SWEEP_SETTLES);
+      return;
+    }
+    const why = `Box ${current.name}'s rebuild was cut short.`;
+    const recovered = await this.#undoRebuild(current, backend, rebuild, why, SWEEP_SETTLES);
+    this.#deps.log?.(recovered.words);
   }
 
   async #rebuildTarget(box: BoxRecord, backend: Backend): Promise<{ readonly from: string | null; readonly image?: BoxImage; readonly runsScript: boolean }> {
@@ -4021,45 +4198,10 @@ export class Boxes {
     return { from: null, image: { name, state: "pending" }, runsScript: true };
   }
 
-  async #runImageAgain(box: BoxRecord, backend: Backend, signal: AbortSignal | undefined, wasRunning: boolean, who: Actor): Promise<void> {
-    try {
-      await this.#runImage(box, box.guest!, backend, {}, signal ?? new AbortController().signal);
-    } catch (error) {
-      await this.update(box, (current) => ({ image: current.image ? { ...current.image, state: "failed" as const } : null }));
-      if (!wasRunning) await this.#stop((await this.#read(box.threadId, box.id)) ?? box, signal, who).catch((cause) => this.#deps.logError("stopping a box whose image's script failed after its rebuild", cause));
-      const words = `Box ${box.name} is on its new image, but its image's script did not finish: ${error instanceof Error ? error.message : String(error)}`;
-      throw new BoxError("failed", words, words);
-    }
-  }
-
-  async #backOnOldImage(box: BoxRecord, size: MachineSize, oldImage: string, backend: Backend, startError: unknown, signal: AbortSignal | undefined, who: Actor, wasRunning: boolean, oldBoxImage: BoxImage | null): Promise<BoxError> {
-    const why = describeError(startError, "Starting the box");
-    const failed = (await this.#read(box.threadId, box.id)) ?? box;
-    let again: Rebuilt;
-    try {
-      again = await backend.rebuild!(failed.guest!, { ...identity(failed, size), from: oldImage }, signal);
-    } catch (error) {
-      const left = `Box ${box.name} did not start on its new image (${why}), and ${PRODUCT} could not make its container again from the old image: ${describeError(error, "Rebuilding the box")}`;
-      return new BoxError("failed", left, left);
-    }
-    const facts = failed.guest!.facts;
-    const back = (await this.update(failed, () => ({ guest: { ...again.guest, ...(facts ? { facts } : {}) }, image: oldBoxImage }))) ?? failed;
-    const stopped = (await this.#move(back, "stopped")) ?? back;
-    try {
-      const started = await this.#start(stopped, signal, false, who);
-      await this.#markIdentity(started, started.guest!, backend, {}, AbortSignal.timeout(MARKER_WRITE_MS * 2));
-      if (!wasRunning) await this.#stop((await this.#read(started.threadId, started.id)) ?? started, signal, who);
-    } catch (error) {
-      const left = `Box ${box.name} did not start on its new image (${why}), and did not start on its old image either: ${describeError(error, "Starting the box")}`;
-      return new BoxError("failed", left, left);
-    }
-    const words = `Box ${box.name} did not start on its new image (${why}). It is running on its old image again, with its home intact.`;
-    return new BoxError("failed", words, words);
-  }
-
   /** start(), in the box's chain. */
   async #start(box: BoxRecord, signal?: AbortSignal, hostRestart = false, who: Actor = UNKNOWN_ACTOR): Promise<BoxRecord> {
     const current = await this.#stamped(await this.#stillHeld(box), signal);
+    if (current.rebuilding) throw new BoxError("not_ready", `${PRODUCT} is rebuilding box ${box.name}.`);
     const { start } = this.#stopStart(current, hostRestart);
     if (current.state === "ready") return current;
     this.#require(current, "stopped");
@@ -4943,7 +5085,7 @@ export class Boxes {
       finishing?: (start: Promise<void>) => void;
     } = {},
   ): Promise<BoxRecord | null> {
-    if (!box.guest || box.restoring) return box;
+    if (!box.guest || box.restoring || box.rebuilding) return box;
     const backend = this.#deps.backends.get(box.backend);
     if (!backend) return box;
     const read = async () => {
@@ -5046,6 +5188,7 @@ export class Boxes {
   /** The transports that reach a ready box. */
   async transports(box: BoxRecord): Promise<BoxTransports> {
     this.#require(box, "ready");
+    if (await this.#rebuildBlocksAccess(box)) throw new BoxError("not_ready", `${PRODUCT} is rebuilding box ${box.name}.`);
     return this.#backend(box).transports(box.guest!, box.kind);
   }
 
@@ -5224,7 +5367,12 @@ export class Boxes {
 
   /** Where commands in an enrolled box take the thread's access from, if from anywhere. */
   async access(box: BoxRecord): Promise<Access | undefined> {
+    if (box.state !== "ready" || await this.#rebuildBlocksAccess(box)) return undefined;
     return (await this.#deps.access?.(box)) ?? undefined;
+  }
+
+  async #rebuildBlocksAccess(box: BoxRecord): Promise<boolean> {
+    return !!(box.rebuilding || (await this.#read(box.threadId, box.id))?.rebuilding);
   }
 
   /**
@@ -5376,6 +5524,11 @@ export class Boxes {
         if (state === "ending") {
           waiting++;
           this.#deps.log?.(`Kept ${describeBox(box)}: BB says its thread ended, and the next sweep releases it if BB says so again. BB's answer: ${said}.`);
+        }
+        if (box.rebuilding) {
+          resumed++;
+          await this.#chain(box.id, () => this.#recoverRebuild(box));
+          continue;
         }
         if (box.relabelOwed && box.state === "ready") {
           await this.#chain(box.id, async () => {
@@ -5706,6 +5859,7 @@ export class Boxes {
     this.#disposed = true;
     for (const controller of this.#acquiring.values()) controller.abort(new BoxError("released", `${PRODUCT} is stopping.`));
     for (const controller of this.#updating.values()) controller.abort(new BoxError("restarting", `${PRODUCT} is stopping.`));
+    for (const controller of this.#rebuilds.values()) controller.abort(new BoxError("restarting", `${PRODUCT} is stopping.`));
     await this.idle();
   }
 }
