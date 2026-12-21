@@ -1741,6 +1741,8 @@ export class DockerBackend implements Backend {
       });
     } finally {
       this.#unreserve(name);
+      this.#selkies.forget(name);
+      this.#cursor.forget(name);
     }
     const [container] = await this.#cli.inspect([name], stops);
     if (!container) throw new Error(`The container ${name} went from ${this.#host} as ${PRODUCT} made it.`);

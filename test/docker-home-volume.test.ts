@@ -2,7 +2,7 @@ import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DockerBackend } from "../src/backends/docker/backend.ts";
@@ -485,6 +485,28 @@ test("a rebuild refuses, before it changes anything, a box whose Docker data is 
   await assert.rejects(backend.rebuild(guest, BOX, signal()), (error: Error & { code?: string }) => error.code === "docker_data_unnamed");
   assert.equal(fake.inspect(guest.ref).Id, id);
   assert.equal(fake.inspect(guest.ref).HostConfig.Mounts?.find((mount) => mount.Target === "/var/lib/docker")?.Name, anonymous);
+});
+
+test("a rebuild forgets what the old container's image had for video and the pointer, so the new image's helpers decide", async () => {
+  const fake = fakeDockerHost();
+  const backend = backendOn(fake);
+  const kind = "linux-desktop-wayland-cpu";
+  const wayland: BoxIdentity = { ...BOX, kind, size: { cores: 4, memoryMiB: 8192, diskGiB: null, gpu: "none" } };
+  const guest = await backend.acquire(wayland, null, hooks, signal());
+  const helpers = join(fake.root, "containers", guest.ref, "libexec", "bb-box");
+  mkdirSync(helpers, { recursive: true });
+  for (const helper of ["selkies", "cursor"]) {
+    writeFileSync(join(helpers, helper), "#!/bin/sh\n");
+    chmodSync(join(helpers, helper), 0o755);
+  }
+  const offered = async () => {
+    const displays = (await backend.transports(guest, kind)).displays;
+    return [displays.map((display) => display.protocol), displays[0]!.followPointer !== undefined];
+  };
+  assert.deepEqual(await offered(), [["rfb", "selkies"], true]);
+  await backend.stop(guest, signal());
+  await backend.rebuild(guest, wayland, signal());
+  assert.deepEqual(await offered(), [["rfb"], false]);
 });
 
 test("no snapshot of a box with a home volume is taken, and none is restored onto one", async () => {
