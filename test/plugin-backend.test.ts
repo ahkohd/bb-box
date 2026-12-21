@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { MAC_TAILSCALE, MAC_ZSHENV_MARKER, linuxTailscaleScript, macCuaScript, macDesktopScript, macZshenvScript } from "../src/backends/mac-guest.ts";
 import {
   PLUGIN_GONE_REASON,
@@ -34,9 +34,13 @@ import { grantsText, seenByAgent } from "../src/plugin/tools.ts";
 import { boxDetail, boxLine, kindViews, startingWords } from "../src/plugin/views.ts";
 import { Ssh } from "../src/transports/ssh.ts";
 import { FAKE_HOST_KEY, FAKE_JUMP_HOST_KEY, FakePluginProvider, fakeCertLine } from "./fake-plugin-provider.ts";
-import { FAKE_MAC_HELPER, FAKE_SSH_BINARY, MemoryStorage, disposedOnceTheFileEnds, fakeSsh, tempDir, testContext } from "./helpers.ts";
+import { FAKE_MAC_HELPER, FAKE_SSH_BINARY, MemoryStorage, fakeSsh, tempDir, testContext } from "./helpers.ts";
 
-const disposed = disposedOnceTheFileEnds();
+const createdBackends: { dispose(): Promise<void> }[] = [];
+const disposed = <T extends { dispose(): Promise<void> }>(thing: T): T => (createdBackends.push(thing), thing);
+after(async () => {
+  await Promise.all(createdBackends.map((thing) => thing.dispose()));
+});
 
 function box(id: string, kind = "linux", size = { cores: 2, memoryMiB: 4096, diskGiB: null as number | null }): BoxIdentity {
   return { boxId: id, threadId: "thr_1", name: `box-${id}`, kind, createdAt: Date.parse("2030-01-01T00:00:00Z"), size: { ...size, gpu: "none" } };
