@@ -138,7 +138,9 @@ export function boxSize(box: BoxRecord): MachineSize | null {
 function sizeWords(box: BoxRecord): string | null {
   if (inSlot(box)) return null;
   const size = boxSize(box);
-  return size ? describeSize(size) : null;
+  if (!size) return null;
+  const base = describeSize(size);
+  return box.guest?.sizeName ? `${box.guest.sizeName} (${base})` : base;
 }
 
 function platformOfUnofferedDevice(os: string): DevicePlatform {
@@ -308,6 +310,7 @@ export interface OfferView {
   /** What a box of this offer can resize, and how (061); absent when nothing. */
   readonly resizing?: Resizing;
   readonly snapshotting?: Snapshotting;
+  readonly presetSizes?: readonly { readonly preset: "small" | "medium" | "large" | "largest"; readonly name: string; readonly words: string }[];
   /** The box user can become root, or Administrator, on this backend. */
   readonly admin: boolean;
   /** Its desktop follows the viewer's size; null for a kind without a desktop. */
@@ -378,6 +381,8 @@ export function kindViews(
     const hosts = backend.hosts ?? [];
     const largest = backend.largestBox?.(kind.id) ?? null;
     const onlyWhenNamed = isOnlyWhenNamed(backend.id);
+    const kindSizeConfig = kindSizes(kind.id, changes);
+    const mappedPresets = backend.presetSizes?.(kind.id, kindSizeConfig) ?? null;
     const offer: OfferView = {
       backend: backend.id,
       name: providerName({ label, hosts, id: backend.id }),
@@ -392,6 +397,7 @@ export function kindViews(
       ...(DEVICE_HOST_KINDS.has(kind.id) && offeredWords(backend.macCapabilities?.() ?? []) ? { devices: offeredWords(backend.macCapabilities!())! } : {}),
       ...(backend.resizing?.(kind.id) ? { resizing: backend.resizing(kind.id)! } : {}),
       ...(backend.snapshotting?.(kind.id) ? { snapshotting: backend.snapshotting(kind.id)! } : {}),
+      ...(mappedPresets?.length ? { presetSizes: mappedPresets.map((entry) => ({ preset: entry.preset, name: entry.name, words: describeSize(entry.size) })) } : {}),
       admin,
       resizable: desktopDisplays(kind.capabilities.displays)[0]?.resizable ?? null,
       typicalReadyMs: typical[key] ?? null,
@@ -400,7 +406,7 @@ export function kindViews(
       gpuRoom: gpus[key] ?? null,
       gpuParts: gpuPartsOffered(kind),
       ...cardReachOf(gpus[key]?.reach ?? backend.cardReach?.(kind.id) ?? null),
-      ...(largest && !fits(kindSizes(kind.id, changes).largest, largest) ? { largest: sizeView(largest) } : {}),
+      ...(largest && !fits(kindSizeConfig.largest, largest) ? { largest: sizeView(largest) } : {}),
       ...(onlyWhenNamed ? { onlyWhenNamed: true } : {}),
     };
     const computerUse = kind.capabilities.computerUse !== null;

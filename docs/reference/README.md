@@ -10,3 +10,4 @@ Made from the code, so it says what this version of bb-box does.
 - [Kinds and sizes](kinds.md): the kinds, the backends that offer them, and their sizes.
 - [Health checks](checks.md): every check `bb box doctor` can report.
 - [Files](files.md): the panel's calls for a box's own files.
+- [Provider plugin contract](provider-plugin-contract.md): the `bbBox.v1.*` RPC contract for external provider plugins.

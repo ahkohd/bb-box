@@ -107,7 +107,7 @@ Fork a box: a new box of this thread from a snapshot of one of its boxes, or fro
 
 ## box_grant
 
-Grant a program in a macOS box macOS permissions, such as Accessibility or Screen Recording, with no prompt. On Tart's and Namespace's macOS boxes, and on Macs of the SSH host pool with SIP off; Linux, Windows and shared boxes refuse. The program must be the box user's, or an app in /Applications, and signed: sign it with the box's identity, codesign -s "bb-box local code signing", so a rebuild keeps the grant; on Namespace, run codesign in the box user's session, through sudo launchctl asuser "$(id -u)" sudo -u "$(id -un)". Commands box_run runs have the microphone and camera already, except on Namespace.
+Grant a program in a macOS box macOS permissions, such as Accessibility or Screen Recording, with no prompt. On Tart's and Namespace's macOS boxes, plugin macOS boxes whose provider allows TCC grants, and Macs of the SSH host pool with SIP off; Linux, Windows, shared boxes and plugin boxes without TCC grants refuse. The program must be the box user's, or an app in /Applications, and signed: sign it with the box's identity, codesign -s "bb-box local code signing", so a rebuild keeps the grant; on Namespace, run codesign in the box user's session, through sudo launchctl asuser "$(id -u)" sudo -u "$(id -un)". Commands box_run runs have the microphone and camera already, except on Namespace.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |

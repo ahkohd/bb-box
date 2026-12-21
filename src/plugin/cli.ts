@@ -272,16 +272,26 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             if (options.json) return json(kinds);
             const kindsSet = app.kindsSet(audience).map(kindsSetWords);
             const namedOnly = (app.onlyWhenNamed?.(audience) ?? []).map(onlyWhenNamedWords);
+            const withheld = await app.boxes.withheldKinds(undefined, audience);
+            const withheldLines = withheld.length
+              ? [`Kinds you cannot acquire now:\n${withheld.map((kind) => `- ${kind.kind}: ${kind.label}. ${kind.words}`).join("\n")}`]
+              : [];
             if (!kinds.length && app.boxes.kinds().length) return out(NONE_SERVES_THREAD);
-            if (!kinds.length) return out(`No backend is on, so there are no kinds. bb box setup docker sets up Docker on the machine that runs BB; or add one with bb box backend add <type>, or in ${PRODUCT}'s settings.`);
+            if (!kinds.length && !withheldLines.length) return out(`No backend is on, so there are no kinds. bb box setup docker sets up Docker on the machine that runs BB; or add one with bb box backend add <type>, or in ${PRODUCT}'s settings.`);
             return out(
               kinds
                 .map((kind) => {
                   const presets = kind.presets.map((preset) => `  ${preset.name}${preset.name === kind.defaultPreset ? " (default)" : ""}: ${preset.words}`);
-                  return [`${kind.id}: ${kind.label}${kind.gpu ? " (GPU)" : ""}, on ${kind.offers.map((offer) => (offer.onlyWhenNamed ? `${offer.name} (only when named)` : offer.name)).join(", ")}.${kind.onlyWhenNamed ? ` ${namedOnlyKindLine(kind.offers.map((offer) => offer.name))}` : ""} ${kind.description} ${[adminText(kind), dockerText(kind), kindResizeText(kind), kindSnapshotText(kind)].filter(Boolean).join(" ")}`, ...presets, `  largest: ${kind.largest.words}`, ...kind.offers.flatMap((offer) => (offer.largest ? [`  largest on ${offer.name}: ${offer.largest.words}`] : []))].join("\n");
+                  const mapped = kind.offers.flatMap((offer) =>
+                    offer.presetSizes?.length
+                      ? [`  sizes on ${offer.name}: ${offer.presetSizes.map((entry) => `${entry.preset} -> ${entry.name} (${entry.words})`).join(", ")}`]
+                      : [],
+                  );
+                  return [`${kind.id}: ${kind.label}${kind.gpu ? " (GPU)" : ""}, on ${kind.offers.map((offer) => (offer.onlyWhenNamed ? `${offer.name} (only when named)` : offer.name)).join(", ")}.${kind.onlyWhenNamed ? ` ${namedOnlyKindLine(kind.offers.map((offer) => offer.name))}` : ""} ${kind.description} ${[adminText(kind), dockerText(kind), kindResizeText(kind), kindSnapshotText(kind)].filter(Boolean).join(" ")}`, ...presets, `  largest: ${kind.largest.words}`, ...kind.offers.flatMap((offer) => (offer.largest ? [`  largest on ${offer.name}: ${offer.largest.words}`] : [])), ...mapped].join("\n");
                 })
                 .concat(kindsSet)
                 .concat(namedOnly)
+                .concat(withheldLines)
                 .join("\n"),
             );
           },

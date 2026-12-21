@@ -112,9 +112,12 @@ export function withoutStop(text: string): string {
 }
 
 export function seenByAgent(box: BoxRecord): BoxRecord {
+  const rawWaiting = box.agentWaitingOn !== undefined && box.agentWaitingOn !== null ? box.agentWaitingOn : box.waitingOn;
+  const waitingOn = rawWaiting ? factsOnly(rawWaiting, "").replace(/:\s*\./g, ".") || null : rawWaiting;
   return {
     ...box,
     error: errorForAgent(box),
+    waitingOn,
     resize: box.resize?.error ? { ...box.resize, error: factsOnly(box.resize.error, "") || null } : box.resize,
     guest: box.guest?.facts ? { ...box.guest, facts: box.guest.facts.map((fact) => ({ ...fact, value: factsOnly(fact.value, "") })).filter((fact) => fact.value) } : box.guest,
   };
@@ -382,7 +385,7 @@ const IN_BOX_USERS_SESSION = 'sudo launchctl asuser "$(id -u)" sudo -u "$(id -un
 
 export function ownProcessHint(backend: string, program: string): string {
   const provider = backend.split(":")[0];
-  if (provider === "namespace") return `Start it through launchd in the box user's session, as ${IN_BOX_USERS_SESSION} launchctl submit -l <label> -o <log> -- ${program} <arguments>, so that it is its own responsible process and its grants apply; remove it the same way with launchctl remove <label>. box_run's commands on Namespace run outside that session, so launchctl submit alone fails.`;
+  if (provider === "namespace" || provider === "plugin") return `On this backend, box_run runs outside the box user's launchd session, so launchctl submit alone fails. A process launched through ${IN_BOX_USERS_SESSION} launchctl submit -l <label> -o <log> -- ${program} <arguments> runs in that session as its own responsible process, where its grants apply; ${IN_BOX_USERS_SESSION} launchctl remove <label> removes it.`;
   if (provider === "ssh-pool") return `Run it through bb-box-own, as bb-box-own ${program} <arguments>, so that it is its own responsible process and its grants apply.`;
   return `Start it through launchd from a box_run command with desktop true, as launchctl submit -l <label> -o <log> -- ${program} <arguments>, so that it is its own responsible process and its grants apply; launchctl remove <label> when it is done.`;
 }
@@ -400,7 +403,12 @@ export function offersText(kind: KindView): string {
 function kindSizesText(kind: KindView): string {
   const presets = kind.presets.map((preset) => `${preset.name} (${preset.words}${preset.name === kind.defaultPreset ? ", the default" : ""})`);
   const smaller = kind.offers.flatMap((offer) => (offer.largest ? [`, and on ${offer.name} up to ${offer.largest.words}`] : []));
-  return `${presets.join(", ")}; custom up to ${kind.largest.words}${smaller.join("")}`;
+  const mapped = kind.offers.flatMap((offer) =>
+    offer.presetSizes?.length
+      ? [`; on ${offer.name}: ${offer.presetSizes.map((entry) => `${entry.preset} -> ${entry.name} (${entry.words})`).join(", ")}`]
+      : [],
+  );
+  return `${presets.join(", ")}; custom up to ${kind.largest.words}${smaller.join("")}${mapped.join("")}`;
 }
 
 /** "just now", "1 minute ago", "3 hours ago", "2 days ago". */
@@ -512,6 +520,7 @@ export const boxParam = z.string().min(1).describe("The box's name or ID, from b
 const GRANT_BLOCK_WORDS: Readonly<Record<GrantBlock, string>> = {
   "sip-on": "System Integrity Protection is on",
   "unknown-database": "its TCC database has columns BB Box does not know, as a newer macOS may have",
+  "provider-disabled": "its provider plugin does not allow writing macOS permission rows",
 };
 
 export function grantsText(grants: BoxGrants): string {
@@ -742,7 +751,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const settled = await ready(app, box, signal);
         if (!settled || isAcquiring(settled)) {
           const latest = settled ?? (await boxes.find(box.id)) ?? box;
-          return `${startingWords(latest, !!settled && boxes.stopping)}${next(`box_status with box "${box.name}" says when it is ready.`)}`;
+          return `${startingWords(seenByAgent(latest), !!settled && boxes.stopping)}${next(`box_status with box "${box.name}" says when it is ready.`)}`;
         }
         if (settled.state === "failed") {
           const said = `Box ${settled.name} failed: ${errorForAgent(settled) ?? "no reason given"}`;
@@ -823,12 +832,13 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         };
         const grants = await boxes.grants(box, signal);
         if (box.state === "ready") await app.devices.freshSettings(box);
+        const unavailable = app.backends.get(box.backend)?.unavailableReason?.() ?? null;
         const read = app.boxLog.newestEvents(box.id, RECENT_EVENTS);
         const events = (read?.events ?? []).map((event) => mayReadEvent(caller, standing, event)
           ? eventForAgent(event, box.agentError)
           : eventForAgent({ ...event, words: null, agentWords: null }));
         const recent = read && events.length ? `\n${historyText(box, events, RECENT_EVENTS, read.total)}` : "";
-        return `${boxDetail(seenByAgent(box), app.control(box))}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
+        return `${boxDetail(seenByAgent(box), app.control(box))}${unavailable ? `\n${unavailable}` : ""}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
       } catch (error) {
         return failure(error, "Checking the box");
       }
@@ -838,7 +848,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
   registerTool({
     name: "box_grant",
     description:
-      "Grant a program in a macOS box macOS permissions, such as Accessibility or Screen Recording, with no prompt. On Tart's and Namespace's macOS boxes, and on Macs of the SSH host pool with SIP off; Linux, Windows and shared boxes refuse. The program must be the box user's, or an app in /Applications, and signed: sign it with the box's identity, codesign -s \"bb-box local code signing\", so a rebuild keeps the grant; on Namespace, run codesign in the box user's session, through sudo launchctl asuser \"$(id -u)\" sudo -u \"$(id -un)\". Commands box_run runs have the microphone and camera already, except on Namespace.",
+      "Grant a program in a macOS box macOS permissions, such as Accessibility or Screen Recording, with no prompt. On Tart's and Namespace's macOS boxes, plugin macOS boxes whose provider allows TCC grants, and Macs of the SSH host pool with SIP off; Linux, Windows, shared boxes and plugin boxes without TCC grants refuse. The program must be the box user's, or an app in /Applications, and signed: sign it with the box's identity, codesign -s \"bb-box local code signing\", so a rebuild keeps the grant; on Namespace, run codesign in the box user's session, through sudo launchctl asuser \"$(id -u)\" sudo -u \"$(id -un)\". Commands box_run runs have the microphone and camera already, except on Namespace.",
     presentation: { label: { pending: "Granting permissions", completed: "Granted permissions" } },
     parameters: z.object({
       box: boxParam,

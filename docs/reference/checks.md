@@ -222,3 +222,12 @@ What `bb box doctor`, and each backend's check on the settings page, can report,
 | `boat.android` | Android | Whether boat.dev offers Android boxes: the Android SDK's licence accepted in its settings, its Android template and the devices in it, and the largest size the plan allows them. |
 | `boat.templates` | Templates | The stopped template sandbox each kind's boxes fork: when it was built, whether a new one is due, and whether one is being built. |
 | `boat.sandboxes` | Sandboxes | The boat sandboxes BB Box holds for its boxes, each with its state, size, price an hour and age, and any no box claims. |
+
+## Provider plugin
+
+| ID | Name | What it checks |
+| --- | --- | --- |
+| `plugin.installed` | Provider plugin | The configured provider plugin is installed and running in BB. |
+| `plugin.contract` | Provider contract | The provider plugin answers bbBox.v1.describe with contract version 1 and valid kinds and sizes. |
+| `plugin.doctor` | Provider checks | The provider plugin's bbBox.v1.doctor method answered with valid checks. |
+| `plugin.check.<id>` | &lt;id> | A health check reported by the provider plugin's bbBox.v1.doctor method. |

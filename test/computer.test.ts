@@ -213,11 +213,50 @@ test("a driver socket that starts with ~/ is in the home of the user the command
   const home = tempDir("bb-box-cua-");
   mkdirSync(join(home, "it's here"));
   writeFileSync(join(home, "it's here", "cua-driver.json"), JSON.stringify(emptyDesktop()));
-  const script = `HOME='${home}' && PATH='${FAKE_CUA_BIN}':"$PATH" && export HOME PATH && ${driverCommand("macos", "~/it's here/cua-driver.json")}`;
+  const script = `HOME='${home}' && PATH='${FAKE_CUA_BIN}':"$PATH" && export HOME PATH && ${driverCommand("linux", "~/it's here/cua-driver.json")}`;
   const channel = await openRoute({ type: "command", argv: ["sh", "-c", script] });
   const session = await McpSession.open(channel, CLIENT);
   assert.deepEqual((await session.call("list_windows", {}, { timeoutMs: 5_000 })).structuredContent?.windows, []);
   await session.close("Done.");
+  assert.equal(driverCommand("macos", "~/it's here/cua-driver.json"), `cua=/usr/local/bin/cua-driver; [ -x "$cua" ] || cua=cua-driver; exec "$cua" mcp --socket "$HOME"/'it'\\''s here/cua-driver.json'`);
   assert.equal(driverCommand("windows", "~/cua.sock"), "& cua-driver mcp --socket (Join-Path $HOME 'cua.sock')");
   assert.equal(driverCommand("linux", "/tmp/~/cua.sock"), "exec cua-driver mcp --socket '/tmp/~/cua.sock'");
+});
+
+test("an MCP call restarts its idle timeout while bytes arrive and enforces the total cap mid-answer", async () => {
+  const { session, other } = await opened();
+
+  const slowCall = session.call("screenshot", {}, { timeoutMs: 120, maxTimeoutMs: 1_000 });
+  await until(() => other.sent.length === 3);
+  const callReq = other.sent[2]!;
+  const payload = JSON.stringify({ jsonrpc: "2.0", id: callReq.id, result: { content: [{ type: "image", data: "x".repeat(4_000) }], isError: false } }) + "\n";
+  const part = Math.floor(payload.length / 4);
+  for (let i = 0; i < 4; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    other.send(payload.slice(i * part, i === 3 ? payload.length : (i + 1) * part));
+  }
+  const ok = await slowCall;
+  assert.equal(ok.isError, false);
+
+  const cappedCall = session.call("screenshot", {}, { timeoutMs: 120, maxTimeoutMs: 260 });
+  await until(() => other.sent.length === 4);
+  const sender = setInterval(() => other.send(" ".repeat(500)), 50);
+  try {
+    await assert.rejects(
+      cappedCall,
+      /The computer-use driver's answer was still arriving after 1 s: .+ of it at .+\./,
+    );
+  } finally {
+    clearInterval(sender);
+  }
+  other.send("\n");
+
+  const stalledCall = session.call("screenshot", {}, { timeoutMs: 120, maxTimeoutMs: 1_000 });
+  await until(() => other.sent.some((msg) => msg.method === "tools/call" && msg.id === 4));
+  other.send(" ".repeat(1_500));
+  await assert.rejects(
+    stalledCall,
+    /The computer-use driver's answer stopped arriving after .+ at .+ \(no bytes for 1 s\)\./,
+  );
+  await session.close("Done.");
 });

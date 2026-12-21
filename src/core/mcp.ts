@@ -9,7 +9,29 @@ import { PRODUCT } from "../brand.ts";
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 /** The longest line bb-box reads: a screenshot is one line of base64. */
 const MAX_LINE_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MAX_REQUEST_TIMEOUT_MS = 5 * 60_000;
 const NEWLINE = 0x0a;
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
+  if (bytes >= 1_000) return `${Math.max(1, Math.round(bytes / 1_000))} KB`;
+  return `${bytes} B`;
+}
+
+function formatRate(bytes: number, elapsedMs: number): string {
+  const perSecond = bytes / Math.max(0.001, elapsedMs / 1000);
+  if (perSecond >= 1_000_000) return `${(perSecond / 1_000_000).toFixed(1)} MB/s`;
+  if (perSecond >= 1_000) return `${Math.max(1, Math.round(perSecond / 1_000))} KB/s`;
+  return `${Math.max(1, Math.round(perSecond))} B/s`;
+}
+
+function formatDuration(ms: number): string {
+  if (ms >= 60_000 && ms % 60_000 === 0) {
+    const minutes = ms / 60_000;
+    return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+  }
+  return `${Math.max(1, Math.round(ms / 1000))} s`;
+}
 
 export interface McpContent {
   readonly type: string;
@@ -45,6 +67,7 @@ export class McpError extends Error {
 interface Pending {
   resolve(value: unknown): void;
   reject(error: Error): void;
+  activity(lineBytes: number, lineStartedAt: number | null, now: number): void;
 }
 
 interface Message {
@@ -59,28 +82,37 @@ export class McpSession {
   readonly #writer: WritableStreamDefaultWriter<Uint8Array>;
   readonly #pending = new Map<number, Pending>();
   readonly #onClose: (error: Error) => void;
+  readonly #now: () => number;
   #next = 1;
   #closed: Error | null = null;
   #ended: Promise<void> | null = null;
 
-  private constructor(channel: ByteChannel, onClose: (error: Error) => void) {
+  private constructor(channel: ByteChannel, onClose: (error: Error) => void, now: () => number = Date.now) {
     this.#channel = channel;
     this.#writer = channel.writable.getWriter();
     this.#onClose = onClose;
+    this.#now = now;
     void this.#read();
   }
 
   /** Starts a session: initialize, then the initialized notification. Closes the channel if that fails. */
   static async open(
     channel: ByteChannel,
-    options: { client: { name: string; version: string }; timeoutMs: number; signal?: AbortSignal; onClose?: (error: Error) => void },
+    options: {
+      client: { name: string; version: string };
+      timeoutMs: number;
+      maxTimeoutMs?: number;
+      now?: () => number;
+      signal?: AbortSignal;
+      onClose?: (error: Error) => void;
+    },
   ): Promise<McpSession> {
-    const session = new McpSession(channel, options.onClose ?? (() => {}));
+    const session = new McpSession(channel, options.onClose ?? (() => {}), options.now);
     try {
       await session.request(
         "initialize",
         { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: options.client },
-        { timeoutMs: options.timeoutMs, signal: options.signal },
+        { timeoutMs: options.timeoutMs, maxTimeoutMs: options.maxTimeoutMs, signal: options.signal },
       );
       await session.#send({ jsonrpc: "2.0", method: "notifications/initialized" });
       return session;
@@ -95,7 +127,7 @@ export class McpSession {
   }
 
   /** Calls a tool. A result with isError is returned, not thrown: it is the tool's answer. */
-  async call(name: string, args: Record<string, unknown>, options: { timeoutMs: number; signal?: AbortSignal }): Promise<McpResult> {
+  async call(name: string, args: Record<string, unknown>, options: { timeoutMs: number; maxTimeoutMs?: number; signal?: AbortSignal }): Promise<McpResult> {
     const result = (await this.request("tools/call", { name, arguments: args }, options)) as Partial<McpResult> | null;
     return {
       content: Array.isArray(result?.content) ? result.content : [],
@@ -104,13 +136,20 @@ export class McpSession {
     };
   }
 
-  request(method: string, params: unknown, options: { timeoutMs: number; signal?: AbortSignal }): Promise<unknown> {
+  request(method: string, params: unknown, options: { timeoutMs: number; maxTimeoutMs?: number; signal?: AbortSignal }): Promise<unknown> {
     if (this.#closed) return Promise.reject(this.#closed);
     const id = this.#next++;
     return new Promise((resolve, reject) => {
       const { signal } = options;
+      const idleMs = options.timeoutMs;
+      const capMs = Math.max(idleMs, options.maxTimeoutMs ?? DEFAULT_MAX_REQUEST_TIMEOUT_MS);
+      const startedAt = this.#now();
+      const deadline = startedAt + capMs;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let seenBytes = 0;
+      let seenStartedAt: number | null = null;
       const settle = () => {
-        clearTimeout(timer);
+        if (timer !== undefined) clearTimeout(timer);
         signal?.removeEventListener("abort", abort);
         this.#pending.delete(id);
       };
@@ -120,8 +159,25 @@ export class McpSession {
         reject(error);
       };
       const abort = () => cancel(signal!.reason instanceof Error ? signal!.reason : new Error("The call was cancelled."));
-      const timer = setTimeout(() => cancel(new Error(`The computer-use driver did not answer ${method} within ${Math.round(options.timeoutMs / 1000)} s.`)), options.timeoutMs);
-      timer.unref?.();
+      const timeoutError = (capReached: boolean, now: number): Error => {
+        if (seenBytes > 0) {
+          const rate = formatRate(seenBytes, now - (seenStartedAt ?? startedAt));
+          if (capReached) {
+            return new Error(`The computer-use driver's answer was still arriving after ${formatDuration(capMs)}: ${formatBytes(seenBytes)} of it at ${rate}.`);
+          }
+          return new Error(`The computer-use driver's answer stopped arriving after ${formatBytes(seenBytes)} at ${rate} (no bytes for ${formatDuration(idleMs)}).`);
+        }
+        return new Error(`The computer-use driver did not answer ${method} within ${Math.round(idleMs / 1000)} s.`);
+      };
+      const schedule = (now: number) => {
+        if (timer !== undefined) clearTimeout(timer);
+        const remainingToCap = deadline - now;
+        const delay = Math.max(0, Math.min(idleMs, remainingToCap));
+        const capReached = remainingToCap <= idleMs;
+        timer = setTimeout(() => cancel(timeoutError(capReached, this.#now())), delay);
+        timer.unref?.();
+      };
+      schedule(startedAt);
       this.#pending.set(id, {
         resolve: (value) => {
           settle();
@@ -130,6 +186,13 @@ export class McpSession {
         reject: (error) => {
           settle();
           reject(error);
+        },
+        activity: (lineBytes, lineStartedAt, now) => {
+          if (lineBytes > 0) {
+            seenBytes = lineBytes;
+            if (seenStartedAt === null) seenStartedAt = lineStartedAt ?? now;
+          }
+          schedule(now);
         },
       });
       if (signal?.aborted) return abort();
@@ -163,22 +226,27 @@ export class McpSession {
     const reader = this.#channel.readable.getReader();
     let parts: Uint8Array[] = [];
     let length = 0;
+    let lineStartedAt: number | null = null;
     try {
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
+        const now = this.#now();
         let start = 0;
         for (let at = value.indexOf(NEWLINE); at !== -1; at = value.indexOf(NEWLINE, start)) {
           parts.push(value.subarray(start, at));
           this.#line(Buffer.concat(parts).toString("utf8"));
           parts = [];
           length = 0;
+          lineStartedAt = null;
           start = at + 1;
         }
         if (start < value.byteLength) {
+          if (lineStartedAt === null) lineStartedAt = now;
           parts.push(value.subarray(start));
           length += value.byteLength - start;
           if (length > MAX_LINE_BYTES) throw new Error(`the driver sent a message over ${MAX_LINE_BYTES / 1024 / 1024} MiB`);
+          for (const pending of this.#pending.values()) pending.activity(length, lineStartedAt, now);
         }
       }
       this.#end(new McpClosedError("The computer-use driver ended the session."));

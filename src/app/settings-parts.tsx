@@ -20,6 +20,7 @@ const PROVIDER_ICONS: Readonly<Record<string, string>> = {
   tart: "bb-box/laptop",
   "ssh-pool": "bb-box/server",
   microsandbox: "bb-box/plug",
+  plugin: "bb-box/plug",
 };
 
 const CLOUD_PROVIDERS = new Set(["hetzner", "namespace"]);
