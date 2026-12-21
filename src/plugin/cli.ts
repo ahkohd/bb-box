@@ -272,8 +272,12 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             if (options.json) return json(kinds);
             const kindsSet = app.kindsSet(audience).map(kindsSetWords);
             const namedOnly = (app.onlyWhenNamed?.(audience) ?? []).map(onlyWhenNamedWords);
+            const withheld = await app.boxes.withheldKinds(undefined, audience);
+            const withheldLines = withheld.length
+              ? [`Kinds you cannot acquire now:\n${withheld.map((kind) => `- ${kind.kind}: ${kind.label}. ${kind.words}`).join("\n")}`]
+              : [];
             if (!kinds.length && app.boxes.kinds().length) return out(NONE_SERVES_THREAD);
-            if (!kinds.length) return out(`No backend is on, so there are no kinds. bb box setup docker sets up Docker on the machine that runs BB; or add one with bb box backend add <type>, or in ${PRODUCT}'s settings.`);
+            if (!kinds.length && !withheldLines.length) return out(`No backend is on, so there are no kinds. bb box setup docker sets up Docker on the machine that runs BB; or add one with bb box backend add <type>, or in ${PRODUCT}'s settings.`);
             return out(
               kinds
                 .map((kind) => {
@@ -287,6 +291,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
                 })
                 .concat(kindsSet)
                 .concat(namedOnly)
+                .concat(withheldLines)
                 .join("\n"),
             );
           },

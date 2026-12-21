@@ -62,9 +62,13 @@ export const LOGIN_BACKOFF_MAX_MS = 15 * 60_000;
 
 export type SshKeyType = "ssh-ed25519" | "ssh-rsa";
 
-const OPENSSH_LOGIN_REFUSED_LINE =
-  /^(?:(?:debug\d|ssh): |[^\s:@/]+@[^\s:/]+: |[^\s:@/]+: )?(?:Permission denied \([^)\r\n]+\)|Too many authentication failures|No more authentication methods to try)(?:[.\s:]|$)/m;
-const OPENSSH_AUTH_FAILED_LINE = /^(?:(?:ssh: |[^\s:@/]+@[^\s:/]+: )?Authentication failed\.?)$/m;
+const SSH_LOGIN_HOST = String.raw`(?:[^\s:/@]+|\[[0-9A-Fa-f:]+\]|[0-9A-Fa-f:]*:[0-9A-Fa-f:]+)`;
+const SSH_LOGIN_PREFIX = String.raw`(?:ssh: |[^\s:@/]+@${SSH_LOGIN_HOST}: |(?:[^\s:/@]+|\[[0-9A-Fa-f:]+\]): )`;
+const OPENSSH_LOGIN_REFUSED_LINE = new RegExp(
+  `^(?:debug\\d: |${SSH_LOGIN_PREFIX})?(?:Permission denied \\([^)\\r\\n]+\\)|Too many authentication failures|No more authentication methods to try)(?:[.\\s:]|$)`,
+  "m",
+);
+const OPENSSH_AUTH_FAILED_LINE = new RegExp(`^(?:${SSH_LOGIN_PREFIX})?Authentication failed\\.?$`, "m");
 
 export function isLoginRefused(stderr: string): boolean {
   return OPENSSH_LOGIN_REFUSED_LINE.test(stderr) || OPENSSH_AUTH_FAILED_LINE.test(stderr);

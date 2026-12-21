@@ -1015,6 +1015,37 @@ process.exit(255);
   assert.equal(backoff.check(target), null);
 });
 
+test("IPv6 login refusals start the 60-second login back-off", () => {
+  const now = Date.parse("2030-01-01T00:00:00Z");
+  const backoff = new LoginBackoff(() => now);
+  const v6 = at("2001:db8::10");
+  const v6Bracketed = at("2001:db8::11");
+  const ssh = new Ssh({ keyPath: "/k", loginBackoff: backoff });
+  assert.equal(ssh.isLoginBackedOff(v6), false);
+
+  const dir = tempDir("ssh-ipv6-backoff");
+  const binary = join(dir, "ssh");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+const target = process.argv.find((arg) => arg.startsWith("box@"));
+process.stderr.write(target.includes("::11") ? "box@[2001:db8::11]: Permission denied (publickey).\\n" : "box@2001:db8::10: Permission denied (publickey).\\n");
+process.exit(255);
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+  const v6Ssh = new Ssh({ keyPath: "/k", binary, loginBackoff: backoff });
+  return Promise.all([
+    v6Ssh.run(v6, "true").then(() => {
+      assert.equal(v6Ssh.isLoginBackedOff(v6), true);
+    }),
+    v6Ssh.run(v6Bracketed, "true").then(() => {
+      assert.equal(v6Ssh.isLoginBackedOff(v6Bracketed), true);
+    }),
+  ]).then(() => undefined);
+});
+
 test("ssh.retire stops new commands from reusing an old master without killing active sessions", async () => {
   const { ssh, log } = fakeSsh({ share: true });
   const target = at("192.0.2.46");

@@ -4200,6 +4200,18 @@ test("a box whose video is shown only by choice, as a Tart Mac's, offers video b
   assert.deepEqual([chosen.video, chosen.videoByDefault], [true, false]);
   const usual = await state(FAKE_SELKIES_KIND);
   assert.deepEqual([usual.video, usual.videoByDefault], [true, true]);
+
+  const selkiesOnly: BoxKind = {
+    ...FAKE_SELKIES_KIND,
+    capabilities: { ...FAKE_SELKIES_KIND.capabilities, displays: FAKE_SELKIES_KIND.capabilities.displays.filter((display) => display.protocol === "selkies" && display.shows !== "device") },
+  };
+  const { harness, app, box } = await desktopBox({ kind: selkiesOnly });
+  t.after(() => harness.lifecycle.dispose());
+  const exported = app.configuration.exported();
+  const applied = (await harness.behavior.callRpc("config.apply", { draft: { ...exported, general: { ...exported.general, video: false } }, revision: exported.revision })) as { ok: boolean };
+  assert.equal(applied.ok, true);
+  const onlyVideo = (await harness.behavior.callRpc("desktop", { threadId: THREAD, box: box.id })) as { video: boolean; videoByDefault: boolean };
+  assert.deepEqual([onlyVideo.video, onlyVideo.videoByDefault], [true, true]);
 });
 
 test("a box whose video comes from elsewhere, as a Windows VM's on a Mac, gets a viewer's keys on its own server, which gives the viewer with control its clipboard, and is told no size, while the pointer goes to the video's source (#865)", async (t) => {
@@ -7606,6 +7618,28 @@ test("box_acquire and bb box acquire take a device, refuse it on other kinds, an
   assert.ok(!isError(await tool("box_acquire", { kind: "linux" })), "a box with no device is as before");
   assert.ok(asked.every((kind) => !offered.has(kind)), "a backend is asked only for a kind no backend offers");
   assert.deepEqual(asked.filter((kind) => kind === "ios"), ["ios", "ios", "ios"], "by acquire twice, then by box_list");
+});
+
+test("box_status reports an unavailable provider plugin from the box record and bb box kinds lists withheld kinds", async (t) => {
+  const { harness, app, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  assert.ok(!isError(await tool("box_acquire", { kind: "linux" })));
+  const box = await only(app);
+  const backend = app.backends.active()[0]!;
+  Object.assign(backend, {
+    unavailableReason: () => "Provider plugin example-provider is disabled.",
+    power: async () => {
+      throw new Error("HTTP 503: plugin \"example-provider\" is not running (status: disabled)");
+    },
+    withheldKinds: async (kind: string) => (kind === "ios" ? [{ kind: "ios", why: "Provider plugin example-provider is disabled.", passing: true }] : []),
+  });
+  const status = await tool("box_status", { box: box.name });
+  assert.ok(!isError(status));
+  assert.match(text(status), /Provider plugin example-provider is disabled\./);
+  assert.doesNotMatch(text(status), /HTTP 503/);
+  const kindsCli = await harness.behavior.runCli(["kinds"]);
+  assert.equal(kindsCli.exitCode, 0);
+  assert.match(kindsCli.stdout ?? "", /Kinds you cannot acquire now:\n- ios: iOS Simulator\..*Provider plugin example-provider is disabled\./);
 });
 
 test("the box log names who stopped and started a box from the panel, a tool and bb box, in box-log.db beside BB Box's database, and the view and the doctor say so (069)", async (t) => {

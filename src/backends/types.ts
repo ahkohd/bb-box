@@ -360,6 +360,7 @@ export interface BoxIdentity {
    * claims its smallest free machine of at least that size.
    */
   readonly size: BoxSize;
+  readonly largest?: boolean;
   readonly projectId?: string | null;
   readonly projectName?: string | null;
   /**
@@ -765,6 +766,7 @@ export interface Backend {
     sizes: { readonly presets: Readonly<Record<"small" | "medium" | "large", MachineSize>>; readonly largest: MachineSize },
   ): readonly MappedPresetSize[] | null;
   guestDetails?(guest: Guest, signal?: AbortSignal): Promise<Pick<Guest, "facts" | "endsAt"> | null>;
+  unavailableReason?(): string | null;
 
   /**
    * Whether one more box of `kind` and `size` fits. `pending` gives the kind
@@ -1672,6 +1674,7 @@ export interface BackendDriver<C = unknown> {
    */
   readonly inherits?: { readonly from: string; readonly sets: readonly (readonly string[])[] };
   readonly several?: (fields: Readonly<Record<string, unknown>>) => HostNoTwoBackendsShare | EachLabelsWhatItMakes;
+  readonly keepsIdentityWhileInUse?: boolean;
   readonly longestName?: number;
   /**
    * Paths in bb-box's repository. The guide is the entry point: the settings

@@ -6236,6 +6236,33 @@ test("a video desktop's Display holds Show as VNC, and no choice of the box's po
   }
 });
 
+test("a video-only desktop hides Show as VNC and ignores a stored RFB choice", async () => {
+  const undo = withVideo();
+  try {
+    window.sessionStorage.setItem(streamChoiceKey("box_2"), "rfb");
+    const mac = desktopBox({
+      kind: "macos-desktop",
+      kindLabel: "macOS desktop",
+      display: { protocol: "selkies", resizable: true, clipboard: null, refresh: null, quality: null, macKeys: null },
+    });
+    const { handlers } = server([mac], { video: true, videoByDefault: false });
+    const slot = desktopTab(handlers);
+    await waitFor(() => expect(FakeSocket.made.some((made) => made.url.includes("stream=selkies"))).toBe(true));
+    expect(novnc.FakeRfb.made).toHaveLength(0);
+    const socket = videoSocket();
+    act(() => socket.open());
+    act(() => void socket.onmessage?.({ data: "MODE websockets" }));
+    act(() => void socket.onmessage?.({ data: videoFrame(5, true) }));
+    await slot.findByText("The agent has control.");
+    const menu = within(await openMenu(slot.getByRole("button", { name: "Desktop actions" })));
+    expect(menu.queryByRole("menuitem", { name: "Display" })).toBeNull();
+    expect(menu.queryByRole("menuitemcheckbox", { name: "Show as VNC" })).toBeNull();
+  } finally {
+    undo();
+    window.sessionStorage.clear();
+  }
+});
+
 test("Cmd and Option reach a Mac as its server names Command and Option, from a Mac's browser or another, and Cmd is Ctrl elsewhere from a Mac", () => {
   const keys = (keysym: number, code: string, os: string, mac: boolean, macKeys: "alt-command" | null) => {
     const key = boxKey(keysym, code, os, mac, macKeys);

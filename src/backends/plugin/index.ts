@@ -22,6 +22,7 @@ export const pluginDriver: BackendDriver<PluginConfig> = {
     const raw = fields[PLUGIN_KEYS.pluginId];
     return typeof raw === "string" && raw.trim() ? raw.trim() : null;
   },
+  keepsIdentityWhileInUse: true,
   longestName: LONGEST_PLUGIN_BACKEND_NAME,
   create: (config, context) => new PluginBackend(config, context),
 };

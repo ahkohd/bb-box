@@ -1397,3 +1397,264 @@ test("seenByAgent strips provider advice from waitingOn in both box_status and s
   assert.doesNotMatch(boxDetail(seenByAgent(withAgentWaiting)), /maintenance until 18:00/);
   assert.match(boxDetail(seenByAgent(withAgentWaiting)), /2 ahead, waited 45 s/);
 });
+
+test("upkeep backs off at 30 s then 60 s on failure and stops for unlisted or ending machines and unrenewable short certs", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const scheduled: { fn: () => void; ms: number; cleared: boolean }[] = [];
+  const provider = new FakePluginProvider({ now: () => now, describe: { maxMinutes: 60 }, useCertificates: true, certLifeMs: 30 * 60_000 });
+  const { backend } = setup({
+    provider,
+    now: () => now,
+    scheduleUpkeep: true,
+    schedule: (fn, ms) => {
+      const entry = { fn, ms, cleared: false };
+      scheduled.push(entry);
+      return { clear: () => void (entry.cleared = true) };
+    },
+  });
+  const guest = await backend.acquire(box("upk1"), null, acquireHooks().hooks, new AbortController().signal);
+  const initialUntil = provider.machines.get(guest.ref)!.untilMs;
+  const firstTimer = scheduled.at(-1)!;
+
+  now += firstTimer.ms;
+  provider.overrides.set(PLUGIN_RPC_METHODS.list, () => {
+    throw new Error("temporary outage");
+  });
+  firstTimer.fn();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(scheduled.at(-1)!.ms, 30_000);
+
+  const retry1 = scheduled.at(-1)!;
+  retry1.fn();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(scheduled.at(-1)!.ms, 60_000);
+
+  provider.overrides.delete(PLUGIN_RPC_METHODS.list);
+  provider.machines.delete(guest.ref);
+  const callsBeforeGone = provider.calls.length;
+  const retry2 = scheduled.at(-1)!;
+  const scheduledBeforeGone = scheduled.length;
+  retry2.fn();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(scheduled.length, scheduledBeforeGone);
+  assert.equal(provider.calls.length, callsBeforeGone + 1);
+
+  provider.injectMachine({ ref: "vm-cap", requestId: "req-cap", untilMs: initialUntil });
+  const guest2 = await backend.acquire(box("upk2"), null, acquireHooks().hooks, new AbortController().signal);
+  const until2 = provider.machines.get(guest2.ref)!.untilMs;
+  provider.overrides.set(PLUGIN_RPC_METHODS.extend, () => ({ until: new Date(until2).toISOString() }));
+  provider.certLifeMs = 5 * 60_000;
+  now = until2 - 8 * 60_000;
+  const scheduledBeforeCap = scheduled.length;
+  await backend.maintain();
+  assert.equal(scheduled.length, scheduledBeforeCap);
+  const renewCount = provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.renew).length;
+  assert.equal(renewCount, 1);
+});
+
+test("checkDocument refuses changing plugin-id while a plugin backend owns boxes", () => {
+  const before = {
+    ...emptyDocument(),
+    backends: [{ id: "plugin", type: "plugin", enabled: true, fields: { "plugin-id": "provider-a" } }],
+  };
+  const after = {
+    ...emptyDocument(),
+    backends: [{ id: "plugin", type: "plugin", enabled: true, fields: { "plugin-id": "provider-b" } }],
+  };
+  const blocked = checkDocument(after, {}, [pluginDriver], {
+    backends: new Map([["plugin", 1]]),
+    hosts: new Map(),
+    previousBackends: before.backends,
+  });
+  assert.ok(blocked.some((problem) => problem.path === "backends.plugin" && /provider-a/.test(problem.message) && /provider-b/.test(problem.message)));
+
+  const allowed = checkDocument(after, {}, [pluginDriver], {
+    backends: new Map(),
+    hosts: new Map(),
+    previousBackends: before.backends,
+  });
+  assert.deepEqual(allowed, []);
+});
+
+test("real wait timer cancels a late acquire ticket from an RPC that ignores abort", async () => {
+  const provider = new FakePluginProvider();
+  const { backend } = setup({ provider, config: { waitLimitSeconds: 1 } });
+  let releaseLate!: () => void;
+  const lateGate = new Promise<void>((resolve) => void (releaseLate = resolve));
+  provider.overrides.set(PLUGIN_RPC_METHODS.acquire, async () => {
+    await lateGate;
+    return { ticket: "tkt-ignored-abort" };
+  });
+
+  const started = Date.now();
+  const error = await backend.acquire(box("realtimer1"), null, acquireHooks().hooks, new AbortController().signal).catch((thrown: unknown) => thrown);
+  assert.ok(error instanceof BackendError && error.code === "no_capacity");
+  assert.ok(Date.now() - started < 1_800);
+
+  releaseLate();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const cancels = provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.cancel);
+  assert.ok(cancels.some((call) => (call.input as { ticket: string }).ticket === "tkt-ignored-abort"));
+});
+
+test("a certificate valid for exactly 10 minutes when sent passes despite delivery delay", async () => {
+  let now = Date.parse("2030-01-01T12:00:00.000Z");
+  const provider = new FakePluginProvider({ now: () => now, useCertificates: true, certLifeMs: 10 * 60_000 });
+  const { backend } = setup({ provider, now: () => now, scheduleUpkeep: false });
+  const origCall = provider.rpc.call;
+  const delayedRpc = {
+    ...provider.rpc,
+    call: async (pluginId: string, method: string, input: unknown, signal?: AbortSignal) => {
+      const answer = await origCall(pluginId, method, input, signal);
+      if (method === PLUGIN_RPC_METHODS.poll || method === PLUGIN_RPC_METHODS.renew) now += 100;
+      return answer;
+    },
+  };
+  const delayedBackend = disposed(
+    new PluginBackend({ pluginId: provider.pluginId, waitLimitSeconds: 60 }, testContext(new MemoryStorage(), "inst1", { id: "plugin" }), {
+      rpc: delayedRpc,
+      sshBinary: FAKE_SSH_BINARY,
+      now: () => now,
+      sleep: async () => {},
+      readyTimeoutMs: 20_000,
+      scheduleUpkeep: false,
+    }),
+  );
+  const guest = await delayedBackend.acquire(box("boundary1"), null, acquireHooks().hooks, new AbortController().signal);
+  assert.ok(guest.ref);
+  const transports = await delayedBackend.transports(guest, "linux");
+  now += 6 * 60_000;
+  const ok = await transports.command!.run("echo boundary-ok");
+  assert.equal(ok.stdout, "boundary-ok\n");
+  assert.ok(provider.calls.some((call) => call.method === PLUGIN_RPC_METHODS.renew));
+  void backend;
+});
+
+test("box_acquire with size largest selects an advertised provider size beyond the kind custom limit", async () => {
+  const provider = new FakePluginProvider({
+    describe: {
+      kinds: [
+        {
+          kind: "linux",
+          sizes: [
+            { name: "standard", cpus: 16, memoryGiB: 32 },
+            { name: "xl", cpus: 32, memoryGiB: 64 },
+          ],
+        },
+      ],
+    },
+  });
+  fakeSsh();
+  const pluginBackend = disposed(
+    new PluginBackend({ pluginId: provider.pluginId, waitLimitSeconds: 60 }, testContext(new MemoryStorage(), "inst1", { id: "plugin" }), {
+      rpc: provider.rpc,
+      sshBinary: FAKE_SSH_BINARY,
+      sleep: async () => {},
+      readyTimeoutMs: 20_000,
+      scheduleUpkeep: false,
+    }),
+  );
+  await pluginBackend.doctor();
+  const backends = new Backends({
+    storage: new MemoryStorage(),
+    installId: "inst1",
+    logError: () => {},
+    drivers: [{ ...pluginDriver, create: () => pluginBackend }],
+  });
+  await backends.configure(
+    { ...emptyDocument(), backends: [{ id: "plugin", type: "plugin", enabled: true, fields: { "plugin-id": provider.pluginId } }] },
+    {},
+  );
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends,
+    general: async () => generalConfig(emptyDocument()),
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  const acquired = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux", on: "plugin", size: { preset: "largest" } });
+  const ready = (await boxes.settled(acquired))!;
+  assert.equal(ready.state, "ready");
+  assert.equal(ready.guest?.sizeName, "xl");
+  assert.equal(ready.guest?.size?.cores, 32);
+  assert.equal(ready.guest?.size?.memoryMiB, 64 * 1024);
+});
+
+test("provider acquire and poll refusals give agents factual wording without provider instructions", async () => {
+  const { provider, backend } = setup();
+  provider.nextAcquireRefusal = "Quota exhausted. Contact your administrator.";
+  const acquireError = await backend.acquire(box("ref1"), null, acquireHooks().hooks, new AbortController().signal).catch((thrown: unknown) => thrown);
+  assert.ok(acquireError instanceof BackendError && acquireError.code === "no_capacity");
+  assert.match(acquireError.message, /Contact your administrator\./);
+  assert.equal(acquireError.agentMessage, "Fake farm refused the request.");
+
+  provider.nextPollRefusal = "No nodes available. Email support.";
+  const pollError = await backend.acquire(box("ref2"), null, acquireHooks().hooks, new AbortController().signal).catch((thrown: unknown) => thrown);
+  assert.ok(pollError instanceof BackendError && pollError.code === "no_capacity");
+  assert.match(pollError.message, /Email support\./);
+  assert.equal(pollError.agentMessage, "Fake farm refused the request.");
+});
+
+test("disabled provider plugin keeps held box readable, reports factual capacity refusal and withholds kinds", async () => {
+  const provider = new FakePluginProvider();
+  fakeSsh();
+  const pluginBackend = disposed(
+    new PluginBackend({ pluginId: provider.pluginId, waitLimitSeconds: 60 }, testContext(new MemoryStorage(), "inst1", { id: "plugin" }), {
+      rpc: {
+        ...provider.rpc,
+        call: async (pluginId, method, input, signal) => {
+          if (!provider.installed?.enabled) {
+            throw Object.assign(new Error(`HTTP 503: plugin "${pluginId}" is not running (status: disabled)`), { code: "plugin_not_running" });
+          }
+          return provider.rpc.call(pluginId, method, input, signal);
+        },
+      },
+      sshBinary: FAKE_SSH_BINARY,
+      sleep: async () => {},
+      readyTimeoutMs: 20_000,
+      scheduleUpkeep: false,
+    }),
+  );
+  await pluginBackend.doctor();
+  const backends = new Backends({
+    storage: new MemoryStorage(),
+    installId: "inst1",
+    logError: () => {},
+    drivers: [{ ...pluginDriver, create: () => pluginBackend }],
+  });
+  await backends.configure(
+    { ...emptyDocument(), backends: [{ id: "plugin", type: "plugin", enabled: true, fields: { "plugin-id": provider.pluginId } }] },
+    {},
+  );
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends,
+    general: async () => generalConfig(emptyDocument()),
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  const acquired = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux", on: "plugin" });
+  const ready = (await boxes.settled(acquired))!;
+  assert.equal(ready.state, "ready");
+
+  provider.installed = { ...provider.installed!, enabled: false, status: "disabled" };
+  const cap = await pluginBackend.capacity("linux", { cores: 2, memoryMiB: 4096, diskGiB: null }, []);
+  assert.equal(cap.ok, false);
+  assert.equal(cap.message, `Provider plugin ${provider.pluginId} is disabled.`);
+  assert.equal(cap.agentMessage, `Provider plugin ${provider.pluginId} is disabled.`);
+  assert.equal(pluginBackend.kinds().length, 0);
+  assert.deepEqual(await pluginBackend.withheldKinds("linux"), [
+    { kind: "linux", why: `Provider plugin ${provider.pluginId} is disabled.`, passing: true },
+  ]);
+  assert.equal(pluginBackend.unavailableReason(), `Provider plugin ${provider.pluginId} is disabled.`);
+
+  const refreshed = await boxes.refresh("thr_1", ready.id);
+  assert.equal(refreshed.state, "ready");
+  assert.equal(refreshed.id, ready.id);
+
+  provider.installed = { ...provider.installed!, enabled: true, status: "running" };
+  assert.ok((await pluginBackend.capacity("linux", { cores: 2, memoryMiB: 4096, diskGiB: null }, [])).ok);
+  assert.ok(pluginBackend.kinds().length > 0);
+});

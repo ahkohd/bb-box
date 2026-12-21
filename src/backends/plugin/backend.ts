@@ -50,6 +50,7 @@ import {
   type PluginRpcAccess,
   type PowerState,
   type ReleaseHooks,
+  type WithheldKind,
 } from "../types.ts";
 import type { PluginConfig } from "./config.ts";
 import {
@@ -96,12 +97,34 @@ const SSH_READY_TIMEOUT_MS = 5 * 60_000;
 const SSH_POLL_MS = 2_000;
 const RPC_RETRY_DELAY_MS = 2_000;
 const UPKEEP_RETRY_DELAY_MS = 30_000;
+const UPKEEP_MAX_RETRY_DELAY_MS = 5 * 60_000;
 const STALE_DEVICE_MS = 15 * 60_000;
 const MIN_EXTEND_LEAD_MS = 10_000;
 const DEFAULT_MIN_UPKEEP_DELAY_MS = 1_000;
 const DEFAULT_MAC_HELPER_READY_TIMEOUT_MS = 60_000;
 const MIB_PER_GIB = 1024;
 const SSH_COMMAND: CommandCapability = { transport: "ssh", shell: "sh", admin: true, inDesktopSession: false, streaming: true };
+
+class PluginUnavailableError extends Error {
+  readonly status: string;
+
+  constructor(pluginId: string, status: string) {
+    super(`Provider plugin ${pluginId} is ${status}.`);
+    this.name = "PluginUnavailableError";
+    this.status = status;
+  }
+}
+
+function pluginUnavailableStatus(error: unknown): string | null {
+  const code = errorCodeOf(error);
+  const message = errorMessageOf(error);
+  if (code === "plugin_not_found" || /plugin "[^"]+" not found/i.test(message)) return "not installed";
+  const statusMatch = /\(status:\s*([a-z0-9_-]+)\)/i.exec(message);
+  if (code === "plugin_not_running" || statusMatch) {
+    return statusMatch?.[1]?.toLowerCase() ?? "not running";
+  }
+  return null;
+}
 
 class QueueWaitLimitError extends Error {
   readonly lateTicket: string | undefined;
@@ -374,6 +397,9 @@ export class PluginBackend implements Backend {
   readonly #jumpTofuEntries = new Map<string, Promise<JumpTofuEntry>>();
   readonly #upkeepTimers = new Map<string, { clear(): void }>();
   readonly #upkeepRunning = new Set<string>();
+  readonly #upkeepFailures = new Map<string, number>();
+  readonly #certUnrenewable = new Set<string>();
+  #pluginStatus: string | null = null;
   #unrecordedTurn: Promise<unknown> = Promise.resolve();
   #jumpTofuTurn: Promise<unknown> = Promise.resolve();
   #described: PluginDescribe | null = null;
@@ -432,9 +458,49 @@ export class PluginBackend implements Backend {
     return rpc;
   }
 
+  unavailableReason(): string | null {
+    if (!this.#pluginStatus || this.#pluginStatus === "running") return null;
+    return `Provider plugin ${this.#config.pluginId} is ${this.#pluginStatus}.`;
+  }
+
+  #setPluginStatus(next: string): void {
+    const wasUnavailable = this.#pluginStatus !== null && this.#pluginStatus !== "running";
+    const isUnavailable = next !== "running";
+    if (this.#pluginStatus === next) return;
+    this.#pluginStatus = next;
+    if (wasUnavailable !== isUnavailable) this.#context.kindsChanged?.();
+  }
+
   async #call<T>(method: string, input: unknown, parse: (raw: unknown) => T, signal?: AbortSignal): Promise<T> {
-    const raw = await this.#rpc().call(this.#config.pluginId, method, input, signal);
+    let raw: unknown;
+    try {
+      raw = await this.#rpc().call(this.#config.pluginId, method, input, signal);
+    } catch (error) {
+      const status = pluginUnavailableStatus(error);
+      if (status !== null && !signal?.aborted) {
+        this.#context.logError(`${method} on ${this.label}`, error);
+        this.#setPluginStatus(status);
+        throw new PluginUnavailableError(this.#config.pluginId, status);
+      }
+      throw error;
+    }
+    this.#setPluginStatus("running");
     return parse(raw);
+  }
+
+  async #cleanupLateResponse(method: string, raw: unknown): Promise<void> {
+    const obj = raw as { readonly ticket?: unknown; readonly state?: unknown; readonly machine?: { readonly ref?: unknown } } | null;
+    if (method === PLUGIN_RPC_METHODS.acquire && typeof obj?.ticket === "string") {
+      await this.#call(PLUGIN_RPC_METHODS.cancel, { ticket: obj.ticket }, parseCancel).catch((error) =>
+        this.#context.logError(`cancel late ticket on ${this.label}`, error),
+      );
+    }
+    if (method === PLUGIN_RPC_METHODS.poll && obj?.state === "ready" && typeof obj.machine?.ref === "string") {
+      const ref = obj.machine.ref;
+      await this.#call(PLUGIN_RPC_METHODS.release, { ref }, parseRelease).catch((error) =>
+        this.#context.logError(`release late machine ${ref} on ${this.label}`, error),
+      );
+    }
   }
 
   async #callWithinDeadline<T>(
@@ -450,12 +516,22 @@ export class PluginBackend implements Backend {
     let timedOut = false;
     const onCallerAbort = () => controller.abort(signal.reason);
     signal.addEventListener("abort", onCallerAbort, { once: true });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort(new QueueWaitLimitError());
-    }, remaining);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const rpcPromise = this.#call(method, input, parse, controller.signal);
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort(new QueueWaitLimitError());
+        void rpcPromise.then(
+          (lateResult) => this.#cleanupLateResponse(method, lateResult),
+          () => undefined,
+        );
+        reject(new QueueWaitLimitError());
+      }, remaining);
+      timer.unref?.();
+    });
     try {
-      const result = await this.#call(method, input, parse, controller.signal);
+      const result = await Promise.race([rpcPromise, timeoutPromise]);
       if (timedOut || this.#now() >= waitDeadline) {
         const raw = result as unknown as {
           readonly ticket?: unknown;
@@ -472,10 +548,11 @@ export class PluginBackend implements Backend {
       }
       return result;
     } catch (error) {
+      if (error instanceof QueueWaitLimitError) throw error;
       if (timedOut && !signal.aborted) throw new QueueWaitLimitError();
       throw error;
     } finally {
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
       signal.removeEventListener("abort", onCallerAbort);
     }
   }
@@ -503,9 +580,24 @@ export class PluginBackend implements Backend {
   }
 
   kinds(): readonly BoxKind[] {
-    if (!this.#described) return [];
+    if (!this.#described || this.unavailableReason() !== null) return [];
     const readyTimeoutMs = this.#options.readyTimeoutMs ?? this.#config.waitLimitSeconds * 1000 + SSH_READY_TIMEOUT_MS;
     return this.#described.kinds.map((entry) => this.#boxKind(entry.kind, readyTimeoutMs));
+  }
+
+  async withheldKinds(kind: string, signal?: AbortSignal): Promise<readonly WithheldKind[]> {
+    if (!this.#described?.kinds.some((entry) => entry.kind === kind)) return [];
+    const rpc = this.#options.rpc ?? this.#context.plugins;
+    if (this.#pluginStatus === null && rpc?.plugin) {
+      const installed = await rpc.plugin(this.#config.pluginId, signal).catch(() => null);
+      if (!installed) this.#setPluginStatus("not installed");
+      else if (!installed.enabled) this.#setPluginStatus("disabled");
+      else if (installed.status !== "running") this.#setPluginStatus(installed.status);
+      else this.#setPluginStatus("running");
+    }
+    const why = this.unavailableReason();
+    if (!why) return [];
+    return [{ kind, why, passing: true }];
   }
 
   #boxKind(kind: PluginKind, readyTimeoutMs: number): BoxKind {
@@ -594,6 +686,9 @@ export class PluginBackend implements Backend {
       described = await this.#ensureDescribe(signal);
     } catch (error) {
       if (signal?.aborted) throw error;
+      if (error instanceof PluginUnavailableError) {
+        return { ok: false, message: error.message, agentMessage: error.message, warm: null, hosts: [{ host: this.label, ok: false, limits: [] }] };
+      }
       return {
         ok: false,
         message: `${this.label} did not answer describe: ${errorMessageOf(error)}`,
@@ -623,6 +718,9 @@ export class PluginBackend implements Backend {
       listed = (await this.#call(PLUGIN_RPC_METHODS.list, null, parseList, signal)).machines;
     } catch (error) {
       if (signal?.aborted) throw error;
+      if (error instanceof PluginUnavailableError) {
+        return { ok: false, message: error.message, agentMessage: error.message, warm: null, hosts: [{ host: this.label, ok: false, limits: [] }] };
+      }
       return {
         ok: false,
         message: `${this.label} did not answer list: ${errorMessageOf(error)}`,
@@ -664,6 +762,8 @@ export class PluginBackend implements Backend {
 
   async #deleteRecordByRequestId(requestId: string): Promise<void> {
     this.#clearBoxUpkeep(requestId);
+    this.#upkeepFailures.delete(requestId);
+    this.#certUnrenewable.delete(requestId);
     await this.#context.storage.delete(recordStorageKey(requestId));
   }
 
@@ -694,7 +794,7 @@ export class PluginBackend implements Backend {
     const described = await this.#ensureDescribe(signal);
     const offer = described.kinds.find((entry) => entry.kind === box.kind);
     if (!offer) throw new BackendError("unsupported", `${this.label} does not offer ${box.kind}.`);
-    const chosenSize = pickPluginSize(offer, box.size);
+    const chosenSize = pickPluginSize(offer, box.size, { largest: box.largest === true });
     if (!chosenSize) {
       throw new BackendError("no_capacity", `${this.label} offers no sizes for ${box.kind}.`);
     }
@@ -802,27 +902,28 @@ export class PluginBackend implements Backend {
               if (error instanceof QueueWaitLimitError) {
                 await failWaitLimit({ lateTicket: error.lateTicket, lateMachineRef: error.lateMachineRef });
               }
-              if (signal.aborted || error instanceof PluginContractError) throw error;
+              if (signal.aborted || error instanceof PluginContractError || error instanceof PluginUnavailableError) throw error;
               const remaining = waitDeadline - this.#now();
               if (remaining <= 0) await failWaitLimit();
               await this.#sleep(Math.min(RPC_RETRY_DELAY_MS, remaining), signal);
               continue;
             }
             if ("refused" in acquired) {
-              throw new BackendError("no_capacity", `${this.label} refused the request: ${acquired.refused}`);
+              throw new BackendError("no_capacity", `${this.label} refused the request: ${acquired.refused}`, `${this.label} refused the request.`);
             }
             ticket = acquired.ticket;
             await this.#saveRecord({ ...baseRecord, ticket });
           }
 
           let polled;
+          const pollSentAt = this.#now();
           try {
             polled = await this.#callWithinDeadline(PLUGIN_RPC_METHODS.poll, { ticket }, parsePoll, waitDeadline, signal);
           } catch (error) {
             if (error instanceof QueueWaitLimitError) {
               await failWaitLimit({ lateTicket: error.lateTicket, lateMachineRef: error.lateMachineRef });
             }
-            if (signal.aborted || error instanceof PluginContractError) throw error;
+            if (signal.aborted || error instanceof PluginContractError || error instanceof PluginUnavailableError) throw error;
             const remaining = waitDeadline - this.#now();
             if (remaining <= 0) await failWaitLimit();
             await this.#sleep(Math.min(RPC_RETRY_DELAY_MS, remaining), signal);
@@ -831,7 +932,7 @@ export class PluginBackend implements Backend {
 
           if (polled.state === "refused") {
             ticket = null;
-            throw new BackendError("no_capacity", `${this.label} refused the request: ${polled.reason}`);
+            throw new BackendError("no_capacity", `${this.label} refused the request: ${polled.reason}`, `${this.label} refused the request.`);
           }
           if (polled.state === "unknown") {
             ticket = null;
@@ -842,7 +943,7 @@ export class PluginBackend implements Backend {
             if (this.#now() >= waitDeadline) await failWaitLimit({ lateMachineRef: polled.machine.ref });
             const nowMs = this.#now();
             try {
-              assertCertificateValidity(polled.machine, nowMs, "poll.machine");
+              assertCertificateValidity(polled.machine, pollSentAt, "poll.machine");
             } catch (error) {
               await this.#call(PLUGIN_RPC_METHODS.release, { ref: polled.machine.ref }, parseRelease).catch((cause) =>
                 this.#context.logError(`release ${polled.machine.ref} with short certificate`, cause),
@@ -1132,6 +1233,7 @@ export class PluginBackend implements Backend {
       );
     }
 
+    const liveIds = new Set<string>();
     const extendMinutes = described ? this.#leaseMinutes(described) : DEFAULT_LEASE_MINUTES;
     for (const listed of machines) {
       signal?.throwIfAborted();
@@ -1139,13 +1241,14 @@ export class PluginBackend implements Backend {
       if (!record) continue;
       if (recordedGuests && !recordedGuests.has(listed.ref)) continue;
       if (listed.state === "ending") continue;
+      liveIds.add(record.requestId);
       await this.#maintainRecordedMachine(record, listed, extendMinutes, signal);
     }
 
     await this.#removeStaleTailnetDevices(machines, records, signal).catch((error) =>
       this.#context.logError(`remove ${this.label}'s leftover tailnet devices`, error),
     );
-    await this.#scheduleAllUpkeep();
+    await this.#scheduleAllUpkeep(liveIds);
   }
 
   async #maintainRecordedMachine(
@@ -1183,6 +1286,8 @@ export class PluginBackend implements Backend {
           if (reachedMax && Number.isFinite(nextUntilMs)) {
             this.#context.log?.(`${this.label} lease for ${listed.ref} reached its maximum at ${extended.until}.`);
             this.#context.guestEnding?.(currentRecord.boxId, currentRecord.threadId, nextUntilMs);
+          } else {
+            this.#certUnrenewable.delete(currentRecord.requestId);
           }
           this.#context.factsChanged?.();
         }
@@ -1193,12 +1298,18 @@ export class PluginBackend implements Backend {
       }
     }
 
+    const effectiveUntilMs = currentRecord.machine ? Date.parse(currentRecord.machine.until) : untilMs;
     const cert = currentRecord.machine?.ssh.certificate;
-    if (cert && currentRecord.certIssuedAt !== null) {
+    if (cert && currentRecord.certIssuedAt !== null && !this.#certUnrenewable.has(currentRecord.requestId)) {
       const certUntil = Date.parse(cert.until);
       if (Number.isFinite(certUntil) && certificateNeedsRenewal(currentRecord.certIssuedAt, certUntil, now)) {
         await this.#renewMachine(listed.ref, currentRecord.requestId, signal).catch((error) => {
           if (signal?.aborted) throw error;
+          if (error instanceof PluginContractError && currentRecord.extendRefused && Number.isFinite(effectiveUntilMs) && effectiveUntilMs - now < MIN_CERTIFICATE_VALIDITY_MS) {
+            this.#certUnrenewable.add(currentRecord.requestId);
+            this.#context.logError(`renew certificate for ${listed.ref} on ${this.label}`, error);
+            return;
+          }
           transientFailure = true;
           this.#context.logError(`renew certificate for ${listed.ref} on ${this.label}`, error);
         });
@@ -1214,15 +1325,16 @@ export class PluginBackend implements Backend {
     this.#upkeepTimers.delete(requestId);
   }
 
-  async #scheduleAllUpkeep(): Promise<void> {
+  async #scheduleAllUpkeep(liveIds?: ReadonlySet<string>): Promise<void> {
     if (this.#disposed || !this.#scheduleUpkeepEnabled) return;
     const records = await this.#readRecords().catch(() => ({} as Record<string, StoredPluginRecord>));
     if (this.#disposed) return;
-    const activeIds = new Set(Object.keys(records));
+    const allowedIds = liveIds ?? new Set(Object.keys(records));
     for (const requestId of [...this.#upkeepTimers.keys()]) {
-      if (!activeIds.has(requestId)) this.#clearBoxUpkeep(requestId);
+      if (!allowedIds.has(requestId)) this.#clearBoxUpkeep(requestId);
     }
     for (const record of Object.values(records)) {
+      if (!allowedIds.has(record.requestId)) continue;
       this.#scheduleBoxUpkeep(record);
     }
   }
@@ -1232,17 +1344,16 @@ export class PluginBackend implements Backend {
     this.#clearBoxUpkeep(record.requestId);
     if (!record.ref || !record.machine) return;
     const now = this.#now();
+    const untilMs = Date.parse(record.machine.until);
+    if (record.extendRefused && Number.isFinite(untilMs) && untilMs <= now) return;
     let earliest: number | null = null;
-    if (!record.extendRefused) {
-      const untilMs = Date.parse(record.machine.until);
-      if (Number.isFinite(untilMs)) {
-        const leadMs = effectiveLeaseExtendLeadMs(record.leaseDurationMs, this.#extendLeadMs);
-        const extendAt = untilMs - leadMs;
-        earliest = earliest === null ? extendAt : Math.min(earliest, extendAt);
-      }
+    if (!record.extendRefused && Number.isFinite(untilMs)) {
+      const leadMs = effectiveLeaseExtendLeadMs(record.leaseDurationMs, this.#extendLeadMs);
+      const extendAt = untilMs - leadMs;
+      earliest = earliest === null ? extendAt : Math.min(earliest, extendAt);
     }
     const cert = record.machine.ssh.certificate;
-    if (cert && record.certIssuedAt !== null) {
+    if (cert && record.certIssuedAt !== null && !this.#certUnrenewable.has(record.requestId)) {
       const certUntil = Date.parse(cert.until);
       if (Number.isFinite(certUntil)) {
         const renewAt = certificateRenewAtMs(record.certIssuedAt, certUntil);
@@ -1250,9 +1361,15 @@ export class PluginBackend implements Backend {
       }
     }
     if (earliest === null) return;
-    const delay = retryAfterFailure
-      ? Math.max(this.#minUpkeepDelayMs, Math.min(UPKEEP_RETRY_DELAY_MS, Math.max(0, earliest - now)))
-      : Math.max(this.#minUpkeepDelayMs, earliest - now);
+    let delay: number;
+    if (retryAfterFailure) {
+      const failures = (this.#upkeepFailures.get(record.requestId) ?? 0) + 1;
+      this.#upkeepFailures.set(record.requestId, failures);
+      delay = Math.min(UPKEEP_MAX_RETRY_DELAY_MS, UPKEEP_RETRY_DELAY_MS * 2 ** (failures - 1));
+    } else {
+      this.#upkeepFailures.delete(record.requestId);
+      delay = Math.max(this.#minUpkeepDelayMs, earliest - now);
+    }
     const requestId = record.requestId;
     const timer = this.#scheduleFn(() => {
       this.#upkeepTimers.delete(requestId);
@@ -1265,12 +1382,20 @@ export class PluginBackend implements Backend {
     if (this.#disposed || this.#upkeepRunning.has(requestId)) return;
     this.#upkeepRunning.add(requestId);
     let ok = true;
+    let keepScheduling = true;
     try {
       const record = await this.#readRecord(requestId);
-      if (!record?.ref || !record.machine) return;
+      if (!record?.ref || !record.machine) {
+        keepScheduling = false;
+        return;
+      }
       const { machines } = await this.#call(PLUGIN_RPC_METHODS.list, null, parseList);
       const listed = machines.find((entry) => entry.requestId === requestId && entry.ref === record.ref);
-      if (!listed || listed.state === "ending") return;
+      if (!listed || listed.state === "ending") {
+        keepScheduling = false;
+        this.#upkeepFailures.delete(requestId);
+        return;
+      }
       const extendMinutes = this.#described ? this.#leaseMinutes(this.#described) : DEFAULT_LEASE_MINUTES;
       ok = await this.#maintainRecordedMachine(record, listed, extendMinutes);
     } catch (error) {
@@ -1278,8 +1403,12 @@ export class PluginBackend implements Backend {
       if (!this.#disposed) this.#context.logError(`scheduled upkeep on ${this.label}`, error);
     } finally {
       this.#upkeepRunning.delete(requestId);
-      const latest = this.#disposed ? null : await this.#readRecord(requestId).catch(() => null);
-      if (latest) this.#scheduleBoxUpkeep(latest, !ok);
+      if (keepScheduling && !this.#disposed) {
+        const latest = await this.#readRecord(requestId).catch(() => null);
+        if (latest) this.#scheduleBoxUpkeep(latest, !ok);
+      } else {
+        this.#clearBoxUpkeep(requestId);
+      }
     }
   }
 
@@ -1673,12 +1802,17 @@ export class PluginBackend implements Backend {
         ? record.keyType
         : (pickPluginKeyType(listedTypes) ?? record?.keyType ?? "ssh-ed25519");
     const { ssh, publicKey } = await this.#keysFor(preferredKeyType);
+    const renewSentAt = this.#now();
     const answer = await this.#call(PLUGIN_RPC_METHODS.renew, { ref, publicKey }, parseRenew, signal);
     if ("refused" in answer) {
-      throw new BackendError("gone", `${this.label} refused to renew the certificate for ${ref}: ${answer.refused}`);
+      throw new BackendError(
+        "gone",
+        `${this.label} refused to renew the certificate for ${ref}: ${answer.refused}`,
+        `${this.label} refused to renew the certificate for ${ref}.`,
+      );
     }
     const issuedAt = this.#now();
-    assertCertificateValidity(answer.machine, issuedAt, "renew.machine");
+    assertCertificateValidity(answer.machine, renewSentAt, "renew.machine");
     const updatedRecord = record
       ? { ...record, keyType: preferredKeyType, machine: answer.machine, certIssuedAt: answer.machine.ssh.certificate ? issuedAt : null }
       : null;

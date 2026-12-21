@@ -1164,9 +1164,10 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
     setStream(next);
   };
   const video = state?.video ?? null;
+  const videoOnly = box?.display?.protocol === "selkies";
   const videoPossible = video === true && !videoFailed && canShowVideo();
   /** What the viewer opens before the person chooses: VNC where the box's video is shown only by choice, as on a Tart Mac. */
-  const firstStream: Stream = state?.videoByDefault === false ? "rfb" : "selkies";
+  const firstStream: Stream = videoOnly ? "selkies" : state?.videoByDefault === false ? "rfb" : "selkies";
   /** Whether the desktop is at high resolution, twice the pixels at twice the scale; null where it cannot be. */
   const sharp = state?.sharp ?? null;
   /** A small screen's menu is a sheet, which has no submenus: the display's items go in it under a label. */
@@ -1174,6 +1175,10 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
   const [numbersShown, showNumbers] = useBarNumbersShown();
   useEffect(() => {
     if (video === null) return;
+    if (videoOnly) {
+      decide("selkies");
+      return;
+    }
     if (!videoPossible) {
       decide("rfb");
       if (video === true && !videoFailed && pageIsInsecure() && !insecurePageNoted.shown) {
@@ -1189,7 +1194,7 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
       return;
     }
     decide(storedChoice(boxId) ?? firstStream);
-  }, [video, videoPossible, firstStream]);
+  }, [video, videoOnly, videoPossible, firstStream]);
   const key = deviceShown ? deviceKeyOf(shown) : stream ? `desktop:${shown}:${stream}` : null;
   // The session of a stream given up for another is ended, not kept.
   const keyBefore = useRef(deviceShown ? null : key);
@@ -1813,11 +1818,11 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
                     Reconnect
                   </DropdownMenuItem>
                 ) : null}
-                {showing && !deviceShown && ((video === true && canShowVideo() && stream) || sharp !== null) ? (
+                {showing && !deviceShown && ((!videoOnly && video === true && canShowVideo() && stream) || sharp !== null) ? (
                   <DisplayItems
                     compact={compact}
                     vnc={
-                      video === true && canShowVideo() && stream
+                      !videoOnly && video === true && canShowVideo() && stream
                         ? {
                             checked: stream === "rfb",
                             onChange: (checked) => {

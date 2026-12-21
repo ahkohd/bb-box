@@ -832,12 +832,13 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         };
         const grants = await boxes.grants(box, signal);
         if (box.state === "ready") await app.devices.freshSettings(box);
+        const unavailable = app.backends.get(box.backend)?.unavailableReason?.() ?? null;
         const read = app.boxLog.newestEvents(box.id, RECENT_EVENTS);
         const events = (read?.events ?? []).map((event) => mayReadEvent(caller, standing, event)
           ? eventForAgent(event, box.agentError)
           : eventForAgent({ ...event, words: null, agentWords: null }));
         const recent = read && events.length ? `\n${historyText(box, events, RECENT_EVENTS, read.total)}` : "";
-        return `${boxDetail(seenByAgent(box), app.control(box))}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
+        return `${boxDetail(seenByAgent(box), app.control(box))}${unavailable ? `\n${unavailable}` : ""}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
       } catch (error) {
         return failure(error, "Checking the box");
       }

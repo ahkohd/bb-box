@@ -1169,6 +1169,7 @@ export interface InUse {
   readonly snapshots?: ReadonlyMap<string, { readonly count: number; readonly words: string }>;
   /** Snapshots a provider holds on its account for this install, kept or not, by the ID of a backend being removed (070 unit 11b), or why they could not be listed. */
   readonly onProvider?: ReadonlyMap<string, ({ readonly count: number; readonly words: string } | { readonly unread: string }) & { readonly charges?: boolean }>;
+  readonly previousBackends?: readonly BackendConfig[];
 }
 
 export const NOTHING_IN_USE: InUse = { backends: new Map(), hosts: new Map() };
@@ -1259,6 +1260,19 @@ export function checkDocument(
 
   for (const [id, count] of inUse.backends) {
     if (count > 0 && !seen.has(id)) problem(`backends.${id}`, `Backend ${id} has ${plural(count, "box")}, so it cannot be removed or renamed. Turn it off and release them first.`);
+  }
+  for (const previous of inUse.previousBackends ?? []) {
+    const count = inUse.backends.get(previous.id) ?? 0;
+    if (count <= 0) continue;
+    const next = document.backends.find((backend) => backend.id === previous.id);
+    if (!next || next.type !== previous.type) continue;
+    const driver = drivers.find((candidate) => candidate.type === previous.type);
+    if (!driver?.keepsIdentityWhileInUse || !driver.several) continue;
+    const beforeId = driver.several(previous.fields ?? {});
+    const afterId = driver.several(next.fields ?? {});
+    if (beforeId !== null && afterId !== null && beforeId !== afterId) {
+      problem(`backends.${previous.id}`, `Backend ${previous.id} has ${plural(count, "box")} on ${beforeId}, so it cannot switch to ${afterId}. Release them first.`);
+    }
   }
   for (const [id, held] of inUse.snapshots ?? []) {
     if (held.count > 0 && !seen.has(id)) {

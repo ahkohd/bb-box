@@ -1197,7 +1197,7 @@ function observed(current: BoxRecord, power: PowerState | null, moving = false, 
   return current.state === state ? {} : { state, error: null };
 }
 
-export function identity(box: BoxRecord, size: MachineSize, projectName?: string | null): BoxIdentity {
+export function identity(box: BoxRecord, size: MachineSize, projectName?: string | null, largest = false): BoxIdentity {
   return {
     boxId: box.id,
     threadId: box.threadId,
@@ -1205,6 +1205,7 @@ export function identity(box: BoxRecord, size: MachineSize, projectName?: string
     kind: box.kind,
     createdAt: box.createdAt,
     size: withGpu(size, recordedGpu(box)),
+    ...(largest ? { largest: true } : {}),
     projectId: box.projectId,
     ...(projectName !== undefined ? { projectName } : {}),
     ...(box.image?.from ? { from: box.image.from } : {}),
@@ -2028,10 +2029,10 @@ export class Boxes {
       const refusal = namedOnlyRefusal(input.kind, names);
       throw new BoxError("unknown_provider", refusal.person, refusal.agent);
     }
-    const offered = this.#takingGpu(eligible, wanted, askedGpu, gpuAsked, forAgent, gpuFromSetting);
+    let offered = this.#takingGpu(eligible, wanted, askedGpu, gpuAsked, forAgent, gpuFromSetting);
     const tiers = named ? null : tiersFor(offered, this.#projectsOf, audience);
-    const { first, fallback } = tiers ? reservedFirst(tiers) : { first: offered, fallback: [] };
-    const slotGroups = tiers ? [...eachBackendInOrder(tiers.reserved), tiers.shared] : [offered];
+    let { first, fallback } = tiers ? reservedFirst(tiers) : { first: offered, fallback: [] };
+    let slotGroups = tiers ? [...eachBackendInOrder(tiers.reserved), tiers.shared] : [offered];
     const spareRank = reservedRank(offered, this.#projectsOf, audience);
     const role = input.role ?? "box";
     const yours = input.threadId === OPERATOR;
@@ -2062,8 +2063,28 @@ export class Boxes {
     const slotByDefault = this.#slotByDefault(input, wanted, impliedOwnVm, offered);
     const claims = claimsSpare && !tried && !inSlotAsked && (image !== null || (general.spares[wanted] ?? 0) > 0);
     const bootsDevice = askedDevice ?? ofKind.find((candidate) => candidate.kind.capabilities.device)?.kind.capabilities.device?.devices[0].model;
-    const sized = chooseSize(wanted, kindSizes(wanted, general.sizes), input.size, bootsDevice);
+    const kindSizeConfig = kindSizes(wanted, general.sizes);
+    const askedLargest =
+      input.size?.preset?.trim().toLowerCase() === "largest" &&
+      input.size.cores === undefined &&
+      input.size.memoryGiB === undefined &&
+      input.size.diskGiB === undefined;
+    const largestOffer = askedLargest
+      ? offered.map((candidate) => candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.find((entry) => entry.preset === "largest")?.size ?? null).find((size) => size !== null) ?? null
+      : null;
+    const sized = largestOffer ? ({ ok: true as const, size: largestOffer }) : chooseSize(wanted, kindSizeConfig, input.size, bootsDevice);
     if (!sized.ok) throw new BoxError("invalid_size", sized.message);
+    if (largestOffer) {
+      const hasLargest = (candidate: OfferedKind) =>
+        candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.some((entry) => entry.preset === "largest") === true;
+      const largestOnly = offered.filter(hasLargest);
+      if (largestOnly.length) {
+        offered = largestOnly;
+        first = first.filter(hasLargest);
+        fallback = fallback.filter(hasLargest);
+        slotGroups = slotGroups.map((group) => group.filter(hasLargest)).filter((group) => group.length > 0);
+      }
+    }
     const { box, claimed } = await this.#admission.run(() =>
       this.#locked(input.threadId, async () => {
         const existing = await this.list(input.threadId);
@@ -3421,9 +3442,15 @@ export class Boxes {
       },
     };
     let guest: Guest;
+    const isLargest =
+      box.size !== null &&
+      box.guest === null &&
+      backend.presetSizes?.(box.kind, kindSizes(box.kind, (await this.#deps.general()).sizes))?.some(
+        (entry) => entry.preset === "largest" && entry.size.cores === box.size!.cores && entry.size.memoryMiB === box.size!.memoryMiB && entry.size.diskGiB === box.size!.diskGiB,
+      ) === true;
     try {
       const projectName = box.projectId ? ((await this.#deps.projectName?.(box.projectId).catch(() => null)) ?? null) : null;
-      guest = box.fork ? await this.#forkGuest(box, backend, hooks, timings, signal) : await backend.acquire(identity(box, await this.#size(box), projectName), box.guest, hooks, signal);
+      guest = box.fork ? await this.#forkGuest(box, backend, hooks, timings, signal) : await backend.acquire(identity(box, await this.#size(box), projectName, isLargest), box.guest, hooks, signal);
     } catch (error) {
       if (box.fork) {
         if (!this.#disposed) await this.#forkFailed(box, backend, error, timings);
@@ -4884,7 +4911,13 @@ export class Boxes {
     };
     const idle = !!options.idle;
     const moving = idle || !!options.moving;
-    let power = options.power !== undefined ? options.power : await read();
+    let power: PowerState | null;
+    try {
+      power = options.power !== undefined ? options.power : await read();
+    } catch (error) {
+      if (backend.unavailableReason?.()) return box;
+      throw error;
+    }
     // A listing's power can be older than the box, which may have started or
     // stopped since, and a provider's listing can lag (Proxmox's by about
     // 10 s). Before such a reading changes the box, ask about the guest itself.
