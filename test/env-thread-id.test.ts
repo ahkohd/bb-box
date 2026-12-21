@@ -1,12 +1,12 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Boxes, OPERATOR, SPARES, type BoxRecord } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
-import { accessFileRewrite, envScript } from "../src/core/in-box.ts";
+import { accessFileRewrite, accessSetup, command, envScript } from "../src/core/in-box.ts";
 import { FakeBackend } from "./fake-backend.ts";
 import { MemoryStorage, tempDir } from "./helpers.ts";
 
@@ -175,5 +175,97 @@ test("sweep rewrites the old env file on existing enrolled boxes once without a 
 
   accessCalls.length = 0;
   await restarted.sweep();
+  assert.deepEqual(accessCalls, []);
+});
+
+test("command drops an inherited BB_THREAD_ID before sourcing the env file, including after a slot-user .zshenv hook loads an old holder", () => {
+  const home = tempDir("slot-user-home");
+  const configDir = join(home, ".config", "bb-box");
+  mkdirSync(configDir, { recursive: true });
+  const envPath = join(configDir, "env");
+  const cleanEnv = { HOME: home, ZDOTDIR: home, PATH: process.env.PATH ?? "/usr/bin:/bin" };
+
+  const setupRun = spawnSync("sh", ["-c", accessSetup("macos")], { cwd: home, encoding: "utf8", env: cleanEnv });
+  assert.equal(setupRun.status, 0, setupRun.stderr);
+
+  const threadAEnv = envScript("macos", { BB_BOX_ID: "bx_1" }, undefined, { BB_THREAD_ID: "thr_a" });
+  const threadBEnv = envScript("macos", { BB_BOX_ID: "bx_1" }, undefined, { BB_THREAD_ID: "thr_b" });
+  const operatorEnv = envScript("macos", { BB_BOX_ID: "bx_1" });
+
+  const runSlot = (shell: string, nextEnv: string): string => {
+    writeFileSync(envPath, threadAEnv, { mode: 0o600 });
+    const wrapped = `cd ~ 2>/dev/null || exit 1\n${command("macos", 'printf "%s" "${BB_THREAD_ID-unset}"', { env: nextEnv })}`;
+    const script = shell === "zsh" ? wrapped : `. "$HOME/.zshenv"\n${wrapped}`;
+    const run = spawnSync(shell, ["-c", script], { cwd: home, encoding: "utf8", env: cleanEnv });
+    assert.equal(run.status, 0, `${shell} failed: ${run.stderr}`);
+    return run.stdout;
+  };
+
+  for (const shell of installedShells()) {
+    assert.equal(runSlot(shell, threadBEnv), "thr_b", `${shell} drops thread A's ID and prints thread B on the first command`);
+    assert.equal(runSlot(shell, operatorEnv), "unset", `${shell} drops thread A's ID after transfer to operator`);
+  }
+
+  for (const session of ["default", "desktop"] as const) {
+    const linuxHome = tempDir(`linux-cmd-${session}`);
+    const linuxThreadB = envScript("linux", { BB_BOX_ID: "bx_1" }, undefined, { BB_THREAD_ID: "thr_b" });
+    const linuxOperator = envScript("linux", { BB_BOX_ID: "bx_1" });
+    const runLinux = (nextEnv: string) =>
+      spawnSync("sh", ["-c", command("linux", 'printf "%s" "${BB_THREAD_ID-unset}"', { env: nextEnv, session })], {
+        cwd: linuxHome,
+        encoding: "utf8",
+        env: { HOME: linuxHome, PATH: process.env.PATH ?? "/usr/bin:/bin", BB_THREAD_ID: "thr_a" },
+      });
+    const toB = runLinux(linuxThreadB);
+    assert.equal(toB.status, 0, toB.stderr);
+    assert.equal(toB.stdout, "thr_b", `linux ${session} drops inherited BB_THREAD_ID`);
+    const toOp = runLinux(linuxOperator);
+    assert.equal(toOp.status, 0, toOp.stderr);
+    assert.equal(toOp.stdout, "unset", `linux ${session} clears BB_THREAD_ID for operator`);
+  }
+
+  const macDesktop = command("macos", 'printf "%s" "${BB_THREAD_ID-unset}"', { session: "desktop" });
+  assert.match(macDesktop, /unset BB_THREAD_ID; if \[ -r "\$HOME\/\.config\/bb-box\/env" \]; then \. "\$HOME\/\.config\/bb-box\/env"; fi;/);
+
+  const winClear = "[Environment]::SetEnvironmentVariable('BB_THREAD_ID', $null); if (Test-Path -LiteralPath $bbBoxEnv) { . $bbBoxEnv }; ";
+  assert.ok(command("windows", "Get-Process").includes(winClear));
+  const winDesktop = command("windows", "Get-Process", { session: "desktop" });
+  const desktopInner = Buffer.from(/FromBase64String\(''([A-Za-z0-9+/=]+)''\)/.exec(winDesktop)![1]!, "base64").toString("utf8");
+  assert.ok(desktopInner.includes(winClear));
+  const winJob = command("windows", "Get-Process", { job: { id: "0123456789ab", forget: [], prune: false } });
+  const jobFile = Buffer.from(/FromBase64String\('([A-Za-z0-9+/=]+)'\)\);/.exec(winJob)![1]!, "base64").toString("utf8");
+  const jobInner = Buffer.from(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(jobFile)![1]!, "base64").toString("utf8");
+  assert.ok(jobInner.includes(winClear));
+});
+
+test("a box_run whose env file write fails while the command exits 0 does not record the stamp, so the next sweep still rewrites the file", async () => {
+  const accessCalls: string[] = [];
+  const world = setupWorld(async (box) => {
+    accessCalls.push(box.id);
+    return null;
+  });
+  const userMachine = await settled(world.boxes, await world.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "work-1" }));
+  const configDir = join(world.root, "fake", userMachine.guest!.ref, ".config", "bb-box");
+  const envPath = join(configDir, "env");
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(envPath, `export BB_BOX_ID='${userMachine.id}'\nexport BB_THREAD_ID='${OPERATOR}'\n`, { mode: 0o600 });
+
+  chmodSync(configDir, 0o500);
+  try {
+    const { result } = await world.boxes.run(OPERATOR, userMachine.name, "true");
+    assert.equal(result.exitCode, 0);
+  } finally {
+    chmodSync(configDir, 0o700);
+  }
+  assert.match(readFileSync(envPath, "utf8"), /export BB_THREAD_ID='operator'/);
+
+  accessCalls.length = 0;
+  await world.boxes.sweep();
+  assert.deepEqual(world.errors, []);
+  assert.deepEqual(accessCalls, [userMachine.id]);
+  assert.doesNotMatch(readFileSync(envPath, "utf8"), /BB_THREAD_ID/);
+
+  accessCalls.length = 0;
+  await world.boxes.sweep();
   assert.deepEqual(accessCalls, []);
 });

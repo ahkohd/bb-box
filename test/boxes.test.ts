@@ -1318,7 +1318,7 @@ test("a Windows desktop command runs as a one-off scheduled task in the box user
   const script = command("windows", "Get-Process", { session: "desktop", cwd: "C:\\work", env, timeoutMs: 1_500 });
   // The env file is written before the task starts, and the task's PowerShell reads it.
   assert.ok(script.startsWith(`$bbBoxEnv = Join-Path $HOME '.config/bb-box/env.ps1'; New-Item -ItemType Directory -Force -Path (Split-Path $bbBoxEnv) | Out-Null; Set-Content`));
-  const inner = `$bbBoxEnv = Join-Path $HOME '.config/bb-box/env.ps1'; if (Test-Path -LiteralPath $bbBoxEnv) { . $bbBoxEnv }; Set-Location -LiteralPath 'C:\\work' -ErrorAction Stop; Get-Process`;
+  const inner = `$bbBoxEnv = Join-Path $HOME '.config/bb-box/env.ps1'; [Environment]::SetEnvironmentVariable('BB_THREAD_ID', $null); if (Test-Path -LiteralPath $bbBoxEnv) { . $bbBoxEnv }; Set-Location -LiteralPath 'C:\\work' -ErrorAction Stop; Get-Process`;
   assert.ok(script.includes(`Set-Content -LiteralPath "$bbDir\\run.ps1" -Value '${powershellCommand(inner).replaceAll("'", "''")}'\n`), "the task runs the script as SSH would");
   assert.ok(script.includes("$bbTask.Principal.LogonType = 3\n"), "with the user's interactive logon");
   assert.ok(!script.includes("RunLevel"), "at the limited run level");

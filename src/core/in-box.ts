@@ -355,7 +355,7 @@ export function command(os: GuestOs, script: string, options: CommandOptions = {
       options.env === undefined
         ? ""
         : `New-Item -ItemType Directory -Force -Path (Split-Path $bbBoxEnv) | Out-Null; Set-Content -LiteralPath $bbBoxEnv -NoNewline -Value ${ps(options.env)}; `;
-    const env = "if (Test-Path -LiteralPath $bbBoxEnv) { . $bbBoxEnv }; ";
+    const env = "[Environment]::SetEnvironmentVariable('BB_THREAD_ID', $null); if (Test-Path -LiteralPath $bbBoxEnv) { . $bbBoxEnv }; ";
     const cd = options.cwd ? `Set-Location -LiteralPath ${ps(options.cwd)} -ErrorAction Stop; ` : "";
     if (options.session === "desktop") return `${write && file + write}${desktopScript(`${file}${env}${cd}${script}`, options.timeoutMs)}`;
     // A job's runner keeps the timeout itself, as it outlives this command (#414).
@@ -367,7 +367,7 @@ export function command(os: GuestOs, script: string, options: CommandOptions = {
     options.env === undefined
       ? ""
       : `(umask 077 && mkdir -p "$HOME/${posix.dirname(envFile(os))}" && printf '%s' ${sh(options.env)} > ${file}.$$ && mv -f ${file}.$$ ${file}) 2>/dev/null; `;
-  const env = `if [ -r ${file} ]; then . ${file}; fi; `;
+  const env = `unset BB_THREAD_ID; if [ -r ${file} ]; then . ${file}; fi; `;
   const cd = options.cwd ? `cd -- ${sh(options.cwd)} || exit 1; ` : "";
   if (os === "macos") {
     // Killing the local ssh leaves the command running in the box, as on Linux.

@@ -5130,7 +5130,6 @@ export class Boxes {
       jobs.received.add(job.id);
       jobs.pruned = true;
     }
-    if (env !== undefined && result.exitCode === 0 && !(await this.#envFileCurrent(box))) await this.#recordEnvFileStamp(box);
     const stopped = inBox !== undefined && timedOutExits(capabilities.os).includes(result.exitCode ?? -1) && result.durationMs >= inBox;
     return { box, result: stopped ? { ...result, timedOut: true } : result };
   }
@@ -5209,6 +5208,10 @@ export class Boxes {
     const result = await transport.run(accessFileRewrite(box.capabilities.os, env), { timeoutMs: 30_000, signal, maxOutputBytes: 4096 });
     if (result.exitCode !== 0) throw new BoxError("unreachable", `Writing the access file of box ${box.name} failed: ${result.stderr.trim() || `exit code ${result.exitCode}`}.`);
     await this.#recordEnvFileStamp(box);
+  }
+
+  async clearEnvFileStamp(boxId: string): Promise<void> {
+    await this.#deps.kv.delete(envFileKey(boxId));
   }
 
   async #envFileCurrent(box: BoxRecord): Promise<boolean> {
