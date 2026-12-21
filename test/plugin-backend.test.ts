@@ -122,7 +122,7 @@ test("queued tickets poll with ahead and note until ready and send an ed25519 pu
 
 test("acquire cancels the ticket and refuses with queue facts when the wait limit passes", async () => {
   let now = Date.parse("2030-01-01T00:00:00Z");
-  const provider = new FakePluginProvider({ now: () => now, waitPolls: 100, waitNote: "fleet busy" });
+  const provider = new FakePluginProvider({ now: () => now, waitPolls: 100, waitNote: "pool busy" });
   const { backend } = setup({
     provider,
     config: { waitLimitSeconds: 10 },
@@ -137,7 +137,7 @@ test("acquire cancels the ticket and refuses with queue facts when the wait limi
   assert.ok(error instanceof BackendError && error.code === "no_capacity");
   assert.match(error.message, /10 s/);
   assert.match(error.message, /ahead/);
-  assert.match(error.message, /fleet busy/);
+  assert.match(error.message, /pool busy/);
   assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.cancel).length, 1);
   assert.equal(provider.tickets.size, 0);
 });
