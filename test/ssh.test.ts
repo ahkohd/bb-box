@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { readFileScript, readFileSummedScript, scriptText, splitSummedRead, writeFileScript, writeFileSummedScript } from "../src/transports/powershell.ts";
 import { CommandLine, EndMark } from "../src/transports/process.ts";
 import { waitUntilAnswers } from "../src/transports/ready.ts";
+import { openRoute } from "../src/transports/route.ts";
 import {
   CA_SIGNATURE_ALGORITHMS,
   CERTIFICATE_ALGORITHMS,
@@ -934,4 +935,56 @@ process.exit(run.status ?? 0);
   assert.equal(ok.exitCode, 0);
   assert.equal(ok.stdout, "renewed\n");
   assert.equal(dials(), dialsBeforeReset + 1);
+});
+
+test("refused login on commandRoute and spawn starts the 60-second login back-off", async () => {
+  const dir = tempDir("ssh-route-backoff");
+  const countPath = join(dir, "dials");
+  writeFileSync(countPath, "");
+  const binary = join(dir, "ssh");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(countPath)}, "dial\\n");
+process.stderr.write("box@192.0.2.45: Permission denied (publickey).\\n");
+process.exit(255);
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const backoff = new LoginBackoff(() => now);
+  const ssh = new Ssh({ keyPath: "/k", binary, loginBackoff: backoff });
+  const target = at("192.0.2.45");
+  const dials = () => readFileSync(countPath, "utf8").split("\n").filter(Boolean).length;
+
+  const channel = await openRoute(ssh.commandRoute(target, "stream-video"));
+  const reader = channel.readable.getReader();
+  await assert.rejects(reader.read(), /exited with 255/);
+  assert.equal(dials(), 1);
+
+  now += 30_000;
+  assert.throws(() => ssh.commandRoute(target, "stream-video"), /waiting \d+ s/);
+  await assert.rejects(ssh.spawn(target, "cua-driver"), /waiting \d+ s/);
+  assert.equal(dials(), 1);
+});
+
+test("ssh.retire stops new commands from reusing an old master without killing active sessions", async () => {
+  const { ssh, log } = fakeSsh({ share: true });
+  const target = at("192.0.2.46");
+  const first = await ssh.run(target, "echo first");
+  assert.equal(first.stdout, "first\n");
+  const closesBefore = log().filter((entry) => entry.control === "exit").length;
+
+  ssh.retire(target);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const closesAfterRetire = log().filter((entry) => entry.control === "exit").length;
+  assert.equal(closesAfterRetire, closesBefore);
+
+  const second = await ssh.run(target, "echo second");
+  assert.equal(second.stdout, "second\n");
+  assert.equal(log().filter((entry) => entry.control === "master").length, 2);
+  await ssh.dispose();
 });

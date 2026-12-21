@@ -624,6 +624,7 @@ export interface BoxesDeps {
     inSettings?(id: string): boolean;
   };
   general(): Promise<GeneralConfig>;
+  projectName?(projectId: string): Promise<string | null>;
   /** The image a project's boxes of a kind get (049), or image `name` when it covers the kind, from the configuration, or null. */
   image?(projectId: string | null, kind: string, name?: string): { readonly name: string; readonly image: ImageConfig } | null;
   /** A current baked build of an image for a kind on a backend whose images start boxes from builds (049), or null. */
@@ -1195,8 +1196,19 @@ function observed(current: BoxRecord, power: PowerState | null, moving = false, 
   return current.state === state ? {} : { state, error: null };
 }
 
-export function identity(box: BoxRecord, size: MachineSize): BoxIdentity {
-  return { boxId: box.id, threadId: box.threadId, name: box.name, kind: box.kind, createdAt: box.createdAt, size: withGpu(size, recordedGpu(box)), ...(box.image?.from ? { from: box.image.from } : {}), ...(box.usersMachine ? { usersMachine: true } : {}) };
+export function identity(box: BoxRecord, size: MachineSize, projectName?: string | null): BoxIdentity {
+  return {
+    boxId: box.id,
+    threadId: box.threadId,
+    name: box.name,
+    kind: box.kind,
+    createdAt: box.createdAt,
+    size: withGpu(size, recordedGpu(box)),
+    projectId: box.projectId,
+    ...(projectName !== undefined ? { projectName } : {}),
+    ...(box.image?.from ? { from: box.image.from } : {}),
+    ...(box.usersMachine ? { usersMachine: true } : {}),
+  };
 }
 
 /** The message a user sees for an error: bb-box's and backends' own messages as they are. */
@@ -1347,6 +1359,20 @@ function sizeAsked(size: SizeRequest | undefined): boolean {
 function placed(box: BoxRecord, guest: Guest): Partial<BoxRecord> {
   if (!inSlot({ guest }) || inSlot(box)) return { guest };
   return { guest, capabilities: slotCapabilities(box.capabilities) };
+}
+
+function refreshedGuestPatch(current: Guest, fresh: Pick<Guest, "facts" | "endsAt">): Partial<BoxRecord> {
+  const factsChanged = fresh.facts !== undefined && JSON.stringify(current.facts ?? null) !== JSON.stringify(fresh.facts);
+  const endsAtChanged = current.endsAt !== fresh.endsAt;
+  if (!factsChanged && !endsAtChanged) return {};
+  const { endsAt: _, ...withoutEndsAt } = current;
+  return {
+    guest: {
+      ...withoutEndsAt,
+      ...(fresh.facts !== undefined ? { facts: fresh.facts } : {}),
+      ...(fresh.endsAt !== undefined ? { endsAt: fresh.endsAt } : {}),
+    },
+  };
 }
 
 export function withDeviceChecked(box: BoxRecord): BoxRecord {
@@ -3388,7 +3414,8 @@ export class Boxes {
     };
     let guest: Guest;
     try {
-      guest = box.fork ? await this.#forkGuest(box, backend, hooks, timings, signal) : await backend.acquire(identity(box, await this.#size(box)), box.guest, hooks, signal);
+      const projectName = box.projectId ? ((await this.#deps.projectName?.(box.projectId).catch(() => null)) ?? null) : null;
+      guest = box.fork ? await this.#forkGuest(box, backend, hooks, timings, signal) : await backend.acquire(identity(box, await this.#size(box), projectName), box.guest, hooks, signal);
     } catch (error) {
       if (box.fork) {
         if (!this.#disposed) await this.#forkFailed(box, backend, error, timings);
@@ -4857,6 +4884,10 @@ export class Boxes {
       const current = await this.#read(box.threadId, box.id);
       if (current && Object.keys(observed(current, power, moving, backend.goneReason)).length) power = await read();
     }
+    const guestDetails =
+      power !== null && backend.guestDetails
+        ? await backend.guestDetails(box.guest, options.signal).catch(() => null)
+        : null;
     let unrequested = false;
     let startedOutside = false;
     let cut = null as CutShort | null;
@@ -4869,7 +4900,11 @@ export class Boxes {
       unrequested = current.state === "ready" && change.state === "stopped";
       startedOutside = current.state === "stopped" && change.state === "ready";
       cut = cutShort;
-      return change;
+      const detailsPatch =
+        guestDetails && current.guest && change.state !== "gone"
+          ? refreshedGuestPatch(current.guest, guestDetails)
+          : {};
+      return { ...change, ...detailsPatch };
     });
     if (cut && updated) {
       const finishing = this.#settledIdle(updated, cut);

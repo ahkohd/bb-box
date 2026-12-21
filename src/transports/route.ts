@@ -26,7 +26,7 @@ export function openRoute(route: Route, signal?: AbortSignal): Promise<ByteChann
     case "tcp":
       return openTcp(route.host, route.port, signal);
     case "command":
-      return openCommand(route.argv, signal);
+      return openCommand(route.argv, signal, route.onExit);
     case "websocket":
       return openWebSocket(route, signal);
   }
@@ -107,7 +107,11 @@ function openTcp(host: string, port: number, signal?: AbortSignal): Promise<Byte
   });
 }
 
-function openCommand(argv: readonly [string, ...string[]], signal?: AbortSignal): Promise<ByteChannel> {
+function openCommand(
+  argv: readonly [string, ...string[]],
+  signal?: AbortSignal,
+  onExit?: (code: number | null, stderr: string) => void,
+): Promise<ByteChannel> {
   const [binary, ...args] = argv;
   return new Promise((resolve, reject) => {
     const child = timedSpawn(() => spawn(binary, args, { stdio: ["pipe", "pipe", "pipe"] }), "route");
@@ -118,7 +122,12 @@ function openCommand(argv: readonly [string, ...string[]], signal?: AbortSignal)
     child.stderr.on("data", (chunk: Buffer) => {
       stderr = (stderr + chunk.toString("utf8")).slice(-2_000);
     });
-    const exited = new Promise<number | null>((done) => child.once("close", (code) => done(code)));
+    const exited = new Promise<number | null>((done) =>
+      child.once("close", (code) => {
+        onExit?.(code, stderr);
+        done(code);
+      }),
+    );
     child.stdin.on("error", () => {
       // The command may exit before it reads everything.
     });

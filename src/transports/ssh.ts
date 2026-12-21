@@ -151,6 +151,7 @@ export interface SshOptions {
   readonly shareIdleMs?: number;
   readonly lostWaitMs?: number;
   readonly loginBackoff?: LoginBackoff;
+  readonly onConnected?: (access: SshAccess) => void;
 }
 
 const SHARE_IDLE_MS = 120_000;
@@ -306,10 +307,14 @@ export class Ssh {
   }
 
   #recordDirectResult(access: SshAccess, exitCode: number | null, stderr: string): void {
-    const backoff = this.#options.loginBackoff;
-    if (!backoff) return;
-    if (exitCode === 255 && isLoginRefused(stderr)) backoff.recordRefusal(access, stderr);
-    else if (exitCode === 0) backoff.recordSuccess(access);
+    if (exitCode === 0) {
+      this.#options.loginBackoff?.recordSuccess(access);
+      this.#options.onConnected?.(access);
+      return;
+    }
+    if (exitCode === 255 && isLoginRefused(stderr)) {
+      this.#options.loginBackoff?.recordRefusal(access, stderr);
+    }
   }
 
   #recordDirectError(access: SshAccess, error: unknown): void {
@@ -418,8 +423,14 @@ export class Ssh {
                 stderr = stderr;
               }
             }
-            if (open) backoff.recordSuccess(access);
-            else if (isLoginRefused(stderr)) backoff.recordRefusal(access, stderr);
+            if (open) {
+              backoff.recordSuccess(access);
+              this.#options.onConnected?.(access);
+            } else if (isLoginRefused(stderr)) {
+              backoff.recordRefusal(access, stderr);
+            }
+          } else if (open) {
+            this.#options.onConnected?.(access);
           }
           if (shared.state === "opening") shared.state = open ? "open" : "failed";
           shared.since = Date.now();
@@ -459,6 +470,14 @@ export class Ssh {
       child.on("error", done);
       child.on("exit", done);
     });
+  }
+
+  retire(access: SshAccess): void {
+    const box = route(access);
+    for (const [key, shared] of this.#shared) {
+      if (shared.route !== box) continue;
+      this.#retire(key, shared);
+    }
   }
 
   /** Closes the box's shared connections, retired ones too, as before it stops or goes. */
@@ -543,14 +562,23 @@ export class Ssh {
   /** A route to what a command on the host serves on its stdin and stdout, such as a unix socket through `nc -U`. */
   commandRoute(access: SshAccess, command: string): Route {
     this.#throwIfLoginBackedOff(access);
-    return { type: "command", argv: [this.binary, ...this.args(access, command)] };
+    const onExit =
+      this.#options.loginBackoff || this.#options.onConnected
+        ? (code: number | null, stderr: string) => this.#recordDirectResult(access, code, stderr)
+        : undefined;
+    return { type: "command", argv: [this.binary, ...this.args(access, command)], ...(onExit ? { onExit } : {}) };
   }
 
   route(access: SshAccess, port: number): Route {
     this.#throwIfLoginBackedOff(access);
+    const onExit =
+      this.#options.loginBackoff || this.#options.onConnected
+        ? (code: number | null, stderr: string) => this.#recordDirectResult(access, code, stderr)
+        : undefined;
     return {
       type: "command",
       argv: [this.binary, ...this.options(access), "-o", "ExitOnForwardFailure=yes", "-W", `127.0.0.1:${port}`, `${access.user}@${access.host}`],
+      ...(onExit ? { onExit } : {}),
     };
   }
 
@@ -568,7 +596,11 @@ export class Ssh {
     this.#throwIfLoginBackedOff(access);
     const command = os === "windows" ? await this.#powershell(access, remoteCommand, { signal }) : remoteCommand;
     if (typeof command !== "string") throw new SshError(`The command could not start: ${command.stderr.trim() || `exit ${command.exitCode}`}`);
-    return openRoute({ type: "command", argv: [this.binary, ...this.args(access, command)] }, signal);
+    const onExit =
+      this.#options.loginBackoff || this.#options.onConnected
+        ? (code: number | null, stderr: string) => this.#recordDirectResult(access, code, stderr)
+        : undefined;
+    return openRoute({ type: "command", argv: [this.binary, ...this.args(access, command)], ...(onExit ? { onExit } : {}) }, signal);
   }
 
   /** Runs `remoteCommand` in the box user's shell. It returns when that shell exits, even if it left something running. */
@@ -633,13 +665,30 @@ export class Ssh {
   /** Writes `data` to `path` in the box, creating parent directories. On Windows, `mode` does not apply. */
   async writeFile(access: SshAccess, path: string, data: Uint8Array, options: { mode?: string; timeoutMs?: number; signal?: AbortSignal } = {}, os?: GuestOs): Promise<void> {
     const script = os === "windows" ? await this.#fileScript(access, writeFileScript(path), `write ${path}`, options) : undefined;
-    return this.#leased(access, options, (share) => this.#line(access, os, share).writeFile(path, data, { ...options, script }), () => false);
+    return this.#leased(
+      access,
+      options,
+      async (share, direct) => {
+        await this.#line(access, os, share).writeFile(path, data, { ...options, script });
+        if (direct) this.#recordDirectResult(access, 0, "");
+      },
+      () => false,
+    );
   }
 
   /** Reads `path` from the box. Fails when it is larger than `maxBytes`. */
   async readFile(access: SshAccess, path: string, options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal }, os?: GuestOs): Promise<Buffer> {
     const script = os === "windows" ? await this.#fileScript(access, readFileScript(path), `read ${path}`, options) : undefined;
-    return this.#leased(access, options, (share) => this.#line(access, os, share).readFile(path, { ...options, script }), () => false);
+    return this.#leased(
+      access,
+      options,
+      async (share, direct) => {
+        const bytes = await this.#line(access, os, share).readFile(path, { ...options, script });
+        if (direct) this.#recordDirectResult(access, 0, "");
+        return bytes;
+      },
+      () => false,
+    );
   }
 
   async writeFileSummed(access: SshAccess, path: string, data: Uint8Array, options: { timeoutMs?: number; signal?: AbortSignal } = {}, os?: GuestOs): Promise<FileSize | null> {

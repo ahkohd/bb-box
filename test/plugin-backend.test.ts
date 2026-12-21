@@ -5,15 +5,25 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { MAC_TAILSCALE, linuxTailscaleScript, macCuaScript, macDesktopScript } from "../src/backends/mac-guest.ts";
-import { PLUGIN_GONE_REASON, PLUGIN_SSH_CONNECT_TIMEOUT_SECONDS, PluginBackend, UNRECORDED_GRACE_MS } from "../src/backends/plugin/backend.ts";
+import {
+  PLUGIN_GONE_REASON,
+  PLUGIN_SSH_CONNECT_TIMEOUT_SECONDS,
+  PluginBackend,
+  UNRECORDED_GRACE_MS,
+  formatAcquireReason,
+  pickPluginSize,
+} from "../src/backends/plugin/backend.ts";
 import { parsePluginPart, type PluginConfig } from "../src/backends/plugin/config.ts";
 import { PLUGIN_RPC_METHODS, PluginContractError, parseDescribe, parseDoctor, parseMachine } from "../src/backends/plugin/contract.ts";
 import { pluginDriver } from "../src/backends/plugin/index.ts";
-import { BackendError, type AcquireHooks, type BoxIdentity, type Guest, type ReleaseHooks } from "../src/backends/types.ts";
+import { BackendError, type AcquireHooks, type BackendStorage, type BoxIdentity, type Guest, type ReleaseHooks } from "../src/backends/types.ts";
 import { Boxes } from "../src/core/boxes.ts";
 import { Backends } from "../src/backends/index.ts";
-import { emptyDocument } from "../src/core/document.ts";
+import { checkDocument, emptyDocument, generalConfig } from "../src/core/document.ts";
+import { kindSizes } from "../src/core/sizes.ts";
 import { Tailnet, isInstallDevice } from "../src/core/tailnet.ts";
+import { seenByAgent } from "../src/plugin/tools.ts";
+import { boxDetail, boxLine, kindViews, startingWords } from "../src/plugin/views.ts";
 import { Ssh } from "../src/transports/ssh.ts";
 import { FAKE_HOST_KEY, FAKE_JUMP_HOST_KEY, FakePluginProvider, fakeCertLine } from "./fake-plugin-provider.ts";
 import { FAKE_MAC_HELPER, FAKE_SSH_BINARY, MemoryStorage, disposedOnceTheFileEnds, fakeSsh, tempDir, testContext } from "./helpers.ts";
@@ -44,6 +54,7 @@ function releaseHooks(): ReleaseHooks {
 function setup(options: {
   config?: Partial<PluginConfig>;
   provider?: FakePluginProvider;
+  storage?: BackendStorage;
   now?: () => number;
   pollIntervalMs?: number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -53,10 +64,13 @@ function setup(options: {
   tailnet?: Tailnet | null;
   linuxTailscaleScript?: string;
   macTailscaleScript?: string;
+  scheduleUpkeep?: boolean;
+  minUpkeepDelayMs?: number;
+  schedule?: (fn: () => void, ms: number) => { clear(): void };
 } = {}) {
   const ssh = fakeSsh();
   const provider = options.provider ?? new FakePluginProvider({ ...(options.now ? { now: options.now } : {}) });
-  const storage = new MemoryStorage();
+  const storage = options.storage ?? new MemoryStorage();
   const context = {
     ...testContext(storage, "inst1", { id: "plugin" }),
     ...(options.tailnet !== undefined ? { tailnet: () => options.tailnet! } : {}),
@@ -75,13 +89,17 @@ function setup(options: {
       cuaScript: options.cuaScript ?? ":",
       ...(options.linuxTailscaleScript !== undefined ? { linuxTailscaleScript: options.linuxTailscaleScript } : {}),
       ...(options.macTailscaleScript !== undefined ? { macTailscaleScript: options.macTailscaleScript } : {}),
+      ...(options.scheduleUpkeep !== undefined ? { scheduleUpkeep: options.scheduleUpkeep } : {}),
+      ...(options.minUpkeepDelayMs !== undefined ? { minUpkeepDelayMs: options.minUpkeepDelayMs } : {}),
+      ...(options.schedule ? { schedule: options.schedule } : {}),
     }),
   );
   return { ssh, provider, storage, context, backend };
 }
 
-test("parsePluginPart validates plugin-id and wait-limit-seconds and allows several backends", () => {
+test("parsePluginPart validates plugin-id and wait-limit-seconds and refuses duplicate plugin-id backends", () => {
   assert.equal(pluginDriver.several?.({}), null);
+  assert.equal(pluginDriver.several?.({ "plugin-id": " farm-a " }), "farm-a");
   const ok = parsePluginPart({ id: "plugin", fields: { "plugin-id": "farm-provider" }, hosts: [] });
   assert.equal(ok.ok, true);
   if (ok.ok) {
@@ -94,6 +112,25 @@ test("parsePluginPart validates plugin-id and wait-limit-seconds and allows seve
   assert.equal(selfRef.ok, false);
   const badWait = parsePluginPart({ id: "plugin", fields: { "plugin-id": "farm", "wait-limit-seconds": 0 }, hosts: [] });
   assert.equal(badWait.ok, false);
+
+  const duplicateDoc = {
+    ...emptyDocument(),
+    backends: [
+      { id: "plugin", type: "plugin", enabled: true, fields: { "plugin-id": "shared-provider" } },
+      { id: "plugin:second", type: "plugin", enabled: true, fields: { "plugin-id": "shared-provider" } },
+    ],
+  };
+  const dupProblems = checkDocument(duplicateDoc, {}, [pluginDriver]);
+  assert.ok(dupProblems.some((problem) => problem.path === "backends.plugin:second" && /both Provider plugin on shared-provider/.test(problem.message)));
+
+  const distinctDoc = {
+    ...emptyDocument(),
+    backends: [
+      { id: "plugin", type: "plugin", enabled: true, fields: { "plugin-id": "provider-a" } },
+      { id: "plugin:second", type: "plugin", enabled: true, fields: { "plugin-id": "provider-b" } },
+    ],
+  };
+  assert.deepEqual(checkDocument(distinctDoc, {}, [pluginDriver]), []);
 });
 
 test("queued tickets poll with ahead and note until ready and send an ed25519 public key without comment", async () => {
@@ -122,7 +159,7 @@ test("queued tickets poll with ahead and note until ready and send an ed25519 pu
 
 test("acquire cancels the ticket and refuses with queue facts when the wait limit passes", async () => {
   let now = Date.parse("2030-01-01T00:00:00Z");
-  const provider = new FakePluginProvider({ now: () => now, waitPolls: 100, waitNote: "pool busy" });
+  const provider = new FakePluginProvider({ now: () => now, waitPolls: 100, waitNote: "every machine busy" });
   const { backend } = setup({
     provider,
     config: { waitLimitSeconds: 10 },
@@ -137,7 +174,7 @@ test("acquire cancels the ticket and refuses with queue facts when the wait limi
   assert.ok(error instanceof BackendError && error.code === "no_capacity");
   assert.match(error.message, /10 s/);
   assert.match(error.message, /ahead/);
-  assert.match(error.message, /pool busy/);
+  assert.match(error.message, /every machine busy/);
   assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.cancel).length, 1);
   assert.equal(provider.tickets.size, 0);
 });
@@ -687,4 +724,443 @@ test("default Linux and macOS tailnet prepare scripts install Tailscale when mis
   assert.match(MAC_TAILSCALE, /command -v tailscale/);
   assert.match(MAC_TAILSCALE, /brew install --quiet tailscale/);
   assert.match(MAC_TAILSCALE, /tailscaled/);
+});
+
+test("describe refuses sizes missing memoryGiB or cpus, maps presets by memory then cpus, and displays provider size name and specs", async () => {
+  assert.throws(
+    () =>
+      parseDescribe({
+        contract: 1,
+        label: "Missing mem",
+        kinds: [{ kind: "macos", sizes: [{ name: "large", cpus: 8 }] }],
+        keyTypes: ["ssh-ed25519"],
+        grants: "none",
+      }),
+    PluginContractError,
+  );
+  assert.throws(
+    () =>
+      parseDescribe({
+        contract: 1,
+        label: "Missing cpus",
+        kinds: [{ kind: "macos", sizes: [{ name: "standard", memoryGiB: 12 }] }],
+        keyTypes: ["ssh-ed25519"],
+        grants: "none",
+      }),
+    PluginContractError,
+  );
+
+  const badProvider = new FakePluginProvider();
+  badProvider.describePayload = {
+    contract: 1,
+    label: "Bad sizes",
+    kinds: [{ kind: "macos", sizes: [{ name: "standard", cpus: 4 }] }],
+    keyTypes: ["ssh-ed25519"],
+    grants: "none",
+  };
+  const badDoctor = await setup({ provider: badProvider }).backend.doctor();
+  assert.equal(badDoctor.ok, false);
+  const contractCheck = badDoctor.checks.find((check) => check.id === "plugin.contract");
+  assert.equal(contractCheck?.status, "fail");
+  assert.match(contractCheck?.detail ?? "", /memoryGiB/);
+
+  const macOffer = {
+    kind: "macos" as const,
+    sizes: [
+      { name: "standard", cpus: 4, memoryGiB: 12 },
+      { name: "compute", cpus: 8, memoryGiB: 16 },
+      { name: "mem-plus", cpus: 6, memoryGiB: 24 },
+      { name: "xl", cpus: 12, memoryGiB: 36 },
+    ],
+  };
+  const macPresets = kindSizes("macos");
+  assert.equal(pickPluginSize(macOffer, macPresets.presets.small)?.name, "standard");
+  assert.equal(pickPluginSize(macOffer, macPresets.presets.medium)?.name, "compute");
+  assert.equal(pickPluginSize(macOffer, macPresets.presets.large)?.name, "xl");
+  assert.equal(pickPluginSize(macOffer, macPresets.largest, { largest: true })?.name, "xl");
+  assert.equal(pickPluginSize(macOffer, { cores: 64, memoryMiB: 128 * 1024, diskGiB: null })?.name, "xl");
+
+  const provider = new FakePluginProvider({
+    describe: {
+      kinds: [
+        {
+          kind: "macos",
+          sizes: [
+            { name: "standard", cpus: 4, memoryGiB: 12 },
+            { name: "large", cpus: 8, memoryGiB: 32 },
+          ],
+        },
+      ],
+    },
+  });
+  const { backend } = setup({ provider });
+  await backend.doctor();
+  const views = kindViews(
+    backend.kinds().map((kind) => ({ kind, backend })),
+    {},
+  );
+  const macView = views.find((view) => view.id === "macos")!;
+  assert.deepEqual(macView.offers[0]!.presetSizes, [
+    { preset: "small", name: "standard", words: "4 cores, 12 GiB memory" },
+    { preset: "medium", name: "large", words: "8 cores, 32 GiB memory" },
+    { preset: "large", name: "large", words: "8 cores, 32 GiB memory" },
+    { preset: "largest", name: "large", words: "8 cores, 32 GiB memory" },
+  ]);
+
+  const guest = await backend.acquire(box("sz1", "macos", macPresets.presets.small), null, acquireHooks().hooks, new AbortController().signal);
+  assert.equal(guest.sizeName, "standard");
+  assert.deepEqual(guest.size, { cores: 4, memoryMiB: 12 * 1024, diskGiB: null });
+  const fakeBox = {
+    id: "bx1",
+    threadId: "thr_1",
+    projectId: null,
+    name: "mac-one",
+    kind: "macos",
+    kindLabel: "macOS",
+    backend: "plugin",
+    backendLabel: backend.label,
+    nature: "virtual" as const,
+    role: "box" as const,
+    state: "ready" as const,
+    createdAt: 1,
+    readyAt: 2,
+    stoppedAt: null,
+    releaseRequestedAt: null,
+    resetAt: null,
+    error: null,
+    capabilities: backend.kinds()[0]!.capabilities,
+    requires: [],
+    size: macPresets.presets.small,
+    guest,
+    enrol: { state: "off" as const, hostId: null, error: null },
+    timings: {},
+    image: null,
+    fork: null,
+    resize: null,
+  };
+  assert.match(boxDetail(fakeBox), /Size: standard \(4 cores, 12 GiB memory\)/);
+  assert.match(boxLine(fakeBox), /standard \(4 cores, 12 GiB memory\)/);
+});
+
+test("acquire formats reason within 200 characters, shortening long project names and falling back to project ID", async () => {
+  const short = formatAcquireReason({
+    kind: "linux",
+    name: "brave-oak",
+    threadId: "thr_123",
+    projectId: "proj_1",
+    projectName: "Payments",
+  });
+  assert.equal(short, "BB Box linux box brave-oak, thread thr_123, project Payments");
+
+  const noName = formatAcquireReason({
+    kind: "macos",
+    name: "calm-pine",
+    threadId: "thr_456",
+    projectId: "proj_fallback",
+    projectName: null,
+  });
+  assert.equal(noName, "BB Box macos box calm-pine, thread thr_456, project proj_fallback");
+
+  const longName = "VeryLongProjectName".repeat(20);
+  const shortened = formatAcquireReason({
+    kind: "macos-desktop",
+    name: "swift-cedar",
+    threadId: "thr_789",
+    projectId: "proj_long",
+    projectName: longName,
+  });
+  assert.ok(shortened.length <= 200, `length was ${shortened.length}`);
+  assert.match(shortened, /^BB Box macos-desktop box swift-cedar, thread thr_789, project VeryLongProjectName.+\.\.\.$/);
+
+  const provider = new FakePluginProvider();
+  const { backend } = setup({ provider });
+  await backend.acquire(
+    { ...box("rsn1"), projectId: "proj_xyz", projectName: "Core Platform" },
+    null,
+    acquireHooks().hooks,
+    new AbortController().signal,
+  );
+  const req = provider.calls.find((call) => call.method === PLUGIN_RPC_METHODS.acquire)!.input as { reason: string };
+  assert.equal(req.reason, "BB Box linux box box-rsn1, thread thr_1, project Core Platform");
+});
+
+test("concurrent acquires do not overwrite each other in backend storage", async () => {
+  const map = new Map<string, unknown>();
+  const slowStorage: BackendStorage = {
+    get: async <T>(key: string) => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return structuredClone(map.get(key)) as T | undefined;
+    },
+    set: async (key: string, value: unknown) => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      map.set(key, structuredClone(value));
+    },
+    delete: async (key: string) => {
+      map.delete(key);
+    },
+    list: async (prefix?: string) => [...map.keys()].filter((key) => !prefix || key.startsWith(prefix)),
+  };
+  const provider = new FakePluginProvider();
+  const { backend } = setup({ provider, storage: slowStorage });
+  const [g1, g2] = await Promise.all([
+    backend.acquire(box("c1"), null, acquireHooks().hooks, new AbortController().signal),
+    backend.acquire(box("c2"), null, acquireHooks().hooks, new AbortController().signal),
+  ]);
+  const [t1, t2] = await Promise.all([backend.transports(g1, "linux"), backend.transports(g2, "linux")]);
+  assert.equal((await t1.command!.run("echo one")).stdout, "one\n");
+  assert.equal((await t2.command!.run("echo two")).stdout, "two\n");
+});
+
+test("releasing an expired box does not delete a later occupant that reused its ref", async () => {
+  const provider = new FakePluginProvider();
+  const { backend } = setup({ provider });
+  const guestA = await backend.acquire(box("reuse-a"), null, acquireHooks().hooks, new AbortController().signal);
+  provider.machines.delete(guestA.ref);
+  assert.equal(await backend.power(guestA), null);
+
+  const reusedRef = guestA.ref;
+  const origAcquire = provider.rpc.call;
+  provider.overrides.set(PLUGIN_RPC_METHODS.poll, (input) => {
+    const ticket = (input as { ticket: string }).ticket;
+    const state = provider.tickets.get(ticket)!;
+    const machine = {
+      ref: reusedRef,
+      requestId: state.requestId,
+      kind: state.kind,
+      size: state.size,
+      name: "reused-vm",
+      host: "192.0.2.88",
+      port: 22,
+      user: "box",
+      publicKey: state.publicKey,
+      untilMs: Date.now() + 60 * 60_000,
+      certUntilMs: null,
+      certText: null,
+      state: "ready" as const,
+    };
+    provider.machines.set(reusedRef, machine);
+    state.ref = reusedRef;
+    return {
+      state: "ready",
+      machine: {
+        ref: machine.ref,
+        name: machine.name,
+        until: new Date(machine.untilMs).toISOString(),
+        ssh: { host: machine.host, port: machine.port, user: machine.user, hostKeys: [FAKE_HOST_KEY] },
+      },
+    };
+  });
+  void origAcquire;
+  const guestB = await backend.acquire(box("reuse-b"), null, acquireHooks().hooks, new AbortController().signal);
+  provider.overrides.delete(PLUGIN_RPC_METHODS.poll);
+  assert.equal(guestB.ref, reusedRef);
+  assert.notEqual(guestA.data?.requestId, guestB.data?.requestId);
+
+  const releasesBefore = provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.release).length;
+  await backend.release(guestA, releaseHooks());
+  assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.release).length, releasesBefore);
+  assert.ok(provider.machines.has(reusedRef));
+  assert.equal(await backend.power(guestB), "running");
+  const tB = await backend.transports(guestB, "linux");
+  assert.equal((await tB.command!.run("echo alive")).stdout, "alive\n");
+});
+
+test("jump host TOFU key persists across backend restart and rebuild", async () => {
+  const storage = new MemoryStorage();
+  const provider = new FakePluginProvider({
+    useHostAuthority: true,
+    jump: { host: "bastion.example.com", port: 22, user: "jump", hostKeys: [] },
+  });
+  const s1 = setup({ provider, storage });
+  const guest = await s1.backend.acquire(box("tofu1"), null, acquireHooks().hooks, new AbortController().signal);
+  const t1 = await s1.backend.transports(guest, "linux");
+  const tofuPath1 = t1.access!.ssh!.jump!.knownHostsPath!;
+  const learnedLine = "bastion.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILearnedJumpKey0000000000000000000000000";
+  writeFileSync(tofuPath1, `${learnedLine}\n`);
+  await s1.backend.dispose();
+
+  const s2 = setup({ provider, storage });
+  const t2 = await s2.backend.transports(guest, "linux");
+  const tofuPath2 = t2.access!.ssh!.jump!.knownHostsPath!;
+  assert.notEqual(tofuPath2, tofuPath1);
+  assert.ok(readFileSync(tofuPath2, "utf8").includes(learnedLine));
+});
+
+test("renewable 60-minute lease sends no cannot-extend notice and refreshes Lease ends after extend", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now });
+  fakeSsh();
+  const backendStorage = new MemoryStorage();
+  const pluginBackend = disposed(
+    new PluginBackend({ pluginId: provider.pluginId, waitLimitSeconds: 60 }, testContext(backendStorage, "inst1", { id: "plugin" }), {
+      rpc: provider.rpc,
+      sshBinary: FAKE_SSH_BINARY,
+      now: () => now,
+      sleep: async () => {},
+      readyTimeoutMs: 20_000,
+      scheduleUpkeep: false,
+    }),
+  );
+  await pluginBackend.doctor();
+  const backends = new Backends({
+    storage: new MemoryStorage(),
+    installId: "inst1",
+    logError: () => {},
+    drivers: [
+      {
+        ...pluginDriver,
+        create: () => pluginBackend,
+      },
+    ],
+  });
+  await backends.configure(
+    {
+      ...emptyDocument(),
+      backends: [{ id: "plugin", type: "plugin", enabled: true, fields: { "plugin-id": provider.pluginId } }],
+    },
+    {},
+  );
+  const notices: string[] = [];
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends,
+    general: async () => generalConfig(emptyDocument()),
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    tell: async (_threadId, text) => void notices.push(text),
+    now: () => now,
+    logError: () => {},
+  });
+
+  const acquired = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux", on: "plugin" });
+  const ready = (await boxes.settled(acquired))!;
+  assert.equal(ready.state, "ready");
+  assert.equal(ready.guest?.endsAt, undefined);
+
+  await boxes.sweep();
+  assert.deepEqual(notices, []);
+
+  const beforeLeaseFact = ready.guest?.facts?.find((fact) => fact.label === "Lease ends")?.value;
+  now += 50 * 60_000;
+  await boxes.sweep();
+  const refreshed = await boxes.refresh("thr_1", ready.id);
+  const afterLeaseFact = refreshed.guest?.facts?.find((fact) => fact.label === "Lease ends")?.value;
+  assert.notEqual(afterLeaseFact, beforeLeaseFact);
+  assert.deepEqual(notices, []);
+});
+
+test("short lease triggers scheduled upkeep extend before expiry without waiting for the 3-minute sweeper", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const scheduled: { fn: () => void; ms: number; cleared: boolean }[] = [];
+  const provider = new FakePluginProvider({
+    now: () => now,
+    describe: { maxMinutes: 2 },
+  });
+  const { backend } = setup({
+    provider,
+    now: () => now,
+    scheduleUpkeep: true,
+    schedule: (fn, ms) => {
+      const entry = { fn, ms, cleared: false };
+      scheduled.push(entry);
+      return { clear: () => void (entry.cleared = true) };
+    },
+  });
+  const guest = await backend.acquire(box("short1"), null, acquireHooks().hooks, new AbortController().signal);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const initialUntil = provider.machines.get(guest.ref)!.untilMs;
+  const pending = scheduled.filter((entry) => !entry.cleared).at(-1);
+  assert.ok(pending, "scheduled upkeep timer was created");
+  assert.ok(pending.ms > 0 && pending.ms <= 60_000, `expected delay <= 60000 ms, got ${pending.ms}`);
+
+  now += pending.ms;
+  pending.fn();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.extend).length, 1);
+  assert.ok(provider.machines.get(guest.ref)!.untilMs > initialUntil);
+});
+
+test("a late ready response arriving past wait-limit-seconds is cancelled, released and refused", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now });
+  const { backend } = setup({
+    provider,
+    config: { waitLimitSeconds: 1 },
+    now: () => now,
+  });
+  provider.overrides.set(PLUGIN_RPC_METHODS.poll, (input) => {
+    const ticket = (input as { ticket: string }).ticket;
+    const state = provider.tickets.get(ticket)!;
+    now += 2_000;
+    const machine = {
+      ref: "vm-late",
+      requestId: state.requestId,
+      kind: state.kind,
+      size: state.size,
+      name: "late-vm",
+      host: "192.0.2.77",
+      port: 22,
+      user: "box",
+      publicKey: state.publicKey,
+      untilMs: now + 60 * 60_000,
+      certUntilMs: null,
+      certText: null,
+      state: "ready" as const,
+    };
+    provider.machines.set("vm-late", machine);
+    state.ref = "vm-late";
+    return {
+      state: "ready",
+      machine: {
+        ref: machine.ref,
+        name: machine.name,
+        until: new Date(machine.untilMs).toISOString(),
+        ssh: { host: machine.host, port: machine.port, user: machine.user, hostKeys: [FAKE_HOST_KEY] },
+      },
+    };
+  });
+
+  const error = await backend.acquire(box("late1"), null, acquireHooks().hooks, new AbortController().signal).catch((thrown: unknown) => thrown);
+  assert.ok(error instanceof BackendError && error.code === "no_capacity");
+  assert.match(error.message, /wait limit 1 s/);
+  assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.cancel).length, 1);
+  assert.equal(provider.machines.has("vm-late"), false);
+});
+
+test("seenByAgent strips provider advice from waitingOn in both box_status and startingWords while keeping raw note for people", () => {
+  const rawBox = {
+    id: "bx_q1",
+    threadId: "thr_1",
+    projectId: null,
+    name: "quiet-ash",
+    kind: "linux",
+    kindLabel: "Linux",
+    backend: "plugin",
+    backendLabel: "Fake farm",
+    nature: "virtual" as const,
+    role: "box" as const,
+    state: "acquiring" as const,
+    createdAt: 1,
+    readyAt: null,
+    stoppedAt: null,
+    releaseRequestedAt: null,
+    resetAt: null,
+    error: null,
+    waitingOn: "Waiting in Fake farm's queue (2 ahead): Pool full. Try again later.",
+    capabilities: { os: "linux" as const, arch: "x86_64" as const, gpu: false, features: [], command: null, displays: [], computerUse: null, enrol: true, device: null },
+    requires: [],
+    size: { cores: 2, memoryMiB: 4096, diskGiB: null },
+    guest: null,
+    enrol: { state: "off" as const, hostId: null, error: null },
+    timings: {},
+    image: null,
+    fork: null,
+    resize: null,
+  };
+  assert.match(boxDetail(rawBox), /Now: Waiting in Fake farm's queue \(2 ahead\): Pool full\. Try again later\./);
+  const forAgent = seenByAgent(rawBox);
+  assert.doesNotMatch(boxDetail(forAgent), /Try again/i);
+  assert.match(boxDetail(forAgent), /Now: Waiting in Fake farm's queue \(2 ahead\): Pool full\./);
+  assert.doesNotMatch(startingWords(forAgent, false), /Try again/i);
+  assert.match(startingWords(forAgent, false), /Waiting in Fake farm's queue \(2 ahead\): Pool full\./);
 });

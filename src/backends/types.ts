@@ -360,6 +360,8 @@ export interface BoxIdentity {
    * claims its smallest free machine of at least that size.
    */
   readonly size: BoxSize;
+  readonly projectId?: string | null;
+  readonly projectName?: string | null;
   /**
    * An image build to start from in place of the kind's standard image, as
    * images.list() gives its reference (049): only on a backend whose images
@@ -379,6 +381,7 @@ export interface Guest {
   readonly address: string | null;
   /** The size the box has, read from the guest; null when unknown. */
   readonly size: MachineSize | null;
+  readonly sizeName?: string;
   readonly claim?: CardClaim | null;
   /**
    * Small values the backend needs later, stored with the box and passed
@@ -709,6 +712,12 @@ export type SpareSettingsCheck =
   | { readonly is: "mismatch"; readonly reason?: string }
   | { readonly is: "unchecked" };
 
+export interface MappedPresetSize {
+  readonly preset: "small" | "medium" | "large" | "largest";
+  readonly name: string;
+  readonly size: MachineSize;
+}
+
 export interface Backend {
   /** Unique among active backends, stable across restarts. Stored with each box. */
   readonly id: string;
@@ -751,6 +760,11 @@ export interface Backend {
    */
   offerNote?(kind: string): string | null;
   largestBox?(kind: string): MachineSize | null;
+  presetSizes?(
+    kind: string,
+    sizes: { readonly presets: Readonly<Record<"small" | "medium" | "large", MachineSize>>; readonly largest: MachineSize },
+  ): readonly MappedPresetSize[] | null;
+  guestDetails?(guest: Guest, signal?: AbortSignal): Promise<Pick<Guest, "facts" | "endsAt"> | null>;
 
   /**
    * Whether one more box of `kind` and `size` fits. `pending` gives the kind

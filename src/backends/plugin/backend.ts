@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { PRODUCT } from "../../brand.ts";
-import { formatMiB } from "../../core/sizes.ts";
 import type { Tailnet } from "../../core/tailnet.ts";
 import {
   KeyFile,
   LoginBackoff,
+  MIN_CERTIFICATE_RENEWAL_LEAD_MS,
   RenewingSshAccess,
   Ssh,
   SshTransport,
@@ -44,6 +45,7 @@ import {
   type GuestFact,
   type HeldGuest,
   type MachineSize,
+  type MappedPresetSize,
   type PluginRpcAccess,
   type PowerState,
   type ReleaseHooks,
@@ -79,17 +81,31 @@ export const MAX_POLL_INTERVAL_MS = 30_000;
 export const DEFAULT_LEASE_MINUTES = 60;
 export const DEFAULT_EXTEND_LEAD_MS = 15 * 60_000;
 export const PLUGIN_SSH_CONNECT_TIMEOUT_SECONDS = 15;
+export const MAX_ACQUIRE_REASON_LENGTH = 200;
 
 const SSH_KEY_STORAGE = "ssh-key";
 const DESCRIBE_STORAGE = "describe";
 const RECORDS_STORAGE = "records";
 const UNRECORDED_SEEN_STORAGE = "unrecorded-seen";
+const JUMP_TOFU_STORAGE = "jump-tofu-known-hosts";
 const SSH_READY_TIMEOUT_MS = 5 * 60_000;
 const SSH_POLL_MS = 2_000;
 const RPC_RETRY_DELAY_MS = 2_000;
 const STALE_DEVICE_MS = 15 * 60_000;
+const MIN_EXTEND_LEAD_MS = 10_000;
+const DEFAULT_MIN_UPKEEP_DELAY_MS = 1_000;
 const MIB_PER_GIB = 1024;
 const SSH_COMMAND: CommandCapability = { transport: "ssh", shell: "sh", admin: true, inDesktopSession: false, streaming: true };
+
+class QueueWaitLimitError extends Error {
+  readonly lateMachineRef: string | undefined;
+
+  constructor(lateMachineRef?: string) {
+    super("queue wait limit reached");
+    this.name = "QueueWaitLimitError";
+    this.lateMachineRef = lateMachineRef;
+  }
+}
 
 interface StoredPluginRecord {
   readonly requestId: string;
@@ -106,6 +122,8 @@ interface StoredPluginRecord {
   readonly ref: string | null;
   readonly machine: PluginMachine | null;
   readonly certIssuedAt: number | null;
+  readonly leaseDurationMs?: number | null;
+  readonly extendRefused?: boolean;
 }
 
 export interface PluginBackendOptions {
@@ -118,6 +136,9 @@ export interface PluginBackendOptions {
   readonly readyTimeoutMs?: number;
   readonly extendLeadMs?: number;
   readonly unrecordedGraceMs?: number;
+  readonly scheduleUpkeep?: boolean;
+  readonly minUpkeepDelayMs?: number;
+  readonly schedule?: (fn: () => void, ms: number) => { clear(): void };
   readonly streamSource?: string;
   readonly desktopScript?: string;
   readonly cuaScript?: string;
@@ -160,48 +181,66 @@ function osOf(kind: PluginKind): GuestOs {
   return kind === "macos" || kind === "macos-desktop" ? "macos" : "linux";
 }
 
+function allocationKey(ref: string, requestId: string | null): string {
+  return requestId ? `${ref}:${requestId}` : ref;
+}
+
+function sortedPluginSizes(offer: PluginKindOffer): readonly PluginSizeOffer[] {
+  return offer.sizes
+    .map((size, index) => ({ size, index }))
+    .sort((a, b) => {
+      if (a.size.memoryGiB !== b.size.memoryGiB) return a.size.memoryGiB - b.size.memoryGiB;
+      if (a.size.cpus !== b.size.cpus) return a.size.cpus - b.size.cpus;
+      const aDisk = a.size.diskGiB ?? 0;
+      const bDisk = b.size.diskGiB ?? 0;
+      if (aDisk !== bDisk) return aDisk - bDisk;
+      return a.index - b.index;
+    })
+    .map(({ size }) => size);
+}
+
+export function largestPluginSize(offer: PluginKindOffer): PluginSizeOffer | null {
+  const ordered = sortedPluginSizes(offer);
+  return ordered.at(-1) ?? null;
+}
+
 function sizeFits(offer: PluginSizeOffer, asked: MachineSize): boolean {
-  if (offer.cpus !== undefined && offer.cpus < asked.cores) return false;
-  if (offer.memoryGiB !== undefined && offer.memoryGiB * MIB_PER_GIB < asked.memoryMiB) return false;
+  if (offer.memoryGiB * MIB_PER_GIB < asked.memoryMiB) return false;
+  if (offer.cpus < asked.cores) return false;
   if (asked.diskGiB !== null && offer.diskGiB !== undefined && offer.diskGiB < asked.diskGiB) return false;
   return true;
 }
 
-export function pickPluginSize(offer: PluginKindOffer, asked: MachineSize): PluginSizeOffer | null {
-  const fitting = offer.sizes
-    .map((size, index) => ({ size, index }))
-    .filter(({ size }) => sizeFits(size, asked));
-  if (!fitting.length) return null;
-  fitting.sort((a, b) => {
-    const aCpus = a.size.cpus ?? 0;
-    const bCpus = b.size.cpus ?? 0;
-    if (aCpus !== bCpus) return aCpus - bCpus;
-    const aMem = a.size.memoryGiB ?? 0;
-    const bMem = b.size.memoryGiB ?? 0;
-    if (aMem !== bMem) return aMem - bMem;
-    const aDisk = a.size.diskGiB ?? 0;
-    const bDisk = b.size.diskGiB ?? 0;
-    if (aDisk !== bDisk) return aDisk - bDisk;
-    return a.index - b.index;
-  });
-  return fitting[0]!.size;
+export function pickPluginSize(
+  offer: PluginKindOffer,
+  asked: MachineSize,
+  options: { readonly largest?: boolean } = {},
+): PluginSizeOffer | null {
+  const ordered = sortedPluginSizes(offer);
+  if (!ordered.length) return null;
+  if (options.largest) return ordered.at(-1)!;
+  return ordered.find((size) => sizeFits(size, asked)) ?? ordered.at(-1)!;
 }
 
-function sizeOfOffer(offer: PluginSizeOffer, fallback: MachineSize): MachineSize {
+function sizeOfOffer(offer: PluginSizeOffer): MachineSize {
   return {
-    cores: offer.cpus !== undefined ? Math.round(offer.cpus) : fallback.cores,
-    memoryMiB: offer.memoryGiB !== undefined ? Math.round(offer.memoryGiB * MIB_PER_GIB) : fallback.memoryMiB,
-    diskGiB: offer.diskGiB !== undefined ? Math.round(offer.diskGiB) : fallback.diskGiB,
+    cores: offer.cpus,
+    memoryMiB: offer.memoryGiB * MIB_PER_GIB,
+    diskGiB: offer.diskGiB ?? null,
   };
 }
 
-function sizeSummary(size: PluginSizeOffer): string {
-  const parts: string[] = [size.name];
-  const specs: string[] = [];
-  if (size.cpus !== undefined) specs.push(`${size.cpus} cores`);
-  if (size.memoryGiB !== undefined) specs.push(`${size.memoryGiB} GiB memory`);
-  if (size.diskGiB !== undefined) specs.push(`${size.diskGiB} GiB disk`);
-  return specs.length ? `${parts[0]} (${specs.join(", ")})` : parts[0]!;
+export function formatAcquireReason(box: Pick<BoxIdentity, "kind" | "name" | "threadId" | "projectId" | "projectName">): string {
+  const clean = (text: string) => text.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+  const prefix = `${PRODUCT} ${box.kind} box ${clean(box.name)}, thread ${clean(box.threadId)}`;
+  const rawProject = box.projectName?.trim() ? clean(box.projectName) : box.projectId?.trim() ? clean(box.projectId) : null;
+  if (!rawProject) return prefix.slice(0, MAX_ACQUIRE_REASON_LENGTH);
+  const head = `${prefix}, project `;
+  const budget = MAX_ACQUIRE_REASON_LENGTH - head.length;
+  if (budget <= 0) return prefix.slice(0, MAX_ACQUIRE_REASON_LENGTH);
+  if (rawProject.length <= budget) return `${head}${rawProject}`;
+  if (budget <= 3) return `${head}${rawProject.slice(0, budget)}`;
+  return `${head}${rawProject.slice(0, budget - 3).trimEnd()}...`;
 }
 
 function formatClockUtc(ms: number): string {
@@ -213,6 +252,19 @@ function queueWaitTimeoutWords(label: string, waitedSeconds: number, limitSecond
   if (ahead !== undefined) parts.push(`Last queue position: ${ahead} ahead.`);
   if (note) parts.push(`Last provider note: ${note}.`);
   return parts.join(" ");
+}
+
+function effectiveLeaseExtendLeadMs(leaseDurationMs: number | null | undefined, maxLeadMs: number): number {
+  if (leaseDurationMs === null || leaseDurationMs === undefined || leaseDurationMs <= 0) return maxLeadMs;
+  const halfLife = Math.floor(leaseDurationMs / 2);
+  return Math.min(maxLeadMs, Math.max(MIN_EXTEND_LEAD_MS, halfLife));
+}
+
+function certificateRenewAtMs(issuedAt: number, untilMs: number): number {
+  const life = untilMs - issuedAt;
+  if (life <= 0) return untilMs;
+  if (life <= MIN_CERTIFICATE_RENEWAL_LEAD_MS) return issuedAt + Math.max(1_000, Math.floor(life / 2));
+  return untilMs - Math.max(Math.floor(life / 3), MIN_CERTIFICATE_RENEWAL_LEAD_MS);
 }
 
 export class PluginBackend implements Backend {
@@ -230,13 +282,22 @@ export class PluginBackend implements Backend {
   readonly #extendLeadMs: number;
   readonly #unrecordedGraceMs: number;
   readonly #connectTimeoutSeconds: number;
+  readonly #scheduleUpkeepEnabled: boolean;
+  readonly #minUpkeepDelayMs: number;
+  readonly #scheduleFn: (fn: () => void, ms: number) => { clear(): void };
   readonly #loginBackoff: LoginBackoff;
   readonly #renewing = new Map<string, RenewingSshAccess>();
   readonly #sshByType = new Map<PluginKeyType, Promise<{ readonly ssh: Ssh; readonly publicKey: string }>>();
+  #recordsTurn: Promise<unknown> = Promise.resolve();
+  #unrecordedTurn: Promise<unknown> = Promise.resolve();
+  #jumpTofuTurn: Promise<unknown> = Promise.resolve();
   #described: PluginDescribe | null = null;
   #jumpTofuPath: Promise<string> | null = null;
   #macHelper: MacVmHelper | null = null;
   #describeLoad: Promise<void> | null = null;
+  #upkeepTimer: { clear(): void } | null = null;
+  #upkeepRunning = false;
+  #disposed = false;
 
   constructor(config: PluginConfig, context: BackendContext, options: PluginBackendOptions = {}) {
     this.#config = config;
@@ -250,6 +311,15 @@ export class PluginBackend implements Backend {
     this.#extendLeadMs = options.extendLeadMs ?? DEFAULT_EXTEND_LEAD_MS;
     this.#unrecordedGraceMs = options.unrecordedGraceMs ?? UNRECORDED_GRACE_MS;
     this.#connectTimeoutSeconds = options.sshConnectTimeoutSeconds ?? PLUGIN_SSH_CONNECT_TIMEOUT_SECONDS;
+    this.#scheduleUpkeepEnabled = options.scheduleUpkeep ?? true;
+    this.#minUpkeepDelayMs = options.minUpkeepDelayMs ?? DEFAULT_MIN_UPKEEP_DELAY_MS;
+    this.#scheduleFn =
+      options.schedule ??
+      ((fn, ms) => {
+        const handle = setTimeout(fn, ms);
+        handle.unref?.();
+        return { clear: () => clearTimeout(handle) };
+      });
     this.#loginBackoff = new LoginBackoff(this.#now);
     this.#describeLoad = this.#loadInitialDescribe();
   }
@@ -269,6 +339,7 @@ export class PluginBackend implements Backend {
     } catch {
       this.#described = null;
     }
+    void this.#scheduleUpkeep();
   }
 
   #rpc(): PluginRpcAccess {
@@ -282,6 +353,40 @@ export class PluginBackend implements Backend {
   async #call<T>(method: string, input: unknown, parse: (raw: unknown) => T, signal?: AbortSignal): Promise<T> {
     const raw = await this.#rpc().call(this.#config.pluginId, method, input, signal);
     return parse(raw);
+  }
+
+  async #callWithinDeadline<T>(
+    method: string,
+    input: unknown,
+    parse: (raw: unknown) => T,
+    waitDeadline: number,
+    signal: AbortSignal,
+  ): Promise<T> {
+    const remaining = waitDeadline - this.#now();
+    if (remaining <= 0) throw new QueueWaitLimitError();
+    const controller = new AbortController();
+    let timedOut = false;
+    const onCallerAbort = () => controller.abort(signal.reason);
+    signal.addEventListener("abort", onCallerAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new QueueWaitLimitError());
+    }, remaining);
+    try {
+      const result = await this.#call(method, input, parse, controller.signal);
+      if (timedOut || this.#now() >= waitDeadline) {
+        const raw = result as unknown as { readonly state?: unknown; readonly machine?: { readonly ref?: unknown } } | null;
+        const lateRef = method === PLUGIN_RPC_METHODS.poll && raw?.state === "ready" && typeof raw.machine?.ref === "string" ? raw.machine.ref : undefined;
+        throw new QueueWaitLimitError(lateRef);
+      }
+      return result;
+    } catch (error) {
+      if (timedOut && !signal.aborted) throw new QueueWaitLimitError();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onCallerAbort);
+    }
   }
 
   async #refreshDescribe(signal?: AbortSignal): Promise<PluginDescribe> {
@@ -366,13 +471,25 @@ export class PluginBackend implements Backend {
 
   largestBox(kind: string): MachineSize | null {
     const offer = this.#described?.kinds.find((entry) => entry.kind === kind);
+    if (!offer) return null;
+    const largest = largestPluginSize(offer);
+    return largest ? sizeOfOffer(largest) : null;
+  }
+
+  presetSizes(
+    kind: string,
+    sizes: { readonly presets: Readonly<Record<"small" | "medium" | "large", MachineSize>>; readonly largest: MachineSize },
+  ): readonly MappedPresetSize[] | null {
+    const offer = this.#described?.kinds.find((entry) => entry.kind === kind);
     if (!offer || !offer.sizes.length) return null;
-    if (offer.sizes.some((size) => size.cpus === undefined || size.memoryGiB === undefined)) return null;
-    const cores = Math.max(...offer.sizes.map((size) => Math.round(size.cpus!)));
-    const memoryMiB = Math.max(...offer.sizes.map((size) => Math.round(size.memoryGiB! * MIB_PER_GIB)));
-    const disks = offer.sizes.map((size) => size.diskGiB).filter((disk): disk is number => disk !== undefined);
-    const diskGiB = disks.length === offer.sizes.length ? Math.max(...disks.map((disk) => Math.round(disk))) : null;
-    return { cores, memoryMiB, diskGiB };
+    const mapped: MappedPresetSize[] = [];
+    for (const preset of ["small", "medium", "large"] as const) {
+      const chosen = pickPluginSize(offer, sizes.presets[preset]);
+      if (chosen) mapped.push({ preset, name: chosen.name, size: sizeOfOffer(chosen) });
+    }
+    const largest = pickPluginSize(offer, sizes.largest, { largest: true });
+    if (largest) mapped.push({ preset: "largest", name: largest.name, size: sizeOfOffer(largest) });
+    return mapped;
   }
 
   async capacity(
@@ -402,15 +519,12 @@ export class PluginBackend implements Backend {
         hosts: [{ host: this.label, ok: false, limits: [] }],
       };
     }
-    const chosen = pickPluginSize(offer, size);
-    if (!chosen) {
-      const largest = this.largestBox(kind);
+    if (!pickPluginSize(offer, size)) {
       return {
         ok: false,
-        message: `${this.label} has no ${kind} size for ${size.cores} cores and ${formatMiB(size.memoryMiB)} of memory${size.diskGiB !== null ? ` and ${size.diskGiB} GiB of disk` : ""}. Sizes offered: ${offer.sizes.map(sizeSummary).join(", ")}.`,
+        message: `${this.label} offers no sizes for ${kind}.`,
         warm: null,
         hosts: [{ host: this.label, ok: false, limits: [] }],
-        ...(largest ? { largestItHolds: largest } : {}),
       };
     }
     let listed: readonly PluginListedMachine[];
@@ -439,41 +553,57 @@ export class PluginBackend implements Backend {
   }
 
   async #readRecords(): Promise<Record<string, StoredPluginRecord>> {
-    return (await this.#context.storage.get<Record<string, StoredPluginRecord>>(RECORDS_STORAGE)) ?? {};
+    await this.#recordsTurn;
+    return { ...((await this.#context.storage.get<Record<string, StoredPluginRecord>>(RECORDS_STORAGE)) ?? {}) };
   }
 
-  async #writeRecords(records: Readonly<Record<string, StoredPluginRecord>>): Promise<void> {
-    await this.#context.storage.set(RECORDS_STORAGE, records);
+  #mutateRecords<T>(fn: (records: Record<string, StoredPluginRecord>) => Promise<T> | T): Promise<T> {
+    const turn = this.#recordsTurn.then(async () => {
+      const records = { ...((await this.#context.storage.get<Record<string, StoredPluginRecord>>(RECORDS_STORAGE)) ?? {}) };
+      const result = await fn(records);
+      await this.#context.storage.set(RECORDS_STORAGE, records);
+      return result;
+    });
+    this.#recordsTurn = turn.then(
+      () => undefined,
+      () => undefined,
+    );
+    return turn;
   }
 
   async #saveRecord(record: StoredPluginRecord): Promise<void> {
-    const records = await this.#readRecords();
-    records[record.requestId] = record;
-    await this.#writeRecords(records);
+    await this.#mutateRecords((records) => {
+      records[record.requestId] = record;
+    });
   }
 
   async #deleteRecordByRequestId(requestId: string): Promise<void> {
-    const records = await this.#readRecords();
-    if (!(requestId in records)) return;
-    delete records[requestId];
-    await this.#writeRecords(records);
+    await this.#mutateRecords((records) => {
+      delete records[requestId];
+    });
   }
 
   async #findRecordByRefOrRequest(ref: string, requestId?: string | null): Promise<StoredPluginRecord | null> {
     const records = await this.#readRecords();
-    if (requestId && records[requestId]) return records[requestId]!;
+    if (requestId) return records[requestId] ?? null;
     for (const record of Object.values(records)) {
       if (record.ref === ref) return record;
     }
     return null;
   }
 
-  async #readUnrecordedSeen(): Promise<Record<string, number>> {
-    return (await this.#context.storage.get<Record<string, number>>(UNRECORDED_SEEN_STORAGE)) ?? {};
-  }
-
-  async #writeUnrecordedSeen(seen: Readonly<Record<string, number>>): Promise<void> {
-    await this.#context.storage.set(UNRECORDED_SEEN_STORAGE, seen);
+  #mutateUnrecordedSeen<T>(fn: (seen: Record<string, number>) => Promise<T> | T): Promise<T> {
+    const turn = this.#unrecordedTurn.then(async () => {
+      const seen = { ...((await this.#context.storage.get<Record<string, number>>(UNRECORDED_SEEN_STORAGE)) ?? {}) };
+      const result = await fn(seen);
+      await this.#context.storage.set(UNRECORDED_SEEN_STORAGE, seen);
+      return result;
+    });
+    this.#unrecordedTurn = turn.then(
+      () => undefined,
+      () => undefined,
+    );
+    return turn;
   }
 
   async acquire(box: BoxIdentity, previous: Guest | null, hooks: AcquireHooks, signal: AbortSignal): Promise<Guest> {
@@ -482,10 +612,7 @@ export class PluginBackend implements Backend {
     if (!offer) throw new BackendError("unsupported", `${this.label} does not offer ${box.kind}.`);
     const chosenSize = pickPluginSize(offer, box.size);
     if (!chosenSize) {
-      throw new BackendError(
-        "no_capacity",
-        `${this.label} has no ${box.kind} size for ${box.size.cores} cores and ${formatMiB(box.size.memoryMiB)} of memory.`,
-      );
+      throw new BackendError("no_capacity", `${this.label} offers no sizes for ${box.kind}.`);
     }
 
     const step = async <T>(name: string, run: () => Promise<T>): Promise<T> => {
@@ -510,7 +637,7 @@ export class PluginBackend implements Backend {
       name: box.name,
       kind: offer.kind,
       sizeName: chosenSize.name,
-      size: sizeOfOffer(chosenSize, box.size),
+      size: sizeOfOffer(chosenSize),
       createdAt: box.createdAt,
       usersMachine: box.usersMachine === true,
       keyType: existing?.keyType ?? keyType,
@@ -518,6 +645,8 @@ export class PluginBackend implements Backend {
       ref: existing?.ref ?? null,
       machine: existing?.machine ?? null,
       certIssuedAt: existing?.certIssuedAt ?? null,
+      leaseDurationMs: existing?.leaseDurationMs ?? null,
+      extendRefused: existing?.extendRefused ?? false,
     };
     await this.#saveRecord(baseRecord);
 
@@ -526,12 +655,13 @@ export class PluginBackend implements Backend {
       host: null,
       address: null,
       size: baseRecord.size,
+      sizeName: baseRecord.sizeName,
       data: { box: box.boxId, requestId, install: this.#context.installId },
     });
 
     const { publicKey } = await this.#keysFor(baseRecord.keyType ?? keyType);
     const minutes = this.#leaseMinutes(described);
-    const reason = `${PRODUCT} ${box.kind} box ${box.name}`.slice(0, 200);
+    const reason = formatAcquireReason(box);
     const waitStarted = this.#now();
     const waitLimitMs = this.#config.waitLimitSeconds * 1000;
     const waitDeadline = waitStarted + waitLimitMs;
@@ -539,6 +669,7 @@ export class PluginBackend implements Backend {
     let ticket: string | null = baseRecord.ticket;
     let machine: PluginMachine | null = baseRecord.machine;
     let certIssuedAt: number | null = baseRecord.certIssuedAt;
+    let leaseDurationMs: number | null = baseRecord.leaseDurationMs ?? null;
     let lastAhead: number | undefined;
     let lastNote: string | undefined;
 
@@ -551,29 +682,38 @@ export class PluginBackend implements Backend {
       );
     };
 
+    const failWaitLimit = async (lateMachineRef?: string): Promise<never> => {
+      await cancelTicketBestEffort();
+      if (lateMachineRef) {
+        await this.#call(PLUGIN_RPC_METHODS.release, { ref: lateMachineRef }, parseRelease).catch((error) =>
+          this.#context.logError(`release late machine ${lateMachineRef} on ${this.label}`, error),
+        );
+      }
+      const waitedSeconds = Math.max(1, Math.round((this.#now() - waitStarted) / 1000));
+      throw new BackendError("no_capacity", queueWaitTimeoutWords(this.label, waitedSeconds, this.#config.waitLimitSeconds, lastAhead, lastNote));
+    };
+
     try {
       await step("queue", async () => {
         while (!machine) {
           signal.throwIfAborted();
-          if (this.#now() >= waitDeadline) {
-            await cancelTicketBestEffort();
-            const waitedSeconds = Math.max(1, Math.round((this.#now() - waitStarted) / 1000));
-            throw new BackendError("no_capacity", queueWaitTimeoutWords(this.label, waitedSeconds, this.#config.waitLimitSeconds, lastAhead, lastNote));
-          }
+          if (this.#now() >= waitDeadline) await failWaitLimit();
 
           if (!ticket) {
             let acquired;
             try {
-              acquired = await this.#call(
+              acquired = await this.#callWithinDeadline(
                 PLUGIN_RPC_METHODS.acquire,
                 { requestId, kind: offer.kind, size: chosenSize.name, publicKey, reason, minutes },
                 parseAcquire,
+                waitDeadline,
                 signal,
               );
             } catch (error) {
+              if (error instanceof QueueWaitLimitError) await failWaitLimit(error.lateMachineRef);
               if (signal.aborted || error instanceof PluginContractError) throw error;
               const remaining = waitDeadline - this.#now();
-              if (remaining <= 0) throw error;
+              if (remaining <= 0) await failWaitLimit();
               await this.#sleep(Math.min(RPC_RETRY_DELAY_MS, remaining), signal);
               continue;
             }
@@ -586,14 +726,12 @@ export class PluginBackend implements Backend {
 
           let polled;
           try {
-            polled = await this.#call(PLUGIN_RPC_METHODS.poll, { ticket }, parsePoll, signal);
+            polled = await this.#callWithinDeadline(PLUGIN_RPC_METHODS.poll, { ticket }, parsePoll, waitDeadline, signal);
           } catch (error) {
+            if (error instanceof QueueWaitLimitError) await failWaitLimit();
             if (signal.aborted || error instanceof PluginContractError) throw error;
             const remaining = waitDeadline - this.#now();
-            if (remaining <= 0) {
-              await cancelTicketBestEffort();
-              throw error;
-            }
+            if (remaining <= 0) await failWaitLimit();
             await this.#sleep(Math.min(RPC_RETRY_DELAY_MS, remaining), signal);
             continue;
           }
@@ -608,8 +746,12 @@ export class PluginBackend implements Backend {
             continue;
           }
           if (polled.state === "ready") {
+            if (this.#now() >= waitDeadline) await failWaitLimit(polled.machine.ref);
             machine = polled.machine;
-            certIssuedAt = machine.ssh.certificate ? this.#now() : null;
+            const nowMs = this.#now();
+            const untilMs = Date.parse(machine.until);
+            leaseDurationMs = Number.isFinite(untilMs) && untilMs > nowMs ? untilMs - nowMs : minutes * 60_000;
+            certIssuedAt = machine.ssh.certificate ? nowMs : null;
             break;
           }
 
@@ -618,11 +760,7 @@ export class PluginBackend implements Backend {
           const waitWords = `Waiting in ${this.label}'s queue${lastAhead !== undefined ? ` (${lastAhead} ahead)` : ""}${lastNote ? `: ${lastNote}` : ""}`;
           await hooks.waiting?.(waitWords);
           const remaining = waitDeadline - this.#now();
-          if (remaining <= 0) {
-            await cancelTicketBestEffort();
-            const waitedSeconds = Math.max(1, Math.round((this.#now() - waitStarted) / 1000));
-            throw new BackendError("no_capacity", queueWaitTimeoutWords(this.label, waitedSeconds, this.#config.waitLimitSeconds, lastAhead, lastNote));
-          }
+          if (remaining <= 0) await failWaitLimit();
           await this.#sleep(Math.min(this.#pollIntervalMs, remaining), signal);
         }
       });
@@ -635,6 +773,8 @@ export class PluginBackend implements Backend {
         ref: readyMachine.ref,
         machine: readyMachine,
         certIssuedAt,
+        leaseDurationMs,
+        extendRefused: false,
       };
       await this.#saveRecord(readyRecord);
 
@@ -645,6 +785,7 @@ export class PluginBackend implements Backend {
       const command = await this.#transportFor(readyRecord, readyMachine);
       const sshDeadline = this.#now() + (this.#options.readyTimeoutMs ?? SSH_READY_TIMEOUT_MS);
       await step("ssh", () => this.#waitForSsh(command, readyMachine.ref, sshDeadline, signal));
+      await this.#syncJumpTofu();
 
       if (offer.kind === "macos" || offer.kind === "macos-desktop") {
         if (described.grants === "tcc") {
@@ -674,13 +815,14 @@ export class PluginBackend implements Backend {
         await step("tailnet", () => this.#joinTailnet(command, readyMachine.ref, box.name, offer.kind, tailnet, signal));
       }
 
+      void this.#scheduleUpkeep();
       return guest;
     } catch (error) {
       if (machine) {
         await this.#call(PLUGIN_RPC_METHODS.release, { ref: machine.ref }, parseRelease).catch((cause) =>
           this.#context.logError(`release ${machine!.ref} after failed acquire`, cause),
         );
-        await this.#forgetSsh(machine.ref);
+        await this.#forgetSsh(machine.ref, requestId);
       } else {
         await cancelTicketBestEffort();
       }
@@ -689,21 +831,37 @@ export class PluginBackend implements Backend {
     }
   }
 
-  #guestFromMachine(record: StoredPluginRecord, machine: PluginMachine): Guest {
+  #guestDetailsOf(record: StoredPluginRecord, machine: PluginMachine): Pick<Guest, "facts" | "endsAt"> {
     const endsAt = Date.parse(machine.until);
     const facts: GuestFact[] = [
       { label: "Provider machine", value: machine.name },
       ...(Number.isFinite(endsAt) ? [{ label: "Lease ends", value: formatClockUtc(endsAt) }] : []),
     ];
     return {
+      facts,
+      ...(record.extendRefused && Number.isFinite(endsAt) ? { endsAt } : {}),
+    };
+  }
+
+  #guestFromMachine(record: StoredPluginRecord, machine: PluginMachine): Guest {
+    const details = this.#guestDetailsOf(record, machine);
+    return {
       ref: machine.ref,
       host: null,
       address: machine.ssh.host,
       size: record.size,
+      sizeName: record.sizeName,
       data: { box: record.boxId, requestId: record.requestId, install: this.#context.installId },
-      facts,
-      ...(Number.isFinite(endsAt) ? { endsAt } : {}),
+      ...details,
     };
+  }
+
+  async guestDetails(guest: Guest): Promise<Pick<Guest, "facts" | "endsAt"> | null> {
+    if (this.#belongsToOtherInstall(guest)) return null;
+    const requestId = typeof guest.data?.requestId === "string" ? guest.data.requestId : null;
+    const record = await this.#findRecordByRefOrRequest(guest.ref, requestId);
+    if (!record?.machine || record.ref !== guest.ref) return null;
+    return this.#guestDetailsOf(record, record.machine);
   }
 
   #belongsToOtherInstall(guest: Guest): boolean {
@@ -718,6 +876,26 @@ export class PluginBackend implements Backend {
     }
     const requestId = typeof guest.data?.requestId === "string" ? guest.data.requestId : null;
     const record = await this.#findRecordByRefOrRequest(guest.ref, requestId);
+    const refToRelease = record?.ref ?? guest.ref;
+
+    if (record && !record.ref && record.ticket) {
+      await this.#call(PLUGIN_RPC_METHODS.cancel, { ticket: record.ticket }, parseCancel, signal);
+      await this.#deleteRecordByRequestId(record.requestId);
+      hooks.timing("release", Math.round(performance.now() - started));
+      return;
+    }
+
+    if (requestId) {
+      const { machines } = await this.#call(PLUGIN_RPC_METHODS.list, null, parseList, signal);
+      const occupant = machines.find((machine) => machine.ref === refToRelease);
+      if (!occupant || occupant.requestId !== requestId) {
+        await this.#forgetSsh(refToRelease, requestId);
+        if (record) await this.#deleteRecordByRequestId(record.requestId);
+        hooks.timing("release", Math.round(performance.now() - started));
+        return;
+      }
+    }
+
     const tailnet = this.#context.tailnet?.() ?? null;
     if (record?.machine && tailnet) {
       const command = await this.#transportFor(record, record.machine).catch(() => null);
@@ -727,19 +905,13 @@ export class PluginBackend implements Backend {
         if (device.hostname === hostname) await tailnet.removeDevice(device.id, signal).catch(() => undefined);
       }
     }
-    const refToRelease = record?.ref ?? guest.ref;
-    if (record && !record.ref && record.ticket) {
-      await this.#call(PLUGIN_RPC_METHODS.cancel, { ticket: record.ticket }, parseCancel, signal);
-    } else {
-      await this.#call(PLUGIN_RPC_METHODS.release, { ref: refToRelease }, parseRelease, signal);
-    }
-    await this.#forgetSsh(refToRelease);
+    await this.#call(PLUGIN_RPC_METHODS.release, { ref: refToRelease }, parseRelease, signal);
+    await this.#forgetSsh(refToRelease, requestId);
     if (record) await this.#deleteRecordByRequestId(record.requestId);
-    const seen = await this.#readUnrecordedSeen();
-    if (refToRelease in seen) {
+    await this.#mutateUnrecordedSeen((seen) => {
       delete seen[refToRelease];
-      await this.#writeUnrecordedSeen(seen);
-    }
+    });
+    void this.#scheduleUpkeep();
     hooks.timing("release", Math.round(performance.now() - started));
   }
 
@@ -755,69 +927,66 @@ export class PluginBackend implements Backend {
   async held(signal?: AbortSignal): Promise<HeldGuest[]> {
     const { machines } = await this.#call(PLUGIN_RPC_METHODS.list, null, parseList, signal);
     const records = await this.#readRecords();
-    const seen = await this.#readUnrecordedSeen();
     const now = this.#now();
-    let seenChanged = false;
     const listedRefs = new Set(machines.map((machine) => machine.ref));
-    for (const ref of Object.keys(seen)) {
-      if (!listedRefs.has(ref)) {
-        delete seen[ref];
-        seenChanged = true;
-      }
-    }
 
     const result: HeldGuest[] = [];
-    for (const listed of machines) {
-      const record = records[listed.requestId] ?? Object.values(records).find((candidate) => candidate.ref === listed.ref) ?? null;
-      const power: PowerState = listed.state === "ending" ? "unknown" : "running";
-      if (record) {
-        const guest = record.machine
-          ? this.#guestFromMachine(record, { ...record.machine, until: listed.until })
-          : {
-              ref: listed.ref,
-              host: null,
-              address: null,
-              size: record.size,
-              data: { box: record.boxId, requestId: record.requestId, install: this.#context.installId },
-              endsAt: Date.parse(listed.until),
-            };
-        result.push({
-          ...guest,
-          owner: {
-            boxId: record.boxId,
-            threadId: record.threadId,
-            name: record.name,
-            kind: record.kind,
-            createdAt: record.createdAt,
-            usersMachine: record.usersMachine,
-          },
-          power,
-        });
-        continue;
+    await this.#mutateUnrecordedSeen((seen) => {
+      for (const ref of Object.keys(seen)) {
+        if (!listedRefs.has(ref)) delete seen[ref];
       }
-      if (!(listed.ref in seen)) {
-        seen[listed.ref] = now;
-        seenChanged = true;
-      }
-      if (now - seen[listed.ref]! >= this.#unrecordedGraceMs) {
-        result.push({
-          ref: listed.ref,
-          host: null,
-          address: null,
-          size: null,
-          data: { requestId: listed.requestId },
-          endsAt: Date.parse(listed.until),
-          owner: null,
-          power,
-        });
-      }
-    }
 
-    if (seenChanged) await this.#writeUnrecordedSeen(seen);
+      for (const listed of machines) {
+        const record = records[listed.requestId] ?? null;
+        const power: PowerState = listed.state === "ending" ? "unknown" : "running";
+        if (record) {
+          const guest = record.machine
+            ? this.#guestFromMachine(record, { ...record.machine, until: listed.until })
+            : {
+                ref: listed.ref,
+                host: null,
+                address: null,
+                size: record.size,
+                sizeName: record.sizeName,
+                data: { box: record.boxId, requestId: record.requestId, install: this.#context.installId },
+                ...(record.extendRefused && Number.isFinite(Date.parse(listed.until)) ? { endsAt: Date.parse(listed.until) } : {}),
+              };
+          result.push({
+            ...guest,
+            owner: {
+              boxId: record.boxId,
+              threadId: record.threadId,
+              name: record.name,
+              kind: record.kind,
+              createdAt: record.createdAt,
+              usersMachine: record.usersMachine,
+            },
+            power,
+          });
+          continue;
+        }
+        if (!(listed.ref in seen)) {
+          seen[listed.ref] = now;
+        }
+        if (now - seen[listed.ref]! >= this.#unrecordedGraceMs) {
+          result.push({
+            ref: listed.ref,
+            host: null,
+            address: null,
+            size: null,
+            data: { requestId: listed.requestId },
+            owner: null,
+            power,
+          });
+        }
+      }
+    });
+
     return result;
   }
 
   async maintain(signal?: AbortSignal, recordedGuests?: ReadonlySet<string>): Promise<void> {
+    await this.#syncJumpTofu();
     const described = await this.#refreshDescribe(signal).catch((error) => {
       if (signal?.aborted) throw error;
       this.#context.logError(`describe ${this.label}`, error);
@@ -825,75 +994,155 @@ export class PluginBackend implements Backend {
     });
     const { machines } = await this.#call(PLUGIN_RPC_METHODS.list, null, parseList, signal);
     const records = await this.#readRecords();
-    const seen = await this.#readUnrecordedSeen();
     const now = this.#now();
-    let seenChanged = false;
     const listedRefs = new Set(machines.map((machine) => machine.ref));
-    for (const ref of Object.keys(seen)) {
-      if (!listedRefs.has(ref)) {
-        delete seen[ref];
-        seenChanged = true;
+    const toReleaseUnrecorded: string[] = [];
+
+    await this.#mutateUnrecordedSeen((seen) => {
+      for (const ref of Object.keys(seen)) {
+        if (!listedRefs.has(ref)) delete seen[ref];
       }
+      for (const listed of machines) {
+        if (records[listed.requestId]) continue;
+        if (recordedGuests?.has(listed.ref)) continue;
+        if (!(listed.ref in seen)) {
+          seen[listed.ref] = now;
+          continue;
+        }
+        if (now - seen[listed.ref]! >= this.#unrecordedGraceMs) {
+          toReleaseUnrecorded.push(listed.ref);
+          delete seen[listed.ref];
+        }
+      }
+    });
+
+    for (const ref of toReleaseUnrecorded) {
+      signal?.throwIfAborted();
+      await this.#call(PLUGIN_RPC_METHODS.release, { ref }, parseRelease, signal).catch((error) =>
+        this.#context.logError(`release unrecorded machine ${ref} on ${this.label}`, error),
+      );
     }
 
     const extendMinutes = described ? this.#leaseMinutes(described) : DEFAULT_LEASE_MINUTES;
     for (const listed of machines) {
       signal?.throwIfAborted();
-      const record = records[listed.requestId] ?? Object.values(records).find((candidate) => candidate.ref === listed.ref) ?? null;
-      if (!record) {
-        if (recordedGuests?.has(listed.ref)) continue;
-        if (!(listed.ref in seen)) {
-          seen[listed.ref] = now;
-          seenChanged = true;
-          continue;
-        }
-        if (now - seen[listed.ref]! >= this.#unrecordedGraceMs) {
-          await this.#call(PLUGIN_RPC_METHODS.release, { ref: listed.ref }, parseRelease, signal).catch((error) =>
-            this.#context.logError(`release unrecorded machine ${listed.ref} on ${this.label}`, error),
-          );
-          delete seen[listed.ref];
-          seenChanged = true;
-        }
-        continue;
-      }
-
+      const record = records[listed.requestId] ?? null;
+      if (!record) continue;
       if (recordedGuests && !recordedGuests.has(listed.ref)) continue;
       if (listed.state === "ending") continue;
-
-      const untilMs = Date.parse(listed.until);
-      if (Number.isFinite(untilMs) && untilMs - now <= this.#extendLeadMs) {
-        try {
-          const extended = await this.#call(PLUGIN_RPC_METHODS.extend, { ref: listed.ref, minutes: extendMinutes }, parseExtend, signal);
-          if ("refused" in extended) {
-            this.#context.log?.(`${this.label} refused to extend ${listed.ref}: ${extended.refused}`);
-          } else if (record.machine) {
-            const updated: StoredPluginRecord = { ...record, machine: { ...record.machine, until: extended.until } };
-            await this.#saveRecord(updated);
-            records[record.requestId] = updated;
-          }
-        } catch (error) {
-          if (signal?.aborted) throw error;
-          this.#context.logError(`extend ${listed.ref} on ${this.label}`, error);
-        }
-      }
-
-      const currentRecord = records[record.requestId] ?? record;
-      const cert = currentRecord.machine?.ssh.certificate;
-      if (cert && currentRecord.certIssuedAt !== null) {
-        const certUntil = Date.parse(cert.until);
-        if (Number.isFinite(certUntil) && certificateNeedsRenewal(currentRecord.certIssuedAt, certUntil, now)) {
-          await this.#renewMachine(listed.ref, signal).catch((error) => {
-            if (signal?.aborted) throw error;
-            this.#context.logError(`renew certificate for ${listed.ref} on ${this.label}`, error);
-          });
-        }
-      }
+      await this.#maintainRecordedMachine(record, listed, extendMinutes, signal);
     }
 
-    if (seenChanged) await this.#writeUnrecordedSeen(seen);
     await this.#removeStaleTailnetDevices(machines, records, signal).catch((error) =>
       this.#context.logError(`remove ${this.label}'s leftover tailnet devices`, error),
     );
+    void this.#scheduleUpkeep();
+  }
+
+  async #maintainRecordedMachine(
+    record: StoredPluginRecord,
+    listed: PluginListedMachine,
+    extendMinutes: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const now = this.#now();
+    const untilMs = Date.parse(listed.until);
+    const leadMs = effectiveLeaseExtendLeadMs(record.leaseDurationMs, this.#extendLeadMs);
+    let currentRecord = record;
+
+    if (!currentRecord.extendRefused && Number.isFinite(untilMs) && untilMs - now <= leadMs) {
+      try {
+        const extended = await this.#call(PLUGIN_RPC_METHODS.extend, { ref: listed.ref, minutes: extendMinutes }, parseExtend, signal);
+        if ("refused" in extended) {
+          this.#context.log?.(`${this.label} refused to extend ${listed.ref}: ${extended.refused}`);
+          currentRecord = { ...currentRecord, extendRefused: true };
+          await this.#saveRecord(currentRecord);
+        } else if (currentRecord.machine) {
+          const nextUntilMs = Date.parse(extended.until);
+          currentRecord = {
+            ...currentRecord,
+            machine: { ...currentRecord.machine, until: extended.until },
+            leaseDurationMs: Number.isFinite(nextUntilMs) && nextUntilMs > now ? nextUntilMs - now : extendMinutes * 60_000,
+            extendRefused: false,
+          };
+          await this.#saveRecord(currentRecord);
+        }
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        this.#context.logError(`extend ${listed.ref} on ${this.label}`, error);
+      }
+    }
+
+    const cert = currentRecord.machine?.ssh.certificate;
+    if (cert && currentRecord.certIssuedAt !== null) {
+      const certUntil = Date.parse(cert.until);
+      if (Number.isFinite(certUntil) && certificateNeedsRenewal(currentRecord.certIssuedAt, certUntil, now)) {
+        await this.#renewMachine(listed.ref, currentRecord.requestId, signal).catch((error) => {
+          if (signal?.aborted) throw error;
+          this.#context.logError(`renew certificate for ${listed.ref} on ${this.label}`, error);
+        });
+      }
+    }
+  }
+
+  async #scheduleUpkeep(): Promise<void> {
+    if (this.#disposed || !this.#scheduleUpkeepEnabled) return;
+    if (this.#upkeepTimer) {
+      this.#upkeepTimer.clear();
+      this.#upkeepTimer = null;
+    }
+    const records = await this.#readRecords().catch(() => ({} as Record<string, StoredPluginRecord>));
+    if (this.#disposed) return;
+    const now = this.#now();
+    let earliest: number | null = null;
+    for (const record of Object.values(records)) {
+      if (!record.ref || !record.machine) continue;
+      if (!record.extendRefused) {
+        const untilMs = Date.parse(record.machine.until);
+        if (Number.isFinite(untilMs)) {
+          const leadMs = effectiveLeaseExtendLeadMs(record.leaseDurationMs, this.#extendLeadMs);
+          const extendAt = untilMs - leadMs;
+          earliest = earliest === null ? extendAt : Math.min(earliest, extendAt);
+        }
+      }
+      const cert = record.machine.ssh.certificate;
+      if (cert && record.certIssuedAt !== null) {
+        const certUntil = Date.parse(cert.until);
+        if (Number.isFinite(certUntil)) {
+          const renewAt = certificateRenewAtMs(record.certIssuedAt, certUntil);
+          earliest = earliest === null ? renewAt : Math.min(earliest, renewAt);
+        }
+      }
+    }
+    if (earliest === null) return;
+    const delay = Math.max(this.#minUpkeepDelayMs, earliest - now);
+    this.#upkeepTimer = this.#scheduleFn(() => {
+      this.#upkeepTimer = null;
+      void this.#runScheduledUpkeep();
+    }, delay);
+  }
+
+  async #runScheduledUpkeep(): Promise<void> {
+    if (this.#disposed || this.#upkeepRunning) return;
+    this.#upkeepRunning = true;
+    try {
+      const records = await this.#readRecords();
+      const active = Object.values(records).filter((record) => record.ref && record.machine);
+      if (!active.length) return;
+      const { machines } = await this.#call(PLUGIN_RPC_METHODS.list, null, parseList);
+      const extendMinutes = this.#described ? this.#leaseMinutes(this.#described) : DEFAULT_LEASE_MINUTES;
+      for (const listed of machines) {
+        if (this.#disposed) break;
+        const record = records[listed.requestId] ?? null;
+        if (!record || listed.state === "ending") continue;
+        await this.#maintainRecordedMachine(record, listed, extendMinutes);
+      }
+    } catch (error) {
+      if (!this.#disposed) this.#context.logError(`scheduled upkeep on ${this.label}`, error);
+    } finally {
+      this.#upkeepRunning = false;
+      void this.#scheduleUpkeep();
+    }
   }
 
   async #removeStaleTailnetDevices(
@@ -905,7 +1154,7 @@ export class PluginBackend implements Backend {
     if (!tailnet) return;
     const live = new Set<string>();
     for (const listed of machines) {
-      const record = records[listed.requestId] ?? Object.values(records).find((candidate) => candidate.ref === listed.ref);
+      const record = records[listed.requestId];
       live.add(this.#owner.tailnetHostname(record?.name ?? listed.ref));
     }
     for (const device of await tailnet.devices(signal)) {
@@ -920,7 +1169,7 @@ export class PluginBackend implements Backend {
     if (this.#belongsToOtherInstall(guest)) throw new BackendError("gone", this.goneReason);
     const requestId = typeof guest.data?.requestId === "string" ? guest.data.requestId : null;
     const record = await this.#findRecordByRefOrRequest(guest.ref, requestId);
-    if (!record?.machine) throw new BackendError("gone", this.goneReason);
+    if (!record?.machine || record.ref !== guest.ref) throw new BackendError("gone", this.goneReason);
     const renewing = await this.#renewingAccessFor(record, record.machine);
     const { ssh } = await this.#keysFor(record.keyType ?? "ssh-ed25519");
     const os = osOf(record.kind);
@@ -945,7 +1194,7 @@ export class PluginBackend implements Backend {
     const described = await this.#ensureDescribe(signal);
     const requestId = typeof guest.data?.requestId === "string" ? guest.data.requestId : null;
     const record = await this.#findRecordByRefOrRequest(guest.ref, requestId);
-    if (!record?.machine) throw new BackendError("gone", this.goneReason);
+    if (!record?.machine || record.ref !== guest.ref) throw new BackendError("gone", this.goneReason);
     if (osOf(record.kind) !== "macos") {
       throw new BackendError("unsupported", `Only a macOS box has macOS permissions to grant: ${guest.ref} runs Linux.`);
     }
@@ -960,7 +1209,7 @@ export class PluginBackend implements Backend {
     const described = await this.#ensureDescribe(signal).catch(() => this.#described);
     const requestId = typeof guest.data?.requestId === "string" ? guest.data.requestId : null;
     const record = await this.#findRecordByRefOrRequest(guest.ref, requestId);
-    if (!record?.machine || osOf(record.kind) !== "macos") return null;
+    if (!record?.machine || record.ref !== guest.ref || osOf(record.kind) !== "macos") return null;
     if (described?.grants === "none") {
       return { blockedBy: "provider-disabled", signingIdentity: null, grants: [] };
     }
@@ -1176,12 +1425,42 @@ export class PluginBackend implements Backend {
   }
 
   #jumpTofuKnownHosts(): Promise<string> {
-    this.#jumpTofuPath ??= this.#keyFile.namedKnownHosts("jump-tofu");
+    this.#jumpTofuPath ??= (async () => {
+      const stored = (await this.#context.storage.get<string[]>(JUMP_TOFU_STORAGE)) ?? [];
+      const clean = Array.isArray(stored) ? stored.filter((line): line is string => typeof line === "string" && line.trim().length > 0) : [];
+      return this.#keyFile.namedKnownHosts("jump-tofu", clean);
+    })();
     return this.#jumpTofuPath;
   }
 
+  async #syncJumpTofu(): Promise<void> {
+    if (!this.#jumpTofuPath) return;
+    const path = await this.#jumpTofuPath.catch(() => null);
+    if (!path) return;
+    const raw = await readFile(path, "utf8").catch(() => null);
+    if (raw === null) return;
+    const fileLines = raw
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (!fileLines.length) return;
+    const turn = this.#jumpTofuTurn.then(async () => {
+      const existing = (await this.#context.storage.get<string[]>(JUMP_TOFU_STORAGE)) ?? [];
+      const merged = [...new Set([...(Array.isArray(existing) ? existing : []), ...fileLines])];
+      if (merged.length !== existing.length || merged.some((line, index) => line !== existing[index])) {
+        await this.#context.storage.set(JUMP_TOFU_STORAGE, merged);
+      }
+    });
+    this.#jumpTofuTurn = turn.then(
+      () => undefined,
+      () => undefined,
+    );
+    await turn;
+  }
+
   async #renewingAccessFor(record: StoredPluginRecord, machine: PluginMachine): Promise<RenewingSshAccess> {
-    const existing = this.#renewing.get(machine.ref);
+    const key = allocationKey(machine.ref, record.requestId);
+    const existing = this.#renewing.get(key);
     if (existing) return existing;
     const access = await this.#buildSshAccess(machine);
     const until = machine.ssh.certificate ? Date.parse(machine.ssh.certificate.until) : null;
@@ -1190,7 +1469,7 @@ export class PluginBackend implements Backend {
     const renewing = new RenewingSshAccess({
       initial: { access, issuedAt, until },
       renew: async (signal) => {
-        const renewed = await this.#renewMachine(machine.ref, signal);
+        const renewed = await this.#renewMachine(machine.ref, record.requestId, signal);
         return {
           access: renewed.access,
           issuedAt: renewed.issuedAt,
@@ -1202,15 +1481,19 @@ export class PluginBackend implements Backend {
       onReplace: async (previous, next) => {
         this.#loginBackoff.reset(previous);
         this.#loginBackoff.reset(next);
-        await ssh.forget(previous).catch(() => undefined);
+        ssh.retire(previous);
       },
     });
-    this.#renewing.set(machine.ref, renewing);
+    this.#renewing.set(key, renewing);
     return renewing;
   }
 
-  async #renewMachine(ref: string, signal?: AbortSignal): Promise<{ readonly machine: PluginMachine; readonly access: SshAccess; readonly issuedAt: number }> {
-    const record = await this.#findRecordByRefOrRequest(ref);
+  async #renewMachine(
+    ref: string,
+    requestId: string | null,
+    signal?: AbortSignal,
+  ): Promise<{ readonly machine: PluginMachine; readonly access: SshAccess; readonly issuedAt: number }> {
+    const record = await this.#findRecordByRefOrRequest(ref, requestId);
     const described = this.#described ?? (await this.#ensureDescribe(signal).catch(() => null));
     const listedTypes = described?.keyTypes ?? [];
     const preferredKeyType: PluginKeyType =
@@ -1228,13 +1511,15 @@ export class PluginBackend implements Backend {
     }
     const access = await this.#buildSshAccess(answer.machine);
     this.#loginBackoff.reset(access);
-    const existing = this.#renewing.get(ref);
+    const key = allocationKey(ref, record?.requestId ?? requestId);
+    const existing = this.#renewing.get(key);
     if (existing) {
       const previous = existing.current;
       this.#loginBackoff.reset(previous);
       existing.update({ access, issuedAt, until: answer.machine.ssh.certificate ? Date.parse(answer.machine.ssh.certificate.until) : null });
-      await ssh.forget(previous).catch(() => undefined);
+      ssh.retire(previous);
     }
+    void this.#scheduleUpkeep();
     return { machine: answer.machine, access, issuedAt };
   }
 
@@ -1290,9 +1575,10 @@ export class PluginBackend implements Backend {
     });
   }
 
-  async #forgetSsh(ref: string): Promise<void> {
-    const renewing = this.#renewing.get(ref);
-    this.#renewing.delete(ref);
+  async #forgetSsh(ref: string, requestId: string | null): Promise<void> {
+    const key = allocationKey(ref, requestId);
+    const renewing = this.#renewing.get(key);
+    this.#renewing.delete(key);
     if (!renewing) return;
     this.#loginBackoff.reset(renewing.current);
     for (const pending of this.#sshByType.values()) {
@@ -1310,7 +1596,15 @@ export class PluginBackend implements Backend {
       const keyPath = await this.#keyFile.keyPath(keyType, stored.privateKey);
       const shareDir = await this.#keyFile.shareDir();
       return {
-        ssh: new Ssh({ keyPath, binary: this.#options.sshBinary, shareDir, loginBackoff: this.#loginBackoff }),
+        ssh: new Ssh({
+          keyPath,
+          binary: this.#options.sshBinary,
+          shareDir,
+          loginBackoff: this.#loginBackoff,
+          onConnected: () => {
+            void this.#syncJumpTofu();
+          },
+        }),
         publicKey: publicKeyWithoutComment(stored.publicKey),
       };
     })();
@@ -1322,6 +1616,12 @@ export class PluginBackend implements Backend {
   }
 
   async dispose(): Promise<void> {
+    this.#disposed = true;
+    if (this.#upkeepTimer) {
+      this.#upkeepTimer.clear();
+      this.#upkeepTimer = null;
+    }
+    await this.#syncJumpTofu();
     this.#renewing.clear();
     const pending = [...this.#sshByType.values()];
     this.#sshByType.clear();

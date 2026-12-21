@@ -365,6 +365,8 @@ function providerPluginContractPage(): string {
     ),
     "",
     "- `describe` must return a non-empty `keyTypes` list in the provider's order of preference. bb-box makes the backend's key of the first type it supports (`ssh-ed25519` or 3072-bit `ssh-rsa`) and refuses a provider whose list contains neither.",
+    "- Each size in `describe`'s `kinds` requires positive whole numbers for `cpus` and `memoryGiB`; `diskGiB` is optional. bb-box refuses `describe` if any size is missing `cpus` or `memoryGiB`. bb-box maps its `small`, `medium` and `large` presets to the smallest provider size (by memory, then cpus) with at least the preset's cores and memory, and `largest` (or any request larger than every offered size) to the provider's largest size. Boxes show the provider's size name and that size's own cores and memory.",
+    "- `acquire`'s `reason` is human-readable text of at most 200 characters: `BB Box <kind> box <box name>, thread <thread ID>, project <project name>`, shortening the project name to fit within 200 characters and using the project ID when there is no name. Providers should not parse it.",
     "- `extend` counts `minutes` from now. bb-box renews certificates by `certificate.until`, so a certificate that keeps the old end after an extend is renewed in time.",
     "",
     "## SSH",

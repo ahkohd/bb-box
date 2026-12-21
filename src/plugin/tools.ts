@@ -112,9 +112,11 @@ export function withoutStop(text: string): string {
 }
 
 export function seenByAgent(box: BoxRecord): BoxRecord {
+  const waitingOn = box.waitingOn ? factsOnly(box.waitingOn, "").replace(/:\s*\./g, ".") || null : box.waitingOn;
   return {
     ...box,
     error: errorForAgent(box),
+    waitingOn,
     resize: box.resize?.error ? { ...box.resize, error: factsOnly(box.resize.error, "") || null } : box.resize,
     guest: box.guest?.facts ? { ...box.guest, facts: box.guest.facts.map((fact) => ({ ...fact, value: factsOnly(fact.value, "") })).filter((fact) => fact.value) } : box.guest,
   };
@@ -400,7 +402,12 @@ export function offersText(kind: KindView): string {
 function kindSizesText(kind: KindView): string {
   const presets = kind.presets.map((preset) => `${preset.name} (${preset.words}${preset.name === kind.defaultPreset ? ", the default" : ""})`);
   const smaller = kind.offers.flatMap((offer) => (offer.largest ? [`, and on ${offer.name} up to ${offer.largest.words}`] : []));
-  return `${presets.join(", ")}; custom up to ${kind.largest.words}${smaller.join("")}`;
+  const mapped = kind.offers.flatMap((offer) =>
+    offer.presetSizes?.length
+      ? [`; on ${offer.name}: ${offer.presetSizes.map((entry) => `${entry.preset} -> ${entry.name} (${entry.words})`).join(", ")}`]
+      : [],
+  );
+  return `${presets.join(", ")}; custom up to ${kind.largest.words}${smaller.join("")}${mapped.join("")}`;
 }
 
 /** "just now", "1 minute ago", "3 hours ago", "2 days ago". */
@@ -743,7 +750,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const settled = await ready(app, box, signal);
         if (!settled || isAcquiring(settled)) {
           const latest = settled ?? (await boxes.find(box.id)) ?? box;
-          return `${startingWords(latest, !!settled && boxes.stopping)}${next(`box_status with box "${box.name}" says when it is ready.`)}`;
+          return `${startingWords(seenByAgent(latest), !!settled && boxes.stopping)}${next(`box_status with box "${box.name}" says when it is ready.`)}`;
         }
         if (settled.state === "failed") {
           const said = `Box ${settled.name} failed: ${errorForAgent(settled) ?? "no reason given"}`;

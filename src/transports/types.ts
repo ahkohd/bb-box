@@ -36,7 +36,7 @@ export interface Terminal extends ByteChannel {
 export type Route =
   | { readonly type: "tcp"; readonly host: string; readonly port: number }
   /** A command whose stdin and stdout carry the bytes, for example `ssh -W 127.0.0.1:5900 host`. */
-  | { readonly type: "command"; readonly argv: readonly [string, ...string[]] }
+  | { readonly type: "command"; readonly argv: readonly [string, ...string[]]; readonly onExit?: (code: number | null, stderr: string) => void }
   | {
       readonly type: "websocket";
       readonly url: string;

@@ -958,6 +958,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       await bb.sdk.threads.send({ threadId, input: [{ type: "text", text, mentions: [] }], mode: "queue-if-active" });
     },
     projectOf,
+    projectName: async (projectId) => (await projectNames.get("all").catch(() => new Map<string, string>())).get(projectId) ?? null,
     machineOf: (boxId) => newBoxHost({ list: (args) => bb.sdk.hosts.list(args), getResource: (hostId) => bb.experimental_machines.getResource(hostId) }, boxId),
     enrol: (box, options) => enrolment.enrol(box, { since: options?.restored ? "restored" : "ready" }),
     unenrol: (box) => enrolment.unenrol(box),

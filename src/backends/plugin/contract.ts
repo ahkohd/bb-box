@@ -41,8 +41,8 @@ export type PluginDoctorStatus = (typeof PLUGIN_DOCTOR_STATUSES)[number];
 
 export interface PluginSizeOffer {
   readonly name: string;
-  readonly cpus?: number;
-  readonly memoryGiB?: number;
+  readonly cpus: number;
+  readonly memoryGiB: number;
   readonly diskGiB?: number;
 }
 
@@ -136,14 +136,14 @@ export const PROVIDER_PLUGIN_CONTRACT_METHODS: readonly ContractMethodDoc[] = [
   {
     method: PLUGIN_RPC_METHODS.describe,
     input: "`null`",
-    output: "`{ contract: 1, label, kinds: [{ kind, sizes }], keyTypes: (\"ssh-ed25519\" | \"ssh-rsa\")[], grants: \"tcc\" | \"none\", maxMinutes? }`",
-    does: "Declares contract version 1, the provider's display label, the kinds and sizes it offers, preferred SSH key types in order, whether macOS guests allow TCC writes, and optional longest lease in minutes.",
+    output: "`{ contract: 1, label, kinds: [{ kind, sizes: [{ name, cpus, memoryGiB, diskGiB? }] }], keyTypes: (\"ssh-ed25519\" | \"ssh-rsa\")[], grants: \"tcc\" | \"none\", maxMinutes? }`",
+    does: "Declares contract version 1, the provider's display label, offered kinds and sizes (each with positive whole cpus and memoryGiB), preferred SSH key types in order, whether macOS guests allow TCC writes, and optional longest lease in minutes.",
   },
   {
     method: PLUGIN_RPC_METHODS.acquire,
     input: "`{ requestId, kind, size, publicKey, reason, minutes }`",
     output: "`{ ticket }` or `{ refused }`",
-    does: "Starts a non-blocking machine request keyed by `requestId` for an OpenSSH `publicKey` (`ssh-ed25519` or 3072-bit `ssh-rsa`, without comment) of a listed key type, returning a queue ticket or a final refusal.",
+    does: "Starts a non-blocking machine request keyed by `requestId` for an OpenSSH `publicKey` (`ssh-ed25519` or 3072-bit `ssh-rsa`, without comment) of a listed key type and a human-readable `reason` (at most 200 characters), returning a queue ticket or a final refusal.",
   },
   {
     method: PLUGIN_RPC_METHODS.poll,
@@ -259,9 +259,9 @@ function asKind(value: unknown, path: string): PluginKind {
   return value as PluginKind;
 }
 
-function asPositiveNumber(value: unknown, path: string, max: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > max) {
-    fail(path, `expected a finite number from >0 to ${max}.`);
+function asPositiveWholeNumber(value: unknown, path: string, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > max) {
+    fail(path, `expected a positive whole number from 1 to ${max}.`);
   }
   return value;
 }
@@ -419,13 +419,13 @@ export function parseDescribe(raw: unknown): PluginDescribe {
       }
       if (seenSizes.has(sizeObj.name)) fail(`${sizePath}.name`, `duplicate size "${sizeObj.name}".`);
       seenSizes.add(sizeObj.name);
-      const cpus = sizeObj.cpus !== undefined ? asPositiveNumber(sizeObj.cpus, `${sizePath}.cpus`, 1024) : undefined;
-      const memoryGiB = sizeObj.memoryGiB !== undefined ? asPositiveNumber(sizeObj.memoryGiB, `${sizePath}.memoryGiB`, 16_384) : undefined;
-      const diskGiB = sizeObj.diskGiB !== undefined ? asPositiveNumber(sizeObj.diskGiB, `${sizePath}.diskGiB`, 65_536) : undefined;
+      const cpus = asPositiveWholeNumber(sizeObj.cpus, `${sizePath}.cpus`, 1024);
+      const memoryGiB = asPositiveWholeNumber(sizeObj.memoryGiB, `${sizePath}.memoryGiB`, 16_384);
+      const diskGiB = sizeObj.diskGiB !== undefined ? asPositiveWholeNumber(sizeObj.diskGiB, `${sizePath}.diskGiB`, 65_536) : undefined;
       return {
         name: sizeObj.name,
-        ...(cpus !== undefined ? { cpus } : {}),
-        ...(memoryGiB !== undefined ? { memoryGiB } : {}),
+        cpus,
+        memoryGiB,
         ...(diskGiB !== undefined ? { diskGiB } : {}),
       };
     });

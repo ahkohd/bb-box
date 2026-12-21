@@ -23,8 +23,8 @@ bb-box calls the configured provider plugin's `bb.rpc` handlers with `bb.sdk.plu
 
 | Method | Input | Output | What it does |
 | --- | --- | --- | --- |
-| `bbBox.v1.describe` | `null` | `{ contract: 1, label, kinds: [{ kind, sizes }], keyTypes: ("ssh-ed25519" \| "ssh-rsa")[], grants: "tcc" \| "none", maxMinutes? }` | Declares contract version 1, the provider's display label, the kinds and sizes it offers, preferred SSH key types in order, whether macOS guests allow TCC writes, and optional longest lease in minutes. |
-| `bbBox.v1.acquire` | `{ requestId, kind, size, publicKey, reason, minutes }` | `{ ticket }` or `{ refused }` | Starts a non-blocking machine request keyed by `requestId` for an OpenSSH `publicKey` (`ssh-ed25519` or 3072-bit `ssh-rsa`, without comment) of a listed key type, returning a queue ticket or a final refusal. |
+| `bbBox.v1.describe` | `null` | `{ contract: 1, label, kinds: [{ kind, sizes: [{ name, cpus, memoryGiB, diskGiB? }] }], keyTypes: ("ssh-ed25519" \| "ssh-rsa")[], grants: "tcc" \| "none", maxMinutes? }` | Declares contract version 1, the provider's display label, offered kinds and sizes (each with positive whole cpus and memoryGiB), preferred SSH key types in order, whether macOS guests allow TCC writes, and optional longest lease in minutes. |
+| `bbBox.v1.acquire` | `{ requestId, kind, size, publicKey, reason, minutes }` | `{ ticket }` or `{ refused }` | Starts a non-blocking machine request keyed by `requestId` for an OpenSSH `publicKey` (`ssh-ed25519` or 3072-bit `ssh-rsa`, without comment) of a listed key type and a human-readable `reason` (at most 200 characters), returning a queue ticket or a final refusal. |
 | `bbBox.v1.poll` | `{ ticket }` | `{ state: "waiting", ahead?, note? }`, `{ state: "ready", machine }`, `{ state: "refused", reason }`, or `{ state: "unknown" }` | Reports a ticket's queue status, delivers the ready machine, reports a final refusal, or returns `unknown` after a provider restart. |
 | `bbBox.v1.cancel` | `{ ticket }` | `{}` | Cancels a ticket when the wait limit passes or an acquire stops, releasing any machine that became ready. Safe to repeat; an unknown ticket is not an error. |
 | `bbBox.v1.renew` | `{ ref, publicKey }` | `{ machine }` or `{ refused }` | Issues a fresh SSH user certificate for `publicKey` (of a listed key type, without comment) on an existing machine before the current certificate expires. |
@@ -34,6 +34,8 @@ bb-box calls the configured provider plugin's `bb.rpc` handlers with `bb.sdk.plu
 | `bbBox.v1.doctor` | `null` | `{ checks: [{ id, name, status: "ok" \| "warn" \| "fail", detail }] }` | Reports the provider's own health checks, shown under the plugin backend's checks in `bb box doctor`. |
 
 - `describe` must return a non-empty `keyTypes` list in the provider's order of preference. bb-box makes the backend's key of the first type it supports (`ssh-ed25519` or 3072-bit `ssh-rsa`) and refuses a provider whose list contains neither.
+- Each size in `describe`'s `kinds` requires positive whole numbers for `cpus` and `memoryGiB`; `diskGiB` is optional. bb-box refuses `describe` if any size is missing `cpus` or `memoryGiB`. bb-box maps its `small`, `medium` and `large` presets to the smallest provider size (by memory, then cpus) with at least the preset's cores and memory, and `largest` (or any request larger than every offered size) to the provider's largest size. Boxes show the provider's size name and that size's own cores and memory.
+- `acquire`'s `reason` is human-readable text of at most 200 characters: `BB Box <kind> box <box name>, thread <thread ID>, project <project name>`, shortening the project name to fit within 200 characters and using the project ID when there is no name. Providers should not parse it.
 - `extend` counts `minutes` from now. bb-box renews certificates by `certificate.until`, so a certificate that keeps the old end after an extend is renewed in time.
 
 ## SSH

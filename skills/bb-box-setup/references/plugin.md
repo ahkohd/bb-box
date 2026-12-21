@@ -13,8 +13,9 @@ seconds.
 bb box backend add plugin --field plugin-id=<provider-plugin-id>
 ```
 
-- Several `plugin` backends are allowed: add another with
-  `--id <name>`, which gives it the ID `plugin:<name>`.
+- Several `plugin` backends are allowed for distinct provider plugins: add
+  another with `--id <name>` and its own `plugin-id`, which gives it the ID
+  `plugin:<name>`. Two backends cannot share one `plugin-id`.
 - Kinds (`linux`, `linux-arm64`, `macos`, `macos-desktop`), sizes and
   preferred SSH `keyTypes` (`ssh-ed25519` or 3072-bit `ssh-rsa`) come
   from the provider plugin's `bbBox.v1.describe` RPC. Use `--field kinds=...`
