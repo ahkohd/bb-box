@@ -2030,9 +2030,25 @@ export class Boxes {
       throw new BoxError("unknown_provider", refusal.person, refusal.agent);
     }
     let offered = this.#takingGpu(eligible, wanted, askedGpu, gpuAsked, forAgent, gpuFromSetting);
+    const general = await this.#deps.general();
+    const kindSizeConfig = kindSizes(wanted, general.sizes);
+    const askedLargest =
+      input.size?.preset?.trim().toLowerCase() === "largest" &&
+      input.size.cores === undefined &&
+      input.size.memoryGiB === undefined &&
+      input.size.diskGiB === undefined;
+    const largestOffer = askedLargest
+      ? offered.map((candidate) => candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.find((entry) => entry.preset === "largest")?.size ?? null).find((size) => size !== null) ?? null
+      : null;
+    if (largestOffer) {
+      const hasLargest = (candidate: OfferedKind) =>
+        candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.some((entry) => entry.preset === "largest") === true;
+      const largestOnly = offered.filter(hasLargest);
+      if (largestOnly.length) offered = largestOnly;
+    }
     const tiers = named ? null : tiersFor(offered, this.#projectsOf, audience);
-    let { first, fallback } = tiers ? reservedFirst(tiers) : { first: offered, fallback: [] };
-    let slotGroups = tiers ? [...eachBackendInOrder(tiers.reserved), tiers.shared] : [offered];
+    const { first, fallback } = tiers ? reservedFirst(tiers) : { first: offered, fallback: [] };
+    const slotGroups = tiers ? [...eachBackendInOrder(tiers.reserved), tiers.shared] : [offered];
     const spareRank = reservedRank(offered, this.#projectsOf, audience);
     const role = input.role ?? "box";
     const yours = input.threadId === OPERATOR;
@@ -2046,7 +2062,6 @@ export class Boxes {
     // Spares and your machines are outside the per-thread limit.
     const owned = role === "box" && ownedByThread(input.threadId);
     const claimsSpare = role === "box" && input.threadId !== SPARES;
-    const general = await this.#deps.general();
     // The image chosen, or the project's for the kind (049): a thread's own box too, not one of your machines unless chosen. Such a box is made, not a spare, for now.
     const tried = input.from ?? null;
     if (tried && named === null) throw new BoxError("unsupported", "A box from a given build needs the backend that keeps it, in on.");
@@ -2063,28 +2078,8 @@ export class Boxes {
     const slotByDefault = this.#slotByDefault(input, wanted, impliedOwnVm, offered);
     const claims = claimsSpare && !tried && !inSlotAsked && (image !== null || (general.spares[wanted] ?? 0) > 0);
     const bootsDevice = askedDevice ?? ofKind.find((candidate) => candidate.kind.capabilities.device)?.kind.capabilities.device?.devices[0].model;
-    const kindSizeConfig = kindSizes(wanted, general.sizes);
-    const askedLargest =
-      input.size?.preset?.trim().toLowerCase() === "largest" &&
-      input.size.cores === undefined &&
-      input.size.memoryGiB === undefined &&
-      input.size.diskGiB === undefined;
-    const largestOffer = askedLargest
-      ? offered.map((candidate) => candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.find((entry) => entry.preset === "largest")?.size ?? null).find((size) => size !== null) ?? null
-      : null;
     const sized = largestOffer ? ({ ok: true as const, size: largestOffer }) : chooseSize(wanted, kindSizeConfig, input.size, bootsDevice);
     if (!sized.ok) throw new BoxError("invalid_size", sized.message);
-    if (largestOffer) {
-      const hasLargest = (candidate: OfferedKind) =>
-        candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.some((entry) => entry.preset === "largest") === true;
-      const largestOnly = offered.filter(hasLargest);
-      if (largestOnly.length) {
-        offered = largestOnly;
-        first = first.filter(hasLargest);
-        fallback = fallback.filter(hasLargest);
-        slotGroups = slotGroups.map((group) => group.filter(hasLargest)).filter((group) => group.length > 0);
-      }
-    }
     const { box, claimed } = await this.#admission.run(() =>
       this.#locked(input.threadId, async () => {
         const existing = await this.list(input.threadId);

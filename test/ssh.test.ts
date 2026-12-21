@@ -1063,3 +1063,24 @@ test("ssh.retire stops new commands from reusing an old master without killing a
   assert.equal(log().filter((entry) => entry.control === "master").length, 2);
   await ssh.dispose();
 });
+
+test("IPv6 destination behind a jump host brackets %h in ProxyCommand", () => {
+  const ssh = new Ssh({ keyPath: "/k" });
+  const key = "192.0.2.5 ssh-ed25519 AAAA";
+  const proxyOf = (host: string) => {
+    const opts = ssh.options({
+      host,
+      port: 22,
+      user: "box",
+      hostKeys: [key],
+      knownHostsPath: "/tmp/known_hosts",
+      jump: { host: "jump.example.com", port: 22, user: "box", hostKeys: [key], knownHostsPath: "/tmp/known_hosts" },
+    });
+    return opts.find((opt) => opt.startsWith("ProxyCommand=")) ?? "";
+  };
+  const v6 = proxyOf("2001:db8::10");
+  assert.match(v6, / '-W' \[%h\]:%p /);
+  assert.doesNotMatch(v6, / '-W' %h:%p /);
+  assert.match(proxyOf("[2001:db8::10]"), / '-W' %h:%p /);
+  assert.match(proxyOf("192.0.2.10"), / '-W' %h:%p /);
+});

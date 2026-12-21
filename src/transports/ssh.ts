@@ -266,11 +266,12 @@ export class Ssh {
             : {}),
         }
       : undefined;
+    const forwardTarget = access.host.includes(":") && !access.host.startsWith("[") ? "[%h]:%p" : "%h:%p";
     const jump = jumpAccess
       ? [
           "-o",
-          `ProxyCommand=${[this.binary, ...this.options(jumpAccess), "-W", "%h:%p", `${jumpAccess.user}@${jumpAccess.host}`]
-            .map((part) => (part === "%h:%p" ? part : quote(part.replaceAll("%", "%%"))))
+          `ProxyCommand=${[this.binary, ...this.options(jumpAccess), "-W", forwardTarget, `${jumpAccess.user}@${jumpAccess.host}`]
+            .map((part) => (part === forwardTarget ? part : quote(part.replaceAll("%", "%%"))))
             .join(" ")}`,
         ]
       : [];
@@ -774,6 +775,7 @@ export class RenewingSshAccess {
   readonly #now: () => number;
   readonly #onError: ((error: unknown) => void) | undefined;
   readonly #onReplace: ((previous: SshAccess, next: SshAccess) => Promise<void>) | undefined;
+  readonly #shouldRenew: (() => boolean) | undefined;
   #inflight: Promise<SshAccess> | null = null;
 
   constructor(options: {
@@ -782,12 +784,14 @@ export class RenewingSshAccess {
     readonly now?: () => number;
     readonly onError?: (error: unknown) => void;
     readonly onReplace?: (previous: SshAccess, next: SshAccess) => Promise<void>;
+    readonly shouldRenew?: () => boolean;
   }) {
     this.#current = options.initial;
     this.#renew = options.renew;
     this.#now = options.now ?? Date.now;
     this.#onError = options.onError;
     this.#onReplace = options.onReplace;
+    this.#shouldRenew = options.shouldRenew;
   }
 
   get current(): SshAccess {
@@ -799,6 +803,7 @@ export class RenewingSshAccess {
   }
 
   needsRenewal(): boolean {
+    if (this.#shouldRenew && !this.#shouldRenew()) return false;
     return this.#current.until !== null && certificateNeedsRenewal(this.#current.issuedAt, this.#current.until, this.#now());
   }
 

@@ -280,7 +280,11 @@ test("upkeep extends leases before until, logs extend refusal, and renews expiri
   assert.notEqual(renewedCertPath, firstCertPath);
   assert.notEqual(readFileSync(renewedCertPath, "utf8").trim(), firstCertText);
 
-  now += 28 * 60_000;
+  provider.nextRenewRefusal = "certificate authority offline";
+  now += 31 * 60_000;
+  await assert.rejects(transports.command!.run("echo late"), /certificate authority offline/);
+
+  provider.nextRenewRefusal = null;
   const beforeUntil = provider.machines.get(guest.ref)!.untilMs;
   await backend.maintain(undefined, new Set([guest.ref]));
   const afterUntil = provider.machines.get(guest.ref)!.untilMs;
@@ -290,10 +294,6 @@ test("upkeep extends leases before until, logs extend refusal, and renews expiri
   now = afterUntil - 5 * 60_000;
   await backend.maintain(undefined, new Set([guest.ref]));
   assert.ok(context.logs.some((line) => line.includes("lease cap reached")));
-
-  provider.nextRenewRefusal = "certificate authority offline";
-  now += 40 * 60_000;
-  await assert.rejects(transports.command!.run("echo late"), /certificate authority offline/);
 });
 
 test("schema validation refuses malformed provider answers including host key newlines and quotes in user", () => {
@@ -1661,4 +1661,315 @@ test("disabled provider plugin keeps held box readable, reports factual capacity
   provider.installed = { ...provider.installed!, enabled: true, status: "running" };
   assert.ok((await pluginBackend.capacity("linux", { cores: 2, memoryMiB: 4096, diskGiB: null }, [])).ok);
   assert.ok(pluginBackend.kinds().length > 0);
+});
+
+test("reserved backend without presetSizes falls back to shared plugin offering largest", async () => {
+  const provider = new FakePluginProvider({
+    describe: {
+      kinds: [
+        {
+          kind: "linux",
+          sizes: [
+            { name: "standard", cpus: 16, memoryGiB: 32 },
+            { name: "xl", cpus: 32, memoryGiB: 64 },
+          ],
+        },
+      ],
+    },
+  });
+  fakeSsh();
+  const pluginBackend = disposed(
+    new PluginBackend({ pluginId: provider.pluginId, waitLimitSeconds: 60 }, testContext(new MemoryStorage(), "inst1", { id: "plugin" }), {
+      rpc: provider.rpc,
+      sshBinary: FAKE_SSH_BINARY,
+      sleep: async () => {},
+      readyTimeoutMs: 20_000,
+      scheduleUpkeep: false,
+    }),
+  );
+  await pluginBackend.doctor();
+  const reservedBackend = {
+    id: "reserved",
+    label: "Reserved Docker",
+    nature: "local" as const,
+    kinds: () => pluginBackend.kinds().map((kind) => ({ ...kind, label: "Linux" })),
+    capacity: async () => ({ ok: true, message: null, warm: null, hosts: [] }),
+    acquire: async () => {
+      throw new Error("should not acquire on reserved backend without largest");
+    },
+    release: async () => {},
+    power: async () => "running" as const,
+    transports: async () => ({ command: null, access: null }),
+    list: async () => [],
+    held: async () => [],
+    doctor: async () => [],
+    dispose: async () => {},
+  };
+  const backends = new Backends({
+    storage: new MemoryStorage(),
+    installId: "inst1",
+    logError: () => {},
+    drivers: [
+      { ...pluginDriver, create: () => pluginBackend },
+      {
+        ...pluginDriver,
+        type: "reserved",
+        label: "Reserved",
+        parse: () => ({ ok: true as const, config: {} }),
+        several: undefined,
+        keepsIdentityWhileInUse: undefined,
+        create: () => reservedBackend as unknown as PluginBackend,
+      },
+    ],
+  });
+  await backends.configure(
+    {
+      ...emptyDocument(),
+      backends: [
+        { id: "reserved", type: "reserved", enabled: true, projects: ["proj_1"], fields: {} },
+        { id: "plugin", type: "plugin", enabled: true, fields: { "plugin-id": provider.pluginId } },
+      ],
+    },
+    {},
+  );
+  assert.ok(backends.get("reserved"), "reserved backend must be active");
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends,
+    general: async () => generalConfig(emptyDocument()),
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  const acquired = await boxes.acquire({ threadId: "thr_1", projectId: "proj_1", kind: "linux", size: { preset: "largest" } });
+  const ready = (await boxes.settled(acquired))!;
+  assert.equal(ready.state, "ready");
+  assert.equal(ready.backend, "plugin");
+  assert.equal(ready.guest?.sizeName, "xl");
+  assert.equal(ready.guest?.size?.cores, 32);
+  assert.equal(ready.guest?.size?.memoryMiB, 64 * 1024);
+});
+
+test("a lost extend response reconciles listed until without polling every second", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const scheduled: { fn: () => void; ms: number; cleared: boolean }[] = [];
+  const provider = new FakePluginProvider({ now: () => now, describe: { maxMinutes: 180 }, useCertificates: false });
+  const { backend } = setup({
+    provider,
+    now: () => now,
+    scheduleUpkeep: true,
+    schedule: (fn, ms) => {
+      const entry = { fn, ms, cleared: false };
+      scheduled.push(entry);
+      return { clear: () => void (entry.cleared = true) };
+    },
+  });
+  const guest = await backend.acquire(box("lostext1"), null, acquireHooks().hooks, new AbortController().signal);
+  const initialUntil = provider.machines.get(guest.ref)!.untilMs;
+  const extendedUntil = Date.parse("2030-01-01T01:45:00Z");
+  assert.equal(initialUntil, Date.parse("2030-01-01T01:00:00Z"));
+
+  const firstTimer = scheduled.at(-1)!;
+  assert.equal(firstTimer.ms, 45 * 60_000);
+  now = Date.parse("2030-01-01T00:45:00Z");
+  provider.overrides.set(PLUGIN_RPC_METHODS.extend, () => {
+    provider.machines.get(guest.ref)!.untilMs = extendedUntil;
+    throw new Error("extend reply lost");
+  });
+  firstTimer.fn();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(scheduled.at(-1)!.ms, 30_000);
+
+  now += 30_000;
+  provider.overrides.delete(PLUGIN_RPC_METHODS.extend);
+  const retry = scheduled.at(-1)!;
+  retry.fn();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(scheduled.at(-1)!.ms, 44 * 60_000 + 30_000);
+  const details = await backend.guestDetails(guest);
+  assert.ok(details?.facts?.some((fact) => fact.label === "Lease ends" && fact.value === "01:45 UTC"));
+});
+
+test("certificate running to until is accepted under 10 minutes and skips renewal until extend moves until", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now, describe: { maxMinutes: 180 }, useCertificates: true, certLifeMs: 8 * 60_000 });
+  const { backend } = setup({ provider, now: () => now, scheduleUpkeep: false });
+
+  provider.overrides.set(PLUGIN_RPC_METHODS.poll, (input) => {
+    const ticket = (input as { ticket: string }).ticket;
+    const ref = `vm-short-${ticket}`;
+    const untilIso = new Date(now + 8 * 60_000).toISOString();
+    const certIso = new Date(now + 5 * 60_000).toISOString();
+    return {
+      state: "ready",
+      machine: {
+        ref,
+        name: "short-vm",
+        until: untilIso,
+        ssh: {
+          host: "192.0.2.50",
+          port: 22,
+          user: "box",
+          hostKeys: [FAKE_HOST_KEY],
+          certificate: { text: fakeCertLine(1), until: certIso },
+        },
+      },
+    };
+  });
+  await assert.rejects(
+    backend.acquire(box("shortnoend"), null, acquireHooks().hooks, new AbortController().signal),
+    /at least 10 minutes or until machine\.until/,
+  );
+
+  provider.overrides.set(PLUGIN_RPC_METHODS.poll, () => {
+    const ref = "vm-to-until";
+    const untilMs = now + 8 * 60_000;
+    const untilIso = new Date(untilMs).toISOString();
+    const reqId = (provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.acquire).at(-1)!.input as { requestId: string }).requestId;
+    const injected = provider.injectMachine({ ref, requestId: reqId, untilMs });
+    return {
+      state: "ready",
+      machine: {
+        ref,
+        name: injected.name,
+        until: untilIso,
+        ssh: {
+          host: injected.host,
+          port: injected.port,
+          user: injected.user,
+          hostKeys: [FAKE_HOST_KEY],
+          certificate: { text: fakeCertLine(2), until: untilIso },
+        },
+      },
+    };
+  });
+  const guest = await backend.acquire(box("tountil1"), null, acquireHooks().hooks, new AbortController().signal);
+  const record = provider.machines.get(guest.ref)!;
+  provider.overrides.delete(PLUGIN_RPC_METHODS.poll);
+  provider.certLifeMs = 30 * 60_000;
+
+  const transports = await backend.transports(guest, "linux");
+  now += 4 * 60_000;
+  for (let i = 0; i < 4; i++) {
+    await transports.command!.run("echo ok");
+  }
+  assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.renew).length, 0);
+
+  const extendedMs = now + 60 * 60_000;
+  provider.overrides.set(PLUGIN_RPC_METHODS.extend, () => {
+    record.untilMs = extendedMs;
+    return { until: new Date(extendedMs).toISOString() };
+  });
+  await backend.maintain();
+  assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.renew).length, 1);
+});
+
+test("commands do not retry renew on a certificate upkeep marked unrenewable", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now, describe: { maxMinutes: 60 }, useCertificates: true, certLifeMs: 59 * 60_000 });
+  const { backend } = setup({ provider, now: () => now, scheduleUpkeep: false });
+  const guest = await backend.acquire(box("unren1"), null, acquireHooks().hooks, new AbortController().signal);
+  const machine = provider.machines.get(guest.ref)!;
+  const hardEnd = machine.untilMs;
+  provider.overrides.set(PLUGIN_RPC_METHODS.extend, () => ({ until: new Date(hardEnd).toISOString() }));
+  provider.overrides.set(PLUGIN_RPC_METHODS.renew, () => {
+    const shortIso = new Date(hardEnd - 60_000).toISOString();
+    return {
+      machine: {
+        ref: guest.ref,
+        name: machine.name,
+        until: new Date(hardEnd).toISOString(),
+        ssh: {
+          host: machine.host,
+          port: machine.port,
+          user: machine.user,
+          hostKeys: [FAKE_HOST_KEY],
+          certificate: { text: fakeCertLine(99), until: shortIso },
+        },
+      },
+    };
+  });
+  const transports = await backend.transports(guest, "linux");
+  now = hardEnd - 5 * 60_000;
+  await backend.maintain();
+  const renewsAfterMaintain = provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.renew).length;
+  assert.equal(renewsAfterMaintain, 1);
+  for (let i = 0; i < 4; i++) {
+    const result = await transports.command!.run("echo ok");
+    assert.equal(result.stdout, "ok\n");
+  }
+  assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.renew).length, renewsAfterMaintain);
+});
+
+test("renew refuses a machine answer whose ref does not match", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now, useCertificates: true, certLifeMs: 30 * 60_000 });
+  const { backend } = setup({ provider, now: () => now, scheduleUpkeep: false });
+  const guest = await backend.acquire(box("badref1"), null, acquireHooks().hooks, new AbortController().signal);
+  const machine = provider.machines.get(guest.ref)!;
+  const certIso = new Date(now + 45 * 60_000).toISOString();
+  provider.overrides.set(PLUGIN_RPC_METHODS.renew, () => ({
+    machine: {
+      ref: "vm-somebody-else",
+      name: "other-vm",
+      until: new Date(machine.untilMs).toISOString(),
+      ssh: {
+        host: machine.host,
+        port: machine.port,
+        user: machine.user,
+        hostKeys: [FAKE_HOST_KEY],
+        certificate: { text: fakeCertLine(99), until: certIso },
+      },
+    },
+  }));
+  const transports = await backend.transports(guest, "linux");
+  now += 31 * 60_000;
+  await assert.rejects(transports.command!.run("echo hi"), /renew\.machine\.ref/);
+});
+
+test("failed capacity list check gives agents factual wording without provider instructions", async () => {
+  const provider = new FakePluginProvider();
+  fakeSsh();
+  const pluginBackend = disposed(
+    new PluginBackend({ pluginId: provider.pluginId, waitLimitSeconds: 60 }, testContext(new MemoryStorage(), "inst1", { id: "plugin" }), {
+      rpc: provider.rpc,
+      sshBinary: FAKE_SSH_BINARY,
+      sleep: async () => {},
+      readyTimeoutMs: 20_000,
+      scheduleUpkeep: false,
+    }),
+  );
+  await pluginBackend.doctor();
+  provider.overrides.set(PLUGIN_RPC_METHODS.list, () => {
+    throw new Error("Quota exhausted. Contact your administrator.");
+  });
+  const cap = await pluginBackend.capacity("linux", { cores: 2, memoryMiB: 4096, diskGiB: null }, []);
+  assert.equal(cap.ok, false);
+  assert.match(cap.message ?? "", /Contact your administrator\./);
+  assert.equal(cap.agentMessage, "Fake farm did not answer list.");
+
+  const backends = new Backends({
+    storage: new MemoryStorage(),
+    installId: "inst1",
+    logError: () => {},
+    drivers: [{ ...pluginDriver, create: () => pluginBackend }],
+  });
+  await backends.configure(
+    { ...emptyDocument(), backends: [{ id: "plugin", type: "plugin", enabled: true, fields: { "plugin-id": provider.pluginId } }] },
+    {},
+  );
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends,
+    general: async () => generalConfig(emptyDocument()),
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  const error = await boxes
+    .acquire({ threadId: "thr_1", projectId: null, kind: "linux", on: "plugin", who: { is: "agent", threadId: "thr_1" } })
+    .catch((thrown: unknown) => thrown);
+  assert.ok(error instanceof Error);
+  assert.match(error.message, /Fake farm did not answer list\./);
+  assert.doesNotMatch(error.message, /Contact your administrator\./);
 });

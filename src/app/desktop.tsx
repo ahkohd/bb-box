@@ -1164,7 +1164,13 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
     setStream(next);
   };
   const video = state?.video ?? null;
+  const [videoWaiting, setVideoWaiting] = useState(false);
   const videoOnly = box?.display?.protocol === "selkies";
+  const videoOnlyNow = useRef(videoOnly);
+  videoOnlyNow.current = videoOnly;
+  useEffect(() => {
+    setVideoWaiting(false);
+  }, [boxId, videoOnly]);
   const videoPossible = video === true && !videoFailed && canShowVideo();
   /** What the viewer opens before the person chooses: VNC where the box's video is shown only by choice, as on a Tart Mac. */
   const firstStream: Stream = videoOnly ? "selkies" : state?.videoByDefault === false ? "rfb" : "selkies";
@@ -1318,6 +1324,11 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
     const ownShows = showsNow.current;
     if (current instanceof SelkiesSession && !current.device) {
       current.onFallback = (reason) => {
+        if (videoOnlyNow.current) {
+          setVideoWaiting(true);
+          current.reconnect();
+          return;
+        }
         flashFor("Video did not start, so this shows VNC.", reason, FALLBACK_NOTE_MS);
         setVideoFailed(true);
       };
@@ -1355,6 +1366,7 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
     const deviceOf = () => (current instanceof SelkiesSession ? current.device : null);
     const unsubscribe = current.subscribe(() => {
       setConnection(current.connection);
+      if (current.connection.state === "connected") setVideoWaiting(false);
       setDevice(deviceOf());
     });
     setConnection(current.connection);
@@ -1726,7 +1738,7 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
     tone = "warn";
     words = box.reach?.is === "not-answering" ? "Not answering" : "Not checked";
   } else if (box && connection.state === "connecting") {
-    words = deviceShown ? `${deviceWaitWords(device)}…` : "Connecting…";
+    words = deviceShown ? `${deviceWaitWords(device)}…` : videoOnly && videoWaiting ? "Waiting for the first video frame…" : "Connecting…";
   } else if (box && connection.state === "disconnected") {
     tone = "warn";
     words = "Disconnected";
@@ -1983,7 +1995,7 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
         ) : connection.state === "connecting" && deviceShown && !(device?.model ?? box.device?.model) ? (
           <Notice detail={deviceWaitWords(device)}>The device</Notice>
         ) : connection.state === "connecting" && deviceShown ? null : connection.state === "connecting" ? (
-          <Notice>Connecting to the desktop…</Notice>
+          <Notice>{videoOnly && videoWaiting ? "Waiting for the first video frame…" : "Connecting to the desktop…"}</Notice>
         ) : connection.state === "disconnected" ? (
           <Notice
             detail={retryIn > 0 ? `Trying again in ${retryIn} s` : "Trying again…"}

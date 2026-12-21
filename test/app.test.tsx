@@ -6263,6 +6263,40 @@ test("a video-only desktop hides Show as VNC and ignores a stored RFB choice", a
   }
 });
 
+test("a video-only desktop reconnects on the first-frame deadline and never claims VNC", async () => {
+  const undo = withVideo();
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    window.sessionStorage.clear();
+    const mac = desktopBox({
+      kind: "macos-desktop",
+      kindLabel: "macOS desktop",
+      display: { protocol: "selkies", resizable: true, clipboard: null, refresh: null, quality: null, macKeys: null },
+    });
+    const { handlers } = server([mac], { video: true });
+    const slot = desktopTab(handlers);
+    await waitFor(() => expect(FakeSocket.made.filter((made) => made.url.includes("stream=selkies"))).toHaveLength(1));
+    const first = FakeSocket.made.filter((made) => made.url.includes("stream=selkies"))[0]!;
+    act(() => first.open());
+    act(() => void first.onmessage?.({ data: "MODE websockets" }));
+    act(() => vi.advanceTimersByTime(FIRST_FRAME_MS));
+    await waitFor(() => expect(FakeSocket.made.filter((made) => made.url.includes("stream=selkies"))).toHaveLength(2));
+    expect(novnc.FakeRfb.made).toHaveLength(0);
+    expect(toasts()).toEqual([]);
+    expect(slot.getAllByText(/Waiting for the first video frame/).length).toBeGreaterThan(0);
+    const second = FakeSocket.made.filter((made) => made.url.includes("stream=selkies"))[1]!;
+    act(() => second.open());
+    act(() => void second.onmessage?.({ data: "MODE websockets" }));
+    act(() => void second.onmessage?.({ data: videoFrame(5, true) }));
+    await slot.findByText("The agent has control.");
+    expect(slot.queryByText(/Waiting for the first video frame/)).toBeNull();
+  } finally {
+    vi.useRealTimers();
+    undo();
+    window.sessionStorage.clear();
+  }
+});
+
 test("Cmd and Option reach a Mac as its server names Command and Option, from a Mac's browser or another, and Cmd is Ctrl elsewhere from a Mac", () => {
   const keys = (keysym: number, code: string, os: string, mac: boolean, macKeys: "alt-command" | null) => {
     const key = boxKey(keysym, code, os, mac, macKeys);

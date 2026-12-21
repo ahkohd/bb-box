@@ -307,9 +307,22 @@ function assertCertificateValidity(machine: PluginMachine, nowMs: number, path: 
   const cert = machine.ssh.certificate;
   if (!cert) return;
   const certUntil = Date.parse(cert.until);
-  if (!Number.isFinite(certUntil) || certUntil - nowMs < MIN_CERTIFICATE_VALIDITY_MS) {
-    throw new PluginContractError(`Invalid provider response at ${path}.ssh.certificate.until: certificate must be valid for at least 10 minutes.`);
+  const machineUntil = Date.parse(machine.until);
+  const runsToUntil = Number.isFinite(machineUntil) && Number.isFinite(certUntil) && certUntil === machineUntil;
+  if (!Number.isFinite(certUntil) || (!runsToUntil && certUntil - nowMs < MIN_CERTIFICATE_VALIDITY_MS)) {
+    throw new PluginContractError(
+      `Invalid provider response at ${path}.ssh.certificate.until: certificate must be valid for at least 10 minutes or until machine.until.`,
+    );
   }
+}
+
+function certificateRunsToUntil(record: StoredPluginRecord | null): boolean {
+  const certUntil = record?.machine?.ssh.certificate?.until;
+  const machineUntil = record?.machine?.until;
+  if (!certUntil || !machineUntil) return false;
+  const certMs = Date.parse(certUntil);
+  const machineMs = Date.parse(machineUntil);
+  return Number.isFinite(certMs) && Number.isFinite(machineMs) && certMs >= machineMs;
 }
 
 function switchingCommandTransport(allocation: AllocationAccess, os: GuestOs): CommandTransport & { answers(signal?: AbortSignal): Promise<boolean> } {
@@ -399,6 +412,7 @@ export class PluginBackend implements Backend {
   readonly #upkeepRunning = new Set<string>();
   readonly #upkeepFailures = new Map<string, number>();
   readonly #certUnrenewable = new Set<string>();
+  readonly #certRunsToUntil = new Set<string>();
   #pluginStatus: string | null = null;
   #unrecordedTurn: Promise<unknown> = Promise.resolve();
   #jumpTofuTurn: Promise<unknown> = Promise.resolve();
@@ -692,6 +706,7 @@ export class PluginBackend implements Backend {
       return {
         ok: false,
         message: `${this.label} did not answer describe: ${errorMessageOf(error)}`,
+        agentMessage: `${this.label} did not answer describe.`,
         warm: null,
         hosts: [{ host: this.label, ok: false, limits: [] }],
       };
@@ -724,6 +739,7 @@ export class PluginBackend implements Backend {
       return {
         ok: false,
         message: `${this.label} did not answer list: ${errorMessageOf(error)}`,
+        agentMessage: `${this.label} did not answer list.`,
         warm: null,
         hosts: [{ host: this.label, ok: false, limits: [] }],
       };
@@ -756,7 +772,20 @@ export class PluginBackend implements Backend {
     return records;
   }
 
+  #syncCertStatus(record: StoredPluginRecord): void {
+    if (certificateRunsToUntil(record)) {
+      this.#certRunsToUntil.add(record.requestId);
+    } else {
+      this.#certRunsToUntil.delete(record.requestId);
+    }
+  }
+
+  #canRenewCertificate(requestId: string): boolean {
+    return !this.#certUnrenewable.has(requestId) && !this.#certRunsToUntil.has(requestId);
+  }
+
   async #saveRecord(record: StoredPluginRecord): Promise<void> {
+    this.#syncCertStatus(record);
     await this.#context.storage.set(recordStorageKey(record.requestId), record);
   }
 
@@ -764,6 +793,7 @@ export class PluginBackend implements Backend {
     this.#clearBoxUpkeep(requestId);
     this.#upkeepFailures.delete(requestId);
     this.#certUnrenewable.delete(requestId);
+    this.#certRunsToUntil.delete(requestId);
     await this.#context.storage.delete(recordStorageKey(requestId));
   }
 
@@ -1264,6 +1294,21 @@ export class PluginBackend implements Backend {
     let currentRecord = record;
     let transientFailure = false;
 
+    if (currentRecord.machine && Number.isFinite(untilMs)) {
+      const recordUntilMs = Date.parse(currentRecord.machine.until);
+      if (!Number.isFinite(recordUntilMs) || untilMs > recordUntilMs) {
+        currentRecord = {
+          ...currentRecord,
+          machine: { ...currentRecord.machine, until: listed.until },
+          leaseDurationMs: untilMs > now ? untilMs - now : currentRecord.leaseDurationMs,
+          extendRefused: false,
+        };
+        this.#certUnrenewable.delete(currentRecord.requestId);
+        await this.#saveRecord(currentRecord);
+        this.#context.factsChanged?.();
+      }
+    }
+
     if (!currentRecord.extendRefused && Number.isFinite(untilMs) && untilMs - now <= leadMs) {
       try {
         const extended = await this.#call(PLUGIN_RPC_METHODS.extend, { ref: listed.ref, minutes: extendMinutes }, parseExtend, signal);
@@ -1298,15 +1343,14 @@ export class PluginBackend implements Backend {
       }
     }
 
-    const effectiveUntilMs = currentRecord.machine ? Date.parse(currentRecord.machine.until) : untilMs;
+    this.#syncCertStatus(currentRecord);
     const cert = currentRecord.machine?.ssh.certificate;
-    if (cert && currentRecord.certIssuedAt !== null && !this.#certUnrenewable.has(currentRecord.requestId)) {
+    if (cert && currentRecord.certIssuedAt !== null && this.#canRenewCertificate(currentRecord.requestId)) {
       const certUntil = Date.parse(cert.until);
       if (Number.isFinite(certUntil) && certificateNeedsRenewal(currentRecord.certIssuedAt, certUntil, now)) {
         await this.#renewMachine(listed.ref, currentRecord.requestId, signal).catch((error) => {
           if (signal?.aborted) throw error;
-          if (error instanceof PluginContractError && currentRecord.extendRefused && Number.isFinite(effectiveUntilMs) && effectiveUntilMs - now < MIN_CERTIFICATE_VALIDITY_MS) {
-            this.#certUnrenewable.add(currentRecord.requestId);
+          if (this.#certUnrenewable.has(currentRecord.requestId)) {
             this.#context.logError(`renew certificate for ${listed.ref} on ${this.label}`, error);
             return;
           }
@@ -1352,8 +1396,9 @@ export class PluginBackend implements Backend {
       const extendAt = untilMs - leadMs;
       earliest = earliest === null ? extendAt : Math.min(earliest, extendAt);
     }
+    this.#syncCertStatus(record);
     const cert = record.machine.ssh.certificate;
-    if (cert && record.certIssuedAt !== null && !this.#certUnrenewable.has(record.requestId)) {
+    if (cert && record.certIssuedAt !== null && this.#canRenewCertificate(record.requestId)) {
       const certUntil = Date.parse(cert.until);
       if (Number.isFinite(certUntil)) {
         const renewAt = certificateRenewAtMs(record.certIssuedAt, certUntil);
@@ -1768,6 +1813,7 @@ export class PluginBackend implements Backend {
       trackedFiles: accessTrackedFiles(access),
       renewing: undefined as unknown as RenewingSshAccess,
     };
+    this.#syncCertStatus(record);
     const renewing = new RenewingSshAccess({
       initial: { access, issuedAt, until },
       renew: async (signal) => {
@@ -1778,6 +1824,7 @@ export class PluginBackend implements Backend {
           until: renewed.machine.ssh.certificate ? Date.parse(renewed.machine.ssh.certificate.until) : null,
         };
       },
+      shouldRenew: () => this.#canRenewCertificate(record.requestId),
       now: this.#now,
       onError: (error) => this.#context.logError(`renew certificate for ${machine.ref} on ${this.label}`, error),
     });
@@ -1811,8 +1858,21 @@ export class PluginBackend implements Backend {
         `${this.label} refused to renew the certificate for ${ref}.`,
       );
     }
+    if (answer.machine.ref !== ref) {
+      throw new PluginContractError(
+        `Invalid provider response at renew.machine.ref: expected ${ref}, got ${answer.machine.ref}.`,
+      );
+    }
     const issuedAt = this.#now();
-    assertCertificateValidity(answer.machine, renewSentAt, "renew.machine");
+    try {
+      assertCertificateValidity(answer.machine, renewSentAt, "renew.machine");
+    } catch (error) {
+      const effectiveUntilMs = record?.machine ? Date.parse(record.machine.until) : Date.parse(answer.machine.until);
+      if (record?.extendRefused && Number.isFinite(effectiveUntilMs) && effectiveUntilMs - issuedAt < MIN_CERTIFICATE_VALIDITY_MS) {
+        this.#certUnrenewable.add(record.requestId);
+      }
+      throw error;
+    }
     const updatedRecord = record
       ? { ...record, keyType: preferredKeyType, machine: answer.machine, certIssuedAt: answer.machine.ssh.certificate ? issuedAt : null }
       : null;
