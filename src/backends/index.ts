@@ -260,7 +260,7 @@ export class Backends {
   readonly #log: (message: string) => void;
   readonly #changed: () => void;
   readonly #kindsChanged: () => void;
-  readonly #guestEnding: ((boxId: string, threadId: string, endsAt: number) => void) | undefined;
+  readonly #guestEnding: ((boxId: string, threadId: string, endsAt: number, why?: "limit" | "refused") => void) | undefined;
   readonly #entries = new Map<string, Entry>();
   readonly #shared = new Map<string, unknown>();
   /** Each backend's warm pools that are short for want of room, by ID, kept while it is built again. */
@@ -289,7 +289,7 @@ export class Backends {
     changed?(): void;
     /** Says a backend changed a kind's capabilities by itself, so boxes of the kind take them (BackendContext.kindsChanged). */
     kindsChanged?(): void;
-    guestEnding?(boxId: string, threadId: string, endsAt: number): void;
+    guestEnding?(boxId: string, threadId: string, endsAt: number, why?: "limit" | "refused"): void;
     drivers?: readonly BackendDriver<any>[];
     /** BB machines backends reach through bb-box (042). */
     machines?: MachineAccess;
@@ -379,7 +379,7 @@ export class Backends {
       ...(this.#threadTitle ? { threadTitle: this.#threadTitle } : {}),
       kindsChanged: () => this.#kindsChanged(),
       factsChanged: () => this.#changed(),
-      ...(this.#guestEnding ? { guestEnding: (boxId: string, threadId: string, endsAt: number) => this.#guestEnding!(boxId, threadId, endsAt) } : {}),
+      ...(this.#guestEnding ? { guestEnding: (boxId: string, threadId: string, endsAt: number, why?: "limit" | "refused") => this.#guestEnding!(boxId, threadId, endsAt, why) } : {}),
       ...(this.#encoder ? { encoder: this.#encoderFor(id, this.#encoder) } : {}),
       hostOn: (name) => this.#document?.backends.find((candidate) => candidate.id === id)?.hosts?.find((host) => host.name === name)?.enabled ?? false,
       on: () => this.#document?.backends.find((candidate) => candidate.id === id)?.enabled ?? false,

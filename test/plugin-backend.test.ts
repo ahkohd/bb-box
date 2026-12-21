@@ -25,7 +25,7 @@ import {
 } from "../src/backends/plugin/contract.ts";
 import { pluginDriver } from "../src/backends/plugin/index.ts";
 import { BackendError, type AcquireHooks, type BackendStorage, type BoxIdentity, type Guest, type ReleaseHooks } from "../src/backends/types.ts";
-import { Boxes } from "../src/core/boxes.ts";
+import { Boxes, endingWords } from "../src/core/boxes.ts";
 import { Backends } from "../src/backends/index.ts";
 import { checkDocument, emptyDocument, generalConfig } from "../src/core/document.ts";
 import { kindSizes } from "../src/core/sizes.ts";
@@ -83,7 +83,7 @@ function setup(options: {
   scheduleUpkeep?: boolean;
   minUpkeepDelayMs?: number;
   schedule?: (fn: () => void, ms: number) => { clear(): void };
-  guestEnding?: (boxId: string, threadId: string, endsAt: number) => void;
+  guestEnding?: (boxId: string, threadId: string, endsAt: number, why?: "limit" | "refused") => void;
 } = {}) {
   const ssh = fakeSsh();
   const provider = options.provider ?? new FakePluginProvider({ ...(options.now ? { now: options.now } : {}) });
@@ -1188,7 +1188,7 @@ test("contract enforces empty cancel and release, maxMinutes >= 30, and refuses 
 
 test("certificates expiring within 10 minutes are refused on ready and renew", async () => {
   let now = Date.parse("2030-01-01T00:00:00Z");
-  const provider = new FakePluginProvider({ now: () => now, useCertificates: true, certLifeMs: 9 * 60_000 });
+  const provider = new FakePluginProvider({ now: () => now, useCertificates: true, certLifeMs: 8 * 60_000 });
   const { backend } = setup({ provider, now: () => now, scheduleUpkeep: false });
   await assert.rejects(
     backend.acquire(box("shortcert"), null, acquireHooks().hooks, new AbortController().signal),
@@ -1818,7 +1818,7 @@ test("certificate running to until is accepted under 10 minutes and skips renewa
   });
   await assert.rejects(
     backend.acquire(box("shortnoend"), null, acquireHooks().hooks, new AbortController().signal),
-    /at least 10 minutes or until machine\.until/,
+    /at least 10 minutes \(9 minutes on arrival\) or until machine\.until/,
   );
 
   provider.overrides.set(PLUGIN_RPC_METHODS.poll, () => {
@@ -1972,4 +1972,157 @@ test("failed capacity list check gives agents factual wording without provider i
   assert.ok(error instanceof Error);
   assert.match(error.message, /Fake farm did not answer list\./);
   assert.doesNotMatch(error.message, /Contact your administrator\./);
+});
+
+test("macCuaScript boots out a loaded LaunchAgent and removes stale socket before replacing CuaDriver.app", () => {
+  for (const writeTcc of [true, false]) {
+    const script = macCuaScript({ writeTcc });
+    const printAt = script.indexOf('launchctl print "gui/$uid/com.trycua.cua-driver"');
+    const bootoutAt = script.indexOf('launchctl bootout "gui/$uid/com.trycua.cua-driver"');
+    const rmSocketAt = script.indexOf('rm -f "$HOME/Library/Caches/cua-driver/cua-driver.sock"');
+    const rmAppAt = script.indexOf("rm -rf /Applications/CuaDriver.app");
+    const bootstrapAt = script.indexOf('launchctl bootstrap "gui/$uid" "$agent"');
+    assert.ok(printAt >= 0 && bootoutAt > printAt && rmSocketAt > bootoutAt && rmAppAt > rmSocketAt && bootstrapAt > rmAppAt);
+  }
+});
+
+test("waitForSsh names refused jump host, keeps 60 s back-off without extra dials, and has no double full stop", async () => {
+  let now = Date.parse("2030-01-01T12:00:00Z");
+  const dir = tempDir("ssh-wait-refusal");
+  const logFile = join(dir, "calls.log");
+  const binary = join(dir, "ssh");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(logFile)}, "dial\\n");
+process.exit(255);
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+  const provider = new FakePluginProvider({
+    now: () => now,
+    jump: { host: "jump.example.com", port: 22, user: "jump", hostKeys: [FAKE_JUMP_HOST_KEY] },
+  });
+  const backend = disposed(
+    new PluginBackend({ pluginId: provider.pluginId, waitLimitSeconds: 60 }, testContext(new MemoryStorage(), "inst1", { id: "plugin" }), {
+      rpc: provider.rpc,
+      sshBinary: binary,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      readyTimeoutMs: 5_000,
+      scheduleUpkeep: false,
+    }),
+  );
+  const error = await backend.acquire(box("waitref1"), null, acquireHooks().hooks, new AbortController().signal).catch((thrown: unknown) => thrown);
+  assert.ok(error instanceof Error);
+  assert.match(
+    error.message,
+    /did not answer SSH in time: Login to jump\.example\.com was refused at 2030-01-01 12:00:00 UTC\. BB Box makes no login to it before 2030-01-01 12:01:00 UTC\.$/,
+  );
+  assert.doesNotMatch(error.message, /\.\./);
+  assert.doesNotMatch(error.message, /did not answer on SSH/);
+  assert.equal(readFileSync(logFile, "utf8").trim().split("\n").length, 1);
+});
+
+test("noKindsWords shows disabled provider plugin fact instead of kinds-off advice", async () => {
+  const provider = new FakePluginProvider();
+  const pluginBackend = disposed(
+    new PluginBackend({ pluginId: provider.pluginId, waitLimitSeconds: 60 }, testContext(new MemoryStorage(), "inst1", { id: "plugin" }), {
+      rpc: {
+        ...provider.rpc,
+        call: async (pluginId, method, input, signal) => {
+          if (!provider.installed?.enabled) {
+            throw Object.assign(new Error(`HTTP 503: plugin "${pluginId}" is not running (status: disabled)`), { code: "plugin_not_running" });
+          }
+          return provider.rpc.call(pluginId, method, input, signal);
+        },
+      },
+      sshBinary: FAKE_SSH_BINARY,
+      sleep: async () => {},
+      scheduleUpkeep: false,
+    }),
+  );
+  await pluginBackend.doctor();
+  const backends = new Backends({
+    storage: new MemoryStorage(),
+    installId: "inst1",
+    logError: () => {},
+    drivers: [{ ...pluginDriver, create: () => pluginBackend }],
+  });
+  await backends.configure(
+    { ...emptyDocument(), backends: [{ id: "plugin", type: "plugin", enabled: true, fields: { "plugin-id": provider.pluginId } }] },
+    {},
+  );
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends,
+    general: async () => generalConfig(emptyDocument()),
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  provider.installed = { ...provider.installed!, enabled: false, status: "disabled" };
+  await pluginBackend.capacity("linux", { cores: 2, memoryMiB: 4096, diskGiB: null }, []);
+  const words = boxes.noKindsWords(await boxes.audienceNow("thr_1", null), "kinds");
+  assert.equal(words, `Provider plugin ${provider.pluginId} is disabled.`);
+});
+
+test("refused extend tells the thread the provider refused to extend it without maxMinutes wording or provider reason", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const ending: { boxId: string; threadId: string; endsAt: number; why?: "limit" | "refused" }[] = [];
+  const provider = new FakePluginProvider({ now: () => now, describe: { maxMinutes: 180 }, useCertificates: false });
+  const { backend } = setup({
+    provider,
+    now: () => now,
+    scheduleUpkeep: false,
+    guestEnding: (boxId, threadId, endsAt, why) => ending.push({ boxId, threadId, endsAt, ...(why ? { why } : {}) }),
+  });
+  const guest = await backend.acquire(box("refext1"), null, acquireHooks().hooks, new AbortController().signal);
+  provider.nextExtendRefusal = "Quota cap hit. Contact billing.";
+  now += 50 * 60_000;
+  await backend.maintain();
+  assert.equal(ending.length, 1);
+  assert.equal(ending[0]!.why, "refused");
+  const words = endingWords({ name: "box-refext1", kindLabel: "Linux", backendLabel: "Fake farm" }, ending[0]!.endsAt, now, ending[0]!.why);
+  assert.match(words, /Fake farm refused to extend it\./);
+  assert.doesNotMatch(words, /does not let a machine live longer/);
+  assert.doesNotMatch(words, /Contact billing/);
+});
+
+test("box past unextendable end shows Lease ended and refuses commands without logging in", async () => {
+  let now = Date.parse("2030-01-01T18:13:00Z");
+  const provider = new FakePluginProvider({ now: () => now, describe: { maxMinutes: 60 }, useCertificates: false });
+  const { backend, ssh } = setup({ provider, now: () => now, scheduleUpkeep: false });
+  const guest = await backend.acquire(box("ended1"), null, acquireHooks().hooks, new AbortController().signal);
+  const endsAt = provider.machines.get(guest.ref)!.untilMs;
+  provider.nextExtendRefusal = "no more extensions";
+  now = endsAt - 10 * 60_000;
+  await backend.maintain();
+
+  now = endsAt + 2 * 60_000;
+  const details = await backend.guestDetails(guest);
+  assert.ok(details?.facts?.some((fact) => fact.label === "Lease ended" && fact.value === "19:13 UTC"));
+
+  const callsBefore = ssh.log().length;
+  const transports = await backend.transports(guest, "linux");
+  await assert.rejects(transports.command!.run("echo hi"), /The lease for box-ended1 ended at 19:13 UTC\./);
+  assert.equal(ssh.log().length, callsBefore);
+});
+
+test("certificate valid for 10 minutes with 60-second skew allowance passes on arrival and 8 minutes fails", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now, useCertificates: true, certLifeMs: 9 * 60_000 + 30_000 });
+  const { backend } = setup({ provider, now: () => now, scheduleUpkeep: false });
+  const guest = await backend.acquire(box("skewok1"), null, acquireHooks().hooks, new AbortController().signal);
+  assert.ok(guest.ref);
+
+  provider.certLifeMs = 8 * 60_000 + 50_000;
+  await assert.rejects(
+    backend.acquire(box("skewfail1"), null, acquireHooks().hooks, new AbortController().signal),
+    /9 minutes on arrival/,
+  );
 });

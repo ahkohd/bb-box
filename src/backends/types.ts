@@ -393,6 +393,7 @@ export interface Guest {
   /** Short facts shown in order by status and the panel, such as a desktop's display mode. Stored with the box. Never a secret. */
   readonly facts?: readonly GuestFact[];
   readonly endsAt?: number;
+  readonly endsWhy?: "limit" | "refused";
 }
 
 export interface GuestFact {
@@ -766,7 +767,7 @@ export interface Backend {
     kind: string,
     sizes: { readonly presets: Readonly<Record<"small" | "medium" | "large", MachineSize>>; readonly largest: MachineSize },
   ): readonly MappedPresetSize[] | null;
-  guestDetails?(guest: Guest, signal?: AbortSignal): Promise<Pick<Guest, "facts" | "endsAt"> | null>;
+  guestDetails?(guest: Guest, signal?: AbortSignal): Promise<Pick<Guest, "facts" | "endsAt" | "endsWhy"> | null>;
   unavailableReason?(): string | null;
 
   /**
@@ -1515,7 +1516,7 @@ export interface BackendContext {
    */
   kindsChanged?(): void;
   factsChanged?(): void;
-  guestEnding?(boxId: string, threadId: string, endsAt: number): void;
+  guestEnding?(boxId: string, threadId: string, endsAt: number, why?: "limit" | "refused"): void;
   readonly encoder?: EncoderAccess;
 }
 

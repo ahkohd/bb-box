@@ -922,7 +922,7 @@ function receivedWords(answer: TransferAnswer): string {
     `This thread now holds box ${box.name} (${box.kindLabel})${renamed}, transferred from ${agentHolderWords(answer.from)}.`,
     `Its disk, running processes and snapshots are as they were.`,
     ...(box.usersMachine ? FROM_THE_USERS_MACHINES : FROM_A_THREAD),
-    ...(box.guest?.endsAt === undefined ? [] : [endsAtWords(box, box.guest.endsAt)]),
+    ...(box.guest?.endsAt === undefined ? [] : [endsAtWords(box, box.guest.endsAt, box.guest.endsWhy)]),
   ].join(" ");
 }
 
@@ -1115,15 +1115,20 @@ function holdsSomething(box: BoxRecord, listed: ListedGuests): boolean {
 
 export const END_NOTICE_MS = 3600_000;
 
-function endsAtWords(box: Pick<BoxRecord, "backendLabel">, endsAt: number): string {
-  return `It ends at ${new Date(endsAt).toISOString().slice(0, 16).replace("T", " ")} UTC, as ${box.backendLabel} does not let a machine live longer.`;
+function endsAtWords(box: Pick<BoxRecord, "backendLabel">, endsAt: number, why?: "limit" | "refused"): string {
+  const reason = why === "refused" ? `${box.backendLabel} refused to extend it.` : `${box.backendLabel} does not let a machine live longer.`;
+  return `It ends at ${new Date(endsAt).toISOString().slice(0, 16).replace("T", " ")} UTC, as ${reason}`;
 }
 
-export function endingWords(box: Pick<BoxRecord, "name" | "kindLabel" | "backendLabel">, endsAt: number, now: number): string {
+export function endingWords(box: Pick<BoxRecord, "name" | "kindLabel" | "backendLabel">, endsAt: number, now: number, why?: "limit" | "refused"): string {
   const minutes = Math.max(1, Math.round((endsAt - now) / 60_000));
   const at = new Date(endsAt).toISOString().slice(11, 16);
+  const reason =
+    why === "refused"
+      ? `${box.backendLabel} refused to extend it.`
+      : `${box.backendLabel} does not let a machine live longer, and ${PRODUCT} cannot extend it.`;
   return [
-    `Box ${box.name} (${box.kindLabel}) ends at ${at} UTC, in ${minutes} minutes: ${box.backendLabel} does not let a machine live longer, and ${PRODUCT} cannot extend it.`,
+    `Box ${box.name} (${box.kindLabel}) ends at ${at} UTC, in ${minutes} minutes: ${reason}`,
     `Everything on it goes then, and work not pushed or copied out goes with it. box_copy copies files out of it, and box_acquire makes a new box.`,
   ].join(" ");
 }
@@ -1365,16 +1370,18 @@ function placed(box: BoxRecord, guest: Guest): Partial<BoxRecord> {
   return { guest, capabilities: slotCapabilities(box.capabilities) };
 }
 
-function refreshedGuestPatch(current: Guest, fresh: Pick<Guest, "facts" | "endsAt">): Partial<BoxRecord> {
+function refreshedGuestPatch(current: Guest, fresh: Pick<Guest, "facts" | "endsAt" | "endsWhy">): Partial<BoxRecord> {
   const factsChanged = fresh.facts !== undefined && JSON.stringify(current.facts ?? null) !== JSON.stringify(fresh.facts);
   const endsAtChanged = current.endsAt !== fresh.endsAt;
-  if (!factsChanged && !endsAtChanged) return {};
-  const { endsAt: _, ...withoutEndsAt } = current;
+  const endsWhyChanged = current.endsWhy !== fresh.endsWhy;
+  if (!factsChanged && !endsAtChanged && !endsWhyChanged) return {};
+  const { endsAt: _, endsWhy: __, ...withoutEnds } = current;
   return {
     guest: {
-      ...withoutEndsAt,
+      ...withoutEnds,
       ...(fresh.facts !== undefined ? { facts: fresh.facts } : {}),
       ...(fresh.endsAt !== undefined ? { endsAt: fresh.endsAt } : {}),
+      ...(fresh.endsWhy !== undefined ? { endsWhy: fresh.endsWhy } : {}),
     },
   };
 }
@@ -1853,7 +1860,12 @@ export class Boxes {
     const on = this.#deps.backends.on?.() ?? serving;
     const servingOn = serving.filter((backend) => on.includes(backend));
     const servingOff = serving.filter((backend) => !on.includes(backend));
-    return servingOn.length ? kindsOffWords(servingOn, servingOff, none) : backendsOffWords(servingOff, none);
+    const unavailable = servingOn.map((backend) => backend.unavailableReason?.() ?? null).filter((reason): reason is string => reason !== null);
+    const availableOn = servingOn.filter((backend) => !(backend.unavailableReason?.() ?? null));
+    if (servingOn.length && !availableOn.length && unavailable.length) {
+      return [...new Set(unavailable)].join(" ");
+    }
+    return availableOn.length ? kindsOffWords(availableOn, servingOff, none) : backendsOffWords(servingOff, none);
   }
 
   #askedDevice(name: string | undefined, kind: string, platform: DevicePlatform | null, offers: readonly OfferedKind[]): ModelName | null {
@@ -5543,7 +5555,7 @@ export class Boxes {
     return (await this.#read(box.threadId, box.id)) ?? box;
   }
 
-  async noteGuestEnding(threadId: string, boxId: string, endsAt: number): Promise<void> {
+  async noteGuestEnding(threadId: string, boxId: string, endsAt: number, why?: "limit" | "refused"): Promise<void> {
     const tell = this.#deps.tell;
     const found = await this.#read(threadId, boxId);
     if (!found || !found.guest || !ownedByThread(found.threadId)) return;
@@ -5552,8 +5564,12 @@ export class Boxes {
     const fresh = backend?.guestDetails ? await backend.guestDetails(found.guest).catch(() => null) : null;
     const updated = await this.update(found, (current) => {
       if (!current.guest || (current.state !== "ready" && current.state !== "stopped")) return {};
-      const details = fresh ?? { endsAt };
-      return refreshedGuestPatch(current.guest, { ...details, endsAt: details.endsAt ?? endsAt });
+      const details = fresh ?? { endsAt, ...(why ? { endsWhy: why } : {}) };
+      return refreshedGuestPatch(current.guest, {
+        ...details,
+        endsAt: details.endsAt ?? endsAt,
+        ...(details.endsWhy ?? why ? { endsWhy: details.endsWhy ?? why } : {}),
+      });
     });
     const box = updated ?? found;
     if (!tell || box.endToldAt) return;
@@ -5561,7 +5577,7 @@ export class Boxes {
     const targetEnd = box.guest?.endsAt ?? endsAt;
     if (targetEnd <= now) return;
     try {
-      await tell(box.threadId, endingWords(box, targetEnd, now));
+      await tell(box.threadId, endingWords(box, targetEnd, now, box.guest?.endsWhy ?? why));
       await this.update(box, () => ({ endToldAt: now }));
     } catch (error) {
       this.#deps.logError(`tell thread ${box.threadId} that box ${box.name} ends`, error);
@@ -5579,7 +5595,7 @@ export class Boxes {
       if (box.state !== "ready" && box.state !== "stopped") continue;
       if (endsAt <= now || endsAt - now > END_NOTICE_MS) continue;
       try {
-        await tell(box.threadId, endingWords(box, endsAt, now));
+        await tell(box.threadId, endingWords(box, endsAt, now, box.guest?.endsWhy));
         await this.update(box, () => ({ endToldAt: now }));
       } catch (error) {
         this.#deps.logError(`tell thread ${box.threadId} that box ${box.name} ends`, error);

@@ -228,6 +228,7 @@ export interface SshAccess {
   readonly certificate?: SshCertificate;
   readonly publicKeyOnly?: boolean;
   readonly connectTimeoutSeconds?: number;
+  readonly backoffKey?: string;
   /** A host to go through, such as a bastion or the Mac that runs a VM. */
   readonly jump?: SshAccess;
 }

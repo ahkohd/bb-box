@@ -1084,3 +1084,45 @@ test("IPv6 destination behind a jump host brackets %h in ProxyCommand", () => {
   assert.match(proxyOf("[2001:db8::10]"), / '-W' %h:%p /);
   assert.match(proxyOf("192.0.2.10"), / '-W' %h:%p /);
 });
+
+test("account-stage login refusal with empty stderr starts 60-second back-off and opens one connection", async () => {
+  const now = Date.parse("2030-01-01T00:00:00Z");
+  const backoff = new LoginBackoff(() => now);
+  const shareDir = tempDir("ssh-acct-share");
+  const dir = tempDir("ssh-acct-refusal");
+  const logFile = join(dir, "calls.log");
+  const binary = join(dir, "ssh");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(logFile)}, process.argv.slice(2).join(" ") + "\\n");
+process.exit(255);
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+  const ssh = new Ssh({ keyPath: "/k", binary, shareDir, loginBackoff: backoff, countAnyLoginFailure: true });
+  const target = {
+    ...at("192.0.2.20"),
+    backoffKey: "alloc-1",
+    jump: at("jump.example.com"),
+  };
+  const err = await ssh.run(target, "true").catch((thrown: unknown) => thrown);
+  assert.ok(err instanceof Error);
+  assert.match(err.message, /Login to jump\.example\.com was refused at 2030-01-01 00:00:00 UTC\. BB Box makes no login to it before 2030-01-01 00:01:00 UTC\./);
+  assert.equal(ssh.isLoginBackedOff(target), true);
+  assert.equal(readFileSync(logFile, "utf8").trim().split("\n").length, 1);
+  await ssh.dispose();
+});
+
+test("per-box login back-off isolates boxes behind the same jump host", () => {
+  const now = Date.parse("2030-01-01T00:00:00Z");
+  const backoff = new LoginBackoff(() => now);
+  const jump = at("jump.example.com");
+  const boxA = { ...at("192.0.2.21"), backoffKey: "vm-a:req-a", jump };
+  const boxB = { ...at("192.0.2.22"), backoffKey: "vm-b:req-b", jump };
+  backoff.recordRefusal(boxA, "");
+  assert.equal(backoff.check(boxA)?.host, "jump.example.com");
+  assert.equal(backoff.check(boxB), null);
+});

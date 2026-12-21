@@ -82,18 +82,25 @@ export function loginBackoffHostKey(host: string, port: number): string {
   return `${host}:${port}`;
 }
 
-export function refusedHostKey(access: SshAccess, stderr: string): string {
+function refusedHop(access: SshAccess, stderr: string): { readonly key: string; readonly host: string } {
   for (let hop: SshAccess | undefined = access.jump; hop; hop = hop.jump) {
     if (stderr.includes(`${hop.user}@${hop.host}`) || (stderr.includes(hop.host) && !stderr.includes(access.host))) {
-      return loginBackoffHostKey(hop.host, hop.port);
+      return { key: loginBackoffHostKey(hop.host, hop.port), host: hop.host };
     }
   }
-  return loginBackoffHostKey(access.host, access.port);
+  if (!stderr.trim() && access.jump) {
+    return { key: loginBackoffHostKey(access.jump.host, access.jump.port), host: access.jump.host };
+  }
+  return { key: loginBackoffHostKey(access.host, access.port), host: access.host };
+}
+
+export function refusedHostKey(access: SshAccess, stderr: string): string {
+  return refusedHop(access, stderr).key;
 }
 
 export class LoginBackoff {
   readonly #now: () => number;
-  readonly #hosts = new Map<string, { failures: number; at: number; until: number }>();
+  readonly #entries = new Map<string, { host: string; failures: number; at: number; until: number }>();
 
   constructor(now: () => number = Date.now) {
     this.#now = now;
@@ -101,20 +108,26 @@ export class LoginBackoff {
 
   check(access: SshAccess): { readonly host: string; readonly refusedAt: number; readonly until: number; readonly remainingMs: number } | null {
     const now = this.#now();
+    if (access.backoffKey) {
+      const entry = this.#entries.get(access.backoffKey);
+      if (entry && entry.until > now) return { host: entry.host, refusedAt: entry.at, until: entry.until, remainingMs: entry.until - now };
+      return null;
+    }
     for (let hop: SshAccess | undefined = access; hop; hop = hop.jump) {
-      const entry = this.#hosts.get(loginBackoffHostKey(hop.host, hop.port));
+      const entry = this.#entries.get(loginBackoffHostKey(hop.host, hop.port));
       if (entry && entry.until > now) return { host: hop.host, refusedAt: entry.at, until: entry.until, remainingMs: entry.until - now };
     }
     return null;
   }
 
   recordRefusal(access: SshAccess, stderr: string): number {
-    const key = refusedHostKey(access, stderr);
-    const prev = this.#hosts.get(key);
+    const hop = refusedHop(access, stderr);
+    const key = access.backoffKey ?? hop.key;
+    const prev = this.#entries.get(key);
     const failures = (prev?.failures ?? 0) + 1;
     const at = this.#now();
     const waitMs = Math.min(LOGIN_BACKOFF_MAX_MS, LOGIN_BACKOFF_INITIAL_MS * 2 ** (failures - 1));
-    this.#hosts.set(key, { failures, at, until: at + waitMs });
+    this.#entries.set(key, { host: hop.host, failures, at, until: at + waitMs });
     return waitMs;
   }
 
@@ -123,8 +136,12 @@ export class LoginBackoff {
   }
 
   reset(access: SshAccess): void {
+    if (access.backoffKey) {
+      this.#entries.delete(access.backoffKey);
+      return;
+    }
     for (let hop: SshAccess | undefined = access; hop; hop = hop.jump) {
-      this.#hosts.delete(loginBackoffHostKey(hop.host, hop.port));
+      this.#entries.delete(loginBackoffHostKey(hop.host, hop.port));
     }
   }
 }
@@ -167,6 +184,7 @@ export interface SshOptions {
   /** After a command's connection is lost, how long the box has to answer again before it counts as unreachable. */
   readonly lostWaitMs?: number;
   readonly loginBackoff?: LoginBackoff;
+  readonly countAnyLoginFailure?: boolean;
   readonly onConnected?: (access: SshAccess) => void;
 }
 
@@ -313,24 +331,29 @@ export class Ssh {
     return this.#options.loginBackoff?.check(access) != null;
   }
 
-  #loginBackoffError(access: SshAccess): SshError | null {
+  loginBackoffError(access: SshAccess): SshError | null {
     const blocked = this.#options.loginBackoff?.check(access);
     if (!blocked) return null;
     return new SshError(`Login to ${blocked.host} was refused at ${formatUtcTimestamp(blocked.refusedAt)}. BB Box makes no login to it before ${formatUtcTimestamp(blocked.until)}.`);
   }
 
   #throwIfLoginBackedOff(access: SshAccess): void {
-    const error = this.#loginBackoffError(access);
+    const error = this.loginBackoffError(access);
     if (error) throw error;
   }
 
-  #recordDirectResult(access: SshAccess, exitCode: number | null, stderr: string): void {
+  #shouldRecordLoginFailure(exitCode: number | null, stderr: string, preSession: boolean): boolean {
+    if (exitCode !== 255) return false;
+    return isLoginRefused(stderr) || (preSession && this.#options.countAnyLoginFailure === true);
+  }
+
+  #recordDirectResult(access: SshAccess, exitCode: number | null, stderr: string, preSession = false): void {
     if (exitCode === 0) {
       this.#options.loginBackoff?.recordSuccess(access);
       this.#options.onConnected?.(access);
       return;
     }
-    if (exitCode === 255 && isLoginRefused(stderr)) {
+    if (this.#shouldRecordLoginFailure(exitCode, stderr, preSession)) {
       this.#options.loginBackoff?.recordRefusal(access, stderr);
     }
   }
@@ -425,7 +448,7 @@ export class Ssh {
           }
         }
         const timer = setTimeout(() => child.kill("SIGKILL"), SHARE_START_TIMEOUT_MS);
-        const settle = (open: boolean) => {
+        const settle = (open: boolean, exitCode: number | null = null) => {
           clearTimeout(timer);
           if (backoff) {
             let stderr = "";
@@ -444,7 +467,7 @@ export class Ssh {
             if (open) {
               backoff.recordSuccess(access);
               this.#options.onConnected?.(access);
-            } else if (isLoginRefused(stderr)) {
+            } else if (this.#shouldRecordLoginFailure(exitCode, stderr, true)) {
               backoff.recordRefusal(access, stderr);
             }
           } else if (open) {
@@ -454,8 +477,8 @@ export class Ssh {
           shared.since = Date.now();
           resolve(open);
         };
-        child.on("error", () => settle(false));
-        child.on("exit", (code) => settle(code === 0));
+        child.on("error", () => settle(false, null));
+        child.on("exit", (code) => settle(code === 0, code));
       }),
     };
     return shared;
@@ -583,7 +606,7 @@ export class Ssh {
     this.#throwIfLoginBackedOff(access);
     const onExit =
       this.#options.loginBackoff || this.#options.onConnected
-        ? (code: number | null, stderr: string) => this.#recordDirectResult(access, code, stderr)
+        ? (code: number | null, stderr: string) => this.#recordDirectResult(access, code, stderr, true)
         : undefined;
     return { type: "command", argv: [this.binary, ...this.args(access, command)], ...(onExit ? { onExit } : {}) };
   }
@@ -592,7 +615,7 @@ export class Ssh {
     this.#throwIfLoginBackedOff(access);
     const onExit =
       this.#options.loginBackoff || this.#options.onConnected
-        ? (code: number | null, stderr: string) => this.#recordDirectResult(access, code, stderr)
+        ? (code: number | null, stderr: string) => this.#recordDirectResult(access, code, stderr, true)
         : undefined;
     return {
       type: "command",
@@ -617,7 +640,7 @@ export class Ssh {
     if (typeof command !== "string") throw new SshError(`The command could not start: ${command.stderr.trim() || `exit ${command.exitCode}`}`);
     const onExit =
       this.#options.loginBackoff || this.#options.onConnected
-        ? (code: number | null, stderr: string) => this.#recordDirectResult(access, code, stderr)
+        ? (code: number | null, stderr: string) => this.#recordDirectResult(access, code, stderr, true)
         : undefined;
     return openRoute({ type: "command", argv: [this.binary, ...this.args(access, command)], ...(onExit ? { onExit } : {}) }, signal);
   }
@@ -740,7 +763,7 @@ export class Ssh {
   async probe(access: SshAccess, signal?: AbortSignal, os?: GuestOs): Promise<boolean> {
     if (this.isLoginBackedOff(access)) return false;
     const result = await this.#line(access, os).run(PROBE, { timeoutMs: 5_000, signal });
-    this.#recordDirectResult(access, result.exitCode, result.stderr);
+    this.#recordDirectResult(access, result.exitCode, result.stderr, true);
     return result.exitCode === 0;
   }
 
@@ -879,8 +902,13 @@ export class SshTransport implements CommandTransport {
   async #reachable(exitCode: number | null, signal?: AbortSignal, access?: SshAccess): Promise<void> {
     if (exitCode !== 255) return;
     const current = access ?? (await this.#resolve(signal));
-    if (this.#ssh.isLoginBackedOff(current)) throw this.#unreachable();
-    if (!(await this.#answersAgain(signal))) throw this.#unreachable();
+    const backoff = this.#ssh.loginBackoffError(current);
+    if (backoff) throw new TransportError("unreachable", backoff.message);
+    if (!(await this.#answersAgain(signal))) {
+      const afterProbe = this.#ssh.loginBackoffError(current);
+      if (afterProbe) throw new TransportError("unreachable", afterProbe.message);
+      throw this.#unreachable();
+    }
   }
 
   /**

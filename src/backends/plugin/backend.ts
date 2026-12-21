@@ -12,7 +12,7 @@ import {
   certificateNeedsRenewal,
   knownHostsEntries,
 } from "../../transports/ssh.ts";
-import type { ByteChannel, CommandTransport, FileSize, GuestOs, Route, RunOptions, RunResult, SshAccess, StreamOptions, Terminal, TerminalSize } from "../../transports/types.ts";
+import { TransportError, type ByteChannel, type CommandTransport, type FileSize, type GuestOs, type Route, type RunOptions, type RunResult, type SshAccess, type StreamOptions, type Terminal, type TerminalSize } from "../../transports/types.ts";
 import {
   MAC_CUA_SOCKET,
   MAC_TAILSCALE,
@@ -83,7 +83,9 @@ export const DEFAULT_POLL_INTERVAL_MS = 5_000;
 export const MAX_POLL_INTERVAL_MS = 30_000;
 export const MIN_LEASE_MINUTES = MIN_PROVIDER_LEASE_MINUTES;
 export const DEFAULT_LEASE_MINUTES = 60;
+export const CERT_VALIDITY_SKEW_MS = 60_000;
 export const MIN_CERTIFICATE_VALIDITY_MS = 10 * 60_000;
+export const MIN_CERTIFICATE_VALIDITY_ON_ARRIVAL_MS = MIN_CERTIFICATE_VALIDITY_MS - CERT_VALIDITY_SKEW_MS;
 export const DEFAULT_EXTEND_LEAD_MS = 15 * 60_000;
 export const PLUGIN_SSH_CONNECT_TIMEOUT_SECONDS = 15;
 export const MAX_ACQUIRE_REASON_LENGTH = 200;
@@ -172,6 +174,7 @@ interface StoredPluginRecord {
   readonly certIssuedAt: number | null;
   readonly leaseDurationMs?: number | null;
   readonly extendRefused?: boolean;
+  readonly extendRefusedWhy?: "limit" | "refused";
 }
 
 export interface PluginBackendOptions {
@@ -309,11 +312,15 @@ function assertCertificateValidity(machine: PluginMachine, nowMs: number, path: 
   const certUntil = Date.parse(cert.until);
   const machineUntil = Date.parse(machine.until);
   const runsToUntil = Number.isFinite(machineUntil) && Number.isFinite(certUntil) && certUntil === machineUntil;
-  if (!Number.isFinite(certUntil) || (!runsToUntil && certUntil - nowMs < MIN_CERTIFICATE_VALIDITY_MS)) {
+  if (!Number.isFinite(certUntil) || (!runsToUntil && certUntil - nowMs < MIN_CERTIFICATE_VALIDITY_ON_ARRIVAL_MS)) {
     throw new PluginContractError(
-      `Invalid provider response at ${path}.ssh.certificate.until: certificate must be valid for at least 10 minutes or until machine.until.`,
+      `Invalid provider response at ${path}.ssh.certificate.until: certificate must be valid for at least 10 minutes (9 minutes on arrival) or until machine.until.`,
     );
   }
+}
+
+function stripTrailingPeriod(text: string): string {
+  return text.replace(/\.+$/, "");
 }
 
 function certificateRunsToUntil(record: StoredPluginRecord | null): boolean {
@@ -325,20 +332,29 @@ function certificateRunsToUntil(record: StoredPluginRecord | null): boolean {
   return Number.isFinite(certMs) && Number.isFinite(machineMs) && certMs >= machineMs;
 }
 
-function switchingCommandTransport(allocation: AllocationAccess, os: GuestOs): CommandTransport & { answers(signal?: AbortSignal): Promise<boolean> } {
+function switchingCommandTransport(
+  allocation: AllocationAccess,
+  os: GuestOs,
+  checkUsable?: () => Promise<string | null>,
+): CommandTransport & { answers(signal?: AbortSignal): Promise<boolean> } {
+  const guard = async <T>(run: () => Promise<T>): Promise<T> => {
+    const blocked = checkUsable ? await checkUsable() : null;
+    if (blocked) throw new TransportError("unreachable", blocked);
+    return run();
+  };
   const current = () => new SshTransport(allocation.ssh, (signal) => allocation.renewing.resolve(signal), os);
   return {
-    probe: (signal) => current().probe(signal),
-    answers: (signal) => current().answers(signal),
-    run: (script, options) => current().run(script, options),
-    stream: (script, options) => current().stream(script, options),
-    writeFile: (path, data, options) => current().writeFile(path, data, options),
-    readFile: (path, options) => current().readFile(path, options),
-    writeFileSummed: (path, data, options) => current().writeFileSummed(path, data, options),
-    readFileSummed: (path, options) => current().readFileSummed(path, options),
-    route: (port, signal) => current().route(port, signal),
-    spawn: (script, signal) => current().spawn(script, signal),
-    terminal: (size, signal) => current().terminal(size, signal),
+    probe: async (signal) => ((checkUsable ? await checkUsable() : null) ? false : current().probe(signal)),
+    answers: async (signal) => ((checkUsable ? await checkUsable() : null) ? false : current().answers(signal)),
+    run: (script, options) => guard(() => current().run(script, options)),
+    stream: (script, options) => guard(() => current().stream(script, options)),
+    writeFile: (path, data, options) => guard(() => current().writeFile(path, data, options)),
+    readFile: (path, options) => guard(() => current().readFile(path, options)),
+    writeFileSummed: (path, data, options) => guard(() => current().writeFileSummed(path, data, options)),
+    readFileSummed: (path, options) => guard(() => current().readFileSummed(path, options)),
+    route: (port, signal) => guard(() => current().route(port, signal)),
+    spawn: (script, signal) => guard(() => current().spawn(script, signal)),
+    terminal: (size, signal) => guard(() => current().terminal(size, signal)),
   };
 }
 
@@ -1072,16 +1088,39 @@ export class PluginBackend implements Backend {
     }
   }
 
-  #guestDetailsOf(record: StoredPluginRecord, machine: PluginMachine): Pick<Guest, "facts" | "endsAt"> {
+  #guestDetailsOf(record: StoredPluginRecord, machine: PluginMachine): Pick<Guest, "facts" | "endsAt" | "endsWhy"> {
     const endsAt = Date.parse(machine.until);
+    const ended = record.extendRefused === true && Number.isFinite(endsAt) && endsAt <= this.#now();
     const facts: GuestFact[] = [
       { label: "Provider machine", value: machine.name },
-      ...(Number.isFinite(endsAt) ? [{ label: "Lease ends", value: formatClockUtc(endsAt) }] : []),
+      ...(Number.isFinite(endsAt) ? [{ label: ended ? "Lease ended" : "Lease ends", value: formatClockUtc(endsAt) }] : []),
     ];
     return {
       facts,
-      ...(record.extendRefused && Number.isFinite(endsAt) ? { endsAt } : {}),
+      ...(record.extendRefused && Number.isFinite(endsAt) ? { endsAt, endsWhy: record.extendRefusedWhy ?? "limit" } : {}),
     };
+  }
+
+  #unusableReason(record: StoredPluginRecord | null): string | null {
+    if (!record?.machine) return null;
+    const now = this.#now();
+    const leaseUntil = Date.parse(record.machine.until);
+    if (record.extendRefused && Number.isFinite(leaseUntil) && leaseUntil <= now) {
+      return `The lease for ${record.name} ended at ${formatClockUtc(leaseUntil)}.`;
+    }
+    const cert = record.machine.ssh.certificate;
+    if (cert) {
+      const certUntil = Date.parse(cert.until);
+      if (Number.isFinite(certUntil) && certUntil <= now && !this.#canRenewCertificate(record.requestId)) {
+        return `The certificate for ${record.name} expired at ${formatClockUtc(certUntil)}.`;
+      }
+    }
+    return null;
+  }
+
+  async #checkUsableByRequest(requestId: string): Promise<string | null> {
+    const record = await this.#readRecord(requestId);
+    return this.#unusableReason(record);
   }
 
   #guestFromMachine(record: StoredPluginRecord, machine: PluginMachine): Guest {
@@ -1097,7 +1136,7 @@ export class PluginBackend implements Backend {
     };
   }
 
-  async guestDetails(guest: Guest): Promise<Pick<Guest, "facts" | "endsAt"> | null> {
+  async guestDetails(guest: Guest): Promise<Pick<Guest, "facts" | "endsAt" | "endsWhy"> | null> {
     if (this.#belongsToOtherInstall(guest)) return null;
     const requestId = typeof guest.data?.requestId === "string" ? guest.data.requestId : null;
     const record = await this.#findRecordByRefOrRequest(guest.ref, requestId);
@@ -1189,7 +1228,9 @@ export class PluginBackend implements Backend {
                 size: record.size,
                 sizeName: record.sizeName,
                 data: { box: record.boxId, requestId: record.requestId, install: this.#context.installId },
-                ...(record.extendRefused && Number.isFinite(Date.parse(listed.until)) ? { endsAt: Date.parse(listed.until) } : {}),
+                ...(record.extendRefused && Number.isFinite(Date.parse(listed.until))
+                  ? { endsAt: Date.parse(listed.until), endsWhy: record.extendRefusedWhy ?? "limit" }
+                  : {}),
               };
           result.push({
             ...guest,
@@ -1314,9 +1355,9 @@ export class PluginBackend implements Backend {
         const extended = await this.#call(PLUGIN_RPC_METHODS.extend, { ref: listed.ref, minutes: extendMinutes }, parseExtend, signal);
         if ("refused" in extended) {
           this.#context.log?.(`${this.label} refused to extend ${listed.ref}: ${extended.refused}`);
-          currentRecord = { ...currentRecord, extendRefused: true };
+          currentRecord = { ...currentRecord, extendRefused: true, extendRefusedWhy: "refused" };
           await this.#saveRecord(currentRecord);
-          if (Number.isFinite(untilMs)) this.#context.guestEnding?.(currentRecord.boxId, currentRecord.threadId, untilMs);
+          if (Number.isFinite(untilMs)) this.#context.guestEnding?.(currentRecord.boxId, currentRecord.threadId, untilMs, "refused");
           this.#context.factsChanged?.();
         } else if (currentRecord.machine) {
           const nextUntilMs = Date.parse(extended.until);
@@ -1326,11 +1367,12 @@ export class PluginBackend implements Backend {
             machine: { ...currentRecord.machine, until: extended.until },
             leaseDurationMs: Number.isFinite(nextUntilMs) && nextUntilMs > now ? nextUntilMs - now : extendMinutes * 60_000,
             extendRefused: reachedMax,
+            ...(reachedMax ? { extendRefusedWhy: "limit" as const } : {}),
           };
           await this.#saveRecord(currentRecord);
           if (reachedMax && Number.isFinite(nextUntilMs)) {
             this.#context.log?.(`${this.label} lease for ${listed.ref} reached its maximum at ${extended.until}.`);
-            this.#context.guestEnding?.(currentRecord.boxId, currentRecord.threadId, nextUntilMs);
+            this.#context.guestEnding?.(currentRecord.boxId, currentRecord.threadId, nextUntilMs, "limit");
           } else {
             this.#certUnrenewable.delete(currentRecord.requestId);
           }
@@ -1484,17 +1526,21 @@ export class PluginBackend implements Backend {
     if (!record?.machine || record.ref !== guest.ref) throw new BackendError("gone", this.goneReason);
     const allocation = await this.#allocationFor(record, record.machine);
     const os = osOf(record.kind);
-    const command = switchingCommandTransport(allocation, os);
+    const command = switchingCommandTransport(allocation, os, () => this.#checkUsableByRequest(record.requestId));
     const displays =
       kind === "macos-desktop"
         ? [
             {
               ...MAC_VIDEO,
               label: "Desktop, as video",
-              open: async (signal?: AbortSignal) => ({
-                route: allocation.ssh.commandRoute(await allocation.renewing.resolve(signal), macStreamCommand()),
-                auth: { type: "none" as const },
-              }),
+              open: async (signal?: AbortSignal) => {
+                const blocked = await this.#checkUsableByRequest(record.requestId);
+                if (blocked) throw new BackendError("gone", blocked);
+                return {
+                  route: allocation.ssh.commandRoute(await allocation.renewing.resolve(signal), macStreamCommand()),
+                  auth: { type: "none" as const },
+                };
+              },
             },
           ]
         : [];
@@ -1677,7 +1723,7 @@ export class PluginBackend implements Backend {
     };
   }
 
-  async #buildSshAccess(machine: PluginMachine): Promise<SshAccess> {
+  async #buildSshAccess(machine: PluginMachine, requestId: string | null = null): Promise<SshAccess> {
     const certPath = machine.ssh.certificate ? await this.#keyFile.certificate(machine.ssh.certificate.text) : undefined;
     const targetLines = knownHostsEntries(machine.ssh);
     const jump = machine.ssh.jump;
@@ -1729,6 +1775,7 @@ export class PluginBackend implements Backend {
       knownHostsPath,
       publicKeyOnly: true,
       connectTimeoutSeconds: this.#connectTimeoutSeconds,
+      backoffKey: allocationKey(machine.ref, requestId),
       ...(certPath ? { certificatePath: certPath } : {}),
       ...(machine.ssh.certificate ? { certificate: { text: machine.ssh.certificate.text, until: Date.parse(machine.ssh.certificate.until) } } : {}),
       ...(jumpAccess ? { jump: jumpAccess } : {}),
@@ -1800,7 +1847,7 @@ export class PluginBackend implements Backend {
     const key = allocationKey(machine.ref, record.requestId);
     const existing = this.#allocations.get(key);
     if (existing) return existing;
-    const access = await this.#buildSshAccess(machine);
+    const access = await this.#buildSshAccess(machine, record.requestId);
     const until = machine.ssh.certificate ? Date.parse(machine.ssh.certificate.until) : null;
     const issuedAt = record.certIssuedAt ?? this.#now();
     const keyType = record.keyType ?? "ssh-ed25519";
@@ -1879,7 +1926,7 @@ export class PluginBackend implements Backend {
     if (updatedRecord) {
       await this.#saveRecord(updatedRecord);
     }
-    const access = await this.#buildSshAccess(answer.machine);
+    const access = await this.#buildSshAccess(answer.machine, record?.requestId ?? requestId);
     this.#loginBackoff.reset(access);
     const key = allocationKey(ref, record?.requestId ?? requestId);
     const existing = this.#allocations.get(key);
@@ -1902,7 +1949,7 @@ export class PluginBackend implements Backend {
 
   async #transportFor(record: StoredPluginRecord, machine: PluginMachine): Promise<CommandTransport> {
     const allocation = await this.#allocationFor(record, machine);
-    return switchingCommandTransport(allocation, osOf(record.kind));
+    return switchingCommandTransport(allocation, osOf(record.kind), () => this.#checkUsableByRequest(record.requestId));
   }
 
   async #waitForSsh(command: CommandTransport, ref: string, deadline: number, signal?: AbortSignal): Promise<void> {
@@ -1915,7 +1962,7 @@ export class PluginBackend implements Backend {
       });
       await this.#syncJumpTofu();
       if (result.exitCode === 0) return;
-      last = result.stderr.trim();
+      last = stripTrailingPeriod(result.stderr.trim());
       await this.#sleep(SSH_POLL_MS, signal);
     }
     throw new Error(`${this.label} machine ${ref} did not answer SSH in time${last ? `: ${last}` : ""}.`);
@@ -1979,6 +2026,7 @@ export class PluginBackend implements Backend {
           binary: this.#options.sshBinary,
           shareDir,
           loginBackoff: this.#loginBackoff,
+          countAnyLoginFailure: true,
           onConnected: () => {
             void this.#syncJumpTofu();
           },
