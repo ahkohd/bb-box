@@ -313,12 +313,12 @@ test("acquires a box as a container labelled from its first write, claimed befor
   const name = containerName(box.boxId);
   const seen = hooks(() => seen.events.push(fake.containers().includes(name) ? "made" : "not made"));
   const guest = await backend.acquire(box, null, seen.hooks, signal());
+  const container = fake.inspect(name);
   assert.deepEqual(seen.events, ["claim", "not made", "starting", "claim", "made"]);
   assert.deepEqual(seen.claimed[0], { ref: name, host: "fake-docker", address: null, size: null, data: { box: box.boxId } });
-  assert.deepEqual(guest, { ref: name, host: "fake-docker", address: null, size: SMALL, data: { box: box.boxId } });
+  assert.deepEqual(guest, { ref: name, host: "fake-docker", address: null, size: SMALL, data: { box: box.boxId, containerId: container.Id } });
   assert.deepEqual(Object.keys(seen.timings), ["place", "network", "create", "start", "ready"]);
 
-  const container = fake.inspect(name);
   const imageLabels = new Set(["bbbox.image-version", "bbbox.fork-hold", "bbbox.image-record"]);
   const setByBbBox = Object.fromEntries(Object.entries(container.Config.Labels).filter(([key]) => !imageLabels.has(key)));
   assert.deepEqual(setByBbBox, {
