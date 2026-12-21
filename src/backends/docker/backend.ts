@@ -197,6 +197,12 @@ function sameDaemon(record: DockerDaemonIdentity | undefined, info: DockerInfo):
 const GPU_FACT = "GPU";
 const GPU_CHECK_FACT = "GPU check";
 const CARDS_FACT = "Cards";
+interface CardProbeRun {
+  readonly done: Promise<void>;
+  readonly controller: AbortController;
+  waiters: number;
+}
+
 const TITLE_WAIT_MS = 2_000;
 const SNAPSHOT_DOCTOR_BASE_CALLS = 4;
 const SNAPSHOT_FACTS_DOCKER_CALLS = 6;
@@ -665,7 +671,7 @@ export class DockerBackend implements Backend {
   #daemonCpus: CpuList | null = null;
   #lxcfs: { readonly at: number; readonly on: LxcfsOnHost | null } | null = null;
   #reading: { readonly at: number; readonly probed: readonly ProbedCard[] | null; readonly unread: string | null } | null = null;
-  #probing: Promise<void> | null = null;
+  #probing: CardProbeRun | null = null;
   #lastProbed: readonly ProbedCard[] | null = null;
 
   readonly #snapshots: DockerSnapshotEngine;
@@ -974,30 +980,47 @@ export class DockerBackend implements Backend {
     await Promise.all(keys.map((key) => this.#storageOfEveryBackend.delete(key).catch(() => undefined)));
   }
 
-  #readCards(info: DockerInfo, signal?: AbortSignal): Promise<void> {
-    this.#probing ??= (async () => {
-      const at = this.#now();
-      const image = this.#probeImage();
-      if (!image) {
-        this.#reading = { at, probed: null, unread: "no box image is on the host to read them from" };
-        return;
+  async #readCards(info: DockerInfo, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    let run = this.#probing;
+    if (!run) {
+      const controller = new AbortController();
+      const started: CardProbeRun = {
+        controller,
+        waiters: 0,
+        done: (async () => {
+          const at = this.#now();
+          const image = this.#probeImage();
+          if (!image) {
+            this.#reading = { at, probed: null, unread: "no box image is on the host to read them from" };
+            return;
+          }
+          const devices = info.allGpus ? [ALL_CARDS_DEVICE] : info.gpus;
+          const result = await this.#cli
+            .run(["container", "run", "--rm", "--pull", "never", "--network", "none", ...devices.flatMap((device) => ["--device", device]), image, "sh", "-c", PROBE_SCRIPT], { timeoutMs: 30_000, signal: controller.signal })
+            .catch((error: unknown) => (controller.signal.aborted ? null : { exitCode: null, stdout: "", stderr: message(error), timedOut: false }));
+          if (!result || controller.signal.aborted) return;
+          const probed = result.exitCode === 0 ? parseProbe(result.stdout) : [];
+          const said = `${result.stderr}`.trim().split("\n").at(-1) || `exit code ${result.exitCode ?? "none"}`;
+          this.#reading = probed.length ? { at, probed, unread: null } : { at, probed: null, unread: `nvidia-smi in a container given the cards answered ${result.exitCode === 0 ? "with no card" : said}` };
+          if (probed.length) this.#lastProbed = probed;
+        })().finally(() => {
+          if (this.#probing === started) this.#probing = null;
+        }),
+      };
+      this.#probing = started;
+      run = started;
+    }
+    run.waiters++;
+    try {
+      await abortable(run.done, signal);
+    } finally {
+      run.waiters--;
+      if (run.waiters === 0 && signal?.aborted) {
+        run.controller.abort(signal.reason);
+        if (this.#probing === run) this.#probing = null;
       }
-      const devices = info.allGpus ? [ALL_CARDS_DEVICE] : info.gpus;
-      const result = await this.#cli
-        .run(["container", "run", "--rm", "--pull", "never", "--network", "none", ...devices.flatMap((device) => ["--device", device]), image, "sh", "-c", PROBE_SCRIPT], { timeoutMs: 30_000, signal })
-        .catch((error: unknown) => {
-          if (signal?.aborted) throw error;
-          return { exitCode: null, stdout: "", stderr: message(error), timedOut: false };
-        });
-      signal?.throwIfAborted();
-      const probed = result.exitCode === 0 ? parseProbe(result.stdout) : [];
-      const said = `${result.stderr}`.trim().split("\n").at(-1) || `exit code ${result.exitCode ?? "none"}`;
-      this.#reading = probed.length ? { at, probed, unread: null } : { at, probed: null, unread: `nvidia-smi in a container given the cards answered ${result.exitCode === 0 ? "with no card" : said}` };
-      if (probed.length) this.#lastProbed = probed;
-    })().finally(() => {
-      this.#probing = null;
-    });
-    return this.#probing;
+    }
   }
 
   async #cardsOn(info: DockerInfo, signal?: AbortSignal, freshMs = READING_FRESH_MS): Promise<CardsOnHost> {

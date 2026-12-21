@@ -686,7 +686,7 @@ function controlledDoctorCli(
         const name = nameAt >= 0 ? args[nameAt + 1] : null;
         const shouldHang = Boolean(name && mode === options.hangMode && (!options.hangImage || image === options.hangImage));
         if (shouldHang && name) {
-          if (options.hangImage) fake.set({ sandboxHangMode: options.hangMode });
+          fake.set({ sandboxHangMode: options.hangMode });
           const controller = new AbortController();
           const combined = processGuardOptions.signal
             ? AbortSignal.any([processGuardOptions.signal, controller.signal])
@@ -1082,6 +1082,7 @@ test("boundedDoctor accounts for snapshot space calls when a box exists on a slo
   const { cli, probes, timedOutIds } = controlledDoctorCli(fake, {
     advance: (ms) => clock.advance(ms),
     hangMode: "box",
+    hangImage: "bbbox/linux:1",
     stepMs: (args) => {
       if (args[0] === "image" && args[1] === "inspect" && !passedNetworkInspect) return 1_250;
       if (args[0] === "network" && args[1] === "inspect") {
@@ -1420,6 +1421,196 @@ test("an in-flight GPU probe aborted at doctor's deadline reports docker.gpus sk
 
   const healthy = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, undefined, clock);
   assert.equal(healthy.checks.find((entry) => entry.id === "docker.gpus")?.status, "ok", JSON.stringify(healthy.checks));
+});
+
+test("doctor's GPU timeout does not fail a concurrent box acquire sharing the card reading", async () => {
+  const cardId = "11111111-1111-1111-1111-111111111111";
+  const gpuDevice = `nvidia.com/gpu=GPU-${cardId}`;
+  const { fake } = setup({
+    gpus: [gpuDevice],
+    cards: [{ index: 0, uuid: cardId, name: "RTX", totalMiB: 24576, freeMiB: 20000, device: gpuDevice }],
+  });
+  const clock = createTestClock();
+  const start = clock.now();
+  const deadline = start + 30_000;
+  let markGpuProbeStarted!: () => void;
+  const gpuProbeStarted = new Promise<void>((resolve) => {
+    markGpuProbeStarted = resolve;
+  });
+  let releaseGpuProbe!: () => void;
+  const gpuProbeGate = new Promise<void>((resolve) => {
+    releaseGpuProbe = resolve;
+  });
+  let infoDoneCount = 0;
+  let containerLsDoneCount = 0;
+  let markAcquireStateDone!: () => void;
+  const acquireStateDone = new Promise<void>((resolve) => {
+    markAcquireStateDone = resolve;
+  });
+  let gpuProbeAborted = false;
+
+  class SharedGpuProbeCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      const guarded = { ...runOptions, timeoutMs: Math.max(runOptions.timeoutMs ?? 0, TEST_PROCESS_GUARD_MS) };
+      const isGpuProbe = args[0] === "container" && args[1] === "run" && args.includes("--device") && args.some((arg) => arg.includes("nvidia-smi"));
+      if (isGpuProbe) {
+        markGpuProbeStarted();
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => {
+            gpuProbeAborted = true;
+            reject(runOptions.signal?.reason);
+          };
+          if (runOptions.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          runOptions.signal?.addEventListener("abort", onAbort, { once: true });
+          gpuProbeGate.then(() => {
+            runOptions.signal?.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
+      }
+      const result = await super.run(args, guarded);
+      if (args[0] === "info") infoDoneCount++;
+      if (args[0] === "container" && args[1] === "ls") containerLsDoneCount++;
+      if (infoDoneCount >= 2 && containerLsDoneCount >= 2) markAcquireStateDone();
+      if (args[0] === "network" && args[1] === "inspect") {
+        clock.advanceTo(start + 27_000);
+      } else {
+        clock.advance(50);
+      }
+      return result;
+    }
+  }
+
+  const backend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, gpus: true }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: new SharedGpuProbeCli(null, fake.binary), readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+
+  const doctorPromise = boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, undefined, clock);
+  await gpuProbeStarted;
+
+  const acquireController = new AbortController();
+  const acquirePromise = backend.acquire(
+    { ...BOX, size: { ...BOX.size, gpu: "shared" } },
+    null,
+    hooks,
+    acquireController.signal,
+  );
+  await acquireStateDone;
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+
+  clock.advanceTo(deadline);
+  const report = await doctorPromise;
+  assert.doesNotMatch(JSON.stringify(report.checks), /The checks took longer than 30 s\./);
+  assert.equal(report.checks.find((entry) => entry.id === "docker.gpus")?.status, "skipped");
+  assert.equal(report.checks.find((entry) => entry.id === "docker.snapshots")?.status, "skipped");
+  assert.equal(acquireController.signal.aborted, false);
+  assert.equal(gpuProbeAborted, false);
+
+  releaseGpuProbe();
+  const guest = await acquirePromise;
+  assert.equal(acquireController.signal.aborted, false);
+  assert.equal(guest.claim?.part, "shared");
+  assert.ok(fake.inspect(guest.ref).HostConfig.Devices.includes(gpuDevice));
+});
+
+test("doctor joining an unsignalled GPU reading still stops at its own deadline without aborting the first caller", async () => {
+  const cardId = "11111111-1111-1111-1111-111111111111";
+  const gpuDevice = `nvidia.com/gpu=GPU-${cardId}`;
+  const { fake } = setup({
+    gpus: [gpuDevice],
+    cards: [{ index: 0, uuid: cardId, name: "RTX", totalMiB: 24576, freeMiB: 20000, device: gpuDevice }],
+  });
+  const clock = createTestClock();
+  const start = clock.now();
+  const deadline = start + 30_000;
+  let markGpuProbeStarted!: () => void;
+  const gpuProbeStarted = new Promise<void>((resolve) => {
+    markGpuProbeStarted = resolve;
+  });
+  let releaseGpuProbe!: () => void;
+  const gpuProbeGate = new Promise<void>((resolve) => {
+    releaseGpuProbe = resolve;
+  });
+  let markNetworkDone!: () => void;
+  const networkDone = new Promise<void>((resolve) => {
+    markNetworkDone = resolve;
+  });
+  let gpuProbeAborted = false;
+
+  class ReverseOrderGpuCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      const guarded = { ...runOptions, timeoutMs: Math.max(runOptions.timeoutMs ?? 0, TEST_PROCESS_GUARD_MS) };
+      const isGpuProbe = args[0] === "container" && args[1] === "run" && args.includes("--device") && args.some((arg) => arg.includes("nvidia-smi"));
+      if (isGpuProbe) {
+        markGpuProbeStarted();
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => {
+            gpuProbeAborted = true;
+            reject(runOptions.signal?.reason);
+          };
+          if (runOptions.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          runOptions.signal?.addEventListener("abort", onAbort, { once: true });
+          gpuProbeGate.then(() => {
+            runOptions.signal?.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
+      }
+      const result = await super.run(args, guarded);
+      if (args[0] === "network" && args[1] === "inspect") {
+        clock.advanceTo(start + 27_000);
+        markNetworkDone();
+      } else {
+        clock.advance(50);
+      }
+      return result;
+    }
+  }
+
+  const backend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, gpus: true }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: new ReverseOrderGpuCli(null, fake.binary), readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+
+  const roomPromise = backend.gpuRoom("linux");
+  await gpuProbeStarted;
+
+  let doctorSettled = false;
+  let doctorDeadline = deadline;
+  const doctorPromise = boundedDoctor((bounded, deadlineMs) => {
+    doctorDeadline = deadlineMs;
+    return backend.doctor(bounded, deadlineMs);
+  }, 30_000, undefined, clock)
+    .then((report) => {
+      doctorSettled = true;
+      return report;
+    });
+  await networkDone;
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+
+  clock.advanceTo(doctorDeadline);
+  setImmediate(() => {
+    if (!doctorSettled) clock.advance(1_100);
+  });
+  const report = await doctorPromise;
+  assert.doesNotMatch(JSON.stringify(report.checks), /The checks took longer than 30 s\./);
+  assert.equal(report.checks.find((entry) => entry.id === "docker.gpus")?.status, "skipped");
+  assert.equal(report.checks.find((entry) => entry.id === "docker.snapshots")?.status, "skipped");
+  assert.equal(gpuProbeAborted, false);
+
+  releaseGpuProbe();
+  const room = await roomPromise;
+  assert.equal(room.withheld, null);
+  assert.equal(room.cards?.length, 1);
 });
 
 test("a mixed required probe result reports both policy failure and timeout causes with both fixes", async () => {
