@@ -1065,6 +1065,136 @@ test("boundedDoctor marks later checks skipped with a reason before the outer ti
   assert.match(gpus.detail, /time limit/i);
 });
 
+test("boundedDoctor accounts for snapshot space calls when a box exists on a slow GPU host", async () => {
+  const cardId = "11111111-1111-1111-1111-111111111111";
+  const gpuDevice = `nvidia.com/gpu=GPU-${cardId}`;
+  const { fake, fields, path } = setup({
+    gpus: [gpuDevice],
+    cards: [{ index: 0, uuid: cardId, name: "RTX", totalMiB: 24576, freeMiB: 20000, device: gpuDevice }],
+  });
+  await new DockerBackend(dockerConfig(fields), testContext(), { binary: fake.binary, readyTimeoutMs: 2_000 })
+    .acquire(BOX, null, hooks, signal());
+
+  const clock = createTestClock();
+  const start = clock.now();
+  const deadline = start + 30_000;
+  let passedNetworkInspect = false;
+  const { cli } = controlledDoctorCli(fake, {
+    advance: (ms) => clock.advance(ms),
+    hangMode: "box",
+    stepMs: (args) => {
+      if (args[0] === "image" && args[1] === "inspect" && !passedNetworkInspect) return 1_250;
+      if (args[0] === "network" && args[1] === "inspect") {
+        passedNetworkInspect = true;
+        clock.advanceTo(start + 12_000 - 1_250);
+        return 1_250;
+      }
+      if (passedNetworkInspect) return 1_250;
+      return 50;
+    },
+  });
+  const backend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, gpus: true, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  const outer = new AbortController();
+  const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, outer.signal, clock);
+  assert.ok(clock.now() < deadline, `expected doctor to finish before ${deadline}, finished at ${clock.now()}`);
+  assert.doesNotMatch(JSON.stringify(report.checks), /The checks took longer than 30 s\./);
+  assert.equal(report.checks.find((entry) => entry.id === CHECK)?.status, "fail");
+  assert.equal(report.checks.find((entry) => entry.id === "docker.gpus")?.status, "ok");
+  const snapshots = report.checks.find((entry) => entry.id === "docker.snapshots");
+  assert.ok(snapshots && (snapshots.status === "ok" || (snapshots.status === "skipped" && /time limit/i.test(snapshots.detail))), JSON.stringify(snapshots));
+  assert.deepEqual(fake.containers(), [`bbbox-${BOX.boxId}`]);
+});
+
+test("snapshot doctor skips the space probe volume before creating it when remaining time drops mid-check", async () => {
+  const { fake, fields, path } = setup();
+  await new DockerBackend(dockerConfig(fields), testContext(), { binary: fake.binary, readyTimeoutMs: 2_000 })
+    .acquire(BOX, null, hooks, signal());
+
+  const clock = createTestClock();
+  const deadline = clock.now() + 30_000;
+  let inSnapshots = false;
+  const { cli } = controlledDoctorCli(fake, {
+    advance: (ms) => clock.advance(ms),
+    stepMs: (args) => {
+      if (args[0] === "volume" && args[1] === "ls") {
+        inSnapshots = true;
+        clock.advanceTo(deadline - 5_000);
+        return 0;
+      }
+      if (args[0] === "image" && args[1] === "inspect") return 1_250;
+      if (args[0] === "network" && args[1] === "inspect") return 1_250;
+      return inSnapshots ? 1_250 : 50;
+    },
+  });
+  const backend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  const outer = new AbortController();
+  const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, outer.signal, clock);
+  assert.ok(clock.now() < deadline, `expected doctor to finish before ${deadline}, finished at ${clock.now()}`);
+  assert.doesNotMatch(JSON.stringify(report.checks), /The checks took longer than 30 s\./);
+  assert.ok(!fake.calls().some((args) => args[0] === "volume" && args[1] === "create"));
+  const snapshots = report.checks.find((entry) => entry.id === "docker.snapshots");
+  assert.equal(snapshots?.status, "skipped");
+  assert.match(snapshots.detail, /time limit/i);
+  assert.equal(report.checks.find((entry) => entry.id === "docker.snapshot-leftovers")?.status, "ok");
+  assert.equal(report.checks.find((entry) => entry.id === "docker.snapshot-layers")?.status, "ok");
+});
+
+test("an in-flight GPU probe aborted at doctor's deadline reports docker.gpus skipped instead of failing", async () => {
+  const cardId = "11111111-1111-1111-1111-111111111111";
+  const { fake } = setup({
+    allGpus: true,
+    kernelVersion: "6.6.87.2-microsoft-standard-WSL2",
+    cards: [{ index: 0, uuid: cardId, name: "RTX", totalMiB: 24576, freeMiB: 20000, device: "nvidia.com/gpu=all" }],
+  });
+  const clock = createTestClock();
+  const deadline = clock.now() + 30_000;
+  let abortedGpuProbe = false;
+
+  class AbortedGpuProbeCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      const isGpuProbe = args[0] === "container" && args[1] === "run" && args.includes("nvidia.com/gpu=all");
+      if (isGpuProbe && !abortedGpuProbe) {
+        abortedGpuProbe = true;
+        clock.advanceTo(deadline);
+        runOptions.signal?.throwIfAborted();
+      }
+      const result = await super.run(args, { ...runOptions, timeoutMs: Math.max(runOptions.timeoutMs ?? 0, TEST_PROCESS_GUARD_MS) });
+      if (args[0] === "network" && args[1] === "inspect" && !abortedGpuProbe) {
+        clock.advance(100);
+        clock.advanceTo(deadline - 1_000);
+      } else {
+        clock.advance(100);
+      }
+      return result;
+    }
+  }
+
+  const backend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, gpus: true }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: new AbortedGpuProbeCli(null, fake.binary), readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  const outer = new AbortController();
+  const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, outer.signal, clock);
+  assert.equal(abortedGpuProbe, true);
+  assert.doesNotMatch(JSON.stringify(report.checks), /The checks took longer than 30 s\./);
+  const gpus = report.checks.find((entry) => entry.id === "docker.gpus");
+  assert.equal(gpus?.status, "skipped", JSON.stringify(gpus));
+  assert.match(gpus.detail, /time limit/i);
+  assert.equal(report.checks.find((entry) => entry.id === "docker.snapshots")?.status, "skipped");
+
+  const healthy = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, undefined, clock);
+  assert.equal(healthy.checks.find((entry) => entry.id === "docker.gpus")?.status, "ok", JSON.stringify(healthy.checks));
+});
+
 test("a mixed required probe result reports both policy failure and timeout causes with both fixes", async () => {
   const { fake, path } = setup();
   const clock = createTestClock();

@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { PRODUCT } from "../../brand.ts";
 import { endOfUtcDay, gbWords, utcDay } from "../../core/snapshot.ts";
-import { NO_PAUSE, SnapshotFailed, type BoxOwner, type SnapshotStorage, type BackendContext, type DoctorCheck, type Guest, type HeldSnapshot, type MachineSize, type SnapshotHooks, type SnapshotPlan, type SnapshotRef, type SnapshotTake, type SnapshotTaken, type TaskOutcome, type TaskRef } from "../types.ts";
+import { NO_PAUSE, SnapshotFailed, type BoxOwner, type ScheduleTimer, type SnapshotStorage, type BackendContext, type DoctorCheck, type Guest, type HeldSnapshot, type MachineSize, type SnapshotHooks, type SnapshotPlan, type SnapshotRef, type SnapshotTake, type SnapshotTaken, type TaskOutcome, type TaskRef } from "../types.ts";
 import type { z } from "zod";
 import type { VolumeLeftByACopy } from "./restore-copies.ts";
 import { DockerCli, LABELS, snapshotImagesSchema, snapshotVolumesSchema, snapshotStoreSchema } from "./cli.ts";
+import { isTimeoutAbort } from "./codex-sandbox.ts";
 import { commitChanges, FORK_HOLD_MISSING, holdsForks, keepTagsToRemove, keptTag, keptTagsOf, keptUntilWith, KILL_ABOUT_MS, type KeepChange, layerRefusal, mountRefusal, pauseEstimate, pausedTooLong, restoreAboutMs, retainedOnEngine, sizeFromLabels, sizeTakenAt, snapshotImage, snapshotLabels, snapshotVolume, SNAPSHOT_BOX_NAME, SNAPSHOT_INSTALL, SNAPSHOT_THREAD, takePause, type ImageStore, type RetainedOnEngine } from "./snapshots.ts";
 
 interface TakeState {
@@ -110,6 +111,60 @@ function leftoversCheck(pending: number, incomplete: number, dangling: number, v
   };
 }
 
+const SNAPSHOT_FACTS_CALLS = 6;
+const SNAPSHOT_SPACE_CALLS = 4;
+const SNAPSHOT_KEPT_CALLS_EACH = 3;
+const MIN_SNAPSHOT_STEP_MS = 500;
+const SNAPSHOT_STEP_MARGIN_MS = 500;
+const DEADLINE_VOLUME_CLEANUP_WAIT_MS = 750;
+const SKIPPED_SNAPSHOT_TIME_LIMIT_DETAIL = "Skipped because doctor did not have enough time left before its time limit.";
+
+export interface SnapshotDoctorBudget {
+  readonly deadlineMs: number;
+  readonly dockerCallMs: number;
+  readonly now: () => number;
+  readonly schedule?: ScheduleTimer;
+}
+
+class SnapshotSpaceSkipped extends Error {}
+
+function unrefSchedule(fn: () => void, delayMs: number): () => void {
+  const timer = setTimeout(fn, delayMs);
+  timer.unref();
+  return () => clearTimeout(timer);
+}
+
+function snapshotStepNeededMs(calls: number, dockerCallMs: number): number {
+  return Math.max(MIN_SNAPSHOT_STEP_MS, calls * dockerCallMs + SNAPSHOT_STEP_MARGIN_MS);
+}
+
+function hasSnapshotBudget(budget: SnapshotDoctorBudget | undefined, calls: number, signal?: AbortSignal): boolean {
+  if (!budget) return true;
+  if (isTimeoutAbort(signal)) return false;
+  return budget.deadlineMs - budget.now() >= snapshotStepNeededMs(calls, budget.dockerCallMs);
+}
+
+async function waitBoundedVolumeRemoval(removing: Promise<unknown>, budget: SnapshotDoctorBudget): Promise<void> {
+  const graceLimitMs = budget.deadlineMs + DEADLINE_VOLUME_CLEANUP_WAIT_MS;
+  const waitMs = Math.max(0, Math.min(DEADLINE_VOLUME_CLEANUP_WAIT_MS, graceLimitMs - budget.now()));
+  if (waitMs <= 0) {
+    void removing;
+    return;
+  }
+  const schedule = budget.schedule ?? unrefSchedule;
+  let cancel: (() => void) | undefined;
+  try {
+    await Promise.race([
+      removing,
+      new Promise<void>((resolve) => {
+        cancel = schedule(resolve, waitMs);
+      }),
+    ]);
+  } finally {
+    cancel?.();
+  }
+}
+
 export class DockerSnapshotEngine {
   readonly #cli: DockerCli;
   readonly #context: BackendContext;
@@ -133,7 +188,8 @@ export class DockerSnapshotEngine {
     return found;
   }
 
-  async #facts(guest: Guest, signal?: AbortSignal, measureVolume = true) {
+  async #facts(guest: Guest, signal?: AbortSignal, measureVolume = true, budget?: SnapshotDoctorBudget) {
+    if (!hasSnapshotBudget(budget, SNAPSHOT_FACTS_CALLS, signal)) throw new SnapshotSpaceSkipped();
     const container = await this.#container(guest, signal);
     const mounts = container.Mounts.map((mount) => ({ type: mount.Type, name: mount.Name ?? "", destination: mount.Destination, writable: mount.RW }));
     const refusal = mountRefusal(mounts);
@@ -145,21 +201,28 @@ export class DockerSnapshotEngine {
       ? Number((await this.#cli.ok([...HELPER, "--privileged", "--volume", `${volume}:/from:ro`, container.Image, "-c", "du -sk /from"], { signal })).trim().split(/\s+/)[0]) * 1024
       : 0;
     if (!Number.isFinite(volumeBytes + container.SizeRw)) throw new Error("Docker's disk usage could not be read. Check the Docker host's disk and try again.");
-    const { store, storage } = await this.#space(container.Image, signal);
+    const { store, storage } = await this.#space(container.Image, signal, budget);
     const estimate = pauseEstimate({ layerBytes: container.SizeRw, volumeBytes, store });
     return { container, volume, volumeBytes, store, estimate, storage, refusal: refusal ?? layerRefusal(image.RootFS.Layers.length) };
   }
 
-  async #space(helperImage: string, signal?: AbortSignal): Promise<{ readonly store: ImageStore; readonly storage: MeasuredStorage }> {
+  async #space(helperImage: string, signal?: AbortSignal, budget?: SnapshotDoctorBudget): Promise<{ readonly store: ImageStore; readonly storage: MeasuredStorage }> {
+    if (!hasSnapshotBudget(budget, SNAPSHOT_SPACE_CALLS, signal)) throw new SnapshotSpaceSkipped();
     const info = snapshotStoreSchema.parse(JSON.parse(await this.#cli.ok(["info", "--format", "{{json .}}"], { signal })));
     const store: ImageStore = JSON.stringify(info.DriverStatus ?? []).includes("containerd") ? "containerd" : "overlay2";
+    if (!hasSnapshotBudget(budget, SNAPSHOT_SPACE_CALLS - 1, signal)) throw new SnapshotSpaceSkipped();
     const probe = `bbbox-snapshot-space-${this.#context.installId}-${randomUUID()}`;
     await this.#cli.ok(["volume", "create", "--label", `bbbox.snapshot.probe=${this.#context.installId}`, probe], { signal });
     let df: string;
     try {
       df = await this.#cli.ok([...HELPER, "--volume", `${probe}:/space:ro`, helperImage, "-c", "df -Pk /space"], { signal });
     } finally {
-      await this.#cli.ok(["volume", "rm", probe]);
+      const removing = this.#cli.ok(["volume", "rm", probe]);
+      if (budget && isTimeoutAbort(signal)) {
+        await waitBoundedVolumeRemoval(removing.catch(() => undefined), budget);
+      } else {
+        await removing;
+      }
     }
     const columns = df.trim().split("\n").at(-1)?.trim().split(/\s+/) ?? [];
     const totalBytes = Number(columns[1]) * 1024;
@@ -451,7 +514,7 @@ export class DockerSnapshotEngine {
     return result;
   }
 
-  async doctor(signal?: AbortSignal, volumesLeft: readonly VolumeLeftByACopy[] = []): Promise<readonly DoctorCheck[]> {
+  async doctor(signal?: AbortSignal, volumesLeft: readonly VolumeLeftByACopy[] = [], budget?: SnapshotDoctorBudget): Promise<readonly DoctorCheck[]> {
     const containers = await this.#cli.list({ [LABELS.install]: this.#context.installId }, signal);
     const box = containers.find((container) => container.labels[LABELS.box]);
     const pending: string[] = [];
@@ -467,12 +530,27 @@ export class DockerSnapshotEngine {
       const images = snapshotImagesSchema.parse(JSON.parse(await this.#cli.ok(["image", "inspect", container.imageId], { signal })));
       if ((images[0]?.RootFS.Layers.length ?? 0) >= 110) deep.push(container.name);
     }
-    const facts = box ? await this.#facts({ ref: box.name, host: null, address: null, size: null, data: { box: box.labels[LABELS.box] } }, signal, false) : null;
-    const retained = await this.#retainedOfKept(listed, signal);
+    let facts: { readonly store: ImageStore; readonly volume: string | null; readonly storage: MeasuredStorage } | null = null;
+    let snapshotsSkipped = false;
+    if (box) {
+      try {
+        facts = await this.#facts({ ref: box.name, host: null, address: null, size: null, data: { box: box.labels[LABELS.box] } }, signal, false, budget);
+      } catch (error) {
+        if (error instanceof SnapshotSpaceSkipped) snapshotsSkipped = true;
+        else throw error;
+      }
+    }
+    const keptCount = listed.filter((held) => held.keptUntil !== null).length;
+    const keptSkipped = keptCount > 0 && !hasSnapshotBudget(budget, keptCount * SNAPSHOT_KEPT_CALLS_EACH, signal);
+    const retained = keptSkipped ? [] : await this.#retainedOfKept(listed, signal);
     return [
-      { id: "docker.snapshots", name: "Snapshots", status: facts ? facts.storage.percentFull >= 85 ? "warn" : "ok" : "skipped", detail: facts ? `${facts.store}: allow about ${facts.store === "containerd" ? "twice" : "once"} the changed disk bytes. ${facts.volume ? "Add the box's Docker data." : "This box has no Docker volume: snapshots hold its disk only."} Docker's disk is ${facts.storage.percentFull.toFixed(1)}% full.` : "Make a box to measure snapshot space on this engine.", fix: null },
+      snapshotsSkipped
+        ? { id: "docker.snapshots", name: "Snapshots", status: "skipped", detail: SKIPPED_SNAPSHOT_TIME_LIMIT_DETAIL, fix: null }
+        : { id: "docker.snapshots", name: "Snapshots", status: facts ? facts.storage.percentFull >= 85 ? "warn" : "ok" : "skipped", detail: facts ? `${facts.store}: allow about ${facts.store === "containerd" ? "twice" : "once"} the changed disk bytes. ${facts.volume ? "Add the box's Docker data." : "This box has no Docker volume: snapshots hold its disk only."} Docker's disk is ${facts.storage.percentFull.toFixed(1)}% full.` : "Make a box to measure snapshot space on this engine.", fix: null },
       leftoversCheck(pending.length, incomplete.length, dangling.length, volumesLeft),
-      keptCheck(listed, retained),
+      keptSkipped
+        ? { id: "docker.kept-snapshots", name: "Kept snapshots", status: "skipped", detail: SKIPPED_SNAPSHOT_TIME_LIMIT_DETAIL, fix: null }
+        : keptCheck(listed, retained),
       { id: "docker.snapshot-layers", name: "Snapshot layers", status: deep.length ? "warn" : "ok", detail: deep.length ? `Images near the layer limit: ${deep.join(", ")}. Make new boxes and move their files.` : "No box image has 110 or more layers.", fix: null },
     ];
   }

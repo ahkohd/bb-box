@@ -199,6 +199,7 @@ const GPU_CHECK_FACT = "GPU check";
 const CARDS_FACT = "Cards";
 const TITLE_WAIT_MS = 2_000;
 const SNAPSHOT_DOCTOR_BASE_CALLS = 4;
+const SNAPSHOT_FACTS_DOCKER_CALLS = 6;
 const GPU_DOCTOR_CALLS = 2;
 const MIN_LATER_CHECK_MS = 500;
 const LATER_CHECK_MARGIN_MS = 500;
@@ -984,7 +985,11 @@ export class DockerBackend implements Backend {
       const devices = info.allGpus ? [ALL_CARDS_DEVICE] : info.gpus;
       const result = await this.#cli
         .run(["container", "run", "--rm", "--pull", "never", "--network", "none", ...devices.flatMap((device) => ["--device", device]), image, "sh", "-c", PROBE_SCRIPT], { timeoutMs: 30_000, signal })
-        .catch((error: unknown) => ({ exitCode: null, stdout: "", stderr: message(error), timedOut: false }));
+        .catch((error: unknown) => {
+          if (signal?.aborted) throw error;
+          return { exitCode: null, stdout: "", stderr: message(error), timedOut: false };
+        });
+      signal?.throwIfAborted();
       const probed = result.exitCode === 0 ? parseProbe(result.stdout) : [];
       const said = `${result.stderr}`.trim().split("\n").at(-1) || `exit code ${result.exitCode ?? "none"}`;
       this.#reading = probed.length ? { at, probed, unread: null } : { at, probed: null, unread: `nvidia-smi in a container given the cards answered ${result.exitCode === 0 ? "with no card" : said}` };
@@ -2363,7 +2368,7 @@ export class DockerBackend implements Backend {
       dockerCallMs = medianMs(dockerCallSamplesMs);
       const ownContainers = state.containers.filter((container) => container.labels[LABELS.install] === this.#context.installId);
       const hasOwnBox = ownContainers.some((container) => container.labels[LABELS.box]);
-      const snapshotDockerCalls = SNAPSHOT_DOCTOR_BASE_CALLS + (ownContainers.length ? 1 + ownContainers.length : 0) + (hasOwnBox ? 2 : 0);
+      const snapshotDockerCalls = SNAPSHOT_DOCTOR_BASE_CALLS + (ownContainers.length ? 1 + ownContainers.length : 0) + (hasOwnBox ? SNAPSHOT_FACTS_DOCKER_CALLS : 0);
       const gpuNeededMs = this.#config.gpus ? Math.max(MIN_LATER_CHECK_MS, GPU_DOCTOR_CALLS * dockerCallMs + LATER_CHECK_MARGIN_MS) : 0;
       snapshotsNeededMs = Math.max(MIN_LATER_CHECK_MS, snapshotDockerCalls * dockerCallMs + LATER_CHECK_MARGIN_MS);
       const laterChecksReserveMs = gpuNeededMs + snapshotsNeededMs + LATER_CHECKS_BUFFER_MS;
@@ -2504,7 +2509,12 @@ export class DockerBackend implements Backend {
         skipSnapshots();
       } else {
         try {
-          checks.push(...await this.#snapshots.doctor(signal, await this.#copies.volumesLeft()));
+          checks.push(...await this.#snapshots.doctor(signal, await this.#copies.volumesLeft(), {
+            deadlineMs: doctorDeadlineMs,
+            dockerCallMs,
+            now: () => this.#now(),
+            schedule: this.#options.schedule,
+          }));
         } catch (error) {
           if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
           if (isTimeoutAbort(signal)) skipSnapshots();
