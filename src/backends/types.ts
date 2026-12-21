@@ -645,7 +645,7 @@ export type BackendErrorCode =
   /** The guest no longer exists. */
   | "gone";
 
-export type RebuildRefusalCode = "no_image" | "home_in_container" | "docker_data_unnamed";
+export type RebuildRefusalCode = "no_image" | "home_in_container" | "volume_not_remounted";
 
 export class RebuildRefusal extends Error {
   readonly code: RebuildRefusalCode;

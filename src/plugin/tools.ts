@@ -69,7 +69,7 @@ export const HINTS: Record<BoxErrorCode, string | null> = {
   in_use: null,
   no_image: null,
   home_in_container: null,
-  docker_data_unnamed: null,
+  volume_not_remounted: null,
   restarting: `box_run takes new commands once ${PRODUCT} is back.`,
   reconnecting: `${PRODUCT} is usually back within a minute. The box, and the commands and jobs in it, go on.`,
   locked: `${PRODUCT} cannot unlock a guest itself. The command this names unlocks it on the host.`,

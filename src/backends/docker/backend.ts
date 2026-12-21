@@ -1698,7 +1698,16 @@ export class DockerBackend implements Backend {
     const found = byName ?? (await this.#unpark(parked, name, box.boxId, stops));
     const homeName = homeVolumeName(box.boxId);
     const homeLabels = await this.#dockerVolumeLabels(homeName, stops);
-    if (found && !found.homeVolume && (!homeLabels || !this.#isOwnHome(box.boxId, homeLabels))) {
+    const ownHome = !!homeLabels && this.#isOwnHome(box.boxId, homeLabels);
+    if (found?.homeVolume && (found.homeVolume !== homeName || !ownHome)) {
+      const why = found.homeVolume === homeName ? "which is not labelled as its home" : `and a new container mounts ${homeName}`;
+      throw new RebuildRefusal(
+        "volume_not_remounted",
+        `Box ${box.name} keeps its home in the volume ${found.homeVolume}, ${why}. ${PRODUCT} left the box as it was, on its current image. Copy the home into a volume named ${homeName}, labelled as setup/docker/README.md says, then rebuild.`,
+        `Box ${box.name} keeps its home in the volume ${found.homeVolume}, ${why}.`,
+      );
+    }
+    if (found && !found.homeVolume && !ownHome) {
       const why = homeLabels ? `the volume ${homeName} is not labelled as its home` : "it has no home volume";
       throw new RebuildRefusal(
         "home_in_container",
@@ -1708,7 +1717,7 @@ export class DockerBackend implements Backend {
     }
     if (found?.dockerDataVolume && found.dockerDataVolume !== boxVolumeName(name)) {
       throw new RebuildRefusal(
-        "docker_data_unnamed",
+        "volume_not_remounted",
         `Box ${box.name} keeps its Docker data in the volume ${found.dockerDataVolume}, which a new container would not mount. ${PRODUCT} left the box as it was, on its current image. Make a new box to move to a new image.`,
         `Box ${box.name} keeps its Docker data in the volume ${found.dockerDataVolume}, which a new container would not mount.`,
       );
@@ -1993,6 +2002,7 @@ export class DockerBackend implements Backend {
     }
     const held = typeof guest.data?.card === "string" ? guestCard(guest) : null;
     if (!held) return;
+    await this.#writeEnvironment(found.name, held.card, signal);
     const stored = await this.#partOf(found);
     const check = await this.#checkCard(found.name, held.card, signal);
     const known = await this.#knownCard(held.card, signal);

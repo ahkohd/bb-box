@@ -27,7 +27,7 @@ bb box machines rebuild <machine>
 bb box rebuild <box> --thread <thread>
 ```
 
-The command stops the box, makes its container again from the image its kind names now, and starts it. The box keeps its name, its record, its size, its GPU card, its volumes and its BB machine, so its threads go on. It never asks a question. A box a thread is working on is refused unless you give `--force`.
+The command stops the box, makes its container again from the image its kind names now, and starts it. A box of a project's image starts from that image's current build instead. When the image has no build on the backend, the box starts from the kind's image and the image's script runs again, as it does for a new box. The box keeps its name, its record, its size, its GPU card, its volumes and its BB machine, so its threads go on. It never asks a question. A box a thread is working on is refused unless you give `--force`.
 
 For a script, add `--json`. A success prints:
 
@@ -40,7 +40,7 @@ For a script, add `--json`. A success prints:
 | Code | Meaning |
 | --- | --- |
 | `home_in_container` | The box keeps its home in its container, and a rebuild would delete it. This holds with the setting on or off. Move the home into a volume first (below). |
-| `docker_data_unnamed` | The box keeps its Docker data in an unnamed volume, from before BB Box named it, which a new container would not mount. The box keeps working on its current image. Make a new box to move to a new image. |
+| `volume_not_remounted` | The box keeps its home or its Docker data in a volume a new container would not mount: a home volume with another name or without the box's labels, or Docker data in an unnamed volume from before BB Box named it. The box keeps working on its current image. Copy a home into a volume named for the box (below), or make a new box to move Docker data to a new image. |
 | `no_image` | The Docker host has no image by the name the kind's image setting gives. BB Box never pulls one. |
 | `in_use` | A thread is working on the box. |
 | `not_found` | No such box. |

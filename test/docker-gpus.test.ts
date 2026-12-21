@@ -955,6 +955,16 @@ test("071 unit 11: the card check names a CUDA that picks no card or another, an
   assert.equal(wrongCard(library, CARD_A), false, "a library that does not load keeps the box, with words");
 });
 
+test("a rebuilt GPU box's start points CUDA at its card in the new container's /etc/environment", async () => {
+  const { fake, backend } = setup({ "home-volume": true });
+  const box = identity("linux", "shared");
+  const guest = await backend.acquire(box, null, hooks(), signal());
+  await backend.stop(guest, signal());
+  const rebuilt = await backend.rebuild(guest, box, signal());
+  await backend.start(rebuilt.guest, signal());
+  assert.equal(environmentFile(fake, guest.ref), `CUDA_VISIBLE_DEVICES="GPU-${CARD_A}"\nNVIDIA_VISIBLE_DEVICES="GPU-${CARD_A}"\n`);
+});
+
 test("071 unit 11: the environment script points CUDA at the card in /etc/environment and keeps the file's other lines; with no card it takes the lines out", () => {
   const dir = tempDir("environment");
   const file = join(dir, "environment");

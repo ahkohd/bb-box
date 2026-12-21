@@ -948,7 +948,7 @@ export type BoxErrorCode =
   | "unsupported"
   | "no_image"
   | "home_in_container"
-  | "docker_data_unnamed"
+  | "volume_not_remounted"
   | "backend_off"
   | "released"
   | "unreachable"
@@ -3985,32 +3985,54 @@ export class Boxes {
     else current = await this.#stop(current, signal, who);
     const size = current.guest!.size ?? current.size;
     if (!size) throw new BoxError("not_ready", `${PRODUCT} does not know box ${box.name}'s size.`);
+    const target = await this.#rebuildTarget(current, backend);
+    const { from: _created, ...made } = identity(current, size);
     let done: Rebuilt;
     try {
-      done = await backend.rebuild(current.guest!, identity(current, size), signal);
+      done = await backend.rebuild(current.guest!, { ...made, ...(target.from ? { from: target.from } : {}) }, signal);
     } catch (error) {
       if (wasRunning) await this.#start(current, signal, false, who).catch((cause) => this.#deps.logError("starting a box whose rebuild did not happen", cause));
       if (error instanceof RebuildRefusal) throw new BoxError(error.code, error.message, error.agentMessage);
       throw error;
     }
     const facts = current.guest!.facts;
-    const moved = (await this.update(current, () => ({ guest: { ...done.guest, ...(facts ? { facts } : {}) } }))) ?? current;
+    const moved = (await this.update(current, () => ({ guest: { ...done.guest, ...(facts ? { facts } : {}) }, ...(target.image !== undefined ? { image: target.image } : {}) }))) ?? current;
     const marks = moved.identityMarkedAt != null;
     let after = moved;
-    if (wasRunning || marks) {
+    if (wasRunning || marks || target.runsScript) {
       try {
         after = await this.#start(moved, signal, false, who);
       } catch (error) {
         if (signal?.aborted || !done.from || done.from === done.to) throw error;
-        throw await this.#backOnOldImage(moved, size, done.from, backend, error, signal, who, wasRunning);
+        throw await this.#backOnOldImage(moved, size, done.from, backend, error, signal, who, wasRunning, current.image ?? null);
       }
+      if (target.runsScript) await this.#runImageAgain(after, backend, signal, wasRunning, who);
       await this.#markIdentity(after, after.guest!, backend, {}, AbortSignal.timeout(MARKER_WRITE_MS * 2));
       if (!wasRunning) after = await this.#stop((await this.#read(after.threadId, after.id)) ?? after, signal, who);
     }
     return { box: (await this.#read(after.threadId, after.id)) ?? after, from: done.from, to: done.to, home: done.home, started: !wasRunning && marks };
   }
 
-  async #backOnOldImage(box: BoxRecord, size: MachineSize, oldImage: string, backend: Backend, startError: unknown, signal: AbortSignal | undefined, who: Actor, wasRunning: boolean): Promise<BoxError> {
+  async #rebuildTarget(box: BoxRecord, backend: Backend): Promise<{ readonly from: string | null; readonly image?: BoxImage; readonly runsScript: boolean }> {
+    const name = box.image?.name;
+    if (!name) return { from: null, runsScript: false };
+    const baked = backend.images?.startsFrom ? await this.#deps.baked?.(name, box.backend, box.kind).catch(() => null) : null;
+    if (baked) return { from: baked.ref, image: { name, state: "baked", build: baked.build, from: baked.ref }, runsScript: false };
+    return { from: null, image: { name, state: "pending" }, runsScript: true };
+  }
+
+  async #runImageAgain(box: BoxRecord, backend: Backend, signal: AbortSignal | undefined, wasRunning: boolean, who: Actor): Promise<void> {
+    try {
+      await this.#runImage(box, box.guest!, backend, {}, signal ?? new AbortController().signal);
+    } catch (error) {
+      await this.update(box, (current) => ({ image: current.image ? { ...current.image, state: "failed" as const } : null }));
+      if (!wasRunning) await this.#stop((await this.#read(box.threadId, box.id)) ?? box, signal, who).catch((cause) => this.#deps.logError("stopping a box whose image's script failed after its rebuild", cause));
+      const words = `Box ${box.name} is on its new image, but its image's script did not finish: ${error instanceof Error ? error.message : String(error)}`;
+      throw new BoxError("failed", words, words);
+    }
+  }
+
+  async #backOnOldImage(box: BoxRecord, size: MachineSize, oldImage: string, backend: Backend, startError: unknown, signal: AbortSignal | undefined, who: Actor, wasRunning: boolean, oldBoxImage: BoxImage | null): Promise<BoxError> {
     const why = describeError(startError, "Starting the box");
     const failed = (await this.#read(box.threadId, box.id)) ?? box;
     let again: Rebuilt;
@@ -4021,7 +4043,7 @@ export class Boxes {
       return new BoxError("failed", left, left);
     }
     const facts = failed.guest!.facts;
-    const back = (await this.update(failed, () => ({ guest: { ...again.guest, ...(facts ? { facts } : {}) } }))) ?? failed;
+    const back = (await this.update(failed, () => ({ guest: { ...again.guest, ...(facts ? { facts } : {}) }, image: oldBoxImage }))) ?? failed;
     const stopped = (await this.#move(back, "stopped")) ?? back;
     try {
       const started = await this.#start(stopped, signal, false, who);

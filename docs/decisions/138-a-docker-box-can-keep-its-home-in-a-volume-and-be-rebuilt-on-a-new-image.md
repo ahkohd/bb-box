@@ -135,11 +135,17 @@ box with a home volume cannot have (5). So:
   named after the container, so it is attached again, and the home volume is
   named after the box. A box made before the Docker data volume had a name keeps
   its Docker data in an anonymous volume, which a new container would not mount,
-  so the rebuild refuses it with the code `docker_data_unnamed`.
+  so the rebuild refuses it with the code `volume_not_remounted`. So does a
+  container whose home is a volume with another name, or one without the box's
+  labels, since a new container mounts only the box's own home volume.
 - Everything else in the old writable layer is gone. That is the point, and the
   command's help and the guide say it: packages installed with apt, files
   outside `/home/box` and `/var/lib/docker`, and the identity marker, which
   core writes again.
+- A box of a project's image is rebuilt from that image's current build, not
+  the build it was made from. When the image has no build on the backend, core
+  rebuilds it from the kind's image, starts it and runs the image's script
+  again, as acquire does.
 - The home volume is mounted when the field is on, or when the old container
   had one, so turning the field off never hides a home.
 - The rebuild refuses, whatever `home-volume` says, when the old container has

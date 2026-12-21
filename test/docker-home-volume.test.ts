@@ -10,7 +10,7 @@ import { createArgs, homeVolumeName, type BoxContainerSettings } from "../src/ba
 import { parseDockerPart } from "../src/backends/docker/config.ts";
 import { HOME_VOLUME_REFUSAL } from "../src/backends/docker/snapshots.ts";
 import type { AcquireHooks, BoxIdentity, FieldValue, ReleaseHooks } from "../src/backends/types.ts";
-import { BoxError, OPERATOR, SPARES } from "../src/core/boxes.ts";
+import { BoxError, OPERATOR, SPARES, type BoxesDeps } from "../src/core/boxes.ts";
 import { BY_COMMAND } from "../src/core/box-log.ts";
 import { dockerConfig, fakeDockerHost, type FakeDockerHost } from "./fake-docker.ts";
 import { testContext } from "./helpers.ts";
@@ -40,8 +40,8 @@ function backendOn(fake: FakeDockerHost, fields: Record<string, FieldValue> = ON
   return new DockerBackend(dockerConfig(fields), testContext(), { binary: fake.binary, readyTimeoutMs: 2_000 });
 }
 
-function worldOn(fake: FakeDockerHost, fields: Record<string, FieldValue> = ON): World {
-  return world({ markersOn: false, backend: (storage) => new DockerBackend(dockerConfig(fields), testContext(storage, "test", { id: "fake" }), { binary: fake.binary, readyTimeoutMs: 2_000 }) as never });
+function worldOn(fake: FakeDockerHost, fields: Record<string, FieldValue> = ON, images?: Pick<BoxesDeps, "image" | "baked">): World {
+  return world({ markersOn: false, ...(images ? { images } : {}), backend: (storage) => new DockerBackend(dockerConfig(fields), testContext(storage, "test", { id: "fake" }), { binary: fake.binary, readyTimeoutMs: 2_000 }) as never });
 }
 
 async function machine(state: World) {
@@ -482,7 +482,7 @@ test("a rebuild refuses, before it changes anything, a box whose Docker data is 
   const guest = await backend.acquire(BOX, null, hooks, signal());
   const id = fake.inspect(guest.ref).Id;
   const anonymous = fake.inspect(guest.ref).HostConfig.Mounts?.find((mount) => mount.Target === "/var/lib/docker")?.Name;
-  await assert.rejects(backend.rebuild(guest, BOX, signal()), (error: Error & { code?: string }) => error.code === "docker_data_unnamed");
+  await assert.rejects(backend.rebuild(guest, BOX, signal()), (error: Error & { code?: string }) => error.code === "volume_not_remounted");
   assert.equal(fake.inspect(guest.ref).Id, id);
   assert.equal(fake.inspect(guest.ref).HostConfig.Mounts?.find((mount) => mount.Target === "/var/lib/docker")?.Name, anonymous);
 });
@@ -507,6 +507,66 @@ test("a rebuild forgets what the old container's image had for video and the poi
   await backend.stop(guest, signal());
   await backend.rebuild(guest, wayland, signal());
   assert.deepEqual(await offered(), [["rfb"], false]);
+});
+
+test("a rebuild refuses, before it changes anything, a box whose home is a volume a new container would not mount", async () => {
+  const fake = fakeDockerHost();
+  const backend = backendOn(fake);
+  const name = `bbbox-${BOX.boxId}`;
+  execFileSync(fake.binary, ["network", "create", "bbbox"]);
+  execFileSync(fake.binary, ["volume", "create", "--label", `bbbox.volume-of=${name}`, "--label", "bbbox.install=test", `${name}-docker`]);
+  execFileSync(fake.binary, ["volume", "create", "--label", "bbbox.install=test", "--label", `bbbox.box=${BOX.boxId}`, "--label", "bbbox.home=true", "old-home"]);
+  execFileSync(fake.binary, ["container", "create", "--name", name, "--label", "bbbox.backend=docker", "--label", "bbbox.install=test", "--label", `bbbox.box=${BOX.boxId}`, "--cpus", "2", "--memory", "4096m", "--network", "bbbox", "--volume", `${name}-docker:/var/lib/docker`, "--volume", "old-home:/home/box", "bbbox/linux:1"]);
+  const guest = await backend.acquire(BOX, null, hooks, signal());
+  const id = fake.inspect(guest.ref).Id;
+  await assert.rejects(backend.rebuild(guest, BOX, signal()), (error: Error & { code?: string }) => error.code === "volume_not_remounted" && /old-home/.test(error.message));
+  assert.equal(fake.inspect(guest.ref).Id, id);
+  assert.equal(homeMount(fake, guest.ref)?.Name, "old-home");
+  assert.equal(homeVolumeName(BOX.boxId) in volumes(fake), false);
+
+  const strange = fakeDockerHost();
+  const strangeBackend = backendOn(strange);
+  execFileSync(strange.binary, ["network", "create", "bbbox"]);
+  execFileSync(strange.binary, ["volume", "create", "--label", "bbbox.install=other", homeVolumeName(BOX.boxId)]);
+  execFileSync(strange.binary, ["container", "create", "--name", name, "--label", "bbbox.backend=docker", "--label", "bbbox.install=test", "--label", `bbbox.box=${BOX.boxId}`, "--cpus", "2", "--memory", "4096m", "--network", "bbbox", "--volume", `${name}-docker:/var/lib/docker`, "--volume", `${homeVolumeName(BOX.boxId)}:/home/box`, "bbbox/linux:1"]);
+  await assert.rejects(strangeBackend.rebuild(guest, BOX, signal()), (error: Error & { code?: string }) => error.code === "volume_not_remounted" && /not labelled as its home/.test(error.message));
+});
+
+test("a rebuild of a box of a project's image starts it from the image's current build, not the one it was made from", async () => {
+  const fake = fakeDockerHost();
+  const image = { kinds: ["linux"], script: "true\n", projects: ["prj"] };
+  const current = { build: "bbbox-image/rust:build1" };
+  addImage(fake, "bbbox-image/rust:build1");
+  const state = worldOn(fake, ON, {
+    image: (projectId, kind) => (projectId === "prj" && kind === "linux" ? { name: "rust", image } : null),
+    baked: async (name, backend, kind) => (name === "rust" && backend === "fake" && kind === "linux" ? { ref: current.build, build: current.build.split(":")[1]! } : null),
+  });
+  const asked = await state.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux", who: BY_COMMAND });
+  const box = (await state.boxes.settled(asked))!;
+  assert.equal(box.state, "ready", box.error ?? "");
+  assert.equal(fake.inspect(box.guest!.ref).Config.Image, "bbbox-image/rust:build1");
+  addImage(fake, "bbbox-image/rust:build2");
+  current.build = "bbbox-image/rust:build2";
+  await state.boxes.rebuild(THREAD, box.id, BY_COMMAND);
+  assert.equal(fake.inspect(box.guest!.ref).Config.Image, "bbbox-image/rust:build2");
+  assert.deepEqual((await state.boxes.find(box.id))?.image, { name: "rust", state: "baked", build: "build2", from: "bbbox-image/rust:build2" });
+});
+
+test("a rebuild of a box of a project's image with no current build runs the image's script again on the standard image", async () => {
+  const fake = fakeDockerHost();
+  const image = { kinds: ["linux"], script: 'echo ran >>"$HOME/runs"\n', projects: ["prj"] };
+  const state = worldOn(fake, ON, {
+    image: (projectId, kind) => (projectId === "prj" && kind === "linux" ? { name: "rust", image } : null),
+    baked: async () => null,
+  });
+  const asked = await state.boxes.acquire({ threadId: THREAD, projectId: "prj", kind: "linux", who: BY_COMMAND });
+  const box = (await state.boxes.settled(asked))!;
+  assert.equal(box.state, "ready", box.error ?? "");
+  assert.equal(readFileSync(join(homeOf(fake, box.guest!.ref), "runs"), "utf8"), "ran\n");
+  await state.boxes.rebuild(THREAD, box.id, BY_COMMAND);
+  assert.equal(fake.inspect(box.guest!.ref).Config.Image, "bbbox/linux:1");
+  assert.equal(readFileSync(join(homeOf(fake, box.guest!.ref), "runs"), "utf8"), "ran\nran\n");
+  assert.equal((await state.boxes.find(box.id))?.image?.state, "done");
 });
 
 test("no snapshot of a box with a home volume is taken, and none is restored onto one", async () => {
@@ -545,7 +605,7 @@ test("the image scripts put nothing in the box user's home beyond the seed folde
 });
 
 test("a box error carries a stable code for each rebuild refusal", () => {
-  for (const code of ["in_use", "unsupported", "no_image", "home_in_container", "docker_data_unnamed", "not_found", "not_ready"] as const) assert.equal(new BoxError(code, "x").code, code);
+  for (const code of ["in_use", "unsupported", "no_image", "home_in_container", "volume_not_remounted", "not_found", "not_ready"] as const) assert.equal(new BoxError(code, "x").code, code);
 });
 
 function labelImage(fake: FakeDockerHost, image: string, from: string, over: Record<string, string | null>): void {

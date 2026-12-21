@@ -5,7 +5,7 @@ import Database from "better-sqlite3";
 import { scopedStorage } from "../src/backends/index.ts";
 import type { Backend, BackendStorage, Price } from "../src/backends/types.ts";
 import { BY_COMMAND, type BoxEventKind } from "../src/core/box-log.ts";
-import { BoxError, Boxes, type BoxRecord } from "../src/core/boxes.ts";
+import { BoxError, Boxes, type BoxesDeps, type BoxRecord } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import { checkDocument, emptyDocument, snapshotConfig, type SnapshotSettings } from "../src/core/document.ts";
 import { LOST_AFTER_MISSING_MS, snapshotLine, type Caller, type SnapshotOperation, type Standing } from "../src/core/snapshot.ts";
@@ -26,7 +26,7 @@ export const COMMAND: Caller = { is: "command" };
 export const HOUR = 60 * 60_000;
 export const DAY = 24 * HOUR;
 
-export function world(options: { readonly identityTool?: string; readonly identityRoot?: string; readonly markersOn?: boolean; readonly forkWaitMs?: number; readonly wholeCards?: boolean; readonly backend?: (storage: BackendStorage) => Backend; readonly projectsFromBb?: boolean } = {}) {
+export function world(options: { readonly identityTool?: string; readonly identityRoot?: string; readonly markersOn?: boolean; readonly forkWaitMs?: number; readonly wholeCards?: boolean; readonly backend?: (storage: BackendStorage) => Backend; readonly projectsFromBb?: boolean; readonly images?: Pick<BoxesDeps, "image" | "baked"> } = {}) {
   const root = tempDir("snapshots");
   const kv = new MemoryStorage();
   const backendStorage = scopedStorage(kv, "backend/fake/");
@@ -121,6 +121,7 @@ export function world(options: { readonly identityTool?: string; readonly identi
       snapshotsHeld: (boxId) => state.snapshots.holdsUnkept(boxId),
       unenrol: async (box) => void state.unenrolled.push(box.id),
       ...(options.forkWaitMs !== undefined ? { forkWaitMs: options.forkWaitMs } : {}),
+      ...options.images,
       now,
     });
     state.boxes = boxes;
