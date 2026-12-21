@@ -161,7 +161,7 @@ export const PROVIDER_PLUGIN_CONTRACT_METHODS: readonly ContractMethodDoc[] = [
     method: PLUGIN_RPC_METHODS.renew,
     input: "`{ ref, publicKey }`",
     output: "`{ machine }` or `{ refused }`",
-    does: "Issues a fresh SSH user certificate (valid for at least 10 minutes from when it is sent, or until `machine.until` when sooner; bb-box allows 60 seconds for transit and clock skew) for `publicKey` (of a listed key type, without comment) on an existing machine before the current certificate expires. `machine.ref` must match the requested `ref`.",
+    does: "Issues a fresh SSH user certificate (valid for at least 10 minutes from when it is sent, or until `machine.until` when sooner; BB Box allows 60 seconds for transit and clock skew) for `publicKey` (of a listed key type, without comment) on an existing machine before the current certificate expires. `machine.ref` must match the requested `ref`.",
   },
   {
     method: PLUGIN_RPC_METHODS.extend,
