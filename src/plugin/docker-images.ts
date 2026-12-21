@@ -96,8 +96,10 @@ export function outdated(labels: Readonly<Record<string, unknown>>, app: string 
 }
 
 /** The digest of BB's app on the server at `url`, from the header build.sh reads, or null when it gives none. */
-export async function bbAppDigest(url: string): Promise<string | null> {
-  const response = await fetch(`${url.replace(/\/+$/, "")}/install/bb-app.tgz`, { method: "HEAD", signal: AbortSignal.timeout(30_000) });
+export async function bbAppDigest(url: string, signal?: AbortSignal): Promise<string | null> {
+  const timeout = AbortSignal.timeout(30_000);
+  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const response = await fetch(`${url.replace(/\/+$/, "")}/install/bb-app.tgz`, { method: "HEAD", signal: combined });
   const digest = response.ok ? response.headers.get("x-bb-artifact-sha256") : null;
   return digest && /^[a-f0-9]{64}$/.test(digest) ? digest : null;
 }

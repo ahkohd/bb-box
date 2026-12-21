@@ -988,11 +988,11 @@ export class NamespaceBackend implements Backend {
     }
   }
 
-  async #snapshotChecks(held: readonly Instance[], signal?: AbortSignal): Promise<DoctorCheck[]> {
+  async #snapshotChecks(held: readonly Instance[], signal?: AbortSignal, deadlineMs?: number): Promise<DoctorCheck[]> {
     const checks: DoctorCheck[] = [];
     for (const instance of held) {
       if (instance.status !== "running" || !(await this.#linux.snapshotsTakenOn(instance.id))) continue;
-      const report = await (await this.#linux.part(instance.id)).doctor(signal).catch((error: unknown) => error as Error);
+      const report = await (await this.#linux.part(instance.id)).doctor(signal, deadlineMs).catch((error: unknown) => error as Error);
       const lines = report instanceof Error ? { status: "fail" as const, detail: report.message } : snapshotLinesOf(report.checks);
       if (!lines) continue;
       const ends = instance.createdAt === null ? "" : ` They end with the machine at ${clock(this.#endsAt(instance.createdAt))}, the plan's longest life, or at the box's release.`;
@@ -1098,7 +1098,7 @@ export class NamespaceBackend implements Backend {
     return { command, displays, access: { ssh: access, dockerHost: null } };
   }
 
-  async doctor(signal?: AbortSignal): Promise<DoctorReport> {
+  async doctor(signal?: AbortSignal, deadlineMs?: number): Promise<DoctorReport> {
     const checks: DoctorCheck[] = [];
     const notes: string[] = [];
     let held: Instance[] = [];
@@ -1130,7 +1130,7 @@ export class NamespaceBackend implements Backend {
     });
     checks.push(await this.#limitsCheck(signal));
     checks.push(await this.#linuxImagesCheck(signal));
-    checks.push(...(await this.#snapshotChecks(held, signal)));
+    checks.push(...(await this.#snapshotChecks(held, signal, deadlineMs)));
     const macs = held.filter((instance) => instance.labels[LABELS.kind] !== undefined && !isLinuxKind(instance.labels[LABELS.kind] as NamespaceKind));
     for (const instance of macs) await this.#probes.measure(instance.id, signal).catch((error) => this.#context.logError(`measure what Namespace's Mac ${instance.id} offers`, error));
     for (const instance of macs.filter((mac) => mac.status === "running")) await this.#measureGrants(instance.id, signal);

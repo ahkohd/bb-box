@@ -27,7 +27,7 @@ import { actionsOf, deviceModel, isTestOffer, listWords, platformWord, type Devi
 import { deviceStateWords } from "../core/device-settings.ts";
 import { inSlot, isSlotKind, placementOf, slotHostName, placementWords, rootRefusalWords, SHARED_HOSTS_OFF, SHARED_MACOS_DESKTOP_WORDS, SHARED_MACOS_WORDS, type SharedHosts, type SlotKind } from "../core/device-host.ts";
 import { offeredWords } from "../core/mac-capabilities.ts";
-import { KEPT_FOR_A_BOX_MS, eventSentence, type BoxEvent, type BoxLogView } from "../core/box-log.ts";
+import { EVENT_WORDS_BYTES, KEPT_FOR_A_BOX_MS, eventSentence, utf8Prefix, type BoxEvent, type BoxLogView } from "../core/box-log.ts";
 import { byWords } from "../core/snapshot.ts";
 import type { Reach } from "../core/reach.ts";
 import { JOIN_TRIES, joiningWords } from "../core/join-tries.ts";
@@ -1093,9 +1093,13 @@ export function movedText(copy: MovedCopy): string {
 
 export const RECENT_EVENTS = 5;
 
+function matchesLegacyAcquireWords(legacyOf: string, eventWords: string | null | undefined): boolean {
+  return !!eventWords && (legacyOf === eventWords || utf8Prefix(legacyOf, EVENT_WORDS_BYTES) === eventWords);
+}
+
 export function eventForAgent(event: BoxEvent, legacyError?: BoxRecord["agentError"]): BoxEvent {
   const { agentWords, ...shown } = event;
-  const legacyWords = event.kind === "acquire-failed" && legacyError && legacyError.of === event.words ? legacyError.words : null;
+  const legacyWords = event.kind === "acquire-failed" && legacyError && matchesLegacyAcquireWords(legacyError.of, event.words) ? legacyError.words : null;
   const words = agentWords ?? legacyWords ?? shown.words;
   return { ...shown, words: words ? factsOnly(words.replaceAll(holderWords(OPERATOR), agentHolderWords(OPERATOR)), "") || null : null };
 }

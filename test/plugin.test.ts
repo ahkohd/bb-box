@@ -9276,6 +9276,14 @@ test("box_status keeps a failed Docker Bubblewrap acquire factual without changi
   const withLegacyEvent = text(await tool("box_status", { box: failed.name }));
   assert.equal((withLegacyEvent.match(/Acquire failed[^\n]*Bubblewrap \(bwrap\) is missing/g) ?? []).length, 2);
   assert.doesNotMatch(withLegacyEvent, /Rebuild the box image|install its bubblewrap package/);
+
+  const longHumanError = `Acquiring the box failed: ${"detail ".repeat(170)}Rebuild the box image or install its bubblewrap package.`;
+  const shortAgentError = "Acquiring the box failed: Bubblewrap (bwrap) is missing.";
+  await app.boxes.update(failed, () => ({ error: longHumanError, agentError: { of: longHumanError, words: shortAgentError } }));
+  app.boxLog.record({ ...failure, words: longHumanError, agentWords: undefined });
+  const withTruncatedLegacyEvent = text(await tool("box_status", { box: failed.name }));
+  assert.equal((withTruncatedLegacyEvent.match(/Acquire failed[^\n]*Bubblewrap \(bwrap\) is missing/g) ?? []).length, 3);
+  assert.doesNotMatch(withTruncatedLegacyEvent, /detail detail detail/);
 });
 
 test("box_status keeps a failed Docker Bubblewrap start factual without changing human history", async (t) => {

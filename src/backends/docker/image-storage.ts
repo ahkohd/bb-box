@@ -1,7 +1,9 @@
+import { randomBytes } from "node:crypto";
 import { PRODUCT } from "../../brand.ts";
 import { recordFromJson } from "../images.ts";
 import type { DoctorCheck } from "../types.ts";
 import { DockerCli, LABELS, snapshotImagesSchema, type ContainerInfo } from "./cli.ts";
+import { trackActiveDoctorProbe } from "./codex-sandbox.ts";
 import { DOCKER_KINDS, type DockerConfig } from "./config.ts";
 import { SNAPSHOT_LABEL } from "./snapshots.ts";
 
@@ -198,10 +200,23 @@ export async function doctorDockerImageStorage(input: {
     listImageRefs(cli, ["dangling=true", `label=${LABELS.install}=${installId}`, `label=${LABELS.image}`, `label!=${SNAPSHOT_LABEL}`], signal).catch(nullUnlessAborted(signal)),
     cli.run(["system", "df", "--format", "{{json .}}"], { timeoutMs: SYSTEM_DF_TIMEOUT_MS, signal }).catch(nullUnlessAborted(signal)),
     probeImage
-      ? cli.run(["container", "run", "--rm", "--pull", "never", "--network", "none", "--entrypoint", "/bin/sh", probeImage, "-c", "df -Pk /"], {
-          timeoutMs: DISK_PROBE_TIMEOUT_MS,
-          signal,
-        }).catch(nullUnlessAborted(signal))
+      ? (() => {
+        const diskProbeName = `bbbox-disk-probe-${randomBytes(6).toString("hex")}`;
+        return trackActiveDoctorProbe(diskProbeName, () =>
+          cli.run(
+            [
+              "container", "run", "--rm", "--pull", "never", "--network", "none",
+              "--name", diskProbeName,
+              "--label", `${LABELS.backend}=docker`,
+              "--label", `${LABELS.install}=${installId}`,
+              "--label", `${LABELS.doctorProbe}=${installId}`,
+              "--entrypoint", "/bin/sh",
+              probeImage, "-c", "df -Pk /",
+            ],
+            { timeoutMs: DISK_PROBE_TIMEOUT_MS, signal },
+          ),
+        ).catch(nullUnlessAborted(signal));
+      })()
       : Promise.resolve(null),
   ]);
   signal?.throwIfAborted();

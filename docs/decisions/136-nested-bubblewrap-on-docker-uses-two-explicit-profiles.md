@@ -1,6 +1,6 @@
 # 136: Nested Bubblewrap on Docker uses two explicit profiles
 
-Status: proposed, 18 December 2026.
+Status: proposed, 18 December 2026. Partly superseded by [137](137-docker-doctor-probes-remove-by-name-and-expire-by-daemon-time.md) on removing timed-out probe containers by ID.
 
 ## Context
 

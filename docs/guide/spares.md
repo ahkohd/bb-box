@@ -47,5 +47,8 @@ BB Box replaces a spare it no longer wants. It does this when:
 - the kind's image or template was rebuilt since the spare was made, as when [standard images are rebuilt](images.md#standard-images-stay-up-to-date), so a thread never takes a box of the old build
 - the kind's default size changed
 - you lower the number of spares
+- a Docker backend's sandbox profiles changed, or its seccomp file changed or cannot be read
 
-A spare of a project's image is replaced in the same way when the image's build changes.
+A spare of a project's image is replaced in the same way when the image's build or sandbox policy changes.
+
+When you change a Docker backend's sandbox profiles, upkeep starts replacing spares whose policy no longer matches. Acquiring a box through BB Box checks each spare's policy at once and skips one that is out of date before upkeep finishes. A spare you pick directly in BB's machine picker before upkeep replaces it keeps its old policy.

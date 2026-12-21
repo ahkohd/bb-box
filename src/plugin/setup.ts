@@ -657,9 +657,9 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
   const pins = setupDir();
   const images: ImageFacts = {
     pins: (set) => pinsDigest(pins, set),
-    async bbApp() {
+    async bbApp(signal) {
       const url = bb.server.experimental_appUrl;
-      return url ? bbAppDigest(url).catch(() => null) : null;
+      return url ? bbAppDigest(url, signal).catch(() => null) : null;
     },
     program: (kind, backendId) => imageProgram(pins, kind, backendId),
     chrome: (arch) => chromePin(pins, arch),
@@ -1784,7 +1784,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       const tested = configuration.liveRevision;
       const reports = await Promise.all(
         backends.on().map(async (backend) => {
-          const doctor = await boundedDoctor((bounded) => backend.doctor(bounded), DOCTOR_TIMEOUT_MS, signal);
+          const doctor = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), DOCTOR_TIMEOUT_MS, signal);
           const short = warmChecks(backends.warmShort(backend.id));
           const report = short.length ? { ...doctor, checks: [...doctor.checks, ...short] } : doctor;
           await configuration.recordDoctor(backend.id, report, tested);

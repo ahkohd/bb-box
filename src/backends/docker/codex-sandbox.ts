@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { AudienceError, type SpareSettingsCheck } from "../types.ts";
+import { AudienceError, type ScheduleTimer, type SpareSettingsCheck } from "../types.ts";
 import { LABELS, type ContainerInfo, type DockerCli } from "./cli.ts";
 import { BOX_USER } from "./transport.ts";
 
@@ -13,20 +13,13 @@ export interface PassedRequiredSandboxProbe {
   readonly isolated: string;
 }
 
-export interface CodexSandboxBudgets {
-  readonly requiredReserveMs?: number;
-  readonly requiredCleanupReserveMs?: number;
-  readonly optionalBudgetMs?: number;
-  readonly optionalFloorMs?: number;
-  readonly optionalCleanupMarginMs?: number;
-  readonly cleanupReserveMs?: number;
-}
-
 export interface CodexSandboxRequiredOptions {
   readonly installId: string;
   readonly deadlineMs: number;
+  readonly dockerCallMs?: number;
+  readonly laterChecksReserveMs?: number;
   readonly now?: () => number;
-  readonly budgets?: CodexSandboxBudgets;
+  readonly schedule?: ScheduleTimer;
 }
 
 export interface CodexSandboxRequiredResult {
@@ -34,6 +27,7 @@ export interface CodexSandboxRequiredResult {
   readonly failures: readonly string[];
   readonly details: readonly string[];
   readonly timedOut: boolean;
+  readonly policyFailed: boolean;
   readonly maxProbeMs: number;
 }
 
@@ -41,8 +35,9 @@ export interface CodexSandboxOptionalOptions {
   readonly installId: string;
   readonly deadlineMs: number;
   readonly maxProbeMs: number;
+  readonly dockerCallMs?: number;
   readonly now?: () => number;
-  readonly budgets?: CodexSandboxBudgets;
+  readonly schedule?: ScheduleTimer;
 }
 
 export interface SeccompBomProblem {
@@ -56,18 +51,27 @@ export const CODEX_SANDBOX_FIX = "See setup/docker/README.md: check the seccomp 
 
 export const CODEX_SANDBOX_TIMEOUT_FIX = "Check whether the Docker connection is slow or Bubblewrap hangs in the image, as well as the seccomp file where the Docker CLI runs and the enforcing AppArmor profile and user namespace policy on the Docker host (see setup/docker/README.md).";
 
+export const CODEX_SANDBOX_MIXED_FIX = "For the check that failed, check the seccomp file where the Docker CLI runs and the enforcing AppArmor profile and user namespace policy on the Docker host (see setup/docker/README.md). For the check that did not finish in time, check whether the Docker connection is slow or Bubblewrap hangs in the image.";
+
+export function codexSandboxFix(required: Pick<CodexSandboxRequiredResult, "timedOut" | "policyFailed">): string {
+  if (required.policyFailed && required.timedOut) return CODEX_SANDBOX_MIXED_FIX;
+  return required.timedOut ? CODEX_SANDBOX_TIMEOUT_FIX : CODEX_SANDBOX_FIX;
+}
+
 const UTF8_BOM = "\uFEFF";
 const REQUIRED_PROBE_TIMEOUT_MS = 30_000;
 const REQUIRED_DOCTOR_RESERVE_MS = 5_000;
 const REQUIRED_CLEANUP_RESERVE_MS = 2_500;
 const MIN_REQUIRED_PROBE_MS = 250;
+const REQUIRED_ATTEMPT_HEADROOM = 4.5;
 const OPTIONAL_PROBE_TIMEOUT_MS = 10_000;
 const OPTIONAL_PROBES_BUDGET_MS = 10_000;
 const OPTIONAL_PROBE_FLOOR_MS = 3_000;
 const MIN_OPTIONAL_PROBE_MS = 250;
 const CLEANUP_RESERVE_MS = 1_500;
-const CLEANUP_DOCKER_CALLS = 2;
+const CLEANUP_DOCKER_CALLS = 1;
 const CLEANUP_MARGIN_MS = 500;
+const DEADLINE_CLEANUP_WAIT_MS = 750;
 const OPTIONAL_CLEANUP_MARGIN_MS = 1_000;
 const OPTIONAL_TRIAL_HEADROOM = 1.1;
 const REQUIRED_DOCTOR_TIMEOUT_DETAIL = "The Bubblewrap check did not finish within doctor's time limit.";
@@ -287,18 +291,26 @@ fi
 
 type ProbeMode = "box" | "claude" | "shared";
 
-async function removeProbeContainer(cli: DockerCli, name: string, installId: string): Promise<void> {
-  const found = await cli.inspectForRemoval(name).catch(() => null);
-  if (
-    !found ||
-    found.labels[LABELS.backend] !== "docker" ||
-    found.labels[LABELS.install] !== installId ||
-    found.labels[LABELS.sandboxProbe] !== installId
-  ) return;
-  await cli.run(["container", "rm", "--force", found.id], { timeoutMs: 30_000 }).catch(() => undefined);
+const ACTIVE_DOCTOR_PROBES = new Set<string>();
+
+export function isActiveDoctorProbe(name: string): boolean {
+  return ACTIVE_DOCTOR_PROBES.has(name);
 }
 
-function isTimeoutAbort(signal?: AbortSignal): boolean {
+export async function trackActiveDoctorProbe<T>(name: string, run: () => Promise<T>): Promise<T> {
+  ACTIVE_DOCTOR_PROBES.add(name);
+  try {
+    return await run();
+  } finally {
+    ACTIVE_DOCTOR_PROBES.delete(name);
+  }
+}
+
+async function removeProbeContainer(cli: DockerCli, name: string): Promise<void> {
+  await cli.run(["container", "rm", "--force", name], { timeoutMs: 30_000 }).catch(() => undefined);
+}
+
+export function isTimeoutAbort(signal?: AbortSignal): boolean {
   return !!signal?.aborted && signal.reason instanceof Error && signal.reason.name === "TimeoutError";
 }
 
@@ -311,47 +323,67 @@ class ProbeTimeoutError extends AudienceError {
 type ProbeCleanup = {
   readonly name: string;
   readonly installId: string;
+  readonly deadlineMs: number;
   readonly waitUntilMs?: number;
   readonly now: () => number;
+  readonly schedule: ScheduleTimer;
 };
+
+function unrefSchedule(fn: () => void, delayMs: number): () => void {
+  const timer = setTimeout(fn, delayMs);
+  timer.unref();
+  return () => clearTimeout(timer);
+}
+
+function cleanupWaitMs(waitUntilMs: number | undefined, deadlineMs: number, now: number, signal?: AbortSignal): number {
+  const graceLimitMs = deadlineMs + DEADLINE_CLEANUP_WAIT_MS;
+  if (isTimeoutAbort(signal)) return Math.max(0, Math.min(DEADLINE_CLEANUP_WAIT_MS, graceLimitMs - now));
+  const targetMs = waitUntilMs === undefined
+    ? graceLimitMs
+    : Math.min(graceLimitMs, Math.max(waitUntilMs, now + DEADLINE_CLEANUP_WAIT_MS));
+  return Math.max(0, targetMs - now);
+}
 
 async function waitForProbeCleanup(
   removing: Promise<void>,
-  waitUntilMs: number | undefined,
-  now: () => number,
+  cleanup: ProbeCleanup,
   signal?: AbortSignal,
 ): Promise<void> {
-  if (isTimeoutAbort(signal)) {
-    void removing;
-    return;
-  }
-  if (signal?.aborted || waitUntilMs === undefined) {
+  if (signal?.aborted && !isTimeoutAbort(signal)) {
     await removing;
     return;
   }
-  const remainingMs = waitUntilMs - now();
-  if (remainingMs <= 0) {
+  const initialWaitMs = cleanupWaitMs(cleanup.waitUntilMs, cleanup.deadlineMs, cleanup.now(), signal);
+  if (initialWaitMs <= 0) {
     void removing;
     return;
   }
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancelTimer: (() => void) | undefined;
   let onAbort: (() => void) | undefined;
   try {
     await Promise.race([
       removing,
       new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, remainingMs);
-        timer.unref();
-        if (signal) {
+        const waitEndsAt = cleanup.now() + initialWaitMs;
+        cancelTimer = cleanup.schedule(resolve, initialWaitMs);
+        if (signal && !signal.aborted) {
           onAbort = () => {
-            if (isTimeoutAbort(signal)) resolve();
+            if (!isTimeoutAbort(signal)) return;
+            const shortWaitMs = cleanupWaitMs(cleanup.waitUntilMs, cleanup.deadlineMs, cleanup.now(), signal);
+            if (cleanup.now() + shortWaitMs >= waitEndsAt) return;
+            cancelTimer?.();
+            if (shortWaitMs <= 0) {
+              resolve();
+              return;
+            }
+            cancelTimer = cleanup.schedule(resolve, shortWaitMs);
           };
           signal.addEventListener("abort", onAbort, { once: true });
         }
       }),
     ]);
   } finally {
-    if (timer) clearTimeout(timer);
+    cancelTimer?.();
     if (signal && onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
@@ -365,18 +397,22 @@ async function probe(
   signal?: AbortSignal,
   cleanup?: ProbeCleanup,
 ): Promise<string> {
-  let result;
-  try {
-    result = await cli.run([...args, "-c", PROBE, "bbbox-codex-sandbox", profile, mode], { timeoutMs, signal });
-  } catch (error) {
-    if (cleanup) {
-      await waitForProbeCleanup(removeProbeContainer(cli, cleanup.name, cleanup.installId), cleanup.waitUntilMs, cleanup.now, signal);
+  const runCommand = async () => {
+    let result;
+    try {
+      result = await cli.run([...args, "-c", PROBE, "bbbox-codex-sandbox", profile, mode], { timeoutMs, signal });
+    } catch (error) {
+      if (cleanup) {
+        await waitForProbeCleanup(removeProbeContainer(cli, cleanup.name), cleanup, signal);
+      }
+      throw error;
     }
-    throw error;
-  }
-  if (result.timedOut && cleanup) {
-    await waitForProbeCleanup(removeProbeContainer(cli, cleanup.name, cleanup.installId), cleanup.waitUntilMs, cleanup.now, signal);
-  }
+    if (result.timedOut && cleanup) {
+      await waitForProbeCleanup(removeProbeContainer(cli, cleanup.name), cleanup, signal);
+    }
+    return result;
+  };
+  const result = cleanup ? await trackActiveDoctorProbe(cleanup.name, runCommand) : await runCommand();
   if (result.exitCode !== 0 || result.timedOut) {
     const reason = result.stdoutTruncated ? undefined : /^Bubblewrap failure: ([^\r\n]+)$/.exec(result.stdout.trim())?.[1];
     const agent = result.timedOut ? "The Bubblewrap check did not finish in time."
@@ -405,8 +441,10 @@ async function runImageProbe(
   installId: string,
   mode: ProbeMode,
   timeoutMs: number,
+  deadlineMs: number,
   cleanupWaitUntilMs: number,
   now: () => number,
+  schedule: ScheduleTimer,
   signal?: AbortSignal,
 ): Promise<string> {
   const name = `bbbox-sandbox-probe-${randomBytes(6).toString("hex")}`;
@@ -419,7 +457,14 @@ async function runImageProbe(
     "--user", BOX_USER, "--entrypoint", "/bin/sh",
     ...codexSandboxArgs(profiles), image,
   ];
-  return probe(cli, args, profiles.apparmor, mode, timeoutMs, signal, { name, installId, waitUntilMs: cleanupWaitUntilMs, now });
+  return probe(cli, args, profiles.apparmor, mode, timeoutMs, signal, {
+    name,
+    installId,
+    deadlineMs,
+    waitUntilMs: cleanupWaitUntilMs,
+    now,
+    schedule,
+  });
 }
 
 function sliceRequiredTimeout(deadline: number, remainingImages: number, now: number): number {
@@ -437,8 +482,19 @@ export async function probeCodexSandboxRequired(
   signal?: AbortSignal,
 ): Promise<CodexSandboxRequiredResult> {
   const now = options.now ?? (() => Date.now());
-  const requiredReserveMs = options.budgets?.requiredReserveMs ?? REQUIRED_DOCTOR_RESERVE_MS;
-  const requiredCleanupReserveMs = options.budgets?.requiredCleanupReserveMs ?? REQUIRED_CLEANUP_RESERVE_MS;
+  const schedule = options.schedule ?? unrefSchedule;
+  const dockerCallMs = Math.max(0, options.dockerCallMs ?? 0);
+  const cleanupReserveMs = Math.max(CLEANUP_RESERVE_MS, dockerCallMs * CLEANUP_DOCKER_CALLS + CLEANUP_MARGIN_MS);
+  const laterChecksReserveMs = Math.max(0, options.laterChecksReserveMs ?? 0);
+  const desiredReserveMs = Math.max(REQUIRED_DOCTOR_RESERVE_MS, cleanupReserveMs + laterChecksReserveMs);
+  const minAttemptMs = images.length * Math.max(MIN_REQUIRED_PROBE_MS, Math.ceil(dockerCallMs * REQUIRED_ATTEMPT_HEADROOM));
+  const remainingAtStartMs = Math.max(0, options.deadlineMs - now());
+  const maxReserveForAttemptMs = Math.max(cleanupReserveMs, remainingAtStartMs - minAttemptMs);
+  const requiredReserveMs = Math.min(desiredReserveMs, maxReserveForAttemptMs);
+  const requiredCleanupReserveMs = Math.min(
+    Math.max(REQUIRED_CLEANUP_RESERVE_MS, laterChecksReserveMs),
+    Math.max(0, requiredReserveMs - cleanupReserveMs),
+  );
   const failures: string[] = [];
   const passed: PassedRequiredSandboxProbe[] = [];
   const details: string[] = [];
@@ -447,6 +503,7 @@ export async function probeCodexSandboxRequired(
   let remainingImages = images.length;
   let maxProbeMs = 0;
   let timedOut = false;
+  let policyFailed = false;
   let budgetExhausted = isTimeoutAbort(signal);
   for (const image of images) {
     const sliceMs = budgetExhausted ? 0 : sliceRequiredTimeout(requiredDeadline, remainingImages, now());
@@ -460,7 +517,9 @@ export async function probeCodexSandboxRequired(
     }
     const started = now();
     try {
-      const isolated = await runImageProbe(cli, image, profiles, options.installId, "box", sliceMs, cleanupWaitUntilMs, now, signal);
+      const isolated = await runImageProbe(
+        cli, image, profiles, options.installId, "box", sliceMs, options.deadlineMs, cleanupWaitUntilMs, now, schedule, signal,
+      );
       maxProbeMs = Math.max(maxProbeMs, Math.max(0, now() - started));
       passed.push({ image, isolated });
       details.push(`${image}: Network-isolated Bubblewrap: ${isolated}`);
@@ -473,13 +532,14 @@ export async function probeCodexSandboxRequired(
         failures.push(entry);
         details.push(entry);
       } else {
+        policyFailed = true;
         const entry = `${image}: ${error instanceof Error ? error.message : String(error)}`;
         failures.push(entry);
         details.push(entry);
       }
     }
   }
-  return { passed, failures, details, timedOut, maxProbeMs };
+  return { passed, failures, details, timedOut, policyFailed, maxProbeMs };
 }
 
 export async function probeCodexSandboxOptional(
@@ -490,26 +550,26 @@ export async function probeCodexSandboxOptional(
   signal?: AbortSignal,
 ): Promise<readonly string[]> {
   const now = options.now ?? (() => Date.now());
-  const optionalBudgetMs = options.budgets?.optionalBudgetMs ?? OPTIONAL_PROBES_BUDGET_MS;
-  const optionalFloorMs = options.budgets?.optionalFloorMs ?? OPTIONAL_PROBE_FLOOR_MS;
-  const cleanupReserveBaseMs = options.budgets?.cleanupReserveMs ?? CLEANUP_RESERVE_MS;
-  const optionalCleanupMarginMs = options.budgets?.optionalCleanupMarginMs ?? OPTIONAL_CLEANUP_MARGIN_MS;
-  const cleanupReserveMs = Math.max(cleanupReserveBaseMs, options.maxProbeMs * CLEANUP_DOCKER_CALLS + CLEANUP_MARGIN_MS);
+  const schedule = options.schedule ?? unrefSchedule;
+  const callLatencyMs = Math.max(options.maxProbeMs, Math.max(0, options.dockerCallMs ?? 0));
+  const cleanupReserveMs = Math.max(CLEANUP_RESERVE_MS, callLatencyMs * CLEANUP_DOCKER_CALLS + CLEANUP_MARGIN_MS);
   const minTrialMs = Math.max(MIN_OPTIONAL_PROBE_MS, Math.ceil(options.maxProbeMs * OPTIONAL_TRIAL_HEADROOM));
-  const optionalDeadline = Math.min(now() + optionalBudgetMs, options.deadlineMs - cleanupReserveMs);
-  const cleanupWaitUntilMs = options.deadlineMs - optionalCleanupMarginMs;
+  const optionalDeadline = Math.min(now() + OPTIONAL_PROBES_BUDGET_MS, options.deadlineMs - cleanupReserveMs);
+  const cleanupWaitUntilMs = options.deadlineMs - OPTIONAL_CLEANUP_MARGIN_MS;
   let remainingProbes = passed.length * 2;
   let budgetExhausted = isTimeoutAbort(signal);
   const details: string[] = [];
   for (const { image, isolated } of passed) {
-    const claudeTimeout = budgetExhausted ? 0 : sliceOptionalTimeout(optionalDeadline, remainingProbes, minTrialMs, optionalFloorMs, now());
+    const claudeTimeout = budgetExhausted ? 0 : sliceOptionalTimeout(optionalDeadline, remainingProbes, minTrialMs, OPTIONAL_PROBE_FLOOR_MS, now());
     remainingProbes--;
     let claude: string;
     if (claudeTimeout === 0) {
       claude = `${CLAUDE_PREFIX}skipped after the optional checks reached their time limit.`;
     } else {
       try {
-        claude = await runImageProbe(cli, image, profiles, options.installId, "claude", claudeTimeout, cleanupWaitUntilMs, now, signal);
+        claude = await runImageProbe(
+          cli, image, profiles, options.installId, "claude", claudeTimeout, options.deadlineMs, cleanupWaitUntilMs, now, schedule, signal,
+        );
       } catch (error) {
         if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
         if (isTimeoutAbort(signal)) {
@@ -521,14 +581,16 @@ export async function probeCodexSandboxOptional(
       }
     }
 
-    const sharedTimeout = budgetExhausted ? 0 : sliceOptionalTimeout(optionalDeadline, remainingProbes, minTrialMs, optionalFloorMs, now());
+    const sharedTimeout = budgetExhausted ? 0 : sliceOptionalTimeout(optionalDeadline, remainingProbes, minTrialMs, OPTIONAL_PROBE_FLOOR_MS, now());
     remainingProbes--;
     let shared: string;
     if (sharedTimeout === 0) {
       shared = "Skipped after the optional checks reached their time limit.";
     } else {
       try {
-        shared = await runImageProbe(cli, image, profiles, options.installId, "shared", sharedTimeout, cleanupWaitUntilMs, now, signal);
+        shared = await runImageProbe(
+          cli, image, profiles, options.installId, "shared", sharedTimeout, options.deadlineMs, cleanupWaitUntilMs, now, schedule, signal,
+        );
       } catch (error) {
         if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
         if (isTimeoutAbort(signal)) {

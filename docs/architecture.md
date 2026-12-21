@@ -1081,7 +1081,13 @@ Code in [src/backends/docker/](../src/backends/docker/). Set up by
   box only through `docker exec`, so BB's server needs no network path to
   a box ([031](decisions/031-docker-boxes-are-reached-through-docker-exec.md)).
 - A box is a container named `bbbox-<box ID>`, with labels set at creation
-  that name the backend, install, box, thread, name and kind. Its size is
+  that name the backend, install, box, thread, name and kind. Temporary
+  doctor probe containers carry `bbbox.backend=docker`, `bbbox.install`
+  and either `bbbox.sandbox-probe` (for Bubblewrap trials) or
+  `bbbox.doctor-probe` (for the image-storage disk probe), all set to the
+  install ID; they are excluded from box listings and capacity counts, and
+  doctor and sweeps remove expired leftovers after their lifetime
+  ([137](decisions/137-docker-doctor-probes-remove-by-name-and-expire-by-daemon-time.md)). Its size is
   `--cpus` and `--memory`; it shares the host's disk, so a disk size is
   refused. It runs under `--init` with the image's start script and no
   systemd ([013](decisions/013-docker-boxes-run-unprivileged.md)), with

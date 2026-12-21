@@ -71,6 +71,7 @@ export const LABELS = {
   fromSnapshot: "bbbox.from-snapshot",
   sandboxAppArmor: "bbbox.sandbox-apparmor",
   sandboxProbe: "bbbox.sandbox-probe",
+  doctorProbe: "bbbox.doctor-probe",
 } as const;
 
 export interface DockerInfo {
@@ -100,10 +101,12 @@ export interface DockerInfo {
   /** NVIDIA GPUs the daemon lists as CDI devices, one name each, such as nvidia.com/gpu=0. */
   readonly gpus: readonly string[];
   readonly allGpus: boolean;
+  readonly systemTimeMs?: number | null;
 }
 
 export interface ContainerInfo {
   readonly id: string;
+  readonly createdAtMs?: number | null;
   readonly privileged: boolean | null;
   readonly securityOptions: readonly string[] | null;
   /** Without Docker's leading "/". */
@@ -128,7 +131,7 @@ const LARGE_INSPECT_MIB = 16;
 const SECURITY_OPTIONS_OMITTED = null;
 
 const CONTAINER_METADATA_WITHOUT_SECURITY_OPTIONS_FORMAT = [
-  '{"Id":{{json .Id}},"Name":{{json .Name}},"Image":{{json .Image}},',
+  '{"Id":{{json .Id}},"Created":{{json .Created}},"Name":{{json .Name}},"Image":{{json .Image}},',
   '"Config":{"Labels":{{json .Config.Labels}}},"State":{{json .State}},',
   '"NetworkSettings":{{json .NetworkSettings}},"HostConfig":{',
   '"Privileged":{{json .HostConfig.Privileged}},"NanoCpus":{{json .HostConfig.NanoCpus}},',
@@ -173,9 +176,16 @@ export function listsAllGpus(devices: unknown): boolean {
   return (Array.isArray(devices) ? devices : []).map((device) => record(device)).some((device) => device.Source === "cdi" && device.ID === "nvidia.com/gpu=all");
 }
 
+function parseTimestampMs(value: unknown): number | null {
+  if (typeof value !== "string" || !value) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 export function parseInfo(text: string): DockerInfo {
   const info = record(JSON.parse(text));
   const security = Array.isArray(info.SecurityOptions) ? info.SecurityOptions.map(String) : [];
+  const systemTimeMs = parseTimestampMs(info.SystemTime);
   return {
     id: typeof info.ID === "string" ? info.ID : "",
     name: typeof info.Name === "string" ? info.Name : "",
@@ -194,6 +204,7 @@ export function parseInfo(text: string): DockerInfo {
     cpuset: info.CPUSet !== false,
     gpus: gpusOf(info.DiscoveredDevices),
     allGpus: listsAllGpus(info.DiscoveredDevices),
+    ...(systemTimeMs !== null ? { systemTimeMs } : {}),
   };
 }
 
@@ -211,8 +222,10 @@ export function parseContainers(text: string): ContainerInfo[] {
     }
     const nanoCpus = Number(host.NanoCpus) || 0;
     const memory = Number(host.Memory) || 0;
+    const createdAtMs = parseTimestampMs(container.Created);
     return {
       id: String(container.Id ?? ""),
+      ...(createdAtMs !== null ? { createdAtMs } : {}),
       privileged: typeof host.Privileged === "boolean" ? host.Privileged : null,
       securityOptions: Array.isArray(host.SecurityOpt) && host.SecurityOpt.every((option) => typeof option === "string")
         ? host.SecurityOpt : SECURITY_OPTIONS_OMITTED,
