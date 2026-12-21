@@ -88,6 +88,35 @@ test("a failed check, a backend with a problem and a default kind that is off ar
   ]);
   const unfinished = { ...state([{ id: "a", enabled: false }]), problems: [{ path: "backends.a.url", message: "Set the API URL." }] };
   expect(backendHealth(unfinished, unfinished.document.backends[0]!, NOW)).toMatchObject({ status: "unfinished", words: "Not finished", detail: "Set the API URL." });
+
+  const timedOutRequired = state([{ id: "a", checkedAgo: 60_000, ok: false }]);
+  const withSkippedRequired: ConfigState = {
+    ...timedOutRequired,
+    backends: [
+      {
+        ...timedOutRequired.backends[0]!,
+        doctor: {
+          at: NOW - 60_000,
+          revision: 5,
+          report: {
+            ok: false,
+            summary: "Image bbbox/linux:1: Skipped because doctor did not have enough time left before its time limit.",
+            checks: [
+              { id: "docker.ssh", name: "SSH connection reuse", status: "warn", detail: "Each call logs in again.", fix: "Set ControlMaster." },
+              { id: "image.bbbox/linux:1", name: "Image bbbox/linux:1", status: "skipped", detail: "Skipped because doctor did not have enough time left before its time limit.", fix: "Check the Docker connection, then run the checks again." },
+            ],
+            notes: [],
+          },
+        },
+      },
+    ],
+  };
+  expect(backendHealth(withSkippedRequired, withSkippedRequired.document.backends[0]!, NOW)).toMatchObject({
+    status: "failing",
+    words: "Not working",
+    detail: "Image bbbox/linux:1: Skipped because doctor did not have enough time left before its time limit.",
+    fix: "Check the Docker connection, then run the checks again.",
+  });
 });
 
 test("a kind no backend you have makes is quiet, and one whose backends cannot make it now is not", () => {

@@ -1,5 +1,6 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
@@ -11,6 +12,8 @@ import { type AcquireHooks, type BoxIdentity, type FieldValue } from "../src/bac
 import { Boxes, SPARES, describeError, describeErrorForAgent, errorForAgent } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import { boundedDoctor } from "../src/plugin/configuration.ts";
+import { bbAppDigest } from "../src/plugin/docker-images.ts";
+import { doctorText } from "../src/plugin/views.ts";
 import { dockerConfig, fakeDockerHost } from "./fake-docker.ts";
 import { MemoryStorage, tempDir, testContext } from "./helpers.ts";
 import { COMMAND, readyBox, standing, world } from "./snapshot-world.ts";
@@ -2215,15 +2218,37 @@ test("boundedDoctor returns a whole report with skipped checks at 3 s per Docker
   const daemonReport = await boundedDoctor((bounded, deadlineMs) => daemonBackend.doctor(bounded, deadlineMs), 30_000, undefined, daemonClock);
   assert.equal(daemonReport.ok, false);
   assert.doesNotMatch(JSON.stringify(daemonReport.checks), /The checks took longer than 30 s\./);
-  assert.equal(daemonReport.checks.find((entry) => entry.id === "docker.cli")?.status, "ok");
-  assert.equal(daemonReport.checks.find((entry) => entry.id === "docker.daemon")?.status, "skipped");
-  assert.match(daemonReport.checks.find((entry) => entry.id === "docker.daemon")?.detail ?? "", /time limit/i);
-  assert.equal(daemonReport.checks.find((entry) => entry.id === "docker.snapshots")?.status, "skipped");
+  assert.deepEqual(
+    daemonReport.checks.map((entry) => [entry.id, entry.status]),
+    [
+      ["docker.cli", "ok"],
+      ["docker.daemon", "skipped"],
+      ["docker.limits", "skipped"],
+      ["docker.cpuset", "skipped"],
+      ["docker.lxcfs", "skipped"],
+      ["docker.apparmor", "skipped"],
+      ["image.bbbox/linux:1", "skipped"],
+      ["docker.image-storage", "skipped"],
+      ["docker.network", "skipped"],
+      ["docker.privileged", "skipped"],
+      ["docker.capacity", "skipped"],
+      ["docker.sizes", "skipped"],
+      ["docker.snapshots", "skipped"],
+      ["docker.snapshot-leftovers", "skipped"],
+      ["docker.kept-snapshots", "skipped"],
+      ["docker.snapshot-layers", "skipped"],
+    ],
+  );
+  for (const skipped of daemonReport.checks.slice(1)) {
+    assert.match(skipped.detail, /time limit/i, JSON.stringify(skipped));
+  }
 });
 
-test("image-storage df probe carries install and doctor-probe labels, held excludes it, and doctor and maintain remove leftover probes", async () => {
-  const { fake, fields } = setup();
-  const backend = new DockerBackend(dockerConfig(fields), testContext(), { binary: fake.binary, readyTimeoutMs: 2_000 });
+test("image-storage df probe carries install and doctor-probe labels, held excludes it, and doctor and maintain remove only expired leftovers by daemon time", async () => {
+  const baseMs = Date.UTC(2026, 11, 21, 12, 0, 0);
+  const { fake, fields } = setup({ systemTime: new Date(baseMs).toISOString() });
+  const clock = createTestClock(baseMs);
+  const backend = new DockerBackend(dockerConfig(fields), testContext(), { binary: fake.binary, readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule });
   const report = await backend.doctor(signal());
   assert.equal(report.ok, true);
 
@@ -2233,33 +2258,385 @@ test("image-storage df probe carries install and doctor-probe labels, held exclu
   assert.ok(dfCall.includes("bbbox.install=test"));
   assert.ok(dfCall.includes("bbbox.doctor-probe=test"));
 
-  const seedLeftover = (name: string, labels: Record<string, string>) => {
+  let nextSeedId = 1;
+  const seedLeftover = (name: string, labels: Record<string, string>, status: "created" | "running", createdAtMs: number | null) => {
     const dirPath = join(fake.root, "containers", name);
     mkdirSync(dirPath, { recursive: true });
     writeFileSync(join(dirPath, "config.json"), JSON.stringify({
-      Id: `deadbeef${name.replace(/[^a-f0-9]/gi, "").padEnd(56, "0").slice(0, 56)}`,
+      Id: `deadbeef${String(nextSeedId++).padStart(56, "0")}`,
+      ...(createdAtMs !== null ? { Created: new Date(createdAtMs).toISOString() } : {}),
       Name: `/${name}`,
       Image: "bbbox/linux:1",
       Config: { Labels: labels, Env: [] },
-      State: { Status: "created", Running: false, ExitCode: 0 },
+      State: { Status: status, Running: status === "running", ExitCode: 0 },
       HostConfig: { AutoRemove: true, Privileged: false, NanoCpus: 0, Memory: 0, CpusetCpus: "" },
       NetworkSettings: { Networks: {} },
     }));
   };
 
-  seedLeftover("bbbox-sandbox-probe-leftover1", { "bbbox.backend": "docker", "bbbox.install": "test", "bbbox.sandbox-probe": "test" });
-  seedLeftover("bbbox-disk-probe-leftover1", { "bbbox.backend": "docker", "bbbox.install": "test", "bbbox.doctor-probe": "test" });
-  seedLeftover("bbbox-sandbox-probe-other", { "bbbox.backend": "docker", "bbbox.install": "other", "bbbox.sandbox-probe": "other" });
+  const ownSandbox = { "bbbox.backend": "docker", "bbbox.install": "test", "bbbox.sandbox-probe": "test" };
+  const ownDisk = { "bbbox.backend": "docker", "bbbox.install": "test", "bbbox.doctor-probe": "test" };
+  const foreignSandbox = { "bbbox.backend": "docker", "bbbox.install": "other", "bbbox.sandbox-probe": "other" };
+
+  seedLeftover("bbbox-sandbox-probe-youngcreated", ownSandbox, "created", baseMs - 10_000);
+  seedLeftover("bbbox-sandbox-probe-youngrunning", ownSandbox, "running", baseMs - 15_000);
+  seedLeftover("bbbox-disk-probe-youngcreated", ownDisk, "created", baseMs - 20_000);
+  seedLeftover("bbbox-sandbox-probe-oldcreated", ownSandbox, "created", baseMs - 130_000);
+  seedLeftover("bbbox-sandbox-probe-oldrunning", ownSandbox, "running", baseMs - 130_000);
+  seedLeftover("bbbox-disk-probe-oldcreated", ownDisk, "created", baseMs - 130_000);
+  seedLeftover("bbbox-disk-probe-oldrunning", ownDisk, "running", baseMs - 130_000);
+  seedLeftover("bbbox-sandbox-probe-nocreated", ownSandbox, "created", null);
+  seedLeftover("bbbox-sandbox-probe-other", foreignSandbox, "created", baseMs - 300_000);
 
   assert.deepEqual(await backend.held(signal()), []);
 
   const afterDoctor = await backend.doctor(signal());
   assert.equal(afterDoctor.ok, true);
-  assert.deepEqual(fake.containers(), ["bbbox-sandbox-probe-other"]);
+  assert.deepEqual(fake.containers().sort(), [
+    "bbbox-disk-probe-youngcreated",
+    "bbbox-sandbox-probe-nocreated",
+    "bbbox-sandbox-probe-other",
+    "bbbox-sandbox-probe-youngcreated",
+    "bbbox-sandbox-probe-youngrunning",
+  ]);
 
-  seedLeftover("bbbox-sandbox-probe-leftover2", { "bbbox.backend": "docker", "bbbox.install": "test", "bbbox.sandbox-probe": "test" });
-  seedLeftover("bbbox-disk-probe-leftover2", { "bbbox.backend": "docker", "bbbox.install": "test", "bbbox.doctor-probe": "test" });
-
+  const laterMs = baseMs + 130_000;
+  clock.advanceTo(laterMs);
+  fake.set({ systemTime: new Date(laterMs).toISOString() });
   await backend.maintain(signal());
-  assert.deepEqual(fake.containers(), ["bbbox-sandbox-probe-other"]);
+  assert.deepEqual(fake.containers().sort(), [
+    "bbbox-sandbox-probe-nocreated",
+    "bbbox-sandbox-probe-other",
+  ]);
+});
+
+test("an in-process active probe is not removed by concurrent maintain even if daemon time advances past the leftover lifetime", async () => {
+  const baseMs = Date.UTC(2026, 11, 21, 12, 0, 0);
+  const { fake, fields } = setup({ systemTime: new Date(baseMs).toISOString() });
+  const clock = createTestClock(baseMs);
+  let markProbeActive!: () => void;
+  const probeActive = new Promise<void>((resolve) => {
+    markProbeActive = resolve;
+  });
+  let releaseProbe!: () => void;
+  const probeGate = new Promise<void>((resolve) => {
+    releaseProbe = resolve;
+  });
+  let activeProbeName: string | null = null;
+
+  class HoldingProbeCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      const nameAt = args.indexOf("--name");
+      const name = nameAt >= 0 ? args[nameAt + 1] : null;
+      if (args.includes("bbbox-codex-sandbox") && args.at(-1) === "box" && name && !activeProbeName) {
+        activeProbeName = name;
+        const dirPath = join(fake.root, "containers", name);
+        mkdirSync(dirPath, { recursive: true });
+        writeFileSync(join(dirPath, "config.json"), JSON.stringify({
+          Id: "a".repeat(64),
+          Created: new Date(baseMs).toISOString(),
+          Name: `/${name}`,
+          Image: "bbbox/linux:1",
+          Config: { Labels: { "bbbox.backend": "docker", "bbbox.install": "test", "bbbox.sandbox-probe": "test" }, Env: [] },
+          State: { Status: "running", Running: true, ExitCode: 0 },
+          HostConfig: { AutoRemove: true, Privileged: false, NanoCpus: 0, Memory: 0, CpusetCpus: "" },
+          NetworkSettings: { Networks: {} },
+        }));
+        markProbeActive();
+        await probeGate;
+      }
+      return super.run(args, runOptions);
+    }
+  }
+
+  const backendA = new DockerBackend(dockerConfig(fields), testContext(), {
+    cliReachingAHostAnotherBackendMade: new HoldingProbeCli(null, fake.binary),
+    readyTimeoutMs: 2_000,
+    now: clock.now,
+    schedule: clock.schedule,
+  });
+  const backendB = new DockerBackend(dockerConfig(fields), testContext(), {
+    binary: fake.binary,
+    readyTimeoutMs: 2_000,
+    now: clock.now,
+    schedule: clock.schedule,
+  });
+
+  const doctorA = backendA.doctor(signal());
+  await probeActive;
+  assert.ok(activeProbeName && fake.containers().includes(activeProbeName));
+
+  const expiredMs = baseMs + 180_000;
+  clock.advanceTo(expiredMs);
+  fake.set({ systemTime: new Date(expiredMs).toISOString() });
+  await backendB.maintain(signal());
+  assert.ok(fake.containers().includes(activeProbeName!), "active in-process probe must stay");
+
+  releaseProbe();
+  const reportA = await doctorA;
+  assert.equal(reportA.ok, true, JSON.stringify(reportA.checks));
+  assert.equal(reportA.checks.find((entry) => entry.id === CHECK)?.status, "ok");
+});
+
+test("probe containers of local and foreign installs do not count against Docker host box room", async () => {
+  const baseMs = Date.UTC(2026, 11, 21, 12, 0, 0);
+  const { fake, fields } = setup({ systemTime: new Date(baseMs).toISOString() });
+  const clock = createTestClock(baseMs);
+  const backend = new DockerBackend(
+    dockerConfig({ ...fields, boxes: 2 }),
+    testContext(),
+    { binary: fake.binary, readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  await backend.acquire(BOX, null, hooks, signal());
+
+  const seedProbe = (name: string, labels: Record<string, string>) => {
+    const dirPath = join(fake.root, "containers", name);
+    mkdirSync(dirPath, { recursive: true });
+    writeFileSync(join(dirPath, "config.json"), JSON.stringify({
+      Id: `cafe${name.replace(/[^a-f0-9]/gi, "").padEnd(60, "0").slice(0, 60)}`,
+      Created: new Date(baseMs - 5_000).toISOString(),
+      Name: `/${name}`,
+      Image: "bbbox/linux:1",
+      Config: { Labels: labels, Env: [] },
+      State: { Status: "running", Running: true, ExitCode: 0 },
+      HostConfig: { AutoRemove: true, Privileged: false, NanoCpus: 0, Memory: 0, CpusetCpus: "" },
+      NetworkSettings: { Networks: {} },
+    }));
+  };
+
+  seedProbe("bbbox-sandbox-probe-local1", { "bbbox.backend": "docker", "bbbox.install": "test", "bbbox.sandbox-probe": "test" });
+  seedProbe("bbbox-disk-probe-local1", { "bbbox.backend": "docker", "bbbox.install": "test", "bbbox.doctor-probe": "test" });
+  seedProbe("bbbox-sandbox-probe-foreign1", { "bbbox.backend": "docker", "bbbox.install": "other", "bbbox.sandbox-probe": "other" });
+  seedProbe("bbbox-disk-probe-foreign1", { "bbbox.backend": "docker", "bbbox.install": "other", "bbbox.doctor-probe": "other" });
+
+  const capacity = await backend.capacity("linux", BOX.size, [], signal());
+  assert.equal(capacity.ok, true, capacity.message ?? "");
+  const guestLimit = capacity.hosts[0]?.limits.find((limit) => limit.resource === "guests");
+  assert.deepEqual(guestLimit, { resource: "guests", used: 1, total: 2, reserve: 0, unit: "count" });
+
+  const report = await backend.doctor(signal());
+  const roomCheck = report.checks.find((entry) => entry.id === "docker.capacity");
+  assert.equal(roomCheck?.status, "ok");
+  assert.match(roomCheck.detail, /guests 1 of 2/);
+});
+
+test("a timeout before a required image check stops the report passing and gives plain guidance for CLI output", async () => {
+  const { fake, fields } = setup();
+  const clock = createTestClock();
+  const deadline = clock.now() + 30_000;
+  class StallingImageInspectCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      if (args[0] === "image" && args[1] === "inspect") {
+        clock.advanceTo(deadline);
+        runOptions.signal?.throwIfAborted();
+      }
+      const result = await super.run(args, { ...runOptions, timeoutMs: Math.max(runOptions.timeoutMs ?? 0, TEST_PROCESS_GUARD_MS) });
+      clock.advance(50);
+      return result;
+    }
+  }
+  const backend = new DockerBackend(
+    dockerConfig(fields),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: new StallingImageInspectCli(null, fake.binary), readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, undefined, clock);
+  assert.equal(report.ok, false, JSON.stringify(report));
+  assert.ok(!report.checks.some((entry) => entry.status === "fail"), JSON.stringify(report.checks));
+  const imageCheck = report.checks.find((entry) => entry.id === "image.bbbox/linux:1");
+  assert.equal(imageCheck?.status, "skipped");
+  assert.match(imageCheck.detail, /time limit/i);
+  assert.match(imageCheck.fix ?? "", /Check the Docker connection, then run the checks again\./);
+  const sandboxCheck = report.checks.find((entry) => entry.id === CHECK);
+  assert.equal(sandboxCheck?.status, "skipped");
+  assert.match(sandboxCheck.detail, /time limit/i);
+  assert.match(sandboxCheck.fix ?? "", /Check the Docker connection, then run the checks again\./);
+  const cliText = doctorText({ ok: report.ok, sections: [{ title: "Docker on fake-docker", report }] });
+  assert.match(cliText, /\[skipped\] Image bbbox\/linux:1: Skipped because doctor did not have enough time left before its time limit\./);
+  assert.match(cliText, /Fix: Check the Docker connection, then run the checks again\./);
+});
+
+test("a stalled image metadata lookup is bounded by doctor's deadline and keeps completed checks", async () => {
+  const { fake, fields } = setup();
+  const clock = createTestClock();
+  const deadline = clock.now() + 30_000;
+  let bbAppSignalAborted = false;
+  let unblockedBbApp!: () => void;
+  const stallingBbApp = new Promise<string | null>((resolve) => {
+    unblockedBbApp = () => resolve(null);
+  });
+  const baseContext = testContext();
+  const context = {
+    ...baseContext,
+    images: {
+      pins: async () => null,
+      bbApp: async (bbSignal?: AbortSignal) => {
+        bbSignal?.addEventListener("abort", () => {
+          bbAppSignalAborted = true;
+        }, { once: true });
+        return stallingBbApp;
+      },
+      chrome: async () => null,
+    },
+  };
+  const { cli } = controlledDoctorCli(fake, {
+    advance: (ms) => clock.advance(ms),
+    stepMs: (args) => {
+      if (args[0] === "--version") return 600;
+      if (args[0] === "info") return 600;
+      return 50;
+    },
+  });
+  const backendSchedule = (fn: () => void, delayMs: number) => {
+    const cancel = clock.schedule(fn, delayMs);
+    if (delayMs === 2_000) queueMicrotask(() => clock.advance(2_000));
+    return cancel;
+  };
+  const backend = new DockerBackend(
+    dockerConfig(fields),
+    context,
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: clock.now, schedule: backendSchedule },
+  );
+  try {
+    const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, undefined, clock);
+    assert.ok(clock.now() < deadline, `expected doctor to finish before ${deadline}, finished at ${clock.now()}`);
+    assert.equal(bbAppSignalAborted, true);
+    assert.equal(report.ok, true, JSON.stringify(report.checks));
+    assert.doesNotMatch(JSON.stringify(report.checks), /The checks took longer than 30 s\./);
+    assert.equal(report.checks.find((entry) => entry.id === "image.bbbox/linux:1")?.status, "ok");
+    assert.equal(report.checks.find((entry) => entry.id === CHECK)?.status, "ok");
+  } finally {
+    unblockedBbApp();
+  }
+
+  const server = createServer((_req, _res) => {});
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const controller = new AbortController();
+    const pending = bbAppDigest(`http://127.0.0.1:${address.port}`, controller.signal);
+    controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+    await assert.rejects(pending, { name: "TimeoutError" });
+  } finally {
+    server.close();
+  }
+});
+
+test("attach and ssh checks appear as skipped when doctor's deadline lands before or during them", { skip: process.platform === "win32" }, async () => {
+  const { fake } = setup();
+  const dir = tempDir("ssh-timeout");
+  const ssh = join(dir, "ssh");
+  writeFileSync(ssh, "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+  const clock = createTestClock();
+  const deadline = clock.now() + 30_000;
+  let stateDone = false;
+  class BeforeSshAbortCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      const result = await super.run(args, { ...runOptions, timeoutMs: Math.max(runOptions.timeoutMs ?? 0, TEST_PROCESS_GUARD_MS) });
+      if (args[0] === "info") stateDone = true;
+      if (args[0] === "container" && args[1] === "ls" && stateDone) {
+        clock.advanceTo(deadline);
+      } else {
+        clock.advance(50);
+      }
+      return result;
+    }
+  }
+  const sshBackend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, host: "ssh://box@docker.example" }),
+    testContext(),
+    {
+      cliReachingAHostAnotherBackendMade: new BeforeSshAbortCli("ssh://box@docker.example", fake.binary),
+      ssh,
+      readyTimeoutMs: 2_000,
+      now: clock.now,
+      schedule: clock.schedule,
+    },
+  );
+  const sshReport = await boundedDoctor((bounded, deadlineMs) => sshBackend.doctor(bounded, deadlineMs), 30_000, undefined, clock);
+  assert.doesNotMatch(JSON.stringify(sshReport.checks), /The checks took longer than 30 s\./);
+  const sshCheck = sshReport.checks.find((entry) => entry.id === "docker.ssh");
+  assert.equal(sshCheck?.status, "skipped", JSON.stringify(sshReport.checks));
+  assert.match(sshCheck.detail, /time limit/i);
+
+  const inFlightClock = createTestClock();
+  const inFlightDeadline = inFlightClock.now() + 30_000;
+  const sshStartedFile = join(dir, "ssh-started");
+  const blockingSsh = join(dir, "ssh-blocking");
+  writeFileSync(blockingSsh, `#!/bin/sh\nprintf ok > "${sshStartedFile}"\nexec sleep 60\n`, { mode: 0o755 });
+  const inFlightBackend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, host: "ssh://box@docker.example" }),
+    testContext(),
+    {
+      cliReachingAHostAnotherBackendMade: new DockerCli("ssh://box@docker.example", fake.binary),
+      ssh: blockingSsh,
+      readyTimeoutMs: 2_000,
+      now: inFlightClock.now,
+      schedule: inFlightClock.schedule,
+    },
+  );
+  const inFlightPending = boundedDoctor((bounded, deadlineMs) => inFlightBackend.doctor(bounded, deadlineMs), 30_000, undefined, inFlightClock);
+  await new Promise<void>((resolve, reject) => {
+    const started = Date.now();
+    const timer = setInterval(() => {
+      try {
+        if (readFileSync(sshStartedFile, "utf8") === "ok") {
+          clearInterval(timer);
+          resolve();
+        }
+      } catch {
+        if (Date.now() - started > 5_000) {
+          clearInterval(timer);
+          reject(new Error("blocking ssh stub did not start"));
+        }
+      }
+    }, 10);
+  });
+  inFlightClock.advanceTo(inFlightDeadline);
+  const inFlightReport = await inFlightPending;
+  assert.doesNotMatch(JSON.stringify(inFlightReport.checks), /The checks took longer than 30 s\./);
+  const inFlightSshCheck = inFlightReport.checks.find((entry) => entry.id === "docker.ssh");
+  assert.equal(inFlightSshCheck?.status, "skipped", JSON.stringify(inFlightReport.checks));
+  assert.match(inFlightSshCheck.detail, /time limit/i);
+
+  const attachClock = createTestClock();
+  const attachDeadline = attachClock.now() + 30_000;
+  class BeforeAttachAbortCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      if (args[0] === "info") {
+        attachClock.advanceTo(attachDeadline);
+        runOptions.signal?.throwIfAborted();
+      }
+      const result = await super.run(args, { ...runOptions, timeoutMs: Math.max(runOptions.timeoutMs ?? 0, TEST_PROCESS_GUARD_MS) });
+      attachClock.advance(50);
+      return result;
+    }
+  }
+  const baseContext = testContext();
+  const attachBackend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, host: "bb:win-host" }),
+    {
+      ...baseContext,
+      machines: {
+        name: () => "win-host",
+        platform: () => "windows",
+        connected: async () => true,
+        dockerEndpoint: async () => "tcp://127.0.0.1:2375",
+        dockerProbe: async () => ({ endpoint: "tcp://127.0.0.1:2375", attached: true }),
+      } as never,
+    },
+    {
+      cliReachingAHostAnotherBackendMade: new BeforeAttachAbortCli("tcp://127.0.0.1:2375", fake.binary),
+      readyTimeoutMs: 2_000,
+      now: attachClock.now,
+      schedule: attachClock.schedule,
+    },
+  );
+  const attachReport = await boundedDoctor((bounded, deadlineMs) => attachBackend.doctor(bounded, deadlineMs), 30_000, undefined, attachClock);
+  assert.equal(attachReport.ok, false);
+  assert.doesNotMatch(JSON.stringify(attachReport.checks), /The checks took longer than 30 s\./);
+  const attachCheck = attachReport.checks.find((entry) => entry.id === "docker.attach");
+  assert.equal(attachCheck?.status, "skipped", JSON.stringify(attachReport.checks));
+  assert.match(attachCheck.detail, /time limit/i);
 });

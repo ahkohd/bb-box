@@ -279,7 +279,9 @@ and `socat` trials and an optional shared-network trial without
 timeout. The optional trials share what is left of Doctor's time after
 the required checks (up to 10 seconds) and may be skipped when little
 time remains. A failure or timeout in an optional trial does not fail the
-required check, and Doctor removes any timed-out probe container by ID.
+required check. Doctor removes a timed-out probe container directly by its
+generated name, and later doctor runs and sweeps remove leftover labelled
+probe containers once their lifetime has expired.
 Doctor reports both network variants and whether each used fresh or
 existing procfs. The shared-network trial models BB's Codex **Accept
 Edits** mode (`workspace-write` with `networkAccess: true`). Sandboxed

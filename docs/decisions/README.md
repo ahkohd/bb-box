@@ -140,4 +140,5 @@ which records still stand as written. The current design as a whole is in
 | [133](133-simulator-preferences-shmem-is-shared-with-the-developer-group.md) | Simulator preferences shared memory is shared with the developer group | Accepted; extends 064 |
 | [134](134-low-free-swap-holds-a-proxmox-start-only-with-another-sign-of-pressure.md) | Low free swap holds a Proxmox start only with another sign of pressure | Accepted; partly supersedes 106 |
 | [135](135-a-backend-can-be-offered-only-when-named.md) | A backend can be offered only when named | Accepted; extends 092 and 120; partly supersedes 092 on backends used only when named |
-| [136](136-nested-bubblewrap-on-docker-uses-two-explicit-profiles.md) | Nested Bubblewrap on Docker uses two explicit profiles | Proposed; extends 041 and 042 |
+| [136](136-nested-bubblewrap-on-docker-uses-two-explicit-profiles.md) | Nested Bubblewrap on Docker uses two explicit profiles | Proposed; extends 041 and 042; partly superseded by 137 on probe container removal |
+| [137](137-docker-doctor-probes-remove-by-name-and-expire-by-daemon-time.md) | Docker doctor probes are removed by name and expired leftovers by daemon time | Accepted; partly supersedes 136 on probe container removal |

@@ -132,8 +132,9 @@ export function backendHealth(state: ConfigState, config: BackendConfig, now: nu
   if (!doctor) return { status: "never", tone: "off", words: "Not checked yet", detail: null, fix: null, ...quiet };
   const failed = doctor.report.checks.find((check) => check.status === "fail");
   const warnings = warningsIn(doctor.report);
-  if (failed || (!doctor.report.ok && !warnings)) {
-    return { status: "failing", tone: "bad", words: "Not working", detail: failed ? failed.detail || failed.name : doctor.report.summary, fix: failed?.fix ?? null, ...quiet };
+  if (failed || !doctor.report.ok) {
+    const incomplete = !failed ? doctor.report.checks.find((check) => check.status === "skipped" && check.fix) : undefined;
+    return { status: "failing", tone: "bad", words: "Not working", detail: failed ? failed.detail || failed.name : doctor.report.summary, fix: failed?.fix ?? incomplete?.fix ?? null, ...quiet };
   }
   if (live && doctor.revision !== null && doctor.revision < live.changed) return { status: "changed", tone: "off", words: "Not checked since it changed", detail: null, fix: null, ...quiet };
   if (now - doctor.at > FRESH_CHECK_MS) return { status: "stale", tone: "ok", words: withWarnings("Last check passed", warnings), detail: null, fix: null, checkedAt, warnings };

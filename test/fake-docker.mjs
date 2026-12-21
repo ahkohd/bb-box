@@ -88,6 +88,7 @@ function info() {
       Name: host.name ?? "fake-docker",
       DockerRootDir: host.rootDir ?? "/var/lib/docker",
       ServerVersion: "29.0.0",
+      SystemTime: host.systemTime ?? new Date().toISOString(),
       OperatingSystem: host.operatingSystem ?? "Ubuntu 24.04 LTS",
       OSType: host.osType ?? "linux",
       KernelVersion: host.kernelVersion ?? "6.8.0-generic",
@@ -181,6 +182,7 @@ function registerCopyContainer(rest, status) {
   mkdirSync(dir(name), { recursive: true });
   const container = {
     Id: randomBytes(32).toString("hex"),
+    Created: host.systemTime ?? new Date().toISOString(),
     Name: `/${name}`,
     Image: "copy",
     Config: { Labels: labels, Env: [] },
@@ -282,6 +284,7 @@ function sandboxProbe([, script, marker, profile, mode], options, runMeta = null
     mkdirSync(dir(probeName), { recursive: true });
     save({
       Id: randomBytes(32).toString("hex"),
+      Created: host.systemTime ?? new Date().toISOString(),
       Name: `/${probeName}`,
       Image: runMeta.image,
       Config: { Labels: runMeta.labels, Env: [] },
@@ -487,6 +490,7 @@ function create(rest) {
   if (existsSync(imageUsrShare(image))) cpSync(imageUsrShare(image), join(dir(name), "usr-share"), { recursive: true });
   save({
     Id: id,
+    Created: host.systemTime ?? new Date().toISOString(),
     Name: `/${name}`,
     // The ID of the image it was made from, as docker gives it: a tag moved later names another.
     Image: read("image-ids.json", {})[image] ?? `sha256:${createHash("sha256").update(image).digest("hex")}`,
