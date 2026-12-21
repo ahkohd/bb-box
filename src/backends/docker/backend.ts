@@ -17,7 +17,7 @@
 // - Every call that acts on a container inspects it first and acts only on
 //   one whose labels name this install and the box (018).
 
-import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, codexSandboxFix, isTimeoutAbort, probeCodexSandboxBox, probeCodexSandboxOptional, probeCodexSandboxRequired, requireMatchingCodexSandbox, seccompFileBomProblem, spareSandboxSettingsCheck, throwIfSeccompBom, type CodexSandboxProfiles, type CodexSandboxRequiredResult } from "./codex-sandbox.ts";
+import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, codexSandboxFix, isActiveDoctorProbe, isTimeoutAbort, probeCodexSandboxBox, probeCodexSandboxOptional, probeCodexSandboxRequired, requireMatchingCodexSandbox, seccompFileBomProblem, spareSandboxSettingsCheck, throwIfSeccompBom, type CodexSandboxProfiles, type CodexSandboxRequiredResult } from "./codex-sandbox.ts";
 import { DockerSnapshotEngine, type RestorableSnapshot } from "./snapshot-engine.ts";
 import { dockerOffer, FORK_HOLD_MISSING, isBoxContainerName, restoredName, SNAPSHOT_LABEL } from "./snapshots.ts";
 import { doctorDockerImageStorage } from "./image-storage.ts";
@@ -207,10 +207,22 @@ const TITLE_WAIT_MS = 2_000;
 const SNAPSHOT_DOCTOR_BASE_CALLS = 4;
 const SNAPSHOT_FACTS_DOCKER_CALLS = 6;
 const GPU_DOCTOR_CALLS = 2;
+const IMAGE_STORAGE_META_CALLS = 6;
+const CONTAINER_RUN_FALLBACK_MULTIPLIER = 2;
 const MIN_LATER_CHECK_MS = 500;
 const LATER_CHECK_MARGIN_MS = 500;
 const LATER_CHECKS_BUFFER_MS = 500;
 const SKIPPED_DOCTOR_TIME_LIMIT_DETAIL = "Skipped because doctor did not have enough time left before its time limit.";
+
+class DoctorStepSkipped extends Error {}
+
+function isProbeContainer(container: ContainerInfo, installId?: string): boolean {
+  const sandbox = container.labels[LABELS.sandboxProbe];
+  const doctor = container.labels[LABELS.doctorProbe];
+  if (!sandbox && !doctor) return false;
+  if (installId === undefined) return true;
+  return container.labels[LABELS.install] === installId && (sandbox === installId || doctor === installId);
+}
 
 function medianMs(samples: readonly number[]): number {
   if (!samples.length) return 0;
@@ -1201,7 +1213,8 @@ export class DockerBackend implements Backend {
 
   /** Whether a box of `size` fits, and if not, why, with what to do. */
   #room(state: HostState, _kind: string, size: MachineSize, unplaced: Unplaced = NONE_UNPLACED): { capacity: HostCapacity; why: string | null } {
-    const { info, containers } = state;
+    const { info } = state;
+    const containers = state.containers.filter((container) => !isProbeContainer(container));
     const host = info.name || this.#host;
     const listed = new Set(containers.map((container) => container.name));
     const active = containers.filter((container) => ACTIVE.has(container.status));
@@ -1297,7 +1310,18 @@ export class DockerBackend implements Backend {
       await this.#copies.sweep(new Set(state.placing.map((placing) => placing.name)), (volume) => this.#dropVolumeMadeAgain(volume, signal), signal)
         .catch((error) => this.#context.logError("removing copies of snapshots' Docker data", error));
       await this.#removeOrphanVolumes(state, signal);
+      await this.#removeLeftoverProbes(state.containers, signal)
+        .catch((error) => this.#context.logError("removing leftover Docker probe containers", error));
     }, signal);
+  }
+
+  async #removeLeftoverProbes(containers: readonly ContainerInfo[], signal?: AbortSignal): Promise<ContainerInfo[]> {
+    const stale = containers.filter((container) => isProbeContainer(container, this.#context.installId) && !isActiveDoctorProbe(container.name));
+    if (!stale.length) return [...containers];
+    const result = await this.#cli.run(["container", "rm", "--force", ...stale.map((container) => container.id)], { timeoutMs: 30_000, signal });
+    if (result.exitCode !== 0 && !NO_SUCH.test(result.stderr)) return [...containers];
+    const removedIds = new Set(stale.map((container) => container.id));
+    return containers.filter((container) => !removedIds.has(container.id));
   }
 
   async #pruneDanglingImages(signal?: AbortSignal): Promise<void> {
@@ -1328,11 +1352,14 @@ export class DockerBackend implements Backend {
     return DOCKER_KINDS.map((kind) => this.#config.images[kind]).find((each): each is string => Boolean(each)) ?? null;
   }
 
-  async #lxcfsOnHost(signal?: AbortSignal, again = false): Promise<LxcfsOnHost | null> {
+  async #lxcfsOnHost(signal?: AbortSignal, again = false, canContinue?: () => boolean): Promise<LxcfsOnHost | null> {
     if (!again && this.#lxcfs && this.#now() - this.#lxcfs.at < HOST_CPUS_KEPT_FOR_MS) return this.#lxcfs.on;
     const image = this.#probeImage();
     let on = image ? lxcfsFromProbe(await this.#cli.run(lxcfsProbeArgs(image), { timeoutMs: 30_000, signal })) : null;
-    if (image && on && !on.serves) on = lxcfsFromContainerProbe(await this.#cli.run(containerLxcfsProbeArgs(image), { timeoutMs: 30_000, signal }));
+    if (image && on && !on.serves) {
+      if (canContinue && !canContinue()) throw new DoctorStepSkipped();
+      on = lxcfsFromContainerProbe(await this.#cli.run(containerLxcfsProbeArgs(image), { timeoutMs: 30_000, signal }));
+    }
     this.#lxcfs = { at: this.#now(), on };
     return on;
   }
@@ -2142,7 +2169,7 @@ export class DockerBackend implements Backend {
     this.#shareOf(info);
     return Promise.all(
       // An image box (049) is no box's: its build removes it.
-      containers.filter((container) => !container.labels[LABELS.imageBox] && !container.labels[LABELS.sandboxProbe]).map(async (container) => {
+      containers.filter((container) => !container.labels[LABELS.imageBox] && !container.labels[LABELS.sandboxProbe] && !container.labels[LABELS.doctorProbe]).map(async (container) => {
         const owner = ownerOf(container.labels);
         const relabelled = owner ? await this.#relabelled(container) : undefined;
         const card = container.labels[LABELS.gpu] ? (container.labels[LABELS.gpuCard] ?? null) : null;
@@ -2200,60 +2227,118 @@ export class DockerBackend implements Backend {
   async doctor(signal?: AbortSignal, deadlineMs?: number): Promise<DoctorReport> {
     const doctorStartedAt = this.#now();
     const doctorDeadlineMs = deadlineMs ?? (doctorStartedAt + 30_000);
-    const checks: DoctorCheck[] = [];
     const dockerCallSamplesMs: number[] = [];
-    let dockerCallMs = 0;
-    let snapshotsNeededMs = MIN_LATER_CHECK_MS;
-    let sandboxPending: { readonly index: number; readonly profiles: CodexSandboxProfiles; readonly required: CodexSandboxRequiredResult } | null = null;
-    const notes: string[] = [`This install's ID is ${this.#context.installId}. Its containers carry the label ${LABELS.install}=${this.#context.installId}.`];
-    const push = (id: CheckId, name: string, status: DoctorCheck["status"], detail: string, fix: string | null = null) =>
-      checks.push({ id, name, status, detail, fix });
-    const skip = (id: CheckId, name: string) => push(id, name, "skipped", "Skipped until the checks above pass.");
-    const images = [...new Set(DOCKER_KINDS.map((kind) => this.#config.images[kind]).filter((image): image is string => image !== null))];
+    const containerRunSamplesMs: number[] = [];
+    let stateCallMs = 0;
+    const remainingMs = () => Math.max(0, doctorDeadlineMs - this.#now());
+    const timedOut = () => isTimeoutAbort(signal);
+    const measuredDockerCallMs = () => (dockerCallSamplesMs.length ? medianMs(dockerCallSamplesMs) : stateCallMs);
+    const measuredContainerRunMs = () =>
+      containerRunSamplesMs.length
+        ? Math.max(medianMs(containerRunSamplesMs), measuredDockerCallMs())
+        : Math.max(MIN_LATER_CHECK_MS, Math.ceil(measuredDockerCallMs() * CONTAINER_RUN_FALLBACK_MULTIPLIER));
+    const hasBudget = (neededMs: number) => !timedOut() && remainingMs() >= neededMs;
+    const callNeededMs = (calls = 1) => Math.max(MIN_LATER_CHECK_MS, calls * measuredDockerCallMs() + LATER_CHECK_MARGIN_MS);
+    const runNeededMs = (runs = 1, extraCalls = 0) =>
+      Math.max(MIN_LATER_CHECK_MS, runs * measuredContainerRunMs() + extraCalls * measuredDockerCallMs() + LATER_CHECK_MARGIN_MS);
 
-    const version = await this.#cli.run(["--version"], { timeoutMs: 15_000, signal }).catch((error: unknown) => error as Error);
-    if (version instanceof Error || version.exitCode !== 0) {
-      push(
-        "docker.cli",
-        "docker CLI",
-        "fail",
-        version instanceof Error ? version.message : version.stderr.trim() || `exit code ${version.exitCode}`,
-        this.#config.host?.startsWith("wsl://")
-          ? `Check that wsl.exe can start ${hostWords(this.#config.host)} and that docker system dial-stdio there reaches Docker.`
-          : "Install the docker CLI on BB's server, on the PATH of the user BB runs as.",
+    let cliCheck: DoctorCheck;
+    let daemonCheck: DoctorCheck | null = null;
+    const attachChecks: DoctorCheck[] = [];
+    let sshCheck: DoctorCheck | null = null;
+    let limitsCheck: DoctorCheck | null = null;
+    let cpusetCheck: DoctorCheck | null = null;
+    let lxcfsCheck: DoctorCheck | null = null;
+    let apparmorCheck: DoctorCheck | null = null;
+    const imageChecks: DoctorCheck[] = [];
+    let imageStorageCheck: DoctorCheck | null = null;
+    let networkCheck: DoctorCheck | null = null;
+    let privilegedCheck: DoctorCheck | null = null;
+    let sandboxCheck: DoctorCheck | null = null;
+    const oneBackendChecks: DoctorCheck[] = [];
+    const gpuChecks: DoctorCheck[] = [];
+    let capacityCheck: DoctorCheck | null = null;
+    let sizesCheckResult: DoctorCheck | null = null;
+    const snapshotChecks: DoctorCheck[] = [];
+
+    let sandboxPending: { readonly profiles: CodexSandboxProfiles; readonly required: CodexSandboxRequiredResult } | null = null;
+    const notes: string[] = [`This install's ID is ${this.#context.installId}. Its containers carry the label ${LABELS.install}=${this.#context.installId}.`];
+    const makeCheck = (id: CheckId, name: string, status: DoctorCheck["status"], detail: string, fix: string | null = null): DoctorCheck => ({ id, name, status, detail, fix });
+    const skipDetail = () => (timedOut() ? SKIPPED_DOCTOR_TIME_LIMIT_DETAIL : "Skipped until the checks above pass.");
+    const images = [...new Set(DOCKER_KINDS.map((kind) => this.#config.images[kind]).filter((image): image is string => image !== null))];
+    const pushSnapshotsSkipped = () => {
+      snapshotChecks.push(
+        makeCheck("docker.snapshots", "Snapshots", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL),
+        makeCheck("docker.snapshot-leftovers", "Snapshot leftovers", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL),
+        makeCheck("docker.kept-snapshots", "Kept snapshots", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL),
+        makeCheck("docker.snapshot-layers", "Snapshot layers", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL),
       );
-    } else {
-      push("docker.cli", "docker CLI", "ok", version.stdout.trim());
+    };
+
+    try {
+      const version = await this.#cli.run(["--version"], { timeoutMs: 15_000, signal });
+      if (version.exitCode !== 0) {
+        cliCheck = makeCheck(
+          "docker.cli",
+          "docker CLI",
+          "fail",
+          version.stderr.trim() || `exit code ${version.exitCode}`,
+          this.#config.host?.startsWith("wsl://")
+            ? `Check that wsl.exe can start ${hostWords(this.#config.host)} and that docker system dial-stdio there reaches Docker.`
+            : "Install the docker CLI on BB's server, on the PATH of the user BB runs as.",
+        );
+      } else {
+        cliCheck = makeCheck("docker.cli", "docker CLI", "ok", version.stdout.trim());
+      }
+    } catch (error) {
+      if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+      cliCheck = isTimeoutAbort(signal)
+        ? makeCheck("docker.cli", "docker CLI", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL)
+        : makeCheck(
+            "docker.cli",
+            "docker CLI",
+            "fail",
+            error instanceof Error ? error.message : String(error),
+            this.#config.host?.startsWith("wsl://")
+              ? `Check that wsl.exe can start ${hostWords(this.#config.host)} and that docker system dial-stdio there reaches Docker.`
+              : "Install the docker CLI on BB's server, on the PATH of the user BB runs as.",
+          );
     }
 
     let state: HostState | null = null;
-    if (checks[0]!.status === "ok") {
+    if (cliCheck.status === "ok" && !timedOut()) {
+      const stateStarted = this.#now();
       try {
         state = await this.#state(signal);
+        stateCallMs = Math.max(0, this.#now() - stateStarted);
       } catch (error) {
-        if (signal?.aborted) throw error;
-        const fix = this.#config.machine
-          ? `Check that ${this.#host} is connected in BB and that Docker runs there. bb box docker-check ${this.#config.machine} reaches it through ${PRODUCT}'s relay.`
-          : !this.#config.host
-          ? `Start Docker on BB's server, and let the user BB runs as use it (on Linux, add it to the docker group), or set the Docker host in ${PRODUCT}'s settings.`
-          : this.#config.host.startsWith("ssh://")
-            ? `Check that the user BB runs as logs in to ${hostWords(this.#config.host)} over SSH without a prompt, and that the user it logs in as may use Docker there.`
-            : this.#config.host.startsWith("wsl://")
-              ? `Check that wsl.exe can start ${hostWords(this.#config.host)} and that docker system dial-stdio there reaches Docker.`
-              : `Check that ${this.#config.host} is a Docker socket the user BB runs as may use.`;
-        push("docker.daemon", "Docker daemon", "fail", message(error), fix);
+        if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+        if (isTimeoutAbort(signal)) {
+          daemonCheck = makeCheck("docker.daemon", "Docker daemon", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+        } else {
+          const fix = this.#config.machine
+            ? `Check that ${this.#host} is connected in BB and that Docker runs there. bb box docker-check ${this.#config.machine} reaches it through ${PRODUCT}'s relay.`
+            : !this.#config.host
+            ? `Start Docker on BB's server, and let the user BB runs as use it (on Linux, add it to the docker group), or set the Docker host in ${PRODUCT}'s settings.`
+            : this.#config.host.startsWith("ssh://")
+              ? `Check that the user BB runs as logs in to ${hostWords(this.#config.host)} over SSH without a prompt, and that the user it logs in as may use Docker there.`
+              : this.#config.host.startsWith("wsl://")
+                ? `Check that wsl.exe can start ${hostWords(this.#config.host)} and that docker system dial-stdio there reaches Docker.`
+                : `Check that ${this.#config.host} is a Docker socket the user BB runs as may use.`;
+          daemonCheck = makeCheck("docker.daemon", "Docker daemon", "fail", message(error), fix);
+        }
       }
     } else {
-      skip("docker.daemon", "Docker daemon");
+      daemonCheck = makeCheck("docker.daemon", "Docker daemon", "skipped", skipDetail());
     }
 
     if (state) {
       const { info } = state;
       const facts = `Docker ${info.version} on ${info.name} (${info.operatingSystem}, ${info.arch}, ${info.cpus} cores, ${formatMiB(info.memoryMiB)})`;
       if (info.osType !== "linux") {
-        push("docker.daemon", "Docker daemon", "fail", `${facts} runs ${info.osType || "non-Linux"} containers.`, "Switch Docker to Linux containers.");
+        daemonCheck = makeCheck("docker.daemon", "Docker daemon", "fail", `${facts} runs ${info.osType || "non-Linux"} containers.`, "Switch Docker to Linux containers.");
       } else if (info.arch !== "x86_64") {
-        push(
+        daemonCheck = makeCheck(
           "docker.daemon",
           "Docker daemon",
           "warn",
@@ -2261,21 +2346,34 @@ export class DockerBackend implements Backend {
           "Use an x86_64 Docker host for everyday boxes.",
         );
       } else {
-        push("docker.daemon", "Docker daemon", "ok", `${facts}.`);
+        daemonCheck = makeCheck("docker.daemon", "Docker daemon", "ok", `${facts}.`);
       }
-      await this.#attached(push, signal);
 
-      const reuse = await sshReuse(this.#cli.host, this.#options.ssh, signal);
-      if (reuse?.shared) {
-        push("docker.ssh", "SSH connection reuse", "ok", `The docker calls to ${reuse.host} share one SSH connection.`);
-      } else if (reuse) {
-        push(
-          "docker.ssh",
-          "SSH connection reuse",
-          "warn",
-          `Each docker call to ${reuse.host} logs in over SSH again, which took about 0.2 s on a LAN against 30 ms on a shared connection (#97).`,
-          `In the ~/.ssh/config of the user BB runs as, give Host ${reuse.host} the lines ControlMaster auto, ControlPath ~/.ssh/cm-%C and ControlPersist 10m. See setup/docker/README.md.`,
-        );
+      if (!timedOut()) {
+        try {
+          await this.#attached((id, name, status, detail, fix = null) => {
+            attachChecks.push(makeCheck(id, name, status, detail, fix));
+          }, signal);
+        } catch (error) {
+          if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+          if (isTimeoutAbort(signal)) attachChecks.push(makeCheck("docker.attach", "Attached output", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL));
+          else throw error;
+        }
+      }
+
+      if (!timedOut()) {
+        const reuse = await sshReuse(this.#cli.host, this.#options.ssh, signal);
+        if (reuse?.shared) {
+          sshCheck = makeCheck("docker.ssh", "SSH connection reuse", "ok", `The docker calls to ${reuse.host} share one SSH connection.`);
+        } else if (reuse) {
+          sshCheck = makeCheck(
+            "docker.ssh",
+            "SSH connection reuse",
+            "warn",
+            `Each docker call to ${reuse.host} logs in over SSH again, which took about 0.2 s on a LAN against 30 ms on a shared connection (#97).`,
+            `In the ~/.ssh/config of the user BB runs as, give Host ${reuse.host} the lines ControlMaster auto, ControlPath ~/.ssh/cm-%C and ControlPersist 10m. See setup/docker/README.md.`,
+          );
+        }
       }
 
       const limits = ["docker.limits", "CPU and memory limits"] as const;
@@ -2283,136 +2381,17 @@ export class DockerBackend implements Backend {
         ? `Have systemd delegate the cgroup controllers to the user that runs rootless Docker on ${info.name}: put Delegate=cpu cpuset io memory pids under [Service] in /etc/systemd/system/user@.service.d/delegate.conf, run sudo systemctl daemon-reload, and restart the host.`
         : `Turn on the kernel's cpu and memory cgroup controllers on ${info.name}. docker info names what is missing in its warnings.`;
       if (!info.cpuLimit) {
-        push(...limits, "fail", `Docker on ${info.name} cannot limit a container's CPU, so it refuses the CPU limit each box has, and no box starts.${info.memoryLimit ? "" : " Nor can it limit memory."}`, limitsFix);
+        limitsCheck = makeCheck(...limits, "fail", `Docker on ${info.name} cannot limit a container's CPU, so it refuses the CPU limit each box has, and no box starts.${info.memoryLimit ? "" : " Nor can it limit memory."}`, limitsFix);
       } else if (!info.memoryLimit) {
-        push(...limits, "warn", `Docker on ${info.name} cannot limit a container's memory, so boxes there start without their memory limit, and one box can take all of the host's memory.`, limitsFix);
+        limitsCheck = makeCheck(...limits, "warn", `Docker on ${info.name} cannot limit a container's memory, so boxes there start without their memory limit, and one box can take all of the host's memory.`, limitsFix);
       } else {
-        push(...limits, "ok", "Docker limits each box's CPU and memory.");
-      }
-      if (info.cpuLimit) {
-        const pinning = ["docker.cpuset", "Cores a box sees"] as const;
-        if (this.#pinsCpus(info)) {
-          const probed = await this.#probedCpus(info, signal, true);
-          const daemon = this.#daemonCpus;
-          if (daemon && formatCpuList(daemon) !== formatCpuList(probed)) {
-            push(
-              ...pinning,
-              "warn",
-              `Docker on ${info.name} keeps the CPUs it had when it started (${formatCpuList(daemon)}), but its containers may now have ${formatCpuList(probed)}, as when Proxmox moves an LXC container's CPUs. A box is pinned to CPUs in both (${formatCpuList(cpusBothAllow(probed, daemon))}) when there are as many as its cores. One with more cores is not pinned, so it keeps all its cores' time, and gets OMP_NUM_THREADS set to its cores, which nproc follows.`,
-              `Restart Docker on ${info.name} (sudo systemctl restart docker), which restarts its boxes too, so it takes the CPUs as they are now.`,
-            );
-          } else {
-            push(...pinning, "ok", `Each box is pinned to as many of ${info.name}'s CPUs (${formatCpuList(cpusBothAllow(probed, daemon))}) as it has cores, so nproc, make -j$(nproc) and the like see its cores.`);
-          }
-        } else {
-          push(
-            ...pinning,
-            "warn",
-            `Docker on ${info.name} cannot pin a container to CPUs, so nproc in a box says the host's CPUs, not the box's cores, and make -j$(nproc) and the like start too many jobs. Boxes there get OMP_NUM_THREADS set to their cores, which nproc follows, and which keeps its first value after a resize.`,
-            info.rootless
-              ? `Have systemd delegate the cpuset cgroup controller to the user that runs rootless Docker on ${info.name}: put Delegate=cpu cpuset io memory pids under [Service] in /etc/systemd/system/user@.service.d/delegate.conf, run sudo systemctl daemon-reload, and restart the host.`
-              : `Turn on the kernel's cpuset cgroup controller on ${info.name}. docker info names what is missing in its warnings.`,
-          );
-        }
-      }
-      await this.#checkLxcfs(info, state.containers, push, signal);
-      await this.#checkAppArmor(info, push, signal);
-
-      // What images are judged by (049).
-      const judging = Promise.all([
-        this.#context.images?.pins("linux") ?? null,
-        this.#context.images?.pins("linux-desktop") ?? null,
-        this.#context.images?.bbApp(signal) ?? null,
-        this.#context.images?.chrome?.("x86_64") ?? null,
-        this.#context.images?.chrome?.("arm64") ?? null,
-      ]).catch(() => [null, null, null, null, null] as const);
-      const existingImages: string[] = [];
-      for (const image of images) {
-        const serves = DOCKER_KINDS.filter((kind) => this.#config.images[kind] === image);
-        const kinds = serves.join(", ");
-        const id = `image.${image}` as const;
-        const name = `Image ${image}`;
-        const inspectStarted = this.#now();
-        const result = await this.#cli.run(["image", "inspect", "--format", IMAGE_FORMAT, image], { timeoutMs: 30_000, signal });
-        dockerCallSamplesMs.push(Math.max(0, this.#now() - inspectStarted));
-        if (result.exitCode !== 0) {
-          push(id, name, "fail", `${info.name} has no image ${image}, which ${kinds} boxes run. ${PRODUCT} never pulls images.`, this.#buildFix("Build it with setup/docker/build.sh, or pull or load it on the Docker host."));
-          continue;
-        }
-        existingImages.push(image);
-        const { labels, sizeBytes } = imageFacts(result.stdout.trim());
-        const gpuDesktops = image === this.#config.images["linux-desktop"];
-        if (gpuDesktops) this.#gpuBusId = labels[LABELS.gpuBusId] === "1";
-        const built = labels[LABELS.imageVersion];
-        const record = withSize(recordFromJson(labels[LABELS.imageRecord]), sizeBytes);
-        if (built === IMAGE_VERSION && gpuDesktops && !this.#gpuBusId && this.#config.docker && !info.rootless) {
-          push(
-            id,
-            name,
-            "warn",
-            "Built before GPU desktops could have Docker, so they have none: its start cannot point Xorg at the GPU placed in a privileged container (#283).",
-            this.#buildFix(`Build it again with this ${PRODUCT}'s setup/docker/build.sh to give GPU desktops Docker.`),
-          );
-        } else if (record || built === IMAGE_VERSION) {
-          // Its record's contract replaces the layout version (049).
-          const [linuxPins, desktopPins, app, chromeAmd, chromeArm] = await judging;
-          const judged = judgeImage(
-            record,
-            { os: "linux", pins: serves.includes("linux") ? linuxPins : desktopPins, bbApp: app, pinChrome: record?.arch === "arm64" ? chromeArm : chromeAmd },
-            this.#buildFix(`Build it again with this ${PRODUCT}'s setup/docker/build.sh --bb-url <BB's server URL>.`),
-          );
-          push(id, name, judged.status, `For ${kinds} boxes. ${judged.detail}`, judged.fix);
-        } else {
-          push(
-            id,
-            name,
-            "warn",
-            built ? `Built for layout ${String(built)}; this ${PRODUCT} expects layout ${IMAGE_VERSION}.` : `Not built by setup/docker/build.sh, so boxes may not start.`,
-            this.#buildFix(`Build it again with this ${PRODUCT}'s setup/docker/build.sh.`),
-          );
-        }
-      }
-
-      checks.push(
-        await doctorDockerImageStorage({
-          cli: this.#cli,
-          installId: this.#context.installId,
-          images: this.#config.images,
-          existingImages,
-          containers: state.containers,
-          hostName: info.name,
-          signal,
-        }),
-      );
-
-      const networkStarted = this.#now();
-      const network = await this.#cli.run(["network", "inspect", "--format", "{{json .Labels}}", this.#config.network], { timeoutMs: 30_000, signal });
-      dockerCallSamplesMs.push(Math.max(0, this.#now() - networkStarted));
-      dockerCallMs = medianMs(dockerCallSamplesMs);
-      const ownContainers = state.containers.filter((container) => container.labels[LABELS.install] === this.#context.installId);
-      const hasOwnBox = ownContainers.some((container) => container.labels[LABELS.box]);
-      const snapshotDockerCalls = SNAPSHOT_DOCTOR_BASE_CALLS + (ownContainers.length ? 1 + ownContainers.length : 0) + (hasOwnBox ? SNAPSHOT_FACTS_DOCKER_CALLS : 0);
-      const gpuNeededMs = this.#config.gpus ? Math.max(MIN_LATER_CHECK_MS, GPU_DOCTOR_CALLS * dockerCallMs + LATER_CHECK_MARGIN_MS) : 0;
-      snapshotsNeededMs = Math.max(MIN_LATER_CHECK_MS, snapshotDockerCalls * dockerCallMs + LATER_CHECK_MARGIN_MS);
-      const laterChecksReserveMs = gpuNeededMs + snapshotsNeededMs + LATER_CHECKS_BUFFER_MS;
-      if (network.exitCode !== 0) {
-        push("docker.network", `Network ${this.#config.network}`, "ok", `${PRODUCT} makes it with the first box.`);
-      } else if (network.stdout.includes(`"${LABELS.backend}":"docker"`)) {
-        push("docker.network", `Network ${this.#config.network}`, "ok", `Made by ${PRODUCT}. Its boxes cannot reach each other on it.`);
-      } else {
-        push(
-          "docker.network",
-          `Network ${this.#config.network}`,
-          "warn",
-          `${PRODUCT} did not make the network ${this.#config.network}, so boxes on it may reach the host's other containers and each other.`,
-          `Give ${PRODUCT} a network name not in use in its settings.`,
-        );
+        limitsCheck = makeCheck(...limits, "ok", "Docker limits each box's CPU and memory.");
       }
 
       if (!this.#config.docker) {
-        push("docker.privileged", "Docker in boxes", "ok", "Off: boxes run unprivileged and say No Docker.");
+        privilegedCheck = makeCheck("docker.privileged", "Docker in boxes", "ok", "Off: boxes run unprivileged and say No Docker.");
       } else if (info.rootless) {
-        push(
+        privilegedCheck = makeCheck(
           "docker.privileged",
           "Docker in boxes",
           "warn",
@@ -2420,7 +2399,7 @@ export class DockerBackend implements Backend {
           "Use rootful Docker to give boxes Docker, or turn off Docker in boxes.",
         );
       } else {
-        push(
+        privilegedCheck = makeCheck(
           "docker.privileged",
           "Docker in boxes",
           "ok",
@@ -2428,61 +2407,21 @@ export class DockerBackend implements Backend {
         );
       }
 
-      if (this.#config.codexSandbox) {
-        const profiles = this.#config.codexSandbox;
-        const bom = existingImages.length ? await seccompFileBomProblem(this.#cli, profiles.seccomp, signal) : null;
-        if (bom) {
-          push(...CODEX_SANDBOX_CHECK, "fail", bom.detail, bom.fix);
-        } else if (!existingImages.length) {
-          skip(...CODEX_SANDBOX_CHECK);
-        } else {
-          const required = await probeCodexSandboxRequired(
-            this.#cli,
-            existingImages,
-            profiles,
-            {
-              installId: this.#context.installId,
-              deadlineMs: doctorDeadlineMs,
-              dockerCallMs,
-              laterChecksReserveMs,
-              now: () => this.#now(),
-              schedule: this.#options.schedule,
-            },
-            signal,
-          );
-          if (required.failures.length) {
-            push(
-              ...CODEX_SANDBOX_CHECK,
-              "fail",
-              required.details.join(" "),
-              codexSandboxFix(required),
-            );
-          } else if (!required.passed.length) {
-            skip(...CODEX_SANDBOX_CHECK);
-          } else {
-            sandboxPending = { index: checks.length, profiles, required };
-            push(...CODEX_SANDBOX_CHECK, "ok", required.details.join(" ") + " Neither CLI was run.");
-          }
-        }
-      }
+      this.#checkOneBackend((id, name, status, detail, fix = null) => {
+        oneBackendChecks.push(makeCheck(id, name, status, detail, fix));
+      });
 
-      this.#checkOneBackend(push);
-      if (this.#config.gpus) {
-        if (isTimeoutAbort(signal) || doctorDeadlineMs - this.#now() < gpuNeededMs) {
-          push("docker.gpus", "GPUs", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
-        } else {
-          try {
-            await this.#checkCards(state, push, signal);
-          } catch (error) {
-            if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
-            if (isTimeoutAbort(signal)) push("docker.gpus", "GPUs", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
-            else throw error;
-          }
+      if (hasBudget(callNeededMs(1))) {
+        try {
+          const cleaned = await this.#removeLeftoverProbes(state.containers, signal);
+          state = { ...state, containers: cleaned };
+        } catch (error) {
+          if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
         }
       }
 
       const room = this.#room(state, "linux", this.#context.kind("linux").defaultSize);
-      push(
+      capacityCheck = makeCheck(
         "docker.capacity",
         `Room on ${info.name}`,
         room.why === null ? "ok" : "warn",
@@ -2490,7 +2429,7 @@ export class DockerBackend implements Backend {
           room.capacity.limits.map((limit) => `${limit.resource} ${limit.unit === "MiB" ? `${formatMiB(limit.used)} of ${formatMiB(limit.total ?? 0)}` : `${limit.used} of ${limit.total}`}`).join(", "),
         room.why === null ? null : `Release a box, or change the most boxes or the memory kept free in ${PRODUCT}'s settings.`,
       );
-      const sizes = sizesCheck({
+      sizesCheckResult = sizesCheck({
         id: "docker.sizes",
         name: "Box sizes",
         host: info.name,
@@ -2502,10 +2441,10 @@ export class DockerBackend implements Backend {
           largest: { cores: info.cpus || Infinity, memoryMiB: info.memoryMiB - this.#config.reserveMemoryMiB, diskGiB: null },
         })),
       });
-      if (sizes) checks.push(sizes);
 
       const others = new Map<string, number>();
       for (const container of state.containers) {
+        if (isProbeContainer(container)) continue;
         const install = container.labels[LABELS.install];
         if (install === this.#context.installId) continue;
         others.set(install || "none", (others.get(install || "none") ?? 0) + 1);
@@ -2515,66 +2454,387 @@ export class DockerBackend implements Backend {
           `${PRODUCT} leaves alone the containers of other installs on ${info.name}: ${[...others].map(([install, count]) => `${count} of install ${install}`).join(", ")}. They still count against its room.`,
         );
       }
-    } else {
-      for (const image of images) skip(`image.${image}`, `Image ${image}`);
-      skip("docker.image-storage", "Image storage");
-      if (this.#config.codexSandbox) skip(...CODEX_SANDBOX_CHECK);
-    }
 
-    if (checks.some((check) => check.id === "docker.daemon" && check.status === "ok")) {
-      const skipSnapshots = () => {
-        push("docker.snapshots", "Snapshots", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
-        push("docker.snapshot-leftovers", "Snapshot leftovers", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
-        push("docker.kept-snapshots", "Kept snapshots", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
-        push("docker.snapshot-layers", "Snapshot layers", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
-      };
-      if (isTimeoutAbort(signal) || doctorDeadlineMs - this.#now() < snapshotsNeededMs) {
-        skipSnapshots();
-      } else {
+      const judging = Promise.all([
+        this.#context.images?.pins("linux") ?? null,
+        this.#context.images?.pins("linux-desktop") ?? null,
+        this.#context.images?.bbApp(signal) ?? null,
+        this.#context.images?.chrome?.("x86_64") ?? null,
+        this.#context.images?.chrome?.("arm64") ?? null,
+      ]).catch(() => [null, null, null, null, null] as const);
+      const existingImages: string[] = [];
+      let skippedAnyImage = false;
+      for (const image of images) {
+        const serves = DOCKER_KINDS.filter((kind) => this.#config.images[kind] === image);
+        const kinds = serves.join(", ");
+        const id = `image.${image}` as const;
+        const name = `Image ${image}`;
+        if (!hasBudget(callNeededMs(1))) {
+          skippedAnyImage = true;
+          imageChecks.push(makeCheck(id, name, "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL));
+          continue;
+        }
+        const inspectStarted = this.#now();
+        let result: DockerResult;
         try {
-          checks.push(...await this.#snapshots.doctor(signal, await this.#copies.volumesLeft(), {
-            deadlineMs: doctorDeadlineMs,
-            dockerCallMs,
-            now: () => this.#now(),
-            schedule: this.#options.schedule,
-          }));
+          result = await this.#cli.run(["image", "inspect", "--format", IMAGE_FORMAT, image], { timeoutMs: 30_000, signal });
         } catch (error) {
           if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
-          if (isTimeoutAbort(signal)) skipSnapshots();
-          else push("docker.snapshots", "Snapshots", "warn", message(error), "Check Docker's disk and try the doctor again.");
+          if (isTimeoutAbort(signal)) {
+            skippedAnyImage = true;
+            imageChecks.push(makeCheck(id, name, "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL));
+            continue;
+          }
+          throw error;
         }
+        dockerCallSamplesMs.push(Math.max(0, this.#now() - inspectStarted));
+        if (result.exitCode !== 0) {
+          imageChecks.push(makeCheck(id, name, "fail", `${info.name} has no image ${image}, which ${kinds} boxes run. ${PRODUCT} never pulls images.`, this.#buildFix("Build it with setup/docker/build.sh, or pull or load it on the Docker host.")));
+          continue;
+        }
+        existingImages.push(image);
+        const { labels, sizeBytes } = imageFacts(result.stdout.trim());
+        const gpuDesktops = image === this.#config.images["linux-desktop"];
+        if (gpuDesktops) this.#gpuBusId = labels[LABELS.gpuBusId] === "1";
+        const built = labels[LABELS.imageVersion];
+        const record = withSize(recordFromJson(labels[LABELS.imageRecord]), sizeBytes);
+        if (built === IMAGE_VERSION && gpuDesktops && !this.#gpuBusId && this.#config.docker && !info.rootless) {
+          imageChecks.push(makeCheck(
+            id,
+            name,
+            "warn",
+            "Built before GPU desktops could have Docker, so they have none: its start cannot point Xorg at the GPU placed in a privileged container (#283).",
+            this.#buildFix(`Build it again with this ${PRODUCT}'s setup/docker/build.sh to give GPU desktops Docker.`),
+          ));
+        } else if (record || built === IMAGE_VERSION) {
+          const [linuxPins, desktopPins, app, chromeAmd, chromeArm] = await judging;
+          const judged = judgeImage(
+            record,
+            { os: "linux", pins: serves.includes("linux") ? linuxPins : desktopPins, bbApp: app, pinChrome: record?.arch === "arm64" ? chromeArm : chromeAmd },
+            this.#buildFix(`Build it again with this ${PRODUCT}'s setup/docker/build.sh --bb-url <BB's server URL>.`),
+          );
+          imageChecks.push(makeCheck(id, name, judged.status, `For ${kinds} boxes. ${judged.detail}`, judged.fix));
+        } else {
+          imageChecks.push(makeCheck(
+            id,
+            name,
+            "warn",
+            built ? `Built for layout ${String(built)}; this ${PRODUCT} expects layout ${IMAGE_VERSION}.` : `Not built by setup/docker/build.sh, so boxes may not start.`,
+            this.#buildFix(`Build it again with this ${PRODUCT}'s setup/docker/build.sh.`),
+          ));
+        }
+      }
+
+      if (!hasBudget(callNeededMs(1))) {
+        networkCheck = makeCheck("docker.network", `Network ${this.#config.network}`, "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+      } else {
+        const networkStarted = this.#now();
+        try {
+          const network = await this.#cli.run(["network", "inspect", "--format", "{{json .Labels}}", this.#config.network], { timeoutMs: 30_000, signal });
+          dockerCallSamplesMs.push(Math.max(0, this.#now() - networkStarted));
+          if (network.exitCode !== 0) {
+            networkCheck = makeCheck("docker.network", `Network ${this.#config.network}`, "ok", `${PRODUCT} makes it with the first box.`);
+          } else if (network.stdout.includes(`"${LABELS.backend}":"docker"`)) {
+            networkCheck = makeCheck("docker.network", `Network ${this.#config.network}`, "ok", `Made by ${PRODUCT}. Its boxes cannot reach each other on it.`);
+          } else {
+            networkCheck = makeCheck(
+              "docker.network",
+              `Network ${this.#config.network}`,
+              "warn",
+              `${PRODUCT} did not make the network ${this.#config.network}, so boxes on it may reach the host's other containers and each other.`,
+              `Give ${PRODUCT} a network name not in use in its settings.`,
+            );
+          }
+        } catch (error) {
+          if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+          if (isTimeoutAbort(signal)) {
+            networkCheck = makeCheck("docker.network", `Network ${this.#config.network}`, "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+          } else {
+            throw error;
+          }
+        }
+      }
+
+      const ownContainers = state.containers.filter((container) => !isProbeContainer(container) && container.labels[LABELS.install] === this.#context.installId);
+      const hasOwnBox = ownContainers.some((container) => container.labels[LABELS.box]);
+      const snapshotDockerCalls = SNAPSHOT_DOCTOR_BASE_CALLS + (ownContainers.length ? 1 + ownContainers.length : 0) + (hasOwnBox ? SNAPSHOT_FACTS_DOCKER_CALLS : 0);
+      const dockerCallMs = measuredDockerCallMs();
+      const gpuNeededMs = () => {
+        if (!this.#config.gpus) return 0;
+        const callEstimate = GPU_DOCTOR_CALLS * measuredDockerCallMs();
+        const runEstimate = containerRunSamplesMs.length ? measuredContainerRunMs() : callEstimate;
+        return Math.max(MIN_LATER_CHECK_MS, Math.max(callEstimate, runEstimate) + LATER_CHECK_MARGIN_MS);
+      };
+      const snapshotsNeededMs = () => {
+        const callMs = measuredDockerCallMs();
+        const runMs = containerRunSamplesMs.length ? measuredContainerRunMs() : callMs;
+        const metaCalls = hasOwnBox ? snapshotDockerCalls - 1 : snapshotDockerCalls;
+        return Math.max(MIN_LATER_CHECK_MS, metaCalls * callMs + (hasOwnBox ? runMs : 0) + LATER_CHECK_MARGIN_MS);
+      };
+      const laterChecksReserveMs = gpuNeededMs() + snapshotsNeededMs() + LATER_CHECKS_BUFFER_MS;
+
+      if (this.#config.codexSandbox) {
+        const profiles = this.#config.codexSandbox;
+        if (!existingImages.length) {
+          sandboxCheck = makeCheck(
+            ...CODEX_SANDBOX_CHECK,
+            "skipped",
+            skippedAnyImage || timedOut() ? SKIPPED_DOCTOR_TIME_LIMIT_DETAIL : "Skipped until the checks above pass.",
+          );
+        } else {
+          let bom: Awaited<ReturnType<typeof seccompFileBomProblem>> | "timed-out";
+          try {
+            bom = await seccompFileBomProblem(this.#cli, profiles.seccomp, signal);
+          } catch (error) {
+            if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+            if (isTimeoutAbort(signal)) bom = "timed-out";
+            else throw error;
+          }
+          if (bom === "timed-out") {
+            sandboxCheck = makeCheck(...CODEX_SANDBOX_CHECK, "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+          } else if (bom) {
+            sandboxCheck = makeCheck(...CODEX_SANDBOX_CHECK, "fail", bom.detail, bom.fix);
+          } else {
+            const required = await probeCodexSandboxRequired(
+              this.#cli,
+              existingImages,
+              profiles,
+              {
+                installId: this.#context.installId,
+                deadlineMs: doctorDeadlineMs,
+                dockerCallMs,
+                laterChecksReserveMs,
+                now: () => this.#now(),
+                schedule: this.#options.schedule,
+              },
+              signal,
+            );
+            if (required.maxProbeMs > 0) containerRunSamplesMs.push(required.maxProbeMs);
+            if (required.failures.length) {
+              sandboxCheck = makeCheck(
+                ...CODEX_SANDBOX_CHECK,
+                "fail",
+                required.details.join(" "),
+                codexSandboxFix(required),
+              );
+            } else if (!required.passed.length) {
+              sandboxCheck = makeCheck(...CODEX_SANDBOX_CHECK, "skipped", skipDetail());
+            } else {
+              sandboxPending = { profiles, required };
+              sandboxCheck = makeCheck(...CODEX_SANDBOX_CHECK, "ok", required.details.join(" ") + " Neither CLI was run.");
+            }
+          }
+        }
+      }
+
+      if (this.#config.gpus) {
+        if (!hasBudget(gpuNeededMs())) {
+          gpuChecks.push(makeCheck("docker.gpus", "GPUs", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL));
+        } else {
+          const gpuStarted = this.#now();
+          try {
+            await this.#checkCards(state, (id, name, status, detail, fix = null) => {
+              gpuChecks.push(makeCheck(id, name, status, detail, fix));
+            }, signal);
+            containerRunSamplesMs.push(Math.max(0, this.#now() - gpuStarted));
+          } catch (error) {
+            if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+            if (isTimeoutAbort(signal)) {
+              gpuChecks.length = 0;
+              gpuChecks.push(makeCheck("docker.gpus", "GPUs", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL));
+            } else {
+              throw error;
+            }
+          }
+        }
+      }
+
+      if (daemonCheck.status === "ok") {
+        if (!hasBudget(snapshotsNeededMs())) {
+          pushSnapshotsSkipped();
+        } else {
+          try {
+            snapshotChecks.push(...await this.#snapshots.doctor(signal, await this.#copies.volumesLeft(), {
+              deadlineMs: doctorDeadlineMs,
+              dockerCallMs: measuredDockerCallMs(),
+              containerRunMs: containerRunSamplesMs.length ? measuredContainerRunMs() : measuredDockerCallMs(),
+              now: () => this.#now(),
+              schedule: this.#options.schedule,
+            }));
+          } catch (error) {
+            if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+            if (isTimeoutAbort(signal)) pushSnapshotsSkipped();
+            else snapshotChecks.push(makeCheck("docker.snapshots", "Snapshots", "warn", message(error), "Check Docker's disk and try the doctor again."));
+          }
+        }
+      }
+
+      if (info.cpuLimit) {
+        const pinning = ["docker.cpuset", "Cores a box sees"] as const;
+        if (!this.#pinsCpus(info)) {
+          cpusetCheck = makeCheck(
+            ...pinning,
+            "warn",
+            `Docker on ${info.name} cannot pin a container to CPUs, so nproc in a box says the host's CPUs, not the box's cores, and make -j$(nproc) and the like start too many jobs. Boxes there get OMP_NUM_THREADS set to their cores, which nproc follows, and which keeps its first value after a resize.`,
+            info.rootless
+              ? `Have systemd delegate the cpuset cgroup controller to the user that runs rootless Docker on ${info.name}: put Delegate=cpu cpuset io memory pids under [Service] in /etc/systemd/system/user@.service.d/delegate.conf, run sudo systemctl daemon-reload, and restart the host.`
+              : `Turn on the kernel's cpuset cgroup controller on ${info.name}. docker info names what is missing in its warnings.`,
+          );
+        } else if (!hasBudget(runNeededMs(1))) {
+          cpusetCheck = makeCheck(...pinning, "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+        } else {
+          const cpusetStarted = this.#now();
+          try {
+            const probed = await this.#probedCpus(info, signal, true);
+            containerRunSamplesMs.push(Math.max(0, this.#now() - cpusetStarted));
+            const daemon = this.#daemonCpus;
+            if (daemon && formatCpuList(daemon) !== formatCpuList(probed)) {
+              cpusetCheck = makeCheck(
+                ...pinning,
+                "warn",
+                `Docker on ${info.name} keeps the CPUs it had when it started (${formatCpuList(daemon)}), but its containers may now have ${formatCpuList(probed)}, as when Proxmox moves an LXC container's CPUs. A box is pinned to CPUs in both (${formatCpuList(cpusBothAllow(probed, daemon))}) when there are as many as its cores. One with more cores is not pinned, so it keeps all its cores' time, and gets OMP_NUM_THREADS set to its cores, which nproc follows.`,
+                `Restart Docker on ${info.name} (sudo systemctl restart docker), which restarts its boxes too, so it takes the CPUs as they are now.`,
+              );
+            } else {
+              cpusetCheck = makeCheck(...pinning, "ok", `Each box is pinned to as many of ${info.name}'s CPUs (${formatCpuList(cpusBothAllow(probed, daemon))}) as it has cores, so nproc, make -j$(nproc) and the like see its cores.`);
+            }
+          } catch (error) {
+            if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+            if (isTimeoutAbort(signal)) cpusetCheck = makeCheck(...pinning, "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+            else throw error;
+          }
+        }
+      }
+
+      if (!info.apparmor) {
+        apparmorCheck = makeCheck("docker.apparmor", "Programs in boxes under the host's AppArmor", "ok", `${info.name} runs no AppArmor, so no profile of its own confines programs in boxes.`);
+      } else if (!hasBudget(runNeededMs(1))) {
+        apparmorCheck = makeCheck("docker.apparmor", "Programs in boxes under the host's AppArmor", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+      } else {
+        const apparmorStarted = this.#now();
+        try {
+          await this.#checkAppArmor(info, (id, name, status, detail, fix = null) => {
+            apparmorCheck = makeCheck(id, name, status, detail, fix);
+          }, signal);
+          containerRunSamplesMs.push(Math.max(0, this.#now() - apparmorStarted));
+        } catch (error) {
+          if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+          if (isTimeoutAbort(signal)) apparmorCheck = makeCheck("docker.apparmor", "Programs in boxes under the host's AppArmor", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+          else throw error;
+        }
+      }
+
+      if (!hasBudget(runNeededMs(1))) {
+        lxcfsCheck = makeCheck("docker.lxcfs", "Memory and CPUs a box sees", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+      } else {
+        const lxcfsStarted = this.#now();
+        try {
+          await this.#checkLxcfs(
+            info,
+            state.containers,
+            (id, name, status, detail, fix = null) => {
+              lxcfsCheck = makeCheck(id, name, status, detail, fix);
+            },
+            signal,
+            () => hasBudget(runNeededMs(1)),
+          );
+          containerRunSamplesMs.push(Math.max(0, this.#now() - lxcfsStarted));
+        } catch (error) {
+          if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+          if (error instanceof DoctorStepSkipped || isTimeoutAbort(signal)) {
+            lxcfsCheck = makeCheck("docker.lxcfs", "Memory and CPUs a box sees", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+          } else {
+            throw error;
+          }
+        }
+      }
+
+      const imageStorageNeededMs = existingImages.length
+        ? runNeededMs(1, IMAGE_STORAGE_META_CALLS)
+        : callNeededMs(IMAGE_STORAGE_META_CALLS);
+      if (!hasBudget(imageStorageNeededMs)) {
+        imageStorageCheck = makeCheck("docker.image-storage", "Image storage", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+      } else {
+        try {
+          imageStorageCheck = await doctorDockerImageStorage({
+            cli: this.#cli,
+            installId: this.#context.installId,
+            images: this.#config.images,
+            existingImages,
+            containers: state.containers,
+            hostName: info.name,
+            signal,
+          });
+        } catch (error) {
+          if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+          if (isTimeoutAbort(signal)) {
+            imageStorageCheck = makeCheck("docker.image-storage", "Image storage", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+          } else {
+            throw error;
+          }
+        }
+      }
+
+      if (sandboxPending) {
+        const details = await probeCodexSandboxOptional(
+          this.#cli,
+          sandboxPending.required.passed,
+          sandboxPending.profiles,
+          {
+            installId: this.#context.installId,
+            deadlineMs: doctorDeadlineMs,
+            maxProbeMs: sandboxPending.required.maxProbeMs,
+            dockerCallMs: measuredDockerCallMs(),
+            now: () => this.#now(),
+            schedule: this.#options.schedule,
+          },
+          signal,
+        );
+        sandboxCheck = makeCheck(
+          ...CODEX_SANDBOX_CHECK,
+          "ok",
+          details.join(" ") + " Neither CLI was run.",
+        );
+      }
+    } else {
+      const detail = skipDetail();
+      for (const image of images) imageChecks.push(makeCheck(`image.${image}`, `Image ${image}`, "skipped", detail));
+      imageStorageCheck = makeCheck("docker.image-storage", "Image storage", "skipped", detail);
+      if (this.#config.codexSandbox) sandboxCheck = makeCheck(...CODEX_SANDBOX_CHECK, "skipped", detail);
+      if (timedOut()) {
+        networkCheck = makeCheck("docker.network", `Network ${this.#config.network}`, "skipped", detail);
+        if (this.#config.gpus) gpuChecks.push(makeCheck("docker.gpus", "GPUs", "skipped", detail));
+        pushSnapshotsSkipped();
       }
     }
 
-    if (sandboxPending) {
-      const details = await probeCodexSandboxOptional(
-        this.#cli,
-        sandboxPending.required.passed,
-        sandboxPending.profiles,
-        {
-          installId: this.#context.installId,
-          deadlineMs: doctorDeadlineMs,
-          maxProbeMs: sandboxPending.required.maxProbeMs,
-          dockerCallMs,
-          now: () => this.#now(),
-          schedule: this.#options.schedule,
-        },
-        signal,
-      );
-      checks[sandboxPending.index] = {
-        id: CODEX_SANDBOX_CHECK[0],
-        name: CODEX_SANDBOX_CHECK[1],
-        status: "ok",
-        detail: details.join(" ") + " Neither CLI was run.",
-        fix: null,
-      };
-    }
+    const checks: DoctorCheck[] = [
+      cliCheck,
+      daemonCheck!,
+      ...attachChecks,
+      ...(sshCheck ? [sshCheck] : []),
+      ...(limitsCheck ? [limitsCheck] : []),
+      ...(cpusetCheck ? [cpusetCheck] : []),
+      ...(lxcfsCheck ? [lxcfsCheck] : []),
+      ...(apparmorCheck ? [apparmorCheck] : []),
+      ...imageChecks,
+      ...(imageStorageCheck ? [imageStorageCheck] : []),
+      ...(networkCheck ? [networkCheck] : []),
+      ...(privilegedCheck ? [privilegedCheck] : []),
+      ...(sandboxCheck ? [sandboxCheck] : []),
+      ...oneBackendChecks,
+      ...gpuChecks,
+      ...(capacityCheck ? [capacityCheck] : []),
+      ...(sizesCheckResult ? [sizesCheckResult] : []),
+      ...snapshotChecks,
+    ];
 
-    const ok = checks.every((check) => check.status !== "fail");
-    const first = checks.find((check) => check.status === "fail");
+    const firstFailure = checks.find((check) => check.status === "fail");
+    const ok = Boolean(state) && !firstFailure;
+    const summaryCheck = firstFailure ?? (state ? null : checks.find((check) => check.status === "skipped"));
     return {
       ok,
-      summary: ok ? `Docker ${state?.info.version ?? "?"} on ${state?.info.name ?? this.#host}` : `${first!.name}: ${first!.detail}`,
+      summary: ok ? `Docker ${state!.info.version} on ${state!.info.name}` : `${summaryCheck!.name}: ${summaryCheck!.detail}`,
       checks,
       notes,
     };
@@ -2695,9 +2955,10 @@ export class DockerBackend implements Backend {
     containers: readonly ContainerInfo[],
     push: (id: CheckId, name: string, status: DoctorCheck["status"], detail: string, fix?: string | null) => void,
     signal?: AbortSignal,
+    canContinue?: () => boolean,
   ): Promise<void> {
     const name = "Memory and CPUs a box sees";
-    const lxcfs = await this.#lxcfsOnHost(signal, true);
+    const lxcfs = await this.#lxcfsOnHost(signal, true, canContinue);
     if (lxcfs === null) {
       push("docker.lxcfs", name, "skipped", `Skipped until a box image is on the host, as ${PRODUCT} looks for LXCFS from a container of it.`);
       return;
@@ -2721,7 +2982,10 @@ export class DockerBackend implements Backend {
     const broken = (
       await Promise.all(
         mine.map(async (container) => {
-          const read = await this.#cli.run(["exec", container.id, "head", "-c", "1", "/proc/meminfo"], { timeoutMs: 10_000, signal }).catch(() => null);
+          const read = await this.#cli.run(["exec", container.id, "head", "-c", "1", "/proc/meminfo"], { timeoutMs: 10_000, signal }).catch((error: unknown) => {
+            if (signal?.aborted) throw error;
+            return null;
+          });
           return read && read.exitCode !== 0 && /Transport endpoint is not connected/i.test(read.stderr) ? container.labels[LABELS.name] || container.name : null;
         }),
       )

@@ -122,6 +122,7 @@ const SKIPPED_SNAPSHOT_TIME_LIMIT_DETAIL = "Skipped because doctor did not have 
 export interface SnapshotDoctorBudget {
   readonly deadlineMs: number;
   readonly dockerCallMs: number;
+  readonly containerRunMs?: number;
   readonly now: () => number;
   readonly schedule?: ScheduleTimer;
 }
@@ -134,14 +135,16 @@ function unrefSchedule(fn: () => void, delayMs: number): () => void {
   return () => clearTimeout(timer);
 }
 
-function snapshotStepNeededMs(calls: number, dockerCallMs: number): number {
-  return Math.max(MIN_SNAPSHOT_STEP_MS, calls * dockerCallMs + SNAPSHOT_STEP_MARGIN_MS);
+function snapshotStepNeededMs(calls: number, dockerCallMs: number, containerRunMs = dockerCallMs, includesContainerRun = false): number {
+  const runCost = includesContainerRun ? Math.max(dockerCallMs, containerRunMs) : 0;
+  const metaCalls = includesContainerRun ? Math.max(0, calls - 1) : calls;
+  return Math.max(MIN_SNAPSHOT_STEP_MS, metaCalls * dockerCallMs + runCost + SNAPSHOT_STEP_MARGIN_MS);
 }
 
-function hasSnapshotBudget(budget: SnapshotDoctorBudget | undefined, calls: number, signal?: AbortSignal): boolean {
+function hasSnapshotBudget(budget: SnapshotDoctorBudget | undefined, calls: number, signal?: AbortSignal, includesContainerRun = false): boolean {
   if (!budget) return true;
   if (isTimeoutAbort(signal)) return false;
-  return budget.deadlineMs - budget.now() >= snapshotStepNeededMs(calls, budget.dockerCallMs);
+  return budget.deadlineMs - budget.now() >= snapshotStepNeededMs(calls, budget.dockerCallMs, budget.containerRunMs, includesContainerRun);
 }
 
 async function awaitBoundedVolumeRemoval(
@@ -205,7 +208,7 @@ export class DockerSnapshotEngine {
   }
 
   async #facts(guest: Guest, signal?: AbortSignal, measureVolume = true, budget?: SnapshotDoctorBudget) {
-    if (!hasSnapshotBudget(budget, SNAPSHOT_FACTS_CALLS, signal)) throw new SnapshotSpaceSkipped();
+    if (!hasSnapshotBudget(budget, SNAPSHOT_FACTS_CALLS, signal, true)) throw new SnapshotSpaceSkipped();
     const container = await this.#container(guest, signal);
     const mounts = container.Mounts.map((mount) => ({ type: mount.Type, name: mount.Name ?? "", destination: mount.Destination, writable: mount.RW }));
     const refusal = mountRefusal(mounts);
@@ -223,10 +226,10 @@ export class DockerSnapshotEngine {
   }
 
   async #space(helperImage: string, signal?: AbortSignal, budget?: SnapshotDoctorBudget): Promise<{ readonly store: ImageStore; readonly storage: MeasuredStorage }> {
-    if (!hasSnapshotBudget(budget, SNAPSHOT_SPACE_CALLS, signal)) throw new SnapshotSpaceSkipped();
+    if (!hasSnapshotBudget(budget, SNAPSHOT_SPACE_CALLS, signal, true)) throw new SnapshotSpaceSkipped();
     const info = snapshotStoreSchema.parse(JSON.parse(await this.#cli.ok(["info", "--format", "{{json .}}"], { signal })));
     const store: ImageStore = JSON.stringify(info.DriverStatus ?? []).includes("containerd") ? "containerd" : "overlay2";
-    if (!hasSnapshotBudget(budget, SNAPSHOT_SPACE_CALLS - 1, signal)) throw new SnapshotSpaceSkipped();
+    if (!hasSnapshotBudget(budget, SNAPSHOT_SPACE_CALLS - 1, signal, true)) throw new SnapshotSpaceSkipped();
     const probe = `bbbox-snapshot-space-${this.#context.installId}-${randomUUID()}`;
     await this.#cli.ok(["volume", "create", "--label", `bbbox.snapshot.probe=${this.#context.installId}`, probe], { signal });
     let df: string;

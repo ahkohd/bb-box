@@ -63,13 +63,13 @@ const REQUIRED_PROBE_TIMEOUT_MS = 30_000;
 const REQUIRED_DOCTOR_RESERVE_MS = 5_000;
 const REQUIRED_CLEANUP_RESERVE_MS = 2_500;
 const MIN_REQUIRED_PROBE_MS = 250;
-const REQUIRED_ATTEMPT_HEADROOM = 1.5;
+const REQUIRED_ATTEMPT_HEADROOM = 4.5;
 const OPTIONAL_PROBE_TIMEOUT_MS = 10_000;
 const OPTIONAL_PROBES_BUDGET_MS = 10_000;
 const OPTIONAL_PROBE_FLOOR_MS = 3_000;
 const MIN_OPTIONAL_PROBE_MS = 250;
 const CLEANUP_RESERVE_MS = 1_500;
-const CLEANUP_DOCKER_CALLS = 2;
+const CLEANUP_DOCKER_CALLS = 1;
 const CLEANUP_MARGIN_MS = 500;
 const DEADLINE_CLEANUP_WAIT_MS = 750;
 const OPTIONAL_CLEANUP_MARGIN_MS = 1_000;
@@ -291,15 +291,23 @@ fi
 
 type ProbeMode = "box" | "claude" | "shared";
 
-async function removeProbeContainer(cli: DockerCli, name: string, installId: string): Promise<void> {
-  const found = await cli.inspectForRemoval(name).catch(() => null);
-  if (
-    !found ||
-    found.labels[LABELS.backend] !== "docker" ||
-    found.labels[LABELS.install] !== installId ||
-    found.labels[LABELS.sandboxProbe] !== installId
-  ) return;
-  await cli.run(["container", "rm", "--force", found.id], { timeoutMs: 30_000 }).catch(() => undefined);
+const ACTIVE_DOCTOR_PROBES = new Set<string>();
+
+export function isActiveDoctorProbe(name: string): boolean {
+  return ACTIVE_DOCTOR_PROBES.has(name);
+}
+
+export async function trackActiveDoctorProbe<T>(name: string, run: () => Promise<T>): Promise<T> {
+  ACTIVE_DOCTOR_PROBES.add(name);
+  try {
+    return await run();
+  } finally {
+    ACTIVE_DOCTOR_PROBES.delete(name);
+  }
+}
+
+async function removeProbeContainer(cli: DockerCli, name: string): Promise<void> {
+  await cli.run(["container", "rm", "--force", name], { timeoutMs: 30_000 }).catch(() => undefined);
 }
 
 export function isTimeoutAbort(signal?: AbortSignal): boolean {
@@ -389,18 +397,22 @@ async function probe(
   signal?: AbortSignal,
   cleanup?: ProbeCleanup,
 ): Promise<string> {
-  let result;
-  try {
-    result = await cli.run([...args, "-c", PROBE, "bbbox-codex-sandbox", profile, mode], { timeoutMs, signal });
-  } catch (error) {
-    if (cleanup) {
-      await waitForProbeCleanup(removeProbeContainer(cli, cleanup.name, cleanup.installId), cleanup, signal);
+  const runCommand = async () => {
+    let result;
+    try {
+      result = await cli.run([...args, "-c", PROBE, "bbbox-codex-sandbox", profile, mode], { timeoutMs, signal });
+    } catch (error) {
+      if (cleanup) {
+        await waitForProbeCleanup(removeProbeContainer(cli, cleanup.name), cleanup, signal);
+      }
+      throw error;
     }
-    throw error;
-  }
-  if (result.timedOut && cleanup) {
-    await waitForProbeCleanup(removeProbeContainer(cli, cleanup.name, cleanup.installId), cleanup, signal);
-  }
+    if (result.timedOut && cleanup) {
+      await waitForProbeCleanup(removeProbeContainer(cli, cleanup.name), cleanup, signal);
+    }
+    return result;
+  };
+  const result = cleanup ? await trackActiveDoctorProbe(cleanup.name, runCommand) : await runCommand();
   if (result.exitCode !== 0 || result.timedOut) {
     const reason = result.stdoutTruncated ? undefined : /^Bubblewrap failure: ([^\r\n]+)$/.exec(result.stdout.trim())?.[1];
     const agent = result.timedOut ? "The Bubblewrap check did not finish in time."

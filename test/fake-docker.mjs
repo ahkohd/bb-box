@@ -727,23 +727,35 @@ function container(command, rest) {
       return;
     }
     case "rm": {
-      const ref = rest.filter((arg) => !arg.startsWith("-")).at(-1);
-      const found = find(ref) ?? fail(`Error response from daemon: No such container: ${ref}`);
-      if (host.failRemoveMatching && new RegExp(host.failRemoveMatching).test(found.Name.slice(1))) fail(`Error response from daemon: could not remove container ${ref}: device or resource busy`);
-      if (rest.includes("--volumes")) {
-        const volumes = read("volumes.json", {});
-        let changed = false;
-        for (const mount of found.HostConfig.Mounts ?? []) {
-          if (mount.Anonymous && volumes[mount.Name]) {
-            delete volumes[mount.Name];
-            changed = true;
-          }
+      const refs = rest.filter((arg) => !arg.startsWith("-"));
+      const errors = [];
+      for (const ref of refs) {
+        const found = find(ref);
+        if (!found) {
+          errors.push(`Error response from daemon: No such container: ${ref}`);
+          continue;
         }
-        if (changed) write("volumes.json", volumes);
+        if (host.failRemoveMatching && new RegExp(host.failRemoveMatching).test(found.Name.slice(1))) {
+          errors.push(`Error response from daemon: could not remove container ${ref}: device or resource busy`);
+          continue;
+        }
+        if (rest.includes("--volumes")) {
+          const volumes = read("volumes.json", {});
+          let changed = false;
+          for (const mount of found.HostConfig.Mounts ?? []) {
+            if (mount.Anonymous && volumes[mount.Name]) {
+              delete volumes[mount.Name];
+              changed = true;
+            }
+          }
+          if (changed) write("volumes.json", volumes);
+        }
+        stopTheHold(found.Name.slice(1));
+        rmSync(dir(found.Name.slice(1)), { recursive: true, force: true });
+        console.log(ref);
       }
-      stopTheHold(found.Name.slice(1));
-      rmSync(dir(found.Name.slice(1)), { recursive: true, force: true });
-      return console.log(ref);
+      if (errors.length) fail(errors.join("\n"));
+      return;
     }
     case "commit": {
       if (host.failSnapshotCommit) fail("Snapshot commit failed");
