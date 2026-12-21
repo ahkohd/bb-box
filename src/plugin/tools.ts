@@ -112,7 +112,8 @@ export function withoutStop(text: string): string {
 }
 
 export function seenByAgent(box: BoxRecord): BoxRecord {
-  const waitingOn = box.waitingOn ? factsOnly(box.waitingOn, "").replace(/:\s*\./g, ".") || null : box.waitingOn;
+  const rawWaiting = box.agentWaitingOn !== undefined && box.agentWaitingOn !== null ? box.agentWaitingOn : box.waitingOn;
+  const waitingOn = rawWaiting ? factsOnly(rawWaiting, "").replace(/:\s*\./g, ".") || null : rawWaiting;
   return {
     ...box,
     error: errorForAgent(box),
@@ -384,7 +385,7 @@ const IN_BOX_USERS_SESSION = 'sudo launchctl asuser "$(id -u)" sudo -u "$(id -un
 
 export function ownProcessHint(backend: string, program: string): string {
   const provider = backend.split(":")[0];
-  if (provider === "namespace" || provider === "plugin") return `Start it through launchd in the box user's session, as ${IN_BOX_USERS_SESSION} launchctl submit -l <label> -o <log> -- ${program} <arguments>, so that it is its own responsible process and its grants apply; remove it the same way with launchctl remove <label>. box_run's commands on this backend run outside that session, so launchctl submit alone fails.`;
+  if (provider === "namespace" || provider === "plugin") return `On this backend, box_run runs outside the box user's launchd session, so launchctl submit alone fails. A process launched through ${IN_BOX_USERS_SESSION} launchctl submit -l <label> -o <log> -- ${program} <arguments> runs in that session as its own responsible process, where its grants apply; ${IN_BOX_USERS_SESSION} launchctl remove <label> removes it.`;
   if (provider === "ssh-pool") return `Run it through bb-box-own, as bb-box-own ${program} <arguments>, so that it is its own responsible process and its grants apply.`;
   return `Start it through launchd from a box_run command with desktop true, as launchctl submit -l <label> -o <log> -- ${program} <arguments>, so that it is its own responsible process and its grants apply; launchctl remove <label> when it is done.`;
 }

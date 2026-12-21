@@ -62,10 +62,16 @@ export const LOGIN_BACKOFF_MAX_MS = 15 * 60_000;
 
 export type SshKeyType = "ssh-ed25519" | "ssh-rsa";
 
-const LOGIN_REFUSED_PATTERN = /permission denied|authentication failed|too many authentication failures|no more authentication methods|publickey.*denied/i;
+const OPENSSH_LOGIN_REFUSED_LINE =
+  /^(?:(?:debug\d|ssh): |[^\s:@/]+@[^\s:/]+: |[^\s:@/]+: )?(?:Permission denied \([^)\r\n]+\)|Too many authentication failures|No more authentication methods to try)(?:[.\s:]|$)/m;
+const OPENSSH_AUTH_FAILED_LINE = /^(?:(?:ssh: |[^\s:@/]+@[^\s:/]+: )?Authentication failed\.?)$/m;
 
 export function isLoginRefused(stderr: string): boolean {
-  return LOGIN_REFUSED_PATTERN.test(stderr);
+  return OPENSSH_LOGIN_REFUSED_LINE.test(stderr) || OPENSSH_AUTH_FAILED_LINE.test(stderr);
+}
+
+function formatUtcTimestamp(ms: number): string {
+  return `${new Date(ms).toISOString().slice(0, 19).replace("T", " ")} UTC`;
 }
 
 export function loginBackoffHostKey(host: string, port: number): string {
@@ -83,17 +89,17 @@ export function refusedHostKey(access: SshAccess, stderr: string): string {
 
 export class LoginBackoff {
   readonly #now: () => number;
-  readonly #hosts = new Map<string, { failures: number; until: number }>();
+  readonly #hosts = new Map<string, { failures: number; at: number; until: number }>();
 
   constructor(now: () => number = Date.now) {
     this.#now = now;
   }
 
-  check(access: SshAccess): { readonly host: string; readonly remainingMs: number } | null {
+  check(access: SshAccess): { readonly host: string; readonly refusedAt: number; readonly until: number; readonly remainingMs: number } | null {
     const now = this.#now();
     for (let hop: SshAccess | undefined = access; hop; hop = hop.jump) {
       const entry = this.#hosts.get(loginBackoffHostKey(hop.host, hop.port));
-      if (entry && entry.until > now) return { host: hop.host, remainingMs: entry.until - now };
+      if (entry && entry.until > now) return { host: hop.host, refusedAt: entry.at, until: entry.until, remainingMs: entry.until - now };
     }
     return null;
   }
@@ -102,8 +108,9 @@ export class LoginBackoff {
     const key = refusedHostKey(access, stderr);
     const prev = this.#hosts.get(key);
     const failures = (prev?.failures ?? 0) + 1;
+    const at = this.#now();
     const waitMs = Math.min(LOGIN_BACKOFF_MAX_MS, LOGIN_BACKOFF_INITIAL_MS * 2 ** (failures - 1));
-    this.#hosts.set(key, { failures, until: this.#now() + waitMs });
+    this.#hosts.set(key, { failures, at, until: at + waitMs });
     return waitMs;
   }
 
@@ -297,8 +304,7 @@ export class Ssh {
   #loginBackoffError(access: SshAccess): SshError | null {
     const blocked = this.#options.loginBackoff?.check(access);
     if (!blocked) return null;
-    const seconds = Math.max(1, Math.ceil(blocked.remainingMs / 1000));
-    return new SshError(`Login to ${blocked.host} was refused; waiting ${seconds} s before trying again.`);
+    return new SshError(`Login to ${blocked.host} was refused at ${formatUtcTimestamp(blocked.refusedAt)}. BB Box makes no login to it before ${formatUtcTimestamp(blocked.until)}.`);
   }
 
   #throwIfLoginBackedOff(access: SshAccess): void {
@@ -1014,6 +1020,12 @@ export class KeyFile {
     const path = join(this.#dir, `cert-${createHash("sha256").update(text).digest("hex").slice(0, 16)}-cert.pub`);
     await writeFile(path, text, { mode: 0o600 });
     return path;
+  }
+
+  async remove(path: string | null | undefined): Promise<void> {
+    if (!path || !this.#dir) return;
+    if (!path.startsWith(`${this.#dir}/`)) return;
+    await rm(path, { force: true }).catch(() => undefined);
   }
 
   /** A directory for shared connections' sockets. A socket's path must fit in about 100 bytes, so it is short. */

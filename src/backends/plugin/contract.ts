@@ -137,31 +137,31 @@ export const PROVIDER_PLUGIN_CONTRACT_METHODS: readonly ContractMethodDoc[] = [
     method: PLUGIN_RPC_METHODS.describe,
     input: "`null`",
     output: "`{ contract: 1, label, kinds: [{ kind, sizes: [{ name, cpus, memoryGiB, diskGiB? }] }], keyTypes: (\"ssh-ed25519\" | \"ssh-rsa\")[], grants: \"tcc\" | \"none\", maxMinutes? }`",
-    does: "Declares contract version 1, the provider's display label, offered kinds and sizes (each with positive whole cpus and memoryGiB), preferred SSH key types in order, whether macOS guests allow TCC writes, and optional longest lease in minutes.",
+    does: "Declares contract version 1, the provider's display label, offered kinds and sizes (each with positive whole cpus and memoryGiB), preferred SSH key types in order, whether macOS guests allow TCC writes, and optional longest lease in minutes (at least 30).",
   },
   {
     method: PLUGIN_RPC_METHODS.acquire,
     input: "`{ requestId, kind, size, publicKey, reason, minutes }`",
     output: "`{ ticket }` or `{ refused }`",
-    does: "Starts a non-blocking machine request keyed by `requestId` for an OpenSSH `publicKey` (`ssh-ed25519` or 3072-bit `ssh-rsa`, without comment) of a listed key type and a human-readable `reason` (at most 200 characters), returning a queue ticket or a final refusal.",
+    does: "Starts a non-blocking machine request keyed by `requestId` for an OpenSSH `publicKey` (`ssh-ed25519` or 3072-bit `ssh-rsa`, without comment) of a listed key type, a human-readable `reason` (at most 200 characters), and a lease of at least 30 minutes, returning a queue ticket or a final refusal.",
   },
   {
     method: PLUGIN_RPC_METHODS.poll,
     input: "`{ ticket }`",
     output: "`{ state: \"waiting\", ahead?, note? }`, `{ state: \"ready\", machine }`, `{ state: \"refused\", reason }`, or `{ state: \"unknown\" }`",
-    does: "Reports a ticket's queue status, delivers the ready machine, reports a final refusal, or returns `unknown` after a provider restart.",
+    does: "Reports a ticket's queue status (`note` is shown to people only), delivers the ready machine, reports a final refusal, or returns `unknown` after a provider restart.",
   },
   {
     method: PLUGIN_RPC_METHODS.cancel,
     input: "`{ ticket }`",
     output: "`{}`",
-    does: "Cancels a ticket when the wait limit passes or an acquire stops, releasing any machine that became ready. Safe to repeat; an unknown ticket is not an error.",
+    does: "Cancels a ticket when the wait limit passes or an acquire stops, releasing any machine that became ready. Answers exactly `{}`; safe to repeat; an unknown ticket is not an error.",
   },
   {
     method: PLUGIN_RPC_METHODS.renew,
     input: "`{ ref, publicKey }`",
     output: "`{ machine }` or `{ refused }`",
-    does: "Issues a fresh SSH user certificate for `publicKey` (of a listed key type, without comment) on an existing machine before the current certificate expires.",
+    does: "Issues a fresh SSH user certificate (valid for at least 10 minutes from when it is sent) for `publicKey` (of a listed key type, without comment) on an existing machine before the current certificate expires.",
   },
   {
     method: PLUGIN_RPC_METHODS.extend,
@@ -173,7 +173,7 @@ export const PROVIDER_PLUGIN_CONTRACT_METHODS: readonly ContractMethodDoc[] = [
     method: PLUGIN_RPC_METHODS.release,
     input: "`{ ref }`",
     output: "`{}`",
-    does: "Releases a machine. Safe to repeat; an unknown `ref` is not an error.",
+    does: "Releases a machine. Answers exactly `{}`; safe to repeat; an unknown `ref` is not an error.",
   },
   {
     method: PLUGIN_RPC_METHODS.list,
@@ -219,6 +219,8 @@ const MAX_DETAIL_LENGTH = 1000;
 const MAX_CHECK_NAME_LENGTH = 128;
 const MAX_KEY_LINE_LENGTH = 16_384;
 const MAX_CERT_LINE_LENGTH = 32_768;
+export const MIN_PROVIDER_LEASE_MINUTES = 30;
+export const MAX_PROVIDER_LEASE_MINUTES = 525_600;
 
 function fail(path: string, detail: string): never {
   throw new PluginContractError(`Invalid provider response at ${path}: ${detail}`);
@@ -270,7 +272,7 @@ function asHost(value: unknown, path: string): string {
   if (typeof value !== "string" || value.length === 0 || value.length > 253) {
     fail(path, "expected a host name or IP address.");
   }
-  if (SSH_UNSAFE.test(value) || WHITESPACE.test(value) || value.startsWith("-")) {
+  if (SSH_UNSAFE.test(value) || WHITESPACE.test(value) || value.startsWith("-") || value.includes("%")) {
     fail(path, "contains disallowed characters for an SSH host.");
   }
   if (isIP(value) === 0 && !DNS_HOST_PATTERN.test(value)) {
@@ -449,8 +451,13 @@ export function parseDescribe(raw: unknown): PluginDescribe {
   }
   let maxMinutes: number | undefined;
   if (obj.maxMinutes !== undefined) {
-    if (typeof obj.maxMinutes !== "number" || !Number.isInteger(obj.maxMinutes) || obj.maxMinutes < 1 || obj.maxMinutes > 525_600) {
-      fail("describe.maxMinutes", "expected a positive integer of minutes.");
+    if (
+      typeof obj.maxMinutes !== "number" ||
+      !Number.isInteger(obj.maxMinutes) ||
+      obj.maxMinutes < MIN_PROVIDER_LEASE_MINUTES ||
+      obj.maxMinutes > MAX_PROVIDER_LEASE_MINUTES
+    ) {
+      fail("describe.maxMinutes", `expected a whole number of minutes from ${MIN_PROVIDER_LEASE_MINUTES} to ${MAX_PROVIDER_LEASE_MINUTES}.`);
     }
     maxMinutes = obj.maxMinutes;
   }
@@ -497,9 +504,14 @@ export function parsePoll(raw: unknown): PluginPollResult {
   fail("poll.state", 'expected "waiting", "ready", "refused" or "unknown".');
 }
 
-export function parseCancel(raw: unknown): Record<string, never> {
-  asObject(raw, "cancel");
+function asEmptyObject(raw: unknown, path: string): Record<string, never> {
+  const obj = asObject(raw, path);
+  if (Object.keys(obj).length > 0) fail(path, "expected an empty object.");
   return {};
+}
+
+export function parseCancel(raw: unknown): Record<string, never> {
+  return asEmptyObject(raw, "cancel");
 }
 
 export function parseRenew(raw: unknown): PluginRenewResult {
@@ -521,8 +533,7 @@ export function parseExtend(raw: unknown): PluginExtendResult {
 }
 
 export function parseRelease(raw: unknown): Record<string, never> {
-  asObject(raw, "release");
-  return {};
+  return asEmptyObject(raw, "release");
 }
 
 export function parseList(raw: unknown): PluginListResult {

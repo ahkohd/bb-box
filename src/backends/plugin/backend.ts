@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { PRODUCT } from "../../brand.ts";
 import type { Tailnet } from "../../core/tailnet.ts";
@@ -12,7 +12,7 @@ import {
   certificateNeedsRenewal,
   knownHostsEntries,
 } from "../../transports/ssh.ts";
-import type { GuestOs, SshAccess } from "../../transports/types.ts";
+import type { ByteChannel, CommandTransport, FileSize, GuestOs, Route, RunOptions, RunResult, SshAccess, StreamOptions, Terminal, TerminalSize } from "../../transports/types.ts";
 import {
   MAC_CUA_SOCKET,
   MAC_TAILSCALE,
@@ -52,6 +52,7 @@ import {
 } from "../types.ts";
 import type { PluginConfig } from "./config.ts";
 import {
+  MIN_PROVIDER_LEASE_MINUTES,
   PLUGIN_RPC_METHODS,
   PluginContractError,
   parseAcquire,
@@ -78,19 +79,22 @@ export const PLUGIN_GONE_REASON = "Its provider no longer lists this machine.";
 export const UNRECORDED_GRACE_MS = 10 * 60_000;
 export const DEFAULT_POLL_INTERVAL_MS = 5_000;
 export const MAX_POLL_INTERVAL_MS = 30_000;
+export const MIN_LEASE_MINUTES = MIN_PROVIDER_LEASE_MINUTES;
 export const DEFAULT_LEASE_MINUTES = 60;
+export const MIN_CERTIFICATE_VALIDITY_MS = 10 * 60_000;
 export const DEFAULT_EXTEND_LEAD_MS = 15 * 60_000;
 export const PLUGIN_SSH_CONNECT_TIMEOUT_SECONDS = 15;
 export const MAX_ACQUIRE_REASON_LENGTH = 200;
 
 const SSH_KEY_STORAGE = "ssh-key";
 const DESCRIBE_STORAGE = "describe";
-const RECORDS_STORAGE = "records";
+const RECORD_KEY_PREFIX = "record:";
 const UNRECORDED_SEEN_STORAGE = "unrecorded-seen";
-const JUMP_TOFU_STORAGE = "jump-tofu-known-hosts";
+const JUMP_TOFU_STORAGE = "jump-tofu-keys";
 const SSH_READY_TIMEOUT_MS = 5 * 60_000;
 const SSH_POLL_MS = 2_000;
 const RPC_RETRY_DELAY_MS = 2_000;
+const UPKEEP_RETRY_DELAY_MS = 30_000;
 const STALE_DEVICE_MS = 15 * 60_000;
 const MIN_EXTEND_LEAD_MS = 10_000;
 const DEFAULT_MIN_UPKEEP_DELAY_MS = 1_000;
@@ -98,13 +102,32 @@ const MIB_PER_GIB = 1024;
 const SSH_COMMAND: CommandCapability = { transport: "ssh", shell: "sh", admin: true, inDesktopSession: false, streaming: true };
 
 class QueueWaitLimitError extends Error {
+  readonly lateTicket: string | undefined;
   readonly lateMachineRef: string | undefined;
 
-  constructor(lateMachineRef?: string) {
+  constructor(late: { readonly ticket?: string; readonly machineRef?: string } = {}) {
     super("queue wait limit reached");
     this.name = "QueueWaitLimitError";
-    this.lateMachineRef = lateMachineRef;
+    this.lateTicket = late.ticket;
+    this.lateMachineRef = late.machineRef;
   }
+}
+
+interface JumpTofuEntry {
+  readonly key: string;
+  readonly host: string;
+  readonly port: number;
+  readonly path: string;
+  readonly pinned: boolean;
+}
+
+interface AllocationAccess {
+  readonly key: string;
+  readonly requestId: string;
+  keyType: PluginKeyType;
+  ssh: Ssh;
+  readonly renewing: RenewingSshAccess;
+  trackedFiles: string[];
 }
 
 interface StoredPluginRecord {
@@ -247,11 +270,68 @@ function formatClockUtc(ms: number): string {
   return `${new Date(ms).toISOString().slice(11, 16)} UTC`;
 }
 
-function queueWaitTimeoutWords(label: string, waitedSeconds: number, limitSeconds: number, ahead: number | undefined, note: string | undefined): string {
+function queueWaitTimeoutWords(label: string, waitedSeconds: number, limitSeconds: number, ahead: number | undefined, note?: string | undefined): string {
   const parts = [`${label} did not supply a machine within ${waitedSeconds} s (wait limit ${limitSeconds} s).`];
   if (ahead !== undefined) parts.push(`Last queue position: ${ahead} ahead.`);
   if (note) parts.push(`Last provider note: ${note}.`);
   return parts.join(" ");
+}
+
+function assertCertificateValidity(machine: PluginMachine, nowMs: number, path: string): void {
+  const cert = machine.ssh.certificate;
+  if (!cert) return;
+  const certUntil = Date.parse(cert.until);
+  if (!Number.isFinite(certUntil) || certUntil - nowMs < MIN_CERTIFICATE_VALIDITY_MS) {
+    throw new PluginContractError(`Invalid provider response at ${path}.ssh.certificate.until: certificate must be valid for at least 10 minutes.`);
+  }
+}
+
+function switchingCommandTransport(allocation: AllocationAccess, os: GuestOs): CommandTransport & { answers(signal?: AbortSignal): Promise<boolean> } {
+  const current = () => new SshTransport(allocation.ssh, (signal) => allocation.renewing.resolve(signal), os);
+  return {
+    probe: (signal) => current().probe(signal),
+    answers: (signal) => current().answers(signal),
+    run: (script, options) => current().run(script, options),
+    stream: (script, options) => current().stream(script, options),
+    writeFile: (path, data, options) => current().writeFile(path, data, options),
+    readFile: (path, options) => current().readFile(path, options),
+    writeFileSummed: (path, data, options) => current().writeFileSummed(path, data, options),
+    readFileSummed: (path, options) => current().readFileSummed(path, options),
+    route: (port, signal) => current().route(port, signal),
+    spawn: (script, signal) => current().spawn(script, signal),
+    terminal: (size, signal) => current().terminal(size, signal),
+  };
+}
+
+function recordStorageKey(requestId: string): string {
+  return `${RECORD_KEY_PREFIX}${requestId}`;
+}
+
+function jumpTofuKey(pluginId: string, host: string, port: number): string {
+  return `${pluginId}\0${host}:${port}`;
+}
+
+function jumpTofuFileName(key: string): string {
+  return `jump-${createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
+}
+
+function storedJumpTofuMap(raw: unknown): Record<string, string[]> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
+  const result: Record<string, string[]> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!Array.isArray(value)) continue;
+    const clean = value.filter((line): line is string => typeof line === "string" && line.trim().length > 0);
+    if (clean.length) result[key] = clean;
+  }
+  return result;
+}
+
+function accessTrackedFiles(access: SshAccess): string[] {
+  const files: string[] = [];
+  if (access.certificatePath) files.push(access.certificatePath);
+  if (access.knownHostsPath && !access.knownHostsPath.includes("known_hosts-jump-")) files.push(access.knownHostsPath);
+  if (access.jump?.knownHostsPath && !access.jump.knownHostsPath.includes("known_hosts-jump-")) files.push(access.jump.knownHostsPath);
+  return [...new Set(files)];
 }
 
 function effectiveLeaseExtendLeadMs(leaseDurationMs: number | null | undefined, maxLeadMs: number): number {
@@ -286,17 +366,16 @@ export class PluginBackend implements Backend {
   readonly #minUpkeepDelayMs: number;
   readonly #scheduleFn: (fn: () => void, ms: number) => { clear(): void };
   readonly #loginBackoff: LoginBackoff;
-  readonly #renewing = new Map<string, RenewingSshAccess>();
+  readonly #allocations = new Map<string, AllocationAccess>();
   readonly #sshByType = new Map<PluginKeyType, Promise<{ readonly ssh: Ssh; readonly publicKey: string }>>();
-  #recordsTurn: Promise<unknown> = Promise.resolve();
+  readonly #jumpTofuEntries = new Map<string, Promise<JumpTofuEntry>>();
+  readonly #upkeepTimers = new Map<string, { clear(): void }>();
+  readonly #upkeepRunning = new Set<string>();
   #unrecordedTurn: Promise<unknown> = Promise.resolve();
   #jumpTofuTurn: Promise<unknown> = Promise.resolve();
   #described: PluginDescribe | null = null;
-  #jumpTofuPath: Promise<string> | null = null;
   #macHelper: MacVmHelper | null = null;
   #describeLoad: Promise<void> | null = null;
-  #upkeepTimer: { clear(): void } | null = null;
-  #upkeepRunning = false;
   #disposed = false;
 
   constructor(config: PluginConfig, context: BackendContext, options: PluginBackendOptions = {}) {
@@ -339,7 +418,7 @@ export class PluginBackend implements Backend {
     } catch {
       this.#described = null;
     }
-    void this.#scheduleUpkeep();
+    void this.#scheduleAllUpkeep();
   }
 
   #rpc(): PluginRpcAccess {
@@ -375,9 +454,18 @@ export class PluginBackend implements Backend {
     try {
       const result = await this.#call(method, input, parse, controller.signal);
       if (timedOut || this.#now() >= waitDeadline) {
-        const raw = result as unknown as { readonly state?: unknown; readonly machine?: { readonly ref?: unknown } } | null;
-        const lateRef = method === PLUGIN_RPC_METHODS.poll && raw?.state === "ready" && typeof raw.machine?.ref === "string" ? raw.machine.ref : undefined;
-        throw new QueueWaitLimitError(lateRef);
+        const raw = result as unknown as {
+          readonly ticket?: unknown;
+          readonly state?: unknown;
+          readonly machine?: { readonly ref?: unknown };
+        } | null;
+        const lateTicket = method === PLUGIN_RPC_METHODS.acquire && typeof raw?.ticket === "string" ? raw.ticket : undefined;
+        const lateMachineRef =
+          method === PLUGIN_RPC_METHODS.poll && raw?.state === "ready" && typeof raw.machine?.ref === "string" ? raw.machine.ref : undefined;
+        throw new QueueWaitLimitError({
+          ...(lateTicket ? { ticket: lateTicket } : {}),
+          ...(lateMachineRef ? { machineRef: lateMachineRef } : {}),
+        });
       }
       return result;
     } catch (error) {
@@ -549,43 +637,36 @@ export class PluginBackend implements Backend {
   }
 
   #leaseMinutes(described: PluginDescribe): number {
-    return described.maxMinutes !== undefined ? Math.min(DEFAULT_LEASE_MINUTES, described.maxMinutes) : DEFAULT_LEASE_MINUTES;
+    const chosen = described.maxMinutes !== undefined ? Math.min(DEFAULT_LEASE_MINUTES, described.maxMinutes) : DEFAULT_LEASE_MINUTES;
+    return Math.max(MIN_LEASE_MINUTES, chosen);
+  }
+
+  async #readRecord(requestId: string): Promise<StoredPluginRecord | null> {
+    return (await this.#context.storage.get<StoredPluginRecord>(recordStorageKey(requestId))) ?? null;
   }
 
   async #readRecords(): Promise<Record<string, StoredPluginRecord>> {
-    await this.#recordsTurn;
-    return { ...((await this.#context.storage.get<Record<string, StoredPluginRecord>>(RECORDS_STORAGE)) ?? {}) };
-  }
-
-  #mutateRecords<T>(fn: (records: Record<string, StoredPluginRecord>) => Promise<T> | T): Promise<T> {
-    const turn = this.#recordsTurn.then(async () => {
-      const records = { ...((await this.#context.storage.get<Record<string, StoredPluginRecord>>(RECORDS_STORAGE)) ?? {}) };
-      const result = await fn(records);
-      await this.#context.storage.set(RECORDS_STORAGE, records);
-      return result;
-    });
-    this.#recordsTurn = turn.then(
-      () => undefined,
-      () => undefined,
-    );
-    return turn;
+    const keys = await this.#context.storage.list(RECORD_KEY_PREFIX);
+    const records: Record<string, StoredPluginRecord> = {};
+    for (const key of keys) {
+      const record = await this.#context.storage.get<StoredPluginRecord>(key);
+      if (record) records[record.requestId] = record;
+    }
+    return records;
   }
 
   async #saveRecord(record: StoredPluginRecord): Promise<void> {
-    await this.#mutateRecords((records) => {
-      records[record.requestId] = record;
-    });
+    await this.#context.storage.set(recordStorageKey(record.requestId), record);
   }
 
   async #deleteRecordByRequestId(requestId: string): Promise<void> {
-    await this.#mutateRecords((records) => {
-      delete records[requestId];
-    });
+    this.#clearBoxUpkeep(requestId);
+    await this.#context.storage.delete(recordStorageKey(requestId));
   }
 
   async #findRecordByRefOrRequest(ref: string, requestId?: string | null): Promise<StoredPluginRecord | null> {
+    if (requestId) return this.#readRecord(requestId);
     const records = await this.#readRecords();
-    if (requestId) return records[requestId] ?? null;
     for (const record of Object.values(records)) {
       if (record.ref === ref) return record;
     }
@@ -629,7 +710,7 @@ export class PluginBackend implements Backend {
       throw new BackendError("unsupported", `${this.label} offered no SSH key type ${PRODUCT} supports.`);
     }
     const requestId = typeof previous?.data?.requestId === "string" ? previous.data.requestId : randomUUID();
-    const existing = (await this.#readRecords())[requestId] ?? null;
+    const existing = await this.#readRecord(requestId);
     const baseRecord: StoredPluginRecord = {
       requestId,
       boxId: box.boxId,
@@ -673,24 +754,29 @@ export class PluginBackend implements Backend {
     let lastAhead: number | undefined;
     let lastNote: string | undefined;
 
-    const cancelTicketBestEffort = async (): Promise<void> => {
-      if (!ticket) return;
-      const toCancel = ticket;
-      ticket = null;
+    const cancelTicketBestEffort = async (specific?: string): Promise<void> => {
+      const toCancel = specific ?? ticket;
+      if (!toCancel) return;
+      if (!specific) ticket = null;
       await this.#call(PLUGIN_RPC_METHODS.cancel, { ticket: toCancel }, parseCancel).catch((error) =>
         this.#context.logError(`cancel ticket on ${this.label}`, error),
       );
     };
 
-    const failWaitLimit = async (lateMachineRef?: string): Promise<never> => {
+    const failWaitLimit = async (late: { readonly lateTicket?: string; readonly lateMachineRef?: string } = {}): Promise<never> => {
       await cancelTicketBestEffort();
-      if (lateMachineRef) {
-        await this.#call(PLUGIN_RPC_METHODS.release, { ref: lateMachineRef }, parseRelease).catch((error) =>
-          this.#context.logError(`release late machine ${lateMachineRef} on ${this.label}`, error),
+      if (late.lateTicket) await cancelTicketBestEffort(late.lateTicket);
+      if (late.lateMachineRef) {
+        await this.#call(PLUGIN_RPC_METHODS.release, { ref: late.lateMachineRef }, parseRelease).catch((error) =>
+          this.#context.logError(`release late machine ${late.lateMachineRef} on ${this.label}`, error),
         );
       }
       const waitedSeconds = Math.max(1, Math.round((this.#now() - waitStarted) / 1000));
-      throw new BackendError("no_capacity", queueWaitTimeoutWords(this.label, waitedSeconds, this.#config.waitLimitSeconds, lastAhead, lastNote));
+      throw new BackendError(
+        "no_capacity",
+        queueWaitTimeoutWords(this.label, waitedSeconds, this.#config.waitLimitSeconds, lastAhead, lastNote),
+        queueWaitTimeoutWords(this.label, waitedSeconds, this.#config.waitLimitSeconds, lastAhead),
+      );
     };
 
     try {
@@ -710,7 +796,9 @@ export class PluginBackend implements Backend {
                 signal,
               );
             } catch (error) {
-              if (error instanceof QueueWaitLimitError) await failWaitLimit(error.lateMachineRef);
+              if (error instanceof QueueWaitLimitError) {
+                await failWaitLimit({ lateTicket: error.lateTicket, lateMachineRef: error.lateMachineRef });
+              }
               if (signal.aborted || error instanceof PluginContractError) throw error;
               const remaining = waitDeadline - this.#now();
               if (remaining <= 0) await failWaitLimit();
@@ -728,7 +816,9 @@ export class PluginBackend implements Backend {
           try {
             polled = await this.#callWithinDeadline(PLUGIN_RPC_METHODS.poll, { ticket }, parsePoll, waitDeadline, signal);
           } catch (error) {
-            if (error instanceof QueueWaitLimitError) await failWaitLimit();
+            if (error instanceof QueueWaitLimitError) {
+              await failWaitLimit({ lateTicket: error.lateTicket, lateMachineRef: error.lateMachineRef });
+            }
             if (signal.aborted || error instanceof PluginContractError) throw error;
             const remaining = waitDeadline - this.#now();
             if (remaining <= 0) await failWaitLimit();
@@ -746,9 +836,17 @@ export class PluginBackend implements Backend {
             continue;
           }
           if (polled.state === "ready") {
-            if (this.#now() >= waitDeadline) await failWaitLimit(polled.machine.ref);
-            machine = polled.machine;
+            if (this.#now() >= waitDeadline) await failWaitLimit({ lateMachineRef: polled.machine.ref });
             const nowMs = this.#now();
+            try {
+              assertCertificateValidity(polled.machine, nowMs, "poll.machine");
+            } catch (error) {
+              await this.#call(PLUGIN_RPC_METHODS.release, { ref: polled.machine.ref }, parseRelease).catch((cause) =>
+                this.#context.logError(`release ${polled.machine.ref} with short certificate`, cause),
+              );
+              throw error;
+            }
+            machine = polled.machine;
             const untilMs = Date.parse(machine.until);
             leaseDurationMs = Number.isFinite(untilMs) && untilMs > nowMs ? untilMs - nowMs : minutes * 60_000;
             certIssuedAt = machine.ssh.certificate ? nowMs : null;
@@ -757,15 +855,18 @@ export class PluginBackend implements Backend {
 
           if (polled.ahead !== undefined) lastAhead = polled.ahead;
           if (polled.note !== undefined) lastNote = polled.note;
-          const waitWords = `Waiting in ${this.label}'s queue${lastAhead !== undefined ? ` (${lastAhead} ahead)` : ""}${lastNote ? `: ${lastNote}` : ""}`;
-          await hooks.waiting?.(waitWords);
+          const waitedSeconds = Math.max(0, Math.round((this.#now() - waitStarted) / 1000));
+          const queueParts = [...(lastAhead !== undefined ? [`${lastAhead} ahead`] : []), `waited ${waitedSeconds} s`];
+          const agentWaitWords = `Waiting in ${this.label}'s queue (${queueParts.join(", ")}).`;
+          const personWaitWords = `Waiting in ${this.label}'s queue (${queueParts.join(", ")})${lastNote ? `: ${lastNote}` : ""}.`;
+          await hooks.waiting?.(personWaitWords, agentWaitWords);
           const remaining = waitDeadline - this.#now();
           if (remaining <= 0) await failWaitLimit();
           await this.#sleep(Math.min(this.#pollIntervalMs, remaining), signal);
         }
       });
 
-      await hooks.waiting?.(null);
+      await hooks.waiting?.(null, null);
       const readyMachine = machine!;
       const readyRecord: StoredPluginRecord = {
         ...baseRecord,
@@ -815,7 +916,7 @@ export class PluginBackend implements Backend {
         await step("tailnet", () => this.#joinTailnet(command, readyMachine.ref, box.name, offer.kind, tailnet, signal));
       }
 
-      void this.#scheduleUpkeep();
+      this.#scheduleBoxUpkeep(readyRecord);
       return guest;
     } catch (error) {
       if (machine) {
@@ -911,7 +1012,6 @@ export class PluginBackend implements Backend {
     await this.#mutateUnrecordedSeen((seen) => {
       delete seen[refToRelease];
     });
-    void this.#scheduleUpkeep();
     hooks.timing("release", Math.round(performance.now() - started));
   }
 
@@ -1036,7 +1136,7 @@ export class PluginBackend implements Backend {
     await this.#removeStaleTailnetDevices(machines, records, signal).catch((error) =>
       this.#context.logError(`remove ${this.label}'s leftover tailnet devices`, error),
     );
-    void this.#scheduleUpkeep();
+    await this.#scheduleAllUpkeep();
   }
 
   async #maintainRecordedMachine(
@@ -1044,11 +1144,13 @@ export class PluginBackend implements Backend {
     listed: PluginListedMachine,
     extendMinutes: number,
     signal?: AbortSignal,
-  ): Promise<void> {
+  ): Promise<boolean> {
+    if (record.ref && record.ref !== listed.ref) return true;
     const now = this.#now();
     const untilMs = Date.parse(listed.until);
     const leadMs = effectiveLeaseExtendLeadMs(record.leaseDurationMs, this.#extendLeadMs);
     let currentRecord = record;
+    let transientFailure = false;
 
     if (!currentRecord.extendRefused && Number.isFinite(untilMs) && untilMs - now <= leadMs) {
       try {
@@ -1057,18 +1159,27 @@ export class PluginBackend implements Backend {
           this.#context.log?.(`${this.label} refused to extend ${listed.ref}: ${extended.refused}`);
           currentRecord = { ...currentRecord, extendRefused: true };
           await this.#saveRecord(currentRecord);
+          if (Number.isFinite(untilMs)) this.#context.guestEnding?.(currentRecord.boxId, currentRecord.threadId, untilMs);
+          this.#context.factsChanged?.();
         } else if (currentRecord.machine) {
           const nextUntilMs = Date.parse(extended.until);
+          const reachedMax = Number.isFinite(nextUntilMs) && Number.isFinite(untilMs) && nextUntilMs <= untilMs;
           currentRecord = {
             ...currentRecord,
             machine: { ...currentRecord.machine, until: extended.until },
             leaseDurationMs: Number.isFinite(nextUntilMs) && nextUntilMs > now ? nextUntilMs - now : extendMinutes * 60_000,
-            extendRefused: false,
+            extendRefused: reachedMax,
           };
           await this.#saveRecord(currentRecord);
+          if (reachedMax && Number.isFinite(nextUntilMs)) {
+            this.#context.log?.(`${this.label} lease for ${listed.ref} reached its maximum at ${extended.until}.`);
+            this.#context.guestEnding?.(currentRecord.boxId, currentRecord.threadId, nextUntilMs);
+          }
+          this.#context.factsChanged?.();
         }
       } catch (error) {
         if (signal?.aborted) throw error;
+        transientFailure = true;
         this.#context.logError(`extend ${listed.ref} on ${this.label}`, error);
       }
     }
@@ -1079,69 +1190,87 @@ export class PluginBackend implements Backend {
       if (Number.isFinite(certUntil) && certificateNeedsRenewal(currentRecord.certIssuedAt, certUntil, now)) {
         await this.#renewMachine(listed.ref, currentRecord.requestId, signal).catch((error) => {
           if (signal?.aborted) throw error;
+          transientFailure = true;
           this.#context.logError(`renew certificate for ${listed.ref} on ${this.label}`, error);
         });
       }
     }
+    return !transientFailure;
   }
 
-  async #scheduleUpkeep(): Promise<void> {
+  #clearBoxUpkeep(requestId: string): void {
+    const existing = this.#upkeepTimers.get(requestId);
+    if (!existing) return;
+    existing.clear();
+    this.#upkeepTimers.delete(requestId);
+  }
+
+  async #scheduleAllUpkeep(): Promise<void> {
     if (this.#disposed || !this.#scheduleUpkeepEnabled) return;
-    if (this.#upkeepTimer) {
-      this.#upkeepTimer.clear();
-      this.#upkeepTimer = null;
-    }
     const records = await this.#readRecords().catch(() => ({} as Record<string, StoredPluginRecord>));
     if (this.#disposed) return;
+    const activeIds = new Set(Object.keys(records));
+    for (const requestId of [...this.#upkeepTimers.keys()]) {
+      if (!activeIds.has(requestId)) this.#clearBoxUpkeep(requestId);
+    }
+    for (const record of Object.values(records)) {
+      this.#scheduleBoxUpkeep(record);
+    }
+  }
+
+  #scheduleBoxUpkeep(record: StoredPluginRecord, retryAfterFailure = false): void {
+    if (this.#disposed || !this.#scheduleUpkeepEnabled) return;
+    this.#clearBoxUpkeep(record.requestId);
+    if (!record.ref || !record.machine) return;
     const now = this.#now();
     let earliest: number | null = null;
-    for (const record of Object.values(records)) {
-      if (!record.ref || !record.machine) continue;
-      if (!record.extendRefused) {
-        const untilMs = Date.parse(record.machine.until);
-        if (Number.isFinite(untilMs)) {
-          const leadMs = effectiveLeaseExtendLeadMs(record.leaseDurationMs, this.#extendLeadMs);
-          const extendAt = untilMs - leadMs;
-          earliest = earliest === null ? extendAt : Math.min(earliest, extendAt);
-        }
+    if (!record.extendRefused) {
+      const untilMs = Date.parse(record.machine.until);
+      if (Number.isFinite(untilMs)) {
+        const leadMs = effectiveLeaseExtendLeadMs(record.leaseDurationMs, this.#extendLeadMs);
+        const extendAt = untilMs - leadMs;
+        earliest = earliest === null ? extendAt : Math.min(earliest, extendAt);
       }
-      const cert = record.machine.ssh.certificate;
-      if (cert && record.certIssuedAt !== null) {
-        const certUntil = Date.parse(cert.until);
-        if (Number.isFinite(certUntil)) {
-          const renewAt = certificateRenewAtMs(record.certIssuedAt, certUntil);
-          earliest = earliest === null ? renewAt : Math.min(earliest, renewAt);
-        }
+    }
+    const cert = record.machine.ssh.certificate;
+    if (cert && record.certIssuedAt !== null) {
+      const certUntil = Date.parse(cert.until);
+      if (Number.isFinite(certUntil)) {
+        const renewAt = certificateRenewAtMs(record.certIssuedAt, certUntil);
+        earliest = earliest === null ? renewAt : Math.min(earliest, renewAt);
       }
     }
     if (earliest === null) return;
-    const delay = Math.max(this.#minUpkeepDelayMs, earliest - now);
-    this.#upkeepTimer = this.#scheduleFn(() => {
-      this.#upkeepTimer = null;
-      void this.#runScheduledUpkeep();
+    const delay = retryAfterFailure
+      ? Math.max(this.#minUpkeepDelayMs, Math.min(UPKEEP_RETRY_DELAY_MS, Math.max(0, earliest - now)))
+      : Math.max(this.#minUpkeepDelayMs, earliest - now);
+    const requestId = record.requestId;
+    const timer = this.#scheduleFn(() => {
+      this.#upkeepTimers.delete(requestId);
+      void this.#runBoxUpkeep(requestId);
     }, delay);
+    this.#upkeepTimers.set(requestId, timer);
   }
 
-  async #runScheduledUpkeep(): Promise<void> {
-    if (this.#disposed || this.#upkeepRunning) return;
-    this.#upkeepRunning = true;
+  async #runBoxUpkeep(requestId: string): Promise<void> {
+    if (this.#disposed || this.#upkeepRunning.has(requestId)) return;
+    this.#upkeepRunning.add(requestId);
+    let ok = true;
     try {
-      const records = await this.#readRecords();
-      const active = Object.values(records).filter((record) => record.ref && record.machine);
-      if (!active.length) return;
+      const record = await this.#readRecord(requestId);
+      if (!record?.ref || !record.machine) return;
       const { machines } = await this.#call(PLUGIN_RPC_METHODS.list, null, parseList);
+      const listed = machines.find((entry) => entry.requestId === requestId && entry.ref === record.ref);
+      if (!listed || listed.state === "ending") return;
       const extendMinutes = this.#described ? this.#leaseMinutes(this.#described) : DEFAULT_LEASE_MINUTES;
-      for (const listed of machines) {
-        if (this.#disposed) break;
-        const record = records[listed.requestId] ?? null;
-        if (!record || listed.state === "ending") continue;
-        await this.#maintainRecordedMachine(record, listed, extendMinutes);
-      }
+      ok = await this.#maintainRecordedMachine(record, listed, extendMinutes);
     } catch (error) {
+      ok = false;
       if (!this.#disposed) this.#context.logError(`scheduled upkeep on ${this.label}`, error);
     } finally {
-      this.#upkeepRunning = false;
-      void this.#scheduleUpkeep();
+      this.#upkeepRunning.delete(requestId);
+      const latest = this.#disposed ? null : await this.#readRecord(requestId).catch(() => null);
+      if (latest) this.#scheduleBoxUpkeep(latest, !ok);
     }
   }
 
@@ -1170,10 +1299,9 @@ export class PluginBackend implements Backend {
     const requestId = typeof guest.data?.requestId === "string" ? guest.data.requestId : null;
     const record = await this.#findRecordByRefOrRequest(guest.ref, requestId);
     if (!record?.machine || record.ref !== guest.ref) throw new BackendError("gone", this.goneReason);
-    const renewing = await this.#renewingAccessFor(record, record.machine);
-    const { ssh } = await this.#keysFor(record.keyType ?? "ssh-ed25519");
+    const allocation = await this.#allocationFor(record, record.machine);
     const os = osOf(record.kind);
-    const command = new SshTransport(ssh, (signal) => renewing.resolve(signal), os);
+    const command = switchingCommandTransport(allocation, os);
     const displays =
       kind === "macos-desktop"
         ? [
@@ -1181,13 +1309,13 @@ export class PluginBackend implements Backend {
               ...MAC_VIDEO,
               label: "Desktop, as video",
               open: async (signal?: AbortSignal) => ({
-                route: ssh.commandRoute(await renewing.resolve(signal), macStreamCommand()),
+                route: allocation.ssh.commandRoute(await allocation.renewing.resolve(signal), macStreamCommand()),
                 auth: { type: "none" as const },
               }),
             },
           ]
         : [];
-    return { command, displays, access: { ssh: renewing.current, dockerHost: null } };
+    return { command, displays, access: { ssh: allocation.renewing.current, dockerHost: null } };
   }
 
   async grant(guest: Guest, request: GrantRequest, signal?: AbortSignal): Promise<GrantAnswer> {
@@ -1391,14 +1519,14 @@ export class PluginBackend implements Backend {
         };
       } else {
         knownHostsPath = await this.#keyFile.knownHosts(targetLines);
-        const tofuPath = await this.#jumpTofuKnownHosts();
+        const tofu = await this.#jumpTofuEntry(jump.host, jump.port);
         jumpAccess = {
           host: jump.host,
           port: jump.port,
           user: jump.user,
           hostKeys: [],
-          hostKeyChecking: "accept-new",
-          knownHostsPath: tofuPath,
+          hostKeyChecking: tofu.pinned ? "yes" : "accept-new",
+          knownHostsPath: tofu.path,
           publicKeyOnly: true,
           connectTimeoutSeconds: this.#connectTimeoutSeconds,
           ...(certPath ? { certificatePath: certPath } : {}),
@@ -1424,32 +1552,48 @@ export class PluginBackend implements Backend {
     };
   }
 
-  #jumpTofuKnownHosts(): Promise<string> {
-    this.#jumpTofuPath ??= (async () => {
-      const stored = (await this.#context.storage.get<string[]>(JUMP_TOFU_STORAGE)) ?? [];
-      const clean = Array.isArray(stored) ? stored.filter((line): line is string => typeof line === "string" && line.trim().length > 0) : [];
-      return this.#keyFile.namedKnownHosts("jump-tofu", clean);
+  #jumpTofuEntry(host: string, port: number): Promise<JumpTofuEntry> {
+    const key = jumpTofuKey(this.#config.pluginId, host, port);
+    const existing = this.#jumpTofuEntries.get(key);
+    if (existing) return existing;
+    const pending = (async () => {
+      const storedMap = storedJumpTofuMap(await this.#context.storage.get<unknown>(JUMP_TOFU_STORAGE));
+      const storedLines = storedMap[key] ?? [];
+      const path = await this.#keyFile.namedKnownHosts(jumpTofuFileName(key), storedLines);
+      return { key, host, port, path, pinned: storedLines.length > 0 };
     })();
-    return this.#jumpTofuPath;
+    this.#jumpTofuEntries.set(key, pending);
+    pending.catch(() => {
+      if (this.#jumpTofuEntries.get(key) === pending) this.#jumpTofuEntries.delete(key);
+    });
+    return pending;
   }
 
   async #syncJumpTofu(): Promise<void> {
-    if (!this.#jumpTofuPath) return;
-    const path = await this.#jumpTofuPath.catch(() => null);
-    if (!path) return;
-    const raw = await readFile(path, "utf8").catch(() => null);
-    if (raw === null) return;
-    const fileLines = raw
-      .split("\n")
-      .map((line) => line.trim())
-      .filter(Boolean);
-    if (!fileLines.length) return;
+    if (!this.#jumpTofuEntries.size) return;
+    const entries = await Promise.all([...this.#jumpTofuEntries.values()].map((entry) => entry.catch(() => null)));
+    const updates: { readonly entry: JumpTofuEntry; readonly lines: string[] }[] = [];
+    for (const entry of entries) {
+      if (!entry || entry.pinned) continue;
+      const raw = await readFile(entry.path, "utf8").catch(() => null);
+      if (raw === null) continue;
+      const fileLines = raw
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean);
+      if (fileLines.length) updates.push({ entry, lines: fileLines });
+    }
+    if (!updates.length) return;
     const turn = this.#jumpTofuTurn.then(async () => {
-      const existing = (await this.#context.storage.get<string[]>(JUMP_TOFU_STORAGE)) ?? [];
-      const merged = [...new Set([...(Array.isArray(existing) ? existing : []), ...fileLines])];
-      if (merged.length !== existing.length || merged.some((line, index) => line !== existing[index])) {
-        await this.#context.storage.set(JUMP_TOFU_STORAGE, merged);
+      const current = storedJumpTofuMap(await this.#context.storage.get<unknown>(JUMP_TOFU_STORAGE));
+      let changed = false;
+      for (const { entry, lines } of updates) {
+        if (current[entry.key]?.length) continue;
+        current[entry.key] = [...new Set(lines)];
+        changed = true;
+        this.#jumpTofuEntries.set(entry.key, Promise.resolve({ ...entry, pinned: true }));
       }
+      if (changed) await this.#context.storage.set(JUMP_TOFU_STORAGE, current);
     });
     this.#jumpTofuTurn = turn.then(
       () => undefined,
@@ -1458,14 +1602,34 @@ export class PluginBackend implements Backend {
     await turn;
   }
 
-  async #renewingAccessFor(record: StoredPluginRecord, machine: PluginMachine): Promise<RenewingSshAccess> {
+  async #removeUnreferencedFiles(candidates: readonly string[]): Promise<void> {
+    if (!candidates.length) return;
+    const stillUsed = new Set<string>();
+    for (const allocation of this.#allocations.values()) {
+      for (const file of allocation.trackedFiles) stillUsed.add(file);
+    }
+    for (const path of new Set(candidates)) {
+      if (!stillUsed.has(path)) await this.#keyFile.remove(path);
+    }
+  }
+
+  async #allocationFor(record: StoredPluginRecord, machine: PluginMachine): Promise<AllocationAccess> {
     const key = allocationKey(machine.ref, record.requestId);
-    const existing = this.#renewing.get(key);
+    const existing = this.#allocations.get(key);
     if (existing) return existing;
     const access = await this.#buildSshAccess(machine);
     const until = machine.ssh.certificate ? Date.parse(machine.ssh.certificate.until) : null;
     const issuedAt = record.certIssuedAt ?? this.#now();
-    const { ssh } = await this.#keysFor(record.keyType ?? "ssh-ed25519");
+    const keyType = record.keyType ?? "ssh-ed25519";
+    const { ssh } = await this.#keysFor(keyType);
+    const allocation: AllocationAccess = {
+      key,
+      requestId: record.requestId,
+      keyType,
+      ssh,
+      trackedFiles: accessTrackedFiles(access),
+      renewing: undefined as unknown as RenewingSshAccess,
+    };
     const renewing = new RenewingSshAccess({
       initial: { access, issuedAt, until },
       renew: async (signal) => {
@@ -1478,14 +1642,10 @@ export class PluginBackend implements Backend {
       },
       now: this.#now,
       onError: (error) => this.#context.logError(`renew certificate for ${machine.ref} on ${this.label}`, error),
-      onReplace: async (previous, next) => {
-        this.#loginBackoff.reset(previous);
-        this.#loginBackoff.reset(next);
-        ssh.retire(previous);
-      },
     });
-    this.#renewing.set(key, renewing);
-    return renewing;
+    (allocation as { renewing: RenewingSshAccess }).renewing = renewing;
+    this.#allocations.set(key, allocation);
+    return allocation;
   }
 
   async #renewMachine(
@@ -1494,6 +1654,9 @@ export class PluginBackend implements Backend {
     signal?: AbortSignal,
   ): Promise<{ readonly machine: PluginMachine; readonly access: SshAccess; readonly issuedAt: number }> {
     const record = await this.#findRecordByRefOrRequest(ref, requestId);
+    if (record?.ref && record.ref !== ref) {
+      throw new BackendError("gone", this.goneReason);
+    }
     const described = this.#described ?? (await this.#ensureDescribe(signal).catch(() => null));
     const listedTypes = described?.keyTypes ?? [];
     const preferredKeyType: PluginKeyType =
@@ -1506,30 +1669,40 @@ export class PluginBackend implements Backend {
       throw new BackendError("gone", `${this.label} refused to renew the certificate for ${ref}: ${answer.refused}`);
     }
     const issuedAt = this.#now();
-    if (record) {
-      await this.#saveRecord({ ...record, keyType: preferredKeyType, machine: answer.machine, certIssuedAt: answer.machine.ssh.certificate ? issuedAt : null });
+    assertCertificateValidity(answer.machine, issuedAt, "renew.machine");
+    const updatedRecord = record
+      ? { ...record, keyType: preferredKeyType, machine: answer.machine, certIssuedAt: answer.machine.ssh.certificate ? issuedAt : null }
+      : null;
+    if (updatedRecord) {
+      await this.#saveRecord(updatedRecord);
     }
     const access = await this.#buildSshAccess(answer.machine);
     this.#loginBackoff.reset(access);
     const key = allocationKey(ref, record?.requestId ?? requestId);
-    const existing = this.#renewing.get(key);
+    const existing = this.#allocations.get(key);
     if (existing) {
-      const previous = existing.current;
+      const previous = existing.renewing.current;
+      const previousSsh = existing.ssh;
+      const previousFiles = existing.trackedFiles;
       this.#loginBackoff.reset(previous);
-      existing.update({ access, issuedAt, until: answer.machine.ssh.certificate ? Date.parse(answer.machine.ssh.certificate.until) : null });
-      ssh.retire(previous);
+      existing.keyType = preferredKeyType;
+      existing.ssh = ssh;
+      existing.trackedFiles = accessTrackedFiles(access);
+      existing.renewing.update({ access, issuedAt, until: answer.machine.ssh.certificate ? Date.parse(answer.machine.ssh.certificate.until) : null });
+      previousSsh.retire(previous);
+      if (previousSsh !== ssh) ssh.retire(previous);
+      await this.#removeUnreferencedFiles(previousFiles);
     }
-    void this.#scheduleUpkeep();
+    if (updatedRecord) this.#scheduleBoxUpkeep(updatedRecord);
     return { machine: answer.machine, access, issuedAt };
   }
 
-  async #transportFor(record: StoredPluginRecord, machine: PluginMachine): Promise<SshTransport> {
-    const { ssh } = await this.#keysFor(record.keyType ?? "ssh-ed25519");
-    const renewing = await this.#renewingAccessFor(record, machine);
-    return new SshTransport(ssh, (signal) => renewing.resolve(signal), osOf(record.kind));
+  async #transportFor(record: StoredPluginRecord, machine: PluginMachine): Promise<CommandTransport> {
+    const allocation = await this.#allocationFor(record, machine);
+    return switchingCommandTransport(allocation, osOf(record.kind));
   }
 
-  async #waitForSsh(command: SshTransport, ref: string, deadline: number, signal?: AbortSignal): Promise<void> {
+  async #waitForSsh(command: CommandTransport, ref: string, deadline: number, signal?: AbortSignal): Promise<void> {
     let last = "";
     while (this.#now() < deadline) {
       signal?.throwIfAborted();
@@ -1537,6 +1710,7 @@ export class PluginBackend implements Backend {
         if (signal?.aborted) throw error;
         return { exitCode: -1, stderr: errorMessageOf(error) };
       });
+      await this.#syncJumpTofu();
       if (result.exitCode === 0) return;
       last = result.stderr.trim();
       await this.#sleep(SSH_POLL_MS, signal);
@@ -1552,7 +1726,7 @@ export class PluginBackend implements Backend {
     return this.#macHelper;
   }
 
-  async #readyMacGrants(command: SshTransport, ref: string, signal?: AbortSignal): Promise<void> {
+  async #readyMacGrants(command: CommandTransport, ref: string, signal?: AbortSignal): Promise<void> {
     const answer = await this.#helper().ready(command, signal);
     if (!answer.state?.signingIdentity) {
       this.#context.logError(
@@ -1562,7 +1736,7 @@ export class PluginBackend implements Backend {
     }
   }
 
-  async #joinTailnet(command: SshTransport, ref: string, boxName: string, kind: PluginKind, tailnet: Tailnet, signal?: AbortSignal): Promise<void> {
+  async #joinTailnet(command: CommandTransport, ref: string, boxName: string, kind: PluginKind, tailnet: Tailnet, signal?: AbortSignal): Promise<void> {
     const isMac = osOf(kind) === "macos";
     const prepareScript = isMac
       ? (this.#options.macTailscaleScript ?? MAC_TAILSCALE)
@@ -1577,14 +1751,15 @@ export class PluginBackend implements Backend {
 
   async #forgetSsh(ref: string, requestId: string | null): Promise<void> {
     const key = allocationKey(ref, requestId);
-    const renewing = this.#renewing.get(key);
-    this.#renewing.delete(key);
-    if (!renewing) return;
-    this.#loginBackoff.reset(renewing.current);
+    const allocation = this.#allocations.get(key);
+    this.#allocations.delete(key);
+    if (!allocation) return;
+    this.#loginBackoff.reset(allocation.renewing.current);
     for (const pending of this.#sshByType.values()) {
       const resolved = await pending.catch(() => null);
-      if (resolved) await resolved.ssh.forget(renewing.current).catch(() => undefined);
+      if (resolved) await resolved.ssh.forget(allocation.renewing.current).catch(() => undefined);
     }
+    await this.#removeUnreferencedFiles(allocation.trackedFiles);
   }
 
   #keysFor(keyType: PluginKeyType): Promise<{ readonly ssh: Ssh; readonly publicKey: string }> {
@@ -1617,12 +1792,11 @@ export class PluginBackend implements Backend {
 
   async dispose(): Promise<void> {
     this.#disposed = true;
-    if (this.#upkeepTimer) {
-      this.#upkeepTimer.clear();
-      this.#upkeepTimer = null;
-    }
+    for (const timer of this.#upkeepTimers.values()) timer.clear();
+    this.#upkeepTimers.clear();
     await this.#syncJumpTofu();
-    this.#renewing.clear();
+    this.#allocations.clear();
+    this.#jumpTofuEntries.clear();
     const pending = [...this.#sshByType.values()];
     this.#sshByType.clear();
     await Promise.all(pending.map(async (entry) => (await entry.catch(() => null))?.ssh.dispose()));

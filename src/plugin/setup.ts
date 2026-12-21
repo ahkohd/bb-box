@@ -696,6 +696,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       return found ? { id: found.id, name: found.name, enabled: found.enabled, status: found.status, statusDetail: found.statusDetail } : null;
     },
   };
+  let onGuestEnding: (boxId: string, threadId: string, endsAt: number) => void = () => {};
   const backends = new Backends({
     storage: kv,
     installId: await loadInstallId(kv),
@@ -703,6 +704,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     log: (message) => bb.log.info(message),
     changed: () => notify(null),
     kindsChanged: () => kindsChanged(),
+    guestEnding: (boxId, threadId, endsAt) => onGuestEnding(boxId, threadId, endsAt),
     drivers,
     machines,
     plugins,
@@ -990,6 +992,9 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     logError,
     log: (message) => bb.log.info(message),
   });
+  onGuestEnding = (boxId, threadId, endsAt) => {
+    void boxes.noteGuestEnding(threadId, boxId, endsAt).catch((error) => logError("tell thread box ends", error));
+  };
   const snapshots: Snapshots = new Snapshots({
     ledger: snapshotStore,
     boxes,

@@ -22,6 +22,11 @@ bb box backend add plugin --field plugin-id=<provider-plugin-id>
   to offer only a subset.
 - When BB Box's tailnet is on, plugin boxes install Tailscale when missing
   and join the tailnet so they can enrol with outbound internet access only.
+- Queue `note` text is shown to people only; agents see `ahead` and how long
+  the ticket has waited.
+- Leases are at least 30 minutes (`maxMinutes`, when given, must be at least
+  30). Certificates must be valid for at least 10 minutes from when sent.
+- `bbBox.v1.cancel` and `bbBox.v1.release` must answer exactly `{}`.
 - `bb box doctor` checks that the provider plugin is installed and running,
   checks contract version 1, and shows the provider plugin's own `doctor`
   checks beneath.

@@ -472,7 +472,7 @@ export interface AcquireHooks {
   starting(): Promise<void>;
   /** How long a named step took, in milliseconds. Shown in status and the smoke script. */
   timing(step: string, ms: number): void;
-  waiting?(words: string | null): Promise<void>;
+  waiting?(words: string | null, agentWords?: string | null): Promise<void>;
 }
 
 /** Whether one more box fits, with the limits of each host. */
@@ -1492,6 +1492,7 @@ export interface BackendContext {
    */
   kindsChanged?(): void;
   factsChanged?(): void;
+  guestEnding?(boxId: string, threadId: string, endsAt: number): void;
   readonly encoder?: EncoderAccess;
 }
 

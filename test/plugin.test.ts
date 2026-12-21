@@ -601,8 +601,11 @@ test("box_grant grants a program in a Mac's box its permissions, says how to run
   const cli = await tool("box_grant", { box: box.name, program: "/Users/bbx-0/bin/tool", permissions: ["microphone"] });
   assert.match(text(cli), /Start it through launchd from a box_run command with desktop true, as launchctl submit -l <label> -o <log> -- \/Users\/bbx-0\/bin\/tool <arguments>/);
   assert.match(ownProcessHint("ssh-pool:macs", "/Users/bbx-0/bin/tool"), /^Run it through bb-box-own, as bb-box-own \/Users\/bbx-0\/bin\/tool <arguments>/, "the SSH host pool's Macs have bb-box-own");
-  for (const namespace of ["namespace", "namespace:team-b"]) {
-    assert.match(ownProcessHint(namespace, "/Users/runner/bin/tool"), /^Start it through launchd in the box user's session, as sudo launchctl asuser "\$\(id -u\)" sudo -u "\$\(id -un\)" launchctl submit -l <label> -o <log> -- \/Users\/runner\/bin\/tool <arguments>/, "box_run's commands on Namespace run outside the box user's session");
+  for (const backend of ["namespace", "namespace:team-b", "plugin", "plugin:farm"]) {
+    const hint = ownProcessHint(backend, "/Users/runner/bin/tool");
+    assert.match(hint, /box_run runs outside the box user's launchd session/);
+    assert.match(hint, /sudo launchctl asuser "\$\(id -u\)" sudo -u "\$\(id -un\)" launchctl submit -l <label> -o <log> -- \/Users\/runner\/bin\/tool <arguments>/);
+    assert.doesNotMatch(hint, /Start it through launchd|remove it the same way/);
   }
   assert.match(text(await tool("box_status", { box: box.name })), /\nmacOS permissions granted with box_grant: accessibility to dev\.example\.probe, screen-recording to dev\.example\.probe, microphone to \/Users\/bbx-0\/bin\/tool\./);
   await assert.rejects(tool("box_grant", { box: box.name, program: "/Users/bbx-0/bin/tool", permissions: ["telepathy"] }), /expected one of "accessibility"/);

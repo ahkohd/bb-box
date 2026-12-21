@@ -1,7 +1,7 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { MAC_TAILSCALE, linuxTailscaleScript, macCuaScript, macDesktopScript } from "../src/backends/mac-guest.ts";
@@ -14,7 +14,15 @@ import {
   pickPluginSize,
 } from "../src/backends/plugin/backend.ts";
 import { parsePluginPart, type PluginConfig } from "../src/backends/plugin/config.ts";
-import { PLUGIN_RPC_METHODS, PluginContractError, parseDescribe, parseDoctor, parseMachine } from "../src/backends/plugin/contract.ts";
+import {
+  PLUGIN_RPC_METHODS,
+  PluginContractError,
+  parseCancel,
+  parseDescribe,
+  parseDoctor,
+  parseMachine,
+  parseRelease,
+} from "../src/backends/plugin/contract.ts";
 import { pluginDriver } from "../src/backends/plugin/index.ts";
 import { BackendError, type AcquireHooks, type BackendStorage, type BoxIdentity, type Guest, type ReleaseHooks } from "../src/backends/types.ts";
 import { Boxes } from "../src/core/boxes.ts";
@@ -38,13 +46,17 @@ function acquireHooks() {
   const claims: Guest[] = [];
   const steps: string[] = [];
   const waits: (string | null)[] = [];
+  const agentWaits: (string | null | undefined)[] = [];
   const hooks: AcquireHooks = {
     claim: async (guest) => void claims.push(guest),
     starting: async () => {},
     timing: (step) => void steps.push(step),
-    waiting: async (words) => void waits.push(words),
+    waiting: async (words, agentWords) => {
+      waits.push(words);
+      agentWaits.push(agentWords);
+    },
   };
-  return { claims, steps, waits, hooks };
+  return { claims, steps, waits, agentWaits, hooks };
 }
 
 function releaseHooks(): ReleaseHooks {
@@ -67,6 +79,7 @@ function setup(options: {
   scheduleUpkeep?: boolean;
   minUpkeepDelayMs?: number;
   schedule?: (fn: () => void, ms: number) => { clear(): void };
+  guestEnding?: (boxId: string, threadId: string, endsAt: number) => void;
 } = {}) {
   const ssh = fakeSsh();
   const provider = options.provider ?? new FakePluginProvider({ ...(options.now ? { now: options.now } : {}) });
@@ -74,6 +87,7 @@ function setup(options: {
   const context = {
     ...testContext(storage, "inst1", { id: "plugin" }),
     ...(options.tailnet !== undefined ? { tailnet: () => options.tailnet! } : {}),
+    ...(options.guestEnding ? { guestEnding: options.guestEnding } : {}),
   };
   const config: PluginConfig = { pluginId: provider.pluginId, waitLimitSeconds: 600, ...options.config };
   const backend = disposed(
@@ -144,8 +158,13 @@ test("queued tickets poll with ahead and note until ready and send an ed25519 pu
   assert.ok(recorded.claims.length >= 2);
   assert.equal(typeof recorded.claims[0]!.data?.requestId, "string");
   assert.deepEqual(recorded.waits, [
-    "Waiting in Fake farm's queue (2 ahead): warming pool",
-    "Waiting in Fake farm's queue (1 ahead): warming pool",
+    "Waiting in Fake farm's queue (2 ahead, waited 0 s): warming pool.",
+    "Waiting in Fake farm's queue (1 ahead, waited 0 s): warming pool.",
+    null,
+  ]);
+  assert.deepEqual(recorded.agentWaits, [
+    "Waiting in Fake farm's queue (2 ahead, waited 0 s).",
+    "Waiting in Fake farm's queue (1 ahead, waited 0 s).",
     null,
   ]);
   const acquireCall = provider.calls.find((call) => call.method === PLUGIN_RPC_METHODS.acquire)!;
@@ -175,6 +194,10 @@ test("acquire cancels the ticket and refuses with queue facts when the wait limi
   assert.match(error.message, /10 s/);
   assert.match(error.message, /ahead/);
   assert.match(error.message, /every machine busy/);
+  assert.ok(error.agentMessage);
+  assert.match(error.agentMessage, /10 s/);
+  assert.match(error.agentMessage, /ahead/);
+  assert.doesNotMatch(error.agentMessage, /every machine busy/);
   assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.cancel).length, 1);
   assert.equal(provider.tickets.size, 0);
 });
@@ -618,7 +641,7 @@ process.exit(run.status ?? 0);
   assert.equal(dialsAfterRefusal, dialsBefore + 1);
 
   now += 30_000;
-  await assert.rejects(transports.command!.run("echo two"), /waiting \d+ s/);
+  await assert.rejects(transports.command!.run("echo two"), /was refused at .* UTC\. BB Box makes no login to it before .* UTC\./);
   assert.equal(readFileSync(dialsPath, "utf8").split("\n").filter(Boolean).length, dialsAfterRefusal);
 
   provider.machines.get(guest.ref)!.untilMs = now + 10 * 60_000;
@@ -1049,12 +1072,12 @@ test("renewable 60-minute lease sends no cannot-extend notice and refreshes Leas
   assert.deepEqual(notices, []);
 });
 
-test("short lease triggers scheduled upkeep extend before expiry without waiting for the 3-minute sweeper", async () => {
+test("30-minute minimum lease triggers per-box scheduled upkeep extend before expiry", async () => {
   let now = Date.parse("2030-01-01T00:00:00Z");
   const scheduled: { fn: () => void; ms: number; cleared: boolean }[] = [];
   const provider = new FakePluginProvider({
     now: () => now,
-    describe: { maxMinutes: 2 },
+    describe: { maxMinutes: 30 },
   });
   const { backend } = setup({
     provider,
@@ -1071,13 +1094,175 @@ test("short lease triggers scheduled upkeep extend before expiry without waiting
   const initialUntil = provider.machines.get(guest.ref)!.untilMs;
   const pending = scheduled.filter((entry) => !entry.cleared).at(-1);
   assert.ok(pending, "scheduled upkeep timer was created");
-  assert.ok(pending.ms > 0 && pending.ms <= 60_000, `expected delay <= 60000 ms, got ${pending.ms}`);
+  assert.equal(pending.ms, 15 * 60_000);
 
   now += pending.ms;
   pending.fn();
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.extend).length, 1);
   assert.ok(provider.machines.get(guest.ref)!.untilMs > initialUntil);
+});
+
+test("contract enforces empty cancel and release, maxMinutes >= 30, and refuses % in hosts on both hops", () => {
+  assert.deepEqual(parseCancel({}), {});
+  assert.throws(() => parseCancel({ ok: true }), PluginContractError);
+  assert.deepEqual(parseRelease({}), {});
+  assert.throws(() => parseRelease({ ref: "vm-1" }), PluginContractError);
+
+  const validDescribe = {
+    contract: 1,
+    label: "Test",
+    kinds: [{ kind: "linux", sizes: [{ name: "small", cpus: 2, memoryGiB: 4 }] }],
+    keyTypes: ["ssh-ed25519"],
+    grants: "none",
+    maxMinutes: 29,
+  };
+  assert.throws(() => parseDescribe(validDescribe), /from 30 to/);
+  assert.equal(parseDescribe({ ...validDescribe, maxMinutes: 30 }).maxMinutes, 30);
+
+  const baseMachine = {
+    ref: "vm-z",
+    name: "zone",
+    until: "2030-01-01T01:00:00Z",
+    ssh: { host: "fe80::1%eth0", port: 22, user: "box", hostKeys: [FAKE_HOST_KEY] },
+  };
+  assert.throws(() => parseMachine(baseMachine), PluginContractError);
+  assert.throws(
+    () =>
+      parseMachine({
+        ...baseMachine,
+        ssh: {
+          host: "192.0.2.5",
+          port: 22,
+          user: "box",
+          hostKeys: [FAKE_HOST_KEY],
+          jump: { host: "fe80::2%en0", port: 22, user: "jump", hostKeys: [FAKE_JUMP_HOST_KEY] },
+        },
+      }),
+    PluginContractError,
+  );
+});
+
+test("certificates expiring within 10 minutes are refused on ready and renew", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now, useCertificates: true, certLifeMs: 9 * 60_000 });
+  const { backend } = setup({ provider, now: () => now, scheduleUpkeep: false });
+  await assert.rejects(
+    backend.acquire(box("shortcert"), null, acquireHooks().hooks, new AbortController().signal),
+    /at least 10 minutes/,
+  );
+  assert.equal(provider.machines.size, 0);
+
+  provider.certLifeMs = 30 * 60_000;
+  const guest = await backend.acquire(box("goodcert"), null, acquireHooks().hooks, new AbortController().signal);
+  const transports = await backend.transports(guest, "linux");
+  const originalCertPath = transports.access!.ssh!.certificatePath;
+  provider.certLifeMs = 5 * 60_000;
+  now += 22 * 60_000;
+  await backend.maintain();
+  assert.equal((await backend.transports(guest, "linux")).access!.ssh!.certificatePath, originalCertPath);
+  now += 9 * 60_000;
+  await assert.rejects(transports.command!.run("echo hi"), /at least 10 minutes/);
+});
+
+test("waiting note is shown to people only while agents see ahead and waited time", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now, waitPolls: 1, waitNote: "maintenance window" });
+  const { backend } = setup({
+    provider,
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms;
+    },
+  });
+  const hooks = acquireHooks();
+  await backend.acquire(box("note1"), null, hooks.hooks, new AbortController().signal);
+  assert.match(hooks.waits[0]!, /1 ahead/);
+  assert.match(hooks.waits[0]!, /waited 0 s/);
+  assert.match(hooks.waits[0]!, /maintenance window/);
+  assert.match(hooks.agentWaits[0]!, /1 ahead/);
+  assert.match(hooks.agentWaits[0]!, /waited 0 s/);
+  assert.doesNotMatch(hooks.agentWaits[0]!, /maintenance window/);
+});
+
+test("extend refusal and reaching maxMinutes notify guestEnding immediately", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const endings: { boxId: string; threadId: string; endsAt: number }[] = [];
+  const provider = new FakePluginProvider({ now: () => now, describe: { maxMinutes: 60 } });
+  const { backend } = setup({
+    provider,
+    now: () => now,
+    scheduleUpkeep: false,
+    guestEnding: (boxId, threadId, endsAt) => void endings.push({ boxId, threadId, endsAt }),
+  });
+  const guest = await backend.acquire(box("cap1"), null, acquireHooks().hooks, new AbortController().signal);
+  const initialUntil = provider.machines.get(guest.ref)!.untilMs;
+  provider.overrides.set(PLUGIN_RPC_METHODS.extend, () => ({ until: new Date(initialUntil).toISOString() }));
+  now += 50 * 60_000;
+  await backend.maintain();
+  assert.equal(endings.length, 1);
+  assert.equal(endings[0]!.boxId, "cap1");
+  assert.equal(endings[0]!.threadId, "thr_1");
+  assert.equal(endings[0]!.endsAt, initialUntil);
+  assert.equal((await backend.guestDetails(guest))?.endsAt, initialUntil);
+});
+
+test("renewal removes replaced certificate files and switches live transports when keyType changes", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now, useCertificates: true, certLifeMs: 30 * 60_000 });
+  const { backend } = setup({ provider, now: () => now, scheduleUpkeep: false });
+  const guest = await backend.acquire(box("rot1"), null, acquireHooks().hooks, new AbortController().signal);
+  const t = await backend.transports(guest, "linux");
+  const firstCertPath = t.access!.ssh!.certificatePath!;
+  assert.ok(existsSync(firstCertPath));
+
+  provider.describePayload = { ...(provider.describePayload as Record<string, unknown>), keyTypes: ["ssh-rsa"] };
+  now += 22 * 60_000;
+  await backend.maintain();
+  assert.equal(existsSync(firstCertPath), false);
+  const renewCall = provider.calls.find((call) => call.method === PLUGIN_RPC_METHODS.renew);
+  assert.ok(renewCall && (renewCall.input as { publicKey: string }).publicKey.startsWith("ssh-rsa "));
+  assert.equal((await t.command!.run("echo ok")).stdout, "ok\n");
+});
+
+test("late acquire ticket past wait-limit-seconds is cancelled", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now });
+  const { backend } = setup({ provider, config: { waitLimitSeconds: 1 }, now: () => now });
+  provider.overrides.set(PLUGIN_RPC_METHODS.acquire, () => {
+    now += 2_000;
+    return { ticket: "tkt-late" };
+  });
+  const error = await backend.acquire(box("lateacq"), null, acquireHooks().hooks, new AbortController().signal).catch((thrown: unknown) => thrown);
+  assert.ok(error instanceof BackendError && error.code === "no_capacity");
+  const cancels = provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.cancel);
+  assert.equal(cancels.length, 1);
+  assert.equal((cancels[0]!.input as { ticket: string }).ticket, "tkt-late");
+});
+
+test("jump host TOFU is strict after restart and scoped per host and port", async () => {
+  const storage = new MemoryStorage();
+  const provider = new FakePluginProvider({
+    useHostAuthority: true,
+    jump: { host: "bastion-a.example.com", port: 2222, user: "jump", hostKeys: [] },
+  });
+  const s1 = setup({ provider, storage });
+  const guest = await s1.backend.acquire(box("tofu-scope-1"), null, acquireHooks().hooks, new AbortController().signal);
+  const t1 = await s1.backend.transports(guest, "linux");
+  assert.equal(t1.access!.ssh!.jump!.hostKeyChecking, "accept-new");
+  const learnedLine = "[bastion-a.example.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILearnedJumpKeyScope000000000000000000000";
+  writeFileSync(t1.access!.ssh!.jump!.knownHostsPath!, `${learnedLine}\n`);
+  await s1.backend.dispose();
+
+  const s2 = setup({ provider, storage });
+  const t2 = await s2.backend.transports(guest, "linux");
+  assert.equal(t2.access!.ssh!.jump!.hostKeyChecking, "yes");
+  assert.ok(readFileSync(t2.access!.ssh!.jump!.knownHostsPath!, "utf8").includes(learnedLine));
+
+  provider.jump = { host: "bastion-b.example.com", port: 22, user: "jump", hostKeys: [] };
+  const guestB = await s2.backend.acquire(box("tofu-scope-2"), null, acquireHooks().hooks, new AbortController().signal);
+  const tB = await s2.backend.transports(guestB, "linux");
+  assert.equal(tB.access!.ssh!.jump!.hostKeyChecking, "accept-new");
 });
 
 test("a late ready response arriving past wait-limit-seconds is cancelled, released and refused", async () => {
@@ -1163,4 +1348,13 @@ test("seenByAgent strips provider advice from waitingOn in both box_status and s
   assert.match(boxDetail(forAgent), /Now: Waiting in Fake farm's queue \(2 ahead\): Pool full\./);
   assert.doesNotMatch(startingWords(forAgent, false), /Try again/i);
   assert.match(startingWords(forAgent, false), /Waiting in Fake farm's queue \(2 ahead\): Pool full\./);
+
+  const withAgentWaiting = {
+    ...rawBox,
+    waitingOn: "Waiting in Fake farm's queue (2 ahead, waited 45 s): maintenance until 18:00.",
+    agentWaitingOn: "Waiting in Fake farm's queue (2 ahead, waited 45 s).",
+  };
+  assert.match(boxDetail(withAgentWaiting), /maintenance until 18:00/);
+  assert.doesNotMatch(boxDetail(seenByAgent(withAgentWaiting)), /maintenance until 18:00/);
+  assert.match(boxDetail(seenByAgent(withAgentWaiting)), /2 ahead, waited 45 s/);
 });

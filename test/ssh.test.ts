@@ -909,7 +909,7 @@ process.exit(run.status ?? 0);
   assert.equal(dials(), 1);
 
   now += 59_000;
-  await assert.rejects(transport.run("echo hi"), /waiting \d+ s/);
+  await assert.rejects(transport.run("echo hi"), /Login to 192\.0\.2\.40 was refused at .* UTC\. BB Box makes no login to it before .* UTC\./);
   assert.equal(dials(), 1);
   assert.equal(await ssh.probe(target), false);
   assert.equal(dials(), 1);
@@ -966,9 +966,53 @@ process.exit(255);
   assert.equal(dials(), 1);
 
   now += 30_000;
-  assert.throws(() => ssh.commandRoute(target, "stream-video"), /waiting \d+ s/);
-  await assert.rejects(ssh.spawn(target, "cua-driver"), /waiting \d+ s/);
+  assert.throws(() => ssh.commandRoute(target, "stream-video"), /was refused at .* UTC\. BB Box makes no login to it before .* UTC\./);
+  await assert.rejects(ssh.spawn(target, "cua-driver"), /was refused at .* UTC\. BB Box makes no login to it before .* UTC\./);
+  assert.throws(() => ssh.route(target, 5900), /was refused at .* UTC\. BB Box makes no login to it before .* UTC\./);
   assert.equal(dials(), 1);
+});
+
+test("refused login on route starts the 60-second login back-off", async () => {
+  const dir = tempDir("ssh-port-route-backoff");
+  const binary = join(dir, "ssh");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+process.stderr.write("box@192.0.2.47: Permission denied (publickey).\\n");
+process.exit(255);
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+  const now = Date.parse("2030-01-01T00:00:00Z");
+  const backoff = new LoginBackoff(() => now);
+  const ssh = new Ssh({ keyPath: "/k", binary, loginBackoff: backoff });
+  const target = at("192.0.2.47");
+  const channel = await openRoute(ssh.route(target, 5900));
+  const reader = channel.readable.getReader();
+  await assert.rejects(reader.read(), /exited with 255/);
+  assert.throws(() => ssh.route(target, 5900), /was refused at .* UTC\. BB Box makes no login to it before .* UTC\./);
+});
+
+test("a command exiting 255 with permission denied in stderr does not start login back-off", async () => {
+  const dir = tempDir("ssh-cmd-255-no-backoff");
+  const binary = join(dir, "ssh");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+process.stderr.write("cat: /etc/secret: permission denied\\n");
+process.exit(255);
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+  const now = Date.parse("2030-01-01T00:00:00Z");
+  const backoff = new LoginBackoff(() => now);
+  const ssh = new Ssh({ keyPath: "/k", binary, loginBackoff: backoff });
+  const target = at("192.0.2.48");
+  const result = await ssh.run(target, "cat /etc/secret");
+  assert.equal(result.exitCode, 255);
+  assert.equal(backoff.check(target), null);
 });
 
 test("ssh.retire stops new commands from reusing an old master without killing active sessions", async () => {

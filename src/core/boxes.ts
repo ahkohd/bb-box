@@ -270,6 +270,7 @@ export interface BoxRecord {
   /** Milliseconds per acquire step, "total" from request to ready, and "release.<step>" after a failed release. */
   readonly timings: Readonly<Record<string, number>>;
   readonly waitingOn?: string | null;
+  readonly agentWaitingOn?: string | null;
   readonly enrol: { readonly state: EnrolState; readonly hostId: string | null; readonly error: string | null };
   readonly joinTries?: JoinTries | null;
   readonly identityReset?: IdentityResetFound | null;
@@ -3272,6 +3273,7 @@ export class Boxes {
         agentForkFailure: agentWhy,
         timings: { ...timings },
         waitingOn: null,
+        agentWaitingOn: null,
       };
     });
     if (next?.state === "failed") this.#deps.logError("fork", error);
@@ -3407,8 +3409,14 @@ export class Boxes {
       timing: (step, ms) => {
         timings[step] = ms;
       },
-      waiting: async (words) => {
-        const next = await this.update(box, (current) => (current.state === "releasing" ? {} : { waitingOn: words }));
+      waiting: async (words, agentWords) => {
+        const next = await this.update(box, (current) =>
+          current.state === "releasing"
+            ? {}
+            : words === null
+              ? { waitingOn: null, agentWaitingOn: null }
+              : { waitingOn: words, ...(agentWords !== undefined ? { agentWaitingOn: agentWords } : {}) },
+        );
         if (next) box = next;
       },
     };
@@ -3427,7 +3435,7 @@ export class Boxes {
         if (current.state === "releasing" || this.#disposed) return { guest: null };
         const said = describeError(error, "Acquiring the box");
         const agentWords = agentMessageOf(error) === null ? null : { of: said, words: describeErrorForAgent(error, "Acquiring the box") };
-        return { state: "failed", guest: null, error: said, agentError: agentWords, timings: { ...timings }, waitingOn: null };
+        return { state: "failed", guest: null, error: said, agentError: agentWords, timings: { ...timings }, waitingOn: null, agentWaitingOn: null };
       });
       if (next?.state === "failed") this.#deps.logError("acquire", error);
       return;
@@ -3453,7 +3461,7 @@ export class Boxes {
     const next = await this.update(box, (current) =>
       current.state === "releasing"
         ? placed(current, guest)
-        : { ...placed(current, guest), state: "ready", readyAt: now, error: null, timings: { ...timings, total: now - current.createdAt }, waitingOn: null },
+        : { ...placed(current, guest), state: "ready", readyAt: now, error: null, timings: { ...timings, total: now - current.createdAt }, waitingOn: null, agentWaitingOn: null },
     );
     if (next?.state === "ready") {
       this.#event(next, "ready", UNKNOWN_ACTOR, { at: now });
@@ -4804,15 +4812,15 @@ export class Boxes {
     const moving = state === "stopping" || state === "starting";
     return this.update(box, (current) => {
       if (current.state === "releasing") return {};
-      if (state === "stopping") return { state, error: null, unrequestedStop: null, waitingOn: null };
-      if (state === "starting") return { state, error: null, timings: withoutStartSteps(current.timings), waitingOn: null };
-      if (moving) return { state, error: null, waitingOn: null };
-      if (state === "stopped") return { state, stoppedAt: this.#now(), waitingOn: null, ...stoppedWith };
-      if (!started) return { state, waitingOn: null };
+      if (state === "stopping") return { state, error: null, unrequestedStop: null, waitingOn: null, agentWaitingOn: null };
+      if (state === "starting") return { state, error: null, timings: withoutStartSteps(current.timings), waitingOn: null, agentWaitingOn: null };
+      if (moving) return { state, error: null, waitingOn: null, agentWaitingOn: null };
+      if (state === "stopped") return { state, stoppedAt: this.#now(), waitingOn: null, agentWaitingOn: null, ...stoppedWith };
+      if (!started) return { state, waitingOn: null, agentWaitingOn: null };
       const guest = changed && current.guest ? { guest: startedGuest(current.guest, changed) } : {};
       const gpu = startedGpu(changed);
       const size = gpu && current.size ? { size: { ...current.size, gpu } } : {};
-      return { state, timings: { ...withoutStartSteps(current.timings), ...started }, waitingOn: null, ...guest, ...size };
+      return { state, timings: { ...withoutStartSteps(current.timings), ...started }, waitingOn: null, agentWaitingOn: null, ...guest, ...size };
     });
   }
 
@@ -5503,6 +5511,31 @@ export class Boxes {
     if (box.resize?.state !== "resizing" || !box.guest || !backend) return box;
     await this.#resizeCutShort(backend, box, await this.#sizeNow(backend, box.guest), undefined, !OUTSIDE_CHAIN);
     return (await this.#read(box.threadId, box.id)) ?? box;
+  }
+
+  async noteGuestEnding(threadId: string, boxId: string, endsAt: number): Promise<void> {
+    const tell = this.#deps.tell;
+    const found = await this.#read(threadId, boxId);
+    if (!found || !found.guest || !ownedByThread(found.threadId)) return;
+    if (found.state !== "ready" && found.state !== "stopped") return;
+    const backend = this.#deps.backends.get(found.backend);
+    const fresh = backend?.guestDetails ? await backend.guestDetails(found.guest).catch(() => null) : null;
+    const updated = await this.update(found, (current) => {
+      if (!current.guest || (current.state !== "ready" && current.state !== "stopped")) return {};
+      const details = fresh ?? { endsAt };
+      return refreshedGuestPatch(current.guest, { ...details, endsAt: details.endsAt ?? endsAt });
+    });
+    const box = updated ?? found;
+    if (!tell || box.endToldAt) return;
+    const now = this.#now();
+    const targetEnd = box.guest?.endsAt ?? endsAt;
+    if (targetEnd <= now) return;
+    try {
+      await tell(box.threadId, endingWords(box, targetEnd, now));
+      await this.update(box, () => ({ endToldAt: now }));
+    } catch (error) {
+      this.#deps.logError(`tell thread ${box.threadId} that box ${box.name} ends`, error);
+    }
   }
 
   async #tellOfEnds(signal?: AbortSignal): Promise<void> {
