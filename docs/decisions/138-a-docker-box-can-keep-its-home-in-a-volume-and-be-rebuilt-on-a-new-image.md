@@ -117,7 +117,8 @@ box with a home volume cannot have (5). So:
   the marker and stopped again, and the result says so.
 - The backend checks that the configured image for the box's kind exists, so a
   missing image removes nothing. It then renames the old container to
-  `<name>-rebuilding`, makes a new one under the **same name**, from that image and the current settings
+  `<name>-rebuilding` and makes a new one under the **same name**, from that
+  image and the current settings
   (network, privileged, the two sandbox profiles, LXCFS), with the same cores,
   memory and GPU card. The box's ref is unchanged, so its record, its thread and
   its BB machine are untouched, and the box rejoins BB as the same machine: its
@@ -142,11 +143,17 @@ box with a home volume cannot have (5). So:
 - The home volume is mounted when the field is on, or when the old container
   had one, so turning the field off never hides a home.
 - The rebuild refuses, whatever `home-volume` says, when the old container has
-  no home volume and no volume labelled as the box's home exists. Its home is then in the
+  no home volume and no volume labelled as the box's home exists. Its home is
+  then in the
   container, and the rebuild removes the container. Mounting an empty volume
   would hide it, and mounting none would lose it. So a box that keeps its home
   in its container cannot be rebuilt until its home is in a volume (section
   7). Its error code is `home_in_container`.
+- A refusal, or a new container that cannot be made, leaves a running box
+  running on its old container. When the new container is made but
+  does not start, core makes the container again from the old image, starts it,
+  writes its marker and reports the error code `failed`, with the home as it
+  was. Real Docker showed that both were missing from the first version.
 - The step is safe to run again: when the container is already gone, it makes
   one from the box's record and the recorded GPU in the guest's data.
 
@@ -218,9 +225,12 @@ included.
   be rebuilt. A person who needs a snapshot of such a box has none yet.
 - `rebuild` is a new backend method that other backends may add. The core does
   not name Docker. A backend without it refuses with its name.
-- Not measured on a real Docker host: rootless ownership, a rebuild over SSH or
-  a BB machine, the nested Bubblewrap probe with a volume at `/home/box`.
-  Fakes cover the commands.
+- Measured on a real rootful Docker 29 host over SSH (see
+  [138-results](138-results.md)): the mount format, ownership, the nested
+  Bubblewrap probe with a volume at `/home/box`, a rebuild with the home and
+  marker kept, the fall back to the old image, each refusal, the move of a home
+  into a volume, and a kept and a deleted volume. Not measured: rootless
+  ownership, and a rebuild through a BB machine.
 
 ## Tests
 
