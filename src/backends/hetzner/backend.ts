@@ -693,7 +693,7 @@ export class HetznerBackend implements Backend {
     await this.#deleteHost(record, signal);
   }
 
-  async doctor(signal?: AbortSignal): Promise<DoctorReport> {
+  async doctor(signal?: AbortSignal, deadlineMs?: number): Promise<DoctorReport> {
     const checks: DoctorCheck[] = [];
     const notes = [`This install's ID is ${this.#context.installId}. Its servers carry the label bbbox-install=${this.#context.installId}.`];
     const push = (id: CheckId, name: string, status: DoctorCheck["status"], detail: string, fix: string | null = null) => checks.push({ id, name, status, detail, fix });
@@ -766,7 +766,7 @@ export class HetznerBackend implements Backend {
 
     for (const record of live.filter((each) => each.state === "ready")) {
       const part = await this.#partOf(record.hostId, signal).catch(() => null);
-      const report = part ? await part.docker.doctor(signal).catch((error: unknown) => error as Error) : new Error(`${PRODUCT} cannot reach it`);
+      const report = part ? await part.docker.doctor(signal, deadlineMs).catch((error: unknown) => error as Error) : new Error(`${PRODUCT} cannot reach it`);
       if (report instanceof Error) push(`hetzner.host.${record.serverName}`, `Docker on ${record.serverName}`, "fail", message(report), "Check the host's network, or let the sweep delete it.");
       else push(`hetzner.host.${record.serverName}`, `Docker on ${record.serverName}`, report.ok ? "ok" : "fail", report.summary, report.ok ? null : report.checks.find((each) => each.status === "fail")?.fix ?? null);
       const lines = report instanceof Error || !(await this.#context.storage.get(SNAPSHOTS_TAKEN_ON + record.hostId)) ? null : snapshotLinesOf(report.checks);

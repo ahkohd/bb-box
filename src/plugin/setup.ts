@@ -1784,7 +1784,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       const tested = configuration.liveRevision;
       const reports = await Promise.all(
         backends.on().map(async (backend) => {
-          const doctor = await boundedDoctor((bounded) => backend.doctor(bounded), DOCTOR_TIMEOUT_MS, signal);
+          const doctor = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), DOCTOR_TIMEOUT_MS, signal);
           const short = warmChecks(backends.warmShort(backend.id));
           const report = short.length ? { ...doctor, checks: [...doctor.checks, ...short] } : doctor;
           await configuration.recordDoctor(backend.id, report, tested);

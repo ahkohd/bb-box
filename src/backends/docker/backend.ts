@@ -17,7 +17,7 @@
 // - Every call that acts on a container inspects it first and acts only on
 //   one whose labels name this install and the box (018).
 
-import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, CODEX_SANDBOX_TIMEOUT_FIX, probeCodexSandboxBox, probeCodexSandboxOptional, probeCodexSandboxRequired, requireMatchingCodexSandbox, seccompFileBomProblem, spareSandboxSettingsCheck, throwIfSeccompBom, type CodexSandboxBudgets, type CodexSandboxProfiles, type CodexSandboxRequiredResult } from "./codex-sandbox.ts";
+import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, codexSandboxFix, isTimeoutAbort, probeCodexSandboxBox, probeCodexSandboxOptional, probeCodexSandboxRequired, requireMatchingCodexSandbox, seccompFileBomProblem, spareSandboxSettingsCheck, throwIfSeccompBom, type CodexSandboxProfiles, type CodexSandboxRequiredResult } from "./codex-sandbox.ts";
 import { DockerSnapshotEngine, type RestorableSnapshot } from "./snapshot-engine.ts";
 import { dockerOffer, FORK_HOLD_MISSING, isBoxContainerName, restoredName, SNAPSHOT_LABEL } from "./snapshots.ts";
 import { doctorDockerImageStorage } from "./image-storage.ts";
@@ -37,7 +37,7 @@ import {
   agentMessageOf,
   AudienceError,
   BackendError,
-  doctorDeadlineOf,
+  type ScheduleTimer,
   type AcquireHooks,
   type Backend,
   type BackendContext,
@@ -198,6 +198,18 @@ const GPU_FACT = "GPU";
 const GPU_CHECK_FACT = "GPU check";
 const CARDS_FACT = "Cards";
 const TITLE_WAIT_MS = 2_000;
+const SNAPSHOT_DOCTOR_BASE_CALLS = 4;
+const GPU_DOCTOR_CALLS = 2;
+const MIN_LATER_CHECK_MS = 500;
+const LATER_CHECK_MARGIN_MS = 500;
+const LATER_CHECKS_BUFFER_MS = 500;
+const SKIPPED_DOCTOR_TIME_LIMIT_DETAIL = "Skipped because doctor did not have enough time left before its time limit.";
+
+function medianMs(samples: readonly number[]): number {
+  if (!samples.length) return 0;
+  const sorted = [...samples].sort((a, b) => a - b);
+  return sorted[Math.floor((sorted.length - 1) / 2)]!;
+}
 
 export interface DockerBackendOptions {
   /** The docker CLI, instead of `docker` on the PATH. */
@@ -212,7 +224,7 @@ export interface DockerBackendOptions {
   /** The longest an acquire may take, instead of the kind's. */
   readonly readyTimeoutMs?: number;
   readonly now?: () => number;
-  readonly sandboxBudgets?: CodexSandboxBudgets;
+  readonly schedule?: ScheduleTimer;
   /** Runs setup/docker/build.sh with `args`, for tests; bash by default. Resolves with its exit code. */
   readonly script?: (script: string, args: readonly string[], env: NodeJS.ProcessEnv, onLine: (line: string) => void, signal: AbortSignal) => Promise<number | null>;
   readonly keepOffBecause?: string;
@@ -2157,10 +2169,13 @@ export class DockerBackend implements Backend {
     return { command, displays, access: null };
   }
 
-  async doctor(signal?: AbortSignal): Promise<DoctorReport> {
+  async doctor(signal?: AbortSignal, deadlineMs?: number): Promise<DoctorReport> {
     const doctorStartedAt = this.#now();
-    const doctorDeadlineMs = doctorDeadlineOf(signal) ?? (doctorStartedAt + 30_000);
+    const doctorDeadlineMs = deadlineMs ?? (doctorStartedAt + 30_000);
     const checks: DoctorCheck[] = [];
+    const dockerCallSamplesMs: number[] = [];
+    let dockerCallMs = 0;
+    let snapshotsNeededMs = MIN_LATER_CHECK_MS;
     let sandboxPending: { readonly index: number; readonly profiles: CodexSandboxProfiles; readonly required: CodexSandboxRequiredResult } | null = null;
     const notes: string[] = [`This install's ID is ${this.#context.installId}. Its containers carry the label ${LABELS.install}=${this.#context.installId}.`];
     const push = (id: CheckId, name: string, status: DoctorCheck["status"], detail: string, fix: string | null = null) =>
@@ -2289,7 +2304,9 @@ export class DockerBackend implements Backend {
         const kinds = serves.join(", ");
         const id = `image.${image}` as const;
         const name = `Image ${image}`;
+        const inspectStarted = this.#now();
         const result = await this.#cli.run(["image", "inspect", "--format", IMAGE_FORMAT, image], { timeoutMs: 30_000, signal });
+        dockerCallSamplesMs.push(Math.max(0, this.#now() - inspectStarted));
         if (result.exitCode !== 0) {
           push(id, name, "fail", `${info.name} has no image ${image}, which ${kinds} boxes run. ${PRODUCT} never pulls images.`, this.#buildFix("Build it with setup/docker/build.sh, or pull or load it on the Docker host."));
           continue;
@@ -2340,7 +2357,16 @@ export class DockerBackend implements Backend {
         }),
       );
 
+      const networkStarted = this.#now();
       const network = await this.#cli.run(["network", "inspect", "--format", "{{json .Labels}}", this.#config.network], { timeoutMs: 30_000, signal });
+      dockerCallSamplesMs.push(Math.max(0, this.#now() - networkStarted));
+      dockerCallMs = medianMs(dockerCallSamplesMs);
+      const ownContainers = state.containers.filter((container) => container.labels[LABELS.install] === this.#context.installId);
+      const hasOwnBox = ownContainers.some((container) => container.labels[LABELS.box]);
+      const snapshotDockerCalls = SNAPSHOT_DOCTOR_BASE_CALLS + (ownContainers.length ? 1 + ownContainers.length : 0) + (hasOwnBox ? 2 : 0);
+      const gpuNeededMs = this.#config.gpus ? Math.max(MIN_LATER_CHECK_MS, GPU_DOCTOR_CALLS * dockerCallMs + LATER_CHECK_MARGIN_MS) : 0;
+      snapshotsNeededMs = Math.max(MIN_LATER_CHECK_MS, snapshotDockerCalls * dockerCallMs + LATER_CHECK_MARGIN_MS);
+      const laterChecksReserveMs = gpuNeededMs + snapshotsNeededMs + LATER_CHECKS_BUFFER_MS;
       if (network.exitCode !== 0) {
         push("docker.network", `Network ${this.#config.network}`, "ok", `${PRODUCT} makes it with the first box.`);
       } else if (network.stdout.includes(`"${LABELS.backend}":"docker"`)) {
@@ -2389,8 +2415,10 @@ export class DockerBackend implements Backend {
             {
               installId: this.#context.installId,
               deadlineMs: doctorDeadlineMs,
+              dockerCallMs,
+              laterChecksReserveMs,
               now: () => this.#now(),
-              budgets: this.#options.sandboxBudgets,
+              schedule: this.#options.schedule,
             },
             signal,
           );
@@ -2399,7 +2427,7 @@ export class DockerBackend implements Backend {
               ...CODEX_SANDBOX_CHECK,
               "fail",
               required.details.join(" "),
-              required.timedOut ? CODEX_SANDBOX_TIMEOUT_FIX : CODEX_SANDBOX_FIX,
+              codexSandboxFix(required),
             );
           } else if (!required.passed.length) {
             skip(...CODEX_SANDBOX_CHECK);
@@ -2411,7 +2439,19 @@ export class DockerBackend implements Backend {
       }
 
       this.#checkOneBackend(push);
-      if (this.#config.gpus) await this.#checkCards(state, push, signal);
+      if (this.#config.gpus) {
+        if (isTimeoutAbort(signal) || doctorDeadlineMs - this.#now() < gpuNeededMs) {
+          push("docker.gpus", "GPUs", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+        } else {
+          try {
+            await this.#checkCards(state, push, signal);
+          } catch (error) {
+            if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+            if (isTimeoutAbort(signal)) push("docker.gpus", "GPUs", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+            else throw error;
+          }
+        }
+      }
 
       const room = this.#room(state, "linux", this.#context.kind("linux").defaultSize);
       push(
@@ -2454,10 +2494,22 @@ export class DockerBackend implements Backend {
     }
 
     if (checks.some((check) => check.id === "docker.daemon" && check.status === "ok")) {
-      try {
-        checks.push(...await this.#snapshots.doctor(signal, await this.#copies.volumesLeft()));
-      } catch (error) {
-        push("docker.snapshots", "Snapshots", "warn", message(error), "Check Docker's disk and try the doctor again.");
+      const skipSnapshots = () => {
+        push("docker.snapshots", "Snapshots", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+        push("docker.snapshot-leftovers", "Snapshot leftovers", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+        push("docker.kept-snapshots", "Kept snapshots", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+        push("docker.snapshot-layers", "Snapshot layers", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
+      };
+      if (isTimeoutAbort(signal) || doctorDeadlineMs - this.#now() < snapshotsNeededMs) {
+        skipSnapshots();
+      } else {
+        try {
+          checks.push(...await this.#snapshots.doctor(signal, await this.#copies.volumesLeft()));
+        } catch (error) {
+          if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+          if (isTimeoutAbort(signal)) skipSnapshots();
+          else push("docker.snapshots", "Snapshots", "warn", message(error), "Check Docker's disk and try the doctor again.");
+        }
       }
     }
 
@@ -2470,8 +2522,9 @@ export class DockerBackend implements Backend {
           installId: this.#context.installId,
           deadlineMs: doctorDeadlineMs,
           maxProbeMs: sandboxPending.required.maxProbeMs,
+          dockerCallMs,
           now: () => this.#now(),
-          budgets: this.#options.sandboxBudgets,
+          schedule: this.#options.schedule,
         },
         signal,
       );

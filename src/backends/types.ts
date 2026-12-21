@@ -697,14 +697,11 @@ export function agentMessageOf(error: unknown): string | null {
 export type IdentitySource = "eth" | "device" | "value";
 export type ForkArming = "network" | "boot";
 
-const DOCTOR_DEADLINES = new WeakMap<AbortSignal, number>();
+export type ScheduleTimer = (fn: () => void, delayMs: number) => () => void;
 
-export function setDoctorDeadline(signal: AbortSignal, deadlineMs: number): void {
-  DOCTOR_DEADLINES.set(signal, deadlineMs);
-}
-
-export function doctorDeadlineOf(signal?: AbortSignal): number | null {
-  return signal ? (DOCTOR_DEADLINES.get(signal) ?? null) : null;
+export interface DoctorClock {
+  readonly now: () => number;
+  readonly schedule?: ScheduleTimer;
 }
 
 export type SpareSettingsCheck =
@@ -942,7 +939,7 @@ export interface Backend {
    * image or template exists, the network is set up. Shown in the panel and
    * by the doctor command.
    */
-  doctor(signal?: AbortSignal): Promise<DoctorReport>;
+  doctor(signal?: AbortSignal, deadlineMs?: number): Promise<DoctorReport>;
 
   /**
    * Periodic upkeep, such as topping up a warm pool. Called by the sweep,

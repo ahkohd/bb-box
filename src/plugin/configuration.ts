@@ -5,7 +5,7 @@
 
 import { SHARED_BY_BACKENDS, layeredStorage, scopedStorage, type Backends } from "../backends/index.ts";
 import { kindInfo } from "../backends/kinds.ts";
-import { doctorDeadlineOf, setDoctorDeadline, type Arch, type BackendDriver, type BackendStorage, type MachineSize, type DoctorReport, type FieldDescriptor, type MachineNature, type BoxForm, type GuestOs, type Price, type WarmShortfall } from "../backends/types.ts";
+import { type Arch, type BackendDriver, type BackendStorage, type DoctorClock, type MachineSize, type DoctorReport, type FieldDescriptor, type MachineNature, type BoxForm, type GuestOs, type Price, type WarmShortfall } from "../backends/types.ts";
 import type { BoxRecord } from "../core/boxes.ts";
 import type { DevicePlatform } from "../core/device.ts";
 import {
@@ -218,24 +218,41 @@ function failedReport(detail: string): DoctorReport {
   return { ok: false, summary: "The checks did not finish.", checks: [{ id: "doctor", name: "Checks", status: "fail", detail, fix: null }], notes: [] };
 }
 
-/** Runs a doctor for at most `ms`, aborting it then. A doctor that ignores the abort is not waited for. */
-export async function boundedDoctor(run: (signal: AbortSignal) => Promise<DoctorReport>, ms: number, outer?: AbortSignal): Promise<DoctorReport> {
-  const timeout = AbortSignal.timeout(ms);
-  const signal = outer ? AbortSignal.any([outer, timeout]) : timeout;
-  setDoctorDeadline(signal, Math.min(Date.now() + ms, doctorDeadlineOf(outer) ?? Infinity));
-  let timer: ReturnType<typeof setTimeout> | undefined;
+function timeoutError(): Error {
+  return new DOMException("The operation was aborted due to timeout", "TimeoutError");
+}
+
+function defaultSchedule(fn: () => void, delayMs: number): () => void {
+  const timer = setTimeout(fn, delayMs);
+  return () => clearTimeout(timer);
+}
+
+export async function boundedDoctor(
+  run: (signal: AbortSignal, deadlineMs: number) => Promise<DoctorReport>,
+  ms: number,
+  outer?: AbortSignal,
+  clock?: DoctorClock,
+): Promise<DoctorReport> {
+  const now = clock?.now ?? Date.now;
+  const schedule = clock?.schedule ?? defaultSchedule;
+  const deadlineMs = now() + ms;
+  const timeoutController = new AbortController();
+  const cancelAbort = schedule(() => timeoutController.abort(timeoutError()), ms);
+  const signal = outer ? AbortSignal.any([outer, timeoutController.signal]) : timeoutController.signal;
+  let cancelLate: (() => void) | undefined;
   const late = new Promise<DoctorReport>((resolve) => {
-    timer = setTimeout(() => resolve(failedReport(`The checks took longer than ${Math.round(ms / 1000)} s.`)), ms + 1_000);
+    cancelLate = schedule(() => resolve(failedReport(`The checks took longer than ${Math.round(ms / 1000)} s.`)), ms + 1_000);
   });
   try {
     return await Promise.race([
-      run(signal).catch((error) =>
-        failedReport(timeout.aborted ? `The checks took longer than ${Math.round(ms / 1000)} s.` : error instanceof Error ? error.message : String(error)),
+      run(signal, deadlineMs).catch((error) =>
+        failedReport(timeoutController.signal.aborted ? `The checks took longer than ${Math.round(ms / 1000)} s.` : error instanceof Error ? error.message : String(error)),
       ),
       late,
     ]);
   } finally {
-    clearTimeout(timer);
+    cancelAbort();
+    cancelLate?.();
   }
 }
 
@@ -494,7 +511,7 @@ export class Configuration {
     try {
       backend = driver.create(config, { ...this.#deps.backends.context(id, storage, sharedStorage), warm: () => 0 });
       const built = backend;
-      return await boundedDoctor((bounded) => built.doctor(bounded), this.#deps.testTimeoutMs ?? TEST_TIMEOUT_MS, signal);
+      return await boundedDoctor((bounded, deadlineMs) => built.doctor(bounded, deadlineMs), this.#deps.testTimeoutMs ?? TEST_TIMEOUT_MS, signal);
     } catch (error) {
       return failedReport(error instanceof Error ? error.message : String(error));
     } finally {

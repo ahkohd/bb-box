@@ -258,12 +258,14 @@ reachable only with `docker cp`. An interrupted acquire reuses a container only 
 recorded security options match the requested AppArmor name and seccomp
 JSON (ignoring whitespace between tokens). BB Box applies the same
 comparison before claiming a spare, including a project's image spare.
-It replaces incompatible or unverifiable spares, and keeps spares when
-the Docker daemon is temporarily unreachable so an outage does not drop
-them. Selecting an enrolled spare directly from BB's machine picker
-keeps its existing container policy; acquiring a box through BB Box
-checks the policy before claiming a spare. BB Box cannot compare the
-contents of the loaded AppArmor policy.
+Saving a new sandbox policy starts upkeep to replace incompatible or
+unverifiable spares, and acquiring a box through BB Box checks the
+policy at once and skips outdated spares before upkeep finishes.
+Upkeep keeps spares when the Docker daemon is temporarily unreachable
+so an outage does not drop them. Picking an enrolled spare directly in
+BB's machine picker before upkeep replaces it keeps its old container
+policy. BB Box cannot compare the contents of the loaded AppArmor
+policy.
 
 The required probe checks AppArmor enforcement, seccomp filter mode, and
 Bubblewrap with user, IPC, PID and network namespaces and a read-only
