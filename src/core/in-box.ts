@@ -390,10 +390,14 @@ function windowsAccessFileCheck(digest: string): string {
   return `if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $HOME ${file})).Hash.ToLowerInvariant() -ne '${digest}') { exit 1 }`;
 }
 
+function unixAccessFileCheck(os: "linux" | "macos", digest: string): string {
+  const sum = os === "macos" ? "shasum -a 256" : "sha256sum";
+  return `[ "$(${sum} < "$HOME/${envFile(os)}" | cut -d' ' -f1)" = ${digest} ]`;
+}
+
 export function accessFileRewrite(os: GuestOs, env: string): string {
   const digest = createHash("sha256").update(env).digest("hex");
-
-  const check = os === "windows" ? windowsAccessFileCheck(digest) : `[ "$(sha256sum < "$HOME/${envFile(os)}" | cut -d' ' -f1)" = ${digest} ]`;
+  const check = os === "windows" ? windowsAccessFileCheck(digest) : unixAccessFileCheck(os, digest);
   return command(os, check, { env });
 }
 
@@ -514,23 +518,41 @@ unset -f bb_box_access
 `;
 }
 
+function validNames(record: Readonly<Record<string, string>> | undefined): string[] {
+  return Object.keys(record ?? {})
+    .filter((name) => NAME.test(name))
+    .sort();
+}
+
 /**
  * The file that sets `variables` for commands in the box, and takes the
  * thread's access. Names that are not valid shell names are left out. On Linux, package installs ask nothing, since nobody could
  * answer; a variable of the thread's own can say otherwise.
  */
-export function envScript(os: GuestOs, variables: Readonly<Record<string, string>>, access?: Access): string {
-  const names = Object.keys(variables)
-    .filter((name) => NAME.test(name))
-    .sort();
+export function envScript(
+  os: GuestOs,
+  variables: Readonly<Record<string, string>>,
+  access?: Access,
+  fallbacks?: Readonly<Record<string, string>>,
+): string {
+  const names = validNames(variables);
+  const explicit = new Set(names);
+  const fallbackNames = validNames(fallbacks).filter((name) => !explicit.has(name));
   if (os === "windows") {
-    const own = names.map((name) => `$env:${name} = ${ps(variables[name]!)}`).join("\r\n") + "\r\n";
-    return own + (access ? windowsAccessLoader(accessNames(access), access.parent) : "");
+    const lines = [
+      ...names.map((name) => `$env:${name} = ${ps(variables[name]!)}`),
+      ...fallbackNames.map((name) => `if (-not $env:${name}) { $env:${name} = ${ps(fallbacks![name]!)} }`),
+    ];
+    return `${lines.join("\r\n")}\r\n${access ? windowsAccessLoader(accessNames(access), access.parent) : ""}`;
   }
   const header = "# Written by bb-box: the thread's environment for commands in this box.\n";
   const defaults = os === "linux" ? "export DEBIAN_FRONTEND=noninteractive\n" : "";
+  const lines = [
+    ...names.map((name) => `export ${name}=${sh(variables[name]!)}`),
+    ...fallbackNames.map((name) => `if [ -z "\${${name}:-}" ]; then export ${name}=${sh(fallbacks![name]!)}; fi`),
+  ];
   const loader = !access ? "" : os === "macos" ? macAccessLoader(access) : accessLoader(access);
-  return header + defaults + names.map((name) => `export ${name}=${sh(variables[name]!)}`).join("\n") + "\n" + loader;
+  return header + defaults + lines.join("\n") + "\n" + loader;
 }
 
 /** Sources the env file, unless the shell's command loads it (#100). */
