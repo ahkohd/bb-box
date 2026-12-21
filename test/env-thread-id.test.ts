@@ -1,7 +1,7 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Boxes, OPERATOR, SPARES, type BoxRecord } from "../src/core/boxes.ts";
@@ -245,19 +245,19 @@ test("a box_run whose env file write fails while the command exits 0 does not re
     return null;
   });
   const userMachine = await settled(world.boxes, await world.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "work-1" }));
-  const configDir = join(world.root, "fake", userMachine.guest!.ref, ".config", "bb-box");
+  const dotConfig = join(world.root, "fake", userMachine.guest!.ref, ".config");
+  const configDir = join(dotConfig, "bb-box");
   const envPath = join(configDir, "env");
+  mkdirSync(dotConfig, { recursive: true });
+  writeFileSync(configDir, "blocks mkdir -p even as root");
+
+  const { result } = await world.boxes.run(OPERATOR, userMachine.name, "true");
+  assert.equal(result.exitCode, 0);
+  assert.equal(readFileSync(configDir, "utf8"), "blocks mkdir -p even as root");
+
+  rmSync(configDir);
   mkdirSync(configDir, { recursive: true });
   writeFileSync(envPath, `export BB_BOX_ID='${userMachine.id}'\nexport BB_THREAD_ID='${OPERATOR}'\n`, { mode: 0o600 });
-
-  chmodSync(configDir, 0o500);
-  try {
-    const { result } = await world.boxes.run(OPERATOR, userMachine.name, "true");
-    assert.equal(result.exitCode, 0);
-  } finally {
-    chmodSync(configDir, 0o700);
-  }
-  assert.match(readFileSync(envPath, "utf8"), /export BB_THREAD_ID='operator'/);
 
   accessCalls.length = 0;
   await world.boxes.sweep();
