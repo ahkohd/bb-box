@@ -645,7 +645,9 @@ export function accessCheck(os: GuestOs, access: Access): string | null {
  */
 export function driverCommand(os: GuestOs, socket: string): string {
   const home = socket.startsWith("~/") ? socket.slice(2) : null;
-  return os === "windows"
-    ? `& cua-driver mcp --socket ${home === null ? ps(socket) : `(Join-Path $HOME ${ps(home)})`}`
-    : `exec cua-driver mcp --socket ${home === null ? sh(socket) : `"$HOME"/${sh(home)}`}`;
+  if (os === "windows") {
+    return `& cua-driver mcp --socket ${home === null ? ps(socket) : `(Join-Path $HOME ${ps(home)})`}`;
+  }
+  const binary = os === "macos" ? "/usr/local/bin/cua-driver" : "cua-driver";
+  return `exec ${binary} mcp --socket ${home === null ? sh(socket) : `"$HOME"/${sh(home)}`}`;
 }

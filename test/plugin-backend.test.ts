@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MAC_TAILSCALE, linuxTailscaleScript, macCuaScript, macDesktopScript } from "../src/backends/mac-guest.ts";
+import { MAC_TAILSCALE, MAC_ZSHENV_MARKER, linuxTailscaleScript, macCuaScript, macDesktopScript, macZshenvScript } from "../src/backends/mac-guest.ts";
 import {
   PLUGIN_GONE_REASON,
   PLUGIN_SSH_CONNECT_TIMEOUT_SECONDS,
@@ -30,7 +30,7 @@ import { Backends } from "../src/backends/index.ts";
 import { checkDocument, emptyDocument, generalConfig } from "../src/core/document.ts";
 import { kindSizes } from "../src/core/sizes.ts";
 import { Tailnet, isInstallDevice } from "../src/core/tailnet.ts";
-import { seenByAgent } from "../src/plugin/tools.ts";
+import { grantsText, seenByAgent } from "../src/plugin/tools.ts";
 import { boxDetail, boxLine, kindViews, startingWords } from "../src/plugin/views.ts";
 import { Ssh } from "../src/transports/ssh.ts";
 import { FAKE_HOST_KEY, FAKE_JUMP_HOST_KEY, FakePluginProvider, fakeCertLine } from "./fake-plugin-provider.ts";
@@ -455,6 +455,45 @@ test("macOS desktop with grants none skips TCC writes, keeps desktop working, an
 
   const grants = await backend.grants(guest);
   assert.equal(grants?.blockedBy, "provider-disabled");
+});
+
+test("plugin macOS desktop installs login-PATH .zshenv lines idempotently and preserves existing hooks", async () => {
+  const provider = new FakePluginProvider({ describe: { grants: "none" } });
+  const { ssh, backend } = setup({
+    provider,
+    desktopScript: "cat >/dev/null; echo desktop-ok",
+    cuaScript: "echo cua-ok",
+  });
+  const guest = await backend.acquire(box("mz1", "macos-desktop", { cores: 4, memoryMiB: 8192, diskGiB: null }), null, acquireHooks().hooks, new AbortController().signal);
+  const home = ssh.home(guest.address!);
+  const zshenvPath = join(home, ".zshenv");
+  assert.ok(existsSync(zshenvPath));
+  const content = readFileSync(zshenvPath, "utf8");
+  assert.ok(content.includes(MAC_ZSHENV_MARKER));
+  assert.ok(content.includes("/opt/homebrew/bin"));
+  assert.ok(content.includes("/usr/local/bin"));
+  assert.ok(content.includes("path_helper"));
+
+  const preExisting = '[ ! -f "$HOME/.config/bb-box/env" ] || . "$HOME/.config/bb-box/env"\n';
+  writeFileSync(zshenvPath, preExisting);
+  const transports = await backend.transports(guest, "macos-desktop");
+  assert.equal((await transports.command!.run(macZshenvScript())).exitCode, 0);
+  assert.equal((await transports.command!.run(macZshenvScript())).exitCode, 0);
+  const updated = readFileSync(zshenvPath, "utf8");
+  assert.ok(updated.startsWith(preExisting));
+  assert.equal(updated.split(MAC_ZSHENV_MARKER).length - 1, 1);
+});
+
+test("plugin macOS grants with missing signing identity is reported by box_status", async () => {
+  const provider = new FakePluginProvider({ describe: { grants: "tcc" } });
+  const { ssh, backend } = setup({ provider });
+  const guest = await backend.acquire(box("ms1", "macos-desktop", { cores: 4, memoryMiB: 8192, diskGiB: null }), null, acquireHooks().hooks, new AbortController().signal);
+  const flagsDir = join(ssh.home(guest.address!), ".bb-box-state", "flags");
+  mkdirSync(flagsDir, { recursive: true });
+  writeFileSync(join(flagsDir, "no-signing"), "");
+  const read = await backend.grants(guest);
+  assert.equal(read?.signingIdentity, false);
+  assert.match(grantsText(read!), /Signing identity: missing, so codesign -s "bb-box local code signing" fails in this box/);
 });
 
 test("macOS desktop with grants tcc runs Mac helper ready and allows grants", async () => {

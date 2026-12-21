@@ -21,6 +21,7 @@ import {
   linuxTailscaleScript,
   prepareMacComputerUse,
   prepareMacDesktop,
+  prepareMacZshenv,
 } from "../mac-guest.ts";
 import { MAC_VIDEO, macStreamCommand } from "../mac-stream.ts";
 import { MacVmHelper, macVmHelperCommand } from "../mac-vm-helper.ts";
@@ -98,6 +99,7 @@ const UPKEEP_RETRY_DELAY_MS = 30_000;
 const STALE_DEVICE_MS = 15 * 60_000;
 const MIN_EXTEND_LEAD_MS = 10_000;
 const DEFAULT_MIN_UPKEEP_DELAY_MS = 1_000;
+const DEFAULT_MAC_HELPER_READY_TIMEOUT_MS = 60_000;
 const MIB_PER_GIB = 1024;
 const SSH_COMMAND: CommandCapability = { transport: "ssh", shell: "sh", admin: true, inDesktopSession: false, streaming: true };
 
@@ -163,6 +165,7 @@ export interface PluginBackendOptions {
   readonly minUpkeepDelayMs?: number;
   readonly schedule?: (fn: () => void, ms: number) => { clear(): void };
   readonly streamSource?: string;
+  readonly zshenvScript?: string;
   readonly desktopScript?: string;
   readonly cuaScript?: string;
   readonly linuxTailscaleScript?: string;
@@ -889,6 +892,12 @@ export class PluginBackend implements Backend {
       await this.#syncJumpTofu();
 
       if (offer.kind === "macos" || offer.kind === "macos-desktop") {
+        await step("shell", () =>
+          prepareMacZshenv(command, `${this.label} machine ${readyMachine.ref}`, {
+            ...(this.#options.zshenvScript !== undefined ? { zshenvScript: this.#options.zshenvScript } : {}),
+            signal,
+          }),
+        );
         if (described.grants === "tcc") {
           await step("grants", () => this.#readyMacGrants(command, readyMachine.ref, signal));
         }
@@ -1721,7 +1730,7 @@ export class PluginBackend implements Backend {
   #helper(): MacVmHelper {
     this.#macHelper ??= new MacVmHelper(
       this.#options.macHelper ?? macVmHelperCommand(),
-      this.#options.macHelperReadyTimeoutMs ? { readyMs: this.#options.macHelperReadyTimeoutMs } : {},
+      { readyMs: this.#options.macHelperReadyTimeoutMs ?? DEFAULT_MAC_HELPER_READY_TIMEOUT_MS },
     );
     return this.#macHelper;
   }

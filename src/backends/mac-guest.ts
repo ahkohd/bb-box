@@ -1,10 +1,45 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { joinScript, leaveScript, type Tailnet } from "../core/tailnet.ts";
+import { quote } from "../transports/process.ts";
 import type { CommandTransport } from "../transports/types.ts";
 import { MAC_STREAM } from "./mac-stream.ts";
+import { setupDir } from "./setup-dir.ts";
 import { CUA_SHA256, CUA_VERSION } from "./tart/backend.ts";
 import { qemuVideoSource } from "./tart/qemu-video.ts";
 
 export const MAC_CUA_SOCKET = "~/Library/Caches/cua-driver/cua-driver.sock";
+export const MAC_ZSHENV_MARKER = "# Added by bb-box: the login PATH, Homebrew and Node for SSH commands, which skip ~/.zprofile.";
+
+export function macZshenvContent(): string {
+  return readFileSync(join(setupDir(), "ssh-pool", "mac-home", ".zshenv"), "utf8");
+}
+
+export function macZshenvScript(zshenv: string = macZshenvContent()): string {
+  return [
+    "set -eu",
+    'f="$HOME/.zshenv"',
+    `if ! grep -qsxF ${quote(MAC_ZSHENV_MARKER)} "$f" 2>/dev/null; then`,
+    `  { [ ! -s "$f" ] || { cat "$f"; printf '\\n'; }; printf '%s\\n' ${quote(zshenv.trimEnd())}; } > "$f.bb-box"`,
+    '  mv -f "$f.bb-box" "$f"',
+    '  chmod 644 "$f"',
+    "fi",
+  ].join("\n");
+}
+
+export async function prepareMacZshenv(
+  command: Pick<CommandTransport, "run">,
+  machineLabel: string,
+  options: { readonly zshenvScript?: string; readonly signal?: AbortSignal } = {},
+): Promise<void> {
+  const prepared = await command.run(options.zshenvScript ?? macZshenvScript(), {
+    timeoutMs: 30_000,
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  if (prepared.exitCode !== 0) {
+    throw new Error(`${machineLabel} did not get ~/.zshenv ready: ${prepared.stderr.trim().slice(-300) || `exit ${prepared.exitCode}`}`);
+  }
+}
 
 const MAC_DESKTOP_BASE_CLIENTS = ["/usr/bin/osascript", MAC_STREAM] as const;
 const MAC_SCREEN_CAPTURE_BASE_CLIENTS = [MAC_STREAM, "com.trycua.driver"] as const;
