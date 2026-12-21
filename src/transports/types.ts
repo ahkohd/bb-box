@@ -214,10 +214,12 @@ export interface SshCertificate {
   readonly until: number;
 }
 
+/** How to reach a box over SSH, for bb-box and for the thread's own machine. */
 export interface SshAccess {
   readonly host: string;
   readonly port: number;
   readonly user: string;
+  /** known_hosts lines. Pinned for a real machine; empty for a fresh virtual guest, whose first key is accepted. */
   readonly hostKeys: readonly string[];
   readonly hostAuthorities?: readonly string[];
   readonly hostKeyChecking?: "yes" | "accept-new" | "no";
@@ -226,6 +228,7 @@ export interface SshAccess {
   readonly certificate?: SshCertificate;
   readonly publicKeyOnly?: boolean;
   readonly connectTimeoutSeconds?: number;
+  /** A host to go through, such as a bastion or the Mac that runs a VM. */
   readonly jump?: SshAccess;
 }
 

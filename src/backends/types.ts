@@ -738,6 +738,7 @@ export interface Backend {
    */
   readonly hostOs?: GuestOs | null;
   readonly nature: MachineNature;
+  /** Real backends: what a release restores, the box user's home or the whole machine. */
   readonly restores?: "home" | "machine";
   readonly goneReason?: string;
 
@@ -1460,19 +1461,39 @@ export interface PluginRpcAccess {
 }
 
 export interface BackendContext {
+  /** The backend's ID: its type, or "<type>:<name>" for another of the type (029). */
   readonly id: string;
+  /** Scoped to this backend. */
   readonly storage: BackendStorage;
   readonly sharedStorage?: BackendStorage;
   shared?<T>(key: string, create: () => T): T;
   dockerDaemonsReached?(signal?: AbortSignal): Promise<readonly DockerDaemonReached[] | null>;
+  /**
+   * This bb-box install's ID (018). A backend records it on every guest from
+   * its first write, warm and part-made guests too, and acts only on guests
+   * that carry it.
+   */
   readonly installId: string;
+  /**
+   * Ready guests to keep for a kind: the configuration's count, or 0 while
+   * the backend or the kind is off. Read it each time it is needed: a switch
+   * or a count changes it without the backend being built again.
+   */
   warm(kind: string): number;
+  /** Whether a host takes new boxes. Read each time, like `warm`. */
   hostOn(name: string): boolean;
   on?(): boolean;
+  /** What the configuration says now about a kind here. Read each time, like `warm`. */
   kind(id: string): KindSettings;
+  /**
+   * Whether bb-box makes new boxes BB machines, as the configuration says
+   * now, so a warm guest can be readied for that before its claim. Read each
+   * time, like `warm`. Absent where there is no BB.
+   */
   enrols?(): boolean;
   tailnet?(): Tailnet | null;
   bbUrl?(): string | null;
+  /** BB machines bb-box reaches through BB (042). Absent where there is no BB, as in the conformance run. */
   readonly machines?: MachineAccess;
   readonly plugins?: PluginRpcAccess;
   /** What the doctor judges images by (049). Absent where bb-box cannot tell, as in the conformance run. */

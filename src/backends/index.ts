@@ -291,8 +291,10 @@ export class Backends {
     kindsChanged?(): void;
     guestEnding?(boxId: string, threadId: string, endsAt: number): void;
     drivers?: readonly BackendDriver<any>[];
+    /** BB machines backends reach through bb-box (042). */
     machines?: MachineAccess;
     plugins?: PluginRpcAccess;
+    /** What the doctor judges images by (049). */
     images?: ImageFacts;
     tailnetFetch?: TailnetFetch;
     bbUrl?: () => string | null;

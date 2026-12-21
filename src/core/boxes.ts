@@ -1188,10 +1188,12 @@ const OUTSIDE_CHAIN = true;
 
 const POWER_READ = true;
 
+/** What a guest's power says about a box that is settled, or moving when `moving`: the change, empty for none. */
 function observed(current: BoxRecord, power: PowerState | null, moving = false, goneReason?: string): Partial<BoxRecord> {
   const settled = current.state === "ready" || current.state === "stopped" || current.state === "gone";
   if (!settled && !(moving && leftMoving(current))) return {};
   if (power === null) return { state: "gone", error: goneReason ?? `The guest was deleted outside ${PRODUCT}.` };
+  // The provider cannot tell, for example a machine that does not answer: keep what we know.
   if (power === "unknown") return {};
   const state = power === "running" ? "ready" : "stopped";
   return current.state === state ? {} : { state, error: null };

@@ -154,12 +154,17 @@ export function certificateNeedsRenewal(issuedAt: number, until: number, now: nu
 }
 
 export interface SshOptions {
+  /** Path to the private key file, mode 0600. */
   readonly keyPath: string;
+  /** A known_hosts file with every pinned key, needed when an access has host keys. */
   readonly knownHostsPath?: string | null;
   readonly certificatePath?: string | null;
   readonly binary?: string;
+  /** A directory for shared connections' sockets. Without it, every command dials. */
   readonly shareDir?: string | null;
+  /** How long a shared connection stays open with nothing using it. */
   readonly shareIdleMs?: number;
+  /** After a command's connection is lost, how long the box has to answer again before it counts as unreachable. */
   readonly lostWaitMs?: number;
   readonly loginBackoff?: LoginBackoff;
   readonly onConnected?: (access: SshAccess) => void;
@@ -238,6 +243,7 @@ export class Ssh {
     return this.#options.lostWaitMs ?? LOST_WAIT_MS;
   }
 
+  /** Options for every dial to `access`, including the jump host. */
   options(access: SshAccess): string[] {
     const known = access.knownHostsPath ?? this.#options.knownHostsPath;
     const hasHostAuthorities = (access.hostAuthorities?.length ?? 0) > 0;
@@ -289,6 +295,7 @@ export class Ssh {
       "-o", "GlobalKnownHostsFile=/dev/null",
       "-o", "LogLevel=ERROR",
       "-o", "ServerAliveInterval=5",
+      // A link that stalls for up to half a minute keeps its commands (#707).
       "-o", "ServerAliveCountMax=6",
       ...jump,
     ];
@@ -517,6 +524,7 @@ export class Ssh {
     await Promise.all(all.map((shared) => this.#end(shared)));
   }
 
+  /** Runs `task` with a place on the box's shared connection, when there is one. */
   async #leased<T>(
     access: SshAccess,
     options: { timeoutMs?: number; signal?: AbortSignal },
@@ -875,6 +883,11 @@ export class SshTransport implements CommandTransport {
     if (!(await this.#answersAgain(signal))) throw this.#unreachable();
   }
 
+  /**
+   * Whether the box answers a probe within the Ssh's lost wait, probing
+   * every few seconds: a link that stalled answers again soon, and a box
+   * that is gone does not.
+   */
   async #answersAgain(signal?: AbortSignal): Promise<boolean> {
     const until = Date.now() + this.#ssh.lostWaitMs;
     for (;;) {
