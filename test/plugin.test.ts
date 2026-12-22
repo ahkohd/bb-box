@@ -193,6 +193,7 @@ async function start(
     hostCalls: [] as { method: string; hostId: string; input: unknown }[],
     /** Answers a call of BB Box's host entry, as its worker on the machine would. */
     hostEntry: null as ((method: string, hostId: string, input: unknown) => unknown) | null,
+    systemConfig: null as unknown,
   };
   const terminalStarted = new Map<string, () => boolean>();
   const terminal = (id: string) => {
@@ -262,6 +263,11 @@ async function start(
         },
       },
       system: {
+        config: async () =>
+          (world.systemConfig ?? {
+            generalSettings: {},
+            serverAccess: { defaultProviderId: "bb-connect", providers: [] },
+          }) as never,
         machineEnvironment: async () => {
           world.names.push("system");
           return { builtInGit: { status: world.git, statusMessage: "" }, variables: variables(world.machineVariables) };
@@ -1878,9 +1884,190 @@ test("a box BB could not add as a machine says why, after BB removes the machine
   world.hosts.delete(hostId);
   await app.enrolment.forgetHost(host.id);
 
-  const reason = `Enrolling box ${box.name} failed: Sign in to your bb account to use bb connect`;
-  assert.match(text(await acquired), /BB machine: enrolment failed: .*Sign in to your bb account to use bb connect/);
-  assert.deepEqual((await app.boxes.find(box.id))?.enrol, { state: "failed", hostId: null, error: reason });
+  const reason = `Enrolling box ${box.name} failed: Sign in to your bb account to use bb connect. A box can enrol through a bb account, a machine access URL, or BB Box's tailnet.`;
+  const agentReason = "This BB has no bb account, no machine access URL and no BB Box tailnet.";
+  assert.match(text(await acquired), new RegExp(`BB machine: enrolment failed: ${agentReason.replace(".", "\\.")}`));
+  assert.doesNotMatch(text(await acquired), /Sign in to your bb account/);
+  assert.deepEqual((await app.boxes.find(box.id))?.enrol, { state: "failed", hostId: null, error: reason, agentError: agentReason });
+});
+
+test("enrolment failure names all three routes for people and only the routes this BB has for agents", async (t) => {
+  const { harness, app, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  world.bootstrapError = "Sign in to your bb account to use bb connect";
+  world.systemConfig = {
+    generalSettings: { machineServerUrl: "http://192.0.2.10:3000" },
+    serverAccess: {
+      effectiveUrl: "http://192.0.2.10:3000",
+      urlSource: "setting",
+      localNetwork: { bindHost: "127.0.0.1", addresses: [], listenerError: null },
+      providers: [
+        {
+          id: "connect",
+          displayName: "bb connect",
+          description: "Use a private getbb.app address.",
+          pluginId: "connect",
+          routeKind: "relay",
+          availability: { status: "setup-required", message: "Sign in to your bb account to use bb connect" },
+          urls: [],
+        },
+        {
+          id: "direct",
+          displayName: "Manual",
+          description: "Use your own domain or network address.",
+          pluginId: null,
+          routeKind: "custom",
+          availability: { status: "available", serverUrl: "http://192.0.2.10:3000" },
+          urls: ["http://192.0.2.10:3000"],
+        },
+      ],
+    },
+  };
+
+  const acquired = await tool("box_acquire", { kind: "linux" });
+  const box = (await app.boxes.list(THREAD))[0]!;
+  assert.match(box.enrol.error ?? "", /bb account/);
+  assert.match(box.enrol.error ?? "", /machine access URL/);
+  assert.match(box.enrol.error ?? "", /BB Box's tailnet/);
+  assert.match(text(acquired), /BB machine: enrolment failed: This BB has a machine access URL, and no bb account or BB Box tailnet\./);
+  const status = await tool("box_status", { box: box.name });
+  assert.match(text(status), /BB machine: enrolment failed: This BB has a machine access URL, and no bb account or BB Box tailnet\./);
+  const threadRefusal = await tool("box_thread", { box: box.name, prompt: "say hi" });
+  assert.equal(isError(threadRefusal), true);
+  assert.match(text(threadRefusal), /its enrolment as a BB machine failed: This BB has a machine access URL, and no bb account or BB Box tailnet\./);
+  assert.doesNotMatch(text(threadRefusal), /Sign in to your bb account/);
+  assert.doesNotMatch(text(threadRefusal), /A box can enrol through/);
+
+  world.systemConfig = {
+    generalSettings: { machineServerUrl: null },
+    serverAccess: {
+      effectiveUrl: null,
+      urlSource: null,
+      localNetwork: { bindHost: "127.0.0.1", addresses: [], listenerError: null },
+      providers: [
+        {
+          id: "connect",
+          displayName: "bb connect",
+          description: "Use a private getbb.app address.",
+          pluginId: "connect",
+          routeKind: "relay",
+          availability: { status: "available", serverUrl: "https://example.getbb.app" },
+          urls: ["https://example.getbb.app"],
+        },
+      ],
+    },
+  };
+  const connectAcquired = await tool("box_acquire", { kind: "linux" });
+  assert.match(text(connectAcquired), /BB machine: enrolment failed: This BB has a bb account, and no machine access URL or BB Box tailnet\./);
+
+  world.systemConfig = {
+    generalSettings: { machineServerUrl: null },
+    serverAccess: {
+      effectiveUrl: "https://bb.example.com",
+      urlSource: "BB_EXTERNAL_URL",
+      localNetwork: { bindHost: "127.0.0.1", addresses: [], listenerError: null },
+      providers: [
+        {
+          id: "connect",
+          displayName: "bb connect",
+          description: "Use a private getbb.app address.",
+          pluginId: "connect",
+          routeKind: "relay",
+          availability: { status: "setup-required", message: "Sign in to your bb account to use bb connect" },
+          urls: [],
+        },
+      ],
+    },
+  };
+  const envUrlAcquired = await tool("box_acquire", { kind: "linux" });
+  assert.match(text(envUrlAcquired), /BB machine: enrolment failed: This BB has a machine access URL, and no bb account or BB Box tailnet\./);
+});
+
+test("enrolment failure reads BB 0.45 to 0.50 system.config shapes", async (t) => {
+  const { harness, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  world.bootstrapError = "Sign in to your bb account to use bb connect";
+
+  world.systemConfig = {
+    generalSettings: { defaultMachineAccess: "direct", machineServerUrl: "http://192.0.2.10:3000" },
+    serverAccess: {
+      defaultProviderId: "connect",
+      effectiveUrl: "http://192.0.2.10:3000",
+      urlSource: "setting",
+      providers: [
+        {
+          id: "connect",
+          displayName: "bb connect",
+          description: "Use a private getbb.app address.",
+          pluginId: "connect",
+          availability: { status: "setup-required", message: "Sign in to your bb account to use bb connect" },
+        },
+        {
+          id: "direct",
+          displayName: "Manual",
+          description: "Use your own domain or network address.",
+          pluginId: null,
+          availability: null,
+        },
+      ],
+    },
+  };
+  const directAcquired = await tool("box_acquire", { kind: "linux" });
+  assert.match(text(directAcquired), /BB machine: enrolment failed: This BB has a machine access URL, and no bb account or BB Box tailnet\./);
+
+  world.systemConfig = {
+    generalSettings: { defaultMachineAccess: null, machineServerUrl: null },
+    serverAccess: {
+      defaultProviderId: "connect",
+      effectiveUrl: null,
+      urlSource: null,
+      providers: [
+        {
+          id: "connect",
+          displayName: "bb connect",
+          description: "Use a private getbb.app address.",
+          pluginId: "connect",
+          availability: { status: "available", serverUrl: "https://example.getbb.app" },
+        },
+        {
+          id: "direct",
+          displayName: "Manual",
+          description: "Use your own domain or network address.",
+          pluginId: null,
+          availability: null,
+        },
+      ],
+    },
+  };
+  const connectAcquired = await tool("box_acquire", { kind: "linux" });
+  assert.match(text(connectAcquired), /BB machine: enrolment failed: This BB has a bb account, and no machine access URL or BB Box tailnet\./);
+
+  world.systemConfig = {
+    generalSettings: { defaultMachineAccess: "direct", machineServerUrl: null },
+    serverAccess: {
+      defaultProviderId: "direct",
+      effectiveUrl: null,
+      urlSource: null,
+      providers: [
+        {
+          id: "connect",
+          displayName: "bb connect",
+          description: "Use a private getbb.app address.",
+          pluginId: "connect",
+          availability: { status: "setup-required", message: "Sign in to your bb account to use bb connect" },
+        },
+        {
+          id: "direct",
+          displayName: "Manual",
+          description: "Use your own domain or network address.",
+          pluginId: null,
+          availability: null,
+        },
+      ],
+    },
+  };
+  const unsetDirectAcquired = await tool("box_acquire", { kind: "linux" });
+  assert.match(text(unsetDirectAcquired), /BB machine: enrolment failed: This BB has no bb account, no machine access URL and no BB Box tailnet\./);
 });
 
 const DNS_TIMEOUT = "curl: (28) Resolving timed out after 10001 milliseconds";
@@ -7610,7 +7797,8 @@ test("box_acquire and bb box acquire take a device, refuse it on other kinds, an
   assert.match(cliWithheld.stderr ?? "", /No ios box \(iOS Simulator\) can come now\..*the Mac did not answer\..*\(no_capacity\)/s);
   assert.deepEqual(await app.boxes.list(THREAD), [], "nothing was acquired");
   const list = text(await tool("box_list", {}));
-  assert.match(list, /\n\nKinds you cannot acquire now:\n- ios: iOS Simulator\. Not now: .+ offers them, but not now: the Mac did not answer\.\n\nNext:/, "box_list names a kind a backend withholds, with why");
+  assert.match(list, /\n\nKinds you cannot acquire now:\n- ios: iOS Simulator\. .+ offers them, but not now: the Mac did not answer\.\n\nNext:/, "box_list names a kind a backend withholds, with why");
+  assert.doesNotMatch(list, /Not now: .+ offers them, but not now:/);
   Object.assign(app.backends.active()[0]!, { withheldKinds: async (kind: string) => (kind === "ios" ? [{ kind: "ios", why: "the Mac did not answer. Try again in a minute.", passing: true }] : []) });
   assert.match(text(await tool("box_list", {})), /offers them, but not now: the Mac did not answer\.\n\nNext:/, "an agent reads the backend's facts, not its next step (126)");
   assert.doesNotMatch(list, /\bandroid\b|Devices:/, "and no kind no backend offers");

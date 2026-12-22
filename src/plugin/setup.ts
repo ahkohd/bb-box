@@ -1097,6 +1097,21 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     logError,
     log: (message) => bb.log.info(message),
     bbUrl: () => bb.server.experimental_appUrl,
+    enrolmentRoutes: async () => {
+      const config = (await bb.sdk.system.config().catch(() => null)) as
+        | {
+            readonly generalSettings?: { readonly machineServerUrl?: string | null };
+            readonly serverAccess?: {
+              readonly effectiveUrl?: string | null;
+              readonly providers?: readonly { readonly id: string; readonly availability?: { readonly status: string } | null }[];
+            };
+          }
+        | null;
+      const connect = config?.serverAccess?.providers?.find((provider) => provider.id === "connect");
+      const bbAccount = connect?.availability?.status === "available";
+      const machineAccessUrl = Boolean(config?.serverAccess?.effectiveUrl?.trim() || config?.generalSettings?.machineServerUrl?.trim());
+      return { bbAccount, machineAccessUrl, tailnet: backends.tailnet() !== null };
+    },
     variablesWaitMs: options.variablesWaitMs,
     logonWaitMs: options.logonWaitMs,
     providerRetryMs: options.providerRetryMs,
@@ -1707,6 +1722,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
           .map((backend) => ({ id: backend.id, label: backend.label, onlyWhenNamed: backends.onlyWhenNamed(backend.id), name: providerName({ label: backends.driverLabel(backend.id), hosts: backend.hosts ?? [], id: backend.id }) })),
       ),
     kinds: async (audience = EVERYONE) => {
+      await backends.refreshAvailability();
       const config = await general();
       const offered = boxes.offers(audience);
       return kindViews(offered, config.sizes, await boxes.spareCounts(), config.spares, await boxes.typicalReady(), await boxes.spareReadyByBackend(), (id) => backends.driverLabel(id), await gpuRooms(offered), boxes.sharedHostsByKind(), config.gpuWhenNotAsked, (id) => backends.onlyWhenNamed(id));
@@ -2089,7 +2105,15 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
                 ? // Made before its kind's boxes joined BB, as a Windows box made before #539: it stays a box only, and is not enrolled in place.
                   `it was made before ${box.kindLabel} boxes joined BB, and stays a box only until it is released. Acquire another ${box.kind} box, which joins BB, for the thread`
                 : `it is not a BB machine. Its kind does not enrol, or enrolment is off in ${PRODUCT}'s settings`;
-        throw new BoxError("unsupported", `A thread cannot run on box ${box.name}: ${why}.`);
+        const agentWhy =
+          box.enrol.state === "failed" && box.enrol.agentError
+            ? `its enrolment as a BB machine failed: ${box.enrol.agentError}`
+            : null;
+        throw new BoxError(
+          "unsupported",
+          `A thread cannot run on box ${box.name}: ${why.replace(/\.+$/, "")}.`,
+          agentWhy ? `A thread cannot run on box ${box.name}: ${agentWhy.replace(/\.+$/, "")}.` : null,
+        );
       }
       const projectId = projectOnKeptBox ?? box.projectId ?? (await projectOf(threadId));
       if (!projectId) throw new BoxError("unsupported", "This thread has no project, so a thread on its box would have none either.");

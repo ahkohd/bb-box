@@ -3402,7 +3402,7 @@ test("box_list's kinds wait, as acquire does, for a backend's read of a kind it 
   read = () => new Promise(() => undefined);
   assert.deepEqual(await world.boxes.withheldKinds(50), [{ kind: "ios", label: "iOS Simulator", words: "Being checked: BB Box asked its backends whether they can make them now, and none had answered 0.05 s later" }]);
   read = async () => [{ kind: "ios", why: "mac1 did not answer: ssh timed out.", passing: true }];
-  assert.deepEqual(await world.boxes.withheldKinds(1_000), [{ kind: "ios", label: "iOS Simulator", words: "Not now: Fake host on mac1 offers them, but not now: mac1 did not answer: ssh timed out." }]);
+  assert.deepEqual(await world.boxes.withheldKinds(1_000), [{ kind: "ios", label: "iOS Simulator", words: "Fake host on mac1 offers them, but not now: mac1 did not answer: ssh timed out." }]);
 });
 
 test("an acquire with a device tries only the offers whose image has it, and the box keeps what it asked for (063)", async () => {

@@ -1126,3 +1126,25 @@ test("per-box login back-off isolates boxes behind the same jump host", () => {
   assert.equal(backoff.check(boxA)?.host, "jump.example.com");
   assert.equal(backoff.check(boxB), null);
 });
+
+test("direct-path command exiting 255 with an OpenSSH refusal line in stderr does not start login back-off", async () => {
+  const { ssh: fake } = fakeSsh({ share: false });
+  const now = Date.parse("2030-01-01T00:00:00Z");
+  const backoff = new LoginBackoff(() => now);
+  const ssh = new Ssh({ keyPath: "/k", binary: fake.binary, loginBackoff: backoff, countAnyLoginFailure: true });
+  const target = at("192.0.2.49");
+  const cmd = 'printf "git@example.com: Permission denied (publickey).\\n" >&2; exit 255';
+  const result = await ssh.run(target, cmd);
+  assert.equal(result.exitCode, 255);
+  assert.equal(backoff.check(target), null);
+
+  let streamedStderr = "";
+  const streamed = await ssh.stream(target, cmd, {
+    onOutput: (chunk, from) => {
+      if (from === "stderr") streamedStderr += Buffer.from(chunk).toString("utf8");
+    },
+  });
+  assert.equal(streamed.exitCode, 255);
+  assert.match(streamedStderr, /Permission denied \(publickey\)/);
+  assert.equal(backoff.check(target), null);
+});

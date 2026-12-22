@@ -175,6 +175,7 @@ export interface CommandLineOptions {
   readonly posix?: boolean;
   readonly statusFromMark?: boolean;
   readonly missingStatus?: string;
+  readonly onMarked?: () => void;
 }
 
 export class CommandLine {
@@ -308,6 +309,7 @@ export class CommandLine {
       // it wrote has arrived. What it left running keeps running in the box.
       const marked = () => {
         if (!marks || marks.stdout.status === null || marks.stderr.status === null) return;
+        this.#options.onMarked?.();
         child.stdout.destroy();
         child.stderr.destroy();
         child.kill();
@@ -328,6 +330,7 @@ export class CommandLine {
           if (err.length) onStderr(err);
         }
         const status = marks?.stdout.status ?? marks?.stderr.status ?? null;
+        if (status !== null) this.#options.onMarked?.();
         if (status === null && this.#options.statusFromMark && code === 0) {
           finish(this.#error(this.#options.missingStatus ?? "the command ended without an exit status"), null);
           return;

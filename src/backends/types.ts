@@ -742,12 +742,14 @@ export interface Backend {
   /** Real backends: what a release restores, the box user's home or the whole machine. */
   readonly restores?: "home" | "machine";
   readonly goneReason?: string;
+  readonly needsProjectName?: boolean;
 
   hostEstimates?(): Readonly<Record<string, Readonly<Record<string, number>>>>;
 
   /** The kinds this backend can acquire now. */
   kinds(): readonly BoxKind[];
   withheldKinds?(kind: string, signal?: AbortSignal): Promise<readonly WithheldKind[]>;
+  refreshAvailability?(signal?: AbortSignal): Promise<void>;
 
   /**
    * Real backends: how many free machines could take a box of `kind`, from
@@ -767,7 +769,7 @@ export interface Backend {
     kind: string,
     sizes: { readonly presets: Readonly<Record<"small" | "medium" | "large", MachineSize>>; readonly largest: MachineSize },
   ): readonly MappedPresetSize[] | null;
-  guestDetails?(guest: Guest, signal?: AbortSignal): Promise<Pick<Guest, "facts" | "endsAt" | "endsWhy"> | null>;
+  guestDetails?(guest: Guest, signal?: AbortSignal): Promise<(Pick<Guest, "facts" | "endsAt" | "endsWhy"> & { readonly endedReason?: string }) | null>;
   unavailableReason?(): string | null;
 
   /**
