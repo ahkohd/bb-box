@@ -451,8 +451,10 @@ case $tool in
     esac
     ;;
   csreq)
-    # csreq -r- -b <out>: the requirement's text, as its compiled form.
-    cat
+    case " $* " in
+      *" -t "*) sed 's/^ALT://' ;;
+      *) cat ;;
+    esac
     ;;
   xxd)
     [ "$1" = -p ] || exit 2

@@ -152,7 +152,7 @@ export type RequiredMacGrantId =
   | "screen-recording:com.trycua.driver"
   | "screen-recording:/usr/libexec/sshd-keygen-wrapper";
 
-export type MacGrantsUnknownReason = "no-sqlite3" | "unreadable" | "unknown-schema" | "unknown";
+export type MacGrantsUnknownReason = "no-sqlite3" | "unreadable" | "unknown-schema" | "unreadable-requirement" | "unknown";
 
 export type MacRequiredGrants =
   | { readonly state: "ok" }
@@ -261,6 +261,7 @@ const UNKNOWN_MAC_GRANT_REASONS: ReadonlySet<string> = new Set<MacGrantsUnknownR
   "no-sqlite3",
   "unreadable",
   "unknown-schema",
+  "unreadable-requirement",
   "unknown",
 ]);
 

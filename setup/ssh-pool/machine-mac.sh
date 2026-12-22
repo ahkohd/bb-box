@@ -87,6 +87,7 @@ STATE=$ROOT/var/db/bb-box
 TEMPLATE=$ROOT/usr/local/share/bb-box/home
 # Cua Driver's bundle ID, which macOS keys its screen-capture approval by.
 CUA_BUNDLE=com.trycua.driver
+CUA_APP=/Applications/CuaDriver.app
 # The Data volume, where everything a box can write is. /Users, /private and the like are firmlinks to it.
 DATA=$ROOT/System/Volumes/Data
 LOGINWINDOW=/Library/Preferences/com.apple.loginwindow
@@ -581,10 +582,11 @@ status() {
   echo "autologin=$(defaults read "$LOGINWINDOW" autoLoginUser 2>/dev/null)"
   if fdesetup status 2>/dev/null | grep -qx 'FileVault is Off\.'; then echo filevault=0; else echo filevault=1; fi
   if launchctl print system/com.apple.screensharing >/dev/null 2>&1; then echo screensharing=1; else echo screensharing=0; fi
-  if full_disk; then echo fulldisk=1; else echo fulldisk=0; fi
+  if full_disk; then fulldisk_state=1; else fulldisk_state=0; fi
+  echo "fulldisk=$fulldisk_state"
   case $(csrutil status 2>/dev/null) in *disabled*) sip_state=0 ;; *enabled*) sip_state=1 ;; *) sip_state= ;; esac
   echo "sip=$sip_state"
-  tcc_grants_status "$sip_state"
+  tcc_grants_status "$sip_state" "$fulldisk_state"
   if [ -x /usr/local/bin/bb-box-stream ]; then echo stream=1; else echo stream=0; fi
   case ${1:-} in
     xcode) xcode ;;
@@ -906,13 +908,179 @@ tcc_known() {
   columns=$(tcc_columns "$1")
   tcc_columns_known "$columns"
 }
+TCC_GRANTS_PERL='
+use strict;
+use warnings;
+use IPC::Open3;
+use Symbol qw(gensym);
+
+my ($mode, $arg1, $arg2, $root, $cua_bundle, $cua_app, $cols26, $cols27) = @ARGV;
+
+sub run_cmd {
+  my ($stdin_data, @cmd) = @_;
+  my $err = gensym;
+  my ($in, $out);
+  my $pid = eval { open3($in, $out, $err, @cmd) };
+  return (undef, undef, 1) if $@ || !$pid;
+  binmode($in);
+  binmode($out);
+  binmode($err);
+  if (defined $stdin_data) {
+    print {$in} $stdin_data;
+  }
+  close($in);
+  local $/;
+  my $stdout = <$out>;
+  my $stderr = <$err>;
+  close($out);
+  close($err);
+  waitpid($pid, 0);
+  my $rc = $? >> 8;
+  return ($stdout // "", $stderr // "", $rc);
+}
+
+my %req_cache;
+sub expected_req {
+  my ($path) = @_;
+  return $req_cache{$path} if exists $req_cache{$path};
+  my ($out, $err, $rc) = run_cmd(undef, "codesign", "-d", "-r-", $path);
+  if ($rc != 0) {
+    $req_cache{$path} = undef;
+    return undef;
+  }
+  my $combined = ($err // "") . "\n" . ($out // "");
+  my ($req_text) = $combined =~ /^designated => (.+)$/m;
+  if (!defined $req_text || $req_text eq "") {
+    $req_cache{$path} = undef;
+    return undef;
+  }
+  my ($bytes, undef, $crc) = run_cmd($req_text, "csreq", "-r-", "-b", "/dev/stdout");
+  if ($crc != 0 || !defined $bytes || length($bytes) == 0) {
+    $req_cache{$path} = undef;
+    return undef;
+  }
+  $req_cache{$path} = { bytes => $bytes, text => undef };
+  return $req_cache{$path};
+}
+
+sub decode_req {
+  my ($bytes) = @_;
+  my ($text, undef, $rc) = run_cmd($bytes, "csreq", "-r-", "-t");
+  return undef if $rc != 0 || !defined $text;
+  $text =~ s/^\s+|\s+$//g;
+  return length($text) ? $text : undef;
+}
+
+sub csreq_matches {
+  my ($exp, $row_bytes) = @_;
+  return 0 if !defined $exp || !defined $row_bytes || length($row_bytes) == 0;
+  return 1 if $row_bytes eq $exp->{bytes};
+  if (!defined $exp->{text}) {
+    $exp->{text} = decode_req($exp->{bytes});
+  }
+  return 0 if !defined $exp->{text};
+  my $row_text = decode_req($row_bytes);
+  return defined($row_text) && $row_text eq $exp->{text} ? 1 : 0;
+}
+
+my @all_required = (
+  ["accessibility:$cua_bundle", "kTCCServiceAccessibility", $cua_bundle, 0, "$root$cua_app"],
+  ["accessibility:/usr/bin/osascript", "kTCCServiceAccessibility", "/usr/bin/osascript", 1, "$root/usr/bin/osascript"],
+  ["accessibility:/usr/libexec/sshd-keygen-wrapper", "kTCCServiceAccessibility", "/usr/libexec/sshd-keygen-wrapper", 1, "$root/usr/libexec/sshd-keygen-wrapper"],
+  ["screen-recording:$cua_bundle", "kTCCServiceScreenCapture", $cua_bundle, 0, "$root$cua_app"],
+  ["screen-recording:/usr/libexec/sshd-keygen-wrapper", "kTCCServiceScreenCapture", "/usr/libexec/sshd-keygen-wrapper", 1, "$root/usr/libexec/sshd-keygen-wrapper"],
+);
+
+if ($mode eq "status") {
+  my ($rc, $sip_state) = ($arg1, $arg2);
+  my $db_ok = 0;
+  my @cols;
+  my %rows;
+  while (my $line = <STDIN>) {
+    chomp $line;
+    if ($line =~ /^ok\|/) {
+      $db_ok = 1;
+    } elsif ($line =~ /^col\|(.+)$/) {
+      push @cols, $1;
+    } elsif ($line =~ /^row\|([^|]+)\|([^|]+)\|([^|]+)\|([^|]+)\|([^|]*)\|([^|]+)\|([0-9A-Fa-f]*)$/) {
+      $rows{"$1\0$2\0$3"} = [$4, $5, $6, $7];
+    }
+  }
+  if (!$db_ok) {
+    print "tcc_grants=unknown:unreadable\n";
+    exit 0;
+  }
+  my $col_str = join(" ", @cols);
+  if ($col_str ne $cols26 && $col_str ne $cols27) {
+    print "tcc_grants=unknown:unknown-schema\n";
+    exit 0;
+  }
+  if ($rc != 0) {
+    print "tcc_grants=unknown:unreadable\n";
+    exit 0;
+  }
+  my @check = $sip_state eq "0" ? @all_required : @all_required[0..3];
+  my @missing;
+  my $unknown_req = 0;
+  for my $entry (@check) {
+    my ($token, $service, $client, $type, $path) = @$entry;
+    my $exp = expected_req($path);
+    if (!defined $exp) {
+      $unknown_req = 1;
+      next;
+    }
+    my $r = $rows{"$service\0$client\0$type"};
+    my $healthy = defined($r)
+      && $r->[0] eq "integer"
+      && $r->[1] eq "2"
+      && $r->[2] eq "blob"
+      && length($r->[3]) > 0
+      && csreq_matches($exp, pack("H*", $r->[3]));
+    push @missing, $token if !$healthy;
+  }
+  if (@missing) {
+    print "tcc_grants=missing:" . join(",", @missing) . "\n";
+  } elsif ($unknown_req) {
+    print "tcc_grants=unknown:unreadable-requirement\n";
+  } else {
+    print "tcc_grants=ok\n";
+  }
+  exit 0;
+}
+
+if ($mode eq "healthy-sql") {
+  my %candidates;
+  while (my $line = <STDIN>) {
+    chomp $line;
+    if ($line =~ /^([^|]+)\|([^|]+)\|([0-9]+)\|([0-9A-Fa-f]+)$/) {
+      push @{ $candidates{"$1\0$2\0$3"} }, uc($4);
+    }
+  }
+  for my $entry (@all_required) {
+    my (undef, $service, $client, $type, $path) = @$entry;
+    my $exp = expected_req($path);
+    next if !defined $exp;
+    my %accepted = (uc(unpack("H*", $exp->{bytes})) => 1);
+    for my $hex (@{ $candidates{"$service\0$client\0$type"} // [] }) {
+      next if $accepted{$hex};
+      $accepted{$hex} = 1 if csreq_matches($exp, pack("H*", $hex));
+    }
+    for my $hex (sort keys %accepted) {
+      print "INSERT OR IGNORE INTO temp.healthy_csreq VALUES (\x27$service\x27, \x27$client\x27, $type, \x27UNUSED\x27, X\x27$hex\x27);\n";
+    }
+  }
+  exit 0;
+}
+exit 2;
+'
 tcc_grants_status() {
   sip_state=$1
+  fulldisk_state=$2
   if ! command -v sqlite3 >/dev/null 2>&1; then
     echo "tcc_grants=unknown:no-sqlite3"
     return 0
   fi
-  if ! full_disk; then
+  if [ "$fulldisk_state" != 1 ]; then
     echo "tcc_grants=unknown:unreadable"
     return 0
   fi
@@ -921,10 +1089,9 @@ tcc_grants_status() {
 PRAGMA query_only = ON;
 SELECT 'ok|' || count(*) FROM sqlite_master;
 SELECT 'col|' || name FROM pragma_table_info('access') ORDER BY cid;
-SELECT 'has|' || service || '|' || client || '|' || client_type
+SELECT 'row|' || service || '|' || client || '|' || client_type || '|' || typeof(auth_value) || '|' || ifnull(auth_value, '') || '|' || typeof(csreq) || '|' || ifnull(hex(csreq), '')
 FROM access
-WHERE auth_value IS 2
-  AND indirect_object_identifier = 'UNUSED'
+WHERE indirect_object_identifier = 'UNUSED'
   AND (
     (service = 'kTCCServiceAccessibility' AND (
       (client = '$CUA_BUNDLE' AND client_type = 0)
@@ -939,38 +1106,7 @@ WHERE auth_value IS 2
 SQL
   )
   rc=$?
-  case $out in
-    *"ok|"*) ;;
-    *)
-      echo "tcc_grants=unknown:unreadable"
-      return 0
-      ;;
-  esac
-  cols=$(printf '%s\n' "$out" | sed -n 's/^col|//p' | paste -sd ' ' -)
-  if ! tcc_columns_known "$cols"; then
-    echo "tcc_grants=unknown:unknown-schema"
-    return 0
-  fi
-  if [ "$rc" -ne 0 ]; then
-    echo "tcc_grants=unknown:unreadable"
-    return 0
-  fi
-  has_grant() {
-    printf '%s\n' "$out" | grep -qxF "has|$1|$2|$3"
-  }
-  lacking=''
-  has_grant kTCCServiceAccessibility "$CUA_BUNDLE" 0 || lacking="${lacking},accessibility:$CUA_BUNDLE"
-  has_grant kTCCServiceAccessibility /usr/bin/osascript 1 || lacking="${lacking},accessibility:/usr/bin/osascript"
-  has_grant kTCCServiceAccessibility /usr/libexec/sshd-keygen-wrapper 1 || lacking="${lacking},accessibility:/usr/libexec/sshd-keygen-wrapper"
-  has_grant kTCCServiceScreenCapture "$CUA_BUNDLE" 0 || lacking="${lacking},screen-recording:$CUA_BUNDLE"
-  if [ "$sip_state" = 0 ]; then
-    has_grant kTCCServiceScreenCapture /usr/libexec/sshd-keygen-wrapper 1 || lacking="${lacking},screen-recording:/usr/libexec/sshd-keygen-wrapper"
-  fi
-  if [ -z "$lacking" ]; then
-    echo "tcc_grants=ok"
-  else
-    echo "tcc_grants=missing:${lacking#,}"
-  fi
+  printf '%s\n' "$out" | perl -e "$TCC_GRANTS_PERL" status "$rc" "$sip_state" "$ROOT" "$CUA_BUNDLE" "$CUA_APP" "$TCC_COLUMNS_MACOS_26" "$TCC_COLUMNS_MACOS_27"
 }
 UNKNOWN_TCC="TCC's database on this Mac has columns bb-box does not know, as a newer macOS may have, so it writes nothing there. A person grants permissions in System Settings, or a newer bb-box may know them."
 grant_state() {
@@ -1023,23 +1159,46 @@ tcc_restore_once() {
   columns=$1
   col_list=$(printf '%s' "$columns" | tr ' ' ',')
   s_col_list=$(printf '%s' "$columns" | sed 's/[^ ][^ ]*/s.&/g; s/ /, /g')
+  candidates=$(sqlite3 -readonly "$ROOT$TCC" <<SQL
+.bail on
+.timeout $TCC_BUSY_TIMEOUT_MS
+PRAGMA query_only = ON;
+ATTACH DATABASE $(sql "$TCC_SNAPSHOT") AS snap;
+SELECT DISTINCT service || '|' || client || '|' || client_type || '|' || hex(csreq)
+FROM (
+  SELECT service, client, client_type, csreq FROM main.access
+  WHERE typeof(auth_value) = 'integer' AND auth_value = 2 AND typeof(csreq) = 'blob' AND indirect_object_identifier = 'UNUSED'
+  UNION
+  SELECT service, client, client_type, csreq FROM snap.access
+  WHERE typeof(auth_value) = 'integer' AND auth_value = 2 AND typeof(csreq) = 'blob' AND indirect_object_identifier = 'UNUSED'
+)
+WHERE (
+  (service = 'kTCCServiceAccessibility' AND (
+    (client = '$CUA_BUNDLE' AND client_type = 0)
+    OR (client = '/usr/bin/osascript' AND client_type = 1)
+    OR (client = '/usr/libexec/sshd-keygen-wrapper' AND client_type = 1)
+  ))
+  OR (service = 'kTCCServiceScreenCapture' AND (
+    (client = '$CUA_BUNDLE' AND client_type = 0)
+    OR (client = '/usr/libexec/sshd-keygen-wrapper' AND client_type = 1)
+  ))
+);
+SQL
+  ) || return 1
+  healthy_inserts=$(printf '%s\n' "$candidates" | perl -e "$TCC_GRANTS_PERL" healthy-sql 0 0 "$ROOT" "$CUA_BUNDLE" "$CUA_APP" "$TCC_COLUMNS_MACOS_26" "$TCC_COLUMNS_MACOS_27") || return 1
   sqlite3 "$ROOT$TCC" <<SQL
 .bail on
 .timeout $TCC_BUSY_TIMEOUT_MS
 ATTACH DATABASE $(sql "$TCC_SNAPSHOT") AS snap;
-CREATE TEMP TABLE req (
+CREATE TEMP TABLE healthy_csreq (
   service TEXT NOT NULL,
   client TEXT NOT NULL,
   client_type INTEGER NOT NULL,
   indirect_object_identifier TEXT NOT NULL,
-  PRIMARY KEY (service, client, client_type, indirect_object_identifier)
+  csreq BLOB NOT NULL,
+  PRIMARY KEY (service, client, client_type, indirect_object_identifier, csreq)
 );
-INSERT INTO temp.req VALUES
-  ('kTCCServiceAccessibility', '$CUA_BUNDLE', 0, 'UNUSED'),
-  ('kTCCServiceAccessibility', '/usr/bin/osascript', 1, 'UNUSED'),
-  ('kTCCServiceAccessibility', '/usr/libexec/sshd-keygen-wrapper', 1, 'UNUSED'),
-  ('kTCCServiceScreenCapture', '$CUA_BUNDLE', 0, 'UNUSED'),
-  ('kTCCServiceScreenCapture', '/usr/libexec/sshd-keygen-wrapper', 1, 'UNUSED');
+$healthy_inserts
 CREATE TEMP TABLE to_restore (
   service TEXT NOT NULL,
   client TEXT NOT NULL,
@@ -1057,13 +1216,17 @@ WHERE NOT EXISTS (
     AND s.indirect_object_identifier = main.access.indirect_object_identifier
 )
 AND NOT (
-  main.access.auth_value IS 2
+  typeof(main.access.auth_value) = 'integer'
+  AND main.access.auth_value = 2
+  AND typeof(main.access.csreq) = 'blob'
   AND EXISTS (
-    SELECT 1 FROM temp.req AS r
-    WHERE r.service = main.access.service
-      AND r.client = main.access.client
-      AND r.client_type = main.access.client_type
-      AND r.indirect_object_identifier = main.access.indirect_object_identifier
+    SELECT 1 FROM temp.healthy_csreq AS h
+    WHERE h.service = main.access.service
+      AND h.client = main.access.client
+      AND h.client_type = main.access.client_type
+      AND h.indirect_object_identifier = main.access.indirect_object_identifier
+      AND h.csreq IS main.access.csreq
+      AND typeof(h.csreq) = 'blob'
   )
 );
 INSERT INTO temp.to_restore (service, client, client_type, indirect_object_identifier)
@@ -1088,14 +1251,31 @@ WHERE (
       OR l.flags IS NOT s.flags OR typeof(l.flags) != typeof(s.flags)
     )
     AND NOT (
-      s.auth_value IS NOT 2
-      AND l.auth_value IS 2
+      typeof(l.auth_value) = 'integer'
+      AND l.auth_value = 2
+      AND typeof(l.csreq) = 'blob'
       AND EXISTS (
-        SELECT 1 FROM temp.req AS r
-        WHERE r.service = s.service
-          AND r.client = s.client
-          AND r.client_type = s.client_type
-          AND r.indirect_object_identifier = s.indirect_object_identifier
+        SELECT 1 FROM temp.healthy_csreq AS h
+        WHERE h.service = l.service
+          AND h.client = l.client
+          AND h.client_type = l.client_type
+          AND h.indirect_object_identifier = l.indirect_object_identifier
+          AND h.csreq IS l.csreq
+          AND typeof(h.csreq) = 'blob'
+      )
+      AND NOT (
+        typeof(s.auth_value) = 'integer'
+        AND s.auth_value = 2
+        AND typeof(s.csreq) = 'blob'
+        AND EXISTS (
+          SELECT 1 FROM temp.healthy_csreq AS h
+          WHERE h.service = s.service
+            AND h.client = s.client
+            AND h.client_type = s.client_type
+            AND h.indirect_object_identifier = s.indirect_object_identifier
+            AND h.csreq IS s.csreq
+            AND typeof(h.csreq) = 'blob'
+        )
       )
     )
   )

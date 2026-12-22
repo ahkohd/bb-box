@@ -1210,12 +1210,14 @@ describe("An SSH host pool of Macs (047)", () => {
     const unreadable = "192.0.2.103";
     const noSqlite = "192.0.2.104";
     const older = "192.0.2.105";
-    for (const host of [flagged, unknownSchema, unreadable, noSqlite, older]) cuaSocket(host);
+    const unreadableReq = "192.0.2.106";
+    for (const host of [flagged, unknownSchema, unreadable, noSqlite, older, unreadableReq]) cuaSocket(host);
     mac(flagged, { "sip-off": "", "tcc-grants": "missing:accessibility:com.trycua.driver,accessibility:/usr/bin/osascript,screen-recording:/usr/libexec/sshd-keygen-wrapper" });
     mac(unknownSchema, { "tcc-grants": "unknown:unknown-schema" });
     mac(unreadable, { "tcc-grants": "unknown:unreadable" });
     mac(noSqlite, { "tcc-grants": "unknown:no-sqlite3" });
     mac(older, { "no-tcc-grants": "" });
+    mac(unreadableReq, { "tcc-grants": "unknown:unreadable-requirement" });
 
     const { backend } = pool(`flagged ${flagged} macos,macos-desktop`);
     const capacity = await backend.capacity("macos-desktop", sizeOf("macos-desktop"), []);
@@ -1262,9 +1264,9 @@ describe("An SSH host pool of Macs (047)", () => {
     await backend.release(restored.guest, releaseHooks().hooks);
 
     const others = pool(
-      `schema ${unknownSchema} macos,macos-desktop\nunread ${unreadable} macos,macos-desktop\nnosql ${noSqlite} macos,macos-desktop\nold ${older} macos,macos-desktop`,
+      `schema ${unknownSchema} macos,macos-desktop\nunread ${unreadable} macos,macos-desktop\nnosql ${noSqlite} macos,macos-desktop\nunreq ${unreadableReq} macos,macos-desktop\nold ${older} macos,macos-desktop`,
     ).backend;
-    for (const expectedRef of ["schema", "unread", "nosql", "old"]) {
+    for (const expectedRef of ["schema", "unread", "nosql", "unreq", "old"]) {
       const box = await acquire(others, "macos-desktop");
       assert.equal(box.guest.ref, expectedRef);
       await others.release(box.guest, releaseHooks().hooks);
@@ -1277,6 +1279,8 @@ describe("An SSH host pool of Macs (047)", () => {
     assert.match(privacyOf("unread")!.detail, /Could not read the Mac's system privacy database\. The Mac stays in use\./);
     assert.equal(privacyOf("nosql")?.status, "warn");
     assert.match(privacyOf("nosql")!.detail, /sqlite3 is missing\. The Mac stays in use\./);
+    assert.equal(privacyOf("unreq")?.status, "warn");
+    assert.match(privacyOf("unreq")!.detail, /code requirement.*The Mac stays in use\./);
     assert.equal(privacyOf("old")?.status, "warn");
     assert.match(privacyOf("old")!.detail, /older than this BB Box's/);
     assert.match(privacyOf("old")!.fix!, /setup-mac\.sh/);

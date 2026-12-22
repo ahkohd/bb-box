@@ -525,7 +525,8 @@ box sizes, the doctor checks that:
 - Xcode, if the Mac has it, has an iOS runtime
 - Screen Sharing is on, for `macos-desktop`
 - the system privacy database holds the Accessibility and Screen Recording
-  grants that computer use and a viewer's input need, for `macos-desktop`
+  grants that computer use and a viewer's input need, matching the installed
+  programs' own code requirements, for `macos-desktop`
 - Cua Driver has Accessibility and Screen Recording, for `macos-desktop`
 - a viewer's input reaches the desktop, for `macos-desktop`: a one-point
   pointer move posted the helper's way, in the box user's session, moves

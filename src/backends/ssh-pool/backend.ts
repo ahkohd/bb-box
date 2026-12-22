@@ -442,6 +442,12 @@ function privacyGrantsUnknown(name: string, reason: MacGrantsUnknownReason): { r
       fix: `Update ${PRODUCT} and run setup/ssh-pool/setup-mac.sh again on ${name} with sudo once a newer ${PRODUCT} knows this macOS's privacy database.`,
     };
   }
+  if (reason === "unreadable-requirement") {
+    return {
+      detail: "Could not read the code requirement of Cua Driver, /usr/bin/osascript or /usr/libexec/sshd-keygen-wrapper. The Mac stays in use.",
+      fix: `Check that /Applications/CuaDriver.app, /usr/bin/osascript and /usr/libexec/sshd-keygen-wrapper exist and are signed on ${name}, or run setup/ssh-pool/setup-mac.sh again on ${name} with sudo.`,
+    };
+  }
   return {
     detail: "Could not read the Mac's system privacy database. The Mac stays in use.",
     fix: `On ${name}: ${FULL_DISK_FIX} Check that /Library/Application Support/com.apple.TCC/TCC.db is readable as root.`,

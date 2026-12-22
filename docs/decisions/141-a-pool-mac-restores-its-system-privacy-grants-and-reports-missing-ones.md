@@ -21,6 +21,13 @@ stayed that way, and the next claim recorded the damaged database as its
 baseline. Every later `macos-desktop` box on that Mac then failed computer use
 and viewer input without saying why.
 
+In addition, `box_grant` takes an app's client from its `CFBundleIdentifier`
+and refuses only Apple's bundle IDs, shells, terminals and interpreters. A box
+can therefore sign an app of its own as `com.trycua.driver`, grant it a
+permission, and obtain a system row under Cua Driver's key carrying the box's
+own `csreq`. Checking a required grant by key and `auth_value` alone would
+count that planted row as healthy and keep it for later boxes.
+
 ## Decision
 
 **At each claim, the Mac helper snapshots whole rows of the system `access`
@@ -51,13 +58,34 @@ transaction, restarts Cua Driver only when rows were put back, and every
    - leaves alone rows that differ only in bookkeeping columns
      (`last_modified`, `last_reminded`, `pid`, `pid_version`, `boot_uuid`,
      `reminder_count`, `one_time_reprompt_eligible`).
-3. **A person's repair is kept.** A flagged Mac still lends `macos` boxes, so a
-   person may turn a missing grant on in System Settings while a box holds the
-   Mac. Where the snapshot lacks a required grant as allowed (`auth_value` 2)
-   and the live database has it as allowed, the restore leaves the live row
-   alone. Where the snapshot has it as allowed, the snapshot's row wins byte
-   for byte. The reset never invents required grants that were missing from the
-   snapshot too.
+3. **Healthy required grants and keeping a person's repair.** A required grant
+   is healthy only when its row has `auth_value` 2 (as an integer) and a
+   non-empty `csreq` BLOB equal to the designated requirement of the Mac's own
+   installed program (`/Applications/CuaDriver.app`, `/usr/bin/osascript`, or
+   `/usr/libexec/sshd-keygen-wrapper`), read with `codesign -d -r-`. A row with
+   no `csreq` is not healthy. The helper compiles each installed program's
+   designated requirement with `csreq -r- -b /dev/stdout` and compares raw
+   bytes first; only when raw bytes differ does it decode both blobs with
+   `csreq -r- -t` and compare canonical text for exact equality (so two binary
+   encodings of the same requirement still match). It never tests whether the
+   installed program satisfies the row's `csreq`, because a box can embed a
+   loose requirement such as `identifier "com.trycua.driver"` that the real
+   program also satisfies.
+   Because a flagged Mac still lends `macos` boxes, a person may turn a missing
+   grant on in System Settings while a box holds the Mac. For each required
+   grant during reset:
+   - when the snapshot's row is healthy, the snapshot's row wins byte for byte
+     (so a row a box replaced with a foreign or loose `csreq` is restored and
+     counts for restarting Cua Driver);
+   - when the snapshot's row is absent or not healthy (denied, foreign, loose
+     or lacking `csreq`) and the live row is healthy, the live row stays as a
+     person's repair;
+   - otherwise ordinary rules apply (an added row goes, a changed row is put
+     back);
+   - when an installed program's designated requirement cannot be read,
+     ordinary rules apply, so an added row still goes.
+   The reset never invents required grants that were missing from the snapshot
+   too.
 4. **Retries, crash safety and schemas.** Reads and writes set a SQLite busy
    timeout (5 s for snapshot and restore, 2 s for `status`), and restore
    retries up to 3 times on write failure. If the live database is known and
@@ -73,28 +101,38 @@ transaction, restarts Cua Driver only when rows were put back, and every
    exit 10 re-runs, userspace restarts and Mac restarts), the helper runs
    `launchctl kickstart -k gui/<uid>/com.trycua.cua-driver` and removes the
    marker. A failed kick does not fail the reset.
-6. **Live required-grant check.** Every `machine status` checks the system
+6. **Live required-grant check.** Every `machine status` reads the system
    database live in one read-only `sqlite3` query (`-readonly` and
-   `PRAGMA query_only = ON`) and prints `tcc_grants=ok`,
+   `PRAGMA query_only = ON`) and evaluates the rows in one `perl` process
+   against the 3 installed programs' designated requirements (3 `codesign` and
+   3 `csreq -r- -b` calls on the healthy fast path, plus `csreq -r- -t` only
+   when raw bytes differ). It prints `tcc_grants=ok`,
    `tcc_grants=missing:<tokens>`, or
-   `tcc_grants=unknown:<no-sqlite3|unreadable|unknown-schema>`. No flag is
-   stored, so it clears by itself once a person restores the grants and stays
-   accurate across resets, crashes and restarts. Required grants (each with
-   `auth_value` 2 and `indirect_object_identifier` `'UNUSED'`):
-   - Accessibility: `com.trycua.driver` (`client_type` 0), `/usr/bin/osascript`
-     (1) and `/usr/libexec/sshd-keygen-wrapper` (1);
-   - Screen Recording: `com.trycua.driver` (0) and, only with SIP off,
-     `/usr/libexec/sshd-keygen-wrapper` (1), because `setup-mac.sh` writes that
-     row only with SIP off and leaves it out of the steps for a person.
+   `tcc_grants=unknown:<no-sqlite3|unreadable|unknown-schema|unreadable-requirement>`.
+   An allowed row with a foreign, loose or missing `csreq` is reported as
+   missing. If an installed program's designated requirement cannot be read,
+   that grant is unknown rather than missing, so it does not flag the Mac
+   unless another readable grant is missing. No flag is stored, so it clears by
+   itself once a person restores the grants and stays accurate across resets,
+   crashes and restarts. Required grants (each with `auth_value` 2, matching
+   `csreq`, and `indirect_object_identifier` `'UNUSED'`):
+   - Accessibility: `com.trycua.driver` (`client_type` 0,
+     `/Applications/CuaDriver.app`), `/usr/bin/osascript` (1) and
+     `/usr/libexec/sshd-keygen-wrapper` (1);
+   - Screen Recording: `com.trycua.driver` (0, `/Applications/CuaDriver.app`)
+     and, only with SIP off, `/usr/libexec/sshd-keygen-wrapper` (1), because
+     `setup-mac.sh` writes that row only with SIP off and leaves it out of the
+     steps for a person.
 7. **Placement, doctor, PoolMember and Monitor.**
    - Missing grants hold a free Mac back from `macos-desktop` through `#ready`
      (as Screen Sharing off does) while still lending `macos` and `ios` slots.
      The refusal names each missing grant (program and permission). Once the
      grants are back, the Mac lends `macos-desktop` again with nothing else
      done.
-   - Unknown (`unreadable`, `unknown-schema`, `no-sqlite3`) keeps the Mac in
-     use, and `machine.<machine>.privacy` in `bb box doctor` warns that the
-     database could not be read.
+   - Unknown (`unreadable`, `unknown-schema`, `no-sqlite3`,
+     `unreadable-requirement`) keeps the Mac in use, and
+     `machine.<machine>.privacy` in `bb box doctor` warns that the database or
+     a required program's code requirement could not be read.
    - Missing grants fail `machine.<machine>.privacy`, naming each missing grant
      and giving System Settings steps for a person (noting `setup-mac.sh` for
      `sshd-keygen-wrapper` Screen Recording while SIP is off), and appear in
@@ -117,7 +155,11 @@ transaction, restarts Cua Driver only when rows were put back, and every
 - A damaged baseline, or a Mac with SIP on whose grants were cleared, is held
   back from `macos-desktop` immediately and named in refusals, the doctor,
   `PoolMember` and the Monitor, while still serving `macos` boxes.
-- Plain `machine status` runs one read-only `sqlite3` query against `TCC.db` in
-  addition to its existing checks.
+- Plain `machine status` runs 8 processes for the grant check on the healthy
+  path: 1 read-only `sqlite3` query, 1 `perl` evaluator, 3 `codesign -d -r-`
+  calls and 3 `csreq -r- -b` calls (calling `csreq -r- -t` only when raw bytes
+  differ).
+- A box that signs its own app as `com.trycua.driver` cannot poison Cua
+  Driver's system grant across a reset or disguise a missing grant as healthy.
 - A live check on a real pool Mac runs separately to confirm Cua Driver's
   restart and TCC restore behaviour on macOS 27.
