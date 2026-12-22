@@ -1386,12 +1386,10 @@ export class PluginBackend implements Backend {
       this.#context.logError(`describe ${this.label}`, error);
       return this.#described;
     });
-    const recordsBeforeList = await this.#readRecords();
     const { machines } = await this.#call(PLUGIN_RPC_METHODS.list, null, parseList, signal);
     const records = await this.#readRecords();
     const now = this.#now();
     const listedRefs = new Set(machines.map((machine) => machine.ref));
-    const listedRequestIds = new Set(machines.map((machine) => machine.requestId));
     const toReleaseUnrecorded: string[] = [];
 
     await this.#mutateUnrecordedSeen((seen) => {
@@ -1419,22 +1417,6 @@ export class PluginBackend implements Backend {
       );
     }
 
-    if (recordedGuests !== undefined) {
-      for (const record of Object.values(records)) {
-        signal?.throwIfAborted();
-        if (record.ref === null) continue;
-        const before = recordsBeforeList[record.requestId];
-        if (!before || before.ref !== record.ref) continue;
-        if (listedRefs.has(record.ref) || listedRequestIds.has(record.requestId)) continue;
-        if (recordedGuests.has(record.ref) || recordedGuests.has(record.requestId)) continue;
-        const current = await this.#readRecord(record.requestId);
-        if (!current || current.ref !== record.ref) continue;
-        await this.#forgetSsh(record.ref, record.requestId);
-        await this.#deleteRecordByRequestId(record.requestId);
-        delete records[record.requestId];
-      }
-    }
-
     const liveIds = new Set<string>();
     const extendMinutes = described ? this.#leaseMinutes(described) : DEFAULT_LEASE_MINUTES;
     for (const listed of machines) {
@@ -1445,11 +1427,6 @@ export class PluginBackend implements Backend {
       if (listed.state === "ending") continue;
       liveIds.add(record.requestId);
       await this.#maintainRecordedMachine(record.requestId, listed, extendMinutes, signal);
-    }
-    for (const record of Object.values(records)) {
-      if (record.ref === null) continue;
-      const before = recordsBeforeList[record.requestId];
-      if (!before || before.ref !== record.ref) liveIds.add(record.requestId);
     }
 
     await this.#removeStaleTailnetDevices(machines, records, signal).catch((error) =>

@@ -2670,41 +2670,6 @@ test("slow cancel does not keep expired queue wait open or inflate reported wait
   assert.equal(cancelFinished, true);
 });
 
-test("maintain prunes confirmed gone records and SSH files when core no longer owns them while keeping pending tickets", async () => {
-  const provider = new FakePluginProvider({ useCertificates: true, certLifeMs: 30 * 60_000 });
-  const storage = new MemoryStorage();
-  const { backend } = setup({ provider, storage, scheduleUpkeep: false });
-  const guest = await backend.acquire(box("prune1"), null, acquireHooks().hooks, new AbortController().signal);
-  const transports = await backend.transports(guest, "linux");
-  const certPath = transports.access!.ssh!.certificatePath!;
-  assert.ok(existsSync(certPath));
-
-  await storage.set("record:pending-req-1", {
-    requestId: "pending-req-1",
-    boxId: "bx_pending",
-    threadId: "thr_1",
-    name: "pending-box",
-    kind: "linux",
-    sizeName: "small",
-    size: { cores: 2, memoryMiB: 4096, diskGiB: 20 },
-    createdAt: Date.now(),
-    usersMachine: false,
-    ticket: "tkt-pending",
-    ref: null,
-    machine: null,
-    certIssuedAt: null,
-  });
-
-  provider.machines.delete(guest.ref);
-  await backend.maintain(undefined, new Set([guest.ref]));
-  assert.ok(await storage.get(`record:${guest.data!.requestId}`));
-
-  await backend.maintain(undefined, new Set());
-  assert.equal(await storage.get(`record:${guest.data!.requestId}`), undefined);
-  assert.equal(existsSync(certPath), false);
-  assert.ok(await storage.get("record:pending-req-1"));
-});
-
 test("macOS .zshenv deduplicates repeated PATH entries while preserving precedence", () => {
   const dir = tempDir("mac-zshenv-dedupe");
   const fakeHome = join(dir, "home");
@@ -2725,28 +2690,12 @@ test("macOS .zshenv deduplicates repeated PATH entries while preserving preceden
   assert.equal(entries[2], "/usr/local/bin");
 });
 
-test("sweep does not prune a newly acquired plugin machine when maintain list lags behind acquire", async (t) => {
+test("sweep keeps a machine acquired while maintain waits for describe despite a stale empty list", async (t) => {
   let now = Date.parse("2030-01-01T00:00:00Z");
   const provider = new FakePluginProvider({ now: () => now, waitPolls: 0 });
   const storage = new MemoryStorage();
   const { backend } = setup({ provider, storage, now: () => now, scheduleUpkeep: false });
   await backend.doctor();
-
-  let markPollReached!: () => void;
-  const pollReached = new Promise<void>((resolve) => void (markPollReached = resolve));
-  let releasePoll!: () => void;
-  const pollGate = new Promise<void>((resolve) => void (releasePoll = resolve));
-  const defaultCall = provider.rpc.call;
-  let heldPoll = false;
-  provider.overrides.set(PLUGIN_RPC_METHODS.poll, async (input) => {
-    if (!heldPoll) {
-      heldPoll = true;
-      markPollReached();
-      await pollGate;
-    }
-    provider.overrides.delete(PLUGIN_RPC_METHODS.poll);
-    return await defaultCall(provider.pluginId, PLUGIN_RPC_METHODS.poll, input);
-  });
 
   const boxes = new Boxes({
     kv: new MemoryStorage(),
@@ -2764,48 +2713,42 @@ test("sweep does not prune a newly acquired plugin machine when maintain list la
   });
   t.after(() => boxes.dispose());
 
-  const acquiring = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux" });
-  await pollReached;
-
-  let markMaintainListReached!: () => void;
-  const maintainListReached = new Promise<void>((resolve) => void (markMaintainListReached = resolve));
-  let releaseMaintainList!: () => void;
-  const maintainListGate = new Promise<void>((resolve) => void (releaseMaintainList = resolve));
-  let listCount = 0;
-  provider.overrides.set(PLUGIN_RPC_METHODS.list, async () => {
-    listCount++;
-    if (listCount === 1) {
-      return { machines: [] };
-    }
-    if (listCount === 2) {
-      const stale = { machines: [] };
-      markMaintainListReached();
-      await maintainListGate;
-      return stale;
-    }
-    provider.overrides.delete(PLUGIN_RPC_METHODS.list);
-    return await defaultCall(provider.pluginId, PLUGIN_RPC_METHODS.list, null);
+  let markDescribeReached!: () => void;
+  const describeReached = new Promise<void>((resolve) => void (markDescribeReached = resolve));
+  let releaseDescribe!: () => void;
+  const describeGate = new Promise<void>((resolve) => void (releaseDescribe = resolve));
+  provider.overrides.set(PLUGIN_RPC_METHODS.describe, async () => {
+    markDescribeReached();
+    await describeGate;
+    provider.overrides.delete(PLUGIN_RPC_METHODS.describe);
+    return provider.describePayload;
   });
 
   const sweeping = boxes.sweep();
-  await maintainListReached;
-  releasePoll();
-  const ready = await boxes.settled(acquiring);
+  await describeReached;
+
+  const acquired = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux" });
+  const ready = await boxes.settled(acquired);
   assert.equal(ready?.state, "ready");
   assert.ok(ready?.guest?.ref);
+  const requestId = String(ready!.guest!.data!.requestId);
+  assert.ok(await storage.get(`record:${requestId}`));
   assert.equal(provider.machines.size, 1);
 
-  releaseMaintainList();
-  await sweeping;
+  provider.overrides.set(PLUGIN_RPC_METHODS.list, () => {
+    provider.overrides.delete(PLUGIN_RPC_METHODS.list);
+    return { machines: [] };
+  });
 
-  const freshTransports = await backend.transports(ready!.guest!, "linux");
-  assert.ok(freshTransports.command);
+  releaseDescribe();
+  await sweeping;
 
   provider.overrides.delete(PLUGIN_RPC_METHODS.list);
   await boxes.sweep();
   now += UNRECORDED_GRACE_MS + 60_000;
   await boxes.sweep();
 
+  assert.ok(await storage.get(`record:${requestId}`));
   assert.equal(provider.machines.size, 1);
   assert.equal((await boxes.find(ready!.id))?.state, "ready");
 });
