@@ -280,11 +280,54 @@ test("Linux loader prefers the newest marked holder over newer workers, respects
 
   const newerHolderStarted = daemon.start({ GH_TOKEN: "holder-new", [HOLDER_MARK]: HOLDER_MARK_VALUE });
   for (let i = 0; i < 100 && !newerHolderStarted(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(runLoader("sh"), "holder-new|unset|unset", "newest marked holder beats older marked holder");
+  const findHolderPid = (token: string) =>
+    Number(
+      execFileSync(
+        "sh",
+        [
+          "-c",
+          `for p in /proc/[0-9]*/environ; do grep -qz '^${HOLDER_MARK}=${HOLDER_MARK_VALUE}$' "$p" 2>/dev/null && grep -qz '^GH_TOKEN=${token}$' "$p" 2>/dev/null && { echo "$p"; break; }; done`,
+        ],
+        { encoding: "utf8" },
+      )
+        .trim()
+        .split("/")[2],
+    );
+  const oldHolderPid = findHolderPid("holder-old");
+  const newHolderPid = findHolderPid("holder-new");
+  const agedPsDir = tempDir("linux-aged-holders");
+  writeFileSync(
+    join(agedPsDir, "plain"),
+    `    1     0      5000 /sbin/init\n  500     1       200 node ${DAEMON_PATH}\n${String(oldHolderPid).padStart(5)}   500       100 sleep 1800\n${String(newHolderPid).padStart(5)}   500         5 sleep 1800\n`,
+  );
+  writeFileSync(join(agedPsDir, "ps"), `#!/bin/sh\ncat '${agedPsDir}/plain'\n`, { mode: 0o755 });
+  const agedEnvDir = tempDir("linux-aged-env");
+  writeFileSync(join(agedEnvDir, "env"), envScript("linux", {}, { names: ["GH_TOKEN"], allOf: [GIT_GROUP], parent: PARENT }));
+  const agedRun = spawnSync(
+    "sh",
+    ["-c", '. ./env && printf "%s|%s|%s" "${GH_TOKEN:-unset}" "${GIT_AUTHOR_NAME:-unset}" "${GIT_COMMITTER_EMAIL:-unset}"'],
+    { cwd: agedEnvDir, encoding: "utf8", env: { PATH: `${agedPsDir}:${process.env.PATH ?? "/usr/bin:/bin"}` } },
+  );
+  assert.equal(agedRun.status, 0, agedRun.stderr);
+  assert.equal(agedRun.stdout, "holder-new|unset|unset", "newest marked holder beats older marked holder");
 
-  const emptyHolderStarted = daemon.start({ [HOLDER_MARK]: HOLDER_MARK_VALUE });
-  for (let i = 0; i < 100 && !emptyHolderStarted(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(runLoader("sh"), "unset|unset|unset", "empty marked holder overrides worker rather than falling back");
+  const emptyHolderDaemon = await fakeDaemon([
+    { GH_TOKEN: "worker-newer", GIT_AUTHOR_NAME: "stale-author" },
+    { [HOLDER_MARK]: HOLDER_MARK_VALUE },
+  ]);
+  t.after(emptyHolderDaemon.stop);
+  const emptyHolderDir = tempDir("linux-empty-holder");
+  writeFileSync(
+    join(emptyHolderDir, "env"),
+    envScript("linux", {}, { names: ["GH_TOKEN"], allOf: [GIT_GROUP], parent: emptyHolderDaemon.parent }),
+  );
+  const emptyHolderRun = spawnSync(
+    "sh",
+    ["-c", '. ./env && printf "%s|%s|%s" "${GH_TOKEN:-unset}" "${GIT_AUTHOR_NAME:-unset}" "${GIT_COMMITTER_EMAIL:-unset}"'],
+    { cwd: emptyHolderDir, encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+  );
+  assert.equal(emptyHolderRun.status, 0, emptyHolderRun.stderr);
+  assert.equal(emptyHolderRun.stdout, "unset|unset|unset", "empty marked holder overrides worker rather than falling back");
 
   const noHolderDaemon = await fakeDaemon([
     { GH_TOKEN: "worker-only", GIT_AUTHOR_NAME: "stale-single-git" },
