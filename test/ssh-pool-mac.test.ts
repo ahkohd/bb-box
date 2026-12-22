@@ -2157,3 +2157,77 @@ test("old-format tcc-before restore retries on sqlite3 failure, fails the reset,
   assert.equal(existsSync(oldBefore), false);
   assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE client = 'dev.example.oldfail';"), "0");
 });
+
+test("transient TCC schema read failures are retried at claim and reset, persistent non-lock read failures write nothing, and an unknown schema is not retried (141)", { skip: NEEDS_SQLITE }, () => {
+  const mac = fakeMacos({ settings: { TCC_BUSY_TIMEOUT_MS: "100", TCC_RESTORE_TRIES: "2", TCC_RETRY_SLEEP: "0" } });
+  assert.equal(mac.helper(["init"]).status, 0);
+  mac.flag("sip-off");
+  const system = join(mac.root, TCC);
+  seedRequiredGrants(mac, system, TCC_SCHEMA);
+
+  const realSqlite = spawnSync("which", ["sqlite3"], { encoding: "utf8" }).stdout.trim();
+  const failCountFile = join(mac.state, "probe-fail-remaining");
+  const probeCallsFile = join(mac.state, "probe-calls");
+  const wrapper = join(mac.root, "../bin/sqlite3");
+  writeFileSync(
+    wrapper,
+    `#!/bin/sh
+case "$*" in
+  *"TCC.db"*"pragma_table_info('access')"*)
+    n=$(cat "${probeCallsFile}" 2>/dev/null || echo 0)
+    echo $((n + 1)) > "${probeCallsFile}"
+    rem=$(cat "${failCountFile}" 2>/dev/null || echo 0)
+    if [ "$rem" -gt 0 ]; then
+      echo $((rem - 1)) > "${failCountFile}"
+      echo "Error: disk I/O error" >&2
+      exit 1
+    fi
+    ;;
+esac
+exec "${realSqlite}" "$@"
+`,
+    { mode: 0o755 },
+  );
+
+  writeFileSync(probeCallsFile, "0");
+  writeFileSync(failCountFile, "1");
+  const claimed = mac.helper(["claim", "0"], CLAIM());
+  assert.equal(claimed.status, 0, claimed.stderr);
+  assert.equal(readFileSync(probeCallsFile, "utf8").trim(), "2");
+  assert.equal(existsSync(join(mac.root, "var/db/bb-box/tcc-snapshot.db")), true);
+
+  sqlite(system, "DELETE FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver';");
+  writeFileSync(probeCallsFile, "0");
+  writeFileSync(failCountFile, "1");
+  const released = mac.helper(["release", "0"], RELEASE());
+  assert.equal(released.status, 0, released.stderr);
+  assert.equal(readFileSync(probeCallsFile, "utf8").trim(), "2");
+  assert.equal(existsSync(join(mac.root, "var/db/bb-box/tcc-snapshot.db")), false);
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver' AND auth_value = 2;"), "1");
+
+  writeFileSync(probeCallsFile, "0");
+  writeFileSync(failCountFile, "5");
+  const unreadableClaim = mac.helper(["claim", "1"], CLAIM("box_b"));
+  assert.equal(unreadableClaim.status, 0, unreadableClaim.stderr);
+  assert.equal(readFileSync(probeCallsFile, "utf8").trim(), "2");
+  assert.equal(existsSync(join(mac.root, "var/db/bb-box/tcc-snapshot.db")), false);
+  writeFileSync(failCountFile, "0");
+  assert.equal(mac.helper(["release", "1"], RELEASE("box_b")).status, 0);
+
+  rmSync(system, { force: true });
+  sqlite(system, NEWER_TCC_SCHEMA);
+  writeFileSync(probeCallsFile, "0");
+  writeFileSync(failCountFile, "0");
+  assert.equal(mac.helper(["claim", "2"], CLAIM("box_c")).status, 0);
+  assert.equal(readFileSync(probeCallsFile, "utf8").trim(), "1");
+  assert.equal(existsSync(join(mac.root, "var/db/bb-box/tcc-snapshot.db")), false);
+  assert.equal(mac.helper(["release", "2"], RELEASE("box_c")).status, 0);
+
+  seedRequiredGrants(mac, system, TCC_SCHEMA);
+  assert.equal(mac.helper(["claim", "3"], CLAIM("box_d")).status, 0);
+  rmSync(system, { force: true });
+  sqlite(system, NEWER_TCC_SCHEMA);
+  writeFileSync(probeCallsFile, "0");
+  assert.equal(mac.helper(["release", "3"], RELEASE("box_d")).status, 0);
+  assert.equal(readFileSync(probeCallsFile, "utf8").trim(), "1");
+});

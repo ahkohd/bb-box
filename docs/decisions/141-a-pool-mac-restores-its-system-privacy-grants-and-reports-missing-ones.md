@@ -90,9 +90,14 @@ transaction, restarts Cua Driver only when rows were put back, and every
    The reset never invents required grants that were missing from the snapshot
    too.
 4. **Retries, crash safety and schemas.** Reads and writes set a SQLite busy
-   timeout (5 s for snapshot and restore, 2 s for `status`), and restore
-   retries up to 3 times on write failure. If the live database is known and
-   readable but the write still fails, the reset fails with a clear message and
+   timeout (5 s for snapshot and restore, 2 s for `status`), and every failed
+   schema read or write retries up to 3 times at both claim and reset. A schema
+   that was read and is not known skips at once without retrying. If a lock
+   outlasts the retries, the claim fails and undoes itself, or the reset fails
+   and keeps the snapshot. If another read error outlasts the retries, the
+   helper writes nothing and `status` reports unknown, as `box_grant` cannot
+   write to that database either. If the live database is known and readable
+   but the restore write still fails, the reset fails with a clear message and
    keeps `tcc-snapshot.db` so the box's added grants do not pass to the next
    box and a retry can complete. The snapshot is removed only after `COMMIT`
    succeeds. A second run over an already-restored database changes nothing.

@@ -1135,6 +1135,7 @@ tcc_probe_live_columns() {
   probe_try=0
   TCC_LIVE_COLUMNS=''
   TCC_PROBE_ERROR=''
+  probe_msg=''
   while [ "$probe_try" -lt "$TCC_RESTORE_TRIES" ]; do
     probe_try=$((probe_try + 1))
     probe_out=$(sqlite3 -readonly -cmd ".timeout $TCC_BUSY_TIMEOUT_MS" "$ROOT$TCC" "PRAGMA query_only = ON; SELECT name FROM pragma_table_info('access') ORDER BY cid;" 2>"$probe_err")
@@ -1145,19 +1146,19 @@ tcc_probe_live_columns() {
       TCC_LIVE_COLUMNS=$(printf '%s\n' "$probe_out" | paste -sd ' ' -)
       return 0
     fi
-    case $probe_msg in
-      *locked* | *busy*)
-        if [ "$probe_try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
-          sleep "$TCC_RETRY_SLEEP"
-        fi
-        ;;
-      *)
-        return 2
-        ;;
-    esac
+    if [ "$probe_try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
+      sleep "$TCC_RETRY_SLEEP"
+    fi
   done
-  TCC_PROBE_ERROR="Could not $probe_action TCC's system database after $TCC_RESTORE_TRIES tries: ${probe_msg:-database is locked}."
-  return 1
+  case $probe_msg in
+    *locked* | *busy*)
+      TCC_PROBE_ERROR="Could not $probe_action TCC's system database after $TCC_RESTORE_TRIES tries: ${probe_msg:-database is locked}."
+      return 1
+      ;;
+    *)
+      return 2
+      ;;
+  esac
 }
 tcc_snapshot() {
   claim_generation=$1
