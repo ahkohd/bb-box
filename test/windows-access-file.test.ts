@@ -142,6 +142,9 @@ if ($script:spawnedChild.ExitCode -ne 0) { throw "child exited $($script:spawned
   const encodedMatch = /-EncodedCommand ([A-Za-z0-9+/=]+)/.exec(capturedLine);
   assert.ok(encodedMatch, `expected -EncodedCommand in: ${capturedLine}`);
   const childPayload = Buffer.from(encodedMatch[1]!, "base64").toString("utf16le");
+  assert.equal(capturedLine.includes("60000"), false);
+  assert.equal(childPayload.includes("$c.Connect(60000)"), true, "detached child uses 60 s connect timeout");
+  assert.equal(childPayload.includes("$c.Connect(15000)"), false);
   for (const secret of ["unique-marker-123", "secret-token-value", "APP_SETTING", "BB_REVIEW_SAMPLE", "GH_TOKEN"]) {
     assert.equal(capturedLine.includes(secret), false, `command line must not contain ${secret}`);
     assert.equal(childPayload.includes(secret), false, `encoded child bootstrap must not contain ${secret}`);
@@ -153,11 +156,19 @@ if ($script:spawnedChild.ExitCode -ne 0) { throw "child exited $($script:spawned
   );
 });
 
-test("Start-Detached fails promptly without hanging when the detached process exits before connecting", (t) => {
+test("Start-Detached uses a 60 s pipe connect timeout at both ends", () => {
+  const script = powershellCommand("true");
+  assert.equal(script.includes("$sw.ElapsedMilliseconds -lt 60000"), true);
+  assert.equal(script.includes("$c.Connect(60000)"), true);
+  assert.equal(script.includes("15000"), false);
+});
+
+test("Start-Detached fails promptly and names the log path as a fact when the detached process exits before connecting", (t) => {
   if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
   const root = tempDir("win-detached-fail");
   const temp = join(root, "tmp");
   mkdirSync(temp, { recursive: true });
+  const logPath = join(root, "missing", "job.log");
   const innerScript = `
 Set-StrictMode -Version Latest
 function Invoke-CimMethod {
@@ -175,7 +186,7 @@ function New-CimInstance {
   param($ClassName, [switch]$ClientOnly, $Property)
   return $Property
 }
-Start-Detached { Start-Sleep 1 } job.log | Out-Null
+Start-Detached { Start-Sleep 1 } '${logPath}' | Out-Null
 `;
   const started = Date.now();
   const run = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", powershellCommand(innerScript)], {
@@ -191,6 +202,10 @@ Start-Detached { Start-Sleep 1 } job.log | Out-Null
     },
   });
   assert.notEqual(run.status, 0, "must fail when child exits before connecting");
-  assert.match(run.stderr, /detached process did not connect/);
+  assert.equal(
+    run.stderr.includes(`Cannot start the command: its process ended before it connected. Its log is ${logPath}.`),
+    true,
+    `expected factual log-path error, got: ${run.stderr}`,
+  );
   assert.ok(Date.now() - started < 10_000, `failed promptly in ${Date.now() - started} ms`);
 });

@@ -25,6 +25,7 @@ import { randomBytes } from "node:crypto";
 
 /** The longest command sent on the command line, leaving room for sshd's shell and its arguments. */
 export const COMMAND_LIMIT = 32_000;
+const DETACHED_CONNECT_MS = 60_000;
 
 /** $PSStyle is PowerShell 7's; Windows PowerShell has none and no colours. */
 const SETTINGS =
@@ -44,7 +45,7 @@ const DETACHED =
   "& ([scriptblock]::Create((& {param($p)" +
   "$po=[IO.Pipes.PipeOptions]::None;if([Enum]::IsDefined([IO.Pipes.PipeOptions],'CurrentUserOnly')){$po=[IO.Pipes.PipeOptions]::CurrentUserOnly};" +
   "$c=[IO.Pipes.NamedPipeClientStream]::new('.',$p,[IO.Pipes.PipeDirection]::InOut,$po);" +
-  "try{$c.Connect(15000);$r=[IO.BinaryReader]::new($c,[Text.Encoding]::UTF8,$true);" +
+  `try{$c.Connect(${DETACHED_CONNECT_MS});$r=[IO.BinaryReader]::new($c,[Text.Encoding]::UTF8,$true);` +
   "$k=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);" +
   "$n=$r.ReadInt32();for($i=0;$i -lt $n;$i++){$a=$r.ReadString();$v=$r.ReadString();$null=$k.Add($a);[Environment]::SetEnvironmentVariable($a,$v)};" +
   "$cmd=$r.ReadString();$c.WriteByte(1);$c.Flush()}finally{$c.Dispose()};" +
@@ -80,8 +81,8 @@ const DETACH =
   "CommandLine=$q+$env:ComSpec+$q+' /d /s /c '+$q+$q+[Environment]::ProcessPath+$q+' -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($b))+' >'+$q+$o+$q+' 2>&1'+$q;" +
   "CurrentDirectory=(Get-Location -PSProvider FileSystem).ProviderPath;ProcessStartupInformation=(New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0})};" +
   "if($r.ReturnValue){throw ('Cannot start the command: Win32_Process Create returned '+$r.ReturnValue)};" +
-  "$sw=[Diagnostics.Stopwatch]::StartNew();while(-not $w.IsCompleted -and $sw.ElapsedMilliseconds -lt 15000){if(-not (Get-Process -Id $r.ProcessId -ErrorAction Ignore)){break};$null=$w.Wait(50)};" +
-  "if(-not $w.IsCompleted){throw 'Cannot start the command: detached process did not connect.'};" +
+  `$exited=$false;$sw=[Diagnostics.Stopwatch]::StartNew();while(-not $w.IsCompleted -and $sw.ElapsedMilliseconds -lt ${DETACHED_CONNECT_MS}){if(-not (Get-Process -Id $r.ProcessId -ErrorAction Ignore)){$exited=$true;break};$null=$w.Wait(50)};` +
+  `if(-not $w.IsCompleted){$why=if($exited){'its process ended before it connected'}else{'its process did not connect within ${DETACHED_CONNECT_MS / 1000} s'};throw ('Cannot start the command: '+$why+'. Its log is '+$o+'.')};` +
   "$w.GetAwaiter().GetResult();$s.Write($d,0,$d.Length);$s.Flush();$null=$s.ReadByte()}finally{$s.Dispose()};" +
   "$n=[IO.Path]::GetFileName([Environment]::ProcessPath);$pid0=$null;" +
   "for($i=0;-not $pid0 -and $i -lt 50;$i++){$pid0=(Get-CimInstance Win32_Process -Filter ('ParentProcessId='+$r.ProcessId+' and Name='+[char]39+$n+[char]39)).ProcessId|Select-Object -First 1;if(-not $pid0){Start-Sleep -Milliseconds 100}};" +
