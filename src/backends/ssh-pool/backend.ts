@@ -407,12 +407,13 @@ function macDesktopNotReady(mac: MacStatus | null): string | null {
 function privacyGrantsFix(name: string, missing: readonly RequiredMacGrantId[], sip: boolean | null): string {
   const missingSet = new Set(missing);
   const steps: string[] = [];
+  const cuaFix = "turn on CuaDriver (or add /Applications/CuaDriver.app with + if it is not listed)";
   const accessibilityPaths = ["/usr/bin/osascript", "/usr/libexec/sshd-keygen-wrapper"].filter((path) => missingSet.has(`accessibility:${path}` as RequiredMacGrantId));
   const accessibilityCua = missingSet.has("accessibility:com.trycua.driver");
   if (accessibilityCua || accessibilityPaths.length) {
     const items = [
-      ...(accessibilityCua ? ["turn on CuaDriver"] : []),
-      ...(accessibilityPaths.length ? [`add and turn on ${joinList(accessibilityPaths)} (select +, press Command-Shift-G and enter ${accessibilityPaths.length === 1 ? "the path" : "each path"})`] : []),
+      ...(accessibilityCua ? [cuaFix] : []),
+      ...(accessibilityPaths.length ? [`add and turn on ${joinList(accessibilityPaths)} (select +, press Command-Shift-G and enter ${accessibilityPaths.length === 1 ? "the path" : "each path"}, even if its switch is already on)`] : []),
     ];
     steps.push(`under Accessibility (Device Control and Data Access on macOS 27), ${items.join(" and ")}`);
   }
@@ -421,7 +422,7 @@ function privacyGrantsFix(name: string, missing: readonly RequiredMacGrantId[], 
   if (recordingCua || recordingSsh) {
     const sshNote = sip === false ? "select +, press Command-Shift-G and enter the path, or run setup/ssh-pool/setup-mac.sh with sudo again, which writes it while SIP is off" : "select +, press Command-Shift-G and enter the path";
     const items = [
-      ...(recordingCua ? ["turn on CuaDriver"] : []),
+      ...(recordingCua ? [cuaFix] : []),
       ...(recordingSsh ? [`add and turn on /usr/libexec/sshd-keygen-wrapper (${sshNote})`] : []),
     ];
     steps.push(`under Screen Recording, ${items.join(" and ")}`);
@@ -1584,7 +1585,7 @@ export class SshPoolBackend implements Backend {
       );
     } else pass(ids.HOMES, "Box users cannot enter any person's home.");
     // Either way works (058): it says what each gives.
-    if (mac.sip === true) pass(ids.SIP, "On. Cua Driver has its grants; any other program a box runs needs a person to grant it macOS permissions, in the desktop's viewer.");
+    if (mac.sip === true) pass(ids.SIP, "On. A program a box runs needs a person to grant it macOS permissions, in the desktop's viewer.");
     else if (mac.sip === false) pass(ids.SIP, `Off, so ${PRODUCT} grants box users' programs the macOS permissions they ask for (box_grant). Keep this Mac for agents: with SIP off, a process with root can change the system.`);
     else warn(ids.SIP, `The Mac's helper did not say whether System Integrity Protection is on: it is older than this ${PRODUCT}'s.`, `Run setup-mac.sh again on ${name}.`);
 

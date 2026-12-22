@@ -426,7 +426,7 @@ export function parseGranted(stdout: string): BoxGrants {
   return { blockedBy: grantBlockOf(values), signingIdentity: signing === undefined ? null : signing === "1", grants };
 }
 
-const PERSON_STEP_START = /^(?:Make|Install|Remove|Sign|Turn|Run|Reset|Fix|Check|Open|Release)\b/;
+const PERSON_STEP_START = /^(?:Make|Install|Remove|Sign|Turn|Run|Reset|Fix|Check|Open|Release|Update)\b/;
 
 export function outOfServiceFact(reason: string | null): string {
   if (!reason) return "a reset failed.";

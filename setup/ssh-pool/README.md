@@ -764,6 +764,16 @@ The command waits while the next box user signs in. If the helper restarts
 macOS's user space or the Mac, which ends your SSH session, run it again
 once SSH answers. A Mac takes no `machine` argument.
 
+If the reset stopped because a box left privacy grants while System Integrity
+Protection is on, turn System Integrity Protection off in recovery, then run
+`machine reset` so the helper removes the box's grants and puts the Mac's own
+grants back. If you want to keep System Integrity Protection on, or if the
+reset stopped because TCC's database columns are not known, clear each
+affected service with `tccutil reset <service>` (for example
+`tccutil reset Accessibility` or `tccutil reset ScreenCapture`), then run
+`machine reset`. That clears the Mac's own grants of that kind too, so turn
+them on again in System Settings as `bb box doctor` says.
+
 ## How the pool behaves
 
 What a person who lends machines should know about how the pool uses them.

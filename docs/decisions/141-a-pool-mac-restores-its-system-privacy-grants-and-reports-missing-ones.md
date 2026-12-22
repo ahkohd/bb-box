@@ -124,7 +124,15 @@ transaction, restarts Cua Driver only when rows were put back, and every
      such rows remain, the reset fails, keeps the snapshot and writes nothing,
      naming why (SIP is on, or the columns are not known), the count, up to 3
      grants (permission and sanitised program name with control characters
-     removed and trimmed to length), and System Settings steps for a person. If
+     removed and trimmed to length), and the recovery step for a person.
+     Because the reset has already deleted the app with the box user's home,
+     System Settings does not list it and `tccutil reset <service> <bundle ID>`
+     refuses it; when SIP is on, the step is to turn SIP off in recovery and
+     reset the Mac, and when the columns are not known, the step names
+     `tccutil reset <service>` for each remaining `kTCCService[A-Za-z]+`
+     service across all leftover rows (or to update bb-box and its helper if
+     none matches), followed by resetting the Mac and turning the Mac's own
+     grants on again as `bb box doctor` says. If
      none remain, the snapshot is dropped and the reset passes so the live
      `tcc_grants` check flags missing required grants or reports unknown schema
      with no stored flag. Known limit: if the live table lacks any of those 6

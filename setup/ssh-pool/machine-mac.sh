@@ -1124,7 +1124,7 @@ if ($mode eq "leftovers") {
     $s = substr($s, 0, $limit - 3) . "..." if length($s) > $limit;
     return $s;
   };
-  my @found;
+  my (@found, @tcc_services, %seen_tcc_service);
   while (my $line = <STDIN>) {
     chomp $line;
     next unless $line =~ /^([0-9A-Fa-f]*)\|([0-9A-Fa-f]*)\|([0-9]+)\|([0-9A-Fa-f]*)\|([^|]+)\|([^|]*)\|([^|]+)\|([0-9A-Fa-f]*)$/;
@@ -1134,6 +1134,9 @@ if ($mode eq "leftovers") {
       if (defined($exp) && $av_type eq "integer" && $av_val eq "2" && $cs_type eq "blob" && length($cs_hex) > 0 && csreq_matches($exp, pack("H*", $cs_hex))) {
         next;
       }
+    }
+    if ($svc =~ /^kTCCService([A-Za-z]+)$/) {
+      push @tcc_services, $1 unless $seen_tcc_service{$1}++;
     }
     my $perm = exists $service_names{$svc} ? $service_names{$svc} : do {
       (my $trimmed = $svc) =~ s/^kTCCService//;
@@ -1152,7 +1155,19 @@ if ($mode eq "leftovers") {
   my $noun = $n == 1 ? "1 privacy grant" : "$n privacy grants";
   my $pronoun = $n == 1 ? "it" : "them";
   my $why = $arg1 eq "sip" ? "System Integrity Protection is on" : "TCC\x27s database columns are not known";
-  print "Could not remove $noun the box left because $why: $listed. Remove $pronoun in System Settings, Privacy and Security, then reset the Mac: sudo /usr/local/libexec/bb-box/machine reset\n";
+  my $next;
+  if ($arg1 eq "sip") {
+    $next = "Turn System Integrity Protection off in recovery, then reset the Mac, which removes $pronoun and puts the Mac\x27s own grants back: sudo /usr/local/libexec/bb-box/machine reset";
+  } elsif (@tcc_services) {
+    my @cmds = map { "tccutil reset $_" } @tcc_services;
+    my $cmd_list = @cmds == 1 ? $cmds[0] : join(", ", @cmds[0 .. $#cmds - 1]) . " and $cmds[-1]";
+    my $verb = @cmds == 1 ? "clears" : "clear";
+    my $kinds = @cmds == 1 ? "that kind" : "those kinds";
+    $next = "Run $cmd_list, which $verb the Mac\x27s own grants of $kinds too, then reset the Mac with sudo /usr/local/libexec/bb-box/machine reset, and turn its grants on again as bb box doctor says.";
+  } else {
+    $next = "Update bb-box and its helper on this Mac, then reset it: sudo /usr/local/libexec/bb-box/machine reset";
+  }
+  print "Could not remove $noun the box left because $why: $listed. $next\n";
   exit 0;
 }
 exit 2;

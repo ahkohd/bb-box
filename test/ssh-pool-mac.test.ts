@@ -2728,7 +2728,7 @@ test("when SIP turns on or the schema changes after claim, reset checks leftover
   assert.match(sipAdded.stderr, /\(1 more\)/);
   assert.doesNotMatch(sipAdded.stderr, /[\x00-\x08\x0b-\x1f\x7f]/);
   assert.doesNotMatch(sipAdded.stderr, /dev\.example\.denied/);
-  assert.match(sipAdded.stderr, /Remove them in System Settings, Privacy and Security, then reset the Mac: sudo \/usr\/local\/libexec\/bb-box\/machine reset/);
+  assert.match(sipAdded.stderr, /Turn System Integrity Protection off in recovery, then reset the Mac, which removes them and puts the Mac's own grants back: sudo \/usr\/local\/libexec\/bb-box\/machine reset/);
   assert.equal(existsSync(snapPath), true);
   assert.deepEqual(readFileSync(system), bytesSipAdded);
 
@@ -2746,7 +2746,7 @@ test("when SIP turns on or the schema changes after claim, reset checks leftover
   const bytesSipCsreq = readFileSync(system);
   const sipCsreq = mac.helper(["release", "2"], RELEASE("box_c"));
   assert.equal(sipCsreq.status, 1);
-  assert.match(sipCsreq.stderr, /Could not remove 1 privacy grant the box left because System Integrity Protection is on: Accessibility for dev\.example\.baseline\./);
+  assert.match(sipCsreq.stderr, /Could not remove 1 privacy grant the box left because System Integrity Protection is on: Accessibility for dev\.example\.baseline\. Turn System Integrity Protection off in recovery, then reset the Mac, which removes it and puts the Mac's own grants back: sudo \/usr\/local\/libexec\/bb-box\/machine reset/);
   assert.equal(existsSync(snapPath), true);
   assert.deepEqual(readFileSync(system), bytesSipCsreq);
   sqlite(system, `UPDATE access SET csreq = X'${OSASCRIPT_CSREQ_HEX}' WHERE service = 'kTCCServiceAccessibility' AND client = 'dev.example.baseline';`);
@@ -2799,11 +2799,34 @@ test("when SIP turns on or the schema changes after claim, reset checks leftover
   const bytesSchemaAdded = readFileSync(system);
   const schemaAdded = mac.helper(["release", "6"], RELEASE("box_g"));
   assert.equal(schemaAdded.status, 1);
-  assert.match(schemaAdded.stderr, /Could not remove 1 privacy grant the box left because TCC's database columns are not known: Accessibility for dev\.example\.neweradd\./);
+  assert.match(schemaAdded.stderr, /Could not remove 1 privacy grant the box left because TCC's database columns are not known: Accessibility for dev\.example\.neweradd\. Run tccutil reset Accessibility, which clears the Mac's own grants of that kind too, then reset the Mac with sudo \/usr\/local\/libexec\/bb-box\/machine reset, and turn its grants on again as bb box doctor says\./);
   assert.doesNotMatch(schemaAdded.stderr, /dev\.example\.newerdenied/);
   assert.equal(existsSync(snapPath), true);
   assert.deepEqual(readFileSync(system), bytesSchemaAdded);
-  sqlite(system, "DELETE FROM access WHERE client = 'dev.example.neweradd';");
+  sqlite(
+    system,
+    [
+      "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, granted_by) VALUES ('kTCCServiceAccessibility', 'dev.example.neweradd2', 0, 2, 4, 1, 'system');",
+      "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, granted_by) VALUES ('kTCCServiceListenEvent', 'dev.example.newerlisten', 0, 2, 4, 1, 'system');",
+      "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, granted_by) VALUES ('kTCCServiceScreenCapture', 'dev.example.newercap', 0, 2, 4, 1, 'system');",
+      "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, granted_by) VALUES ('kTCCServiceSystemPolicyAllFiles', 'dev.example.newerfda', 0, 2, 4, 1, 'system');",
+    ].join(" "),
+  );
+  const bytesSchemaMulti = readFileSync(system);
+  const schemaMulti = mac.helper(["reset"], "install=inst_a\n");
+  assert.equal(schemaMulti.status, 1);
+  assert.match(schemaMulti.stderr, /Could not remove 5 privacy grants the box left because TCC's database columns are not known:/);
+  assert.match(schemaMulti.stderr, /\(2 more\)/);
+  assert.match(schemaMulti.stderr, /Run tccutil reset Accessibility, tccutil reset ListenEvent, tccutil reset ScreenCapture and tccutil reset SystemPolicyAllFiles, which clear the Mac's own grants of those kinds too, then reset the Mac with sudo \/usr\/local\/libexec\/bb-box\/machine reset, and turn its grants on again as bb box doctor says\./);
+  assert.deepEqual(readFileSync(system), bytesSchemaMulti);
+  sqlite(system, "DELETE FROM access WHERE client LIKE 'dev.example.newer%'; INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, granted_by) VALUES ('custom-service_1', 'dev.example.newerbadsvc', 0, 2, 4, 1, 'system');");
+  const bytesSchemaBadSvc = readFileSync(system);
+  const schemaBadSvc = mac.helper(["reset"], "install=inst_a\n");
+  assert.equal(schemaBadSvc.status, 1);
+  assert.match(schemaBadSvc.stderr, /Update bb-box and its helper on this Mac, then reset it: sudo \/usr\/local\/libexec\/bb-box\/machine reset/);
+  assert.doesNotMatch(schemaBadSvc.stderr, /tccutil/);
+  assert.deepEqual(readFileSync(system), bytesSchemaBadSvc);
+  sqlite(system, "DELETE FROM access WHERE client LIKE 'dev.example.newer%';");
   const bytesSchemaCleared = readFileSync(system);
   assert.equal(mac.helper(["reset"], "install=inst_a\n").status, 0);
   assert.deepEqual(readFileSync(system), bytesSchemaCleared);
