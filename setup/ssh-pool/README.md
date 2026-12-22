@@ -278,9 +278,10 @@ person at the Mac or on Screen Sharing:
 2. Select the (i) beside Remote Login, and turn on Allow full disk access
    for remote users. Without it, the reset cannot remove the folders macOS
    protects in a box user's home, such as `~/Library/Mail`.
-3. Turn on CuaDriver under Accessibility and under Screen Recording, in
-   Privacy and Security.
-4. Under Accessibility, also add and turn on `/usr/bin/osascript` and
+3. Turn on CuaDriver under Accessibility (Device Control and Data Access
+   on macOS 27) and under Screen Recording, in Privacy and Security.
+4. Under Accessibility (Device Control and Data Access on macOS 27), also
+   add and turn on `/usr/bin/osascript` and
    `/usr/libexec/sshd-keygen-wrapper`. Screen Sharing ignores a viewer that
    is not Apple's, so a person's keys and pointer in the desktop's viewer go
    to a helper that `osascript` runs in the box user's session over SSH

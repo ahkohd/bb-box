@@ -504,8 +504,8 @@ echo "Then, at the Mac or through Screen Sharing:"
 echo
 echo "1. Turn on Screen Sharing in System Settings, General, Sharing, if it is off. Under its options, allow all users, and leave the VNC password off."
 echo "2. In System Settings, General, Sharing, select the (i) beside Remote Login, and turn on Allow full disk access for remote users. Without it, the reset cannot remove the protected folders a box's user has, such as ~/Library/Mail."
-echo "3. Turn on CuaDriver under Accessibility and under Screen Recording, in System Settings, Privacy and Security."
-echo "4. Under Accessibility, also add and turn on /usr/bin/osascript and /usr/libexec/sshd-keygen-wrapper: select +, press Command-Shift-G and enter each path. A person's keys and pointer in the desktop's viewer reach the box user's session through them, as Screen Sharing ignores them."
+echo "3. Turn on CuaDriver under Accessibility (Device Control and Data Access on macOS 27) and under Screen Recording, in System Settings, Privacy and Security."
+echo "4. Under Accessibility (Device Control and Data Access on macOS 27), also add and turn on /usr/bin/osascript and /usr/libexec/sshd-keygen-wrapper: select +, press Command-Shift-G and enter each path. A person's keys and pointer in the desktop's viewer reach the box user's session through them, as Screen Sharing ignores them."
 step=5
 if [ "$xcode" = no ]; then
   echo "$step. If boxes need Xcode or the iOS Simulator, install Xcode in /Applications, then run setup-mac.sh again."

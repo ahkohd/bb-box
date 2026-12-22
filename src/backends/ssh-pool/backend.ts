@@ -414,7 +414,7 @@ function privacyGrantsFix(name: string, missing: readonly RequiredMacGrantId[], 
       ...(accessibilityCua ? ["turn on CuaDriver"] : []),
       ...(accessibilityPaths.length ? [`add and turn on ${joinList(accessibilityPaths)} (select +, press Command-Shift-G and enter ${accessibilityPaths.length === 1 ? "the path" : "each path"})`] : []),
     ];
-    steps.push(`under Accessibility, ${items.join(" and ")}`);
+    steps.push(`under Accessibility (Device Control and Data Access on macOS 27), ${items.join(" and ")}`);
   }
   const recordingCua = missingSet.has("screen-recording:com.trycua.driver");
   const recordingSsh = missingSet.has("screen-recording:/usr/libexec/sshd-keygen-wrapper");
@@ -450,7 +450,7 @@ function privacyGrantsUnknown(name: string, reason: MacGrantsUnknownReason): { r
   }
   return {
     detail: "Could not read the Mac's system privacy database. The Mac stays in use.",
-    fix: `On ${name}: ${FULL_DISK_FIX} Check that /Library/Application Support/com.apple.TCC/TCC.db is readable as root.`,
+    fix: `Another program may be using the database, so run the doctor again first. If it still cannot be read, on ${name}: ${FULL_DISK_FIX} Check that /Library/Application Support/com.apple.TCC/TCC.db is readable as root.`,
   };
 }
 
@@ -1225,7 +1225,13 @@ export class SshPoolBackend implements Backend {
     if (!view || !this.#lists(view.machine, "macos-desktop")) return [];
     const required = view.probe.status?.mac?.requiredGrants;
     if (required?.state !== "missing") return [];
-    return [{ severity: "warning", label: "Privacy grants", message: `Missing macOS privacy grants on ${view.machine.name}: ${missingGrantsWords(required.missing)}.` }];
+    return [
+      {
+        severity: "warning",
+        label: "Privacy grants",
+        message: `Missing macOS privacy grants on ${view.machine.name}: ${missingGrantsWords(required.missing)}. bb box doctor gives the steps to turn them on.`,
+      },
+    ];
   }
 
   /**
@@ -1620,8 +1626,9 @@ export class SshPoolBackend implements Backend {
       );
     }
     const lacking = [...(grants?.accessibility === false ? ["Accessibility"] : []), ...(grants?.screenRecording === false ? ["Screen Recording"] : [])];
+    const lackingFix = [...(grants?.accessibility === false ? ["Accessibility (Device Control and Data Access on macOS 27)"] : []), ...(grants?.screenRecording === false ? ["Screen Recording"] : [])];
     if (lacking.length) {
-      fail(ids.GRANTS, `Cua Driver lacks ${lacking.join(" and ")}, so computer use cannot ${grants?.screenRecording === false ? "see" : "act on"} the desktop.`, `On ${name}, turn on CuaDriver under ${lacking.join(" and under ")}, in System Settings, Privacy and Security.`);
+      fail(ids.GRANTS, `Cua Driver lacks ${lacking.join(" and ")}, so computer use cannot ${grants?.screenRecording === false ? "see" : "act on"} the desktop.`, `On ${name}, turn on CuaDriver under ${lackingFix.join(" and under ")}, in System Settings, Privacy and Security.`);
     } else if (grants?.accessibility && grants.screenRecording) pass(ids.GRANTS, "Accessibility and Screen Recording, so computer use works.");
     else warn(ids.GRANTS, "Cua Driver did not say its grants: no box user is at the console, or Cua did not answer.", `Check that the box user is at ${name}'s console and that setup-mac.sh installed Cua Driver there.`);
     // A one-point pointer move, posted in the box user's session as a viewer's input is, and read back (#406).
@@ -1630,7 +1637,7 @@ export class SshPoolBackend implements Backend {
       fail(
         ids.INPUT,
         "A pointer move posted in the box user's session did not move the pointer, so a person cannot type or click in the desktop's viewer.",
-        `On ${name}, turn on osascript and sshd-keygen-wrapper under Accessibility, in System Settings, Privacy and Security, as setup-mac.sh's steps for a person say.`,
+        `On ${name}, turn on osascript and sshd-keygen-wrapper under Accessibility (Device Control and Data Access on macOS 27), in System Settings, Privacy and Security, as setup-mac.sh's steps for a person say.`,
       );
     } else warn(ids.INPUT, "The Mac did not say whether a viewer's input posts: no box user is at the console, or osascript did not answer.", `Check that the box user is at ${name}'s console.`);
   }

@@ -1063,7 +1063,7 @@ describe("An SSH host pool of Macs (047)", () => {
     assert.match(check("machine.bad.fulldisk")!.fix!, /^On bad: In System Settings, General, Sharing, select the \(i\) beside Remote Login/);
     assert.equal(check("machine.bad.grants")?.detail, "Cua Driver lacks Screen Recording, so computer use cannot see the desktop.");
     assert.equal(check("machine.bad.input")?.detail, "A pointer move posted in the box user's session did not move the pointer, so a person cannot type or click in the desktop's viewer.");
-    assert.match(check("machine.bad.input")!.fix!, /^On bad, turn on osascript and sshd-keygen-wrapper under Accessibility/);
+    assert.match(check("machine.bad.input")!.fix!, /^On bad, turn on osascript and sshd-keygen-wrapper under Accessibility \(Device Control and Data Access on macOS 27\), in System Settings, Privacy and Security/);
     assert.match(check("machine.bad.state")!.detail, /^Out of service: FileVault is on/);
     assert.deepEqual(status("away").filter((line) => /signin|grants|input/.test(line)), ["signin fail", "grants warn", "input warn"]);
     assert.equal(check("machine.away.signin")?.detail, "Box user bbx-0 is not signed in at the console.");
@@ -1232,13 +1232,15 @@ describe("An SSH host pool of Macs (047)", () => {
 
     const { guest } = await acquire(backend, "macos");
     assert.equal(guest.ref, "flagged");
-    assert.deepEqual(backend.guestIssues!(guest), [
+    const issues = backend.guestIssues!(guest);
+    assert.deepEqual(issues, [
       {
         severity: "warning",
         label: "Privacy grants",
-        message: "Missing macOS privacy grants on flagged: Accessibility for Cua Driver and /usr/bin/osascript; Screen Recording for /usr/libexec/sshd-keygen-wrapper.",
+        message: "Missing macOS privacy grants on flagged: Accessibility for Cua Driver and /usr/bin/osascript; Screen Recording for /usr/libexec/sshd-keygen-wrapper. bb box doctor gives the steps to turn them on.",
       },
     ]);
+    assert.deepEqual(adviceIn(issues[0]!.message), []);
     await backend.release(guest, releaseHooks().hooks);
 
     const flaggedDoctor = await backend.doctor();
@@ -1246,13 +1248,14 @@ describe("An SSH host pool of Macs (047)", () => {
     assert.equal(flaggedPrivacy?.status, "fail");
     assert.match(flaggedPrivacy!.detail, /Accessibility for Cua Driver and \/usr\/bin\/osascript; Screen Recording for \/usr\/libexec\/sshd-keygen-wrapper/);
     assert.match(flaggedPrivacy!.fix!, /System Settings, Privacy and Security/);
+    assert.match(flaggedPrivacy!.fix!, /under Accessibility \(Device Control and Data Access on macOS 27\)/);
     assert.match(flaggedPrivacy!.fix!, /setup-mac\.sh with sudo again, which writes it while SIP is off/);
     assert.match(flaggedDoctor.checks.find((check) => check.id === "machine.flagged.state")!.detail, /Not lent for macos-desktop: missing macOS privacy grants:/);
 
     clearFlag(flagged, "sip-off");
     setFlag(flagged, "tcc-grants", "missing:accessibility:/usr/libexec/sshd-keygen-wrapper,screen-recording:com.trycua.driver");
     const sipOnFix = (await backend.doctor()).checks.find((check) => check.id === "machine.flagged.privacy")?.fix ?? "";
-    assert.match(sipOnFix, /under Accessibility, add and turn on \/usr\/libexec\/sshd-keygen-wrapper/);
+    assert.match(sipOnFix, /under Accessibility \(Device Control and Data Access on macOS 27\), add and turn on \/usr\/libexec\/sshd-keygen-wrapper/);
     assert.match(sipOnFix, /under Screen Recording, turn on CuaDriver/);
     assert.doesNotMatch(sipOnFix, /SIP is off/);
 
@@ -1276,6 +1279,7 @@ describe("An SSH host pool of Macs (047)", () => {
     assert.match(privacyOf("schema")!.detail, /columns are not ones this BB Box knows\. The Mac stays in use\./);
     assert.equal(privacyOf("unread")?.status, "warn");
     assert.match(privacyOf("unread")!.detail, /Could not read the Mac's system privacy database\. The Mac stays in use\./);
+    assert.match(privacyOf("unread")!.fix!, /Another program may be using the database, so run the doctor again first\..*Allow full disk access for remote users/);
     assert.equal(privacyOf("nosql")?.status, "warn");
     assert.match(privacyOf("nosql")!.detail, /sqlite3 is missing\. The Mac stays in use\./);
     assert.equal(privacyOf("unreq")?.status, "warn");

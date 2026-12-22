@@ -211,5 +211,14 @@ transaction, restarts Cua Driver only when rows were put back, and every
   differ).
 - A box that signs its own app as `com.trycua.driver` cannot poison Cua
   Driver's system grant across a reset or disguise a missing grant as healthy.
-- A live check on a real pool Mac runs separately to confirm Cua Driver's
-  restart and TCC restore behaviour on macOS 27.
+- Measured on macOS 27.0 (26A428): with SIP off, macOS does not enforce Full
+  Disk Access, so root and an administrator could read
+  `/Library/Application Support/com.apple.TCC/TCC.db` with the grant denied,
+  and `fulldisk` stayed `1`. With SIP off, an unreadable database therefore
+  means a lock or an I/O error rather than missing Full Disk Access; the Full
+  Disk Access check stays as it is (and still applies with SIP on and on
+  versions that enforce it), and the `unreadable` doctor fix tells a person
+  to run the doctor again first in case another program held the database
+  before checking Full Disk Access.
+- Live verification on macOS 27.0 (26A428) confirmed the helper's snapshot,
+  restore, live grant status and Cua Driver restart behaviour.

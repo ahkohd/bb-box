@@ -718,7 +718,8 @@ test("setup-mac.sh makes the admin user, installs the helper, template, Homebrew
   assert.ok(result.stdout.includes("\n  192.0.2.30 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMacHostKeyForTests\n"));
   assert.ok(result.stdout.includes("\n1. Turn on Screen Sharing in System Settings, General, Sharing, if it is off."));
   assert.ok(result.stdout.includes("\n2. In System Settings, General, Sharing, select the (i) beside Remote Login, and turn on Allow full disk access for remote users."));
-  assert.ok(result.stdout.includes("\n4. Under Accessibility, also add and turn on /usr/bin/osascript and /usr/libexec/sshd-keygen-wrapper: select +, press Command-Shift-G and enter each path."));
+  assert.ok(result.stdout.includes("\n3. Turn on CuaDriver under Accessibility (Device Control and Data Access on macOS 27) and under Screen Recording, in System Settings, Privacy and Security."));
+  assert.ok(result.stdout.includes("\n4. Under Accessibility (Device Control and Data Access on macOS 27), also add and turn on /usr/bin/osascript and /usr/libexec/sshd-keygen-wrapper: select +, press Command-Shift-G and enter each path."));
   assert.ok(result.stdout.includes("\n5. If boxes need Xcode or the iOS Simulator, install Xcode in /Applications, then run setup-mac.sh again.\n"));
   assert.ok(!result.stdout.includes("Restart the Mac"), "nobody was at the console, so the first box user is signed in");
   assert.ok(!result.stdout.includes("Check these"), result.stdout);
