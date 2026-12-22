@@ -1204,7 +1204,7 @@ describe("An SSH host pool of Macs (047)", () => {
     assert.deepEqual(overlapChecks([pool(`mini ${FAKE_MAC} macos via=jump@192.0.2.9`).backend, tart]), [], "a Mac through a jump host is on another network");
   });
 
-  it("holds a Mac with missing privacy grants back from macos-desktop, keeps lending macos, reports them in members, guestIssues and doctor, and lends macos-desktop again once restored (141)", async () => {
+  it("holds a Mac with missing privacy grants back from macos-desktop, keeps lending macos, reports them in guestIssues and doctor, and lends macos-desktop again once restored (141)", async () => {
     const flagged = "192.0.2.101";
     const unknownSchema = "192.0.2.102";
     const unreadable = "192.0.2.103";
@@ -1227,9 +1227,6 @@ describe("An SSH host pool of Macs (047)", () => {
 
     const m = await member(backend, "flagged");
     assert.equal(m.state, "free");
-    assert.deepEqual(m.unavailableKinds, {
-      "macos-desktop": "Missing macOS privacy grants: Accessibility for Cua Driver and /usr/bin/osascript; Screen Recording for /usr/libexec/sshd-keygen-wrapper.",
-    });
 
     const { guest } = await acquire(backend, "macos");
     assert.equal(guest.ref, "flagged");

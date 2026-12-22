@@ -640,7 +640,6 @@ export interface PoolMember {
   readonly state: "free" | "held" | "resetting" | "out-of-service";
   /** Why it is out of service. */
   readonly reason: string | null;
-  readonly unavailableKinds?: Readonly<Record<string, string>>;
   /** When it entered its state. */
   readonly since: number;
   /** Counts resets, so a claim can check the machine was reset since its last box. */

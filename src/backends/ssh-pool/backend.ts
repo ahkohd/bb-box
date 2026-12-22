@@ -1206,19 +1206,15 @@ export class SshPoolBackend implements Backend {
   }
 
   async members(signal?: AbortSignal): Promise<readonly PoolMember[]> {
-    return (await this.#survey(signal)).map((view) => {
-      const unavailable = this.#unavailableKinds(view);
-      return {
-        ref: view.machine.name,
-        host: view.machine.name,
-        kinds: view.machine.kinds,
-        state: view.state,
-        reason: view.state === "out-of-service" ? view.reason : null,
-        ...(unavailable ? { unavailableKinds: unavailable } : {}),
-        since: view.since,
-        generation: view.generation,
-      };
-    });
+    return (await this.#survey(signal)).map((view) => ({
+      ref: view.machine.name,
+      host: view.machine.name,
+      kinds: view.machine.kinds,
+      state: view.state,
+      reason: view.state === "out-of-service" ? view.reason : null,
+      since: view.since,
+      generation: view.generation,
+    }));
   }
 
   guestIssues(guest: Guest): readonly GuestIssue[] {
@@ -1661,15 +1657,6 @@ export class SshPoolBackend implements Backend {
   /** The machine's kinds include `kind`. */
   #lists(machine: SshPoolMachine, kind: string): boolean {
     return machine.kinds.includes(kind as SshPoolKind);
-  }
-
-  #unavailableKinds(view: View): Readonly<Record<string, string>> | null {
-    const unavailable: Record<string, string> = {};
-    for (const kind of view.machine.kinds) {
-      const reason = this.#ready(view, kind);
-      if (reason !== null) unavailable[kind] = reason;
-    }
-    return Object.keys(unavailable).length ? unavailable : null;
   }
 
   /** Why a free machine cannot serve `kind` now, or null when it can. */

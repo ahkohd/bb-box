@@ -43,7 +43,10 @@ transaction, restarts Cua Driver only when rows were put back, and every
    indirect-object BLOB byte for byte. Before taking a snapshot, a claim always
    removes any earlier snapshot (`tcc-snapshot.db`, `tcc-before`,
    `cua-restart`), even when it takes none (SIP on, unknown schema, unreadable
-   database or missing `sqlite3`).
+   database or missing `sqlite3`). When SIP is off and the schema is known,
+   snapshot reads and writes retry up to 3 times with a 5 s busy timeout; if
+   the snapshot still fails, `machine claim` fails with a clear message and
+   undoes itself so a box is never lent without a baseline.
 2. **One-transaction restore.** During `finish`, when `tcc-snapshot.db` belongs
    to the generation being reset, SIP is off, and the live database's schema is
    known and matches the snapshot's columns, the helper attaches the snapshot
@@ -95,10 +98,14 @@ transaction, restarts Cua Driver only when rows were put back, and every
    succeeds. A second run over an already-restored database changes nothing.
    With SIP on, an unknown schema, or live columns that differ from the
    snapshot's, the helper writes nothing.
-5. **Cua Driver restart.** When and only when the restore put at least one row
-   back, the helper records `/var/db/bb-box/cua-restart` before removing the
-   snapshot. After the next box user is signed in at the console (surviving
-   exit 10 re-runs, userspace restarts and Mac restarts), the helper runs
+5. **Cua Driver restart.** When and only when the restore has at least one row
+   to put back, the helper persists `/var/db/bb-box/cua-restart` (with the
+   held generation) inside the `BEGIN IMMEDIATE` transaction right before
+   `COMMIT`, and clears it if the transaction fails without committing or finds
+   nothing to restore (while keeping a pre-existing marker for the same
+   generation if a crash occurred between `COMMIT` and removing the snapshot).
+   After the next box user is signed in at the console (surviving exit 10
+   re-runs, userspace restarts and Mac restarts), the helper runs
    `launchctl kickstart -k gui/<uid>/com.trycua.cua-driver` and removes the
    marker. A failed kick does not fail the reset.
 6. **Live required-grant check.** Every `machine status` reads the system
@@ -123,7 +130,7 @@ transaction, restarts Cua Driver only when rows were put back, and every
      and, only with SIP off, `/usr/libexec/sshd-keygen-wrapper` (1), because
      `setup-mac.sh` writes that row only with SIP off and leaves it out of the
      steps for a person.
-7. **Placement, doctor, PoolMember and Monitor.**
+7. **Placement, doctor and Monitor.**
    - Missing grants hold a free Mac back from `macos-desktop` through `#ready`
      (as Screen Sharing off does) while still lending `macos` and `ios` slots.
      The refusal names each missing grant (program and permission). Once the
@@ -136,16 +143,18 @@ transaction, restarts Cua Driver only when rows were put back, and every
    - Missing grants fail `machine.<machine>.privacy`, naming each missing grant
      and giving System Settings steps for a person (noting `setup-mac.sh` for
      `sshd-keygen-wrapper` Screen Recording while SIP is off), and appear in
-     `machine.<machine>.state`, `PoolMember.unavailableKinds`, and the Monitor
-     health issues (`Backend.guestIssues`) for a running box on that Mac.
+     `machine.<machine>.state` and the Monitor health issues
+     (`Backend.guestIssues`) for a running box on that Mac.
 8. **Upgrades and rolling deploys.**
    - `HELPER_VERSION` stays at 1. When an updated bb-box talks to an older
      helper that omits `tcc_grants`, the Mac stays in use and
      `machine.<machine>.privacy` warns to run `setup-mac.sh` again.
    - An older bb-box ignores the new `tcc_grants=` line in `status`.
    - If a claim made before an update left an old-format `tcc-before` key file,
-     the reset still deletes added rows from it as before, cannot put deleted
-     rows back, and the live `tcc_grants` check reports anything missing.
+     the reset deletes added rows in one transaction with the same busy timeout
+     and retries, failing the reset and keeping `tcc-before` if writes still
+     fail; it cannot put deleted rows back, and the live `tcc_grants` check
+     reports anything missing.
 
 ## Consequences
 
@@ -153,8 +162,8 @@ transaction, restarts Cua Driver only when rows were put back, and every
   use or viewer input for later boxes: the reset restores the Mac's rows and
   restarts Cua Driver for the next box user.
 - A damaged baseline, or a Mac with SIP on whose grants were cleared, is held
-  back from `macos-desktop` immediately and named in refusals, the doctor,
-  `PoolMember` and the Monitor, while still serving `macos` boxes.
+  back from `macos-desktop` immediately and named in refusals, the doctor and
+  the Monitor, while still serving `macos` boxes.
 - Plain `machine status` runs 8 processes for the grant check on the healthy
   path: 1 read-only `sqlite3` query, 1 `perl` evaluator, 3 `codesign -d -r-`
   calls and 3 `csreq -r- -b` calls (calling `csreq -r- -t` only when raw bytes

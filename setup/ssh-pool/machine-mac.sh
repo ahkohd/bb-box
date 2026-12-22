@@ -93,8 +93,6 @@ DATA=$ROOT/System/Volumes/Data
 LOGINWINDOW=/Library/Preferences/com.apple.loginwindow
 # Only a process with Full Disk Access can read it.
 TCC="/Library/Application Support/com.apple.TCC/TCC.db"
-TCC_COLUMNS_MACOS_26="service client client_type auth_value auth_reason auth_version csreq policy_id indirect_object_identifier_type indirect_object_identifier indirect_object_code_identity flags last_modified pid pid_version boot_uuid last_reminded"
-TCC_COLUMNS_MACOS_27="$TCC_COLUMNS_MACOS_26 one_time_reprompt_eligible reminder_count"
 TCC_SNAPSHOT=$STATE/tcc-snapshot.db
 TCC_CUA_RESTART=$STATE/cua-restart
 TCC_BUSY_TIMEOUT_MS=5000
@@ -584,9 +582,11 @@ status() {
   if launchctl print system/com.apple.screensharing >/dev/null 2>&1; then echo screensharing=1; else echo screensharing=0; fi
   if full_disk; then fulldisk_state=1; else fulldisk_state=0; fi
   echo "fulldisk=$fulldisk_state"
+  # System Integrity Protection: off lets the helper grant permissions (058).
   case $(csrutil status 2>/dev/null) in *disabled*) sip_state=0 ;; *enabled*) sip_state=1 ;; *) sip_state= ;; esac
   echo "sip=$sip_state"
   tcc_grants_status "$sip_state" "$fulldisk_state"
+  # The desktop as video (060), once setup-mac.sh has built it.
   if [ -x /usr/local/bin/bb-box-stream ]; then echo stream=1; else echo stream=0; fi
   case ${1:-} in
     xcode) xcode ;;
@@ -896,7 +896,13 @@ leftovers() {
   done | awk '{ n++; k += $1 } END { printf "%d %d\n", n, k }'
 }
 
+# 058: on a Mac whose owner turned System Integrity Protection off, TCC's
+# databases can be written, so the helper grants the box user's programs
+# what macOS would ask a person for, and the reset removes it again.
 sip_off() { csrutil status 2>/dev/null | grep -q 'status: disabled'; }
+# The columns of TCC's access table that this helper writes, as on macOS 26 and 27.
+TCC_COLUMNS_MACOS_26="service client client_type auth_value auth_reason auth_version csreq policy_id indirect_object_identifier_type indirect_object_identifier indirect_object_code_identity flags last_modified pid pid_version boot_uuid last_reminded"
+TCC_COLUMNS_MACOS_27="$TCC_COLUMNS_MACOS_26 one_time_reprompt_eligible reminder_count"
 tcc_columns_known() {
   [ "$1" = "$TCC_COLUMNS_MACOS_26" ] || [ "$1" = "$TCC_COLUMNS_MACOS_27" ]
 }
@@ -1121,42 +1127,133 @@ user_tcc() {
   lsof -p "$pid" -Fn 2>/dev/null | sed -n 's/^n//p' | grep '/com\.apple\.TCC/TCC\.db$' | head -n 1
 }
 sql() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"; }
+# Each row of TCC database $1 as service, client, type and indirect object, a line each.
 tcc_keys() { sqlite3 -readonly -cmd ".timeout $TCC_BUSY_TIMEOUT_MS" "$1" "PRAGMA query_only = ON; select service || char(9) || client || char(9) || client_type || char(9) || indirect_object_identifier from access order by 1;" 2>/dev/null; }
+tcc_probe_live_columns() {
+  probe_action=$1
+  probe_err=$STATE/tcc-probe.err.$$
+  probe_try=0
+  TCC_LIVE_COLUMNS=''
+  TCC_PROBE_ERROR=''
+  while [ "$probe_try" -lt "$TCC_RESTORE_TRIES" ]; do
+    probe_try=$((probe_try + 1))
+    probe_out=$(sqlite3 -readonly -cmd ".timeout $TCC_BUSY_TIMEOUT_MS" "$ROOT$TCC" "PRAGMA query_only = ON; SELECT name FROM pragma_table_info('access') ORDER BY cid;" 2>"$probe_err")
+    probe_rc=$?
+    probe_msg=$(tail -n 2 "$probe_err" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    rm -f "$probe_err"
+    if [ "$probe_rc" -eq 0 ]; then
+      TCC_LIVE_COLUMNS=$(printf '%s\n' "$probe_out" | paste -sd ' ' -)
+      return 0
+    fi
+    case $probe_msg in
+      *locked* | *busy*)
+        if [ "$probe_try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
+          sleep "$TCC_RETRY_SLEEP"
+        fi
+        ;;
+      *)
+        return 2
+        ;;
+    esac
+  done
+  TCC_PROBE_ERROR="Could not $probe_action TCC's system database after $TCC_RESTORE_TRIES tries: ${probe_msg:-database is locked}."
+  return 1
+}
 tcc_snapshot() {
   claim_generation=$1
   rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$TCC_CUA_RESTART"
-  sip_off && command -v sqlite3 >/dev/null 2>&1 || return 0
-  columns=$(tcc_columns "$ROOT$TCC")
-  tcc_columns_known "$columns" || return 0
+  sip_off && command -v sqlite3 >/dev/null 2>&1 && full_disk || return 0
+  tcc_probe_live_columns snapshot
+  probe_status=$?
+  if [ "$probe_status" -eq 1 ]; then
+    printf '%s\n' "$TCC_PROBE_ERROR" >&2
+    return 1
+  fi
+  [ "$probe_status" -eq 0 ] || return 0
+  tcc_columns_known "$TCC_LIVE_COLUMNS" || return 0
   tmp=$TCC_SNAPSHOT.new.$$
-  rm -f "$tmp"
-  if (
-    umask 077
-    sqlite3 "$tmp" <<SQL
+  err_file=$STATE/tcc-snapshot.err.$$
+  try=0
+  last_err=''
+  while [ "$try" -lt "$TCC_RESTORE_TRIES" ]; do
+    try=$((try + 1))
+    rm -f "$tmp"
+    if (
+      umask 077
+      sqlite3 "$tmp" <<SQL
 .bail on
 .timeout $TCC_BUSY_TIMEOUT_MS
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-INSERT INTO meta (key, value) VALUES ('generation', $(sql "$claim_generation")), ('columns', $(sql "$columns"));
+INSERT INTO meta (key, value) VALUES ('generation', $(sql "$claim_generation")), ('columns', $(sql "$TCC_LIVE_COLUMNS"));
 ATTACH DATABASE $(sql "$ROOT$TCC") AS live;
 CREATE TABLE access AS SELECT * FROM live.access;
 DETACH DATABASE live;
 SQL
-  ) >/dev/null 2>&1; then
-    mv -f "$tmp" "$TCC_SNAPSHOT"
-  else
-    rm -f "$tmp"
-  fi
+    ) >/dev/null 2>"$err_file" && [ ! -d "$TCC_SNAPSHOT" ] && mv -f "$tmp" "$TCC_SNAPSHOT" 2>>"$err_file" && [ -f "$TCC_SNAPSHOT" ]; then
+      rm -f "$err_file"
+      return 0
+    fi
+    last_err=$(tail -n 2 "$err_file" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    rm -f "$tmp" "$err_file"
+    if [ "$try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
+      sleep "$TCC_RETRY_SLEEP"
+    fi
+  done
+  printf "Could not snapshot TCC's system database after %s tries: %s.\n" "$TCC_RESTORE_TRIES" "${last_err:-sqlite3 failed}" >&2
+  return 1
+}
+tcc_restore_old_format_once() {
+  live_keys=$(sqlite3 -readonly -cmd ".timeout $TCC_BUSY_TIMEOUT_MS" "$ROOT$TCC" "PRAGMA query_only = ON; select service || char(9) || client || char(9) || client_type || char(9) || indirect_object_identifier from access order by 1;") || return 1
+  [ -n "$live_keys" ] || return 0
+  added=$(printf '%s\n' "$live_keys" | sort | comm -23 - "$STATE/tcc-before")
+  [ -n "$added" ] || return 0
+  {
+    printf '.bail on\n.timeout %s\nBEGIN IMMEDIATE;\n' "$TCC_BUSY_TIMEOUT_MS"
+    printf '%s\n' "$added" | while IFS="$(printf '\t')" read -r service client type object; do
+      number "$type" || continue
+      printf 'DELETE FROM access WHERE service = %s AND client = %s AND client_type = %s AND indirect_object_identifier = %s;\n' \
+        "$(sql "$service")" "$(sql "$client")" "$type" "$(sql "$object")"
+    done
+    printf 'COMMIT;\n'
+  } | sqlite3 "$ROOT$TCC"
 }
 tcc_restore_old_format() {
-  if sip_off && tcc_known "$ROOT$TCC"; then
-    tcc_keys "$ROOT$TCC" | sort | comm -23 - "$STATE/tcc-before" | while IFS="$(printf '\t')" read -r service client type object; do
-      sqlite3 -cmd ".timeout $TCC_BUSY_TIMEOUT_MS" "$ROOT$TCC" "DELETE FROM access WHERE service = $(sql "$service") AND client = $(sql "$client") AND client_type = $type AND indirect_object_identifier = $(sql "$object");"
-    done
+  if ! sip_off; then
+    rm -f "$STATE/tcc-before" "$STATE/grants"
+    return 0
   fi
-  rm -f "$STATE/tcc-before" "$STATE/grants"
+  command -v sqlite3 >/dev/null 2>&1 && full_disk || { rm -f "$STATE/grants"; return 0; }
+  tcc_probe_live_columns restore
+  probe_status=$?
+  [ "$probe_status" -ne 1 ] || fail "$TCC_PROBE_ERROR"
+  [ "$probe_status" -eq 0 ] || { rm -f "$STATE/grants"; return 0; }
+  if ! tcc_columns_known "$TCC_LIVE_COLUMNS"; then
+    rm -f "$STATE/tcc-before" "$STATE/grants"
+    return 0
+  fi
+  err_file=$STATE/tcc-restore.err.$$
+  try=0
+  last_err=''
+  while [ "$try" -lt "$TCC_RESTORE_TRIES" ]; do
+    try=$((try + 1))
+    if tcc_restore_old_format_once >/dev/null 2>"$err_file"; then
+      rm -f "$err_file" "$STATE/tcc-before" "$STATE/grants"
+      return 0
+    fi
+    last_err=$(tail -n 2 "$err_file" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    rm -f "$err_file"
+    if [ "$try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
+      sleep "$TCC_RETRY_SLEEP"
+    fi
+  done
+  fail "Could not restore TCC's system database after $TCC_RESTORE_TRIES tries: ${last_err:-sqlite3 failed}."
 }
 tcc_restore_once() {
   columns=$1
+  held_generation=$2
+  count_file=$3
+  commit_sql=$4
+  mark_script=$5
   col_list=$(printf '%s' "$columns" | tr ' ' ',')
   s_col_list=$(printf '%s' "$columns" | sed 's/[^ ][^ ]*/s.&/g; s/ /, /g')
   candidates=$(sqlite3 -readonly "$ROOT$TCC" <<SQL
@@ -1186,7 +1283,23 @@ WHERE (
 SQL
   ) || return 1
   healthy_inserts=$(printf '%s\n' "$candidates" | perl -e "$TCC_GRANTS_PERL" healthy-sql 0 0 "$ROOT" "$CUA_BUNDLE" "$CUA_APP" "$TCC_COLUMNS_MACOS_26" "$TCC_COLUMNS_MACOS_27") || return 1
-  sqlite3 "$ROOT$TCC" <<SQL
+  rm -f "$count_file" "$commit_sql" "$mark_script"
+  cat >"$mark_script" <<'MARK_EOF'
+n=$(cat "$TCC_COUNT_FILE" 2>/dev/null)
+case $n in
+  0) printf 'COMMIT;\n' >"$TCC_COMMIT_SQL" ;;
+  [1-9]*)
+    if printf '%s\n' "$TCC_MARKER_GEN" >"$TCC_MARKER_FILE.new.$$" && mv -f "$TCC_MARKER_FILE.new.$$" "$TCC_MARKER_FILE"; then
+      printf 'COMMIT;\n' >"$TCC_COMMIT_SQL"
+    else
+      rm -f "$TCC_MARKER_FILE.new.$$"
+      printf 'ROLLBACK;\nSELECT marker_write_failed();\n' >"$TCC_COMMIT_SQL"
+    fi
+    ;;
+  *) printf 'ROLLBACK;\nSELECT restore_count_invalid();\n' >"$TCC_COMMIT_SQL" ;;
+esac
+MARK_EOF
+  TCC_COUNT_FILE=$count_file TCC_COMMIT_SQL=$commit_sql TCC_MARKER_FILE=$TCC_CUA_RESTART TCC_MARKER_GEN=$held_generation sqlite3 "$ROOT$TCC" <<SQL
 .bail on
 .timeout $TCC_BUSY_TIMEOUT_MS
 ATTACH DATABASE $(sql "$TCC_SNAPSHOT") AS snap;
@@ -1288,12 +1401,17 @@ INNER JOIN temp.to_restore AS k
   AND k.client = s.client
   AND k.client_type = s.client_type
   AND k.indirect_object_identifier = s.indirect_object_identifier;
-COMMIT;
+.once $(sql "$count_file")
 SELECT count(*) FROM temp.to_restore;
+.shell /bin/sh $mark_script
+.read $(sql "$commit_sql")
 SQL
 }
 tcc_restore() {
   held_generation=$1
+  if [ -e "$TCC_CUA_RESTART" ] && [ "$(cat "$TCC_CUA_RESTART" 2>/dev/null)" != "$held_generation" ]; then
+    rm -f "$TCC_CUA_RESTART"
+  fi
   if [ ! -f "$TCC_SNAPSHOT" ]; then
     if [ -f "$STATE/tcc-before" ]; then
       tcc_restore_old_format
@@ -1318,54 +1436,40 @@ tcc_restore() {
     return 0
   fi
   full_disk || { rm -f "$STATE/grants"; return 0; }
-  probe_err=$STATE/tcc-probe.err.$$
-  probe_try=0
-  live_cols=''
-  while [ "$probe_try" -lt "$TCC_RESTORE_TRIES" ]; do
-    probe_try=$((probe_try + 1))
-    probe_out=$(sqlite3 -readonly -cmd ".timeout $TCC_BUSY_TIMEOUT_MS" "$ROOT$TCC" "PRAGMA query_only = ON; SELECT name FROM pragma_table_info('access') ORDER BY cid;" 2>"$probe_err")
-    probe_rc=$?
-    probe_msg=$(tail -n 2 "$probe_err" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
-    rm -f "$probe_err"
-    if [ "$probe_rc" -eq 0 ]; then
-      live_cols=$(printf '%s\n' "$probe_out" | paste -sd ' ' -)
-      break
-    fi
-    case $probe_msg in
-      *locked* | *busy*)
-        if [ "$probe_try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
-          sleep "$TCC_RETRY_SLEEP"
-        fi
-        ;;
-      *)
-        rm -f "$STATE/grants"
-        return 0
-        ;;
-    esac
-  done
-  if [ "$probe_rc" -ne 0 ]; then
-    fail "Could not restore TCC's system database after $TCC_RESTORE_TRIES tries: ${probe_msg:-database is locked}."
-  fi
-  if ! tcc_columns_known "$live_cols" || [ "$live_cols" != "$snap_cols" ]; then
+  tcc_probe_live_columns restore
+  probe_status=$?
+  [ "$probe_status" -ne 1 ] || fail "$TCC_PROBE_ERROR"
+  [ "$probe_status" -eq 0 ] || { rm -f "$STATE/grants"; return 0; }
+  if ! tcc_columns_known "$TCC_LIVE_COLUMNS" || [ "$TCC_LIVE_COLUMNS" != "$snap_cols" ]; then
     rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
     return 0
   fi
+  had_marker=0
+  [ ! -e "$TCC_CUA_RESTART" ] || had_marker=1
   err_file=$STATE/tcc-restore.err.$$
+  count_file=$STATE/tcc-restore.count.$$
+  commit_sql=$STATE/tcc-restore.commit.$$
+  mark_script=$STATE/tcc-restore.mark.$$
   try=0
-  restored=''
   last_err=''
   while [ "$try" -lt "$TCC_RESTORE_TRIES" ]; do
     try=$((try + 1))
-    if restored=$(tcc_restore_once "$live_cols" 2>"$err_file"); then
-      rm -f "$err_file"
-      if number "$restored" && [ "$restored" -gt 0 ]; then
-        printf '%s\n' "$held_generation" | put "$TCC_CUA_RESTART"
+    if tcc_restore_once "$TCC_LIVE_COLUMNS" "$held_generation" "$count_file" "$commit_sql" "$mark_script" >/dev/null 2>"$err_file"; then
+      restored=$(cat "$count_file" 2>/dev/null)
+      rm -f "$err_file" "$count_file" "$commit_sql" "$mark_script"
+      if [ "$had_marker" -eq 0 ] && { ! number "$restored" || [ "$restored" -eq 0 ]; }; then
+        rm -f "$TCC_CUA_RESTART"
       fi
       rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
       return 0
     fi
+    restored=$(cat "$count_file" 2>/dev/null)
     last_err=$(tail -n 2 "$err_file" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
-    rm -f "$err_file"
+    rm -f "$err_file" "$count_file" "$commit_sql" "$mark_script"
+    if [ "$had_marker" -eq 0 ] || { number "$restored" && [ "$restored" -gt 0 ]; }; then
+      rm -f "$TCC_CUA_RESTART"
+      had_marker=0
+    fi
     if [ "$try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
       sleep "$TCC_RETRY_SLEEP"
     fi
@@ -1771,8 +1875,11 @@ claim() {
     quit 3 "Another box holds the Mac."
   fi
   rm -f "$STATE/owner.new.$$"
+  if ! snapshot_err=$(tcc_snapshot "$current" 2>&1); then
+    rm -f "$STATE/owner" "$TCC_SNAPSHOT"
+    fail "${snapshot_err:-Could not snapshot TCC's system database.}"
+  fi
   default_grants "$user" || :
-  tcc_snapshot "$current"
   signing_identity "$user" "$uid" || :
   # Set already by the reset, but not for the first user, which init makes.
   hidpi "$user" "$uid" || :
