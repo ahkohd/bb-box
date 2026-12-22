@@ -1689,6 +1689,37 @@ test("without GitHub or machine variables in BB, a new box does not wait at all,
   assert.ok(Date.now() - started < 10_000, `no wait for variables BB does not give: ${Date.now() - started} ms`);
   const messages = harness.inspection.logEntries.map((entry) => entry.message);
   assert.ok(!messages.some((line) => line.includes("had no process with the thread's")), messages.join("\n"));
+  assert.ok(!messages.some((line) => line.includes("found no BB daemon")), messages.join("\n"));
+});
+
+test("enrolment logs when BB Box finds no BB daemon in a connected box, without variable values, and stays quiet when there are no names or no enrolment", async (t) => {
+  const missingParent = join(tempDir("missing-daemon"), "daemon-bundle.mjs");
+  const { harness, app, tool } = await start(undefined, { daemonParent: missingParent });
+  t.after(() => harness.lifecycle.dispose());
+
+  assert.match(text(await tool("box_acquire", { kind: "linux" })), /BB machine: enrolled/);
+  const box = await only(app);
+  const messages = harness.inspection.logEntries.map((entry) => entry.message);
+  assert.ok(
+    messages.includes(`BB Box found no BB daemon in box ${box.name} after the machine connected, so its commands do not have the thread's variables.`),
+    messages.join("\n"),
+  );
+  assert.ok(!messages.some((line) => line.includes("value-")), messages.join("\n"));
+
+  const quiet = await start({ "fake-enabled": true, "enrol-boxes": false }, { daemonParent: missingParent });
+  t.after(() => quiet.harness.lifecycle.dispose());
+  assert.match(text(await quiet.tool("box_acquire", { kind: "linux" })), /BB machine: not enrolled/);
+  const quietMessages = quiet.harness.inspection.logEntries.map((entry) => entry.message);
+  assert.ok(!quietMessages.some((line) => line.includes("found no BB daemon")), quietMessages.join("\n"));
+
+  const noNames = await start(undefined, { daemonParent: missingParent });
+  t.after(() => noNames.harness.lifecycle.dispose());
+  noNames.world.git = "not logged in";
+  noNames.world.machineVariables = [];
+  noNames.world.projectVariables = [];
+  assert.match(text(await noNames.tool("box_acquire", { kind: "linux" })), /BB machine: enrolled/);
+  const noNamesMessages = noNames.harness.inspection.logEntries.map((entry) => entry.message);
+  assert.ok(!noNamesMessages.some((line) => line.includes("found no BB daemon")), noNamesMessages.join("\n"));
 });
 
 test("the enrolment waits only so long for a worker with the thread's variables", async (t) => {

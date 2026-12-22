@@ -592,7 +592,7 @@ export function ownedByThread(threadId: string): boolean {
   return threadId !== SPARES && threadId !== OPERATOR;
 }
 
-const ENV_FILE_FORMAT = 2;
+const ENV_FILE_FORMAT = 3;
 
 function envFileStamp(box: Pick<BoxRecord, "capabilities" | "id" | "name" | "kind" | "threadId" | "enrol">): string {
   return createHash("sha256")

@@ -997,7 +997,11 @@ export class Enrolment {
         const current = await this.#deps.boxes.find(box.id);
         if (!current || current.state !== "ready" || current.enrol.hostId !== box.enrol.hostId) return;
         const { result } = await this.#deps.boxes.run(box.threadId, box.id, script, { timeoutMs: ACCESS_CHECK_TIMEOUT_MS, waitForEnrolment: false });
-        if (result.exitCode === ACCESS_CHECK_EXITS.found || result.exitCode === ACCESS_CHECK_EXITS.noDaemon) return;
+        if (result.exitCode === ACCESS_CHECK_EXITS.found) return;
+        if (result.exitCode === ACCESS_CHECK_EXITS.noDaemon) {
+          this.#deps.log?.(`${PRODUCT} found no BB daemon in box ${box.name} after ${since}, so its commands do not have the thread's variables.`);
+          return;
+        }
         if (result.exitCode !== ACCESS_CHECK_EXITS.waiting) {
           throw new Error(`Looking for the thread's variables in box ${box.name} exited with ${result.exitCode ?? "no code"}: ${result.stderr.trim()}`);
         }

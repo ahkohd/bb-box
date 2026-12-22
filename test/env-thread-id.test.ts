@@ -1,14 +1,16 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Boxes, OPERATOR, SPARES, type BoxRecord } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import { accessFileRewrite, accessSetup, command, envScript } from "../src/core/in-box.ts";
-import { FakeBackend } from "./fake-backend.ts";
-import { MemoryStorage, tempDir } from "./helpers.ts";
+import { READER_TYPE } from "../src/core/windows-access.ts";
+import { FAKE_WINDOWS_KIND, FakeBackend } from "./fake-backend.ts";
+import { MemoryStorage, fakeDaemon, tempDir } from "./helpers.ts";
 
 const THREAD = "thr_holder";
 const CALLER = "thr_caller";
@@ -32,10 +34,14 @@ function sourceEnv(shell: string, dir: string, env: Record<string, string | unde
   return run.stdout;
 }
 
-function setupWorld(access?: (box: BoxRecord) => Promise<{ names: readonly string[]; parent: string } | null>) {
+function setupWorld(
+  access?: (box: BoxRecord) => Promise<{ names: readonly string[]; parent: string } | null>,
+  options: { readonly windows?: boolean } = {},
+) {
   const root = tempDir("world");
   const kv = new MemoryStorage();
-  const backend = new FakeBackend({ root, storage: new MemoryStorage() });
+  const windowsKind = { ...FAKE_WINDOWS_KIND, capabilities: { ...FAKE_WINDOWS_KIND.capabilities, enrol: true } };
+  const backend = new FakeBackend({ root, storage: new MemoryStorage(), ...(options.windows ? { kinds: [windowsKind] } : {}) });
   const errors: string[] = [];
   const createBoxes = () =>
     new Boxes({
@@ -318,4 +324,106 @@ test("returning a borrowed machine between sweeps clears the stamp so the next s
   accessCalls.length = 0;
   await world.boxes.sweep();
   assert.deepEqual(accessCalls, []);
+});
+
+function formatTwoStamp(box: Pick<BoxRecord, "capabilities" | "id" | "name" | "kind" | "threadId" | "enrol">): string {
+  const holder = box.threadId !== SPARES && box.threadId !== OPERATOR ? box.threadId : null;
+  return createHash("sha256")
+    .update(JSON.stringify([2, box.capabilities.os, box.id, box.name, box.kind, holder, box.enrol.hostId]))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+test("sweep rewrites boxes stamped with the old env-file format without a box_run, including borrowed boxes and retries after a failed write", async (t) => {
+  const daemon = await fakeDaemon([{ FOO: "value-from-new-loader" }]);
+  t.after(daemon.stop);
+  const accessCalls: string[] = [];
+  const world = setupWorld(async (box) => {
+    accessCalls.push(box.id);
+    return { names: ["FOO"], parent: daemon.parent };
+  });
+
+  const threadBox = await settled(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" }));
+  const borrowedBox = await settled(world.boxes, await world.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "work-2" }));
+  await world.boxes.transfer(OPERATOR, borrowedBox.name, CALLER);
+  const borrowed = (await world.boxes.find(borrowedBox.id))!;
+
+  const writeStaleEnv = async (box: BoxRecord) => {
+    const dir = join(world.root, "fake", box.guest!.ref, ".config", "bb-box");
+    const file = join(dir, "env");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(file, `export BB_BOX_ID='${box.id}'\n`, { mode: 0o600 });
+    await world.kv.set(`env-file/${box.id}`, formatTwoStamp(box));
+    return file;
+  };
+  const threadEnvPath = await writeStaleEnv(threadBox);
+  const borrowedEnvPath = await writeStaleEnv(borrowed);
+
+  const blockedDir = join(world.root, "fake", threadBox.guest!.ref, ".config", "bb-box");
+  rmSync(blockedDir, { recursive: true, force: true });
+  writeFileSync(blockedDir, "blocks rewrite");
+
+  await world.boxes.sweep();
+  assert.equal(world.errors.length, 1, "failed rewrite is logged");
+  assert.equal(await world.kv.get<string>(`env-file/${threadBox.id}`), formatTwoStamp(threadBox), "failed rewrite keeps old stamp");
+  assert.notEqual(await world.kv.get<string>(`env-file/${borrowed.id}`), formatTwoStamp(borrowed), "borrowed box with old stamp is upgraded");
+  const borrowedRun = spawnSync("sh", ["-c", `. '${borrowedEnvPath}' && printf %s "$FOO"`], { encoding: "utf8", env: { PATH: process.env.PATH } });
+  assert.equal(borrowedRun.status, 0, borrowedRun.stderr);
+  assert.equal(borrowedRun.stdout, "value-from-new-loader");
+
+  rmSync(blockedDir);
+  mkdirSync(blockedDir, { recursive: true });
+  writeFileSync(threadEnvPath, `export BB_BOX_ID='${threadBox.id}'\n`, { mode: 0o600 });
+  accessCalls.length = 0;
+  world.errors.length = 0;
+
+  await world.boxes.sweep();
+  assert.deepEqual(world.errors, []);
+  assert.deepEqual(accessCalls, [threadBox.id], "failed write is tried again on next sweep");
+  const threadRun = spawnSync("sh", ["-c", `. '${threadEnvPath}' && printf %s "$FOO"`], { encoding: "utf8", env: { PATH: process.env.PATH } });
+  assert.equal(threadRun.status, 0, threadRun.stderr);
+  assert.equal(threadRun.stdout, "value-from-new-loader");
+
+  accessCalls.length = 0;
+  await world.boxes.sweep();
+  assert.deepEqual(accessCalls, [], "steady-state sweep skips upgraded boxes");
+});
+
+test("sweep rewrites a Windows box stamped with the old env-file format and retries when the write fails", async () => {
+  const recordedScripts: string[] = [];
+  let failWrite = true;
+  const world = setupWorld(async () => ({ names: ["GH_TOKEN"], parent: "host-daemon/dist/daemon-bundle" }), { windows: true });
+  const windowsBox = await settled(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "windows" }));
+  await world.kv.set(`env-file/${windowsBox.id}`, formatTwoStamp(windowsBox));
+
+  const originalTransports = world.backend.transports.bind(world.backend);
+  world.backend.transports = async (guest, kind) => {
+    const transports = await originalTransports(guest, kind);
+    return {
+      ...transports,
+      command: {
+        ...transports.command!,
+        run: async (script) => {
+          recordedScripts.push(script);
+          if (failWrite) return { exitCode: 1, stdout: "", stderr: "disk busy", timedOut: false, truncated: false, durationMs: 0 };
+          return { exitCode: 0, stdout: "", stderr: "", timedOut: false, truncated: false, durationMs: 0 };
+        },
+      },
+    };
+  };
+
+  await world.boxes.sweep();
+  assert.equal(recordedScripts.length, 1);
+  assert.equal(recordedScripts[0]!.includes(READER_TYPE), true);
+  assert.equal(await world.kv.get<string>(`env-file/${windowsBox.id}`), formatTwoStamp(windowsBox), "failed Windows write keeps old stamp");
+
+  failWrite = false;
+  world.errors.length = 0;
+  await world.boxes.sweep();
+  assert.deepEqual(world.errors, []);
+  assert.equal(recordedScripts.length, 2, "Windows write is retried on next sweep");
+  assert.notEqual(await world.kv.get<string>(`env-file/${windowsBox.id}`), formatTwoStamp(windowsBox));
+
+  await world.boxes.sweep();
+  assert.equal(recordedScripts.length, 2, "upgraded Windows box is not rewritten again");
 });
