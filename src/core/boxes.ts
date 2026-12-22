@@ -2379,6 +2379,11 @@ export class Boxes {
           // A spare made before its backend's offer gained a feature lacks it.
           if (!hasFeatures(spare.capabilities, features)) continue;
           if (input.askedDevice && !offersModel(spare.capabilities.device, input.askedDevice)) continue;
+          if (await this.#spareLeaseEnded(spare)) {
+            this.#deps.log?.(`Skipped spare box ${spare.name}: its lease ended. The upkeep replaces it.`);
+            stale = true;
+            continue;
+          }
           if (!(await this.#claimable(spare)) || !sameSize(await this.#size(spare), withGpu(sizeFor(spareOffer), gpuFor(spareOffer.kind)))) continue;
           // A spare of an older build of its kind's image than its backend starts
           // boxes from now is not claimed, from the moment the image is
@@ -2528,9 +2533,26 @@ export class Boxes {
    */
   async #claimable(spare: BoxRecord): Promise<boolean> {
     if (spare.restoredAt || spare.error || this.#work.has(spare.id) || this.#reconnects.has(spare.id)) return false;
-    if (spare.state === "stopped") return this.#waitsStopped(spare);
+    if (spare.state === "stopped") return this.#waitsStopped(spare) && !(await this.#spareLeaseEnded(spare));
     if (spare.state !== "ready") return false;
+    if (await this.#spareLeaseEnded(spare)) return false;
     return spare.enrol.state === "enrolled" || (spare.enrol.state === "off" && !(await this.#enrols(spare)));
+  }
+
+  async #spareLeaseEnded(spare: BoxRecord): Promise<boolean> {
+    if ((spare.state !== "ready" && spare.state !== "stopped") || !spare.guest) return false;
+    const now = this.#now();
+    const backend = this.#deps.backends.get(spare.backend);
+    if (backend?.guestDetails) {
+      const details = await backend.guestDetails(spare.guest).catch(() => undefined);
+      if (details) {
+        if (details.endedReason) return true;
+        if (details.endsAt !== undefined && details.endsAt <= now) return true;
+        return false;
+      }
+      if (details === null) return true;
+    }
+    return spare.guest.endsAt !== undefined && spare.guest.endsAt <= now;
   }
 
   /**
@@ -2818,6 +2840,11 @@ export class Boxes {
         (spare.state === "stopped" && !this.#waitsStopped(spare)) ||
         spare.enrol.state === "failed" ||
         (spare.state === "ready" && spare.enrol.state === "off" && !spare.restoredAt && (await this.#enrols(spare)));
+      const expired = !failed && (await this.#spareLeaseEnded(spare));
+      if (expired) {
+        await this.#release(spare, "its lease ended");
+        continue;
+      }
       const unoffered = !failed && !backendOffersKind({ kinds: this.#deps.backends.chosenKinds?.(spare.backend) ?? [] }, spare.kind);
       if (unoffered) {
         await this.#release(spare, `${spare.backend} does not offer ${spare.kind} boxes now`);

@@ -2914,3 +2914,127 @@ test("mapped plugin spares are kept across upkeep and claimed by default acquire
   assert.equal(claimed.guest?.ref, settledSpare!.guest?.ref);
   assert.notEqual(claimed.timings.spare, undefined);
 });
+
+test("expired mapped plugin spare is not claimed after its lease ends before the next sweep", async (t) => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({
+    now: () => now,
+    describe: {
+      kinds: [
+        {
+          kind: "linux",
+          sizes: [{ name: "only", cpus: 4, memoryGiB: 8, diskGiB: 30 }],
+        },
+      ],
+    },
+  });
+  const { backend } = setup({ provider, now: () => now, scheduleUpkeep: false });
+  await backend.doctor();
+
+  const general = { ...generalConfig(emptyDocument()), spares: { linux: 1 } };
+  let hostSeq = 0;
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends: {
+      kinds: () => backend.kinds().map((kind) => ({ backend, kind })),
+      get: (id) => (id === backend.id ? backend : null),
+      active: () => [backend],
+      chosenKinds: (id) => (id === backend.id ? backend.kinds().map((kind) => kind.id) : []),
+    },
+    general: async () => general,
+    now: () => now,
+    enrol: async (record) => {
+      await boxes.update(record, () => ({ enrol: { state: "enrolled", hostId: `host_${++hostSeq}`, error: null } }));
+    },
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  t.after(() => boxes.dispose());
+
+  await boxes.keepSpares();
+  const initialSpare = (await boxes.list(SPARES))[0]!;
+  const settledSpare = await boxes.settled(initialSpare);
+  assert.equal(settledSpare?.state, "ready");
+  assert.ok(settledSpare?.guest?.ref);
+
+  provider.nextExtendRefusal = "lease cap reached";
+  const initialUntil = provider.machines.get(settledSpare!.guest!.ref)!.untilMs;
+  now = initialUntil - 5 * 60_000;
+  await boxes.sweep();
+  now = initialUntil - 4 * 60_000;
+  await boxes.sweep();
+  const endingSpare = await boxes.find(settledSpare!.id);
+  assert.equal(endingSpare?.state, "ready");
+  assert.equal(endingSpare?.guest?.endsAt, initialUntil);
+  assert.equal(endingSpare?.guest?.endsWhy, "refused");
+
+  now = initialUntil + 60_000;
+  assert.ok(provider.machines.has(settledSpare!.guest!.ref));
+  assert.deepEqual(await boxes.spareReadyByBackend(), {});
+
+  const acquired = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux" });
+  const settled = await boxes.settled(acquired);
+  assert.equal(settled?.state, "ready");
+  assert.notEqual(settled?.id, settledSpare!.id);
+  assert.notEqual(settled?.guest?.ref, settledSpare!.guest?.ref);
+  const ran = await boxes.run("thr_1", settled!.id, "true", { waitForEnrolment: false });
+  assert.equal(ran.result.exitCode, 0);
+});
+
+test("expired spare whose stored BoxRecord lacks endsAt is still excluded via backend guestDetails", async (t) => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({
+    now: () => now,
+    describe: {
+      kinds: [
+        {
+          kind: "linux",
+          sizes: [{ name: "only", cpus: 4, memoryGiB: 8, diskGiB: 30 }],
+        },
+      ],
+    },
+  });
+  const { backend } = setup({ provider, now: () => now, scheduleUpkeep: false });
+  await backend.doctor();
+
+  const general = { ...generalConfig(emptyDocument()), spares: { linux: 1 } };
+  let hostSeq = 0;
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends: {
+      kinds: () => backend.kinds().map((kind) => ({ backend, kind })),
+      get: (id) => (id === backend.id ? backend : null),
+      active: () => [backend],
+      chosenKinds: (id) => (id === backend.id ? backend.kinds().map((kind) => kind.id) : []),
+    },
+    general: async () => general,
+    now: () => now,
+    enrol: async (record) => {
+      await boxes.update(record, () => ({ enrol: { state: "enrolled", hostId: `host_${++hostSeq}`, error: null } }));
+    },
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  t.after(() => boxes.dispose());
+
+  await boxes.keepSpares();
+  const settledSpare = await boxes.settled((await boxes.list(SPARES))[0]!);
+  assert.equal(settledSpare?.state, "ready");
+  const initialUntil = provider.machines.get(settledSpare!.guest!.ref)!.untilMs;
+
+  provider.nextExtendRefusal = "lease cap reached";
+  now = initialUntil - 5 * 60_000;
+  await backend.maintain(undefined, new Set([settledSpare!.guest!.ref]));
+  assert.equal((await boxes.find(settledSpare!.id))?.guest?.endsAt, undefined);
+
+  now = initialUntil + 60_000;
+  assert.deepEqual(await boxes.spareReadyByBackend(), {});
+  const acquired = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux" });
+  const settled = await boxes.settled(acquired);
+  assert.equal(settled?.state, "ready");
+  assert.notEqual(settled?.id, settledSpare!.id);
+  const ran = await boxes.run("thr_1", settled!.id, "true", { waitForEnrolment: false });
+  assert.equal(ran.result.exitCode, 0);
+});
