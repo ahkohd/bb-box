@@ -1763,3 +1763,184 @@ test("child shells clear removed BB values that previously overwrote a local exp
     assert.equal(winChild.stdout.trim(), "unset|keep-me|unset");
   }
 });
+
+test("shell-essential variables are never recorded in BB_BOX_ACCESS_LOADED or unset on removal on Linux, macOS, and Windows", async (t) => {
+  const daemon = await fakeDaemon([{ DEMO_A: "stale" }]);
+  t.after(daemon.stop);
+  const customPath = `/custom/bin:${process.env.PATH ?? "/usr/bin:/bin"}`;
+  const holderReady = daemon.start({
+    [HOLDER_MARK]: HOLDER_MARK_VALUE,
+    PATH: customPath,
+    HOME: "/custom/home",
+    LANG: "C",
+    DEMO_A: "from-bb",
+  });
+  for (let i = 0; i < 100 && !holderReady(); i++) await new Promise((r) => setTimeout(r, 10));
+
+  const dir = tempDir("linux-keep-essential");
+  writeFileSync(join(dir, "env"), envScript("linux", {}, { names: ["PATH", "HOME", "LANG", "DEMO_A"], parent: daemon.parent }));
+  writeFileSync(join(dir, "env-empty"), envScript("linux", {}, { names: [], parent: daemon.parent }));
+
+  const shells = ["sh", "bash", "zsh"].filter((s) => spawnSync(s, ["-c", ":"]).status === 0);
+  for (const shell of shells) {
+    const first = spawnSync(
+      shell,
+      ["-c", `. ./env && printf "%s|%s|%s|%s" "$PATH" "$HOME" "$DEMO_A" "\${${ACCESS_LOADED_VAR}-unset}"`],
+      { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: "/orig/home" } },
+    );
+    assert.equal(first.status, 0, `${shell} first: ${first.stderr}`);
+    assert.equal(first.stdout, `${customPath}|/custom/home|from-bb|DEMO_A`);
+
+    const child = spawnSync(
+      shell,
+      [
+        "-c",
+        `. ./env-empty && test -z "\${DEMO_A+x}" && printf "%s|%s|%s|%s|%s|%s|%s|%s|%s" "$PATH" "$HOME" "$USER" "$LOGNAME" "$SHELL" "$PWD" "$TERM" "$TMPDIR" "$LANG"`,
+      ],
+      {
+        cwd: dir,
+        encoding: "utf8",
+        env: {
+          PATH: customPath,
+          HOME: "/custom/home",
+          USER: "tester",
+          LOGNAME: "tester",
+          SHELL: "/bin/bash",
+          TERM: "xterm",
+          TMPDIR: "/tmp",
+          LANG: "C",
+          DEMO_A: "from-bb",
+          [ACCESS_LOADED_VAR]: "PATH HOME USER LOGNAME SHELL PWD TERM TMPDIR LANG DEMO_A",
+        },
+      },
+    );
+    assert.equal(child.status, 0, `${shell} child: ${child.stderr}`);
+    assert.equal(child.stdout, `${customPath}|/custom/home|tester|tester|/bin/bash|${dir}|xterm|/tmp|C`);
+  }
+
+  const macDir = tempDir("macos-keep-essential");
+  const macBin = tempDir("macos-keep-essential-bin");
+  writeFileSync(
+    join(macBin, "plain"),
+    `    1     0 1-00:00:00 /sbin/launchd\n  500     1   00:10:00 node --use-system-ca ${DAEMON_PATH}\n  501   500      00:10 sleep 1800\n`,
+  );
+  writeFileSync(
+    join(macBin, "env"),
+    `  501 sleep 1800 ${HOLDER_MARK}=${HOLDER_MARK_VALUE} PATH=${customPath} HOME=/custom/home DEMO_A=from-bb\n`,
+  );
+  writeFileSync(
+    join(macBin, "ps"),
+    `#!/bin/sh\ncase " $* " in\n  *" -E "*) cat '${macBin}/env' ;;\n  *) cat '${macBin}/plain' ;;\nesac\n`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(macDir, "env"), envScript("macos", {}, { names: ["PATH", "HOME", "DEMO_A"], parent: PARENT }));
+  writeFileSync(join(macDir, "env-empty"), envScript("macos", {}, { names: [], parent: PARENT }));
+  for (const shell of shells) {
+    const first = spawnSync(
+      shell,
+      ["-c", `. ./env && printf "%s|%s|%s" "$PATH" "$DEMO_A" "\${${ACCESS_LOADED_VAR}-unset}"`],
+      { cwd: macDir, encoding: "utf8", env: { PATH: `${macBin}:${process.env.PATH ?? "/usr/bin:/bin"}`, HOME: "/orig/home" } },
+    );
+    assert.equal(first.status, 0, `${shell} mac first: ${first.stderr}`);
+    assert.equal(first.stdout, `${customPath}|from-bb|DEMO_A`);
+
+    const child = spawnSync(
+      shell,
+      ["-c", `. ./env-empty && test -z "\${DEMO_A+x}" && printf "%s|%s" "$PATH" "$HOME"`],
+      {
+        cwd: macDir,
+        encoding: "utf8",
+        env: {
+          PATH: `${macBin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          HOME: "/custom/home",
+          DEMO_A: "from-bb",
+          [ACCESS_LOADED_VAR]: "PATH HOME DEMO_A",
+        },
+      },
+    );
+    assert.equal(child.status, 0, `${shell} mac child: ${child.stderr}`);
+    assert.equal(child.stdout, `${macBin}:${process.env.PATH ?? "/usr/bin:/bin"}|/custom/home`);
+  }
+
+  const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"], { encoding: "utf8" });
+  if (pwsh.status === 0) {
+    const winDir = tempDir("win-keep-essential");
+    const winEnv = join(winDir, "env.ps1");
+    const winEmpty = join(winDir, "env-empty.ps1");
+    writeFileSync(
+      winEnv,
+      envScript(
+        "windows",
+        {},
+        {
+          names: ["PATH", "PATHEXT", "SystemRoot", "windir", "ComSpec", "TEMP", "TMP", "USERPROFILE", "PSModulePath", "DEMO_A"],
+          parent: PARENT,
+        },
+      ),
+    );
+    writeFileSync(winEmpty, envScript("windows", {}, { names: [], parent: PARENT }));
+    const winFirst = spawnSync(
+      "pwsh",
+      [
+        "-NoProfile",
+        "-Command",
+        `Add-Type -TypeDefinition 'public static class ${READER_TYPE} { public static string[] Read(string p, string[] n) { return new[] { "PATH", "/custom/bin", "comspec", "cmd.exe", "Temp", "/tmp/w", "DEMO_A", "from-bb" }; } }'; . '${winEnv}'; Write-Output "$env:DEMO_A|$env:${ACCESS_LOADED_VAR}"`,
+      ],
+      { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+    );
+    assert.equal(winFirst.status, 0, winFirst.stderr);
+    assert.equal(winFirst.stdout.trim(), "from-bb|DEMO_A");
+
+    const winChild = spawnSync(
+      "pwsh",
+      [
+        "-NoProfile",
+        "-Command",
+        `$beforePath = [Environment]::GetEnvironmentVariable('PATH'); . '${winEmpty}'; $a = if (Test-Path env:DEMO_A) { 'set' } else { 'unset' }; $samePath = ([Environment]::GetEnvironmentVariable('PATH') -eq $beforePath); $kept = @('pathext','SYSTEMROOT','WINDIR','comspec','temp','TMP','userprofile','psmodulepath') | ForEach-Object { [Environment]::GetEnvironmentVariable($_) }; Write-Output ($a + '|' + $samePath + '|' + ($kept -join ','))`,
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          pathext: ".EXE",
+          SYSTEMROOT: "C:\\Windows",
+          WINDIR: "C:\\Windows",
+          comspec: "cmd.exe",
+          temp: "/tmp/t",
+          TMP: "/tmp/t2",
+          userprofile: "/home/u",
+          psmodulepath: "/mod",
+          DEMO_A: "from-bb",
+          [ACCESS_LOADED_VAR]: "PATH pathext SYSTEMROOT WINDIR comspec temp TMP userprofile psmodulepath DEMO_A",
+        },
+      },
+    );
+    assert.equal(winChild.status, 0, winChild.stderr);
+    assert.equal(
+      winChild.stdout.trim(),
+      "unset|True|.EXE,C:\\Windows,C:\\Windows,cmd.exe,/tmp/t,/tmp/t2,/home/u,/mod",
+    );
+  }
+});
+
+test("sourcing the Linux and macOS env files under set -e does not abort when ps or awk fails", () => {
+  const dir = tempDir("set-e-fail");
+  const binDir = tempDir("set-e-fail-bin");
+  writeFileSync(join(binDir, "awk"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  writeFileSync(join(binDir, "sort"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  writeFileSync(join(dir, "linux.env"), envScript("linux", {}, { names: ["DEMO_A"], parent: PARENT }));
+  writeFileSync(join(dir, "macos.env"), envScript("macos", {}, { names: ["DEMO_A"], parent: PARENT }));
+
+  const shells = ["sh", "bash", "zsh"].filter((s) => spawnSync(s, ["-c", ":"]).status === 0);
+  for (const shell of shells) {
+    for (const file of ["linux.env", "macos.env"]) {
+      const run = spawnSync(shell, ["-e", "-c", `. './${file}' && printf ok`], {
+        cwd: dir,
+        encoding: "utf8",
+        env: { PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+      });
+      assert.equal(run.status, 0, `${shell} -e ${file}: ${run.stderr}`);
+      assert.equal(run.stdout, "ok", `${shell} -e ${file} survived failing awk/sort`);
+    }
+  }
+});

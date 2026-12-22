@@ -1060,8 +1060,8 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       let resolved = await resolveAccess(box, query?.fresh);
       const target = resolved.allOf.length ? { names: resolved.names, allOf: resolved.allOf } : { names: resolved.names };
       let latest = resolved;
-      const readFresh = async (forceNew?: boolean) => {
-        const fresh = await resolveAccess(box, forceNew ? true : (query?.fresh ?? true));
+      const readFresh = async () => {
+        const fresh = await resolveAccess(box, true);
         if (fresh.known) latest = fresh;
         return fresh;
       };
@@ -1080,10 +1080,10 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         known: resolved.known,
       };
     },
-    refreshHolder: async (box, info, query) => {
+    refreshHolder: async (box, info) => {
       if (!box.enrol.hostId) return;
       const target = info.allOf?.length ? { names: info.names, allOf: info.allOf } : { names: info.names };
-      await holders.refresh(box.enrol.hostId, target, (forceNew) => resolveAccess(box, forceNew ? true : (query?.fresh ?? true)));
+      await holders.refresh(box.enrol.hostId, target, () => resolveAccess(box, true));
     },
     logError,
     log: (message) => bb.log.info(message),

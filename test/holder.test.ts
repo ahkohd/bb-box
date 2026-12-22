@@ -543,3 +543,91 @@ test("the host entry renews a holder before expiry starting the new one before e
   assert.equal(replaced.started, true);
   assert.ok(replaced.pid && replaced.pid !== renewed.pid && alive(replaced.pid));
 });
+
+test("an initial call that brings none of the asked names retries after 2 s even without GH_TOKEN, and goes back to 30 s once any name arrives", async () => {
+  let clock = 1_000_000;
+  let missing: string[] = ["DEMO_A", "DEMO_B"];
+  const calls: number[] = [];
+  const holders = new Holders({
+    access: async () => (calls.push(clock), { missing }),
+    terminals: () => ({ list: async () => ({ sessions: [] }), close: async () => ({}) }),
+    logError: () => {},
+    now: () => clock,
+  });
+  await holders.ensure("host_a", { names: ["DEMO_A", "DEMO_B"] });
+  assert.equal(calls.length, 1);
+
+  clock += 1_999;
+  await holders.ensure("host_a", { names: ["DEMO_A", "DEMO_B"] });
+  assert.equal(calls.length, 1);
+
+  clock += 1;
+  missing = ["DEMO_B"];
+  await holders.ensure("host_a", { names: ["DEMO_A", "DEMO_B"] });
+  await settle();
+  assert.equal(calls.length, 2, "retried after 2 s when the first call brought none of the asked names");
+
+  clock += 2_000;
+  await holders.ensure("host_a", { names: ["DEMO_A", "DEMO_B"] });
+  await settle();
+  assert.equal(calls.length, 2, "waits 30 s once at least one non-GH_TOKEN variable arrived");
+
+  clock += 28_000;
+  await holders.ensure("host_a", { names: ["DEMO_A", "DEMO_B"] });
+  await settle();
+  assert.equal(calls.length, 3);
+});
+
+test("forget during a pending call prevents a late answer or failure from restoring #held or #called", async () => {
+  const clock = 1_000_000;
+  let calls = 0;
+  const gates: { resolve: () => void; reject: (error: Error) => void }[] = [];
+  const holders = new Holders({
+    access: async () => {
+      calls++;
+      await new Promise<void>((resolve, reject) => {
+        gates.push({ resolve, reject });
+      });
+      return { started: true, missing: [] };
+    },
+    terminals: () => ({ list: async () => ({ sessions: [] }), close: async () => ({}) }),
+    logError: () => {},
+    now: () => clock,
+  });
+
+  const first = holders.ensure("host_a", { names: ["GH_TOKEN"] });
+  assert.equal(calls, 1);
+  holders.forget("host_a");
+  gates[0]!.resolve();
+  await first;
+  assert.equal(holders.hasNonEmpty("host_a"), false, "late success after forget must not restore #held");
+
+  const afterSuccess = holders.ensure("host_a", { names: ["GH_TOKEN"] });
+  assert.equal(calls, 2, "next command calls the replacement worker immediately instead of trusting late #called");
+  assert.equal(await wentOn(afterSuccess), false, "next command waits because #held was not restored");
+  gates[1]!.resolve();
+  await afterSuccess;
+  assert.equal(holders.hasNonEmpty("host_a"), true);
+
+  const failedFirst = holders.ensure("host_b", { names: ["GH_TOKEN"] });
+  assert.equal(calls, 3);
+  holders.forget("host_b");
+  gates[2]!.reject(new Error("worker exited"));
+  await failedFirst;
+
+  const afterFailure = holders.ensure("host_b", { names: ["GH_TOKEN"] });
+  assert.equal(calls, 4, "late failure after forget must not block the replacement worker for RETRY_MS");
+  gates[3]!.resolve();
+  await afterFailure;
+
+  const overlapOld = holders.ensure("host_c", { names: ["GH_TOKEN"] });
+  assert.equal(calls, 5);
+  holders.forget("host_c");
+  const overlapNew = holders.ensure("host_c", { names: ["GH_TOKEN"] });
+  assert.equal(calls, 6, "forget lets a new worker call start without waiting for the forgotten pending call");
+  gates[5]!.resolve();
+  await overlapNew;
+  gates[4]!.resolve();
+  await overlapOld;
+  assert.equal(holders.hasNonEmpty("host_c"), true);
+});

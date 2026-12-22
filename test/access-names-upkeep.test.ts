@@ -43,6 +43,7 @@ async function startHarness(
     readonly projectId?: string | null;
     readonly variablesWaitMs?: number;
     readonly onAccessCall?: (input: { readonly names: readonly string[]; readonly allOf?: readonly (readonly string[])[] }) => Promise<{ started?: boolean; pid?: number | null; missing?: readonly string[] } | void> | { started?: boolean; pid?: number | null; missing?: readonly string[] } | void;
+    readonly onSystemRead?: (count: number) => void;
     readonly withSnapshots?: boolean;
   } = {},
 ) {
@@ -107,7 +108,9 @@ async function startHarness(
         machineEnvironment: async () => {
           state.envCalls.push("system");
           if (state.systemError) throw state.systemError;
-          return { builtInGit: { status: state.systemGit, statusMessage: "" }, variables: variableItems(state.machineVariables) };
+          const answer = { builtInGit: { status: state.systemGit, statusMessage: "" }, variables: variableItems(state.machineVariables) };
+          options.onSystemRead?.(state.envCalls.filter((call) => call === "system").length);
+          return answer;
         },
       },
       projects: {
@@ -959,5 +962,47 @@ test("when built-in Git is logged in on the server and GH_TOKEN is overridden on
   assert.equal(
     sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'),
     "project-override|built-in-author",
+  );
+});
+
+test("a sweep's holder call reads names afresh instead of reusing a completed sweep symbol", async (t) => {
+  const daemon = await fakeDaemon([{ DEMO_A: "a", DEMO_B: "b" }]);
+  t.after(daemon.stop);
+  let mutateAfterSweepRead = false;
+  let stateRef!: Awaited<ReturnType<typeof startHarness>>["state"];
+  const { harness, app, state, acquire } = await startHarness(daemon.parent, {
+    onSystemRead: () => {
+      if (!mutateAfterSweepRead) return;
+      mutateAfterSweepRead = false;
+      stateRef.machineVariables = ["DEMO_A"];
+    },
+  });
+  stateRef = state;
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "not logged in";
+  state.machineVariables = ["DEMO_A", "DEMO_B"];
+  await acquire();
+  await app.boxes.sweep();
+
+  state.hostCalls.length = 0;
+  mutateAfterSweepRead = true;
+  await app.boxes.sweep();
+  assert.equal(state.hostCalls.length, 1);
+  assert.deepEqual(
+    (state.hostCalls[0]!.input as { names: string[] }).names,
+    ["DEMO_A"],
+    "refreshHolder during an unchanged sweep reads fresh names instead of reusing the settled sweep symbol",
+  );
+
+  state.machineVariables = ["DEMO_A", "DEMO_B"];
+  state.hostCalls.length = 0;
+  mutateAfterSweepRead = true;
+  await app.boxes.sweep();
+  assert.equal(state.hostCalls.length, 1);
+  assert.deepEqual(
+    (state.hostCalls[0]!.input as { names: string[] }).names,
+    ["DEMO_A"],
+    "access during a sweep rewrite reads fresh names instead of reusing the settled sweep symbol",
   );
 });

@@ -100,7 +100,7 @@ function toTargetInput(target: HolderTarget): HolderTarget {
   return normalized.allOf.length ? { names: normalized.names, allOf: normalized.allOf } : { names: normalized.names };
 }
 
-export type FreshReader = (forceNew?: boolean) => Promise<FreshHolderTarget>;
+export type FreshReader = () => Promise<FreshHolderTarget>;
 
 export class Holders {
   readonly #deps: HoldersDeps;
@@ -109,6 +109,7 @@ export class Holders {
   /** The names a process holds on each machine, from a call that worked until its worker ends. */
   readonly #held = new Map<string, string>();
   readonly #pending = new Map<string, { key: string; done: Promise<FreshHolderTarget | null> }>();
+  readonly #generation = new Map<string, number>();
   readonly #retired = new Set<string>();
   /** Machines bb-box said were not connected yet, until a call there works. */
   readonly #unconnected = new Set<string>();
@@ -138,7 +139,9 @@ export class Holders {
       if (pending.key !== key) return pending.done.then(() => this.ensure(hostId, target, readFresh));
       return pending.done;
     }
-    const done = this.#call(hostId, target, key, readFresh, false).finally(() => this.#pending.delete(hostId));
+    const done = this.#call(hostId, target, key, readFresh, false).finally(() => {
+      if (this.#pending.get(hostId)?.done === done) this.#pending.delete(hostId);
+    });
     this.#pending.set(hostId, { key, done });
     return this.#held.get(hostId) === key ? Promise.resolve(null) : done;
   }
@@ -148,20 +151,24 @@ export class Holders {
     const key = targetKey(target);
     const pending = this.#pending.get(hostId);
     if (pending) return pending.done.then(() => this.refresh(hostId, target, readFresh));
-    const done = this.#call(hostId, target, key, readFresh, true).finally(() => this.#pending.delete(hostId));
+    const done = this.#call(hostId, target, key, readFresh, true).finally(() => {
+      if (this.#pending.get(hostId)?.done === done) this.#pending.delete(hostId);
+    });
     this.#pending.set(hostId, { key, done });
     return done;
   }
 
   /** Forgets a machine whose worker ended, or that is gone, so the next command calls it. */
   forget(hostId: string): void {
+    this.#generation.set(hostId, (this.#generation.get(hostId) ?? 0) + 1);
     this.#called.delete(hostId);
     this.#held.delete(hostId);
+    this.#pending.delete(hostId);
   }
 
-  async #readFreshTarget(readFresh: FreshReader, forceNew = false): Promise<FreshHolderTarget | null> {
+  async #readFreshTarget(readFresh: FreshReader): Promise<FreshHolderTarget | null> {
     try {
-      return await readFresh(forceNew);
+      return await readFresh();
     } catch (error) {
       this.#deps.logError("access holder", error);
       return null;
@@ -169,12 +176,15 @@ export class Holders {
   }
 
   async #call(hostId: string, fallback: HolderTarget, requestedKey: string, readFresh: FreshReader | undefined, isRefresh: boolean): Promise<FreshHolderTarget | null> {
+    const gen = this.#generation.get(hostId) ?? 0;
+    const stale = () => (this.#generation.get(hostId) ?? 0) !== gen;
     const hadHolder = this.#held.has(hostId);
     let effective: HolderTarget = fallback;
     let freshKnown = true;
     let resolvedFresh: FreshHolderTarget | null = null;
     if (readFresh) {
-      const fresh = await this.#readFreshTarget(readFresh, false);
+      const fresh = await this.#readFreshTarget(readFresh);
+      if (stale()) return null;
       if (fresh?.known) {
         effective = fresh;
         resolvedFresh = fresh;
@@ -187,6 +197,7 @@ export class Holders {
       }
     }
     if (isEmptyTarget(effective) && !this.hasNonEmpty(hostId)) {
+      if (stale()) return null;
       this.#called.set(hostId, { until: this.#now() + (freshKnown ? CHECK_MS : RETRY_MS), key: targetKey(effective) });
       return resolvedFresh;
     }
@@ -196,15 +207,18 @@ export class Holders {
     let complete = true;
     try {
       let answer = await this.#deps.access(hostId, input);
+      if (stale()) return null;
       held = true;
       this.#held.set(hostId, effectiveKey);
       if (answer?.started && hadHolder && freshKnown && readFresh) {
-        const after = await this.#readFreshTarget(readFresh, true);
+        const after = await this.#readFreshTarget(readFresh);
+        if (stale()) return null;
         if (after?.known) {
           const afterInput = toTargetInput(after);
           const afterKey = targetKey(afterInput);
           if (afterKey !== effectiveKey) {
             answer = await this.#deps.access(hostId, afterInput);
+            if (stale()) return null;
             effective = afterInput;
             effectiveKey = afterKey;
             resolvedFresh = after;
@@ -212,15 +226,20 @@ export class Holders {
           }
         }
       }
-      complete = !AWAITED.some((name) => effective.names.includes(name) && answer?.missing?.includes(name));
+      const missing = answer?.missing;
+      const awaitedMissing = AWAITED.some((name) => effective.names.includes(name) && missing?.includes(name));
+      const noneArrived = effective.names.length > 0 && missing !== undefined && effective.names.every((name) => missing.includes(name));
+      complete = !awaitedMissing && !noneArrived;
       this.#unconnected.delete(hostId);
     } catch (error) {
+      if (stale()) return null;
       if (!(error instanceof Error && NOT_CONNECTED.test(error.message))) this.#deps.logError("access holder", error);
       else if (!this.#unconnected.has(hostId)) {
         this.#unconnected.add(hostId);
         this.#deps.log?.(`BB's machine ${hostId} was not connected yet for bb-box's access holder, which commands call again until it is.`);
       }
     }
+    if (stale()) return null;
     const nextKey = held ? effectiveKey : requestedKey;
     this.#called.set(hostId, { until: this.#now() + (held && complete && freshKnown ? CHECK_MS : RETRY_MS), key: nextKey });
     if (held && !this.#retired.has(hostId)) {

@@ -397,10 +397,23 @@ const LOAD_READER = `if (-not (${ps(READER_TYPE)} -as [type])) {
     if (-not (${ps(READER_TYPE)} -as [type])) { $null = [Reflection.Assembly]::LoadFrom($bbDll) }
   }`;
 
-const WINDOWS_CLEAR_LOADED = `$bbPrev = [Environment]::GetEnvironmentVariable(${ps(ACCESS_LOADED_VAR)})
+const WINDOWS_KEEP_NAMES = [
+  "Path",
+  "PATHEXT",
+  "SystemRoot",
+  "windir",
+  "ComSpec",
+  "TEMP",
+  "TMP",
+  "USERPROFILE",
+  "PSModulePath",
+] as const;
+
+const WINDOWS_CLEAR_LOADED = `$bbKeepNames = [Collections.Generic.HashSet[string]]::new([string[]]@(${WINDOWS_KEEP_NAMES.map(ps).join(", ")}), [StringComparer]::OrdinalIgnoreCase)
+    $bbPrev = [Environment]::GetEnvironmentVariable(${ps(ACCESS_LOADED_VAR)})
     if ($bbPrev) {
       foreach ($bbName in ($bbPrev -split ' ')) {
-        if ($bbName -match '^[A-Za-z_][A-Za-z0-9_]*$') { [Environment]::SetEnvironmentVariable($bbName, [NullString]::Value) }
+        if ($bbName -match '^[A-Za-z_][A-Za-z0-9_]*$' -and -not $bbKeepNames.Contains($bbName)) { [Environment]::SetEnvironmentVariable($bbName, [NullString]::Value) }
       }
       [Environment]::SetEnvironmentVariable(${ps(ACCESS_LOADED_VAR)}, [NullString]::Value)
     }`;
@@ -443,7 +456,7 @@ export function windowsAccessLoader(
       $bbKeep = if ($bbProjSet.Contains($bbKey)) { $bbKp } else { $bbKm }
       if (-not $bbKeep -or [Environment]::GetEnvironmentVariable($bbKey) -eq $null) {
         [Environment]::SetEnvironmentVariable($bbKey, $bbFound[$i + 1])
-        if ($bbSeen.Add($bbKey)) { $bbLoaded.Add($bbKey) }
+        if (-not $bbKeepNames.Contains($bbKey) -and $bbSeen.Add($bbKey)) { $bbLoaded.Add($bbKey) }
       }
     }
     if ($bbLoaded.Count -gt 0) {

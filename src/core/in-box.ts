@@ -469,6 +469,9 @@ function linuxPatternLines(names: readonly string[], groups: readonly (readonly 
   return lines.join("\n      ");
 }
 
+const POSIX_KEEP_NAMES = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "TERM", "TMPDIR", "LANG"] as const;
+const POSIX_KEEP_CASE = POSIX_KEEP_NAMES.join(" | ");
+
 function posixClearAccessLoaded(): string {
   return String.raw`if [ -n "${"$"}{${ACCESS_LOADED_VAR}:-}" ]; then
   _bb_rest="${"$"}{${ACCESS_LOADED_VAR}} "
@@ -476,7 +479,7 @@ function posixClearAccessLoaded(): string {
     _bb_name="${"$"}{_bb_rest%% *}"
     _bb_rest="${"$"}{_bb_rest#* }"
     case "$_bb_name" in
-      "" | *[!A-Za-z0-9_]* | [0-9]*) ;;
+      "" | *[!A-Za-z0-9_]* | [0-9]* | ${POSIX_KEEP_CASE}) ;;
       *) unset "$_bb_name" ;;
     esac
   done
@@ -502,7 +505,10 @@ _bb_set() {
   esac
   if [ "$_bb_k" = 0 ] || eval "[ -z \"\${$1+x}\" ]"; then
     export "$1=$2"
-    case " $_bb_l " in *" $1 "*) ;; *) _bb_l="${"$"}{_bb_l:+$_bb_l }$1" ;; esac
+    case "$1" in
+      ${POSIX_KEEP_CASE}) ;;
+      *) case " $_bb_l " in *" $1 "*) ;; *) _bb_l="${"$"}{_bb_l:+$_bb_l }$1" ;; esac ;;
+    esac
   fi
 }
 eval "$_bb_out"
@@ -638,7 +644,7 @@ BB_BOX_PIDS
   }
 ${body}
 )
-_bb_out=$(bb_box_access)
+_bb_out=$(bb_box_access) || :
 ${posixApplyLoaded(project)}`;
 }
 
@@ -783,7 +789,7 @@ function macAccessLoader(access: Access): string {
   }
   ${hasMachine ? "bb_scan 0 || bb_scan 1" : "bb_scan 1"}
 )
-_bb_out=$(bb_box_access)
+_bb_out=$(bb_box_access) || :
 ${posixApplyLoaded(project)}`;
 }
 
