@@ -2097,7 +2097,7 @@ claim() {
   rm -f "$STATE/owner.new.$$"
   if ! snapshot_err=$(tcc_snapshot "$current" 2>&1); then
     rm -f "$STATE/owner" "$TCC_SNAPSHOT"
-    fail "${snapshot_err:-Could not snapshot TCC's system database.}"
+    fail "${snapshot_err:-Could not snapshot the system privacy database.}"
   fi
   default_grants "$user" || :
   signing_identity "$user" "$uid" || :
