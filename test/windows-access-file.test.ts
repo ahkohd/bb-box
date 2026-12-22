@@ -40,9 +40,9 @@ test("a Linux access-file rewrite still checks the file with sha256sum", () => {
   assert.equal(script.endsWith(`[ "$(sha256sum < "$HOME/.config/bb-box/env" | cut -d' ' -f1)" = ${digest} ]`), true);
 });
 
-test("Start-Detached omits Windows access variables from its temporary XML file and reloads them in memory in the child", (t) => {
+test("Start-Detached hands the caller's environment in memory over a named pipe, preserving overrides, removals, and remapped secrets with no temp XML", (t) => {
   if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
-  const root = tempDir("win-detached-access");
+  const root = tempDir("win-detached-pipe");
   const temp = join(root, "tmp");
   const localAppData = join(root, "localappdata");
   const configDir = join(root, ".config", "bb-box");
@@ -51,16 +51,20 @@ test("Start-Detached omits Windows access variables from its temporary XML file 
   mkdirSync(configDir, { recursive: true });
 
   const envPath = join(configDir, "env.ps1");
-  const access = { names: ["BB_REVIEW_SAMPLE", "GH_TOKEN"], parent: "host-daemon/dist/daemon-bundle" };
-  const envContent = envScript("windows", { BB_BOX_ID: "bx_1" }, access, { BB_THREAD_ID: "thr_1" });
-  writeFileSync(envPath, envContent);
+  const access = { names: ["APP_MODE", "BB_REVIEW_SAMPLE", "GH_TOKEN", "REMOVE_ME"], parent: "host-daemon/dist/daemon-bundle" };
+  writeFileSync(envPath, envScript("windows", { BB_BOX_ID: "bx_1" }, access, { BB_THREAD_ID: "thr_1" }));
 
-  const captureSleepPath = join(root, "captured-sleep.txt");
-  const captureReadPath = join(root, "captured-read.txt");
+  const captureLinePath = join(root, "captured-cmdline.txt");
   const childOutPath = join(root, "child-out.txt");
+  const childDonePath = join(root, "child-done.txt");
   const stubReader = `public static class ${READER_TYPE} {
   public static string[] Read(string parent, string[] names) {
-    return new string[] { "BB_REVIEW_SAMPLE", "demo", "GH_TOKEN", "secret-token-value" };
+    return new string[] {
+      "APP_MODE", "normal",
+      "BB_REVIEW_SAMPLE", "unique-marker-123",
+      "GH_TOKEN", "secret-token-value",
+      "REMOVE_ME", "initial-value"
+    };
   }
 }`;
   const innerScript = `
@@ -68,13 +72,23 @@ Set-StrictMode -Version Latest
 Add-Type -TypeDefinition @'
 ${stubReader}
 '@
-$script:calls = 0
+$script:spawnedChild = $null
 function Invoke-CimMethod {
   param($ClassName, $MethodName, $Arguments)
-  $script:calls++
-  if ($script:calls -eq 1) { [IO.File]::WriteAllText('${captureSleepPath}', $Arguments.CommandLine) }
-  else { [IO.File]::WriteAllText('${captureReadPath}', $Arguments.CommandLine) }
-  return [pscustomobject]@{ ReturnValue = 0; ProcessId = 4242 }
+  [IO.File]::WriteAllText('${captureLinePath}', $Arguments.CommandLine)
+  if ($Arguments.CommandLine -notmatch '-EncodedCommand ([A-Za-z0-9+/=]+)') { throw 'missing EncodedCommand' }
+  $encoded = $Matches[1]
+  $psi = [Diagnostics.ProcessStartInfo]::new([Environment]::ProcessPath)
+  $psi.UseShellExecute = $false
+  $psi.ArgumentList.Add('-NoProfile')
+  $psi.ArgumentList.Add('-NonInteractive')
+  $psi.ArgumentList.Add('-EncodedCommand')
+  $psi.ArgumentList.Add($encoded)
+  $psi.Environment['APP_MODE'] = 'normal'
+  $psi.Environment['REMOVE_ME'] = 'inherited-from-os'
+  $psi.Environment['OS_ONLY_REMOVED'] = 'should-be-cleared'
+  $script:spawnedChild = [Diagnostics.Process]::Start($psi)
+  return [pscustomobject]@{ ReturnValue = 0; ProcessId = $script:spawnedChild.Id }
 }
 function New-CimInstance {
   param($ClassName, [switch]$ClientOnly, $Property)
@@ -82,16 +96,26 @@ function New-CimInstance {
 }
 function Get-CimInstance {
   param($ClassName, $Filter)
-  return [pscustomobject]@{ ProcessId = 4243 }
+  return [pscustomobject]@{ ProcessId = $script:spawnedChild.Id }
 }
-$env:MY_PLAIN_VAR = 'keep-me'
 . '${envPath}'
-if ($env:BB_REVIEW_SAMPLE -ne 'demo') { throw 'sample missing' }
-if ($env:GH_TOKEN -ne 'secret-token-value') { throw 'token missing' }
-Start-Detached { Start-Sleep -Seconds 10 } job.log | Out-Null
-Start-Detached { [IO.File]::WriteAllText('${childOutPath}', "$($env:MY_PLAIN_VAR)|$($env:BB_REVIEW_SAMPLE)|$($env:GH_TOKEN)|$($env:BB_THREAD_ID)") } job.log | Out-Null
+if ($env:APP_MODE -ne 'normal') { throw 'missing APP_MODE' }
+if ($env:BB_REVIEW_SAMPLE -ne 'unique-marker-123') { throw 'missing BB_REVIEW_SAMPLE' }
+$env:APP_MODE = 'test'
+$env:APP_SETTING = $env:BB_REVIEW_SAMPLE
+$env:MULTILINE_VAR = "line1\`nline'2"
+Remove-Item Env:REMOVE_ME
+$pidReturned = Start-Detached {
+  $removedPresent = Test-Path Env:REMOVE_ME
+  $osOnlyPresent = Test-Path Env:OS_ONLY_REMOVED
+  $summary = "$($env:APP_MODE)|$($env:APP_SETTING)|$($env:BB_REVIEW_SAMPLE)|$($env:GH_TOKEN)|$($env:BB_THREAD_ID)|$removedPresent|$osOnlyPresent|$($env:MULTILINE_VAR)"
+  [IO.File]::WriteAllText('${childOutPath}', $summary)
+  [IO.File]::WriteAllText('${childDonePath}', 'ok')
+} job.log
+if (-not $script:spawnedChild.WaitForExit(15000)) { throw 'child timed out' }
+if ($script:spawnedChild.ExitCode -ne 0) { throw "child exited $($script:spawnedChild.ExitCode)" }
 `;
-  const parent = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", powershellCommand(innerScript)], {
+  const run = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", powershellCommand(innerScript)], {
     cwd: root,
     encoding: "utf8",
     env: {
@@ -104,71 +128,56 @@ Start-Detached { [IO.File]::WriteAllText('${childOutPath}', "$($env:MY_PLAIN_VAR
       ComSpec: "cmd.exe",
     },
   });
-  assert.equal(parent.status, 0, `parent failed: ${parent.stderr}\n${parent.stdout}`);
+  assert.equal(run.status, 0, `parent failed: ${run.stderr}\n${run.stdout}`);
+  assert.equal(existsSync(childDonePath), true, "detached child finished");
 
-  const xmlFiles = readdirSync(temp).filter((name) => /^bb-box-.*\.xml$/.test(name));
-  assert.equal(xmlFiles.length, 2, `expected two detached xml files, got: ${xmlFiles.join(", ")}`);
-  const sleepXml = xmlFiles.map((name) => join(temp, name)).find((file) => readFileSync(file, "utf8").includes("Start-Sleep -Seconds 10"));
-  const readXml = xmlFiles.map((name) => join(temp, name)).find((file) => file !== sleepXml);
-  assert.ok(sleepXml && readXml, "both detached XML files exist");
+  const tempEntries = readdirSync(temp);
+  assert.equal(
+    tempEntries.some((name) => name.endsWith(".xml")),
+    false,
+    `Start-Detached must not write temporary XML files, found: ${tempEntries.join(", ")}`,
+  );
 
-  const sleepXmlContent = readFileSync(sleepXml, "utf8");
-  assert.equal(sleepXmlContent.includes("MY_PLAIN_VAR"), true, "non-access variables are preserved");
-  assert.equal(sleepXmlContent.includes("keep-me"), true);
-  assert.equal(sleepXmlContent.includes("BB_REVIEW_SAMPLE"), false, "access variable name must not be written to XML");
-  assert.equal(sleepXmlContent.includes("demo"), false, "access variable value must not be written to XML");
-  assert.equal(sleepXmlContent.includes("GH_TOKEN"), false, "GH_TOKEN name must not be written to XML");
-  assert.equal(sleepXmlContent.includes("secret-token-value"), false, "GH_TOKEN value must not be written to XML");
-
-  const readXmlContent = readFileSync(readXml, "utf8");
-  assert.equal(readXmlContent.includes("demo"), false, "access variable value must not be written to XML");
-  assert.equal(readXmlContent.includes("secret-token-value"), false, "GH_TOKEN value must not be written to XML");
-
-  const capturedLine = readFileSync(captureReadPath, "utf8");
+  const capturedLine = readFileSync(captureLinePath, "utf8");
   const encodedMatch = /-EncodedCommand ([A-Za-z0-9+/=]+)/.exec(capturedLine);
   assert.ok(encodedMatch, `expected -EncodedCommand in: ${capturedLine}`);
   const childPayload = Buffer.from(encodedMatch[1]!, "base64").toString("utf16le");
-  assert.equal(childPayload.includes("demo"), false, "access variable value must not appear on command line");
-  assert.equal(childPayload.includes("secret-token-value"), false, "token must not appear on command line");
+  for (const secret of ["unique-marker-123", "secret-token-value", "APP_SETTING", "BB_REVIEW_SAMPLE", "GH_TOKEN"]) {
+    assert.equal(capturedLine.includes(secret), false, `command line must not contain ${secret}`);
+    assert.equal(childPayload.includes(secret), false, `encoded child bootstrap must not contain ${secret}`);
+  }
 
-  const childWrapper = `Add-Type -TypeDefinition @'\n${stubReader}\n'@\n${childPayload}`;
-  const child = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", childWrapper], {
-    cwd: root,
-    encoding: "utf8",
-    env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
-      HOME: root,
-      TMPDIR: temp,
-      LOCALAPPDATA: localAppData,
-    },
-  });
-  assert.equal(child.status, 0, `child failed: ${child.stderr}\n${child.stdout}`);
-  assert.equal(existsSync(readXml), false, "child deletes the XML file after import");
-  assert.equal(readFileSync(childOutPath, "utf8"), "keep-me|demo|secret-token-value|thr_1");
+  assert.equal(
+    readFileSync(childOutPath, "utf8"),
+    "test|unique-marker-123|unique-marker-123|secret-token-value|thr_1|False|False|line1\nline'2",
+  );
 });
 
-test("Start-Detached still works under strict mode when no Windows access env file was sourced", (t) => {
+test("Start-Detached fails promptly without hanging when the detached process exits before connecting", (t) => {
   if (spawnSync("pwsh", ["--version"]).status !== 0) return t.skip("pwsh is not installed");
-  const root = tempDir("win-detached-no-env");
+  const root = tempDir("win-detached-fail");
   const temp = join(root, "tmp");
   mkdirSync(temp, { recursive: true });
   const innerScript = `
 Set-StrictMode -Version Latest
 function Invoke-CimMethod {
   param($ClassName, $MethodName, $Arguments)
-  return [pscustomobject]@{ ReturnValue = 0; ProcessId = 4242 }
+  $psi = [Diagnostics.ProcessStartInfo]::new([Environment]::ProcessPath)
+  $psi.UseShellExecute = $false
+  $psi.ArgumentList.Add('-NoProfile')
+  $psi.ArgumentList.Add('-Command')
+  $psi.ArgumentList.Add('exit 1')
+  $proc = [Diagnostics.Process]::Start($psi)
+  $proc.WaitForExit()
+  return [pscustomobject]@{ ReturnValue = 0; ProcessId = $proc.Id }
 }
 function New-CimInstance {
   param($ClassName, [switch]$ClientOnly, $Property)
   return $Property
 }
-function Get-CimInstance {
-  param($ClassName, $Filter)
-  return [pscustomobject]@{ ProcessId = 4243 }
-}
-$env:PLAIN_ONLY = 'ok'
-Start-Detached { Write-Output $env:PLAIN_ONLY } job.log | Out-Null
+Start-Detached { Start-Sleep 1 } job.log | Out-Null
 `;
+  const started = Date.now();
   const run = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", powershellCommand(innerScript)], {
     cwd: root,
     encoding: "utf8",
@@ -181,8 +190,7 @@ Start-Detached { Write-Output $env:PLAIN_ONLY } job.log | Out-Null
       ComSpec: "cmd.exe",
     },
   });
-  assert.equal(run.status, 0, `strict mode without env.ps1 failed: ${run.stderr}\n${run.stdout}`);
-  const xmlFiles = readdirSync(temp).filter((name) => /^bb-box-.*\.xml$/.test(name));
-  assert.equal(xmlFiles.length, 1);
-  assert.equal(readFileSync(join(temp, xmlFiles[0]!), "utf8").includes("PLAIN_ONLY"), true);
+  assert.notEqual(run.status, 0, "must fail when child exits before connecting");
+  assert.match(run.stderr, /detached process did not connect/);
+  assert.ok(Date.now() - started < 10_000, `failed promptly in ${Date.now() - started} ms`);
 });

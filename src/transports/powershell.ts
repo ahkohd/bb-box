@@ -33,46 +33,59 @@ const SETTINGS =
   "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);";
 
 /**
- * What a detached command's PowerShell runs once $f names its file: it reads
- * and deletes the file, takes on the non-access environment variables in it,
- * loads the box's access variables in memory when an env file was named, and
- * runs the command. Its output goes where the PowerShell's own does: the log.
+ * What a detached command's PowerShell runs once $p names its in-memory named
+ * pipe: it connects, reads the caller's environment and command over the pipe,
+ * sends an acknowledgement byte, mirrors overrides and removals onto its own
+ * environment, and runs the command. Its output goes where the PowerShell's
+ * own does: the log.
  */
 const DETACHED =
   SETTINGS +
-  "$a=Import-Clixml -LiteralPath $f;Remove-Item -LiteralPath $f;" +
-  "foreach($k in $a.e.Keys){[Environment]::SetEnvironmentVariable($k,$a.e[$k])};" +
-  "if($a.a -and (Test-Path -LiteralPath $a.a)){. $a.a};" +
-  "& ([scriptblock]::Create($a.c))";
+  "& ([scriptblock]::Create((& {param($p)" +
+  "$po=[IO.Pipes.PipeOptions]::None;if([Enum]::IsDefined([IO.Pipes.PipeOptions],'CurrentUserOnly')){$po=[IO.Pipes.PipeOptions]::CurrentUserOnly};" +
+  "$c=[IO.Pipes.NamedPipeClientStream]::new('.',$p,[IO.Pipes.PipeDirection]::InOut,$po);" +
+  "try{$c.Connect(15000);$r=[IO.BinaryReader]::new($c,[Text.Encoding]::UTF8,$true);" +
+  "$k=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);" +
+  "$n=$r.ReadInt32();for($i=0;$i -lt $n;$i++){$a=$r.ReadString();$v=$r.ReadString();$null=$k.Add($a);[Environment]::SetEnvironmentVariable($a,$v)};" +
+  "$cmd=$r.ReadString();$c.WriteByte(1);$c.Flush()}finally{$c.Dispose()};" +
+  "foreach($v in @([Environment]::GetEnvironmentVariables().Keys)){if($v -and -not $v.StartsWith('=') -and -not $k.Contains($v)){[Environment]::SetEnvironmentVariable($v,[NullString]::Value)}};" +
+  "$cmd} $p)))";
 
 /**
- * Start-Detached { <command> } <log>. The command and its non-access
- * environment go in a file in the temp directory, and WMI starts the new
- * PowerShell in the script's directory, through cmd, whose `> log 2>&1` makes
- * the log, or NUL, its standard output and error (#483). What the command
- * runs inherits that file, not a pipe: PowerShell does not wait for a GUI
- * program, such as an Electron app, and a pipe would close under it with its
- * output lost. It returns the PowerShell's process ID, not cmd's. $q is a
- * double quote, which the command line cannot carry. cmd's console starts
- * hidden: in the desktop session it was a window over the desktop for as long
- * as the command ran (#916). A GUI program the command starts shows as usual.
+ * Start-Detached { <command> } <log>. The command and the caller's exact
+ * environment go over a current-user in-memory named pipe, never to disk, and
+ * WMI starts the new PowerShell in the script's directory, through cmd, whose
+ * `> log 2>&1` makes the log, or NUL, its standard output and error (#483).
+ * What the command runs inherits that file, not a pipe: PowerShell does not
+ * wait for a GUI program, such as an Electron app, and a pipe would close
+ * under it with its output lost. It returns the PowerShell's process ID, not
+ * cmd's. $q is a double quote, which the command line cannot carry. cmd's
+ * console starts hidden: in the desktop session it was a window over the
+ * desktop for as long as the command ran (#916). A GUI program the command
+ * starts shows as usual.
  */
 const DETACH =
   "function Start-Detached{param([Parameter(Mandatory)][string]$Command,[string]$Log);" +
-  "$f=Join-Path ([IO.Path]::GetTempPath()) ('bb-box-'+[guid]::NewGuid().ToString('n')+'.xml');" +
+  "$p='bb-box-'+[guid]::NewGuid().ToString('n');" +
   "$o=if($Log){$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Log)}else{'NUL'};" +
-  "$x=Get-Variable -Scope Global -Name bbBoxAccessNames -ValueOnly -ErrorAction Ignore;" +
-  "$g=Get-Variable -Scope Global -Name bbBoxAccessFile -ValueOnly -ErrorAction Ignore;" +
-  "$e=@{};foreach($v in Get-ChildItem env:){if(-not ($x -and $x.Contains($v.Name))){$e[$v.Name]=$v.Value}};" +
-  "@{e=$e;c=$Command;a=$g}|Export-Clixml -LiteralPath $f;" +
-  `$b='$f='''+($f -replace '''','''''')+''';${DETACHED.replaceAll("'", "''")}';` +
+  "$m=[IO.MemoryStream]::new();$bw=[IO.BinaryWriter]::new($m,[Text.Encoding]::UTF8,$true);" +
+  "$ev=@(Get-ChildItem env:);$bw.Write([int]$ev.Count);" +
+  "foreach($v in $ev){$bw.Write([string]$v.Name);$bw.Write([string]$v.Value)};" +
+  "$bw.Write($Command);$bw.Flush();$d=$m.ToArray();$bw.Dispose();$m.Dispose();" +
+  "$po=[IO.Pipes.PipeOptions]::Asynchronous;if([Enum]::IsDefined([IO.Pipes.PipeOptions],'CurrentUserOnly')){$po=$po -bor [IO.Pipes.PipeOptions]::CurrentUserOnly};" +
+  "$s=[IO.Pipes.NamedPipeServerStream]::new($p,[IO.Pipes.PipeDirection]::InOut,1,[IO.Pipes.PipeTransmissionMode]::Byte,$po);" +
+  "try{$w=$s.WaitForConnectionAsync();" +
+  `$b='$p='''+$p+''';${DETACHED.replaceAll("'", "''")}';` +
   "$q=[char]34;$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{" +
   "CommandLine=$q+$env:ComSpec+$q+' /d /s /c '+$q+$q+[Environment]::ProcessPath+$q+' -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($b))+' >'+$q+$o+$q+' 2>&1'+$q;" +
   "CurrentDirectory=(Get-Location -PSProvider FileSystem).ProviderPath;ProcessStartupInformation=(New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0})};" +
-  "if($r.ReturnValue){Remove-Item -LiteralPath $f;throw ('Cannot start the command: Win32_Process Create returned '+$r.ReturnValue)};" +
-  "$n=[IO.Path]::GetFileName([Environment]::ProcessPath);$p=$null;" +
-  "for($i=0;-not $p -and $i -lt 50;$i++){$p=(Get-CimInstance Win32_Process -Filter ('ParentProcessId='+$r.ProcessId+' and Name='+[char]39+$n+[char]39)).ProcessId|Select-Object -First 1;if(-not $p){Start-Sleep -Milliseconds 100}};" +
-  "if($p){$p}else{$r.ProcessId}};";
+  "if($r.ReturnValue){throw ('Cannot start the command: Win32_Process Create returned '+$r.ReturnValue)};" +
+  "$sw=[Diagnostics.Stopwatch]::StartNew();while(-not $w.IsCompleted -and $sw.ElapsedMilliseconds -lt 15000){if(-not (Get-Process -Id $r.ProcessId -ErrorAction Ignore)){break};$null=$w.Wait(50)};" +
+  "if(-not $w.IsCompleted){throw 'Cannot start the command: detached process did not connect.'};" +
+  "$w.GetAwaiter().GetResult();$s.Write($d,0,$d.Length);$s.Flush();$null=$s.ReadByte()}finally{$s.Dispose()};" +
+  "$n=[IO.Path]::GetFileName([Environment]::ProcessPath);$pid0=$null;" +
+  "for($i=0;-not $pid0 -and $i -lt 50;$i++){$pid0=(Get-CimInstance Win32_Process -Filter ('ParentProcessId='+$r.ProcessId+' and Name='+[char]39+$n+[char]39)).ProcessId|Select-Object -First 1;if(-not $pid0){Start-Sleep -Milliseconds 100}};" +
+  "if($pid0){$pid0}else{$r.ProcessId}};";
 
 const PRELUDE = `${SETTINGS}${DETACH}$global:LASTEXITCODE=0;`;
 
