@@ -260,6 +260,7 @@ function finish(kind, mode) {
     rmSync(join(flags, "cut-reset"));
     quit(255, "Connection to the machine closed.");
   }
+  if (flag("fail-reset-message") !== null) quit(EXIT.failed, flag("fail-reset-message"));
   if (flag("fail-reset") !== null) quit(EXIT.failed, `reset-machine exited with 1: ${flag("fail-reset") || "the disk is full"}`);
   // A Mac's reset says it is running until the next box user is at the console.
   if (mode === "machine" || mac) {

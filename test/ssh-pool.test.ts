@@ -8,10 +8,12 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { factsOnly } from "../src/core/advice.ts";
+import { adviceIn, factsOnly } from "../src/core/advice.ts";
+import { agentMessageOf } from "../src/backends/types.ts";
 import { overlapChecks } from "../src/backends/index.ts";
 import { SshPoolBackend, type SshPoolBackendOptions } from "../src/backends/ssh-pool/backend.ts";
 import { hostKeysFor, parseSshPoolSettings, parseTarget, type SshPoolConfig } from "../src/backends/ssh-pool/config.ts";
+import { parseStatus } from "../src/backends/ssh-pool/protocol.ts";
 import { CUA_VERSION, TartBackend } from "../src/backends/tart/backend.ts";
 import { BackendError, type AcquireHooks, type Backend, type BackendStorage, type BoxIdentity, type MachineSize, type Capacity, type Guest } from "../src/backends/types.ts";
 import { conformance, identity, recordingHooks, releaseHooks, sizeOf } from "./conformance/suite.ts";
@@ -1282,5 +1284,87 @@ describe("An SSH host pool of Macs (047)", () => {
     assert.match(privacyOf("old")!.detail, /older than this BB Box's/);
     assert.match(privacyOf("old")!.fix!, /setup-mac\.sh/);
     await Promise.all([backend.dispose(), others.dispose()]);
+  });
+
+  it("puts a Mac out of service on a failed TCC reset, keeps agent refusals factual while doctor keeps the step, and returns it to service with returnToService (141)", async () => {
+    const host = "192.0.2.107";
+    cuaSocket(host);
+    mac(host, { "sip-off": "" });
+    const { backend } = pool(`mini ${host} macos,macos-desktop`);
+
+    const reason =
+      "Could not restore TCC's system database after 3 tries: Error: disk I/O error. " +
+      "Make /Library/Application Support/com.apple.TCC/TCC.db readable (turn on Allow full disk access for remote users under Remote Login), then reset the Mac: sudo /usr/local/libexec/bb-box/machine reset";
+    const { guest } = await acquire(backend, "macos");
+    setFlag(host, "fail-reset-message", reason);
+    await backend.release(guest, releaseHooks().hooks);
+
+    const outMember = await member(backend, "mini");
+    assert.equal(outMember.state, "out-of-service");
+    assert.equal(outMember.reason, `Its reset failed: ${reason}.`);
+
+    const slotMachine = config(`mini ${host} macos,macos-desktop`).machines[0]!;
+    const slotRefusal = backend.slots.unlendable({
+      machine: slotMachine,
+      status: parseStatus("helper=1\ngeneration=0\nmarker=none\n"),
+      state: "out-of-service",
+      reason: outMember.reason,
+      unreachable: false,
+    });
+    assert.ok(slotRefusal);
+    assert.match(slotRefusal, /is out of service:.*disk I\/O error/);
+    assert.doesNotMatch(slotRefusal, /Make |Allow full disk access|sudo /);
+    assert.deepEqual(adviceIn(slotRefusal), []);
+
+    const doctorCheck = (await backend.doctor()).checks.find((check) => check.id === "machine.mini.state");
+    assert.equal(doctorCheck?.status, "warn");
+    assert.match(doctorCheck!.detail, /disk I\/O error/);
+    assert.match(doctorCheck!.detail, /Allow full disk access for remote users/);
+    assert.match(doctorCheck!.detail, /sudo \/usr\/local\/libexec\/bb-box\/machine reset/);
+
+    const cap = await backend.capacity("macos", sizeOf("macos"), []);
+    assert.equal(cap.ok, false);
+    assert.match(cap.agentMessage!, /disk I\/O error/);
+    assert.doesNotMatch(cap.agentMessage!, /Make |Allow full disk access|sudo |Release a box/);
+    assert.deepEqual(adviceIn(cap.agentMessage!), []);
+
+    await assert.rejects(
+      () => acquire(backend, "macos"),
+      (error: unknown) => {
+        const agent = agentMessageOf(error);
+        assert.ok(agent);
+        assert.match(agent, /disk I\/O error/);
+        assert.doesNotMatch(agent, /Make |Allow full disk access|sudo |Release a box/);
+        assert.deepEqual(adviceIn(agent), []);
+        return true;
+      },
+    );
+
+    clearFlag(host, "fail-reset-message");
+    await backend.returnToService("mini");
+    const freeMember = await member(backend, "mini");
+    assert.equal(freeMember.state, "free");
+    assert.equal(freeMember.generation, 1);
+
+    const next = await acquire(backend, "macos-desktop");
+    assert.equal(next.guest.ref, "mini");
+    await backend.release(next.guest, releaseHooks().hooks);
+
+    const leftoverReason =
+      "Could not remove 1 privacy grant the box left because System Integrity Protection is on: Accessibility for dev.example.leftover. " +
+      "Remove it in System Settings, Privacy and Security, then reset the Mac: sudo /usr/local/libexec/bb-box/machine reset";
+    const heldAgain = await acquire(backend, "macos");
+    setFlag(host, "fail-reset-message", leftoverReason);
+    await backend.release(heldAgain.guest, releaseHooks().hooks);
+    const capLeft = await backend.capacity("macos", sizeOf("macos"), []);
+    assert.match(capLeft.agentMessage!, /Accessibility for dev\.example\.leftover/);
+    assert.doesNotMatch(capLeft.agentMessage!, /Remove it|System Settings|sudo /);
+    assert.deepEqual(adviceIn(capLeft.agentMessage!), []);
+    const docLeft = (await backend.doctor()).checks.find((check) => check.id === "machine.mini.state");
+    assert.match(docLeft!.detail, /Remove it in System Settings, Privacy and Security/);
+
+    clearFlag(host, "fail-reset-message");
+    await backend.returnToService("mini");
+    await backend.dispose();
   });
 });

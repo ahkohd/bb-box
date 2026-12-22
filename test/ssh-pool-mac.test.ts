@@ -1847,9 +1847,9 @@ test("unreadable TCC database, unknown schema, and missing sqlite3 report unknow
   assert.equal(mac.helper(["claim", "1"], CLAIM("box_b")).status, 0);
   rmSync(system, { force: true });
   sqlite(system, NEWER_TCC_SCHEMA);
-  sqlite(system, "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, granted_by) VALUES ('kTCCServiceAccessibility', 'dev.example.new', 0, 2, 4, 1, 'system');");
+  const bytesBefore = readFileSync(system);
   assert.equal(mac.helper(["release", "1"], RELEASE("box_b")).status, 0);
-  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE client = 'dev.example.new';"), "1");
+  assert.deepEqual(readFileSync(system), bytesBefore);
 
   rmSync(system, { force: true });
   assert.deepEqual(parseStatus(mac.helper(["status"]).stdout).mac?.requiredGrants, { state: "unknown", reason: "unreadable" });
@@ -2574,7 +2574,7 @@ exec "${realHead}" "$@"
 
   rmSync(sqlFailFlag, { force: true });
   rmSync(sqlWrapper, { force: true });
-  const resetAfterIo = mac.helper(["reset"], "install=inst_a\n");
+  const resetAfterIo = mac.helper(["reset"]);
   assert.equal(resetAfterIo.status, 0, resetAfterIo.stderr);
   assert.equal(mac.file("/var/db/bb-box/generation"), "1\n");
   assert.equal(existsSync(snapPath), false);
@@ -2685,4 +2685,159 @@ test("a custom SIP configuration reports sip=1, requires only four grants, and l
   const badClaim = mac.helper(["claim", "1"], CLAIM("box_b"));
   assert.equal(badClaim.status, 1);
   assert.match(badClaim.stderr, /Could not read System Integrity Protection status/);
+});
+
+test("when SIP turns on or the schema changes after claim, reset checks leftovers read-only without modifying TCC.db and fails while allowing box grants remain (141)", { skip: NEEDS_SQLITE }, () => {
+  const mac = fakeMacos({ settings: { TCC_BUSY_TIMEOUT_MS: "100", TCC_RESTORE_TRIES: "2", TCC_RETRY_SLEEP: "0" } });
+  assert.equal(mac.helper(["init"]).status, 0);
+  const system = join(mac.root, TCC);
+  const snapPath = join(mac.root, "var/db/bb-box/tcc-snapshot.db");
+  const extraRow = `INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq) VALUES ('kTCCServiceAccessibility', 'dev.example.baseline', 0, 2, 4, 1, X'${OSASCRIPT_CSREQ_HEX}');`;
+
+  mac.flag("sip-off");
+  seedRequiredGrants(mac, system, TCC_SCHEMA, { extraSql: extraRow });
+  assert.equal(mac.helper(["claim", "0"], CLAIM()).status, 0);
+  mac.flag("sip-off", false);
+  const bytesSipClean = readFileSync(system);
+  const sipClean = mac.helper(["release", "0"], RELEASE());
+  assert.equal(sipClean.status, 0, sipClean.stderr);
+  assert.equal(existsSync(snapPath), false);
+  assert.deepEqual(readFileSync(system), bytesSipClean);
+
+  mac.flag("sip-off");
+  assert.equal(mac.helper(["claim", "1"], CLAIM("box_b")).status, 0);
+  sqlite(
+    system,
+    [
+      "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version) VALUES ('kTCCServiceAccessibility', 'dev.example.denied', 0, 0, 4, 1);",
+      `INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq) VALUES ('kTCCServiceAccessibility', 'dev.example.' || char(10) || char(27) || 'one_' || printf('%070d', 1), 0, 2, 4, 1, X'${FOREIGN_CSREQ_HEX}');`,
+      `INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq) VALUES ('kTCCServiceScreenCapture', 'dev.example.two', 0, 2, 4, 1, X'${FOREIGN_CSREQ_HEX}');`,
+      `INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq) VALUES ('kTCCServiceListenEvent', 'dev.example.three', 0, 2, 4, 1, X'${FOREIGN_CSREQ_HEX}');`,
+      `INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq) VALUES ('kTCCServiceSystemPolicyAllFiles', 'dev.example.four', 0, 2, 4, 1, X'${FOREIGN_CSREQ_HEX}');`,
+    ].join(" "),
+  );
+  mac.flag("sip-off", false);
+  const bytesSipAdded = readFileSync(system);
+  const sipAdded = mac.helper(["release", "1"], RELEASE("box_b"));
+  assert.equal(sipAdded.status, 1);
+  assert.match(sipAdded.stderr, /Could not remove 4 privacy grants the box left because System Integrity Protection is on:/);
+  assert.match(sipAdded.stderr, /Accessibility for dev\.example\.one_0+\.\.\./);
+  assert.match(sipAdded.stderr, /Input Monitoring for dev\.example\.three/);
+  assert.match(sipAdded.stderr, /Screen Recording for dev\.example\.two/);
+  assert.match(sipAdded.stderr, /\(1 more\)/);
+  assert.doesNotMatch(sipAdded.stderr, /[\x00-\x08\x0b-\x1f\x7f]/);
+  assert.doesNotMatch(sipAdded.stderr, /dev\.example\.denied/);
+  assert.match(sipAdded.stderr, /Remove them in System Settings, Privacy and Security, then reset the Mac: sudo \/usr\/local\/libexec\/bb-box\/machine reset/);
+  assert.equal(existsSync(snapPath), true);
+  assert.deepEqual(readFileSync(system), bytesSipAdded);
+
+  sqlite(system, "DELETE FROM access WHERE client LIKE 'dev.example.%' AND client != 'dev.example.baseline' AND auth_value != 0;");
+  const bytesSipAfterRemove = readFileSync(system);
+  const sipAfterRemove = mac.helper(["reset"], "install=inst_a\n");
+  assert.equal(sipAfterRemove.status, 0, sipAfterRemove.stderr);
+  assert.equal(existsSync(snapPath), false);
+  assert.deepEqual(readFileSync(system), bytesSipAfterRemove);
+
+  mac.flag("sip-off");
+  assert.equal(mac.helper(["claim", "2"], CLAIM("box_c")).status, 0);
+  sqlite(system, `UPDATE access SET csreq = X'${FOREIGN_CSREQ_HEX}' WHERE service = 'kTCCServiceAccessibility' AND client = 'dev.example.baseline';`);
+  mac.flag("sip-off", false);
+  const bytesSipCsreq = readFileSync(system);
+  const sipCsreq = mac.helper(["release", "2"], RELEASE("box_c"));
+  assert.equal(sipCsreq.status, 1);
+  assert.match(sipCsreq.stderr, /Could not remove 1 privacy grant the box left because System Integrity Protection is on: Accessibility for dev\.example\.baseline\./);
+  assert.equal(existsSync(snapPath), true);
+  assert.deepEqual(readFileSync(system), bytesSipCsreq);
+  sqlite(system, `UPDATE access SET csreq = X'${OSASCRIPT_CSREQ_HEX}' WHERE service = 'kTCCServiceAccessibility' AND client = 'dev.example.baseline';`);
+  assert.equal(mac.helper(["reset"], "install=inst_a\n").status, 0);
+
+  mac.flag("sip-off");
+  assert.equal(mac.helper(["claim", "3"], CLAIM("box_d")).status, 0);
+  sqlite(system, "DELETE FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver';");
+  mac.flag("sip-off", false);
+  const bytesSipDeleted = readFileSync(system);
+  const sipDeleted = mac.helper(["release", "3"], RELEASE("box_d"));
+  assert.equal(sipDeleted.status, 0, sipDeleted.stderr);
+  assert.equal(existsSync(snapPath), false);
+  assert.deepEqual(readFileSync(system), bytesSipDeleted);
+  assert.deepEqual(parseStatus(mac.helper(["status"]).stdout).mac?.requiredGrants, {
+    state: "missing",
+    missing: ["accessibility:com.trycua.driver"],
+  });
+
+  mac.flag("sip-off");
+  seedRequiredGrants(mac, system, TCC_SCHEMA, { extraSql: extraRow });
+  sqlite(system, "DELETE FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver';");
+  assert.equal(mac.helper(["claim", "4"], CLAIM("box_e")).status, 0);
+  sqlite(
+    system,
+    `INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq) VALUES ('kTCCServiceAccessibility', 'com.trycua.driver', 0, 2, 4, 1, X'${CUA_CSREQ_HEX}');`,
+  );
+  mac.flag("sip-off", false);
+  const bytesSipHealthyRepair = readFileSync(system);
+  assert.equal(mac.helper(["release", "4"], RELEASE("box_e")).status, 0);
+  assert.deepEqual(readFileSync(system), bytesSipHealthyRepair);
+
+  mac.flag("sip-off");
+  seedRequiredGrants(mac, system, TCC_SCHEMA, { extraSql: extraRow });
+  assert.equal(mac.helper(["claim", "5"], CLAIM("box_f")).status, 0);
+  rmSync(system, { force: true });
+  seedRequiredGrants(mac, system, NEWER_TCC_SCHEMA, { extraSql: extraRow });
+  const bytesSchemaClean = readFileSync(system);
+  assert.equal(mac.helper(["release", "5"], RELEASE("box_f")).status, 0);
+  assert.equal(existsSync(snapPath), false);
+  assert.deepEqual(readFileSync(system), bytesSchemaClean);
+  assert.deepEqual(parseStatus(mac.helper(["status"]).stdout).mac?.requiredGrants, { state: "unknown", reason: "unknown-schema" });
+
+  seedRequiredGrants(mac, system, TCC_SCHEMA, { extraSql: extraRow });
+  assert.equal(mac.helper(["claim", "6"], CLAIM("box_g")).status, 0);
+  rmSync(system, { force: true });
+  seedRequiredGrants(mac, system, NEWER_TCC_SCHEMA, {
+    extraSql: `${extraRow} INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, granted_by) VALUES ('kTCCServiceAccessibility', 'dev.example.neweradd', 0, 2, 4, 1, 'system'); INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, granted_by) VALUES ('kTCCServiceAccessibility', 'dev.example.newerdenied', 0, 0, 4, 1, 'system');`,
+  });
+  const bytesSchemaAdded = readFileSync(system);
+  const schemaAdded = mac.helper(["release", "6"], RELEASE("box_g"));
+  assert.equal(schemaAdded.status, 1);
+  assert.match(schemaAdded.stderr, /Could not remove 1 privacy grant the box left because TCC's database columns are not known: Accessibility for dev\.example\.neweradd\./);
+  assert.doesNotMatch(schemaAdded.stderr, /dev\.example\.newerdenied/);
+  assert.equal(existsSync(snapPath), true);
+  assert.deepEqual(readFileSync(system), bytesSchemaAdded);
+  sqlite(system, "DELETE FROM access WHERE client = 'dev.example.neweradd';");
+  const bytesSchemaCleared = readFileSync(system);
+  assert.equal(mac.helper(["reset"], "install=inst_a\n").status, 0);
+  assert.deepEqual(readFileSync(system), bytesSchemaCleared);
+
+  seedRequiredGrants(mac, system, TCC_SCHEMA, { extraSql: extraRow });
+  assert.equal(mac.helper(["claim", "7"], CLAIM("box_h")).status, 0);
+  rmSync(system, { force: true });
+  seedRequiredGrants(mac, system, NEWER_TCC_SCHEMA, {
+    extraSql: `INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq) VALUES ('kTCCServiceAccessibility', 'dev.example.baseline', 0, 2, 4, 1, X'${FOREIGN_CSREQ_HEX}');`,
+  });
+  const bytesSchemaCsreq = readFileSync(system);
+  const schemaCsreq = mac.helper(["release", "7"], RELEASE("box_h"));
+  assert.equal(schemaCsreq.status, 1);
+  assert.match(schemaCsreq.stderr, /Could not remove 1 privacy grant the box left because TCC's database columns are not known: Accessibility for dev\.example\.baseline\./);
+  assert.equal(existsSync(snapPath), true);
+  assert.deepEqual(readFileSync(system), bytesSchemaCsreq);
+  sqlite(system, `UPDATE access SET csreq = X'${OSASCRIPT_CSREQ_HEX}' WHERE service = 'kTCCServiceAccessibility' AND client = 'dev.example.baseline';`);
+  assert.equal(mac.helper(["reset"], "install=inst_a\n").status, 0);
+
+  seedRequiredGrants(mac, system, TCC_SCHEMA, { extraSql: extraRow });
+  assert.equal(mac.helper(["claim", "8"], CLAIM("box_i")).status, 0);
+  rmSync(system, { force: true });
+  sqlite(system, "CREATE TABLE access (service TEXT NOT NULL, client TEXT NOT NULL, client_type INTEGER NOT NULL, auth_value INTEGER NOT NULL, indirect_object_identifier TEXT NOT NULL DEFAULT 'UNUSED'); INSERT INTO access VALUES ('kTCCServiceAccessibility', 'dev.example.missingcol', 0, 2, 'UNUSED');");
+  const bytesMissingCol = readFileSync(system);
+  const missingCol = mac.helper(["release", "8"], RELEASE("box_i"));
+  assert.equal(missingCol.status, 0, missingCol.stderr);
+  assert.equal(existsSync(snapPath), false);
+  assert.deepEqual(readFileSync(system), bytesMissingCol);
+
+  seedRequiredGrants(mac, system, TCC_SCHEMA, { extraSql: extraRow });
+  assert.equal(mac.helper(["claim", "9"], CLAIM("box_j")).status, 0);
+  mac.flag("sip-off", false);
+  rmSync(system, { force: true });
+  const sipUnreadable = mac.helper(["release", "9"], RELEASE("box_j"));
+  assert.equal(sipUnreadable.status, 1);
+  assert.match(sipUnreadable.stderr, /Full Disk Access/);
+  assert.equal(existsSync(snapPath), true);
 });

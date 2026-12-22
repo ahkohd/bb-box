@@ -1101,6 +1101,60 @@ if ($mode eq "healthy-sql") {
   }
   exit 0;
 }
+
+if ($mode eq "leftovers") {
+  my %service_names = (
+    kTCCServiceAccessibility => "Accessibility",
+    kTCCServiceScreenCapture => "Screen Recording",
+    kTCCServiceListenEvent => "Input Monitoring",
+    kTCCServiceSystemPolicyAllFiles => "Full Disk Access",
+    kTCCServiceDeveloperTool => "Developer Tools",
+    kTCCServiceEndpointSecurityClient => "Endpoint Security",
+    kTCCServiceSystemPolicySysAdminFiles => "Admin Files",
+    kTCCServicePostEvent => "Accessibility",
+  );
+  my %required_path;
+  for my $entry (@all_required) {
+    $required_path{"$entry->[1]\0$entry->[2]\0$entry->[3]"} = $entry->[4];
+  }
+  my $clean_text = sub {
+    my ($s, $limit) = @_;
+    $s =~ s/[^\x20-\x7e]//g;
+    $s =~ s/^\s+|\s+$//g;
+    $s = substr($s, 0, $limit - 3) . "..." if length($s) > $limit;
+    return $s;
+  };
+  my @found;
+  while (my $line = <STDIN>) {
+    chomp $line;
+    next unless $line =~ /^([0-9A-Fa-f]*)\|([0-9A-Fa-f]*)\|([0-9]+)\|([0-9A-Fa-f]*)\|([^|]+)\|([^|]*)\|([^|]+)\|([0-9A-Fa-f]*)$/;
+    my ($svc, $cli, $type, $obj, $av_type, $av_val, $cs_type, $cs_hex) = (pack("H*", $1), pack("H*", $2), $3, pack("H*", $4), $5, $6, $7, $8);
+    if ($obj eq "UNUSED" && exists $required_path{"$svc\0$cli\0$type"}) {
+      my $exp = expected_req($required_path{"$svc\0$cli\0$type"});
+      if (defined($exp) && $av_type eq "integer" && $av_val eq "2" && $cs_type eq "blob" && length($cs_hex) > 0 && csreq_matches($exp, pack("H*", $cs_hex))) {
+        next;
+      }
+    }
+    my $perm = exists $service_names{$svc} ? $service_names{$svc} : do {
+      (my $trimmed = $svc) =~ s/^kTCCService//;
+      my $c = $clean_text->($trimmed, 40);
+      length($c) ? $c : "privacy";
+    };
+    my $prog = $clean_text->($cli, 60);
+    $prog = "(unnamed)" unless length($prog);
+    push @found, "$perm for $prog";
+  }
+  exit 0 unless @found;
+  my $n = scalar @found;
+  my @shown = @found[0 .. ($n < 3 ? $n - 1 : 2)];
+  my $listed = @shown == 1 ? $shown[0] : @shown == 2 ? "$shown[0] and $shown[1]" : "$shown[0], $shown[1] and $shown[2]";
+  $listed .= " (" . ($n - 3) . " more)" if $n > 3;
+  my $noun = $n == 1 ? "1 privacy grant" : "$n privacy grants";
+  my $pronoun = $n == 1 ? "it" : "them";
+  my $why = $arg1 eq "sip" ? "System Integrity Protection is on" : "TCC\x27s database columns are not known";
+  print "Could not remove $noun the box left because $why: $listed. Remove $pronoun in System Settings, Privacy and Security, then reset the Mac: sudo /usr/local/libexec/bb-box/machine reset\n";
+  exit 0;
+}
 exit 2;
 '
 tcc_grants_status() {
@@ -1502,6 +1556,70 @@ SQL
     return 1
   fi
 }
+tcc_has_compare_columns() {
+  for col in service client client_type indirect_object_identifier auth_value csreq; do
+    case " $1 " in
+      *" $col "*) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+tcc_check_leftovers() {
+  readonly_why=$1
+  err_file=$STATE/tcc-leftovers.err.$$
+  try=0
+  rows=''
+  last_err=''
+  while [ "$try" -lt "$TCC_RESTORE_TRIES" ]; do
+    try=$((try + 1))
+    if rows=$(sqlite3 -readonly "$ROOT$TCC" 2>"$err_file" <<SQL
+.bail on
+.timeout $TCC_BUSY_TIMEOUT_MS
+PRAGMA query_only = ON;
+ATTACH DATABASE $(sql "$TCC_SNAPSHOT") AS snap;
+SELECT
+  hex(l.service) || '|' ||
+  hex(l.client) || '|' ||
+  l.client_type || '|' ||
+  hex(l.indirect_object_identifier) || '|' ||
+  typeof(l.auth_value) || '|' ||
+  ifnull(l.auth_value, '') || '|' ||
+  typeof(l.csreq) || '|' ||
+  ifnull(hex(l.csreq), '')
+FROM main.access AS l
+WHERE NOT (typeof(l.auth_value) = 'integer' AND l.auth_value = 0)
+  AND NOT EXISTS (
+    SELECT 1 FROM snap.access AS s
+    WHERE s.service = l.service
+      AND s.client = l.client
+      AND s.client_type = l.client_type
+      AND s.indirect_object_identifier = l.indirect_object_identifier
+      AND s.auth_value IS l.auth_value
+      AND typeof(s.auth_value) = typeof(l.auth_value)
+      AND s.csreq IS l.csreq
+      AND typeof(s.csreq) = typeof(l.csreq)
+  )
+ORDER BY l.service, l.client, l.client_type, l.indirect_object_identifier;
+SQL
+    ); then
+      rm -f "$err_file"
+      leftover_msg=$(printf '%s\n' "$rows" | perl -e "$TCC_GRANTS_PERL" leftovers "$readonly_why" 0 "$ROOT" "$CUA_BUNDLE" "$CUA_APP" "$TCC_COLUMNS_MACOS_26" "$TCC_COLUMNS_MACOS_27") ||
+        fail "Could not check TCC's system database for leftover privacy grants."
+      if [ -n "$leftover_msg" ]; then
+        fail "$leftover_msg"
+      fi
+      rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
+      return 0
+    fi
+    last_err=$(tail -n 2 "$err_file" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    rm -f "$err_file"
+    if [ "$try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
+      sleep "$TCC_RETRY_SLEEP"
+    fi
+  done
+  fail "Could not restore TCC's system database after $TCC_RESTORE_TRIES tries: ${last_err:-sqlite3 failed}. Make $TCC readable (turn on Allow full disk access for remote users under Remote Login), then reset the Mac: sudo /usr/local/libexec/bb-box/machine reset"
+}
 tcc_restore() {
   held_generation=$1
   if [ -e "$TCC_CUA_RESTART" ] && [ "$(cat "$TCC_CUA_RESTART" 2>/dev/null)" != "$held_generation" ]; then
@@ -1517,11 +1635,7 @@ tcc_restore() {
   fi
   sip_probe
   sip_status=$?
-  if [ "$sip_status" -eq 1 ]; then
-    rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
-    return 0
-  fi
-  [ "$sip_status" -eq 0 ] || fail "$SIP_PROBE_ERROR"
+  [ "$sip_status" -ne 2 ] || fail "$SIP_PROBE_ERROR"
   command -v sqlite3 >/dev/null 2>&1 ||
     fail "Could not restore TCC's system database: sqlite3 is missing. Install sqlite3 and make $TCC readable (turn on Allow full disk access for remote users under Remote Login), then reset the Mac: sudo /usr/local/libexec/bb-box/machine reset"
   tcc_read_snapshot_meta || fail "$TCC_SNAP_ERROR"
@@ -1534,8 +1648,20 @@ tcc_restore() {
     return 0
   fi
   tcc_probe_live_columns restore || fail "$TCC_PROBE_ERROR"
+  if [ "$sip_status" -eq 1 ]; then
+    if tcc_has_compare_columns "$TCC_LIVE_COLUMNS"; then
+      tcc_check_leftovers sip
+    else
+      rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
+    fi
+    return 0
+  fi
   if ! tcc_columns_known "$TCC_LIVE_COLUMNS" || [ "$TCC_LIVE_COLUMNS" != "$TCC_SNAP_COLUMNS" ]; then
-    rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
+    if tcc_has_compare_columns "$TCC_LIVE_COLUMNS"; then
+      tcc_check_leftovers schema
+    else
+      rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
+    fi
     return 0
   fi
   had_marker=0

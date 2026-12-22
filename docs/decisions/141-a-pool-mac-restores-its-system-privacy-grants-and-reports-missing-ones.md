@@ -103,10 +103,35 @@ transaction, restarts Cua Driver only when rows were put back, and every
      old-format `tcc-before`) and SIP is off, any read or write failure that
      outlasts retries (locked, disk I/O error, Full Disk Access gone, unreadable
      snapshot or missing `sqlite3`) fails the reset, names the next step for a
-     person, and keeps the snapshot (or `tcc-before`) so the baseline is never
-     lost and box grants do not pass to the next box. A schema that was read
-     and is not known, or differs from the snapshot's, writes nothing and lets
-     the reset pass.
+     person, and keeps the snapshot (or `tcc-before`) for two reasons: the
+     baseline would otherwise be lost, and a reset that cannot read the
+     database cannot remove the grants the box added either, so the next box
+     would inherit them. Once the database is readable again, both
+     `machine reset` on the Mac and `SshPoolBackend.returnToService` finish
+     from the kept snapshot. Out-of-service refusals shown to an agent state
+     only the factual cause (decision 126), while the doctor shows the person's
+     step.
+   - Read-only leftover check when the database is readable but the helper must
+     not write it: if a snapshot exists for this generation and either SIP was
+     turned on after the snapshot was taken or the live schema is unknown or
+     differs from the snapshot's, the helper still reads the live rows with
+     retries (failing and keeping the snapshot if the read fails, including
+     with SIP on) and compares `service`, `client`, `client_type`,
+     `indirect_object_identifier`, `auth_value` and `csreq` read-only. A row
+     counts as left by the box when `auth_value` is not 0 and the snapshot has
+     no row with the same key, `auth_value` and `csreq`, leaving out any
+     healthy required grant (by the same `csreq` match as elsewhere). If any
+     such rows remain, the reset fails, keeps the snapshot and writes nothing,
+     naming why (SIP is on, or the columns are not known), the count, up to 3
+     grants (permission and sanitised program name with control characters
+     removed and trimmed to length), and System Settings steps for a person. If
+     none remain, the snapshot is dropped and the reset passes so the live
+     `tcc_grants` check flags missing required grants or reports unknown schema
+     with no stored flag. Known limit: if the live table lacks any of those 6
+     comparison columns, the helper cannot compare and lets the reset pass.
+     Old-format `tcc-before` keeps its existing behaviour when SIP is on or the
+     schema is unknown (dropping `tcc-before` and passing), as it stores keys
+     only and lasts at most one box per Mac across an upgrade.
    - A Mac with a custom SIP configuration (`status: unknown (Custom
      Configuration)`) is treated as SIP on by `status` (`sip=1`), claim and
      reset: nothing is written and only the four SIP-on grants are required.

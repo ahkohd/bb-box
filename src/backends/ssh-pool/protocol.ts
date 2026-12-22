@@ -2,6 +2,7 @@
 // or machine-mac.sh on a Mac (047). The admin user runs it through sudo.
 // Input and output are name=value lines, and the exit code says what happened.
 
+import { factsOnly } from "../../core/advice.ts";
 import type { BoxGrants, BoxIdentity, GrantAnswer, GrantBlock, GrantPermission, GrantRequest } from "../types.ts";
 
 /** Where setup.sh installs the helper, run as root through sudo. */
@@ -423,4 +424,15 @@ export function parseGranted(stdout: string): BoxGrants {
   const values = fields(stdout);
   const signing = values.get("signing");
   return { blockedBy: grantBlockOf(values), signingIdentity: signing === undefined ? null : signing === "1", grants };
+}
+
+const PERSON_STEP_START = /^(?:Make|Install|Remove|Sign|Turn|Run|Reset|Fix|Check|Open|Release)\b/;
+
+export function outOfServiceFact(reason: string | null): string {
+  if (!reason) return "a reset failed.";
+  const kept = reason
+    .split(/(?<=[.!?])\s+/)
+    .filter((sentence) => !PERSON_STEP_START.test(sentence.trim()));
+  const fact = (kept.length ? kept.join(" ") : reason).trim();
+  return factsOnly(fact, "A reset failed.");
 }

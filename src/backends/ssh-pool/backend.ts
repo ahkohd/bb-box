@@ -72,7 +72,7 @@ import { MAC_VIDEO, macStreamCommand } from "../mac-stream.ts";
 import { CUA_VERSION } from "../tart/backend.ts";
 import { EXAMPLE, SLOT_KIND, hostKeysFor, type SshPoolConfig, type SshPoolHost, type SshPoolKind, type SshPoolMachine } from "./config.ts";
 import { PoolSlots, lendingSlots, lendingWords, listsSlots, poolSlotOf, slotDeviceOffer, slotsSetUp, type PoolMacView } from "./slots.ts";
-import { EXIT, HELPER_COMMAND, HELPER_VERSION, claimInput, fields, grantInput, parseDisplay, parseGrant, parseGranted, parseStatus, releaseInput, type MacGrantsUnknownReason, type MacStatus, type MachineStatus, type Marker, type RequiredMacGrantId, type Xcode } from "./protocol.ts";
+import { EXIT, HELPER_COMMAND, HELPER_VERSION, claimInput, fields, grantInput, outOfServiceFact, parseDisplay, parseGrant, parseGranted, parseStatus, releaseInput, type MacGrantsUnknownReason, type MacStatus, type MachineStatus, type Marker, type RequiredMacGrantId, type Xcode } from "./protocol.ts";
 import { storedKeyPair } from "../ssh-key.ts";
 import {
   SNAPSHOT_REPORT_KEY_PREFIX,
@@ -782,6 +782,7 @@ export class SshPoolBackend implements Backend {
     return {
       ok,
       message: ok ? null : this.#full(kind, size, views, fitting.length),
+      agentMessage: ok ? null : this.#full(kind, size, views, fitting.length, true),
       warm: null,
       hosts: [{ host: POOL_HOST, ok, limits: [{ resource: "machines", used: views.length - left, total: views.length, reserve: 0, unit: "count" }] }],
     };
@@ -805,7 +806,7 @@ export class SshPoolBackend implements Backend {
   }
 
   /** Why no machine is free for `kind` at `size`, in words for the user. `waited` machines would be free but for acquires waiting to claim. */
-  #full(kind: string, size: MachineSize, views: readonly View[], waited: number): string {
+  #full(kind: string, size: MachineSize, views: readonly View[], waited: number, forAgent = false): string {
     const held = views.filter((view) => view.state === "held" && view.probe.status?.owner?.install === this.#context.installId).length;
     const others = views.filter((view) => view.state === "held").length - held;
     const resetting = views.filter((view) => view.state === "resetting").length;
@@ -818,7 +819,7 @@ export class SshPoolBackend implements Backend {
       held ? `${plural(held, "is", "are")} held by this install's boxes` : "",
       others ? `${others} by another install` : "",
       resetting ? `${resetting} resetting` : "",
-      out.length ? `${out.length} out of service (${out.map((view) => `${view.machine.name}: ${view.reason}`).join("; ")})` : "",
+      out.length ? `${out.length} out of service (${out.map((view) => `${view.machine.name}: ${forAgent ? outOfServiceFact(view.reason) : view.reason}`).join("; ")})` : "",
       unready.length ? `${unready.length} not ready for ${kind} (${unready.map((view) => `${view.machine.name}: ${this.#ready(view, kind)}`).join("; ")})` : "",
       small.length
         ? `${small.length} smaller than ${sizeWords(size)} (${small.map((view) => `${view.machine.name}: ${hasWords(view.probe.status).join(", ") || "it did not say its size"}`).join("; ")})`
@@ -828,7 +829,8 @@ export class SshPoolBackend implements Backend {
     const slotWords = lending.map((view) => ` ${lendingWords(view.machine.name, view.probe.status!.slots!)}`).join("");
     const all = `${plural(views.length, "machine")} that serve${views.length === 1 ? "s" : ""} ${kind}`;
     const why = parts.length ? ` Of the ${all}, ${parts.join(", ")}.` : "";
-    return `No machine in the SSH host pool is free for ${kind} at ${sizeWords(size)}.${why}${slotWords} Release a box to free one${small.length ? ", or ask for a smaller size" : ""}.`;
+    const nextStep = forAgent ? "" : ` Release a box to free one${small.length ? ", or ask for a smaller size" : ""}.`;
+    return `No machine in the SSH host pool is free for ${kind} at ${sizeWords(size)}.${why}${slotWords}${nextStep}`;
   }
 
   async acquire(box: BoxIdentity, previous: Guest | null, hooks: AcquireHooks, signal: AbortSignal): Promise<Guest> {
@@ -921,7 +923,7 @@ export class SshPoolBackend implements Backend {
           this.#claiming.delete(machine.name);
         }
       }
-      throw new BackendError("no_capacity", this.#full(kind.id, box.size, views, 0));
+      throw new BackendError("no_capacity", this.#full(kind.id, box.size, views, 0), this.#full(kind.id, box.size, views, 0, true));
     });
   }
 

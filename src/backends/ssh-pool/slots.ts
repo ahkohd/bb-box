@@ -9,7 +9,7 @@ import type { RunResult, SshAccess } from "../../transports/types.ts";
 import { DEVICE_HOST_EXITS, DEVICE_HOST_HELPER_VERSION, SLOT_INSTALLER_ENVIRONMENT, claimantInput, keepServerApp, keptAppWords, parseHostStatus, type HostStatus, type ServerApp } from "../tart/device-host.ts";
 import { BackendError, type AcquireHooks, type BoxIdentity, type BoxTransports, type DoctorCheck, type Guest, type HeldGuest, type PoolMember, type PowerState } from "../types.ts";
 import { SLOT_KIND, type PoolSlotsConfig, type SshPoolMachine } from "./config.ts";
-import { SLOTS_HELPER_VERSION, fields, slotsBusy, type MachineStatus, type SlotsSummary } from "./protocol.ts";
+import { SLOTS_HELPER_VERSION, fields, outOfServiceFact, slotsBusy, type MachineStatus, type SlotsSummary } from "./protocol.ts";
 import { PRODUCT } from "../../brand.ts";
 
 export const SLOT_MAC_KEY = "slotMac";
@@ -187,10 +187,10 @@ export class PoolSlots implements SlotLender {
   unlendable(view: PoolMacView): string | null {
     const name = view.machine.name;
     const { status } = view;
-    if (view.unreachable || !status) return `The pool's Mac ${name} does not answer: ${view.reason ?? "it gave no status."}`;
+    if (view.unreachable || !status) return `The pool's Mac ${name} does not answer: ${view.state === "out-of-service" ? outOfServiceFact(view.reason) : (view.reason ?? "it gave no status.")}`;
     if (status.marker === "owner") return `The pool's Mac ${name} is lent whole to a box, so it lends no iOS slot until that box is released.`;
     if (status.marker === "resetting") return `The pool's Mac ${name} is resetting after a box it was lent whole to, so it lends no iOS slot until its reset ends.`;
-    if (view.state === "out-of-service") return `The pool's Mac ${name} is out of service: ${view.reason ?? "a reset failed."}`;
+    if (view.state === "out-of-service") return `The pool's Mac ${name} is out of service: ${outOfServiceFact(view.reason)}`;
     const summary = slotsSetUp(status);
     if (!summary) return `The pool's Mac ${name} has no iOS slots set up. Run this ${PRODUCT}'s setup-mac.sh on it, with the whole setup folder and Xcode's iOS platform.`;
     if (summary.helper < DEVICE_HOST_HELPER_VERSION) return olderHelperRefusal(name, summary.helper);
