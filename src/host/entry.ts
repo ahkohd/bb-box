@@ -7,14 +7,14 @@
 // Monitor's machine status (066, src/host/monitor.ts).
 
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
-import { accessHandlers } from "./access.ts";
+import { accessHandlers, type AccessOptions } from "./access.ts";
 import { hostContract } from "./contract.ts";
 import { fileHandlers, type FileOptions } from "./files.ts";
 import { monitorHandlers, type MonitorOptions } from "./monitor.ts";
 import { msbHandlers, type MsbOptions } from "./msb.ts";
 import { relayHandlers, type RelayOptions } from "./relay.ts";
 
-export function hostEntry(options: { access?: { command?: readonly string[] }; relay?: RelayOptions; files?: FileOptions; msb?: MsbOptions; monitor?: MonitorOptions } = {}) {
+export function hostEntry(options: { access?: AccessOptions; relay?: RelayOptions; files?: FileOptions; msb?: MsbOptions; monitor?: MonitorOptions } = {}) {
   const access = accessHandlers(options.access);
   const relay = relayHandlers(options.relay);
   const files = fileHandlers(options.files);
