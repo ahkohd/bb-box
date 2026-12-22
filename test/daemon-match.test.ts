@@ -1269,3 +1269,497 @@ test("Linux, macOS, and Windows loaders overlay project-own variables from a mat
     assert.equal(inAgentWin.stdout.trim(), "holder-mach|from-bb-agent-shared|from-bb-agent|MACH_A");
   }
 });
+
+test("a new shell under an existing agent refreshes machine-only variables while preserving project overrides on Linux, macOS, and Windows", async (t) => {
+  const PROJ = "prj_refresh";
+  const OTHER_PROJ = "prj_other";
+  const daemon = await fakeDaemon([{ DEMO_MACH: "old", SHARED_VAR: "machine-old" }]);
+  t.after(daemon.stop);
+  const holderReady = daemon.start({
+    [HOLDER_MARK]: HOLDER_MARK_VALUE,
+    DEMO_MACH: "new",
+    SHARED_VAR: "machine-new",
+  });
+  for (let i = 0; i < 100 && !holderReady(); i++) await new Promise((r) => setTimeout(r, 10));
+
+  const fakeHome = tempDir("linux-agent-refresh-home");
+  const cfgDir = join(fakeHome, ".config", "bb-box");
+  mkdirSync(cfgDir, { recursive: true });
+  const envPath = join(cfgDir, "env");
+  assert.equal(
+    spawnSync("sh", ["-c", accessSetup("linux")], {
+      encoding: "utf8",
+      env: { HOME: fakeHome, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    }).status,
+    0,
+  );
+
+  writeFileSync(envPath, envScript("linux", {}, { names: ["DEMO_MACH"], project: { id: PROJ, names: [] }, parent: daemon.parent }));
+  const noOverrideAgentShell = spawnSync(
+    "bash",
+    ["-i", "-c", `printf "%s|%s" "\${DEMO_MACH-unset}" "\${${ACCESS_LOADED_VAR}-unset}"`],
+    {
+      encoding: "utf8",
+      env: {
+        HOME: fakeHome,
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        BB_PROJECT_ID: PROJ,
+        DEMO_MACH: "old",
+      },
+    },
+  );
+  assert.equal(noOverrideAgentShell.status, 0, noOverrideAgentShell.stderr);
+  assert.equal(noOverrideAgentShell.stdout, "new|DEMO_MACH");
+
+  const otherProjectShell = spawnSync(
+    "bash",
+    ["-i", "-c", `printf "%s|%s" "\${DEMO_MACH-unset}" "\${${ACCESS_LOADED_VAR}-unset}"`],
+    {
+      encoding: "utf8",
+      env: {
+        HOME: fakeHome,
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        BB_PROJECT_ID: OTHER_PROJ,
+        DEMO_MACH: "other-project-override",
+      },
+    },
+  );
+  assert.equal(otherProjectShell.status, 0, otherProjectShell.stderr);
+  assert.equal(otherProjectShell.stdout, "other-project-override|unset");
+
+  writeFileSync(
+    envPath,
+    envScript(
+      "linux",
+      {},
+      { names: ["DEMO_MACH", "SHARED_VAR"], project: { id: PROJ, names: ["PROJ_A", "SHARED_VAR"] }, parent: daemon.parent },
+    ),
+  );
+  const withOverrideAgentShell = spawnSync(
+    "bash",
+    ["-i", "-c", `printf "%s|%s|%s|%s" "\${DEMO_MACH-unset}" "\${SHARED_VAR-unset}" "\${PROJ_A-unset}" "\${${ACCESS_LOADED_VAR}-unset}"`],
+    {
+      encoding: "utf8",
+      env: {
+        HOME: fakeHome,
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        BB_PROJECT_ID: PROJ,
+        DEMO_MACH: "old",
+        SHARED_VAR: "agent-proj-shared",
+        PROJ_A: "agent-proj-only",
+      },
+    },
+  );
+  assert.equal(withOverrideAgentShell.status, 0, withOverrideAgentShell.stderr);
+  assert.equal(withOverrideAgentShell.stdout, "new|agent-proj-shared|agent-proj-only|DEMO_MACH");
+
+  const macDir = tempDir("macos-agent-refresh");
+  writeFileSync(
+    join(macDir, "env"),
+    envScript(
+      "macos",
+      {},
+      { names: ["DEMO_MACH", "SHARED_VAR"], project: { id: PROJ, names: ["PROJ_A", "SHARED_VAR"] }, parent: PARENT },
+    ),
+  );
+  writeFileSync(
+    join(macDir, "env-no-proj-vars"),
+    envScript("macos", {}, { names: ["DEMO_MACH"], project: { id: PROJ, names: [] }, parent: PARENT }),
+  );
+  const macBin = tempDir("macos-agent-refresh-bin");
+  writeFileSync(
+    join(macBin, "plain"),
+    `    1     0 1-00:00:00 /sbin/launchd\n  500     1   00:10:00 node --use-system-ca ${DAEMON_PATH}\n  501   500      00:10 sleep 1800\n`,
+  );
+  writeFileSync(
+    join(macBin, "env"),
+    `  501 sleep 1800 ${HOLDER_MARK}=${HOLDER_MARK_VALUE} DEMO_MACH=new SHARED_VAR=machine-new\n`,
+  );
+  writeFileSync(
+    join(macBin, "ps"),
+    `#!/bin/sh\ncase " $* " in\n  *" -E "*) cat '${macBin}/env' ;;\n  *) cat '${macBin}/plain' ;;\nesac\n`,
+    { mode: 0o755 },
+  );
+  for (const shell of ["sh", "bash", "zsh"].filter((s) => spawnSync(s, ["-c", ":"]).status === 0)) {
+    const macNoOwn = spawnSync(
+      shell,
+      ["-c", `. ./env-no-proj-vars && printf "%s|%s" "\${DEMO_MACH-unset}" "\${${ACCESS_LOADED_VAR}-unset}"`],
+      {
+        cwd: macDir,
+        encoding: "utf8",
+        env: { PATH: `${macBin}:${process.env.PATH ?? "/usr/bin:/bin"}`, BB_PROJECT_ID: PROJ, DEMO_MACH: "old" },
+      },
+    );
+    assert.equal(macNoOwn.status, 0, `${shell}: ${macNoOwn.stderr}`);
+    assert.equal(macNoOwn.stdout, "new|DEMO_MACH");
+
+    const macWithOwn = spawnSync(
+      shell,
+      ["-c", `. ./env && printf "%s|%s|%s|%s" "\${DEMO_MACH-unset}" "\${SHARED_VAR-unset}" "\${PROJ_A-unset}" "\${${ACCESS_LOADED_VAR}-unset}"`],
+      {
+        cwd: macDir,
+        encoding: "utf8",
+        env: {
+          PATH: `${macBin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          BB_PROJECT_ID: PROJ,
+          DEMO_MACH: "old",
+          SHARED_VAR: "agent-proj-shared",
+          PROJ_A: "agent-proj-only",
+        },
+      },
+    );
+    assert.equal(macWithOwn.status, 0, `${shell}: ${macWithOwn.stderr}`);
+    assert.equal(macWithOwn.stdout, "new|agent-proj-shared|agent-proj-only|DEMO_MACH");
+  }
+
+  const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"], { encoding: "utf8" });
+  if (pwsh.status === 0) {
+    const winDir = tempDir("win-agent-refresh");
+    const winNoOwn = join(winDir, "env-no-own.ps1");
+    writeFileSync(winNoOwn, envScript("windows", {}, { names: ["DEMO_MACH"], project: { id: PROJ, names: [] }, parent: PARENT }));
+    const runNoOwn = spawnSync(
+      "pwsh",
+      [
+        "-NoProfile",
+        "-Command",
+        `Add-Type -TypeDefinition 'public static class ${READER_TYPE} { public static string[] Read(string p, string[] n) { return new[] { "DEMO_MACH", "new" }; } }'; . '${winNoOwn}'; Write-Output "$env:DEMO_MACH|$env:${ACCESS_LOADED_VAR}"`,
+      ],
+      {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", BB_PROJECT_ID: PROJ, DEMO_MACH: "old" },
+      },
+    );
+    assert.equal(runNoOwn.status, 0, runNoOwn.stderr);
+    assert.equal(runNoOwn.stdout.trim(), "new|DEMO_MACH");
+
+    const winWithOwn = join(winDir, "env-with-own.ps1");
+    writeFileSync(
+      winWithOwn,
+      envScript(
+        "windows",
+        {},
+        { names: ["DEMO_MACH", "SHARED_VAR"], project: { id: PROJ, names: ["PROJ_A", "SHARED_VAR"] }, parent: PARENT },
+      ),
+    );
+    const runWithOwn = spawnSync(
+      "pwsh",
+      [
+        "-NoProfile",
+        "-Command",
+        `Add-Type -TypeDefinition 'public static class ${READER_TYPE} { public static string[] Read(string p, string[] n, string[] g, string pid, string[] pn) { return new[] { "DEMO_MACH", "new", "SHARED_VAR", "machine-new" }; } }'; . '${winWithOwn}'; Write-Output "$env:DEMO_MACH|$env:SHARED_VAR|$env:PROJ_A|$env:${ACCESS_LOADED_VAR}"`,
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          BB_PROJECT_ID: PROJ,
+          DEMO_MACH: "old",
+          SHARED_VAR: "agent-proj-shared",
+          PROJ_A: "agent-proj-only",
+        },
+      },
+    );
+    assert.equal(runWithOwn.status, 0, runWithOwn.stderr);
+    assert.equal(runWithOwn.stdout.trim(), "new|agent-proj-shared|agent-proj-only|DEMO_MACH");
+  }
+});
+
+test("a child process of an older agent does not roll back project variables on Linux, macOS, and Windows", async (t) => {
+  const PROJ = "prj_roots";
+  const dir = tempDir("linux-agent-roots");
+  const fakeDaemonScript = join(dir, "host-daemon", "dist", "daemon-bundle.mjs");
+  mkdirSync(join(dir, "host-daemon", "dist"), { recursive: true });
+  const triggerFile = join(dir, "spawn-child");
+  const childReadyFile = join(dir, "child-ready");
+  const agentAScript = join(dir, "agent-a.mjs");
+  writeFileSync(
+    agentAScript,
+    `import { spawn } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
+const keep = setInterval(() => {}, 60000);
+let child;
+const poll = setInterval(() => {
+  if (!existsSync(${JSON.stringify(triggerFile)})) return;
+  clearInterval(poll);
+  child = spawn("sleep", ["60"], { stdio: "ignore" });
+  writeFileSync(${JSON.stringify(childReadyFile)}, String(child.pid));
+}, 20);
+process.on("SIGTERM", () => { clearInterval(keep); clearInterval(poll); child?.kill("SIGKILL"); process.exit(0); });
+`,
+  );
+  const readyFile = join(dir, "daemon-ready");
+  const agentBTrigger = join(dir, "spawn-b");
+  const agentBReady = join(dir, "b-ready");
+  writeFileSync(
+    fakeDaemonScript,
+    `import { spawn } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
+const children = [];
+const holder = spawn("sleep", ["60"], { env: { PATH: process.env.PATH ?? "", ${JSON.stringify(HOLDER_MARK)}: ${JSON.stringify(HOLDER_MARK_VALUE)}, MACH_A: "from-holder" }, stdio: "ignore" });
+const agentA = spawn(process.execPath, [${JSON.stringify(agentAScript)}], { env: { PATH: process.env.PATH ?? "", BB_PROJECT_ID: ${JSON.stringify(PROJ)}, DEMO_OWN: "old" }, stdio: "ignore" });
+children.push(holder, agentA);
+writeFileSync(${JSON.stringify(readyFile)}, String(agentA.pid));
+const pollB = setInterval(() => {
+  if (!existsSync(${JSON.stringify(agentBTrigger)})) return;
+  clearInterval(pollB);
+  const agentB = spawn("sleep", ["60"], { env: { PATH: process.env.PATH ?? "", BB_PROJECT_ID: ${JSON.stringify(PROJ)}, DEMO_OWN: "new" }, stdio: "ignore" });
+  children.push(agentB);
+  writeFileSync(${JSON.stringify(agentBReady)}, String(agentB.pid));
+}, 20);
+const keep = setInterval(() => {}, 60000);
+process.on("SIGTERM", () => { clearInterval(keep); clearInterval(pollB); for (const c of children) try { c.kill("SIGTERM"); } catch {} process.exit(0); });
+`,
+  );
+  const daemonProc = spawn(process.execPath, [fakeDaemonScript], { stdio: "ignore" });
+  t.after(() => {
+    try {
+      daemonProc.kill("SIGTERM");
+    } catch {}
+  });
+  for (let i = 0; i < 150 && !existsSync(readyFile); i++) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(existsSync(readyFile), "agent A started");
+  await new Promise((r) => setTimeout(r, 1_100));
+  writeFileSync(agentBTrigger, "1");
+  for (let i = 0; i < 150 && !existsSync(agentBReady); i++) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(existsSync(agentBReady), "agent B started");
+
+  const envPath = join(dir, "env");
+  writeFileSync(
+    envPath,
+    envScript("linux", {}, { names: ["MACH_A"], project: { id: PROJ, names: ["DEMO_OWN"] }, parent: fakeDaemonScript }),
+  );
+  const readLinux = () => {
+    const run = spawnSync("sh", ["-c", `. '${envPath}' && printf "%s|%s" "\${MACH_A-unset}" "\${DEMO_OWN-unset}"`], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    });
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout;
+  };
+  assert.equal(readLinux(), "from-holder|new", "agent B supplies new before agent A spawns sleep");
+
+  await new Promise((r) => setTimeout(r, 1_100));
+  writeFileSync(triggerFile, "1");
+  for (let i = 0; i < 150 && !existsSync(childReadyFile); i++) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(existsSync(childReadyFile), "agent A spawned sleep child");
+  assert.equal(readLinux(), "from-holder|new", "sleep child of older agent A must not roll back DEMO_OWN to old");
+
+  const macDir = tempDir("macos-agent-roots");
+  writeFileSync(
+    join(macDir, "env"),
+    envScript("macos", {}, { names: ["MACH_A"], project: { id: PROJ, names: ["DEMO_OWN"] }, parent: PARENT }),
+  );
+  const macAwks: (string | undefined)[] = [undefined];
+  const oneTrueAwk = spawnSync("sh", ["-c", "command -v original-awk"], { encoding: "utf8" }).stdout.trim();
+  if (oneTrueAwk) macAwks.push(oneTrueAwk);
+  for (const awkBin of macAwks) {
+    const macBin = tempDir("macos-agent-roots-bin");
+    writeFileSync(
+      join(macBin, "plain"),
+      [
+        `    1     0 1-00:00:00 /sbin/launchd`,
+        `  500     1   00:10:00 node --use-system-ca ${DAEMON_PATH}`,
+        `  501   500      05:00 sleep 1800`,
+        `  502   500      03:00 /usr/local/bin/claude`,
+        `  503   500      01:00 /usr/local/bin/claude`,
+        `  504   502      00:05 sleep 60`,
+        `  505   504      00:01 sleep 60`,
+      ].join("\n") + "\n",
+    );
+    writeFileSync(
+      join(macBin, "env"),
+      [
+        `  501 sleep 1800 ${HOLDER_MARK}=${HOLDER_MARK_VALUE} MACH_A=from-holder`,
+        `  502 /usr/local/bin/claude BB_PROJECT_ID=${PROJ} DEMO_OWN=old`,
+        `  503 /usr/local/bin/claude BB_PROJECT_ID=${PROJ} DEMO_OWN=new`,
+        `  504 sleep 60 BB_PROJECT_ID=${PROJ} DEMO_OWN=old`,
+        `  505 sleep 60 BB_PROJECT_ID=${PROJ} DEMO_OWN=old`,
+      ].join("\n") + "\n",
+    );
+    writeFileSync(
+      join(macBin, "ps"),
+      `#!/bin/sh\ncase " $* " in\n  *" -E "*) cat '${macBin}/env' ;;\n  *) cat '${macBin}/plain' ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    if (awkBin) writeFileSync(join(macBin, "awk"), `#!/bin/sh\nexec '${awkBin}' "$@"\n`, { mode: 0o755 });
+    for (const shell of ["sh", "bash", "zsh"].filter((s) => spawnSync(s, ["-c", ":"]).status === 0)) {
+      const run = spawnSync(
+        shell,
+        ["-c", `. ./env && printf "%s|%s" "\${MACH_A-unset}" "\${DEMO_OWN-unset}"`],
+        { cwd: macDir, encoding: "utf8", env: { PATH: `${macBin}:${process.env.PATH ?? "/usr/bin:/bin"}` } },
+      );
+      assert.equal(run.status, 0, `${shell} (${awkBin ?? "default"}): ${run.stderr}`);
+      assert.equal(run.stdout, "from-holder|new", `${shell} (${awkBin ?? "default"}): newest agent root B wins over A's children`);
+    }
+  }
+
+  const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"], { encoding: "utf8" });
+  if (pwsh.status === 0) {
+    const winRootCheck = spawnSync(
+      "pwsh",
+      [
+        "-NoProfile",
+        "-Command",
+        `Add-Type -TypeDefinition @'\n${READER_SOURCE}\n'@;
+$pids = [int[]]@(500, 502, 503, 504, 505)
+$parents = [int[]]@(1, 500, 500, 502, 504)
+$created = [long[]]@(10, 100, 200, 300, 400)
+$isProj = [bool[]]@($false, $true, $true, $true, $true)
+$hasVal = [bool[]]@($false, $true, $true, $true, $true)
+$pickedWithB = [${READER_TYPE}]::SelectNewestRoot($pids, $parents, $created, $isProj, $hasVal)
+$pidsNoB = [int[]]@(500, 502, 504)
+$parentsNoB = [int[]]@(1, 500, 502)
+$createdNoB = [long[]]@(10, 100, 300)
+$isProjNoB = [bool[]]@($false, $true, $true)
+$hasValNoB = [bool[]]@($false, $true, $true)
+$pickedNoB = [${READER_TYPE}]::SelectNewestRoot($pidsNoB, $parentsNoB, $createdNoB, $isProjNoB, $hasValNoB)
+Write-Output "$($pids[$pickedWithB])|$($pidsNoB[$pickedNoB])"`,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(winRootCheck.status, 0, winRootCheck.stderr);
+    assert.equal(winRootCheck.stdout.trim(), "503|502");
+  }
+});
+
+test("child shells clear removed BB values that previously overwrote a local export on Linux, macOS, and Windows", async (t) => {
+  const daemon = await fakeDaemon([{ EDITOR: "worker-stale" }]);
+  t.after(daemon.stop);
+  const holderReady = daemon.start({ [HOLDER_MARK]: HOLDER_MARK_VALUE, EDITOR: "bb-editor" });
+  for (let i = 0; i < 100 && !holderReady(); i++) await new Promise((r) => setTimeout(r, 10));
+
+  const fakeHome = tempDir("linux-overwrite-clear");
+  const cfgDir = join(fakeHome, ".config", "bb-box");
+  mkdirSync(cfgDir, { recursive: true });
+  const envPath = join(cfgDir, "env");
+  assert.equal(
+    spawnSync("sh", ["-c", accessSetup("linux")], {
+      encoding: "utf8",
+      env: { HOME: fakeHome, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    }).status,
+    0,
+  );
+  writeFileSync(envPath, envScript("linux", {}, { names: ["EDITOR"], parent: daemon.parent }));
+
+  const firstShell = spawnSync(
+    "bash",
+    ["-i", "-c", `printf "%s|%s|%s" "\${EDITOR-unset}" "\${UNRELATED-unset}" "\${${ACCESS_LOADED_VAR}-unset}"`],
+    {
+      encoding: "utf8",
+      env: {
+        HOME: fakeHome,
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        EDITOR: "local-editor",
+        UNRELATED: "keep-me",
+      },
+    },
+  );
+  assert.equal(firstShell.status, 0, firstShell.stderr);
+  assert.equal(firstShell.stdout, "bb-editor|keep-me|EDITOR");
+
+  writeFileSync(envPath, envScript("linux", {}, { names: [], parent: daemon.parent }));
+  const childShell = spawnSync(
+    "bash",
+    ["-i", "-c", `test -z "\${EDITOR+x}" && printf "%s|%s" "\${UNRELATED-unset}" "\${${ACCESS_LOADED_VAR}-unset}"`],
+    {
+      encoding: "utf8",
+      env: {
+        HOME: fakeHome,
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        EDITOR: "bb-editor",
+        UNRELATED: "keep-me",
+        [ACCESS_LOADED_VAR]: "EDITOR",
+      },
+    },
+  );
+  assert.equal(childShell.status, 0, `child shell must clear overwritten EDITOR: ${childShell.stderr}`);
+  assert.equal(childShell.stdout, "keep-me|unset");
+
+  const macDir = tempDir("macos-overwrite-clear");
+  const macBin = tempDir("macos-overwrite-clear-bin");
+  writeFileSync(
+    join(macBin, "plain"),
+    `    1     0 1-00:00:00 /sbin/launchd\n  500     1   00:10:00 node --use-system-ca ${DAEMON_PATH}\n  501   500      00:10 sleep 1800\n`,
+  );
+  writeFileSync(join(macBin, "env"), `  501 sleep 1800 ${HOLDER_MARK}=${HOLDER_MARK_VALUE} EDITOR=bb-editor\n`);
+  writeFileSync(
+    join(macBin, "ps"),
+    `#!/bin/sh\ncase " $* " in\n  *" -E "*) cat '${macBin}/env' ;;\n  *) cat '${macBin}/plain' ;;\nesac\n`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(macDir, "env"), envScript("macos", {}, { names: ["EDITOR"], parent: PARENT }));
+  writeFileSync(join(macDir, "env-empty"), envScript("macos", {}, { names: [], parent: PARENT }));
+  for (const shell of ["sh", "bash", "zsh"].filter((s) => spawnSync(s, ["-c", ":"]).status === 0)) {
+    const first = spawnSync(
+      shell,
+      ["-c", `. ./env && printf "%s|%s|%s" "\${EDITOR-unset}" "\${UNRELATED-unset}" "\${${ACCESS_LOADED_VAR}-unset}"`],
+      {
+        cwd: macDir,
+        encoding: "utf8",
+        env: { PATH: `${macBin}:${process.env.PATH ?? "/usr/bin:/bin"}`, EDITOR: "local-editor", UNRELATED: "keep-me" },
+      },
+    );
+    assert.equal(first.status, 0, `${shell} first: ${first.stderr}`);
+    assert.equal(first.stdout, "bb-editor|keep-me|EDITOR");
+
+    const child = spawnSync(
+      shell,
+      ["-c", `. ./env-empty && test -z "\${EDITOR+x}" && printf "%s|%s" "\${UNRELATED-unset}" "\${${ACCESS_LOADED_VAR}-unset}"`],
+      {
+        cwd: macDir,
+        encoding: "utf8",
+        env: {
+          PATH: `${macBin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          EDITOR: "bb-editor",
+          UNRELATED: "keep-me",
+          [ACCESS_LOADED_VAR]: "EDITOR",
+        },
+      },
+    );
+    assert.equal(child.status, 0, `${shell} child: ${child.stderr}`);
+    assert.equal(child.stdout, "keep-me|unset");
+  }
+
+  const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"], { encoding: "utf8" });
+  if (pwsh.status === 0) {
+    const winDir = tempDir("win-overwrite-clear");
+    const winEnv = join(winDir, "env.ps1");
+    const winEmpty = join(winDir, "env-empty.ps1");
+    writeFileSync(winEnv, envScript("windows", {}, { names: ["EDITOR"], parent: PARENT }));
+    writeFileSync(winEmpty, envScript("windows", {}, { names: [], parent: PARENT }));
+    const winFirst = spawnSync(
+      "pwsh",
+      [
+        "-NoProfile",
+        "-Command",
+        `Add-Type -TypeDefinition 'public static class ${READER_TYPE} { public static string[] Read(string p, string[] n) { return new[] { "EDITOR", "bb-editor" }; } }'; . '${winEnv}'; Write-Output "$env:EDITOR|$env:UNRELATED|$env:${ACCESS_LOADED_VAR}"`,
+      ],
+      {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", EDITOR: "local-editor", UNRELATED: "keep-me" },
+      },
+    );
+    assert.equal(winFirst.status, 0, winFirst.stderr);
+    assert.equal(winFirst.stdout.trim(), "bb-editor|keep-me|EDITOR");
+
+    const winChild = spawnSync(
+      "pwsh",
+      [
+        "-NoProfile",
+        "-Command",
+        `. '${winEmpty}'; $ed = if (Test-Path env:EDITOR) { 'set' } else { 'unset' }; $ld = if (Test-Path env:${ACCESS_LOADED_VAR}) { 'set' } else { 'unset' }; Write-Output "$ed|$env:UNRELATED|$ld"`,
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          EDITOR: "bb-editor",
+          UNRELATED: "keep-me",
+          [ACCESS_LOADED_VAR]: "EDITOR",
+        },
+      },
+    );
+    assert.equal(winChild.status, 0, winChild.stderr);
+    assert.equal(winChild.stdout.trim(), "unset|keep-me|unset");
+  }
+});

@@ -483,7 +483,7 @@ function builtInGitAccess(
   }
   if (project.gitStatus === "logged in") return { names: DAEMON_NAMES, allOf: [] };
   if (project.gitStatus === "overridden") {
-    if (system.gitStatus === "logged in") return { names: GIT_IDENTITY_NAMES, allOf: [] };
+    if (system.gitStatus === "logged in") return { names: DAEMON_NAMES, allOf: [] };
     if (system.gitStatus === "overridden") return { names: NOTHING_COMES, allOf: conditionalIdentity() };
   }
   return { names: NOTHING_COMES, allOf: [] };
@@ -871,7 +871,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       return {
         names: [...new Set([...DAEMON_NAMES, ...(system.value?.names ?? [])])].sort(),
         allOf: [],
-        ...(own.length ? { project: { id: box.projectId, names: own } } : {}),
+        project: { id: box.projectId, names: own },
         known: false,
       };
     }
@@ -880,7 +880,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     return {
       names: [...new Set([...builtIn.names, ...system.value.names])].sort(),
       allOf: builtIn.allOf,
-      ...(own.length ? { project: { id: box.projectId, names: own } } : {}),
+      project: { id: box.projectId, names: own },
       known: system.known && project.known,
     };
   };

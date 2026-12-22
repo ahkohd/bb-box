@@ -915,3 +915,49 @@ test("project-only and project-overriding variables reach commands while a threa
     "live-mach|machine-shared|not set",
   );
 });
+
+test("when built-in Git is logged in on the server and GH_TOKEN is overridden only at project scope, box commands still get the built-in token without a project agent and use the project override while one runs", async (t) => {
+  const startupValues = {
+    GH_TOKEN: "machine-built-in",
+    GIT_AUTHOR_NAME: "built-in-author",
+    GIT_AUTHOR_EMAIL: "author@example.com",
+    GIT_COMMITTER_NAME: "built-in-committer",
+    GIT_COMMITTER_EMAIL: "committer@example.com",
+  };
+  const daemon = await fakeDaemon([startupValues]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, runInBox, sourceInShell } = await startHarness(daemon.parent, {
+    onAccessCall: simulateWorkerAccess(daemon, startupValues, () => startupValues),
+  });
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "logged in";
+  state.projectGit = "overridden";
+  state.machineVariables = [];
+  state.projectVariables = ["GH_TOKEN"];
+
+  const box = await acquire();
+  await app.boxes.sweep();
+  assert.equal(
+    await runInBox(box.name, 'test -n "${GH_TOKEN:-}" && printf "%s|%s" "$GH_TOKEN" "${GIT_AUTHOR_NAME:-not set}"'),
+    "machine-built-in|built-in-author",
+  );
+  assert.equal(
+    sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'),
+    "machine-built-in|built-in-author",
+  );
+
+  const agentStarted = daemon.start({
+    BB_PROJECT_ID: PROJECT,
+    GH_TOKEN: "project-override",
+  });
+  await waitUntil("project agent with GH_TOKEN override", async () => agentStarted());
+  assert.equal(
+    await runInBox(box.name, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'),
+    "project-override|built-in-author",
+  );
+  assert.equal(
+    sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'),
+    "project-override|built-in-author",
+  );
+});

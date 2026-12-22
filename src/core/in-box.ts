@@ -452,7 +452,7 @@ export function accessProject(access: Pick<Access, "project"> | undefined): Acce
   const id = access?.project?.id;
   if (!id || !PROJECT_ID.test(id)) return undefined;
   const names = [...new Set((access.project?.names ?? []).filter((name) => NAME.test(name)))].sort();
-  return names.length ? { id, names } : undefined;
+  return { id, names };
 }
 
 function allListedAccessNames(access: Pick<Access, "names" | "allOf" | "project"> | undefined): string[] {
@@ -485,53 +485,105 @@ fi
 `;
 }
 
+function posixApplyLoaded(project: AccessProject | undefined): string {
+  const clearLoaded = posixClearAccessLoaded();
+  return String.raw`${clearLoaded}_bb_l=
+_bb_p=${sh(project?.names.join(" ") ?? "")}
+_bb_km=0
+_bb_kp=0
+if [ -n "${"$"}{BB_PROJECT_ID:-}" ]; then
+  _bb_kp=1
+  if [ "${"$"}{BB_PROJECT_ID}" != ${sh(project?.id ?? "")} ]; then _bb_km=1; fi
+fi
+_bb_set() {
+  case " $_bb_p " in
+    *" $1 "*) _bb_k=$_bb_kp ;;
+    *) _bb_k=$_bb_km ;;
+  esac
+  if [ "$_bb_k" = 0 ] || eval "[ -z \"\${$1+x}\" ]"; then
+    export "$1=$2"
+    case " $_bb_l " in *" $1 "*) ;; *) _bb_l="${"$"}{_bb_l:+$_bb_l }$1" ;; esac
+  fi
+}
+eval "$_bb_out"
+if [ -n "$_bb_l" ]; then export ${ACCESS_LOADED_VAR}="$_bb_l"; fi
+unset _bb_l _bb_p _bb_km _bb_kp _bb_k _bb_out
+unset -f bb_box_access _bb_set
+`;
+}
+
 /**
  * Sets the named variables from the newest marked access holder below
  * `parent`, or from the newest worker with the most of them when no holder
  * is running, afresh each time the env file is sourced. Rescans once before
- * falling back so a renewal does not slip through, and clears names an
- * earlier load exported when they are no longer present. Values never reach
- * the disk. Needs GNU grep and sed.
+ * falling back so a renewal does not slip through, overlays a project's own
+ * names from the newest matching agent root, and clears names an earlier
+ * load exported when they are no longer present. Values never reach the
+ * disk. Needs GNU grep and sed.
  */
 function accessLoader(access: Access): string {
   const names = accessNames(access);
   const groups = accessGroups(access);
   const project = accessProject(access);
   const hasMachine = names.length > 0 || groups.length > 0;
+  const hasProjectVars = Boolean(project && project.names.length > 0);
   const clearLoaded = posixClearAccessLoaded();
-  if (!hasMachine && !project) return clearLoaded;
+  if (!hasMachine && !hasProjectVars) return clearLoaded;
   const patLines = linuxPatternLines(names, groups);
   const holderPattern = sh(`^${HOLDER_MARK}=${HOLDER_MARK_VALUE}$`);
-  const formatLine = String.raw`LC_ALL=C sed -z "s/'/'\\\\''/g; s/^\\([A-Za-z_][A-Za-z0-9_]*\\)=\\(.*\\)/_bb_v='\\2'; if [ -z \"\${\\1+x}\" ]; then _bb_l=\"\${_bb_l:+\$_bb_l }\\1\"; export \\1=\"\$_bb_v\"; elif [ \"\$_bb_keep\" = 0 ]; then export \\1=\"\$_bb_v\"; fi/" | tr '\0' '\n'`;
-  const projectFn = project
+  const formatLine = String.raw`LC_ALL=C sed -z "s/'/'\\\\''/g; s/^\\([A-Za-z_][A-Za-z0-9_]*\\)=\\(.*\\)/_bb_set \\1 '\\2'/" | tr '\0' '\n'`;
+  const projectFn = hasProjectVars
     ? String.raw`  bb_project() {
     _list=$1
     set --
-    while read -r _ pid; do
+    while read -r _ pid _; do
       [ -n "$pid" ] && set -- "$@" "/proc/$pid/environ"
     done <<BB_BOX_PIDS
 $_list
 BB_BOX_PIDS
     [ "$#" -gt 0 ] || return 0
-    matches=$(grep -l -z ${sh(`^BB_PROJECT_ID=${project.id}$`)} "$@" 2>/dev/null || :)
+    matches=$(grep -l -z ${sh(`^BB_PROJECT_ID=${project!.id}$`)} "$@" 2>/dev/null || :)
     [ -n "$matches" ] || return 0
+    roots=$(LC_ALL=C awk -v matches="$matches" '
+      BEGIN {
+        n = split(matches, m, "\n")
+        for (i = 1; i <= n; i++) {
+          p = m[i]; sub(/^\/proc\//, "", p); sub(/\/environ$/, "", p)
+          if (p != "") hit[p] = 1
+        }
+      }
+      { up[$2] = $3; ord[++k] = $2 }
+      END {
+        for (i = 1; i <= k; i++) {
+          pid = ord[i]
+          if (!(pid in hit)) continue
+          anc = 0; steps = 0
+          for (a = up[pid]; a in up && a != pid && ++steps < 64; a = up[a]) {
+            if (a in hit) { anc = 1; break }
+          }
+          if (!anc) print "/proc/" pid "/environ"
+        }
+      }' <<BB_BOX_PIDS
+$_list
+BB_BOX_PIDS
+    )
     while read -r e; do
       [ -n "$e" ] || continue
       if grep -qz ${holderPattern} "$e" 2>/dev/null; then continue; fi
-      found=$(grep -zE ${sh(`^(${project.names.join("|")})=`)} "$e" 2>/dev/null |
+      found=$(grep -zE ${sh(`^(${project!.names.join("|")})=`)} "$e" 2>/dev/null |
         ${formatLine})
       if [ -n "$found" ]; then printf '%s\n' "$found"; return 0; fi
     done <<BB_BOX_MATCHES
-$matches
+$roots
 BB_BOX_MATCHES
     return 0
   }
 `
     : "";
-  const emitProject = project ? 'bb_project "$pids"; ' : "";
+  const emitProject = hasProjectVars ? 'bb_project "$pids"; ' : "";
   const body = hasMachine
     ? String.raw`  bb_holder() {
-    while read -r _ pid; do
+    while read -r _ pid _; do
       [ -n "$pid" ] || continue
       e="/proc/$pid/environ"
       if grep -qz ${holderPattern} "$e" 2>/dev/null; then
@@ -553,7 +605,7 @@ ${projectFn}  pids=$(bb_pids)
   pids=$(bb_pids)
   if bb_holder "$pids"; then ${emitProject}exit 0; fi
   best= most=0
-  while read -r _ pid; do
+  while read -r _ pid _; do
     [ -n "$pid" ] || continue
     e="/proc/$pid/environ"
     ${patLines}
@@ -581,20 +633,13 @@ BB_BOX_PIDS
           up[$1] = $2; age[$1] = $3
           if (index($0, parent) && bb_is_daemon(4, parent)) daemon[$1] = 1
         }
-        END { for (pid in up) for (a = up[pid]; a in up; a = up[a]) if (a in daemon) { print age[pid], pid; break } }' |
+        END { for (pid in up) for (a = up[pid]; a in up; a = up[a]) if (a in daemon) { print age[pid], pid, up[pid]; break } }' |
       sort -k1,1n -k2,2nr
   }
 ${body}
 )
 _bb_out=$(bb_box_access)
-${clearLoaded}_bb_l=
-_bb_keep=0
-if [ -n "${"$"}{BB_PROJECT_ID:-}" ]; then _bb_keep=1; fi
-eval "$_bb_out"
-if [ -n "$_bb_l" ]; then export ${ACCESS_LOADED_VAR}="$_bb_l"; fi
-unset _bb_v _bb_l _bb_out _bb_keep
-unset -f bb_box_access
-`;
+${posixApplyLoaded(project)}`;
 }
 
 /**
@@ -610,14 +655,15 @@ function macAccessLoader(access: Access): string {
   const groups = accessGroups(access);
   const project = accessProject(access);
   const hasMachine = names.length > 0 || groups.length > 0;
+  const hasProjectVars = Boolean(project && project.names.length > 0);
   const clearLoaded = posixClearAccessLoaded();
-  if (!hasMachine && !project) return clearLoaded;
+  if (!hasMachine && !hasProjectVars) return clearLoaded;
   const encodedGroups = groups.map((group) => group.join(",")).join(" ");
   return String.raw`bb_box_access() (
   PATH="${"$"}{PATH:+${"$"}PATH:}/usr/bin:/bin"
   bb_scan() {
     LC_ALL=en_US.UTF-8 ps -ww -U "$(id -u)" -o pid= -o ppid= -o etime= -o command= 2>/dev/null |
-      LC_ALL=C awk -v fallback="$1" -v has_machine=${hasMachine ? "1" : "0"} -v parent=${sh(access.parent)} -v names=${sh(names.join(" "))} -v groups=${sh(encodedGroups)} -v proj_id=${sh(project?.id ?? "")} -v proj_names=${sh(project?.names.join(" ") ?? "")} -v marker=${sh(HOLDER_MARK)} -v marker_val=${sh(HOLDER_MARK_VALUE)} '
+      LC_ALL=C awk -v fallback="$1" -v has_machine=${hasMachine ? "1" : "0"} -v parent=${sh(access.parent)} -v names=${sh(names.join(" "))} -v groups=${sh(encodedGroups)} -v proj_id=${sh(hasProjectVars ? project!.id : "")} -v proj_names=${sh(hasProjectVars ? project!.names.join(" ") : "")} -v marker=${sh(HOLDER_MARK)} -v marker_val=${sh(HOLDER_MARK_VALUE)} '
         ${AWK_DAEMON_MATCHER}
         function secs(t, p, n) { n = split(t, p, /[-:]/); return p[n] + 60 * p[n - 1] + 3600 * p[n - 2] + 86400 * p[n - 3] }
         function decode(s, out, c) {
@@ -633,7 +679,7 @@ function macAccessLoader(access: Access): string {
           return q out s q
         }
         function emit(k, v) {
-          print "_bb_v=" quote(decode(v)) "; if [ -z \"${"$"}{" k "+x}\" ]; then _bb_l=\"${"$"}{_bb_l:+$_bb_l }" k "\"; export " k "=\"$_bb_v\"; elif [ \"$_bb_keep\" = 0 ]; then export " k "=\"$_bb_v\"; fi"
+          print "_bb_set " k " " quote(decode(v))
         }
         BEGIN {
           bb_init_daemon_matcher(); q = "\047"
@@ -715,6 +761,11 @@ function macAccessLoader(access: Access): string {
           if (proj_id != "" && pn > 0) {
             for (pid in proj_proc) {
               if (pid in holder) continue
+              anc = 0; steps = 0
+              for (a = up[pid]; a in up && a != pid && ++steps < 64; a = up[a]) {
+                if ((a in proj_proc) && !(a in holder)) { anc = 1; break }
+              }
+              if (anc) continue
               pc = 0
               for (i = 1; i <= pn; i++) if ((pid, plist[i]) in got) pc++
               if (pc == 0) continue
@@ -733,14 +784,7 @@ function macAccessLoader(access: Access): string {
   ${hasMachine ? "bb_scan 0 || bb_scan 1" : "bb_scan 1"}
 )
 _bb_out=$(bb_box_access)
-${clearLoaded}_bb_l=
-_bb_keep=0
-if [ -n "${"$"}{BB_PROJECT_ID:-}" ]; then _bb_keep=1; fi
-eval "$_bb_out"
-if [ -n "$_bb_l" ]; then export ${ACCESS_LOADED_VAR}="$_bb_l"; fi
-unset _bb_v _bb_l _bb_out _bb_keep
-unset -f bb_box_access
-`;
+${posixApplyLoaded(project)}`;
 }
 
 function validNames(record: Readonly<Record<string, string>> | undefined): string[] {
