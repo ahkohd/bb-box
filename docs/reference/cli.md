@@ -819,7 +819,7 @@ Options:
   --only-when-named           Offer this backend only to acquires that name it. Unnamed acquires, spares, warm boxes and fallbacks skip it.
   --no-only-when-named        Let unnamed acquires, spares, warm boxes and fallbacks use this backend again.
   --no-doctor                 Do not run the backend's checks after saving.
-  --id <value>                Its ID, for a second backend of a type that allows several, such as docker:build-1 for another Docker host or namespace:team-b for another Namespace workspace or boat:team-b for another boat.dev account, or just build-1 or team-b. The type by default.
+  --id <value>                Its ID, for a second backend of a type that allows several, such as docker:build-1 for another Docker host, namespace:team-b for another Namespace workspace, boat:team-b for another boat.dev account, or plugin:farm-b for another provider plugin, or just build-1 or team-b. The type by default.
   --help, -h                  Show this help and exit
 ```
 

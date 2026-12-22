@@ -9,7 +9,24 @@ import { test } from "node:test";
 import { readFileScript, readFileSummedScript, scriptText, splitSummedRead, writeFileScript, writeFileSummedScript } from "../src/transports/powershell.ts";
 import { CommandLine, EndMark } from "../src/transports/process.ts";
 import { waitUntilAnswers } from "../src/transports/ready.ts";
-import { KeyFile, Ssh, SshError, SshTransport, generateKeyPair, publicKey, quote } from "../src/transports/ssh.ts";
+import { openRoute } from "../src/transports/route.ts";
+import {
+  CA_SIGNATURE_ALGORITHMS,
+  CERTIFICATE_ALGORITHMS,
+  KeyFile,
+  LOGIN_BACKOFF_INITIAL_MS,
+  LOGIN_BACKOFF_MAX_MS,
+  LoginBackoff,
+  RenewingSshAccess,
+  Ssh,
+  SshError,
+  SshTransport,
+  certificateNeedsRenewal,
+  generateKeyPair,
+  knownHostsEntries,
+  publicKey,
+  quote,
+} from "../src/transports/ssh.ts";
 import { TransportError } from "../src/transports/types.ts";
 import { at, FAKE_SSH_BINARY, fakeSsh, tempDir } from "./helpers.ts";
 
@@ -694,4 +711,418 @@ test("the key file is private and yields its public key", async () => {
   assert.equal(readFileSync(known, "utf8"), "192.0.2.5 ssh-ed25519 AAAA\n");
   assert.equal(statSync(known).mode & 0o777, 0o600);
   await keys.dispose();
+});
+
+test("existing backends get byte-identical ssh options", () => {
+  const unpinned = new Ssh({ keyPath: "/k" }).options(at("192.0.2.5"));
+  assert.deepEqual(unpinned, [
+    "-p", "22",
+    "-i", "/k",
+    "-o", "IdentitiesOnly=yes",
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=2",
+    "-o", "ConnectionAttempts=1",
+    "-o", "StrictHostKeyChecking=no",
+    "-o", "UserKnownHostsFile=/dev/null",
+    "-o", "GlobalKnownHostsFile=/dev/null",
+    "-o", "LogLevel=ERROR",
+    "-o", "ServerAliveInterval=5",
+    "-o", "ServerAliveCountMax=6",
+  ]);
+
+  const pinned = new Ssh({ keyPath: "/k", knownHostsPath: "/known" }).options({
+    host: "192.0.2.5",
+    port: 2222,
+    user: "box",
+    hostKeys: ["[192.0.2.5]:2222 ssh-ed25519 AAAA"],
+  });
+  assert.deepEqual(pinned, [
+    "-p", "2222",
+    "-i", "/k",
+    "-o", "IdentitiesOnly=yes",
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=2",
+    "-o", "ConnectionAttempts=1",
+    "-o", "StrictHostKeyChecking=yes",
+    "-o", "UserKnownHostsFile=/known",
+    "-o", "GlobalKnownHostsFile=/dev/null",
+    "-o", "LogLevel=ERROR",
+    "-o", "ServerAliveInterval=5",
+    "-o", "ServerAliveCountMax=6",
+  ]);
+});
+
+test("ssh options carry CertificateFile, certificate algorithms, host CA lines and jump known_hosts", async () => {
+  const keys = new KeyFile();
+  const certPath = await keys.certificate("ssh-ed25519-cert-v01@openssh.com AAAA");
+  const lines = [
+    ...knownHostsEntries({ host: "192.0.2.5", port: 22, hostAuthorities: ["ssh-ed25519 AAAA"] }),
+    ...knownHostsEntries({ host: "bastion.example.com", port: 2222, hostKeys: ["ssh-ed25519 BBBB"] }),
+  ];
+  assert.deepEqual(lines, ["@cert-authority 192.0.2.5 ssh-ed25519 AAAA", "[bastion.example.com]:2222 ssh-ed25519 BBBB"]);
+  const knownHostsPath = await keys.knownHosts(lines);
+  assert.equal(statSync(certPath).mode & 0o777, 0o600);
+
+  const options = new Ssh({ keyPath: "/k", binary: "ssh" }).options({
+    host: "192.0.2.5",
+    port: 22,
+    user: "box",
+    hostKeys: [],
+    hostAuthorities: ["ssh-ed25519 AAAA"],
+    knownHostsPath,
+    certificatePath: certPath,
+    jump: {
+      host: "bastion.example.com",
+      port: 2222,
+      user: "jump",
+      hostKeys: ["[bastion.example.com]:2222 ssh-ed25519 BBBB"],
+      knownHostsPath,
+    },
+  });
+  assert.ok(options.includes(`CertificateFile=${certPath}`));
+  assert.ok(options.includes(`PubkeyAcceptedAlgorithms=+${CERTIFICATE_ALGORITHMS}`));
+  assert.ok(options.includes(`HostKeyAlgorithms=+${CERTIFICATE_ALGORITHMS}`));
+  assert.ok(options.includes(`CASignatureAlgorithms=+${CA_SIGNATURE_ALGORITHMS}`));
+  assert.ok(options.includes(`UserKnownHostsFile=${knownHostsPath}`));
+  const proxy = options.find((arg) => arg.startsWith("ProxyCommand="))!;
+  assert.ok(proxy.includes(`CertificateFile=${certPath}`));
+  assert.ok(proxy.includes(`UserKnownHostsFile=${knownHostsPath}`));
+  assert.ok(proxy.includes("StrictHostKeyChecking=yes"));
+  await keys.dispose();
+});
+
+test("certificateNeedsRenewal and RenewingSshAccess renew at one third life left or 5 minutes before end", async () => {
+  const start = Date.parse("2030-01-01T00:00:00Z");
+  assert.equal(certificateNeedsRenewal(start, start + 60 * 60_000, start + 39 * 60_000), false);
+  assert.equal(certificateNeedsRenewal(start, start + 60 * 60_000, start + 40 * 60_000), true);
+  assert.equal(certificateNeedsRenewal(start, start + 12 * 60_000, start + 6 * 60_000), false);
+  assert.equal(certificateNeedsRenewal(start, start + 12 * 60_000, start + 7 * 60_000), true);
+
+  let now = start;
+  let renewals = 0;
+  const renewing = new RenewingSshAccess({
+    initial: { access: { ...at("192.0.2.5"), certificatePath: "/cert-1" }, issuedAt: start, until: start + 30 * 60_000 },
+    now: () => now,
+    renew: async () => {
+      renewals++;
+      return { access: { ...at("192.0.2.5"), certificatePath: `/cert-${renewals + 1}` }, issuedAt: now, until: now + 30 * 60_000 };
+    },
+  });
+
+  assert.equal((await renewing.resolve()).certificatePath, "/cert-1");
+  assert.equal(renewals, 0);
+  now += 20 * 60_000;
+  assert.equal((await renewing.resolve()).certificatePath, "/cert-2");
+  assert.equal(renewals, 1);
+  assert.equal((await renewing.resolve()).certificatePath, "/cert-2");
+  assert.equal(renewals, 1);
+});
+
+test("generateKeyPair supports RSA 3072 while defaulting to ed25519", async () => {
+  const rsa = await generateKeyPair("ssh-keygen", "ssh-rsa");
+  assert.match(rsa.privateKey, /^-----BEGIN OPENSSH PRIVATE KEY-----\n/);
+  assert.match(rsa.publicKey, /^ssh-rsa \S+ bb-box$/);
+  const dir = tempDir("ssh-rsa-check");
+  const pubPath = join(dir, "id.pub");
+  writeFileSync(pubPath, `${rsa.publicKey}\n`);
+  const fingerprint = execFileSync("ssh-keygen", ["-lf", pubPath], { encoding: "utf8" });
+  assert.match(fingerprint, /^3072 .*\(RSA\)/);
+});
+
+test("publicKeyOnly and connectTimeoutSeconds propagate to both hops without setting KexAlgorithms", async () => {
+  const keys = new KeyFile();
+  const certPath = await keys.certificate("ssh-rsa-cert-v01@openssh.com AAAA");
+  const knownHostsPath = await keys.knownHosts([
+    ...knownHostsEntries({ host: "192.0.2.5", port: 22, hostKeys: ["ssh-rsa AAAA"] }),
+    ...knownHostsEntries({ host: "bastion.example.com", port: 2222, hostKeys: ["ssh-rsa BBBB"] }),
+  ]);
+
+  const options = new Ssh({ keyPath: "/k", binary: "ssh" }).options({
+    host: "192.0.2.5",
+    port: 22,
+    user: "box",
+    hostKeys: ["192.0.2.5 ssh-rsa AAAA"],
+    knownHostsPath,
+    certificatePath: certPath,
+    publicKeyOnly: true,
+    connectTimeoutSeconds: 15,
+    jump: {
+      host: "bastion.example.com",
+      port: 2222,
+      user: "jump",
+      hostKeys: ["[bastion.example.com]:2222 ssh-rsa BBBB"],
+      knownHostsPath,
+    },
+  });
+
+  assert.ok(options.includes("IdentitiesOnly=yes"));
+  assert.ok(options.includes("IdentityAgent=none"));
+  assert.ok(options.includes("PreferredAuthentications=publickey"));
+  assert.ok(options.includes(`CertificateFile=${certPath}`));
+  assert.ok(options.includes("ConnectTimeout=15"));
+  assert.equal(options.some((arg) => arg.startsWith("KexAlgorithms=")), false);
+  const proxy = options.find((arg) => arg.startsWith("ProxyCommand="))!;
+  assert.ok(proxy.includes("IdentitiesOnly=yes"));
+  assert.ok(proxy.includes("IdentityAgent=none"));
+  assert.ok(proxy.includes("PreferredAuthentications=publickey"));
+  assert.ok(proxy.includes(`CertificateFile=${certPath}`));
+  assert.ok(proxy.includes("ConnectTimeout=15"));
+  assert.equal(proxy.includes("KexAlgorithms="), false);
+  await keys.dispose();
+});
+
+test("login back-off waits 60 s after a refused login, doubles up to 15 minutes, and resets on certificate renewal", async () => {
+  const dir = tempDir("ssh-login-backoff");
+  const countPath = join(dir, "dials");
+  const modePath = join(dir, "mode");
+  writeFileSync(countPath, "");
+  writeFileSync(modePath, "refuse");
+  const binary = join(dir, "ssh");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(countPath)}, "dial\\n");
+const mode = fs.readFileSync(${JSON.stringify(modePath)}, "utf8").trim();
+if (mode === "refuse") {
+  process.stderr.write("box@192.0.2.40: Permission denied (publickey).\\n");
+  process.exit(255);
+}
+const script = process.argv.at(-1);
+const { spawnSync } = require("node:child_process");
+const run = spawnSync("/bin/sh", ["-c", script], { stdio: "inherit" });
+process.exit(run.status ?? 0);
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const backoff = new LoginBackoff(() => now);
+  const ssh = new Ssh({ keyPath: "/k", binary, loginBackoff: backoff });
+  const target = at("192.0.2.40");
+  const other = at("192.0.2.41");
+  const transport = new SshTransport(ssh, target, "linux");
+  const dials = () => readFileSync(countPath, "utf8").split("\n").filter(Boolean).length;
+
+  await assert.rejects(transport.run("echo hi"), (error: unknown) => error instanceof TransportError && error.code === "unreachable");
+  assert.equal(dials(), 1);
+
+  now += 59_000;
+  await assert.rejects(transport.run("echo hi"), /Login to 192\.0\.2\.40 was refused at .* UTC\. BB Box makes no login to it before .* UTC\./);
+  assert.equal(dials(), 1);
+  assert.equal(await ssh.probe(target), false);
+  assert.equal(dials(), 1);
+
+  assert.equal(backoff.check(other), null);
+
+  now += 1_000;
+  await assert.rejects(transport.run("echo hi"), (error: unknown) => error instanceof TransportError);
+  assert.equal(dials(), 2);
+  assert.equal(backoff.check(target)?.remainingMs, LOGIN_BACKOFF_INITIAL_MS * 2);
+
+  for (const expected of [240_000, 480_000, LOGIN_BACKOFF_MAX_MS, LOGIN_BACKOFF_MAX_MS]) {
+    now += backoff.check(target)!.remainingMs;
+    await assert.rejects(transport.run("echo hi"), (error: unknown) => error instanceof TransportError);
+    assert.equal(backoff.check(target)?.remainingMs, expected);
+  }
+  const dialsBeforeReset = dials();
+  assert.equal(dialsBeforeReset, 6);
+
+  writeFileSync(modePath, "allow");
+  backoff.reset(target);
+  const ok = await transport.run("echo renewed");
+  assert.equal(ok.exitCode, 0);
+  assert.equal(ok.stdout, "renewed\n");
+  assert.equal(dials(), dialsBeforeReset + 1);
+});
+
+test("refused login on commandRoute and spawn starts the 60-second login back-off", async () => {
+  const dir = tempDir("ssh-route-backoff");
+  const countPath = join(dir, "dials");
+  writeFileSync(countPath, "");
+  const binary = join(dir, "ssh");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(countPath)}, "dial\\n");
+process.stderr.write("box@192.0.2.45: Permission denied (publickey).\\n");
+process.exit(255);
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const backoff = new LoginBackoff(() => now);
+  const ssh = new Ssh({ keyPath: "/k", binary, loginBackoff: backoff });
+  const target = at("192.0.2.45");
+  const dials = () => readFileSync(countPath, "utf8").split("\n").filter(Boolean).length;
+
+  const channel = await openRoute(ssh.commandRoute(target, "stream-video"));
+  const reader = channel.readable.getReader();
+  await assert.rejects(reader.read(), /exited with 255/);
+  assert.equal(dials(), 1);
+
+  now += 30_000;
+  assert.throws(() => ssh.commandRoute(target, "stream-video"), /was refused at .* UTC\. BB Box makes no login to it before .* UTC\./);
+  await assert.rejects(ssh.spawn(target, "cua-driver"), /was refused at .* UTC\. BB Box makes no login to it before .* UTC\./);
+  assert.throws(() => ssh.route(target, 5900), /was refused at .* UTC\. BB Box makes no login to it before .* UTC\./);
+  assert.equal(dials(), 1);
+});
+
+test("refused login on route starts the 60-second login back-off", async () => {
+  const dir = tempDir("ssh-port-route-backoff");
+  const binary = join(dir, "ssh");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+process.stderr.write("box@192.0.2.47: Permission denied (publickey).\\n");
+process.exit(255);
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+  const now = Date.parse("2030-01-01T00:00:00Z");
+  const backoff = new LoginBackoff(() => now);
+  const ssh = new Ssh({ keyPath: "/k", binary, loginBackoff: backoff });
+  const target = at("192.0.2.47");
+  const channel = await openRoute(ssh.route(target, 5900));
+  const reader = channel.readable.getReader();
+  await assert.rejects(reader.read(), /exited with 255/);
+  assert.throws(() => ssh.route(target, 5900), /was refused at .* UTC\. BB Box makes no login to it before .* UTC\./);
+});
+
+test("a command exiting 255 with permission denied in stderr does not start login back-off", async () => {
+  const dir = tempDir("ssh-cmd-255-no-backoff");
+  const binary = join(dir, "ssh");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+process.stderr.write("cat: /etc/secret: permission denied\\n");
+process.exit(255);
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+  const now = Date.parse("2030-01-01T00:00:00Z");
+  const backoff = new LoginBackoff(() => now);
+  const ssh = new Ssh({ keyPath: "/k", binary, loginBackoff: backoff });
+  const target = at("192.0.2.48");
+  const result = await ssh.run(target, "cat /etc/secret");
+  assert.equal(result.exitCode, 255);
+  assert.equal(backoff.check(target), null);
+});
+
+test("IPv6 login refusals start the 60-second login back-off", () => {
+  const now = Date.parse("2030-01-01T00:00:00Z");
+  const backoff = new LoginBackoff(() => now);
+  const v6 = at("2001:db8::10");
+  const v6Bracketed = at("2001:db8::11");
+  const ssh = new Ssh({ keyPath: "/k", loginBackoff: backoff });
+  assert.equal(ssh.isLoginBackedOff(v6), false);
+
+  const dir = tempDir("ssh-ipv6-backoff");
+  const binary = join(dir, "ssh");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+const target = process.argv.find((arg) => arg.startsWith("box@"));
+process.stderr.write(target.includes("::11") ? "box@[2001:db8::11]: Permission denied (publickey).\\n" : "box@2001:db8::10: Permission denied (publickey).\\n");
+process.exit(255);
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+  const v6Ssh = new Ssh({ keyPath: "/k", binary, loginBackoff: backoff });
+  return Promise.all([
+    v6Ssh.run(v6, "true").then(() => {
+      assert.equal(v6Ssh.isLoginBackedOff(v6), true);
+    }),
+    v6Ssh.run(v6Bracketed, "true").then(() => {
+      assert.equal(v6Ssh.isLoginBackedOff(v6Bracketed), true);
+    }),
+  ]).then(() => undefined);
+});
+
+test("ssh.retire stops new commands from reusing an old master without killing active sessions", async () => {
+  const { ssh, log } = fakeSsh({ share: true });
+  const target = at("192.0.2.46");
+  const first = await ssh.run(target, "echo first");
+  assert.equal(first.stdout, "first\n");
+  const closesBefore = log().filter((entry) => entry.control === "exit").length;
+
+  ssh.retire(target);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const closesAfterRetire = log().filter((entry) => entry.control === "exit").length;
+  assert.equal(closesAfterRetire, closesBefore);
+
+  const second = await ssh.run(target, "echo second");
+  assert.equal(second.stdout, "second\n");
+  assert.equal(log().filter((entry) => entry.control === "master").length, 2);
+  await ssh.dispose();
+});
+
+test("IPv6 destination behind a jump host brackets %h in ProxyCommand", () => {
+  const ssh = new Ssh({ keyPath: "/k" });
+  const key = "192.0.2.5 ssh-ed25519 AAAA";
+  const proxyOf = (host: string) => {
+    const opts = ssh.options({
+      host,
+      port: 22,
+      user: "box",
+      hostKeys: [key],
+      knownHostsPath: "/tmp/known_hosts",
+      jump: { host: "jump.example.com", port: 22, user: "box", hostKeys: [key], knownHostsPath: "/tmp/known_hosts" },
+    });
+    return opts.find((opt) => opt.startsWith("ProxyCommand=")) ?? "";
+  };
+  const v6 = proxyOf("2001:db8::10");
+  assert.match(v6, / '-W' \[%h\]:%p /);
+  assert.doesNotMatch(v6, / '-W' %h:%p /);
+  assert.match(proxyOf("[2001:db8::10]"), / '-W' %h:%p /);
+  assert.match(proxyOf("192.0.2.10"), / '-W' %h:%p /);
+});
+
+test("account-stage login refusal with empty stderr starts 60-second back-off and opens one connection", async () => {
+  const now = Date.parse("2030-01-01T00:00:00Z");
+  const backoff = new LoginBackoff(() => now);
+  const shareDir = tempDir("ssh-acct-share");
+  const dir = tempDir("ssh-acct-refusal");
+  const logFile = join(dir, "calls.log");
+  const binary = join(dir, "ssh");
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(logFile)}, process.argv.slice(2).join(" ") + "\\n");
+process.exit(255);
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+  const ssh = new Ssh({ keyPath: "/k", binary, shareDir, loginBackoff: backoff, countAnyLoginFailure: true });
+  const target = {
+    ...at("192.0.2.20"),
+    backoffKey: "alloc-1",
+    jump: at("jump.example.com"),
+  };
+  const err = await ssh.run(target, "true").catch((thrown: unknown) => thrown);
+  assert.ok(err instanceof Error);
+  assert.match(err.message, /Login to jump\.example\.com was refused at 2030-01-01 00:00:00 UTC\. BB Box makes no login to it before 2030-01-01 00:01:00 UTC\./);
+  assert.equal(ssh.isLoginBackedOff(target), true);
+  assert.equal(readFileSync(logFile, "utf8").trim().split("\n").length, 1);
+  await ssh.dispose();
+});
+
+test("per-box login back-off isolates boxes behind the same jump host", () => {
+  const now = Date.parse("2030-01-01T00:00:00Z");
+  const backoff = new LoginBackoff(() => now);
+  const jump = at("jump.example.com");
+  const boxA = { ...at("192.0.2.21"), backoffKey: "vm-a:req-a", jump };
+  const boxB = { ...at("192.0.2.22"), backoffKey: "vm-b:req-b", jump };
+  backoff.recordRefusal(boxA, "");
+  assert.equal(backoff.check(boxA)?.host, "jump.example.com");
+  assert.equal(backoff.check(boxB), null);
 });

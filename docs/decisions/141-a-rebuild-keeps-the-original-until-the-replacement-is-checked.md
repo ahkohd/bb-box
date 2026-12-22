@@ -1,6 +1,6 @@
-# 139: A rebuild keeps the original until the replacement is checked
+# 141: A rebuild keeps the original until the replacement is checked
 
-Status: proposed, 21 December 2026. Partly supersedes [138](138-a-docker-box-can-keep-its-home-in-a-volume-and-be-rebuilt-on-a-new-image.md), section 4, on readiness and rollback.
+Status: proposed, 21 December 2026. Partly supersedes [140](140-a-docker-box-can-keep-its-home-in-a-volume-and-be-rebuilt-on-a-new-image.md), section 4, on readiness and rollback.
 
 ## Context
 

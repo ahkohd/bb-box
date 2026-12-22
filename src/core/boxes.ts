@@ -287,6 +287,7 @@ export interface BoxRecord {
   /** Milliseconds per acquire step, "total" from request to ready, and "release.<step>" after a failed release. */
   readonly timings: Readonly<Record<string, number>>;
   readonly waitingOn?: string | null;
+  readonly agentWaitingOn?: string | null;
   readonly enrol: { readonly state: EnrolState; readonly hostId: string | null; readonly error: string | null };
   readonly joinTries?: JoinTries | null;
   readonly identityReset?: IdentityResetFound | null;
@@ -607,6 +608,19 @@ export function ownedByThread(threadId: string): boolean {
   return threadId !== SPARES && threadId !== OPERATOR;
 }
 
+const ENV_FILE_FORMAT = 2;
+
+function envFileStamp(box: Pick<BoxRecord, "capabilities" | "id" | "name" | "kind" | "threadId" | "enrol">): string {
+  return createHash("sha256")
+    .update(JSON.stringify([ENV_FILE_FORMAT, box.capabilities.os, box.id, box.name, box.kind, ownedByThread(box.threadId) ? box.threadId : null, box.enrol.hostId]))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+function isEnrolledReadyBox(box: BoxRecord): boolean {
+  return box.state === "ready" && box.enrol.state === "enrolled" && box.enrol.hostId !== null && box.capabilities.command !== null && box.guest !== null;
+}
+
 /** A name for one of your machines: a hostname label, as it is also its BB machine's name (036). */
 
 export { isMachineName };
@@ -642,6 +656,7 @@ export interface BoxesDeps {
     inSettings?(id: string): boolean;
   };
   general(): Promise<GeneralConfig>;
+  projectName?(projectId: string): Promise<string | null>;
   /** The image a project's boxes of a kind get (049), or image `name` when it covers the kind, from the configuration, or null. */
   image?(projectId: string | null, kind: string, name?: string): { readonly name: string; readonly image: ImageConfig } | null;
   /** A current baked build of an image for a kind on a backend whose images start boxes from builds (049), or null. */
@@ -938,7 +953,7 @@ function receivedWords(answer: TransferAnswer): string {
     `This thread now holds box ${box.name} (${box.kindLabel})${renamed}, transferred from ${agentHolderWords(answer.from)}.`,
     `Its disk, running processes and snapshots are as they were.`,
     ...(box.usersMachine ? FROM_THE_USERS_MACHINES : FROM_A_THREAD),
-    ...(box.guest?.endsAt === undefined ? [] : [endsAtWords(box, box.guest.endsAt)]),
+    ...(box.guest?.endsAt === undefined ? [] : [endsAtWords(box, box.guest.endsAt, box.guest.endsWhy)]),
   ].join(" ");
 }
 
@@ -1142,15 +1157,20 @@ function holdsSomething(box: BoxRecord, listed: ListedGuests): boolean {
 
 export const END_NOTICE_MS = 3600_000;
 
-function endsAtWords(box: Pick<BoxRecord, "backendLabel">, endsAt: number): string {
-  return `It ends at ${new Date(endsAt).toISOString().slice(0, 16).replace("T", " ")} UTC, as ${box.backendLabel} does not let a machine live longer.`;
+function endsAtWords(box: Pick<BoxRecord, "backendLabel">, endsAt: number, why?: "limit" | "refused"): string {
+  const reason = why === "refused" ? `${box.backendLabel} refused to extend it.` : `${box.backendLabel} does not let a machine live longer.`;
+  return `It ends at ${new Date(endsAt).toISOString().slice(0, 16).replace("T", " ")} UTC, as ${reason}`;
 }
 
-export function endingWords(box: Pick<BoxRecord, "name" | "kindLabel" | "backendLabel">, endsAt: number, now: number): string {
+export function endingWords(box: Pick<BoxRecord, "name" | "kindLabel" | "backendLabel">, endsAt: number, now: number, why?: "limit" | "refused"): string {
   const minutes = Math.max(1, Math.round((endsAt - now) / 60_000));
   const at = new Date(endsAt).toISOString().slice(11, 16);
+  const reason =
+    why === "refused"
+      ? `${box.backendLabel} refused to extend it.`
+      : `${box.backendLabel} does not let a machine live longer, and ${PRODUCT} cannot extend it.`;
   return [
-    `Box ${box.name} (${box.kindLabel}) ends at ${at} UTC, in ${minutes} minutes: ${box.backendLabel} does not let a machine live longer, and ${PRODUCT} cannot extend it.`,
+    `Box ${box.name} (${box.kindLabel}) ends at ${at} UTC, in ${minutes} minutes: ${reason}`,
     `Everything on it goes then, and work not pushed or copied out goes with it. box_copy copies files out of it, and box_acquire makes a new box.`,
   ].join(" ");
 }
@@ -1216,19 +1236,31 @@ const OUTSIDE_CHAIN = true;
 const POWER_READ = true;
 
 /** What a guest's power says about a box that is settled, or moving when `moving`: the change, empty for none. */
-function observed(current: BoxRecord, power: PowerState | null, moving = false): Partial<BoxRecord> {
+function observed(current: BoxRecord, power: PowerState | null, moving = false, goneReason?: string): Partial<BoxRecord> {
   if (current.rebuilding) return {};
   const settled = current.state === "ready" || current.state === "stopped" || current.state === "gone";
   if (!settled && !(moving && leftMoving(current))) return {};
-  if (power === null) return { state: "gone", error: `The guest was deleted outside ${PRODUCT}.` };
+  if (power === null) return { state: "gone", error: goneReason ?? `The guest was deleted outside ${PRODUCT}.` };
   // The provider cannot tell, for example a machine that does not answer: keep what we know.
   if (power === "unknown") return {};
   const state = power === "running" ? "ready" : "stopped";
   return current.state === state ? {} : { state, error: null };
 }
 
-export function identity(box: BoxRecord, size: MachineSize): BoxIdentity {
-  return { boxId: box.id, threadId: box.threadId, name: box.name, kind: box.kind, createdAt: box.createdAt, size: withGpu(size, recordedGpu(box)), ...(box.image?.from ? { from: box.image.from } : {}), ...(box.usersMachine ? { usersMachine: true } : {}) };
+export function identity(box: BoxRecord, size: MachineSize, projectName?: string | null, largest = false): BoxIdentity {
+  return {
+    boxId: box.id,
+    threadId: box.threadId,
+    name: box.name,
+    kind: box.kind,
+    createdAt: box.createdAt,
+    size: withGpu(size, recordedGpu(box)),
+    ...(largest ? { largest: true } : {}),
+    projectId: box.projectId,
+    ...(projectName !== undefined ? { projectName } : {}),
+    ...(box.image?.from ? { from: box.image.from } : {}),
+    ...(box.usersMachine ? { usersMachine: true } : {}),
+  };
 }
 
 /** The message a user sees for an error: bb-box's and backends' own messages as they are. */
@@ -1381,6 +1413,22 @@ function placed(box: BoxRecord, guest: Guest): Partial<BoxRecord> {
   return { guest, capabilities: slotCapabilities(box.capabilities) };
 }
 
+function refreshedGuestPatch(current: Guest, fresh: Pick<Guest, "facts" | "endsAt" | "endsWhy">): Partial<BoxRecord> {
+  const factsChanged = fresh.facts !== undefined && JSON.stringify(current.facts ?? null) !== JSON.stringify(fresh.facts);
+  const endsAtChanged = current.endsAt !== fresh.endsAt;
+  const endsWhyChanged = current.endsWhy !== fresh.endsWhy;
+  if (!factsChanged && !endsAtChanged && !endsWhyChanged) return {};
+  const { endsAt: _, endsWhy: __, ...withoutEnds } = current;
+  return {
+    guest: {
+      ...withoutEnds,
+      ...(fresh.facts !== undefined ? { facts: fresh.facts } : {}),
+      ...(fresh.endsAt !== undefined ? { endsAt: fresh.endsAt } : {}),
+      ...(fresh.endsWhy !== undefined ? { endsWhy: fresh.endsWhy } : {}),
+    },
+  };
+}
+
 export function withDeviceChecked(box: BoxRecord): BoxRecord {
   const storedOffer: unknown = box.capabilities.device;
   const offerReadable = storedOffer === null || (storedOffer !== undefined && parseDeviceOffer(storedOffer).ok);
@@ -1464,6 +1512,7 @@ export function extraFeatures(box: Pick<BoxRecord, "requires" | "capabilities">)
 
 const recordKey = (threadId: string, boxId: string) => `box/${threadId}/${boxId}`;
 const checkedGpuKey = (boxId: string) => `gpu-check/${boxId}`;
+const envFileKey = (boxId: string) => `env-file/${boxId}`;
 const RECOVERY_READ_MS = 15_000;
 const indexKey = (boxId: string) => `index/${boxId}`;
 
@@ -1594,6 +1643,7 @@ export class Boxes {
     const everyRecord = new Set([recordKey(box.threadId, box.id), ...(await this.#deps.kv.list("box/")).filter((key) => boxIdOfKey(key) === box.id)]);
     for (const key of everyRecord) await this.#deps.kv.delete(key);
     await this.#deps.kv.delete(indexKey(box.id));
+    await this.#deps.kv.delete(envFileKey(box.id));
     await this.#forgetGpuPlan(box.id);
     this.#deps.reach?.forget(box.id);
     this.#powerCheckedAt.delete(box.id);
@@ -1639,6 +1689,7 @@ export class Boxes {
       if (!current) return null;
       const changed = { ...current, ...change(current) };
       const written = await this.#write(changed.state === current.state ? changed : { ...changed, ...diedAtOn(changed, this.#now()) });
+      if (written.restoring && !current.restoring) await this.#deps.kv.delete(envFileKey(box.id));
       if (written.state !== current.state) this.#logEnd(written);
       return written;
     });
@@ -1856,7 +1907,12 @@ export class Boxes {
     const on = this.#deps.backends.on?.() ?? serving;
     const servingOn = serving.filter((backend) => on.includes(backend));
     const servingOff = serving.filter((backend) => !on.includes(backend));
-    return servingOn.length ? kindsOffWords(servingOn, servingOff, none) : backendsOffWords(servingOff, none);
+    const unavailable = servingOn.map((backend) => backend.unavailableReason?.() ?? null).filter((reason): reason is string => reason !== null);
+    const availableOn = servingOn.filter((backend) => !(backend.unavailableReason?.() ?? null));
+    if (servingOn.length && !availableOn.length && unavailable.length) {
+      return [...new Set(unavailable)].join(" ");
+    }
+    return availableOn.length ? kindsOffWords(availableOn, servingOff, none) : backendsOffWords(servingOff, none);
   }
 
   #askedDevice(name: string | undefined, kind: string, platform: DevicePlatform | null, offers: readonly OfferedKind[]): ModelName | null {
@@ -2034,7 +2090,23 @@ export class Boxes {
       const refusal = namedOnlyRefusal(input.kind, names);
       throw new BoxError("unknown_provider", refusal.person, refusal.agent);
     }
-    const offered = this.#takingGpu(eligible, wanted, askedGpu, gpuAsked, forAgent, gpuFromSetting);
+    let offered = this.#takingGpu(eligible, wanted, askedGpu, gpuAsked, forAgent, gpuFromSetting);
+    const general = await this.#deps.general();
+    const kindSizeConfig = kindSizes(wanted, general.sizes);
+    const askedLargest =
+      input.size?.preset?.trim().toLowerCase() === "largest" &&
+      input.size.cores === undefined &&
+      input.size.memoryGiB === undefined &&
+      input.size.diskGiB === undefined;
+    const largestOffer = askedLargest
+      ? offered.map((candidate) => candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.find((entry) => entry.preset === "largest")?.size ?? null).find((size) => size !== null) ?? null
+      : null;
+    if (largestOffer) {
+      const hasLargest = (candidate: OfferedKind) =>
+        candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.some((entry) => entry.preset === "largest") === true;
+      const largestOnly = offered.filter(hasLargest);
+      if (largestOnly.length) offered = largestOnly;
+    }
     const tiers = named ? null : tiersFor(offered, this.#projectsOf, audience);
     const { first, fallback } = tiers ? reservedFirst(tiers) : { first: offered, fallback: [] };
     const slotGroups = tiers ? [...eachBackendInOrder(tiers.reserved), tiers.shared] : [offered];
@@ -2051,7 +2123,6 @@ export class Boxes {
     // Spares and your machines are outside the per-thread limit.
     const owned = role === "box" && ownedByThread(input.threadId);
     const claimsSpare = role === "box" && input.threadId !== SPARES;
-    const general = await this.#deps.general();
     // The image chosen, or the project's for the kind (049): a thread's own box too, not one of your machines unless chosen. Such a box is made, not a spare, for now.
     const tried = input.from ?? null;
     if (tried && named === null) throw new BoxError("unsupported", "A box from a given build needs the backend that keeps it, in on.");
@@ -2068,7 +2139,7 @@ export class Boxes {
     const slotByDefault = this.#slotByDefault(input, wanted, impliedOwnVm, offered);
     const claims = claimsSpare && !tried && !inSlotAsked && (image !== null || (general.spares[wanted] ?? 0) > 0);
     const bootsDevice = askedDevice ?? ofKind.find((candidate) => candidate.kind.capabilities.device)?.kind.capabilities.device?.devices[0].model;
-    const sized = chooseSize(wanted, kindSizes(wanted, general.sizes), input.size, bootsDevice);
+    const sized = largestOffer ? ({ ok: true as const, size: largestOffer }) : chooseSize(wanted, kindSizeConfig, input.size, bootsDevice);
     if (!sized.ok) throw new BoxError("invalid_size", sized.message);
     const { box, claimed } = await this.#admission.run(() =>
       this.#locked(input.threadId, async () => {
@@ -3279,6 +3350,7 @@ export class Boxes {
         agentForkFailure: agentWhy,
         timings: { ...timings },
         waitingOn: null,
+        agentWaitingOn: null,
       };
     });
     if (next?.state === "failed") this.#deps.logError("fork", error);
@@ -3414,14 +3486,27 @@ export class Boxes {
       timing: (step, ms) => {
         timings[step] = ms;
       },
-      waiting: async (words) => {
-        const next = await this.update(box, (current) => (current.state === "releasing" ? {} : { waitingOn: words }));
+      waiting: async (words, agentWords) => {
+        const next = await this.update(box, (current) =>
+          current.state === "releasing"
+            ? {}
+            : words === null
+              ? { waitingOn: null, agentWaitingOn: null }
+              : { waitingOn: words, ...(agentWords !== undefined ? { agentWaitingOn: agentWords } : {}) },
+        );
         if (next) box = next;
       },
     };
     let guest: Guest;
+    const isLargest =
+      box.size !== null &&
+      box.guest === null &&
+      backend.presetSizes?.(box.kind, kindSizes(box.kind, (await this.#deps.general()).sizes))?.some(
+        (entry) => entry.preset === "largest" && entry.size.cores === box.size!.cores && entry.size.memoryMiB === box.size!.memoryMiB && entry.size.diskGiB === box.size!.diskGiB,
+      ) === true;
     try {
-      guest = box.fork ? await this.#forkGuest(box, backend, hooks, timings, signal) : await backend.acquire(identity(box, await this.#size(box)), box.guest, hooks, signal);
+      const projectName = box.projectId ? ((await this.#deps.projectName?.(box.projectId).catch(() => null)) ?? null) : null;
+      guest = box.fork ? await this.#forkGuest(box, backend, hooks, timings, signal) : await backend.acquire(identity(box, await this.#size(box), projectName, isLargest), box.guest, hooks, signal);
     } catch (error) {
       if (box.fork) {
         if (!this.#disposed) await this.#forkFailed(box, backend, error, timings);
@@ -3433,7 +3518,7 @@ export class Boxes {
         if (current.state === "releasing" || this.#disposed) return { guest: null };
         const said = describeError(error, "Acquiring the box");
         const agentWords = agentMessageOf(error) === null ? null : { of: said, words: describeErrorForAgent(error, "Acquiring the box") };
-        return { state: "failed", guest: null, error: said, agentError: agentWords, timings: { ...timings }, waitingOn: null };
+        return { state: "failed", guest: null, error: said, agentError: agentWords, timings: { ...timings }, waitingOn: null, agentWaitingOn: null };
       });
       if (next?.state === "failed") this.#deps.logError("acquire", error);
       return;
@@ -3459,7 +3544,7 @@ export class Boxes {
     const next = await this.update(box, (current) =>
       current.state === "releasing"
         ? placed(current, guest)
-        : { ...placed(current, guest), state: "ready", readyAt: now, error: null, timings: { ...timings, total: now - current.createdAt }, waitingOn: null },
+        : { ...placed(current, guest), state: "ready", readyAt: now, error: null, timings: { ...timings, total: now - current.createdAt }, waitingOn: null, agentWaitingOn: null },
     );
     if (next?.state === "ready") {
       this.#event(next, "ready", UNKNOWN_ACTOR, { at: now });
@@ -3844,6 +3929,7 @@ export class Boxes {
     const name = keepsName ? current.name : generateName(await this.#liveNames(taken), this.#random);
     const relabelOwed = this.#deps.backends.get(current.backend)?.relabel && current.guest ? { from: current.relabelOwed?.from ?? current.name } : (current.relabelOwed ?? null);
     const usersMachine = to !== OPERATOR && (current.threadId === OPERATOR || !!current.usersMachine);
+    await this.#deps.kv.delete(envFileKey(current.id));
     const written = await this.#write({ ...current, threadId: to, projectId, name, endToldAt: null, relabelOwed, usersMachine });
     await this.#deps.kv.set(indexKey(written.id), to);
     await this.#deps.kv.delete(recordKey(current.threadId, current.id));
@@ -5023,15 +5109,15 @@ export class Boxes {
     const moving = state === "stopping" || state === "starting";
     return this.update(box, (current) => {
       if (current.state === "releasing") return {};
-      if (state === "stopping") return { state, error: null, unrequestedStop: null, waitingOn: null };
-      if (state === "starting") return { state, error: null, timings: withoutStartSteps(current.timings), waitingOn: null };
-      if (moving) return { state, error: null, waitingOn: null };
-      if (state === "stopped") return { state, stoppedAt: this.#now(), waitingOn: null, ...stoppedWith };
-      if (!started) return { state, waitingOn: null };
+      if (state === "stopping") return { state, error: null, unrequestedStop: null, waitingOn: null, agentWaitingOn: null };
+      if (state === "starting") return { state, error: null, timings: withoutStartSteps(current.timings), waitingOn: null, agentWaitingOn: null };
+      if (moving) return { state, error: null, waitingOn: null, agentWaitingOn: null };
+      if (state === "stopped") return { state, stoppedAt: this.#now(), waitingOn: null, agentWaitingOn: null, ...stoppedWith };
+      if (!started) return { state, waitingOn: null, agentWaitingOn: null };
       const guest = changed && current.guest ? { guest: startedGuest(current.guest, changed) } : {};
       const gpu = startedGpu(changed);
       const size = gpu && current.size ? { size: { ...current.size, gpu } } : {};
-      return { state, timings: { ...withoutStartSteps(current.timings), ...started }, waitingOn: null, ...guest, ...size };
+      return { state, timings: { ...withoutStartSteps(current.timings), ...started }, waitingOn: null, agentWaitingOn: null, ...guest, ...size };
     });
   }
 
@@ -5095,27 +5181,41 @@ export class Boxes {
     };
     const idle = !!options.idle;
     const moving = idle || !!options.moving;
-    let power = options.power !== undefined ? options.power : await read();
+    let power: PowerState | null;
+    try {
+      power = options.power !== undefined ? options.power : await read();
+    } catch (error) {
+      if (backend.unavailableReason?.()) return box;
+      throw error;
+    }
     // A listing's power can be older than the box, which may have started or
     // stopped since, and a provider's listing can lag (Proxmox's by about
     // 10 s). Before such a reading changes the box, ask about the guest itself.
     if (options.power !== undefined) {
       const current = await this.#read(box.threadId, box.id);
-      if (current && Object.keys(observed(current, power, moving)).length) power = await read();
+      if (current && Object.keys(observed(current, power, moving, backend.goneReason)).length) power = await read();
     }
+    const guestDetails =
+      power !== null && backend.guestDetails
+        ? await backend.guestDetails(box.guest, options.signal).catch(() => null)
+        : null;
     let unrequested = false;
     let startedOutside = false;
     let cut = null as CutShort | null;
     const updated = await this.update(box, (current) => {
       if (current.restoring || (idle && this.#work.has(current.id))) return {};
-      const change = observed(current, power, moving);
+      const change = observed(current, power, moving, backend.goneReason);
       const cutShort = idle && change.state ? cutShortOf(current) : null;
       if (cutShort && change.state && cutShort.waitsOn.includes(change.state) && this.#askedLately(current, cutShort.asked)) return {};
       // A ready box stops through stop(), which moves it to stopping first: one that did not was not asked (#406).
       unrequested = current.state === "ready" && change.state === "stopped";
       startedOutside = current.state === "stopped" && change.state === "ready";
       cut = cutShort;
-      return change;
+      const detailsPatch =
+        guestDetails && current.guest && change.state !== "gone"
+          ? refreshedGuestPatch(current.guest, guestDetails)
+          : {};
+      return { ...change, ...detailsPatch };
     });
     if (cut && updated) {
       const finishing = this.#settledIdle(updated, cut);
@@ -5353,6 +5453,38 @@ export class Boxes {
     if (!transport) throw new BoxError("unsupported", `${PRODUCT} cannot run commands in box ${box.name}: its kind has no command transport.`);
     const result = await transport.run(accessFileRewrite(box.capabilities.os, env), { timeoutMs: 30_000, signal, maxOutputBytes: 4096 });
     if (result.exitCode !== 0) throw new BoxError("unreachable", `Writing the access file of box ${box.name} failed: ${result.stderr.trim() || `exit code ${result.exitCode}`}.`);
+    await this.#recordEnvFileStamp(box);
+  }
+
+  async clearEnvFileStamp(boxId: string): Promise<void> {
+    await this.#deps.kv.delete(envFileKey(boxId));
+  }
+
+  async #envFileCurrent(box: BoxRecord): Promise<boolean> {
+    return (await this.#deps.kv.get<string>(envFileKey(box.id))) === envFileStamp(box);
+  }
+
+  async #needsEnvFile(box: BoxRecord): Promise<boolean> {
+    return isEnrolledReadyBox(box) && !(await this.#envFileCurrent(box));
+  }
+
+  async #recordEnvFileStamp(box: BoxRecord): Promise<void> {
+    const stamp = envFileStamp(box);
+    const current = await this.find(box.id);
+    if (!current || envFileStamp(current) !== stamp) return;
+    await this.#deps.kv.set(envFileKey(box.id), stamp).catch((error) => this.#deps.logError("record the env file stamp", error));
+  }
+
+  async #refreshEnvFiles(signal?: AbortSignal): Promise<void> {
+    for (const box of await this.all()) {
+      signal?.throwIfAborted();
+      if (this.#work.has(box.id) || this.#deps.reach?.notAnswering(box.id) || !this.#deps.backends.get(box.backend) || !(await this.#needsEnvFile(box))) continue;
+      await this.#chain(box.id, async () => {
+        const current = await this.#read(box.threadId, box.id);
+        if (!current || this.#deps.reach?.notAnswering(current.id) || !(await this.#needsEnvFile(current))) return;
+        await this.writeAccess(current, signal);
+      }).catch((error) => this.#deps.logError("update the env file", error));
+    }
   }
 
   rejoining(boxId: string): Promise<void> | null {
@@ -5407,13 +5539,13 @@ export class Boxes {
       BB_BOX_ID: box.id,
       BB_BOX_NAME: box.name,
       BB_BOX_KIND: box.kind,
-      BB_THREAD_ID: box.threadId,
     };
+    const fallbacks = ownedByThread(box.threadId) ? { BB_THREAD_ID: box.threadId } : undefined;
     const hostId = box.enrol.hostId;
-    if (!hostId) return envScript(box.capabilities.os, variables);
+    if (!hostId) return envScript(box.capabilities.os, variables, undefined, fallbacks);
     variables.BB_HOST_ID = hostId;
     try {
-      return envScript(box.capabilities.os, variables, await this.access(box));
+      return envScript(box.capabilities.os, variables, await this.access(box), fallbacks);
     } catch (error) {
       this.#deps.logError("access", error);
       return undefined;
@@ -5631,6 +5763,9 @@ export class Boxes {
     }
 
     signal?.throwIfAborted();
+    await this.#refreshEnvFiles(signal);
+
+    signal?.throwIfAborted();
     const collected = await this.#collectDead(listed, signal);
 
     signal?.throwIfAborted();
@@ -5727,6 +5862,35 @@ export class Boxes {
     return (await this.#read(box.threadId, box.id)) ?? box;
   }
 
+  async noteGuestEnding(threadId: string, boxId: string, endsAt: number, why?: "limit" | "refused"): Promise<void> {
+    const tell = this.#deps.tell;
+    const found = await this.#read(threadId, boxId);
+    if (!found || !found.guest || !ownedByThread(found.threadId)) return;
+    if (found.state !== "ready" && found.state !== "stopped") return;
+    const backend = this.#deps.backends.get(found.backend);
+    const fresh = backend?.guestDetails ? await backend.guestDetails(found.guest).catch(() => null) : null;
+    const updated = await this.update(found, (current) => {
+      if (!current.guest || (current.state !== "ready" && current.state !== "stopped")) return {};
+      const details = fresh ?? { endsAt, ...(why ? { endsWhy: why } : {}) };
+      return refreshedGuestPatch(current.guest, {
+        ...details,
+        endsAt: details.endsAt ?? endsAt,
+        ...(details.endsWhy ?? why ? { endsWhy: details.endsWhy ?? why } : {}),
+      });
+    });
+    const box = updated ?? found;
+    if (!tell || box.endToldAt) return;
+    const now = this.#now();
+    const targetEnd = box.guest?.endsAt ?? endsAt;
+    if (targetEnd <= now) return;
+    try {
+      await tell(box.threadId, endingWords(box, targetEnd, now, box.guest?.endsWhy ?? why));
+      await this.update(box, () => ({ endToldAt: now }));
+    } catch (error) {
+      this.#deps.logError(`tell thread ${box.threadId} that box ${box.name} ends`, error);
+    }
+  }
+
   async #tellOfEnds(signal?: AbortSignal): Promise<void> {
     const tell = this.#deps.tell;
     if (!tell) return;
@@ -5738,7 +5902,7 @@ export class Boxes {
       if (box.state !== "ready" && box.state !== "stopped") continue;
       if (endsAt <= now || endsAt - now > END_NOTICE_MS) continue;
       try {
-        await tell(box.threadId, endingWords(box, endsAt, now));
+        await tell(box.threadId, endingWords(box, endsAt, now, box.guest?.endsWhy));
         await this.update(box, () => ({ endToldAt: now }));
       } catch (error) {
         this.#deps.logError(`tell thread ${box.threadId} that box ${box.name} ends`, error);

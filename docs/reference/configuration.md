@@ -82,7 +82,7 @@ Each kind's entry, by its ID. A kind with no entry has its defaults, in the [kin
 
 ## backends
 
-Each backend's entry, in the order acquire tries them. Its ID is its type, or `<type>:<name>` for another backend of the type. Docker and microsandbox take one backend per host; Namespace and boat.dev one per account, and 2 may share an account. Every other type takes one. A Namespace backend's name is at most 15 characters. A boat.dev backend's name is at most 13 characters. A backend keeps at most 20 warm boxes of a kind, and only of the kinds it keeps warm, as [Each backend's fields](#each-backends-fields) lists them; a count for another kind is kept but does nothing.
+Each backend's entry, in the order acquire tries them. Its ID is its type, or `<type>:<name>` for another backend of the type. Docker and microsandbox take one backend per host; Namespace, boat.dev and Provider plugin one per account, and 2 may share an account. Every other type takes one. A Namespace backend's name is at most 15 characters. A boat.dev backend's name is at most 13 characters. A Provider plugin backend's name is at most 14 characters. A backend keeps at most 20 warm boxes of a kind, and only of the kinds it keeps warm, as [Each backend's fields](#each-backends-fields) lists them; a count for another kind is kept but does nothing.
 
 | Key | Type | Default | What it is |
 | --- | --- | --- | --- |
@@ -144,6 +144,7 @@ The Monitor (066): machine status in BB's sidebar footer for BB's server, your m
 | [`hetzner`](#hetzner) | Hetzner Cloud | linux, linux-desktop-cpu, linux-desktop-wayland-cpu, linux-arm64, linux-arm64-desktop-cpu | none |
 | [`namespace`](#namespace) | Namespace | macos, macos-desktop, linux, linux-desktop-cpu, linux-desktop-wayland-cpu, ios (on shared iOS hosts only) | none |
 | [`boat`](#boat) | boat.dev | linux, linux-desktop-cpu, android | none |
+| [`plugin`](#plugin) | Provider plugin | linux, linux-arm64, macos, macos-desktop | none |
 
 ### proxmox-lxc
 
@@ -389,3 +390,14 @@ Setup: [docs/guide/boat.md](../../docs/guide/boat.md).
 | `most-boxes` | Most boxes | number | boxes | `2` | The most boat sandboxes BB Box runs at once, a template being built included. Each box is one sandbox, billed by the second while it runs: small, 2 cores and 4 GB, $0.018 an hour; default, 4 cores and 8 GB, $0.036 an hour; large, 8 cores and 16 GB, $0.072 an hour; xlarge, 16 cores and 32 GB, $0.200 an hour. A stopped box costs nothing. The free trial allows 2 at once. |
 | `android-sdk-licence` | Android SDK licence | boolean | boxes | `false` | Whether you accept the Android SDK's licence, which Android boxes on boat.dev need. Google's terms cover the SDK, the emulator and the system image that BB Box installs, as setup/android/pins.json pins them; read them with setup/android/accept-sdk-licence.sh, or at developer.android.com/studio/terms. Turning this on is your acceptance. While it is off, boat.dev offers no Android boxes. |
 | `lease-minutes` | Auto-stop (minutes) | number | advanced | `30` | How long a box runs on after BB Box last renewed it. BB Box renews each box it holds every few minutes, so a box stops this long after BB Box stops for good, and keeps its disk. From 10 to 120: the free trial allows at most 120. |
+
+### plugin
+
+Provider plugin: Machines supplied by another BB plugin through BB Box's provider plugin contract v1.
+
+Setup: [docs/guide/plugin-backends.md](../../docs/guide/plugin-backends.md).
+
+| Field | Label | Type | Group | Default | Description |
+| --- | --- | --- | --- | --- | --- |
+| `plugin-id` | Provider plugin | string | connection |  | The BB plugin ID that supplies machines to BB Box through provider plugin contract v1. |
+| `wait-limit-seconds` | Queue wait limit (seconds) | number | boxes | `600` | How long BB Box waits for a queued machine before cancelling the ticket and refusing the acquire. |

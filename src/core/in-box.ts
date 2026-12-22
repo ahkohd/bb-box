@@ -355,7 +355,7 @@ export function command(os: GuestOs, script: string, options: CommandOptions = {
       options.env === undefined
         ? ""
         : `New-Item -ItemType Directory -Force -Path (Split-Path $bbBoxEnv) | Out-Null; Set-Content -LiteralPath $bbBoxEnv -NoNewline -Value ${ps(options.env)}; `;
-    const env = "if (Test-Path -LiteralPath $bbBoxEnv) { . $bbBoxEnv }; ";
+    const env = "[Environment]::SetEnvironmentVariable('BB_THREAD_ID', $null); if (Test-Path -LiteralPath $bbBoxEnv) { . $bbBoxEnv }; ";
     const cd = options.cwd ? `Set-Location -LiteralPath ${ps(options.cwd)} -ErrorAction Stop; ` : "";
     if (options.session === "desktop") return `${write && file + write}${desktopScript(`${file}${env}${cd}${script}`, options.timeoutMs)}`;
     // A job's runner keeps the timeout itself, as it outlives this command (#414).
@@ -367,7 +367,7 @@ export function command(os: GuestOs, script: string, options: CommandOptions = {
     options.env === undefined
       ? ""
       : `(umask 077 && mkdir -p "$HOME/${posix.dirname(envFile(os))}" && printf '%s' ${sh(options.env)} > ${file}.$$ && mv -f ${file}.$$ ${file}) 2>/dev/null; `;
-  const env = `if [ -r ${file} ]; then . ${file}; fi; `;
+  const env = `unset BB_THREAD_ID; if [ -r ${file} ]; then . ${file}; fi; `;
   const cd = options.cwd ? `cd -- ${sh(options.cwd)} || exit 1; ` : "";
   if (os === "macos") {
     // Killing the local ssh leaves the command running in the box, as on Linux.
@@ -390,10 +390,14 @@ function windowsAccessFileCheck(digest: string): string {
   return `if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $HOME ${file})).Hash.ToLowerInvariant() -ne '${digest}') { exit 1 }`;
 }
 
+function unixAccessFileCheck(os: "linux" | "macos", digest: string): string {
+  const sum = os === "macos" ? "shasum -a 256" : "sha256sum";
+  return `[ "$(${sum} < "$HOME/${envFile(os)}" | cut -d' ' -f1)" = ${digest} ]`;
+}
+
 export function accessFileRewrite(os: GuestOs, env: string): string {
   const digest = createHash("sha256").update(env).digest("hex");
-
-  const check = os === "windows" ? windowsAccessFileCheck(digest) : `[ "$(sha256sum < "$HOME/${envFile(os)}" | cut -d' ' -f1)" = ${digest} ]`;
+  const check = os === "windows" ? windowsAccessFileCheck(digest) : unixAccessFileCheck(os, digest);
   return command(os, check, { env });
 }
 
@@ -514,23 +518,41 @@ unset -f bb_box_access
 `;
 }
 
+function validNames(record: Readonly<Record<string, string>> | undefined): string[] {
+  return Object.keys(record ?? {})
+    .filter((name) => NAME.test(name))
+    .sort();
+}
+
 /**
  * The file that sets `variables` for commands in the box, and takes the
  * thread's access. Names that are not valid shell names are left out. On Linux, package installs ask nothing, since nobody could
  * answer; a variable of the thread's own can say otherwise.
  */
-export function envScript(os: GuestOs, variables: Readonly<Record<string, string>>, access?: Access): string {
-  const names = Object.keys(variables)
-    .filter((name) => NAME.test(name))
-    .sort();
+export function envScript(
+  os: GuestOs,
+  variables: Readonly<Record<string, string>>,
+  access?: Access,
+  fallbacks?: Readonly<Record<string, string>>,
+): string {
+  const names = validNames(variables);
+  const explicit = new Set(names);
+  const fallbackNames = validNames(fallbacks).filter((name) => !explicit.has(name));
   if (os === "windows") {
-    const own = names.map((name) => `$env:${name} = ${ps(variables[name]!)}`).join("\r\n") + "\r\n";
-    return own + (access ? windowsAccessLoader(accessNames(access), access.parent) : "");
+    const lines = [
+      ...names.map((name) => `$env:${name} = ${ps(variables[name]!)}`),
+      ...fallbackNames.map((name) => `if (-not $env:${name}) { $env:${name} = ${ps(fallbacks![name]!)} }`),
+    ];
+    return `${lines.join("\r\n")}\r\n${access ? windowsAccessLoader(accessNames(access), access.parent) : ""}`;
   }
   const header = "# Written by bb-box: the thread's environment for commands in this box.\n";
   const defaults = os === "linux" ? "export DEBIAN_FRONTEND=noninteractive\n" : "";
+  const lines = [
+    ...names.map((name) => `export ${name}=${sh(variables[name]!)}`),
+    ...fallbackNames.map((name) => `if [ -z "\${${name}:-}" ]; then export ${name}=${sh(fallbacks![name]!)}; fi`),
+  ];
   const loader = !access ? "" : os === "macos" ? macAccessLoader(access) : accessLoader(access);
-  return header + defaults + names.map((name) => `export ${name}=${sh(variables[name]!)}`).join("\n") + "\n" + loader;
+  return header + defaults + lines.join("\n") + "\n" + loader;
 }
 
 /** Sources the env file, unless the shell's command loads it (#100). */
@@ -645,7 +667,12 @@ export function accessCheck(os: GuestOs, access: Access): string | null {
  */
 export function driverCommand(os: GuestOs, socket: string): string {
   const home = socket.startsWith("~/") ? socket.slice(2) : null;
-  return os === "windows"
-    ? `& cua-driver mcp --socket ${home === null ? ps(socket) : `(Join-Path $HOME ${ps(home)})`}`
-    : `exec cua-driver mcp --socket ${home === null ? sh(socket) : `"$HOME"/${sh(home)}`}`;
+  if (os === "windows") {
+    return `& cua-driver mcp --socket ${home === null ? ps(socket) : `(Join-Path $HOME ${ps(home)})`}`;
+  }
+  const target = home === null ? sh(socket) : `"$HOME"/${sh(home)}`;
+  if (os === "macos") {
+    return `cua=/usr/local/bin/cua-driver; [ -x "$cua" ] || cua=cua-driver; exec "$cua" mcp --socket ${target}`;
+  }
+  return `exec cua-driver mcp --socket ${target}`;
 }

@@ -358,7 +358,7 @@ export class Configuration {
       hosts.set(box.backend, counts);
     }
     const onProvider = removing.length && this.#deps.heldOnProvider ? await this.#deps.heldOnProvider(removing) : new Map();
-    return { backends, hosts, snapshots: this.#deps.snapshotsHeld?.() ?? new Map(), onProvider };
+    return { backends, hosts, snapshots: this.#deps.snapshotsHeld?.() ?? new Map(), onProvider, previousBackends: this.#document.backends };
   }
 
   #removedBy(document: ConfigDocument): string[] {

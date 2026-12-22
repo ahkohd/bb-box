@@ -22,6 +22,7 @@ export const GRANT_REPORTS_KEPT = 20;
 const BLOCK_WORDS: Readonly<Record<GrantBlock, string>> = {
   "sip-on": "System Integrity Protection is on",
   "unknown-database": `TCC's database has columns ${PRODUCT} does not know`,
+  "provider-disabled": "its provider does not allow writing macOS permission rows",
 };
 
 function reportFromJson(value: unknown): MacGrantReport | null {

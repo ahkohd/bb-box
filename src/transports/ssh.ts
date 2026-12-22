@@ -24,7 +24,7 @@
 import { spawn } from "node:child_process";
 import { startChild } from "./forker.ts";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, unlinkSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -52,11 +52,130 @@ export { quote } from "./process.ts";
 
 const SUM_TAIL_BYTES = 96;
 
+export const CERTIFICATE_ALGORITHMS =
+  "ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com";
+export const CA_SIGNATURE_ALGORITHMS =
+  "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256";
+export const MIN_CERTIFICATE_RENEWAL_LEAD_MS = 5 * 60_000;
+export const LOGIN_BACKOFF_INITIAL_MS = 60_000;
+export const LOGIN_BACKOFF_MAX_MS = 15 * 60_000;
+
+export type SshKeyType = "ssh-ed25519" | "ssh-rsa";
+
+const SSH_LOGIN_HOST = String.raw`(?:[^\s:/@]+|\[[0-9A-Fa-f:]+\]|[0-9A-Fa-f:]*:[0-9A-Fa-f:]+)`;
+const SSH_LOGIN_PREFIX = String.raw`(?:ssh: |[^\s:@/]+@${SSH_LOGIN_HOST}: |(?:[^\s:/@]+|\[[0-9A-Fa-f:]+\]): )`;
+const OPENSSH_LOGIN_REFUSED_LINE = new RegExp(
+  `^(?:debug\\d: |${SSH_LOGIN_PREFIX})?(?:Permission denied \\([^)\\r\\n]+\\)|Too many authentication failures|No more authentication methods to try)(?:[.\\s:]|$)`,
+  "m",
+);
+const OPENSSH_AUTH_FAILED_LINE = new RegExp(`^(?:${SSH_LOGIN_PREFIX})?Authentication failed\\.?$`, "m");
+
+export function isLoginRefused(stderr: string): boolean {
+  return OPENSSH_LOGIN_REFUSED_LINE.test(stderr) || OPENSSH_AUTH_FAILED_LINE.test(stderr);
+}
+
+function formatUtcTimestamp(ms: number): string {
+  return `${new Date(ms).toISOString().slice(0, 19).replace("T", " ")} UTC`;
+}
+
+export function loginBackoffHostKey(host: string, port: number): string {
+  return `${host}:${port}`;
+}
+
+function refusedHop(access: SshAccess, stderr: string): { readonly key: string; readonly host: string } {
+  for (let hop: SshAccess | undefined = access.jump; hop; hop = hop.jump) {
+    if (stderr.includes(`${hop.user}@${hop.host}`) || (stderr.includes(hop.host) && !stderr.includes(access.host))) {
+      return { key: loginBackoffHostKey(hop.host, hop.port), host: hop.host };
+    }
+  }
+  if (!stderr.trim() && access.jump) {
+    return { key: loginBackoffHostKey(access.jump.host, access.jump.port), host: access.jump.host };
+  }
+  return { key: loginBackoffHostKey(access.host, access.port), host: access.host };
+}
+
+export function refusedHostKey(access: SshAccess, stderr: string): string {
+  return refusedHop(access, stderr).key;
+}
+
+export class LoginBackoff {
+  readonly #now: () => number;
+  readonly #entries = new Map<string, { host: string; failures: number; at: number; until: number }>();
+
+  constructor(now: () => number = Date.now) {
+    this.#now = now;
+  }
+
+  check(access: SshAccess): { readonly host: string; readonly refusedAt: number; readonly until: number; readonly remainingMs: number } | null {
+    const now = this.#now();
+    if (access.backoffKey) {
+      const entry = this.#entries.get(access.backoffKey);
+      if (entry && entry.until > now) return { host: entry.host, refusedAt: entry.at, until: entry.until, remainingMs: entry.until - now };
+      return null;
+    }
+    for (let hop: SshAccess | undefined = access; hop; hop = hop.jump) {
+      const entry = this.#entries.get(loginBackoffHostKey(hop.host, hop.port));
+      if (entry && entry.until > now) return { host: hop.host, refusedAt: entry.at, until: entry.until, remainingMs: entry.until - now };
+    }
+    return null;
+  }
+
+  recordRefusal(access: SshAccess, stderr: string): number {
+    const hop = refusedHop(access, stderr);
+    const key = access.backoffKey ?? hop.key;
+    const prev = this.#entries.get(key);
+    const failures = (prev?.failures ?? 0) + 1;
+    const at = this.#now();
+    const waitMs = Math.min(LOGIN_BACKOFF_MAX_MS, LOGIN_BACKOFF_INITIAL_MS * 2 ** (failures - 1));
+    this.#entries.set(key, { host: hop.host, failures, at, until: at + waitMs });
+    return waitMs;
+  }
+
+  recordSuccess(access: SshAccess): void {
+    this.reset(access);
+  }
+
+  reset(access: SshAccess): void {
+    if (access.backoffKey) {
+      this.#entries.delete(access.backoffKey);
+      return;
+    }
+    for (let hop: SshAccess | undefined = access; hop; hop = hop.jump) {
+      this.#entries.delete(loginBackoffHostKey(hop.host, hop.port));
+    }
+  }
+}
+
+export function knownHostsTarget(host: string, port: number): string {
+  return port === 22 ? host : `[${host}]:${port}`;
+}
+
+export function knownHostsEntries(hop: {
+  readonly host: string;
+  readonly port: number;
+  readonly hostKeys?: readonly string[];
+  readonly hostAuthorities?: readonly string[];
+}): string[] {
+  const target = knownHostsTarget(hop.host, hop.port);
+  return [
+    ...(hop.hostKeys ?? []).map((key) => `${target} ${key}`),
+    ...(hop.hostAuthorities ?? []).map((ca) => `@cert-authority ${target} ${ca}`),
+  ];
+}
+
+export function certificateNeedsRenewal(issuedAt: number, until: number, now: number): boolean {
+  const life = until - issuedAt;
+  if (life <= 0) return true;
+  if (life <= MIN_CERTIFICATE_RENEWAL_LEAD_MS) return now >= until || now - issuedAt >= Math.max(1_000, life / 2);
+  return until - now <= Math.max(life / 3, MIN_CERTIFICATE_RENEWAL_LEAD_MS);
+}
+
 export interface SshOptions {
   /** Path to the private key file, mode 0600. */
   readonly keyPath: string;
   /** A known_hosts file with every pinned key, needed when an access has host keys. */
   readonly knownHostsPath?: string | null;
+  readonly certificatePath?: string | null;
   readonly binary?: string;
   /** A directory for shared connections' sockets. Without it, every command dials. */
   readonly shareDir?: string | null;
@@ -64,6 +183,9 @@ export interface SshOptions {
   readonly shareIdleMs?: number;
   /** After a command's connection is lost, how long the box has to answer again before it counts as unreachable. */
   readonly lostWaitMs?: number;
+  readonly loginBackoff?: LoginBackoff;
+  readonly countAnyLoginFailure?: boolean;
+  readonly onConnected?: (access: SshAccess) => void;
 }
 
 const SHARE_IDLE_MS = 120_000;
@@ -119,10 +241,6 @@ function route(access: SshAccess): string {
   return access.jump ? `${self} via ${route(access.jump)}` : self;
 }
 
-function pinned(access: SshAccess): boolean {
-  return access.hostKeys.length > 0 || (access.jump ? pinned(access.jump) : false);
-}
-
 export class Ssh {
   readonly #options: SshOptions;
   readonly #shared = new Map<string, Shared>();
@@ -145,30 +263,53 @@ export class Ssh {
 
   /** Options for every dial to `access`, including the jump host. */
   options(access: SshAccess): string[] {
-    const known = this.#options.knownHostsPath;
-    if (pinned(access) && !known) throw new SshError(`${access.host} has pinned host keys but no known_hosts file was given.`);
-    const hostKeys = access.hostKeys.length
-      ? ["-o", "StrictHostKeyChecking=yes", "-o", `UserKnownHostsFile=${known}`]
-      : ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"];
-    // ProxyJump would drop -i and these options for the jump host, so the
-    // jump is spelled out. ssh expands % in it, so only our own %h:%p is left
-    // bare; a nested jump's is escaped for the next ssh to expand.
-    const jump = access.jump
+    const known = access.knownHostsPath ?? this.#options.knownHostsPath;
+    const hasHostAuthorities = (access.hostAuthorities?.length ?? 0) > 0;
+    const checking = access.hostKeyChecking ?? (access.hostKeys.length > 0 || hasHostAuthorities ? "yes" : "no");
+    if ((checking === "yes" || checking === "accept-new") && !known) {
+      throw new SshError(`${access.host} has pinned host keys but no known_hosts file was given.`);
+    }
+    const hostKeys =
+      checking === "no"
+        ? ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]
+        : ["-o", `StrictHostKeyChecking=${checking}`, "-o", `UserKnownHostsFile=${known}`];
+    const certPath = access.certificatePath ?? this.#options.certificatePath ?? null;
+    const certOptions = certPath ? ["-o", `CertificateFile=${certPath}`, "-o", `PubkeyAcceptedAlgorithms=+${CERTIFICATE_ALGORITHMS}`] : [];
+    const authOptions = access.publicKeyOnly ? ["-o", "IdentityAgent=none", "-o", "PreferredAuthentications=publickey"] : [];
+    const hostCaOptions = hasHostAuthorities
+      ? ["-o", `HostKeyAlgorithms=+${CERTIFICATE_ALGORITHMS}`, "-o", `CASignatureAlgorithms=+${CA_SIGNATURE_ALGORITHMS}`]
+      : [];
+    const connectTimeout = access.connectTimeoutSeconds ?? 2;
+    const jumpAccess = access.jump
+      ? {
+          ...access.jump,
+          ...(certPath && !access.jump.certificatePath ? { certificatePath: certPath } : {}),
+          ...(access.publicKeyOnly && access.jump.publicKeyOnly === undefined ? { publicKeyOnly: true } : {}),
+          ...(access.connectTimeoutSeconds !== undefined && access.jump.connectTimeoutSeconds === undefined
+            ? { connectTimeoutSeconds: access.connectTimeoutSeconds }
+            : {}),
+        }
+      : undefined;
+    const forwardTarget = access.host.includes(":") && !access.host.startsWith("[") ? "[%h]:%p" : "%h:%p";
+    const jump = jumpAccess
       ? [
           "-o",
-          `ProxyCommand=${[this.binary, ...this.options(access.jump), "-W", "%h:%p", `${access.jump.user}@${access.jump.host}`]
-            .map((part) => (part === "%h:%p" ? part : quote(part.replaceAll("%", "%%"))))
+          `ProxyCommand=${[this.binary, ...this.options(jumpAccess), "-W", forwardTarget, `${jumpAccess.user}@${jumpAccess.host}`]
+            .map((part) => (part === forwardTarget ? part : quote(part.replaceAll("%", "%%"))))
             .join(" ")}`,
         ]
       : [];
     return [
       "-p", String(access.port),
       "-i", this.#options.keyPath,
+      ...certOptions,
       "-o", "IdentitiesOnly=yes",
+      ...authOptions,
       "-o", "BatchMode=yes",
-      "-o", "ConnectTimeout=2",
+      "-o", `ConnectTimeout=${connectTimeout}`,
       "-o", "ConnectionAttempts=1",
       ...hostKeys,
+      ...hostCaOptions,
       "-o", "GlobalKnownHostsFile=/dev/null",
       "-o", "LogLevel=ERROR",
       "-o", "ServerAliveInterval=5",
@@ -184,6 +325,43 @@ export class Ssh {
 
   get #idleMs(): number {
     return this.#options.shareIdleMs ?? SHARE_IDLE_MS;
+  }
+
+  isLoginBackedOff(access: SshAccess): boolean {
+    return this.#options.loginBackoff?.check(access) != null;
+  }
+
+  loginBackoffError(access: SshAccess): SshError | null {
+    const blocked = this.#options.loginBackoff?.check(access);
+    if (!blocked) return null;
+    return new SshError(`Login to ${blocked.host} was refused at ${formatUtcTimestamp(blocked.refusedAt)}. BB Box makes no login to it before ${formatUtcTimestamp(blocked.until)}.`);
+  }
+
+  #throwIfLoginBackedOff(access: SshAccess): void {
+    const error = this.loginBackoffError(access);
+    if (error) throw error;
+  }
+
+  #shouldRecordLoginFailure(exitCode: number | null, stderr: string, preSession: boolean): boolean {
+    if (exitCode !== 255) return false;
+    return isLoginRefused(stderr) || (preSession && this.#options.countAnyLoginFailure === true);
+  }
+
+  #recordDirectResult(access: SshAccess, exitCode: number | null, stderr: string, preSession = false): void {
+    if (exitCode === 0) {
+      this.#options.loginBackoff?.recordSuccess(access);
+      this.#options.onConnected?.(access);
+      return;
+    }
+    if (this.#shouldRecordLoginFailure(exitCode, stderr, preSession)) {
+      this.#options.loginBackoff?.recordRefusal(access, stderr);
+    }
+  }
+
+  #recordDirectError(access: SshAccess, error: unknown): void {
+    const backoff = this.#options.loginBackoff;
+    if (!backoff || !(error instanceof SshError)) return;
+    if (isLoginRefused(error.message)) backoff.recordRefusal(access, error.message);
   }
 
   /** A place on the box's shared connection, opening it first. Null dials alone. */
@@ -202,7 +380,8 @@ export class Ssh {
       shared = undefined;
     }
     if (!shared) {
-      shared = this.#open(options, target, route(access), join(dir, `${key}-${++this.#count}`));
+      if (this.isLoginBackedOff(access)) return null;
+      shared = this.#open(access, options, target, route(access), join(dir, `${key}-${++this.#count}`));
       this.#shared.set(key, shared);
     }
     if (shared.users >= SHARE_MAX_SESSIONS) return null;
@@ -236,10 +415,11 @@ export class Ssh {
     });
   }
 
-  /** Starts a shared connection, which ssh keeps in the background once it is up. */
-  #open(options: readonly string[], target: string, box: string, path: string): Shared {
+  #open(access: SshAccess, options: readonly string[], target: string, box: string, path: string): Shared {
     const persist = `${Math.ceil(this.#idleMs / 1000)}s`;
     const argv = [...options, "-o", "ControlMaster=yes", "-o", `ControlPath=${path}`, "-o", `ControlPersist=${persist}`, "-N", target];
+    const backoff = this.#options.loginBackoff;
+    const errPath = backoff ? `${path}.err` : null;
     const shared: Shared = {
       path,
       target,
@@ -248,17 +428,57 @@ export class Ssh {
       users: 0,
       since: Date.now(),
       opened: new Promise<boolean>((resolve) => {
-        // The master stays in the background with no pipe of the helper's held open.
-        const child = startChild(this.binary, argv, { stdio: "ignore", site: "ssh master open" });
+        let fd: number | null = null;
+        if (errPath) {
+          try {
+            fd = openSync(errPath, "w", 0o600);
+          } catch {
+            fd = null;
+          }
+        }
+        const child =
+          fd !== null
+            ? spawn(this.binary, argv, { stdio: ["ignore", "ignore", fd] })
+            : startChild(this.binary, argv, { stdio: "ignore", site: "ssh master open" });
+        if (fd !== null) {
+          try {
+            closeSync(fd);
+          } catch {
+            fd = null;
+          }
+        }
         const timer = setTimeout(() => child.kill("SIGKILL"), SHARE_START_TIMEOUT_MS);
-        const settle = (open: boolean) => {
+        const settle = (open: boolean, exitCode: number | null = null) => {
           clearTimeout(timer);
+          if (backoff) {
+            let stderr = "";
+            if (errPath) {
+              try {
+                stderr = readFileSync(errPath, "utf8");
+              } catch {
+                stderr = "";
+              }
+              try {
+                unlinkSync(errPath);
+              } catch {
+                stderr = stderr;
+              }
+            }
+            if (open) {
+              backoff.recordSuccess(access);
+              this.#options.onConnected?.(access);
+            } else if (this.#shouldRecordLoginFailure(exitCode, stderr, true)) {
+              backoff.recordRefusal(access, stderr);
+            }
+          } else if (open) {
+            this.#options.onConnected?.(access);
+          }
           if (shared.state === "opening") shared.state = open ? "open" : "failed";
           shared.since = Date.now();
           resolve(open);
         };
-        child.on("error", () => settle(false));
-        child.on("exit", (code) => settle(code === 0));
+        child.on("error", () => settle(false, null));
+        child.on("exit", (code) => settle(code === 0, code));
       }),
     };
     return shared;
@@ -293,6 +513,14 @@ export class Ssh {
     });
   }
 
+  retire(access: SshAccess): void {
+    const box = route(access);
+    for (const [key, shared] of this.#shared) {
+      if (shared.route !== box) continue;
+      this.#retire(key, shared);
+    }
+  }
+
   /** Closes the box's shared connections, retired ones too, as before it stops or goes. */
   async forget(access: SshAccess): Promise<void> {
     const box = route(access);
@@ -323,15 +551,17 @@ export class Ssh {
   async #leased<T>(
     access: SshAccess,
     options: { timeoutMs?: number; signal?: AbortSignal },
-    task: (share: readonly string[]) => Promise<T>,
+    task: (share: readonly string[], direct: boolean) => Promise<T>,
     failed: (result: T) => boolean,
   ): Promise<T> {
     const lease = await this.#lease(access, options.timeoutMs, options.signal);
+    if (!lease) this.#throwIfLoginBackedOff(access);
     try {
-      const result = await task(lease?.args ?? []);
+      const result = await task(lease?.args ?? [], lease === null);
       lease?.done(failed(result));
       return result;
     } catch (error) {
+      if (!lease) this.#recordDirectError(access, error);
       lease?.done(error instanceof SshError && /: (exit 255\b|timed out\.)/.test(error.message));
       throw error;
     }
@@ -343,6 +573,7 @@ export class Ssh {
    */
   async terminal(access: SshAccess, size: TerminalSize, signal?: AbortSignal): Promise<Terminal> {
     const lease = await this.#lease(access, undefined, signal);
+    if (!lease) this.#throwIfLoginBackedOff(access);
     let terminal: Terminal;
     try {
       terminal = await openTerminal([this.binary, ...this.options(access), ...(lease?.args ?? []), "-tt", `${access.user}@${access.host}`], size, signal);
@@ -372,13 +603,24 @@ export class Ssh {
   /** A route to `port` inside the box, carried by `ssh -W`. */
   /** A route to what a command on the host serves on its stdin and stdout, such as a unix socket through `nc -U`. */
   commandRoute(access: SshAccess, command: string): Route {
-    return { type: "command", argv: [this.binary, ...this.args(access, command)] };
+    this.#throwIfLoginBackedOff(access);
+    const onExit =
+      this.#options.loginBackoff || this.#options.onConnected
+        ? (code: number | null, stderr: string) => this.#recordDirectResult(access, code, stderr, true)
+        : undefined;
+    return { type: "command", argv: [this.binary, ...this.args(access, command)], ...(onExit ? { onExit } : {}) };
   }
 
   route(access: SshAccess, port: number): Route {
+    this.#throwIfLoginBackedOff(access);
+    const onExit =
+      this.#options.loginBackoff || this.#options.onConnected
+        ? (code: number | null, stderr: string) => this.#recordDirectResult(access, code, stderr, true)
+        : undefined;
     return {
       type: "command",
       argv: [this.binary, ...this.options(access), "-o", "ExitOnForwardFailure=yes", "-W", `127.0.0.1:${port}`, `${access.user}@${access.host}`],
+      ...(onExit ? { onExit } : {}),
     };
   }
 
@@ -393,16 +635,30 @@ export class Ssh {
 
   /** Runs `remoteCommand` with its stdin and stdout as the channel, over `ssh -T`, and in PowerShell on Windows, as run does. */
   async spawn(access: SshAccess, remoteCommand: string, signal?: AbortSignal, os?: GuestOs): Promise<ByteChannel> {
+    this.#throwIfLoginBackedOff(access);
     const command = os === "windows" ? await this.#powershell(access, remoteCommand, { signal }) : remoteCommand;
     if (typeof command !== "string") throw new SshError(`The command could not start: ${command.stderr.trim() || `exit ${command.exitCode}`}`);
-    return openRoute({ type: "command", argv: [this.binary, ...this.args(access, command)] }, signal);
+    const onExit =
+      this.#options.loginBackoff || this.#options.onConnected
+        ? (code: number | null, stderr: string) => this.#recordDirectResult(access, code, stderr, true)
+        : undefined;
+    return openRoute({ type: "command", argv: [this.binary, ...this.args(access, command)], ...(onExit ? { onExit } : {}) }, signal);
   }
 
   /** Runs `remoteCommand` in the box user's shell. It returns when that shell exits, even if it left something running. */
   async run(access: SshAccess, remoteCommand: string, options: RunOptions = {}, os?: GuestOs): Promise<RunResult> {
     const command = os === "windows" ? await this.#powershell(access, remoteCommand, options) : remoteCommand;
     if (typeof command !== "string") return command;
-    return this.#leased(access, options, (share) => this.#line(access, os, share).run(command, options), lost);
+    return this.#leased(
+      access,
+      options,
+      async (share, direct) => {
+        const result = await this.#line(access, os, share).run(command, options);
+        if (direct) this.#recordDirectResult(access, result.exitCode, result.stderr);
+        return result;
+      },
+      lost,
+    );
   }
 
   /** Runs `remoteCommand` and passes its output on as it arrives. */
@@ -412,7 +668,26 @@ export class Ssh {
       if (command.stderr) options.onOutput(Buffer.from(command.stderr), "stderr");
       return { exitCode: command.exitCode, timedOut: command.timedOut };
     }
-    return this.#leased(access, options, (share) => this.#line(access, os, share).stream(command, options), lost);
+    return this.#leased(
+      access,
+      options,
+      async (share, direct) => {
+        let stderrSample = "";
+        const wrappedOptions: StreamOptions = direct && this.#options.loginBackoff
+          ? {
+              ...options,
+              onOutput: (chunk, from) => {
+                if (from === "stderr" && stderrSample.length < 2048) stderrSample += Buffer.from(chunk).toString("utf8");
+                options.onOutput(chunk, from);
+              },
+            }
+          : options;
+        const result = await this.#line(access, os, share).stream(command, wrappedOptions);
+        if (direct) this.#recordDirectResult(access, result.exitCode, stderrSample);
+        return result;
+      },
+      lost,
+    );
   }
 
   /**
@@ -432,13 +707,30 @@ export class Ssh {
   /** Writes `data` to `path` in the box, creating parent directories. On Windows, `mode` does not apply. */
   async writeFile(access: SshAccess, path: string, data: Uint8Array, options: { mode?: string; timeoutMs?: number; signal?: AbortSignal } = {}, os?: GuestOs): Promise<void> {
     const script = os === "windows" ? await this.#fileScript(access, writeFileScript(path), `write ${path}`, options) : undefined;
-    return this.#leased(access, options, (share) => this.#line(access, os, share).writeFile(path, data, { ...options, script }), () => false);
+    return this.#leased(
+      access,
+      options,
+      async (share, direct) => {
+        await this.#line(access, os, share).writeFile(path, data, { ...options, script });
+        if (direct) this.#recordDirectResult(access, 0, "");
+      },
+      () => false,
+    );
   }
 
   /** Reads `path` from the box. Fails when it is larger than `maxBytes`. */
   async readFile(access: SshAccess, path: string, options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal }, os?: GuestOs): Promise<Buffer> {
     const script = os === "windows" ? await this.#fileScript(access, readFileScript(path), `read ${path}`, options) : undefined;
-    return this.#leased(access, options, (share) => this.#line(access, os, share).readFile(path, { ...options, script }), () => false);
+    return this.#leased(
+      access,
+      options,
+      async (share, direct) => {
+        const bytes = await this.#line(access, os, share).readFile(path, { ...options, script });
+        if (direct) this.#recordDirectResult(access, 0, "");
+        return bytes;
+      },
+      () => false,
+    );
   }
 
   async writeFileSummed(access: SshAccess, path: string, data: Uint8Array, options: { timeoutMs?: number; signal?: AbortSignal } = {}, os?: GuestOs): Promise<FileSize | null> {
@@ -468,9 +760,11 @@ export class Ssh {
     return command;
   }
 
-  /** True when SSH answers and the shell runs. */
-  probe(access: SshAccess, signal?: AbortSignal, os?: GuestOs): Promise<boolean> {
-    return this.#line(access, os).probe(signal);
+  async probe(access: SshAccess, signal?: AbortSignal, os?: GuestOs): Promise<boolean> {
+    if (this.isLoginBackedOff(access)) return false;
+    const result = await this.#line(access, os).run(PROBE, { timeoutMs: 5_000, signal });
+    this.#recordDirectResult(access, result.exitCode, result.stderr, true);
+    return result.exitCode === 0;
   }
 
   /**
@@ -479,7 +773,13 @@ export class Ssh {
    * commands skip theirs. Without one, it dials afresh as a probe does.
    */
   async answers(access: SshAccess, signal?: AbortSignal, os?: GuestOs): Promise<boolean> {
-    return (await this.run(access, PROBE, { timeoutMs: 5_000, signal }, os)).exitCode === 0;
+    if (this.isLoginBackedOff(access)) return false;
+    try {
+      return (await this.run(access, PROBE, { timeoutMs: 5_000, signal }, os)).exitCode === 0;
+    } catch (error) {
+      if (error instanceof SshError && this.isLoginBackedOff(access)) return false;
+      throw error;
+    }
   }
 }
 
@@ -492,34 +792,123 @@ function lost(result: { exitCode: number | null; timedOut: boolean }): boolean {
   return result.exitCode === 255 || result.timedOut;
 }
 
-/** A box's CommandTransport over SSH. File copies use POSIX tools, and PowerShell on Windows. */
+export type SshAccessResolver = (signal?: AbortSignal) => Promise<SshAccess>;
+
+export interface RenewedSshAccess {
+  readonly access: SshAccess;
+  readonly issuedAt: number;
+  readonly until: number | null;
+}
+
+export class RenewingSshAccess {
+  #current: RenewedSshAccess;
+  readonly #renew: (signal?: AbortSignal) => Promise<RenewedSshAccess>;
+  readonly #now: () => number;
+  readonly #onError: ((error: unknown) => void) | undefined;
+  readonly #onReplace: ((previous: SshAccess, next: SshAccess) => Promise<void>) | undefined;
+  readonly #shouldRenew: (() => boolean) | undefined;
+  #inflight: Promise<SshAccess> | null = null;
+
+  constructor(options: {
+    readonly initial: RenewedSshAccess;
+    readonly renew: (signal?: AbortSignal) => Promise<RenewedSshAccess>;
+    readonly now?: () => number;
+    readonly onError?: (error: unknown) => void;
+    readonly onReplace?: (previous: SshAccess, next: SshAccess) => Promise<void>;
+    readonly shouldRenew?: () => boolean;
+  }) {
+    this.#current = options.initial;
+    this.#renew = options.renew;
+    this.#now = options.now ?? Date.now;
+    this.#onError = options.onError;
+    this.#onReplace = options.onReplace;
+    this.#shouldRenew = options.shouldRenew;
+  }
+
+  get current(): SshAccess {
+    return this.#current.access;
+  }
+
+  get until(): number | null {
+    return this.#current.until;
+  }
+
+  needsRenewal(): boolean {
+    if (this.#shouldRenew && !this.#shouldRenew()) return false;
+    return this.#current.until !== null && certificateNeedsRenewal(this.#current.issuedAt, this.#current.until, this.#now());
+  }
+
+  update(next: RenewedSshAccess): void {
+    this.#current = next;
+  }
+
+  async resolve(signal?: AbortSignal): Promise<SshAccess> {
+    if (!this.needsRenewal()) return this.#current.access;
+    if (!this.#inflight) {
+      const previous = this.#current.access;
+      const run = this.#renew(signal)
+        .then(async (next) => {
+          this.#current = next;
+          if (this.#onReplace) await this.#onReplace(previous, next.access);
+          return next.access;
+        })
+        .catch((error: unknown) => {
+          if (this.#current.until !== null && this.#now() < this.#current.until) {
+            this.#onError?.(error);
+            return this.#current.access;
+          }
+          throw error;
+        })
+        .finally(() => {
+          if (this.#inflight === run) this.#inflight = null;
+        });
+      this.#inflight = run;
+    }
+    return this.#inflight;
+  }
+}
+
 export class SshTransport implements CommandTransport {
   readonly #ssh: Ssh;
-  readonly #access: SshAccess;
+  readonly #access: SshAccess | SshAccessResolver;
   readonly #os: GuestOs;
+  #lastHost: string;
 
-  constructor(ssh: Ssh, access: SshAccess, os: GuestOs) {
+  constructor(ssh: Ssh, access: SshAccess | SshAccessResolver, os: GuestOs) {
     this.#ssh = ssh;
     this.#access = access;
     this.#os = os;
+    this.#lastHost = typeof access === "function" ? "ssh" : access.host;
   }
 
-  probe(signal?: AbortSignal): Promise<boolean> {
-    return this.#ssh.probe(this.#access, signal, this.#os);
+  async #resolve(signal?: AbortSignal): Promise<SshAccess> {
+    const resolved = typeof this.#access === "function" ? await this.#access(signal) : this.#access;
+    this.#lastHost = resolved.host;
+    return resolved;
   }
 
-  /** True when the box answers on its shared connection, which this opens. */
-  answers(signal?: AbortSignal): Promise<boolean> {
-    return this.#ssh.answers(this.#access, signal, this.#os);
+  async probe(signal?: AbortSignal): Promise<boolean> {
+    return this.#ssh.probe(await this.#resolve(signal), signal, this.#os);
+  }
+
+  async answers(signal?: AbortSignal): Promise<boolean> {
+    return this.#ssh.answers(await this.#resolve(signal), signal, this.#os);
   }
 
   #unreachable(): TransportError {
-    return new TransportError("unreachable", `The box at ${this.#access.host} did not answer on SSH.`);
+    return new TransportError("unreachable", `The box at ${this.#lastHost} did not answer on SSH.`);
   }
 
-  /** Exit 255 is also SSH's own failure, so it is checked with a probe. */
-  async #reachable(exitCode: number | null, signal?: AbortSignal): Promise<void> {
-    if (exitCode === 255 && !(await this.#answersAgain(signal))) throw this.#unreachable();
+  async #reachable(exitCode: number | null, signal?: AbortSignal, access?: SshAccess): Promise<void> {
+    if (exitCode !== 255) return;
+    const current = access ?? (await this.#resolve(signal));
+    const backoff = this.#ssh.loginBackoffError(current);
+    if (backoff) throw new TransportError("unreachable", backoff.message);
+    if (!(await this.#answersAgain(signal))) {
+      const afterProbe = this.#ssh.loginBackoffError(current);
+      if (afterProbe) throw new TransportError("unreachable", afterProbe.message);
+      throw this.#unreachable();
+    }
   }
 
   /**
@@ -530,7 +919,10 @@ export class SshTransport implements CommandTransport {
   async #answersAgain(signal?: AbortSignal): Promise<boolean> {
     const until = Date.now() + this.#ssh.lostWaitMs;
     for (;;) {
-      if (await this.probe(signal)) return true;
+      const current = await this.#resolve(signal);
+      if (this.#ssh.isLoginBackedOff(current)) return false;
+      if (await this.#ssh.probe(current, signal, this.#os)) return true;
+      if (this.#ssh.isLoginBackedOff(current)) return false;
       const left = until - Date.now();
       if (left <= 0 || signal?.aborted) return false;
       await new Promise<void>((resolve) => {
@@ -546,20 +938,32 @@ export class SshTransport implements CommandTransport {
   }
 
   async run(script: string, options: RunOptions = {}): Promise<RunResult> {
-    const result = await this.#ssh.run(this.#access, script, options, this.#os);
-    await this.#reachable(result.exitCode, options.signal);
-    return result;
+    const access = await this.#resolve(options.signal);
+    try {
+      const result = await this.#ssh.run(access, script, options, this.#os);
+      await this.#reachable(result.exitCode, options.signal, access);
+      return result;
+    } catch (error) {
+      if (error instanceof SshError && this.#ssh.isLoginBackedOff(access)) throw new TransportError("unreachable", error.message);
+      throw error;
+    }
   }
 
   async stream(script: string, options: StreamOptions): Promise<{ exitCode: number | null; timedOut: boolean }> {
-    const result = await this.#ssh.stream(this.#access, script, options, this.#os);
-    await this.#reachable(result.exitCode, options.signal);
-    return result;
+    const access = await this.#resolve(options.signal);
+    try {
+      const result = await this.#ssh.stream(access, script, options, this.#os);
+      await this.#reachable(result.exitCode, options.signal, access);
+      return result;
+    } catch (error) {
+      if (error instanceof SshError && this.#ssh.isLoginBackedOff(access)) throw new TransportError("unreachable", error.message);
+      throw error;
+    }
   }
 
   async writeFile(path: string, data: Uint8Array, options: { mode?: string; signal?: AbortSignal } = {}): Promise<void> {
     try {
-      await this.#ssh.writeFile(this.#access, path, data, options, this.#os);
+      await this.#ssh.writeFile(await this.#resolve(options.signal), path, data, options, this.#os);
     } catch (error) {
       if (error instanceof SshError && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
       throw error;
@@ -568,7 +972,7 @@ export class SshTransport implements CommandTransport {
 
   async readFile(path: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<Uint8Array> {
     try {
-      return await this.#ssh.readFile(this.#access, path, options, this.#os);
+      return await this.#ssh.readFile(await this.#resolve(options.signal), path, options, this.#os);
     } catch (error) {
       if (error instanceof SshError && !/larger than/.test(error.message) && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
       throw error;
@@ -577,7 +981,7 @@ export class SshTransport implements CommandTransport {
 
   async writeFileSummed(path: string, data: Uint8Array, options: { signal?: AbortSignal } = {}): Promise<FileSize | null> {
     try {
-      return await this.#ssh.writeFileSummed(this.#access, path, data, options, this.#os);
+      return await this.#ssh.writeFileSummed(await this.#resolve(options.signal), path, data, options, this.#os);
     } catch (error) {
       if (error instanceof SshError && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
       throw error;
@@ -586,24 +990,23 @@ export class SshTransport implements CommandTransport {
 
   async readFileSummed(path: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<{ readonly data: Uint8Array; readonly sum: FileSize } | null> {
     try {
-      return await this.#ssh.readFileSummed(this.#access, path, options, this.#os);
+      return await this.#ssh.readFileSummed(await this.#resolve(options.signal), path, options, this.#os);
     } catch (error) {
       if (error instanceof SshError && !/larger than/.test(error.message) && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
       throw error;
     }
   }
 
-  async route(port: number): Promise<Route> {
-    return this.#ssh.route(this.#access, port);
+  async route(port: number, signal?: AbortSignal): Promise<Route> {
+    return this.#ssh.route(await this.#resolve(signal), port);
   }
 
-  spawn(script: string, signal?: AbortSignal): Promise<ByteChannel> {
-    return this.#ssh.spawn(this.#access, script, signal, this.#os);
+  async spawn(script: string, signal?: AbortSignal): Promise<ByteChannel> {
+    return this.#ssh.spawn(await this.#resolve(signal), script, signal, this.#os);
   }
 
-  /** The box user's login shell over `ssh -tt`, on a PTY here. ssh passes TERM and the size on. */
-  terminal(size: TerminalSize, signal?: AbortSignal): Promise<Terminal> {
-    return this.#ssh.terminal(this.#access, size, signal);
+  async terminal(size: TerminalSize, signal?: AbortSignal): Promise<Terminal> {
+    return this.#ssh.terminal(await this.#resolve(signal), size, signal);
   }
 }
 
@@ -631,7 +1034,15 @@ export class KeyFile {
     return path;
   }
 
-  /** Writes known_hosts lines for pinned host keys, and returns the file's path. */
+  async keyPath(name: string, privateKey: string): Promise<string> {
+    this.#refuseOnceDisposed();
+    const key = privateKey.replace(/\r\n/g, "\n").trim() + "\n";
+    if (!this.#dir) this.#dir = await makeTempFolder("bb-box-ssh-");
+    const path = join(this.#dir, `id-${name}`);
+    await writeFile(path, key, { mode: 0o600 });
+    return path;
+  }
+
   async knownHosts(lines: readonly string[]): Promise<string> {
     this.#refuseOnceDisposed();
     const text = lines.map((line) => line.trim()).filter(Boolean).join("\n") + "\n";
@@ -639,6 +1050,32 @@ export class KeyFile {
     const path = join(this.#dir, `known_hosts-${createHash("sha256").update(text).digest("hex").slice(0, 16)}`);
     await writeFile(path, text, { mode: 0o600 });
     return path;
+  }
+
+  async namedKnownHosts(name: string, initialLines: readonly string[] = []): Promise<string> {
+    this.#refuseOnceDisposed();
+    if (!this.#dir) this.#dir = await makeTempFolder("bb-box-ssh-");
+    const path = join(this.#dir, `known_hosts-${name}`);
+    if (!existsSync(path)) {
+      const text = initialLines.map((line) => line.trim()).filter(Boolean).join("\n");
+      await writeFile(path, text ? `${text}\n` : "", { mode: 0o600 });
+    }
+    return path;
+  }
+
+  async certificate(certificateLine: string): Promise<string> {
+    this.#refuseOnceDisposed();
+    const text = certificateLine.trim() + "\n";
+    if (!this.#dir) this.#dir = await makeTempFolder("bb-box-ssh-");
+    const path = join(this.#dir, `cert-${createHash("sha256").update(text).digest("hex").slice(0, 16)}-cert.pub`);
+    await writeFile(path, text, { mode: 0o600 });
+    return path;
+  }
+
+  async remove(path: string | null | undefined): Promise<void> {
+    if (!path || !this.#dir) return;
+    if (!path.startsWith(`${this.#dir}/`)) return;
+    await rm(path, { force: true }).catch(() => undefined);
   }
 
   /** A directory for shared connections' sockets. A socket's path must fit in about 100 bytes, so it is short. */
@@ -655,13 +1092,13 @@ export class KeyFile {
   }
 }
 
-/** A new ed25519 key pair, made with ssh-keygen. */
-export async function generateKeyPair(binary = "ssh-keygen"): Promise<{ privateKey: string; publicKey: string }> {
+export async function generateKeyPair(binary = "ssh-keygen", keyType: SshKeyType = "ssh-ed25519"): Promise<{ privateKey: string; publicKey: string }> {
   const dir = await mkdtemp(join(tmpdir(), "bb-box-keygen-"));
   try {
     const path = join(dir, "id");
+    const typeArgs = keyType === "ssh-rsa" ? ["-t", "rsa", "-b", "3072"] : ["-t", "ed25519"];
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(binary, ["-q", "-t", "ed25519", "-N", "", "-C", "bb-box", "-f", path], { stdio: "ignore" });
+      const child = spawn(binary, ["-q", ...typeArgs, "-N", "", "-C", "bb-box", "-f", path], { stdio: "ignore" });
       child.on("error", reject);
       child.on("close", (code) => (code === 0 ? resolve() : reject(new SshError(`ssh-keygen exited with ${code}.`))));
     });

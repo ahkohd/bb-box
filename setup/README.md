@@ -17,6 +17,7 @@ A backend is where boxes come from. You can turn on several, and a new box goes 
 | Hetzner Cloud | Linux boxes and CPU desktops, on x86 or arm64, with no machine of your own: BB Box rents Docker hosts by the hour as boxes need them, deletes them when idle, and keeps to a monthly limit | none yet | [Hetzner Cloud](../docs/guide/hetzner.md) |
 | Namespace | macOS boxes and desktops beyond your own Macs, and Linux boxes and desktops, including Linux that can run VMs: a machine for each box, rented by the minute, within the workspace's plan | none yet | [Namespace](../docs/guide/namespace.md) |
 | boat.dev | Linux boxes with KVM, CPU desktops and Android emulator devices with no machine of your own: a Linux VM for each box, forked from BB Box's template in seconds and billed by the second | on a paid plan, as saved snapshots priced on your account | [boat.dev](../docs/guide/boat.md) |
+| Provider plugin | boxes supplied by another installed BB plugin through bb-box's RPC contract, such as a queued VM pool with short-lived SSH certificates | none in contract v1 | [Provider plugin](../docs/guide/plugin-backends.md) |
 
 Where a backend takes snapshots, a box restores to one with an undo, and a Linux or macOS box can fork one into a new box. A Windows desktop on Proxmox QEMU restores its disk and does not fork. What each backend holds, restores, forks and keeps is in [snapshots](../docs/guide/snapshots.md#what-each-backend-offers).
 
@@ -26,7 +27,7 @@ The cloud backends join their machines to your tailnet when BB is on one: see [j
 
 Install BB Box from BB's plugin store. In BB, open Settings, then Installed plugins, search for **BB Box**, and install it. Or open the plugin store and install **BB Box**. BB updates a store install to each new release before 1.0.
 
-To install from Git instead, open Settings, then Installed plugins. Select the arrow beside **New plugin**, then **Install from source**, and enter `git:https://github.com/ahkohd/bb-box.git@main` for new work as it lands, or a release tag such as `git:https://github.com/ahkohd/bb-box.git@v0.3.4`. Or, with BB's command line:
+To install from Git instead, open Settings, then Installed plugins. Select the arrow beside **New plugin**, then **Install from source**, and enter `git:https://github.com/ahkohd/bb-box.git@main` for new work as it lands, or a release tag such as `git:https://github.com/ahkohd/bb-box.git@v0.4.1`. Or, with BB's command line:
 
 ```sh
 bb plugin install git:https://github.com/ahkohd/bb-box.git@main
@@ -34,7 +35,7 @@ bb plugin install git:https://github.com/ahkohd/bb-box.git@main
 
 It asks you to confirm; an agent or a script adds `--yes`. BB fetches and builds it, so you need no clone.
 
-A release tag, such as `git:https://github.com/ahkohd/bb-box.git@v0.3.4`, stays on that tag. Releases are tags on `main`. `bb plugin update` refuses a plugin installed from a tag.
+A release tag, such as `git:https://github.com/ahkohd/bb-box.git@v0.4.1`, stays on that tag. Releases are tags on `main`. `bb plugin update` refuses a plugin installed from a tag.
 
 To change BB Box itself, clone it, run `npm install` and `bb plugin build`, then `bb plugin install .` in the clone.
 

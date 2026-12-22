@@ -125,9 +125,11 @@ BB Box restarts. Beyond those:
 - A box can stop on its own, as when its VM crashes. The tool's error and
   `box_status` say when and why. BB Box starts it again unless it crashed in
   the last 10 minutes.
-- Each command reads `~/.config/bb-box/env`, which sets `BB_BOX_ID`,
-  `BB_BOX_NAME`, `BB_BOX_KIND`, `BB_THREAD_ID`, and `BB_HOST_ID` once the box
-  is a BB machine.
+- Each command reads `~/.config/bb-box/env` (`~/.config/bb-box/env.ps1` on
+  Windows), which sets `BB_BOX_ID`, `BB_BOX_NAME`, `BB_BOX_KIND`, and
+  `BB_HOST_ID` once the box is a BB machine. For a box held by a thread, it
+  also sets `BB_THREAD_ID` when the shell does not already have one; a user
+  machine or spare sets no `BB_THREAD_ID`.
 
 ## Copying files
 

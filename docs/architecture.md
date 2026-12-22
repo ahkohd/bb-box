@@ -26,7 +26,7 @@ BB app: Box panel, Boxes page, desktop and terminal tabs, settings      BB serve
 |--------------------------------+-----------------------------------------------------------|
 | Transports                     | Backends                                                  |
 |  command: SSH, docker exec     |  proxmox-lxc, proxmox-qemu, docker, microsandbox,         |
-|  routes: tcp, command,         |  ssh-pool, tart, hetzner, namespace                       |
+|  routes: tcp, command,         |  ssh-pool, tart, hetzner, namespace, boat, plugin         |
 |    websocket                   |                                                           |
 +--------------------------------+-----------------------------------------------------------+
         |                                 |                                  |
@@ -112,14 +112,14 @@ backends, and the first with room takes the box.
 
 | Kind | Promises | Offered by |
 | --- | --- | --- |
-| `linux` | Linux on x86_64, no GPU | Proxmox LXC, Docker, microsandbox, an SSH pool's Linux machines, Proxmox QEMU as VMs, Hetzner Cloud's hosts, Namespace |
+| `linux` | Linux on x86_64, no GPU | Proxmox LXC, Docker, microsandbox, an SSH pool's Linux machines, Proxmox QEMU as VMs, Hetzner Cloud's hosts, Namespace, boat.dev, provider plugins |
 | `linux-desktop` | a Linux desktop on a GPU | Proxmox LXC on a GPU host, Docker with NVIDIA's container toolkit |
-| `linux-desktop-cpu` | a Linux desktop drawn by the CPU | Proxmox LXC, Docker, Hetzner Cloud's hosts, Namespace |
+| `linux-desktop-cpu` | a Linux desktop drawn by the CPU | Proxmox LXC, Docker, Hetzner Cloud's hosts, Namespace, boat.dev |
 | `linux-desktop-wayland-cpu` | a Linux desktop on Wayland, drawn by the CPU; X11-only apps do not run | Proxmox LXC, Docker, Hetzner Cloud's hosts, Namespace |
-| `linux-arm64` | Linux on arm64 | Tart |
-| `linux-arm64-desktop-cpu` | a Linux desktop on arm64 | Tart |
-| `macos` | macOS | Tart, an SSH pool's Macs, Namespace |
-| `macos-desktop` | a macOS desktop | Tart, an SSH pool's Macs, Namespace |
+| `linux-arm64` | Linux on arm64 | Tart, Hetzner Cloud's Arm hosts, provider plugins |
+| `linux-arm64-desktop-cpu` | a Linux desktop on arm64 | Tart, Hetzner Cloud's Arm hosts |
+| `macos` | macOS | Tart, an SSH pool's Macs, Namespace, provider plugins |
+| `macos-desktop` | a macOS desktop | Tart, an SSH pool's Macs, Namespace, provider plugins |
 | `windows-desktop` | a Windows desktop on x86_64 | Proxmox QEMU |
 | `windows-arm64-desktop` | a Windows desktop on arm64 | Tart's Macs, in QEMU |
 
@@ -1355,6 +1355,39 @@ API client in `api.ts`, settings in `config.ts`, the backend in
 - A Mac ends at the plan's longest life whatever bb-box does. Its guest
   says when, which the panel and `box_status` show, and the box's thread
   is told an hour before.
+
+### Provider plugin
+
+Code in [src/backends/plugin/](../src/backends/plugin/): contract schemas in
+`contract.ts`, settings in `config.ts`, the backend in `backend.ts`, and
+shared macOS guest setup in [src/backends/mac-guest.ts](../src/backends/mac-guest.ts).
+Set up by [the provider plugin guide](guide/plugin-backends.md) and defined
+in [the provider plugin contract reference](reference/provider-plugin-contract.md)
+and [decision 138](decisions/138-a-backend-can-come-from-another-plugin.md).
+
+- Each `plugin` backend calls one configured BB plugin through
+  `BackendContext.plugins` (`bb.sdk.plugins.callRpc` in BB), using the
+  `bbBox.v1.*` RPC contract. Several `plugin` backends (`plugin`,
+  `plugin:<name>`) may be active at once.
+- Offered kinds (`linux`, `linux-arm64`, `macos`, `macos-desktop`) and sizes
+  come from `bbBox.v1.describe`. Every provider answer is strictly validated
+  against the contract schemas before use.
+- Acquires are non-blocking: bb-box records a UUID `requestId` first, gets a
+  ticket from `bbBox.v1.acquire`, and polls `bbBox.v1.poll` within
+  `wait-limit-seconds` (default 600 s). On `unknown`, it re-acquires with
+  the same `requestId`. When the wait limit expires or the acquire stops, it
+  cancels the ticket.
+- Commands run over SSH using bb-box's own private key, optional OpenSSH
+  user certificates (`CertificateFile`) renewed before expiry, host keys or
+  `@cert-authority` host CAs, and optional jump hosts.
+- Upkeep extends leases through `bbBox.v1.extend`, renews certificates
+  through `bbBox.v1.renew`, and sweeps unrecorded machines from
+  `bbBox.v1.list` only after a 10-minute grace. A box no longer listed by
+  its provider is marked gone with `"Its provider no longer lists this machine."`.
+- On `macos-desktop`, bb-box sets up `bb-box-stream`, Cua Driver and power
+  settings through the shared macOS guest module. When `describe` reports
+  `grants: "none"`, TCC writes are skipped and `box_grant` refuses with a
+  factual reason while the desktop still works.
 
 ## Planned
 

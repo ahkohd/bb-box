@@ -1164,9 +1164,16 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
     setStream(next);
   };
   const video = state?.video ?? null;
+  const [videoWaiting, setVideoWaiting] = useState(false);
+  const videoOnly = box?.display?.protocol === "selkies";
+  const videoOnlyNow = useRef(videoOnly);
+  videoOnlyNow.current = videoOnly;
+  useEffect(() => {
+    setVideoWaiting(false);
+  }, [boxId, videoOnly]);
   const videoPossible = video === true && !videoFailed && canShowVideo();
   /** What the viewer opens before the person chooses: VNC where the box's video is shown only by choice, as on a Tart Mac. */
-  const firstStream: Stream = state?.videoByDefault === false ? "rfb" : "selkies";
+  const firstStream: Stream = videoOnly ? "selkies" : state?.videoByDefault === false ? "rfb" : "selkies";
   /** Whether the desktop is at high resolution, twice the pixels at twice the scale; null where it cannot be. */
   const sharp = state?.sharp ?? null;
   /** A small screen's menu is a sheet, which has no submenus: the display's items go in it under a label. */
@@ -1174,6 +1181,10 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
   const [numbersShown, showNumbers] = useBarNumbersShown();
   useEffect(() => {
     if (video === null) return;
+    if (videoOnly) {
+      decide("selkies");
+      return;
+    }
     if (!videoPossible) {
       decide("rfb");
       if (video === true && !videoFailed && pageIsInsecure() && !insecurePageNoted.shown) {
@@ -1189,7 +1200,7 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
       return;
     }
     decide(storedChoice(boxId) ?? firstStream);
-  }, [video, videoPossible, firstStream]);
+  }, [video, videoOnly, videoPossible, firstStream]);
   const key = deviceShown ? deviceKeyOf(shown) : stream ? `desktop:${shown}:${stream}` : null;
   // The session of a stream given up for another is ended, not kept.
   const keyBefore = useRef(deviceShown ? null : key);
@@ -1313,6 +1324,11 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
     const ownShows = showsNow.current;
     if (current instanceof SelkiesSession && !current.device) {
       current.onFallback = (reason) => {
+        if (videoOnlyNow.current) {
+          setVideoWaiting(true);
+          current.reconnect();
+          return;
+        }
         flashFor("Video did not start, so this shows VNC.", reason, FALLBACK_NOTE_MS);
         setVideoFailed(true);
       };
@@ -1350,6 +1366,7 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
     const deviceOf = () => (current instanceof SelkiesSession ? current.device : null);
     const unsubscribe = current.subscribe(() => {
       setConnection(current.connection);
+      if (current.connection.state === "connected") setVideoWaiting(false);
       setDevice(deviceOf());
     });
     setConnection(current.connection);
@@ -1721,7 +1738,7 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
     tone = "warn";
     words = box.reach?.is === "not-answering" ? "Not answering" : "Not checked";
   } else if (box && connection.state === "connecting") {
-    words = deviceShown ? `${deviceWaitWords(device)}…` : "Connecting…";
+    words = deviceShown ? `${deviceWaitWords(device)}…` : videoOnly && videoWaiting ? "Waiting for the first video frame…" : "Connecting…";
   } else if (box && connection.state === "disconnected") {
     tone = "warn";
     words = "Disconnected";
@@ -1813,11 +1830,11 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
                     Reconnect
                   </DropdownMenuItem>
                 ) : null}
-                {showing && !deviceShown && ((video === true && canShowVideo() && stream) || sharp !== null) ? (
+                {showing && !deviceShown && ((!videoOnly && video === true && canShowVideo() && stream) || sharp !== null) ? (
                   <DisplayItems
                     compact={compact}
                     vnc={
-                      video === true && canShowVideo() && stream
+                      !videoOnly && video === true && canShowVideo() && stream
                         ? {
                             checked: stream === "rfb",
                             onChange: (checked) => {
@@ -1978,7 +1995,7 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
         ) : connection.state === "connecting" && deviceShown && !(device?.model ?? box.device?.model) ? (
           <Notice detail={deviceWaitWords(device)}>The device</Notice>
         ) : connection.state === "connecting" && deviceShown ? null : connection.state === "connecting" ? (
-          <Notice>Connecting to the desktop…</Notice>
+          <Notice>{videoOnly && videoWaiting ? "Waiting for the first video frame…" : "Connecting to the desktop…"}</Notice>
         ) : connection.state === "disconnected" ? (
           <Notice
             detail={retryIn > 0 ? `Trying again in ${retryIn} s` : "Trying again…"}

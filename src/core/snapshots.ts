@@ -111,6 +111,7 @@ export interface SnapshotBoxes {
   inTurn<T>(boxId: string, task: () => Promise<T>): Promise<T>;
   update(box: Pick<BoxRecord, "threadId" | "id">, change: (current: BoxRecord) => Partial<BoxRecord>): Promise<BoxRecord | null>;
   writeAccess(box: BoxRecord, signal?: AbortSignal): Promise<void>;
+  clearEnvFileStamp?(boxId: string): Promise<void>;
   machineBack(box: BoxRecord): boolean;
   fork(request: ForkRequest): Promise<BoxRecord>;
   admitFork(request: ForkAdmission): Promise<void>;
@@ -4520,6 +4521,7 @@ export class Snapshots {
   }
 
   async #straighten(boxId: string, backend: Backend): Promise<string> {
+    await this.#deps.boxes.clearEnvFileStamp?.(boxId);
     const box = await this.#deps.boxes.find(boxId);
     if (!box?.guest) return "Its box is gone.";
     const done: string[] = [];

@@ -36,7 +36,7 @@ export interface Terminal extends ByteChannel {
 export type Route =
   | { readonly type: "tcp"; readonly host: string; readonly port: number }
   /** A command whose stdin and stdout carry the bytes, for example `ssh -W 127.0.0.1:5900 host`. */
-  | { readonly type: "command"; readonly argv: readonly [string, ...string[]] }
+  | { readonly type: "command"; readonly argv: readonly [string, ...string[]]; readonly onExit?: (code: number | null, stderr: string) => void }
   | {
       readonly type: "websocket";
       readonly url: string;
@@ -209,6 +209,11 @@ export const LEFT_TO_STREAM_SERVER = "stream-server";
 /** The smallest size a viewer sets a Linux or Windows desktop to: their apps are hard to use below it. */
 export const MIN_DESKTOP: DisplaySize = { width: 800, height: 600 };
 
+export interface SshCertificate {
+  readonly text: string;
+  readonly until: number;
+}
+
 /** How to reach a box over SSH, for bb-box and for the thread's own machine. */
 export interface SshAccess {
   readonly host: string;
@@ -216,6 +221,14 @@ export interface SshAccess {
   readonly user: string;
   /** known_hosts lines. Pinned for a real machine; empty for a fresh virtual guest, whose first key is accepted. */
   readonly hostKeys: readonly string[];
+  readonly hostAuthorities?: readonly string[];
+  readonly hostKeyChecking?: "yes" | "accept-new" | "no";
+  readonly knownHostsPath?: string;
+  readonly certificatePath?: string;
+  readonly certificate?: SshCertificate;
+  readonly publicKeyOnly?: boolean;
+  readonly connectTimeoutSeconds?: number;
+  readonly backoffKey?: string;
   /** A host to go through, such as a bastion or the Mac that runs a VM. */
   readonly jump?: SshAccess;
 }

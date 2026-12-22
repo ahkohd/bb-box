@@ -13,6 +13,7 @@ import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import ts from "typescript";
 import { DRIVERS } from "../src/backends/index.ts";
 import { KIND_INFO, kindAliases } from "../src/backends/kinds.ts";
+import { PROVIDER_PLUGIN_CONTRACT_METHODS } from "../src/backends/plugin/contract.ts";
 import type { FieldDescriptor } from "../src/backends/types.ts";
 import { PANEL_FILES_RPC } from "../src/core/box-fs.ts";
 import { CHECKS, type CheckInfo } from "../src/core/checks.ts";
@@ -335,6 +336,94 @@ function filesPage(): string {
   ].join("\n")}\n`;
 }
 
+function providerPluginContractPage(): string {
+  return `${HEADER}${[
+    "# Provider plugin contract",
+    "",
+    "Version 1 of the BB plugin RPC contract between bb-box and a provider plugin (`bbBox.v1.*`).",
+    "",
+    "bb-box calls the configured provider plugin's `bb.rpc` handlers with `bb.sdk.plugins.callRpc({ pluginId, method, input, outputSchema })`. BB ends each RPC call after 75 seconds, so no method blocks: `acquire` returns a ticket and bb-box polls it.",
+    "",
+    "## Trust",
+    "",
+    "- bb-box calls only the plugin ID in its configuration.",
+    "- The provider accepts calls only when `experimental_caller` is `{ kind: \"plugin\", pluginId: \"bb-box\" }`, and refuses all other callers.",
+    "- bb-box checks every answer against the schemas below. It refuses an unknown field type, a value out of range, or a string that could change an SSH config or `known_hosts` line (newline, carriage return, NUL, quote, backslash, `#`, leading dash in a host, or a space where none is allowed).",
+    "- bb-box never runs anything the provider sends. Answers are used only as SSH settings, host keys, host CAs, user certificates, times and text shown to people or agents.",
+    "- bb-box keeps the private key. The provider sees only the public key line (`ssh-ed25519 <base64>` or 3072-bit `ssh-rsa <base64>`, with no comment, chosen from `describe`'s `keyTypes`).",
+    "",
+    "## Errors",
+    "",
+    "- A thrown error or a timed-out call is a provider failure. bb-box retries within its limits and shows the message.",
+    "- A `refused` answer is final for that request. Its `reason` must be plain text with no secret and at most 500 characters.",
+    "",
+    "## Methods",
+    "",
+    table(
+      ["Method", "Input", "Output", "What it does"],
+      PROVIDER_PLUGIN_CONTRACT_METHODS.map((entry) => [`\`${entry.method}\``, entry.input, entry.output, entry.does]),
+    ),
+    "",
+    "- `describe` must return a non-empty `keyTypes` list in the provider's order of preference. bb-box makes the backend's key of the first type it supports (`ssh-ed25519` or 3072-bit `ssh-rsa`) and refuses a provider whose list contains neither.",
+    "- `maxMinutes`, when given, must be at least 30. bb-box requests leases of at least 30 minutes.",
+    "- Each size in `describe`'s `kinds` requires positive whole numbers for `cpus` and `memoryGiB`; `diskGiB` is optional. bb-box refuses `describe` if any size is missing `cpus` or `memoryGiB`. bb-box maps its `small`, `medium` and `large` presets to the smallest provider size (by memory, then cpus) with at least the preset's cores and memory, and `largest` (or any request larger than every offered size) to the provider's largest size. Boxes show the provider's size name and that size's own cores and memory.",
+    "- `acquire`'s `reason` is human-readable text of at most 200 characters: `BB Box <kind> box <box name>, thread <thread ID>, project <project name>`, shortening the project name to fit within 200 characters and using the project ID when there is no name. Providers should not parse it.",
+    "- `ref` names one allocation and is never reused. bb-box binds its SSH cache, renewals, extensions and releases to the recorded `requestId` and does not send `release` for a `ref` whose list entry carries another `requestId`.",
+    "- `cancel` and `release` must answer exactly `{}`; any other value is a provider failure.",
+    "- `note` on a waiting ticket is shown to people only. Agents see `ahead` and how long the ticket has waited.",
+    "- `until` is not treated as a hard end while `extend` can move it. When `extend` is refused or the lease reaches `maxMinutes`, bb-box records `until` as the end and tells the box's thread. After an `extend`, `box_status` shows the new `until`.",
+    "- `extend` counts `minutes` from now. bb-box renews certificates by `certificate.until`, so a certificate that keeps the old end after an extend is renewed in time.",
+    "- Two bb-box backends cannot share the same `plugin-id`.",
+    "",
+    "## SSH",
+    "",
+    "- On both the jump hop and the machine hop, bb-box offers only the certificate and its key: `IdentitiesOnly yes`, `IdentityAgent none`, `PreferredAuthentications publickey` and `CertificateFile`.",
+    "- bb-box does not set `KexAlgorithms`, so OpenSSH's defaults apply, including its post-quantum key exchanges.",
+    "- bb-box does not narrow `PubkeyAcceptedAlgorithms` or `HostKeyAlgorithms` to one key type: RSA certificates (`ssh-rsa-cert-v01@openssh.com`, signed with `rsa-sha2-512` or `rsa-sha2-256`) and RSA host keys work.",
+    "- bb-box shares one SSH connection per box for its commands, so it logs in rarely.",
+    "- After a refused login, bb-box makes no login to that host for 60 seconds, doubling each time up to 15 minutes. A renewed certificate resets the wait. Only OpenSSH login refusals start this wait; a command's own exit 255 does not.",
+    "- Hosts containing `%` (such as IPv6 zone IDs) are refused on both the machine hop and the jump hop.",
+    "",
+    "## Reaching BB",
+    "",
+    "- A box becomes a BB machine by reaching BB's server from inside the machine.",
+    "- When bb-box's tailnet is on, bb-box joins the machine to the tailnet as it does for its other backends, and installs Tailscale in the machine first when it is missing. The machine then needs outbound internet access only.",
+    "- When the tailnet is off and the machine cannot reach BB's server URL, the box runs commands and copies files but does not become a BB machine.",
+    "- There is no reverse forward over SSH in version 1.",
+    "",
+    "## Machine shape",
+    "",
+    "```text",
+    "{",
+    "  ref: string,                  // [A-Za-z0-9._:-]{1,128}",
+    "  name: string,                 // shown to people, at most 64 characters",
+    "  until: string,                // ISO 8601 timestamp with timezone",
+    "  ssh: {",
+    "    host: string,               // DNS name or IP address",
+    "    port: number,               // integer 1 to 65535",
+    "    user: string,               // [a-z_][a-z0-9_.-]{0,31}, sudo without password",
+    "    hostKeys: string[],         // OpenSSH public key lines, \"<type> <base64>\"",
+    "    hostAuthorities?: string[], // host CA public keys, \"<type> <base64>\"",
+    "    certificate?: { text: string, until: string },",
+    "    jump?: {",
+    "      host: string, port: number, user: string,",
+    "      hostKeys: string[], hostAuthorities?: string[],",
+    "    },",
+    "  },",
+    "}",
+    "```",
+    "",
+    "- The machine needs at least one entry in `hostKeys` or `hostAuthorities`. A jump host with neither keeps the first host key seen in backend storage by provider, host and port across restarts and rebuilds (`StrictHostKeyChecking=accept-new` until stored, then `StrictHostKeyChecking=yes`) and refuses a different key later.",
+    "- `certificate.text` is one OpenSSH user certificate line for `publicKey`, offered to both the jump host and the machine. `certificate.until` must be at most `until` and at least 10 minutes after when it is sent, or equal to `until` when that is sooner; bb-box allows 60 seconds for transit and clock skew (accepting 9 minutes on arrival), refuses a ready machine or renewal whose certificate expires sooner without reaching `until`, never logs in with a certificate past its `until`, and does not renew a certificate that already runs to `until` until `extend` moves `until` forward.",
+    "- bb-box renews certificates when a third of their life remains and at least 5 minutes before expiry, and schedules a per-box timer for each box's renewal and extension deadlines (not only on the 3-minute sweep).",
+    "- bb-box polls waiting tickets at least every 30 seconds within `wait-limit-seconds`, bounds `acquire` and `poll` by the remaining wait time, cancels late tickets and releases late ready machines, re-acquires with the same `requestId` on `unknown`, sweeps unrecorded machines from `list` only after 10 minutes, and marks a box whose `ref` is no longer listed as gone with the reason `Its provider no longer lists this machine.`.",
+    "",
+    "## Version 1 leaves out",
+    "",
+    "Snapshots, forks, resize, stop and start, images built by bb-box, Linux desktops, Windows, and devices.",
+  ].join("\n")}\n`;
+}
+
 function indexPage(): string {
   return `${HEADER}${[
     "# Reference",
@@ -347,6 +436,7 @@ function indexPage(): string {
     "- [Kinds and sizes](kinds.md): the kinds, the backends that offer them, and their sizes.",
     "- [Health checks](checks.md): every check `bb box doctor` can report.",
     "- [Files](files.md): the panel's calls for a box's own files.",
+    "- [Provider plugin contract](provider-plugin-contract.md): the `bbBox.v1.*` RPC contract for external provider plugins.",
   ].join("\n")}\n`;
 }
 
@@ -361,6 +451,7 @@ export async function referencePages(): Promise<Record<string, string>> {
     "kinds.md": kindsPage(),
     "checks.md": checksPage(),
     "files.md": filesPage(),
+    "provider-plugin-contract.md": providerPluginContractPage(),
   };
 }
 

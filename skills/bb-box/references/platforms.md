@@ -40,14 +40,15 @@
 
 ## macOS permissions
 
-On Tart's and Namespace's macOS boxes, and on Macs of the SSH host pool
+On Tart's and Namespace's macOS boxes, on provider plugin macOS boxes whose
+provider allows TCC writes (`grants: "tcc"`), and on Macs of the SSH host pool
 with System Integrity Protection off, `box_grant` grants a program macOS permissions
 with no prompt: Accessibility, Screen Recording, Input Monitoring, the
 microphone, the camera, the system's audio (`system-audio`, which Screen
 Recording does not cover), or Automation of one app. `box_status` lists the
-box's grants. They go with the box: a Tart VM or a Namespace Mac is
-deleted, and a pool Mac's reset removes them. Linux, Windows and shared
-boxes refuse.
+box's grants. They go with the box: a Tart VM, Namespace Mac or plugin box is
+deleted, and a pool Mac's reset removes them. Linux, Windows, shared boxes and
+provider plugin boxes with `grants: "none"` refuse.
 
 - Grant only the program that needs it, under the box user's home or in
   `/Applications`. BB Box grants nothing to Apple's programs, shells,

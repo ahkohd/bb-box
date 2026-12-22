@@ -360,6 +360,9 @@ export interface BoxIdentity {
    * claims its smallest free machine of at least that size.
    */
   readonly size: BoxSize;
+  readonly largest?: boolean;
+  readonly projectId?: string | null;
+  readonly projectName?: string | null;
   /**
    * An image build to start from in place of the kind's standard image, as
    * images.list() gives its reference (049): only on a backend whose images
@@ -379,6 +382,7 @@ export interface Guest {
   readonly address: string | null;
   /** The size the box has, read from the guest; null when unknown. */
   readonly size: MachineSize | null;
+  readonly sizeName?: string;
   readonly claim?: CardClaim | null;
   /**
    * Small values the backend needs later, stored with the box and passed
@@ -389,6 +393,7 @@ export interface Guest {
   /** Short facts shown in order by status and the panel, such as a desktop's display mode. Stored with the box. Never a secret. */
   readonly facts?: readonly GuestFact[];
   readonly endsAt?: number;
+  readonly endsWhy?: "limit" | "refused";
 }
 
 export interface GuestFact {
@@ -469,7 +474,7 @@ export interface AcquireHooks {
   starting(): Promise<void>;
   /** How long a named step took, in milliseconds. Shown in status and the smoke script. */
   timing(step: string, ms: number): void;
-  waiting?(words: string | null): Promise<void>;
+  waiting?(words: string | null, agentWords?: string | null): Promise<void>;
 }
 
 /** Whether one more box fits, with the limits of each host. */
@@ -734,6 +739,12 @@ export type SpareSettingsCheck =
   | { readonly is: "mismatch"; readonly reason?: string }
   | { readonly is: "unchecked" };
 
+export interface MappedPresetSize {
+  readonly preset: "small" | "medium" | "large" | "largest";
+  readonly name: string;
+  readonly size: MachineSize;
+}
+
 export interface Backend {
   /** Unique among active backends, stable across restarts. Stored with each box. */
   readonly id: string;
@@ -755,6 +766,7 @@ export interface Backend {
   readonly nature: MachineNature;
   /** Real backends: what a release restores, the box user's home or the whole machine. */
   readonly restores?: "home" | "machine";
+  readonly goneReason?: string;
 
   hostEstimates?(): Readonly<Record<string, Readonly<Record<string, number>>>>;
 
@@ -776,6 +788,12 @@ export interface Backend {
    */
   offerNote?(kind: string): string | null;
   largestBox?(kind: string): MachineSize | null;
+  presetSizes?(
+    kind: string,
+    sizes: { readonly presets: Readonly<Record<"small" | "medium" | "large", MachineSize>>; readonly largest: MachineSize },
+  ): readonly MappedPresetSize[] | null;
+  guestDetails?(guest: Guest, signal?: AbortSignal): Promise<Pick<Guest, "facts" | "endsAt" | "endsWhy"> | null>;
+  unavailableReason?(): string | null;
 
   /**
    * Whether one more box of `kind` and `size` fits. `pending` gives the kind
@@ -1293,7 +1311,7 @@ export interface GrantAnswer {
   readonly refused: readonly { readonly permission: string; readonly reason: string }[];
 }
 
-export type GrantBlock = "sip-on" | "unknown-database";
+export type GrantBlock = "sip-on" | "unknown-database" | "provider-disabled";
 
 /** A box's grants, for box_status. */
 export interface BoxGrants {
@@ -1459,6 +1477,19 @@ export interface BackendStorage {
   list(prefix?: string): Promise<string[]>;
 }
 
+export interface InstalledPluginState {
+  readonly id: string;
+  readonly name: string | null;
+  readonly enabled: boolean;
+  readonly status: string;
+  readonly statusDetail: string | null;
+}
+
+export interface PluginRpcAccess {
+  call(pluginId: string, method: string, input: unknown, signal?: AbortSignal): Promise<unknown>;
+  plugin?(pluginId: string, signal?: AbortSignal): Promise<InstalledPluginState | null>;
+}
+
 export interface BackendContext {
   /** The backend's ID: its type, or "<type>:<name>" for another of the type (029). */
   readonly id: string;
@@ -1494,6 +1525,7 @@ export interface BackendContext {
   bbUrl?(): string | null;
   /** BB machines bb-box reaches through BB (042). Absent where there is no BB, as in the conformance run. */
   readonly machines?: MachineAccess;
+  readonly plugins?: PluginRpcAccess;
   /** What the doctor judges images by (049). Absent where bb-box cannot tell, as in the conformance run. */
   readonly images?: ImageFacts;
   /**
@@ -1513,6 +1545,7 @@ export interface BackendContext {
    */
   kindsChanged?(): void;
   factsChanged?(): void;
+  guestEnding?(boxId: string, threadId: string, endsAt: number, why?: "limit" | "refused"): void;
   readonly encoder?: EncoderAccess;
 }
 
@@ -1692,6 +1725,7 @@ export interface BackendDriver<C = unknown> {
    */
   readonly inherits?: { readonly from: string; readonly sets: readonly (readonly string[])[] };
   readonly several?: (fields: Readonly<Record<string, unknown>>) => HostNoTwoBackendsShare | EachLabelsWhatItMakes;
+  readonly keepsIdentityWhileInUse?: boolean;
   readonly longestName?: number;
   /**
    * Paths in bb-box's repository. The guide is the entry point: the settings

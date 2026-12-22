@@ -230,6 +230,10 @@ export const CHECKS = {
   "boat.android": { name: "Android", from: ["boat"], what: "Whether boat.dev offers Android boxes: the Android SDK's licence accepted in its settings, its Android template and the devices in it, and the largest size the plan allows them." },
   "boat.templates": { name: "Templates", from: ["boat"], what: "The stopped template sandbox each kind's boxes fork: when it was built, whether a new one is due, and whether one is being built." },
   "boat.sandboxes": { name: "Sandboxes", from: ["boat"], what: `The boat sandboxes ${PRODUCT} holds for its boxes, each with its state, size, price an hour and age, and any no box claims.` },
+  "plugin.installed": { name: "Provider plugin", from: ["plugin"], what: "The configured provider plugin is installed and running in BB." },
+  "plugin.contract": { name: "Provider contract", from: ["plugin"], what: "The provider plugin answers bbBox.v1.describe with contract version 1 and valid kinds and sizes." },
+  "plugin.doctor": { name: "Provider checks", from: ["plugin"], what: "The provider plugin's bbBox.v1.doctor method answered with valid checks." },
+  "plugin.check.<id>": { name: "<id>", from: ["plugin"], what: "A health check reported by the provider plugin's bbBox.v1.doctor method." },
 
   // Tart.
   "tart.ssh-key": { name: "SSH key", from: ["tart"], what: `${PRODUCT}'s SSH key for the Macs reads, and its public key to install.` },

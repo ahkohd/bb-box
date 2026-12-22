@@ -32,6 +32,7 @@ const ADD_GROUPS: readonly AddGroup[] = [
   { title: "On a Proxmox VE host", description: "Linux containers and VMs, Windows and Android, with GPU desktops.", types: ["proxmox-lxc", "proxmox-qemu"] },
   { title: "On your Macs with Apple silicon", description: "macOS, the iOS Simulator, and Linux and Windows on arm64.", types: ["tart"] },
   { title: "In the cloud, paid by use", description: "Machines made when a box needs one, and deleted after.", types: ["hetzner", "namespace", "boat"] },
+  { title: "From another BB plugin", description: "Machines supplied by a provider plugin through BB Box's RPC contract.", types: ["plugin"] },
 ];
 
 function addGroups(drivers: readonly DriverView[]): { readonly title: string; readonly description: string; readonly drivers: readonly DriverView[] }[] {

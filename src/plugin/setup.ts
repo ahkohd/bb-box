@@ -8,14 +8,15 @@ import { tailnetDoctor } from "../core/tailnet-doctor.ts";
 import { hostname } from "node:os";
 import { dockerFix, machineAccessProblem, machineSetups, type AccessConfig, type MachineAccessProblem, type MachineSetup } from "./setup-offer.ts";
 import type { SetupFacts } from "../host/relay.ts";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, JsonValue } from "@get-bb/plugin-sdk";
+import { z } from "zod";
 import packageJson from "../../package.json" with { type: "json" };
 import { Backends, DRIVERS, driverKinds, offerChecks, overlapChecks } from "../backends/index.ts";
 import { currentKindId, KIND_INFO } from "../backends/kinds.ts";
 import type { BackendInSettings, WhatBackendsMake } from "./box-stats-store.ts";
 import { providerName } from "../core/provider-name.ts";
 import { joinChecks, joiningWords } from "../core/join-tries.ts";
-import type { BackendDriver, DoctorReport, GpuMarking, GuestOs, MachineAccess } from "../backends/types.ts";
+import type { BackendDriver, DoctorReport, GpuMarking, GuestOs, MachineAccess, PluginRpcAccess } from "../backends/types.ts";
 import { boxResizing, recordedGpu } from "../core/gpu.ts";
 import { warmChecks } from "../backends/warm.ts";
 import { chromePin, imageProgram, pinsDigest, type ImageFacts } from "../backends/images.ts";
@@ -680,6 +681,22 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     logError,
   });
   bb.onDispose(() => ledger.dispose());
+  const plugins: PluginRpcAccess = {
+    call: (pluginId, method, input, signal) =>
+      bb.sdk.plugins.callRpc({
+        pluginId,
+        method,
+        input: input as JsonValue,
+        outputSchema: z.unknown(),
+        ...(signal ? { signal } : {}),
+      }),
+    plugin: async (pluginId, signal) => {
+      const { plugins: installed } = await bb.sdk.plugins.list(signal ? { signal } : undefined);
+      const found = installed.find((entry) => entry.id === pluginId);
+      return found ? { id: found.id, name: found.name, enabled: found.enabled, status: found.status, statusDetail: found.statusDetail } : null;
+    },
+  };
+  let onGuestEnding: (boxId: string, threadId: string, endsAt: number, why?: "limit" | "refused") => void = () => {};
   const backends = new Backends({
     storage: kv,
     installId: await loadInstallId(kv),
@@ -687,8 +704,10 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     log: (message) => bb.log.info(message),
     changed: () => notify(null),
     kindsChanged: () => kindsChanged(),
+    guestEnding: (boxId, threadId, endsAt, why) => onGuestEnding(boxId, threadId, endsAt, why),
     drivers,
     machines,
+    plugins,
     images,
     bbUrl: () => bb.server.experimental_appUrl,
     threadTitle: async (threadId) => {
@@ -941,6 +960,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       await bb.sdk.threads.send({ threadId, input: [{ type: "text", text, mentions: [] }], mode: "queue-if-active" });
     },
     projectOf,
+    projectName: async (projectId) => (await projectNames.get("all").catch(() => new Map<string, string>())).get(projectId) ?? null,
     machineOf: (boxId) => newBoxHost({ list: (args) => bb.sdk.hosts.list(args), getResource: (hostId) => bb.experimental_machines.getResource(hostId) }, boxId),
     enrol: (box, options) => enrolment.enrol(box, { since: options?.restored ? "restored" : "ready" }),
     unenrol: (box) => enrolment.unenrol(box),
@@ -972,6 +992,9 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     logError,
     log: (message) => bb.log.info(message),
   });
+  onGuestEnding = (boxId, threadId, endsAt, why) => {
+    void boxes.noteGuestEnding(threadId, boxId, endsAt, why).catch((error) => logError("tell thread box ends", error));
+  };
   const snapshots: Snapshots = new Snapshots({
     ledger: snapshotStore,
     boxes,

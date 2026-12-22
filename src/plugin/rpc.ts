@@ -327,8 +327,10 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
         },
       );
       const transferred = box ? null : await transferredBox(threadId, ref);
-      const video = !!box && (app.configuration.document.general.video ?? GENERAL_DEFAULTS.video) && desktopDisplays(box.capabilities.displays).some((display) => display.protocol === "selkies");
-      const videoByDefault = video && !desktopDisplays(box.capabilities.displays).some((display) => display.protocol === "selkies" && display.byChoice);
+      const desktopList = box ? desktopDisplays(box.capabilities.displays) : [];
+      const videoOnly = desktopList.length > 0 && desktopList.every((display) => display.protocol === "selkies");
+      const video = !!box && (videoOnly || (app.configuration.document.general.video ?? GENERAL_DEFAULTS.video)) && desktopList.some((display) => display.protocol === "selkies");
+      const videoByDefault = video && (videoOnly || !desktopList.some((display) => display.protocol === "selkies" && display.byChoice));
       const sharp = box ? await app.desktops.sharp(box.id).catch(() => null) : null;
       const switching = !!box && app.desktops.switching(box.id);
       return { box: box ? app.view(box) : null, ...(transferred ? { transferredTo: { name: transferred.name, holder: await holderNow(transferred) } } : {}), desktopPath: app.desktops.path, terminalPath: app.terminals.path, video, videoByDefault, sharp, switching };
