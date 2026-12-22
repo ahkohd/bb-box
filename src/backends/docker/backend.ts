@@ -2441,15 +2441,6 @@ export class DockerBackend implements Backend {
         oneBackendChecks.push(makeCheck(id, name, status, detail, fix));
       });
 
-      if (hasBudget(callNeededMs(1))) {
-        try {
-          const cleaned = await this.#removeLeftoverProbes(state, signal, () => hasBudget(callNeededMs(1)));
-          state = { ...state, containers: cleaned };
-        } catch (error) {
-          if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
-        }
-      }
-
       const room = this.#room(state, "linux", this.#context.kind("linux").defaultSize);
       capacityCheck = makeCheck(
         "docker.capacity",
@@ -2681,11 +2672,15 @@ export class DockerBackend implements Backend {
           }
         }
       }
+      const cappedBaseLaterChecksReserveMs = Math.min(MAX_LATER_CHECKS_RESERVE_MS, baseLaterChecksReserveMs);
       const laterChecksReserveMs = hasExplicitDeadline
         ? Math.min(
             MAX_LATER_CHECKS_RESERVE_MS,
             gpuNeededMs() + snapshotsNeededMs(keptSnapshotCount * SNAPSHOT_KEPT_CALLS_EACH) + LATER_CHECKS_BUFFER_MS,
           )
+        : 0;
+      const optionalLaterChecksReserveMs = hasExplicitDeadline
+        ? Math.max(0, laterChecksReserveMs - cappedBaseLaterChecksReserveMs)
         : 0;
       const sandboxDeadlineMs = hasExplicitDeadline ? doctorDeadlineMs : this.#now() + 30_000;
 
@@ -2722,6 +2717,7 @@ export class DockerBackend implements Backend {
                 deadlineMs: sandboxDeadlineMs,
                 dockerCallMs,
                 laterChecksReserveMs,
+                optionalLaterChecksReserveMs,
                 now: () => this.#now(),
                 schedule: this.#options.schedule,
               },
@@ -2742,6 +2738,15 @@ export class DockerBackend implements Backend {
               sandboxCheck = makeCheck(...CODEX_SANDBOX_CHECK, "ok", required.details.join(" ") + " Neither CLI was run.");
             }
           }
+        }
+      }
+
+      if (hasBudget(callNeededMs(1))) {
+        try {
+          const cleaned = await this.#removeLeftoverProbes(state, signal, () => hasBudget(callNeededMs(1)));
+          state = { ...state, containers: cleaned };
+        } catch (error) {
+          if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
         }
       }
 

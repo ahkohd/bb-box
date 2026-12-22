@@ -3099,3 +3099,126 @@ test("boundedDoctor skips keptCount when it cannot affect the sandbox reserve so
   const keptQuery = fake.calls().find((args) => args[0] === "image" && args[1] === "ls" && args.some((arg) => arg.includes("bbbox-kept")));
   assert.equal(keptQuery, undefined, "keptCount must not run when it cannot affect the sandbox reserve");
 });
+
+test("deferring expired leftover probe removal keeps three healthy required probes passing on a slow host", async () => {
+  const baseMs = Date.UTC(2026, 11, 21, 12, 0, 0);
+  const { fake, path } = setup({ systemTime: new Date(baseMs).toISOString() });
+  const seedExpired = (name: string, idHex: string) => {
+    const dirPath = join(fake.root, "containers", name);
+    mkdirSync(dirPath, { recursive: true });
+    writeFileSync(join(dirPath, "config.json"), JSON.stringify({
+      Id: idHex.padEnd(64, "0"),
+      Created: new Date(baseMs - 180_000).toISOString(),
+      Name: `/${name}`,
+      Image: "bbbox/linux:1",
+      Config: { Labels: { "bbbox.backend": "docker", "bbbox.install": "test", "bbbox.sandbox-probe": "test" }, Env: [] },
+      State: { Status: "created", Running: false, ExitCode: 0 },
+      HostConfig: { AutoRemove: true, Privileged: false, NanoCpus: 0, Memory: 0, CpusetCpus: "" },
+      NetworkSettings: { Networks: {} },
+    }));
+  };
+  seedExpired("bbbox-sandbox-probe-stale1", "aaaa");
+  seedExpired("bbbox-sandbox-probe-stale2", "bbbb");
+
+  const clock = createTestClock(baseMs);
+  let stateLsSeen = false;
+  const probes: RecordedProbe[] = [];
+
+  class SlowLeftoverCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      const guarded = { ...runOptions, timeoutMs: Math.max(runOptions.timeoutMs ?? 0, TEST_PROCESS_GUARD_MS) };
+      if (args.includes("bbbox-codex-sandbox")) {
+        const mode = args.at(-1) ?? "";
+        const image = args[args.indexOf("-c") - 1] ?? "";
+        probes.push({ mode, image, timeoutMs: runOptions.timeoutMs });
+        if (runOptions.timeoutMs !== undefined && runOptions.timeoutMs < 4_200) {
+          clock.advance(runOptions.timeoutMs);
+          return { exitCode: null, stdout: "", stdoutTruncated: false, stderr: "", timedOut: true };
+        }
+        const result = await super.run(args, guarded);
+        clock.advance(4_200);
+        return result;
+      }
+      const result = await super.run(args, guarded);
+      if (args[0] === "--version") clock.advance(50);
+      else if (args[0] === "info") clock.advance(2_000);
+      else if (args[0] === "container" && args[1] === "ls" && !stateLsSeen) stateLsSeen = true;
+      else clock.advance(2_000);
+      return result;
+    }
+  }
+
+  const backend = new DockerBackend(
+    dockerConfig({ privileged: false, gpus: false, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: new SlowLeftoverCli(null, fake.binary), readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, undefined, clock);
+  assert.equal(report.ok, true, JSON.stringify(report.checks));
+  const check = report.checks.find((entry) => entry.id === CHECK);
+  assert.equal(check?.status, "ok", JSON.stringify(check));
+  const required = probes.filter((entry) => entry.mode === "box");
+  assert.equal(required.length, 3);
+  assert.ok((required[0]?.timeoutMs ?? 0) >= 4_200, `expected >= 4.2 s first slice, got ${required[0]?.timeoutMs}`);
+  assert.deepEqual(fake.containers(), []);
+});
+
+test("cold first required Bubblewrap probe can borrow from optional kept-snapshot reserve while kept-snapshots still passes", async () => {
+  const { fake, fields, path } = setup();
+  fake.withIdentityReset("bbbox/linux:1");
+  const state = world({
+    backend: (kv) => new DockerBackend(dockerConfig(fields), testContext(kv, "test", { id: "fake" }), { binary: fake.binary, readyTimeoutMs: 2_000 }),
+  });
+  const box = await readyBox(state);
+  for (const name of ["saved-one", "saved-two", "saved-three"]) {
+    const taken = (await state.snapshots.take(COMMAND, box, standing(box), { name })).snapshot!;
+    await state.snapshots.keep(COMMAND, standing(box), taken.id, { days: 7 });
+  }
+  await state.boxes.release(box.threadId, box.id, "done with it");
+
+  const clock = createTestClock();
+  let stateLsSeen = false;
+  let requiredRunCount = 0;
+  const probes: RecordedProbe[] = [];
+
+  class ColdFirstStartCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      const guarded = { ...runOptions, timeoutMs: Math.max(runOptions.timeoutMs ?? 0, TEST_PROCESS_GUARD_MS) };
+      if (args.includes("bbbox-codex-sandbox")) {
+        const mode = args.at(-1) ?? "";
+        const image = args[args.indexOf("-c") - 1] ?? "";
+        probes.push({ mode, image, timeoutMs: runOptions.timeoutMs });
+        const costMs = mode === "box" && requiredRunCount++ === 0 ? 4_500 : 1_500;
+        if (runOptions.timeoutMs !== undefined && runOptions.timeoutMs < costMs) {
+          clock.advance(runOptions.timeoutMs);
+          return { exitCode: null, stdout: "", stdoutTruncated: false, stderr: "", timedOut: true };
+        }
+        const result = await super.run(args, guarded);
+        clock.advance(costMs);
+        return result;
+      }
+      const result = await super.run(args, guarded);
+      if (args[0] === "--version") clock.advance(50);
+      else if (args[0] === "info") clock.advance(750);
+      else if (args[0] === "container" && args[1] === "ls" && !stateLsSeen) stateLsSeen = true;
+      else clock.advance(750);
+      return result;
+    }
+  }
+
+  const backend = new DockerBackend(
+    dockerConfig({ privileged: false, gpus: false, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(new MemoryStorage(), "test", { id: "fake" }),
+    { cliReachingAHostAnotherBackendMade: new ColdFirstStartCli(null, fake.binary), readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, undefined, clock);
+  assert.equal(report.ok, true, JSON.stringify(report.checks));
+  const check = report.checks.find((entry) => entry.id === CHECK);
+  assert.equal(check?.status, "ok", JSON.stringify(check));
+  const required = probes.filter((entry) => entry.mode === "box");
+  assert.equal(required.length, 3);
+  assert.ok((required[0]?.timeoutMs ?? 0) >= 4_500, `expected >= 4.5 s first slice, got ${required[0]?.timeoutMs}`);
+  const kept = report.checks.find((entry) => entry.id === "docker.kept-snapshots");
+  assert.equal(kept?.status, "ok", JSON.stringify(kept));
+  assert.match(kept.detail, /3 snapshots are kept/);
+});
