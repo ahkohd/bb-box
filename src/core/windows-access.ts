@@ -270,10 +270,13 @@ const LOAD_READER = `if (-not (${ps(READER_TYPE)} -as [type])) {
  */
 export function windowsAccessLoader(names: readonly string[], parent: string): string {
   if (!names.length) return "";
-  return `& {
+  const list = names.map(ps).join(", ");
+  return `$global:bbBoxAccessNames = [Collections.Generic.HashSet[string]]::new([string[]]@(${list}), [StringComparer]::OrdinalIgnoreCase)\r\n` +
+    `$global:bbBoxAccessFile = $PSCommandPath\r\n` +
+    `& {
   try {
   ${LOAD_READER}
-    $bbFound = [${READER_TYPE}]::Read(${ps(parent)}, [string[]]@(${names.map(ps).join(", ")}))
+    $bbFound = [${READER_TYPE}]::Read(${ps(parent)}, [string[]]@(${list}))
     for ($i = 0; $i -lt $bbFound.Length; $i += 2) { [Environment]::SetEnvironmentVariable($bbFound[$i], $bbFound[$i + 1]) }
   } catch {}
 }\r\n`;

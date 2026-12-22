@@ -34,33 +34,37 @@ const SETTINGS =
 
 /**
  * What a detached command's PowerShell runs once $f names its file: it reads
- * and deletes the file, takes on the environment variables in it, and runs
- * the command. Its output goes where the PowerShell's own does: the log.
+ * and deletes the file, takes on the non-access environment variables in it,
+ * loads the box's access variables in memory when an env file was named, and
+ * runs the command. Its output goes where the PowerShell's own does: the log.
  */
 const DETACHED =
   SETTINGS +
   "$a=Import-Clixml -LiteralPath $f;Remove-Item -LiteralPath $f;" +
   "foreach($k in $a.e.Keys){[Environment]::SetEnvironmentVariable($k,$a.e[$k])};" +
+  "if($a.a -and (Test-Path -LiteralPath $a.a)){. $a.a};" +
   "& ([scriptblock]::Create($a.c))";
 
 /**
- * Start-Detached { <command> } <log>. The command and the environment go in a
- * file in the temp directory, and WMI starts the new PowerShell in the
- * script's directory, through cmd, whose `> log 2>&1` makes the log, or NUL,
- * its standard output and error (#483). What the command runs inherits that
- * file, not a pipe: PowerShell does not wait for a GUI program, such as an
- * Electron app, and a pipe would close under it with its output lost. It
- * returns the PowerShell's process ID, not cmd's. $q is a double quote,
- * which the command line cannot carry. cmd's console starts hidden: in the
- * desktop session it was a window over the desktop for as long as the
- * command ran (#916). A GUI program the command starts shows as usual.
+ * Start-Detached { <command> } <log>. The command and its non-access
+ * environment go in a file in the temp directory, and WMI starts the new
+ * PowerShell in the script's directory, through cmd, whose `> log 2>&1` makes
+ * the log, or NUL, its standard output and error (#483). What the command
+ * runs inherits that file, not a pipe: PowerShell does not wait for a GUI
+ * program, such as an Electron app, and a pipe would close under it with its
+ * output lost. It returns the PowerShell's process ID, not cmd's. $q is a
+ * double quote, which the command line cannot carry. cmd's console starts
+ * hidden: in the desktop session it was a window over the desktop for as long
+ * as the command ran (#916). A GUI program the command starts shows as usual.
  */
 const DETACH =
   "function Start-Detached{param([Parameter(Mandatory)][string]$Command,[string]$Log);" +
   "$f=Join-Path ([IO.Path]::GetTempPath()) ('bb-box-'+[guid]::NewGuid().ToString('n')+'.xml');" +
   "$o=if($Log){$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Log)}else{'NUL'};" +
-  "$e=@{};foreach($v in Get-ChildItem env:){$e[$v.Name]=$v.Value};" +
-  "@{e=$e;c=$Command}|Export-Clixml -LiteralPath $f;" +
+  "$x=Get-Variable -Scope Global -Name bbBoxAccessNames -ValueOnly -ErrorAction Ignore;" +
+  "$g=Get-Variable -Scope Global -Name bbBoxAccessFile -ValueOnly -ErrorAction Ignore;" +
+  "$e=@{};foreach($v in Get-ChildItem env:){if(-not ($x -and $x.Contains($v.Name))){$e[$v.Name]=$v.Value}};" +
+  "@{e=$e;c=$Command;a=$g}|Export-Clixml -LiteralPath $f;" +
   `$b='$f='''+($f -replace '''','''''')+''';${DETACHED.replaceAll("'", "''")}';` +
   "$q=[char]34;$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{" +
   "CommandLine=$q+$env:ComSpec+$q+' /d /s /c '+$q+$q+[Environment]::ProcessPath+$q+' -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($b))+' >'+$q+$o+$q+' 2>&1'+$q;" +
