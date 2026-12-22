@@ -10,13 +10,14 @@
 
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
+import { DAEMON_INTERPRETERS, NODE_BOOLEAN_OPTIONS, NODE_NON_SCRIPT_OPTIONS, NODE_VALUE_OPTIONS, csharpStringSet } from "./daemon-match.ts";
 
 /**
  * The reader. Process.GetProcesses lists the processes; each is opened for
  * querying and reading only. A process's parent counts only if it started
- * first, as Windows reuses process IDs. A daemon is a process whose program
- * or first argument holds `parent`, with \ read as /. The PEB offsets are
- * those of 64-bit Windows, x64 and arm64 alike.
+ * first, as Windows reuses process IDs. A daemon is a process whose own
+ * program holds `parent`, or Node whose script does, with \ read as /. The
+ * PEB offsets are those of 64-bit Windows, x64 and arm64 alike.
  */
 const SOURCE = String.raw`using System;
 using System.Collections.Generic;
@@ -85,18 +86,66 @@ public static class @TYPE@ {
     return null;
   }
 
+  static readonly HashSet<string> Interpreters = ${csharpStringSet(DAEMON_INTERPRETERS, "OrdinalIgnoreCase")};
+  static readonly HashSet<string> NonScriptOptions = ${csharpStringSet(NODE_NON_SCRIPT_OPTIONS, "Ordinal")};
+  static readonly HashSet<string> ValueOptions = ${csharpStringSet(NODE_VALUE_OPTIONS, "Ordinal")};
+  static readonly HashSet<string> BooleanOptions = ${csharpStringSet(NODE_BOOLEAN_OPTIONS, "Ordinal")};
+
+  static bool MatchesParent(string value, string parent) {
+    return value != null && value.Replace('\\', '/').IndexOf(parent, StringComparison.OrdinalIgnoreCase) >= 0;
+  }
+
+  static bool IsShortNonScript(string opt) {
+    if (opt.Length < 2 || opt[0] != '-' || opt[1] == '-') return false;
+    bool nonScript = false;
+    for (int i = 1; i < opt.Length; i++) {
+      char c = opt[i];
+      if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) return false;
+      if (c == 'e' || c == 'p' || c == 'c' || c == 'i' || c == 'h' || c == 'v') nonScript = true;
+    }
+    return nonScript;
+  }
+
+  public static bool IsDaemonArgs(string[] args, string parent) {
+    if (args == null || args.Length < 1) return false;
+    if (MatchesParent(args[0], parent)) return true;
+    string prog = (args[0] ?? "").Replace('\\', '/');
+    int slash = prog.LastIndexOf('/');
+    if (slash >= 0) prog = prog.Substring(slash + 1);
+    if (!Interpreters.Contains(prog)) return false;
+    for (int i = 1; i < args.Length; i++) {
+      string arg = args[i] ?? "";
+      if (arg == "--") return i + 1 < args.Length && MatchesParent(args[i + 1], parent);
+      if (arg == "-") return false;
+      if (!arg.StartsWith("-", StringComparison.Ordinal)) return MatchesParent(arg, parent);
+      int eq = arg.IndexOf('=');
+      string opt = eq >= 0 ? arg.Substring(0, eq) : arg;
+      if (opt.StartsWith("--", StringComparison.Ordinal)) opt = opt.Replace('_', '-');
+      if (NonScriptOptions.Contains(opt) || IsShortNonScript(opt)) return false;
+      if (eq >= 0) continue;
+      if (ValueOptions.Contains(opt)) { i++; continue; }
+      if (BooleanOptions.Contains(opt) || opt.StartsWith("--no-", StringComparison.Ordinal)) continue;
+      if (i + 1 < args.Length) {
+        string next = args[i + 1] ?? "";
+        if (next.StartsWith("-", StringComparison.Ordinal)) continue;
+        if (MatchesParent(next, parent)) return true;
+        i++;
+      }
+    }
+    return false;
+  }
+
   static bool IsDaemon(Proc p, string parent, Dictionary<int, bool> known) {
     bool found;
     if (known.TryGetValue(p.Pid, out found)) return found;
     string line = CommandLine(p.Handle);
     int count = 0;
-    IntPtr argv = line == null ? IntPtr.Zero : CommandLineToArgvW(line, out count);
+    IntPtr argv = string.IsNullOrWhiteSpace(line) ? IntPtr.Zero : CommandLineToArgvW(line, out count);
     if (argv != IntPtr.Zero) {
       try {
-        for (int i = 0; i < Math.Min(count, 2) && !found; i++) {
-          string arg = Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size));
-          found = arg != null && arg.Replace('\\', '/').IndexOf(parent, StringComparison.OrdinalIgnoreCase) >= 0;
-        }
+        var args = new string[count];
+        for (int i = 0; i < count; i++) args[i] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size)) ?? "";
+        found = IsDaemonArgs(args, parent);
       } finally {
         LocalFree(argv);
       }

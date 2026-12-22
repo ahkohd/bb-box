@@ -73,7 +73,7 @@ import type { GeneralConfig } from "./config.ts";
 import type { CheckId } from "./checks.ts";
 import { backendOffersKind, type ImageConfig } from "./document.ts";
 import { quote } from "../transports/process.ts";
-import { accessFileRewrite, command, envScript, jobScript, timedOutExits, type Access, type Session } from "./in-box.ts";
+import { accessFileRewrite, accessNames, command, envScript, jobScript, timedOutExits, type Access, type Session } from "./in-box.ts";
 import { generateName, isFriendlyName, isMachineName } from "./names.ts";
 import { FORK_SAFE_PROBE_MS, MARKER_WRITE_MS, forkVerdict, identityStatusScript, parseIdentityStatus, readForkSafe, readForkSeen, readsForkSafetyAtStop, writeIdentityMarker, type ForkSafety, type HeldIdentity, type StoppedForkSafety } from "./identity.ts";
 import { forksOn } from "./snapshot.ts";
@@ -592,11 +592,11 @@ export function ownedByThread(threadId: string): boolean {
   return threadId !== SPARES && threadId !== OPERATOR;
 }
 
-const ENV_FILE_FORMAT = 2;
+const ENV_FILE_FORMAT = 3;
 
-function envFileStamp(box: Pick<BoxRecord, "capabilities" | "id" | "name" | "kind" | "threadId" | "enrol">): string {
+function envFileStamp(box: Pick<BoxRecord, "capabilities" | "id" | "name" | "kind" | "threadId" | "enrol">, names: readonly string[]): string {
   return createHash("sha256")
-    .update(JSON.stringify([ENV_FILE_FORMAT, box.capabilities.os, box.id, box.name, box.kind, ownedByThread(box.threadId) ? box.threadId : null, box.enrol.hostId]))
+    .update(JSON.stringify([ENV_FILE_FORMAT, box.capabilities.os, box.id, box.name, box.kind, ownedByThread(box.threadId) ? box.threadId : null, box.enrol.hostId, names]))
     .digest("hex")
     .slice(0, 16);
 }
@@ -719,7 +719,9 @@ export interface BoxesDeps {
    * Which of BB's variables commands in a box enrolled as a BB machine take
    * from its daemon, so they have the thread's access. Null for none.
    */
-  access?(box: BoxRecord): Promise<Access | null>;
+  access?(box: BoxRecord, options?: { readonly fresh?: symbol; readonly skipHolder?: boolean; readonly refreshHolder?: boolean }): Promise<Access | null>;
+  accessNames?(box: BoxRecord, options?: { readonly fresh?: symbol }): Promise<{ readonly names: readonly string[]; readonly known: boolean } | null>;
+  refreshHolder?(box: BoxRecord, names: readonly string[]): Promise<void>;
   /**
    * Why a box that does not answer is to be waited for, not released: bb-box
    * is reconnecting to the machine it runs on, as after an update (#415).
@@ -4218,6 +4220,9 @@ export class Boxes {
       return (await this.#read(started.threadId, started.id)) ?? started;
     }
     // A hard stop ends BB's daemon, and nothing in the box starts it again (017).
+    if (isEnrolledReadyBox(started)) {
+      await this.refreshEnvFile(started, signal, { skipHolder: true }).catch((error) => this.#deps.logError("update the env file", error));
+    }
     if (started.state === "ready" && started.enrol.state === "enrolled" && this.#deps.reconnect) {
       this.#waitFor(started.id, this.#deps.reconnect(started).catch((error) => this.#deps.logError("reconnect", error)));
     }
@@ -4405,6 +4410,9 @@ export class Boxes {
         if (installed) done = (await this.#read(current.threadId, current.id)) ?? done;
         else if (gpuRestarts && running && done) done = await this.#readUserspaceOrLog(done, options.signal, true);
         // The restart ended BB's daemon, as a stop does (017).
+        if (restart && done && isEnrolledReadyBox(done)) {
+          await this.refreshEnvFile(done, options.signal, { skipHolder: true }).catch((error) => this.#deps.logError("update the env file", error));
+        }
         if (restart && done?.state === "ready" && done.enrol.state === "enrolled" && this.#deps.reconnect) {
           const reconnecting = done;
           this.#waitFor(reconnecting.id, this.#deps.reconnect(reconnecting).catch((error) => this.#deps.logError("reconnect", error)));
@@ -5242,7 +5250,8 @@ export class Boxes {
     }
     // A transport that already runs commands in the desktop session needs no wrapper.
     const session = options.session === "desktop" && !capabilities.command?.inDesktopSession ? "desktop" : "default";
-    const env = await this.#envFile(box);
+    const fresh = this.#deps.reach?.notAnswering(box.id) ? Symbol() : undefined;
+    const env = await this.#envFile(box, fresh);
     // A Windows command in the desktop session runs through a scheduled task, which has no job yet.
     const jobs = options.job && !(capabilities.os === "windows" && session === "desktop") ? this.#jobsOf(box.id) : null;
     const job = jobs && options.job ? { id: options.job, forget: [...jobs.received], prune: !jobs.pruned } : undefined;
@@ -5335,45 +5344,82 @@ export class Boxes {
     return { box, job: { state: "ended", exitCode, stdout: result.stdout.slice(newline + 1), stderr: result.stderr, truncated: result.truncated } };
   }
 
-  async writeAccess(box: BoxRecord, signal?: AbortSignal): Promise<void> {
-    const env = await this.#envFile(box);
-    if (env === undefined) throw new BoxError("unreachable", `${PRODUCT} could not work out the access of box ${box.name}, so it wrote no access file there.`);
+  async writeAccess(
+    box: BoxRecord,
+    signal?: AbortSignal,
+    options?: { readonly fresh?: symbol; readonly skipHolder?: boolean; readonly refreshHolder?: boolean },
+  ): Promise<void> {
+    const fresh = options?.fresh ?? Symbol();
+    const built = await this.#envFileBuilt(box, fresh, options?.skipHolder, options?.refreshHolder);
+    if (built === undefined) throw new BoxError("unreachable", `${PRODUCT} could not work out the access of box ${box.name}, so it wrote no access file there.`);
     const transport = (await this.#backend(box).transports(box.guest!, box.kind)).command;
     if (!transport) throw new BoxError("unsupported", `${PRODUCT} cannot run commands in box ${box.name}: its kind has no command transport.`);
-    const result = await transport.run(accessFileRewrite(box.capabilities.os, env), { timeoutMs: 30_000, signal, maxOutputBytes: 4096 });
+    const result = await transport.run(accessFileRewrite(box.capabilities.os, built.env), { timeoutMs: 30_000, signal, maxOutputBytes: 4096 });
     if (result.exitCode !== 0) throw new BoxError("unreachable", `Writing the access file of box ${box.name} failed: ${result.stderr.trim() || `exit code ${result.exitCode}`}.`);
-    await this.#recordEnvFileStamp(box);
+    if (built.known) await this.#recordEnvFileStamp(box, this.#deps.accessNames ? built.names : []);
+  }
+
+  async refreshEnvFile(box: BoxRecord, signal?: AbortSignal, options?: { readonly fresh?: symbol; readonly skipHolder?: boolean }): Promise<boolean> {
+    if (!isEnrolledReadyBox(box)) return false;
+    const fresh = options?.fresh ?? Symbol();
+    const info = await this.#stampNames(box, fresh);
+    if (!info.known) return false;
+    if ((await this.#deps.kv.get<string>(envFileKey(box.id))) === envFileStamp(box, info.names)) return false;
+    await this.writeAccess(box, signal, { fresh, skipHolder: options?.skipHolder });
+    return true;
   }
 
   async clearEnvFileStamp(boxId: string): Promise<void> {
     await this.#deps.kv.delete(envFileKey(boxId));
   }
 
-  async #envFileCurrent(box: BoxRecord): Promise<boolean> {
-    return (await this.#deps.kv.get<string>(envFileKey(box.id))) === envFileStamp(box);
+  async #stampNames(box: BoxRecord, fresh?: symbol): Promise<{ readonly names: readonly string[]; readonly known: boolean }> {
+    if (!this.#deps.accessNames) return { names: [], known: true };
+    try {
+      const info = await this.#deps.accessNames(box, fresh === undefined ? undefined : { fresh });
+      if (!info) return { names: [], known: true };
+      return { names: accessNames(info), known: info.known };
+    } catch (error) {
+      this.#deps.logError("access", error);
+      return { names: [], known: false };
+    }
   }
 
-  async #needsEnvFile(box: BoxRecord): Promise<boolean> {
-    return isEnrolledReadyBox(box) && !(await this.#envFileCurrent(box));
+  async #needsEnvFile(box: BoxRecord, fresh?: symbol): Promise<boolean> {
+    if (!isEnrolledReadyBox(box)) return false;
+    const info = await this.#stampNames(box, fresh);
+    if (!info.known) return false;
+    return (await this.#deps.kv.get<string>(envFileKey(box.id))) !== envFileStamp(box, info.names);
   }
 
-  async #recordEnvFileStamp(box: BoxRecord): Promise<void> {
-    const stamp = envFileStamp(box);
+  async #recordEnvFileStamp(box: BoxRecord, names: readonly string[]): Promise<void> {
+    const stamp = envFileStamp(box, names);
     const current = await this.find(box.id);
-    if (!current || envFileStamp(current) !== stamp) return;
+    if (!current || envFileStamp(current, names) !== stamp) return;
     await this.#deps.kv.set(envFileKey(box.id), stamp).catch((error) => this.#deps.logError("record the env file stamp", error));
   }
 
   async #refreshEnvFiles(signal?: AbortSignal): Promise<void> {
+    const fresh = Symbol();
+    const holderRefreshes: Promise<void>[] = [];
     for (const box of await this.all()) {
       signal?.throwIfAborted();
-      if (this.#work.has(box.id) || this.#deps.reach?.notAnswering(box.id) || !this.#deps.backends.get(box.backend) || !(await this.#needsEnvFile(box))) continue;
-      await this.#chain(box.id, async () => {
-        const current = await this.#read(box.threadId, box.id);
-        if (!current || this.#deps.reach?.notAnswering(current.id) || !(await this.#needsEnvFile(current))) return;
-        await this.writeAccess(current, signal);
-      }).catch((error) => this.#deps.logError("update the env file", error));
+      if (this.#work.has(box.id) || this.#deps.reach?.notAnswering(box.id) || !this.#deps.backends.get(box.backend) || !isEnrolledReadyBox(box)) continue;
+      const info = await this.#stampNames(box, fresh);
+      if (!info.known) continue;
+      if ((await this.#deps.kv.get<string>(envFileKey(box.id))) !== envFileStamp(box, info.names)) {
+        await this.#chain(box.id, async () => {
+          const current = await this.#read(box.threadId, box.id);
+          if (!current || this.#deps.reach?.notAnswering(current.id) || !(await this.#needsEnvFile(current, fresh))) return;
+          await this.writeAccess(current, signal, { fresh, refreshHolder: current.threadId !== SPARES });
+        }).catch((error) => this.#deps.logError("update the env file", error));
+        continue;
+      }
+      if (this.#deps.refreshHolder && box.threadId !== SPARES && info.names.length > 0) {
+        holderRefreshes.push(this.#deps.refreshHolder(box, info.names).catch((error) => this.#deps.logError("access holder", error)));
+      }
     }
+    if (holderRefreshes.length > 0) await Promise.allSettled(holderRefreshes);
   }
 
   rejoining(boxId: string): Promise<void> | null {
@@ -5387,8 +5433,11 @@ export class Boxes {
   }
 
   /** Where commands in an enrolled box take the thread's access from, if from anywhere. */
-  async access(box: BoxRecord): Promise<Access | undefined> {
-    return (await this.#deps.access?.(box)) ?? undefined;
+  async access(
+    box: BoxRecord,
+    options?: { readonly fresh?: symbol; readonly skipHolder?: boolean; readonly refreshHolder?: boolean },
+  ): Promise<Access | undefined> {
+    return (await this.#deps.access?.(box, options)) ?? undefined;
   }
 
   /**
@@ -5418,7 +5467,16 @@ export class Boxes {
    * where to take the thread's access from. Undefined leaves the file as it
    * is, when the access cannot be worked out.
    */
-  async #envFile(box: BoxRecord): Promise<string | undefined> {
+  async #envFile(box: BoxRecord, fresh?: symbol): Promise<string | undefined> {
+    return (await this.#envFileBuilt(box, fresh))?.env;
+  }
+
+  async #envFileBuilt(
+    box: BoxRecord,
+    fresh?: symbol,
+    skipHolder?: boolean,
+    refreshHolder?: boolean,
+  ): Promise<{ readonly env: string; readonly names: readonly string[]; readonly known: boolean } | undefined> {
     const variables: Record<string, string> = {
       BB_BOX_ID: box.id,
       BB_BOX_NAME: box.name,
@@ -5426,10 +5484,18 @@ export class Boxes {
     };
     const fallbacks = ownedByThread(box.threadId) ? { BB_THREAD_ID: box.threadId } : undefined;
     const hostId = box.enrol.hostId;
-    if (!hostId) return envScript(box.capabilities.os, variables, undefined, fallbacks);
+    if (!hostId) return { env: envScript(box.capabilities.os, variables, undefined, fallbacks), names: [], known: true };
     variables.BB_HOST_ID = hostId;
     try {
-      return envScript(box.capabilities.os, variables, await this.access(box), fallbacks);
+      const access = await this.access(
+        box,
+        fresh === undefined && !skipHolder && !refreshHolder ? undefined : { fresh, skipHolder, refreshHolder },
+      );
+      return {
+        env: envScript(box.capabilities.os, variables, access, fallbacks),
+        names: accessNames(access),
+        known: access?.known !== false,
+      };
     } catch (error) {
       this.#deps.logError("access", error);
       return undefined;

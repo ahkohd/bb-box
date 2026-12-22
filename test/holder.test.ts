@@ -313,3 +313,19 @@ test("the host entry's access says which of the names its call did not bring", a
   process.env.BBBOX_TEST_TOKEN = "value";
   assert.deepEqual((await harness.experimental_call("access", { names: ["PATH", "BBBOX_TEST_TOKEN"] })).missing, []);
 });
+
+test("refresh calls the host entry immediately and awaits completion even inside CHECK_MS, and skips empty names", async () => {
+  const w = world();
+  await w.holders.ensure("host_a", ["GH_TOKEN"]);
+  assert.equal(w.calls.length, 1);
+
+  await w.holders.refresh("host_a", []);
+  assert.equal(w.calls.length, 1);
+
+  const release = w.slow();
+  const refreshing = w.holders.refresh("host_a", ["GH_TOKEN"]);
+  assert.equal(await wentOn(refreshing), false);
+  assert.equal(w.calls.length, 2);
+  release();
+  await refreshing;
+});

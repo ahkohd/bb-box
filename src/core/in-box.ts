@@ -7,6 +7,7 @@ import { posix } from "node:path";
 import { DESKTOP_EXITS, desktopScript, powershellCommand } from "../transports/powershell.ts";
 import { LOADS_ENV } from "../transports/process.ts";
 import type { GuestOs } from "../transports/types.ts";
+import { AWK_DAEMON_MATCHER } from "./daemon-match.ts";
 import { WINDOWS_ACCESS_SETUP, windowsAccessCheck, windowsAccessLoader } from "./windows-access.ts";
 
 export { DESKTOP_EXITS };
@@ -42,6 +43,7 @@ export interface Access {
    * undefined; when empty, BB gives none, so nothing is waited for.
    */
   readonly required?: readonly string[];
+  readonly known?: boolean;
 }
 
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -417,8 +419,8 @@ function windowsTimeout(timeoutMs: number | undefined): string {
 }
 
 /** The names to take, valid and once each. */
-function accessNames(access: Access): string[] {
-  return [...new Set(access.names.filter((name) => NAME.test(name)))].sort();
+export function accessNames(access: Pick<Access, "names"> | undefined): string[] {
+  return [...new Set((access?.names ?? []).filter((name) => NAME.test(name)))].sort();
 }
 
 /**
@@ -435,9 +437,15 @@ function accessLoader(access: Access): string {
   const pattern = sh(`^(${names.join("|")})=`);
   return String.raw`bb_box_access() (
   PATH="${"$"}{PATH:+${"$"}PATH:}/usr/bin:/bin"
-  ps -u "$(id -u)" -o pid= -o ppid= -o etimes= -o args= 2>/dev/null |
-    awk -v parent=${sh(access.parent)} '{ up[$1] = $2; age[$1] = $3; program[$1] = $5 }
-      END { for (pid in up) for (a = up[pid]; a in up; a = up[a]) if (index(program[a], parent)) { print age[pid], pid; break } }' |
+  ps -ww -u "$(id -u)" -o pid= -o ppid= -o etimes= -o args= 2>/dev/null |
+    LC_ALL=C awk -v parent=${sh(access.parent)} '
+      ${AWK_DAEMON_MATCHER}
+      BEGIN { bb_init_daemon_matcher() }
+      {
+        up[$1] = $2; age[$1] = $3
+        if (index($0, parent) && bb_is_daemon(4, parent)) daemon[$1] = 1
+      }
+      END { for (pid in up) for (a = up[pid]; a in up; a = up[a]) if (a in daemon) { print age[pid], pid; break } }' |
     sort -k1,1n -k2,2nr | {
       best= most=0
       while read -r _ pid; do
@@ -470,6 +478,7 @@ function macAccessLoader(access: Access): string {
   PATH="${"$"}{PATH:+${"$"}PATH:}/usr/bin:/bin"
   LC_ALL=en_US.UTF-8 ps -ww -U "$(id -u)" -o pid= -o ppid= -o etime= -o command= 2>/dev/null |
     LC_ALL=C awk -v parent=${sh(access.parent)} -v names=${sh(names.join(" "))} '
+      ${AWK_DAEMON_MATCHER}
       function secs(t, p, n) { n = split(t, p, /[-:]/); return p[n] + 60 * p[n - 1] + 3600 * p[n - 2] + 86400 * p[n - 3] }
       function decode(s, out, c) {
         while (match(s, /\\[0-3][0-7][0-7]/)) {
@@ -483,13 +492,14 @@ function macAccessLoader(access: Access): string {
         while ((i = index(s, q))) { out = out substr(s, 1, i - 1) q "\\" q q; s = substr(s, i + 1) }
         return q out s q
       }
-      BEGIN { q = "\047"; n = split(names, list, " "); for (i = 1; i <= n; i++) wanted[list[i]] = 1 }
+      BEGIN { bb_init_daemon_matcher(); q = "\047"; n = split(names, list, " "); for (i = 1; i <= n; i++) wanted[list[i]] = 1 }
       $1 ~ /^[0-9]+$/ {
-        up[$1] = $2; age[$1] = secs($3); program[$1] = $5
+        up[$1] = $2; age[$1] = secs($3)
+        if (index($0, parent) && bb_is_daemon(4, parent)) daemon[$1] = 1
         line = $0; sub(/^ *[0-9]+ +[0-9]+ +[^ ]+ +/, "", line); args[$1] = line
       }
       END {
-        for (pid in up) for (a = up[pid]; a in up; a = up[a]) if (index(program[a], parent)) { pids = pids (pids == "" ? "" : ",") pid; break }
+        for (pid in up) for (a = up[pid]; a in up; a = up[a]) if (a in daemon) { pids = pids (pids == "" ? "" : ",") pid; break }
         if (pids == "") exit
         ps = "LC_ALL=en_US.UTF-8 ps -E -ww -o pid= -o command= -p " pids " 2>/dev/null"
         while ((ps | getline line) > 0) {
@@ -653,7 +663,11 @@ export function accessCheck(os: GuestOs, access: Access): string | null {
   return (
     `if ${set}; then exit ${ACCESS_CHECK_EXITS.found}; fi\n` +
     `ps -ww -U "$(id -u)" -o command= 2>/dev/null |\n` +
-    `  awk -v parent=${sh(access.parent)} 'index($2, parent) { found = 1 } END { exit !found }' && exit ${ACCESS_CHECK_EXITS.waiting}\n` +
+    `  LC_ALL=C awk -v parent=${sh(access.parent)} '\n` +
+    `${AWK_DAEMON_MATCHER}\n` +
+    `BEGIN { bb_init_daemon_matcher() }\n` +
+    `index($0, parent) && bb_is_daemon(1, parent) { found = 1; exit }\n` +
+    `END { exit !found }' && exit ${ACCESS_CHECK_EXITS.waiting}\n` +
     `exit ${ACCESS_CHECK_EXITS.noDaemon}\n`
   );
 }
