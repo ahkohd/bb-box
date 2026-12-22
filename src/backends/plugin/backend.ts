@@ -30,6 +30,7 @@ import { MacVmHelper, macVmHelperCommand } from "../mac-vm-helper.ts";
 import { storedKeyPair } from "../ssh-key.ts";
 import { CUA_VERSION } from "../tart/backend.ts";
 import {
+  AudienceError,
   BackendError,
   type AcquireHooks,
   type Backend,
@@ -208,16 +209,23 @@ export interface PluginBackendOptions {
 function sleepFor(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason);
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        reject(signal.reason);
-      },
-      { once: true },
-    );
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+class BackendDisposedError extends AudienceError {
+  constructor(message: string, agentMessage: string) {
+    super(message, agentMessage);
+    this.name = "BackendDisposedError";
+  }
 }
 
 function errorCodeOf(error: unknown): string | null {
@@ -527,11 +535,41 @@ export class PluginBackend implements Backend {
   }
 
   #setPluginStatus(next: string): void {
+    if (this.#disposed) return;
     const wasUnavailable = this.#pluginStatus !== null && this.#pluginStatus !== "running";
     const isUnavailable = next !== "running";
     if (this.#pluginStatus === next) return;
     this.#pluginStatus = next;
     if (wasUnavailable !== isUnavailable) this.#context.kindsChanged?.();
+  }
+
+  #disposedError(): BackendDisposedError {
+    return new BackendDisposedError(
+      `${this.label} was reloaded or stopped while acquiring this box.`,
+      `${this.#agentLabel()} was reloaded or stopped while acquiring this box.`,
+    );
+  }
+
+  async #sleepDuringAcquire(ms: number, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    if (this.#disposed) throw this.#disposedError();
+    const combined = AbortSignal.any([signal, this.#disposeController.signal]);
+    let onDispose!: () => void;
+    const disposePromise = new Promise<never>((_resolve, reject) => {
+      onDispose = () => reject(this.#disposedError());
+      this.#disposeController.signal.addEventListener("abort", onDispose, { once: true });
+    });
+    try {
+      await Promise.race([this.#sleep(ms, combined), disposePromise]);
+      if (signal.aborted) throw signal.reason;
+      if (this.#disposed) throw this.#disposedError();
+    } catch (error) {
+      if (signal.aborted) throw signal.reason;
+      if (this.#disposed) throw this.#disposedError();
+      throw error;
+    } finally {
+      this.#disposeController.signal.removeEventListener("abort", onDispose);
+    }
   }
 
   async #call<T>(method: string, input: unknown, parse: (raw: unknown) => T, signal?: AbortSignal): Promise<T> {
@@ -574,15 +612,10 @@ export class PluginBackend implements Backend {
     signal: AbortSignal,
   ): Promise<T> {
     signal.throwIfAborted();
+    if (this.#disposed) throw this.#disposedError();
     const remaining = waitDeadline - this.#now();
     if (remaining <= 0) throw new QueueWaitLimitError();
     const rpcController = new AbortController();
-    const onDispose = () => rpcController.abort(this.#disposeController.signal.reason);
-    if (this.#disposeController.signal.aborted) {
-      onDispose();
-    } else {
-      this.#disposeController.signal.addEventListener("abort", onDispose, { once: true });
-    }
     let timedOut = false;
     let delivered = false;
     let cleanedUp = false;
@@ -593,7 +626,6 @@ export class PluginBackend implements Backend {
         clearTimeout(lateCleanupTimer);
         lateCleanupTimer = undefined;
       }
-      this.#disposeController.signal.removeEventListener("abort", onDispose);
     };
     const rpcPromise = this.#call(method, input, parse, rpcController.signal);
     void rpcPromise.then(clearLateCleanup, clearLateCleanup);
@@ -619,6 +651,15 @@ export class PluginBackend implements Backend {
       };
       signal.addEventListener("abort", onCallerAbort, { once: true });
     });
+    let onDispose!: () => void;
+    const disposePromise = new Promise<never>((_resolve, reject) => {
+      onDispose = () => {
+        const disposedError = this.#disposedError();
+        attachLateCleanup(disposedError);
+        reject(disposedError);
+      };
+      this.#disposeController.signal.addEventListener("abort", onDispose, { once: true });
+    });
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
         timedOut = true;
@@ -628,13 +669,20 @@ export class PluginBackend implements Backend {
       timer.unref?.();
     });
     try {
-      const result = await Promise.race([rpcPromise, timeoutPromise, abortPromise]);
+      const result = await Promise.race([rpcPromise, timeoutPromise, abortPromise, disposePromise]);
       if (signal.aborted) {
         if (!cleanedUp) {
           cleanedUp = true;
           void this.#cleanupLateResponse(method, result);
         }
         throw signal.reason;
+      }
+      if (this.#disposed) {
+        if (!cleanedUp) {
+          cleanedUp = true;
+          void this.#cleanupLateResponse(method, result);
+        }
+        throw this.#disposedError();
       }
       if (timedOut || this.#now() >= waitDeadline) {
         const shouldCleanInCaller = !cleanedUp;
@@ -656,11 +704,14 @@ export class PluginBackend implements Backend {
       return result;
     } catch (error) {
       if (error instanceof QueueWaitLimitError) throw error;
-      if (timedOut && !signal.aborted) throw new QueueWaitLimitError();
+      if (signal.aborted) throw signal.reason;
+      if (this.#disposed) throw this.#disposedError();
+      if (timedOut) throw new QueueWaitLimitError();
       throw error;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       signal.removeEventListener("abort", onCallerAbort);
+      this.#disposeController.signal.removeEventListener("abort", onDispose);
     }
   }
 
@@ -935,7 +986,16 @@ export class PluginBackend implements Backend {
   }
 
   async acquire(box: BoxIdentity, previous: Guest | null, hooks: AcquireHooks, signal: AbortSignal): Promise<Guest> {
-    const described = await this.#ensureDescribe(signal);
+    signal.throwIfAborted();
+    if (this.#disposed) throw this.#disposedError();
+    const acquireSignal = AbortSignal.any([signal, this.#disposeController.signal]);
+    const described = await this.#ensureDescribe(acquireSignal).catch((error) => {
+      if (signal.aborted) throw signal.reason;
+      if (this.#disposed) throw this.#disposedError();
+      throw error;
+    });
+    if (signal.aborted) throw signal.reason;
+    if (this.#disposed) throw this.#disposedError();
     const offer = described.kinds.find((entry) => entry.kind === box.kind);
     if (!offer) throw new BackendError("unsupported", `${this.label} does not offer ${box.kind}.`);
     const chosenSize = pickPluginSize(offer, box.size, { largest: box.largest === true });
@@ -1030,6 +1090,7 @@ export class PluginBackend implements Backend {
       await step("queue", async () => {
         while (!machine) {
           signal.throwIfAborted();
+          if (this.#disposed) throw this.#disposedError();
           if (this.#now() >= waitDeadline) failWaitLimit();
 
           if (!ticket) {
@@ -1046,16 +1107,20 @@ export class PluginBackend implements Backend {
               if (error instanceof QueueWaitLimitError) {
                 failWaitLimit({ lateTicket: error.lateTicket, lateMachineRef: error.lateMachineRef });
               }
-              if (signal.aborted || error instanceof PluginContractError || error instanceof PluginUnavailableError) throw error;
+              if (signal.aborted) throw signal.reason;
+              if (this.#disposed || error instanceof BackendDisposedError) throw this.#disposedError();
+              if (error instanceof PluginContractError || error instanceof PluginUnavailableError) throw error;
               const remaining = waitDeadline - this.#now();
               if (remaining <= 0) failWaitLimit();
-              await this.#sleep(Math.min(RPC_RETRY_DELAY_MS, remaining), signal);
+              await this.#sleepDuringAcquire(Math.min(RPC_RETRY_DELAY_MS, remaining), signal);
               continue;
             }
             if ("refused" in acquired) {
               throw new BackendError("no_capacity", `${this.label} refused the request: ${acquired.refused}`, `${this.#agentLabel()} refused the request.`);
             }
             ticket = acquired.ticket;
+            if (signal.aborted) throw signal.reason;
+            if (this.#disposed) throw this.#disposedError();
             await this.#saveRecord({ ...baseRecord, ticket });
           }
 
@@ -1067,10 +1132,12 @@ export class PluginBackend implements Backend {
             if (error instanceof QueueWaitLimitError) {
               failWaitLimit({ lateTicket: error.lateTicket, lateMachineRef: error.lateMachineRef });
             }
-            if (signal.aborted || error instanceof PluginContractError || error instanceof PluginUnavailableError) throw error;
+            if (signal.aborted) throw signal.reason;
+            if (this.#disposed || error instanceof BackendDisposedError) throw this.#disposedError();
+            if (error instanceof PluginContractError || error instanceof PluginUnavailableError) throw error;
             const remaining = waitDeadline - this.#now();
             if (remaining <= 0) failWaitLimit();
-            await this.#sleep(Math.min(RPC_RETRY_DELAY_MS, remaining), signal);
+            await this.#sleepDuringAcquire(Math.min(RPC_RETRY_DELAY_MS, remaining), signal);
             continue;
           }
 
@@ -1095,6 +1162,8 @@ export class PluginBackend implements Backend {
               throw error;
             }
             machine = polled.machine;
+            if (signal.aborted) throw signal.reason;
+            if (this.#disposed) throw this.#disposedError();
             const untilMs = Date.parse(machine.until);
             leaseDurationMs = Number.isFinite(untilMs) && untilMs > nowMs ? untilMs - nowMs : minutes * 60_000;
             certIssuedAt = machine.ssh.certificate ? nowMs : null;
@@ -1110,10 +1179,12 @@ export class PluginBackend implements Backend {
           await hooks.waiting?.(personWaitWords, agentWaitWords);
           const remaining = waitDeadline - this.#now();
           if (remaining <= 0) failWaitLimit();
-          await this.#sleep(Math.min(this.#pollIntervalMs, remaining), signal);
+          await this.#sleepDuringAcquire(Math.min(this.#pollIntervalMs, remaining), signal);
         }
       });
 
+      if (signal.aborted) throw signal.reason;
+      if (this.#disposed) throw this.#disposedError();
       await hooks.waiting?.(null, null);
       const readyMachine = machine!;
       const readyRecord: StoredPluginRecord = {
@@ -1133,18 +1204,18 @@ export class PluginBackend implements Backend {
 
       const command = await this.#transportFor(readyRecord, readyMachine);
       const sshDeadline = this.#now() + (this.#options.readyTimeoutMs ?? SSH_READY_TIMEOUT_MS);
-      await step("ssh", () => this.#waitForSsh(command, readyMachine.ref, sshDeadline, signal));
+      await step("ssh", () => this.#waitForSsh(command, readyMachine.ref, sshDeadline, acquireSignal));
       await this.#syncJumpTofu();
 
       if (offer.kind === "macos" || offer.kind === "macos-desktop") {
         await step("shell", () =>
           prepareMacZshenv(command, `${this.label} machine ${readyMachine.ref}`, {
             ...(this.#options.zshenvScript !== undefined ? { zshenvScript: this.#options.zshenvScript } : {}),
-            signal,
+            signal: acquireSignal,
           }),
         );
         if (described.grants === "tcc") {
-          await step("grants", () => this.#readyMacGrants(command, readyMachine.ref, signal));
+          await step("grants", () => this.#readyMacGrants(command, readyMachine.ref, acquireSignal));
         }
         if (offer.kind === "macos-desktop") {
           await step("desktop", () =>
@@ -1152,14 +1223,14 @@ export class PluginBackend implements Backend {
               writeTcc: described.grants === "tcc",
               ...(this.#options.desktopScript !== undefined ? { desktopScript: this.#options.desktopScript } : {}),
               ...(this.#options.streamSource !== undefined ? { streamSource: this.#options.streamSource } : {}),
-              signal,
+              signal: acquireSignal,
             }),
           );
           await step("computer use", () =>
             prepareMacComputerUse(command, `${this.label} machine ${readyMachine.ref}`, {
               writeTcc: described.grants === "tcc",
               ...(this.#options.cuaScript !== undefined ? { cuaScript: this.#options.cuaScript } : {}),
-              signal,
+              signal: acquireSignal,
             }),
           );
         }
@@ -1167,9 +1238,11 @@ export class PluginBackend implements Backend {
 
       const tailnet = this.#context.tailnet?.() ?? null;
       if (tailnet) {
-        await step("tailnet", () => this.#joinTailnet(command, readyMachine.ref, box.name, offer.kind, tailnet, signal));
+        await step("tailnet", () => this.#joinTailnet(command, readyMachine.ref, box.name, offer.kind, tailnet, acquireSignal));
       }
 
+      if (signal.aborted) throw signal.reason;
+      if (this.#disposed) throw this.#disposedError();
       this.#scheduleBoxUpkeep(readyRecord);
       return guest;
     } catch (error) {
@@ -1182,6 +1255,8 @@ export class PluginBackend implements Backend {
         await cancelTicketBestEffort();
       }
       await this.#deleteRecordByRequestId(requestId);
+      if (signal.aborted) throw signal.reason;
+      if (this.#disposed) throw this.#disposedError();
       throw error;
     }
   }

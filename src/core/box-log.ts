@@ -108,7 +108,7 @@ export const EVENT_WHAT: Readonly<Record<BoxEventKind, string>> = {
   gone: `Deleted outside ${PRODUCT}`,
 };
 
-function endedSentence(words: string): string {
+export function endedSentence(words: string): string {
   const trimmed = words.trim();
   const endsWithOutputLines = trimmed.includes("\n");
   return /[.!?]$/.test(trimmed) || endsWithOutputLines ? trimmed : `${trimmed}.`;
@@ -122,6 +122,7 @@ export function foundBy(event: Pick<BoxEvent, "kind" | "by" | "observed">): bool
 }
 
 export function eventSentence(event: Pick<BoxEvent, "kind" | "words"> & Partial<Pick<BoxEvent, "by" | "observed">>, by: string | null): string {
+  if (event.kind === "gone" && event.words) return endedSentence(event.words);
   const what = event.by && foundBy({ kind: event.kind, by: event.by, observed: event.observed }) ? FOUND_WHAT[event.kind]! : EVENT_WHAT[event.kind];
   const who = by && !WHAT_NAMES_WHO.has(event.kind) ? ` ${by}` : "";
   return `${what}${who}.${event.words ? ` ${endedSentence(event.words)}` : ""}`;

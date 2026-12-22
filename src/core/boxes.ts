@@ -111,7 +111,7 @@ import {
   type SlotKind,
 } from "./device-host.ts";
 import { chooseResize, chooseSize, defaultSize, describeSize, formatMiB, kindSizes, sameMachineSize, sameSize, type SizeRequest } from "./sizes.ts";
-import { BY_OUTSIDE, EVENT_WORDS_BYTES, POWER_OF_KIND, UNKNOWN_ACTOR, byBbBox, openStop, utf8Prefix, type Actor, type BoxEvent, type BoxEventKind, type BoxLog, type TransferredAway, type Observation } from "./box-log.ts";
+import { BY_OUTSIDE, EVENT_WORDS_BYTES, POWER_OF_KIND, UNKNOWN_ACTOR, byBbBox, endedSentence, openStop, utf8Prefix, type Actor, type BoxEvent, type BoxEventKind, type BoxLog, type TransferredAway, type Observation } from "./box-log.ts";
 import { factSize, madeFacts, powerOfState, type Asker } from "./box-stats.ts";
 import { POWER_CHECK_GAP_MS } from "./reach.ts";
 import { forkCapacityWords, forkCapacityWordsForAgent } from "./snapshot-refusals.ts";
@@ -883,7 +883,7 @@ function heldWords(box: Pick<BoxRecord, "name" | "threadId">, doing: string): Bo
   return new BoxError("try_again", `${stays} Try again once that is done. ${running}`, `${stays} ${running}`);
 }
 
-function transferRefusal(box: BoxRecord, to: string): BoxError | null {
+function transferRefusal(box: BoxRecord, to: string, goneReason: string | null = null): BoxError | null {
   if (box.threadId === SPARES) return refusedWithNextStepForPeople("unsupported", `Box ${box.name} is a spare, which no one holds until an acquire claims it.`, "Acquire a box for the thread instead.");
   if (box.role === "machine") return refusedWithNextStepForPeople("unsupported", `Box ${box.name} is thread ${box.threadId}'s own BB machine, which BB removes with the thread, so it cannot change hands.`, "Acquire a box for the other thread instead.");
   if (to === SPARES) return new BoxError("invalid_value", `A box goes to a thread or to your machines, not to the spares.`, `A box goes to a thread or to the user's machines, not to the spares.`);
@@ -893,7 +893,9 @@ function transferRefusal(box: BoxRecord, to: string): BoxError | null {
     return refusedWithNextStepForPeople("released", releasing, to === OPERATOR ? "Acquire another of your machines instead." : `Thread ${to} can acquire a box of its own instead.`);
   }
   if (box.state === "gone") {
-    const deleted = `Box ${box.name}'s guest was deleted outside ${PRODUCT}, so there is nothing to transfer.`;
+    const deleted = goneReason
+      ? `${endedSentence(goneReason)} There is nothing to transfer.`
+      : `Box ${box.name}'s guest was deleted outside ${PRODUCT}, so there is nothing to transfer.`;
     return refusedWithNextStepForPeople("released", deleted, "Release it instead.", box.usersMachine ? `${deleted} ${ONLY_THE_USER_RELEASES_USERS_MACHINE}` : deleted);
   }
   if (box.state === "failed") {
@@ -1211,10 +1213,12 @@ const OUTSIDE_CHAIN = true;
 const POWER_READ = true;
 
 /** What a guest's power says about a box that is settled, or moving when `moving`: the change, empty for none. */
+const DEFAULT_GONE_ERROR = `The guest was deleted outside ${PRODUCT}.`;
+
 function observed(current: BoxRecord, power: PowerState | null, moving = false, goneReason?: string): Partial<BoxRecord> {
   const settled = current.state === "ready" || current.state === "stopped" || current.state === "gone";
   if (!settled && !(moving && leftMoving(current))) return {};
-  if (power === null) return { state: "gone", error: goneReason ?? `The guest was deleted outside ${PRODUCT}.` };
+  if (power === null) return { state: "gone", error: goneReason ?? DEFAULT_GONE_ERROR };
   // The provider cannot tell, for example a machine that does not answer: keep what we know.
   if (power === "unknown") return {};
   const state = power === "running" ? "ready" : "stopped";
@@ -1668,9 +1672,24 @@ export class Boxes {
     });
   }
 
+  #recordedGoneReason(box: BoxRecord): string | null {
+    const reason = box.error?.trim();
+    if (!reason || reason === DEFAULT_GONE_ERROR) return null;
+    const backendGone = this.#deps.backends.get(box.backend)?.goneReason?.trim();
+    if (backendGone && reason === backendGone) return null;
+    return reason;
+  }
+
   #logEnd(box: BoxRecord): void {
     if (box.state === "failed") this.#acquireFailed(box);
-    if (box.state === "gone") this.#event(box, "gone", BY_OUTSIDE, { observed: { state: "gone", at: this.#now(), from: box.backendLabel }, backend: box.backendLabel });
+    if (box.state === "gone") {
+      const words = this.#recordedGoneReason(box);
+      this.#event(box, "gone", BY_OUTSIDE, {
+        ...(words ? { words } : {}),
+        observed: { state: "gone", at: this.#now(), from: box.backendLabel },
+        backend: box.backendLabel,
+      });
+    }
   }
 
   #acquireFailed(box: BoxRecord): void {
@@ -1819,7 +1838,7 @@ export class Boxes {
         const label = KIND_INFO[kind]?.label ?? kind;
         if (withheld === null) return { kind, label, words: `Being checked: ${PRODUCT} asked its backends whether they can make them now, and none had answered ${waitMs / 1000} s later` };
         if (!withheld.length) return null;
-        return { kind, label, words: `Not now: ${withheld.map((offer) => `${this.#providerName(offer.backend)} offers them, but not now: ${offer.why}`).join(" ")}` };
+        return { kind, label, words: withheld.map((offer) => `${this.#providerName(offer.backend)} offers them, but not now: ${offer.why}`).join(" ") };
       }),
     );
     return answers.filter((answer): answer is UnofferedKind => answer !== null);
@@ -3915,7 +3934,7 @@ export class Boxes {
 
   async transfer(from: string, ref: string, to: string, who: Actor = UNKNOWN_ACTOR): Promise<TransferAnswer> {
     const box = await this.get(from, ref);
-    const refused = transferRefusal(box, to);
+    const refused = transferRefusal(box, to, box.state === "gone" ? this.#recordedGoneReason(box) : null);
     if (refused) throw refused;
     const doing = this.#transferHold(box) ?? (this.#work.has(box.id) ? HAS_WORK_IN_PROGRESS : null);
     if (doing) throw heldWords(box, doing);
@@ -3966,7 +3985,7 @@ export class Boxes {
       if (now) throw changedHands(box, now);
       throw new BoxError("released", `Box ${box.name} was released before this could run, so nothing was transferred.`);
     }
-    const refused = transferRefusal(current, to);
+    const refused = transferRefusal(current, to, current.state === "gone" ? this.#recordedGoneReason(current) : null);
     if (refused) throw refused;
     const doing = this.#transferHold(current);
     if (doing) throw heldWords(current, doing);
@@ -4986,6 +5005,7 @@ export class Boxes {
   #require(box: BoxRecord, state: BoxState): void {
     if (box.restoring && box.state !== "releasing") throw new BoxError("not_ready", restoringWords(box, box.restoring));
     if (box.state === state && box.guest) return;
+    const goneReason = box.state === "gone" ? this.#recordedGoneReason(box) : null;
     const reasons = (deadBoxEnds: string): Record<BoxState, string> => ({
       acquiring: `Box ${box.name} is still being acquired. Check its status in a few seconds.`,
       starting: restarting(box)
@@ -4997,7 +5017,7 @@ export class Boxes {
         ? `Box ${box.name} is stopped. ${stopWords(box)} Check its status in a few seconds.`
         : `Box ${box.name} is stopped.${box.unrequestedStop ? ` ${stopWords(box)}` : ""} Start it first.`,
       failed: `Box ${box.name} failed: ${box.error ?? "unknown error"} ${deadBoxEnds}`,
-      gone: `Box ${box.name} no longer exists at its provider. ${deadBoxEnds}`,
+      gone: `${goneReason ? endedSentence(goneReason) : `Box ${box.name} no longer exists at its provider.`} ${deadBoxEnds}`,
       releasing: `Box ${box.name} is being released.`,
     });
     const said = reasons(RELEASE_AND_ACQUIRE)[box.state];

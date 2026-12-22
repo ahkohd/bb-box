@@ -1896,12 +1896,30 @@ test("enrolment failure names all three routes for people and only the routes th
   t.after(() => harness.lifecycle.dispose());
   world.bootstrapError = "Sign in to your bb account to use bb connect";
   world.systemConfig = {
-    generalSettings: { defaultMachineAccess: "direct", machineServerUrl: "http://192.0.2.10:3000" },
+    generalSettings: { machineServerUrl: "http://192.0.2.10:3000" },
     serverAccess: {
-      defaultProviderId: "bb-connect",
+      effectiveUrl: "http://192.0.2.10:3000",
+      urlSource: "setting",
+      localNetwork: { bindHost: "127.0.0.1", addresses: [], listenerError: null },
       providers: [
-        { id: "bb-connect", displayName: "bb connect", availability: { status: "setup-required", message: "Sign in to your bb account to use bb connect" } },
-        { id: "direct", displayName: "Manual", availability: { status: "available" } },
+        {
+          id: "connect",
+          displayName: "bb connect",
+          description: "Use a private getbb.app address.",
+          pluginId: "connect",
+          routeKind: "relay",
+          availability: { status: "setup-required", message: "Sign in to your bb account to use bb connect" },
+          urls: [],
+        },
+        {
+          id: "direct",
+          displayName: "Manual",
+          description: "Use your own domain or network address.",
+          pluginId: null,
+          routeKind: "custom",
+          availability: { status: "available", serverUrl: "http://192.0.2.10:3000" },
+          urls: ["http://192.0.2.10:3000"],
+        },
       ],
     },
   };
@@ -1919,6 +1937,50 @@ test("enrolment failure names all three routes for people and only the routes th
   assert.match(text(threadRefusal), /its enrolment as a BB machine failed: This BB has a machine access URL, and no bb account or BB Box tailnet\./);
   assert.doesNotMatch(text(threadRefusal), /Sign in to your bb account/);
   assert.doesNotMatch(text(threadRefusal), /A box can enrol through/);
+
+  world.systemConfig = {
+    generalSettings: { machineServerUrl: null },
+    serverAccess: {
+      effectiveUrl: null,
+      urlSource: null,
+      localNetwork: { bindHost: "127.0.0.1", addresses: [], listenerError: null },
+      providers: [
+        {
+          id: "connect",
+          displayName: "bb connect",
+          description: "Use a private getbb.app address.",
+          pluginId: "connect",
+          routeKind: "relay",
+          availability: { status: "available", serverUrl: "https://example.getbb.app" },
+          urls: ["https://example.getbb.app"],
+        },
+      ],
+    },
+  };
+  const connectAcquired = await tool("box_acquire", { kind: "linux" });
+  assert.match(text(connectAcquired), /BB machine: enrolment failed: This BB has a bb account, and no machine access URL or BB Box tailnet\./);
+
+  world.systemConfig = {
+    generalSettings: { machineServerUrl: null },
+    serverAccess: {
+      effectiveUrl: "https://bb.example.com",
+      urlSource: "BB_EXTERNAL_URL",
+      localNetwork: { bindHost: "127.0.0.1", addresses: [], listenerError: null },
+      providers: [
+        {
+          id: "connect",
+          displayName: "bb connect",
+          description: "Use a private getbb.app address.",
+          pluginId: "connect",
+          routeKind: "relay",
+          availability: { status: "setup-required", message: "Sign in to your bb account to use bb connect" },
+          urls: [],
+        },
+      ],
+    },
+  };
+  const envUrlAcquired = await tool("box_acquire", { kind: "linux" });
+  assert.match(text(envUrlAcquired), /BB machine: enrolment failed: This BB has a machine access URL, and no bb account or BB Box tailnet\./);
 });
 
 const DNS_TIMEOUT = "curl: (28) Resolving timed out after 10001 milliseconds";
@@ -7648,7 +7710,8 @@ test("box_acquire and bb box acquire take a device, refuse it on other kinds, an
   assert.match(cliWithheld.stderr ?? "", /No ios box \(iOS Simulator\) can come now\..*the Mac did not answer\..*\(no_capacity\)/s);
   assert.deepEqual(await app.boxes.list(THREAD), [], "nothing was acquired");
   const list = text(await tool("box_list", {}));
-  assert.match(list, /\n\nKinds you cannot acquire now:\n- ios: iOS Simulator\. Not now: .+ offers them, but not now: the Mac did not answer\.\n\nNext:/, "box_list names a kind a backend withholds, with why");
+  assert.match(list, /\n\nKinds you cannot acquire now:\n- ios: iOS Simulator\. .+ offers them, but not now: the Mac did not answer\.\n\nNext:/, "box_list names a kind a backend withholds, with why");
+  assert.doesNotMatch(list, /Not now: .+ offers them, but not now:/);
   Object.assign(app.backends.active()[0]!, { withheldKinds: async (kind: string) => (kind === "ios" ? [{ kind: "ios", why: "the Mac did not answer. Try again in a minute.", passing: true }] : []) });
   assert.match(text(await tool("box_list", {})), /offers them, but not now: the Mac did not answer\.\n\nNext:/, "an agent reads the backend's facts, not its next step (126)");
   assert.doesNotMatch(list, /\bandroid\b|Devices:/, "and no kind no backend offers");

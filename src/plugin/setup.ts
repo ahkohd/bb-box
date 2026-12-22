@@ -1099,16 +1099,17 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     bbUrl: () => bb.server.experimental_appUrl,
     enrolmentRoutes: async () => {
       const config = (await bb.sdk.system.config().catch(() => null)) as
-        | (AccessConfig & {
-            readonly generalSettings?: { readonly machineServerUrl?: string | null; readonly defaultMachineAccess?: string | null };
-          })
+        | {
+            readonly generalSettings?: { readonly machineServerUrl?: string | null };
+            readonly serverAccess?: {
+              readonly effectiveUrl?: string | null;
+              readonly providers?: readonly { readonly id: string; readonly availability?: { readonly status: string } | null }[];
+            };
+          }
         | null;
-      const bbConnect = config?.serverAccess?.providers.find((provider) => provider.id === "bb-connect");
-      const direct = config?.serverAccess?.providers.find((provider) => provider.id === "direct");
-      const bbAccount = bbConnect?.availability?.status === "available";
-      const machineAccessUrl =
-        Boolean(config?.generalSettings?.machineServerUrl?.trim()) ||
-        (config?.generalSettings?.defaultMachineAccess === "direct" && direct?.availability?.status === "available");
+      const connect = config?.serverAccess?.providers?.find((provider) => provider.id === "connect");
+      const bbAccount = connect?.availability?.status === "available";
+      const machineAccessUrl = Boolean(config?.serverAccess?.effectiveUrl?.trim() || config?.generalSettings?.machineServerUrl?.trim());
       return { bbAccount, machineAccessUrl, tailnet: backends.tailnet() !== null };
     },
     variablesWaitMs: options.variablesWaitMs,

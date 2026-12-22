@@ -25,13 +25,14 @@ import {
 } from "../src/backends/plugin/contract.ts";
 import { pluginDriver } from "../src/backends/plugin/index.ts";
 import { BackendError, type AcquireHooks, type BackendStorage, type BoxIdentity, type Guest, type ReleaseHooks } from "../src/backends/types.ts";
-import { Boxes, SPARES, endingWords } from "../src/core/boxes.ts";
+import { BoxError, Boxes, SPARES, describeErrorForAgent, endingWords } from "../src/core/boxes.ts";
+import type { BoxEvent, BoxLog } from "../src/core/box-log.ts";
 import { Backends } from "../src/backends/index.ts";
 import { checkDocument, emptyDocument, generalConfig } from "../src/core/document.ts";
 import { kindSizes } from "../src/core/sizes.ts";
 import { Tailnet, isInstallDevice } from "../src/core/tailnet.ts";
 import { grantsText, seenByAgent } from "../src/plugin/tools.ts";
-import { boxDetail, boxLine, kindViews, startingWords } from "../src/plugin/views.ts";
+import { boxDetail, boxLine, eventForAgent, eventLine, kindViews, startingWords } from "../src/plugin/views.ts";
 import { Ssh } from "../src/transports/ssh.ts";
 import { FAKE_HOST_KEY, FAKE_JUMP_HOST_KEY, FakePluginProvider, fakeCertLine } from "./fake-plugin-provider.ts";
 import { FAKE_MAC_HELPER, FAKE_SSH_BINARY, MemoryStorage, fakeSsh, tempDir, testContext } from "./helpers.ts";
@@ -2223,7 +2224,8 @@ test("disabling provider plugin updates withheldKinds immediately without double
   assert.equal(boxes.kinds().length, 0);
   const linux = withheld.find((entry) => entry.kind === "linux");
   assert.ok(linux);
-  assert.equal(linux.words, `Not now: Provider plugin offers them, but not now: ${provider.pluginId} is disabled.`);
+  assert.equal(linux.words, `Provider plugin offers them, but not now: ${provider.pluginId} is disabled.`);
+  assert.doesNotMatch(linux.words, /^Not now:/);
 
   provider.installed = { ...provider.installed!, enabled: true, status: "running" };
   assert.deepEqual(await boxes.withheldKinds(), []);
@@ -2980,4 +2982,246 @@ test("expired spare whose stored BoxRecord lacks endsAt is still excluded via ba
   assert.notEqual(settled?.id, settledSpare!.id);
   const ran = await boxes.run("thr_1", settled!.id, "true", { waitForEnrolment: false });
   assert.equal(ran.result.exitCode, 0);
+});
+
+test("dispose during in-flight acquire RPC ends acquire at once, deletes record and cancels late ticket once", async () => {
+  const provider = new FakePluginProvider();
+  const storage = new MemoryStorage();
+  const backend = disposed(
+    new PluginBackend(
+      { pluginId: provider.pluginId, waitLimitSeconds: 90 },
+      testContext(storage, "inst1", { id: "plugin" }),
+      { rpc: provider.rpc, sshBinary: FAKE_SSH_BINARY, macHelper: FAKE_MAC_HELPER, pollIntervalMs: 5_000, scheduleUpkeep: false },
+    ),
+  );
+  await backend.doctor();
+
+  let markAcquireStarted!: () => void;
+  const acquireStarted = new Promise<void>((resolve) => void (markAcquireStarted = resolve));
+  let releaseAcquire!: () => void;
+  const acquireGate = new Promise<void>((resolve) => void (releaseAcquire = resolve));
+  let markCancelled!: () => void;
+  const cancelled = new Promise<void>((resolve) => void (markCancelled = resolve));
+  let requestId = "";
+
+  provider.overrides.set(PLUGIN_RPC_METHODS.acquire, async (input) => {
+    requestId = (input as { requestId: string }).requestId;
+    markAcquireStarted();
+    await acquireGate;
+    return { ticket: "tkt-dispose-acquire" };
+  });
+  provider.overrides.set(PLUGIN_RPC_METHODS.cancel, (input) => {
+    if ((input as { ticket: string }).ticket === "tkt-dispose-acquire") markCancelled();
+    return {};
+  });
+
+  const outcome = backend.acquire(box("disp-acq"), null, acquireHooks().hooks, new AbortController().signal).then(
+    () => new Error("acquire unexpectedly succeeded"),
+    (error: unknown) => error,
+  );
+  await acquireStarted;
+  await backend.dispose();
+
+  const thrown = await Promise.race([
+    outcome,
+    new Promise<Error>((resolve) => setTimeout(() => resolve(new Error("acquire hung after dispose")), 2_000)),
+  ]);
+  assert.ok(thrown instanceof Error);
+  assert.match(thrown.message, /reloaded or stopped while acquiring/);
+  assert.doesNotMatch(thrown.message, /queue|wait limit/i);
+  assert.equal(await storage.get(`record:${requestId}`), undefined);
+
+  releaseAcquire();
+  await Promise.race([
+    cancelled,
+    new Promise((_resolve, reject) => setTimeout(() => reject(new Error("late ticket was not cancelled after dispose")), 1_000)),
+  ]);
+  const cancels = provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.cancel && (call.input as { ticket: string }).ticket === "tkt-dispose-acquire");
+  assert.equal(cancels.length, 1);
+});
+
+test("dispose during in-flight poll RPC ends acquire at once, cancels ticket once and releases late ready machine", async () => {
+  const now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now, waitPolls: 0 });
+  const storage = new MemoryStorage();
+  const backend = disposed(
+    new PluginBackend(
+      { pluginId: provider.pluginId, waitLimitSeconds: 90 },
+      testContext(storage, "inst1", { id: "plugin" }),
+      { rpc: provider.rpc, sshBinary: FAKE_SSH_BINARY, macHelper: FAKE_MAC_HELPER, now: () => now, pollIntervalMs: 5_000, scheduleUpkeep: false },
+    ),
+  );
+  await backend.doctor();
+
+  let markPollStarted!: () => void;
+  const pollStarted = new Promise<void>((resolve) => void (markPollStarted = resolve));
+  let releasePoll!: () => void;
+  const pollGate = new Promise<void>((resolve) => void (releasePoll = resolve));
+  let markReleased!: () => void;
+  const released = new Promise<void>((resolve) => void (markReleased = resolve));
+  let capturedTicket = "";
+  let capturedRequestId = "";
+
+  const defaultCall = provider.rpc.call;
+  provider.overrides.set(PLUGIN_RPC_METHODS.acquire, async (input) => {
+    capturedRequestId = (input as { requestId: string }).requestId;
+    provider.overrides.delete(PLUGIN_RPC_METHODS.acquire);
+    const out = (await defaultCall(provider.pluginId, PLUGIN_RPC_METHODS.acquire, input)) as { ticket: string };
+    capturedTicket = out.ticket;
+    return out;
+  });
+  provider.overrides.set(PLUGIN_RPC_METHODS.poll, async () => {
+    markPollStarted();
+    await pollGate;
+    return {
+      state: "ready",
+      machine: {
+        ref: "late-ready-vm",
+        name: "late-ready-vm",
+        until: new Date(now + 60 * 60_000).toISOString(),
+        ssh: { host: "192.0.2.99", port: 22, user: "box", hostKeys: [FAKE_HOST_KEY] },
+      },
+    };
+  });
+  provider.overrides.set(PLUGIN_RPC_METHODS.release, (input) => {
+    if ((input as { ref: string }).ref === "late-ready-vm") markReleased();
+    return {};
+  });
+
+  const outcome = backend.acquire(box("disp-poll"), null, acquireHooks().hooks, new AbortController().signal).then(
+    () => new Error("acquire unexpectedly succeeded"),
+    (error: unknown) => error,
+  );
+  await pollStarted;
+  await backend.dispose();
+
+  const thrown = await Promise.race([
+    outcome,
+    new Promise<Error>((resolve) => setTimeout(() => resolve(new Error("acquire hung after dispose")), 2_000)),
+  ]);
+  assert.ok(thrown instanceof Error);
+  assert.match(thrown.message, /reloaded or stopped while acquiring/);
+  assert.doesNotMatch(thrown.message, /queue|wait limit/i);
+  assert.equal(await storage.get(`record:${capturedRequestId}`), undefined);
+  const cancels = provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.cancel && (call.input as { ticket: string }).ticket === capturedTicket);
+  assert.equal(cancels.length, 1);
+
+  releasePoll();
+  await Promise.race([
+    released,
+    new Promise((_resolve, reject) => setTimeout(() => reject(new Error("late ready machine was not released after dispose")), 1_000)),
+  ]);
+  assert.equal(
+    provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.release && (call.input as { ref: string }).ref === "late-ready-vm").length,
+    1,
+  );
+});
+
+test("dispose during sleep between polls ends acquire at once, cancels ticket once and leaves no record", async () => {
+  const provider = new FakePluginProvider({ waitPolls: 20 });
+  const storage = new MemoryStorage();
+  const backend = disposed(
+    new PluginBackend(
+      { pluginId: provider.pluginId, waitLimitSeconds: 90 },
+      testContext(storage, "inst1", { id: "plugin" }),
+      { rpc: provider.rpc, sshBinary: FAKE_SSH_BINARY, macHelper: FAKE_MAC_HELPER, pollIntervalMs: 30_000, scheduleUpkeep: false },
+    ),
+  );
+  await backend.doctor();
+
+  let markWaiting!: () => void;
+  const waitingReached = new Promise<void>((resolve) => void (markWaiting = resolve));
+  const hooks = acquireHooks();
+  const baseWaiting = hooks.hooks.waiting!;
+  hooks.hooks.waiting = async (words, agentWords) => {
+    await baseWaiting(words, agentWords);
+    if (words) markWaiting();
+  };
+
+  const outcome = backend.acquire(box("disp-sleep"), null, hooks.hooks, new AbortController().signal).then(
+    () => new Error("acquire unexpectedly succeeded"),
+    (error: unknown) => error,
+  );
+  await waitingReached;
+  const acquireCall = provider.calls.find((call) => call.method === PLUGIN_RPC_METHODS.acquire)!;
+  const requestId = (acquireCall.input as { requestId: string }).requestId;
+  await backend.dispose();
+
+  const thrown = await Promise.race([
+    outcome,
+    new Promise<Error>((resolve) => setTimeout(() => resolve(new Error("acquire hung during poll sleep after dispose")), 2_000)),
+  ]);
+  assert.ok(thrown instanceof Error);
+  assert.match(thrown.message, /reloaded or stopped while acquiring/);
+  assert.doesNotMatch(thrown.message, /queue|wait limit/i);
+  assert.equal(await storage.get(`record:${requestId}`), undefined);
+  assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.cancel).length, 1);
+});
+
+test("gone box whose lease ended reports the lease reason in box_run and box events while a vanished box keeps deleted-outside wording", async (t) => {
+  let now = Date.parse("2030-01-01T00:54:00Z");
+  const provider = new FakePluginProvider({ now: () => now });
+  const storage = new MemoryStorage();
+  const { backend } = setup({ provider, storage, now: () => now, scheduleUpkeep: false });
+  await backend.doctor();
+
+  const recorded: BoxEvent[] = [];
+  const events: BoxLog = {
+    record: (event) => void recorded.push(event),
+    latest: (boxId, kinds) => [...recorded].reverse().find((event) => event.box === boxId && kinds.includes(event.kind)) ?? null,
+  };
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    events,
+    backends: {
+      kinds: () => backend.kinds().map((kind) => ({ backend, kind })),
+      get: (id) => (id === backend.id ? backend : null),
+      active: () => [backend],
+      chosenKinds: (id) => (id === backend.id ? backend.kinds().map((kind) => kind.id) : []),
+    },
+    general: async () => generalConfig(emptyDocument()),
+    now: () => now,
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  t.after(() => boxes.dispose());
+
+  const leased = await boxes.settled(await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux" }));
+  assert.equal(leased?.state, "ready");
+  const initialUntil = provider.machines.get(leased!.guest!.ref)!.untilMs;
+  provider.nextExtendRefusal = "lease cap reached";
+  now = initialUntil - 5 * 60_000;
+  await backend.maintain(undefined, new Set([leased!.guest!.ref]));
+  now = initialUntil + 60_000;
+  const endedBox = await boxes.refresh("thr_1", leased!.id);
+  assert.equal(endedBox.state, "gone");
+
+  const runError = await boxes.run("thr_1", leased!.id, "true", { waitForEnrolment: false }).catch((error: unknown) => error);
+  assert.ok(runError instanceof BoxError && runError.code === "not_ready");
+  assert.match(runError.message, new RegExp(`The lease for ${leased!.name} ended at 01:54 UTC\\.`));
+  assert.doesNotMatch(runError.message, /no longer exists at its provider/);
+  const agentRunError = describeErrorForAgent(runError, "Running a command");
+  assert.match(agentRunError, new RegExp(`The lease for ${leased!.name} ended at 01:54 UTC\\. box_release removes it\\.`));
+  assert.doesNotMatch(agentRunError, /no longer exists at its provider/);
+
+  const endedEvent = recorded.find((event) => event.box === leased!.id && event.kind === "gone");
+  assert.ok(endedEvent);
+  assert.match(eventLine(endedEvent), new RegExp(`The lease for ${leased!.name} ended at 01:54 UTC\\.$`));
+  assert.doesNotMatch(eventLine(endedEvent), /Deleted outside BB Box/);
+  assert.match(eventLine(eventForAgent(endedEvent)), new RegExp(`The lease for ${leased!.name} ended at 01:54 UTC\\.$`));
+
+  const vanished = await boxes.settled(await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux" }));
+  assert.equal(vanished?.state, "ready");
+  provider.machines.delete(vanished!.guest!.ref);
+  const vanishedBox = await boxes.refresh("thr_1", vanished!.id);
+  assert.equal(vanishedBox.state, "gone");
+
+  const vanishedRunError = await boxes.run("thr_1", vanished!.id, "true", { waitForEnrolment: false }).catch((error: unknown) => error);
+  assert.ok(vanishedRunError instanceof BoxError && vanishedRunError.code === "not_ready");
+  assert.match(vanishedRunError.message, new RegExp(`Box ${vanished!.name} no longer exists at its provider\\.`));
+
+  const vanishedEvent = recorded.find((event) => event.box === vanished!.id && event.kind === "gone");
+  assert.ok(vanishedEvent);
+  assert.match(eventLine(vanishedEvent), /UTC: Deleted outside BB Box\.$/);
 });
