@@ -51,6 +51,7 @@ import {
   type GrantRequest,
   type Guest,
   type GuestFact,
+  type GuestIssue,
   type HeldGuest,
   type MacEncoder,
   type PoolMember,
@@ -71,7 +72,7 @@ import { MAC_VIDEO, macStreamCommand } from "../mac-stream.ts";
 import { CUA_VERSION } from "../tart/backend.ts";
 import { EXAMPLE, SLOT_KIND, hostKeysFor, type SshPoolConfig, type SshPoolHost, type SshPoolKind, type SshPoolMachine } from "./config.ts";
 import { PoolSlots, lendingSlots, lendingWords, listsSlots, poolSlotOf, slotDeviceOffer, slotsSetUp, type PoolMacView } from "./slots.ts";
-import { EXIT, HELPER_COMMAND, HELPER_VERSION, claimInput, fields, grantInput, parseDisplay, parseGrant, parseGranted, parseStatus, releaseInput, type MacStatus, type MachineStatus, type Marker, type Xcode } from "./protocol.ts";
+import { EXIT, HELPER_COMMAND, HELPER_VERSION, claimInput, fields, grantInput, parseDisplay, parseGrant, parseGranted, parseStatus, releaseInput, type MacGrantsUnknownReason, type MacStatus, type MachineStatus, type Marker, type RequiredMacGrantId, type Xcode } from "./protocol.ts";
 import { storedKeyPair } from "../ssh-key.ts";
 import {
   SNAPSHOT_REPORT_KEY_PREFIX,
@@ -251,7 +252,7 @@ interface SshKeys {
 
 type Check = readonly [id: CheckId, name: string];
 /** What a machine's checks are of: machine.<name>.<what> in the catalog. */
-type MachineCheck = "ssh" | "sizes" | "helper" | "arch" | "tools" | "docker" | "state" | "filevault" | "signin" | "fulldisk" | "homes" | "sip" | "screensharing" | "grants" | "xcode" | "input" | "slots" | "snapshots";
+type MachineCheck = "ssh" | "sizes" | "helper" | "arch" | "tools" | "docker" | "state" | "filevault" | "signin" | "fulldisk" | "homes" | "sip" | "screensharing" | "privacy" | "grants" | "xcode" | "input" | "slots" | "snapshots";
 
 interface SnapshotProbe {
   readonly report: PoolSnapshotReport | null;
@@ -365,6 +366,87 @@ const GIT_FIX = "Install git and gh. On Debian or Ubuntu: sudo apt-get install g
 const MAC_NODE_FIX = "Install Node.js 22.19 or newer with Homebrew: brew install node. BB's installer needs it to enrol a box.";
 const MAC_GIT_FIX = "Install git and gh with Homebrew: brew install git gh.";
 const FULL_DISK_FIX = "In System Settings, General, Sharing, select the (i) beside Remote Login, and turn on Allow full disk access for remote users.";
+
+const ACCESSIBILITY_GRANT_LABELS: readonly (readonly [RequiredMacGrantId, string])[] = [
+  ["accessibility:com.trycua.driver", "Cua Driver"],
+  ["accessibility:/usr/bin/osascript", "/usr/bin/osascript"],
+  ["accessibility:/usr/libexec/sshd-keygen-wrapper", "/usr/libexec/sshd-keygen-wrapper"],
+];
+
+const SCREEN_RECORDING_GRANT_LABELS: readonly (readonly [RequiredMacGrantId, string])[] = [
+  ["screen-recording:com.trycua.driver", "Cua Driver"],
+  ["screen-recording:/usr/libexec/sshd-keygen-wrapper", "/usr/libexec/sshd-keygen-wrapper"],
+];
+
+function joinList(items: readonly string[]): string {
+  if (items.length <= 1) return items[0] ?? "";
+  return `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+}
+
+export function missingGrantsWords(missing: readonly RequiredMacGrantId[]): string {
+  const missingSet = new Set(missing);
+  const accessibility = ACCESSIBILITY_GRANT_LABELS.filter(([id]) => missingSet.has(id)).map(([, label]) => label);
+  const screenRecording = SCREEN_RECORDING_GRANT_LABELS.filter(([id]) => missingSet.has(id)).map(([, label]) => label);
+  const parts = [
+    ...(accessibility.length ? [`Accessibility for ${joinList(accessibility)}`] : []),
+    ...(screenRecording.length ? [`Screen Recording for ${joinList(screenRecording)}`] : []),
+  ];
+  return parts.join("; ");
+}
+
+function macDesktopNotReady(mac: MacStatus | null): string | null {
+  if (!mac) return null;
+  const reasons: string[] = [];
+  if (!mac.screenSharing) reasons.push("Screen Sharing is off");
+  if (mac.requiredGrants?.state === "missing") reasons.push(`missing macOS privacy grants: ${missingGrantsWords(mac.requiredGrants.missing)}`);
+  if (!reasons.length) return null;
+  const first = reasons[0]!;
+  return `${[first.charAt(0).toUpperCase() + first.slice(1), ...reasons.slice(1)].join("; ")}.`;
+}
+
+function privacyGrantsFix(name: string, missing: readonly RequiredMacGrantId[], sip: boolean | null): string {
+  const missingSet = new Set(missing);
+  const steps: string[] = [];
+  const accessibilityPaths = ["/usr/bin/osascript", "/usr/libexec/sshd-keygen-wrapper"].filter((path) => missingSet.has(`accessibility:${path}` as RequiredMacGrantId));
+  const accessibilityCua = missingSet.has("accessibility:com.trycua.driver");
+  if (accessibilityCua || accessibilityPaths.length) {
+    const items = [
+      ...(accessibilityCua ? ["turn on CuaDriver"] : []),
+      ...(accessibilityPaths.length ? [`add and turn on ${joinList(accessibilityPaths)} (select +, press Command-Shift-G and enter ${accessibilityPaths.length === 1 ? "the path" : "each path"})`] : []),
+    ];
+    steps.push(`under Accessibility, ${items.join(" and ")}`);
+  }
+  const recordingCua = missingSet.has("screen-recording:com.trycua.driver");
+  const recordingSsh = missingSet.has("screen-recording:/usr/libexec/sshd-keygen-wrapper");
+  if (recordingCua || recordingSsh) {
+    const sshNote = sip === false ? "select +, press Command-Shift-G and enter the path, or run setup/ssh-pool/setup-mac.sh with sudo again, which writes it while SIP is off" : "select +, press Command-Shift-G and enter the path";
+    const items = [
+      ...(recordingCua ? ["turn on CuaDriver"] : []),
+      ...(recordingSsh ? [`add and turn on /usr/libexec/sshd-keygen-wrapper (${sshNote})`] : []),
+    ];
+    steps.push(`under Screen Recording, ${items.join(" and ")}`);
+  }
+  return `On ${name}, in System Settings, Privacy and Security, ${steps.join("; ")}.`;
+}
+
+function privacyGrantsUnknown(name: string, reason: MacGrantsUnknownReason): { readonly detail: string; readonly fix: string } {
+  if (reason === "no-sqlite3") {
+    return {
+      detail: "Could not read the Mac's system privacy database because sqlite3 is missing. The Mac stays in use.",
+      fix: `Install sqlite3 on ${name}, then run the doctor again.`,
+    };
+  }
+  if (reason === "unknown-schema") {
+    return {
+      detail: `Could not read the Mac's system privacy database because its columns are not ones this ${PRODUCT} knows. The Mac stays in use.`,
+      fix: `Update ${PRODUCT} and run setup/ssh-pool/setup-mac.sh again on ${name} with sudo once a newer ${PRODUCT} knows this macOS's privacy database.`,
+    };
+  }
+  return {
+    detail: "Could not read the Mac's system privacy database. The Mac stays in use.",
+    fix: `On ${name}: ${FULL_DISK_FIX} Check that /Library/Application Support/com.apple.TCC/TCC.db is readable as root.`,
+  };
+}
 
 /** The setup script for the machine, and how to run it. */
 function setupWords(machine: SshPoolMachine): string {
@@ -1118,15 +1200,28 @@ export class SshPoolBackend implements Backend {
   }
 
   async members(signal?: AbortSignal): Promise<readonly PoolMember[]> {
-    return (await this.#survey(signal)).map((view) => ({
-      ref: view.machine.name,
-      host: view.machine.name,
-      kinds: view.machine.kinds,
-      state: view.state,
-      reason: view.state === "out-of-service" ? view.reason : null,
-      since: view.since,
-      generation: view.generation,
-    }));
+    return (await this.#survey(signal)).map((view) => {
+      const unavailable = this.#unavailableKinds(view);
+      return {
+        ref: view.machine.name,
+        host: view.machine.name,
+        kinds: view.machine.kinds,
+        state: view.state,
+        reason: view.state === "out-of-service" ? view.reason : null,
+        ...(unavailable ? { unavailableKinds: unavailable } : {}),
+        since: view.since,
+        generation: view.generation,
+      };
+    });
+  }
+
+  guestIssues(guest: Guest): readonly GuestIssue[] {
+    if (poolSlotOf(guest)) return [];
+    const view = this.#surveyed?.find((candidate) => candidate.machine.name === guest.ref);
+    if (!view || !this.#lists(view.machine, "macos-desktop")) return [];
+    const required = view.probe.status?.mac?.requiredGrants;
+    if (required?.state !== "missing") return [];
+    return [{ severity: "warning", label: "Privacy grants", message: `Missing macOS privacy grants on ${view.machine.name}: ${missingGrantsWords(required.missing)}.` }];
   }
 
   /**
@@ -1216,12 +1311,12 @@ export class SshPoolBackend implements Backend {
       const FILEVAULT = check("filevault", "FileVault"), SIGNIN = check("signin", "sign-in"), FULL_DISK = check("fulldisk", "Full Disk Access");
       const HOMES = check("homes", "people's homes");
       const SIP = check("sip", "System Integrity Protection");
-      const SCREEN = check("screensharing", "Screen Sharing"), GRANTS = check("grants", "Cua Driver's grants"), XCODE = check("xcode", "Xcode");
+      const SCREEN = check("screensharing", "Screen Sharing"), PRIVACY = check("privacy", "privacy grants"), GRANTS = check("grants", "Cua Driver's grants"), XCODE = check("xcode", "Xcode");
       const INPUT = check("input", "viewer's input");
       const SLOTS = check("slots", "iOS slots");
       const slotChecks = mac && listsSlots(machine) ? [SLOTS] : [];
       const desktop = this.#lists(machine, "macos-desktop");
-      const macChecks = mac ? [FILEVAULT, SIGNIN, FULL_DISK, HOMES, SIP, XCODE, ...(desktop ? [SCREEN, GRANTS, INPUT] : [])] : [];
+      const macChecks = mac ? [FILEVAULT, SIGNIN, FULL_DISK, HOMES, SIP, XCODE, ...(desktop ? [SCREEN, PRIVACY, GRANTS, INPUT] : [])] : [];
       const after = [ARCH_CHECK, TOOLS, ...(docker ? [DOCKER] : []), ...macChecks, ...slotChecks, STATE];
       const rest = [HELPER, ...after];
       const view = views.find((other) => other.machine === machine);
@@ -1296,7 +1391,7 @@ export class SshPoolBackend implements Backend {
         } else pass(DOCKER, "Docker and a whole-machine reset are installed.");
       }
       if (mac && !status.mac) skip(...macChecks, ...slotChecks);
-      else if (mac) this.#macChecks(status, machine, view.state === "out-of-service", grants.get(machine) ?? null, xcodes.get(machine) ?? null, { FILEVAULT, SIGNIN, FULL_DISK, HOMES, SIP, XCODE, SCREEN, GRANTS, INPUT }, { pass, warn, fail });
+      else if (mac) this.#macChecks(status, machine, view.state === "out-of-service", grants.get(machine) ?? null, xcodes.get(machine) ?? null, { FILEVAULT, SIGNIN, FULL_DISK, HOMES, SIP, XCODE, SCREEN, PRIVACY, GRANTS, INPUT }, { pass, warn, fail });
       const slotCheck = mac && status.mac && slotChecks.length ? await this.slots.doctor(poolMacView(view), signal) : null;
       if (slotCheck) checks.push({ id: SLOTS[0], name: SLOTS[1], ...slotCheck });
       // An operator's reset names no install.
@@ -1439,7 +1534,7 @@ export class SshPoolBackend implements Backend {
     outOfService: boolean,
     grants: MacStatus["grants"],
     xcodeProbe: Probe | null,
-    ids: Readonly<Record<"FILEVAULT" | "SIGNIN" | "FULL_DISK" | "HOMES" | "SIP" | "XCODE" | "SCREEN" | "GRANTS" | "INPUT", Check>>,
+    ids: Readonly<Record<"FILEVAULT" | "SIGNIN" | "FULL_DISK" | "HOMES" | "SIP" | "XCODE" | "SCREEN" | "PRIVACY" | "GRANTS" | "INPUT", Check>>,
     report: Readonly<Record<"pass", (check: Check, detail: string) => void> & Record<"warn" | "fail", (check: Check, detail: string, fix: string) => void>>,
   ): void {
     const mac = status.mac!;
@@ -1500,6 +1595,26 @@ export class SshPoolBackend implements Backend {
     if (!this.#lists(machine, "macos-desktop")) return;
     if (mac.screenSharing) pass(ids.SCREEN, "On, so macos-desktop boxes show the desktop.");
     else fail(ids.SCREEN, "Screen Sharing is off, so the Mac is not lent for macos-desktop.", `On ${name}, turn on Screen Sharing in System Settings, General, Sharing, and allow all users.`);
+    const required = mac.requiredGrants;
+    if (required === null) {
+      warn(ids.PRIVACY, `The Mac's helper did not check the system privacy grants: it is older than this ${PRODUCT}'s.`, `Run setup/ssh-pool/setup-mac.sh again on ${name} with sudo.`);
+    } else if (required.state === "unknown") {
+      const unknown = privacyGrantsUnknown(name, required.reason);
+      warn(ids.PRIVACY, unknown.detail, unknown.fix);
+    } else if (required.state === "missing") {
+      fail(
+        ids.PRIVACY,
+        `Missing required privacy grants: ${missingGrantsWords(required.missing)}. The Mac is not lent for macos-desktop until they are restored.`,
+        privacyGrantsFix(name, required.missing, mac.sip),
+      );
+    } else {
+      pass(
+        ids.PRIVACY,
+        mac.sip === false
+          ? "Accessibility (Cua Driver, /usr/bin/osascript and /usr/libexec/sshd-keygen-wrapper) and Screen Recording (Cua Driver and /usr/libexec/sshd-keygen-wrapper) are present."
+          : "Accessibility (Cua Driver, /usr/bin/osascript and /usr/libexec/sshd-keygen-wrapper) and Screen Recording (Cua Driver) are present.",
+      );
+    }
     const lacking = [...(grants?.accessibility === false ? ["Accessibility"] : []), ...(grants?.screenRecording === false ? ["Screen Recording"] : [])];
     if (lacking.length) {
       fail(ids.GRANTS, `Cua Driver lacks ${lacking.join(" and ")}, so computer use cannot ${grants?.screenRecording === false ? "see" : "act on"} the desktop.`, `On ${name}, turn on CuaDriver under ${lacking.join(" and under ")}, in System Settings, Privacy and Security.`);
@@ -1521,12 +1636,15 @@ export class SshPoolBackend implements Backend {
     const owner = status?.owner;
     const size = hasWords(status ?? null);
     const has = size.length ? ` It has ${size.join(", ")}.` : "";
+    const missing = this.#lists(view.machine, "macos-desktop") && status?.mac?.requiredGrants?.state === "missing"
+      ? ` Not lent for macos-desktop: missing macOS privacy grants: ${missingGrantsWords(status.mac.requiredGrants.missing)}.`
+      : "";
     if (view.state === "held") {
       const by = owner?.install === this.#context.installId ? `box ${owner.name ?? owner.box}` : `install ${owner?.install || "with no ID"}`;
-      return `Held by ${by} at reset generation ${view.generation}.${has}`;
+      return `Held by ${by} at reset generation ${view.generation}.${has}${missing}`;
     }
-    if (view.state === "resetting") return `Resetting after reset generation ${view.generation}.${has}`;
-    return `Free at reset generation ${view.generation}.${has}`;
+    if (view.state === "resetting") return `Resetting after reset generation ${view.generation}.${has}${missing}`;
+    return `Free at reset generation ${view.generation}.${has}${missing}`;
   }
 
   async dispose(): Promise<void> {
@@ -1539,9 +1657,18 @@ export class SshPoolBackend implements Backend {
     return machine.kinds.includes(kind as SshPoolKind);
   }
 
+  #unavailableKinds(view: View): Readonly<Record<string, string>> | null {
+    const unavailable: Record<string, string> = {};
+    for (const kind of view.machine.kinds) {
+      const reason = this.#ready(view, kind);
+      if (reason !== null) unavailable[kind] = reason;
+    }
+    return Object.keys(unavailable).length ? unavailable : null;
+  }
+
   /** Why a free machine cannot serve `kind` now, or null when it can. */
   #ready(view: View, kind: string): string | null {
-    if (kind === "macos-desktop") return view.probe.status?.mac && !view.probe.status.mac.screenSharing ? "Screen Sharing is off." : null;
+    if (kind === "macos-desktop") return macDesktopNotReady(view.probe.status?.mac ?? null);
     return this.kinds().find((offer) => offer.id === kind)?.capabilities.features.includes("docker") ? this.#dockerProblem(view) : null;
   }
 

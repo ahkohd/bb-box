@@ -75,6 +75,9 @@ provider plugin boxes with `grants: "none"` refuse.
   they are granted gets them when it starts again.
 - The Mac's microphone is BlackHole 2ch, as above. A box has a camera only
   if one is attached to the Mac.
+- On a pool Mac, `tccutil reset <service>` with no bundle ID, or with
+  `com.trycua.driver`, also clears the Mac's own grants that computer use
+  needs.
 
 ## Windows
 

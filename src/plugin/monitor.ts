@@ -8,7 +8,7 @@ import { createDemandSampler } from "../monitor/demand-sampler.ts";
 import { stopMacSensors } from "../monitor/mac-sensors.ts";
 import { createPressureMonitor, type LightSample } from "../monitor/pressure-monitor.ts";
 import { createRouteCollector, routeScript, routeSections, type RouteOs } from "../monitor/route.ts";
-import type { Machine, MonitorSnapshot, MonitorStatus, SlotReading } from "../monitor/snapshot.ts";
+import type { Health, Machine, MonitorSnapshot, MonitorStatus, SlotReading } from "../monitor/snapshot.ts";
 import { assessHealth } from "../monitor/health.ts";
 import type { MonitorConfig } from "../core/document.ts";
 import type { DoctorCheck } from "../backends/types.ts";
@@ -48,6 +48,7 @@ export interface MonitorDeps {
   readonly hostSnapshot: (hostId: string, input: { refreshIntervalMs: number; force: boolean; scope: ProcessScope }, timeoutMs: number) => Promise<MonitorSnapshot>;
   readonly runInBox: (boxId: string, script: string, timeoutMs: number) => Promise<{ exitCode: number | null; stdout: string }>;
   readonly encoderRoom: (boxId: string) => Promise<{ usedPercent: number; words: string } | null>;
+  readonly boxIssues?: (boxId: string) => Promise<readonly Health["issues"][number][]>;
   readonly log: { warn(message: string): void };
   readonly serverCollector?: Collector;
   readonly lightSampler?: LightSampler;
@@ -166,6 +167,13 @@ export function asSlotReading(snapshot: MonitorSnapshot, place: SlotPlace): Moni
   return { ...snapshot, slot: { host: place.host, encoder: place.encoder, share }, health: slotHealth(snapshot, share) };
 }
 
+function withBoxIssues(snapshot: MonitorSnapshot, extra: readonly Health["issues"][number][]): MonitorSnapshot {
+  if (!extra.length) return snapshot;
+  const issues = [...snapshot.health.issues, ...extra];
+  const status = issues.some((issue) => issue.severity === "critical") ? "critical" : "warning";
+  return { ...snapshot, health: { status, issues } };
+}
+
 interface RouteReader {
   readonly sampler: ReturnType<typeof createDemandSampler<MonitorSnapshot>>;
 }
@@ -244,13 +252,15 @@ export function createMonitor(bb: BbPluginApi, deps: MonitorDeps) {
       if (!box || !box.ready) throw new Error("That box is not running.");
       const os = routeOs(box);
       if (!os) throw new Error(unreadableWords(box.name));
-      const snapshot = withInterval(await routeReader(box, os).sampler.sample(force));
-      return box.slot ? asSlotReading(snapshot, { ...box.slot, encoder: await deps.encoderRoom(box.id) }) : snapshot;
+      const raw = withInterval(await routeReader(box, os).sampler.sample(force));
+      const snapshot = box.slot ? asSlotReading(raw, { ...box.slot, encoder: await deps.encoderRoom(box.id) }) : raw;
+      return withBoxIssues(snapshot, (await deps.boxIssues?.(box.id)) ?? []);
     }
     const box = boxes.find((candidate) => candidate.hostId === machineId);
     try {
-      const snapshot = await deps.hostSnapshot(machineId, { refreshIntervalMs: refreshIntervalMs(), force, scope: box?.slot ? "user" : "machine" }, HOST_TIMEOUT_MS);
-      return box?.slot ? asSlotReading(snapshot, { ...box.slot, encoder: await deps.encoderRoom(box.id) }) : snapshot;
+      const raw = await deps.hostSnapshot(machineId, { refreshIntervalMs: refreshIntervalMs(), force, scope: box?.slot ? "user" : "machine" }, HOST_TIMEOUT_MS);
+      const snapshot = box?.slot ? asSlotReading(raw, { ...box.slot, encoder: await deps.encoderRoom(box.id) }) : raw;
+      return box ? withBoxIssues(snapshot, (await deps.boxIssues?.(box.id)) ?? []) : snapshot;
     } catch (error) {
       deps.log.warn(`Machine snapshot failed for ${machineId}: ${error instanceof Error ? error.message.slice(0, 500) : String(error)}`);
       throw error;

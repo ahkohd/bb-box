@@ -1,0 +1,123 @@
+# 141: A pool Mac restores its system privacy grants and reports missing ones
+
+Status: accepted, 21 December 2026. Extends
+[058](058-a-mac-with-sip-off-grants-its-box-users-macos-permissions.md) and
+[047](047-a-physical-mac-is-an-ssh-pool-machine-lent-with-a-new-user-at-its-console.md).
+Partly supersedes
+[058](058-a-mac-with-sip-off-grants-its-box-users-macos-permissions.md), on
+noting only row keys at claim and deleting only added rows at reset.
+
+## Context
+
+On a Mac of the SSH host pool with System Integrity Protection off, a box can
+run `tccutil reset Accessibility` or `tccutil reset ScreenCapture` with no
+bundle ID, or with `com.trycua.driver`, which clears the Mac's own rows in the
+system TCC database for Cua Driver, `/usr/bin/osascript` and
+`/usr/libexec/sshd-keygen-wrapper` (#1690).
+
+Decision 058 stored only each row's key at claim in `tcc-before` and deleted
+added keys at reset. A row a box deleted, or changed from allowed to denied,
+stayed that way, and the next claim recorded the damaged database as its
+baseline. Every later `macos-desktop` box on that Mac then failed computer use
+and viewer input without saying why.
+
+## Decision
+
+**At each claim, the Mac helper snapshots whole rows of the system `access`
+table; at each reset, it restores deleted and meaningfully changed rows in one
+transaction, restarts Cua Driver only when rows were put back, and every
+`machine status` checks the required grants live.**
+
+1. **Whole-row snapshot.** With SIP off and a known schema (macOS 26's 17
+   columns or macOS 27's 19 columns, as `tcc_known` checks), `machine claim`
+   copies the system `access` table into `/var/db/bb-box/tcc-snapshot.db` with
+   the claim's generation and column list in a `meta` table. Storing the
+   snapshot in SQLite keeps every value's SQLite type and every `csreq` or
+   indirect-object BLOB byte for byte. Before taking a snapshot, a claim always
+   removes any earlier snapshot (`tcc-snapshot.db`, `tcc-before`,
+   `cua-restart`), even when it takes none (SIP on, unknown schema, unreadable
+   database or missing `sqlite3`).
+2. **One-transaction restore.** During `finish`, when `tcc-snapshot.db` belongs
+   to the generation being reset, SIP is off, and the live database's schema is
+   known and matches the snapshot's columns, the helper attaches the snapshot
+   and updates the live database inside one `BEGIN IMMEDIATE ... COMMIT`
+   transaction:
+   - removes rows whose primary key `(service, client, client_type,
+     indirect_object_identifier)` is not in the snapshot;
+   - puts back, whole, rows that were deleted or whose meaningful columns
+     (`auth_value`, `auth_reason`, `auth_version`, `csreq`, `policy_id`,
+     `indirect_object_identifier_type`, `indirect_object_code_identity`,
+     `flags`) changed in value or SQLite type;
+   - leaves alone rows that differ only in bookkeeping columns
+     (`last_modified`, `last_reminded`, `pid`, `pid_version`, `boot_uuid`,
+     `reminder_count`, `one_time_reprompt_eligible`).
+3. **A person's repair is kept.** A flagged Mac still lends `macos` boxes, so a
+   person may turn a missing grant on in System Settings while a box holds the
+   Mac. Where the snapshot lacks a required grant as allowed (`auth_value` 2)
+   and the live database has it as allowed, the restore leaves the live row
+   alone. Where the snapshot has it as allowed, the snapshot's row wins byte
+   for byte. The reset never invents required grants that were missing from the
+   snapshot too.
+4. **Retries, crash safety and schemas.** Reads and writes set a SQLite busy
+   timeout (5 s for snapshot and restore, 2 s for `status`), and restore
+   retries up to 3 times on write failure. If the live database is known and
+   readable but the write still fails, the reset fails with a clear message and
+   keeps `tcc-snapshot.db` so the box's added grants do not pass to the next
+   box and a retry can complete. The snapshot is removed only after `COMMIT`
+   succeeds. A second run over an already-restored database changes nothing.
+   With SIP on, an unknown schema, or live columns that differ from the
+   snapshot's, the helper writes nothing.
+5. **Cua Driver restart.** When and only when the restore put at least one row
+   back, the helper records `/var/db/bb-box/cua-restart` before removing the
+   snapshot. After the next box user is signed in at the console (surviving
+   exit 10 re-runs, userspace restarts and Mac restarts), the helper runs
+   `launchctl kickstart -k gui/<uid>/com.trycua.cua-driver` and removes the
+   marker. A failed kick does not fail the reset.
+6. **Live required-grant check.** Every `machine status` checks the system
+   database live in one read-only `sqlite3` query (`-readonly` and
+   `PRAGMA query_only = ON`) and prints `tcc_grants=ok`,
+   `tcc_grants=missing:<tokens>`, or
+   `tcc_grants=unknown:<no-sqlite3|unreadable|unknown-schema>`. No flag is
+   stored, so it clears by itself once a person restores the grants and stays
+   accurate across resets, crashes and restarts. Required grants (each with
+   `auth_value` 2 and `indirect_object_identifier` `'UNUSED'`):
+   - Accessibility: `com.trycua.driver` (`client_type` 0), `/usr/bin/osascript`
+     (1) and `/usr/libexec/sshd-keygen-wrapper` (1);
+   - Screen Recording: `com.trycua.driver` (0) and, only with SIP off,
+     `/usr/libexec/sshd-keygen-wrapper` (1), because `setup-mac.sh` writes that
+     row only with SIP off and leaves it out of the steps for a person.
+7. **Placement, doctor, PoolMember and Monitor.**
+   - Missing grants hold a free Mac back from `macos-desktop` through `#ready`
+     (as Screen Sharing off does) while still lending `macos` and `ios` slots.
+     The refusal names each missing grant (program and permission). Once the
+     grants are back, the Mac lends `macos-desktop` again with nothing else
+     done.
+   - Unknown (`unreadable`, `unknown-schema`, `no-sqlite3`) keeps the Mac in
+     use, and `machine.<machine>.privacy` in `bb box doctor` warns that the
+     database could not be read.
+   - Missing grants fail `machine.<machine>.privacy`, naming each missing grant
+     and giving System Settings steps for a person (noting `setup-mac.sh` for
+     `sshd-keygen-wrapper` Screen Recording while SIP is off), and appear in
+     `machine.<machine>.state`, `PoolMember.unavailableKinds`, and the Monitor
+     health issues (`Backend.guestIssues`) for a running box on that Mac.
+8. **Upgrades and rolling deploys.**
+   - `HELPER_VERSION` stays at 1. When an updated bb-box talks to an older
+     helper that omits `tcc_grants`, the Mac stays in use and
+     `machine.<machine>.privacy` warns to run `setup-mac.sh` again.
+   - An older bb-box ignores the new `tcc_grants=` line in `status`.
+   - If a claim made before an update left an old-format `tcc-before` key file,
+     the reset still deletes added rows from it as before, cannot put deleted
+     rows back, and the live `tcc_grants` check reports anything missing.
+
+## Consequences
+
+- `tccutil reset` in a box on a pool Mac with SIP off no longer breaks computer
+  use or viewer input for later boxes: the reset restores the Mac's rows and
+  restarts Cua Driver for the next box user.
+- A damaged baseline, or a Mac with SIP on whose grants were cleared, is held
+  back from `macos-desktop` immediately and named in refusals, the doctor,
+  `PoolMember` and the Monitor, while still serving `macos` boxes.
+- Plain `machine status` runs one read-only `sqlite3` query against `TCC.db` in
+  addition to its existing checks.
+- A live check on a real pool Mac runs separately to confirm Cua Driver's
+  restart and TCC restore behaviour on macOS 27.

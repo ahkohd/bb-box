@@ -284,6 +284,7 @@ export const CHECKS = {
   "machine.<machine>.homes": { name: "<machine>: people's homes", from: ["ssh-pool"], what: "On a Mac, box users cannot enter any person's home, such as an administrator's with BB's or an agent CLI's credentials." },
   "machine.<machine>.xcode": { name: "<machine>: Xcode", from: ["ssh-pool"], what: "On a Mac, Xcode and its iOS runtime." },
   "machine.<machine>.screensharing": { name: "<machine>: Screen Sharing", from: ["ssh-pool"], what: "On a Mac with desktops, Screen Sharing is on." },
+  "machine.<machine>.privacy": { name: "<machine>: privacy grants", from: ["ssh-pool"], what: "On a Mac with desktops, the system privacy database holds the Accessibility and Screen Recording grants that computer use and a viewer's input need, read live by the helper (141)." },
   "machine.<machine>.grants": { name: "<machine>: Cua Driver's grants", from: ["ssh-pool"], what: "On a Mac with desktops, Cua Driver has Accessibility and Screen Recording." },
   "machine.<machine>.snapshots": {
     name: "<machine>: snapshots",

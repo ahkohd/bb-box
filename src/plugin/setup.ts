@@ -1410,6 +1410,11 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       const budget = ledger.budget(place.mac).budget;
       return budget > 0 ? { usedPercent: Math.min(100, Math.max(0, (used / budget) * 100)), words: roomWords(used, budget) } : null;
     },
+    boxIssues: async (boxId) => {
+      const box = (await boxes.all()).find((candidate) => candidate.id === boxId);
+      if (!box?.guest) return [];
+      return [...(backends.get(box.backend)?.guestIssues?.(box.guest) ?? [])];
+    },
     log: { warn: (message) => bb.log.warn(message) },
   });
   const history = createBoxHistory({

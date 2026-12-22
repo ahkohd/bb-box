@@ -92,7 +92,9 @@ function macLines(extra) {
     console = "root";
   }
   const lines = ["os=macos", "macos=26.0", `user=${user}`, `console=${console}`, `autologin=${flag("autologin") ?? user}`];
-  lines.push(`filevault=${flag("filevault-on") !== null ? 1 : 0}`, `screensharing=${flag("no-screensharing") !== null ? 0 : 1}`, `fulldisk=${flag("no-fulldisk") !== null ? 0 : 1}`, `sip=${flag("sip-off") !== null ? 0 : 1}`, `stream=${flag("stream") !== null ? 1 : 0}`);
+  lines.push(`filevault=${flag("filevault-on") !== null ? 1 : 0}`, `screensharing=${flag("no-screensharing") !== null ? 0 : 1}`, `fulldisk=${flag("no-fulldisk") !== null ? 0 : 1}`, `sip=${flag("sip-off") !== null ? 0 : 1}`);
+  if (flag("no-tcc-grants") === null) lines.push(`tcc_grants=${flag("tcc-grants") ?? "ok"}`);
+  lines.push(`stream=${flag("stream") !== null ? 1 : 0}`);
   if (flag("no-status-xcode") === null) lines.push(...(extra === "xcode" ? foundXcode() : knownXcode()));
   if (extra === "grants") {
     const [accessibility, screenRecording, input = "1"] = (flag("grants") ?? "1,1,1").split(",");

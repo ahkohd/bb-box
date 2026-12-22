@@ -2,7 +2,10 @@
 
 Status: accepted, 16 October 2026, after the live check below; extended to
 Namespace's Macs, and to macOS 26's TCC schema, by
-[095](095-namespaces-macs-grant-macos-permissions-through-the-mac-helper.md).
+[095](095-namespaces-macs-grant-macos-permissions-through-the-mac-helper.md);
+partly superseded by
+[141](141-a-pool-mac-restores-its-system-privacy-grants-and-reports-missing-ones.md),
+on noting only row keys at claim and deleting only added rows at reset.
 Extends
 [047](047-a-physical-mac-is-an-ssh-pool-machine-lent-with-a-new-user-at-its-console.md):
 on a pool Mac whose owner has turned System Integrity Protection off, the

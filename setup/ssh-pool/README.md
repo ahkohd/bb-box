@@ -524,6 +524,8 @@ box sizes, the doctor checks that:
 - the helper has Full Disk Access
 - Xcode, if the Mac has it, has an iOS runtime
 - Screen Sharing is on, for `macos-desktop`
+- the system privacy database holds the Accessibility and Screen Recording
+  grants that computer use and a viewer's input need, for `macos-desktop`
 - Cua Driver has Accessibility and Screen Recording, for `macos-desktop`
 - a viewer's input reaches the desktop, for `macos-desktop`: a one-point
   pointer move posted the helper's way, in the box user's session, moves
@@ -531,7 +533,12 @@ box sizes, the doctor checks that:
 
 A Mac with FileVault on, without Full Disk Access, or without its box user
 at the console is out of service, and the doctor says why. A Mac without
-Screen Sharing lends `macos` only. Only the doctor asks Cua Driver for its
+Screen Sharing, or missing a required privacy grant in its system database,
+lends `macos` only until it is back. With SIP off, each reset restores
+system privacy rows a box deleted or changed, keeps any missing required
+grant a person repaired during the box, and restarts Cua Driver when rows
+were put back. With SIP on, the helper writes nothing and only reports what
+is missing. Only the doctor asks Cua Driver for its
 grants, as that takes a moment. Lending a box does not.
 
 The doctor also warns when only some of the Macs that serve a kind have

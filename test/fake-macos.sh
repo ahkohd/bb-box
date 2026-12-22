@@ -265,6 +265,12 @@ case $tool in
       # loginwindow signs in the automatic login as it starts, when /etc/kcpassword holds its password, unless
       # flags/loginwindow-waits.
       kickstart)
+        case ${3:-${2:-}} in
+          gui/*/com.trycua.cua-driver)
+            flag cua-kick-fails && exit 1
+            exit 0
+            ;;
+        esac
         flag loginwindow-waits && exit 0
         user=$(autologin_user)
         if [ -n "$user" ] && [ -d "$F/users/$user" ] && [ "$(kcpassword_of)" = "$(cat "$F/secrets/$user" 2>/dev/null)" ]; then
