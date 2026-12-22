@@ -83,6 +83,16 @@ export class Holders {
     return this.#held.get(hostId) === key ? Promise.resolve() : done;
   }
 
+  refresh(hostId: string, names: readonly string[]): Promise<void> {
+    if (!names.length) return Promise.resolve();
+    const key = [...names].sort().join(" ");
+    const pending = this.#pending.get(hostId);
+    if (pending) return pending.done.then(() => this.refresh(hostId, names));
+    const done = this.#call(hostId, names, key).finally(() => this.#pending.delete(hostId));
+    this.#pending.set(hostId, { names: key, done });
+    return done;
+  }
+
   /** Forgets a machine whose worker ended, or that is gone, so the next command calls it. */
   forget(hostId: string): void {
     this.#called.delete(hostId);

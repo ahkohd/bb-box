@@ -1155,6 +1155,7 @@ export class Enrolment {
         current.enrol.hostId !== hostId ? {} : { enrol: { ...current.enrol, state: "enrolled", error: null } },
       );
       if (reconnected?.enrol.hostId !== hostId || stop?.aborted) return;
+      await this.#deps.boxes.refreshEnvFile(reconnected, signal, { skipHolder: true }).catch((error) => this.#deps.logError("update the env file", error));
       const connected = await this.#connected(reconnected, hostId, stop);
       if (connected !== null && !stop?.aborted) await this.#variables(reconnected, "the machine connected again", connected);
       if (reconnected.capabilities.os === "windows" && !stop?.aborted) void this.#hideConsoles(reconnected);

@@ -9,6 +9,7 @@ import { createFakePluginHost, makeHostResponse, makeThreadResponse } from "@get
 import { INSTALL_ID_KEY, newInstallId } from "../src/core/install.ts";
 import { setup } from "../src/plugin/setup.ts";
 import { fakeDriver, type FakeBackend } from "./fake-backend.ts";
+import { FakeSnapshots } from "./fake-snapshots.ts";
 import { fakeDaemon, tempDir } from "./helpers.ts";
 
 const THREAD = "thr_upkeep";
@@ -34,7 +35,15 @@ async function waitUntil<T>(what: string, check: () => Promise<T | null | undefi
   throw new Error(`timed out waiting for ${what}`);
 }
 
-async function startHarness(daemonParent: string, options: { readonly projectId?: string | null; readonly variablesWaitMs?: number } = {}) {
+async function startHarness(
+  daemonParent: string,
+  options: {
+    readonly projectId?: string | null;
+    readonly variablesWaitMs?: number;
+    readonly onAccessCall?: (input: { readonly names: readonly string[] }) => Promise<void> | void;
+    readonly withSnapshots?: boolean;
+  } = {},
+) {
   const root = tempDir("upkeep");
   const workspace = join(root, "workspace");
   mkdirSync(workspace, { recursive: true });
@@ -71,8 +80,11 @@ async function startHarness(daemonParent: string, options: { readonly projectId?
   const { bb, harness } = createFakePluginHost({
     pluginId: "bb-box",
     settings: { "fake-enabled": true },
-    experimental_callHostRpc: ({ method, hostId, input }) => {
+    experimental_callHostRpc: async ({ method, hostId, input }) => {
       state.hostCalls.push({ method, hostId, input });
+      if (method === "access" && options.onAccessCall) {
+        await options.onAccessCall(input as { readonly names: readonly string[] });
+      }
       return { started: false, pid: null, missing: [] };
     },
     sdk: {
@@ -174,6 +186,7 @@ async function startHarness(daemonParent: string, options: { readonly projectId?
   });
 
   const backend = state.backend!;
+  if (options.withSnapshots) new FakeSnapshots().attach(backend, () => state.now);
   const originalTransports = backend.transports.bind(backend);
   backend.transports = async (guest, kind) => {
     const transports = await originalTransports(guest, kind);
@@ -298,7 +311,44 @@ test("removing GIT_AUTHOR_NAME after a change clears it for both box_run and sou
   assert.equal(await runInBox(box.name, 'printf "%s|%s" "${GIT_AUTHOR_NAME:-not set}" "${MACHINE_VAR:-not set}"'), "not set|m-one");
 });
 
-test("when BB fails to answer, the env file keeps GH_TOKEN and sweep does not rewrite, call the box, or start holders; unchanged sweeps do nothing", async (t) => {
+test("changing GH_TOKEN and GIT_AUTHOR_NAME values reaches a shell that only sources the env file after sweep with no box_run and no env-file rewrite", async (t) => {
+  const daemon = await fakeDaemon([{ GH_TOKEN: "first", GIT_AUTHOR_NAME: "first" }]);
+  t.after(daemon.stop);
+  let liveValues: Record<string, string> = { GH_TOKEN: "first", GIT_AUTHOR_NAME: "first" };
+  let heldFingerprint = JSON.stringify(liveValues);
+  const { harness, app, state, acquire, sourceInShell } = await startHarness(daemon.parent, {
+    onAccessCall: async () => {
+      const next = JSON.stringify(liveValues);
+      if (next === heldFingerprint) return;
+      heldFingerprint = next;
+      const started = daemon.start({ ...liveValues });
+      await waitUntil("refreshed holder", async () => started());
+    },
+  });
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "overridden";
+  state.machineVariables = ["GH_TOKEN", "GIT_AUTHOR_NAME"];
+
+  const box = await acquire();
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "first|first");
+
+  liveValues = { GH_TOKEN: "second", GIT_AUTHOR_NAME: "second" };
+  state.hostCalls.length = 0;
+  await app.boxes.sweep();
+  assert.equal(state.hostCalls.length, 1, "first sweep refreshes the access holder even while stamping the env file");
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "second|second");
+
+  liveValues = { GH_TOKEN: "third", GIT_AUTHOR_NAME: "third" };
+  state.commandRuns.length = 0;
+  state.hostCalls.length = 0;
+  await app.boxes.sweep();
+  assert.equal(state.commandRuns.length, 0, "value change with unchanged names does not rewrite env file");
+  assert.equal(state.hostCalls.length, 1, "subsequent sweep refreshes the access holder once");
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "third|third");
+});
+
+test("when BB fails to answer, the env file keeps GH_TOKEN and sweep does not rewrite, call the box, or start holders; unchanged sweeps do not rewrite", async (t) => {
   const daemon = await fakeDaemon([{ GH_TOKEN: "kept-token", MACHINE_VAR: "m-one" }]);
   t.after(daemon.stop);
   const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent);
@@ -319,9 +369,10 @@ test("when BB fails to answer, the env file keeps GH_TOKEN and sweep does not re
     await app.boxes.sweep();
   }
   assert.equal(state.commandRuns.length, 0, "unchanged sweeps run no command in the box");
-  assert.equal(state.hostCalls.length, 0, "unchanged sweeps start no holder");
+  assert.equal(state.hostCalls.length, 3, "each sweep refreshes the holder once for non-empty names");
 
   state.systemError = new Error("BB temporarily unavailable");
+  state.hostCalls.length = 0;
   state.now += 120_000;
   await app.boxes.sweep();
   assert.equal(state.commandRuns.length, 0, "failed BB read triggers no rewrite");
@@ -339,6 +390,19 @@ test("when BB fails to answer, the env file keeps GH_TOKEN and sweep does not re
   assert.equal(state.commandRuns.length, 0, "failed project read triggers no rewrite");
   assert.equal(state.hostCalls.length, 0, "failed project read starts no holder");
   assert.equal(sourceInShell(box.guest!.ref, 'printf "%s" "${GH_TOKEN:-not set}"'), "kept-token");
+
+  state.projectError = null;
+  state.systemGit = "not logged in";
+  state.machineVariables = [];
+  await app.boxes.sweep();
+  state.commandRuns.length = 0;
+  state.hostCalls.length = 0;
+  for (let i = 0; i < 2; i++) {
+    state.now += 120_000;
+    await app.boxes.sweep();
+  }
+  assert.equal(state.commandRuns.length, 0, "unchanged empty-list sweeps run no command");
+  assert.equal(state.hostCalls.length, 0, "unchanged empty-list sweeps call no holder");
 });
 
 test("when BB has never answered yet, a box starts with all five built-in names so GH_TOKEN is kept, and sweep updates once BB answers", async (t) => {
@@ -418,4 +482,115 @@ test("enrolment does not wait for GH_TOKEN when project built-in Git is disabled
   assert.ok(Date.now() - started < 1_500, `enrolment waited unnecessarily: ${Date.now() - started} ms`);
   const messages = harness.inspection.logEntries.map((entry) => entry.message);
   assert.ok(!messages.some((line) => line.includes("had no process with the thread's")), messages.join("\n"));
+});
+
+test("a stopped box whose GH_TOKEN was removed while stopped rewrites its env file on start before any command runs", async (t) => {
+  const daemon = await fakeDaemon([{ GH_TOKEN: "first", MACHINE_VAR: "m-one" }]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent);
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "overridden";
+  state.machineVariables = ["GH_TOKEN", "MACHINE_VAR"];
+
+  const box = await acquire();
+  await app.boxes.sweep();
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s" "${GH_TOKEN:-not set}"'), "first");
+
+  await app.boxes.stop(THREAD, box.name);
+  state.systemGit = "not logged in";
+  state.machineVariables = ["MACHINE_VAR"];
+  await app.boxes.sweep();
+  assert.match(readFileSync(envFilePath(box.guest!.ref), "utf8"), /GH_TOKEN/, "stopped box was not rewritten while stopped");
+
+  const started = await app.boxes.start(THREAD, box.name);
+  assert.doesNotMatch(readFileSync(envFilePath(started.guest!.ref), "utf8"), /GH_TOKEN/, "start rewrote env file before returning");
+  assert.equal(sourceInShell(started.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "not set|m-one");
+  assert.equal(await runInBox(started.name, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "not set|m-one");
+});
+
+test("reconnecting a box rewrites its env file with fresh names before commands run", async (t) => {
+  const daemon = await fakeDaemon([{ GH_TOKEN: "first", MACHINE_VAR: "m-one" }]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent);
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "overridden";
+  state.machineVariables = ["GH_TOKEN", "MACHINE_VAR"];
+
+  const box = await acquire();
+  await app.boxes.sweep();
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s" "${GH_TOKEN:-not set}"'), "first");
+
+  state.systemGit = "not logged in";
+  state.machineVariables = [];
+
+  await app.enrolment.reconnect(box);
+  assert.doesNotMatch(readFileSync(envFilePath(box.guest!.ref), "utf8"), /GH_TOKEN/, "reconnect rewrote env file even when list became empty");
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s" "${GH_TOKEN:-not set}"'), "not set");
+  assert.equal(await runInBox(box.name, 'printf "%s" "${GH_TOKEN:-not set}"'), "not set");
+});
+
+test("an unreachable box rewrites its env file when reach recovers and on its first box_run if it answers first", async (t) => {
+  const daemon = await fakeDaemon([{ GH_TOKEN: "first", MACHINE_VAR: "m-one" }]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent);
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "overridden";
+  state.machineVariables = ["GH_TOKEN", "MACHINE_VAR"];
+
+  const box = await acquire();
+  await app.boxes.sweep();
+
+  app.reach.failed(box, "network unreachable");
+  state.systemGit = "not logged in";
+  state.machineVariables = ["MACHINE_VAR"];
+  await app.boxes.sweep();
+  assert.match(readFileSync(envFilePath(box.guest!.ref), "utf8"), /GH_TOKEN/, "sweep skipped unreachable box");
+
+  await app.reach.checkNow(box);
+  assert.equal(app.reach.notAnswering(box.id), false);
+  assert.doesNotMatch(readFileSync(envFilePath(box.guest!.ref), "utf8"), /GH_TOKEN/, "reach recovery rewrote env file");
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "not set|m-one");
+
+  state.systemGit = "logged in";
+  await app.boxes.sweep();
+  assert.match(readFileSync(envFilePath(box.guest!.ref), "utf8"), /GH_TOKEN/);
+
+  app.reach.failed(box, "network unreachable again");
+  state.systemGit = "not logged in";
+  assert.equal(
+    await runInBox(box.name, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'),
+    "not set|m-one",
+    "first box_run after unreachability reads fresh names and drops GH_TOKEN",
+  );
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "not set|m-one");
+});
+
+test("restoring a box from a snapshot taken while GH_TOKEN existed rewrites its env file with fresh names before any command runs", async (t) => {
+  const daemon = await fakeDaemon([{ GH_TOKEN: "first", MACHINE_VAR: "m-one" }]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent, { withSnapshots: true });
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "overridden";
+  state.machineVariables = ["GH_TOKEN", "MACHINE_VAR"];
+
+  const box = await acquire();
+  await app.boxes.sweep();
+  const took = replyText(await harness.behavior.callAgentTool("box_snapshot", { box: box.name, name: "before-removal" }, { threadId: THREAD, projectId: PROJECT }));
+  assert.match(took, /Took snapshot "before-removal"/, took);
+
+  state.systemGit = "not logged in";
+  state.machineVariables = ["MACHINE_VAR"];
+
+  const restoredText = replyText(
+    await harness.behavior.callAgentTool("box_restore", { box: box.name, snapshot: "before-removal", replace: true }, { threadId: THREAD, projectId: PROJECT }),
+  );
+  assert.match(restoredText, /Restored box /, restoredText);
+  const restored = (await app.boxes.find(box.id))!;
+  assert.doesNotMatch(readFileSync(envFilePath(restored.guest!.ref), "utf8"), /GH_TOKEN/, "snapshot restore rewrote env file with fresh names");
+  assert.equal(sourceInShell(restored.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "not set|m-one");
+  assert.equal(await runInBox(restored.name, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "not set|m-one");
 });

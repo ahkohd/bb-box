@@ -920,6 +920,9 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       return (await command.probe(signal)) ? null : "It did not answer a command.";
     },
     changed: (box) => notify(box.threadId),
+    recovered: async (box, signal) => {
+      await boxes.refreshEnvFile(box, signal).catch((error) => logError("update the env file", error));
+    },
     log: (message) => bb.log.info(`Reach check: ${message}`),
   });
   bb.onDispose(() => reach.dispose());
@@ -1012,10 +1015,16 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       return `${PRODUCT} is reconnecting to ${machineNames.get(hostId) ?? `BB machine ${hostId}`}, which runs its Docker, as after an update.`;
     },
     accessNames: (box, query) => resolveAccess(box, query?.fresh),
-    access: async (box) => {
-      const { names: listed, known } = await resolveAccess(box);
-      if (box.enrol.hostId && listed.length > 0) await holders.ensure(box.enrol.hostId, listed);
+    access: async (box, query) => {
+      const { names: listed, known } = await resolveAccess(box, query?.fresh);
+      if (!query?.skipHolder && box.enrol.hostId && listed.length > 0) {
+        if (query?.refreshHolder) await holders.refresh(box.enrol.hostId, listed);
+        else await holders.ensure(box.enrol.hostId, listed);
+      }
       return { names: listed, parent: options.daemonParent ?? DAEMON_PARENT, required: awaitedNames(listed), known };
+    },
+    refreshHolder: async (box, listed) => {
+      if (box.enrol.hostId && listed.length > 0) await holders.refresh(box.enrol.hostId, listed);
     },
     logError,
     log: (message) => bb.log.info(message),
