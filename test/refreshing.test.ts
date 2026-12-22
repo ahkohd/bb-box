@@ -66,3 +66,58 @@ test("a first fetch that fails reaches its callers, and the next get tries again
   assert.equal(await cache.get("system"), 2);
   assert.equal(await cache.get("system"), 2);
 });
+
+test("read with a fresh token deduplicates per sweep, updates the cache, keeps the last value when a fetch fails, and rejects stale background refreshes", async () => {
+  let now = 0;
+  let loads = 0;
+  let fail = false;
+  let releaseBackground: () => void = () => {};
+  const errors: unknown[] = [];
+  const cache = new Refreshing<string>({
+    freshMs: 60_000,
+    now: () => now,
+    onError: (error) => errors.push(error),
+    async load(key) {
+      const attempt = ++loads;
+      if (attempt === 2) {
+        await new Promise<void>((resolve) => (releaseBackground = resolve));
+        return `${key}-stale-bg`;
+      }
+      if (fail) throw new Error("BB unreachable");
+      return `${key}-${attempt}`;
+    },
+  });
+
+  const first = await cache.read("k");
+  assert.deepEqual(first, { value: "k-1", known: true });
+
+  now = 60_000;
+  assert.deepEqual(await cache.read("k"), { value: "k-1", known: true });
+  assert.equal(loads, 2);
+
+  const sweepOne = Symbol();
+  const [freshA, freshB] = await Promise.all([cache.read("k", { fresh: sweepOne }), cache.read("k", { fresh: sweepOne })]);
+  assert.deepEqual(freshA, { value: "k-3", known: true });
+  assert.deepEqual(freshB, { value: "k-3", known: true });
+  assert.equal(loads, 3);
+
+  releaseBackground();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(await cache.read("k"), { value: "k-3", known: true });
+
+  fail = true;
+  const sweepTwo = Symbol();
+  assert.deepEqual(await cache.read("k", { fresh: sweepTwo }), { value: "k-3", known: false });
+  assert.equal(errors.length, 1);
+  assert.deepEqual(await cache.read("k"), { value: "k-3", known: false });
+
+  const cold = new Refreshing<string>({
+    freshMs: 60_000,
+    onError: () => {},
+    async load() {
+      throw new Error("cold fail");
+    },
+  });
+  assert.deepEqual(await cold.read("missing", { fresh: Symbol() }), { value: undefined, known: false });
+  assert.deepEqual(await cold.read("missing"), { value: undefined, known: false });
+});

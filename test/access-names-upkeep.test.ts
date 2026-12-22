@@ -1,0 +1,421 @@
+import "./check-test-machine.mjs";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { PluginAgentToolResult } from "@get-bb/plugin-sdk";
+import { createFakePluginHost, makeHostResponse, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { INSTALL_ID_KEY, newInstallId } from "../src/core/install.ts";
+import { setup } from "../src/plugin/setup.ts";
+import { fakeDriver, type FakeBackend } from "./fake-backend.ts";
+import { fakeDaemon, tempDir } from "./helpers.ts";
+
+const THREAD = "thr_upkeep";
+const PROJECT = "prj_upkeep";
+
+type GitStatus = "logged in" | "not logged in" | "disabled" | "overridden";
+
+function variableItems(names: readonly string[]) {
+  return names.map((name) => ({ name, note: null, secret: true as const, value: null }));
+}
+
+function replyText(result: PluginAgentToolResult): string {
+  return typeof result === "string" ? result : result.content.map((part) => ("text" in part ? part.text : "")).join("");
+}
+
+async function waitUntil<T>(what: string, check: () => Promise<T | null | undefined | false>, ms = 5_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    const value = await check();
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
+async function startHarness(daemonParent: string, options: { readonly projectId?: string | null; readonly variablesWaitMs?: number } = {}) {
+  const root = tempDir("upkeep");
+  const workspace = join(root, "workspace");
+  mkdirSync(workspace, { recursive: true });
+  const projectId = options.projectId === undefined ? PROJECT : options.projectId;
+  const threads = new Map([
+    [
+      THREAD,
+      {
+        ...makeThreadResponse({
+          id: THREAD,
+          ...(projectId !== null ? { projectId } : {}),
+          environmentId: "env_upkeep",
+          providerId: "claude-code",
+        }),
+        projectId,
+      },
+    ],
+  ]);
+  const hosts = new Map<string, ReturnType<typeof makeHostResponse>>();
+  const state = {
+    now: Date.now(),
+    systemGit: "not logged in" as GitStatus,
+    projectGit: null as GitStatus | null,
+    machineVariables: [] as string[],
+    projectVariables: [] as string[],
+    systemError: null as Error | null,
+    projectError: null as Error | null,
+    envCalls: [] as string[],
+    hostCalls: [] as { method: string; hostId: string; input: unknown }[],
+    commandRuns: [] as string[],
+    backend: null as FakeBackend | null,
+  };
+
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "bb-box",
+    settings: { "fake-enabled": true },
+    experimental_callHostRpc: ({ method, hostId, input }) => {
+      state.hostCalls.push({ method, hostId, input });
+      return { started: false, pid: null, missing: [] };
+    },
+    sdk: {
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => {
+          const found = threads.get(threadId);
+          if (!found) throw Object.assign(new Error("HTTP 404: Thread not found"), { status: 404, code: "thread_not_found" });
+          return found;
+        },
+        list: async () => [],
+      },
+      environments: {
+        get: async () => ({ id: "env_upkeep", hostId: "host-workspace", path: workspace }) as never,
+      },
+      system: {
+        config: async () => ({ generalSettings: {}, serverAccess: { defaultProviderId: "bb-connect", providers: [] } }) as never,
+        machineEnvironment: async () => {
+          state.envCalls.push("system");
+          if (state.systemError) throw state.systemError;
+          return { builtInGit: { status: state.systemGit, statusMessage: "" }, variables: variableItems(state.machineVariables) };
+        },
+      },
+      projects: {
+        list: async () => [{ id: PROJECT, name: "Upkeep project", kind: "standard", sources: [] }] as never,
+        machineEnvironment: async ({ projectId: id }: { projectId: string }) => {
+          state.envCalls.push(id);
+          if (state.projectError) throw state.projectError;
+          return {
+            builtInGit: { status: state.projectGit ?? state.systemGit, statusMessage: "" },
+            inheritedVariables: variableItems(state.machineVariables),
+            variables: variableItems(id === PROJECT ? state.projectVariables : []),
+          };
+        },
+      },
+      hosts: {
+        experimental_create: async ({ key, inputs }: { key: string; inputs: { boxId: string } }) => {
+          const id = `host-${key}`;
+          const host = makeHostResponse({ id, status: "disconnected", machineProviderId: "bb-box" });
+          hosts.set(id, { ...host, lifecycle: { ...host.lifecycle, phase: "creating" } });
+          void (async () => {
+            const provider = harness.inspection.registrations.machineProviders.get("bb-box")!;
+            const result = await provider.create({
+              inputs,
+              key,
+              attempt: 1,
+              checkpoint: async () => {},
+              report: { step: () => {}, log: () => {} },
+              signal: new AbortController().signal,
+            } as never);
+            const current = hosts.get(id);
+            if (!current) return;
+            hosts.set(
+              id,
+              result.status === "created"
+                ? { ...current, name: result.name, status: "connected", lifecycle: { ...current.lifecycle, phase: "active" } }
+                : { ...current, lifecycle: { ...current.lifecycle, phase: "destroyed", message: result.message } },
+            );
+          })();
+          return hosts.get(id)!;
+        },
+        get: async ({ hostId }: { hostId: string }) => {
+          const found = hosts.get(hostId);
+          if (!found) throw Object.assign(new Error("host not found"), { status: 404, code: "not_found" });
+          return found;
+        },
+        list: async () => [...hosts.values()],
+        delete: async ({ hostId }: { hostId: string }) => {
+          hosts.delete(hostId);
+          return {} as never;
+        },
+        update: async ({ hostId, name }: { hostId: string; name?: string }) => {
+          const found = hosts.get(hostId);
+          if (found && name) hosts.set(hostId, { ...found, name });
+          return hosts.get(hostId)!;
+        },
+      },
+      terminals: {
+        list: async () => ({ sessions: [] }),
+        close: async () => ({}),
+      },
+    } as never,
+    machineBootstrap: {
+      async bootstrap({ key, executor, signal }) {
+        await executor.exec({ command: ["sh", "-c", "true"], timeoutMs: 10_000, signal, stdin: "", onOutput: () => {} });
+        const hostId = `host-${key}`;
+        const host = hosts.get(hostId);
+        if (host?.lifecycle.phase === "active") hosts.set(hostId, { ...host, status: "connected" });
+        return { hostId };
+      },
+    },
+  });
+
+  await bb.storage.kv.set(INSTALL_ID_KEY, newInstallId());
+  const app = await setup(bb, {
+    drivers: [fakeDriver(root, state)],
+    daemonParent,
+    variablesWaitMs: options.variablesWaitMs ?? 1_500,
+    now: () => state.now,
+  });
+
+  const backend = state.backend!;
+  const originalTransports = backend.transports.bind(backend);
+  backend.transports = async (guest, kind) => {
+    const transports = await originalTransports(guest, kind);
+    const command = transports.command;
+    if (!command) return transports;
+    const origRun = command.run.bind(command);
+    command.run = async (script, runOptions) => {
+      state.commandRuns.push(script);
+      return origRun(script, runOptions);
+    };
+    return transports;
+  };
+
+  const envFilePath = (guestRef: string) => join(root, "fake", guestRef, ".config", "bb-box", "env");
+
+  const sourceInShell = (guestRef: string, expr: string) => {
+    const file = envFilePath(guestRef);
+    const run = spawnSync("sh", ["-c", `. '${file}'; ${expr}`], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    });
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout;
+  };
+
+  const acquire = async () => {
+    if (projectId === null) {
+      const created = await app.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" });
+      await app.boxes.settled(created);
+      const enrolled = await waitUntil("enrolled box", async () => {
+        const current = await app.boxes.find(created.id);
+        return current?.enrol.state === "enrolled" ? current : null;
+      });
+      assert.ok(enrolled.guest);
+      return enrolled;
+    }
+    const reply = await harness.behavior.callAgentTool("box_acquire", { kind: "linux" }, { threadId: THREAD, projectId });
+    const content = replyText(reply);
+    assert.match(content, /BB machine: enrolled/, content);
+    const [box] = await app.boxes.list(THREAD);
+    assert.ok(box?.guest);
+    return box;
+  };
+
+  const runInBox = async (boxName: string, command: string) => {
+    const { result } = await app.boxes.run(THREAD, boxName, command);
+    assert.equal(result.exitCode, 0, result.stderr);
+    return result.stdout;
+  };
+
+  return { harness, app, state, acquire, runInBox, sourceInShell, envFilePath };
+}
+
+test("removing GH_TOKEN after a change clears it for both box_run and sourcing the env file after sweep, even while a worker still holds the first value, and giving it again brings it back", async (t) => {
+  const daemon = await fakeDaemon([{ GH_TOKEN: "first", MACHINE_VAR: "m-one" }]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent);
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "overridden";
+  state.machineVariables = ["GH_TOKEN", "MACHINE_VAR"];
+
+  const box = await acquire();
+  await app.boxes.sweep();
+  assert.equal(await runInBox(box.name, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "first|m-one");
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "first|m-one");
+
+  const secondStarted = daemon.start({ GH_TOKEN: "second", MACHINE_VAR: "m-one" });
+  await waitUntil("second worker", async () => secondStarted());
+  assert.equal(await runInBox(box.name, 'printf "%s" "${GH_TOKEN:-not set}"'), "second");
+
+  state.systemGit = "not logged in";
+  state.machineVariables = ["MACHINE_VAR"];
+
+  state.commandRuns.length = 0;
+  state.hostCalls.length = 0;
+  await app.boxes.sweep();
+  assert.equal(state.commandRuns.length, 1, "sweep rewrites env file once on removal");
+  assert.doesNotMatch(readFileSync(envFilePath(box.guest!.ref), "utf8"), /GH_TOKEN/);
+
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "not set|m-one");
+  assert.equal(await runInBox(box.name, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "not set|m-one");
+
+  state.systemGit = "logged in";
+  state.machineVariables = ["MACHINE_VAR"];
+  const thirdStarted = daemon.start({ GH_TOKEN: "third", MACHINE_VAR: "m-one" });
+  await waitUntil("third worker", async () => thirdStarted());
+
+  state.commandRuns.length = 0;
+  await app.boxes.sweep();
+  assert.equal(state.commandRuns.length, 1, "sweep rewrites env file once when GH_TOKEN returns");
+  assert.match(readFileSync(envFilePath(box.guest!.ref), "utf8"), /GH_TOKEN/);
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "third|m-one");
+  assert.equal(await runInBox(box.name, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "third|m-one");
+});
+
+test("removing GIT_AUTHOR_NAME after a change clears it for both box_run and sourcing the env file after sweep while a worker still holds the first value", async (t) => {
+  const daemon = await fakeDaemon([{ GIT_AUTHOR_NAME: "first", MACHINE_VAR: "m-one" }]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent);
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "not logged in";
+  state.machineVariables = ["GIT_AUTHOR_NAME", "MACHINE_VAR"];
+
+  const box = await acquire();
+  await app.boxes.sweep();
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s" "${GIT_AUTHOR_NAME:-not set}"'), "first");
+
+  const secondStarted = daemon.start({ GIT_AUTHOR_NAME: "second", MACHINE_VAR: "m-one" });
+  await waitUntil("second git worker", async () => secondStarted());
+  assert.equal(await runInBox(box.name, 'printf "%s" "${GIT_AUTHOR_NAME:-not set}"'), "second");
+
+  state.machineVariables = ["MACHINE_VAR"];
+
+  state.commandRuns.length = 0;
+  await app.boxes.sweep();
+  assert.equal(state.commandRuns.length, 1);
+  assert.doesNotMatch(readFileSync(envFilePath(box.guest!.ref), "utf8"), /GIT_AUTHOR_NAME/);
+
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GIT_AUTHOR_NAME:-not set}" "${MACHINE_VAR:-not set}"'), "not set|m-one");
+  assert.equal(await runInBox(box.name, 'printf "%s|%s" "${GIT_AUTHOR_NAME:-not set}" "${MACHINE_VAR:-not set}"'), "not set|m-one");
+});
+
+test("when BB fails to answer, the env file keeps GH_TOKEN and sweep does not rewrite, call the box, or start holders; unchanged sweeps do nothing", async (t) => {
+  const daemon = await fakeDaemon([{ GH_TOKEN: "kept-token", MACHINE_VAR: "m-one" }]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent);
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "logged in";
+  state.machineVariables = ["MACHINE_VAR"];
+
+  const box = await acquire();
+  await app.boxes.sweep();
+  const initialEnv = readFileSync(envFilePath(box.guest!.ref), "utf8");
+  assert.match(initialEnv, /GH_TOKEN/);
+
+  state.commandRuns.length = 0;
+  state.hostCalls.length = 0;
+  for (let i = 0; i < 3; i++) {
+    state.now += 120_000;
+    await app.boxes.sweep();
+  }
+  assert.equal(state.commandRuns.length, 0, "unchanged sweeps run no command in the box");
+  assert.equal(state.hostCalls.length, 0, "unchanged sweeps start no holder");
+
+  state.systemError = new Error("BB temporarily unavailable");
+  state.now += 120_000;
+  await app.boxes.sweep();
+  assert.equal(state.commandRuns.length, 0, "failed BB read triggers no rewrite");
+  assert.equal(state.hostCalls.length, 0, "failed BB read starts no holder");
+  assert.equal(readFileSync(envFilePath(box.guest!.ref), "utf8"), initialEnv);
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s" "${GH_TOKEN:-not set}"'), "kept-token");
+  assert.equal(await runInBox(box.name, 'printf "%s" "${GH_TOKEN:-not set}"'), "kept-token");
+
+  state.systemError = null;
+  state.projectError = new Error("project endpoint down");
+  state.commandRuns.length = 0;
+  state.hostCalls.length = 0;
+  state.now += 120_000;
+  await app.boxes.sweep();
+  assert.equal(state.commandRuns.length, 0, "failed project read triggers no rewrite");
+  assert.equal(state.hostCalls.length, 0, "failed project read starts no holder");
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s" "${GH_TOKEN:-not set}"'), "kept-token");
+});
+
+test("when BB has never answered yet, a box starts with all five built-in names so GH_TOKEN is kept, and sweep updates once BB answers", async (t) => {
+  const daemon = await fakeDaemon([{ GH_TOKEN: "cold-token", GIT_AUTHOR_NAME: "author" }]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, sourceInShell, envFilePath } = await startHarness(daemon.parent, { projectId: null });
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemError = new Error("BB unreachable at start");
+  const box = await acquire();
+  assert.equal(box.projectId, null);
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "cold-token|author");
+
+  state.commandRuns.length = 0;
+  state.hostCalls.length = 0;
+  await app.boxes.sweep();
+  assert.equal(state.commandRuns.length, 0, "unknown answer does not rewrite on sweep");
+  assert.equal(state.hostCalls.length, 0);
+
+  state.systemError = null;
+  state.systemGit = "not logged in";
+  state.machineVariables = [];
+  await app.boxes.sweep();
+  assert.equal(state.commandRuns.length, 1, "once BB answers, unstamped box is rewritten");
+  assert.doesNotMatch(readFileSync(envFilePath(box.guest!.ref), "utf8"), /GH_TOKEN|GIT_AUTHOR_NAME/);
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "not set|not set");
+});
+
+test("project variables and project built-in Git answers take precedence over machine settings", async (t) => {
+  const daemon = await fakeDaemon([{ GH_TOKEN: "proj-token", GIT_AUTHOR_NAME: "git-author" }]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, sourceInShell, envFilePath } = await startHarness(daemon.parent, { variablesWaitMs: 300 });
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "not logged in";
+  state.projectGit = "overridden";
+  state.machineVariables = [];
+  state.projectVariables = ["GH_TOKEN"];
+
+  const box = await acquire();
+  await app.boxes.sweep();
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "proj-token|not set");
+
+  state.systemGit = "logged in";
+  state.projectGit = "overridden";
+  state.projectVariables = ["GH_TOKEN"];
+  await app.boxes.sweep();
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "proj-token|git-author");
+
+  state.systemGit = "logged in";
+  state.projectGit = "disabled";
+  state.projectVariables = [];
+  await app.boxes.sweep();
+  assert.doesNotMatch(readFileSync(envFilePath(box.guest!.ref), "utf8"), /GH_TOKEN|GIT_AUTHOR_NAME/);
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "not set|not set");
+
+  state.systemGit = "not logged in";
+  state.projectGit = "logged in";
+  state.projectVariables = [];
+  await app.boxes.sweep();
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "proj-token|git-author");
+});
+
+test("enrolment does not wait for GH_TOKEN when project built-in Git is disabled and no variable sets GH_TOKEN", async (t) => {
+  const daemon = await fakeDaemon([{ UNLISTED: "only-unlisted" }]);
+  t.after(daemon.stop);
+  const { harness, state, acquire } = await startHarness(daemon.parent, { variablesWaitMs: 2_000 });
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "logged in";
+  state.projectGit = "disabled";
+  state.machineVariables = [];
+  state.projectVariables = [];
+
+  const started = Date.now();
+  await acquire();
+  assert.ok(Date.now() - started < 1_500, `enrolment waited unnecessarily: ${Date.now() - started} ms`);
+  const messages = harness.inspection.logEntries.map((entry) => entry.message);
+  assert.ok(!messages.some((line) => line.includes("had no process with the thread's")), messages.join("\n"));
+});

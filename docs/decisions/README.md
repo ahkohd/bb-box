@@ -143,6 +143,7 @@ which records still stand as written. The current design as a whole is in
 | [136](136-nested-bubblewrap-on-docker-uses-two-explicit-profiles.md) | Nested Bubblewrap on Docker uses two explicit profiles | Proposed; extends 041 and 042; partly superseded by 137 on probe container removal |
 | [137](137-docker-doctor-probes-remove-by-name-and-expire-by-daemon-time.md) | Docker doctor probes are removed by name and expired leftovers by daemon time | Accepted; partly supersedes 136 on probe container removal; partly superseded by 140 on when doctor removes leftover probes |
 | [138](138-a-backend-can-come-from-another-plugin.md) | A backend can come from another plugin | Accepted |
-| [139](139-a-boxs-env-file-keeps-a-threads-own-bb-thread-id.md) | A box's env file keeps a thread's own BB_THREAD_ID | Accepted |
+| [139](139-a-boxs-env-file-keeps-a-threads-own-bb-thread-id.md) | A box's env file keeps a thread's own BB_THREAD_ID | Accepted; its env-file stamp is extended by 142 |
 | [140](140-docker-doctor-removes-leftover-probes-after-required-checks.md) | Docker doctor removes expired leftover probes after required checks | Accepted; partly supersedes 137 on when doctor removes leftover probes |
 | [141](141-a-pool-mac-restores-its-system-privacy-grants-and-reports-missing-ones.md) | A pool Mac restores its system privacy grants and reports missing ones | Accepted; extends 047 and 058; partly supersedes 058, on noting only row keys at claim and deleting only added rows at reset |
+| [142](142-a-boxs-env-file-tracks-the-variable-names-bb-gives-it.md) | A box's env file tracks the variable names BB gives it | Accepted; extends 139 |

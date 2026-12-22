@@ -43,6 +43,7 @@ export interface Access {
    * undefined; when empty, BB gives none, so nothing is waited for.
    */
   readonly required?: readonly string[];
+  readonly known?: boolean;
 }
 
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -418,8 +419,8 @@ function windowsTimeout(timeoutMs: number | undefined): string {
 }
 
 /** The names to take, valid and once each. */
-function accessNames(access: Access): string[] {
-  return [...new Set(access.names.filter((name) => NAME.test(name)))].sort();
+export function accessNames(access: Pick<Access, "names"> | undefined): string[] {
+  return [...new Set((access?.names ?? []).filter((name) => NAME.test(name)))].sort();
 }
 
 /**
