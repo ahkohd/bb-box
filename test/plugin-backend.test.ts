@@ -25,7 +25,7 @@ import {
 } from "../src/backends/plugin/contract.ts";
 import { pluginDriver } from "../src/backends/plugin/index.ts";
 import { BackendError, type AcquireHooks, type BackendStorage, type BoxIdentity, type Guest, type ReleaseHooks } from "../src/backends/types.ts";
-import { Boxes, endingWords } from "../src/core/boxes.ts";
+import { Boxes, SPARES, endingWords } from "../src/core/boxes.ts";
 import { Backends } from "../src/backends/index.ts";
 import { checkDocument, emptyDocument, generalConfig } from "../src/core/document.ts";
 import { kindSizes } from "../src/core/sizes.ts";
@@ -2723,4 +2723,194 @@ test("macOS .zshenv deduplicates repeated PATH entries while preserving preceden
   assert.equal(entries[0], `${fakeHome}/.local/bin`);
   assert.equal(entries[1], `${fakeHome}/.npm-global/bin`);
   assert.equal(entries[2], "/usr/local/bin");
+});
+
+test("sweep does not prune a newly acquired plugin machine when maintain list lags behind acquire", async (t) => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now, waitPolls: 0 });
+  const storage = new MemoryStorage();
+  const { backend } = setup({ provider, storage, now: () => now, scheduleUpkeep: false });
+  await backend.doctor();
+
+  let markPollReached!: () => void;
+  const pollReached = new Promise<void>((resolve) => void (markPollReached = resolve));
+  let releasePoll!: () => void;
+  const pollGate = new Promise<void>((resolve) => void (releasePoll = resolve));
+  const defaultCall = provider.rpc.call;
+  let heldPoll = false;
+  provider.overrides.set(PLUGIN_RPC_METHODS.poll, async (input) => {
+    if (!heldPoll) {
+      heldPoll = true;
+      markPollReached();
+      await pollGate;
+    }
+    provider.overrides.delete(PLUGIN_RPC_METHODS.poll);
+    return await defaultCall(provider.pluginId, PLUGIN_RPC_METHODS.poll, input);
+  });
+
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends: {
+      kinds: () => backend.kinds().map((kind) => ({ backend, kind })),
+      get: (id) => (id === backend.id ? backend : null),
+      active: () => [backend],
+      chosenKinds: (id) => (id === backend.id ? backend.kinds().map((kind) => kind.id) : []),
+    },
+    general: async () => generalConfig(emptyDocument()),
+    now: () => now,
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  t.after(() => boxes.dispose());
+
+  const acquiring = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux" });
+  await pollReached;
+
+  let markMaintainListReached!: () => void;
+  const maintainListReached = new Promise<void>((resolve) => void (markMaintainListReached = resolve));
+  let releaseMaintainList!: () => void;
+  const maintainListGate = new Promise<void>((resolve) => void (releaseMaintainList = resolve));
+  let listCount = 0;
+  provider.overrides.set(PLUGIN_RPC_METHODS.list, async () => {
+    listCount++;
+    if (listCount === 1) {
+      return { machines: [] };
+    }
+    if (listCount === 2) {
+      const stale = { machines: [] };
+      markMaintainListReached();
+      await maintainListGate;
+      return stale;
+    }
+    provider.overrides.delete(PLUGIN_RPC_METHODS.list);
+    return await defaultCall(provider.pluginId, PLUGIN_RPC_METHODS.list, null);
+  });
+
+  const sweeping = boxes.sweep();
+  await maintainListReached;
+  releasePoll();
+  const ready = await boxes.settled(acquiring);
+  assert.equal(ready?.state, "ready");
+  assert.ok(ready?.guest?.ref);
+  assert.equal(provider.machines.size, 1);
+
+  releaseMaintainList();
+  await sweeping;
+
+  const freshTransports = await backend.transports(ready!.guest!, "linux");
+  assert.ok(freshTransports.command);
+
+  provider.overrides.delete(PLUGIN_RPC_METHODS.list);
+  await boxes.sweep();
+  now += UNRECORDED_GRACE_MS + 60_000;
+  await boxes.sweep();
+
+  assert.equal(provider.machines.size, 1);
+  assert.equal((await boxes.find(ready!.id))?.state, "ready");
+});
+
+test("releasing an acquiring plugin box while acquire RPC is in flight still cancels the late ticket", async (t) => {
+  const provider = new FakePluginProvider();
+  const { backend } = setup({ provider, config: { waitLimitSeconds: 60 }, scheduleUpkeep: false });
+  await backend.doctor();
+
+  let markAcquireStarted!: () => void;
+  const acquireStarted = new Promise<void>((resolve) => void (markAcquireStarted = resolve));
+  let releaseAcquire!: () => void;
+  const acquireGate = new Promise<void>((resolve) => void (releaseAcquire = resolve));
+  let markCancelled!: () => void;
+  const cancelled = new Promise<void>((resolve) => void (markCancelled = resolve));
+
+  provider.overrides.set(PLUGIN_RPC_METHODS.acquire, async () => {
+    markAcquireStarted();
+    await acquireGate;
+    return { ticket: "tkt-release-late" };
+  });
+  provider.overrides.set(PLUGIN_RPC_METHODS.cancel, (input) => {
+    if ((input as { ticket: string }).ticket === "tkt-release-late") markCancelled();
+    return {};
+  });
+
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends: {
+      kinds: () => backend.kinds().map((kind) => ({ backend, kind })),
+      get: (id) => (id === backend.id ? backend : null),
+      active: () => [backend],
+      chosenKinds: (id) => (id === backend.id ? backend.kinds().map((kind) => kind.id) : []),
+    },
+    general: async () => generalConfig(emptyDocument()),
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  t.after(() => boxes.dispose());
+
+  const acquiring = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux" });
+  await acquireStarted;
+  await boxes.release("thr_1", acquiring.id, "released before acquire answered");
+
+  releaseAcquire();
+  await Promise.race([
+    cancelled,
+    new Promise((_resolve, reject) => setTimeout(() => reject(new Error("late ticket was not cancelled")), 1_000)),
+  ]);
+  const cancels = provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.cancel);
+  assert.ok(cancels.some((call) => (call.input as { ticket: string }).ticket === "tkt-release-late"));
+});
+
+test("mapped plugin spares are kept across upkeep and claimed by default acquire", async (t) => {
+  const provider = new FakePluginProvider({
+    describe: {
+      kinds: [
+        {
+          kind: "linux",
+          sizes: [{ name: "only", cpus: 4, memoryGiB: 8, diskGiB: 30 }],
+        },
+      ],
+    },
+  });
+  const { backend } = setup({ provider, scheduleUpkeep: false });
+  await backend.doctor();
+
+  const general = { ...generalConfig(emptyDocument()), spares: { linux: 1 } };
+  let hostSeq = 0;
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends: {
+      kinds: () => backend.kinds().map((kind) => ({ backend, kind })),
+      get: (id) => (id === backend.id ? backend : null),
+      active: () => [backend],
+      chosenKinds: (id) => (id === backend.id ? backend.kinds().map((kind) => kind.id) : []),
+    },
+    general: async () => general,
+    enrol: async (record) => {
+      await boxes.update(record, () => ({ enrol: { state: "enrolled", hostId: `host_${++hostSeq}`, error: null } }));
+    },
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  t.after(() => boxes.dispose());
+
+  await boxes.keepSpares();
+  const initialSpares = await boxes.list(SPARES);
+  assert.equal(initialSpares.length, 1);
+  const settledSpare = await boxes.settled(initialSpares[0]!);
+  assert.equal(settledSpare?.state, "ready");
+  assert.deepEqual(settledSpare?.size, { cores: 4, memoryMiB: 8192, diskGiB: 30, gpu: "none" });
+  const acquiresAfterSpare = provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.acquire).length;
+  assert.equal(acquiresAfterSpare, 1);
+
+  await boxes.keepSpares();
+  const sparesAfterUpkeep = await boxes.list(SPARES);
+  assert.equal(sparesAfterUpkeep.length, 1);
+  assert.equal(sparesAfterUpkeep[0]!.id, settledSpare!.id);
+  assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.acquire).length, 1);
+
+  const claimed = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux" });
+  assert.equal(claimed.id, settledSpare!.id);
+  assert.equal(claimed.guest?.ref, settledSpare!.guest?.ref);
+  assert.notEqual(claimed.timings.spare, undefined);
 });

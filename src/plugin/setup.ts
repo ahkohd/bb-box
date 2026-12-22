@@ -2104,7 +2104,15 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
                 ? // Made before its kind's boxes joined BB, as a Windows box made before #539: it stays a box only, and is not enrolled in place.
                   `it was made before ${box.kindLabel} boxes joined BB, and stays a box only until it is released. Acquire another ${box.kind} box, which joins BB, for the thread`
                 : `it is not a BB machine. Its kind does not enrol, or enrolment is off in ${PRODUCT}'s settings`;
-        throw new BoxError("unsupported", `A thread cannot run on box ${box.name}: ${why}.`);
+        const agentWhy =
+          box.enrol.state === "failed" && box.enrol.agentError
+            ? `its enrolment as a BB machine failed: ${box.enrol.agentError}`
+            : null;
+        throw new BoxError(
+          "unsupported",
+          `A thread cannot run on box ${box.name}: ${why.replace(/\.+$/, "")}.`,
+          agentWhy ? `A thread cannot run on box ${box.name}: ${agentWhy.replace(/\.+$/, "")}.` : null,
+        );
       }
       const projectId = projectOnKeptBox ?? box.projectId ?? (await projectOf(threadId));
       if (!projectId) throw new BoxError("unsupported", "This thread has no project, so a thread on its box would have none either.");

@@ -1914,6 +1914,11 @@ test("enrolment failure names all three routes for people and only the routes th
   assert.match(text(acquired), /BB machine: enrolment failed: This BB has a machine access URL, and no bb account or BB Box tailnet\./);
   const status = await tool("box_status", { box: box.name });
   assert.match(text(status), /BB machine: enrolment failed: This BB has a machine access URL, and no bb account or BB Box tailnet\./);
+  const threadRefusal = await tool("box_thread", { box: box.name, prompt: "say hi" });
+  assert.equal(isError(threadRefusal), true);
+  assert.match(text(threadRefusal), /its enrolment as a BB machine failed: This BB has a machine access URL, and no bb account or BB Box tailnet\./);
+  assert.doesNotMatch(text(threadRefusal), /Sign in to your bb account/);
+  assert.doesNotMatch(text(threadRefusal), /A box can enrol through/);
 });
 
 const DNS_TIMEOUT = "curl: (28) Resolving timed out after 10001 milliseconds";

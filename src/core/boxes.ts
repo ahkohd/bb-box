@@ -2126,6 +2126,13 @@ export class Boxes {
     const bootsDevice = askedDevice ?? ofKind.find((candidate) => candidate.kind.capabilities.device)?.kind.capabilities.device?.devices[0].model;
     const sized = largestOffer ? ({ ok: true as const, size: largestOffer }) : chooseSize(wanted, kindSizeConfig, input.size, bootsDevice);
     if (!sized.ok) throw new BoxError("invalid_size", sized.message);
+    const sizeFor = (candidate: OfferedKind): MachineSize => {
+      if (requestedPreset) {
+        const mapped = candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.find((entry) => entry.preset === requestedPreset)?.size;
+        if (mapped) return mapped;
+      }
+      return sized.size;
+    };
     const { box, claimed } = await this.#admission.run(() =>
       this.#locked(input.threadId, async () => {
         const existing = await this.list(input.threadId);
@@ -2135,7 +2142,7 @@ export class Boxes {
         }
         const taken = new Set(existing.filter((box) => box.state !== "gone").map((box) => box.name));
         if (input.name !== undefined && taken.has(input.name)) throw new BoxError("invalid_name", `There is a machine called ${input.name} already.`);
-        const claimSpare = async (among: readonly OfferedKind[] = first) => (claims ? await this.#claim({ ...input, askedDevice, slim, asking }, [...among], spareRank, features, sized.size, gpuFor, taken, requested, image?.name ?? null) : null);
+        const claimSpare = async (among: readonly OfferedKind[] = first) => (claims ? await this.#claim({ ...input, askedDevice, slim, asking }, [...among], spareRank, features, sizeFor, gpuFor, taken, requested, image?.name ?? null) : null);
         const spare = slotByDefault ? null : await claimSpare();
         if (spare) return { box: spare.box, claimed: spare.from };
         const id = newBoxId(this.#random);
@@ -2162,13 +2169,6 @@ export class Boxes {
           const fallback = await claimSpare();
           if (fallback) return { box: fallback.box, claimed: fallback.from };
         }
-        const sizeFor = (candidate: OfferedKind): MachineSize => {
-          if (requestedPreset) {
-            const mapped = candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.find((entry) => entry.preset === requestedPreset)?.size;
-            if (mapped) return mapped;
-          }
-          return sized.size;
-        };
         const placedIn: Record<string, number> = slot ? { "shared-host": this.#now() - createdAt } : {};
         const placeAmong = (among: readonly OfferedKind[]) =>
           this.#place(
@@ -2359,7 +2359,7 @@ export class Boxes {
     offered: OfferedKind[],
     rankOf: (backendId: string) => number,
     features: readonly string[],
-    size: MachineSize,
+    sizeFor: (candidate: OfferedKind) => MachineSize,
     gpuFor: (kind: BoxKind) => GpuPart,
     taken: Set<string>,
     requested: number,
@@ -2379,7 +2379,7 @@ export class Boxes {
           // A spare made before its backend's offer gained a feature lacks it.
           if (!hasFeatures(spare.capabilities, features)) continue;
           if (input.askedDevice && !offersModel(spare.capabilities.device, input.askedDevice)) continue;
-          if (!(await this.#claimable(spare)) || !sameSize(await this.#size(spare), withGpu(size, gpuFor(spareOffer.kind)))) continue;
+          if (!(await this.#claimable(spare)) || !sameSize(await this.#size(spare), withGpu(sizeFor(spareOffer), gpuFor(spareOffer.kind)))) continue;
           // A spare of an older build of its kind's image than its backend starts
           // boxes from now is not claimed, from the moment the image is
           // replaced, not only once the upkeep has replaced the spare. The
@@ -2832,7 +2832,7 @@ export class Boxes {
       // An image's spare is wanted while its build there is current and the image in use, one per backend and kind.
       const stale = !!image && wants !== null && (!want || image.state !== "baked" || image.from !== want.ref);
       const unwanted = image ? wants !== null && (stale || count >= 1) : count >= (general.spares[spare.kind] ?? 0);
-      const resized = !sameMachineSize(await this.#size(spare), defaultSize(kindSizes(spare.kind, general.sizes)));
+      const resized = !sameMachineSize(await this.#size(spare), this.#defaultSizeForBackend(spare.backend, spare.kind, general));
       // A kind's spare from a build of its image that a refresh has replaced since (049): a claim would take the old build.
       const old = !image && !failed && !unwanted && !resized && (await this.#oldBuild(spare));
       const settingsCheck = !failed && !unwanted && !resized && !old ? await this.#spareMatchesSettings(spare) : { is: "matches" as const };
@@ -2925,6 +2925,12 @@ export class Boxes {
         if (!(error instanceof BoxError && error.code === "no_capacity")) await this.#spareFailed(want.name, want.backend, want.kind, want.ref);
       }
     }
+  }
+
+  #defaultSizeForBackend(backendId: string, kind: string, general: GeneralConfig): MachineSize {
+    const kindSizeConfig = kindSizes(kind, general.sizes);
+    const mapped = this.#deps.backends.get(backendId)?.presetSizes?.(kind, kindSizeConfig)?.find((entry) => entry.preset === kindSizeConfig.default)?.size;
+    return mapped ?? defaultSize(kindSizeConfig);
   }
 
   async #spareMatchesSettings(spare: BoxRecord): Promise<SpareSettingsCheck> {

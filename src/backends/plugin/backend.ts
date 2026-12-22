@@ -101,6 +101,7 @@ const JUMP_TOFU_STORAGE = "jump-tofu-keys";
 const SSH_READY_TIMEOUT_MS = 5 * 60_000;
 const SSH_POLL_MS = 2_000;
 const RPC_RETRY_DELAY_MS = 2_000;
+const LATE_RPC_CLEANUP_TIMEOUT_MS = 30_000;
 const UPKEEP_RETRY_DELAY_MS = 30_000;
 const UPKEEP_MAX_RETRY_DELAY_MS = 5 * 60_000;
 const STALE_DEVICE_MS = 15 * 60_000;
@@ -575,15 +576,34 @@ export class PluginBackend implements Backend {
     signal.throwIfAborted();
     const remaining = waitDeadline - this.#now();
     if (remaining <= 0) throw new QueueWaitLimitError();
-    const controller = new AbortController();
+    const rpcController = new AbortController();
+    const onDispose = () => rpcController.abort(this.#disposeController.signal.reason);
+    if (this.#disposeController.signal.aborted) {
+      onDispose();
+    } else {
+      this.#disposeController.signal.addEventListener("abort", onDispose, { once: true });
+    }
     let timedOut = false;
     let delivered = false;
     let cleanedUp = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const rpcPromise = this.#call(method, input, parse, controller.signal);
-    const attachLateCleanup = () => {
+    let lateCleanupTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearLateCleanup = () => {
+      if (lateCleanupTimer !== undefined) {
+        clearTimeout(lateCleanupTimer);
+        lateCleanupTimer = undefined;
+      }
+      this.#disposeController.signal.removeEventListener("abort", onDispose);
+    };
+    const rpcPromise = this.#call(method, input, parse, rpcController.signal);
+    void rpcPromise.then(clearLateCleanup, clearLateCleanup);
+    const attachLateCleanup = (reason: unknown) => {
       if (cleanedUp || delivered) return;
       cleanedUp = true;
+      lateCleanupTimer = setTimeout(() => {
+        rpcController.abort(reason);
+      }, LATE_RPC_CLEANUP_TIMEOUT_MS);
+      lateCleanupTimer.unref?.();
       void rpcPromise.then(
         (lateResult) => {
           if (!delivered) return this.#cleanupLateResponse(method, lateResult);
@@ -594,8 +614,7 @@ export class PluginBackend implements Backend {
     let onCallerAbort!: () => void;
     const abortPromise = new Promise<never>((_resolve, reject) => {
       onCallerAbort = () => {
-        controller.abort(signal.reason);
-        attachLateCleanup();
+        attachLateCleanup(signal.reason);
         reject(signal.reason);
       };
       signal.addEventListener("abort", onCallerAbort, { once: true });
@@ -603,8 +622,7 @@ export class PluginBackend implements Backend {
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
         timedOut = true;
-        controller.abort(new QueueWaitLimitError());
-        attachLateCleanup();
+        attachLateCleanup(new QueueWaitLimitError());
         reject(new QueueWaitLimitError());
       }, remaining);
       timer.unref?.();
@@ -612,18 +630,23 @@ export class PluginBackend implements Backend {
     try {
       const result = await Promise.race([rpcPromise, timeoutPromise, abortPromise]);
       if (signal.aborted) {
-        void this.#cleanupLateResponse(method, result);
+        if (!cleanedUp) {
+          cleanedUp = true;
+          void this.#cleanupLateResponse(method, result);
+        }
         throw signal.reason;
       }
       if (timedOut || this.#now() >= waitDeadline) {
+        const shouldCleanInCaller = !cleanedUp;
+        cleanedUp = true;
         const raw = result as unknown as {
           readonly ticket?: unknown;
           readonly state?: unknown;
           readonly machine?: { readonly ref?: unknown };
         } | null;
-        const lateTicket = method === PLUGIN_RPC_METHODS.acquire && typeof raw?.ticket === "string" ? raw.ticket : undefined;
+        const lateTicket = shouldCleanInCaller && method === PLUGIN_RPC_METHODS.acquire && typeof raw?.ticket === "string" ? raw.ticket : undefined;
         const lateMachineRef =
-          method === PLUGIN_RPC_METHODS.poll && raw?.state === "ready" && typeof raw.machine?.ref === "string" ? raw.machine.ref : undefined;
+          shouldCleanInCaller && method === PLUGIN_RPC_METHODS.poll && raw?.state === "ready" && typeof raw.machine?.ref === "string" ? raw.machine.ref : undefined;
         throw new QueueWaitLimitError({
           ...(lateTicket ? { ticket: lateTicket } : {}),
           ...(lateMachineRef ? { machineRef: lateMachineRef } : {}),
@@ -1363,6 +1386,7 @@ export class PluginBackend implements Backend {
       this.#context.logError(`describe ${this.label}`, error);
       return this.#described;
     });
+    const recordsBeforeList = await this.#readRecords();
     const { machines } = await this.#call(PLUGIN_RPC_METHODS.list, null, parseList, signal);
     const records = await this.#readRecords();
     const now = this.#now();
@@ -1399,8 +1423,12 @@ export class PluginBackend implements Backend {
       for (const record of Object.values(records)) {
         signal?.throwIfAborted();
         if (record.ref === null) continue;
+        const before = recordsBeforeList[record.requestId];
+        if (!before || before.ref !== record.ref) continue;
         if (listedRefs.has(record.ref) || listedRequestIds.has(record.requestId)) continue;
-        if (recordedGuests.has(record.ref)) continue;
+        if (recordedGuests.has(record.ref) || recordedGuests.has(record.requestId)) continue;
+        const current = await this.#readRecord(record.requestId);
+        if (!current || current.ref !== record.ref) continue;
         await this.#forgetSsh(record.ref, record.requestId);
         await this.#deleteRecordByRequestId(record.requestId);
         delete records[record.requestId];
@@ -1413,10 +1441,15 @@ export class PluginBackend implements Backend {
       signal?.throwIfAborted();
       const record = records[listed.requestId] ?? null;
       if (!record) continue;
-      if (recordedGuests && !recordedGuests.has(listed.ref)) continue;
+      if (recordedGuests && !recordedGuests.has(listed.ref) && !recordedGuests.has(record.requestId)) continue;
       if (listed.state === "ending") continue;
       liveIds.add(record.requestId);
       await this.#maintainRecordedMachine(record.requestId, listed, extendMinutes, signal);
+    }
+    for (const record of Object.values(records)) {
+      if (record.ref === null) continue;
+      const before = recordsBeforeList[record.requestId];
+      if (!before || before.ref !== record.ref) liveIds.add(record.requestId);
     }
 
     await this.#removeStaleTailnetDevices(machines, records, signal).catch((error) =>

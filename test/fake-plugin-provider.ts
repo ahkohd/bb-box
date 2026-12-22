@@ -143,7 +143,8 @@ export class FakePluginProvider {
 
   get rpc(): PluginRpcAccess {
     return {
-      call: async (pluginId, method, input) => {
+      call: async (pluginId, method, input, signal) => {
+        signal?.throwIfAborted();
         this.calls.push({ pluginId, method, input });
         if (pluginId !== this.pluginId) {
           throw Object.assign(new Error(`plugin "${pluginId}" not found`), { code: "plugin_not_found" });
@@ -155,8 +156,26 @@ export class FakePluginProvider {
           throw Object.assign(new Error(`plugin "${pluginId}" is not running`), { code: "plugin_not_running" });
         }
         const override = this.overrides.get(method);
-        if (override) return override(input);
-        return this.#handle(method, input);
+        const pending = Promise.resolve().then(() => (override ? override(input) : this.#handle(method, input)));
+        if (!signal) return pending;
+        return await new Promise((resolve, reject) => {
+          const onAbort = () => reject(signal.reason ?? new Error("aborted"));
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+          pending.then(
+            (value) => {
+              signal.removeEventListener("abort", onAbort);
+              resolve(value);
+            },
+            (error) => {
+              signal.removeEventListener("abort", onAbort);
+              reject(error);
+            },
+          );
+        });
       },
       plugin: async (pluginId) => (pluginId === this.pluginId ? this.installed : null),
     };
