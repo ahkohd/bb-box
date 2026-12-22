@@ -1372,16 +1372,16 @@ describe("An SSH host pool of Macs (047)", () => {
       {
         reason:
           "Could not remove 1 privacy grant the box left because TCC's database columns are not known: Accessibility for dev.example.leftover. " +
-          "Run tccutil reset Accessibility, which clears the Mac's own grants of that kind too, then reset the Mac with sudo /usr/local/libexec/bb-box/machine reset, and turn its grants on again as bb box doctor says.",
+          "Run tccutil reset Accessibility, which clears the Mac's own grants of that kind too. Turn those on again in System Settings before the reset, as setup/ssh-pool/README.md lists them, because the helper cannot check them here. Reset the Mac last: sudo /usr/local/libexec/bb-box/machine reset",
         factPattern: /Accessibility for dev\.example\.leftover/,
-        stepPattern: /Run tccutil reset Accessibility, which clears/,
+        stepPattern: /Run tccutil reset Accessibility, which clears.*Turn those on again in System Settings before the reset.*Reset the Mac last:/,
       },
       {
         reason:
           "Could not remove 2 privacy grants the box left because TCC's database columns are not known: Accessibility for dev.example.a and Screen Recording for dev.example.b. " +
-          "Run tccutil reset Accessibility and tccutil reset ScreenCapture, which clear the Mac's own grants of those kinds too, then reset the Mac with sudo /usr/local/libexec/bb-box/machine reset, and turn its grants on again as bb box doctor says.",
+          "Run tccutil reset Accessibility and tccutil reset ScreenCapture, which clear the Mac's own grants of those kinds too. Turn those on again in System Settings before the reset, as setup/ssh-pool/README.md lists them, because the helper cannot check them here. Reset the Mac last: sudo /usr/local/libexec/bb-box/machine reset",
         factPattern: /2 privacy grants.*dev\.example\.b/,
-        stepPattern: /Run tccutil reset Accessibility and tccutil reset ScreenCapture, which clear/,
+        stepPattern: /Run tccutil reset Accessibility and tccutil reset ScreenCapture, which clear.*Turn those on again in System Settings before the reset.*Reset the Mac last:/,
       },
       {
         reason:
@@ -1394,7 +1394,7 @@ describe("An SSH host pool of Macs (047)", () => {
     for (const entry of leftoverMessages) {
       const fact = outOfServiceFact(`Its reset failed: ${entry.reason.replace(/\.$/, "")}.`);
       assert.match(fact, entry.factPattern);
-      assert.doesNotMatch(fact, /Turn |Run |Update |tccutil|sudo |bb box doctor/);
+      assert.doesNotMatch(fact, /Turn |Run |Reset |Update |tccutil|sudo |System Settings|README/);
       assert.deepEqual(adviceIn(fact), []);
     }
 
@@ -1415,7 +1415,7 @@ describe("An SSH host pool of Macs (047)", () => {
     await backend.release(heldSchema.guest, releaseHooks().hooks);
     const capSchema = await backend.capacity("macos", sizeOf("macos"), []);
     assert.match(capSchema.agentMessage!, /2 privacy grants.*dev\.example\.b/);
-    assert.doesNotMatch(capSchema.agentMessage!, /Run tccutil|sudo |bb box doctor/);
+    assert.doesNotMatch(capSchema.agentMessage!, /Run tccutil|Turn those|Reset the Mac|sudo |System Settings/);
     assert.deepEqual(adviceIn(capSchema.agentMessage!), []);
     const docSchema = (await backend.doctor()).checks.find((check) => check.id === "machine.mini.state");
     assert.match(docSchema!.detail, leftoverMessages[3]!.stepPattern);

@@ -2799,7 +2799,7 @@ test("when SIP turns on or the schema changes after claim, reset checks leftover
   const bytesSchemaAdded = readFileSync(system);
   const schemaAdded = mac.helper(["release", "6"], RELEASE("box_g"));
   assert.equal(schemaAdded.status, 1);
-  assert.match(schemaAdded.stderr, /Could not remove 1 privacy grant the box left because TCC's database columns are not known: Accessibility for dev\.example\.neweradd\. Run tccutil reset Accessibility, which clears the Mac's own grants of that kind too, then reset the Mac with sudo \/usr\/local\/libexec\/bb-box\/machine reset, and turn its grants on again as bb box doctor says\./);
+  assert.match(schemaAdded.stderr, /Could not remove 1 privacy grant the box left because TCC's database columns are not known: Accessibility for dev\.example\.neweradd\. Run tccutil reset Accessibility, which clears the Mac's own grants of that kind too\. Turn those on again in System Settings before the reset, as setup\/ssh-pool\/README\.md lists them, because the helper cannot check them here\. Reset the Mac last: sudo \/usr\/local\/libexec\/bb-box\/machine reset/);
   assert.doesNotMatch(schemaAdded.stderr, /dev\.example\.newerdenied/);
   assert.equal(existsSync(snapPath), true);
   assert.deepEqual(readFileSync(system), bytesSchemaAdded);
@@ -2817,7 +2817,7 @@ test("when SIP turns on or the schema changes after claim, reset checks leftover
   assert.equal(schemaMulti.status, 1);
   assert.match(schemaMulti.stderr, /Could not remove 5 privacy grants the box left because TCC's database columns are not known:/);
   assert.match(schemaMulti.stderr, /\(2 more\)/);
-  assert.match(schemaMulti.stderr, /Run tccutil reset Accessibility, tccutil reset ListenEvent, tccutil reset ScreenCapture and tccutil reset SystemPolicyAllFiles, which clear the Mac's own grants of those kinds too, then reset the Mac with sudo \/usr\/local\/libexec\/bb-box\/machine reset, and turn its grants on again as bb box doctor says\./);
+  assert.match(schemaMulti.stderr, /Run tccutil reset Accessibility, tccutil reset ListenEvent, tccutil reset ScreenCapture and tccutil reset SystemPolicyAllFiles, which clear the Mac's own grants of those kinds too\. Turn those on again in System Settings before the reset, as setup\/ssh-pool\/README\.md lists them, because the helper cannot check them here\. Reset the Mac last: sudo \/usr\/local\/libexec\/bb-box\/machine reset/);
   assert.deepEqual(readFileSync(system), bytesSchemaMulti);
   sqlite(system, "DELETE FROM access WHERE client LIKE 'dev.example.newer%'; INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, granted_by) VALUES ('custom-service_1', 'dev.example.newerbadsvc', 0, 2, 4, 1, 'system');");
   const bytesSchemaBadSvc = readFileSync(system);
@@ -2832,13 +2832,38 @@ test("when SIP turns on or the schema changes after claim, reset checks leftover
   assert.deepEqual(readFileSync(system), bytesSchemaCleared);
 
   seedRequiredGrants(mac, system, TCC_SCHEMA, { extraSql: extraRow });
+  sqlite(system, "DELETE FROM access WHERE service = 'kTCCServiceAccessibility' AND client IN ('com.trycua.driver', '/usr/bin/osascript', '/usr/libexec/sshd-keygen-wrapper');");
   assert.equal(mac.helper(["claim", "7"], CLAIM("box_h")).status, 0);
+  rmSync(system, { force: true });
+  seedRequiredGrants(mac, system, NEWER_TCC_SCHEMA, {
+    extraSql: `${extraRow} INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, granted_by) VALUES ('kTCCServiceAccessibility', 'dev.example.preclear', 0, 2, 4, 1, 'system');`,
+  });
+  const schemaPreClear = mac.helper(["release", "7"], RELEASE("box_h"));
+  assert.equal(schemaPreClear.status, 1);
+  assert.match(schemaPreClear.stderr, /Could not remove 1 privacy grant the box left because TCC's database columns are not known: Accessibility for dev\.example\.preclear\./);
+  sqlite(system, "DELETE FROM access WHERE service = 'kTCCServiceAccessibility';");
+  sqlite(
+    system,
+    [
+      `INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq, granted_by) VALUES ('kTCCServiceAccessibility', 'com.trycua.driver', 0, 2, 4, 1, X'${CUA_CSREQ_HEX}', 'user');`,
+      `INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq, granted_by) VALUES ('kTCCServiceAccessibility', '/usr/bin/osascript', 1, 2, 4, 1, X'${OSASCRIPT_CSREQ_HEX}', 'user');`,
+      `INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq, granted_by) VALUES ('kTCCServiceAccessibility', '/usr/libexec/sshd-keygen-wrapper', 1, 2, 4, 1, X'${SSHD_CSREQ_HEX}', 'user');`,
+    ].join(" "),
+  );
+  const bytesSchemaRegranted = readFileSync(system);
+  const schemaRegranted = mac.helper(["reset"], "install=inst_a\n");
+  assert.equal(schemaRegranted.status, 0, schemaRegranted.stderr);
+  assert.equal(existsSync(snapPath), false);
+  assert.deepEqual(readFileSync(system), bytesSchemaRegranted);
+
+  seedRequiredGrants(mac, system, TCC_SCHEMA, { extraSql: extraRow });
+  assert.equal(mac.helper(["claim", "8"], CLAIM("box_i")).status, 0);
   rmSync(system, { force: true });
   seedRequiredGrants(mac, system, NEWER_TCC_SCHEMA, {
     extraSql: `INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq) VALUES ('kTCCServiceAccessibility', 'dev.example.baseline', 0, 2, 4, 1, X'${FOREIGN_CSREQ_HEX}');`,
   });
   const bytesSchemaCsreq = readFileSync(system);
-  const schemaCsreq = mac.helper(["release", "7"], RELEASE("box_h"));
+  const schemaCsreq = mac.helper(["release", "8"], RELEASE("box_i"));
   assert.equal(schemaCsreq.status, 1);
   assert.match(schemaCsreq.stderr, /Could not remove 1 privacy grant the box left because TCC's database columns are not known: Accessibility for dev\.example\.baseline\./);
   assert.equal(existsSync(snapPath), true);
@@ -2847,20 +2872,20 @@ test("when SIP turns on or the schema changes after claim, reset checks leftover
   assert.equal(mac.helper(["reset"], "install=inst_a\n").status, 0);
 
   seedRequiredGrants(mac, system, TCC_SCHEMA, { extraSql: extraRow });
-  assert.equal(mac.helper(["claim", "8"], CLAIM("box_i")).status, 0);
+  assert.equal(mac.helper(["claim", "9"], CLAIM("box_j")).status, 0);
   rmSync(system, { force: true });
   sqlite(system, "CREATE TABLE access (service TEXT NOT NULL, client TEXT NOT NULL, client_type INTEGER NOT NULL, auth_value INTEGER NOT NULL, indirect_object_identifier TEXT NOT NULL DEFAULT 'UNUSED'); INSERT INTO access VALUES ('kTCCServiceAccessibility', 'dev.example.missingcol', 0, 2, 'UNUSED');");
   const bytesMissingCol = readFileSync(system);
-  const missingCol = mac.helper(["release", "8"], RELEASE("box_i"));
+  const missingCol = mac.helper(["release", "9"], RELEASE("box_j"));
   assert.equal(missingCol.status, 0, missingCol.stderr);
   assert.equal(existsSync(snapPath), false);
   assert.deepEqual(readFileSync(system), bytesMissingCol);
 
   seedRequiredGrants(mac, system, TCC_SCHEMA, { extraSql: extraRow });
-  assert.equal(mac.helper(["claim", "9"], CLAIM("box_j")).status, 0);
+  assert.equal(mac.helper(["claim", "10"], CLAIM("box_k")).status, 0);
   mac.flag("sip-off", false);
   rmSync(system, { force: true });
-  const sipUnreadable = mac.helper(["release", "9"], RELEASE("box_j"));
+  const sipUnreadable = mac.helper(["release", "10"], RELEASE("box_k"));
   assert.equal(sipUnreadable.status, 1);
   assert.match(sipUnreadable.stderr, /Full Disk Access/);
   assert.equal(existsSync(snapPath), true);

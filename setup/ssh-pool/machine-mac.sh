@@ -1163,7 +1163,7 @@ if ($mode eq "leftovers") {
     my $cmd_list = @cmds == 1 ? $cmds[0] : join(", ", @cmds[0 .. $#cmds - 1]) . " and $cmds[-1]";
     my $verb = @cmds == 1 ? "clears" : "clear";
     my $kinds = @cmds == 1 ? "that kind" : "those kinds";
-    $next = "Run $cmd_list, which $verb the Mac\x27s own grants of $kinds too, then reset the Mac with sudo /usr/local/libexec/bb-box/machine reset, and turn its grants on again as bb box doctor says.";
+    $next = "Run $cmd_list, which $verb the Mac\x27s own grants of $kinds too. Turn those on again in System Settings before the reset, as setup/ssh-pool/README.md lists them, because the helper cannot check them here. Reset the Mac last: sudo /usr/local/libexec/bb-box/machine reset";
   } else {
     $next = "Update bb-box and its helper on this Mac, then reset it: sudo /usr/local/libexec/bb-box/machine reset";
   }

@@ -131,8 +131,12 @@ transaction, restarts Cua Driver only when rows were put back, and every
      reset the Mac, and when the columns are not known, the step names
      `tccutil reset <service>` for each remaining `kTCCService[A-Za-z]+`
      service across all leftover rows (or to update bb-box and its helper if
-     none matches), followed by resetting the Mac and turning the Mac's own
-     grants on again as `bb box doctor` says. If
+     none matches), then turning the Mac's own grants on again in System
+     Settings before running `machine reset`. The grants must go on before
+     the reset because with unknown columns `status` reports `unknown` rather
+     than `missing`, so once the reset passes the Mac is lent for
+     `macos-desktop` at once; the leftover check leaves healthy required
+     grants out, so turning them on first lets the reset pass. If
      none remain, the snapshot is dropped and the reset passes so the live
      `tcc_grants` check flags missing required grants or reports unknown schema
      with no stored flag. Known limit: if the live table lacks any of those 6

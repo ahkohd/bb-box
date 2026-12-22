@@ -767,12 +767,27 @@ once SSH answers. A Mac takes no `machine` argument.
 If the reset stopped because a box left privacy grants while System Integrity
 Protection is on, turn System Integrity Protection off in recovery, then run
 `machine reset` so the helper removes the box's grants and puts the Mac's own
-grants back. If you want to keep System Integrity Protection on, or if the
-reset stopped because TCC's database columns are not known, clear each
-affected service with `tccutil reset <service>` (for example
-`tccutil reset Accessibility` or `tccutil reset ScreenCapture`), then run
-`machine reset`. That clears the Mac's own grants of that kind too, so turn
-them on again in System Settings as `bb box doctor` says.
+grants back.
+
+If you want to keep System Integrity Protection on, or if the reset stopped
+because TCC's database columns are not known, clear the leftover grants in
+this order while the Mac stays out of service:
+
+1. Clear each affected service with `tccutil reset <service>` (for example
+   `tccutil reset Accessibility` or `tccutil reset ScreenCapture`). That
+   clears the Mac's own grants of that kind too.
+2. Turn the Mac's own grants on again in System Settings, Privacy and
+   Security before the reset: under Accessibility (Device Control and Data
+   Access on macOS 27), CuaDriver (or add `/Applications/CuaDriver.app` with
+   `+` if it is not listed), `/usr/bin/osascript` and
+   `/usr/libexec/sshd-keygen-wrapper` (add each path with `+` even if its
+   switch is already on); under Screen Recording, CuaDriver and, with SIP
+   off, `/usr/libexec/sshd-keygen-wrapper`.
+3. Check that those grants are on. With unknown columns, the helper cannot
+   check them, so once the reset passes BB Box lends the Mac for
+   `macos-desktop` at once. If an administrator signed in at the desktop to
+   turn them on, sign out before the reset.
+4. Reset the Mac last with `sudo /usr/local/libexec/bb-box/machine reset`.
 
 ## How the pool behaves
 
