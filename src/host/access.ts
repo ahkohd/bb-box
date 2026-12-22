@@ -34,7 +34,26 @@ function fingerprint(names: readonly string[], env: NodeJS.ProcessEnv): string {
 
 const running = (child: ChildProcess) => child.exitCode === null && child.signalCode === null;
 
-async function waitUntilExecPopulatesProc(child: ChildProcess, hasEnv: boolean, cancelled: () => boolean): Promise<void> {
+export interface AccessOptions {
+  readonly command?: readonly string[];
+  readonly readProc?: (path: string) => Promise<Buffer>;
+}
+
+const PROC_ENVIRON_POLL_MS = 1;
+
+function waitPollInterval(): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, PROC_ENVIRON_POLL_MS);
+    timer.unref();
+  });
+}
+
+async function waitUntilExecPopulatesProc(
+  child: ChildProcess,
+  hasEnv: boolean,
+  readProc: (path: string) => Promise<Buffer>,
+  cancelled: () => boolean,
+): Promise<void> {
   const pid = child.pid;
   if (!pid) return;
   const path = hasEnv ? `/proc/${pid}/environ` : `/proc/${pid}/cmdline`;
@@ -42,17 +61,18 @@ async function waitUntilExecPopulatesProc(child: ChildProcess, hasEnv: boolean, 
   while (running(child) && !cancelled()) {
     let data: Buffer;
     try {
-      data = await readFile(path);
+      data = await readProc(path);
     } catch {
       return;
     }
     if (data.length > 0 || Date.now() >= deadline) return;
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await waitPollInterval();
   }
 }
 
-export function accessHandlers(options: { command?: readonly string[] } = {}) {
+export function accessHandlers(options: AccessOptions = {}) {
   const [program, ...args] = options.command ?? holderCommand();
+  const readProc = options.readProc ?? readFile;
   let held: { child: ChildProcess; fingerprint: string } | null = null;
   let lease: ExperimentalHostWorkerLease | null = null;
   const live = new Set<ChildProcess>();
@@ -90,7 +110,7 @@ export function accessHandlers(options: { command?: readonly string[] } = {}) {
           });
           child.on("exit", forget);
           if (process.platform === "linux" && child.pid) {
-            await waitUntilExecPopulatesProc(child, Object.keys(env).length > 0, () => failed || stopping || context.lifecycle.signal.aborted);
+            await waitUntilExecPopulatesProc(child, Object.keys(env).length > 0, readProc, () => failed || stopping || context.lifecycle.signal.aborted);
           }
           if (stopping || context.lifecycle.signal.aborted) {
             child.kill("SIGTERM");

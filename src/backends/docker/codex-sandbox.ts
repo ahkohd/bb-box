@@ -18,7 +18,6 @@ export interface CodexSandboxRequiredOptions {
   readonly deadlineMs: number;
   readonly dockerCallMs?: number;
   readonly laterChecksReserveMs?: number;
-  readonly optionalLaterChecksReserveMs?: number;
   readonly now?: () => number;
   readonly schedule?: ScheduleTimer;
 }
@@ -61,11 +60,10 @@ export function codexSandboxFix(required: Pick<CodexSandboxRequiredResult, "time
 
 const UTF8_BOM = "\uFEFF";
 const REQUIRED_PROBE_TIMEOUT_MS = 30_000;
-export const REQUIRED_DOCTOR_RESERVE_MS = 5_000;
+const REQUIRED_DOCTOR_RESERVE_MS = 5_000;
 const REQUIRED_CLEANUP_RESERVE_MS = 2_500;
 const MIN_REQUIRED_PROBE_MS = 250;
 const REQUIRED_ATTEMPT_HEADROOM = 4.5;
-const MEASURED_REQUIRED_PROBE_HEADROOM = 1.25;
 const OPTIONAL_PROBE_TIMEOUT_MS = 10_000;
 const OPTIONAL_PROBES_BUDGET_MS = 10_000;
 const OPTIONAL_PROBE_FLOOR_MS = 3_000;
@@ -476,18 +474,6 @@ function sliceRequiredTimeout(deadline: number, remainingImages: number, now: nu
   return Math.min(REQUIRED_PROBE_TIMEOUT_MS, share);
 }
 
-export function sandboxRequiredCleanupReserveMs(dockerCallMs: number): number {
-  const callMs = Math.max(0, dockerCallMs);
-  return Math.max(CLEANUP_RESERVE_MS, callMs * CLEANUP_DOCKER_CALLS + CLEANUP_MARGIN_MS);
-}
-
-export function sandboxRequiredReserveCapMs(imageCount: number, remainingMs: number, dockerCallMs: number): number {
-  const callMs = Math.max(0, dockerCallMs);
-  const cleanupReserveMs = sandboxRequiredCleanupReserveMs(callMs);
-  const minAttemptMs = imageCount * Math.max(MIN_REQUIRED_PROBE_MS, Math.ceil(callMs * REQUIRED_ATTEMPT_HEADROOM));
-  return Math.max(cleanupReserveMs, Math.max(0, remainingMs) - minAttemptMs);
-}
-
 export async function probeCodexSandboxRequired(
   cli: DockerCli,
   images: readonly string[],
@@ -498,16 +484,13 @@ export async function probeCodexSandboxRequired(
   const now = options.now ?? (() => Date.now());
   const schedule = options.schedule ?? unrefSchedule;
   const dockerCallMs = Math.max(0, options.dockerCallMs ?? 0);
-  const cleanupReserveMs = sandboxRequiredCleanupReserveMs(dockerCallMs);
+  const cleanupReserveMs = Math.max(CLEANUP_RESERVE_MS, dockerCallMs * CLEANUP_DOCKER_CALLS + CLEANUP_MARGIN_MS);
   const laterChecksReserveMs = Math.max(0, options.laterChecksReserveMs ?? 0);
-  const optionalLaterChecksReserveMs = Math.min(laterChecksReserveMs, Math.max(0, options.optionalLaterChecksReserveMs ?? 0));
-  const coreLaterChecksReserveMs = laterChecksReserveMs - optionalLaterChecksReserveMs;
   const desiredReserveMs = Math.max(REQUIRED_DOCTOR_RESERVE_MS, cleanupReserveMs + laterChecksReserveMs);
-  const coreDesiredReserveMs = Math.max(REQUIRED_DOCTOR_RESERVE_MS, cleanupReserveMs + coreLaterChecksReserveMs);
+  const minAttemptMs = images.length * Math.max(MIN_REQUIRED_PROBE_MS, Math.ceil(dockerCallMs * REQUIRED_ATTEMPT_HEADROOM));
   const remainingAtStartMs = Math.max(0, options.deadlineMs - now());
-  const maxReserveForAttemptMs = sandboxRequiredReserveCapMs(images.length, remainingAtStartMs, dockerCallMs);
+  const maxReserveForAttemptMs = Math.max(cleanupReserveMs, remainingAtStartMs - minAttemptMs);
   const requiredReserveMs = Math.min(desiredReserveMs, maxReserveForAttemptMs);
-  const coreReserveMs = Math.min(coreDesiredReserveMs, maxReserveForAttemptMs);
   const requiredCleanupReserveMs = Math.min(
     Math.max(REQUIRED_CLEANUP_RESERVE_MS, laterChecksReserveMs),
     Math.max(0, requiredReserveMs - cleanupReserveMs),
@@ -516,31 +499,14 @@ export async function probeCodexSandboxRequired(
   const passed: PassedRequiredSandboxProbe[] = [];
   const details: string[] = [];
   const requiredDeadline = options.deadlineMs - requiredReserveMs;
-  const borrowableDeadline = options.deadlineMs - coreReserveMs;
   const cleanupWaitUntilMs = options.deadlineMs - requiredCleanupReserveMs;
   let remainingImages = images.length;
   let maxProbeMs = 0;
   let timedOut = false;
   let policyFailed = false;
   let budgetExhausted = isTimeoutAbort(signal);
-  let firstImage = true;
   for (const image of images) {
-    let sliceMs = 0;
-    if (!budgetExhausted) {
-      const strictSliceMs = sliceRequiredTimeout(requiredDeadline, remainingImages, now());
-      const borrowableSliceMs = optionalLaterChecksReserveMs > 0
-        ? sliceRequiredTimeout(borrowableDeadline, remainingImages, now())
-        : strictSliceMs;
-      if (firstImage && remainingImages > 1) {
-        sliceMs = Math.max(strictSliceMs, borrowableSliceMs);
-      } else if (maxProbeMs > 0) {
-        const measuredTargetMs = Math.min(REQUIRED_PROBE_TIMEOUT_MS, Math.ceil(maxProbeMs * MEASURED_REQUIRED_PROBE_HEADROOM));
-        sliceMs = Math.max(strictSliceMs, Math.min(borrowableSliceMs, measuredTargetMs));
-      } else {
-        sliceMs = strictSliceMs;
-      }
-    }
-    firstImage = false;
+    const sliceMs = budgetExhausted ? 0 : sliceRequiredTimeout(requiredDeadline, remainingImages, now());
     remainingImages--;
     if (sliceMs === 0) {
       timedOut = true;

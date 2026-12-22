@@ -6,7 +6,7 @@ import type { z } from "zod";
 import type { VolumeLeftByACopy } from "./restore-copies.ts";
 import { DockerCli, LABELS, snapshotImagesSchema, snapshotVolumesSchema, snapshotStoreSchema } from "./cli.ts";
 import { isTimeoutAbort, unrefSchedule } from "./codex-sandbox.ts";
-import { commitChanges, FORK_HOLD_MISSING, holdsForks, keepTagsToRemove, KEPT_REPOSITORY, keptTag, keptTagsOf, keptUntilWith, KILL_ABOUT_MS, type KeepChange, layerRefusal, mountRefusal, pauseEstimate, pausedTooLong, restoreAboutMs, retainedOnEngine, sizeFromLabels, sizeTakenAt, snapshotImage, snapshotLabels, snapshotVolume, SNAPSHOT_BOX_NAME, SNAPSHOT_INSTALL, SNAPSHOT_THREAD, takePause, type ImageStore, type RetainedOnEngine } from "./snapshots.ts";
+import { commitChanges, FORK_HOLD_MISSING, holdsForks, keepTagsToRemove, keptTag, keptTagsOf, keptUntilWith, KILL_ABOUT_MS, type KeepChange, layerRefusal, mountRefusal, pauseEstimate, pausedTooLong, restoreAboutMs, retainedOnEngine, sizeFromLabels, sizeTakenAt, snapshotImage, snapshotLabels, snapshotVolume, SNAPSHOT_BOX_NAME, SNAPSHOT_INSTALL, SNAPSHOT_THREAD, takePause, type ImageStore, type RetainedOnEngine } from "./snapshots.ts";
 
 interface TakeState {
   readonly id: string;
@@ -114,7 +114,7 @@ function leftoversCheck(pending: number, incomplete: number, dangling: number, v
 export const SNAPSHOT_DOCTOR_BASE_CALLS = 4;
 export const SNAPSHOT_FACTS_CALLS = 6;
 const SNAPSHOT_SPACE_CALLS = 4;
-export const SNAPSHOT_KEPT_CALLS_EACH = 5;
+const SNAPSHOT_KEPT_CALLS_EACH = 5;
 const MIN_SNAPSHOT_STEP_MS = 500;
 const SNAPSHOT_STEP_MARGIN_MS = 500;
 const DEADLINE_VOLUME_CLEANUP_WAIT_MS = 750;
@@ -526,14 +526,6 @@ export class DockerSnapshotEngine {
       });
     }
     return result;
-  }
-
-  async keptCount(signal?: AbortSignal, timeoutMs?: number): Promise<number> {
-    const output = await this.#cli.ok(
-      ["image", "ls", "--quiet", "--filter", `reference=${KEPT_REPOSITORY}/${this.#context.installId}/*:*`],
-      { signal, ...(timeoutMs !== undefined ? { timeoutMs } : {}) },
-    );
-    return new Set(output.trim().split(/\s+/).filter(Boolean).map((line) => line.split(":")[0]!)).size;
   }
 
   async doctor(signal?: AbortSignal, volumesLeft: readonly VolumeLeftByACopy[] = [], budget?: SnapshotDoctorBudget): Promise<readonly DoctorCheck[]> {

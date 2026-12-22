@@ -4,6 +4,7 @@ import "./check-test-machine.mjs";
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import { spawn } from "node:child_process";
@@ -208,6 +209,69 @@ test("the host entry holds a process with the call's variables, kept until they 
   await harness.experimental_dispose();
   assert.ok(await gone(changed.pid!), "the process ends with the worker");
   assert.equal(harness.experimental_getRetainedWorkerLeaseCount(), 0);
+});
+
+test("the host entry waits until /proc/<pid>/environ is populated before swapping holders, and ends the pending process on dispose", { skip: process.platform !== "linux" && "reads /proc" }, async (t) => {
+  let holdEmpty = false;
+  let emptyReads = 0;
+  const harness = experimental_createHostEntryHarness(hostEntry({
+    access: {
+      command: ["sleep", "300"],
+      readProc: async (path) => {
+        if (holdEmpty) {
+          emptyReads++;
+          return Buffer.alloc(0);
+        }
+        return readFile(path);
+      },
+    },
+  }));
+  t.after(() => harness.experimental_dispose());
+  const saved = process.env.BBBOX_TEST_TOKEN;
+  t.after(() => (saved === undefined ? delete process.env.BBBOX_TEST_TOKEN : (process.env.BBBOX_TEST_TOKEN = saved)));
+
+  process.env.BBBOX_TEST_TOKEN = "value-one";
+  const first = await harness.experimental_call("access", { names: ["BBBOX_TEST_TOKEN"] });
+  assert.equal(first.started, true);
+  assert.ok(first.pid && alive(first.pid));
+
+  holdEmpty = true;
+  process.env.BBBOX_TEST_TOKEN = "value-two";
+  const swapping = harness.experimental_call("access", { names: ["BBBOX_TEST_TOKEN"] });
+  assert.equal(await wentOn(swapping.then(() => undefined)), false, "access waits while /proc/<pid>/environ is still empty");
+  assert.ok(emptyReads > 0, "reader was polled while empty");
+  assert.equal(alive(first.pid), true, "the old holder stays alive while the new one finishes exec");
+
+  holdEmpty = false;
+  const changed = await swapping;
+  assert.equal(changed.started, true);
+  assert.equal(environ(changed.pid!).get("BBBOX_TEST_TOKEN"), "value-two");
+  assert.ok(await gone(first.pid), "the old holder ends after the new one is visible");
+
+  let spawnedPid: number | null = null;
+  let notifySawRead!: () => void;
+  const sawRead = new Promise<void>((resolve) => {
+    notifySawRead = resolve;
+  });
+  const disposingHarness = experimental_createHostEntryHarness(hostEntry({
+    access: {
+      command: ["sleep", "300"],
+      readProc: async (path) => {
+        const match = /^\/proc\/(\d+)\//.exec(path);
+        if (match) spawnedPid = Number(match[1]);
+        notifySawRead();
+        return Buffer.alloc(0);
+      },
+    },
+  }));
+  t.after(() => disposingHarness.experimental_dispose());
+  const pending = disposingHarness.experimental_call("access", { names: ["BBBOX_TEST_TOKEN"] });
+  await sawRead;
+  assert.ok(spawnedPid && alive(spawnedPid));
+  await disposingHarness.experimental_dispose();
+  assert.deepEqual(await pending, { started: false, pid: null, missing: [] });
+  assert.ok(await gone(spawnedPid), "the pending process ends when the worker disposes during the wait");
+  assert.equal(disposingHarness.experimental_getRetainedWorkerLeaseCount(), 0);
 });
 
 test("a call that brings no GH_TOKEN, as on a new machine BB has not given it yet, is made again after 2 s, then every 30 s once it does", async () => {

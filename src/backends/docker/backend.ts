@@ -15,8 +15,8 @@
 //   NVIDIA Container Toolkit lists as CDI devices. Boxes share the host's
 //   disk, so there is no disk limit, and a box keeps its image's disk.
 
-import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, REQUIRED_DOCTOR_RESERVE_MS, codexSandboxFix, isActiveDoctorProbe, isTimeoutAbort, probeCodexSandboxBox, probeCodexSandboxOptional, probeCodexSandboxRequired, requireMatchingCodexSandbox, sandboxRequiredCleanupReserveMs, sandboxRequiredReserveCapMs, seccompFileBomProblem, spareSandboxSettingsCheck, throwIfSeccompBom, unrefSchedule, type CodexSandboxProfiles, type CodexSandboxRequiredResult } from "./codex-sandbox.ts";
-import { DockerSnapshotEngine, SKIPPED_DOCTOR_TIME_LIMIT_DETAIL, SNAPSHOT_DOCTOR_BASE_CALLS, SNAPSHOT_FACTS_CALLS, SNAPSHOT_KEPT_CALLS_EACH, type RestorableSnapshot } from "./snapshot-engine.ts";
+import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, codexSandboxFix, isActiveDoctorProbe, isTimeoutAbort, probeCodexSandboxBox, probeCodexSandboxOptional, probeCodexSandboxRequired, requireMatchingCodexSandbox, seccompFileBomProblem, spareSandboxSettingsCheck, throwIfSeccompBom, unrefSchedule, type CodexSandboxProfiles, type CodexSandboxRequiredResult } from "./codex-sandbox.ts";
+import { DockerSnapshotEngine, SKIPPED_DOCTOR_TIME_LIMIT_DETAIL, SNAPSHOT_DOCTOR_BASE_CALLS, SNAPSHOT_FACTS_CALLS, type RestorableSnapshot } from "./snapshot-engine.ts";
 import { dockerOffer, FORK_HOLD_MISSING, isBoxContainerName, restoredName, SNAPSHOT_LABEL } from "./snapshots.ts";
 import { doctorDockerImageStorage } from "./image-storage.ts";
 import { RestoreCopies, type CopyFence } from "./restore-copies.ts";
@@ -2632,55 +2632,23 @@ export class DockerBackend implements Backend {
       const snapshotDockerCalls = SNAPSHOT_DOCTOR_BASE_CALLS + (ownContainers.length ? 1 + uniqueOwnImageCount : 0) + (hasOwnBox ? SNAPSHOT_FACTS_CALLS : 0);
       const dockerCallMs = measuredDockerCallMs();
       const hasGpuDevices = info.gpus.length > 0 || info.allGpus;
+      const gpuReserveMs = !this.#config.gpus || !hasGpuDevices
+        ? 0
+        : Math.max(MIN_LATER_CHECK_MS, GPU_DOCTOR_CALLS * dockerCallMs + LATER_CHECK_MARGIN_MS);
+      const snapshotsReserveMs = Math.max(MIN_LATER_CHECK_MS, snapshotDockerCalls * dockerCallMs + LATER_CHECK_MARGIN_MS);
       const gpuNeededMs = () => {
         if (!this.#config.gpus || !hasGpuDevices) return 0;
         const callEstimate = GPU_DOCTOR_CALLS * measuredDockerCallMs();
         return Math.max(MIN_LATER_CHECK_MS, Math.max(callEstimate, measuredContainerRunMs()) + LATER_CHECK_MARGIN_MS);
       };
-      const snapshotsNeededMs = (extraCalls = 0) => {
+      const snapshotsNeededMs = () => {
         const callMs = measuredDockerCallMs();
         const runMs = measuredContainerRunMs();
-        const totalCalls = snapshotDockerCalls + extraCalls;
-        const metaCalls = hasOwnBox ? totalCalls - 1 : totalCalls;
+        const metaCalls = hasOwnBox ? snapshotDockerCalls - 1 : snapshotDockerCalls;
         return Math.max(MIN_LATER_CHECK_MS, metaCalls * callMs + (hasOwnBox ? runMs : 0) + LATER_CHECK_MARGIN_MS);
       };
-      let keptSnapshotCount = 0;
-      const baseLaterChecksReserveMs = gpuNeededMs() + snapshotsNeededMs(0) + LATER_CHECKS_BUFFER_MS;
-      if (
-        daemonCheck.status === "ok" &&
-        this.#config.codexSandbox &&
-        existingImages.length > 0 &&
-        hasExplicitDeadline &&
-        baseLaterChecksReserveMs < MAX_LATER_CHECKS_RESERVE_MS &&
-        hasBudget(callNeededMs(1))
-      ) {
-        const reserveCapAfterQueryMs = sandboxRequiredReserveCapMs(
-          existingImages.length,
-          Math.max(0, remainingMs() - dockerCallMs),
-          dockerCallMs,
-        );
-        const baseDesiredReserveMs = Math.max(
-          REQUIRED_DOCTOR_RESERVE_MS,
-          sandboxRequiredCleanupReserveMs(dockerCallMs) + baseLaterChecksReserveMs,
-        );
-        if (baseDesiredReserveMs < reserveCapAfterQueryMs) {
-          const keptTimeoutMs = Math.min(30_000, Math.max(MIN_LATER_CHECK_MS, reserveCapAfterQueryMs - baseDesiredReserveMs));
-          try {
-            keptSnapshotCount = await this.#snapshots.keptCount(signal, keptTimeoutMs);
-          } catch (error) {
-            if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
-          }
-        }
-      }
-      const cappedBaseLaterChecksReserveMs = Math.min(MAX_LATER_CHECKS_RESERVE_MS, baseLaterChecksReserveMs);
       const laterChecksReserveMs = hasExplicitDeadline
-        ? Math.min(
-            MAX_LATER_CHECKS_RESERVE_MS,
-            gpuNeededMs() + snapshotsNeededMs(keptSnapshotCount * SNAPSHOT_KEPT_CALLS_EACH) + LATER_CHECKS_BUFFER_MS,
-          )
-        : 0;
-      const optionalLaterChecksReserveMs = hasExplicitDeadline
-        ? Math.max(0, laterChecksReserveMs - cappedBaseLaterChecksReserveMs)
+        ? Math.min(MAX_LATER_CHECKS_RESERVE_MS, gpuReserveMs + snapshotsReserveMs + LATER_CHECKS_BUFFER_MS)
         : 0;
       const sandboxDeadlineMs = hasExplicitDeadline ? doctorDeadlineMs : this.#now() + 30_000;
 
@@ -2717,7 +2685,6 @@ export class DockerBackend implements Backend {
                 deadlineMs: sandboxDeadlineMs,
                 dockerCallMs,
                 laterChecksReserveMs,
-                optionalLaterChecksReserveMs,
                 now: () => this.#now(),
                 schedule: this.#options.schedule,
               },
