@@ -143,3 +143,4 @@ which records still stand as written. The current design as a whole is in
 | [136](136-nested-bubblewrap-on-docker-uses-two-explicit-profiles.md) | Nested Bubblewrap on Docker uses two explicit profiles | Proposed; extends 041 and 042; partly superseded by 137 on probe container removal |
 | [137](137-docker-doctor-probes-remove-by-name-and-expire-by-daemon-time.md) | Docker doctor probes are removed by name and expired leftovers by daemon time | Accepted; partly supersedes 136 on probe container removal |
 | [138](138-a-backend-can-come-from-another-plugin.md) | A backend can come from another plugin | Accepted |
+| [139](139-a-boxs-env-file-keeps-a-threads-own-bb-thread-id.md) | A box's env file keeps a thread's own BB_THREAD_ID | Accepted |

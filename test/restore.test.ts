@@ -601,3 +601,30 @@ test("the person's restore goes on only past what they were shown: a loss that c
   const answer = await state.snapshots.restore(COMMAND, box, standing(box), "one", { force: true, accept: ["a person holds control of its desktop", "2 BB terminals are open on it"] });
   assert.equal(answer.snapshot?.name, "one");
 });
+
+test("an outside rollback on a stopped box clears its env file stamp so the next sweep after start rewrites the file without box_run", async () => {
+  const state = world();
+  const box = await readyBox(state);
+  await state.boxes.update(box, () => ({ enrol: { state: "enrolled", hostId: `host-${box.id}`, error: null } }));
+  await state.boxes.sweep();
+  assert.match(read(state, box, ".config/bb-box/env") ?? "", /if \[ -z "\$\{BB_THREAD_ID:-\}" \]; then export BB_THREAD_ID=/);
+
+  await state.boxes.stop(THREAD, box.name);
+  write(state, box, ".config/bb-box/env", `export BB_BOX_ID='${box.id}'\nexport BB_THREAD_ID='${THREAD}'\n`);
+  state.provider.outside.push({
+    task: { ref: "UPID:outside-stopped", host: "pve-1" },
+    guest: box.guest!.ref,
+    user: "root@pam",
+    startedAt: state.now + 60_000,
+    outcome: { state: "ok" },
+  });
+  state.tick(2 * 60_000);
+  await state.snapshots.sweep();
+  assert.match(read(state, box, ".config/bb-box/env") ?? "", /^export BB_THREAD_ID=/m);
+
+  await state.boxes.start(THREAD, box.name);
+  await state.boxes.sweep();
+  const updated = read(state, box, ".config/bb-box/env") ?? "";
+  assert.match(updated, /if \[ -z "\$\{BB_THREAD_ID:-\}" \]; then export BB_THREAD_ID=/);
+  assert.doesNotMatch(updated, /^export BB_THREAD_ID=/m);
+});

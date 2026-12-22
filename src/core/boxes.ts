@@ -590,6 +590,19 @@ export function ownedByThread(threadId: string): boolean {
   return threadId !== SPARES && threadId !== OPERATOR;
 }
 
+const ENV_FILE_FORMAT = 2;
+
+function envFileStamp(box: Pick<BoxRecord, "capabilities" | "id" | "name" | "kind" | "threadId" | "enrol">): string {
+  return createHash("sha256")
+    .update(JSON.stringify([ENV_FILE_FORMAT, box.capabilities.os, box.id, box.name, box.kind, ownedByThread(box.threadId) ? box.threadId : null, box.enrol.hostId]))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+function isEnrolledReadyBox(box: BoxRecord): boolean {
+  return box.state === "ready" && box.enrol.state === "enrolled" && box.enrol.hostId !== null && box.capabilities.command !== null && box.guest !== null;
+}
+
 /** A name for one of your machines: a hostname label, as it is also its BB machine's name (036). */
 
 export { isMachineName };
@@ -1469,6 +1482,7 @@ export function extraFeatures(box: Pick<BoxRecord, "requires" | "capabilities">)
 
 const recordKey = (threadId: string, boxId: string) => `box/${threadId}/${boxId}`;
 const checkedGpuKey = (boxId: string) => `gpu-check/${boxId}`;
+const envFileKey = (boxId: string) => `env-file/${boxId}`;
 const RECOVERY_READ_MS = 15_000;
 const indexKey = (boxId: string) => `index/${boxId}`;
 
@@ -1598,6 +1612,7 @@ export class Boxes {
     const everyRecord = new Set([recordKey(box.threadId, box.id), ...(await this.#deps.kv.list("box/")).filter((key) => boxIdOfKey(key) === box.id)]);
     for (const key of everyRecord) await this.#deps.kv.delete(key);
     await this.#deps.kv.delete(indexKey(box.id));
+    await this.#deps.kv.delete(envFileKey(box.id));
     await this.#forgetGpuPlan(box.id);
     this.#deps.reach?.forget(box.id);
     this.#powerCheckedAt.delete(box.id);
@@ -1643,6 +1658,7 @@ export class Boxes {
       if (!current) return null;
       const changed = { ...current, ...change(current) };
       const written = await this.#write(changed.state === current.state ? changed : { ...changed, ...diedAtOn(changed, this.#now()) });
+      if (written.restoring && !current.restoring) await this.#deps.kv.delete(envFileKey(box.id));
       if (written.state !== current.state) this.#logEnd(written);
       return written;
     });
@@ -3864,6 +3880,7 @@ export class Boxes {
     const name = keepsName ? current.name : generateName(await this.#liveNames(taken), this.#random);
     const relabelOwed = this.#deps.backends.get(current.backend)?.relabel && current.guest ? { from: current.relabelOwed?.from ?? current.name } : (current.relabelOwed ?? null);
     const usersMachine = to !== OPERATOR && (current.threadId === OPERATOR || !!current.usersMachine);
+    await this.#deps.kv.delete(envFileKey(current.id));
     const written = await this.#write({ ...current, threadId: to, projectId, name, endToldAt: null, relabelOwed, usersMachine });
     await this.#deps.kv.set(indexKey(written.id), to);
     await this.#deps.kv.delete(recordKey(current.threadId, current.id));
@@ -5191,6 +5208,38 @@ export class Boxes {
     if (!transport) throw new BoxError("unsupported", `${PRODUCT} cannot run commands in box ${box.name}: its kind has no command transport.`);
     const result = await transport.run(accessFileRewrite(box.capabilities.os, env), { timeoutMs: 30_000, signal, maxOutputBytes: 4096 });
     if (result.exitCode !== 0) throw new BoxError("unreachable", `Writing the access file of box ${box.name} failed: ${result.stderr.trim() || `exit code ${result.exitCode}`}.`);
+    await this.#recordEnvFileStamp(box);
+  }
+
+  async clearEnvFileStamp(boxId: string): Promise<void> {
+    await this.#deps.kv.delete(envFileKey(boxId));
+  }
+
+  async #envFileCurrent(box: BoxRecord): Promise<boolean> {
+    return (await this.#deps.kv.get<string>(envFileKey(box.id))) === envFileStamp(box);
+  }
+
+  async #needsEnvFile(box: BoxRecord): Promise<boolean> {
+    return isEnrolledReadyBox(box) && !(await this.#envFileCurrent(box));
+  }
+
+  async #recordEnvFileStamp(box: BoxRecord): Promise<void> {
+    const stamp = envFileStamp(box);
+    const current = await this.find(box.id);
+    if (!current || envFileStamp(current) !== stamp) return;
+    await this.#deps.kv.set(envFileKey(box.id), stamp).catch((error) => this.#deps.logError("record the env file stamp", error));
+  }
+
+  async #refreshEnvFiles(signal?: AbortSignal): Promise<void> {
+    for (const box of await this.all()) {
+      signal?.throwIfAborted();
+      if (this.#work.has(box.id) || this.#deps.reach?.notAnswering(box.id) || !this.#deps.backends.get(box.backend) || !(await this.#needsEnvFile(box))) continue;
+      await this.#chain(box.id, async () => {
+        const current = await this.#read(box.threadId, box.id);
+        if (!current || this.#deps.reach?.notAnswering(current.id) || !(await this.#needsEnvFile(current))) return;
+        await this.writeAccess(current, signal);
+      }).catch((error) => this.#deps.logError("update the env file", error));
+    }
   }
 
   rejoining(boxId: string): Promise<void> | null {
@@ -5240,13 +5289,13 @@ export class Boxes {
       BB_BOX_ID: box.id,
       BB_BOX_NAME: box.name,
       BB_BOX_KIND: box.kind,
-      BB_THREAD_ID: box.threadId,
     };
+    const fallbacks = ownedByThread(box.threadId) ? { BB_THREAD_ID: box.threadId } : undefined;
     const hostId = box.enrol.hostId;
-    if (!hostId) return envScript(box.capabilities.os, variables);
+    if (!hostId) return envScript(box.capabilities.os, variables, undefined, fallbacks);
     variables.BB_HOST_ID = hostId;
     try {
-      return envScript(box.capabilities.os, variables, await this.access(box));
+      return envScript(box.capabilities.os, variables, await this.access(box), fallbacks);
     } catch (error) {
       this.#deps.logError("access", error);
       return undefined;
@@ -5457,6 +5506,9 @@ export class Boxes {
         await this.#enrolAnswering(backend, box, signal).catch((error) => this.#deps.logError("sweep", error));
       }
     }
+
+    signal?.throwIfAborted();
+    await this.#refreshEnvFiles(signal);
 
     signal?.throwIfAborted();
     const collected = await this.#collectDead(listed, signal);
