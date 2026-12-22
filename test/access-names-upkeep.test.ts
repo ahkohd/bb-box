@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { PluginAgentToolResult } from "@get-bb/plugin-sdk";
 import { createFakePluginHost, makeHostResponse, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { OPERATOR } from "../src/core/boxes.ts";
 import { HOLDER_MARK, HOLDER_MARK_VALUE } from "../src/core/holder-mark.ts";
 import { INSTALL_ID_KEY, newInstallId } from "../src/core/install.ts";
 import { setup } from "../src/plugin/setup.ts";
@@ -495,7 +496,7 @@ test("when BB has never answered yet, a box starts with all five built-in names 
 });
 
 test("project variables and project built-in Git answers take precedence over machine settings", async (t) => {
-  const daemon = await fakeDaemon([{ GH_TOKEN: "proj-token", GIT_AUTHOR_NAME: "git-author" }]);
+  const daemon = await fakeDaemon([{ BB_PROJECT_ID: PROJECT, GH_TOKEN: "proj-token", GIT_AUTHOR_NAME: "git-author" }]);
   t.after(daemon.stop);
   const { harness, app, state, acquire, sourceInShell, envFilePath } = await startHarness(daemon.parent, { variablesWaitMs: 300 });
   t.after(() => harness.lifecycle.dispose());
@@ -848,4 +849,69 @@ test("removing GIT_AUTHOR_NAME while GH_TOKEN is overridden as a machine variabl
     assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "dummy-gh|not set");
     assert.equal(await runInBox(box.name, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "dummy-gh|not set");
   }
+});
+
+test("project-only and project-overriding variables reach commands while a thread of the project runs, and box transfer rewrites the env file", async (t) => {
+  const startupValues = { MACH_A: "first-mach", SHARED_VAR: "first-shared", PROJ_A: "stale-worker-proj" };
+  let currentValues: Record<string, string> = { MACH_A: "live-mach", SHARED_VAR: "machine-shared" };
+  const daemon = await fakeDaemon([startupValues]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent, {
+    onAccessCall: simulateWorkerAccess(daemon, startupValues, () => currentValues),
+  });
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "not logged in";
+  state.machineVariables = ["MACH_A", "SHARED_VAR"];
+  state.projectVariables = ["PROJ_A", "SHARED_VAR"];
+
+  const box = await acquire();
+  await app.boxes.sweep();
+  assert.equal(
+    await runInBox(box.name, 'printf "%s|%s|%s" "${MACH_A:-not set}" "${SHARED_VAR:-not set}" "${PROJ_A:-not set}"'),
+    "live-mach|machine-shared|not set",
+    "without a thread of the project, PROJ_A is unset and SHARED_VAR has the machine value",
+  );
+
+  const agentStarted = daemon.start({
+    BB_PROJECT_ID: PROJECT,
+    MACH_A: "agent-old-mach",
+    SHARED_VAR: "project-shared",
+    PROJ_A: "project-only",
+  });
+  await waitUntil("project agent started", async () => agentStarted());
+
+  assert.equal(
+    await runInBox(box.name, 'printf "%s|%s|%s" "${MACH_A:-not set}" "${SHARED_VAR:-not set}" "${PROJ_A:-not set}"'),
+    "live-mach|project-shared|project-only",
+    "while a thread of the project runs, PROJ_A and SHARED_VAR come from the project agent and MACH_A from the holder",
+  );
+  assert.equal(
+    sourceInShell(box.guest!.ref, 'printf "%s|%s|%s" "${MACH_A:-not set}" "${SHARED_VAR:-not set}" "${PROJ_A:-not set}"'),
+    "live-mach|project-shared|project-only",
+  );
+
+  state.projectVariables = ["SHARED_VAR"];
+  state.commandRuns.length = 0;
+  await app.boxes.sweep();
+  assert.equal(state.commandRuns.length, 1, "removing a project-only variable changes the stamp and rewrites the env file");
+  assert.equal(
+    sourceInShell(box.guest!.ref, 'printf "%s|%s|%s" "${MACH_A:-not set}" "${SHARED_VAR:-not set}" "${PROJ_A:-not set}"'),
+    "live-mach|project-shared|not set",
+    "removed project-only variable is no longer read even while the old project agent still runs",
+  );
+
+  const envBeforeTransfer = readFileSync(envFilePath(box.guest!.ref), "utf8");
+  assert.match(envBeforeTransfer, new RegExp(PROJECT));
+
+  await app.boxes.transfer(THREAD, box.name, OPERATOR);
+  state.commandRuns.length = 0;
+  await app.boxes.sweep();
+  assert.equal(state.commandRuns.length, 1, "transferring out of the project changes the stamp and rewrites the env file");
+  const envAfterTransfer = readFileSync(envFilePath(box.guest!.ref), "utf8");
+  assert.doesNotMatch(envAfterTransfer, new RegExp(PROJECT));
+  assert.equal(
+    sourceInShell(box.guest!.ref, 'printf "%s|%s|%s" "${MACH_A:-not set}" "${SHARED_VAR:-not set}" "${PROJ_A:-not set}"'),
+    "live-mach|machine-shared|not set",
+  );
 });

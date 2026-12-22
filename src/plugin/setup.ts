@@ -465,6 +465,7 @@ function awaitedNames(names: readonly string[], allOf: readonly (readonly string
 
 interface ScopeEnvironment {
   readonly names: readonly string[];
+  readonly ownNames: readonly string[];
   readonly gitStatus: string;
 }
 
@@ -826,23 +827,31 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     onError: (error) => logError("variable names", error),
     async load(projectId) {
       let variables: readonly { name: string }[];
+      let ownNames: readonly string[];
       let gitStatus: string;
       if (projectId) {
         const project = await bb.sdk.projects.machineEnvironment({ projectId });
         variables = [...project.inheritedVariables, ...project.variables];
+        ownNames = project.variables.map((variable) => variable.name);
         gitStatus = project.builtInGit.status;
       } else {
         const system = await bb.sdk.system.machineEnvironment();
         variables = system.variables;
+        ownNames = [];
         gitStatus = system.builtInGit.status;
       }
-      return { names: variables.map((variable) => variable.name), gitStatus };
+      return { names: variables.map((variable) => variable.name), ownNames, gitStatus };
     },
   });
   const resolveAccess = async (
     box: BoxRecord,
     fresh?: symbol | true,
-  ): Promise<{ readonly names: readonly string[]; readonly allOf: readonly (readonly string[])[]; readonly known: boolean }> => {
+  ): Promise<{
+    readonly names: readonly string[];
+    readonly allOf: readonly (readonly string[])[];
+    readonly project?: { readonly id: string; readonly names: readonly string[] };
+    readonly known: boolean;
+  }> => {
     const query = fresh === undefined ? undefined : { fresh };
     const [system, project] = await Promise.all([
       variableNames.read("", query),
@@ -858,17 +867,20 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       };
     }
     if (!system.value || !project?.value) {
+      const own = [...new Set(project?.value?.ownNames ?? [])].sort();
       return {
-        names: [...new Set([...DAEMON_NAMES, ...(system.value?.names ?? []), ...(project?.value?.names ?? [])])].sort(),
+        names: [...new Set([...DAEMON_NAMES, ...(system.value?.names ?? [])])].sort(),
         allOf: [],
+        ...(own.length ? { project: { id: box.projectId, names: own } } : {}),
         known: false,
       };
     }
-    const explicit = [...new Set([...system.value.names, ...project.value.names])];
-    const builtIn = builtInGitAccess(system.value, project.value, explicit);
+    const builtIn = builtInGitAccess(system.value, project.value, system.value.names);
+    const own = [...new Set(project.value.ownNames)].sort();
     return {
-      names: [...new Set([...builtIn.names, ...explicit])].sort(),
+      names: [...new Set([...builtIn.names, ...system.value.names])].sort(),
       allOf: builtIn.allOf,
+      ...(own.length ? { project: { id: box.projectId, names: own } } : {}),
       known: system.known && project.known,
     };
   };
@@ -1047,18 +1059,22 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     access: async (box, query) => {
       let resolved = await resolveAccess(box, query?.fresh);
       const target = resolved.allOf.length ? { names: resolved.names, allOf: resolved.allOf } : { names: resolved.names };
-      const readFresh = (forceNew?: boolean) => resolveAccess(box, forceNew ? true : (query?.fresh ?? true));
+      let latest = resolved;
+      const readFresh = async (forceNew?: boolean) => {
+        const fresh = await resolveAccess(box, forceNew ? true : (query?.fresh ?? true));
+        if (fresh.known) latest = fresh;
+        return fresh;
+      };
       if (!query?.skipHolder && box.enrol.hostId) {
         const updated = query?.refreshHolder
           ? await holders.refresh(box.enrol.hostId, target, readFresh)
           : await holders.ensure(box.enrol.hostId, target, readFresh);
-        if (updated) {
-          resolved = { names: updated.names, allOf: updated.allOf ?? [], known: updated.known };
-        }
+        if (updated) resolved = latest;
       }
       return {
         names: resolved.names,
         ...(resolved.allOf.length ? { allOf: resolved.allOf } : {}),
+        ...(resolved.project ? { project: resolved.project } : {}),
         parent: options.daemonParent ?? DAEMON_PARENT,
         required: awaitedNames(resolved.names, resolved.allOf),
         known: resolved.known,

@@ -73,7 +73,7 @@ import type { GeneralConfig } from "./config.ts";
 import type { CheckId } from "./checks.ts";
 import { backendOffersKind, type ImageConfig } from "./document.ts";
 import { quote } from "../transports/process.ts";
-import { accessFileRewrite, accessGroups, accessNames, command, envScript, jobScript, timedOutExits, type Access, type Session } from "./in-box.ts";
+import { accessFileRewrite, accessGroups, accessNames, accessProject, command, envScript, jobScript, timedOutExits, type Access, type AccessProject, type Session } from "./in-box.ts";
 import { generateName, isFriendlyName, isMachineName } from "./names.ts";
 import { FORK_SAFE_PROBE_MS, MARKER_WRITE_MS, forkVerdict, identityStatusScript, parseIdentityStatus, readForkSafe, readForkSeen, readsForkSafetyAtStop, writeIdentityMarker, type ForkSafety, type HeldIdentity, type StoppedForkSafety } from "./identity.ts";
 import { forksOn } from "./snapshot.ts";
@@ -598,9 +598,23 @@ function envFileStamp(
   box: Pick<BoxRecord, "capabilities" | "id" | "name" | "kind" | "threadId" | "enrol">,
   names: readonly string[],
   allOf: readonly (readonly string[])[] = [],
+  project?: AccessProject,
 ): string {
   return createHash("sha256")
-    .update(JSON.stringify([ENV_FILE_FORMAT, box.capabilities.os, box.id, box.name, box.kind, ownedByThread(box.threadId) ? box.threadId : null, box.enrol.hostId, names, allOf]))
+    .update(
+      JSON.stringify([
+        ENV_FILE_FORMAT,
+        box.capabilities.os,
+        box.id,
+        box.name,
+        box.kind,
+        ownedByThread(box.threadId) ? box.threadId : null,
+        box.enrol.hostId,
+        names,
+        allOf,
+        project ? [project.id, project.names] : null,
+      ]),
+    )
     .digest("hex")
     .slice(0, 16);
 }
@@ -724,7 +738,7 @@ export interface BoxesDeps {
    * from its daemon, so they have the thread's access. Null for none.
    */
   access?(box: BoxRecord, options?: { readonly fresh?: symbol; readonly skipHolder?: boolean; readonly refreshHolder?: boolean }): Promise<Access | null>;
-  accessNames?(box: BoxRecord, options?: { readonly fresh?: symbol }): Promise<{ readonly names: readonly string[]; readonly allOf?: readonly (readonly string[])[]; readonly known: boolean } | null>;
+  accessNames?(box: BoxRecord, options?: { readonly fresh?: symbol }): Promise<{ readonly names: readonly string[]; readonly allOf?: readonly (readonly string[])[]; readonly project?: AccessProject; readonly known: boolean } | null>;
   refreshHolder?(box: BoxRecord, info: { readonly names: readonly string[]; readonly allOf?: readonly (readonly string[])[] }, options?: { readonly fresh?: symbol }): Promise<void>;
   /**
    * Why a box that does not answer is to be waited for, not released: bb-box
@@ -5360,7 +5374,7 @@ export class Boxes {
     if (!transport) throw new BoxError("unsupported", `${PRODUCT} cannot run commands in box ${box.name}: its kind has no command transport.`);
     const result = await transport.run(accessFileRewrite(box.capabilities.os, built.env), { timeoutMs: 30_000, signal, maxOutputBytes: 4096 });
     if (result.exitCode !== 0) throw new BoxError("unreachable", `Writing the access file of box ${box.name} failed: ${result.stderr.trim() || `exit code ${result.exitCode}`}.`);
-    if (built.known) await this.#recordEnvFileStamp(box, this.#deps.accessNames ? built.names : [], this.#deps.accessNames ? built.allOf : []);
+    if (built.known) await this.#recordEnvFileStamp(box, this.#deps.accessNames ? built.names : [], this.#deps.accessNames ? built.allOf : [], this.#deps.accessNames ? built.project : undefined);
   }
 
   async refreshEnvFile(box: BoxRecord, signal?: AbortSignal, options?: { readonly fresh?: symbol; readonly skipHolder?: boolean }): Promise<boolean> {
@@ -5368,7 +5382,7 @@ export class Boxes {
     const fresh = options?.fresh ?? Symbol();
     const info = await this.#stampNames(box, fresh);
     if (!info.known) return false;
-    if ((await this.#deps.kv.get<string>(envFileKey(box.id))) === envFileStamp(box, info.names, info.allOf)) return false;
+    if ((await this.#deps.kv.get<string>(envFileKey(box.id))) === envFileStamp(box, info.names, info.allOf, info.project)) return false;
     await this.writeAccess(box, signal, { fresh, skipHolder: options?.skipHolder });
     return true;
   }
@@ -5377,12 +5391,12 @@ export class Boxes {
     await this.#deps.kv.delete(envFileKey(boxId));
   }
 
-  async #stampNames(box: BoxRecord, fresh?: symbol): Promise<{ readonly names: readonly string[]; readonly allOf: readonly (readonly string[])[]; readonly known: boolean }> {
+  async #stampNames(box: BoxRecord, fresh?: symbol): Promise<{ readonly names: readonly string[]; readonly allOf: readonly (readonly string[])[]; readonly project?: AccessProject; readonly known: boolean }> {
     if (!this.#deps.accessNames) return { names: [], allOf: [], known: true };
     try {
       const info = await this.#deps.accessNames(box, fresh === undefined ? undefined : { fresh });
       if (!info) return { names: [], allOf: [], known: true };
-      return { names: accessNames(info), allOf: accessGroups(info), known: info.known };
+      return { names: accessNames(info), allOf: accessGroups(info), project: accessProject(info), known: info.known };
     } catch (error) {
       this.#deps.logError("access", error);
       return { names: [], allOf: [], known: false };
@@ -5393,13 +5407,13 @@ export class Boxes {
     if (!isEnrolledReadyBox(box)) return false;
     const info = await this.#stampNames(box, fresh);
     if (!info.known) return false;
-    return (await this.#deps.kv.get<string>(envFileKey(box.id))) !== envFileStamp(box, info.names, info.allOf);
+    return (await this.#deps.kv.get<string>(envFileKey(box.id))) !== envFileStamp(box, info.names, info.allOf, info.project);
   }
 
-  async #recordEnvFileStamp(box: BoxRecord, names: readonly string[], allOf: readonly (readonly string[])[] = []): Promise<void> {
-    const stamp = envFileStamp(box, names, allOf);
+  async #recordEnvFileStamp(box: BoxRecord, names: readonly string[], allOf: readonly (readonly string[])[] = [], project?: AccessProject): Promise<void> {
+    const stamp = envFileStamp(box, names, allOf, project);
     const current = await this.find(box.id);
-    if (!current || envFileStamp(current, names, allOf) !== stamp) return;
+    if (!current || envFileStamp(current, names, allOf, project) !== stamp) return;
     await this.#deps.kv.set(envFileKey(box.id), stamp).catch((error) => this.#deps.logError("record the env file stamp", error));
   }
 
@@ -5411,7 +5425,7 @@ export class Boxes {
       if (this.#work.has(box.id) || this.#deps.reach?.notAnswering(box.id) || !this.#deps.backends.get(box.backend) || !isEnrolledReadyBox(box)) continue;
       const info = await this.#stampNames(box, fresh);
       if (!info.known) continue;
-      if ((await this.#deps.kv.get<string>(envFileKey(box.id))) !== envFileStamp(box, info.names, info.allOf)) {
+      if ((await this.#deps.kv.get<string>(envFileKey(box.id))) !== envFileStamp(box, info.names, info.allOf, info.project)) {
         await this.#chain(box.id, async () => {
           const current = await this.#read(box.threadId, box.id);
           if (!current || this.#deps.reach?.notAnswering(current.id) || !(await this.#needsEnvFile(current, fresh))) return;
@@ -5480,7 +5494,7 @@ export class Boxes {
     fresh?: symbol,
     skipHolder?: boolean,
     refreshHolder?: boolean,
-  ): Promise<{ readonly env: string; readonly names: readonly string[]; readonly allOf: readonly (readonly string[])[]; readonly known: boolean } | undefined> {
+  ): Promise<{ readonly env: string; readonly names: readonly string[]; readonly allOf: readonly (readonly string[])[]; readonly project?: AccessProject; readonly known: boolean } | undefined> {
     const variables: Record<string, string> = {
       BB_BOX_ID: box.id,
       BB_BOX_NAME: box.name,
@@ -5499,6 +5513,7 @@ export class Boxes {
         env: envScript(box.capabilities.os, variables, access, fallbacks),
         names: accessNames(access),
         allOf: accessGroups(access),
+        project: accessProject(access),
         known: access?.known !== false,
       };
     } catch (error) {

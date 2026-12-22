@@ -34,9 +34,15 @@ export function envFile(os: GuestOs): string {
  * program's path counts, not the rest of its command line: commands bb-box
  * runs carry the env file, and with it `parent`, on theirs.
  */
+export interface AccessProject {
+  readonly id: string;
+  readonly names: readonly string[];
+}
+
 export interface Access {
   readonly names: readonly string[];
   readonly allOf?: readonly (readonly string[])[];
+  readonly project?: AccessProject;
   readonly parent: string;
   /**
    * Of `names`, those a box's commands must have before it counts as having
@@ -49,6 +55,7 @@ export interface Access {
 }
 
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const PROJECT_ID = /^[A-Za-z0-9._:-]+$/;
 
 function sh(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
@@ -441,8 +448,15 @@ export function accessGroups(access: Pick<Access, "names" | "allOf"> | undefined
   return groups.sort((a, b) => a.join("\0").localeCompare(b.join("\0")));
 }
 
-function allListedAccessNames(access: Pick<Access, "names" | "allOf"> | undefined): string[] {
-  return [...new Set([...accessNames(access), ...accessGroups(access).flat()])].sort();
+export function accessProject(access: Pick<Access, "project"> | undefined): AccessProject | undefined {
+  const id = access?.project?.id;
+  if (!id || !PROJECT_ID.test(id)) return undefined;
+  const names = [...new Set((access.project?.names ?? []).filter((name) => NAME.test(name)))].sort();
+  return names.length ? { id, names } : undefined;
+}
+
+function allListedAccessNames(access: Pick<Access, "names" | "allOf" | "project"> | undefined): string[] {
+  return [...new Set([...accessNames(access), ...accessGroups(access).flat(), ...(accessProject(access)?.names ?? [])])].sort();
 }
 
 function linuxPatternLines(names: readonly string[], groups: readonly (readonly string[])[]): string {
@@ -482,26 +496,41 @@ fi
 function accessLoader(access: Access): string {
   const names = accessNames(access);
   const groups = accessGroups(access);
+  const project = accessProject(access);
+  const hasMachine = names.length > 0 || groups.length > 0;
   const clearLoaded = posixClearAccessLoaded();
-  if (!names.length && !groups.length) return clearLoaded;
+  if (!hasMachine && !project) return clearLoaded;
   const patLines = linuxPatternLines(names, groups);
   const holderPattern = sh(`^${HOLDER_MARK}=${HOLDER_MARK_VALUE}$`);
-  const formatLine = String.raw`LC_ALL=C sed -z "s/'/'\\\\''/g; s/^\\([A-Za-z_][A-Za-z0-9_]*\\)=\\(.*\\)/export \\1='\\2'; _bb_l=\"\${_bb_l:+\$_bb_l }\\1\"/" | tr '\0' '\n'`;
-  return String.raw`bb_box_access() (
-  PATH="${"$"}{PATH:+${"$"}PATH:}/usr/bin:/bin"
-  bb_pids() {
-    ps -ww -u "$(id -u)" -o pid= -o ppid= -o etimes= -o args= 2>/dev/null |
-      LC_ALL=C awk -v parent=${sh(access.parent)} '
-        ${AWK_DAEMON_MATCHER}
-        BEGIN { bb_init_daemon_matcher() }
-        {
-          up[$1] = $2; age[$1] = $3
-          if (index($0, parent) && bb_is_daemon(4, parent)) daemon[$1] = 1
-        }
-        END { for (pid in up) for (a = up[pid]; a in up; a = up[a]) if (a in daemon) { print age[pid], pid; break } }' |
-      sort -k1,1n -k2,2nr
+  const formatLine = String.raw`LC_ALL=C sed -z "s/'/'\\\\''/g; s/^\\([A-Za-z_][A-Za-z0-9_]*\\)=\\(.*\\)/_bb_v='\\2'; if [ -z \"\${\\1+x}\" ]; then _bb_l=\"\${_bb_l:+\$_bb_l }\\1\"; export \\1=\"\$_bb_v\"; elif [ \"\$_bb_keep\" = 0 ]; then export \\1=\"\$_bb_v\"; fi/" | tr '\0' '\n'`;
+  const projectFn = project
+    ? String.raw`  bb_project() {
+    _list=$1
+    set --
+    while read -r _ pid; do
+      [ -n "$pid" ] && set -- "$@" "/proc/$pid/environ"
+    done <<BB_BOX_PIDS
+$_list
+BB_BOX_PIDS
+    [ "$#" -gt 0 ] || return 0
+    matches=$(grep -l -z ${sh(`^BB_PROJECT_ID=${project.id}$`)} "$@" 2>/dev/null || :)
+    [ -n "$matches" ] || return 0
+    while read -r e; do
+      [ -n "$e" ] || continue
+      if grep -qz ${holderPattern} "$e" 2>/dev/null; then continue; fi
+      found=$(grep -zE ${sh(`^(${project.names.join("|")})=`)} "$e" 2>/dev/null |
+        ${formatLine})
+      if [ -n "$found" ]; then printf '%s\n' "$found"; return 0; fi
+    done <<BB_BOX_MATCHES
+$matches
+BB_BOX_MATCHES
+    return 0
   }
-  bb_holder() {
+`
+    : "";
+  const emitProject = project ? 'bb_project "$pids"; ' : "";
+  const body = hasMachine
+    ? String.raw`  bb_holder() {
     while read -r _ pid; do
       [ -n "$pid" ] || continue
       e="/proc/$pid/environ"
@@ -519,10 +548,10 @@ $1
 BB_BOX_PIDS
     return 1
   }
+${projectFn}  pids=$(bb_pids)
+  if bb_holder "$pids"; then ${emitProject}exit 0; fi
   pids=$(bb_pids)
-  if bb_holder "$pids"; then exit 0; fi
-  pids=$(bb_pids)
-  if bb_holder "$pids"; then exit 0; fi
+  if bb_holder "$pids"; then ${emitProject}exit 0; fi
   best= most=0
   while read -r _ pid; do
     [ -n "$pid" ] || continue
@@ -538,12 +567,32 @@ BB_BOX_PIDS
 $pids
 BB_BOX_PIDS
   if [ -n "$best" ]; then printf '%s\n' "$best"; fi
+  ${emitProject}:`
+    : String.raw`${projectFn}  pids=$(bb_pids)
+  bb_project "$pids"`;
+  return String.raw`bb_box_access() (
+  PATH="${"$"}{PATH:+${"$"}PATH:}/usr/bin:/bin"
+  bb_pids() {
+    ps -ww -u "$(id -u)" -o pid= -o ppid= -o etimes= -o args= 2>/dev/null |
+      LC_ALL=C awk -v parent=${sh(access.parent)} '
+        ${AWK_DAEMON_MATCHER}
+        BEGIN { bb_init_daemon_matcher() }
+        {
+          up[$1] = $2; age[$1] = $3
+          if (index($0, parent) && bb_is_daemon(4, parent)) daemon[$1] = 1
+        }
+        END { for (pid in up) for (a = up[pid]; a in up; a = up[a]) if (a in daemon) { print age[pid], pid; break } }' |
+      sort -k1,1n -k2,2nr
+  }
+${body}
 )
 _bb_out=$(bb_box_access)
 ${clearLoaded}_bb_l=
+_bb_keep=0
+if [ -n "${"$"}{BB_PROJECT_ID:-}" ]; then _bb_keep=1; fi
 eval "$_bb_out"
 if [ -n "$_bb_l" ]; then export ${ACCESS_LOADED_VAR}="$_bb_l"; fi
-unset _bb_l _bb_out
+unset _bb_v _bb_l _bb_out _bb_keep
 unset -f bb_box_access
 `;
 }
@@ -559,14 +608,16 @@ unset -f bb_box_access
 function macAccessLoader(access: Access): string {
   const names = accessNames(access);
   const groups = accessGroups(access);
+  const project = accessProject(access);
+  const hasMachine = names.length > 0 || groups.length > 0;
   const clearLoaded = posixClearAccessLoaded();
-  if (!names.length && !groups.length) return clearLoaded;
+  if (!hasMachine && !project) return clearLoaded;
   const encodedGroups = groups.map((group) => group.join(",")).join(" ");
   return String.raw`bb_box_access() (
   PATH="${"$"}{PATH:+${"$"}PATH:}/usr/bin:/bin"
   bb_scan() {
     LC_ALL=en_US.UTF-8 ps -ww -U "$(id -u)" -o pid= -o ppid= -o etime= -o command= 2>/dev/null |
-      LC_ALL=C awk -v fallback="$1" -v parent=${sh(access.parent)} -v names=${sh(names.join(" "))} -v groups=${sh(encodedGroups)} -v marker=${sh(HOLDER_MARK)} -v marker_val=${sh(HOLDER_MARK_VALUE)} -v mark_var=${sh(ACCESS_LOADED_VAR)} '
+      LC_ALL=C awk -v fallback="$1" -v has_machine=${hasMachine ? "1" : "0"} -v parent=${sh(access.parent)} -v names=${sh(names.join(" "))} -v groups=${sh(encodedGroups)} -v proj_id=${sh(project?.id ?? "")} -v proj_names=${sh(project?.names.join(" ") ?? "")} -v marker=${sh(HOLDER_MARK)} -v marker_val=${sh(HOLDER_MARK_VALUE)} '
         ${AWK_DAEMON_MATCHER}
         function secs(t, p, n) { n = split(t, p, /[-:]/); return p[n] + 60 * p[n - 1] + 3600 * p[n - 2] + 86400 * p[n - 3] }
         function decode(s, out, c) {
@@ -581,6 +632,9 @@ function macAccessLoader(access: Access): string {
           while ((i = index(s, q))) { out = out substr(s, 1, i - 1) q "\\" q q; s = substr(s, i + 1) }
           return q out s q
         }
+        function emit(k, v) {
+          print "_bb_v=" quote(decode(v)) "; if [ -z \"${"$"}{" k "+x}\" ]; then _bb_l=\"${"$"}{_bb_l:+$_bb_l }" k "\"; export " k "=\"$_bb_v\"; elif [ \"$_bb_keep\" = 0 ]; then export " k "=\"$_bb_v\"; fi"
+        }
         BEGIN {
           bb_init_daemon_matcher(); q = "\047"
           n = split(names, list, " ")
@@ -593,6 +647,11 @@ function macAccessLoader(access: Access): string {
               if (!(gm[j] in in_all)) { all[++an] = gm[j]; in_all[gm[j]] = 1 }
             }
           }
+          pn = split(proj_names, plist, " ")
+          for (i = 1; i <= pn; i++) {
+            wanted[plist[i]] = 1
+            if (!(plist[i] in in_all)) { all[++an] = plist[i]; in_all[plist[i]] = 1 }
+          }
         }
         $1 ~ /^[0-9]+$/ {
           up[$1] = $2; age[$1] = secs($3)
@@ -601,7 +660,7 @@ function macAccessLoader(access: Access): string {
         }
         END {
           for (pid in up) for (a = up[pid]; a in up; a = up[a]) if (a in daemon) { pids = pids (pids == "" ? "" : ",") pid; break }
-          if (pids == "") exit (fallback ? 0 : 1)
+          if (pids == "") exit ((!has_machine || fallback) ? 0 : 1)
           ps = "LC_ALL=en_US.UTF-8 ps -E -ww -o pid= -o command= -p " pids " 2>/dev/null"
           while ((ps | getline line) > 0) {
             pid = line; sub(/^ */, "", pid); sub(/ .*/, "", pid); sub(/^ *[0-9]+ +/, "", line)
@@ -615,50 +674,71 @@ function macAccessLoader(access: Access): string {
                 rest = substr(rest, RSTART + RLENGTH)
               }
               if (name == marker && value == marker_val) holder[pid] = 1
+              if (proj_id != "" && name == "BB_PROJECT_ID" && value == proj_id) proj_proc[pid] = 1
               if ((name in wanted) && !((pid, name) in got)) got[pid, name] = value
               if (next_name == "") break
               name = next_name
             }
           }
           close(ps)
-          for (pid in holder)
-            if (best_holder == "" || age[pid] < age[best_holder] || (age[pid] == age[best_holder] && pid + 0 > best_holder + 0)) best_holder = pid
-          if (best_holder != "") {
-            best = best_holder
-            for (i = 1; i <= n; i++) if ((best, list[i]) in got) active[best, list[i]] = 1
-            for (g = 1; g <= gn; g++) {
-              ok = 1
-              for (j = 1; j <= gsize[g]; j++) if (!((best, gmem[g, j]) in got) || got[best, gmem[g, j]] == "") { ok = 0; break }
-              if (ok) for (j = 1; j <= gsize[g]; j++) active[best, gmem[g, j]] = 1
-            }
-          } else {
-            if (!fallback) exit 1
-            for (pid in seen) {
-              c = 0
-              for (i = 1; i <= n; i++) if ((pid, list[i]) in got) { active[pid, list[i]] = 1; c++ }
+          if (has_machine) {
+            for (pid in holder)
+              if (best_holder == "" || age[pid] < age[best_holder] || (age[pid] == age[best_holder] && pid + 0 > best_holder + 0)) best_holder = pid
+            if (best_holder != "") {
+              best = best_holder
+              for (i = 1; i <= n; i++) if ((best, list[i]) in got) active[best, list[i]] = 1
               for (g = 1; g <= gn; g++) {
                 ok = 1
-                for (j = 1; j <= gsize[g]; j++) if (!((pid, gmem[g, j]) in got) || got[pid, gmem[g, j]] == "") { ok = 0; break }
-                if (ok) for (j = 1; j <= gsize[g]; j++) if (!((pid, gmem[g, j]) in active)) { active[pid, gmem[g, j]] = 1; c++ }
+                for (j = 1; j <= gsize[g]; j++) if (!((best, gmem[g, j]) in got) || got[best, gmem[g, j]] == "") { ok = 0; break }
+                if (ok) for (j = 1; j <= gsize[g]; j++) active[best, gmem[g, j]] = 1
               }
-              if (c > most || (c > 0 && c == most && (age[pid] < age[best] || (age[pid] == age[best] && pid + 0 > best + 0)))) { best = pid; most = c }
+            } else {
+              if (!fallback) exit 1
+              for (pid in seen) {
+                c = 0
+                for (i = 1; i <= n; i++) if ((pid, list[i]) in got) { active[pid, list[i]] = 1; c++ }
+                for (g = 1; g <= gn; g++) {
+                  ok = 1
+                  for (j = 1; j <= gsize[g]; j++) if (!((pid, gmem[g, j]) in got) || got[pid, gmem[g, j]] == "") { ok = 0; break }
+                  if (ok) for (j = 1; j <= gsize[g]; j++) if (!((pid, gmem[g, j]) in active)) { active[pid, gmem[g, j]] = 1; c++ }
+                }
+                if (c > most || (c > 0 && c == most && (age[pid] < age[best] || (age[pid] == age[best] && pid + 0 > best + 0)))) { best = pid; most = c }
+              }
+            }
+            if (best != "") {
+              for (i = 1; i <= an; i++) if ((best, all[i]) in active) {
+                out_has[all[i]] = 1
+                out_val[all[i]] = got[best, all[i]]
+              }
             }
           }
-          if (best != "") {
-            loaded = ""
-            for (i = 1; i <= an; i++) if ((best, all[i]) in active) {
-              print "export " all[i] "=" quote(decode(got[best, all[i]]))
-              loaded = (loaded == "" ? all[i] : loaded " " all[i])
+          if (proj_id != "" && pn > 0) {
+            for (pid in proj_proc) {
+              if (pid in holder) continue
+              pc = 0
+              for (i = 1; i <= pn; i++) if ((pid, plist[i]) in got) pc++
+              if (pc == 0) continue
+              if (best_proj == "" || age[pid] < age[best_proj] || (age[pid] == age[best_proj] && pid + 0 > best_proj + 0)) best_proj = pid
             }
-            if (loaded != "") print "export " mark_var "=" quote(loaded)
+            if (best_proj != "") {
+              for (i = 1; i <= pn; i++) if ((best_proj, plist[i]) in got) {
+                out_has[plist[i]] = 1
+                out_val[plist[i]] = got[best_proj, plist[i]]
+              }
+            }
           }
+          for (i = 1; i <= an; i++) if (all[i] in out_has) emit(all[i], out_val[all[i]])
         }'
   }
-  bb_scan 0 || bb_scan 1
+  ${hasMachine ? "bb_scan 0 || bb_scan 1" : "bb_scan 1"}
 )
 _bb_out=$(bb_box_access)
-${clearLoaded}eval "$_bb_out"
-unset _bb_out
+${clearLoaded}_bb_l=
+_bb_keep=0
+if [ -n "${"$"}{BB_PROJECT_ID:-}" ]; then _bb_keep=1; fi
+eval "$_bb_out"
+if [ -n "$_bb_l" ]; then export ${ACCESS_LOADED_VAR}="$_bb_l"; fi
+unset _bb_v _bb_l _bb_out _bb_keep
 unset -f bb_box_access
 `;
 }
@@ -688,7 +768,7 @@ export function envScript(
       ...names.map((name) => `$env:${name} = ${ps(variables[name]!)}`),
       ...fallbackNames.map((name) => `if (-not $env:${name}) { $env:${name} = ${ps(fallbacks![name]!)} }`),
     ];
-    return `${lines.join("\r\n")}\r\n${access ? windowsAccessLoader(accessNames(access), access.parent, accessGroups(access)) : ""}`;
+    return `${lines.join("\r\n")}\r\n${access ? windowsAccessLoader(accessNames(access), access.parent, accessGroups(access), accessProject(access)) : ""}`;
   }
   const header = "# Written by bb-box: the thread's environment for commands in this box.\n";
   const defaults = os === "linux" ? "export DEBIAN_FRONTEND=noninteractive\n" : "";

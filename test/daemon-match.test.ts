@@ -1005,3 +1005,224 @@ esac
     assert.equal(emptyRun.stdout.trim(), "unset|unset|keep-me");
   }
 });
+
+test("Linux, macOS, and Windows loaders overlay project-own variables from a matching BB_PROJECT_ID agent over the holder and preserve an agent shell's BB variables", async (t) => {
+  const PROJ = "prj_alpha";
+  const OTHER_PROJ = "prj_other";
+
+  const daemon = await fakeDaemon([
+    { MACH_A: "worker-old-mach", SHARED_VAR: "worker-old-shared", PROJ_A: "worker-stale-proj" },
+  ]);
+  t.after(daemon.stop);
+  const holderReady = daemon.start({
+    [HOLDER_MARK]: HOLDER_MARK_VALUE,
+    MACH_A: "holder-mach",
+    SHARED_VAR: "holder-shared",
+  });
+  for (let i = 0; i < 100 && !holderReady(); i++) await new Promise((r) => setTimeout(r, 10));
+
+  const envDir = tempDir("linux-project-overlay");
+  writeFileSync(
+    join(envDir, "env"),
+    envScript(
+      "linux",
+      {},
+      { names: ["MACH_A", "SHARED_VAR"], project: { id: PROJ, names: ["PROJ_A", "SHARED_VAR"] }, parent: daemon.parent },
+    ),
+  );
+  const readLinux = (extraEnv: Record<string, string> = {}) => {
+    const run = spawnSync(
+      "sh",
+      ["-c", `. ./env && printf "%s|%s|%s|%s" "\${MACH_A-unset}" "\${SHARED_VAR-unset}" "\${PROJ_A-unset}" "\${${ACCESS_LOADED_VAR}-unset}"`],
+      { cwd: envDir, encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...extraEnv } },
+    );
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout;
+  };
+
+  assert.equal(readLinux(), "holder-mach|holder-shared|unset|MACH_A SHARED_VAR", "without a project thread, PROJ_A is unset and never comes from worker startup");
+
+  const otherReady = daemon.start({
+    BB_PROJECT_ID: OTHER_PROJ,
+    MACH_A: "other-mach",
+    SHARED_VAR: "other-shared",
+    PROJ_A: "other-proj",
+  });
+  for (let i = 0; i < 100 && !otherReady(); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(readLinux(), "holder-mach|holder-shared|unset|MACH_A SHARED_VAR", "other project thread is ignored");
+
+  const agentReady = daemon.start({
+    BB_PROJECT_ID: PROJ,
+    MACH_A: "agent-old-mach",
+    SHARED_VAR: "project-shared",
+    PROJ_A: "project-only",
+  });
+  for (let i = 0; i < 100 && !agentReady(); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(
+    readLinux(),
+    "holder-mach|project-shared|project-only|MACH_A SHARED_VAR PROJ_A",
+    "matching project agent supplies PROJ_A and overrides SHARED_VAR while holder supplies MACH_A",
+  );
+
+  const agentPid = Number(
+    execFileSync(
+      "sh",
+      [
+        "-c",
+        `for p in /proc/[0-9]*/environ; do grep -qz '^BB_PROJECT_ID=${PROJ}$' "$p" 2>/dev/null && grep -qz '^PROJ_A=project-only$' "$p" 2>/dev/null && { echo "$p"; break; }; done`,
+      ],
+      { encoding: "utf8" },
+    )
+      .trim()
+      .split("/")[2],
+  );
+  assert.ok(Number.isInteger(agentPid) && agentPid > 1);
+
+  const agentShellInside = readLinux({
+    BB_PROJECT_ID: PROJ,
+    PROJ_A: "from-bb-agent",
+    SHARED_VAR: "from-bb-agent-shared",
+    EXTRA_PROJ: "from-bb-extra",
+  });
+  assert.equal(
+    agentShellInside,
+    "holder-mach|from-bb-agent-shared|from-bb-agent|MACH_A",
+    "shell inside agent keeps its BB-provided variables and only records newly introduced MACH_A in BB_BOX_ACCESS_LOADED",
+  );
+
+  const agentShellGrandchild = readLinux({
+    BB_PROJECT_ID: PROJ,
+    PROJ_A: "from-bb-agent",
+    SHARED_VAR: "from-bb-agent-shared",
+    MACH_A: "holder-mach",
+    [ACCESS_LOADED_VAR]: "MACH_A",
+  });
+  assert.equal(
+    agentShellGrandchild,
+    "holder-mach|from-bb-agent-shared|from-bb-agent|MACH_A",
+    "grandchild shell inside agent does not unset BB-provided project variables",
+  );
+
+  process.kill(agentPid, "SIGKILL");
+  for (let i = 0; i < 100; i++) {
+    try {
+      process.kill(agentPid, 0);
+    } catch {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(
+    readLinux(),
+    "holder-mach|holder-shared|unset|MACH_A SHARED_VAR",
+    "once the project agent ends, SHARED_VAR reverts to holder and PROJ_A is unset",
+  );
+
+  const macDir = tempDir("macos-project-overlay");
+  writeFileSync(
+    join(macDir, "env"),
+    envScript(
+      "macos",
+      {},
+      { names: ["MACH_A", "SHARED_VAR"], project: { id: PROJ, names: ["PROJ_A", "SHARED_VAR"] }, parent: PARENT },
+    ),
+  );
+  const macAwks: (string | undefined)[] = [undefined];
+  const oneTrueAwk = spawnSync("sh", ["-c", "command -v original-awk"], { encoding: "utf8" }).stdout.trim();
+  if (oneTrueAwk) macAwks.push(oneTrueAwk);
+  const shells = ["sh", "bash", "zsh"].filter((s) => spawnSync(s, ["-c", ":"]).status === 0);
+
+  for (const awkBin of macAwks) {
+    const macBin = tempDir("macos-project-bin");
+    writeFileSync(
+      join(macBin, "plain"),
+      `    1     0 1-00:00:00 /sbin/launchd\n  500     1   00:10:00 node --use-system-ca ${DAEMON_PATH}\n  501   500      05:00 sleep 1800\n  502   500      01:00 ${WORKER_COMMAND}\n  503   500      00:20 /usr/local/bin/claude\n  504   500      00:05 /usr/local/bin/claude\n`,
+    );
+    writeFileSync(
+      join(macBin, "env"),
+      [
+        `  501 sleep 1800 ${HOLDER_MARK}=${HOLDER_MARK_VALUE} MACH_A=holder-mach SHARED_VAR=holder-shared`,
+        `  502 ${WORKER_COMMAND} MACH_A=worker-old SHARED_VAR=worker-old PROJ_A=worker-stale`,
+        `  503 /usr/local/bin/claude BB_PROJECT_ID=${PROJ} MACH_A=agent-old SHARED_VAR=project-shared PROJ_A=project-only`,
+        `  504 /usr/local/bin/claude BB_PROJECT_ID=${OTHER_PROJ} SHARED_VAR=other-shared PROJ_A=other-proj`,
+      ].join("\n") + "\n",
+    );
+    writeFileSync(
+      join(macBin, "ps"),
+      `#!/bin/sh\ncase " $* " in\n  *" -E "*) cat '${macBin}/env' ;;\n  *) cat '${macBin}/plain' ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    if (awkBin) writeFileSync(join(macBin, "awk"), `#!/bin/sh\nexec '${awkBin}' "$@"\n`, { mode: 0o755 });
+    for (const shell of shells) {
+      const normal = spawnSync(
+        shell,
+        ["-c", `. ./env && printf "%s|%s|%s" "\${MACH_A-unset}" "\${SHARED_VAR-unset}" "\${PROJ_A-unset}"`],
+        { cwd: macDir, encoding: "utf8", env: { PATH: `${macBin}:${process.env.PATH ?? "/usr/bin:/bin"}` } },
+      );
+      assert.equal(normal.status, 0, `${shell} (${awkBin ?? "default"}): ${normal.stderr}`);
+      assert.equal(normal.stdout, "holder-mach|project-shared|project-only");
+
+      const inAgent = spawnSync(
+        shell,
+        ["-c", `. ./env && printf "%s|%s|%s|%s" "\${MACH_A-unset}" "\${SHARED_VAR-unset}" "\${PROJ_A-unset}" "\${${ACCESS_LOADED_VAR}-unset}"`],
+        {
+          cwd: macDir,
+          encoding: "utf8",
+          env: {
+            PATH: `${macBin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+            BB_PROJECT_ID: PROJ,
+            SHARED_VAR: "from-bb-agent-shared",
+            PROJ_A: "from-bb-agent",
+          },
+        },
+      );
+      assert.equal(inAgent.status, 0, `${shell} in-agent (${awkBin ?? "default"}): ${inAgent.stderr}`);
+      assert.equal(inAgent.stdout, "holder-mach|from-bb-agent-shared|from-bb-agent|MACH_A");
+    }
+  }
+
+  const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"], { encoding: "utf8" });
+  if (pwsh.status === 0) {
+    const winDir = tempDir("win-project-overlay");
+    const winEnv = join(winDir, "env.ps1");
+    writeFileSync(
+      winEnv,
+      envScript(
+        "windows",
+        {},
+        { names: ["MACH_A", "SHARED_VAR"], project: { id: PROJ, names: ["PROJ_A", "SHARED_VAR"] }, parent: PARENT },
+      ),
+    );
+    const mergeCheck = spawnSync(
+      "pwsh",
+      [
+        "-NoProfile",
+        "-Command",
+        `Add-Type -TypeDefinition @'\n${READER_SOURCE}\n'@; $b = [System.Collections.Generic.List[string]]@('MACH_A','holder-mach','SHARED_VAR','holder-shared'); $p = [System.Collections.Generic.List[string]]@('PROJ_A','project-only','SHARED_VAR','project-shared'); ([${READER_TYPE}]::Merge($b, $p)) -join '|'`,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(mergeCheck.status, 0, mergeCheck.stderr);
+    assert.equal(mergeCheck.stdout.trim(), "MACH_A|holder-mach|SHARED_VAR|project-shared|PROJ_A|project-only");
+
+    const inAgentWin = spawnSync(
+      "pwsh",
+      [
+        "-NoProfile",
+        "-Command",
+        `Add-Type -TypeDefinition 'public static class ${READER_TYPE} { public static string[] Read(string p, string[] n, string[] g, string pid, string[] pn) { return new[] { "MACH_A", "holder-mach", "SHARED_VAR", "holder-shared", "PROJ_A", "older-proj" }; } }'; . '${winEnv}'; Write-Output "$env:MACH_A|$env:SHARED_VAR|$env:PROJ_A|$env:${ACCESS_LOADED_VAR}"`,
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          BB_PROJECT_ID: PROJ,
+          SHARED_VAR: "from-bb-agent-shared",
+          PROJ_A: "from-bb-agent",
+        },
+      },
+    );
+    assert.equal(inAgentWin.status, 0, inAgentWin.stderr);
+    assert.equal(inAgentWin.stdout.trim(), "holder-mach|from-bb-agent-shared|from-bb-agent|MACH_A");
+  }
+});
