@@ -2410,3 +2410,104 @@ exec "${realHead}" "$@"
   assert.equal(sqlite(nextSnap, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver' AND auth_value = 2;"), "1");
   assert.equal(sqlite(nextSnap, "SELECT count(*) FROM access WHERE client = 'dev.example.fda';"), "0");
 });
+
+test("failed csrutil probes are retried at claim and reset, preserve tcc-snapshot.db when SIP state stays unknown, and never retry confirmed SIP on (141)", { skip: NEEDS_SQLITE }, () => {
+  const mac = fakeMacos({ settings: { TCC_BUSY_TIMEOUT_MS: "100", TCC_RESTORE_TRIES: "2", TCC_RETRY_SLEEP: "0" } });
+  assert.equal(mac.helper(["init"]).status, 0);
+  mac.flag("sip-off");
+  const system = join(mac.root, TCC);
+  seedRequiredGrants(mac, system, TCC_SCHEMA);
+
+  const failFile = join(mac.state, "csrutil-fail-remaining");
+  const callsFile = join(mac.state, "csrutil-calls");
+  const csrWrapper = join(mac.root, "../bin/csrutil");
+  const sipFlag = join(mac.state, "flags/sip-off");
+  rmSync(csrWrapper, { force: true });
+  writeFileSync(
+    csrWrapper,
+    `#!/bin/sh
+n=$(cat "${callsFile}" 2>/dev/null || echo 0)
+echo $((n + 1)) > "${callsFile}"
+rem=$(cat "${failFile}" 2>/dev/null || echo 0)
+if [ "$rem" -gt 0 ]; then
+  echo $((rem - 1)) > "${failFile}"
+  exit 1
+fi
+if [ -e "${sipFlag}" ]; then
+  echo "System Integrity Protection status: disabled."
+else
+  echo "System Integrity Protection status: enabled."
+fi
+`,
+    { mode: 0o755 },
+  );
+  const snapPath = join(mac.root, "var/db/bb-box/tcc-snapshot.db");
+
+  writeFileSync(callsFile, "0");
+  writeFileSync(failFile, "0");
+  assert.equal(mac.helper(["claim", "0"], CLAIM()).status, 0);
+  sqlite(
+    system,
+    [
+      "DELETE FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver';",
+      "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version) VALUES ('kTCCServiceAccessibility', 'dev.example.sipfail', 0, 2, 4, 1);",
+    ].join(" "),
+  );
+
+  writeFileSync(callsFile, "0");
+  writeFileSync(failFile, "1");
+  const transientRelease = mac.helper(["release", "0"], RELEASE());
+  assert.equal(transientRelease.status, 0, transientRelease.stderr);
+  assert.equal(existsSync(snapPath), false);
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver' AND auth_value = 2;"), "1");
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE client = 'dev.example.sipfail';"), "0");
+
+  writeFileSync(failFile, "0");
+  assert.equal(mac.helper(["claim", "1"], CLAIM("box_b")).status, 0);
+  assert.equal(sqlite(snapPath, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver' AND auth_value = 2;"), "1");
+  assert.equal(sqlite(snapPath, "SELECT count(*) FROM access WHERE client = 'dev.example.sipfail';"), "0");
+
+  sqlite(
+    system,
+    [
+      "DELETE FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver';",
+      "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version) VALUES ('kTCCServiceAccessibility', 'dev.example.sippersist', 0, 2, 4, 1);",
+    ].join(" "),
+  );
+  writeFileSync(failFile, "10");
+  const persistentRelease = mac.helper(["release", "1"], RELEASE("box_b"));
+  assert.equal(persistentRelease.status, 1);
+  assert.match(persistentRelease.stderr, /Could not read System Integrity Protection status after 2 tries/);
+  assert.equal(existsSync(snapPath), true);
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver';"), "0");
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE client = 'dev.example.sippersist';"), "1");
+
+  writeFileSync(failFile, "0");
+  const recoveredRelease = mac.helper(["release", "1"], RELEASE("box_b"));
+  assert.equal(recoveredRelease.status, 0, recoveredRelease.stderr);
+  assert.equal(existsSync(snapPath), false);
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver' AND auth_value = 2;"), "1");
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE client = 'dev.example.sippersist';"), "0");
+
+  writeFileSync(failFile, "1");
+  const transientClaim = mac.helper(["claim", "2"], CLAIM("box_c"));
+  assert.equal(transientClaim.status, 0, transientClaim.stderr);
+  assert.equal(existsSync(snapPath), true);
+  writeFileSync(failFile, "0");
+  assert.equal(mac.helper(["release", "2"], RELEASE("box_c")).status, 0);
+
+  writeFileSync(failFile, "10");
+  const persistentClaim = mac.helper(["claim", "3"], CLAIM("box_d"));
+  assert.equal(persistentClaim.status, 1);
+  assert.match(persistentClaim.stderr, /Could not read System Integrity Protection status after 2 tries/);
+  assert.equal(existsSync(join(mac.root, "var/db/bb-box/owner")), false);
+  assert.equal(existsSync(snapPath), false);
+
+  mac.flag("sip-off", false);
+  writeFileSync(callsFile, "0");
+  writeFileSync(failFile, "0");
+  const sipOnClaim = mac.helper(["claim", "3"], CLAIM("box_d"));
+  assert.equal(sipOnClaim.status, 0, sipOnClaim.stderr);
+  assert.equal(readFileSync(callsFile, "utf8").trim(), "2");
+  assert.equal(existsSync(snapPath), false);
+});

@@ -900,6 +900,30 @@ leftovers() {
 # databases can be written, so the helper grants the box user's programs
 # what macOS would ask a person for, and the reset removes it again.
 sip_off() { csrutil status 2>/dev/null | grep -q 'status: disabled'; }
+sip_probe() {
+  sip_try=0
+  SIP_PROBE_ERROR=''
+  sip_err=$STATE/sip-probe.err.$$
+  sip_msg=''
+  while [ "$sip_try" -lt "$TCC_RESTORE_TRIES" ]; do
+    sip_try=$((sip_try + 1))
+    sip_out=$(csrutil status 2>"$sip_err")
+    sip_rc=$?
+    sip_msg=$(tail -n 2 "$sip_err" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    rm -f "$sip_err"
+    if [ "$sip_rc" -eq 0 ]; then
+      case $sip_out in
+        *"status: disabled"*) return 0 ;;
+        *"status: enabled"*) return 1 ;;
+      esac
+    fi
+    if [ "$sip_try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
+      sleep "$TCC_RETRY_SLEEP"
+    fi
+  done
+  SIP_PROBE_ERROR="Could not read System Integrity Protection status after $TCC_RESTORE_TRIES tries${sip_msg:+: $sip_msg}."
+  return 2
+}
 # The columns of TCC's access table that this helper writes, as on macOS 26 and 27.
 TCC_COLUMNS_MACOS_26="service client client_type auth_value auth_reason auth_version csreq policy_id indirect_object_identifier_type indirect_object_identifier indirect_object_code_identity flags last_modified pid pid_version boot_uuid last_reminded"
 TCC_COLUMNS_MACOS_27="$TCC_COLUMNS_MACOS_26 one_time_reprompt_eligible reminder_count"
@@ -1199,7 +1223,13 @@ SQL
 tcc_snapshot() {
   claim_generation=$1
   rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$TCC_CUA_RESTART"
-  sip_off && command -v sqlite3 >/dev/null 2>&1 || return 0
+  sip_probe
+  sip_status=$?
+  if [ "$sip_status" -eq 2 ]; then
+    printf '%s\n' "$SIP_PROBE_ERROR" >&2
+    return 1
+  fi
+  [ "$sip_status" -eq 0 ] && command -v sqlite3 >/dev/null 2>&1 || return 0
   tcc_probe_live_columns snapshot
   probe_status=$?
   if [ "$probe_status" -eq 1 ]; then
@@ -1255,10 +1285,13 @@ tcc_restore_old_format_once() {
   } | sqlite3 "$ROOT$TCC"
 }
 tcc_restore_old_format() {
-  if ! sip_off; then
+  sip_probe
+  sip_status=$?
+  if [ "$sip_status" -eq 1 ]; then
     rm -f "$STATE/tcc-before" "$STATE/grants"
     return 0
   fi
+  [ "$sip_status" -eq 0 ] || fail "$SIP_PROBE_ERROR"
   command -v sqlite3 >/dev/null 2>&1 || { rm -f "$STATE/grants"; return 0; }
   tcc_probe_live_columns restore
   probe_status=$?
@@ -1475,10 +1508,13 @@ tcc_restore() {
     fi
     return 0
   fi
-  if ! sip_off; then
+  sip_probe
+  sip_status=$?
+  if [ "$sip_status" -eq 1 ]; then
     rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
     return 0
   fi
+  [ "$sip_status" -eq 0 ] || fail "$SIP_PROBE_ERROR"
   command -v sqlite3 >/dev/null 2>&1 || { rm -f "$STATE/grants"; return 0; }
   tcc_read_snapshot_meta || fail "$TCC_SNAP_ERROR"
   if [ "$TCC_SNAP_GEN" != "$held_generation" ]; then
