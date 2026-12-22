@@ -583,7 +583,7 @@ status() {
   if full_disk; then fulldisk_state=1; else fulldisk_state=0; fi
   echo "fulldisk=$fulldisk_state"
   # System Integrity Protection: off lets the helper grant permissions (058).
-  case $(csrutil status 2>/dev/null) in *disabled*) sip_state=0 ;; *enabled*) sip_state=1 ;; *) sip_state= ;; esac
+  case $(csrutil status 2>/dev/null) in *"status: disabled"*) sip_state=0 ;; *"status:"*) sip_state=1 ;; *) sip_state= ;; esac
   echo "sip=$sip_state"
   tcc_grants_status "$sip_state" "$fulldisk_state"
   # The desktop as video (060), once setup-mac.sh has built it.
@@ -914,7 +914,7 @@ sip_probe() {
     if [ "$sip_rc" -eq 0 ]; then
       case $sip_out in
         *"status: disabled"*) return 0 ;;
-        *"status: enabled"*) return 1 ;;
+        *"status:"*) return 1 ;;
       esac
     fi
     if [ "$sip_try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
@@ -1160,9 +1160,11 @@ tcc_probe_live_columns() {
   TCC_LIVE_COLUMNS=''
   TCC_PROBE_ERROR=''
   probe_msg=''
+  probe_fda_ok=0
   while [ "$probe_try" -lt "$TCC_RESTORE_TRIES" ]; do
     probe_try=$((probe_try + 1))
     if full_disk; then
+      probe_fda_ok=1
       probe_out=$(sqlite3 -readonly -cmd ".timeout $TCC_BUSY_TIMEOUT_MS" "$ROOT$TCC" "PRAGMA query_only = ON; SELECT name FROM pragma_table_info('access') ORDER BY cid;" 2>"$probe_err")
       probe_rc=$?
       probe_msg=$(tail -n 2 "$probe_err" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
@@ -1172,6 +1174,7 @@ tcc_probe_live_columns() {
         return 0
       fi
     else
+      probe_fda_ok=0
       probe_msg=''
     fi
     if [ "$probe_try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
@@ -1184,6 +1187,12 @@ tcc_probe_live_columns() {
       return 1
       ;;
     *)
+      if [ "$probe_fda_ok" -eq 0 ]; then
+        probe_why="the helper has no Full Disk Access or the database is missing"
+      else
+        probe_why=${probe_msg:-sqlite3 failed}
+      fi
+      TCC_PROBE_ERROR="Could not $probe_action TCC's system database after $TCC_RESTORE_TRIES tries: $probe_why. Make $TCC readable (turn on Allow full disk access for remote users under Remote Login), then reset the Mac: sudo /usr/local/libexec/bb-box/machine reset"
       return 2
       ;;
   esac
@@ -1292,11 +1301,9 @@ tcc_restore_old_format() {
     return 0
   fi
   [ "$sip_status" -eq 0 ] || fail "$SIP_PROBE_ERROR"
-  command -v sqlite3 >/dev/null 2>&1 || { rm -f "$STATE/grants"; return 0; }
-  tcc_probe_live_columns restore
-  probe_status=$?
-  [ "$probe_status" -ne 1 ] || fail "$TCC_PROBE_ERROR"
-  [ "$probe_status" -eq 0 ] || { rm -f "$STATE/grants"; return 0; }
+  command -v sqlite3 >/dev/null 2>&1 ||
+    fail "Could not restore TCC's system database: sqlite3 is missing. Install sqlite3 and make $TCC readable (turn on Allow full disk access for remote users under Remote Login), then reset the Mac: sudo /usr/local/libexec/bb-box/machine reset"
+  tcc_probe_live_columns restore || fail "$TCC_PROBE_ERROR"
   if ! tcc_columns_known "$TCC_LIVE_COLUMNS"; then
     rm -f "$STATE/tcc-before" "$STATE/grants"
     return 0
@@ -1515,7 +1522,8 @@ tcc_restore() {
     return 0
   fi
   [ "$sip_status" -eq 0 ] || fail "$SIP_PROBE_ERROR"
-  command -v sqlite3 >/dev/null 2>&1 || { rm -f "$STATE/grants"; return 0; }
+  command -v sqlite3 >/dev/null 2>&1 ||
+    fail "Could not restore TCC's system database: sqlite3 is missing. Install sqlite3 and make $TCC readable (turn on Allow full disk access for remote users under Remote Login), then reset the Mac: sudo /usr/local/libexec/bb-box/machine reset"
   tcc_read_snapshot_meta || fail "$TCC_SNAP_ERROR"
   if [ "$TCC_SNAP_GEN" != "$held_generation" ]; then
     rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
@@ -1525,10 +1533,7 @@ tcc_restore() {
     rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
     return 0
   fi
-  tcc_probe_live_columns restore
-  probe_status=$?
-  [ "$probe_status" -ne 1 ] || fail "$TCC_PROBE_ERROR"
-  [ "$probe_status" -eq 0 ] || { rm -f "$STATE/grants"; return 0; }
+  tcc_probe_live_columns restore || fail "$TCC_PROBE_ERROR"
   if ! tcc_columns_known "$TCC_LIVE_COLUMNS" || [ "$TCC_LIVE_COLUMNS" != "$TCC_SNAP_COLUMNS" ]; then
     rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
     return 0

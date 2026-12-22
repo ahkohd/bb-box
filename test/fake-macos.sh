@@ -419,7 +419,13 @@ case $tool in
     ;;
   csrutil)
     # csrutil status: flags/sip-off says it is disabled.
-    if flag sip-off; then echo "System Integrity Protection status: disabled."; else echo "System Integrity Protection status: enabled."; fi
+    if flag sip-custom; then
+      printf 'System Integrity Protection status: unknown (Custom Configuration).\n\nConfiguration:\n\tApple Internal: disabled\n\tKext Signing: enabled\n\tFilesystem Protections: enabled\n'
+    elif flag sip-off; then
+      echo "System Integrity Protection status: disabled."
+    else
+      echo "System Integrity Protection status: enabled."
+    fi
     ;;
   lsof)
     # lsof -p <pid> -Fn: the files openfiles/<pid> lists, as n lines.

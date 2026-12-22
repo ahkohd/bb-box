@@ -2511,3 +2511,178 @@ fi
   assert.equal(readFileSync(callsFile, "utf8").trim(), "2");
   assert.equal(existsSync(snapPath), false);
 });
+
+test("a persistent live read failure, lost Full Disk Access, or missing sqlite3 at reset fails the reset and keeps the snapshot or tcc-before (141)", { skip: NEEDS_SQLITE }, () => {
+  const mac = fakeMacos({ settings: { TCC_BUSY_TIMEOUT_MS: "100", TCC_RESTORE_TRIES: "2", TCC_RETRY_SLEEP: "0" } });
+  assert.equal(mac.helper(["init"]).status, 0);
+  mac.flag("sip-off");
+  const system = join(mac.root, TCC);
+  seedRequiredGrants(mac, system, TCC_SCHEMA);
+
+  const realSqlite = spawnSync("which", ["sqlite3"], { encoding: "utf8" }).stdout.trim();
+  const realHead = spawnSync("which", ["head"], { encoding: "utf8" }).stdout.trim();
+  const sqlFailFlag = join(mac.state, "fail-live-pragma");
+  const headFailFlag = join(mac.state, "fail-head-tcc");
+  const sqlWrapper = join(mac.root, "../bin/sqlite3");
+  const headWrapper = join(mac.root, "../bin/head");
+  writeFileSync(
+    sqlWrapper,
+    `#!/bin/sh
+if [ -e "${sqlFailFlag}" ]; then
+  case "$*" in
+    *"TCC.db"*"pragma_table_info('access')"*)
+      echo "Error: disk I/O error" >&2
+      exit 1
+      ;;
+  esac
+fi
+exec "${realSqlite}" "$@"
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    headWrapper,
+    `#!/bin/sh
+if [ -e "${headFailFlag}" ]; then
+  case "$*" in
+    *"-c 1"*"TCC.db"*) exit 1 ;;
+  esac
+fi
+exec "${realHead}" "$@"
+`,
+    { mode: 0o755 },
+  );
+
+  const snapPath = join(mac.root, "var/db/bb-box/tcc-snapshot.db");
+  assert.equal(mac.helper(["claim", "0"], CLAIM()).status, 0);
+  sqlite(
+    system,
+    [
+      "DELETE FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver';",
+      "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version) VALUES ('kTCCServiceAccessibility', 'dev.example.test', 0, 2, 4, 1);",
+    ].join(" "),
+  );
+
+  writeFileSync(sqlFailFlag, "");
+  const failedIo = mac.helper(["release", "0"], RELEASE());
+  assert.equal(failedIo.status, 1);
+  assert.match(failedIo.stderr, /disk I\/O error/);
+  assert.match(failedIo.stderr, /Allow full disk access for remote users/);
+  assert.match(failedIo.stderr, /sudo \/usr\/local\/libexec\/bb-box\/machine reset/);
+  assert.equal(mac.file("/var/db/bb-box/generation"), "0\n");
+  assert.equal(existsSync(snapPath), true);
+
+  rmSync(sqlFailFlag, { force: true });
+  rmSync(sqlWrapper, { force: true });
+  const resetAfterIo = mac.helper(["reset"], "install=inst_a\n");
+  assert.equal(resetAfterIo.status, 0, resetAfterIo.stderr);
+  assert.equal(mac.file("/var/db/bb-box/generation"), "1\n");
+  assert.equal(existsSync(snapPath), false);
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver' AND auth_value = 2;"), "1");
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE client = 'dev.example.test';"), "0");
+  assert.equal(count(mac, "launchctl kickstart -k gui/70001/com.trycua.cua-driver"), 1);
+
+  assert.equal(mac.helper(["claim", "1"], CLAIM("box_b")).status, 0);
+  assert.equal(sqlite(snapPath, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver' AND auth_value = 2;"), "1");
+  assert.equal(sqlite(snapPath, "SELECT count(*) FROM access WHERE client = 'dev.example.test';"), "0");
+
+  sqlite(
+    system,
+    [
+      "DELETE FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver';",
+      "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version) VALUES ('kTCCServiceAccessibility', 'dev.example.nofda', 0, 2, 4, 1);",
+    ].join(" "),
+  );
+  writeFileSync(headFailFlag, "");
+  const failedFda = mac.helper(["release", "1"], RELEASE("box_b"));
+  assert.equal(failedFda.status, 1);
+  assert.match(failedFda.stderr, /Full Disk Access/);
+  assert.match(failedFda.stderr, /sudo \/usr\/local\/libexec\/bb-box\/machine reset/);
+  assert.equal(mac.file("/var/db/bb-box/generation"), "1\n");
+  assert.equal(existsSync(snapPath), true);
+
+  rmSync(headFailFlag, { force: true });
+  const resetAfterFda = mac.helper(["reset"], "install=inst_a\n");
+  assert.equal(resetAfterFda.status, 0, resetAfterFda.stderr);
+  assert.equal(existsSync(snapPath), false);
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver' AND auth_value = 2;"), "1");
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE client = 'dev.example.nofda';"), "0");
+
+  assert.equal(mac.helper(["claim", "2"], CLAIM("box_c")).status, 0);
+  rmSync(snapPath, { force: true });
+  const oldBefore = join(mac.root, "var/db/bb-box/tcc-before");
+  const keys = sqlite(system, "SELECT service || char(9) || client || char(9) || client_type || char(9) || indirect_object_identifier FROM access ORDER BY 1;");
+  writeFileSync(oldBefore, `${keys}\n`);
+  sqlite(system, "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version) VALUES ('kTCCServiceAccessibility', 'dev.example.oldfda', 0, 2, 4, 1);");
+  writeFileSync(headFailFlag, "");
+  const failedOldFda = mac.helper(["release", "2"], RELEASE("box_c"));
+  assert.equal(failedOldFda.status, 1);
+  assert.match(failedOldFda.stderr, /Full Disk Access/);
+  assert.match(failedOldFda.stderr, /sudo \/usr\/local\/libexec\/bb-box\/machine reset/);
+  assert.equal(existsSync(oldBefore), true);
+  rmSync(headFailFlag, { force: true });
+  const resetOldFda = mac.helper(["reset"], "install=inst_a\n");
+  assert.equal(resetOldFda.status, 0, resetOldFda.stderr);
+  assert.equal(existsSync(oldBefore), false);
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE client = 'dev.example.oldfda';"), "0");
+
+  const noSqlite = fakeMacos({ withoutTools: ["sqlite3"], settings: { TCC_BUSY_TIMEOUT_MS: "100", TCC_RESTORE_TRIES: "2", TCC_RETRY_SLEEP: "0" } });
+  assert.equal(noSqlite.helper(["init"]).status, 0);
+  noSqlite.flag("sip-off");
+  const noSqlSystem = join(noSqlite.root, TCC);
+  seedRequiredGrants(noSqlite, noSqlSystem, TCC_SCHEMA);
+  assert.equal(noSqlite.helper(["claim", "0"], CLAIM()).status, 0);
+  const noSqlSnap = join(noSqlite.root, "var/db/bb-box/tcc-snapshot.db");
+  sqlite(noSqlSnap, `CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO meta VALUES ('generation', '0'); ${TCC_SCHEMA}`);
+  const failedNoSqlSnap = noSqlite.helper(["release", "0"], RELEASE());
+  assert.equal(failedNoSqlSnap.status, 1);
+  assert.match(failedNoSqlSnap.stderr, /sqlite3 is missing/);
+  assert.match(failedNoSqlSnap.stderr, /sudo \/usr\/local\/libexec\/bb-box\/machine reset/);
+  assert.equal(existsSync(noSqlSnap), true);
+
+  rmSync(noSqlSnap, { force: true });
+  const noSqlOldBefore = join(noSqlite.root, "var/db/bb-box/tcc-before");
+  writeFileSync(noSqlOldBefore, `${keys}\n`);
+  const failedNoSqlOld = noSqlite.helper(["release", "0"], RELEASE());
+  assert.equal(failedNoSqlOld.status, 1);
+  assert.match(failedNoSqlOld.stderr, /sqlite3 is missing/);
+  assert.match(failedNoSqlOld.stderr, /sudo \/usr\/local\/libexec\/bb-box\/machine reset/);
+  assert.equal(existsSync(noSqlOldBefore), true);
+});
+
+test("a custom SIP configuration reports sip=1, requires only four grants, and lets claim and reset pass without writing TCC.db (141)", { skip: NEEDS_SQLITE }, () => {
+  const mac = readyMac();
+  mac.flag("sip-custom");
+  const system = join(mac.root, TCC);
+  seedRequiredGrants(mac, system, TCC_SCHEMA, { includeSshRecording: false });
+
+  const statusOut = mac.helper(["status"]).stdout;
+  assert.equal(fields(statusOut).get("sip"), "1");
+  assert.deepEqual(parseStatus(statusOut).mac?.requiredGrants, { state: "ok" });
+
+  assert.equal(mac.helper(["claim", "0"], CLAIM()).status, 0);
+  assert.equal(existsSync(join(mac.root, "var/db/bb-box/tcc-snapshot.db")), false);
+  sqlite(
+    system,
+    [
+      "DELETE FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver';",
+      "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version) VALUES ('kTCCServiceAccessibility', 'dev.example.customsip', 0, 2, 4, 1);",
+    ].join(" "),
+  );
+  assert.equal(mac.helper(["release", "0"], RELEASE()).status, 0);
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver';"), "0");
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE client = 'dev.example.customsip';"), "1");
+  assert.equal(count(mac, "launchctl kickstart -k gui/70001/com.trycua.cua-driver"), 0);
+  assert.deepEqual(parseStatus(mac.helper(["status"]).stdout).mac?.requiredGrants, {
+    state: "missing",
+    missing: ["accessibility:com.trycua.driver"],
+  });
+
+  const noStatusLine = join(mac.root, "../bin/csrutil");
+  rmSync(noStatusLine, { force: true });
+  writeFileSync(noStatusLine, '#!/bin/sh\necho "unexpected output"\n', { mode: 0o755 });
+  assert.equal(fields(mac.helper(["status"]).stdout).get("sip"), "");
+  const badClaim = mac.helper(["claim", "1"], CLAIM("box_b"));
+  assert.equal(badClaim.status, 1);
+  assert.match(badClaim.stderr, /Could not read System Integrity Protection status/);
+});

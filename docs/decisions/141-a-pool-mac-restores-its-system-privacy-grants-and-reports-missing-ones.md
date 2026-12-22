@@ -91,18 +91,29 @@ transaction, restarts Cua Driver only when rows were put back, and every
    too.
 4. **Retries, crash safety and schemas.** Reads and writes set a SQLite busy
    timeout (5 s for snapshot and restore, 2 s for `status`), and every failed
-   schema read or write retries up to 3 times at both claim and reset. A schema
-   that was read and is not known skips at once without retrying. If a lock
-   outlasts the retries, the claim fails and undoes itself, or the reset fails
-   and keeps the snapshot. If another read error outlasts the retries, the
-   helper writes nothing and `status` reports unknown, as `box_grant` cannot
-   write to that database either. If the live database is known and readable
-   but the restore write still fails, the reset fails with a clear message and
-   keeps `tcc-snapshot.db` so the box's added grants do not pass to the next
-   box and a retry can complete. The snapshot is removed only after `COMMIT`
-   succeeds. A second run over an already-restored database changes nothing.
-   With SIP on, an unknown schema, or live columns that differ from the
-   snapshot's, the helper writes nothing.
+   SIP probe, snapshot read, live schema read (including Full Disk Access) or
+   write retries up to 3 times at both claim and reset. A schema that was read
+   and is not known skips at once without retrying.
+   - At claim: if a lock or snapshot write error, or an unsuccessful `csrutil`
+     probe, outlasts retries, the claim fails and undoes itself. If another
+     read error on the live database outlasts retries (such as Full Disk Access
+     gone or a disk I/O error), the box is lent with no snapshot and `status`
+     reports unknown, as `box_grant` cannot write to that database either.
+   - At reset: while the helper holds a snapshot for this generation (or an
+     old-format `tcc-before`) and SIP is off, any read or write failure that
+     outlasts retries (locked, disk I/O error, Full Disk Access gone, unreadable
+     snapshot or missing `sqlite3`) fails the reset, names the next step for a
+     person, and keeps the snapshot (or `tcc-before`) so the baseline is never
+     lost and box grants do not pass to the next box. A schema that was read
+     and is not known, or differs from the snapshot's, writes nothing and lets
+     the reset pass.
+   - A Mac with a custom SIP configuration (`status: unknown (Custom
+     Configuration)`) is treated as SIP on by `status` (`sip=1`), claim and
+     reset: nothing is written and only the four SIP-on grants are required.
+   - The commit SQL is published atomically via a temporary file and `mv`, and
+     the restore requires explicit proof that `COMMIT` ran before removing
+     `tcc-snapshot.db`. A second run over an already-restored database changes
+     nothing.
 5. **Cua Driver restart.** When and only when the restore has at least one row
    to put back, the helper persists `/var/db/bb-box/cua-restart` (with the
    held generation) inside the `BEGIN IMMEDIATE` transaction right before
