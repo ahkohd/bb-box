@@ -1983,6 +1983,93 @@ test("enrolment failure names all three routes for people and only the routes th
   assert.match(text(envUrlAcquired), /BB machine: enrolment failed: This BB has a machine access URL, and no bb account or BB Box tailnet\./);
 });
 
+test("enrolment failure reads BB 0.45 to 0.50 system.config shapes", async (t) => {
+  const { harness, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  world.bootstrapError = "Sign in to your bb account to use bb connect";
+
+  world.systemConfig = {
+    generalSettings: { defaultMachineAccess: "direct", machineServerUrl: "http://192.0.2.10:3000" },
+    serverAccess: {
+      defaultProviderId: "connect",
+      effectiveUrl: "http://192.0.2.10:3000",
+      urlSource: "setting",
+      providers: [
+        {
+          id: "connect",
+          displayName: "bb connect",
+          description: "Use a private getbb.app address.",
+          pluginId: "connect",
+          availability: { status: "setup-required", message: "Sign in to your bb account to use bb connect" },
+        },
+        {
+          id: "direct",
+          displayName: "Manual",
+          description: "Use your own domain or network address.",
+          pluginId: null,
+          availability: null,
+        },
+      ],
+    },
+  };
+  const directAcquired = await tool("box_acquire", { kind: "linux" });
+  assert.match(text(directAcquired), /BB machine: enrolment failed: This BB has a machine access URL, and no bb account or BB Box tailnet\./);
+
+  world.systemConfig = {
+    generalSettings: { defaultMachineAccess: null, machineServerUrl: null },
+    serverAccess: {
+      defaultProviderId: "connect",
+      effectiveUrl: null,
+      urlSource: null,
+      providers: [
+        {
+          id: "connect",
+          displayName: "bb connect",
+          description: "Use a private getbb.app address.",
+          pluginId: "connect",
+          availability: { status: "available", serverUrl: "https://example.getbb.app" },
+        },
+        {
+          id: "direct",
+          displayName: "Manual",
+          description: "Use your own domain or network address.",
+          pluginId: null,
+          availability: null,
+        },
+      ],
+    },
+  };
+  const connectAcquired = await tool("box_acquire", { kind: "linux" });
+  assert.match(text(connectAcquired), /BB machine: enrolment failed: This BB has a bb account, and no machine access URL or BB Box tailnet\./);
+
+  world.systemConfig = {
+    generalSettings: { defaultMachineAccess: "direct", machineServerUrl: null },
+    serverAccess: {
+      defaultProviderId: "direct",
+      effectiveUrl: null,
+      urlSource: null,
+      providers: [
+        {
+          id: "connect",
+          displayName: "bb connect",
+          description: "Use a private getbb.app address.",
+          pluginId: "connect",
+          availability: { status: "setup-required", message: "Sign in to your bb account to use bb connect" },
+        },
+        {
+          id: "direct",
+          displayName: "Manual",
+          description: "Use your own domain or network address.",
+          pluginId: null,
+          availability: null,
+        },
+      ],
+    },
+  };
+  const unsetDirectAcquired = await tool("box_acquire", { kind: "linux" });
+  assert.match(text(unsetDirectAcquired), /BB machine: enrolment failed: This BB has no bb account, no machine access URL and no BB Box tailnet\./);
+});
+
 const DNS_TIMEOUT = "curl: (28) Resolving timed out after 10001 milliseconds";
 const REFUSED = "curl: (7) Failed to connect to bb.example.com port 443 after 3 ms: Connection refused";
 
