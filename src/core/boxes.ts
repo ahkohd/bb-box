@@ -3880,6 +3880,7 @@ export class Boxes {
     const name = keepsName ? current.name : generateName(await this.#liveNames(taken), this.#random);
     const relabelOwed = this.#deps.backends.get(current.backend)?.relabel && current.guest ? { from: current.relabelOwed?.from ?? current.name } : (current.relabelOwed ?? null);
     const usersMachine = to !== OPERATOR && (current.threadId === OPERATOR || !!current.usersMachine);
+    await this.#deps.kv.delete(envFileKey(current.id));
     const written = await this.#write({ ...current, threadId: to, projectId, name, endToldAt: null, relabelOwed, usersMachine });
     await this.#deps.kv.set(indexKey(written.id), to);
     await this.#deps.kv.delete(recordKey(current.threadId, current.id));

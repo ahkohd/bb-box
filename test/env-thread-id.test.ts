@@ -269,3 +269,53 @@ test("a box_run whose env file write fails while the command exits 0 does not re
   await world.boxes.sweep();
   assert.deepEqual(accessCalls, []);
 });
+
+test("returning a borrowed machine between sweeps clears the stamp so the next sweep drops the borrower's BB_THREAD_ID", async () => {
+  const accessCalls: string[] = [];
+  const world = setupWorld(async (box) => {
+    accessCalls.push(box.id);
+    return null;
+  });
+  const userMachine = await settled(world.boxes, await world.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "work-1" }));
+  const home = join(world.root, "fake", userMachine.guest!.ref);
+  const envPath = join(home, ".config", "bb-box", "env");
+  const cleanEnv = { HOME: home, PATH: process.env.PATH ?? "/usr/bin:/bin" };
+
+  const hook = spawnSync("sh", ["-c", accessSetup("linux")], { cwd: home, encoding: "utf8", env: cleanEnv });
+  assert.equal(hook.status, 0, hook.stderr);
+
+  await world.boxes.sweep();
+  assert.deepEqual(world.errors, []);
+  assert.deepEqual(accessCalls, [userMachine.id]);
+
+  await world.boxes.transfer(OPERATOR, userMachine.name, CALLER);
+  const { result } = await world.boxes.run(CALLER, userMachine.name, "true");
+  assert.equal(result.exitCode, 0);
+  assert.match(readFileSync(envPath, "utf8"), new RegExp(`BB_THREAD_ID='${CALLER}'`));
+
+  const returned = await world.boxes.transfer(CALLER, userMachine.name, OPERATOR);
+  assert.equal(returned.box.name, "work-1");
+
+  const interactivePrintenv = () => {
+    const run = spawnSync("bash", ["-i", "-c", 'if out=$(printenv BB_THREAD_ID); then printf "SET:%s\\n" "$out"; else printf "UNSET\\n"; fi'], {
+      cwd: home,
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout.trim().split("\n").at(-1);
+  };
+
+  assert.equal(interactivePrintenv(), `SET:${CALLER}`);
+
+  accessCalls.length = 0;
+  await world.boxes.sweep();
+  assert.deepEqual(world.errors, []);
+  assert.deepEqual(accessCalls, [userMachine.id]);
+  assert.doesNotMatch(readFileSync(envPath, "utf8"), /BB_THREAD_ID/);
+  assert.equal(interactivePrintenv(), "UNSET");
+
+  accessCalls.length = 0;
+  await world.boxes.sweep();
+  assert.deepEqual(accessCalls, []);
+});
