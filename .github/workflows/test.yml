@@ -79,3 +79,99 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run check-links
+
+  macos-scripts:
+    runs-on: macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse macOS shell scripts
+        shell: /bin/sh {0}
+        run: |
+          set -eu
+          list=$(mktemp)
+          trap 'rm -f "$list"' EXIT
+          {
+            printf '%s\n' \
+              setup/ssh-pool/machine-mac.sh \
+              setup/ssh-pool/setup-mac.sh \
+              setup/monitor/build-sensors.sh \
+              src/device/bb-box-device.sh
+            find setup/ssh-pool -maxdepth 1 -type f -name 'mac-*.sh'
+            find setup/ssh-pool/mac-home -type f \( -name '*.zsh' -o -name '.zshenv' -o -name '.zshrc' \)
+            find setup/tart -type f \( -name '*.sh' -o -name '*.zsh' \)
+            find scripts/measure -maxdepth 1 -type f -name '*-mac.sh'
+          } | LC_ALL=C sort -u >"$list"
+          count=0
+          failed=0
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            if [ ! -f "$file" ]; then
+              printf 'Missing macOS script: %s\n' "$file" >&2
+              failed=$((failed + 1))
+              continue
+            fi
+            count=$((count + 1))
+            first=$(head -n 1 "$file")
+            case "$file" in
+              *.zsh | */.zshenv | */.zshrc)
+                parser="zsh -n"
+                ;;
+              *)
+                case "$first" in
+                  *zsh*) parser="zsh -n" ;;
+                  *bash*) parser="/bin/bash -n" ;;
+                  *) parser="/bin/sh -n" ;;
+                esac
+                ;;
+            esac
+            if ! $parser "$file"; then
+              printf 'Parse failed (%s): %s\n' "$parser" "$file" >&2
+              failed=$((failed + 1))
+            fi
+          done <"$list"
+          printf 'Parsed %d macOS scripts (%d failed).\n' "$count" "$failed"
+          if [ "$count" -eq 0 ]; then
+            printf 'No macOS scripts were found to parse.\n' >&2
+            exit 1
+          fi
+          [ "$failed" -eq 0 ]
+      - name: Run Mac helper status read-only
+        shell: /bin/sh {0}
+        run: |
+          set -eu
+          for cmd in "status" "status grants"; do
+            out=$(mktemp)
+            err=$(mktemp)
+            set +e
+            sudo /bin/sh setup/ssh-pool/machine-mac.sh $cmd >"$out" 2>"$err"
+            rc=$?
+            set -e
+            printf '=== machine-mac.sh %s (exit %d) ===\n' "$cmd" "$rc"
+            cat "$out"
+            if [ -s "$err" ]; then
+              printf -- '--- stderr ---\n' >&2
+              cat "$err" >&2
+            fi
+            if [ "$rc" -ne 0 ]; then
+              printf 'machine-mac.sh %s exited with %d\n' "$cmd" "$rc" >&2
+              rm -f "$out" "$err"
+              exit 1
+            fi
+            if ! grep -q '^sip=' "$out"; then
+              printf 'machine-mac.sh %s output lacked a sip= line\n' "$cmd" >&2
+              rm -f "$out" "$err"
+              exit 1
+            fi
+            if ! grep -q '^tcc_grants=' "$out"; then
+              printf 'machine-mac.sh %s output lacked a tcc_grants= line\n' "$cmd" >&2
+              rm -f "$out" "$err"
+              exit 1
+            fi
+            if grep -iE 'syntax error|unexpected|command not found|illegal option|unbound variable' "$err"; then
+              printf 'machine-mac.sh %s printed a shell error on stderr\n' "$cmd" >&2
+              rm -f "$out" "$err"
+              exit 1
+            fi
+            rm -f "$out" "$err"
+          done
