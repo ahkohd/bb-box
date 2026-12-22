@@ -60,7 +60,7 @@ export function codexSandboxFix(required: Pick<CodexSandboxRequiredResult, "time
 
 const UTF8_BOM = "\uFEFF";
 const REQUIRED_PROBE_TIMEOUT_MS = 30_000;
-const REQUIRED_DOCTOR_RESERVE_MS = 5_000;
+export const REQUIRED_DOCTOR_RESERVE_MS = 5_000;
 const REQUIRED_CLEANUP_RESERVE_MS = 2_500;
 const MIN_REQUIRED_PROBE_MS = 250;
 const REQUIRED_ATTEMPT_HEADROOM = 4.5;
@@ -474,6 +474,18 @@ function sliceRequiredTimeout(deadline: number, remainingImages: number, now: nu
   return Math.min(REQUIRED_PROBE_TIMEOUT_MS, share);
 }
 
+export function sandboxRequiredCleanupReserveMs(dockerCallMs: number): number {
+  const callMs = Math.max(0, dockerCallMs);
+  return Math.max(CLEANUP_RESERVE_MS, callMs * CLEANUP_DOCKER_CALLS + CLEANUP_MARGIN_MS);
+}
+
+export function sandboxRequiredReserveCapMs(imageCount: number, remainingMs: number, dockerCallMs: number): number {
+  const callMs = Math.max(0, dockerCallMs);
+  const cleanupReserveMs = sandboxRequiredCleanupReserveMs(callMs);
+  const minAttemptMs = imageCount * Math.max(MIN_REQUIRED_PROBE_MS, Math.ceil(callMs * REQUIRED_ATTEMPT_HEADROOM));
+  return Math.max(cleanupReserveMs, Math.max(0, remainingMs) - minAttemptMs);
+}
+
 export async function probeCodexSandboxRequired(
   cli: DockerCli,
   images: readonly string[],
@@ -484,12 +496,11 @@ export async function probeCodexSandboxRequired(
   const now = options.now ?? (() => Date.now());
   const schedule = options.schedule ?? unrefSchedule;
   const dockerCallMs = Math.max(0, options.dockerCallMs ?? 0);
-  const cleanupReserveMs = Math.max(CLEANUP_RESERVE_MS, dockerCallMs * CLEANUP_DOCKER_CALLS + CLEANUP_MARGIN_MS);
+  const cleanupReserveMs = sandboxRequiredCleanupReserveMs(dockerCallMs);
   const laterChecksReserveMs = Math.max(0, options.laterChecksReserveMs ?? 0);
   const desiredReserveMs = Math.max(REQUIRED_DOCTOR_RESERVE_MS, cleanupReserveMs + laterChecksReserveMs);
-  const minAttemptMs = images.length * Math.max(MIN_REQUIRED_PROBE_MS, Math.ceil(dockerCallMs * REQUIRED_ATTEMPT_HEADROOM));
   const remainingAtStartMs = Math.max(0, options.deadlineMs - now());
-  const maxReserveForAttemptMs = Math.max(cleanupReserveMs, remainingAtStartMs - minAttemptMs);
+  const maxReserveForAttemptMs = sandboxRequiredReserveCapMs(images.length, remainingAtStartMs, dockerCallMs);
   const requiredReserveMs = Math.min(desiredReserveMs, maxReserveForAttemptMs);
   const requiredCleanupReserveMs = Math.min(
     Math.max(REQUIRED_CLEANUP_RESERVE_MS, laterChecksReserveMs),

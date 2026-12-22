@@ -528,10 +528,10 @@ export class DockerSnapshotEngine {
     return result;
   }
 
-  async keptCount(signal?: AbortSignal): Promise<number> {
+  async keptCount(signal?: AbortSignal, timeoutMs?: number): Promise<number> {
     const output = await this.#cli.ok(
       ["image", "ls", "--quiet", "--filter", `reference=${KEPT_REPOSITORY}/${this.#context.installId}/*:*`],
-      { signal },
+      { signal, ...(timeoutMs !== undefined ? { timeoutMs } : {}) },
     );
     return new Set(output.trim().split(/\s+/).filter(Boolean).map((line) => line.split(":")[0]!)).size;
   }

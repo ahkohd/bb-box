@@ -1044,7 +1044,7 @@ test("boundedDoctor scales the required probe reserve from measured Docker laten
 });
 
 test("boundedDoctor marks later checks skipped with a reason before the outer timer fires on a very slow host", async () => {
-  const { fake, path } = setup();
+  const { fake, path } = setup({ gpus: ["nvidia.com/gpu=GPU-11111111-1111-1111-1111-111111111111"] });
   const clock = createTestClock();
   const deadline = clock.now() + 30_000;
   const roundTripMs = slowHostRoundTripMs(1_250);
@@ -2993,4 +2993,109 @@ test("AppArmor and LXCFS report that no box image is on the host before checking
     assert.match(lxcfs.detail, /Skipped until a box image is on the host/);
     assert.doesNotMatch(lxcfs.detail, /time limit/i);
   }
+});
+
+test("doctor fails a GPU backend with no CDI devices even when remaining time is below the GPU container budget", async () => {
+  const { fake, path } = setup({ gpus: [] });
+  const clock = createTestClock();
+  let stateLsSeen = false;
+  const { cli } = controlledDoctorCli(fake, {
+    advance: (ms) => clock.advance(ms),
+    stepMs: (args) => {
+      if (args[0] === "--version") return 50;
+      if (args[0] === "info") return 2_000;
+      if (args[0] === "container" && args[1] === "ls" && !stateLsSeen) {
+        stateLsSeen = true;
+        return 0;
+      }
+      if (args[0] === "container" && args[1] === "run") return 4_500;
+      if (args[0] === "run") return 4_500;
+      return 2_000;
+    },
+  });
+  const backend = new DockerBackend(
+    dockerConfig({ privileged: false, gpus: true, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, undefined, clock);
+  assert.equal(report.ok, false, JSON.stringify(report.checks));
+  assert.equal(report.checks.find((entry) => entry.id === CHECK)?.status, "ok");
+  const gpus = report.checks.find((entry) => entry.id === "docker.gpus");
+  assert.equal(gpus?.status, "fail", JSON.stringify(gpus));
+  assert.match(gpus.detail, /lists no NVIDIA card as a CDI device/);
+
+  const tightFake = setup({ gpus: [] }).fake;
+  const tightClock = createTestClock();
+  const tightDeadline = tightClock.now() + 30_000;
+  const { cli: tightCli } = controlledDoctorCli(tightFake, {
+    advance: (ms) => tightClock.advance(ms),
+    stepMs: (args) => {
+      if (args[0] === "image" && args[1] === "inspect") return 2_000;
+      if (args[0] === "network" && args[1] === "inspect") {
+        tightClock.advanceTo(tightDeadline - 4_450);
+        return 0;
+      }
+      return 50;
+    },
+  });
+  const tightBackend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, gpus: true }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: tightCli, readyTimeoutMs: 2_000, now: tightClock.now, schedule: tightClock.schedule },
+  );
+  const tightReport = await boundedDoctor((bounded, deadlineMs) => tightBackend.doctor(bounded, deadlineMs), 30_000, undefined, tightClock);
+  assert.equal(tightReport.ok, false, JSON.stringify(tightReport.checks));
+  const tightGpus = tightReport.checks.find((entry) => entry.id === "docker.gpus");
+  assert.equal(tightGpus?.status, "fail", JSON.stringify(tightGpus));
+  assert.match(tightGpus.detail, /lists no NVIDIA card as a CDI device/);
+});
+
+test("boundedDoctor skips keptCount when it cannot affect the sandbox reserve so healthy required probes keep their time", async () => {
+  const { fake, path } = setup();
+  const clock = createTestClock();
+  let stateLsSeen = false;
+  const probes: RecordedProbe[] = [];
+
+  class SlowHealthyProbeCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      const guarded = { ...runOptions, timeoutMs: Math.max(runOptions.timeoutMs ?? 0, TEST_PROCESS_GUARD_MS) };
+      if (args.includes("bbbox-codex-sandbox")) {
+        const mode = args.at(-1) ?? "";
+        const image = args[args.indexOf("-c") - 1] ?? "";
+        probes.push({ mode, image, timeoutMs: runOptions.timeoutMs });
+        if (runOptions.timeoutMs !== undefined && runOptions.timeoutMs < 4_600) {
+          clock.advance(runOptions.timeoutMs);
+          return { exitCode: null, stdout: "", stdoutTruncated: false, stderr: "", timedOut: true };
+        }
+        const result = await super.run(args, guarded);
+        clock.advance(4_600);
+        return result;
+      }
+      const result = await super.run(args, guarded);
+      if (args[0] === "--version") clock.advance(50);
+      else if (args[0] === "info") clock.advance(2_300);
+      else if (args[0] === "container" && args[1] === "ls" && !stateLsSeen) stateLsSeen = true;
+      else clock.advance(2_300);
+      return result;
+    }
+  }
+
+  const backend = new DockerBackend(
+    dockerConfig({ privileged: false, gpus: false, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: new SlowHealthyProbeCli(null, fake.binary), readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, undefined, clock);
+  assert.equal(report.ok, true, JSON.stringify(report.checks));
+  const check = report.checks.find((entry) => entry.id === CHECK);
+  assert.equal(check?.status, "ok", JSON.stringify(check));
+  const required = probes.filter((entry) => entry.mode === "box");
+  assert.equal(required.length, 3);
+  assert.equal(required[0]?.timeoutMs, 5_216);
+  for (const image of ["bbbox/linux:1", "bbbox/linux-desktop:1", "bbbox/linux-desktop-wayland:1"]) {
+    assert.match(check.detail, new RegExp(`${image.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: Network-isolated Bubblewrap: Ran with fresh procfs\\.`));
+  }
+  const keptQuery = fake.calls().find((args) => args[0] === "image" && args[1] === "ls" && args.some((arg) => arg.includes("bbbox-kept")));
+  assert.equal(keptQuery, undefined, "keptCount must not run when it cannot affect the sandbox reserve");
 });
