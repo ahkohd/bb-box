@@ -17,7 +17,6 @@ import type { ExperimentalHostRpcContext, ExperimentalHostWorkerLease } from "@g
 import { HOLDER_MARK, HOLDER_MARK_VALUE } from "../core/holder-mark.ts";
 import { killsOnlyOnceStarted } from "../transports/spawns.ts";
 
-/** How long one held process runs on its own before ending if nothing refreshes it. */
 export const HOLDER_TTL_SECONDS = 30 * 60;
 export const HOLDER_RENEW_AFTER_MS = 15 * 60_000;
 /** What the held process runs: it waits until HOLDER_TTL_SECONDS elapses. */
