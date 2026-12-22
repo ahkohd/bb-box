@@ -1097,6 +1097,20 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     logError,
     log: (message) => bb.log.info(message),
     bbUrl: () => bb.server.experimental_appUrl,
+    enrolmentRoutes: async () => {
+      const config = (await bb.sdk.system.config().catch(() => null)) as
+        | (AccessConfig & {
+            readonly generalSettings?: { readonly machineServerUrl?: string | null; readonly defaultMachineAccess?: string | null };
+          })
+        | null;
+      const bbConnect = config?.serverAccess?.providers.find((provider) => provider.id === "bb-connect");
+      const direct = config?.serverAccess?.providers.find((provider) => provider.id === "direct");
+      const bbAccount = bbConnect?.availability?.status === "available";
+      const machineAccessUrl =
+        Boolean(config?.generalSettings?.machineServerUrl?.trim()) ||
+        (config?.generalSettings?.defaultMachineAccess === "direct" && direct?.availability?.status === "available");
+      return { bbAccount, machineAccessUrl, tailnet: backends.tailnet() !== null };
+    },
     variablesWaitMs: options.variablesWaitMs,
     logonWaitMs: options.logonWaitMs,
     providerRetryMs: options.providerRetryMs,
@@ -1707,6 +1721,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
           .map((backend) => ({ id: backend.id, label: backend.label, onlyWhenNamed: backends.onlyWhenNamed(backend.id), name: providerName({ label: backends.driverLabel(backend.id), hosts: backend.hosts ?? [], id: backend.id }) })),
       ),
     kinds: async (audience = EVERYONE) => {
+      await backends.refreshAvailability();
       const config = await general();
       const offered = boxes.offers(audience);
       return kindViews(offered, config.sizes, await boxes.spareCounts(), config.spares, await boxes.typicalReady(), await boxes.spareReadyByBackend(), (id) => backends.driverLabel(id), await gpuRooms(offered), boxes.sharedHostsByKind(), config.gpuWhenNotAsked, (id) => backends.onlyWhenNamed(id));

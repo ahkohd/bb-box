@@ -193,6 +193,7 @@ async function start(
     hostCalls: [] as { method: string; hostId: string; input: unknown }[],
     /** Answers a call of BB Box's host entry, as its worker on the machine would. */
     hostEntry: null as ((method: string, hostId: string, input: unknown) => unknown) | null,
+    systemConfig: null as unknown,
   };
   const terminalStarted = new Map<string, () => boolean>();
   const terminal = (id: string) => {
@@ -262,6 +263,11 @@ async function start(
         },
       },
       system: {
+        config: async () =>
+          (world.systemConfig ?? {
+            generalSettings: {},
+            serverAccess: { defaultProviderId: "bb-connect", providers: [] },
+          }) as never,
         machineEnvironment: async () => {
           world.names.push("system");
           return { builtInGit: { status: world.git, statusMessage: "" }, variables: variables(world.machineVariables) };
@@ -1878,9 +1884,36 @@ test("a box BB could not add as a machine says why, after BB removes the machine
   world.hosts.delete(hostId);
   await app.enrolment.forgetHost(host.id);
 
-  const reason = `Enrolling box ${box.name} failed: Sign in to your bb account to use bb connect`;
-  assert.match(text(await acquired), /BB machine: enrolment failed: .*Sign in to your bb account to use bb connect/);
-  assert.deepEqual((await app.boxes.find(box.id))?.enrol, { state: "failed", hostId: null, error: reason });
+  const reason = `Enrolling box ${box.name} failed: Sign in to your bb account to use bb connect. A box can enrol through a bb account, a machine access URL, or BB Box's tailnet.`;
+  const agentReason = "This BB has no bb account, no machine access URL and no BB Box tailnet.";
+  assert.match(text(await acquired), new RegExp(`BB machine: enrolment failed: ${agentReason.replace(".", "\\.")}`));
+  assert.doesNotMatch(text(await acquired), /Sign in to your bb account/);
+  assert.deepEqual((await app.boxes.find(box.id))?.enrol, { state: "failed", hostId: null, error: reason, agentError: agentReason });
+});
+
+test("enrolment failure names all three routes for people and only the routes this BB has for agents", async (t) => {
+  const { harness, app, world, tool } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  world.bootstrapError = "Sign in to your bb account to use bb connect";
+  world.systemConfig = {
+    generalSettings: { defaultMachineAccess: "direct", machineServerUrl: "http://192.0.2.10:3000" },
+    serverAccess: {
+      defaultProviderId: "bb-connect",
+      providers: [
+        { id: "bb-connect", displayName: "bb connect", availability: { status: "setup-required", message: "Sign in to your bb account to use bb connect" } },
+        { id: "direct", displayName: "Manual", availability: { status: "available" } },
+      ],
+    },
+  };
+
+  const acquired = await tool("box_acquire", { kind: "linux" });
+  const box = (await app.boxes.list(THREAD))[0]!;
+  assert.match(box.enrol.error ?? "", /bb account/);
+  assert.match(box.enrol.error ?? "", /machine access URL/);
+  assert.match(box.enrol.error ?? "", /BB Box's tailnet/);
+  assert.match(text(acquired), /BB machine: enrolment failed: This BB has a machine access URL, and no bb account or BB Box tailnet\./);
+  const status = await tool("box_status", { box: box.name });
+  assert.match(text(status), /BB machine: enrolment failed: This BB has a machine access URL, and no bb account or BB Box tailnet\./);
 });
 
 const DNS_TIMEOUT = "curl: (28) Resolving timed out after 10001 milliseconds";

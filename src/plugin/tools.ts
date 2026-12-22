@@ -114,8 +114,18 @@ export function withoutStop(text: string): string {
 export function seenByAgent(box: BoxRecord): BoxRecord {
   const rawWaiting = box.agentWaitingOn !== undefined && box.agentWaitingOn !== null ? box.agentWaitingOn : box.waitingOn;
   const waitingOn = rawWaiting ? factsOnly(rawWaiting, "").replace(/:\s*\./g, ".") || null : rawWaiting;
+  const backendLabel = factsOnly(box.backendLabel, "").replace(/\.+$/, "").trim() || box.backend;
+  const enrol =
+    box.enrol.state === "failed"
+      ? {
+          ...box.enrol,
+          error: box.enrol.agentError ?? (box.enrol.error ? factsOnly(box.enrol.error, "Enrolment failed.") : null),
+        }
+      : box.enrol;
   return {
     ...box,
+    backendLabel,
+    enrol,
     error: errorForAgent(box),
     waitingOn,
     resize: box.resize?.error ? { ...box.resize, error: factsOnly(box.resize.error, "") || null } : box.resize,
@@ -1294,7 +1304,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
       try {
         const { owner, box: found } = await app.resolve(thread(threadId), ref, signal);
         const answer = await app.joinAgain(owner, found.id, { waitMs: TOOL_JOIN_WAIT_MS, ...(signal ? { signal } : {}) });
-        const said = joinAgainWords(answer, `box_status with box "${answer.box.name}"`);
+        const said = joinAgainWords({ ...answer, box: seenByAgent(answer.box) }, `box_status with box "${answer.box.name}"`);
         if (!said.failed) return said.text;
         return { content: [{ type: "text", text: `${said.text}${next(`${PRODUCT} tries again by itself when the failure can pass. box_enrol tries at once.`)}` }], isError: true };
       } catch (error) {

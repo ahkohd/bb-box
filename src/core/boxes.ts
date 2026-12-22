@@ -51,6 +51,7 @@ import {
   type KindCapabilities,
   type LeasedAddressNow,
   type MachineNature,
+  type MappedPresetSize,
   type NvidiaHost,
   type PowerState,
   type ReleaseHooks,
@@ -244,6 +245,7 @@ export interface BoxRecord {
    * whose guest says its size.
    */
   readonly size?: RecordedSize;
+  readonly requestedPreset?: MappedPresetSize["preset"];
   readonly nvidiaUserspace?: NvidiaUserspace | null;
   readonly userspaceRead?: UserspaceReading | null;
   readonly userspaceUpdate?: UserspaceUpdate | null;
@@ -271,7 +273,7 @@ export interface BoxRecord {
   readonly timings: Readonly<Record<string, number>>;
   readonly waitingOn?: string | null;
   readonly agentWaitingOn?: string | null;
-  readonly enrol: { readonly state: EnrolState; readonly hostId: string | null; readonly error: string | null };
+  readonly enrol: { readonly state: EnrolState; readonly hostId: string | null; readonly error: string | null; readonly agentError?: string | null };
   readonly joinTries?: JoinTries | null;
   readonly identityReset?: IdentityResetFound | null;
   readonly removedMachineToCheck?: MachineToCheck | null;
@@ -627,6 +629,7 @@ export interface BoxesDeps {
     active(): Backend[];
     kinds(): OfferedKind[];
     withheld?(kind: string, signal?: AbortSignal): Promise<readonly WithheldOffer[]>;
+    refreshAvailability?(signal?: AbortSignal): Promise<void>;
     offered?(backend: Backend): readonly BoxKind[];
     /** The driver's label for a backend ID, as settings names it ("Proxmox LXC"), for a provider's name (044). */
     driverLabel?(id: string): string;
@@ -1136,10 +1139,11 @@ function endsAtWords(box: Pick<BoxRecord, "backendLabel">, endsAt: number, why?:
 export function endingWords(box: Pick<BoxRecord, "name" | "kindLabel" | "backendLabel">, endsAt: number, now: number, why?: "limit" | "refused"): string {
   const minutes = Math.max(1, Math.round((endsAt - now) / 60_000));
   const at = new Date(endsAt).toISOString().slice(11, 16);
+  const label = factsOnly(box.backendLabel, "").replace(/\.+$/, "").trim() || "Its provider";
   const reason =
     why === "refused"
-      ? `${box.backendLabel} refused to extend it.`
-      : `${box.backendLabel} does not let a machine live longer, and ${PRODUCT} cannot extend it.`;
+      ? `${label} refused to extend it.`
+      : `${label} does not let a machine live longer, and ${PRODUCT} cannot extend it.`;
   return [
     `Box ${box.name} (${box.kindLabel}) ends at ${at} UTC, in ${minutes} minutes: ${reason}`,
     `Everything on it goes then, and work not pushed or copied out goes with it. box_copy copies files out of it, and box_acquire makes a new box.`,
@@ -1801,8 +1805,12 @@ export class Boxes {
     if (!this.#deps.backends.withheld) return [];
     const ask = (kind: string, signal: AbortSignal) => this.#withheldFor(kind, audience, signal);
     const offered = () => new Set(this.kinds(audience).map((kind) => kind.id));
-    const unoffered = Object.keys(KIND_INFO).filter((kind) => !offered().has(kind));
     const reading = AbortSignal.timeout(waitMs);
+    if (this.#deps.backends.refreshAvailability) {
+      const stillReading = new Promise<void>((resolve) => reading.addEventListener("abort", () => resolve(), { once: true }));
+      await Promise.race([this.#deps.backends.refreshAvailability(reading).catch(() => undefined), stillReading]);
+    }
+    const unoffered = Object.keys(KIND_INFO).filter((kind) => !offered().has(kind));
     const answers = await Promise.all(
       unoffered.map(async (kind): Promise<UnofferedKind | null> => {
         const stillReading = new Promise<null>((resolve) => reading.addEventListener("abort", () => resolve(null), { once: true }));
@@ -2062,11 +2070,19 @@ export class Boxes {
     let offered = this.#takingGpu(eligible, wanted, askedGpu, gpuAsked, forAgent, gpuFromSetting);
     const general = await this.#deps.general();
     const kindSizeConfig = kindSizes(wanted, general.sizes);
-    const askedLargest =
-      input.size?.preset?.trim().toLowerCase() === "largest" &&
-      input.size.cores === undefined &&
-      input.size.memoryGiB === undefined &&
-      input.size.diskGiB === undefined;
+    const rawPreset = input.size?.preset?.trim().toLowerCase();
+    const customSizeParts =
+      input.size?.cores !== undefined || input.size?.memoryGiB !== undefined || input.size?.diskGiB !== undefined;
+    const askedLargest = rawPreset === "largest" && !customSizeParts;
+    const requestedPreset: MappedPresetSize["preset"] | undefined = customSizeParts
+      ? undefined
+      : askedLargest
+        ? "largest"
+        : rawPreset === "small" || rawPreset === "medium" || rawPreset === "large"
+          ? rawPreset
+          : !rawPreset
+            ? kindSizeConfig.default
+            : undefined;
     const largestOffer = askedLargest
       ? offered.map((candidate) => candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.find((entry) => entry.preset === "largest")?.size ?? null).find((size) => size !== null) ?? null
       : null;
@@ -2146,8 +2162,22 @@ export class Boxes {
           const fallback = await claimSpare();
           if (fallback) return { box: fallback.box, claimed: fallback.from };
         }
+        const sizeFor = (candidate: OfferedKind): MachineSize => {
+          if (requestedPreset) {
+            const mapped = candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.find((entry) => entry.preset === requestedPreset)?.size;
+            if (mapped) return mapped;
+          }
+          return sized.size;
+        };
         const placedIn: Record<string, number> = slot ? { "shared-host": this.#now() - createdAt } : {};
-        const placeAmong = (among: readonly OfferedKind[]) => this.#place({ threadId: input.threadId, named, forAgent, gpuFor }, [...among], withDevice, withGpu(sized.size, askedGpu), features);
+        const placeAmong = (among: readonly OfferedKind[]) =>
+          this.#place(
+            { threadId: input.threadId, named, forAgent, gpuFor, sizeFor: (candidate) => withGpu(sizeFor(candidate), gpuFor(candidate.kind)) },
+            [...among],
+            withDevice,
+            withGpu(sized.size, askedGpu),
+            features,
+          );
         const placed = slot
           ? { chosen: slot.chosen }
           : await this.#placeReservedFirst(first, fallback, placeAmong, claimSpare).catch((error: unknown) => {
@@ -2172,7 +2202,8 @@ export class Boxes {
           backendLabel: chosen.backend.label,
           nature: chosen.backend.nature,
           role,
-          size: withGpu(sized.size, gpuFor(chosen.kind)),
+          size: withGpu(sizeFor(chosen), gpuFor(chosen.kind)),
+          ...(requestedPreset ? { requestedPreset } : {}),
           guest: slot?.guest ?? null,
           state: "acquiring",
           error: null,
@@ -2581,7 +2612,18 @@ export class Boxes {
     const at = this.#now();
     const updated = await this.update(box, (current) =>
       current.enrol.hostId === machine || (current.enrol.hostId === null && !current.removedMachineToCheck)
-        ? { enrol: current.enrol.hostId === machine ? { state: current.enrol.state === "failed" ? "failed" : "off", hostId: null, error: current.enrol.state === "failed" ? current.enrol.error : null } : current.enrol, removedMachineToCheck: { machine, at, why } }
+        ? {
+            enrol:
+              current.enrol.hostId === machine
+                ? {
+                    state: current.enrol.state === "failed" ? "failed" : "off",
+                    hostId: null,
+                    error: current.enrol.state === "failed" ? current.enrol.error : null,
+                    ...(current.enrol.state === "failed" && current.enrol.agentError !== undefined ? { agentError: current.enrol.agentError } : {}),
+                  }
+                : current.enrol,
+            removedMachineToCheck: { machine, at, why },
+          }
         : {},
     );
     if (updated?.removedMachineToCheck?.at === at) this.#deps.log?.(`BB no longer has machine ${machine} of box ${updated.name}, and bb-box could not read whether the box's identity reset (${why}), so it keeps the box and reads again at each sweep.`);
@@ -3156,7 +3198,7 @@ export class Boxes {
    * other providers (044).
    */
   async #place(
-    input: { threadId: string; named: Named | null; forAgent?: boolean; gpuFor?: (kind: BoxKind) => GpuPart },
+    input: { threadId: string; named: Named | null; forAgent?: boolean; gpuFor?: (kind: BoxKind) => GpuPart; sizeFor?: (candidate: OfferedKind) => BoxSize },
     offered: OfferedKind[],
     everywhere: OfferedKind[],
     size: BoxSize,
@@ -3164,7 +3206,11 @@ export class Boxes {
   ): Promise<OfferedKind> {
     const forAgent = input.forAgent ?? false;
     const gpuFor = input.gpuFor ?? (() => size.gpu);
-    const choose = () => (input.threadId === SPARES ? this.#choose(offered, size, features, forAgent, gpuFor, input.threadId) : this.#chooseFreeing(offered, size, features, forAgent, gpuFor, input.threadId));
+    const sizeFor = input.sizeFor ?? ((candidate: OfferedKind) => ({ ...size, gpu: gpuFor(candidate.kind) }));
+    const choose = () =>
+      input.threadId === SPARES
+        ? this.#choose(offered, size, features, forAgent, gpuFor, input.threadId, sizeFor)
+        : this.#chooseFreeing(offered, size, features, forAgent, gpuFor, input.threadId, sizeFor);
     if (!input.named) return choose();
     let reasons: string[];
     if (offered.length) {
@@ -3186,18 +3232,27 @@ export class Boxes {
   }
 
   /** The first backend with room for a box of the kind and size, and still the features asked for, or the reasons none has. */
-  async #choose(offered: OfferedKind[], size: BoxSize, features: readonly string[], forAgent = false, gpuFor: (kind: BoxKind) => GpuPart = () => size.gpu, threadId: string | null = null): Promise<OfferedKind> {
+  async #choose(
+    offered: OfferedKind[],
+    size: BoxSize,
+    features: readonly string[],
+    forAgent = false,
+    gpuFor: (kind: BoxKind) => GpuPart = () => size.gpu,
+    threadId: string | null = null,
+    sizeFor: (candidate: OfferedKind) => BoxSize = (candidate) => ({ ...size, gpu: gpuFor(candidate.kind) }),
+  ): Promise<OfferedKind> {
     const reasons: string[] = [];
     const full: string[] = [];
     let lacking = 0;
     let tooLarge = 0;
     for (const candidate of offered) {
       const pending = await this.#pending(candidate.backend.id);
+      const candidateSize = sizeFor(candidate);
       try {
-        const capacity = await candidate.backend.capacity(candidate.kind.id, { ...size, gpu: gpuFor(candidate.kind) }, pending, undefined, threadId === null ? undefined : { threadId });
+        const capacity = await candidate.backend.capacity(candidate.kind.id, candidateSize, pending, undefined, threadId === null ? undefined : { threadId });
         if (!capacity.ok) {
           const said = (forAgent ? capacity.agentMessage : null) ?? capacity.message ?? `${candidate.backend.label} has no room.`;
-          const fits = forAgent ? memoryFitsWords(capacity, "The box", size.memoryMiB) : null;
+          const fits = forAgent ? memoryFitsWords(capacity, "The box", candidateSize.memoryMiB) : null;
           reasons.push(fits ? `${said} ${fits}` : said);
           if (capacity.largestItHolds) tooLarge++;
           else full.push(candidate.backend.id);
@@ -3227,16 +3282,24 @@ export class Boxes {
    * backend that had none gives its room back and the choice is made once
    * more: on a Mac a spare holds one of its two VM slots (#120).
    */
-  async #chooseFreeing(offered: OfferedKind[], size: BoxSize, features: readonly string[], forAgent = false, gpuFor: (kind: BoxKind) => GpuPart = () => size.gpu, threadId: string | null = null): Promise<OfferedKind> {
+  async #chooseFreeing(
+    offered: OfferedKind[],
+    size: BoxSize,
+    features: readonly string[],
+    forAgent = false,
+    gpuFor: (kind: BoxKind) => GpuPart = () => size.gpu,
+    threadId: string | null = null,
+    sizeFor: (candidate: OfferedKind) => BoxSize = (candidate) => ({ ...size, gpu: gpuFor(candidate.kind) }),
+  ): Promise<OfferedKind> {
     try {
-      return await this.#choose(offered, size, features, forAgent, gpuFor, threadId);
+      return await this.#choose(offered, size, features, forAgent, gpuFor, threadId, sizeFor);
     } catch (error) {
       if (!(error instanceof Unplaced)) throw error;
       const spares = (await this.list(SPARES)).filter((spare) => spare.state !== "releasing" && !this.#holdsNothing(spare));
       const spare = error.full.map((backend) => spares.find((spare) => spare.backend === backend)).find((spare) => !!spare);
       if (!spare) throw error;
       if (await this.#release(spare, `a thread's ${offered[0]!.kind.id} box needs its room`)) throw error;
-      return this.#choose(offered, size, features, forAgent, gpuFor, threadId);
+      return this.#choose(offered, size, features, forAgent, gpuFor, threadId, sizeFor);
     }
   }
 
@@ -3468,14 +3531,23 @@ export class Boxes {
     };
     let guest: Guest;
     const isLargest =
-      box.size !== null &&
-      box.guest === null &&
-      backend.presetSizes?.(box.kind, kindSizes(box.kind, (await this.#deps.general()).sizes))?.some(
-        (entry) => entry.preset === "largest" && entry.size.cores === box.size!.cores && entry.size.memoryMiB === box.size!.memoryMiB && entry.size.diskGiB === box.size!.diskGiB,
-      ) === true;
+      box.requestedPreset === "largest" ||
+      (box.requestedPreset === undefined &&
+        box.size !== null &&
+        box.guest === null &&
+        backend.presetSizes?.(box.kind, kindSizes(box.kind, (await this.#deps.general()).sizes))?.some(
+          (entry) => entry.preset === "largest" && entry.size.cores === box.size!.cores && entry.size.memoryMiB === box.size!.memoryMiB && entry.size.diskGiB === box.size!.diskGiB,
+        ) === true);
     try {
-      const projectName = box.projectId ? ((await this.#deps.projectName?.(box.projectId).catch(() => null)) ?? null) : null;
-      guest = box.fork ? await this.#forkGuest(box, backend, hooks, timings, signal) : await backend.acquire(identity(box, await this.#size(box), projectName, isLargest), box.guest, hooks, signal);
+      if (box.fork) {
+        guest = await this.#forkGuest(box, backend, hooks, timings, signal);
+      } else {
+        const projectName =
+          backend.needsProjectName && box.projectId
+            ? ((await this.#deps.projectName?.(box.projectId).catch(() => null)) ?? null)
+            : null;
+        guest = await backend.acquire(identity(box, await this.#size(box), projectName, isLargest), box.guest, hooks, signal);
+      }
     } catch (error) {
       if (box.fork) {
         if (!this.#disposed) await this.#forkFailed(box, backend, error, timings);
@@ -4904,7 +4976,12 @@ export class Boxes {
   async refresh(threadId: string, ref: string, signal?: AbortSignal): Promise<BoxRecord> {
     const box = await this.get(threadId, ref);
     if (this.#work.has(box.id)) return box;
-    if (this.#deps.reach?.notAnswering(box.id)) {
+    const leaseEnded =
+      box.state === "ready" &&
+      box.guest?.endsAt !== undefined &&
+      box.guest.endsWhy !== undefined &&
+      box.guest.endsAt <= this.#now();
+    if (!leaseEnded && this.#deps.reach?.notAnswering(box.id)) {
       const last = this.#powerCheckedAt.get(box.id);
       if (last !== undefined && this.#now() - last < POWER_CHECK_GAP_MS) return box;
       this.#powerCheckedAt.set(box.id, this.#now());
@@ -4951,16 +5028,20 @@ export class Boxes {
       const current = await this.#read(box.threadId, box.id);
       if (current && Object.keys(observed(current, power, moving, backend.goneReason)).length) power = await read();
     }
-    const guestDetails =
-      power !== null && backend.guestDetails
-        ? await backend.guestDetails(box.guest, options.signal).catch(() => null)
-        : null;
+    const guestDetails = backend.guestDetails
+      ? await backend.guestDetails(box.guest, options.signal).catch(() => null)
+      : null;
+    if (options.power !== undefined && power !== null && guestDetails?.endedReason) {
+      const current = await this.#read(box.threadId, box.id);
+      if (current && current.state !== "gone") power = await read();
+    }
+    const goneReason = guestDetails?.endedReason ?? backend.goneReason;
     let unrequested = false;
     let startedOutside = false;
     let cut = null as CutShort | null;
     const updated = await this.update(box, (current) => {
       if (current.restoring || (idle && this.#work.has(current.id))) return {};
-      const change = observed(current, power, moving, backend.goneReason);
+      const change = observed(current, power, moving, goneReason);
       const cutShort = idle && change.state ? cutShortOf(current) : null;
       if (cutShort && change.state && cutShort.waitsOn.includes(change.state) && this.#askedLately(current, cutShort.asked)) return {};
       // A ready box stops through stop(), which moves it to stopping first: one that did not was not asked (#406).
@@ -4968,7 +5049,7 @@ export class Boxes {
       startedOutside = current.state === "stopped" && change.state === "ready";
       cut = cutShort;
       const detailsPatch =
-        guestDetails && current.guest && change.state !== "gone"
+        guestDetails && current.guest && (change.state !== "gone" || guestDetails.endedReason !== undefined)
           ? refreshedGuestPatch(current.guest, guestDetails)
           : {};
       return { ...change, ...detailsPatch };
@@ -5609,7 +5690,7 @@ export class Boxes {
 
   async noteGuestEnding(threadId: string, boxId: string, endsAt: number, why?: "limit" | "refused"): Promise<void> {
     const tell = this.#deps.tell;
-    const found = await this.#read(threadId, boxId);
+    const found = (await this.find(boxId)) ?? (await this.#read(threadId, boxId));
     if (!found || !found.guest || !ownedByThread(found.threadId)) return;
     if (found.state !== "ready" && found.state !== "stopped") return;
     const backend = this.#deps.backends.get(found.backend);
