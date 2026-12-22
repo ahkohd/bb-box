@@ -348,6 +348,67 @@ test("changing GH_TOKEN and GIT_AUTHOR_NAME values reaches a shell that only sou
   assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "third|third");
 });
 
+test("when one name is removed while another changes, sweep rewrites the env file and renews the holder so the changed name comes out new even while a worker still holds first for both", async (t) => {
+  const daemon = await fakeDaemon([{ GH_TOKEN: "first", GIT_AUTHOR_NAME: "first" }]);
+  t.after(daemon.stop);
+  let liveValues: Record<string, string> = { GH_TOKEN: "first", GIT_AUTHOR_NAME: "first" };
+  let heldFingerprint = "";
+  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent, {
+    onAccessCall: async ({ names }) => {
+      const picked = Object.fromEntries(
+        [...names]
+          .sort()
+          .filter((name) => name in liveValues)
+          .map((name) => [name, liveValues[name]!]),
+      );
+      const next = JSON.stringify(picked);
+      if (next === heldFingerprint) return;
+      heldFingerprint = next;
+      const started = daemon.start(picked);
+      await waitUntil("renewed holder", async () => started());
+    },
+  });
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "overridden";
+  state.machineVariables = ["GH_TOKEN", "GIT_AUTHOR_NAME"];
+
+  const box = await acquire();
+  await app.boxes.sweep();
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "first|first");
+
+  liveValues = { GH_TOKEN: "second" };
+  state.systemGit = "overridden";
+  state.machineVariables = ["GH_TOKEN"];
+
+  state.commandRuns.length = 0;
+  state.hostCalls.length = 0;
+  await app.boxes.sweep();
+  assert.equal(state.commandRuns.length, 1, "sweep rewrites env file when one name is removed");
+  assert.equal(state.hostCalls.length, 1, "sweep renews the holder for the remaining changed name");
+  assert.doesNotMatch(readFileSync(envFilePath(box.guest!.ref), "utf8"), /GIT_AUTHOR_NAME/);
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "second|not set");
+  assert.equal(await runInBox(box.name, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "second|not set");
+
+  liveValues = { GH_TOKEN: "second", GIT_AUTHOR_NAME: "second" };
+  state.machineVariables = ["GH_TOKEN", "GIT_AUTHOR_NAME"];
+  await app.boxes.sweep();
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "second|second");
+
+  liveValues = { GIT_AUTHOR_NAME: "third" };
+  state.systemGit = "not logged in";
+  state.machineVariables = ["GIT_AUTHOR_NAME"];
+
+  state.commandRuns.length = 0;
+  state.hostCalls.length = 0;
+  await app.boxes.sweep();
+  assert.equal(state.commandRuns.length, 1, "sweep rewrites env file when GH_TOKEN is removed");
+  assert.equal(state.hostCalls.length, 1, "sweep renews the holder for GIT_AUTHOR_NAME");
+  assert.doesNotMatch(readFileSync(envFilePath(box.guest!.ref), "utf8"), /GH_TOKEN/);
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "not set|third");
+  assert.equal(await runInBox(box.name, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "not set|third");
+});
+
 test("when BB fails to answer, the env file keeps GH_TOKEN and sweep does not rewrite, call the box, or start holders; unchanged sweeps do not rewrite", async (t) => {
   const daemon = await fakeDaemon([{ GH_TOKEN: "kept-token", MACHINE_VAR: "m-one" }]);
   t.after(daemon.stop);
