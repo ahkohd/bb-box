@@ -8,7 +8,7 @@ import { DESKTOP_EXITS, desktopScript, powershellCommand } from "../transports/p
 import { LOADS_ENV } from "../transports/process.ts";
 import type { GuestOs } from "../transports/types.ts";
 import { AWK_DAEMON_MATCHER } from "./daemon-match.ts";
-import { HOLDER_MARK, HOLDER_MARK_VALUE } from "./holder-mark.ts";
+import { ACCESS_LOADED_VAR, HOLDER_MARK, HOLDER_MARK_VALUE } from "./holder-mark.ts";
 import { WINDOWS_ACCESS_SETUP, windowsAccessCheck, windowsAccessLoader } from "./windows-access.ts";
 
 export { DESKTOP_EXITS };
@@ -455,45 +455,74 @@ function linuxPatternLines(names: readonly string[], groups: readonly (readonly 
   return lines.join("\n      ");
 }
 
+function posixClearAccessLoaded(): string {
+  return String.raw`if [ -n "${"$"}{${ACCESS_LOADED_VAR}:-}" ]; then
+  _bb_rest="${"$"}{${ACCESS_LOADED_VAR}} "
+  while [ -n "$_bb_rest" ]; do
+    _bb_name="${"$"}{_bb_rest%% *}"
+    _bb_rest="${"$"}{_bb_rest#* }"
+    case "$_bb_name" in
+      "" | *[!A-Za-z0-9_]* | [0-9]*) ;;
+      *) unset "$_bb_name" ;;
+    esac
+  done
+  unset _bb_rest _bb_name ${ACCESS_LOADED_VAR}
+fi
+`;
+}
+
 /**
  * Sets the named variables from the newest marked access holder below
  * `parent`, or from the newest worker with the most of them when no holder
- * is running, afresh each time the env file is sourced. Values never reach
+ * is running, afresh each time the env file is sourced. Rescans once before
+ * falling back so a renewal does not slip through, and clears names an
+ * earlier load exported when they are no longer present. Values never reach
  * the disk. Needs GNU grep and sed.
  */
 function accessLoader(access: Access): string {
   const names = accessNames(access);
   const groups = accessGroups(access);
-  if (!names.length && !groups.length) return "";
+  const clearLoaded = posixClearAccessLoaded();
+  if (!names.length && !groups.length) return clearLoaded;
   const patLines = linuxPatternLines(names, groups);
   const holderPattern = sh(`^${HOLDER_MARK}=${HOLDER_MARK_VALUE}$`);
+  const formatLine = String.raw`LC_ALL=C sed -z "s/'/'\\\\''/g; s/^\\([A-Za-z_][A-Za-z0-9_]*\\)=\\(.*\\)/export \\1='\\2'; _bb_l=\"\${_bb_l:+\$_bb_l }\\1\"/" | tr '\0' '\n'`;
   return String.raw`bb_box_access() (
   PATH="${"$"}{PATH:+${"$"}PATH:}/usr/bin:/bin"
-  pids=$(ps -ww -u "$(id -u)" -o pid= -o ppid= -o etimes= -o args= 2>/dev/null |
-    LC_ALL=C awk -v parent=${sh(access.parent)} '
-      ${AWK_DAEMON_MATCHER}
-      BEGIN { bb_init_daemon_matcher() }
-      {
-        up[$1] = $2; age[$1] = $3
-        if (index($0, parent) && bb_is_daemon(4, parent)) daemon[$1] = 1
-      }
-      END { for (pid in up) for (a = up[pid]; a in up; a = up[a]) if (a in daemon) { print age[pid], pid; break } }' |
-    sort -k1,1n -k2,2nr)
-  while read -r _ pid; do
-    [ -n "$pid" ] || continue
-    e="/proc/$pid/environ"
-    if grep -qz ${holderPattern} "$e" 2>/dev/null; then
-      ${patLines}
-      if [ -n "$pat" ]; then
-        found=$(grep -zE "^($pat)=" "$e" 2>/dev/null |
-          sed -z "s/'/'\\\\''/g; s/=/='/; s/^/export /; s/\$/'/" | tr '\0' '\n')
-        if [ -n "$found" ]; then printf '%s\n' "$found"; exit 0; fi
+  bb_pids() {
+    ps -ww -u "$(id -u)" -o pid= -o ppid= -o etimes= -o args= 2>/dev/null |
+      LC_ALL=C awk -v parent=${sh(access.parent)} '
+        ${AWK_DAEMON_MATCHER}
+        BEGIN { bb_init_daemon_matcher() }
+        {
+          up[$1] = $2; age[$1] = $3
+          if (index($0, parent) && bb_is_daemon(4, parent)) daemon[$1] = 1
+        }
+        END { for (pid in up) for (a = up[pid]; a in up; a = up[a]) if (a in daemon) { print age[pid], pid; break } }' |
+      sort -k1,1n -k2,2nr
+  }
+  bb_holder() {
+    while read -r _ pid; do
+      [ -n "$pid" ] || continue
+      e="/proc/$pid/environ"
+      if grep -qz ${holderPattern} "$e" 2>/dev/null; then
+        ${patLines}
+        if [ -n "$pat" ]; then
+          found=$(grep -zE "^($pat)=" "$e" 2>/dev/null |
+            ${formatLine})
+          if [ -n "$found" ]; then printf '%s\n' "$found"; return 0; fi
+        fi
+        if grep -qz ${holderPattern} "$e" 2>/dev/null; then return 0; fi
       fi
-      if grep -qz ${holderPattern} "$e" 2>/dev/null; then exit 0; fi
-    fi
-  done <<BB_BOX_PIDS
-$pids
+    done <<BB_BOX_PIDS
+$1
 BB_BOX_PIDS
+    return 1
+  }
+  pids=$(bb_pids)
+  if bb_holder "$pids"; then exit 0; fi
+  pids=$(bb_pids)
+  if bb_holder "$pids"; then exit 0; fi
   best= most=0
   while read -r _ pid; do
     [ -n "$pid" ] || continue
@@ -503,14 +532,18 @@ BB_BOX_PIDS
     count=$(grep -zcE "^($pat)=" "$e" 2>/dev/null) || continue
     [ "$count" -gt "$most" ] || continue
     found=$(grep -zE "^($pat)=" "$e" 2>/dev/null |
-      sed -z "s/'/'\\\\''/g; s/=/='/; s/^/export /; s/\$/'/" | tr '\0' '\n')
+      ${formatLine})
     if [ -n "$found" ]; then best=$found most=$count; fi
   done <<BB_BOX_PIDS
 $pids
 BB_BOX_PIDS
-  [ -n "$best" ] && printf '%s\n' "$best"
+  if [ -n "$best" ]; then printf '%s\n' "$best"; fi
 )
-eval "$(bb_box_access)"
+_bb_out=$(bb_box_access)
+${clearLoaded}_bb_l=
+eval "$_bb_out"
+if [ -n "$_bb_l" ]; then export ${ACCESS_LOADED_VAR}="$_bb_l"; fi
+unset _bb_l _bb_out
 unset -f bb_box_access
 `;
 }
@@ -526,92 +559,106 @@ unset -f bb_box_access
 function macAccessLoader(access: Access): string {
   const names = accessNames(access);
   const groups = accessGroups(access);
-  if (!names.length && !groups.length) return "";
+  const clearLoaded = posixClearAccessLoaded();
+  if (!names.length && !groups.length) return clearLoaded;
   const encodedGroups = groups.map((group) => group.join(",")).join(" ");
   return String.raw`bb_box_access() (
   PATH="${"$"}{PATH:+${"$"}PATH:}/usr/bin:/bin"
-  LC_ALL=en_US.UTF-8 ps -ww -U "$(id -u)" -o pid= -o ppid= -o etime= -o command= 2>/dev/null |
-    LC_ALL=C awk -v parent=${sh(access.parent)} -v names=${sh(names.join(" "))} -v groups=${sh(encodedGroups)} -v marker=${sh(HOLDER_MARK)} -v marker_val=${sh(HOLDER_MARK_VALUE)} '
-      ${AWK_DAEMON_MATCHER}
-      function secs(t, p, n) { n = split(t, p, /[-:]/); return p[n] + 60 * p[n - 1] + 3600 * p[n - 2] + 86400 * p[n - 3] }
-      function decode(s, out, c) {
-        while (match(s, /\\[0-3][0-7][0-7]/)) {
-          c = substr(s, RSTART + 1, 3)
-          out = out substr(s, 1, RSTART - 1) sprintf("%c", substr(c, 1, 1) * 64 + substr(c, 2, 1) * 8 + substr(c, 3, 1))
-          s = substr(s, RSTART + RLENGTH)
-        }
-        return out s
-      }
-      function quote(s, out, i) {
-        while ((i = index(s, q))) { out = out substr(s, 1, i - 1) q "\\" q q; s = substr(s, i + 1) }
-        return q out s q
-      }
-      BEGIN {
-        bb_init_daemon_matcher(); q = "\047"
-        n = split(names, list, " ")
-        for (i = 1; i <= n; i++) { wanted[list[i]] = 1; all[++an] = list[i]; in_all[list[i]] = 1 }
-        gn = split(groups, glist, " ")
-        for (g = 1; g <= gn; g++) {
-          gsize[g] = split(glist[g], gm, ",")
-          for (j = 1; j <= gsize[g]; j++) {
-            gmem[g, j] = gm[j]; wanted[gm[j]] = 1
-            if (!(gm[j] in in_all)) { all[++an] = gm[j]; in_all[gm[j]] = 1 }
+  bb_scan() {
+    LC_ALL=en_US.UTF-8 ps -ww -U "$(id -u)" -o pid= -o ppid= -o etime= -o command= 2>/dev/null |
+      LC_ALL=C awk -v fallback="$1" -v parent=${sh(access.parent)} -v names=${sh(names.join(" "))} -v groups=${sh(encodedGroups)} -v marker=${sh(HOLDER_MARK)} -v marker_val=${sh(HOLDER_MARK_VALUE)} -v mark_var=${sh(ACCESS_LOADED_VAR)} '
+        ${AWK_DAEMON_MATCHER}
+        function secs(t, p, n) { n = split(t, p, /[-:]/); return p[n] + 60 * p[n - 1] + 3600 * p[n - 2] + 86400 * p[n - 3] }
+        function decode(s, out, c) {
+          while (match(s, /\\[0-3][0-7][0-7]/)) {
+            c = substr(s, RSTART + 1, 3)
+            out = out substr(s, 1, RSTART - 1) sprintf("%c", substr(c, 1, 1) * 64 + substr(c, 2, 1) * 8 + substr(c, 3, 1))
+            s = substr(s, RSTART + RLENGTH)
           }
+          return out s
         }
-      }
-      $1 ~ /^[0-9]+$/ {
-        up[$1] = $2; age[$1] = secs($3)
-        if (index($0, parent) && bb_is_daemon(4, parent)) daemon[$1] = 1
-        line = $0; sub(/^ *[0-9]+ +[0-9]+ +[^ ]+ +/, "", line); args[$1] = line
-      }
-      END {
-        for (pid in up) for (a = up[pid]; a in up; a = up[a]) if (a in daemon) { pids = pids (pids == "" ? "" : ",") pid; break }
-        if (pids == "") exit
-        ps = "LC_ALL=en_US.UTF-8 ps -E -ww -o pid= -o command= -p " pids " 2>/dev/null"
-        while ((ps | getline line) > 0) {
-          pid = line; sub(/^ */, "", pid); sub(/ .*/, "", pid); sub(/^ *[0-9]+ +/, "", line)
-          if (!(pid in args) || substr(line, 1, length(args[pid]) + 1) != args[pid] " ") continue
-          seen[pid] = 1
-          rest = substr(line, length(args[pid]) + 1); name = ""
-          for (;;) {
-            value = rest; next_name = ""
-            if (match(rest, / [A-Za-z_][A-Za-z0-9_]*=/)) {
-              value = substr(rest, 1, RSTART - 1); next_name = substr(rest, RSTART + 1, RLENGTH - 2)
-              rest = substr(rest, RSTART + RLENGTH)
-            }
-            if (name == marker && value == marker_val) holder[pid] = 1
-            if ((name in wanted) && !((pid, name) in got)) got[pid, name] = value
-            if (next_name == "") break
-            name = next_name
-          }
+        function quote(s, out, i) {
+          while ((i = index(s, q))) { out = out substr(s, 1, i - 1) q "\\" q q; s = substr(s, i + 1) }
+          return q out s q
         }
-        close(ps)
-        for (pid in holder)
-          if (best_holder == "" || age[pid] < age[best_holder] || (age[pid] == age[best_holder] && pid + 0 > best_holder + 0)) best_holder = pid
-        if (best_holder != "") {
-          best = best_holder
-          for (i = 1; i <= n; i++) if ((best, list[i]) in got) active[best, list[i]] = 1
+        BEGIN {
+          bb_init_daemon_matcher(); q = "\047"
+          n = split(names, list, " ")
+          for (i = 1; i <= n; i++) { wanted[list[i]] = 1; all[++an] = list[i]; in_all[list[i]] = 1 }
+          gn = split(groups, glist, " ")
           for (g = 1; g <= gn; g++) {
-            ok = 1
-            for (j = 1; j <= gsize[g]; j++) if (!((best, gmem[g, j]) in got) || got[best, gmem[g, j]] == "") { ok = 0; break }
-            if (ok) for (j = 1; j <= gsize[g]; j++) active[best, gmem[g, j]] = 1
+            gsize[g] = split(glist[g], gm, ",")
+            for (j = 1; j <= gsize[g]; j++) {
+              gmem[g, j] = gm[j]; wanted[gm[j]] = 1
+              if (!(gm[j] in in_all)) { all[++an] = gm[j]; in_all[gm[j]] = 1 }
+            }
           }
-        } else {
-          for (pid in seen) {
-            c = 0
-            for (i = 1; i <= n; i++) if ((pid, list[i]) in got) { active[pid, list[i]] = 1; c++ }
+        }
+        $1 ~ /^[0-9]+$/ {
+          up[$1] = $2; age[$1] = secs($3)
+          if (index($0, parent) && bb_is_daemon(4, parent)) daemon[$1] = 1
+          line = $0; sub(/^ *[0-9]+ +[0-9]+ +[^ ]+ +/, "", line); args[$1] = line
+        }
+        END {
+          for (pid in up) for (a = up[pid]; a in up; a = up[a]) if (a in daemon) { pids = pids (pids == "" ? "" : ",") pid; break }
+          if (pids == "") exit (fallback ? 0 : 1)
+          ps = "LC_ALL=en_US.UTF-8 ps -E -ww -o pid= -o command= -p " pids " 2>/dev/null"
+          while ((ps | getline line) > 0) {
+            pid = line; sub(/^ */, "", pid); sub(/ .*/, "", pid); sub(/^ *[0-9]+ +/, "", line)
+            if (!(pid in args) || substr(line, 1, length(args[pid]) + 1) != args[pid] " ") continue
+            seen[pid] = 1
+            rest = substr(line, length(args[pid]) + 1); name = ""
+            for (;;) {
+              value = rest; next_name = ""
+              if (match(rest, / [A-Za-z_][A-Za-z0-9_]*=/)) {
+                value = substr(rest, 1, RSTART - 1); next_name = substr(rest, RSTART + 1, RLENGTH - 2)
+                rest = substr(rest, RSTART + RLENGTH)
+              }
+              if (name == marker && value == marker_val) holder[pid] = 1
+              if ((name in wanted) && !((pid, name) in got)) got[pid, name] = value
+              if (next_name == "") break
+              name = next_name
+            }
+          }
+          close(ps)
+          for (pid in holder)
+            if (best_holder == "" || age[pid] < age[best_holder] || (age[pid] == age[best_holder] && pid + 0 > best_holder + 0)) best_holder = pid
+          if (best_holder != "") {
+            best = best_holder
+            for (i = 1; i <= n; i++) if ((best, list[i]) in got) active[best, list[i]] = 1
             for (g = 1; g <= gn; g++) {
               ok = 1
-              for (j = 1; j <= gsize[g]; j++) if (!((pid, gmem[g, j]) in got) || got[pid, gmem[g, j]] == "") { ok = 0; break }
-              if (ok) for (j = 1; j <= gsize[g]; j++) if (!((pid, gmem[g, j]) in active)) { active[pid, gmem[g, j]] = 1; c++ }
+              for (j = 1; j <= gsize[g]; j++) if (!((best, gmem[g, j]) in got) || got[best, gmem[g, j]] == "") { ok = 0; break }
+              if (ok) for (j = 1; j <= gsize[g]; j++) active[best, gmem[g, j]] = 1
             }
-            if (c > most || (c > 0 && c == most && (age[pid] < age[best] || (age[pid] == age[best] && pid + 0 > best + 0)))) { best = pid; most = c }
+          } else {
+            if (!fallback) exit 1
+            for (pid in seen) {
+              c = 0
+              for (i = 1; i <= n; i++) if ((pid, list[i]) in got) { active[pid, list[i]] = 1; c++ }
+              for (g = 1; g <= gn; g++) {
+                ok = 1
+                for (j = 1; j <= gsize[g]; j++) if (!((pid, gmem[g, j]) in got) || got[pid, gmem[g, j]] == "") { ok = 0; break }
+                if (ok) for (j = 1; j <= gsize[g]; j++) if (!((pid, gmem[g, j]) in active)) { active[pid, gmem[g, j]] = 1; c++ }
+              }
+              if (c > most || (c > 0 && c == most && (age[pid] < age[best] || (age[pid] == age[best] && pid + 0 > best + 0)))) { best = pid; most = c }
+            }
           }
-        }
-        if (best != "") for (i = 1; i <= an; i++) if ((best, all[i]) in active) print "export " all[i] "=" quote(decode(got[best, all[i]]))
-      }'
+          if (best != "") {
+            loaded = ""
+            for (i = 1; i <= an; i++) if ((best, all[i]) in active) {
+              print "export " all[i] "=" quote(decode(got[best, all[i]]))
+              loaded = (loaded == "" ? all[i] : loaded " " all[i])
+            }
+            if (loaded != "") print "export " mark_var "=" quote(loaded)
+          }
+        }'
+  }
+  bb_scan 0 || bb_scan 1
 )
-eval "$(bb_box_access)"
+_bb_out=$(bb_box_access)
+${clearLoaded}eval "$_bb_out"
+unset _bb_out
 unset -f bb_box_access
 `;
 }

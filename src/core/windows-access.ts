@@ -11,7 +11,7 @@
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { DAEMON_INTERPRETERS, NODE_BOOLEAN_OPTIONS, NODE_NON_SCRIPT_OPTIONS, NODE_VALUE_OPTIONS, csharpStringSet } from "./daemon-match.ts";
-import { HOLDER_MARK, HOLDER_MARK_VALUE } from "./holder-mark.ts";
+import { ACCESS_LOADED_VAR, HOLDER_MARK, HOLDER_MARK_VALUE } from "./holder-mark.ts";
 
 /**
  * The reader. Process.GetProcesses lists the processes; each is opened for
@@ -218,15 +218,13 @@ public static class @TYPE@ {
     return Read(parent, names, new string[0]);
   }
 
-  // The named variables of the newest marked holder below the daemon, or the
-  // newest worker with the most of them when no holder is running, as name, value.
-  public static string[] Read(string parent, string[] names, string[] groups) {
+  static string[] ReadOnce(string parent, string[] names, string[] groups, out bool hasHolder) {
     var all = Snapshot();
     try {
       var known = new Dictionary<int, bool>();
       var best = new List<string>();
       var holder = new List<string>();
-      bool hasHolder = false;
+      hasHolder = false;
       int most = 0, bestPid = 0, holderPid = 0;
       long newest = 0, newestHolder = 0;
       foreach (var p in all.Values) {
@@ -254,6 +252,15 @@ public static class @TYPE@ {
     } finally {
       Close(all);
     }
+  }
+
+  // The named variables of the newest marked holder below the daemon, or the
+  // newest worker with the most of them when no holder is running, as name, value.
+  public static string[] Read(string parent, string[] names, string[] groups) {
+    bool hasHolder;
+    var first = ReadOnce(parent, names, groups, out hasHolder);
+    if (hasHolder) return first;
+    return ReadOnce(parent, names, groups, out hasHolder);
   }
 
   // Whether a process of BB's daemon runs.
@@ -301,13 +308,24 @@ const LOAD_READER = `if (-not (${ps(READER_TYPE)} -as [type])) {
     if (-not (${ps(READER_TYPE)} -as [type])) { $null = [Reflection.Assembly]::LoadFrom($bbDll) }
   }`;
 
+const WINDOWS_CLEAR_LOADED = `$bbPrev = [Environment]::GetEnvironmentVariable(${ps(ACCESS_LOADED_VAR)})
+    if ($bbPrev) {
+      foreach ($bbName in ($bbPrev -split ' ')) {
+        if ($bbName -match '^[A-Za-z_][A-Za-z0-9_]*$') { [Environment]::SetEnvironmentVariable($bbName, [NullString]::Value) }
+      }
+      [Environment]::SetEnvironmentVariable(${ps(ACCESS_LOADED_VAR)}, [NullString]::Value)
+    }`;
+
 /**
  * The env file's lines that set `names` from BB's daemon's processes, afresh
- * each time it is sourced. A reader that cannot load or read leaves them
- * unset, and the command runs on.
+ * each time it is sourced. Clears names an earlier load exported when they
+ * are no longer present. A reader that cannot load or read leaves them
+ * as they are, and the command runs on.
  */
 export function windowsAccessLoader(names: readonly string[], parent: string, allOf: readonly (readonly string[])[] = []): string {
-  if (!names.length && !allOf.length) return "";
+  if (!names.length && !allOf.length) {
+    return `& {\r\n  try {\r\n    ${WINDOWS_CLEAR_LOADED}\r\n  } catch {}\r\n}\r\n`;
+  }
   const encodedGroups = allOf.map((group) => ps(group.join(","))).join(", ");
   const call = allOf.length
     ? `[${READER_TYPE}]::Read(${ps(parent)}, [string[]]@(${names.map(ps).join(", ")}), [string[]]@(${encodedGroups}))`
@@ -316,7 +334,15 @@ export function windowsAccessLoader(names: readonly string[], parent: string, al
   try {
   ${LOAD_READER}
     $bbFound = ${call}
-    for ($i = 0; $i -lt $bbFound.Length; $i += 2) { [Environment]::SetEnvironmentVariable($bbFound[$i], $bbFound[$i + 1]) }
+    ${WINDOWS_CLEAR_LOADED}
+    $bbLoaded = [Collections.Generic.List[string]]::new()
+    for ($i = 0; $i -lt $bbFound.Length; $i += 2) {
+      [Environment]::SetEnvironmentVariable($bbFound[$i], $bbFound[$i + 1])
+      $bbLoaded.Add($bbFound[$i])
+    }
+    if ($bbLoaded.Count -gt 0) {
+      [Environment]::SetEnvironmentVariable(${ps(ACCESS_LOADED_VAR)}, ($bbLoaded -join ' '))
+    }
   } catch {}
 }\r\n`;
 }

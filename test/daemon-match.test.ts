@@ -1,11 +1,11 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { ACCESS_CHECK_EXITS, accessCheck, envScript } from "../src/core/in-box.ts";
-import { HOLDER_MARK, HOLDER_MARK_VALUE } from "../src/core/holder-mark.ts";
+import { ACCESS_CHECK_EXITS, accessCheck, accessSetup, envScript } from "../src/core/in-box.ts";
+import { ACCESS_LOADED_VAR, HOLDER_MARK, HOLDER_MARK_VALUE } from "../src/core/holder-mark.ts";
 import { READER_SOURCE, READER_TYPE } from "../src/core/windows-access.ts";
 import { fakeDaemon, tempDir } from "./helpers.ts";
 
@@ -583,4 +583,425 @@ setInterval(() => {}, 60000);
     else await new Promise((resolve) => setTimeout(resolve, 50));
   }
   assert.equal(fellBack, true, "unrenewed holder exits on its own and loader falls back to worker");
+});
+
+test("Linux loader rescans during an overlapping 15-minute holder renewal and never restores the worker startup value", async (t) => {
+  const workDir = tempDir("linux-renewal-race");
+  const daemonScript = join(workDir, "daemon-bundle.mjs");
+  const accessModule = resolve("src/host/access.ts");
+  const statusFile = join(workDir, "status.txt");
+  const cmdFile = join(workDir, "cmd.txt");
+  writeFileSync(
+    daemonScript,
+    `import { spawn } from "node:child_process";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessHandlers } from ${JSON.stringify(accessModule)};
+
+const worker = spawn("sleep", ["300"], {
+  env: { PATH: process.env.PATH, DEMO_VAR: "initial" },
+  stdio: "ignore",
+});
+let fakeNow = 1_000_000;
+const renewAfterMs = 15 * 60_000;
+const { handlers, dispose } = accessHandlers({ renewAfterMs, now: () => fakeNow });
+const controller = new AbortController();
+const ctx = {
+  lifecycle: { signal: controller.signal },
+  experimental_retainWorker: () => ({ dispose: async () => {} }),
+};
+
+const waitDead = async (pid) => {
+  for (let i = 0; i < 200; i++) {
+    try { process.kill(pid, 0); } catch { return; }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+};
+
+process.env.DEMO_VAR = "changed";
+let current = await handlers.access({ names: ["DEMO_VAR"] }, ctx);
+writeFileSync(${JSON.stringify(statusFile)}, "ready:" + current.pid);
+
+const interval = setInterval(async () => {
+  if (!existsSync(${JSON.stringify(cmdFile)})) return;
+  const cmd = readFileSync(${JSON.stringify(cmdFile)}, "utf8").trim();
+  rmSync(${JSON.stringify(cmdFile)}, { force: true });
+  if (cmd === "stop") {
+    clearInterval(interval);
+    controller.abort();
+    await dispose();
+    try { worker.kill("SIGKILL"); } catch {}
+    process.exit(0);
+  }
+  if (cmd.startsWith("renew:")) {
+    const seq = cmd.slice(6);
+    const oldPid = current.pid;
+    fakeNow += renewAfterMs;
+    current = await handlers.access({ names: ["DEMO_VAR"] }, ctx);
+    if (oldPid) await waitDead(oldPid);
+    writeFileSync(${JSON.stringify(statusFile)}, "renewed:" + seq + ":" + current.pid);
+  }
+}, 10);
+`,
+  );
+
+  const daemon = spawn(process.execPath, [daemonScript], {
+    detached: true,
+    stdio: "ignore",
+    env: { PATH: process.env.PATH, DEMO_VAR: "initial" },
+  });
+  t.after(() => {
+    try {
+      process.kill(-daemon.pid!, "SIGKILL");
+    } catch {}
+  });
+
+  const waitStatus = async (prefix: string) => {
+    for (let i = 0; i < 200; i++) {
+      if (existsSync(statusFile)) {
+        const text = readFileSync(statusFile, "utf8").trim();
+        if (text.startsWith(prefix)) return text;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    throw new Error(`timed out waiting for ${prefix}`);
+  };
+
+  await waitStatus("ready:");
+  const envDir = join(workDir, "envdir");
+  mkdirSync(envDir, { recursive: true });
+  writeFileSync(join(envDir, "env"), envScript("linux", {}, { names: ["DEMO_VAR"], parent: daemonScript }));
+
+  const clean = spawnSync("sh", ["-c", '. ./env && printf %s "${DEMO_VAR:-unset}"'], {
+    cwd: envDir,
+    encoding: "utf8",
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+  });
+  assert.equal(clean.status, 0, clean.stderr);
+  assert.equal(clean.stdout, "changed");
+
+  const realPs = execFileSync("sh", ["-c", "command -v ps"], { encoding: "utf8" }).trim();
+  for (let round = 1; round <= 3; round++) {
+    const gateDir = tempDir(`linux-renewal-gate-${round}`);
+    const countFile = join(gateDir, "count");
+    const pausedFile = join(gateDir, "paused");
+    const resumeFile = join(gateDir, "resume");
+    const snapFile = join(gateDir, "snap");
+    writeFileSync(
+      join(gateDir, "ps"),
+      `#!/bin/sh
+if [ ! -f '${countFile}' ]; then
+  : > '${countFile}'
+  '${realPs}' "$@" > '${snapFile}'
+  : > '${pausedFile}'
+  while [ ! -f '${resumeFile}' ]; do sleep 0.01; done
+  cat '${snapFile}'
+  exit 0
+fi
+exec '${realPs}' "$@"
+`,
+      { mode: 0o755 },
+    );
+
+    const reader = spawn("sh", ["-c", '. ./env && printf %s "${DEMO_VAR:-unset}"'], {
+      cwd: envDir,
+      env: { PATH: `${gateDir}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    reader.stdout.on("data", (chunk) => {
+      stdout += chunk.toString("utf8");
+    });
+    reader.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    for (let i = 0; i < 200 && !existsSync(pausedFile); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(existsSync(pausedFile), true, `round ${round}: ps captured first snapshot`);
+
+    writeFileSync(cmdFile, `renew:${round}`);
+    await waitStatus(`renewed:${round}:`);
+    writeFileSync(resumeFile, "");
+
+    const code = await new Promise<number | null>((resolveCode) => reader.on("close", resolveCode));
+    assert.equal(code, 0, stderr);
+    assert.equal(stdout, "changed", `round ${round}: overlapping renewal keeps changed value instead of worker startup value`);
+  }
+  writeFileSync(cmdFile, "stop");
+});
+
+test("macOS loader rescans when a holder renews between the two ps passes", () => {
+  const envDir = tempDir("macos-renewal-race");
+  writeFileSync(join(envDir, "env"), envScript("macos", {}, { names: ["DEMO_VAR"], parent: PARENT }));
+
+  const awks: (string | undefined)[] = [undefined];
+  const oneTrueAwk = spawnSync("sh", ["-c", "command -v original-awk"], { encoding: "utf8" }).stdout.trim();
+  if (oneTrueAwk) awks.push(oneTrueAwk);
+  const shells = ["sh", "bash", "zsh"].filter((shell) => spawnSync(shell, ["-c", ":"]).status === 0);
+
+  for (const awkBin of awks) {
+    for (const shell of shells) {
+      const binDir = tempDir("macos-renewal-bin");
+      const countFile = join(binDir, "scan-count");
+      writeFileSync(
+        join(binDir, "plain1"),
+        `    1     0 1-00:00:00 /sbin/launchd\n  500     1   00:20:00 node --use-system-ca ${DAEMON_PATH}\n  501   500      15:00 sleep 1800\n  502   500      20:00 ${WORKER_COMMAND}\n`,
+      );
+      writeFileSync(join(binDir, "env1"), `  502 ${WORKER_COMMAND} DEMO_VAR=initial\n`);
+      writeFileSync(
+        join(binDir, "plain2"),
+        `    1     0 1-00:00:00 /sbin/launchd\n  500     1   00:20:00 node --use-system-ca ${DAEMON_PATH}\n  503   500      00:01 sleep 1800\n  502   500      20:00 ${WORKER_COMMAND}\n`,
+      );
+      writeFileSync(
+        join(binDir, "env2"),
+        `  503 sleep 1800 ${HOLDER_MARK}=${HOLDER_MARK_VALUE} DEMO_VAR=changed\n  502 ${WORKER_COMMAND} DEMO_VAR=initial\n`,
+      );
+      writeFileSync(
+        join(binDir, "ps"),
+        `#!/bin/sh
+case " $* " in
+  *" -E "*)
+    if [ "$(cat '${countFile}' 2>/dev/null || echo 0)" = "1" ]; then
+      cat '${binDir}/env1'
+    else
+      cat '${binDir}/env2'
+    fi
+    ;;
+  *)
+    n=$(cat '${countFile}' 2>/dev/null || echo 0)
+    n=$((n + 1))
+    printf '%s' "$n" > '${countFile}'
+    if [ "$n" = "1" ]; then
+      cat '${binDir}/plain1'
+    else
+      cat '${binDir}/plain2'
+    fi
+    ;;
+esac
+`,
+        { mode: 0o755 },
+      );
+      if (awkBin) {
+        writeFileSync(join(binDir, "awk"), `#!/bin/sh\nexec '${awkBin}' "$@"\n`, { mode: 0o755 });
+      }
+      const run = spawnSync(shell, ["-c", '. ./env && printf %s "${DEMO_VAR:-unset}"'], {
+        cwd: envDir,
+        encoding: "utf8",
+        env: { PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+      });
+      assert.equal(run.status, 0, `${shell} (${awkBin ?? "default"}): ${run.stderr}`);
+      assert.equal(run.stdout, "changed", `${shell} (${awkBin ?? "default"}): rescan finds replacement holder`);
+    }
+  }
+});
+
+test("Linux child shells clear removed BB Box variables without wiping unrelated inherited variables", async (t) => {
+  const daemon = await fakeDaemon([{ DEMO_A: "worker-stale", DEMO_B: "worker-stale" }]);
+  t.after(daemon.stop);
+
+  const fakeHome = tempDir("linux-child-home");
+  const cfgDir = join(fakeHome, ".config", "bb-box");
+  mkdirSync(cfgDir, { recursive: true });
+  const envPath = join(cfgDir, "env");
+  const setupRun = spawnSync("sh", ["-c", accessSetup("linux")], {
+    encoding: "utf8",
+    env: { HOME: fakeHome, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+  });
+  assert.equal(setupRun.status, 0, setupRun.stderr);
+
+  const multiline = "it's\ntwo lines";
+  const stopHolder1 = daemon.start({
+    [HOLDER_MARK]: HOLDER_MARK_VALUE,
+    DEMO_A: "first",
+    DEMO_B: "keep",
+    MULTI: multiline,
+  });
+  for (let i = 0; i < 100 && !stopHolder1(); i++) await new Promise((r) => setTimeout(r, 10));
+  writeFileSync(envPath, envScript("linux", {}, { names: ["DEMO_A", "DEMO_B", "MULTI"], parent: daemon.parent }));
+
+  const baseEnv = { HOME: fakeHome, PATH: process.env.PATH ?? "/usr/bin:/bin", UNRELATED: "keep-me" };
+  const initialDump = spawnSync(
+    "bash",
+    ["-i", "-c", `printf '%s\\0%s\\0%s\\0%s\\0%s' "\${DEMO_A-unset}" "\${DEMO_B-unset}" "\${MULTI-unset}" "\${UNRELATED-unset}" "\${${ACCESS_LOADED_VAR}-unset}"`],
+    { encoding: "utf8", env: baseEnv },
+  );
+  assert.equal(initialDump.status, 0, initialDump.stderr);
+  const [a1, b1, m1, u1, loaded1] = initialDump.stdout.split("\0");
+  assert.equal(a1, "first");
+  assert.equal(b1, "keep");
+  assert.equal(m1, multiline);
+  assert.equal(u1, "keep-me");
+  assert.deepEqual(loaded1!.split(" ").sort(), ["DEMO_A", "DEMO_B", "MULTI"]);
+
+  const holder1Pid = Number(
+    execFileSync(
+      "sh",
+      [
+        "-c",
+        `for p in /proc/[0-9]*/environ; do grep -qz '^${HOLDER_MARK}=${HOLDER_MARK_VALUE}$' "$p" 2>/dev/null && grep -qz '^DEMO_A=first$' "$p" 2>/dev/null && { echo "$p"; break; }; done`,
+      ],
+      { encoding: "utf8" },
+    )
+      .trim()
+      .split("/")[2],
+  );
+  const stopHolder2 = daemon.start({
+    [HOLDER_MARK]: HOLDER_MARK_VALUE,
+    DEMO_B: "keep",
+    MULTI: multiline,
+  });
+  for (let i = 0; i < 100 && !stopHolder2(); i++) await new Promise((r) => setTimeout(r, 10));
+  process.kill(holder1Pid, "SIGKILL");
+  for (let i = 0; i < 100; i++) {
+    try {
+      process.kill(holder1Pid, 0);
+    } catch {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  writeFileSync(envPath, envScript("linux", {}, { names: ["DEMO_B", "MULTI"], parent: daemon.parent }));
+
+  const inheritedFromTerminal = {
+    ...baseEnv,
+    DEMO_A: a1!,
+    DEMO_B: b1!,
+    MULTI: m1!,
+    [ACCESS_LOADED_VAR]: loaded1!,
+  };
+  const childInteractive = spawnSync(
+    "bash",
+    ["-i", "-c", `test -z "\${DEMO_A+x}" && printf '%s\\0%s\\0%s\\0%s' "\${DEMO_B-unset}" "\${MULTI-unset}" "\${UNRELATED-unset}" "\${${ACCESS_LOADED_VAR}-unset}"`],
+    { encoding: "utf8", env: inheritedFromTerminal },
+  );
+  assert.equal(childInteractive.status, 0, `interactive child bash must unset removed DEMO_A: ${childInteractive.stderr}`);
+  const [b2, m2, u2, loaded2] = childInteractive.stdout.split("\0");
+  assert.equal(b2, "keep");
+  assert.equal(m2, multiline);
+  assert.equal(u2, "keep-me");
+  assert.deepEqual(loaded2!.split(" ").sort(), ["DEMO_B", "MULTI"]);
+
+  for (const shell of ["sh", "bash", "zsh"].filter((s) => spawnSync(s, ["-c", ":"]).status === 0)) {
+    const childShell = spawnSync(
+      shell,
+      ["-c", `. "$HOME/.config/bb-box/env" && test -z "\${DEMO_A+x}" && printf '%s|%s' "\${DEMO_B-unset}" "\${UNRELATED-unset}"`],
+      { encoding: "utf8", env: inheritedFromTerminal },
+    );
+    assert.equal(childShell.status, 0, `${shell}: ${childShell.stderr}`);
+    assert.equal(childShell.stdout, "keep|keep-me");
+  }
+
+  writeFileSync(envPath, envScript("linux", {}, { names: [], parent: daemon.parent }));
+  const inheritedAfterSecond = {
+    ...baseEnv,
+    DEMO_B: b2!,
+    MULTI: m2!,
+    [ACCESS_LOADED_VAR]: loaded2!,
+  };
+  const childEmpty = spawnSync(
+    "bash",
+    ["-i", "-c", `test -z "\${DEMO_A+x}" && test -z "\${DEMO_B+x}" && test -z "\${MULTI+x}" && test -z "\${${ACCESS_LOADED_VAR}+x}" && printf %s "$UNRELATED"`],
+    { encoding: "utf8", env: inheritedAfterSecond },
+  );
+  assert.equal(childEmpty.status, 0, `empty access env file must clear all prior exports: ${childEmpty.stderr}`);
+  assert.equal(childEmpty.stdout, "keep-me");
+});
+
+test("macOS and Windows child shells clear removed BB Box variables without wiping unrelated inherited variables", () => {
+  const envDir = tempDir("macos-child-clear");
+  const binDir = tempDir("macos-child-bin");
+  writeFileSync(
+    join(binDir, "plain"),
+    `    1     0 1-00:00:00 /sbin/launchd\n  500     1   00:05:00 node --use-system-ca ${DAEMON_PATH}\n  501   500      00:10 sleep 1800\n`,
+  );
+  writeFileSync(join(binDir, "env"), `  501 sleep 1800 ${HOLDER_MARK}=${HOLDER_MARK_VALUE} DEMO_B=keep\n`);
+  writeFileSync(
+    join(binDir, "ps"),
+    `#!/bin/sh
+case " $* " in
+  *" -E "*) cat '${binDir}/env' ;;
+  *) cat '${binDir}/plain' ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(envDir, "env"), envScript("macos", {}, { names: ["DEMO_B"], parent: PARENT }));
+  writeFileSync(join(envDir, "env-empty"), envScript("macos", {}, { names: [], parent: PARENT }));
+
+  const shells = ["sh", "bash", "zsh"].filter((s) => spawnSync(s, ["-c", ":"]).status === 0);
+  for (const shell of shells) {
+    const inherited = {
+      PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+      DEMO_A: "first",
+      DEMO_B: "old",
+      UNRELATED: "keep-me",
+      [ACCESS_LOADED_VAR]: "DEMO_A DEMO_B",
+    };
+    const afterPartial = spawnSync(
+      shell,
+      ["-c", `. ./env && test -z "\${DEMO_A+x}" && printf '%s|%s|%s' "\${DEMO_B-unset}" "\${UNRELATED-unset}" "\${${ACCESS_LOADED_VAR}-unset}"`],
+      { cwd: envDir, encoding: "utf8", env: inherited },
+    );
+    assert.equal(afterPartial.status, 0, `${shell} partial: ${afterPartial.stderr}`);
+    assert.equal(afterPartial.stdout, "keep|keep-me|DEMO_B");
+
+    const afterEmpty = spawnSync(
+      shell,
+      ["-c", `. ./env-empty && test -z "\${DEMO_A+x}" && test -z "\${DEMO_B+x}" && test -z "\${${ACCESS_LOADED_VAR}+x}" && printf %s "$UNRELATED"`],
+      { cwd: envDir, encoding: "utf8", env: inherited },
+    );
+    assert.equal(afterEmpty.status, 0, `${shell} empty: ${afterEmpty.stderr}`);
+    assert.equal(afterEmpty.stdout, "keep-me");
+  }
+
+  const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"], { encoding: "utf8" });
+  if (pwsh.status === 0) {
+    const winDir = tempDir("win-child-clear");
+    const winPartial = join(winDir, "env-partial.ps1");
+    writeFileSync(winPartial, envScript("windows", {}, { names: ["DEMO_B"], parent: PARENT }));
+    const partialRun = spawnSync(
+      "pwsh",
+      [
+        "-NoProfile",
+        "-Command",
+        `Add-Type -TypeDefinition 'public static class ${READER_TYPE} { public static string[] Read(string p, string[] n) { return new[] { "DEMO_B", "keep" }; } }'; . '${winPartial}'; $a = if (Test-Path env:DEMO_A) { 'set' } else { 'unset' }; Write-Output "$a|$env:DEMO_B|$env:UNRELATED|$env:${ACCESS_LOADED_VAR}"`,
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          DEMO_A: "first",
+          DEMO_B: "old",
+          UNRELATED: "keep-me",
+          [ACCESS_LOADED_VAR]: "DEMO_A DEMO_B",
+        },
+      },
+    );
+    assert.equal(partialRun.status, 0, partialRun.stderr);
+    assert.equal(partialRun.stdout.trim(), "unset|keep|keep-me|DEMO_B");
+
+    const winEmpty = join(winDir, "env-empty.ps1");
+    writeFileSync(winEmpty, envScript("windows", {}, { names: [], parent: PARENT }));
+    const emptyRun = spawnSync(
+      "pwsh",
+      [
+        "-NoProfile",
+        "-Command",
+        `. '${winEmpty}'; $a = if (Test-Path env:DEMO_A) { 'set' } else { 'unset' }; $l = if (Test-Path env:${ACCESS_LOADED_VAR}) { 'set' } else { 'unset' }; Write-Output "$a|$l|$env:UNRELATED"`,
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          DEMO_A: "first",
+          UNRELATED: "keep-me",
+          [ACCESS_LOADED_VAR]: "DEMO_A",
+        },
+      },
+    );
+    assert.equal(emptyRun.status, 0, emptyRun.stderr);
+    assert.equal(emptyRun.stdout.trim(), "unset|unset|keep-me");
+  }
 });
