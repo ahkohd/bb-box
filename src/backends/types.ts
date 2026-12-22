@@ -625,6 +625,12 @@ export interface ReleaseHooks {
 
 export type ReleaseScope = "whole-box" | "this-guest-only";
 
+export interface GuestIssue {
+  readonly severity: "warning" | "critical";
+  readonly label: string;
+  readonly message: string;
+}
+
 /** A machine in a real backend's pool, or a warm guest, as the panel shows it. */
 export interface PoolMember {
   readonly ref: string;
@@ -1020,6 +1026,7 @@ export interface Backend {
 
   /** Pool members and their state, for the panel. */
   members?(signal?: AbortSignal): Promise<readonly PoolMember[]>;
+  guestIssues?(guest: Guest): readonly GuestIssue[];
   /** The GPUs a kind's boxes would use, as last read, without asking the provider (#603). Only backends with GPU desktops. */
   gpuRoom?(kind: string): Promise<GpuRoom>;
   cardsInUse?(signal?: AbortSignal): Promise<CardsInUse>;

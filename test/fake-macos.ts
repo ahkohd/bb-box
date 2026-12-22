@@ -64,11 +64,11 @@ export interface FakeMacos {
 }
 
 /** Copies a script with its ROOT= and PATH= lines pointing at the fake Mac. */
-function rewrite(from: string, to: string, root: string, bin: string, settings: Readonly<Record<string, string>> = {}): void {
+function rewrite(from: string, to: string, root: string, bin: string, settings: Readonly<Record<string, string>> = {}, sysPath = "/usr/bin:/bin"): void {
   let text = readFileSync(from, "utf8");
   const lines: (readonly [RegExp, string])[] = [
     [/^ROOT=$/m, `ROOT='${root}'`],
-    [/^PATH=.*$/m, `PATH=${bin}:/usr/bin:/bin`],
+    [/^PATH=.*$/m, `PATH=${bin}:${sysPath}`],
     ...Object.entries(settings).map(([name, value]) => [new RegExp(`^${name}=.*$`, "m"), `${name}=${value}`] as const),
   ];
   for (const [pattern, line] of lines) {
@@ -83,7 +83,7 @@ function rewrite(from: string, to: string, root: string, bin: string, settings: 
  * Disk Access, nobody at the console, a person's account `person` (UID 501), and the groups every
  * Mac has. `template` installs BB Box's home template, as setup would.
  */
-export function fakeMacos(options: { template?: boolean; settings?: Readonly<Record<string, string>> } = {}): FakeMacos {
+export function fakeMacos(options: { template?: boolean; settings?: Readonly<Record<string, string>>; withoutTools?: readonly string[] } = {}): FakeMacos {
   const dir = realpathSync(tempDir("macos"));
   const root = join(dir, "root");
   const data = join(root, "System", "Volumes", "Data");
@@ -114,17 +114,31 @@ export function fakeMacos(options: { template?: boolean; settings?: Readonly<Rec
 
   mkdirSync(bin);
   for (const tool of TOOL_NAMES) symlinkSync(TOOLS, join(bin, tool));
+  let sysPath = "/usr/bin:/bin";
+  if (options.withoutTools?.length) {
+    const blocked = new Set(options.withoutTools);
+    const sysbin = join(dir, "sysbin");
+    mkdirSync(sysbin);
+    for (const sourceDir of ["/usr/bin", "/bin"]) {
+      if (!existsSync(sourceDir)) continue;
+      for (const name of readdirSync(sourceDir)) {
+        if (blocked.has(name) || existsSync(join(sysbin, name))) continue;
+        symlinkSync(join(sourceDir, name), join(sysbin, name));
+      }
+    }
+    sysPath = sysbin;
+  }
 
   mkdirSync(pool);
-  rewrite(join(POOL, "machine-mac.sh"), join(pool, "machine-mac.sh"), root, bin, options.settings);
-  rewrite(join(POOL, "setup-mac.sh"), join(pool, "setup-mac.sh"), root, bin);
-  rewrite(join(POOL, "mac-ios.sh"), join(pool, "mac-ios.sh"), root, bin);
+  rewrite(join(POOL, "machine-mac.sh"), join(pool, "machine-mac.sh"), root, bin, options.settings, sysPath);
+  rewrite(join(POOL, "setup-mac.sh"), join(pool, "setup-mac.sh"), root, bin, {}, sysPath);
+  rewrite(join(POOL, "mac-ios.sh"), join(pool, "mac-ios.sh"), root, bin, {}, sysPath);
   cpSync(join(POOL, "mac-home"), join(pool, "mac-home"), { recursive: true });
   // It takes ROOT from setup-mac.sh, and the fake tools from its PATH.
   cpSync(join(POOL, "mac-chrome.sh"), join(pool, "mac-chrome.sh"));
   if (options.template !== false) cpSync(join(POOL, "mac-home"), join(data, "usr", "local", "share", "bb-box", "home"), { recursive: true });
 
-  const env = { FAKE_MAC_STATE: state, FAKE_MAC_ROOT: root, FAKE_MAC_BIN: bin, PATH: pathRefusingRealHostTools("The fake Mac", pathWithHostStubs(dir, [bin], "/usr/bin:/bin")), LC_ALL: "C", ...ownedFoldersEnv([dir], join(dir, "tmp")) };
+  const env = { FAKE_MAC_STATE: state, FAKE_MAC_ROOT: root, FAKE_MAC_BIN: bin, PATH: pathRefusingRealHostTools("The fake Mac", pathWithHostStubs(dir, [bin], sysPath)), LC_ALL: "C", ...ownedFoldersEnv([dir], join(dir, "tmp")) };
   const run = (script: string, args: readonly string[], input: string, more: Record<string, string> = {}): Run => {
     const result = spawnSync("/bin/sh", [script, ...args], { input, encoding: "utf8", env: { ...env, ...more }, timeout: 60_000 });
     return { status: result.status, stdout: result.stdout, stderr: result.stderr };

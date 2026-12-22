@@ -265,6 +265,12 @@ case $tool in
       # loginwindow signs in the automatic login as it starts, when /etc/kcpassword holds its password, unless
       # flags/loginwindow-waits.
       kickstart)
+        case ${3:-${2:-}} in
+          gui/*/com.trycua.cua-driver)
+            flag cua-kick-fails && exit 1
+            exit 0
+            ;;
+        esac
         flag loginwindow-waits && exit 0
         user=$(autologin_user)
         if [ -n "$user" ] && [ -d "$F/users/$user" ] && [ "$(kcpassword_of)" = "$(cat "$F/secrets/$user" 2>/dev/null)" ]; then
@@ -413,7 +419,13 @@ case $tool in
     ;;
   csrutil)
     # csrutil status: flags/sip-off says it is disabled.
-    if flag sip-off; then echo "System Integrity Protection status: disabled."; else echo "System Integrity Protection status: enabled."; fi
+    if flag sip-custom; then
+      printf 'System Integrity Protection status: unknown (Custom Configuration).\n\nConfiguration:\n\tApple Internal: disabled\n\tKext Signing: enabled\n\tFilesystem Protections: enabled\n'
+    elif flag sip-off; then
+      echo "System Integrity Protection status: disabled."
+    else
+      echo "System Integrity Protection status: enabled."
+    fi
     ;;
   lsof)
     # lsof -p <pid> -Fn: the files openfiles/<pid> lists, as n lines.
@@ -445,8 +457,10 @@ case $tool in
     esac
     ;;
   csreq)
-    # csreq -r- -b <out>: the requirement's text, as its compiled form.
-    cat
+    case " $* " in
+      *" -t "*) sed 's/^ALT://' ;;
+      *) cat ;;
+    esac
     ;;
   xxd)
     [ "$1" = -p ] || exit 2

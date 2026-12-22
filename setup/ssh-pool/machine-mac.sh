@@ -87,11 +87,18 @@ STATE=$ROOT/var/db/bb-box
 TEMPLATE=$ROOT/usr/local/share/bb-box/home
 # Cua Driver's bundle ID, which macOS keys its screen-capture approval by.
 CUA_BUNDLE=com.trycua.driver
+CUA_APP=/Applications/CuaDriver.app
 # The Data volume, where everything a box can write is. /Users, /private and the like are firmlinks to it.
 DATA=$ROOT/System/Volumes/Data
 LOGINWINDOW=/Library/Preferences/com.apple.loginwindow
 # Only a process with Full Disk Access can read it.
 TCC="/Library/Application Support/com.apple.TCC/TCC.db"
+TCC_SNAPSHOT=$STATE/tcc-snapshot.db
+TCC_CUA_RESTART=$STATE/cua-restart
+TCC_BUSY_TIMEOUT_MS=5000
+TCC_STATUS_BUSY_TIMEOUT_MS=2000
+TCC_RESTORE_TRIES=3
+TCC_RETRY_SLEEP=1
 CUA=/usr/local/bin/cua-driver
 PREFIX=bbx-
 ID_BASE=70000
@@ -573,9 +580,12 @@ status() {
   echo "autologin=$(defaults read "$LOGINWINDOW" autoLoginUser 2>/dev/null)"
   if fdesetup status 2>/dev/null | grep -qx 'FileVault is Off\.'; then echo filevault=0; else echo filevault=1; fi
   if launchctl print system/com.apple.screensharing >/dev/null 2>&1; then echo screensharing=1; else echo screensharing=0; fi
-  if full_disk; then echo fulldisk=1; else echo fulldisk=0; fi
+  if full_disk; then fulldisk_state=1; else fulldisk_state=0; fi
+  echo "fulldisk=$fulldisk_state"
   # System Integrity Protection: off lets the helper grant permissions (058).
-  case $(csrutil status 2>/dev/null) in *disabled*) echo sip=0 ;; *enabled*) echo sip=1 ;; *) echo sip= ;; esac
+  case $(csrutil status 2>/dev/null) in *"status: disabled"*) sip_state=0 ;; *"status:"*) sip_state=1 ;; *) sip_state= ;; esac
+  echo "sip=$sip_state"
+  tcc_grants_status "$sip_state" "$fulldisk_state"
   # The desktop as video (060), once setup-mac.sh has built it.
   if [ -x /usr/local/bin/bb-box-stream ]; then echo stream=1; else echo stream=0; fi
   case ${1:-} in
@@ -890,12 +900,312 @@ leftovers() {
 # databases can be written, so the helper grants the box user's programs
 # what macOS would ask a person for, and the reset removes it again.
 sip_off() { csrutil status 2>/dev/null | grep -q 'status: disabled'; }
+sip_probe() {
+  sip_try=0
+  SIP_PROBE_ERROR=''
+  sip_err=$STATE/sip-probe.err.$$
+  sip_msg=''
+  while [ "$sip_try" -lt "$TCC_RESTORE_TRIES" ]; do
+    sip_try=$((sip_try + 1))
+    sip_out=$(csrutil status 2>"$sip_err")
+    sip_rc=$?
+    sip_msg=$(tail -n 2 "$sip_err" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    rm -f "$sip_err"
+    if [ "$sip_rc" -eq 0 ]; then
+      case $sip_out in
+        *"status: disabled"*) return 0 ;;
+        *"status:"*) return 1 ;;
+      esac
+    fi
+    if [ "$sip_try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
+      sleep "$TCC_RETRY_SLEEP"
+    fi
+  done
+  SIP_PROBE_ERROR="Could not read System Integrity Protection status after $TCC_RESTORE_TRIES tries${sip_msg:+: $sip_msg}."
+  return 2
+}
 # The columns of TCC's access table that this helper writes, as on macOS 26 and 27.
 TCC_COLUMNS_MACOS_26="service client client_type auth_value auth_reason auth_version csreq policy_id indirect_object_identifier_type indirect_object_identifier indirect_object_code_identity flags last_modified pid pid_version boot_uuid last_reminded"
 TCC_COLUMNS_MACOS_27="$TCC_COLUMNS_MACOS_26 one_time_reprompt_eligible reminder_count"
+tcc_columns_known() {
+  [ "$1" = "$TCC_COLUMNS_MACOS_26" ] || [ "$1" = "$TCC_COLUMNS_MACOS_27" ]
+}
+tcc_columns() {
+  sqlite3 -readonly -cmd ".timeout $TCC_BUSY_TIMEOUT_MS" "$1" "PRAGMA query_only = ON; SELECT name FROM pragma_table_info('access') ORDER BY cid;" 2>/dev/null | paste -sd ' ' -
+}
 tcc_known() {
-  columns=$(sqlite3 "$1" 'PRAGMA table_info(access);' 2>/dev/null | cut -d '|' -f 2 | paste -sd ' ' -)
-  [ "$columns" = "$TCC_COLUMNS_MACOS_26" ] || [ "$columns" = "$TCC_COLUMNS_MACOS_27" ]
+  command -v sqlite3 >/dev/null 2>&1 || return 1
+  columns=$(tcc_columns "$1")
+  tcc_columns_known "$columns"
+}
+TCC_GRANTS_PERL='
+use strict;
+use warnings;
+use IPC::Open3;
+use Symbol qw(gensym);
+
+my ($mode, $arg1, $arg2, $root, $cua_bundle, $cua_app, $cols26, $cols27) = @ARGV;
+
+sub run_cmd {
+  my ($stdin_data, @cmd) = @_;
+  my $err = gensym;
+  my ($in, $out);
+  my $pid = eval { open3($in, $out, $err, @cmd) };
+  return (undef, undef, 1) if $@ || !$pid;
+  binmode($in);
+  binmode($out);
+  binmode($err);
+  if (defined $stdin_data) {
+    print {$in} $stdin_data;
+  }
+  close($in);
+  local $/;
+  my $stdout = <$out>;
+  my $stderr = <$err>;
+  close($out);
+  close($err);
+  waitpid($pid, 0);
+  my $rc = $? >> 8;
+  return ($stdout // "", $stderr // "", $rc);
+}
+
+my %req_cache;
+sub expected_req {
+  my ($path) = @_;
+  return $req_cache{$path} if exists $req_cache{$path};
+  my ($out, $err, $rc) = run_cmd(undef, "codesign", "-d", "-r-", $path);
+  if ($rc != 0) {
+    $req_cache{$path} = undef;
+    return undef;
+  }
+  my $combined = ($err // "") . "\n" . ($out // "");
+  my ($req_text) = $combined =~ /^designated => (.+)$/m;
+  if (!defined $req_text || $req_text eq "") {
+    $req_cache{$path} = undef;
+    return undef;
+  }
+  my ($bytes, undef, $crc) = run_cmd($req_text, "csreq", "-r-", "-b", "/dev/stdout");
+  if ($crc != 0 || !defined $bytes || length($bytes) == 0) {
+    $req_cache{$path} = undef;
+    return undef;
+  }
+  $req_cache{$path} = { bytes => $bytes, text => undef };
+  return $req_cache{$path};
+}
+
+sub decode_req {
+  my ($bytes) = @_;
+  my ($text, undef, $rc) = run_cmd($bytes, "csreq", "-r-", "-t");
+  return undef if $rc != 0 || !defined $text;
+  $text =~ s/^\s+|\s+$//g;
+  return length($text) ? $text : undef;
+}
+
+sub csreq_matches {
+  my ($exp, $row_bytes) = @_;
+  return 0 if !defined $exp || !defined $row_bytes || length($row_bytes) == 0;
+  return 1 if $row_bytes eq $exp->{bytes};
+  if (!defined $exp->{text}) {
+    $exp->{text} = decode_req($exp->{bytes});
+  }
+  return 0 if !defined $exp->{text};
+  my $row_text = decode_req($row_bytes);
+  return defined($row_text) && $row_text eq $exp->{text} ? 1 : 0;
+}
+
+my @all_required = (
+  ["accessibility:$cua_bundle", "kTCCServiceAccessibility", $cua_bundle, 0, "$root$cua_app"],
+  ["accessibility:/usr/bin/osascript", "kTCCServiceAccessibility", "/usr/bin/osascript", 1, "$root/usr/bin/osascript"],
+  ["accessibility:/usr/libexec/sshd-keygen-wrapper", "kTCCServiceAccessibility", "/usr/libexec/sshd-keygen-wrapper", 1, "$root/usr/libexec/sshd-keygen-wrapper"],
+  ["screen-recording:$cua_bundle", "kTCCServiceScreenCapture", $cua_bundle, 0, "$root$cua_app"],
+  ["screen-recording:/usr/libexec/sshd-keygen-wrapper", "kTCCServiceScreenCapture", "/usr/libexec/sshd-keygen-wrapper", 1, "$root/usr/libexec/sshd-keygen-wrapper"],
+);
+
+if ($mode eq "status") {
+  my ($rc, $sip_state) = ($arg1, $arg2);
+  my $db_ok = 0;
+  my @cols;
+  my %rows;
+  while (my $line = <STDIN>) {
+    chomp $line;
+    if ($line =~ /^ok\|/) {
+      $db_ok = 1;
+    } elsif ($line =~ /^col\|(.+)$/) {
+      push @cols, $1;
+    } elsif ($line =~ /^row\|([^|]+)\|([^|]+)\|([^|]+)\|([^|]+)\|([^|]*)\|([^|]+)\|([0-9A-Fa-f]*)$/) {
+      $rows{"$1\0$2\0$3"} = [$4, $5, $6, $7];
+    }
+  }
+  if (!$db_ok) {
+    print "tcc_grants=unknown:unreadable\n";
+    exit 0;
+  }
+  my $col_str = join(" ", @cols);
+  if ($col_str ne $cols26 && $col_str ne $cols27) {
+    print "tcc_grants=unknown:unknown-schema\n";
+    exit 0;
+  }
+  if ($rc != 0) {
+    print "tcc_grants=unknown:unreadable\n";
+    exit 0;
+  }
+  my @check = $sip_state eq "0" ? @all_required : @all_required[0..3];
+  my @missing;
+  my $unknown_req = 0;
+  for my $entry (@check) {
+    my ($token, $service, $client, $type, $path) = @$entry;
+    my $exp = expected_req($path);
+    if (!defined $exp) {
+      $unknown_req = 1;
+      next;
+    }
+    my $r = $rows{"$service\0$client\0$type"};
+    my $healthy = defined($r)
+      && $r->[0] eq "integer"
+      && $r->[1] eq "2"
+      && $r->[2] eq "blob"
+      && length($r->[3]) > 0
+      && csreq_matches($exp, pack("H*", $r->[3]));
+    push @missing, $token if !$healthy;
+  }
+  if (@missing) {
+    print "tcc_grants=missing:" . join(",", @missing) . "\n";
+  } elsif ($unknown_req) {
+    print "tcc_grants=unknown:unreadable-requirement\n";
+  } else {
+    print "tcc_grants=ok\n";
+  }
+  exit 0;
+}
+
+if ($mode eq "healthy-sql") {
+  my %candidates;
+  while (my $line = <STDIN>) {
+    chomp $line;
+    if ($line =~ /^([^|]+)\|([^|]+)\|([0-9]+)\|([0-9A-Fa-f]+)$/) {
+      push @{ $candidates{"$1\0$2\0$3"} }, uc($4);
+    }
+  }
+  for my $entry (@all_required) {
+    my (undef, $service, $client, $type, $path) = @$entry;
+    my $exp = expected_req($path);
+    next if !defined $exp;
+    my %accepted = (uc(unpack("H*", $exp->{bytes})) => 1);
+    for my $hex (@{ $candidates{"$service\0$client\0$type"} // [] }) {
+      next if $accepted{$hex};
+      $accepted{$hex} = 1 if csreq_matches($exp, pack("H*", $hex));
+    }
+    for my $hex (sort keys %accepted) {
+      print "INSERT OR IGNORE INTO temp.healthy_csreq VALUES (\x27$service\x27, \x27$client\x27, $type, \x27UNUSED\x27, X\x27$hex\x27);\n";
+    }
+  }
+  exit 0;
+}
+
+if ($mode eq "leftovers") {
+  my %service_names = (
+    kTCCServiceAccessibility => "Accessibility",
+    kTCCServiceScreenCapture => "Screen Recording",
+    kTCCServiceListenEvent => "Input Monitoring",
+    kTCCServiceSystemPolicyAllFiles => "Full Disk Access",
+    kTCCServiceDeveloperTool => "Developer Tools",
+    kTCCServiceEndpointSecurityClient => "Endpoint Security",
+    kTCCServiceSystemPolicySysAdminFiles => "Admin Files",
+    kTCCServicePostEvent => "Accessibility",
+  );
+  my %required_path;
+  for my $entry (@all_required) {
+    $required_path{"$entry->[1]\0$entry->[2]\0$entry->[3]"} = $entry->[4];
+  }
+  my $clean_text = sub {
+    my ($s, $limit) = @_;
+    $s =~ s/[^\x20-\x7e]//g;
+    $s =~ s/^\s+|\s+$//g;
+    $s = substr($s, 0, $limit - 3) . "..." if length($s) > $limit;
+    return $s;
+  };
+  my (@found, @tcc_services, %seen_tcc_service);
+  while (my $line = <STDIN>) {
+    chomp $line;
+    next unless $line =~ /^([0-9A-Fa-f]*)\|([0-9A-Fa-f]*)\|([0-9]+)\|([0-9A-Fa-f]*)\|([^|]+)\|([^|]*)\|([^|]+)\|([0-9A-Fa-f]*)$/;
+    my ($svc, $cli, $type, $obj, $av_type, $av_val, $cs_type, $cs_hex) = (pack("H*", $1), pack("H*", $2), $3, pack("H*", $4), $5, $6, $7, $8);
+    if ($obj eq "UNUSED" && exists $required_path{"$svc\0$cli\0$type"}) {
+      my $exp = expected_req($required_path{"$svc\0$cli\0$type"});
+      if (defined($exp) && $av_type eq "integer" && $av_val eq "2" && $cs_type eq "blob" && length($cs_hex) > 0 && csreq_matches($exp, pack("H*", $cs_hex))) {
+        next;
+      }
+    }
+    if ($svc =~ /^kTCCService([A-Za-z]+)$/) {
+      push @tcc_services, $1 unless $seen_tcc_service{$1}++;
+    }
+    my $perm = exists $service_names{$svc} ? $service_names{$svc} : do {
+      (my $trimmed = $svc) =~ s/^kTCCService//;
+      my $c = $clean_text->($trimmed, 40);
+      length($c) ? $c : "privacy";
+    };
+    my $prog = $clean_text->($cli, 60);
+    $prog = "(unnamed)" unless length($prog);
+    push @found, "$perm for $prog";
+  }
+  exit 0 unless @found;
+  my $n = scalar @found;
+  my @shown = @found[0 .. ($n < 3 ? $n - 1 : 2)];
+  my $listed = @shown == 1 ? $shown[0] : @shown == 2 ? "$shown[0] and $shown[1]" : "$shown[0], $shown[1] and $shown[2]";
+  $listed .= " (" . ($n - 3) . " more)" if $n > 3;
+  my $noun = $n == 1 ? "1 privacy grant" : "$n privacy grants";
+  my $pronoun = $n == 1 ? "it" : "them";
+  my $why = $arg1 eq "sip" ? "System Integrity Protection is on" : "TCC\x27s database columns are not known";
+  my $next;
+  if ($arg1 eq "sip") {
+    $next = "Turn System Integrity Protection off in recovery, then reset the Mac, which removes $pronoun and puts the Mac\x27s own grants back: sudo /usr/local/libexec/bb-box/machine reset";
+  } elsif (@tcc_services) {
+    my @cmds = map { "tccutil reset $_" } @tcc_services;
+    my $cmd_list = @cmds == 1 ? $cmds[0] : join(", ", @cmds[0 .. $#cmds - 1]) . " and $cmds[-1]";
+    my $verb = @cmds == 1 ? "clears" : "clear";
+    my $kinds = @cmds == 1 ? "that kind" : "those kinds";
+    $next = "Run $cmd_list, which $verb the Mac\x27s own grants of $kinds too. Turn those on again in System Settings before the reset, as setup/ssh-pool/README.md lists them, because the helper cannot check them here. Reset the Mac last: sudo /usr/local/libexec/bb-box/machine reset";
+  } else {
+    $next = "Update bb-box and its helper on this Mac, then reset it: sudo /usr/local/libexec/bb-box/machine reset";
+  }
+  print "Could not remove $noun the box left because $why: $listed. $next\n";
+  exit 0;
+}
+exit 2;
+'
+tcc_grants_status() {
+  sip_state=$1
+  fulldisk_state=$2
+  if ! command -v sqlite3 >/dev/null 2>&1; then
+    echo "tcc_grants=unknown:no-sqlite3"
+    return 0
+  fi
+  if [ "$fulldisk_state" != 1 ]; then
+    echo "tcc_grants=unknown:unreadable"
+    return 0
+  fi
+  out=$(sqlite3 -readonly "$ROOT$TCC" 2>/dev/null <<SQL
+.timeout $TCC_STATUS_BUSY_TIMEOUT_MS
+PRAGMA query_only = ON;
+SELECT 'ok|' || count(*) FROM sqlite_master;
+SELECT 'col|' || name FROM pragma_table_info('access') ORDER BY cid;
+SELECT 'row|' || service || '|' || client || '|' || client_type || '|' || typeof(auth_value) || '|' || ifnull(auth_value, '') || '|' || typeof(csreq) || '|' || ifnull(hex(csreq), '')
+FROM access
+WHERE indirect_object_identifier = 'UNUSED'
+  AND (
+    (service = 'kTCCServiceAccessibility' AND (
+      (client = '$CUA_BUNDLE' AND client_type = 0)
+      OR (client = '/usr/bin/osascript' AND client_type = 1)
+      OR (client = '/usr/libexec/sshd-keygen-wrapper' AND client_type = 1)
+    ))
+    OR (service = 'kTCCServiceScreenCapture' AND (
+      (client = '$CUA_BUNDLE' AND client_type = 0)
+      OR (client = '/usr/libexec/sshd-keygen-wrapper' AND client_type = 1)
+    ))
+  );
+SQL
+  )
+  rc=$?
+  printf '%s\n' "$out" | perl -e "$TCC_GRANTS_PERL" status "$rc" "$sip_state" "$ROOT" "$CUA_BUNDLE" "$CUA_APP" "$TCC_COLUMNS_MACOS_26" "$TCC_COLUMNS_MACOS_27"
 }
 UNKNOWN_TCC="TCC's database on this Mac has columns bb-box does not know, as a newer macOS may have, so it writes nothing there. A person grants permissions in System Settings, or a newer bb-box may know them."
 grant_state() {
@@ -911,20 +1221,500 @@ user_tcc() {
 }
 sql() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"; }
 # Each row of TCC database $1 as service, client, type and indirect object, a line each.
-tcc_keys() { sqlite3 "$1" "select service || char(9) || client || char(9) || client_type || char(9) || indirect_object_identifier from access order by 1;" 2>/dev/null; }
-# What the claim saw of the system database, so the reset removes every row
-# added while the box had the Mac: the helper's grants, and the denied rows
-# macOS writes when a program asks.
+tcc_keys() { sqlite3 -readonly -cmd ".timeout $TCC_BUSY_TIMEOUT_MS" "$1" "PRAGMA query_only = ON; select service || char(9) || client || char(9) || client_type || char(9) || indirect_object_identifier from access order by 1;" 2>/dev/null; }
+tcc_probe_live_columns() {
+  probe_action=$1
+  probe_err=$STATE/tcc-probe.err.$$
+  probe_try=0
+  TCC_LIVE_COLUMNS=''
+  TCC_PROBE_ERROR=''
+  probe_msg=''
+  probe_fda_ok=0
+  while [ "$probe_try" -lt "$TCC_RESTORE_TRIES" ]; do
+    probe_try=$((probe_try + 1))
+    if full_disk; then
+      probe_fda_ok=1
+      probe_out=$(sqlite3 -readonly -cmd ".timeout $TCC_BUSY_TIMEOUT_MS" "$ROOT$TCC" "PRAGMA query_only = ON; SELECT name FROM pragma_table_info('access') ORDER BY cid;" 2>"$probe_err")
+      probe_rc=$?
+      probe_msg=$(tail -n 2 "$probe_err" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+      rm -f "$probe_err"
+      if [ "$probe_rc" -eq 0 ]; then
+        TCC_LIVE_COLUMNS=$(printf '%s\n' "$probe_out" | paste -sd ' ' -)
+        return 0
+      fi
+    else
+      probe_fda_ok=0
+      probe_msg=''
+    fi
+    if [ "$probe_try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
+      sleep "$TCC_RETRY_SLEEP"
+    fi
+  done
+  case $probe_msg in
+    *locked* | *busy*)
+      TCC_PROBE_ERROR="Could not $probe_action TCC's system database after $TCC_RESTORE_TRIES tries: ${probe_msg:-database is locked}."
+      return 1
+      ;;
+    *)
+      if [ "$probe_fda_ok" -eq 0 ]; then
+        probe_why="the helper has no Full Disk Access or the database is missing"
+      else
+        probe_why=${probe_msg:-sqlite3 failed}
+      fi
+      TCC_PROBE_ERROR="Could not $probe_action TCC's system database after $TCC_RESTORE_TRIES tries: $probe_why. Make $TCC readable (turn on Allow full disk access for remote users under Remote Login), then reset the Mac: sudo /usr/local/libexec/bb-box/machine reset"
+      return 2
+      ;;
+  esac
+}
+tcc_read_snapshot_meta() {
+  snap_err=$STATE/tcc-snap-probe.err.$$
+  snap_try=0
+  TCC_SNAP_GEN=''
+  TCC_SNAP_COLUMNS=''
+  TCC_SNAP_ERROR=''
+  snap_msg=''
+  while [ "$snap_try" -lt "$TCC_RESTORE_TRIES" ]; do
+    snap_try=$((snap_try + 1))
+    snap_out=$(sqlite3 -readonly "$TCC_SNAPSHOT" 2>"$snap_err" <<SQL
+.bail on
+.timeout $TCC_BUSY_TIMEOUT_MS
+PRAGMA query_only = ON;
+SELECT 'gen|' || value FROM meta WHERE key = 'generation';
+SELECT 'col|' || name FROM pragma_table_info('access') ORDER BY cid;
+SQL
+    )
+    snap_rc=$?
+    snap_msg=$(tail -n 2 "$snap_err" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    rm -f "$snap_err"
+    if [ "$snap_rc" -eq 0 ]; then
+      TCC_SNAP_GEN=$(printf '%s\n' "$snap_out" | sed -n 's/^gen|//p' | head -n 1)
+      TCC_SNAP_COLUMNS=$(printf '%s\n' "$snap_out" | sed -n 's/^col|//p' | paste -sd ' ' -)
+      return 0
+    fi
+    if [ "$snap_try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
+      sleep "$TCC_RETRY_SLEEP"
+    fi
+  done
+  TCC_SNAP_ERROR="Could not read TCC's snapshot after $TCC_RESTORE_TRIES tries: ${snap_msg:-sqlite3 failed}."
+  return 1
+}
 tcc_snapshot() {
-  sip_off && tcc_known "$ROOT$TCC" || return 0
-  tcc_keys "$ROOT$TCC" | sort | put "$STATE/tcc-before"
+  claim_generation=$1
+  rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$TCC_CUA_RESTART"
+  sip_probe
+  sip_status=$?
+  if [ "$sip_status" -eq 2 ]; then
+    printf '%s\n' "$SIP_PROBE_ERROR" >&2
+    return 1
+  fi
+  [ "$sip_status" -eq 0 ] && command -v sqlite3 >/dev/null 2>&1 || return 0
+  tcc_probe_live_columns snapshot
+  probe_status=$?
+  if [ "$probe_status" -eq 1 ]; then
+    printf '%s\n' "$TCC_PROBE_ERROR" >&2
+    return 1
+  fi
+  [ "$probe_status" -eq 0 ] || return 0
+  tcc_columns_known "$TCC_LIVE_COLUMNS" || return 0
+  tmp=$TCC_SNAPSHOT.new.$$
+  err_file=$STATE/tcc-snapshot.err.$$
+  try=0
+  last_err=''
+  while [ "$try" -lt "$TCC_RESTORE_TRIES" ]; do
+    try=$((try + 1))
+    rm -f "$tmp"
+    if (
+      umask 077
+      sqlite3 "$tmp" <<SQL
+.bail on
+.timeout $TCC_BUSY_TIMEOUT_MS
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta (key, value) VALUES ('generation', $(sql "$claim_generation")), ('columns', $(sql "$TCC_LIVE_COLUMNS"));
+ATTACH DATABASE $(sql "$ROOT$TCC") AS live;
+CREATE TABLE access AS SELECT * FROM live.access;
+DETACH DATABASE live;
+SQL
+    ) >/dev/null 2>"$err_file" && [ ! -d "$TCC_SNAPSHOT" ] && mv -f "$tmp" "$TCC_SNAPSHOT" 2>>"$err_file" && [ -f "$TCC_SNAPSHOT" ]; then
+      rm -f "$err_file"
+      return 0
+    fi
+    last_err=$(tail -n 2 "$err_file" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    rm -f "$tmp" "$err_file"
+    if [ "$try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
+      sleep "$TCC_RETRY_SLEEP"
+    fi
+  done
+  printf "Could not snapshot TCC's system database after %s tries: %s.\n" "$TCC_RESTORE_TRIES" "${last_err:-sqlite3 failed}" >&2
+  return 1
+}
+tcc_restore_old_format_once() {
+  live_keys=$(sqlite3 -readonly -cmd ".timeout $TCC_BUSY_TIMEOUT_MS" "$ROOT$TCC" "PRAGMA query_only = ON; select service || char(9) || client || char(9) || client_type || char(9) || indirect_object_identifier from access order by 1;") || return 1
+  [ -n "$live_keys" ] || return 0
+  added=$(printf '%s\n' "$live_keys" | sort | comm -23 - "$STATE/tcc-before")
+  [ -n "$added" ] || return 0
+  {
+    printf '.bail on\n.timeout %s\nBEGIN IMMEDIATE;\n' "$TCC_BUSY_TIMEOUT_MS"
+    printf '%s\n' "$added" | while IFS="$(printf '\t')" read -r service client type object; do
+      number "$type" || continue
+      printf 'DELETE FROM access WHERE service = %s AND client = %s AND client_type = %s AND indirect_object_identifier = %s;\n' \
+        "$(sql "$service")" "$(sql "$client")" "$type" "$(sql "$object")"
+    done
+    printf 'COMMIT;\n'
+  } | sqlite3 "$ROOT$TCC"
+}
+tcc_restore_old_format() {
+  sip_probe
+  sip_status=$?
+  if [ "$sip_status" -eq 1 ]; then
+    rm -f "$STATE/tcc-before" "$STATE/grants"
+    return 0
+  fi
+  [ "$sip_status" -eq 0 ] || fail "$SIP_PROBE_ERROR"
+  command -v sqlite3 >/dev/null 2>&1 ||
+    fail "Could not restore TCC's system database: sqlite3 is missing. Install sqlite3 and make $TCC readable (turn on Allow full disk access for remote users under Remote Login), then reset the Mac: sudo /usr/local/libexec/bb-box/machine reset"
+  tcc_probe_live_columns restore || fail "$TCC_PROBE_ERROR"
+  if ! tcc_columns_known "$TCC_LIVE_COLUMNS"; then
+    rm -f "$STATE/tcc-before" "$STATE/grants"
+    return 0
+  fi
+  err_file=$STATE/tcc-restore.err.$$
+  try=0
+  last_err=''
+  while [ "$try" -lt "$TCC_RESTORE_TRIES" ]; do
+    try=$((try + 1))
+    if tcc_restore_old_format_once >/dev/null 2>"$err_file"; then
+      rm -f "$err_file" "$STATE/tcc-before" "$STATE/grants"
+      return 0
+    fi
+    last_err=$(tail -n 2 "$err_file" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    rm -f "$err_file"
+    if [ "$try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
+      sleep "$TCC_RETRY_SLEEP"
+    fi
+  done
+  fail "Could not restore TCC's system database after $TCC_RESTORE_TRIES tries: ${last_err:-sqlite3 failed}."
+}
+tcc_restore_once() {
+  columns=$1
+  held_generation=$2
+  count_file=$3
+  commit_sql=$4
+  mark_script=$5
+  col_list=$(printf '%s' "$columns" | tr ' ' ',')
+  s_col_list=$(printf '%s' "$columns" | sed 's/[^ ][^ ]*/s.&/g; s/ /, /g')
+  candidates=$(sqlite3 -readonly "$ROOT$TCC" <<SQL
+.bail on
+.timeout $TCC_BUSY_TIMEOUT_MS
+PRAGMA query_only = ON;
+ATTACH DATABASE $(sql "$TCC_SNAPSHOT") AS snap;
+SELECT DISTINCT service || '|' || client || '|' || client_type || '|' || hex(csreq)
+FROM (
+  SELECT service, client, client_type, csreq FROM main.access
+  WHERE typeof(auth_value) = 'integer' AND auth_value = 2 AND typeof(csreq) = 'blob' AND indirect_object_identifier = 'UNUSED'
+  UNION
+  SELECT service, client, client_type, csreq FROM snap.access
+  WHERE typeof(auth_value) = 'integer' AND auth_value = 2 AND typeof(csreq) = 'blob' AND indirect_object_identifier = 'UNUSED'
+)
+WHERE (
+  (service = 'kTCCServiceAccessibility' AND (
+    (client = '$CUA_BUNDLE' AND client_type = 0)
+    OR (client = '/usr/bin/osascript' AND client_type = 1)
+    OR (client = '/usr/libexec/sshd-keygen-wrapper' AND client_type = 1)
+  ))
+  OR (service = 'kTCCServiceScreenCapture' AND (
+    (client = '$CUA_BUNDLE' AND client_type = 0)
+    OR (client = '/usr/libexec/sshd-keygen-wrapper' AND client_type = 1)
+  ))
+);
+SQL
+  ) || return 1
+  healthy_inserts=$(printf '%s\n' "$candidates" | perl -e "$TCC_GRANTS_PERL" healthy-sql 0 0 "$ROOT" "$CUA_BUNDLE" "$CUA_APP" "$TCC_COLUMNS_MACOS_26" "$TCC_COLUMNS_MACOS_27") || return 1
+  rm -f "$count_file" "$commit_sql" "$mark_script"
+  cat >"$mark_script" <<'MARK_EOF' || return 1
+n=$(cat "$TCC_COUNT_FILE" 2>/dev/null)
+commit_tmp=$TCC_COMMIT_SQL.new.$$
+rm -f "$commit_tmp"
+write_commit_sql() {
+  if printf '%s\n' "$@" >"$commit_tmp" && mv -f "$commit_tmp" "$TCC_COMMIT_SQL"; then
+    return 0
+  fi
+  rm -f "$commit_tmp"
+  return 1
+}
+case $n in
+  0)
+    write_commit_sql "COMMIT;" "SELECT 'TCC_RESTORE_COMMITTED';" || exit 1
+    ;;
+  [1-9]*)
+    if printf '%s\n' "$TCC_MARKER_GEN" >"$TCC_MARKER_FILE.new.$$" && mv -f "$TCC_MARKER_FILE.new.$$" "$TCC_MARKER_FILE"; then
+      write_commit_sql "COMMIT;" "SELECT 'TCC_RESTORE_COMMITTED';" || exit 1
+    else
+      rm -f "$TCC_MARKER_FILE.new.$$"
+      write_commit_sql "ROLLBACK;" "SELECT marker_write_failed();" || exit 1
+    fi
+    ;;
+  *)
+    write_commit_sql "ROLLBACK;" "SELECT restore_count_invalid();" || exit 1
+    ;;
+esac
+MARK_EOF
+  restore_out=$(TCC_COUNT_FILE=$count_file TCC_COMMIT_SQL=$commit_sql TCC_MARKER_FILE=$TCC_CUA_RESTART TCC_MARKER_GEN=$held_generation sqlite3 "$ROOT$TCC" <<SQL
+.bail on
+.timeout $TCC_BUSY_TIMEOUT_MS
+ATTACH DATABASE $(sql "$TCC_SNAPSHOT") AS snap;
+CREATE TEMP TABLE healthy_csreq (
+  service TEXT NOT NULL,
+  client TEXT NOT NULL,
+  client_type INTEGER NOT NULL,
+  indirect_object_identifier TEXT NOT NULL,
+  csreq BLOB NOT NULL,
+  PRIMARY KEY (service, client, client_type, indirect_object_identifier, csreq)
+);
+$healthy_inserts
+CREATE TEMP TABLE to_restore (
+  service TEXT NOT NULL,
+  client TEXT NOT NULL,
+  client_type INTEGER NOT NULL,
+  indirect_object_identifier TEXT NOT NULL,
+  PRIMARY KEY (service, client, client_type, indirect_object_identifier)
+);
+BEGIN IMMEDIATE;
+DELETE FROM main.access
+WHERE NOT EXISTS (
+  SELECT 1 FROM snap.access AS s
+  WHERE s.service = main.access.service
+    AND s.client = main.access.client
+    AND s.client_type = main.access.client_type
+    AND s.indirect_object_identifier = main.access.indirect_object_identifier
+)
+AND NOT (
+  typeof(main.access.auth_value) = 'integer'
+  AND main.access.auth_value = 2
+  AND typeof(main.access.csreq) = 'blob'
+  AND EXISTS (
+    SELECT 1 FROM temp.healthy_csreq AS h
+    WHERE h.service = main.access.service
+      AND h.client = main.access.client
+      AND h.client_type = main.access.client_type
+      AND h.indirect_object_identifier = main.access.indirect_object_identifier
+      AND h.csreq IS main.access.csreq
+      AND typeof(h.csreq) = 'blob'
+  )
+);
+INSERT INTO temp.to_restore (service, client, client_type, indirect_object_identifier)
+SELECT s.service, s.client, s.client_type, s.indirect_object_identifier
+FROM snap.access AS s
+LEFT JOIN main.access AS l
+  ON l.service = s.service
+  AND l.client = s.client
+  AND l.client_type = s.client_type
+  AND l.indirect_object_identifier = s.indirect_object_identifier
+WHERE (
+  l.service IS NULL
+  OR (
+    (
+      l.auth_value IS NOT s.auth_value OR typeof(l.auth_value) != typeof(s.auth_value)
+      OR l.auth_reason IS NOT s.auth_reason OR typeof(l.auth_reason) != typeof(s.auth_reason)
+      OR l.auth_version IS NOT s.auth_version OR typeof(l.auth_version) != typeof(s.auth_version)
+      OR l.csreq IS NOT s.csreq OR typeof(l.csreq) != typeof(s.csreq)
+      OR l.policy_id IS NOT s.policy_id OR typeof(l.policy_id) != typeof(s.policy_id)
+      OR l.indirect_object_identifier_type IS NOT s.indirect_object_identifier_type OR typeof(l.indirect_object_identifier_type) != typeof(s.indirect_object_identifier_type)
+      OR l.indirect_object_code_identity IS NOT s.indirect_object_code_identity OR typeof(l.indirect_object_code_identity) != typeof(s.indirect_object_code_identity)
+      OR l.flags IS NOT s.flags OR typeof(l.flags) != typeof(s.flags)
+    )
+    AND NOT (
+      typeof(l.auth_value) = 'integer'
+      AND l.auth_value = 2
+      AND typeof(l.csreq) = 'blob'
+      AND EXISTS (
+        SELECT 1 FROM temp.healthy_csreq AS h
+        WHERE h.service = l.service
+          AND h.client = l.client
+          AND h.client_type = l.client_type
+          AND h.indirect_object_identifier = l.indirect_object_identifier
+          AND h.csreq IS l.csreq
+          AND typeof(h.csreq) = 'blob'
+      )
+      AND NOT (
+        typeof(s.auth_value) = 'integer'
+        AND s.auth_value = 2
+        AND typeof(s.csreq) = 'blob'
+        AND EXISTS (
+          SELECT 1 FROM temp.healthy_csreq AS h
+          WHERE h.service = s.service
+            AND h.client = s.client
+            AND h.client_type = s.client_type
+            AND h.indirect_object_identifier = s.indirect_object_identifier
+            AND h.csreq IS s.csreq
+            AND typeof(h.csreq) = 'blob'
+        )
+      )
+    )
+  )
+);
+INSERT OR REPLACE INTO main.access ($col_list)
+SELECT $s_col_list
+FROM snap.access AS s
+INNER JOIN temp.to_restore AS k
+  ON k.service = s.service
+  AND k.client = s.client
+  AND k.client_type = s.client_type
+  AND k.indirect_object_identifier = s.indirect_object_identifier;
+.once $(sql "$count_file")
+SELECT count(*) FROM temp.to_restore;
+.shell /bin/sh $mark_script
+.read $(sql "$commit_sql")
+SQL
+  ) || return 1
+  if [ "$restore_out" != TCC_RESTORE_COMMITTED ]; then
+    printf 'TCC restore did not commit.\n' >&2
+    return 1
+  fi
+}
+tcc_has_compare_columns() {
+  for col in service client client_type indirect_object_identifier auth_value csreq; do
+    case " $1 " in
+      *" $col "*) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+tcc_check_leftovers() {
+  readonly_why=$1
+  err_file=$STATE/tcc-leftovers.err.$$
+  try=0
+  rows=''
+  last_err=''
+  while [ "$try" -lt "$TCC_RESTORE_TRIES" ]; do
+    try=$((try + 1))
+    if rows=$(sqlite3 -readonly "$ROOT$TCC" 2>"$err_file" <<SQL
+.bail on
+.timeout $TCC_BUSY_TIMEOUT_MS
+PRAGMA query_only = ON;
+ATTACH DATABASE $(sql "$TCC_SNAPSHOT") AS snap;
+SELECT
+  hex(l.service) || '|' ||
+  hex(l.client) || '|' ||
+  l.client_type || '|' ||
+  hex(l.indirect_object_identifier) || '|' ||
+  typeof(l.auth_value) || '|' ||
+  ifnull(l.auth_value, '') || '|' ||
+  typeof(l.csreq) || '|' ||
+  ifnull(hex(l.csreq), '')
+FROM main.access AS l
+WHERE NOT (typeof(l.auth_value) = 'integer' AND l.auth_value = 0)
+  AND NOT EXISTS (
+    SELECT 1 FROM snap.access AS s
+    WHERE s.service = l.service
+      AND s.client = l.client
+      AND s.client_type = l.client_type
+      AND s.indirect_object_identifier = l.indirect_object_identifier
+      AND s.auth_value IS l.auth_value
+      AND typeof(s.auth_value) = typeof(l.auth_value)
+      AND s.csreq IS l.csreq
+      AND typeof(s.csreq) = typeof(l.csreq)
+  )
+ORDER BY l.service, l.client, l.client_type, l.indirect_object_identifier;
+SQL
+    ); then
+      rm -f "$err_file"
+      leftover_msg=$(printf '%s\n' "$rows" | perl -e "$TCC_GRANTS_PERL" leftovers "$readonly_why" 0 "$ROOT" "$CUA_BUNDLE" "$CUA_APP" "$TCC_COLUMNS_MACOS_26" "$TCC_COLUMNS_MACOS_27") ||
+        fail "Could not check TCC's system database for leftover privacy grants."
+      if [ -n "$leftover_msg" ]; then
+        fail "$leftover_msg"
+      fi
+      rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
+      return 0
+    fi
+    last_err=$(tail -n 2 "$err_file" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    rm -f "$err_file"
+    if [ "$try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
+      sleep "$TCC_RETRY_SLEEP"
+    fi
+  done
+  fail "Could not restore TCC's system database after $TCC_RESTORE_TRIES tries: ${last_err:-sqlite3 failed}. Make $TCC readable (turn on Allow full disk access for remote users under Remote Login), then reset the Mac: sudo /usr/local/libexec/bb-box/machine reset"
 }
 tcc_restore() {
-  [ -f "$STATE/tcc-before" ] && sip_off && tcc_known "$ROOT$TCC" || { rm -f "$STATE/tcc-before" "$STATE/grants"; return 0; }
-  tcc_keys "$ROOT$TCC" | sort | comm -23 - "$STATE/tcc-before" | while IFS="$(printf '\t')" read -r service client type object; do
-    sqlite3 "$ROOT$TCC" "DELETE FROM access WHERE service = $(sql "$service") AND client = $(sql "$client") AND client_type = $type AND indirect_object_identifier = $(sql "$object");"
+  held_generation=$1
+  if [ -e "$TCC_CUA_RESTART" ] && [ "$(cat "$TCC_CUA_RESTART" 2>/dev/null)" != "$held_generation" ]; then
+    rm -f "$TCC_CUA_RESTART"
+  fi
+  if [ ! -f "$TCC_SNAPSHOT" ]; then
+    if [ -f "$STATE/tcc-before" ]; then
+      tcc_restore_old_format
+    else
+      rm -f "$STATE/grants"
+    fi
+    return 0
+  fi
+  sip_probe
+  sip_status=$?
+  [ "$sip_status" -ne 2 ] || fail "$SIP_PROBE_ERROR"
+  command -v sqlite3 >/dev/null 2>&1 ||
+    fail "Could not restore TCC's system database: sqlite3 is missing. Install sqlite3 and make $TCC readable (turn on Allow full disk access for remote users under Remote Login), then reset the Mac: sudo /usr/local/libexec/bb-box/machine reset"
+  tcc_read_snapshot_meta || fail "$TCC_SNAP_ERROR"
+  if [ "$TCC_SNAP_GEN" != "$held_generation" ]; then
+    rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
+    return 0
+  fi
+  if ! tcc_columns_known "$TCC_SNAP_COLUMNS"; then
+    rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
+    return 0
+  fi
+  tcc_probe_live_columns restore || fail "$TCC_PROBE_ERROR"
+  if [ "$sip_status" -eq 1 ]; then
+    if tcc_has_compare_columns "$TCC_LIVE_COLUMNS"; then
+      tcc_check_leftovers sip
+    else
+      rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
+    fi
+    return 0
+  fi
+  if ! tcc_columns_known "$TCC_LIVE_COLUMNS" || [ "$TCC_LIVE_COLUMNS" != "$TCC_SNAP_COLUMNS" ]; then
+    if tcc_has_compare_columns "$TCC_LIVE_COLUMNS"; then
+      tcc_check_leftovers schema
+    else
+      rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
+    fi
+    return 0
+  fi
+  had_marker=0
+  [ ! -e "$TCC_CUA_RESTART" ] || had_marker=1
+  err_file=$STATE/tcc-restore.err.$$
+  count_file=$STATE/tcc-restore.count.$$
+  commit_sql=$STATE/tcc-restore.commit.$$
+  mark_script=$STATE/tcc-restore.mark.$$
+  try=0
+  last_err=''
+  while [ "$try" -lt "$TCC_RESTORE_TRIES" ]; do
+    try=$((try + 1))
+    if tcc_restore_once "$TCC_LIVE_COLUMNS" "$held_generation" "$count_file" "$commit_sql" "$mark_script" >/dev/null 2>"$err_file"; then
+      restored=$(cat "$count_file" 2>/dev/null)
+      rm -f "$err_file" "$count_file" "$commit_sql" "$mark_script"
+      if [ "$had_marker" -eq 0 ] && { ! number "$restored" || [ "$restored" -eq 0 ]; }; then
+        rm -f "$TCC_CUA_RESTART"
+      fi
+      rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
+      return 0
+    fi
+    restored=$(cat "$count_file" 2>/dev/null)
+    last_err=$(tail -n 2 "$err_file" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    rm -f "$err_file" "$count_file" "$commit_sql" "$mark_script"
+    if [ "$had_marker" -eq 0 ] || { number "$restored" && [ "$restored" -gt 0 ]; }; then
+      rm -f "$TCC_CUA_RESTART"
+      had_marker=0
+    fi
+    if [ "$try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
+      sleep "$TCC_RETRY_SLEEP"
+    fi
   done
-  rm -f "$STATE/tcc-before" "$STATE/grants"
+  fail "Could not restore TCC's system database after $TCC_RESTORE_TRIES tries: ${last_err:-sqlite3 failed}."
+}
+restart_cua_if_needed() {
+  [ -e "$TCC_CUA_RESTART" ] || return 0
+  launchctl kickstart -k "gui/$1/com.trycua.cua-driver" >/dev/null 2>&1 || :
+  rm -f "$TCC_CUA_RESTART"
 }
 # With SIP off the sweep removes an old user's ProtectedSystem container
 # (its TCC.db) and /private/var/folders entry. Those of users reset while SIP
@@ -1320,8 +2110,11 @@ claim() {
     quit 3 "Another box holds the Mac."
   fi
   rm -f "$STATE/owner.new.$$"
+  if ! snapshot_err=$(tcc_snapshot "$current" 2>&1); then
+    rm -f "$STATE/owner" "$TCC_SNAPSHOT"
+    fail "${snapshot_err:-Could not snapshot the system privacy database.}"
+  fi
   default_grants "$user" || :
-  tcc_snapshot
   signing_identity "$user" "$uid" || :
   # Set already by the reset, but not for the first user, which init makes.
   hidpi "$user" "$uid" || :
@@ -1337,7 +2130,7 @@ claim() {
       chmod 440 "$rule.new" && visudo -cqf "$rule.new" >/dev/null 2>&1 &&
       mv -f "$rule.new" "$rule"
   }; then
-    rm -f "$home/.ssh/authorized_keys" "$rule" "$rule.new" "$STATE/owner"
+    rm -f "$home/.ssh/authorized_keys" "$rule" "$rule.new" "$STATE/owner" "$TCC_SNAPSHOT"
     fail "Could not lend box user $user."
   fi
   printf 'user=%s\nuid=%s\n' "$user" "$uid"
@@ -1401,14 +2194,14 @@ finish() {
     for other in $(box_names); do [ "$other" = "$next_user" ] || remove_user "$other"; done
     for other in $(ipc_orphans); do remove_ipc "$other" "$other"; done
   fi
-  # The permissions granted, or asked for, while the box had the Mac (058).
-  tcc_restore
+  tcc_restore "$held"
   old_leftovers
 
   # 5. Check that nothing of theirs is left, and that the next user is at the console.
   problem=$(dirt "$next_user" | head -n 1)
   [ -z "$problem" ] || fail "The reset left $problem."
   sign_in "$next_user"
+  restart_cua_if_needed "$next_uid"
   # Made now the user is signed in, so a claim has only to unlock it.
   signing_identity "$next_user" "$next_uid" || :
   default_grants "$next_user" || :

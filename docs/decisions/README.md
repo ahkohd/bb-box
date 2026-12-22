@@ -63,7 +63,7 @@ which records still stand as written. The current design as a whole is in
 | [055](055-cloud-boxes-run-on-cloud-hosts-first-and-a-cloud-vm-per-box-later.md) | Cloud boxes run on cloud hosts first, and a cloud VM per box later | Not built yet |
 | [056](056-linux-x11-desktops-add-a-selkies-stream-and-rfb-stays-for-the-rest-tuned.md) | Linux X11 desktops add a Selkies stream, and RFB stays for the rest, tuned | Current, amended: video for every viewer, on by default |
 | [057](057-linux-boxes-can-be-proxmox-vms-for-their-own-kernel.md) | Linux boxes can be Proxmox VMs, for their own kernel | Proposed |
-| [058](058-a-mac-with-sip-off-grants-its-box-users-macos-permissions.md) | A Mac with SIP off grants its box users macOS permissions | Current; extended to Namespace's Macs and macOS 26 by 095 |
+| [058](058-a-mac-with-sip-off-grants-its-box-users-macos-permissions.md) | A Mac with SIP off grants its box users macOS permissions | Current; extended to Namespace's Macs and macOS 26 by 095; partly superseded by 141, on noting only row keys at claim and deleting only added rows at reset |
 | [059](059-agents-record-their-desktop-box-with-box-record.md) | Agents record their desktop box with box_record | Accepted |
 | [060](060-every-desktop-streams-as-video-through-one-viewer.md) | Every desktop streams as video through one viewer | Accepted |
 | [061](061-a-box-can-be-resized-live-where-its-backend-can-and-restarted-only-when-asked.md) | A box can be resized after it is made, live where its backend can, and restarted only when asked | Accepted |
@@ -145,3 +145,4 @@ which records still stand as written. The current design as a whole is in
 | [138](138-a-backend-can-come-from-another-plugin.md) | A backend can come from another plugin | Accepted |
 | [139](139-a-boxs-env-file-keeps-a-threads-own-bb-thread-id.md) | A box's env file keeps a thread's own BB_THREAD_ID | Accepted |
 | [140](140-docker-doctor-removes-leftover-probes-after-required-checks.md) | Docker doctor removes expired leftover probes after required checks | Accepted; partly supersedes 137 on when doctor removes leftover probes |
+| [141](141-a-pool-mac-restores-its-system-privacy-grants-and-reports-missing-ones.md) | A pool Mac restores its system privacy grants and reports missing ones | Accepted; extends 047 and 058; partly supersedes 058, on noting only row keys at claim and deleting only added rows at reset |

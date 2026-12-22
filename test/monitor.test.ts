@@ -543,3 +543,25 @@ test("the doctor shows the Monitor's settings, and warns when background monitor
   assert.equal(monitorChecks(on, [{ type: "summary", timestamp: now - 60_000 }, { type: "error", timestamp: now - 30_000 }], now)[1]?.status, "warn");
   assert.equal(monitorChecks(on, [], now)[1]?.status, "warn");
 });
+
+test("the Monitor attaches backend guest issues, such as missing Mac privacy grants, to a box snapshot's health (141)", async (t) => {
+  const hostEntry = monitorHandlers();
+  t.after(() => hostEntry.dispose());
+  const reading: MonitorSnapshot = { ...(await hostEntry.handlers.monitor({ refreshIntervalMs: 5000, force: true })), health: { status: "healthy", issues: [] } };
+  const { monitor } = await startTestMonitor(t, {
+    deps: {
+      hosts: async () => HOSTS,
+      boxes: async () => [{ id: "box_mac", name: "mac-1", ready: true, hostId: "host_mac", os: "macos", commands: true, slot: null }],
+      hostSnapshot: async () => reading,
+      boxIssues: async (boxId) =>
+        boxId === "box_mac"
+          ? [{ severity: "warning", label: "Privacy grants", message: "Missing macOS privacy grants on mac-1: Accessibility for Cua Driver." }]
+          : [],
+    },
+  });
+  const snapshot = await monitor.machine("host_mac", true);
+  assert.equal(snapshot.health.status, "warning");
+  assert.deepEqual(snapshot.health.issues, [
+    { severity: "warning", label: "Privacy grants", message: "Missing macOS privacy grants on mac-1: Accessibility for Cua Driver." },
+  ]);
+});

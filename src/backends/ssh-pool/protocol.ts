@@ -2,6 +2,7 @@
 // or machine-mac.sh on a Mac (047). The admin user runs it through sudo.
 // Input and output are name=value lines, and the exit code says what happened.
 
+import { factsOnly } from "../../core/advice.ts";
 import type { BoxGrants, BoxIdentity, GrantAnswer, GrantBlock, GrantPermission, GrantRequest } from "../types.ts";
 
 /** Where setup.sh installs the helper, run as root through sudo. */
@@ -145,6 +146,20 @@ function parseSlotsSummary(values: ReadonlyMap<string, string>): SlotsSummary | 
   };
 }
 
+export type RequiredMacGrantId =
+  | "accessibility:com.trycua.driver"
+  | "accessibility:/usr/bin/osascript"
+  | "accessibility:/usr/libexec/sshd-keygen-wrapper"
+  | "screen-recording:com.trycua.driver"
+  | "screen-recording:/usr/libexec/sshd-keygen-wrapper";
+
+export type MacGrantsUnknownReason = "no-sqlite3" | "unreadable" | "unknown-schema" | "unreadable-requirement" | "unknown";
+
+export type MacRequiredGrants =
+  | { readonly state: "ok" }
+  | { readonly state: "missing"; readonly missing: readonly RequiredMacGrantId[] }
+  | { readonly state: "unknown"; readonly reason: MacGrantsUnknownReason };
+
 /** A Mac's own status (047). */
 export interface MacStatus {
   /** macOS's version, such as 26.0. */
@@ -162,6 +177,7 @@ export interface MacStatus {
   readonly fullDisk: boolean;
   /** Cua Driver's grants in the box user's session, given only by `status grants`. */
   readonly grants: CuaGrants | null;
+  readonly requiredGrants: MacRequiredGrants | null;
   /**
    * Xcode and its Simulator runtimes. `status xcode` finds them again; plain
    * status gives the runtimes it last found. Null from a helper too old to say.
@@ -234,6 +250,41 @@ function granted(value: string | undefined): boolean | null {
   return value === "1" ? true : value === "0" ? false : null;
 }
 
+const REQUIRED_MAC_GRANTS: ReadonlySet<string> = new Set<RequiredMacGrantId>([
+  "accessibility:com.trycua.driver",
+  "accessibility:/usr/bin/osascript",
+  "accessibility:/usr/libexec/sshd-keygen-wrapper",
+  "screen-recording:com.trycua.driver",
+  "screen-recording:/usr/libexec/sshd-keygen-wrapper",
+]);
+
+const UNKNOWN_MAC_GRANT_REASONS: ReadonlySet<string> = new Set<MacGrantsUnknownReason>([
+  "no-sqlite3",
+  "unreadable",
+  "unknown-schema",
+  "unreadable-requirement",
+  "unknown",
+]);
+
+function parseRequiredGrants(value: string | undefined): MacRequiredGrants | null {
+  if (value === undefined) return null;
+  if (value === "ok") return { state: "ok" };
+  if (value === "unknown") return { state: "unknown", reason: "unknown" };
+  if (value.startsWith("unknown:")) {
+    const reason = value.slice("unknown:".length);
+    return { state: "unknown", reason: UNKNOWN_MAC_GRANT_REASONS.has(reason) ? (reason as MacGrantsUnknownReason) : "unknown" };
+  }
+  if (value.startsWith("missing:")) {
+    const missing = value
+      .slice("missing:".length)
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item): item is RequiredMacGrantId => REQUIRED_MAC_GRANTS.has(item));
+    if (missing.length) return { state: "missing", missing };
+  }
+  return { state: "unknown", reason: "unknown" };
+}
+
 export function parseStatus(stdout: string): MachineStatus {
   const values = fields(stdout);
   const marker = values.get("marker");
@@ -281,6 +332,7 @@ export function parseStatus(stdout: string): MachineStatus {
             grants: values.has("accessibility")
               ? { accessibility: granted(values.get("accessibility")), screenRecording: granted(values.get("screenrecording")), input: granted(values.get("input")) }
               : null,
+            requiredGrants: parseRequiredGrants(values.get("tcc_grants")),
             xcode: values.has("xcode") ? { version: values.get("xcode") || null, runtimes: listed(values.get("runtimes")) } : null,
             leftovers: values.has("leftovers") ? { count: whole(values.get("leftovers")) ?? 0, kib: whole(values.get("leftovers_kib")) ?? 0 } : null,
             openHomes: values.has("openhomes") ? words(values.get("openhomes")) : null,
@@ -372,4 +424,15 @@ export function parseGranted(stdout: string): BoxGrants {
   const values = fields(stdout);
   const signing = values.get("signing");
   return { blockedBy: grantBlockOf(values), signingIdentity: signing === undefined ? null : signing === "1", grants };
+}
+
+const PERSON_STEP_START = /^(?:Make|Install|Remove|Sign|Turn|Run|Reset|Fix|Check|Open|Release|Update)\b/;
+
+export function outOfServiceFact(reason: string | null): string {
+  if (!reason) return "a reset failed.";
+  const kept = reason
+    .split(/(?<=[.!?])\s+/)
+    .filter((sentence) => !PERSON_STEP_START.test(sentence.trim()));
+  const fact = (kept.length ? kept.join(" ") : reason).trim();
+  return factsOnly(fact, "A reset failed.");
 }
