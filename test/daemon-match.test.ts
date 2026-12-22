@@ -1,6 +1,6 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -414,5 +414,173 @@ esac
       "worker-full|author|c@example.com",
       `worker fallback exports complete allOf group (${awkBin ?? "default"})`,
     );
+
+    assert.equal(
+      runScenario(
+        `    1     0 1-00:00:00 /sbin/launchd\n  500     1   00:05:00 node --use-system-ca ${DAEMON_PATH}\n  501   500      00:02 (sleep)\n  502   500      01:00 ${WORKER_COMMAND}\n`,
+        `  501 (sleep)\n  502 ${WORKER_COMMAND} GH_TOKEN=from-worker\n`,
+        awkBin,
+      ),
+      "from-worker|unset|unset",
+      `zombie holder falls back to worker (${awkBin ?? "default"})`,
+    );
+
+    assert.equal(
+      runScenario(
+        `    1     0 1-00:00:00 /sbin/launchd\n  500     1   00:05:00 node --use-system-ca ${DAEMON_PATH}\n  501   500      00:02 sleep 1800\n  502   500      01:00 ${WORKER_COMMAND}\n`,
+        `  501 sleep 1800\n  502 ${WORKER_COMMAND} GH_TOKEN=from-worker\n`,
+        awkBin,
+      ),
+      "from-worker|unset|unset",
+      `unreadable holder environment falls back to worker (${awkBin ?? "default"})`,
+    );
+
+    assert.equal(
+      runScenario(
+        `    1     0 1-00:00:00 /sbin/launchd\n  500     1   00:05:00 node --use-system-ca ${DAEMON_PATH}\n  501   500      00:02 sleep 1800\n  502   500      01:00 ${WORKER_COMMAND}\n`,
+        `  502 ${WORKER_COMMAND} GH_TOKEN=from-worker\n`,
+        awkBin,
+      ),
+      "from-worker|unset|unset",
+      `holder that ended before ps -E falls back to worker (${awkBin ?? "default"})`,
+    );
   }
+});
+
+test("Linux loader falls back to BB workers when a holder is killed, becomes a zombie, has an unreadable environment, or expires on its own", async (t) => {
+  const daemon = await fakeDaemon([{ GH_TOKEN: "from-worker" }]);
+  t.after(daemon.stop);
+  const envDir = tempDir("linux-dead-holder");
+  writeFileSync(join(envDir, "env"), envScript("linux", {}, { names: ["GH_TOKEN"], parent: daemon.parent }));
+  const load = (extraPath?: string) => {
+    const out = spawnSync("sh", ["-c", '. ./env && printf %s "${GH_TOKEN:-unset}"'], {
+      cwd: envDir,
+      encoding: "utf8",
+      env: { PATH: extraPath ? `${extraPath}:${process.env.PATH ?? "/usr/bin:/bin"}` : (process.env.PATH ?? "/usr/bin:/bin") },
+    });
+    assert.equal(out.status, 0, out.stderr);
+    return out.stdout;
+  };
+
+  const holderStarted = daemon.start({ GH_TOKEN: "from-holder", [HOLDER_MARK]: HOLDER_MARK_VALUE });
+  for (let i = 0; i < 100 && !holderStarted(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(load(), "from-holder");
+
+  const holderPid = Number(
+    execFileSync(
+      "sh",
+      [
+        "-c",
+        `for p in /proc/[0-9]*/environ; do grep -qz '^${HOLDER_MARK}=${HOLDER_MARK_VALUE}$' "$p" 2>/dev/null && grep -qz '^GH_TOKEN=from-holder$' "$p" 2>/dev/null && { echo "$p"; break; }; done`,
+      ],
+      { encoding: "utf8" },
+    )
+      .trim()
+      .split("/")[2],
+  );
+  assert.ok(Number.isInteger(holderPid) && holderPid > 1);
+  process.kill(holderPid, "SIGKILL");
+  for (let i = 0; i < 100; i++) {
+    try {
+      process.kill(holderPid, 0);
+    } catch {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(load(), "from-worker", "killed holder falls back to worker");
+
+  const workerPid = daemon.workers()[0]!;
+  const psDir = tempDir("linux-unreadable-ps");
+  const unreadablePlain = `    1     0      5000 /sbin/init\n  500     1       100 node ${DAEMON_PATH}\n999999   500         1 sleep 1800\n${String(workerPid).padStart(5)}   500       100 ${WORKER_COMMAND}\n`;
+  writeFileSync(join(psDir, "plain"), unreadablePlain);
+  writeFileSync(join(psDir, "ps"), `#!/bin/sh\ncat '${psDir}/plain'\n`, { mode: 0o755 });
+  const unreadableEnvDir = tempDir("linux-unreadable-env");
+  writeFileSync(join(unreadableEnvDir, "env"), envScript("linux", {}, { names: ["GH_TOKEN"], parent: PARENT }));
+  const unreadableRun = spawnSync("sh", ["-c", '. ./env && printf %s "${GH_TOKEN:-unset}"'], {
+    cwd: unreadableEnvDir,
+    encoding: "utf8",
+    env: { PATH: `${psDir}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+  });
+  assert.equal(unreadableRun.status, 0, unreadableRun.stderr);
+  assert.equal(unreadableRun.stdout, "from-worker", "unreadable holder environ falls back to worker");
+
+  const zombieDaemonScript = join(tempDir("zombie-daemon"), "daemon-bundle.mjs");
+  writeFileSync(
+    zombieDaemonScript,
+    `import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+spawn("perl", ["-e", 'if (fork() == 0) { exec("env", "${HOLDER_MARK}=${HOLDER_MARK_VALUE}", "GH_TOKEN=from-zombie", "true") } sleep 60'], {
+  env: { PATH: process.env.PATH, GH_TOKEN: "from-worker-with-zombie" },
+  stdio: "ignore",
+});
+writeFileSync(${JSON.stringify(`${zombieDaemonScript}.ready`)}, "");
+setInterval(() => {}, 60000);
+`,
+  );
+  const zombieDaemon = spawn(process.execPath, [zombieDaemonScript], { detached: true, stdio: "ignore", env: { PATH: process.env.PATH } });
+  t.after(() => {
+    try {
+      process.kill(-zombieDaemon.pid!, "SIGKILL");
+    } catch {}
+  });
+  let sawZombie = false;
+  for (let i = 0; i < 120 && !sawZombie; i++) {
+    const rows = execFileSync("ps", ["-eo", "pid=,ppid=,stat="], { encoding: "utf8" })
+      .split("\n")
+      .map((line) => line.trim().split(/\s+/))
+      .filter((parts) => parts.length >= 3);
+    const workers = new Set(rows.filter(([, ppid]) => Number(ppid) === zombieDaemon.pid).map(([pid]) => Number(pid)));
+    sawZombie = rows.some(([, ppid, stat]) => workers.has(Number(ppid)) && stat!.startsWith("Z"));
+    if (!sawZombie) await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(sawZombie, true, "zombie child exists below daemon");
+  const zombieEnvDir = tempDir("zombie-env");
+  writeFileSync(join(zombieEnvDir, "env"), envScript("linux", {}, { names: ["GH_TOKEN"], parent: zombieDaemonScript }));
+  const zombieRun = spawnSync("sh", ["-c", '. ./env && printf %s "${GH_TOKEN:-unset}"'], {
+    cwd: zombieEnvDir,
+    encoding: "utf8",
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+  });
+  assert.equal(zombieRun.status, 0, zombieRun.stderr);
+  assert.equal(zombieRun.stdout, "from-worker-with-zombie", "zombie holder falls back to worker");
+
+  const expiringDaemonScript = join(tempDir("expiring-daemon"), "daemon-bundle.mjs");
+  writeFileSync(
+    expiringDaemonScript,
+    `import { spawn } from "node:child_process";
+spawn("sleep", ["300"], { env: { PATH: process.env.PATH, GH_TOKEN: "from-worker-after-expiry" }, stdio: "ignore" });
+spawn("sleep", ["1"], { env: { PATH: process.env.PATH, ${HOLDER_MARK}: ${JSON.stringify(HOLDER_MARK_VALUE)}, GH_TOKEN: "from-expiring-holder" }, stdio: "ignore" });
+setInterval(() => {}, 60000);
+`,
+  );
+  const expiringDaemon = spawn(process.execPath, [expiringDaemonScript], { detached: true, stdio: "ignore", env: { PATH: process.env.PATH } });
+  t.after(() => {
+    try {
+      process.kill(-expiringDaemon.pid!, "SIGKILL");
+    } catch {}
+  });
+  const expiringEnvDir = tempDir("expiring-env");
+  writeFileSync(join(expiringEnvDir, "env"), envScript("linux", {}, { names: ["GH_TOKEN"], parent: expiringDaemonScript }));
+  const readExpiring = () => {
+    const run = spawnSync("sh", ["-c", '. ./env && printf %s "${GH_TOKEN:-unset}"'], {
+      cwd: expiringEnvDir,
+      encoding: "utf8",
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    });
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout;
+  };
+  let sawExpiring = false;
+  for (let i = 0; i < 40 && !sawExpiring; i++) {
+    if (readExpiring() === "from-expiring-holder") sawExpiring = true;
+    else await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(sawExpiring, true, "short-lived holder wins while alive");
+  let fellBack = false;
+  for (let i = 0; i < 80 && !fellBack; i++) {
+    if (readExpiring() === "from-worker-after-expiry") fellBack = true;
+    else await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(fellBack, true, "unrenewed holder exits on its own and loader falls back to worker");
 });

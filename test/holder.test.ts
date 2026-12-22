@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import { spawn } from "node:child_process";
 import { HOLDER_MARK, HOLDER_MARK_VALUE } from "../src/core/holder-mark.ts";
-import { holderCommand } from "../src/host/access.ts";
+import { HOLDER_RENEW_AFTER_MS, HOLDER_TTL_SECONDS, holderCommand } from "../src/host/access.ts";
 import { hostEntry } from "../src/host/entry.ts";
 import { Holders, RETIRED_TITLE, type AccessAnswer, type FreshHolderTarget, type HolderTarget, type RetiredTerminals } from "../src/plugin/holder.ts";
 
@@ -186,14 +186,21 @@ async function gone(pid: number): Promise<boolean> {
   return !alive(pid);
 }
 
-test("on Windows, which has no sleep, the held process is Node waiting for ever (#560)", async (t) => {
-  assert.deepEqual(holderCommand("linux"), ["sleep", "2147483647"]);
+test("on Windows, which has no sleep, the held process is Node waiting for HOLDER_TTL_SECONDS (#560)", async (t) => {
+  assert.deepEqual(holderCommand("linux"), ["sleep", String(HOLDER_TTL_SECONDS)]);
+  assert.equal(HOLDER_TTL_SECONDS, 1_800);
   const [program, ...args] = holderCommand("win32");
   assert.equal(program, process.execPath);
   const child = spawn(program!, args, { stdio: "ignore" });
   t.after(() => child.kill("SIGKILL"));
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  await new Promise((resolve) => setTimeout(resolve, 250));
   assert.equal(child.exitCode, null, "it is still running");
+
+  const [shortProgram, ...shortArgs] = holderCommand("win32", 1);
+  const expiring = spawn(shortProgram!, shortArgs, { stdio: "ignore" });
+  t.after(() => expiring.kill("SIGKILL"));
+  const exited = await new Promise<number | null>((resolve) => expiring.once("exit", (code) => resolve(code)));
+  assert.equal(exited, 0, "a Windows holder ends by itself when its TTL elapses");
 });
 
 test("the host entry holds a process with the call's variables, kept until they change, with a lease on its worker", { skip: process.platform !== "linux" && "reads /proc" }, async (t) => {
@@ -490,4 +497,49 @@ test("when a removal races between the fresh read and a holder swap, the post-ch
   await holders.ensure("host_a", { names: ["GH_TOKEN"] }, async () => state);
   await settle();
   assert.deepEqual(w.calls.map((c) => c.names), [["GH_TOKEN"], ["GH_TOKEN"], []]);
+});
+
+test("the host entry renews a holder before expiry starting the new one before ending the old one, and replaces a dead holder", { skip: process.platform !== "linux" && "reads /proc" }, async (t) => {
+  let clock = 1_000_000;
+  let holdEmpty = false;
+  const harness = experimental_createHostEntryHarness(
+    hostEntry({
+      access: {
+        command: ["sleep", "300"],
+        now: () => clock,
+        readProc: async (path) => (holdEmpty ? Buffer.alloc(0) : readFile(path)),
+      },
+    }),
+  );
+  t.after(() => harness.experimental_dispose());
+  const saved = process.env.BBBOX_TEST_TOKEN;
+  t.after(() => (saved === undefined ? delete process.env.BBBOX_TEST_TOKEN : (process.env.BBBOX_TEST_TOKEN = saved)));
+  process.env.BBBOX_TEST_TOKEN = "stable-value";
+
+  const first = await harness.experimental_call("access", { names: ["BBBOX_TEST_TOKEN"] });
+  assert.equal(first.started, true);
+  assert.ok(first.pid && alive(first.pid));
+
+  clock += HOLDER_RENEW_AFTER_MS - 1;
+  const kept = await harness.experimental_call("access", { names: ["BBBOX_TEST_TOKEN"] });
+  assert.equal(kept.started, false);
+  assert.equal(kept.pid, first.pid, "holder is reused while younger than HOLDER_RENEW_AFTER_MS");
+
+  clock += 1;
+  holdEmpty = true;
+  const renewing = harness.experimental_call("access", { names: ["BBBOX_TEST_TOKEN"] });
+  assert.equal(await wentOn(renewing), false, "renewal waits until the replacement populates /proc");
+  assert.equal(alive(first.pid), true, "the old holder stays alive while the replacement starts");
+  holdEmpty = false;
+  const renewed = await renewing;
+  assert.equal(renewed.started, true);
+  assert.ok(renewed.pid && renewed.pid !== first.pid);
+  assert.equal(environ(renewed.pid).get("BBBOX_TEST_TOKEN"), "stable-value");
+  assert.ok(await gone(first.pid), "the old holder ends only after the replacement is ready");
+
+  process.kill(renewed.pid, "SIGKILL");
+  assert.ok(await gone(renewed.pid));
+  const replaced = await harness.experimental_call("access", { names: ["BBBOX_TEST_TOKEN"] });
+  assert.equal(replaced.started, true);
+  assert.ok(replaced.pid && replaced.pid !== renewed.pid && alive(replaced.pid));
 });
