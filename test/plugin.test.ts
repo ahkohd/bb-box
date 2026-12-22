@@ -1372,7 +1372,7 @@ test("workspace and box paths", () => {
 });
 
 test("a ready box becomes a BB machine, and its machine goes before the box", async (t) => {
-  const daemon = await fakeDaemon([{ GH_TOKEN: "value-token", MACHINE_VAR: "value-machine", PROJECT_VAR: "value-project", UNLISTED: "value-unlisted" }]);
+  const daemon = await fakeDaemon([{ BB_PROJECT_ID: PROJECT, GH_TOKEN: "value-token", MACHINE_VAR: "value-machine", PROJECT_VAR: "value-project", UNLISTED: "value-unlisted" }]);
   t.after(daemon.stop);
   const { harness, app, world, tool } = await start(undefined, { daemonParent: daemon.parent });
   t.after(() => harness.lifecycle.dispose());
@@ -1435,8 +1435,8 @@ test("a ready box becomes a BB machine, and its machine goes before the box", as
       "git ls-remote --get-url git@github.com:o/r.git",
   });
   assert.match(text(shells), /stdout:\n# Added by bb-box: .*\nvalue-machine\n(.*\n)*.*gh auth git-credential\nhttps:\/\/github\.com\/o\/r\.git\n/);
-  // BB was asked for the names once, as the box started, and not again for each command.
-  assert.deepEqual(world.names.sort(), [PROJECT, "system"]);
+  // BB was asked for the names as the box started and afresh before the initial holder call, and not again for each command.
+  assert.deepEqual(world.names.sort(), [PROJECT, PROJECT, "system", "system"]);
 
   await tool("box_release", { box: box.name });
   assert.deepEqual(world.events, [`create host-${box.id}`, `delete host-${box.id}`]);

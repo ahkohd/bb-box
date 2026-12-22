@@ -146,4 +146,5 @@ which records still stand as written. The current design as a whole is in
 | [139](139-a-boxs-env-file-keeps-a-threads-own-bb-thread-id.md) | A box's env file keeps a thread's own BB_THREAD_ID | Accepted; its env-file stamp is extended by 142 |
 | [140](140-docker-doctor-removes-leftover-probes-after-required-checks.md) | Docker doctor removes expired leftover probes after required checks | Accepted; partly supersedes 137 on when doctor removes leftover probes |
 | [141](141-a-pool-mac-restores-its-system-privacy-grants-and-reports-missing-ones.md) | A pool Mac restores its system privacy grants and reports missing ones | Accepted; extends 047 and 058; partly supersedes 058, on noting only row keys at claim and deleting only added rows at reset |
-| [142](142-a-boxs-env-file-tracks-the-variable-names-bb-gives-it.md) | A box's env file tracks the variable names BB gives it | Accepted; extends 139 |
+| [142](142-a-boxs-env-file-tracks-the-variable-names-bb-gives-it.md) | A box's env file tracks the variable names BB gives it | Accepted; extends 139; points 1, 3 and 4 partly superseded by 143 |
+| [143](143-the-access-holder-holds-only-fresh-listed-names-and-wins-over-workers.md) | The access holder holds only fresh listed names and wins over workers | Accepted; extends and partly supersedes 142 |

@@ -458,21 +458,35 @@ export interface SetupOptions {
   readonly liveChecks?: boolean;
 }
 
-function awaitedNames(names: readonly string[]): readonly string[] | undefined {
+function awaitedNames(names: readonly string[], allOf: readonly (readonly string[])[] = []): readonly string[] | undefined {
   if (names.includes("GH_TOKEN")) return ["GH_TOKEN"];
-  return names.length > 0 ? undefined : NOTHING_COMES;
+  return names.length > 0 || allOf.length > 0 ? undefined : NOTHING_COMES;
 }
 
 interface ScopeEnvironment {
   readonly names: readonly string[];
+  readonly ownNames: readonly string[];
   readonly gitStatus: string;
 }
 
-function includesBuiltInGit(system: ScopeEnvironment, project: ScopeEnvironment | null): boolean {
-  if (!project) return system.gitStatus === "logged in" || system.gitStatus === "overridden";
-  if (project.gitStatus === "logged in") return true;
-  if (project.gitStatus === "overridden") return system.gitStatus === "logged in" || system.gitStatus === "overridden";
-  return false;
+function builtInGitAccess(
+  system: ScopeEnvironment,
+  project: ScopeEnvironment | null,
+  explicit: readonly string[],
+): { readonly names: readonly string[]; readonly allOf: readonly (readonly string[])[] } {
+  const conditionalIdentity = () =>
+    GIT_IDENTITY_NAMES.every((name) => explicit.includes(name)) ? [] : [GIT_IDENTITY_NAMES];
+  if (!project) {
+    if (system.gitStatus === "logged in") return { names: DAEMON_NAMES, allOf: [] };
+    if (system.gitStatus === "overridden") return { names: NOTHING_COMES, allOf: conditionalIdentity() };
+    return { names: NOTHING_COMES, allOf: [] };
+  }
+  if (project.gitStatus === "logged in") return { names: DAEMON_NAMES, allOf: [] };
+  if (project.gitStatus === "overridden") {
+    if (system.gitStatus === "logged in") return { names: DAEMON_NAMES, allOf: [] };
+    if (system.gitStatus === "overridden") return { names: NOTHING_COMES, allOf: conditionalIdentity() };
+  }
+  return { names: NOTHING_COMES, allOf: [] };
 }
 
 export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promise<BbBox> {
@@ -600,6 +614,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     },
     logError,
     log: (message) => bb.log.info(message),
+    ...(options.now ? { now: options.now } : {}),
   });
   bb.http.experimental_websocket(RELAY_ROUTE, ({ url }) => relay.route(url), { auth: "none" });
   const fileRelay = new FileRelay({
@@ -630,6 +645,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     },
     logError,
     log: (message) => bb.log.info(message),
+    ...(options.now ? { now: options.now } : {}),
   });
   bb.http.experimental_websocket(MSB_ROUTE, ({ url }) => msbRelay.route(url), { auth: "none" });
   bb.onDispose(() => msbRelay.dispose());
@@ -807,45 +823,64 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
   // logged in to GitHub, or a variable sets it. Only then does a new box wait for it.
   const variableNames = new Refreshing<ScopeEnvironment>({
     freshMs: NAMES_FRESH_MS,
+    ...(options.now ? { now: options.now } : {}),
     onError: (error) => logError("variable names", error),
     async load(projectId) {
       let variables: readonly { name: string }[];
+      let ownNames: readonly string[];
       let gitStatus: string;
       if (projectId) {
         const project = await bb.sdk.projects.machineEnvironment({ projectId });
         variables = [...project.inheritedVariables, ...project.variables];
+        ownNames = project.variables.map((variable) => variable.name);
         gitStatus = project.builtInGit.status;
       } else {
         const system = await bb.sdk.system.machineEnvironment();
         variables = system.variables;
+        ownNames = [];
         gitStatus = system.builtInGit.status;
       }
-      return { names: variables.map((variable) => variable.name), gitStatus };
+      return { names: variables.map((variable) => variable.name), ownNames, gitStatus };
     },
   });
   const resolveAccess = async (
     box: BoxRecord,
-    fresh?: symbol,
-  ): Promise<{ readonly names: readonly string[]; readonly known: boolean }> => {
+    fresh?: symbol | true,
+  ): Promise<{
+    readonly names: readonly string[];
+    readonly allOf: readonly (readonly string[])[];
+    readonly project?: { readonly id: string; readonly names: readonly string[] };
+    readonly known: boolean;
+  }> => {
     const query = fresh === undefined ? undefined : { fresh };
     const [system, project] = await Promise.all([
       variableNames.read("", query),
       box.projectId ? variableNames.read(box.projectId, query) : null,
     ]);
     if (!box.projectId) {
-      if (!system.value) return { names: [...DAEMON_NAMES], known: false };
-      const builtIn = includesBuiltInGit(system.value, null) ? DAEMON_NAMES : NOTHING_COMES;
-      return { names: [...new Set([...builtIn, ...system.value.names])].sort(), known: system.known };
+      if (!system.value) return { names: [...DAEMON_NAMES], allOf: [], known: false };
+      const builtIn = builtInGitAccess(system.value, null, system.value.names);
+      return {
+        names: [...new Set([...builtIn.names, ...system.value.names])].sort(),
+        allOf: builtIn.allOf,
+        known: system.known,
+      };
     }
     if (!system.value || !project?.value) {
+      const own = [...new Set(project?.value?.ownNames ?? [])].sort();
       return {
-        names: [...new Set([...DAEMON_NAMES, ...(system.value?.names ?? []), ...(project?.value?.names ?? [])])].sort(),
+        names: [...new Set([...DAEMON_NAMES, ...(system.value?.names ?? [])])].sort(),
+        allOf: [],
+        project: { id: box.projectId, names: own },
         known: false,
       };
     }
-    const builtIn = includesBuiltInGit(system.value, project.value) ? DAEMON_NAMES : NOTHING_COMES;
+    const builtIn = builtInGitAccess(system.value, project.value, system.value.names);
+    const own = [...new Set(project.value.ownNames)].sort();
     return {
-      names: [...new Set([...builtIn, ...system.value.names, ...project.value.names])].sort(),
+      names: [...new Set([...builtIn.names, ...system.value.names])].sort(),
+      allOf: builtIn.allOf,
+      project: { id: box.projectId, names: own },
       known: system.known && project.known,
     };
   };
@@ -853,10 +888,16 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
 
   // bb-box's host entry on each enrolled box keeps a process with the thread's access, as BB's workers come and go.
   const holders = new Holders({
-    access: (hostId, names) => host.call("access", { names: [...names] }, { hostId, timeoutMs: CALL_TIMEOUT_MS }),
+    access: (hostId, target) =>
+      host.call(
+        "access",
+        target.allOf?.length ? { names: [...target.names], allOf: target.allOf.map((group) => [...group]) } : { names: [...target.names] },
+        { hostId, timeoutMs: CALL_TIMEOUT_MS },
+      ),
     terminals: () => bb.sdk.terminals as unknown as RetiredTerminals,
     logError,
     log: (message) => bb.log.info(message),
+    ...(options.now ? { now: options.now } : {}),
   });
   host.experimental_onWorkerExit(({ hostId }) => {
     holders.forget(hostId);
@@ -1016,18 +1057,37 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     },
     accessNames: (box, query) => resolveAccess(box, query?.fresh),
     access: async (box, query) => {
-      const { names: listed, known } = await resolveAccess(box, query?.fresh);
-      if (!query?.skipHolder && box.enrol.hostId && listed.length > 0) {
-        if (query?.refreshHolder) await holders.refresh(box.enrol.hostId, listed);
-        else await holders.ensure(box.enrol.hostId, listed);
+      let resolved = await resolveAccess(box, query?.fresh);
+      const target = resolved.allOf.length ? { names: resolved.names, allOf: resolved.allOf } : { names: resolved.names };
+      let latest = resolved;
+      const readFresh = async () => {
+        const fresh = await resolveAccess(box, true);
+        if (fresh.known) latest = fresh;
+        return fresh;
+      };
+      if (!query?.skipHolder && box.enrol.hostId) {
+        const updated = query?.refreshHolder
+          ? await holders.refresh(box.enrol.hostId, target, readFresh)
+          : await holders.ensure(box.enrol.hostId, target, readFresh);
+        if (updated) resolved = latest;
       }
-      return { names: listed, parent: options.daemonParent ?? DAEMON_PARENT, required: awaitedNames(listed), known };
+      return {
+        names: resolved.names,
+        ...(resolved.allOf.length ? { allOf: resolved.allOf } : {}),
+        ...(resolved.project ? { project: resolved.project } : {}),
+        parent: options.daemonParent ?? DAEMON_PARENT,
+        required: awaitedNames(resolved.names, resolved.allOf),
+        known: resolved.known,
+      };
     },
-    refreshHolder: async (box, listed) => {
-      if (box.enrol.hostId && listed.length > 0) await holders.refresh(box.enrol.hostId, listed);
+    refreshHolder: async (box, info) => {
+      if (!box.enrol.hostId) return;
+      const target = info.allOf?.length ? { names: info.names, allOf: info.allOf } : { names: info.names };
+      await holders.refresh(box.enrol.hostId, target, () => resolveAccess(box, true));
     },
     logError,
     log: (message) => bb.log.info(message),
+    ...(options.now ? { now: options.now } : {}),
   });
   onGuestEnding = (boxId, threadId, endsAt, why) => {
     void boxes.noteGuestEnding(threadId, boxId, endsAt, why).catch((error) => logError("tell thread box ends", error));
@@ -1507,6 +1567,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     storage: kv,
     logError,
     log: (message) => bb.log.info(message),
+    ...(options.now ? { now: options.now } : {}),
   });
   /** What each BB machine's host entry last said for first-run setup. */
   const setupFactsOf = new Map<string, SetupFacts>();

@@ -334,6 +334,17 @@ function formatTwoStamp(box: Pick<BoxRecord, "capabilities" | "id" | "name" | "k
     .slice(0, 16);
 }
 
+function formatThreeStamp(
+  box: Pick<BoxRecord, "capabilities" | "id" | "name" | "kind" | "threadId" | "enrol">,
+  names: readonly string[],
+): string {
+  const holder = box.threadId !== SPARES && box.threadId !== OPERATOR ? box.threadId : null;
+  return createHash("sha256")
+    .update(JSON.stringify([3, box.capabilities.os, box.id, box.name, box.kind, holder, box.enrol.hostId, names]))
+    .digest("hex")
+    .slice(0, 16);
+}
+
 test("sweep rewrites boxes stamped with the old env-file format without a box_run, including borrowed boxes and retries after a failed write", async (t) => {
   const daemon = await fakeDaemon([{ FOO: "value-from-new-loader" }]);
   t.after(daemon.stop);
@@ -426,4 +437,34 @@ test("sweep rewrites a Windows box stamped with the old env-file format and retr
 
   await world.boxes.sweep();
   assert.equal(recordedScripts.length, 2, "upgraded Windows box is not rewritten again");
+});
+
+test("sweep upgrades boxes stamped with env-file format 3 to format 4 without a box_run", async (t) => {
+  const daemon = await fakeDaemon([{ FOO: "from-worker" }]);
+  t.after(daemon.stop);
+  const accessCalls: string[] = [];
+  const world = setupWorld(async (box) => {
+    accessCalls.push(box.id);
+    return { names: ["FOO"], parent: daemon.parent };
+  });
+
+  const box = await settled(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" }));
+  const dir = join(world.root, "fake", box.guest!.ref, ".config", "bb-box");
+  const file = join(dir, "env");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, `export BB_BOX_ID='${box.id}'\n`, { mode: 0o600 });
+  const v3Stamp = formatThreeStamp(box, []);
+  await world.kv.set(`env-file/${box.id}`, v3Stamp);
+
+  await world.boxes.sweep();
+  assert.deepEqual(world.errors, []);
+  assert.deepEqual(accessCalls, [box.id]);
+  assert.notEqual(await world.kv.get<string>(`env-file/${box.id}`), v3Stamp);
+  const upgraded = spawnSync("sh", ["-c", `. '${file}' && printf %s "$FOO"`], { encoding: "utf8", env: { PATH: process.env.PATH } });
+  assert.equal(upgraded.status, 0, upgraded.stderr);
+  assert.equal(upgraded.stdout, "from-worker");
+
+  accessCalls.length = 0;
+  await world.boxes.sweep();
+  assert.deepEqual(accessCalls, []);
 });

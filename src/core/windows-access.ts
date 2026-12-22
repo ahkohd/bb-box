@@ -11,6 +11,7 @@
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { DAEMON_INTERPRETERS, NODE_BOOLEAN_OPTIONS, NODE_NON_SCRIPT_OPTIONS, NODE_VALUE_OPTIONS, csharpStringSet } from "./daemon-match.ts";
+import { ACCESS_LOADED_VAR, HOLDER_MARK, HOLDER_MARK_VALUE } from "./holder-mark.ts";
 
 /**
  * The reader. Process.GetProcesses lists the processes; each is opened for
@@ -188,23 +189,122 @@ public static class @TYPE@ {
     return vars;
   }
 
-  // The named variables of the newest process below the daemon that has
-  // the most of them, as name, value, name, value.
+  public static List<string> Collect(Dictionary<string, string> vars, string[] names, string[] groups) {
+    var picked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    var found = new List<string>();
+    foreach (string name in names) {
+      string value;
+      if (vars.TryGetValue(name, out value) && picked.Add(name)) { found.Add(name); found.Add(value); }
+    }
+    if (groups != null) {
+      foreach (string group in groups) {
+        if (string.IsNullOrEmpty(group)) continue;
+        string[] members = group.Split(',');
+        bool allPresent = members.Length > 0;
+        foreach (string member in members) {
+          string value;
+          if (!vars.TryGetValue(member, out value) || string.IsNullOrEmpty(value)) { allPresent = false; break; }
+        }
+        if (!allPresent) continue;
+        foreach (string member in members) {
+          if (picked.Add(member)) { found.Add(member); found.Add(vars[member]); }
+        }
+      }
+    }
+    return found;
+  }
+
+  public static List<string> Merge(List<string> basePairs, List<string> projectPairs) {
+    var order = new List<string>();
+    var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    for (int i = 0; i < basePairs.Count; i += 2) {
+      string k = basePairs[i];
+      if (!map.ContainsKey(k)) order.Add(k);
+      map[k] = basePairs[i + 1];
+    }
+    for (int i = 0; i < projectPairs.Count; i += 2) {
+      string k = projectPairs[i];
+      if (!map.ContainsKey(k)) order.Add(k);
+      map[k] = projectPairs[i + 1];
+    }
+    var merged = new List<string>(order.Count * 2);
+    foreach (string k in order) {
+      merged.Add(k);
+      merged.Add(map[k]);
+    }
+    return merged;
+  }
+
   public static string[] Read(string parent, string[] names) {
+    return Read(parent, names, new string[0], null, new string[0]);
+  }
+
+  public static string[] Read(string parent, string[] names, string[] groups) {
+    return Read(parent, names, groups, null, new string[0]);
+  }
+
+  public static int SelectNewestRoot(int[] allPids, int[] allParents, long[] allCreated, bool[] isProject, bool[] hasValues) {
+    var byPid = new Dictionary<int, int>();
+    for (int i = 0; i < allPids.Length; i++) byPid[allPids[i]] = i;
+    int best = -1;
+    for (int i = 0; i < allPids.Length; i++) {
+      if (!isProject[i] || !hasValues[i]) continue;
+      bool hasAncestor = false;
+      int cur = i;
+      for (int depth = 0; depth < 64; depth++) {
+        int parentIdx;
+        if (!byPid.TryGetValue(allParents[cur], out parentIdx) || parentIdx == cur || allCreated[parentIdx] > allCreated[cur]) break;
+        if (isProject[parentIdx]) {
+          hasAncestor = true;
+          break;
+        }
+        cur = parentIdx;
+      }
+      if (hasAncestor) continue;
+      if (best < 0 || allCreated[i] > allCreated[best] || (allCreated[i] == allCreated[best] && allPids[i] > allPids[best])) best = i;
+    }
+    return best;
+  }
+
+  static string[] ReadOnce(string parent, string[] names, string[] groups, string projectId, string[] projectNames, out bool hasHolder) {
     var all = Snapshot();
     try {
       var known = new Dictionary<int, bool>();
       var best = new List<string>();
-      int most = 0, bestPid = 0;
-      long newest = 0;
+      var holder = new List<string>();
+      var project = new List<string>();
+      var projPids = new HashSet<int>();
+      var projValues = new Dictionary<int, List<string>>();
+      hasHolder = false;
+      bool hasMachine = names.Length > 0 || (groups != null && groups.Length > 0);
+      bool hasProjectQuery = !string.IsNullOrEmpty(projectId) && projectNames != null && projectNames.Length > 0;
+      bool hasProject = false;
+      int most = 0, bestPid = 0, holderPid = 0;
+      long newest = 0, newestHolder = 0;
       foreach (var p in all.Values) {
         if (!BelowDaemon(p, all, parent, known)) continue;
         var vars = Environment(p);
-        var found = new List<string>();
-        foreach (string name in names) {
-          string value;
-          if (vars.TryGetValue(name, out value)) { found.Add(name); found.Add(value); }
+        string mark;
+        bool isHolder = vars.TryGetValue(${JSON.stringify(HOLDER_MARK)}, out mark) && mark == ${JSON.stringify(HOLDER_MARK_VALUE)};
+        if (isHolder) {
+          if (!hasMachine) continue;
+          if (hasHolder && (p.Created < newestHolder || (p.Created == newestHolder && p.Pid < holderPid))) continue;
+          hasHolder = true;
+          holder = Collect(vars, names, groups);
+          newestHolder = p.Created;
+          holderPid = p.Pid;
+          continue;
         }
+        if (hasProjectQuery) {
+          string pidVal;
+          if (vars.TryGetValue("BB_PROJECT_ID", out pidVal) && pidVal == projectId) {
+            projPids.Add(p.Pid);
+            var pFound = Collect(vars, projectNames, null);
+            if (pFound.Count > 0) projValues[p.Pid] = pFound;
+          }
+        }
+        if (!hasMachine || hasHolder) continue;
+        var found = Collect(vars, names, groups);
         int count = found.Count / 2;
         if (count == 0 || count < most || (count == most && (p.Created < newest || (p.Created == newest && p.Pid < bestPid)))) continue;
         best = found;
@@ -212,10 +312,44 @@ public static class @TYPE@ {
         newest = p.Created;
         bestPid = p.Pid;
       }
-      return best.ToArray();
+      if (hasProjectQuery && projValues.Count > 0) {
+        int n = all.Count;
+        var allPids = new int[n];
+        var allParents = new int[n];
+        var allCreated = new long[n];
+        var isProject = new bool[n];
+        var hasValues = new bool[n];
+        int idx = 0;
+        foreach (var p in all.Values) {
+          allPids[idx] = p.Pid;
+          allParents[idx] = p.Parent;
+          allCreated[idx] = p.Created;
+          isProject[idx] = projPids.Contains(p.Pid);
+          hasValues[idx] = projValues.ContainsKey(p.Pid);
+          idx++;
+        }
+        int picked = SelectNewestRoot(allPids, allParents, allCreated, isProject, hasValues);
+        if (picked >= 0) {
+          hasProject = true;
+          project = projValues[allPids[picked]];
+        }
+      }
+      var machinePairs = hasMachine ? (hasHolder ? holder : best) : new List<string>();
+      return (hasProject ? Merge(machinePairs, project) : machinePairs).ToArray();
     } finally {
       Close(all);
     }
+  }
+
+  // The named variables of the newest marked holder below the daemon, or the
+  // newest worker with the most of them when no holder is running, overlaid
+  // with the project's own variables from the newest agent of that project.
+  public static string[] Read(string parent, string[] names, string[] groups, string projectId, string[] projectNames) {
+    bool hasMachine = names.Length > 0 || (groups != null && groups.Length > 0);
+    bool hasHolder;
+    var first = ReadOnce(parent, names, groups, projectId, projectNames, out hasHolder);
+    if (!hasMachine || hasHolder) return first;
+    return ReadOnce(parent, names, groups, projectId, projectNames, out hasHolder);
   }
 
   // Whether a process of BB's daemon runs.
@@ -263,18 +397,71 @@ const LOAD_READER = `if (-not (${ps(READER_TYPE)} -as [type])) {
     if (-not (${ps(READER_TYPE)} -as [type])) { $null = [Reflection.Assembly]::LoadFrom($bbDll) }
   }`;
 
+const WINDOWS_KEEP_NAMES = [
+  "Path",
+  "PATHEXT",
+  "SystemRoot",
+  "windir",
+  "ComSpec",
+  "TEMP",
+  "TMP",
+  "USERPROFILE",
+  "PSModulePath",
+] as const;
+
+const WINDOWS_CLEAR_LOADED = `$bbKeepNames = [Collections.Generic.HashSet[string]]::new([string[]]@(${WINDOWS_KEEP_NAMES.map(ps).join(", ")}), [StringComparer]::OrdinalIgnoreCase)
+    $bbPrev = [Environment]::GetEnvironmentVariable(${ps(ACCESS_LOADED_VAR)})
+    if ($bbPrev) {
+      foreach ($bbName in ($bbPrev -split ' ')) {
+        if ($bbName -match '^[A-Za-z_][A-Za-z0-9_]*$' -and -not $bbKeepNames.Contains($bbName)) { [Environment]::SetEnvironmentVariable($bbName, [NullString]::Value) }
+      }
+      [Environment]::SetEnvironmentVariable(${ps(ACCESS_LOADED_VAR)}, [NullString]::Value)
+    }`;
+
 /**
  * The env file's lines that set `names` from BB's daemon's processes, afresh
- * each time it is sourced. A reader that cannot load or read leaves them
- * unset, and the command runs on.
+ * each time it is sourced. Clears names an earlier load exported when they
+ * are no longer present. A reader that cannot load or read leaves them
+ * as they are, and the command runs on.
  */
-export function windowsAccessLoader(names: readonly string[], parent: string): string {
-  if (!names.length) return "";
+export function windowsAccessLoader(
+  names: readonly string[],
+  parent: string,
+  allOf: readonly (readonly string[])[] = [],
+  project?: { readonly id: string; readonly names: readonly string[] },
+): string {
+  const hasProject = Boolean(project?.id && project.names.length > 0);
+  if (!names.length && !allOf.length && !hasProject) {
+    return `& {\r\n  try {\r\n    ${WINDOWS_CLEAR_LOADED}\r\n  } catch {}\r\n}\r\n`;
+  }
+  const encodedGroups = allOf.map((group) => ps(group.join(","))).join(", ");
+  const call = hasProject
+    ? `[${READER_TYPE}]::Read(${ps(parent)}, [string[]]@(${names.map(ps).join(", ")}), [string[]]@(${encodedGroups}), ${ps(project!.id)}, [string[]]@(${project!.names.map(ps).join(", ")}))`
+    : allOf.length
+      ? `[${READER_TYPE}]::Read(${ps(parent)}, [string[]]@(${names.map(ps).join(", ")}), [string[]]@(${encodedGroups}))`
+      : `[${READER_TYPE}]::Read(${ps(parent)}, [string[]]@(${names.map(ps).join(", ")}))`;
+  const projArray = (project?.names ?? []).map(ps).join(", ");
   return `& {
   try {
   ${LOAD_READER}
-    $bbFound = [${READER_TYPE}]::Read(${ps(parent)}, [string[]]@(${names.map(ps).join(", ")}))
-    for ($i = 0; $i -lt $bbFound.Length; $i += 2) { [Environment]::SetEnvironmentVariable($bbFound[$i], $bbFound[$i + 1]) }
+    $bbFound = ${call}
+    ${WINDOWS_CLEAR_LOADED}
+    $bbKm = -not [string]::IsNullOrEmpty($env:BB_PROJECT_ID) -and ($env:BB_PROJECT_ID -ne ${ps(project?.id ?? "")})
+    $bbKp = -not [string]::IsNullOrEmpty($env:BB_PROJECT_ID)
+    $bbProjSet = [Collections.Generic.HashSet[string]]::new([string[]]@(${projArray}), [StringComparer]::OrdinalIgnoreCase)
+    $bbLoaded = [Collections.Generic.List[string]]::new()
+    $bbSeen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    for ($i = 0; $i -lt $bbFound.Length; $i += 2) {
+      $bbKey = $bbFound[$i]
+      $bbKeep = if ($bbProjSet.Contains($bbKey)) { $bbKp } else { $bbKm }
+      if (-not $bbKeep -or [Environment]::GetEnvironmentVariable($bbKey) -eq $null) {
+        [Environment]::SetEnvironmentVariable($bbKey, $bbFound[$i + 1])
+        if (-not $bbKeepNames.Contains($bbKey) -and $bbSeen.Add($bbKey)) { $bbLoaded.Add($bbKey) }
+      }
+    }
+    if ($bbLoaded.Count -gt 0) {
+      [Environment]::SetEnvironmentVariable(${ps(ACCESS_LOADED_VAR)}, ($bbLoaded -join ' '))
+    }
   } catch {}
 }\r\n`;
 }

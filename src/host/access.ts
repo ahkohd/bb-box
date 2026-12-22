@@ -14,16 +14,55 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { ExperimentalHostRpcContext, ExperimentalHostWorkerLease } from "@get-bb/plugin-sdk/host";
+import { HOLDER_MARK, HOLDER_MARK_VALUE } from "../core/holder-mark.ts";
 import { killsOnlyOnceStarted } from "../transports/spawns.ts";
 
-/** What the held process runs: it only waits, about 68 years. */
-export const HOLDER_COMMAND = ["sleep", "2147483647"] as const;
+export const HOLDER_TTL_SECONDS = 30 * 60;
+export const HOLDER_RENEW_AFTER_MS = 15 * 60_000;
+/** What the held process runs: it waits until HOLDER_TTL_SECONDS elapses. */
+export const HOLDER_COMMAND = ["sleep", String(HOLDER_TTL_SECONDS)] as const;
 
 const PROC_ENVIRON_WAIT_MS = 5_000;
+const WINDOWS_RUNTIME_ENV = new Set(["path", "systemroot", "windir"]);
 
 /** The held process's command on `platform`. */
-export function holderCommand(platform: NodeJS.Platform = process.platform): readonly string[] {
-  return platform === "win32" ? [process.execPath, "-e", "setInterval(() => {}, 1 << 30)"] : HOLDER_COMMAND;
+export function holderCommand(platform: NodeJS.Platform = process.platform, ttlSeconds: number = HOLDER_TTL_SECONDS): readonly string[] {
+  return platform === "win32" ? [process.execPath, "-e", `setTimeout(() => {}, ${ttlSeconds * 1000})`] : ["sleep", String(ttlSeconds)];
+}
+
+function effectiveAccessNames(
+  names: readonly string[],
+  allOf: readonly (readonly string[])[] | undefined,
+  source: NodeJS.ProcessEnv,
+): string[] {
+  const effective = new Set(names);
+  for (const group of allOf ?? []) {
+    if (group.length > 0 && group.every((name) => Boolean(source[name]))) {
+      for (const name of group) effective.add(name);
+    }
+  }
+  return [...effective].sort();
+}
+
+function buildHolderEnv(
+  effectiveNames: readonly string[],
+  source: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  if (platform === "win32") {
+    for (const [key, value] of Object.entries(source)) {
+      if (value !== undefined && WINDOWS_RUNTIME_ENV.has(key.toLowerCase())) env[key] = value;
+    }
+  } else if (source.PATH !== undefined) {
+    env.PATH = source.PATH;
+  }
+  for (const name of effectiveNames) {
+    const value = source[name];
+    if (value !== undefined) env[name] = value;
+  }
+  env[HOLDER_MARK] = HOLDER_MARK_VALUE;
+  return env;
 }
 
 /** The values of `names` in `env`, as a hash, so no value is kept apart from the process. */
@@ -37,6 +76,8 @@ const running = (child: ChildProcess) => child.exitCode === null && child.signal
 export interface AccessOptions {
   readonly command?: readonly string[];
   readonly readProc?: (path: string) => Promise<Buffer>;
+  readonly renewAfterMs?: number;
+  readonly now?: () => number;
 }
 
 const PROC_ENVIRON_POLL_MS = 1;
@@ -73,7 +114,9 @@ async function waitUntilExecPopulatesProc(
 export function accessHandlers(options: AccessOptions = {}) {
   const [program, ...args] = options.command ?? holderCommand();
   const readProc = options.readProc ?? readFile;
-  let held: { child: ChildProcess; fingerprint: string } | null = null;
+  const renewAfterMs = options.renewAfterMs ?? HOLDER_RENEW_AFTER_MS;
+  const nowMs = options.now ?? Date.now;
+  let held: { child: ChildProcess; fingerprint: string; startedAt: number } | null = null;
   let lease: ExperimentalHostWorkerLease | null = null;
   const live = new Set<ChildProcess>();
   let stopping = false;
@@ -86,18 +129,25 @@ export function accessHandlers(options: AccessOptions = {}) {
   };
   return {
     handlers: {
-      access: async ({ names }: { names: readonly string[] }, context: ExperimentalHostRpcContext) => {
+      access: async (
+        { names, allOf }: { names: readonly string[]; allOf?: readonly (readonly string[])[] },
+        context: ExperimentalHostRpcContext,
+      ) => {
         if (!lease) {
           lease = context.experimental_retainWorker();
           context.lifecycle.signal.addEventListener("abort", stop, { once: true });
         }
-        const env = { ...process.env };
-        const now = fingerprint(names, env);
+        const source = process.env;
+        const effective = effectiveAccessNames(names, allOf, source);
+        const env = buildHolderEnv(effective, source, process.platform);
+        const now = fingerprint(effective, env);
         // BB can give a new machine some variables, such as GH_TOKEN, after others.
-        const missing = [...new Set(names)].filter((name) => !env[name]);
+        const missing = [...new Set(names)].filter((name) => !source[name]);
         const run = async () => {
           if (stopping || context.lifecycle.signal.aborted) return { started: false, pid: null, missing };
-          if (held && running(held.child) && held.fingerprint === now) return { started: false, pid: held.child.pid ?? null, missing };
+          if (held && running(held.child) && held.fingerprint === now && nowMs() - held.startedAt < renewAfterMs) {
+            return { started: false, pid: held.child.pid ?? null, missing };
+          }
           const child = killsOnlyOnceStarted(spawn(program!, args, { env, stdio: "ignore", windowsHide: true }));
           let failed = false;
           live.add(child);
@@ -117,7 +167,7 @@ export function accessHandlers(options: AccessOptions = {}) {
             return { started: false, pid: null, missing };
           }
           const old = held;
-          held = { child, fingerprint: now };
+          held = { child, fingerprint: now, startedAt: nowMs() };
           old?.child.kill("SIGTERM");
           return { started: true, pid: child.pid ?? null, missing };
         };

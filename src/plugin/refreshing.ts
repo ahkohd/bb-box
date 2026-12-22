@@ -30,6 +30,7 @@ export class Refreshing<T> {
   readonly #options: RefreshingOptions<T>;
   readonly #entries = new Map<string, Entry<T>>();
   readonly #freshRuns = new Map<string, { readonly token: symbol; readonly run: Promise<ReadResult<T>> }>();
+  readonly #inFlightFresh = new Map<string, Promise<ReadResult<T>>>();
 
   constructor(options: RefreshingOptions<T>) {
     this.#options = options;
@@ -82,14 +83,17 @@ export class Refreshing<T> {
     return entry.value;
   }
 
-  async read(key: string, options?: { readonly fresh?: symbol }): Promise<ReadResult<T>> {
-    const token = options?.fresh;
-    if (token !== undefined) {
-      const existing = this.#freshRuns.get(key);
-      if (existing?.token === token) return existing.run;
-      const run = this.#loadFresh(key);
-      this.#freshRuns.set(key, { token, run });
-      return run;
+  async read(key: string, options?: { readonly fresh?: symbol | true }): Promise<ReadResult<T>> {
+    const fresh = options?.fresh;
+    if (fresh !== undefined) {
+      if (typeof fresh === "symbol") {
+        const existing = this.#freshRuns.get(key);
+        if (existing?.token === fresh) return existing.run;
+        const run = this.#sharedFresh(key);
+        this.#freshRuns.set(key, { token: fresh, run });
+        return run;
+      }
+      return this.#sharedFresh(key);
     }
     try {
       const value = await this.get(key);
@@ -99,6 +103,16 @@ export class Refreshing<T> {
       this.#options.onError(error);
       return { value: this.#entries.get(key)?.settled?.value, known: false };
     }
+  }
+
+  #sharedFresh(key: string): Promise<ReadResult<T>> {
+    const inFlight = this.#inFlightFresh.get(key);
+    if (inFlight) return inFlight;
+    const run = this.#loadFresh(key).finally(() => {
+      if (this.#inFlightFresh.get(key) === run) this.#inFlightFresh.delete(key);
+    });
+    this.#inFlightFresh.set(key, run);
+    return run;
   }
 
   async #loadFresh(key: string): Promise<ReadResult<T>> {
