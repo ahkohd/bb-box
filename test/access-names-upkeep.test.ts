@@ -349,9 +349,9 @@ test("changing GH_TOKEN and GIT_AUTHOR_NAME values reaches a shell that only sou
 });
 
 test("when one name is removed while another changes, sweep rewrites the env file and renews the holder so the changed name comes out new even while a worker still holds first for both", async (t) => {
-  const daemon = await fakeDaemon([{ GH_TOKEN: "first", GIT_AUTHOR_NAME: "first" }]);
+  const daemon = await fakeDaemon([{ GH_TOKEN: "first", GIT_AUTHOR_NAME: "first", MACHINE_VAR: "first" }]);
   t.after(daemon.stop);
-  let liveValues: Record<string, string> = { GH_TOKEN: "first", GIT_AUTHOR_NAME: "first" };
+  let liveValues: Record<string, string> = { GH_TOKEN: "first", GIT_AUTHOR_NAME: "first", MACHINE_VAR: "first" };
   let heldFingerprint = "";
   const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent, {
     onAccessCall: async ({ names }) => {
@@ -371,24 +371,24 @@ test("when one name is removed while another changes, sweep rewrites the env fil
   t.after(() => harness.lifecycle.dispose());
 
   state.systemGit = "overridden";
-  state.machineVariables = ["GH_TOKEN", "GIT_AUTHOR_NAME"];
+  state.machineVariables = ["GH_TOKEN", "MACHINE_VAR"];
 
   const box = await acquire();
   await app.boxes.sweep();
-  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "first|first");
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "first|first");
 
-  liveValues = { GH_TOKEN: "second" };
+  liveValues = { GH_TOKEN: "second", GIT_AUTHOR_NAME: "first" };
   state.systemGit = "overridden";
   state.machineVariables = ["GH_TOKEN"];
 
   state.commandRuns.length = 0;
   state.hostCalls.length = 0;
   await app.boxes.sweep();
-  assert.equal(state.commandRuns.length, 1, "sweep rewrites env file when one name is removed");
-  assert.equal(state.hostCalls.length, 1, "sweep renews the holder for the remaining changed name");
-  assert.doesNotMatch(readFileSync(envFilePath(box.guest!.ref), "utf8"), /GIT_AUTHOR_NAME/);
-  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "second|not set");
-  assert.equal(await runInBox(box.name, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "second|not set");
+  assert.equal(state.commandRuns.length, 1, "sweep rewrites env file when MACHINE_VAR is removed");
+  assert.equal(state.hostCalls.length, 1, "sweep renews the holder for the remaining changed GH_TOKEN");
+  assert.doesNotMatch(readFileSync(envFilePath(box.guest!.ref), "utf8"), /MACHINE_VAR/);
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "second|not set");
+  assert.equal(await runInBox(box.name, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "second|not set");
 
   liveValues = { GH_TOKEN: "second", GIT_AUTHOR_NAME: "second" };
   state.machineVariables = ["GH_TOKEN", "GIT_AUTHOR_NAME"];
@@ -525,6 +525,49 @@ test("project variables and project built-in Git answers take precedence over ma
   state.projectVariables = [];
   await app.boxes.sweep();
   assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "proj-token|git-author");
+});
+
+test("when the machine overrides GH_TOKEN (alone or with a project override), the four built-in GIT_ identity names stay in the list", async (t) => {
+  const daemon = await fakeDaemon([
+    {
+      GH_TOKEN: "override-token",
+      GIT_AUTHOR_NAME: "built-in-author",
+      GIT_AUTHOR_EMAIL: "author@example.com",
+      GIT_COMMITTER_NAME: "built-in-committer",
+      GIT_COMMITTER_EMAIL: "committer@example.com",
+    },
+  ]);
+  t.after(daemon.stop);
+
+  const machineOnly = await startHarness(daemon.parent, { projectId: null });
+  t.after(() => machineOnly.harness.lifecycle.dispose());
+  machineOnly.state.systemGit = "overridden";
+  machineOnly.state.machineVariables = ["GH_TOKEN"];
+
+  const machineBox = await machineOnly.acquire();
+  assert.equal(
+    machineOnly.sourceInShell(
+      machineBox.guest!.ref,
+      'printf "%s|%s|%s|%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}" "${GIT_AUTHOR_EMAIL:-not set}" "${GIT_COMMITTER_NAME:-not set}" "${GIT_COMMITTER_EMAIL:-not set}"',
+    ),
+    "override-token|built-in-author|author@example.com|built-in-committer|committer@example.com",
+  );
+
+  const bothOverridden = await startHarness(daemon.parent);
+  t.after(() => bothOverridden.harness.lifecycle.dispose());
+  bothOverridden.state.systemGit = "overridden";
+  bothOverridden.state.projectGit = "overridden";
+  bothOverridden.state.machineVariables = ["GH_TOKEN"];
+  bothOverridden.state.projectVariables = ["GH_TOKEN"];
+
+  const projectBox = await bothOverridden.acquire();
+  assert.equal(
+    bothOverridden.sourceInShell(
+      projectBox.guest!.ref,
+      'printf "%s|%s|%s|%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}" "${GIT_AUTHOR_EMAIL:-not set}" "${GIT_COMMITTER_NAME:-not set}" "${GIT_COMMITTER_EMAIL:-not set}"',
+    ),
+    "override-token|built-in-author|author@example.com|built-in-committer|committer@example.com",
+  );
 });
 
 test("enrolment does not wait for GH_TOKEN when project built-in Git is disabled and no variable sets GH_TOKEN", async (t) => {

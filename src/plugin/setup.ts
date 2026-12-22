@@ -468,10 +468,10 @@ interface ScopeEnvironment {
   readonly gitStatus: string;
 }
 
-function builtInGitLoggedIn(system: ScopeEnvironment, project: ScopeEnvironment | null): boolean {
-  if (!project) return system.gitStatus === "logged in";
+function includesBuiltInGit(system: ScopeEnvironment, project: ScopeEnvironment | null): boolean {
+  if (!project) return system.gitStatus === "logged in" || system.gitStatus === "overridden";
   if (project.gitStatus === "logged in") return true;
-  if (project.gitStatus === "overridden") return system.gitStatus === "logged in";
+  if (project.gitStatus === "overridden") return system.gitStatus === "logged in" || system.gitStatus === "overridden";
   return false;
 }
 
@@ -834,7 +834,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     ]);
     if (!box.projectId) {
       if (!system.value) return { names: [...DAEMON_NAMES], known: false };
-      const builtIn = builtInGitLoggedIn(system.value, null) ? DAEMON_NAMES : NOTHING_COMES;
+      const builtIn = includesBuiltInGit(system.value, null) ? DAEMON_NAMES : NOTHING_COMES;
       return { names: [...new Set([...builtIn, ...system.value.names])].sort(), known: system.known };
     }
     if (!system.value || !project?.value) {
@@ -843,7 +843,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         known: false,
       };
     }
-    const builtIn = builtInGitLoggedIn(system.value, project.value) ? DAEMON_NAMES : NOTHING_COMES;
+    const builtIn = includesBuiltInGit(system.value, project.value) ? DAEMON_NAMES : NOTHING_COMES;
     return {
       names: [...new Set([...builtIn, ...system.value.names, ...project.value.names])].sort(),
       known: system.known && project.known,
