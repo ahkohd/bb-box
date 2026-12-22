@@ -11,6 +11,7 @@
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { DAEMON_INTERPRETERS, NODE_BOOLEAN_OPTIONS, NODE_NON_SCRIPT_OPTIONS, NODE_VALUE_OPTIONS, csharpStringSet } from "./daemon-match.ts";
+import { HOLDER_MARK, HOLDER_MARK_VALUE } from "./holder-mark.ts";
 
 /**
  * The reader. Process.GetProcesses lists the processes; each is opened for
@@ -188,23 +189,60 @@ public static class @TYPE@ {
     return vars;
   }
 
-  // The named variables of the newest process below the daemon that has
-  // the most of them, as name, value, name, value.
+  public static List<string> Collect(Dictionary<string, string> vars, string[] names, string[] groups) {
+    var picked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    var found = new List<string>();
+    foreach (string name in names) {
+      string value;
+      if (vars.TryGetValue(name, out value) && picked.Add(name)) { found.Add(name); found.Add(value); }
+    }
+    if (groups != null) {
+      foreach (string group in groups) {
+        if (string.IsNullOrEmpty(group)) continue;
+        string[] members = group.Split(',');
+        bool allPresent = members.Length > 0;
+        foreach (string member in members) {
+          string value;
+          if (!vars.TryGetValue(member, out value) || string.IsNullOrEmpty(value)) { allPresent = false; break; }
+        }
+        if (!allPresent) continue;
+        foreach (string member in members) {
+          if (picked.Add(member)) { found.Add(member); found.Add(vars[member]); }
+        }
+      }
+    }
+    return found;
+  }
+
   public static string[] Read(string parent, string[] names) {
+    return Read(parent, names, new string[0]);
+  }
+
+  // The named variables of the newest marked holder below the daemon, or the
+  // newest worker with the most of them when no holder is running, as name, value.
+  public static string[] Read(string parent, string[] names, string[] groups) {
     var all = Snapshot();
     try {
       var known = new Dictionary<int, bool>();
       var best = new List<string>();
-      int most = 0, bestPid = 0;
-      long newest = 0;
+      var holder = new List<string>();
+      bool hasHolder = false;
+      int most = 0, bestPid = 0, holderPid = 0;
+      long newest = 0, newestHolder = 0;
       foreach (var p in all.Values) {
         if (!BelowDaemon(p, all, parent, known)) continue;
         var vars = Environment(p);
-        var found = new List<string>();
-        foreach (string name in names) {
-          string value;
-          if (vars.TryGetValue(name, out value)) { found.Add(name); found.Add(value); }
+        string mark;
+        if (vars.TryGetValue(${JSON.stringify(HOLDER_MARK)}, out mark) && mark == ${JSON.stringify(HOLDER_MARK_VALUE)}) {
+          if (hasHolder && (p.Created < newestHolder || (p.Created == newestHolder && p.Pid < holderPid))) continue;
+          hasHolder = true;
+          holder = Collect(vars, names, groups);
+          newestHolder = p.Created;
+          holderPid = p.Pid;
+          continue;
         }
+        if (hasHolder) continue;
+        var found = Collect(vars, names, groups);
         int count = found.Count / 2;
         if (count == 0 || count < most || (count == most && (p.Created < newest || (p.Created == newest && p.Pid < bestPid)))) continue;
         best = found;
@@ -212,7 +250,7 @@ public static class @TYPE@ {
         newest = p.Created;
         bestPid = p.Pid;
       }
-      return best.ToArray();
+      return (hasHolder ? holder : best).ToArray();
     } finally {
       Close(all);
     }
@@ -268,12 +306,16 @@ const LOAD_READER = `if (-not (${ps(READER_TYPE)} -as [type])) {
  * each time it is sourced. A reader that cannot load or read leaves them
  * unset, and the command runs on.
  */
-export function windowsAccessLoader(names: readonly string[], parent: string): string {
-  if (!names.length) return "";
+export function windowsAccessLoader(names: readonly string[], parent: string, allOf: readonly (readonly string[])[] = []): string {
+  if (!names.length && !allOf.length) return "";
+  const encodedGroups = allOf.map((group) => ps(group.join(","))).join(", ");
+  const call = allOf.length
+    ? `[${READER_TYPE}]::Read(${ps(parent)}, [string[]]@(${names.map(ps).join(", ")}), [string[]]@(${encodedGroups}))`
+    : `[${READER_TYPE}]::Read(${ps(parent)}, [string[]]@(${names.map(ps).join(", ")}))`;
   return `& {
   try {
   ${LOAD_READER}
-    $bbFound = [${READER_TYPE}]::Read(${ps(parent)}, [string[]]@(${names.map(ps).join(", ")}))
+    $bbFound = ${call}
     for ($i = 0; $i -lt $bbFound.Length; $i += 2) { [Environment]::SetEnvironmentVariable($bbFound[$i], $bbFound[$i + 1]) }
   } catch {}
 }\r\n`;

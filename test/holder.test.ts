@@ -8,19 +8,21 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import { spawn } from "node:child_process";
+import { HOLDER_MARK, HOLDER_MARK_VALUE } from "../src/core/holder-mark.ts";
 import { holderCommand } from "../src/host/access.ts";
 import { hostEntry } from "../src/host/entry.ts";
-import { Holders, RETIRED_TITLE, type RetiredTerminals } from "../src/plugin/holder.ts";
+import { Holders, RETIRED_TITLE, type AccessAnswer, type FreshHolderTarget, type HolderTarget, type RetiredTerminals } from "../src/plugin/holder.ts";
 
 function world() {
   let clock = 1_000_000;
-  const calls: { hostId: string; names: readonly string[] }[] = [];
+  const calls: { hostId: string; names: readonly string[]; allOf?: readonly (readonly string[])[] }[] = [];
   const errors: string[] = [];
   const sessions = new Map<string, { id: string; hostId: string; title: string; status: string }>([
     ["term_old", { id: "term_old", hostId: "host_a", title: RETIRED_TITLE, status: "running" }],
     ["term_mine", { id: "term_mine", hostId: "host_a", title: "a person's shell", status: "running" }],
   ]);
   let failing: string | null = null;
+  let answer: AccessAnswer | void = undefined;
   /** While set, calls wait for it, as a call to a busy machine does. */
   let gate: Promise<void> | null = null;
   const logs: string[] = [];
@@ -32,10 +34,11 @@ function world() {
     },
   };
   const holders = new Holders({
-    access: async (hostId, names) => {
-      calls.push({ hostId, names });
+    access: async (hostId, target) => {
+      calls.push({ hostId, names: target.names, ...(target.allOf ? { allOf: target.allOf } : {}) });
       await gate;
       if (failing) throw new Error(failing);
+      return answer;
     },
     terminals: () => terminals,
     logError: (operation) => errors.push(operation),
@@ -51,26 +54,36 @@ function world() {
       open();
     };
   };
-  return { holders, calls, errors, logs, sessions, slow, advance: (ms: number) => (clock += ms), fail: (message: string | null) => (failing = message) };
+  return {
+    holders,
+    calls,
+    errors,
+    logs,
+    sessions,
+    slow,
+    advance: (ms: number) => (clock += ms),
+    fail: (message: string | null) => (failing = message),
+    respond: (next: AccessAnswer | void) => (answer = next),
+  };
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
 
 /** Whether `ensure` let its command go on before the call it made was answered. */
-const wentOn = (ensure: Promise<void>) => Promise.race([ensure.then(() => true), settle().then(() => false)]);
+const wentOn = (ensure: Promise<unknown>) => Promise.race([ensure.then(() => true), settle().then(() => false)]);
 
 test("a machine's access is held with one call, called again after 30 s or for other names, and the old terminal is closed", async () => {
   const w = world();
-  await Promise.all([w.holders.ensure("host_a", ["GH_TOKEN"]), w.holders.ensure("host_a", ["GH_TOKEN"])]);
+  await Promise.all([w.holders.ensure("host_a", { names: ["GH_TOKEN"] }), w.holders.ensure("host_a", { names: ["GH_TOKEN"] })]);
   assert.equal(w.calls.length, 1, "two commands at once make one call");
-  await w.holders.ensure("host_a", ["GH_TOKEN"]);
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] });
   assert.equal(w.calls.length, 1);
   w.advance(30_000);
-  await w.holders.ensure("host_a", ["GH_TOKEN"]);
-  await w.holders.ensure("host_a", ["GH_TOKEN", "MACHINE_VAR"]);
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] });
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN", "MACHINE_VAR"] });
   assert.deepEqual(w.calls.map((call) => call.names), [["GH_TOKEN"], ["GH_TOKEN"], ["GH_TOKEN", "MACHINE_VAR"]]);
   w.holders.forget("host_a");
-  await w.holders.ensure("host_a", ["GH_TOKEN", "MACHINE_VAR"]);
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN", "MACHINE_VAR"] });
   assert.equal(w.calls.length, 4, "a machine whose worker ended is called at once");
 
   await settle();
@@ -81,13 +94,13 @@ test("a machine's access is held with one call, called again after 30 s or for o
 
 test("after 30 s a command goes on while BB Box calls again, but waits for a call for other names or after the worker ended", async () => {
   const w = world();
-  await w.holders.ensure("host_a", ["GH_TOKEN"]);
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] });
   w.advance(30_000);
   let open = w.slow();
-  assert.equal(await wentOn(w.holders.ensure("host_a", ["GH_TOKEN"])), true, "the process holds the values meanwhile");
-  assert.equal(await wentOn(w.holders.ensure("host_a", ["GH_TOKEN"])), true);
+  assert.equal(await wentOn(w.holders.ensure("host_a", { names: ["GH_TOKEN"] })), true, "the process holds the values meanwhile");
+  assert.equal(await wentOn(w.holders.ensure("host_a", { names: ["GH_TOKEN"] })), true);
   assert.equal(w.calls.length, 2, "one call in the background");
-  const other = w.holders.ensure("host_a", ["GH_TOKEN", "MACHINE_VAR"]);
+  const other = w.holders.ensure("host_a", { names: ["GH_TOKEN", "MACHINE_VAR"] });
   assert.equal(await wentOn(other), false, "nothing holds MACHINE_VAR yet");
   open();
   await other;
@@ -95,11 +108,11 @@ test("after 30 s a command goes on while BB Box calls again, but waits for a cal
 
   w.advance(30_000);
   w.fail("the worker did not answer");
-  await w.holders.ensure("host_a", ["GH_TOKEN", "MACHINE_VAR"]);
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN", "MACHINE_VAR"] });
   await settle();
   w.advance(2_000);
   open = w.slow();
-  assert.equal(await wentOn(w.holders.ensure("host_a", ["GH_TOKEN", "MACHINE_VAR"])), true, "a call that failed leaves the process as it was");
+  assert.equal(await wentOn(w.holders.ensure("host_a", { names: ["GH_TOKEN", "MACHINE_VAR"] })), true, "a call that failed leaves the process as it was");
   assert.equal(w.calls.length, 5);
   open();
   await settle();
@@ -107,7 +120,7 @@ test("after 30 s a command goes on while BB Box calls again, but waits for a cal
 
   w.holders.forget("host_a");
   open = w.slow();
-  const after = w.holders.ensure("host_a", ["GH_TOKEN", "MACHINE_VAR"]);
+  const after = w.holders.ensure("host_a", { names: ["GH_TOKEN", "MACHINE_VAR"] });
   assert.equal(await wentOn(after), false, "the process went with the worker");
   open();
   await after;
@@ -118,14 +131,14 @@ test("after 30 s a command goes on while BB Box calls again, but waits for a cal
 test("a call that fails is logged, commands go on, BB Box calls again after 2 s, and the old terminal stays until a call works", async () => {
   const w = world();
   w.fail("the worker did not answer");
-  await w.holders.ensure("host_a", ["GH_TOKEN"]);
-  await w.holders.ensure("host_a", ["GH_TOKEN"]);
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] });
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] });
   assert.deepEqual(w.errors, ["access holder"], "not before every command");
   await settle();
   assert.equal(w.sessions.get("term_old")?.status, "running", "the box keeps its last source");
   w.fail(null);
   w.advance(2_000);
-  await w.holders.ensure("host_a", ["GH_TOKEN"]);
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] });
   await settle();
   assert.equal(w.calls.length, 2);
   assert.equal(w.sessions.get("term_old")?.status, "exited");
@@ -134,18 +147,18 @@ test("a call that fails is logged, commands go on, BB Box calls again after 2 s,
 test("a machine BB does not show connected yet, as a new box's is for its first commands, is no error and is said once", async () => {
   const w = world();
   w.fail("Host is not connected");
-  await w.holders.ensure("host_a", ["GH_TOKEN"]);
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] });
   w.advance(2_000);
-  await w.holders.ensure("host_a", ["GH_TOKEN"]);
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] });
   assert.equal(w.calls.length, 2, "called again 2 s later");
   assert.deepEqual(w.errors, []);
   assert.equal(w.logs.length, 1);
   assert.match(w.logs[0]!, /^BB's machine host_a was not connected yet/);
   w.fail(null);
   w.advance(2_000);
-  await w.holders.ensure("host_a", ["GH_TOKEN"]);
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] });
   w.advance(2_000);
-  await w.holders.ensure("host_a", ["GH_TOKEN"]);
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] });
   assert.equal(w.calls.length, 3, "once it works, 30 s again");
 });
 
@@ -284,22 +297,22 @@ test("a call that brings no GH_TOKEN, as on a new machine BB has not given it ye
     logError: () => {},
     now: () => clock,
   });
-  await holders.ensure("host_a", ["GH_TOKEN", "GIT_AUTHOR_NAME"]);
+  await holders.ensure("host_a", { names: ["GH_TOKEN", "GIT_AUTHOR_NAME"] });
   clock += 2_000;
-  await holders.ensure("host_a", ["GH_TOKEN", "GIT_AUTHOR_NAME"]);
+  await holders.ensure("host_a", { names: ["GH_TOKEN", "GIT_AUTHOR_NAME"] });
   assert.equal(calls.length, 2, "asked again 2 s later");
   missing = [];
   clock += 2_000;
-  await holders.ensure("host_a", ["GH_TOKEN", "GIT_AUTHOR_NAME"]);
+  await holders.ensure("host_a", { names: ["GH_TOKEN", "GIT_AUTHOR_NAME"] });
   clock += 2_000;
-  await holders.ensure("host_a", ["GH_TOKEN", "GIT_AUTHOR_NAME"]);
+  await holders.ensure("host_a", { names: ["GH_TOKEN", "GIT_AUTHOR_NAME"] });
   assert.equal(calls.length, 3, "with it, 30 s again");
   // A name the machine never has does not make it ask every 2 s.
   missing = ["LINEAR_API_TOKEN"];
   clock += 30_000;
-  await holders.ensure("host_a", ["GH_TOKEN", "LINEAR_API_TOKEN"]);
+  await holders.ensure("host_a", { names: ["GH_TOKEN", "LINEAR_API_TOKEN"] });
   clock += 2_000;
-  await holders.ensure("host_a", ["GH_TOKEN", "LINEAR_API_TOKEN"]);
+  await holders.ensure("host_a", { names: ["GH_TOKEN", "LINEAR_API_TOKEN"] });
   assert.equal(calls.length, 4);
 });
 
@@ -316,16 +329,165 @@ test("the host entry's access says which of the names its call did not bring", a
 
 test("refresh calls the host entry immediately and awaits completion even inside CHECK_MS, and skips empty names", async () => {
   const w = world();
-  await w.holders.ensure("host_a", ["GH_TOKEN"]);
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] });
   assert.equal(w.calls.length, 1);
 
-  await w.holders.refresh("host_a", []);
-  assert.equal(w.calls.length, 1);
+  await w.holders.refresh("host_a", { names: [] });
+  assert.equal(w.calls.length, 2, "clears an existing non-empty holder once when names become empty");
+  assert.deepEqual(w.calls[1]!.names, []);
+
+  await w.holders.refresh("host_a", { names: [] });
+  assert.equal(w.calls.length, 2, "skips empty refresh once holder is already empty");
+
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] });
+  assert.equal(w.calls.length, 3);
 
   const release = w.slow();
-  const refreshing = w.holders.refresh("host_a", ["GH_TOKEN"]);
+  const refreshing = w.holders.refresh("host_a", { names: ["GH_TOKEN"] });
   assert.equal(await wentOn(refreshing), false);
-  assert.equal(w.calls.length, 2);
+  assert.equal(w.calls.length, 4);
   release();
   await refreshing;
+});
+
+test("the host entry starts the holder with only runtime vars, listed names, allOf groups when complete, and the holder mark", { skip: process.platform !== "linux" && "reads /proc" }, async (t) => {
+  const harness = experimental_createHostEntryHarness(hostEntry({ access: { command: ["sleep", "300"] } }));
+  t.after(() => harness.experimental_dispose());
+  const keys = [
+    "BBBOX_TEST_KEEP",
+    "BBBOX_TEST_REMOVED",
+    "BBBOX_TEST_G1",
+    "BBBOX_TEST_G2",
+    "BBBOX_TEST_G3",
+    "BBBOX_TEST_G4",
+  ] as const;
+  const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  t.after(() => {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  process.env.BBBOX_TEST_KEEP = "kept-value";
+  process.env.BBBOX_TEST_REMOVED = "stale-startup-value";
+  process.env.BBBOX_TEST_G1 = "only-one-present";
+  delete process.env.BBBOX_TEST_G2;
+  delete process.env.BBBOX_TEST_G3;
+  delete process.env.BBBOX_TEST_G4;
+
+  const group = ["BBBOX_TEST_G1", "BBBOX_TEST_G2", "BBBOX_TEST_G3", "BBBOX_TEST_G4"];
+  const partial = await harness.experimental_call("access", { names: ["BBBOX_TEST_KEEP"], allOf: [group] });
+  assert.equal(partial.started, true);
+  const partialEnv = environ(partial.pid!);
+  assert.equal(partialEnv.get(HOLDER_MARK), HOLDER_MARK_VALUE);
+  assert.equal(partialEnv.get("BBBOX_TEST_KEEP"), "kept-value");
+  assert.equal(partialEnv.has("BBBOX_TEST_REMOVED"), false);
+  assert.equal(partialEnv.has("BBBOX_TEST_G1"), false);
+  assert.equal(partialEnv.has("HOME"), false);
+
+  process.env.BBBOX_TEST_G2 = "two";
+  process.env.BBBOX_TEST_G3 = "three";
+  process.env.BBBOX_TEST_G4 = "four";
+  const complete = await harness.experimental_call("access", { names: ["BBBOX_TEST_KEEP"], allOf: [group] });
+  assert.equal(complete.started, true);
+  const completeEnv = environ(complete.pid!);
+  assert.equal(completeEnv.get(HOLDER_MARK), HOLDER_MARK_VALUE);
+  assert.equal(completeEnv.get("BBBOX_TEST_G1"), "only-one-present");
+  assert.equal(completeEnv.get("BBBOX_TEST_G4"), "four");
+  assert.equal(completeEnv.has("BBBOX_TEST_REMOVED"), false);
+
+  const empty = await harness.experimental_call("access", { names: [] });
+  assert.equal(empty.started, true);
+  const emptyEnv = environ(empty.pid!);
+  assert.equal(emptyEnv.get(HOLDER_MARK), HOLDER_MARK_VALUE);
+  assert.equal(emptyEnv.has("BBBOX_TEST_KEEP"), false);
+  assert.equal(emptyEnv.has("BBBOX_TEST_G1"), false);
+});
+
+test("ensure reads names afresh inside background refresh, leaves an existing holder alone on read failure, and falls back only with no holder yet", async () => {
+  const w = world();
+  let fresh: FreshHolderTarget = { names: ["GH_TOKEN"], known: true };
+  let readGate: Promise<void> | null = null;
+  let reads = 0;
+  const readFresh = async () => {
+    reads++;
+    await readGate;
+    return fresh;
+  };
+
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] }, readFresh);
+  assert.equal(w.calls.length, 1);
+  assert.deepEqual(w.calls[0]!.names, ["GH_TOKEN"]);
+
+  w.advance(30_000);
+  fresh = { names: [], known: true };
+  let openRead!: () => void;
+  readGate = new Promise<void>((resolve) => {
+    openRead = resolve;
+  });
+  const bg = w.holders.ensure("host_a", { names: ["GH_TOKEN"] }, readFresh);
+  assert.equal(await wentOn(bg), true, "command does not wait for fresh read when holder already exists");
+  openRead();
+  readGate = null;
+  await settle();
+  assert.equal(w.calls.length, 2);
+  assert.deepEqual(w.calls[1]!.names, [], "background refresh drops removed name instead of calling holder with stale list");
+
+  w.advance(30_000);
+  fresh = { names: ["GH_TOKEN"], known: true };
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] }, readFresh);
+  assert.equal(w.calls.length, 3);
+
+  w.advance(30_000);
+  fresh = { names: ["GH_TOKEN"], known: false };
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] }, readFresh);
+  await settle();
+  assert.equal(w.calls.length, 3, "failed fresh read leaves existing holder alone");
+
+  w.advance(1_999);
+  const readsBeforeRetry = reads;
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] }, readFresh);
+  await settle();
+  assert.equal(reads, readsBeforeRetry, "failed fresh read waits RETRY_MS before trying again");
+
+  w.advance(1);
+  fresh = { names: ["GH_TOKEN"], known: true };
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] }, readFresh);
+  await settle();
+  assert.equal(w.calls.length, 4, "retries after RETRY_MS and refreshes once BB answers");
+
+  w.holders.forget("host_a");
+  fresh = { names: ["GH_TOKEN"], known: false };
+  await w.holders.ensure("host_a", { names: ["GH_TOKEN"] }, readFresh);
+  assert.equal(w.calls.length, 5, "with no holder yet, failed fresh read falls back to last known list");
+  assert.deepEqual(w.calls[4]!.names, ["GH_TOKEN"]);
+});
+
+test("when a removal races between the fresh read and a holder swap, the post-check replaces the holder immediately", async () => {
+  const w = world();
+  let state: FreshHolderTarget = { names: ["GH_TOKEN"], known: true };
+  let callIndex = 0;
+  w.respond({ started: true });
+  const holders = new Holders({
+    access: async (hostId, target: HolderTarget) => {
+      callIndex++;
+      w.calls.push({ hostId, names: target.names });
+      if (callIndex === 2) {
+        state = { names: [], known: true };
+      }
+      return { started: true };
+    },
+    terminals: () => ({ list: async () => ({ sessions: [] }), close: async () => ({}) }),
+    logError: () => {},
+    now: () => clock,
+  });
+  let clock = 1_000_000;
+  await holders.ensure("host_a", { names: ["GH_TOKEN"] }, async () => state);
+  assert.deepEqual(w.calls.map((c) => c.names), [["GH_TOKEN"]]);
+
+  clock += 30_000;
+  await holders.ensure("host_a", { names: ["GH_TOKEN"] }, async () => state);
+  await settle();
+  assert.deepEqual(w.calls.map((c) => c.names), [["GH_TOKEN"], ["GH_TOKEN"], []]);
 });

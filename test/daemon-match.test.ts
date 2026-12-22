@@ -5,6 +5,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ACCESS_CHECK_EXITS, accessCheck, envScript } from "../src/core/in-box.ts";
+import { HOLDER_MARK, HOLDER_MARK_VALUE } from "../src/core/holder-mark.ts";
 import { READER_SOURCE, READER_TYPE } from "../src/core/windows-access.ts";
 import { fakeDaemon, tempDir } from "./helpers.ts";
 
@@ -211,5 +212,207 @@ $results | ConvertTo-Json -Compress
   assert.equal(results.length, cases.length);
   for (const row of results) {
     assert.equal(row.got, row.expected, `Windows IsDaemonArgs: ${row.label}`);
+  }
+
+  const collectScript = join(dir, "collect.ps1");
+  writeFileSync(
+    collectScript,
+    `$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition (Get-Content -Raw -LiteralPath $args[0])
+$partial = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+$partial['GH_TOKEN'] = 'tok'
+$partial['GIT_AUTHOR_NAME'] = 'stale'
+$gotPartial = [${READER_TYPE}]::Collect($partial, [string[]]@('GH_TOKEN'), [string[]]@('GIT_AUTHOR_EMAIL,GIT_AUTHOR_NAME,GIT_COMMITTER_EMAIL,GIT_COMMITTER_NAME'))
+$full = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+$full['GH_TOKEN'] = 'tok'
+$full['GIT_AUTHOR_NAME'] = 'author'
+$full['GIT_AUTHOR_EMAIL'] = 'a@example.com'
+$full['GIT_COMMITTER_NAME'] = 'committer'
+$full['GIT_COMMITTER_EMAIL'] = 'c@example.com'
+$gotFull = [${READER_TYPE}]::Collect($full, [string[]]@('GH_TOKEN'), [string[]]@('GIT_AUTHOR_EMAIL,GIT_AUTHOR_NAME,GIT_COMMITTER_EMAIL,GIT_COMMITTER_NAME'))
+[pscustomobject]@{ partial = @($gotPartial); full = @($gotFull) } | ConvertTo-Json -Compress
+`,
+  );
+  const collectOut = execFileSync("pwsh", ["-NoProfile", "-NonInteractive", "-File", collectScript, csPath], { encoding: "utf8" });
+  const collected = JSON.parse(collectOut) as { partial: string[]; full: string[] };
+  assert.deepEqual(collected.partial, ["GH_TOKEN", "tok"]);
+  assert.deepEqual(collected.full, [
+    "GH_TOKEN",
+    "tok",
+    "GIT_AUTHOR_EMAIL",
+    "a@example.com",
+    "GIT_AUTHOR_NAME",
+    "author",
+    "GIT_COMMITTER_EMAIL",
+    "c@example.com",
+    "GIT_COMMITTER_NAME",
+    "committer",
+  ]);
+});
+
+test("Linux loader prefers the newest marked holder over newer workers, respects an empty marked holder, and enforces allOf groups", async (t) => {
+  const GIT_GROUP = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"];
+  const daemon = await fakeDaemon([
+    { GH_TOKEN: "holder-old", [HOLDER_MARK]: HOLDER_MARK_VALUE },
+    { GH_TOKEN: "worker-newer", GIT_AUTHOR_NAME: "stale-author" },
+  ]);
+  t.after(daemon.stop);
+
+  const envDir = tempDir("linux-holder-pref");
+  writeFileSync(
+    join(envDir, "env"),
+    envScript("linux", {}, { names: ["GH_TOKEN"], allOf: [GIT_GROUP], parent: daemon.parent }),
+  );
+  const runLoader = (shell: string) => {
+    const out = spawnSync(
+      shell,
+      ["-c", '. ./env && printf "%s|%s|%s" "${GH_TOKEN:-unset}" "${GIT_AUTHOR_NAME:-unset}" "${GIT_COMMITTER_EMAIL:-unset}"'],
+      { cwd: envDir, encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+    );
+    assert.equal(out.status, 0, `${shell}: ${out.stderr}`);
+    return out.stdout;
+  };
+
+  const shells = ["sh", "bash", "zsh"].filter((shell) => spawnSync(shell, ["-c", ":"]).status === 0);
+  for (const shell of shells) {
+    assert.equal(runLoader(shell), "holder-old|unset|unset", `${shell}: marked holder beats newer worker`);
+  }
+
+  const newerHolderStarted = daemon.start({ GH_TOKEN: "holder-new", [HOLDER_MARK]: HOLDER_MARK_VALUE });
+  for (let i = 0; i < 100 && !newerHolderStarted(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(runLoader("sh"), "holder-new|unset|unset", "newest marked holder beats older marked holder");
+
+  const emptyHolderStarted = daemon.start({ [HOLDER_MARK]: HOLDER_MARK_VALUE });
+  for (let i = 0; i < 100 && !emptyHolderStarted(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(runLoader("sh"), "unset|unset|unset", "empty marked holder overrides worker rather than falling back");
+
+  const noHolderDaemon = await fakeDaemon([
+    { GH_TOKEN: "worker-only", GIT_AUTHOR_NAME: "stale-single-git" },
+  ]);
+  t.after(noHolderDaemon.stop);
+  const fallbackDir = tempDir("linux-fallback");
+  writeFileSync(
+    join(fallbackDir, "env"),
+    envScript("linux", {}, { names: ["GH_TOKEN"], allOf: [GIT_GROUP], parent: noHolderDaemon.parent }),
+  );
+  const partialFallback = spawnSync(
+    "sh",
+    ["-c", '. ./env && printf "%s|%s" "${GH_TOKEN:-unset}" "${GIT_AUTHOR_NAME:-unset}"'],
+    { cwd: fallbackDir, encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+  );
+  assert.equal(partialFallback.status, 0, partialFallback.stderr);
+  assert.equal(partialFallback.stdout, "worker-only|unset", "worker fallback drops incomplete allOf group");
+
+  const fullGroupStarted = noHolderDaemon.start({
+    GH_TOKEN: "worker-full",
+    GIT_AUTHOR_NAME: "author",
+    GIT_AUTHOR_EMAIL: "author@example.com",
+    GIT_COMMITTER_NAME: "committer",
+    GIT_COMMITTER_EMAIL: "committer@example.com",
+  });
+  for (let i = 0; i < 100 && !fullGroupStarted(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  const fullFallback = spawnSync(
+    "sh",
+    ["-c", '. ./env && printf "%s|%s|%s" "${GH_TOKEN:-unset}" "${GIT_AUTHOR_NAME:-unset}" "${GIT_COMMITTER_EMAIL:-unset}"'],
+    { cwd: fallbackDir, encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+  );
+  assert.equal(fullFallback.status, 0, fullFallback.stderr);
+  assert.equal(fullFallback.stdout, "worker-full|author|committer@example.com", "worker fallback exports complete allOf group");
+});
+
+test("macOS loader prefers the newest marked holder, respects an empty marked holder, and enforces allOf under bash, zsh, and one-true-awk", () => {
+  const GIT_GROUP = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"];
+  const envDir = tempDir("macos-holder-pref");
+  writeFileSync(
+    join(envDir, "env"),
+    envScript("macos", {}, { names: ["GH_TOKEN"], allOf: [GIT_GROUP], parent: PARENT }),
+  );
+
+  const runScenario = (plain: string, envOut: string, awkBin?: string) => {
+    const binDir = tempDir("macos-fake-bin");
+    writeFileSync(join(binDir, "plain"), plain);
+    writeFileSync(join(binDir, "env"), envOut);
+    writeFileSync(
+      join(binDir, "ps"),
+      `#!/bin/sh
+case " $* " in
+  *" -E "*) cat '${binDir}/env' ;;
+  *) cat '${binDir}/plain' ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    if (awkBin) {
+      writeFileSync(join(binDir, "awk"), `#!/bin/sh\nexec '${awkBin}' "$@"\n`, { mode: 0o755 });
+    }
+    const shells = ["sh", "bash", "zsh"].filter((shell) => spawnSync(shell, ["-c", ":"]).status === 0);
+    const outputs: string[] = [];
+    for (const shell of shells) {
+      const run = spawnSync(
+        shell,
+        ["-c", '. ./env && printf "%s|%s|%s" "${GH_TOKEN:-unset}" "${GIT_AUTHOR_NAME:-unset}" "${GIT_COMMITTER_EMAIL:-unset}"'],
+        { cwd: envDir, encoding: "utf8", env: { PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}` } },
+      );
+      assert.equal(run.status, 0, `${shell} (${awkBin ?? "default awk"}): ${run.stderr}`);
+      outputs.push(run.stdout);
+    }
+    for (const value of outputs) assert.equal(value, outputs[0]);
+    return outputs[0]!;
+  };
+
+  const awks: (string | undefined)[] = [undefined];
+  const oneTrueAwk = spawnSync("sh", ["-c", "command -v original-awk"], { encoding: "utf8" }).stdout.trim();
+  if (oneTrueAwk) awks.push(oneTrueAwk);
+
+  for (const awkBin of awks) {
+    assert.equal(
+      runScenario(
+        `    1     0 1-00:00:00 /sbin/launchd\n  500     1   00:05:00 node --use-system-ca ${DAEMON_PATH}\n  501   500      01:00 sleep 2147483647\n  502   500      00:05 ${WORKER_COMMAND}\n`,
+        `  501 sleep 2147483647 ${HOLDER_MARK}=${HOLDER_MARK_VALUE} GH_TOKEN=holder-old\n  502 ${WORKER_COMMAND} GH_TOKEN=worker-new GIT_AUTHOR_NAME=stale\n`,
+        awkBin,
+      ),
+      "holder-old|unset|unset",
+      `marked holder beats newer worker (${awkBin ?? "default"})`,
+    );
+
+    assert.equal(
+      runScenario(
+        `    1     0 1-00:00:00 /sbin/launchd\n  500     1   00:05:00 node --use-system-ca ${DAEMON_PATH}\n  501   500      01:00 sleep 2147483647\n  502   500      00:02 sleep 2147483647\n  503   500      00:01 ${WORKER_COMMAND}\n`,
+        `  501 sleep 2147483647 ${HOLDER_MARK}=${HOLDER_MARK_VALUE} GH_TOKEN=holder-old\n  502 sleep 2147483647 ${HOLDER_MARK}=${HOLDER_MARK_VALUE} GH_TOKEN=holder-new\n  503 ${WORKER_COMMAND} GH_TOKEN=worker-new\n`,
+        awkBin,
+      ),
+      "holder-new|unset|unset",
+      `newest marked holder wins (${awkBin ?? "default"})`,
+    );
+
+    assert.equal(
+      runScenario(
+        `    1     0 1-00:00:00 /sbin/launchd\n  500     1   00:05:00 node --use-system-ca ${DAEMON_PATH}\n  501   500      00:10 sleep 2147483647\n  502   500      00:05 ${WORKER_COMMAND}\n`,
+        `  501 sleep 2147483647 ${HOLDER_MARK}=${HOLDER_MARK_VALUE} PATH=/usr/bin\n  502 ${WORKER_COMMAND} GH_TOKEN=worker-stale\n`,
+        awkBin,
+      ),
+      "unset|unset|unset",
+      `empty marked holder suppresses worker fallback (${awkBin ?? "default"})`,
+    );
+
+    assert.equal(
+      runScenario(
+        `    1     0 1-00:00:00 /sbin/launchd\n  500     1   00:05:00 node --use-system-ca ${DAEMON_PATH}\n  502   500      00:05 ${WORKER_COMMAND}\n`,
+        `  502 ${WORKER_COMMAND} GH_TOKEN=worker-only GIT_AUTHOR_NAME=stale-author\n`,
+        awkBin,
+      ),
+      "worker-only|unset|unset",
+      `worker fallback omits incomplete allOf group (${awkBin ?? "default"})`,
+    );
+
+    assert.equal(
+      runScenario(
+        `    1     0 1-00:00:00 /sbin/launchd\n  500     1   00:05:00 node --use-system-ca ${DAEMON_PATH}\n  502   500      00:05 ${WORKER_COMMAND}\n`,
+        `  502 ${WORKER_COMMAND} GH_TOKEN=worker-full GIT_AUTHOR_NAME=author GIT_AUTHOR_EMAIL=a@example.com GIT_COMMITTER_NAME=committer GIT_COMMITTER_EMAIL=c@example.com\n`,
+        awkBin,
+      ),
+      "worker-full|author|c@example.com",
+      `worker fallback exports complete allOf group (${awkBin ?? "default"})`,
+    );
   }
 });

@@ -121,3 +121,37 @@ test("read with a fresh token deduplicates per sweep, updates the cache, keeps t
   assert.deepEqual(await cold.read("missing", { fresh: Symbol() }), { value: undefined, known: false });
   assert.deepEqual(await cold.read("missing"), { value: undefined, known: false });
 });
+
+test("read with fresh true shares one in-flight read across callers and starts a new read after it settles", async () => {
+  let loads = 0;
+  let release!: () => void;
+  const cache = new Refreshing<string>({
+    freshMs: 60_000,
+    onError: () => {},
+    async load(key) {
+      const attempt = ++loads;
+      if (attempt === 2) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return `${key}-${attempt}`;
+    },
+  });
+
+  assert.deepEqual(await cache.read("k"), { value: "k-1", known: true });
+
+  const first = cache.read("k", { fresh: true });
+  const second = cache.read("k", { fresh: true });
+  const third = cache.read("k", { fresh: Symbol() });
+  assert.equal(loads, 2);
+  release();
+  assert.deepEqual(await Promise.all([first, second, third]), [
+    { value: "k-2", known: true },
+    { value: "k-2", known: true },
+    { value: "k-2", known: true },
+  ]);
+
+  assert.deepEqual(await cache.read("k", { fresh: true }), { value: "k-3", known: true });
+  assert.equal(loads, 3);
+});

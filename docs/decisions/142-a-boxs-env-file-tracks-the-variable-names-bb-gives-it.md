@@ -1,6 +1,6 @@
 # 142: A box's env file tracks the variable names BB gives it
 
-Status: accepted, 22 December 2026. Extends [139](139-a-boxs-env-file-keeps-a-threads-own-bb-thread-id.md).
+Status: accepted, 22 December 2026. Extends [139](139-a-boxs-env-file-keeps-a-threads-own-bb-thread-id.md). Points 1, 3 and 4 are partly superseded by [143](143-the-access-holder-holds-only-fresh-listed-names-and-wins-over-workers.md).
 
 ## Context
 

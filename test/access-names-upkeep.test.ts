@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { PluginAgentToolResult } from "@get-bb/plugin-sdk";
 import { createFakePluginHost, makeHostResponse, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { HOLDER_MARK, HOLDER_MARK_VALUE } from "../src/core/holder-mark.ts";
 import { INSTALL_ID_KEY, newInstallId } from "../src/core/install.ts";
 import { setup } from "../src/plugin/setup.ts";
 import { fakeDriver, type FakeBackend } from "./fake-backend.ts";
@@ -40,7 +41,7 @@ async function startHarness(
   options: {
     readonly projectId?: string | null;
     readonly variablesWaitMs?: number;
-    readonly onAccessCall?: (input: { readonly names: readonly string[] }) => Promise<void> | void;
+    readonly onAccessCall?: (input: { readonly names: readonly string[]; readonly allOf?: readonly (readonly string[])[] }) => Promise<{ started?: boolean; pid?: number | null; missing?: readonly string[] } | void> | { started?: boolean; pid?: number | null; missing?: readonly string[] } | void;
     readonly withSnapshots?: boolean;
   } = {},
 ) {
@@ -83,7 +84,8 @@ async function startHarness(
     experimental_callHostRpc: async ({ method, hostId, input }) => {
       state.hostCalls.push({ method, hostId, input });
       if (method === "access" && options.onAccessCall) {
-        await options.onAccessCall(input as { readonly names: readonly string[] });
+        const answer = await options.onAccessCall(input as { readonly names: readonly string[]; readonly allOf?: readonly (readonly string[])[] });
+        if (answer) return { started: answer.started ?? false, pid: answer.pid ?? null, missing: answer.missing ?? [] };
       }
       return { started: false, pid: null, missing: [] };
     },
@@ -697,4 +699,153 @@ test("restoring a box from a snapshot taken while GH_TOKEN existed rewrites its 
   assert.doesNotMatch(readFileSync(envFilePath(restored.guest!.ref), "utf8"), /GH_TOKEN/, "snapshot restore rewrote env file with fresh names");
   assert.equal(sourceInShell(restored.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "not set|m-one");
   assert.equal(await runInBox(restored.name, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${MACHINE_VAR:-not set}"'), "not set|m-one");
+});
+
+function simulateWorkerAccess(
+  daemon: Awaited<ReturnType<typeof fakeDaemon>>,
+  startupValues: Readonly<Record<string, string>>,
+  getCurrentValues: () => Readonly<Record<string, string>>,
+) {
+  let heldFingerprint = "";
+  return async ({ names, allOf }: { readonly names: readonly string[]; readonly allOf?: readonly (readonly string[])[] }) => {
+    const workerProcessEnv: Record<string, string> = { ...startupValues, ...getCurrentValues() };
+    const effective = new Set(names);
+    for (const group of allOf ?? []) {
+      if (group.length > 0 && group.every((name) => Boolean(workerProcessEnv[name]))) {
+        for (const name of group) effective.add(name);
+      }
+    }
+    const holderEnv: Record<string, string> = { [HOLDER_MARK]: HOLDER_MARK_VALUE };
+    for (const name of [...effective].sort()) {
+      if (workerProcessEnv[name] !== undefined) holderEnv[name] = workerProcessEnv[name]!;
+    }
+    const next = JSON.stringify(Object.entries(holderEnv).sort());
+    if (next === heldFingerprint) return { started: false, pid: null, missing: [] };
+    heldFingerprint = next;
+    const started = daemon.start(holderEnv);
+    await waitUntil("simulated holder", async () => started());
+    return { started: true, pid: 1, missing: [] };
+  };
+}
+
+test("removing GH_TOKEN after first -> third never goes back to first on 5 s runs or a single run 150 s later", async (t) => {
+  const startupValues = { GH_TOKEN: "first" };
+  let currentValues: Record<string, string> = { GH_TOKEN: "first" };
+  const daemon = await fakeDaemon([startupValues]);
+  t.after(daemon.stop);
+  const { harness, state, acquire, runInBox, sourceInShell } = await startHarness(daemon.parent, {
+    onAccessCall: simulateWorkerAccess(daemon, startupValues, () => currentValues),
+  });
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "overridden";
+  state.machineVariables = ["GH_TOKEN"];
+  const box = await acquire();
+  assert.equal(await runInBox(box.name, 'printf "%s" "${GH_TOKEN:-not set}"'), "first");
+
+  currentValues = { GH_TOKEN: "third" };
+  state.now += 30_000;
+  await runInBox(box.name, "true");
+  await waitUntil("holder updated to third", async () => (await runInBox(box.name, 'printf "%s" "${GH_TOKEN:-not set}"')) === "third");
+
+  currentValues = {};
+  state.systemGit = "not logged in";
+  state.machineVariables = [];
+
+  const seen: string[] = [];
+  for (let elapsed = 5; elapsed <= 90; elapsed += 5) {
+    state.now += 5_000;
+    const out = await runInBox(box.name, 'printf "%s" "${GH_TOKEN:-not set}"');
+    seen.push(out);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(seen.includes("first"), false, `saw older startup value: ${seen.join(",")}`);
+  assert.equal(seen.at(-1), "not set");
+  let sawNotSet = false;
+  for (const value of seen) {
+    if (value === "not set") sawNotSet = true;
+    else assert.equal(sawNotSet, false, `reverted after not set: ${seen.join(",")}`);
+  }
+
+  currentValues = { GH_TOKEN: "third" };
+  state.systemGit = "overridden";
+  state.machineVariables = ["GH_TOKEN"];
+  state.now += 65_000;
+  await runInBox(box.name, "true");
+  await waitUntil("holder restored to third", async () => (await runInBox(box.name, 'printf "%s" "${GH_TOKEN:-not set}"')) === "third");
+
+  currentValues = {};
+  state.systemGit = "not logged in";
+  state.machineVariables = [];
+  state.now += 150_000;
+
+  const afterPause = await runInBox(box.name, 'printf "%s" "${GH_TOKEN:-not set}"');
+  assert.notEqual(afterPause, "first", "single run 150 s after removal must not see startup value");
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const shellAfter = sourceInShell(box.guest!.ref, 'printf "%s" "${GH_TOKEN:-not set}"');
+  assert.notEqual(shellAfter, "first", "shell after single run must not see startup value");
+  if (afterPause === "not set") assert.equal(shellAfter, "not set");
+  assert.equal(shellAfter, "not set");
+});
+
+test("a short-lived newer worker carrying a changed value does not make shells go forward then back to the old holder", async (t) => {
+  const startupValues = { GH_TOKEN: "first" };
+  let currentValues: Record<string, string> = { GH_TOKEN: "first" };
+  const daemon = await fakeDaemon([startupValues]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, runInBox, sourceInShell } = await startHarness(daemon.parent, {
+    onAccessCall: simulateWorkerAccess(daemon, startupValues, () => currentValues),
+  });
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "overridden";
+  state.machineVariables = ["GH_TOKEN"];
+  const box = await acquire();
+  assert.equal(await runInBox(box.name, 'printf "%s" "${GH_TOKEN:-not set}"'), "first");
+
+  currentValues = { GH_TOKEN: "second" };
+  const shortLived = daemon.start({ GH_TOKEN: "second" });
+  await waitUntil("short-lived worker started", async () => shortLived());
+
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s" "${GH_TOKEN:-not set}"'), "first", "shell stays on holder instead of jumping to short-lived worker");
+
+  await app.boxes.sweep();
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s" "${GH_TOKEN:-not set}"'), "second", "shell advances once sweep refreshes holder");
+});
+
+test("removing GIT_AUTHOR_NAME while GH_TOKEN is overridden as a machine variable clears GIT_AUTHOR_NAME without returning its startup value", async (t) => {
+  for (const projectId of [PROJECT, null] as const) {
+    const startupValues = { GH_TOKEN: "dummy-gh", GIT_AUTHOR_NAME: "first" };
+    let currentValues: Record<string, string> = { GH_TOKEN: "dummy-gh", GIT_AUTHOR_NAME: "first" };
+    const daemon = await fakeDaemon([startupValues]);
+    t.after(daemon.stop);
+    const { harness, app, state, acquire, runInBox, sourceInShell } = await startHarness(daemon.parent, {
+      projectId,
+      onAccessCall: simulateWorkerAccess(daemon, startupValues, () => currentValues),
+    });
+    t.after(() => harness.lifecycle.dispose());
+
+    state.systemGit = "overridden";
+    state.machineVariables = ["GH_TOKEN", "GIT_AUTHOR_NAME"];
+    const box = await acquire();
+    assert.equal(await runInBox(box.name, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "dummy-gh|first");
+
+    currentValues = { GH_TOKEN: "dummy-gh", GIT_AUTHOR_NAME: "third" };
+    state.now += 30_000;
+    await runInBox(box.name, "true");
+    await waitUntil("GIT_AUTHOR_NAME updated to third", async () => (await runInBox(box.name, 'printf "%s" "${GIT_AUTHOR_NAME:-not set}"')) === "third");
+
+    currentValues = { GH_TOKEN: "dummy-gh" };
+    state.machineVariables = ["GH_TOKEN"];
+
+    state.now += 150_000;
+    const runAfter = await runInBox(box.name, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"');
+    assert.notEqual(runAfter, "dummy-gh|first");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "dummy-gh|not set");
+
+    await app.boxes.sweep();
+    assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "dummy-gh|not set");
+    assert.equal(await runInBox(box.name, 'printf "%s|%s" "${GH_TOKEN:-not set}" "${GIT_AUTHOR_NAME:-not set}"'), "dummy-gh|not set");
+  }
 });
