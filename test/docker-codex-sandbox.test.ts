@@ -728,7 +728,11 @@ function controlledDoctorCli(
 
       const result = await super.run(args, processGuardOptions);
       if (args[0] === "container" && args[1] === "rm") options.onProbeRm?.();
-      options.advance(options.stepMs ? options.stepMs(args) : 50);
+      const elapsed = options.stepMs ? options.stepMs(args) : 50;
+      if (args.includes("bbbox-codex-sandbox") && runOptions.timeoutMs !== undefined && elapsed > runOptions.timeoutMs) {
+        assert.fail(`simulated probe succeeded after ${elapsed} ms with only ${runOptions.timeoutMs} ms slice`);
+      }
+      options.advance(elapsed);
       return result;
     }
   }
@@ -962,14 +966,16 @@ test("an image that gets no required probe time before doctor's time limit repor
   const { fake, path } = setup();
   const clock = createTestClock();
   const deadline = clock.now() + 30_000;
-  const { cli, probes } = controlledDoctorCli(fake, {
+  const { cli, probes, timedOutNames } = controlledDoctorCli(fake, {
     advance: (ms) => clock.advance(ms),
+    hangMode: "box",
+    hangImage: "bbbox/linux:1",
     stepMs: (args) => {
       if (args[0] === "network" && args[1] === "inspect") {
         clock.advanceTo(deadline - 7_000);
         return 0;
       }
-      if (args.includes("bbbox-codex-sandbox")) return 2_500;
+      if (args[0] === "container" && args[1] === "rm") return 1_500;
       return 50;
     },
   });
@@ -982,12 +988,12 @@ test("an image that gets no required probe time before doctor's time limit repor
   const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, outer.signal, clock);
   assert.equal(report.ok, false);
   assert.deepEqual(probes.map((entry) => `${entry.mode}:${entry.image}`), ["box:bbbox/linux:1"]);
+  assert.equal(timedOutNames.length, 1);
   const check = report.checks.find((entry) => entry.id === CHECK);
   assert.equal(check?.status, "fail");
-  assert.match(check.detail, /bbbox\/linux:1: Network-isolated Bubblewrap: Ran with fresh procfs\./);
+  assert.match(check.detail, /bbbox\/linux:1: The Bubblewrap check did not finish within doctor's time limit\./);
   assert.match(check.detail, /bbbox\/linux-desktop:1: The Bubblewrap check did not run before doctor's time limit\./);
   assert.match(check.detail, /bbbox\/linux-desktop-wayland:1: The Bubblewrap check did not run before doctor's time limit\./);
-  assert.doesNotMatch(check.detail, /did not finish within doctor's time limit/);
   assert.match(check.fix ?? "", /Docker connection is slow or Bubblewrap hangs.*setup\/docker\/README\.md/);
   assert.deepEqual(fake.containers(), []);
 });
@@ -2230,7 +2236,7 @@ test("boundedDoctor returns a whole report with skipped checks at 3 s per Docker
       ["image.bbbox/linux:1", "skipped"],
       ["docker.image-storage", "skipped"],
       ["docker.network", "skipped"],
-      ["docker.privileged", "skipped"],
+      ["docker.privileged", "ok"],
       ["docker.capacity", "skipped"],
       ["docker.sizes", "skipped"],
       ["docker.snapshots", "skipped"],
@@ -2239,9 +2245,36 @@ test("boundedDoctor returns a whole report with skipped checks at 3 s per Docker
       ["docker.snapshot-layers", "skipped"],
     ],
   );
-  for (const skipped of daemonReport.checks.slice(1)) {
+  assert.equal(
+    daemonReport.checks.find((entry) => entry.id === "docker.privileged")?.detail,
+    "Off: boxes run unprivileged and say No Docker.",
+  );
+  for (const skipped of daemonReport.checks.filter((entry) => entry.status === "skipped")) {
     assert.match(skipped.detail, /time limit/i, JSON.stringify(skipped));
   }
+
+  const privilegedClock = createTestClock();
+  const privilegedDeadline = privilegedClock.now() + 30_000;
+  class AbortedPrivilegedDaemonCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      if (args[0] === "info") {
+        privilegedClock.advanceTo(privilegedDeadline);
+        runOptions.signal?.throwIfAborted();
+      }
+      const result = await super.run(args, { ...runOptions, timeoutMs: Math.max(runOptions.timeoutMs ?? 0, TEST_PROCESS_GUARD_MS) });
+      privilegedClock.advance(50);
+      return result;
+    }
+  }
+  const privilegedBackend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, privileged: true }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: new AbortedPrivilegedDaemonCli(null, daemonFake.binary), readyTimeoutMs: 2_000, now: privilegedClock.now, schedule: privilegedClock.schedule },
+  );
+  const privilegedReport = await boundedDoctor((bounded, deadlineMs) => privilegedBackend.doctor(bounded, deadlineMs), 30_000, undefined, privilegedClock);
+  const privilegedCheck = privilegedReport.checks.find((entry) => entry.id === "docker.privileged");
+  assert.equal(privilegedCheck?.status, "skipped");
+  assert.match(privilegedCheck.detail, /time limit/i);
 });
 
 test("image-storage df probe carries install and doctor-probe labels, held excludes it, and doctor and maintain remove only expired leftovers by daemon time", async () => {
@@ -2639,4 +2672,325 @@ test("attach and ssh checks appear as skipped when doctor's deadline lands befor
   const attachCheck = attachReport.checks.find((entry) => entry.id === "docker.attach");
   assert.equal(attachCheck?.status, "skipped", JSON.stringify(attachReport.checks));
   assert.match(attachCheck.detail, /time limit/i);
+});
+
+test("snapshot space budget weights unsampled container runs above one inspection", async () => {
+  const { fake } = setup();
+  await new DockerBackend(dockerConfig(BACKEND_FIELDS), testContext(), { binary: fake.binary, readyTimeoutMs: 2_000 })
+    .acquire(BOX, null, hooks, signal());
+
+  const clock = createTestClock();
+  const deadline = clock.now() + 30_000;
+  let inSpace = false;
+  const { cli } = controlledDoctorCli(fake, {
+    advance: (ms) => clock.advance(ms),
+    stepMs: (args) => {
+      if (args[0] === "image" && args[1] === "inspect") return 1_250;
+      if (args[0] === "network" && args[1] === "inspect") return 1_250;
+      if (args[0] === "container" && args[1] === "inspect" && args.includes("--size")) {
+        inSpace = true;
+        clock.advanceTo(deadline - 7_250);
+        return 0;
+      }
+      if (inSpace && args[0] === "run" && args.at(-1) === "df -Pk /space") return 2_500;
+      return inSpace ? 1_250 : 50;
+    },
+  });
+  const backend = new DockerBackend(
+    dockerConfig(BACKEND_FIELDS),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, undefined, clock);
+  assert.ok(clock.now() < deadline, `expected doctor to finish before ${deadline}, finished at ${clock.now()}`);
+  assert.ok(!fake.calls().some((args) => args[0] === "volume" && args[1] === "create"));
+  const snapshots = report.checks.find((entry) => entry.id === "docker.snapshots");
+  assert.equal(snapshots?.status, "skipped", JSON.stringify(snapshots));
+  assert.match(snapshots.detail, /time limit/i);
+});
+
+test("boundedDoctor keeps a healthy probe passing on a slow GPU one-box host when the probe costs twice an inspect", async () => {
+  const cardId = "11111111-1111-1111-1111-111111111111";
+  const gpuDevice = `nvidia.com/gpu=GPU-${cardId}`;
+  const { fake, fields, path } = setup({
+    gpus: [gpuDevice],
+    cards: [{ index: 0, uuid: cardId, name: "RTX", totalMiB: 24576, freeMiB: 20000, device: gpuDevice }],
+  });
+  await new DockerBackend(dockerConfig(fields), testContext(), { binary: fake.binary, readyTimeoutMs: 2_000 })
+    .acquire(BOX, null, hooks, signal());
+
+  const clock = createTestClock();
+  const start = clock.now();
+  const deadline = start + 30_000;
+  let passedNetworkInspect = false;
+  const { cli, probes } = controlledDoctorCli(fake, {
+    advance: (ms) => clock.advance(ms),
+    stepMs: (args) => {
+      if (args[0] === "image" && args[1] === "inspect" && !passedNetworkInspect) return 1_250;
+      if (args[0] === "network" && args[1] === "inspect") {
+        passedNetworkInspect = true;
+        clock.advanceTo(start + 15_500 - 1_250);
+        return 1_250;
+      }
+      if (args.includes("bbbox-codex-sandbox")) return 2_500;
+      if (passedNetworkInspect) return 1_250;
+      return 50;
+    },
+  });
+  const backend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, gpus: true, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, undefined, clock);
+  assert.ok(clock.now() < deadline, `expected doctor to finish before ${deadline}, finished at ${clock.now()}`);
+  assert.equal(report.ok, true, JSON.stringify(report.checks));
+  assert.equal(report.checks.find((entry) => entry.id === CHECK)?.status, "ok");
+  const required = probes.find((entry) => entry.mode === "box");
+  assert.ok((required?.timeoutMs ?? 0) >= 2_500, `expected >= 2.5 s slice, got ${required?.timeoutMs}`);
+});
+
+test("boundedDoctor caps the reserve for later checks even with 100 distinct box containers and deduplicates image layer inspects", async () => {
+  const { fake, path } = setup();
+  const imagesPath = join(fake.root, "images.json");
+  const existing = JSON.parse(readFileSync(imagesPath, "utf8")) as Record<string, Record<string, string>>;
+  const imageIds: Record<string, string> = {};
+  for (let i = 0; i < 100; i++) {
+    const ref = `bbbox/distinct-${i}:1`;
+    const imageId = `sha256:${String(i + 1).padStart(64, "0")}`;
+    existing[ref] = {};
+    imageIds[ref] = imageId;
+    const name = `bbbox-bx${String(i).padStart(12, "0")}`;
+    const dirPath = join(fake.root, "containers", name);
+    mkdirSync(dirPath, { recursive: true });
+    writeFileSync(join(dirPath, "config.json"), JSON.stringify({
+      Id: `aa${String(i + 1).padStart(62, "0")}`,
+      Created: "2026-12-21T12:00:00Z",
+      Name: `/${name}`,
+      Image: imageId,
+      Config: { Labels: { "bbbox.backend": "docker", "bbbox.install": "test", "bbbox.box": `bx${String(i).padStart(12, "0")}` }, Env: [] },
+      State: { Status: "running", Running: true, ExitCode: 0 },
+      HostConfig: { AutoRemove: false, Privileged: false, NanoCpus: 0, Memory: 0, CpusetCpus: "" },
+      NetworkSettings: { Networks: {} },
+    }));
+  }
+  writeFileSync(imagesPath, JSON.stringify(existing));
+  writeFileSync(join(fake.root, "image-ids.json"), JSON.stringify(imageIds));
+
+  const clock = createTestClock();
+  const { cli, probes } = controlledDoctorCli(fake, {
+    advance: (ms) => clock.advance(ms),
+    stepMs: (args) => {
+      if (args[0] === "--version") return 50;
+      if (args.includes("bbbox-codex-sandbox")) return 2_000;
+      return 250;
+    },
+  });
+  const backend = new DockerBackend(
+    dockerConfig({ privileged: false, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, undefined, clock);
+  assert.equal(report.ok, true, JSON.stringify(report.checks));
+  assert.equal(report.checks.find((entry) => entry.id === CHECK)?.status, "ok");
+  const required = probes.filter((entry) => entry.mode === "box");
+  assert.equal(required.length, 3);
+  for (const entry of required) {
+    assert.ok((entry.timeoutMs ?? 0) >= 3_500, `expected bounded reserve to leave >= 3.5 s per image, got ${entry.timeoutMs}`);
+  }
+
+  const sharedFake = setup().fake;
+  for (let i = 0; i < 10; i++) {
+    const name = `bbbox-shared-${i}`;
+    const dirPath = join(sharedFake.root, "containers", name);
+    mkdirSync(dirPath, { recursive: true });
+    writeFileSync(join(dirPath, "config.json"), JSON.stringify({
+      Id: `bb${String(i + 1).padStart(62, "0")}`,
+      Created: "2026-12-21T12:00:00Z",
+      Name: `/${name}`,
+      Image: "bbbox/linux:1",
+      Config: { Labels: { "bbbox.backend": "docker", "bbbox.install": "test", "bbbox.box": `bxshared${i}` }, Env: [] },
+      State: { Status: "running", Running: true, ExitCode: 0 },
+      HostConfig: { AutoRemove: false, Privileged: false, NanoCpus: 0, Memory: 0, CpusetCpus: "" },
+      NetworkSettings: { Networks: {} },
+    }));
+  }
+  const sharedBackend = new DockerBackend(dockerConfig(BACKEND_FIELDS), testContext(), { binary: sharedFake.binary, readyTimeoutMs: 2_000 });
+  const sharedReport = await sharedBackend.doctor(signal());
+  assert.equal(sharedReport.ok, true);
+  const layerInspects = sharedFake.calls().filter((args) => args[0] === "image" && args[1] === "inspect" && !args.includes("--format") && args.length === 3 && args[2] === "bbbox/linux:1");
+  assert.equal(layerInspects.length, 2, "one inspect for snapshot facts and one deduplicated inspect for all 10 containers");
+});
+
+test("doctor gates later checks only when an explicit deadline is passed", async () => {
+  const cardId = "11111111-1111-1111-1111-111111111111";
+  const gpuDevice = `nvidia.com/gpu=GPU-${cardId}`;
+  const { fake } = setup({
+    gpus: [gpuDevice],
+    cards: [{ index: 0, uuid: cardId, name: "RTX", totalMiB: 24576, freeMiB: 20000, device: gpuDevice }],
+  });
+  await new DockerBackend(dockerConfig(BACKEND_FIELDS), testContext(), { binary: fake.binary, readyTimeoutMs: 2_000 })
+    .acquire(BOX, null, hooks, signal());
+
+  const clock = createTestClock();
+  const { cli } = controlledDoctorCli(fake, {
+    advance: (ms) => clock.advance(ms),
+    stepMs: (args) => {
+      if (args[0] === "network" && args[1] === "inspect") return 35_000;
+      return 50;
+    },
+  });
+  const backend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, gpus: true }),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  const report = await backend.doctor(signal());
+  assert.equal(report.ok, true, JSON.stringify(report.checks));
+  for (const id of ["docker.gpus", "docker.snapshots", "docker.snapshot-leftovers", "docker.kept-snapshots", "docker.snapshot-layers", "docker.cpuset", "docker.apparmor", "docker.image-storage"] as const) {
+    const check = report.checks.find((entry) => entry.id === id);
+    assert.ok(check && check.status !== "skipped", `expected ${id} not skipped without explicit deadline: ${JSON.stringify(check)}`);
+  }
+});
+
+test("boundedDoctor reserves five Docker calls per kept snapshot so kept-snapshots finishes after a hanging probe", async () => {
+  const { fake, fields, path } = setup();
+  fake.withIdentityReset("bbbox/linux:1");
+  const state = world({
+    backend: (kv) => new DockerBackend(dockerConfig(fields), testContext(kv, "test", { id: "fake" }), { binary: fake.binary, readyTimeoutMs: 2_000 }),
+  });
+  const box = await readyBox(state);
+  const taken = (await state.snapshots.take(COMMAND, box, standing(box), { name: "saved" })).snapshot!;
+  await state.snapshots.keep(COMMAND, standing(box), taken.id, { days: 7 });
+  await state.boxes.release(box.threadId, box.id, "done with it");
+
+  const clock = createTestClock();
+  const start = clock.now();
+  const deadline = start + 30_000;
+  let passedNetworkInspect = false;
+  const { cli } = controlledDoctorCli(fake, {
+    advance: (ms) => clock.advance(ms),
+    hangMode: "box",
+    hangImage: "bbbox/linux:1",
+    stepMs: (args) => {
+      if (args[0] === "image" && args[1] === "inspect" && !passedNetworkInspect) return 1_000;
+      if (args[0] === "network" && args[1] === "inspect") {
+        passedNetworkInspect = true;
+        clock.advanceTo(start + 12_000 - 1_000);
+        return 1_000;
+      }
+      if (passedNetworkInspect) return 1_000;
+      return 50;
+    },
+  });
+  const backend = new DockerBackend(
+    dockerConfig({ ...BACKEND_FIELDS, "sandbox-seccomp-profile": path, "sandbox-apparmor-profile": PROFILE }),
+    testContext(new MemoryStorage(), "test", { id: "fake" }),
+    { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+  );
+  const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, undefined, clock);
+  assert.ok(clock.now() < deadline, `expected doctor to finish before ${deadline}, finished at ${clock.now()}`);
+  assert.equal(report.checks.find((entry) => entry.id === CHECK)?.status, "fail");
+  const kept = report.checks.find((entry) => entry.id === "docker.kept-snapshots");
+  assert.equal(kept?.status, "ok", JSON.stringify(kept));
+  assert.match(kept.detail, /1 snapshot is kept/);
+});
+
+test("leftover probe removal removes each expired probe separately and keeps a busy probe in doctor's container state", async () => {
+  const baseMs = Date.UTC(2026, 11, 21, 12, 0, 0);
+  const { fake, fields } = setup({
+    systemTime: new Date(baseMs).toISOString(),
+    failRemoveMatching: "bbbox-sandbox-probe-busy",
+  });
+  const danglingId = "sha256:" + "d".repeat(64);
+  writeFileSync(join(fake.root, "dangling-images.json"), JSON.stringify({
+    [danglingId]: { "bbbox.image-version": "1", "bbbox.image-record": JSON.stringify({ build: "build.20261221-old" }) },
+  }));
+
+  const seedExpired = (name: string, idHex: string, image: string) => {
+    const dirPath = join(fake.root, "containers", name);
+    mkdirSync(dirPath, { recursive: true });
+    writeFileSync(join(dirPath, "config.json"), JSON.stringify({
+      Id: idHex.padEnd(64, "0"),
+      Created: new Date(baseMs - 180_000).toISOString(),
+      Name: `/${name}`,
+      Image: image,
+      Config: { Labels: { "bbbox.backend": "docker", "bbbox.install": "test", "bbbox.sandbox-probe": "test" }, Env: [] },
+      State: { Status: "created", Running: false, ExitCode: 0 },
+      HostConfig: { AutoRemove: true, Privileged: false, NanoCpus: 0, Memory: 0, CpusetCpus: "" },
+      NetworkSettings: { Networks: {} },
+    }));
+  };
+  seedExpired("bbbox-sandbox-probe-gone", "1111", "bbbox/linux:1");
+  seedExpired("bbbox-sandbox-probe-busy", "2222", danglingId);
+  seedExpired("bbbox-sandbox-probe-clean", "3333", "bbbox/linux:1");
+
+  const rmCalls: string[][] = [];
+  class PartialRmCli extends DockerCli {
+    override async run(args: readonly string[], runOptions: RunOptions = {}): Promise<DockerResult> {
+      if (args[0] === "container" && args[1] === "rm") {
+        rmCalls.push([...args]);
+        if (args.includes("1111".padEnd(64, "0"))) {
+          return { exitCode: 1, stdout: "", stdoutTruncated: false, stderr: `Error response from daemon: No such container: ${"1111".padEnd(64, "0")}`, timedOut: false };
+        }
+      }
+      if (args[0] === "container" && args[1] === "ls" && args.some((arg) => arg.startsWith("ancestor="))) {
+        return { exitCode: 1, stdout: "", stdoutTruncated: false, stderr: "ancestor filter failed", timedOut: false };
+      }
+      return super.run(args, runOptions);
+    }
+  }
+  const backend = new DockerBackend(
+    dockerConfig(fields),
+    testContext(),
+    { cliReachingAHostAnotherBackendMade: new PartialRmCli(null, fake.binary), readyTimeoutMs: 2_000, now: () => baseMs },
+  );
+  const report = await backend.doctor(signal());
+  assert.equal(rmCalls.length, 3);
+  assert.ok(rmCalls.every((args) => args.length === 4), JSON.stringify(rmCalls));
+  assert.ok(fake.containers().includes("bbbox-sandbox-probe-busy"));
+  assert.ok(!fake.containers().includes("bbbox-sandbox-probe-clean"));
+  const storage = report.checks.find((entry) => entry.id === "docker.image-storage");
+  assert.ok(storage, JSON.stringify(report.checks));
+  assert.match(storage.detail, /used by container bbbox-sandbox-probe-busy/);
+});
+
+test("AppArmor and LXCFS report that no box image is on the host before checking the remaining time budget", async () => {
+  for (const mode of ["unconfigured", "missing-on-host"] as const) {
+    const { fake } = setup({ apparmor: true });
+    if (mode === "missing-on-host") {
+      writeFileSync(join(fake.root, "images.json"), JSON.stringify({}));
+    }
+    const clock = createTestClock();
+    const deadline = clock.now() + 30_000;
+    const { cli } = controlledDoctorCli(fake, {
+      advance: (ms) => clock.advance(ms),
+      stepMs: (args) => {
+        if (args[0] === "network" && args[1] === "inspect") {
+          clock.advanceTo(deadline - 200);
+          return 0;
+        }
+        return 50;
+      },
+    });
+    const baseConfig = dockerConfig(BACKEND_FIELDS);
+    const config = mode === "unconfigured"
+      ? { ...baseConfig, images: { linux: null, "linux-desktop": null, "linux-desktop-cpu": null, "linux-desktop-wayland-cpu": null } }
+      : baseConfig;
+    const backend = new DockerBackend(
+      config,
+      testContext(),
+      { cliReachingAHostAnotherBackendMade: cli, readyTimeoutMs: 2_000, now: clock.now, schedule: clock.schedule },
+    );
+    const report = await boundedDoctor((bounded, deadlineMs) => backend.doctor(bounded, deadlineMs), 30_000, undefined, clock);
+    const apparmor = report.checks.find((entry) => entry.id === "docker.apparmor");
+    const lxcfs = report.checks.find((entry) => entry.id === "docker.lxcfs");
+    assert.equal(apparmor?.status, "skipped", `${mode}: ${JSON.stringify(apparmor)}`);
+    assert.match(apparmor.detail, /Skipped until a box image is on the host/);
+    assert.doesNotMatch(apparmor.detail, /time limit/i);
+    assert.equal(lxcfs?.status, "skipped", `${mode}: ${JSON.stringify(lxcfs)}`);
+    assert.match(lxcfs.detail, /Skipped until a box image is on the host/);
+    assert.doesNotMatch(lxcfs.detail, /time limit/i);
+  }
 });

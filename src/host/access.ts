@@ -12,11 +12,14 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import type { ExperimentalHostRpcContext, ExperimentalHostWorkerLease } from "@get-bb/plugin-sdk/host";
 import { killsOnlyOnceStarted } from "../transports/spawns.ts";
 
 /** What the held process runs: it only waits, about 68 years. */
 export const HOLDER_COMMAND = ["sleep", "2147483647"] as const;
+
+const PROC_ENVIRON_WAIT_MS = 5_000;
 
 /** The held process's command on `platform`. */
 export function holderCommand(platform: NodeJS.Platform = process.platform): readonly string[] {
@@ -31,13 +34,35 @@ function fingerprint(names: readonly string[], env: NodeJS.ProcessEnv): string {
 
 const running = (child: ChildProcess) => child.exitCode === null && child.signalCode === null;
 
+async function waitUntilExecPopulatesProc(child: ChildProcess, hasEnv: boolean, cancelled: () => boolean): Promise<void> {
+  const pid = child.pid;
+  if (!pid) return;
+  const path = hasEnv ? `/proc/${pid}/environ` : `/proc/${pid}/cmdline`;
+  const deadline = Date.now() + PROC_ENVIRON_WAIT_MS;
+  while (running(child) && !cancelled()) {
+    let data: Buffer;
+    try {
+      data = await readFile(path);
+    } catch {
+      return;
+    }
+    if (data.length > 0 || Date.now() >= deadline) return;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
 export function accessHandlers(options: { command?: readonly string[] } = {}) {
   const [program, ...args] = options.command ?? holderCommand();
   let held: { child: ChildProcess; fingerprint: string } | null = null;
   let lease: ExperimentalHostWorkerLease | null = null;
+  const live = new Set<ChildProcess>();
+  let stopping = false;
+  let turn: Promise<unknown> = Promise.resolve();
   const stop = () => {
-    held?.child.kill("SIGTERM");
+    stopping = true;
     held = null;
+    for (const child of live) child.kill("SIGTERM");
+    live.clear();
   };
   return {
     handlers: {
@@ -46,19 +71,39 @@ export function accessHandlers(options: { command?: readonly string[] } = {}) {
           lease = context.experimental_retainWorker();
           context.lifecycle.signal.addEventListener("abort", stop, { once: true });
         }
-        const now = fingerprint(names, process.env);
+        const env = { ...process.env };
+        const now = fingerprint(names, env);
         // BB can give a new machine some variables, such as GH_TOKEN, after others.
-        const missing = [...new Set(names)].filter((name) => !process.env[name]);
-        if (held && running(held.child) && held.fingerprint === now) return { started: false, pid: held.child.pid ?? null, missing };
-        const old = held;
-        // windowsHide: BB's daemon runs in the desktop session, where Node would show a console.
-        const child = killsOnlyOnceStarted(spawn(program!, args, { env: { ...process.env }, stdio: "ignore", windowsHide: true }));
-        // A program that cannot start must not take the worker down with it.
-        child.on("error", () => {});
-        held = { child, fingerprint: now };
-        // The new one runs first, so commands always have one.
-        old?.child.kill("SIGTERM");
-        return { started: true, pid: child.pid ?? null, missing };
+        const missing = [...new Set(names)].filter((name) => !env[name]);
+        const run = async () => {
+          if (stopping || context.lifecycle.signal.aborted) return { started: false, pid: null, missing };
+          if (held && running(held.child) && held.fingerprint === now) return { started: false, pid: held.child.pid ?? null, missing };
+          const child = killsOnlyOnceStarted(spawn(program!, args, { env, stdio: "ignore", windowsHide: true }));
+          let failed = false;
+          live.add(child);
+          const forget = () => {
+            live.delete(child);
+          };
+          child.on("error", () => {
+            failed = true;
+            forget();
+          });
+          child.on("exit", forget);
+          if (process.platform === "linux" && child.pid) {
+            await waitUntilExecPopulatesProc(child, Object.keys(env).length > 0, () => failed || stopping || context.lifecycle.signal.aborted);
+          }
+          if (stopping || context.lifecycle.signal.aborted) {
+            child.kill("SIGTERM");
+            return { started: false, pid: null, missing };
+          }
+          const old = held;
+          held = { child, fingerprint: now };
+          old?.child.kill("SIGTERM");
+          return { started: true, pid: child.pid ?? null, missing };
+        };
+        const next = turn.then(run, run);
+        turn = next.catch(() => undefined);
+        return next;
       },
     },
     async dispose() {

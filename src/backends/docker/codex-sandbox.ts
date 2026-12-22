@@ -329,7 +329,7 @@ type ProbeCleanup = {
   readonly schedule: ScheduleTimer;
 };
 
-function unrefSchedule(fn: () => void, delayMs: number): () => void {
+export function unrefSchedule(fn: () => void, delayMs: number): () => void {
   const timer = setTimeout(fn, delayMs);
   timer.unref();
   return () => clearTimeout(timer);

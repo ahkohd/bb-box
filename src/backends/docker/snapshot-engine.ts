@@ -5,8 +5,8 @@ import { NO_PAUSE, SnapshotFailed, type BoxOwner, type ScheduleTimer, type Snaps
 import type { z } from "zod";
 import type { VolumeLeftByACopy } from "./restore-copies.ts";
 import { DockerCli, LABELS, snapshotImagesSchema, snapshotVolumesSchema, snapshotStoreSchema } from "./cli.ts";
-import { isTimeoutAbort } from "./codex-sandbox.ts";
-import { commitChanges, FORK_HOLD_MISSING, holdsForks, keepTagsToRemove, keptTag, keptTagsOf, keptUntilWith, KILL_ABOUT_MS, type KeepChange, layerRefusal, mountRefusal, pauseEstimate, pausedTooLong, restoreAboutMs, retainedOnEngine, sizeFromLabels, sizeTakenAt, snapshotImage, snapshotLabels, snapshotVolume, SNAPSHOT_BOX_NAME, SNAPSHOT_INSTALL, SNAPSHOT_THREAD, takePause, type ImageStore, type RetainedOnEngine } from "./snapshots.ts";
+import { isTimeoutAbort, unrefSchedule } from "./codex-sandbox.ts";
+import { commitChanges, FORK_HOLD_MISSING, holdsForks, keepTagsToRemove, KEPT_REPOSITORY, keptTag, keptTagsOf, keptUntilWith, KILL_ABOUT_MS, type KeepChange, layerRefusal, mountRefusal, pauseEstimate, pausedTooLong, restoreAboutMs, retainedOnEngine, sizeFromLabels, sizeTakenAt, snapshotImage, snapshotLabels, snapshotVolume, SNAPSHOT_BOX_NAME, SNAPSHOT_INSTALL, SNAPSHOT_THREAD, takePause, type ImageStore, type RetainedOnEngine } from "./snapshots.ts";
 
 interface TakeState {
   readonly id: string;
@@ -111,13 +111,14 @@ function leftoversCheck(pending: number, incomplete: number, dangling: number, v
   };
 }
 
-const SNAPSHOT_FACTS_CALLS = 6;
+export const SNAPSHOT_DOCTOR_BASE_CALLS = 4;
+export const SNAPSHOT_FACTS_CALLS = 6;
 const SNAPSHOT_SPACE_CALLS = 4;
-const SNAPSHOT_KEPT_CALLS_EACH = 5;
+export const SNAPSHOT_KEPT_CALLS_EACH = 5;
 const MIN_SNAPSHOT_STEP_MS = 500;
 const SNAPSHOT_STEP_MARGIN_MS = 500;
 const DEADLINE_VOLUME_CLEANUP_WAIT_MS = 750;
-const SKIPPED_SNAPSHOT_TIME_LIMIT_DETAIL = "Skipped because doctor did not have enough time left before its time limit.";
+export const SKIPPED_DOCTOR_TIME_LIMIT_DETAIL = "Skipped because doctor did not have enough time left before its time limit.";
 
 export interface SnapshotDoctorBudget {
   readonly deadlineMs: number;
@@ -128,12 +129,6 @@ export interface SnapshotDoctorBudget {
 }
 
 class SnapshotSpaceSkipped extends Error {}
-
-function unrefSchedule(fn: () => void, delayMs: number): () => void {
-  const timer = setTimeout(fn, delayMs);
-  timer.unref();
-  return () => clearTimeout(timer);
-}
 
 function snapshotStepNeededMs(calls: number, dockerCallMs: number, containerRunMs = dockerCallMs, includesContainerRun = false): number {
   const runCost = includesContainerRun ? Math.max(dockerCallMs, containerRunMs) : 0;
@@ -533,6 +528,14 @@ export class DockerSnapshotEngine {
     return result;
   }
 
+  async keptCount(signal?: AbortSignal): Promise<number> {
+    const output = await this.#cli.ok(
+      ["image", "ls", "--quiet", "--filter", `reference=${KEPT_REPOSITORY}/${this.#context.installId}/*:*`],
+      { signal },
+    );
+    return new Set(output.trim().split(/\s+/).filter(Boolean).map((line) => line.split(":")[0]!)).size;
+  }
+
   async doctor(signal?: AbortSignal, volumesLeft: readonly VolumeLeftByACopy[] = [], budget?: SnapshotDoctorBudget): Promise<readonly DoctorCheck[]> {
     const containers = await this.#cli.list({ [LABELS.install]: this.#context.installId }, signal);
     const box = containers.find((container) => container.labels[LABELS.box]);
@@ -544,11 +547,12 @@ export class DockerSnapshotEngine {
     const listed = await this.listed(signal);
     const incomplete = listed.filter((held) => held.state === "incomplete");
     const dangling = (await this.#cli.ok(["image", "ls", "--quiet", "--filter", "dangling=true", "--filter", `label=${SNAPSHOT_INSTALL}=${this.#context.installId}`], { signal })).trim().split(/\s+/).filter(Boolean);
-    const deep: string[] = [];
-    for (const container of containers) {
-      const images = snapshotImagesSchema.parse(JSON.parse(await this.#cli.ok(["image", "inspect", container.imageId], { signal })));
-      if ((images[0]?.RootFS.Layers.length ?? 0) >= 110) deep.push(container.name);
+    const layersByImage = new Map<string, number>();
+    for (const imageId of new Set(containers.map((container) => container.imageId))) {
+      const images = snapshotImagesSchema.parse(JSON.parse(await this.#cli.ok(["image", "inspect", imageId], { signal })));
+      layersByImage.set(imageId, images[0]?.RootFS.Layers.length ?? 0);
     }
+    const deep = containers.filter((container) => (layersByImage.get(container.imageId) ?? 0) >= 110).map((container) => container.name);
     let facts: { readonly store: ImageStore; readonly volume: string | null; readonly storage: MeasuredStorage } | null = null;
     let snapshotsSkipped = false;
     if (box) {
@@ -572,11 +576,11 @@ export class DockerSnapshotEngine {
     }
     return [
       snapshotsSkipped
-        ? { id: "docker.snapshots", name: "Snapshots", status: "skipped", detail: SKIPPED_SNAPSHOT_TIME_LIMIT_DETAIL, fix: null }
+        ? { id: "docker.snapshots", name: "Snapshots", status: "skipped", detail: SKIPPED_DOCTOR_TIME_LIMIT_DETAIL, fix: null }
         : { id: "docker.snapshots", name: "Snapshots", status: facts ? facts.storage.percentFull >= 85 ? "warn" : "ok" : "skipped", detail: facts ? `${facts.store}: allow about ${facts.store === "containerd" ? "twice" : "once"} the changed disk bytes. ${facts.volume ? "Add the box's Docker data." : "This box has no Docker volume: snapshots hold its disk only."} Docker's disk is ${facts.storage.percentFull.toFixed(1)}% full.` : "Make a box to measure snapshot space on this engine.", fix: null },
       leftoversCheck(pending.length, incomplete.length, dangling.length, volumesLeft),
       keptSkipped
-        ? { id: "docker.kept-snapshots", name: "Kept snapshots", status: "skipped", detail: SKIPPED_SNAPSHOT_TIME_LIMIT_DETAIL, fix: null }
+        ? { id: "docker.kept-snapshots", name: "Kept snapshots", status: "skipped", detail: SKIPPED_DOCTOR_TIME_LIMIT_DETAIL, fix: null }
         : keptCheck(listed, retained),
       { id: "docker.snapshot-layers", name: "Snapshot layers", status: deep.length ? "warn" : "ok", detail: deep.length ? `Images near the layer limit: ${deep.join(", ")}. Make new boxes and move their files.` : "No box image has 110 or more layers.", fix: null },
     ];
