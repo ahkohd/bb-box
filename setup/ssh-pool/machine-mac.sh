@@ -1138,13 +1138,17 @@ tcc_probe_live_columns() {
   probe_msg=''
   while [ "$probe_try" -lt "$TCC_RESTORE_TRIES" ]; do
     probe_try=$((probe_try + 1))
-    probe_out=$(sqlite3 -readonly -cmd ".timeout $TCC_BUSY_TIMEOUT_MS" "$ROOT$TCC" "PRAGMA query_only = ON; SELECT name FROM pragma_table_info('access') ORDER BY cid;" 2>"$probe_err")
-    probe_rc=$?
-    probe_msg=$(tail -n 2 "$probe_err" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
-    rm -f "$probe_err"
-    if [ "$probe_rc" -eq 0 ]; then
-      TCC_LIVE_COLUMNS=$(printf '%s\n' "$probe_out" | paste -sd ' ' -)
-      return 0
+    if full_disk; then
+      probe_out=$(sqlite3 -readonly -cmd ".timeout $TCC_BUSY_TIMEOUT_MS" "$ROOT$TCC" "PRAGMA query_only = ON; SELECT name FROM pragma_table_info('access') ORDER BY cid;" 2>"$probe_err")
+      probe_rc=$?
+      probe_msg=$(tail -n 2 "$probe_err" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+      rm -f "$probe_err"
+      if [ "$probe_rc" -eq 0 ]; then
+        TCC_LIVE_COLUMNS=$(printf '%s\n' "$probe_out" | paste -sd ' ' -)
+        return 0
+      fi
+    else
+      probe_msg=''
     fi
     if [ "$probe_try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
       sleep "$TCC_RETRY_SLEEP"
@@ -1160,10 +1164,42 @@ tcc_probe_live_columns() {
       ;;
   esac
 }
+tcc_read_snapshot_meta() {
+  snap_err=$STATE/tcc-snap-probe.err.$$
+  snap_try=0
+  TCC_SNAP_GEN=''
+  TCC_SNAP_COLUMNS=''
+  TCC_SNAP_ERROR=''
+  snap_msg=''
+  while [ "$snap_try" -lt "$TCC_RESTORE_TRIES" ]; do
+    snap_try=$((snap_try + 1))
+    snap_out=$(sqlite3 -readonly "$TCC_SNAPSHOT" 2>"$snap_err" <<SQL
+.bail on
+.timeout $TCC_BUSY_TIMEOUT_MS
+PRAGMA query_only = ON;
+SELECT 'gen|' || value FROM meta WHERE key = 'generation';
+SELECT 'col|' || name FROM pragma_table_info('access') ORDER BY cid;
+SQL
+    )
+    snap_rc=$?
+    snap_msg=$(tail -n 2 "$snap_err" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    rm -f "$snap_err"
+    if [ "$snap_rc" -eq 0 ]; then
+      TCC_SNAP_GEN=$(printf '%s\n' "$snap_out" | sed -n 's/^gen|//p' | head -n 1)
+      TCC_SNAP_COLUMNS=$(printf '%s\n' "$snap_out" | sed -n 's/^col|//p' | paste -sd ' ' -)
+      return 0
+    fi
+    if [ "$snap_try" -lt "$TCC_RESTORE_TRIES" ] && [ "$TCC_RETRY_SLEEP" -gt 0 ]; then
+      sleep "$TCC_RETRY_SLEEP"
+    fi
+  done
+  TCC_SNAP_ERROR="Could not read TCC's snapshot after $TCC_RESTORE_TRIES tries: ${snap_msg:-sqlite3 failed}."
+  return 1
+}
 tcc_snapshot() {
   claim_generation=$1
   rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$TCC_CUA_RESTART"
-  sip_off && command -v sqlite3 >/dev/null 2>&1 && full_disk || return 0
+  sip_off && command -v sqlite3 >/dev/null 2>&1 || return 0
   tcc_probe_live_columns snapshot
   probe_status=$?
   if [ "$probe_status" -eq 1 ]; then
@@ -1223,7 +1259,7 @@ tcc_restore_old_format() {
     rm -f "$STATE/tcc-before" "$STATE/grants"
     return 0
   fi
-  command -v sqlite3 >/dev/null 2>&1 && full_disk || { rm -f "$STATE/grants"; return 0; }
+  command -v sqlite3 >/dev/null 2>&1 || { rm -f "$STATE/grants"; return 0; }
   tcc_probe_live_columns restore
   probe_status=$?
   [ "$probe_status" -ne 1 ] || fail "$TCC_PROBE_ERROR"
@@ -1285,22 +1321,35 @@ SQL
   ) || return 1
   healthy_inserts=$(printf '%s\n' "$candidates" | perl -e "$TCC_GRANTS_PERL" healthy-sql 0 0 "$ROOT" "$CUA_BUNDLE" "$CUA_APP" "$TCC_COLUMNS_MACOS_26" "$TCC_COLUMNS_MACOS_27") || return 1
   rm -f "$count_file" "$commit_sql" "$mark_script"
-  cat >"$mark_script" <<'MARK_EOF'
+  cat >"$mark_script" <<'MARK_EOF' || return 1
 n=$(cat "$TCC_COUNT_FILE" 2>/dev/null)
+commit_tmp=$TCC_COMMIT_SQL.new.$$
+rm -f "$commit_tmp"
+write_commit_sql() {
+  if printf '%s\n' "$@" >"$commit_tmp" && mv -f "$commit_tmp" "$TCC_COMMIT_SQL"; then
+    return 0
+  fi
+  rm -f "$commit_tmp"
+  return 1
+}
 case $n in
-  0) printf 'COMMIT;\n' >"$TCC_COMMIT_SQL" ;;
+  0)
+    write_commit_sql "COMMIT;" "SELECT 'TCC_RESTORE_COMMITTED';" || exit 1
+    ;;
   [1-9]*)
     if printf '%s\n' "$TCC_MARKER_GEN" >"$TCC_MARKER_FILE.new.$$" && mv -f "$TCC_MARKER_FILE.new.$$" "$TCC_MARKER_FILE"; then
-      printf 'COMMIT;\n' >"$TCC_COMMIT_SQL"
+      write_commit_sql "COMMIT;" "SELECT 'TCC_RESTORE_COMMITTED';" || exit 1
     else
       rm -f "$TCC_MARKER_FILE.new.$$"
-      printf 'ROLLBACK;\nSELECT marker_write_failed();\n' >"$TCC_COMMIT_SQL"
+      write_commit_sql "ROLLBACK;" "SELECT marker_write_failed();" || exit 1
     fi
     ;;
-  *) printf 'ROLLBACK;\nSELECT restore_count_invalid();\n' >"$TCC_COMMIT_SQL" ;;
+  *)
+    write_commit_sql "ROLLBACK;" "SELECT restore_count_invalid();" || exit 1
+    ;;
 esac
 MARK_EOF
-  TCC_COUNT_FILE=$count_file TCC_COMMIT_SQL=$commit_sql TCC_MARKER_FILE=$TCC_CUA_RESTART TCC_MARKER_GEN=$held_generation sqlite3 "$ROOT$TCC" <<SQL
+  restore_out=$(TCC_COUNT_FILE=$count_file TCC_COMMIT_SQL=$commit_sql TCC_MARKER_FILE=$TCC_CUA_RESTART TCC_MARKER_GEN=$held_generation sqlite3 "$ROOT$TCC" <<SQL
 .bail on
 .timeout $TCC_BUSY_TIMEOUT_MS
 ATTACH DATABASE $(sql "$TCC_SNAPSHOT") AS snap;
@@ -1407,6 +1456,11 @@ SELECT count(*) FROM temp.to_restore;
 .shell /bin/sh $mark_script
 .read $(sql "$commit_sql")
 SQL
+  ) || return 1
+  if [ "$restore_out" != TCC_RESTORE_COMMITTED ]; then
+    printf 'TCC restore did not commit.\n' >&2
+    return 1
+  fi
 }
 tcc_restore() {
   held_generation=$1
@@ -1426,22 +1480,20 @@ tcc_restore() {
     return 0
   fi
   command -v sqlite3 >/dev/null 2>&1 || { rm -f "$STATE/grants"; return 0; }
-  snap_gen=$(sqlite3 -readonly "$TCC_SNAPSHOT" "SELECT value FROM meta WHERE key = 'generation';" 2>/dev/null)
-  if [ "$snap_gen" != "$held_generation" ]; then
+  tcc_read_snapshot_meta || fail "$TCC_SNAP_ERROR"
+  if [ "$TCC_SNAP_GEN" != "$held_generation" ]; then
     rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
     return 0
   fi
-  snap_cols=$(tcc_columns "$TCC_SNAPSHOT")
-  if ! tcc_columns_known "$snap_cols"; then
+  if ! tcc_columns_known "$TCC_SNAP_COLUMNS"; then
     rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
     return 0
   fi
-  full_disk || { rm -f "$STATE/grants"; return 0; }
   tcc_probe_live_columns restore
   probe_status=$?
   [ "$probe_status" -ne 1 ] || fail "$TCC_PROBE_ERROR"
   [ "$probe_status" -eq 0 ] || { rm -f "$STATE/grants"; return 0; }
-  if ! tcc_columns_known "$TCC_LIVE_COLUMNS" || [ "$TCC_LIVE_COLUMNS" != "$snap_cols" ]; then
+  if ! tcc_columns_known "$TCC_LIVE_COLUMNS" || [ "$TCC_LIVE_COLUMNS" != "$TCC_SNAP_COLUMNS" ]; then
     rm -f "$TCC_SNAPSHOT" "$STATE/tcc-before" "$STATE/grants"
     return 0
   fi

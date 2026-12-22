@@ -2231,3 +2231,182 @@ exec "${realSqlite}" "$@"
   assert.equal(mac.helper(["release", "3"], RELEASE("box_d")).status, 0);
   assert.equal(readFileSync(probeCallsFile, "utf8").trim(), "1");
 });
+
+test("a locked or unreadable tcc-snapshot.db fails reset and keeps the snapshot for retry (141)", { skip: NEEDS_SQLITE }, async () => {
+  const mac = fakeMacos({ settings: { TCC_BUSY_TIMEOUT_MS: "100", TCC_RESTORE_TRIES: "2", TCC_RETRY_SLEEP: "0" } });
+  assert.equal(mac.helper(["init"]).status, 0);
+  mac.flag("sip-off");
+  const system = join(mac.root, TCC);
+  seedRequiredGrants(mac, system, TCC_SCHEMA);
+  assert.equal(mac.helper(["claim", "0"], CLAIM()).status, 0);
+  sqlite(
+    system,
+    [
+      "DELETE FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver';",
+      "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version) VALUES ('kTCCServiceAccessibility', 'dev.example.snaplock', 0, 2, 4, 1);",
+    ].join(" "),
+  );
+
+  const snapPath = join(mac.root, "var/db/bb-box/tcc-snapshot.db");
+  const locker = spawn("sqlite3", [snapPath], { stdio: ["pipe", "pipe", "pipe"] });
+  locker.stdin!.write("BEGIN EXCLUSIVE;\nSELECT 'locked';\n");
+  await new Promise<void>((resolve, reject) => {
+    let out = "";
+    locker.stdout!.on("data", (chunk) => {
+      out += String(chunk);
+      if (out.includes("locked")) resolve();
+    });
+    locker.once("error", reject);
+  });
+  try {
+    const failed = mac.helper(["release", "0"], RELEASE());
+    assert.equal(failed.status, 1);
+    assert.match(failed.stderr, /Could not read TCC's snapshot after 2 tries:.*database is locked/);
+    assert.equal(existsSync(snapPath), true);
+    assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver';"), "0");
+    assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE client = 'dev.example.snaplock';"), "1");
+  } finally {
+    locker.stdin!.end("ROLLBACK;\n.quit\n");
+    await new Promise((resolve) => locker.once("exit", resolve));
+  }
+
+  const retried = mac.helper(["release", "0"], RELEASE());
+  assert.equal(retried.status, 0, retried.stderr);
+  assert.equal(existsSync(snapPath), false);
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver' AND auth_value = 2;"), "1");
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE client = 'dev.example.snaplock';"), "0");
+});
+
+test("a failed commit-script write or empty commit file rolls back, fails reset, and keeps the snapshot (141)", { skip: NEEDS_SQLITE }, () => {
+  const mac = fakeMacos({ settings: { TCC_BUSY_TIMEOUT_MS: "100", TCC_RESTORE_TRIES: "2", TCC_RETRY_SLEEP: "0" } });
+  assert.equal(mac.helper(["init"]).status, 0);
+  mac.flag("sip-off");
+  const system = join(mac.root, TCC);
+  seedRequiredGrants(mac, system, TCC_SCHEMA);
+
+  const realSqlite = spawnSync("which", ["sqlite3"], { encoding: "utf8" }).stdout.trim();
+  const modeFile = join(mac.state, "commit-fail-mode");
+  const zeroFsizeScript = join(mac.state, "run-zero-fsize.sh");
+  writeFileSync(zeroFsizeScript, 'trap "" XFSZ\nulimit -f 0\n/bin/sh "$1"\n', { mode: 0o755 });
+  const emptyCommitScript = join(mac.state, "write-empty-commit.sh");
+  writeFileSync(emptyCommitScript, ': > "$TCC_COMMIT_SQL"\n', { mode: 0o755 });
+  const wrapper = join(mac.root, "../bin/sqlite3");
+  writeFileSync(
+    wrapper,
+    `#!/bin/sh
+mode=$(cat "${modeFile}" 2>/dev/null || true)
+if [ -z "$mode" ] || [ -z "$TCC_MARKER_FILE" ]; then
+  exec "${realSqlite}" "$@"
+fi
+sql_in=$(cat)
+if [ "$mode" = zero-fsize ]; then
+  modified=$(printf '%s\\n' "$sql_in" | sed "s|^\\.shell /bin/sh |.shell /bin/sh ${zeroFsizeScript} |")
+  printf '%s\\n' "$modified" | "${realSqlite}" "$@"
+  exit $?
+fi
+if [ "$mode" = empty-commit ]; then
+  modified=$(printf '%s\\n' "$sql_in" | sed "s|^\\.shell /bin/sh .*|.shell /bin/sh ${emptyCommitScript}|")
+  printf '%s\\n' "$modified" | "${realSqlite}" "$@"
+  exit $?
+fi
+printf '%s\\n' "$sql_in" | "${realSqlite}" "$@"
+exit $?
+`,
+    { mode: 0o755 },
+  );
+
+  assert.equal(mac.helper(["claim", "0"], CLAIM()).status, 0);
+  sqlite(
+    system,
+    [
+      "DELETE FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver';",
+      "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version) VALUES ('kTCCServiceAccessibility', 'dev.example.rollback', 0, 2, 4, 1);",
+    ].join(" "),
+  );
+
+  const snapPath = join(mac.root, "var/db/bb-box/tcc-snapshot.db");
+  writeFileSync(modeFile, "zero-fsize");
+  const failedZero = mac.helper(["release", "0"], RELEASE());
+  assert.equal(failedZero.status, 1);
+  assert.equal(existsSync(snapPath), true);
+  assert.equal(existsSync(join(mac.root, "var/db/bb-box/cua-restart")), false);
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver';"), "0");
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE client = 'dev.example.rollback';"), "1");
+
+  writeFileSync(modeFile, "empty-commit");
+  const failedEmpty = mac.helper(["release", "0"], RELEASE());
+  assert.equal(failedEmpty.status, 1);
+  assert.match(failedEmpty.stderr, /TCC restore did not commit/);
+  assert.equal(existsSync(snapPath), true);
+  assert.equal(existsSync(join(mac.root, "var/db/bb-box/cua-restart")), false);
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver';"), "0");
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE client = 'dev.example.rollback';"), "1");
+
+  rmSync(modeFile, { force: true });
+  const recovered = mac.helper(["release", "0"], RELEASE());
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.equal(existsSync(snapPath), false);
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver' AND auth_value = 2;"), "1");
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE client = 'dev.example.rollback';"), "0");
+});
+
+test("a transient Full Disk Access head failure is retried at claim and reset instead of skipping snapshot or restore (141)", { skip: NEEDS_SQLITE }, () => {
+  const mac = fakeMacos({ settings: { TCC_BUSY_TIMEOUT_MS: "100", TCC_RESTORE_TRIES: "2", TCC_RETRY_SLEEP: "0" } });
+  assert.equal(mac.helper(["init"]).status, 0);
+  mac.flag("sip-off");
+  const system = join(mac.root, TCC);
+  seedRequiredGrants(mac, system, TCC_SCHEMA);
+
+  const realHead = spawnSync("which", ["head"], { encoding: "utf8" }).stdout.trim();
+  const headFailFile = join(mac.state, "head-fail-remaining");
+  const headCallsFile = join(mac.state, "head-tcc-calls");
+  const headWrapper = join(mac.root, "../bin/head");
+  writeFileSync(
+    headWrapper,
+    `#!/bin/sh
+case "$*" in
+  *"-c 1"*"TCC.db"*)
+    n=$(cat "${headCallsFile}" 2>/dev/null || echo 0)
+    echo $((n + 1)) > "${headCallsFile}"
+    rem=$(cat "${headFailFile}" 2>/dev/null || echo 0)
+    if [ "$rem" -gt 0 ]; then
+      echo $((rem - 1)) > "${headFailFile}"
+      exit 1
+    fi
+    ;;
+esac
+exec "${realHead}" "$@"
+`,
+    { mode: 0o755 },
+  );
+
+  writeFileSync(headCallsFile, "0");
+  writeFileSync(headFailFile, "1");
+  const claimed = mac.helper(["claim", "0"], CLAIM());
+  assert.equal(claimed.status, 0, claimed.stderr);
+  assert.equal(readFileSync(headCallsFile, "utf8").trim(), "2");
+  assert.equal(existsSync(join(mac.root, "var/db/bb-box/tcc-snapshot.db")), true);
+
+  sqlite(
+    system,
+    [
+      "DELETE FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver';",
+      "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version) VALUES ('kTCCServiceAccessibility', 'dev.example.fda', 0, 2, 4, 1);",
+    ].join(" "),
+  );
+  writeFileSync(headCallsFile, "0");
+  writeFileSync(headFailFile, "1");
+  const released = mac.helper(["release", "0"], RELEASE());
+  assert.equal(released.status, 0, released.stderr);
+  assert.equal(readFileSync(headCallsFile, "utf8").trim(), "2");
+  assert.equal(existsSync(join(mac.root, "var/db/bb-box/tcc-snapshot.db")), false);
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver' AND auth_value = 2;"), "1");
+  assert.equal(sqlite(system, "SELECT count(*) FROM access WHERE client = 'dev.example.fda';"), "0");
+
+  writeFileSync(headCallsFile, "0");
+  writeFileSync(headFailFile, "0");
+  assert.equal(mac.helper(["claim", "1"], CLAIM("box_b")).status, 0);
+  const nextSnap = join(mac.root, "var/db/bb-box/tcc-snapshot.db");
+  assert.equal(sqlite(nextSnap, "SELECT count(*) FROM access WHERE service = 'kTCCServiceAccessibility' AND client = 'com.trycua.driver' AND auth_value = 2;"), "1");
+  assert.equal(sqlite(nextSnap, "SELECT count(*) FROM access WHERE client = 'dev.example.fda';"), "0");
+});
