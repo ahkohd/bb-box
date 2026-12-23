@@ -142,8 +142,9 @@ So `kern.bootsessionuuid` is the boot marker. `kern.boottime` is not used.
    Macs: ok when off (0) saying bb-box plans no restart (with the count when
    known), ok when enabled and able to restart (showing count of limit, with
    how many more boxes remain or saying the next reset restarts when 1 or
-   fewer remain, or saying the count is unknown and the next reset
-   restarts), warning when unable to restart (with the Mac's reason, saying
+   fewer remain, or saying the count is unknown and the next reset restarts,
+   and giving only the count or that it is unknown while the Mac is
+   resetting), warning when unable to restart (with the Mac's reason, saying
    bb-box plans no restart, and count), and warning when the helper is older
    (saying bb-box plans no restart). The helper may still restart the whole
    Mac as a fallback when restarting userspace does not sign the next user

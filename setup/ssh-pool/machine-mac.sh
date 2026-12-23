@@ -874,8 +874,6 @@ first_way() {
   esac
 }
 
-# Starts loginwindow again by way $2, which signs in box user $1, the
-# automatic login. It leaves alone a person signed in at the console.
 require_no_person_at_console() {
   who=$(console)
   case $who in
@@ -884,6 +882,8 @@ require_no_person_at_console() {
   esac
 }
 
+# Starts loginwindow again by way $2, which signs in box user $1, the
+# automatic login. It leaves alone a person signed in at the console.
 begin_sign_in() {
   require_no_person_at_console
   printf 'user=%s\nmethod=%s\nsince=%s\n' "$1" "$2" "$(now)" | put "$STATE/signin"
