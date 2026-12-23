@@ -63,7 +63,7 @@ which records still stand as written. The current design as a whole is in
 | [055](055-cloud-boxes-run-on-cloud-hosts-first-and-a-cloud-vm-per-box-later.md) | Cloud boxes run on cloud hosts first, and a cloud VM per box later | Not built yet |
 | [056](056-linux-x11-desktops-add-a-selkies-stream-and-rfb-stays-for-the-rest-tuned.md) | Linux X11 desktops add a Selkies stream, and RFB stays for the rest, tuned | Current, amended: video for every viewer, on by default |
 | [057](057-linux-boxes-can-be-proxmox-vms-for-their-own-kernel.md) | Linux boxes can be Proxmox VMs, for their own kernel | Proposed |
-| [058](058-a-mac-with-sip-off-grants-its-box-users-macos-permissions.md) | A Mac with SIP off grants its box users macOS permissions | Current; extended to Namespace's Macs and macOS 26 by 095 |
+| [058](058-a-mac-with-sip-off-grants-its-box-users-macos-permissions.md) | A Mac with SIP off grants its box users macOS permissions | Current; extended to Namespace's Macs and macOS 26 by 095; partly superseded by 141, on noting only row keys at claim and deleting only added rows at reset |
 | [059](059-agents-record-their-desktop-box-with-box-record.md) | Agents record their desktop box with box_record | Accepted |
 | [060](060-every-desktop-streams-as-video-through-one-viewer.md) | Every desktop streams as video through one viewer | Accepted |
 | [061](061-a-box-can-be-resized-live-where-its-backend-can-and-restarted-only-when-asked.md) | A box can be resized after it is made, live where its backend can, and restarted only when asked | Accepted |
@@ -141,8 +141,12 @@ which records still stand as written. The current design as a whole is in
 | [134](134-low-free-swap-holds-a-proxmox-start-only-with-another-sign-of-pressure.md) | Low free swap holds a Proxmox start only with another sign of pressure | Accepted; partly supersedes 106 |
 | [135](135-a-backend-can-be-offered-only-when-named.md) | A backend can be offered only when named | Accepted; extends 092 and 120; partly supersedes 092 on backends used only when named |
 | [136](136-nested-bubblewrap-on-docker-uses-two-explicit-profiles.md) | Nested Bubblewrap on Docker uses two explicit profiles | Proposed; extends 041 and 042; partly superseded by 137 on probe container removal |
-| [137](137-docker-doctor-probes-remove-by-name-and-expire-by-daemon-time.md) | Docker doctor probes are removed by name and expired leftovers by daemon time | Accepted; partly supersedes 136 on probe container removal |
+| [137](137-docker-doctor-probes-remove-by-name-and-expire-by-daemon-time.md) | Docker doctor probes are removed by name and expired leftovers by daemon time | Accepted; partly supersedes 136 on probe container removal; partly superseded by 140 on when doctor removes leftover probes |
 | [138](138-a-backend-can-come-from-another-plugin.md) | A backend can come from another plugin | Accepted |
-| [139](139-a-boxs-env-file-keeps-a-threads-own-bb-thread-id.md) | A box's env file keeps a thread's own BB_THREAD_ID | Accepted |
-| [140](140-a-docker-box-can-keep-its-home-in-a-volume-and-be-rebuilt-on-a-new-image.md) | A Docker box can keep its home in a volume and be rebuilt on a new image | Proposed; extends 041, 113, 125 and 136; partly superseded by 141 on readiness and rollback |
-| [141](141-a-rebuild-keeps-the-original-until-the-replacement-is-checked.md) | A rebuild keeps the original until the replacement is checked | Proposed; partly supersedes 140 on readiness and rollback |
+| [139](139-a-boxs-env-file-keeps-a-threads-own-bb-thread-id.md) | A box's env file keeps a thread's own BB_THREAD_ID | Accepted; its env-file stamp is extended by 142 |
+| [140](140-docker-doctor-removes-leftover-probes-after-required-checks.md) | Docker doctor removes expired leftover probes after required checks | Accepted; partly supersedes 137 on when doctor removes leftover probes |
+| [141](141-a-pool-mac-restores-its-system-privacy-grants-and-reports-missing-ones.md) | A pool Mac restores its system privacy grants and reports missing ones | Accepted; extends 047 and 058; partly supersedes 058, on noting only row keys at claim and deleting only added rows at reset |
+| [142](142-a-boxs-env-file-tracks-the-variable-names-bb-gives-it.md) | A box's env file tracks the variable names BB gives it | Accepted; extends 139; points 1, 3 and 4 partly superseded by 143 |
+| [143](143-the-access-holder-holds-only-fresh-listed-names-and-wins-over-workers.md) | The access holder holds only fresh listed names and wins over workers | Accepted; extends and partly supersedes 142 |
+| [144](144-a-docker-box-can-keep-its-home-in-a-volume-and-be-rebuilt-on-a-new-image.md) | A Docker box can keep its home in a volume and be rebuilt on a new image | Proposed; extends 041, 113, 125 and 136; partly superseded by 145 on readiness and rollback |
+| [145](145-a-rebuild-keeps-the-original-until-the-replacement-is-checked.md) | A rebuild keeps the original until the replacement is checked | Proposed; partly supersedes 144 on readiness and rollback |

@@ -95,7 +95,10 @@ the machine holds a box.
 ## Check and prove
 
 The checks should pass for each machine: SSH, the helper, its architecture,
-its sizes, and on a Mac its desktop and Xcode. A machine smaller than the
+its sizes, and on a Mac its desktop, system privacy grants and Xcode. A Mac
+missing a required privacy grant is held back from `macos-desktop` while it
+still serves `macos`, and the doctor's `privacy grants` check names each
+missing grant with the System Settings steps to turn it on. A machine smaller than the
 kind's default size gets no box at that size: lower the presets with
 `bb box kind set` if the machines are small. Prove it with
 `bb box acquire linux --on ssh-pool`, or `macos --on ssh-pool`. A release

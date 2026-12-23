@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { PRODUCT } from "../../brand.ts";
+import { abortable } from "../../core/abortable.ts";
+import { factsOnly } from "../../core/advice.ts";
 import type { Tailnet } from "../../core/tailnet.ts";
 import {
   KeyFile,
@@ -28,6 +30,7 @@ import { MacVmHelper, macVmHelperCommand } from "../mac-vm-helper.ts";
 import { storedKeyPair } from "../ssh-key.ts";
 import { CUA_VERSION } from "../tart/backend.ts";
 import {
+  AudienceError,
   BackendError,
   type AcquireHooks,
   type Backend,
@@ -45,6 +48,7 @@ import {
   type Guest,
   type GuestFact,
   type HeldGuest,
+  type InstalledPluginState,
   type MachineSize,
   type MappedPresetSize,
   type PluginRpcAccess,
@@ -98,6 +102,7 @@ const JUMP_TOFU_STORAGE = "jump-tofu-keys";
 const SSH_READY_TIMEOUT_MS = 5 * 60_000;
 const SSH_POLL_MS = 2_000;
 const RPC_RETRY_DELAY_MS = 2_000;
+const LATE_RPC_CLEANUP_TIMEOUT_MS = 30_000;
 const UPKEEP_RETRY_DELAY_MS = 30_000;
 const UPKEEP_MAX_RETRY_DELAY_MS = 5 * 60_000;
 const STALE_DEVICE_MS = 15 * 60_000;
@@ -120,10 +125,11 @@ class PluginUnavailableError extends Error {
 function pluginUnavailableStatus(error: unknown): string | null {
   const code = errorCodeOf(error);
   const message = errorMessageOf(error);
-  if (code === "plugin_not_found" || /plugin "[^"]+" not found/i.test(message)) return "not installed";
-  const statusMatch = /\(status:\s*([a-z0-9_-]+)\)/i.exec(message);
-  if (code === "plugin_not_running" || statusMatch) {
-    return statusMatch?.[1]?.toLowerCase() ?? "not running";
+  if (code === "plugin_not_found" || /\bplugin "[^"]+" not found\b/i.test(message)) return "not installed";
+  const runningMatch = /\bplugin "[^"]+" is not running(?:\s*\(status:\s*([a-z0-9_-]+)\))?/i.exec(message);
+  if (code === "plugin_not_running" || runningMatch) {
+    const codeStatus = code === "plugin_not_running" ? /\(status:\s*([a-z0-9_-]+)\)/i.exec(message)?.[1] : undefined;
+    return (runningMatch?.[1] ?? codeStatus)?.toLowerCase() ?? "not running";
   }
   return null;
 }
@@ -203,16 +209,23 @@ export interface PluginBackendOptions {
 function sleepFor(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason);
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        reject(signal.reason);
-      },
-      { once: true },
-    );
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+class BackendDisposedError extends AudienceError {
+  constructor(message: string, agentMessage: string) {
+    super(message, agentMessage);
+    this.name = "BackendDisposedError";
+  }
 }
 
 function errorCodeOf(error: unknown): string | null {
@@ -342,19 +355,19 @@ function switchingCommandTransport(
     if (blocked) throw new TransportError("unreachable", blocked);
     return run();
   };
-  const current = () => new SshTransport(allocation.ssh, (signal) => allocation.renewing.resolve(signal), os);
+  const transport = new SshTransport(() => allocation.ssh, (signal) => allocation.renewing.resolve(signal), os);
   return {
-    probe: async (signal) => ((checkUsable ? await checkUsable() : null) ? false : current().probe(signal)),
-    answers: async (signal) => ((checkUsable ? await checkUsable() : null) ? false : current().answers(signal)),
-    run: (script, options) => guard(() => current().run(script, options)),
-    stream: (script, options) => guard(() => current().stream(script, options)),
-    writeFile: (path, data, options) => guard(() => current().writeFile(path, data, options)),
-    readFile: (path, options) => guard(() => current().readFile(path, options)),
-    writeFileSummed: (path, data, options) => guard(() => current().writeFileSummed(path, data, options)),
-    readFileSummed: (path, options) => guard(() => current().readFileSummed(path, options)),
-    route: (port, signal) => guard(() => current().route(port, signal)),
-    spawn: (script, signal) => guard(() => current().spawn(script, signal)),
-    terminal: (size, signal) => guard(() => current().terminal(size, signal)),
+    probe: async (signal) => ((checkUsable ? await checkUsable() : null) ? false : transport.probe(signal)),
+    answers: async (signal) => ((checkUsable ? await checkUsable() : null) ? false : transport.answers(signal)),
+    run: (script, options) => guard(() => transport.run(script, options)),
+    stream: (script, options) => guard(() => transport.stream(script, options)),
+    writeFile: (path, data, options) => guard(() => transport.writeFile(path, data, options)),
+    readFile: (path, options) => guard(() => transport.readFile(path, options)),
+    writeFileSummed: (path, data, options) => guard(() => transport.writeFileSummed(path, data, options)),
+    readFileSummed: (path, options) => guard(() => transport.readFileSummed(path, options)),
+    route: (port, signal) => guard(() => transport.route(port, signal)),
+    spawn: (script, signal) => guard(() => transport.spawn(script, signal)),
+    terminal: (size, signal) => guard(() => transport.terminal(size, signal)),
   };
 }
 
@@ -406,11 +419,13 @@ export class PluginBackend implements Backend {
   readonly id: string;
   readonly nature = "virtual" as const;
   readonly goneReason = PLUGIN_GONE_REASON;
+  readonly needsProjectName = true;
   readonly #config: PluginConfig;
   readonly #context: BackendContext;
   readonly #options: PluginBackendOptions;
   readonly #owner: PluginOwner;
   readonly #keyFile = new KeyFile();
+  readonly #disposeController = new AbortController();
   readonly #now: () => number;
   readonly #sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly #pollIntervalMs: number;
@@ -429,12 +444,15 @@ export class PluginBackend implements Backend {
   readonly #upkeepFailures = new Map<string, number>();
   readonly #certUnrenewable = new Set<string>();
   readonly #certRunsToUntil = new Set<string>();
+  readonly #retainedCertFiles = new Map<string, number>();
+  readonly #retainedCertTimers = new Map<string, { clear(): void }>();
   #pluginStatus: string | null = null;
   #unrecordedTurn: Promise<unknown> = Promise.resolve();
   #jumpTofuTurn: Promise<unknown> = Promise.resolve();
   #described: PluginDescribe | null = null;
   #macHelper: MacVmHelper | null = null;
   #describeLoad: Promise<void> | null = null;
+  #coldDescribe: Promise<PluginDescribe | null> | null = null;
   #disposed = false;
 
   constructor(config: PluginConfig, context: BackendContext, options: PluginBackendOptions = {}) {
@@ -467,6 +485,28 @@ export class PluginBackend implements Backend {
     return this.#owner.name ? `${base} (${this.#owner.name})` : base;
   }
 
+  #agentLabel(): string {
+    const clean = factsOnly(this.label, "").replace(/\.+$/, "").trim();
+    if (clean) return clean;
+    const fallback = `Plugin (${this.#config.pluginId})`;
+    return this.#owner.name ? `${fallback} (${this.#owner.name})` : fallback;
+  }
+
+  #startColdDescribe(): void {
+    if (this.#disposed || this.#described || this.#coldDescribe || !(this.#options.rpc ?? this.#context.plugins)) return;
+    const pending = this.#refreshDescribeNow(this.#disposeController.signal)
+      .catch((error) => {
+        if (!this.#disposed && !this.#disposeController.signal.aborted) {
+          this.#context.logError(`describe ${this.label}`, error);
+        }
+        return null;
+      })
+      .finally(() => {
+        if (this.#coldDescribe === pending) this.#coldDescribe = null;
+      });
+    this.#coldDescribe = pending;
+  }
+
   async #loadInitialDescribe(): Promise<void> {
     try {
       const cached = await this.#context.storage.get<unknown>(DESCRIBE_STORAGE);
@@ -478,6 +518,7 @@ export class PluginBackend implements Backend {
       this.#described = null;
     }
     void this.#scheduleAllUpkeep();
+    if (!this.#described) this.#startColdDescribe();
   }
 
   #rpc(): PluginRpcAccess {
@@ -494,11 +535,41 @@ export class PluginBackend implements Backend {
   }
 
   #setPluginStatus(next: string): void {
+    if (this.#disposed) return;
     const wasUnavailable = this.#pluginStatus !== null && this.#pluginStatus !== "running";
     const isUnavailable = next !== "running";
     if (this.#pluginStatus === next) return;
     this.#pluginStatus = next;
     if (wasUnavailable !== isUnavailable) this.#context.kindsChanged?.();
+  }
+
+  #disposedError(): BackendDisposedError {
+    return new BackendDisposedError(
+      `${this.label} was reloaded or stopped while acquiring this box.`,
+      `${this.#agentLabel()} was reloaded or stopped while acquiring this box.`,
+    );
+  }
+
+  async #sleepDuringAcquire(ms: number, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    if (this.#disposed) throw this.#disposedError();
+    const combined = AbortSignal.any([signal, this.#disposeController.signal]);
+    let onDispose!: () => void;
+    const disposePromise = new Promise<never>((_resolve, reject) => {
+      onDispose = () => reject(this.#disposedError());
+      this.#disposeController.signal.addEventListener("abort", onDispose, { once: true });
+    });
+    try {
+      await Promise.race([this.#sleep(ms, combined), disposePromise]);
+      if (signal.aborted) throw signal.reason;
+      if (this.#disposed) throw this.#disposedError();
+    } catch (error) {
+      if (signal.aborted) throw signal.reason;
+      if (this.#disposed) throw this.#disposedError();
+      throw error;
+    } finally {
+      this.#disposeController.signal.removeEventListener("abort", onDispose);
+    }
   }
 
   async #call<T>(method: string, input: unknown, parse: (raw: unknown) => T, signal?: AbortSignal): Promise<T> {
@@ -540,51 +611,118 @@ export class PluginBackend implements Backend {
     waitDeadline: number,
     signal: AbortSignal,
   ): Promise<T> {
+    signal.throwIfAborted();
+    if (this.#disposed) throw this.#disposedError();
     const remaining = waitDeadline - this.#now();
     if (remaining <= 0) throw new QueueWaitLimitError();
-    const controller = new AbortController();
+    const rpcController = new AbortController();
     let timedOut = false;
-    const onCallerAbort = () => controller.abort(signal.reason);
-    signal.addEventListener("abort", onCallerAbort, { once: true });
+    let delivered = false;
+    let cleanedUp = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const rpcPromise = this.#call(method, input, parse, controller.signal);
+    let lateCleanupTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearLateCleanup = () => {
+      if (lateCleanupTimer !== undefined) {
+        clearTimeout(lateCleanupTimer);
+        lateCleanupTimer = undefined;
+      }
+    };
+    const rpcPromise = this.#call(method, input, parse, rpcController.signal);
+    void rpcPromise.then(clearLateCleanup, clearLateCleanup);
+    const attachLateCleanup = (reason: unknown) => {
+      if (cleanedUp || delivered) return;
+      cleanedUp = true;
+      lateCleanupTimer = setTimeout(() => {
+        rpcController.abort(reason);
+      }, LATE_RPC_CLEANUP_TIMEOUT_MS);
+      lateCleanupTimer.unref?.();
+      void rpcPromise.then(
+        (lateResult) => {
+          if (!delivered) return this.#cleanupLateResponse(method, lateResult);
+        },
+        () => undefined,
+      );
+    };
+    let onCallerAbort!: () => void;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onCallerAbort = () => {
+        attachLateCleanup(signal.reason);
+        reject(signal.reason);
+      };
+      signal.addEventListener("abort", onCallerAbort, { once: true });
+    });
+    let onDispose!: () => void;
+    const disposePromise = new Promise<never>((_resolve, reject) => {
+      onDispose = () => {
+        const disposedError = this.#disposedError();
+        attachLateCleanup(disposedError);
+        reject(disposedError);
+      };
+      this.#disposeController.signal.addEventListener("abort", onDispose, { once: true });
+    });
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
         timedOut = true;
-        controller.abort(new QueueWaitLimitError());
-        void rpcPromise.then(
-          (lateResult) => this.#cleanupLateResponse(method, lateResult),
-          () => undefined,
-        );
+        attachLateCleanup(new QueueWaitLimitError());
         reject(new QueueWaitLimitError());
       }, remaining);
       timer.unref?.();
     });
     try {
-      const result = await Promise.race([rpcPromise, timeoutPromise]);
+      const result = await Promise.race([rpcPromise, timeoutPromise, abortPromise, disposePromise]);
+      if (signal.aborted) {
+        if (!cleanedUp) {
+          cleanedUp = true;
+          void this.#cleanupLateResponse(method, result);
+        }
+        throw signal.reason;
+      }
+      if (this.#disposed) {
+        if (!cleanedUp) {
+          cleanedUp = true;
+          void this.#cleanupLateResponse(method, result);
+        }
+        throw this.#disposedError();
+      }
       if (timedOut || this.#now() >= waitDeadline) {
+        const shouldCleanInCaller = !cleanedUp;
+        cleanedUp = true;
         const raw = result as unknown as {
           readonly ticket?: unknown;
           readonly state?: unknown;
           readonly machine?: { readonly ref?: unknown };
         } | null;
-        const lateTicket = method === PLUGIN_RPC_METHODS.acquire && typeof raw?.ticket === "string" ? raw.ticket : undefined;
+        const lateTicket = shouldCleanInCaller && method === PLUGIN_RPC_METHODS.acquire && typeof raw?.ticket === "string" ? raw.ticket : undefined;
         const lateMachineRef =
-          method === PLUGIN_RPC_METHODS.poll && raw?.state === "ready" && typeof raw.machine?.ref === "string" ? raw.machine.ref : undefined;
+          shouldCleanInCaller && method === PLUGIN_RPC_METHODS.poll && raw?.state === "ready" && typeof raw.machine?.ref === "string" ? raw.machine.ref : undefined;
         throw new QueueWaitLimitError({
           ...(lateTicket ? { ticket: lateTicket } : {}),
           ...(lateMachineRef ? { machineRef: lateMachineRef } : {}),
         });
       }
+      delivered = true;
       return result;
     } catch (error) {
       if (error instanceof QueueWaitLimitError) throw error;
-      if (timedOut && !signal.aborted) throw new QueueWaitLimitError();
+      if (signal.aborted) throw signal.reason;
+      if (this.#disposed) throw this.#disposedError();
+      if (timedOut) throw new QueueWaitLimitError();
       throw error;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       signal.removeEventListener("abort", onCallerAbort);
+      this.#disposeController.signal.removeEventListener("abort", onDispose);
     }
+  }
+
+  async #refreshDescribeNow(signal?: AbortSignal): Promise<PluginDescribe> {
+    const previous = this.#described ? JSON.stringify(this.#described) : null;
+    const described = await this.#call(PLUGIN_RPC_METHODS.describe, null, parseDescribe, signal);
+    if (this.#disposed) return described;
+    this.#described = described;
+    await this.#context.storage.set(DESCRIBE_STORAGE, described);
+    if (previous !== JSON.stringify(described)) this.#context.kindsChanged?.();
+    return described;
   }
 
   async #refreshDescribe(signal?: AbortSignal): Promise<PluginDescribe> {
@@ -592,12 +730,7 @@ export class PluginBackend implements Backend {
       await this.#describeLoad;
       this.#describeLoad = null;
     }
-    const previous = this.#described ? JSON.stringify(this.#described) : null;
-    const described = await this.#call(PLUGIN_RPC_METHODS.describe, null, parseDescribe, signal);
-    this.#described = described;
-    await this.#context.storage.set(DESCRIBE_STORAGE, described);
-    if (previous !== JSON.stringify(described)) this.#context.kindsChanged?.();
-    return described;
+    return this.#refreshDescribeNow(signal);
   }
 
   async #ensureDescribe(signal?: AbortSignal): Promise<PluginDescribe> {
@@ -606,7 +739,29 @@ export class PluginBackend implements Backend {
       this.#describeLoad = null;
     }
     if (this.#described) return this.#described;
+    if (this.#coldDescribe) {
+      const result = await abortable(this.#coldDescribe, signal);
+      if (result) return result;
+    }
     return this.#refreshDescribe(signal);
+  }
+
+  async refreshAvailability(signal?: AbortSignal): Promise<void> {
+    const rpc = this.#options.rpc ?? this.#context.plugins;
+    if (!rpc?.plugin) return;
+    let installed: InstalledPluginState | null;
+    try {
+      installed = await rpc.plugin(this.#config.pluginId, signal);
+    } catch {
+      return;
+    }
+    if (!installed) this.#setPluginStatus("not installed");
+    else if (!installed.enabled) this.#setPluginStatus("disabled");
+    else if (installed.status !== "running") this.#setPluginStatus(installed.status);
+    else {
+      this.#setPluginStatus("running");
+      if (!this.#described) this.#startColdDescribe();
+    }
   }
 
   kinds(): readonly BoxKind[] {
@@ -617,21 +772,13 @@ export class PluginBackend implements Backend {
 
   async withheldKinds(kind: string, signal?: AbortSignal): Promise<readonly WithheldKind[]> {
     if (!this.#described?.kinds.some((entry) => entry.kind === kind)) return [];
-    const rpc = this.#options.rpc ?? this.#context.plugins;
-    if (this.#pluginStatus === null && rpc?.plugin) {
-      const installed = await rpc.plugin(this.#config.pluginId, signal).catch(() => null);
-      if (!installed) this.#setPluginStatus("not installed");
-      else if (!installed.enabled) this.#setPluginStatus("disabled");
-      else if (installed.status !== "running") this.#setPluginStatus(installed.status);
-      else this.#setPluginStatus("running");
-    }
-    const why = this.unavailableReason();
-    if (!why) return [];
-    return [{ kind, why, passing: true }];
+    await this.refreshAvailability(signal);
+    if (!this.#pluginStatus || this.#pluginStatus === "running") return [];
+    return [{ kind, why: `${this.#config.pluginId} is ${this.#pluginStatus}.`, passing: true }];
   }
 
   #boxKind(kind: PluginKind, readyTimeoutMs: number): BoxKind {
-    const provider = this.label;
+    const provider = this.#agentLabel();
     if (kind === "linux") {
       return {
         id: "linux",
@@ -722,7 +869,7 @@ export class PluginBackend implements Backend {
       return {
         ok: false,
         message: `${this.label} did not answer describe: ${errorMessageOf(error)}`,
-        agentMessage: `${this.label} did not answer describe.`,
+        agentMessage: `${this.#agentLabel()} did not answer describe.`,
         warm: null,
         hosts: [{ host: this.label, ok: false, limits: [] }],
       };
@@ -732,6 +879,7 @@ export class PluginBackend implements Backend {
       return {
         ok: false,
         message: `${this.label} does not offer ${kind}.`,
+        agentMessage: `${this.#agentLabel()} does not offer ${kind}.`,
         warm: null,
         hosts: [{ host: this.label, ok: false, limits: [] }],
       };
@@ -740,6 +888,7 @@ export class PluginBackend implements Backend {
       return {
         ok: false,
         message: `${this.label} offers no sizes for ${kind}.`,
+        agentMessage: `${this.#agentLabel()} offers no sizes for ${kind}.`,
         warm: null,
         hosts: [{ host: this.label, ok: false, limits: [] }],
       };
@@ -755,7 +904,7 @@ export class PluginBackend implements Backend {
       return {
         ok: false,
         message: `${this.label} did not answer list: ${errorMessageOf(error)}`,
-        agentMessage: `${this.label} did not answer list.`,
+        agentMessage: `${this.#agentLabel()} did not answer list.`,
         warm: null,
         hosts: [{ host: this.label, ok: false, limits: [] }],
       };
@@ -837,7 +986,16 @@ export class PluginBackend implements Backend {
   }
 
   async acquire(box: BoxIdentity, previous: Guest | null, hooks: AcquireHooks, signal: AbortSignal): Promise<Guest> {
-    const described = await this.#ensureDescribe(signal);
+    signal.throwIfAborted();
+    if (this.#disposed) throw this.#disposedError();
+    const acquireSignal = AbortSignal.any([signal, this.#disposeController.signal]);
+    const described = await this.#ensureDescribe(acquireSignal).catch((error) => {
+      if (signal.aborted) throw signal.reason;
+      if (this.#disposed) throw this.#disposedError();
+      throw error;
+    });
+    if (signal.aborted) throw signal.reason;
+    if (this.#disposed) throw this.#disposedError();
     const offer = described.kinds.find((entry) => entry.kind === box.kind);
     if (!offer) throw new BackendError("unsupported", `${this.label} does not offer ${box.kind}.`);
     const chosenSize = pickPluginSize(offer, box.size, { largest: box.largest === true });
@@ -912,19 +1070,19 @@ export class PluginBackend implements Backend {
       );
     };
 
-    const failWaitLimit = async (late: { readonly lateTicket?: string; readonly lateMachineRef?: string } = {}): Promise<never> => {
-      await cancelTicketBestEffort();
-      if (late.lateTicket) await cancelTicketBestEffort(late.lateTicket);
+    const failWaitLimit = (late: { readonly lateTicket?: string; readonly lateMachineRef?: string } = {}): never => {
+      const waitedSeconds = Math.max(1, Math.round((this.#now() - waitStarted) / 1000));
+      void cancelTicketBestEffort();
+      if (late.lateTicket) void cancelTicketBestEffort(late.lateTicket);
       if (late.lateMachineRef) {
-        await this.#call(PLUGIN_RPC_METHODS.release, { ref: late.lateMachineRef }, parseRelease).catch((error) =>
+        void this.#call(PLUGIN_RPC_METHODS.release, { ref: late.lateMachineRef }, parseRelease).catch((error) =>
           this.#context.logError(`release late machine ${late.lateMachineRef} on ${this.label}`, error),
         );
       }
-      const waitedSeconds = Math.max(1, Math.round((this.#now() - waitStarted) / 1000));
       throw new BackendError(
         "no_capacity",
         queueWaitTimeoutWords(this.label, waitedSeconds, this.#config.waitLimitSeconds, lastAhead, lastNote),
-        queueWaitTimeoutWords(this.label, waitedSeconds, this.#config.waitLimitSeconds, lastAhead),
+        queueWaitTimeoutWords(this.#agentLabel(), waitedSeconds, this.#config.waitLimitSeconds, lastAhead),
       );
     };
 
@@ -932,7 +1090,8 @@ export class PluginBackend implements Backend {
       await step("queue", async () => {
         while (!machine) {
           signal.throwIfAborted();
-          if (this.#now() >= waitDeadline) await failWaitLimit();
+          if (this.#disposed) throw this.#disposedError();
+          if (this.#now() >= waitDeadline) failWaitLimit();
 
           if (!ticket) {
             let acquired;
@@ -946,18 +1105,22 @@ export class PluginBackend implements Backend {
               );
             } catch (error) {
               if (error instanceof QueueWaitLimitError) {
-                await failWaitLimit({ lateTicket: error.lateTicket, lateMachineRef: error.lateMachineRef });
+                failWaitLimit({ lateTicket: error.lateTicket, lateMachineRef: error.lateMachineRef });
               }
-              if (signal.aborted || error instanceof PluginContractError || error instanceof PluginUnavailableError) throw error;
+              if (signal.aborted) throw signal.reason;
+              if (this.#disposed || error instanceof BackendDisposedError) throw this.#disposedError();
+              if (error instanceof PluginContractError || error instanceof PluginUnavailableError) throw error;
               const remaining = waitDeadline - this.#now();
-              if (remaining <= 0) await failWaitLimit();
-              await this.#sleep(Math.min(RPC_RETRY_DELAY_MS, remaining), signal);
+              if (remaining <= 0) failWaitLimit();
+              await this.#sleepDuringAcquire(Math.min(RPC_RETRY_DELAY_MS, remaining), signal);
               continue;
             }
             if ("refused" in acquired) {
-              throw new BackendError("no_capacity", `${this.label} refused the request: ${acquired.refused}`, `${this.label} refused the request.`);
+              throw new BackendError("no_capacity", `${this.label} refused the request: ${acquired.refused}`, `${this.#agentLabel()} refused the request.`);
             }
             ticket = acquired.ticket;
+            if (signal.aborted) throw signal.reason;
+            if (this.#disposed) throw this.#disposedError();
             await this.#saveRecord({ ...baseRecord, ticket });
           }
 
@@ -967,18 +1130,20 @@ export class PluginBackend implements Backend {
             polled = await this.#callWithinDeadline(PLUGIN_RPC_METHODS.poll, { ticket }, parsePoll, waitDeadline, signal);
           } catch (error) {
             if (error instanceof QueueWaitLimitError) {
-              await failWaitLimit({ lateTicket: error.lateTicket, lateMachineRef: error.lateMachineRef });
+              failWaitLimit({ lateTicket: error.lateTicket, lateMachineRef: error.lateMachineRef });
             }
-            if (signal.aborted || error instanceof PluginContractError || error instanceof PluginUnavailableError) throw error;
+            if (signal.aborted) throw signal.reason;
+            if (this.#disposed || error instanceof BackendDisposedError) throw this.#disposedError();
+            if (error instanceof PluginContractError || error instanceof PluginUnavailableError) throw error;
             const remaining = waitDeadline - this.#now();
-            if (remaining <= 0) await failWaitLimit();
-            await this.#sleep(Math.min(RPC_RETRY_DELAY_MS, remaining), signal);
+            if (remaining <= 0) failWaitLimit();
+            await this.#sleepDuringAcquire(Math.min(RPC_RETRY_DELAY_MS, remaining), signal);
             continue;
           }
 
           if (polled.state === "refused") {
             ticket = null;
-            throw new BackendError("no_capacity", `${this.label} refused the request: ${polled.reason}`, `${this.label} refused the request.`);
+            throw new BackendError("no_capacity", `${this.label} refused the request: ${polled.reason}`, `${this.#agentLabel()} refused the request.`);
           }
           if (polled.state === "unknown") {
             ticket = null;
@@ -986,7 +1151,7 @@ export class PluginBackend implements Backend {
             continue;
           }
           if (polled.state === "ready") {
-            if (this.#now() >= waitDeadline) await failWaitLimit({ lateMachineRef: polled.machine.ref });
+            if (this.#now() >= waitDeadline) failWaitLimit({ lateMachineRef: polled.machine.ref });
             const nowMs = this.#now();
             try {
               assertCertificateValidity(polled.machine, pollSentAt, "poll.machine");
@@ -997,6 +1162,8 @@ export class PluginBackend implements Backend {
               throw error;
             }
             machine = polled.machine;
+            if (signal.aborted) throw signal.reason;
+            if (this.#disposed) throw this.#disposedError();
             const untilMs = Date.parse(machine.until);
             leaseDurationMs = Number.isFinite(untilMs) && untilMs > nowMs ? untilMs - nowMs : minutes * 60_000;
             certIssuedAt = machine.ssh.certificate ? nowMs : null;
@@ -1007,15 +1174,17 @@ export class PluginBackend implements Backend {
           if (polled.note !== undefined) lastNote = polled.note;
           const waitedSeconds = Math.max(0, Math.round((this.#now() - waitStarted) / 1000));
           const queueParts = [...(lastAhead !== undefined ? [`${lastAhead} ahead`] : []), `waited ${waitedSeconds} s`];
-          const agentWaitWords = `Waiting in ${this.label}'s queue (${queueParts.join(", ")}).`;
+          const agentWaitWords = `Waiting in ${this.#agentLabel()}'s queue (${queueParts.join(", ")}).`;
           const personWaitWords = `Waiting in ${this.label}'s queue (${queueParts.join(", ")})${lastNote ? `: ${lastNote}` : ""}.`;
           await hooks.waiting?.(personWaitWords, agentWaitWords);
           const remaining = waitDeadline - this.#now();
-          if (remaining <= 0) await failWaitLimit();
-          await this.#sleep(Math.min(this.#pollIntervalMs, remaining), signal);
+          if (remaining <= 0) failWaitLimit();
+          await this.#sleepDuringAcquire(Math.min(this.#pollIntervalMs, remaining), signal);
         }
       });
 
+      if (signal.aborted) throw signal.reason;
+      if (this.#disposed) throw this.#disposedError();
       await hooks.waiting?.(null, null);
       const readyMachine = machine!;
       const readyRecord: StoredPluginRecord = {
@@ -1035,18 +1204,18 @@ export class PluginBackend implements Backend {
 
       const command = await this.#transportFor(readyRecord, readyMachine);
       const sshDeadline = this.#now() + (this.#options.readyTimeoutMs ?? SSH_READY_TIMEOUT_MS);
-      await step("ssh", () => this.#waitForSsh(command, readyMachine.ref, sshDeadline, signal));
+      await step("ssh", () => this.#waitForSsh(command, readyMachine.ref, sshDeadline, acquireSignal));
       await this.#syncJumpTofu();
 
       if (offer.kind === "macos" || offer.kind === "macos-desktop") {
         await step("shell", () =>
           prepareMacZshenv(command, `${this.label} machine ${readyMachine.ref}`, {
             ...(this.#options.zshenvScript !== undefined ? { zshenvScript: this.#options.zshenvScript } : {}),
-            signal,
+            signal: acquireSignal,
           }),
         );
         if (described.grants === "tcc") {
-          await step("grants", () => this.#readyMacGrants(command, readyMachine.ref, signal));
+          await step("grants", () => this.#readyMacGrants(command, readyMachine.ref, acquireSignal));
         }
         if (offer.kind === "macos-desktop") {
           await step("desktop", () =>
@@ -1054,14 +1223,14 @@ export class PluginBackend implements Backend {
               writeTcc: described.grants === "tcc",
               ...(this.#options.desktopScript !== undefined ? { desktopScript: this.#options.desktopScript } : {}),
               ...(this.#options.streamSource !== undefined ? { streamSource: this.#options.streamSource } : {}),
-              signal,
+              signal: acquireSignal,
             }),
           );
           await step("computer use", () =>
             prepareMacComputerUse(command, `${this.label} machine ${readyMachine.ref}`, {
               writeTcc: described.grants === "tcc",
               ...(this.#options.cuaScript !== undefined ? { cuaScript: this.#options.cuaScript } : {}),
-              signal,
+              signal: acquireSignal,
             }),
           );
         }
@@ -1069,9 +1238,11 @@ export class PluginBackend implements Backend {
 
       const tailnet = this.#context.tailnet?.() ?? null;
       if (tailnet) {
-        await step("tailnet", () => this.#joinTailnet(command, readyMachine.ref, box.name, offer.kind, tailnet, signal));
+        await step("tailnet", () => this.#joinTailnet(command, readyMachine.ref, box.name, offer.kind, tailnet, acquireSignal));
       }
 
+      if (signal.aborted) throw signal.reason;
+      if (this.#disposed) throw this.#disposedError();
       this.#scheduleBoxUpkeep(readyRecord);
       return guest;
     } catch (error) {
@@ -1084,13 +1255,27 @@ export class PluginBackend implements Backend {
         await cancelTicketBestEffort();
       }
       await this.#deleteRecordByRequestId(requestId);
+      if (signal.aborted) throw signal.reason;
+      if (this.#disposed) throw this.#disposedError();
       throw error;
     }
   }
 
-  #guestDetailsOf(record: StoredPluginRecord, machine: PluginMachine): Pick<Guest, "facts" | "endsAt" | "endsWhy"> {
+  #leaseEndedReason(record: StoredPluginRecord | null, listedUntilMs?: number): string | null {
+    if (!record?.extendRefused) return null;
+    const recordUntil = record.machine ? Date.parse(record.machine.until) : NaN;
+    const untilMs = listedUntilMs !== undefined && Number.isFinite(listedUntilMs) ? listedUntilMs : recordUntil;
+    if (!Number.isFinite(untilMs) || untilMs > this.#now()) return null;
+    return `The lease for ${record.name} ended at ${formatClockUtc(untilMs)}.`;
+  }
+
+  #guestDetailsOf(
+    record: StoredPluginRecord,
+    machine: PluginMachine,
+  ): Pick<Guest, "facts" | "endsAt" | "endsWhy"> & { readonly endedReason?: string } {
     const endsAt = Date.parse(machine.until);
-    const ended = record.extendRefused === true && Number.isFinite(endsAt) && endsAt <= this.#now();
+    const endedReason = this.#leaseEndedReason(record, endsAt);
+    const ended = endedReason !== null;
     const facts: GuestFact[] = [
       { label: "Provider machine", value: machine.name },
       ...(Number.isFinite(endsAt) ? [{ label: ended ? "Lease ended" : "Lease ends", value: formatClockUtc(endsAt) }] : []),
@@ -1098,16 +1283,15 @@ export class PluginBackend implements Backend {
     return {
       facts,
       ...(record.extendRefused && Number.isFinite(endsAt) ? { endsAt, endsWhy: record.extendRefusedWhy ?? "limit" } : {}),
+      ...(endedReason !== null ? { endedReason } : {}),
     };
   }
 
   #unusableReason(record: StoredPluginRecord | null): string | null {
     if (!record?.machine) return null;
+    const leaseEnded = this.#leaseEndedReason(record);
+    if (leaseEnded) return leaseEnded;
     const now = this.#now();
-    const leaseUntil = Date.parse(record.machine.until);
-    if (record.extendRefused && Number.isFinite(leaseUntil) && leaseUntil <= now) {
-      return `The lease for ${record.name} ended at ${formatClockUtc(leaseUntil)}.`;
-    }
     const cert = record.machine.ssh.certificate;
     if (cert) {
       const certUntil = Date.parse(cert.until);
@@ -1124,7 +1308,7 @@ export class PluginBackend implements Backend {
   }
 
   #guestFromMachine(record: StoredPluginRecord, machine: PluginMachine): Guest {
-    const details = this.#guestDetailsOf(record, machine);
+    const { endedReason: _, ...details } = this.#guestDetailsOf(record, machine);
     return {
       ref: machine.ref,
       host: null,
@@ -1136,7 +1320,7 @@ export class PluginBackend implements Backend {
     };
   }
 
-  async guestDetails(guest: Guest): Promise<Pick<Guest, "facts" | "endsAt" | "endsWhy"> | null> {
+  async guestDetails(guest: Guest): Promise<(Pick<Guest, "facts" | "endsAt" | "endsWhy"> & { readonly endedReason?: string }) | null> {
     if (this.#belongsToOtherInstall(guest)) return null;
     const requestId = typeof guest.data?.requestId === "string" ? guest.data.requestId : null;
     const record = await this.#findRecordByRefOrRequest(guest.ref, requestId);
@@ -1200,6 +1384,8 @@ export class PluginBackend implements Backend {
     const requestId = typeof guest.data?.requestId === "string" ? guest.data.requestId : null;
     const found = machines.find((machine) => machine.ref === guest.ref && (requestId === null || machine.requestId === requestId));
     if (!found) return null;
+    const record = await this.#findRecordByRefOrRequest(guest.ref, requestId);
+    if (this.#leaseEndedReason(record, Date.parse(found.until))) return null;
     return found.state === "ending" ? "unknown" : "running";
   }
 
@@ -1217,7 +1403,8 @@ export class PluginBackend implements Backend {
 
       for (const listed of machines) {
         const record = records[listed.requestId] ?? null;
-        const power: PowerState = listed.state === "ending" ? "unknown" : "running";
+        const leaseEnded = this.#leaseEndedReason(record, Date.parse(listed.until)) !== null;
+        const power: PowerState = listed.state === "ending" || leaseEnded ? "unknown" : "running";
         if (record) {
           const guest = record.machine
             ? this.#guestFromMachine(record, { ...record.machine, until: listed.until })
@@ -1268,6 +1455,7 @@ export class PluginBackend implements Backend {
 
   async maintain(signal?: AbortSignal, recordedGuests?: ReadonlySet<string>): Promise<void> {
     await this.#syncJumpTofu();
+    await this.#pruneRetainedCertFiles();
     const described = await this.#refreshDescribe(signal).catch((error) => {
       if (signal?.aborted) throw error;
       this.#context.logError(`describe ${this.label}`, error);
@@ -1310,10 +1498,10 @@ export class PluginBackend implements Backend {
       signal?.throwIfAborted();
       const record = records[listed.requestId] ?? null;
       if (!record) continue;
-      if (recordedGuests && !recordedGuests.has(listed.ref)) continue;
+      if (recordedGuests && !recordedGuests.has(listed.ref) && !recordedGuests.has(record.requestId)) continue;
       if (listed.state === "ending") continue;
       liveIds.add(record.requestId);
-      await this.#maintainRecordedMachine(record, listed, extendMinutes, signal);
+      await this.#maintainRecordedMachine(record.requestId, listed, extendMinutes, signal);
     }
 
     await this.#removeStaleTailnetDevices(machines, records, signal).catch((error) =>
@@ -1323,25 +1511,27 @@ export class PluginBackend implements Backend {
   }
 
   async #maintainRecordedMachine(
-    record: StoredPluginRecord,
+    requestId: string,
     listed: PluginListedMachine,
     extendMinutes: number,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    if (record.ref && record.ref !== listed.ref) return true;
+    let currentRecord = await this.#readRecord(requestId);
+    if (!currentRecord || (currentRecord.ref && currentRecord.ref !== listed.ref)) return true;
     const now = this.#now();
     const untilMs = Date.parse(listed.until);
-    const leadMs = effectiveLeaseExtendLeadMs(record.leaseDurationMs, this.#extendLeadMs);
-    let currentRecord = record;
+    const leadMs = effectiveLeaseExtendLeadMs(currentRecord.leaseDurationMs, this.#extendLeadMs);
     let transientFailure = false;
 
     if (currentRecord.machine && Number.isFinite(untilMs)) {
       const recordUntilMs = Date.parse(currentRecord.machine.until);
       if (!Number.isFinite(recordUntilMs) || untilMs > recordUntilMs) {
+        const fresh = await this.#readRecord(requestId);
+        if (!fresh?.machine || (fresh.ref && fresh.ref !== listed.ref)) return true;
         currentRecord = {
-          ...currentRecord,
-          machine: { ...currentRecord.machine, until: listed.until },
-          leaseDurationMs: untilMs > now ? untilMs - now : currentRecord.leaseDurationMs,
+          ...fresh,
+          machine: { ...fresh.machine, until: listed.until },
+          leaseDurationMs: untilMs > now ? untilMs - now : fresh.leaseDurationMs,
           extendRefused: false,
         };
         this.#certUnrenewable.delete(currentRecord.requestId);
@@ -1353,18 +1543,20 @@ export class PluginBackend implements Backend {
     if (!currentRecord.extendRefused && Number.isFinite(untilMs) && untilMs - now <= leadMs) {
       try {
         const extended = await this.#call(PLUGIN_RPC_METHODS.extend, { ref: listed.ref, minutes: extendMinutes }, parseExtend, signal);
+        const fresh = await this.#readRecord(requestId);
+        if (!fresh || (fresh.ref && fresh.ref !== listed.ref)) return true;
         if ("refused" in extended) {
           this.#context.log?.(`${this.label} refused to extend ${listed.ref}: ${extended.refused}`);
-          currentRecord = { ...currentRecord, extendRefused: true, extendRefusedWhy: "refused" };
+          currentRecord = { ...fresh, extendRefused: true, extendRefusedWhy: "refused" };
           await this.#saveRecord(currentRecord);
           if (Number.isFinite(untilMs)) this.#context.guestEnding?.(currentRecord.boxId, currentRecord.threadId, untilMs, "refused");
           this.#context.factsChanged?.();
-        } else if (currentRecord.machine) {
+        } else if (fresh.machine) {
           const nextUntilMs = Date.parse(extended.until);
           const reachedMax = Number.isFinite(nextUntilMs) && Number.isFinite(untilMs) && nextUntilMs <= untilMs;
           currentRecord = {
-            ...currentRecord,
-            machine: { ...currentRecord.machine, until: extended.until },
+            ...fresh,
+            machine: { ...fresh.machine, until: extended.until },
             leaseDurationMs: Number.isFinite(nextUntilMs) && nextUntilMs > now ? nextUntilMs - now : extendMinutes * 60_000,
             extendRefused: reachedMax,
             ...(reachedMax ? { extendRefusedWhy: "limit" as const } : {}),
@@ -1385,6 +1577,9 @@ export class PluginBackend implements Backend {
       }
     }
 
+    const latestBeforeCert = await this.#readRecord(requestId);
+    if (!latestBeforeCert || (latestBeforeCert.ref && latestBeforeCert.ref !== listed.ref)) return !transientFailure;
+    currentRecord = latestBeforeCert;
     this.#syncCertStatus(currentRecord);
     const cert = currentRecord.machine?.ssh.certificate;
     if (cert && currentRecord.certIssuedAt !== null && this.#canRenewCertificate(currentRecord.requestId)) {
@@ -1484,7 +1679,7 @@ export class PluginBackend implements Backend {
         return;
       }
       const extendMinutes = this.#described ? this.#leaseMinutes(this.#described) : DEFAULT_LEASE_MINUTES;
-      ok = await this.#maintainRecordedMachine(record, listed, extendMinutes);
+      ok = await this.#maintainRecordedMachine(requestId, listed, extendMinutes);
     } catch (error) {
       ok = false;
       if (!this.#disposed) this.#context.logError(`scheduled upkeep on ${this.label}`, error);
@@ -1536,8 +1731,9 @@ export class PluginBackend implements Backend {
               open: async (signal?: AbortSignal) => {
                 const blocked = await this.#checkUsableByRequest(record.requestId);
                 if (blocked) throw new BackendError("gone", blocked);
+                const access = await allocation.renewing.resolve(signal);
                 return {
-                  route: allocation.ssh.commandRoute(await allocation.renewing.resolve(signal), macStreamCommand()),
+                  route: allocation.ssh.commandRoute(access, macStreamCommand()),
                   auth: { type: "none" as const },
                 };
               },
@@ -1832,11 +2028,45 @@ export class PluginBackend implements Backend {
     await turn;
   }
 
+  #retainCertFile(path: string, expiresAt: number): void {
+    const existingExpiry = this.#retainedCertFiles.get(path);
+    if (existingExpiry !== undefined && existingExpiry >= expiresAt) return;
+    this.#retainedCertFiles.set(path, expiresAt);
+    this.#retainedCertTimers.get(path)?.clear();
+    this.#retainedCertTimers.delete(path);
+    if (this.#disposed || !this.#scheduleUpkeepEnabled) return;
+    const delay = Math.max(this.#minUpkeepDelayMs, expiresAt - this.#now());
+    const timer = this.#scheduleFn(() => {
+      this.#retainedCertTimers.delete(path);
+      void this.#pruneRetainedCertFiles();
+    }, delay);
+    this.#retainedCertTimers.set(path, timer);
+  }
+
+  async #pruneRetainedCertFiles(): Promise<void> {
+    if (!this.#retainedCertFiles.size) return;
+    const now = this.#now();
+    const expired: string[] = [];
+    for (const [path, expiresAt] of this.#retainedCertFiles) {
+      if (expiresAt <= now) {
+        this.#retainedCertFiles.delete(path);
+        this.#retainedCertTimers.get(path)?.clear();
+        this.#retainedCertTimers.delete(path);
+        expired.push(path);
+      }
+    }
+    if (expired.length) await this.#removeUnreferencedFiles(expired);
+  }
+
   async #removeUnreferencedFiles(candidates: readonly string[]): Promise<void> {
     if (!candidates.length) return;
+    const now = this.#now();
     const stillUsed = new Set<string>();
     for (const allocation of this.#allocations.values()) {
       for (const file of allocation.trackedFiles) stillUsed.add(file);
+    }
+    for (const [path, expiresAt] of this.#retainedCertFiles) {
+      if (expiresAt > now) stillUsed.add(path);
     }
     for (const path of new Set(candidates)) {
       if (!stillUsed.has(path)) await this.#keyFile.remove(path);
@@ -1902,7 +2132,7 @@ export class PluginBackend implements Backend {
       throw new BackendError(
         "gone",
         `${this.label} refused to renew the certificate for ${ref}: ${answer.refused}`,
-        `${this.label} refused to renew the certificate for ${ref}.`,
+        `${this.#agentLabel()} refused to renew the certificate for ${ref}.`,
       );
     }
     if (answer.machine.ref !== ref) {
@@ -1920,15 +2150,22 @@ export class PluginBackend implements Backend {
       }
       throw error;
     }
-    const updatedRecord = record
-      ? { ...record, keyType: preferredKeyType, machine: answer.machine, certIssuedAt: answer.machine.ssh.certificate ? issuedAt : null }
-      : null;
+    const latest = await this.#findRecordByRefOrRequest(ref, requestId);
+    const mergedUntil =
+      latest?.machine && Date.parse(latest.machine.until) > Date.parse(answer.machine.until)
+        ? latest.machine.until
+        : answer.machine.until;
+    const mergedMachine: PluginMachine = { ...answer.machine, until: mergedUntil };
+    const updatedRecord =
+      latest && (!latest.ref || latest.ref === ref)
+        ? { ...latest, keyType: preferredKeyType, machine: mergedMachine, certIssuedAt: mergedMachine.ssh.certificate ? issuedAt : null }
+        : null;
     if (updatedRecord) {
       await this.#saveRecord(updatedRecord);
     }
-    const access = await this.#buildSshAccess(answer.machine, record?.requestId ?? requestId);
+    const access = await this.#buildSshAccess(mergedMachine, updatedRecord?.requestId ?? record?.requestId ?? requestId);
     this.#loginBackoff.reset(access);
-    const key = allocationKey(ref, record?.requestId ?? requestId);
+    const key = allocationKey(ref, updatedRecord?.requestId ?? record?.requestId ?? requestId);
     const existing = this.#allocations.get(key);
     if (existing) {
       const previous = existing.renewing.current;
@@ -1938,13 +2175,23 @@ export class PluginBackend implements Backend {
       existing.keyType = preferredKeyType;
       existing.ssh = ssh;
       existing.trackedFiles = accessTrackedFiles(access);
-      existing.renewing.update({ access, issuedAt, until: answer.machine.ssh.certificate ? Date.parse(answer.machine.ssh.certificate.until) : null });
+      existing.renewing.update({ access, issuedAt, until: mergedMachine.ssh.certificate ? Date.parse(mergedMachine.ssh.certificate.until) : null });
       previousSsh.retire(previous);
       if (previousSsh !== ssh) ssh.retire(previous);
+      if (
+        previous.certificatePath &&
+        !existing.trackedFiles.includes(previous.certificatePath) &&
+        previous.certificate &&
+        Number.isFinite(previous.certificate.until) &&
+        previous.certificate.until > this.#now()
+      ) {
+        this.#retainCertFile(previous.certificatePath, previous.certificate.until);
+      }
       await this.#removeUnreferencedFiles(previousFiles);
     }
+    await this.#pruneRetainedCertFiles();
     if (updatedRecord) this.#scheduleBoxUpkeep(updatedRecord);
-    return { machine: answer.machine, access, issuedAt };
+    return { machine: mergedMachine, access, issuedAt };
   }
 
   async #transportFor(record: StoredPluginRecord, machine: PluginMachine): Promise<CommandTransport> {
@@ -2043,8 +2290,12 @@ export class PluginBackend implements Backend {
 
   async dispose(): Promise<void> {
     this.#disposed = true;
+    this.#disposeController.abort(new Error("plugin backend disposed"));
     for (const timer of this.#upkeepTimers.values()) timer.clear();
     this.#upkeepTimers.clear();
+    for (const timer of this.#retainedCertTimers.values()) timer.clear();
+    this.#retainedCertTimers.clear();
+    this.#retainedCertFiles.clear();
     await this.#syncJumpTofu();
     this.#allocations.clear();
     this.#jumpTofuEntries.clear();

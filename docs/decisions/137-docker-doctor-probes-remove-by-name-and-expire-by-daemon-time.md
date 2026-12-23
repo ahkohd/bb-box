@@ -1,6 +1,6 @@
 # 137: Docker doctor probes are removed by name and expired leftovers by daemon time
 
-Status: accepted, 21 December 2026. Partly supersedes [136](136-nested-bubblewrap-on-docker-uses-two-explicit-profiles.md) on removing timed-out probe containers by ID.
+Status: accepted, 21 December 2026. Partly supersedes [136](136-nested-bubblewrap-on-docker-uses-two-explicit-profiles.md) on removing timed-out probe containers by ID; partly superseded by [140](140-docker-doctor-removes-leftover-probes-after-required-checks.md) on when doctor removes expired leftover probes.
 
 ## Context
 

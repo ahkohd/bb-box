@@ -25,13 +25,14 @@ import {
 } from "../src/backends/plugin/contract.ts";
 import { pluginDriver } from "../src/backends/plugin/index.ts";
 import { BackendError, type AcquireHooks, type BackendStorage, type BoxIdentity, type Guest, type ReleaseHooks } from "../src/backends/types.ts";
-import { Boxes, endingWords } from "../src/core/boxes.ts";
+import { BoxError, Boxes, SPARES, describeErrorForAgent, endingWords } from "../src/core/boxes.ts";
+import type { BoxEvent, BoxLog } from "../src/core/box-log.ts";
 import { Backends } from "../src/backends/index.ts";
 import { checkDocument, emptyDocument, generalConfig } from "../src/core/document.ts";
 import { kindSizes } from "../src/core/sizes.ts";
 import { Tailnet, isInstallDevice } from "../src/core/tailnet.ts";
 import { grantsText, seenByAgent } from "../src/plugin/tools.ts";
-import { boxDetail, boxLine, kindViews, startingWords } from "../src/plugin/views.ts";
+import { boxDetail, boxLine, eventForAgent, eventLine, kindViews, startingWords } from "../src/plugin/views.ts";
 import { Ssh } from "../src/transports/ssh.ts";
 import { FAKE_HOST_KEY, FAKE_JUMP_HOST_KEY, FakePluginProvider, fakeCertLine } from "./fake-plugin-provider.ts";
 import { FAKE_MAC_HELPER, FAKE_SSH_BINARY, MemoryStorage, fakeSsh, tempDir, testContext } from "./helpers.ts";
@@ -1262,10 +1263,13 @@ test("renewal removes replaced certificate files and switches live transports wh
   provider.describePayload = { ...(provider.describePayload as Record<string, unknown>), keyTypes: ["ssh-rsa"] };
   now += 22 * 60_000;
   await backend.maintain();
-  assert.equal(existsSync(firstCertPath), false);
+  assert.equal(existsSync(firstCertPath), true);
   const renewCall = provider.calls.find((call) => call.method === PLUGIN_RPC_METHODS.renew);
   assert.ok(renewCall && (renewCall.input as { publicKey: string }).publicKey.startsWith("ssh-rsa "));
   assert.equal((await t.command!.run("echo ok")).stdout, "ok\n");
+  now += 10 * 60_000;
+  await backend.maintain();
+  assert.equal(existsSync(firstCertPath), false);
 });
 
 test("late acquire ticket past wait-limit-seconds is cancelled", async () => {
@@ -1650,7 +1654,7 @@ test("disabled provider plugin keeps held box readable, reports factual capacity
   assert.equal(cap.agentMessage, `Provider plugin ${provider.pluginId} is disabled.`);
   assert.equal(pluginBackend.kinds().length, 0);
   assert.deepEqual(await pluginBackend.withheldKinds("linux"), [
-    { kind: "linux", why: `Provider plugin ${provider.pluginId} is disabled.`, passing: true },
+    { kind: "linux", why: `${provider.pluginId} is disabled.`, passing: true },
   ]);
   assert.equal(pluginBackend.unavailableReason(), `Provider plugin ${provider.pluginId} is disabled.`);
 
@@ -2125,4 +2129,1099 @@ test("certificate valid for 10 minutes with 60-second skew allowance passes on a
     backend.acquire(box("skewfail1"), null, acquireHooks().hooks, new AbortController().signal),
     /9 minutes on arrival/,
   );
+});
+
+test("box past unextendable lease refreshes to gone with ended lease reason and does not flip back on sweep", async () => {
+  let now = Date.parse("2030-01-01T18:13:00Z");
+  const provider = new FakePluginProvider({ now: () => now, describe: { maxMinutes: 60 }, useCertificates: false });
+  fakeSsh();
+  const pluginBackend = disposed(
+    new PluginBackend({ pluginId: provider.pluginId, waitLimitSeconds: 60 }, testContext(new MemoryStorage(), "inst1", { id: "plugin" }), {
+      rpc: provider.rpc,
+      sshBinary: FAKE_SSH_BINARY,
+      now: () => now,
+      sleep: async () => {},
+      readyTimeoutMs: 20_000,
+      scheduleUpkeep: false,
+    }),
+  );
+  await pluginBackend.doctor();
+  const backends = new Backends({
+    storage: new MemoryStorage(),
+    installId: "inst1",
+    logError: () => {},
+    drivers: [{ ...pluginDriver, create: () => pluginBackend }],
+  });
+  await backends.configure(
+    { ...emptyDocument(), backends: [{ id: "plugin", type: "plugin", enabled: true, fields: { "plugin-id": provider.pluginId } }] },
+    {},
+  );
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends,
+    general: async () => generalConfig(emptyDocument()),
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+    now: () => now,
+  });
+  const acquired = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux", on: "plugin" });
+  const ready = (await boxes.settled(acquired))!;
+  assert.equal(ready.state, "ready");
+  const endsAt = provider.machines.get(ready.guest!.ref)!.untilMs;
+  provider.nextExtendRefusal = "no more extensions";
+  now = endsAt - 10 * 60_000;
+  await pluginBackend.maintain();
+
+  now = endsAt + 2 * 60_000;
+  assert.equal(await pluginBackend.power(ready.guest!), null);
+  const refreshed = await boxes.refresh("thr_1", ready.id);
+  assert.equal(refreshed.state, "gone");
+  assert.match(refreshed.error ?? "", new RegExp(`The lease for ${ready.name} ended at 19:13 UTC\\.`));
+  assert.ok(refreshed.guest?.facts?.some((fact) => fact.label === "Lease ended" && fact.value === "19:13 UTC"));
+  const detail = boxDetail(seenByAgent(refreshed));
+  assert.match(detail, /^State: gone\. The lease for /m);
+  assert.match(detail, /^Lease ended: 19:13 UTC$/m);
+
+  await boxes.sweep();
+  const afterSweep = (await boxes.find(ready.id))!;
+  assert.equal(afterSweep.state, "gone");
+});
+
+test("disabling provider plugin updates withheldKinds immediately without doubled wording", async () => {
+  const provider = new FakePluginProvider();
+  const pluginBackend = disposed(
+    new PluginBackend({ pluginId: provider.pluginId, waitLimitSeconds: 60 }, testContext(new MemoryStorage(), "inst1", { id: "plugin" }), {
+      rpc: provider.rpc,
+      sshBinary: FAKE_SSH_BINARY,
+      sleep: async () => {},
+      scheduleUpkeep: false,
+    }),
+  );
+  await pluginBackend.doctor();
+  const backends = new Backends({
+    storage: new MemoryStorage(),
+    installId: "inst1",
+    logError: () => {},
+    drivers: [{ ...pluginDriver, create: () => pluginBackend }],
+  });
+  await backends.configure(
+    { ...emptyDocument(), backends: [{ id: "plugin", type: "plugin", enabled: true, fields: { "plugin-id": provider.pluginId } }] },
+    {},
+  );
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends,
+    general: async () => generalConfig(emptyDocument()),
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  assert.ok(boxes.kinds().some((kind) => kind.id === "linux"));
+
+  provider.installed = { ...provider.installed!, enabled: false, status: "disabled" };
+  const withheld = await boxes.withheldKinds();
+  assert.equal(boxes.kinds().length, 0);
+  const linux = withheld.find((entry) => entry.kind === "linux");
+  assert.ok(linux);
+  assert.equal(linux.words, `Provider plugin offers them, but not now: ${provider.pluginId} is disabled.`);
+  assert.doesNotMatch(linux.words, /^Not now:/);
+
+  provider.installed = { ...provider.installed!, enabled: true, status: "running" };
+  assert.deepEqual(await boxes.withheldKinds(), []);
+  assert.ok(boxes.kinds().some((kind) => kind.id === "linux"));
+});
+
+test("cold start with empty cache triggers background describe and populates kinds", async () => {
+  const provider = new FakePluginProvider();
+  const storage = new MemoryStorage();
+  let kindsChanged = 0;
+  const backend = disposed(
+    new PluginBackend(
+      { pluginId: provider.pluginId, waitLimitSeconds: 60 },
+      { ...testContext(storage, "inst1", { id: "plugin" }), kindsChanged: () => void kindsChanged++ },
+      { rpc: provider.rpc, sshBinary: FAKE_SSH_BINARY, sleep: async () => {}, scheduleUpkeep: false },
+    ),
+  );
+  for (let i = 0; i < 50 && backend.kinds().length === 0; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(backend.kinds().some((kind) => kind.id === "linux"));
+  assert.ok(kindsChanged >= 1);
+  assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.describe).length, 1);
+
+  const callsBeforeWarm = provider.calls.length;
+  const warm = disposed(
+    new PluginBackend(
+      { pluginId: provider.pluginId, waitLimitSeconds: 60 },
+      testContext(storage, "inst1", { id: "plugin" }),
+      { rpc: provider.rpc, sshBinary: FAKE_SSH_BINARY, sleep: async () => {}, scheduleUpkeep: false },
+    ),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.ok(warm.kinds().some((kind) => kind.id === "linux"));
+  assert.equal(provider.calls.length, callsBeforeWarm);
+});
+
+test("placement carries largest preset to fallback backend and resolves its own larger size", async () => {
+  const providerA = new FakePluginProvider({
+    pluginId: "provider-a",
+    describe: {
+      label: "Farm A",
+      kinds: [{ kind: "linux", sizes: [{ name: "small-max", cpus: 4, memoryGiB: 8 }] }],
+    },
+  });
+  const providerB = new FakePluginProvider({
+    pluginId: "provider-b",
+    describe: {
+      label: "Farm B",
+      kinds: [
+        {
+          kind: "linux",
+          sizes: [
+            { name: "small", cpus: 4, memoryGiB: 8 },
+            { name: "xl", cpus: 16, memoryGiB: 32 },
+          ],
+        },
+      ],
+    },
+  });
+  fakeSsh();
+  const backendA = disposed(
+    new PluginBackend({ pluginId: providerA.pluginId, waitLimitSeconds: 60 }, testContext(new MemoryStorage(), "inst1", { id: "plugin:a" }), {
+      rpc: providerA.rpc,
+      sshBinary: FAKE_SSH_BINARY,
+      sleep: async () => {},
+      readyTimeoutMs: 20_000,
+      scheduleUpkeep: false,
+    }),
+  );
+  const backendB = disposed(
+    new PluginBackend({ pluginId: providerB.pluginId, waitLimitSeconds: 60 }, testContext(new MemoryStorage(), "inst1", { id: "plugin:b" }), {
+      rpc: providerB.rpc,
+      sshBinary: FAKE_SSH_BINARY,
+      sleep: async () => {},
+      readyTimeoutMs: 20_000,
+      scheduleUpkeep: false,
+    }),
+  );
+  await backendA.doctor();
+  await backendB.doctor();
+  providerA.overrides.set(PLUGIN_RPC_METHODS.list, () => {
+    throw new Error("temporary outage");
+  });
+
+  const backends = new Backends({
+    storage: new MemoryStorage(),
+    installId: "inst1",
+    logError: () => {},
+    drivers: [
+      {
+        ...pluginDriver,
+        create: (config) => (config.pluginId === "provider-a" ? backendA : backendB),
+      },
+    ],
+  });
+  await backends.configure(
+    {
+      ...emptyDocument(),
+      backends: [
+        { id: "plugin:a", type: "plugin", enabled: true, fields: { "plugin-id": "provider-a" } },
+        { id: "plugin:b", type: "plugin", enabled: true, fields: { "plugin-id": "provider-b" } },
+      ],
+    },
+    {},
+  );
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends,
+    general: async () => generalConfig(emptyDocument()),
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+
+  const acquired = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux", size: { preset: "largest" } });
+  const ready = (await boxes.settled(acquired))!;
+  assert.equal(ready.state, "ready");
+  assert.equal(ready.backend, "plugin:b");
+  assert.equal(ready.guest?.sizeName, "xl");
+  assert.equal(ready.guest?.size?.cores, 16);
+  assert.equal(ready.guest?.size?.memoryMiB, 32 * 1024);
+});
+
+test("on-demand key rotation selects the rotated SSH identity for the triggering command and desktop open", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now, useCertificates: true, certLifeMs: 30 * 60_000 });
+  const { backend, ssh } = setup({ provider, now: () => now, scheduleUpkeep: false });
+  const guest = await backend.acquire(box("ondemand1", "macos-desktop"), null, acquireHooks().hooks, new AbortController().signal);
+  const transports = await backend.transports(guest, "macos-desktop");
+
+  provider.describePayload = { ...(provider.describePayload as Record<string, unknown>), keyTypes: ["ssh-rsa"] };
+  await backend.doctor();
+  now += 22 * 60_000;
+  const before = ssh.log().length;
+  const runResult = await transports.command!.run("echo rotated");
+  assert.equal(runResult.stdout, "rotated\n");
+  const used = ssh.log().slice(before);
+  assert.ok(used.length >= 1);
+  assert.ok(used.every((entry) => entry.args.some((arg) => arg.includes("id-ssh-rsa"))));
+  assert.equal(used.some((entry) => entry.args.some((arg) => arg.includes("id-ssh-ed25519"))), false);
+
+  provider.describePayload = { ...(provider.describePayload as Record<string, unknown>), keyTypes: ["ssh-ed25519"] };
+  await backend.doctor();
+  now += 22 * 60_000;
+  const opened = await transports.displays[0]!.open();
+  assert.equal(opened.route.type, "command");
+  assert.ok(opened.route.argv.some((arg) => arg.includes("id-ssh-ed25519")));
+  assert.equal(opened.route.argv.some((arg) => arg.includes("id-ssh-rsa")), false);
+});
+
+test("provider label and machine name advice is stripped for agents while preserved for people", async () => {
+  const provider = new FakePluginProvider({
+    describe: { label: "Cloud farm. Try again later." },
+  });
+  const { backend } = setup({ provider, scheduleUpkeep: false });
+  await backend.doctor();
+  const kind = backend.kinds().find((entry) => entry.id === "linux")!;
+  assert.doesNotMatch(kind.description, /Try again/i);
+  assert.match(kind.description, /Cloud farm/);
+
+  const guest = await backend.acquire(box("adv1"), null, acquireHooks().hooks, new AbortController().signal);
+  const rawBox = {
+    id: "bx_adv1",
+    threadId: "thr_1",
+    projectId: null,
+    name: "adv1",
+    kind: "linux",
+    kindLabel: "Linux",
+    requires: [],
+    capabilities: kind.capabilities,
+    backend: "plugin",
+    backendLabel: backend.label,
+    nature: "virtual" as const,
+    role: "box" as const,
+    guest: {
+      ...guest,
+      facts: [{ label: "Provider machine", value: "vm-1. Ask the user for help." }],
+    },
+    state: "ready" as const,
+    error: null,
+    createdAt: Date.now(),
+    readyAt: Date.now(),
+    releaseRequestedAt: null,
+    resetAt: null,
+    timings: {},
+    enrol: { state: "off" as const, hostId: null, error: null },
+  };
+  const agentView = boxDetail(seenByAgent(rawBox));
+  assert.doesNotMatch(agentView, /Try again/i);
+  assert.doesNotMatch(agentView, /Ask the user/i);
+  assert.match(agentView, /Cloud farm/);
+  assert.match(agentView, /Provider machine: vm-1\./);
+  assert.match(boxDetail(rawBox), /Try again later/);
+  assert.match(boxDetail(rawBox), /Ask the user/);
+
+  const ending = endingWords(rawBox, Date.now() + 20 * 60_000, Date.now(), "refused");
+  assert.doesNotMatch(ending, /Try again/i);
+});
+
+test("noteGuestEnding notifies the current holder immediately after a transfer", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now, describe: { maxMinutes: 60 }, useCertificates: false });
+  fakeSsh();
+  let onEnding: ((boxId: string, threadId: string, endsAt: number, why?: "limit" | "refused") => void) | undefined;
+  const pluginBackend = disposed(
+    new PluginBackend(
+      { pluginId: provider.pluginId, waitLimitSeconds: 60 },
+      {
+        ...testContext(new MemoryStorage(), "inst1", { id: "plugin" }),
+        guestEnding: (boxId, threadId, endsAt, why) => onEnding?.(boxId, threadId, endsAt, why),
+      },
+      { rpc: provider.rpc, sshBinary: FAKE_SSH_BINARY, now: () => now, sleep: async () => {}, readyTimeoutMs: 20_000, scheduleUpkeep: false },
+    ),
+  );
+  await pluginBackend.doctor();
+  const backends = new Backends({
+    storage: new MemoryStorage(),
+    installId: "inst1",
+    logError: () => {},
+    drivers: [{ ...pluginDriver, create: () => pluginBackend }],
+  });
+  await backends.configure(
+    { ...emptyDocument(), backends: [{ id: "plugin", type: "plugin", enabled: true, fields: { "plugin-id": provider.pluginId } }] },
+    {},
+  );
+  const told: { threadId: string; text: string }[] = [];
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends,
+    general: async () => generalConfig(emptyDocument()),
+    thread: async () => ({ state: "live", said: "live" }),
+    tell: async (threadId, text) => void told.push({ threadId, text }),
+    notify: () => {},
+    logError: () => {},
+    now: () => now,
+  });
+  onEnding = (boxId, threadId, endsAt, why) => {
+    void boxes.noteGuestEnding(threadId, boxId, endsAt, why);
+  };
+
+  const acquired = await boxes.acquire({ threadId: "thr_old", projectId: null, kind: "linux", on: "plugin" });
+  const ready = (await boxes.settled(acquired))!;
+  await boxes.transfer("thr_old", ready.id, "thr_new");
+  told.length = 0;
+
+  provider.nextExtendRefusal = "limit reached";
+  now += 50 * 60_000;
+  await pluginBackend.maintain();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(told.length, 1);
+  assert.equal(told[0]!.threadId, "thr_new");
+  assert.match(told[0]!.text, /refused to extend it/);
+});
+
+test("projectName lookup runs only for backends that need it and not for non-plugin backends", async () => {
+  const provider = new FakePluginProvider();
+  fakeSsh();
+  const pluginBackend = disposed(
+    new PluginBackend({ pluginId: provider.pluginId, waitLimitSeconds: 60 }, testContext(new MemoryStorage(), "inst1", { id: "plugin" }), {
+      rpc: provider.rpc,
+      sshBinary: FAKE_SSH_BINARY,
+      sleep: async () => {},
+      readyTimeoutMs: 20_000,
+      scheduleUpkeep: false,
+    }),
+  );
+  await pluginBackend.doctor();
+  const plainBackend = {
+    id: "plain",
+    label: "Plain backend",
+    nature: "virtual" as const,
+    kinds: () => pluginBackend.kinds(),
+    capacity: async () => ({ ok: true, message: null, warm: null, hosts: [] }),
+    acquire: async (identity: BoxIdentity, _prev: Guest | null, hooks: AcquireHooks): Promise<Guest> => {
+      const guest: Guest = { ref: `plain-${identity.boxId}`, host: null, address: "192.0.2.99", size: identity.size };
+      await hooks.claim(guest);
+      await hooks.starting();
+      return guest;
+    },
+    release: async () => {},
+    power: async () => "running" as const,
+    transports: async () => ({ command: null, displays: [], access: null }),
+    held: async () => [],
+    doctor: async () => ({ ok: true, summary: "ok", checks: [], notes: [] }),
+    dispose: async () => {},
+  };
+  const backends = new Backends({
+    storage: new MemoryStorage(),
+    installId: "inst1",
+    logError: () => {},
+    drivers: [
+      { ...pluginDriver, create: () => pluginBackend },
+      { ...pluginDriver, type: "plain", label: "Plain", parse: () => ({ ok: true as const, config: {} }), several: undefined, keepsIdentityWhileInUse: undefined, create: () => plainBackend as unknown as PluginBackend },
+    ],
+  });
+  await backends.configure(
+    {
+      ...emptyDocument(),
+      backends: [
+        { id: "plain", type: "plain", enabled: true, fields: {} },
+        { id: "plugin", type: "plugin", enabled: true, fields: { "plugin-id": provider.pluginId } },
+      ],
+    },
+    {},
+  );
+  const lookedUp: string[] = [];
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends,
+    general: async () => generalConfig(emptyDocument()),
+    projectName: async (projectId) => {
+      lookedUp.push(projectId);
+      return "Demo project";
+    },
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+
+  const plainBox = await boxes.acquire({ threadId: "thr_1", projectId: "proj_1", kind: "linux", on: "plain" });
+  await boxes.settled(plainBox);
+  assert.deepEqual(lookedUp, []);
+
+  const pluginBox = await boxes.acquire({ threadId: "thr_1", projectId: "proj_1", kind: "linux", on: "plugin" });
+  await boxes.settled(pluginBox);
+  assert.deepEqual(lookedUp, ["proj_1"]);
+});
+
+test("caller abort during in-flight acquire RPC cancels the late ticket", async () => {
+  const provider = new FakePluginProvider();
+  const { backend } = setup({ provider, config: { waitLimitSeconds: 60 } });
+  let markStarted!: () => void;
+  const acquireStarted = new Promise<void>((resolve) => void (markStarted = resolve));
+  let releaseAcquire!: () => void;
+  const gate = new Promise<void>((resolve) => void (releaseAcquire = resolve));
+  let markCancelled!: () => void;
+  const cancelled = new Promise<void>((resolve) => void (markCancelled = resolve));
+  provider.overrides.set(PLUGIN_RPC_METHODS.acquire, async () => {
+    markStarted();
+    await gate;
+    return { ticket: "tkt-aborted-late" };
+  });
+  provider.overrides.set(PLUGIN_RPC_METHODS.cancel, (input) => {
+    if ((input as { ticket: string }).ticket === "tkt-aborted-late") markCancelled();
+    return {};
+  });
+
+  const controller = new AbortController();
+  const pending = backend.acquire(box("abort1"), null, acquireHooks().hooks, controller.signal);
+  await acquireStarted;
+  controller.abort(new Error("caller cancelled"));
+  await assert.rejects(pending, /caller cancelled/);
+
+  releaseAcquire();
+  await Promise.race([
+    cancelled,
+    new Promise((_resolve, reject) => setTimeout(() => reject(new Error("late ticket was not cancelled")), 1_000)),
+  ]);
+  const cancels = provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.cancel);
+  assert.ok(cancels.some((call) => (call.input as { ticket: string }).ticket === "tkt-aborted-late"));
+});
+
+test("provider error containing (status: 503) does not mark plugin unavailable or clear kinds", async () => {
+  const provider = new FakePluginProvider();
+  const { backend } = setup({ provider, scheduleUpkeep: false });
+  await backend.doctor();
+  assert.ok(backend.kinds().length > 0);
+
+  provider.overrides.set(PLUGIN_RPC_METHODS.list, () => {
+    throw new Error("upstream failed (status: 503)");
+  });
+  const cap = await backend.capacity("linux", { cores: 2, memoryMiB: 4096, diskGiB: null }, []);
+  assert.equal(cap.ok, false);
+  assert.equal(backend.unavailableReason(), null);
+  assert.ok(backend.kinds().length > 0);
+});
+
+test("maintain re-reads record before saving after extend so concurrent certificate renewal is not overwritten", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now, describe: { maxMinutes: 180 }, useCertificates: true, certLifeMs: 30 * 60_000 });
+  const storage = new MemoryStorage();
+  const { backend } = setup({ provider, storage, now: () => now, scheduleUpkeep: false });
+  const guest = await backend.acquire(box("race1"), null, acquireHooks().hooks, new AbortController().signal);
+  const transports = await backend.transports(guest, "linux");
+  const firstCert = provider.machines.get(guest.ref)!.certText!;
+
+  now += 50 * 60_000;
+  let markExtendStarted!: () => void;
+  const extendStarted = new Promise<void>((resolve) => void (markExtendStarted = resolve));
+  let releaseExtend!: () => void;
+  const extendGate = new Promise<void>((resolve) => void (releaseExtend = resolve));
+  const newUntil = new Date(now + 60 * 60_000).toISOString();
+  provider.overrides.set(PLUGIN_RPC_METHODS.extend, async () => {
+    markExtendStarted();
+    await extendGate;
+    provider.machines.get(guest.ref)!.untilMs = Date.parse(newUntil);
+    return { until: newUntil };
+  });
+
+  const maintaining = backend.maintain();
+  await extendStarted;
+  await transports.command!.run("echo renew-during-extend");
+  const renewedCert = provider.machines.get(guest.ref)!.certText!;
+  assert.notEqual(renewedCert, firstCert);
+
+  releaseExtend();
+  await maintaining;
+
+  const saved = await storage.get<{ machine: { until: string; ssh: { certificate?: { text: string } } } }>(`record:${guest.data!.requestId}`);
+  assert.equal(saved?.machine.ssh.certificate?.text, renewedCert);
+  assert.equal(saved?.machine.until, newUntil);
+});
+
+test("slow cancel does not keep expired queue wait open or inflate reported wait time", async () => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now, waitPolls: 100 });
+  const { backend } = setup({
+    provider,
+    config: { waitLimitSeconds: 1 },
+    now: () => now,
+    pollIntervalMs: 300,
+    sleep: async (ms) => {
+      now += ms;
+    },
+  });
+  let releaseCancel!: () => void;
+  const cancelGate = new Promise<void>((resolve) => void (releaseCancel = resolve));
+  let cancelFinished = false;
+  provider.overrides.set(PLUGIN_RPC_METHODS.cancel, async () => {
+    await cancelGate;
+    now += 2_000;
+    cancelFinished = true;
+    return {};
+  });
+
+  const error = await backend.acquire(box("slowcancel1"), null, acquireHooks().hooks, new AbortController().signal).catch((thrown: unknown) => thrown);
+  assert.ok(error instanceof BackendError && error.code === "no_capacity");
+  assert.equal(cancelFinished, false);
+  assert.match(error.message, /within 1 s \(wait limit 1 s\)/);
+
+  releaseCancel();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(cancelFinished, true);
+});
+
+test("macOS .zshenv deduplicates repeated PATH entries while preserving precedence", () => {
+  const dir = tempDir("mac-zshenv-dedupe");
+  const fakeHome = join(dir, "home");
+  mkdirSync(fakeHome, { recursive: true });
+  const script = macZshenvScript();
+  execFileSync("/bin/sh", ["-c", script], { env: { ...process.env, HOME: fakeHome } });
+  const out = execFileSync("/bin/sh", ["-c", '. "$HOME/.zshenv"; printf "%s" "$PATH"'], {
+    env: {
+      HOME: fakeHome,
+      PATH: "/usr/local/bin:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin",
+    },
+    encoding: "utf8",
+  });
+  const entries = out.split(":").filter(Boolean);
+  assert.equal(entries.length, new Set(entries).size);
+  assert.equal(entries[0], `${fakeHome}/.local/bin`);
+  assert.equal(entries[1], `${fakeHome}/.npm-global/bin`);
+  assert.equal(entries[2], "/usr/local/bin");
+});
+
+test("sweep keeps a machine acquired while maintain waits for describe despite a stale empty list", async (t) => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now, waitPolls: 0 });
+  const storage = new MemoryStorage();
+  const { backend } = setup({ provider, storage, now: () => now, scheduleUpkeep: false });
+  await backend.doctor();
+
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends: {
+      kinds: () => backend.kinds().map((kind) => ({ backend, kind })),
+      get: (id) => (id === backend.id ? backend : null),
+      active: () => [backend],
+      chosenKinds: (id) => (id === backend.id ? backend.kinds().map((kind) => kind.id) : []),
+    },
+    general: async () => generalConfig(emptyDocument()),
+    now: () => now,
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  t.after(() => boxes.dispose());
+
+  let markDescribeReached!: () => void;
+  const describeReached = new Promise<void>((resolve) => void (markDescribeReached = resolve));
+  let releaseDescribe!: () => void;
+  const describeGate = new Promise<void>((resolve) => void (releaseDescribe = resolve));
+  provider.overrides.set(PLUGIN_RPC_METHODS.describe, async () => {
+    markDescribeReached();
+    await describeGate;
+    provider.overrides.delete(PLUGIN_RPC_METHODS.describe);
+    return provider.describePayload;
+  });
+
+  const sweeping = boxes.sweep();
+  await describeReached;
+
+  const acquired = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux" });
+  const ready = await boxes.settled(acquired);
+  assert.equal(ready?.state, "ready");
+  assert.ok(ready?.guest?.ref);
+  const requestId = String(ready!.guest!.data!.requestId);
+  assert.ok(await storage.get(`record:${requestId}`));
+  assert.equal(provider.machines.size, 1);
+
+  provider.overrides.set(PLUGIN_RPC_METHODS.list, () => {
+    provider.overrides.delete(PLUGIN_RPC_METHODS.list);
+    return { machines: [] };
+  });
+
+  releaseDescribe();
+  await sweeping;
+
+  provider.overrides.delete(PLUGIN_RPC_METHODS.list);
+  await boxes.sweep();
+  now += UNRECORDED_GRACE_MS + 60_000;
+  await boxes.sweep();
+
+  assert.ok(await storage.get(`record:${requestId}`));
+  assert.equal(provider.machines.size, 1);
+  assert.equal((await boxes.find(ready!.id))?.state, "ready");
+});
+
+test("releasing an acquiring plugin box while acquire RPC is in flight still cancels the late ticket", async (t) => {
+  const provider = new FakePluginProvider();
+  const { backend } = setup({ provider, config: { waitLimitSeconds: 60 }, scheduleUpkeep: false });
+  await backend.doctor();
+
+  let markAcquireStarted!: () => void;
+  const acquireStarted = new Promise<void>((resolve) => void (markAcquireStarted = resolve));
+  let releaseAcquire!: () => void;
+  const acquireGate = new Promise<void>((resolve) => void (releaseAcquire = resolve));
+  let markCancelled!: () => void;
+  const cancelled = new Promise<void>((resolve) => void (markCancelled = resolve));
+
+  provider.overrides.set(PLUGIN_RPC_METHODS.acquire, async () => {
+    markAcquireStarted();
+    await acquireGate;
+    return { ticket: "tkt-release-late" };
+  });
+  provider.overrides.set(PLUGIN_RPC_METHODS.cancel, (input) => {
+    if ((input as { ticket: string }).ticket === "tkt-release-late") markCancelled();
+    return {};
+  });
+
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends: {
+      kinds: () => backend.kinds().map((kind) => ({ backend, kind })),
+      get: (id) => (id === backend.id ? backend : null),
+      active: () => [backend],
+      chosenKinds: (id) => (id === backend.id ? backend.kinds().map((kind) => kind.id) : []),
+    },
+    general: async () => generalConfig(emptyDocument()),
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  t.after(() => boxes.dispose());
+
+  const acquiring = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux" });
+  await acquireStarted;
+  await boxes.release("thr_1", acquiring.id, "released before acquire answered");
+
+  releaseAcquire();
+  await Promise.race([
+    cancelled,
+    new Promise((_resolve, reject) => setTimeout(() => reject(new Error("late ticket was not cancelled")), 1_000)),
+  ]);
+  const cancels = provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.cancel);
+  assert.ok(cancels.some((call) => (call.input as { ticket: string }).ticket === "tkt-release-late"));
+});
+
+test("mapped plugin spares are kept across upkeep and claimed by default acquire", async (t) => {
+  const provider = new FakePluginProvider({
+    describe: {
+      kinds: [
+        {
+          kind: "linux",
+          sizes: [{ name: "only", cpus: 4, memoryGiB: 8, diskGiB: 30 }],
+        },
+      ],
+    },
+  });
+  const { backend } = setup({ provider, scheduleUpkeep: false });
+  await backend.doctor();
+
+  const general = { ...generalConfig(emptyDocument()), spares: { linux: 1 } };
+  let hostSeq = 0;
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends: {
+      kinds: () => backend.kinds().map((kind) => ({ backend, kind })),
+      get: (id) => (id === backend.id ? backend : null),
+      active: () => [backend],
+      chosenKinds: (id) => (id === backend.id ? backend.kinds().map((kind) => kind.id) : []),
+    },
+    general: async () => general,
+    enrol: async (record) => {
+      await boxes.update(record, () => ({ enrol: { state: "enrolled", hostId: `host_${++hostSeq}`, error: null } }));
+    },
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  t.after(() => boxes.dispose());
+
+  await boxes.keepSpares();
+  const initialSpares = await boxes.list(SPARES);
+  assert.equal(initialSpares.length, 1);
+  const settledSpare = await boxes.settled(initialSpares[0]!);
+  assert.equal(settledSpare?.state, "ready");
+  assert.deepEqual(settledSpare?.size, { cores: 4, memoryMiB: 8192, diskGiB: 30, gpu: "none" });
+  const acquiresAfterSpare = provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.acquire).length;
+  assert.equal(acquiresAfterSpare, 1);
+
+  await boxes.keepSpares();
+  const sparesAfterUpkeep = await boxes.list(SPARES);
+  assert.equal(sparesAfterUpkeep.length, 1);
+  assert.equal(sparesAfterUpkeep[0]!.id, settledSpare!.id);
+  assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.acquire).length, 1);
+
+  const claimed = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux" });
+  assert.equal(claimed.id, settledSpare!.id);
+  assert.equal(claimed.guest?.ref, settledSpare!.guest?.ref);
+  assert.notEqual(claimed.timings.spare, undefined);
+});
+
+test("expired mapped plugin spare is not claimed after its lease ends before the next sweep", async (t) => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({
+    now: () => now,
+    describe: {
+      kinds: [
+        {
+          kind: "linux",
+          sizes: [{ name: "only", cpus: 4, memoryGiB: 8, diskGiB: 30 }],
+        },
+      ],
+    },
+  });
+  const { backend } = setup({ provider, now: () => now, scheduleUpkeep: false });
+  await backend.doctor();
+
+  const general = { ...generalConfig(emptyDocument()), spares: { linux: 1 } };
+  let hostSeq = 0;
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends: {
+      kinds: () => backend.kinds().map((kind) => ({ backend, kind })),
+      get: (id) => (id === backend.id ? backend : null),
+      active: () => [backend],
+      chosenKinds: (id) => (id === backend.id ? backend.kinds().map((kind) => kind.id) : []),
+    },
+    general: async () => general,
+    now: () => now,
+    enrol: async (record) => {
+      await boxes.update(record, () => ({ enrol: { state: "enrolled", hostId: `host_${++hostSeq}`, error: null } }));
+    },
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  t.after(() => boxes.dispose());
+
+  await boxes.keepSpares();
+  const initialSpare = (await boxes.list(SPARES))[0]!;
+  const settledSpare = await boxes.settled(initialSpare);
+  assert.equal(settledSpare?.state, "ready");
+  assert.ok(settledSpare?.guest?.ref);
+
+  provider.nextExtendRefusal = "lease cap reached";
+  const initialUntil = provider.machines.get(settledSpare!.guest!.ref)!.untilMs;
+  now = initialUntil - 5 * 60_000;
+  await boxes.sweep();
+  now = initialUntil - 4 * 60_000;
+  await boxes.sweep();
+  const endingSpare = await boxes.find(settledSpare!.id);
+  assert.equal(endingSpare?.state, "ready");
+  assert.equal(endingSpare?.guest?.endsAt, initialUntil);
+  assert.equal(endingSpare?.guest?.endsWhy, "refused");
+
+  now = initialUntil + 60_000;
+  assert.ok(provider.machines.has(settledSpare!.guest!.ref));
+  assert.deepEqual(await boxes.spareReadyByBackend(), {});
+
+  const acquired = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux" });
+  const settled = await boxes.settled(acquired);
+  assert.equal(settled?.state, "ready");
+  assert.notEqual(settled?.id, settledSpare!.id);
+  assert.notEqual(settled?.guest?.ref, settledSpare!.guest?.ref);
+  const ran = await boxes.run("thr_1", settled!.id, "true", { waitForEnrolment: false });
+  assert.equal(ran.result.exitCode, 0);
+});
+
+test("expired spare whose stored BoxRecord lacks endsAt is still excluded via backend guestDetails", async (t) => {
+  let now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({
+    now: () => now,
+    describe: {
+      kinds: [
+        {
+          kind: "linux",
+          sizes: [{ name: "only", cpus: 4, memoryGiB: 8, diskGiB: 30 }],
+        },
+      ],
+    },
+  });
+  const { backend } = setup({ provider, now: () => now, scheduleUpkeep: false });
+  await backend.doctor();
+
+  const general = { ...generalConfig(emptyDocument()), spares: { linux: 1 } };
+  let hostSeq = 0;
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    backends: {
+      kinds: () => backend.kinds().map((kind) => ({ backend, kind })),
+      get: (id) => (id === backend.id ? backend : null),
+      active: () => [backend],
+      chosenKinds: (id) => (id === backend.id ? backend.kinds().map((kind) => kind.id) : []),
+    },
+    general: async () => general,
+    now: () => now,
+    enrol: async (record) => {
+      await boxes.update(record, () => ({ enrol: { state: "enrolled", hostId: `host_${++hostSeq}`, error: null } }));
+    },
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  t.after(() => boxes.dispose());
+
+  await boxes.keepSpares();
+  const settledSpare = await boxes.settled((await boxes.list(SPARES))[0]!);
+  assert.equal(settledSpare?.state, "ready");
+  const initialUntil = provider.machines.get(settledSpare!.guest!.ref)!.untilMs;
+
+  provider.nextExtendRefusal = "lease cap reached";
+  now = initialUntil - 5 * 60_000;
+  await backend.maintain(undefined, new Set([settledSpare!.guest!.ref]));
+  assert.equal((await boxes.find(settledSpare!.id))?.guest?.endsAt, undefined);
+
+  now = initialUntil + 60_000;
+  assert.deepEqual(await boxes.spareReadyByBackend(), {});
+  const acquired = await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux" });
+  const settled = await boxes.settled(acquired);
+  assert.equal(settled?.state, "ready");
+  assert.notEqual(settled?.id, settledSpare!.id);
+  const ran = await boxes.run("thr_1", settled!.id, "true", { waitForEnrolment: false });
+  assert.equal(ran.result.exitCode, 0);
+});
+
+test("dispose during in-flight acquire RPC ends acquire at once, deletes record and cancels late ticket once", async () => {
+  const provider = new FakePluginProvider();
+  const storage = new MemoryStorage();
+  const backend = disposed(
+    new PluginBackend(
+      { pluginId: provider.pluginId, waitLimitSeconds: 90 },
+      testContext(storage, "inst1", { id: "plugin" }),
+      { rpc: provider.rpc, sshBinary: FAKE_SSH_BINARY, macHelper: FAKE_MAC_HELPER, pollIntervalMs: 5_000, scheduleUpkeep: false },
+    ),
+  );
+  await backend.doctor();
+
+  let markAcquireStarted!: () => void;
+  const acquireStarted = new Promise<void>((resolve) => void (markAcquireStarted = resolve));
+  let releaseAcquire!: () => void;
+  const acquireGate = new Promise<void>((resolve) => void (releaseAcquire = resolve));
+  let markCancelled!: () => void;
+  const cancelled = new Promise<void>((resolve) => void (markCancelled = resolve));
+  let requestId = "";
+
+  provider.overrides.set(PLUGIN_RPC_METHODS.acquire, async (input) => {
+    requestId = (input as { requestId: string }).requestId;
+    markAcquireStarted();
+    await acquireGate;
+    return { ticket: "tkt-dispose-acquire" };
+  });
+  provider.overrides.set(PLUGIN_RPC_METHODS.cancel, (input) => {
+    if ((input as { ticket: string }).ticket === "tkt-dispose-acquire") markCancelled();
+    return {};
+  });
+
+  const outcome = backend.acquire(box("disp-acq"), null, acquireHooks().hooks, new AbortController().signal).then(
+    () => new Error("acquire unexpectedly succeeded"),
+    (error: unknown) => error,
+  );
+  await acquireStarted;
+  await backend.dispose();
+
+  const thrown = await Promise.race([
+    outcome,
+    new Promise<Error>((resolve) => setTimeout(() => resolve(new Error("acquire hung after dispose")), 2_000)),
+  ]);
+  assert.ok(thrown instanceof Error);
+  assert.match(thrown.message, /reloaded or stopped while acquiring/);
+  assert.doesNotMatch(thrown.message, /queue|wait limit/i);
+  assert.equal(await storage.get(`record:${requestId}`), undefined);
+
+  releaseAcquire();
+  await Promise.race([
+    cancelled,
+    new Promise((_resolve, reject) => setTimeout(() => reject(new Error("late ticket was not cancelled after dispose")), 1_000)),
+  ]);
+  const cancels = provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.cancel && (call.input as { ticket: string }).ticket === "tkt-dispose-acquire");
+  assert.equal(cancels.length, 1);
+});
+
+test("dispose during in-flight poll RPC ends acquire at once, cancels ticket once and releases late ready machine", async () => {
+  const now = Date.parse("2030-01-01T00:00:00Z");
+  const provider = new FakePluginProvider({ now: () => now, waitPolls: 0 });
+  const storage = new MemoryStorage();
+  const backend = disposed(
+    new PluginBackend(
+      { pluginId: provider.pluginId, waitLimitSeconds: 90 },
+      testContext(storage, "inst1", { id: "plugin" }),
+      { rpc: provider.rpc, sshBinary: FAKE_SSH_BINARY, macHelper: FAKE_MAC_HELPER, now: () => now, pollIntervalMs: 5_000, scheduleUpkeep: false },
+    ),
+  );
+  await backend.doctor();
+
+  let markPollStarted!: () => void;
+  const pollStarted = new Promise<void>((resolve) => void (markPollStarted = resolve));
+  let releasePoll!: () => void;
+  const pollGate = new Promise<void>((resolve) => void (releasePoll = resolve));
+  let markReleased!: () => void;
+  const released = new Promise<void>((resolve) => void (markReleased = resolve));
+  let capturedTicket = "";
+  let capturedRequestId = "";
+
+  const defaultCall = provider.rpc.call;
+  provider.overrides.set(PLUGIN_RPC_METHODS.acquire, async (input) => {
+    capturedRequestId = (input as { requestId: string }).requestId;
+    provider.overrides.delete(PLUGIN_RPC_METHODS.acquire);
+    const out = (await defaultCall(provider.pluginId, PLUGIN_RPC_METHODS.acquire, input)) as { ticket: string };
+    capturedTicket = out.ticket;
+    return out;
+  });
+  provider.overrides.set(PLUGIN_RPC_METHODS.poll, async () => {
+    markPollStarted();
+    await pollGate;
+    return {
+      state: "ready",
+      machine: {
+        ref: "late-ready-vm",
+        name: "late-ready-vm",
+        until: new Date(now + 60 * 60_000).toISOString(),
+        ssh: { host: "192.0.2.99", port: 22, user: "box", hostKeys: [FAKE_HOST_KEY] },
+      },
+    };
+  });
+  provider.overrides.set(PLUGIN_RPC_METHODS.release, (input) => {
+    if ((input as { ref: string }).ref === "late-ready-vm") markReleased();
+    return {};
+  });
+
+  const outcome = backend.acquire(box("disp-poll"), null, acquireHooks().hooks, new AbortController().signal).then(
+    () => new Error("acquire unexpectedly succeeded"),
+    (error: unknown) => error,
+  );
+  await pollStarted;
+  await backend.dispose();
+
+  const thrown = await Promise.race([
+    outcome,
+    new Promise<Error>((resolve) => setTimeout(() => resolve(new Error("acquire hung after dispose")), 2_000)),
+  ]);
+  assert.ok(thrown instanceof Error);
+  assert.match(thrown.message, /reloaded or stopped while acquiring/);
+  assert.doesNotMatch(thrown.message, /queue|wait limit/i);
+  assert.equal(await storage.get(`record:${capturedRequestId}`), undefined);
+  const cancels = provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.cancel && (call.input as { ticket: string }).ticket === capturedTicket);
+  assert.equal(cancels.length, 1);
+
+  releasePoll();
+  await Promise.race([
+    released,
+    new Promise((_resolve, reject) => setTimeout(() => reject(new Error("late ready machine was not released after dispose")), 1_000)),
+  ]);
+  assert.equal(
+    provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.release && (call.input as { ref: string }).ref === "late-ready-vm").length,
+    1,
+  );
+});
+
+test("dispose during sleep between polls ends acquire at once, cancels ticket once and leaves no record", async () => {
+  const provider = new FakePluginProvider({ waitPolls: 20 });
+  const storage = new MemoryStorage();
+  const backend = disposed(
+    new PluginBackend(
+      { pluginId: provider.pluginId, waitLimitSeconds: 90 },
+      testContext(storage, "inst1", { id: "plugin" }),
+      { rpc: provider.rpc, sshBinary: FAKE_SSH_BINARY, macHelper: FAKE_MAC_HELPER, pollIntervalMs: 30_000, scheduleUpkeep: false },
+    ),
+  );
+  await backend.doctor();
+
+  let markWaiting!: () => void;
+  const waitingReached = new Promise<void>((resolve) => void (markWaiting = resolve));
+  const hooks = acquireHooks();
+  const baseWaiting = hooks.hooks.waiting!;
+  hooks.hooks.waiting = async (words, agentWords) => {
+    await baseWaiting(words, agentWords);
+    if (words) markWaiting();
+  };
+
+  const outcome = backend.acquire(box("disp-sleep"), null, hooks.hooks, new AbortController().signal).then(
+    () => new Error("acquire unexpectedly succeeded"),
+    (error: unknown) => error,
+  );
+  await waitingReached;
+  const acquireCall = provider.calls.find((call) => call.method === PLUGIN_RPC_METHODS.acquire)!;
+  const requestId = (acquireCall.input as { requestId: string }).requestId;
+  await backend.dispose();
+
+  const thrown = await Promise.race([
+    outcome,
+    new Promise<Error>((resolve) => setTimeout(() => resolve(new Error("acquire hung during poll sleep after dispose")), 2_000)),
+  ]);
+  assert.ok(thrown instanceof Error);
+  assert.match(thrown.message, /reloaded or stopped while acquiring/);
+  assert.doesNotMatch(thrown.message, /queue|wait limit/i);
+  assert.equal(await storage.get(`record:${requestId}`), undefined);
+  assert.equal(provider.calls.filter((call) => call.method === PLUGIN_RPC_METHODS.cancel).length, 1);
+});
+
+test("gone box whose lease ended reports the lease reason in box_run and box events while a vanished box keeps deleted-outside wording", async (t) => {
+  let now = Date.parse("2030-01-01T00:54:00Z");
+  const provider = new FakePluginProvider({ now: () => now });
+  const storage = new MemoryStorage();
+  const { backend } = setup({ provider, storage, now: () => now, scheduleUpkeep: false });
+  await backend.doctor();
+
+  const recorded: BoxEvent[] = [];
+  const events: BoxLog = {
+    record: (event) => void recorded.push(event),
+    latest: (boxId, kinds) => [...recorded].reverse().find((event) => event.box === boxId && kinds.includes(event.kind)) ?? null,
+  };
+  const boxes = new Boxes({
+    kv: new MemoryStorage(),
+    events,
+    backends: {
+      kinds: () => backend.kinds().map((kind) => ({ backend, kind })),
+      get: (id) => (id === backend.id ? backend : null),
+      active: () => [backend],
+      chosenKinds: (id) => (id === backend.id ? backend.kinds().map((kind) => kind.id) : []),
+    },
+    general: async () => generalConfig(emptyDocument()),
+    now: () => now,
+    thread: async () => ({ state: "live", said: "live" }),
+    notify: () => {},
+    logError: () => {},
+  });
+  t.after(() => boxes.dispose());
+
+  const leased = await boxes.settled(await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux" }));
+  assert.equal(leased?.state, "ready");
+  const initialUntil = provider.machines.get(leased!.guest!.ref)!.untilMs;
+  provider.nextExtendRefusal = "lease cap reached";
+  now = initialUntil - 5 * 60_000;
+  await backend.maintain(undefined, new Set([leased!.guest!.ref]));
+  now = initialUntil + 60_000;
+  const endedBox = await boxes.refresh("thr_1", leased!.id);
+  assert.equal(endedBox.state, "gone");
+
+  const runError = await boxes.run("thr_1", leased!.id, "true", { waitForEnrolment: false }).catch((error: unknown) => error);
+  assert.ok(runError instanceof BoxError && runError.code === "not_ready");
+  assert.match(runError.message, new RegExp(`The lease for ${leased!.name} ended at 01:54 UTC\\.`));
+  assert.doesNotMatch(runError.message, /no longer exists at its provider/);
+  const agentRunError = describeErrorForAgent(runError, "Running a command");
+  assert.match(agentRunError, new RegExp(`The lease for ${leased!.name} ended at 01:54 UTC\\. box_release removes it\\.`));
+  assert.doesNotMatch(agentRunError, /no longer exists at its provider/);
+
+  const endedEvent = recorded.find((event) => event.box === leased!.id && event.kind === "gone");
+  assert.ok(endedEvent);
+  assert.match(eventLine(endedEvent), new RegExp(`The lease for ${leased!.name} ended at 01:54 UTC\\.$`));
+  assert.doesNotMatch(eventLine(endedEvent), /Deleted outside BB Box/);
+  assert.match(eventLine(eventForAgent(endedEvent)), new RegExp(`The lease for ${leased!.name} ended at 01:54 UTC\\.$`));
+
+  const vanished = await boxes.settled(await boxes.acquire({ threadId: "thr_1", projectId: null, kind: "linux" }));
+  assert.equal(vanished?.state, "ready");
+  provider.machines.delete(vanished!.guest!.ref);
+  const vanishedBox = await boxes.refresh("thr_1", vanished!.id);
+  assert.equal(vanishedBox.state, "gone");
+
+  const vanishedRunError = await boxes.run("thr_1", vanished!.id, "true", { waitForEnrolment: false }).catch((error: unknown) => error);
+  assert.ok(vanishedRunError instanceof BoxError && vanishedRunError.code === "not_ready");
+  assert.match(vanishedRunError.message, new RegExp(`Box ${vanished!.name} no longer exists at its provider\\.`));
+
+  const vanishedEvent = recorded.find((event) => event.box === vanished!.id && event.kind === "gone");
+  assert.ok(vanishedEvent);
+  assert.match(eventLine(vanishedEvent), /UTC: Deleted outside BB Box\.$/);
 });

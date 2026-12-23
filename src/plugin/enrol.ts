@@ -47,7 +47,39 @@ import { abortable } from "../core/abortable.ts";
 import { LINUX_LEAST_MEMORY_GIB, formatMiB } from "../core/sizes.ts";
 import { readIdentityResets, resetThatRemoved, type IdentityReset } from "../core/identity.ts";
 import { JOIN_TRIES, backendVerdict, dueToJoin, failedBeforeTries, gaveUpWords, joinProblem, nextTry, plainJoinFailure, tryWords, waitWords, waitingToJoin } from "../core/join-tries.ts";
+import { needsSignIn } from "./setup-offer.ts";
 import { PRODUCT } from "../brand.ts";
+
+export interface EnrolmentRoutes {
+  readonly bbAccount: boolean;
+  readonly machineAccessUrl: boolean;
+  readonly tailnet: boolean;
+}
+
+function joinNames(items: readonly string[]): string {
+  if (items.length <= 1) return items[0] ?? "";
+  if (items.length === 2) return `${items[0]} and ${items[1]}`;
+  return `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+}
+
+export function enrolRouteFailureForPerson(described: string): string {
+  const base = described.trim().replace(/\.?$/, ".");
+  return `${base} A box can enrol through a bb account, a machine access URL, or ${PRODUCT}'s tailnet.`;
+}
+
+export function enrolRouteFailureForAgent(routes: EnrolmentRoutes): string {
+  const has: string[] = [];
+  const lacks: string[] = [];
+  if (routes.bbAccount) has.push("a bb account");
+  else lacks.push("bb account");
+  if (routes.machineAccessUrl) has.push("a machine access URL");
+  else lacks.push("machine access URL");
+  if (routes.tailnet) has.push(`${PRODUCT}'s tailnet`);
+  else lacks.push(`${PRODUCT} tailnet`);
+  if (!has.length) return `This BB has no bb account, no machine access URL and no ${PRODUCT} tailnet.`;
+  if (!lacks.length) return `This BB has ${joinNames(has)}.`;
+  return `This BB has ${joinNames(has)}, and no ${lacks.join(" or ")}.`;
+}
 
 interface TryOutcome {
   resetFound: { readonly machine: string; readonly reset: IdentityReset } | null;
@@ -226,6 +258,7 @@ export interface EnrolmentDeps {
   log?(message: string): void;
   /** BB's server URL, to tell whether a box's pre-installed app is the server's build (#701). */
   bbUrl?(): string | null;
+  enrolmentRoutes?(): Promise<EnrolmentRoutes>;
   /** How long an enrolment may take before bb-box gives up on it. */
   readonly timeoutMs?: number;
   /** How often to ask BB about the machine, until bootstrap returns. */
@@ -280,7 +313,9 @@ function lowMemory(box: BoxRecord): string {
 
 /** A box's enrolment once its machine is gone: off, unless it failed to join, which keeps its reason. */
 function gone(enrol: BoxRecord["enrol"]): BoxRecord["enrol"] {
-  return enrol.state === "failed" ? { state: "failed", hostId: null, error: enrol.error } : { state: "off", hostId: null, error: null };
+  return enrol.state === "failed"
+    ? { state: "failed", hostId: null, error: enrol.error, ...(enrol.agentError !== undefined ? { agentError: enrol.agentError } : {}) }
+    : { state: "off", hostId: null, error: null };
 }
 
 function sh(value: string): string {
@@ -507,6 +542,16 @@ export class Enrolment {
     return AbortSignal.any([signal, this.#stopping.signal]);
   }
 
+  async #enrolFailure(raw: string): Promise<{ readonly error: string; readonly agentError?: string }> {
+    const message = plainJoinFailure(raw);
+    if (!needsSignIn(message)) return { error: message };
+    const routes = (await this.#deps.enrolmentRoutes?.().catch(() => null)) ?? { bbAccount: false, machineAccessUrl: false, tailnet: false };
+    return {
+      error: enrolRouteFailureForPerson(message),
+      agentError: enrolRouteFailureForAgent(routes),
+    };
+  }
+
   /** The machine provider BB calls to create and remove a box's machine. */
   provider(): PluginMachineProviderDeclaration<z.ZodObject<{ boxId: z.ZodString }>> {
     const boxes = this.#deps.boxes;
@@ -540,11 +585,13 @@ export class Enrolment {
         } catch (error) {
           if (this.#isStopping(error) || signal.aborted) return { status: "failed", message: `${PRODUCT} stopped while it installed BB in box ${box.name}; its next run installs it again.` };
           const described = describeError(error, `Enrolling box ${box.name}`);
-          const message = plainJoinFailure(described);
-          if (message !== described) this.#deps.log?.(described);
+          const failure = await this.#enrolFailure(described);
+          if (failure.error !== described) this.#deps.log?.(described);
           // Kept on the box, so its row says why: BB removes the machine next, and that removal must not leave the box looking fine.
-          await boxes.update(box, (current) => ({ enrol: { state: "failed", hostId: current.enrol.hostId, error: message } })).catch(() => null);
-          return { status: "failed", message };
+          await boxes
+            .update(box, (current) => ({ enrol: { state: "failed", hostId: current.enrol.hostId, error: failure.error, ...(failure.agentError !== undefined ? { agentError: failure.agentError } : {}) } }))
+            .catch(() => null);
+          return { status: "failed", message: failure.error };
         }
       },
       // The box is bb-box's, and outlives its machine: removing the machine leaves the box running.
@@ -772,9 +819,19 @@ export class Enrolment {
       // A Windows box's manual machine is bb-box's to remove: none may stay in BB's list (#539).
       const manual = box.capabilities.os === "windows" ? (await this.#deps.boxes.find(box.id))?.enrol.hostId : null;
       if (manual) await this.#remove(manual).catch((removal) => this.#deps.logError("enrol", removal));
+      const failure = await this.#enrolFailure(describeError(error, "Enrolling the box"));
       await this.#deps.boxes
         .update(box, (current) => ({
-          enrol: { ...current.enrol, ...(manual ? { hostId: null } : {}), state: "failed", error: current.enrol.state === "failed" && current.enrol.error ? current.enrol.error : plainJoinFailure(describeError(error, "Enrolling the box")) },
+          enrol:
+            current.enrol.state === "failed" && current.enrol.error
+              ? { ...current.enrol, ...(manual ? { hostId: null } : {}) }
+              : {
+                  ...current.enrol,
+                  ...(manual ? { hostId: null } : {}),
+                  state: "failed",
+                  error: failure.error,
+                  ...(failure.agentError !== undefined ? { agentError: failure.agentError } : {}),
+                },
         }))
         .catch(() => null);
     } finally {
@@ -863,8 +920,10 @@ export class Enrolment {
         return "start over";
       }
       if (phase === "destroyed" || phase === "removing") {
-        const reason = plainJoinFailure(host.lifecycle.message ?? "BB removed the machine before it connected.");
-        await this.#deps.boxes.update(box, () => ({ enrol: { state: "failed", hostId: null, error: reason } }));
+        const failure = await this.#enrolFailure(host.lifecycle.message ?? "BB removed the machine before it connected.");
+        await this.#deps.boxes.update(box, () => ({
+          enrol: { state: "failed", hostId: null, error: failure.error, ...(failure.agentError !== undefined ? { agentError: failure.agentError } : {}) },
+        }));
         return;
       }
       if (this.#now() > deadline) {
@@ -938,7 +997,11 @@ export class Enrolment {
         const current = await this.#deps.boxes.find(box.id);
         if (!current || current.state !== "ready" || current.enrol.hostId !== box.enrol.hostId) return;
         const { result } = await this.#deps.boxes.run(box.threadId, box.id, script, { timeoutMs: ACCESS_CHECK_TIMEOUT_MS, waitForEnrolment: false });
-        if (result.exitCode === ACCESS_CHECK_EXITS.found || result.exitCode === ACCESS_CHECK_EXITS.noDaemon) return;
+        if (result.exitCode === ACCESS_CHECK_EXITS.found) return;
+        if (result.exitCode === ACCESS_CHECK_EXITS.noDaemon) {
+          this.#deps.log?.(`${PRODUCT} found no BB daemon in box ${box.name} after ${since}, so its commands do not have the thread's variables.`);
+          return;
+        }
         if (result.exitCode !== ACCESS_CHECK_EXITS.waiting) {
           throw new Error(`Looking for the thread's variables in box ${box.name} exited with ${result.exitCode ?? "no code"}: ${result.stderr.trim()}`);
         }
@@ -1092,6 +1155,7 @@ export class Enrolment {
         current.enrol.hostId !== hostId ? {} : { enrol: { ...current.enrol, state: "enrolled", error: null } },
       );
       if (reconnected?.enrol.hostId !== hostId || stop?.aborted) return;
+      await this.#deps.boxes.refreshEnvFile(reconnected, signal, { skipHolder: true }).catch((error) => this.#deps.logError("update the env file", error));
       const connected = await this.#connected(reconnected, hostId, stop);
       if (connected !== null && !stop?.aborted) await this.#variables(reconnected, "the machine connected again", connected);
       if (reconnected.capabilities.os === "windows" && !stop?.aborted) void this.#hideConsoles(reconnected);

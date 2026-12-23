@@ -278,9 +278,10 @@ person at the Mac or on Screen Sharing:
 2. Select the (i) beside Remote Login, and turn on Allow full disk access
    for remote users. Without it, the reset cannot remove the folders macOS
    protects in a box user's home, such as `~/Library/Mail`.
-3. Turn on CuaDriver under Accessibility and under Screen Recording, in
-   Privacy and Security.
-4. Under Accessibility, also add and turn on `/usr/bin/osascript` and
+3. Turn on CuaDriver under Accessibility (Device Control and Data Access
+   on macOS 27) and under Screen Recording, in Privacy and Security.
+4. Under Accessibility (Device Control and Data Access on macOS 27), also
+   add and turn on `/usr/bin/osascript` and
    `/usr/libexec/sshd-keygen-wrapper`. Screen Sharing ignores a viewer that
    is not Apple's, so a person's keys and pointer in the desktop's viewer go
    to a helper that `osascript` runs in the box user's session over SSH
@@ -524,6 +525,9 @@ box sizes, the doctor checks that:
 - the helper has Full Disk Access
 - Xcode, if the Mac has it, has an iOS runtime
 - Screen Sharing is on, for `macos-desktop`
+- the system privacy database holds the Accessibility and Screen Recording
+  grants that computer use and a viewer's input need, matching the installed
+  programs' own code requirements, for `macos-desktop`
 - Cua Driver has Accessibility and Screen Recording, for `macos-desktop`
 - a viewer's input reaches the desktop, for `macos-desktop`: a one-point
   pointer move posted the helper's way, in the box user's session, moves
@@ -531,7 +535,12 @@ box sizes, the doctor checks that:
 
 A Mac with FileVault on, without Full Disk Access, or without its box user
 at the console is out of service, and the doctor says why. A Mac without
-Screen Sharing lends `macos` only. Only the doctor asks Cua Driver for its
+Screen Sharing, or missing a required privacy grant in its system database,
+lends `macos` only until it is back. With SIP off, each reset restores
+system privacy rows a box deleted or changed, keeps any missing required
+grant a person repaired during the box, and restarts Cua Driver when rows
+were put back. With SIP on, the helper writes nothing and only reports what
+is missing. Only the doctor asks Cua Driver for its
 grants, as that takes a moment. Lending a box does not.
 
 The doctor also warns when only some of the Macs that serve a kind have
@@ -754,6 +763,31 @@ sudo /usr/local/libexec/bb-box/machine reset
 The command waits while the next box user signs in. If the helper restarts
 macOS's user space or the Mac, which ends your SSH session, run it again
 once SSH answers. A Mac takes no `machine` argument.
+
+If the reset stopped because a box left privacy grants while System Integrity
+Protection is on, turn System Integrity Protection off in recovery, then run
+`machine reset` so the helper removes the box's grants and puts the Mac's own
+grants back.
+
+If you want to keep System Integrity Protection on, or if the reset stopped
+because TCC's database columns are not known, clear the leftover grants in
+this order while the Mac stays out of service:
+
+1. Clear each affected service with `tccutil reset <service>` (for example
+   `tccutil reset Accessibility` or `tccutil reset ScreenCapture`). That
+   clears the Mac's own grants of that kind too.
+2. Turn the Mac's own grants on again in System Settings, Privacy and
+   Security before the reset: under Accessibility (Device Control and Data
+   Access on macOS 27), CuaDriver (or add `/Applications/CuaDriver.app` with
+   `+` if it is not listed), `/usr/bin/osascript` and
+   `/usr/libexec/sshd-keygen-wrapper` (add each path with `+` even if its
+   switch is already on); under Screen Recording, CuaDriver and, with SIP
+   off, `/usr/libexec/sshd-keygen-wrapper`.
+3. Check that those grants are on. With unknown columns, the helper cannot
+   check them, so once the reset passes BB Box lends the Mac for
+   `macos-desktop` at once. If an administrator signed in at the desktop to
+   turn them on, sign out before the reset.
+4. Reset the Mac last with `sudo /usr/local/libexec/bb-box/machine reset`.
 
 ## How the pool behaves
 

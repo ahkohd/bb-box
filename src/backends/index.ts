@@ -569,6 +569,22 @@ export class Backends {
     return offered;
   }
 
+  async refreshAvailability(signal?: AbortSignal): Promise<void> {
+    const document = this.#document;
+    if (!document) return;
+    const asked = [...this.#entries.values()].filter((entry) => {
+      const config = this.#config(entry.id);
+      return config?.enabled && entry.backend.refreshAvailability;
+    });
+    await Promise.all(
+      asked.map((entry) =>
+        entry.backend.refreshAvailability!(signal).catch((error: unknown) => {
+          this.#logError(`refresh availability ${entry.id}`, error);
+        }),
+      ),
+    );
+  }
+
   async withheld(kind: string, signal?: AbortSignal): Promise<WithheldOffer[]> {
     const document = this.#document;
     if (!document || !kindOn(document, kind)) return [];

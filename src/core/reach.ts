@@ -22,6 +22,7 @@ export interface ReachDeps {
   readonly attempt: (box: BoxRecord, signal: AbortSignal) => Promise<string | null>;
   readonly checkable: (box: BoxRecord) => boolean;
   readonly rejoining?: (box: BoxRecord) => Promise<void> | null;
+  readonly recovered?: (box: BoxRecord, signal: AbortSignal) => Promise<void> | void;
   readonly changed: (box: BoxRecord) => void;
   readonly log: (message: string) => void;
   readonly now?: () => number;
@@ -190,7 +191,13 @@ export class ReachCheck {
       const error = await this.#try(box);
       if (this.#unanswered.get(boxId) !== known || this.#disposed) return;
       if (error === null) {
-        this.#lastAnswered.set(boxId, this.#now());
+        this.#lastAnswered.set(box.id, this.#now());
+        if (this.#deps.recovered) {
+          try {
+            await this.#deps.recovered(box, AbortSignal.timeout(REACH_ATTEMPT_MS));
+          } catch {}
+        }
+        if (this.#unanswered.get(boxId) !== known || this.#disposed) return;
         this.#cleared(boxId, known, `it answered check ${known.attempts}`, box);
         return;
       }

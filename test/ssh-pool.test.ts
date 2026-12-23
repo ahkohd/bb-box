@@ -8,9 +8,12 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { adviceIn, factsOnly } from "../src/core/advice.ts";
+import { agentMessageOf } from "../src/backends/types.ts";
 import { overlapChecks } from "../src/backends/index.ts";
 import { SshPoolBackend, type SshPoolBackendOptions } from "../src/backends/ssh-pool/backend.ts";
 import { hostKeysFor, parseSshPoolSettings, parseTarget, type SshPoolConfig } from "../src/backends/ssh-pool/config.ts";
+import { outOfServiceFact, parseStatus } from "../src/backends/ssh-pool/protocol.ts";
 import { CUA_VERSION, TartBackend } from "../src/backends/tart/backend.ts";
 import { BackendError, type AcquireHooks, type Backend, type BackendStorage, type BoxIdentity, type MachineSize, type Capacity, type Guest } from "../src/backends/types.ts";
 import { conformance, identity, recordingHooks, releaseHooks, sizeOf } from "./conformance/suite.ts";
@@ -1045,22 +1048,22 @@ describe("An SSH host pool of Macs (047)", () => {
     const check = (id: string) => doctor.checks.find((other) => other.id === id);
     const status = (name: string) => doctor.checks.filter((other) => other.id.startsWith(`machine.${name}.`)).map((other) => `${other.id.split(".")[2]} ${other.status}`);
     assert.equal(doctor.ok, false);
-    assert.deepEqual(status("good"), ["ssh ok", "helper ok", "arch ok", "tools ok", "filevault ok", "signin ok", "fulldisk ok", "homes ok", "sip ok", "xcode ok", "screensharing ok", "grants ok", "input ok", "state ok", "sizes ok", "snapshots ok"]);
+    assert.deepEqual(status("good"), ["ssh ok", "helper ok", "arch ok", "tools ok", "filevault ok", "signin ok", "fulldisk ok", "homes ok", "sip ok", "xcode ok", "screensharing ok", "privacy ok", "grants ok", "input ok", "state ok", "sizes ok", "snapshots ok"]);
     assert.equal(check("machine.good.arch")?.detail, "macOS 26.0 on arm64.");
     assert.equal(check("machine.good.sizes")?.detail, "good holds macos and macos-desktop boxes at the default sizes.");
     assert.equal(check("machine.good.tools")?.detail, "Everything the helper, enrolment and the thread's GitHub access need, with Node.js 24.21.0.");
-    assert.deepEqual(status("bad"), ["ssh ok", "helper ok", "arch ok", "tools ok", "filevault fail", "signin fail", "fulldisk fail", "homes warn", "sip ok", "xcode ok", "screensharing fail", "grants fail", "input fail", "state warn", "sizes ok", "snapshots ok"]);
+    assert.deepEqual(status("bad"), ["ssh ok", "helper ok", "arch ok", "tools ok", "filevault fail", "signin fail", "fulldisk fail", "homes warn", "sip ok", "xcode ok", "screensharing fail", "privacy ok", "grants fail", "input fail", "state warn", "sizes ok", "snapshots ok"]);
     // People's homes box users can enter, with the fix (047).
     assert.match(check("machine.bad.homes")!.detail, /^Box users can enter the homes of person, other, which macOS makes readable to the staff group they are in/);
     assert.equal(check("machine.bad.homes")?.fix, "On bad, as an administrator: sudo chmod 700 /Users/person /Users/other");
     // SIP's state, either way ok, saying what it gives (058).
-    assert.match(check("machine.good.sip")!.detail, /^On\. Cua Driver has its grants/);
+    assert.equal(check("machine.good.sip")?.detail, "On. A program a box runs needs a person to grant it macOS permissions, in the desktop's viewer.");
     assert.match(check("machine.away.sip")!.detail, /^Off, so BB Box grants box users' programs the macOS permissions they ask for/);
     assert.match(check("machine.bad.signin")!.detail, /^Box user bbx-0 is at the console, but the automatic login is off/);
     assert.match(check("machine.bad.fulldisk")!.fix!, /^On bad: In System Settings, General, Sharing, select the \(i\) beside Remote Login/);
     assert.equal(check("machine.bad.grants")?.detail, "Cua Driver lacks Screen Recording, so computer use cannot see the desktop.");
     assert.equal(check("machine.bad.input")?.detail, "A pointer move posted in the box user's session did not move the pointer, so a person cannot type or click in the desktop's viewer.");
-    assert.match(check("machine.bad.input")!.fix!, /^On bad, turn on osascript and sshd-keygen-wrapper under Accessibility/);
+    assert.match(check("machine.bad.input")!.fix!, /^On bad, turn on osascript and sshd-keygen-wrapper under Accessibility \(Device Control and Data Access on macOS 27\), in System Settings, Privacy and Security/);
     assert.match(check("machine.bad.state")!.detail, /^Out of service: FileVault is on/);
     assert.deepEqual(status("away").filter((line) => /signin|grants|input/.test(line)), ["signin fail", "grants warn", "input warn"]);
     assert.equal(check("machine.away.signin")?.detail, "Box user bbx-0 is not signed in at the console.");
@@ -1201,5 +1204,224 @@ describe("An SSH host pool of Macs (047)", () => {
     );
     assert.deepEqual(overlapChecks([pool("other 192.0.2.30 macos").backend, tart]), []);
     assert.deepEqual(overlapChecks([pool(`mini ${FAKE_MAC} macos via=jump@192.0.2.9`).backend, tart]), [], "a Mac through a jump host is on another network");
+  });
+
+  it("holds a Mac with missing privacy grants back from macos-desktop, keeps lending macos, reports them in guestIssues and doctor, and lends macos-desktop again once restored (141)", async () => {
+    const flagged = "192.0.2.101";
+    const unknownSchema = "192.0.2.102";
+    const unreadable = "192.0.2.103";
+    const noSqlite = "192.0.2.104";
+    const older = "192.0.2.105";
+    const unreadableReq = "192.0.2.106";
+    for (const host of [flagged, unknownSchema, unreadable, noSqlite, older, unreadableReq]) cuaSocket(host);
+    mac(flagged, { "sip-off": "", "tcc-grants": "missing:accessibility:com.trycua.driver,accessibility:/usr/bin/osascript,screen-recording:/usr/libexec/sshd-keygen-wrapper" });
+    mac(unknownSchema, { "tcc-grants": "unknown:unknown-schema" });
+    mac(unreadable, { "tcc-grants": "unknown:unreadable" });
+    mac(noSqlite, { "tcc-grants": "unknown:no-sqlite3" });
+    mac(older, { "no-tcc-grants": "" });
+    mac(unreadableReq, { "tcc-grants": "unknown:unreadable-requirement" });
+
+    const { backend } = pool(`flagged ${flagged} macos,macos-desktop`);
+    const capacity = await backend.capacity("macos-desktop", sizeOf("macos-desktop"), []);
+    assert.equal(capacity.ok, false);
+    assert.match(capacity.message!, /flagged: Missing macOS privacy grants: Accessibility for Cua Driver and \/usr\/bin\/osascript; Screen Recording for \/usr\/libexec\/sshd-keygen-wrapper\./);
+    assert.match(factsOnly(capacity.message!), /Accessibility for Cua Driver and \/usr\/bin\/osascript; Screen Recording for \/usr\/libexec\/sshd-keygen-wrapper/);
+
+    const m = await member(backend, "flagged");
+    assert.equal(m.state, "free");
+
+    const { guest } = await acquire(backend, "macos");
+    assert.equal(guest.ref, "flagged");
+    const issues = backend.guestIssues!(guest);
+    assert.deepEqual(issues, [
+      {
+        severity: "warning",
+        label: "Privacy grants",
+        message: "Missing macOS privacy grants on flagged: Accessibility for Cua Driver and /usr/bin/osascript; Screen Recording for /usr/libexec/sshd-keygen-wrapper. bb box doctor gives the steps to turn them on.",
+      },
+    ]);
+    assert.deepEqual(adviceIn(issues[0]!.message), []);
+    await backend.release(guest, releaseHooks().hooks);
+
+    const flaggedDoctor = await backend.doctor();
+    const flaggedPrivacy = flaggedDoctor.checks.find((check) => check.id === "machine.flagged.privacy");
+    assert.equal(flaggedPrivacy?.status, "fail");
+    assert.match(flaggedPrivacy!.detail, /Accessibility for Cua Driver and \/usr\/bin\/osascript; Screen Recording for \/usr\/libexec\/sshd-keygen-wrapper/);
+    assert.match(flaggedPrivacy!.fix!, /System Settings, Privacy and Security/);
+    assert.match(flaggedPrivacy!.fix!, /under Accessibility \(Device Control and Data Access on macOS 27\), turn on CuaDriver \(or add \/Applications\/CuaDriver\.app with \+ if it is not listed\) and add and turn on \/usr\/bin\/osascript \(select \+, press Command-Shift-G and enter the path, even if its switch is already on\)/);
+    assert.match(flaggedPrivacy!.fix!, /setup-mac\.sh with sudo again, which writes it while SIP is off/);
+    assert.match(flaggedDoctor.checks.find((check) => check.id === "machine.flagged.state")!.detail, /Not lent for macos-desktop: missing macOS privacy grants:/);
+
+    clearFlag(flagged, "sip-off");
+    setFlag(flagged, "tcc-grants", "missing:accessibility:/usr/libexec/sshd-keygen-wrapper,screen-recording:com.trycua.driver");
+    const sipOnFix = (await backend.doctor()).checks.find((check) => check.id === "machine.flagged.privacy")?.fix ?? "";
+    assert.match(sipOnFix, /under Accessibility \(Device Control and Data Access on macOS 27\), add and turn on \/usr\/libexec\/sshd-keygen-wrapper \(select \+, press Command-Shift-G and enter the path, even if its switch is already on\)/);
+    assert.match(sipOnFix, /under Screen Recording, turn on CuaDriver \(or add \/Applications\/CuaDriver\.app with \+ if it is not listed\)/);
+    assert.doesNotMatch(sipOnFix, /SIP is off/);
+
+    setFlag(flagged, "tcc-grants", "ok");
+    const restored = await acquire(backend, "macos-desktop");
+    assert.equal(restored.guest.ref, "flagged");
+    assert.deepEqual(backend.guestIssues!(restored.guest), []);
+    await backend.release(restored.guest, releaseHooks().hooks);
+
+    const others = pool(
+      `schema ${unknownSchema} macos,macos-desktop\nunread ${unreadable} macos,macos-desktop\nnosql ${noSqlite} macos,macos-desktop\nunreq ${unreadableReq} macos,macos-desktop\nold ${older} macos,macos-desktop`,
+    ).backend;
+    for (const expectedRef of ["schema", "unread", "nosql", "unreq", "old"]) {
+      const box = await acquire(others, "macos-desktop");
+      assert.equal(box.guest.ref, expectedRef);
+      await others.release(box.guest, releaseHooks().hooks);
+    }
+    const othersDoctor = await others.doctor();
+    const privacyOf = (name: string) => othersDoctor.checks.find((check) => check.id === `machine.${name}.privacy`);
+    assert.equal(privacyOf("schema")?.status, "warn");
+    assert.match(privacyOf("schema")!.detail, /columns are not ones this BB Box knows\. The Mac stays in use\./);
+    assert.equal(privacyOf("unread")?.status, "warn");
+    assert.match(privacyOf("unread")!.detail, /Could not read the Mac's system privacy database\. The Mac stays in use\./);
+    assert.match(privacyOf("unread")!.fix!, /Another program may be using the database, so run the doctor again first\..*Allow full disk access for remote users/);
+    assert.equal(privacyOf("nosql")?.status, "warn");
+    assert.match(privacyOf("nosql")!.detail, /sqlite3 is missing\. The Mac stays in use\./);
+    assert.equal(privacyOf("unreq")?.status, "warn");
+    assert.match(privacyOf("unreq")!.detail, /code requirement.*The Mac stays in use\./);
+    assert.equal(privacyOf("old")?.status, "warn");
+    assert.match(privacyOf("old")!.detail, /older than this BB Box's/);
+    assert.match(privacyOf("old")!.fix!, /setup-mac\.sh/);
+    await Promise.all([backend.dispose(), others.dispose()]);
+  });
+
+  it("puts a Mac out of service on a failed TCC reset, keeps agent refusals factual while doctor keeps the step, and returns it to service with returnToService (141)", async () => {
+    const host = "192.0.2.107";
+    cuaSocket(host);
+    mac(host, { "sip-off": "" });
+    const { backend } = pool(`mini ${host} macos,macos-desktop`);
+
+    const reason =
+      "Could not restore TCC's system database after 3 tries: Error: disk I/O error. " +
+      "Make /Library/Application Support/com.apple.TCC/TCC.db readable (turn on Allow full disk access for remote users under Remote Login), then reset the Mac: sudo /usr/local/libexec/bb-box/machine reset";
+    const { guest } = await acquire(backend, "macos");
+    setFlag(host, "fail-reset-message", reason);
+    await backend.release(guest, releaseHooks().hooks);
+
+    const outMember = await member(backend, "mini");
+    assert.equal(outMember.state, "out-of-service");
+    assert.equal(outMember.reason, `Its reset failed: ${reason}.`);
+
+    const slotMachine = config(`mini ${host} macos,macos-desktop`).machines[0]!;
+    const slotRefusal = backend.slots.unlendable({
+      machine: slotMachine,
+      status: parseStatus("helper=1\ngeneration=0\nmarker=none\n"),
+      state: "out-of-service",
+      reason: outMember.reason,
+      unreachable: false,
+    });
+    assert.ok(slotRefusal);
+    assert.match(slotRefusal, /is out of service:.*disk I\/O error/);
+    assert.doesNotMatch(slotRefusal, /Make |Allow full disk access|sudo /);
+    assert.deepEqual(adviceIn(slotRefusal), []);
+
+    const doctorCheck = (await backend.doctor()).checks.find((check) => check.id === "machine.mini.state");
+    assert.equal(doctorCheck?.status, "warn");
+    assert.match(doctorCheck!.detail, /disk I\/O error/);
+    assert.match(doctorCheck!.detail, /Allow full disk access for remote users/);
+    assert.match(doctorCheck!.detail, /sudo \/usr\/local\/libexec\/bb-box\/machine reset/);
+
+    const cap = await backend.capacity("macos", sizeOf("macos"), []);
+    assert.equal(cap.ok, false);
+    assert.match(cap.agentMessage!, /disk I\/O error/);
+    assert.doesNotMatch(cap.agentMessage!, /Make |Allow full disk access|sudo |Release a box/);
+    assert.deepEqual(adviceIn(cap.agentMessage!), []);
+
+    await assert.rejects(
+      () => acquire(backend, "macos"),
+      (error: unknown) => {
+        const agent = agentMessageOf(error);
+        assert.ok(agent);
+        assert.match(agent, /disk I\/O error/);
+        assert.doesNotMatch(agent, /Make |Allow full disk access|sudo |Release a box/);
+        assert.deepEqual(adviceIn(agent), []);
+        return true;
+      },
+    );
+
+    clearFlag(host, "fail-reset-message");
+    await backend.returnToService("mini");
+    const freeMember = await member(backend, "mini");
+    assert.equal(freeMember.state, "free");
+    assert.equal(freeMember.generation, 1);
+
+    const next = await acquire(backend, "macos-desktop");
+    assert.equal(next.guest.ref, "mini");
+    await backend.release(next.guest, releaseHooks().hooks);
+
+    const leftoverMessages = [
+      {
+        reason:
+          "Could not remove 1 privacy grant the box left because System Integrity Protection is on: Accessibility for dev.example.leftover. " +
+          "Turn System Integrity Protection off in recovery, then reset the Mac, which removes it and puts the Mac's own grants back: sudo /usr/local/libexec/bb-box/machine reset",
+        factPattern: /Accessibility for dev\.example\.leftover/,
+        stepPattern: /Turn System Integrity Protection off in recovery.*removes it/,
+      },
+      {
+        reason:
+          "Could not remove 2 privacy grants the box left because System Integrity Protection is on: Accessibility for dev.example.a and Screen Recording for dev.example.b. " +
+          "Turn System Integrity Protection off in recovery, then reset the Mac, which removes them and puts the Mac's own grants back: sudo /usr/local/libexec/bb-box/machine reset",
+        factPattern: /2 privacy grants.*dev\.example\.a/,
+        stepPattern: /Turn System Integrity Protection off in recovery.*removes them/,
+      },
+      {
+        reason:
+          "Could not remove 1 privacy grant the box left because TCC's database columns are not known: Accessibility for dev.example.leftover. " +
+          "Run tccutil reset Accessibility, which clears the Mac's own grants of that kind too. Turn those on again in System Settings before the reset, as setup/ssh-pool/README.md lists them, because the helper cannot check them here. Reset the Mac last: sudo /usr/local/libexec/bb-box/machine reset",
+        factPattern: /Accessibility for dev\.example\.leftover/,
+        stepPattern: /Run tccutil reset Accessibility, which clears.*Turn those on again in System Settings before the reset.*Reset the Mac last:/,
+      },
+      {
+        reason:
+          "Could not remove 2 privacy grants the box left because TCC's database columns are not known: Accessibility for dev.example.a and Screen Recording for dev.example.b. " +
+          "Run tccutil reset Accessibility and tccutil reset ScreenCapture, which clear the Mac's own grants of those kinds too. Turn those on again in System Settings before the reset, as setup/ssh-pool/README.md lists them, because the helper cannot check them here. Reset the Mac last: sudo /usr/local/libexec/bb-box/machine reset",
+        factPattern: /2 privacy grants.*dev\.example\.b/,
+        stepPattern: /Run tccutil reset Accessibility and tccutil reset ScreenCapture, which clear.*Turn those on again in System Settings before the reset.*Reset the Mac last:/,
+      },
+      {
+        reason:
+          "Could not remove 1 privacy grant the box left because TCC's database columns are not known: custom for dev.example.c. " +
+          "Update bb-box and its helper on this Mac, then reset it: sudo /usr/local/libexec/bb-box/machine reset",
+        factPattern: /custom for dev\.example\.c/,
+        stepPattern: /Update bb-box and its helper on this Mac/,
+      },
+    ];
+    for (const entry of leftoverMessages) {
+      const fact = outOfServiceFact(`Its reset failed: ${entry.reason.replace(/\.$/, "")}.`);
+      assert.match(fact, entry.factPattern);
+      assert.doesNotMatch(fact, /Turn |Run |Reset |Update |tccutil|sudo |System Settings|README/);
+      assert.deepEqual(adviceIn(fact), []);
+    }
+
+    const heldAgain = await acquire(backend, "macos");
+    setFlag(host, "fail-reset-message", leftoverMessages[0]!.reason);
+    await backend.release(heldAgain.guest, releaseHooks().hooks);
+    const capLeft = await backend.capacity("macos", sizeOf("macos"), []);
+    assert.match(capLeft.agentMessage!, /Accessibility for dev\.example\.leftover/);
+    assert.doesNotMatch(capLeft.agentMessage!, /Turn System Integrity Protection|sudo /);
+    assert.deepEqual(adviceIn(capLeft.agentMessage!), []);
+    const docLeft = (await backend.doctor()).checks.find((check) => check.id === "machine.mini.state");
+    assert.match(docLeft!.detail, leftoverMessages[0]!.stepPattern);
+
+    clearFlag(host, "fail-reset-message");
+    await backend.returnToService("mini");
+    const heldSchema = await acquire(backend, "macos");
+    setFlag(host, "fail-reset-message", leftoverMessages[3]!.reason);
+    await backend.release(heldSchema.guest, releaseHooks().hooks);
+    const capSchema = await backend.capacity("macos", sizeOf("macos"), []);
+    assert.match(capSchema.agentMessage!, /2 privacy grants.*dev\.example\.b/);
+    assert.doesNotMatch(capSchema.agentMessage!, /Run tccutil|Turn those|Reset the Mac|sudo |System Settings/);
+    assert.deepEqual(adviceIn(capSchema.agentMessage!), []);
+    const docSchema = (await backend.doctor()).checks.find((check) => check.id === "machine.mini.state");
+    assert.match(docSchema!.detail, leftoverMessages[3]!.stepPattern);
+
+    clearFlag(host, "fail-reset-message");
+    await backend.returnToService("mini");
+    await backend.dispose();
   });
 });

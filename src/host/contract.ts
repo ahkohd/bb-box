@@ -20,7 +20,12 @@ export const hostContract = defineRpcContract({
    * one, its process ID, and which of `names` this call did not bring.
    */
   access: {
-    input: z.object({ names: z.array(z.string().max(256)).max(1_000) }).strict(),
+    input: z
+      .object({
+        names: z.array(z.string().max(256)).max(1_000),
+        allOf: z.array(z.array(z.string().max(256)).min(1).max(32)).max(16).optional(),
+      })
+      .strict(),
     output: z.object({ started: z.boolean(), pid: z.number().int().nullable(), missing: z.array(z.string()).optional() }).strict(),
   },
   /**

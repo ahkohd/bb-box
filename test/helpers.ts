@@ -244,58 +244,96 @@ function quote(value: string): string {
  * own with the given variables, as BB's daemon starts a terminal. Stop it
  * when the test ends.
  */
+const DEFAULT_FAKE_DAEMON_NODE_ARGS = ["--use-system-ca", "--use-env-proxy"] as const;
+
 export async function fakeDaemon(
   workers: readonly Readonly<Record<string, string>>[],
-  options: { startOn?: { file: string; seconds: number }; parent?: string; agent?: Readonly<Record<string, string>> } = {},
+  options: { startOn?: { file: string; seconds: number }; parent?: string; agent?: Readonly<Record<string, string>>; nodeArgs?: readonly string[] } = {},
 ) {
-  const parent = options.parent ?? join(tempDir("daemon"), "daemon-bundle");
+  const parent = options.parent ?? join(tempDir("daemon"), "daemon-bundle.mjs");
   const dir = dirname(parent);
+  const sleepPath = execFileSync("/bin/sh", ["-c", "command -v sleep"], { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } }).trim();
+  const envPath = execFileSync("/bin/sh", ["-c", "command -v env"], { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } }).trim();
+  const requests = join(dir, "start");
+  const startedFile = join(dir, "started");
+  mkdirSync(requests, { recursive: true });
   const assignments = (variables: Readonly<Record<string, string>>) =>
     Object.entries(variables)
       .map(([name, value]) => quote(`${name}=${value}`))
       .join(" ");
-  const lines = workers.map((variables, i) =>
-    options.agent && i === workers.length - 1
-      ? `env -i ${assignments(variables)} sh -c ${quote(`env -i ${assignments(options.agent)} sleep 300 & exec sleep 300`)} &`
-      : `env -i ${assignments(variables)} sleep 300 &`,
-  );
-  const { startOn } = options;
-  const wait = startOn ? `while [ ! -e ${quote(startOn.file)} ]; do sleep 0.05; done\nsleep ${startOn.seconds}\n` : "";
-  const started = `: > ${quote(join(dir, "started"))}\n`;
-  const requests = join(dir, "start");
-  mkdirSync(requests, { recursive: true });
-  // Starts what `start` asks for, as its own child, and keeps running.
-  const serve = `while :; do for f in ${quote(requests)}/*.sh; do [ -e "$f" ] || continue; mv "$f" "$f.started"; sh "$f.started" & done; sleep 0.05; done\n`;
-  writeFileSync(parent, startOn ? `${started}${wait}${lines.join("\n")}\n${serve}` : `${lines.join("\n")}\n${started}${serve}`);
-  const daemon = spawn("sh", [parent], { detached: true, stdio: "ignore", env: { PATH: process.env.PATH } });
+  const agentCommand = options.agent ? `${quote(envPath)} -i ${assignments(options.agent)} ${quote(sleepPath)} 300 & exec ${quote(sleepPath)} 300` : null;
+  const header = parent.endsWith(".mjs")
+    ? `import { spawn } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";`
+    : `const { spawn } = require("node:child_process");
+const { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
+const { join } = require("node:path");`;
+  const config = JSON.stringify({
+    workers,
+    agentCommand,
+    startOn: options.startOn ?? null,
+    startedFile,
+    requests,
+    sleepPath,
+  });
+  const body = `${header}
+const config = ${config};
+function startWorkers() {
+  config.workers.forEach((variables, index) => {
+    if (config.agentCommand && index === config.workers.length - 1) {
+      spawn("/bin/sh", ["-c", config.agentCommand], { env: variables, stdio: "ignore" });
+    } else {
+      spawn(config.sleepPath, ["300"], { env: variables, stdio: "ignore" });
+    }
+  });
+}
+if (config.startOn) {
+  writeFileSync(config.startedFile, "");
+  const wait = setInterval(() => {
+    if (!existsSync(config.startOn.file)) return;
+    clearInterval(wait);
+    setTimeout(startWorkers, config.startOn.seconds * 1000);
+  }, 50);
+} else {
+  startWorkers();
+  writeFileSync(config.startedFile, "");
+}
+setInterval(() => {
+  for (const name of readdirSync(config.requests)) {
+    if (!name.endsWith(".json")) continue;
+    const from = join(config.requests, name);
+    const to = from + ".started";
+    renameSync(from, to);
+    const variables = JSON.parse(readFileSync(to, "utf8"));
+    spawn(config.sleepPath, ["301"], { env: variables, stdio: "ignore" });
+  }
+}, 50);
+`;
+  writeFileSync(parent, body);
+  const nodeArgs = options.nodeArgs ?? DEFAULT_FAKE_DAEMON_NODE_ARGS;
+  const daemon = spawn(process.execPath, [...nodeArgs, parent], { detached: true, stdio: "ignore", env: { PATH: process.env.PATH } });
   const pid = daemon.pid!;
   const running = () => {
     try {
-      // Not the `sleep` before them, with `startOn`.
       return execFileSync("ps", ["-o", "pid=,args=", "--ppid", String(pid)], { encoding: "utf8" })
         .split("\n")
         .filter((line) => /\bsleep 300$/.test(line.trim()));
     } catch {
-      // ps exits 1 when it finds none.
       return [];
     }
   };
-  for (let i = 0; !existsSync(join(dir, "started")) || (!startOn && running().length < workers.length); i++) {
+  for (let i = 0; !existsSync(startedFile) || (!options.startOn && running().length < workers.length); i++) {
     if (i > 400) throw new Error("the fake daemon did not start");
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   return {
     parent,
-    /**
-     * Has the daemon start a process with `variables`, and returns whether it
-     * has started it yet, each time it is asked.
-     */
     start: (variables: Readonly<Record<string, string>>) => {
-      const file = join(requests, `${randomUUID()}.sh`);
-      writeFileSync(file, `exec env -i ${assignments(variables)} sleep 301\n`);
+      const file = join(requests, `${randomUUID()}.json`);
+      writeFileSync(file, JSON.stringify(variables));
       return () => existsSync(`${file}.started`);
     },
-    /** The workers' process IDs, oldest first. */
     workers: () => running().map((line) => Number(line.trim().split(/\s+/)[0])).sort((a, b) => a - b),
     stop: () => {
       try {

@@ -985,7 +985,9 @@ test("in a Windows box, the env file takes the thread's access through a reader 
   assert.equal(gunzipSync(Buffer.from(packed, "base64")).toString("utf8"), READER_SOURCE);
   assert.ok(READER_SOURCE.includes(`public static class ${READER_TYPE} {`));
   assert.ok(file.includes(`'bb-box', '${READER_TYPE}.dll'`));
-  assert.equal(envScript("windows", {}, { ...access, names: ["not a name"] }), "\r\n", "no names, no reader");
+  const emptyAccess = envScript("windows", {}, { ...access, names: ["not a name"] });
+  assert.ok(!emptyAccess.includes(READER_TYPE) && !emptyAccess.includes("Add-Type"), "no names, no reader");
+  assert.ok(emptyAccess.includes("BB_BOX_ACCESS_LOADED"), "empty access still clears previously loaded names");
 
   const check = accessCheck("windows", access)!;
   assert.ok(check.startsWith("if ([Environment]::GetEnvironmentVariable('GH_TOKEN')) { exit 0 }"), "GH_TOKEN is required");
@@ -1040,7 +1042,11 @@ test("in a macOS box, the env file takes the thread's access from the daemon's n
     const none = execFileSync(shell, ["-c", show("no-daemon")], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH } });
     assert.equal(none, "|||unset|unset|box|", shell);
   }
-  assert.deepEqual(ps.read(), shells.map(() => [501, 502, 503, 504]), "only the daemon's workers' environments are read");
+  assert.deepEqual(
+    ps.read(),
+    shells.flatMap(() => [[501, 502, 503, 504], [501, 502, 503, 504]]),
+    "only the daemon's workers' environments are read, including the rescan before worker fallback",
+  );
 });
 
 test("in a macOS box, the env file takes a project's variables from the agent of a thread of the project on the box (#109)", () => {
@@ -3402,7 +3408,7 @@ test("box_list's kinds wait, as acquire does, for a backend's read of a kind it 
   read = () => new Promise(() => undefined);
   assert.deepEqual(await world.boxes.withheldKinds(50), [{ kind: "ios", label: "iOS Simulator", words: "Being checked: BB Box asked its backends whether they can make them now, and none had answered 0.05 s later" }]);
   read = async () => [{ kind: "ios", why: "mac1 did not answer: ssh timed out.", passing: true }];
-  assert.deepEqual(await world.boxes.withheldKinds(1_000), [{ kind: "ios", label: "iOS Simulator", words: "Not now: Fake host on mac1 offers them, but not now: mac1 did not answer: ssh timed out." }]);
+  assert.deepEqual(await world.boxes.withheldKinds(1_000), [{ kind: "ios", label: "iOS Simulator", words: "Fake host on mac1 offers them, but not now: mac1 did not answer: ssh timed out." }]);
 });
 
 test("an acquire with a device tries only the offers whose image has it, and the box keeps what it asked for (063)", async () => {

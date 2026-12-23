@@ -625,11 +625,12 @@ export class Ssh {
   }
 
   /** Scripts for `os`: POSIX sh unless it is Windows. */
-  #line(access: SshAccess, os: GuestOs = "linux", share: readonly string[] = []): CommandLine {
+  #line(access: SshAccess, os: GuestOs = "linux", share: readonly string[] = [], onMarked?: () => void): CommandLine {
     return new CommandLine({
       argv: (script) => [this.binary, ...this.args(access, script, share)],
       error: (message) => new SshError(message),
       posix: os !== "windows",
+      ...(onMarked ? { onMarked } : {}),
     });
   }
 
@@ -653,8 +654,14 @@ export class Ssh {
       access,
       options,
       async (share, direct) => {
-        const result = await this.#line(access, os, share).run(command, options);
-        if (direct) this.#recordDirectResult(access, result.exitCode, result.stderr);
+        let remoteRan = false;
+        const result = await this.#line(access, os, share, () => {
+          remoteRan = true;
+        }).run(command, options);
+        if (direct) {
+          if (remoteRan) this.#recordDirectResult(access, 0, "");
+          else this.#recordDirectResult(access, result.exitCode, result.stderr, os !== "windows");
+        }
         return result;
       },
       lost,
@@ -673,6 +680,7 @@ export class Ssh {
       options,
       async (share, direct) => {
         let stderrSample = "";
+        let remoteRan = false;
         const wrappedOptions: StreamOptions = direct && this.#options.loginBackoff
           ? {
               ...options,
@@ -682,8 +690,13 @@ export class Ssh {
               },
             }
           : options;
-        const result = await this.#line(access, os, share).stream(command, wrappedOptions);
-        if (direct) this.#recordDirectResult(access, result.exitCode, stderrSample);
+        const result = await this.#line(access, os, share, () => {
+          remoteRan = true;
+        }).stream(command, wrappedOptions);
+        if (direct) {
+          if (remoteRan) this.#recordDirectResult(access, 0, "");
+          else this.#recordDirectResult(access, result.exitCode, stderrSample, os !== "windows");
+        }
         return result;
       },
       lost,
@@ -869,16 +882,20 @@ export class RenewingSshAccess {
 }
 
 export class SshTransport implements CommandTransport {
-  readonly #ssh: Ssh;
+  readonly #sshSource: Ssh | (() => Ssh);
   readonly #access: SshAccess | SshAccessResolver;
   readonly #os: GuestOs;
   #lastHost: string;
 
-  constructor(ssh: Ssh, access: SshAccess | SshAccessResolver, os: GuestOs) {
-    this.#ssh = ssh;
+  constructor(ssh: Ssh | (() => Ssh), access: SshAccess | SshAccessResolver, os: GuestOs) {
+    this.#sshSource = ssh;
     this.#access = access;
     this.#os = os;
     this.#lastHost = typeof access === "function" ? "ssh" : access.host;
+  }
+
+  #ssh(): Ssh {
+    return typeof this.#sshSource === "function" ? this.#sshSource() : this.#sshSource;
   }
 
   async #resolve(signal?: AbortSignal): Promise<SshAccess> {
@@ -888,11 +905,13 @@ export class SshTransport implements CommandTransport {
   }
 
   async probe(signal?: AbortSignal): Promise<boolean> {
-    return this.#ssh.probe(await this.#resolve(signal), signal, this.#os);
+    const access = await this.#resolve(signal);
+    return this.#ssh().probe(access, signal, this.#os);
   }
 
   async answers(signal?: AbortSignal): Promise<boolean> {
-    return this.#ssh.answers(await this.#resolve(signal), signal, this.#os);
+    const access = await this.#resolve(signal);
+    return this.#ssh().answers(access, signal, this.#os);
   }
 
   #unreachable(): TransportError {
@@ -902,10 +921,11 @@ export class SshTransport implements CommandTransport {
   async #reachable(exitCode: number | null, signal?: AbortSignal, access?: SshAccess): Promise<void> {
     if (exitCode !== 255) return;
     const current = access ?? (await this.#resolve(signal));
-    const backoff = this.#ssh.loginBackoffError(current);
+    const ssh = this.#ssh();
+    const backoff = ssh.loginBackoffError(current);
     if (backoff) throw new TransportError("unreachable", backoff.message);
     if (!(await this.#answersAgain(signal))) {
-      const afterProbe = this.#ssh.loginBackoffError(current);
+      const afterProbe = this.#ssh().loginBackoffError(current);
       if (afterProbe) throw new TransportError("unreachable", afterProbe.message);
       throw this.#unreachable();
     }
@@ -917,12 +937,13 @@ export class SshTransport implements CommandTransport {
    * that is gone does not.
    */
   async #answersAgain(signal?: AbortSignal): Promise<boolean> {
-    const until = Date.now() + this.#ssh.lostWaitMs;
+    const until = Date.now() + this.#ssh().lostWaitMs;
     for (;;) {
       const current = await this.#resolve(signal);
-      if (this.#ssh.isLoginBackedOff(current)) return false;
-      if (await this.#ssh.probe(current, signal, this.#os)) return true;
-      if (this.#ssh.isLoginBackedOff(current)) return false;
+      const ssh = this.#ssh();
+      if (ssh.isLoginBackedOff(current)) return false;
+      if (await ssh.probe(current, signal, this.#os)) return true;
+      if (ssh.isLoginBackedOff(current)) return false;
       const left = until - Date.now();
       if (left <= 0 || signal?.aborted) return false;
       await new Promise<void>((resolve) => {
@@ -939,31 +960,34 @@ export class SshTransport implements CommandTransport {
 
   async run(script: string, options: RunOptions = {}): Promise<RunResult> {
     const access = await this.#resolve(options.signal);
+    const ssh = this.#ssh();
     try {
-      const result = await this.#ssh.run(access, script, options, this.#os);
+      const result = await ssh.run(access, script, options, this.#os);
       await this.#reachable(result.exitCode, options.signal, access);
       return result;
     } catch (error) {
-      if (error instanceof SshError && this.#ssh.isLoginBackedOff(access)) throw new TransportError("unreachable", error.message);
+      if (error instanceof SshError && ssh.isLoginBackedOff(access)) throw new TransportError("unreachable", error.message);
       throw error;
     }
   }
 
   async stream(script: string, options: StreamOptions): Promise<{ exitCode: number | null; timedOut: boolean }> {
     const access = await this.#resolve(options.signal);
+    const ssh = this.#ssh();
     try {
-      const result = await this.#ssh.stream(access, script, options, this.#os);
+      const result = await ssh.stream(access, script, options, this.#os);
       await this.#reachable(result.exitCode, options.signal, access);
       return result;
     } catch (error) {
-      if (error instanceof SshError && this.#ssh.isLoginBackedOff(access)) throw new TransportError("unreachable", error.message);
+      if (error instanceof SshError && ssh.isLoginBackedOff(access)) throw new TransportError("unreachable", error.message);
       throw error;
     }
   }
 
   async writeFile(path: string, data: Uint8Array, options: { mode?: string; signal?: AbortSignal } = {}): Promise<void> {
+    const access = await this.#resolve(options.signal);
     try {
-      await this.#ssh.writeFile(await this.#resolve(options.signal), path, data, options, this.#os);
+      await this.#ssh().writeFile(access, path, data, options, this.#os);
     } catch (error) {
       if (error instanceof SshError && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
       throw error;
@@ -971,8 +995,9 @@ export class SshTransport implements CommandTransport {
   }
 
   async readFile(path: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<Uint8Array> {
+    const access = await this.#resolve(options.signal);
     try {
-      return await this.#ssh.readFile(await this.#resolve(options.signal), path, options, this.#os);
+      return await this.#ssh().readFile(access, path, options, this.#os);
     } catch (error) {
       if (error instanceof SshError && !/larger than/.test(error.message) && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
       throw error;
@@ -980,8 +1005,9 @@ export class SshTransport implements CommandTransport {
   }
 
   async writeFileSummed(path: string, data: Uint8Array, options: { signal?: AbortSignal } = {}): Promise<FileSize | null> {
+    const access = await this.#resolve(options.signal);
     try {
-      return await this.#ssh.writeFileSummed(await this.#resolve(options.signal), path, data, options, this.#os);
+      return await this.#ssh().writeFileSummed(access, path, data, options, this.#os);
     } catch (error) {
       if (error instanceof SshError && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
       throw error;
@@ -989,8 +1015,9 @@ export class SshTransport implements CommandTransport {
   }
 
   async readFileSummed(path: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<{ readonly data: Uint8Array; readonly sum: FileSize } | null> {
+    const access = await this.#resolve(options.signal);
     try {
-      return await this.#ssh.readFileSummed(await this.#resolve(options.signal), path, options, this.#os);
+      return await this.#ssh().readFileSummed(access, path, options, this.#os);
     } catch (error) {
       if (error instanceof SshError && !/larger than/.test(error.message) && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
       throw error;
@@ -998,15 +1025,18 @@ export class SshTransport implements CommandTransport {
   }
 
   async route(port: number, signal?: AbortSignal): Promise<Route> {
-    return this.#ssh.route(await this.#resolve(signal), port);
+    const access = await this.#resolve(signal);
+    return this.#ssh().route(access, port);
   }
 
   async spawn(script: string, signal?: AbortSignal): Promise<ByteChannel> {
-    return this.#ssh.spawn(await this.#resolve(signal), script, signal, this.#os);
+    const access = await this.#resolve(signal);
+    return this.#ssh().spawn(access, script, signal, this.#os);
   }
 
   async terminal(size: TerminalSize, signal?: AbortSignal): Promise<Terminal> {
-    return this.#ssh.terminal(await this.#resolve(signal), size, signal);
+    const access = await this.#resolve(signal);
+    return this.#ssh().terminal(access, size, signal);
   }
 }
 

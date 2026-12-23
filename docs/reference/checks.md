@@ -70,6 +70,7 @@ What `bb box doctor`, and each backend's check on the settings page, can report,
 | `machine.<machine>.homes` | &lt;machine>: people's homes | On a Mac, box users cannot enter any person's home, such as an administrator's with BB's or an agent CLI's credentials. |
 | `machine.<machine>.xcode` | &lt;machine>: Xcode | On a Mac, Xcode and its iOS runtime. |
 | `machine.<machine>.screensharing` | &lt;machine>: Screen Sharing | On a Mac with desktops, Screen Sharing is on. |
+| `machine.<machine>.privacy` | &lt;machine>: privacy grants | On a Mac with desktops, the system privacy database holds the Accessibility and Screen Recording grants that computer use and a viewer's input need, read live by the helper (141). |
 | `machine.<machine>.grants` | &lt;machine>: Cua Driver's grants | On a Mac with desktops, Cua Driver has Accessibility and Screen Recording. |
 | `machine.<machine>.snapshots` | &lt;machine>: snapshots | What snapshots the machine could offer: home snapshots where box homes are on a filesystem that clones or snapshots, and machine snapshots where an operator installed a snapshot hook. BB Box takes no snapshots on pool machines yet. |
 | `machine.<machine>.input` | &lt;machine>: viewer's input | On a Mac with desktops, a viewer's keys and clicks reach the desktop. |

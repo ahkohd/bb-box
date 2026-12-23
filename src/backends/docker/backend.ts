@@ -15,8 +15,8 @@
 //   NVIDIA Container Toolkit lists as CDI devices. Boxes share the host's
 //   disk, so there is no disk limit, and a box keeps its image's disk.
 
-import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, codexSandboxFix, isActiveDoctorProbe, isTimeoutAbort, probeCodexSandboxBox, probeCodexSandboxOptional, probeCodexSandboxRequired, requireMatchingCodexSandbox, seccompFileBomProblem, spareSandboxSettingsCheck, throwIfSeccompBom, type CodexSandboxProfiles, type CodexSandboxRequiredResult } from "./codex-sandbox.ts";
-import { DockerSnapshotEngine, type RestorableSnapshot } from "./snapshot-engine.ts";
+import { CODEX_SANDBOX_CHECK, CODEX_SANDBOX_FIX, codexSandboxFix, isActiveDoctorProbe, isTimeoutAbort, probeCodexSandboxBox, probeCodexSandboxOptional, probeCodexSandboxRequired, requireMatchingCodexSandbox, seccompFileBomProblem, spareSandboxSettingsCheck, throwIfSeccompBom, unrefSchedule, type CodexSandboxProfiles, type CodexSandboxRequiredResult } from "./codex-sandbox.ts";
+import { DockerSnapshotEngine, SKIPPED_DOCTOR_TIME_LIMIT_DETAIL, SNAPSHOT_DOCTOR_BASE_CALLS, SNAPSHOT_FACTS_CALLS, type RestorableSnapshot } from "./snapshot-engine.ts";
 import { dockerOffer, FORK_HOLD_MISSING, isBoxContainerName, restoredName, SNAPSHOT_LABEL } from "./snapshots.ts";
 import { doctorDockerImageStorage } from "./image-storage.ts";
 import { RestoreCopies, type CopyFence } from "./restore-copies.ts";
@@ -207,8 +207,6 @@ interface CardProbeRun {
 }
 
 const TITLE_WAIT_MS = 2_000;
-const SNAPSHOT_DOCTOR_BASE_CALLS = 4;
-const SNAPSHOT_FACTS_DOCKER_CALLS = 6;
 const GPU_DOCTOR_CALLS = 2;
 const IMAGE_STORAGE_META_CALLS = 6;
 const CONTAINER_RUN_FALLBACK_MULTIPLIER = 2;
@@ -218,16 +216,10 @@ const IMAGE_METADATA_WAIT_MS = 2_000;
 const MIN_LATER_CHECK_MS = 500;
 const LATER_CHECK_MARGIN_MS = 500;
 const LATER_CHECKS_BUFFER_MS = 500;
-const SKIPPED_DOCTOR_TIME_LIMIT_DETAIL = "Skipped because doctor did not have enough time left before its time limit.";
+const MAX_LATER_CHECKS_RESERVE_MS = 12_000;
 const TIME_LIMIT_REQUIRED_FIX = "Check the Docker connection, then run the checks again.";
 
 class DoctorStepSkipped extends Error {}
-
-function unrefSchedule(fn: () => void, delayMs: number): () => void {
-  const timer = setTimeout(fn, delayMs);
-  timer.unref();
-  return () => clearTimeout(timer);
-}
 
 function probeLifetimeExpired(container: ContainerInfo, daemonNowMs: number | null | undefined, localNowMs: number): boolean {
   if (container.createdAtMs == null) return false;
@@ -1336,16 +1328,19 @@ export class DockerBackend implements Backend {
     }, signal);
   }
 
-  async #removeLeftoverProbes(state: HostState, signal?: AbortSignal): Promise<ContainerInfo[]> {
+  async #removeLeftoverProbes(state: HostState, signal?: AbortSignal, canContinue?: () => boolean): Promise<ContainerInfo[]> {
     const stale = state.containers.filter((container) =>
       isProbeContainer(container, this.#context.installId) &&
       !isActiveDoctorProbe(container.name) &&
       probeLifetimeExpired(container, state.info.systemTimeMs, this.#now()),
     );
     if (!stale.length) return [...state.containers];
-    const result = await this.#cli.run(["container", "rm", "--force", ...stale.map((container) => container.id)], { timeoutMs: 30_000, signal });
-    if (result.exitCode !== 0 && !NO_SUCH.test(result.stderr)) return [...state.containers];
-    const removedIds = new Set(stale.map((container) => container.id));
+    const removedIds = new Set<string>();
+    for (const container of stale) {
+      if (canContinue && !canContinue()) break;
+      const result = await this.#cli.run(["container", "rm", "--force", container.id], { timeoutMs: 30_000, signal });
+      if (result.exitCode === 0 || NO_SUCH.test(result.stderr)) removedIds.add(container.id);
+    }
     return state.containers.filter((container) => !removedIds.has(container.id));
   }
 
@@ -2499,6 +2494,7 @@ export class DockerBackend implements Backend {
 
   async doctor(signal?: AbortSignal, deadlineMs?: number): Promise<DoctorReport> {
     const doctorStartedAt = this.#now();
+    const hasExplicitDeadline = deadlineMs !== undefined;
     const doctorDeadlineMs = deadlineMs ?? (doctorStartedAt + 30_000);
     const dockerCallSamplesMs: number[] = [];
     const containerRunSamplesMs: number[] = [];
@@ -2510,7 +2506,7 @@ export class DockerBackend implements Backend {
       containerRunSamplesMs.length
         ? Math.max(medianMs(containerRunSamplesMs), measuredDockerCallMs())
         : Math.max(MIN_LATER_CHECK_MS, Math.ceil(measuredDockerCallMs() * CONTAINER_RUN_FALLBACK_MULTIPLIER));
-    const hasBudget = (neededMs: number) => !timedOut() && remainingMs() >= neededMs;
+    const hasBudget = (neededMs: number) => !timedOut() && (!hasExplicitDeadline || remainingMs() >= neededMs);
     const callNeededMs = (calls = 1) => Math.max(MIN_LATER_CHECK_MS, calls * measuredDockerCallMs() + LATER_CHECK_MARGIN_MS);
     const runNeededMs = (runs = 1, extraCalls = 0) =>
       Math.max(MIN_LATER_CHECK_MS, runs * measuredContainerRunMs() + extraCalls * measuredDockerCallMs() + LATER_CHECK_MARGIN_MS);
@@ -2701,15 +2697,6 @@ export class DockerBackend implements Backend {
         oneBackendChecks.push(makeCheck(id, name, status, detail, fix));
       });
 
-      if (hasBudget(callNeededMs(1))) {
-        try {
-          const cleaned = await this.#removeLeftoverProbes(state, signal);
-          state = { ...state, containers: cleaned };
-        } catch (error) {
-          if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
-        }
-      }
-
       const room = this.#room(state, "linux", this.#context.kind("linux").defaultSize);
       capacityCheck = makeCheck(
         "docker.capacity",
@@ -2762,7 +2749,7 @@ export class DockerBackend implements Backend {
         if (signal?.aborted && !isTimeoutAbort(signal)) return Promise.reject(signal.reason);
         if (!judgingResult) {
           const schedule = this.#options.schedule ?? unrefSchedule;
-          const waitMs = Math.min(IMAGE_METADATA_WAIT_MS, remainingMs());
+          const waitMs = hasExplicitDeadline ? Math.min(IMAGE_METADATA_WAIT_MS, remainingMs()) : IMAGE_METADATA_WAIT_MS;
           let cancelTimer: (() => void) | undefined;
           let onAbort: (() => void) | undefined;
           const deadlineReached = new Promise<null>((resolve) => {
@@ -2909,21 +2896,29 @@ export class DockerBackend implements Backend {
 
       const ownContainers = state.containers.filter((container) => !isProbeContainer(container) && container.labels[LABELS.install] === this.#context.installId);
       const hasOwnBox = ownContainers.some((container) => container.labels[LABELS.box]);
-      const snapshotDockerCalls = SNAPSHOT_DOCTOR_BASE_CALLS + (ownContainers.length ? 1 + ownContainers.length : 0) + (hasOwnBox ? SNAPSHOT_FACTS_DOCKER_CALLS : 0);
+      const uniqueOwnImageCount = new Set(ownContainers.map((container) => container.imageId)).size;
+      const snapshotDockerCalls = SNAPSHOT_DOCTOR_BASE_CALLS + (ownContainers.length ? 1 + uniqueOwnImageCount : 0) + (hasOwnBox ? SNAPSHOT_FACTS_CALLS : 0);
       const dockerCallMs = measuredDockerCallMs();
+      const hasGpuDevices = info.gpus.length > 0 || info.allGpus;
+      const gpuReserveMs = !this.#config.gpus || !hasGpuDevices
+        ? 0
+        : Math.max(MIN_LATER_CHECK_MS, GPU_DOCTOR_CALLS * dockerCallMs + LATER_CHECK_MARGIN_MS);
+      const snapshotsReserveMs = Math.max(MIN_LATER_CHECK_MS, snapshotDockerCalls * dockerCallMs + LATER_CHECK_MARGIN_MS);
       const gpuNeededMs = () => {
-        if (!this.#config.gpus) return 0;
+        if (!this.#config.gpus || !hasGpuDevices) return 0;
         const callEstimate = GPU_DOCTOR_CALLS * measuredDockerCallMs();
-        const runEstimate = containerRunSamplesMs.length ? measuredContainerRunMs() : callEstimate;
-        return Math.max(MIN_LATER_CHECK_MS, Math.max(callEstimate, runEstimate) + LATER_CHECK_MARGIN_MS);
+        return Math.max(MIN_LATER_CHECK_MS, Math.max(callEstimate, measuredContainerRunMs()) + LATER_CHECK_MARGIN_MS);
       };
       const snapshotsNeededMs = () => {
         const callMs = measuredDockerCallMs();
-        const runMs = containerRunSamplesMs.length ? measuredContainerRunMs() : callMs;
+        const runMs = measuredContainerRunMs();
         const metaCalls = hasOwnBox ? snapshotDockerCalls - 1 : snapshotDockerCalls;
         return Math.max(MIN_LATER_CHECK_MS, metaCalls * callMs + (hasOwnBox ? runMs : 0) + LATER_CHECK_MARGIN_MS);
       };
-      const laterChecksReserveMs = gpuNeededMs() + snapshotsNeededMs() + LATER_CHECKS_BUFFER_MS;
+      const laterChecksReserveMs = hasExplicitDeadline
+        ? Math.min(MAX_LATER_CHECKS_RESERVE_MS, gpuReserveMs + snapshotsReserveMs + LATER_CHECKS_BUFFER_MS)
+        : 0;
+      const sandboxDeadlineMs = hasExplicitDeadline ? doctorDeadlineMs : this.#now() + 30_000;
 
       if (this.#config.codexSandbox) {
         const profiles = this.#config.codexSandbox;
@@ -2955,7 +2950,7 @@ export class DockerBackend implements Backend {
               profiles,
               {
                 installId: this.#context.installId,
-                deadlineMs: doctorDeadlineMs,
+                deadlineMs: sandboxDeadlineMs,
                 dockerCallMs,
                 laterChecksReserveMs,
                 now: () => this.#now(),
@@ -2981,8 +2976,21 @@ export class DockerBackend implements Backend {
         }
       }
 
+      if (hasBudget(callNeededMs(1))) {
+        try {
+          const cleaned = await this.#removeLeftoverProbes(state, signal, () => hasBudget(callNeededMs(1)));
+          state = { ...state, containers: cleaned };
+        } catch (error) {
+          if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+        }
+      }
+
       if (this.#config.gpus) {
-        if (!hasBudget(gpuNeededMs())) {
+        if (!hasGpuDevices) {
+          await this.#checkCards(state, (id, name, status, detail, fix = null) => {
+            gpuChecks.push(makeCheck(id, name, status, detail, fix));
+          }, signal);
+        } else if (!hasBudget(gpuNeededMs())) {
           gpuChecks.push(makeCheck("docker.gpus", "GPUs", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL));
         } else {
           const gpuStarted = this.#now();
@@ -3008,13 +3016,19 @@ export class DockerBackend implements Backend {
           pushSnapshotsSkipped();
         } else {
           try {
-            snapshotChecks.push(...await this.#snapshots.doctor(signal, await this.#copies.volumesLeft(), {
-              deadlineMs: doctorDeadlineMs,
-              dockerCallMs: measuredDockerCallMs(),
-              containerRunMs: containerRunSamplesMs.length ? measuredContainerRunMs() : measuredDockerCallMs(),
-              now: () => this.#now(),
-              schedule: this.#options.schedule,
-            }));
+            snapshotChecks.push(...await this.#snapshots.doctor(
+              signal,
+              await this.#copies.volumesLeft(),
+              hasExplicitDeadline
+                ? {
+                    deadlineMs: doctorDeadlineMs,
+                    dockerCallMs: measuredDockerCallMs(),
+                    containerRunMs: measuredContainerRunMs(),
+                    now: () => this.#now(),
+                    schedule: this.#options.schedule,
+                  }
+                : undefined,
+            ));
           } catch (error) {
             if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
             if (isTimeoutAbort(signal)) pushSnapshotsSkipped();
@@ -3070,8 +3084,12 @@ export class DockerBackend implements Backend {
         }
       }
 
+      const hasProbeImage = Boolean(this.#probeImage()) && (skippedAnyImage || existingImages.length > 0);
+
       if (!info.apparmor) {
         apparmorCheck = makeCheck("docker.apparmor", "Programs in boxes under the host's AppArmor", "ok", `${info.name} runs no AppArmor, so no profile of its own confines programs in boxes.`);
+      } else if (!hasProbeImage) {
+        apparmorCheck = makeCheck("docker.apparmor", "Programs in boxes under the host's AppArmor", "skipped", `Skipped until a box image is on the host, as ${PRODUCT} tries a setgid program in a container of it.`);
       } else if (!hasBudget(runNeededMs(1))) {
         apparmorCheck = makeCheck("docker.apparmor", "Programs in boxes under the host's AppArmor", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
       } else {
@@ -3088,7 +3106,9 @@ export class DockerBackend implements Backend {
         }
       }
 
-      if (!hasBudget(runNeededMs(1))) {
+      if (!hasProbeImage) {
+        lxcfsCheck = makeCheck("docker.lxcfs", "Memory and CPUs a box sees", "skipped", `Skipped until a box image is on the host, as ${PRODUCT} looks for LXCFS from a container of it.`);
+      } else if (!hasBudget(runNeededMs(1))) {
         lxcfsCheck = makeCheck("docker.lxcfs", "Memory and CPUs a box sees", "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL);
       } else {
         const lxcfsStarted = this.#now();
@@ -3146,7 +3166,7 @@ export class DockerBackend implements Backend {
           sandboxPending.profiles,
           {
             installId: this.#context.installId,
-            deadlineMs: doctorDeadlineMs,
+            deadlineMs: hasExplicitDeadline ? doctorDeadlineMs : this.#now() + 30_000,
             maxProbeMs: sandboxPending.required.maxProbeMs,
             dockerCallMs: measuredDockerCallMs(),
             now: () => this.#now(),
@@ -3176,7 +3196,9 @@ export class DockerBackend implements Backend {
       if (this.#config.codexSandbox) sandboxCheck = makeCheck(...CODEX_SANDBOX_CHECK, "skipped", detail, requiredFix);
       if (timedOut()) {
         networkCheck = makeCheck("docker.network", `Network ${this.#config.network}`, "skipped", detail);
-        privilegedCheck = makeCheck("docker.privileged", "Docker in boxes", "skipped", detail);
+        privilegedCheck = !this.#config.docker
+          ? makeCheck("docker.privileged", "Docker in boxes", "ok", "Off: boxes run unprivileged and say No Docker.")
+          : makeCheck("docker.privileged", "Docker in boxes", "skipped", detail);
         if (this.#config.gpus) gpuChecks.push(makeCheck("docker.gpus", "GPUs", "skipped", detail));
         capacityCheck = makeCheck("docker.capacity", `Room on ${this.#host}`, "skipped", detail);
         if (images.length) sizesCheckResult = makeCheck("docker.sizes", "Box sizes", "skipped", detail);
