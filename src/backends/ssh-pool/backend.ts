@@ -72,7 +72,7 @@ import { MAC_VIDEO, macStreamCommand } from "../mac-stream.ts";
 import { CUA_VERSION } from "../tart/backend.ts";
 import { EXAMPLE, SLOT_KIND, hostKeysFor, type SshPoolConfig, type SshPoolHost, type SshPoolKind, type SshPoolMachine } from "./config.ts";
 import { PoolSlots, lendingSlots, lendingWords, listsSlots, poolSlotOf, slotDeviceOffer, slotsSetUp, type PoolMacView } from "./slots.ts";
-import { EXIT, HELPER_COMMAND, HELPER_VERSION, claimInput, fields, grantInput, outOfServiceFact, parseDisplay, parseGrant, parseGranted, parseStatus, releaseInput, type MacGrantsUnknownReason, type MacStatus, type MachineStatus, type Marker, type RequiredMacGrantId, type Xcode } from "./protocol.ts";
+import { EXIT, HELPER_COMMAND, HELPER_VERSION, claimInput, fields, grantInput, outOfServiceFact, parseDisplay, parseGrant, parseGranted, parseStatus, releaseInput, restartAfterToSend, type MacGrantsUnknownReason, type MacStatus, type MachineStatus, type Marker, type RequiredMacGrantId, type Xcode } from "./protocol.ts";
 import { storedKeyPair } from "../ssh-key.ts";
 import {
   SNAPSHOT_REPORT_KEY_PREFIX,
@@ -109,7 +109,7 @@ const RESET_POLL_MS = 2_000;
  * the whole Mac then, which keeps it off its network for about a minute
  * (047's live check).
  */
-const MAC_SILENCE_MS = 5 * 60_000;
+export const MAC_SILENCE_MS = 10 * 60_000;
 /** A Mac's claim waits for SSH, the box user at the console and, for a desktop, Cua's socket (047). */
 const MAC_READY_TIMEOUT_MS = 3 * 60_000;
 const MAC_READY_POLL_MS = 1_000;
@@ -252,7 +252,7 @@ interface SshKeys {
 
 type Check = readonly [id: CheckId, name: string];
 /** What a machine's checks are of: machine.<name>.<what> in the catalog. */
-type MachineCheck = "ssh" | "sizes" | "helper" | "arch" | "tools" | "docker" | "state" | "filevault" | "signin" | "fulldisk" | "homes" | "sip" | "screensharing" | "privacy" | "grants" | "xcode" | "input" | "slots" | "snapshots";
+type MachineCheck = "ssh" | "sizes" | "helper" | "arch" | "tools" | "docker" | "state" | "filevault" | "signin" | "fulldisk" | "homes" | "sip" | "restart" | "screensharing" | "privacy" | "grants" | "xcode" | "input" | "slots" | "snapshots";
 
 interface SnapshotProbe {
   readonly report: PoolSnapshotReport | null;
@@ -1015,7 +1015,8 @@ export class SshPoolBackend implements Backend {
       await this.#write(machine, { state: "resetting", since: Date.now(), generation, reason: null, owner: markerOwner(marker), user });
       await (await this.#keys()).ssh.forget(this.#access(machine, user));
       const args = ["release", String(generation), ...resetMode(machine)];
-      const outcome = await this.#reset(machine, args, releaseInput(this.#context.installId, box), signal);
+      const restartAfter = restartAfterToSend(machine.restartAfter, status.mac);
+      const outcome = await this.#reset(machine, args, releaseInput(this.#context.installId, box, restartAfter), signal);
       if (outcome.generation !== null) {
         await this.#write(machine, { state: "free", since: Date.now(), generation: outcome.generation, reason: null, owner: null, user: null });
       } else if (outcome.reason !== null) {
@@ -1260,7 +1261,8 @@ export class SshPoolBackend implements Backend {
     this.#resetting.add(ref);
     try {
       const args = ["reset", ...resetMode(machine)];
-      const outcome = await this.#reset(machine, args, releaseInput(this.#context.installId, null), signal);
+      const restartAfter = restartAfterToSend(machine.restartAfter, status.mac);
+      const outcome = await this.#reset(machine, args, releaseInput(this.#context.installId, null, restartAfter), signal);
       if (outcome.generation === null) {
         const reason = outcome.reason ?? `Another ${PRODUCT} install holds it.`;
         await this.#outOfService(machine, status.generation ?? view.generation, reason);
@@ -1322,12 +1324,13 @@ export class SshPoolBackend implements Backend {
       const FILEVAULT = check("filevault", "FileVault"), SIGNIN = check("signin", "sign-in"), FULL_DISK = check("fulldisk", "Full Disk Access");
       const HOMES = check("homes", "people's homes");
       const SIP = check("sip", "System Integrity Protection");
+      const RESTART = check("restart", "restarts");
       const SCREEN = check("screensharing", "Screen Sharing"), PRIVACY = check("privacy", "privacy grants"), GRANTS = check("grants", "Cua Driver's grants"), XCODE = check("xcode", "Xcode");
       const INPUT = check("input", "viewer's input");
       const SLOTS = check("slots", "iOS slots");
       const slotChecks = mac && listsSlots(machine) ? [SLOTS] : [];
       const desktop = this.#lists(machine, "macos-desktop");
-      const macChecks = mac ? [FILEVAULT, SIGNIN, FULL_DISK, HOMES, SIP, XCODE, ...(desktop ? [SCREEN, PRIVACY, GRANTS, INPUT] : [])] : [];
+      const macChecks = mac ? [FILEVAULT, SIGNIN, FULL_DISK, HOMES, SIP, RESTART, XCODE, ...(desktop ? [SCREEN, PRIVACY, GRANTS, INPUT] : [])] : [];
       const after = [ARCH_CHECK, TOOLS, ...(docker ? [DOCKER] : []), ...macChecks, ...slotChecks, STATE];
       const rest = [HELPER, ...after];
       const view = views.find((other) => other.machine === machine);
@@ -1402,7 +1405,7 @@ export class SshPoolBackend implements Backend {
         } else pass(DOCKER, "Docker and a whole-machine reset are installed.");
       }
       if (mac && !status.mac) skip(...macChecks, ...slotChecks);
-      else if (mac) this.#macChecks(status, machine, view.state === "out-of-service", grants.get(machine) ?? null, xcodes.get(machine) ?? null, { FILEVAULT, SIGNIN, FULL_DISK, HOMES, SIP, XCODE, SCREEN, PRIVACY, GRANTS, INPUT }, { pass, warn, fail });
+      else if (mac) this.#macChecks(status, machine, view.state === "out-of-service", grants.get(machine) ?? null, xcodes.get(machine) ?? null, { FILEVAULT, SIGNIN, FULL_DISK, HOMES, SIP, RESTART, XCODE, SCREEN, PRIVACY, GRANTS, INPUT }, { pass, warn, fail });
       const slotCheck = mac && status.mac && slotChecks.length ? await this.slots.doctor(poolMacView(view), signal) : null;
       if (slotCheck) checks.push({ id: SLOTS[0], name: SLOTS[1], ...slotCheck });
       // An operator's reset names no install.
@@ -1545,7 +1548,7 @@ export class SshPoolBackend implements Backend {
     outOfService: boolean,
     grants: MacStatus["grants"],
     xcodeProbe: Probe | null,
-    ids: Readonly<Record<"FILEVAULT" | "SIGNIN" | "FULL_DISK" | "HOMES" | "SIP" | "XCODE" | "SCREEN" | "PRIVACY" | "GRANTS" | "INPUT", Check>>,
+    ids: Readonly<Record<"FILEVAULT" | "SIGNIN" | "FULL_DISK" | "HOMES" | "SIP" | "RESTART" | "XCODE" | "SCREEN" | "PRIVACY" | "GRANTS" | "INPUT", Check>>,
     report: Readonly<Record<"pass", (check: Check, detail: string) => void> & Record<"warn" | "fail", (check: Check, detail: string, fix: string) => void>>,
   ): void {
     const mac = status.mac!;
@@ -1588,6 +1591,31 @@ export class SshPoolBackend implements Backend {
     if (mac.sip === true) pass(ids.SIP, "On. A program a box runs needs a person to grant it macOS permissions, in the desktop's viewer.");
     else if (mac.sip === false) pass(ids.SIP, `Off, so ${PRODUCT} grants box users' programs the macOS permissions they ask for (box_grant). Keep this Mac for agents: with SIP off, a process with root can change the system.`);
     else warn(ids.SIP, `The Mac's helper did not say whether System Integrity Protection is on: it is older than this ${PRODUCT}'s.`, `Run setup-mac.sh again on ${name}.`);
+
+    const restartAfter = machine.restartAfter ?? 0;
+    const restart = mac.restart;
+    if (restartAfter === 0) {
+      const count = restart?.boxes !== null && restart?.boxes !== undefined ? ` ${plural(restart.boxes, "box", "boxes")} since the last restart.` : "";
+      pass(ids.RESTART, `Off (restart-after=0). ${PRODUCT} plans no restart of the whole Mac.${count}`);
+    } else if (restart === null) {
+      warn(ids.RESTART, `The helper is older and does not say whether the Mac can restart, so ${PRODUCT} plans no restart.`, `Run setup/ssh-pool/setup-mac.sh on ${name} with sudo again.`);
+    } else if (!restart.can) {
+      const count = restart.boxes === null ? "Boxes since the last restart: not known." : `${plural(restart.boxes, "box", "boxes")} since the last restart.`;
+      warn(ids.RESTART, `${restart.why} ${PRODUCT} plans no restart. ${count}`, `Fix that on ${name}, then run the doctor again.`);
+    } else if (restart.boxes === null) {
+      pass(
+        ids.RESTART,
+        status.marker === "resetting"
+          ? "The count of boxes since the last restart is not known yet."
+          : "The count of boxes since the last restart is not known yet. The next reset restarts the whole Mac.",
+      );
+    } else if (status.marker === "resetting") {
+      pass(ids.RESTART, `${restart.boxes} of ${plural(restartAfter, "box", "boxes")} since the last restart.`);
+    } else {
+      const remaining = restartAfter - restart.boxes;
+      const next = remaining <= 1 ? "The next reset restarts the whole Mac." : `The reset after ${remaining} more boxes restarts the whole Mac.`;
+      pass(ids.RESTART, `${restart.boxes} of ${plural(restartAfter, "box", "boxes")} since the last restart. ${next}`);
+    }
 
     // Xcode is optional, so a Mac without it passes; the pool's check warns when only some Macs have it.
     const xcode = xcodeProbe?.status?.mac?.xcode;

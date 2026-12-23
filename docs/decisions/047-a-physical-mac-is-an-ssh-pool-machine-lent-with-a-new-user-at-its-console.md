@@ -19,7 +19,10 @@ daemons' folders in them, which root cannot list. The reset now empties
 what it can there and leaves the rest (step 4), and the doctor counts it.
 Amended 16 October 2026: each new box user starts with Cua's screen
 capture approved, as macOS 27 otherwise asks every new user (computer
-use).
+use). Extended by
+[144](144-a-pool-mac-restarts-after-a-number-of-boxes.md): a pool Mac
+restarts during the reset after `restart-after` boxes since the last
+restart (30 by default, 0 off).
 
 ## Context
 

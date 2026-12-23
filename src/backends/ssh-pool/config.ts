@@ -31,6 +31,8 @@ export type SshPoolKind = (typeof SSH_POOL_KINDS)[number];
 export const SLOT_KIND = "ios";
 
 export const SSH_POOL_DEFAULTS = { adminUser: "bbbox-admin", port: 22 } as const;
+export const RESTART_AFTER_DEFAULT = 30;
+const RESTART_AFTER_MOST = 1000;
 
 export const SSH_POOL_KEYS = {
   enabled: "ssh-pool-enabled",
@@ -74,6 +76,7 @@ export interface SshPoolMachine {
   readonly reset: "home" | "machine";
   readonly labels: readonly string[];
   readonly slotsMost?: number;
+  readonly restartAfter: number | null;
 }
 
 export interface SshPoolConfig {
@@ -96,7 +99,7 @@ export const SSH_POOL_SETTINGS: Record<string, PluginSettingDescriptor> = {
     type: "string",
     label: "SSH host pool: machines",
     description:
-      `Your machines, one line each, with the kinds of box each serves. A line is a name, [user@]host[:port], its kinds, and optionally via=<jump host>, reset=machine and labels=<words>, such as "build-1 192.0.2.21 linux" or "mac-mini 192.0.2.30 macos,macos-desktop". setup/ssh-pool/setup.sh, or setup-mac.sh on a Mac, prints the line for each machine. The kind ios on a Mac lends iOS slots there, each a macOS user with its own device, for iOS boxes asked for with shared: true; ios:<slots> sets how many, where ${PRODUCT} would estimate them from the Mac.`,
+      `Your machines, one line each, with the kinds of box each serves. A line is a name, [user@]host[:port], its kinds, and optionally via=<jump host>, reset=machine, restart-after=<boxes> and labels=<words>, such as "build-1 192.0.2.21 linux" or "mac-mini 192.0.2.30 macos,macos-desktop". setup/ssh-pool/setup.sh, or setup-mac.sh on a Mac, prints the line for each machine. On a Mac, restart-after=<boxes> (0 to ${RESTART_AFTER_MOST}, default ${RESTART_AFTER_DEFAULT}, 0 means off) restarts the whole Mac during the reset after that many boxes since the last restart. The kind ios on a Mac lends iOS slots there, each a macOS user with its own device, for iOS boxes asked for with shared: true; ios:<slots> sets how many, where ${PRODUCT} would estimate them from the Mac.`,
     experimental_multiline: true,
     default: "",
   },
@@ -233,6 +236,7 @@ function parseMachine(line: string, lineNumber: number, problems: { push(message
   }
   let jump: SshPoolHost | null = null;
   let reset: "home" | "machine" = "home";
+  let restartAfterSet: number | null = null;
   const labels: string[] = [];
   for (const option of options) {
     const [key, value = ""] = option.split(/=(.*)/s);
@@ -242,6 +246,12 @@ function parseMachine(line: string, lineNumber: number, problems: { push(message
     } else if (key === "reset") {
       if (value !== "home" && value !== "machine") return bad(`Use reset=home or reset=machine for the machine on line ${lineNumber}.`);
       reset = value;
+    } else if (key === "restart-after") {
+      const boxes = Number(value);
+      if (!/^\d+$/.test(value) || boxes > RESTART_AFTER_MOST) {
+        return bad(`Give the machine on line ${lineNumber}'s restart-after=<boxes> as a whole number from 0 to ${RESTART_AFTER_MOST} (0 means off).`);
+      }
+      restartAfterSet = boxes;
     } else if (key === "labels" || key === "label") {
       for (const label of value.split(",")) {
         if (!LABEL.test(label)) return bad(`Use letters, digits, ".", "_" and "-" in the machine on line ${lineNumber}'s labels.`);
@@ -257,13 +267,18 @@ function parseMachine(line: string, lineNumber: number, problems: { push(message
     problems.push(`The machine on line ${lineNumber} is a Mac, which has no whole-machine reset. Remove reset=machine: its reset removes the box's user and makes a new one.`);
     return null;
   }
+  if (os === "linux" && restartAfterSet !== null) {
+    problems.push(`The machine on line ${lineNumber} is a Linux machine, and restart-after is only for a Mac. Remove restart-after=${restartAfterSet}.`);
+    return null;
+  }
   if (listsDocker && reset !== "machine") {
     problems.push(
       `The machine on line ${lineNumber} serves linux-docker, which needs reset=machine: Docker gives the box root, so only a whole-machine reset makes the machine clean. Remove linux-docker, or set up reset-machine as the setup guide says and add reset=machine, which gives its boxes Docker.`,
     );
     return null;
   }
-  return { name, admin, jump, kinds, os, docker: reset === "machine", reset, labels, ...(slotsMost !== undefined ? { slotsMost } : {}) };
+  const restartAfter = os === "macos" ? (restartAfterSet ?? RESTART_AFTER_DEFAULT) : null;
+  return { name, admin, jump, kinds, os, docker: reset === "machine", reset, labels, ...(slotsMost !== undefined ? { slotsMost } : {}), restartAfter };
 }
 
 export const SSH_POOL_PREFIX = "ssh-pool-";
