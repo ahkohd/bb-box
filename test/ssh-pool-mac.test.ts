@@ -171,7 +171,7 @@ test("status gives the pool the Linux helper's keys, and the Mac's user, console
     {
       helper: 2, arch: "arm64", boot: "6F0E2A1C-0000-4000-8000-000000000001", generation: 0, marker: "none", owner: null, hook: false,
       docker: false, systemd: false, cores: 8, memoryMiB: 16384, diskGiB: null, virt: "none", missing: [], enrolment: { node: "24.9.0", lacks: [] }, dirty: null,
-      mac: { version: "26.0", user: "bbx-0", console: "bbx-0", autologin: "bbx-0", fileVault: false, screenSharing: true, fullDisk: true, grants: null, requiredGrants: { state: "unknown", reason: "unreadable" }, xcode: { version: null, runtimes: [] }, leftovers: null, openHomes: null, sip: true, stream: false },
+      mac: { version: "26.0", user: "bbx-0", console: "bbx-0", autologin: "bbx-0", fileVault: false, screenSharing: true, fullDisk: true, grants: null, requiredGrants: { state: "unknown", reason: "unreadable" }, xcode: { version: null, runtimes: [] }, leftovers: null, openHomes: null, sip: true, stream: false, restart: { can: true, boxes: 0 } },
       slots: null,
     },
   );
@@ -2889,4 +2889,198 @@ test("when SIP turns on or the schema changes after claim, reset checks leftover
   assert.equal(sipUnreadable.status, 1);
   assert.match(sipUnreadable.stderr, /Full Disk Access/);
   assert.equal(existsSync(snapPath), true);
+});
+
+test("planned restarts count resets by boot ID from 0 on a new Mac, restart on the Nth reset, and reset count afterwards (144)", async () => {
+  const mac = readyMac();
+  assert.equal(mac.file("/var/db/bb-box/last-restart"), "boot=6F0E2A1C-0000-4000-8000-000000000001\ngeneration=0\n");
+  assert.deepEqual(parseStatus(mac.helper(["status"]).stdout).mac?.restart, { can: true, boxes: 0 });
+
+  assert.equal(mac.helper(["claim", "0"], CLAIM("box_0")).status, 0);
+  const first = mac.helper(["release", "0"], `${RELEASE("box_0")}restart-after=3\n`);
+  assert.deepEqual(first, { status: 0, stdout: "generation=1\nreleased=yes\n", stderr: "" });
+  assert.equal(count(mac, "shutdown -r now"), 0);
+  assert.deepEqual(parseStatus(mac.helper(["status"]).stdout).mac?.restart, { can: true, boxes: 1 });
+
+  assert.equal(mac.helper(["claim", "1"], CLAIM("box_1")).status, 0);
+  const second = mac.helper(["release", "1"], `${RELEASE("box_1")}restart-after=3\n`);
+  assert.deepEqual(second, { status: 0, stdout: "generation=2\nreleased=yes\n", stderr: "" });
+  assert.equal(count(mac, "shutdown -r now"), 0);
+  assert.deepEqual(parseStatus(mac.helper(["status"]).stdout).mac?.restart, { can: true, boxes: 2 });
+
+  mac.clock(1000);
+  assert.equal(mac.helper(["claim", "2"], CLAIM("box_2")).status, 0);
+  const third = mac.helper(["release", "2"], `${RELEASE("box_2")}restart-after=3\n`);
+  assert.deepEqual(third, { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  await waitForCall(mac, "shutdown -r now");
+  assert.match(mac.file("/var/db/bb-box/signin") ?? "", /^planned=1$/m);
+
+  mac.clock(1020);
+  assert.deepEqual(mac.helper(["release", "2"], RELEASE("box_2")), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  assert.deepEqual(mac.helper(["release", "2"], `${RELEASE("box_2")}restart-after=1\n`), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  await pause(2200);
+  assert.equal(count(mac, "shutdown -r now"), 1);
+
+  writeFileSync(join(mac.state, "boot"), "BOOT-AFTER-PLANNED-1\n");
+  mac.setConsole("bbx-3");
+  const done = mac.helper(["release", "2"], `${RELEASE("box_2")}restart-after=3\n`);
+  assert.deepEqual(done, { status: 0, stdout: "generation=3\nreleased=yes\n", stderr: "" });
+  assert.equal(mac.file("/var/db/bb-box/signs-in-by"), "loginwindow\n");
+  assert.equal(mac.file("/var/db/bb-box/last-restart"), "boot=BOOT-AFTER-PLANNED-1\ngeneration=3\n");
+  assert.deepEqual(parseStatus(mac.helper(["status"]).stdout).mac?.restart, { can: true, boxes: 0 });
+
+  assert.equal(mac.helper(["claim", "3"], CLAIM("box_3")).status, 0);
+  assert.deepEqual(mac.helper(["release", "3"], `${RELEASE("box_3")}restart-after=3\n`), { status: 0, stdout: "generation=4\nreleased=yes\n", stderr: "" });
+  assert.equal(count(mac, "shutdown -r now"), 1);
+  assert.deepEqual(parseStatus(mac.helper(["status"]).stdout).mac?.restart, { can: true, boxes: 1 });
+});
+
+test("planned restart leaves signs-in-by untouched on macOS 27 and when unset, and restart-after=1 restarts every reset (144)", async () => {
+  const mac27 = lentMac();
+  mac27.flag("macos", true, "27.0\n");
+  writeFileSync(join(mac27.root, "var/db/bb-box/signs-in-by"), "userspace\n");
+  mac27.clock(2000);
+  assert.deepEqual(mac27.helper(["release", "0"], `${RELEASE()}restart-after=1\n`), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  await waitForCall(mac27, "shutdown -r now");
+  writeFileSync(join(mac27.state, "boot"), "BOOT-27-2\n");
+  mac27.setConsole("bbx-1");
+  assert.deepEqual(mac27.helper(["release", "0"], `${RELEASE()}restart-after=1\n`), { status: 0, stdout: "generation=1\nreleased=yes\n", stderr: "" });
+  assert.equal(mac27.file("/var/db/bb-box/signs-in-by"), "userspace\n");
+
+  mac27.flag("loginwindow-waits");
+  assert.equal(mac27.helper(["claim", "1"], CLAIM("box_b")).status, 0);
+  mac27.clock(2100);
+  assert.deepEqual(mac27.helper(["release", "1"], RELEASE("box_b")), { status: EXIT.restoring, stdout: "signin=userspace\n", stderr: "" });
+  await waitForCall(mac27, "launchctl reboot userspace");
+
+  const unset = lentMac();
+  unset.flag("macos", true, "27.0\n");
+  unset.clock(3000);
+  assert.deepEqual(unset.helper(["release", "0"], `${RELEASE()}restart-after=1\n`), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  await waitForCall(unset, "shutdown -r now");
+  writeFileSync(join(unset.state, "boot"), "BOOT-UNSET-2\n");
+  unset.setConsole("bbx-1");
+  assert.deepEqual(unset.helper(["release", "0"], `${RELEASE()}restart-after=1\n`), { status: 0, stdout: "generation=1\nreleased=yes\n", stderr: "" });
+  assert.equal(unset.file("/var/db/bb-box/signs-in-by"), null);
+
+  unset.flag("loginwindow-waits");
+  assert.equal(unset.helper(["claim", "1"], CLAIM("box_b")).status, 0);
+  unset.clock(3100);
+  assert.deepEqual(unset.helper(["release", "1"], RELEASE("box_b")), { status: EXIT.restoring, stdout: "signin=userspace\n", stderr: "" });
+  await waitForCall(unset, "launchctl reboot userspace");
+});
+
+test("restart.can reports FileVault, automatic sign-in, kcpassword, and boot ID problems, and falls back when boot ID is unreadable (144)", () => {
+  const mac = readyMac();
+  mac.flag("filevault-on");
+  const fv = parseStatus(mac.helper(["status"]).stdout).mac?.restart;
+  assert.equal(fv?.can, false);
+  assert.match(fv && !fv.can ? fv.why : "", /FileVault is on/);
+  mac.flag("filevault-on", false);
+
+  writeFileSync(join(mac.state, "defaults/_Library_Preferences_com.apple.loginwindow/autoLoginUser"), "person\n");
+  const person = parseStatus(mac.helper(["status"]).stdout).mac?.restart;
+  assert.equal(person?.can, false);
+  assert.match(person && !person.can ? person.why : "", /Automatic sign-in is not set to a box user/);
+
+  writeFileSync(join(mac.state, "defaults/_Library_Preferences_com.apple.loginwindow/autoLoginUser"), "bbx-0\n");
+  writeFileSync(join(mac.root, "etc/kcpassword"), "wrong-bytes");
+  const badPw = parseStatus(mac.helper(["status"]).stdout).mac?.restart;
+  assert.equal(badPw?.can, false);
+  assert.match(badPw && !badPw.can ? badPw.why : "", /password file does not match bbx-0/);
+
+  writeFileSync(join(mac.state, "boot"), "\n");
+  const noBoot = parseStatus(mac.helper(["status"]).stdout).mac?.restart;
+  assert.equal(noBoot?.can, false);
+  assert.equal(noBoot?.boxes, null);
+  assert.match(noBoot && !noBoot.can ? noBoot.why : "", /cannot read the Mac's boot ID/);
+
+  assert.equal(mac.helper(["claim", "0"], CLAIM()).status, 0);
+  const fallback = mac.helper(["release", "0"], `${RELEASE()}restart-after=1\n`);
+  assert.deepEqual(fallback, { status: 0, stdout: "generation=1\nreleased=yes\n", stderr: "" });
+  assert.equal(count(mac, "shutdown -r now"), 0);
+});
+
+test("unplanned restart writes signs-in-by, crash mid-reset counts from marker+1, and operator restart while held counts from current generation (144)", async () => {
+  const mac = lentMac();
+  mac.flag("loginwindow-waits");
+  mac.clock(1000);
+  assert.equal(mac.helper(["release", "0"], RELEASE()).status, EXIT.restoring);
+  mac.clock(1060);
+  assert.equal(mac.helper(["release", "0"], RELEASE()).stdout, "signin=userspace\n");
+  mac.clock(1240);
+  assert.equal(mac.helper(["release", "0"], RELEASE()).stdout, "signin=restart\n");
+  await waitForCall(mac, "shutdown -r now");
+  writeFileSync(join(mac.state, "boot"), "BOOT-UNPLANNED\n");
+  mac.setConsole("bbx-1");
+  assert.deepEqual(mac.helper(["release", "0"], RELEASE()), { status: 0, stdout: "generation=1\nreleased=yes\n", stderr: "" });
+  assert.equal(mac.file("/var/db/bb-box/signs-in-by"), "restart\n");
+  assert.equal(mac.file("/var/db/bb-box/last-restart"), "boot=BOOT-UNPLANNED\ngeneration=1\n");
+  assert.deepEqual(parseStatus(mac.helper(["status"]).stdout).mac?.restart, { can: true, boxes: 0 });
+
+  mac.flag("loginwindow-waits", false);
+  const crash = readyMac();
+  assert.equal(crash.helper(["claim", "0"], CLAIM("box_0")).status, 0);
+  assert.equal(crash.helper(["release", "0"], RELEASE("box_0")).status, 0);
+  assert.equal(crash.helper(["claim", "1"], CLAIM("box_1")).status, 0);
+  crash.flag("loginwindow-waits");
+  crash.clock(2000);
+  assert.equal(crash.helper(["release", "1"], RELEASE("box_1")).status, EXIT.restoring);
+  assert.equal(crash.file("/var/db/bb-box/resetting") !== null, true);
+  writeFileSync(join(crash.state, "boot"), "BOOT-CRASH\n");
+  crash.setConsole("bbx-2");
+  assert.deepEqual(crash.helper(["release", "1"], RELEASE("box_1")), { status: 0, stdout: "generation=2\nreleased=yes\n", stderr: "" });
+  assert.equal(crash.file("/var/db/bb-box/last-restart"), "boot=BOOT-CRASH\ngeneration=2\n");
+  assert.deepEqual(parseStatus(crash.helper(["status"]).stdout).mac?.restart, { can: true, boxes: 0 });
+
+  const op = readyMac();
+  assert.equal(op.helper(["claim", "0"], CLAIM("box_0")).status, 0);
+  assert.equal(op.helper(["release", "0"], RELEASE("box_0")).status, 0);
+  assert.equal(op.helper(["claim", "1"], CLAIM("box_1")).status, 0);
+  writeFileSync(join(op.state, "boot"), "BOOT-HELD-OP\n");
+  assert.equal(op.helper(["release", "1"], `${RELEASE("box_1")}restart-after=2\n`).status, 0);
+  assert.equal(count(op, "shutdown -r now"), 0);
+  assert.equal(op.file("/var/db/bb-box/last-restart"), "boot=BOOT-HELD-OP\ngeneration=1\n");
+  assert.deepEqual(parseStatus(op.helper(["status"]).stdout).mac?.restart, { can: true, boxes: 1 });
+});
+
+test("first run after helper upgrade has unknown count, restarts once, status writes nothing, operator reset counts, bad number exits 2, and timeout fails (144)", async () => {
+  const mac = readyMac();
+  rmSync(join(mac.root, "var/db/bb-box/last-restart"));
+  const before = parseStatus(mac.helper(["status"]).stdout).mac?.restart;
+  assert.deepEqual(before, { can: true, boxes: null });
+  assert.equal(mac.file("/var/db/bb-box/last-restart"), null);
+
+  assert.equal(mac.helper(["claim", "0"], CLAIM("box_0")).status, 0);
+  mac.clock(4000);
+  assert.deepEqual(mac.helper(["release", "0"], `${RELEASE("box_0")}restart-after=30\n`), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  await waitForCall(mac, "shutdown -r now");
+  writeFileSync(join(mac.state, "boot"), "BOOT-KNOWN\n");
+  mac.setConsole("bbx-1");
+  assert.deepEqual(mac.helper(["release", "0"], `${RELEASE("box_0")}restart-after=30\n`), { status: 0, stdout: "generation=1\nreleased=yes\n", stderr: "" });
+  assert.deepEqual(parseStatus(mac.helper(["status"]).stdout).mac?.restart, { can: true, boxes: 0 });
+
+  assert.equal(mac.helper(["reset"]).status, 0);
+  assert.deepEqual(parseStatus(mac.helper(["status"]).stdout).mac?.restart, { can: true, boxes: 1 });
+
+  writeFileSync(join(mac.state, "boot"), "BOOT-STATUS-READONLY\n");
+  assert.deepEqual(parseStatus(mac.helper(["status"]).stdout).mac?.restart, { can: true, boxes: 0 });
+  assert.equal(mac.file("/var/db/bb-box/last-restart"), "boot=BOOT-KNOWN\ngeneration=1\n");
+
+  for (const bad of ["abc", "-1", "1.5", "", "1001"]) {
+    assert.equal(mac.helper(["release", "2"], `${RELEASE("box_x")}restart-after=${bad}\n`).status, EXIT.usage, `release bad=${bad}`);
+    assert.equal(mac.helper(["reset"], `restart-after=${bad}\n`).status, EXIT.usage, `reset bad=${bad}`);
+  }
+  assert.equal(mac.helper(["claim", "2"], `${CLAIM("box_x")}restart-after=5\n`).status, EXIT.usage);
+
+  const stuck = lentMac();
+  stuck.clock(5000);
+  assert.deepEqual(stuck.helper(["release", "0"], `${RELEASE()}restart-after=1\n`), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  await waitForCall(stuck, "shutdown -r now");
+  stuck.clock(5480);
+  assert.deepEqual(stuck.helper(["release", "0"], `${RELEASE()}restart-after=1\n`), {
+    status: 1,
+    stdout: "",
+    stderr: "The Mac did not sign bbx-1 in, even when it restarted. Check that FileVault is off and that the automatic login is bbx-1.\n",
+  });
 });

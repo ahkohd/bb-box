@@ -160,6 +160,10 @@ export type MacRequiredGrants =
   | { readonly state: "missing"; readonly missing: readonly RequiredMacGrantId[] }
   | { readonly state: "unknown"; readonly reason: MacGrantsUnknownReason };
 
+export type MacRestart =
+  | { readonly can: true; readonly boxes: number | null }
+  | { readonly can: false; readonly why: string; readonly boxes: number | null };
+
 /** A Mac's own status (047). */
 export interface MacStatus {
   /** macOS's version, such as 26.0. */
@@ -195,6 +199,7 @@ export interface MacStatus {
   readonly sip: boolean | null;
   /** setup-mac.sh built bb-box-stream, which streams the desktop as video (060). */
   readonly stream: boolean;
+  readonly restart: MacRestart | null;
 }
 
 /** The Xcode xcode-select chooses on a Mac (047). */
@@ -285,6 +290,19 @@ function parseRequiredGrants(value: string | undefined): MacRequiredGrants | nul
   return { state: "unknown", reason: "unknown" };
 }
 
+function parseMacRestart(values: ReadonlyMap<string, string>): MacRestart | null {
+  const can = values.get("restart.can");
+  if (can !== "yes" && can !== "no") return null;
+  const boxes = whole(values.get("restart.boxes"));
+  if (can === "yes") return { can: true, boxes };
+  return { can: false, why: values.get("restart.why") || "The Mac did not say why it cannot restart.", boxes };
+}
+
+export function restartAfterToSend(restartAfter: number | null, status: MacStatus | null): number | null {
+  if (restartAfter === null || restartAfter <= 0) return null;
+  return status?.restart?.can ? restartAfter : null;
+}
+
 export function parseStatus(stdout: string): MachineStatus {
   const values = fields(stdout);
   const marker = values.get("marker");
@@ -338,6 +356,7 @@ export function parseStatus(stdout: string): MachineStatus {
             openHomes: values.has("openhomes") ? words(values.get("openhomes")) : null,
             sip: values.get("sip") === "1" ? true : values.get("sip") === "0" ? false : null,
             stream: values.get("stream") === "1",
+            restart: parseMacRestart(values),
           }
         : null,
     slots: parseSlotsSummary(values),
@@ -376,8 +395,13 @@ export function claimInput(installId: string, box: BoxIdentity, publicKey: strin
 }
 
 /** A release's or reset's input. With no box, a release matches only a machine already resetting. */
-export function releaseInput(installId: string, box: string | null): string {
-  return [`install=${value(installId)}`, ...(box ? [`box=${value(box)}`] : []), ""].join("\n");
+export function releaseInput(installId: string, box: string | null, restartAfter?: number | null): string {
+  return [
+    `install=${value(installId)}`,
+    ...(box ? [`box=${value(box)}`] : []),
+    ...(restartAfter !== undefined && restartAfter !== null ? [`restart-after=${restartAfter}`] : []),
+    "",
+  ].join("\n");
 }
 
 /** A Mac's grant's input (058): the box's labels, the program, each permission, and automation's target. */

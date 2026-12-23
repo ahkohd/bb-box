@@ -514,6 +514,10 @@ fi
 if [ "$(value console)" != "$(value autologin)" ]; then
   echo "$step. Restart the Mac, so that it signs in the first box user, $(value autologin)."
 fi
+if [ "$(value restart.boxes)" = unknown ]; then
+  echo
+  echo "The helper does not know yet how many boxes have run since the last restart. The next reset restarts the whole Mac once, unless the Mac's line has restart-after=0."
+fi
 if [ -n "$snapshots" ]; then
   echo
   echo "For snapshots, which bb-box does not take on pool machines yet, it reported: box homes on $(probed filesystem) under $(probed homes), home snapshots $(probed home), snapshot hook $(probed hook). bb box doctor shows what each machine could offer."

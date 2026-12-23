@@ -9,8 +9,8 @@
 #                                 posts, which take seconds
 #                                 xcode: finds Xcode's Simulator runtimes again, which takes seconds
 #   machine claim <generation>    stdin: install, box, thread, name, kind, created, key
-#   machine release <generation>  stdin: install, and box unless the box is not known
-#   machine reset                 stdin: install, or nothing when an operator runs it
+#   machine release <generation>  stdin: install, box unless the box is not known, and optional restart-after=<n>
+#   machine reset                 stdin: install and optional restart-after=<n>, or nothing when an operator runs it
 #   machine display <generation>  stdin: install, box
 #   machine grant                 stdin: install, box, program, permission (repeated), target
 #   machine granted <generation>  stdin: install, box
@@ -29,8 +29,9 @@
 #
 # Input on stdin is one name=value per line. The state lives in /var/db/bb-box:
 #
-#   generation   completed resets, written last by each reset
-#   owner        the box that holds the Mac; made with ln, so one claim wins
+#   generation    completed resets, written last by each reset
+#   last-restart  boot ID and reset generation at the last restart (empty when unknown)
+#   owner         the box that holds the Mac; made with ln, so one claim wins
 #   resetting    the owner marker, renamed when its reset starts
 #   passwords/   each box user's password, which only root can read
 #   signin       how the reset is signing the next user in, and since when
@@ -139,7 +140,79 @@ now() { date +%s; }
 # Writes stdin to a file in one step.
 put() { cat >"$1.new.$$" && mv -f "$1.new.$$" "$1"; }
 # Changes when the Mac starts again.
-boot_id() { sysctl -n kern.bootsessionuuid 2>/dev/null || echo unknown; }
+boot_id() {
+  id=$(sysctl -n kern.bootsessionuuid 2>/dev/null | head -n 1 | tr -d '\r')
+  case $id in
+    '' | unknown | *[![:graph:]]*) echo unknown ;;
+    *) printf '%s\n' "$id" ;;
+  esac
+}
+filevault_off() { fdesetup status 2>/dev/null | grep -qx 'FileVault is Off\.'; }
+autologin_matches() {
+  [ -s "$STATE/passwords/$1" ] &&
+    [ "$(defaults read "$LOGINWINDOW" autoLoginUser 2>/dev/null)" = "$1" ] &&
+    kcpassword <"$STATE/passwords/$1" | cmp -s - "$ROOT/etc/kcpassword"
+}
+note_restart() {
+  present_boot=$(boot_id)
+  [ "$present_boot" != unknown ] || return 0
+  if [ -f "$STATE/last-restart" ]; then
+    recorded_boot=$(field "$STATE/last-restart" boot)
+    [ "$recorded_boot" != "$present_boot" ] || return 0
+    if [ -e "$STATE/resetting" ]; then
+      marker_gen=$(field "$STATE/resetting" generation)
+      if number "$marker_gen"; then recorded_gen=$((marker_gen + 1)); else recorded_gen=$(generation); fi
+    else
+      recorded_gen=$(generation)
+    fi
+    number "$recorded_gen" || recorded_gen=''
+  elif [ "${1:-}" = new ]; then
+    recorded_gen=0
+  else
+    recorded_gen=''
+  fi
+  printf 'boot=%s\ngeneration=%s\n' "$present_boot" "$recorded_gen" | put "$STATE/last-restart"
+}
+restart_boxes() {
+  present_boot=$1
+  [ "$present_boot" != unknown ] || { echo unknown; return 0; }
+  [ -f "$STATE/last-restart" ] || { echo unknown; return 0; }
+  recorded_boot=$(field "$STATE/last-restart" boot)
+  [ -n "$recorded_boot" ] || { echo unknown; return 0; }
+  if [ "$recorded_boot" != "$present_boot" ]; then
+    echo 0
+    return 0
+  fi
+  recorded_gen=$(field "$STATE/last-restart" generation)
+  current_gen=$(generation)
+  number "$recorded_gen" && number "$current_gen" || { echo unknown; return 0; }
+  if [ "$current_gen" -lt "$recorded_gen" ]; then echo 0; else echo $((current_gen - recorded_gen)); fi
+}
+can_restart() {
+  restart_why=''
+  boot=$(boot_id)
+  if [ "$boot" = unknown ]; then
+    restart_why="The helper cannot read the Mac's boot ID, so it cannot count resets since the last restart."
+    return 1
+  fi
+  if ! filevault_off; then
+    restart_why="FileVault is on, so the Mac waits for a password after a restart and signs no box user in."
+    return 1
+  fi
+  login_user=$(defaults read "$LOGINWINDOW" autoLoginUser 2>/dev/null)
+  case $login_user in
+    "$PREFIX"*) ;;
+    *)
+      restart_why="Automatic sign-in is not set to a box user, so the Mac would not sign a box user in after a restart."
+      return 1
+      ;;
+  esac
+  if ! autologin_matches "$login_user"; then
+    restart_why="The automatic sign-in password file does not match $login_user, so the Mac would not sign $login_user in after a restart."
+    return 1
+  fi
+  return 0
+}
 # A user's attribute in the local directory, such as its UniqueID.
 # dscl names an attribute outside Open Directory's standard set, such as
 # IsHidden, with dsAttrTypeNative: before it.
@@ -206,8 +279,10 @@ later() {
 
 # Reads name=value lines from stdin. "optional" allows no input, and reads none from a terminal.
 read_input() {
-  install='' box='' thread='' name='' kind='' created='' key=''
-  if [ "${1:-}" = optional ] && [ -t 0 ]; then return 0; fi
+  install='' box='' thread='' name='' kind='' created='' key='' restart_after=0
+  mode=${1:-required}
+  allow_restart_after=${2:-}
+  if [ "$mode" = optional ] && [ -t 0 ]; then return 0; fi
   while IFS= read -r line || [ -n "$line" ]; do
     case $line in
       install=*) install=${line#install=} ;;
@@ -217,11 +292,17 @@ read_input() {
       kind=*) kind=${line#kind=} ;;
       created=*) created=${line#created=} ;;
       key=*) key=${line#key=} ;;
+      restart-after=*)
+        [ "$allow_restart_after" = restart-after ] || quit 2 "Unknown input: restart-after."
+        val=${line#restart-after=}
+        number "$val" && [ "$val" -le 1000 ] || quit 2 "restart-after must be a whole number from 0 to 1000."
+        restart_after=$val
+        ;;
       '') ;;
       *) quit 2 "Unknown input: ${line%%=*}." ;;
     esac
   done
-  [ -n "$install" ] || [ "${1:-}" = optional ] || quit 2 "The input needs install=."
+  [ -n "$install" ] || [ "$mode" = optional ] || quit 2 "The input needs install=."
 }
 
 # The box users in group $1.
@@ -578,7 +659,14 @@ status() {
   echo "user=$user"
   echo "console=$(console)"
   echo "autologin=$(defaults read "$LOGINWINDOW" autoLoginUser 2>/dev/null)"
-  if fdesetup status 2>/dev/null | grep -qx 'FileVault is Off\.'; then echo filevault=0; else echo filevault=1; fi
+  if filevault_off; then echo filevault=0; else echo filevault=1; fi
+  if can_restart; then
+    echo restart.can=yes
+  else
+    echo restart.can=no
+    echo "restart.why=$restart_why"
+  fi
+  echo "restart.boxes=$(restart_boxes "$boot")"
   if launchctl print system/com.apple.screensharing >/dev/null 2>&1; then echo screensharing=1; else echo screensharing=0; fi
   if full_disk; then fulldisk_state=1; else fulldisk_state=0; fi
   echo "fulldisk=$fulldisk_state"
@@ -740,9 +828,8 @@ automatic_login() {
   user=$1
   secret=$STATE/passwords/$user
   [ -s "$secret" ] || fail "Box user $user has no password in $STATE/passwords."
-  if [ "$(defaults read "$LOGINWINDOW" autoLoginUser 2>/dev/null)" = "$user" ] &&
-    kcpassword <"$secret" | cmp -s - "$ROOT/etc/kcpassword"; then return 0; fi
-  fdesetup status 2>/dev/null | grep -qx 'FileVault is Off\.' ||
+  if autologin_matches "$user"; then return 0; fi
+  filevault_off ||
     fail "FileVault is on, so the Mac cannot sign box users in by itself. Turn FileVault off."
   (umask 077 && kcpassword <"$secret" >"$ROOT/etc/kcpassword.new") &&
     chown root:wheel "$ROOT/etc/kcpassword.new" && mv -f "$ROOT/etc/kcpassword.new" "$ROOT/etc/kcpassword" ||
@@ -783,7 +870,13 @@ begin_sign_in() {
     '' | root | "$PREFIX"*) ;;
     *) fail "$who is signed in at the Mac's console, so the Mac cannot sign the next box's user in. Sign $who out, then reset the Mac: sudo /usr/local/libexec/bb-box/machine reset" ;;
   esac
-  printf 'user=%s\nmethod=%s\nsince=%s\n' "$1" "$2" "$(now)" | put "$STATE/signin"
+  planned=''
+  if [ "$(field "$STATE/signin" user)" = "$1" ] && [ "$(field "$STATE/signin" planned)" = 1 ]; then planned=1; fi
+  if [ -n "$planned" ]; then
+    printf 'user=%s\nmethod=%s\nsince=%s\nplanned=1\n' "$1" "$2" "$(now)" | put "$STATE/signin"
+  else
+    printf 'user=%s\nmethod=%s\nsince=%s\n' "$1" "$2" "$(now)" | put "$STATE/signin"
+  fi
   case $2 in
     loginwindow) launchctl kickstart -k system/com.apple.loginwindow >/dev/null 2>&1 ;;
     userspace) later launchctl reboot userspace ;;
@@ -797,7 +890,8 @@ sign_in() {
   user=$1
   if [ "$(console)" = "$user" ]; then
     method=$(field "$STATE/signin" method)
-    [ -z "$method" ] || echo "$method" | put "$STATE/signs-in-by"
+    planned=$(field "$STATE/signin" planned)
+    [ -z "$method" ] || [ "$planned" = 1 ] || echo "$method" | put "$STATE/signs-in-by"
     rm -f "$STATE/signin"
     return 0
   fi
@@ -2094,6 +2188,7 @@ claim() {
   if [ -e "$STATE/owner" ] || [ -e "$STATE/resetting" ]; then quit 3 "Another box holds the Mac."; fi
   current=$(generation)
   number "$current" || quit 5 "The Mac has no reset generation in $STATE. Run bb-box's setup-mac.sh on it."
+  note_restart
   [ "$current" = "$expected" ] || quit 6 "The Mac is at reset generation $current, not $expected."
   user=$PREFIX$current
   problem=$(dirt "$user" | head -n 1)
@@ -2142,6 +2237,7 @@ finish() {
   marker=$1
   held=$(field "$marker" generation)
   number "$held" || fail "$marker has no generation."
+  note_restart
   if [ "$marker" = "$STATE/owner" ]; then
     mv -f "$STATE/owner" "$STATE/resetting" || fail "Could not mark the Mac as resetting."
     marker=$STATE/resetting
@@ -2179,11 +2275,19 @@ finish() {
   # loginwindow alone leaves this helper running, so it starts now and signs
   # the user in while step 4 runs. The other ways wait for step 5.
   if [ "$(console)" != "$next_user" ] && [ "$(field "$STATE/signin" user)" != "$next_user" ]; then
-    method=$(first_way)
-    case $method in
-      userspace | restart) printf 'user=%s\nmethod=%s\nsince=\n' "$next_user" "$method" | put "$STATE/signin" ;;
-      *) begin_sign_in "$next_user" loginwindow ;;
-    esac
+    if [ "${restart_after:-0}" -gt 0 ] && can_restart; then
+      boxes=$(restart_boxes "$boot")
+      if [ "$boxes" = unknown ] || [ $((boxes + 1)) -ge "$restart_after" ]; then
+        printf 'user=%s\nmethod=restart\nsince=\nplanned=1\n' "$next_user" | put "$STATE/signin"
+      fi
+    fi
+    if [ "$(field "$STATE/signin" user)" != "$next_user" ]; then
+      method=$(first_way)
+      case $method in
+        userspace | restart) printf 'user=%s\nmethod=%s\nsince=\n' "$next_user" "$method" | put "$STATE/signin" ;;
+        *) begin_sign_in "$next_user" loginwindow ;;
+      esac
+    fi
   fi
 
   # 4. Remove the old box users, with everything they own. A user's record
@@ -2216,7 +2320,7 @@ release() {
   expected=${1:-}
   number "$expected" || quit 2 "usage: machine release <generation>"
   [ $# -le 1 ] || quit 2 "A Mac has no whole-machine reset. usage: machine release <generation>"
-  read_input
+  read_input required restart-after
   lock 900
   if [ -e "$STATE/owner" ]; then
     marker=$STATE/owner
@@ -2242,7 +2346,7 @@ release() {
 # signs the next user in.
 reset() {
   [ $# -eq 0 ] || quit 2 "A Mac has no whole-machine reset. usage: machine reset"
-  read_input optional
+  read_input optional restart-after
   lock 900
   if [ -e "$STATE/owner" ]; then
     quit 4 "Box $(field "$STATE/owner" name) of bb-box install $(field "$STATE/owner" install) holds the Mac. Release the box first."
@@ -2334,7 +2438,12 @@ vm_granted() { # user
 # Mac instead.
 init() {
   lock 60
-  number "$(generation)" || echo 0 | put "$STATE/generation"
+  if number "$(generation)"; then
+    note_restart
+  else
+    echo 0 | put "$STATE/generation"
+    note_restart new
+  fi
   current=$(generation)
   if [ ! -e "$STATE/owner" ] && [ ! -e "$STATE/resetting" ]; then
     user=$PREFIX$current

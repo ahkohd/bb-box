@@ -83,10 +83,15 @@ bb box backend set ssh-pool \
 
 Give one `--add-line known-hosts=...` for each host key line `setup.sh`
 printed. A machines line is
-`<name> [user@]host[:port] <kinds> [via=<jump host>] [reset=machine] [labels=<words>]`.
+`<name> [user@]host[:port] <kinds> [via=<jump host>] [reset=machine] [restart-after=<boxes>] [labels=<words>]`.
 `ios:<slots>` on a Mac's line sets its iOS slots. `reset=machine` means the
 machine has a whole-machine reset, so its boxes get Docker; boxes have Docker
-only when every line has it.
+only when every line has it. `restart-after=<boxes>` is for Macs only (0 to
+1000, default 30, 0 turns it off): the reset restarts the whole Mac after that
+many boxes since the last restart, tracked by `kern.bootsessionuuid` in
+`/var/db/bb-box/last-restart`. The count does not include iOS slot users. On
+the first reset after updating the helper on an existing Mac, the count is
+unknown and the Mac restarts once.
 
 To take a machine out: `bb box backend set ssh-pool --remove-line
 machines=build-1 --remove-line known-hosts=192.0.2.21`. It is refused while
@@ -95,7 +100,7 @@ the machine holds a box.
 ## Check and prove
 
 The checks should pass for each machine: SSH, the helper, its architecture,
-its sizes, and on a Mac its desktop, system privacy grants and Xcode. A Mac
+its sizes, and on a Mac its desktop, system privacy grants, restarts and Xcode. A Mac
 missing a required privacy grant is held back from `macos-desktop` while it
 still serves `macos`, and the doctor's `privacy grants` check names each
 missing grant with the System Settings steps to turn it on. A machine smaller than the

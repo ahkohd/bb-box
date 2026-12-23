@@ -34,6 +34,9 @@
 //   display-user     the user display gives instead of the box user
 //   no-signing       granted says the box user has no signing identity
 //   stream           status says the Mac has bb-box-stream, its desktop as video (060)
+//   no-restart       status leaves out restart.can, restart.why and restart.boxes, as an older helper does
+//   restart-cannot   status says restart.can=no with this reason
+//   restart-boxes    status says this restart.boxes value instead of 0
 import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -95,6 +98,12 @@ function macLines(extra) {
   lines.push(`filevault=${flag("filevault-on") !== null ? 1 : 0}`, `screensharing=${flag("no-screensharing") !== null ? 0 : 1}`, `fulldisk=${flag("no-fulldisk") !== null ? 0 : 1}`, `sip=${flag("sip-off") !== null ? 0 : 1}`);
   if (flag("no-tcc-grants") === null) lines.push(`tcc_grants=${flag("tcc-grants") ?? "ok"}`);
   lines.push(`stream=${flag("stream") !== null ? 1 : 0}`);
+  if (flag("no-restart") === null) {
+    const why = flag("restart-cannot");
+    if (why !== null) lines.push("restart.can=no", `restart.why=${why || "FileVault is on."}`);
+    else lines.push("restart.can=yes");
+    lines.push(`restart.boxes=${flag("restart-boxes") ?? "0"}`);
+  }
   if (flag("no-status-xcode") === null) lines.push(...(extra === "xcode" ? foundXcode() : knownXcode()));
   if (extra === "grants") {
     const [accessibility, screenRecording, input = "1"] = (flag("grants") ?? "1,1,1").split(",");
@@ -280,6 +289,7 @@ function finish(kind, mode) {
 function release(expected, mode) {
   if (!/^\d+$/.test(expected ?? "") || (mac && mode !== undefined)) quit(EXIT.usage, `usage: machine release <generation>${mac ? "" : " [machine]"}`);
   const values = input();
+  writeFileSync(join(state, "last-release-input"), JSON.stringify(values));
   const kind = marker();
   if (kind === "none") {
     const current = generation();
@@ -297,6 +307,7 @@ function release(expected, mode) {
 function reset(mode) {
   if (mac && mode !== undefined) quit(EXIT.usage, "usage: machine reset");
   const values = input();
+  writeFileSync(join(state, "last-reset-input"), JSON.stringify(values));
   let kind = marker();
   if (kind === "owner") quit(EXIT.notOurs, "A box holds the machine. Release the box first.");
   if (kind === "none") {

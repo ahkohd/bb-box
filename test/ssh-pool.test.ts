@@ -11,9 +11,9 @@ import { describe, it } from "node:test";
 import { adviceIn, factsOnly } from "../src/core/advice.ts";
 import { agentMessageOf } from "../src/backends/types.ts";
 import { overlapChecks } from "../src/backends/index.ts";
-import { SshPoolBackend, type SshPoolBackendOptions } from "../src/backends/ssh-pool/backend.ts";
+import { MAC_SILENCE_MS, SshPoolBackend, type SshPoolBackendOptions } from "../src/backends/ssh-pool/backend.ts";
 import { hostKeysFor, parseSshPoolSettings, parseTarget, type SshPoolConfig } from "../src/backends/ssh-pool/config.ts";
-import { outOfServiceFact, parseStatus } from "../src/backends/ssh-pool/protocol.ts";
+import { outOfServiceFact, parseStatus, releaseInput, restartAfterToSend } from "../src/backends/ssh-pool/protocol.ts";
 import { CUA_VERSION, TartBackend } from "../src/backends/tart/backend.ts";
 import { BackendError, type AcquireHooks, type Backend, type BackendStorage, type BoxIdentity, type MachineSize, type Capacity, type Guest } from "../src/backends/types.ts";
 import { conformance, identity, recordingHooks, releaseHooks, sizeOf } from "./conformance/suite.ts";
@@ -119,6 +119,7 @@ describe("SSH host pool settings", () => {
       docker: false,
       reset: "home",
       labels: [],
+      restartAfter: null,
     });
     assert.deepEqual(parsed.machines[1], {
       name: "build-2",
@@ -129,6 +130,7 @@ describe("SSH host pool settings", () => {
       docker: true,
       reset: "machine",
       labels: ["fast", "big"],
+      restartAfter: null,
     });
     assert.equal(parsed.privateKey, null, "BB Box makes a key when none is given");
   });
@@ -174,6 +176,15 @@ describe("SSH host pool settings", () => {
     assert.match(problems(settings("a 192.0.2.21 linux", { "ssh-pool-ssh-private-key": "not a key" })), /whole SSH private key/);
     const keyed = parseSshPoolSettings(settings("a 192.0.2.21 linux", { "ssh-pool-ssh-private-key": KEY }));
     assert.ok(keyed.enabled && keyed.ok && keyed.config.privateKey?.startsWith("-----BEGIN OPENSSH PRIVATE KEY-----"));
+  });
+
+  it("parses restart-after on Mac lines with default 30, allows 0 and 1 to 1000, and rejects bad values or Linux lines", () => {
+    const parsed = config("m1 192.0.2.31 macos\nm2 192.0.2.32 macos restart-after=0\nm3 192.0.2.33 macos restart-after=15\nm4 192.0.2.34 macos restart-after=1000\nl1 192.0.2.35 linux");
+    assert.deepEqual(parsed.machines.map((m) => [m.name, m.restartAfter]), [["m1", 30], ["m2", 0], ["m3", 15], ["m4", 1000], ["l1", null]]);
+    for (const bad of ["-1", "1001", "1.5", "abc", ""]) {
+      assert.match(problems(settings(`m1 192.0.2.31 macos restart-after=${bad}`)), /line 1.*restart-after=<boxes>.*0 to 1000/);
+    }
+    assert.match(problems(settings("l1 192.0.2.35 linux restart-after=10")), /line 1.*Linux.*only for a Mac.*Remove restart-after=10/);
   });
 });
 
@@ -1048,11 +1059,11 @@ describe("An SSH host pool of Macs (047)", () => {
     const check = (id: string) => doctor.checks.find((other) => other.id === id);
     const status = (name: string) => doctor.checks.filter((other) => other.id.startsWith(`machine.${name}.`)).map((other) => `${other.id.split(".")[2]} ${other.status}`);
     assert.equal(doctor.ok, false);
-    assert.deepEqual(status("good"), ["ssh ok", "helper ok", "arch ok", "tools ok", "filevault ok", "signin ok", "fulldisk ok", "homes ok", "sip ok", "xcode ok", "screensharing ok", "privacy ok", "grants ok", "input ok", "state ok", "sizes ok", "snapshots ok"]);
+    assert.deepEqual(status("good"), ["ssh ok", "helper ok", "arch ok", "tools ok", "filevault ok", "signin ok", "fulldisk ok", "homes ok", "sip ok", "restart ok", "xcode ok", "screensharing ok", "privacy ok", "grants ok", "input ok", "state ok", "sizes ok", "snapshots ok"]);
     assert.equal(check("machine.good.arch")?.detail, "macOS 26.0 on arm64.");
     assert.equal(check("machine.good.sizes")?.detail, "good holds macos and macos-desktop boxes at the default sizes.");
     assert.equal(check("machine.good.tools")?.detail, "Everything the helper, enrolment and the thread's GitHub access need, with Node.js 24.21.0.");
-    assert.deepEqual(status("bad"), ["ssh ok", "helper ok", "arch ok", "tools ok", "filevault fail", "signin fail", "fulldisk fail", "homes warn", "sip ok", "xcode ok", "screensharing fail", "privacy ok", "grants fail", "input fail", "state warn", "sizes ok", "snapshots ok"]);
+    assert.deepEqual(status("bad"), ["ssh ok", "helper ok", "arch ok", "tools ok", "filevault fail", "signin fail", "fulldisk fail", "homes warn", "sip ok", "restart ok", "xcode ok", "screensharing fail", "privacy ok", "grants fail", "input fail", "state warn", "sizes ok", "snapshots ok"]);
     // People's homes box users can enter, with the fix (047).
     assert.match(check("machine.bad.homes")!.detail, /^Box users can enter the homes of person, other, which macOS makes readable to the staff group they are in/);
     assert.equal(check("machine.bad.homes")?.fix, "On bad, as an administrator: sudo chmod 700 /Users/person /Users/other");
@@ -1067,7 +1078,7 @@ describe("An SSH host pool of Macs (047)", () => {
     assert.match(check("machine.bad.state")!.detail, /^Out of service: FileVault is on/);
     assert.deepEqual(status("away").filter((line) => /signin|grants|input/.test(line)), ["signin fail", "grants warn", "input warn"]);
     assert.equal(check("machine.away.signin")?.detail, "Box user bbx-0 is not signed in at the console.");
-    assert.deepEqual(status("headless"), ["ssh ok", "helper ok", "arch ok", "tools fail", "filevault ok", "signin ok", "fulldisk ok", "homes ok", "sip ok", "xcode ok", "state ok", "sizes warn", "snapshots ok"]);
+    assert.deepEqual(status("headless"), ["ssh ok", "helper ok", "arch ok", "tools fail", "filevault ok", "signin ok", "fulldisk ok", "homes ok", "sip ok", "restart ok", "xcode ok", "state ok", "sizes warn", "snapshots ok"]);
     assert.equal(check("machine.headless.tools")?.fix, "On headless: Install Node.js 22.19 or newer with Homebrew: brew install node. BB's installer needs it to enrol a box. Install git and gh with Homebrew: brew install git gh.");
     assert.equal(check("machine.headless.sizes")?.detail, "headless has 8 cores, 6 GiB memory, 200 GiB free disk. It cannot hold a macos box at any of its presets, the smallest 4 cores, 8 GiB memory.");
     assert.equal(check("machine.headless.sizes")?.fix, "Give headless more memory, or make the presets of macos smaller in BB Box's settings, under Kinds.");
@@ -1423,5 +1434,67 @@ describe("An SSH host pool of Macs (047)", () => {
     clearFlag(host, "fail-reset-message");
     await backend.returnToService("mini");
     await backend.dispose();
+  });
+
+  it("sends restart-after only when enabled and supported, covers a full boot in MAC_SILENCE_MS, and reports restart status in doctor (144)", async () => {
+    const can = { restart: { can: true as const, boxes: 12 } } as Parameters<typeof restartAfterToSend>[1];
+    const cannot = { restart: { can: false as const, why: "FileVault is on.", boxes: 4 } } as Parameters<typeof restartAfterToSend>[1];
+    const oldHelper = { restart: null } as Parameters<typeof restartAfterToSend>[1];
+    assert.equal(restartAfterToSend(30, can), 30);
+    assert.equal(restartAfterToSend(0, can), null);
+    assert.equal(restartAfterToSend(null, can), null);
+    assert.equal(restartAfterToSend(30, cannot), null);
+    assert.equal(restartAfterToSend(30, oldHelper), null);
+    assert.equal(releaseInput("inst_a", "box_a"), "install=inst_a\nbox=box_a\n");
+    assert.equal(releaseInput("inst_a", "box_a", 30), "install=inst_a\nbox=box_a\nrestart-after=30\n");
+    assert.ok(MAC_SILENCE_MS > 480_000 && MAC_SILENCE_MS < 15 * 60_000, `MAC_SILENCE_MS=${MAC_SILENCE_MS}`);
+
+    const readJson = (host: string, name: string) => JSON.parse(spawnSync("cat", [join(fake.home(host), ".bb-box-state", name)], { encoding: "utf8" }).stdout);
+    mac("192.0.2.150", { "restart-boxes": "12" });
+    mac("192.0.2.151", { "restart-boxes": "unknown" });
+    mac("192.0.2.152", { "restart-cannot": "FileVault is on, so the Mac waits.", "restart-boxes": "4" });
+    mac("192.0.2.153", { "no-restart": "" });
+    mac("192.0.2.154", { "restart-boxes": "7" });
+    mac("192.0.2.155", { "restart-boxes": "30" });
+    const { backend } = pool([
+      "on 192.0.2.150 macos restart-after=30",
+      "unk 192.0.2.151 macos",
+      "cant 192.0.2.152 macos",
+      "old 192.0.2.153 macos",
+      "off 192.0.2.154 macos restart-after=0",
+      "due 192.0.2.155 macos restart-after=30",
+    ].join("\n"));
+
+    const doctor = await backend.doctor();
+    const check = (name: string) => doctor.checks.find((other) => other.id === `machine.${name}.restart`);
+    assert.deepEqual([check("on")?.status, check("on")?.detail], ["ok", "12 of 30 boxes since the last restart. The reset after box 30 restarts the whole Mac."]);
+    assert.deepEqual([check("due")?.status, check("due")?.detail], ["ok", "30 of 30 boxes since the last restart. The next reset restarts the whole Mac."]);
+    assert.deepEqual([check("unk")?.status, check("unk")?.detail], ["ok", "The count of boxes since the last restart is not known yet. The next reset restarts the whole Mac."]);
+    assert.deepEqual([check("cant")?.status, check("cant")?.detail], ["warn", "FileVault is on, so the Mac waits. BB Box never restarts it. 4 boxes since the last restart."]);
+    assert.deepEqual([check("old")?.status, check("old")?.detail, check("old")?.fix], ["warn", "The helper is older and does not say whether the Mac can restart, so BB Box never restarts it.", "Run setup/ssh-pool/setup-mac.sh on old with sudo again."]);
+    assert.deepEqual([check("off")?.status, check("off")?.detail], ["ok", "Off (restart-after=0). BB Box never restarts the whole Mac. 7 boxes since the last restart."]);
+
+    for (const [name, host, expected] of [
+      ["on", "192.0.2.150", "30"],
+      ["cant", "192.0.2.152", undefined],
+      ["old", "192.0.2.153", undefined],
+      ["off", "192.0.2.154", undefined],
+    ] as const) {
+      const box = identity("macos", sizeOf("macos"));
+      const { backend: single } = pool(`${name} ${host} macos restart-after=${name === "off" ? 0 : 30}`);
+      const guest = await single.acquire(box, null, recordingHooks().hooks, AbortSignal.timeout(20_000));
+      await single.release(guest, releaseHooks().hooks);
+      assert.equal(readJson(host, "last-release-input")["restart-after"], expected, `release ${name}`);
+      await single.dispose();
+    }
+
+    const { backend: rts } = pool("on 192.0.2.150 macos restart-after=12");
+    setFlag("192.0.2.150", "fail-reset", "boom");
+    const held = await acquire(rts, "macos");
+    await rts.release(held.guest, releaseHooks().hooks);
+    clearFlag("192.0.2.150", "fail-reset");
+    await rts.returnToService!("on");
+    assert.equal(readJson("192.0.2.150", "last-reset-input")["restart-after"], "12");
+    await Promise.all([rts.dispose(), backend.dispose()]);
   });
 });
