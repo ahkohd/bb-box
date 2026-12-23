@@ -34,9 +34,6 @@
 //   display-user     the user display gives instead of the box user
 //   no-signing       granted says the box user has no signing identity
 //   stream           status says the Mac has bb-box-stream, its desktop as video (060)
-//   no-restart       status leaves out restart.can, restart.why and restart.boxes, as an older helper does
-//   restart-cannot   status says restart.can=no with this reason
-//   restart-boxes    status says this restart.boxes value instead of 0
 import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 

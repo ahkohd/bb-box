@@ -1456,6 +1456,7 @@ describe("An SSH host pool of Macs (047)", () => {
     mac("192.0.2.153", { "no-restart": "" });
     mac("192.0.2.154", { "restart-boxes": "7" });
     mac("192.0.2.155", { "restart-boxes": "30" });
+    mac("192.0.2.156", { "restart-boxes": "29" });
     const { backend } = pool([
       "on 192.0.2.150 macos restart-after=30",
       "unk 192.0.2.151 macos",
@@ -1463,11 +1464,13 @@ describe("An SSH host pool of Macs (047)", () => {
       "old 192.0.2.153 macos",
       "off 192.0.2.154 macos restart-after=0",
       "due 192.0.2.155 macos restart-after=30",
+      "next 192.0.2.156 macos restart-after=30",
     ].join("\n"));
 
     const doctor = await backend.doctor();
     const check = (name: string) => doctor.checks.find((other) => other.id === `machine.${name}.restart`);
-    assert.deepEqual([check("on")?.status, check("on")?.detail], ["ok", "12 of 30 boxes since the last restart. The reset after box 30 restarts the whole Mac."]);
+    assert.deepEqual([check("on")?.status, check("on")?.detail], ["ok", "12 of 30 boxes since the last restart. The reset after 18 more boxes restarts the whole Mac."]);
+    assert.deepEqual([check("next")?.status, check("next")?.detail], ["ok", "29 of 30 boxes since the last restart. The next reset restarts the whole Mac."]);
     assert.deepEqual([check("due")?.status, check("due")?.detail], ["ok", "30 of 30 boxes since the last restart. The next reset restarts the whole Mac."]);
     assert.deepEqual([check("unk")?.status, check("unk")?.detail], ["ok", "The count of boxes since the last restart is not known yet. The next reset restarts the whole Mac."]);
     assert.deepEqual([check("cant")?.status, check("cant")?.detail], ["warn", "FileVault is on, so the Mac waits. BB Box plans no restart. 4 boxes since the last restart."]);

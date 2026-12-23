@@ -966,8 +966,13 @@ default bb-box restarts a pool Mac during the reset after every 30 boxes
 
 - The helper tracks the boot ID (`kern.bootsessionuuid`) and the reset
   generation at that boot in `/var/db/bb-box/last-restart`. A planned
-  restart does not change `/var/db/bb-box/signs-in-by`, so the next reset
-  uses the normal sign-in method again.
+  restart is not saved before cleanup finishes, so a reset that fails or is
+  cut off before the restart begins leaves no pending plan. Once started,
+  it completes only after the boot ID changes and the next user is at the
+  console, keeps `done=1` until the reset finishes (while the next user
+  stays at the console; if they sign out, it uses the normal sign-in
+  method), and does not change `/var/db/bb-box/signs-in-by`, so the next
+  reset uses the normal sign-in method again.
 - On the first reset after updating the helper on an existing Mac, the
   count is not known yet, so the Mac restarts once to establish the count.
   A new Mac set up with `setup-mac.sh` starts at 0.

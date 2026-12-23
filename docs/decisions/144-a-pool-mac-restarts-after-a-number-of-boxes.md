@@ -53,7 +53,8 @@ So `kern.bootsessionuuid` is the boot marker. `kern.boottime` is not used.
    `generation=<n>` (or `generation=` empty when unknown), written atomically
    with `put`.
    - `note_restart` runs only under the helper's lock, in `init`, `claim`,
-     and at the top of `finish` before renaming `owner` to `resetting`.
+     before creating a fresh `resetting` marker in `reset`, and at the top
+     of `finish` before renaming `owner` to `resetting`.
    - If the recorded boot differs from the present `kern.bootsessionuuid`,
      it writes the present boot. With no prior record, the recorded
      generation is empty (unknown), except in `init` when it has just
@@ -81,9 +82,18 @@ So `kern.bootsessionuuid` is the boot marker. `kern.boottime` is not used.
    FileVault off, `autoLoginUser` is a box user, and `/etc/kcpassword`
    matches that user), and the count is either `unknown` or
    `count + 1 >= restart-after`.
-   - The helper writes `planned=1` and `boot=<uuid>` (the boot ID when the
-     restart was decided) in `/var/db/bb-box/signin` and keeps both
-     through `begin_sign_in`.
+   - A planned restart is never saved before it starts. Step 3 records the
+     decision only in shell variables and writes no `/var/db/bb-box/signin`
+     and starts no `loginwindow`. Step 5, after cleanup and the dirt check,
+     calls `begin_planned_restart`, which checks that no person is at the
+     console (sharing `begin_sign_in`'s check), writes `user`,
+     `method=restart`, `since=<now>`, `planned=1` and `boot=<uuid>` to
+     `/var/db/bb-box/signin` once, runs `later shutdown -r now`, prints
+     `signin=restart`, and exits 10.
+   - A reset that fails or is cut off before step 5 leaves no saved plan, so
+     the next ask decides afresh from its own `restart-after`, `can_restart`
+     and count. An operator's `machine reset` with no input never carries
+     out an old plan.
    - A planned restart does not count as done until the Mac's boot ID has
      changed from the recorded one and the next user is at the console. On
      macOS 26, loginwindow can sign the next user in by itself once the old
@@ -93,8 +103,12 @@ So `kern.bootsessionuuid` is the boot marker. `kern.boottime` is not used.
      treat the reset as not done and return exit 10 with `signin=restart`
      within the 480 s limit.
    - When `sign_in` sees the new boot ID and the next user at the console
-     after a planned restart, it does not write `/var/db/bb-box/signs-in-by`,
-     so later resets return to the normal sign-in method. An unplanned
+     after a planned restart, it does not write `/var/db/bb-box/signs-in-by`
+     and keeps `done=1` in `/var/db/bb-box/signin` until `resetting` is
+     removed after writing the new generation, so an interrupted reset does
+     not restart twice. `done=1` counts only while the next user is at the
+     console: if they are not, `sign_in` removes `/var/db/bb-box/signin` and
+     signs them in by `first_way`, not by a planned restart. An unplanned
      restart (after userspace fails) still writes `signs-in-by`.
    - Asked again while the Mac is restarting, the helper exits 10 with
      `signin=restart` and never restarts twice, even if the caller stops
@@ -126,12 +140,14 @@ So `kern.bootsessionuuid` is the boot marker. `kern.boottime` is not used.
    A waiting box sees `1 resetting` while the Mac reboots.
    The doctor adds `machine.<machine>.restart` (`<machine>: restarts`) for
    Macs: ok when off (0) saying bb-box plans no restart (with the count when
-   known), ok when enabled and able to restart (showing count of limit, or
-   saying the count is unknown and the next reset restarts), warning when
-   unable to restart (with the Mac's reason, saying bb-box plans no restart,
-   and count), and warning when the helper is older (saying bb-box plans no
-   restart). The helper may still restart the whole Mac as a fallback when
-   restarting userspace does not sign the next user in.
+   known), ok when enabled and able to restart (showing count of limit, with
+   how many more boxes remain or saying the next reset restarts when 1 or
+   fewer remain, or saying the count is unknown and the next reset
+   restarts), warning when unable to restart (with the Mac's reason, saying
+   bb-box plans no restart, and count), and warning when the helper is older
+   (saying bb-box plans no restart). The helper may still restart the whole
+   Mac as a fallback when restarting userspace does not sign the next user
+   in.
 
 ## Consequences
 
