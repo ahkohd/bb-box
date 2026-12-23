@@ -943,6 +943,11 @@ sign_in() {
     esac
     since=''
   fi
+  if [ "$(field "$STATE/signin" user)" = "$user" ] && [ "$(field "$STATE/signin" planned)" = 1 ] && planned_restarted; then
+    number "$since" || printf 'user=%s\nmethod=%s\nsince=%s\nplanned=1\nboot=%s\n' "$user" "$method" "$(now)" "$(field "$STATE/signin" boot)" | put "$STATE/signin"
+    echo "signin=$method"
+    exit 10
+  fi
   number "$since" || begin_sign_in "$user" "$method"
   echo "signin=$method"
   exit 10

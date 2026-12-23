@@ -3197,3 +3197,61 @@ test("an interrupted reset after a completed planned restart does not restart th
   await pause(2200);
   assert.equal(count(mac, "shutdown -r now"), 1);
 });
+
+test("a reboot during cleanup waits for sign-in with a bounded timeout and never schedules a second shutdown (144)", { skip: process.getuid?.() === 0 && "root removes any file" }, async () => {
+  const startCleanupReboot = () => {
+    const mac = lentMac();
+    rmSync(join(mac.root, "var/db/bb-box/last-restart"));
+    const locked = join(mac.root, "private/var/locked-cleanup");
+    mkdirSync(locked);
+    writeFileSync(join(locked, "file"), "left\n");
+    mac.own("/private/var/locked-cleanup/file", 70000);
+    chmodSync(locked, 0o555);
+    try {
+      const failed = mac.helper(["release", "0"], `${RELEASE()}restart-after=30\n`);
+      assert.equal(failed.status, 1);
+      const signin = mac.file("/var/db/bb-box/signin") ?? "";
+      assert.match(signin, /^planned=1$/m);
+      assert.match(signin, /^boot=6F0E2A1C-0000-4000-8000-000000000001$/m);
+      assert.match(signin, /^since=$/m);
+    } finally {
+      chmodSync(locked, 0o755);
+    }
+    writeFileSync(join(mac.state, "boot"), "BOOT-CLEANUP-REBOOT\n");
+    mac.setConsole("root");
+    return mac;
+  };
+
+  const mac = startCleanupReboot();
+  mac.clock(9000);
+  assert.deepEqual(mac.helper(["reset"], "install=inst_a\nrestart-after=30\n"), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  assert.match(mac.file("/var/db/bb-box/signin") ?? "", /^since=9000$/m);
+  await pause(2200);
+  assert.equal(count(mac, "shutdown -r now"), 0);
+
+  mac.clock(9020);
+  assert.deepEqual(mac.helper(["reset"], "install=inst_a\nrestart-after=30\n"), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  assert.match(mac.file("/var/db/bb-box/signin") ?? "", /^since=9000$/m);
+  assert.equal(count(mac, "shutdown -r now"), 0);
+
+  mac.setConsole("bbx-1");
+  assert.deepEqual(mac.helper(["reset"], "install=inst_a\nrestart-after=30\n"), { status: 0, stdout: "generation=1\nreleased=yes\n", stderr: "" });
+  assert.equal(mac.helper(["claim", "1"], CLAIM("box_b")).status, 0);
+  await pause(2200);
+  assert.equal(count(mac, "shutdown -r now"), 0);
+
+  const timedOut = startCleanupReboot();
+  timedOut.clock(9000);
+  assert.deepEqual(timedOut.helper(["reset"], "install=inst_a\nrestart-after=30\n"), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  timedOut.clock(9479);
+  assert.deepEqual(timedOut.helper(["reset"], "install=inst_a\nrestart-after=30\n"), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  timedOut.clock(9480);
+  assert.deepEqual(timedOut.helper(["reset"], "install=inst_a\nrestart-after=30\n"), {
+    status: 1,
+    stdout: "",
+    stderr: "The Mac did not sign bbx-1 in, even when it restarted. Check that FileVault is off and that the automatic login is bbx-1.\n",
+  });
+  assert.equal(timedOut.file("/var/db/bb-box/signin"), null);
+  await pause(2200);
+  assert.equal(count(timedOut, "shutdown -r now"), 0);
+});
