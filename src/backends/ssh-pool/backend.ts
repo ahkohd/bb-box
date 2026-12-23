@@ -1603,7 +1603,14 @@ export class SshPoolBackend implements Backend {
       const count = restart.boxes === null ? "Boxes since the last restart: not known." : `${plural(restart.boxes, "box", "boxes")} since the last restart.`;
       warn(ids.RESTART, `${restart.why} ${PRODUCT} plans no restart. ${count}`, `Fix that on ${name}, then run the doctor again.`);
     } else if (restart.boxes === null) {
-      pass(ids.RESTART, "The count of boxes since the last restart is not known yet. The next reset restarts the whole Mac.");
+      pass(
+        ids.RESTART,
+        status.marker === "resetting"
+          ? "The count of boxes since the last restart is not known yet."
+          : "The count of boxes since the last restart is not known yet. The next reset restarts the whole Mac.",
+      );
+    } else if (status.marker === "resetting") {
+      pass(ids.RESTART, `${restart.boxes} of ${plural(restartAfter, "box", "boxes")} since the last restart.`);
     } else {
       const remaining = restartAfter - restart.boxes;
       const next = remaining <= 1 ? "The next reset restarts the whole Mac." : `The reset after ${remaining} more boxes restarts the whole Mac.`;

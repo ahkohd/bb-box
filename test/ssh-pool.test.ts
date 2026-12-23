@@ -1457,6 +1457,10 @@ describe("An SSH host pool of Macs (047)", () => {
     mac("192.0.2.154", { "restart-boxes": "7" });
     mac("192.0.2.155", { "restart-boxes": "30" });
     mac("192.0.2.156", { "restart-boxes": "29" });
+    mac("192.0.2.157", { "restart-boxes": "30" });
+    write("192.0.2.157", "resetting", "install=test\ngeneration=30\n");
+    mac("192.0.2.158", { "restart-boxes": "unknown" });
+    write("192.0.2.158", "resetting", "install=test\ngeneration=0\n");
     const { backend } = pool([
       "on 192.0.2.150 macos restart-after=30",
       "unk 192.0.2.151 macos",
@@ -1465,6 +1469,8 @@ describe("An SSH host pool of Macs (047)", () => {
       "off 192.0.2.154 macos restart-after=0",
       "due 192.0.2.155 macos restart-after=30",
       "next 192.0.2.156 macos restart-after=30",
+      "rset 192.0.2.157 macos restart-after=30",
+      "runk 192.0.2.158 macos restart-after=30",
     ].join("\n"));
 
     const doctor = await backend.doctor();
@@ -1472,6 +1478,8 @@ describe("An SSH host pool of Macs (047)", () => {
     assert.deepEqual([check("on")?.status, check("on")?.detail], ["ok", "12 of 30 boxes since the last restart. The reset after 18 more boxes restarts the whole Mac."]);
     assert.deepEqual([check("next")?.status, check("next")?.detail], ["ok", "29 of 30 boxes since the last restart. The next reset restarts the whole Mac."]);
     assert.deepEqual([check("due")?.status, check("due")?.detail], ["ok", "30 of 30 boxes since the last restart. The next reset restarts the whole Mac."]);
+    assert.deepEqual([check("rset")?.status, check("rset")?.detail], ["ok", "30 of 30 boxes since the last restart."]);
+    assert.deepEqual([check("runk")?.status, check("runk")?.detail], ["ok", "The count of boxes since the last restart is not known yet."]);
     assert.deepEqual([check("unk")?.status, check("unk")?.detail], ["ok", "The count of boxes since the last restart is not known yet. The next reset restarts the whole Mac."]);
     assert.deepEqual([check("cant")?.status, check("cant")?.detail], ["warn", "FileVault is on, so the Mac waits. BB Box plans no restart. 4 boxes since the last restart."]);
     assert.deepEqual([check("old")?.status, check("old")?.detail, check("old")?.fix], ["warn", "The helper is older and does not say whether the Mac can restart, so BB Box plans no restart.", "Run setup/ssh-pool/setup-mac.sh on old with sudo again."]);
