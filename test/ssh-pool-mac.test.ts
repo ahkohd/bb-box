@@ -3148,3 +3148,52 @@ test("setup-mac.sh notes the unknown-count restart only when restart.can is yes 
   assert.equal(freshResult.status, 0, freshResult.stderr);
   assert.doesNotMatch(freshResult.stdout, /The next reset restarts the whole Mac once/);
 });
+
+test("first operator reset after an idle reboot counts toward restart-after (144)", async () => {
+  const mac = readyMac();
+  writeFileSync(join(mac.state, "boot"), "BOOT-IDLE-REBOOT\n");
+  assert.deepEqual(mac.helper(["reset"]), { status: 0, stdout: "generation=1\nreleased=yes\n", stderr: "" });
+  assert.equal(mac.file("/var/db/bb-box/generation"), "1\n");
+  assert.deepEqual(parseStatus(mac.helper(["status"]).stdout).mac?.restart, { can: true, boxes: 1 });
+
+  assert.equal(mac.helper(["claim", "1"], CLAIM("box_1")).status, 0);
+  const second = mac.helper(["release", "1"], `${RELEASE("box_1")}restart-after=2\n`);
+  assert.deepEqual(second, { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  await waitForCall(mac, "shutdown -r now");
+});
+
+test("an interrupted reset after a completed planned restart does not restart the Mac a second time (144)", async () => {
+  const mac = lentMac();
+  mac.clock(8000);
+  assert.deepEqual(mac.helper(["release", "0"], `${RELEASE()}restart-after=1\n`), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  await waitForCall(mac, "shutdown -r now");
+
+  writeFileSync(join(mac.state, "boot"), "BOOT-AFTER-INTERRUPTED\n");
+  mac.setConsole("bbx-1");
+  const pauseFile = join(mac.state, "hidpi-started");
+  const pauseFlag = join(mac.state, "flags", "hidpi-pause");
+  writeFileSync(pauseFlag, "");
+  writeFileSync(
+    join(mac.root, "usr/local/bin/bb-box-display"),
+    `#!/bin/sh\nif [ -e "${pauseFlag}" ]; then\n  : >"${pauseFile}"\n  sleep 30\nfi\n`,
+    { mode: 0o755 },
+  );
+
+  const resumed = mac.start(["reset"]);
+  const startedWait = Date.now() + 10_000;
+  while (!existsSync(pauseFile) && Date.now() < startedWait) await pause(25);
+  assert.equal(existsSync(pauseFile), true);
+  assert.equal(mac.file("/var/db/bb-box/generation"), "0\n");
+  assert.equal(mac.file("/var/db/bb-box/resetting") !== null, true);
+  process.kill(-resumed.pid!, "SIGKILL");
+  await new Promise((resolve) => resumed.once("exit", resolve));
+
+  rmSync(pauseFlag, { force: true });
+  const retried = mac.helper(["release", "0"], `${RELEASE()}restart-after=1\n`);
+  assert.deepEqual(retried, { status: 0, stdout: "generation=1\nreleased=yes\n", stderr: "" });
+  assert.equal(mac.file("/var/db/bb-box/signin"), null);
+  assert.equal(mac.file("/var/db/bb-box/resetting"), null);
+  assert.equal(mac.file("/var/db/bb-box/signs-in-by"), null);
+  await pause(2200);
+  assert.equal(count(mac, "shutdown -r now"), 1);
+});

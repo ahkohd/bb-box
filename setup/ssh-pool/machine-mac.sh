@@ -905,11 +905,21 @@ begin_sign_in() {
 # when one way has not signed the user in within its time, it tries the next.
 sign_in() {
   user=$1
+  if [ "$(field "$STATE/signin" user)" = "$user" ] && [ "$(field "$STATE/signin" done)" = 1 ]; then
+    return 0
+  fi
   if signin_ready "$user"; then
-    method=$(field "$STATE/signin" method)
-    planned=$(field "$STATE/signin" planned)
+    method='' planned=''
+    if [ "$(field "$STATE/signin" user)" = "$user" ]; then
+      method=$(field "$STATE/signin" method)
+      planned=$(field "$STATE/signin" planned)
+    fi
     [ -z "$method" ] || [ "$planned" = 1 ] || echo "$method" | put "$STATE/signs-in-by"
-    rm -f "$STATE/signin"
+    if [ "$planned" = 1 ]; then
+      printf 'user=%s\nmethod=%s\nplanned=1\nboot=%s\ndone=1\n' "$user" "$method" "$(field "$STATE/signin" boot)" | put "$STATE/signin"
+    else
+      rm -f "$STATE/signin"
+    fi
     return 0
   fi
   method='' since=''
@@ -2275,7 +2285,7 @@ finish() {
   # began, so wait for the sign-in.
   method=$(field "$STATE/signin" method) since=$(field "$STATE/signin" since)
   if [ "$method" = userspace ] || [ "$method" = restart ]; then
-    if [ "$(field "$STATE/signin" user)" = "$next_user" ] && number "$since" && ! signin_ready "$next_user" &&
+    if [ "$(field "$STATE/signin" user)" = "$next_user" ] && [ "$(field "$STATE/signin" done)" != 1 ] && number "$since" && ! signin_ready "$next_user" &&
       [ $(($(now) - since)) -lt "$(patience "$method")" ]; then
       echo "signin=$method"
       exit 10
@@ -2332,7 +2342,7 @@ finish() {
   default_grants "$next_user" || :
   hidpi "$next_user" "$next_uid" || :
   echo "$next" | put "$STATE/generation"
-  rm -f "$STATE/resetting"
+  rm -f "$STATE/resetting" "$STATE/signin"
   echo "generation=$next"
   echo released=yes
 }
@@ -2373,6 +2383,7 @@ reset() {
     quit 4 "Box $(field "$STATE/owner" name) of bb-box install $(field "$STATE/owner" install) holds the Mac. Release the box first."
   elif [ ! -e "$STATE/resetting" ]; then
     close_slots_or_quit 4
+    note_restart
     current=$(generation)
     number "$current" || current=0
     printf 'install=%s\ngeneration=%s\n' "$install" "$current" | put "$STATE/resetting"
