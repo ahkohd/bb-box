@@ -5700,7 +5700,7 @@ export class Boxes {
     box: BoxRecord,
     options?: { readonly fresh?: symbol; readonly skipHolder?: boolean; readonly refreshHolder?: boolean },
   ): Promise<Access | undefined> {
-    if (box.state !== "ready" || await this.#rebuildBlocksAccess(box)) return undefined;
+    if (await this.#rebuildBlocksAccess(box)) return undefined;
     return (await this.#deps.access?.(box, options)) ?? undefined;
   }
 
