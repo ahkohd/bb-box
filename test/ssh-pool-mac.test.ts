@@ -3077,10 +3077,74 @@ test("first run after helper upgrade has unknown count, restarts once, status wr
   stuck.clock(5000);
   assert.deepEqual(stuck.helper(["release", "0"], `${RELEASE()}restart-after=1\n`), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
   await waitForCall(stuck, "shutdown -r now");
+  writeFileSync(join(stuck.state, "boot"), "BOOT-STUCK-NEW\n");
   stuck.clock(5480);
   assert.deepEqual(stuck.helper(["release", "0"], `${RELEASE()}restart-after=1\n`), {
     status: 1,
     stdout: "",
     stderr: "The Mac did not sign bbx-1 in, even when it restarted. Check that FileVault is off and that the automatic login is bbx-1.\n",
   });
+});
+
+test("planned restart requires a new boot ID even if the next user is already at the console, and reports when the Mac did not restart (144)", async () => {
+  const preSigned = lentMac();
+  preSigned.clock(6000);
+  preSigned.setConsole("bbx-1");
+  assert.deepEqual(preSigned.helper(["release", "0"], `${RELEASE()}restart-after=1\n`), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  assert.match(preSigned.file("/var/db/bb-box/signin") ?? "", /^boot=6F0E2A1C-0000-4000-8000-000000000001$/m);
+  await waitForCall(preSigned, "shutdown -r now");
+  assert.equal(preSigned.file("/var/db/bb-box/generation"), "0\n");
+
+  preSigned.clock(6020);
+  assert.deepEqual(preSigned.helper(["release", "0"], RELEASE()), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  assert.equal(preSigned.file("/var/db/bb-box/generation"), "0\n");
+  await pause(2200);
+  assert.equal(count(preSigned, "shutdown -r now"), 1);
+
+  writeFileSync(join(preSigned.state, "boot"), "\n");
+  preSigned.clock(6030);
+  assert.deepEqual(preSigned.helper(["release", "0"], RELEASE()), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  assert.equal(preSigned.file("/var/db/bb-box/generation"), "0\n");
+
+  writeFileSync(join(preSigned.state, "boot"), "BOOT-AFTER-PRESIGNED\n");
+  assert.deepEqual(preSigned.helper(["release", "0"], RELEASE()), { status: 0, stdout: "generation=1\nreleased=yes\n", stderr: "" });
+  assert.equal(preSigned.file("/var/db/bb-box/signs-in-by"), null);
+
+  const neverBooted = lentMac();
+  neverBooted.clock(7000);
+  assert.deepEqual(neverBooted.helper(["release", "0"], `${RELEASE()}restart-after=1\n`), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  await waitForCall(neverBooted, "shutdown -r now");
+  neverBooted.setConsole("bbx-1");
+  neverBooted.clock(7020);
+  assert.deepEqual(neverBooted.helper(["release", "0"], RELEASE()), { status: EXIT.restoring, stdout: "signin=restart\n", stderr: "" });
+  assert.equal(neverBooted.file("/var/db/bb-box/generation"), "0\n");
+  neverBooted.clock(7480);
+  assert.deepEqual(neverBooted.helper(["release", "0"], RELEASE()), {
+    status: 1,
+    stdout: "",
+    stderr: "The Mac did not restart within 480 seconds.\n",
+  });
+  assert.equal(neverBooted.file("/var/db/bb-box/signin"), null);
+});
+
+test("setup-mac.sh notes the unknown-count restart only when restart.can is yes (144)", () => {
+  const unknownCan = setupMac();
+  mkdirSync(join(unknownCan.root, "var/db/bb-box"), { recursive: true });
+  writeFileSync(join(unknownCan.root, "var/db/bb-box/generation"), "5\n");
+  const canResult = unknownCan.setup(["--key", KEY, "--name", "m1", "--address", "192.0.2.30"]);
+  assert.equal(canResult.status, 0, canResult.stderr);
+  assert.match(canResult.stdout, /The next reset restarts the whole Mac once/);
+
+  const unknownCannot = setupMac();
+  mkdirSync(join(unknownCannot.root, "var/db/bb-box"), { recursive: true });
+  writeFileSync(join(unknownCannot.root, "var/db/bb-box/generation"), "5\n");
+  writeFileSync(join(unknownCannot.state, "boot"), "\n");
+  const cannotResult = unknownCannot.setup(["--key", KEY, "--name", "m1", "--address", "192.0.2.30"]);
+  assert.equal(cannotResult.status, 0, cannotResult.stderr);
+  assert.doesNotMatch(cannotResult.stdout, /The next reset restarts the whole Mac once/);
+
+  const fresh = setupMac();
+  const freshResult = fresh.setup(["--key", KEY, "--name", "m1", "--address", "192.0.2.30"]);
+  assert.equal(freshResult.status, 0, freshResult.stderr);
+  assert.doesNotMatch(freshResult.stdout, /The next reset restarts the whole Mac once/);
 });

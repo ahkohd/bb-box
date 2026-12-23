@@ -81,18 +81,29 @@ So `kern.bootsessionuuid` is the boot marker. `kern.boottime` is not used.
    FileVault off, `autoLoginUser` is a box user, and `/etc/kcpassword`
    matches that user), and the count is either `unknown` or
    `count + 1 >= restart-after`.
-   - The helper writes `planned=1` in `/var/db/bb-box/signin` and keeps it
+   - The helper writes `planned=1` and `boot=<uuid>` (the boot ID when the
+     restart was decided) in `/var/db/bb-box/signin` and keeps both
      through `begin_sign_in`.
-   - When `sign_in` sees the next user at the console after a planned
-     restart, it does not write `/var/db/bb-box/signs-in-by`, so later
-     resets return to the normal sign-in method. An unplanned restart (after
-     userspace fails) still writes `signs-in-by`.
+   - A planned restart does not count as done until the Mac's boot ID has
+     changed from the recorded one and the next user is at the console. On
+     macOS 26, loginwindow can sign the next user in by itself once the old
+     one is logged out; so step 3 decides the planned restart even when the
+     next user is already at the console, and while `planned=1` and the boot
+     ID is unchanged (or unreadable), `finish`'s early exit and `sign_in`
+     treat the reset as not done and return exit 10 with `signin=restart`
+     within the 480 s limit.
+   - When `sign_in` sees the new boot ID and the next user at the console
+     after a planned restart, it does not write `/var/db/bb-box/signs-in-by`,
+     so later resets return to the normal sign-in method. An unplanned
+     restart (after userspace fails) still writes `signs-in-by`.
    - Asked again while the Mac is restarting, the helper exits 10 with
      `signin=restart` and never restarts twice, even if the caller stops
      sending `restart-after` or sends `restart-after=1`.
-   - If a planned restart does not sign the next user in within 480 s, it
-     fails with exit 1 and the same reason as an unplanned restart, taking
-     the Mac out of service.
+   - If a planned restart has not changed the boot ID within 480 s (or the
+     boot ID cannot be read), the helper removes `/var/db/bb-box/signin` and
+     fails with exit 1 saying the Mac did not restart within 480 seconds. If
+     the boot ID changed and nobody signed in within 480 s, it fails with
+     the existing sign-in reason. Both take the Mac out of service.
    - An unknown count counts as reached, so the first reset after updating
      the helper on an existing Mac restarts the Mac once and establishes the
      count. This avoids silently running past the panic threshold with an
@@ -114,10 +125,13 @@ So `kern.bootsessionuuid` is the boot marker. `kern.boottime` is not used.
    helper's 480 s full restart wait (with `RESET_TIMEOUT_MS` at 15 minutes).
    A waiting box sees `1 resetting` while the Mac reboots.
    The doctor adds `machine.<machine>.restart` (`<machine>: restarts`) for
-   Macs: ok when off (0) with the count when known, ok when enabled and able
-   to restart (showing count of limit, or saying the count is unknown and the
-   next reset restarts), warning when unable to restart (with the Mac's
-   reason and count), and warning when the helper is older.
+   Macs: ok when off (0) saying bb-box plans no restart (with the count when
+   known), ok when enabled and able to restart (showing count of limit, or
+   saying the count is unknown and the next reset restarts), warning when
+   unable to restart (with the Mac's reason, saying bb-box plans no restart,
+   and count), and warning when the helper is older (saying bb-box plans no
+   restart). The helper may still restart the whole Mac as a fallback when
+   restarting userspace does not sign the next user in.
 
 ## Consequences
 

@@ -32,11 +32,11 @@
 #   generation    completed resets, written last by each reset
 #   last-restart  boot ID and reset generation at the last restart (empty when unknown)
 #   owner         the box that holds the Mac; made with ln, so one claim wins
-#   resetting    the owner marker, renamed when its reset starts
-#   passwords/   each box user's password, which only root can read
-#   signin       how the reset is signing the next user in, and since when
-#   signs-in-by  the way that signed the last user in, which the next reset tries first
-#   xcode        Xcode's version and Simulator runtimes, as `status xcode` last found them
+#   resetting     the owner marker, renamed when its reset starts
+#   passwords/    each box user's password, which only root can read
+#   signin        how the reset is signing the next user in, and since when
+#   signs-in-by   the way that signed the last user in, which the next reset tries first
+#   xcode         Xcode's version and Simulator runtimes, as `status xcode` last found them
 #
 # Each box gets a new standard user, bbx-<generation>, whose UID is 70000
 # plus the generation modulo 10000. It is hidden from the login window and in
@@ -187,6 +187,19 @@ restart_boxes() {
   current_gen=$(generation)
   number "$recorded_gen" && number "$current_gen" || { echo unknown; return 0; }
   if [ "$current_gen" -lt "$recorded_gen" ]; then echo 0; else echo $((current_gen - recorded_gen)); fi
+}
+planned_restarted() {
+  recorded_boot=$(field "$STATE/signin" boot)
+  present_boot=$(boot_id)
+  [ "$present_boot" != unknown ] && [ -n "$recorded_boot" ] && [ "$present_boot" != "$recorded_boot" ]
+}
+signin_ready() {
+  [ "$(console)" = "$1" ] || return 1
+  if [ "$(field "$STATE/signin" user)" = "$1" ] && [ "$(field "$STATE/signin" planned)" = 1 ]; then
+    planned_restarted
+    return $?
+  fi
+  return 0
 }
 can_restart() {
   restart_why=''
@@ -871,9 +884,13 @@ begin_sign_in() {
     *) fail "$who is signed in at the Mac's console, so the Mac cannot sign the next box's user in. Sign $who out, then reset the Mac: sudo /usr/local/libexec/bb-box/machine reset" ;;
   esac
   planned=''
-  if [ "$(field "$STATE/signin" user)" = "$1" ] && [ "$(field "$STATE/signin" planned)" = 1 ]; then planned=1; fi
+  boot_from=''
+  if [ "$(field "$STATE/signin" user)" = "$1" ] && [ "$(field "$STATE/signin" planned)" = 1 ]; then
+    planned=1
+    boot_from=$(field "$STATE/signin" boot)
+  fi
   if [ -n "$planned" ]; then
-    printf 'user=%s\nmethod=%s\nsince=%s\nplanned=1\n' "$1" "$2" "$(now)" | put "$STATE/signin"
+    printf 'user=%s\nmethod=%s\nsince=%s\nplanned=1\nboot=%s\n' "$1" "$2" "$(now)" "$boot_from" | put "$STATE/signin"
   else
     printf 'user=%s\nmethod=%s\nsince=%s\n' "$1" "$2" "$(now)" | put "$STATE/signin"
   fi
@@ -888,7 +905,7 @@ begin_sign_in() {
 # when one way has not signed the user in within its time, it tries the next.
 sign_in() {
   user=$1
-  if [ "$(console)" = "$user" ]; then
+  if signin_ready "$user"; then
     method=$(field "$STATE/signin" method)
     planned=$(field "$STATE/signin" planned)
     [ -z "$method" ] || [ "$planned" = 1 ] || echo "$method" | put "$STATE/signs-in-by"
@@ -906,6 +923,10 @@ sign_in() {
       loginwindow) method=userspace ;;
       userspace) method=restart ;;
       *)
+        if [ "$(field "$STATE/signin" planned)" = 1 ] && ! planned_restarted; then
+          rm -f "$STATE/signin"
+          fail "The Mac did not restart within $(patience restart) seconds."
+        fi
         rm -f "$STATE/signin"
         fail "The Mac did not sign $user in, even when it restarted. Check that FileVault is off and that the automatic login is $user."
         ;;
@@ -2254,7 +2275,7 @@ finish() {
   # began, so wait for the sign-in.
   method=$(field "$STATE/signin" method) since=$(field "$STATE/signin" since)
   if [ "$method" = userspace ] || [ "$method" = restart ]; then
-    if [ "$(field "$STATE/signin" user)" = "$next_user" ] && number "$since" && [ "$(console)" != "$next_user" ] &&
+    if [ "$(field "$STATE/signin" user)" = "$next_user" ] && number "$since" && ! signin_ready "$next_user" &&
       [ $(($(now) - since)) -lt "$(patience "$method")" ]; then
       echo "signin=$method"
       exit 10
@@ -2274,14 +2295,14 @@ finish() {
   # 3. Start loginwindow again, which signs the next user in. Restarting
   # loginwindow alone leaves this helper running, so it starts now and signs
   # the user in while step 4 runs. The other ways wait for step 5.
-  if [ "$(console)" != "$next_user" ] && [ "$(field "$STATE/signin" user)" != "$next_user" ]; then
+  if [ "$(field "$STATE/signin" user)" != "$next_user" ]; then
     if [ "${restart_after:-0}" -gt 0 ] && can_restart; then
       boxes=$(restart_boxes "$boot")
       if [ "$boxes" = unknown ] || [ $((boxes + 1)) -ge "$restart_after" ]; then
-        printf 'user=%s\nmethod=restart\nsince=\nplanned=1\n' "$next_user" | put "$STATE/signin"
+        printf 'user=%s\nmethod=restart\nsince=\nplanned=1\nboot=%s\n' "$next_user" "$boot" | put "$STATE/signin"
       fi
     fi
-    if [ "$(field "$STATE/signin" user)" != "$next_user" ]; then
+    if [ "$(field "$STATE/signin" user)" != "$next_user" ] && [ "$(console)" != "$next_user" ]; then
       method=$(first_way)
       case $method in
         userspace | restart) printf 'user=%s\nmethod=%s\nsince=\n' "$next_user" "$method" | put "$STATE/signin" ;;

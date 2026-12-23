@@ -978,8 +978,9 @@ default bb-box restarts a pool Mac during the reset after every 30 boxes
   toward the total, and iOS slot users are not counted.
 - If the Mac cannot restart safely (for example FileVault is on, automatic
   sign-in is not set up, or the boot ID cannot be read), or its helper is
-  older, bb-box never asks it for a planned restart and the doctor's
-  `<machine>: restarts` check warns.
+  older, bb-box plans no restart and the doctor's `<machine>: restarts`
+  check warns. The helper may still restart the whole Mac if restarting
+  user space does not sign the next user in.
 
 The next user's home says which macOS it last signed in on, so its first
 sign-in does not open Setup Assistant.

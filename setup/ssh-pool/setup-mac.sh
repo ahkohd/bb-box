@@ -514,7 +514,7 @@ fi
 if [ "$(value console)" != "$(value autologin)" ]; then
   echo "$step. Restart the Mac, so that it signs in the first box user, $(value autologin)."
 fi
-if [ "$(value restart.boxes)" = unknown ]; then
+if [ "$(value restart.can)" = yes ] && [ "$(value restart.boxes)" = unknown ]; then
   echo
   echo "The helper does not know yet how many boxes have run since the last restart. The next reset restarts the whole Mac once, unless the Mac's line has restart-after=0."
 fi

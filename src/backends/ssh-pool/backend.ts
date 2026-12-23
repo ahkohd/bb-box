@@ -1596,12 +1596,12 @@ export class SshPoolBackend implements Backend {
     const restart = mac.restart;
     if (restartAfter === 0) {
       const count = restart?.boxes !== null && restart?.boxes !== undefined ? ` ${plural(restart.boxes, "box", "boxes")} since the last restart.` : "";
-      pass(ids.RESTART, `Off (restart-after=0). ${PRODUCT} never restarts the whole Mac.${count}`);
+      pass(ids.RESTART, `Off (restart-after=0). ${PRODUCT} plans no restart of the whole Mac.${count}`);
     } else if (restart === null) {
-      warn(ids.RESTART, `The helper is older and does not say whether the Mac can restart, so ${PRODUCT} never restarts it.`, `Run setup/ssh-pool/setup-mac.sh on ${name} with sudo again.`);
+      warn(ids.RESTART, `The helper is older and does not say whether the Mac can restart, so ${PRODUCT} plans no restart.`, `Run setup/ssh-pool/setup-mac.sh on ${name} with sudo again.`);
     } else if (!restart.can) {
       const count = restart.boxes === null ? "Boxes since the last restart: not known." : `${plural(restart.boxes, "box", "boxes")} since the last restart.`;
-      warn(ids.RESTART, `${restart.why} ${PRODUCT} never restarts it. ${count}`, `Fix that on ${name}, then run the doctor again.`);
+      warn(ids.RESTART, `${restart.why} ${PRODUCT} plans no restart. ${count}`, `Fix that on ${name}, then run the doctor again.`);
     } else if (restart.boxes === null) {
       pass(ids.RESTART, "The count of boxes since the last restart is not known yet. The next reset restarts the whole Mac.");
     } else {
