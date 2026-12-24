@@ -1,0 +1,19 @@
+# 145 results
+
+Measurements for
+[145](145-bb-box-writes-nothing-to-stderr-after-a-burst-on-stdout.md),
+for #1723. All runs were on Namespace Macs running macOS 27.3.1, on
+24 December 2026.
+
+| Run | Result |
+| --- | --- |
+| Copies before | 169,109 bytes: 26 of 29 failed, each after 121 to 126 s. 8 MiB: 0 of 3. 20 MiB, streamed: 0 of 13 |
+| Sweep of plain commands, stalled | 169 KB: 8 of 10 with more commands at once than share a connection, 8 of 8 on the shared one. Random bytes 7 of 8, base64 7 of 8. 1 MiB 2 of 8, 8 MiB 4 of 8. 60 KiB and 68 KiB 0 of 8 each. 169 KB and then 2 s of waiting 0 of 8, 169 KB sent slowly 0 of 8 |
+| Hold after the marks, stalled | 15 of 18, controls 2 of 2 |
+| Where the marks go, stalled | stdout only 0 of 16. stdout, 0.3 s, then stderr 0 of 8. stderr at once 4 of 4. Controls 2 of 2 |
+| Copies after #1725 | 0 of 69 failed, from 0 bytes to 20 MiB. No control stalled on that Mac. On another, where the controls stalled, 0 of 8 copies of 169 KB failed |
+| What #1730 sends, stalled | 0 of 32, with 11 of 11 controls stalled on the same Mac before and after |
+| `box_run` and `box_job` live after #1730 | to follow |
+
+The fault did not appear on every Namespace Mac tested, so each
+comparison after a fix notes whether controls stalled on the same Mac.
