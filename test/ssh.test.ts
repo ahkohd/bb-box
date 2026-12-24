@@ -2,7 +2,7 @@ import "./check-test-machine.mjs";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -1318,17 +1318,24 @@ test("a working read writes zero bytes to stderr, a missing file still reports i
   const missing = join(dir, "does-not-exist");
   await assert.rejects(line.readFile(missing, { maxBytes: 1024 }), /Could not read .*does-not-exist: exit 1 \(.*No such file or directory/i);
 
+  const fake = fakeSsh();
+  await assert.rejects(fake.ssh.readFile(at("192.0.2.82"), missing, { maxBytes: 1024 }), /Could not read .*does-not-exist: exit 1 \(.*No such file or directory/i);
+
   const noPerm = join(dir, "no-perm");
-  writeFileSync(noPerm, "secret");
-  chmodSync(noPerm, 0o000);
-  try {
-    await assert.rejects(line.readFile(noPerm, { maxBytes: 1024 }), /Could not read .*no-perm: exit 1 \(.*Permission denied/i);
-    const fake = fakeSsh();
-    await assert.rejects(fake.ssh.readFile(at("192.0.2.82"), missing, { maxBytes: 1024 }), /Could not read .*does-not-exist: exit 1 \(.*No such file or directory/i);
-    await assert.rejects(fake.ssh.readFile(at("192.0.2.82"), noPerm, { maxBytes: 1024 }), /Could not read .*no-perm: exit 1 \(.*Permission denied/i);
-  } finally {
-    chmodSync(noPerm, 0o600);
-  }
+  const denyCatScript = '#!/bin/sh\n[ "$1" = "--" ] && shift\nprintf \'cat: %s: Permission denied\\n\' "$1" >&2\nexit 1\n';
+  const denyBin = join(dir, "deny-bin");
+  mkdirSync(denyBin);
+  writeFileSync(join(denyBin, "cat"), denyCatScript, { mode: 0o755 });
+  const denyLine = new CommandLine({
+    argv: (script) => ["sh", "-c", script],
+    env: { ...process.env, PATH: `${denyBin}:${process.env.PATH ?? ""}` },
+  });
+  await assert.rejects(denyLine.readFile(noPerm, { maxBytes: 1024 }), /Could not read .*no-perm: exit 1 \(cat: .*no-perm: Permission denied\)\./);
+
+  const hostBin = join(fake.home("192.0.2.83"), "bin");
+  mkdirSync(hostBin, { recursive: true });
+  writeFileSync(join(hostBin, "cat"), denyCatScript, { mode: 0o755 });
+  await assert.rejects(fake.ssh.readFile(at("192.0.2.83"), noPerm, { maxBytes: 1024 }), /Could not read .*no-perm: exit 1 \(cat: .*no-perm: Permission denied\)\./);
 
   const openAfterStdoutMark = new CommandLine({
     argv: (script) => {
