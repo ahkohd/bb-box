@@ -149,3 +149,4 @@ which records still stand as written. The current design as a whole is in
 | [142](142-a-boxs-env-file-tracks-the-variable-names-bb-gives-it.md) | A box's env file tracks the variable names BB gives it | Accepted; extends 139; points 1, 3 and 4 partly superseded by 143 |
 | [143](143-the-access-holder-holds-only-fresh-listed-names-and-wins-over-workers.md) | The access holder holds only fresh listed names and wins over workers | Accepted; extends and partly supersedes 142 |
 | [144](144-a-pool-mac-restarts-after-a-number-of-boxes.md) | A pool Mac restarts after a number of boxes | Accepted; extends 047 |
+| [145](145-file-reads-omit-the-stderr-end-mark-and-jobs-send-only-what-is-kept.md) | File reads omit the stderr end mark and jobs send only what is kept | Accepted; [results](145-results.md) |
