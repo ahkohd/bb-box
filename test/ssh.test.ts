@@ -2117,10 +2117,13 @@ process.on("SIGTERM", () => process.exit(0));
   const rapidSsh = new Ssh({ keyPath: "/k", binary: FAKE_SSH_BINARY, shareDir, holdAfterMarksMs: 1_500 });
   const rapidTarget = at("192.0.2.73");
   const beforeRapid = rapidFake.log().length;
+  const rapidStart = Date.now();
   for (let i = 0; i < 12; i++) {
     const res = await rapidSsh.run(rapidTarget, `printf 'c${i}'`);
     assert.equal(res.exitCode, 0);
   }
+  const rapidElapsed = Date.now() - rapidStart;
+  assert.ok(rapidElapsed < 1_300, `expected 12 rapid commands to return without waiting for the 1500 ms hold, took ${rapidElapsed} ms`);
   const rapidBurst = rapidFake.log().slice(beforeRapid).filter((entry) => !entry.control);
   assert.equal(rapidBurst.length, 12);
   const burstShared = rapidBurst.filter((entry) => entry.args.some((arg) => arg.startsWith("ControlPath=")));
@@ -2134,7 +2137,52 @@ process.on("SIGTERM", () => process.exit(0));
   const afterEntries = rapidFake.log().slice(afterHoldIndex).filter((entry) => !entry.control);
   assert.equal(afterEntries.length, 1);
   assert.equal(afterEntries[0]!.args.some((arg) => arg.startsWith("ControlPath=")), true);
+  const disposeStart = Date.now();
   await rapidSsh.dispose();
+  assert.ok(Date.now() - disposeStart < 1_000);
+
+  const unmarkedShareDir = join(dir, "unmarked-share");
+  mkdirSync(unmarkedShareDir);
+  const unmarkedSsh = new Ssh({
+    keyPath: "/k",
+    binary: FAKE_SSH_BINARY,
+    shareDir: unmarkedShareDir,
+    holdAfterMarksMs: (_access, os) => (os === "macos" ? 3_000 : undefined),
+  });
+  const unmarkedTarget = at("192.0.2.74");
+  const beforeUnmarked = rapidFake.log().length;
+  for (let i = 0; i < 8; i++) {
+    const abort = new AbortController();
+    await assert.rejects(
+      unmarkedSsh.stream(
+        unmarkedTarget,
+        "printf started; sleep 30",
+        {
+          signal: abort.signal,
+          onOutput: () => abort.abort(new Error("aborted before marks")),
+        },
+        "macos",
+      ),
+      /aborted before marks/,
+    );
+  }
+  const afterAborts = await unmarkedSsh.run(unmarkedTarget, "printf after-aborts", {}, "macos");
+  assert.equal(afterAborts.exitCode, 0);
+  const unmarkedEntries = rapidFake.log().slice(beforeUnmarked).filter((entry) => !entry.control);
+  assert.equal(unmarkedEntries.length, 9);
+  for (const entry of unmarkedEntries) {
+    assert.equal(entry.args.some((arg) => arg.startsWith("ControlPath=")), true);
+  }
+  assert.match(unmarkedEntries[8]!.command, /; sleep 3; exit "\$bb_box_status"/);
+  const beforeLinuxOs = rapidFake.log().length;
+  const linuxOsRes = await unmarkedSsh.run(at("192.0.2.75"), "printf linux-os", {}, "linux");
+  assert.equal(linuxOsRes.exitCode, 0);
+  const linuxOsEntries = rapidFake.log().slice(beforeLinuxOs).filter((entry) => !entry.control);
+  assert.equal(linuxOsEntries.length, 1);
+  assert.doesNotMatch(linuxOsEntries[0]!.command, /; sleep [0-9.]+; exit "\$bb_box_status"/);
+  const unmarkedDisposeStart = Date.now();
+  await unmarkedSsh.dispose();
+  assert.ok(Date.now() - unmarkedDisposeStart < 1_000);
 
   const holdLine = new CommandLine({ argv: (script) => ["sh", "-c", script], env, holdAfterMarksMs: 3_000 });
 

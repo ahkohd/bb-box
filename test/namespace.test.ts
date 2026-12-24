@@ -970,6 +970,7 @@ test("Namespace holds POSIX commands open after their end marks, while other SSH
   assert.equal(customCommands.length, 1);
   assert.match(customCommands[0]!.command, /; sleep 0\.3; exit "\$bb_box_status"/);
 
+  const linuxSsh = fakeSsh();
   const linuxStorage = new MemoryStorage();
   const linuxBackend = disposed(
     new NamespaceBackend(CONFIG, testContext(linuxStorage, "inst1", { id: "namespace" }), {
@@ -982,9 +983,8 @@ test("Namespace holds POSIX commands open after their end marks, while other SSH
       setupArchive: async () => Buffer.from("tar"),
     }),
   );
-  const beforeLinux = ssh.log().length;
   await linuxBackend.linuxImages.forBox("linux", new AbortController().signal);
-  const linuxCommands = ssh.log().slice(beforeLinux).filter((entry) => !entry.control);
+  const linuxCommands = linuxSsh.log().filter((entry) => !entry.control);
   assert.ok(linuxCommands.length > 0);
   for (const entry of linuxCommands) {
     assert.doesNotMatch(entry.command, /; sleep [0-9.]+; exit "\$bb_box_status"/);

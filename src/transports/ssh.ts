@@ -198,7 +198,7 @@ export interface SshOptions {
   /** After a command's connection is lost, how long the box has to answer again before it counts as unreachable. */
   readonly lostWaitMs?: number;
   readonly readLimits?: SshReadLimits;
-  readonly holdAfterMarksMs?: number;
+  readonly holdAfterMarksMs?: number | ((access: SshAccess, os: GuestOs) => number | undefined);
   readonly loginBackoff?: LoginBackoff;
   readonly countAnyLoginFailure?: boolean;
   readonly onConnected?: (access: SshAccess) => void;
@@ -247,7 +247,7 @@ interface Shared {
 /** A command's place on a shared connection. */
 interface Lease {
   readonly args: readonly string[];
-  done(failed: boolean): void;
+  done(failed: boolean, hold?: boolean): void;
 }
 
 export class SshError extends Error {
@@ -457,8 +457,8 @@ export class Ssh {
       shared.since = Date.now();
       if (failed) this.#retire(key, shared);
     };
-    const finish = (failed: boolean) => {
-      if (!failed && holdMs > 0 && shared.state === "open") {
+    const finish = (failed: boolean, hold = false) => {
+      if (!failed && hold && holdMs > 0 && shared.state === "open") {
         const timer = setTimeout(() => {
           shared.holdTimers.delete(timer);
           shared.users = Math.max(0, shared.users - 1);
@@ -635,28 +635,34 @@ export class Ssh {
     await Promise.all(all.map((shared) => this.#end(shared)));
   }
 
-  #holdAfterMarksMs(os?: GuestOs): number {
+  #holdAfterMarksMs(access: SshAccess, os: GuestOs = "linux"): number {
     if (os === "windows") return 0;
-    return this.#options.holdAfterMarksMs && this.#options.holdAfterMarksMs > 0 ? this.#options.holdAfterMarksMs : 0;
+    const configured = this.#options.holdAfterMarksMs;
+    const value = typeof configured === "function" ? configured(access, os) : configured;
+    return value && value > 0 ? value : 0;
   }
 
   /** Runs `task` with a place on the box's shared connection, when there is one. */
   async #leased<T>(
     access: SshAccess,
     options: { timeoutMs?: number; signal?: AbortSignal; holdMs?: number },
-    task: (share: readonly string[], direct: boolean) => Promise<T>,
+    task: (share: readonly string[], direct: boolean, onMarked: () => void) => Promise<T>,
     failed: (result: T) => boolean,
     recordDirectError: (error: unknown) => void = (error) => this.#recordDirectError(access, error),
   ): Promise<T> {
     const lease = await this.#lease(access, options.timeoutMs, options.signal, options.holdMs ?? 0);
     if (!lease) this.#throwIfLoginBackedOff(access);
+    let marked = false;
+    const onMarked = () => {
+      marked = true;
+    };
     try {
-      const result = await task(lease?.args ?? [], lease === null);
-      lease?.done(failed(result));
+      const result = await task(lease?.args ?? [], lease === null, onMarked);
+      lease?.done(failed(result), marked);
       return result;
     } catch (error) {
       if (!lease) recordDirectError(error);
-      lease?.done(retiresShared(error));
+      lease?.done(retiresShared(error), marked);
       throw error;
     }
   }
@@ -720,11 +726,12 @@ export class Ssh {
 
   /** Scripts for `os`: POSIX sh unless it is Windows. */
   #line(access: SshAccess, os: GuestOs = "linux", share: readonly string[] = [], onMarked?: () => void): CommandLine {
+    const holdAfterMarksMs = this.#holdAfterMarksMs(access, os);
     return new CommandLine({
       argv: (script) => [this.binary, ...this.args(access, script, share)],
       error: (message, detail) => new SshError(message, detail),
       posix: os !== "windows",
-      ...(this.#options.holdAfterMarksMs !== undefined ? { holdAfterMarksMs: this.#options.holdAfterMarksMs } : {}),
+      ...(holdAfterMarksMs > 0 ? { holdAfterMarksMs } : {}),
       ...(onMarked ? { onMarked } : {}),
     });
   }
@@ -747,11 +754,12 @@ export class Ssh {
     if (typeof command !== "string") return command;
     return this.#leased(
       access,
-      { ...options, holdMs: this.#holdAfterMarksMs(os) },
-      async (share, direct) => {
+      { ...options, holdMs: this.#holdAfterMarksMs(access, os) },
+      async (share, direct, onMarked) => {
         let remoteRan = false;
         const result = await this.#line(access, os, share, () => {
           remoteRan = true;
+          onMarked();
         }).run(command, options);
         if (direct) {
           if (remoteRan) this.#recordDirectResult(access, 0, "");
@@ -772,8 +780,8 @@ export class Ssh {
     }
     return this.#leased(
       access,
-      { ...options, holdMs: this.#holdAfterMarksMs(os) },
-      async (share, direct) => {
+      { ...options, holdMs: this.#holdAfterMarksMs(access, os) },
+      async (share, direct, onMarked) => {
         let stderrSample = "";
         let remoteRan = false;
         const wrappedOptions: StreamOptions = direct && this.#options.loginBackoff
@@ -787,6 +795,7 @@ export class Ssh {
           : options;
         const result = await this.#line(access, os, share, () => {
           remoteRan = true;
+          onMarked();
         }).stream(command, wrappedOptions);
         if (direct) {
           if (remoteRan) this.#recordDirectResult(access, 0, "");
@@ -817,9 +826,9 @@ export class Ssh {
     const script = os === "windows" ? await this.#fileScript(access, writeFileScript(path), `write ${path}`, options) : undefined;
     return this.#leased(
       access,
-      { ...options, holdMs: this.#holdAfterMarksMs(os) },
-      async (share, direct) => {
-        await this.#line(access, os, share).writeFile(path, data, { ...options, script });
+      { ...options, holdMs: this.#holdAfterMarksMs(access, os) },
+      async (share, direct, onMarked) => {
+        await this.#line(access, os, share, onMarked).writeFile(path, data, { ...options, script });
         if (direct) this.#recordDirectResult(access, 0, "");
       },
       () => false,
@@ -887,6 +896,7 @@ export class Ssh {
         readonly startedAt?: number;
         readonly afterStderrMarkMs: number;
       },
+      onMarked?: () => void,
     ) => Promise<T>,
   ): Promise<T> {
     const startedAt = Date.now();
@@ -901,10 +911,10 @@ export class Ssh {
         if (attempt === 0) {
           return await this.#leased(
             access,
-            { timeoutMs: Math.min(limits.timeoutMs, limits.firstByteMs), signal: options.signal, holdMs: this.#holdAfterMarksMs(os) },
-            async (share, direct) => {
+            { timeoutMs: Math.min(limits.timeoutMs, limits.firstByteMs), signal: options.signal, holdMs: this.#holdAfterMarksMs(access, os) },
+            async (share, direct, onMarked) => {
               usedShared = !direct;
-              const value = await runAttempt(share, limits);
+              const value = await runAttempt(share, limits, onMarked);
               if (direct) this.#recordDirectResult(access, 0, "");
               return value;
             },
@@ -934,9 +944,9 @@ export class Ssh {
 
   /** Reads `path` from the box. Fails when it is larger than `maxBytes`. */
   async readFile(access: SshAccess, path: string, options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal }, os?: GuestOs): Promise<Buffer> {
-    return this.#readWithRetries(access, options, os, async (share, limits) => {
+    return this.#readWithRetries(access, options, os, async (share, limits, onMarked) => {
       const script = os === "windows" ? await this.#fileScript(access, readFileScript(path), `read ${path}`, { timeoutMs: limits.timeoutMs, signal: options.signal }) : undefined;
-      return this.#line(access, os, share).readFile(path, { ...options, ...limits, script });
+      return this.#line(access, os, share, onMarked).readFile(path, { ...options, ...limits, script });
     });
   }
 
