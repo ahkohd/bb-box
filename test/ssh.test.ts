@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { boxFileSum, BOX_FILE_SUM_TIMEOUT_MS } from "../src/core/copy.ts";
 import { readFileScript, readFileSummedScript, scriptText, splitSummedRead, writeFileScript, writeFileSummedScript } from "../src/transports/powershell.ts";
 import { CommandLine, EndMark, READ_TIMEOUT_MS } from "../src/transports/process.ts";
 import { waitUntilAnswers } from "../src/transports/ready.ts";
@@ -27,7 +28,7 @@ import {
   publicKey,
   quote,
 } from "../src/transports/ssh.ts";
-import { TransportError } from "../src/transports/types.ts";
+import { TransportError, type CommandTransport } from "../src/transports/types.ts";
 import { at, FAKE_SSH_BINARY, fakeSsh, tempDir } from "./helpers.ts";
 
 test("ssh dials once with a 2 s connect timeout and accepts a fresh box's first host key", () => {
@@ -1476,12 +1477,17 @@ setInterval(() => {}, 1000);`,
   await fastFailSsh.dispose();
 });
 
-test("all read tries share one time budget and a caller timeoutMs wins", async () => {
-  assert.equal(READ_TIMEOUT_MS, 270_000);
+test("all read tries share one time budget, the default stays 120 s, and a caller timeoutMs wins", async () => {
+  assert.equal(READ_TIMEOUT_MS, 120_000);
   const dir = tempDir("ssh-read-budget");
   const { binary, log } = scriptedSsh(
     dir,
-    `process.stdout.write("part");
+    `if (!command.includes("cat --")) {
+  process.stdout.write(mark + "0\\n");
+  process.stderr.write(mark + "0\\n");
+  process.exit(0);
+}
+process.stdout.write("part");
 setInterval(() => {}, 1000);`,
   );
   const ssh = new Ssh({
@@ -1504,11 +1510,98 @@ setInterval(() => {}, 1000);`,
   });
   const callerStarted = Date.now();
   await assert.rejects(
-    callerSsh.readFile(at("192.0.2.66"), "caller.bin", { maxBytes: 1024, timeoutMs: 260 }),
+    new SshTransport(callerSsh, at("192.0.2.66"), "linux").readFile("caller.bin", { maxBytes: 1024, timeoutMs: 260 }),
     /^SshError: Could not read caller\.bin: timed out \(4 bytes arrived\)\.$/,
   );
   assert.ok(Date.now() - callerStarted < 2_000);
-  assert.equal(log().filter((entry) => !entry.control).length, 4);
+  assert.equal(log().filter((entry) => !entry.control && entry.command.includes("cat --")).length, 4);
+});
+
+test("after the short silence age on try 1 a pause past the short limit does not end try 1, while stderr's mark still cuts it short", async () => {
+  const dir = tempDir("ssh-read-age");
+  const shareDir = join(dir, "shared");
+  const modeFile = join(dir, "mode");
+  const countFile = join(dir, "count");
+  mkdirSync(shareDir);
+  writeFileSync(modeFile, "pause-after-age");
+  writeFileSync(countFile, "0");
+  const { binary, log } = scriptedSsh(
+    dir,
+    `const mode = fs.readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+const n = Number(fs.readFileSync(${JSON.stringify(countFile)}, "utf8")) + 1;
+fs.writeFileSync(${JSON.stringify(countFile)}, String(n));
+if (mode === "stderr-after-age" && n === 2) {
+  process.stdout.write("fresh" + mark + "0\\n");
+  process.stderr.write(mark + "0\\n");
+  return;
+}
+process.stdout.write("a");
+setTimeout(() => process.stdout.write("b"), 45);
+setTimeout(() => process.stdout.write("c"), 90);
+setTimeout(() => {
+  process.stdout.write("d");
+  if (mode === "stderr-after-age") {
+    process.stderr.write(mark + "0\\n");
+    setInterval(() => {}, 1000);
+    return;
+  }
+  setTimeout(() => {
+    process.stdout.write("-end" + mark + "0\\n");
+    process.stderr.write(mark + "0\\n");
+  }, 200);
+}, 145);`,
+  );
+  const ssh = new Ssh({
+    keyPath: "/k",
+    binary,
+    shareDir,
+    readLimits: {
+      firstByteMs: 5_000,
+      stallMs: 80,
+      shortStallAgeMs: 120,
+      afterStderrMarkMs: 60,
+      finalFirstByteMs: 5_000,
+      finalStallMs: 1_000,
+      finalAfterStderrMarkMs: 1_000,
+      retryDelayMs: 0,
+    },
+  });
+  const target = at("192.0.2.68");
+
+  const aged = await ssh.readFile(target, "slow-late.bin", { maxBytes: 1024 });
+  assert.equal(aged.toString("utf8"), "abcd-end");
+  assert.equal(log().filter((entry) => !entry.control).length, 1);
+
+  writeFileSync(countFile, "0");
+  writeFileSync(modeFile, "stderr-after-age");
+  const startedStderr = Date.now();
+  const retried = await ssh.readFile(target, "late-stderr.bin", { maxBytes: 1024 });
+  assert.equal(retried.toString("utf8"), "fresh");
+  assert.ok(Date.now() - startedStderr < 900);
+  const secondBatch = log().filter((entry) => !entry.control).slice(1);
+  assert.equal(secondBatch.length, 2);
+  assert.equal(secondBatch[1]!.args.some((arg) => arg.startsWith("ControlPath=")), false);
+  await ssh.dispose();
+});
+
+test("boxFileSum reports a timeout rather than exit 0 and passes its optional limit", async () => {
+  assert.equal(BOX_FILE_SUM_TIMEOUT_MS, 10 * 60_000);
+  const seenTimeouts: (number | undefined)[] = [];
+  const validHash = "a".repeat(64);
+  let nextResult = { exitCode: 0, stdout: "", stderr: "", timedOut: true, truncated: false, durationMs: 30_000 };
+  const transport = {
+    run: async (_script: string, options?: { timeoutMs?: number }) => {
+      seenTimeouts.push(options?.timeoutMs);
+      return nextResult;
+    },
+  } as unknown as CommandTransport;
+
+  await assert.rejects(boxFileSum(transport, "linux", "big.bin", undefined, 30_000), /^Error: Box could not read big\.bin: timed out\.$/);
+  assert.equal(seenTimeouts[0], 30_000);
+
+  nextResult = { exitCode: 0, stdout: `${validHash} 10`, stderr: "", timedOut: true, truncated: false, durationMs: 30_000 };
+  await assert.rejects(boxFileSum(transport, "linux", "big.bin"), /^Error: Box could not read big\.bin: timed out\.$/);
+  assert.equal(seenTimeouts[1], BOX_FILE_SUM_TIMEOUT_MS);
 });
 
 test("countAnyLoginFailure counts a direct exit 255 only when no bytes or mark arrived, and leaves writeFile unchanged", async () => {

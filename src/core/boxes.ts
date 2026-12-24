@@ -5539,7 +5539,7 @@ export class Boxes {
     threadId: string,
     ref: string,
     path: string,
-    options: { maxBytes: number; signal?: AbortSignal },
+    options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal },
   ): Promise<{ box: BoxRecord; data: Uint8Array }> {
     const box = await this.get(threadId, ref);
     const data = await this.#reach(box, (transport) => transport.readFile(path, options), options.signal);

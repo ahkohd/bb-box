@@ -276,9 +276,9 @@ export interface CommandTransport {
   stream(script: string, options: StreamOptions): Promise<{ exitCode: number | null; timedOut: boolean }>;
   /** Writes a file, creating parent directories. A relative path is under the box user's home. Windows boxes ignore `mode`. */
   writeFile(path: string, data: Uint8Array, options?: { mode?: string; signal?: AbortSignal }): Promise<void>;
-  readFile(path: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<Uint8Array>;
+  readFile(path: string, options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal }): Promise<Uint8Array>;
   writeFileSummed?(path: string, data: Uint8Array, options?: { signal?: AbortSignal }): Promise<FileSize | null>;
-  readFileSummed?(path: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<{ readonly data: Uint8Array; readonly sum: FileSize } | null>;
+  readFileSummed?(path: string, options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal }): Promise<{ readonly data: Uint8Array; readonly sum: FileSize } | null>;
   /** A route to a TCP port inside the box, for a display served there. */
   route?(port: number, signal?: AbortSignal): Promise<Route>;
   /**

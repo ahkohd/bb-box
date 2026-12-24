@@ -176,6 +176,7 @@ export interface SshReadLimits {
   readonly timeoutMs?: number;
   readonly firstByteMs?: number;
   readonly stallMs?: number;
+  readonly shortStallAgeMs?: number;
   readonly afterStderrMarkMs?: number;
   readonly finalFirstByteMs?: number;
   readonly finalStallMs?: number;
@@ -220,6 +221,7 @@ const SHARE_START_TIMEOUT_MS = 15_000;
 const READ_TRIES = 3;
 const READ_FIRST_BYTE_MS = 25_000;
 const READ_STALL_MS = 10_000;
+const READ_SHORT_STALL_AGE_MS = 60_000;
 const READ_AFTER_STDERR_MARK_MS = 3_000;
 const READ_FINAL_FIRST_BYTE_MS = 45_000;
 const READ_FINAL_STALL_MS = 45_000;
@@ -794,20 +796,31 @@ export class Ssh {
     );
   }
 
-  #readAttemptLimits(attempt: number, deadline: number): {
+  #readAttemptLimits(attempt: number, deadline: number, startedAt: number): {
     readonly timeoutMs: number;
     readonly firstByteMs: number;
     readonly stallMs: number;
+    readonly stallAfterAgeMs?: number;
+    readonly shortStallAgeMs?: number;
+    readonly startedAt?: number;
     readonly afterStderrMarkMs: number;
   } {
     const configured = this.#options.readLimits;
     const retry = attempt > 0;
     const last = attempt >= READ_TRIES - 1;
     const remaining = Math.max(1, deadline - Date.now());
+    const patientStallMs = configured?.finalStallMs ?? READ_FINAL_STALL_MS;
     return {
       timeoutMs: remaining,
       firstByteMs: retry ? (configured?.finalFirstByteMs ?? READ_FINAL_FIRST_BYTE_MS) : (configured?.firstByteMs ?? READ_FIRST_BYTE_MS),
-      stallMs: retry ? (configured?.finalStallMs ?? READ_FINAL_STALL_MS) : (configured?.stallMs ?? READ_STALL_MS),
+      stallMs: retry ? patientStallMs : (configured?.stallMs ?? READ_STALL_MS),
+      ...(!retry
+        ? {
+            stallAfterAgeMs: patientStallMs,
+            shortStallAgeMs: configured?.shortStallAgeMs ?? READ_SHORT_STALL_AGE_MS,
+            startedAt,
+          }
+        : {}),
       afterStderrMarkMs: last
         ? (configured?.finalAfterStderrMarkMs ?? READ_FINAL_AFTER_STDERR_MARK_MS)
         : (configured?.afterStderrMarkMs ?? READ_AFTER_STDERR_MARK_MS),
@@ -835,15 +848,24 @@ export class Ssh {
     os: GuestOs | undefined,
     runAttempt: (
       share: readonly string[],
-      limits: { readonly timeoutMs: number; readonly firstByteMs: number; readonly stallMs: number; readonly afterStderrMarkMs: number },
+      limits: {
+        readonly timeoutMs: number;
+        readonly firstByteMs: number;
+        readonly stallMs: number;
+        readonly stallAfterAgeMs?: number;
+        readonly shortStallAgeMs?: number;
+        readonly startedAt?: number;
+        readonly afterStderrMarkMs: number;
+      },
     ) => Promise<T>,
   ): Promise<T> {
+    const startedAt = Date.now();
     const totalTimeoutMs = options.timeoutMs ?? this.#options.readLimits?.timeoutMs ?? READ_TIMEOUT_MS;
-    const deadline = Date.now() + totalTimeoutMs;
+    const deadline = startedAt + totalTimeoutMs;
     const retryDelayMs = this.#options.readLimits?.retryDelayMs ?? READ_RETRY_DELAY_MS;
     for (let attempt = 0; attempt < READ_TRIES; attempt++) {
       options.signal?.throwIfAborted();
-      const limits = this.#readAttemptLimits(attempt, deadline);
+      const limits = this.#readAttemptLimits(attempt, deadline, startedAt);
       let usedShared = false;
       try {
         if (attempt === 0) {
@@ -1162,7 +1184,7 @@ export class SshTransport implements CommandTransport {
     }
   }
 
-  async readFile(path: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<Uint8Array> {
+  async readFile(path: string, options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal }): Promise<Uint8Array> {
     const access = await this.#resolve(options.signal);
     try {
       return await this.#ssh().readFile(access, path, options, this.#os);
@@ -1190,7 +1212,7 @@ export class SshTransport implements CommandTransport {
     }
   }
 
-  async readFileSummed(path: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<{ readonly data: Uint8Array; readonly sum: FileSize } | null> {
+  async readFileSummed(path: string, options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal }): Promise<{ readonly data: Uint8Array; readonly sum: FileSize } | null> {
     const access = await this.#resolve(options.signal);
     try {
       return await this.#ssh().readFileSummed(access, path, options, this.#os);

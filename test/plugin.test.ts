@@ -41,7 +41,8 @@ import { FOLLOW_FRAME_MS, POINTER_NONE, sharpOffered } from "../src/plugin/deskt
 import { FILES_FROM_PANEL } from "../src/plugin/box-fs.ts";
 import { setup, type SetupOptions } from "../src/plugin/setup.ts";
 import { heldWords } from "../src/plugin/turn-hold.ts";
-import { boxPath, ownProcessHint, workspacePath } from "../src/plugin/tools.ts";
+import { BOX_FILE_SUM_TIMEOUT_MS } from "../src/core/copy.ts";
+import { boxPath, COPY_READ_TIMEOUT_MS, COPY_SMALL_SUM_TIMEOUT_MS, ownProcessHint, workspacePath } from "../src/plugin/tools.ts";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import { hostEntry } from "../src/host/entry.ts";
 import { PAUSED, RETURNED } from "../src/core/computer.ts";
@@ -1346,6 +1347,74 @@ test("a box_copy under 16 MiB checks the size and SHA-256 at both ends, both way
   const back = await tool("box_copy", { box: name, direction: "from_box", from: "whole.txt", to: "back.txt" });
   assert.match(text(back), new RegExp(`^Copied whole\\.txt \\(${sum}\\) from box ${name} to ${join(world.workspace, "back.txt")} in the workspace\\.`));
   assert.equal(readFileSync(join(world.workspace, "back.txt"), "utf8"), content);
+});
+
+test("box_copy passes its 210 s read limit and 30 s small-file sum limit, while streamed sums keep 10 min and other reads keep the default", async (t) => {
+  const { harness, app, world, tool } = await start({ "fake-enabled": true, "enrol-boxes": false });
+  t.after(() => harness.lifecycle.dispose());
+  const name = /Box (\S+) \(/.exec(text(await tool("box_acquire", {})))![1]!;
+  const content = "timed copy bytes\n";
+  writeFileSync(join(world.workspace, "in.txt"), content);
+  assert.ok(!isError(await tool("box_copy", { box: name, direction: "to_box", from: "in.txt", to: "small.txt" })));
+
+  const backend = world.backend!;
+  const originalTransports = backend.transports.bind(backend);
+  const readTimeouts: (number | undefined)[] = [];
+  const sumTimeouts: (number | undefined)[] = [];
+  const summedReadTimeouts: (number | undefined)[] = [];
+  let exposeSummed = false;
+  let forceStreamed = false;
+  backend.transports = async (guest, kind) => {
+    const found = await originalTransports(guest, kind);
+    if (!found.command) return found;
+    const inner = found.command;
+    const wrapped = new Proxy(inner, {
+      get(target, property, receiver) {
+        if (property === "readFile") {
+          return (path: string, options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal }) => {
+            readTimeouts.push(options.timeoutMs);
+            if (forceStreamed) return Promise.reject(new Error(`${path} is larger than ${options.maxBytes} bytes.`));
+            return target.readFile(path, options);
+          };
+        }
+        if (property === "readFileSummed" && exposeSummed) {
+          return async (path: string, options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal }) => {
+            summedReadTimeouts.push(options.timeoutMs);
+            const data = await target.readFile(path, options);
+            return { data, sum: { bytes: data.length, sha256: createHash("sha256").update(data).digest("hex") } };
+          };
+        }
+        if (property === "run") {
+          return (script: string, options?: { timeoutMs?: number; signal?: AbortSignal }) => {
+            if (script.includes("sha256sum")) sumTimeouts.push(options?.timeoutMs);
+            return target.run(script, options);
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    return { ...found, command: wrapped };
+  };
+
+  assert.equal(COPY_READ_TIMEOUT_MS, 210_000);
+  assert.equal(COPY_SMALL_SUM_TIMEOUT_MS, 30_000);
+  assert.ok(!isError(await tool("box_copy", { box: name, direction: "from_box", from: "small.txt", to: "out.txt" })));
+  assert.deepEqual(readTimeouts, [COPY_READ_TIMEOUT_MS]);
+  assert.deepEqual(sumTimeouts, [COPY_SMALL_SUM_TIMEOUT_MS]);
+
+  exposeSummed = true;
+  assert.ok(!isError(await tool("box_copy", { box: name, direction: "from_box", from: "small.txt", to: "out-summed.txt" })));
+  assert.deepEqual(summedReadTimeouts, [COPY_READ_TIMEOUT_MS]);
+  exposeSummed = false;
+
+  forceStreamed = true;
+  await tool("box_copy", { box: name, direction: "from_box", from: "small.txt", to: "out-stream.txt" });
+  forceStreamed = false;
+  assert.deepEqual(sumTimeouts, [COPY_SMALL_SUM_TIMEOUT_MS, BOX_FILE_SUM_TIMEOUT_MS]);
+
+  await app.boxes.readFile(THREAD, name, "small.txt", { maxBytes: 1024 });
+  assert.deepEqual(readTimeouts, [COPY_READ_TIMEOUT_MS, COPY_READ_TIMEOUT_MS, undefined]);
 });
 
 test("box_copy names a file from a Windows box after its source", async (t) => {

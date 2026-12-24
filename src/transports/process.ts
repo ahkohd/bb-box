@@ -96,10 +96,13 @@ interface SpawnOptions extends RunOptions {
   readonly endOnStdoutMark?: boolean;
   readonly firstByteMs?: number;
   readonly stallMs?: number;
+  readonly stallAfterAgeMs?: number;
+  readonly shortStallAgeMs?: number;
+  readonly startedAt?: number;
   readonly afterStderrMarkMs?: number;
 }
 
-export const READ_TIMEOUT_MS = 270_000;
+export const READ_TIMEOUT_MS = 120_000;
 export const READ_PATIENT_STALL_MS = 45_000;
 
 export interface ReadFileOptions {
@@ -108,6 +111,9 @@ export interface ReadFileOptions {
   readonly timeoutMs?: number;
   readonly firstByteMs?: number;
   readonly stallMs?: number;
+  readonly stallAfterAgeMs?: number;
+  readonly shortStallAgeMs?: number;
+  readonly startedAt?: number;
   readonly afterStderrMarkMs?: number;
   readonly signal?: AbortSignal;
 }
@@ -284,6 +290,9 @@ export class CommandLine {
         timeoutMs: options.timeoutMs ?? READ_TIMEOUT_MS,
         firstByteMs: options.firstByteMs ?? READ_PATIENT_STALL_MS,
         stallMs: options.stallMs ?? READ_PATIENT_STALL_MS,
+        ...(options.stallAfterAgeMs !== undefined ? { stallAfterAgeMs: options.stallAfterAgeMs } : {}),
+        ...(options.shortStallAgeMs !== undefined ? { shortStallAgeMs: options.shortStallAgeMs } : {}),
+        ...(options.startedAt !== undefined ? { startedAt: options.startedAt } : {}),
         afterStderrMarkMs: options.afterStderrMarkMs ?? READ_PATIENT_STALL_MS,
         endOnStdoutMark: true,
         signal,
@@ -350,6 +359,7 @@ export class CommandLine {
 
   #spawn(script: string, options: SpawnOptions, onStdout: (chunk: Buffer) => void, onStderr: (chunk: Buffer) => void): Promise<Spawned> {
     const started = Date.now();
+    const ageStarted = options.startedAt ?? started;
     const mark = this.#options.posix === false ? null : `bb-box-end-${randomBytes(12).toString("hex")}:`;
     const marks = mark ? { stdout: new EndMark(mark), stderr: new EndMark(mark) } : null;
     const [binary, ...args] = this.#options.argv(mark ? endMarked(script, mark, options.stdin !== undefined) : script);
@@ -392,7 +402,15 @@ export class CommandLine {
         if (marks && marks.stderr.status !== null) {
           return options.afterStderrMarkMs ?? options.stallMs;
         }
-        return hasStdout ? options.stallMs : options.firstByteMs;
+        if (!hasStdout) return options.firstByteMs;
+        if (
+          options.stallAfterAgeMs !== undefined &&
+          options.shortStallAgeMs !== undefined &&
+          Date.now() - ageStarted >= options.shortStallAgeMs
+        ) {
+          return options.stallAfterAgeMs;
+        }
+        return options.stallMs;
       };
       const armProgress = () => {
         if (settled || closing || killed) return;
