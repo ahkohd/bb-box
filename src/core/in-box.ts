@@ -187,6 +187,7 @@ function jobHalf(maxOutputBytes: number): number {
 }
 
 function jobOutputEmitter(half: number): string {
+  const obs = Math.min(half, 65536);
   return (
     `bb_emit() { ` +
     `bb_s=$(wc -c < "$1") || return 1; ` +
@@ -196,10 +197,10 @@ function jobOutputEmitter(half: number): string {
     `if [ $((bb_p + bb_s)) -le ${half * 2} ]; then ` +
     `head -c "$bb_s" "$1"; ` +
     `else ` +
-    `[ "$bb_p" -le ${half} ] && head -c $((${half + 1} - bb_p)) "$1"; ` +
-    `bb_o=$((bb_s - ${half} + 1)); ` +
-    `[ "$bb_o" -ge 1 ] || bb_o=1; ` +
-    `tail -c +"$bb_o" "$1" | head -c ${half}; ` +
+    `[ "$bb_p" -le ${half} ] && { head -c $((${half + 1} - bb_p)) "$1" || return 1; }; ` +
+    `bb_o=$((bb_s - ${half})); ` +
+    `[ "$bb_o" -ge 0 ] || bb_o=0; ` +
+    `dd if="$1" ibs=1 skip="$bb_o" count=$((bb_s - bb_o)) obs=${obs} 2>/dev/null; ` +
     `fi; ` +
     `}; `
   );

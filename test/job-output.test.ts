@@ -41,8 +41,21 @@ function oldJobScript(id: string, tailBytes: number): string {
   );
 }
 
-function runShell(script: string, env: NodeJS.ProcessEnv, maxBuffer = 64 * 1024 * 1024) {
-  return spawnSync("sh", ["-c", script], { env, maxBuffer });
+function runShell(script: string, env: NodeJS.ProcessEnv, maxBuffer = 64 * 1024 * 1024, shell: readonly string[] = ["sh", "-c"]) {
+  return spawnSync(shell[0]!, [...shell.slice(1), script], { env, maxBuffer });
+}
+
+function availableShells(): { readonly name: string; readonly argv: readonly string[] }[] {
+  const found: { name: string; argv: string[] }[] = [];
+  for (const name of ["sh", "dash", "bash", "zsh"]) {
+    if (spawnSync("sh", ["-c", `command -v ${name}`]).status === 0) {
+      found.push({ name, argv: [name, "-c"] });
+    }
+  }
+  if (spawnSync("sh", ["-c", "command -v busybox"]).status === 0) {
+    found.push({ name: "busybox sh", argv: ["busybox", "sh", "-c"] });
+  }
+  return found;
 }
 
 function captureStream(data: Buffer, limit: number): { text: string; truncated: boolean } {
@@ -303,5 +316,149 @@ test("a file that grows between taking its size and reading its head and tail is
       captured(smallInitial, Buffer.alloc(0), limit),
     );
     assert.ok(readFileSync(smallRunOut).length > smallInitial.length);
+  });
+});
+
+test("available shells match the old scripts around the limits, including with space-padded wc output", () => {
+  const limit = RUN_OUTPUT_BYTES;
+  const half = limit / 2;
+  const sizes = [0, 1, half - 1, half, half + 1, limit - 1, limit, limit + 1];
+  const shells = availableShells();
+  assert.ok(shells.length > 0);
+
+  withTempDir((dir) => {
+    const outSrc = join(dir, "src-out");
+    const errSrc = join(dir, "src-err");
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    const realWc = spawnSync("sh", ["-c", "command -v wc"], { encoding: "utf8" }).stdout.trim();
+    const paddedWc = join(binDir, "wc");
+    writeFileSync(paddedWc, `#!/bin/sh\ns=$('${realWc}' "$@") || exit $?\nprintf '%8d\\n' "$((s + 0))"\n`);
+    chmodSync(paddedWc, 0o755);
+
+    for (const shell of shells) {
+      const env = { PATH: process.env.PATH, HOME: dir };
+      for (const size of sizes) {
+        const out = makePattern(size);
+        writeFileSync(outSrc, out);
+        writeFileSync(errSrc, Buffer.alloc(0));
+        const run = replayCommand(outSrc, errSrc, 0);
+        const oldIn = runShell(oldInJob(newJobId(), run), env, undefined, shell.argv);
+        const newIn = runShell(command("linux", run, { job: { id: newJobId(), forget: [], prune: false, maxOutputBytes: limit } }), env, undefined, shell.argv);
+        assert.equal(newIn.status, oldIn.status, `${shell.name} inJob status size=${size}`);
+        assert.deepEqual(captured(newIn.stdout, newIn.stderr, limit), captured(oldIn.stdout, oldIn.stderr, limit), `${shell.name} inJob size=${size}`);
+
+        const id = newJobId();
+        writeJobFiles(dir, id, out, Buffer.alloc(0), "127");
+        const oldJob = runShell(oldJobScript(id, limit / 2), env, undefined, shell.argv);
+        const newJob = runShell(jobScript(id, limit / 2), env, undefined, shell.argv);
+        assert.equal(newJob.status, oldJob.status, `${shell.name} jobScript status size=${size}`);
+        assert.deepEqual(captured(newJob.stdout, newJob.stderr, limit), captured(oldJob.stdout, oldJob.stderr, limit), `${shell.name} jobScript size=${size}`);
+      }
+
+      const paddedEnv = { PATH: `${binDir}:${process.env.PATH}`, HOME: dir };
+      const id = newJobId();
+      writeJobFiles(dir, id, makePattern(limit + 100), makePattern(half + 10), "12");
+      const oldJob = runShell(oldJobScript(id, limit / 2), paddedEnv, undefined, shell.argv);
+      const newJob = runShell(jobScript(id, limit / 2), paddedEnv, undefined, shell.argv);
+      assert.equal(newJob.status, 0, `${shell.name} padded wc status`);
+      assert.equal(newJob.stdout.length, limit + 1, `${shell.name} padded wc stdout length`);
+      assert.deepEqual(captured(newJob.stdout, newJob.stderr, limit), captured(oldJob.stdout, oldJob.stderr, limit), `${shell.name} padded wc result`);
+    }
+  });
+});
+
+test("jobScript exits 5 when out or err is removed between wc and reading the tail, while inJob keeps its exit code", () => {
+  const limit = RUN_OUTPUT_BYTES;
+  const payload = makePattern(limit + 4096);
+
+  withTempDir((dir) => {
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    const realWc = spawnSync("sh", ["-c", "command -v wc"], { encoding: "utf8" }).stdout.trim();
+    const realHead = spawnSync("sh", ["-c", "command -v head"], { encoding: "utf8" }).stdout.trim();
+    const targetFile = join(dir, "remove-target");
+    const fakeWc = join(binDir, "wc");
+    writeFileSync(
+      fakeWc,
+      `#!/bin/sh\ns=$('${realWc}' "$@") || exit $?\nn=$((s + 0))\ntarget=$(cat '${targetFile}' 2>/dev/null || :)\nif [ -n "$target" ] && [ -f "$target" ] && [ "$n" -eq ${payload.length} ]; then\n  rm -f "$target"\nfi\nprintf '%s\\n' "$s"\n`,
+    );
+    chmodSync(fakeWc, 0o755);
+
+    const wcEnv = { PATH: `${binDir}:${process.env.PATH}`, HOME: dir };
+    for (const stream of ["out", "err"] as const) {
+      const id = newJobId();
+      const jdir = writeJobFiles(dir, id, payload, payload, "0");
+      writeFileSync(targetFile, join(jdir, stream));
+      const res = runShell(jobScript(id, limit / 2), wcEnv);
+      assert.equal(res.status, 5, `jobScript wc removes ${stream}`);
+
+      const runId = newJobId();
+      const outSrc = join(dir, "rm-out");
+      const errSrc = join(dir, "rm-err");
+      writeFileSync(outSrc, payload);
+      writeFileSync(errSrc, payload);
+      writeFileSync(targetFile, join(dir, JOBS_DIR, runId, stream));
+      const ran = runShell(
+        command("linux", replayCommand(outSrc, errSrc, 7), { job: { id: runId, forget: [], prune: false, maxOutputBytes: limit } }),
+        wcEnv,
+      );
+      assert.equal(ran.status, 7, `inJob wc removes ${stream} keeps exit code`);
+    }
+
+    const headBinDir = join(dir, "head-bin");
+    mkdirSync(headBinDir);
+    const fakeHead = join(headBinDir, "head");
+    writeFileSync(
+      fakeHead,
+      `#!/bin/sh\n'${realHead}' "$@"\nrc=$?\ntarget=$(cat '${targetFile}' 2>/dev/null || :)\nif [ -n "$target" ] && [ -f "$target" ]; then\n  case " $* " in *" $target "*) rm -f "$target" ;; esac\nfi\nexit "$rc"\n`,
+    );
+    chmodSync(fakeHead, 0o755);
+
+    const headEnv = { PATH: `${headBinDir}:${process.env.PATH}`, HOME: dir };
+    for (const stream of ["out", "err"] as const) {
+      const id = newJobId();
+      const jdir = writeJobFiles(dir, id, payload, payload, "0");
+      writeFileSync(targetFile, join(jdir, stream));
+      const res = runShell(jobScript(id, limit / 2), headEnv);
+      assert.equal(res.status, 5, `jobScript head removes ${stream} before tail`);
+    }
+  });
+});
+
+test("a file that grows by 1 MiB after wc still succeeds with nothing on stderr when pipefail is on or SIGPIPE is ignored", () => {
+  const limit = RUN_OUTPUT_BYTES;
+  const initial = makePattern(limit + 1024);
+
+  withTempDir((dir) => {
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    const realWc = spawnSync("sh", ["-c", "command -v wc"], { encoding: "utf8" }).stdout.trim();
+    const growTarget = join(dir, "grow-target");
+    const growBlob = join(dir, "grow-1m");
+    writeFileSync(growBlob, Buffer.alloc(1024 * 1024, 0x5a));
+    const fakeWc = join(binDir, "wc");
+    writeFileSync(
+      fakeWc,
+      `#!/bin/sh\ns=$('${realWc}' "$@") || exit $?\nn=$((s + 0))\ntarget=$(cat '${growTarget}' 2>/dev/null || :)\nif [ -n "$target" ] && [ -f "$target" ] && [ "$n" -eq ${initial.length} ]; then\n  cat '${growBlob}' >> "$target"\nfi\nprintf '%s\\n' "$s"\n`,
+    );
+    chmodSync(fakeWc, 0o755);
+
+    const env = { PATH: `${binDir}:${process.env.PATH}`, HOME: dir };
+    for (const [label, prefix] of [
+      ["pipefail", "set -o pipefail; "],
+      ["SIGPIPE ignored", "trap '' PIPE; "],
+      ["SIGPIPE ignored with pipefail", "trap '' PIPE; set -o pipefail; "],
+    ] as const) {
+      const id = newJobId();
+      const jdir = writeJobFiles(dir, id, initial, Buffer.alloc(0), "0");
+      writeFileSync(growTarget, join(jdir, "out"));
+      const res = runShell(`${prefix}${jobScript(id, limit / 2)}`, env, undefined, ["bash", "-c"]);
+      assert.equal(res.status, 0, `${label} exit status`);
+      assert.equal(res.stdout.length, limit + 1, `${label} stdout length`);
+      assert.equal(res.stderr.length, 0, `${label} stderr empty: ${res.stderr.toString("utf8")}`);
+      const expected = Buffer.concat([Buffer.from("0\n"), initial]);
+      assert.deepEqual(captured(res.stdout, res.stderr, limit), captured(expected, Buffer.alloc(0), limit), `${label} captured`);
+    }
   });
 });
