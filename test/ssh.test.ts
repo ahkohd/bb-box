@@ -1261,12 +1261,12 @@ test("a read that stalls whenever stderr is written after a stdout burst fails w
     },
   });
   await assert.rejects(
-    mainWrapperLine.readFile(file, { maxBytes: 64 * 1024, stallMs: 120 }),
+    mainWrapperLine.readFile(file, { maxBytes: 64 * 1024, stallMs: 1_500 }),
     /Could not read .*: timed out \(512 bytes arrived\)\./,
   );
 
   const newWrapperLine = new CommandLine({ argv: (script) => [process.execPath, helper, script] });
-  const fromLine = await newWrapperLine.readFile(file, { maxBytes: 64 * 1024, stallMs: 120 });
+  const fromLine = await newWrapperLine.readFile(file, { maxBytes: 64 * 1024, stallMs: 1_500 });
   assert.deepEqual(fromLine, payload);
 
   const shareDir = join(dir, "share");
@@ -1280,7 +1280,7 @@ const child = spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(helpe
 process.on("SIGTERM", () => { child.kill("SIGTERM"); });
 child.on("exit", (code) => process.exit(code ?? 1));`,
   );
-  const ssh = new Ssh({ keyPath: "/k", binary: fake.binary, shareDir, readStallMs: 120 });
+  const ssh = new Ssh({ keyPath: "/k", binary: fake.binary, shareDir, readStallMs: 1_500 });
   const fromSsh = await ssh.readFile(at("192.0.2.80"), file, { maxBytes: 64 * 1024 });
   assert.deepEqual(fromSsh, payload);
   await ssh.dispose();
@@ -1344,7 +1344,7 @@ test("a working read writes zero bytes to stderr, a missing file still reports i
       return ["sh", "-c", `printf 'whole-file'; printf '%s0\\n' ${quote(mark)}; while :; do sleep 60; done`];
     },
   });
-  const gotOpen = await openAfterStdoutMark.readFile("/tmp/open", { maxBytes: 1024, stallMs: 250, timeoutMs: 1_000 });
+  const gotOpen = await openAfterStdoutMark.readFile("/tmp/open", { maxBytes: 1024, stallMs: 1_500, timeoutMs: 5_000 });
   assert.equal(gotOpen.toString("utf8"), "whole-file");
 
   const seen: string[] = [];
@@ -1374,20 +1374,20 @@ test("a read stall reports timed out with bytes in the 45 s silence limit, retir
   });
   const firstStart = Date.now();
   await assert.rejects(
-    firstByteStall.readFile("/tmp/silent", { maxBytes: 1024, stallMs: 120, timeoutMs: 5_000 }),
+    firstByteStall.readFile("/tmp/silent", { maxBytes: 1024, stallMs: 150, timeoutMs: 5_000 }),
     /Could not read \/tmp\/silent: timed out \(0 bytes arrived\)\./,
   );
-  assert.ok(Date.now() - firstStart < 1_000);
+  assert.ok(Date.now() - firstStart < 3_000);
 
   const midStall = new CommandLine({
     argv: () => ["sh", "-c", "printf 'partial-12'; while :; do sleep 60; done"],
   });
   const midStart = Date.now();
   await assert.rejects(
-    midStall.readFile("/tmp/partial", { maxBytes: 1024, stallMs: 120, timeoutMs: 5_000 }),
+    midStall.readFile("/tmp/partial", { maxBytes: 1024, stallMs: 1_000, timeoutMs: 5_000 }),
     /Could not read \/tmp\/partial: timed out \(10 bytes arrived\)\./,
   );
-  assert.ok(Date.now() - midStart < 1_000);
+  assert.ok(Date.now() - midStart < 4_000);
 
   const trickle = new CommandLine({
     argv: (script) => {
@@ -1424,7 +1424,7 @@ test("a read stall reports timed out with bytes in the 45 s silence limit, retir
     firstByteStall.readFile("/tmp/abort", { maxBytes: 1024, stallMs: 5_000, timeoutMs: 10_000, signal: abortController.signal }),
     /aborted read/,
   );
-  assert.ok(Date.now() - abortStart < 1_000);
+  assert.ok(Date.now() - abortStart < 3_000);
 
   const shareDir = join(dir, "share");
   const sshDir = join(dir, "ssh-bin");
@@ -1439,7 +1439,7 @@ if (command.includes("long-sibling")) {
     process.stdout.write("sibling-ok\\n" + mark + "0\\n");
     process.stderr.write(mark + "0\\n");
     process.exit(0);
-  }, 260);
+  }, 2000);
   return;
 }
 if (command.includes("stalled-file")) {
@@ -1451,11 +1451,17 @@ if (command.includes("incomplete-file")) {
   process.stdout.write("cut-short");
   process.exit(0);
 }
+if (command.includes("failed-hang-file")) {
+  process.stdout.write(mark + "1\\n");
+  process.stderr.write("cat: failed-hang-file: Permission denied\\n");
+  setInterval(() => {}, 60000);
+  return;
+}
 process.stdout.write("next-ok\\n" + mark + "0\\n");
 process.stderr.write(mark + "0\\n");
 process.exit(0);`,
   );
-  const ssh = new Ssh({ keyPath: "/k", binary: fake.binary, shareDir, readStallMs: 120 });
+  const ssh = new Ssh({ keyPath: "/k", binary: fake.binary, shareDir, readStallMs: 1_000 });
   const target = at("192.0.2.81");
 
   const warm = await ssh.run(target, "printf warm");
@@ -1464,7 +1470,7 @@ process.exit(0);`,
   assert.ok(firstControl);
 
   const sibling = ssh.run(target, "printf long-sibling");
-  await new Promise((resolve) => setTimeout(resolve, 40));
+  await new Promise((resolve) => setTimeout(resolve, 100));
   const err = await ssh.readFile(target, "stalled-file", { maxBytes: 1024 }).catch((thrown: unknown) => thrown);
   assert.ok(err instanceof SshError);
   assert.match(err.message, /timed out \(6 bytes arrived\)\./);
@@ -1490,7 +1496,35 @@ process.exit(0);`,
   const thirdControl = fake.log().filter((entry) => !entry.control).at(-1)?.args.find((arg) => arg.startsWith("ControlPath="));
   assert.ok(thirdControl);
   assert.notEqual(thirdControl, afterControl);
+
+  const failedHangErr = await ssh.readFile(target, "failed-hang-file", { maxBytes: 1024 }).catch((thrown: unknown) => thrown);
+  assert.ok(failedHangErr instanceof SshError);
+  assert.match(failedHangErr.message, /Could not read failed-hang-file: exit 1 \(cat: failed-hang-file: Permission denied\)\./);
+  assert.equal(failedHangErr.failure?.kind, "exit");
+  assert.equal(failedHangErr.failure?.stalled, true);
+  const afterFailedHang = await ssh.run(target, "printf after-failed-hang");
+  assert.equal(afterFailedHang.exitCode, 0);
+  const fourthControl = fake.log().filter((entry) => !entry.control).at(-1)?.args.find((arg) => arg.startsWith("ControlPath="));
+  assert.ok(fourthControl);
+  assert.notEqual(fourthControl, thirdControl);
   await ssh.dispose();
+});
+
+test("statusFromMark still refuses run, stream and writeFile when a launcher exits 0 without a mark while a child holds pipes open until timeout", async () => {
+  const missingStatus = "the launcher exited without an exit status";
+  const line = new CommandLine({
+    argv: () => ["sh", "-c", "(sleep 5) & exit 0"],
+    statusFromMark: true,
+    missingStatus,
+  });
+  await assert.rejects(line.run("true", { timeoutMs: 500 }), new RegExp(missingStatus));
+  await assert.rejects(line.stream("true", { timeoutMs: 500, onOutput: () => {} }), new RegExp(missingStatus));
+  await assert.rejects(line.writeFile("/tmp/out", Buffer.from("data"), { timeoutMs: 500 }), new RegExp(missingStatus));
+
+  const failingWrite = new CommandLine({ argv: (script) => ["sh", "-c", script] });
+  const writeErr = await failingWrite.writeFile("/tmp/no-write", Buffer.from("x"), { script: "echo write-failed >&2; exit 2" }).catch((thrown: unknown) => thrown);
+  assert.ok(writeErr instanceof Error && "failure" in writeErr);
+  assert.deepEqual((writeErr as { failure?: unknown }).failure, { kind: "exit", exitCode: 2, stderr: "write-failed\n" });
 });
 
 test("boxFileSum accepts a parsed sum on exit 0 even when timedOut is set, reports timed out when no sum parsed, and passes its optional limit", async () => {

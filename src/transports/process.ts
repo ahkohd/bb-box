@@ -23,9 +23,10 @@ export type CommandFailureKind = "too_large" | "timed_out" | "stalled" | "incomp
 export interface CommandFailure {
   readonly kind: CommandFailureKind;
   readonly exitCode: number | null;
-  readonly bytes: number;
-  readonly stderr: string;
-  readonly remoteRan: boolean;
+  readonly bytes?: number;
+  readonly stderr?: string;
+  readonly remoteRan?: boolean;
+  readonly stalled?: boolean;
 }
 
 export class CommandError extends Error {
@@ -263,9 +264,7 @@ export class CommandLine {
       throw this.#error(failure(`write ${path}`, result), {
         kind: result.timedOut ? "timed_out" : "exit",
         exitCode: result.exitCode,
-        bytes: 0,
         stderr: result.stderr,
-        remoteRan: false,
       });
     }
   }
@@ -311,7 +310,7 @@ export class CommandLine {
       });
     }
     const stderr = errors.text();
-    if (!result || result.stalled || result.timedOut) {
+    if (!result || result.timedOut) {
       throw this.#error(readTimedOutMessage(path, size), {
         kind: result?.stalled ? "stalled" : "timed_out",
         exitCode: result?.exitCode ?? null,
@@ -327,6 +326,7 @@ export class CommandLine {
         bytes: size,
         stderr,
         remoteRan: result.marked,
+        ...(result.stalled ? { stalled: true } : {}),
       });
     }
     if (!result.stdoutWhole) {
@@ -392,13 +392,11 @@ export class CommandLine {
         const limitMs = options.stallMs;
         if (!limitMs) return;
         progressTimer = setTimeout(() => {
+          stalled = true;
           const failedMark =
             (marks !== null && marks.stdout.status !== null && marks.stdout.status !== 0) ||
             (marks !== null && marks.stderr.status !== null && marks.stderr.status !== 0);
-          if (!failedMark) {
-            stalled = true;
-            timedOut = true;
-          }
+          if (!failedMark) timedOut = true;
           kill();
         }, limitMs);
       };
@@ -427,9 +425,8 @@ export class CommandLine {
           marked: marks !== null && (marks.stdout.status !== null || marks.stderr.status !== null),
         });
       };
-      // Once both marks are in (or stdout's zero mark for a file read), the
-      // script's shell has exited and everything needed has arrived. What it
-      // left running keeps running in the box.
+      // Once the marks are in, the script's shell has exited and everything
+      // needed has arrived. What it left running keeps running in the box.
       const marked = () => {
         if (!marks || settled || killed) return;
         const ready =
@@ -453,7 +450,7 @@ export class CommandLine {
         }
         const status = marks?.stdout.status ?? marks?.stderr.status ?? null;
         if (status !== null) this.#options.onMarked?.();
-        if (!timedOut && status === null && this.#options.statusFromMark && code === 0) {
+        if (!(timedOut && options.endOnStdoutMark) && status === null && this.#options.statusFromMark && code === 0) {
           finish(this.#error(this.#options.missingStatus ?? "the command ended without an exit status"), null);
           return;
         }
@@ -476,9 +473,6 @@ export class CommandLine {
           this.#error(`Cannot run ${binary}: ${error.message}`, {
             kind: "spawn",
             exitCode: null,
-            bytes: 0,
-            stderr: "",
-            remoteRan: false,
           }),
           null,
         ),

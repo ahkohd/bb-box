@@ -14,11 +14,10 @@
 // shortly before then, and never puts more than 8 commands on it at once;
 // sshd allows 10 sessions per connection. A command waits for it to open no
 // longer than the command's own timeout, or until it is aborted, and then
-// dials alone. A command that exits with 255, SSH's own failure, times out,
-// or fails a read by stalling or ending incomplete stops new commands using
-// the connection it went through, and so does a connection whose socket has
-// gone, as ssh removes it when the connection ends, for example as the box
-// restarts. A probe always dials afresh, so it
+// dials alone. A command that exits with 255, times out, or loses a read
+// stops new commands using its connection, and so does a connection whose
+// socket has gone, as ssh removes it when the connection ends, for example
+// as the box restarts. A probe always dials afresh, so it
 // says whether the box answers; the ready check opens the shared connection
 // instead, for the commands that follow.
 
@@ -239,8 +238,8 @@ export class SshError extends Error {
 function retiresShared(error: unknown): boolean {
   if (!(error instanceof SshError)) return false;
   if (error.failure) {
-    const { kind, exitCode } = error.failure;
-    return kind === "timed_out" || kind === "stalled" || kind === "incomplete" || exitCode === 255;
+    const { kind, exitCode, stalled } = error.failure;
+    return kind === "timed_out" || kind === "stalled" || kind === "incomplete" || stalled === true || exitCode === 255;
   }
   return /: (exit 255\b|timed out\.)/.test(error.message);
 }
