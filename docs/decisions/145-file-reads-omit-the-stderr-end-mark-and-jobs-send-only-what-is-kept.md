@@ -1,17 +1,18 @@
-# 145: BB Box omits the stderr end mark on file reads and caps job output bursts
+# 145: File reads omit the stderr end mark and jobs send only what is kept
 
 Status: accepted, 24 December 2026. For #1723.
 
 ## Context
 
 On Namespace Macs, a small write to stderr straight after a burst on stdout
-makes one of the two streams stall until the command's limit. Where the
+can make one of the two streams stall until the command's limit. Where the
 output is lost is not known: Namespace runs commands under its own agent.
 Not every one of its Macs shows the fault.
 
 BB Box's own command wrapper wrote an end mark to both stdout and stderr
 after every POSIX script finished. After a file read or a `box_run` job
-sent a large burst to stdout, that write to stderr triggered the stall.
+sent a large burst to stdout, that write to stderr could trigger the
+stall.
 Full measurements are in [145-results.md](145-results.md).
 
 Earlier changes in this area have no separate decision records:
@@ -46,9 +47,10 @@ stdout burst small.
    A POSIX file read that exits 0 sets `omitStderrMarkOnSuccess`, writes
    its end mark to stdout only, and ends as soon as that mark arrives. A
    read that fails still writes both marks so stderr's error text arrives
-   whole. A read fails after 45 s of silence or 120 s in all, and says
-   how many bytes came. A shared SSH connection that loses a read takes no
-   new commands while commands already on it finish.
+   whole. BB Box gives a read up after 45 s of silence or 120 s in all. The
+   message then says how many bytes came, or gives the script's own error
+   if a failed end mark had arrived. A shared SSH connection that loses a
+   read takes no new commands while commands already on it finish.
 
 2. **Job output in `box_run` and `box_job` (#1730).**
    For jobs, BB Box cannot avoid writing to stderr straight after stdout:
@@ -64,7 +66,10 @@ stdout burst small.
    stall: 60 KiB and 68 KiB stalled 0 of 8 times each, and 32 KiB on
    stdout followed by 32 KiB on stderr stalled 0 of 8 times, whereas
    169 KB stalled 8 of 8 times on the shared connection and 8 of 10 with
-   more commands at once than share a connection. For ended `jobScript`,
+   more commands at once than share a connection. Every job today has the
+   32 KiB limit, and only that limit was measured. The size at which a
+   stall starts is not known, so a higher limit needs a new measurement:
+   at 128 KiB a stream is up to 131,073 bytes. For ended `jobScript`,
    stdout's head includes the `status` line. Running `jobScript` and
    Windows jobs are unchanged. `DEFAULT_MAX_OUTPUT_BYTES` (128 KiB) is
    exported from `src/transports/types.ts` and shared by
@@ -83,7 +88,11 @@ stdout burst small.
    still throws on any other exit 5. Neither marks the job as received,
    so the next command does not remove its files; `box_job` can be asked
    again meanwhile, and the files otherwise go with the box or by the
-   existing prune of jobs older than `JOB_DAYS`.
+   existing prune of jobs older than `JOB_DAYS`. This holds where the
+   job's status was saved and the file was there when its size was read.
+   After a failed status write, as on a full disk, `inJob` removes the
+   files and says so. A file already gone by then is taken as empty
+   (#1736).
 
 4. **Truncation note.**
    `box_run` and `box_job` now state that truncated output keeps the
@@ -97,6 +106,6 @@ stdout burst small.
 - Commands and writes that lose a mark are tracked in #1727.
 - Where `inJob` cannot make a job's files, the command runs directly and
   can still stall.
-- On a Namespace Mac that shows the fault, the kept-output path avoids
-  the stall while keeping byte-for-byte parity with the old path after
-  `Capture` (see [145-results.md](145-results.md)).
+- On a Namespace Mac that shows the fault, no job stalled in the measured
+  runs, and what `Capture` keeps is the same byte for byte as before
+  (see [145-results.md](145-results.md)).

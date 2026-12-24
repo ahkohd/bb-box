@@ -550,7 +550,9 @@ Nothing expires, so no box may be forgotten.
   On Windows a runner started with `Start-Detached` holds the job, outside
   the SSH session (#414). A Windows command in the desktop session has no
   job, and stops at 270 s. A box's next command removes the jobs bb-box
-  has the result of, and those older than 7 days.
+  has the result of, and those older than 7 days. A Linux or macOS box
+  sends only the first and last part of each stream that bb-box keeps
+  ([145](decisions/145-file-reads-omit-the-stderr-end-mark-and-jobs-send-only-what-is-kept.md)).
 - **Files.** `box_copy` moves one file between the thread's workspace or
   storage folder and a box. A file up to 16 MiB goes through BB's file
   API. A larger one streams through the [file relay](#relays-through-bb-machines),
@@ -559,8 +561,10 @@ Nothing expires, so no box may be forgotten.
   file's bytes as their stdin or stdout. A POSIX file read writes its end
   mark to stdout alone and nothing to stderr when the script exits 0, and
   ends as soon as that mark arrives; when the script fails it still writes
-  both marks so stderr's error text arrives whole. A read fails after 45 s
-  of silence, or 120 s in all.
+  both marks so stderr's error text arrives whole
+  ([145](decisions/145-file-reads-omit-the-stderr-end-mark-and-jobs-send-only-what-is-kept.md)).
+  Such a read, of a file up to 16 MiB, fails after 45 s of silence, or
+  120 s in all. Streamed copies have neither limit.
 - **The terminal.** A person's terminal is the box user's login shell over
   the command transport, with its PTY on BB's server, on the plugin's
   `/terminal` route ([035](decisions/035-a-terminal-has-its-pty-on-bbs-server.md)).
