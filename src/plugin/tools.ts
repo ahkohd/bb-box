@@ -44,7 +44,6 @@ const RUN_TIMEOUT_S = 10 * 60;
  * command in the desktop session, which has no job yet, is stopped then.
  */
 export const RUN_WAIT_MS = 270_000;
-export const COPY_READ_TIMEOUT_MS = 210_000;
 export const COPY_SMALL_SUM_TIMEOUT_MS = 30_000;
 /** How long box_run waits, after a command lost its box, to see whether bb-box is stopping for a deploy (#415). */
 const LOST_BOX_MS = 10_000;
@@ -683,9 +682,9 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         owner,
         boxId,
         async (transport, box) => {
-          const read = await transport.readFileSummed?.(from, { maxBytes: COPY_MAX_BYTES, timeoutMs: COPY_READ_TIMEOUT_MS, signal });
+          const read = await transport.readFileSummed?.(from, { maxBytes: COPY_MAX_BYTES, signal });
           if (read) return read;
-          const data = await transport.readFile(from, { maxBytes: COPY_MAX_BYTES, timeoutMs: COPY_READ_TIMEOUT_MS, signal });
+          const data = await transport.readFile(from, { maxBytes: COPY_MAX_BYTES, signal });
           return { data, sum: await boxFileSum(transport, box.capabilities.os, from, signal, COPY_SMALL_SUM_TIMEOUT_MS) };
         },
         signal,

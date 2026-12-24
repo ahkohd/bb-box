@@ -106,7 +106,7 @@ export class MsbTransport implements CommandTransport {
     }
   }
 
-  async readFile(path: string, options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal }): Promise<Uint8Array> {
+  async readFile(path: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<Uint8Array> {
     await this.#cli.prepare(options.signal);
     try {
       return await this.#line.readFile(path, options);

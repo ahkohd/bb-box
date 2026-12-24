@@ -1015,7 +1015,7 @@ export class FakeTransport implements CommandTransport {
     return this.#line.writeFile(path, kept, { ...options, signal: this.#signal(options?.signal) });
   }
 
-  async readFile(path: string, options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal }): Promise<Uint8Array> {
+  async readFile(path: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<Uint8Array> {
     await this.#answer();
     const data = await this.#line.readFile(path, { ...options, signal: this.#signal(options.signal) });
     return fakeCopiesLose === "read" ? data.subarray(0, -1) : data;

@@ -94,27 +94,18 @@ type Spawned = Omit<RunResult, "stdout" | "stderr" | "truncated"> & {
 
 interface SpawnOptions extends RunOptions {
   readonly endOnStdoutMark?: boolean;
-  readonly firstByteMs?: number;
+  readonly omitStderrMarkOnSuccess?: boolean;
   readonly stallMs?: number;
-  readonly stallAfterAgeMs?: number;
-  readonly shortStallAgeMs?: number;
-  readonly startedAt?: number;
-  readonly afterStderrMarkMs?: number;
 }
 
 export const READ_TIMEOUT_MS = 120_000;
-export const READ_PATIENT_STALL_MS = 45_000;
+export const READ_STALL_MS = 45_000;
 
 export interface ReadFileOptions {
   readonly maxBytes: number;
   readonly script?: string;
   readonly timeoutMs?: number;
-  readonly firstByteMs?: number;
   readonly stallMs?: number;
-  readonly stallAfterAgeMs?: number;
-  readonly shortStallAgeMs?: number;
-  readonly startedAt?: number;
-  readonly afterStderrMarkMs?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -140,13 +131,16 @@ export const LOADS_ENV = ": bb-box-env; ";
  * starts the script's, so it skips the env file too when the script loads
  * it itself.
  */
-export function endMarked(script: string, mark: string, stdin: boolean): string {
+export function endMarked(script: string, mark: string, stdin: boolean, omitStderrMarkOnSuccess = false): string {
   const input = stdin ? "" : " </dev/null";
   const half = Math.ceil(mark.length / 2);
   const pieces = `${quote(mark.slice(0, half))} ${quote(mark.slice(half))}`;
+  const stderrMark = omitStderrMarkOnSuccess
+    ? `[ "$bb_box_status" -eq 0 ] || printf '%s%s%s\\n' ${pieces} "$bb_box_status" >&2`
+    : `printf '%s%s%s\\n' ${pieces} "$bb_box_status" >&2`;
   return (
     `${script.startsWith(LOADS_ENV) ? LOADS_ENV : ""}"\${SHELL:-/bin/sh}" -c ${quote(script)}${input}; bb_box_status=$?; ` +
-    `printf '%s%s%s\\n' ${pieces} "$bb_box_status"; printf '%s%s%s\\n' ${pieces} "$bb_box_status" >&2; exit "$bb_box_status"`
+    `printf '%s%s%s\\n' ${pieces} "$bb_box_status"; ${stderrMark}; exit "$bb_box_status"`
   );
 }
 
@@ -288,13 +282,9 @@ export class CommandLine {
       options.script ?? `cat -- ${quote(path)}`,
       {
         timeoutMs: options.timeoutMs ?? READ_TIMEOUT_MS,
-        firstByteMs: options.firstByteMs ?? READ_PATIENT_STALL_MS,
-        stallMs: options.stallMs ?? READ_PATIENT_STALL_MS,
-        ...(options.stallAfterAgeMs !== undefined ? { stallAfterAgeMs: options.stallAfterAgeMs } : {}),
-        ...(options.shortStallAgeMs !== undefined ? { shortStallAgeMs: options.shortStallAgeMs } : {}),
-        ...(options.startedAt !== undefined ? { startedAt: options.startedAt } : {}),
-        afterStderrMarkMs: options.afterStderrMarkMs ?? READ_PATIENT_STALL_MS,
+        stallMs: options.stallMs ?? READ_STALL_MS,
         endOnStdoutMark: true,
+        omitStderrMarkOnSuccess: true,
         signal,
       },
       (chunk) => {
@@ -359,17 +349,17 @@ export class CommandLine {
 
   #spawn(script: string, options: SpawnOptions, onStdout: (chunk: Buffer) => void, onStderr: (chunk: Buffer) => void): Promise<Spawned> {
     const started = Date.now();
-    const ageStarted = options.startedAt ?? started;
     const mark = this.#options.posix === false ? null : `bb-box-end-${randomBytes(12).toString("hex")}:`;
     const marks = mark ? { stdout: new EndMark(mark), stderr: new EndMark(mark) } : null;
-    const [binary, ...args] = this.#options.argv(mark ? endMarked(script, mark, options.stdin !== undefined) : script);
+    const [binary, ...args] = this.#options.argv(
+      mark ? endMarked(script, mark, options.stdin !== undefined, options.omitStderrMarkOnSuccess) : script,
+    );
     return new Promise((resolve, reject) => {
       options.signal?.throwIfAborted();
       // From the helper, which forks in place of BB's server (forker.ts).
       const child = startChild(binary, args, { env: this.#options.env, cwd: this.#options.cwd, site: `${basename(binary)} command` });
       let timedOut = false;
       let stalled = false;
-      let hasStdout = false;
       let killed = false;
       let settled = false;
       let closing = false;
@@ -395,28 +385,11 @@ export class CommandLine {
         child.stderr.destroy();
         ended(child.exitCode);
       };
-      const progressLimitMs = (): number | undefined => {
-        if (marks && marks.stdout.status !== null && marks.stdout.status !== 0) {
-          return options.afterStderrMarkMs ?? options.stallMs;
-        }
-        if (marks && marks.stderr.status !== null) {
-          return options.afterStderrMarkMs ?? options.stallMs;
-        }
-        if (!hasStdout) return options.firstByteMs;
-        if (
-          options.stallAfterAgeMs !== undefined &&
-          options.shortStallAgeMs !== undefined &&
-          Date.now() - ageStarted >= options.shortStallAgeMs
-        ) {
-          return options.stallAfterAgeMs;
-        }
-        return options.stallMs;
-      };
       const armProgress = () => {
         if (settled || closing || killed) return;
         if (progressTimer) clearTimeout(progressTimer);
         progressTimer = undefined;
-        const limitMs = progressLimitMs();
+        const limitMs = options.stallMs;
         if (!limitMs) return;
         progressTimer = setTimeout(() => {
           const failedMark =
@@ -487,20 +460,16 @@ export class CommandLine {
         finish(null, status ?? code);
       };
       child.stdout.on("data", (chunk: Buffer) => {
-        if (chunk.length) hasStdout = true;
         const output = marks ? marks.stdout.push(chunk) : chunk;
         if (output.length) onStdout(output);
         marked();
         if (chunk.length) armProgress();
       });
       child.stderr.on("data", (chunk: Buffer) => {
-        const hadStderrMark = marks !== null && marks.stderr.status !== null;
         const output = marks ? marks.stderr.push(chunk) : chunk;
         if (output.length) onStderr(output);
         marked();
-        const stderrJustMarked = marks !== null && !hadStderrMark && marks.stderr.status !== null;
-        const drainingFailedStdout = marks !== null && marks.stdout.status !== null && marks.stdout.status !== 0 && chunk.length > 0;
-        if (stderrJustMarked || drainingFailedStdout) armProgress();
+        if (marks !== null && marks.stdout.status !== null && marks.stdout.status !== 0 && chunk.length > 0) armProgress();
       });
       child.on("error", (error) =>
         finish(
