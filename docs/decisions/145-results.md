@@ -13,7 +13,7 @@ for #1723. All runs were on Namespace Macs running macOS 27.3.1, on
 | Where the marks go, stalled | stdout only 0 of 16. stdout, 0.3 s, then stderr 0 of 8. stderr at once 4 of 4. Controls 2 of 2 |
 | Copies after #1725 | 0 of 69 failed, from 0 bytes to 20 MiB. No control stalled on that Mac. On another, where the controls stalled, 0 of 8 copies of 169 KB failed |
 | What #1730 sends, stalled | 0 of 32, with 11 of 11 controls stalled on the same Mac before and after |
-| `box_run` and `box_job` live after #1730 | to follow |
+| `box_run` and `box_job` live after #1730, stalled | `box_run` 0 of 24: 169 KB to stdout 8, the same with a short line on stderr 8, 169 KB to both streams 4, a small command 4. The slowest took 0.6 s. `box_job` 0 of 2, for a job that wrote 169 KB to both streams. 6 of 6 controls stalled on the same Mac before and after |
 
 The fault did not appear on every Namespace Mac tested, so each
 comparison after a fix notes whether controls stalled on the same Mac.
