@@ -527,8 +527,10 @@ Nothing expires, so no box may be forgotten.
   started holds the output open. `CommandLine` in
   [src/transports/process.ts](../src/transports/process.ts) runs a POSIX
   script in a child shell, then writes an end mark and the exit status, so
-  a background process cannot keep the run open. `box_run` keeps the first
-  and last 16 KiB of each stream.
+  a background process cannot keep the run open. A transport can ask the
+  wrapper to sleep briefly after writing the marks before exiting, while
+  the client still returns as soon as the marks arrive. `box_run` keeps the
+  first and last 16 KiB of each stream.
 - **Windows.** [src/transports/powershell.ts](../src/transports/powershell.ts)
   sends the script base64-encoded, and exits as sh would. A script longer
   than Windows' command line goes to a file first. sshd ends everything a
@@ -1326,7 +1328,10 @@ API client in `api.ts`, settings in `config.ts`, the backend in
   thread, name and kind, a unique tag from the install and box, so a
   create tried again finds the first, and a deadline an hour away.
 - Commands run over SSH through Namespace's gateway, with bb-box's own
-  key, as `runner`, an administrator. A `macos-desktop` box is made ready
+  key, as `runner`, an administrator. Its SSH transport holds each POSIX
+  command's remote shell open for 2 s after writing the end marks, so
+  output still on its way appears able to finish arriving before the shell
+  exits; bb-box still returns once the marks are in. A `macos-desktop` box is made ready
   as it starts: `bb-box-stream` is built with the Mac's Xcode; Screen
   Recording, Accessibility and event posting are granted in the system TCC
   database, as SIP is off; the screen-capture notice is put off; the

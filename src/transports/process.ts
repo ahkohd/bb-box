@@ -140,14 +140,22 @@ export const LOADS_ENV = ": bb-box-env; ";
  * starts the script's, so it skips the env file too when the script loads
  * it itself.
  */
-export function endMarked(script: string, mark: string, stdin: boolean): string {
+export function endMarked(script: string, mark: string, stdin: boolean, holdAfterMarksMs?: number): string {
   const input = stdin ? "" : " </dev/null";
   const half = Math.ceil(mark.length / 2);
   const pieces = `${quote(mark.slice(0, half))} ${quote(mark.slice(half))}`;
+  const hold = holdAfterMarksClause(holdAfterMarksMs);
   return (
     `${script.startsWith(LOADS_ENV) ? LOADS_ENV : ""}"\${SHELL:-/bin/sh}" -c ${quote(script)}${input}; bb_box_status=$?; ` +
-    `printf '%s%s%s\\n' ${pieces} "$bb_box_status"; printf '%s%s%s\\n' ${pieces} "$bb_box_status" >&2; exit "$bb_box_status"`
+    `printf '%s%s%s\\n' ${pieces} "$bb_box_status"; printf '%s%s%s\\n' ${pieces} "$bb_box_status" >&2;${hold} exit "$bb_box_status"`
   );
+}
+
+function holdAfterMarksClause(ms?: number): string {
+  if (!ms || ms <= 0) return "";
+  const rounded = Math.ceil(ms);
+  const seconds = rounded % 1000 === 0 ? String(rounded / 1000) : (rounded / 1000).toFixed(3).replace(/\.?0+$/, "");
+  return ` sleep ${seconds};`;
 }
 
 /** Finds the end mark in one stream: passes on the output before it, and reads the exit status after it. */
@@ -218,6 +226,7 @@ export interface CommandLineOptions {
   readonly posix?: boolean;
   readonly statusFromMark?: boolean;
   readonly missingStatus?: string;
+  readonly holdAfterMarksMs?: number;
   readonly onMarked?: () => void;
 }
 
@@ -362,7 +371,9 @@ export class CommandLine {
     const ageStarted = options.startedAt ?? started;
     const mark = this.#options.posix === false ? null : `bb-box-end-${randomBytes(12).toString("hex")}:`;
     const marks = mark ? { stdout: new EndMark(mark), stderr: new EndMark(mark) } : null;
-    const [binary, ...args] = this.#options.argv(mark ? endMarked(script, mark, options.stdin !== undefined) : script);
+    const [binary, ...args] = this.#options.argv(
+      mark ? endMarked(script, mark, options.stdin !== undefined, this.#options.holdAfterMarksMs) : script,
+    );
     return new Promise((resolve, reject) => {
       options.signal?.throwIfAborted();
       // From the helper, which forks in place of BB's server (forker.ts).

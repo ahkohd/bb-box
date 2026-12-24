@@ -198,6 +198,7 @@ export interface SshOptions {
   /** After a command's connection is lost, how long the box has to answer again before it counts as unreachable. */
   readonly lostWaitMs?: number;
   readonly readLimits?: SshReadLimits;
+  readonly holdAfterMarksMs?: number;
   readonly loginBackoff?: LoginBackoff;
   readonly countAnyLoginFailure?: boolean;
   readonly onConnected?: (access: SshAccess) => void;
@@ -695,6 +696,7 @@ export class Ssh {
       argv: (script) => [this.binary, ...this.args(access, script, share)],
       error: (message, detail) => new SshError(message, detail),
       posix: os !== "windows",
+      ...(this.#options.holdAfterMarksMs !== undefined ? { holdAfterMarksMs: this.#options.holdAfterMarksMs } : {}),
       ...(onMarked ? { onMarked } : {}),
     });
   }

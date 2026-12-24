@@ -84,6 +84,7 @@ const MEASURE_TRIED = "measure-afresh-tried";
 const MEASURE_MARGIN_MS = 5 * 60_000;
 const READY_TIMEOUT_MS = 5 * 60_000;
 const SSH_POLL_MS = 2_000;
+export const SSH_HOLD_AFTER_MARKS_MS = 2_000;
 const SSH_KEY = "ssh-key";
 const LARGEST_MACHINE = "largest-machine";
 const USAGE_GRANT = '{"resource_type":"tenant/usage","resource_id":"*","actions":["get"]}';
@@ -1350,7 +1351,10 @@ export class NamespaceBackend implements Backend {
         const stored = await storedKeyPair(this.#context.storage, SSH_KEY);
         const keyPath = await this.#keyFile.path(stored.privateKey);
         const shareDir = await this.#keyFile.shareDir();
-        return { ssh: new Ssh({ keyPath, binary: this.#options.sshBinary, shareDir }), publicKey: stored.publicKey };
+        return {
+          ssh: new Ssh({ keyPath, binary: this.#options.sshBinary, shareDir, holdAfterMarksMs: SSH_HOLD_AFTER_MARKS_MS }),
+          publicKey: stored.publicKey,
+        };
       })();
       this.#ssh = pending;
       pending.catch(() => {

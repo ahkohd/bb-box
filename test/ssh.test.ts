@@ -1,14 +1,17 @@
 import "./check-test-machine.mjs";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { command } from "../src/core/in-box.ts";
+import { DockerCli } from "../src/backends/docker/cli.ts";
+import { DockerTransport } from "../src/backends/docker/transport.ts";
 import { boxFileSum, BOX_FILE_SUM_TIMEOUT_MS } from "../src/core/copy.ts";
 import { readFileScript, readFileSummedScript, scriptText, splitSummedRead, writeFileScript, writeFileSummedScript } from "../src/transports/powershell.ts";
-import { CommandLine, EndMark, READ_TIMEOUT_MS } from "../src/transports/process.ts";
+import { CommandLine, EndMark, READ_TIMEOUT_MS, endMarked } from "../src/transports/process.ts";
 import { waitUntilAnswers } from "../src/transports/ready.ts";
 import { openRoute } from "../src/transports/route.ts";
 import {
@@ -1809,4 +1812,246 @@ process.exit(0);`,
   assert.equal(commands[2]!.args.some((arg) => arg.startsWith("ControlPath=")), true);
   assert.equal(commands[3]!.args.some((arg) => arg.startsWith("ControlPath=")), false);
   await ssh.dispose();
+});
+
+function earlyExitDroppingCommand(dir: string, options: { prefixBytes: number; drainMs: number }): string {
+  const helper = join(dir, "early-exit-drop.cjs");
+  writeFileSync(
+    helper,
+    `const { spawn } = require("node:child_process");
+const script = process.argv[2] || "";
+const prefixBytes = ${options.prefixBytes};
+const drainMs = ${options.drainMs};
+const child = spawn("sh", ["-c", script], { stdio: ["pipe", "pipe", "pipe"], detached: true });
+let drained = false;
+let exited = false;
+let sentPrefix = 0;
+let held = [];
+let stderrChunks = [];
+let drainTimer = null;
+const stopChild = () => {
+  if (child.pid) {
+    try { process.kill(-child.pid, "SIGKILL"); } catch {}
+  }
+};
+process.on("SIGTERM", () => { stopChild(); process.exit(0); });
+process.on("SIGINT", () => { stopChild(); process.exit(0); });
+process.stdin.on("data", (chunk) => child.stdin.write(chunk));
+process.stdin.on("end", () => child.stdin.end());
+process.stdin.on("error", () => {});
+child.stdin.on("error", () => {});
+child.stdout.on("data", (chunk) => {
+  if (exited) return;
+  if (drained) {
+    process.stdout.write(chunk);
+    return;
+  }
+  if (sentPrefix < prefixBytes) {
+    const take = Math.min(chunk.length, prefixBytes - sentPrefix);
+    process.stdout.write(chunk.subarray(0, take));
+    sentPrefix += take;
+    if (take < chunk.length) held.push(chunk.subarray(take));
+  } else {
+    held.push(chunk);
+  }
+  if (!drainTimer) {
+    drainTimer = setTimeout(() => {
+      drainTimer = null;
+      if (exited) return;
+      drained = true;
+      for (const part of held) process.stdout.write(part);
+      held = [];
+      for (const part of stderrChunks) process.stderr.write(part);
+      stderrChunks = [];
+    }, drainMs);
+  }
+});
+child.stderr.on("data", (chunk) => {
+  if (drained || exited) {
+    process.stderr.write(chunk);
+    return;
+  }
+  stderrChunks.push(chunk);
+});
+child.on("exit", (code) => {
+  exited = true;
+  if (!drained && held.length > 0) {
+    if (drainTimer) clearTimeout(drainTimer);
+    for (const part of stderrChunks) process.stderr.write(part);
+    stderrChunks = [];
+    held = [];
+    setInterval(() => {}, 60000);
+    return;
+  }
+  for (const part of stderrChunks) process.stderr.write(part);
+  process.exit(code ?? 1);
+});
+`,
+    { mode: 0o755 },
+  );
+  return helper;
+}
+
+test("endMarked leaves the command line byte for byte unchanged without a hold, and sleeps before exiting with the script's status when given one", () => {
+  const withoutHold = endMarked("echo hi", "bb-box-end-1234:", false);
+  assert.equal(
+    withoutHold,
+    '"${SHELL:-/bin/sh}" -c \'echo hi\' </dev/null; bb_box_status=$?; ' +
+      "printf '%s%s%s\\n' 'bb-box-e' 'nd-1234:' \"$bb_box_status\"; " +
+      "printf '%s%s%s\\n' 'bb-box-e' 'nd-1234:' \"$bb_box_status\" >&2; exit \"$bb_box_status\"",
+  );
+  assert.equal(endMarked("echo hi", "bb-box-end-1234:", false, 0), withoutHold);
+  assert.equal(
+    endMarked("echo hi", "bb-box-end-1234:", false, 2_000),
+    withoutHold.replace('; exit "$bb_box_status"', '; sleep 2; exit "$bb_box_status"'),
+  );
+  assert.equal(
+    endMarked("echo hi", "bb-box-end-1234:", false, 250),
+    withoutHold.replace('; exit "$bb_box_status"', '; sleep 0.25; exit "$bb_box_status"'),
+  );
+  const directExit = spawnSync("sh", ["-c", endMarked("exit 17", "bb-box-end-1234:", false, 50)], { encoding: "utf8" });
+  assert.equal(directExit.status, 17);
+  assert.match(directExit.stdout, /bb-box-end-1234:17/);
+  assert.match(directExit.stderr, /bb-box-end-1234:17/);
+});
+
+test("a burst read that stalls when the script exits right away arrives whole on try 1 with holdAfterMarksMs, and returns well before the hold ends", async () => {
+  const dir = tempDir("hold-after-marks");
+  const file = join(dir, "burst.bin");
+  const payload = Buffer.alloc(32 * 1024, 0x61);
+  writeFileSync(file, payload);
+  const helper = earlyExitDroppingCommand(dir, { prefixBytes: 512, drainMs: 80 });
+
+  const withoutHoldLine = new CommandLine({ argv: (script) => [process.execPath, helper, script] });
+  await assert.rejects(
+    withoutHoldLine.readFile(file, { maxBytes: 64 * 1024, firstByteMs: 5_000, stallMs: 120, afterStderrMarkMs: 80 }),
+    /timed out \(512 bytes arrived\)/,
+  );
+
+  const withHoldLine = new CommandLine({ argv: (script) => [process.execPath, helper, script], holdAfterMarksMs: 2_000 });
+  const lineStart = Date.now();
+  const fromLine = await withHoldLine.readFile(file, { maxBytes: 64 * 1024, firstByteMs: 5_000, stallMs: 120, afterStderrMarkMs: 80 });
+  const lineElapsed = Date.now() - lineStart;
+  assert.deepEqual(fromLine, payload);
+  assert.ok(lineElapsed < 1_200, `expected read to return well before the 2000 ms hold, took ${lineElapsed} ms`);
+
+  const shareDir = join(dir, "share");
+  const withoutDir = join(dir, "ssh-without");
+  const withDir = join(dir, "ssh-with");
+  mkdirSync(shareDir);
+  mkdirSync(withoutDir);
+  mkdirSync(withDir);
+  const sshScript = `const { spawn } = require("node:child_process");
+const child = spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(helper)}, command], { stdio: "inherit" });
+process.on("SIGTERM", () => { child.kill("SIGTERM"); });
+child.on("exit", (code) => process.exit(code ?? 1));`;
+  const fakeWithout = scriptedSsh(withoutDir, sshScript);
+  const fakeWith = scriptedSsh(withDir, sshScript);
+
+  const limits = {
+    firstByteMs: 5_000,
+    stallMs: 120,
+    afterStderrMarkMs: 80,
+    finalFirstByteMs: 5_000,
+    finalStallMs: 120,
+    finalAfterStderrMarkMs: 80,
+    retryDelayMs: 0,
+  };
+  const sshWithout = new Ssh({ keyPath: "/k", binary: fakeWithout.binary, shareDir, readLimits: limits });
+  await assert.rejects(sshWithout.readFile(at("192.0.2.70"), file, { maxBytes: 64 * 1024 }), /timed out \(512 bytes arrived\)/);
+  await sshWithout.dispose();
+
+  const sshWith = new Ssh({ keyPath: "/k", binary: fakeWith.binary, shareDir, holdAfterMarksMs: 2_000, readLimits: limits });
+  const sshStart = Date.now();
+  const fromSsh = await sshWith.readFile(at("192.0.2.71"), file, { maxBytes: 64 * 1024 });
+  const sshElapsed = Date.now() - sshStart;
+  assert.deepEqual(fromSsh, payload);
+  assert.ok(sshElapsed < 1_200, `expected Ssh.readFile to return well before the 2000 ms hold, took ${sshElapsed} ms`);
+  const commands = fakeWith.log().filter((entry) => !entry.control);
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0]!.args.some((arg) => arg.startsWith("ControlPath=")), true);
+  await sshWith.dispose();
+});
+
+test("holdAfterMarksMs returns well before the hold ends for run, stream, writeFile and failing reads, keeps exit codes and in-box timeouts", async () => {
+  const dir = tempDir("hold-after-marks-ops");
+  const target = join(dir, "written.txt");
+  const holdMs = 3_000;
+  const line = new CommandLine({ argv: (script) => ["sh", "-c", script], holdAfterMarksMs: holdMs });
+
+  const okStart = Date.now();
+  const ok = await line.run("printf 'hello\\n'");
+  assert.equal(ok.exitCode, 0);
+  assert.equal(ok.stdout, "hello\n");
+  assert.equal(ok.timedOut, false);
+  assert.ok(Date.now() - okStart < 1_500);
+
+  const failStart = Date.now();
+  const failed = await line.run("printf 'bad\\n' >&2; exit 42");
+  assert.equal(failed.exitCode, 42);
+  assert.equal(failed.stderr, "bad\n");
+  assert.equal(failed.timedOut, false);
+  assert.ok(Date.now() - failStart < 1_500);
+
+  const streamed: string[] = [];
+  const streamStart = Date.now();
+  const streamResult = await line.stream("printf 'chunk'; exit 7", {
+    onOutput: (chunk, from) => {
+      if (from === "stdout") streamed.push(Buffer.from(chunk).toString("utf8"));
+    },
+  });
+  assert.equal(streamResult.exitCode, 7);
+  assert.equal(streamResult.timedOut, false);
+  assert.equal(streamed.join(""), "chunk");
+  assert.ok(Date.now() - streamStart < 1_500);
+
+  const writeStart = Date.now();
+  await line.writeFile(target, Buffer.from("saved"));
+  assert.equal(readFileSync(target, "utf8"), "saved");
+  assert.ok(Date.now() - writeStart < 1_500);
+
+  const readFailStart = Date.now();
+  await assert.rejects(line.readFile(join(dir, "missing"), { maxBytes: 1024 }), /exit 1/);
+  assert.ok(Date.now() - readFailStart < 1_500);
+
+  const timeoutStart = Date.now();
+  const inBoxTimedOut = await line.run(command("linux", "sleep 30", { timeoutMs: 200 }), { timeoutMs: 10_200 });
+  assert.equal(inBoxTimedOut.exitCode, 124);
+  assert.equal(inBoxTimedOut.timedOut, false);
+  assert.ok(inBoxTimedOut.durationMs >= 200);
+  assert.ok(Date.now() - timeoutStart < 2_000);
+});
+
+test("default Ssh and DockerTransport keep their command lines without a hold", async () => {
+  const fake = fakeSsh();
+  const ran = await fake.ssh.run(at("192.0.2.72"), "printf ok");
+  assert.equal(ran.exitCode, 0);
+  const sshEntry = fake.log().find((entry) => !entry.control);
+  assert.ok(sshEntry);
+  assert.doesNotMatch(sshEntry.command, /; sleep [0-9.]+; exit "\$bb_box_status"/);
+
+  const dir = tempDir("docker-no-hold");
+  const logFile = join(dir, "docker.log");
+  const dockerBinary = join(dir, "docker");
+  writeFileSync(logFile, "");
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+  writeFileSync(
+    dockerBinary,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const script = args[args.length - 1];
+fs.appendFileSync(${JSON.stringify(logFile)}, script + "\\n");
+const result = spawnSync("sh", ["-c", script], { stdio: "inherit" });
+process.exit(result.status ?? 1);
+`,
+    { mode: 0o755 },
+  );
+  const transport = new DockerTransport(new DockerCli(null, dockerBinary), "box-1");
+  const dockerResult = await transport.run("printf ok");
+  assert.equal(dockerResult.exitCode, 0);
+  const dockerLogged = readFileSync(logFile, "utf8");
+  assert.match(dockerLogged, /; exit "\$bb_box_status"/);
+  assert.doesNotMatch(dockerLogged, /; sleep [0-9.]+; exit "\$bb_box_status"/);
 });
