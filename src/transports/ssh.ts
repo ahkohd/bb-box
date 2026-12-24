@@ -14,10 +14,12 @@
 // shortly before then, and never puts more than 8 commands on it at once;
 // sshd allows 10 sessions per connection. A command waits for it to open no
 // longer than the command's own timeout, or until it is aborted, and then
-// dials alone. A command that exits with 255, SSH's own failure, or times
-// out stops new commands using the connection it went through, and so does
-// a connection whose socket has gone, as ssh removes it when the connection
-// ends, for example as the box restarts. A probe always dials afresh, so it
+// dials alone. A command that exits with 255, SSH's own failure, times out,
+// or fails a read by stalling or ending incomplete stops new commands using
+// the connection it went through, and so does a connection whose socket has
+// gone, as ssh removes it when the connection ends, for example as the box
+// restarts. A stalled or incomplete read tries again on a new connection. A
+// probe always dials afresh, so it
 // says whether the box answers; the ready check opens the shared connection
 // instead, for the commands that follow.
 
@@ -29,7 +31,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeTempFolder, shortTempBase } from "../core/temp-folders.ts";
-import { CommandLine, PROBE, failure, quote } from "./process.ts";
+import { CommandLine, PROBE, READ_TIMEOUT_MS, failure, quote, type CommandFailure } from "./process.ts";
 import { COMMAND_LIMIT, powershellCommand, readFileScript, readFileSummedScript, scriptText, splitSummedRead, stageCommand, stagedCommand, stagedName, writeFileScript, writeFileSummedScript } from "./powershell.ts";
 import { openRoute } from "./route.ts";
 import { openTerminal } from "./terminal.ts";
@@ -170,6 +172,17 @@ export function certificateNeedsRenewal(issuedAt: number, until: number, now: nu
   return until - now <= Math.max(life / 3, MIN_CERTIFICATE_RENEWAL_LEAD_MS);
 }
 
+export interface SshReadLimits {
+  readonly timeoutMs?: number;
+  readonly firstByteMs?: number;
+  readonly stallMs?: number;
+  readonly afterStderrMarkMs?: number;
+  readonly finalFirstByteMs?: number;
+  readonly finalStallMs?: number;
+  readonly finalAfterStderrMarkMs?: number;
+  readonly retryDelayMs?: number;
+}
+
 export interface SshOptions {
   /** Path to the private key file, mode 0600. */
   readonly keyPath: string;
@@ -183,6 +196,7 @@ export interface SshOptions {
   readonly shareIdleMs?: number;
   /** After a command's connection is lost, how long the box has to answer again before it counts as unreachable. */
   readonly lostWaitMs?: number;
+  readonly readLimits?: SshReadLimits;
   readonly loginBackoff?: LoginBackoff;
   readonly countAnyLoginFailure?: boolean;
   readonly onConnected?: (access: SshAccess) => void;
@@ -203,6 +217,14 @@ const SHARE_MAX_SESSIONS = 8;
 /** After a shared connection could not be made, commands dial alone for this long. */
 const SHARE_RETRY_MS = 5_000;
 const SHARE_START_TIMEOUT_MS = 15_000;
+const READ_TRIES = 3;
+const READ_FIRST_BYTE_MS = 25_000;
+const READ_STALL_MS = 10_000;
+const READ_AFTER_STDERR_MARK_MS = 3_000;
+const READ_FINAL_FIRST_BYTE_MS = 45_000;
+const READ_FINAL_STALL_MS = 45_000;
+const READ_FINAL_AFTER_STDERR_MARK_MS = 45_000;
+const READ_RETRY_DELAY_MS = 250;
 const REMOVAL_RACING_SOCKETS = { recursive: true, force: true, maxRetries: 10, retryDelay: 50 } as const;
 
 /** A connection that commands to one box share. */
@@ -225,10 +247,35 @@ interface Lease {
 }
 
 export class SshError extends Error {
-  constructor(message: string) {
+  readonly failure?: CommandFailure;
+
+  constructor(message: string, failure?: CommandFailure) {
     super(message);
     this.name = "SshError";
+    if (failure) this.failure = failure;
   }
+}
+
+function retiresShared(error: unknown): boolean {
+  if (!(error instanceof SshError) || !error.failure) return false;
+  const { kind, exitCode } = error.failure;
+  return kind === "timed_out" || kind === "stalled" || kind === "incomplete" || exitCode === 255;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /**
@@ -358,10 +405,16 @@ export class Ssh {
     }
   }
 
-  #recordDirectError(access: SshAccess, error: unknown): void {
+  #recordDirectError(access: SshAccess, error: unknown, os?: GuestOs): void {
+    if (!(error instanceof SshError)) return;
+    const detail = error.failure;
+    if (detail) {
+      if (detail.remoteRan) this.#recordDirectResult(access, 0, "");
+      else this.#recordDirectResult(access, detail.exitCode, detail.stderr, os !== "windows");
+      return;
+    }
     const backoff = this.#options.loginBackoff;
-    if (!backoff || !(error instanceof SshError)) return;
-    if (isLoginRefused(error.message)) backoff.recordRefusal(access, error.message);
+    if (backoff && isLoginRefused(error.message)) backoff.recordRefusal(access, error.message);
   }
 
   /** A place on the box's shared connection, opening it first. Null dials alone. */
@@ -553,6 +606,7 @@ export class Ssh {
     options: { timeoutMs?: number; signal?: AbortSignal },
     task: (share: readonly string[], direct: boolean) => Promise<T>,
     failed: (result: T) => boolean,
+    os?: GuestOs,
   ): Promise<T> {
     const lease = await this.#lease(access, options.timeoutMs, options.signal);
     if (!lease) this.#throwIfLoginBackedOff(access);
@@ -561,8 +615,8 @@ export class Ssh {
       lease?.done(failed(result));
       return result;
     } catch (error) {
-      if (!lease) this.#recordDirectError(access, error);
-      lease?.done(error instanceof SshError && /: (exit 255\b|timed out\.)/.test(error.message));
+      if (!lease) this.#recordDirectError(access, error, os);
+      lease?.done(retiresShared(error));
       throw error;
     }
   }
@@ -628,7 +682,7 @@ export class Ssh {
   #line(access: SshAccess, os: GuestOs = "linux", share: readonly string[] = [], onMarked?: () => void): CommandLine {
     return new CommandLine({
       argv: (script) => [this.binary, ...this.args(access, script, share)],
-      error: (message) => new SshError(message),
+      error: (message, detail) => new SshError(message, detail),
       posix: os !== "windows",
       ...(onMarked ? { onMarked } : {}),
     });
@@ -728,22 +782,98 @@ export class Ssh {
         if (direct) this.#recordDirectResult(access, 0, "");
       },
       () => false,
+      os,
     );
+  }
+
+  #readAttemptLimits(attempt: number, deadline: number | null): {
+    readonly timeoutMs: number;
+    readonly firstByteMs: number;
+    readonly stallMs: number;
+    readonly afterStderrMarkMs: number;
+  } {
+    const configured = this.#options.readLimits;
+    const last = attempt >= READ_TRIES - 1;
+    const remaining = deadline === null ? (configured?.timeoutMs ?? READ_TIMEOUT_MS) : Math.max(1, deadline - Date.now());
+    return {
+      timeoutMs: remaining,
+      firstByteMs: last ? (configured?.finalFirstByteMs ?? READ_FINAL_FIRST_BYTE_MS) : (configured?.firstByteMs ?? READ_FIRST_BYTE_MS),
+      stallMs: last ? (configured?.finalStallMs ?? READ_FINAL_STALL_MS) : (configured?.stallMs ?? READ_STALL_MS),
+      afterStderrMarkMs: last
+        ? (configured?.finalAfterStderrMarkMs ?? READ_FINAL_AFTER_STDERR_MARK_MS)
+        : (configured?.afterStderrMarkMs ?? READ_AFTER_STDERR_MARK_MS),
+    };
+  }
+
+  #shouldRetryRead(access: SshAccess, error: unknown, usedShared: boolean): boolean {
+    if (!(error instanceof SshError) || !error.failure) return false;
+    if (this.isLoginBackedOff(access)) return false;
+    const { kind, exitCode, bytes, stderr, remoteRan } = error.failure;
+    if (kind === "stalled" || kind === "incomplete") return true;
+    if (kind === "exit" && exitCode === 255) {
+      if (isLoginRefused(stderr)) return false;
+      if (!remoteRan && this.#options.countAnyLoginFailure === true) return false;
+      return usedShared || bytes > 0;
+    }
+    return false;
+  }
+
+  async #readWithRetries<T>(
+    access: SshAccess,
+    options: { timeoutMs?: number; signal?: AbortSignal },
+    os: GuestOs | undefined,
+    runAttempt: (
+      share: readonly string[],
+      limits: { readonly timeoutMs: number; readonly firstByteMs: number; readonly stallMs: number; readonly afterStderrMarkMs: number },
+    ) => Promise<T>,
+  ): Promise<T> {
+    const deadline = options.timeoutMs === undefined ? null : Date.now() + options.timeoutMs;
+    const retryDelayMs = this.#options.readLimits?.retryDelayMs ?? READ_RETRY_DELAY_MS;
+    for (let attempt = 0; attempt < READ_TRIES; attempt++) {
+      options.signal?.throwIfAborted();
+      const limits = this.#readAttemptLimits(attempt, deadline);
+      let usedShared = false;
+      try {
+        if (attempt === 0) {
+          return await this.#leased(
+            access,
+            { timeoutMs: Math.min(limits.timeoutMs, limits.firstByteMs), signal: options.signal },
+            async (share, direct) => {
+              usedShared = !direct;
+              const value = await runAttempt(share, limits);
+              if (direct) this.#recordDirectResult(access, 0, "");
+              return value;
+            },
+            () => false,
+            os,
+          );
+        }
+        this.#throwIfLoginBackedOff(access);
+        try {
+          const value = await runAttempt([], limits);
+          this.#recordDirectResult(access, 0, "");
+          return value;
+        } catch (error) {
+          this.#recordDirectError(access, error, os);
+          throw error;
+        }
+      } catch (error) {
+        if (options.signal?.aborted) throw options.signal.reason;
+        const hasMore = attempt + 1 < READ_TRIES && (deadline === null || Date.now() < deadline);
+        if (!hasMore || !this.#shouldRetryRead(access, error, usedShared)) throw error;
+        const pauseMs = deadline === null ? retryDelayMs : Math.min(retryDelayMs, Math.max(0, deadline - Date.now()));
+        await sleepWithAbort(pauseMs, options.signal);
+      }
+    }
+    throw new SshError("Read retries ended unexpectedly.");
   }
 
   /** Reads `path` from the box. Fails when it is larger than `maxBytes`. */
   async readFile(access: SshAccess, path: string, options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal }, os?: GuestOs): Promise<Buffer> {
-    const script = os === "windows" ? await this.#fileScript(access, readFileScript(path), `read ${path}`, options) : undefined;
-    return this.#leased(
-      access,
-      options,
-      async (share, direct) => {
-        const bytes = await this.#line(access, os, share).readFile(path, { ...options, script });
-        if (direct) this.#recordDirectResult(access, 0, "");
-        return bytes;
-      },
-      () => false,
-    );
+    return this.#readWithRetries(access, options, os, async (share, limits) => {
+      const script = os === "windows" ? await this.#fileScript(access, readFileScript(path), `read ${path}`, { timeoutMs: limits.timeoutMs, signal: options.signal }) : undefined;
+      return this.#line(access, os, share).readFile(path, { ...options, ...limits, script });
+    });
   }
 
   async writeFileSummed(access: SshAccess, path: string, data: Uint8Array, options: { timeoutMs?: number; signal?: AbortSignal } = {}, os?: GuestOs): Promise<FileSize | null> {
@@ -758,18 +888,44 @@ export class Ssh {
 
   async readFileSummed(access: SshAccess, path: string, options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal }, os?: GuestOs): Promise<{ readonly data: Uint8Array; readonly sum: FileSize } | null> {
     if (os !== "windows") return null;
-    const script = await this.#fileScript(access, readFileSummedScript(path), `read ${path}`, options);
-    const output = await this.#leased(access, options, (share) => this.#line(access, os, share).readFile(path, { ...options, maxBytes: options.maxBytes + SUM_TAIL_BYTES, script }), () => false);
-    const read = splitSummedRead(output);
-    if (!read) throw new SshError(`Could not read ${path}: the box gave no size and SHA-256 after it.`);
-    if (read.data.length > options.maxBytes) throw new SshError(`${path} is larger than ${options.maxBytes} bytes.`);
-    return read;
+    return this.#readWithRetries(access, options, os, async (share, limits) => {
+      const script = await this.#fileScript(access, readFileSummedScript(path), `read ${path}`, { timeoutMs: limits.timeoutMs, signal: options.signal });
+      const output = await this.#line(access, os, share).readFile(path, { ...options, ...limits, maxBytes: options.maxBytes + SUM_TAIL_BYTES, script });
+      const read = splitSummedRead(output);
+      if (!read) {
+        throw new SshError(`Could not read ${path}: the box gave no size and SHA-256 after it.`, {
+          kind: "incomplete",
+          exitCode: 0,
+          bytes: output.length,
+          stderr: "",
+          remoteRan: true,
+        });
+      }
+      if (read.data.length > options.maxBytes) {
+        throw new SshError(`${path} is larger than ${options.maxBytes} bytes.`, {
+          kind: "too_large",
+          exitCode: 0,
+          bytes: read.data.length,
+          stderr: "",
+          remoteRan: true,
+        });
+      }
+      return read;
+    });
   }
 
   /** The command for a Windows file copy's script, whose stdin or stdout is the file's bytes. */
   async #fileScript(access: SshAccess, script: string, action: string, options: { timeoutMs?: number; signal?: AbortSignal }): Promise<string> {
     const command = await this.#powershell(access, script, options);
-    if (typeof command !== "string") throw new SshError(failure(action, command));
+    if (typeof command !== "string") {
+      throw new SshError(failure(action, command), {
+        kind: command.timedOut ? "timed_out" : "exit",
+        exitCode: command.exitCode,
+        bytes: 0,
+        stderr: command.stderr,
+        remoteRan: false,
+      });
+    }
     return command;
   }
 
@@ -999,7 +1155,15 @@ export class SshTransport implements CommandTransport {
     try {
       return await this.#ssh().readFile(access, path, options, this.#os);
     } catch (error) {
-      if (error instanceof SshError && !/larger than/.test(error.message) && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
+      if (error instanceof SshError && error.failure?.kind !== "too_large" && !/larger than/.test(error.message)) {
+        const backoff = this.#ssh().loginBackoffError(access);
+        if (backoff) throw new TransportError("unreachable", backoff.message);
+        if (!(await this.#answersAgain(options.signal))) {
+          const afterProbe = this.#ssh().loginBackoffError(access);
+          if (afterProbe) throw new TransportError("unreachable", afterProbe.message);
+          throw this.#unreachable();
+        }
+      }
       throw error;
     }
   }
@@ -1019,7 +1183,15 @@ export class SshTransport implements CommandTransport {
     try {
       return await this.#ssh().readFileSummed(access, path, options, this.#os);
     } catch (error) {
-      if (error instanceof SshError && !/larger than/.test(error.message) && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
+      if (error instanceof SshError && error.failure?.kind !== "too_large" && !/larger than/.test(error.message)) {
+        const backoff = this.#ssh().loginBackoffError(access);
+        if (backoff) throw new TransportError("unreachable", backoff.message);
+        if (!(await this.#answersAgain(options.signal))) {
+          const afterProbe = this.#ssh().loginBackoffError(access);
+          if (afterProbe) throw new TransportError("unreachable", afterProbe.message);
+          throw this.#unreachable();
+        }
+      }
       throw error;
     }
   }

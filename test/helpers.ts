@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { parseLxcSettings, type LxcConfig } from "../src/backends/proxmox-lxc/config.ts";
 import type { BackendContext, BackendStorage, KindSettings, WarmShortfall } from "../src/backends/types.ts";
 import { defaultSize, kindSizes, presetSizes } from "../src/core/sizes.ts";
-import { Ssh } from "../src/transports/ssh.ts";
+import { Ssh, type SshReadLimits } from "../src/transports/ssh.ts";
 import type { SshAccess } from "../src/transports/types.ts";
 import type { RelayWebSocket } from "../src/host/relay.ts";
 import type { RelaySocket } from "../src/relay/hub.ts";
@@ -108,7 +108,7 @@ export function at(host: string): SshAccess {
 
 /** Points the fake ssh at a fresh directory. Tests in one file run one at a time, so the environment variable is safe. */
 /** A fake ssh client. `share` gives commands to one box a shared connection. */
-export function fakeSsh(options: { share?: boolean; lostWaitMs?: number } = {}) {
+export function fakeSsh(options: { share?: boolean; lostWaitMs?: number; readLimits?: SshReadLimits } = {}) {
   const dir = tempDir("fake-ssh");
   process.env.FAKE_SSH_DIR = dir;
   fakeGroup();
@@ -119,7 +119,13 @@ export function fakeSsh(options: { share?: boolean; lostWaitMs?: number } = {}) 
   mkdirSync(join(dir, "windows"));
   mkdirSync(join(dir, "powershell"));
   writeFileSync(join(dir, "log"), "");
-  const ssh = new Ssh({ keyPath: "/nonexistent/key", binary: FAKE_SSH_BINARY, shareDir: options.share ? join(dir, "shared") : null, lostWaitMs: options.lostWaitMs ?? 0 });
+  const ssh = new Ssh({
+    keyPath: "/nonexistent/key",
+    binary: FAKE_SSH_BINARY,
+    shareDir: options.share ? join(dir, "shared") : null,
+    lostWaitMs: options.lostWaitMs ?? 0,
+    ...(options.readLimits ? { readLimits: options.readLimits } : {}),
+  });
   return {
     dir,
     ssh,

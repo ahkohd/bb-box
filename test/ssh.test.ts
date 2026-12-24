@@ -584,7 +584,13 @@ test("a file read whose connection ends before its output's end mark fails, rath
     return ["sh", "-c", `printf 'the first part'; printf '%s0\\n' ${quote(`${first}${second}`)} >&2`];
   };
   const line = new CommandLine({ argv: lostTail });
-  await assert.rejects(line.readFile("/tmp/file", { maxBytes: 1024, timeoutMs: 10_000 }), /Could not read \/tmp\/file: the connection ended before all of it arrived/);
+  await assert.rejects(
+    line.readFile("/tmp/file", { maxBytes: 1024, timeoutMs: 10_000 }),
+    (error: unknown) =>
+      error instanceof Error &&
+      /Could not read \/tmp\/file: the connection ended before all of it arrived\.$/.test(error.message) &&
+      !/Try again/.test(error.message),
+  );
   const whole = new CommandLine({ argv: (script) => ["sh", "-c", script] });
   assert.equal((await whole.readFile("/dev/null", { maxBytes: 1024, timeoutMs: 10_000 })).length, 0);
 });
@@ -1147,4 +1153,465 @@ test("direct-path command exiting 255 with an OpenSSH refusal line in stderr doe
   assert.equal(streamed.exitCode, 255);
   assert.match(streamedStderr, /Permission denied \(publickey\)/);
   assert.equal(backoff.check(target), null);
+});
+
+function extractEndMark(script: string): string {
+  const match = [...script.matchAll(/printf '%s%s%s\\n' '([^']*)' '([^']*)'/g)][0];
+  assert.ok(match, "expected end mark in script");
+  return `${match[1]}${match[2]}`;
+}
+
+function scriptedSsh(dir: string, body: string): {
+  readonly binary: string;
+  readonly log: () => { target: string; command: string; args: string[]; control?: string }[];
+} {
+  const logFile = join(dir, "log.jsonl");
+  const binary = join(dir, "ssh");
+  writeFileSync(logFile, "");
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const control = args.includes("-O") ? args[args.indexOf("-O") + 1] : args.includes("-N") ? "master" : null;
+const split = control ? args.length : args.indexOf("--");
+const target = args[split - 1];
+const command = control ? "" : args.slice(split + 1).join(" ");
+const entry = { target, command, args: args.slice(0, split - 1), ...(control ? { control } : {}) };
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry) + "\\n");
+const socketArg = args.find((arg) => arg.startsWith("ControlPath="));
+const socket = socketArg ? socketArg.slice("ControlPath=".length) : null;
+if (control === "exit") {
+  if (socket) fs.rmSync(socket, { force: true });
+  process.exit(0);
+}
+if (control === "master") {
+  if (socket) fs.writeFileSync(socket, "");
+  process.exit(0);
+}
+const markMatches = [...command.matchAll(/printf '%s%s%s\\\\n' '([^']*)' '([^']*)'/g)];
+const mark = markMatches.length ? markMatches[0][1] + markMatches[0][2] : "";
+${body}
+`,
+    { mode: 0o755 },
+  );
+  return {
+    binary,
+    log: () =>
+      readFileSync(logFile, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { target: string; command: string; args: string[]; control?: string }),
+  };
+}
+
+test("a file read that hits its limit reports timed out with the byte count even when stderr's mark arrived", async () => {
+  const stalledAfterStderrMark = (script: string): [string, ...string[]] => {
+    const mark = extractEndMark(script);
+    return ["sh", "-c", `printf 'fourteen bytes'; printf '%s0\\n' ${quote(mark)} >&2; sleep 30`];
+  };
+  const line = new CommandLine({ argv: stalledAfterStderrMark });
+
+  const startedOverall = Date.now();
+  await assert.rejects(
+    line.readFile("/tmp/file", { maxBytes: 1024, timeoutMs: 100, firstByteMs: 5_000, stallMs: 5_000, afterStderrMarkMs: 5_000 }),
+    (error: unknown) =>
+      error instanceof Error &&
+      /^Could not read \/tmp\/file: timed out \(14 bytes arrived\)\.$/.test(error.message) &&
+      !/connection ended/i.test(error.message),
+  );
+  assert.ok(Date.now() - startedOverall < 2_000);
+
+  const startedGrace = Date.now();
+  await assert.rejects(
+    line.readFile("/tmp/file", { maxBytes: 1024, timeoutMs: 10_000, firstByteMs: 5_000, stallMs: 5_000, afterStderrMarkMs: 80 }),
+    /^CommandError: Could not read \/tmp\/file: timed out \(14 bytes arrived\)\.$/,
+  );
+  assert.ok(Date.now() - startedGrace < 2_000);
+});
+
+test("a file read ends as soon as stdout's mark arrives without waiting for stderr's, while run and stream still wait", async () => {
+  const missingStderrMark = (script: string): [string, ...string[]] => {
+    const mark = extractEndMark(script);
+    return ["sh", "-c", `printf 'whole-file'; printf '%s0\\n' ${quote(mark)}; sleep 30`];
+  };
+  const line = new CommandLine({ argv: missingStderrMark });
+
+  const started = Date.now();
+  const data = await line.readFile("/tmp/file", { maxBytes: 1024, timeoutMs: 10_000, firstByteMs: 5_000, stallMs: 5_000, afterStderrMarkMs: 5_000 });
+  assert.equal(data.toString("utf8"), "whole-file");
+  assert.ok(Date.now() - started < 2_000);
+
+  const runResult = await line.run("true", { timeoutMs: 120 });
+  assert.equal(runResult.timedOut, true);
+
+  const streamedResult = await line.stream("true", { timeoutMs: 120, onOutput: () => undefined });
+  assert.equal(streamedResult.timedOut, true);
+});
+
+test("a file read notices output that stops part way and tolerates a slow first byte", async () => {
+  const stopsPartWay = (): [string, ...string[]] => ["sh", "-c", "printf 'partial'; sleep 30"];
+  const stalling = new CommandLine({ argv: stopsPartWay });
+  const started = Date.now();
+  await assert.rejects(
+    stalling.readFile("/tmp/part", { maxBytes: 1024, timeoutMs: 10_000, firstByteMs: 1_000, stallMs: 80, afterStderrMarkMs: 80 }),
+    /^CommandError: Could not read \/tmp\/part: timed out \(7 bytes arrived\)\.$/,
+  );
+  assert.ok(Date.now() - started < 2_000);
+
+  const slowFirstByte = (script: string): [string, ...string[]] => {
+    const mark = extractEndMark(script);
+    return ["sh", "-c", `sleep 0.16; printf 'ready'; printf '%s0\\n' ${quote(mark)}`];
+  };
+  const patientStart = new CommandLine({ argv: slowFirstByte });
+  const bytes = await patientStart.readFile("/tmp/slow-start", { maxBytes: 1024, timeoutMs: 10_000, firstByteMs: 1_000, stallMs: 60, afterStderrMarkMs: 60 });
+  assert.equal(bytes.toString("utf8"), "ready");
+});
+
+test("slow output that keeps moving past the stall limit finishes whole on one try", async () => {
+  const trickle = (script: string): [string, ...string[]] => {
+    const mark = extractEndMark(script);
+    return [
+      process.execPath,
+      "-e",
+      `const chunks = ["a1", "b2", "c3", "d4", "e5", "f6", "g7", "h8", "i9", "j0"];
+let i = 0;
+const tick = () => {
+  if (i < chunks.length) {
+    process.stdout.write(chunks[i++]);
+    setTimeout(tick, 40);
+    return;
+  }
+  process.stdout.write(${JSON.stringify(`${mark}0\n`)});
+};
+tick();`,
+    ];
+  };
+  const line = new CommandLine({ argv: trickle });
+  const data = await line.readFile("/tmp/slow", { maxBytes: 1024, timeoutMs: 10_000, firstByteMs: 250, stallMs: 140, afterStderrMarkMs: 80 });
+  assert.equal(data.toString("utf8"), "a1b2c3d4e5f6g7h8i9j0");
+
+  const dir = tempDir("ssh-slow-moving");
+  const shareDir = join(dir, "shared");
+  mkdirSync(shareDir);
+  const { binary, log } = scriptedSsh(
+    dir,
+    `const chunks = ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p0"];
+let i = 0;
+const tick = () => {
+  if (i < chunks.length) {
+    process.stdout.write(chunks[i++]);
+    setTimeout(tick, 40);
+    return;
+  }
+  process.stdout.write(mark + "0\\n");
+  process.stderr.write(mark + "0\\n");
+};
+tick();`,
+  );
+  const ssh = new Ssh({
+    keyPath: "/k",
+    binary,
+    shareDir,
+    readLimits: { firstByteMs: 250, stallMs: 140, afterStderrMarkMs: 80, finalFirstByteMs: 500, finalStallMs: 300, finalAfterStderrMarkMs: 300, retryDelayMs: 0 },
+  });
+  const read = await ssh.readFile(at("192.0.2.60"), "slow.bin", { maxBytes: 1024 });
+  assert.equal(read.toString("utf8"), "p1p2p3p4p5p6p7p8p9p0");
+  assert.equal(log().filter((entry) => !entry.control).length, 1);
+  await ssh.dispose();
+});
+
+test("a stalled or incomplete read retires the shared connection without killing running commands and retries on a new connection", async () => {
+  const dir = tempDir("ssh-read-retry");
+  const shareDir = join(dir, "shared");
+  const countFile = join(dir, "reads");
+  mkdirSync(shareDir);
+  writeFileSync(countFile, "0");
+  const { binary, log } = scriptedSsh(
+    dir,
+    `if (command.includes("concurrent-job")) {
+  setTimeout(() => {
+    process.stdout.write("still-running\\n" + mark + "0\\n");
+    process.stderr.write(mark + "0\\n");
+  }, 250);
+  return;
+}
+if (command.includes("cat --")) {
+  const n = Number(fs.readFileSync(${JSON.stringify(countFile)}, "utf8")) + 1;
+  fs.writeFileSync(${JSON.stringify(countFile)}, String(n));
+  if (n === 1) {
+    process.stdout.write("stale-partial-bytes");
+    process.stderr.write(mark + "0\\n");
+    setTimeout(() => {}, 30000);
+    return;
+  }
+  if (n === 3) {
+    process.stdout.write("truncated-bytes");
+    process.stderr.write(mark + "0\\n");
+    process.exit(0);
+  }
+  process.stdout.write("whole-fresh-file-" + n + mark + "0\\n");
+  process.stderr.write(mark + "0\\n");
+  return;
+}
+process.stdout.write("ok\\n" + mark + "0\\n");
+process.stderr.write(mark + "0\\n");`,
+  );
+  const ssh = new Ssh({
+    keyPath: "/k",
+    binary,
+    shareDir,
+    readLimits: { firstByteMs: 500, stallMs: 300, afterStderrMarkMs: 60, finalFirstByteMs: 500, finalStallMs: 500, finalAfterStderrMarkMs: 500, retryDelayMs: 0 },
+  });
+  const target = at("192.0.2.61");
+  await ssh.run(target, "echo warm");
+  const [firstSocket] = sockets(log(), "box@192.0.2.61");
+  assert.ok(firstSocket);
+
+  const concurrent = ssh.run(target, "echo concurrent-job");
+  const firstRead = await ssh.readFile(target, "data.bin", { maxBytes: 1024 });
+  assert.equal(firstRead.toString("utf8"), "whole-fresh-file-2");
+  assert.equal((await concurrent).stdout, "still-running\n");
+  assert.equal(log().filter((entry) => entry.control === "exit").length, 0);
+
+  await ssh.run(target, "echo after-stall");
+  const entriesAfterStall = log();
+  const readEntries = entriesAfterStall.filter((entry) => !entry.control && entry.command.includes("cat --"));
+  assert.equal(readEntries.length, 2);
+  assert.equal(readEntries[0]!.args.includes(`ControlPath=${firstSocket}`), true);
+  assert.equal(readEntries[1]!.args.some((arg) => arg.startsWith("ControlPath=")), false);
+
+  const [s1, s2] = sockets(entriesAfterStall, "box@192.0.2.61");
+  assert.ok(s2 && s2 !== s1);
+  const afterStallCmd = entriesAfterStall.filter((entry) => !entry.control && entry.command.includes("after-stall")).at(-1)!;
+  assert.equal(afterStallCmd.args.includes(`ControlPath=${s2}`), true);
+  assert.equal(afterStallCmd.args.includes(`ControlPath=${s1}`), false);
+
+  const secondRead = await ssh.readFile(target, "data.bin", { maxBytes: 1024 });
+  assert.equal(secondRead.toString("utf8"), "whole-fresh-file-4");
+  await ssh.run(target, "echo after-incomplete");
+  const entriesAfterIncomplete = log();
+  const incompleteReads = entriesAfterIncomplete.filter((entry) => !entry.control && entry.command.includes("cat --")).slice(2);
+  assert.equal(incompleteReads.length, 2);
+  assert.equal(incompleteReads[0]!.args.includes(`ControlPath=${s2}`), true);
+  assert.equal(incompleteReads[1]!.args.some((arg) => arg.startsWith("ControlPath=")), false);
+  const [, , s3] = sockets(entriesAfterIncomplete, "box@192.0.2.61");
+  assert.ok(s3 && s3 !== s2);
+  await ssh.dispose();
+});
+
+test("a read whose retries all stall reports timed out with the byte count, while a patient last try succeeds", async () => {
+  const dir = tempDir("ssh-read-all-stall");
+  const shareDir = join(dir, "shared");
+  const countFile = join(dir, "reads");
+  const modeFile = join(dir, "mode");
+  mkdirSync(shareDir);
+  writeFileSync(countFile, "0");
+  writeFileSync(modeFile, "patient-wins");
+  const { binary, log } = scriptedSsh(
+    dir,
+    `const n = Number(fs.readFileSync(${JSON.stringify(countFile)}, "utf8")) + 1;
+fs.writeFileSync(${JSON.stringify(countFile)}, String(n));
+const mode = fs.readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+if (mode === "patient-wins") {
+  process.stdout.write("part");
+  if (n < 3) {
+    setTimeout(() => {}, 30000);
+    return;
+  }
+  setTimeout(() => {
+    process.stdout.write("-whole" + mark + "0\\n");
+    process.stderr.write(mark + "0\\n");
+  }, 160);
+  return;
+}
+process.stdout.write(n === 6 ? "seventeen bytes!!" : "short");
+setTimeout(() => {}, 30000);`,
+  );
+  const ssh = new Ssh({
+    keyPath: "/k",
+    binary,
+    shareDir,
+    readLimits: { firstByteMs: 500, stallMs: 60, afterStderrMarkMs: 60, finalFirstByteMs: 500, finalStallMs: 360, finalAfterStderrMarkMs: 360, retryDelayMs: 0 },
+  });
+  const target = at("192.0.2.62");
+  const patient = await ssh.readFile(target, "data.bin", { maxBytes: 1024 });
+  assert.equal(patient.toString("utf8"), "part-whole");
+  const firstBatch = log().filter((entry) => !entry.control);
+  assert.equal(firstBatch.length, 3);
+  assert.equal(firstBatch[0]!.args.some((arg) => arg.startsWith("ControlPath=")), true);
+  assert.equal(firstBatch[1]!.args.some((arg) => arg.startsWith("ControlPath=")), false);
+  assert.equal(firstBatch[2]!.args.some((arg) => arg.startsWith("ControlPath=")), false);
+
+  writeFileSync(modeFile, "all-stall");
+  const fastFailSsh = new Ssh({
+    keyPath: "/k",
+    binary,
+    shareDir,
+    readLimits: { firstByteMs: 500, stallMs: 50, afterStderrMarkMs: 50, finalFirstByteMs: 500, finalStallMs: 80, finalAfterStderrMarkMs: 80, retryDelayMs: 0 },
+  });
+  await assert.rejects(
+    fastFailSsh.readFile(target, "data.bin", { maxBytes: 1024 }),
+    (error: unknown) =>
+      error instanceof SshError &&
+      /^Could not read data\.bin: timed out \(17 bytes arrived\)\.$/.test(error.message) &&
+      !/connection ended/i.test(error.message) &&
+      !/Try again/.test(error.message),
+  );
+  const secondBatch = log().filter((entry) => !entry.control).slice(3);
+  assert.equal(secondBatch.length, 3);
+  assert.equal(secondBatch[1]!.args.some((arg) => arg.startsWith("ControlPath=")), false);
+  assert.equal(secondBatch[2]!.args.some((arg) => arg.startsWith("ControlPath=")), false);
+  await ssh.dispose();
+  await fastFailSsh.dispose();
+});
+
+test("an aborted read stops at once during a try and between tries", async () => {
+  const dir = tempDir("ssh-read-abort");
+  const startedFile = join(dir, "started");
+  const modeFile = join(dir, "mode");
+  const doneFile = join(dir, "done");
+  writeFileSync(startedFile, "");
+  writeFileSync(modeFile, "stall");
+  const { binary, log } = scriptedSsh(
+    dir,
+    `const mode = fs.readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+fs.appendFileSync(${JSON.stringify(startedFile)}, "1\\n");
+if (mode === "incomplete") {
+  process.stdout.write("part");
+  process.stderr.write(mark + "0\\n");
+  fs.writeFileSync(${JSON.stringify(doneFile)}, "done");
+  process.exit(0);
+}
+process.stdout.write("part");
+setTimeout(() => {}, 30000);`,
+  );
+
+  const duringSsh = new Ssh({
+    keyPath: "/k",
+    binary,
+    readLimits: { firstByteMs: 5_000, stallMs: 5_000, afterStderrMarkMs: 5_000, finalFirstByteMs: 5_000, finalStallMs: 5_000, finalAfterStderrMarkMs: 5_000, retryDelayMs: 0 },
+  });
+  const during = new AbortController();
+  const duringStarted = Date.now();
+  const duringPromise = duringSsh.readFile(at("192.0.2.63"), "data.bin", { maxBytes: 1024, signal: during.signal });
+  for (let i = 0; i < 100 && !readFileSync(startedFile, "utf8").trim(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  during.abort(new Error("cancelled during try"));
+  await assert.rejects(duringPromise, /cancelled during try/);
+  assert.ok(Date.now() - duringStarted < 2_000);
+  assert.equal(log().filter((entry) => !entry.control).length, 1);
+
+  writeFileSync(modeFile, "incomplete");
+  const betweenSsh = new Ssh({
+    keyPath: "/k",
+    binary,
+    readLimits: { firstByteMs: 5_000, stallMs: 5_000, afterStderrMarkMs: 5_000, finalFirstByteMs: 5_000, finalStallMs: 5_000, finalAfterStderrMarkMs: 5_000, retryDelayMs: 5_000 },
+  });
+  const between = new AbortController();
+  const betweenStarted = Date.now();
+  const betweenPromise = betweenSsh.readFile(at("192.0.2.63"), "data.bin", { maxBytes: 1024, signal: between.signal });
+  for (let i = 0; i < 100 && !existsSync(doneFile); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  between.abort(new Error("cancelled between tries"));
+  await assert.rejects(betweenPromise, /cancelled between tries/);
+  assert.ok(Date.now() - betweenStarted < 2_000);
+  assert.equal(log().filter((entry) => !entry.control).length, 2);
+});
+
+test("a read that fails for a real reason is tried once", async () => {
+  const dir = tempDir("ssh-read-real-failure");
+  const modeFile = join(dir, "mode");
+  writeFileSync(modeFile, "missing");
+  const { binary, log } = scriptedSsh(
+    dir,
+    `const mode = fs.readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+if (mode === "missing") {
+  process.stderr.write("cat: missing.txt: No such file or directory\\n" + mark + "1\\n");
+  process.stdout.write(mark + "1\\n");
+  process.exit(1);
+}
+if (mode === "large") {
+  process.stdout.write("0123456789" + mark + "0\\n");
+  process.stderr.write(mark + "0\\n");
+  process.exit(0);
+}
+if (mode === "refused") {
+  process.stderr.write("box@192.0.2.64: Permission denied (publickey).\\n");
+  process.exit(255);
+}`,
+  );
+  const now = Date.parse("2030-01-01T00:00:00Z");
+  const backoff = new LoginBackoff(() => now);
+  const ssh = new Ssh({
+    keyPath: "/k",
+    binary,
+    loginBackoff: backoff,
+    readLimits: { firstByteMs: 500, stallMs: 80, afterStderrMarkMs: 80, finalFirstByteMs: 500, finalStallMs: 80, finalAfterStderrMarkMs: 80, retryDelayMs: 0 },
+  });
+  const target = at("192.0.2.64");
+  const dials = () => log().filter((entry) => !entry.control).length;
+
+  await assert.rejects(ssh.readFile(target, "missing.txt", { maxBytes: 1024 }), /Could not read missing\.txt: exit 1 \(cat: missing\.txt: No such file or directory\)\./);
+  assert.equal(dials(), 1);
+
+  writeFileSync(modeFile, "large");
+  await assert.rejects(ssh.readFile(target, "big.bin", { maxBytes: 4 }), /big\.bin is larger than 4 bytes\./);
+  assert.equal(dials(), 2);
+
+  writeFileSync(modeFile, "refused");
+  await assert.rejects(ssh.readFile(target, "secret.bin", { maxBytes: 1024 }), /exit 255/);
+  assert.equal(dials(), 3);
+  assert.equal(ssh.isLoginBackedOff(target), true);
+
+  await assert.rejects(ssh.readFile(target, "secret.bin", { maxBytes: 1024 }), /Login to 192\.0\.2\.64 was refused at .* UTC\. BB Box makes no login to it before .* UTC\./);
+  assert.equal(dials(), 3);
+});
+
+test("a Windows read notices a mid-file stall and retries on a new connection", async () => {
+  const dir = tempDir("ssh-win-read-retry");
+  const shareDir = join(dir, "shared");
+  const countFile = join(dir, "reads");
+  mkdirSync(shareDir);
+  writeFileSync(countFile, "0");
+  const payload = "windows-file-bytes";
+  const hash = createHash("sha256").update(payload).digest("hex");
+  const { binary, log } = scriptedSsh(
+    dir,
+    `const n = Number(fs.readFileSync(${JSON.stringify(countFile)}, "utf8")) + 1;
+fs.writeFileSync(${JSON.stringify(countFile)}, String(n));
+if (n === 1 || n === 3) {
+  process.stdout.write("partial-win");
+  setTimeout(() => {}, 30000);
+  return;
+}
+if (n === 2) {
+  process.stdout.write(${JSON.stringify(payload)});
+  process.exit(0);
+}
+process.stdout.write(${JSON.stringify(`${payload}\n${hash} ${payload.length}`)});
+process.exit(0);`,
+  );
+  const ssh = new Ssh({
+    keyPath: "/k",
+    binary,
+    shareDir,
+    readLimits: { firstByteMs: 500, stallMs: 60, afterStderrMarkMs: 60, finalFirstByteMs: 500, finalStallMs: 300, finalAfterStderrMarkMs: 300, retryDelayMs: 0 },
+  });
+  const target = at("192.0.2.65");
+  const plain = await ssh.readFile(target, "win.bin", { maxBytes: 1024 }, "windows");
+  assert.equal(plain.toString("utf8"), payload);
+
+  const summed = await ssh.readFileSummed(target, "win.bin", { maxBytes: 1024 }, "windows");
+  assert.ok(summed);
+  assert.equal(Buffer.from(summed.data).toString("utf8"), payload);
+  assert.deepEqual(summed.sum, { sha256: hash, bytes: payload.length });
+
+  const commands = log().filter((entry) => !entry.control);
+  assert.equal(commands.length, 4);
+  assert.equal(commands[0]!.args.some((arg) => arg.startsWith("ControlPath=")), true);
+  assert.equal(commands[1]!.args.some((arg) => arg.startsWith("ControlPath=")), false);
+  assert.equal(commands[2]!.args.some((arg) => arg.startsWith("ControlPath=")), true);
+  assert.equal(commands[3]!.args.some((arg) => arg.startsWith("ControlPath=")), false);
+  await ssh.dispose();
 });
