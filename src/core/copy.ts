@@ -42,12 +42,21 @@ export function parseSum(text: string): FileSum | null {
   return match ? { sha256: match[1]!, bytes: Number(match[2]) } : null;
 }
 
+export const BOX_FILE_SUM_TIMEOUT_MS = 10 * 60_000;
+
 /** The size and SHA-256 of `path` in the box. */
-export async function boxFileSum(transport: CommandTransport, os: GuestOs, path: string, signal?: AbortSignal): Promise<FileSum> {
-  const result = await transport.run(hashScript(os, path), { timeoutMs: 10 * 60_000, signal });
+export async function boxFileSum(
+  transport: CommandTransport,
+  os: GuestOs,
+  path: string,
+  signal?: AbortSignal,
+  timeoutMs: number = BOX_FILE_SUM_TIMEOUT_MS,
+): Promise<FileSum> {
+  const result = await transport.run(hashScript(os, path), { timeoutMs, signal });
   const sum = result.exitCode === 0 ? parseSum(result.stdout) : null;
-  if (!sum) throw new Error(`Box could not read ${path}: ${result.stderr.trim() || result.stdout.trim() || `exit ${result.exitCode}`}`);
-  return sum;
+  if (sum) return sum;
+  if (result.timedOut) throw new Error(`Box could not read ${path}: timed out.`);
+  throw new Error(`Box could not read ${path}: ${result.stderr.trim() || result.stdout.trim() || `exit ${result.exitCode}`}`);
 }
 
 /** Writes what `source` gives to `path`'s part file in the box, and returns the part's size and SHA-256 there. */

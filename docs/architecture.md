@@ -556,7 +556,11 @@ Nothing expires, so no box may be forgotten.
   API. A larger one streams through the [file relay](#relays-through-bb-machines),
   and the box and bb-box's worker each check its SHA-256 before it
   replaces the target (#492). In a box, file copies are scripts with the
-  file's bytes as their stdin or stdout.
+  file's bytes as their stdin or stdout. A POSIX file read writes its end
+  mark to stdout alone and nothing to stderr when the script exits 0, and
+  ends as soon as that mark arrives; when the script fails it still writes
+  both marks so stderr's error text arrives whole. A read fails after 45 s
+  of silence, or 120 s in all.
 - **The terminal.** A person's terminal is the box user's login shell over
   the command transport, with its PTY on BB's server, on the plugin's
   `/terminal` route ([035](decisions/035-a-terminal-has-its-pty-on-bbs-server.md)).
