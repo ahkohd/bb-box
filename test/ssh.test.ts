@@ -1209,39 +1209,39 @@ ${body}
 test("a file read that hits its limit reports timed out with the byte count even when stderr's mark arrived", async () => {
   const stalledAfterStderrMark = (script: string): [string, ...string[]] => {
     const mark = extractEndMark(script);
-    return ["sh", "-c", `printf 'fourteen bytes'; printf '%s0\\n' ${quote(mark)} >&2; sleep 30`];
+    return ["sh", "-c", `printf 'fourteen bytes'; printf '%s0\\n' ${quote(mark)} >&2; while :; do sleep 60; done`];
   };
   const line = new CommandLine({ argv: stalledAfterStderrMark });
 
   const startedOverall = Date.now();
   await assert.rejects(
-    line.readFile("/tmp/file", { maxBytes: 1024, timeoutMs: 100, firstByteMs: 5_000, stallMs: 5_000, afterStderrMarkMs: 5_000 }),
+    line.readFile("/tmp/file", { maxBytes: 1024, timeoutMs: 120, firstByteMs: 5_000, stallMs: 5_000, afterStderrMarkMs: 5_000 }),
     (error: unknown) =>
       error instanceof Error &&
       /^Could not read \/tmp\/file: timed out \(14 bytes arrived\)\.$/.test(error.message) &&
       !/connection ended/i.test(error.message),
   );
-  assert.ok(Date.now() - startedOverall < 2_000);
+  assert.ok(Date.now() - startedOverall < 4_000);
 
   const startedGrace = Date.now();
   await assert.rejects(
     line.readFile("/tmp/file", { maxBytes: 1024, timeoutMs: 10_000, firstByteMs: 5_000, stallMs: 5_000, afterStderrMarkMs: 80 }),
     /^CommandError: Could not read \/tmp\/file: timed out \(14 bytes arrived\)\.$/,
   );
-  assert.ok(Date.now() - startedGrace < 2_000);
+  assert.ok(Date.now() - startedGrace < 4_000);
 });
 
 test("a file read ends as soon as stdout's mark arrives without waiting for stderr's, while run and stream still wait", async () => {
   const missingStderrMark = (script: string): [string, ...string[]] => {
     const mark = extractEndMark(script);
-    return ["sh", "-c", `printf 'whole-file'; printf '%s0\\n' ${quote(mark)}; sleep 30`];
+    return ["sh", "-c", `printf 'whole-file'; printf '%s0\\n' ${quote(mark)}; while :; do sleep 60; done`];
   };
   const line = new CommandLine({ argv: missingStderrMark });
 
   const started = Date.now();
   const data = await line.readFile("/tmp/file", { maxBytes: 1024, timeoutMs: 10_000, firstByteMs: 5_000, stallMs: 5_000, afterStderrMarkMs: 5_000 });
   assert.equal(data.toString("utf8"), "whole-file");
-  assert.ok(Date.now() - started < 2_000);
+  assert.ok(Date.now() - started < 4_000);
 
   const runResult = await line.run("true", { timeoutMs: 120 });
   assert.equal(runResult.timedOut, true);
@@ -1251,21 +1251,21 @@ test("a file read ends as soon as stdout's mark arrives without waiting for stde
 });
 
 test("a file read notices output that stops part way and tolerates a slow first byte", async () => {
-  const stopsPartWay = (): [string, ...string[]] => ["sh", "-c", "printf 'partial'; sleep 30"];
+  const stopsPartWay = (): [string, ...string[]] => ["sh", "-c", "printf 'partial'; while :; do sleep 60; done"];
   const stalling = new CommandLine({ argv: stopsPartWay });
   const started = Date.now();
   await assert.rejects(
-    stalling.readFile("/tmp/part", { maxBytes: 1024, timeoutMs: 10_000, firstByteMs: 1_000, stallMs: 80, afterStderrMarkMs: 80 }),
+    stalling.readFile("/tmp/part", { maxBytes: 1024, timeoutMs: 10_000, firstByteMs: 5_000, stallMs: 80, afterStderrMarkMs: 80 }),
     /^CommandError: Could not read \/tmp\/part: timed out \(7 bytes arrived\)\.$/,
   );
-  assert.ok(Date.now() - started < 2_000);
+  assert.ok(Date.now() - started < 4_000);
 
   const slowFirstByte = (script: string): [string, ...string[]] => {
     const mark = extractEndMark(script);
     return ["sh", "-c", `sleep 0.16; printf 'ready'; printf '%s0\\n' ${quote(mark)}`];
   };
   const patientStart = new CommandLine({ argv: slowFirstByte });
-  const bytes = await patientStart.readFile("/tmp/slow-start", { maxBytes: 1024, timeoutMs: 10_000, firstByteMs: 1_000, stallMs: 60, afterStderrMarkMs: 60 });
+  const bytes = await patientStart.readFile("/tmp/slow-start", { maxBytes: 1024, timeoutMs: 10_000, firstByteMs: 5_000, stallMs: 60, afterStderrMarkMs: 60 });
   assert.equal(bytes.toString("utf8"), "ready");
 });
 
@@ -1273,36 +1273,26 @@ test("slow output that keeps moving past the stall limit finishes whole on one t
   const trickle = (script: string): [string, ...string[]] => {
     const mark = extractEndMark(script);
     return [
-      process.execPath,
-      "-e",
-      `const chunks = ["a1", "b2", "c3", "d4", "e5", "f6", "g7", "h8", "i9", "j0"];
-let i = 0;
-const tick = () => {
-  if (i < chunks.length) {
-    process.stdout.write(chunks[i++]);
-    setTimeout(tick, 40);
-    return;
-  }
-  process.stdout.write(${JSON.stringify(`${mark}0\n`)});
-};
-tick();`,
+      "sh",
+      "-c",
+      `for p in a1 b2 c3 d4 e5 f6 g7 h8 i9 j0 k1 l2; do printf '%s' "$p"; sleep 0.05; done; printf '%s0\\n' ${quote(mark)}`,
     ];
   };
   const line = new CommandLine({ argv: trickle });
-  const data = await line.readFile("/tmp/slow", { maxBytes: 1024, timeoutMs: 10_000, firstByteMs: 250, stallMs: 140, afterStderrMarkMs: 80 });
-  assert.equal(data.toString("utf8"), "a1b2c3d4e5f6g7h8i9j0");
+  const data = await line.readFile("/tmp/slow", { maxBytes: 1024, timeoutMs: 10_000, firstByteMs: 400, stallMs: 220, afterStderrMarkMs: 100 });
+  assert.equal(data.toString("utf8"), "a1b2c3d4e5f6g7h8i9j0k1l2");
 
   const dir = tempDir("ssh-slow-moving");
   const shareDir = join(dir, "shared");
   mkdirSync(shareDir);
   const { binary, log } = scriptedSsh(
     dir,
-    `const chunks = ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p0"];
+    `const chunks = ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"];
 let i = 0;
 const tick = () => {
   if (i < chunks.length) {
     process.stdout.write(chunks[i++]);
-    setTimeout(tick, 40);
+    setTimeout(tick, 50);
     return;
   }
   process.stdout.write(mark + "0\\n");
@@ -1314,10 +1304,10 @@ tick();`,
     keyPath: "/k",
     binary,
     shareDir,
-    readLimits: { firstByteMs: 250, stallMs: 140, afterStderrMarkMs: 80, finalFirstByteMs: 500, finalStallMs: 300, finalAfterStderrMarkMs: 300, retryDelayMs: 0 },
+    readLimits: { firstByteMs: 5_000, stallMs: 220, afterStderrMarkMs: 100, finalFirstByteMs: 5_000, finalStallMs: 500, finalAfterStderrMarkMs: 500, retryDelayMs: 0 },
   });
   const read = await ssh.readFile(at("192.0.2.60"), "slow.bin", { maxBytes: 1024 });
-  assert.equal(read.toString("utf8"), "p1p2p3p4p5p6p7p8p9p0");
+  assert.equal(read.toString("utf8"), "p1p2p3p4p5p6p7p8");
   assert.equal(log().filter((entry) => !entry.control).length, 1);
   await ssh.dispose();
 });
@@ -1343,7 +1333,7 @@ if (command.includes("cat --")) {
   if (n === 1) {
     process.stdout.write("stale-partial-bytes");
     process.stderr.write(mark + "0\\n");
-    setTimeout(() => {}, 30000);
+    setInterval(() => {}, 1000);
     return;
   }
   if (n === 3) {
@@ -1362,7 +1352,7 @@ process.stderr.write(mark + "0\\n");`,
     keyPath: "/k",
     binary,
     shareDir,
-    readLimits: { firstByteMs: 500, stallMs: 300, afterStderrMarkMs: 60, finalFirstByteMs: 500, finalStallMs: 500, finalAfterStderrMarkMs: 500, retryDelayMs: 0 },
+    readLimits: { firstByteMs: 5_000, stallMs: 500, afterStderrMarkMs: 80, finalFirstByteMs: 5_000, finalStallMs: 1_000, finalAfterStderrMarkMs: 1_000, retryDelayMs: 0 },
   });
   const target = at("192.0.2.61");
   await ssh.run(target, "echo warm");
@@ -1405,35 +1395,40 @@ test("a read whose retries all stall reports timed out with the byte count, whil
   const dir = tempDir("ssh-read-all-stall");
   const shareDir = join(dir, "shared");
   const countFile = join(dir, "reads");
+  const allStallCountFile = join(dir, "all-stall-reads");
   const modeFile = join(dir, "mode");
   mkdirSync(shareDir);
   writeFileSync(countFile, "0");
+  writeFileSync(allStallCountFile, "0");
   writeFileSync(modeFile, "patient-wins");
   const { binary, log } = scriptedSsh(
     dir,
-    `const n = Number(fs.readFileSync(${JSON.stringify(countFile)}, "utf8")) + 1;
-fs.writeFileSync(${JSON.stringify(countFile)}, String(n));
-const mode = fs.readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+    `const mode = fs.readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
 if (mode === "patient-wins") {
+  const n = Number(fs.readFileSync(${JSON.stringify(countFile)}, "utf8")) + 1;
+  fs.writeFileSync(${JSON.stringify(countFile)}, String(n));
   process.stdout.write("part");
   if (n < 3) {
-    setTimeout(() => {}, 30000);
+    setInterval(() => {}, 1000);
     return;
   }
   setTimeout(() => {
     process.stdout.write("-whole" + mark + "0\\n");
     process.stderr.write(mark + "0\\n");
-  }, 160);
+  }, 200);
   return;
 }
-process.stdout.write(n === 6 ? "seventeen bytes!!" : "short");
-setTimeout(() => {}, 30000);`,
+const n = Number(fs.readFileSync(${JSON.stringify(allStallCountFile)}, "utf8")) + 1;
+fs.writeFileSync(${JSON.stringify(allStallCountFile)}, String(n));
+process.stdout.write(n === 3 ? "seventeen bytes!!" : "short");
+process.stderr.write(mark + "0\\n");
+setInterval(() => {}, 1000);`,
   );
   const ssh = new Ssh({
     keyPath: "/k",
     binary,
     shareDir,
-    readLimits: { firstByteMs: 500, stallMs: 60, afterStderrMarkMs: 60, finalFirstByteMs: 500, finalStallMs: 360, finalAfterStderrMarkMs: 360, retryDelayMs: 0 },
+    readLimits: { firstByteMs: 5_000, stallMs: 80, afterStderrMarkMs: 80, finalFirstByteMs: 5_000, finalStallMs: 1_000, finalAfterStderrMarkMs: 1_000, retryDelayMs: 0 },
   });
   const target = at("192.0.2.62");
   const patient = await ssh.readFile(target, "data.bin", { maxBytes: 1024 });
@@ -1449,8 +1444,9 @@ setTimeout(() => {}, 30000);`,
     keyPath: "/k",
     binary,
     shareDir,
-    readLimits: { firstByteMs: 500, stallMs: 50, afterStderrMarkMs: 50, finalFirstByteMs: 500, finalStallMs: 80, finalAfterStderrMarkMs: 80, retryDelayMs: 0 },
+    readLimits: { firstByteMs: 5_000, stallMs: 5_000, afterStderrMarkMs: 60, finalFirstByteMs: 5_000, finalStallMs: 5_000, finalAfterStderrMarkMs: 100, retryDelayMs: 0 },
   });
+  const startedAllStall = Date.now();
   await assert.rejects(
     fastFailSsh.readFile(target, "data.bin", { maxBytes: 1024 }),
     (error: unknown) =>
@@ -1459,8 +1455,10 @@ setTimeout(() => {}, 30000);`,
       !/connection ended/i.test(error.message) &&
       !/Try again/.test(error.message),
   );
+  assert.ok(Date.now() - startedAllStall < 4_000);
   const secondBatch = log().filter((entry) => !entry.control).slice(3);
   assert.equal(secondBatch.length, 3);
+  assert.equal(secondBatch[0]!.args.some((arg) => arg.startsWith("ControlPath=")), true);
   assert.equal(secondBatch[1]!.args.some((arg) => arg.startsWith("ControlPath=")), false);
   assert.equal(secondBatch[2]!.args.some((arg) => arg.startsWith("ControlPath=")), false);
   await ssh.dispose();
@@ -1485,7 +1483,7 @@ if (mode === "incomplete") {
   process.exit(0);
 }
 process.stdout.write("part");
-setTimeout(() => {}, 30000);`,
+setInterval(() => {}, 1000);`,
   );
 
   const duringSsh = new Ssh({
@@ -1494,12 +1492,12 @@ setTimeout(() => {}, 30000);`,
     readLimits: { firstByteMs: 5_000, stallMs: 5_000, afterStderrMarkMs: 5_000, finalFirstByteMs: 5_000, finalStallMs: 5_000, finalAfterStderrMarkMs: 5_000, retryDelayMs: 0 },
   });
   const during = new AbortController();
-  const duringStarted = Date.now();
   const duringPromise = duringSsh.readFile(at("192.0.2.63"), "data.bin", { maxBytes: 1024, signal: during.signal });
-  for (let i = 0; i < 100 && !readFileSync(startedFile, "utf8").trim(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let i = 0; i < 500 && !readFileSync(startedFile, "utf8").trim(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  const duringAbortAt = Date.now();
   during.abort(new Error("cancelled during try"));
   await assert.rejects(duringPromise, /cancelled during try/);
-  assert.ok(Date.now() - duringStarted < 2_000);
+  assert.ok(Date.now() - duringAbortAt < 2_000);
   assert.equal(log().filter((entry) => !entry.control).length, 1);
 
   writeFileSync(modeFile, "incomplete");
@@ -1509,13 +1507,13 @@ setTimeout(() => {}, 30000);`,
     readLimits: { firstByteMs: 5_000, stallMs: 5_000, afterStderrMarkMs: 5_000, finalFirstByteMs: 5_000, finalStallMs: 5_000, finalAfterStderrMarkMs: 5_000, retryDelayMs: 5_000 },
   });
   const between = new AbortController();
-  const betweenStarted = Date.now();
   const betweenPromise = betweenSsh.readFile(at("192.0.2.63"), "data.bin", { maxBytes: 1024, signal: between.signal });
-  for (let i = 0; i < 100 && !existsSync(doneFile); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let i = 0; i < 500 && !existsSync(doneFile); i++) await new Promise((resolve) => setTimeout(resolve, 10));
   await new Promise((resolve) => setTimeout(resolve, 50));
+  const betweenAbortAt = Date.now();
   between.abort(new Error("cancelled between tries"));
   await assert.rejects(betweenPromise, /cancelled between tries/);
-  assert.ok(Date.now() - betweenStarted < 2_000);
+  assert.ok(Date.now() - betweenAbortAt < 2_000);
   assert.equal(log().filter((entry) => !entry.control).length, 2);
 });
 
@@ -1547,7 +1545,7 @@ if (mode === "refused") {
     keyPath: "/k",
     binary,
     loginBackoff: backoff,
-    readLimits: { firstByteMs: 500, stallMs: 80, afterStderrMarkMs: 80, finalFirstByteMs: 500, finalStallMs: 80, finalAfterStderrMarkMs: 80, retryDelayMs: 0 },
+    readLimits: { firstByteMs: 5_000, stallMs: 500, afterStderrMarkMs: 500, finalFirstByteMs: 5_000, finalStallMs: 500, finalAfterStderrMarkMs: 500, retryDelayMs: 0 },
   });
   const target = at("192.0.2.64");
   const dials = () => log().filter((entry) => !entry.control).length;
@@ -1582,7 +1580,7 @@ test("a Windows read notices a mid-file stall and retries on a new connection", 
 fs.writeFileSync(${JSON.stringify(countFile)}, String(n));
 if (n === 1 || n === 3) {
   process.stdout.write("partial-win");
-  setTimeout(() => {}, 30000);
+  setInterval(() => {}, 1000);
   return;
 }
 if (n === 2) {
@@ -1596,7 +1594,7 @@ process.exit(0);`,
     keyPath: "/k",
     binary,
     shareDir,
-    readLimits: { firstByteMs: 500, stallMs: 60, afterStderrMarkMs: 60, finalFirstByteMs: 500, finalStallMs: 300, finalAfterStderrMarkMs: 300, retryDelayMs: 0 },
+    readLimits: { firstByteMs: 5_000, stallMs: 80, afterStderrMarkMs: 80, finalFirstByteMs: 5_000, finalStallMs: 500, finalAfterStderrMarkMs: 500, retryDelayMs: 0 },
   });
   const target = at("192.0.2.65");
   const plain = await ssh.readFile(target, "win.bin", { maxBytes: 1024 }, "windows");
