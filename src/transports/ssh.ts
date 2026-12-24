@@ -262,6 +262,10 @@ function retiresShared(error: unknown): boolean {
   return kind === "timed_out" || kind === "stalled" || kind === "incomplete" || exitCode === 255;
 }
 
+function sessionProven(detail: CommandFailure): boolean {
+  return detail.remoteRan || detail.bytes > 0;
+}
+
 function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted();
   if (ms <= 0) return Promise.resolve();
@@ -405,16 +409,21 @@ export class Ssh {
     }
   }
 
-  #recordDirectError(access: SshAccess, error: unknown, os?: GuestOs): void {
+  #recordDirectError(access: SshAccess, error: unknown): void {
+    const backoff = this.#options.loginBackoff;
+    if (!backoff || !(error instanceof SshError)) return;
+    if (isLoginRefused(error.message)) backoff.recordRefusal(access, error.message);
+  }
+
+  #recordDirectReadError(access: SshAccess, error: unknown, os?: GuestOs): void {
     if (!(error instanceof SshError)) return;
     const detail = error.failure;
-    if (detail) {
-      if (detail.remoteRan) this.#recordDirectResult(access, 0, "");
-      else this.#recordDirectResult(access, detail.exitCode, detail.stderr, os !== "windows");
+    if (!detail) return;
+    if (sessionProven(detail)) {
+      this.#recordDirectResult(access, 0, "");
       return;
     }
-    const backoff = this.#options.loginBackoff;
-    if (backoff && isLoginRefused(error.message)) backoff.recordRefusal(access, error.message);
+    this.#recordDirectResult(access, detail.exitCode, detail.stderr, os !== "windows");
   }
 
   /** A place on the box's shared connection, opening it first. Null dials alone. */
@@ -606,7 +615,7 @@ export class Ssh {
     options: { timeoutMs?: number; signal?: AbortSignal },
     task: (share: readonly string[], direct: boolean) => Promise<T>,
     failed: (result: T) => boolean,
-    os?: GuestOs,
+    recordDirectError: (error: unknown) => void = (error) => this.#recordDirectError(access, error),
   ): Promise<T> {
     const lease = await this.#lease(access, options.timeoutMs, options.signal);
     if (!lease) this.#throwIfLoginBackedOff(access);
@@ -615,7 +624,7 @@ export class Ssh {
       lease?.done(failed(result));
       return result;
     } catch (error) {
-      if (!lease) this.#recordDirectError(access, error, os);
+      if (!lease) recordDirectError(error);
       lease?.done(retiresShared(error));
       throw error;
     }
@@ -782,23 +791,23 @@ export class Ssh {
         if (direct) this.#recordDirectResult(access, 0, "");
       },
       () => false,
-      os,
     );
   }
 
-  #readAttemptLimits(attempt: number, deadline: number | null): {
+  #readAttemptLimits(attempt: number, deadline: number): {
     readonly timeoutMs: number;
     readonly firstByteMs: number;
     readonly stallMs: number;
     readonly afterStderrMarkMs: number;
   } {
     const configured = this.#options.readLimits;
+    const retry = attempt > 0;
     const last = attempt >= READ_TRIES - 1;
-    const remaining = deadline === null ? (configured?.timeoutMs ?? READ_TIMEOUT_MS) : Math.max(1, deadline - Date.now());
+    const remaining = Math.max(1, deadline - Date.now());
     return {
       timeoutMs: remaining,
-      firstByteMs: last ? (configured?.finalFirstByteMs ?? READ_FINAL_FIRST_BYTE_MS) : (configured?.firstByteMs ?? READ_FIRST_BYTE_MS),
-      stallMs: last ? (configured?.finalStallMs ?? READ_FINAL_STALL_MS) : (configured?.stallMs ?? READ_STALL_MS),
+      firstByteMs: retry ? (configured?.finalFirstByteMs ?? READ_FINAL_FIRST_BYTE_MS) : (configured?.firstByteMs ?? READ_FIRST_BYTE_MS),
+      stallMs: retry ? (configured?.finalStallMs ?? READ_FINAL_STALL_MS) : (configured?.stallMs ?? READ_STALL_MS),
       afterStderrMarkMs: last
         ? (configured?.finalAfterStderrMarkMs ?? READ_FINAL_AFTER_STDERR_MARK_MS)
         : (configured?.afterStderrMarkMs ?? READ_AFTER_STDERR_MARK_MS),
@@ -808,12 +817,14 @@ export class Ssh {
   #shouldRetryRead(access: SshAccess, error: unknown, usedShared: boolean): boolean {
     if (!(error instanceof SshError) || !error.failure) return false;
     if (this.isLoginBackedOff(access)) return false;
-    const { kind, exitCode, bytes, stderr, remoteRan } = error.failure;
-    if (kind === "stalled" || kind === "incomplete") return true;
-    if (kind === "exit" && exitCode === 255) {
-      if (isLoginRefused(stderr)) return false;
-      if (!remoteRan && this.#options.countAnyLoginFailure === true) return false;
-      return usedShared || bytes > 0;
+    const detail = error.failure;
+    if (detail.kind === "stalled" || detail.kind === "incomplete") return true;
+    if (detail.kind === "exit" && detail.exitCode === 255) {
+      if (!sessionProven(detail)) {
+        if (isLoginRefused(detail.stderr)) return false;
+        if (!usedShared && this.#options.countAnyLoginFailure === true) return false;
+      }
+      return usedShared || detail.bytes > 0;
     }
     return false;
   }
@@ -827,7 +838,8 @@ export class Ssh {
       limits: { readonly timeoutMs: number; readonly firstByteMs: number; readonly stallMs: number; readonly afterStderrMarkMs: number },
     ) => Promise<T>,
   ): Promise<T> {
-    const deadline = options.timeoutMs === undefined ? null : Date.now() + options.timeoutMs;
+    const totalTimeoutMs = options.timeoutMs ?? this.#options.readLimits?.timeoutMs ?? READ_TIMEOUT_MS;
+    const deadline = Date.now() + totalTimeoutMs;
     const retryDelayMs = this.#options.readLimits?.retryDelayMs ?? READ_RETRY_DELAY_MS;
     for (let attempt = 0; attempt < READ_TRIES; attempt++) {
       options.signal?.throwIfAborted();
@@ -845,7 +857,7 @@ export class Ssh {
               return value;
             },
             () => false,
-            os,
+            (error) => this.#recordDirectReadError(access, error, os),
           );
         }
         this.#throwIfLoginBackedOff(access);
@@ -854,14 +866,14 @@ export class Ssh {
           this.#recordDirectResult(access, 0, "");
           return value;
         } catch (error) {
-          this.#recordDirectError(access, error, os);
+          this.#recordDirectReadError(access, error, os);
           throw error;
         }
       } catch (error) {
         if (options.signal?.aborted) throw options.signal.reason;
-        const hasMore = attempt + 1 < READ_TRIES && (deadline === null || Date.now() < deadline);
+        const hasMore = attempt + 1 < READ_TRIES && Date.now() < deadline;
         if (!hasMore || !this.#shouldRetryRead(access, error, usedShared)) throw error;
-        const pauseMs = deadline === null ? retryDelayMs : Math.min(retryDelayMs, Math.max(0, deadline - Date.now()));
+        const pauseMs = Math.min(retryDelayMs, Math.max(0, deadline - Date.now()));
         await sleepWithAbort(pauseMs, options.signal);
       }
     }

@@ -99,7 +99,7 @@ interface SpawnOptions extends RunOptions {
   readonly afterStderrMarkMs?: number;
 }
 
-export const READ_TIMEOUT_MS = 300_000;
+export const READ_TIMEOUT_MS = 270_000;
 export const READ_PATIENT_STALL_MS = 45_000;
 
 export interface ReadFileOptions {
