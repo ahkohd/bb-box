@@ -54,7 +54,7 @@ which records still stand as written. The current design as a whole is in
 | [044](044-a-box-can-be-asked-for-on-one-provider.md) | A box can be asked for on one provider | Current |
 | [045](045-a-persons-control-lasts-through-a-restart-of-the-plugin.md) | A person's control lasts through a restart of the plugin | Current |
 | [046](046-windows-on-a-mac-runs-in-qemu-in-the-tart-backend.md) | Windows on a Mac runs in QEMU, in the Tart backend | Current |
-| [047](047-a-physical-mac-is-an-ssh-pool-machine-lent-with-a-new-user-at-its-console.md) | A physical Mac is an SSH pool machine, lent with a new user at its console | Current; a real Mac's live check is to come |
+| [047](047-a-physical-mac-is-an-ssh-pool-machine-lent-with-a-new-user-at-its-console.md) | A physical Mac is an SSH pool machine, lent with a new user at its console | Current; a real Mac's live check is to come; extended by 144 |
 | [048](048-a-wayland-desktop-is-sway-with-floating-windows-streamed-by-wayvnc.md) | A Wayland desktop is Sway with floating windows, streamed by wayvnc | Current |
 | [049](049-a-project-image-is-a-script-on-the-standard-image-and-images-are-rebuilt-when-stale.md) | A project's image is a script on the standard image, and images are rebuilt when stale | Partly superseded by 112 |
 | [050](050-a-box-can-join-the-operators-tailnet-as-an-ephemeral-node.md) | A box can join the operator's tailnet as an ephemeral node | Not built yet, but for TUN in Proxmox LXC templates |
@@ -148,5 +148,6 @@ which records still stand as written. The current design as a whole is in
 | [141](141-a-pool-mac-restores-its-system-privacy-grants-and-reports-missing-ones.md) | A pool Mac restores its system privacy grants and reports missing ones | Accepted; extends 047 and 058; partly supersedes 058, on noting only row keys at claim and deleting only added rows at reset |
 | [142](142-a-boxs-env-file-tracks-the-variable-names-bb-gives-it.md) | A box's env file tracks the variable names BB gives it | Accepted; extends 139; points 1, 3 and 4 partly superseded by 143 |
 | [143](143-the-access-holder-holds-only-fresh-listed-names-and-wins-over-workers.md) | The access holder holds only fresh listed names and wins over workers | Accepted; extends and partly supersedes 142 |
-| [144](144-a-docker-box-can-keep-its-home-in-a-volume-and-be-rebuilt-on-a-new-image.md) | A Docker box can keep its home in a volume and be rebuilt on a new image | Proposed; extends 041, 113, 125 and 136; partly superseded by 145 on readiness and rollback |
-| [145](145-a-rebuild-keeps-the-original-until-the-replacement-is-checked.md) | A rebuild keeps the original until the replacement is checked | Proposed; partly supersedes 144 on readiness and rollback |
+| [144](144-a-pool-mac-restarts-after-a-number-of-boxes.md) | A pool Mac restarts after a number of boxes | Accepted; extends 047 |
+| [145](145-a-docker-box-can-keep-its-home-in-a-volume-and-be-rebuilt-on-a-new-image.md) | A Docker box can keep its home in a volume and be rebuilt on a new image | Proposed; extends 041, 113, 125 and 136; partly superseded by 146 on readiness and rollback |
+| [146](146-a-rebuild-keeps-the-original-until-the-replacement-is-checked.md) | A rebuild keeps the original until the replacement is checked | Proposed; partly supersedes 145 on readiness and rollback |

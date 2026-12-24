@@ -277,6 +277,11 @@ export const CHECKS = {
   "machine.<machine>.signin": { name: "<machine>: sign-in", from: ["ssh-pool"], what: "On a Mac, the next box user is signed in at the console." },
   "machine.<machine>.fulldisk": { name: "<machine>: Full Disk Access", from: ["ssh-pool"], what: "On a Mac, the helper has Full Disk Access, which a reset needs." },
   "machine.<machine>.sip": { name: "<machine>: System Integrity Protection", from: ["ssh-pool"], what: `On a Mac, whether System Integrity Protection is on, and so whether ${PRODUCT} can grant box users' programs macOS permissions (058).` },
+  "machine.<machine>.restart": {
+    name: "<machine>: restarts",
+    from: ["ssh-pool"],
+    what: `On a Mac, how many boxes have run since the last restart, and whether ${PRODUCT} restarts the whole Mac after the limit.`,
+  },
   "machine.<machine>.slots": {
     name: "<machine>: iOS slots",
     from: ["ssh-pool"],

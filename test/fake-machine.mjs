@@ -95,6 +95,12 @@ function macLines(extra) {
   lines.push(`filevault=${flag("filevault-on") !== null ? 1 : 0}`, `screensharing=${flag("no-screensharing") !== null ? 0 : 1}`, `fulldisk=${flag("no-fulldisk") !== null ? 0 : 1}`, `sip=${flag("sip-off") !== null ? 0 : 1}`);
   if (flag("no-tcc-grants") === null) lines.push(`tcc_grants=${flag("tcc-grants") ?? "ok"}`);
   lines.push(`stream=${flag("stream") !== null ? 1 : 0}`);
+  if (flag("no-restart") === null) {
+    const why = flag("restart-cannot");
+    if (why !== null) lines.push("restart.can=no", `restart.why=${why || "FileVault is on."}`);
+    else lines.push("restart.can=yes");
+    lines.push(`restart.boxes=${flag("restart-boxes") ?? "0"}`);
+  }
   if (flag("no-status-xcode") === null) lines.push(...(extra === "xcode" ? foundXcode() : knownXcode()));
   if (extra === "grants") {
     const [accessibility, screenRecording, input = "1"] = (flag("grants") ?? "1,1,1").split(",");
@@ -280,6 +286,7 @@ function finish(kind, mode) {
 function release(expected, mode) {
   if (!/^\d+$/.test(expected ?? "") || (mac && mode !== undefined)) quit(EXIT.usage, `usage: machine release <generation>${mac ? "" : " [machine]"}`);
   const values = input();
+  writeFileSync(join(state, "last-release-input"), JSON.stringify(values));
   const kind = marker();
   if (kind === "none") {
     const current = generation();
@@ -297,6 +304,7 @@ function release(expected, mode) {
 function reset(mode) {
   if (mac && mode !== undefined) quit(EXIT.usage, "usage: machine reset");
   const values = input();
+  writeFileSync(join(state, "last-reset-input"), JSON.stringify(values));
   let kind = marker();
   if (kind === "owner") quit(EXIT.notOurs, "A box holds the machine. Release the box first.");
   if (kind === "none") {

@@ -126,4 +126,4 @@ Until step 4 the rebuild refuses with `home_in_container`, so a skipped copy los
 - It does not copy a home into a snapshot, or share one between boxes.
 - It does not reseed a home from a new image.
 - It does not reattach a kept volume to another box.
-- Rootless Docker kept the home volume's owners and modes through a rebuild in a virtual machine. A rebuild through a BB machine remains unmeasured. See [the results](../decisions/144-results.md).
+- Rootless Docker kept the home volume's owners and modes through a rebuild in a virtual machine. A rebuild through a BB machine remains unmeasured. See [the results](../decisions/145-results.md).

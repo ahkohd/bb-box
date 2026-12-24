@@ -415,7 +415,7 @@ and sweeping.
 A line is:
 
 ```text
-<name> [user@]host[:port] <kinds> [via=[user@]host[:port]] [reset=machine] [labels=<word>,<word>]
+<name> [user@]host[:port] <kinds> [via=[user@]host[:port]] [reset=machine] [restart-after=<boxes>] [labels=<word>,<word>]
 ```
 
 | Part | What it means |
@@ -425,6 +425,7 @@ A line is:
 | `<kinds>` | `linux` on a Linux machine, and `macos`, `macos-desktop` and `ios` on a Mac. `ios` lends iOS slots, [above](#ios-slots-on-a-mac). `linux-docker`, linux with Docker, may be listed too, only with `reset=machine` |
 | `via=` | A jump host, reached with the same key |
 | `reset=machine` | The machine has a whole-machine reset, so its boxes get Docker. `setup.sh` adds it when you give `--reset-hook`. Not on a Mac |
+| `restart-after=` | On a Mac, restart the whole Mac during the reset after this many boxes since the last restart (0 to 1000, default 30). `0` turns it off. Not on Linux |
 | `labels=` | Words for your own use |
 
 bb-box lends the smallest free machine that fits the box's size. The pool's
@@ -523,6 +524,7 @@ box sizes, the doctor checks that:
 - FileVault is off
 - the box user is signed in at the console, and is the automatic login
 - the helper has Full Disk Access
+- planned restarts can run, and how many boxes have run since the last restart (`<machine>: restarts`)
 - Xcode, if the Mac has it, has an iOS runtime
 - Screen Sharing is on, for `macos-desktop`
 - the system privacy database holds the Accessibility and Screen Recording
@@ -949,7 +951,41 @@ takes a minute longer.
 
 Restarting user space or the Mac ends every process on it, SSH sessions
 included. bb-box then asks the helper again, which waits for the sign-in to
-finish.
+finish. bb-box waits up to 10 minutes while a Mac is silent over SSH during
+its reset, so a full restart has room to finish.
+
+#### Planned restarts on a Mac
+
+A Mac on macOS 27.0.1 panicked in the Secure Enclave's key store
+(`SEP Panic: sks`) after every 38 or 39 resets
+([decision 144](../../docs/decisions/144-a-pool-mac-restarts-after-a-number-of-boxes.md)).
+The exact cause is not proven, because each reset both deletes and creates a
+user and restarts user space. An ordinary restart clears the count, so by
+default bb-box restarts a pool Mac during the reset after every 30 boxes
+(`restart-after=30`).
+
+- The helper tracks the boot ID (`kern.bootsessionuuid`) and the reset
+  generation at that boot in `/var/db/bb-box/last-restart`. A planned
+  restart is not saved before cleanup finishes, so a reset that fails or is
+  cut off before the restart begins leaves no pending plan. Once started,
+  it completes only after the boot ID changes and the next user is at the
+  console, keeps `done=1` until the reset finishes (while the next user
+  stays at the console; if they sign out, it uses the normal sign-in
+  method), and does not change `/var/db/bb-box/signs-in-by`, so the next
+  reset uses the normal sign-in method again.
+- On the first reset after updating the helper on an existing Mac, the
+  count is not known yet, so the Mac restarts once to establish the count.
+  A new Mac set up with `setup-mac.sh` starts at 0.
+- Set `restart-after=0` on the Mac's line to turn planned restarts off.
+- A box waiting for a pool where that Mac is the only one sees `1 resetting`
+  while the Mac reboots.
+- An operator's own `sudo /usr/local/libexec/bb-box/machine reset` counts
+  toward the total, and iOS slot users are not counted.
+- If the Mac cannot restart safely (for example FileVault is on, automatic
+  sign-in is not set up, or the boot ID cannot be read), or its helper is
+  older, bb-box plans no restart and the doctor's `<machine>: restarts`
+  check warns. The helper may still restart the whole Mac if restarting
+  user space does not sign the next user in.
 
 The next user's home says which macOS it last signed in on, so its first
 sign-in does not open Setup Assistant.

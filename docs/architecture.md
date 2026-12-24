@@ -1228,10 +1228,15 @@ Code in [src/backends/ssh-pool/](../src/backends/ssh-pool/). Set up by
 - Capacity is one `machines` limit. A claim takes the smallest free
   machine of the size, then one without a whole-machine reset, then the one
   free longest.
-- **Macs** ([047](decisions/047-a-physical-mac-is-an-ssh-pool-machine-lent-with-a-new-user-at-its-console.md))
+- **Macs** ([047](decisions/047-a-physical-mac-is-an-ssh-pool-machine-lent-with-a-new-user-at-its-console.md),
+  [144](decisions/144-a-pool-mac-restarts-after-a-number-of-boxes.md))
   lend `macos` and `macos-desktop`. The next box's user is made and signed
   in at the console before the claim, through the automatic login, which
-  needs FileVault off; on macOS 27 the reset restarts user space for it. The
+  needs FileVault off; on macOS 27 the reset restarts user space for it.
+  After `restart-after` boxes since the last restart (30 by default, 0 off),
+  tracked from `kern.bootsessionuuid` in `/var/db/bb-box/last-restart`, the
+  reset restarts the whole Mac instead without changing `signs-in-by`, and
+  the pool tolerates 10 minutes of SSH silence during the reset. The
   desktop is Screen Sharing with the viewer's input through `MacInput`. A
   Mac with Xcode adds the features `xcode` and `ios-simulator`. A Mac
   without FileVault off, Full Disk Access or its box user at the console

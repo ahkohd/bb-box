@@ -66,6 +66,7 @@ What `bb box doctor`, and each backend's check on the settings page, can report,
 | `machine.<machine>.signin` | &lt;machine>: sign-in | On a Mac, the next box user is signed in at the console. |
 | `machine.<machine>.fulldisk` | &lt;machine>: Full Disk Access | On a Mac, the helper has Full Disk Access, which a reset needs. |
 | `machine.<machine>.sip` | &lt;machine>: System Integrity Protection | On a Mac, whether System Integrity Protection is on, and so whether BB Box can grant box users' programs macOS permissions (058). |
+| `machine.<machine>.restart` | &lt;machine>: restarts | On a Mac, how many boxes have run since the last restart, and whether BB Box restarts the whole Mac after the limit. |
 | `machine.<machine>.slots` | &lt;machine>: iOS slots | On a Mac whose line lists ios (064): that its iOS slots are set up, whether it lends slots or is lent whole, its slots held, ready, making and sweeping, the iOS runtime and seed they are made with, each held slot's load, and what its last sweeps found and left. |
 | `machine.<machine>.homes` | &lt;machine>: people's homes | On a Mac, box users cannot enter any person's home, such as an administrator's with BB's or an agent CLI's credentials. |
 | `machine.<machine>.xcode` | &lt;machine>: Xcode | On a Mac, Xcode and its iOS runtime. |
