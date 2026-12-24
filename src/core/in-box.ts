@@ -182,48 +182,24 @@ function jobDir(id: string): string {
   return `"$HOME/${JOBS_DIR}/${id}"`;
 }
 
-const JOB_SLICE_BLOCK_BYTES = 4096;
-
 function jobHalf(maxOutputBytes: number): number {
   return Math.max(1, Math.floor(maxOutputBytes / 2));
 }
 
-function jobOutputHelpers(): string {
+function jobOutputEmitter(half: number): string {
   return (
-    `bb_slice() { ` +
-    `bb_f=$1 bb_o=$2 bb_n=$3 bb_b=${JOB_SLICE_BLOCK_BYTES}; ` +
-    `[ "$bb_n" -gt 0 ] || return 0; ` +
-    `bb_q=$((bb_o / bb_b)) bb_r=$((bb_o % bb_b)); ` +
-    `if [ "$bb_r" -gt 0 ]; then ` +
-    `bb_l=$((bb_b - bb_r)); ` +
-    `[ "$bb_l" -le "$bb_n" ] || bb_l=$bb_n; ` +
-    `dd if="$bb_f" bs="$bb_b" skip="$bb_q" count=1 2>/dev/null | dd bs=1 skip="$bb_r" count="$bb_l" 2>/dev/null; ` +
-    `bb_q=$((bb_q + 1)) bb_n=$((bb_n - bb_l)); ` +
-    `fi; ` +
-    `bb_k=$((bb_n / bb_b)); ` +
-    `if [ "$bb_k" -gt 0 ]; then ` +
-    `dd if="$bb_f" bs="$bb_b" skip="$bb_q" count="$bb_k" 2>/dev/null; ` +
-    `bb_q=$((bb_q + bb_k)) bb_n=$((bb_n % bb_b)); ` +
-    `fi; ` +
-    `if [ "$bb_n" -gt 0 ]; then ` +
-    `dd if="$bb_f" bs="$bb_b" skip="$bb_q" count=1 2>/dev/null | dd bs=1 count="$bb_n" 2>/dev/null; ` +
-    `fi; ` +
-    `}; ` +
     `bb_emit() { ` +
     `bb_s=$(wc -c < "$1") || return 1; ` +
     `bb_s=$((bb_s + 0)); ` +
-    `bb_p=$2 bb_h=$3; ` +
-    `if [ $((bb_p + bb_s)) -le $((bb_h * 2)) ]; then ` +
-    `bb_slice "$1" 0 "$bb_s"; ` +
-    `return 0; ` +
-    `fi; ` +
-    `if [ "$bb_p" -le "$bb_h" ]; then ` +
-    `bb_slice "$1" 0 $((bb_h + 1 - bb_p)); ` +
-    `bb_slice "$1" $((bb_s - bb_h)) "$bb_h"; ` +
+    `[ "$bb_s" -gt 0 ] || return 0; ` +
+    `bb_p=$2; ` +
+    `if [ $((bb_p + bb_s)) -le ${half * 2} ]; then ` +
+    `head -c "$bb_s" "$1"; ` +
     `else ` +
-    `bb_tail=$((bb_s - bb_h)); ` +
-    `[ "$bb_tail" -ge 0 ] || bb_tail=0; ` +
-    `bb_slice "$1" "$bb_tail" $((bb_s - bb_tail)); ` +
+    `[ "$bb_p" -le ${half} ] && head -c $((${half + 1} - bb_p)) "$1"; ` +
+    `bb_o=$((bb_s - ${half} + 1)); ` +
+    `[ "$bb_o" -ge 1 ] || bb_o=1; ` +
+    `tail -c +"$bb_o" "$1" | head -c ${half}; ` +
     `fi; ` +
     `}; `
   );
@@ -252,9 +228,9 @@ function inJob(job: JobOptions, run: string): string {
     (job.prune ? `find ${jobs} -mindepth 1 -maxdepth 1 -mtime +${JOB_DAYS} -exec rm -rf {} + 2>/dev/null; ` : "") +
     `(bb_run) >${file("out")} 2>${file("err")}; bb_status=$?; ` +
     `echo "$bb_status" >${file("status")} 2>/dev/null || bb_full=1; ` +
-    jobOutputHelpers() +
-    `[ ! -s ${file("out")} ] || bb_emit ${file("out")} 0 ${half}; ` +
-    `[ ! -s ${file("err")} ] || bb_emit ${file("err")} 0 ${half} >&2; ` +
+    jobOutputEmitter(half) +
+    `[ ! -s ${file("out")} ] || bb_emit ${file("out")} 0; ` +
+    `[ ! -s ${file("err")} ] || bb_emit ${file("err")} 0 >&2; ` +
     `if [ -n "\${bb_full:-}" ]; then rm -rf "$bb_job"; echo "bb-box: the box's disk may be full: the command's output may be cut short." >&2; fi; ` +
     `exit "$bb_status"; fi; bb_run`
   );
@@ -362,8 +338,8 @@ export function jobScript(id: string, tailBytes: number, os: GuestOs = "linux"):
   return (
     `bb_job=${jobDir(id)}; [ -d "$bb_job" ] || exit 3; ` +
     `if [ -s "$bb_job/status" ]; then ` +
-    jobOutputHelpers() +
-    `{ bb_p=$(wc -c < "$bb_job/status") && bb_p=$((bb_p + 0)) && bb_slice "$bb_job/status" 0 "$bb_p" && bb_emit "$bb_job/out" "$bb_p" ${half} && bb_emit "$bb_job/err" 0 ${half} >&2; } || exit 5; ` +
+    jobOutputEmitter(half) +
+    `{ bb_p=$(wc -c < "$bb_job/status") && bb_p=$((bb_p + 0)) && [ "$bb_p" -gt 0 ] && head -c "$bb_p" "$bb_job/status" && bb_emit "$bb_job/out" "$bb_p" && bb_emit "$bb_job/err" 0 >&2; } || exit 5; ` +
     `exit 0; fi; ` +
     `tail -c ${Math.floor(tailBytes)} "$bb_job/out"; tail -c ${Math.floor(tailBytes)} "$bb_job/err" >&2; exit 4`
   );
