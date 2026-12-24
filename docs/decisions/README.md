@@ -149,4 +149,4 @@ which records still stand as written. The current design as a whole is in
 | [142](142-a-boxs-env-file-tracks-the-variable-names-bb-gives-it.md) | A box's env file tracks the variable names BB gives it | Accepted; extends 139; points 1, 3 and 4 partly superseded by 143 |
 | [143](143-the-access-holder-holds-only-fresh-listed-names-and-wins-over-workers.md) | The access holder holds only fresh listed names and wins over workers | Accepted; extends and partly supersedes 142 |
 | [144](144-a-pool-mac-restarts-after-a-number-of-boxes.md) | A pool Mac restarts after a number of boxes | Accepted; extends 047 |
-| [145](145-bb-box-writes-nothing-to-stderr-after-a-burst-on-stdout.md) | BB Box writes nothing to stderr after a burst on stdout | Accepted |
+| [145](145-bb-box-writes-nothing-to-stderr-after-a-burst-on-stdout.md) | BB Box omits the stderr end mark on file reads and caps job output bursts | Accepted |

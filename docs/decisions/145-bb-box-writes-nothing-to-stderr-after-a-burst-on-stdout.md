@@ -1,4 +1,4 @@
-# 145: BB Box writes nothing to stderr after a burst on stdout
+# 145: BB Box omits the stderr end mark on file reads and caps job output bursts
 
 Status: accepted, 24 December 2026. For #1723.
 
@@ -38,27 +38,38 @@ Earlier changes in this area have no separate decision records:
 
 ## Decision
 
-Where it can avoid it, bb-box writes nothing to stderr straight after a
-burst on stdout.
+BB Box avoids the stall in two ways: where it can avoid writing to stderr
+straight after a burst on stdout, it does; where it cannot, it keeps the
+stdout burst small.
 
 1. **File reads (#1725).**
-   A POSIX file read that exits 0 writes its end mark to stdout only and
-   ends as soon as that mark arrives. A read that fails still writes both
-   marks so stderr's error text arrives whole. A read fails after 45 s of
-   silence or 120 s in all, and says how many bytes came. A shared SSH
-   connection that loses a read takes no new commands while commands
-   already on it finish.
+   A POSIX file read that exits 0 sets `omitStderrMarkOnSuccess`, writes
+   its end mark to stdout only, and ends as soon as that mark arrives. A
+   read that fails still writes both marks so stderr's error text arrives
+   whole. A read fails after 45 s of silence or 120 s in all, and says
+   how many bytes came. A shared SSH connection that loses a read takes no
+   new commands while commands already on it finish.
 
 2. **Job output in `box_run` and `box_job` (#1730).**
-   On Linux and macOS, `inJob` and ended `jobScript` send only what
-   `Capture` keeps of each stream, plus one byte so `Capture` still sets
-   `truncated`: `half = max(1, floor(maxOutputBytes / 2))`, at most
-   `2 * half + 1` bytes per stream (32,769 bytes for `box_run`'s 32 KiB
-   limit). For ended `jobScript`, stdout's head includes the `status`
-   line. Running `jobScript` and Windows jobs are unchanged.
-   `DEFAULT_MAX_OUTPUT_BYTES` (128 KiB) is exported from
-   `src/transports/types.ts` and shared by `CommandLine.run`, `boxes.run`
-   (forwarded through `JobOptions`) and `boxes.job`.
+   For jobs, BB Box cannot avoid writing to stderr straight after stdout:
+   `inJob` and ended `jobScript` send `out` and then `err` at once, and
+   `CommandLine.run` does not set `omitStderrMarkOnSuccess`, so the stderr
+   end mark still follows the stdout end mark at once. Instead, on Linux
+   and macOS, `inJob` and ended `jobScript` keep each stream's burst
+   small by sending only what `Capture` keeps of each stream, plus one
+   byte so `Capture` still sets `truncated`:
+   `half = max(1, floor(maxOutputBytes / 2))`, at most `2 * half + 1`
+   bytes per stream (32,769 bytes for `box_run`'s 32 KiB limit). In the
+   measurements ([145-results.md](145-results.md)), smaller bursts did not
+   stall: 60 KiB and 68 KiB stalled 0 of 8 times each, and 32 KiB on
+   stdout followed by 32 KiB on stderr stalled 0 of 8 times, whereas
+   169 KB stalled 8 of 8 times on the shared connection and 8 of 10 with
+   more commands at once than share a connection. For ended `jobScript`,
+   stdout's head includes the `status` line. Running `jobScript` and
+   Windows jobs are unchanged. `DEFAULT_MAX_OUTPUT_BYTES` (128 KiB) is
+   exported from `src/transports/types.ts` and shared by
+   `CommandLine.run`, `boxes.run` (forwarded through `JobOptions`) and
+   `boxes.job`.
 
 3. **Incomplete reads.**
    When `inJob` or ended `jobScript` cannot read a stream in full, it
