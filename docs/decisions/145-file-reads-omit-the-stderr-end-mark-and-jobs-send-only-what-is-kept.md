@@ -48,8 +48,8 @@ stdout burst small.
    its end mark to stdout only, and ends as soon as that mark arrives. A
    read that fails still writes both marks so stderr's error text arrives
    whole. BB Box gives a read up after 45 s of silence or 120 s in all. The
-   message then says how many bytes came, or gives the script's own error
-   if a failed end mark had arrived. A shared SSH connection that loses a
+   message then says how many bytes came. At the 45 s limit it gives the
+   script's own error instead, if a failed end mark had arrived. A shared SSH connection that loses a
    read takes no new commands while commands already on it finish.
 
 2. **Job output in `box_run` and `box_job` (#1730).**
@@ -91,8 +91,9 @@ stdout burst small.
    existing prune of jobs older than `JOB_DAYS`. This holds where the
    job's status was saved and the file was there when its size was read.
    After a failed status write, as on a full disk, `inJob` removes the
-   files and says so. A file already gone by then is taken as empty
-   (#1736).
+   files and says that the output may be cut short. A file already gone
+   by then is taken as empty by `inJob`, so `box_run` gives no line, while
+   `jobScript` reports it (#1736).
 
 4. **Truncation note.**
    `box_run` and `box_job` now state that truncated output keeps the
