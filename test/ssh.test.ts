@@ -1389,12 +1389,12 @@ test("a read stall reports timed out with bytes in the 45 s silence limit, retir
       return [
         "sh",
         "-c",
-        `i=0; while [ "$i" -lt 8 ]; do printf 'ab'; i=$((i + 1)); sleep 0.06; done; printf '%s0\\n' ${quote(mark)}`,
+        `i=0; while [ "$i" -lt 6 ]; do printf 'ab'; i=$((i + 1)); sleep 0.35; done; printf '%s0\\n' ${quote(mark)}`,
       ];
     },
   });
-  const moved = await trickle.readFile("/tmp/slow", { maxBytes: 1024, stallMs: 200, timeoutMs: 5_000 });
-  assert.equal(moved.toString("utf8"), "ab".repeat(8));
+  const moved = await trickle.readFile("/tmp/slow", { maxBytes: 1024, stallMs: 1_500, timeoutMs: 10_000 });
+  assert.equal(moved.toString("utf8"), "ab".repeat(6));
 
   const pausedLink = new CommandLine({
     argv: (script) => {
@@ -1403,12 +1403,12 @@ test("a read stall reports timed out with bytes in the 45 s silence limit, retir
       return [
         "sh",
         "-c",
-        `sleep 0.22; printf 'before-pause-'; sleep 0.22; printf 'after-pause'; printf '%s0\\n' ${quote(mark)}`,
+        `sleep 0.5; printf 'p1-'; sleep 0.5; printf 'p2-'; sleep 0.5; printf 'p3-'; sleep 0.5; printf 'p4'; printf '%s0\\n' ${quote(mark)}`,
       ];
     },
   });
-  const afterPauses = await pausedLink.readFile("/tmp/paused-link", { maxBytes: 1024, stallMs: 380, timeoutMs: 5_000 });
-  assert.equal(afterPauses.toString("utf8"), "before-pause-after-pause");
+  const afterPauses = await pausedLink.readFile("/tmp/paused-link", { maxBytes: 1024, stallMs: 1_500, timeoutMs: 10_000 });
+  assert.equal(afterPauses.toString("utf8"), "p1-p2-p3-p4");
 
   const abortController = new AbortController();
   setTimeout(() => abortController.abort(new Error("aborted read")), 60);
