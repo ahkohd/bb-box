@@ -870,6 +870,31 @@ test("box_job gives a job's output while it runs and its exit code once it ends,
   await assert.rejects(tool("box_job", { box: box.name, job: "../../x" }));
 });
 
+test("box_run says truncated output keeps the first and last 16 KiB of each stream", async (t) => {
+  const { harness, app, tool } = await start({ "fake-enabled": true, "enrol-boxes": false });
+  t.after(() => harness.lifecycle.dispose());
+  await tool("box_acquire", {});
+  const box = await only(app);
+  const answer = text(await tool("box_run", { box: box.name, command: "yes a | head -c 40000" }));
+  assert.match(answer, /Output was cut to the first and last 16 KiB of each stream\./);
+});
+
+test("boxes.run passes maxOutputBytes to the job script and uses the default when omitted", async (t) => {
+  const { harness, app, tool } = await start({ "fake-enabled": true, "enrol-boxes": false });
+  t.after(() => harness.lifecycle.dispose());
+  await tool("box_acquire", {});
+  const box = await only(app);
+  const larger = await app.boxes.run(box.threadId, box.id, "yes b | head -c 150000", { maxOutputBytes: 256 * 1024, job: "0123456789ab", waitForEnrolment: false });
+  assert.equal(larger.result.truncated, false);
+  assert.equal(larger.result.stdout.length, 150_000);
+  const defaultUnder = await app.boxes.run(box.threadId, box.id, "yes c | head -c 100000", { job: "0123456789ac", waitForEnrolment: false });
+  assert.equal(defaultUnder.result.truncated, false);
+  assert.equal(defaultUnder.result.stdout.length, 100_000);
+  const defaultOver = await app.boxes.run(box.threadId, box.id, "yes d | head -c 140000", { job: "0123456789ad", waitForEnrolment: false });
+  assert.equal(defaultOver.result.truncated, true);
+  assert.equal(defaultOver.result.stdout.length, 128 * 1024 + "\n[... output truncated ...]\n".length);
+});
+
 test("files for every box go into a Linux box's home as it joins BB, mode 600, into running boxes when they change, and into a stopped one as it starts, never into a log (#455)", async (t) => {
   const { harness, app, tool } = await start();
   t.after(() => harness.lifecycle.dispose());

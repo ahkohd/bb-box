@@ -2993,7 +2993,7 @@ test("a job's command outlives its connection and leaves its exit status and out
   const env = { PATH: process.env.PATH, HOME: home };
   const run = (script: string, job: { id: string; forget: string[]; prune: boolean }) =>
     spawnSync("sh", ["-c", command("linux", script, { timeoutMs: 10_000, job })], { env, encoding: "utf8" });
-  const read = (id: string) => spawnSync("sh", ["-c", jobScript(id, 4)], { env, encoding: "utf8" });
+  const read = (id: string, tailBytes = 4) => spawnSync("sh", ["-c", jobScript(id, tailBytes)], { env, encoding: "utf8" });
 
   // As when BB Box goes mid-command: its end of the connection closes, and
   // the command runs on.
@@ -3003,8 +3003,8 @@ test("a job's command outlives its connection and leaves its exit status and out
   child.stderr.destroy();
   await until(async () => read(id).status === 4);
   assert.deepEqual([read(id).stdout, read(id).stderr], ["ted\n", ""], "while it runs, the end of its output so far");
-  await until(async () => read(id).status === 0);
-  assert.deepEqual([read(id).stdout, read(id).stderr], ["3\nstarted\nout\n", "err\n"], "its exit status, then its output, as often as it is read");
+  await until(async () => read(id, 64).status === 0);
+  assert.deepEqual([read(id, 64).stdout, read(id, 64).stderr], ["3\nstarted\nout\n", "err\n"], "its exit status, then its output, as often as it is read");
 
   // A job passes its result on as a command does, and leaves it too; the
   // next job removes the jobs BB Box has the results of.

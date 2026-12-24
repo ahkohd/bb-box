@@ -6,7 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { posix } from "node:path";
 import { DESKTOP_EXITS, desktopScript, powershellCommand } from "../transports/powershell.ts";
 import { LOADS_ENV } from "../transports/process.ts";
-import type { GuestOs } from "../transports/types.ts";
+import { DEFAULT_MAX_OUTPUT_BYTES, type GuestOs } from "../transports/types.ts";
 import { AWK_DAEMON_MATCHER } from "./daemon-match.ts";
 import { ACCESS_LOADED_VAR, HOLDER_MARK, HOLDER_MARK_VALUE } from "./holder-mark.ts";
 import { WINDOWS_ACCESS_SETUP, windowsAccessCheck, windowsAccessLoader } from "./windows-access.ts";
@@ -163,6 +163,7 @@ export interface JobOptions {
   readonly forget: readonly string[];
   /** Also remove the files of jobs older than JOB_DAYS, as bb-box does once per box after it starts. */
   readonly prune: boolean;
+  readonly maxOutputBytes?: number;
 }
 
 /** Where box_run's commands keep their output and exit status, relative to the box user's home (#405). */
@@ -181,19 +182,68 @@ function jobDir(id: string): string {
   return `"$HOME/${JOBS_DIR}/${id}"`;
 }
 
+const JOB_SLICE_BLOCK_BYTES = 4096;
+
+function jobHalf(maxOutputBytes: number): number {
+  return Math.max(1, Math.floor(maxOutputBytes / 2));
+}
+
+function jobOutputHelpers(): string {
+  return (
+    `bb_slice() { ` +
+    `bb_f=$1 bb_o=$2 bb_n=$3 bb_b=${JOB_SLICE_BLOCK_BYTES}; ` +
+    `[ "$bb_n" -gt 0 ] || return 0; ` +
+    `bb_q=$((bb_o / bb_b)) bb_r=$((bb_o % bb_b)); ` +
+    `if [ "$bb_r" -gt 0 ]; then ` +
+    `bb_l=$((bb_b - bb_r)); ` +
+    `[ "$bb_l" -le "$bb_n" ] || bb_l=$bb_n; ` +
+    `dd if="$bb_f" bs="$bb_b" skip="$bb_q" count=1 2>/dev/null | dd bs=1 skip="$bb_r" count="$bb_l" 2>/dev/null; ` +
+    `bb_q=$((bb_q + 1)) bb_n=$((bb_n - bb_l)); ` +
+    `fi; ` +
+    `bb_k=$((bb_n / bb_b)); ` +
+    `if [ "$bb_k" -gt 0 ]; then ` +
+    `dd if="$bb_f" bs="$bb_b" skip="$bb_q" count="$bb_k" 2>/dev/null; ` +
+    `bb_q=$((bb_q + bb_k)) bb_n=$((bb_n % bb_b)); ` +
+    `fi; ` +
+    `if [ "$bb_n" -gt 0 ]; then ` +
+    `dd if="$bb_f" bs="$bb_b" skip="$bb_q" count=1 2>/dev/null | dd bs=1 count="$bb_n" 2>/dev/null; ` +
+    `fi; ` +
+    `}; ` +
+    `bb_emit() { ` +
+    `bb_s=$(wc -c < "$1") || return 1; ` +
+    `bb_s=$((bb_s + 0)); ` +
+    `bb_p=$2 bb_h=$3; ` +
+    `if [ $((bb_p + bb_s)) -le $((bb_h * 2)) ]; then ` +
+    `bb_slice "$1" 0 "$bb_s"; ` +
+    `return 0; ` +
+    `fi; ` +
+    `if [ "$bb_p" -le "$bb_h" ]; then ` +
+    `bb_slice "$1" 0 $((bb_h + 1 - bb_p)); ` +
+    `bb_slice "$1" $((bb_s - bb_h)) "$bb_h"; ` +
+    `else ` +
+    `bb_tail=$((bb_s - bb_h)); ` +
+    `[ "$bb_tail" -ge 0 ] || bb_tail=0; ` +
+    `bb_slice "$1" "$bb_tail" $((bb_s - bb_tail)); ` +
+    `fi; ` +
+    `}; `
+  );
+}
+
 /**
  * Runs `run` with its output and exit status in files in the job's
- * directory, then passes them on. The files stay, for jobScript, until
- * bb-box's next command in the box removes them: a write to a connection
- * bb-box has dropped can still succeed, as `docker exec` takes it, so the
- * job cannot tell whether bb-box got its result. Where the files cannot be
- * made, it runs `run` as it is; when the status cannot be written, as on a
- * full disk, it says the output may be cut short.
+ * directory, then sends the kept head and tail of each file. The files stay,
+ * for jobScript, until bb-box's next command in the box removes them: a
+ * write to a connection bb-box has dropped can still succeed, as
+ * `docker exec` takes it, so the job cannot tell whether bb-box got its
+ * result. Where the files cannot be made, it runs `run` as it is; when the
+ * status cannot be written, as on a full disk, it says the output may be cut
+ * short.
  */
 function inJob(job: JobOptions, run: string): string {
   const jobs = `"$HOME/${JOBS_DIR}"`;
   const file = (name: string) => `"$bb_job/${name}"`;
   const forget = job.forget.map(jobDir).join(" ");
+  const half = jobHalf(job.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES);
   return (
     `bb_run() {\n${run}\n}\n` +
     `bb_job=${jobDir(job.id)}; ` +
@@ -202,7 +252,9 @@ function inJob(job: JobOptions, run: string): string {
     (job.prune ? `find ${jobs} -mindepth 1 -maxdepth 1 -mtime +${JOB_DAYS} -exec rm -rf {} + 2>/dev/null; ` : "") +
     `(bb_run) >${file("out")} 2>${file("err")}; bb_status=$?; ` +
     `echo "$bb_status" >${file("status")} 2>/dev/null || bb_full=1; ` +
-    `[ ! -s ${file("out")} ] || cat ${file("out")}; [ ! -s ${file("err")} ] || cat ${file("err")} >&2; ` +
+    jobOutputHelpers() +
+    `[ ! -s ${file("out")} ] || bb_emit ${file("out")} 0 ${half}; ` +
+    `[ ! -s ${file("err")} ] || bb_emit ${file("err")} 0 ${half} >&2; ` +
     `if [ -n "\${bb_full:-}" ]; then rm -rf "$bb_job"; echo "bb-box: the box's disk may be full: the command's output may be cut short." >&2; fi; ` +
     `exit "$bb_status"; fi; bb_run`
   );
@@ -306,9 +358,13 @@ export function jobScript(id: string, tailBytes: number, os: GuestOs = "linux"):
       `bbEmit $o (Join-Path $d 'out') ${tail};bbEmit $e (Join-Path $d 'err') ${tail};exit 4`
     );
   }
+  const half = Math.max(1, Math.floor(tailBytes));
   return (
     `bb_job=${jobDir(id)}; [ -d "$bb_job" ] || exit 3; ` +
-    `if [ -s "$bb_job/status" ]; then { cat "$bb_job/status" "$bb_job/out" && cat "$bb_job/err" >&2; } || exit 5; exit 0; fi; ` +
+    `if [ -s "$bb_job/status" ]; then ` +
+    jobOutputHelpers() +
+    `{ bb_p=$(wc -c < "$bb_job/status") && bb_p=$((bb_p + 0)) && bb_slice "$bb_job/status" 0 "$bb_p" && bb_emit "$bb_job/out" "$bb_p" ${half} && bb_emit "$bb_job/err" 0 ${half} >&2; } || exit 5; ` +
+    `exit 0; fi; ` +
     `tail -c ${Math.floor(tailBytes)} "$bb_job/out"; tail -c ${Math.floor(tailBytes)} "$bb_job/err" >&2; exit 4`
   );
 }

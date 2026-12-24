@@ -68,7 +68,7 @@ import {
   startedGpu,
   startedGuest,
 } from "../backends/types.ts";
-import { TransportError, type ByteChannel, type CommandTransport, type RunResult } from "../transports/types.ts";
+import { DEFAULT_MAX_OUTPUT_BYTES, TransportError, type ByteChannel, type CommandTransport, type RunResult } from "../transports/types.ts";
 import type { GeneralConfig } from "./config.ts";
 import type { CheckId } from "./checks.ts";
 import { backendOffersKind, type ImageConfig } from "./document.ts";
@@ -5272,7 +5272,8 @@ export class Boxes {
     const env = await this.#envFile(box, fresh);
     // A Windows command in the desktop session runs through a scheduled task, which has no job yet.
     const jobs = options.job && !(capabilities.os === "windows" && session === "desktop") ? this.#jobsOf(box.id) : null;
-    const job = jobs && options.job ? { id: options.job, forget: [...jobs.received], prune: !jobs.pruned } : undefined;
+    const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+    const job = jobs && options.job ? { id: options.job, forget: [...jobs.received], prune: !jobs.pruned, maxOutputBytes } : undefined;
     options.onSend?.();
     // Every box stops a command at its timeout itself; bb-box's own comes a moment later.
     const inBox = options.timeoutMs;
@@ -5283,7 +5284,7 @@ export class Boxes {
           stdin: options.stdin,
           timeoutMs: inBox === undefined ? options.timeoutMs : inBox + LOCAL_TIMEOUT_GRACE_MS,
           signal: options.signal,
-          maxOutputBytes: options.maxOutputBytes,
+          maxOutputBytes,
         }),
       options.signal,
     );
@@ -5345,7 +5346,7 @@ export class Boxes {
    */
   async job(threadId: string, ref: string, id: string, options: { signal?: AbortSignal; maxOutputBytes?: number } = {}): Promise<{ box: BoxRecord; job: JobResult | null }> {
     const box = await this.get(threadId, ref);
-    const maxOutputBytes = options.maxOutputBytes ?? 128 * 1024;
+    const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
     const result = await this.#reach(
       box,
       (transport) => transport.run(jobScript(id, maxOutputBytes / 2, box.capabilities.os), { timeoutMs: 30_000, signal: options.signal, maxOutputBytes }),
