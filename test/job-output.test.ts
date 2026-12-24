@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { JOBS_DIR, command, jobScript, newJobId } from "../src/core/in-box.ts";
+import { JOBS_DIR, command, jobOutputIncomplete, jobScript, newJobId } from "../src/core/in-box.ts";
 import { RUN_OUTPUT_BYTES } from "../src/plugin/tools.ts";
 import { Capture } from "../src/transports/process.ts";
 import { DEFAULT_MAX_OUTPUT_BYTES } from "../src/transports/types.ts";
@@ -370,7 +370,8 @@ test("available shells match the old scripts around the limits, including with s
 
 test("jobScript exits 5 when out or err is removed between wc and reading the tail, while inJob keeps its exit code", () => {
   const limit = RUN_OUTPUT_BYTES;
-  const payload = makePattern(limit + 4096);
+  const outPayload = makePattern(limit + 4096);
+  const errPayload = makePattern(limit + 4097);
 
   withTempDir((dir) => {
     const binDir = join(dir, "bin");
@@ -378,32 +379,39 @@ test("jobScript exits 5 when out or err is removed between wc and reading the ta
     const realWc = spawnSync("sh", ["-c", "command -v wc"], { encoding: "utf8" }).stdout.trim();
     const realHead = spawnSync("sh", ["-c", "command -v head"], { encoding: "utf8" }).stdout.trim();
     const targetFile = join(dir, "remove-target");
+    const targetSize = join(dir, "remove-size");
     const fakeWc = join(binDir, "wc");
     writeFileSync(
       fakeWc,
-      `#!/bin/sh\ns=$('${realWc}' "$@") || exit $?\nn=$((s + 0))\ntarget=$(cat '${targetFile}' 2>/dev/null || :)\nif [ -n "$target" ] && [ -f "$target" ] && [ "$n" -eq ${payload.length} ]; then\n  rm -f "$target"\nfi\nprintf '%s\\n' "$s"\n`,
+      `#!/bin/sh\ns=$('${realWc}' "$@") || exit $?\nn=$((s + 0))\ntarget=$(cat '${targetFile}' 2>/dev/null || :)\nsize=$(cat '${targetSize}' 2>/dev/null || echo -1)\nif [ -n "$target" ] && [ -f "$target" ] && [ "$n" -eq "$size" ]; then\n  rm -f "$target"\nfi\nprintf '%s\\n' "$s"\n`,
     );
     chmodSync(fakeWc, 0o755);
 
     const wcEnv = { PATH: `${binDir}:${process.env.PATH}`, HOME: dir };
-    for (const stream of ["out", "err"] as const) {
+    for (const [stream, size] of [
+      ["out", outPayload.length],
+      ["err", errPayload.length],
+    ] as const) {
       const id = newJobId();
-      const jdir = writeJobFiles(dir, id, payload, payload, "0");
+      const jdir = writeJobFiles(dir, id, outPayload, errPayload, "0");
       writeFileSync(targetFile, join(jdir, stream));
+      writeFileSync(targetSize, String(size));
       const res = runShell(jobScript(id, limit / 2), wcEnv);
       assert.equal(res.status, 5, `jobScript wc removes ${stream}`);
 
       const runId = newJobId();
       const outSrc = join(dir, "rm-out");
       const errSrc = join(dir, "rm-err");
-      writeFileSync(outSrc, payload);
-      writeFileSync(errSrc, payload);
+      writeFileSync(outSrc, outPayload);
+      writeFileSync(errSrc, errPayload);
       writeFileSync(targetFile, join(dir, JOBS_DIR, runId, stream));
+      writeFileSync(targetSize, String(size));
       const ran = runShell(
         command("linux", replayCommand(outSrc, errSrc, 7), { job: { id: runId, forget: [], prune: false, maxOutputBytes: limit } }),
         wcEnv,
       );
       assert.equal(ran.status, 7, `inJob wc removes ${stream} keeps exit code`);
+      assert.equal(jobOutputIncomplete(runId, ran.stderr.toString("utf8")), true, `inJob wc removes ${stream} reports incomplete`);
     }
 
     const headBinDir = join(dir, "head-bin");
@@ -418,11 +426,50 @@ test("jobScript exits 5 when out or err is removed between wc and reading the ta
     const headEnv = { PATH: `${headBinDir}:${process.env.PATH}`, HOME: dir };
     for (const stream of ["out", "err"] as const) {
       const id = newJobId();
-      const jdir = writeJobFiles(dir, id, payload, payload, "0");
+      const jdir = writeJobFiles(dir, id, outPayload, errPayload, "0");
       writeFileSync(targetFile, join(jdir, stream));
       const res = runShell(jobScript(id, limit / 2), headEnv);
       assert.equal(res.status, 5, `jobScript head removes ${stream} before tail`);
     }
+
+    const ddBinDir = join(dir, "dd-bin");
+    mkdirSync(ddBinDir);
+    const fakeDd = join(ddBinDir, "dd");
+    writeFileSync(fakeDd, "#!/bin/sh\nexit 1\n");
+    chmodSync(fakeDd, 0o755);
+    const ddEnv = { PATH: `${ddBinDir}:${process.env.PATH}`, HOME: dir };
+
+    const outSrc = join(dir, "dd-out");
+    const errSrc = join(dir, "dd-err");
+    writeFileSync(outSrc, outPayload);
+    writeFileSync(errSrc, Buffer.from("no-newline-err"));
+    const runOutId = newJobId();
+    const runOut = runShell(
+      command("linux", replayCommand(outSrc, errSrc, 0), { job: { id: runOutId, forget: [], prune: false, maxOutputBytes: limit } }),
+      ddEnv,
+    );
+    assert.equal(runOut.status, 0);
+    assert.equal(jobOutputIncomplete(runOutId, runOut.stderr.toString("utf8")), true);
+    assert.match(runOut.stderr.toString("utf8"), new RegExp(`bb-box: job ${runOutId} stdout could not be read in full; its files stay for box_job\\.`));
+    assert.equal(readFileSync(join(dir, JOBS_DIR, runOutId, "out")).length, outPayload.length);
+
+    writeFileSync(errSrc, errPayload);
+    const runBothId = newJobId();
+    const runBoth = runShell(
+      command("linux", replayCommand(outSrc, errSrc, 0), { job: { id: runBothId, forget: [], prune: false, maxOutputBytes: limit } }),
+      ddEnv,
+    );
+    assert.equal(runBoth.status, 0);
+    assert.equal(jobOutputIncomplete(runBothId, runBoth.stderr.toString("utf8")), true);
+    assert.match(runBoth.stderr.toString("utf8"), new RegExp(`bb-box: job ${runBothId} stdout and stderr could not be read in full; its files stay for box_job\\.`));
+
+    const cleanId = newJobId();
+    const cleanRun = runShell(
+      command("linux", replayCommand(outSrc, errSrc, 0), { job: { id: cleanId, forget: [], prune: false, maxOutputBytes: limit } }),
+      { PATH: process.env.PATH, HOME: dir },
+    );
+    assert.equal(cleanRun.status, 0);
+    assert.equal(jobOutputIncomplete(cleanId, cleanRun.stderr.toString("utf8")), false);
   });
 });
 

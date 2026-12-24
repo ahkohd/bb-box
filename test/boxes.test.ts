@@ -19,7 +19,7 @@ import type { GeneralConfig } from "../src/core/config.ts";
 import { ACCESS_CHECK_EXITS, DESKTOP_EXITS, JOBS_DIR, MAC_CLIPBOARD, MAC_LAUNCHER, WINDOWS_CLIPBOARD, accessCheck, accessSetup, accessSetupMs, clipboardCommands, command, envScript, jobScript, newJobId } from "../src/core/in-box.ts";
 import { READER_SOURCE, READER_TYPE } from "../src/core/windows-access.ts";
 import { powershellCommand } from "../src/transports/powershell.ts";
-import { LOADS_ENV, endMarked } from "../src/transports/process.ts";
+import { Capture, LOADS_ENV, endMarked } from "../src/transports/process.ts";
 import { parseSizeChanges } from "../src/core/sizes.ts";
 import { failure, gpuRoomText, seenByAgent } from "../src/plugin/tools.ts";
 import { adminText, boxDetail, boxLine, boxView, gpuRooms, historyText, kindResizeText, kindViews, resizeText, startingWords, transferWords, waitingWords, type KindView } from "../src/plugin/views.ts";
@@ -3029,6 +3029,82 @@ test("a job's command outlives its connection and leaves its exit status and out
   chmodSync(join(home, JOBS_DIR), 0o755);
   assert.deepEqual([direct.status, direct.stdout], [5, "direct\n"]);
   assert.throws(() => jobScript("../x", 4), /is not a job ID/);
+});
+
+test("Boxes.run keeps a job's files for box_job when inJob reports a tail read failure", async () => {
+  const world = setup();
+  const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" }));
+  const home = tempDir("job-recover");
+  const binDir = join(home, "bin");
+  mkdirSync(binDir);
+  const failDd = join(binDir, "dd");
+  writeFileSync(failDd, "#!/bin/sh\nexit 1\n");
+  chmodSync(failDd, 0o755);
+  const baseTransports = world.backend.transports.bind(world.backend);
+  let failTail = true;
+  world.backend.transports = async (guest, kind) => {
+    const t = await baseTransports(guest, kind);
+    const baseCommand = t.command!;
+    return {
+      ...t,
+      command: {
+        ...baseCommand,
+        async run(script, options = {}) {
+          const env = { PATH: failTail ? `${binDir}:${process.env.PATH}` : process.env.PATH, HOME: home };
+          const ran = spawnSync("sh", ["-c", script], { env });
+          const limit = options.maxOutputBytes ?? 128 * 1024;
+          const out = new Capture(limit);
+          const err = new Capture(limit);
+          out.push(ran.stdout);
+          err.push(ran.stderr);
+          return {
+            exitCode: ran.status,
+            stdout: out.text(),
+            stderr: err.text(),
+            timedOut: false,
+            truncated: out.truncated || err.truncated,
+            durationMs: 1,
+          };
+        },
+      },
+    };
+  };
+
+  const firstId = newJobId();
+  const first = await world.boxes.run(THREAD, box.id, '/usr/bin/head -c 63990 /dev/zero; printf "END OF LOG"', {
+    job: firstId,
+    maxOutputBytes: 32 * 1024,
+    waitForEnrolment: false,
+  });
+  assert.equal(first.result.exitCode, 0);
+  assert.match(first.result.stderr, new RegExp(`bb-box: job ${firstId} stdout could not be read in full; its files stay for box_job\\.`));
+  assert.ok(existsSync(join(home, JOBS_DIR, firstId, "out")));
+
+  failTail = false;
+  const secondId = newJobId();
+  const second = await world.boxes.run(THREAD, box.id, "true", {
+    job: secondId,
+    maxOutputBytes: 32 * 1024,
+    waitForEnrolment: false,
+  });
+  assert.equal(second.result.exitCode, 0);
+  assert.ok(existsSync(join(home, JOBS_DIR, firstId, "out")));
+
+  const recovered = await world.boxes.job(THREAD, box.id, firstId, { maxOutputBytes: 32 * 1024 });
+  assert.equal(recovered.job?.state, "ended");
+  if (recovered.job?.state === "ended") {
+    assert.equal(recovered.job.exitCode, 0);
+    assert.equal(recovered.job.truncated, true);
+    assert.ok(recovered.job.stdout.endsWith("END OF LOG"));
+  }
+
+  const third = await world.boxes.run(THREAD, box.id, "true", {
+    job: newJobId(),
+    maxOutputBytes: 32 * 1024,
+    waitForEnrolment: false,
+  });
+  assert.equal(third.result.exitCode, 0);
+  assert.equal(existsSync(join(home, JOBS_DIR, firstId)), false);
 });
 
 test("a desktop's clipboard commands: pbcopy and pbpaste on macOS, Get-Clipboard and Set-Clipboard as UTF-8 on Windows, in the desktop session; none on Linux (#464, #461)", () => {

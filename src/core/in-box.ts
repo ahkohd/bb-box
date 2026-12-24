@@ -206,6 +206,11 @@ function jobOutputEmitter(half: number): string {
   );
 }
 
+export function jobOutputIncomplete(id: string, stderr: string): boolean {
+  if (!JOB_ID.test(id)) throw new Error(`"${id}" is not a job ID.`);
+  return new RegExp(`bb-box: job ${id} (?:stdout|stderr|stdout and stderr) could not be read in full; its files stay for box_job\\.`).test(stderr);
+}
+
 /**
  * Runs `run` with its output and exit status in files in the job's
  * directory, then sends the kept head and tail of each file. The files stay,
@@ -214,7 +219,8 @@ function jobOutputEmitter(half: number): string {
  * `docker exec` takes it, so the job cannot tell whether bb-box got its
  * result. Where the files cannot be made, it runs `run` as it is; when the
  * status cannot be written, as on a full disk, it says the output may be cut
- * short.
+ * short; when a stream cannot be read in full, it says so on stderr and
+ * keeps the job files.
  */
 function inJob(job: JobOptions, run: string): string {
   const jobs = `"$HOME/${JOBS_DIR}"`;
@@ -230,9 +236,11 @@ function inJob(job: JobOptions, run: string): string {
     `(bb_run) >${file("out")} 2>${file("err")}; bb_status=$?; ` +
     `echo "$bb_status" >${file("status")} 2>/dev/null || bb_full=1; ` +
     jobOutputEmitter(half) +
-    `[ ! -s ${file("out")} ] || bb_emit ${file("out")} 0; ` +
-    `[ ! -s ${file("err")} ] || bb_emit ${file("err")} 0 >&2; ` +
-    `if [ -n "\${bb_full:-}" ]; then rm -rf "$bb_job"; echo "bb-box: the box's disk may be full: the command's output may be cut short." >&2; fi; ` +
+    `bb_miss=""; ` +
+    `[ ! -s ${file("out")} ] || bb_emit ${file("out")} 0 || bb_miss=stdout; ` +
+    `[ ! -s ${file("err")} ] || bb_emit ${file("err")} 0 >&2 || bb_miss="\${bb_miss:+$bb_miss and }stderr"; ` +
+    `if [ -n "\${bb_full:-}" ]; then rm -rf "$bb_job"; echo "bb-box: the box's disk may be full: the command's output may be cut short." >&2; ` +
+    `elif [ -n "$bb_miss" ]; then echo "bb-box: job ${job.id} $bb_miss could not be read in full; its files stay for box_job." >&2; fi; ` +
     `exit "$bb_status"; fi; bb_run`
   );
 }

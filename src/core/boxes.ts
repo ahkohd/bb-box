@@ -73,7 +73,7 @@ import type { GeneralConfig } from "./config.ts";
 import type { CheckId } from "./checks.ts";
 import { backendOffersKind, type ImageConfig } from "./document.ts";
 import { quote } from "../transports/process.ts";
-import { accessFileRewrite, accessGroups, accessNames, accessProject, command, envScript, jobScript, timedOutExits, type Access, type AccessProject, type Session } from "./in-box.ts";
+import { accessFileRewrite, accessGroups, accessNames, accessProject, command, envScript, jobOutputIncomplete, jobScript, timedOutExits, type Access, type AccessProject, type Session } from "./in-box.ts";
 import { generateName, isFriendlyName, isMachineName } from "./names.ts";
 import { FORK_SAFE_PROBE_MS, MARKER_WRITE_MS, forkVerdict, identityStatusScript, parseIdentityStatus, readForkSafe, readForkSeen, readsForkSafetyAtStop, writeIdentityMarker, type ForkSafety, type HeldIdentity, type StoppedForkSafety } from "./identity.ts";
 import { forksOn } from "./snapshot.ts";
@@ -5290,7 +5290,7 @@ export class Boxes {
     );
     if (jobs && job) {
       for (const id of job.forget) jobs.received.delete(id);
-      jobs.received.add(job.id);
+      if (!jobOutputIncomplete(job.id, result.stderr)) jobs.received.add(job.id);
       jobs.pruned = true;
     }
     const stopped = inBox !== undefined && timedOutExits(capabilities.os).includes(result.exitCode ?? -1) && result.durationMs >= inBox;
