@@ -1504,7 +1504,7 @@ test("boxFileSum accepts a parsed sum on exit 0 even when timedOut is set, repor
     }) as CommandTransport;
 
   await assert.rejects(
-    boxFileSum(fakeTransport({ exitCode: 0, stdout: "", stderr: "", timedOut: true }), "linux", "/tmp/a", undefined, 30_000),
+    boxFileSum(fakeTransport({ exitCode: 0, stdout: "", stderr: "", timedOut: true }), "linux", "/tmp/a", undefined, 45_000),
     /Box could not read \/tmp\/a: timed out\./,
   );
   const hash = "a".repeat(64);
@@ -1513,10 +1513,10 @@ test("boxFileSum accepts a parsed sum on exit 0 even when timedOut is set, repor
     "linux",
     "/tmp/b",
     undefined,
-    30_000,
+    45_000,
   );
   assert.deepEqual(parsedTimedOut, { sha256: hash, bytes: 10 });
   const parsedOk = await boxFileSum(fakeTransport({ exitCode: 0, stdout: `${hash} 10\n`, stderr: "", timedOut: false }), "linux", "/tmp/c");
   assert.deepEqual(parsedOk, { sha256: hash, bytes: 10 });
-  assert.deepEqual(timeouts, [30_000, 30_000, BOX_FILE_SUM_TIMEOUT_MS]);
+  assert.deepEqual(timeouts, [45_000, 45_000, BOX_FILE_SUM_TIMEOUT_MS]);
 });

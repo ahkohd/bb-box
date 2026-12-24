@@ -1349,7 +1349,7 @@ test("a box_copy under 16 MiB checks the size and SHA-256 at both ends, both way
   assert.equal(readFileSync(join(world.workspace, "back.txt"), "utf8"), content);
 });
 
-test("box_copy passes its 30 s small-file sum limit while streamed sums keep 10 min", async (t) => {
+test("box_copy passes its 45 s small-file sum limit while streamed sums keep 10 min", async (t) => {
   const { harness, world, tool } = await start({ "fake-enabled": true, "enrol-boxes": false });
   t.after(() => harness.lifecycle.dispose());
   const name = /Box (\S+) \(/.exec(text(await tool("box_acquire", {})))![1]!;
@@ -1386,7 +1386,7 @@ test("box_copy passes its 30 s small-file sum limit while streamed sums keep 10 
     return { ...found, command: wrapped };
   };
 
-  assert.equal(COPY_SMALL_SUM_TIMEOUT_MS, 30_000);
+  assert.equal(COPY_SMALL_SUM_TIMEOUT_MS, 45_000);
   assert.ok(!isError(await tool("box_copy", { box: name, direction: "from_box", from: "small.txt", to: "out.txt" })));
   assert.deepEqual(sumTimeouts, [COPY_SMALL_SUM_TIMEOUT_MS]);
 

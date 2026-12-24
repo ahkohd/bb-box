@@ -44,7 +44,7 @@ const RUN_TIMEOUT_S = 10 * 60;
  * command in the desktop session, which has no job yet, is stopped then.
  */
 export const RUN_WAIT_MS = 270_000;
-export const COPY_SMALL_SUM_TIMEOUT_MS = 30_000;
+export const COPY_SMALL_SUM_TIMEOUT_MS = 45_000;
 /** How long box_run waits, after a command lost its box, to see whether bb-box is stopping for a deploy (#415). */
 const LOST_BOX_MS = 10_000;
 const TOOL_JOIN_WAIT_MS = 2 * 60_000;
