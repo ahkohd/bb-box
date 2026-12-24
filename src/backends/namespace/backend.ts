@@ -84,7 +84,6 @@ const MEASURE_TRIED = "measure-afresh-tried";
 const MEASURE_MARGIN_MS = 5 * 60_000;
 const READY_TIMEOUT_MS = 5 * 60_000;
 const SSH_POLL_MS = 2_000;
-export const SSH_HOLD_AFTER_MARKS_MS = 2_000;
 const SSH_KEY = "ssh-key";
 const LARGEST_MACHINE = "largest-machine";
 const USAGE_GRANT = '{"resource_type":"tenant/usage","resource_id":"*","actions":["get"]}';
@@ -246,7 +245,6 @@ function macTooBig(size: MachineSize, workspaceLargest: MacShape | null): string
 export interface NamespaceBackendOptions {
   readonly fetch?: NamespaceFetch;
   readonly sshBinary?: string;
-  readonly holdAfterMarksMs?: number;
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly readyTimeoutMs?: number;
@@ -326,16 +324,16 @@ export class NamespaceBackend implements Backend {
       label: this.label,
       now: this.#now,
       publicKey: async () => (await this.#keys()).publicKey,
-      answers: (instance, signal) => this.#answers(instance, this.#now() + (options.readyTimeoutMs ?? READY_TIMEOUT_MS), signal, true),
+      answers: (instance, signal) => this.#answers(instance, this.#now() + (options.readyTimeoutMs ?? READY_TIMEOUT_MS), signal),
       run: async (instance, script, stdin, timeoutMs, signal) => new SshTransport((await this.#keys()).ssh, this.#access(instance), "linux").run(script, { stdin, timeoutMs, signal, maxOutputBytes: 1024 * 1024 }),
       bbUrl: () => context.bbUrl?.() ?? null,
       joinTailnet: async (instance, name, signal) => {
         const tailnet = context.tailnet?.() ?? null;
         if (!tailnet) return null;
         await this.#joinAs(instance, name, tailnet, true, signal);
-        return () => this.#leaveTailnetAs(instance, name, true);
+        return () => this.#leaveTailnetAs(instance, name);
       },
-      leaveTailnet: (instance, name) => this.#leaveTailnetAs(instance, name, true),
+      leaveTailnet: (instance, name) => this.#leaveTailnetAs(instance, name),
       sleep: this.#sleep,
       bbApp: async (signal) => (context.bbUrl?.() ? ((await context.images?.bbApp(signal).catch(() => null)) ?? null) : null),
       log: (line) => context.log?.(line),
@@ -405,7 +403,7 @@ export class NamespaceBackend implements Backend {
         }),
       destroy: (instance, why, signal) => this.#api.destroy(instance, why, signal),
       extend: async (instance, aheadMs, signal) => void (await this.#api.extend(instance, aheadMs, signal)),
-      answers: (instance, deadline, signal) => this.#answers(instance, deadline, signal, false),
+      answers: (instance, deadline, signal) => this.#answers(instance, deadline, signal),
       command: async (instance) => new SshTransport((await this.#keys()).ssh, this.#access(instance), "macos"),
       measure: (instance, signal) => this.#probes.measure(instance, signal),
       joinTailnet: async (instance, signal) => {
@@ -648,7 +646,7 @@ export class NamespaceBackend implements Backend {
       await hooks.starting();
       const ready = await step("ready", () => this.#api.wait(made!.id, signal));
       if (ready.status !== "running") throw new Error(`Namespace's machine ${ready.id} is ${ready.status}, not running.`);
-      await step("ssh", () => this.#answers(ready.id, this.#now() + (this.#options.readyTimeoutMs ?? READY_TIMEOUT_MS), signal, linux !== null));
+      await step("ssh", () => this.#answers(ready.id, this.#now() + (this.#options.readyTimeoutMs ?? READY_TIMEOUT_MS), signal));
       if (!linux) await step("grants", () => this.#readyGrants(ready.id, signal));
       if (kind === "macos-desktop") {
         await step("desktop", () => this.#prepareDesktop(ready.id, signal));
@@ -699,7 +697,7 @@ export class NamespaceBackend implements Backend {
   }
 
   async #destroyMachine(instance: Instance, signal?: AbortSignal): Promise<void> {
-    if (instance.status === "running" && this.#context.tailnet?.()) await this.#leave(instance.id, signal, isLinuxKind(instance.labels[LABELS.kind] ?? ""));
+    if (instance.status === "running" && this.#context.tailnet?.()) await this.#leave(instance.id, signal);
     await this.#api.destroy(instance.id, RELEASED_WHY, signal);
     await this.#linux.forget(instance.id);
     await this.#forget(instance.id);
@@ -1132,9 +1130,9 @@ export class NamespaceBackend implements Backend {
     return described && this.#owner.owns(described.labels) ? described : null;
   }
 
-  async #answers(instance: string, deadline: number, signal?: AbortSignal, linux = false): Promise<void> {
+  async #answers(instance: string, deadline: number, signal?: AbortSignal): Promise<void> {
     const { ssh } = await this.#keys();
-    const command = new SshTransport(ssh, this.#access(instance), linux ? "linux" : "macos");
+    const command = new SshTransport(ssh, this.#access(instance), "macos");
     let last = "";
     while (this.#now() < deadline) {
       signal?.throwIfAborted();
@@ -1168,17 +1166,17 @@ export class NamespaceBackend implements Backend {
     });
   }
 
-  async #leaveTailnetAs(instance: string, name: string, linux = false): Promise<void> {
+  async #leaveTailnetAs(instance: string, name: string): Promise<void> {
     const tailnet = this.#context.tailnet?.() ?? null;
-    await this.#leave(instance, undefined, linux);
+    await this.#leave(instance);
     if (!tailnet) return;
     const hostname = this.#tailnetHostname(name);
     for (const device of await tailnet.devices().catch(() => [])) if (device.hostname === hostname) await tailnet.removeDevice(device.id).catch(() => undefined);
   }
 
-  async #leave(instance: string, signal?: AbortSignal, linux = false): Promise<void> {
+  async #leave(instance: string, signal?: AbortSignal): Promise<void> {
     const { ssh } = await this.#keys();
-    await leaveGuestTailnet(new SshTransport(ssh, this.#access(instance), linux ? "linux" : "macos"), signal);
+    await leaveGuestTailnet(new SshTransport(ssh, this.#access(instance), "macos"), signal);
   }
 
   async #removeStaleDevices(held: readonly Instance[], signal?: AbortSignal): Promise<void> {
@@ -1352,18 +1350,7 @@ export class NamespaceBackend implements Backend {
         const stored = await storedKeyPair(this.#context.storage, SSH_KEY);
         const keyPath = await this.#keyFile.path(stored.privateKey);
         const shareDir = await this.#keyFile.shareDir();
-        const holdAfterMarksMs = this.#options.holdAfterMarksMs ?? SSH_HOLD_AFTER_MARKS_MS;
-        return {
-          ssh: new Ssh({
-            keyPath,
-            binary: this.#options.sshBinary,
-            shareDir,
-            ...(holdAfterMarksMs > 0
-              ? { holdAfterMarksMs: (_access, os) => (os === "macos" ? holdAfterMarksMs : undefined) }
-              : {}),
-          }),
-          publicKey: stored.publicKey,
-        };
+        return { ssh: new Ssh({ keyPath, binary: this.#options.sshBinary, shareDir }), publicKey: stored.publicKey };
       })();
       this.#ssh = pending;
       pending.catch(() => {

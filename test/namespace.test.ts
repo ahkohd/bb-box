@@ -5,8 +5,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { KEEP_AHEAD_MS, LABELS, MAC_CUA, MEASURE_AGAIN_AFTER_MS, MEASURE_LIFE_MS, MEASURE_ROLE, MACOS_SHAPES, NamespaceBackend, SSH_HOLD_AFTER_MARKS_MS, macDiskGiB, macShapeFor } from "../src/backends/namespace/backend.ts";
-import { ProxmoxLxcBackend } from "../src/backends/proxmox-lxc/backend.ts";
+import { KEEP_AHEAD_MS, LABELS, MAC_CUA, MEASURE_AGAIN_AFTER_MS, MEASURE_LIFE_MS, MEASURE_ROLE, MACOS_SHAPES, NamespaceBackend, macDiskGiB, macShapeFor } from "../src/backends/namespace/backend.ts";
 import { MACHINES_KEPT_PER_CHIP, NamespaceMacReports } from "../src/backends/namespace/mac-reports.ts";
 import { GRANT_REPORTS_KEPT, NamespaceGrantReports, grantCheck } from "../src/backends/namespace/grant-reports.ts";
 import { NS_HOST_KEY } from "../src/backends/namespace/ios-hosts.ts";
@@ -16,7 +15,7 @@ import { Tailnet } from "../src/core/tailnet.ts";
 import { PROBE_FINISHED, PROBE_VERSION, deviceRoom, parseMacProbe, reportKey, type MacReport } from "../src/core/mac-capabilities.ts";
 import { BackendError, type AcquireHooks, type BoxIdentity, type Guest } from "../src/backends/types.ts";
 import { FAKE_NAMESPACE_TOKEN, FakeNamespace, type FakeInstance } from "./fake-namespace.ts";
-import { FAKE_MAC_HELPER, FAKE_SSH_BINARY, MemoryStorage, disposedOnceTheFileEnds, fakeSsh, lxcConfig, testContext } from "./helpers.ts";
+import { FAKE_MAC_HELPER, FAKE_SSH_BINARY, MemoryStorage, disposedOnceTheFileEnds, fakeSsh, testContext } from "./helpers.ts";
 
 const disposed = disposedOnceTheFileEnds();
 const CONFIG: NamespaceConfig = { token: FAKE_NAMESPACE_TOKEN, region: "us", macosVersion: "26.x", machines: 2, longestLifeHours: 4, largestMachine: null };
@@ -885,109 +884,5 @@ test("a machine made for one of the user's machines held by a thread carries tha
   await backend.acquire(box("b2"), null, hooks().hooks, new AbortController().signal);
   const held = await backend.held();
   assert.deepEqual(["b1", "b2"].map((id) => held.find((one) => one.data?.box === id)?.owner?.usersMachine), [true, false]);
-});
-
-test("Namespace holds POSIX commands open after their end marks, while other SSH backends leave their command lines unchanged", async () => {
-  assert.equal(SSH_HOLD_AFTER_MARKS_MS, 2_000);
-  const ssh = fakeSsh();
-  const fake = new FakeNamespace({ lifeCapMs: 4 * 3600_000, maxCores: 64 });
-  const context = testContext(new MemoryStorage(), "inst1", { id: "namespace" });
-  const backend = disposed(
-    new NamespaceBackend(CONFIG, context, {
-      fetch: fake.fetch,
-      sshBinary: FAKE_SSH_BINARY,
-      macHelper: FAKE_MAC_HELPER,
-      sleep: async () => {},
-      readyTimeoutMs: 20_000,
-      cuaScript: ":",
-    }),
-  );
-  const guest = await backend.acquire(box("b1"), null, hooks().hooks, new AbortController().signal);
-  const transports = await backend.transports(guest, "macos");
-  assert.ok(transports.command);
-  const before = ssh.log().length;
-  const ran = await transports.command.run("printf ns-hold-run");
-  assert.equal(ran.exitCode, 0);
-  const streamed = await transports.command.stream("printf ns-hold-stream", { onOutput: () => {} });
-  assert.equal(streamed.exitCode, 0);
-  const target = join(ssh.home("ssh.us.namespace.so"), "sample.txt");
-  await transports.command.writeFile(target, Buffer.from("payload"));
-  const read = await transports.command.readFile(target, { maxBytes: 1024 });
-  assert.equal(Buffer.from(read).toString("utf8"), "payload");
-  const namespaceCommands = ssh.log().slice(before).filter((entry) => !entry.control);
-  assert.ok(namespaceCommands.some((entry) => entry.command.includes("ns-hold-run")));
-  assert.ok(namespaceCommands.some((entry) => entry.command.includes("ns-hold-stream")));
-  assert.ok(namespaceCommands.some((entry) => entry.command.includes("cat >") && entry.command.includes("sample.txt")));
-  assert.ok(namespaceCommands.some((entry) => entry.command.includes("cat --") && entry.command.includes("sample.txt")));
-  for (const entry of namespaceCommands) {
-    assert.match(entry.command, /; sleep 2; exit "\$bb_box_status"/);
-  }
-
-  const lxc = disposed(
-    new ProxmoxLxcBackend(lxcConfig(), testContext(new MemoryStorage(), "inst1", { id: "proxmox-lxc" }), {
-      sshBinary: FAKE_SSH_BINARY,
-      sleep: async () => {},
-      readyTimeoutMs: 20_000,
-    }),
-  );
-  const lxcTransports = await lxc.transports(
-    {
-      ref: "9900",
-      host: "pve1",
-      address: "192.0.2.100",
-      size: { cores: 2, memoryMiB: 4096, diskGiB: 16 },
-      data: { vmid: 9900, address: "192.0.2.100" },
-    },
-    "linux",
-  );
-  assert.ok(lxcTransports.command);
-  const beforeLxc = ssh.log().length;
-  const lxcRan = await lxcTransports.command.run("printf hello");
-  assert.equal(lxcRan.exitCode, 0);
-  const lxcCommands = ssh.log().slice(beforeLxc).filter((entry) => !entry.control);
-  assert.equal(lxcCommands.length, 1);
-  assert.match(lxcCommands[0]!.command, /; exit "\$bb_box_status"/);
-  assert.doesNotMatch(lxcCommands[0]!.command, /; sleep [0-9.]+; exit "\$bb_box_status"/);
-
-  const customBackend = disposed(
-    new NamespaceBackend(CONFIG, testContext(new MemoryStorage(), "inst1", { id: "namespace" }), {
-      fetch: fake.fetch,
-      sshBinary: FAKE_SSH_BINARY,
-      macHelper: FAKE_MAC_HELPER,
-      holdAfterMarksMs: 300,
-      sleep: async () => {},
-      readyTimeoutMs: 20_000,
-      cuaScript: ":",
-    }),
-  );
-  const customGuest = await customBackend.acquire(box("b2"), null, hooks().hooks, new AbortController().signal);
-  const customTransports = await customBackend.transports(customGuest, "macos");
-  assert.ok(customTransports.command);
-  const beforeCustom = ssh.log().length;
-  const customRan = await customTransports.command.run("printf custom-hold");
-  assert.equal(customRan.exitCode, 0);
-  const customCommands = ssh.log().slice(beforeCustom).filter((entry) => !entry.control && entry.command.includes("custom-hold"));
-  assert.equal(customCommands.length, 1);
-  assert.match(customCommands[0]!.command, /; sleep 0\.3; exit "\$bb_box_status"/);
-
-  const linuxSsh = fakeSsh();
-  const linuxStorage = new MemoryStorage();
-  const linuxBackend = disposed(
-    new NamespaceBackend(CONFIG, testContext(linuxStorage, "inst1", { id: "namespace" }), {
-      fetch: fake.fetch,
-      sshBinary: FAKE_SSH_BINARY,
-      macHelper: FAKE_MAC_HELPER,
-      sleep: async () => {},
-      readyTimeoutMs: 20_000,
-      linuxImageScript: () => "echo nscr.io/ws1/bbbox/linux:test-tag",
-      setupArchive: async () => Buffer.from("tar"),
-    }),
-  );
-  await linuxBackend.linuxImages.forBox("linux", new AbortController().signal);
-  const linuxCommands = linuxSsh.log().filter((entry) => !entry.control);
-  assert.ok(linuxCommands.length > 0);
-  for (const entry of linuxCommands) {
-    assert.doesNotMatch(entry.command, /; sleep [0-9.]+; exit "\$bb_box_status"/);
-  }
 });
 
