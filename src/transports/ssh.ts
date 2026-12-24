@@ -14,10 +14,10 @@
 // shortly before then, and never puts more than 8 commands on it at once;
 // sshd allows 10 sessions per connection. A command waits for it to open no
 // longer than the command's own timeout, or until it is aborted, and then
-// dials alone. A command that exits with 255, SSH's own failure, or times
-// out stops new commands using the connection it went through, and so does
-// a connection whose socket has gone, as ssh removes it when the connection
-// ends, for example as the box restarts. A probe always dials afresh, so it
+// dials alone. A command that exits with 255, times out, or loses a read
+// stops new commands using its connection, and so does a connection whose
+// socket has gone, as ssh removes it when the connection ends, for example
+// as the box restarts. A probe always dials afresh, so it
 // says whether the box answers; the ready check opens the shared connection
 // instead, for the commands that follow.
 
@@ -29,7 +29,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeTempFolder, shortTempBase } from "../core/temp-folders.ts";
-import { CommandLine, PROBE, failure, quote } from "./process.ts";
+import { CommandLine, PROBE, failure, quote, type CommandFailure } from "./process.ts";
 import { COMMAND_LIMIT, powershellCommand, readFileScript, readFileSummedScript, scriptText, splitSummedRead, stageCommand, stagedCommand, stagedName, writeFileScript, writeFileSummedScript } from "./powershell.ts";
 import { openRoute } from "./route.ts";
 import { openTerminal } from "./terminal.ts";
@@ -183,6 +183,7 @@ export interface SshOptions {
   readonly shareIdleMs?: number;
   /** After a command's connection is lost, how long the box has to answer again before it counts as unreachable. */
   readonly lostWaitMs?: number;
+  readonly readStallMs?: number;
   readonly loginBackoff?: LoginBackoff;
   readonly countAnyLoginFailure?: boolean;
   readonly onConnected?: (access: SshAccess) => void;
@@ -225,10 +226,22 @@ interface Lease {
 }
 
 export class SshError extends Error {
-  constructor(message: string) {
+  readonly failure?: CommandFailure;
+
+  constructor(message: string, failure?: CommandFailure) {
     super(message);
     this.name = "SshError";
+    if (failure) this.failure = failure;
   }
+}
+
+function retiresShared(error: unknown): boolean {
+  if (!(error instanceof SshError)) return false;
+  if (error.failure) {
+    const { kind, exitCode, stalled } = error.failure;
+    return kind === "timed_out" || kind === "stalled" || kind === "incomplete" || stalled === true || exitCode === 255;
+  }
+  return /: (exit 255\b|timed out\.)/.test(error.message);
 }
 
 /**
@@ -562,7 +575,7 @@ export class Ssh {
       return result;
     } catch (error) {
       if (!lease) this.#recordDirectError(access, error);
-      lease?.done(error instanceof SshError && /: (exit 255\b|timed out\.)/.test(error.message));
+      lease?.done(retiresShared(error));
       throw error;
     }
   }
@@ -628,7 +641,7 @@ export class Ssh {
   #line(access: SshAccess, os: GuestOs = "linux", share: readonly string[] = [], onMarked?: () => void): CommandLine {
     return new CommandLine({
       argv: (script) => [this.binary, ...this.args(access, script, share)],
-      error: (message) => new SshError(message),
+      error: (message, detail) => new SshError(message, detail),
       posix: os !== "windows",
       ...(onMarked ? { onMarked } : {}),
     });
@@ -738,7 +751,11 @@ export class Ssh {
       access,
       options,
       async (share, direct) => {
-        const bytes = await this.#line(access, os, share).readFile(path, { ...options, script });
+        const bytes = await this.#line(access, os, share).readFile(path, {
+          ...options,
+          ...(this.#options.readStallMs !== undefined ? { stallMs: this.#options.readStallMs } : {}),
+          script,
+        });
         if (direct) this.#recordDirectResult(access, 0, "");
         return bytes;
       },
@@ -759,11 +776,39 @@ export class Ssh {
   async readFileSummed(access: SshAccess, path: string, options: { maxBytes: number; timeoutMs?: number; signal?: AbortSignal }, os?: GuestOs): Promise<{ readonly data: Uint8Array; readonly sum: FileSize } | null> {
     if (os !== "windows") return null;
     const script = await this.#fileScript(access, readFileSummedScript(path), `read ${path}`, options);
-    const output = await this.#leased(access, options, (share) => this.#line(access, os, share).readFile(path, { ...options, maxBytes: options.maxBytes + SUM_TAIL_BYTES, script }), () => false);
-    const read = splitSummedRead(output);
-    if (!read) throw new SshError(`Could not read ${path}: the box gave no size and SHA-256 after it.`);
-    if (read.data.length > options.maxBytes) throw new SshError(`${path} is larger than ${options.maxBytes} bytes.`);
-    return read;
+    return this.#leased(
+      access,
+      options,
+      async (share) => {
+        const output = await this.#line(access, os, share).readFile(path, {
+          ...options,
+          ...(this.#options.readStallMs !== undefined ? { stallMs: this.#options.readStallMs } : {}),
+          maxBytes: options.maxBytes + SUM_TAIL_BYTES,
+          script,
+        });
+        const read = splitSummedRead(output);
+        if (!read) {
+          throw new SshError(`Could not read ${path}: the box gave no size and SHA-256 after it.`, {
+            kind: "incomplete",
+            exitCode: 0,
+            bytes: output.length,
+            stderr: "",
+            remoteRan: true,
+          });
+        }
+        if (read.data.length > options.maxBytes) {
+          throw new SshError(`${path} is larger than ${options.maxBytes} bytes.`, {
+            kind: "too_large",
+            exitCode: 0,
+            bytes: read.data.length,
+            stderr: "",
+            remoteRan: true,
+          });
+        }
+        return read;
+      },
+      () => false,
+    );
   }
 
   /** The command for a Windows file copy's script, whose stdin or stdout is the file's bytes. */
@@ -999,7 +1044,7 @@ export class SshTransport implements CommandTransport {
     try {
       return await this.#ssh().readFile(access, path, options, this.#os);
     } catch (error) {
-      if (error instanceof SshError && !/larger than/.test(error.message) && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
+      if (error instanceof SshError && error.failure?.kind !== "too_large" && !/larger than/.test(error.message) && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
       throw error;
     }
   }
@@ -1019,7 +1064,7 @@ export class SshTransport implements CommandTransport {
     try {
       return await this.#ssh().readFileSummed(access, path, options, this.#os);
     } catch (error) {
-      if (error instanceof SshError && !/larger than/.test(error.message) && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
+      if (error instanceof SshError && error.failure?.kind !== "too_large" && !/larger than/.test(error.message) && !(await this.#answersAgain(options.signal))) throw this.#unreachable();
       throw error;
     }
   }
