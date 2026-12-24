@@ -948,5 +948,46 @@ test("Namespace holds POSIX commands open after their end marks, while other SSH
   assert.equal(lxcCommands.length, 1);
   assert.match(lxcCommands[0]!.command, /; exit "\$bb_box_status"/);
   assert.doesNotMatch(lxcCommands[0]!.command, /; sleep [0-9.]+; exit "\$bb_box_status"/);
+
+  const customBackend = disposed(
+    new NamespaceBackend(CONFIG, testContext(new MemoryStorage(), "inst1", { id: "namespace" }), {
+      fetch: fake.fetch,
+      sshBinary: FAKE_SSH_BINARY,
+      macHelper: FAKE_MAC_HELPER,
+      holdAfterMarksMs: 300,
+      sleep: async () => {},
+      readyTimeoutMs: 20_000,
+      cuaScript: ":",
+    }),
+  );
+  const customGuest = await customBackend.acquire(box("b2"), null, hooks().hooks, new AbortController().signal);
+  const customTransports = await customBackend.transports(customGuest, "macos");
+  assert.ok(customTransports.command);
+  const beforeCustom = ssh.log().length;
+  const customRan = await customTransports.command.run("printf custom-hold");
+  assert.equal(customRan.exitCode, 0);
+  const customCommands = ssh.log().slice(beforeCustom).filter((entry) => !entry.control && entry.command.includes("custom-hold"));
+  assert.equal(customCommands.length, 1);
+  assert.match(customCommands[0]!.command, /; sleep 0\.3; exit "\$bb_box_status"/);
+
+  const linuxStorage = new MemoryStorage();
+  const linuxBackend = disposed(
+    new NamespaceBackend(CONFIG, testContext(linuxStorage, "inst1", { id: "namespace" }), {
+      fetch: fake.fetch,
+      sshBinary: FAKE_SSH_BINARY,
+      macHelper: FAKE_MAC_HELPER,
+      sleep: async () => {},
+      readyTimeoutMs: 20_000,
+      linuxImageScript: () => "echo nscr.io/ws1/bbbox/linux:test-tag",
+      setupArchive: async () => Buffer.from("tar"),
+    }),
+  );
+  const beforeLinux = ssh.log().length;
+  await linuxBackend.linuxImages.forBox("linux", new AbortController().signal);
+  const linuxCommands = ssh.log().slice(beforeLinux).filter((entry) => !entry.control);
+  assert.ok(linuxCommands.length > 0);
+  for (const entry of linuxCommands) {
+    assert.doesNotMatch(entry.command, /; sleep [0-9.]+; exit "\$bb_box_status"/);
+  }
 });
 

@@ -1328,10 +1328,13 @@ API client in `api.ts`, settings in `config.ts`, the backend in
   thread, name and kind, a unique tag from the install and box, so a
   create tried again finds the first, and a deadline an hour away.
 - Commands run over SSH through Namespace's gateway, with bb-box's own
-  key, as `runner`, an administrator. Its SSH transport holds each POSIX
-  command's remote shell open for 2 s after writing the end marks, so
-  output still on its way appears able to finish arriving before the shell
-  exits; bb-box still returns once the marks are in. A `macos-desktop` box is made ready
+  key, as `runner`, an administrator. For Macs, its SSH transport holds
+  each POSIX command's remote shell open for 2 s after writing the end
+  marks, so output still on its way seems able to finish arriving before
+  the shell exits; bb-box still returns once the marks are in, and keeps
+  that shared-connection slot counted until the hold ends. Namespace's
+  Linux boxes run commands through `docker exec` over `DockerTransport`,
+  and their host-level SSH commands keep no hold. A `macos-desktop` box is made ready
   as it starts: `bb-box-stream` is built with the Mac's Xcode; Screen
   Recording, Accessibility and event posting are granted in the system TCC
   database, as SIP is off; the screen-capture notice is put off; the

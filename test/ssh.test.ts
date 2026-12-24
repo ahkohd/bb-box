@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { command } from "../src/core/in-box.ts";
+import { command, jobScript, newJobId } from "../src/core/in-box.ts";
 import { DockerCli } from "../src/backends/docker/cli.ts";
 import { DockerTransport } from "../src/backends/docker/transport.ts";
 import { boxFileSum, BOX_FILE_SUM_TIMEOUT_MS } from "../src/core/copy.ts";
@@ -2054,4 +2054,151 @@ process.exit(result.status ?? 1);
   const dockerLogged = readFileSync(logFile, "utf8");
   assert.match(dockerLogged, /; exit "\$bb_box_status"/);
   assert.doesNotMatch(dockerLogged, /; sleep [0-9.]+; exit "\$bb_box_status"/);
+});
+
+test("holdAfterMarksMs leaves nothing behind past the hold, bounds rapid shared-connection sessions to 8, and preserves macOS timeouts, cancellations, jobs and background processes", async () => {
+  const dir = tempDir("hold-after-marks-lifecycle");
+  const home = join(dir, "home");
+  mkdirSync(home);
+  const env = { ...process.env, HOME: home };
+
+  const pidFile = join(dir, "remote.pid");
+  const detachedHelper = join(dir, "detached-remote.cjs");
+  writeFileSync(
+    detachedHelper,
+    `const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const child = spawn("sh", ["-c", process.argv[2]], { stdio: ["pipe", "pipe", "pipe"], detached: true });
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+child.stdout.pipe(process.stdout);
+child.stderr.pipe(process.stderr);
+process.stdin.pipe(child.stdin);
+child.on("exit", (code) => process.exit(code ?? 1));
+process.on("SIGTERM", () => process.exit(0));
+`,
+  );
+  const shortHoldMs = 400;
+  const shortLine = new CommandLine({
+    argv: (script) => [process.execPath, detachedHelper, script],
+    env,
+    holdAfterMarksMs: shortHoldMs,
+  });
+  const shortStart = Date.now();
+  const shortRan = await shortLine.run("printf done");
+  assert.equal(shortRan.exitCode, 0);
+  assert.equal(shortRan.stdout, "done");
+  assert.ok(Date.now() - shortStart < shortHoldMs);
+  const remotePid = Number(readFileSync(pidFile, "utf8").trim());
+  assert.ok(Number.isInteger(remotePid) && remotePid > 0);
+  const pidAlive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  assert.equal(pidAlive(remotePid), true);
+  const exitedAt = await new Promise<number>((resolve) => {
+    const checkDeadline = Date.now() + 1_500;
+    const tick = () => {
+      if (!pidAlive(remotePid) || Date.now() >= checkDeadline) return resolve(Date.now());
+      setTimeout(tick, 20);
+    };
+    tick();
+  });
+  assert.equal(pidAlive(remotePid), false);
+  assert.ok(exitedAt - shortStart >= shortHoldMs - 40);
+  assert.ok(exitedAt - shortStart < shortHoldMs + 1_000);
+
+  const shareDir = join(dir, "share");
+  mkdirSync(shareDir);
+  const rapidFake = fakeSsh({ share: true });
+  const rapidSsh = new Ssh({ keyPath: "/k", binary: FAKE_SSH_BINARY, shareDir, holdAfterMarksMs: 1_500 });
+  const rapidTarget = at("192.0.2.73");
+  const beforeRapid = rapidFake.log().length;
+  for (let i = 0; i < 12; i++) {
+    const res = await rapidSsh.run(rapidTarget, `printf 'c${i}'`);
+    assert.equal(res.exitCode, 0);
+  }
+  const rapidBurst = rapidFake.log().slice(beforeRapid).filter((entry) => !entry.control);
+  assert.equal(rapidBurst.length, 12);
+  const burstShared = rapidBurst.filter((entry) => entry.args.some((arg) => arg.startsWith("ControlPath=")));
+  const burstDirect = rapidBurst.filter((entry) => !entry.args.some((arg) => arg.startsWith("ControlPath=")));
+  assert.equal(burstShared.length, 8);
+  assert.equal(burstDirect.length, 4);
+  await new Promise((resolve) => setTimeout(resolve, 1_700));
+  const afterHoldIndex = rapidFake.log().length;
+  const afterHold = await rapidSsh.run(rapidTarget, "printf reused");
+  assert.equal(afterHold.exitCode, 0);
+  const afterEntries = rapidFake.log().slice(afterHoldIndex).filter((entry) => !entry.control);
+  assert.equal(afterEntries.length, 1);
+  assert.equal(afterEntries[0]!.args.some((arg) => arg.startsWith("ControlPath=")), true);
+  await rapidSsh.dispose();
+
+  const holdLine = new CommandLine({ argv: (script) => ["sh", "-c", script], env, holdAfterMarksMs: 3_000 });
+
+  const macTimeoutStart = Date.now();
+  const macTimed = await holdLine.run(command("macos", "sleep 30", { timeoutMs: 1_000 }), { timeoutMs: 11_000 });
+  assert.equal(macTimed.exitCode, 124);
+  assert.equal(macTimed.timedOut, false);
+  assert.ok(macTimed.durationMs >= 900);
+  assert.ok(Date.now() - macTimeoutStart < 3_000);
+
+  const cancelController = new AbortController();
+  setTimeout(() => cancelController.abort(new Error("cancelled by test")), 60);
+  const cancelStart = Date.now();
+  await assert.rejects(holdLine.run("sleep 30", { signal: cancelController.signal }), /cancelled by test/);
+  assert.ok(Date.now() - cancelStart < 1_000);
+
+  const jobId = newJobId();
+  const jobStart = Date.now();
+  const jobRan = await holdLine.run(command("linux", "printf 'job-ok\\n'; exit 9", { job: { id: jobId, forget: [], prune: false } }));
+  assert.equal(jobRan.exitCode, 9);
+  assert.equal(jobRan.stdout, "job-ok\n");
+  assert.ok(Date.now() - jobStart < 1_500);
+  const jobReadStart = Date.now();
+  const jobRead = await holdLine.run(jobScript(jobId, 4096, "linux"));
+  assert.equal(jobRead.exitCode, 0);
+  assert.equal(jobRead.stdout, "9\njob-ok\n");
+  assert.ok(Date.now() - jobReadStart < 1_500);
+
+  const detachedJobId = newJobId();
+  const detachController = new AbortController();
+  setTimeout(() => detachController.abort(new Error("detached")), 60);
+  await assert.rejects(
+    holdLine.run(
+      command("linux", "sleep 0.25; printf 'after-detach\\n'; exit 5", { job: { id: detachedJobId, forget: [], prune: false } }),
+      { signal: detachController.signal },
+    ),
+    /detached/,
+  );
+  let detachedDone = null as { exitCode: number | null; stdout: string } | null;
+  const detachDeadline = Date.now() + 2_000;
+  while (Date.now() < detachDeadline) {
+    const polled = await holdLine.run(jobScript(detachedJobId, 4096, "linux"));
+    if (polled.exitCode === 0) {
+      detachedDone = polled;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  assert.ok(detachedDone);
+  assert.equal(detachedDone.stdout, "5\nafter-detach\n");
+
+  const bgPidFile = join(dir, "bg.pid");
+  const bgStart = Date.now();
+  const bgRan = await holdLine.run(`(sleep 5) & echo $! > ${quote(bgPidFile)}; printf 'foreground\\n'`);
+  assert.equal(bgRan.exitCode, 0);
+  assert.equal(bgRan.stdout, "foreground\n");
+  assert.ok(Date.now() - bgStart < 1_500);
+  const bgPid = Number(readFileSync(bgPidFile, "utf8").trim());
+  assert.ok(Number.isInteger(bgPid) && bgPid > 0);
+  try {
+    assert.equal(pidAlive(bgPid), true);
+  } finally {
+    try {
+      process.kill(bgPid, "SIGKILL");
+    } catch {}
+  }
 });

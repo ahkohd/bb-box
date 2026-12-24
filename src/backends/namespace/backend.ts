@@ -246,6 +246,7 @@ function macTooBig(size: MachineSize, workspaceLargest: MacShape | null): string
 export interface NamespaceBackendOptions {
   readonly fetch?: NamespaceFetch;
   readonly sshBinary?: string;
+  readonly holdAfterMarksMs?: number;
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly readyTimeoutMs?: number;
@@ -303,7 +304,7 @@ export class NamespaceBackend implements Backend {
   #macHelper: MacVmHelper | null = null;
   #measuringAfresh: { readonly until: number; readonly done: Promise<void> } | null = null;
   readonly slots: NamespaceHosts;
-  #ssh: Promise<{ ssh: Ssh; publicKey: string }> | null = null;
+  #ssh: Promise<{ ssh: Ssh; macSsh: Ssh; publicKey: string }> | null = null;
   readonly linuxImages: LinuxImages;
   readonly #linux: NamespaceLinux;
 
@@ -325,16 +326,16 @@ export class NamespaceBackend implements Backend {
       label: this.label,
       now: this.#now,
       publicKey: async () => (await this.#keys()).publicKey,
-      answers: (instance, signal) => this.#answers(instance, this.#now() + (options.readyTimeoutMs ?? READY_TIMEOUT_MS), signal),
+      answers: (instance, signal) => this.#answers(instance, this.#now() + (options.readyTimeoutMs ?? READY_TIMEOUT_MS), signal, true),
       run: async (instance, script, stdin, timeoutMs, signal) => new SshTransport((await this.#keys()).ssh, this.#access(instance), "linux").run(script, { stdin, timeoutMs, signal, maxOutputBytes: 1024 * 1024 }),
       bbUrl: () => context.bbUrl?.() ?? null,
       joinTailnet: async (instance, name, signal) => {
         const tailnet = context.tailnet?.() ?? null;
         if (!tailnet) return null;
         await this.#joinAs(instance, name, tailnet, true, signal);
-        return () => this.#leaveTailnetAs(instance, name);
+        return () => this.#leaveTailnetAs(instance, name, true);
       },
-      leaveTailnet: (instance, name) => this.#leaveTailnetAs(instance, name),
+      leaveTailnet: (instance, name) => this.#leaveTailnetAs(instance, name, true),
       sleep: this.#sleep,
       bbApp: async (signal) => (context.bbUrl?.() ? ((await context.images?.bbApp(signal).catch(() => null)) ?? null) : null),
       log: (line) => context.log?.(line),
@@ -345,7 +346,7 @@ export class NamespaceBackend implements Backend {
     this.#grantReports = new NamespaceGrantReports(context.storage, (operation, error) => context.logError(operation, error));
     this.#probes = new MacProbeCache({
       run: async (instance, script, signal) => {
-        const result = await new SshTransport((await this.#keys()).ssh, this.#access(instance), "macos").run(script, { timeoutMs: PROBE_TIMEOUT_MS, signal, maxOutputBytes: 64 * 1024 });
+        const result = await new SshTransport((await this.#keys()).macSsh, this.#access(instance), "macos").run(script, { timeoutMs: PROBE_TIMEOUT_MS, signal, maxOutputBytes: 64 * 1024 });
         if (result.exitCode !== 0 && !result.stdout.trim()) throw new Error(`Namespace's Mac ${instance} did not answer ${PRODUCT}'s probe: ${result.stderr.trim() || `exit code ${result.exitCode}`}`);
         return result.stdout;
       },
@@ -404,8 +405,8 @@ export class NamespaceBackend implements Backend {
         }),
       destroy: (instance, why, signal) => this.#api.destroy(instance, why, signal),
       extend: async (instance, aheadMs, signal) => void (await this.#api.extend(instance, aheadMs, signal)),
-      answers: (instance, deadline, signal) => this.#answers(instance, deadline, signal),
-      command: async (instance) => new SshTransport((await this.#keys()).ssh, this.#access(instance), "macos"),
+      answers: (instance, deadline, signal) => this.#answers(instance, deadline, signal, false),
+      command: async (instance) => new SshTransport((await this.#keys()).macSsh, this.#access(instance), "macos"),
       measure: (instance, signal) => this.#probes.measure(instance, signal),
       joinTailnet: async (instance, signal) => {
         const tailnet = this.#context.tailnet?.() ?? null;
@@ -647,7 +648,7 @@ export class NamespaceBackend implements Backend {
       await hooks.starting();
       const ready = await step("ready", () => this.#api.wait(made!.id, signal));
       if (ready.status !== "running") throw new Error(`Namespace's machine ${ready.id} is ${ready.status}, not running.`);
-      await step("ssh", () => this.#answers(ready.id, this.#now() + (this.#options.readyTimeoutMs ?? READY_TIMEOUT_MS), signal));
+      await step("ssh", () => this.#answers(ready.id, this.#now() + (this.#options.readyTimeoutMs ?? READY_TIMEOUT_MS), signal, linux !== null));
       if (!linux) await step("grants", () => this.#readyGrants(ready.id, signal));
       if (kind === "macos-desktop") {
         await step("desktop", () => this.#prepareDesktop(ready.id, signal));
@@ -698,7 +699,7 @@ export class NamespaceBackend implements Backend {
   }
 
   async #destroyMachine(instance: Instance, signal?: AbortSignal): Promise<void> {
-    if (instance.status === "running" && this.#context.tailnet?.()) await this.#leave(instance.id, signal);
+    if (instance.status === "running" && this.#context.tailnet?.()) await this.#leave(instance.id, signal, isLinuxKind(instance.labels[LABELS.kind] ?? ""));
     await this.#api.destroy(instance.id, RELEASED_WHY, signal);
     await this.#linux.forget(instance.id);
     await this.#forget(instance.id);
@@ -995,9 +996,9 @@ export class NamespaceBackend implements Backend {
     const instance = typeof guest.data?.instance === "string" ? guest.data.instance : null;
     if (!instance) throw new BackendError("gone", `Box ${guest.ref} has no Namespace machine.`);
     if (isLinuxKind(kind)) return (await this.#linux.part(instance)).transports(guest, kind);
-    const { ssh } = await this.#keys();
+    const { macSsh } = await this.#keys();
     const access = this.#access(instance);
-    const command = new SshTransport(ssh, access, "macos");
+    const command = new SshTransport(macSsh, access, "macos");
     const displays =
       kind === "macos-desktop"
         ? [
@@ -1009,14 +1010,14 @@ export class NamespaceBackend implements Backend {
               open: async (signal?: AbortSignal) => {
                 const signIn = await this.#api.vncSignIn(instance, signal);
                 return {
-                  route: ssh.route(access, SCREEN_SHARING_PORT),
+                  route: macSsh.route(access, SCREEN_SHARING_PORT),
                   auth: { type: "apple" as const, user: signIn.user, password: signIn.password },
                   input: (events: Parameters<typeof startMacInput>[1], inputSignal?: AbortSignal) =>
                     startMacInput(command, events, `The desktop's input helper did not start on Namespace's machine ${instance}.`, inputSignal),
                 };
               },
             },
-            { ...MAC_VIDEO, label: "Desktop, as video", open: async () => ({ route: ssh.commandRoute(access, macStreamCommand()), auth: { type: "none" as const } }) },
+            { ...MAC_VIDEO, label: "Desktop, as video", open: async () => ({ route: macSsh.commandRoute(access, macStreamCommand()), auth: { type: "none" as const } }) },
           ]
         : [];
     return { command, displays, access: { ssh: access, dockerHost: null } };
@@ -1131,9 +1132,9 @@ export class NamespaceBackend implements Backend {
     return described && this.#owner.owns(described.labels) ? described : null;
   }
 
-  async #answers(instance: string, deadline: number, signal?: AbortSignal): Promise<void> {
-    const { ssh } = await this.#keys();
-    const command = new SshTransport(ssh, this.#access(instance), "macos");
+  async #answers(instance: string, deadline: number, signal?: AbortSignal, linux = false): Promise<void> {
+    const keys = await this.#keys();
+    const command = new SshTransport(linux ? keys.ssh : keys.macSsh, this.#access(instance), linux ? "linux" : "macos");
     let last = "";
     while (this.#now() < deadline) {
       signal?.throwIfAborted();
@@ -1157,8 +1158,8 @@ export class NamespaceBackend implements Backend {
   }
 
   async #joinAs(instance: string, name: string, tailnet: Tailnet, linux: boolean, signal?: AbortSignal): Promise<void> {
-    const { ssh } = await this.#keys();
-    const command = new SshTransport(ssh, this.#access(instance), linux ? "linux" : "macos");
+    const keys = await this.#keys();
+    const command = new SshTransport(linux ? keys.ssh : keys.macSsh, this.#access(instance), linux ? "linux" : "macos");
     await joinGuestTailnet(command, `Namespace's machine ${instance}`, tailnet, {
       hostname: this.#tailnetHostname(name),
       keyDescription: `${PRODUCT} Namespace ${name}`,
@@ -1167,17 +1168,17 @@ export class NamespaceBackend implements Backend {
     });
   }
 
-  async #leaveTailnetAs(instance: string, name: string): Promise<void> {
+  async #leaveTailnetAs(instance: string, name: string, linux = false): Promise<void> {
     const tailnet = this.#context.tailnet?.() ?? null;
-    await this.#leave(instance);
+    await this.#leave(instance, undefined, linux);
     if (!tailnet) return;
     const hostname = this.#tailnetHostname(name);
     for (const device of await tailnet.devices().catch(() => [])) if (device.hostname === hostname) await tailnet.removeDevice(device.id).catch(() => undefined);
   }
 
-  async #leave(instance: string, signal?: AbortSignal): Promise<void> {
-    const { ssh } = await this.#keys();
-    await leaveGuestTailnet(new SshTransport(ssh, this.#access(instance), "macos"), signal);
+  async #leave(instance: string, signal?: AbortSignal, linux = false): Promise<void> {
+    const keys = await this.#keys();
+    await leaveGuestTailnet(new SshTransport(linux ? keys.ssh : keys.macSsh, this.#access(instance), linux ? "linux" : "macos"), signal);
   }
 
   async #removeStaleDevices(held: readonly Instance[], signal?: AbortSignal): Promise<void> {
@@ -1197,8 +1198,9 @@ export class NamespaceBackend implements Backend {
   }
 
   async #forget(instance: string): Promise<void> {
-    const { ssh } = await this.#keys();
-    await ssh.forget(this.#access(instance)).catch(() => undefined);
+    const { ssh, macSsh } = await this.#keys();
+    const access = this.#access(instance);
+    await Promise.all([ssh.forget(access).catch(() => undefined), macSsh.forget(access).catch(() => undefined)]);
   }
 
   #kind(kind: string): NamespaceKind {
@@ -1212,7 +1214,7 @@ export class NamespaceBackend implements Backend {
   }
 
   async #macCommand(instance: string): Promise<SshTransport> {
-    return new SshTransport((await this.#keys()).ssh, this.#access(instance), "macos");
+    return new SshTransport((await this.#keys()).macSsh, this.#access(instance), "macos");
   }
 
   async #readyGrants(instance: string, signal?: AbortSignal): Promise<void> {
@@ -1251,8 +1253,8 @@ export class NamespaceBackend implements Backend {
   }
 
   async #prepareDesktop(instance: string, signal?: AbortSignal): Promise<void> {
-    const { ssh } = await this.#keys();
-    await prepareMacDesktop(new SshTransport(ssh, this.#access(instance), "macos"), `Namespace's machine ${instance}`, {
+    const { macSsh } = await this.#keys();
+    await prepareMacDesktop(new SshTransport(macSsh, this.#access(instance), "macos"), `Namespace's machine ${instance}`, {
       desktopScript: this.#options.desktopScript ?? MAC_DESKTOP,
       ...(this.#options.streamSource !== undefined ? { streamSource: this.#options.streamSource } : {}),
       ...(signal ? { signal } : {}),
@@ -1260,8 +1262,8 @@ export class NamespaceBackend implements Backend {
   }
 
   async #prepareComputerUse(instance: string, signal?: AbortSignal): Promise<void> {
-    const { ssh } = await this.#keys();
-    await prepareMacComputerUse(new SshTransport(ssh, this.#access(instance), "macos"), `Namespace's machine ${instance}`, {
+    const { macSsh } = await this.#keys();
+    await prepareMacComputerUse(new SshTransport(macSsh, this.#access(instance), "macos"), `Namespace's machine ${instance}`, {
       cuaScript: this.#options.cuaScript ?? MAC_CUA,
       ...(signal ? { signal } : {}),
     });
@@ -1341,18 +1343,26 @@ export class NamespaceBackend implements Backend {
   async dispose(): Promise<void> {
     this.slots.dispose();
     this.linuxImages.dispose();
-    await (await this.#ssh?.catch(() => null))?.ssh.dispose();
+    const keys = await this.#ssh?.catch(() => null);
+    if (keys) await Promise.all([keys.ssh.dispose(), keys.macSsh.dispose()]);
     await this.#keyFile.dispose();
   }
 
-  #keys(): Promise<{ ssh: Ssh; publicKey: string }> {
+  #keys(): Promise<{ ssh: Ssh; macSsh: Ssh; publicKey: string }> {
     if (!this.#ssh) {
       const pending = (async () => {
         const stored = await storedKeyPair(this.#context.storage, SSH_KEY);
         const keyPath = await this.#keyFile.path(stored.privateKey);
         const shareDir = await this.#keyFile.shareDir();
+        const holdAfterMarksMs = this.#options.holdAfterMarksMs ?? SSH_HOLD_AFTER_MARKS_MS;
         return {
-          ssh: new Ssh({ keyPath, binary: this.#options.sshBinary, shareDir, holdAfterMarksMs: SSH_HOLD_AFTER_MARKS_MS }),
+          ssh: new Ssh({ keyPath, binary: this.#options.sshBinary, shareDir }),
+          macSsh: new Ssh({
+            keyPath,
+            binary: this.#options.sshBinary,
+            shareDir,
+            ...(holdAfterMarksMs > 0 ? { holdAfterMarksMs } : {}),
+          }),
           publicKey: stored.publicKey,
         };
       })();
