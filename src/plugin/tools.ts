@@ -194,7 +194,7 @@ function outputText(headline: string, result: { stdout: string; stderr: string; 
   if (result.stdout) parts.push(`stdout:\n${result.stdout}`);
   if (result.stderr) parts.push(`stderr:\n${result.stderr}`);
   if (!result.stdout && !result.stderr) parts.push("No output.");
-  if (result.truncated) parts.push(`Output was cut to the first and last ${RUN_OUTPUT_BYTES / 1024} KiB of each stream. A file the command writes keeps the whole of it, and box_copy copies it out.`);
+  if (result.truncated) parts.push(`Output was cut to the first and last ${RUN_OUTPUT_BYTES / 2 / 1024} KiB of each stream. A file the command writes keeps the whole of it, and box_copy copies it out.`);
   return parts.join("\n\n");
 }
 

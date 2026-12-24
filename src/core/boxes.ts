@@ -68,12 +68,12 @@ import {
   startedGpu,
   startedGuest,
 } from "../backends/types.ts";
-import { TransportError, type ByteChannel, type CommandTransport, type RunResult } from "../transports/types.ts";
+import { DEFAULT_MAX_OUTPUT_BYTES, TransportError, type ByteChannel, type CommandTransport, type RunResult } from "../transports/types.ts";
 import type { GeneralConfig } from "./config.ts";
 import type { CheckId } from "./checks.ts";
 import { backendOffersKind, type ImageConfig } from "./document.ts";
 import { quote } from "../transports/process.ts";
-import { accessFileRewrite, accessGroups, accessNames, accessProject, command, envScript, jobScript, timedOutExits, type Access, type AccessProject, type Session } from "./in-box.ts";
+import { accessFileRewrite, accessGroups, accessNames, accessProject, command, envScript, jobOutputIncomplete, jobScript, timedOutExits, type Access, type AccessProject, type Session } from "./in-box.ts";
 import { generateName, isFriendlyName, isMachineName } from "./names.ts";
 import { FORK_SAFE_PROBE_MS, MARKER_WRITE_MS, forkVerdict, identityStatusScript, parseIdentityStatus, readForkSafe, readForkSeen, readsForkSafetyAtStop, writeIdentityMarker, type ForkSafety, type HeldIdentity, type StoppedForkSafety } from "./identity.ts";
 import { forksOn } from "./snapshot.ts";
@@ -5272,7 +5272,8 @@ export class Boxes {
     const env = await this.#envFile(box, fresh);
     // A Windows command in the desktop session runs through a scheduled task, which has no job yet.
     const jobs = options.job && !(capabilities.os === "windows" && session === "desktop") ? this.#jobsOf(box.id) : null;
-    const job = jobs && options.job ? { id: options.job, forget: [...jobs.received], prune: !jobs.pruned } : undefined;
+    const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+    const job = jobs && options.job ? { id: options.job, forget: [...jobs.received], prune: !jobs.pruned, maxOutputBytes } : undefined;
     options.onSend?.();
     // Every box stops a command at its timeout itself; bb-box's own comes a moment later.
     const inBox = options.timeoutMs;
@@ -5283,13 +5284,13 @@ export class Boxes {
           stdin: options.stdin,
           timeoutMs: inBox === undefined ? options.timeoutMs : inBox + LOCAL_TIMEOUT_GRACE_MS,
           signal: options.signal,
-          maxOutputBytes: options.maxOutputBytes,
+          maxOutputBytes,
         }),
       options.signal,
     );
     if (jobs && job) {
       for (const id of job.forget) jobs.received.delete(id);
-      jobs.received.add(job.id);
+      if (!jobOutputIncomplete(job.id, result.stderr)) jobs.received.add(job.id);
       jobs.pruned = true;
     }
     const stopped = inBox !== undefined && timedOutExits(capabilities.os).includes(result.exitCode ?? -1) && result.durationMs >= inBox;
@@ -5345,7 +5346,7 @@ export class Boxes {
    */
   async job(threadId: string, ref: string, id: string, options: { signal?: AbortSignal; maxOutputBytes?: number } = {}): Promise<{ box: BoxRecord; job: JobResult | null }> {
     const box = await this.get(threadId, ref);
-    const maxOutputBytes = options.maxOutputBytes ?? 128 * 1024;
+    const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
     const result = await this.#reach(
       box,
       (transport) => transport.run(jobScript(id, maxOutputBytes / 2, box.capabilities.os), { timeoutMs: 30_000, signal: options.signal, maxOutputBytes }),
@@ -5354,11 +5355,13 @@ export class Boxes {
     if (result.exitCode === 3) return { box, job: null };
     if (result.exitCode === 4) return { box, job: { state: "running", stdout: result.stdout, stderr: result.stderr } };
     const newline = result.stdout.indexOf("\n");
-    const exitCode = Number(result.stdout.slice(0, newline));
-    if (result.exitCode !== 0 || newline < 0 || !Number.isInteger(exitCode)) {
+    const statusText = newline > 0 ? result.stdout.slice(0, newline) : "";
+    const exitCode = /^-?\d+$/.test(statusText) ? Number(statusText) : NaN;
+    const incomplete = result.exitCode === 5 && jobOutputIncomplete(id, result.stderr);
+    if ((result.exitCode !== 0 && !incomplete) || newline < 0 || !Number.isInteger(exitCode)) {
       throw new BoxError("unreachable", `Reading job ${id} in box ${box.name} failed: ${result.stderr.trim() || `exit code ${result.exitCode}`}.`);
     }
-    this.#jobsOf(box.id).received.add(id);
+    if (!incomplete) this.#jobsOf(box.id).received.add(id);
     return { box, job: { state: "ended", exitCode, stdout: result.stdout.slice(newline + 1), stderr: result.stderr, truncated: result.truncated } };
   }
 

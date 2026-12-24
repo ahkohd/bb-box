@@ -16,7 +16,7 @@
 import { basename } from "node:path";
 import { startChild } from "./forker.ts";
 import { randomBytes } from "node:crypto";
-import type { RunOptions, RunResult, StreamOptions } from "./types.ts";
+import { DEFAULT_MAX_OUTPUT_BYTES, type RunOptions, type RunResult, type StreamOptions } from "./types.ts";
 
 export type CommandFailureKind = "too_large" | "timed_out" | "stalled" | "incomplete" | "exit" | "spawn";
 
@@ -228,8 +228,8 @@ export class CommandLine {
   }
 
   run(script: string, options: RunOptions = {}): Promise<RunResult> {
-    const stdout = new Capture(options.maxOutputBytes ?? 128 * 1024);
-    const stderr = new Capture(options.maxOutputBytes ?? 128 * 1024);
+    const stdout = new Capture(options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES);
+    const stderr = new Capture(options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES);
     return this.#spawn(script, options, (chunk) => stdout.push(chunk), (chunk) => stderr.push(chunk)).then(({ exitCode, timedOut, durationMs }) => ({
       exitCode,
       timedOut,
