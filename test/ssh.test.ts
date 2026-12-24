@@ -1584,7 +1584,7 @@ setTimeout(() => {
   await ssh.dispose();
 });
 
-test("boxFileSum reports a timeout rather than exit 0 and passes its optional limit", async () => {
+test("boxFileSum accepts a parsed sum on exit 0 even when timedOut is set, reports timed out when no sum parsed, and passes its optional limit", async () => {
   assert.equal(BOX_FILE_SUM_TIMEOUT_MS, 10 * 60_000);
   const seenTimeouts: (number | undefined)[] = [];
   const validHash = "a".repeat(64);
@@ -1600,7 +1600,7 @@ test("boxFileSum reports a timeout rather than exit 0 and passes its optional li
   assert.equal(seenTimeouts[0], 30_000);
 
   nextResult = { exitCode: 0, stdout: `${validHash} 10`, stderr: "", timedOut: true, truncated: false, durationMs: 30_000 };
-  await assert.rejects(boxFileSum(transport, "linux", "big.bin"), /^Error: Box could not read big\.bin: timed out\.$/);
+  assert.deepEqual(await boxFileSum(transport, "linux", "big.bin"), { sha256: validHash, bytes: 10 });
   assert.equal(seenTimeouts[1], BOX_FILE_SUM_TIMEOUT_MS);
 });
 

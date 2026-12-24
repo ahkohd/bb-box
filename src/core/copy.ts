@@ -53,10 +53,10 @@ export async function boxFileSum(
   timeoutMs: number = BOX_FILE_SUM_TIMEOUT_MS,
 ): Promise<FileSum> {
   const result = await transport.run(hashScript(os, path), { timeoutMs, signal });
-  if (result.timedOut) throw new Error(`Box could not read ${path}: timed out.`);
   const sum = result.exitCode === 0 ? parseSum(result.stdout) : null;
-  if (!sum) throw new Error(`Box could not read ${path}: ${result.stderr.trim() || result.stdout.trim() || `exit ${result.exitCode}`}`);
-  return sum;
+  if (sum) return sum;
+  if (result.timedOut) throw new Error(`Box could not read ${path}: timed out.`);
+  throw new Error(`Box could not read ${path}: ${result.stderr.trim() || result.stdout.trim() || `exit ${result.exitCode}`}`);
 }
 
 /** Writes what `source` gives to `path`'s part file in the box, and returns the part's size and SHA-256 there. */
