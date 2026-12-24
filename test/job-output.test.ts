@@ -432,6 +432,46 @@ test("jobScript exits 5 when out or err is removed between wc and reading the ta
       assert.equal(res.status, 5, `jobScript head removes ${stream} before tail`);
     }
 
+    const headFailBinDir = join(dir, "head-fail-bin");
+    mkdirSync(headFailBinDir);
+    const failHeadTarget = join(dir, "head-fail-target");
+    const failingHead = join(headFailBinDir, "head");
+    writeFileSync(
+      failingHead,
+      `#!/bin/sh\n'${realHead}' "$@"\nrc=$?\ntarget=$(cat '${failHeadTarget}' 2>/dev/null || :)\nif [ -n "$target" ]; then\n  case " $* " in *" $target "*) exit 1 ;; esac\nfi\nexit "$rc"\n`,
+    );
+    chmodSync(failingHead, 0o755);
+    const headFailEnv = { PATH: `${headFailBinDir}:${process.env.PATH}`, HOME: dir };
+
+    for (const [stream, label] of [
+      ["out", "stdout"],
+      ["err", "stderr"],
+    ] as const) {
+      const id = newJobId();
+      const jdir = writeJobFiles(dir, id, outPayload, errPayload, "0");
+      const filePath = join(jdir, stream);
+      writeFileSync(failHeadTarget, filePath);
+      const res = runShell(jobScript(id, limit / 2), headFailEnv);
+      assert.equal(res.status, 5, `jobScript head fails on ${stream}`);
+      assert.ok(captureStream(res.stderr, limit).text.includes(`bb-box: job ${id}: ${label} could not be read in full from ${filePath}.`));
+      assert.ok(readFileSync(filePath).length > 0);
+
+      const runId = newJobId();
+      const outSrc = join(dir, "hf-out");
+      const errSrc = join(dir, "hf-err");
+      writeFileSync(outSrc, outPayload);
+      writeFileSync(errSrc, errPayload);
+      const runFilePath = join(dir, JOBS_DIR, runId, stream);
+      writeFileSync(failHeadTarget, runFilePath);
+      const ran = runShell(
+        command("linux", replayCommand(outSrc, errSrc, 7), { job: { id: runId, forget: [], prune: false, maxOutputBytes: limit } }),
+        headFailEnv,
+      );
+      assert.equal(ran.status, 7, `inJob head fails on ${stream} keeps exit code`);
+      assert.ok(captureStream(ran.stderr, limit).text.includes(`bb-box: job ${runId}: ${label} could not be read in full from ${runFilePath}.`));
+      assert.ok(readFileSync(runFilePath).length > 0);
+    }
+
     const ddBinDir = join(dir, "dd-bin");
     mkdirSync(ddBinDir);
     const fakeDd = join(ddBinDir, "dd");
@@ -517,7 +557,12 @@ test("jobScript exits 5 when out or err is removed between wc and reading the ta
   });
 });
 
-test("a file that grows by 1 MiB after wc still succeeds with nothing on stderr when pipefail is on or SIGPIPE is ignored", () => {
+test("a file that grows by 1 MiB after wc still succeeds with nothing on stderr when pipefail is on or SIGPIPE is ignored", (t) => {
+  const bash = availableShells().find((shell) => shell.name === "bash");
+  if (!bash) {
+    t.skip("bash is not installed");
+    return;
+  }
   const limit = RUN_OUTPUT_BYTES;
   const initial = makePattern(limit + 1024);
 
@@ -544,7 +589,7 @@ test("a file that grows by 1 MiB after wc still succeeds with nothing on stderr 
       const id = newJobId();
       const jdir = writeJobFiles(dir, id, initial, Buffer.alloc(0), "0");
       writeFileSync(growTarget, join(jdir, "out"));
-      const res = runShell(`${prefix}${jobScript(id, limit / 2)}`, env, undefined, ["bash", "-c"]);
+      const res = runShell(`${prefix}${jobScript(id, limit / 2)}`, env, undefined, bash.argv);
       assert.equal(res.status, 0, `${label} exit status`);
       assert.equal(res.stdout.length, limit + 1, `${label} stdout length`);
       assert.equal(res.stderr.length, 0, `${label} stderr empty: ${res.stderr.toString("utf8")}`);
