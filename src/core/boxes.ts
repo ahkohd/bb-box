@@ -5355,11 +5355,13 @@ export class Boxes {
     if (result.exitCode === 3) return { box, job: null };
     if (result.exitCode === 4) return { box, job: { state: "running", stdout: result.stdout, stderr: result.stderr } };
     const newline = result.stdout.indexOf("\n");
-    const exitCode = Number(result.stdout.slice(0, newline));
-    if (result.exitCode !== 0 || newline < 0 || !Number.isInteger(exitCode)) {
+    const statusText = newline > 0 ? result.stdout.slice(0, newline) : "";
+    const exitCode = /^-?\d+$/.test(statusText) ? Number(statusText) : NaN;
+    const incomplete = result.exitCode === 5 && jobOutputIncomplete(id, result.stderr);
+    if ((result.exitCode !== 0 && !incomplete) || newline < 0 || !Number.isInteger(exitCode)) {
       throw new BoxError("unreachable", `Reading job ${id} in box ${box.name} failed: ${result.stderr.trim() || `exit code ${result.exitCode}`}.`);
     }
-    this.#jobsOf(box.id).received.add(id);
+    if (!incomplete) this.#jobsOf(box.id).received.add(id);
     return { box, job: { state: "ended", exitCode, stdout: result.stdout.slice(newline + 1), stderr: result.stderr, truncated: result.truncated } };
   }
 

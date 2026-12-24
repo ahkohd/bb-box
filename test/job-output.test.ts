@@ -435,33 +435,77 @@ test("jobScript exits 5 when out or err is removed between wc and reading the ta
     const ddBinDir = join(dir, "dd-bin");
     mkdirSync(ddBinDir);
     const fakeDd = join(ddBinDir, "dd");
-    writeFileSync(fakeDd, "#!/bin/sh\nexit 1\n");
+    const failOnTarget = join(dir, "dd-fail-target");
+    writeFileSync(
+      fakeDd,
+      `#!/bin/sh\nonly=$(cat '${failOnTarget}' 2>/dev/null || :)\nif [ -n "$only" ]; then\n  case " $* " in *"if=$only"*) printf 'PART'; exit 1 ;; esac\n  exec /usr/bin/dd "$@"\nfi\nprintf 'PART'\nexit 1\n`,
+    );
     chmodSync(fakeDd, 0o755);
     const ddEnv = { PATH: `${ddBinDir}:${process.env.PATH}`, HOME: dir };
 
     const outSrc = join(dir, "dd-out");
     const errSrc = join(dir, "dd-err");
+    const bigErr = makePattern(limit + 32_768);
     writeFileSync(outSrc, outPayload);
-    writeFileSync(errSrc, Buffer.from("no-newline-err"));
+    writeFileSync(errSrc, bigErr);
     const runOutId = newJobId();
+    const runOutPath = join(dir, JOBS_DIR, runOutId, "out");
+    const runOutErrPath = join(dir, JOBS_DIR, runOutId, "err");
+    writeFileSync(failOnTarget, runOutPath);
     const runOut = runShell(
       command("linux", replayCommand(outSrc, errSrc, 0), { job: { id: runOutId, forget: [], prune: false, maxOutputBytes: limit } }),
       ddEnv,
     );
     assert.equal(runOut.status, 0);
-    assert.equal(jobOutputIncomplete(runOutId, runOut.stderr.toString("utf8")), true);
-    assert.match(runOut.stderr.toString("utf8"), new RegExp(`bb-box: job ${runOutId} stdout could not be read in full; its files stay for box_job\\.`));
-    assert.equal(readFileSync(join(dir, JOBS_DIR, runOutId, "out")).length, outPayload.length);
+    const runOutCapErr = captureStream(runOut.stderr, limit);
+    assert.equal(jobOutputIncomplete(runOutId, runOutCapErr.text), true);
+    assert.ok(runOutCapErr.text.includes(`bb-box: job ${runOutId}: stdout could not be read in full from ${runOutPath}.`));
+    assert.ok(!runOutCapErr.text.includes("stay for box_job"));
+    assert.equal(readFileSync(runOutPath).length, outPayload.length);
+    assert.equal(readFileSync(runOutErrPath).length, bigErr.length);
 
-    writeFileSync(errSrc, errPayload);
+    const runErrId = newJobId();
+    const runErrPath = join(dir, JOBS_DIR, runErrId, "err");
+    writeFileSync(failOnTarget, runErrPath);
+    const runErr = runShell(
+      command("linux", replayCommand(outSrc, errSrc, 7), { job: { id: runErrId, forget: [], prune: false, maxOutputBytes: limit } }),
+      ddEnv,
+    );
+    assert.equal(runErr.status, 7);
+    const runErrCapErr = captureStream(runErr.stderr, limit);
+    assert.equal(jobOutputIncomplete(runErrId, runErrCapErr.text), true);
+    assert.ok(runErrCapErr.text.includes(`bb-box: job ${runErrId}: stderr could not be read in full from ${runErrPath}.`));
+
+    writeFileSync(failOnTarget, "");
     const runBothId = newJobId();
+    const runBothOutPath = join(dir, JOBS_DIR, runBothId, "out");
+    const runBothErrPath = join(dir, JOBS_DIR, runBothId, "err");
     const runBoth = runShell(
       command("linux", replayCommand(outSrc, errSrc, 0), { job: { id: runBothId, forget: [], prune: false, maxOutputBytes: limit } }),
       ddEnv,
     );
     assert.equal(runBoth.status, 0);
-    assert.equal(jobOutputIncomplete(runBothId, runBoth.stderr.toString("utf8")), true);
-    assert.match(runBoth.stderr.toString("utf8"), new RegExp(`bb-box: job ${runBothId} stdout and stderr could not be read in full; its files stay for box_job\\.`));
+    const runBothCapErr = captureStream(runBoth.stderr, limit);
+    assert.equal(jobOutputIncomplete(runBothId, runBothCapErr.text), true);
+    assert.ok(runBothCapErr.text.includes(`bb-box: job ${runBothId}: stdout could not be read in full from ${runBothOutPath}.`));
+    assert.ok(runBothCapErr.text.includes(`bb-box: job ${runBothId}: stderr could not be read in full from ${runBothErrPath}.`));
+
+    const jobOutFailId = newJobId();
+    const jobOutFailDir = writeJobFiles(dir, jobOutFailId, outPayload, bigErr, "0");
+    writeFileSync(failOnTarget, join(jobOutFailDir, "out"));
+    const jobOutFail = runShell(jobScript(jobOutFailId, limit / 2), ddEnv);
+    assert.equal(jobOutFail.status, 5);
+    const jobOutFailCapErr = captureStream(jobOutFail.stderr, limit);
+    assert.ok(jobOutFailCapErr.truncated, "stderr was still sent when out failed");
+    assert.ok(jobOutFailCapErr.text.includes(`bb-box: job ${jobOutFailId}: stdout could not be read in full from ${join(jobOutFailDir, "out")}.`));
+
+    const jobErrFailId = newJobId();
+    const jobErrFailDir = writeJobFiles(dir, jobErrFailId, outPayload, bigErr, "3");
+    writeFileSync(failOnTarget, join(jobErrFailDir, "err"));
+    const jobErrFail = runShell(jobScript(jobErrFailId, limit / 2), ddEnv);
+    assert.equal(jobErrFail.status, 5);
+    const jobErrFailCapErr = captureStream(jobErrFail.stderr, limit);
+    assert.ok(jobErrFailCapErr.text.includes(`bb-box: job ${jobErrFailId}: stderr could not be read in full from ${join(jobErrFailDir, "err")}.`));
 
     const cleanId = newJobId();
     const cleanRun = runShell(

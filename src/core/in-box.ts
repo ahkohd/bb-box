@@ -208,7 +208,14 @@ function jobOutputEmitter(half: number): string {
 
 export function jobOutputIncomplete(id: string, stderr: string): boolean {
   if (!JOB_ID.test(id)) throw new Error(`"${id}" is not a job ID.`);
-  return new RegExp(`bb-box: job ${id} (?:stdout|stderr|stdout and stderr) could not be read in full; its files stay for box_job\\.`).test(stderr);
+  return new RegExp(`bb-box: job ${id}: (?:stdout|stderr) could not be read in full from [^\\n]+\\.`).test(stderr);
+}
+
+function jobOutputIncompleteLines(id: string): string {
+  return (
+    `[ -z "$bb_mo" ] || echo "bb-box: job ${id}: stdout could not be read in full from $bb_job/out." >&2; ` +
+    `[ -z "$bb_me" ] || echo "bb-box: job ${id}: stderr could not be read in full from $bb_job/err." >&2; `
+  );
 }
 
 /**
@@ -236,11 +243,11 @@ function inJob(job: JobOptions, run: string): string {
     `(bb_run) >${file("out")} 2>${file("err")}; bb_status=$?; ` +
     `echo "$bb_status" >${file("status")} 2>/dev/null || bb_full=1; ` +
     jobOutputEmitter(half) +
-    `bb_miss=""; ` +
-    `[ ! -s ${file("out")} ] || bb_emit ${file("out")} 0 || bb_miss=stdout; ` +
-    `[ ! -s ${file("err")} ] || bb_emit ${file("err")} 0 >&2 || bb_miss="\${bb_miss:+$bb_miss and }stderr"; ` +
+    `bb_mo=; bb_me=; ` +
+    `[ ! -s ${file("out")} ] || bb_emit ${file("out")} 0 || bb_mo=1; ` +
+    `[ ! -s ${file("err")} ] || bb_emit ${file("err")} 0 >&2 || bb_me=1; ` +
     `if [ -n "\${bb_full:-}" ]; then rm -rf "$bb_job"; echo "bb-box: the box's disk may be full: the command's output may be cut short." >&2; ` +
-    `elif [ -n "$bb_miss" ]; then echo "bb-box: job ${job.id} $bb_miss could not be read in full; its files stay for box_job." >&2; fi; ` +
+    `else ${jobOutputIncompleteLines(job.id)}fi; ` +
     `exit "$bb_status"; fi; bb_run`
   );
 }
@@ -348,7 +355,12 @@ export function jobScript(id: string, tailBytes: number, os: GuestOs = "linux"):
     `bb_job=${jobDir(id)}; [ -d "$bb_job" ] || exit 3; ` +
     `if [ -s "$bb_job/status" ]; then ` +
     jobOutputEmitter(half) +
-    `{ bb_p=$(wc -c < "$bb_job/status") && bb_p=$((bb_p + 0)) && [ "$bb_p" -gt 0 ] && head -c "$bb_p" "$bb_job/status" && bb_emit "$bb_job/out" "$bb_p" && bb_emit "$bb_job/err" 0 >&2; } || exit 5; ` +
+    `{ bb_p=$(wc -c < "$bb_job/status") && bb_p=$((bb_p + 0)) && [ "$bb_p" -gt 0 ] && head -c "$bb_p" "$bb_job/status"; } || exit 5; ` +
+    `bb_mo=; bb_me=; ` +
+    `bb_emit "$bb_job/out" "$bb_p" || bb_mo=1; ` +
+    `bb_emit "$bb_job/err" 0 >&2 || bb_me=1; ` +
+    jobOutputIncompleteLines(id) +
+    `[ -z "$bb_mo$bb_me" ] || exit 5; ` +
     `exit 0; fi; ` +
     `tail -c ${Math.floor(tailBytes)} "$bb_job/out"; tail -c ${Math.floor(tailBytes)} "$bb_job/err" >&2; exit 4`
   );

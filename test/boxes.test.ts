@@ -3031,14 +3031,14 @@ test("a job's command outlives its connection and leaves its exit status and out
   assert.throws(() => jobScript("../x", 4), /is not a job ID/);
 });
 
-test("Boxes.run keeps a job's files for box_job when inJob reports a tail read failure", async () => {
+test("Boxes.run and Boxes.job keep a job's files and report incomplete streams when a tail read fails", async () => {
   const world = setup();
   const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" }));
   const home = tempDir("job-recover");
   const binDir = join(home, "bin");
   mkdirSync(binDir);
   const failDd = join(binDir, "dd");
-  writeFileSync(failDd, "#!/bin/sh\nexit 1\n");
+  writeFileSync(failDd, "#!/bin/sh\nprintf 'PART'\nexit 1\n");
   chmodSync(failDd, 0o755);
   const baseTransports = world.backend.transports.bind(world.backend);
   let failTail = true;
@@ -3071,24 +3071,32 @@ test("Boxes.run keeps a job's files for box_job when inJob reports a tail read f
   };
 
   const firstId = newJobId();
+  const firstOutPath = join(home, JOBS_DIR, firstId, "out");
   const first = await world.boxes.run(THREAD, box.id, '/usr/bin/head -c 63990 /dev/zero; printf "END OF LOG"', {
     job: firstId,
     maxOutputBytes: 32 * 1024,
     waitForEnrolment: false,
   });
   assert.equal(first.result.exitCode, 0);
-  assert.match(first.result.stderr, new RegExp(`bb-box: job ${firstId} stdout could not be read in full; its files stay for box_job\\.`));
-  assert.ok(existsSync(join(home, JOBS_DIR, firstId, "out")));
+  assert.ok(first.result.stderr.includes(`bb-box: job ${firstId}: stdout could not be read in full from ${firstOutPath}.`));
+  assert.ok(existsSync(firstOutPath));
+
+  const partial = await world.boxes.job(THREAD, box.id, firstId, { maxOutputBytes: 32 * 1024 });
+  assert.equal(partial.job?.state, "ended");
+  if (partial.job?.state === "ended") {
+    assert.equal(partial.job.exitCode, 0);
+    assert.ok(partial.job.stdout.includes("PART"));
+    assert.ok(partial.job.stderr.includes(`bb-box: job ${firstId}: stdout could not be read in full from ${firstOutPath}.`));
+  }
 
   failTail = false;
-  const secondId = newJobId();
   const second = await world.boxes.run(THREAD, box.id, "true", {
-    job: secondId,
+    job: newJobId(),
     maxOutputBytes: 32 * 1024,
     waitForEnrolment: false,
   });
   assert.equal(second.result.exitCode, 0);
-  assert.ok(existsSync(join(home, JOBS_DIR, firstId, "out")));
+  assert.ok(existsSync(firstOutPath));
 
   const recovered = await world.boxes.job(THREAD, box.id, firstId, { maxOutputBytes: 32 * 1024 });
   assert.equal(recovered.job?.state, "ended");
@@ -3105,6 +3113,43 @@ test("Boxes.run keeps a job's files for box_job when inJob reports a tail read f
   });
   assert.equal(third.result.exitCode, 0);
   assert.equal(existsSync(join(home, JOBS_DIR, firstId)), false);
+
+  const badStatusId = newJobId();
+  const badStatusDir = join(home, JOBS_DIR, badStatusId);
+  mkdirSync(badStatusDir, { recursive: true });
+  writeFileSync(join(badStatusDir, "status"), "0\n");
+  writeFileSync(join(badStatusDir, "out"), "ok");
+  writeFileSync(join(badStatusDir, "err"), "");
+  chmodSync(join(badStatusDir, "status"), 0o000);
+  world.backend.transports = async (guest, kind) => {
+    const t = await baseTransports(guest, kind);
+    const baseCommand = t.command!;
+    return {
+      ...t,
+      command: {
+        ...baseCommand,
+        async run() {
+          return { exitCode: 5, stdout: "\npartial", stderr: `bb-box: job ${badStatusId}: stdout could not be read in full from ${join(badStatusDir, "out")}.`, timedOut: false, truncated: false, durationMs: 1 };
+        },
+      },
+    };
+  };
+  await assert.rejects(() => world.boxes.job(THREAD, box.id, badStatusId, { maxOutputBytes: 32 * 1024 }), /Reading job .* failed/);
+  world.backend.transports = async (guest, kind) => {
+    const t = await baseTransports(guest, kind);
+    const baseCommand = t.command!;
+    return {
+      ...t,
+      command: {
+        ...baseCommand,
+        async run() {
+          return { exitCode: 5, stdout: "0\npartial", stderr: "", timedOut: false, truncated: false, durationMs: 1 };
+        },
+      },
+    };
+  };
+  await assert.rejects(() => world.boxes.job(THREAD, box.id, badStatusId, { maxOutputBytes: 32 * 1024 }), /Reading job .* failed/);
+  chmodSync(join(badStatusDir, "status"), 0o644);
 });
 
 test("a desktop's clipboard commands: pbcopy and pbpaste on macOS, Get-Clipboard and Set-Clipboard as UTF-8 on Windows, in the desktop session; none on Linux (#464, #461)", () => {
