@@ -2,7 +2,7 @@ import "./check-test-machine.mjs";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -1318,6 +1318,18 @@ test("a working read writes zero bytes to stderr, a missing file still reports i
   const missing = join(dir, "does-not-exist");
   await assert.rejects(line.readFile(missing, { maxBytes: 1024 }), /Could not read .*does-not-exist: exit 1 \(.*No such file or directory/i);
 
+  const noPerm = join(dir, "no-perm");
+  writeFileSync(noPerm, "secret");
+  chmodSync(noPerm, 0o000);
+  try {
+    await assert.rejects(line.readFile(noPerm, { maxBytes: 1024 }), /Could not read .*no-perm: exit 1 \(.*Permission denied/i);
+    const fake = fakeSsh();
+    await assert.rejects(fake.ssh.readFile(at("192.0.2.82"), missing, { maxBytes: 1024 }), /Could not read .*does-not-exist: exit 1 \(.*No such file or directory/i);
+    await assert.rejects(fake.ssh.readFile(at("192.0.2.82"), noPerm, { maxBytes: 1024 }), /Could not read .*no-perm: exit 1 \(.*Permission denied/i);
+  } finally {
+    chmodSync(noPerm, 0o600);
+  }
+
   const openAfterStdoutMark = new CommandLine({
     argv: (script) => {
       const match = [...script.matchAll(/printf '%s%s%s\\n' '([^']*)' '([^']*)'/g)][0]!;
@@ -1383,6 +1395,20 @@ test("a read stall reports timed out with bytes in the 45 s silence limit, retir
   });
   const moved = await trickle.readFile("/tmp/slow", { maxBytes: 1024, stallMs: 200, timeoutMs: 5_000 });
   assert.equal(moved.toString("utf8"), "ab".repeat(8));
+
+  const pausedLink = new CommandLine({
+    argv: (script) => {
+      const match = [...script.matchAll(/printf '%s%s%s\\n' '([^']*)' '([^']*)'/g)][0]!;
+      const mark = `${match[1]}${match[2]}`;
+      return [
+        "sh",
+        "-c",
+        `sleep 0.22; printf 'before-pause-'; sleep 0.22; printf 'after-pause'; printf '%s0\\n' ${quote(mark)}`,
+      ];
+    },
+  });
+  const afterPauses = await pausedLink.readFile("/tmp/paused-link", { maxBytes: 1024, stallMs: 380, timeoutMs: 5_000 });
+  assert.equal(afterPauses.toString("utf8"), "before-pause-after-pause");
 
   const abortController = new AbortController();
   setTimeout(() => abortController.abort(new Error("aborted read")), 60);
