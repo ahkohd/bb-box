@@ -495,6 +495,343 @@ test("the settings page keeps naming an unknown key in its own draft, and only t
   assert.ok(!JSON.stringify(draft.problems[0]!.unnamed).includes(NAME_SHAPED_VALUE));
 });
 
+test("stored unknown backend keys survive CLI saves, warn without leaking names or values, refuse --field, and are removed by --unset", async () => {
+  const { dir, seen } = await start();
+  const futureValue = "FutureSecretValueQ8z1";
+  const futureSecret = "FutureStoredSecretX9p2";
+  const storedDoc = {
+    schema: 1,
+    revision: 1,
+    backends: [
+      {
+        id: "fake",
+        type: "fake",
+        enabled: true,
+        "future-backend-key": "FutureBackendObjV7m3",
+        fields: {
+          "some-future-field": futureValue,
+          "future-bool": true,
+        },
+      },
+    ],
+    kinds: {},
+    general: {},
+  };
+  const fresh = await (async () => {
+    const root = tempDir("config-cli-unknown");
+    const threads = new Map([[THREAD, makeThreadResponse({ id: THREAD, projectId: "prj_cli", environmentId: "env_cli" })]]);
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "bb-box",
+      sdk: {
+        threads: { get: async ({ threadId }: { threadId: string }) => threads.get(threadId)! },
+        system: { machineEnvironment: async () => ({ builtInGit: { status: "logged in", statusMessage: "" }, variables: [] }) },
+        projects: {
+          list: async () => [{ id: "prj_cli", name: "Client work" }],
+          machineEnvironment: async () => ({ builtInGit: { status: "logged in", statusMessage: "" }, inheritedVariables: [], variables: [] }),
+        },
+      } as never,
+    });
+    await bb.storage.kv.set(INSTALL_ID_KEY, "earlier01");
+    await bb.storage.kv.set("config/document", storedDoc);
+    await bb.storage.kv.set("config/secrets", { fake: { token: TOKEN, "future-secret": futureSecret } });
+    const fake = fakeDriver(root);
+    const loaded: BbBox = await setup(bb, { drivers: [fake, sshPoolDriver, tartDriver], daemonParent: join(root, "no-daemon") });
+    disposals.push(() => harness.lifecycle.dispose());
+    const run = async (args: string[], cwd?: string): Promise<Ran> => {
+      const ran = await harness.behavior.runCli(args, cwd ? { cwd } : undefined);
+      seen.push(`${ran.stdout ?? ""}${ran.stderr ?? ""}`);
+      return ran;
+    };
+    return { loaded, run };
+  })();
+
+  const shown = await fresh.run(["config", "show"]);
+  assert.equal(shown.exitCode, 0);
+  assert.match(shown.stdout ?? "", /Warnings:/);
+  const warningsPart = (shown.stdout ?? "").split("Warnings:")[1] ?? "";
+  assert.match(warningsPart, /backends\.fake\.some-future-field: Backend fake has unknown field "some-future-field"\. It is kept, not used\. A newer version of BB Box may have written it\./);
+  assert.match(warningsPart, /backends\.fake\.future-secret: Backend fake has unknown secret field "future-secret"\. It is kept, not used\. A newer version of BB Box may have written it\./);
+  assert.match(warningsPart, /backends\.fake\.future-backend-key: Backend fake has unknown key "future-backend-key"\. It is kept, not used\. A newer version of BB Box may have written it\./);
+  assert.doesNotMatch(warningsPart, /#\d+/);
+  assert.ok(!(shown.stdout ?? "").includes(futureValue));
+  assert.ok(!(shown.stdout ?? "").includes(futureSecret));
+  assert.ok(!(shown.stdout ?? "").includes("FutureBackendObjV7m3"));
+
+  const exportedJson = await fresh.run(["config", "show", "--json"]);
+  assert.equal(exportedJson.exitCode, 0);
+  const exportedDoc = JSON.parse(exportedJson.stdout ?? "") as { backends: Record<string, unknown>[] };
+  assert.equal(exportedDoc.backends[0]!["future-backend-key"], "FutureBackendObjV7m3");
+  assert.equal((exportedDoc.backends[0]!.fields as Record<string, unknown>)["some-future-field"], futureValue);
+  assert.equal((exportedDoc.backends[0]!.fields as Record<string, unknown>)["future-bool"], true);
+  assert.deepEqual((exportedDoc.backends[0]!.fields as Record<string, unknown>)["future-secret"], { set: true });
+  assert.ok(!(exportedJson.stdout ?? "").includes(futureSecret));
+
+  writeFileSync(join(dir, "keep-unknown.json"), exportedJson.stdout ?? "");
+  const checked = await fresh.run(["config", "check", "keep-unknown.json"], dir);
+  assert.equal(checked.exitCode, 0, checked.stdout ?? checked.stderr);
+  assert.match(checked.stdout ?? "", /Warnings:/);
+  assert.match(checked.stdout ?? "", /backends\.fake\.some-future-field:/);
+  assert.ok(!(checked.stdout ?? "").includes(futureValue));
+
+  const checkedJson = await fresh.run(["config", "check", "keep-unknown.json", "--json"], dir);
+  assert.equal(checkedJson.exitCode, 0);
+  const parsedCheck = JSON.parse(checkedJson.stdout ?? "") as { problems: { warning?: boolean }[] };
+  assert.ok(parsedCheck.problems.length >= 4);
+  assert.ok(parsedCheck.problems.every((problem) => problem.warning === true));
+
+  const setOther = await fresh.run(["backend", "set", "fake", "--off"]);
+  assert.equal(setOther.exitCode, 0, `${setOther.stdout ?? ""}${setOther.stderr ?? ""}`);
+  assert.match(setOther.stdout ?? "", /Warnings:/);
+  assert.equal((fresh.loaded.configuration.document.backends[0]!.fields as Record<string, unknown>)["some-future-field"], futureValue);
+  assert.equal(fresh.loaded.configuration.secrets.fake?.["future-secret"], futureSecret);
+
+  const refusedSet = await fresh.run(["backend", "set", "fake", "--field", "some-future-field=changed"]);
+  assert.notEqual(refusedSet.exitCode, 0);
+  const refusedTypo = await fresh.run(["backend", "set", "fake", "--field", "mistyped-field=1"]);
+  assert.notEqual(refusedTypo.exitCode, 0);
+
+  const unsetPlain = await fresh.run(["backend", "set", "fake", "--unset", "some-future-field"]);
+  assert.equal(unsetPlain.exitCode, 0, `${unsetPlain.stdout ?? ""}${unsetPlain.stderr ?? ""}`);
+  assert.equal("some-future-field" in fresh.loaded.configuration.document.backends[0]!.fields, false);
+  assert.ok(!(unsetPlain.stdout ?? "").includes(futureValue));
+
+  const unsetSecret = await fresh.run(["backend", "set", "fake", "--unset", "future-secret"]);
+  assert.equal(unsetSecret.exitCode, 0, `${unsetSecret.stdout ?? ""}${unsetSecret.stderr ?? ""}`);
+  assert.equal(fresh.loaded.configuration.secrets.fake?.["future-secret"], undefined);
+  assert.ok(!(unsetSecret.stdout ?? "").includes(futureSecret));
+
+  const refusedUnset = await fresh.run(["backend", "set", "fake", "--unset", "not-stored-anywhere"]);
+  assert.notEqual(refusedUnset.exitCode, 0);
+});
+
+test("changed or new unknown keys on an off backend with no boxes are refused instead of dropped", async () => {
+  const { dir } = await start();
+  const root = tempDir("config-cli-off-unknown");
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "bb-box",
+    sdk: {
+      threads: { get: async () => undefined },
+      system: { machineEnvironment: async () => ({ builtInGit: { status: "logged in", statusMessage: "" }, variables: [] }) },
+      projects: { list: async () => [], machineEnvironment: async () => ({ builtInGit: { status: "logged in", statusMessage: "" }, inheritedVariables: [], variables: [] }) },
+    } as never,
+  });
+  await bb.storage.kv.set(INSTALL_ID_KEY, "earlier02");
+  await bb.storage.kv.set("config/document", {
+    schema: 1,
+    revision: 1,
+    backends: [{ id: "fake", type: "fake", enabled: false, "future-obj": true, fields: { "future-flag": true } }],
+    kinds: {},
+    general: {},
+  });
+  const loaded: BbBox = await setup(bb, { drivers: [fakeDriver(root)], daemonParent: join(root, "no-daemon") });
+  disposals.push(() => harness.lifecycle.dispose());
+  const run = (args: string[], cwd?: string) => harness.behavior.runCli(args, cwd ? { cwd } : undefined);
+
+  const base = JSON.parse((await run(["config", "show", "--json"])).stdout ?? "") as { revision: number; backends: { fields: Record<string, unknown>; [key: string]: unknown }[] };
+  const changed = structuredClone(base);
+  changed.backends[0]!.fields["future-flag"] = false;
+  writeFileSync(join(dir, "off-changed.json"), JSON.stringify(changed));
+  const changedRes = await run(["config", "apply", "off-changed.json", "--json"], dir);
+  assert.equal(changedRes.exitCode, 1);
+  assert.equal(loaded.configuration.document.revision, 1);
+  assert.equal((loaded.configuration.document.backends[0]!.fields as Record<string, unknown>)["future-flag"], true);
+
+  const typo = structuredClone(base);
+  typo.backends[0]!.fields["mistyped-flag"] = true;
+  writeFileSync(join(dir, "off-typo.json"), JSON.stringify(typo));
+  const typoRes = await run(["config", "apply", "off-typo.json", "--json"], dir);
+  assert.equal(typoRes.exitCode, 1);
+  assert.equal(loaded.configuration.document.revision, 1);
+  assert.equal("mistyped-flag" in loaded.configuration.document.backends[0]!.fields, false);
+
+  const changedObj = structuredClone(base);
+  changedObj.backends[0]!["future-obj"] = false;
+  writeFileSync(join(dir, "off-obj.json"), JSON.stringify(changedObj));
+  const objRes = await run(["config", "apply", "off-obj.json", "--json"], dir);
+  assert.equal(objRes.exitCode, 1);
+  assert.equal(loaded.configuration.document.revision, 1);
+
+  writeFileSync(join(dir, "off-same.json"), JSON.stringify(base));
+  const sameRes = await run(["config", "apply", "off-same.json", "--json"], dir);
+  assert.equal(sameRes.exitCode, 0, `${sameRes.stdout ?? ""}${sameRes.stderr ?? ""}`);
+  assert.equal(loaded.configuration.document.revision, 2);
+  assert.equal((loaded.configuration.document.backends[0]!.fields as Record<string, unknown>)["future-flag"], true);
+  assert.equal((loaded.configuration.document.backends[0] as unknown as Record<string, unknown>)["future-obj"], true);
+});
+
+test("export and CLI edits keep secret-shaped unknown plain JSON intact while stripping versions from real secrets", async () => {
+  const { dir } = await start();
+  const root = tempDir("config-cli-secret-shaped");
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "bb-box",
+    sdk: {
+      threads: { get: async () => undefined },
+      system: { machineEnvironment: async () => ({ builtInGit: { status: "logged in", statusMessage: "" }, variables: [] }) },
+      projects: { list: async () => [], machineEnvironment: async () => ({ builtInGit: { status: "logged in", statusMessage: "" }, inheritedVariables: [], variables: [] }) },
+    } as never,
+  });
+  await bb.storage.kv.set(INSTALL_ID_KEY, "earlier03");
+  const futureState = { set: true, version: 7 };
+  const futureExtra = { set: true, extra: "keep" };
+  await bb.storage.kv.set("config/document", {
+    schema: 1,
+    revision: 1,
+    backends: [{ id: "fake", type: "fake", enabled: true, fields: { address: "192.0.2.10", "future-state": futureState, "future-extra": futureExtra } }],
+    kinds: {},
+    general: {},
+  });
+  await bb.storage.kv.set("config/secrets", { fake: { token: TOKEN, "future-secret": "FutureStoredSecretZ5q1" } });
+  const loaded: BbBox = await setup(bb, { drivers: [fakeDriver(root)], daemonParent: join(root, "no-daemon") });
+  disposals.push(() => harness.lifecycle.dispose());
+  const run = (args: string[], cwd?: string) => harness.behavior.runCli(args, cwd ? { cwd } : undefined);
+
+  const shown = await run(["config", "show", "--json"]);
+  assert.equal(shown.exitCode, 0);
+  const exported = JSON.parse(shown.stdout ?? "") as { backends: { fields: Record<string, unknown> }[] };
+  assert.deepEqual(exported.backends[0]!.fields["future-state"], futureState);
+  assert.deepEqual(exported.backends[0]!.fields["future-extra"], futureExtra);
+  assert.deepEqual(exported.backends[0]!.fields.token, { set: true });
+  assert.deepEqual(exported.backends[0]!.fields["future-secret"], { set: true });
+
+  writeFileSync(join(dir, "secret-shaped.json"), shown.stdout ?? "");
+  const checked = await run(["config", "check", "secret-shaped.json"], dir);
+  assert.equal(checked.exitCode, 0, `${checked.stdout ?? ""}${checked.stderr ?? ""}`);
+
+  const labeledOn = await run(["backend", "set", "fake", "--label", "Example", "--no-doctor"]);
+  assert.equal(labeledOn.exitCode, 0, `${labeledOn.stdout ?? ""}${labeledOn.stderr ?? ""}`);
+  assert.deepEqual(loaded.configuration.document.backends[0]!.fields["future-state"], futureState);
+  assert.deepEqual(loaded.configuration.document.backends[0]!.fields["future-extra"], futureExtra);
+  assert.equal(loaded.configuration.secrets.fake?.["future-secret"], "FutureStoredSecretZ5q1");
+
+  assert.equal((await run(["backend", "set", "fake", "--off", "--no-doctor"])).exitCode, 0);
+  const labeledOff = await run(["backend", "set", "fake", "--label", "Example Two", "--no-doctor"]);
+  assert.equal(labeledOff.exitCode, 0, `${labeledOff.stdout ?? ""}${labeledOff.stderr ?? ""}`);
+  assert.deepEqual(loaded.configuration.document.backends[0]!.fields["future-state"], futureState);
+  assert.deepEqual(loaded.configuration.document.backends[0]!.fields["future-extra"], futureExtra);
+  assert.equal(loaded.configuration.secrets.fake?.["future-secret"], "FutureStoredSecretZ5q1");
+});
+
+test("config check reports omitted stored unknown keys without leaking names or values, and unset --check clears unknown secret warnings", async () => {
+  const { dir } = await start();
+  const root = tempDir("config-cli-preview-unknown");
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "bb-box",
+    sdk: {
+      threads: { get: async () => undefined },
+      system: { machineEnvironment: async () => ({ builtInGit: { status: "logged in", statusMessage: "" }, variables: [] }) },
+      projects: { list: async () => [], machineEnvironment: async () => ({ builtInGit: { status: "logged in", statusMessage: "" }, inheritedVariables: [], variables: [] }) },
+    } as never,
+  });
+  await bb.storage.kv.set(INSTALL_ID_KEY, "earlier04");
+  await bb.storage.kv.set("config/document", {
+    schema: 1,
+    revision: 1,
+    backends: [
+      {
+        id: "fake",
+        type: "fake",
+        enabled: true,
+        fields: { address: "192.0.2.10", "future-a": true, "future-b": "SecretLikeValueW4k9" },
+      },
+    ],
+    kinds: {},
+    general: {},
+  });
+  await bb.storage.kv.set("config/secrets", { fake: { token: TOKEN, "future-secret": "FutureStoredSecretP3m8" } });
+  const loaded: BbBox = await setup(bb, { drivers: [fakeDriver(root)], daemonParent: join(root, "no-daemon") });
+  disposals.push(() => harness.lifecycle.dispose());
+  const run = (args: string[], cwd?: string) => harness.behavior.runCli(args, cwd ? { cwd } : undefined);
+
+  const exported = JSON.parse((await run(["config", "show", "--json"])).stdout ?? "") as { backends: { fields: Record<string, unknown> }[] };
+  delete exported.backends[0]!.fields["future-b"];
+  delete exported.backends[0]!.fields["future-secret"];
+  writeFileSync(join(dir, "omit-b.json"), JSON.stringify(exported));
+
+  const checked = await run(["config", "check", "omit-b.json"], dir);
+  assert.equal(checked.exitCode, 0, `${checked.stdout ?? ""}${checked.stderr ?? ""}`);
+  assert.match(checked.stdout ?? "", /It would change:/);
+  assert.match(checked.stdout ?? "", /Unknown field future-b: Removed/);
+  assert.doesNotMatch(checked.stdout ?? "", /It would change nothing\./);
+  assert.doesNotMatch(checked.stdout ?? "", /future-secret.*Removed/);
+  assert.doesNotMatch(checked.stdout ?? "", /#\d+/);
+  assert.ok(!(checked.stdout ?? "").includes("SecretLikeValueW4k9"));
+
+  const unsetCheck = await run(["backend", "set", "fake", "--unset", "future-secret", "--check", "--json"]);
+  assert.equal(unsetCheck.exitCode, 0, `${unsetCheck.stdout ?? ""}${unsetCheck.stderr ?? ""}`);
+  const parsedUnsetCheck = JSON.parse(unsetCheck.stdout ?? "") as { changes: { path: string; words: string }[]; problems: { path: string; warning?: boolean }[] };
+  assert.deepEqual(parsedUnsetCheck.changes, [{ path: "backends.fake.future-secret", words: "cleared" }]);
+  assert.equal(parsedUnsetCheck.problems.some((problem) => problem.path === "backends.fake.future-secret"), false);
+
+  const unsetApply = await run(["backend", "set", "fake", "--unset", "future-secret", "--no-doctor", "--json"]);
+  assert.equal(unsetApply.exitCode, 0, `${unsetApply.stdout ?? ""}${unsetApply.stderr ?? ""}`);
+  assert.equal(loaded.configuration.secrets.fake?.["future-secret"], undefined);
+});
+
+test("kept-key warning names the real secret key instead of token, config apply of an unchanged export keeps every unknown key, and retired fields are not reported removed", async () => {
+  const { dir } = await start();
+  const root = tempDir("config-cli-named-warning");
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "bb-box",
+    sdk: {
+      threads: { get: async () => undefined },
+      system: { machineEnvironment: async () => ({ builtInGit: { status: "logged in", statusMessage: "" }, variables: [] }) },
+      projects: { list: async () => [], machineEnvironment: async () => ({ builtInGit: { status: "logged in", statusMessage: "" }, inheritedVariables: [], variables: [] }) },
+    } as never,
+  });
+  await bb.storage.kv.set(INSTALL_ID_KEY, "earlier05");
+  await bb.storage.kv.set("config/document", {
+    schema: 1,
+    revision: 1,
+    backends: [
+      {
+        id: "tart",
+        type: "tart",
+        enabled: true,
+        "future-backend-key": "kept-obj",
+        fields: { "linux-image": "example-linux", "future-field": "SecretFieldValueK2w1", "old-retired": true },
+        hosts: [
+          {
+            name: "mac1",
+            enabled: true,
+            "future-host-key": "kept-host-obj",
+            fields: {
+              address: "192.0.2.20",
+              user: "admin",
+              "host-keys": "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMadeUpKeyForTestsOnly00000000000000000000",
+              "future-host-field": { a: 1 },
+            },
+          },
+        ],
+      },
+    ],
+    kinds: {},
+    general: {},
+  });
+  await bb.storage.kv.set("config/secrets", { tart: { "future-secret": "FutureStoredSecretQ9r3" } });
+  const tartWithRetired: BackendDriver<any> = { ...tartDriver, retiredFields: ["old-retired"] };
+  const loaded: BbBox = await setup(bb, { drivers: [tartWithRetired], daemonParent: join(root, "no-daemon") });
+  disposals.push(() => harness.lifecycle.dispose());
+  const run = (args: string[], cwd?: string) => harness.behavior.runCli(args, cwd ? { cwd } : undefined);
+
+  const exportedRaw = (await run(["config", "show", "--json"])).stdout ?? "";
+  writeFileSync(join(dir, "unchanged.json"), exportedRaw);
+  const checkedJson = JSON.parse((await run(["config", "check", "unchanged.json", "--json"], dir)).stdout ?? "") as { problems: { path: string; message: string; warning?: boolean }[]; changes: string };
+  assert.ok(checkedJson.problems.some((problem) => problem.warning && problem.path === "backends.tart.future-secret" && problem.message.includes("future-secret")));
+  assert.ok(checkedJson.problems.every((problem) => !problem.path.includes("#")));
+  assert.ok(!checkedJson.changes.includes("old-retired"), "retired field omitted from draft is not reported removed");
+
+  const applied = await run(["config", "apply", "unchanged.json"], dir);
+  assert.equal(applied.exitCode, 0, `${applied.stdout ?? ""}${applied.stderr ?? ""}`);
+  const after = loaded.configuration.document.backends[0] as unknown as Record<string, unknown>;
+  assert.equal(after["future-backend-key"], "kept-obj");
+  assert.equal((after.fields as Record<string, unknown>)["future-field"], "SecretFieldValueK2w1");
+  assert.equal("old-retired" in (after.fields as Record<string, unknown>), false);
+  const hostAfter = (after.hosts as Record<string, unknown>[])[0]!;
+  assert.equal(hostAfter["future-host-key"], "kept-host-obj");
+  assert.deepEqual((hostAfter.fields as Record<string, unknown>)["future-host-field"], { a: 1 });
+  assert.equal(loaded.configuration.secrets.tart?.["future-secret"], "FutureStoredSecretQ9r3");
+});
+
 test("a word the command line parser refuses is named by its place, never its text, plain or --json", async () => {
   const { cli, seen, dir } = await start();
   writeFileSync(join(dir, "empty.json"), "{}");

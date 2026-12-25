@@ -55,9 +55,12 @@ Do not install an older BB Box while a rebuild is unfinished. One without this f
 
 ## Remove a machine
 
-`bb box machines remove <machine>` keeps the machine's home volume. Add `--delete-home` to delete it with the machine. With `--json` the answer has `"home": "kept"` or `"home": "deleted"`, which is what BB Box told the backend to do. A refusal exits 1 with a code, as above.
+Removing a machine that has a home volume keeps the volume by default, in the panel and on the command line.
 
-A machine you transferred to a thread stays yours. Its home volume is kept when that thread ends, and when you release the machine there. The machine's container is deleted, so everything outside the volumes is lost. To delete such a volume, use `docker volume rm` as below.
+- In BB Box's panel, the remove dialog names the kept home volume and offers a separate checkbox, off by default, to delete the home volume with the machine.
+- `bb box machines remove <machine>` keeps the machine's home volume and names it in the answer. Add `--delete-home` to delete it with the machine. With `--json` the answer has `"home": "kept"`, `"home": "deleted"`, `"home": "none"` (when the machine has no home volume) or `"home": "unknown"` (when BB Box could not check the volume after removal). The value reports what happened on the host, including when removing a machine that never finished starting. With `--delete-home` on a machine that has no home volume, it removes the machine and says there was none. A refusal exits 1 with a code, as above.
+
+A machine you transferred to a thread stays yours. Its home volume is kept when that thread ends, and when you release the machine there, and the panel's release dialog and transfer text say so. The machine's container is deleted, so everything outside the volumes is lost. To delete such a volume, use `docker volume rm` as below.
 
 Every other release deletes the home volume with the box: a thread's own box when its thread ends, and a spare replaced for a newer image.
 
@@ -67,7 +70,7 @@ Do not delete a box's container outside BB Box, as `docker rm` and `docker conta
 
 While another container mounts the volume, such as one for a backup, Docker does not delete it. The machine then stays in `bb box list --all` as being released, and BB Box's sweep deletes the volume once it is free.
 
-A kept volume stays until you remove it. `bb box doctor` lists them under **Kept home volumes**, with the sizes it has time to measure. To remove one:
+A kept volume stays until you remove it. `bb box doctor` and the backend's checks in settings list them under **Kept home volumes** as a passing check, with the sizes they have time to measure and how to attach or remove one. To remove one:
 
 ```sh
 docker volume rm bbbox-<box ID>-home

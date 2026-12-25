@@ -1,7 +1,19 @@
 import type { OfferedKind } from "../backends/index.ts";
-import { KeptHomeRefusal, type Backend, type KeptHomeProbe } from "../backends/types.ts";
+import { homeVolumeState, KeptHomeRefusal, type Backend, type HomeVolumeState, type KeptHomeProbe } from "../backends/types.ts";
 import { PRODUCT } from "../brand.ts";
 import { BoxError, OPERATOR, ownedByThread, type BoxRecord, type ThreadAnswer } from "./boxes.ts";
+
+export function boxHomeVolumeState(
+  box: Pick<BoxRecord, "guest" | "keptHome" | "keptHomeVolume">,
+  backend?: Pick<Backend, "homeVolume"> | null,
+): HomeVolumeState {
+  const fromGuest = homeVolumeState(box.guest, backend);
+  if (fromGuest.is === "volume") return fromGuest;
+  if (box.keptHome) {
+    return box.keptHomeVolume ? { is: "volume", name: box.keptHomeVolume } : { is: "unknown" };
+  }
+  return fromGuest;
+}
 
 const VALID_BOX_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
@@ -100,7 +112,12 @@ function backendWords(backend: Backend): string {
   return backend.label.includes(backend.id) ? backend.label : `${backend.label} (${backend.id})`;
 }
 
-export async function findKeptHomeOffer(options: FindKeptHomeOptions): Promise<OfferedKind> {
+export interface FoundKeptHomeOffer {
+  readonly offer: OfferedKind;
+  readonly homeVolume: string;
+}
+
+export async function findKeptHomeOffer(options: FindKeptHomeOptions): Promise<FoundKeptHomeOffer> {
   const { offers, activeBackends, named, boxId, kind, signal } = options;
   const offerByBackend = new Map(offers.map((offer) => [offer.backend.id, offer]));
 
@@ -192,5 +209,5 @@ export async function findKeptHomeOffer(options: FindKeptHomeOptions): Promise<O
     const fact = `A ${chosen.offer.kind.label} box cannot become a BB machine, so it cannot be one of your machines.`;
     throw new BoxError("unsupported", fact, fact);
   }
-  return chosen.offer;
+  return { offer: chosen.offer, homeVolume: chosen.probe.name };
 }

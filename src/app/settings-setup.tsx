@@ -199,21 +199,38 @@ function useChecks() {
   return checks;
 }
 
-function CheckResult({ report, problems, failure, cleared }: { report: DoctorReport | null; problems: readonly { readonly path: string; readonly message: string }[]; failure: string | null; cleared: string | null }) {
+function CheckResult({ report, problems, failure, cleared }: { report: DoctorReport | null; problems: readonly { readonly path: string; readonly message: string; readonly warning?: true }[]; failure: string | null; cleared: string | null }) {
   const [all, setAll] = useState(false);
   if (cleared) return <p className="text-xs leading-snug text-warning-text">{cleared}</p>;
   if (failure) return <p className="text-xs leading-snug text-destructive-text">The check could not run: {failure}</p>;
   if (!report) {
-    return problems.length ? (
-      <Card className="space-y-1 px-4 py-3 text-xs leading-snug">
-        <p className="text-foreground">The checks need these fixed first:</p>
-        <ul className="list-disc space-y-0.5 pl-5 text-destructive-text">
-          {problems.map((problem) => (
-            <li key={`${problem.path} ${problem.message}`}>{problem.message}</li>
-          ))}
-        </ul>
+    const errors = problems.filter((problem) => !problem.warning);
+    const warnings = problems.filter((problem) => problem.warning);
+    if (!errors.length && !warnings.length) return null;
+    return (
+      <Card className="space-y-2 px-4 py-3 text-xs leading-snug">
+        {errors.length ? (
+          <div className="space-y-1">
+            <p className="text-foreground">The checks need these fixed first:</p>
+            <ul className="list-disc space-y-0.5 pl-5 text-destructive-text">
+              {errors.map((problem) => (
+                <li key={`${problem.path} ${problem.message}`}>{problem.message}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        {warnings.length ? (
+          <div className="space-y-1">
+            <p className="text-foreground">Warnings:</p>
+            <ul className="list-disc space-y-0.5 pl-5 text-warning-text">
+              {warnings.map((problem) => (
+                <li key={`${problem.path} ${problem.message}`} className="break-words">{problem.message}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
       </Card>
-    ) : null;
+    );
   }
   const look = draftLook(report);
   const shown = report.checks.filter((check) => check.status === "fail" || check.status === "warn");

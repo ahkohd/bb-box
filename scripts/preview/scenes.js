@@ -325,7 +325,7 @@ function configState(options = {}) {
         : { id: "proxmox-lxc", type: "proxmox-lxc", label: "Proxmox LXC", form: "LXC", state: "misconfigured", problems: [{ path: "backends.proxmox-lxc.token-secret", message: "Set the Proxmox API token secret." }], boxes: 0, kinds: [], doctor: null, warmShort: [] },
       { id: "tart", type: "tart", label: "Tart", form: "VM", state: "off", problems: [], boxes: 0, kinds: [], doctor: null, warmShort: [] },
     ],
-    problems: tokenSet ? [] : [{ path: "backends.proxmox-lxc.token-secret", message: "Set the Proxmox API token secret." }],
+    problems: options.problems ?? (tokenSet ? [] : [{ path: "backends.proxmox-lxc.token-secret", message: "Set the Proxmox API token secret." }]),
     migrated: { at: now - 3 * 3600_000, version: "0.2.0" },
   };
 }
@@ -1420,6 +1420,120 @@ export const scenes = {
       await wait(400);
     },
   },
+  "boxes-page-remove-home": {
+    slot: "boxes-page",
+    width: 900,
+    height: 620,
+    props: { subPath: "" },
+    rpc: rpc([box(), desktop], {
+      machines: [
+        {
+          box: {
+            ...MACHINES[0].box,
+            form: "Docker",
+            backendLabel: "Docker on pve1",
+            homeVolume: "bbbox-bx1-home",
+          },
+          threads: MACHINES[0].threads,
+        },
+        MACHINES[1],
+      ],
+    }),
+    threads: { [THREAD]: "Add dark mode" },
+    after: async (root) => {
+      openMenu(root, "build-1 actions");
+      await wait(300);
+      click(document.body, "menuitem", "Remove…");
+      await wait(400);
+    },
+  },
+  "boxes-page-remove-home-ticked": {
+    slot: "boxes-page",
+    width: 900,
+    height: 620,
+    props: { subPath: "" },
+    rpc: rpc([box(), desktop], {
+      machines: [
+        {
+          box: {
+            ...MACHINES[0].box,
+            form: "Docker",
+            backendLabel: "Docker on pve1",
+            homeVolume: "bbbox-bx1-home",
+          },
+          threads: MACHINES[0].threads,
+        },
+        MACHINES[1],
+      ],
+    }),
+    threads: { [THREAD]: "Add dark mode" },
+    after: async (root) => {
+      openMenu(root, "build-1 actions");
+      await wait(300);
+      click(document.body, "menuitem", "Remove…");
+      await wait(400);
+      document.body.querySelector('input[type="checkbox"]')?.click();
+      await wait(200);
+    },
+  },
+  "boxes-page-remove-home-ticked-narrow": {
+    slot: "boxes-page",
+    width: 360,
+    height: 640,
+    viewport: 360,
+    props: { subPath: "" },
+    rpc: rpc([box(), desktop], {
+      machines: [
+        {
+          box: {
+            ...MACHINES[0].box,
+            form: "Docker",
+            backendLabel: "Docker on pve1",
+            homeVolume: "bbbox-bx1-home",
+          },
+          threads: MACHINES[0].threads,
+        },
+        MACHINES[1],
+      ],
+    }),
+    threads: { [THREAD]: "Add dark mode" },
+    after: async (root) => {
+      openMenu(root, "build-1 actions");
+      await wait(300);
+      click(document.body, "menuitem", "Remove…");
+      await wait(400);
+      document.body.querySelector('input[type="checkbox"]')?.click();
+      await wait(200);
+    },
+  },
+  "boxes-page-remove-home-narrow": {
+    slot: "boxes-page",
+    width: 360,
+    height: 640,
+    viewport: 360,
+    props: { subPath: "" },
+    rpc: rpc([box(), desktop], {
+      machines: [
+        {
+          box: {
+            ...MACHINES[0].box,
+            form: "Docker",
+            backendLabel: "Docker on pve1",
+            homeVolume: "bbbox-bx1-home",
+          },
+          threads: MACHINES[0].threads,
+        },
+        MACHINES[1],
+      ],
+    }),
+    threads: { [THREAD]: "Add dark mode" },
+    after: async (root) => {
+      openMenu(root, "build-1 actions");
+      await wait(300);
+      click(document.body, "menuitem", "Remove…");
+      await wait(400);
+    },
+  },
   "boxes-page-starting": { slot: "boxes-page", width: 900, props: { subPath: "" }, rpc: rpc([starting, desktop]), threads: { [THREAD]: "Add dark mode" } },
   "settings": { slot: "settings", width: 860, props: {}, rpc: rpc([], { machines: MACHINES }) },
   // First run in settings (the setup job): no backend on, so the Box panel's offer leads the page.
@@ -1586,6 +1700,53 @@ export const scenes = {
       await wait(300);
       click(root, "button", "Advanced");
       await wait(300);
+    },
+  },
+  "settings-kept-keys": {
+    slot: "settings",
+    width: 860,
+    props: {},
+    rpc: rpc([], {
+      config: {
+        drivers: [NAMESPACE_DRIVER],
+        kinds: [
+          ...KIND_INFO,
+          { id: "linux-desktop-wayland-cpu", label: "Linux desktop (Wayland)", description: "A Linux desktop on Wayland, drawn by the CPU.", gpu: false, desktop: true, os: "linux", arch: "x86_64", features: [], docker: false, drivers: ["namespace"], spares: { ready: 0, making: 0 } },
+          { id: "ios", label: "iOS", description: "An iOS Simulator device.", gpu: false, desktop: true, os: "macos", arch: "arm64", features: [], docker: false, drivers: ["namespace"], spares: { ready: 0, making: 0 } },
+        ],
+        document: {
+          schema: 1,
+          revision: 4,
+          backends: [
+            { id: "namespace", type: "namespace", enabled: true, fields: { token: { set: true }, "some-future-field": true, "future-secret": { set: true } } },
+          ],
+          kinds: {},
+          general: {},
+        },
+        backends: [
+          {
+            id: "namespace",
+            type: "namespace",
+            label: "Namespace",
+            form: "VM",
+            state: "active",
+            problems: [],
+            boxes: 1,
+            kinds: ["macos", "macos-desktop", "ios"],
+            doctor: { report: { ok: true, summary: "Namespace answers", checks: [{ id: "namespace.api", name: "Namespace API", status: "ok", detail: "Namespace answered.", fix: null }], notes: [] }, at: now - 60_000 },
+            warmShort: [],
+            unknownSecretFields: ["future-secret"],
+          },
+        ],
+        problems: [
+          { path: "backends.namespace.some-future-field", message: 'Backend namespace has unknown field "some-future-field". It is kept, not used. A newer version of BB Box may have written it.', warning: true },
+          { path: "backends.namespace.future-secret", message: 'Backend namespace has unknown secret field "future-secret". It is kept, not used. A newer version of BB Box may have written it.', warning: true },
+        ],
+      },
+    }),
+    after: async (root) => {
+      root.querySelector('button[aria-label="Namespace"]')?.click();
+      await wait(400);
     },
   },
   "settings-backend-kinds": {

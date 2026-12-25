@@ -4,7 +4,7 @@ import { BoxDialog, DialogButton, useDialogAction } from "./box-dialog.tsx";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
-import { withoutSecretVersions, type Problem } from "../core/document.ts";
+import { backendSecretFields, withoutSecretVersions, type Problem } from "../core/document.ts";
 import type { ConfigState, Contract } from "../plugin/contract.ts";
 import { ago } from "./box-words.ts";
 import { Badge, message } from "./common.tsx";
@@ -269,7 +269,8 @@ function CheckResult({ draft, current, text }: { draft: ImportDraft; current: Im
       {outcome?.kind === "read" ? (
         <>
           <ProblemList tone="bad" title="Apply waits until these are fixed in the file:" items={outcome.blockers} />
-          <ProblemList tone="warn" title="BB Box's checks found these problems. A problem in a backend that is off is saved with it; any other stops Apply:" items={problemWords(outcome.problems)} />
+          <ProblemList tone="warn" title="BB Box's checks found these problems. A problem in a backend that is off is saved with it; any other stops Apply:" items={problemWords(outcome.problems.filter((problem) => !problem.warning))} />
+          <ProblemList tone="warn" title="Warnings:" items={problemWords(outcome.problems.filter((problem) => problem.warning))} />
           <ProblemList tone="info" title="Not in the file, so not set. Give each in the file, or on its page after:" items={outcome.unset} />
         </>
       ) : null}
@@ -389,7 +390,7 @@ function ExportRow() {
     const timer = setTimeout(() => setCopied(null), COPIED_SHOWN_MS);
     return () => clearTimeout(timer);
   }, [copied]);
-  const text = exportedText(withoutSecretVersions(state.document));
+  const text = exportedText(withoutSecretVersions(state.document, backendSecretFields(state)));
   const secrets = secretsToGive(state);
   const download = () => {
     const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));

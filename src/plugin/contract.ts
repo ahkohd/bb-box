@@ -371,7 +371,7 @@ export const contract = defineRpcContract({
     output: boxResult,
   },
   /** Without `force`, one a thread is working on is left alone, and the answer names the threads. */
-  "machines.remove": { input: machineRef.extend({ force: z.boolean().optional(), deleteKept: z.boolean().optional() }), output: boxResult },
+  "machines.remove": { input: machineRef.extend({ force: z.boolean().optional(), deleteKept: z.boolean().optional(), deleteHome: z.boolean().optional() }), output: boxResult },
   "machines.stop": { input: machineRef.extend({ force: z.boolean().optional() }), output: boxResult },
   "machines.start": { input: machineRef, output: boxResult },
   "machines.resize": { input: machineRef.merge(resizing), output: z.custom<ResizeResult>() },

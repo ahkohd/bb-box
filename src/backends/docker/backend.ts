@@ -91,7 +91,7 @@ import { sizesCheck } from "../fit.ts";
 import { endpointOf } from "../../host/relay.ts";
 import { ATTACH_PING, forwarderReason, isLocalhost, readAfterHalfClose } from "./attach.ts";
 import { DockerCli, LABELS, NO_SUCH, abortable, sshReuse, type ContainerInfo, type DockerInfo, type DockerResult } from "./cli.ts";
-import { BOX_START, boxVolumeName, containerName, createArgs, dockerVolumeCreateArgs, dockerVolumesOfArgs, HOME_FOLDER, HOME_LABEL, homeVolumeCreateArgs, homeVolumeName, homeVolumesArgs, hostnameOf, isParkedName, parkedName, REBUILD_ATTEMPT_LABEL, REBUILD_FROM_LABEL, VOLUME_OF, type BoxContainerSettings, type FirstStart } from "./box-container.ts";
+import { BOX_START, boxVolumeName, containerName, createArgs, dockerVolumeCreateArgs, dockerVolumesOfArgs, HOME_FOLDER, HOME_LABEL, homeVolumeCreateArgs, homeVolumeName, homeVolumesArgs, hostnameOf, isParkedName, labelledHomeVolumesArgs, parkedName, REBUILD_ATTEMPT_LABEL, REBUILD_FROM_LABEL, VOLUME_OF, type BoxContainerSettings, type FirstStart } from "./box-container.ts";
 import { inspectKeptHome, keptHomeProbeOf, requireVolumesUnmounted, type KeptHomePlan, type KeptHomePlanResult } from "./kept-home.ts";
 import { containerLxcfsProbeArgs, lxcfsFromContainerProbe, lxcfsFromProbe, lxcfsProbeArgs, type LxcfsOnHost } from "./lxcfs.ts";
 import { allotCpus, cpusBothAllow, cpusToPinTo, daemonCpusFromRefusal, formatCpuList, hostCpusFromProbe, movesOntoFreeCpus, resizeCpus, type CpuList } from "./cpus.ts";
@@ -390,7 +390,7 @@ function formatMiB(value: number): string {
 export { containerName, hostnameOf };
 
 function keepsHomeInVolume(guest: Guest): boolean {
-  return guest.data?.home === "volume";
+  return guest.homeVolume !== null && guest.data?.home === "volume";
 }
 
 function powerOf(status: string): PowerState {
@@ -464,14 +464,16 @@ function withSize(record: ImageRecord | null, sizeBytes: number | null): ImageRe
   return record && sizeBytes !== null ? { ...record, sizeGiB: Math.round((sizeBytes / 1024 ** 3) * 10) / 10 } : record;
 }
 
-function dataOf(container: ContainerInfo, card: string | null, part: GpuPart): Record<string, string> {
+function dataOf(container: ContainerInfo, card: string | null, part: GpuPart, homeVolume: string | null = null): Record<string, string> {
   const box = container.labels[LABELS.box];
   const gpu = container.labels[LABELS.gpu];
   const sandboxAppArmor = container.labels[LABELS.sandboxAppArmor];
+  const enrolKey = container.labels[LABELS.enrolKey];
   return {
     containerId: container.id,
-    ...(container.homeVolume ? { home: "volume" } : {}),
+    ...(homeVolume ? { home: "volume" } : {}),
     ...(box ? { box } : {}),
+    ...(enrolKey ? { enrolKey } : {}),
     ...(gpu ? { gpu, part } : {}),
     ...(card ? { card } : {}),
     ...(sandboxAppArmor ? { sandboxAppArmor } : {}),
@@ -1610,9 +1612,11 @@ export class DockerBackend implements Backend {
         const checked = await this.#cardFacts(box, container, made, placedCard, step, signal);
         if (checked.is === "facts") {
           const claimed = guest(this.#address(container), sizeOf(container), container.labels[LABELS.sandboxAppArmor] || null, true);
+          const ownedHome = await this.#ownedHomeVolume(container, box.boxId, signal);
           const ready: Guest = {
             ...claimed,
-            data: { ...claimed.data, containerId: container.id, ...(container.homeVolume ? { home: "volume" } : {}) },
+            homeVolume: ownedHome,
+            data: { ...claimed.data, containerId: container.id, ...(ownedHome ? { home: "volume" } : {}) },
             ...(checked.facts.length ? { facts: checked.facts } : {}),
             ...(made.card && made.part !== "none" ? { claim: claimOf(made.card, made.part, 1) } : {}),
           };
@@ -1753,7 +1757,8 @@ export class DockerBackend implements Backend {
 
     const [container] = await this.#cli.inspect([name], signal);
     if (!container) throw new Error(`The container ${name} went from ${this.#host} as ${PRODUCT} made it.`);
-    const guest: Guest = { ref: name, host: this.#host, address: null, size: sizeOf(container), data: dataOf(container, made.card, made.part) };
+    const ownedHome = await this.#ownedHomeVolume(container, box.boxId, signal);
+    const guest: Guest = { ref: name, host: this.#host, address: null, size: sizeOf(container), homeVolume: ownedHome, data: dataOf(container, made.card, made.part, ownedHome) };
     await hooks.claimed(guest);
     return guest;
   }
@@ -1888,15 +1893,16 @@ export class DockerBackend implements Backend {
           throw new Error(`The new container for box ${box.name} on ${this.#host} does not mount the volumes the box keeps.`);
         }
         stops.throwIfAborted();
+        const ownedHome = await this.#ownedHomeVolume(container, box.boxId, stops);
         this.#rebuilding.set(name, container.id);
         return {
           guest: {
-            ref: name, host: this.#host, address: null, size: sizeOf(container),
-            data: { ...dataOf(container, placed.card, placed.part), rebuildFrom: found?.id ?? "", rebuildTo: container.id },
+            ref: name, host: this.#host, address: null, size: sizeOf(container), homeVolume: ownedHome,
+            data: { ...dataOf(container, placed.card, placed.part, ownedHome), rebuildFrom: found?.id ?? "", rebuildTo: container.id },
           },
           from: found?.imageId ?? null,
           to: container.imageId,
-          home: !!container.homeVolume,
+          home: ownedHome !== null,
         };
       } catch (error) {
         try {
@@ -1937,7 +1943,7 @@ export class DockerBackend implements Backend {
     const previousId = guest.data?.containerId;
     if (current && (!attempt || current.labels[REBUILD_ATTEMPT_LABEL] !== attempt)) {
       if (current.id === previousId || (!previousId && !current.labels[REBUILD_ATTEMPT_LABEL])) {
-        return { guest: this.#withContainer(guest, current), is: "original" };
+        return { guest: await this.#withContainer(guest, current, signal), is: "original" };
       }
       throw new Error(`The container ${name} on ${this.#host} does not match this rebuild or its original container.`);
     }
@@ -1945,12 +1951,12 @@ export class DockerBackend implements Backend {
     const old = await this.#owned(parkedName(name), boxId, signal, true);
     signal.throwIfAborted();
     if (current) {
-      if (originalId && old?.id !== originalId) return { guest: this.#withContainer(guest, current), is: "replacement" };
+      if (originalId && old?.id !== originalId) return { guest: await this.#withContainer(guest, current, signal), is: "replacement" };
       await this.#dropRebuildContainer(current.id);
       if (!originalId) return null;
     }
     if (!old || (originalId && old.id !== originalId)) return null;
-    return { guest: this.#withContainer(guest, await this.#returnParked(old, name)), is: "original" };
+    return { guest: await this.#withContainer(guest, await this.#returnParked(old, name), signal), is: "original" };
   }
 
   async endRebuild(guest: Guest, box: BoxIdentity, outcome: RebuildOutcome, signal?: AbortSignal): Promise<Guest> {
@@ -1973,12 +1979,13 @@ export class DockerBackend implements Backend {
           if (old.id !== rebuildFrom) throw new Error(`The parked container for box ${box.name} changed during its rebuild.`);
           await this.#dropRebuildContainer(old.id);
         }
-        return { ...guest, address: this.#address(current), data };
+        const ownedHome = await this.#ownedHomeVolume(current, box.boxId, signal);
+        return { ...guest, address: this.#address(current), homeVolume: ownedHome, data };
       }
       if (current && current.id !== rebuildTo && current.id !== rebuildFrom) {
         throw new Error(`The container ${name} on ${this.#host} does not match this rebuild or its original container.`);
       }
-      if (current?.id === rebuildFrom) return this.#withContainer(guest, current);
+      if (current?.id === rebuildFrom) return await this.#withContainer(guest, current, signal);
       if (!rebuildFrom) {
         if (current) await this.#dropRebuildContainer(current.id);
         return { ...guest, data };
@@ -1986,7 +1993,7 @@ export class DockerBackend implements Backend {
       const old = await this.#owned(parkedName(name), box.boxId, undefined, true);
       if (old?.id !== rebuildFrom) throw new BackendError("gone", `Box ${box.name}'s original container is gone from ${this.#host}.`);
       if (current) await this.#dropRebuildContainer(current.id);
-      return this.#withContainer(guest, await this.#returnParked(old, name));
+      return await this.#withContainer(guest, await this.#returnParked(old, name));
     } catch (error) {
       if (outcome === "keep") this.#rebuilding.set(name, rebuildTo);
       throw error;
@@ -2002,9 +2009,10 @@ export class DockerBackend implements Backend {
     if (result.exitCode !== 0 && !NO_SUCH.test(result.stderr)) throw this.#cli.error("docker container rm", result);
   }
 
-  #withContainer(guest: Guest, container: ContainerInfo): Guest {
+  async #withContainer(guest: Guest, container: ContainerInfo, signal?: AbortSignal): Promise<Guest> {
     const { card, part } = madeOf(guest);
-    return { ...guest, size: sizeOf(container), data: dataOf(container, card, part) };
+    const ownedHome = await this.#ownedHomeVolume(container, this.#boxOf(guest), signal);
+    return { ...guest, size: sizeOf(container), homeVolume: ownedHome, data: dataOf(container, card, part, ownedHome) };
   }
 
   async #returnParked(old: ContainerInfo, name: string, signal?: AbortSignal): Promise<ContainerInfo> {
@@ -2081,7 +2089,8 @@ export class DockerBackend implements Backend {
 
     const [container] = await this.#cli.inspect([name], signal);
     if (!container) throw new Error(`The container ${name} went from ${placed.host} as ${PRODUCT} made it.`);
-    const guest: Guest = { ref: name, host: placed.host, address: null, size: sizeOf(container), data: dataOf(container, made.card, made.part) };
+    const ownedHome = await this.#ownedHomeVolume(container, box.boxId, signal);
+    const guest: Guest = { ref: name, host: placed.host, address: null, size: sizeOf(container), homeVolume: ownedHome, data: dataOf(container, made.card, made.part, ownedHome) };
     await hooks.claim(guest);
     return guest;
   }
@@ -2197,13 +2206,16 @@ export class DockerBackend implements Backend {
     const name = guest.ref;
     if (this.#rebuilding.get(name) === null) throw new Error(`The container ${name} is changing and cannot be released yet.`);
     this.#rebuilding.set(name, null);
-    const failedKeptHome = guest.data?.keptHome === true && guest.data?.containerId === undefined;
+    const failedKeptHome = hooks.failedKeptHome === true || (guest.data?.keptHome === true && guest.data?.containerId === undefined);
     const home = failedKeptHome ? "keep" : (hooks.home ?? "delete");
     const removeDockerData = guest.data?.keptDockerVolume !== true;
-    const onlyAttempt = failedKeptHome && typeof guest.data?.enrolKey === "string" ? guest.data.enrolKey : undefined;
+    const onlyAttempt = failedKeptHome
+      ? (hooks.attempt ?? (typeof guest.data?.enrolKey === "string" ? guest.data.enrolKey : undefined))
+      : undefined;
+    const expectedEnrolKey = typeof guest.data?.enrolKey === "string" ? guest.data.enrolKey : null;
     let removed: string | null;
     try {
-      removed = await this.#remove(name, this.#boxOf(guest), signal, home, { removeDockerData, onlyAttempt });
+      removed = await this.#remove(name, this.#boxOf(guest), signal, home, { removeDockerData, onlyAttempt, expectedEnrolKey });
     } finally {
       this.#rebuilding.delete(name);
     }
@@ -2426,7 +2438,8 @@ export class DockerBackend implements Backend {
       }
       if (from && to.cores < from.cores) await this.#moveSharingBoxes(signal).catch((error) => this.#context.logError("moving boxes onto CPUs a shrink freed", error));
       const [now] = await this.#cli.inspect([found.id], signal);
-      const resized: Guest = { ...guest, size: (now && sizeOf(now)) ?? machineSize(to) };
+      const ownedHome = now ? await this.#ownedHomeVolume(now, this.#boxOf(guest), signal) : undefined;
+      const resized: Guest = { ...guest, size: (now && sizeOf(now)) ?? machineSize(to), ...(ownedHome !== undefined ? { homeVolume: ownedHome } : {}) };
       return gpu ? this.#switchShare(resized, found, gpu, signal) : resized;
     }, signal);
   }
@@ -2560,6 +2573,41 @@ export class DockerBackend implements Backend {
     return id ? id === found.imageId : null;
   }
 
+  homeVolume(guest: Guest): string | null | undefined {
+    return guest.homeVolume;
+  }
+
+  async homeVolumeNow(guest: Guest | null, boxId?: string, signal?: AbortSignal): Promise<string | null | undefined> {
+    let id = boxId ?? (guest ? this.#boxOf(guest) : null);
+    if (!id && guest) {
+      const found = await this.#owned(guest.ref, null, signal, true).catch(() => null);
+      id = found?.labels[LABELS.box] ?? null;
+    }
+    if (!id) return undefined;
+    const volume = homeVolumeName(id);
+    const labels = await this.#dockerVolumeLabels(volume, signal).catch(() => undefined);
+    if (labels === undefined) return undefined;
+    return labels && this.#isOwnHome(id, labels) ? volume : null;
+  }
+
+  async #labelledHomeVolumes(signal?: AbortSignal): Promise<Map<string, string> | null> {
+    try {
+      const listed = await this.#cli.ok([...labelledHomeVolumesArgs(this.#context.installId)], { timeoutMs: 30_000, signal });
+      const found = new Map<string, string>();
+      for (const line of listed.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const [volumeName, boxLabel = ""] = trimmed.split("\t");
+        if (volumeName) found.set(volumeName, boxLabel);
+      }
+      return found;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      this.#context.logError("listing Docker home volumes", error);
+      return null;
+    }
+  }
+
   /** This install's containers, from their labels. */
   async held(signal?: AbortSignal): Promise<HeldGuest[]> {
     const [info, containers] = await Promise.all([
@@ -2569,24 +2617,34 @@ export class DockerBackend implements Backend {
     this.#info = info;
     this.#shareOf(info);
     const parked = new Map(containers.filter((container) => isParkedName(container.name)).map((container) => [container.name, container]));
+    const kept = containers.filter((container) =>
+      !container.labels[LABELS.imageBox] && !container.labels[LABELS.sandboxProbe] && !container.labels[LABELS.doctorProbe] &&
+      !isParkedName(container.name) && !this.#rebuilding.has(container.name) &&
+      !(container.labels[REBUILD_FROM_LABEL] &&
+        container.labels[REBUILD_FROM_LABEL] === parked.get(parkedName(container.name))?.id)
+    );
+    const ownedHomes = kept.some((container) => container.homeVolume) ? await this.#labelledHomeVolumes(signal) : null;
     return Promise.all(
-      // An image box (049) is no box's: its build removes it.
-      containers.filter((container) =>
-        !container.labels[LABELS.imageBox] && !container.labels[LABELS.sandboxProbe] && !container.labels[LABELS.doctorProbe] &&
-        !isParkedName(container.name) && !this.#rebuilding.has(container.name) &&
-        !(container.labels[REBUILD_FROM_LABEL] &&
-          container.labels[REBUILD_FROM_LABEL] === parked.get(parkedName(container.name))?.id)
-      ).map(async (container) => {
+      kept.map(async (container) => {
         const owner = ownerOf(container.labels);
         const relabelled = owner ? await this.#relabelled(container) : undefined;
         const card = container.labels[LABELS.gpu] ? (container.labels[LABELS.gpuCard] ?? null) : null;
         const part = container.labels[LABELS.gpu] ? await this.#partOf(container) : null;
+        const id = owner?.boxId ?? container.labels[LABELS.box] ?? null;
+        const ownedHome: string | null | undefined = !container.homeVolume
+          ? null
+          : ownedHomes === null
+            ? undefined
+            : id && container.homeVolume === homeVolumeName(id) && ownedHomes.get(container.homeVolume) === id
+              ? container.homeVolume
+              : null;
         return {
           ref: container.name,
           host: info.name || this.#host,
           address: this.#address(container),
           size: sizeOf(container),
-          data: dataOf(container, card, part?.part ?? "none"),
+          ...(ownedHome !== undefined ? { homeVolume: ownedHome } : {}),
+          data: dataOf(container, card, part?.part ?? "none", ownedHome === undefined ? container.homeVolume : ownedHome),
           ...(card && part ? { claim: claimOf(card, part.part, part.generation) } : {}),
           owner: owner && relabelled ? { ...owner, threadId: relabelled.threadId, name: relabelled.name, usersMachine: relabelled.usersMachine === true } : owner,
           power: powerOf(container.status),
@@ -3439,9 +3497,9 @@ export class DockerBackend implements Backend {
     return {
       id,
       name,
-      status: "warn",
-      detail: `${this.#host} keeps ${kept.length} home ${kept.length === 1 ? "volume" : "volumes"} that no container uses: ${sized.join(", ")}. Each is the home of a box whose container is gone. ${PRODUCT} removes none of them once the box has left its list.${left}`,
-      fix: `Attach one to a new machine with bb box machines add <kind> --home <box ID>, or remove one you do not need with docker volume rm <name>.`,
+      status: "ok",
+      detail: `${this.#host} keeps ${kept.length} home ${kept.length === 1 ? "volume" : "volumes"} that no container uses: ${sized.join(", ")}. Each is the home of a box whose container is gone. ${PRODUCT} removes none of them once the box has left its list.${left} Attach one to a new machine with bb box machines add <kind> --home <box ID>, or remove one you do not need with docker volume rm <name>.`,
+      fix: null,
     };
   }
 
@@ -3676,10 +3734,11 @@ export class DockerBackend implements Backend {
     boxId: string | null,
     signal?: AbortSignal,
     home: "keep" | "delete" = "delete",
-    options: { readonly removeDockerData?: boolean; readonly onlyAttempt?: string } = {},
+    options: { readonly removeDockerData?: boolean; readonly onlyAttempt?: string; readonly expectedEnrolKey?: string | null } = {},
   ): Promise<string | null> {
     const found = await this.#owned(ref, boxId, signal, true);
     if (options.onlyAttempt && found && found.labels[LABELS.enrolKey] !== options.onlyAttempt) return null;
+    if (options.expectedEnrolKey !== undefined && found && found.labels[LABELS.enrolKey] && found.labels[LABELS.enrolKey] !== (options.expectedEnrolKey ?? "")) return null;
     const boxOfFound = boxId ?? found?.labels[LABELS.box] ?? null;
     if (!boxOfFound) return found?.id ?? null;
     const old = await this.#owned(parkedName(ref), boxOfFound, signal, true);
@@ -3714,6 +3773,13 @@ export class DockerBackend implements Backend {
 
   #isOwnHome(boxId: string, labels: Readonly<Record<string, string>>): boolean {
     return labels[LABELS.box] === boxId && labels[LABELS.install] === this.#context.installId && labels[HOME_LABEL] === "true";
+  }
+
+  async #ownedHomeVolume(container: ContainerInfo, boxId: string | null, signal?: AbortSignal): Promise<string | null> {
+    const id = boxId ?? container.labels[LABELS.box] ?? null;
+    if (!id || !container.homeVolume || container.homeVolume !== homeVolumeName(id)) return null;
+    const labels = await this.#dockerVolumeLabels(container.homeVolume, signal);
+    return labels && this.#isOwnHome(id, labels) ? container.homeVolume : null;
   }
 
   #requireOwnHome(volume: string, boxId: string, labels: Readonly<Record<string, string>>): void {

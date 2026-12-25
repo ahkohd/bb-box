@@ -114,7 +114,7 @@ export function backendHostChip(state: ConfigState, config: BackendConfig): stri
 
 export function backendHealth(state: ConfigState, config: BackendConfig, now: number, machines: MachineHosts = null): BackendHealth {
   const live: BackendState | undefined = state.backends.find((candidate) => candidate.id === config.id);
-  const stored = problemsUnder(state.problems, `backends.${config.id}`);
+  const stored = problemsUnder(state.problems, `backends.${config.id}`).filter((problem) => !problem.warning);
   const doctor = live?.doctor ?? null;
   const checkedAt = doctor?.at ?? null;
   const quiet = { checkedAt, warnings: 0 };
@@ -286,6 +286,8 @@ export function statusItems(state: ConfigState, now: number, machines: MachineHo
     const open: SettingsView = { page: "backend", id: backend.id };
     if (health.status === "failing") items.push({ key: `backend-${backend.id}`, tone: health.tone, title: label, detail: health.detail ?? "", fix: health.fix, open });
     if (health.status === "unfinished") items.push({ key: `unfinished-${backend.id}`, tone: "warn", title: `${label} is not finished`, detail: health.detail ?? "", fix: health.fix, open });
+    const kept = problemsUnder(state.problems, `backends.${backend.id}`).filter((problem) => problem.warning);
+    if (kept.length) items.push({ key: `kept-${backend.id}`, tone: "warn", title: `${label} has ${plural(kept.length, "kept key")}`, detail: kept.map((problem) => problem.message).join(" "), fix: null, open });
     const machine = backend.enabled ? machineOf(machines, backend) : null;
     if (machine?.images?.state === "failed") items.push({ key: `images-${backend.id}`, tone: "bad", title: `The images on ${label} did not build`, detail: buildWords(machine)?.text ?? "", fix: `Run bb box docker-build ${machine.name}, or turn ${label} off and on.`, open });
     for (const short of state.backends.find((live) => live.id === backend.id)?.warmShort ?? []) {

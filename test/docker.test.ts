@@ -316,7 +316,7 @@ test("acquires a box as a container labelled from its first write, claimed befor
   const container = fake.inspect(name);
   assert.deepEqual(seen.events, ["claim", "not made", "starting", "claim", "made"]);
   assert.deepEqual(seen.claimed[0], { ref: name, host: "fake-docker", address: null, size: null, data: { box: box.boxId } });
-  assert.deepEqual(guest, { ref: name, host: "fake-docker", address: null, size: SMALL, data: { box: box.boxId, containerId: container.Id } });
+  assert.deepEqual(guest, { ref: name, host: "fake-docker", address: null, size: SMALL, homeVolume: null, data: { box: box.boxId, containerId: container.Id } });
   assert.deepEqual(Object.keys(seen.timings), ["place", "network", "create", "start", "ready"]);
 
   const imageLabels = new Set(["bbbox.image-version", "bbbox.fork-hold", "bbbox.image-record"]);

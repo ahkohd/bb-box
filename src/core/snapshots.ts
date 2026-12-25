@@ -2819,7 +2819,7 @@ export class Snapshots {
     if (!allowed.ok) throw new BoxError("not_owner", allowed.why);
     if (caller.is === "agent" && input.asMachine) throw new BoxError("not_owner", `Only the person makes a fork one of their machines. ${NOT_THE_AGENTS}`);
     this.#requireStore("forks");
-    const source = await this.#deps.boxes.find(target.box.id);
+    const source = target.boxGone ? null : await this.#deps.boxes.find(target.box.id);
     stillStanding(source, standing);
     const heldCopy = target.guest === "held-copy";
     const name = target.box.name;

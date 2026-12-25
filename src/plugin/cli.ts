@@ -6,13 +6,13 @@ import { readFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { PluginCliError, cliCommand, defineCli, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import { BoxError, OPERATOR, SPARES, describeError, holderWords, isAcquiring, type BoxRecord } from "../core/boxes.ts";
-import { keptHomeThreadNotice } from "../core/kept-home.ts";
+import { boxHomeVolumeState, keptHomeThreadNotice } from "../core/kept-home.ts";
 import { EVERYONE, NONE_SERVES_THREAD } from "../core/reserved.ts";
 import { kindsSetWords } from "../core/backend-kinds.ts";
 import { namedOnlyKindLine, onlyWhenNamedWords } from "../core/only-when-named.ts";
 import { BY_COMMAND } from "../core/box-log.ts";
-import type { DoctorReport } from "../backends/types.ts";
-import { withoutSecretVersions, type ImageBake, type Problem } from "../core/document.ts";
+import type { Backend, DoctorReport, HomeVolumeState } from "../backends/types.ts";
+import { backendSecretFields, withoutSecretVersions, type ImageBake, type Problem } from "../core/document.ts";
 import { LIVE_CHECKS_VARIABLE, type ReplyDrops } from "./live-checks.ts";
 import { PRESETS } from "../core/sizes.ts";
 import { SHARED_MACOS_WORDS } from "../core/device-host.ts";
@@ -39,6 +39,36 @@ const threadOption = {
   thread: { type: "string", description: "The thread whose boxes to use. Defaults to the thread this runs in." },
 } as const;
 const jsonOption = { json: { type: "boolean", description: "Print JSON." } } as const;
+function removeMachineHomeOutcome(
+  before: HomeVolumeState,
+  after: HomeVolumeState,
+  deleteHome: boolean,
+): { readonly json: "kept" | "deleted" | "none" | "unknown"; readonly note: string } {
+  if (after.is === "volume") return { json: "kept", note: ` Its home volume ${after.name} was kept.` };
+  if (after.is === "unknown") {
+    return {
+      json: "unknown",
+      note:
+        before.is === "volume"
+          ? ` ${PRODUCT} could not check whether its home volume ${before.name} was kept or deleted.`
+          : ` ${PRODUCT} could not check what happened to its home volume.`,
+    };
+  }
+  if (before.is === "volume") return { json: "deleted", note: ` Its home volume ${before.name} was deleted.` };
+  if (before.is === "none") return { json: "none", note: deleteHome ? " It had no home volume." : "" };
+  return { json: "unknown", note: ` ${PRODUCT} could not check whether it had a home volume.` };
+}
+
+async function readHomeVolumeNow(box: BoxRecord, backend: Backend | null): Promise<HomeVolumeState> {
+  if (backend?.homeVolumeNow) {
+    const resolved = await backend.homeVolumeNow(box.guest, box.id);
+    if (typeof resolved === "string" && resolved) return { is: "volume", name: resolved };
+    if (resolved === null) return { is: "none" };
+    return { is: "unknown" };
+  }
+  return boxHomeVolumeState(box, backend);
+}
+
 const deleteHomeOption = { "delete-home": { type: "boolean", description: "Delete the machine's home volume too, where its backend keeps one. Without it, the volume is kept." } } as const;
 const forceRebuildOption = { force: { type: "boolean", description: "Rebuild it even while threads are working on it, which ends their work." } } as const;
 const deleteKeptOption = { "delete-kept": { type: "boolean", description: "Delete the snapshots of it you kept too, instead of copying them first so they outlive it." } } as const;
@@ -440,8 +470,8 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             force: { type: "boolean", description: "With --home, replace a gone or failed record held by a thread that has not ended." },
             "no-wait": { type: "boolean", description: "Return once the box is recorded." },
           },
-          run: ({ positionals, options }) =>
-            guardJson("Adding the machine", options.json === true, async () => {
+          run: ({ positionals, options }) => {
+            const runAdd = async () => {
               const size = { preset: options.size, cores: options.cores, memoryGiB: options["memory-gib"], diskGiB: options["disk-gib"] };
               let box = await boxes.acquire({
                 threadId: OPERATOR,
@@ -467,7 +497,9 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const failed = box.state === "failed" || (!options["no-wait"] && box.enrol.state === "failed");
               const detail = `${notice ? `${notice}\n` : ""}${boxDetail(box, app.control(box))}\n${options["no-wait"] ? "" : starting(box, boxes.stopping, "bb box machines")}`;
               return failed ? { exitCode: 1, stderr: detail } : { exitCode: 0, stdout: detail };
-            }),
+            };
+            return options.home !== undefined ? guardJson("Adding the machine", options.json === true, runAdd) : guard("Adding the machine", runAdd);
+          },
         }),
         "machines resize": cliCommand({
           summary: "Resize one of your machines: its cores, memory, disk or GPU, where its backend can, live or with --restart. Parts left out stay as they are, and the disk only grows.",
@@ -491,14 +523,20 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const box = await boxes.get(OPERATOR, positionals.machine);
               const idle = options.force ? await app.threadsOn(box) : await app.checkInUse(box, "Releasing");
               if (options["delete-kept"]) await app.snapshots.unkeepForRelease(box, BY_COMMAND);
-              const home = box.keptHome && (box.state === "failed" || box.readyAt === null) ? "kept" : options["delete-home"] ? "deleted" : "kept";
-              const left = await boxes.release(OPERATOR, box.id, "removed with bb box machines remove", BY_COMMAND, { deleteHome: options["delete-home"] === true });
+              const deleteHome = options["delete-home"] === true;
+              const unreadyKeptHome = box.keptHome === true && (box.state === "failed" || box.readyAt === null);
+              const effectiveDeleteHome = deleteHome && !unreadyKeptHome;
+              const backend = app.backends.get(box.backend) ?? null;
+              const before = await readHomeVolumeNow(box, backend);
+              const left = await boxes.release(OPERATOR, box.id, "removed with bb box machines remove", BY_COMMAND, { deleteHome: effectiveDeleteHome, byId: true });
               if (left) {
                 const why = `Machine ${left.name} is still being removed: ${(left.error ?? "the backend has not finished").replace(/\.$/, "")}. The sweep keeps trying.`;
                 return options.json ? { exitCode: 1, stdout: `${JSON.stringify({ ok: false, code: "release_pending", error: why })}\n` } : { exitCode: 1, stderr: `${why}\n` };
               }
-              if (options.json) return json({ ok: true, machine: { id: box.id, name: box.name }, home });
-              return out(`Removed machine ${box.name}.${idleWords(idle, false)}`);
+              const after = backend?.homeVolumeNow ? await readHomeVolumeNow(box, backend) : before;
+              const outcome = removeMachineHomeOutcome(before, after, effectiveDeleteHome);
+              if (options.json) return json({ ok: true, machine: { id: box.id, name: box.name }, home: outcome.json });
+              return out(`Removed machine ${box.name}.${outcome.note}${idleWords(idle, false)}`);
             }),
         }),
         rebuild: cliCommand({
@@ -546,7 +584,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const owner = options.machine ? OPERATOR : threadOf(options.thread, ctx);
               const to = options.to === TO_YOUR_MACHINES ? OPERATOR : options.to;
               const answer = await boxes.transfer(owner, positionals.box, to, BY_COMMAND);
-              return options.json ? json({ ...app.view(answer.box), from: answer.from, renamedFrom: answer.renamedFrom, renamedWhy: answer.renamedWhy }) : out(transferWords(answer, "person"));
+              return options.json ? json({ ...app.view(answer.box), from: answer.from, renamedFrom: answer.renamedFrom, renamedWhy: answer.renamedWhy }) : out(transferWords(answer, "person", app.backends.get(answer.box.backend)));
             }),
         }),
         history: cliCommand({
@@ -891,7 +929,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           options: jsonOption,
           async run({ options }) {
             const state = await app.configuration.state();
-            if (options.json) return json(withoutSecretVersions(state.document));
+            if (options.json) return json(withoutSecretVersions(state.document, backendSecretFields(state)));
             return out(configText(state));
           },
         }),
@@ -904,18 +942,21 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const draft = await readConfigFile(positionals.file, ctx);
               const { configuration } = app;
               const result = await configuration.check(draft, undefined, ctx.signal, { read: true });
-              const changes = result.read ? importChangeText(await configuration.state(), result.read, draft, !result.problems.length) : null;
+              const errors = result.problems.filter((problem) => !problem.warning);
+              const warnings = result.problems.filter((problem) => problem.warning);
+              const changes = result.read ? importChangeText(await configuration.state(), result.read, draft, !errors.length) : null;
               const tested: { id: string; report: DoctorReport | null }[] = [];
               for (const id of options.test ? configuration.enabledIn(draft) : []) {
                 tested.push({ id, report: (await configuration.check(draft, id, ctx.signal)).doctor });
               }
               if (options.json) return json({ problems: unnamedProblems(result.problems), changes, doctors: tested });
-              const lines = [result.problems.length ? `Problems:\n${problemsText(result.problems)}` : "No problems."];
+              const lines = [errors.length ? `Problems:\n${problemsText(errors)}` : "No problems."];
+              if (warnings.length) lines.push(`Warnings:\n${problemsText(warnings)}`);
               if (changes) lines.push(changes);
               for (const { id, report } of tested) {
                 lines.push(report ? doctorText({ ok: report.ok, sections: [{ title: id, report }] }) : `${id}: not checked, since its settings have problems.`);
               }
-              const ok = !result.problems.length && tested.every(({ report }) => report?.ok);
+              const ok = !errors.length && tested.every(({ report }) => report?.ok);
               return { exitCode: ok ? 0 : 1, stdout: `${lines.join("\n")}\n` };
             }),
         }),
@@ -929,10 +970,17 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const draft = await readConfigFile(positionals.file, ctx);
               const revision = (draft as { revision?: unknown })?.revision;
               const result = await app.configuration.apply(draft, typeof revision === "number" && !options.replace ? revision : null);
-              if (options.json) return { exitCode: result.ok ? 0 : 1, stdout: `${JSON.stringify(result.ok ? withoutSecretVersions(result.state.document) : result.reason === "problems" ? { ...result, problems: unnamedProblems(result.problems) } : result, null, 2)}\n` };
+              if (options.json) return { exitCode: result.ok ? 0 : 1, stdout: `${JSON.stringify(result.ok ? withoutSecretVersions(result.state.document, backendSecretFields(result.state)) : result.reason === "problems" ? { ...result, problems: unnamedProblems(result.problems) } : result, null, 2)}\n` };
               if (result.ok) {
                 const saved = `Saved revision ${result.state.revision}. bb box config show shows it, and bb box doctor checks the backends.`;
-                return out(result.problems.length ? `${saved}\nSaved with these problems, in backends that are off:\n${problemsText(result.problems)}` : saved);
+                const errors = result.problems.filter((problem) => !problem.warning);
+                const warnings = result.problems.filter((problem) => problem.warning);
+                const parts = [
+                  saved,
+                  ...(errors.length ? [`Saved with these problems, in backends that are off:\n${problemsText(errors)}`] : []),
+                  ...(warnings.length ? [`Warnings:\n${problemsText(warnings)}`] : []),
+                ];
+                return out(parts.join("\n"));
               }
               if (result.reason === "revision") {
                 return {

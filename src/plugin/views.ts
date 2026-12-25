@@ -7,7 +7,8 @@ import { PRODUCT } from "../brand.ts";
 import { providerName } from "../core/provider-name.ts";
 import { boxForm, driverLabel, providerFamily, type BackendStatus, type OfferedKind } from "../backends/index.ts";
 import { currentKindId, kindAliases, kindInfo, vmOffersLast } from "../backends/kinds.ts";
-import { desktopDisplays, deviceDisplayOf, type Arch, type BoxForm, type CardClaim, type GpuPart, type MachineSize, type Capacity, type DoctorReport, type GpuRoom, type GuestOs, type Resizing, type Snapshotting, type Windowing } from "../backends/types.ts";
+import { desktopDisplays, deviceDisplayOf, type Arch, type Backend, type BoxForm, type CardClaim, type GpuPart, type MachineSize, type Capacity, type DoctorReport, type GpuRoom, type GuestOs, type Resizing, type Snapshotting, type Windowing } from "../backends/types.ts";
+import { boxHomeVolumeState } from "../core/kept-home.ts";
 import { offerSnapshotWords } from "./snapshot-words.ts";
 import type { TryResult } from "./bakes.ts";
 import type { Draft } from "../core/draft.ts";
@@ -109,6 +110,11 @@ export interface BoxView {
   readonly log?: BoxLogView | null;
   readonly reach?: ReachView | null;
   readonly forkedFrom?: { readonly name: string; readonly snapshot: string; readonly takenAt: number } | null;
+  readonly homeVolume?: string | null;
+  readonly homeVolumeUnknown?: boolean;
+  readonly keptHome?: boolean;
+  readonly releaseDeletesHome?: boolean;
+  readonly usersMachine?: boolean;
 }
 
 export interface JoinTriesView {
@@ -147,12 +153,13 @@ function platformOfUnofferedDevice(os: string): DevicePlatform {
   return os === "macos" ? "ios" : "android";
 }
 
-export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlView, resizing: Resizing | null = null, told: BoxTold = { log: null, reach: null }): BoxView {
+export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlView, resizing: Resizing | null = null, told: BoxTold = { log: null, reach: null }, backend?: Pick<Backend, "homeVolume"> | null): BoxView {
   const [display] = desktopDisplays(box.capabilities.displays);
   const offer = box.capabilities.device;
   const device = deviceDisplayOf(box.capabilities.displays)
     ? { platform: offer?.platform ?? platformOfUnofferedDevice(box.capabilities.os), model: box.device?.model ?? box.askedDevice ?? offer?.devices[0].model ?? null, simulatorHost: offer?.platform === "ios" && !isTestOffer(offer) }
     : null;
+  const home = boxHomeVolumeState(box, backend);
   return {
     id: box.id,
     name: box.name,
@@ -205,6 +212,11 @@ export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlV
     log: told.log,
     reach: told.reach,
     forkedFrom: box.fork ? { name: box.fork.source.name, snapshot: box.fork.snapshot.name, takenAt: box.fork.snapshot.takenAt } : null,
+    ...(home.is === "volume" ? { homeVolume: home.name } : home.is === "none" ? { homeVolume: null } : {}),
+    ...(home.is === "unknown" && (backend?.homeVolume || box.keptHome) ? { homeVolumeUnknown: true } : {}),
+    ...(box.keptHome ? { keptHome: true } : {}),
+    ...(box.state === "releasing" && box.deleteHome === true ? { releaseDeletesHome: true } : {}),
+    ...(box.usersMachine ? { usersMachine: true } : {}),
   };
 }
 
@@ -1041,15 +1053,19 @@ export function configText(state: ConfigState): string {
   else lines.push("Backends, in the order they are tried:");
   for (const backend of document.backends) {
     const status = state.backends.find((candidate) => candidate.id === backend.id);
+    const driver = state.drivers.find((candidate) => candidate.type === backend.type);
     const words = { active: "ready", off: "off", misconfigured: "needs setting up" }[status?.state ?? "misconfigured"];
     const offers = status?.kinds.length ? `, offers ${status.kinds.join(", ")}` : "";
     const boxes = status?.boxes ? `, ${status.boxes} ${status.boxes === 1 ? "box" : "boxes"}` : "";
+    const knownField = (key: string) => driver === undefined || driver.fields.some((field) => field.key === key);
+    const knownHostField = (key: string) => driver === undefined || driver.hostFields.some((field) => field.key === key);
+    const shownField = (known: boolean, value: unknown) => (known ? fieldValue(value) : typeof value === "object" && value !== null && "set" in value ? ((value as { set: boolean }).set ? "set" : "not set") : "kept (not used)");
     lines.push(`- ${backend.id} (${status?.label ?? backend.type}): ${backend.enabled ? "on" : "off"}, ${words}${offers}${boxes}.`);
-    for (const [key, value] of Object.entries(backend.fields)) lines.push(`    ${key}: ${fieldValue(value)}`);
+    for (const [key, value] of Object.entries(backend.fields)) lines.push(`    ${key}: ${shownField(knownField(key), value)}`);
     const warm = Object.entries(backend.warm ?? {});
     if (warm.length) lines.push(`    warm: ${warm.map(([kind, count]) => `${count} ${kind}`).join(", ")}`);
     for (const host of backend.hosts ?? []) {
-      lines.push(`    host ${host.name}: ${host.enabled ? "on" : "off"}${Object.entries(host.fields).map(([key, value]) => `, ${key} ${fieldValue(value)}`).join("")}`);
+      lines.push(`    host ${host.name}: ${host.enabled ? "on" : "off"}${Object.entries(host.fields).map(([key, value]) => `, ${key} ${shownField(knownHostField(key), value)}`).join("")}`);
     }
   }
   lines.push("");
@@ -1075,7 +1091,10 @@ export function configText(state: ConfigState): string {
   lines.push(
     `Boxes per thread: ${general.boxesPerThread || "no limit"}. Enrol boxes as BB machines: ${general.enrol ? "yes" : "no"}. Default kind: ${general.defaultKind}. Linux desktops as video: ${general.video ? "yes" : "no"}.`,
   );
-  if (state.problems.length) lines.push("", "Problems:", problemsText(state.problems));
+  const errors = state.problems.filter((problem) => !problem.warning);
+  const warnings = state.problems.filter((problem) => problem.warning);
+  if (errors.length) lines.push("", "Problems:", problemsText(errors));
+  if (warnings.length) lines.push("", "Warnings:", problemsText(warnings));
   if (state.migrated) {
     lines.push(
       "",
@@ -1130,25 +1149,39 @@ export function historyText(box: Pick<BoxRecord, "name">, events: readonly BoxEv
 
 export const TO_YOUR_MACHINES = "machines";
 
-function keptMachineEndsWords(box: Pick<BoxRecord, "name" | "threadId">): string {
+function keptMachineEndsWords(box: Pick<BoxRecord, "name" | "threadId" | "guest" | "keptHome" | "keptHomeVolume">, backend?: Pick<Backend, "homeVolume"> | null): string {
+  const home = boxHomeVolumeState(box, backend);
+  if (home.is === "volume") {
+    return `Its home volume ${home.name} is kept on release, while everything outside it is deleted. It is released when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
+  }
+  if (home.is === "unknown" && (backend?.homeVolume || box.keptHome)) {
+    return `Any home volume is kept on release, while everything outside it is deleted. It is released when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
+  }
   return `It is released, disk and all, when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
 }
 
 export type TransferReader = "person" | "agent";
 
-function transferEndsWords(answer: TransferAnswer, reader: TransferReader): string {
+function transferEndsWords(answer: TransferAnswer, reader: TransferReader, backend?: Pick<Backend, "homeVolume"> | null): string {
   const { box, from } = answer;
   if (box.threadId === OPERATOR) return "No thread ending releases it now.";
   if (!box.usersMachine) return `It is released when ${holderWords(box.threadId)} is archived or deleted, not with ${holderWords(from)}.`;
-  if (reader === "person") return keptMachineEndsWords(box);
+  if (reader === "person") return keptMachineEndsWords(box, backend);
+  const home = boxHomeVolumeState(box, backend);
+  if (home.is === "volume") {
+    return `It is one of the user's machines, and is released when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}. Its home volume ${home.name} is kept on release, while everything outside it is deleted.`;
+  }
+  if (home.is === "unknown" && (backend?.homeVolume || box.keptHome)) {
+    return `It is one of the user's machines, and is released when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}. Any home volume is kept on release, while everything outside it is deleted.`;
+  }
   return `It is one of the user's machines, and is released, disk and all, when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}.`;
 }
 
-export function transferWords(answer: TransferAnswer, reader: TransferReader): string {
+export function transferWords(answer: TransferAnswer, reader: TransferReader, backend?: Pick<Backend, "homeVolume"> | null): string {
   const { box, from } = answer;
   const holder = reader === "agent" ? agentHolderWords : holderWords;
   const renamed = answer.renamedFrom && answer.renamedWhy ? ` ${renamedWords(answer.renamedFrom, answer.renamedWhy, box, holder)}` : "";
-  return `Box ${box.name} is now held by ${holder(box.threadId)}, from ${holder(from)}. Its disk, processes and snapshots are as they were.${renamed} ${transferEndsWords(answer, reader)}`;
+  return `Box ${box.name} is now held by ${holder(box.threadId)}, from ${holder(from)}. Its disk, processes and snapshots are as they were.${renamed} ${transferEndsWords(answer, reader, backend)}`;
 }
 
 /** What a release or stop did to the idle threads on a box: "" when there were none. */

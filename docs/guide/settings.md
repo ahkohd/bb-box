@@ -193,6 +193,8 @@ The Monitor's machine status in BB's sidebar, how often it refreshes, background
 
 The configuration's revision, and the `bb box config` commands that show and change it from a terminal.
 
+After a downgrade, a backend key written by a newer version is kept unchanged and reported as a warning saying it is kept, not used, and that a newer version may have written it. It does not stop saves, and upgrading again reads it as its own setting. To remove a stored unknown field (plain or secret), run `bb box backend set <id> --unset <key>`, or `bb box backend host set <id> <host> --unset <key>` for a host field. To remove an unknown key on the backend or host object itself, export the file, edit it, and run `bb box config apply`. `bb box config show --json` prints a kept plain value (a stored unknown secret shows only `{ "set": true }`); plain `bb box config show` hides its value. New or changed unknown keys stay refused.
+
 ### Your machines
 
 Your machines are on the Boxes page, under Machines. This row opens that tab. See [your machines](boxes.md#your-machines).

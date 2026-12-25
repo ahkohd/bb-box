@@ -20,8 +20,9 @@ that thread is archived or deleted.
 A box your thread receives that came from the user's machines, straight
 or through other threads, is still one of the user's machines, and the
 message that says your thread holds it says so: releasing it deletes it
-and its disk. `box_status` says so too, and `box_release` refuses such a
-box: only the user releases it.
+and its disk, or keeps its home volume and deletes everything outside it
+when it has one. `box_status` says so too, and `box_release` refuses such
+a box: only the user releases it.
 Your thread can no longer use a box it transferred, and archiving your
 thread does nothing to it. A transfer is refused while BB Box works on the box, as
 during a start, stop or snapshot, but not while your commands run in it:

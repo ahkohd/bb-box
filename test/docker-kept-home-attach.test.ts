@@ -9,7 +9,7 @@ import { boxVolumeName, containerName, createArgs, dockerVolumeCreateArgs, homeV
 import type { Backend, BoxIdentity, FieldValue, ReleaseHooks } from "../src/backends/types.ts";
 import { BY_COMMAND } from "../src/core/box-log.ts";
 import { foldMonths } from "../src/core/box-months.ts";
-import { BoxError, Boxes, OPERATOR, SPARES, type BoxRecord, type BoxesDeps } from "../src/core/boxes.ts";
+import { BoxError, Boxes, OPERATOR, SPARES, usersMachineWarning, type BoxRecord, type BoxesDeps } from "../src/core/boxes.ts";
 import { keptHomeThreadNotice } from "../src/core/kept-home.ts";
 import { statsReport } from "../src/core/stats-report.ts";
 import Database from "better-sqlite3";
@@ -19,6 +19,7 @@ import { BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts"
 import { BOX_LIVES_REUSE_MIGRATION } from "../src/plugin/box-stats-store.ts";
 import { setAsideOtherMachines } from "../src/plugin/enrol.ts";
 import { newBoxProvider } from "../src/plugin/new-box.ts";
+import { boxView, transferWords } from "../src/plugin/views.ts";
 import { FakeBackend } from "./fake-backend.ts";
 import { dockerConfig, fakeDockerHost, type FakeDockerHost } from "./fake-docker.ts";
 import { MemoryStorage, tempDir, testContext } from "./helpers.ts";
@@ -574,8 +575,10 @@ test("never claims a spare when adding a machine from a kept home volume, and do
   await state.boxes.release(OPERATOR, box.id, "keep home", BY_COMMAND);
   const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
   const check = (await backend.doctor(signal())).checks.find((each) => each.id === "docker.home-volumes");
+  assert.equal(check?.status, "ok");
+  assert.equal(check?.fix, null);
   assert.ok(check?.detail.includes(vol));
-  assert.match(check?.fix ?? "", /bb box machines add <kind> --home <box ID>/);
+  assert.match(check?.detail ?? "", /bb box machines add <kind> --home <box ID>/);
 });
 
 test("helper probe containers of this install do not block mount checks, while other containers still refuse", async () => {
@@ -1065,4 +1068,298 @@ test("box history stays scoped to the replacement life after the replacement goe
   assert.ok(afterGone.every((event) => event.name === "second"), `found earlier life events: ${afterGone.map((e) => `${e.name}:${e.kind}`).join(", ")}`);
   assert.equal(logStore.latest(first.id, ["stopped"]), null);
   mainDb.close();
+});
+
+test("failed container removal during attach lets sweep remove the leftover without deleting pre-existing Docker data", async () => {
+  const fake = fakeDockerHost({ failStart: true, failRemoveMatching: "^bbbox-bxsweeprem$" });
+  seedHomeVolume(fake, "bxsweeprem");
+  const dockerVol = boxVolumeName(containerName("bxsweeprem"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxsweeprem"), "test")]);
+  const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const { boxes } = multiBackendWorld([{ id: "docker", backend }]);
+
+  const failed = await addMachine(boxes, { home: "bxsweeprem", name: "fail-rem" });
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.guest, null);
+  assert.deepEqual(fake.containers(), [containerName("bxsweeprem")]);
+  assert.ok(dockerVol in readVolumes(fake));
+
+  const hostPath = join(fake.root, "host.json");
+  const host = JSON.parse(readFileSync(hostPath, "utf8")) as Record<string, unknown>;
+  delete host.failStart;
+  delete host.failRemoveMatching;
+  writeFileSync(hostPath, JSON.stringify(host));
+
+  await boxes.sweep();
+  assert.deepEqual(fake.containers(), []);
+  assert.ok(dockerVol in readVolumes(fake), "sweep must preserve pre-existing Docker data when cleaning up a failed attach leftover");
+  assert.ok(homeVolumeName("bxsweeprem") in readVolumes(fake));
+
+  const retried = await addMachine(boxes, { home: "bxsweeprem", name: "retry-rem" });
+  assert.equal(retried.state, "ready", retried.error ?? "");
+  assert.ok(dockerVol in readVolumes(fake));
+});
+
+test("two adds sharing KV cannot run under the same enrolKey or let the loser remove the winner", async () => {
+  const fake = fakeDockerHost();
+  seedHomeVolume(fake, "bxsharedkv");
+  const sharedKv = new MemoryStorage();
+  const backendA = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const backendB = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+
+  let enteredA!: () => void;
+  let enteredB!: () => void;
+  const waitA = new Promise<void>((resolve) => {
+    enteredA = resolve;
+  });
+  const waitB = new Promise<void>((resolve) => {
+    enteredB = resolve;
+  });
+  let releaseA!: () => void;
+  let releaseB!: () => void;
+  const gateA = new Promise<void>((resolve) => {
+    releaseA = resolve;
+  });
+  const gateB = new Promise<void>((resolve) => {
+    releaseB = resolve;
+  });
+
+  const worldA = multiBackendWorld([{ id: "docker", backend: backendA }], {
+    kv: sharedKv,
+    resetBoxState: async () => {
+      enteredA();
+      await gateA;
+    },
+  });
+  const worldB = multiBackendWorld([{ id: "docker", backend: backendB }], {
+    kv: sharedKv,
+    resetBoxState: async () => {
+      enteredB();
+      await gateB;
+    },
+  });
+
+  const addA = addMachine(worldA.boxes, { home: "bxsharedkv", name: "win-a" });
+  const addB = addMachine(worldB.boxes, { home: "bxsharedkv", name: "lose-b" });
+  await Promise.all([waitA, waitB]);
+
+  releaseA();
+  const winner = await addA;
+  assert.equal(winner.state, "ready", winner.error ?? "");
+
+  releaseB();
+  const loserErr = await rejection(addB);
+  assert.equal((loserErr as BoxError).code, "box_exists");
+  assert.deepEqual(fake.containers(), [winner.guest!.ref]);
+  assert.equal((await worldA.boxes.find("bxsharedkv"))?.state, "ready");
+  assert.equal((await worldA.boxes.find("bxsharedkv"))?.name, "win-a");
+});
+
+test("old thread release in another process sharing KV cannot delete the replacement or its kept home", async () => {
+  const fake = fakeDockerHost();
+  const sharedKv = new MemoryStorage();
+  const backendA = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const backendB = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+
+  let holdReset = false;
+  let resetEntered!: () => void;
+  const waitReset = new Promise<void>((resolve) => {
+    resetEntered = resolve;
+  });
+  let releaseReset!: () => void;
+  const gateReset = new Promise<void>((resolve) => {
+    releaseReset = resolve;
+  });
+
+  let beforeReleaseEntered!: () => void;
+  const waitBeforeRelease = new Promise<void>((resolve) => {
+    beforeReleaseEntered = resolve;
+  });
+  let releaseBeforeRelease!: () => void;
+  const gateBeforeRelease = new Promise<void>((resolve) => {
+    releaseBeforeRelease = resolve;
+  });
+
+  const worldA = multiBackendWorld([{ id: "docker", backend: backendA }], {
+    kv: sharedKv,
+    resetBoxState: async () => {
+      if (holdReset) {
+        holdReset = false;
+        resetEntered();
+        await gateReset;
+      }
+    },
+  });
+  const worldB = multiBackendWorld([{ id: "docker", backend: backendB }], {
+    kv: sharedKv,
+    beforeRelease: async () => {
+      beforeReleaseEntered();
+      await gateBeforeRelease;
+    },
+  });
+
+  const tBox = await worldB.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: BY_COMMAND });
+  const settled = (await worldB.boxes.settled(tBox))!;
+  writeFileSync(join(fake.home(settled.guest!.ref), "mine.txt"), "safe\n");
+  execFileSync(fake.binary, ["container", "rm", "--force", settled.guest!.ref]);
+  await worldB.boxes.sweep();
+  assert.equal((await worldB.boxes.find(settled.id))?.state, "gone");
+
+  holdReset = true;
+  const addPromise = addMachine(worldA.boxes, { home: settled.id, name: "takeover-shared", force: true });
+  await waitReset;
+
+  worldB.setThreadState("ended");
+  const releasePromise = worldB.boxes.releaseThread(THREAD, "archived");
+  await waitBeforeRelease;
+
+  releaseReset();
+  const addResult = await rejection(addPromise);
+  assert.equal((addResult as BoxError).code, "release_pending");
+  releaseBeforeRelease();
+  await releasePromise;
+
+  const fake2 = fakeDockerHost();
+  const sharedKv2 = new MemoryStorage();
+  const backendA2 = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake2.binary, readyTimeoutMs: 2_000 });
+  const backendB2 = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake2.binary, readyTimeoutMs: 2_000 });
+  let enteredBefore2!: () => void;
+  const waitBefore2 = new Promise<void>((resolve) => {
+    enteredBefore2 = resolve;
+  });
+  let releaseBefore2!: () => void;
+  const gateBefore2 = new Promise<void>((resolve) => {
+    releaseBefore2 = resolve;
+  });
+  const worldA2 = multiBackendWorld([{ id: "docker", backend: backendA2 }], { kv: sharedKv2 });
+  const worldB2 = multiBackendWorld([{ id: "docker", backend: backendB2 }], {
+    kv: sharedKv2,
+    beforeRelease: async () => {
+      enteredBefore2();
+      await gateBefore2;
+    },
+  });
+  const tBox2 = await worldB2.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: BY_COMMAND });
+  const settled2 = (await worldB2.boxes.settled(tBox2))!;
+  writeFileSync(join(fake2.home(settled2.guest!.ref), "mine.txt"), "still-safe\n");
+  execFileSync(fake2.binary, ["container", "rm", "--force", settled2.guest!.ref]);
+  await worldB2.boxes.sweep();
+
+  worldB2.setThreadState("ended");
+  const oldRelease2 = worldB2.boxes.releaseThread(THREAD, "archived");
+  await waitBefore2;
+  await sharedKv2.delete(`box/${THREAD}/${settled2.id}`);
+  await sharedKv2.delete(`index/${settled2.id}`);
+  const replacement2 = await addMachine(worldA2.boxes, { home: settled2.id, name: "reborn-shared" });
+  assert.equal(replacement2.state, "ready", replacement2.error ?? "");
+
+  releaseBefore2();
+  await oldRelease2;
+  assert.deepEqual(fake2.containers(), [replacement2.guest!.ref]);
+  assert.ok(homeVolumeName(settled2.id) in readVolumes(fake2));
+  assert.equal((await worldA2.boxes.find(settled2.id))?.state, "ready");
+});
+
+test("log pruning keeps a previous life's unique events hidden from the replacement", () => {
+  const dir = tempDir("log-trim-life-boundary");
+  const mainDb = new Database(join(dir, "main.db"));
+  const files = openBoxFiles({ database: () => mainDb as never }, { log: BOX_LOG_MIGRATIONS, history: BOX_HISTORY_MIGRATIONS, snapshots: [] });
+  const store = new BoxLogStore({ file: files.log, rowCap: 10, now: () => 50_000 });
+
+  store.record({ box: "bxtrim", thread: OPERATOR, name: "first", kind: "made", at: 1000, by: BY_COMMAND, backend: "docker", power: "running" });
+  store.record({ box: "bxtrim", thread: OPERATOR, name: "first", kind: "ready", at: 2000, by: BY_COMMAND, backend: "docker", power: "running" });
+  store.record({ box: "bxtrim", thread: OPERATOR, name: "first", kind: "stopped", at: 3000, by: BY_COMMAND, backend: "docker", power: "stopped" });
+  store.record({ box: "bxtrim", thread: OPERATOR, name: "first", kind: "gone", at: 4000, by: BY_COMMAND, backend: "docker", power: "none" });
+
+  store.record({ box: "bxtrim", thread: OPERATOR, name: "second", kind: "made", at: 5000, by: BY_COMMAND, backend: "docker", power: "running" });
+  store.record({ box: "bxtrim", thread: OPERATOR, name: "second", kind: "ready", at: 6000, by: BY_COMMAND, backend: "docker", power: "running" });
+  store.record({ box: "bxtrim", thread: OPERATOR, name: "second", kind: "gone", at: 7000, by: BY_COMMAND, backend: "docker", power: "none" });
+
+  for (let i = 0; i < 4; i++) {
+    store.record({ box: "bxother", thread: OPERATOR, name: "other", kind: "ready", at: 8000 + i * 1000, by: BY_COMMAND, backend: "docker", power: "running" });
+  }
+
+  const events = store.events("bxtrim");
+  assert.ok(events.length > 0);
+  assert.ok(events.every((event) => event.name === "second"), `unexpected events: ${events.map((e) => `${e.name}:${e.kind}`).join(", ")}`);
+  assert.equal(store.latest("bxtrim", ["stopped"]), null);
+  mainDb.close();
+});
+
+test("forking a kept snapshot ignores a replacement machine holding the reused box ID", async () => {
+  const fake = fakeDockerHost();
+  fake.withIdentityReset("bbbox/linux:1", 9);
+  const state = world({
+    markersOn: true,
+    backend: (storage) => new DockerBackend(dockerConfig(OFF), testContext(storage, "test", { id: "fake" }), { binary: fake.binary, readyTimeoutMs: 2_000 }) as never,
+  });
+  const first = await addMachine(state.boxes, { name: "snap-orig" });
+  assert.equal(first.state, "ready", first.error ?? "");
+  const taken = await state.snapshots.take(COMMAND, first, standing(first));
+  const snapId = taken.snapshot!.id;
+  await state.snapshots.keep({ is: "person" }, standing(first), snapId, { days: 7 });
+  await state.boxes.release(OPERATOR, first.id, "remove keeping snapshot", BY_COMMAND);
+
+  seedHomeVolume(fake, first.id);
+  state.tick(60_000);
+  const replacement = await addMachine(state.boxes, { home: first.id, name: "snap-reborn" });
+  assert.equal(replacement.state, "ready", replacement.error ?? "");
+
+  await state.boxes.transfer(OPERATOR, replacement.name, THREAD, BY_COMMAND);
+  const goneSnapshot = state.store.record(snapId)!;
+  assert.ok(goneSnapshot.boxGone !== null);
+  const check = await state.snapshots.checkForkGone(goneSnapshot, { asMachine: true });
+  assert.equal(check.asMachine, true);
+  assert.equal(check.box, null);
+  assert.equal(check.snapshot.box.name, "snap-orig");
+});
+
+test("failed --home machine reports kept home in boxView, transfer words and warnings, and sweep retry keeps the home", async () => {
+  const fake = fakeDockerHost({ failStart: true });
+  const vol = seedHomeVolume(fake, "bxfailedview");
+  const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const { boxes, kv } = multiBackendWorld([{ id: "docker", backend }]);
+
+  const failed = await addMachine(boxes, { home: "bxfailedview", name: "fail-view" });
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.guest, null);
+  assert.equal(failed.keptHome, true);
+  assert.equal(failed.keptHomeVolume, vol);
+
+  const view = boxView(failed, false, { owner: "agent", holder: null }, null, { log: null, reach: null }, backend);
+  assert.equal(view.homeVolume, vol);
+  assert.equal(view.keptHome, true);
+  assert.match(usersMachineWarning(failed, backend), new RegExp(`keeps its home volume ${vol}`));
+  const transferred = { box: { ...failed, threadId: THREAD, usersMachine: true }, from: OPERATOR, renamedFrom: null, renamedWhy: null };
+  assert.match(transferWords(transferred, "person", backend), new RegExp(`Its home volume ${vol} is kept on release`));
+  assert.match(transferWords(transferred, "agent", backend), new RegExp(`Its home volume ${vol} is kept on release`));
+
+  await kv.set(`box/${OPERATOR}/${failed.id}`, {
+    ...failed,
+    guest: { ref: containerName(failed.id), host: "fake-docker", address: null, size: null, data: { box: failed.id, keptHome: true, containerId: "cid-1" }, homeVolume: vol },
+    state: "releasing",
+    deleteHome: true,
+    releaseRequestedAt: Date.now(),
+  });
+  await boxes.sweep();
+  assert.ok(vol in readVolumes(fake), "sweep retry on a failed --home machine must never delete its home volume");
+});
+
+test("DockerBackend.held preserves home volume metadata when listing home volumes fails", async () => {
+  const fake = fakeDockerHost();
+  const state = dockerWorld(fake, ON);
+  const box = await addMachine(state.boxes, { name: "held-fallback" });
+  assert.equal(box.state, "ready", box.error ?? "");
+
+  const hostPath = join(fake.root, "host.json");
+  const host = JSON.parse(readFileSync(hostPath, "utf8")) as Record<string, unknown>;
+  host.failVolumeList = true;
+  writeFileSync(hostPath, JSON.stringify(host));
+
+  const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const held = await backend.held(signal());
+  const found = held.find((guest) => guest.owner?.boxId === box.id);
+  assert.ok(found);
+  assert.equal(found.data?.home, "volume");
+  assert.equal(found.homeVolume, undefined);
 });

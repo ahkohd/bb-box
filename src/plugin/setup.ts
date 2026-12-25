@@ -1761,7 +1761,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     configuration,
     replyDrops: (options.liveChecks ?? liveChecksOn()) ? new ReplyDrops() : null,
     general,
-    view: (box) => boxView(box, boxes.canStopStart(box), control.view(box.id), boxResizing(backends.get(box.backend), box.kind), { log: boxLog.view(box.id), reach: reachOf(box) }),
+    view: (box) => boxView(box, boxes.canStopStart(box), control.view(box.id), boxResizing(backends.get(box.backend), box.kind), { log: boxLog.view(box.id), reach: reachOf(box) }, backends.get(box.backend)),
     boxLog,
     snapshots,
     snapshotStore,

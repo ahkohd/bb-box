@@ -340,10 +340,14 @@ export class BoxLogStore implements BoxLog {
       storedFacts(event.facts),
       short(event.agentWords, EVENT_WORDS_BYTES),
     ];
-    const insert = () =>
-      db.prepare(
-        `INSERT INTO ${this.#table()} (box, thread, name, at, kind, who, agent, why, words, observed, observed_at, observed_from, parts, backend, state, power, facts, agent_words) VALUES (${values.map(() => "?").join(", ")})`,
-      ).run(...values);
+    const insert = () => {
+      const result = db
+        .prepare(
+          `INSERT INTO ${this.#table()} (box, thread, name, at, kind, who, agent, why, words, observed, observed_at, observed_from, parts, backend, state, power, facts, agent_words) VALUES (${values.map(() => "?").join(", ")})`,
+        )
+        .run(...values);
+      if (event.kind === "made") this.#recordLifeStart(event.box, Number(result.lastInsertRowid));
+    };
     const folding = db.transaction(() => {
       insert();
       this.#fold(event);
@@ -424,7 +428,42 @@ export class BoxLogStore implements BoxLog {
     this.#rows = this.#count();
   }
 
+  #lifeStartMark(boxId: string): number {
+    try {
+      const row = this.#file
+        .db()
+        .prepare(`SELECT value FROM ${this.#file.table("box_stats_marks")} WHERE name = ?`)
+        .get(`life-start:${boxId}`) as { value: number } | undefined;
+      return row?.value ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  #recordLifeStart(boxId: string, madeSeq: number): void {
+    try {
+      const db = this.#file.db();
+      const table = this.#table();
+      const mark = this.#lifeStartMark(boxId);
+      const endedEvent = db
+        .prepare(`SELECT 1 AS hit FROM ${table} WHERE box = ? AND seq >= ? AND seq < ? AND kind IN ('released', 'forgotten', 'acquire-failed', 'gone') LIMIT 1`)
+        .get(boxId, mark, madeSeq) as { hit: number } | undefined;
+      const endedLife = endedEvent
+        ? endedEvent
+        : (db
+            .prepare(`SELECT 1 AS hit FROM ${this.#file.table("box_lives")} WHERE box = ? AND (ended IS NOT NULL OR gone_at IS NOT NULL) ORDER BY id DESC LIMIT 1`)
+            .get(boxId) as { hit: number } | undefined);
+      if (!endedLife) return;
+      db.prepare(
+        `INSERT INTO ${this.#file.table("box_stats_marks")} (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = MAX(value, excluded.value)`,
+      ).run(`life-start:${boxId}`, madeSeq);
+    } catch {
+      return;
+    }
+  }
+
   #currentLifeStartSeq(boxId: string): number {
+    const mark = this.#lifeStartMark(boxId);
     const table = this.#table();
     const ended = this.#file
       .db()
@@ -432,12 +471,12 @@ export class BoxLogStore implements BoxLog {
         `SELECT MAX(e.seq) AS seq FROM ${table} AS e WHERE e.box = ? AND e.kind IN ('released', 'forgotten', 'acquire-failed', 'gone') AND EXISTS (SELECT 1 FROM ${table} AS m WHERE m.box = e.box AND m.kind = 'made' AND m.seq > e.seq)`,
       )
       .get(boxId) as { seq: number | null };
-    if (ended.seq === null) return 0;
+    if (ended.seq === null) return mark;
     const made = this.#file
       .db()
       .prepare(`SELECT MIN(seq) AS seq FROM ${table} WHERE box = ? AND kind = 'made' AND seq > ?`)
       .get(boxId, ended.seq) as { seq: number | null };
-    return made.seq ?? 0;
+    return Math.max(mark, made.seq ?? 0);
   }
 
   #latestOfEach(boxId: string): Map<BoxEventKind, BoxEvent> {
