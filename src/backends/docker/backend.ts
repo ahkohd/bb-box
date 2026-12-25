@@ -2074,7 +2074,7 @@ export class DockerBackend implements Backend {
     return found.status === "running" ? Object.values(found.addresses) : [];
   }
 
-  async startForForkCheck(guest: Guest, signal: AbortSignal): Promise<void> {
+  async startForForkCheck(guest: Guest, signal: AbortSignal): Promise<Started> {
     const deadline = Date.now() + (this.#options.readyTimeoutMs ?? READY_TIMEOUT_MS);
     const found = await this.#owned(guest.ref, this.#boxOf(guest), signal);
     if (!found) throw this.#gone(guest);
@@ -2082,6 +2082,7 @@ export class DockerBackend implements Backend {
     await this.#ready(found.id, deadline, signal, HELD_FILE);
     const profile = found.labels[LABELS.sandboxAppArmor];
     if (profile) await this.#checkBoxSandbox(found.id, profile, signal);
+    return this.#addressAfterStart(found.id, signal);
   }
 
   async armFork(guest: Guest, arming: ForkArming, signal?: AbortSignal): Promise<void> {
@@ -2246,7 +2247,7 @@ export class DockerBackend implements Backend {
 
   async #addressAfterStart(containerId: string, signal?: AbortSignal): Promise<Pick<Started, "address">> {
     this.#info ??= await this.#cli.info(signal).catch(() => null);
-    const [container] = await this.#cli.inspect([containerId], signal);
+    const [container] = await this.#cli.inspect([containerId], signal).catch(() => []);
     const address = container ? this.#address(container) : null;
     return address ? { address } : {};
   }

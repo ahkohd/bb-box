@@ -1,6 +1,6 @@
 # 149: A fork may hold the address its running source moved from
 
-Status: accepted, 25 December 2026. Extends [088](088-a-fork-may-hold-its-gone-sources-address-when-its-provider-gave-it.md).
+Status: accepted, 25 December 2026. Partly supersedes [088](088-a-fork-may-hold-its-gone-sources-address-when-its-provider-gave-it.md) on a source that runs on another address now.
 
 ## Context
 
@@ -19,12 +19,17 @@ the old one.
   so a start outside BB Box, as after the Docker host restarts, is seen too.
 - The fork check takes a running source's address from the provider alone, when
   the provider also says which addresses it gave a guest. An address BB Box
-  recorded earlier then counts as let go. As in 088, a fork may hold it only
+  recorded earlier, for the box or with the snapshot, then counts as let go.
+  Before the fork is handed over, core records the address the source has now,
+  so its status does not give out the fork's. As in 088, a fork may hold it only
   when the provider says it gave that address to the fork.
-- A stopped source still keeps its last address from its forks, as in 088.
+- A stopped or paused source still keeps its last address from its forks, as in
+  088.
 
 ## Consequences
 
 - A fork of a snapshot works after its running source moved to another address.
-- Tart does not say what it gave a guest, so its check is unchanged.
+- Tart does not say what it gave a guest, so its rule is unchanged. The sweep
+  now keeps its recorded addresses current too, so the check compares a fork
+  with the address the source had last, not with older ones.
 - Each start of a Docker box reads its container once more.

@@ -274,12 +274,30 @@ test("Docker forks a snapshot whose running source has another address now, thou
 
   assert.equal(fork.state, "ready", fork.error ?? "");
   assert.equal(addressOf(fake, fork.guest!.ref), "172.30.0.2");
+  assert.equal(fork.guest!.address, "172.30.0.2");
+  assert.equal((await state.boxes.find(box.id))?.guest?.address, "172.30.0.3", "the source's record no longer gives the fork's address");
+});
+
+test("Docker refuses a fork the old address of a source that moved and is paused now", async () => {
+  const fake = fakeDockerHost();
+  const state = dockerWorld(fake);
+  const { box, kept, other } = await sourceMovedByDocker(state, fake);
+  await state.boxes.release(THREAD, other.id, "done", BY_COMMAND);
+  const { leasedAddressNow } = dockerOf(state);
+  Object.assign(state.backend, { leasedAddressNow: async (...asked: Parameters<typeof leasedAddressNow>) => ({ ...(await leasedAddressNow.apply(state.backend, asked)), power: "suspended" }) });
+
+  const answer = await state.snapshots.fork(COMMAND, box, standing(box), kept.id, { name: "from-kept" });
+  const fork = (await state.boxes.settled(answer.box!))!;
+
+  assert.equal(fork.state, "failed");
+  assert.match(fork.error ?? "", new RegExp(`it holds ${box.name}'s address 172\\.30\\.0\\.2`));
 });
 
 test("Docker refuses a fork that holds a moved source's old address when the engine did not give it", async () => {
   const fake = fakeDockerHost();
   const state = dockerWorld(fake);
   const { box, kept } = await sourceMovedByDocker(state, fake);
+  await state.boxes.sweep();
   fake.set({ guestAlsoHolds: "172.30.0.2" });
 
   const answer = await state.snapshots.fork(COMMAND, box, standing(box), kept.id, { name: "from-kept" });
@@ -287,6 +305,24 @@ test("Docker refuses a fork that holds a moved source's old address when the eng
 
   assert.equal(fork.state, "failed");
   assert.match(fork.error ?? "", new RegExp(`it holds ${box.name}'s address 172\\.30\\.0\\.2`));
+});
+
+test("the sweep leaves an address that changed while the backend listed its boxes", async () => {
+  const fake = fakeDockerHost();
+  const state = dockerWorld(fake);
+  const { box } = await sourceMovedByDocker(state, fake);
+  const held = state.backend.held.bind(state.backend);
+  Object.assign(state.backend, {
+    held: async (signal?: AbortSignal) => {
+      const listed = await held(signal);
+      await state.boxes.update((await state.boxes.find(box.id))!, (current) => ({ guest: { ...current.guest!, address: "172.30.0.9" } }));
+      return listed;
+    },
+  });
+
+  await state.boxes.sweep();
+
+  assert.equal((await state.boxes.find(box.id))?.guest?.address, "172.30.0.9");
 });
 
 test("a Docker box's record takes the address its start gave it, and at the sweep the one a start outside BB Box gave it", async () => {

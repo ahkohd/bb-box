@@ -3460,9 +3460,9 @@ export class Boxes {
     await backend.armFork(made, "network", signal);
     await hooks.starting();
     const booting = this.#now();
-    let started: Started | void = undefined;
-    if (backend.startForForkCheck) await backend.startForForkCheck(made, signal, hooks.timing);
-    else started = await backend.start(made, signal, hooks.timing, undefined, FORK_START_WAIT_MS, hooks.waiting);
+    const started = backend.startForForkCheck
+      ? await backend.startForForkCheck(made, signal, hooks.timing)
+      : await backend.start(made, signal, hooks.timing, undefined, FORK_START_WAIT_MS, hooks.waiting);
     timings.start = this.#now() - booting;
     const running = startedGuest(made, started);
     await this.#chain(fork.source.id, async () => {
@@ -3605,7 +3605,10 @@ export class Boxes {
     }
     if (now.power === "stopped" || now.power === "gone") return { sourceAddresses: [], freedSourceAddresses: recorded, sourceLetThemGo: now.power === "gone" };
     if (now.power === "running" && now.leased && backend.addressesGivenByProvider) {
-      return { sourceAddresses: [now.leased], freedSourceAddresses: recorded.filter((address) => address !== now.leased), sourceLetThemGo: true };
+      const address = now.leased;
+      if (source.guest.address && source.guest.address !== address) await this.update(source, (current) => (current.guest?.ref === source.guest!.ref ? { guest: { ...current.guest, address } } : {}));
+      const former = distinctAddresses([...recorded, fork.snapshot.livesOn.address]).filter((each) => each !== address);
+      return { sourceAddresses: [address], freedSourceAddresses: former, sourceLetThemGo: true };
     }
     return { sourceAddresses: distinctAddresses([now.leased, ...recorded]), freedSourceAddresses: [], sourceLetThemGo: false };
   }
@@ -5947,6 +5950,7 @@ export class Boxes {
     for (const backend of this.#deps.backends.active()) {
       signal?.throwIfAborted();
       let held: HeldGuest[];
+      const addressesBefore = new Map((await this.all()).map((box) => [box.id, box.guest?.address]));
       try {
         held = await backend.held(signal);
       } catch (error) {
@@ -5971,7 +5975,7 @@ export class Boxes {
             seen.add(record.id);
             if (record.userspaceUpdate?.state === "updating" && !this.#work.has(record.id)) await this.#markUpdateCutShort(record);
             const settled = this.#work.has(record.id) ? record : ((await this.#observeIdle(record, signal, guest.power).catch((error) => this.#sweepReadFailed(error))) ?? record);
-            if (!this.#work.has(record.id)) await this.#recordAddressFound(settled, guest);
+            if (!this.#work.has(record.id)) await this.#recordAddressFound(settled, guest, addressesBefore.get(settled.id));
             if (settled.resize?.state === "resizing" && !cutShortOf(settled)?.resize && !this.#work.has(record.id)) await this.#resizeCutShort(backend, settled, guest.size, signal, OUTSIDE_CHAIN);
             if ((settled.userspaceUpdate?.state === "updating" || settled.userspaceUpdate?.state === "unknown") && !this.#work.has(record.id)) await this.#userspaceUpdateCutShort(settled, signal, POWER_READ);
             // A ready box whose guest still has what its start lowered, as when bb-box restarted while it started (#888).
@@ -6047,9 +6051,9 @@ export class Boxes {
     return { released, leftovers, adopted, kept, ending: waiting, resumed, guarded, collected };
   }
 
-  async #recordAddressFound(box: BoxRecord, found: HeldGuest): Promise<void> {
+  async #recordAddressFound(box: BoxRecord, found: HeldGuest, beforeListing: string | null | undefined): Promise<void> {
     const address = found.address;
-    if (!address || found.power !== "running" || box.state !== "ready" || box.guest?.address === address) return;
+    if (!address || found.power !== "running" || box.state !== "ready" || box.guest?.address === address || box.guest?.address !== beforeListing) return;
     await this.update(box, (current) => (current.state === "ready" && current.guest?.ref === found.ref && current.guest.address === box.guest?.address ? { guest: { ...current.guest, address } } : {}));
   }
 

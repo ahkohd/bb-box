@@ -3,6 +3,8 @@
 Status: accepted
 Date: 11 November 2026
 
+Partly superseded by [149](149-a-fork-may-hold-the-address-its-running-source-moved-from.md) on a source that runs on another address now.
+
 ## Context
 
 Before a fork is handed over, BB Box checks that it does not hold its
