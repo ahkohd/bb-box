@@ -1012,6 +1012,19 @@ kept_by_macos() {
   [ -z "$(find "$1" ! -uid "$2" ! -uid 0 2>/dev/null | head -n 1)" ]
 }
 
+path_exists() { [ -e "$1" ] || [ -L "$1" ]; }
+
+left_by_uid() {
+  path_exists "$1" || return 1
+  case $1 in
+    "$DATA/private/var/folders/"*)
+      ! kept_by_macos "$1" "$2"
+      return
+      ;;
+  esac
+  if owned=$(find "$1" -xdev -uid "$2" -prune 2>/dev/null); then [ -n "$owned" ]; else path_exists "$1"; fi
+}
+
 # The folders old box users left under /private/var/folders, which macOS
 # keeps (kept_by_macos), and the KiB root can see in them: "<count> <KiB>".
 leftovers() {
@@ -2107,7 +2120,7 @@ remove_user() {
       printf '%s\n' "$left"
       sweep "$uid" "$DATA/private/var/folders"
     } | while IFS= read -r path; do
-      if [ -e "$path" ] || [ -L "$path" ]; then kept_by_macos "$path" "$uid" || printf '%s\n' "$path"; fi
+      if left_by_uid "$path" "$uid"; then printf '%s\n' "$path"; fi
     done | head -n 1)
     if [ -n "$left" ]; then
       full_disk || fail "Could not remove ${left#"$DATA"}, which $user owned. The helper has no Full Disk Access: on the Mac, in System Settings, General, Sharing, select the (i) beside Remote Login, and turn on Allow full disk access for remote users."
