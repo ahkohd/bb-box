@@ -88,7 +88,7 @@ import { sizesCheck } from "../fit.ts";
 import { endpointOf } from "../../host/relay.ts";
 import { ATTACH_PING, forwarderReason, isLocalhost, readAfterHalfClose } from "./attach.ts";
 import { DockerCli, LABELS, NO_SUCH, abortable, sshReuse, type ContainerInfo, type DockerInfo, type DockerResult } from "./cli.ts";
-import { BOX_START, boxVolumeName, containerName, createArgs, dockerVolumeCreateArgs, dockerVolumesOfArgs, HOME_LABEL, homeVolumeCreateArgs, homeVolumeName, homeVolumesArgs, hostnameOf, isParkedName, parkedName, REBUILD_ATTEMPT_LABEL, REBUILD_FROM_LABEL, VOLUME_OF, type BoxContainerSettings, type FirstStart } from "./box-container.ts";
+import { BOX_START, boxVolumeName, containerName, createArgs, dockerVolumeCreateArgs, dockerVolumesOfArgs, HOME_FOLDER, HOME_LABEL, homeVolumeCreateArgs, homeVolumeName, homeVolumesArgs, hostnameOf, isParkedName, parkedName, REBUILD_ATTEMPT_LABEL, REBUILD_FROM_LABEL, VOLUME_OF, type BoxContainerSettings, type FirstStart } from "./box-container.ts";
 import { containerLxcfsProbeArgs, lxcfsFromContainerProbe, lxcfsFromProbe, lxcfsProbeArgs, type LxcfsOnHost } from "./lxcfs.ts";
 import { allotCpus, cpusBothAllow, cpusToPinTo, daemonCpusFromRefusal, formatCpuList, hostCpusFromProbe, movesOntoFreeCpus, resizeCpus, type CpuList } from "./cpus.ts";
 import { builtByBbBox } from "./own-image.ts";
@@ -476,6 +476,7 @@ function dataOf(container: ContainerInfo, card: string | null, part: GpuPart): R
   const sandboxAppArmor = container.labels[LABELS.sandboxAppArmor];
   return {
     containerId: container.id,
+    ...(container.homeVolume ? { home: "volume" } : {}),
     ...(box ? { box } : {}),
     ...(gpu ? { gpu, part } : {}),
     ...(card ? { card } : {}),
@@ -642,6 +643,15 @@ function daemonIdentityOf(info: DockerInfo): DockerDaemonIdentity {
 
 
 const UNSTOPPABLE = new AbortController().signal;
+const HOME_COMPARE_MS = 60 * 60_000;
+
+interface RebuildPlan {
+  readonly image: string;
+  readonly current: ContainerInfo | null;
+  readonly found: ContainerInfo | null;
+  readonly homeVolume: string | null;
+}
+
 const KEPT_HOMES_CHECK = ["docker.home-volumes", "Kept home volumes"] as const;
 const KEPT_HOMES_DOCKER_CALLS = 2;
 
@@ -1540,7 +1550,7 @@ export class DockerBackend implements Backend {
           const claimed = guest(this.#address(container), sizeOf(container), container.labels[LABELS.sandboxAppArmor] || null);
           const ready: Guest = {
             ...claimed,
-            data: { ...claimed.data, containerId: container.id },
+            data: { ...claimed.data, containerId: container.id, ...(container.homeVolume ? { home: "volume" } : {}) },
             ...(checked.facts.length ? { facts: checked.facts } : {}),
             ...(made.card && made.part !== "none" ? { claim: claimOf(made.card, made.part, 1) } : {}),
           };
@@ -1688,6 +1698,25 @@ export class DockerBackend implements Backend {
     return guest;
   }
 
+  needsStamp(guest: Guest): boolean {
+    return typeof guest.data?.containerId !== "string" && !this.#rebuilding.has(guest.ref);
+  }
+
+  async stamp(_boxId: string, guest: Guest, signal?: AbortSignal): Promise<Guest> {
+    const boxId = this.#boxOf(guest);
+    if (!boxId) return guest;
+    const found = await this.#owned(guest.ref, boxId, signal).catch((error) => {
+      if (signal?.aborted) throw error;
+      return null;
+    });
+    if (!found || found.labels[REBUILD_ATTEMPT_LABEL] || this.#rebuilding.has(guest.ref)) return guest;
+    return { ...guest, data: { ...guest.data, containerId: found.id, ...(found.homeVolume ? { home: "volume" } : {}) } };
+  }
+
+  async checkRebuild(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<void> {
+    await this.#planRebuild(guest, box, signal);
+  }
+
   async rebuild(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<Rebuilt> {
     const name = guest.ref;
     if (this.#rebuilding.has(name)) throw new Error(`Box ${box.name} already has a rebuild in progress.`);
@@ -1699,7 +1728,7 @@ export class DockerBackend implements Backend {
     }
   }
 
-  async #stageRebuild(guest: Guest, box: BoxIdentity, attempt: string, stops: AbortSignal): Promise<Rebuilt> {
+  async #planRebuild(guest: Guest, box: BoxIdentity, stops?: AbortSignal): Promise<RebuildPlan> {
     this.#kind(box.kind);
     const image = box.from ?? this.#config.images[box.kind as DockerKind];
     if (!image) throw new RebuildRefusal("no_image", `${PRODUCT} has no image set for ${box.kind} boxes on ${this.#host}.`, `No image is set for ${box.kind} boxes on ${this.#host}.`);
@@ -1729,6 +1758,20 @@ export class DockerBackend implements Backend {
         `Box ${box.name} keeps its home in its container, which a rebuild removes, and ${why}.`,
       );
     }
+    if (found && !found.homeVolume && found.status !== "exited" && found.status !== "created") {
+      throw new RebuildRefusal(
+        "home_in_container",
+        `Box ${box.name} keeps its home in its container and is running, so the volume ${homeName} cannot hold all of it. Stop the box, copy its home into the volume again (setup/docker/README.md), then rebuild.`,
+        `Box ${box.name} keeps its home in its container and is running, so the volume ${homeName} cannot hold all of it.`,
+      );
+    }
+    if (found?.dockerDataVolume && !this.#privileged(box.kind)) {
+      throw new RebuildRefusal(
+        "volume_not_remounted",
+        `Box ${box.name} keeps its Docker data in the volume ${found.dockerDataVolume}, and Docker in boxes is off now, so a new container would not mount it. ${PRODUCT} left the box as it was, on its current image. Turn on Docker in boxes to rebuild it.`,
+        `Box ${box.name} keeps its Docker data in the volume ${found.dockerDataVolume}, and Docker in boxes is off now, so a new container would not mount it.`,
+      );
+    }
     if (found?.dockerDataVolume && found.dockerDataVolume !== boxVolumeName(name)) {
       throw new RebuildRefusal(
         "volume_not_remounted",
@@ -1745,8 +1788,31 @@ export class DockerBackend implements Backend {
         `${this.#host} has no image ${image}, and ${PRODUCT} never pulls one.`,
       );
     }
+    return { image, current, found, homeVolume: found?.homeVolume || homeLabels || this.#config.homeVolume ? homeName : null };
+  }
+
+  async #checkHomeCopied(box: BoxIdentity, container: ContainerInfo, volume: string, image: string, stops: AbortSignal): Promise<void> {
+    const { from, to } = await this.#cli.pipe(
+      ["container", "cp", `${container.id}:${HOME_FOLDER}/.`, "-"],
+      ["run", "--rm", "--interactive", "--pull", "never", "--network", "none", "--user", "0", "--entrypoint", "tar", "--volume", `${volume}:/to:ro`, image, "-C", "/to", "-df", "-"],
+      { timeoutMs: HOME_COMPARE_MS, signal: stops },
+    );
+    const differs = to.exitCode === 1;
+    if (!differs && from.exitCode !== 0) throw this.#cli.error("docker container cp", from);
+    if (!differs && to.exitCode !== 0) throw this.#cli.error("comparing the home with its volume", to);
+    if (!differs) return;
+    const first = `${to.stdout}\n${to.stderr}`.split("\n").map((line) => line.trim()).filter(Boolean).slice(0, 3).join("; ");
+    const fact = `Box ${box.name} keeps its home in its container, and the volume ${volume} does not hold all of it as it is now: ${first}.`;
+    throw new RebuildRefusal("home_in_container", `${fact} Copy the home into the volume again with the box stopped (setup/docker/README.md), then rebuild.`, fact);
+  }
+
+  async #stageRebuild(guest: Guest, box: BoxIdentity, attempt: string, stops: AbortSignal): Promise<Rebuilt> {
+    const name = guest.ref;
+    const parked = parkedName(name);
+    const { image, current, found, homeVolume } = await this.#planRebuild(guest, box, stops);
+    if (found && !found.homeVolume && homeVolume) await this.#checkHomeCopied(box, found, homeVolume, image, stops);
     const made = madeOf(guest);
-    const home = !!found?.homeVolume || !!homeLabels || this.#config.homeVolume;
+    const home = homeVolume !== null;
     try {
       const cpus = await this.#reserveRestored(box, name, made, stops);
       const lxcfs = await this.#lxcfsOnHost(stops);
@@ -2047,6 +2113,10 @@ export class DockerBackend implements Backend {
       await throwIfSeccompBom(this.#cli, this.#config.codexSandbox, signal);
       throw this.#cli.error("docker container create", created);
     }
+  }
+
+  releaseStorage(guest: Guest, hooks: ReleaseHooks, signal?: AbortSignal): Promise<void> {
+    return this.release(guest, hooks, signal);
   }
 
   async release(guest: Guest, hooks: ReleaseHooks, signal?: AbortSignal): Promise<void> {
@@ -2380,6 +2450,7 @@ export class DockerBackend implements Backend {
   }
 
   async spareMatchesSettings(guest: Guest, signal?: AbortSignal): Promise<SpareSettingsCheck> {
+    if ((guest.data?.home === "volume") !== this.#config.homeVolume) return { is: "mismatch" };
     const recordedAppArmor = typeof guest.data?.sandboxAppArmor === "string" && guest.data.sandboxAppArmor ? guest.data.sandboxAppArmor : null;
     if (!this.#config.codexSandbox) return recordedAppArmor === null ? { is: "matches" } : { is: "mismatch" };
     if (recordedAppArmor !== this.#config.codexSandbox.apparmor) return { is: "mismatch" };
@@ -3526,7 +3597,7 @@ export class DockerBackend implements Backend {
     const made = await this.#cli.run([...homeVolumeCreateArgs(volume, boxId, this.#context.installId)], { timeoutMs: 60_000, signal });
     if (made.exitCode !== 0) throw this.#cli.error("docker volume create", made);
     const again = await this.#dockerVolumeLabels(volume, signal);
-    if (!again) throw new Error(`The Docker volume ${volume} disappeared after creation. Make the box again.`);
+    if (!again) throw new Error(`The Docker volume ${volume} disappeared after creation.`);
     this.#requireOwnHome(volume, boxId, again);
     return true;
   }

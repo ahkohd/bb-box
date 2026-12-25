@@ -7,6 +7,7 @@ import { z } from "zod";
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
+import { PassThrough, type Readable, type Writable } from "node:stream";
 import { startChild } from "../../transports/forker.ts";
 import { Capture } from "../../transports/process.ts";
 import { abortable } from "../../core/abortable.ts";
@@ -365,7 +366,7 @@ export class DockerCli {
     return this.#spawn(args, options);
   }
 
-  #spawn(args: readonly string[], options: RunOptions): Promise<DockerResult> {
+  #spawn(args: readonly string[], options: RunOptions & { readonly stdinFrom?: Readable; readonly stdoutTo?: Writable }): Promise<DockerResult> {
     const [binary, ...rest] = this.argv(args);
     const stdout = new Capture(options.maxStdoutBytes ?? 8 * MiB);
     const stderr = new Capture(64 * 1024);
@@ -383,7 +384,8 @@ export class DockerCli {
         clearTimeout(timer);
         options.signal?.removeEventListener("abort", kill);
       };
-      child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+      if (options.stdoutTo) child.stdout.pipe(options.stdoutTo, { end: false });
+      else child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
       child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
       child.stdin.on("error", () => {
         // The CLI may exit before it reads all of stdin.
@@ -397,8 +399,29 @@ export class DockerCli {
         if (options.signal?.aborted && !timedOut) return reject(options.signal.reason);
         resolve({ exitCode: code, stdout: stdout.text(), stdoutTruncated: stdout.truncated, stderr: stderr.text(), timedOut });
       });
-      child.stdin.end(options.stdin ?? "");
+      if (options.stdinFrom) options.stdinFrom.pipe(child.stdin);
+      else child.stdin.end(options.stdin ?? "");
     });
+  }
+
+  async pipe(from: readonly string[], to: readonly string[], options: Pick<RunOptions, "timeoutMs" | "signal"> = {}): Promise<{ readonly from: DockerResult; readonly to: DockerResult }> {
+    await this.prepare(options.signal);
+    options.signal?.throwIfAborted();
+    const ends = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, ends.signal]) : ends.signal;
+    const between = new PassThrough();
+    const reader = this.#spawn(to, { ...options, signal, stdinFrom: between });
+    const writer = this.#spawn(from, { ...options, signal, stdoutTo: between });
+    const sent = writer.finally(() => between.end());
+    const read = reader.finally(() => between.destroy());
+    try {
+      const [fromResult, toResult] = await Promise.all([sent, read]);
+      return { from: fromResult, to: toResult };
+    } catch (error) {
+      ends.abort(error);
+      await Promise.allSettled([sent, read]);
+      throw error;
+    }
   }
 
   /** Runs `docker <args>` and returns its output, or throws a DockerError that says what failed. */

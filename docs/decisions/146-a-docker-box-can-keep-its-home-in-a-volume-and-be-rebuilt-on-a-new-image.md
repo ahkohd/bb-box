@@ -56,17 +56,30 @@ must carry the home.
 ### 2. A machine's volume is kept on release, any other box's goes with it
 
 `bb box machines remove` keeps the home volume, and `bb box machines remove
---delete-home` deletes it. Every other release deletes it with the box: a
-thread's box ending, a spare replaced for a newer image, a failed acquire, a
+--delete-home` deletes it. A machine transferred to a thread is still the
+user's, so its volume is kept too, when that thread ends or the user releases
+the machine there. Every other release deletes it with the box: a thread's own
+box ending, a spare replaced for a newer image, a failed acquire, a
 sweep. Those happen without a person asking and often. Keeping a volume at each
 would leak one for every spare the nightly refresh replaces.
 
 A machine is the box whose release only a person asks for, and whose home holds
 the sign-ins and checkouts the person would grieve. Core passes `home: "keep" |
 "delete"` in the release hooks, a generic word for storage that outlives the
-guest. `keep` is set only for a machine's removal without `--delete-home`. A
+guest. `keep` is set for every release of a user's machine without
+`--delete-home`, whoever holds it, also when the sweep releases a container
+whose record was lost. It is set too when core releases one guest of a box that
+lives on, as after a restore. A
 backend that does not read it deletes, as today. The Docker backend then leaves
 a volume that has the box's label, and `#removeLabelledVolumes` skips it.
+
+When a volume cannot be deleted, as while another container mounts it, the box
+stays in the list as being released, and each sweep tries again, though its
+container is gone.
+
+A spare whose container has a home volume when the setting is off, or none when
+it is on, does not match the settings: no box is made from it, and it is
+replaced.
 
 A kept volume is not removed by maintenance, and bb-box never reattaches it to
 another box: box IDs are not reused, so it is for recovery by hand. `bb box
@@ -118,8 +131,10 @@ box with a home volume cannot have (5). So:
   container has no marker, and its first boot finds nothing to compare, so it
   keeps `~/.bb-machines` as it is. A box that was stopped is started to write
   the marker and stopped again, and the result says so.
-- The backend checks that the configured image for the box's kind exists, so a
-  missing image removes nothing. It then renames the old container to
+- The backend first checks everything that can refuse the rebuild: the
+  configured image exists, and a new container would mount the box's home and
+  its Docker data. Core does this before it stops the box, so a refusal ends no
+  work in it. The backend then renames the old container to
   `<name>-rebuilding` and makes a new one under the **same name**, from that
   image and the current settings
   (network, privileged, the two sandbox profiles, LXCFS), with the same cores,
@@ -138,7 +153,8 @@ box with a home volume cannot have (5). So:
   named after the container, so it is attached again, and the home volume is
   named after the box. A box made before the Docker data volume had a name keeps
   its Docker data in an anonymous volume, which a new container would not mount,
-  so the rebuild refuses it with the code `volume_not_remounted`. So does a
+  so the rebuild refuses it with the code `volume_not_remounted`. It refuses
+  a box with a Docker data volume the same way while `privileged` is off, and a
   container whose home is a volume with another name, or one without the box's
   labels, since a new container mounts only the box's own home volume.
 - Everything else in the old writable layer is gone. That is the point, and the
@@ -158,6 +174,13 @@ box with a home volume cannot have (5). So:
   would hide it, and mounting none would lose it. So a box that keeps its home
   in its container cannot be rebuilt until its home is in a volume (section
   7). Its error code is `home_in_container`.
+- When the old container's home is in the container and a volume labelled as
+  its home exists, the move may be unfinished, or the box may have run since the
+  copy. So the box must be stopped, and the backend compares the container's
+  home with the volume, with `tar --diff`, before it changes anything. A file
+  that is missing from the volume or differs refuses the rebuild with
+  `home_in_container` and names the first ones. The comparison reads the whole
+  home once, through BB's server as the copy did.
 - A refusal, or a new container that cannot be made, leaves a running box
   running on its old container. When the new container is made but
   does not start, core makes the container again from the old image, starts it,

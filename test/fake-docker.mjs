@@ -349,6 +349,12 @@ function sandboxProbe([, script, marker, profile, mode], options, runMeta = null
 }
 
 function run(rest) {
+  if (rest.includes("tar") && rest.at(-2) === "-df") {
+    const volume = rest[rest.indexOf("--volume") + 1].split(":")[0];
+    const home = join(root, "volume-homes", volume);
+    mkdirSync(home, { recursive: true });
+    process.exit(spawnSync("tar", ["-C", home, "-df", "-"], { stdio: "inherit" }).status ?? 1);
+  }
   if (rest.at(-1) === "du -sk /from") return console.log(`${host.snapshotVolumeKiB ?? 1024} /from`);
   if (rest.at(-1) === "df -Pk /space") return console.log(`Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/fake 1000000 ${host.snapshotUsedKiB ?? 100000} 900000 10% /space`);
   if (rest.at(-1) === "df -Pk /") {
@@ -626,6 +632,12 @@ function container(command, rest) {
       return create(rest);
     case "run":
       return run(rest);
+    case "cp": {
+      const [ref, path] = rest[0].split(":");
+      const found = find(ref) ?? fail(`Error response from daemon: No such container: ${ref}`);
+      if (path !== "/home/box/." || rest[1] !== "-") fail(`fake docker: no cp for ${rest.join(" ")}`, 2);
+      process.exit(spawnSync("tar", ["-C", join(dir(found.Name.slice(1)), "home"), "-cf", "-", "."], { stdio: ["ignore", "inherit", "inherit"] }).status ?? 1);
+    }
     case "ls": {
       const filters = [];
       for (let i = 0; i < rest.length; i++) if (rest[i] === "--filter") filters.push(rest[++i].replace(/^label=/, ""));

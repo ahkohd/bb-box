@@ -234,6 +234,7 @@ print and their error codes, the volume's lifecycle, and how to back it up,
 restore it and move an existing box's home into one. In short:
 
 - `bb box machines remove` keeps a machine's volume unless `--delete-home`.
+  A machine transferred to a thread keeps its volume when it is released.
   Every other release deletes it. `bb box doctor` lists kept volumes.
 - A rebuild keeps the home and Docker volumes, and replaces the rest of the
   container with the configured image.

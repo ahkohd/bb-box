@@ -39,8 +39,8 @@ For a script, add `--json`. A success prints:
 
 | Code | Meaning |
 | --- | --- |
-| `home_in_container` | The box keeps its home in its container, and a rebuild would delete it. This holds with the setting on or off. Move the home into a volume first (below). |
-| `volume_not_remounted` | The box keeps its home or its Docker data in a volume a new container would not mount: a home volume with another name or without the box's labels, or Docker data in an unnamed volume from before BB Box named it. The box keeps working on its current image. Copy a home into a volume named for the box (below), or make a new box to move Docker data to a new image. |
+| `home_in_container` | The box keeps its home in its container, and a rebuild would delete it. This holds with the setting on or off. Move the home into a volume first (below). It is also the code when a volume was made for the home but the box is running, or the volume lacks a file or holds an older copy of one. |
+| `volume_not_remounted` | The box keeps its home or its Docker data in a volume a new container would not mount: a home volume with another name or without the box's labels, Docker data in an unnamed volume from before BB Box named it, or Docker data while **Docker in boxes** is off now. The box keeps working on its current image. Copy a home into a volume named for the box (below), or make a new box to move Docker data to a new image. |
 | `no_image` | The Docker host has no image by the name the kind's image setting gives. BB Box never pulls one. |
 | `in_use` | A thread is working on the box. |
 | `not_found` | No such box. |
@@ -48,13 +48,17 @@ For a script, add `--json`. A success prints:
 | `unsupported` | The box's backend cannot rebuild. |
 | `failed` | The rebuild failed. The message says whether BB Box put the original container back. |
 
-The command checks the image first. It keeps the original container under `<name>-rebuilding` until the replacement passes its checks. If creation, startup, project setup or its check fails, BB Box puts the original container back with its writable layer intact. It starts again if it was running before. Both containers use the same volumes, so changes the replacement writes to a volume stay there.
+The command first checks everything that can refuse the rebuild, before it stops the box, so a refusal ends no work in it. It keeps the original container under `<name>-rebuilding` until the replacement passes its checks. If creation, startup, project setup or its check fails, BB Box puts the original container back with its writable layer intact. It starts again if it was running before. Both containers use the same volumes, so changes the replacement writes to a volume stay there.
 
 ## Remove a machine
 
 `bb box machines remove <machine>` keeps the machine's home volume. Add `--delete-home` to delete it with the machine. With `--json` the answer has `"home": "kept"` or `"home": "deleted"`, which is what BB Box told the backend to do. A refusal exits 1 with a code, as above.
 
-Every other release deletes the home volume with the box: a thread's box when its thread ends, and a spare replaced for a newer image. Only a person removing a machine keeps one.
+A machine you transferred to a thread stays yours. Its home volume is kept when that thread ends, and when you release the machine there. The machine's container is deleted, so everything outside the volumes is lost. To delete such a volume, use `docker volume rm` as below.
+
+Every other release deletes the home volume with the box: a thread's own box when its thread ends, and a spare replaced for a newer image.
+
+While another container mounts the volume, such as one for a backup, Docker does not delete it. The machine then stays in the list as being released, and BB Box's sweep deletes the volume once it is free.
 
 A kept volume stays until you remove it. `bb box doctor` lists them under **Kept home volumes**, with sizes. To remove one:
 
@@ -116,9 +120,10 @@ A box made before the setting was on keeps its home in its container. To move it
      --volume "bbbox-$BOX-home:/to" --entrypoint tar "$IMAGE" -C /to -xpf -
    ```
 
-6. Run `bb box machines rebuild <machine>`. The rebuild finds the volume, mounts it in the new container, and the box rejoins BB as the same machine.
+6. With the box still stopped, run `bb box machines rebuild <machine>`. The rebuild finds the volume and compares it with the home in the container. When every file is there and the same, it mounts the volume in the new container.
+7. Start the box with `bb box start <machine> --machine`. It rejoins BB as the same machine.
 
-Until step 4 the rebuild refuses with `home_in_container`, so a skipped copy loses nothing.
+The rebuild refuses with `home_in_container` until the volume holds all of the home. A skipped or unfinished copy, or work done in the box after the copy, loses nothing. The message names the first files that differ. Stop the box, copy again, and rebuild. The comparison takes about as long as the copy.
 
 ## What it does not do
 

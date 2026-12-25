@@ -2,7 +2,7 @@ import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DockerBackend } from "../src/backends/docker/backend.ts";
@@ -190,6 +190,96 @@ test("a spare's and a thread box's release delete the home volume, and a machine
   await state.boxes.release(OPERATOR, dropped.id, "removed", BY_COMMAND, { deleteHome: true });
   assert.deepEqual(homes(fake), [homeVolumeName(kept.id)]);
   assert.deepEqual(fake.containers(), []);
+});
+
+async function transferredMachine(state: World) {
+  const box = await machine(state);
+  const { box: moved } = await state.boxes.transfer(OPERATOR, box.id, THREAD, BY_COMMAND);
+  assert.equal(moved.threadId, THREAD);
+  return moved;
+}
+
+async function keptHomesCheck(fake: FakeDockerHost) {
+  return (await backendOn(fake).doctor(signal())).checks.find((each) => each.id === "docker.home-volumes");
+}
+
+async function sweepEndedThreads(state: World) {
+  state.threadState = "ended";
+  await state.boxes.sweep();
+  await state.boxes.sweep();
+}
+
+test("a machine transferred to a thread keeps its home volume when the thread ends, and the doctor lists it, while the thread's own box loses its", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const transferred = await transferredMachine(state);
+  await readyBox(state);
+  assert.equal(homes(fake).length, 2);
+
+  await sweepEndedThreads(state);
+
+  assert.deepEqual(fake.containers(), []);
+  assert.deepEqual(homes(fake), [homeVolumeName(transferred.id)]);
+  const check = await keptHomesCheck(fake);
+  assert.ok(check?.detail.includes(homeVolumeName(transferred.id)), check?.detail);
+});
+
+test("a machine transferred to a thread keeps its home volume when the user releases it there, unless the user asks to delete it", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const kept = await transferredMachine(state);
+  const dropped = await transferredMachine(state);
+
+  await state.boxes.release(THREAD, kept.id, "released", BY_COMMAND);
+  await state.boxes.release(THREAD, dropped.id, "released", BY_COMMAND, { deleteHome: true });
+
+  assert.deepEqual(fake.containers(), []);
+  assert.deepEqual(homes(fake), [homeVolumeName(kept.id)]);
+  assert.ok((await keptHomesCheck(fake))?.detail.includes(homeVolumeName(kept.id)));
+});
+
+test("a machine passed on by a thread, or transferred back and removed, keeps its home volume", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const passedOn = await transferredMachine(state);
+  await state.boxes.transfer(THREAD, passedOn.id, "thr_two", BY_COMMAND);
+  const back = await transferredMachine(state);
+  await state.boxes.transfer(THREAD, back.id, OPERATOR, BY_COMMAND);
+
+  await state.boxes.release("thr_two", passedOn.id, "released", BY_COMMAND);
+  await state.boxes.release(OPERATOR, back.id, "removed", BY_COMMAND);
+
+  assert.deepEqual(fake.containers(), []);
+  assert.deepEqual(homes(fake), [homeVolumeName(passedOn.id), homeVolumeName(back.id)].sort());
+});
+
+test("a transferred machine whose record was lost keeps its home volume when the sweep releases its container, and a thread's own box does not", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const transferred = await transferredMachine(state);
+  const own = await readyBox(state);
+  await state.forgetBox(transferred);
+  await state.forgetBox(own);
+
+  await sweepEndedThreads(state);
+
+  assert.deepEqual(fake.containers(), []);
+  assert.deepEqual(homes(fake), [homeVolumeName(transferred.id)]);
+});
+
+test("the sweep that releases a container its box no longer uses keeps the home volume made for the box", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake, {});
+  const box = await readyBox(state);
+  const name = homeVolumeName(box.id);
+  execFileSync(fake.binary, ["volume", "create", "--label", "bbbox.install=test", "--label", `bbbox.box=${box.id}`, "--label", "bbbox.home=true", name]);
+  const left = `${box.guest!.ref}-left`;
+  execFileSync(fake.binary, ["container", "create", "--name", left, "--label", "bbbox.backend=docker", "--label", "bbbox.install=test", "--label", `bbbox.box=${box.id}`, "--label", `bbbox.thread=${THREAD}`, "--cpus", "2", "--memory", "4096m", "--network", "bbbox", "bbbox/linux:1"]);
+
+  await state.boxes.sweep();
+
+  assert.deepEqual(fake.containers(), [box.guest!.ref]);
+  assert.deepEqual(homes(fake), [name]);
 });
 
 test("the doctor lists a kept home volume with its size, and not one a box holds", async () => {
@@ -382,9 +472,9 @@ test("a rebuild of a box migrated by hand, whose container has none, mounts the 
   const backend = backendOn(fake, {});
   const guest = await backend.acquire(BOX, null, hooks, signal());
   writeFileSync(join(homeOf(fake, guest.ref), "mine"), "kept");
-  const name = homeVolumeName(BOX.boxId);
-  execFileSync(fake.binary, ["volume", "create", "--label", "bbbox.install=test", "--label", `bbbox.box=${BOX.boxId}`, "--label", "bbbox.home=true", name]);
+  const name = makeHomeVolume(fake, BOX.boxId);
   await backend.stop(guest, signal());
+  copyHomeInto(fake, guest.ref, name);
   const rebuilt = await backend.rebuild(guest, BOX, signal());
   await backend.endRebuild(rebuilt.guest, BOX, "keep", signal());
   assert.equal(rebuilt.home, true);
@@ -817,7 +907,7 @@ function watchProjectCommands(state: World, during: (step: string, run: () => Pr
   };
 }
 
-for (const failure of ["failed setup", "failed check", "a missing image definition", "cancellation during the check"] as const) {
+for (const failure of ["failed setup", "failed check", "cancellation during the check"] as const) {
   test(`a rebuild restores the original container and its project setup after ${failure}`, async () => {
     const fake = fakeDockerHost();
     const image = {
@@ -826,11 +916,10 @@ for (const failure of ["failed setup", "failed check", "a missing image definiti
       check: 'test -s "${BBBOX_IDENTITY_ROOT%/identity}/etc/project-tool"\n',
       projects: ["prj"],
     };
-    let hasImage = true;
     const abort = new AbortController();
     const reconnected: string[] = [];
     const state = worldOn(fake, ON, {
-      image: (projectId, kind) => (hasImage && projectId === "prj" && kind === "linux" ? { name: "rust", image } : null),
+      image: (projectId, kind) => (projectId === "prj" && kind === "linux" ? { name: "rust", image } : null),
       baked: async () => null,
       reconnect: async (box) => {
         reconnected.push(fake.inspect(box.guest!.ref).Id);
@@ -855,10 +944,6 @@ for (const failure of ["failed setup", "failed check", "a missing image definiti
         break;
       case "failed check":
         image.check += failed;
-        break;
-      case "a missing image definition":
-        hasImage = false;
-        message = /project image.*no longer available/;
         break;
       case "cancellation during the check":
         message = /cancelled during the project check/;
@@ -941,6 +1026,161 @@ test("a rebuild of an unbaked project image waits for setup and check before rea
   const { result } = await state.boxes.reach(THREAD, box.id, (command) => command.run('cat "$HOME/runs"'));
   assert.equal(result.exitCode, 0);
   assert.equal(result.stdout, "ran\nran\n");
+});
+
+const HOME_LABELS = (boxId: string) => ["--label", "bbbox.install=test", "--label", `bbbox.box=${boxId}`, "--label", "bbbox.home=true"];
+
+function makeHomeVolume(fake: FakeDockerHost, boxId: string): string {
+  const name = homeVolumeName(boxId);
+  execFileSync(fake.binary, ["volume", "create", ...HOME_LABELS(boxId), name]);
+  return name;
+}
+
+function copyHomeInto(fake: FakeDockerHost, ref: string, volume: string): void {
+  const to = join(fake.root, "volume-homes", volume);
+  mkdirSync(to, { recursive: true });
+  execFileSync("sh", ["-c", 'tar -C "$1" -cpf - . | tar -C "$2" -xpf -', "copy", homeOf(fake, ref), to]);
+}
+
+test("a rebuild refuses a home volume that does not hold all of the container's home as it is now, and keeps the original container", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake, {});
+  const box = await readyBox(state);
+  const ref = box.guest!.ref;
+  const id = fake.inspect(ref).Id;
+  writeFileSync(join(homeOf(fake, ref), "early"), "kept");
+  await state.boxes.stop(THREAD, box.id);
+  const volume = makeHomeVolume(fake, box.id);
+  copyHomeInto(fake, ref, volume);
+  writeFileSync(join(homeOf(fake, ref), "late"), "written after the copy");
+
+  const refused = await rejection(state.boxes.rebuild(THREAD, box.id, BY_COMMAND));
+
+  assert.equal(refused.code, "home_in_container");
+  assert.match(refused.message, /does not hold all of it as it is now: .*late/);
+  assert.equal(fake.inspect(ref).Id, id);
+  assert.deepEqual(fake.containers(), [ref]);
+  assert.equal(readFileSync(join(homeOf(fake, ref), "late"), "utf8"), "written after the copy");
+  assert.equal((await state.boxes.get(THREAD, box.id)).state, "stopped");
+
+  copyHomeInto(fake, ref, volume);
+  const done = await state.boxes.rebuild(THREAD, box.id, BY_COMMAND);
+  assert.equal(done.home, true);
+  assert.equal(readFileSync(join(homeOf(fake, ref), "late"), "utf8"), "written after the copy");
+});
+
+for (const refusal of ["its home is in its container", "its home is in its container beside a volume made for it", "its image is missing", "its project image is no longer set", "Docker in boxes was turned off"] as const) {
+  test(`a rebuild refused because ${refusal} never stops the running box`, async () => {
+    const fake = fakeDockerHost();
+    const fields: Record<string, FieldValue> = refusal.startsWith("its home") ? {} : { ...ON };
+    let hasImage = true;
+    const image = { kinds: ["linux"], script: "true\n", projects: ["prj"] };
+    const state = world({
+      markersOn: false,
+      boxDeps: { image: (projectId, kind) => (hasImage && projectId === "prj" && kind === "linux" ? { name: "rust", image } : null), baked: async () => null },
+      backend: (storage) => new DockerBackend(dockerConfig(fields), testContext(storage, "test", { id: "fake" }), { binary: fake.binary, readyTimeoutMs: 2_000 }) as never,
+    });
+    const box = refusal === "its project image is no longer set" ? await enrolledProjectBox(state) : await readyBox(state);
+    const expected = { code: "home_in_container" };
+    if (refusal.includes("beside a volume")) makeHomeVolume(fake, box.id);
+    if (refusal === "its image is missing") {
+      expected.code = "no_image";
+      writeFileSync(join(fake.root, "images.json"), "{}");
+    }
+    if (refusal === "its project image is no longer set") {
+      expected.code = "failed";
+      hasImage = false;
+    }
+    if (refusal === "Docker in boxes was turned off") {
+      expected.code = "volume_not_remounted";
+      fields.privileged = false;
+      await state.restart();
+    }
+    const before = fake.calls().length;
+
+    const refused = await rejection(state.boxes.rebuild(THREAD, box.id, BY_COMMAND));
+
+    assert.equal(refused.code, expected.code, refused.message);
+    assert.deepEqual(fake.calls().slice(before).filter((args) => ["stop", "kill", "start", "rename", "create", "rm"].includes(args[1]!)), []);
+    const after = await state.boxes.get(THREAD, box.id);
+    assert.equal(after.state, "ready");
+    assert.equal(after.rebuilding ?? null, null);
+  });
+}
+
+test("a home volume that could not be deleted with its machine is deleted by a later sweep", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const box = await machine(state);
+  const name = homeVolumeName(box.id);
+  execFileSync(fake.binary, ["container", "create", "--name", "backup", "--cpus", "1", "--memory", "1024m", "--network", "bbbox", "--volume", `${name}:/from:ro`, "bbbox/linux:1"]);
+
+  const left = await state.boxes.release(OPERATOR, box.id, "removed", BY_COMMAND, { deleteHome: true });
+  assert.equal(left?.state, "releasing");
+  assert.deepEqual(homes(fake), [name]);
+  await state.restart();
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(box.id))?.state, "releasing", "it waits while the volume is in use");
+
+  execFileSync(fake.binary, ["container", "rm", "--force", "backup"]);
+  await state.boxes.sweep();
+  assert.deepEqual(homes(fake), []);
+  assert.equal(await state.boxes.find(box.id), null);
+});
+
+test("a spare made before the home volume was turned on, or off, does not match the settings, so no box is made from it", async () => {
+  const fake = fakeDockerHost();
+  const without = await backendOn(fake, {}).acquire(BOX, null, hooks, signal());
+  const having = await backendOn(fake).acquire({ ...BOX, boxId: "bx000000000002" }, null, hooks, signal());
+  const answers = async (fields: Record<string, FieldValue>) => [await backendOn(fake, fields).spareMatchesSettings(without), await backendOn(fake, fields).spareMatchesSettings(having)].map((answer) => answer.is);
+  assert.deepEqual(await answers({}), ["matches", "mismatch"]);
+  assert.deepEqual(await answers(ON), ["mismatch", "matches"]);
+});
+
+test("a failed project setup in a rebuild leaves the box user's own files in the home, whatever their name", async () => {
+  const fake = fakeDockerHost();
+  const image = { kinds: ["linux"], script: "true\n", check: "true\n", projects: ["prj"] };
+  const state = worldOn(fake, ON, { image: (projectId, kind) => (projectId === "prj" && kind === "linux" ? { name: "rust", image } : null), baked: async () => null });
+  const box = await enrolledProjectBox(state);
+  const home = homeOf(fake, box.guest!.ref);
+  mkdirSync(join(home, ".bb-box-image"), { recursive: true });
+  writeFileSync(join(home, ".bb-box-image", "mine"), "kept");
+  image.check = "exit 9\n";
+  await rejection(state.boxes.rebuild(THREAD, box.id, BY_COMMAND));
+  assert.equal(readFileSync(join(home, ".bb-box-image", "mine"), "utf8"), "kept");
+  assert.deepEqual(readdirSync(home).filter((name) => name.startsWith(".bb-box-image")), [".bb-box-image"]);
+});
+
+test("a rebuild whose box is released while the original goes says it was released", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const box = await readyBox(state);
+  const backend = state.backend as unknown as DockerBackend;
+  const end = backend.endRebuild.bind(backend);
+  let released: Promise<unknown> = Promise.resolve();
+  backend.endRebuild = async (guest, request, outcome, stops) => {
+    released = state.boxes.release(THREAD, box.id, "done", BY_COMMAND);
+    while ((await state.boxes.find(box.id))?.state !== "releasing") await new Promise((resolve) => setImmediate(resolve));
+    return end(guest, request, outcome, stops);
+  };
+  const refused = await rejection(state.boxes.rebuild(THREAD, box.id, BY_COMMAND));
+  await released;
+  assert.equal(refused.code, "released");
+  assert.deepEqual(fake.containers(), []);
+  assert.deepEqual(homes(fake), []);
+});
+
+test("a box recorded before container IDs gets its ID at the next sweep, so its commands inspect nothing", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake, {});
+  const box = await readyBox(state);
+  await state.boxes.update(box, (current) => ({ guest: { ...current.guest!, data: { box: box.id } } }));
+  await state.boxes.sweep();
+  const guest = (await state.boxes.get(THREAD, box.id)).guest!;
+  assert.equal(guest.data?.containerId, fake.inspect(guest.ref).Id);
+  const before = fake.calls().length;
+  await state.backend.transports(guest, "linux");
+  assert.deepEqual(fake.calls().slice(before), []);
 });
 
 test("no snapshot of a box with a home volume is taken, and none is restored onto one", async () => {

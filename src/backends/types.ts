@@ -946,6 +946,8 @@ export interface Backend {
    * whose guests can predate install IDs.
    */
   stamp?(boxId: string, guest: Guest, signal?: AbortSignal): Promise<Guest>;
+  needsStamp?(guest: Guest): boolean;
+  releaseStorage?(guest: Guest, hooks: ReleaseHooks, signal?: AbortSignal): Promise<void>;
 
   /**
    * The box's owner or name changed, as when a spare is claimed or becomes
@@ -1022,6 +1024,7 @@ export interface Backend {
   copyState?(copy: Guest, signal?: AbortSignal): Promise<CopyState>;
   deleteCopy?(copy: Guest, signal?: AbortSignal): Promise<void>;
   adoptCopy?(copy: Guest, box: BoxIdentity, identity: GuestIdentity, hooks: CopyHooks, signal?: AbortSignal): Promise<Guest>;
+  checkRebuild?(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<void>;
   rebuild?(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<Rebuilt>;
   recoverRebuild?(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<Guest | null>;
   endRebuild?(guest: Guest, box: BoxIdentity, outcome: RebuildOutcome, signal?: AbortSignal): Promise<Guest>;

@@ -605,6 +605,18 @@ export function moveOwnerOf(threadId: string): MoveOwner {
   return threadId === OPERATOR ? { machine: true } : { thread: threadId };
 }
 
+function isUsersMachine(holder: Pick<BoxRecord, "threadId" | "usersMachine">): boolean {
+  return holder.threadId === OPERATOR || holder.usersMachine === true;
+}
+
+function noProjectImage(box: Pick<BoxRecord, "name" | "image">): BoxError {
+  return new BoxError("failed", `Box ${box.name}'s project image ${box.image?.name} is no longer available.`);
+}
+
+function homeAtRelease(box: Pick<BoxRecord, "threadId" | "usersMachine" | "deleteHome">): "keep" | "delete" {
+  return isUsersMachine(box) && box.deleteHome !== true ? "keep" : "delete";
+}
+
 /** Whether boxes of `threadId` belong to a thread, as opposed to the spares or your machines. */
 export function ownedByThread(threadId: string): boolean {
   return threadId !== SPARES && threadId !== OPERATOR;
@@ -3714,7 +3726,7 @@ export class Boxes {
   async #runImage(box: BoxRecord, guest: Guest, backend: Backend, timings: Record<string, number>, signal: AbortSignal, rebuilding = false): Promise<BoxImage | null> {
     const found = box.image ? this.#deps.image?.(box.projectId, box.kind, box.image.name) : null;
     if (!found || found.name !== box.image?.name) {
-      if (rebuilding) throw new BoxError("failed", `Box ${box.name}'s project image ${box.image?.name} is no longer available.`);
+      if (rebuilding) throw noProjectImage(box);
       await this.update(box, () => ({ image: null }));
       return null;
     }
@@ -3724,8 +3736,9 @@ export class Boxes {
     const command = (await backend.transports(guest, box.kind)).command;
     if (!command) throw new BoxError("unsupported", `A ${box.kindLabel} box takes no commands, so it cannot run ${name}'s script.`);
     const text = new TextEncoder();
+    const folder = rebuilding ? `${IMAGE_DIR}-${randomBytes(8).toString("hex")}` : IMAGE_DIR;
     const tools = Object.entries(this.#deps.imageTools ?? {});
-    const path = tools.length ? `PATH="$HOME/${IMAGE_DIR}/bin:$PATH" ` : "";
+    const path = tools.length ? `PATH="$HOME/${folder}/bin:$PATH" ` : "";
     const env = Object.entries({ BB_BOX_IMAGE: name, BB_BOX_KIND: box.kind, BB_BOX_BACKEND: backend.id, BB_BOX_ARCH: box.capabilities.arch })
       .map(([key, value]) => `${key}=${quote(value)}`)
       .join(" ");
@@ -3735,18 +3748,18 @@ export class Boxes {
     };
     let passed = false;
     try {
-      await command.writeFile(`${IMAGE_DIR}/setup.sh`, text.encode(image.script), { mode: "0700", signal });
-      if (image.check) await command.writeFile(`${IMAGE_DIR}/check.sh`, text.encode(image.check), { mode: "0700", signal });
-      for (const [tool, body] of tools) await command.writeFile(`${IMAGE_DIR}/bin/${tool}`, text.encode(body), { mode: "0755", signal });
-      const ran = await command.run(`sudo -n env ${path}${env} bash "$HOME/${IMAGE_DIR}/setup.sh" 2>&1`, { timeoutMs: IMAGE_SCRIPT_MS, signal, maxOutputBytes: 256 * 1024 });
+      await command.writeFile(`${folder}/setup.sh`, text.encode(image.script), { mode: "0700", signal });
+      if (image.check) await command.writeFile(`${folder}/check.sh`, text.encode(image.check), { mode: "0700", signal });
+      for (const [tool, body] of tools) await command.writeFile(`${folder}/bin/${tool}`, text.encode(body), { mode: "0755", signal });
+      const ran = await command.run(`sudo -n env ${path}${env} bash "$HOME/${folder}/setup.sh" 2>&1`, { timeoutMs: IMAGE_SCRIPT_MS, signal, maxOutputBytes: 256 * 1024 });
       if (ran.exitCode !== 0) throw failed("script", ran, IMAGE_SCRIPT_MS);
       if (image.check) {
-        const checked = await command.run(`${LOAD_ENVIRONMENT} env ${env} bash "$HOME/${IMAGE_DIR}/check.sh" 2>&1`, { timeoutMs: IMAGE_CHECK_MS, signal, maxOutputBytes: 256 * 1024 });
+        const checked = await command.run(`${LOAD_ENVIRONMENT} env ${env} bash "$HOME/${folder}/check.sh" 2>&1`, { timeoutMs: IMAGE_CHECK_MS, signal, maxOutputBytes: 256 * 1024 });
         if (checked.exitCode !== 0) throw failed("check", checked, IMAGE_CHECK_MS);
       }
       passed = true;
     } finally {
-      if (passed || rebuilding) await command.run(`rm -rf "$HOME/${IMAGE_DIR}"`, { timeoutMs: 30_000, ...(rebuilding ? {} : { signal }) }).catch(() => undefined);
+      if (passed || rebuilding) await command.run(`rm -rf "$HOME/${folder}"`, { timeoutMs: 30_000, ...(rebuilding ? {} : { signal }) }).catch(() => undefined);
     }
     const ms = this.#now() - started;
     timings.image = ms;
@@ -3959,8 +3972,29 @@ export class Boxes {
         this.#deps.logError("unenrol", error);
       }
     }
+    const timings: Record<string, number> = {};
+    const hooks: ReleaseHooks = {
+      resetting: async () => {
+        await this.update(box, (current) => ({ resetAt: current.resetAt ?? this.#now() }));
+      },
+      timing: (step, ms) => {
+        timings[`release.${step}`] = ms;
+      },
+      scope: "whole-box",
+      home: homeAtRelease(box),
+    };
     if (gone) {
       this.#deps.log?.(`${describeBox(box)}: ${gone.log}`);
+      if (box.guest && backend?.releaseStorage) {
+        try {
+          await backend.releaseStorage(box.guest, hooks);
+        } catch (error) {
+          this.#deps.logError("release", error);
+          const words = describeError(error, "Releasing the box's storage");
+          failed(words, null);
+          return this.update(box, () => ({ error: `${sentence(words)} ${PRODUCT} tries again in a few minutes.` }));
+        }
+      }
       this.#event(box, "released", who, { backend: box.backendLabel, words: gone.words });
       await this.#forget(box, gone.how);
       return null;
@@ -3971,17 +4005,6 @@ export class Boxes {
         failed(off.error, null);
         return this.update(box, () => off);
       }
-      const timings: Record<string, number> = {};
-      const hooks: ReleaseHooks = {
-        resetting: async () => {
-          await this.update(box, (current) => ({ resetAt: current.resetAt ?? this.#now() }));
-        },
-        timing: (step, ms) => {
-          timings[`release.${step}`] = ms;
-        },
-        scope: "whole-box",
-        home: box.threadId === OPERATOR && box.deleteHome !== true ? "keep" : "delete",
-      };
       try {
         const { guest } = await this.#stamped(box);
         if (box.fork) await backend.disarmFork?.(guest!).catch((error) => this.#deps.logError(`disarm guest ${guest!.ref} of fork ${box.name} before deleting it`, error));
@@ -4264,6 +4287,9 @@ export class Boxes {
     let done: Rebuilt | undefined;
     let checked: CheckedRebuild;
     let recorded = false;
+    await backend.checkRebuild?.(current.guest!, request, signal).catch((error) => {
+      throw error instanceof RebuildRefusal ? new BoxError(error.code, error.message, error.agentMessage) : error;
+    });
     signal.throwIfAborted();
     let action = "could not prepare its new image";
     try {
@@ -4323,6 +4349,7 @@ export class Boxes {
     }
 
     const after = await this.#keepRebuild(current, backend, checked, who);
+    if (after.state === "releasing") throw new BoxError("released", `Box ${box.name} was released.`);
     return { box: after, from: done.from, to: done.to, home: done.home, started: !wasRunning && current.identityMarkedAt != null };
   }
 
@@ -4425,6 +4452,7 @@ export class Boxes {
     if (!name) return { from: null, runsScript: false };
     const baked = backend.images?.startsFrom ? await this.#deps.baked?.(name, box.backend, box.kind).catch(() => null) : null;
     if (baked) return { from: baked.ref, image: { name, state: "baked", build: baked.build, from: baked.ref }, runsScript: false };
+    if (this.#deps.image?.(box.projectId, box.kind, name)?.name !== name) throw noProjectImage(box);
     return { from: null, image: { name, state: "pending" }, runsScript: true };
   }
 
@@ -5397,9 +5425,10 @@ export class Boxes {
   async #stamped(box: BoxRecord, signal?: AbortSignal): Promise<BoxRecord> {
     const guest = box.guest;
     const backend = this.#deps.backends.get(box.backend);
-    if (!guest || !backend?.stamp || guest.data?.box !== undefined) return box;
+    if (!guest || !backend?.stamp || (guest.data?.box !== undefined && !backend.needsStamp?.(guest))) return box;
     const stamped = await backend.stamp(box.id, guest, signal);
-    const updated = await this.update(box, (current) => (current.guest?.ref === guest.ref ? { guest: stamped } : {}));
+    if (stamped === guest) return box;
+    const updated = await this.update(box, (current) => (current.guest?.ref === guest.ref && !current.rebuilding ? { guest: { ...current.guest, data: stamped.data } } : {}));
     return updated ?? { ...box, guest: stamped };
   }
 
@@ -5930,6 +5959,7 @@ export class Boxes {
           if (record) {
             seen.add(record.id);
             if (record.userspaceUpdate?.state === "updating" && !this.#work.has(record.id)) await this.#markUpdateCutShort(record);
+            if (record.guest && !record.rebuilding && !this.#work.has(record.id) && backend.needsStamp?.(record.guest)) await this.#stamped(record, signal);
             const settled = this.#work.has(record.id) ? record : ((await this.#observeIdle(record, signal, guest.power).catch((error) => this.#sweepReadFailed(error))) ?? record);
             if (settled.resize?.state === "resizing" && !cutShortOf(settled)?.resize && !this.#work.has(record.id)) await this.#resizeCutShort(backend, settled, guest.size, signal, OUTSIDE_CHAIN);
             if ((settled.userspaceUpdate?.state === "updating" || settled.userspaceUpdate?.state === "unknown") && !this.#work.has(record.id)) await this.#userspaceUpdateCutShort(settled, signal, POWER_READ);
@@ -5951,7 +5981,7 @@ export class Boxes {
           if (owned) {
             // Its box has another guest now, or none, as after an acquire that tried again or failed.
             if (isAcquiring(owned) || this.#work.has(owned.id)) continue;
-            if (await this.#releaseLeftover(backend, guest, `its box ${owned.name} ${owned.guest ? `has guest ${owned.guest.ref} now` : "holds no guest"}`, signal)) leftovers++;
+            if (await this.#releaseLeftover(backend, guest, `its box ${owned.name} ${owned.guest ? `has guest ${owned.guest.ref} now` : "holds no guest"}`, signal, false, owned.guest ? "keep" : homeAtRelease(owned))) leftovers++;
             else guarded++;
             continue;
           }
@@ -6146,7 +6176,7 @@ export class Boxes {
     });
   }
 
-  async #releaseLeftover(backend: Backend, guest: HeldGuest, reason: string, signal?: AbortSignal, ended = false): Promise<boolean> {
+  async #releaseLeftover(backend: Backend, guest: HeldGuest, reason: string, signal?: AbortSignal, ended = false, home = guest.owner ? homeAtRelease(guest.owner) : "delete"): Promise<boolean> {
     const named = `guest ${guest.ref}${guest.owner ? ` of box ${guest.owner.boxId}` : ""}`;
     const copying = ended ? ((await this.#deps.holdKeptOn?.(backend.id, guest.ref, guest.owner?.boxId ?? null)) ?? null) : null;
     const keep = copying ?? this.#deps.keepsGuest?.(backend.id, guest.ref, ended) ?? null;
@@ -6155,7 +6185,7 @@ export class Boxes {
       return false;
     }
     this.#deps.log?.(`Releasing ${named}, which no box records: ${reason}.`);
-    await backend.release(guest, QUIET, signal);
+    await backend.release(guest, { ...QUIET, home }, signal);
     this.#deps.leftoverReleased?.(backend.id, guest.ref, guest.owner?.boxId ?? null, reason);
     return true;
   }

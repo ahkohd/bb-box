@@ -11,13 +11,18 @@ script and check to pass before a replacement is ready for work.
 
 ## Decision
 
+Core asks the backend whether it can rebuild the box, and checks that a project
+image's definition is still there, before it stops the box. A refusal then
+leaves its programs running.
+
 The backend keeps the original while core starts and prepares the replacement.
 Core records the rebuild and whether the box was running before it stops the
 box. The backend marks the replacement with this attempt's ID, so sweep
 recovery can identify it before core records the guest. The replacement stays
 unavailable to commands and BB while core checks it. An unbaked project image
-needs its definition to run setup. If that definition is gone, the rebuild
-fails.
+needs its definition to run setup. If that definition goes during the rebuild,
+the rebuild fails. Setup runs from a new folder of its own in the home, so
+neither it nor its undo removes a file of the box user's.
 
 Core records the checked replacement before it asks the backend to keep it.
 The backend then removes the original. Core publishes the replacement and
