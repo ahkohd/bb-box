@@ -10,7 +10,7 @@ import { EVERYONE, NONE_SERVES_THREAD } from "../core/reserved.ts";
 import { kindsSetWords } from "../core/backend-kinds.ts";
 import { namedOnlyKindLine, onlyWhenNamedWords } from "../core/only-when-named.ts";
 import { BY_COMMAND } from "../core/box-log.ts";
-import type { DoctorReport } from "../backends/types.ts";
+import { homeVolumeState, type DoctorReport, type HomeVolumeState } from "../backends/types.ts";
 import { withoutSecretVersions, type ImageBake, type Problem } from "../core/document.ts";
 import { LIVE_CHECKS_VARIABLE, type ReplyDrops } from "./live-checks.ts";
 import { PRESETS } from "../core/sizes.ts";
@@ -38,6 +38,18 @@ const threadOption = {
   thread: { type: "string", description: "The thread whose boxes to use. Defaults to the thread this runs in." },
 } as const;
 const jsonOption = { json: { type: "boolean", description: "Print JSON." } } as const;
+function removeMachineHomeOutcome(home: HomeVolumeState, deleteHome: boolean): { readonly json: "kept" | "deleted" | "none"; readonly note: string } {
+  if (home.is === "none") return { json: "none", note: deleteHome ? " It had no home volume." : "" };
+  if (home.is === "volume") {
+    return deleteHome
+      ? { json: "deleted", note: ` Its home volume ${home.name} was deleted.` }
+      : { json: "kept", note: ` Its home volume ${home.name} was kept.` };
+  }
+  return deleteHome
+    ? { json: "deleted", note: " Any home volume was deleted." }
+    : { json: "kept", note: " Any home volume was kept." };
+}
+
 const deleteHomeOption = { "delete-home": { type: "boolean", description: "Delete the machine's home volume too, where its backend keeps one. Without it, the volume is kept." } } as const;
 const forceRebuildOption = { force: { type: "boolean", description: "Rebuild it even while threads are working on it, which ends their work." } } as const;
 const deleteKeptOption = { "delete-kept": { type: "boolean", description: "Delete the snapshots of it you kept too, instead of copying them first so they outlive it." } } as const;
@@ -464,14 +476,15 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const box = await boxes.get(OPERATOR, positionals.machine);
               const idle = options.force ? await app.threadsOn(box) : await app.checkInUse(box, "Releasing");
               if (options["delete-kept"]) await app.snapshots.unkeepForRelease(box, BY_COMMAND);
-              const home = options["delete-home"] ? "deleted" : "kept";
-              const left = await boxes.release(OPERATOR, box.id, "removed with bb box machines remove", BY_COMMAND, { deleteHome: options["delete-home"] === true });
+              const deleteHome = options["delete-home"] === true;
+              const outcome = removeMachineHomeOutcome(homeVolumeState(box.guest, app.backends.get(box.backend)), deleteHome);
+              const left = await boxes.release(OPERATOR, box.id, "removed with bb box machines remove", BY_COMMAND, { deleteHome });
               if (left) {
                 const why = `Machine ${left.name} is still being removed: ${(left.error ?? "the backend has not finished").replace(/\.$/, "")}. The sweep keeps trying.`;
                 return options.json ? { exitCode: 1, stdout: `${JSON.stringify({ ok: false, code: "release_pending", error: why })}\n` } : { exitCode: 1, stderr: `${why}\n` };
               }
-              if (options.json) return json({ ok: true, machine: { id: box.id, name: box.name }, home });
-              return out(`Removed machine ${box.name}.${idleWords(idle, false)}`);
+              if (options.json) return json({ ok: true, machine: { id: box.id, name: box.name }, home: outcome.json });
+              return out(`Removed machine ${box.name}.${outcome.note}${idleWords(idle, false)}`);
             }),
         }),
         rebuild: cliCommand({
@@ -519,7 +532,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const owner = options.machine ? OPERATOR : threadOf(options.thread, ctx);
               const to = options.to === TO_YOUR_MACHINES ? OPERATOR : options.to;
               const answer = await boxes.transfer(owner, positionals.box, to, BY_COMMAND);
-              return options.json ? json({ ...app.view(answer.box), from: answer.from, renamedFrom: answer.renamedFrom, renamedWhy: answer.renamedWhy }) : out(transferWords(answer, "person"));
+              return options.json ? json({ ...app.view(answer.box), from: answer.from, renamedFrom: answer.renamedFrom, renamedWhy: answer.renamedWhy }) : out(transferWords(answer, "person", app.backends.get(answer.box.backend)));
             }),
         }),
         history: cliCommand({

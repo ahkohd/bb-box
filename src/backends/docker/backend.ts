@@ -1572,6 +1572,7 @@ export class DockerBackend implements Backend {
           const claimed = guest(this.#address(container), sizeOf(container), container.labels[LABELS.sandboxAppArmor] || null);
           const ready: Guest = {
             ...claimed,
+            homeVolume: container.homeVolume,
             data: { ...claimed.data, containerId: container.id, ...(container.homeVolume ? { home: "volume" } : {}) },
             ...(checked.facts.length ? { facts: checked.facts } : {}),
             ...(made.card && made.part !== "none" ? { claim: claimOf(made.card, made.part, 1) } : {}),
@@ -1715,7 +1716,7 @@ export class DockerBackend implements Backend {
 
     const [container] = await this.#cli.inspect([name], signal);
     if (!container) throw new Error(`The container ${name} went from ${this.#host} as ${PRODUCT} made it.`);
-    const guest: Guest = { ref: name, host: this.#host, address: null, size: sizeOf(container), data: dataOf(container, made.card, made.part) };
+    const guest: Guest = { ref: name, host: this.#host, address: null, size: sizeOf(container), homeVolume: container.homeVolume, data: dataOf(container, made.card, made.part) };
     await hooks.claimed(guest);
     return guest;
   }
@@ -1853,7 +1854,7 @@ export class DockerBackend implements Backend {
         this.#rebuilding.set(name, container.id);
         return {
           guest: {
-            ref: name, host: this.#host, address: null, size: sizeOf(container),
+            ref: name, host: this.#host, address: null, size: sizeOf(container), homeVolume: container.homeVolume,
             data: { ...dataOf(container, placed.card, placed.part), rebuildFrom: found?.id ?? "", rebuildTo: container.id },
           },
           from: found?.imageId ?? null,
@@ -1935,7 +1936,7 @@ export class DockerBackend implements Backend {
           if (old.id !== rebuildFrom) throw new Error(`The parked container for box ${box.name} changed during its rebuild.`);
           await this.#dropRebuildContainer(old.id);
         }
-        return { ...guest, address: this.#address(current), data };
+        return { ...guest, address: this.#address(current), homeVolume: current.homeVolume, data };
       }
       if (current && current.id !== rebuildTo && current.id !== rebuildFrom) {
         throw new Error(`The container ${name} on ${this.#host} does not match this rebuild or its original container.`);
@@ -1966,7 +1967,7 @@ export class DockerBackend implements Backend {
 
   #withContainer(guest: Guest, container: ContainerInfo): Guest {
     const { card, part } = madeOf(guest);
-    return { ...guest, size: sizeOf(container), data: dataOf(container, card, part) };
+    return { ...guest, size: sizeOf(container), homeVolume: container.homeVolume, data: dataOf(container, card, part) };
   }
 
   async #returnParked(old: ContainerInfo, name: string, signal?: AbortSignal): Promise<ContainerInfo> {
@@ -2043,7 +2044,7 @@ export class DockerBackend implements Backend {
 
     const [container] = await this.#cli.inspect([name], signal);
     if (!container) throw new Error(`The container ${name} went from ${placed.host} as ${PRODUCT} made it.`);
-    const guest: Guest = { ref: name, host: placed.host, address: null, size: sizeOf(container), data: dataOf(container, made.card, made.part) };
+    const guest: Guest = { ref: name, host: placed.host, address: null, size: sizeOf(container), homeVolume: container.homeVolume, data: dataOf(container, made.card, made.part) };
     await hooks.claim(guest);
     return guest;
   }
@@ -2374,7 +2375,7 @@ export class DockerBackend implements Backend {
       }
       if (from && to.cores < from.cores) await this.#moveSharingBoxes(signal).catch((error) => this.#context.logError("moving boxes onto CPUs a shrink freed", error));
       const [now] = await this.#cli.inspect([found.id], signal);
-      const resized: Guest = { ...guest, size: (now && sizeOf(now)) ?? machineSize(to) };
+      const resized: Guest = { ...guest, size: (now && sizeOf(now)) ?? machineSize(to), ...(now ? { homeVolume: now.homeVolume } : {}) };
       return gpu ? this.#switchShare(resized, found, gpu, signal) : resized;
     }, signal);
   }
@@ -2508,6 +2509,12 @@ export class DockerBackend implements Backend {
     return id ? id === found.imageId : null;
   }
 
+  homeVolume(guest: Guest): string | null | undefined {
+    if (guest.homeVolume !== undefined) return guest.homeVolume;
+    if (guest.data?.home === "volume" && typeof guest.data.box === "string") return homeVolumeName(guest.data.box);
+    return undefined;
+  }
+
   /** This install's containers, from their labels. */
   async held(signal?: AbortSignal): Promise<HeldGuest[]> {
     const [info, containers] = await Promise.all([
@@ -2534,6 +2541,7 @@ export class DockerBackend implements Backend {
           host: info.name || this.#host,
           address: this.#address(container),
           size: sizeOf(container),
+          homeVolume: container.homeVolume,
           data: dataOf(container, card, part?.part ?? "none"),
           ...(card && part ? { claim: claimOf(card, part.part, part.generation) } : {}),
           owner: owner && relabelled ? { ...owner, threadId: relabelled.threadId, name: relabelled.name, usersMachine: relabelled.usersMachine === true } : owner,
@@ -3387,9 +3395,9 @@ export class DockerBackend implements Backend {
     return {
       id,
       name,
-      status: "warn",
-      detail: `${this.#host} keeps ${kept.length} home ${kept.length === 1 ? "volume" : "volumes"} that no container uses: ${sized.join(", ")}. Each is the home of a box whose container is gone. ${PRODUCT} removes none of them once the box has left its list.${left}`,
-      fix: `Remove one you do not need with docker volume rm <name>. To recover a home, mount the volume in a container: docker run --rm -it --volume <name>:/home/box ${helper ?? "<image>"} bash.`,
+      status: "ok",
+      detail: `${this.#host} keeps ${kept.length} home ${kept.length === 1 ? "volume" : "volumes"} that no container uses: ${sized.join(", ")}. Each is the home of a box whose container is gone. ${PRODUCT} removes none of them once the box has left its list.${left} Remove one you do not need with docker volume rm <name>. To recover a home, mount the volume in a container: docker run --rm -it --volume <name>:/home/box ${helper ?? "<image>"} bash.`,
+      fix: null,
     };
   }
 

@@ -10,7 +10,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { z } from "zod";
-import { ONLY_THE_USER_RELEASES, ONLY_THE_USER_RELEASES_USERS_MACHINE, BoxError, ChangedHands, OPERATOR, SPARES, USERS_MACHINE_WARNING, describeErrorForAgent, errorForAgent, isAcquiring, usersMachineRefusal, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
+import { ONLY_THE_USER_RELEASES, ONLY_THE_USER_RELEASES_USERS_MACHINE, BoxError, ChangedHands, OPERATOR, SPARES, describeErrorForAgent, errorForAgent, isAcquiring, usersMachineRefusal, usersMachineWarning, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
 import { kindsSetForAgent } from "../core/backend-kinds.ts";
 import { namedOnlyKindLine } from "../core/only-when-named.ts";
 import { boxFileSum, readStream, settlePart, writePart, type FileSum } from "../core/copy.ts";
@@ -21,7 +21,7 @@ import { listWords, type DeviceState } from "../core/device.ts";
 import { wholeCardsOffInList } from "../core/gpu.ts";
 import { fontFiles } from "../core/record-font.ts";
 import { RECORD_DIR, RECORD_LIMIT_S, RECORD_START_EXITS, RECORD_STEP_EXITS, RECORD_STOP_EXITS, SCENE_BUNDLE, boxClockScript, chaptersOf, clockOffset, parsePrepared, parseRecordResult, planClip, previewFrameHeight, recordMakeScript, recordPage, recordPrepareScript, recordStartScript, recordStepScript, sceneBundle, driverDrawsAgentCursor, withAgentCursorHidden, withInputs, type Chapter, type ClipPlan, type ClockReading } from "../core/record.ts";
-import { GRANT_PERMISSIONS, desktopDisplays, type BoxGrants, type GrantBlock } from "../backends/types.ts";
+import { GRANT_PERMISSIONS, desktopDisplays, type Backend, type BoxGrants, type GrantBlock } from "../backends/types.ts";
 import type { RunResult } from "../transports/types.ts";
 import { DRAIN_MS, Detached, Drain, Restarted } from "./drain.ts";
 import { ANDROID_ID_FIRST_BOOT_WORDS } from "../core/device-settings.ts";
@@ -165,18 +165,18 @@ export function thread(threadId: string | undefined): string {
   return threadId;
 }
 
-export function using(box: BoxRecord): string[] {
-  return [`box_run runs commands in box "${box.name}", and box_copy moves files.`, ...whenDone(box)];
+export function using(box: BoxRecord, backend?: Pick<Backend, "homeVolume"> | null): string[] {
+  return [`box_run runs commands in box "${box.name}", and box_copy moves files.`, ...whenDone(box, backend)];
 }
 
 
-function whenDone(box: BoxRecord): string[] {
-  return box.usersMachine ? [USERS_MACHINE_WARNING] : [`box_release deletes it and its disk.`];
+function whenDone(box: BoxRecord, backend?: Pick<Backend, "homeVolume"> | null): string[] {
+  return box.usersMachine ? [usersMachineWarning(box, backend)] : [`box_release deletes it and its disk.`];
 }
 
 
-function releaseOr(box: BoxRecord, words: string): string[] {
-  return box.usersMachine ? [USERS_MACHINE_WARNING] : [words];
+function releaseOr(box: BoxRecord, words: string, backend?: Pick<Backend, "homeVolume"> | null): string[] {
+  return box.usersMachine ? [usersMachineWarning(box, backend)] : [words];
 }
 
 function releaseDeadOr(box: BoxRecord, words: string): string[] {
@@ -774,7 +774,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         // box_run would wait for enrolment anyway, so the result can say how it went.
         const enrolled = await boxes.enrolled(settled, signal);
         const booted = await deviceBooted(app, enrolled, signal);
-        return `${boxDetail(seenByAgent(enrolled), app.control(enrolled))}${deviceText(app, enrolled)}${spareRestoreWords(enrolled)}${booted}${next(...using(enrolled))}`;
+        return `${boxDetail(seenByAgent(enrolled), app.control(enrolled))}${deviceText(app, enrolled)}${spareRestoreWords(enrolled)}${booted}${next(...using(enrolled, app.backends.get(enrolled.backend)))}`;
       } catch (error) {
         return failure(error, "Acquiring a box", ACQUIRE_HINTS);
       }
@@ -836,11 +836,12 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const standing: Standing = { box: { id: box.id, threadId: box.threadId, name: box.name }, runsOn };
         const seen = app.snapshots.seen(caller, standing);
         const snapshotLine = snapshotStatusLine(box, app.snapshots.offerFor(app.backends.get(box.backend), box.kind), seen, app.snapshots.settings.perBox);
+        const backend = app.backends.get(box.backend);
         const hints: Record<string, string[]> = {
-          ready: using(box),
+          ready: using(box, backend),
           acquiring: [`box_status says when it is ready.`],
           starting: [`box_status says when it is ready.`],
-          stopped: inSlot(box) ? [`${PRODUCT} starts its shared host again by itself, usually within a minute.`, ...releaseOr(box, `box_release deletes it and its disk.`)] : [`box_start with box "${box.name}" starts it.`, ...(box.usersMachine ? [USERS_MACHINE_WARNING] : [])],
+          stopped: inSlot(box) ? [`${PRODUCT} starts its shared host again by itself, usually within a minute.`, ...releaseOr(box, `box_release deletes it and its disk.`, backend)] : [`box_start with box "${box.name}" starts it.`, ...(box.usersMachine ? [usersMachineWarning(box, backend)] : [])],
           failed: releaseDeadOr(box, `box_release removes it.`),
           gone: releaseDeadOr(box, `box_release removes it.`),
         };
@@ -1273,7 +1274,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         if (runsOn) throw runsOnRefusal(found, "stop");
         const idle = await app.checkInUse(found, "Stopping");
         const box = await boxes.stop(id, found.id, signal, byAgent(id));
-        return `Box ${box.name} is stopped.${idleWords(idle, true)}${next(`box_start with box "${box.name}" starts it.`, ...whenDone(box))}`;
+        return `Box ${box.name} is stopped.${idleWords(idle, true)}${next(`box_start with box "${box.name}" starts it.`, ...whenDone(box, app.backends.get(box.backend)))}`;
       } catch (error) {
         return failure(error, "Stopping the box");
       }
@@ -1291,7 +1292,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const { owner, box: found } = await app.resolve(thread(threadId), ref, signal);
         const box = await boxes.enrolled(await boxes.start(owner, found.id, signal, byAgent(thread(threadId))), signal);
         const back = await deviceBooted(app, box, signal, "came back");
-        return `${boxDetail(seenByAgent(box), app.control(box))}${deviceText(app, box)}${back}${next(...using(box))}`;
+        return `${boxDetail(seenByAgent(box), app.control(box))}${deviceText(app, box)}${back}${next(...using(box, app.backends.get(box.backend)))}`;
       } catch (error) {
         return failure(error, "Starting the box");
       }
@@ -1379,7 +1380,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const id = thread(threadId);
         const { box, runsOn } = await app.resolve(id, ref);
         if (runsOn) throw runsOnRefusal(box, "release");
-        if (box.usersMachine) throw usersMachineRefusal(box);
+        if (box.usersMachine) throw usersMachineRefusal(box, app.backends.get(box.backend));
         const idle = await app.checkInUse(box, "Releasing");
         const left = await boxes.release(id, box.id, "its thread released it with box_release", byAgent(id));
         if (left) {
@@ -1405,7 +1406,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
       try {
         const id = thread(threadId);
         const answer = await boxes.transfer(id, ref, to === TO_YOUR_MACHINES ? OPERATOR : to, byAgent(id));
-        return transferWords(answer, "agent");
+        return transferWords(answer, "agent", app.backends.get(answer.box.backend));
       } catch (error) {
         if (error instanceof BoxError) return { content: [{ type: "text", text: describeErrorForAgent(error, "Transferring the box") }], isError: true };
         return failure(error, "Transferring the box");

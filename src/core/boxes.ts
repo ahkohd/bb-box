@@ -29,6 +29,7 @@ import { chooseModel, parseBoxDevice, parseDeviceOffer } from "./device-parse.ts
 import {
   BackendError,
   RebuildRefusal,
+  homeVolumeState,
   type RebuildRequest,
   type Rebuilt,
   type RecoveredRebuild,
@@ -969,8 +970,20 @@ export const USERS_MACHINE_WARNING = `It is one of the user's machines. Releasin
 
 export const ONLY_THE_USER_RELEASES_USERS_MACHINE = `It is one of the user's machines: ${ONLY_THE_USER_RELEASES}.`;
 
-export function usersMachineRefusal(box: Pick<BoxRecord, "name">): BoxError {
-  const words = `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it deletes it and its disk, so box_release does not release it: ${ONLY_THE_USER_RELEASES}, from the Boxes page.`;
+export function usersMachineWarning(box: Pick<BoxRecord, "guest">, backend?: Pick<Backend, "homeVolume"> | null): string {
+  const home = homeVolumeState(box.guest, backend);
+  if (home.is === "volume") {
+    return `It is one of the user's machines. Releasing it keeps its home volume ${home.name} and deletes everything outside it, and box_release refuses it: ${ONLY_THE_USER_RELEASES}.`;
+  }
+  return USERS_MACHINE_WARNING;
+}
+
+export function usersMachineRefusal(box: Pick<BoxRecord, "name" | "guest">, backend?: Pick<Backend, "homeVolume"> | null): BoxError {
+  const home = homeVolumeState(box.guest, backend);
+  const words =
+    home.is === "volume"
+      ? `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it keeps its home volume ${home.name} and deletes everything outside it, so box_release does not release it: ${ONLY_THE_USER_RELEASES}, from the Boxes page.`
+      : `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it deletes it and its disk, so box_release does not release it: ${ONLY_THE_USER_RELEASES}, from the Boxes page.`;
   return new BoxError("not_owner", words, words);
 }
 
@@ -980,18 +993,27 @@ const RELEASE_REMOVES_IT = "box_release removes it.";
 
 const RELEASING_BOX_STATE = "box_status gives its state.";
 
-const FROM_THE_USERS_MACHINES = [
-  USERS_MACHINE_WARNING,
-  `It is also released, disk and all, when this thread is archived or deleted.`,
-];
+function fromUsersMachinesWords(box: Pick<BoxRecord, "guest">, backend?: Pick<Backend, "homeVolume"> | null): readonly string[] {
+  const home = homeVolumeState(box.guest, backend);
+  if (home.is === "volume") {
+    return [
+      usersMachineWarning(box, backend),
+      `It is also released when this thread is archived or deleted, keeping its home volume.`,
+    ];
+  }
+  return [
+    USERS_MACHINE_WARNING,
+    `It is also released, disk and all, when this thread is archived or deleted.`,
+  ];
+}
 
-function receivedWords(answer: TransferAnswer): string {
+function receivedWords(answer: TransferAnswer, backend?: Pick<Backend, "homeVolume"> | null): string {
   const { box } = answer;
   const renamed = answer.renamedFrom ? `, renamed from ${answer.renamedFrom} as this thread has a box of that name` : "";
   return [
     `This thread now holds box ${box.name} (${box.kindLabel})${renamed}, transferred from ${agentHolderWords(answer.from)}.`,
     `Its disk, running processes and snapshots are as they were.`,
-    ...(box.usersMachine ? FROM_THE_USERS_MACHINES : FROM_A_THREAD),
+    ...(box.usersMachine ? fromUsersMachinesWords(box, backend) : FROM_A_THREAD),
     ...(box.guest?.endsAt === undefined ? [] : [endsAtWords(box, box.guest.endsAt, box.guest.endsWhy)]),
   ].join(" ");
 }
@@ -4042,7 +4064,7 @@ export class Boxes {
       return { ...handed, box: await this.#payRelabel(handed.box) };
     });
     this.#machineRenamed(moved.box);
-    if (ownedByThread(to)) void this.#deps.tell?.(to, receivedWords(moved)).catch((error) => this.#deps.logError("tell a thread it holds a box", error));
+    if (ownedByThread(to)) void this.#deps.tell?.(to, receivedWords(moved, this.#deps.backends.get(moved.box.backend))).catch((error) => this.#deps.logError("tell a thread it holds a box", error));
     return moved;
   }
 
@@ -5966,6 +5988,9 @@ export class Boxes {
           const record = byRef.get(guest.ref)?.find((box) => (guest.owner ? box.id === guest.owner.boxId : isAcquiring(box)));
           if (record) {
             seen.add(record.id);
+            if (guest.homeVolume !== undefined && record.guest?.ref === guest.ref && record.guest.homeVolume !== guest.homeVolume && !this.#work.has(record.id)) {
+              await this.update(record, (current) => (current.guest?.ref === guest.ref ? { guest: { ...current.guest, homeVolume: guest.homeVolume } } : {}));
+            }
             if (record.userspaceUpdate?.state === "updating" && !this.#work.has(record.id)) await this.#markUpdateCutShort(record);
             const settled = this.#work.has(record.id) ? record : ((await this.#observeIdle(record, signal, guest.power).catch((error) => this.#sweepReadFailed(error))) ?? record);
             if (settled.resize?.state === "resizing" && !cutShortOf(settled)?.resize && !this.#work.has(record.id)) await this.#resizeCutShort(backend, settled, guest.size, signal, OUTSIDE_CHAIN);

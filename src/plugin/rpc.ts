@@ -516,11 +516,11 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
     },
     "machines.add": ({ kind, size, name, on }) =>
       change("Adding the machine", () => boxes.acquire({ threadId: OPERATOR, projectId: null, kind, ...sizeAndGpu(size), ...(name ? { name } : {}), ...(on ? { on } : {}), who: BY_PERSON })),
-    "machines.remove": ({ box, force, deleteKept }) =>
+    "machines.remove": ({ box, force, deleteKept, deleteHome }) =>
       guarded(OPERATOR, box, force, () =>
         change("Removing the machine", async () => {
           if (deleteKept) await snapshots.unkeepForRelease(await boxes.get(OPERATOR, box), BY_PERSON);
-          return boxes.release(OPERATOR, box, "removed in BB Box's settings", BY_PERSON);
+          return boxes.release(OPERATOR, box, "removed in BB Box's settings", BY_PERSON, { deleteHome: deleteHome === true });
         }),
       ),
     "machines.stop": ({ box, force }) => guarded(OPERATOR, box, force, () => change("Stopping the machine", () => boxes.stop(OPERATOR, box, undefined, BY_PERSON))),

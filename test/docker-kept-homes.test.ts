@@ -128,3 +128,18 @@ test("the doctor says it skipped kept home volumes when it has no time left to l
   });
   assert.equal(report.checks.find((each) => each.id === CHECK)?.status, "skipped", JSON.stringify(report.checks));
 });
+
+test("the doctor still warns when listing kept home volumes fails", async () => {
+  const fake = fakeDockerHost();
+  const clock = doctorClock();
+  const report = await boundedDoctorWith(fake, clock, (args) => {
+    if (args[0] === "volume" && args[1] === "ls" && args.includes("label=bbbox.home=true")) {
+      return { exitCode: 1, stdout: "", stdoutTruncated: false, stderr: "volume store unreadable", timedOut: false };
+    }
+  });
+  const check = report.checks.find((each) => each.id === CHECK);
+  assert.ok(check, JSON.stringify(report.checks));
+  assert.equal(check.status, "warn");
+  assert.match(check.detail, /volume store unreadable/);
+  assert.ok(check.fix);
+});

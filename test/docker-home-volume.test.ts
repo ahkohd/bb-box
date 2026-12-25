@@ -292,8 +292,10 @@ test("the doctor lists a kept home volume with its size, and not one a box holds
   await state.boxes.release(OPERATOR, gone.id, "removed", BY_COMMAND);
   const check = (await backendOn(fake).doctor(signal())).checks.find((each) => each.id === "docker.home-volumes");
   assert.ok(check, "a check for kept home volumes");
-  assert.equal(check.status, "warn");
+  assert.equal(check.status, "ok");
+  assert.equal(check.fix, null);
   assert.ok(check.detail.includes(`${homeVolumeName(gone.id)} (0.0 GiB)`), check.detail);
+  assert.ok(check.detail.includes("docker volume rm <name>"), check.detail);
   assert.ok(!check.detail.includes(homeVolumeName(held.id)), check.detail);
   execFileSync(fake.binary, ["volume", "rm", homeVolumeName(gone.id)]);
   assert.ok(!(await backendOn(fake).doctor(signal())).checks.some((each) => each.id === "docker.home-volumes"));
@@ -1589,4 +1591,30 @@ test("each build of a custom image is another build to bake on, though it inheri
   newBuild(fake, CUSTOM, `sha256:${"2".repeat(64)}`);
   assert.equal(first, "build.old+111111111111");
   assert.equal(await buildNow(), "build.old+222222222222");
+});
+
+test("every Docker guest path records homeVolume, and sweep fills it in after a restart", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const withVolume = await machine(state);
+  assert.equal(withVolume.guest?.homeVolume, homeVolumeName(withVolume.id));
+  assert.equal(withVolume.guest?.data?.home, "volume");
+
+  const { homeVolume: _dropped, ...withoutField } = withVolume.guest!;
+  const legacyData = { ...withoutField.data };
+  delete legacyData.home;
+  await state.boxes.update(withVolume, () => ({ guest: { ...withoutField, data: legacyData } }));
+  const beforeSweep = (await state.boxes.find(withVolume.id))!;
+  assert.equal(beforeSweep.guest?.homeVolume, undefined);
+  await state.boxes.sweep();
+  const afterSweep = (await state.boxes.find(withVolume.id))!;
+  assert.equal(afterSweep.guest?.homeVolume, homeVolumeName(withVolume.id));
+
+  newBuild(fake, "bbbox/linux:1", "sha256:rebuilt-home");
+  const rebuilt = await state.boxes.rebuild(OPERATOR, withVolume.id, BY_COMMAND);
+  assert.equal(rebuilt.box.guest?.homeVolume, homeVolumeName(withVolume.id));
+
+  const offState = worldOn(fake, { "home-volume": false });
+  const withoutVolume = await machine(offState);
+  assert.equal(withoutVolume.guest?.homeVolume, null);
 });

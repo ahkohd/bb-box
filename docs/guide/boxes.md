@@ -71,7 +71,7 @@ The buttons on a row open the box's desktop, terminal or files. A stopped box al
 
 ### Releasing a box
 
-Releasing a box deletes it and everything on its disk, so copy out anything you want to keep first. On a physical machine, releasing resets the machine and returns it to its pool. Everything in the box user's home is deleted.
+Releasing a box deletes it and everything on its disk, so copy out anything you want to keep first. On a physical machine, releasing resets the machine and returns it to its pool. Everything in the box user's home is deleted. For one of your machines with a [home volume](home-volume.md), removing or releasing it keeps its home volume and deletes everything outside it; the remove dialog names the volume and offers a separate option, off by default, to delete it with the machine.
 
 Release asks you first. If the box's own thread is working, or another thread is working on the box's BB machine, it asks again, for example 'Release calm-otter anyway?', and names the threads: 'Fix the sign-in flow is working on calm-otter.' Stop asks the same way, from a row's menu, a box's page and a notice's **Stop again**, and so does a resize that needs a restart. If BB cannot say whether the box's thread is working, they ask too, and say so. A box whose threads are all idle stops at once. One of your machines asks only when a thread is working on it.
 
@@ -86,7 +86,7 @@ For example:
 
 - A thread that is done transfers its box to a thread that takes over the work, so the box is not released when the first thread is archived.
 - When boxes are scarce, as when a backend is full or at its limit, a thread transfers a box it no longer needs to a thread that needs one.
-- You transfer one of your machines to a thread, and transfer it back when the thread is done: `bb box transfer <box> --thread <thread> --to machines`. A machine transferred to a thread is released, disk and all, when that thread is archived or deleted, unless it is transferred back first. It stays one of your machines while threads hold it, even if that thread transfers it on: each thread that holds it is told that releasing it deletes it and its disk, and that only you release it. Its agent's `box_status` says so too, and its `box_release` refuses it, so only you release it, from the Boxes page or with `bb box release`.
+- You transfer one of your machines to a thread, and transfer it back when the thread is done: `bb box transfer <box> --thread <thread> --to machines`. A machine transferred to a thread is released when that thread is archived or deleted, unless it is transferred back first: disk and all when it has no home volume, or keeping its home volume and deleting everything outside it when it has one. It stays one of your machines while threads hold it, even if that thread transfers it on: each thread that holds it is told what releasing it deletes or keeps, and that only you release it. Its agent's `box_status` says so too, and its `box_release` refuses it, so only you release it, from the Boxes page or with `bb box release`.
 
 The receiving thread must be open, and its project must be one the box's backend serves. It may be in another project: the box then takes that project. A box whose name the receiver has already gets a new one, and the answer says which.
 
