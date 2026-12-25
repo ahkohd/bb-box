@@ -501,6 +501,14 @@ export interface AcquireHooks {
   timing(step: string, ms: number): void;
   waiting?(words: string | null, agentWords?: string | null): Promise<void>;
   verifyAfterCreate?(): Promise<void>;
+  isReady?(): Promise<boolean>;
+}
+
+export class AcquireSuperseded extends Error {
+  constructor(message = "Another worker finished acquiring this box.") {
+    super(message);
+    this.name = "AcquireSuperseded";
+  }
 }
 
 /** Whether one more box fits, with the limits of each host. */
@@ -649,6 +657,8 @@ export interface ReleaseHooks {
   readonly scope?: ReleaseScope;
   readonly home?: "keep" | "delete";
   readonly failedKeptHome?: true;
+  readonly handedOver?: true;
+  readonly canDeleteHome?: () => Promise<boolean>;
 }
 
 export type ReleaseScope = "whole-box" | "this-guest-only";

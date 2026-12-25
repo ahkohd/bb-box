@@ -10572,8 +10572,10 @@ test("bb box machines add --home prints mounted volume in machines, --json and d
 
   const listText = await harness.behavior.runCli(["machines"]);
   assert.match(listText.stdout ?? "", new RegExp(`home volume ${volume}`));
-  const listJson = JSON.parse((await harness.behavior.runCli(["machines", "--json"])).stdout ?? "[]") as { homeVolume?: string }[];
+  const listJson = JSON.parse((await harness.behavior.runCli(["machines", "--json"])).stdout ?? "[]") as { homeVolume?: string; homeVolumeBoxId?: string; keptHome?: boolean }[];
   assert.equal(listJson[0]?.homeVolume, volume);
+  assert.equal(listJson[0]?.homeVolumeBoxId, origId);
+  assert.equal(listJson[0]?.keptHome, true);
   const doctorOut = (await harness.behavior.runCli(["doctor"])).stdout ?? "";
   assert.match(doctorOut, new RegExp(`reattach-ok.*${volume}`));
 

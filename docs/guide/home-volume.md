@@ -122,12 +122,12 @@ A box with a home volume has no snapshots, restores or forks of its own. A snaps
 
 ## Back up and restore a home volume
 
-Stop the box first, so its files do not change while you copy them. From `bb box machines --json`, take `homeVolume` as `HOME_VOLUME` (for a machine attached with `--home`, its volume keeps the original box's ID) and `keptHome` when present, or `id` otherwise, as `HOME_BOX`. Use the image the backend's `linux-image` names. Run these on the Docker host, or with `DOCKER_HOST` set to it.
+Stop the box first, so its files do not change while you copy them. From `bb box machines --json`, take `homeVolume` as `HOME_VOLUME` and `homeVolumeBoxId` as `HOME_BOX` (for a machine attached with `--home`, these carry the original box's volume name and box ID). Use the image the backend's `linux-image` names. Run these on the Docker host, or with `DOCKER_HOST` set to it.
 
 ```sh
 bb box stop <machine> --machine
 HOME_VOLUME=<homeVolume from bb box machines --json>
-HOME_BOX=<keptHome if set, else id from bb box machines --json>
+HOME_BOX=<homeVolumeBoxId from bb box machines --json>
 IMAGE=<the linux image>
 (
   umask 077

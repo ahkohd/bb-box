@@ -536,6 +536,19 @@ function create(rest) {
       rmSync(join(root, "volume-homes", host.deleteVolumeBeforeCreate), { recursive: true, force: true });
     }
   }
+  if (host.replaceVolumeBeforeCreate) {
+    const marker = join(root, "replaced-before-create");
+    if (!existsSync(marker)) {
+      writeFileSync(marker, "");
+      const vol = host.replaceVolumeBeforeCreate;
+      const known = read("volumes.json", {});
+      known[vol] = { Name: vol, Labels: null, Anonymous: false, CreatedAt: nextVolumeCreatedAt() };
+      write("volumes.json", known);
+      const dirPath = join(root, "volume-homes", vol);
+      mkdirSync(dirPath, { recursive: true });
+      writeFileSync(join(dirPath, "restored.txt"), "user-restored\n");
+    }
+  }
   {
     const known = read("volumes.json", {});
     let changed = false;

@@ -82,6 +82,7 @@ import {
   type RebuildRequest,
   RebuildRefusal,
   KeptHomeRefusal,
+  AcquireSuperseded,
   type KeptHomeProbe,
   type ProbeKeptHomeOptions,
   type Rebuilt,
@@ -1555,6 +1556,20 @@ export class DockerBackend implements Backend {
       }
       if (planned.state === "refused") throw planned.refusal;
       keptPlan = planned.plan;
+      const expectedPriorDocker =
+        typeof previous?.data?.dockerVolume === "string" &&
+        previous.data.dockerVolume &&
+        previous.data.createdDockerVolume !== "true"
+          ? previous.data.dockerVolume
+          : null;
+      if (expectedPriorDocker && keptPlan.existingDockerVolume !== expectedPriorDocker) {
+        const staleClaim = await this.#owned(homeClaimName(keptPlan.homeBoxId), box.boxId, signal, true).catch(() => null);
+        if (staleClaim && staleClaim.status === "created") {
+          await this.#cli.run(["container", "rm", "--force", staleClaim.id], { timeoutMs: 120_000 }).catch(() => undefined);
+        }
+        const fact = `Docker data volume ${expectedPriorDocker} on ${this.#host} disappeared or lost its ownership labels before startup.`;
+        throw new KeptHomeRefusal("volume_not_remounted", fact, fact);
+      }
     }
     const claimName = keptPlan ? homeClaimName(keptPlan.homeBoxId) : undefined;
     const resumed = previous?.ref === name;
@@ -1679,23 +1694,27 @@ export class DockerBackend implements Backend {
         await hooks.claim(guest(null));
       }
     } catch (error) {
+      if (error instanceof AcquireSuperseded) throw error;
       if (box.keptHome) {
         if (ownContainerId) {
-          let current: ContainerInfo | null = null;
-          let inspected = true;
-          try {
-            current = await this.#owned(name, box.boxId, undefined, true);
-          } catch (cause) {
-            inspected = false;
-            this.#context.logError("inspect after a failed acquire", cause);
-            if (error instanceof Error) (error as Error & { guestKept?: boolean }).guestKept = true;
-          }
-          if (inspected && current?.id === ownContainerId) {
+          const alreadyReady = hooks.isReady ? await hooks.isReady().catch(() => false) : false;
+          if (!alreadyReady) {
+            let current: ContainerInfo | null = null;
+            let inspected = true;
             try {
-              await this.#remove(name, box.boxId, undefined, "keep", { keepExternalDockerData: Boolean(keptPlan?.existingDockerVolume) });
+              current = await this.#owned(name, box.boxId, undefined, true);
             } catch (cause) {
-              this.#context.logError("release after a failed acquire", cause);
+              inspected = false;
+              this.#context.logError("inspect after a failed acquire", cause);
               if (error instanceof Error) (error as Error & { guestKept?: boolean }).guestKept = true;
+            }
+            if (inspected && current?.id === ownContainerId) {
+              try {
+                await this.#remove(name, box.boxId, undefined, "keep", { keepExternalDockerData: Boolean(keptPlan?.existingDockerVolume) });
+              } catch (cause) {
+                this.#context.logError("release after a failed acquire", cause);
+                if (error instanceof Error) (error as Error & { guestKept?: boolean }).guestKept = true;
+              }
             }
           }
         }
@@ -1978,7 +1997,11 @@ export class DockerBackend implements Backend {
           name,
           home,
           ...(homeVolume && keptHomeRef ? { homeVolume, homeBoxId: homeBoxId ?? keptHomeRef, homeVolumeNoCopy: true } : {}),
-          ...(externalDocker ? { dockerVolume, dockerVolumeOf } : {}),
+          ...(privileged && externalDocker
+            ? found?.dockerDataVolume === dockerVolume
+              ? { dockerVolume, dockerVolumeOf }
+              : { createDockerVolume: dockerVolume, dockerVolumeOf }
+            : {}),
           privileged,
           rebuild,
         });
@@ -2303,13 +2326,16 @@ export class DockerBackend implements Backend {
     const name = guest.ref;
     if (this.#rebuilding.get(name) === null) throw new Error(`The container ${name} is changing and cannot be released yet.`);
     this.#rebuilding.set(name, null);
-    const failedKeptHome = hooks.failedKeptHome === true || guest.data?.homeClaim === "true" || isHomeClaimName(name);
+    const handedOver = hooks.handedOver === true;
+    const failedKeptHome = hooks.failedKeptHome === true || handedOver || guest.data?.homeClaim === "true" || isHomeClaimName(name);
     const home = failedKeptHome ? "keep" : (hooks.home ?? "delete");
     const createdByThisAttempt = guest.data?.createdDockerVolume === "true";
     let removed: string | null;
     try {
       removed = await this.#remove(name, this.#boxOf(guest), signal, home, {
+        removeDockerData: !handedOver,
         keepExternalDockerData: failedKeptHome && !createdByThisAttempt,
+        canDeleteHome: hooks.canDeleteHome,
         guestData: guest.data,
         guestHomeVolume: guest.homeVolume,
       });
@@ -3865,7 +3891,7 @@ export class DockerBackend implements Backend {
     boxId: string | null,
     signal?: AbortSignal,
     home: "keep" | "delete" = "delete",
-    options: { readonly removeDockerData?: boolean; readonly keepExternalDockerData?: boolean; readonly guestData?: Guest["data"]; readonly guestHomeVolume?: string | null } = {},
+    options: { readonly removeDockerData?: boolean; readonly keepExternalDockerData?: boolean; readonly canDeleteHome?: () => Promise<boolean>; readonly guestData?: Guest["data"]; readonly guestHomeVolume?: string | null } = {},
   ): Promise<string | null> {
     const found = await this.#owned(ref, boxId, signal, true);
     const boxOfFound = boxId ?? found?.labels[LABELS.box] ?? null;
@@ -3886,7 +3912,8 @@ export class DockerBackend implements Backend {
     }
     if (old) await this.#dropRebuildContainer(old.id, signal);
 
-    if (options.removeDockerData !== false) {
+    const mayDeleteStorage = options.canDeleteHome ? await options.canDeleteHome() : true;
+    if (mayDeleteStorage && options.removeDockerData !== false) {
       const ownContainerRef = isHomeClaimName(found?.name ?? ref) ? containerName(boxOfFound) : (found?.name ?? ref);
       await this.#removeLabelledVolumes(ownContainerRef, signal, boxOfFound);
       if (!options.keepExternalDockerData) {
@@ -3911,7 +3938,7 @@ export class DockerBackend implements Backend {
         }
       }
     }
-    if (home === "delete") {
+    if (mayDeleteStorage && home === "delete") {
       const targetHome = found?.homeVolume ?? vols.homeVolume ?? homeVolumeName(boxOfFound);
       await this.#dropHomeVolume(targetHome, vols.homeBoxId ?? boxOfFound, boxOfFound, signal);
     }

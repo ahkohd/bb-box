@@ -111,6 +111,7 @@ export interface BoxView {
   readonly reach?: ReachView | null;
   readonly forkedFrom?: { readonly name: string; readonly snapshot: string; readonly takenAt: number } | null;
   readonly homeVolume?: string | null;
+  readonly homeVolumeBoxId?: string;
   readonly homeVolumeUnknown?: boolean;
   readonly keptHome?: boolean;
   readonly releaseDeletesHome?: boolean;
@@ -212,7 +213,7 @@ export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlV
     log: told.log,
     reach: told.reach,
     forkedFrom: box.fork ? { name: box.fork.source.name, snapshot: box.fork.snapshot.name, takenAt: box.fork.snapshot.takenAt } : null,
-    ...(home.is === "volume" ? { homeVolume: home.name } : home.is === "none" ? { homeVolume: null } : {}),
+    ...(home.is === "volume" ? { homeVolume: home.name, homeVolumeBoxId: box.keptHomeRef ?? box.id } : home.is === "none" ? { homeVolume: null } : {}),
     ...(home.is === "unknown" && (backend?.homeVolume || box.keptHomeRef) ? { homeVolumeUnknown: true } : {}),
     ...(box.keptHomeRef ? { keptHome: true } : {}),
     ...(box.state === "releasing" && box.deleteHome === true ? { releaseDeletesHome: true } : {}),

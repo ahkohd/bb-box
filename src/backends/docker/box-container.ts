@@ -142,7 +142,7 @@ export function boxVolumesOf(input: {
   const explicitDockerOf =
     (labels?.[LABELS.dockerVolumeOf] || null) ??
     (typeof data?.dockerVolumeOf === "string" && data.dockerVolumeOf ? data.dockerVolumeOf : null);
-  const dockerVolumeOf = explicitDockerOf ?? defaultRef ?? null;
+  const dockerVolumeOf = explicitDockerOf ?? (keptHomeRef ? containerName(keptHomeRef) : defaultRef) ?? null;
   const dockerVolume = explicitDocker ?? (dockerVolumeOf ? boxVolumeName(dockerVolumeOf) : null);
   return { homeVolume, homeBoxId, dockerVolume, dockerVolumeOf, keptHomeRef };
 }

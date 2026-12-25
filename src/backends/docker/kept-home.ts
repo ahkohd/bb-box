@@ -368,14 +368,11 @@ export async function verifyVolumesAfterCreate(
   created: ContainerInfo,
   signal?: AbortSignal,
 ): Promise<void> {
-  const dropUnlabelledVolume = async (volume: string, meta: VolumeMeta | null) => {
+  const dropClaim = async () => {
     await cli.run(["container", "rm", "--force", created.id], { timeoutMs: 120_000 }).catch(() => undefined);
-    if (meta && Object.keys(meta.labels).length === 0) {
-      await cli.run(["volume", "rm", volume], { timeoutMs: 60_000 }).catch(() => undefined);
-    }
   };
   if (created.homeVolume !== expected.homeVolume) {
-    await cli.run(["container", "rm", "--force", created.id], { timeoutMs: 120_000 }).catch(() => undefined);
+    await dropClaim();
     const fact = `Container ${created.name} on ${host} does not mount expected home volume ${expected.homeVolume}.`;
     throw new KeptHomeRefusal("home_not_owned", fact, fact);
   }
@@ -387,25 +384,28 @@ export async function verifyVolumesAfterCreate(
     homeMeta.labels[HOME_LABEL] === "true";
   const homeSame = expected.homeCreatedAt === null || homeMeta?.createdAt === expected.homeCreatedAt;
   if (!homeOwned || !homeSame) {
-    await dropUnlabelledVolume(expected.homeVolume, homeMeta);
+    await dropClaim();
     const fact = `Home volume ${expected.homeVolume} on ${host} disappeared or changed before the container was created.`;
     throw new KeptHomeRefusal("not_found", fact, fact);
   }
-  if (expected.dockerVolume && expected.dockerVolumeOf) {
-    if (created.dockerDataVolume !== expected.dockerVolume) {
-      await cli.run(["container", "rm", "--force", created.id], { timeoutMs: 120_000 }).catch(() => undefined);
+  const mountedDocker = created.dockerDataVolume;
+  const checkDockerVolume = expected.dockerVolume ?? mountedDocker;
+  if (checkDockerVolume) {
+    if (expected.dockerVolume && mountedDocker !== expected.dockerVolume) {
+      await dropClaim();
       const fact = `Container ${created.name} on ${host} does not mount expected Docker data volume ${expected.dockerVolume}.`;
       throw new KeptHomeRefusal("volume_not_remounted", fact, fact);
     }
-    const dockerMeta = await volumeMetaOf(cli, host, expected.dockerVolume, signal);
+    const dockerMeta = await volumeMetaOf(cli, host, checkDockerVolume, signal);
+    const expectedOf = expected.dockerVolumeOf ?? containerName(expected.homeBoxId);
     const dockerOwned =
       dockerMeta !== null &&
       dockerMeta.labels[LABELS.install] === installId &&
-      dockerMeta.labels[VOLUME_OF] === expected.dockerVolumeOf;
-    const dockerSame = expected.dockerCreatedAt === null || dockerMeta?.createdAt === expected.dockerCreatedAt;
+      (dockerMeta.labels[VOLUME_OF] === expectedOf || dockerMeta.labels[VOLUME_OF] === created.name);
+    const dockerSame = !expected.dockerVolume || expected.dockerCreatedAt === null || dockerMeta?.createdAt === expected.dockerCreatedAt;
     if (!dockerOwned || !dockerSame) {
-      await dropUnlabelledVolume(expected.dockerVolume, dockerMeta);
-      const fact = `Docker data volume ${expected.dockerVolume} on ${host} disappeared or changed before the container was created.`;
+      await dropClaim();
+      const fact = `Docker data volume ${checkDockerVolume} on ${host} disappeared or changed before the container was created.`;
       throw new KeptHomeRefusal("volume_not_remounted", fact, fact);
     }
   }

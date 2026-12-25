@@ -27,6 +27,7 @@ import { DEVICE_PLATFORMS, TEST_DEVICE_NAME, deviceModels, isTestOffer, listWord
 import { encoderKey, encoderKeyParts, type EncoderPlace } from "./encoder-ledger.ts";
 import { chooseModel, parseBoxDevice, parseDeviceOffer } from "./device-parse.ts";
 import {
+  AcquireSuperseded,
   BackendError,
   KeptHomeRefusal,
   RebuildRefusal,
@@ -1614,7 +1615,8 @@ const checkedGpuKey = (boxId: string) => `gpu-check/${boxId}`;
 const envFileKey = (boxId: string) => `env-file/${boxId}`;
 const RECOVERY_READ_MS = 15_000;
 const indexKey = (boxId: string) => `index/${boxId}`;
-const keptHomeHandoverKey = (homeRef: string) => `kept-home-handover/${homeRef}`;
+const keptHomeRelinquishedKey = (boxId: string) => `kept-home-relinquished/${boxId}`;
+const keptHomeDeletingKey = (homeRef: string) => `kept-home-deleting/${homeRef}`;
 
 async function eachAtMost<T, R>(items: readonly T[], atOnce: number, task: (item: T) => Promise<R>): Promise<R[]> {
   const results: R[] = new Array(items.length);
@@ -2352,6 +2354,11 @@ export class Boxes {
               timings: {},
               enrol: { state: "off", hostId: null, error: null },
             };
+            const deletingBefore = await this.#deps.kv.get<{ readonly byBoxId: string }>(keptHomeDeletingKey(homeRef));
+            if (deletingBefore) {
+              const why = `Box ${deletingBefore.byBoxId} is currently deleting this home volume.`;
+              throw new BoxError("release_pending", `${why} Wait for that release to finish before adding a machine from its home.`, why);
+            }
             for (const old of checked.toRemove) {
               const latest = await this.#read(old.threadId, old.id);
               if (latest && (latest.state === "releasing" || latest.deleteHome === true)) {
@@ -2361,18 +2368,37 @@ export class Boxes {
                 throw new BoxError("release_pending", `${why} Wait for that release to finish or clear it before adding a machine from its home.`, why);
               }
             }
-            await this.#deps.kv.set(keptHomeHandoverKey(homeRef), { takenAt: createdAt, byBoxId: record.id });
+            const relinquishedIds: string[] = [];
+            for (const old of checked.toRemove) {
+              await this.#deps.kv.set(keptHomeRelinquishedKey(old.id), { byBoxId: record.id, at: createdAt });
+              relinquishedIds.push(old.id);
+            }
+            const undoRelinquished = async () => {
+              for (const oldId of relinquishedIds) {
+                const currentMark = await this.#deps.kv.get<{ readonly byBoxId: string }>(keptHomeRelinquishedKey(oldId));
+                if (currentMark?.byBoxId === record.id) await this.#deps.kv.delete(keptHomeRelinquishedKey(oldId));
+              }
+            };
+            const deletingAfter = await this.#deps.kv.get<{ readonly byBoxId: string }>(keptHomeDeletingKey(homeRef));
+            if (deletingAfter) {
+              await undoRelinquished();
+              const why = `Box ${deletingAfter.byBoxId} is currently deleting this home volume.`;
+              throw new BoxError("release_pending", `${why} Wait for that release to finish before adding a machine from its home.`, why);
+            }
+            for (const old of checked.toRemove) {
+              const rechecked = await this.#read(old.threadId, old.id);
+              if (rechecked && (rechecked.state === "releasing" || rechecked.deleteHome === true)) {
+                await undoRelinquished();
+                const why = rechecked.deleteHome === true
+                  ? `Box ${rechecked.name} (${rechecked.id}) still has a pending release that deletes its home volume.`
+                  : `Box ${rechecked.name} (${rechecked.id}) is still being released.`;
+                throw new BoxError("release_pending", `${why} Wait for that release to finish or clear it before adding a machine from its home.`, why);
+              }
+            }
             for (const old of checked.toRemove) {
               await this.#deps.kv.delete(recordKey(old.threadId, old.id));
               if ((await this.#deps.kv.get<string>(indexKey(old.id))) === old.threadId) {
                 await this.#deps.kv.delete(indexKey(old.id));
-              }
-              const afterDelete = await this.#read(old.threadId, old.id);
-              if (afterDelete && (afterDelete.state === "releasing" || afterDelete.deleteHome === true)) {
-                const why = afterDelete.deleteHome === true
-                  ? `Box ${afterDelete.name} (${afterDelete.id}) still has a pending release that deletes its home volume.`
-                  : `Box ${afterDelete.name} (${afterDelete.id}) is still being released.`;
-                throw new BoxError("release_pending", `${why} Wait for that release to finish or clear it before adding a machine from its home.`, why);
               }
             }
             await this.#deps.kv.set(indexKey(record.id), record.threadId);
@@ -3875,13 +3901,15 @@ export class Boxes {
         const next = await this.update(box, (current) => (current.state === "releasing" || isAcquiring(current) ? placed(current, guest) : {}));
         if (!next) throw released();
         box = next;
-        if (next.state === "releasing" || !isAcquiring(next)) throw released();
+        if (next.state === "releasing") throw released();
+        if (!isAcquiring(next)) throw new AcquireSuperseded();
       },
       starting: async () => {
         const next = await this.update(box, (current) =>
           !isAcquiring(current) ? {} : { state: "starting", timings: { ...timings } },
         );
-        if (!next || !isAcquiring(next)) throw released();
+        if (!next || next.state === "releasing") throw released();
+        if (!isAcquiring(next)) throw new AcquireSuperseded();
         box = next;
       },
       timing: (step, ms) => {
@@ -3897,9 +3925,18 @@ export class Boxes {
         );
         if (next) box = next;
       },
+      isReady: async () => {
+        const latest = await this.#read(box.threadId, box.id);
+        return Boolean(latest && (latest.state === "ready" || latest.readyAt !== null));
+      },
       ...(box.keptHomeRef
         ? {
             verifyAfterCreate: async () => {
+              const deleting = await this.#deps.kv.get<{ readonly byBoxId: string }>(keptHomeDeletingKey(box.keptHomeRef!));
+              if (deleting) {
+                const why = `Box ${deleting.byBoxId} is currently deleting this home volume.`;
+                throw new BoxError("release_pending", `${why} Wait for that release to finish before adding a machine from its home.`, why);
+              }
               const matches = (await this.all()).filter(
                 (each) => each.id !== box.id && (each.id === box.keptHomeRef || each.keptHomeRef === box.keptHomeRef),
               );
@@ -3910,10 +3947,7 @@ export class Boxes {
                     : `Box ${other.name} (${other.id}) is still being released.`;
                   throw new BoxError("release_pending", `${why} Wait for that release to finish or clear it before adding a machine from its home.`, why);
                 }
-                if (other.state !== "failed") {
-                  if ((other.state === "acquiring" || other.state === "starting") && !this.#acquiring.has(other.id) && other.acquireProcess === this.#processId) {
-                    continue;
-                  }
+                if (other.state !== "failed" && other.state !== "acquiring" && other.state !== "starting") {
                   const why = `Box ${other.name} (${other.id}) is ${other.state}.`;
                   throw new BoxError("box_exists", `${why} Only a gone box's kept home can be attached with --home.`, why);
                 }
@@ -3942,11 +3976,12 @@ export class Boxes {
         guest = await backend.acquire(identity(box, await this.#size(box), projectName, isLargest), box.guest, hooks, signal);
       }
     } catch (error) {
+      if (error instanceof AcquireSuperseded) return;
       if (box.fork) {
         if (!this.#disposed) await this.#forkFailed(box, backend, error, timings);
         return;
       }
-      const guestKept = Boolean(box.keptHomeRef) && error instanceof Error && (error as Error & { guestKept?: boolean }).guestKept === true;
+      const guestKept = Boolean(box.keptHomeRef) && (Boolean(initial.guest) || (error instanceof Error && (error as Error & { guestKept?: boolean }).guestKept === true));
       const next = await this.update(box, (current) => {
         if (!isAcquiring(current)) return current.state === "releasing" ? { ...(guestKept ? {} : { guest: null }) } : {};
         if (this.#disposed && placedOnSharedHost(current)) return {};
@@ -4169,10 +4204,9 @@ export class Boxes {
     return left;
   }
 
-  async #homeHandedOver(box: Pick<BoxRecord, "id" | "keptHomeRef" | "createdAt">): Promise<boolean> {
-    const homeRef = box.keptHomeRef ?? box.id;
-    const handover = await this.#deps.kv.get<{ readonly takenAt: number; readonly byBoxId: string }>(keptHomeHandoverKey(homeRef));
-    return Boolean(handover && handover.byBoxId !== box.id && box.createdAt <= handover.takenAt);
+  async #homeHandedOver(box: Pick<BoxRecord, "id">): Promise<boolean> {
+    const relinquished = await this.#deps.kv.get<{ readonly byBoxId: string; readonly at: number }>(keptHomeRelinquishedKey(box.id));
+    return Boolean(relinquished);
   }
 
   async #retryKeptHomeCleanup(box: BoxRecord): Promise<void> {
@@ -4309,10 +4343,22 @@ export class Boxes {
     const chosen = await this.#locked(box.threadId, async () => {
       const current = await this.#read(box.threadId, box.id);
       if (!current) return null;
-      const handedOver = await this.#homeHandedOver(current);
-      const home = handedOver ? "keep" : homeAtRelease(current);
+      let handedOver = await this.#homeHandedOver(current);
+      let home: "keep" | "delete" = handedOver ? "keep" : homeAtRelease(current);
+      const deletingKey = home === "delete" ? keptHomeDeletingKey(current.keptHomeRef ?? current.id) : null;
+      let wroteDeleting = false;
+      if (deletingKey) {
+        await this.#deps.kv.set(deletingKey, { byBoxId: current.id, at: this.#now() });
+        wroteDeleting = true;
+        if (await this.#homeHandedOver(current)) {
+          await this.#deps.kv.delete(deletingKey);
+          wroteDeleting = false;
+          handedOver = true;
+          home = "keep";
+        }
+      }
       this.#releasingHome.set(box.id, home);
-      return { box: current, home, handedOver };
+      return { box: current, home, handedOver, deletingKey: wroteDeleting ? deletingKey : null };
     });
     if (!chosen) return null;
     try {
@@ -4327,6 +4373,8 @@ export class Boxes {
         scope: "whole-box",
         home: chosen.home,
         ...((chosen.box.keptHomeRef && chosen.box.readyAt === null) || chosen.handedOver ? { failedKeptHome: true } : {}),
+        ...(chosen.handedOver ? { handedOver: true } : {}),
+        canDeleteHome: async () => !(await this.#homeHandedOver(chosen.box)),
       };
       if (gone) {
         this.#deps.log?.(`${describeBox(chosen.box)}: ${gone.log}`);
@@ -4370,6 +4418,10 @@ export class Boxes {
       await this.#forget(chosen.box);
       return null;
     } finally {
+      if (chosen.deletingKey) {
+        const mark = await this.#deps.kv.get<{ readonly byBoxId: string }>(chosen.deletingKey).catch(() => null);
+        if (mark?.byBoxId === chosen.box.id) await this.#deps.kv.delete(chosen.deletingKey).catch(() => undefined);
+      }
       this.#releasingHome.delete(box.id);
     }
   }
