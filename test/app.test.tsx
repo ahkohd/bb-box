@@ -13744,3 +13744,22 @@ test("releasing a transferred machine with an unknown home volume on a home-volu
   expect(dialog.textContent).toContain("Any home volume is kept.");
   expect(within(dialog).queryByRole("checkbox")).toBeNull();
 });
+
+test("RemoveMachineDialog on a failed or starting --home machine says its home is kept and offers no delete-home checkbox", async () => {
+  const failedKept = box({ id: "box_kh", name: "reattach-1", state: "failed", readyAt: null, form: "Docker", backendLabel: "Docker on pve1", homeVolume: "bbbox-box_orig-home", keptHome: true });
+  const { handlers, changes } = server([], {
+    machines: [{ box: failedKept, threads: [] }],
+  });
+  const list = boxesPage(handlers);
+  await list.findByText("reattach-1");
+
+  const menu = await openMenu(list.getByRole("button", { name: "reattach-1 actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Remove…" }));
+  const dialog = await screen.findByRole("alertdialog", { name: "Remove reattach-1?" });
+  expect(dialog.textContent).toContain("Its home volume bbbox-box_orig-home is kept.");
+  expect(dialog.textContent).not.toContain("its disk and everything on it will be deleted");
+  expect(within(dialog).queryByRole("checkbox")).toBeNull();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+  await waitFor(() => expect(changes).toContain("machines.remove box_kh"));
+  expect(changes).not.toContain("machines.remove (deleteHome) box_kh");
+});

@@ -7,7 +7,8 @@ import { PRODUCT } from "../brand.ts";
 import { providerName } from "../core/provider-name.ts";
 import { boxForm, driverLabel, providerFamily, type BackendStatus, type OfferedKind } from "../backends/index.ts";
 import { currentKindId, kindAliases, kindInfo, vmOffersLast } from "../backends/kinds.ts";
-import { desktopDisplays, deviceDisplayOf, homeVolumeState, type Arch, type Backend, type BoxForm, type CardClaim, type GpuPart, type MachineSize, type Capacity, type DoctorReport, type GpuRoom, type GuestOs, type Resizing, type Snapshotting, type Windowing } from "../backends/types.ts";
+import { desktopDisplays, deviceDisplayOf, type Arch, type Backend, type BoxForm, type CardClaim, type GpuPart, type MachineSize, type Capacity, type DoctorReport, type GpuRoom, type GuestOs, type Resizing, type Snapshotting, type Windowing } from "../backends/types.ts";
+import { boxHomeVolumeState } from "../core/kept-home.ts";
 import { offerSnapshotWords } from "./snapshot-words.ts";
 import type { TryResult } from "./bakes.ts";
 import type { Draft } from "../core/draft.ts";
@@ -111,6 +112,7 @@ export interface BoxView {
   readonly forkedFrom?: { readonly name: string; readonly snapshot: string; readonly takenAt: number } | null;
   readonly homeVolume?: string | null;
   readonly homeVolumeUnknown?: boolean;
+  readonly keptHome?: boolean;
   readonly releaseDeletesHome?: boolean;
   readonly usersMachine?: boolean;
 }
@@ -157,7 +159,7 @@ export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlV
   const device = deviceDisplayOf(box.capabilities.displays)
     ? { platform: offer?.platform ?? platformOfUnofferedDevice(box.capabilities.os), model: box.device?.model ?? box.askedDevice ?? offer?.devices[0].model ?? null, simulatorHost: offer?.platform === "ios" && !isTestOffer(offer) }
     : null;
-  const home = homeVolumeState(box.guest, backend);
+  const home = boxHomeVolumeState(box, backend);
   return {
     id: box.id,
     name: box.name,
@@ -211,7 +213,8 @@ export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlV
     reach: told.reach,
     forkedFrom: box.fork ? { name: box.fork.source.name, snapshot: box.fork.snapshot.name, takenAt: box.fork.snapshot.takenAt } : null,
     ...(home.is === "volume" ? { homeVolume: home.name } : home.is === "none" ? { homeVolume: null } : {}),
-    ...(home.is === "unknown" && backend?.homeVolume ? { homeVolumeUnknown: true } : {}),
+    ...(home.is === "unknown" && (backend?.homeVolume || box.keptHomeRef) ? { homeVolumeUnknown: true } : {}),
+    ...(box.keptHomeRef ? { keptHome: true } : {}),
     ...(box.state === "releasing" && box.deleteHome === true ? { releaseDeletesHome: true } : {}),
     ...(box.usersMachine ? { usersMachine: true } : {}),
   };
@@ -563,6 +566,8 @@ export function boxLine(box: BoxRecord): string {
   }
   if (box.role === "machine") parts.push("this thread's machine");
   else if (box.enrol.state === "enrolled") parts.push(`enrolled as a BB machine${box.timings.enrol !== undefined ? ` in ${seconds(box.timings.enrol)}` : ""}`);
+  const home = boxHomeVolumeState(box);
+  if (home.is === "volume") parts.push(`home volume ${home.name}`);
   const model = box.device?.model ?? box.askedDevice;
   if (model) parts.push(`device: ${model}`);
   if (box.error) parts.push(box.error);
@@ -1146,12 +1151,12 @@ export function historyText(box: Pick<BoxRecord, "name">, events: readonly BoxEv
 
 export const TO_YOUR_MACHINES = "machines";
 
-function keptMachineEndsWords(box: Pick<BoxRecord, "name" | "threadId" | "guest">, backend?: Pick<Backend, "homeVolume"> | null): string {
-  const home = homeVolumeState(box.guest, backend);
+function keptMachineEndsWords(box: Pick<BoxRecord, "name" | "threadId" | "guest" | "keptHomeRef" | "keptHomeVolume">, backend?: Pick<Backend, "homeVolume"> | null): string {
+  const home = boxHomeVolumeState(box, backend);
   if (home.is === "volume") {
     return `Its home volume ${home.name} is kept on release, while everything outside it is deleted. It is released when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
   }
-  if (home.is === "unknown" && backend?.homeVolume) {
+  if (home.is === "unknown" && (backend?.homeVolume || box.keptHomeRef)) {
     return `Any home volume is kept on release, while everything outside it is deleted. It is released when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
   }
   return `It is released, disk and all, when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
@@ -1164,11 +1169,11 @@ function transferEndsWords(answer: TransferAnswer, reader: TransferReader, backe
   if (box.threadId === OPERATOR) return "No thread ending releases it now.";
   if (!box.usersMachine) return `It is released when ${holderWords(box.threadId)} is archived or deleted, not with ${holderWords(from)}.`;
   if (reader === "person") return keptMachineEndsWords(box, backend);
-  const home = homeVolumeState(box.guest, backend);
+  const home = boxHomeVolumeState(box, backend);
   if (home.is === "volume") {
     return `It is one of the user's machines, and is released when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}. Its home volume ${home.name} is kept on release, while everything outside it is deleted.`;
   }
-  if (home.is === "unknown" && backend?.homeVolume) {
+  if (home.is === "unknown" && (backend?.homeVolume || box.keptHomeRef)) {
     return `It is one of the user's machines, and is released when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}. Any home volume is kept on release, while everything outside it is deleted.`;
   }
   return `It is one of the user's machines, and is released, disk and all, when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}.`;

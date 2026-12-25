@@ -6,11 +6,12 @@ import { readFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { PluginCliError, cliCommand, defineCli, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import { BoxError, OPERATOR, SPARES, describeError, holderWords, isAcquiring, type BoxRecord } from "../core/boxes.ts";
+import { boxHomeVolumeState, keptHomeThreadNotice } from "../core/kept-home.ts";
 import { EVERYONE, NONE_SERVES_THREAD } from "../core/reserved.ts";
 import { kindsSetWords } from "../core/backend-kinds.ts";
 import { namedOnlyKindLine, onlyWhenNamedWords } from "../core/only-when-named.ts";
 import { BY_COMMAND } from "../core/box-log.ts";
-import { homeVolumeState, type Backend, type DoctorReport, type HomeVolumeState } from "../backends/types.ts";
+import type { Backend, DoctorReport, HomeVolumeState } from "../backends/types.ts";
 import { backendSecretFields, withoutSecretVersions, type ImageBake, type Problem } from "../core/document.ts";
 import { LIVE_CHECKS_VARIABLE, type ReplyDrops } from "./live-checks.ts";
 import { PRESETS } from "../core/sizes.ts";
@@ -38,12 +39,25 @@ const threadOption = {
   thread: { type: "string", description: "The thread whose boxes to use. Defaults to the thread this runs in." },
 } as const;
 const jsonOption = { json: { type: "boolean", description: "Print JSON." } } as const;
+function homeIdOf(volumeName: string, fallback: string): string {
+  const match = /^bbbox-(.+)-home$/.exec(volumeName);
+  return match?.[1] || fallback;
+}
+
 function removeMachineHomeOutcome(
   before: HomeVolumeState,
   after: HomeVolumeState,
   deleteHome: boolean,
-): { readonly json: "kept" | "deleted" | "none" | "unknown"; readonly note: string } {
-  if (after.is === "volume") return { json: "kept", note: ` Its home volume ${after.name} was kept.` };
+  fallbackHomeId: string,
+): { readonly json: "kept" | "deleted" | "none" | "unknown"; readonly homeId?: string; readonly note: string } {
+  if (after.is === "volume") {
+    const homeId = homeIdOf(after.name, fallbackHomeId);
+    return {
+      json: "kept",
+      homeId,
+      note: ` Its home volume ${after.name} was kept. Attach it later with bb box machines add <kind> --home ${homeId}.`,
+    };
+  }
   if (after.is === "unknown") {
     return {
       json: "unknown",
@@ -60,12 +74,12 @@ function removeMachineHomeOutcome(
 
 async function readHomeVolumeNow(box: BoxRecord, backend: Backend | null): Promise<HomeVolumeState> {
   if (backend?.homeVolumeNow) {
-    const resolved = await backend.homeVolumeNow(box.guest, box.id);
+    const resolved = await backend.homeVolumeNow(box.guest, box.keptHomeRef ?? box.id);
     if (typeof resolved === "string" && resolved) return { is: "volume", name: resolved };
     if (resolved === null) return { is: "none" };
     return { is: "unknown" };
   }
-  return homeVolumeState(box.guest, backend);
+  return boxHomeVolumeState(box, backend);
 }
 
 const deleteHomeOption = { "delete-home": { type: "boolean", description: "Delete the machine's home volume too, where its backend keeps one. Without it, the volume is kept." } } as const;
@@ -458,19 +472,47 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           },
         }),
         "machines add": cliCommand({
-          summary: "Add a machine of your own: a box of the kind, kept as a BB machine under the name until you remove it.",
+          summary: "Add a machine of your own: a box of the kind, kept as a BB machine under the name until you remove it. With --home, attaches a kept home volume to the new machine.",
           positionals: [{ name: "kind", description: "The kind of box, from bb box kinds. It must be able to become a BB machine.", required: true }],
-          options: { ...jsonOption, ...sizeOptions, ...onOption, name: { type: "string", description: `Its name, which is also its BB machine's: a lower-case letter first, then letters, digits and "-". ${PRODUCT} picks one when left out.` }, "no-wait": { type: "boolean", description: "Return once the box is recorded." } },
-          run: ({ positionals, options }) =>
-            guard("Adding the machine", async () => {
+          options: {
+            ...jsonOption,
+            ...sizeOptions,
+            ...onOption,
+            name: { type: "string", description: `Its name, which is also its BB machine's: a lower-case letter first, then letters, digits and "-". ${PRODUCT} picks one when left out.` },
+            home: { type: "string", description: "Old box ID whose kept home volume this new machine mounts." },
+            force: { type: "boolean", description: "With --home, remove a gone record held by a thread that has not ended." },
+            "no-wait": { type: "boolean", description: "Return once the box is recorded." },
+          },
+          run: ({ positionals, options }) => {
+            const runAdd = async () => {
               const size = { preset: options.size, cores: options.cores, memoryGiB: options["memory-gib"], diskGiB: options["disk-gib"] };
-              let box = await boxes.acquire({ threadId: OPERATOR, projectId: null, kind: positionals.kind, size, ...(options.name ? { name: options.name } : {}), ...(options.on ? { on: providersOf(options.on) } : {}), who: BY_COMMAND });
+              let box = await boxes.acquire({
+                threadId: OPERATOR,
+                projectId: null,
+                kind: positionals.kind,
+                size,
+                ...(options.name ? { name: options.name } : {}),
+                ...(options.on ? { on: providersOf(options.on) } : {}),
+                ...(options.home !== undefined ? { home: options.home } : {}),
+                ...(options.force ? { force: true } : {}),
+                who: BY_COMMAND,
+              });
               if (!options["no-wait"]) box = await boxes.enrolled((await boxes.settled(box)) ?? box);
-              if (options.json) return json(app.view(box));
+              const notice = keptHomeThreadNotice(box.replacedThread ?? null);
+              if (options.home !== undefined && box.state === "failed") {
+                const code = box.errorCode ?? "failed";
+                const error = box.error ?? "Adding the machine failed.";
+                return options.json
+                  ? { exitCode: 1, stdout: `${JSON.stringify({ ok: false, code, error })}\n` }
+                  : { exitCode: 1, stderr: `${error} (${code})\n` };
+              }
+              if (options.json) return json({ ...app.view(box), ...(box.replacedThread ? { replacedThread: box.replacedThread, usersMachine: true } : {}) });
               const failed = box.state === "failed" || (!options["no-wait"] && box.enrol.state === "failed");
-              const detail = `${boxDetail(box, app.control(box))}\n${options["no-wait"] ? "" : starting(box, boxes.stopping, "bb box machines")}`;
+              const detail = `${notice ? `${notice}\n` : ""}${boxDetail(box, app.control(box))}\n${options["no-wait"] ? "" : starting(box, boxes.stopping, "bb box machines")}`;
               return failed ? { exitCode: 1, stderr: detail } : { exitCode: 0, stdout: detail };
-            }),
+            };
+            return options.home !== undefined ? guardJson("Adding the machine", options.json === true, runAdd) : guard("Adding the machine", runAdd);
+          },
         }),
         "machines resize": cliCommand({
           summary: "Resize one of your machines: its cores, memory, disk or GPU, where its backend can, live or with --restart. Parts left out stay as they are, and the disk only grows.",
@@ -495,16 +537,18 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const idle = options.force ? await app.threadsOn(box) : await app.checkInUse(box, "Releasing");
               if (options["delete-kept"]) await app.snapshots.unkeepForRelease(box, BY_COMMAND);
               const deleteHome = options["delete-home"] === true;
+              const unreadyKeptHome = Boolean(box.keptHomeRef) && (box.state === "failed" || box.readyAt === null);
+              const effectiveDeleteHome = deleteHome && !unreadyKeptHome;
               const backend = app.backends.get(box.backend) ?? null;
               const before = await readHomeVolumeNow(box, backend);
-              const left = await boxes.release(OPERATOR, box.id, "removed with bb box machines remove", BY_COMMAND, { deleteHome, byId: true });
+              const left = await boxes.release(OPERATOR, box.id, "removed with bb box machines remove", BY_COMMAND, { deleteHome: effectiveDeleteHome, byId: true });
               if (left) {
                 const why = `Machine ${left.name} is still being removed: ${(left.error ?? "the backend has not finished").replace(/\.$/, "")}. The sweep keeps trying.`;
                 return options.json ? { exitCode: 1, stdout: `${JSON.stringify({ ok: false, code: "release_pending", error: why })}\n` } : { exitCode: 1, stderr: `${why}\n` };
               }
               const after = backend?.homeVolumeNow ? await readHomeVolumeNow(box, backend) : before;
-              const outcome = removeMachineHomeOutcome(before, after, deleteHome);
-              if (options.json) return json({ ok: true, machine: { id: box.id, name: box.name }, home: outcome.json });
+              const outcome = removeMachineHomeOutcome(before, after, effectiveDeleteHome, box.keptHomeRef ?? box.id);
+              if (options.json) return json({ ok: true, machine: { id: box.id, name: box.name }, home: outcome.json, ...(outcome.homeId ? { homeId: outcome.homeId } : {}) });
               return out(`Removed machine ${box.name}.${outcome.note}${idleWords(idle, false)}`);
             }),
         }),

@@ -1,0 +1,79 @@
+# 152. A kept home volume attaches to a new machine with a new box ID
+
+- Status: Accepted
+- Date: 2026-12-25
+- Extends: [146](146-a-docker-box-can-keep-its-home-in-a-volume-and-be-rebuilt-on-a-new-image.md), [147](147-a-rebuild-keeps-the-original-until-the-replacement-is-checked.md), [148](148-a-box-whose-record-was-lost-keeps-its-home.md)
+- Partly supersedes: [146](146-a-docker-box-can-keep-its-home-in-a-volume-and-be-rebuilt-on-a-new-image.md) (on keeping a removed home volume unattached)
+- Results: [152-results.md](152-results.md)
+
+## Context
+
+Decision [146](146-a-docker-box-can-keep-its-home-in-a-volume-and-be-rebuilt-on-a-new-image.md) keeps a removed machine's home volume (`bbbox-<box ID>-home`) on the Docker host, and Decision [148](148-a-box-whose-record-was-lost-keeps-its-home.md) keeps it when a box's record is lost. People need a safe command to put that kept home volume back into a machine after `bb box machines remove`, or after a box's container was deleted outside BB Box, without copying, renaming, emptying or seeding over the only copy of their home.
+
+An earlier design reused the old box's ID so the volume's name and `bbbox.box` label would match the new container automatically. In practice, every subsystem in BB Box assumes box IDs are unique and never reused: `box_lives` and monthly stats, box event logs and row pruning, box history, snapshot reconciliation and forks, the New box provider's remove callback, relabel records, and concurrent KV admission. Patching each subsystem to separate "lives" under one ID added 11 touched subsystems and produced 21 blocking review findings across three rounds.
+
+## Decision
+
+`bb box machines add <kind> --home <old box ID>` creates an ordinary new machine with a **new box ID** that mounts the existing `bbbox-<old box ID>-home` volume (and any matching Docker data volume) by recorded name and labels.
+
+### Why the old box ID is not reused
+
+Giving the new machine a fresh box ID preserves BB Box's core invariant that box IDs are never reused. Stats (`box_lives`), box logs and log pruning, box history, kept snapshots and forks, relabel storage, and New box's remove callback all keep working unchanged because the old box and the new machine have distinct IDs.
+
+### Opaque core reference and mount-first volume resolution
+
+- Core (`src/core/boxes.ts` and `src/core/kept-home.ts`) stays provider-agnostic. `acquire` takes an opaque `home` reference (the old box ID), validates it, checks all records matching either `id === homeRef` or `keptHomeRef === homeRef`, discovers the backend via `probeKeptHome`, enforces `only-when-named`, removes any `gone` old record so a thread's end cannot later delete the home, and records the new machine with `keptHomeRef` and `keptHomeVolume`.
+- On Docker, a container mounting volumes not named after its own box ID carries up to four labels: `bbbox.home-volume`, `bbbox.home-box`, `bbbox.docker-volume` and `bbbox.docker-volume-of`. Existing non-recovered boxes carry none of these labels and make the same Docker calls as before.
+- One helper (`boxVolumesOf` in `src/backends/docker/box-container.ts`) resolves a box's home and Docker data volume names and ownership IDs from container mounts, labels and guest records. Create, rebuild, rebuild recovery, release, `--delete-home`, `held`, `homeVolumeNow`, orphan maintenance, lost-record restore and `doctor` all go through it and check the volume's own labels (`bbbox.install`, `bbbox.home=true`, `bbbox.box`, and `bbbox.volume-of`).
+- Mounts use `--mount type=volume,source=<volume>,target=/home/box,volume-nocopy` so Docker never seeds into the volume. The pre-create probe mounts the volume read-only with `volume-nocopy` and carries `bbbox.home-probe=<install>` so two concurrent probes do not block each other while any other container still refuses with `home_in_use`.
+- The new machine joins BB as a new machine. `setAsideOtherMachines` moves earlier BB machine folders in `~/.bb-machines` into `~/.bb-machines/.set-aside/` with a numeric suffix when a folder of that name already exists, so repeated attaches keep prior set-aside folders.
+- `machines`, `machines --json`, `machines remove` and `doctor` report the mounted or kept volume and the exact `--home <box ID>` value (the ID in the volume's name) to use for a later attach.
+
+### Refusals and safety rules
+
+Before creating anything, BB Box refuses with a stable code and leaves the volume untouched when:
+- no volume exists (`not_found`), or its labels do not match this install, that box ID and `bbbox.home=true` (`home_not_owned`);
+- the volume is empty (`home_empty`) or its `/home/box` UID differs from the target image's `box` user (`home_owner_mismatch`);
+- any container mounts the home or Docker data volume, running, stopped, parked (`-rebuilding`), or created outside BB Box (`home_in_use`), or an unfinished restore copy fence exists (`home_in_use`);
+- any box record for that ID or `keptHomeRef` is live, stopped, acquiring, rebuilding or restoring (`box_exists`), or has a release or `deleteHome` pending (`release_pending`);
+- a live thread still holds a `gone` record without `--force` (`in_use`);
+- an existing Docker data volume would not be mounted (`volume_not_remounted`), or the image is missing (`no_image`);
+- the kind or backend has no home volumes or cannot enrol (`unsupported`), more than one Docker backend holds the volume without `--on` (`multiple_backends`), a candidate backend cannot be read (`unreachable`), or an unnamed add lands on an `only-when-named` backend (`unknown_provider`).
+
+A warm spare, a project image or a snapshot is never used for `--home`. A failed or unready `--home` machine never deletes the home volume or pre-existing Docker data, in `acquire` cleanup, `machines remove --delete-home`, the panel remove dialog, or sweep retries.
+
+### One winner and crash recovery
+
+To let exactly one attach win across processes on one Docker daemon, `DockerBackend.#create` creates the container under `bbbox-home-claim-<old box ID>`, checks all mounts on the home and Docker data volumes immediately after creation (excluding only this claim container's ID and own probe containers), and renames the container to `bbbox-<new box ID>` before starting it.
+
+- **Simultaneous creates**: Docker allows one container named `bbbox-home-claim-<old box ID>`. The loser gets a name conflict, made nothing, removes nothing, and fails with `home_in_use`.
+- **Sequential race (create after rename)**: the second process creates `bbbox-home-claim-<old box ID>`, sees the winner's `bbbox-<new box ID>` in its post-create mount check, removes only its own unstarted claim container by ID, and fails with `home_in_use`.
+- **Crash before create**: the `acquiring` record resumes on restart and runs create, check, rename and start.
+- **Crash after create, before rename**: `bbbox-home-claim-<old box ID>` remains in `created` state carrying `bbbox.box=<new box ID>`. If the record is still `acquiring`, restart resumes, verifies mounts, renames it to `bbbox-<new box ID>` and starts it. If the record failed or is missing, the sweep deletes only the claim container (never adopting it and never deleting the home or pre-existing Docker data), freeing the volume for a retry with a new box ID.
+- **Crash after rename, before start**: `bbbox-<new box ID>` exists in `created` state; restart resumes and starts it, or sweep removes it keeping the volumes if failed.
+- **Later rebuilds**: rebuild parks `bbbox-<new box ID>` as `bbbox-<new box ID>-rebuilding` and creates the replacement under `bbbox-<new box ID>`, never using `bbbox-home-claim-<old box ID>`. While parked, the `-rebuilding` container still mounts the home volume, so a concurrent `--home` refuses with `home_in_use`.
+
+### Remaining races with two BB Box processes
+
+1. **Two processes run `machines add --home <old ID>` at once**: each creates a distinct box record with its own box ID, so KV records cannot collide or overwrite each other. Docker's unique container name `bbbox-home-claim-<old ID>` plus the post-create mount check serialises container creation; the loser fails without touching the winner's container, volumes or record.
+2. **Process A runs `machines add --home <old ID>` while Process B releases an old `gone` thread box with `home: "delete"`**:
+   - If Process B marks `releasing` before Process A deletes the `gone` record, Process A sees `releasing` (before or immediately after delete) and refuses with `release_pending`.
+   - If Process A deletes the `gone` record before Process B enters `backend.release`, Process B re-reads its record before destructive work, sees it gone, and aborts.
+   - If Process B is already inside `backend.release` when Process A's container mounts the volume, Docker refuses `docker volume rm` while the container exists (running or stopped). `#heldByAnotherOwnBox` sees another box of this install mounting the volume and finishes Process B's release cleanly instead of retrying forever, so removing Process A's machine later with its home kept does not let Process B's release come back and delete the home.
+   - Only one narrow window remains with uncoordinated processes: Process B passes its last KV read before `backend.release` and reaches `docker volume rm` in the milliseconds after Process A deletes the `gone` record and before Process A runs `docker container create`. In that window Docker has no mounting container yet, so Process B deletes the volume and Process A then fails at create with `not_found`.
+3. **Process B runs `sweep()` while Process A is between `create` and `rename` (with separate KV stores)**: if Process B has no record for Process A's new box ID, Process B's `held()` sees `bbbox-home-claim-<old ID>` with `homeClaim: "true"`. With shared KV (normal BB Box), Process B sees Process A's `acquiring` record and skips it; with separate KV stores, two independent daemons sharing one install ID are unsupported, and even then Process B's cleanup keeps the home and pre-existing Docker data.
+
+### Compatibility with BB Box 0.5.0
+
+Checked by reading commit `096645d2` (`src/backends/docker/backend.ts`):
+- **Release**: 0.5.0's `#dropHomeVolume(newBoxId)` looks only for `bbbox-<new ID>-home` with `bbbox.box=<new ID>`. It never matches or deletes `bbbox-<old ID>-home`, even with `--delete-home`. `#removeLabelledVolumes` looks only for `bbbox.volume-of=bbbox-<new ID>`, leaving `bbbox-<old ID>-docker` behind for maintenance.
+- **Sweep**: 0.5.0's `held()` lists `bbbox-<new ID>` by `bbbox.install` and matches its record normally; it never deletes `bbbox-<old ID>-home`.
+- **Rebuild**: 0.5.0's `#planRebuild` compares the mounted `bbbox-<old ID>-home` against `bbbox-<new ID>-home` and refuses with `volume_not_remounted` before stopping or changing anything.
+- **Maintenance**: 0.5.0's `#removeOrphanVolumes` queries `label=bbbox.volume-of` only and never touches `bbbox-<old ID>-home`. For `bbbox-<old ID>-docker`, 0.5.0 inspects `bbbox-<old ID>` (absent) and calls `docker volume rm`: while `bbbox-<new ID>` exists (running or stopped), Docker refuses `volume is in use` and 0.5.0 logs an error; once `bbbox-<new ID>` is removed or absent, 0.5.0 maintenance deletes `bbbox-<old ID>-docker`.
+
+## Consequences
+
+- Every subsystem keyed by box ID stays simple and unchanged, with no database schema migration.
+- A kept home volume can be attached, rebuilt, removed keeping its home, and reattached repeatedly across distinct machine IDs.
+- Existing boxes without `--home` have unchanged volume names, labels and Docker calls.
+- Because the volume keeps its original `<old box ID>` name, people pass that original ID to `--home` on subsequent attaches; `machines`, `machines --json`, `machines remove` and `doctor` print that exact ID.

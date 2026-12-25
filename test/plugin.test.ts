@@ -10155,7 +10155,7 @@ test("bb box machines remove keeps a machine's home volume unless --delete-home,
   const secondVolume = `bbbox-${secondMachine!.id}-home`;
   const keptText = await harness.behavior.runCli(["machines", "remove", "worker2"]);
   assert.equal(keptText.exitCode, 0, keptText.stderr);
-  assert.equal(keptText.stdout, `Removed machine worker2. Its home volume ${secondVolume} was kept.\n`);
+  assert.equal(keptText.stdout, `Removed machine worker2. Its home volume ${secondVolume} was kept. Attach it later with bb box machines add <kind> --home ${secondMachine!.id}.\n`);
 
   const third = await harness.behavior.runCli(["machines", "add", "linux", "--name", "worker3", "--no-wait", "--on", "docker"]);
   assert.equal(third.exitCode, 0, third.stderr);
@@ -10311,7 +10311,7 @@ test("after a failed deleteHome removal, an unchecked machines.remove retry or C
   execFileSync(docker.binary, ["container", "rm", "--force", "backup-2"]);
   const retryCli = await harness.behavior.runCli(["machines", "remove", "worker-cli"]);
   assert.equal(retryCli.exitCode, 0, retryCli.stderr);
-  assert.equal(retryCli.stdout, `Removed machine worker-cli. Its home volume ${secondVolume} was kept.\n`);
+  assert.equal(retryCli.stdout, `Removed machine worker-cli. Its home volume ${secondVolume} was kept. Attach it later with bb box machines add <kind> --home ${secondMachine!.id}.\n`);
   assert.ok(homeVolumesOf(docker.root).includes(secondVolume));
 });
 
@@ -10523,4 +10523,61 @@ test("while the home fact is unknown, transfer words, view and refusals say any 
   assert.match(plainTransferred.stdout ?? "", /disk and all/);
   const plainRefused = await plain.tool("box_release", { box: "plain" });
   assert.match(text(plainRefused), /deletes it and its disk/);
+});
+
+test("ordinary machines add --json failures write to stderr without --home, while --home writes JSON to stdout", async (t) => {
+  const { harness } = await startWithHomeVolume(t, {});
+  const dup = await harness.behavior.runCli(["machines", "add", "linux", "--name", "worker", "--json"]);
+  assert.equal(dup.exitCode, 1);
+  assert.equal(dup.stdout ?? "", "");
+  assert.match(dup.stderr ?? "", /called worker already/);
+
+  const homeMissing = await harness.behavior.runCli(["machines", "add", "linux", "--home", "bxabsent0001", "--json"]);
+  assert.equal(homeMissing.exitCode, 1);
+  assert.equal(homeMissing.stderr ?? "", "");
+  assert.equal(JSON.parse(homeMissing.stdout ?? "").code, "not_found");
+});
+
+test("bb box machines add --home prints mounted volume in machines, --json and doctor, prints exact --home ID on remove, and keeps failed --home volume even with --delete-home", async (t) => {
+  const { docker, harness, app, machine } = await startWithHomeVolume(t);
+  const origId = machine.id;
+  const volume = `bbbox-${origId}-home`;
+  const firstRemoved = await harness.behavior.runCli(["machines", "remove", "worker", "--json"]);
+  assert.equal(firstRemoved.exitCode, 0, firstRemoved.stderr);
+  assert.equal(JSON.parse(firstRemoved.stdout ?? "").home, "kept");
+  assert.equal(JSON.parse(firstRemoved.stdout ?? "").homeId, origId);
+  writeFileSync(join(docker.root, "volume-homes", volume, "kept.txt"), "mine\n");
+
+  docker.set({ failStart: true });
+  const failedAdd = await harness.behavior.runCli(["machines", "add", "linux", "--home", origId, "--name", "reattach-fail", "--json"]);
+  assert.equal(failedAdd.exitCode, 1);
+  const failedRecord = (await app.boxes.list(OPERATOR)).find((each) => each.name === "reattach-fail")!;
+  assert.notEqual(failedRecord.id, origId);
+  assert.equal(failedRecord.state, "failed");
+  assert.equal(failedRecord.guest, null);
+  assert.equal(app.view(failedRecord).homeVolume, volume);
+  assert.equal(app.view(failedRecord).keptHome, true);
+
+  docker.set({ failStart: null });
+  const removedFailed = await harness.behavior.runCli(["machines", "remove", "reattach-fail", "--delete-home", "--json"]);
+  assert.equal(removedFailed.exitCode, 0, removedFailed.stderr);
+  assert.equal(JSON.parse(removedFailed.stdout ?? "").home, "kept");
+  assert.ok(homeVolumesOf(docker.root).includes(volume));
+
+  const added = await harness.behavior.runCli(["machines", "add", "linux", "--home", origId, "--name", "reattach-ok", "--json"]);
+  assert.equal(added.exitCode, 0, added.stderr);
+  const addedView = JSON.parse(added.stdout ?? "") as { id: string; homeVolume: string };
+  assert.notEqual(addedView.id, origId);
+  assert.equal(addedView.homeVolume, volume);
+
+  const listText = await harness.behavior.runCli(["machines"]);
+  assert.match(listText.stdout ?? "", new RegExp(`home volume ${volume}`));
+  const listJson = JSON.parse((await harness.behavior.runCli(["machines", "--json"])).stdout ?? "[]") as { homeVolume?: string }[];
+  assert.equal(listJson[0]?.homeVolume, volume);
+  const doctorOut = (await harness.behavior.runCli(["doctor"])).stdout ?? "";
+  assert.match(doctorOut, new RegExp(`reattach-ok.*${volume}`));
+
+  const removedOk = await harness.behavior.runCli(["machines", "remove", "reattach-ok"]);
+  assert.equal(removedOk.exitCode, 0, removedOk.stderr);
+  assert.equal(removedOk.stdout, `Removed machine reattach-ok. Its home volume ${volume} was kept. Attach it later with bb box machines add <kind> --home ${origId}.\n`);
 });
