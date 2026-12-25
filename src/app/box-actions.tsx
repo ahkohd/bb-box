@@ -43,11 +43,23 @@ export interface InUse<M extends string> {
 export function InUseDialog<M extends string>({ inUse, words, busyWords, onClose, onForce }: { inUse: InUse<M> | null; words: Readonly<Record<M, string>>; busyWords: Readonly<Record<M, string>>; onClose: () => void; onForce: (inUse: InUse<M>) => Promise<string | null | void> | void }) {
   const verb = inUse ? words[inUse.method] : "";
   const action = useDialogAction(onClose);
+  const homeVolume = inUse?.deleteHome && typeof inUse.box.homeVolume === "string" && inUse.box.homeVolume.length > 0 ? inUse.box.homeVolume : null;
+  const description = inUse
+    ? inUse.deleteHome
+      ? homeVolume
+        ? (
+            <>
+              {workingOnWords(inUse.threads, inUse.box.name)}. Its home volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{homeVolume}</code> will be deleted too.
+            </>
+          )
+        : `${workingOnWords(inUse.threads, inUse.box.name)}. Its home volume will be deleted too.`
+      : `${workingOnWords(inUse.threads, inUse.box.name)}.`
+    : null;
   return (
     <BoxDialog
       open={inUse !== null}
       title={inUse ? `${verb} ${inUse.box.name} anyway?` : ""}
-      description={inUse ? `${workingOnWords(inUse.threads, inUse.box.name)}.` : null}
+      description={description}
       busy={action.busy}
       refused={action.refused}
       clearRefused={action.clear}
@@ -81,17 +93,29 @@ export function RemoveMachineDialog({ box, onClose, onRemove }: { box: BoxView |
   useEffect(() => {
     setDeleteHome(false);
   }, [box?.id, open]);
-  const homeVolume = typeof shown?.homeVolume === "string" && shown.homeVolume.length > 0 ? shown.homeVolume : null;
+  const neverReady = shown !== null && shown.readyAt === null;
+  const homeVolume = !neverReady && typeof shown?.homeVolume === "string" && shown.homeVolume.length > 0 ? shown.homeVolume : null;
+  const homeUnknown = !neverReady && !homeVolume && shown?.homeVolumeUnknown === true;
   const description =
     shown?.nature === "real"
       ? "Its machine leaves BB, and it is reset and returned to its pool. Anything in the box user's home will be deleted."
-      : homeVolume
-        ? (
-            <>
-              Its machine leaves BB, and its container and everything outside its home volume will be deleted. Its home volume <code className="font-mono break-all text-foreground">{homeVolume}</code> is kept.
-            </>
-          )
-        : "Its machine leaves BB, and its disk and everything on it will be deleted. Copy out anything you want to keep first.";
+      : neverReady
+        ? "Its machine leaves BB, and its disk and everything on it will be deleted."
+        : homeVolume
+          ? deleteHome
+            ? (
+                <>
+                  Its machine leaves BB, and its container and its home volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{homeVolume}</code> will be deleted.
+                </>
+              )
+            : (
+                <>
+                  Its machine leaves BB, and its container and everything outside its home volume will be deleted. Its home volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{homeVolume}</code> is kept.
+                </>
+              )
+          : homeUnknown
+            ? "Its machine leaves BB, and its container and everything outside any home volume will be deleted. Any home volume is kept."
+            : "Its machine leaves BB, and its disk and everything on it will be deleted. Copy out anything you want to keep first.";
   return (
     <BoxDialog
       open={open}
@@ -118,6 +142,7 @@ export function RemoveMachineDialog({ box, onClose, onRemove }: { box: BoxView |
       }
     >
       {shown?.releaseHeldForKept ? <p>Its last removal stopped before deleting anything: {PRODUCT} could not copy a snapshot you kept. Remove again tries the copy again. Remove and delete what you kept deletes those snapshots with it.</p> : null}
+      {!neverReady && shown?.releaseDeletesHome ? <p>Its last removal asked to delete its home volume and is still pending. Removing again with the box unticked keeps the home volume instead.</p> : null}
       {homeVolume ? (
         <div className="flex items-start gap-2.5">
           <input

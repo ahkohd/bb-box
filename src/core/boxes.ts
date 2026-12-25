@@ -979,6 +979,9 @@ export function usersMachineWarning(box: Pick<BoxRecord, "guest">, backend?: Pic
   if (home.is === "volume") {
     return `It is one of the user's machines. Releasing it keeps its home volume ${home.name} and deletes everything outside it, and box_release refuses it: ${ONLY_THE_USER_RELEASES}.`;
   }
+  if (home.is === "unknown" && backend?.homeVolume) {
+    return `It is one of the user's machines. Releasing it keeps any home volume and deletes everything outside it, and box_release refuses it: ${ONLY_THE_USER_RELEASES}.`;
+  }
   return USERS_MACHINE_WARNING;
 }
 
@@ -987,7 +990,9 @@ export function usersMachineRefusal(box: Pick<BoxRecord, "name" | "guest">, back
   const words =
     home.is === "volume"
       ? `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it keeps its home volume ${home.name} and deletes everything outside it, so box_release does not release it: ${ONLY_THE_USER_RELEASES}, from the Boxes page.`
-      : `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it deletes it and its disk, so box_release does not release it: ${ONLY_THE_USER_RELEASES}, from the Boxes page.`;
+      : home.is === "unknown" && backend?.homeVolume
+        ? `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it keeps any home volume and deletes everything outside it, so box_release does not release it: ${ONLY_THE_USER_RELEASES}, from the Boxes page.`
+        : `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it deletes it and its disk, so box_release does not release it: ${ONLY_THE_USER_RELEASES}, from the Boxes page.`;
   return new BoxError("not_owner", words, words);
 }
 
@@ -1003,6 +1008,12 @@ function fromUsersMachinesWords(box: Pick<BoxRecord, "guest">, backend?: Pick<Ba
     return [
       usersMachineWarning(box, backend),
       `It is also released when this thread is archived or deleted, keeping its home volume.`,
+    ];
+  }
+  if (home.is === "unknown" && backend?.homeVolume) {
+    return [
+      usersMachineWarning(box, backend),
+      `It is also released when this thread is archived or deleted, keeping any home volume.`,
     ];
   }
   return [
@@ -3934,7 +3945,12 @@ export class Boxes {
       const active = this.#releasingHome.get(box.id);
       if (active && active !== wanted) {
         const subject = isUsersMachine(current) ? `Machine ${current.name}` : `Box ${current.name}`;
-        throw new BoxError("not_ready", `${subject} is already being removed with its home volume ${active === "delete" ? "deleted" : "kept"}.`);
+        const fact = `${subject} is already being removed with its home volume ${active === "delete" ? "deleted" : "kept"}.`;
+        const next =
+          active === "delete"
+            ? "Wait for that removal to finish before taking another action."
+            : "Wait for that removal to finish, then remove the kept volume on its host if you do not need it.";
+        throw new BoxError("not_ready", `${fact} ${next}`, fact);
       }
       if (!stillDue(current, check)) return current;
       const changed: BoxRecord = {
@@ -3953,7 +3969,12 @@ export class Boxes {
       if (now && now.threadId !== box.threadId) throw changedHands(box, now);
       if (box.state === "releasing" && homeAtRelease(box) !== wantedOf(box)) {
         const subject = isUsersMachine(box) ? `Machine ${box.name}` : `Box ${box.name}`;
-        throw new BoxError("released", `${subject} was already removed with its home volume ${homeAtRelease(box) === "delete" ? "deleted" : "kept"}.`);
+        const kept = homeAtRelease(box) === "keep";
+        const fact = `${subject} was already removed with its home volume ${kept ? "kept" : "deleted"}.`;
+        const next = kept
+          ? "Remove the kept volume on its host if you do not need it."
+          : "Refresh the list, or restore the home from a backup if you need it.";
+        throw new BoxError("released", `${fact} ${next}`, fact);
       }
       return null;
     }

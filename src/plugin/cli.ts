@@ -10,7 +10,7 @@ import { EVERYONE, NONE_SERVES_THREAD } from "../core/reserved.ts";
 import { kindsSetWords } from "../core/backend-kinds.ts";
 import { namedOnlyKindLine, onlyWhenNamedWords } from "../core/only-when-named.ts";
 import { BY_COMMAND } from "../core/box-log.ts";
-import { homeVolumeState, type DoctorReport, type HomeVolumeState } from "../backends/types.ts";
+import { homeVolumeState, type Backend, type DoctorReport, type HomeVolumeState } from "../backends/types.ts";
 import { backendSecretFields, withoutSecretVersions, type ImageBake, type Problem } from "../core/document.ts";
 import { LIVE_CHECKS_VARIABLE, type ReplyDrops } from "./live-checks.ts";
 import { PRESETS } from "../core/sizes.ts";
@@ -38,16 +38,34 @@ const threadOption = {
   thread: { type: "string", description: "The thread whose boxes to use. Defaults to the thread this runs in." },
 } as const;
 const jsonOption = { json: { type: "boolean", description: "Print JSON." } } as const;
-function removeMachineHomeOutcome(home: HomeVolumeState, deleteHome: boolean): { readonly json: "kept" | "deleted" | "none"; readonly note: string } {
-  if (home.is === "none") return { json: "none", note: deleteHome ? " It had no home volume." : "" };
-  if (home.is === "volume") {
-    return deleteHome
-      ? { json: "deleted", note: ` Its home volume ${home.name} was deleted.` }
-      : { json: "kept", note: ` Its home volume ${home.name} was kept.` };
+function removeMachineHomeOutcome(
+  before: HomeVolumeState,
+  after: HomeVolumeState,
+  deleteHome: boolean,
+): { readonly json: "kept" | "deleted" | "none" | "unknown"; readonly note: string } {
+  if (after.is === "volume") return { json: "kept", note: ` Its home volume ${after.name} was kept.` };
+  if (after.is === "unknown") {
+    return {
+      json: "unknown",
+      note:
+        before.is === "volume"
+          ? ` ${PRODUCT} could not check whether its home volume ${before.name} was kept or deleted.`
+          : ` ${PRODUCT} could not check what happened to its home volume.`,
+    };
   }
-  return deleteHome
-    ? { json: "deleted", note: " Any home volume was deleted." }
-    : { json: "kept", note: " Any home volume was kept." };
+  if (before.is === "volume") return { json: "deleted", note: ` Its home volume ${before.name} was deleted.` };
+  if (before.is === "none") return { json: "none", note: deleteHome ? " It had no home volume." : "" };
+  return { json: "unknown", note: ` ${PRODUCT} could not check whether it had a home volume.` };
+}
+
+async function readHomeVolumeNow(box: BoxRecord, backend: Backend | null): Promise<HomeVolumeState> {
+  if (backend?.homeVolumeNow) {
+    const resolved = await backend.homeVolumeNow(box.guest, box.id);
+    if (typeof resolved === "string" && resolved) return { is: "volume", name: resolved };
+    if (resolved === null) return { is: "none" };
+    return { is: "unknown" };
+  }
+  return homeVolumeState(box.guest, backend);
 }
 
 const deleteHomeOption = { "delete-home": { type: "boolean", description: "Delete the machine's home volume too, where its backend keeps one. Without it, the volume is kept." } } as const;
@@ -477,20 +495,15 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const idle = options.force ? await app.threadsOn(box) : await app.checkInUse(box, "Releasing");
               if (options["delete-kept"]) await app.snapshots.unkeepForRelease(box, BY_COMMAND);
               const deleteHome = options["delete-home"] === true;
-              const backend = app.backends.get(box.backend);
-              let home = homeVolumeState(box.guest, backend);
-              if (box.guest && backend?.homeVolumeNow) {
-                const resolved = await backend.homeVolumeNow(box.guest);
-                if (typeof resolved === "string" && resolved) home = { is: "volume", name: resolved };
-                else if (resolved === null) home = { is: "none" };
-                else if (home.is === "none") home = { is: "unknown" };
-              }
-              const outcome = removeMachineHomeOutcome(home, deleteHome);
+              const backend = app.backends.get(box.backend) ?? null;
+              const before = await readHomeVolumeNow(box, backend);
               const left = await boxes.release(OPERATOR, box.id, "removed with bb box machines remove", BY_COMMAND, { deleteHome, byId: true });
               if (left) {
                 const why = `Machine ${left.name} is still being removed: ${(left.error ?? "the backend has not finished").replace(/\.$/, "")}. The sweep keeps trying.`;
                 return options.json ? { exitCode: 1, stdout: `${JSON.stringify({ ok: false, code: "release_pending", error: why })}\n` } : { exitCode: 1, stderr: `${why}\n` };
               }
+              const after = backend?.homeVolumeNow ? await readHomeVolumeNow(box, backend) : before;
+              const outcome = removeMachineHomeOutcome(before, after, deleteHome);
               if (options.json) return json({ ok: true, machine: { id: box.id, name: box.name }, home: outcome.json });
               return out(`Removed machine ${box.name}.${outcome.note}${idleWords(idle, false)}`);
             }),

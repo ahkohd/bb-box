@@ -830,7 +830,7 @@ export interface Backend {
   ): readonly MappedPresetSize[] | null;
   guestDetails?(guest: Guest, signal?: AbortSignal): Promise<(Pick<Guest, "facts" | "endsAt" | "endsWhy"> & { readonly endedReason?: string }) | null>;
   homeVolume?(guest: Guest): string | null | undefined;
-  homeVolumeNow?(guest: Guest, signal?: AbortSignal): Promise<string | null | undefined>;
+  homeVolumeNow?(guest: Guest | null, boxId?: string, signal?: AbortSignal): Promise<string | null | undefined>;
   unavailableReason?(): string | null;
 
   /**

@@ -58,7 +58,7 @@ Do not install an older BB Box while a rebuild is unfinished. One without this f
 Removing a machine that has a home volume keeps the volume by default, in the panel and on the command line.
 
 - In BB Box's panel, the remove dialog names the kept home volume and offers a separate checkbox, off by default, to delete the home volume with the machine.
-- `bb box machines remove <machine>` keeps the machine's home volume and names it in the answer. Add `--delete-home` to delete it with the machine. With `--json` the answer has `"home": "kept"`, `"home": "deleted"` or `"home": "none"` (when the machine has no home volume). With `--delete-home` on a machine that has no home volume, it removes the machine and says there was none. A refusal exits 1 with a code, as above.
+- `bb box machines remove <machine>` keeps the machine's home volume and names it in the answer. Add `--delete-home` to delete it with the machine. With `--json` the answer has `"home": "kept"`, `"home": "deleted"`, `"home": "none"` (when the machine has no home volume) or `"home": "unknown"` (when BB Box could not check the volume after removal). The value reports what happened on the host, including when removing a machine that never finished starting. With `--delete-home` on a machine that has no home volume, it removes the machine and says there was none. A refusal exits 1 with a code, as above.
 
 A machine you transferred to a thread stays yours. Its home volume is kept when that thread ends, and when you release the machine there, and the panel's release dialog and transfer text say so. The machine's container is deleted, so everything outside the volumes is lost. To delete such a volume, use `docker volume rm` as below.
 

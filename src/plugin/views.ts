@@ -110,6 +110,8 @@ export interface BoxView {
   readonly reach?: ReachView | null;
   readonly forkedFrom?: { readonly name: string; readonly snapshot: string; readonly takenAt: number } | null;
   readonly homeVolume?: string | null;
+  readonly homeVolumeUnknown?: boolean;
+  readonly releaseDeletesHome?: boolean;
   readonly usersMachine?: boolean;
 }
 
@@ -209,6 +211,8 @@ export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlV
     reach: told.reach,
     forkedFrom: box.fork ? { name: box.fork.source.name, snapshot: box.fork.snapshot.name, takenAt: box.fork.snapshot.takenAt } : null,
     ...(home.is === "volume" ? { homeVolume: home.name } : home.is === "none" ? { homeVolume: null } : {}),
+    ...(home.is === "unknown" && backend?.homeVolume ? { homeVolumeUnknown: true } : {}),
+    ...(box.state === "releasing" && box.deleteHome === true ? { releaseDeletesHome: true } : {}),
     ...(box.usersMachine ? { usersMachine: true } : {}),
   };
 }
@@ -1147,6 +1151,9 @@ function keptMachineEndsWords(box: Pick<BoxRecord, "name" | "threadId" | "guest"
   if (home.is === "volume") {
     return `Its home volume ${home.name} is kept on release, while everything outside it is deleted. It is released when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
   }
+  if (home.is === "unknown" && backend?.homeVolume) {
+    return `Any home volume is kept on release, while everything outside it is deleted. It is released when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
+  }
   return `It is released, disk and all, when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
 }
 
@@ -1160,6 +1167,9 @@ function transferEndsWords(answer: TransferAnswer, reader: TransferReader, backe
   const home = homeVolumeState(box.guest, backend);
   if (home.is === "volume") {
     return `It is one of the user's machines, and is released when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}. Its home volume ${home.name} is kept on release, while everything outside it is deleted.`;
+  }
+  if (home.is === "unknown" && backend?.homeVolume) {
+    return `It is one of the user's machines, and is released when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}. Any home volume is kept on release, while everything outside it is deleted.`;
   }
   return `It is one of the user's machines, and is released, disk and all, when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}.`;
 }

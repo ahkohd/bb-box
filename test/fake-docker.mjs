@@ -1006,13 +1006,15 @@ switch (command) {
         for (const name of wanted) console.log(known[name].Name);
       } else console.log(JSON.stringify(wanted.map((name) => ({ Name: known[name].Name, Labels: known[name].Labels })), null, 2));
     } else if (sub === "ls") {
+      if (host.failVolumeList) fail("Volume list failed");
       const filters = [];
       let format = null;
       for (let i = 0; i < more.length; i++) {
         if (more[i] === "--filter") filters.push(more[++i]);
         else if (more[i] === "--format") format = more[++i];
       }
-      if (format && format !== "{{.Name}}") fail(`fake docker: volume ls format ${format} is not {{.Name}}`, 2);
+      const labelFormat = format ? /^\{\{\.Name\}\}\t\{\{\.Label "([^"]+)"\}\}$/.exec(format) : null;
+      if (format && format !== "{{.Name}}" && !labelFormat) fail(`fake docker: volume ls format ${format} is not {{.Name}}`, 2);
       for (const [name, volume] of Object.entries(volumes())) {
         const labels = volume.Labels ?? {};
         const matches = filters.every((filter) => {
@@ -1023,7 +1025,7 @@ switch (command) {
           return parts.length ? labels[key] === parts.join("=") : key in labels;
         });
         if (!matches) continue;
-        console.log(name);
+        console.log(labelFormat ? `${name}\t${labels[labelFormat[1]] ?? ""}` : name);
       }
     } else if (sub === "rm") {
       if (more.includes(host.failVolumeRemove)) fail("Volume removal failed");

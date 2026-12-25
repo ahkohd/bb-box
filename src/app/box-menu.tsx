@@ -317,10 +317,12 @@ export function BoxMenu({
               : box.usersMachine && box.homeVolume
                 ? (
                     <>
-                      Its container and everything outside its home volume will be deleted. Its home volume <code className="font-mono break-all text-foreground">{box.homeVolume}</code> is kept.
+                      Its container and everything outside its home volume will be deleted. Its home volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{box.homeVolume}</code> is kept.
                     </>
                   )
-                : "Its disk and everything on it will be deleted. Copy out anything you want to keep first."
+                : box.usersMachine && box.homeVolumeUnknown
+                  ? "Its container and everything outside any home volume will be deleted. Any home volume is kept."
+                  : "Its disk and everything on it will be deleted. Copy out anything you want to keep first."
           }
           busy={releasing.busy}
           refused={releasing.refused}

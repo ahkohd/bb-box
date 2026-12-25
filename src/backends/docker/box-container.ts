@@ -102,6 +102,16 @@ export function homeVolumesArgs(installId: string): readonly string[] {
   return ["volume", "ls", "--filter", "dangling=true", "--filter", `label=${LABELS.install}=${installId}`, "--filter", `label=${HOME_LABEL}=true`, "--format", "{{.Name}}"];
 }
 
+export function labelledHomeVolumesArgs(installId: string): readonly string[] {
+  return [
+    "volume", "ls",
+    "--filter", `label=${LABELS.install}=${installId}`,
+    "--filter", `label=${HOME_LABEL}=true`,
+    "--filter", `label=${LABELS.box}`,
+    "--format", `{{.Name}}\t{{.Label "${LABELS.box}"}}`,
+  ];
+}
+
 export function boxVolumeName(containerName: string): string {
   return `${containerName}-docker`;
 }

@@ -1781,7 +1781,7 @@ test("an anonymous VOLUME at /home/box is never reported as a kept home volume o
   const { homeVolume: _dropped, ...legacyGuest } = box.guest!;
   await state.boxes.update(box, () => ({ guest: { ...legacyGuest, data: { ...legacyGuest.data, home: "volume" } } }));
   assert.equal(backend.homeVolume((await state.boxes.find(box.id))!.guest!), undefined);
-  assert.equal(await backend.homeVolumeNow((await state.boxes.find(box.id))!.guest!, signal()), null);
+  assert.equal(await backend.homeVolumeNow((await state.boxes.find(box.id))!.guest!, box.id, signal()), null);
 
   await state.boxes.sweep();
   const afterSweep = (await state.boxes.find(box.id))!;
@@ -1873,10 +1873,55 @@ test("an unchecked retry during an in-progress sweep keeps the home volume, and 
 
   await assert.rejects(
     state.boxes.release(OPERATOR, second.id, "removed again", BY_COMMAND, { deleteHome: false }),
-    (error: unknown) => error instanceof BoxError && error.code === "not_ready",
+    (error: unknown) =>
+      error instanceof BoxError &&
+      error.code === "not_ready" &&
+      error.message.includes("Wait for that removal to finish") &&
+      typeof error.agentMessage === "string" &&
+      !error.agentMessage.includes("Wait"),
   );
   resumeStorage();
   await sweepSecond;
   backend.releaseStorage = originalReleaseStorage;
   assert.ok(!homes(fake).includes(secondVolume), "in-flight deletion finished");
+});
+
+test("held runs no volume command without home mounts, uses one labelled volume ls otherwise, and survives a failed volume ls", async () => {
+  const fake = fakeDockerHost();
+  const offState = worldOn(fake, { "home-volume": false });
+  await machine(offState);
+  await machine(offState);
+  const offBackend = offState.backend as unknown as DockerBackend;
+  const beforeOff = fake.calls().length;
+  const offHeld = await offBackend.held(signal());
+  const offVolumeCalls = fake.calls().slice(beforeOff).filter((call) => call[0] === "volume");
+  assert.equal(offHeld.length, 2);
+  assert.deepEqual(offVolumeCalls, []);
+  for (const each of offHeld) assert.equal(each.homeVolume, null);
+
+  const onFake = fakeDockerHost();
+  const onState = worldOn(onFake, { "home-volume": true });
+  const first = await machine(onState);
+  const second = await machine(onState);
+  const onBackend = onState.backend as unknown as DockerBackend;
+  const beforeOn = onFake.calls().length;
+  const onHeld = await onBackend.held(signal());
+  const onVolumeCalls = onFake.calls().slice(beforeOn).filter((call) => call[0] === "volume");
+  assert.equal(onHeld.length, 2);
+  assert.equal(onVolumeCalls.length, 1);
+  assert.equal(onVolumeCalls[0]?.[1], "ls");
+  assert.deepEqual(
+    onHeld.map((each) => each.homeVolume).sort(),
+    [homeVolumeName(first.id), homeVolumeName(second.id)].sort(),
+  );
+
+  onFake.set({ failVolumeList: true });
+  const failedHeld = await onBackend.held(signal());
+  assert.equal(failedHeld.length, 2);
+  for (const each of failedHeld) assert.equal(each.homeVolume, undefined);
+  const { homeVolume: _dropped, ...unknownGuest } = first.guest!;
+  await onState.boxes.update(first, () => ({ guest: unknownGuest }));
+  await onState.boxes.sweep();
+  assert.equal((await onState.boxes.find(first.id))?.guest?.homeVolume, undefined);
+  assert.equal((await onState.boxes.find(second.id))?.guest?.homeVolume, homeVolumeName(second.id));
 });

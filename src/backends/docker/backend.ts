@@ -89,7 +89,7 @@ import { sizesCheck } from "../fit.ts";
 import { endpointOf } from "../../host/relay.ts";
 import { ATTACH_PING, forwarderReason, isLocalhost, readAfterHalfClose } from "./attach.ts";
 import { DockerCli, LABELS, NO_SUCH, abortable, sshReuse, type ContainerInfo, type DockerInfo, type DockerResult } from "./cli.ts";
-import { BOX_START, boxVolumeName, containerName, createArgs, dockerVolumeCreateArgs, dockerVolumesOfArgs, HOME_FOLDER, HOME_LABEL, homeVolumeCreateArgs, homeVolumeName, homeVolumesArgs, hostnameOf, isParkedName, parkedName, REBUILD_ATTEMPT_LABEL, REBUILD_FROM_LABEL, VOLUME_OF, type BoxContainerSettings, type FirstStart } from "./box-container.ts";
+import { BOX_START, boxVolumeName, containerName, createArgs, dockerVolumeCreateArgs, dockerVolumesOfArgs, HOME_FOLDER, HOME_LABEL, homeVolumeCreateArgs, homeVolumeName, homeVolumesArgs, hostnameOf, isParkedName, labelledHomeVolumesArgs, parkedName, REBUILD_ATTEMPT_LABEL, REBUILD_FROM_LABEL, VOLUME_OF, type BoxContainerSettings, type FirstStart } from "./box-container.ts";
 import { containerLxcfsProbeArgs, lxcfsFromContainerProbe, lxcfsFromProbe, lxcfsProbeArgs, type LxcfsOnHost } from "./lxcfs.ts";
 import { allotCpus, cpusBothAllow, cpusToPinTo, daemonCpusFromRefusal, formatCpuList, hostCpusFromProbe, movesOntoFreeCpus, resizeCpus, type CpuList } from "./cpus.ts";
 import { builtByBbBox, IMAGE_FORMAT, imageFacts, NO_SUCH_IMAGE } from "./own-image.ts";
@@ -2515,17 +2515,35 @@ export class DockerBackend implements Backend {
     return guest.homeVolume;
   }
 
-  async homeVolumeNow(guest: Guest, signal?: AbortSignal): Promise<string | null | undefined> {
-    let boxId = this.#boxOf(guest);
-    if (!boxId) {
+  async homeVolumeNow(guest: Guest | null, boxId?: string, signal?: AbortSignal): Promise<string | null | undefined> {
+    let id = boxId ?? (guest ? this.#boxOf(guest) : null);
+    if (!id && guest) {
       const found = await this.#owned(guest.ref, null, signal, true).catch(() => null);
-      boxId = found?.labels[LABELS.box] ?? null;
+      id = found?.labels[LABELS.box] ?? null;
     }
-    if (!boxId) return undefined;
-    const volume = homeVolumeName(boxId);
+    if (!id) return undefined;
+    const volume = homeVolumeName(id);
     const labels = await this.#dockerVolumeLabels(volume, signal).catch(() => undefined);
     if (labels === undefined) return undefined;
-    return labels && this.#isOwnHome(boxId, labels) ? volume : null;
+    return labels && this.#isOwnHome(id, labels) ? volume : null;
+  }
+
+  async #labelledHomeVolumes(signal?: AbortSignal): Promise<Map<string, string> | null> {
+    try {
+      const listed = await this.#cli.ok([...labelledHomeVolumesArgs(this.#context.installId)], { timeoutMs: 30_000, signal });
+      const found = new Map<string, string>();
+      for (const line of listed.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const [volumeName, boxLabel = ""] = trimmed.split("\t");
+        if (volumeName) found.set(volumeName, boxLabel);
+      }
+      return found;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      this.#context.logError("listing Docker home volumes", error);
+      return null;
+    }
   }
 
   /** This install's containers, from their labels. */
@@ -2537,26 +2555,34 @@ export class DockerBackend implements Backend {
     this.#info = info;
     this.#shareOf(info);
     const parked = new Map(containers.filter((container) => isParkedName(container.name)).map((container) => [container.name, container]));
+    const kept = containers.filter((container) =>
+      !container.labels[LABELS.imageBox] && !container.labels[LABELS.sandboxProbe] && !container.labels[LABELS.doctorProbe] &&
+      !isParkedName(container.name) && !this.#rebuilding.has(container.name) &&
+      !(container.labels[REBUILD_FROM_LABEL] &&
+        container.labels[REBUILD_FROM_LABEL] === parked.get(parkedName(container.name))?.id)
+    );
+    const ownedHomes = kept.some((container) => container.homeVolume) ? await this.#labelledHomeVolumes(signal) : null;
     return Promise.all(
-      // An image box (049) is no box's: its build removes it.
-      containers.filter((container) =>
-        !container.labels[LABELS.imageBox] && !container.labels[LABELS.sandboxProbe] && !container.labels[LABELS.doctorProbe] &&
-        !isParkedName(container.name) && !this.#rebuilding.has(container.name) &&
-        !(container.labels[REBUILD_FROM_LABEL] &&
-          container.labels[REBUILD_FROM_LABEL] === parked.get(parkedName(container.name))?.id)
-      ).map(async (container) => {
+      kept.map(async (container) => {
         const owner = ownerOf(container.labels);
         const relabelled = owner ? await this.#relabelled(container) : undefined;
         const card = container.labels[LABELS.gpu] ? (container.labels[LABELS.gpuCard] ?? null) : null;
         const part = container.labels[LABELS.gpu] ? await this.#partOf(container) : null;
-        const ownedHome = await this.#ownedHomeVolume(container, owner?.boxId ?? null, signal);
+        const id = owner?.boxId ?? container.labels[LABELS.box] ?? null;
+        const ownedHome: string | null | undefined = !container.homeVolume
+          ? null
+          : ownedHomes === null
+            ? undefined
+            : id && container.homeVolume === homeVolumeName(id) && ownedHomes.get(container.homeVolume) === id
+              ? container.homeVolume
+              : null;
         return {
           ref: container.name,
           host: info.name || this.#host,
           address: this.#address(container),
           size: sizeOf(container),
-          homeVolume: ownedHome,
-          data: dataOf(container, card, part?.part ?? "none", ownedHome),
+          ...(ownedHome !== undefined ? { homeVolume: ownedHome } : {}),
+          data: dataOf(container, card, part?.part ?? "none", ownedHome ?? null),
           ...(card && part ? { claim: claimOf(card, part.part, part.generation) } : {}),
           owner: owner && relabelled ? { ...owner, threadId: relabelled.threadId, name: relabelled.name, usersMachine: relabelled.usersMachine === true } : owner,
           power: powerOf(container.status),
