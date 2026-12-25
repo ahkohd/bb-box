@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { DockerBackend } from "../src/backends/docker/backend.ts";
 import { createArgs, homeVolumeName, type BoxContainerSettings } from "../src/backends/docker/box-container.ts";
 import { parseDockerPart } from "../src/backends/docker/config.ts";
+import { IMAGE_CONTENTS_FORMAT } from "../src/backends/docker/own-image.ts";
 import { HOME_VOLUME_REFUSAL } from "../src/backends/docker/snapshots.ts";
 import type { AcquireHooks, BoxIdentity, FieldValue, ReleaseHooks } from "../src/backends/types.ts";
 import { BoxError, COLLECT_AFTER_MS, OPERATOR, SPARES, identity, type BoxRecord, type BoxesDeps } from "../src/core/boxes.ts";
@@ -255,18 +256,50 @@ test("a machine passed on by a thread, or transferred back and removed, keeps it
   assert.deepEqual(homes(fake), [homeVolumeName(passedOn.id), homeVolumeName(back.id)].sort());
 });
 
-test("a transferred machine whose record was lost keeps its home volume when the sweep releases its container, and a thread's own box does not", async () => {
+async function losesRelabel(state: World, change: () => Promise<BoxRecord>): Promise<BoxRecord> {
+  const relabel = state.backend.relabel;
+  state.backend.relabel = async () => { throw new Error("the Docker host did not answer"); };
+  try {
+    return await change();
+  } finally {
+    state.backend.relabel = relabel;
+  }
+}
+
+async function threadBoxMadeAMachineWithoutARelabel(state: World): Promise<BoxRecord> {
+  const box = await readyBox(state);
+  return losesRelabel(state, async () => (await state.boxes.transfer(THREAD, box.id, OPERATOR, BY_COMMAND)).box);
+}
+
+test("a container whose box record was lost loses no home volume when the sweep releases it, whatever its labels say of its owner", async () => {
   const fake = fakeDockerHost();
   const state = worldOn(fake);
-  const transferred = await transferredMachine(state);
-  const own = await readyBox(state);
-  await state.forgetBox(transferred);
-  await state.forgetBox(own);
+  const boxes = [await transferredMachine(state), await threadBoxMadeAMachineWithoutARelabel(state), await readyBox(state)];
+  for (const box of boxes) await state.forgetBox(box);
 
   await sweepEndedThreads(state);
 
   assert.deepEqual(fake.containers(), []);
-  assert.deepEqual(homes(fake), [homeVolumeName(transferred.id)]);
+  assert.deepEqual(homes(fake), boxes.map((box) => homeVolumeName(box.id)).sort());
+});
+
+test("a box restored from its container after its record was lost keeps its home volume when its thread ends, unless the user asks to delete it", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const kept = await threadBoxMadeAMachineWithoutARelabel(state);
+  const keptOnceEnrolled = await threadBoxMadeAMachineWithoutARelabel(state);
+  const dropped = await threadBoxMadeAMachineWithoutARelabel(state);
+  for (const box of [kept, keptOnceEnrolled, dropped]) await state.forgetBox(box);
+  await state.boxes.sweep();
+  assert.equal(typeof (await state.boxes.find(kept.id))?.restoredAt, "number");
+  await state.boxes.update((await state.boxes.find(keptOnceEnrolled.id))!, () => ({ restoredAt: null }));
+  assert.deepEqual([(await state.boxes.find(kept.id))?.threadId, (await state.boxes.find(kept.id))?.usersMachine], [THREAD, false], "the labels name the thread that made it");
+
+  await state.boxes.release(THREAD, dropped.id, "released", BY_COMMAND, { deleteHome: true });
+  await sweepEndedThreads(state);
+
+  assert.deepEqual(fake.containers(), []);
+  assert.deepEqual(homes(fake), [homeVolumeName(kept.id), homeVolumeName(keptOnceEnrolled.id)].sort());
 });
 
 test("the sweep that releases a container its box no longer uses keeps the home volume made for the box", async () => {
@@ -1461,6 +1494,97 @@ test("a refresh of an image under a name of its own labels the new build with th
   const built = await backend.images.build!(current!, "/plugin/setup", { bbUrl: null, log: () => {}, signal: signal() });
   await backend.images.replace(built, current!, signal());
   assert.deepEqual((await backend.images.list(signal())).builds.map((build) => [build.ref, build.builtElsewhere]), [[CUSTOM, undefined]]);
+});
+
+const STANDARD = "bbbox/linux:1";
+
+function builtByTheScript(fake: FakeDockerHost, image: string, builtAs: string): void {
+  labelImage(fake, image, STANDARD, { "bbbox.built-as": builtAs });
+  const contents = execFileSync(fake.binary, ["image", "inspect", "--format", `{{.Size}} {{json .Config.Labels}}\n${IMAGE_CONTENTS_FORMAT}`, image], { encoding: "utf8" }).trim().split("\n")[1]!;
+  labelImage(fake, image, image, { "bbbox.built-as": builtAs, "bbbox.built-contents": createHash("sha256").update(contents).digest("hex") });
+}
+
+function customBuiltFrom(fake: FakeDockerHost, image: string, standard: string): void {
+  labelImage(fake, image, standard, { ...labelsOf(fake, standard), "com.example.tools": "added" });
+}
+
+function labelsOf(fake: FakeDockerHost, image: string): Record<string, string> {
+  return (JSON.parse(readFileSync(join(fake.root, "images.json"), "utf8")) as Record<string, Record<string, string>>)[image]!;
+}
+
+function refreshingBackend(fake: FakeDockerHost, during: () => void = () => {}) {
+  return new DockerBackend(dockerConfig({ ...ONLY_LINUX, "linux-image": CUSTOM }), testContext(), {
+    binary: fake.binary,
+    readyTimeoutMs: 2_000,
+    script: async (_script, args) => {
+      builtByTheScript(fake, args[args.indexOf("--tag") + 1]!, args[args.indexOf("--built-as") + 1]!);
+      during();
+      return 0;
+    },
+  });
+}
+
+async function refreshLinux(backend: DockerBackend) {
+  const [current] = (await backend.images.list(signal())).builds;
+  const built = await backend.images.build!(current!, "/plugin/setup", { bbUrl: null, log: () => {}, signal: signal() });
+  return backend.images.replace(built, current!, signal());
+}
+
+test("a standard image under another name from docker tag is refreshed and judged as BB Box's, also once its first name is gone, and one built on it is not", async () => {
+  const fake = fakeDockerHost();
+  builtByTheScript(fake, STANDARD, STANDARD);
+  execFileSync(fake.binary, ["image", "tag", STANDARD, CUSTOM]);
+  const backend = refreshingBackend(fake);
+  const listed = async () => (await backend.images.list(signal())).builds.map((build) => [build.ref, build.builtElsewhere]);
+  assert.deepEqual(await listed(), [[CUSTOM, undefined]]);
+  const check = (await backend.doctor(signal())).checks.find((each) => each.id === `image.${CUSTOM}`)!;
+  assert.doesNotMatch(check.detail, /did not build/);
+
+  customBuiltFrom(fake, CUSTOM, STANDARD);
+  assert.deepEqual(await listed(), [[CUSTOM, true]]);
+
+  execFileSync(fake.binary, ["image", "tag", STANDARD, CUSTOM]);
+  execFileSync(fake.binary, ["image", "rm", STANDARD]);
+  assert.deepEqual(await listed(), [[CUSTOM, undefined]]);
+});
+
+test("a refresh of a renamed standard image moves that name alone, and leaves the first name on the old build", async () => {
+  const fake = fakeDockerHost();
+  builtByTheScript(fake, STANDARD, STANDARD);
+  execFileSync(fake.binary, ["image", "tag", STANDARD, CUSTOM]);
+
+  await refreshLinux(refreshingBackend(fake));
+
+  assert.equal(labelsOf(fake, CUSTOM)["bbbox.built-as"], CUSTOM);
+  assert.equal(labelsOf(fake, STANDARD)["bbbox.built-as"], STANDARD);
+});
+
+test("a refresh removes no image when Docker does not say what names the old build has", async () => {
+  const fake = fakeDockerHost({ failTagRead: true });
+  builtByTheScript(fake, STANDARD, STANDARD);
+  execFileSync(fake.binary, ["image", "tag", STANDARD, CUSTOM]);
+
+  await refreshLinux(refreshingBackend(fake));
+
+  assert.equal(labelsOf(fake, STANDARD)["bbbox.built-as"], STANDARD);
+});
+
+test("an image built on BB Box's own build and given that build's name is custom", async () => {
+  const fake = fakeDockerHost();
+  builtByTheScript(fake, CUSTOM, CUSTOM);
+  customBuiltFrom(fake, CUSTOM, CUSTOM);
+  assert.deepEqual((await refreshingBackend(fake).images.list(signal())).builds.map((build) => [build.ref, build.builtElsewhere]), [[CUSTOM, true]]);
+});
+
+test("a refresh leaves a custom image that took the name while the new build ran", async () => {
+  const fake = fakeDockerHost();
+  builtByTheScript(fake, STANDARD, STANDARD);
+  execFileSync(fake.binary, ["image", "tag", STANDARD, CUSTOM]);
+  const backend = refreshingBackend(fake, () => customBuiltFrom(fake, CUSTOM, STANDARD));
+
+  await assert.rejects(refreshLinux(backend), /example\.com\/worker:1 on .* was replaced during its refresh by one BB Box did not build, so BB Box left it/);
+
+  assert.equal(labelsOf(fake, CUSTOM)["com.example.tools"], "added");
 });
 
 test("the doctor judges an image BB Box built by its age, and one it did not build only by the labels every image keeps", async () => {

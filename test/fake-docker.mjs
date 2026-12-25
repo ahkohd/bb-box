@@ -795,6 +795,10 @@ function container(command, rest) {
     }
     case "commit": {
       if (host.failSnapshotCommit) fail("Snapshot commit failed");
+      if (host.prunesDuringCommits) {
+        write("host.json", { ...host, prunesDuringCommits: host.prunesDuringCommits - 1 });
+        fail("Error response from daemon: failed to export layer: CreateDiff: failed to commit: rename /var/lib/containerd/io.containerd.content.v1.content/ingest/0a1b/data /var/lib/containerd/io.containerd.content.v1.content/blobs/sha256/2c3d: no such file or directory");
+      }
       // The image of a container: its image's labels, the container's, then each --change LABEL.
       const [ref, tag] = rest.filter((arg, i) => !arg.startsWith("--") && rest[i - 1] !== "--change");
       const found = find(ref) ?? fail(`Error response from daemon: No such container: ${ref}`);
@@ -1081,13 +1085,18 @@ switch (command) {
         break;
       }
       const image = more.at(-1);
+      if (host.failTagRead && more.includes("{{json .RepoTags}}")) fail("Error response from daemon: the Docker host is busy");
       const [name] = named(image);
       const labels = name ? images[name] : dangling[image];
       if (!labels) fail(`Error response from daemon: No such image: ${image}`);
       const id = name ? idOf(name) : image;
       const format = more[more.indexOf("--format") + 1];
+      if (format.includes("{{.Id}}") && format.includes("{{with .")) fail("template parsing error: template: :1:1: map has no entry for key, as .Id reads the raw JSON, which leaves out unset fields");
       const size = (name ? read("image-sizes.json", {})[name] : undefined) ?? 6_500_000_000;
-      console.log(format === "{{.Id}}" ? id : format === "{{.Size}} {{json .Config.Labels}}" ? `${size} ${JSON.stringify(labels)}` : JSON.stringify(labels));
+      const afterItsBuild = ["bbbox.image-record", "bbbox.built-as", "bbbox.built-contents"];
+      const contents = () => JSON.stringify([layersOf(id).map((layer) => layer.id), read("image-env.json", {})[name] ?? [], Object.entries(labels).filter(([key]) => !afterItsBuild.includes(key)).sort()]);
+      const tags = Object.keys(images).filter((tag) => idOf(tag) === id);
+      console.log(format === "{{.Id}}" ? id : format === "{{json .RepoTags}}" ? JSON.stringify(tags) : /^(\{\{\.ID\}\} )?\{\{\.Size\}\} \{\{json \.Config\.Labels\}\}\n/.test(format) ? `${format.startsWith("{{.ID}} ") ? `${id} ` : ""}${size} ${JSON.stringify(labels)}\n${contents()}` : JSON.stringify(labels));
     } else if (sub === "history") {
       if (host.failImageHistory) fail("Error response from daemon: the image store could not read the image's history");
       const [name] = named(more.at(-1));

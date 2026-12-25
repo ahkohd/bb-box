@@ -14,8 +14,9 @@
 import { spawn } from "node:child_process";
 import { timedSpawn } from "../transports/spawns.ts";
 import { noteDockerImageBuild } from "../backends/docker/building.ts";
-import { LABELS } from "../backends/docker/cli.ts";
+import { LABELS, type DockerResult } from "../backends/docker/cli.ts";
 import { IMAGE_VERSION } from "../backends/docker/config.ts";
+import { builtByBbBox, imageFacts, NO_SUCH_IMAGE } from "../backends/docker/own-image.ts";
 import { IMAGE_CONTRACT, recordFromJson } from "../backends/images.ts";
 import { PRODUCT } from "../brand.ts";
 
@@ -69,7 +70,7 @@ export interface DockerImagesDeps {
    * Whether the machine lacks `image`, or has it from another layout, or,
    * with `app` not null, with another build of BB's app than `app`.
    */
-  stale(hostId: string, image: string, app: string | null): Promise<boolean>;
+  stale(dockerHost: string, image: string, app: string | null): Promise<boolean>;
   /** BB's URL that boxes enrol from, for the images to have BB's app, or null for none. */
   appUrl?(): string | null;
   /** The digest of BB's app on the server at `url`, or null when it gives none. */
@@ -93,6 +94,15 @@ export interface DockerImagesDeps {
 export function outdated(labels: Readonly<Record<string, unknown>>, app: string | null): boolean {
   const record = recordFromJson(labels[LABELS.imageRecord]);
   return !record || record.contract < IMAGE_CONTRACT || (app !== null && record.bbApp !== app);
+}
+
+export function needsBuild(image: string, inspected: Pick<DockerResult, "exitCode" | "stdout" | "stdoutTruncated" | "stderr">, app: string | null): boolean {
+  if (inspected.exitCode !== 0 && NO_SUCH_IMAGE.test(inspected.stderr)) return true;
+  const { labels, contents, readable } = imageFacts(inspected.stdout.trim());
+  if (inspected.exitCode !== 0 || !readable || inspected.stdoutTruncated) {
+    throw new Error(`${PRODUCT} could not read the image ${image}, so it did not build over it: ${inspected.stderr.trim() || "docker image inspect gave no labels"}`);
+  }
+  return builtByBbBox(image, labels, contents) && outdated(labels, app);
 }
 
 /** The digest of BB's app on the server at `url`, from the header build.sh reads, or null when it gives none. */
@@ -192,17 +202,18 @@ export class DockerImages {
       const unknown = images.filter((image) => !BUILT_IMAGES[image]);
       const url = this.#deps.appUrl?.() ?? null;
       const app = url ? await this.#appDigest(url) : null;
+      const known = images.filter((image) => BUILT_IMAGES[image]);
+      const host = known.length ? await this.#deps.host(hostId) : null;
       const stale: string[] = [];
-      for (const image of images.filter((each) => BUILT_IMAGES[each])) if (await this.#deps.stale(hostId, image, app)) stale.push(image);
+      if (host) for (const image of known) if (await this.#deps.stale(host, image, app)) stale.push(image);
       const targets = [...new Set(stale.map((image) => BUILT_IMAGES[image]!))];
-      if (!targets.length) {
+      if (!host || !targets.length) {
         return set({ state: "built", detail: unknown.length ? `${PRODUCT} does not build ${unknown.join(", ")}; load it on the machine.` : null, endedAt: now() });
       }
       noteDockerImageBuild(hostId, imageRefs(this.#deps.images(hostId), targets), true);
       if (!this.#deps.script) {
         return set({ state: "failed", targets, detail: `This install of ${PRODUCT} has no setup/docker/build.sh to build the images with.`, endedAt: now() });
       }
-      const host = await this.#deps.host(hostId);
       set({ state: "building", targets, detail: `Building ${targets.join(" and ")}` });
       this.#deps.log?.(`Building ${targets.join(" and ")} on BB machine ${hostId}.`);
       const tail: string[] = [];

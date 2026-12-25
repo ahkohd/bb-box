@@ -1079,7 +1079,7 @@ export interface Backend {
   leasedAddressNow?(guest: Guest, signal?: AbortSignal): Promise<LeasedAddressNow>;
   addressesGivenByProvider?(guest: Guest, signal?: AbortSignal): Promise<readonly string[]>;
   boxHasNoGuest?(boxId: string, lastKnown: Guest, signal?: AbortSignal): Promise<boolean>;
-  startForForkCheck?(guest: Guest, signal: AbortSignal, timing?: (step: string, ms: number) => void): Promise<void>;
+  startForForkCheck?(guest: Guest, signal: AbortSignal, timing?: (step: string, ms: number) => void): Promise<Started | void>;
   forkCheckCommand?(guest: Guest, signal?: AbortSignal): Promise<CommandTransport>;
   disarmFork?(guest: Guest, signal?: AbortSignal): Promise<void>;
   boxAddresses?(): readonly string[];

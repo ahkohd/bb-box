@@ -1046,15 +1046,19 @@ export function configText(state: ConfigState): string {
   else lines.push("Backends, in the order they are tried:");
   for (const backend of document.backends) {
     const status = state.backends.find((candidate) => candidate.id === backend.id);
+    const driver = state.drivers.find((candidate) => candidate.type === backend.type);
     const words = { active: "ready", off: "off", misconfigured: "needs setting up" }[status?.state ?? "misconfigured"];
     const offers = status?.kinds.length ? `, offers ${status.kinds.join(", ")}` : "";
     const boxes = status?.boxes ? `, ${status.boxes} ${status.boxes === 1 ? "box" : "boxes"}` : "";
+    const knownField = (key: string) => driver === undefined || driver.fields.some((field) => field.key === key);
+    const knownHostField = (key: string) => driver === undefined || driver.hostFields.some((field) => field.key === key);
+    const shownField = (known: boolean, value: unknown) => (known ? fieldValue(value) : typeof value === "object" && value !== null && "set" in value ? ((value as { set: boolean }).set ? "set" : "not set") : "kept (not used)");
     lines.push(`- ${backend.id} (${status?.label ?? backend.type}): ${backend.enabled ? "on" : "off"}, ${words}${offers}${boxes}.`);
-    for (const [key, value] of Object.entries(backend.fields)) lines.push(`    ${key}: ${fieldValue(value)}`);
+    for (const [key, value] of Object.entries(backend.fields)) lines.push(`    ${key}: ${shownField(knownField(key), value)}`);
     const warm = Object.entries(backend.warm ?? {});
     if (warm.length) lines.push(`    warm: ${warm.map(([kind, count]) => `${count} ${kind}`).join(", ")}`);
     for (const host of backend.hosts ?? []) {
-      lines.push(`    host ${host.name}: ${host.enabled ? "on" : "off"}${Object.entries(host.fields).map(([key, value]) => `, ${key} ${fieldValue(value)}`).join("")}`);
+      lines.push(`    host ${host.name}: ${host.enabled ? "on" : "off"}${Object.entries(host.fields).map(([key, value]) => `, ${key} ${shownField(knownHostField(key), value)}`).join("")}`);
     }
   }
   lines.push("");
@@ -1080,7 +1084,10 @@ export function configText(state: ConfigState): string {
   lines.push(
     `Boxes per thread: ${general.boxesPerThread || "no limit"}. Enrol boxes as BB machines: ${general.enrol ? "yes" : "no"}. Default kind: ${general.defaultKind}. Linux desktops as video: ${general.video ? "yes" : "no"}.`,
   );
-  if (state.problems.length) lines.push("", "Problems:", problemsText(state.problems));
+  const errors = state.problems.filter((problem) => !problem.warning);
+  const warnings = state.problems.filter((problem) => problem.warning);
+  if (errors.length) lines.push("", "Problems:", problemsText(errors));
+  if (warnings.length) lines.push("", "Warnings:", problemsText(warnings));
   if (state.migrated) {
     lines.push(
       "",

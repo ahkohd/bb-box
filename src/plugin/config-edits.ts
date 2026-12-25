@@ -16,6 +16,7 @@ export interface Change {
 export interface Edited {
   readonly document: ConfigDocument;
   readonly changes: readonly Change[];
+  readonly clearedUnknown?: Readonly<Record<string, readonly string[]>>;
 }
 
 export interface FieldEdits {
@@ -243,12 +244,21 @@ function editedFields(
   owner: string,
   path: string,
   secretsAllowed: boolean,
-): { fields: Record<string, FieldValue | SecretState>; changes: Change[] } {
+): { fields: Record<string, FieldValue | SecretState>; changes: Change[]; clearedUnknown: string[] } {
   const next: Record<string, FieldValue | SecretState> = { ...current };
   const changes: Change[] = [];
+  const clearedUnknown: string[] = [];
   const effective = (field: FieldView) => (next[field.key] === undefined ? field.default : next[field.key]);
   const note = (key: string, words: string) => changes.push({ path: `${path}.${key}`, words });
   for (const key of edits.unset ?? []) {
+    const known = fields.find((candidate) => candidate.key === key);
+    if (!known && Object.hasOwn(next, key)) {
+      const before = next[key];
+      note(key, isSecretState(before) ? "cleared" : "removed");
+      delete next[key];
+      clearedUnknown.push(key);
+      continue;
+    }
     const field = fieldNamed(fields, key, owner, "an --unset");
     if (isSecretField(field)) throw invalid(`${field.label} (${key}) is a secret: clear it with --clear-secret ${key}.`);
     if (next[key] === undefined) continue;
@@ -300,7 +310,7 @@ function editedFields(
     next[key] = { set: false };
     note(key, "cleared");
   }
-  return { fields: next, changes };
+  return { fields: next, changes, clearedUnknown };
 }
 
 export function backendIdOf(type: string, id: string | undefined): string {
@@ -393,7 +403,11 @@ export function setBackend(document: ConfigDocument, drivers: readonly DriverSha
   const projects = projectsChange(backend, edit.projects, path);
   const kinds = kindsChange(withProjects(withoutEmpty({ ...rest, ...(label ? { label } : {}), enabled, fields: fields.fields, warm: warm.warm }, "warm"), projects.projects), asked.kinds, path);
   const named = onlyWhenNamedChange(kinds.backend, edit.onlyWhenNamed, path);
-  return { document: withBackend(document, named.backend), changes: [...changes, ...fields.changes, ...warm.changes, ...projects.changes, ...kinds.changes, ...named.changes] };
+  return {
+    document: withBackend(document, named.backend),
+    changes: [...changes, ...fields.changes, ...warm.changes, ...projects.changes, ...kinds.changes, ...named.changes],
+    ...(fields.clearedUnknown.length ? { clearedUnknown: { [backend.id]: fields.clearedUnknown } } : {}),
+  };
 }
 
 export function removeBackend(document: ConfigDocument, ref: string): Edited {

@@ -616,8 +616,12 @@ function noProjectImage(box: Pick<BoxRecord, "name" | "image">): BoxError {
   return new BoxError("failed", `Box ${box.name}'s project image ${box.image?.name} is no longer available.`);
 }
 
-function homeAtRelease(box: Pick<BoxRecord, "threadId" | "usersMachine" | "deleteHome" | "keepHome">): "keep" | "delete" {
-  return (isUsersMachine(box) || box.keepHome === true) && box.deleteHome !== true ? "keep" : "delete";
+function wasRestoredFromItsGuest(box: Pick<BoxRecord, "restoredAt">): boolean {
+  return box.restoredAt !== undefined;
+}
+
+function homeAtRelease(box: Pick<BoxRecord, "threadId" | "usersMachine" | "deleteHome" | "keepHome" | "restoredAt">): "keep" | "delete" {
+  return (isUsersMachine(box) || box.keepHome === true || wasRestoredFromItsGuest(box)) && box.deleteHome !== true ? "keep" : "delete";
 }
 
 /** Whether boxes of `threadId` belong to a thread, as opposed to the spares or your machines. */
@@ -1430,10 +1434,10 @@ export type ForkAdmission = Pick<ForkRequest, "threadId" | "name" | "backend" | 
 interface SourceAddresses {
   readonly sourceAddresses: readonly string[];
   readonly freedSourceAddresses: readonly string[];
-  readonly sourceGone: boolean;
+  readonly sourceLetThemGo: boolean;
 }
 
-const NO_SOURCE_ADDRESSES: SourceAddresses = { sourceAddresses: [], freedSourceAddresses: [], sourceGone: false };
+const NO_SOURCE_ADDRESSES: SourceAddresses = { sourceAddresses: [], freedSourceAddresses: [], sourceLetThemGo: false };
 
 function distinctAddresses(addresses: readonly (string | null)[]): string[] {
   return [...new Set(addresses.filter((address): address is string => !!address))];
@@ -3483,9 +3487,9 @@ export class Boxes {
     await backend.armFork(made, "network", signal);
     await hooks.starting();
     const booting = this.#now();
-    let started: Started | void = undefined;
-    if (backend.startForForkCheck) await backend.startForForkCheck(made, signal, hooks.timing);
-    else started = await backend.start(made, signal, hooks.timing, undefined, FORK_START_WAIT_MS, hooks.waiting);
+    const started = backend.startForForkCheck
+      ? await backend.startForForkCheck(made, signal, hooks.timing)
+      : await backend.start(made, signal, hooks.timing, undefined, FORK_START_WAIT_MS, hooks.waiting);
     timings.start = this.#now() - booting;
     const running = startedGuest(made, started);
     await this.#chain(fork.source.id, async () => {
@@ -3568,7 +3572,7 @@ export class Boxes {
         sourceBox: fork.source.id,
         sourceName: fork.source.name,
         ...source,
-        givenByProvider: source.sourceGone && source.freedSourceAddresses.length ? await this.#addressesGivenToFork(box, guest, backend, signal) : [],
+        givenByProvider: source.sourceLetThemGo && source.freedSourceAddresses.length ? await this.#addressesGivenToFork(box, guest, backend, signal) : [],
         ownAddress: byEndpoint ? null : guest.address,
         boxAddresses: backend.boxAddresses?.() ?? [],
         held: fork.snapshot.identity,
@@ -3615,10 +3619,10 @@ export class Boxes {
   async #sourceAddresses(box: BoxRecord, backend: Backend, signal: AbortSignal): Promise<SourceAddresses> {
     const fork = box.fork!;
     const asked = fork.source.address ?? null;
-    if (!backend.leasedAddressNow) return { sourceAddresses: asked ? [asked] : [], freedSourceAddresses: [], sourceGone: false };
+    if (!backend.leasedAddressNow) return { sourceAddresses: asked ? [asked] : [], freedSourceAddresses: [], sourceLetThemGo: false };
     const source = await this.#read(fork.source.threadId, fork.source.id);
     const recorded = distinctAddresses([asked, source?.guest?.address ?? null]);
-    if (!source?.guest) return { sourceAddresses: [], freedSourceAddresses: recorded, sourceGone: recorded.length > 0 && (await this.#lostSourceHasNoGuest(box, backend, signal)) };
+    if (!source?.guest) return { sourceAddresses: [], freedSourceAddresses: recorded, sourceLetThemGo: recorded.length > 0 && (await this.#lostSourceHasNoGuest(box, backend, signal)) };
     let now: LeasedAddressNow;
     try {
       now = await backend.leasedAddressNow(source.guest, signal);
@@ -3626,8 +3630,14 @@ export class Boxes {
       signal.throwIfAborted();
       throw new BoxError("failed", `${PRODUCT} did not hand fork ${box.name} over: it could not read the address ${fork.source.name} holds now, so it cannot tell that the fork does not take it: ${sentenceOf(describeError(error, "Reading it"))}`);
     }
-    if (now.power === "stopped" || now.power === "gone") return { sourceAddresses: [], freedSourceAddresses: recorded, sourceGone: now.power === "gone" };
-    return { sourceAddresses: distinctAddresses([now.leased, ...recorded]), freedSourceAddresses: [], sourceGone: false };
+    if (now.power === "stopped" || now.power === "gone") return { sourceAddresses: [], freedSourceAddresses: recorded, sourceLetThemGo: now.power === "gone" };
+    if (now.power === "running" && now.leased && backend.addressesGivenByProvider) {
+      const address = now.leased;
+      if (source.guest.address && source.guest.address !== address) await this.update(source, (current) => (current.guest?.ref === source.guest!.ref ? { guest: { ...current.guest, address } } : {}));
+      const former = distinctAddresses([...recorded, fork.snapshot.livesOn.address]).filter((each) => each !== address);
+      return { sourceAddresses: [address], freedSourceAddresses: former, sourceLetThemGo: true };
+    }
+    return { sourceAddresses: distinctAddresses([now.leased, ...recorded]), freedSourceAddresses: [], sourceLetThemGo: false };
   }
 
   async #acquire(initial: BoxRecord, signal: AbortSignal): Promise<void> {
@@ -5996,6 +6006,7 @@ export class Boxes {
     for (const backend of this.#deps.backends.active()) {
       signal?.throwIfAborted();
       let held: HeldGuest[];
+      const addressesBefore = backend.addressesGivenByProvider ? new Map((await this.all()).map((box) => [box.id, box.guest?.address])) : null;
       try {
         held = await backend.held(signal);
       } catch (error) {
@@ -6023,6 +6034,7 @@ export class Boxes {
             }
             if (record.userspaceUpdate?.state === "updating" && !this.#work.has(record.id)) await this.#markUpdateCutShort(record);
             const settled = this.#work.has(record.id) ? record : ((await this.#observeIdle(record, signal, guest.power).catch((error) => this.#sweepReadFailed(error))) ?? record);
+            if (addressesBefore && !this.#work.has(record.id)) await this.#recordAddressFound(settled, guest, addressesBefore.get(settled.id));
             if (settled.resize?.state === "resizing" && !cutShortOf(settled)?.resize && !this.#work.has(record.id)) await this.#resizeCutShort(backend, settled, guest.size, signal, OUTSIDE_CHAIN);
             if ((settled.userspaceUpdate?.state === "updating" || settled.userspaceUpdate?.state === "unknown") && !this.#work.has(record.id)) await this.#userspaceUpdateCutShort(settled, signal, POWER_READ);
             // A ready box whose guest still has what its start lowered, as when bb-box restarted while it started (#888).
@@ -6096,6 +6108,12 @@ export class Boxes {
       await backend.maintain?.(signal, recordedGuests).catch((error) => this.#deps.logError(`maintain ${backend.id}`, error));
     }
     return { released, leftovers, adopted, kept, ending: waiting, resumed, guarded, collected };
+  }
+
+  async #recordAddressFound(box: BoxRecord, found: HeldGuest, beforeListing: string | null | undefined): Promise<void> {
+    const address = found.address;
+    if (!address || found.power !== "running" || box.state !== "ready" || box.guest?.address === address || box.guest?.address !== beforeListing) return;
+    await this.update(box, (current) => (current.state === "ready" && current.guest?.ref === found.ref && current.guest.address === box.guest?.address ? { guest: { ...current.guest, address } } : {}));
   }
 
   async #collectDead(listed: ReadonlyMap<string, ListedGuests>, signal?: AbortSignal): Promise<number> {
@@ -6238,7 +6256,7 @@ export class Boxes {
     });
   }
 
-  async #releaseLeftover(backend: Backend, guest: HeldGuest, reason: string, signal?: AbortSignal, ended = false, home = guest.owner ? homeAtRelease(guest.owner) : "delete"): Promise<boolean> {
+  async #releaseLeftover(backend: Backend, guest: HeldGuest, reason: string, signal?: AbortSignal, ended = false, home: "keep" | "delete" = guest.owner ? "keep" : "delete"): Promise<boolean> {
     const named = `guest ${guest.ref}${guest.owner ? ` of box ${guest.owner.boxId}` : ""}`;
     const copying = ended ? ((await this.#deps.holdKeptOn?.(backend.id, guest.ref, guest.owner?.boxId ?? null)) ?? null) : null;
     const keep = copying ?? this.#deps.keepsGuest?.(backend.id, guest.ref, ended) ?? null;
