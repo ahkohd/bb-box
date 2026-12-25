@@ -301,7 +301,7 @@ async function save(configuration: Configuration, request: Save, signal?: AbortS
     const built = earlier ? { document: base, changes: [] } : request.build(base, state);
     const tested = request.backend?.(built.document) ?? null;
     if (options.check) {
-      const checked = await configuration.check(built.document, tested ?? undefined, signal);
+      const checked = await configuration.check(built.document, tested ?? undefined, signal, { clearUnknown: built.clearedUnknown });
       const errors = checked.problems.filter((problem) => !problem.warning);
       const warnings = checked.problems.filter((problem) => problem.warning);
       const outcome: Outcome = { saved: false, checked: true, revision: state.revision, operation: null, changes: built.changes, problems: unnamedProblems(checked.problems), doctor: tested && checked.doctor ? { backend: tested, report: checked.doctor } : null };

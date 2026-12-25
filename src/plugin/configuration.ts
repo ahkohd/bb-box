@@ -482,10 +482,15 @@ export class Configuration {
    * Problems with a draft, saving nothing. With `test`, a backend's ID, also
    * runs that backend's doctor against the draft (029).
    */
-  async check(input: unknown, test?: string, signal?: AbortSignal, options: { readonly read?: boolean } = {}): Promise<CheckResult> {
+  async check(
+    input: unknown,
+    test?: string,
+    signal?: AbortSignal,
+    options: { readonly read?: boolean; readonly clearUnknown?: Readonly<Record<string, readonly string[]>> } = {},
+  ): Promise<CheckResult> {
     const { drivers } = this.#deps;
     const draft = readDraft(input, drivers, this.#document, this.#secrets);
-    const secrets = withSecretChanges(this.#secrets, draft.secrets, draft.document);
+    const secrets = withoutClearedUnknown(withSecretChanges(this.#secrets, draft.secrets, draft.document), options.clearUnknown, draft.document, drivers);
     const problems = [...draft.problems, ...checkDocument(draft.document, secrets, drivers, await this.inUse(this.#removedBy(draft.document)))];
     if (options.read) return { problems, doctor: null, read: draft.problems.some((problem) => !problem.warning) ? null : draftRead(draft.document, draft.secrets, drivers, this.#secrets) };
     if (test === undefined) return { problems, doctor: null };

@@ -1,5 +1,6 @@
 import { GENERAL_SECRETS, contentKey } from "../core/box-files.ts";
-import type { BackendConfig, ConfigDocument, ImageConfig } from "../core/document.ts";
+import { BACKEND_KNOWN_KEYS, HOST_KNOWN_KEYS, type BackendConfig, type ConfigDocument, type ImageConfig } from "../core/document.ts";
+import { ordinal } from "../core/problems.ts";
 import { TAILNET_CLIENT_ID, TAILNET_CLIENT_SECRET } from "../core/tailnet-settings.ts";
 import type { ConfigState, DraftRead, FieldView } from "../plugin/configuration.ts";
 import { PRESET_NAMES, isSecretField } from "./config.ts";
@@ -434,15 +435,69 @@ function changeOf(state: ConfigState, path: Path, edit: Edit, edits: ReadonlyMap
   }
 }
 
+function unknownRemovals(state: ConfigState, read: DraftRead): Map<string, string[]> {
+  const removed = new Map<string, string[]>();
+  const add = (place: string, label: string) => removed.set(place, [...(removed.get(place) ?? []), label]);
+  const backendKnown = new Set<string>(BACKEND_KNOWN_KEYS);
+  const hostKnown = new Set<string>(HOST_KNOWN_KEYS);
+  for (const before of state.document.backends) {
+    if (!state.drivers.some((driver) => driver.type === before.type)) continue;
+    const after = read.document.backends.find((candidate) => candidate.id === before.id);
+    if (!after || after.type !== before.type) continue;
+    const place = backendName(state, before.id, new Map());
+    const { fields, hostFields } = driverFields(state, before.type);
+    const live = state.backends.find((candidate) => candidate.id === before.id);
+    const secretKeys = new Set(live?.unknownSecretFields ?? []);
+    const knownFields = new Set(fields.map((field) => field.key));
+    const knownHostFields = new Set(hostFields.map((field) => field.key));
+    const beforeKeys = Object.keys(before);
+    beforeKeys.forEach((key, index) => {
+      if (!backendKnown.has(key) && !Object.hasOwn(after, key)) {
+        add(place, `The ${ordinal(index + 1)} key in backends.${before.id}`);
+      }
+    });
+    const beforeFieldKeys = Object.keys(before.fields);
+    beforeFieldKeys.forEach((key, index) => {
+      if (!knownFields.has(key) && !secretKeys.has(key) && !Object.hasOwn(after.fields, key)) {
+        add(place, `The ${ordinal(index + 1)} key in backends.${before.id}.fields`);
+      }
+    });
+    (before.hosts ?? []).forEach((beforeHost, hostIndex) => {
+      const afterHost = (after.hosts ?? []).find((candidate) => candidate.name === beforeHost.name);
+      if (!afterHost) return;
+      const hostKeys = Object.keys(beforeHost);
+      hostKeys.forEach((key, index) => {
+        if (!hostKnown.has(key) && !Object.hasOwn(afterHost, key)) {
+          add(place, `The ${ordinal(index + 1)} key in backends.${before.id}.hosts.${hostIndex}`);
+        }
+      });
+      const hostFieldKeys = Object.keys(beforeHost.fields);
+      hostFieldKeys.forEach((key, index) => {
+        if (!knownHostFields.has(key) && !Object.hasOwn(afterHost.fields, key)) {
+          add(place, `The ${ordinal(index + 1)} key in backends.${before.id}.hosts.${hostIndex}.fields`);
+        }
+      });
+    });
+  }
+  return removed;
+}
+
 export function importChangeText(state: ConfigState, read: DraftRead, file: unknown, values = true): string {
   const plan = importPlan(state, read, file);
   const edits = new Map<Path, Edit>(plan.values.map(([path, value]) => [path, { value, base: { kind: "gone" } }]));
   const groups = importChanges(state, edits);
-  if (!groups.length) return "It would change nothing.";
+  const removals = unknownRemovals(state, read);
+  if (!groups.length && !removals.size) return "It would change nothing.";
   const lines = [values ? "It would change:" : "It would change these, whose values are not shown while the file has problems:"];
-  for (const group of groups) {
-    lines.push(`  ${group.place}`);
-    for (const change of group.changes) lines.push(values ? `    ${change.label}: ${change.before} → ${change.after}` : `    ${change.label}`);
+  const places = new Set([...groups.map((group) => group.place), ...removals.keys()]);
+  for (const place of places) {
+    lines.push(`  ${place}`);
+    for (const change of groups.find((group) => group.place === place)?.changes ?? []) {
+      lines.push(values ? `    ${change.label}: ${change.before} → ${change.after}` : `    ${change.label}`);
+    }
+    for (const label of removals.get(place) ?? []) {
+      lines.push(values ? `    ${label}: Removed` : `    ${label}`);
+    }
   }
   return lines.join("\n");
 }

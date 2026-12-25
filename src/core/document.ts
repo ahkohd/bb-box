@@ -544,8 +544,8 @@ function readMonitor(input: unknown, problem: ProblemAt): MonitorSettings | null
   return Object.keys(monitor).length ? (monitor as MonitorSettings) : null;
 }
 
-const BACKEND_KNOWN_KEYS = ["id", "type", "label", "enabled", "fields", "warm", "projects", "kinds", "onlyWhenNamed", "hosts"] as const;
-const HOST_KNOWN_KEYS = ["name", "enabled", "fields"] as const;
+export const BACKEND_KNOWN_KEYS = ["id", "type", "label", "enabled", "fields", "warm", "projects", "kinds", "onlyWhenNamed", "hosts"] as const;
+export const HOST_KNOWN_KEYS = ["name", "enabled", "fields"] as const;
 
 function sameJson(a: unknown, b: unknown): boolean {
   if (a === b) return true;
