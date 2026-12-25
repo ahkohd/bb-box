@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { PluginCliError, cliCommand, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import { GPU_PARTS, type DoctorReport, type GpuPart } from "../backends/types.ts";
-import { withoutSecretVersions, type BackendConfig, type ConfigDocument, type Problem } from "../core/document.ts";
+import { backendSecretFields, withoutSecretVersions, type BackendConfig, type ConfigDocument, type Problem } from "../core/document.ts";
 import { digestOf } from "../core/saves.ts";
 import { PRESETS, type Preset } from "../core/sizes.ts";
 import type { ConfigState, Configuration, DriverView, FieldView } from "./configuration.ts";
@@ -296,7 +296,7 @@ async function save(configuration: Configuration, request: Save, signal?: AbortS
   const operation = options.check ? null : (options.operation ?? `cli-${randomUUID()}`);
   for (let attempt = 1; attempt <= MOST_TRIES; attempt += 1) {
     const state = await configuration.state();
-    const base = withoutSecretVersions(state.document);
+    const base = withoutSecretVersions(state.document, backendSecretFields(state));
     const earlier = operation ? state.receipts.find((receipt) => receipt.operation === operation) : undefined;
     const built = earlier ? { document: base, changes: [] } : request.build(base, state);
     const tested = request.backend?.(built.document) ?? null;
@@ -322,7 +322,7 @@ async function save(configuration: Configuration, request: Save, signal?: AbortS
     }
     const result = await configuration.apply(built.document, options.revision ?? state.revision, { id: operation!, submission: { command: request.command, request: request.submission } }, built.clearedUnknown);
     if (result.ok) {
-      const saved = withoutSecretVersions(result.state.document);
+      const saved = withoutSecretVersions(result.state.document, backendSecretFields(result.state));
       const id = request.backend?.(saved) ?? null;
       const on = id !== null && saved.backends.some((backend) => backend.id === id && backend.enabled);
       const doctor = on && !options["no-doctor"] && !result.replayed ? await backendDoctor(configuration, configuration.exported(), id, signal) : null;
@@ -466,7 +466,7 @@ export function configCommands(configuration: Configuration, projects: () => Pro
       options: jsonOption,
       async run({ positionals, options }) {
         const state = await configuration.state();
-        const document = withoutSecretVersions(state.document);
+        const document = withoutSecretVersions(state.document, backendSecretFields(state));
         const backend = document.backends.find((candidate) => candidate.id === positionals.backend) ?? null;
         const driver = driverView(state, backend?.type ?? positionals.backend);
         if (options.json) return json({ type: driver.type, backend: backend?.id ?? null, fields: driver.fields.map((field) => ({ ...field, value: backend?.fields[field.key] })), kinds: { offers: driver.offerable, value: backend?.kinds ?? [] }, hostFields: driver.hostFields, hosts: backend?.hosts ?? [] });
@@ -540,7 +540,7 @@ export function configCommands(configuration: Configuration, projects: () => Pro
       run: async ({ positionals, options }, ctx) => {
         if (!options.yes && !options.check) {
           const state = await configuration.state();
-          const backend = findBackend(withoutSecretVersions(state.document), positionals.backend);
+          const backend = findBackend(withoutSecretVersions(state.document, backendSecretFields(state)), positionals.backend);
           const boxes = state.backends.find((candidate) => candidate.id === backend.id)?.boxes ?? 0;
           return {
             exitCode: 1,
@@ -668,7 +668,8 @@ export function configCommands(configuration: Configuration, projects: () => Pro
       summary: "List the general and Monitor options: each one's value now, its default, and what it does.",
       options: jsonOption,
       async run({ options }) {
-        const document = withoutSecretVersions((await configuration.state()).document);
+        const state = await configuration.state();
+        const document = withoutSecretVersions(state.document, backendSecretFields(state));
         const rows = optionsOf(document).map((option) => ({ name: option.name, value: optionCurrent(document, option) ?? null, default: option.default, help: option.help }));
         if (options.json) return json(rows);
         return out(rows.map((row) => `${row.name} = ${row.value === null ? `${JSON.stringify(row.default)} (the default)` : JSON.stringify(row.value)}: ${row.help}`).join("\n"));
@@ -680,7 +681,8 @@ export function configCommands(configuration: Configuration, projects: () => Pro
       options: jsonOption,
       async run({ positionals, options }) {
         const option = optionNamed(positionals.option);
-        const value = optionCurrent(withoutSecretVersions((await configuration.state()).document), option);
+        const state = await configuration.state();
+        const value = optionCurrent(withoutSecretVersions(state.document, backendSecretFields(state)), option);
         if (options.json) return json({ name: option.name, value: value ?? null, default: option.default, help: option.help });
         return out(`${option.name} = ${value === undefined ? `${JSON.stringify(option.default)} (the default)` : JSON.stringify(value)}: ${option.help}`);
       },

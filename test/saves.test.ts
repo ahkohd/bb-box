@@ -8,7 +8,7 @@ import { DRIVERS } from "../src/backends/index.ts";
 import { dockerDriver } from "../src/backends/docker/index.ts";
 import type { BackendDriver } from "../src/backends/types.ts";
 import { draftFields } from "../src/app/config.ts";
-import { withoutSecretVersions, type ConfigDocument, type SecretState } from "../src/core/document.ts";
+import { backendSecretFields, withoutSecretVersions, type ConfigDocument, type SecretState } from "../src/core/document.ts";
 import { INSTALL_ID_KEY } from "../src/core/install.ts";
 import { DOCUMENT_KEY, SECRETS_KEY } from "../src/core/move.ts";
 import { RECEIPTS_KEPT_AT_LEAST, RECEIPTS_KEPT_MS, SAVED_KEY, keptReceipts, type SavedRecord, type StoredReceipt } from "../src/core/saves.ts";
@@ -260,7 +260,7 @@ test("a file's content and the tailnet's credentials carry versions too, and an 
   const general = saved.state.document.general;
   assert.deepEqual(general.files, [{ path: ".config/tool/a.json", content: { set: true, version: saved.state.revision } }]);
   assert.deepEqual(general.tailnet?.clientSecret, { set: true, version: saved.state.revision });
-  const bare = withoutSecretVersions(saved.state.document);
+  const bare = withoutSecretVersions(saved.state.document, backendSecretFields(saved.state));
   assert.deepEqual(bare.general.files, [{ path: ".config/tool/a.json", content: { set: true } }]);
   assert.deepEqual(bare.general.tailnet?.clientId, { set: true });
   assert.ok(!JSON.stringify(saved).includes("made-up-secret"));

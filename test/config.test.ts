@@ -1201,6 +1201,58 @@ test("a kept unknown key cannot match an inherited prototype property", () => {
   assert.equal(read.problems[0]!.warning, undefined);
 });
 
+test("new or changed unknown keys block saves even on an off backend with no boxes, while incomplete setup and unchanged keys still save", () => {
+  const stored: ConfigDocument = {
+    schema: 1,
+    revision: 1,
+    backends: [
+      {
+        id: "tart",
+        type: "tart",
+        enabled: false,
+        "future-backend-key": true,
+        fields: { "future-flag": true },
+        hosts: [{ name: "mac1", enabled: true, "future-host-key": true, fields: { address: "192.0.2.20", "future-host-field": 1 } }],
+      } as unknown as ConfigDocument["backends"][number],
+    ],
+    kinds: {},
+    general: {},
+  };
+  const noneInUse = { backends: new Map(), hosts: new Map() };
+
+  const changedField = structuredClone(stored) as unknown as { backends: { fields: Record<string, unknown> }[] };
+  changedField.backends[0]!.fields["future-flag"] = false;
+  const fieldRead = readDraft(changedField, DRIVERS, stored, {});
+  assert.equal(blocking(fieldRead.problems, fieldRead.document, noneInUse, DRIVERS).length, 1);
+
+  const typoField = structuredClone(stored) as unknown as { backends: { fields: Record<string, unknown> }[] };
+  typoField.backends[0]!.fields["mistyped-flag"] = true;
+  const typoRead = readDraft(typoField, DRIVERS, stored, {});
+  assert.equal(blocking(typoRead.problems, typoRead.document, noneInUse, DRIVERS).length, 1);
+
+  const changedBackendKey = structuredClone(stored) as unknown as { backends: Record<string, unknown>[] };
+  changedBackendKey.backends[0]!["future-backend-key"] = false;
+  const backendKeyRead = readDraft(changedBackendKey, DRIVERS, stored, {});
+  assert.equal(blocking(backendKeyRead.problems, backendKeyRead.document, noneInUse, DRIVERS).length, 1);
+
+  const changedHostKey = structuredClone(stored) as unknown as { backends: { hosts: Record<string, unknown>[] }[] };
+  changedHostKey.backends[0]!.hosts[0]!["future-host-key"] = false;
+  const hostKeyRead = readDraft(changedHostKey, DRIVERS, stored, {});
+  assert.equal(blocking(hostKeyRead.problems, hostKeyRead.document, noneInUse, DRIVERS).length, 1);
+
+  const changedHostField = structuredClone(stored) as unknown as { backends: { hosts: { fields: Record<string, unknown> }[] }[] };
+  changedHostField.backends[0]!.hosts[0]!.fields["future-host-field"] = 2;
+  const hostFieldRead = readDraft(changedHostField, DRIVERS, stored, {});
+  assert.equal(blocking(hostFieldRead.problems, hostFieldRead.document, noneInUse, DRIVERS).length, 1);
+
+  const kept = readDraft(stored, DRIVERS, stored, {});
+  assert.deepEqual(kept.problems, []);
+  const keptAll = [...kept.problems, ...checkDocument(kept.document, {}, DRIVERS, noneInUse)];
+  assert.ok(keptAll.some((problem) => !problem.warning), "off backend still has incomplete setup problems");
+  assert.ok(keptAll.some((problem) => problem.warning), "off backend still reports kept unknown key warnings");
+  assert.deepEqual(blocking(keptAll, kept.document, noneInUse, DRIVERS), []);
+});
+
 test("the configuration takes several Docker backends, one per host, and still one of any other type (042)", () => {
   const docker = (id: string, host?: string) => ({ id, type: "docker", enabled: true, fields: host === undefined ? {} : { host } });
   const problems = (backends: unknown[]) =>

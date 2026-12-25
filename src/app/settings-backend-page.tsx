@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils";
 import { FieldProblem } from "./field-shell.tsx";
 import { INVALID_BORDER } from "./size-field.ts";
 import type { DoctorCheck, DoctorReport } from "../backends/types.ts";
-import type { BackendConfig } from "../core/document.ts";
+import { backendSecretFields, type BackendConfig } from "../core/document.ts";
 import type { Contract } from "../plugin/contract.ts";
 import type { ConfigState, DriverView, FieldView } from "../plugin/configuration.ts";
 import { ago } from "./box-words.ts";
@@ -315,8 +315,8 @@ function GuideLine({ driver }: { driver: DriverView }) {
   );
 }
 
-function savedJson(config: BackendConfig): string {
-  const fields = Object.fromEntries(Object.entries(config.fields).map(([key, value]) => [key, isSecretState(value) ? { set: value.set } : value]));
+export function savedJson(config: BackendConfig, secretKeys: ReadonlySet<string>): string {
+  const fields = Object.fromEntries(Object.entries(config.fields).map(([key, value]) => [key, secretKeys.has(key) && isSecretState(value) ? { set: value.set } : value]));
   return JSON.stringify({ ...config, fields }, null, 2);
 }
 
@@ -525,8 +525,9 @@ function BackendEditor({ config }: { config: BackendConfig }) {
     return refusedInstant(outcome, instant.note(switchKey.removeBackend(config.id)));
   };
   const copy = () => {
+    const secretKeys = new Set(backendSecretFields(state)[config.id] ?? []);
     void navigator.clipboard
-      ?.writeText(savedJson(config))
+      ?.writeText(savedJson(config, secretKeys))
       .then(() => setCopied(`Copied ${label}'s saved settings as JSON. Secrets are not in it, only whether each is set.`))
       .catch(() => setCopied("The browser did not let BB Box copy."));
   };

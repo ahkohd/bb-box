@@ -4,6 +4,8 @@ import type { ConfigDocument } from "../src/core/document.ts";
 import type { ConfigState } from "../src/plugin/contract.ts";
 import { hashOf, viewFromHash } from "../src/app/settings-route.ts";
 import { backendHealth, kindAvailability, statusItems, statusLine } from "../src/app/settings-status.ts";
+import { savedJson } from "../src/app/settings-backend-page.tsx";
+import { backendSecretFields } from "../src/core/document.ts";
 
 const HOUR = 3_600_000;
 const NOW = 1_800_000_000_000;
@@ -103,6 +105,52 @@ test("a failed check, a backend with a problem and a default kind that is off ar
     problems: [{ path: "backends.a.some-future-field", message: 'Backend a has unknown field "some-future-field". It is kept, not used. A newer version of BB Box may have written it.', warning: true as const }],
   };
   expect(backendHealth(offWithKeptWarning, offWithKeptWarning.document.backends[0]!, NOW)).toMatchObject({ status: "off", words: "Off" });
+
+  const withSecretShaped = {
+    ...state([{ id: "a", checkedAgo: 60_000 }]),
+    drivers: [
+      {
+        type: "fake",
+        label: "Fake",
+        description: "",
+        nature: "virtual" as const,
+        kinds: ["linux"],
+        offerable: ["linux"],
+        warmKinds: [],
+        fields: [{ key: "token", type: "string" as const, secret: true as const, label: "Token", group: "credentials" as const }],
+        hostFields: [],
+        setup: { guide: "", scripts: [] },
+        several: false,
+      },
+    ],
+    backends: [
+      {
+        ...state([{ id: "a", checkedAgo: 60_000 }]).backends[0]!,
+        unknownSecretFields: ["future-secret"],
+      },
+    ],
+    document: {
+      ...state([{ id: "a", checkedAgo: 60_000 }]).document,
+      backends: [
+        {
+          id: "a",
+          type: "fake",
+          enabled: true,
+          fields: {
+            token: { set: true, version: 2 },
+            "future-secret": { set: true, version: 3 },
+            "future-state": { set: true, version: 7 },
+            "future-extra": { set: true, extra: "keep" },
+          } as unknown as ConfigState["document"]["backends"][number]["fields"],
+        },
+      ],
+    },
+  };
+  const copied = JSON.parse(savedJson(withSecretShaped.document.backends[0]!, new Set(backendSecretFields(withSecretShaped).a ?? []))) as { fields: Record<string, unknown> };
+  expect(copied.fields.token).toEqual({ set: true });
+  expect(copied.fields["future-secret"]).toEqual({ set: true });
+  expect(copied.fields["future-state"]).toEqual({ set: true, version: 7 });
+  expect(copied.fields["future-extra"]).toEqual({ set: true, extra: "keep" });
 
   const timedOutRequired = state([{ id: "a", checkedAgo: 60_000, ok: false }]);
   const withSkippedRequired: ConfigState = {

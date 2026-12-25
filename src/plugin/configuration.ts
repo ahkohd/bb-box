@@ -5,7 +5,7 @@
 
 import { SHARED_BY_BACKENDS, layeredStorage, scopedStorage, type Backends } from "../backends/index.ts";
 import { kindInfo } from "../backends/kinds.ts";
-import { type Arch, type BackendDriver, type BackendStorage, type DoctorClock, type MachineSize, type DoctorReport, type FieldDescriptor, type MachineNature, type BoxForm, type GuestOs, type Price, type WarmShortfall } from "../backends/types.ts";
+import { type Arch, type BackendDriver, type BackendStorage, type DoctorClock, type MachineSize, type DoctorReport, type FieldDescriptor, isSecret, type MachineNature, type BoxForm, type GuestOs, type Price, type WarmShortfall } from "../backends/types.ts";
 import type { BoxRecord } from "../core/boxes.ts";
 import type { DevicePlatform } from "../core/device.ts";
 import {
@@ -121,6 +121,7 @@ export interface BackendState {
   readonly hosts?: readonly string[];
   /** What its kinds' snapshots hold and cost, and on a backend that charges, the rate held against the ceiling (070). */
   readonly snapshots?: BackendSnapshotsView | null;
+  readonly unknownSecretFields?: readonly string[];
 }
 
 export interface BackendSnapshotsView {
@@ -442,11 +443,16 @@ export class Configuration {
       })),
       backends: this.#document.backends.map((backend) => {
         const status = statuses.find((candidate) => candidate.id === backend.id);
+        const driver = drivers.find((candidate) => candidate.type === backend.type);
+        const unknownSecretFields = Object.keys(this.#secrets[backend.id] ?? {}).filter((key) => {
+          const descriptor = driver && Object.hasOwn(driver.fields, key) ? driver.fields[key] : undefined;
+          return !(descriptor && isSecret(descriptor));
+        });
         return {
           id: backend.id,
           type: backend.type,
           label: status?.label ?? backend.label ?? backend.type,
-          form: drivers.find((driver) => driver.type === backend.type)?.form ?? null,
+          form: driver?.form ?? null,
           state: status?.state ?? "misconfigured",
           problems: status?.fieldProblems ?? [],
           boxes: inUse.backends.get(backend.id) ?? 0,
@@ -457,6 +463,7 @@ export class Configuration {
           ...(backend.hosts?.length ? { hostEstimates: this.#deps.backends.hostEstimates(backend.id) } : {}),
           hosts: this.#deps.backends.hosts(backend.id),
           ...this.#snapshotsOf(backend.id),
+          ...(unknownSecretFields.length ? { unknownSecretFields } : {}),
         };
       }),
       problems: checkDocument(this.#document, this.#secrets, drivers, inUse),

@@ -4,7 +4,7 @@ import { BoxDialog, DialogButton, useDialogAction } from "./box-dialog.tsx";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
-import { withoutSecretVersions, type Problem } from "../core/document.ts";
+import { backendSecretFields, withoutSecretVersions, type Problem } from "../core/document.ts";
 import type { ConfigState, Contract } from "../plugin/contract.ts";
 import { ago } from "./box-words.ts";
 import { Badge, message } from "./common.tsx";
@@ -390,7 +390,7 @@ function ExportRow() {
     const timer = setTimeout(() => setCopied(null), COPIED_SHOWN_MS);
     return () => clearTimeout(timer);
   }, [copied]);
-  const text = exportedText(withoutSecretVersions(state.document));
+  const text = exportedText(withoutSecretVersions(state.document, backendSecretFields(state)));
   const secrets = secretsToGive(state);
   const download = () => {
     const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));

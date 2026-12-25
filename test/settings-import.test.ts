@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { Backends } from "../src/backends/index.ts";
 import type { Backend, BackendDriver } from "../src/backends/types.ts";
 import { GENERAL_SECRETS, contentKey } from "../src/core/box-files.ts";
-import { withoutSecretVersions, type ConfigDocument } from "../src/core/document.ts";
+import { backendSecretFields, withoutSecretVersions, type ConfigDocument } from "../src/core/document.ts";
 import { Configuration, type ApplyResult, type ConfigState } from "../src/plugin/configuration.ts";
 import { withMonitor } from "../src/app/config.ts";
 import { DraftRegistry, type ApplyRequest, type DraftStorage, type SaveTransport, type StoredPart } from "../src/app/settings-drafts.ts";
@@ -129,7 +129,7 @@ function seeded(document: ConfigDocument): ConfigDocument {
 }
 
 function exported(state: ConfigState): Record<string, any> {
-  return JSON.parse(exportedText(withoutSecretVersions(state.document)));
+  return JSON.parse(exportedText(withoutSecretVersions(state.document, backendSecretFields(state))));
 }
 
 async function check(server: Server, file: unknown) {

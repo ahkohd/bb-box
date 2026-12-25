@@ -604,6 +604,113 @@ test("stored unknown backend keys survive CLI saves, warn without leaking names 
   assert.notEqual(refusedUnset.exitCode, 0);
 });
 
+test("changed or new unknown keys on an off backend with no boxes are refused instead of dropped", async () => {
+  const { dir } = await start();
+  const root = tempDir("config-cli-off-unknown");
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "bb-box",
+    sdk: {
+      threads: { get: async () => undefined },
+      system: { machineEnvironment: async () => ({ builtInGit: { status: "logged in", statusMessage: "" }, variables: [] }) },
+      projects: { list: async () => [], machineEnvironment: async () => ({ builtInGit: { status: "logged in", statusMessage: "" }, inheritedVariables: [], variables: [] }) },
+    } as never,
+  });
+  await bb.storage.kv.set(INSTALL_ID_KEY, "earlier02");
+  await bb.storage.kv.set("config/document", {
+    schema: 1,
+    revision: 1,
+    backends: [{ id: "fake", type: "fake", enabled: false, "future-obj": true, fields: { "future-flag": true } }],
+    kinds: {},
+    general: {},
+  });
+  const loaded: BbBox = await setup(bb, { drivers: [fakeDriver(root)], daemonParent: join(root, "no-daemon") });
+  disposals.push(() => harness.lifecycle.dispose());
+  const run = (args: string[], cwd?: string) => harness.behavior.runCli(args, cwd ? { cwd } : undefined);
+
+  const base = JSON.parse((await run(["config", "show", "--json"])).stdout ?? "") as { revision: number; backends: { fields: Record<string, unknown>; [key: string]: unknown }[] };
+  const changed = structuredClone(base);
+  changed.backends[0]!.fields["future-flag"] = false;
+  writeFileSync(join(dir, "off-changed.json"), JSON.stringify(changed));
+  const changedRes = await run(["config", "apply", "off-changed.json", "--json"], dir);
+  assert.equal(changedRes.exitCode, 1);
+  assert.equal(loaded.configuration.document.revision, 1);
+  assert.equal((loaded.configuration.document.backends[0]!.fields as Record<string, unknown>)["future-flag"], true);
+
+  const typo = structuredClone(base);
+  typo.backends[0]!.fields["mistyped-flag"] = true;
+  writeFileSync(join(dir, "off-typo.json"), JSON.stringify(typo));
+  const typoRes = await run(["config", "apply", "off-typo.json", "--json"], dir);
+  assert.equal(typoRes.exitCode, 1);
+  assert.equal(loaded.configuration.document.revision, 1);
+  assert.equal("mistyped-flag" in loaded.configuration.document.backends[0]!.fields, false);
+
+  const changedObj = structuredClone(base);
+  changedObj.backends[0]!["future-obj"] = false;
+  writeFileSync(join(dir, "off-obj.json"), JSON.stringify(changedObj));
+  const objRes = await run(["config", "apply", "off-obj.json", "--json"], dir);
+  assert.equal(objRes.exitCode, 1);
+  assert.equal(loaded.configuration.document.revision, 1);
+
+  writeFileSync(join(dir, "off-same.json"), JSON.stringify(base));
+  const sameRes = await run(["config", "apply", "off-same.json", "--json"], dir);
+  assert.equal(sameRes.exitCode, 0, `${sameRes.stdout ?? ""}${sameRes.stderr ?? ""}`);
+  assert.equal(loaded.configuration.document.revision, 2);
+  assert.equal((loaded.configuration.document.backends[0]!.fields as Record<string, unknown>)["future-flag"], true);
+  assert.equal((loaded.configuration.document.backends[0] as unknown as Record<string, unknown>)["future-obj"], true);
+});
+
+test("export and CLI edits keep secret-shaped unknown plain JSON intact while stripping versions from real secrets", async () => {
+  const { dir } = await start();
+  const root = tempDir("config-cli-secret-shaped");
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "bb-box",
+    sdk: {
+      threads: { get: async () => undefined },
+      system: { machineEnvironment: async () => ({ builtInGit: { status: "logged in", statusMessage: "" }, variables: [] }) },
+      projects: { list: async () => [], machineEnvironment: async () => ({ builtInGit: { status: "logged in", statusMessage: "" }, inheritedVariables: [], variables: [] }) },
+    } as never,
+  });
+  await bb.storage.kv.set(INSTALL_ID_KEY, "earlier03");
+  const futureState = { set: true, version: 7 };
+  const futureExtra = { set: true, extra: "keep" };
+  await bb.storage.kv.set("config/document", {
+    schema: 1,
+    revision: 1,
+    backends: [{ id: "fake", type: "fake", enabled: true, fields: { address: "192.0.2.10", "future-state": futureState, "future-extra": futureExtra } }],
+    kinds: {},
+    general: {},
+  });
+  await bb.storage.kv.set("config/secrets", { fake: { token: TOKEN, "future-secret": "FutureStoredSecretZ5q1" } });
+  const loaded: BbBox = await setup(bb, { drivers: [fakeDriver(root)], daemonParent: join(root, "no-daemon") });
+  disposals.push(() => harness.lifecycle.dispose());
+  const run = (args: string[], cwd?: string) => harness.behavior.runCli(args, cwd ? { cwd } : undefined);
+
+  const shown = await run(["config", "show", "--json"]);
+  assert.equal(shown.exitCode, 0);
+  const exported = JSON.parse(shown.stdout ?? "") as { backends: { fields: Record<string, unknown> }[] };
+  assert.deepEqual(exported.backends[0]!.fields["future-state"], futureState);
+  assert.deepEqual(exported.backends[0]!.fields["future-extra"], futureExtra);
+  assert.deepEqual(exported.backends[0]!.fields.token, { set: true });
+  assert.deepEqual(exported.backends[0]!.fields["future-secret"], { set: true });
+
+  writeFileSync(join(dir, "secret-shaped.json"), shown.stdout ?? "");
+  const checked = await run(["config", "check", "secret-shaped.json"], dir);
+  assert.equal(checked.exitCode, 0, `${checked.stdout ?? ""}${checked.stderr ?? ""}`);
+
+  const labeledOn = await run(["backend", "set", "fake", "--label", "Example", "--no-doctor"]);
+  assert.equal(labeledOn.exitCode, 0, `${labeledOn.stdout ?? ""}${labeledOn.stderr ?? ""}`);
+  assert.deepEqual(loaded.configuration.document.backends[0]!.fields["future-state"], futureState);
+  assert.deepEqual(loaded.configuration.document.backends[0]!.fields["future-extra"], futureExtra);
+  assert.equal(loaded.configuration.secrets.fake?.["future-secret"], "FutureStoredSecretZ5q1");
+
+  assert.equal((await run(["backend", "set", "fake", "--off", "--no-doctor"])).exitCode, 0);
+  const labeledOff = await run(["backend", "set", "fake", "--label", "Example Two", "--no-doctor"]);
+  assert.equal(labeledOff.exitCode, 0, `${labeledOff.stdout ?? ""}${labeledOff.stderr ?? ""}`);
+  assert.deepEqual(loaded.configuration.document.backends[0]!.fields["future-state"], futureState);
+  assert.deepEqual(loaded.configuration.document.backends[0]!.fields["future-extra"], futureExtra);
+  assert.equal(loaded.configuration.secrets.fake?.["future-secret"], "FutureStoredSecretZ5q1");
+});
+
 test("a word the command line parser refuses is named by its place, never its text, plain or --json", async () => {
   const { cli, seen, dir } = await start();
   writeFileSync(join(dir, "empty.json"), "{}");
