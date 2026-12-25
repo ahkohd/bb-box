@@ -41,7 +41,7 @@ was pulled to the host.
   is the configured name.
 - An image built before this label counts as custom under another name until
   `build.sh` builds it again.
-- An image built `FROM` a standard one that changes no file, setting, author or
+- An image built `FROM` a standard one that changes no file, setting or
   label, such as one with only an `ARG`, holds what the standard image holds. It
   counts as BB Box's.
 - An image built `FROM` a standard one under the same name is no longer

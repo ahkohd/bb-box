@@ -4042,7 +4042,7 @@ export class DockerBackend implements Backend {
   }
 
   async #standardImageAt(ref: string, signal?: AbortSignal): Promise<{ readonly id: string } | "custom" | null> {
-    const read = await this.#cli.run(["image", "inspect", "--format", `{{.Id}} ${IMAGE_FORMAT}`, ref], { timeoutMs: 30_000, signal });
+    const read = await this.#cli.run(["image", "inspect", "--format", `{{.ID}} ${IMAGE_FORMAT}`, ref], { timeoutMs: 30_000, signal });
     if (read.exitCode !== 0) {
       if (/No such (image|object)/i.test(read.stderr)) return null;
       throw this.#cli.error("docker image inspect", read);

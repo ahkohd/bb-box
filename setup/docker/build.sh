@@ -173,7 +173,7 @@ if free=$(free_disk_kb); then
   fi
 fi
 
-image_contents='{{json .RootFS.Layers}}{{with .Author}}Author{{json .}}{{end}}{{with .Config}}{{with .User}}User{{json .}}{{end}}{{with .ExposedPorts}}ExposedPorts{{json .}}{{end}}{{with .Env}}Env{{json .}}{{end}}{{with .Entrypoint}}Entrypoint{{json .}}{{end}}{{with .Cmd}}Cmd{{json .}}{{end}}{{with .Volumes}}Volumes{{json .}}{{end}}{{with .WorkingDir}}WorkingDir{{json .}}{{end}}{{with .OnBuild}}OnBuild{{json .}}{{end}}{{with .StopSignal}}StopSignal{{json .}}{{end}}{{with .Healthcheck}}Healthcheck{{json .}}{{end}}{{with .Shell}}Shell{{json .}}{{end}}{{range $key, $value := .Labels}}{{if not (or (eq $key "bbbox.image-record") (eq $key "bbbox.built-as") (eq $key "bbbox.built-contents"))}}{{json $key}}{{json $value}}{{end}}{{end}}{{end}}'
+image_contents='{{json .RootFS.Layers}}{{with .Config}}{{with .User}}User{{json .}}{{end}}{{with .ExposedPorts}}ExposedPorts{{json .}}{{end}}{{with .Env}}Env{{json .}}{{end}}{{with .Entrypoint}}Entrypoint{{json .}}{{end}}{{with .Cmd}}Cmd{{json .}}{{end}}{{with .Volumes}}Volumes{{json .}}{{end}}{{with .WorkingDir}}WorkingDir{{json .}}{{end}}{{with .OnBuild}}OnBuild{{json .}}{{end}}{{with .StopSignal}}StopSignal{{json .}}{{end}}{{with .Healthcheck}}Healthcheck{{json .}}{{end}}{{with .Shell}}Shell{{json .}}{{end}}{{range $key, $value := .Labels}}{{if not (or (eq $key "bbbox.image-record") (eq $key "bbbox.built-as") (eq $key "bbbox.built-contents"))}}{{json $key}}{{json $value}}{{end}}{{end}}{{end}}'
 
 for target in "${targets[@]}"; do
   case $target in
