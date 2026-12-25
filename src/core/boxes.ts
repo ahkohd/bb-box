@@ -279,6 +279,7 @@ export interface BoxRecord {
   readonly readyAt: number | null;
   readonly releaseRequestedAt: number | null;
   readonly deleteHome?: boolean;
+  readonly keepHome?: boolean;
   /** When a real backend began resetting the machine, during release. */
   readonly resetAt: number | null;
   /**
@@ -614,8 +615,8 @@ function noProjectImage(box: Pick<BoxRecord, "name" | "image">): BoxError {
   return new BoxError("failed", `Box ${box.name}'s project image ${box.image?.name} is no longer available.`);
 }
 
-function homeAtRelease(box: Pick<BoxRecord, "threadId" | "usersMachine" | "deleteHome">): "keep" | "delete" {
-  return isUsersMachine(box) && box.deleteHome !== true ? "keep" : "delete";
+function homeAtRelease(box: Pick<BoxRecord, "threadId" | "usersMachine" | "deleteHome" | "keepHome">): "keep" | "delete" {
+  return (isUsersMachine(box) || box.keepHome === true) && box.deleteHome !== true ? "keep" : "delete";
 }
 
 /** Whether boxes of `threadId` belong to a thread, as opposed to the spares or your machines. */
@@ -1153,6 +1154,8 @@ function deathWords(box: Pick<BoxRecord, "state">): string {
 }
 
 type GuestCheck = { readonly is: "release" } | { readonly is: "after-restart" } | { readonly is: "collect"; readonly was: BoxState; readonly diedAt: number };
+
+const OF_UNDONE_REBUILD = true;
 
 const RELEASE_GUEST: GuestCheck = { is: "release" };
 const AFTER_RESTART: GuestCheck = { is: "after-restart" };
@@ -3895,6 +3898,7 @@ export class Boxes {
             state: "releasing",
             releaseRequestedAt: current.releaseRequestedAt ?? this.#now(),
             ...(deleteHome ? { deleteHome: true } : {}),
+            ...(check.is === "collect" && ownedByThread(current.threadId) ? { keepHome: true } : {}),
           }
         : {},
     );
@@ -3935,7 +3939,7 @@ export class Boxes {
     return this.#locked(box.threadId, async () => {
       const current = await this.#read(box.threadId, box.id);
       if (current?.state !== "releasing") return current;
-      return this.#write({ ...current, state: was, releaseRequestedAt: null, diedAt });
+      return this.#write({ ...current, state: was, releaseRequestedAt: null, keepHome: false, diedAt });
     });
   }
 
@@ -4405,15 +4409,16 @@ export class Boxes {
 
     const isOriginal = found.is === "original";
     const guest = { ...found.guest, ...(box.guest?.facts ? { facts: box.guest.facts } : {}) };
+    const startOwed = (current: BoxRecord) => checking.wasRunning && current.state !== "releasing" && current.state !== "ready";
     const restored = await this.update(box, (current) => ({
-      guest, rebuilding: null, error: null, waitingOn: null,
+      guest, rebuilding: startOwed(current) ? checking : null, error: null, waitingOn: null,
       ...(current.state === "releasing" || current.state === "ready" ? {} : { state: "stopped", stopForkSafety: isOriginal ? checking.originalStop : null }),
       ...(isOriginal ? {} : { identityMarkedAt: null }),
     }));
     const keptUnchecked = `Its original guest is gone, so ${PRODUCT} kept the new one, though its checks did not finish.`;
     if (restored?.state === "stopped" && checking.wasRunning) {
       try {
-        await this.#start(restored, undefined, false, who);
+        await this.#start(restored, undefined, false, who, OF_UNDONE_REBUILD);
       } catch (error) {
         return { restored: false, words: `${why} ${isOriginal ? "Its original guest is back." : keptUnchecked} ${describeError(error, "Restarting it")}` };
       }
@@ -4461,9 +4466,9 @@ export class Boxes {
   }
 
   /** start(), in the box's chain. */
-  async #start(box: BoxRecord, signal?: AbortSignal, hostRestart = false, who: Actor = UNKNOWN_ACTOR): Promise<BoxRecord> {
+  async #start(box: BoxRecord, signal?: AbortSignal, hostRestart = false, who: Actor = UNKNOWN_ACTOR, ofUndoneRebuild = false): Promise<BoxRecord> {
     const current = await this.#stamped(await this.#stillHeld(box), signal);
-    if (current.rebuilding) throw new BoxError("not_ready", `${PRODUCT} is rebuilding box ${box.name}.`);
+    if (current.rebuilding && !ofUndoneRebuild) throw new BoxError("not_ready", `${PRODUCT} is rebuilding box ${box.name}.`);
     const { start } = this.#stopStart(current, hostRestart);
     if (current.state === "ready") return current;
     this.#require(current, "stopped");
@@ -4486,8 +4491,8 @@ export class Boxes {
         },
       );
     } catch (error) {
-      await this.update(current, (latest) => (latest.waitingOn ? { waitingOn: null } : {}));
-      const observation = await this.#observedAfterFailure(current, signal, true);
+      const notStarted = await this.update(current, (latest) => ({ ...(latest.waitingOn ? { waitingOn: null } : {}), ...(latest.rebuilding && !this.#disposed ? { rebuilding: null } : {}) }));
+      const observation = await this.#observedAfterFailure(notStarted ?? current, signal, true);
       this.#event(current, "start-failed", who, {
         words: describeError(error, "Starting the box"),
         agentWords: agentMessageOf(error) === null ? null : describeErrorForAgent(error, "Starting the box"),
@@ -5299,7 +5304,7 @@ export class Boxes {
       const guest = changed && current.guest ? { guest: startedGuest(current.guest, changed) } : {};
       const gpu = startedGpu(changed);
       const size = gpu && current.size ? { size: { ...current.size, gpu } } : {};
-      return { state, timings: { ...withoutStartSteps(current.timings), ...started }, waitingOn: null, agentWaitingOn: null, ...guest, ...size };
+      return { state, timings: { ...withoutStartSteps(current.timings), ...started }, waitingOn: null, agentWaitingOn: null, rebuilding: null, ...guest, ...size };
     });
   }
 

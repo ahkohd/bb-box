@@ -66,7 +66,9 @@ would leak one for every spare the nightly refresh replaces.
 A machine is the box whose release only a person asks for, and whose home holds
 the sign-ins and checkouts the person would grieve. Core passes `home: "keep" |
 "delete"` in the release hooks, a generic word for storage that outlives the
-guest. `keep` is set for every release of a user's machine without
+guest. It is also `keep` when the sweep drops the record of a thread's own box
+that died, as after `docker container prune`: its thread is still open, and
+nobody asked for the home to go. `keep` is set for every release of a user's machine without
 `--delete-home`, whoever holds it, also when the sweep releases a container
 whose record was lost. It is set too when core releases one guest of a box that
 lives on, as after a restore. A

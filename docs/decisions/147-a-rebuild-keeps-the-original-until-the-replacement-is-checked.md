@@ -32,7 +32,9 @@ marker requires it.
 
 On failure or cancellation before that decision is recorded, core asks the
 backend to put the original back, with its writable layer. A box that was
-running starts again, and a stopped box stays stopped. After an interruption,
+running starts again, and a stopped box stays stopped. The rebuild record stays
+until that start has succeeded or failed, so an interruption during it leaves
+the start to the next sweep. After an interruption,
 the sweep undoes an unchecked rebuild or finishes keeping a checked one. When the original
 is gone and this attempt's replacement is there, as after an older version's
 sweep deleted the parked original, core keeps the replacement as the box's

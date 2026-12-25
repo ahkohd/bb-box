@@ -10,8 +10,9 @@ import { createArgs, homeVolumeName, type BoxContainerSettings } from "../src/ba
 import { parseDockerPart } from "../src/backends/docker/config.ts";
 import { HOME_VOLUME_REFUSAL } from "../src/backends/docker/snapshots.ts";
 import type { AcquireHooks, BoxIdentity, FieldValue, ReleaseHooks } from "../src/backends/types.ts";
-import { BoxError, OPERATOR, SPARES, identity, type BoxRecord, type BoxesDeps } from "../src/core/boxes.ts";
+import { BoxError, COLLECT_AFTER_MS, OPERATOR, SPARES, identity, type BoxRecord, type BoxesDeps } from "../src/core/boxes.ts";
 import { BY_COMMAND } from "../src/core/box-log.ts";
+import { recordSeen } from "../src/core/box-stats.ts";
 import type { RunResult } from "../src/transports/types.ts";
 import { dockerConfig, fakeDockerHost, type FakeDockerHost } from "./fake-docker.ts";
 import { testContext } from "./helpers.ts";
@@ -710,6 +711,85 @@ test("the sweep restarts a running box whose rebuild was interrupted after stopp
   assert.equal(recovered.rebuilding, null);
   assert.equal(fake.inspect(ref).Id, original);
   assert.equal(fake.inspect(ref).State.Status, "running");
+});
+
+test("a start owed by an undone rebuild survives BB Box being killed before the original starts, and the next sweep does it", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const box = await readyBox(state);
+  const ref = box.guest!.ref;
+  const original = fake.inspect(ref).Id;
+  await state.boxes.stop(THREAD, box.id);
+  await state.boxes.update(box, () => ({ state: "starting", rebuilding: { phase: "checking", request: rebuildRequest(box), wasRunning: true } }));
+  await state.restart();
+  const backend = state.backend as unknown as DockerBackend;
+  let asked = () => {};
+  const startAsked = new Promise<void>((resolve) => (asked = resolve));
+  let kill = (_error: Error) => {};
+  backend.start = () => {
+    asked();
+    return new Promise((_, reject) => (kill = reject));
+  };
+  const sweeping = state.boxes.sweep();
+  await startAsked;
+  const atTheKill = (await state.boxes.find(box.id))!;
+  const disposing = state.boxes.dispose();
+  kill(new Error("BB Box was killed."));
+  await Promise.allSettled([sweeping, disposing]);
+
+  await state.restart();
+  await state.boxes.update(box, () => ({ state: atTheKill.state, rebuilding: atTheKill.rebuilding ?? null }));
+  await state.boxes.sweep();
+
+  const recovered = await state.boxes.get(THREAD, box.id);
+  assert.equal(recovered.state, "ready");
+  assert.equal(recovered.rebuilding, null);
+  assert.equal(fake.inspect(ref).Id, original);
+  assert.equal(fake.inspect(ref).State.Status, "running");
+});
+
+test("an original that does not start after its rebuild is undone is left stopped, and a person can start it", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const box = await readyBox(state);
+  await state.boxes.stop(THREAD, box.id);
+  await state.boxes.update(box, () => ({ state: "starting", rebuilding: { phase: "checking", request: rebuildRequest(box), wasRunning: true } }));
+  const backend = state.backend as unknown as DockerBackend;
+  const start = backend.start.bind(backend);
+  backend.start = async () => {
+    throw new Error("No space left on device.");
+  };
+  await state.boxes.sweep();
+  const left = await state.boxes.get(THREAD, box.id);
+  assert.equal(left.state, "stopped");
+  assert.equal(left.rebuilding, null);
+  backend.start = start;
+  assert.equal((await state.boxes.start(THREAD, box.id)).state, "ready");
+});
+
+test("a thread's own box whose container was deleted outside BB Box leaves its home volume when the sweep drops its record, also after a restart, and not when it is released", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const dropped = await readyBox(state);
+  const released = await readyBox(state);
+  for (const box of [dropped, released]) execFileSync(fake.binary, ["container", "rm", "--force", box.guest!.ref]);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.get(THREAD, dropped.id)).state, "gone");
+  await state.boxes.release(THREAD, released.id, "done", BY_COMMAND);
+  assert.deepEqual(homes(fake), [homeVolumeName(dropped.id)]);
+  state.log.reconcile((await state.boxes.all()).map(recordSeen), () => [], state.now);
+
+  const backend = state.backend as unknown as DockerBackend;
+  backend.releaseStorage = async () => {
+    throw new Error("Docker did not answer.");
+  };
+  state.tick(COLLECT_AFTER_MS);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(dropped.id))?.state, "releasing");
+  await state.restart();
+  await state.boxes.sweep();
+  assert.equal(await state.boxes.find(dropped.id), null);
+  assert.deepEqual(homes(fake), [homeVolumeName(dropped.id)]);
 });
 
 test("the sweep removes an unchecked replacement made before its guest was recorded when the original is gone", async () => {
