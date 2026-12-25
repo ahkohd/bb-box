@@ -4008,9 +4008,8 @@ export class DockerBackend implements Backend {
     const tag = `bbbox-image/${image}:${record.build.replace(/^build\./, "")}`;
     await this.#cli.ok(["container", "stop", "--time", "30", box.ref], { timeoutMs: 120_000, signal });
     const label = (key: string, value: string) => ["--change", `LABEL ${key}=${JSON.stringify(value)}`];
-    await this.#cli.ok(
+    await this.#cli.commit(
       [
-        "container", "commit",
         ...label(LABELS.imageRecord, JSON.stringify(record)),
         ...label(LABELS.image, image),
         ...label(LABELS.kind, from.kind),

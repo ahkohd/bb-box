@@ -1,6 +1,6 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DockerCli } from "../src/backends/docker/cli.ts";
@@ -87,6 +87,43 @@ test("Docker unpauses after a failed commit", async () => {
   await assert.rejects(engine.take(guest, { id: "sn123", box: "bx123", memory: false }, hooks), /commit failed/);
   assert.equal(fake.inspect(guest.ref).State.Status, "running");
   assert.deepEqual(await engine.listed(), []);
+});
+
+const commitsOf = (fake: ReturnType<typeof fakeDockerHost>) => fake.calls().filter((args) => args[0] === "container" && args[1] === "commit").length;
+
+test("Docker commits again when an image prune broke the commit", async () => {
+  const { engine, guest, hooks, fake } = await setup();
+  fake.set({ prunesDuringCommits: 3 });
+
+  await engine.take(guest, { id: "sn123", box: "bx123", memory: false }, hooks);
+
+  assert.equal(commitsOf(fake), 4);
+  assert.equal(fake.inspect(guest.ref).State.Status, "running");
+  assert.deepEqual((await engine.listed()).map((held) => held.state), ["complete"]);
+});
+
+test("Docker gives up a commit that image prunes broke four times, and does not repeat one that failed otherwise", async () => {
+  const pruned = await setup();
+  pruned.fake.set({ prunesDuringCommits: 9 });
+  await assert.rejects(pruned.engine.take(pruned.guest, { id: "sn123", box: "bx123", memory: false }, pruned.hooks), /docker container commit failed: .*failed to commit: rename/);
+  assert.equal(commitsOf(pruned.fake), 4);
+  assert.equal(pruned.fake.inspect(pruned.guest.ref).State.Status, "running");
+
+  const failed = await setup();
+  failed.fake.set({ failSnapshotCommit: true });
+  await assert.rejects(failed.engine.take(failed.guest, { id: "sn123", box: "bx123", memory: false }, failed.hooks), /commit failed/);
+  assert.equal(commitsOf(failed.fake), 1);
+});
+
+test("A Docker commit stops when it is cancelled between two attempts", async () => {
+  const { cli, guest, fake } = await setup();
+  fake.set({ prunesDuringCommits: 9 });
+  const cancel = new AbortController();
+  const commit = assert.rejects(cli.commit([guest.ref, "saved:1"], { timeoutMs: 60_000, signal: cancel.signal }), { name: "AbortError" });
+  while (JSON.parse(readFileSync(join(fake.root, "host.json"), "utf8")).prunesDuringCommits === 9) await new Promise((resolve) => setTimeout(resolve, 5));
+  cancel.abort();
+  await commit;
+  assert.ok(commitsOf(fake) < 4);
 });
 
 test("A Docker take whose commit fails ends as failed at once, and the box can then be released", async () => {

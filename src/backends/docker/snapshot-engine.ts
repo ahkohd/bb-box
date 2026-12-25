@@ -401,7 +401,7 @@ export class DockerSnapshotEngine {
         await this.#cli.ok(["volume", "create", ...Object.entries({ ...snapshotLabels(this.#context.installId, take.box, take.id), "bbbox.snapshot.started": String(state.startedAt), "bbbox.snapshot.estimate-ms": String(state.estimateMs), "bbbox.snapshot.container": guest.ref }).flatMap(([key, value]) => ["--label", `${key}=${value}`]), volume], { signal });
         await this.#cli.ok(["run", "--rm", "--name", `bbbox-snapshot-copy-${take.id}`, "--label", `bbbox.snapshot.install=${this.#context.installId}`, "--label", `bbbox.snapshot=${take.id}`, "--pull", "never", "--privileged", "--network", "none", "--entrypoint", "cp", "--volume", `${facts.volume}:/from:ro`, "--volume", `${volume}:/to`, facts.container.Image, "-a", "--reflink=auto", "/from/.", "/to/"], { signal, timeoutMs: 15 * 60_000 });
       }
-      await this.#cli.ok(["container", "commit", "--pause=false", ...commitChanges(facts.container.Config.Labels, labels).flatMap((change) => ["--change", change]), guest.ref, image], { signal, timeoutMs: 15 * 60_000 });
+      await this.#cli.commit(["--pause=false", ...commitChanges(facts.container.Config.Labels, labels).flatMap((change) => ["--change", change]), guest.ref, image], { signal, timeoutMs: 15 * 60_000 });
       committed = true;
     } catch (error) {
       await this.#context.storage.set(this.#key(take.id), { ...state, phase: "failed" });

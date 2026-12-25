@@ -8,6 +8,7 @@ import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { PassThrough, type Readable, type Writable } from "node:stream";
+import { setTimeout as sleep } from "node:timers/promises";
 import { startChild } from "../../transports/forker.ts";
 import { Capture } from "../../transports/process.ts";
 import { abortable } from "../../core/abortable.ts";
@@ -27,6 +28,9 @@ export interface DockerResult {
 
 /** What the CLI prints when it cannot reach the Docker daemon. */
 const UNREACHABLE = /Cannot connect to the Docker daemon|error during connect|failed to connect to the docker API|Is the docker daemon running/i;
+const LAYER_LOST_TO_AN_IMAGE_PRUNE = /failed to commit: rename \S*\/io\.containerd\.content\.v1\.content\/ingest\//;
+const COMMIT_ATTEMPTS = 4;
+const BETWEEN_COMMITS_MS = 500;
 const DOCKER_CLI_HELP_FOOTER = /^(?:Run|See) 'docker [^']*--help'/;
 /** What the daemon says of a container, or a name, that does not exist. */
 export const NO_SUCH = /No such (container|object|image)/i;
@@ -430,6 +434,17 @@ export class DockerCli {
     if (result.exitCode === 0) return result.stdout;
     // A management command, such as `docker container ls`, by its first two words.
     throw this.error(`docker ${args.slice(0, ["container", "image", "network", "volume"].includes(args[0]!) ? 2 : 1).join(" ")}`, result);
+  }
+
+  async commit(args: readonly string[], options: RunOptions & { readonly timeoutMs: number }): Promise<void> {
+    const deadline = performance.now() + options.timeoutMs;
+    for (let attempt = 1; ; attempt++) {
+      const result = await this.run(["container", "commit", ...args], { ...options, timeoutMs: Math.max(1, deadline - performance.now()) });
+      if (result.exitCode === 0) return;
+      const again = attempt < COMMIT_ATTEMPTS && !result.timedOut && LAYER_LOST_TO_AN_IMAGE_PRUNE.test(result.stderr) && performance.now() + BETWEEN_COMMITS_MS < deadline;
+      if (!again) throw this.error("docker container commit", result);
+      await sleep(BETWEEN_COMMITS_MS, undefined, { signal: options.signal });
+    }
   }
 
   error(action: string, result: DockerResult): DockerError {
