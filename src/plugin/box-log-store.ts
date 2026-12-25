@@ -428,7 +428,9 @@ export class BoxLogStore implements BoxLog {
     const table = this.#table();
     const ended = this.#file
       .db()
-      .prepare(`SELECT MAX(seq) AS seq FROM ${table} WHERE box = ? AND kind IN ('released', 'forgotten', 'acquire-failed', 'gone')`)
+      .prepare(
+        `SELECT MAX(e.seq) AS seq FROM ${table} AS e WHERE e.box = ? AND e.kind IN ('released', 'forgotten', 'acquire-failed', 'gone') AND EXISTS (SELECT 1 FROM ${table} AS m WHERE m.box = e.box AND m.kind = 'made' AND m.seq > e.seq)`,
+      )
       .get(boxId) as { seq: number | null };
     if (ended.seq === null) return 0;
     const made = this.#file
@@ -458,10 +460,11 @@ export class BoxLogStore implements BoxLog {
   latest(boxId: string, kinds: readonly BoxEventKind[]): BoxEvent | null {
     if (this.#file.problem) return null;
     try {
+      const startSeq = this.#currentLifeStartSeq(boxId);
       const row = this.#file
         .db()
-        .prepare(`SELECT * FROM ${this.#table()} WHERE box = ? AND kind IN (${kinds.map(() => "?").join(", ")}) ORDER BY seq DESC LIMIT 1`)
-        .get(boxId, ...kinds) as Row | undefined;
+        .prepare(`SELECT * FROM ${this.#table()} WHERE box = ? AND seq >= ? AND kind IN (${kinds.map(() => "?").join(", ")}) ORDER BY seq DESC LIMIT 1`)
+        .get(boxId, startSeq, ...kinds) as Row | undefined;
       return row ? eventOf(row) : null;
     } catch (error) {
       this.#logError("read the box log", error);

@@ -87,7 +87,7 @@ bb box machines add <kind> --home <box ID>
 
 This creates a machine of your own that reuses `<box ID>` and mounts the existing `bbbox-<box ID>-home` volume with `volume-nocopy`, so nothing is copied, renamed or seeded. It works with **Home volume** on or off. The machine joins BB as a new machine, and earlier BB machine data in `~/.bb-machines` is set aside under `~/.bb-machines/.set-aside/`.
 
-If the old box's container was deleted outside BB Box and its record is still listed as `gone`, the new machine replaces that record. If a thread held that box and the thread is not archived or deleted, pass `--force`; the result is one of your machines.
+If the old box's container was deleted outside BB Box and its record is still listed as `gone`, the new machine replaces that record. If a thread held that box while the thread is still open, pass `--force` rather than archiving or deleting the thread (ending the thread while the record is still listed deletes the home volume); the result is one of your machines.
 
 If the old box's Docker data volume still exists, BB Box mounts it when the new kind has Docker, and refuses with `volume_not_remounted` when the new box would not mount it. When more than one Docker backend holds the volume, pass `--on <backend>`.
 

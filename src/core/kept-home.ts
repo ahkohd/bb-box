@@ -64,12 +64,12 @@ export async function checkExistingForKeptHome(existing: BoxRecord, options: Che
     const answer = await options.thread(existing.threadId);
     if (answer.state !== "ended" && answer.state !== "missing" && !options.force) {
       const stateWords = answer.state === "live"
-        ? `thread ${existing.threadId} is not archived or deleted`
+        ? `thread ${existing.threadId} is still open`
         : `BB could not confirm whether thread ${existing.threadId} has ended (${answer.said})`;
-      const fact = `Box ${existing.name} (${existing.id}) belongs to thread ${existing.threadId}, and ${stateWords}.`;
+      const fact = `Box ${existing.name} (${existing.id}) belongs to thread ${existing.threadId}, and ${stateWords}. Archiving or deleting that thread deletes its home volume.`;
       throw new BoxError(
         "in_use",
-        `${fact} Archive or delete that thread first, or pass --force to replace it as one of your machines.`,
+        `${fact} Pass --force to replace it as one of your machines and keep the home volume.`,
         fact,
       );
     }

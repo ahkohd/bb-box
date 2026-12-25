@@ -72,7 +72,14 @@ export interface Held {
   readonly project: string | null;
 }
 
+export type LifeKey = number | string;
+
+export function lifeKeyOf(item: { readonly life?: number; readonly box: string }): LifeKey {
+  return item.life ?? item.box;
+}
+
 export interface BoxLife extends Held {
+  readonly life?: number;
   readonly box: string;
   readonly madeUnder: Held;
   readonly madeAt: number | null;
@@ -98,6 +105,7 @@ export interface BoxLife extends Held {
 }
 
 export interface BoxSpan {
+  readonly life?: number;
   readonly box: string;
   readonly holder: Holder;
   readonly thread: string;
@@ -113,6 +121,7 @@ export type RecordedFailure = (typeof RECORDED_FAILURES)[number];
 export type FailureKind = "acquire-failed" | RecordedFailure;
 
 export interface BoxFailure {
+  readonly life?: number;
   readonly box: string;
   readonly holder: Holder;
   readonly thread: string;
@@ -122,6 +131,7 @@ export interface BoxFailure {
 }
 
 export interface BoxTransfer {
+  readonly life?: number;
   readonly box: string;
   readonly holder: Holder;
   readonly thread: string;
@@ -145,7 +155,9 @@ export const FAILED_COUNT: Readonly<Record<FailureKind, "acquires" | "starts" | 
 
 export function failuresOf(lives: readonly BoxLife[], recorded: readonly BoxFailure[]): BoxFailure[] {
   const acquires = lives.flatMap((life): BoxFailure[] =>
-    life.ended === "acquire-failed" && life.endedAt !== null ? [{ box: life.box, ...life.madeUnder, at: life.endedAt, kind: "acquire-failed" }] : [],
+    life.ended === "acquire-failed" && life.endedAt !== null
+      ? [{ ...(life.life !== undefined ? { life: life.life } : {}), box: life.box, ...life.madeUnder, at: life.endedAt, kind: "acquire-failed" }]
+      : [],
   );
   return [...acquires, ...recorded];
 }

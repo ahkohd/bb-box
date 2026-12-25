@@ -1,5 +1,5 @@
 import { BOX_ORIGINS, type BoxOrigin } from "./box-log.ts";
-import { FAILED_COUNT, failuresOf, madeEntries, readyBin, READY_BIN_SECONDS, type BoxFailure, type BoxLife, type BoxSpan, type BoxTransfer, type Holder, type MonthKey, type MonthPeak, type MonthRow, type ReadyBins } from "./box-stats.ts";
+import { FAILED_COUNT, failuresOf, lifeKeyOf, madeEntries, readyBin, READY_BIN_SECONDS, type BoxFailure, type BoxLife, type BoxSpan, type BoxTransfer, type Holder, type LifeKey, type MonthKey, type MonthPeak, type MonthRow, type ReadyBins } from "./box-stats.ts";
 import { noTransfers, type TransferWay } from "./stats-figures.ts";
 import { civilOf, monthKey, nextMonthStart } from "./calendar.ts";
 
@@ -63,7 +63,7 @@ export function monthsOf(start: number, end: number, timeZone: string): { readon
 
 export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[], failures: readonly BoxFailure[], transfers: readonly BoxTransfer[], boundary: number, timeZone: string): MonthFold {
   const accounts = new Map<string, MonthAccount>();
-  const lifeOf = new Map(lives.map((life) => [life.box, life]));
+  const lifeOf = new Map<LifeKey, BoxLife>(lives.map((life) => [lifeKeyOf(life), life]));
   const backendNames = new Map(lives.flatMap((life) => (life.backend !== null && life.backendName !== null ? [[life.backend, life.backendName] as const] : [])));
   const accountOf = (key: MonthKey): MonthAccount => {
     const id = accountKey(key);
@@ -94,18 +94,18 @@ export function foldMonths(lives: readonly BoxLife[], spans: readonly BoxSpan[],
     }
   }
   for (const failure of failuresOf(lives, failures)) {
-    const life = lifeOf.get(failure.box);
+    const life = lifeOf.get(lifeKeyOf(failure));
     if (!life || failure.at < (life.foldedTo ?? -Infinity) || failure.at >= boundary) continue;
     accountOf(keyOf(life, failure.at, failure.holder, failure.project)).failed[FAILED_COUNT[failure.kind]]++;
   }
   for (const transfer of transfers) {
-    const life = lifeOf.get(transfer.box);
+    const life = lifeOf.get(lifeKeyOf(transfer));
     if (!life || transfer.at < (life.foldedTo ?? -Infinity) || transfer.at >= boundary) continue;
     accountOf(keyOf(life, transfer.at, transfer.holder, transfer.project)).transfers[transfer.way]++;
   }
   const pieces: { holder: Holder; start: number; end: number }[] = [];
   for (const span of spans) {
-    const life = lifeOf.get(span.box);
+    const life = lifeOf.get(lifeKeyOf(span));
     const end = Math.min(span.end ?? boundary, boundary);
     if (!life || !span.running || span.start >= end) continue;
     for (const piece of monthsOf(span.start, end, timeZone)) {

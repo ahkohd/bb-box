@@ -3832,6 +3832,15 @@ export class DockerBackend implements Backend {
   }
 
   async #removeOrphanVolumes(state: HostState, signal?: AbortSignal): Promise<void> {
+    const keptHomes = await this.#cli.ok(
+      ["volume", "ls", "--filter", `label=${LABELS.install}=${this.#context.installId}`, "--filter", `label=${HOME_LABEL}=true`, "--format", "{{.Name}}"],
+      { timeoutMs: 30_000, signal },
+    );
+    const keptHomeBases = keptHomes
+      .split("\n")
+      .map((name) => name.trim())
+      .filter((name) => name.endsWith("-home"))
+      .map((name) => name.slice(0, -"-home".length));
     const listed = await this.#cli.ok(["volume", "ls", "--filter", `label=${LABELS.install}=${this.#context.installId}`, "--filter", `label=${VOLUME_OF}`, "--format", "{{.Name}}"], { timeoutMs: 30_000, signal });
     const making = new Set(state.placing.map((placing) => placing.name));
     for (const volume of listed.split("\n").map((name) => name.trim()).filter(Boolean)) {
@@ -3839,6 +3848,7 @@ export class DockerBackend implements Backend {
         const labels = await this.#dockerVolumeLabels(volume, signal);
         const name = labels?.[VOLUME_OF];
         if (!name || labels?.[LABELS.install] !== this.#context.installId || making.has(name)) continue;
+        if (keptHomeBases.some((base) => isBoxContainerName(base, name))) continue;
         const containers = await this.#cli.inspect([name, parkedName(name)], signal);
         if (containers.length) continue;
         await this.#dropDockerVolumeIfUnused(volume, name, signal, labels, "left-to-maintenance");

@@ -1,6 +1,6 @@
 import { BOX_ORIGINS, type BoxOrigin, type FactSize } from "./box-log.ts";
 import { emptyBins, mostAtOnce, sizeKey } from "./box-months.ts";
-import { FAILED_COUNT, failuresOf, madeEntries, readyBin, READY_BIN_SECONDS, type BoxFailure, type BoxLife, type BoxSpan, type BoxTransfer, type Holder, type MadeEntry, type MonthRow, type StatsData } from "./box-stats.ts";
+import { FAILED_COUNT, failuresOf, lifeKeyOf, madeEntries, readyBin, READY_BIN_SECONDS, type BoxFailure, type BoxLife, type BoxSpan, type BoxTransfer, type Holder, type LifeKey, type MadeEntry, type MonthRow, type StatsData } from "./box-stats.ts";
 import { NOT_KNOWN, noTransfers, TRANSFER_WAYS, UNITS_KEPT_ONLY_WITH_LIVES, type TransferCounts, type TransferWay } from "./stats-figures.ts";
 import { addDays, civilOf, dayKey, nextPeriod, parseMonthKey, periodOf, startOfCivil, type CivilDate, type PeriodUnit } from "./calendar.ts";
 
@@ -308,24 +308,24 @@ export function statsReport(data: StatsData, query: StatsQuery, now: number, tim
   const livesFrom = data.livesFrom ?? null;
   const windows = windowsOf(from, query.to, query.by, timeZone).filter((window) => !UNITS_KEPT_ONLY_WITH_LIVES.has(query.by) || livesFrom === null || window.end > livesFrom);
   const filtered = query.filters.backend !== undefined || query.filters.os !== undefined || query.filters.project !== undefined;
-  const lifeOf = new Map(data.lives.map((life) => [life.box, life]));
+  const lifeOf = new Map<LifeKey, BoxLife>(data.lives.map((life) => [lifeKeyOf(life), life]));
   const entries = data.lives.flatMap((life) => madeEntries(life).filter((entry) => entry.at >= (life.foldedTo ?? -Infinity)).map((entry) => ({ entry, keyed: entryKeyed(life, entry) }))).filter(({ keyed }) => matches(keyed, query.filters));
   const spans = data.spans
     .filter((span) => span.running)
     .flatMap((span) => {
-      const life = lifeOf.get(span.box);
+      const life = lifeOf.get(lifeKeyOf(span));
       return life ? [{ span, keyed: heldKeyed(life, span), end: span.end ?? now }] : [];
     })
     .filter(({ keyed }) => matches(keyed, query.filters));
   const failures = failuresOf(data.lives, data.failures)
     .flatMap((failure) => {
-      const life = lifeOf.get(failure.box);
+      const life = lifeOf.get(lifeKeyOf(failure));
       return life ? [{ failure, keyed: heldKeyed(life, failure) }] : [];
     })
     .filter(({ keyed }) => matches(keyed, query.filters));
   const transfers = data.transfers
     .flatMap((transfer) => {
-      const life = lifeOf.get(transfer.box);
+      const life = lifeOf.get(lifeKeyOf(transfer));
       return life && transfer.at >= (life.foldedTo ?? -Infinity) ? [{ transfer, keyed: heldKeyed(life, transfer) }] : [];
     })
     .filter(({ keyed }) => matches(keyed, query.filters));

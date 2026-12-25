@@ -8,18 +8,21 @@ import { DockerBackend } from "../src/backends/docker/backend.ts";
 import { boxVolumeName, containerName, createArgs, dockerVolumeCreateArgs, homeVolumeCreateArgs, homeVolumeName, parkedName, type BoxContainerSettings } from "../src/backends/docker/box-container.ts";
 import type { Backend, BoxIdentity, FieldValue, ReleaseHooks } from "../src/backends/types.ts";
 import { BY_COMMAND } from "../src/core/box-log.ts";
+import { foldMonths } from "../src/core/box-months.ts";
 import { BoxError, Boxes, OPERATOR, SPARES, type BoxRecord, type BoxesDeps } from "../src/core/boxes.ts";
 import { keptHomeThreadNotice } from "../src/core/kept-home.ts";
+import { statsReport } from "../src/core/stats-report.ts";
 import Database from "better-sqlite3";
 import { openBoxFiles } from "../src/plugin/attached-files.ts";
 import { BOX_HISTORY_MIGRATIONS, BoxHistoryStore } from "../src/plugin/box-history-store.ts";
 import { BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
 import { BOX_LIVES_REUSE_MIGRATION } from "../src/plugin/box-stats-store.ts";
 import { setAsideOtherMachines } from "../src/plugin/enrol.ts";
+import { newBoxProvider } from "../src/plugin/new-box.ts";
 import { FakeBackend } from "./fake-backend.ts";
 import { dockerConfig, fakeDockerHost, type FakeDockerHost } from "./fake-docker.ts";
 import { MemoryStorage, tempDir, testContext } from "./helpers.ts";
-import { THREAD, readyBox, rejection, world, type World } from "./snapshot-world.ts";
+import { COMMAND, THREAD, readyBox, rejection, standing, world, type World } from "./snapshot-world.ts";
 
 const ON = { "home-volume": true };
 const OFF = { "home-volume": false };
@@ -47,16 +50,18 @@ function seedHomeVolume(fake: FakeDockerHost, boxId: string, files: Record<strin
 
 function multiBackendWorld(
   entries: readonly { readonly id: string; readonly backend: Backend }[],
-  extra?: Partial<BoxesDeps>,
+  extra?: Partial<BoxesDeps> & { readonly onlyWhenNamed?: (id: string) => boolean },
 ) {
   const kv = new MemoryStorage();
   let threadState: "live" | "ended" | "missing" | "unknown" = "live";
   const byId = new Map(entries.map((entry) => [entry.id, entry.backend]));
+  const { onlyWhenNamed, ...boxExtra } = extra ?? {};
   const backends: BoxesDeps["backends"] = {
     get: (id) => byId.get(id) ?? null,
     active: () => entries.map((entry) => entry.backend),
     kinds: () => entries.flatMap((entry) => entry.backend.kinds().map((kind) => ({ backend: entry.backend, kind }))),
     on: () => entries.map((entry) => entry.backend),
+    ...(onlyWhenNamed ? { onlyWhenNamed } : {}),
   };
   const boxes = new Boxes({
     kv,
@@ -75,7 +80,7 @@ function multiBackendWorld(
     notify: () => {},
     thread: async () => ({ state: threadState, said: threadState }),
     logError: () => {},
-    ...extra,
+    ...boxExtra,
   });
   return {
     kv,
@@ -421,6 +426,9 @@ test("replacing a thread-held gone box requires --force while the thread is not 
   const refusedLive = await rejection(addMachine(state.boxes, { home: threadBox.id, name: "mine" }));
   assert.equal((refusedLive as BoxError).code, "in_use");
   assert.match(refusedLive.message, new RegExp(THREAD));
+  assert.match(refusedLive.message, /deletes its home volume/i);
+  assert.match(refusedLive.message, /--force/);
+  assert.doesNotMatch(refusedLive.message, /Archive or delete that thread first/i);
 
   const forced = await addMachine(state.boxes, { home: threadBox.id, name: "mine", force: true });
   assert.equal(forced.state, "ready", forced.error ?? "");
@@ -784,4 +792,277 @@ test("old BB machine is removed only after every refusal passes, and a failed re
   assert.equal(enrolCalls.length, 1);
   assert.equal(enrolCalls[0]!.enrolKey, ok.enrolKey);
   assert.notEqual(enrolCalls[0]!.hostId, "host_old_bb");
+});
+
+test("New box remove callback does not release a machine recovered with --home --force", async () => {
+  const fake = fakeDockerHost();
+  const state = dockerWorld(fake, ON);
+  const provider = newBoxProvider({
+    boxes: state.boxes,
+    thread: async (threadId) => ({ id: threadId, projectId: "proj_1" }),
+    bootstrap: async () => ({ hostId: "host_thread_orig" }),
+  });
+  const created = (await provider.create({
+    inputs: { kind: "linux" },
+    key: THREAD,
+    checkpoint: async () => {},
+    report: { step: () => {} },
+    signal: signal(),
+  } as never)) as unknown as { status: string; resource: { boxId: string } };
+  assert.equal(created.status, "created");
+  const boxId = created.resource.boxId;
+  const orig = (await state.boxes.find(boxId))!;
+  assert.equal(orig.role, "machine");
+  writeFileSync(join(fake.home(orig.guest!.ref), "kept.txt"), "safe\n");
+
+  execFileSync(fake.binary, ["container", "rm", "--force", orig.guest!.ref]);
+  await state.boxes.sweep();
+  assert.equal((await state.boxes.find(boxId))?.state, "gone");
+
+  const recovered = await addMachine(state.boxes, { home: boxId, name: "recovered", force: true });
+  assert.equal(recovered.state, "ready", recovered.error ?? "");
+  assert.equal(recovered.threadId, OPERATOR);
+  assert.equal(recovered.role, "box");
+
+  await provider.remove({ resource: created.resource, hostId: "host_thread_orig" } as never);
+  const after = await state.boxes.find(boxId);
+  assert.equal(after?.state, "ready");
+  assert.deepEqual(fake.containers(), [recovered.guest!.ref]);
+});
+
+test("a losing process with a failed record never deletes the winner at sweep or overwrites its record on shared KV", async () => {
+  const fake = fakeDockerHost();
+  seedHomeVolume(fake, "bxsweepwin");
+  const backendA = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const backendB = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const worldA = multiBackendWorld([{ id: "docker", backend: backendA }]);
+
+  let releaseAcquireB!: () => void;
+  const holdAcquireB = new Promise<void>((resolve) => {
+    releaseAcquireB = resolve;
+  });
+  let acquireBEntered!: () => void;
+  const waitAcquireB = new Promise<void>((resolve) => {
+    acquireBEntered = resolve;
+  });
+  const origAcquireB = backendB.acquire.bind(backendB);
+  backendB.acquire = async (box, previous, hooks, sig) => {
+    acquireBEntered();
+    await holdAcquireB;
+    return origAcquireB(box, previous, hooks, sig);
+  };
+  const worldB = multiBackendWorld([{ id: "docker", backend: backendB }]);
+
+  const pendingB = worldB.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", home: "bxsweepwin", name: "loser-b", who: BY_COMMAND });
+  await waitAcquireB;
+  const boxB = await pendingB;
+  assert.equal(boxB.state, "acquiring");
+
+  const winner = await addMachine(worldA.boxes, { home: "bxsweepwin", name: "winner-a" });
+  assert.equal(winner.state, "ready", winner.error ?? "");
+
+  releaseAcquireB();
+  const settledB = (await worldB.boxes.settled(boxB))!;
+  assert.equal(settledB.state, "failed");
+  assert.equal(settledB.guest, null);
+
+  await worldB.boxes.sweep();
+  assert.deepEqual(fake.containers(), [winner.guest!.ref]);
+  assert.ok(boxVolumeName(winner.guest!.ref) in readVolumes(fake));
+
+  const overwritten = await worldA.boxes.update(
+    { threadId: OPERATOR, id: winner.id, keptHome: true, enrolKey: settledB.enrolKey },
+    () => ({ state: "failed", guest: null }),
+  );
+  assert.equal(overwritten, null);
+  assert.equal((await worldA.boxes.find(winner.id))?.state, "ready");
+});
+
+test("maintenance sweep does not delete pre-existing Docker data after a failed attach", async () => {
+  const fake = fakeDockerHost({ failStart: true });
+  seedHomeVolume(fake, "bxsweepdocker");
+  const dockerVol = boxVolumeName(containerName("bxsweepdocker"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxsweepdocker"), "test")]);
+  const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const { boxes } = multiBackendWorld([{ id: "docker", backend }]);
+
+  const failed = await addMachine(boxes, { home: "bxsweepdocker", name: "fail-start" });
+  assert.equal(failed.state, "failed");
+  assert.ok(dockerVol in readVolumes(fake));
+  assert.ok(homeVolumeName("bxsweepdocker") in readVolumes(fake));
+
+  await boxes.sweep();
+  assert.ok(dockerVol in readVolumes(fake), "sweep maintenance must keep pre-existing Docker data while home volume is kept");
+  assert.ok(homeVolumeName("bxsweepdocker") in readVolumes(fake));
+
+  const hostPath = join(fake.root, "host.json");
+  const host = JSON.parse(readFileSync(hostPath, "utf8")) as Record<string, unknown>;
+  delete host.failStart;
+  writeFileSync(hostPath, JSON.stringify(host));
+
+  const retried = await addMachine(boxes, { home: "bxsweepdocker", name: "retry-ok" });
+  assert.equal(retried.state, "ready", retried.error ?? "");
+  assert.ok(dockerVol in readVolumes(fake));
+});
+
+test("thread release starting during capacity check cannot delete the home or forget the operator record", async () => {
+  const fake = fakeDockerHost();
+  const baseBackend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  let holdCapacity = false;
+  let capacityEntered!: () => void;
+  const waitCapacity = new Promise<void>((resolve) => {
+    capacityEntered = resolve;
+  });
+  let releaseCapacity!: () => void;
+  const gateCapacity = new Promise<void>((resolve) => {
+    releaseCapacity = resolve;
+  });
+  const origCapacity = baseBackend.capacity.bind(baseBackend);
+  baseBackend.capacity = async (...args) => {
+    if (holdCapacity) {
+      capacityEntered();
+      await gateCapacity;
+    }
+    return origCapacity(...args);
+  };
+
+  const { boxes, setThreadState } = multiBackendWorld([{ id: "docker", backend: baseBackend }]);
+  const tBox = await boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: BY_COMMAND });
+  const settled = (await boxes.settled(tBox))!;
+  writeFileSync(join(fake.home(settled.guest!.ref), "data.txt"), "keep\n");
+  execFileSync(fake.binary, ["container", "rm", "--force", settled.guest!.ref]);
+  await boxes.sweep();
+  assert.equal((await boxes.find(settled.id))?.state, "gone");
+
+  holdCapacity = true;
+  const addPromise = addMachine(boxes, { home: settled.id, name: "takeover", force: true });
+  await waitCapacity;
+
+  setThreadState("ended");
+  const releasePromise = boxes.releaseThread(THREAD, "archived");
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  releaseCapacity();
+
+  const [addResult] = await Promise.allSettled([addPromise, releasePromise]);
+  assert.equal(addResult.status, "rejected");
+  assert.equal((addResult.reason as BoxError).code, "release_pending");
+  assert.equal(await boxes.find(settled.id), null);
+});
+
+test("reconciliation keeps old kept snapshots marked boxGone and unkeepForRelease skips them", async () => {
+  const fake = fakeDockerHost();
+  fake.withIdentityReset("bbbox/linux:1", 9);
+  const state = world({
+    markersOn: true,
+    backend: (storage) => new DockerBackend(dockerConfig(OFF), testContext(storage, "test", { id: "fake" }), { binary: fake.binary, readyTimeoutMs: 2_000 }) as never,
+  });
+  const first = await addMachine(state.boxes, { name: "snap-orig" });
+  assert.equal(first.state, "ready", first.error ?? "");
+  const taken = await state.snapshots.take(COMMAND, first, standing(first));
+  const snapId = taken.snapshot!.id;
+  await state.snapshots.keep({ is: "person" }, standing(first), snapId, { days: 7 });
+
+  await state.boxes.release(OPERATOR, first.id, "remove keeping snapshot", BY_COMMAND);
+  const afterRelease = state.store.record(snapId);
+  assert.ok(afterRelease?.boxGone !== null);
+  assert.ok(afterRelease?.keptUntil !== null);
+
+  seedHomeVolume(fake, first.id);
+  state.tick(60_000);
+  const replacement = await addMachine(state.boxes, { home: first.id, name: "snap-reborn" });
+  assert.equal(replacement.state, "ready", replacement.error ?? "");
+
+  state.tick(60_000);
+  await state.snapshots.sweep();
+  const afterSweep = state.store.record(snapId);
+  assert.ok(afterSweep?.boxGone !== null, "reconciliation must not clear boxGone for an earlier life's snapshot");
+
+  const unkept = await state.snapshots.unkeepForRelease(replacement, BY_COMMAND);
+  assert.deepEqual(unkept, []);
+  const finalRecord = state.store.record(snapId);
+  assert.ok(finalRecord?.keptUntil !== null, "earlier life's kept snapshot must remain kept");
+});
+
+test("unnamed --home add refuses a backend marked only-when-named and succeeds with --on", async () => {
+  const fake = fakeDockerHost();
+  seedHomeVolume(fake, "bxnamedonly");
+  const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const { boxes } = multiBackendWorld([{ id: "docker", backend }], {
+    onlyWhenNamed: (id) => id === "docker",
+  });
+
+  const refused = await rejection(addMachine(boxes, { home: "bxnamedonly", name: "no-on" }));
+  assert.equal((refused as BoxError).code, "unknown_provider");
+
+  const ok = await addMachine(boxes, { home: "bxnamedonly", on: "docker", name: "with-on" });
+  assert.equal(ok.state, "ready", ok.error ?? "");
+  assert.equal(ok.backend, "docker");
+});
+
+test("stats report and monthly folding attribute each reused box life's running time to its own size", () => {
+  const dir = tempDir("stats-life-id");
+  const mainDb = new Database(join(dir, "main.db"));
+  const files = openBoxFiles({ database: () => mainDb as never }, { log: BOX_LOG_MIGRATIONS, history: BOX_HISTORY_MIGRATIONS, snapshots: [] });
+  const hour = 60 * 60_000;
+  const day = Date.UTC(2026, 5, 10, 8, 0, 0);
+  const store = new BoxLogStore({ file: files.log, now: () => day + 6 * hour });
+
+  const small = { cores: 2, memoryMiB: 4096, diskGiB: null, gpu: "none" };
+  const large = { cores: 8, memoryMiB: 16384, diskGiB: null, gpu: "none" };
+  store.record({ box: "bxstatsize", thread: OPERATOR, name: "small-one", kind: "made", at: day, by: BY_COMMAND, backend: "docker", power: "running", facts: { from: "cold", kind: "linux", os: "linux", backend: "docker", size: small } });
+  store.record({ box: "bxstatsize", thread: OPERATOR, name: "small-one", kind: "ready", at: day + 1_000, by: BY_COMMAND, backend: "docker", power: "running" });
+  store.record({ box: "bxstatsize", thread: OPERATOR, name: "small-one", kind: "released", at: day + 1_000 + 2 * hour, by: BY_COMMAND, backend: "docker", power: "none" });
+
+  store.record({ box: "bxstatsize", thread: OPERATOR, name: "large-two", kind: "made", at: day + 3 * hour, by: BY_COMMAND, backend: "docker", power: "running", facts: { from: "cold", kind: "linux", os: "linux", backend: "docker", size: large } });
+  store.record({ box: "bxstatsize", thread: OPERATOR, name: "large-two", kind: "ready", at: day + 3 * hour + 1_000, by: BY_COMMAND, backend: "docker", power: "running" });
+  store.record({ box: "bxstatsize", thread: OPERATOR, name: "large-two", kind: "released", at: day + 3 * hour + 1_000 + hour, by: BY_COMMAND, backend: "docker", power: "none" });
+
+  const data = store.statsData();
+  const report = statsReport(
+    data,
+    { from: { year: 2026, month: 6, day: 10 }, to: { year: 2026, month: 6, day: 10 }, by: "day", group: "size", filters: {} },
+    day + 6 * hour,
+    "UTC",
+  );
+  const machines = report.holders.find((holder) => holder.holder === "machines")!;
+  const bySize = new Map(machines.groups!.map((group) => [group.key, group.totals.boxHours]));
+  assert.equal(bySize.get("2/4096//none"), 2);
+  assert.equal(bySize.get("8/16384//none"), 1);
+
+  const folded = foldMonths(data.lives, data.spans, data.failures, data.transfers, day + 6 * hour, "UTC");
+  const foldedByCores = new Map(folded.rows.map((row) => [row.size?.cores, row.boxMs]));
+  assert.equal(foldedByCores.get(2), 2 * hour + 1_000);
+  assert.equal(foldedByCores.get(8), hour + 1_000);
+  mainDb.close();
+});
+
+test("box history stays scoped to the replacement life after the replacement goes away or fails", async () => {
+  const dir = tempDir("history-after-gone");
+  const mainDb = new Database(join(dir, "main.db"));
+  const files = openBoxFiles({ database: () => mainDb as never }, { log: BOX_LOG_MIGRATIONS, history: BOX_HISTORY_MIGRATIONS, snapshots: [] });
+  const logStore = new BoxLogStore({ file: files.log, now: () => 20_000 });
+
+  const fake = fakeDockerHost();
+  const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const { boxes } = multiBackendWorld([{ id: "docker", backend }], { events: logStore });
+
+  const first = await addMachine(boxes, { name: "first" });
+  writeFileSync(join(fake.home(first.guest!.ref), "f.txt"), "1");
+  await boxes.stop(OPERATOR, first.id, undefined, BY_COMMAND);
+  await boxes.release(OPERATOR, first.id, "keep", BY_COMMAND);
+
+  const second = await addMachine(boxes, { home: first.id, name: "second" });
+  assert.equal(second.state, "ready", second.error ?? "");
+  assert.ok(logStore.events(first.id).every((event) => event.name === "second"));
+  assert.equal(logStore.latest(first.id, ["stopped"]), null);
+
+  execFileSync(fake.binary, ["container", "rm", "--force", second.guest!.ref]);
+  await boxes.sweep();
+  assert.equal((await boxes.find(first.id))?.state, "gone");
+
+  const afterGone = logStore.events(first.id);
+  assert.ok(afterGone.length > 0);
+  assert.ok(afterGone.every((event) => event.name === "second"), `found earlier life events: ${afterGone.map((e) => `${e.name}:${e.kind}`).join(", ")}`);
+  assert.equal(logStore.latest(first.id, ["stopped"]), null);
+  mainDb.close();
 });

@@ -7,7 +7,7 @@
 
 import type { BbPluginApi, MachineBootstrapRequest, PluginMachineProviderDeclaration } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { describeError, isActive, type BoxRecord, type Boxes } from "../core/boxes.ts";
+import { describeError, isActive, ownedByThread, type BoxRecord, type Boxes } from "../core/boxes.ts";
 import { PRESETS } from "../core/sizes.ts";
 import { executor } from "./enrol.ts";
 import { PRODUCT } from "../brand.ts";
@@ -131,9 +131,19 @@ export function newBoxProvider(deps: NewBoxDeps): PluginMachineProviderDeclarati
       await releaseFailed(boxes, key);
       return { status: "removed" };
     },
-    async remove({ resource }) {
-      const boxId = (resource as { boxId?: unknown }).boxId;
-      if (typeof boxId === "string") await release(await boxes.find(boxId), "BB removed the thread's machine");
+    async remove(removal) {
+      const boxId = (removal.resource as { boxId?: unknown }).boxId;
+      const hostId = typeof (removal as { hostId?: unknown }).hostId === "string" ? (removal as { hostId: string }).hostId : null;
+      if (typeof boxId === "string") {
+        const found = await boxes.find(boxId);
+        const isOriginalThreadMachine =
+          found !== null &&
+          found.role === "machine" &&
+          ownedByThread(found.threadId) &&
+          !found.keptHome &&
+          (!hostId || !found.enrol.hostId || found.enrol.hostId === hostId);
+        if (isOriginalThreadMachine) await release(found, "BB removed the thread's machine");
+      }
       return { status: "removed" };
     },
   };

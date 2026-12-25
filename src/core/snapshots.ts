@@ -1285,7 +1285,7 @@ export class Snapshots {
 
   async unkeepForRelease(box: Pick<BoxRecord, "id" | "name">, by: Actor): Promise<SnapshotRecord[]> {
     this.#requireStore("stops keeping");
-    const waiting = this.#ledger.records({ box: box.id }).filter((record) => record.keptUntil !== null && record.guest !== "held-copy");
+    const waiting = this.#ledger.records({ box: box.id }).filter((record) => record.boxGone === null && record.keptUntil !== null && record.guest !== "held-copy");
     const unkept: SnapshotRecord[] = [];
     for (const record of waiting) unkept.push(await this.#deps.boxes.inTurn(box.id, () => this.#unkeepNow(record.id, by, `box ${box.name} was released with it, as you asked`)));
     return unkept;
@@ -4222,7 +4222,15 @@ export class Snapshots {
       const held = listing.find((each) => each.id === record.id && each.guest.ref === record.livesOn.ref) ?? preferred.get(record.id);
       if (held) {
         const state = held.state === "complete" ? "ready" : held.state === "incomplete" ? "incomplete" : record.state;
-        const back = record.boxGone && boxes.has(record.box.id) ? { boxGone: null, foundAt: null } : {};
+        const candidate = boxes.get(record.box.id);
+        const sameLife =
+          candidate !== undefined &&
+          candidate.backend === backend.id &&
+          !candidate.keptHome &&
+          record.boxGone?.how !== "released" &&
+          record.boxGone?.how !== "forgotten" &&
+          candidate.createdAt <= record.takenAt;
+        const back = record.boxGone && sameLife ? { boxGone: null, foundAt: null } : {};
         const later = held.keptUntil !== null && held.keptUntil > now && (record.keptUntil === null || held.keptUntil > record.keptUntil);
         if (later) this.#deps.log?.(`Took the keep date of snapshot ${record.id} of box ${record.box.name}, ${utcDay(held.keptUntil!)}, from its label on ${where(record)}: it is later than bb-box's record${record.keptUntil === null ? ", which had none" : ` of ${utcDay(record.keptUntil)}`}.`);
         const change = {
@@ -4293,7 +4301,7 @@ export class Snapshots {
   }
 
   #recordAgain(backend: Backend, held: HeldSnapshot, box: BoxRecord | null, now: number): SnapshotRecord {
-    const live = box !== null && box.backend === backend.id;
+    const live = box !== null && box.backend === backend.id && !box.keptHome && (held.takenAt === null || box.createdAt <= held.takenAt);
     const takenAt = held.takenAt ?? now;
     const names = new Set(this.#ledger.records({ box: held.box }).map((record) => record.name));
     const kept = held.keptUntil !== null && held.keptUntil > now;

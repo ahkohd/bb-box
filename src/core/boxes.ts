@@ -1707,13 +1707,20 @@ export class Boxes {
   }
 
   async #forget(box: BoxRecord, how: "released" | "forgotten" = "released"): Promise<void> {
-    const everyRecord = new Set([recordKey(box.threadId, box.id), ...(await this.#deps.kv.list("box/")).filter((key) => boxIdOfKey(key) === box.id)]);
-    for (const key of everyRecord) await this.#deps.kv.delete(key);
-    await this.#deps.kv.delete(indexKey(box.id));
-    await this.#deps.kv.delete(envFileKey(box.id));
-    await this.#forgetGpuPlan(box.id);
-    this.#deps.reach?.forget(box.id);
-    this.#powerCheckedAt.delete(box.id);
+    const indexed = await this.#deps.kv.get<string>(indexKey(box.id));
+    const sameHolder = indexed === null || indexed === box.threadId;
+    const ownKey = recordKey(box.threadId, box.id);
+    if (sameHolder) {
+      const everyRecord = new Set([ownKey, ...(await this.#deps.kv.list("box/")).filter((key) => boxIdOfKey(key) === box.id)]);
+      for (const key of everyRecord) await this.#deps.kv.delete(key);
+      await this.#deps.kv.delete(indexKey(box.id));
+      await this.#deps.kv.delete(envFileKey(box.id));
+      await this.#forgetGpuPlan(box.id);
+      this.#deps.reach?.forget(box.id);
+      this.#powerCheckedAt.delete(box.id);
+    } else {
+      await this.#deps.kv.delete(ownKey);
+    }
     this.#deps.recorded?.(box, true);
     this.#deps.ended?.(box, how);
     this.#deps.notify(box.threadId);
@@ -1750,10 +1757,14 @@ export class Boxes {
   }
 
   /** Applies a change to the stored record. Null when the box is gone. */
-  update(box: Pick<BoxRecord, "threadId" | "id">, change: (current: BoxRecord) => Partial<BoxRecord>): Promise<BoxRecord | null> {
+  update(
+    box: Pick<BoxRecord, "threadId" | "id"> & Partial<Pick<BoxRecord, "keptHome" | "enrolKey">>,
+    change: (current: BoxRecord) => Partial<BoxRecord>,
+  ): Promise<BoxRecord | null> {
     return this.#locked(box.threadId, async () => {
       const current = await this.#read(box.threadId, box.id);
       if (!current) return null;
+      if (box.keptHome && box.enrolKey && current.enrolKey !== box.enrolKey) return null;
       const changed = { ...current, ...change(current) };
       const written = await this.#write(changed.state === current.state ? changed : { ...changed, ...diedAtOn(changed, this.#now()) });
       if (written.restoring && !current.restoring) await this.#deps.kv.delete(envFileKey(box.id));
@@ -2456,60 +2467,48 @@ export class Boxes {
     if (!sized.ok) throw new BoxError("invalid_size", sized.message);
 
     const box = await this.#homeQueue(homeBoxId, async () => {
-      const existingBefore = await this.find(homeBoxId);
-      if (existingBefore) {
-        await checkExistingForKeptHome(existingBefore, {
+      const preExisting = await this.find(homeBoxId);
+      if (preExisting) {
+        await checkExistingForKeptHome(preExisting, {
           force: input.force === true,
-          busyWith: this.#deps.busyWith?.(existingBefore) ?? null,
+          busyWith: this.#deps.busyWith?.(preExisting) ?? null,
           inFlight: this.#work.has(homeBoxId) || this.#acquiring.has(homeBoxId),
           thread: (tid) => this.#ask(tid),
         });
       }
-      const chosen = await findKeptHomeOffer({
-        offers: candidateOffers,
-        activeBackends,
-        named: named !== null,
-        boxId: homeBoxId,
-        kind: wanted,
-      });
-      this.#takingGpu([chosen], wanted, askedGpu, gpuAsked, forAgent, gpuFromSetting);
-      const sizeFor = (candidate: OfferedKind): MachineSize => {
-        if (requestedPreset) {
-          const mapped = candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.find((entry) => entry.preset === requestedPreset)?.size;
-          if (mapped) return mapped;
+      return this.#chain(homeBoxId, async () => {
+        const existingBefore = await this.find(homeBoxId);
+        if (existingBefore) {
+          await checkExistingForKeptHome(existingBefore, {
+            force: input.force === true,
+            busyWith: this.#deps.busyWith?.(existingBefore) ?? null,
+            inFlight: this.#acquiring.has(homeBoxId),
+            thread: (tid) => this.#ask(tid),
+          });
         }
-        return sized.size;
-      };
-      return this.#admission.run(() =>
-        this.#locked(OPERATOR, async () => {
-          const existing = await this.find(homeBoxId);
-          let replacedThread: string | null = null;
-          if (existing) {
-            const checked = await checkExistingForKeptHome(existing, {
-              force: input.force === true,
-              busyWith: this.#deps.busyWith?.(existing) ?? null,
-              inFlight: this.#work.has(homeBoxId) || this.#acquiring.has(homeBoxId),
-              thread: (tid) => this.#ask(tid),
-            });
-            replacedThread = checked.replacedThread;
-            if (existing.state === "failed" && existing.backend !== chosen.backend.id) {
-              const priorBackend = activeBackends.find((backend) => backend.id === existing.backend);
-              if (priorBackend) {
-                const priorGuests = await priorBackend.held(undefined);
-                const lingering = priorGuests.find((guest) => guest.owner?.boxId === homeBoxId);
-                if (lingering) {
-                  throw new BoxError("home_in_use", `Guest ${lingering.ref} of box ${homeBoxId} still exists on ${existing.backendLabel}.`);
-                }
-              } else if (existing.guest) {
-                throw new BoxError("home_in_use", `Failed box ${homeBoxId} still records guest ${existing.guest.ref} on ${existing.backendLabel}.`);
-              }
-            }
+        const chosen = await findKeptHomeOffer({
+          offers: candidateOffers,
+          activeBackends,
+          named: named !== null,
+          boxId: homeBoxId,
+          kind: wanted,
+        });
+        if (!named && this.onlyWhenNamed(chosen.backend.id)) {
+          const refusal = namedOnlyRefusal(input.kind, [this.#providerName(chosen.backend)]);
+          throw new BoxError("unknown_provider", refusal.person, refusal.agent);
+        }
+        this.#takingGpu([chosen], wanted, askedGpu, gpuAsked, forAgent, gpuFromSetting);
+        const sizeFor = (candidate: OfferedKind): MachineSize => {
+          if (requestedPreset) {
+            const mapped = candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.find((entry) => entry.preset === requestedPreset)?.size;
+            if (mapped) return mapped;
           }
-          const operatorBoxes = await this.list(OPERATOR);
-          const taken = new Set(operatorBoxes.filter((each) => each.state !== "gone" && each.id !== homeBoxId).map((each) => each.name));
-          if (input.name !== undefined && taken.has(input.name)) throw new BoxError("invalid_name", `There is a machine called ${input.name} already.`);
-          const name = input.name ?? generateName(await this.#liveNames(taken), this.#random);
-          const createdAt = this.#now();
+          return sized.size;
+        };
+        const { written, replaced } = await this.#admission.run(async () => {
+          const operatorBoxesBefore = await this.list(OPERATOR);
+          const takenBefore = new Set(operatorBoxesBefore.filter((each) => each.state !== "gone" && each.id !== homeBoxId).map((each) => each.name));
+          if (input.name !== undefined && takenBefore.has(input.name)) throw new BoxError("invalid_name", `There is a machine called ${input.name} already.`);
           await this.#place(
             { threadId: OPERATOR, named, forAgent, gpuFor, sizeFor: (candidate) => withGpu(sizeFor(candidate), gpuFor(candidate.kind)) },
             [chosen],
@@ -2517,57 +2516,103 @@ export class Boxes {
             withGpu(sized.size, askedGpu),
             features,
           );
-          if (existing) {
-            if (existing.enrol.hostId && existing.role !== "machine" && this.#deps.unenrol) {
-              await this.#deps.unenrol(existing).catch((error) => this.#deps.logError("unenrol replaced box", error));
-            }
-            const everyRecord = new Set([recordKey(existing.threadId, existing.id), ...(await this.#deps.kv.list("box/")).filter((key) => boxIdOfKey(key) === existing.id)]);
-            for (const key of everyRecord) await this.#deps.kv.delete(key);
-            this.#deps.ended?.(existing, "released");
-            this.#deps.recorded?.(existing, true);
-            if (existing.threadId !== OPERATOR) this.#deps.notify(existing.threadId);
-          }
-          await this.#deps.kv.delete(envFileKey(homeBoxId));
-          await this.#forgetGpuPlan(homeBoxId);
-          this.#powerCheckedAt.delete(homeBoxId);
-          this.#deps.reach?.forget(homeBoxId);
-          await this.#deps.resetBoxState?.(homeBoxId);
+          const lockFor = <T>(holderThread: string | null, task: () => Promise<T>): Promise<T> =>
+            holderThread && holderThread !== OPERATOR ? this.#lockedPair(holderThread, OPERATOR, task) : this.#locked(OPERATOR, task);
+          let lockedHolder = existingBefore?.threadId ?? null;
+          let committed: { readonly written: BoxRecord; readonly replaced: BoxRecord | null } | null = null;
+          while (!committed) {
+            let retryHolder: string | null = null;
+            committed = await lockFor(lockedHolder, async () => {
+              const existing = await this.find(homeBoxId);
+              if (existing && existing.threadId !== OPERATOR && existing.threadId !== lockedHolder) {
+                retryHolder = existing.threadId;
+                return null;
+              }
+              let replacedThread: string | null = null;
+              if (existing) {
+                const checked = await checkExistingForKeptHome(existing, {
+                  force: input.force === true,
+                  busyWith: this.#deps.busyWith?.(existing) ?? null,
+                  inFlight: this.#acquiring.has(homeBoxId),
+                  thread: (tid) => this.#ask(tid),
+                });
+                replacedThread = checked.replacedThread;
+                if (existing.state === "failed" && existing.backend !== chosen.backend.id) {
+                  const priorBackend = activeBackends.find((backend) => backend.id === existing.backend);
+                  if (priorBackend) {
+                    const priorGuests = await priorBackend.held(undefined);
+                    const lingering = priorGuests.find((guest) => guest.owner?.boxId === homeBoxId);
+                    if (lingering) {
+                      throw new BoxError("home_in_use", `Guest ${lingering.ref} of box ${homeBoxId} still exists on ${existing.backendLabel}.`);
+                    }
+                  } else if (existing.guest) {
+                    throw new BoxError("home_in_use", `Failed box ${homeBoxId} still records guest ${existing.guest.ref} on ${existing.backendLabel}.`);
+                  }
+                }
+              }
+              const operatorBoxes = await this.list(OPERATOR);
+              const taken = new Set(operatorBoxes.filter((each) => each.state !== "gone" && each.id !== homeBoxId).map((each) => each.name));
+              if (input.name !== undefined && taken.has(input.name)) throw new BoxError("invalid_name", `There is a machine called ${input.name} already.`);
+              const name = input.name ?? generateName(await this.#liveNames(taken), this.#random);
+              const createdAt = this.#now();
+              if (existing) {
+                const everyRecord = new Set([recordKey(existing.threadId, existing.id), ...(await this.#deps.kv.list("box/")).filter((key) => boxIdOfKey(key) === existing.id)]);
+                for (const key of everyRecord) await this.#deps.kv.delete(key);
+              }
+              await this.#deps.kv.delete(envFileKey(homeBoxId));
+              await this.#forgetGpuPlan(homeBoxId);
+              this.#powerCheckedAt.delete(homeBoxId);
+              this.#deps.reach?.forget(homeBoxId);
+              await this.#deps.resetBoxState?.(homeBoxId);
 
-          const record: BoxRecord = {
-            id: homeBoxId,
-            threadId: OPERATOR,
-            projectId: null,
-            name,
-            kind: chosen.kind.id,
-            kindLabel: chosen.kind.label,
-            requires: [...new Set([...chosen.kind.requires, ...features])],
-            capabilities: chosen.kind.capabilities,
-            backend: chosen.backend.id,
-            backendLabel: chosen.backend.label,
-            nature: chosen.backend.nature,
-            role: "box",
-            size: withGpu(sizeFor(chosen), gpuFor(chosen.kind)),
-            ...(requestedPreset ? { requestedPreset } : {}),
-            guest: null,
-            state: "acquiring",
-            error: null,
-            createdAt,
-            readyAt: null,
-            releaseRequestedAt: null,
-            keepHome: true,
-            keptHome: true,
-            enrolKey: enrolKeyForKeptHome(homeBoxId, this.#random),
-            ...(replacedThread ? { replacedThread } : {}),
-            resetAt: null,
-            timings: {},
-            enrol: { state: "off", hostId: null, error: null },
-          };
-          await this.#deps.kv.set(indexKey(record.id), record.threadId);
-          const written = await this.#write(record);
-          this.#event(written, "made", who, { at: createdAt, power: "running", facts: madeFacts(written, "cold", await asking) });
-          return written;
-        }),
-      );
+              const record: BoxRecord = {
+                id: homeBoxId,
+                threadId: OPERATOR,
+                projectId: null,
+                name,
+                kind: chosen.kind.id,
+                kindLabel: chosen.kind.label,
+                requires: [...new Set([...chosen.kind.requires, ...features])],
+                capabilities: chosen.kind.capabilities,
+                backend: chosen.backend.id,
+                backendLabel: chosen.backend.label,
+                nature: chosen.backend.nature,
+                role: "box",
+                size: withGpu(sizeFor(chosen), gpuFor(chosen.kind)),
+                ...(requestedPreset ? { requestedPreset } : {}),
+                guest: null,
+                state: "acquiring",
+                error: null,
+                createdAt,
+                readyAt: null,
+                releaseRequestedAt: null,
+                keepHome: true,
+                keptHome: true,
+                enrolKey: enrolKeyForKeptHome(homeBoxId, this.#random),
+                ...(replacedThread ? { replacedThread } : {}),
+                resetAt: null,
+                timings: {},
+                enrol: { state: "off", hostId: null, error: null },
+              };
+              await this.#deps.kv.set(indexKey(record.id), record.threadId);
+              const created = await this.#write(record);
+              this.#event(created, "made", who, { at: createdAt, power: "running", facts: madeFacts(created, "cold", await asking) });
+              return { written: created, replaced: existing };
+            });
+            if (retryHolder !== null) lockedHolder = retryHolder;
+          }
+          return committed;
+        });
+        if (replaced) {
+          if (replaced.enrol.hostId && replaced.role !== "machine" && this.#deps.unenrol) {
+            await this.#deps.unenrol(replaced).catch((error) => this.#deps.logError("unenrol replaced box", error));
+          }
+          this.#deps.ended?.(replaced, "released");
+          this.#deps.recorded?.(replaced, true);
+          if (replaced.threadId !== OPERATOR) this.#deps.notify(replaced.threadId);
+        }
+        return written;
+      });
     });
     this.#startAcquire(box);
     return box;
@@ -6204,7 +6249,12 @@ export class Boxes {
         signal?.throwIfAborted();
         try {
           // A reused reference may hold another box's guest now. Only an acquire's guest may not name its box yet.
-          const record = byRef.get(guest.ref)?.find((box) => (guest.owner ? box.id === guest.owner.boxId : isAcquiring(box)));
+          const record = byRef.get(guest.ref)?.find((box) => {
+            if (!guest.owner) return isAcquiring(box);
+            if (box.id !== guest.owner.boxId) return false;
+            if (box.keptHome && box.enrolKey && guest.owner.enrolKey !== box.enrolKey) return false;
+            return true;
+          });
           if (record) {
             seen.add(record.id);
             if (record.userspaceUpdate?.state === "updating" && !this.#work.has(record.id)) await this.#markUpdateCutShort(record);
@@ -6230,6 +6280,7 @@ export class Boxes {
           if (owned) {
             // Its box has another guest now, or none, as after an acquire that tried again or failed.
             if (isAcquiring(owned) || this.#work.has(owned.id)) continue;
+            if (owned.keptHome && (!owned.enrolKey || owner.enrolKey !== owned.enrolKey)) continue;
             if (await this.#releaseLeftover(backend, guest, `its box ${owned.name} ${owned.guest ? `has guest ${owned.guest.ref} now` : "holds no guest"}`, signal, false, owned.guest ? "keep" : homeAtRelease(owned))) leftovers++;
             else guarded++;
             continue;

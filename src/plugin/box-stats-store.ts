@@ -388,6 +388,7 @@ function madeUnder(row: LifeRow): { readonly thread: string; readonly project: s
 function lifeOf(row: LifeRow): BoxLife {
   const made = madeUnder(row);
   return {
+    life: row.id,
     box: row.box,
     holder: holderOf(row.thread),
     thread: row.thread,
@@ -438,16 +439,17 @@ function transfersOf(rows: readonly TransferRow[]): BoxTransfer[] {
   return rows.flatMap((row) => {
     const holder = holderOf(row.thread);
     const way = transferWay({ holder, thread: row.thread }, { holder: holderOf(row.to_thread), thread: row.to_thread });
-    return way ? [{ box: row.box, holder, thread: row.thread, project: row.project, at: row.at, way }] : [];
+    return way ? [{ life: row.life, box: row.box, holder, thread: row.thread, project: row.project, at: row.at, way }] : [];
   });
 }
 
 function failureOf(row: FailureRow): BoxFailure {
-  return { box: row.box, holder: holderOf(row.thread), thread: row.thread, project: row.project, at: row.at, kind: row.kind };
+  return { life: row.life, box: row.box, holder: holderOf(row.thread), thread: row.thread, project: row.project, at: row.at, kind: row.kind };
 }
 
 function spanOf(row: SpanRow & { box: string }): BoxSpan {
   return {
+    life: row.life,
     box: row.box,
     holder: holderOf(row.thread),
     thread: row.thread,
