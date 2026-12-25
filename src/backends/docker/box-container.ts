@@ -99,7 +99,7 @@ export function homeVolumeCreateArgs(volume: string, boxId: string, installId: s
 }
 
 export function homeVolumesArgs(installId: string): readonly string[] {
-  return ["volume", "ls", "--filter", `label=${LABELS.install}=${installId}`, "--filter", `label=${HOME_LABEL}=true`, "--format", "{{.Name}}"];
+  return ["volume", "ls", "--filter", "dangling=true", "--filter", `label=${LABELS.install}=${installId}`, "--filter", `label=${HOME_LABEL}=true`, "--format", "{{.Name}}"];
 }
 
 export function boxVolumeName(containerName: string): string {

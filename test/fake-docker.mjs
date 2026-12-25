@@ -1009,6 +1009,7 @@ switch (command) {
       for (const [name, volume] of Object.entries(volumes())) {
         const labels = volume.Labels ?? {};
         const matches = filters.every((filter) => {
+          if (filter === "dangling=true") return !inUse(name);
           if (!filter.startsWith("label=")) return true;
           const body = filter.slice("label=".length);
           const [key, ...parts] = body.split("=");

@@ -653,7 +653,7 @@ interface RebuildPlan {
 }
 
 const KEPT_HOMES_CHECK = ["docker.home-volumes", "Kept home volumes"] as const;
-const KEPT_HOMES_DOCKER_CALLS = 2;
+const HOME_SIZE_TIMEOUT_MS = 120_000;
 
 export class DockerBackend implements Backend {
   readonly id: string;
@@ -2601,6 +2601,13 @@ export class DockerBackend implements Backend {
     let sizesCheckResult: DoctorCheck | null = null;
     const snapshotChecks: DoctorCheck[] = [];
     const keptHomesChecks: DoctorCheck[] = [];
+    let keptHomes: readonly string[] = [];
+    const keptHomesFailed = (error: unknown) => {
+      if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+      keptHomesChecks.push(isTimeoutAbort(signal)
+        ? makeCheck(...KEPT_HOMES_CHECK, "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL)
+        : makeCheck(...KEPT_HOMES_CHECK, "warn", message(error), "Check Docker's disk and try the doctor again."));
+    };
 
     let sandboxPending: { readonly profiles: CodexSandboxProfiles; readonly required: CodexSandboxRequiredResult } | null = null;
     const notes: string[] = [`This install's ID is ${this.#context.installId}. Its containers carry the label ${LABELS.install}=${this.#context.installId}.`];
@@ -3108,13 +3115,15 @@ export class DockerBackend implements Backend {
         }
       }
 
-      if (daemonCheck.status === "ok" && hasBudget(callNeededMs(KEPT_HOMES_DOCKER_CALLS))) {
-        try {
-          const kept = await this.#keptHomesCheck(signal);
-          if (kept) keptHomesChecks.push(kept);
-        } catch (error) {
-          if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
-          if (!isTimeoutAbort(signal)) keptHomesChecks.push(makeCheck(...KEPT_HOMES_CHECK, "warn", message(error), "Check Docker's disk and try the doctor again."));
+      if (daemonCheck.status === "ok") {
+        if (!hasBudget(callNeededMs(1))) {
+          keptHomesChecks.push(makeCheck(...KEPT_HOMES_CHECK, "skipped", SKIPPED_DOCTOR_TIME_LIMIT_DETAIL));
+        } else {
+          try {
+            keptHomes = await this.#keptHomeVolumes(signal);
+          } catch (error) {
+            keptHomesFailed(error);
+          }
         }
       }
 
@@ -3251,6 +3260,17 @@ export class DockerBackend implements Backend {
           details.join(" ") + " Neither CLI was run.",
         );
       }
+
+      if (keptHomes.length) {
+        keptHomesChecks.push(await this.#keptHomesCheck(keptHomes, async (args) => {
+          if (!hasBudget(runNeededMs(1, 1))) return null;
+          const timeoutMs = hasExplicitDeadline ? Math.min(HOME_SIZE_TIMEOUT_MS, remainingMs() - callNeededMs(1)) : HOME_SIZE_TIMEOUT_MS;
+          const started = this.#now();
+          const result = await this.#cli.run(args, { timeoutMs, signal });
+          containerRunSamplesMs.push(Math.max(0, this.#now() - started));
+          return result;
+        }, signal));
+      }
     } else {
       const detail = skipDetail();
       const requiredFix = timedOut() ? TIME_LIMIT_REQUIRED_FIX : null;
@@ -3316,29 +3336,52 @@ export class DockerBackend implements Backend {
     };
   }
 
-  async #keptHomesCheck(signal?: AbortSignal): Promise<DoctorCheck | null> {
+  async #keptHomeVolumes(signal?: AbortSignal): Promise<string[]> {
     const listed = await this.#cli.ok([...homeVolumesArgs(this.#context.installId)], { timeoutMs: 30_000, signal });
-    const kept: string[] = [];
-    for (const volume of listed.split("\n").map((line) => line.trim()).filter(Boolean)) {
-      const held = await this.#cli.ok(["container", "ls", "--all", "--quiet", "--filter", `volume=${volume}`], { timeoutMs: 30_000, signal });
-      if (!held.trim()) kept.push(volume);
-    }
-    if (!kept.length) return null;
+    return listed.split("\n").map((line) => line.trim()).filter(Boolean);
+  }
+
+  async #keptHomesCheck(kept: readonly string[], measure: (args: readonly string[]) => Promise<DockerResult | null>, signal?: AbortSignal): Promise<DoctorCheck> {
     const helper = DOCKER_KINDS.map((kind) => this.#config.images[kind]).find((image) => image);
     const sized: string[] = [];
+    let unmeasured = 0;
     for (const volume of kept) {
-      const du = helper ? await this.#cli.run(["run", "--rm", "--pull", "never", "--network", "none", "--entrypoint", "/bin/sh", "--volume", `${volume}:/from:ro`, helper, "-c", "du -sk /from"], { timeoutMs: 120_000, signal }) : null;
-      const kib = du?.exitCode === 0 ? Number(du.stdout.trim().split(/\s+/)[0]) : Number.NaN;
-      sized.push(Number.isFinite(kib) ? `${volume} (${(kib / 1024 ** 2).toFixed(1)} GiB)` : volume);
+      const kib = helper ? await this.#homeSizeKiB(volume, helper, measure, signal) : null;
+      if (kib === null) unmeasured += 1;
+      sized.push(kib === null ? volume : `${volume} (${(kib / 1024 ** 2).toFixed(1)} GiB)`);
     }
     const [id, name] = KEPT_HOMES_CHECK;
+    const left = unmeasured ? ` ${PRODUCT} has no size for ${unmeasured} of them: it measures only in the time the checks have left.` : "";
     return {
       id,
       name,
       status: "warn",
-      detail: `${this.#host} keeps ${kept.length} home ${kept.length === 1 ? "volume" : "volumes"} that no container uses: ${sized.join(", ")}. They hold the home of a removed machine. ${PRODUCT} never removes them.`,
+      detail: `${this.#host} keeps ${kept.length} home ${kept.length === 1 ? "volume" : "volumes"} that no container uses: ${sized.join(", ")}. They hold the home of a removed machine. ${PRODUCT} never removes them.${left}`,
       fix: `Remove one you do not need with docker volume rm <name>. To recover a home, mount the volume in a container: docker run --rm -it --volume <name>:/home/box ${helper ?? "<image>"} bash.`,
     };
+  }
+
+  async #homeSizeKiB(volume: string, image: string, measure: (args: readonly string[]) => Promise<DockerResult | null>, signal?: AbortSignal): Promise<number | null> {
+    const install = this.#context.installId;
+    const probe = `bbbox-disk-probe-${randomBytes(6).toString("hex")}`;
+    const args = [
+      "container", "run", "--rm", "--pull", "never", "--network", "none",
+      "--name", probe,
+      "--label", `${LABELS.backend}=docker`,
+      "--label", `${LABELS.install}=${install}`,
+      "--label", `${LABELS.doctorProbe}=${install}`,
+      "--entrypoint", "/bin/sh", "--volume", `${volume}:/from:ro`, image, "-c", "du -sk /from",
+    ];
+    try {
+      const du = await measure(args);
+      if (!du) return null;
+      if (du.timedOut) await this.#cli.run(["container", "rm", "--force", probe], { timeoutMs: 30_000, signal });
+      const kib = du.exitCode === 0 ? Number(du.stdout.trim().split(/\s+/)[0]) : Number.NaN;
+      return Number.isFinite(kib) ? kib : null;
+    } catch (error) {
+      if (signal?.aborted && !isTimeoutAbort(signal)) throw error;
+      return null;
+    }
   }
 
   #attachCheckApplies(): boolean {

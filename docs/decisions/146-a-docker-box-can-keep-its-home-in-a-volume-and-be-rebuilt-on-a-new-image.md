@@ -83,8 +83,10 @@ replaced.
 
 A kept volume is not removed by maintenance, and bb-box never reattaches it to
 another box: box IDs are not reused, so it is for recovery by hand. `bb box
-doctor` lists them under **Kept home volumes** with their sizes, and gives the
-`docker volume rm` command. `bb box forget`, which applies only to boxes whose
+doctor` lists them under **Kept home volumes**, and gives the `docker volume rm`
+command. One Docker call lists the volumes no container uses. It measures their
+sizes last, in the time the other checks leave, and names every volume whether
+or not it has a size for it. `bb box forget`, which applies only to boxes whose
 backend has left the settings, leaves the volume as it does the container. The
 setup guide's Remove section lists it with
 `docker volume ls --filter label=bbbox.home`.
@@ -319,3 +321,5 @@ gain volumes that hold files, so a test can see a file survive a rebuild.
     `--built-as`'s; a refresh and every builder with a temporary tag give the
     final name; an image labelled with another name is left alone; an unlabelled
     one is refreshed and judged.
+14. Doctor with many kept volumes: one listing call, every volume named, sizes
+    only in the time left, and no later check skipped for them.

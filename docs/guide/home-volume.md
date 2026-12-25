@@ -60,7 +60,7 @@ Every other release deletes the home volume with the box: a thread's own box whe
 
 While another container mounts the volume, such as one for a backup, Docker does not delete it. The machine then stays in the list as being released, and BB Box's sweep deletes the volume once it is free.
 
-A kept volume stays until you remove it. `bb box doctor` lists them under **Kept home volumes**, with sizes. To remove one:
+A kept volume stays until you remove it. `bb box doctor` lists them under **Kept home volumes**, with the sizes it has time to measure. To remove one:
 
 ```sh
 docker volume rm bbbox-<box ID>-home
