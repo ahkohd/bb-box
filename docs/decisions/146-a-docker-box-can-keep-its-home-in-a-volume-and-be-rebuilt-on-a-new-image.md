@@ -1,10 +1,10 @@
-# 145. A Docker box can keep its home in a volume and be rebuilt on a new image
+# 146. A Docker box can keep its home in a volume and be rebuilt on a new image
 
 Status: Proposed, 20 December 2026
 
 Extends: [041](041-every-linux-box-has-docker.md), [113](113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md), [125](125-the-box-users-npm-global-packages-have-a-folder-of-their-own.md), [136](136-nested-bubblewrap-on-docker-uses-two-explicit-profiles.md)
 
-Partly superseded by [146](146-a-rebuild-keeps-the-original-until-the-replacement-is-checked.md) on when a replacement is ready and how a rebuild rolls back.
+Partly superseded by [147](147-a-rebuild-keeps-the-original-until-the-replacement-is-checked.md) on when a replacement is ready and how a rebuild rolls back.
 
 ## Context
 
@@ -235,7 +235,7 @@ included.
 - `rebuild` is a new backend method that other backends may add. The core does
   not name Docker. A backend without it refuses with its name.
 - Measured on a real rootful Docker 29 host over SSH (see
-  [145-results](145-results.md)): the mount format, ownership, the nested
+  [146-results](146-results.md)): the mount format, ownership, the nested
   Bubblewrap probe with a volume at `/home/box`, a rebuild with the home and
   marker kept, the fall back to the old image, each refusal, the move of a home
   into a volume, and a kept and a deleted volume. Not measured: rootless
