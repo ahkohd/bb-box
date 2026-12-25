@@ -1884,24 +1884,24 @@ export class Boxes {
     return threadId ? this.#read(threadId, boxId) : null;
   }
 
-  async #transferredAwayBy(threadId: string, ref: string): Promise<BoxError | null> {
+  async #transferredAwayBy(threadId: string, ref: string, byId = false): Promise<BoxError | null> {
     let transferred: TransferredAway | null = null;
     try {
       transferred = this.#deps.events?.transferredAway?.(threadId, ref) ?? null;
     } catch (error) {
       this.#deps.logError("box log", error);
     }
-    if (!transferred) return null;
+    if (!transferred || (byId && transferred.box !== ref)) return null;
     const now = await this.find(transferred.box);
     return now && now.threadId !== threadId ? changedHands({ name: transferred.name, threadId }, now, "after-it-went") : null;
   }
 
   /** A thread's box by ID or friendly name. */
-  async get(threadId: string, ref: string): Promise<BoxRecord> {
+  async get(threadId: string, ref: string, options: { readonly byId?: boolean } = {}): Promise<BoxRecord> {
     const boxes = await this.list(threadId);
-    const box = boxes.find((candidate) => candidate.id === ref) ?? boxes.find((candidate) => candidate.name === ref);
+    const box = boxes.find((candidate) => candidate.id === ref) ?? (options.byId ? undefined : boxes.find((candidate) => candidate.name === ref));
     if (!box) {
-      const refusal = await this.#transferredAwayBy(threadId, ref);
+      const refusal = await this.#transferredAwayBy(threadId, ref, options.byId === true);
       if (refusal) throw refusal;
       const names = boxes.map((candidate) => candidate.name).join(", ");
       throw new BoxError("not_found", `This thread has no box "${ref}".${names ? ` Its boxes are: ${names}.` : " It has no boxes."}`);
@@ -3905,8 +3905,8 @@ export class Boxes {
    * sweep then tries again. A spare released this way is replaced then, not
    * at the next sweep (#129). `why` says who asked, for the log.
    */
-  async release(threadId: string, ref: string, why: string, who?: Actor, options: { readonly deleteHome?: boolean } = {}): Promise<BoxRecord | null> {
-    const box = await this.get(threadId, ref);
+  async release(threadId: string, ref: string, why: string, who?: Actor, options: { readonly deleteHome?: boolean; readonly byId?: boolean } = {}): Promise<BoxRecord | null> {
+    const box = await this.get(threadId, ref, { byId: options.byId });
     const left = await this.#release(box, why, who, RELEASE_GUEST, options.deleteHome === true);
     if (box.threadId === SPARES) void this.keepSpares();
     return left;
@@ -3919,7 +3919,7 @@ export class Boxes {
         ? {
             state: "releasing",
             releaseRequestedAt: current.releaseRequestedAt ?? this.#now(),
-            ...(deleteHome ? { deleteHome: true } : {}),
+            deleteHome,
             ...(check.is === "collect" && ownedByThread(current.threadId) ? { keepHome: true } : {}),
           }
         : {},

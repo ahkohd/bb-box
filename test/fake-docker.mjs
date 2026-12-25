@@ -490,6 +490,9 @@ function create(rest) {
     fail(`Error response from daemon: Conflict. The container name "/${name}" is already in use by container "${find(name)?.Id ?? "?"}". You have to remove (or rename) that container to be able to reuse that name.`);
   }
   mounts.push(...volumeSpecs.map(volumeMount));
+  for (const target of read("image-volumes.json", {})[image] ?? []) {
+    if (!mounts.some((mount) => mount.Target === target)) mounts.push(volumeMount(target));
+  }
   mkdirSync(join(dir(name), "etc"));
   const homeVolume = mounts.find((mount) => mount.Type === "volume" && mount.Target === "/home/box");
   if (homeVolume) {

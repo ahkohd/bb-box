@@ -477,7 +477,14 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const idle = options.force ? await app.threadsOn(box) : await app.checkInUse(box, "Releasing");
               if (options["delete-kept"]) await app.snapshots.unkeepForRelease(box, BY_COMMAND);
               const deleteHome = options["delete-home"] === true;
-              const outcome = removeMachineHomeOutcome(homeVolumeState(box.guest, app.backends.get(box.backend)), deleteHome);
+              const backend = app.backends.get(box.backend);
+              let home = homeVolumeState(box.guest, backend);
+              if (home.is === "unknown" && box.guest && backend?.homeVolumeNow) {
+                const resolved = await backend.homeVolumeNow(box.guest);
+                if (typeof resolved === "string" && resolved) home = { is: "volume", name: resolved };
+                else if (resolved === null) home = { is: "none" };
+              }
+              const outcome = removeMachineHomeOutcome(home, deleteHome);
               const left = await boxes.release(OPERATOR, box.id, "removed with bb box machines remove", BY_COMMAND, { deleteHome });
               if (left) {
                 const why = `Machine ${left.name} is still being removed: ${(left.error ?? "the backend has not finished").replace(/\.$/, "")}. The sweep keeps trying.`;

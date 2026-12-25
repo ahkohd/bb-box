@@ -3480,7 +3480,7 @@ test("your machines: removed in settings or in BB, without either waiting on the
   // Removed in settings: the release deletes its BB machine, and BB's removal calls back.
   const first = await addMachine(harness, app, { kind: "linux", name: "first" });
   bbOwned(first);
-  assert.deepEqual(await within(harness.behavior.callRpc("machines.remove", { box: "first" }), "removing in settings"), { box: null, error: null });
+  assert.deepEqual(await within(harness.behavior.callRpc("machines.remove", { box: first.id }), "removing in settings"), { box: null, error: null });
   assert.equal(await app.boxes.find(first.id), null);
 
   // Removed in BB: the box goes too.
@@ -3518,14 +3518,14 @@ test("your machines: removing or stopping one a thread is working on asks first 
   ]);
   const named = (await harness.behavior.callRpc("machines.list", null)) as { machines: { threads: { title: string | null }[] }[] };
   assert.deepEqual(named.machines[0]!.threads.map((thread) => thread.title), ["Build", "Say hello", "First prompt"]);
-  for (const method of ["machines.remove", "machines.stop"]) {
-    const asked = (await harness.behavior.callRpc(method, { box: "busy" })) as { box: { state: string }; threads: unknown[] };
+  for (const [method, ref] of [["machines.remove", box.id], ["machines.stop", "busy"]] as const) {
+    const asked = (await harness.behavior.callRpc(method, { box: ref })) as { box: { state: string }; threads: unknown[] };
     assert.equal(asked.box.state, "ready", method);
     assert.deepEqual(asked.threads, [{ id: "thr_worker", title: "Build", running: true }]);
   }
   const cli = await harness.behavior.runCli(["machines", "remove", "busy"]);
   assert.equal(cli.exitCode, 1);
-  assert.deepEqual(await harness.behavior.callRpc("machines.remove", { box: "busy", force: true }), { box: null, error: null });
+  assert.deepEqual(await harness.behavior.callRpc("machines.remove", { box: box.id, force: true }), { box: null, error: null });
 });
 
 test("a spare a thread started on through BB's picker becomes yours, not another thread's, and a new spare is made (036)", async (t) => {
@@ -10182,7 +10182,7 @@ test("bb box machines remove keeps a machine's home volume unless --delete-home,
 });
 
 test("bb box machines remove reports home none when a machine has no home volume, and does not report an unknown fact as none", async (t) => {
-  const { harness, app } = await startWithHomeVolume(t, {});
+  const { docker, harness, app } = await startWithHomeVolume(t, {});
   const plainJson = await harness.behavior.runCli(["machines", "remove", "worker", "--json"]);
   assert.equal(plainJson.exitCode, 0, plainJson.stderr);
   assert.equal(JSON.parse(plainJson.stdout ?? "").home, "none");
@@ -10211,6 +10211,7 @@ test("bb box machines remove reports home none when a machine has no home volume
   const fifth = await harness.behavior.runCli(["machines", "add", "linux", "--name", "worker5", "--no-wait", "--on", "docker"]);
   assert.equal(fifth.exitCode, 0, fifth.stderr);
   const unknownBox = await app.boxes.settled((await app.boxes.list(OPERATOR))[0]!);
+  execFileSync(docker.binary, ["container", "rm", "--force", unknownBox!.guest!.ref]);
   const { homeVolume: _removed, ...guestWithoutHome } = unknownBox!.guest!;
   await app.boxes.update(unknownBox!, () => ({ guest: guestWithoutHome }));
   const unknownJson = await harness.behavior.runCli(["machines", "remove", "worker5", "--json"]);
@@ -10280,4 +10281,75 @@ test("transfer text, box_status and box_release refusal say a machine's home vol
   const view = app.view((await app.boxes.find(machine.id))!);
   assert.equal(view.homeVolume, volume);
   assert.equal(view.usersMachine, true);
+});
+
+test("after a failed deleteHome removal, an unchecked machines.remove retry or CLI remove keeps the home volume", async (t) => {
+  const { docker, harness, app, machine } = await startWithHomeVolume(t);
+  const volume = `bbbox-${machine.id}-home`;
+  execFileSync(docker.binary, ["container", "create", "--name", "backup-1", "--cpus", "1", "--memory", "1024m", "--network", "bbbox", "--volume", `${volume}:/from:ro`, "bbbox/linux:1"]);
+
+  const failedRpc = (await harness.behavior.callRpc("machines.remove", { box: machine.id, deleteHome: true })) as { box: { state: string } | null; error: string | null };
+  assert.equal(failedRpc.box?.state, "releasing");
+  assert.ok(homeVolumesOf(docker.root).includes(volume));
+
+  execFileSync(docker.binary, ["container", "rm", "--force", "backup-1"]);
+  const retryRpc = (await harness.behavior.callRpc("machines.remove", { box: machine.id })) as { box: unknown; error: string | null };
+  assert.deepEqual(retryRpc, { box: null, error: null });
+  assert.ok(homeVolumesOf(docker.root).includes(volume));
+
+  const second = await harness.behavior.runCli(["machines", "add", "linux", "--name", "worker-cli", "--no-wait", "--on", "docker"]);
+  assert.equal(second.exitCode, 0, second.stderr);
+  const secondMachine = (await app.boxes.settled((await app.boxes.list(OPERATOR))[0]!))!;
+  const secondVolume = `bbbox-${secondMachine.id}-home`;
+  execFileSync(docker.binary, ["container", "create", "--name", "backup-2", "--cpus", "1", "--memory", "1024m", "--network", "bbbox", "--volume", `${secondVolume}:/from:ro`, "bbbox/linux:1"]);
+
+  const failedCli = await harness.behavior.runCli(["machines", "remove", "worker-cli", "--delete-home"]);
+  assert.equal(failedCli.exitCode, 1);
+  assert.ok(homeVolumesOf(docker.root).includes(secondVolume));
+
+  execFileSync(docker.binary, ["container", "rm", "--force", "backup-2"]);
+  const retryCli = await harness.behavior.runCli(["machines", "remove", "worker-cli"]);
+  assert.equal(retryCli.exitCode, 0, retryCli.stderr);
+  assert.equal(retryCli.stdout, `Removed machine worker-cli. Its home volume ${secondVolume} was kept.\n`);
+  assert.ok(homeVolumesOf(docker.root).includes(secondVolume));
+});
+
+test("stale machines.remove RPC bound to a removed machine's ID never falls back to another machine named after that ID", async (t) => {
+  const { docker, harness, app, machine: first } = await startWithHomeVolume(t);
+  const secondAdd = await harness.behavior.runCli(["machines", "add", "linux", "--name", first.id, "--no-wait", "--on", "docker"]);
+  assert.equal(secondAdd.exitCode, 0, secondAdd.stderr);
+  const second = (await app.boxes.settled((await app.boxes.list(OPERATOR)).find((box) => box.name === first.id)!))!;
+  const secondVolume = `bbbox-${second.id}-home`;
+
+  const removedFirst = await harness.behavior.runCli(["machines", "remove", "worker"]);
+  assert.equal(removedFirst.exitCode, 0, removedFirst.stderr);
+
+  for (const force of [false, true]) {
+    const stale = (await harness.behavior.callRpc("machines.remove", { box: first.id, force, deleteHome: true })) as { box: unknown; error: string | null };
+    assert.equal(stale.box, null);
+    assert.ok(stale.error, `force=${force} refuses missing ID`);
+  }
+  assert.ok(await app.boxes.find(second.id), "second machine stays");
+  assert.ok(homeVolumesOf(docker.root).includes(secondVolume), "second machine's home volume stays");
+});
+
+test("a custom image with an anonymous VOLUME at /home/box reports no kept home volume in view or CLI", async (t) => {
+  const { docker, harness, app } = await startWithHomeVolume(t, {});
+  writeFileSync(join(docker.root, "image-volumes.json"), JSON.stringify({ "bbbox/linux:1": ["/home/box"] }));
+  const added = await harness.behavior.runCli(["machines", "add", "linux", "--name", "anon", "--no-wait", "--on", "docker"]);
+  assert.equal(added.exitCode, 0, added.stderr);
+  const anon = (await app.boxes.settled((await app.boxes.list(OPERATOR)).find((box) => box.name === "anon")!))!;
+  const mount = docker.inspect(anon.guest!.ref).HostConfig.Mounts!.find((each) => each.Target === "/home/box");
+  assert.ok(mount?.Name);
+  assert.equal(app.view(anon).homeVolume, null);
+
+  const { homeVolume: _dropped, ...legacyGuest } = anon.guest!;
+  await app.boxes.update(anon, () => ({ guest: { ...legacyGuest, data: { ...legacyGuest.data, home: "volume" } } }));
+  assert.equal(app.view((await app.boxes.find(anon.id))!).homeVolume, undefined);
+
+  const removed = await harness.behavior.runCli(["machines", "remove", "anon", "--json"]);
+  assert.equal(removed.exitCode, 0, removed.stderr);
+  assert.equal(JSON.parse(removed.stdout ?? "").home, "none");
+  const allVolumes = JSON.parse(readFileSync(join(docker.root, "volumes.json"), "utf8")) as Record<string, unknown>;
+  assert.ok(!(mount.Name in allVolumes), "anonymous volume was removed with container");
 });
