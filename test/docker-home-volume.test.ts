@@ -2,7 +2,7 @@ import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DockerBackend } from "../src/backends/docker/backend.ts";
@@ -1451,4 +1451,102 @@ test("a box is made on exactly the configured tag, and the standard tag moving c
   assert.equal(fake.inspect(guest.ref).Config.Image, CUSTOM);
   const create = fake.calls().find((args) => args[0] === "container" && args[1] === "create")!;
   assert.equal(create.at(-2), CUSTOM);
+});
+
+test("a rebuild refuses a home volume that holds a file the container's home no longer has, as after a second copy over the first", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake, {});
+  const box = await readyBox(state);
+  const ref = box.guest!.ref;
+  mkdirSync(join(homeOf(fake, ref), ".config"), { recursive: true });
+  writeFileSync(join(homeOf(fake, ref), ".config", "old.conf"), "old");
+  await state.boxes.stop(THREAD, box.id);
+  const volume = makeHomeVolume(fake, box.id);
+  copyHomeInto(fake, ref, volume);
+  rmSync(join(homeOf(fake, ref), ".config", "old.conf"));
+  copyHomeInto(fake, ref, volume);
+  const copied = join(fake.root, "volume-homes", volume);
+  utimesSync(join(homeOf(fake, ref), ".config"), new Date(0), new Date(0));
+  utimesSync(join(copied, ".config"), new Date(0), new Date(0));
+
+  const refused = await rejection(state.boxes.rebuild(THREAD, box.id, BY_COMMAND));
+
+  assert.equal(refused.code, "home_in_container");
+  assert.match(refused.message, /old\.conf: only in the volume/);
+  assert.equal((await state.boxes.get(THREAD, box.id)).state, "stopped");
+  rmSync(join(copied, ".config", "old.conf"));
+  utimesSync(join(copied, ".config"), new Date(0), new Date(0));
+  assert.equal((await state.boxes.rebuild(THREAD, box.id, BY_COMMAND)).home, true);
+});
+
+test("a rebuild never starts a second container on the volumes of an original that runs although BB Box had the box stopped", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const box = await readyBox(state);
+  const ref = box.guest!.ref;
+  const id = fake.inspect(ref).Id;
+  await state.boxes.stop(THREAD, box.id);
+  execFileSync(fake.binary, ["container", "start", ref]);
+  const creates = () => fake.calls().filter((args) => args[0] === "container" && args[1] === "create").length;
+  const created = creates();
+
+  const refused = await rejection(state.boxes.rebuild(THREAD, box.id, BY_COMMAND));
+
+  assert.equal(refused.code, "not_ready", refused.message);
+  assert.equal(creates(), created);
+  assert.equal(fake.inspect(ref).Id, id);
+  assert.equal(fake.inspect(ref).State.Status, "running");
+  assert.deepEqual(fake.containers(), [ref]);
+});
+
+const DESKTOP = "bbbox/linux-desktop:1";
+
+function relabel(fake: FakeDockerHost, image: string, labels: Record<string, string | null>): void {
+  const path = join(fake.root, "images.json");
+  const images = JSON.parse(readFileSync(path, "utf8")) as Record<string, Record<string, string>>;
+  const next = { ...images[image]! };
+  for (const [key, value] of Object.entries(labels)) if (value === null) delete next[key];
+  else next[key] = value;
+  writeFileSync(path, JSON.stringify({ ...images, [image]: next }));
+}
+
+async function desktopWithDockerData() {
+  const device = "nvidia.com/gpu=GPU-11111111-2222-3333-4444-555555555555";
+  const fake = fakeDockerHost({ gpus: [device], cards: [{ index: 0, uuid: "GPU-11111111-2222-3333-4444-555555555555", device, name: "NVIDIA GeForce RTX 4070", totalMiB: 12282, usedMiB: 10, freeMiB: 12000 }] });
+  relabel(fake, DESKTOP, { "bbbox.gpu-bus-id": "1" });
+  const backend = backendOn(fake, { ...ON, gpus: true });
+  const request = { ...BOX, kind: "linux-desktop", size: { ...BOX.size, gpu: "shared" as const } };
+  const guest = await backend.acquire(request, null, hooks, signal());
+  await backend.stop(guest, signal());
+  return { fake, backend, guest, request: { ...request, attempt: ATTEMPT } };
+}
+
+test("a GPU desktop's rebuild onto an image that cannot give it Docker is refused, whatever the backend last saw of the image", async () => {
+  const { fake, backend, guest, request } = await desktopWithDockerData();
+  const id = fake.inspect(guest.ref).Id;
+  assert.ok(fake.inspect(guest.ref).HostConfig.Mounts!.some((mount) => mount.Target === "/var/lib/docker"));
+  relabel(fake, DESKTOP, { "bbbox.gpu-bus-id": null });
+
+  await assert.rejects(backend.rebuild(guest, request, signal()), /cannot give a GPU desktop Docker/);
+
+  assert.equal(fake.inspect(guest.ref).Id, id);
+});
+
+test("a GPU desktop's rebuild by a backend that has not read its image keeps its Docker data", async () => {
+  const { fake, guest, request } = await desktopWithDockerData();
+  const restarted = backendOn(fake, { ...ON, gpus: true });
+  const rebuilt = await restarted.rebuild(guest, request, signal());
+  assert.ok(fake.inspect(rebuilt.guest.ref).HostConfig.Mounts!.some((mount) => mount.Target === "/var/lib/docker"));
+});
+
+test("each build of a custom image is another build to bake on, though it inherits the standard image's record", async () => {
+  const fake = fakeDockerHost();
+  labelImage(fake, CUSTOM, "bbbox/linux:1", { "bbbox.built-as": "bbbox/linux:1" });
+  const backend = backendOn(fake, { ...ONLY_LINUX, "linux-image": CUSTOM });
+  const buildNow = async () => (await backend.images!.list(signal())).builds[0]!.build;
+  newBuild(fake, CUSTOM, `sha256:${"1".repeat(64)}`);
+  const first = await buildNow();
+  newBuild(fake, CUSTOM, `sha256:${"2".repeat(64)}`);
+  assert.equal(first, "build.old+111111111111");
+  assert.equal(await buildNow(), "build.old+222222222222");
 });

@@ -39,12 +39,12 @@ For a script, add `--json`. A success prints:
 
 | Code | Meaning |
 | --- | --- |
-| `home_in_container` | The box keeps its home in its container, and a rebuild would delete it. This holds with the setting on or off. Move the home into a volume first (below). It is also the code when a volume was made for the home but the box is running, or the volume lacks a file or holds an older copy of one. |
+| `home_in_container` | The box keeps its home in its container, and a rebuild would delete it. This holds with the setting on or off. Move the home into a volume first (below). It is also the code when a volume was made for the home but the box is running, or the volume lacks a file, holds an older copy of one or holds a file the home does not. |
 | `volume_not_remounted` | The box keeps its home or its Docker data in a volume a new container would not mount: a home volume with another name or without the box's labels, Docker data in an unnamed volume from before BB Box named it, or Docker data while **Docker in boxes** is off now. The box keeps working on its current image. Copy a home into a volume named for the box (below), or make a new box to move Docker data to a new image. |
 | `no_image` | The Docker host has no image by the name the kind's image setting gives. BB Box never pulls one. |
 | `in_use` | A thread is working on the box. |
 | `not_found` | No such box. |
-| `not_ready` | The box is not running or stopped. |
+| `not_ready` | The box is not running or stopped, or its container runs although BB Box had the box stopped. |
 | `unsupported` | The box's backend cannot rebuild. |
 | `release_pending` | From `machines remove` only: the backend has not finished. BB Box's sweep keeps trying. |
 | `failed` | The rebuild failed, or the box's project image was removed. The message says whether BB Box put the original container back. |
@@ -97,16 +97,33 @@ bb box start <machine> --machine
 
 The archive keeps owners, modes, access lists, extended attributes and sparse files. Only you can read it. It holds the box's BB machine data, so keep it as private as the box.
 
-To put it back, stop the box, empty the volume and unpack the archive. If the volume was deleted, make it first, with the box's labels. Take the install's ID from any of its containers' `bbbox.install` label.
+To put it back, stop the box and unpack the archive. The command unpacks it beside the home, and replaces the home only once all of it is unpacked, so the disk needs room for both. If the volume was deleted, make it first, with the box's labels. Take the install's ID from any of its containers' `bbbox.install` label.
 
 ```sh
 INSTALL=$(docker inspect --format '{{ index .Config.Labels "bbbox.install" }}' <any bb-box container>)
 docker volume create --label "bbbox.install=$INSTALL" --label "bbbox.box=$BOX" --label bbbox.home=true "bbbox-$BOX-home"
 gzip -t "home-$BOX.tar.gz" && docker run --rm -i --user 0 --pull never --network none \
-  --volume "bbbox-$BOX-home:/home/box" --entrypoint sh "$IMAGE" \
-  -c "find /home/box -mindepth 1 -delete && tar -C /home/box --xattrs --xattrs-include='*' --acls -xzpf -" < "home-$BOX.tar.gz"
+  --volume "bbbox-$BOX-home:/home/box" --entrypoint sh "$IMAGE" -c '
+    set -e
+    cd /home/box
+    new=.bb-box-restore
+    old=.bb-box-before-restore
+    [ ! -e "$old" ] || { echo "An earlier restore stopped part way. Look in $old in the home for the files it had moved there, before you remove it." >&2; exit 1; }
+    rm -rf "$new"
+    mkdir "$new"
+    trap "rm -rf $new" EXIT
+    tar -C "$new" --xattrs --xattrs-include="*" --acls -xzpf -
+    mkdir "$old"
+    find . -mindepth 1 -maxdepth 1 ! -name "$new" ! -name "$old" -exec mv -t "$old" {} +
+    find "$new" -mindepth 1 -maxdepth 1 -exec mv -t . {} +
+    chown --reference="$new" .
+    chmod --reference="$new" .
+    rm -rf "$old"
+  ' < "home-$BOX.tar.gz"
 bb box start <machine> --machine
 ```
+
+When the archive cannot be unpacked, such as when it is cut short or the disk fills, the command fails and the home stays as it was.
 
 To restore before a rebuild, restore with the box stopped, then run `bb box machines rebuild <machine>`. The rebuild mounts the volume that is there.
 
@@ -128,10 +145,10 @@ A box made before the setting was on keeps its home in its container. To move it
 
    `docker cp` leaves out access lists and other extended attributes, writes sparse files in full and cuts times to whole seconds. Few homes use them. The rebuild cannot see that they are missing, and it removes the original container. If your home needs them, save them from the running box first, such as with `getfattr` and `getfacl`.
 
-6. With the box still stopped, run `bb box machines rebuild <machine>`. The rebuild finds the volume and compares it with the home in the container. When every file is there and the same, it mounts the volume in the new container.
+6. With the box still stopped, run `bb box machines rebuild <machine>`. The rebuild finds the volume and compares it with the home in the container. When the volume holds the same files as that home, no fewer and no more, it mounts the volume in the new container.
 7. Start the box with `bb box start <machine> --machine`. It rejoins BB as the same machine.
 
-The rebuild refuses with `home_in_container` until the volume holds all of the home. A skipped or unfinished copy, or work done in the box after the copy, loses nothing. The message names the first files that differ. Stop the box, copy again, and rebuild. The comparison takes about as long as the copy.
+The rebuild refuses with `home_in_container` until the volume matches the home. A file deleted in the box since the copy is a difference too. A skipped or unfinished copy, or work done in the box after the copy, loses nothing. The message names the first files that differ. Stop the box, copy again, and rebuild. The comparison takes about as long as the copy.
 
 ## What it does not do
 

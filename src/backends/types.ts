@@ -660,7 +660,7 @@ export type RebuildOutcome = "keep" | "undo";
 
 export type RebuildRequest = BoxIdentity & { readonly attempt?: string };
 
-export type RebuildRefusalCode = "no_image" | "home_in_container" | "volume_not_remounted";
+export type RebuildRefusalCode = "no_image" | "home_in_container" | "volume_not_remounted" | "not_ready";
 
 export class RebuildRefusal extends Error {
   readonly code: RebuildRefusalCode;

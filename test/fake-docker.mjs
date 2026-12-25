@@ -349,11 +349,11 @@ function sandboxProbe([, script, marker, profile, mode], options, runMeta = null
 }
 
 function run(rest) {
-  if (rest.includes("tar") && rest.at(-2) === "-df") {
+  if (rest.at(-1).includes("tar --quoting-style=literal -df -")) {
     const volume = rest[rest.indexOf("--volume") + 1].split(":")[0];
     const home = join(root, "volume-homes", volume);
     mkdirSync(home, { recursive: true });
-    process.exit(spawnSync("tar", ["-C", home, "-df", "-"], { stdio: "inherit" }).status ?? 1);
+    process.exit(spawnSync("sh", ["-c", rest.at(-1).replace("cd /to ", `cd '${home}' `)], { stdio: "inherit" }).status ?? 1);
   }
   if (rest.at(-1) === "du -sk /from") return console.log(`${host.snapshotVolumeKiB ?? 1024} /from`);
   if (rest.at(-1) === "df -Pk /space") return console.log(`Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/fake 1000000 ${host.snapshotUsedKiB ?? 100000} 900000 10% /space`);

@@ -183,8 +183,17 @@ box with a home volume cannot have (5). So:
   copy. So the box must be stopped, and the backend compares the container's
   home with the volume, with `tar --diff`, before it changes anything. A file
   that is missing from the volume or differs refuses the rebuild with
-  `home_in_container` and names the first ones. The comparison reads the whole
-  home once, through BB's server as the copy did.
+  `home_in_container` and names the first ones. So does a file that only the
+  volume holds, such as one deleted in the box after an earlier copy. The
+  comparison reads the whole home once, through BB's server as the copy did.
+- The new container's mounts are decided by the image it is made from. A GPU
+  desktop has Docker data only when that image's `bbbox.gpu-bus-id` label says
+  so, read from the target image and not from what the backend last saw. After
+  the container is made, the backend checks its image and its volumes, and puts
+  the original back when either differs.
+- Core does not stop a box it records as stopped. So the backend looks at the
+  original container after it has parked it, and refuses with `not_ready` when
+  it runs, as two containers would write the same volumes.
 - A refusal, or a new container that cannot be made, leaves a running box
   running on its old container. When the new container is made but
   does not start, core makes the container again from the old image, starts it,
@@ -263,6 +272,11 @@ labels every image keeps. An image with no label is BB Box's, whatever its
 name: an image `build.sh` built before the label, under a name of the
 operator's own, cannot be told from a custom one, and it keeps the refresh and
 checks it had.
+
+A project's baked image is current while the build it was made on is. A custom
+image inherits its record from the standard one, so two builds of it have the
+same record. Its build is the record's build ID with the image ID added, and a
+new custom build makes the baked images due.
 
 ## Consequences
 
