@@ -28,6 +28,7 @@ import { encoderKey, encoderKeyParts, type EncoderPlace } from "./encoder-ledger
 import { chooseModel, parseBoxDevice, parseDeviceOffer } from "./device-parse.ts";
 import {
   BackendError,
+  KeptHomeRefusal,
   RebuildRefusal,
   type RebuildRequest,
   type Rebuilt,
@@ -158,6 +159,7 @@ import {
 } from "./gpu-userspace.ts";
 import { moveCommand, moveFailedWords, moveFiles, movesToolsOn, newMoveRun, MOVE_TIMEOUT_MS, OLD_TOOLS_READ_MS, OLD_TOOLS_READS_AT_ONCE, OLD_TOOLS_UNREAD_WAIT_MS, npmLeftShared, oldToolsRead, parseMove, parseOldTools, toolsLeftOld, type HomeTool, type MoveOwner, type MovingOs, type OldTools, type ToolMove } from "./home-tools.ts";
 import { CARD_CHECK_COMMAND, judgeCardCheck } from "../backends/card-check.ts";
+import { checkExistingForKeptHome, enrolKeyForKeptHome, findKeptHomeOffer, validateKeptHomeId } from "./kept-home.ts";
 
 export type BoxState =
   /** Recorded; the backend is making or claiming the guest. */
@@ -274,12 +276,16 @@ export interface BoxRecord {
   readonly state: BoxState;
   /** Why the box failed, or what went wrong with its last change. */
   readonly error: string | null;
+  readonly errorCode?: BoxErrorCode | null;
   readonly agentError?: { readonly of: string; readonly words: string } | null;
   readonly createdAt: number;
   readonly readyAt: number | null;
   readonly releaseRequestedAt: number | null;
   readonly deleteHome?: boolean;
   readonly keepHome?: boolean;
+  readonly keptHome?: true;
+  readonly enrolKey?: string;
+  readonly replacedThread?: string | null;
   /** When a real backend began resetting the machine, during release. */
   readonly resetAt: number | null;
   /**
@@ -619,8 +625,11 @@ function wasRestoredFromItsGuest(box: Pick<BoxRecord, "restoredAt">): boolean {
   return box.restoredAt !== undefined;
 }
 
-function homeAtRelease(box: Pick<BoxRecord, "threadId" | "usersMachine" | "deleteHome" | "keepHome" | "restoredAt">): "keep" | "delete" {
-  return (isUsersMachine(box) || box.keepHome === true || wasRestoredFromItsGuest(box)) && box.deleteHome !== true ? "keep" : "delete";
+function homeAtRelease(
+  box: Pick<BoxRecord, "threadId" | "usersMachine"> & Partial<Pick<BoxRecord, "deleteHome" | "keepHome" | "restoredAt" | "state" | "keptHome" | "readyAt">>,
+): "keep" | "delete" {
+  if (box.keptHome && (box.state === "failed" || box.readyAt === null)) return "keep";
+  return (isUsersMachine(box) || box.keepHome === true || wasRestoredFromItsGuest({ restoredAt: box.restoredAt })) && box.deleteHome !== true ? "keep" : "delete";
 }
 
 /** Whether boxes of `threadId` belong to a thread, as opposed to the spares or your machines. */
@@ -719,6 +728,7 @@ export interface BoxesDeps {
   /** A box's record was written, or deleted when `deleted` is true. */
   recorded?(box: BoxRecord, deleted: boolean): void;
   ended?(box: BoxRecord, how: "released" | "forgotten"): void;
+  resetBoxState?(boxId: string): Promise<void> | void;
   forked?(box: BoxRecord): void;
   forkHold?(box: BoxRecord, signal: AbortSignal): Promise<void>;
   keepsGuest?(backendId: string, guestRef: string, ended?: boolean): string | null;
@@ -1022,6 +1032,13 @@ export type BoxErrorCode =
   | "no_image"
   | "home_in_container"
   | "volume_not_remounted"
+  | "home_not_owned"
+  | "home_empty"
+  | "home_in_use"
+  | "home_owner_mismatch"
+  | "box_exists"
+  | "release_pending"
+  | "multiple_backends"
   | "backend_off"
   | "released"
   | "unreachable"
@@ -1308,19 +1325,20 @@ export function identity(box: BoxRecord, size: MachineSize, projectName?: string
     ...(projectName !== undefined ? { projectName } : {}),
     ...(box.image?.from ? { from: box.image.from } : {}),
     ...(box.usersMachine ? { usersMachine: true } : {}),
+    ...(box.keptHome ? { keptHome: true as const } : {}),
+    ...(box.enrolKey ? { enrolKey: box.enrolKey } : {}),
   };
 }
 
-/** The message a user sees for an error: bb-box's and backends' own messages as they are. */
 export function describeError(error: unknown, action: string): string {
-  if (error instanceof BoxError || error instanceof BackendError || error instanceof TransportError) return error.message;
+  if (error instanceof BoxError || error instanceof BackendError || error instanceof TransportError || error instanceof KeptHomeRefusal) return error.message;
   const message = error instanceof Error ? error.message : String(error);
   return `${action} failed: ${message}`;
 }
 
 export function describeErrorForAgent(error: unknown, action: string): string {
   const words = agentMessageOf(error);
-  const said = words === null ? describeError(error, action) : error instanceof BackendError || error instanceof BoxError || error instanceof TransportError ? words : `${action} failed: ${words}`;
+  const said = words === null ? describeError(error, action) : error instanceof BackendError || error instanceof BoxError || error instanceof TransportError || error instanceof KeptHomeRefusal ? words : `${action} failed: ${words}`;
   return factsOnly(said, `${action} was refused.`);
 }
 
@@ -1611,6 +1629,7 @@ export class Boxes {
   /** Serialises capacity checks, so two acquires never take the same room. */
   readonly #admission = new Queue();
   readonly #threads = new Map<string, Queue>();
+  readonly #homeQueues = new Map<string, Queue>();
   /** The latest task per box: acquire, stop, start, release. Tasks for one box run in turn. */
   readonly #work = new Map<string, Promise<unknown>>();
   /** Acquires running in this process, so a release can cancel them. */
@@ -2103,8 +2122,11 @@ export class Boxes {
     dedicated?: boolean;
     shared?: boolean;
     gpu?: GpuPart;
+    home?: string;
+    force?: boolean;
     who?: Actor;
   }): Promise<BoxRecord> {
+    if (input.home !== undefined) return this.#acquireFromHome({ ...input, home: input.home });
     const requested = this.#now();
     const who = input.who ?? UNKNOWN_ACTOR;
     const asking = this.#askerOf(who);
@@ -2345,6 +2367,209 @@ export class Boxes {
       );
     } else if (claimed !== null) this.#claimed(box, claimed);
     else this.#startAcquire(box);
+    return box;
+  }
+
+  #homeQueue<T>(boxId: string, task: () => Promise<T>): Promise<T> {
+    let queue = this.#homeQueues.get(boxId);
+    if (!queue) {
+      queue = new Queue();
+      this.#homeQueues.set(boxId, queue);
+    }
+    return queue.run(task);
+  }
+
+  async #acquireFromHome(input: {
+    threadId: string;
+    projectId: string | null;
+    kind: string;
+    size?: SizeRequest;
+    role?: BoxRole;
+    name?: string;
+    on?: string | readonly string[];
+    image?: string;
+    from?: { readonly name: string; readonly build: string | null; readonly ref: string };
+    device?: string;
+    slim?: boolean;
+    dedicated?: boolean;
+    shared?: boolean;
+    gpu?: GpuPart;
+    home: string;
+    force?: boolean;
+    who?: Actor;
+  }): Promise<BoxRecord> {
+    if (input.threadId !== OPERATOR) {
+      throw new BoxError("unsupported", "A kept home volume can only be attached to one of your machines.");
+    }
+    if (input.image !== undefined || input.from !== undefined) {
+      throw new BoxError("unsupported", "A machine from a kept home volume uses its kind's image, not a project image or build.");
+    }
+    const homeBoxId = validateKeptHomeId(input.home);
+    const who = input.who ?? UNKNOWN_ACTOR;
+    const asking = this.#askerOf(who);
+    const { kind: wanted, features } = kindRequest(input.kind);
+    if (input.name !== undefined && !isMachineName(input.name)) {
+      throw new BoxError("invalid_name", `Name a machine with a lower-case letter first, then letters, digits and "-", up to 32 characters, not ending in "-". "${input.name}" is not one.`);
+    }
+    const audience = EVERYONE;
+    const ofKind = this.offers(audience).filter((candidate) => candidate.kind.id === wanted);
+    const matching = ofKind.filter((candidate) => hasFeatures(candidate.kind.capabilities, features));
+    const activeBackends = this.#deps.backends.active();
+    const hasKeptHomeBackend = activeBackends.some((backend) => typeof backend.checkKeptHome === "function");
+    if (!ofKind.length && (!KIND_INFO[wanted] || !hasKeptHomeBackend)) {
+      const kinds = this.kinds(audience).map((kind) => kind.id);
+      throw new BoxError("unknown_kind", kinds.length ? `There is no "${input.kind}" kind. The kinds are: ${kinds.join(", ")}.` : this.noKindsWords(audience, "boxes to acquire"));
+    }
+    if (ofKind.length && !matching.length) {
+      const lacking = features.map(featureWord).join(" or ");
+      const from = [...new Set(ofKind.map((candidate) => candidate.backend.label))].join(" and ");
+      const why = `No backend offers ${input.kind} now: ${wanted} boxes from ${from} have no ${lacking}.`;
+      throw new BoxError("unknown_kind", `${why} Ask for ${wanted} if the box can do without it.`, `${why} A ${wanted} box is made without it.`);
+    }
+    const gpuSettings = (await this.#deps.general()).gpuWhenNotAsked ?? {};
+    const gpuChoice = chooseGpu(input.kind, input.gpu, gpuSettings);
+    if (!gpuChoice.ok) throw new BoxError("unsupported", gpuChoice.message);
+    const askedGpu = gpuChoice.gpu;
+    const gpuFromSetting = input.gpu === undefined && configuredGpu(input.kind, gpuSettings) !== null;
+    const gpuAsked = input.gpu !== undefined || gpuFromSetting;
+    const gpuFor = (kind: BoxKind) => gpuOnOffer(kind, askedGpu, gpuAsked);
+    const forAgent = who.is === "agent";
+    if (askedGpu === "whole" && !(await this.wholeCards())) throw new BoxError("unsupported", forAgent ? WHOLE_CARDS_OFF.agent : WHOLE_CARDS_OFF.person, WHOLE_CARDS_OFF.agent);
+
+    const named = input.on !== undefined ? this.#on(input.on, input.kind, matching, audience) : null;
+    const candidateOffers = named ? named.offers : matching;
+    const general = await this.#deps.general();
+    const kindSizeConfig = kindSizes(wanted, general.sizes);
+    const rawPreset = input.size?.preset?.trim().toLowerCase();
+    const customSizeParts = input.size?.cores !== undefined || input.size?.memoryGiB !== undefined || input.size?.diskGiB !== undefined;
+    const askedLargest = rawPreset === "largest" && !customSizeParts;
+    const requestedPreset: MappedPresetSize["preset"] | undefined = customSizeParts
+      ? undefined
+      : askedLargest
+        ? "largest"
+        : rawPreset === "small" || rawPreset === "medium" || rawPreset === "large"
+          ? rawPreset
+          : !rawPreset
+            ? kindSizeConfig.default
+            : undefined;
+    const sized = chooseSize(wanted, kindSizeConfig, input.size);
+    if (!sized.ok) throw new BoxError("invalid_size", sized.message);
+
+    const box = await this.#homeQueue(homeBoxId, async () => {
+      const existingBefore = await this.find(homeBoxId);
+      if (existingBefore) {
+        await checkExistingForKeptHome(existingBefore, {
+          force: input.force === true,
+          busyWith: this.#deps.busyWith?.(existingBefore) ?? null,
+          inFlight: this.#work.has(homeBoxId) || this.#acquiring.has(homeBoxId),
+          thread: (tid) => this.#ask(tid),
+        });
+      }
+      const chosen = await findKeptHomeOffer({
+        offers: candidateOffers,
+        activeBackends,
+        named: named !== null,
+        boxId: homeBoxId,
+        kind: wanted,
+      });
+      this.#takingGpu([chosen], wanted, askedGpu, gpuAsked, forAgent, gpuFromSetting);
+      const sizeFor = (candidate: OfferedKind): MachineSize => {
+        if (requestedPreset) {
+          const mapped = candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.find((entry) => entry.preset === requestedPreset)?.size;
+          if (mapped) return mapped;
+        }
+        return sized.size;
+      };
+      return this.#admission.run(() =>
+        this.#locked(OPERATOR, async () => {
+          const existing = await this.find(homeBoxId);
+          let replacedThread: string | null = null;
+          if (existing) {
+            const checked = await checkExistingForKeptHome(existing, {
+              force: input.force === true,
+              busyWith: this.#deps.busyWith?.(existing) ?? null,
+              inFlight: this.#work.has(homeBoxId) || this.#acquiring.has(homeBoxId),
+              thread: (tid) => this.#ask(tid),
+            });
+            replacedThread = checked.replacedThread;
+            if (existing.state === "failed" && existing.backend !== chosen.backend.id) {
+              const priorBackend = activeBackends.find((backend) => backend.id === existing.backend);
+              if (priorBackend) {
+                const priorGuests = await priorBackend.held(undefined);
+                const lingering = priorGuests.find((guest) => guest.owner?.boxId === homeBoxId);
+                if (lingering) {
+                  throw new BoxError("home_in_use", `Guest ${lingering.ref} of box ${homeBoxId} still exists on ${existing.backendLabel}.`);
+                }
+              } else if (existing.guest) {
+                throw new BoxError("home_in_use", `Failed box ${homeBoxId} still records guest ${existing.guest.ref} on ${existing.backendLabel}.`);
+              }
+            }
+          }
+          const operatorBoxes = await this.list(OPERATOR);
+          const taken = new Set(operatorBoxes.filter((each) => each.state !== "gone" && each.id !== homeBoxId).map((each) => each.name));
+          if (input.name !== undefined && taken.has(input.name)) throw new BoxError("invalid_name", `There is a machine called ${input.name} already.`);
+          const name = input.name ?? generateName(await this.#liveNames(taken), this.#random);
+          const createdAt = this.#now();
+          await this.#place(
+            { threadId: OPERATOR, named, forAgent, gpuFor, sizeFor: (candidate) => withGpu(sizeFor(candidate), gpuFor(candidate.kind)) },
+            [chosen],
+            [chosen],
+            withGpu(sized.size, askedGpu),
+            features,
+          );
+          if (existing) {
+            if (existing.enrol.hostId && existing.role !== "machine" && this.#deps.unenrol) {
+              await this.#deps.unenrol(existing).catch((error) => this.#deps.logError("unenrol replaced box", error));
+            }
+            const everyRecord = new Set([recordKey(existing.threadId, existing.id), ...(await this.#deps.kv.list("box/")).filter((key) => boxIdOfKey(key) === existing.id)]);
+            for (const key of everyRecord) await this.#deps.kv.delete(key);
+            this.#deps.ended?.(existing, "released");
+            this.#deps.recorded?.(existing, true);
+            if (existing.threadId !== OPERATOR) this.#deps.notify(existing.threadId);
+          }
+          await this.#deps.kv.delete(envFileKey(homeBoxId));
+          await this.#forgetGpuPlan(homeBoxId);
+          this.#powerCheckedAt.delete(homeBoxId);
+          this.#deps.reach?.forget(homeBoxId);
+          await this.#deps.resetBoxState?.(homeBoxId);
+
+          const record: BoxRecord = {
+            id: homeBoxId,
+            threadId: OPERATOR,
+            projectId: null,
+            name,
+            kind: chosen.kind.id,
+            kindLabel: chosen.kind.label,
+            requires: [...new Set([...chosen.kind.requires, ...features])],
+            capabilities: chosen.kind.capabilities,
+            backend: chosen.backend.id,
+            backendLabel: chosen.backend.label,
+            nature: chosen.backend.nature,
+            role: "box",
+            size: withGpu(sizeFor(chosen), gpuFor(chosen.kind)),
+            ...(requestedPreset ? { requestedPreset } : {}),
+            guest: null,
+            state: "acquiring",
+            error: null,
+            createdAt,
+            readyAt: null,
+            releaseRequestedAt: null,
+            keepHome: true,
+            keptHome: true,
+            enrolKey: enrolKeyForKeptHome(homeBoxId, this.#random),
+            ...(replacedThread ? { replacedThread } : {}),
+            resetAt: null,
+            timings: {},
+            enrol: { state: "off", hostId: null, error: null },
+          };
+          await this.#deps.kv.set(indexKey(record.id), record.threadId);
+          const written = await this.#write(record);
+          this.#event(written, "made", who, { at: createdAt, power: "running", facts: madeFacts(written, "cold", await asking) });
+          return written;
+        }),
+      );
+    });
+    this.#startAcquire(box);
     return box;
   }
 
@@ -3628,20 +3853,21 @@ export class Boxes {
       return;
     }
     const timings: Record<string, number> = { ...box.timings };
+    const isSameAttempt = (current: BoxRecord) => !box.keptHome || !box.enrolKey || current.enrolKey === box.enrolKey;
     const released = () => new BoxError("released", `Box ${box.name} was released while it was being acquired.`);
     const hooks: AcquireHooks = {
       claim: async (guest) => {
         // Recorded even when a release is waiting, so the release finds it.
-        const next = await this.update(box, (current) => placed(current, guest));
-        if (!next) throw released();
+        const next = await this.update(box, (current) => (isSameAttempt(current) ? placed(current, guest) : {}));
+        if (!next || !isSameAttempt(next)) throw released();
         box = next;
         if (next.state === "releasing") throw released();
       },
       starting: async () => {
         const next = await this.update(box, (current) =>
-          current.state === "releasing" ? {} : { state: "starting", timings: { ...timings } },
+          !isSameAttempt(current) || current.state === "releasing" ? {} : { state: "starting", timings: { ...timings } },
         );
-        if (!next || next.state === "releasing") throw released();
+        if (!next || !isSameAttempt(next) || next.state === "releasing") throw released();
         box = next;
       },
       timing: (step, ms) => {
@@ -3649,13 +3875,13 @@ export class Boxes {
       },
       waiting: async (words, agentWords) => {
         const next = await this.update(box, (current) =>
-          current.state === "releasing"
+          !isSameAttempt(current) || current.state === "releasing"
             ? {}
             : words === null
               ? { waitingOn: null, agentWaitingOn: null }
               : { waitingOn: words, ...(agentWords !== undefined ? { agentWaitingOn: agentWords } : {}) },
         );
-        if (next) box = next;
+        if (next && isSameAttempt(next)) box = next;
       },
     };
     let guest: Guest;
@@ -3684,13 +3910,15 @@ export class Boxes {
       }
       // The backend released whatever it claimed before it threw.
       const next = await this.update(box, (current) => {
+        if (!isSameAttempt(current)) return {};
         if (this.#disposed && current.state !== "releasing" && placedOnSharedHost(current)) return {};
         if (current.state === "releasing" || this.#disposed) return { guest: null };
         const said = describeError(error, "Acquiring the box");
+        const errorCode: BoxErrorCode | null = error instanceof KeptHomeRefusal || error instanceof BoxError ? error.code : null;
         const agentWords = agentMessageOf(error) === null ? null : { of: said, words: describeErrorForAgent(error, "Acquiring the box") };
-        return { state: "failed", guest: null, error: said, agentError: agentWords, timings: { ...timings }, waitingOn: null, agentWaitingOn: null };
+        return { state: "failed", guest: null, error: said, errorCode, agentError: agentWords, timings: { ...timings }, waitingOn: null, agentWaitingOn: null };
       });
-      if (next?.state === "failed") this.#deps.logError("acquire", error);
+      if (next && isSameAttempt(next) && next.state === "failed") this.#deps.logError("acquire", error);
       return;
     }
     // The project's image's script (049), as root, before the box is handed over. A failure releases the box.
@@ -3699,7 +3927,7 @@ export class Boxes {
         await this.#runImage(box, guest, backend, timings, signal);
       } catch (error) {
         await this.update(box, (current) => ({ image: current.image ? { ...current.image, state: "failed" as const } : null }));
-        await backend.release(guest, QUIET).catch((cause) => this.#deps.logError("release", cause));
+        await backend.release(guest, { ...QUIET, home: homeAtRelease(box) }).catch((cause) => this.#deps.logError("release", cause));
         const next = await this.update(box, (current) => {
           if (current.state === "releasing" || this.#disposed) return { guest: null };
           return { state: "failed", guest: null, error: describeError(error, `Running ${box.image!.name}'s script`), timings: { ...timings } };
@@ -3712,18 +3940,20 @@ export class Boxes {
     await this.#markIdentity(box, guest, backend, timings, signal);
     const now = this.#now();
     const next = await this.update(box, (current) =>
-      current.state === "releasing"
-        ? placed(current, guest)
-        : { ...placed(current, guest), state: "ready", readyAt: now, error: null, timings: { ...timings, total: now - current.createdAt }, waitingOn: null, agentWaitingOn: null },
+      !isSameAttempt(current)
+        ? {}
+        : current.state === "releasing"
+          ? placed(current, guest)
+          : { ...placed(current, guest), state: "ready", readyAt: now, error: null, timings: { ...timings, total: now - current.createdAt }, waitingOn: null, agentWaitingOn: null },
     );
-    if (next?.state === "ready") {
+    if (next && isSameAttempt(next) && next.state === "ready") {
       this.#event(next, "ready", UNKNOWN_ACTOR, { at: now });
       void this.#recordReady(next).catch((error) => this.#deps.logError("ready history", error));
     }
     // A spare's own start is not a use of its image: a claim is (#440).
-    if (next?.state === "ready" && next.image && next.threadId !== SPARES) this.#deps.imageReady?.(next);
-    if (!next) {
-      await backend.release(guest, QUIET).catch((error) => this.#deps.logError("release", error));
+    if (next && isSameAttempt(next) && next.state === "ready" && next.image && next.threadId !== SPARES) this.#deps.imageReady?.(next);
+    if (!next || !isSameAttempt(next)) {
+      await backend.release(guest, { ...QUIET, home: homeAtRelease(box) }).catch((error) => this.#deps.logError("release", error));
       return;
     }
     // A release waiting behind this task releases the guest next.
@@ -3907,7 +4137,7 @@ export class Boxes {
         ? {
             state: "releasing",
             releaseRequestedAt: current.releaseRequestedAt ?? this.#now(),
-            ...(deleteHome ? { deleteHome: true } : {}),
+            ...(deleteHome && !(current.keptHome && (current.state === "failed" || current.readyAt === null)) ? { deleteHome: true } : {}),
             ...(check.is === "collect" && ownedByThread(current.threadId) ? { keepHome: true } : {}),
           }
         : {},
@@ -6266,6 +6496,7 @@ export class Boxes {
         enrol: machine ? { state: "enrolled", hostId: machine, error: null } : { state: "off", hostId: null, error: null },
         restoredAt: machine ? null : this.#now(),
         usersMachine: !yours && owner.usersMachine,
+        ...(owner.enrolKey ? { enrolKey: owner.enrolKey } : {}),
       };
       await this.#deps.kv.set(indexKey(box.id), box.threadId);
       return this.#write(box);

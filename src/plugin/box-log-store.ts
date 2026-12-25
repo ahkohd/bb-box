@@ -19,7 +19,7 @@ import {
 } from "../core/box-log.ts";
 import { withDerivedSystems, type LivesRead, type RecordSeen, type ReleasedSeen, type StatsData } from "../core/box-stats.ts";
 import { SCHEMA, type AttachedFile } from "./attached-files.ts";
-import { BOX_BACKEND_NAMES_MIGRATION, BOX_COST_MIGRATION, BOX_FAILURES_MIGRATION, BOX_MADE_UNDER_MIGRATION, BOX_MONTHS_MIGRATION, BOX_NO_COST_MIGRATION, BOX_STATS_MIGRATION, BOX_TRANSFERS_MIGRATION, BoxStatsTables, SHARED_LIFE_CAP, storedFacts, type BackendInSettings, type WhatBackendsMake } from "./box-stats-store.ts";
+import { BOX_BACKEND_NAMES_MIGRATION, BOX_COST_MIGRATION, BOX_FAILURES_MIGRATION, BOX_LIVES_REUSE_MIGRATION, BOX_MADE_UNDER_MIGRATION, BOX_MONTHS_MIGRATION, BOX_NO_COST_MIGRATION, BOX_STATS_MIGRATION, BOX_TRANSFERS_MIGRATION, BoxStatsTables, SHARED_LIFE_CAP, storedFacts, type BackendInSettings, type WhatBackendsMake } from "./box-stats-store.ts";
 import { PRODUCT } from "../brand.ts";
 import { addDays, civilOf, longMoment, startOfCivil } from "../core/calendar.ts";
 import { DEFAULT_DAYS } from "./stats.ts";
@@ -151,6 +151,7 @@ export const BOX_LOG_MIGRATIONS: readonly string[] = [
   BOX_BACKEND_NAMES_MIGRATION,
   BOX_NO_COST_MIGRATION,
   `ALTER TABLE ${SCHEMA}.box_events ADD COLUMN agent_words TEXT CHECK(agent_words IS NULL OR length(CAST(agent_words AS BLOB)) <= ${EVENT_WORDS_BYTES})`,
+  BOX_LIVES_REUSE_MIGRATION,
 ];
 
 export const ATTACHED_ROW_CAP = 20_000;
@@ -423,9 +424,24 @@ export class BoxLogStore implements BoxLog {
     this.#rows = this.#count();
   }
 
+  #currentLifeStartSeq(boxId: string): number {
+    const table = this.#table();
+    const ended = this.#file
+      .db()
+      .prepare(`SELECT MAX(seq) AS seq FROM ${table} WHERE box = ? AND kind IN ('released', 'forgotten', 'acquire-failed', 'gone')`)
+      .get(boxId) as { seq: number | null };
+    if (ended.seq === null) return 0;
+    const made = this.#file
+      .db()
+      .prepare(`SELECT MIN(seq) AS seq FROM ${table} WHERE box = ? AND kind = 'made' AND seq > ?`)
+      .get(boxId, ended.seq) as { seq: number | null };
+    return made.seq ?? 0;
+  }
+
   #latestOfEach(boxId: string): Map<BoxEventKind, BoxEvent> {
     const table = this.#table();
-    const rows = this.#file.db().prepare(`SELECT * FROM ${table} WHERE seq IN (SELECT MAX(seq) FROM ${table} WHERE box = ? GROUP BY kind)`).all(boxId) as Row[];
+    const startSeq = this.#currentLifeStartSeq(boxId);
+    const rows = this.#file.db().prepare(`SELECT * FROM ${table} WHERE seq IN (SELECT MAX(seq) FROM ${table} WHERE box = ? AND seq >= ? GROUP BY kind)`).all(boxId, startSeq) as Row[];
     return new Map(rows.map((row) => [row.kind, eventOf(row)]));
   }
 
@@ -476,10 +492,11 @@ export class BoxLogStore implements BoxLog {
     try {
       const db = this.#file.db();
       const table = this.#table();
+      const startSeq = this.#currentLifeStartSeq(boxId);
       const rows = (most === null
-        ? db.prepare(`SELECT * FROM ${table} WHERE box = ? ORDER BY seq`).all(boxId)
-        : db.prepare(`SELECT * FROM (SELECT * FROM ${table} WHERE box = ? ORDER BY seq DESC LIMIT ?) ORDER BY seq`).all(boxId, most)) as Row[];
-      const total = most === null || rows.length < most ? rows.length : (db.prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE box = ?`).get(boxId) as { count: number }).count;
+        ? db.prepare(`SELECT * FROM ${table} WHERE box = ? AND seq >= ? ORDER BY seq`).all(boxId, startSeq)
+        : db.prepare(`SELECT * FROM (SELECT * FROM ${table} WHERE box = ? AND seq >= ? ORDER BY seq DESC LIMIT ?) ORDER BY seq`).all(boxId, startSeq, most)) as Row[];
+      const total = most === null || rows.length < most ? rows.length : (db.prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE box = ? AND seq >= ?`).get(boxId, startSeq) as { count: number }).count;
       return { events: rows.map(shownEvent), total };
     } catch (error) {
       this.#logError("read the box log", error);

@@ -46,6 +46,7 @@ export interface HistoryWrites {
   keep(key: string, kept: Kept): boolean;
   counters(): Map<string, Kept>;
   dropCounters(): void;
+  forget?(key: string): void;
   setQuiet(why: QuietWhy, quiet: boolean, at: number): void;
   tally(at: number, tally: Tally): void;
   prune(keep: (key: string) => boolean): number;
@@ -332,6 +333,12 @@ export class BoxHistory {
     } catch (error) {
       this.#deps.log?.(`Box history could not prune: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+
+  forgetBox(boxId: string): void {
+    this.#forget(boxId);
+    this.#counters.delete(boxId);
+    this.#deps.store.forget?.(boxId);
   }
 
   #forget(boxId: string): void {

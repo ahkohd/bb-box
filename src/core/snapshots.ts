@@ -991,7 +991,7 @@ export class Snapshots {
         const raced = ledger.byRequest(requestKey(by, input.request));
         if (raced) return raced.requestDigest === digest ? { repeat: raced } : { refused: reusedRequest(input.request) };
       }
-      const ofBox = ledger.records({ box: box.id });
+      const ofBox = ledger.records({ box: box.id }).filter((record) => record.boxGone === null);
       const counted = ofBox.filter(countsAgainstLimit);
       const admission = this.#admit(caller, standing, { box, backend, offer, plan, memory }, spends, now);
       if ("refused" in admission) return { refused: admission.refused };
@@ -1131,7 +1131,7 @@ export class Snapshots {
     const { box, backend, offer, plan, memory } = context;
     const ledger = this.#ledger;
     const settings = this.settings;
-    const ofBox = ledger.records({ box: box.id });
+    const ofBox = ledger.records({ box: box.id }).filter((record) => record.boxGone === null);
     const counted = ofBox.filter(countsAgainstLimit);
     const evicts = counted.length >= settings.perBox && caller.is === "agent" ? limitVictim(ofBox, caller.threadId, ledger.pins(), now) : null;
     if (counted.length >= settings.perBox && !evicts) {
@@ -1574,7 +1574,7 @@ export class Snapshots {
     if (unrecorded) {
       throw new ReleaseWaits("try_again", `Box ${box.name}'s label on ${box.backendLabel} says snapshot ${unrecorded.id} is kept until ${utcDay(unrecorded.keptUntil!)}, and ${PRODUCT}'s records do not say so yet, so it deleted nothing. ${PRODUCT} checks its records against the labels at its next sweep.`);
     }
-    const ofBox = ledger.records({ box: box.id });
+    const ofBox = ledger.records({ box: box.id }).filter((record) => record.boxGone === null);
     const untrusted = ofBox.find((record) => record.guest === "held-copy" && record.keptUntil !== null && record.keptUntil > this.#now() && record.state !== "ready" && heldByProvider(record));
     if (untrusted) {
       throw new ReleaseWaits("failed", `The held copy of ${quoted(untrusted)}, which you kept, guest ${untrusted.livesOn.ref}, is not a template, so ${PRODUCT} does not trust it, and deleted nothing. Delete that snapshot, then release the box again.`);
@@ -2388,7 +2388,7 @@ export class Snapshots {
   boxEnded(box: Pick<BoxRecord, "id" | "name" | "threadId">, how: "released" | "forgotten"): void {
     const ledger = this.#ledger;
     try {
-      const records = ledger.records({ box: box.id });
+      const records = ledger.records({ box: box.id }).filter((record) => record.boxGone === null);
       if (!records.length) return;
       const now = this.#now();
       const gone: SnapshotRecord[] = [];
@@ -2453,7 +2453,7 @@ export class Snapshots {
     const ledger = this.#ledger;
     if (ledger.problem) return true;
     try {
-      return ledger.records({ box: boxId }).some((record) => record.keptUntil === null && heldByProvider(record));
+      return ledger.records({ box: boxId }).some((record) => record.boxGone === null && record.keptUntil === null && heldByProvider(record));
     } catch (error) {
       this.#deps.logError("read a box's snapshots", error);
       return true;

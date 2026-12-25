@@ -107,6 +107,10 @@ type MachineInBb = "live" | "adding" | "gone";
 
 const GONE_PHASES = new Set(["removing", "removed", "destroying", "destroyed", "failed"]);
 
+function enrolKeyOf(box: Pick<BoxRecord, "id" | "enrolKey">): string {
+  return box.enrolKey ?? box.id;
+}
+
 function namedMachine(box: BoxRecord): string | null {
   if (recoveryPending(box) && box.identityReset!.machine === (box.joinTries?.machine ?? box.enrol.hostId)) return null;
   return box.enrol.hostId ?? box.joinTries?.machine ?? null;
@@ -194,8 +198,13 @@ for d in "$HOME"/.bb-machines/*/; do
     systemctl --user daemon-reload >/dev/null 2>&1
   fi
   mkdir -p "$HOME/.bb-machines/.set-aside" || exit 1
-  to="$HOME/.bb-machines/.set-aside/$(basename "$d")-$id"
-  rm -rf "$to"
+  base="$HOME/.bb-machines/.set-aside/$(basename "$d")-$id"
+  to="$base"
+  n=2
+  while [ -e "$to" ]; do
+    to="$base-$n"
+    n=$((n + 1))
+  done
   mv "$d" "$to" || exit 1
   echo "$d $id"
 done
@@ -800,7 +809,7 @@ export class Enrolment {
           else {
             const reach = await this.#reach(current);
             await this.#bootstrapAgain(current, host.id, reach, {
-              key: box.id,
+              key: enrolKeyOf(box),
               executor: executor(reach.command, phases, reach.daemonKeptByHost?.installerEnvironment),
               report: QUIET,
               signal: this.#untilStopping(AbortSignal.timeout(this.#timeoutMs)),
@@ -846,14 +855,15 @@ export class Enrolment {
    * asks again then. Null when the box was released meanwhile.
    */
   async #create(box: BoxRecord): Promise<HostState | null> {
+    const key = enrolKeyOf(box);
     if (box.capabilities.os === "windows") {
-      const host = await this.#deps.hosts().experimental_create({ machineProviderId: MANUAL_PROVIDER_ID, key: box.id, inputs: null, wait: false });
+      const host = await this.#deps.hosts().experimental_create({ machineProviderId: MANUAL_PROVIDER_ID, key, inputs: null, wait: false });
       await this.#deps.kv.set(`${MANUAL_PREFIX}${host.id}`, { boxId: box.id, at: this.#now() } satisfies ManualMachine);
       return host;
     }
     for (let attempt = 1; ; attempt++) {
       try {
-        return await this.#deps.hosts().experimental_create({ machineProviderId: MACHINE_PROVIDER_ID, key: box.id, inputs: { boxId: box.id }, wait: false });
+        return await this.#deps.hosts().experimental_create({ machineProviderId: MACHINE_PROVIDER_ID, key, inputs: { boxId: box.id }, wait: false });
       } catch (error) {
         if (!isUnknownProvider(error) || attempt >= PROVIDER_TRIES) throw error;
         this.#deps.log?.(`Enrolling box ${box.name}: BB does not know bb-box's machine provider yet, as while the plugin restarts. Asking again in ${this.#providerRetryMs / 1000} s, ${PROVIDER_TRIES - attempt} more times at most.`);
@@ -1142,8 +1152,7 @@ export class Enrolment {
       // Its own time limit, or the plugin stopping, whichever comes first.
       const signal = stop ? AbortSignal.any([this.#untilStopping(AbortSignal.timeout(this.#timeoutMs)), stop]) : this.#untilStopping(AbortSignal.timeout(this.#timeoutMs));
       try {
-        // A thread's own box joined BB under the thread's key; any other under its own ID.
-        const key = box.role === "machine" ? box.threadId : box.id;
+        const key = box.role === "machine" ? box.threadId : enrolKeyOf(box);
         await this.#bootstrapAgain(box, hostId, reach, { key, executor: executor(reach.command, undefined, reach.daemonKeptByHost?.installerEnvironment), report: QUIET, signal });
       } catch (error) {
         await this.#deps.boxes.update(box, (current) =>

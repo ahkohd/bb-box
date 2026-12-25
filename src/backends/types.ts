@@ -370,6 +370,8 @@ export interface BoxIdentity {
    */
   readonly from?: string;
   readonly usersMachine?: boolean;
+  readonly keptHome?: true;
+  readonly enrolKey?: string;
 }
 
 /** A backend's handle on the machine behind a box. */
@@ -431,6 +433,7 @@ export interface BoxOwner {
   readonly kind: string | null;
   readonly createdAt: number | null;
   readonly usersMachine: boolean;
+  readonly enrolKey?: string | null;
 }
 
 /** A guest a backend holds for this install, as seen by the safety sweep. */
@@ -672,6 +675,33 @@ export class RebuildRefusal extends Error {
     this.agentMessage = agentMessage;
   }
 }
+
+export type KeptHomeRefusalCode =
+  | "not_found"
+  | "home_not_owned"
+  | "home_empty"
+  | "home_in_use"
+  | "home_owner_mismatch"
+  | "no_image"
+  | "volume_not_remounted"
+  | "unsupported"
+  | "unreachable";
+
+export class KeptHomeRefusal extends Error {
+  readonly code: KeptHomeRefusalCode;
+  readonly agentMessage: string;
+  constructor(code: KeptHomeRefusalCode, message: string, agentMessage: string) {
+    super(message);
+    this.name = "KeptHomeRefusal";
+    this.code = code;
+    this.agentMessage = agentMessage;
+  }
+}
+
+export type KeptHomeProbe =
+  | { readonly state: "ready"; readonly name: string }
+  | { readonly state: "absent"; readonly name: string }
+  | { readonly state: "refused"; readonly refusal: KeptHomeRefusal };
 
 export interface RecoveredRebuild {
   readonly guest: Guest;
@@ -1032,6 +1062,7 @@ export interface Backend {
   rebuild?(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<Rebuilt>;
   recoverRebuild?(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<RecoveredRebuild | null>;
   endRebuild?(guest: Guest, box: BoxIdentity, outcome: RebuildOutcome, signal?: AbortSignal): Promise<Guest>;
+  checkKeptHome?(boxId: string, kind: string, signal?: AbortSignal): Promise<KeptHomeProbe>;
   adoptSnapshot?(ref: SnapshotRef, box: BoxIdentity, identity: GuestIdentity, hooks: CopyHooks, signal?: AbortSignal): Promise<Guest>;
   snapshotBill?(signal?: AbortSignal): Promise<SnapshotBill>;
   retireGuest?(guest: Guest, box: BoxIdentity, signal?: AbortSignal): Promise<Guest>;

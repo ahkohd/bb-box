@@ -57,6 +57,7 @@ export const LABELS = {
   kind: "bbbox.kind",
   created: "bbbox.created",
   usersMachine: "bbbox.users-machine",
+  enrolKey: "bbbox.enrol-key",
   /** The CDI device of a GPU desktop. */
   gpu: "bbbox.gpu",
   gpuCard: "bbbox.gpu-card",
@@ -79,6 +80,7 @@ export const LABELS = {
   sandboxAppArmor: "bbbox.sandbox-apparmor",
   sandboxProbe: "bbbox.sandbox-probe",
   doctorProbe: "bbbox.doctor-probe",
+  homeProbe: "bbbox.home-probe",
 } as const;
 
 export interface DockerInfo {

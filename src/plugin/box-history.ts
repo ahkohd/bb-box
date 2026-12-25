@@ -214,6 +214,7 @@ export function createBoxHistory(deps: BoxHistoryAppDeps) {
     store: deps.store,
     start: (signal: AbortSignal) => reader.start(signal),
     configure: () => reader.configure(),
+    forget: (boxId: string) => reader.forgetBox(boxId),
     view(box: BoxRecord, range: HistoryRange): BoxHistoryView {
       const at = now();
       const config = deps.config();

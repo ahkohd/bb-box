@@ -911,6 +911,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
   let terminals: Terminals | undefined;
   let computer: Computer | undefined;
   let deviceComputer: DeviceComputer | undefined;
+  let history: BoxHistoryApp | undefined;
   // Projects' names, for a choice of image (049): asked of BB at most once a minute, as the panel polls.
   const projectNames = new Refreshing<Map<string, string>>({
     freshMs: 60_000,
@@ -1010,6 +1011,11 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       deviceServers?.recorded(box, deleted);
     },
     ended: (box, how) => snapshots.boxEnded(box, how),
+    resetBoxState: async (boxId) => {
+      history?.forget(boxId);
+      await kv.delete(`desktop-sharp/${boxId}`).catch(() => undefined);
+      desktops?.control.forget(boxId);
+    },
     busyWith: (box) => snapshots.busyWith(box.id),
     transferred: (box, from) => snapshots.boxTransferred(box, from),
     forked: (box) => snapshots.forkEnded(box),
@@ -1515,7 +1521,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     },
     log: { warn: (message) => bb.log.warn(message) },
   });
-  const history = createBoxHistory({
+  history = createBoxHistory({
     store: new BoxHistoryStore({ file: storedFiles.history, logError }),
     boxes,
     boxLog,

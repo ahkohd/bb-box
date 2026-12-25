@@ -63,7 +63,7 @@ Every other release deletes the home volume with the box: a thread's own box whe
 
 If BB Box loses its record of a box, as when its storage is lost, the container alone cannot say for certain whose box it is. BB Box then keeps the home volume when it releases the box, also after it restores the record from the container. `bb box doctor` lists the volumes it kept, as below.
 
-Do not delete a box's container outside BB Box, as `docker rm` and `docker container prune` do. Prune deletes every stopped container, so it takes stopped boxes, and both containers of a box whose rebuild is unfinished. Everything outside the volumes is lost. The box cannot start or be rebuilt after that. BB Box removes the box from its list an hour later and keeps its home volume. When a thread's own box is released or its thread ends before that, the volume goes with it. A kept home never goes back into a box by itself: back up the volume, or copy the files you need out of it, as below.
+Do not delete a box's container outside BB Box, as `docker rm` and `docker container prune` do. Prune deletes every stopped container, so it takes stopped boxes, and both containers of a box whose rebuild is unfinished. Everything outside the volumes is lost. The box cannot start or be rebuilt after that. BB Box removes the box from its list an hour later and keeps its home volume. When a thread's own box is released or its thread ends before that, the volume goes with it. To put a kept home volume back into a machine, use `bb box machines add <kind> --home <box ID>` (below), or back up or copy files out of the volume.
 
 While another container mounts the volume, such as one for a backup, Docker does not delete it. The machine then stays in `bb box list --all` as being released, and BB Box's sweep deletes the volume once it is free.
 
@@ -78,6 +78,38 @@ To look inside one, mount it in a container:
 ```sh
 docker run --rm -it --pull never --volume bbbox-<box ID>-home:/home/box <linux image> bash
 ```
+
+## Put a kept home volume into a new machine
+
+```sh
+bb box machines add <kind> --home <box ID>
+```
+
+This creates a machine of your own that reuses `<box ID>` and mounts the existing `bbbox-<box ID>-home` volume with `volume-nocopy`, so nothing is copied, renamed or seeded. It works with **Home volume** on or off. The machine joins BB as a new machine, and earlier BB machine data in `~/.bb-machines` is set aside under `~/.bb-machines/.set-aside/`.
+
+If the old box's container was deleted outside BB Box and its record is still listed as `gone`, the new machine replaces that record. If a thread held that box and the thread is not archived or deleted, pass `--force`; the result is one of your machines.
+
+If the old box's Docker data volume still exists, BB Box mounts it when the new kind has Docker, and refuses with `volume_not_remounted` when the new box would not mount it. When more than one Docker backend holds the volume, pass `--on <backend>`.
+
+A refusal stops before creating anything, leaves the volume untouched and exits 1 with a stable code:
+
+| Code | Meaning |
+| --- | --- |
+| `not_found` | No home volume for that box ID exists on the checked backend. |
+| `home_not_owned` | The volume lacks this install's `bbbox.install`, `bbbox.box` or `bbbox.home=true` labels. |
+| `home_empty` | The volume is empty, so BB Box does not seed it. |
+| `home_in_use` | Another container mounts the volume, a container with that name already exists, or a restore copy is unfinished. |
+| `home_owner_mismatch` | The home directory's owner UID differs from the target image's `box` user. |
+| `box_exists` | A box record with that ID is live, stopped, acquiring, rebuilding or restoring. |
+| `release_pending` | A release for that box ID (including `--delete-home`) has not finished. |
+| `volume_not_remounted` | A Docker data volume for that box ID exists, and the new box would not mount it. |
+| `no_image` | The kind has no configured image, or the Docker host lacks that image. |
+| `multiple_backends` | More than one backend holds the volume; choose one with `--on`. |
+| `unreachable` | A candidate backend could not be read while checking for the volume. |
+| `in_use` | A live thread still holds the gone box (pass `--force`), or a snapshot operation is unsettled. |
+| `unsupported` | The kind or backend does not keep home volumes, or cannot become a BB machine. |
+
+A failed attempt deletes only what that attempt created and never deletes the home volume or pre-existing Docker data. Removing the new machine keeps the home volume unless you pass `--delete-home`.
 
 ## Snapshots
 
@@ -175,5 +207,4 @@ The rebuild refuses with `home_in_container` until the volume matches the home. 
 - It does not limit a volume's size. Boxes share the Docker host's disk.
 - It does not copy a home into a snapshot, or share one between boxes.
 - It does not reseed a home from a new image.
-- It does not reattach a kept volume to another box.
 - Rootless Docker kept the home volume's owners and modes through a rebuild in a virtual machine. A rebuild through a BB machine remains unmeasured. See [the results](../decisions/146-results.md).

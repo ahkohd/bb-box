@@ -47,6 +47,7 @@ export interface BoxContainerSettings {
   readonly image: string;
   readonly dockerVolume: string | null;
   readonly homeVolume: string | null;
+  readonly homeVolumeNoCopy?: boolean;
   readonly placement: {
     readonly gpu: string | null;
     readonly card: string | null;
@@ -106,8 +107,14 @@ export function boxVolumeName(containerName: string): string {
   return `${containerName}-docker`;
 }
 
-export function dockerVolumeCreateArgs(volume: string, containerName: string, installId: string): readonly string[] {
-  return ["volume", "create", "--label", `${VOLUME_OF}=${containerName}`, "--label", `${LABELS.install}=${installId}`, volume];
+export function dockerVolumeCreateArgs(volume: string, containerName: string, installId: string, enrolKey?: string): readonly string[] {
+  return [
+    "volume", "create",
+    "--label", `${VOLUME_OF}=${containerName}`,
+    "--label", `${LABELS.install}=${installId}`,
+    ...(enrolKey ? ["--label", `${LABELS.enrolKey}=${enrolKey}`] : []),
+    volume,
+  ];
 }
 
 export function dockerVolumesOfArgs(containerName: string, installId: string): readonly string[] {
@@ -135,6 +142,7 @@ export function labelsOf(settings?: BoxContainerSettings): Record<string, string
     [LABELS.kind]: box?.kind ?? "",
     [LABELS.created]: box ? String(box.createdAt) : "",
     [LABELS.usersMachine]: box?.usersMachine ? "true" : "",
+    [LABELS.enrolKey]: box?.enrolKey ?? "",
     [LABELS.gpu]: placement?.gpu ?? "",
     [LABELS.gpuCard]: placement?.gpu ? placement.card ?? "" : "",
     [LABELS.gpuPart]: placement?.gpu && placement.card ? placement.part : "",
@@ -157,7 +165,11 @@ function dockerArgs(settings: BoxContainerSettings): readonly string[] {
   return [
     ...(settings.privileged ? ["--privileged", ...given("BBBOX_DOCKERD", "1")] : []),
     ...(settings.dockerVolume ? ["--volume", `${settings.dockerVolume}:${DOCKER_DATA}`] : []),
-    ...(settings.homeVolume ? ["--volume", `${settings.homeVolume}:${HOME_FOLDER}`] : []),
+    ...(settings.homeVolume
+      ? settings.homeVolumeNoCopy
+        ? ["--mount", `type=volume,source=${settings.homeVolume},target=${HOME_FOLDER},volume-nocopy`]
+        : ["--volume", `${settings.homeVolume}:${HOME_FOLDER}`]
+      : []),
   ];
 }
 

@@ -102,6 +102,10 @@ to any projects list the user set on it.
   there.
 - Docker images include Bubblewrap and socat. Nested Bubblewrap depends
   on the backend's [sandbox profiles](../../setup/docker/README.md#codex-and-claude-code-bubblewrap).
+- On Docker backends with `home-volume`, a machine's home volume (`bbbox-<box ID>-home`)
+  is kept when removed unless `--delete-home` is passed. `bb box machines add <kind> --home <box ID>`
+  attaches a kept home volume to a new user machine, reusing that box ID and replacing any
+  gone or failed record.
 - `linux-vm` has a kernel of its own: it loads kernel modules, and runs
   systemd as on a real machine. `linux-kvm` runs VMs or emulators itself, through `/dev/kvm`: a VM on
   Proxmox, which starts in about 10 s,

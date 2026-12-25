@@ -125,7 +125,14 @@ function checkCpus(list) {
 
 function mountOf(spec) {
   const fields = Object.fromEntries(spec.split(",").map((field) => (field.includes("=") ? field.split("=") : [field, true])));
-  return { Type: fields.type, Source: fields.source, Target: fields.target, ReadOnly: fields.readonly === true };
+  return {
+    Type: fields.type,
+    ...(fields.type === "volume" ? { Name: fields.source } : {}),
+    Source: fields.source,
+    Target: fields.target,
+    ReadOnly: fields.readonly === true,
+    ...(fields["volume-nocopy"] === true || fields["volume-nocopy"] === "true" ? { NoCopy: true } : {}),
+  };
 }
 
 function checkMounts(mounts) {
@@ -355,6 +362,19 @@ function run(rest) {
     mkdirSync(home, { recursive: true });
     process.exit(spawnSync("sh", ["-c", rest.at(-1).replace("cd /to ", `cd '${home}' `)], { stdio: "inherit" }).status ?? 1);
   }
+  if (rest.at(-1)?.includes("stat -c %u /from")) {
+    const mountSpec = rest.find((arg, i) => rest[i - 1] === "--mount");
+    const volume = mountSpec ? mountOf(mountSpec).Name : rest.find((arg, i) => rest[i - 1] === "--volume")?.split(":")[0];
+    let at = 0;
+    while (at < rest.length && rest[at].startsWith("--")) at += ["--rm", "--privileged", "--init", "--interactive"].includes(rest[at]) ? 1 : 2;
+    const image = rest[at];
+    const expected = host.imageBoxUid && image in host.imageBoxUid ? host.imageBoxUid[image] : (host.boxUid ?? 1000);
+    if (expected === null) return console.log("NO_BOX_USER");
+    const owner = host.homeVolumeUid && volume in host.homeVolumeUid ? host.homeVolumeUid[volume] : 1000;
+    const kept = join(root, "volume-homes", volume);
+    const hasFiles = existsSync(kept) && readdirSync(kept).length > 0;
+    return console.log(`${hasFiles ? "OK" : "EMPTY"} ${owner} ${expected}`);
+  }
   if (rest.at(-1) === "du -sk /from") return console.log(`${host.snapshotVolumeKiB ?? 1024} /from`);
   if (rest.at(-1) === "df -Pk /space") return console.log(`Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/fake 1000000 ${host.snapshotUsedKiB ?? 100000} 900000 10% /space`);
   if (rest.at(-1) === "df -Pk /") {
@@ -474,6 +494,13 @@ function create(rest) {
   const security = securityOptions(rest.slice(0, i), "create");
   const name = options["--name"];
   if (host.failCreateMatching && new RegExp(host.failCreateMatching).test(asked)) fail("Error response from daemon: the container could not be created");
+  if (host.failCreateOnce) {
+    const marker = join(root, "create-failed-once");
+    if (!existsSync(marker)) {
+      writeFileSync(marker, "");
+      fail(typeof host.failCreateOnce === "string" ? host.failCreateOnce : "Error response from daemon: the container could not be created");
+    }
+  }
   checkCpus(options["--cpuset-cpus"]);
   checkMounts(mounts);
   const images = read("images.json", {});
@@ -496,7 +523,7 @@ function create(rest) {
     const kept = join(root, "volume-homes", homeVolume.Name);
     const first = !existsSync(kept);
     mkdirSync(kept, { recursive: true });
-    if (first && existsSync(imageHome(image))) cpSync(imageHome(image), kept, { recursive: true });
+    if (first && !homeVolume.NoCopy && existsSync(imageHome(image))) cpSync(imageHome(image), kept, { recursive: true });
     symlinkSync(kept, join(dir(name), "home"));
   } else {
     mkdirSync(join(dir(name), "home"));
@@ -640,7 +667,11 @@ function container(command, rest) {
     }
     case "ls": {
       const filters = [];
-      for (let i = 0; i < rest.length; i++) if (rest[i] === "--filter") filters.push(rest[++i].replace(/^label=/, ""));
+      let format = null;
+      for (let i = 0; i < rest.length; i++) {
+        if (rest[i] === "--filter") filters.push(rest[++i].replace(/^label=/, ""));
+        else if (rest[i] === "--format") format = rest[++i];
+      }
       for (const found of names().map(load)) {
         const labels = found.Config.Labels;
         if (filters.every((filter) => {
@@ -648,7 +679,13 @@ function container(command, rest) {
           if (key === "ancestor") return found.Image === parts.join("=");
           if (key === "volume") return (found.HostConfig.Mounts ?? []).some((mount) => mount.Name === parts.join("="));
           return labels[key] === parts.join("=");
-        })) console.log(found.Id);
+        })) {
+          if (format) {
+            console.log(format.replaceAll("{{.Names}}", found.Name.slice(1)).replaceAll("{{.ID}}", found.Id));
+          } else {
+            console.log(found.Id);
+          }
+        }
       }
       return;
     }

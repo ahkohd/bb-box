@@ -242,6 +242,48 @@ export const BOX_NO_COST_MIGRATION = [
   `UPDATE ${SCHEMA}.box_events SET facts = json_remove(facts, '$.price') WHERE json_valid(facts) AND json_type(facts, '$.price') IS NOT NULL`,
 ].join(";\n");
 
+export const BOX_LIVES_REUSE_MIGRATION = [
+  `DROP TABLE IF EXISTS ${SCHEMA}.box_lives_reusable`,
+  `CREATE TABLE ${SCHEMA}.box_lives_reusable (
+    id INTEGER PRIMARY KEY,
+    box TEXT NOT NULL CHECK(length(CAST(box AS BLOB)) <= ${SHORT_BYTES}),
+    thread TEXT NOT NULL CHECK(length(CAST(thread AS BLOB)) <= ${SHORT_BYTES}),
+    ${shortText("project")},
+    made_at INTEGER,
+    claimed_at INTEGER,
+    ready_at INTEGER,
+    ready_ms INTEGER,
+    waited_ms INTEGER,
+    ended_at INTEGER,
+    ${oneOf("ended", LIFE_ENDS)},
+    gone_at INTEGER,
+    seen_at INTEGER NOT NULL,
+    first_at INTEGER,
+    ${shortText("backend")},
+    ${shortText("kind")},
+    ${shortText("os")},
+    ${shortText("size")},
+    ${oneOf("origin", BOX_ORIGINS)},
+    ${shortText("provider")},
+    ${shortText("model")},
+    failed_starts INTEGER NOT NULL DEFAULT 0,
+    failed_releases INTEGER NOT NULL DEFAULT 0,
+    partial INTEGER NOT NULL DEFAULT 0,
+    backfilled INTEGER NOT NULL DEFAULT 0,
+    folded_at INTEGER,
+    folded_to INTEGER,
+    ${shortText("made_thread")},
+    ${shortText("made_project")},
+    ${shortText("backend_name")}
+  )`,
+  `INSERT INTO ${SCHEMA}.box_lives_reusable (id, box, thread, project, made_at, claimed_at, ready_at, ready_ms, waited_ms, ended_at, ended, gone_at, seen_at, first_at, backend, kind, os, size, origin, provider, model, failed_starts, failed_releases, partial, backfilled, folded_at, folded_to, made_thread, made_project, backend_name)
+   SELECT id, box, thread, project, made_at, claimed_at, ready_at, ready_ms, waited_ms, ended_at, ended, gone_at, seen_at, first_at, backend, kind, os, size, origin, provider, model, failed_starts, failed_releases, partial, backfilled, folded_at, folded_to, made_thread, made_project, backend_name FROM ${SCHEMA}.box_lives`,
+  `DROP TABLE ${SCHEMA}.box_lives`,
+  `ALTER TABLE ${SCHEMA}.box_lives_reusable RENAME TO box_lives`,
+  `CREATE INDEX IF NOT EXISTS ${SCHEMA}.box_lives_by_end ON box_lives(ended_at)`,
+  `CREATE INDEX IF NOT EXISTS ${SCHEMA}.box_lives_by_box ON box_lives(box, id)`,
+].join(";\n");
+
 const SPAN_WHILE: Readonly<Record<Power, "running" | "stopped" | null>> = { running: "running", stopped: "stopped", none: null };
 
 const ENDS_A_LIFE: ReadonlySet<string> = new Set<LifeEnd>(["released", "forgotten", "acquire-failed"]);
@@ -532,7 +574,7 @@ export class BoxStatsTables {
   }
 
   #life(box: string): LifeRow | null {
-    return (this.#db().prepare(`SELECT * FROM ${this.#t("box_lives")} WHERE box = ?`).get(box) as LifeRow | undefined) ?? null;
+    return (this.#db().prepare(`SELECT * FROM ${this.#t("box_lives")} WHERE box = ? ORDER BY id DESC LIMIT 1`).get(box) as LifeRow | undefined) ?? null;
   }
 
   #openSpan(life: number): SpanRow | null {
@@ -640,6 +682,13 @@ export class BoxStatsTables {
   fold(event: BoxEvent, now: number): void {
     const facts = event.facts ?? {};
     const found = this.#life(event.box);
+    if (event.kind === "made" && found && (found.ended !== null || found.gone_at !== null)) {
+      if (found.ended === null) this.#end(found, found.gone_at ?? event.at, "released");
+      const fresh = this.#begin(event, facts);
+      this.#db().prepare(`UPDATE ${this.#t("box_lives")} SET folded_at = ? WHERE id = ?`).run(now, fresh.id);
+      if (event.power) this.#follow(fresh.id, event.power, event.at, fresh);
+      return;
+    }
     if (found && found.ended !== null) return;
     if (!found && ABOUT_A_SNAPSHOT.has(event.kind)) return;
     let life = found ?? this.#begin(event, facts);

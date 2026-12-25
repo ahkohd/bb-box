@@ -115,6 +115,9 @@ with **Docker in boxes** off.
 The Docker backend's `home-volume` field gives each box a volume at
 `/home/box`, so `bb box rebuild <box>` and `bb box machines rebuild <machine>`
 can make its container again on a new image and keep its home and BB machine.
+`bb box machines add <kind> --home <box ID>` attaches a kept home volume to a
+new machine of the user's own, reusing that box ID and replacing any gone or
+failed record (requiring `--force` while a thread that held it has not ended).
 The [guide](../../docs/guide/home-volume.md) covers the commands, their
 `--json` result and error codes, backups, moving a home into a volume, and
 `machines remove --delete-home`. A custom `linux-image` built `FROM` a standard

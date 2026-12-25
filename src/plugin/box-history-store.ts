@@ -416,6 +416,28 @@ export class BoxHistoryStore {
     }
   }
 
+  forget(key: string): void {
+    if (!this.usable) return;
+    try {
+      const db = this.#file.db();
+      db.transaction(() => {
+        const n = this.#seriesOf(key, false);
+        if (n !== null) {
+          db.prepare(`DELETE FROM ${this.#table("minutes")} WHERE n = ?`).run(n);
+          db.prepare(`DELETE FROM ${this.#table("hours")} WHERE n = ?`).run(n);
+          db.prepare(`DELETE FROM ${this.#table("gpu_minutes")} WHERE n = ?`).run(n);
+          db.prepare(`DELETE FROM ${this.#table("gpu_hours")} WHERE n = ?`).run(n);
+          db.prepare(`DELETE FROM ${this.#table("series")} WHERE n = ?`).run(n);
+          this.#series.delete(key);
+        }
+        db.prepare(`DELETE FROM ${this.#table("counters")} WHERE key = ?`).run(key);
+      })();
+      this.#minuteRows = null;
+    } catch (error) {
+      this.#logError("forget box history", error);
+    }
+  }
+
   quiet(from: number, to: number): Quiet[] {
     if (!this.usable) return [];
     try {
