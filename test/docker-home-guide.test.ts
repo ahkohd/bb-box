@@ -115,3 +115,14 @@ esac`;
   assert.equal(runWithDocker(folder, move, docker({ users: ":", volume: "bx1", container: "bx1" })).status, 0);
   assert.match(readFileSync(join(folder, "docker-calls"), "utf8"), /^run$/m);
 });
+
+test("the guide's restore fails when the archive was not unpacked, with the machine started again", ON_LINUX_ONLY, () => {
+  const block = guideCommand('gzip -t "home-$BOX.tar.gz" && docker run', "false; }");
+  const folder = folderWith({});
+  writeFileSync(join(folder, "home-bx1.tar.gz"), archiveOf(folderWith({ "notes": "from the backup" })));
+
+  assert.equal(runWithDocker(folder, block, "exit 2").status, 1);
+  assert.equal(runWithDocker(folder, block, "exit 0").status, 0);
+
+  assert.equal(readFileSync(join(folder, "bb-calls"), "utf8"), "box start worker --machine\n".repeat(2));
+});

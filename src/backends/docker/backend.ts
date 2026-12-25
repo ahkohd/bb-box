@@ -3388,7 +3388,7 @@ export class DockerBackend implements Backend {
       id,
       name,
       status: "warn",
-      detail: `${this.#host} keeps ${kept.length} home ${kept.length === 1 ? "volume" : "volumes"} that no container uses: ${sized.join(", ")}. They hold the home of a removed machine. ${PRODUCT} never removes them.${left}`,
+      detail: `${this.#host} keeps ${kept.length} home ${kept.length === 1 ? "volume" : "volumes"} that no container uses: ${sized.join(", ")}. Each is the home of a box whose container is gone. ${PRODUCT} removes none of them once the box has left its list.${left}`,
       fix: `Remove one you do not need with docker volume rm <name>. To recover a home, mount the volume in a container: docker run --rm -it --volume <name>:/home/box ${helper ?? "<image>"} bash.`,
     };
   }
