@@ -4033,18 +4033,28 @@ export class DockerBackend implements Backend {
    */
   async #replaceImage(build: ImageBuild, current: ImageBuild, signal: AbortSignal): Promise<ImageBuild> {
     if (!current.current || build.current) throw new Error(`${current.ref} is not a configured image, or ${build.ref} is one.`);
-    const now = await this.#imageLabels(current.ref, signal);
-    if (now && !now[BUILT_BY_BB_BOX]) throw new Error(`The image ${current.ref} on ${this.#host} was replaced during its refresh by one ${PRODUCT} did not build, so ${PRODUCT} left it.`);
-    const old = (await this.#cli.run(["image", "inspect", "--format", "{{.Id}}", current.ref], { timeoutMs: 30_000, signal })).stdout.trim();
+    const old = await this.#standardImageAt(current.ref, signal);
+    if (old === "custom") throw new Error(`The image ${current.ref} on ${this.#host} was replaced during its refresh by one ${PRODUCT} did not build, so ${PRODUCT} left it.`);
     await this.#cli.ok(["image", "tag", build.ref, current.ref], { timeoutMs: 60_000, signal });
     await this.#cli.ok(["image", "rm", build.ref], { timeoutMs: 60_000, signal });
-    if (old && !(await this.#hasAName(old, signal))) await this.#cli.run(["image", "rm", old], { timeoutMs: 120_000, signal });
+    if (old && (await this.#hasNoNames(old.id, signal))) await this.#cli.run(["image", "rm", old.id], { timeoutMs: 120_000, signal });
     return { ...build, ref: current.ref, image: "standard", current: true };
   }
 
-  async #hasAName(imageId: string, signal?: AbortSignal): Promise<boolean> {
+  async #standardImageAt(ref: string, signal?: AbortSignal): Promise<{ readonly id: string } | "custom" | null> {
+    const read = await this.#cli.run(["image", "inspect", "--format", `{{.Id}} ${IMAGE_FORMAT}`, ref], { timeoutMs: 30_000, signal });
+    if (read.exitCode !== 0) {
+      if (/No such (image|object)/i.test(read.stderr)) return null;
+      throw this.#cli.error("docker image inspect", read);
+    }
+    const [id = ""] = read.stdout.split(" ", 1);
+    const { labels, contents } = imageFacts(read.stdout.slice(id.length + 1).trim());
+    return builtByBbBox(ref, labels, contents) ? { id } : "custom";
+  }
+
+  async #hasNoNames(imageId: string, signal?: AbortSignal): Promise<boolean> {
     const tags = await this.#cli.run(["image", "inspect", "--format", "{{json .RepoTags}}", imageId], { timeoutMs: 30_000, signal });
-    return tags.exitCode === 0 && !["[]", "null"].includes(tags.stdout.trim());
+    return tags.exitCode === 0 && ["[]", "null"].includes(tags.stdout.trim());
   }
 
   /** Removes an image box, a captured image or a refresh's build of this install's, and nothing else. */

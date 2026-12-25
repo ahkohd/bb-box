@@ -20,14 +20,18 @@ was pulled to the host.
   layers, its settings and its labels, without the three labels it adds last. It
   hashes the text that one `docker image inspect` format gives. The Docker
   backend reads images with the same format, and a test keeps the two equal.
-- An image whose hash matches is what `build.sh` built, whatever its name. Any
-  instruction in a Dockerfile, also one that changes only settings, changes the
-  hash. A hash that does not match, or is not there, leaves 146's rule, so an
-  error here only makes an image count as custom.
-- Before a refresh moves a name to its new build, it reads the image again. If
-  a custom image took the name while the build ran, the refresh fails and leaves
-  it.
-- A refresh removes the old build only when no name is left on it. `docker image
+- When an image has the label, the hash alone decides. One that matches is what
+  `build.sh` built, whatever its name. One that does not is custom, also under
+  the name in `bbbox.built-as`, as an image built `FROM` a build and given that
+  build's name has. An image without the label keeps 146's rule.
+- A setting that is unset or empty adds nothing to the text. Docker versions
+  print those in different ways, and a standard image must not turn custom when
+  Docker is updated.
+- Before a refresh moves a name to its new build, it reads the image again, with
+  its ID. If a custom image took the name while the build ran, or the image
+  cannot be read, the refresh fails and leaves it.
+- A refresh removes the old build, by the ID it checked, only when Docker says
+  that no name is left on it. `docker image
   rm` by ID also takes the last name an image has, which would delete the
   standard name when a refresh moved the renamed one.
 
@@ -37,5 +41,8 @@ was pulled to the host.
   is the configured name.
 - An image built before this label counts as custom under another name until
   `build.sh` builds it again.
-- An image built from nothing but a `FROM` line holds what the standard image
-  holds, so it counts as BB Box's.
+- An image built `FROM` a standard one that changes no file, setting, author or
+  label, such as one with only an `ARG`, holds what the standard image holds. It
+  counts as BB Box's.
+- An image built `FROM` a standard one under the same name is no longer
+  refreshed over, once the standard one has the label.

@@ -1525,6 +1525,23 @@ test("a refresh of a renamed standard image moves that name alone, and leaves th
   assert.equal(labelsOf(fake, STANDARD)["bbbox.built-as"], STANDARD);
 });
 
+test("a refresh removes no image when Docker does not say what names the old build has", async () => {
+  const fake = fakeDockerHost({ failTagRead: true });
+  builtByTheScript(fake, STANDARD, STANDARD);
+  execFileSync(fake.binary, ["image", "tag", STANDARD, CUSTOM]);
+
+  await refreshLinux(refreshingBackend(fake));
+
+  assert.equal(labelsOf(fake, STANDARD)["bbbox.built-as"], STANDARD);
+});
+
+test("an image built on BB Box's own build and given that build's name is custom", async () => {
+  const fake = fakeDockerHost();
+  builtByTheScript(fake, CUSTOM, CUSTOM);
+  customBuiltFrom(fake, CUSTOM, CUSTOM);
+  assert.deepEqual((await refreshingBackend(fake).images.list(signal())).builds.map((build) => [build.ref, build.builtElsewhere]), [[CUSTOM, true]]);
+});
+
 test("a refresh leaves a custom image that took the name while the new build ran", async () => {
   const fake = fakeDockerHost();
   builtByTheScript(fake, STANDARD, STANDARD);

@@ -1078,6 +1078,7 @@ switch (command) {
         break;
       }
       const image = more.at(-1);
+      if (host.failTagRead && more.includes("{{json .RepoTags}}")) fail("Error response from daemon: the Docker host is busy");
       const [name] = named(image);
       const labels = name ? images[name] : dangling[image];
       if (!labels) fail(`Error response from daemon: No such image: ${image}`);
@@ -1087,7 +1088,7 @@ switch (command) {
       const afterItsBuild = ["bbbox.image-record", "bbbox.built-as", "bbbox.built-contents"];
       const contents = () => JSON.stringify([layersOf(id).map((layer) => layer.id), read("image-env.json", {})[name] ?? [], Object.entries(labels).filter(([key]) => !afterItsBuild.includes(key)).sort()]);
       const tags = Object.keys(images).filter((tag) => idOf(tag) === id);
-      console.log(format === "{{.Id}}" ? id : format === "{{json .RepoTags}}" ? JSON.stringify(tags) : format.startsWith("{{.Size}} {{json .Config.Labels}}\n") ? `${size} ${JSON.stringify(labels)}\n${contents()}` : JSON.stringify(labels));
+      console.log(format === "{{.Id}}" ? id : format === "{{json .RepoTags}}" ? JSON.stringify(tags) : /^(\{\{\.Id\}\} )?\{\{\.Size\}\} \{\{json \.Config\.Labels\}\}\n/.test(format) ? `${format.startsWith("{{.Id}} ") ? `${id} ` : ""}${size} ${JSON.stringify(labels)}\n${contents()}` : JSON.stringify(labels));
     } else if (sub === "history") {
       if (host.failImageHistory) fail("Error response from daemon: the image store could not read the image's history");
       const [name] = named(more.at(-1));
