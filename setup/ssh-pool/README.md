@@ -766,6 +766,16 @@ The command waits while the next box user signs in. If the helper restarts
 macOS's user space or the Mac, which ends your SSH session, run it again
 once SSH answers. A Mac takes no `machine` argument.
 
+`nohup` does not protect the reset from a dropped SSH session. If the
+session ends early, check the Mac's state:
+
+```sh
+sudo /usr/local/libexec/bb-box/machine status
+```
+
+If it says `marker=resetting`, the reset has not finished. Run it again. It
+waits up to 15 minutes for a reset that is still running.
+
 If the reset stopped because a box left privacy grants while System Integrity
 Protection is on, turn System Integrity Protection off in recovery, then run
 `machine reset` so the helper removes the box's grants and puts the Mac's own

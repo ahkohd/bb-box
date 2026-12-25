@@ -499,6 +499,62 @@ test("an empty folder the old user left outside /private/var/folders, in /Users/
   }
 });
 
+function makeAgainAfterRemoval(mac: FakeMacos, path: string, commands: string): void {
+  const rm = join(mac.state, "../bin/rm");
+  writeFileSync(
+    rm,
+    `#!/bin/sh
+path='${join(mac.data, path)}'
+owns() { echo "$1 $2" >>'${join(mac.state, "owners")}'; }
+/bin/rm "$@"
+status=$?
+for argument; do
+  [ "$argument" = "$path" ] || continue
+  ${commands}
+done
+exit "$status"
+`,
+    { mode: 0o755 },
+  );
+}
+
+const MADE_AGAIN = "/private/tmp/shared-name";
+
+for (const { name, path = MADE_AGAIN, commands, passes } of [
+  { name: "passes when another user makes a removed path again, and leaves it alone", commands: 'mkdir "$path"; echo theirs >"$path/file"; owns 501 "$path"; owns 501 "$path/file"', passes: true },
+  { name: "fails when the old user makes a removed path again", commands: 'mkdir "$path"; owns 70000 "$path"', passes: false },
+  { name: "fails when another user's folder at a removed path holds a file of the old user", commands: 'mkdir "$path"; echo left >"$path/file"; owns 501 "$path"; owns 70000 "$path/file"', passes: false },
+  { name: "fails when what is in another user's folder at a removed path cannot be read", commands: 'mkdir -m 000 "$path"; owns 501 "$path"', passes: false },
+  { name: "fails when another user makes a removed path again in /private/var/folders", path: "/private/var/folders/zz/shared-name", commands: 'mkdir -p "$path"; owns 501 "$path"', passes: false },
+]) {
+  test(`a release ${name}`, { skip: process.getuid?.() === 0 && "root reads any folder" }, () => {
+    const mac = lentMac();
+    mkdirSync(join(mac.data, path), { recursive: true });
+    mac.own(path, 70000);
+    makeAgainAfterRemoval(mac, path, commands);
+    const expected = passes
+      ? { status: 0, stdout: "generation=1\nreleased=yes\n", stderr: "" }
+      : { status: 1, stdout: "", stderr: `Could not remove ${path}, which bbx-0 owned.\n` };
+    const release = mac.helper(["release", "0"], RELEASE());
+    chmodSync(join(mac.data, path), 0o755);
+    assert.deepEqual(release, expected);
+    if (passes) assert.equal(mac.file(`${path}/file`), "theirs\n");
+  });
+}
+
+test("a release does not follow another user's link at a removed path", () => {
+  const mac = lentMac();
+  const target = join(mac.root, "outside-the-data-volume");
+  mkdirSync(target);
+  writeFileSync(join(target, "file"), "left\n");
+  mkdirSync(join(mac.data, MADE_AGAIN));
+  mac.own(MADE_AGAIN, 70000);
+  makeAgainAfterRemoval(mac, MADE_AGAIN, `ln -s '${target}' "$path"; owns 501 "$path"; owns 70000 "$path/file"`);
+  assert.deepEqual(mac.helper(["release", "0"], RELEASE()), { status: 0, stdout: "generation=1\nreleased=yes\n", stderr: "" });
+  assert.equal(readlinkSync(join(mac.data, MADE_AGAIN)), target);
+  assert.equal(mac.file("/outside-the-data-volume/file"), "left\n");
+});
+
 test("a process Spotlight starts as the old user during the sweep is ended, and the temporary folders it makes are swept", () => {
   const mac = lentMac();
   mac.flag("mds");
