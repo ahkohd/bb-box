@@ -89,6 +89,21 @@ test("a failed check, a backend with a problem and a default kind that is off ar
   const unfinished = { ...state([{ id: "a", enabled: false }]), problems: [{ path: "backends.a.url", message: "Set the API URL." }] };
   expect(backendHealth(unfinished, unfinished.document.backends[0]!, NOW)).toMatchObject({ status: "unfinished", words: "Not finished", detail: "Set the API URL." });
 
+  const withKeptWarning = {
+    ...state([{ id: "a", checkedAgo: 60_000 }]),
+    problems: [{ path: "backends.a.some-future-field", message: 'Backend a has unknown field "some-future-field". It is kept, not used. A newer version of BB Box may have written it.', warning: true as const }],
+  };
+  expect(backendHealth(withKeptWarning, withKeptWarning.document.backends[0]!, NOW)).toMatchObject({ status: "ready", words: "Ready" });
+  expect(statusItems(withKeptWarning, NOW)).toEqual([
+    expect.objectContaining({ key: "kept-a", tone: "warn", title: "Fake a has 1 kept key", open: { page: "backend", id: "a" } }),
+  ]);
+
+  const offWithKeptWarning = {
+    ...state([{ id: "a", enabled: false }]),
+    problems: [{ path: "backends.a.some-future-field", message: 'Backend a has unknown field "some-future-field". It is kept, not used. A newer version of BB Box may have written it.', warning: true as const }],
+  };
+  expect(backendHealth(offWithKeptWarning, offWithKeptWarning.document.backends[0]!, NOW)).toMatchObject({ status: "off", words: "Off" });
+
   const timedOutRequired = state([{ id: "a", checkedAgo: 60_000, ok: false }]);
   const withSkippedRequired: ConfigState = {
     ...timedOutRequired,

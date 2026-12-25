@@ -468,7 +468,7 @@ export class Configuration {
 
   /** The IDs of a draft's backends that are on. */
   enabledIn(input: unknown): string[] {
-    return readDraft(input, this.#deps.drivers).document.backends.filter((backend) => backend.enabled).map((backend) => backend.id);
+    return readDraft(input, this.#deps.drivers, this.#document, this.#secrets).document.backends.filter((backend) => backend.enabled).map((backend) => backend.id);
   }
 
   /**
@@ -477,10 +477,10 @@ export class Configuration {
    */
   async check(input: unknown, test?: string, signal?: AbortSignal, options: { readonly read?: boolean } = {}): Promise<CheckResult> {
     const { drivers } = this.#deps;
-    const draft = readDraft(input, drivers);
+    const draft = readDraft(input, drivers, this.#document, this.#secrets);
     const secrets = withSecretChanges(this.#secrets, draft.secrets, draft.document);
     const problems = [...draft.problems, ...checkDocument(draft.document, secrets, drivers, await this.inUse(this.#removedBy(draft.document)))];
-    if (options.read) return { problems, doctor: null, read: draft.problems.length ? null : draftRead(draft.document, draft.secrets, drivers) };
+    if (options.read) return { problems, doctor: null, read: draft.problems.some((problem) => !problem.warning) ? null : draftRead(draft.document, draft.secrets, drivers, this.#secrets) };
     if (test === undefined) return { problems, doctor: null };
     const backend = draft.document.backends.find((candidate) => candidate.id === test);
     if (!backend) return { problems: [...problems, { path: `backends.${test}`, message: `There is no backend ${test} in the configuration to check.` }], doctor: null };
@@ -525,21 +525,21 @@ export class Configuration {
    * answers with the state after it, and tells open pages. The draft's own
    * revision is ignored.
    */
-  apply(input: unknown, revision: number | null, operation?: ApplyOperation): Promise<ApplyResult> {
+  apply(input: unknown, revision: number | null, operation?: ApplyOperation, clearUnknown?: Readonly<Record<string, readonly string[]>>): Promise<ApplyResult> {
     const write = this.#queue.catch(() => {}).then(async (): Promise<ApplyResult> => {
       const submission = operation && submissionDigest(operation.submission === undefined ? input : operation.submission);
       const earlier = operation && this.#ledger.receipts.find((receipt) => receipt.operation === operation.id);
       if (operation && earlier) return earlier.submission === submission ? { ok: true, state: await this.#snapshot(), problems: [], receipt: receiptView(earlier), replayed: true } : refusedOperation(operation.id, earlier);
       if (revision !== null && revision !== this.#document.revision) return { ok: false, reason: "revision", state: await this.#snapshot() };
       const { drivers } = this.#deps;
-      const draft = readDraft(input, drivers);
-      const secrets = withSecretChanges(this.#secrets, draft.secrets, draft.document);
+      const draft = readDraft(input, drivers, this.#document, this.#secrets);
+      const secrets = withoutClearedUnknown(withSecretChanges(this.#secrets, draft.secrets, draft.document), clearUnknown, draft.document, drivers);
       const inUse = await this.inUse(this.#removedBy(draft.document));
       const all = [...draft.problems, ...checkDocument(draft.document, secrets, drivers, inUse)];
       const problems = blocking(all, draft.document, inUse, drivers);
       if (problems.length) return { ok: false, reason: "problems", problems };
       const next = this.#document.revision + 1;
-      const document: ConfigDocument = { ...withoutSecrets(draft.document, drivers), schema: SCHEMA, revision: next };
+      const document: ConfigDocument = { ...withoutSecrets(draft.document, drivers, this.#secrets), schema: SCHEMA, revision: next };
       const now = this.#now();
       const receipt: StoredReceipt | null = operation && submission ? { operation: operation.id, submission, revision: next, at: now } : null;
       const stamped = stampedLedger(this.#ledger, document, secrets, drivers, next);
@@ -557,9 +557,33 @@ export class Configuration {
   }
 }
 
-function draftRead(document: ConfigDocument, changes: SecretChanges, drivers: readonly BackendDriver<any>[]): DraftRead {
+function withoutClearedUnknown(
+  secrets: Secrets,
+  clearUnknown: Readonly<Record<string, readonly string[]>> | undefined,
+  document: ConfigDocument,
+  drivers: readonly BackendDriver<any>[],
+): Secrets {
+  if (!clearUnknown) return secrets;
+  const next: Record<string, Readonly<Record<string, string>>> = { ...secrets };
+  for (const [id, keys] of Object.entries(clearUnknown)) {
+    const current = next[id];
+    if (!current || !keys.length) continue;
+    const backend = document.backends.find((candidate) => candidate.id === id);
+    const driver = backend ? drivers.find((candidate) => candidate.type === backend.type) : undefined;
+    const kept = { ...current };
+    for (const key of keys) {
+      if (driver && Object.hasOwn(driver.fields, key)) continue;
+      delete kept[key];
+    }
+    if (Object.keys(kept).length) next[id] = kept;
+    else delete next[id];
+  }
+  return next;
+}
+
+function draftRead(document: ConfigDocument, changes: SecretChanges, drivers: readonly BackendDriver<any>[], storedSecrets?: Secrets): DraftRead {
   const known = (type: string) => drivers.some((driver) => driver.type === type);
-  const bare = withoutSecrets(document, drivers);
+  const bare = withoutSecrets(document, drivers, storedSecrets);
   const change = (value: string | null): SecretChange => (value === null ? "cleared" : "set");
   const secrets = Object.fromEntries(Object.entries(changes).map(([owner, keys]) => [owner, Object.fromEntries(Object.entries(keys).map(([key, value]) => [key, change(value)]))]));
   return {

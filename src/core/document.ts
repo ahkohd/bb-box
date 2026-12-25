@@ -13,7 +13,7 @@ import { TAILNET_CLIENT_ID, TAILNET_CLIENT_SECRET, exportedTailnet, keptTailnetS
 import { GENERAL_SECRETS, MAX_BOX_FILES, MAX_BOX_FILE_BYTES, contentKey, pathProblem, type BoxFileSetting } from "./box-files.ts";
 import { PRESETS, belowLeast, describeSize, fits, kindSizes, type KindSizesChange, type Preset, type SizeChange, type SizeChanges } from "./sizes.ts";
 import { PRODUCT } from "../brand.ts";
-import { keyPath, ordinal, unknownKey, unnamedValue, type ProblemAt, type UnnamedProblem } from "./problems.ts";
+import { KEPT_NOT_USED, keptUnknownKey, keyPath, ordinal, unknownKey, unnamedValue, type ProblemAt, type UnnamedProblem } from "./problems.ts";
 
 export const SCHEMA = 1;
 
@@ -335,6 +335,7 @@ export interface Problem {
   readonly path: string;
   readonly message: string;
   readonly unnamed?: UnnamedProblem;
+  readonly warning?: true;
 }
 
 export const GENERAL_DEFAULTS = { boxesPerThread: 0, enrol: true, defaultKind: "linux", video: true, nightlyImages: false, testDevice: false, encoderLedger: true, iosEncoder: "auto" } as const;
@@ -542,7 +543,34 @@ function readMonitor(input: unknown, problem: ProblemAt): MonitorSettings | null
   return Object.keys(monitor).length ? (monitor as MonitorSettings) : null;
 }
 
-export function readDraft(input: unknown, drivers: readonly BackendDriver<any>[]): { document: ConfigDocument; secrets: SecretChanges; problems: Problem[] } {
+const BACKEND_KNOWN_KEYS = ["id", "type", "label", "enabled", "fields", "warm", "projects", "kinds", "onlyWhenNamed", "hosts"] as const;
+const HOST_KNOWN_KEYS = ["name", "enabled", "fields"] as const;
+
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== typeof b || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, index) => sameJson(item, b[index]));
+  }
+  if (!isRecord(a) || !isRecord(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((key) => Object.hasOwn(b, key) && sameJson(a[key], b[key]));
+}
+
+function matchesStoredUnknown(stored: Record<string, unknown> | undefined, key: string, value: unknown): boolean {
+  return stored !== undefined && Object.hasOwn(stored, key) && sameJson(value, stored[key]);
+}
+
+function matchesStoredUnknownSecret(stored: Readonly<Record<string, string>> | undefined, key: string, value: unknown): boolean {
+  return stored !== undefined && Object.hasOwn(stored, key) && isSecretState(value) && value.set === true;
+}
+
+export function readDraft(
+  input: unknown,
+  drivers: readonly BackendDriver<any>[],
+  stored?: ConfigDocument,
+  storedSecrets?: Secrets,
+): { document: ConfigDocument; secrets: SecretChanges; problems: Problem[] } {
   const problems: Problem[] = [];
   const secrets: Record<string, Record<string, string | null>> = {};
   const problem: ProblemAt = (path, message, unnamed) => problems.push({ path, message, ...(unnamed ? { unnamed } : {}) });
@@ -630,7 +658,7 @@ export function readDraft(input: unknown, drivers: readonly BackendDriver<any>[]
   if (input.backends !== undefined) {
     if (!Array.isArray(input.backends)) problem("backends", "backends must be a list.");
     else input.backends.forEach((value, index) => {
-      const backend = readBackend(index, value, drivers, problem, secrets);
+      const backend = readBackend(index, value, drivers, problem, secrets, stored, storedSecrets);
       if (backend) backends.push(backend);
     });
   }
@@ -827,18 +855,26 @@ function readFields(
   problem: ProblemAt,
   secrets: Record<string, string | null> | null,
   retired: readonly string[] = [],
+  storedFields?: Record<string, unknown>,
+  storedSecrets?: Readonly<Record<string, string>>,
 ): Record<string, FieldValue> {
-  const fields: Record<string, FieldValue> = {};
-  if (value === undefined) return fields;
+  const fields: Record<string, unknown> = {};
+  if (value === undefined) return fields as Record<string, FieldValue>;
   if (!isRecord(value)) {
     problem(path, "fields is an object.");
-    return fields;
+    return fields as Record<string, FieldValue>;
   }
   for (const [key, raw] of Object.entries(value)) {
-    const descriptor = descriptors[key];
+    const descriptor = Object.hasOwn(descriptors, key) ? descriptors[key] : undefined;
     const at = `${path}.${key}`;
     if (!descriptor) {
-      if (!retired.includes(key)) problem(at, unknownField(owner, key, descriptors), unknownKey(`${path}.fields`, Object.keys(value), key, `The fields of ${owner.unnamed} are ${Object.keys(descriptors).join(", ") || "none"}.`));
+      if (retired.includes(key)) continue;
+      if (matchesStoredUnknownSecret(storedSecrets, key, raw)) continue;
+      if (matchesStoredUnknown(storedFields, key, raw)) {
+        fields[key] = raw;
+        continue;
+      }
+      problem(at, unknownField(owner, key, descriptors), unknownKey(`${path}.fields`, Object.keys(value), key, `The fields of ${owner.unnamed} are ${Object.keys(descriptors).join(", ") || "none"}.`));
       continue;
     }
     if (isSecret(descriptor) && secrets) {
@@ -862,7 +898,7 @@ function readFields(
     }
     fields[key] = raw as FieldValue;
   }
-  return fields;
+  return fields as Record<string, FieldValue>;
 }
 
 function readBackend(
@@ -871,6 +907,8 @@ function readBackend(
   drivers: readonly BackendDriver<any>[],
   problem: ProblemAt,
   secrets: Record<string, Record<string, string | null>>,
+  stored?: ConfigDocument,
+  storedSecrets?: Secrets,
 ): BackendConfig | null {
   if (!isRecord(value)) {
     problem(`backends.${index}`, "A backend is an object with id, type, enabled and fields.");
@@ -891,8 +929,15 @@ function readBackend(
     return null;
   }
   const path = `backends.${id}`;
-  const known = new Set(["id", "type", "label", "enabled", "fields", "warm", "projects", "kinds", "onlyWhenNamed", "hosts"]);
-  for (const key of Object.keys(value)) if (!known.has(key)) problem(`${path}.${key}`, `A backend has id, type, label, enabled, fields, warm, projects, kinds, onlyWhenNamed and hosts, not "${key}".`, unknownKey(path, Object.keys(value), key, BACKEND_SETTINGS));
+  const storedBackend = stored?.backends.find((candidate) => candidate.id === id && candidate.type === driver.type);
+  const storedBackendObject = storedBackend as unknown as Record<string, unknown> | undefined;
+  const known = new Set<string>(BACKEND_KNOWN_KEYS);
+  const keptBackendKeys: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    if (known.has(key)) continue;
+    if (matchesStoredUnknown(storedBackendObject, key, value[key])) keptBackendKeys[key] = value[key];
+    else problem(`${path}.${key}`, `A backend has id, type, label, enabled, fields, warm, projects, kinds, onlyWhenNamed and hosts, not "${key}".`, unknownKey(path, Object.keys(value), key, BACKEND_SETTINGS));
+  }
   let label: string | undefined;
   if (value.label !== undefined && value.label !== null) {
     if (typeof value.label === "string" && value.label.trim() && value.label.length <= 64) label = value.label.trim();
@@ -901,7 +946,9 @@ function readBackend(
   if (value.enabled !== undefined && typeof value.enabled !== "boolean") problem(`${path}.enabled`, "enabled is true or false.");
   const backendSecrets: Record<string, string | null> = {};
   const owner = `Backend ${id}`;
-  const fields = readFields(`${path}`, value.fields, driver.fields, { name: owner, unnamed: `backend ${id}`, settingsPrefix: `${driver.type}-` }, problem, backendSecrets, driver.retiredFields);
+  const storedFields = storedBackend?.fields as Record<string, unknown> | undefined;
+  const storedOwnSecrets = storedSecrets?.[id];
+  const fields = readFields(`${path}`, value.fields, driver.fields, { name: owner, unnamed: `backend ${id}`, settingsPrefix: `${driver.type}-` }, problem, backendSecrets, driver.retiredFields, storedFields, storedOwnSecrets);
   if (Object.keys(backendSecrets).length) secrets[id] = backendSecrets;
 
   const warm: Record<string, number> = {};
@@ -931,14 +978,27 @@ function readBackend(
       value.hosts.forEach((host, n) => {
         const at = `${path}.hosts.${n}`;
         if (!isRecord(host)) return problem(at, "A host is an object with name, enabled and fields.");
-        for (const key of Object.keys(host)) if (!["name", "enabled", "fields"].includes(key)) problem(`${at}.${key}`, `A host has name, enabled and fields, not "${key}".`, unknownKey(at, Object.keys(host), key, HOST_SETTINGS));
+        const storedHost = typeof host.name === "string" ? storedBackend?.hosts?.find((candidate) => candidate.name === host.name) : undefined;
+        const storedHostObject = storedHost as unknown as Record<string, unknown> | undefined;
+        const keptHostKeys: Record<string, unknown> = {};
+        for (const key of Object.keys(host)) {
+          if (HOST_KNOWN_KEYS.includes(key as (typeof HOST_KNOWN_KEYS)[number])) continue;
+          if (matchesStoredUnknown(storedHostObject, key, host[key])) keptHostKeys[key] = host[key];
+          else problem(`${at}.${key}`, `A host has name, enabled and fields, not "${key}".`, unknownKey(at, Object.keys(host), key, HOST_SETTINGS));
+        }
         if (typeof host.name !== "string" || !HOST_NAME.test(host.name)) return problem(`${at}.name`, 'Name the host with lower-case letters, digits and "-".');
         if (host.enabled !== undefined && typeof host.enabled !== "boolean") problem(`${at}.enabled`, "enabled is true or false.");
-        hosts!.push({ name: host.name, enabled: host.enabled !== false, fields: readFields(`${at}`, host.fields, driver.hostFields!, { name: `Host ${host.name} of backend ${id}`, unnamed: `host ${n + 1} of backend ${id}`, settingsPrefix: null }, problem, null) });
+        hosts!.push({
+          ...keptHostKeys,
+          name: host.name,
+          enabled: host.enabled !== false,
+          fields: readFields(`${at}`, host.fields, driver.hostFields!, { name: `Host ${host.name} of backend ${id}`, unnamed: `host ${n + 1} of backend ${id}`, settingsPrefix: null }, problem, null, [], storedHost?.fields as Record<string, unknown> | undefined),
+        });
       });
     }
   }
   return {
+    ...keptBackendKeys,
     id,
     type: driver.type,
     ...(label ? { label } : {}),
@@ -1116,9 +1176,18 @@ export function exported(document: ConfigDocument, secrets: Secrets, drivers: re
     backends: document.backends.map((backend) => {
       const driver = drivers.find((candidate) => candidate.type === backend.type);
       const fields: Record<string, FieldValue | SecretState> = {};
-      for (const [key, value] of Object.entries(backend.fields)) if (!isSecretState(value)) fields[key] = value;
+      const ownSecrets = secrets[backend.id];
+      for (const [key, value] of Object.entries(backend.fields)) {
+        if (driver?.fields[key] && isSecret(driver.fields[key])) continue;
+        if (isSecretState(value) && ownSecrets && Object.hasOwn(ownSecrets, key)) continue;
+        fields[key] = value;
+      }
       for (const [key, descriptor] of Object.entries(driver?.fields ?? {})) {
-        if (isSecret(descriptor)) fields[key] = state(backend.id, key, secrets[backend.id]?.[key] !== undefined);
+        if (isSecret(descriptor)) fields[key] = state(backend.id, key, ownSecrets?.[key] !== undefined);
+      }
+      for (const key of Object.keys(ownSecrets ?? {})) {
+        if (driver?.fields[key] && isSecret(driver.fields[key])) continue;
+        if (!Object.hasOwn(fields, key)) fields[key] = state(backend.id, key, true);
       }
       return { ...backend, fields };
     }),
@@ -1141,7 +1210,7 @@ export function withoutSecretVersions(document: ConfigDocument): ConfigDocument 
 }
 
 /** The document as stored: no secret field, and of the files for every box only their paths. */
-export function withoutSecrets(document: ConfigDocument, drivers: readonly BackendDriver<any>[]): ConfigDocument {
+export function withoutSecrets(document: ConfigDocument, drivers: readonly BackendDriver<any>[], secrets?: Secrets): ConfigDocument {
   const files = document.general.files?.map((file) => ({ path: file.path }));
   const tailnet = document.general.tailnet;
   return {
@@ -1149,10 +1218,12 @@ export function withoutSecrets(document: ConfigDocument, drivers: readonly Backe
     general: { ...document.general, ...(files ? { files } : {}), ...(tailnet ? { tailnet: { mode: tailnet.mode, ...(tailnet.tags ? { tags: tailnet.tags } : {}) } } : {}) },
     backends: document.backends.map((backend) => {
       const driver = drivers.find((candidate) => candidate.type === backend.type);
+      const ownSecrets = secrets?.[backend.id];
       const fields: Record<string, FieldValue> = {};
       for (const [key, value] of Object.entries(backend.fields)) {
-        if (isSecretState(value) || (driver?.fields[key] && isSecret(driver.fields[key]))) continue;
-        fields[key] = value;
+        if (driver?.fields[key] && isSecret(driver.fields[key])) continue;
+        if (!driver?.fields[key] && isSecretState(value) && ownSecrets && Object.hasOwn(ownSecrets, key)) continue;
+        fields[key] = value as FieldValue;
       }
       return { ...backend, fields };
     }),
@@ -1254,6 +1325,37 @@ export function checkDocument(
       if (names.has(host.name)) problem(`${path}.hosts.${n}.name`, `Host ${host.name} is listed twice. Give each host its own name.`);
       names.add(host.name);
     }
+    const warn = (at: string, message: string, unnamed: UnnamedProblem) => problems.push({ path: at, message, unnamed, warning: true });
+    const retired = driver.retiredFields ?? [];
+    const backendKeys = Object.keys(backend);
+    for (const key of backendKeys) {
+      if (BACKEND_KNOWN_KEYS.includes(key as (typeof BACKEND_KNOWN_KEYS)[number])) continue;
+      warn(`${path}.${key}`, `Backend ${backend.id} has unknown key "${key}". ${KEPT_NOT_USED}`, keptUnknownKey(path, backendKeys, key));
+    }
+    const fieldKeys = Object.keys(backend.fields ?? {});
+    const ownSecrets = secrets[backend.id] ?? {};
+    const extraSecretKeys = Object.keys(ownSecrets).filter((key) => !(driver.fields[key] && isSecret(driver.fields[key])) && !retired.includes(key) && !fieldKeys.includes(key));
+    const allFieldKeys = [...fieldKeys, ...extraSecretKeys];
+    for (const key of fieldKeys) {
+      if (Object.hasOwn(driver.fields, key) || retired.includes(key)) continue;
+      warn(`${path}.${key}`, `Backend ${backend.id} has unknown field "${key}". ${KEPT_NOT_USED}`, keptUnknownKey(`${path}.fields`, allFieldKeys, key));
+    }
+    for (const key of extraSecretKeys) {
+      warn(`${path}.${key}`, `Backend ${backend.id} has unknown secret field "${key}". ${KEPT_NOT_USED}`, keptUnknownKey(`${path}.fields`, allFieldKeys, key));
+    }
+    for (const [n, host] of (backend.hosts ?? []).entries()) {
+      const at = `${path}.hosts.${n}`;
+      const hostKeys = Object.keys(host);
+      for (const key of hostKeys) {
+        if (HOST_KNOWN_KEYS.includes(key as (typeof HOST_KNOWN_KEYS)[number])) continue;
+        warn(`${at}.${key}`, `Host ${host.name} of backend ${backend.id} has unknown key "${key}". ${KEPT_NOT_USED}`, keptUnknownKey(at, hostKeys, key));
+      }
+      const hostFieldKeys = Object.keys(host.fields ?? {});
+      for (const key of hostFieldKeys) {
+        if (Object.hasOwn(driver.hostFields ?? {}, key)) continue;
+        warn(`${at}.${key}`, `Host ${host.name} of backend ${backend.id} has unknown field "${key}". ${KEPT_NOT_USED}`, keptUnknownKey(`${at}.fields`, hostFieldKeys, key));
+      }
+    }
     const parsed = driver.parse(backendPart(backend, driver, secrets, document.backends));
     if (!parsed.ok) for (const each of parsed.problems) problem(each.path ? `${path}.${each.path}` : path, each.message);
   }
@@ -1352,6 +1454,7 @@ export function backendOf(problem: Problem, document: ConfigDocument): string | 
  */
 export function blocking(problems: readonly Problem[], document: ConfigDocument, inUse: InUse, drivers: readonly BackendDriver<any>[]): Problem[] {
   return problems.filter((problem) => {
+    if (problem.warning) return false;
     const id = backendOf(problem, document);
     if (id === null) return true;
     const backend = document.backends.find((candidate) => candidate.id === id)!;

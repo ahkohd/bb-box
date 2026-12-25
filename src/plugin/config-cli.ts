@@ -69,7 +69,7 @@ const secretOptions = {
 const fieldOptions = {
   field: { type: "string", repeatable: true, placeholder: "key=value", description: "Set a field, such as host=unix:///var/run/docker.sock. Repeat for each. key= with nothing after it saves an empty value, which for an image or template field turns its kind off here. Not for secrets." },
   "field-file": { type: "string", repeatable: true, placeholder: "key=path", description: "Set a field to a file's text, for a field of several lines, such as known-hosts. Read on the machine BB's server runs on." },
-  unset: { type: "string", repeatable: true, placeholder: "key", description: "Leave a field unset, so it takes its default." },
+  unset: { type: "string", repeatable: true, placeholder: "key", description: "Leave a field unset, so it takes its default. Also removes a stored unknown key." },
   "add-line": { type: "string", repeatable: true, placeholder: "key=line", description: "Add a line to a field of lines, such as machines=\"build-1 192.0.2.21 linux\". A line already there is not added again." },
   "remove-line": { type: "string", repeatable: true, placeholder: "key=text", description: "Remove the lines of a field that are the text or start with it and a space, such as machines=build-1." },
   "secret-file": { type: "string", repeatable: true, placeholder: "field=path", description: "Set a secret field to a whole file's text, such as ssh-private-key=key.pem. Read on the machine BB's server runs on." },
@@ -302,13 +302,16 @@ async function save(configuration: Configuration, request: Save, signal?: AbortS
     const tested = request.backend?.(built.document) ?? null;
     if (options.check) {
       const checked = await configuration.check(built.document, tested ?? undefined, signal);
+      const errors = checked.problems.filter((problem) => !problem.warning);
+      const warnings = checked.problems.filter((problem) => problem.warning);
       const outcome: Outcome = { saved: false, checked: true, revision: state.revision, operation: null, changes: built.changes, problems: unnamedProblems(checked.problems), doctor: tested && checked.doctor ? { backend: tested, report: checked.doctor } : null };
-      const ok = !checked.problems.length && (outcome.doctor?.report.ok ?? true);
+      const ok = !errors.length && (outcome.doctor?.report.ok ?? true);
       if (options.json) return json(outcome, ok ? 0 : 1);
       const lines = [
         `Checked against revision ${state.revision}; nothing was saved.`,
         built.changes.length ? `It would change:\n${changesText(built.changes)}` : "It would change nothing.",
-        checked.problems.length ? `Problems:\n${problemsText(checked.problems)}` : "No problems.",
+        errors.length ? `Problems:\n${problemsText(errors)}` : "No problems.",
+        warnings.length ? `Warnings:\n${problemsText(warnings)}` : "",
         doctorWords(outcome.doctor, state),
       ].filter(Boolean);
       return out(lines.join("\n"), ok ? 0 : 1);
@@ -317,7 +320,7 @@ async function save(configuration: Configuration, request: Save, signal?: AbortS
       const outcome: Outcome = { saved: false, revision: state.revision, operation: null, changes: [], problems: [], doctor: null };
       return options.json ? json(outcome) : out(`Nothing to change: the configuration already has that, at revision ${state.revision}.`);
     }
-    const result = await configuration.apply(built.document, options.revision ?? state.revision, { id: operation!, submission: { command: request.command, request: request.submission } });
+    const result = await configuration.apply(built.document, options.revision ?? state.revision, { id: operation!, submission: { command: request.command, request: request.submission } }, built.clearedUnknown);
     if (result.ok) {
       const saved = withoutSecretVersions(result.state.document);
       const id = request.backend?.(saved) ?? null;
@@ -328,12 +331,15 @@ async function save(configuration: Configuration, request: Save, signal?: AbortS
       const exitCode = doctor && !doctor.report.ok ? SAVED_WITH_FAILED_CHECK : 0;
       if (options.json) return json(outcome, exitCode);
       const after = await configuration.state();
+      const errors = result.problems.filter((problem) => !problem.warning);
+      const warnings = result.problems.filter((problem) => problem.warning);
       const lines = result.replayed
         ? [`Operation ${operation} was saved already, at revision ${revision}: nothing more changed.`]
         : [
             `Saved revision ${revision}, operation ${operation}.`,
             changesText(built.changes),
-            result.problems.length ? `Saved with these problems, in backends that are off:\n${problemsText(result.problems)}` : "",
+            errors.length ? `Saved with these problems, in backends that are off:\n${problemsText(errors)}` : "",
+            warnings.length ? `Warnings:\n${problemsText(warnings)}` : "",
             id && !on ? `${id} is off, so it was not checked. bb box backend set ${id} --on turns it on.` : "",
             doctorWords(doctor, after),
             doctor && !doctor.report.ok ? `Its checks failed: fix what they say, then bb box backend set ${id} --check checks again without saving.` : "",

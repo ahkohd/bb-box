@@ -18,7 +18,7 @@ import { sshPoolDriver } from "../src/backends/ssh-pool/index.ts";
 import { parseTartSettings } from "../src/backends/tart/config.ts";
 import { tartDriver } from "../src/backends/tart/index.ts";
 import type { BackendContext, BackendDriver, DoctorReport } from "../src/backends/types.ts";
-import { backendPart, checkDocument, exported, generalConfig, readDraft, upgradeDocument, withSecretChanges, type ConfigDocument, type Secrets } from "../src/core/document.ts";
+import { backendPart, blocking, checkDocument, exported, generalConfig, readDraft, upgradeDocument, withSecretChanges, type ConfigDocument, type Secrets } from "../src/core/document.ts";
 import { INSTALL_ID_KEY } from "../src/core/install.ts";
 import { CLEARED_KEY, COPY_KEY, DOCUMENT_KEY, SECRETS_KEY, SIZES_ADOPTED_KEY, fromSettings, type MovedCopy } from "../src/core/move.ts";
 import { boundedDoctor, type ApplyResult, type CheckResult, type ConfigState } from "../src/plugin/configuration.ts";
@@ -1036,6 +1036,169 @@ test("a saved Namespace price a machine hour, from the cost box stats no longer 
   const tokens = { namespace: { token: "nsct_one" }, "namespace:b": { token: "nsct_two" } };
   assert.deepEqual(checkDocument(document, tokens, DRIVERS), []);
   assert.deepEqual(document.backends.map((backend) => [backend.fields.machines, "machine-prices" in backend.fields]), [[2, false], [2, false]]);
+});
+
+test("stored unknown backend and host keys of any JSON type are kept, warned, hidden from drivers, and read again after upgrade", () => {
+  const futureObj = { nested: [1, true, null, { leaf: "x" }], count: 0 };
+  const futureHostObj = ["a", { b: false }];
+  const futureLiteralSecretShape = { set: true };
+  const stored: ConfigDocument = {
+    schema: 1,
+    revision: 3,
+    backends: [
+      {
+        id: "tart",
+        type: "tart",
+        enabled: true,
+        "future-backend-flag": true,
+        "future-backend-null": null,
+        fields: {
+          "linux-image": "example-linux",
+          "future-bool": true,
+          "future-num": 0,
+          "future-str": "",
+          "future-null": null,
+          "future-arr": [1, "two", false, null],
+          "future-obj": futureObj,
+          "future-state-like": futureLiteralSecretShape,
+        },
+        hosts: [
+          {
+            name: "mac1",
+            enabled: true,
+            "future-host-meta": { zone: "a" },
+            fields: {
+              address: "192.0.2.20",
+              user: "admin",
+              "host-keys": "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMadeUpKeyForTestsOnly00000000000000000000",
+              "future-host-field": futureHostObj,
+            },
+          },
+        ],
+      } as unknown as ConfigDocument["backends"][number],
+    ],
+    kinds: {},
+    general: {},
+  };
+  const storedSecrets: Secrets = {
+    tart: {
+      "future-secret": "made-up-future-secret-99",
+    },
+  };
+
+  const kept = readDraft(exported(stored, storedSecrets, DRIVERS, () => 3), DRIVERS, stored, storedSecrets);
+  assert.deepEqual(kept.problems, []);
+  const keptBackend = kept.document.backends[0] as unknown as Record<string, unknown>;
+  assert.equal(keptBackend["future-backend-flag"], true);
+  assert.equal(keptBackend["future-backend-null"], null);
+  const keptFields = keptBackend.fields as Record<string, unknown>;
+  assert.equal(keptFields["future-bool"], true);
+  assert.equal(keptFields["future-num"], 0);
+  assert.equal(keptFields["future-str"], "");
+  assert.equal(keptFields["future-null"], null);
+  assert.deepEqual(keptFields["future-arr"], [1, "two", false, null]);
+  assert.deepEqual(keptFields["future-obj"], futureObj);
+  assert.deepEqual(keptFields["future-state-like"], futureLiteralSecretShape);
+  assert.equal("future-secret" in keptFields, false, "unknown secret stays in secrets store, not document fields");
+  const keptHost = (keptBackend.hosts as Record<string, unknown>[])[0]!;
+  assert.deepEqual(keptHost["future-host-meta"], { zone: "a" });
+  assert.deepEqual((keptHost.fields as Record<string, unknown>)["future-host-field"], futureHostObj);
+
+  const nextSecrets = withSecretChanges(storedSecrets, kept.secrets, kept.document);
+  assert.deepEqual(nextSecrets, storedSecrets);
+
+  const reordered = structuredClone(stored) as unknown as { backends: Record<string, unknown>[] };
+  (reordered.backends[0]!.fields as Record<string, unknown>)["future-obj"] = { count: 0, nested: [1, true, null, { leaf: "x" }] };
+  assert.deepEqual(readDraft(reordered, DRIVERS, stored, storedSecrets).problems, []);
+
+  const warnings = checkDocument(kept.document, nextSecrets, DRIVERS);
+  assert.ok(warnings.length > 0);
+  assert.ok(warnings.every((warning) => warning.warning === true));
+  assert.ok(warnings.every((warning) => /kept, not used.*newer version/i.test(warning.message)));
+  assert.ok(warnings.some((warning) => warning.path === "backends.tart.future-secret"));
+  assert.ok(warnings.some((warning) => warning.path === "backends.tart.future-backend-flag"));
+  assert.ok(warnings.some((warning) => warning.path === "backends.tart.hosts.0.future-host-meta"));
+  assert.ok(warnings.some((warning) => warning.path === "backends.tart.hosts.0.future-host-field"));
+  assert.ok(!JSON.stringify(warnings).includes("made-up-future-secret-99"));
+  assert.deepEqual(blocking(warnings, kept.document, { backends: new Map(), hosts: new Map() }, DRIVERS), []);
+
+  const tartDriver = DRIVERS.find((driver) => driver.type === "tart")!;
+  const part = backendPart(kept.document.backends[0]!, tartDriver, nextSecrets, kept.document.backends);
+  assert.equal("future-bool" in part.fields, false);
+  assert.equal("future-secret" in part.fields, false);
+  assert.equal("future-host-field" in part.hosts[0]!.fields, false);
+
+  const addedUnknown = structuredClone(stored) as unknown as { backends: Record<string, unknown>[] };
+  (addedUnknown.backends[0]!.fields as Record<string, unknown>)["new-typo"] = true;
+  const addedResult = readDraft(addedUnknown, DRIVERS, stored, storedSecrets);
+  assert.equal(addedResult.problems.length, 1);
+  assert.equal(addedResult.problems[0]!.warning, undefined);
+
+  const changedUnknown = structuredClone(stored) as unknown as { backends: Record<string, unknown>[] };
+  (changedUnknown.backends[0]!.fields as Record<string, unknown>)["future-bool"] = false;
+  const changedResult = readDraft(changedUnknown, DRIVERS, stored, storedSecrets);
+  assert.equal(changedResult.problems.length, 1);
+  assert.equal(changedResult.problems[0]!.warning, undefined);
+
+  const changedSecret = exported(stored, storedSecrets, DRIVERS);
+  (changedSecret.backends[0]!.fields as Record<string, unknown>)["future-secret"] = "other-value";
+  assert.equal(readDraft(changedSecret, DRIVERS, stored, storedSecrets).problems.length, 1);
+
+  const clearedSecret = exported(stored, storedSecrets, DRIVERS);
+  (clearedSecret.backends[0]!.fields as Record<string, unknown>)["future-secret"] = { set: false };
+  assert.equal(readDraft(clearedSecret, DRIVERS, stored, storedSecrets).problems.length, 1);
+
+  const changedBackendObj = structuredClone(stored) as unknown as { backends: Record<string, unknown>[] };
+  changedBackendObj.backends[0]!["future-backend-flag"] = false;
+  assert.equal(readDraft(changedBackendObj, DRIVERS, stored, storedSecrets).problems.length, 1);
+
+  const changedHostObj = structuredClone(stored) as unknown as { backends: { hosts: Record<string, unknown>[] }[] };
+  changedHostObj.backends[0]!.hosts[0]!["future-host-meta"] = { zone: "b" };
+  assert.equal(readDraft(changedHostObj, DRIVERS, stored, storedSecrets).problems.length, 1);
+
+  const changedHostField = structuredClone(stored) as unknown as { backends: { hosts: { fields: Record<string, unknown> }[] }[] };
+  changedHostField.backends[0]!.hosts[0]!.fields["future-host-field"] = ["changed"];
+  assert.equal(readDraft(changedHostField, DRIVERS, stored, storedSecrets).problems.length, 1);
+
+  const omittedSecret = readDraft(stored, DRIVERS, stored, storedSecrets);
+  assert.deepEqual(omittedSecret.problems, []);
+  assert.deepEqual(withSecretChanges(storedSecrets, omittedSecret.secrets, omittedSecret.document), storedSecrets);
+
+  const upgradedDriver = {
+    ...tartDriver,
+    fields: {
+      ...tartDriver.fields,
+      "future-bool": { type: "boolean" as const, label: "Future bool", description: "", group: "advanced" as const },
+      "future-secret": { type: "string" as const, secret: true as const, label: "Future secret", description: "", group: "credentials" as const },
+    },
+  };
+  const upgradedDrivers = DRIVERS.map((driver) => (driver.type === "tart" ? upgradedDriver : driver));
+  const upgradedPart = backendPart(kept.document.backends[0]!, upgradedDriver, nextSecrets, kept.document.backends);
+  assert.equal(upgradedPart.fields["future-bool"], true);
+  assert.equal(upgradedPart.fields["future-secret"], "made-up-future-secret-99");
+  const upgradedWarnings = checkDocument(kept.document, nextSecrets, upgradedDrivers);
+  assert.equal(upgradedWarnings.some((warning) => warning.path === "backends.tart.future-bool"), false);
+  assert.equal(upgradedWarnings.some((warning) => warning.path === "backends.tart.future-secret"), false);
+});
+
+test("a kept unknown key cannot match an inherited prototype property", () => {
+  const stored: ConfigDocument = {
+    schema: 1,
+    revision: 1,
+    backends: [{ id: "tart", type: "tart", enabled: true, fields: {} }],
+    kinds: {},
+    general: {},
+  };
+  const draft = {
+    schema: 1,
+    revision: 1,
+    backends: [{ id: "tart", type: "tart", enabled: true, fields: { constructor: { set: true } } }],
+    kinds: {},
+    general: {},
+  };
+  const read = readDraft(draft, DRIVERS, stored, { tart: {} });
+  assert.equal(read.problems.length, 1);
+  assert.equal(read.problems[0]!.warning, undefined);
 });
 
 test("the configuration takes several Docker backends, one per host, and still one of any other type (042)", () => {

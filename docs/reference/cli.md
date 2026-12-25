@@ -803,7 +803,7 @@ Options:
   --operation <value>         An ID for this save. The same command again with the same ID, as after an answer that never came, is saved once and answers with the first save's receipt, kept 24 hours. A new ID is made when left out.
   --field <key=value>         Set a field, such as host=unix:///var/run/docker.sock. Repeat for each. key= with nothing after it saves an empty value, which for an image or template field turns its kind off here. Not for secrets. (repeatable)
   --field-file <key=path>     Set a field to a file's text, for a field of several lines, such as known-hosts. Read on the machine BB's server runs on. (repeatable)
-  --unset <key>               Leave a field unset, so it takes its default. (repeatable)
+  --unset <key>               Leave a field unset, so it takes its default. Also removes a stored unknown key. (repeatable)
   --add-line <key=line>       Add a line to a field of lines, such as machines="build-1 192.0.2.21 linux". A line already there is not added again. (repeatable)
   --remove-line <key=text>    Remove the lines of a field that are the text or start with it and a space, such as machines=build-1. (repeatable)
   --secret-file <field=path>  Set a secret field to a whole file's text, such as ssh-private-key=key.pem. Read on the machine BB's server runs on. (repeatable)
@@ -841,7 +841,7 @@ Options:
   --operation <value>         An ID for this save. The same command again with the same ID, as after an answer that never came, is saved once and answers with the first save's receipt, kept 24 hours. A new ID is made when left out.
   --field <key=value>         Set a field, such as host=unix:///var/run/docker.sock. Repeat for each. key= with nothing after it saves an empty value, which for an image or template field turns its kind off here. Not for secrets. (repeatable)
   --field-file <key=path>     Set a field to a file's text, for a field of several lines, such as known-hosts. Read on the machine BB's server runs on. (repeatable)
-  --unset <key>               Leave a field unset, so it takes its default. (repeatable)
+  --unset <key>               Leave a field unset, so it takes its default. Also removes a stored unknown key. (repeatable)
   --add-line <key=line>       Add a line to a field of lines, such as machines="build-1 192.0.2.21 linux". A line already there is not added again. (repeatable)
   --remove-line <key=text>    Remove the lines of a field that are the text or start with it and a space, such as machines=build-1. (repeatable)
   --secret-file <field=path>  Set a secret field to a whole file's text, such as ssh-private-key=key.pem. Read on the machine BB's server runs on. (repeatable)
@@ -899,7 +899,7 @@ Options:
   --operation <value>      An ID for this save. The same command again with the same ID, as after an answer that never came, is saved once and answers with the first save's receipt, kept 24 hours. A new ID is made when left out.
   --field <key=value>      Set a field, such as host=unix:///var/run/docker.sock. Repeat for each. key= with nothing after it saves an empty value, which for an image or template field turns its kind off here. Not for secrets. (repeatable)
   --field-file <key=path>  Set a field to a file's text, for a field of several lines, such as known-hosts. Read on the machine BB's server runs on. (repeatable)
-  --unset <key>            Leave a field unset, so it takes its default. (repeatable)
+  --unset <key>            Leave a field unset, so it takes its default. Also removes a stored unknown key. (repeatable)
   --on                     Turn it on.
   --off                    Turn it off: it makes no new boxes, and its boxes keep working.
   --no-doctor              Do not run the backend's checks after saving.
@@ -925,7 +925,7 @@ Options:
   --operation <value>      An ID for this save. The same command again with the same ID, as after an answer that never came, is saved once and answers with the first save's receipt, kept 24 hours. A new ID is made when left out.
   --field <key=value>      Set a field, such as host=unix:///var/run/docker.sock. Repeat for each. key= with nothing after it saves an empty value, which for an image or template field turns its kind off here. Not for secrets. (repeatable)
   --field-file <key=path>  Set a field to a file's text, for a field of several lines, such as known-hosts. Read on the machine BB's server runs on. (repeatable)
-  --unset <key>            Leave a field unset, so it takes its default. (repeatable)
+  --unset <key>            Leave a field unset, so it takes its default. Also removes a stored unknown key. (repeatable)
   --on                     Turn it on.
   --off                    Turn it off: it makes no new boxes, and its boxes keep working.
   --no-doctor              Do not run the backend's checks after saving.

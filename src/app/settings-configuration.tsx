@@ -269,7 +269,8 @@ function CheckResult({ draft, current, text }: { draft: ImportDraft; current: Im
       {outcome?.kind === "read" ? (
         <>
           <ProblemList tone="bad" title="Apply waits until these are fixed in the file:" items={outcome.blockers} />
-          <ProblemList tone="warn" title="BB Box's checks found these problems. A problem in a backend that is off is saved with it; any other stops Apply:" items={problemWords(outcome.problems)} />
+          <ProblemList tone="warn" title="BB Box's checks found these problems. A problem in a backend that is off is saved with it; any other stops Apply:" items={problemWords(outcome.problems.filter((problem) => !problem.warning))} />
+          <ProblemList tone="warn" title="Warnings:" items={problemWords(outcome.problems.filter((problem) => problem.warning))} />
           <ProblemList tone="info" title="Not in the file, so not set. Give each in the file, or on its page after:" items={outcome.unset} />
         </>
       ) : null}

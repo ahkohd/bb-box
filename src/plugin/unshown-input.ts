@@ -171,7 +171,10 @@ export function jsonFaultOf(text: string): JsonFault | null {
 }
 
 export function unnamedProblems(problems: readonly Problem[]): Problem[] {
-  return problems.map((each) => each.unnamed ?? { path: each.path, message: each.message });
+  return problems.map((each) => ({
+    ...(each.unnamed ?? { path: each.path, message: each.message }),
+    ...(each.warning ? { warning: true } : {}),
+  }));
 }
 
 const QUOTED_BY_THE_SDK = ["unknown command", "unknown option", "invalid value", "unexpected argument"] as const;
