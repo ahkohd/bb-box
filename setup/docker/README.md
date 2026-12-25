@@ -257,8 +257,11 @@ box on exactly the tag the field names, and a rebuild uses the same tag.
 
 BB Box never rebuilds, retags, removes or judges the age of an image whose
 labels show it did not build it. `build.sh` labels each image it builds with
-`bbbox.built-as`, the image's name. An image built `FROM` one inherits every
-label, so a configured image whose label names another image is not BB Box's.
+`bbbox.built-as`, the image's name, and `bbbox.built-contents`, a hash of its
+layers, settings and labels. An image built `FROM` one inherits both labels. So
+a configured image is not BB Box's when the second label does not match what the
+image holds, whatever its name. An image without the second label is not BB
+Box's when the first one names another image.
 The nightly refresh and `bb box images list` leave it alone, and the doctor
 checks only the contract below. Give a custom image a name of its own.
 
@@ -270,8 +273,13 @@ them.
 
 To build a standard image under a name of your own, give the configured name to
 `--tag`, such as `build.sh --tag example.com/linux:1 linux`. The label follows
-`--tag`, so the image stays BB Box's. A `docker tag` of an image under another
-name keeps the old label, so BB Box treats the new name as a custom image.
+`--tag`, so the image stays BB Box's.
+
+A standard image under another name from `docker tag` stays BB Box's too, as the
+hash still matches. The refresh moves the configured name to its new build, and
+leaves the image's other names as they are. An image from a `build.sh` that
+wrote no `bbbox.built-contents` counts as custom under another name: build it
+again to have it refreshed.
 
 A custom image keeps:
 

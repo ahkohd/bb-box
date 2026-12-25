@@ -68,6 +68,7 @@ export const LABELS = {
   /** On an image setup/docker/build.sh made: the digest of BB's app in it, or empty for none. */
   bbApp: "bbbox.bb-app",
   builtAs: "bbbox.built-as",
+  builtContents: "bbbox.built-contents",
   /** On a desktop image whose start points Xorg at the GPU placed, so a GPU desktop may be privileged (#283). */
   gpuBusId: "bbbox.gpu-bus-id",
   /** On a container bb-box builds or tries an image in (049): the install's ID, so no sweep takes it. */

@@ -4,7 +4,7 @@ Status: Proposed, 20 December 2026
 
 Extends: [041](041-every-linux-box-has-docker.md), [113](113-harness-clis-are-installed-under-the-box-user-in-their-updaters-own-layouts.md), [125](125-the-box-users-npm-global-packages-have-a-folder-of-their-own.md), [136](136-nested-bubblewrap-on-docker-uses-two-explicit-profiles.md)
 
-Partly superseded by [147](147-a-rebuild-keeps-the-original-until-the-replacement-is-checked.md) on when a replacement is ready and how a rebuild rolls back, and by [148](148-a-box-whose-record-was-lost-keeps-its-home.md) on the home of a box whose record was lost (2).
+Partly superseded by [147](147-a-rebuild-keeps-the-original-until-the-replacement-is-checked.md) on when a replacement is ready and how a rebuild rolls back, by [148](148-a-box-whose-record-was-lost-keeps-its-home.md) on the home of a box whose record was lost (2), and by [150](150-a-standard-image-under-another-name-stays-bb-boxs.md) on what a custom image is (8).
 
 ## Context
 

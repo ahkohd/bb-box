@@ -56,6 +56,30 @@ fi
 [ -z "$tag" ] || [ ${#targets[@]} = 1 ] || { echo "--tag names one image: give one of linux, desktop or desktop-wayland" >&2; exit 2; }
 [ -z "$built_as_option" ] || [ -n "$tag" ] || { echo "--built-as goes with --tag: give both, or neither" >&2; exit 2; }
 
+image_name() {
+  if [ -n "$tag" ]; then
+    printf '%s\n' "$tag"
+    return
+  fi
+  case $1 in
+    linux) echo "bbbox/linux:$version$suffix" ;;
+    desktop) echo "bbbox/linux-desktop:$version$suffix" ;;
+    desktop-wayland) echo "bbbox/linux-desktop-wayland:$version" ;;
+  esac
+}
+
+image_id() {
+  docker image inspect --format '{{.Id}}' "$1" 2>/dev/null || true
+}
+
+ids_at_start=()
+for target in "${targets[@]}"; do
+  ids_at_start+=("$(image_id "$(image_name "$target")")")
+done
+
+unfinished=
+trap '[ -z "$unfinished" ] || docker image rm "$unfinished" >/dev/null 2>&1 || true' EXIT
+
 # The digest of BB's app on the server, which the build fetches. It keys the
 # images' layer with the app, so a build installs the app again only once
 # BB's app has changed (#95).
@@ -173,26 +197,32 @@ if free=$(free_disk_kb); then
   fi
 fi
 
-for target in "${targets[@]}"; do
-  case $target in
-    linux) image=bbbox/linux:$version$suffix ;;
-    desktop) image=bbbox/linux-desktop:$version$suffix ;;
-    desktop-wayland) image=bbbox/linux-desktop-wayland:$version ;;
-  esac
-  image=${tag:-$image}
+image_contents='{{json .RootFS.Layers}}{{with .Config}}{{with .User}}User{{json .}}{{end}}{{with .ExposedPorts}}ExposedPorts{{json .}}{{end}}{{with .Env}}Env{{json .}}{{end}}{{with .Entrypoint}}Entrypoint{{json .}}{{end}}{{with .Cmd}}Cmd{{json .}}{{end}}{{with .Volumes}}Volumes{{json .}}{{end}}{{with .WorkingDir}}WorkingDir{{json .}}{{end}}{{with .OnBuild}}OnBuild{{json .}}{{end}}{{with .StopSignal}}StopSignal{{json .}}{{end}}{{with .Healthcheck}}Healthcheck{{json .}}{{end}}{{with .Shell}}Shell{{json .}}{{end}}{{range $key, $value := .Labels}}{{if not (or (eq $key "bbbox.image-record") (eq $key "bbbox.built-as") (eq $key "bbbox.built-contents"))}}{{json $key}}{{json $value}}{{end}}{{end}}{{end}}'
+
+for at in "${!targets[@]}"; do
+  target=${targets[$at]}
+  image=$(image_name "$target")
+  unfinished=$image-building
   built_as=${built_as_option:-$image}
   # The guest scripts install the tools built for the image's architecture.
   build=(docker build --platform "$platform" --target "$target" --build-arg BB_URL="$bb_url"
-    --build-arg BB_APP_SHA256="$app_sha256" --build-arg IMAGE_SOURCES_SHA256="$image_sources_sha256" -t "$image" -f "$here/Dockerfile")
+    --build-arg BB_APP_SHA256="$app_sha256" --build-arg IMAGE_SOURCES_SHA256="$image_sources_sha256" -t "$unfinished" -f "$here/Dockerfile")
   "${build[@]}" "$here/.."
   # Its record (049) in a label, where the plugin's doctor reads it without
   # starting the image: the image's own, which a second build, all from the
   # cache, puts on the image. Copied out, not attached.
   record_dir=$(mktemp -d)
-  copy_from_image "$platform" "$image" /usr/share/bb-box/image.json "$record_dir" || { rm -rf "$record_dir"; exit 1; }
+  copy_from_image "$platform" "$unfinished" /usr/share/bb-box/image.json "$record_dir" || { rm -rf "$record_dir"; exit 1; }
   record=$(cat "$record_dir/image.json") || { rm -rf "$record_dir"; exit 1; }
   rm -rf "$record_dir"
   [ "${record:0:1}" = "{" ] && [[ $record != *$'\n'* ]] || { echo "$image: /usr/share/bb-box/image.json is not one JSON object" >&2; exit 1; }
-  "${build[@]}" --quiet --label "bbbox.image-record=$record" --label "bbbox.built-as=$built_as" "$here/.." >/dev/null
+  contents=$(docker image inspect --format "$image_contents" "$unfinished")
+  contents_sha256=$(printf %s "$contents" | sha256sum | cut -d' ' -f1)
+  "${build[@]}" --quiet --label "bbbox.image-record=$record" --label "bbbox.built-as=$built_as" --label "bbbox.built-contents=$contents_sha256" "$here/.." >/dev/null
+  [ "$(docker image inspect --format "$image_contents" "$unfinished")" = "$contents" ] || { echo "$image changed while build.sh labelled it: build it again" >&2; exit 1; }
+  [ "$(image_id "$image")" = "${ids_at_start[$at]}" ] || { echo "$image names another image since build.sh started, so build.sh left it: build it again to replace it" >&2; exit 1; }
+  docker tag "$unfinished" "$image"
+  docker image rm "$unfinished" >/dev/null
+  unfinished=
   echo "built $image"
 done
