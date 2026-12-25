@@ -33,7 +33,10 @@ marker requires it.
 On failure or cancellation before that decision is recorded, core asks the
 backend to put the original back, with its writable layer. A box that was
 running starts again, and a stopped box stays stopped. After an interruption,
-the sweep undoes an unchecked rebuild or finishes keeping a checked one. A
+the sweep undoes an unchecked rebuild or finishes keeping a checked one. When the original
+is gone and this attempt's replacement is there, as after an older version's
+sweep deleted the parked original, core keeps the replacement as the box's
+guest, though its checks did not finish. A
 failed undo keeps the rebuild record for the next sweep. The box stays
 unavailable while its outcome is uncertain.
 

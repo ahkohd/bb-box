@@ -673,6 +673,11 @@ export class RebuildRefusal extends Error {
   }
 }
 
+export interface RecoveredRebuild {
+  readonly guest: Guest;
+  readonly is: "original" | "replacement";
+}
+
 export interface Rebuilt {
   readonly guest: Guest;
   readonly from: string | null;
@@ -1025,7 +1030,7 @@ export interface Backend {
   adoptCopy?(copy: Guest, box: BoxIdentity, identity: GuestIdentity, hooks: CopyHooks, signal?: AbortSignal): Promise<Guest>;
   checkRebuild?(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<void>;
   rebuild?(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<Rebuilt>;
-  recoverRebuild?(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<Guest | null>;
+  recoverRebuild?(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<RecoveredRebuild | null>;
   endRebuild?(guest: Guest, box: BoxIdentity, outcome: RebuildOutcome, signal?: AbortSignal): Promise<Guest>;
   adoptSnapshot?(ref: SnapshotRef, box: BoxIdentity, identity: GuestIdentity, hooks: CopyHooks, signal?: AbortSignal): Promise<Guest>;
   snapshotBill?(signal?: AbortSignal): Promise<SnapshotBill>;

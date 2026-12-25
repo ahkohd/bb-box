@@ -966,6 +966,16 @@ test("a rebuilt GPU box's start points CUDA at its card in the new container's /
   assert.equal(environmentFile(fake, guest.ref), `CUDA_VISIBLE_DEVICES="GPU-${CARD_A}"\nNVIDIA_VISIBLE_DEVICES="GPU-${CARD_A}"\n`);
 });
 
+test("a GPU desktop with Docker data can be rebuilt right after BB Box restarts, before anything read its image", async () => {
+  const { fake, backend } = setup({ "home-volume": true });
+  const box = identity("linux-desktop", "shared");
+  const guest = await backend.acquire(box, null, hooks(), signal());
+  assert.ok(fake.inspect(guest.ref).HostConfig.Mounts?.some((mount) => mount.Target === "/var/lib/docker"));
+  await backend.stop(guest, signal());
+  const restarted = new DockerBackend(dockerConfig({ gpus: true, "home-volume": true }), testContext(), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  await restarted.checkRebuild(guest, box, signal());
+});
+
 test("071 unit 11: the environment script points CUDA at the card in /etc/environment and keeps the file's other lines; with no card it takes the lines out", () => {
   const dir = tempDir("environment");
   const file = join(dir, "environment");

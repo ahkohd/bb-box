@@ -46,9 +46,12 @@ For a script, add `--json`. A success prints:
 | `not_found` | No such box. |
 | `not_ready` | The box is not running or stopped. |
 | `unsupported` | The box's backend cannot rebuild. |
-| `failed` | The rebuild failed. The message says whether BB Box put the original container back. |
+| `release_pending` | From `machines remove` only: the backend has not finished. BB Box's sweep keeps trying. |
+| `failed` | The rebuild failed, or the box's project image was removed. The message says whether BB Box put the original container back. |
 
 The command first checks everything that can refuse the rebuild, before it stops the box, so a refusal ends no work in it. It keeps the original container under `<name>-rebuilding` until the replacement passes its checks. If creation, startup, project setup or its check fails, BB Box puts the original container back with its writable layer intact. It starts again if it was running before. Both containers use the same volumes, so changes the replacement writes to a volume stay there.
+
+Do not install an older BB Box while a rebuild is unfinished. One without this feature does not know the `-rebuilding` container. Its sweep deletes it, and with it the box's files outside the home and maybe its Docker data. When Docker is down or its disk is full, an interrupted rebuild waits for BB Box's sweep: let it finish first.
 
 ## Remove a machine
 
@@ -58,7 +61,7 @@ A machine you transferred to a thread stays yours. Its home volume is kept when 
 
 Every other release deletes the home volume with the box: a thread's own box when its thread ends, and a spare replaced for a newer image.
 
-While another container mounts the volume, such as one for a backup, Docker does not delete it. The machine then stays in the list as being released, and BB Box's sweep deletes the volume once it is free.
+While another container mounts the volume, such as one for a backup, Docker does not delete it. The machine then stays in `bb box list --all` as being released, and BB Box's sweep deletes the volume once it is free.
 
 A kept volume stays until you remove it. `bb box doctor` lists them under **Kept home volumes**, with the sizes it has time to measure. To remove one:
 

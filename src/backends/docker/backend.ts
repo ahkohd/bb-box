@@ -82,6 +82,7 @@ import {
   type RebuildRequest,
   RebuildRefusal,
   type Rebuilt,
+  type RecoveredRebuild,
   type IdentitySource,
 } from "../types.ts";
 import { sizesCheck } from "../fit.ts";
@@ -1728,6 +1729,7 @@ export class DockerBackend implements Backend {
     if (current && old) throw new Error(`Box ${box.name} already has a parked container on ${this.#host}.`);
     const found = current ?? old;
     if (found && guest.data?.containerId && found.id !== guest.data.containerId) throw this.#gone(guest);
+    if (box.kind === "linux-desktop" && madeOf(guest).gpu) await this.#readGpuBusId(stops);
     const homeName = homeVolumeName(box.boxId);
     const homeLabels = await this.#dockerVolumeLabels(homeName, stops);
     const ownHome = !!homeLabels && this.#isOwnHome(box.boxId, homeLabels);
@@ -1735,7 +1737,7 @@ export class DockerBackend implements Backend {
       const why = found.homeVolume === homeName ? "which is not labelled as its home" : `and a new container mounts ${homeName}`;
       throw new RebuildRefusal(
         "volume_not_remounted",
-        `Box ${box.name} keeps its home in the volume ${found.homeVolume}, ${why}. ${PRODUCT} left the box as it was, on its current image. Copy the home into a volume named ${homeName}, labelled as setup/docker/README.md says, then rebuild.`,
+        `Box ${box.name} keeps its home in the volume ${found.homeVolume}, ${why}. ${PRODUCT} left the box as it was, on its current image. Copy the home into a volume named ${homeName}, labelled as docs/guide/home-volume.md says, then rebuild.`,
         `Box ${box.name} keeps its home in the volume ${found.homeVolume}, ${why}.`,
       );
     }
@@ -1743,14 +1745,14 @@ export class DockerBackend implements Backend {
       const why = homeLabels ? `the volume ${homeName} is not labelled as its home` : "it has no home volume";
       throw new RebuildRefusal(
         "home_in_container",
-        `Box ${box.name} keeps its home in its container, and a rebuild removes the container, and ${why}. Move its home into a volume first (setup/docker/README.md), then rebuild.`,
+        `Box ${box.name} keeps its home in its container, and a rebuild removes the container, and ${why}. Move its home into a volume first (docs/guide/home-volume.md), then rebuild.`,
         `Box ${box.name} keeps its home in its container, which a rebuild removes, and ${why}.`,
       );
     }
     if (found && !found.homeVolume && found.status !== "exited" && found.status !== "created") {
       throw new RebuildRefusal(
         "home_in_container",
-        `Box ${box.name} keeps its home in its container and is running, so the volume ${homeName} cannot hold all of it. Stop the box, copy its home into the volume again (setup/docker/README.md), then rebuild.`,
+        `Box ${box.name} keeps its home in its container and is running, so the volume ${homeName} cannot hold all of it. Stop the box, copy its home into the volume again (docs/guide/home-volume.md), then rebuild.`,
         `Box ${box.name} keeps its home in its container and is running, so the volume ${homeName} cannot hold all of it.`,
       );
     }
@@ -1792,7 +1794,7 @@ export class DockerBackend implements Backend {
     if (!differs) return;
     const first = `${to.stdout}\n${to.stderr}`.split("\n").map((line) => line.trim()).filter(Boolean).slice(0, 3).join("; ");
     const fact = `Box ${box.name} keeps its home in its container, and the volume ${volume} does not hold all of it as it is now: ${first}.`;
-    throw new RebuildRefusal("home_in_container", `${fact} Copy the home into the volume again with the box stopped (setup/docker/README.md), then rebuild.`, fact);
+    throw new RebuildRefusal("home_in_container", `${fact} Copy the home into the volume again with the box stopped (docs/guide/home-volume.md), then rebuild.`, fact);
   }
 
   async #stageRebuild(guest: Guest, box: BoxIdentity, attempt: string, stops: AbortSignal): Promise<Rebuilt> {
@@ -1839,7 +1841,7 @@ export class DockerBackend implements Backend {
     }
   }
 
-  async recoverRebuild(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<Guest | null> {
+  async recoverRebuild(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<RecoveredRebuild | null> {
     const name = guest.ref;
     if (this.#rebuilding.has(name)) throw new Error(`Box ${box.name} already has a container change in progress.`);
     this.#rebuilding.set(name, null);
@@ -1850,13 +1852,13 @@ export class DockerBackend implements Backend {
     }
   }
 
-  async #recoverAttempt(guest: Guest, boxId: string, attempt: string | undefined, signal: AbortSignal): Promise<Guest | null> {
+  async #recoverAttempt(guest: Guest, boxId: string, attempt: string | undefined, signal: AbortSignal): Promise<RecoveredRebuild | null> {
     const name = guest.ref;
     const current = await this.#owned(name, boxId, signal, true);
     const previousId = guest.data?.containerId;
     if (current && (!attempt || current.labels[REBUILD_ATTEMPT_LABEL] !== attempt)) {
       if (current.id === previousId || (!previousId && !current.labels[REBUILD_ATTEMPT_LABEL])) {
-        return this.#withContainer(guest, current);
+        return { guest: this.#withContainer(guest, current), is: "original" };
       }
       throw new Error(`The container ${name} on ${this.#host} does not match this rebuild or its original container.`);
     }
@@ -1864,12 +1866,12 @@ export class DockerBackend implements Backend {
     const old = await this.#owned(parkedName(name), boxId, signal, true);
     signal.throwIfAborted();
     if (current) {
-      if (originalId && old?.id !== originalId) return null;
+      if (originalId && old?.id !== originalId) return { guest: this.#withContainer(guest, current), is: "replacement" };
       await this.#dropRebuildContainer(current.id);
       if (!originalId) return null;
     }
     if (!old || (originalId && old.id !== originalId)) return null;
-    return this.#withContainer(guest, await this.#returnParked(old, name));
+    return { guest: this.#withContainer(guest, await this.#returnParked(old, name)), is: "original" };
   }
 
   async endRebuild(guest: Guest, box: BoxIdentity, outcome: RebuildOutcome, signal?: AbortSignal): Promise<Guest> {

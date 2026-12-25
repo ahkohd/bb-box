@@ -188,8 +188,10 @@ box with a home volume cannot have (5). So:
   does not start, core makes the container again from the old image, starts it,
   writes its marker and reports the error code `failed`, with the home as it
   was. Real Docker showed that both were missing from the first version.
-- The step is safe to run again: when the container is already gone, it makes
-  one from the box's record and the recorded GPU in the guest's data.
+- The backend's step is safe to run again: when the container is already gone,
+  it makes one from the box's record and the recorded GPU in the guest's data.
+  Core rebuilds only a running or stopped box, so a box whose container was
+  deleted outside bb-box is not recovered this way.
 
 ### 5. A box with a home volume has no snapshots, and no fork or spare ever shares one
 

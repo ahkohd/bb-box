@@ -31,6 +31,7 @@ import {
   RebuildRefusal,
   type RebuildRequest,
   type Rebuilt,
+  type RecoveredRebuild,
   agentMessageOf,
   type AcquireHooks,
   type Backend,
@@ -4387,44 +4388,47 @@ export class Boxes {
   }
 
   async #undoRebuild(box: BoxRecord, backend: Backend, checking: RebuildCheck, why: string, who: Actor): Promise<{ restored: boolean; words: string }> {
-    let original: Guest | null;
+    let found: RecoveredRebuild | null;
     try {
-      original = await this.#recoverOriginal(box.guest!, backend, checking);
+      found = await this.#recoverOriginal(box.guest!, backend, checking);
     } catch (error) {
       const words = `${why} ${describeError(error, "Restoring the original guest")} ${PRODUCT}'s sweep will check the rebuild again.`;
       await this.update(box, (current) => current.state === "releasing" ? {} : { state: "starting", error: words, rebuilding: checking, waitingOn: null });
       return { restored: false, words };
     }
 
-    if (!original) {
+    if (!found) {
       const words = `${why} Its original guest is gone.`;
       await this.update(box, (current) => ({ rebuilding: null, ...(current.state === "releasing" ? {} : { state: "failed", error: words }) }));
       return { restored: false, words };
     }
 
-    const guest = { ...original, ...(box.guest?.facts ? { facts: box.guest.facts } : {}) };
+    const isOriginal = found.is === "original";
+    const guest = { ...found.guest, ...(box.guest?.facts ? { facts: box.guest.facts } : {}) };
     const restored = await this.update(box, (current) => ({
       guest, rebuilding: null, error: null, waitingOn: null,
-      ...(current.state === "releasing" || current.state === "ready" ? {} : { state: "stopped", stopForkSafety: checking.originalStop }),
+      ...(current.state === "releasing" || current.state === "ready" ? {} : { state: "stopped", stopForkSafety: isOriginal ? checking.originalStop : null }),
+      ...(isOriginal ? {} : { identityMarkedAt: null }),
     }));
+    const keptUnchecked = `Its original guest is gone, so ${PRODUCT} kept the new one, though its checks did not finish.`;
     if (restored?.state === "stopped" && checking.wasRunning) {
       try {
         await this.#start(restored, undefined, false, who);
       } catch (error) {
-        return { restored: false, words: `${why} Its original guest is back. ${describeError(error, "Restarting it")}` };
+        return { restored: false, words: `${why} ${isOriginal ? "Its original guest is back." : keptUnchecked} ${describeError(error, "Restarting it")}` };
       }
     }
-    const words = restored?.state === "releasing" ? why : checking.wasRunning
+    const words = restored?.state === "releasing" ? why : !isOriginal ? `${why} ${keptUnchecked}` : checking.wasRunning
       ? `${why} It is running on its old image again, with its original writable layer.`
       : `${why} Its original guest is back and stopped.`;
     return { restored: true, words };
   }
 
-  async #recoverOriginal(guest: Guest, backend: Backend, checking: RebuildCheck): Promise<Guest | null> {
+  async #recoverOriginal(guest: Guest, backend: Backend, checking: RebuildCheck): Promise<RecoveredRebuild | null> {
     if (checking.replacement) {
       try {
         const undone = await backend.endRebuild!(checking.replacement, checking.request, "undo");
-        return checking.originalPresent ? undone : null;
+        return checking.originalPresent ? { guest: undone, is: "original" } : null;
       } catch (error) {
         if (!(error instanceof BackendError) || error.code !== "gone") throw error;
       }

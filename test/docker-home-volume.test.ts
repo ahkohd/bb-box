@@ -737,6 +737,37 @@ test("the sweep removes an unchecked replacement made before its guest was recor
   assert.deepEqual(fake.containers(), []);
 });
 
+for (const wasRunning of [true, false]) {
+  test(`the sweep keeps the replacement of a cut-short rebuild of a ${wasRunning ? "running" : "stopped"} box when it is the only container left`, async () => {
+    const fake = fakeDockerHost();
+    const state = worldOn(fake);
+    const box = await readyBox(state);
+    const ref = box.guest!.ref;
+    if (!wasRunning) await state.boxes.stop(THREAD, box.id);
+    const request = rebuildRequest(box);
+    await state.boxes.update(box, () => ({ state: "starting", rebuilding: { phase: "checking", request, wasRunning } }));
+    const backend = state.backend as unknown as DockerBackend;
+    await backend.stop(box.guest!, signal());
+    await backend.rebuild(box.guest!, request, signal());
+    execFileSync(fake.binary, ["container", "rm", "--force", `${ref}-rebuilding`]);
+    execFileSync(fake.binary, ["container", "start", ref]);
+    const replacement = fake.inspect(ref).Id;
+    writeFileSync(join(fake.root, "containers", ref, "etc", "made-since"), "kept");
+
+    await state.restart();
+    await state.boxes.sweep();
+    await state.boxes.sweep();
+
+    const kept = await state.boxes.get(THREAD, box.id);
+    assert.equal(kept.state, "ready");
+    assert.equal(kept.rebuilding, null);
+    assert.equal(fake.inspect(ref).Id, replacement);
+    assert.equal(readFileSync(join(fake.root, "containers", ref, "etc", "made-since"), "utf8"), "kept");
+    await state.boxes.stop(THREAD, box.id);
+    assert.equal((await state.boxes.rebuild(THREAD, box.id, BY_COMMAND)).box.state, "stopped");
+  });
+}
+
 test("rebuild recovery leaves a live container from a different attempt alone", async () => {
   const fake = fakeDockerHost();
   const backend = backendOn(fake);
