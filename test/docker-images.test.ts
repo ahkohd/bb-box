@@ -27,7 +27,7 @@ function world(more: Partial<DockerImagesDeps> & { staleImages?: string[]; exit?
     script: "/plugin/setup/docker/build.sh",
     images: () => ["bbbox/linux:1", "bbbox/linux-desktop:1"],
     host: async (hostId) => `unix:///tmp/relay/${hostId}.sock`,
-    stale: async (_hostId, image, app) => {
+    stale: async (_dockerHost, image, app) => {
       apps.push(app);
       return (more.staleImages ?? []).includes(image);
     },
@@ -53,6 +53,18 @@ test("a build's place is its image and that image's own step: helper stages leav
     seen.push(current.image ? `${current.image.at}/${current.image.of} ${current.step!.at}/${current.step!.of}` : "none");
   }
   assert.deepEqual(seen, ["none", "1/2 2/9", "1/2 2/9", "1/2 4/9", "1/2 4/9", "1/2 4/9", "2/2 1/7", "2/2 1/7", "2/2 3/7", "2/2 3/7"]);
+});
+
+test("a machine's relay is open before its images are read", async () => {
+  const steps: string[] = [];
+  const { images, release } = world({
+    images: () => ["bbbox/linux:1"],
+    host: async () => (steps.push("relay opened"), "unix:///tmp/relay/opened.sock"),
+    stale: async (dockerHost) => (steps.push(`read through ${dockerHost}`), false),
+  });
+  release();
+  assert.equal((await images.ensure("host_a")).state, "built");
+  assert.deepEqual(steps, ["relay opened", "read through unix:///tmp/relay/opened.sock"]);
 });
 
 test("a machine with every image it needs builds nothing, and one that lacks one builds it through its relay", async () => {
@@ -90,7 +102,7 @@ test("with BB's URL, the images have BB's app, and one with another build of it 
   const current = world({
     appUrl: () => url,
     appDigest: async (from) => (asked.push(from), digest),
-    stale: async (_hostId, image, app) => image === "bbbox/linux:1" && app === digest,
+    stale: async (_dockerHost, image, app) => image === "bbbox/linux:1" && app === digest,
   });
   current.release();
   const built = await current.images.ensure("host_a");
@@ -221,6 +233,7 @@ function buildWith(
     readonly imageError?: string;
     readonly startError?: string;
     readonly script?: string;
+    readonly nameTakenDuringBuild?: boolean;
     readonly freeAfterPruneGB?: number;
     readonly pruneFreed?: string;
     readonly pruneMode?: "max-used-space" | "keep-storage" | "filter-only";
@@ -244,7 +257,9 @@ case "$cmd" in
     exit 0
     ;;
   image)
-    if [ "$2" = --format ]; then printf '%s\\n' "$3" >'${log}.format'; echo "contents of $4"; fi
+    if [ "$3" = '{{.Id}}' ]; then
+      [ -z "\${FAKE_NAME_TAKEN_DURING_BUILD:-}" ] || ! grep -q '^build ' '${log}' || echo sha256:custom
+    elif [ "$2" = --format ]; then printf '%s\\n' "$3" >'${log}.format'; echo "contents of $4"; fi
     ;;
   builder)
     sub=$1
@@ -334,6 +349,7 @@ printf 'content-length: 1191955\\r\\n\\r\\n'
     ...(error ? { FAKE_ERROR: error } : {}),
     ...(extra.imageError ? { FAKE_IMAGE_ERROR: extra.imageError } : {}),
     ...(extra.startError ? { FAKE_START_ERROR: extra.startError } : {}),
+    ...(extra.nameTakenDuringBuild ? { FAKE_NAME_TAKEN_DURING_BUILD: "1" } : {}),
     ...(extra.freeAfterPruneGB !== undefined ? { FAKE_FREE_AFTER_PRUNE_KB: String(Math.floor((extra.freeAfterPruneGB * 1e9) / 1024)) } : {}),
     ...(extra.pruneFreed ? { FAKE_PRUNE_FREED: extra.pruneFreed } : {}),
     ...(extra.pruneMode ? { FAKE_PRUNE_MODE: extra.pruneMode } : {}),
@@ -422,14 +438,14 @@ test("build.sh labels each image with its own record, adds no bbbox.image label,
   assert.equal(built.status, 0, built.stderr);
   assert.deepEqual(built.built, ["linux", "desktop"]);
   assert.deepEqual(built.reads, [
-    "create --platform linux/amd64 bbbox/linux:1",
-    "create --platform linux/amd64 bbbox/linux-desktop:1",
+    "create --platform linux/amd64 bbbox/linux:1-building",
+    "create --platform linux/amd64 bbbox/linux-desktop:1-building",
   ]);
   assert.deepEqual(built.attached, []);
   assert.deepEqual(built.prunes, []);
   assert.equal(built.labelled.length, 2);
   for (const [i, target] of ["linux", "desktop"].entries()) {
-    assert.equal(built.labelled[i], `${built.builds[i]!.replace(/ \S+$/, "")} --quiet --label bbbox.image-record=${record} --label bbbox.built-as=${["bbbox/linux:1", "bbbox/linux-desktop:1"][i]} --label bbbox.built-contents=${createHash("sha256").update(`contents of ${["bbbox/linux:1", "bbbox/linux-desktop:1"][i]}`).digest("hex")} ${built.builds[i]!.split(" ").at(-1)}`, target);
+    assert.equal(built.labelled[i], `${built.builds[i]!.replace(/ \S+$/, "")} --quiet --label bbbox.image-record=${record} --label bbbox.built-as=${["bbbox/linux:1", "bbbox/linux-desktop:1"][i]} --label bbbox.built-contents=${createHash("sha256").update(`contents of ${["bbbox/linux:1-building", "bbbox/linux-desktop:1-building"][i]}`).digest("hex")} ${built.builds[i]!.split(" ").at(-1)}`, target);
     assert.equal(built.labelled[i]!.includes("bbbox.image="), false, target);
   }
 
@@ -507,12 +523,26 @@ test("build.sh with BB's URL passes on the digest of BB's app that the server gi
   assert.deepEqual([silent.status, silent.stderr, silent.built], [1, `BB's server at ${url} gave no digest for its app.\n`, []]);
 });
 
+const named = (calls: readonly string[]) => calls.filter((call) => /^(tag|image rm) /.test(call));
+
+test("build.sh gives an image its name only once it is built, and leaves an image that took the name meanwhile", () => {
+  const built = buildWith(BUILD_FREE_GB, ["linux"]);
+  assert.equal(built.status, 0, built.stderr);
+  assert.ok(built.calls.filter((call) => call.startsWith("build ")).every((call) => call.includes(" -t bbbox/linux:1-building ")));
+  assert.deepEqual(named(built.calls), ["tag bbbox/linux:1-building bbbox/linux:1", "image rm bbbox/linux:1-building"]);
+
+  const taken = buildWith(BUILD_FREE_GB, ["linux"], undefined, "none", undefined, { nameTakenDuringBuild: true });
+  assert.deepEqual([taken.status, taken.stderr], [1, "bbbox/linux:1 names another image since build.sh started, so build.sh left it: build it again to replace it\n"]);
+  assert.deepEqual(named(taken.calls), ["image rm bbbox/linux:1-building"], "the unfinished build goes, and the name stays");
+});
+
 test("build.sh --arch arm64 builds the arm64 linux and desktop images for linux/arm64, and no Wayland desktop (053)", () => {
   const arm = buildWith(BUILD_FREE_GB, ["--arch", "arm64"]);
   assert.equal(arm.status, 0, arm.stderr);
   assert.deepEqual(arm.built, ["linux", "desktop"], "both, by default");
   assert.ok(arm.builds.every((call) => call.includes("--platform linux/arm64")));
-  assert.deepEqual(arm.builds.map((call) => / -t (\S+) /.exec(call)?.[1]), ["bbbox/linux:1-arm64", "bbbox/linux-desktop:1-arm64"]);
+  assert.deepEqual(arm.builds.map((call) => / -t (\S+) /.exec(call)?.[1]), ["bbbox/linux:1-arm64-building", "bbbox/linux-desktop:1-arm64-building"]);
+  assert.deepEqual(named(arm.calls), ["tag bbbox/linux:1-arm64-building bbbox/linux:1-arm64", "image rm bbbox/linux:1-arm64-building", "tag bbbox/linux-desktop:1-arm64-building bbbox/linux-desktop:1-arm64", "image rm bbbox/linux-desktop:1-arm64-building"]);
   assert.match(arm.checks[0]!, /--platform linux\/arm64 --network none --entrypoint sh /);
   assert.deepEqual(arm.attached, []);
   const wayland = buildWith(BUILD_FREE_GB, ["--arch", "arm64", "desktop-wayland"]);

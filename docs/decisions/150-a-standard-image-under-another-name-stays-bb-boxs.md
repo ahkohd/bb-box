@@ -33,6 +33,8 @@ was pulled to the host.
 - The build that BB Box starts when a BB machine becomes a Docker host follows
   the same rule. It builds an image that is missing or outdated, and leaves a
   custom one, or one it could not read.
+- `build.sh` builds under `<image>-building`, and gives the image its own name
+  last, only if that name still means what it did when the script started.
 - A refresh removes the old build, by the ID it checked, only when Docker says
   that no name is left on it. `docker image
   rm` by ID also takes the last name an image has, which would delete the

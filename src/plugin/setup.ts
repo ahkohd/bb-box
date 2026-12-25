@@ -1556,8 +1556,8 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       await machines.ready(hostId);
       return relay.address(hostId);
     },
-    async stale(hostId, image, app) {
-      return needsBuild(image, await new DockerCli(relay.address(hostId)).run(["image", "inspect", "--format", IMAGE_FORMAT, image], { timeoutMs: 30_000 }), app);
+    async stale(dockerHost, image, app) {
+      return needsBuild(image, await new DockerCli(dockerHost).run(["image", "inspect", "--format", IMAGE_FORMAT, image], { timeoutMs: 30_000 }), app);
     },
     appUrl: () => bb.server.experimental_appUrl,
     appDigest: bbAppDigest,

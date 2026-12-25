@@ -70,7 +70,7 @@ export interface DockerImagesDeps {
    * Whether the machine lacks `image`, or has it from another layout, or,
    * with `app` not null, with another build of BB's app than `app`.
    */
-  stale(hostId: string, image: string, app: string | null): Promise<boolean>;
+  stale(dockerHost: string, image: string, app: string | null): Promise<boolean>;
   /** BB's URL that boxes enrol from, for the images to have BB's app, or null for none. */
   appUrl?(): string | null;
   /** The digest of BB's app on the server at `url`, or null when it gives none. */
@@ -202,17 +202,18 @@ export class DockerImages {
       const unknown = images.filter((image) => !BUILT_IMAGES[image]);
       const url = this.#deps.appUrl?.() ?? null;
       const app = url ? await this.#appDigest(url) : null;
+      const known = images.filter((image) => BUILT_IMAGES[image]);
+      const host = known.length ? await this.#deps.host(hostId) : null;
       const stale: string[] = [];
-      for (const image of images.filter((each) => BUILT_IMAGES[each])) if (await this.#deps.stale(hostId, image, app)) stale.push(image);
+      if (host) for (const image of known) if (await this.#deps.stale(host, image, app)) stale.push(image);
       const targets = [...new Set(stale.map((image) => BUILT_IMAGES[image]!))];
-      if (!targets.length) {
+      if (!host || !targets.length) {
         return set({ state: "built", detail: unknown.length ? `${PRODUCT} does not build ${unknown.join(", ")}; load it on the machine.` : null, endedAt: now() });
       }
       noteDockerImageBuild(hostId, imageRefs(this.#deps.images(hostId), targets), true);
       if (!this.#deps.script) {
         return set({ state: "failed", targets, detail: `This install of ${PRODUCT} has no setup/docker/build.sh to build the images with.`, endedAt: now() });
       }
-      const host = await this.#deps.host(hostId);
       set({ state: "building", targets, detail: `Building ${targets.join(" and ")}` });
       this.#deps.log?.(`Building ${targets.join(" and ")} on BB machine ${hostId}.`);
       const tail: string[] = [];
