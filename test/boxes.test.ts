@@ -19,7 +19,7 @@ import type { GeneralConfig } from "../src/core/config.ts";
 import { ACCESS_CHECK_EXITS, DESKTOP_EXITS, JOBS_DIR, MAC_CLIPBOARD, MAC_LAUNCHER, WINDOWS_CLIPBOARD, accessCheck, accessSetup, accessSetupMs, clipboardCommands, command, envScript, jobScript, newJobId } from "../src/core/in-box.ts";
 import { READER_SOURCE, READER_TYPE } from "../src/core/windows-access.ts";
 import { powershellCommand } from "../src/transports/powershell.ts";
-import { LOADS_ENV, endMarked } from "../src/transports/process.ts";
+import { Capture, LOADS_ENV, endMarked } from "../src/transports/process.ts";
 import { parseSizeChanges } from "../src/core/sizes.ts";
 import { failure, gpuRoomText, seenByAgent } from "../src/plugin/tools.ts";
 import { adminText, boxDetail, boxLine, boxView, gpuRooms, historyText, kindResizeText, kindViews, resizeText, startingWords, transferWords, waitingWords, type KindView } from "../src/plugin/views.ts";
@@ -2993,7 +2993,7 @@ test("a job's command outlives its connection and leaves its exit status and out
   const env = { PATH: process.env.PATH, HOME: home };
   const run = (script: string, job: { id: string; forget: string[]; prune: boolean }) =>
     spawnSync("sh", ["-c", command("linux", script, { timeoutMs: 10_000, job })], { env, encoding: "utf8" });
-  const read = (id: string) => spawnSync("sh", ["-c", jobScript(id, 4)], { env, encoding: "utf8" });
+  const read = (id: string, tailBytes = 4) => spawnSync("sh", ["-c", jobScript(id, tailBytes)], { env, encoding: "utf8" });
 
   // As when BB Box goes mid-command: its end of the connection closes, and
   // the command runs on.
@@ -3003,8 +3003,8 @@ test("a job's command outlives its connection and leaves its exit status and out
   child.stderr.destroy();
   await until(async () => read(id).status === 4);
   assert.deepEqual([read(id).stdout, read(id).stderr], ["ted\n", ""], "while it runs, the end of its output so far");
-  await until(async () => read(id).status === 0);
-  assert.deepEqual([read(id).stdout, read(id).stderr], ["3\nstarted\nout\n", "err\n"], "its exit status, then its output, as often as it is read");
+  await until(async () => read(id, 64).status === 0);
+  assert.deepEqual([read(id, 64).stdout, read(id, 64).stderr], ["3\nstarted\nout\n", "err\n"], "its exit status, then its output, as often as it is read");
 
   // A job passes its result on as a command does, and leaves it too; the
   // next job removes the jobs BB Box has the results of.
@@ -3029,6 +3029,127 @@ test("a job's command outlives its connection and leaves its exit status and out
   chmodSync(join(home, JOBS_DIR), 0o755);
   assert.deepEqual([direct.status, direct.stdout], [5, "direct\n"]);
   assert.throws(() => jobScript("../x", 4), /is not a job ID/);
+});
+
+test("Boxes.run and Boxes.job keep a job's files and report incomplete streams when a tail read fails", async () => {
+  const world = setup();
+  const box = await ready(world.boxes, await world.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" }));
+  const home = tempDir("job-recover");
+  const binDir = join(home, "bin");
+  mkdirSync(binDir);
+  const failDd = join(binDir, "dd");
+  writeFileSync(failDd, "#!/bin/sh\nprintf 'PART'\nexit 1\n");
+  chmodSync(failDd, 0o755);
+  const baseTransports = world.backend.transports.bind(world.backend);
+  let failTail = true;
+  world.backend.transports = async (guest, kind) => {
+    const t = await baseTransports(guest, kind);
+    const baseCommand = t.command!;
+    return {
+      ...t,
+      command: {
+        ...baseCommand,
+        async run(script, options = {}) {
+          const env = { PATH: failTail ? `${binDir}:${process.env.PATH}` : process.env.PATH, HOME: home };
+          const ran = spawnSync("sh", ["-c", script], { env });
+          const limit = options.maxOutputBytes ?? 128 * 1024;
+          const out = new Capture(limit);
+          const err = new Capture(limit);
+          out.push(ran.stdout);
+          err.push(ran.stderr);
+          return {
+            exitCode: ran.status,
+            stdout: out.text(),
+            stderr: err.text(),
+            timedOut: false,
+            truncated: out.truncated || err.truncated,
+            durationMs: 1,
+          };
+        },
+      },
+    };
+  };
+
+  const firstId = newJobId();
+  const firstOutPath = join(home, JOBS_DIR, firstId, "out");
+  const first = await world.boxes.run(THREAD, box.id, '/usr/bin/head -c 63990 /dev/zero; printf "END OF LOG"', {
+    job: firstId,
+    maxOutputBytes: 32 * 1024,
+    waitForEnrolment: false,
+  });
+  assert.equal(first.result.exitCode, 0);
+  assert.ok(first.result.stderr.includes(`bb-box: job ${firstId}: stdout could not be read in full from ${firstOutPath}.`));
+  assert.ok(existsSync(firstOutPath));
+
+  const partial = await world.boxes.job(THREAD, box.id, firstId, { maxOutputBytes: 32 * 1024 });
+  assert.equal(partial.job?.state, "ended");
+  if (partial.job?.state === "ended") {
+    assert.equal(partial.job.exitCode, 0);
+    assert.ok(partial.job.stdout.includes("PART"));
+    assert.ok(partial.job.stderr.includes(`bb-box: job ${firstId}: stdout could not be read in full from ${firstOutPath}.`));
+  }
+
+  failTail = false;
+  const second = await world.boxes.run(THREAD, box.id, "true", {
+    job: newJobId(),
+    maxOutputBytes: 32 * 1024,
+    waitForEnrolment: false,
+  });
+  assert.equal(second.result.exitCode, 0);
+  assert.ok(existsSync(firstOutPath));
+
+  const recovered = await world.boxes.job(THREAD, box.id, firstId, { maxOutputBytes: 32 * 1024 });
+  assert.equal(recovered.job?.state, "ended");
+  if (recovered.job?.state === "ended") {
+    assert.equal(recovered.job.exitCode, 0);
+    assert.equal(recovered.job.truncated, true);
+    assert.ok(recovered.job.stdout.endsWith("END OF LOG"));
+  }
+
+  const third = await world.boxes.run(THREAD, box.id, "true", {
+    job: newJobId(),
+    maxOutputBytes: 32 * 1024,
+    waitForEnrolment: false,
+  });
+  assert.equal(third.result.exitCode, 0);
+  assert.equal(existsSync(join(home, JOBS_DIR, firstId)), false);
+
+  const badStatusId = newJobId();
+  const badStatusDir = join(home, JOBS_DIR, badStatusId);
+  mkdirSync(badStatusDir, { recursive: true });
+  writeFileSync(join(badStatusDir, "status"), "0\n");
+  writeFileSync(join(badStatusDir, "out"), "ok");
+  writeFileSync(join(badStatusDir, "err"), "");
+  chmodSync(join(badStatusDir, "status"), 0o000);
+  world.backend.transports = async (guest, kind) => {
+    const t = await baseTransports(guest, kind);
+    const baseCommand = t.command!;
+    return {
+      ...t,
+      command: {
+        ...baseCommand,
+        async run() {
+          return { exitCode: 5, stdout: "\npartial", stderr: `bb-box: job ${badStatusId}: stdout could not be read in full from ${join(badStatusDir, "out")}.`, timedOut: false, truncated: false, durationMs: 1 };
+        },
+      },
+    };
+  };
+  await assert.rejects(() => world.boxes.job(THREAD, box.id, badStatusId, { maxOutputBytes: 32 * 1024 }), /Reading job .* failed/);
+  world.backend.transports = async (guest, kind) => {
+    const t = await baseTransports(guest, kind);
+    const baseCommand = t.command!;
+    return {
+      ...t,
+      command: {
+        ...baseCommand,
+        async run() {
+          return { exitCode: 5, stdout: "0\npartial", stderr: "", timedOut: false, truncated: false, durationMs: 1 };
+        },
+      },
+    };
+  };
+  await assert.rejects(() => world.boxes.job(THREAD, box.id, badStatusId, { maxOutputBytes: 32 * 1024 }), /Reading job .* failed/);
+  chmodSync(join(badStatusDir, "status"), 0o644);
 });
 
 test("a desktop's clipboard commands: pbcopy and pbpaste on macOS, Get-Clipboard and Set-Clipboard as UTF-8 on Windows, in the desktop session; none on Linux (#464, #461)", () => {

@@ -233,6 +233,8 @@ export interface SshAccess {
   readonly jump?: SshAccess;
 }
 
+export const DEFAULT_MAX_OUTPUT_BYTES = 128 * 1024;
+
 export interface RunOptions {
   readonly stdin?: string | Uint8Array;
   readonly timeoutMs?: number;

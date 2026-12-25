@@ -151,3 +151,4 @@ which records still stand as written. The current design as a whole is in
 | [144](144-a-pool-mac-restarts-after-a-number-of-boxes.md) | A pool Mac restarts after a number of boxes | Accepted; extends 047 |
 | [145](145-a-docker-box-can-keep-its-home-in-a-volume-and-be-rebuilt-on-a-new-image.md) | A Docker box can keep its home in a volume and be rebuilt on a new image | Proposed; extends 041, 113, 125 and 136; partly superseded by 146 on readiness and rollback |
 | [146](146-a-rebuild-keeps-the-original-until-the-replacement-is-checked.md) | A rebuild keeps the original until the replacement is checked | Proposed; partly supersedes 145 on readiness and rollback |
+| [145](145-file-reads-omit-the-stderr-end-mark-and-jobs-send-only-what-is-kept.md) | File reads omit the stderr end mark and jobs send only what is kept | Accepted; [results](145-results.md) |

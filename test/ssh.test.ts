@@ -1,13 +1,14 @@
 import "./check-test-machine.mjs";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { boxFileSum, BOX_FILE_SUM_TIMEOUT_MS } from "../src/core/copy.ts";
 import { readFileScript, readFileSummedScript, scriptText, splitSummedRead, writeFileScript, writeFileSummedScript } from "../src/transports/powershell.ts";
-import { CommandLine, EndMark } from "../src/transports/process.ts";
+import { CommandLine, EndMark, READ_STALL_MS, READ_TIMEOUT_MS, endMarked } from "../src/transports/process.ts";
 import { waitUntilAnswers } from "../src/transports/ready.ts";
 import { openRoute } from "../src/transports/route.ts";
 import {
@@ -27,7 +28,7 @@ import {
   publicKey,
   quote,
 } from "../src/transports/ssh.ts";
-import { TransportError } from "../src/transports/types.ts";
+import { TransportError, type CommandTransport } from "../src/transports/types.ts";
 import { at, FAKE_SSH_BINARY, fakeSsh, tempDir } from "./helpers.ts";
 
 test("ssh dials once with a 2 s connect timeout and accepts a fresh box's first host key", () => {
@@ -1147,4 +1148,409 @@ test("direct-path command exiting 255 with an OpenSSH refusal line in stderr doe
   assert.equal(streamed.exitCode, 255);
   assert.match(streamedStderr, /Permission denied \(publickey\)/);
   assert.equal(backoff.check(target), null);
+});
+
+function scriptedSsh(dir: string, body: string): {
+  readonly binary: string;
+  readonly log: () => { target: string; command: string; args: string[]; control?: string }[];
+} {
+  const logFile = join(dir, "log.jsonl");
+  const binary = join(dir, "ssh");
+  writeFileSync(logFile, "");
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const control = args.includes("-O") ? args[args.indexOf("-O") + 1] : args.includes("-N") ? "master" : null;
+const split = control ? args.length : args.indexOf("--");
+const target = args[split - 1];
+const command = control ? "" : args.slice(split + 1).join(" ");
+const entry = { target, command, args: args.slice(0, split - 1), ...(control ? { control } : {}) };
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry) + "\\n");
+const socketArg = args.find((arg) => arg.startsWith("ControlPath="));
+const socket = socketArg ? socketArg.slice("ControlPath=".length) : null;
+if (control === "exit") {
+  if (socket) fs.rmSync(socket, { force: true });
+  process.exit(0);
+}
+if (control === "master") {
+  if (socket) fs.writeFileSync(socket, "");
+  process.exit(0);
+}
+${body}
+`,
+    { mode: 0o755 },
+  );
+  return {
+    binary,
+    log: () =>
+      readFileSync(logFile, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { target: string; command: string; args: string[]; control?: string }),
+  };
+}
+
+function stderrAfterBurstStallingHelper(dir: string, prefixBytes: number): string {
+  const helper = join(dir, "stderr-after-burst.cjs");
+  writeFileSync(
+    helper,
+    `const { spawn } = require("node:child_process");
+const script = process.argv[2] || "";
+const prefixBytes = ${prefixBytes};
+const child = spawn("sh", ["-c", script], { stdio: ["pipe", "pipe", "pipe"], detached: true });
+let sentPrefix = 0;
+let held = [];
+let poisoned = false;
+const stopChild = () => {
+  if (child.pid) {
+    try { process.kill(-child.pid, "SIGKILL"); } catch {}
+  }
+};
+process.on("SIGTERM", () => { stopChild(); process.exit(0); });
+process.on("SIGINT", () => { stopChild(); process.exit(0); });
+process.stdin.on("data", (chunk) => child.stdin.write(chunk));
+process.stdin.on("end", () => child.stdin.end());
+process.stdin.on("error", () => {});
+child.stdin.on("error", () => {});
+child.stdout.on("data", (chunk) => {
+  if (poisoned) return;
+  if (sentPrefix < prefixBytes) {
+    const take = Math.min(chunk.length, prefixBytes - sentPrefix);
+    process.stdout.write(chunk.subarray(0, take));
+    sentPrefix += take;
+    if (take < chunk.length) held.push(chunk.subarray(take));
+  } else {
+    held.push(chunk);
+  }
+});
+child.stderr.on("data", (chunk) => {
+  if (chunk.length > 0 && (sentPrefix > 0 || held.length > 0)) {
+    poisoned = true;
+    held = [];
+  }
+  process.stderr.write(chunk);
+});
+child.on("close", (code) => {
+  if (poisoned) {
+    setInterval(() => {}, 60000);
+    return;
+  }
+  for (const part of held) process.stdout.write(part);
+  process.exit(code ?? 1);
+});
+`,
+    { mode: 0o755 },
+  );
+  return helper;
+}
+
+test("a read that stalls whenever stderr is written after a stdout burst fails with main's wrapper and arrives whole with the read wrapper", async () => {
+  const dir = tempDir("read-no-stderr-mark");
+  const file = join(dir, "burst.bin");
+  const payload = Buffer.alloc(32 * 1024, 0x61);
+  writeFileSync(file, payload);
+  const helper = stderrAfterBurstStallingHelper(dir, 512);
+
+  const mainWrapperLine = new CommandLine({
+    argv: (script) => {
+      const legacy = script.replace('[ "$bb_box_status" -eq 0 ] || ', "");
+      return [process.execPath, helper, legacy];
+    },
+  });
+  await assert.rejects(
+    mainWrapperLine.readFile(file, { maxBytes: 64 * 1024, stallMs: 1_500 }),
+    /Could not read .*: timed out \(512 bytes arrived\)\./,
+  );
+
+  const newWrapperLine = new CommandLine({ argv: (script) => [process.execPath, helper, script] });
+  const fromLine = await newWrapperLine.readFile(file, { maxBytes: 64 * 1024, stallMs: 1_500 });
+  assert.deepEqual(fromLine, payload);
+
+  const shareDir = join(dir, "share");
+  const sshDir = join(dir, "ssh-bin");
+  mkdirSync(shareDir);
+  mkdirSync(sshDir);
+  const fake = scriptedSsh(
+    sshDir,
+    `const { spawn } = require("node:child_process");
+const child = spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(helper)}, command], { stdio: "inherit" });
+process.on("SIGTERM", () => { child.kill("SIGTERM"); });
+child.on("exit", (code) => process.exit(code ?? 1));`,
+  );
+  const ssh = new Ssh({ keyPath: "/k", binary: fake.binary, shareDir, readStallMs: 1_500 });
+  const fromSsh = await ssh.readFile(at("192.0.2.80"), file, { maxBytes: 64 * 1024 });
+  assert.deepEqual(fromSsh, payload);
+  await ssh.dispose();
+});
+
+test("a working read writes zero bytes to stderr, a missing file still reports its stderr error text, and run, stream and writeFile keep main's command line byte for byte", async () => {
+  const dir = tempDir("read-stderr-and-wrappers");
+  const file = join(dir, "hello.txt");
+  writeFileSync(file, "hello world\n");
+
+  const mainExact =
+    '"${SHELL:-/bin/sh}" -c \'echo hi\' </dev/null; bb_box_status=$?; ' +
+    "printf '%s%s%s\\n' 'bb-box-e' 'nd-1234:' \"$bb_box_status\"; " +
+    "printf '%s%s%s\\n' 'bb-box-e' 'nd-1234:' \"$bb_box_status\" >&2; exit \"$bb_box_status\"";
+  assert.equal(endMarked("echo hi", "bb-box-end-1234:", false), mainExact);
+  assert.equal(
+    endMarked("echo hi", "bb-box-end-1234:", false, true),
+    mainExact.replace("printf '%s%s%s\\n' 'bb-box-e' 'nd-1234:' \"$bb_box_status\" >&2", '[ "$bb_box_status" -eq 0 ] || printf \'%s%s%s\\n\' \'bb-box-e\' \'nd-1234:\' "$bb_box_status" >&2'),
+  );
+
+  let readScript = "";
+  const capturingReadLine = new CommandLine({
+    argv: (script) => {
+      readScript = script;
+      return ["sh", "-c", script];
+    },
+  });
+  const got = await capturingReadLine.readFile(file, { maxBytes: 1024 });
+  assert.equal(got.toString("utf8"), "hello world\n");
+  const rawRead = spawnSync("sh", ["-c", readScript]);
+  assert.equal(rawRead.status, 0);
+  assert.equal(rawRead.stderr.length, 0);
+
+  const line = new CommandLine({ argv: (script) => ["sh", "-c", script] });
+  const missing = join(dir, "does-not-exist");
+  await assert.rejects(line.readFile(missing, { maxBytes: 1024 }), /Could not read .*does-not-exist: exit 1 \(.*No such file or directory/i);
+
+  const fake = fakeSsh();
+  await assert.rejects(fake.ssh.readFile(at("192.0.2.82"), missing, { maxBytes: 1024 }), /Could not read .*does-not-exist: exit 1 \(.*No such file or directory/i);
+
+  const noPerm = join(dir, "no-perm");
+  const denyCatScript = '#!/bin/sh\n[ "$1" = "--" ] && shift\nprintf \'cat: %s: Permission denied\\n\' "$1" >&2\nexit 1\n';
+  const denyBin = join(dir, "deny-bin");
+  mkdirSync(denyBin);
+  writeFileSync(join(denyBin, "cat"), denyCatScript, { mode: 0o755 });
+  const denyLine = new CommandLine({
+    argv: (script) => ["sh", "-c", script],
+    env: { ...process.env, PATH: `${denyBin}:${process.env.PATH ?? ""}` },
+  });
+  await assert.rejects(denyLine.readFile(noPerm, { maxBytes: 1024 }), /Could not read .*no-perm: exit 1 \(cat: .*no-perm: Permission denied\)\./);
+
+  const hostBin = join(fake.home("192.0.2.83"), "bin");
+  mkdirSync(hostBin, { recursive: true });
+  writeFileSync(join(hostBin, "cat"), denyCatScript, { mode: 0o755 });
+  await assert.rejects(fake.ssh.readFile(at("192.0.2.83"), noPerm, { maxBytes: 1024 }), /Could not read .*no-perm: exit 1 \(cat: .*no-perm: Permission denied\)\./);
+
+  const openAfterStdoutMark = new CommandLine({
+    argv: (script) => {
+      const match = [...script.matchAll(/printf '%s%s%s\\n' '([^']*)' '([^']*)'/g)][0]!;
+      const mark = `${match[1]}${match[2]}`;
+      return ["sh", "-c", `printf 'whole-file'; printf '%s0\\n' ${quote(mark)}; while :; do sleep 60; done`];
+    },
+  });
+  const gotOpen = await openAfterStdoutMark.readFile("/tmp/open", { maxBytes: 1024, stallMs: 1_500, timeoutMs: 5_000 });
+  assert.equal(gotOpen.toString("utf8"), "whole-file");
+
+  const seen: string[] = [];
+  const recordingLine = new CommandLine({
+    argv: (script) => {
+      seen.push(script);
+      return ["sh", "-c", script];
+    },
+  });
+  await recordingLine.run("printf ok");
+  await recordingLine.stream("printf ok", { onOutput: () => {} });
+  await recordingLine.writeFile(join(dir, "out.txt"), Buffer.from("saved"));
+  assert.equal(seen.length, 3);
+  for (const script of seen) {
+    assert.doesNotMatch(script, /\[ "\$bb_box_status" -eq 0 \] \|\|/);
+    assert.match(script, /; printf '%s%s%s\\n' '[^']+' '[^']+' "\$bb_box_status" >&2; exit "\$bb_box_status"$/);
+  }
+});
+
+test("a read stall reports timed out with bytes in the 45 s silence limit, retires the shared connection without killing active commands, slow moving output finishes, and an abort stops at once", async () => {
+  assert.equal(READ_TIMEOUT_MS, 120_000);
+  assert.equal(READ_STALL_MS, 45_000);
+  const dir = tempDir("read-stall-and-retire");
+
+  const firstByteStall = new CommandLine({
+    argv: () => ["sh", "-c", "while :; do sleep 60; done"],
+  });
+  const firstStart = Date.now();
+  await assert.rejects(
+    firstByteStall.readFile("/tmp/silent", { maxBytes: 1024, stallMs: 150, timeoutMs: 5_000 }),
+    /Could not read \/tmp\/silent: timed out \(0 bytes arrived\)\./,
+  );
+  assert.ok(Date.now() - firstStart < 3_000);
+
+  const midStall = new CommandLine({
+    argv: () => ["sh", "-c", "printf 'partial-12'; while :; do sleep 60; done"],
+  });
+  const midStart = Date.now();
+  await assert.rejects(
+    midStall.readFile("/tmp/partial", { maxBytes: 1024, stallMs: 1_000, timeoutMs: 5_000 }),
+    /Could not read \/tmp\/partial: timed out \(10 bytes arrived\)\./,
+  );
+  assert.ok(Date.now() - midStart < 4_000);
+
+  const trickle = new CommandLine({
+    argv: (script) => {
+      const match = [...script.matchAll(/printf '%s%s%s\\n' '([^']*)' '([^']*)'/g)][0]!;
+      const mark = `${match[1]}${match[2]}`;
+      return [
+        "sh",
+        "-c",
+        `i=0; while [ "$i" -lt 6 ]; do printf 'ab'; i=$((i + 1)); sleep 0.35; done; printf '%s0\\n' ${quote(mark)}`,
+      ];
+    },
+  });
+  const moved = await trickle.readFile("/tmp/slow", { maxBytes: 1024, stallMs: 1_500, timeoutMs: 10_000 });
+  assert.equal(moved.toString("utf8"), "ab".repeat(6));
+
+  const pausedLink = new CommandLine({
+    argv: (script) => {
+      const match = [...script.matchAll(/printf '%s%s%s\\n' '([^']*)' '([^']*)'/g)][0]!;
+      const mark = `${match[1]}${match[2]}`;
+      return [
+        "sh",
+        "-c",
+        `sleep 0.5; printf 'p1-'; sleep 0.5; printf 'p2-'; sleep 0.5; printf 'p3-'; sleep 0.5; printf 'p4'; printf '%s0\\n' ${quote(mark)}`,
+      ];
+    },
+  });
+  const afterPauses = await pausedLink.readFile("/tmp/paused-link", { maxBytes: 1024, stallMs: 1_500, timeoutMs: 10_000 });
+  assert.equal(afterPauses.toString("utf8"), "p1-p2-p3-p4");
+
+  const abortController = new AbortController();
+  setTimeout(() => abortController.abort(new Error("aborted read")), 60);
+  const abortStart = Date.now();
+  await assert.rejects(
+    firstByteStall.readFile("/tmp/abort", { maxBytes: 1024, stallMs: 5_000, timeoutMs: 10_000, signal: abortController.signal }),
+    /aborted read/,
+  );
+  assert.ok(Date.now() - abortStart < 3_000);
+
+  const shareDir = join(dir, "share");
+  const sshDir = join(dir, "ssh-bin");
+  mkdirSync(shareDir);
+  mkdirSync(sshDir);
+  const fake = scriptedSsh(
+    sshDir,
+    `const markMatches = [...command.matchAll(/printf '%s%s%s\\\\n' '([^']*)' '([^']*)'/g)];
+const mark = markMatches.length ? markMatches[0][1] + markMatches[0][2] : "";
+if (command.includes("long-sibling")) {
+  setTimeout(() => {
+    process.stdout.write("sibling-ok\\n" + mark + "0\\n");
+    process.stderr.write(mark + "0\\n");
+    process.exit(0);
+  }, 2000);
+  return;
+}
+if (command.includes("stalled-file")) {
+  process.stdout.write("123456");
+  setInterval(() => {}, 60000);
+  return;
+}
+if (command.includes("incomplete-file")) {
+  process.stdout.write("cut-short");
+  process.exit(0);
+}
+if (command.includes("failed-hang-file")) {
+  process.stdout.write(mark + "1\\n");
+  process.stderr.write("cat: failed-hang-file: Permission denied\\n");
+  setInterval(() => {}, 60000);
+  return;
+}
+process.stdout.write("next-ok\\n" + mark + "0\\n");
+process.stderr.write(mark + "0\\n");
+process.exit(0);`,
+  );
+  const ssh = new Ssh({ keyPath: "/k", binary: fake.binary, shareDir, readStallMs: 1_000 });
+  const target = at("192.0.2.81");
+
+  const warm = await ssh.run(target, "printf warm");
+  assert.equal(warm.exitCode, 0);
+  const firstControl = fake.log().find((entry) => !entry.control)?.args.find((arg) => arg.startsWith("ControlPath="));
+  assert.ok(firstControl);
+
+  const sibling = ssh.run(target, "printf long-sibling");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const err = await ssh.readFile(target, "stalled-file", { maxBytes: 1024 }).catch((thrown: unknown) => thrown);
+  assert.ok(err instanceof SshError);
+  assert.match(err.message, /timed out \(6 bytes arrived\)\./);
+  assert.equal(err.failure?.kind, "stalled");
+  assert.equal(err.failure?.bytes, 6);
+
+  const siblingResult = await sibling;
+  assert.equal(siblingResult.exitCode, 0);
+  assert.equal(siblingResult.stdout, "sibling-ok\n");
+
+  const after = await ssh.run(target, "printf after-retire");
+  assert.equal(after.exitCode, 0);
+  const afterControl = fake.log().filter((entry) => !entry.control).at(-1)?.args.find((arg) => arg.startsWith("ControlPath="));
+  assert.ok(afterControl);
+  assert.notEqual(afterControl, firstControl);
+
+  const incompleteErr = await ssh.readFile(target, "incomplete-file", { maxBytes: 1024 }).catch((thrown: unknown) => thrown);
+  assert.ok(incompleteErr instanceof SshError);
+  assert.equal(incompleteErr.message, "Could not read incomplete-file: the connection ended before all of it arrived.");
+  assert.equal(incompleteErr.failure?.kind, "incomplete");
+  const afterIncomplete = await ssh.run(target, "printf after-incomplete");
+  assert.equal(afterIncomplete.exitCode, 0);
+  const thirdControl = fake.log().filter((entry) => !entry.control).at(-1)?.args.find((arg) => arg.startsWith("ControlPath="));
+  assert.ok(thirdControl);
+  assert.notEqual(thirdControl, afterControl);
+
+  const failedHangErr = await ssh.readFile(target, "failed-hang-file", { maxBytes: 1024 }).catch((thrown: unknown) => thrown);
+  assert.ok(failedHangErr instanceof SshError);
+  assert.match(failedHangErr.message, /Could not read failed-hang-file: exit 1 \(cat: failed-hang-file: Permission denied\)\./);
+  assert.equal(failedHangErr.failure?.kind, "exit");
+  assert.equal(failedHangErr.failure?.stalled, true);
+  const afterFailedHang = await ssh.run(target, "printf after-failed-hang");
+  assert.equal(afterFailedHang.exitCode, 0);
+  const fourthControl = fake.log().filter((entry) => !entry.control).at(-1)?.args.find((arg) => arg.startsWith("ControlPath="));
+  assert.ok(fourthControl);
+  assert.notEqual(fourthControl, thirdControl);
+  await ssh.dispose();
+});
+
+test("statusFromMark still refuses run, stream and writeFile when a launcher exits 0 without a mark while a child holds pipes open until timeout", async () => {
+  const missingStatus = "the launcher exited without an exit status";
+  const line = new CommandLine({
+    argv: () => ["sh", "-c", "(sleep 5) & exit 0"],
+    statusFromMark: true,
+    missingStatus,
+  });
+  await assert.rejects(line.run("true", { timeoutMs: 500 }), new RegExp(missingStatus));
+  await assert.rejects(line.stream("true", { timeoutMs: 500, onOutput: () => {} }), new RegExp(missingStatus));
+  await assert.rejects(line.writeFile("/tmp/out", Buffer.from("data"), { timeoutMs: 500 }), new RegExp(missingStatus));
+
+  const failingWrite = new CommandLine({ argv: (script) => ["sh", "-c", script] });
+  const writeErr = await failingWrite.writeFile("/tmp/no-write", Buffer.from("x"), { script: "echo write-failed >&2; exit 2" }).catch((thrown: unknown) => thrown);
+  assert.ok(writeErr instanceof Error && "failure" in writeErr);
+  assert.deepEqual((writeErr as { failure?: unknown }).failure, { kind: "exit", exitCode: 2, stderr: "write-failed\n" });
+});
+
+test("boxFileSum accepts a parsed sum on exit 0 even when timedOut is set, reports timed out when no sum parsed, and passes its optional limit", async () => {
+  const timeouts: (number | undefined)[] = [];
+  const fakeTransport = (result: { exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }): CommandTransport =>
+    ({
+      run: async (_script: string, options?: { timeoutMs?: number }) => {
+        timeouts.push(options?.timeoutMs);
+        return { ...result, durationMs: 1, truncated: false };
+      },
+    }) as CommandTransport;
+
+  await assert.rejects(
+    boxFileSum(fakeTransport({ exitCode: 0, stdout: "", stderr: "", timedOut: true }), "linux", "/tmp/a", undefined, 45_000),
+    /Box could not read \/tmp\/a: timed out\./,
+  );
+  const hash = "a".repeat(64);
+  const parsedTimedOut = await boxFileSum(
+    fakeTransport({ exitCode: 0, stdout: `${hash} 10\n`, stderr: "", timedOut: true }),
+    "linux",
+    "/tmp/b",
+    undefined,
+    45_000,
+  );
+  assert.deepEqual(parsedTimedOut, { sha256: hash, bytes: 10 });
+  const parsedOk = await boxFileSum(fakeTransport({ exitCode: 0, stdout: `${hash} 10\n`, stderr: "", timedOut: false }), "linux", "/tmp/c");
+  assert.deepEqual(parsedOk, { sha256: hash, bytes: 10 });
+  assert.deepEqual(timeouts, [45_000, 45_000, BOX_FILE_SUM_TIMEOUT_MS]);
 });

@@ -44,6 +44,7 @@ const RUN_TIMEOUT_S = 10 * 60;
  * command in the desktop session, which has no job yet, is stopped then.
  */
 export const RUN_WAIT_MS = 270_000;
+export const COPY_SMALL_SUM_TIMEOUT_MS = 45_000;
 /** How long box_run waits, after a command lost its box, to see whether bb-box is stopping for a deploy (#415). */
 const LOST_BOX_MS = 10_000;
 const TOOL_JOIN_WAIT_MS = 2 * 60_000;
@@ -196,7 +197,7 @@ function outputText(headline: string, result: { stdout: string; stderr: string; 
   if (result.stdout) parts.push(`stdout:\n${result.stdout}`);
   if (result.stderr) parts.push(`stderr:\n${result.stderr}`);
   if (!result.stdout && !result.stderr) parts.push("No output.");
-  if (result.truncated) parts.push(`Output was cut to the first and last ${RUN_OUTPUT_BYTES / 1024} KiB of each stream. A file the command writes keeps the whole of it, and box_copy copies it out.`);
+  if (result.truncated) parts.push(`Output was cut to the first and last ${RUN_OUTPUT_BYTES / 2 / 1024} KiB of each stream. A file the command writes keeps the whole of it, and box_copy copies it out.`);
   return parts.join("\n\n");
 }
 
@@ -687,7 +688,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
           const read = await transport.readFileSummed?.(from, { maxBytes: COPY_MAX_BYTES, signal });
           if (read) return read;
           const data = await transport.readFile(from, { maxBytes: COPY_MAX_BYTES, signal });
-          return { data, sum: await boxFileSum(transport, box.capabilities.os, from, signal) };
+          return { data, sum: await boxFileSum(transport, box.capabilities.os, from, signal, COPY_SMALL_SUM_TIMEOUT_MS) };
         },
         signal,
       )

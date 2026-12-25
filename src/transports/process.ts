@@ -16,12 +16,26 @@
 import { basename } from "node:path";
 import { startChild } from "./forker.ts";
 import { randomBytes } from "node:crypto";
-import type { RunOptions, RunResult, StreamOptions } from "./types.ts";
+import { DEFAULT_MAX_OUTPUT_BYTES, type RunOptions, type RunResult, type StreamOptions } from "./types.ts";
+
+export type CommandFailureKind = "too_large" | "timed_out" | "stalled" | "incomplete" | "exit" | "spawn";
+
+export interface CommandFailure {
+  readonly kind: CommandFailureKind;
+  readonly exitCode: number | null;
+  readonly bytes?: number;
+  readonly stderr?: string;
+  readonly remoteRan?: boolean;
+  readonly stalled?: boolean;
+}
 
 export class CommandError extends Error {
-  constructor(message: string) {
+  readonly failure?: CommandFailure;
+
+  constructor(message: string, failure?: CommandFailure) {
     super(message);
     this.name = "CommandError";
+    if (failure) this.failure = failure;
   }
 }
 
@@ -73,7 +87,28 @@ export class Capture {
   }
 }
 
-type Spawned = Omit<RunResult, "stdout" | "stderr" | "truncated"> & { readonly stdoutWhole: boolean };
+type Spawned = Omit<RunResult, "stdout" | "stderr" | "truncated"> & {
+  readonly stdoutWhole: boolean;
+  readonly stalled: boolean;
+  readonly marked: boolean;
+};
+
+interface SpawnOptions extends RunOptions {
+  readonly endOnStdoutMark?: boolean;
+  readonly omitStderrMarkOnSuccess?: boolean;
+  readonly stallMs?: number;
+}
+
+export const READ_TIMEOUT_MS = 120_000;
+export const READ_STALL_MS = 45_000;
+
+export interface ReadFileOptions {
+  readonly maxBytes: number;
+  readonly script?: string;
+  readonly timeoutMs?: number;
+  readonly stallMs?: number;
+  readonly signal?: AbortSignal;
+}
 
 const NOTHING = Buffer.alloc(0);
 
@@ -97,13 +132,16 @@ export const LOADS_ENV = ": bb-box-env; ";
  * starts the script's, so it skips the env file too when the script loads
  * it itself.
  */
-export function endMarked(script: string, mark: string, stdin: boolean): string {
+export function endMarked(script: string, mark: string, stdin: boolean, omitStderrMarkOnSuccess = false): string {
   const input = stdin ? "" : " </dev/null";
   const half = Math.ceil(mark.length / 2);
   const pieces = `${quote(mark.slice(0, half))} ${quote(mark.slice(half))}`;
+  const stderrMark = omitStderrMarkOnSuccess
+    ? `[ "$bb_box_status" -eq 0 ] || printf '%s%s%s\\n' ${pieces} "$bb_box_status" >&2`
+    : `printf '%s%s%s\\n' ${pieces} "$bb_box_status" >&2`;
   return (
     `${script.startsWith(LOADS_ENV) ? LOADS_ENV : ""}"\${SHELL:-/bin/sh}" -c ${quote(script)}${input}; bb_box_status=$?; ` +
-    `printf '%s%s%s\\n' ${pieces} "$bb_box_status"; printf '%s%s%s\\n' ${pieces} "$bb_box_status" >&2; exit "$bb_box_status"`
+    `printf '%s%s%s\\n' ${pieces} "$bb_box_status"; ${stderrMark}; exit "$bb_box_status"`
   );
 }
 
@@ -165,7 +203,7 @@ export interface CommandLineOptions {
   /** The command line that runs `script`, for example ["ssh", ..., "--", script]. */
   readonly argv: (script: string) => readonly [string, ...string[]];
   /** Makes the errors this command line throws, so each transport keeps its own error type. */
-  readonly error?: (message: string) => Error;
+  readonly error?: (message: string, failure?: CommandFailure) => Error;
   readonly env?: NodeJS.ProcessEnv;
   readonly cwd?: string;
   /**
@@ -185,15 +223,17 @@ export class CommandLine {
     this.#options = options;
   }
 
-  #error(message: string): Error {
-    return this.#options.error?.(message) ?? new CommandError(message);
+  #error(message: string, failure?: CommandFailure): Error {
+    return this.#options.error?.(message, failure) ?? new CommandError(message, failure);
   }
 
   run(script: string, options: RunOptions = {}): Promise<RunResult> {
-    const stdout = new Capture(options.maxOutputBytes ?? 128 * 1024);
-    const stderr = new Capture(options.maxOutputBytes ?? 128 * 1024);
-    return this.#spawn(script, options, (chunk) => stdout.push(chunk), (chunk) => stderr.push(chunk)).then(({ stdoutWhole: _, ...result }) => ({
-      ...result,
+    const stdout = new Capture(options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES);
+    const stderr = new Capture(options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES);
+    return this.#spawn(script, options, (chunk) => stdout.push(chunk), (chunk) => stderr.push(chunk)).then(({ exitCode, timedOut, durationMs }) => ({
+      exitCode,
+      timedOut,
+      durationMs,
       stdout: stdout.text(),
       stderr: stderr.text(),
       truncated: stdout.truncated || stderr.truncated,
@@ -220,11 +260,17 @@ export class CommandLine {
     const chmod = options.mode ? ` && chmod ${quote(options.mode)} ${target}` : "";
     const script = options.script ?? `mkdir -p -- "$(dirname -- ${target})" && cat > ${target}${chmod}`;
     const result = await this.run(script, { stdin: data, timeoutMs: options.timeoutMs ?? 120_000, signal: options.signal });
-    if (result.exitCode !== 0) throw this.#error(failure(`write ${path}`, result));
+    if (result.exitCode !== 0) {
+      throw this.#error(failure(`write ${path}`, result), {
+        kind: result.timedOut ? "timed_out" : "exit",
+        exitCode: result.exitCode,
+        stderr: result.stderr,
+      });
+    }
   }
 
   /** Reads `path`. Fails when it is larger than `maxBytes`. In a shell that is not POSIX, `script` writes the file to stdout. */
-  async readFile(path: string, options: { maxBytes: number; script?: string; timeoutMs?: number; signal?: AbortSignal }): Promise<Buffer> {
+  async readFile(path: string, options: ReadFileOptions): Promise<Buffer> {
     const chunks: Buffer[] = [];
     let size = 0;
     let tooLarge = false;
@@ -233,7 +279,13 @@ export class CommandLine {
     const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
     const result = await this.#spawn(
       options.script ?? `cat -- ${quote(path)}`,
-      { timeoutMs: options.timeoutMs ?? 120_000, signal },
+      {
+        timeoutMs: options.timeoutMs ?? READ_TIMEOUT_MS,
+        stallMs: options.stallMs ?? READ_STALL_MS,
+        endOnStdoutMark: true,
+        omitStderrMarkOnSuccess: true,
+        signal,
+      },
       (chunk) => {
         size += chunk.length;
         if (size > options.maxBytes) {
@@ -248,11 +300,44 @@ export class CommandLine {
       if (tooLarge) return null;
       throw error;
     });
-    if (tooLarge) throw this.#error(`${path} is larger than ${options.maxBytes} bytes.`);
-    if (!result || result.exitCode !== 0) {
-      throw this.#error(failure(`read ${path}`, { ...result!, stdout: "", stderr: errors.text(), truncated: false }));
+    if (tooLarge) {
+      throw this.#error(`${path} is larger than ${options.maxBytes} bytes.`, {
+        kind: "too_large",
+        exitCode: null,
+        bytes: size,
+        stderr: "",
+        remoteRan: true,
+      });
     }
-    if (!result.stdoutWhole) throw this.#error(`Could not read ${path}: the connection ended before all of it arrived. Try again.`);
+    const stderr = errors.text();
+    if (!result || result.timedOut) {
+      throw this.#error(readTimedOutMessage(path, size), {
+        kind: result?.stalled ? "stalled" : "timed_out",
+        exitCode: result?.exitCode ?? null,
+        bytes: size,
+        stderr,
+        remoteRan: result?.marked ?? false,
+      });
+    }
+    if (result.exitCode !== 0) {
+      throw this.#error(failure(`read ${path}`, { ...result, stdout: "", stderr, truncated: false }), {
+        kind: "exit",
+        exitCode: result.exitCode,
+        bytes: size,
+        stderr,
+        remoteRan: result.marked,
+        ...(result.stalled ? { stalled: true } : {}),
+      });
+    }
+    if (!result.stdoutWhole) {
+      throw this.#error(`Could not read ${path}: the connection ended before all of it arrived.`, {
+        kind: "incomplete",
+        exitCode: result.exitCode,
+        bytes: size,
+        stderr,
+        remoteRan: result.marked,
+      });
+    }
     return Buffer.concat(chunks);
   }
 
@@ -262,24 +347,36 @@ export class CommandLine {
     return result.exitCode === 0;
   }
 
-  #spawn(script: string, options: RunOptions, onStdout: (chunk: Buffer) => void, onStderr: (chunk: Buffer) => void): Promise<Spawned> {
+  #spawn(script: string, options: SpawnOptions, onStdout: (chunk: Buffer) => void, onStderr: (chunk: Buffer) => void): Promise<Spawned> {
     const started = Date.now();
     const mark = this.#options.posix === false ? null : `bb-box-end-${randomBytes(12).toString("hex")}:`;
     const marks = mark ? { stdout: new EndMark(mark), stderr: new EndMark(mark) } : null;
-    const [binary, ...args] = this.#options.argv(mark ? endMarked(script, mark, options.stdin !== undefined) : script);
+    const [binary, ...args] = this.#options.argv(
+      mark ? endMarked(script, mark, options.stdin !== undefined, options.omitStderrMarkOnSuccess) : script,
+    );
     return new Promise((resolve, reject) => {
       options.signal?.throwIfAborted();
       // From the helper, which forks in place of BB's server (forker.ts).
       const child = startChild(binary, args, { env: this.#options.env, cwd: this.#options.cwd, site: `${basename(binary)} command` });
       let timedOut = false;
+      let stalled = false;
       let killed = false;
       let settled = false;
       let closing = false;
+      let overallTimer: ReturnType<typeof setTimeout> | undefined;
+      let progressTimer: ReturnType<typeof setTimeout> | undefined;
+      const clearTimers = () => {
+        if (overallTimer) clearTimeout(overallTimer);
+        if (progressTimer) clearTimeout(progressTimer);
+        overallTimer = undefined;
+        progressTimer = undefined;
+      };
       // After a kill, anything that inherited the pipes could hold them open,
       // so the result is settled on exit rather than on close. A command line
       // that has exited already is settled at once.
       const kill = () => {
         killed = true;
+        clearTimers();
         if (child.exitCode === null && child.signalCode === null) {
           child.kill("SIGKILL");
           return;
@@ -288,37 +385,59 @@ export class CommandLine {
         child.stderr.destroy();
         ended(child.exitCode);
       };
-      const timer = options.timeoutMs
+      const armProgress = () => {
+        if (settled || closing || killed) return;
+        if (progressTimer) clearTimeout(progressTimer);
+        progressTimer = undefined;
+        const limitMs = options.stallMs;
+        if (!limitMs) return;
+        progressTimer = setTimeout(() => {
+          stalled = true;
+          const failedMark =
+            (marks !== null && marks.stdout.status !== null && marks.stdout.status !== 0) ||
+            (marks !== null && marks.stderr.status !== null && marks.stderr.status !== 0);
+          if (!failedMark) timedOut = true;
+          kill();
+        }, limitMs);
+      };
+      overallTimer = options.timeoutMs
         ? setTimeout(() => {
             timedOut = true;
             kill();
           }, options.timeoutMs)
         : undefined;
+      armProgress();
       const abort = () => kill();
       options.signal?.addEventListener("abort", abort, { once: true });
       const finish = (error: Error | null, exitCode: number | null) => {
         if (settled) return;
         settled = true;
-        if (timer) clearTimeout(timer);
+        clearTimers();
         options.signal?.removeEventListener("abort", abort);
         if (error) return reject(error);
         if (options.signal?.aborted && !timedOut) return reject(options.signal.reason);
-        resolve({ exitCode, timedOut, durationMs: Date.now() - started, stdoutWhole: !marks || marks.stdout.status !== null });
+        resolve({
+          exitCode,
+          timedOut,
+          stalled,
+          durationMs: Date.now() - started,
+          stdoutWhole: !marks || marks.stdout.status !== null,
+          marked: marks !== null && (marks.stdout.status !== null || marks.stderr.status !== null),
+        });
       };
-      // Once both marks are in, the script's shell has exited and everything
-      // it wrote has arrived. What it left running keeps running in the box.
+      // Once the marks are in, the script's shell has exited and everything
+      // needed has arrived. What it left running keeps running in the box.
       const marked = () => {
-        if (!marks || marks.stdout.status === null || marks.stderr.status === null) return;
+        if (!marks || settled || killed) return;
+        const ready =
+          (options.endOnStdoutMark && marks.stdout.status === 0) ||
+          (marks.stdout.status !== null && marks.stderr.status !== null);
+        if (!ready) return;
         this.#options.onMarked?.();
         child.stdout.destroy();
         child.stderr.destroy();
         child.kill();
         finish(null, marks.stdout.status);
-      };
-      const pass = (from: EndMark | undefined, onOutput: (chunk: Buffer) => void) => (chunk: Buffer) => {
-        const output = from ? from.push(chunk) : chunk;
-        if (output.length) onOutput(output);
-        marked();
       };
       /** Ends a run without both marks: output held back as a possible mark was output after all. */
       const ended = (code: number | null) => {
@@ -331,15 +450,33 @@ export class CommandLine {
         }
         const status = marks?.stdout.status ?? marks?.stderr.status ?? null;
         if (status !== null) this.#options.onMarked?.();
-        if (status === null && this.#options.statusFromMark && code === 0) {
+        if (!(timedOut && options.endOnStdoutMark) && status === null && this.#options.statusFromMark && code === 0) {
           finish(this.#error(this.#options.missingStatus ?? "the command ended without an exit status"), null);
           return;
         }
         finish(null, status ?? code);
       };
-      child.stdout.on("data", pass(marks?.stdout, onStdout));
-      child.stderr.on("data", pass(marks?.stderr, onStderr));
-      child.on("error", (error) => finish(this.#error(`Cannot run ${binary}: ${error.message}`), null));
+      child.stdout.on("data", (chunk: Buffer) => {
+        const output = marks ? marks.stdout.push(chunk) : chunk;
+        if (output.length) onStdout(output);
+        marked();
+        if (chunk.length) armProgress();
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        const output = marks ? marks.stderr.push(chunk) : chunk;
+        if (output.length) onStderr(output);
+        marked();
+        if (marks !== null && marks.stdout.status !== null && marks.stdout.status !== 0 && chunk.length > 0) armProgress();
+      });
+      child.on("error", (error) =>
+        finish(
+          this.#error(`Cannot run ${binary}: ${error.message}`, {
+            kind: "spawn",
+            exitCode: null,
+          }),
+          null,
+        ),
+      );
       child.on("close", (code) => ended(code));
       child.on("exit", (code) => {
         if (!killed) return;
@@ -354,6 +491,10 @@ export class CommandLine {
       else child.stdin.end();
     });
   }
+}
+
+function readTimedOutMessage(path: string, bytes: number): string {
+  return `Could not read ${path}: timed out (${bytes} ${bytes === 1 ? "byte" : "bytes"} arrived).`;
 }
 
 export function failure(action: string, result: Omit<RunResult, "stdout"> & { stdout?: string }): string {
