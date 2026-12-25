@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils";
 import { FieldProblem } from "./field-shell.tsx";
 import { INVALID_BORDER } from "./size-field.ts";
 import type { DoctorCheck, DoctorReport } from "../backends/types.ts";
-import type { BackendConfig } from "../core/document.ts";
+import { backendSecretFields, type BackendConfig } from "../core/document.ts";
 import type { Contract } from "../plugin/contract.ts";
 import type { ConfigState, DriverView, FieldView } from "../plugin/configuration.ts";
 import { ago } from "./box-words.ts";
@@ -139,7 +139,9 @@ function HealthCard({ form, check, running, onCheck, id, machines }: { form: Bac
   const showChecks = !running && report !== null && (ofDraft !== null || health.status !== "off");
   const problems = showChecks ? report!.checks.filter((each) => each.status === "fail" || each.status === "warn") : [];
   const rest = showChecks ? report!.checks.filter((each) => each.status !== "fail" && each.status !== "warn") : [];
-  const formProblems = ofDraft?.result && !ofDraft.result.doctor ? ofDraft.result.problems : [];
+  const formIssues = ofDraft?.result && !ofDraft.result.doctor ? ofDraft.result.problems : [];
+  const formProblems = formIssues.filter((problem) => !problem.warning);
+  const formWarnings = formIssues.filter((problem) => problem.warning);
   const fixLine = !ofDraft && !running && health.fix && (health.status === "failing") && !problems.length ? health.fix : null;
   const label = running ? "Checking…" : draft.changes ? "Check with my changes" : report ? "Check again" : "Check";
   return (
@@ -174,6 +176,16 @@ function HealthCard({ form, check, running, onCheck, id, machines }: { form: Bac
           <ul className="list-disc space-y-0.5 pl-5 text-destructive-text">
             {formProblems.map((problem) => (
               <li key={`${problem.path} ${problem.message}`}>{problem.message}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {formWarnings.length && !running ? (
+        <div className="space-y-1 border-t border-border px-4 py-3 text-xs leading-snug">
+          <p className="text-foreground">Warnings:</p>
+          <ul className="list-disc space-y-0.5 pl-5 text-warning-text">
+            {formWarnings.map((problem) => (
+              <li key={`${problem.path} ${problem.message}`} className="break-words">{problem.message}</li>
             ))}
           </ul>
         </div>
@@ -303,8 +315,8 @@ function GuideLine({ driver }: { driver: DriverView }) {
   );
 }
 
-function savedJson(config: BackendConfig): string {
-  const fields = Object.fromEntries(Object.entries(config.fields).map(([key, value]) => [key, isSecretState(value) ? { set: value.set } : value]));
+export function savedJson(config: BackendConfig, secretKeys: ReadonlySet<string>): string {
+  const fields = Object.fromEntries(Object.entries(config.fields).map(([key, value]) => [key, secretKeys.has(key) && isSecretState(value) ? { set: value.set } : value]));
   return JSON.stringify({ ...config, fields }, null, 2);
 }
 
@@ -473,6 +485,7 @@ function BackendEditor({ config }: { config: BackendConfig }) {
   const [copied, setCopied] = useState<string | null>(null);
   const live = state.backends.find((candidate) => candidate.id === config.id);
   const chip = hostChip(config, label, live?.hosts);
+  const storedWarnings = draft.latest.problems.filter((problem) => problem.warning && (problem.path === `backends.${config.id}` || problem.path.startsWith(`backends.${config.id}.`)));
   const machine = isMachineDocker(config);
   const machines = useMachineHosts(machine);
   const key = switchKey.backend(config.id);
@@ -512,8 +525,9 @@ function BackendEditor({ config }: { config: BackendConfig }) {
     return refusedInstant(outcome, instant.note(switchKey.removeBackend(config.id)));
   };
   const copy = () => {
+    const secretKeys = new Set(backendSecretFields(state)[config.id] ?? []);
     void navigator.clipboard
-      ?.writeText(savedJson(config))
+      ?.writeText(savedJson(config, secretKeys))
       .then(() => setCopied(`Copied ${label}'s saved settings as JSON. Secrets are not in it, only whether each is set.`))
       .catch(() => setCopied("The browser did not let BB Box copy."));
   };
@@ -589,6 +603,17 @@ function BackendEditor({ config }: { config: BackendConfig }) {
       <Group title="Health">
         <HealthCard form={form} check={check} running={running} onCheck={runCheck} id={healthId} machines={machine ? machines : null} />
       </Group>
+      {storedWarnings.length ? (
+        <Card className="border-surface-warning-border">
+          <ul className="space-y-1 px-4 py-3 text-xs leading-snug text-warning-text">
+            {storedWarnings.map((warning) => (
+              <li key={`${warning.path} ${warning.message}`} className="break-words">
+                {warning.message}
+              </li>
+            ))}
+          </ul>
+        </Card>
+      ) : null}
       {machine ? <MachineCard config={config} machines={machines} onCheck={runCheck} checking={running} /> : null}
       <InUseCard state={form.state} config={form.config} />
       <BackendOnlyWhenNamed config={form.config} label={label} />

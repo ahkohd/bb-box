@@ -155,3 +155,4 @@ which records still stand as written. The current design as a whole is in
 | [148](148-a-box-whose-record-was-lost-keeps-its-home.md) | A box whose record was lost keeps its home | Accepted; partly supersedes 146 on the release of a box whose record was lost |
 | [149](149-a-fork-may-hold-the-address-its-running-source-moved-from.md) | A fork may hold the address its running source moved from | Accepted; partly supersedes 088 on a source that runs on another address |
 | [150](150-a-standard-image-under-another-name-stays-bb-boxs.md) | A standard image under another name stays BB Box's | Accepted; partly supersedes 146 on what a custom image is; [results](150-results.md) |
+| [151](151-stored-unknown-backend-keys-are-kept-and-warn.md) | Stored unknown backend keys are kept and warn | Accepted; extends 029 |

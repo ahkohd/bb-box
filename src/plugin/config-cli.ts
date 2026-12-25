@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { PluginCliError, cliCommand, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import { GPU_PARTS, type DoctorReport, type GpuPart } from "../backends/types.ts";
-import { withoutSecretVersions, type BackendConfig, type ConfigDocument, type Problem } from "../core/document.ts";
+import { backendSecretFields, withoutSecretVersions, type BackendConfig, type ConfigDocument, type Problem } from "../core/document.ts";
 import { digestOf } from "../core/saves.ts";
 import { PRESETS, type Preset } from "../core/sizes.ts";
 import type { ConfigState, Configuration, DriverView, FieldView } from "./configuration.ts";
@@ -69,7 +69,7 @@ const secretOptions = {
 const fieldOptions = {
   field: { type: "string", repeatable: true, placeholder: "key=value", description: "Set a field, such as host=unix:///var/run/docker.sock. Repeat for each. key= with nothing after it saves an empty value, which for an image or template field turns its kind off here. Not for secrets." },
   "field-file": { type: "string", repeatable: true, placeholder: "key=path", description: "Set a field to a file's text, for a field of several lines, such as known-hosts. Read on the machine BB's server runs on." },
-  unset: { type: "string", repeatable: true, placeholder: "key", description: "Leave a field unset, so it takes its default." },
+  unset: { type: "string", repeatable: true, placeholder: "key", description: "Leave a field unset, so it takes its default. Also removes a stored unknown field of the host." },
   "add-line": { type: "string", repeatable: true, placeholder: "key=line", description: "Add a line to a field of lines, such as machines=\"build-1 192.0.2.21 linux\". A line already there is not added again." },
   "remove-line": { type: "string", repeatable: true, placeholder: "key=text", description: "Remove the lines of a field that are the text or start with it and a space, such as machines=build-1." },
   "secret-file": { type: "string", repeatable: true, placeholder: "field=path", description: "Set a secret field to a whole file's text, such as ssh-private-key=key.pem. Read on the machine BB's server runs on." },
@@ -296,19 +296,22 @@ async function save(configuration: Configuration, request: Save, signal?: AbortS
   const operation = options.check ? null : (options.operation ?? `cli-${randomUUID()}`);
   for (let attempt = 1; attempt <= MOST_TRIES; attempt += 1) {
     const state = await configuration.state();
-    const base = withoutSecretVersions(state.document);
+    const base = withoutSecretVersions(state.document, backendSecretFields(state));
     const earlier = operation ? state.receipts.find((receipt) => receipt.operation === operation) : undefined;
     const built = earlier ? { document: base, changes: [] } : request.build(base, state);
     const tested = request.backend?.(built.document) ?? null;
     if (options.check) {
-      const checked = await configuration.check(built.document, tested ?? undefined, signal);
+      const checked = await configuration.check(built.document, tested ?? undefined, signal, { clearUnknown: built.clearedUnknown });
+      const errors = checked.problems.filter((problem) => !problem.warning);
+      const warnings = checked.problems.filter((problem) => problem.warning);
       const outcome: Outcome = { saved: false, checked: true, revision: state.revision, operation: null, changes: built.changes, problems: unnamedProblems(checked.problems), doctor: tested && checked.doctor ? { backend: tested, report: checked.doctor } : null };
-      const ok = !checked.problems.length && (outcome.doctor?.report.ok ?? true);
+      const ok = !errors.length && (outcome.doctor?.report.ok ?? true);
       if (options.json) return json(outcome, ok ? 0 : 1);
       const lines = [
         `Checked against revision ${state.revision}; nothing was saved.`,
         built.changes.length ? `It would change:\n${changesText(built.changes)}` : "It would change nothing.",
-        checked.problems.length ? `Problems:\n${problemsText(checked.problems)}` : "No problems.",
+        errors.length ? `Problems:\n${problemsText(errors)}` : "No problems.",
+        warnings.length ? `Warnings:\n${problemsText(warnings)}` : "",
         doctorWords(outcome.doctor, state),
       ].filter(Boolean);
       return out(lines.join("\n"), ok ? 0 : 1);
@@ -317,9 +320,9 @@ async function save(configuration: Configuration, request: Save, signal?: AbortS
       const outcome: Outcome = { saved: false, revision: state.revision, operation: null, changes: [], problems: [], doctor: null };
       return options.json ? json(outcome) : out(`Nothing to change: the configuration already has that, at revision ${state.revision}.`);
     }
-    const result = await configuration.apply(built.document, options.revision ?? state.revision, { id: operation!, submission: { command: request.command, request: request.submission } });
+    const result = await configuration.apply(built.document, options.revision ?? state.revision, { id: operation!, submission: { command: request.command, request: request.submission } }, built.clearedUnknown);
     if (result.ok) {
-      const saved = withoutSecretVersions(result.state.document);
+      const saved = withoutSecretVersions(result.state.document, backendSecretFields(result.state));
       const id = request.backend?.(saved) ?? null;
       const on = id !== null && saved.backends.some((backend) => backend.id === id && backend.enabled);
       const doctor = on && !options["no-doctor"] && !result.replayed ? await backendDoctor(configuration, configuration.exported(), id, signal) : null;
@@ -328,12 +331,15 @@ async function save(configuration: Configuration, request: Save, signal?: AbortS
       const exitCode = doctor && !doctor.report.ok ? SAVED_WITH_FAILED_CHECK : 0;
       if (options.json) return json(outcome, exitCode);
       const after = await configuration.state();
+      const errors = result.problems.filter((problem) => !problem.warning);
+      const warnings = result.problems.filter((problem) => problem.warning);
       const lines = result.replayed
         ? [`Operation ${operation} was saved already, at revision ${revision}: nothing more changed.`]
         : [
             `Saved revision ${revision}, operation ${operation}.`,
             changesText(built.changes),
-            result.problems.length ? `Saved with these problems, in backends that are off:\n${problemsText(result.problems)}` : "",
+            errors.length ? `Saved with these problems, in backends that are off:\n${problemsText(errors)}` : "",
+            warnings.length ? `Warnings:\n${problemsText(warnings)}` : "",
             id && !on ? `${id} is off, so it was not checked. bb box backend set ${id} --on turns it on.` : "",
             doctorWords(doctor, after),
             doctor && !doctor.report.ok ? `Its checks failed: fix what they say, then bb box backend set ${id} --check checks again without saving.` : "",
@@ -396,7 +402,7 @@ function driverView(state: ConfigState, type: string): DriverView {
 }
 
 function backendOptions() {
-  return { ...saveOptions, ...fieldOptions, ...secretOptions, ...switchOptions, label: { type: "string", description: "Its name in the settings and in box_list, such as Docker on build-1. Empty gives back the type's name." }, warm: { type: "string", repeatable: true, placeholder: "kind=count", description: "Ready boxes of a kind to keep waiting here, such as linux=1; 0 keeps none." }, projects: { type: "string", placeholder: "names", description: "The BB projects it is kept for, by name or ID, separated by commas. Only their threads see it and get boxes, spares and forks from it, before the shared backends. Empty serves every project, as by default." }, "only-when-named": { type: "boolean", description: "Offer this backend only to acquires that name it. Unnamed acquires, spares, warm boxes and fallbacks skip it." }, "no-only-when-named": { type: "boolean", description: "Let unnamed acquires, spares, warm boxes and fallbacks use this backend again." }, "no-doctor": { type: "boolean", description: "Do not run the backend's checks after saving." } } as const;
+  return { ...saveOptions, ...fieldOptions, unset: { ...fieldOptions.unset, description: "Leave a field unset, so it takes its default. Also removes a stored unknown field of the backend." }, ...secretOptions, ...switchOptions, label: { type: "string", description: "Its name in the settings and in box_list, such as Docker on build-1. Empty gives back the type's name." }, warm: { type: "string", repeatable: true, placeholder: "kind=count", description: "Ready boxes of a kind to keep waiting here, such as linux=1; 0 keeps none." }, projects: { type: "string", placeholder: "names", description: "The BB projects it is kept for, by name or ID, separated by commas. Only their threads see it and get boxes, spares and forks from it, before the shared backends. Empty serves every project, as by default." }, "only-when-named": { type: "boolean", description: "Offer this backend only to acquires that name it. Unnamed acquires, spares, warm boxes and fallbacks skip it." }, "no-only-when-named": { type: "boolean", description: "Let unnamed acquires, spares, warm boxes and fallbacks use this backend again." }, "no-doctor": { type: "boolean", description: "Do not run the backend's checks after saving." } } as const;
 }
 
 function warmOf(value: unknown): [string, number][] {
@@ -460,7 +466,7 @@ export function configCommands(configuration: Configuration, projects: () => Pro
       options: jsonOption,
       async run({ positionals, options }) {
         const state = await configuration.state();
-        const document = withoutSecretVersions(state.document);
+        const document = withoutSecretVersions(state.document, backendSecretFields(state));
         const backend = document.backends.find((candidate) => candidate.id === positionals.backend) ?? null;
         const driver = driverView(state, backend?.type ?? positionals.backend);
         if (options.json) return json({ type: driver.type, backend: backend?.id ?? null, fields: driver.fields.map((field) => ({ ...field, value: backend?.fields[field.key] })), kinds: { offers: driver.offerable, value: backend?.kinds ?? [] }, hostFields: driver.hostFields, hosts: backend?.hosts ?? [] });
@@ -534,7 +540,7 @@ export function configCommands(configuration: Configuration, projects: () => Pro
       run: async ({ positionals, options }, ctx) => {
         if (!options.yes && !options.check) {
           const state = await configuration.state();
-          const backend = findBackend(withoutSecretVersions(state.document), positionals.backend);
+          const backend = findBackend(withoutSecretVersions(state.document, backendSecretFields(state)), positionals.backend);
           const boxes = state.backends.find((candidate) => candidate.id === backend.id)?.boxes ?? 0;
           return {
             exitCode: 1,
@@ -662,7 +668,8 @@ export function configCommands(configuration: Configuration, projects: () => Pro
       summary: "List the general and Monitor options: each one's value now, its default, and what it does.",
       options: jsonOption,
       async run({ options }) {
-        const document = withoutSecretVersions((await configuration.state()).document);
+        const state = await configuration.state();
+        const document = withoutSecretVersions(state.document, backendSecretFields(state));
         const rows = optionsOf(document).map((option) => ({ name: option.name, value: optionCurrent(document, option) ?? null, default: option.default, help: option.help }));
         if (options.json) return json(rows);
         return out(rows.map((row) => `${row.name} = ${row.value === null ? `${JSON.stringify(row.default)} (the default)` : JSON.stringify(row.value)}: ${row.help}`).join("\n"));
@@ -674,7 +681,8 @@ export function configCommands(configuration: Configuration, projects: () => Pro
       options: jsonOption,
       async run({ positionals, options }) {
         const option = optionNamed(positionals.option);
-        const value = optionCurrent(withoutSecretVersions((await configuration.state()).document), option);
+        const state = await configuration.state();
+        const value = optionCurrent(withoutSecretVersions(state.document, backendSecretFields(state)), option);
         if (options.json) return json({ name: option.name, value: value ?? null, default: option.default, help: option.help });
         return out(`${option.name} = ${value === undefined ? `${JSON.stringify(option.default)} (the default)` : JSON.stringify(value)}: ${option.help}`);
       },

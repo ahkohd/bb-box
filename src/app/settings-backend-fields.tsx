@@ -48,6 +48,7 @@ export interface BackendForm {
 function storedProblems(state: ConfigState, id: string): ReadonlyMap<Path, string> {
   const problems = new Map<Path, string>();
   for (const problem of state.problems) {
+    if (problem.warning) continue;
     if (problem.path !== `backends.${id}` && !problem.path.startsWith(`backends.${id}.`)) continue;
     const path = storedProblemPath(state, problem.path);
     if (!problems.has(path)) problems.set(path, problem.message);

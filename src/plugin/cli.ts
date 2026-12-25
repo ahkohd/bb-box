@@ -11,7 +11,7 @@ import { kindsSetWords } from "../core/backend-kinds.ts";
 import { namedOnlyKindLine, onlyWhenNamedWords } from "../core/only-when-named.ts";
 import { BY_COMMAND } from "../core/box-log.ts";
 import type { DoctorReport } from "../backends/types.ts";
-import { withoutSecretVersions, type ImageBake, type Problem } from "../core/document.ts";
+import { backendSecretFields, withoutSecretVersions, type ImageBake, type Problem } from "../core/document.ts";
 import { LIVE_CHECKS_VARIABLE, type ReplyDrops } from "./live-checks.ts";
 import { PRESETS } from "../core/sizes.ts";
 import { SHARED_MACOS_WORDS } from "../core/device-host.ts";
@@ -864,7 +864,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           options: jsonOption,
           async run({ options }) {
             const state = await app.configuration.state();
-            if (options.json) return json(withoutSecretVersions(state.document));
+            if (options.json) return json(withoutSecretVersions(state.document, backendSecretFields(state)));
             return out(configText(state));
           },
         }),
@@ -877,18 +877,21 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const draft = await readConfigFile(positionals.file, ctx);
               const { configuration } = app;
               const result = await configuration.check(draft, undefined, ctx.signal, { read: true });
-              const changes = result.read ? importChangeText(await configuration.state(), result.read, draft, !result.problems.length) : null;
+              const errors = result.problems.filter((problem) => !problem.warning);
+              const warnings = result.problems.filter((problem) => problem.warning);
+              const changes = result.read ? importChangeText(await configuration.state(), result.read, draft, !errors.length) : null;
               const tested: { id: string; report: DoctorReport | null }[] = [];
               for (const id of options.test ? configuration.enabledIn(draft) : []) {
                 tested.push({ id, report: (await configuration.check(draft, id, ctx.signal)).doctor });
               }
               if (options.json) return json({ problems: unnamedProblems(result.problems), changes, doctors: tested });
-              const lines = [result.problems.length ? `Problems:\n${problemsText(result.problems)}` : "No problems."];
+              const lines = [errors.length ? `Problems:\n${problemsText(errors)}` : "No problems."];
+              if (warnings.length) lines.push(`Warnings:\n${problemsText(warnings)}`);
               if (changes) lines.push(changes);
               for (const { id, report } of tested) {
                 lines.push(report ? doctorText({ ok: report.ok, sections: [{ title: id, report }] }) : `${id}: not checked, since its settings have problems.`);
               }
-              const ok = !result.problems.length && tested.every(({ report }) => report?.ok);
+              const ok = !errors.length && tested.every(({ report }) => report?.ok);
               return { exitCode: ok ? 0 : 1, stdout: `${lines.join("\n")}\n` };
             }),
         }),
@@ -902,10 +905,17 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const draft = await readConfigFile(positionals.file, ctx);
               const revision = (draft as { revision?: unknown })?.revision;
               const result = await app.configuration.apply(draft, typeof revision === "number" && !options.replace ? revision : null);
-              if (options.json) return { exitCode: result.ok ? 0 : 1, stdout: `${JSON.stringify(result.ok ? withoutSecretVersions(result.state.document) : result.reason === "problems" ? { ...result, problems: unnamedProblems(result.problems) } : result, null, 2)}\n` };
+              if (options.json) return { exitCode: result.ok ? 0 : 1, stdout: `${JSON.stringify(result.ok ? withoutSecretVersions(result.state.document, backendSecretFields(result.state)) : result.reason === "problems" ? { ...result, problems: unnamedProblems(result.problems) } : result, null, 2)}\n` };
               if (result.ok) {
                 const saved = `Saved revision ${result.state.revision}. bb box config show shows it, and bb box doctor checks the backends.`;
-                return out(result.problems.length ? `${saved}\nSaved with these problems, in backends that are off:\n${problemsText(result.problems)}` : saved);
+                const errors = result.problems.filter((problem) => !problem.warning);
+                const warnings = result.problems.filter((problem) => problem.warning);
+                const parts = [
+                  saved,
+                  ...(errors.length ? [`Saved with these problems, in backends that are off:\n${problemsText(errors)}`] : []),
+                  ...(warnings.length ? [`Warnings:\n${problemsText(warnings)}`] : []),
+                ];
+                return out(parts.join("\n"));
               }
               if (result.reason === "revision") {
                 return {
