@@ -9,6 +9,12 @@ import { lxcfsMountArgs, type LxcfsOnHost } from "./lxcfs.ts";
 const SHM_MIN_MIB = 1024;
 const DOCKER_DATA = "/var/lib/docker";
 
+export const HOME_FOLDER = "/home/box";
+
+export const HOME_LABEL = "bbbox.home";
+export const REBUILD_ATTEMPT_LABEL = "bbbox.rebuild-attempt";
+export const REBUILD_FROM_LABEL = "bbbox.rebuild-from";
+
 export const BOX_START = "/usr/local/sbin/bb-box-start";
 
 export const VOLUME_OF = "bbbox.volume-of";
@@ -40,6 +46,7 @@ export interface BoxContainerSettings {
   readonly name: string;
   readonly image: string;
   readonly dockerVolume: string | null;
+  readonly homeVolume: string | null;
   readonly placement: {
     readonly gpu: string | null;
     readonly card: string | null;
@@ -52,6 +59,7 @@ export interface BoxContainerSettings {
   readonly network: string;
   readonly firstStart: FirstStart;
   readonly fromSnapshot: string | null;
+  readonly rebuild?: { readonly attempt: string; readonly original: string | null };
 }
 
 export function shmSize(memoryMiB: number): string {
@@ -66,6 +74,32 @@ export function hostnameOf(name: string): string {
     .slice(0, 63)
     .replace(/-+$/, "");
   return cleaned || "box";
+}
+
+export function containerName(boxId: string): string {
+  return `bbbox-${boxId.replace(/[^A-Za-z0-9_.-]/g, "-")}`;
+}
+
+const PARKED_SUFFIX = "-rebuilding";
+
+export function parkedName(name: string): string {
+  return `${name}${PARKED_SUFFIX}`;
+}
+
+export function isParkedName(name: string): boolean {
+  return name.endsWith(PARKED_SUFFIX);
+}
+
+export function homeVolumeName(boxId: string): string {
+  return `${containerName(boxId)}-home`;
+}
+
+export function homeVolumeCreateArgs(volume: string, boxId: string, installId: string): readonly string[] {
+  return ["volume", "create", "--label", `${LABELS.install}=${installId}`, "--label", `${LABELS.box}=${boxId}`, "--label", `${HOME_LABEL}=true`, volume];
+}
+
+export function homeVolumesArgs(installId: string): readonly string[] {
+  return ["volume", "ls", "--filter", "dangling=true", "--filter", `label=${LABELS.install}=${installId}`, "--filter", `label=${HOME_LABEL}=true`, "--format", "{{.Name}}"];
 }
 
 export function boxVolumeName(containerName: string): string {
@@ -105,6 +139,10 @@ export function labelsOf(settings?: BoxContainerSettings): Record<string, string
     [LABELS.gpuCard]: placement?.gpu ? placement.card ?? "" : "",
     [LABELS.gpuPart]: placement?.gpu && placement.card ? placement.part : "",
     [LABELS.fromSnapshot]: settings?.fromSnapshot ?? "",
+    ...(settings?.rebuild ? {
+      [REBUILD_ATTEMPT_LABEL]: settings.rebuild.attempt,
+      [REBUILD_FROM_LABEL]: settings.rebuild.original ?? "",
+    } : {}),
     [LABELS.sandboxAppArmor]: settings?.codexSandbox?.apparmor ?? "",
   };
 }
@@ -119,6 +157,7 @@ function dockerArgs(settings: BoxContainerSettings): readonly string[] {
   return [
     ...(settings.privileged ? ["--privileged", ...given("BBBOX_DOCKERD", "1")] : []),
     ...(settings.dockerVolume ? ["--volume", `${settings.dockerVolume}:${DOCKER_DATA}`] : []),
+    ...(settings.homeVolume ? ["--volume", `${settings.homeVolume}:${HOME_FOLDER}`] : []),
   ];
 }
 

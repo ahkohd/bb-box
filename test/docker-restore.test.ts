@@ -327,7 +327,7 @@ test("Docker releases a box that holds no restore note with one volume list, ins
   const calls = fake.calls().slice(before);
   const aboutTheBoxsVolume = calls.filter((args) => args[0] === "volume" && args.some((arg) => arg.includes(box.guest!.ref)));
   const aboutCopies = calls.filter((args) => args.some((arg) => arg.includes(COPY_INTO)));
-  assert.deepEqual(aboutTheBoxsVolume.map((args) => args.slice(0, 2)), [["volume", "ls"], ["volume", "inspect"], ["volume", "rm"]]);
+  assert.deepEqual(aboutTheBoxsVolume.map((args) => args.slice(0, 2)), [["volume", "ls"], ["volume", "inspect"], ["volume", "rm"], ["volume", "inspect"]]);
   assert.deepEqual(aboutCopies, [], "nothing about copies");
 });
 
@@ -477,6 +477,7 @@ test("Docker blanks in a snapshot image every label BB Box gives a box's contain
     name: "bbbox-bx1",
     image: "bbbox/linux:1",
     dockerVolume: null,
+    homeVolume: null,
     placement: { gpu: "nvidia.com/gpu=0", card: "GPU-1", part: "shared", cpus: null },
     lxcfs: null,
     privileged: false,

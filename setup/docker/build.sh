@@ -5,7 +5,7 @@
 # and bbbox/linux-desktop-wayland:1 for linux-desktop-wayland-cpu boxes (048).
 # See README.md.
 #
-# usage: build.sh [--bb-url <url>] [--tag <image>] [--arch x86_64|arm64] [linux|desktop|desktop-wayland]...
+# usage: build.sh [--bb-url <url>] [--tag <image> [--built-as <image>]] [--arch x86_64|arm64] [linux|desktop|desktop-wayland]...
 # --tag names the one image it builds otherwise, as a refresh does (049) to
 # check a build before it takes the image's own name. --arch arm64 builds the
 # arm64 images, bbbox/linux:1-arm64 and bbbox/linux-desktop:1-arm64, for
@@ -19,20 +19,23 @@ here=$(cd "$(dirname "$0")" && pwd)
 version=1
 
 usage() {
-  echo "usage: build.sh [--bb-url <url>] [--tag <image>] [--arch x86_64|arm64] [linux|desktop|desktop-wayland]..." >&2
+  echo "usage: build.sh [--bb-url <url>] [--tag <image> [--built-as <image>]] [--arch x86_64|arm64] [linux|desktop|desktop-wayland]..." >&2
   echo "  --bb-url  BB's server URL, to pre-install BB's host app in the images" >&2
   echo "  --tag     the name of the one image to build, in place of its own" >&2
+  echo "  --built-as  the name that image takes once it is tagged again, if not --tag's" >&2
   echo "  With no image named, builds all three." >&2
   exit 2
 }
 bb_url=
 tag=
+built_as_option=
 arch=x86_64
 targets=()
 while [ $# -gt 0 ]; do
   case $1 in
     --bb-url) [ $# -ge 2 ] || usage; bb_url=$2; shift 2 ;;
     --tag) [ $# -ge 2 ] || usage; tag=$2; shift 2 ;;
+    --built-as) [ $# -ge 2 ] || usage; built_as_option=$2; shift 2 ;;
     --arch) [ $# -ge 2 ] || usage; arch=$2; shift 2 ;;
     linux | desktop | desktop-wayland) targets+=("$1"); shift ;;
     *) usage ;;
@@ -51,6 +54,7 @@ if [ "$arch" = arm64 ]; then
 fi
 [ ${#targets[@]} -gt 0 ] || targets=(linux desktop desktop-wayland)
 [ -z "$tag" ] || [ ${#targets[@]} = 1 ] || { echo "--tag names one image: give one of linux, desktop or desktop-wayland" >&2; exit 2; }
+[ -z "$built_as_option" ] || [ -n "$tag" ] || { echo "--built-as goes with --tag: give both, or neither" >&2; exit 2; }
 
 # The digest of BB's app on the server, which the build fetches. It keys the
 # images' layer with the app, so a build installs the app again only once
@@ -176,6 +180,7 @@ for target in "${targets[@]}"; do
     desktop-wayland) image=bbbox/linux-desktop-wayland:$version ;;
   esac
   image=${tag:-$image}
+  built_as=${built_as_option:-$image}
   # The guest scripts install the tools built for the image's architecture.
   build=(docker build --platform "$platform" --target "$target" --build-arg BB_URL="$bb_url"
     --build-arg BB_APP_SHA256="$app_sha256" --build-arg IMAGE_SOURCES_SHA256="$image_sources_sha256" -t "$image" -f "$here/Dockerfile")
@@ -188,6 +193,6 @@ for target in "${targets[@]}"; do
   record=$(cat "$record_dir/image.json") || { rm -rf "$record_dir"; exit 1; }
   rm -rf "$record_dir"
   [ "${record:0:1}" = "{" ] && [[ $record != *$'\n'* ]] || { echo "$image: /usr/share/bb-box/image.json is not one JSON object" >&2; exit 1; }
-  "${build[@]}" --quiet --label "bbbox.image-record=$record" "$here/.." >/dev/null
+  "${build[@]}" --quiet --label "bbbox.image-record=$record" --label "bbbox.built-as=$built_as" "$here/.." >/dev/null
   echo "built $image"
 done

@@ -22,7 +22,7 @@
 // only this (#320). Every call is logged to log, one JSON array per line.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -349,6 +349,12 @@ function sandboxProbe([, script, marker, profile, mode], options, runMeta = null
 }
 
 function run(rest) {
+  if (rest.at(-1).includes("tar --quoting-style=literal -df -")) {
+    const volume = rest[rest.indexOf("--volume") + 1].split(":")[0];
+    const home = join(root, "volume-homes", volume);
+    mkdirSync(home, { recursive: true });
+    process.exit(spawnSync("sh", ["-c", rest.at(-1).replace("cd /to ", `cd '${home}' `)], { stdio: "inherit" }).status ?? 1);
+  }
   if (rest.at(-1) === "du -sk /from") return console.log(`${host.snapshotVolumeKiB ?? 1024} /from`);
   if (rest.at(-1) === "df -Pk /space") return console.log(`Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/fake 1000000 ${host.snapshotUsedKiB ?? 100000} 900000 10% /space`);
   if (rest.at(-1) === "df -Pk /") {
@@ -463,9 +469,11 @@ function create(rest) {
     else if (["--init", "--privileged"].includes(flag)) options[flag] = true;
     else options[flag] = value();
   }
-  const [image, ...command] = rest.slice(i);
+  const [asked, ...command] = rest.slice(i);
+  const image = imageNamedBy(asked);
   const security = securityOptions(rest.slice(0, i), "create");
   const name = options["--name"];
+  if (host.failCreateMatching && new RegExp(host.failCreateMatching).test(asked)) fail("Error response from daemon: the container could not be created");
   checkCpus(options["--cpuset-cpus"]);
   checkMounts(mounts);
   const images = read("images.json", {});
@@ -482,9 +490,18 @@ function create(rest) {
     fail(`Error response from daemon: Conflict. The container name "/${name}" is already in use by container "${find(name)?.Id ?? "?"}". You have to remove (or rename) that container to be able to reuse that name.`);
   }
   mounts.push(...volumeSpecs.map(volumeMount));
-  mkdirSync(join(dir(name), "home"));
   mkdirSync(join(dir(name), "etc"));
-  if (existsSync(imageHome(image))) cpSync(imageHome(image), join(dir(name), "home"), { recursive: true });
+  const homeVolume = mounts.find((mount) => mount.Type === "volume" && mount.Target === "/home/box");
+  if (homeVolume) {
+    const kept = join(root, "volume-homes", homeVolume.Name);
+    const first = !existsSync(kept);
+    mkdirSync(kept, { recursive: true });
+    if (first && existsSync(imageHome(image))) cpSync(imageHome(image), kept, { recursive: true });
+    symlinkSync(kept, join(dir(name), "home"));
+  } else {
+    mkdirSync(join(dir(name), "home"));
+    if (existsSync(imageHome(image))) cpSync(imageHome(image), join(dir(name), "home"), { recursive: true });
+  }
   if (existsSync(imageIdentityRoot(image))) cpSync(imageIdentityRoot(image), identityRoot(name), { recursive: true });
   if (existsSync(imageVarLib(image))) cpSync(imageVarLib(image), join(dir(name), "var-lib"), { recursive: true });
   if (existsSync(imageUsrShare(image))) cpSync(imageUsrShare(image), join(dir(name), "usr-share"), { recursive: true });
@@ -493,7 +510,7 @@ function create(rest) {
     Created: host.systemTime ?? new Date().toISOString(),
     Name: `/${name}`,
     // The ID of the image it was made from, as docker gives it: a tag moved later names another.
-    Image: read("image-ids.json", {})[image] ?? `sha256:${createHash("sha256").update(image).digest("hex")}`,
+    Image: asked.startsWith("sha256:") ? asked : read("image-ids.json", {})[image] ?? `sha256:${createHash("sha256").update(image).digest("hex")}`,
     State: { Status: "created", ExitCode: 0 },
     Config: { Hostname: options["--hostname"], Image: image, Labels: { ...(images[image] ?? {}), ...labels }, Env: inheritedEnv(read("image-env.json", {})[image] ?? [], env), Cmd: command },
     HostConfig: {
@@ -615,6 +632,12 @@ function container(command, rest) {
       return create(rest);
     case "run":
       return run(rest);
+    case "cp": {
+      const [ref, path] = rest[0].split(":");
+      const found = find(ref) ?? fail(`Error response from daemon: No such container: ${ref}`);
+      if (path !== "/home/box/." || rest[1] !== "-") fail(`fake docker: no cp for ${rest.join(" ")}`, 2);
+      process.exit(spawnSync("tar", ["-C", join(dir(found.Name.slice(1)), "home"), "-cf", "-", "."], { stdio: ["ignore", "inherit", "inherit"] }).status ?? 1);
+    }
     case "ls": {
       const filters = [];
       for (let i = 0; i < rest.length; i++) if (rest[i] === "--filter") filters.push(rest[++i].replace(/^label=/, ""));
@@ -623,6 +646,7 @@ function container(command, rest) {
         if (filters.every((filter) => {
           const [key, ...parts] = filter.split("=");
           if (key === "ancestor") return found.Image === parts.join("=");
+          if (key === "volume") return (found.HostConfig.Mounts ?? []).some((mount) => mount.Name === parts.join("="));
           return labels[key] === parts.join("=");
         })) console.log(found.Id);
       }
@@ -634,6 +658,11 @@ function container(command, rest) {
       const refs = rest.filter((ref, index) => !ref.startsWith("-") && (at === -1 || index !== at + 1));
       const found = refs.map((ref) => [ref, find(ref)]);
       const entries = found.filter(([, entry]) => entry).map(([, entry]) => ({ ...entry, SizeRw: host.snapshotLayerBytes ?? 4096, Mounts: host.snapshotMounts ?? (entry.HostConfig.Mounts ?? []).map((mount) => ({ Type: mount.Type, Name: mount.Name, Destination: mount.Target, RW: !mount.ReadOnly })) }));
+      const failedInspect = join(root, "image-inspect-failed");
+      if (host.failContainerInspectOnceOnImage && entries.some((entry) => entry.Image === host.failContainerInspectOnceOnImage) && !existsSync(failedInspect)) {
+        writeFileSync(failedInspect, "");
+        fail("Error response from daemon: could not inspect the new container");
+      }
       if (format) {
         const lookup = (rootValue, path, optional) => {
           let current = rootValue;
@@ -668,7 +697,7 @@ function container(command, rest) {
       if (host.holdStartUntil && new RegExp(host.holdStartMatching ?? "").test(name)) waitFor(host.holdStartUntil);
       connect(found);
       const identity = bootIdentity(name, found);
-      if (host.failStart || (host.failStartMatching && new RegExp(host.failStartMatching).test(name))) {
+      if (host.failStart || (host.failStartMatching && new RegExp(host.failStartMatching).test(name)) || (host.failStartImage && new RegExp(host.failStartImage).test(found.Image))) {
         writeFileSync(join(dir(name), "logs"), "bb-box-start: something went wrong\n");
         found.State = { Status: "exited", ExitCode: 1 };
       } else if (!identity.ok) {
@@ -778,7 +807,8 @@ function container(command, rest) {
         const match = rest[i] === "--change" && /^ENV ([^=]+)=(.*)$/s.exec(rest[++i]);
         if (match) env.set(match[1], match[2]);
       }
-      cpSync(join(dir(found.Name.slice(1)), "home"), imageHome(tag), { recursive: true });
+      if (lstatSync(join(dir(found.Name.slice(1)), "home")).isSymbolicLink()) mkdirSync(imageHome(tag), { recursive: true });
+      else cpSync(join(dir(found.Name.slice(1)), "home"), imageHome(tag), { recursive: true });
       if (existsSync(join(dir(found.Name.slice(1)), "var-lib"))) cpSync(join(dir(found.Name.slice(1)), "var-lib"), imageVarLib(tag), { recursive: true });
       if (existsSync(join(dir(found.Name.slice(1)), "usr-share"))) cpSync(join(dir(found.Name.slice(1)), "usr-share"), imageUsrShare(tag), { recursive: true });
       const identity = identityRoot(found.Name.slice(1));
@@ -845,6 +875,12 @@ function exec(rest) {
   for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => child.kill(signal));
   child.on("error", (error) => fail(`OCI runtime exec failed: ${error.message}`, 126));
   child.on("exit", (code, signal) => process.exit(code ?? 128 + (constants.signals[signal] ?? 0)));
+}
+
+function imageNamedBy(ref) {
+  const images = read("images.json", {});
+  if (ref in images) return ref;
+  return Object.keys(images).find((tag) => imageIdOf(tag) === ref || `sha256:${createHash("sha256").update(tag).digest("hex")}` === ref) ?? ref;
 }
 
 function imageIdOf(name) {
@@ -973,6 +1009,7 @@ switch (command) {
       for (const [name, volume] of Object.entries(volumes())) {
         const labels = volume.Labels ?? {};
         const matches = filters.every((filter) => {
+          if (filter === "dangling=true") return !inUse(name);
           if (!filter.startsWith("label=")) return true;
           const body = filter.slice("label=".length);
           const [key, ...parts] = body.split("=");
@@ -992,6 +1029,7 @@ switch (command) {
         else if (inUse(name)) errors.push(`Error response from daemon: remove ${name}: volume is in use`);
         else {
           delete known[name];
+          rmSync(join(root, "volume-homes", name), { recursive: true, force: true });
           console.log(name);
         }
       }

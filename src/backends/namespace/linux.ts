@@ -9,18 +9,13 @@ import type { Ssh } from "../../transports/ssh.ts";
 import type { SshAccess } from "../../transports/types.ts";
 import type { AcquireHooks, BackendContext, BoxIdentity, BoxKind, MachineSize, Guest, SnapshotPlan, Snapshotting } from "../types.ts";
 import { dockerOffer } from "../docker/snapshots.ts";
-import { LINUX_IMAGE_TARGETS, type LinuxImageKind, type LinuxImages } from "./linux-images.ts";
+import { LINUX_IMAGE_TARGETS, LOCAL_IMAGES, type LinuxImageKind, type LinuxImages } from "./linux-images.ts";
 import { PRODUCT } from "../../brand.ts";
 
 export const LINUX_KINDS = Object.keys(LINUX_IMAGE_TARGETS) as LinuxImageKind[];
 const LINUX_CORES = [1, 2, 4, 8, 10, 12, 16, 32];
 const LINUX_MEMORY_GB = [2, 4, 8, 16, 32, 56];
 const MIB_PER_GB = 1024;
-const LOCAL_IMAGE: Readonly<Record<LinuxImageKind, string>> = {
-  linux: "bbbox/linux:1",
-  "linux-desktop-cpu": "bbbox/linux-desktop:1",
-  "linux-desktop-wayland-cpu": "bbbox/linux-desktop-wayland:1",
-};
 const PULL_TIMEOUT_MS = 15 * 60_000;
 export const CONTAINER_MEMORY_MARGIN_MIB = 512;
 export const NAMESPACE_KEEP_OFF = "a box's snapshots stay on its Namespace machine and end with it, at the box's release or at the machine's deadline";
@@ -127,7 +122,7 @@ export class NamespaceLinux {
   async boxOn(instance: string, machineMemoryMiB: number, box: BoxIdentity, kind: LinuxImageKind, hooks: AcquireHooks, own: (guest: Guest) => Guest, step: <T>(name: string, run: () => Promise<T>) => Promise<T>, signal: AbortSignal): Promise<Guest> {
     const image = await step("image", () => this.#deps.images.forBox(LINUX_IMAGE_TARGETS[kind], signal, async (words) => hooks.waiting?.(words)));
     await step("pull", async () => {
-      const pulled = await this.#deps.run(instance, (this.#deps.pullScript ?? pullScript)(image.ref, LOCAL_IMAGE[kind]), PULL_TIMEOUT_MS, signal);
+      const pulled = await this.#deps.run(instance, (this.#deps.pullScript ?? pullScript)(image.ref, LOCAL_IMAGES[LINUX_IMAGE_TARGETS[kind]]), PULL_TIMEOUT_MS, signal);
       if (pulled.exitCode !== 0) throw new Error(`Namespace's machine ${instance} could not pull ${image.ref}: ${pulled.stderr.trim().slice(-300) || `exit ${pulled.exitCode}`}`);
     });
     const part = await this.part(instance);

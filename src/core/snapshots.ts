@@ -452,7 +452,7 @@ const RESTORE_STEP_WORDS: Readonly<Record<RestoreStep, string>> = {
 };
 
 const FLUSH_WAIT_MS = 15_000;
-const RELEASE_THIS_GUEST_ONLY: ReleaseHooks = { resetting: async () => {}, timing: () => {}, scope: "this-guest-only" };
+const RELEASE_THIS_GUEST_ONLY: ReleaseHooks = { resetting: async () => {}, timing: () => {}, scope: "this-guest-only", home: "keep" };
 const UNIX_FLUSH = "sync";
 const WINDOWS_FLUSH = "Get-Volume | Where-Object DriveLetter | ForEach-Object { Write-VolumeCache -DriveLetter $_.DriveLetter }";
 

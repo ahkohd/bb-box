@@ -11,6 +11,7 @@ A box belongs to a thread. It stays until you release it, or until its thread is
 - [Resizing a box](resizing.md): give a box more or fewer cores, more or less memory, or a larger disk
 - [GPU boxes](gpu-boxes.md): give a Linux box an NVIDIA card, shared or whole, for compute, training and desktops drawn on the GPU
 - [Snapshots](snapshots.md): save a box's state, restore it with an undo, fork it into a new box, and keep it past the box's release
+- [A Docker box's home in a volume](home-volume.md): keep a Docker box's home when its container is made again on a new image, and back it up
 - [Desktops](desktops.md): watch a desktop, take control, copy and paste, hand back, and show it as video
 - [Device boxes](devices.md): iPhones and iPads in the iOS Simulator, and Android phones and tablets in the emulator, to test apps on
 - [Recordings](recording.md): clips of an agent's work on a desktop, with each step and its result captioned

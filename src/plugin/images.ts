@@ -302,7 +302,7 @@ export class ImageJobs {
         problems.push(`${backend.label} did not list its images: ${why}`);
         return { builds: [] as ImageBuild[] };
       });
-      for (const build of builds) if (build.current && build.image === "standard" && (osOf(build.kind) !== "windows" || backend.images.windows)) found.push({ backend, build });
+      for (const build of builds) if (build.current && build.image === "standard" && !build.builtElsewhere && (osOf(build.kind) !== "windows" || backend.images.windows)) found.push({ backend, build });
     }
     this.#unlistable = problems;
     return found;

@@ -6,7 +6,7 @@ import type { z } from "zod";
 import type { VolumeLeftByACopy } from "./restore-copies.ts";
 import { DockerCli, LABELS, snapshotImagesSchema, snapshotVolumesSchema, snapshotStoreSchema } from "./cli.ts";
 import { isTimeoutAbort, unrefSchedule } from "./codex-sandbox.ts";
-import { commitChanges, FORK_HOLD_MISSING, holdsForks, keepTagsToRemove, keptTag, keptTagsOf, keptUntilWith, KILL_ABOUT_MS, type KeepChange, layerRefusal, mountRefusal, pauseEstimate, pausedTooLong, restoreAboutMs, retainedOnEngine, sizeFromLabels, sizeTakenAt, snapshotImage, snapshotLabels, snapshotVolume, SNAPSHOT_BOX_NAME, SNAPSHOT_INSTALL, SNAPSHOT_THREAD, takePause, type ImageStore, type RetainedOnEngine } from "./snapshots.ts";
+import { commitChanges, FORK_HOLD_MISSING, hasHomeVolume, holdsForks, HOME_VOLUME_REFUSAL, keepTagsToRemove, keptTag, keptTagsOf, keptUntilWith, KILL_ABOUT_MS, type KeepChange, layerRefusal, mountRefusal, pauseEstimate, pausedTooLong, restoreAboutMs, retainedOnEngine, sizeFromLabels, sizeTakenAt, snapshotImage, snapshotLabels, snapshotVolume, SNAPSHOT_BOX_NAME, SNAPSHOT_INSTALL, SNAPSHOT_THREAD, takePause, type ImageStore, type RetainedOnEngine } from "./snapshots.ts";
 
 interface TakeState {
   readonly id: string;
@@ -217,7 +217,7 @@ export class DockerSnapshotEngine {
     if (!Number.isFinite(volumeBytes + container.SizeRw)) throw new Error("Docker's disk usage could not be read. Check the Docker host's disk and try again.");
     const { store, storage } = await this.#space(container.Image, signal, budget);
     const estimate = pauseEstimate({ layerBytes: container.SizeRw, volumeBytes, store });
-    return { container, volume, volumeBytes, store, estimate, storage, refusal: refusal ?? layerRefusal(image.RootFS.Layers.length) };
+    return { container, volume, volumeBytes, store, estimate, storage, home: hasHomeVolume(mounts), refusal: refusal ?? layerRefusal(image.RootFS.Layers.length) };
   }
 
   async #space(helperImage: string, signal?: AbortSignal, budget?: SnapshotDoctorBudget): Promise<{ readonly store: ImageStore; readonly storage: MeasuredStorage }> {
@@ -269,7 +269,8 @@ export class DockerSnapshotEngine {
     if (target && (await this.#boxIsGone(guest, signal))) return this.#planWithoutBox(guest, target, signal);
     const facts = await this.#facts(guest, signal);
     const restoring = target ? await this.restorable(target, signal).catch((error: unknown) => error instanceof SnapshotFailed ? error.message : Promise.reject(error)) : null;
-    const restoreWhy = typeof restoring === "string" ? restoring : null;
+    const forkWhy = typeof restoring === "string" ? restoring : null;
+    const restoreWhy = facts.home ? HOME_VOLUME_REFUSAL : forkWhy;
     const restorable = typeof restoring === "string" ? null : restoring;
     return {
       storage: facts.storage,
@@ -286,7 +287,7 @@ export class DockerSnapshotEngine {
         copyAboutMs: null,
       },
       keep: keepPlan(this.#keepOffBecause, restorable ? await this.#retainedIfKept(restorable, signal) : null),
-      fork: forkPlan(restoreWhy ?? (restorable && !restorable.holdsForks ? FORK_HOLD_MISSING : null), restorable?.volumeBytes ?? facts.volumeBytes, restorable?.size ?? guest.size),
+      fork: forkPlan(forkWhy ?? (restorable && !restorable.holdsForks ? FORK_HOLD_MISSING : null), restorable?.volumeBytes ?? facts.volumeBytes, restorable?.size ?? guest.size),
       locked: null,
       busy: facts.container.State.Paused ? "The box is paused. Unpause it, or wait for its snapshot to finish, then try again." : null,
     };

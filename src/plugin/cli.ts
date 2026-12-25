@@ -38,6 +38,8 @@ const threadOption = {
   thread: { type: "string", description: "The thread whose boxes to use. Defaults to the thread this runs in." },
 } as const;
 const jsonOption = { json: { type: "boolean", description: "Print JSON." } } as const;
+const deleteHomeOption = { "delete-home": { type: "boolean", description: "Delete the machine's home volume too, where its backend keeps one. Without it, the volume is kept." } } as const;
+const forceRebuildOption = { force: { type: "boolean", description: "Rebuild it even while threads are working on it, which ends their work." } } as const;
 const deleteKeptOption = { "delete-kept": { type: "boolean", description: "Delete the snapshots of it you kept too, instead of copying them first so they outlive it." } } as const;
 /** A preset and any parts of a custom size (028). bb-box refuses a size above the kind's largest. */
 /** A resize's size (061): parts left out stay as the box has them. */
@@ -129,6 +131,17 @@ async function guard(action: string, task: () => Promise<PluginCliResult>): Prom
     if (error instanceof PluginCliError) throw error;
     const code = error instanceof BoxError ? error.code : "failed";
     return { exitCode: 1, stderr: `${describeError(error, action)} (${code})\n` };
+  }
+}
+
+async function guardJson(action: string, asJson: boolean, task: () => Promise<PluginCliResult>): Promise<PluginCliResult> {
+  if (!asJson) return guard(action, task);
+  try {
+    return await task();
+  } catch (error) {
+    if (error instanceof PluginCliError) throw error;
+    const code = error instanceof BoxError ? error.code : "failed";
+    return { exitCode: 1, stdout: `${JSON.stringify({ ok: false, code, error: describeError(error, action) })}\n` };
   }
 }
 
@@ -248,6 +261,15 @@ function resizeGpuOption(app: BbBox) {
 
 export function registerCli(bb: BbPluginApi, app: BbBox): void {
   const { boxes } = app;
+  const rebuildBox = (owner: string, ref: string, options: { readonly force?: boolean; readonly json?: boolean }, signal: AbortSignal | undefined) =>
+    guardJson("Rebuilding the box", options.json === true, async () => {
+      const box = await boxes.get(owner, ref);
+      if (options.force) await app.threadsOn(box);
+      else await app.checkInUse(box, "Rebuilding");
+      const done = await boxes.rebuild(owner, ref, BY_COMMAND, signal);
+      if (options.json) return json({ ok: true, box: { id: done.box.id, name: done.box.name, state: done.box.state }, image: { from: done.from, to: done.to }, home: done.home, started: done.started });
+      return out(`Rebuilt box ${done.box.name} on image ${done.to}${done.from === done.to ? " (it was already on it)" : ""}. ${done.home ? "Its home volume is mounted." : "It has no home volume."}${done.started ? " It was started and stopped again to write its identity marker." : ""}`);
+    });
   bb.cli.register(
     unquotedCli({
       name: "box",
@@ -393,6 +415,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             "Its commands:",
             "  bb box machines add <kind>        Add a machine of your own, of the kind",
             "  bb box machines resize <machine>  Resize one of your machines",
+            "  bb box machines rebuild <machine>  Make a machine's container again on its current image",
             "  bb box machines remove <machine>  Remove one of your machines and delete its disk",
             "Run one with --help for its options.",
           ].join("\n"),
@@ -426,19 +449,36 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           run: ({ positionals, options }) =>
             guard("Resizing the machine", async () => out(await resizeWords(app, await resizeBox(app, OPERATOR, positionals.machine, options), options.check === true))),
         }),
-        "machines remove": cliCommand({
-          summary: "Remove one of your machines: its box is released and its disk deleted. A machine a thread is working on is refused unless --force. Snapshots you kept are copied first, so they outlive it, unless --delete-kept.",
+        "machines rebuild": cliCommand({
+          summary: "Make one of your machines again from its kind's current image, keeping its home volume, Docker data and BB machine. What it holds outside those is lost. It is refused, whatever the settings, for a machine that keeps its home in its container, as the rebuild would delete it. It stops the machine, makes its container again and starts it, and never asks anything.",
           positionals: [{ name: "machine", description: "The machine's name or ID, from bb box machines.", required: true }],
-          options: { force: { type: "boolean", description: "Remove it even while threads are working on it, which ends their work." }, ...deleteKeptOption },
+          options: { ...forceRebuildOption, ...jsonOption },
+          run: ({ positionals, options }, ctx) => rebuildBox(OPERATOR, positionals.machine, options, ctx.signal),
+        }),
+        "machines remove": cliCommand({
+          summary: "Remove one of your machines: its box is released and its disk deleted. Its home volume is kept unless --delete-home. A machine a thread is working on is refused unless --force. Snapshots you kept are copied first, so they outlive it, unless --delete-kept.",
+          positionals: [{ name: "machine", description: "The machine's name or ID, from bb box machines.", required: true }],
+          options: { force: { type: "boolean", description: "Remove it even while threads are working on it, which ends their work." }, ...deleteKeptOption, ...deleteHomeOption, ...jsonOption },
           run: ({ positionals, options }) =>
-            guard("Removing the machine", async () => {
+            guardJson("Removing the machine", options.json === true, async () => {
               const box = await boxes.get(OPERATOR, positionals.machine);
               const idle = options.force ? await app.threadsOn(box) : await app.checkInUse(box, "Releasing");
               if (options["delete-kept"]) await app.snapshots.unkeepForRelease(box, BY_COMMAND);
-              const left = await boxes.release(OPERATOR, box.id, "removed with bb box machines remove", BY_COMMAND);
-              if (left) return { exitCode: 1, stderr: `Machine ${left.name} is still being removed: ${(left.error ?? "the backend has not finished").replace(/\.$/, "")}. The sweep keeps trying.\n` };
+              const home = options["delete-home"] ? "deleted" : "kept";
+              const left = await boxes.release(OPERATOR, box.id, "removed with bb box machines remove", BY_COMMAND, { deleteHome: options["delete-home"] === true });
+              if (left) {
+                const why = `Machine ${left.name} is still being removed: ${(left.error ?? "the backend has not finished").replace(/\.$/, "")}. The sweep keeps trying.`;
+                return options.json ? { exitCode: 1, stdout: `${JSON.stringify({ ok: false, code: "release_pending", error: why })}\n` } : { exitCode: 1, stderr: `${why}\n` };
+              }
+              if (options.json) return json({ ok: true, machine: { id: box.id, name: box.name }, home });
               return out(`Removed machine ${box.name}.${idleWords(idle, false)}`);
             }),
+        }),
+        rebuild: cliCommand({
+          summary: "Make a thread's box again from its kind's current image, keeping its home volume, Docker data and BB machine. What it holds outside those is lost. It is refused, whatever the settings, for a box that keeps its home in its container, as the rebuild would delete it. It never asks anything.",
+          positionals: boxPositional,
+          options: { ...threadOption, ...forceRebuildOption, ...jsonOption },
+          run: ({ positionals, options }, ctx) => rebuildBox(threadOf(options.thread, ctx), positionals.box, options, ctx.signal),
         }),
         thread: cliCommand({
           summary: "Start a child thread of a thread on one of its boxes, as a BB machine, with the thread's project.",

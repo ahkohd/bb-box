@@ -100,6 +100,7 @@ test("parses the fields, with the setup guide's defaults", () => {
     // Docker in boxes is on unless set (041).
     docker: true,
     codexSandbox: null,
+    homeVolume: false,
     network: "bbbox",
     boxes: 10,
     gpus: false,
@@ -300,6 +301,8 @@ test("reads the daemon's facts and its containers", () => {
     lxcfs: true,
     addresses: { bbbox: "172.30.0.2" },
     imageId: "sha256:1111",
+    homeVolume: null,
+    dockerDataVolume: null,
   });
   assert.deepEqual(parseContainers(""), []);
 });
@@ -310,12 +313,12 @@ test("acquires a box as a container labelled from its first write, claimed befor
   const name = containerName(box.boxId);
   const seen = hooks(() => seen.events.push(fake.containers().includes(name) ? "made" : "not made"));
   const guest = await backend.acquire(box, null, seen.hooks, signal());
+  const container = fake.inspect(name);
   assert.deepEqual(seen.events, ["claim", "not made", "starting", "claim", "made"]);
   assert.deepEqual(seen.claimed[0], { ref: name, host: "fake-docker", address: null, size: null, data: { box: box.boxId } });
-  assert.deepEqual(guest, { ref: name, host: "fake-docker", address: null, size: SMALL, data: { box: box.boxId } });
+  assert.deepEqual(guest, { ref: name, host: "fake-docker", address: null, size: SMALL, data: { box: box.boxId, containerId: container.Id } });
   assert.deepEqual(Object.keys(seen.timings), ["place", "network", "create", "start", "ready"]);
 
-  const container = fake.inspect(name);
   const imageLabels = new Set(["bbbox.image-version", "bbbox.fork-hold", "bbbox.image-record"]);
   const setByBbBox = Object.fromEntries(Object.entries(container.Config.Labels).filter(([key]) => !imageLabels.has(key)));
   assert.deepEqual(setByBbBox, {
@@ -530,6 +533,7 @@ function containerSettings(box: ReturnType<typeof identity>, over: Partial<BoxCo
     name: containerName(box.boxId),
     image: "bbbox/linux:1",
     dockerVolume: `${containerName(box.boxId)}-docker`,
+    homeVolume: null,
     placement: { gpu: null, card: null, part: "none", cpus: [0, 1] },
     lxcfs: null,
     privileged: true,
@@ -1052,7 +1056,7 @@ test("image operations on Docker: an image box, its commit as an image with its 
   const lines: string[] = [];
   const built = await images.build!(linux, "/plugin/setup", { bbUrl: "https://bb.example.com", log: (line) => lines.push(line), signal: signal() });
   assert.match(built.ref, /^bbbox\/linux:refresh-[0-9a-z]+$/);
-  assert.deepEqual(scripts[0]!.args, ["--bb-url", "https://bb.example.com", "--tag", built.ref, "linux"]);
+  assert.deepEqual(scripts[0]!.args, ["--bb-url", "https://bb.example.com", "--tag", built.ref, "--built-as", "bbbox/linux:1", "linux"]);
   assert.deepEqual([built.build, built.current, lines], ["build.20261003-021500-3f9c", false, ["built docker/build.sh"]]);
   const replaced = await images.replace(built, linux, signal());
   assert.deepEqual([replaced.ref, replaced.current, replaced.build], ["bbbox/linux:1", true, "build.20261003-021500-3f9c"]);

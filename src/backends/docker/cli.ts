@@ -7,6 +7,7 @@ import { z } from "zod";
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
+import { PassThrough, type Readable, type Writable } from "node:stream";
 import { startChild } from "../../transports/forker.ts";
 import { Capture } from "../../transports/process.ts";
 import { abortable } from "../../core/abortable.ts";
@@ -62,6 +63,7 @@ export const LABELS = {
   imageRecord: "bbbox.image-record",
   /** On an image setup/docker/build.sh made: the digest of BB's app in it, or empty for none. */
   bbApp: "bbbox.bb-app",
+  builtAs: "bbbox.built-as",
   /** On a desktop image whose start points Xorg at the GPU placed, so a GPU desktop may be privileged (#283). */
   gpuBusId: "bbbox.gpu-bus-id",
   /** On a container bb-box builds or tries an image in (049): the install's ID, so no sweep takes it. */
@@ -124,6 +126,8 @@ export interface ContainerInfo {
   readonly addresses: Readonly<Record<string, string>>;
   /** The ID of the image it was made from, which a tag moved to a new build no longer names. */
   readonly imageId: string;
+  readonly homeVolume: string | null;
+  readonly dockerDataVolume: string | null;
 }
 
 const MiB = 1024 * 1024;
@@ -132,7 +136,7 @@ const SECURITY_OPTIONS_OMITTED = null;
 
 const CONTAINER_METADATA_WITHOUT_SECURITY_OPTIONS_FORMAT = [
   '{"Id":{{json .Id}},"Created":{{json .Created}},"Name":{{json .Name}},"Image":{{json .Image}},',
-  '"Config":{"Labels":{{json .Config.Labels}}},"State":{{json .State}},',
+  '"Config":{"Labels":{{json .Config.Labels}}},"State":{{json .State}},"Mounts":{{json .Mounts}},',
   '"NetworkSettings":{{json .NetworkSettings}},"HostConfig":{',
   '"Privileged":{{json .HostConfig.Privileged}},"NanoCpus":{{json .HostConfig.NanoCpus}},',
   '"Memory":{{json .HostConfig.Memory}},"CpusetCpus":{{json .HostConfig.CpusetCpus}},',
@@ -208,6 +212,11 @@ export function parseInfo(text: string): DockerInfo {
   };
 }
 
+function volumeAt(mounts: unknown, destination: string): string | null {
+  const found = (Array.isArray(mounts) ? mounts : []).map(record).find((mount) => mount.Type === "volume" && mount.Destination === destination);
+  return typeof found?.Name === "string" && found.Name ? found.Name : null;
+}
+
 export function parseContainers(text: string): ContainerInfo[] {
   const list: unknown = text.trim() ? JSON.parse(text) : [];
   return (Array.isArray(list) ? list : []).map((entry) => {
@@ -239,6 +248,8 @@ export function parseContainers(text: string): ContainerInfo[] {
       lxcfs: mountsLxcfs((Array.isArray(host.Mounts) ? host.Mounts : []).map((mount) => String(record(mount).Target ?? ""))),
       addresses,
       imageId: typeof container.Image === "string" ? container.Image : "",
+      homeVolume: volumeAt(container.Mounts, "/home/box"),
+      dockerDataVolume: volumeAt(container.Mounts, "/var/lib/docker"),
     };
   });
 }
@@ -355,7 +366,7 @@ export class DockerCli {
     return this.#spawn(args, options);
   }
 
-  #spawn(args: readonly string[], options: RunOptions): Promise<DockerResult> {
+  #spawn(args: readonly string[], options: RunOptions & { readonly stdinFrom?: Readable; readonly stdoutTo?: Writable }): Promise<DockerResult> {
     const [binary, ...rest] = this.argv(args);
     const stdout = new Capture(options.maxStdoutBytes ?? 8 * MiB);
     const stderr = new Capture(64 * 1024);
@@ -373,7 +384,8 @@ export class DockerCli {
         clearTimeout(timer);
         options.signal?.removeEventListener("abort", kill);
       };
-      child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+      if (options.stdoutTo) child.stdout.pipe(options.stdoutTo, { end: false });
+      else child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
       child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
       child.stdin.on("error", () => {
         // The CLI may exit before it reads all of stdin.
@@ -387,8 +399,29 @@ export class DockerCli {
         if (options.signal?.aborted && !timedOut) return reject(options.signal.reason);
         resolve({ exitCode: code, stdout: stdout.text(), stdoutTruncated: stdout.truncated, stderr: stderr.text(), timedOut });
       });
-      child.stdin.end(options.stdin ?? "");
+      if (options.stdinFrom) options.stdinFrom.pipe(child.stdin);
+      else child.stdin.end(options.stdin ?? "");
     });
+  }
+
+  async pipe(from: readonly string[], to: readonly string[], options: Pick<RunOptions, "timeoutMs" | "signal"> = {}): Promise<{ readonly from: DockerResult; readonly to: DockerResult }> {
+    await this.prepare(options.signal);
+    options.signal?.throwIfAborted();
+    const ends = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, ends.signal]) : ends.signal;
+    const between = new PassThrough();
+    const reader = this.#spawn(to, { ...options, signal, stdinFrom: between });
+    const writer = this.#spawn(from, { ...options, signal, stdoutTo: between });
+    const sent = writer.finally(() => between.end());
+    const read = reader.finally(() => between.destroy());
+    try {
+      const [fromResult, toResult] = await Promise.all([sent, read]);
+      return { from: fromResult, to: toResult };
+    } catch (error) {
+      ends.abort(error);
+      await Promise.allSettled([sent, read]);
+      throw error;
+    }
   }
 
   /** Runs `docker <args>` and returns its output, or throws a DockerError that says what failed. */

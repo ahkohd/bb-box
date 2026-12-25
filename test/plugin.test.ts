@@ -10076,3 +10076,82 @@ test("bb box doctor has a section naming a box whose Claude Code, Codex or Pi ar
   );
   assert.match(checks[0]!.detail, /has root-owned copies of Codex, as BB Box read it just now, so BB's updates of it fail there\.$/);
 });
+
+async function startWithHomeVolume(t: TestContext, fields: Record<string, PluginSettingValue> = { "home-volume": true }) {
+  const docker = fakeDockerHost();
+  const { harness, app, tool } = await start({ "fake-enabled": false }, {
+    drivers: [{ ...dockerDriver, create: (config, context) => new DockerBackend(config, context, { binary: docker.binary, readyTimeoutMs: 2_000 }) }],
+  });
+  t.after(() => harness.lifecycle.dispose());
+  const before = app.configuration.exported();
+  const applied = await app.configuration.apply({ ...before, backends: [{ id: "docker", type: "docker", enabled: true, fields }] }, before.revision);
+  assert.ok(applied.ok, JSON.stringify(applied));
+  const added = await harness.behavior.runCli(["machines", "add", "linux", "--name", "worker", "--no-wait", "--on", "docker"]);
+  assert.equal(added.exitCode, 0, added.stderr);
+  const machine = (await app.boxes.list(OPERATOR)).find((box) => box.name === "worker")!;
+  const ready = await app.boxes.settled(machine);
+  assert.equal(ready?.state, "ready", ready?.error ?? "");
+  return { docker, harness, app, tool, machine: ready! };
+}
+
+const homeVolumesOf = (root: string) => Object.keys(JSON.parse(readFileSync(join(root, "volumes.json"), "utf8")) as Record<string, unknown>).filter((name) => name.endsWith("-home"));
+
+test("bb box machines rebuild --json names the machine, the old and new image IDs and whether a home volume is mounted", async (t) => {
+  const { docker, harness, machine } = await startWithHomeVolume(t);
+  const before = docker.inspect(machine.guest!.ref).Image;
+  writeFileSync(join(docker.root, "image-ids.json"), JSON.stringify({ "bbbox/linux:1": "sha256:rebuilt" }));
+  const rebuilt = await harness.behavior.runCli(["machines", "rebuild", "worker", "--json"]);
+  assert.equal(rebuilt.exitCode, 0, rebuilt.stderr);
+  assert.deepEqual(JSON.parse(rebuilt.stdout ?? ""), { ok: true, box: { id: machine.id, name: "worker", state: "ready" }, image: { from: before, to: "sha256:rebuilt" }, home: true, started: false });
+});
+
+test("bb box machines rebuild exits 1 with a stable code for each refusal, as JSON or as text", async (t) => {
+  const { docker, harness } = await startWithHomeVolume(t, {});
+  const plain = await harness.behavior.runCli(["machines", "rebuild", "worker"]);
+  assert.equal(plain.exitCode, 1);
+  assert.match(plain.stderr ?? "", /\(home_in_container\)\n$/);
+  const json = await harness.behavior.runCli(["machines", "rebuild", "worker", "--json"]);
+  assert.equal(json.exitCode, 1);
+  assert.equal(JSON.parse(json.stdout ?? "").code, "home_in_container");
+  assert.equal(JSON.parse(json.stdout ?? "").ok, false);
+  const unknown = await harness.behavior.runCli(["machines", "rebuild", "absent", "--json"]);
+  assert.equal(unknown.exitCode, 1);
+  assert.equal(JSON.parse(unknown.stdout ?? "").code, "not_found");
+  assert.deepEqual(homeVolumesOf(docker.root), []);
+});
+
+test("bb box machines rebuild is refused with in_use while a thread works on the machine, and --force goes past that check", async (t) => {
+  const { harness, app, world } = await start({ "fake-enabled": true });
+  t.after(() => harness.lifecycle.dispose());
+  const box = await addMachine(harness, app, { kind: "linux", name: "busy" });
+  world.onHost.set(box.enrol.hostId!, [{ id: "thr_worker", title: "Build", status: "active", hasPendingInteraction: false, archivedAt: null, deletedAt: null }]);
+  const refused = await harness.behavior.runCli(["machines", "rebuild", "busy", "--json"]);
+  assert.equal(refused.exitCode, 1);
+  assert.equal(JSON.parse(refused.stdout ?? "").code, "in_use");
+  assert.match(JSON.parse(refused.stdout ?? "").error, /^Rebuilding box busy would end the work of thread "Build" \(thr_worker\)/);
+  const text = await harness.behavior.runCli(["machines", "rebuild", "busy"]);
+  assert.equal(text.exitCode, 1);
+  assert.match(text.stderr ?? "", /\(in_use\)\n$/);
+  const forced = await harness.behavior.runCli(["machines", "rebuild", "busy", "--force", "--json"]);
+  assert.equal(JSON.parse(forced.stdout ?? "").code, "unsupported");
+});
+
+test("bb box machines remove keeps a machine's home volume unless --delete-home, and says which in JSON", async (t) => {
+  const { docker, harness, app } = await startWithHomeVolume(t);
+  const kept = await harness.behavior.runCli(["machines", "remove", "worker", "--json"]);
+  assert.equal(kept.exitCode, 0, kept.stderr);
+  assert.equal(JSON.parse(kept.stdout ?? "").home, "kept");
+  assert.equal(homeVolumesOf(docker.root).length, 1);
+  assert.deepEqual(await app.boxes.list(OPERATOR), []);
+
+  const second = await harness.behavior.runCli(["machines", "add", "linux", "--name", "worker2", "--no-wait", "--on", "docker"]);
+  assert.equal(second.exitCode, 0, second.stderr);
+  await app.boxes.settled((await app.boxes.list(OPERATOR))[0]!);
+  const deleted = await harness.behavior.runCli(["machines", "remove", "worker2", "--delete-home", "--json"]);
+  assert.equal(deleted.exitCode, 0, deleted.stderr);
+  assert.deepEqual(JSON.parse(deleted.stdout ?? "").home, "deleted");
+  assert.equal(homeVolumesOf(docker.root).length, 1, "only the first machine's volume is left");
+  const refused = await harness.behavior.runCli(["machines", "remove", "absent", "--json"]);
+  assert.equal(refused.exitCode, 1);
+  assert.equal(JSON.parse(refused.stdout ?? "").code, "not_found");
+});

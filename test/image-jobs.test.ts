@@ -128,6 +128,12 @@ test("an image is due when its guest program or prepare script is not the one th
   assert.deepEqual(failed.job.unlistable(), ["docker did not list its images: docker on the machine did not answer"]);
 });
 
+test("a configured image built elsewhere is never a standard image the nightly run refreshes", async () => {
+  const docker = backend("docker", [build("example.com/worker:1", "linux", record(400), { builtElsewhere: true }), build("bbbox/linux:1", "linux", record(400))]);
+  const { job } = jobs([docker.backend]);
+  assert.deepEqual((await job.list()).map((view) => view.name), ["docker/bbbox/linux:1"]);
+});
+
 test("the standard images say which versions of the followed tools they carry, counted by version, newest first", async () => {
   const lxc = backend("proxmox-lxc", [
     build("9100", "linux", record(1, { tools: { node: "24.21.0", codex: "0.173.0", "claude-code": "2.1.334" } })),

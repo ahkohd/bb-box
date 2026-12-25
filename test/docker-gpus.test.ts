@@ -86,7 +86,7 @@ test("071 unit 11: a shared server gets one card as a CDI device, labelled with 
   assert.ok(!env(fake, guest.ref).includes("BBBOX_GPU=1"), "BBBOX_GPU is a desktop's display switch");
   assert.equal(environmentFile(fake, guest.ref), `CUDA_VISIBLE_DEVICES="GPU-${CARD_A}"\nNVIDIA_VISIBLE_DEVICES="GPU-${CARD_A}"\n`);
   assert.deepEqual(guest.claim, { card: CARD_A, part: "shared", generation: 1, answer: "granted" });
-  assert.deepEqual(guest.data, { box: guest.data?.box, gpu: DEVICE_A, card: CARD_A, part: "shared" });
+  assert.deepEqual(guest.data, { box: guest.data?.box, containerId: made.Id, gpu: DEVICE_A, card: CARD_A, part: "shared" });
   assert.equal(fact(guest, "GPU"), "card 0, shared, NVIDIA GeForce RTX 5090, 32 GiB");
   assert.equal(fact(guest, "GPU check"), `Run nvidia-smi -i GPU-${CARD_A} to see it; every card on the host is listed`);
   assert.equal(fact(guest, "Cards"), SERVER_REACH);
@@ -953,6 +953,37 @@ test("071 unit 11: the card check names a CUDA that picks no card or another, an
   assert.equal(wrongCard(bare, CARD_A), true, "cuInit 100 alone, with no CUDA card line, is no device too");
   const library = judgeDockerCardCheck(`${smi}\ncuinit OSError: libcuda.so.1: cannot open shared object file\n${done}`, CARD_A);
   assert.equal(wrongCard(library, CARD_A), false, "a library that does not load keeps the box, with words");
+});
+
+test("a rebuilt GPU box's start points CUDA at its card in the new container's /etc/environment", async () => {
+  const { fake, backend } = setup({ "home-volume": true });
+  const box = identity("linux", "shared");
+  const guest = await backend.acquire(box, null, hooks(), signal());
+  await backend.stop(guest, signal());
+  const rebuilt = await backend.rebuild(guest, box, signal());
+  await backend.start(rebuilt.guest, signal());
+  await backend.endRebuild(rebuilt.guest, box, "keep", signal());
+  assert.equal(environmentFile(fake, guest.ref), `CUDA_VISIBLE_DEVICES="GPU-${CARD_A}"\nNVIDIA_VISIBLE_DEVICES="GPU-${CARD_A}"\n`);
+});
+
+test("a start of a GPU box that was never rebuilt leaves /etc/environment as the person set it", async () => {
+  const { fake, backend } = setup({});
+  const guest = await backend.acquire(identity("linux", "shared"), null, hooks(), signal());
+  await backend.stop(guest, signal());
+  const setByHand = 'CUDA_VISIBLE_DEVICES=""\n';
+  writeFileSync(join(fake.root, "containers", guest.ref, "etc", "environment"), setByHand);
+  await backend.start(guest, signal());
+  assert.equal(environmentFile(fake, guest.ref), setByHand);
+});
+
+test("a GPU desktop with Docker data can be rebuilt right after BB Box restarts, before anything read its image", async () => {
+  const { fake, backend } = setup({ "home-volume": true });
+  const box = identity("linux-desktop", "shared");
+  const guest = await backend.acquire(box, null, hooks(), signal());
+  assert.ok(fake.inspect(guest.ref).HostConfig.Mounts?.some((mount) => mount.Target === "/var/lib/docker"));
+  await backend.stop(guest, signal());
+  const restarted = new DockerBackend(dockerConfig({ gpus: true, "home-volume": true }), testContext(), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  await restarted.checkRebuild(guest, box, signal());
 });
 
 test("071 unit 11: the environment script points CUDA at the card in /etc/environment and keeps the file's other lines; with no card it takes the lines out", () => {
