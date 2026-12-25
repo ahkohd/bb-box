@@ -518,8 +518,8 @@ experiments in decision 082, not a promise for every disk.
 
 With Docker's containerd image store, a `docker image prune` on the engine can
 break a commit in progress, also when it removes nothing. BB Box's own upkeep
-prunes images too. BB Box then commits again, up to 4 times, so the pause can be
-longer than it said.
+prunes images too. BB Box then commits again, with up to 4 attempts in all, so
+the pause can be longer than it said.
 
 Snapshots stay on the box's Docker engine. Their images use
 `bbbox-snapshot/<install>/<box>:<snapshot>` and their Docker volumes use

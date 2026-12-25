@@ -1,6 +1,6 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DockerCli } from "../src/backends/docker/cli.ts";
@@ -115,15 +115,27 @@ test("Docker gives up a commit that image prunes broke four times, and does not 
   assert.equal(commitsOf(failed.fake), 1);
 });
 
+const commitFailedAt = (reason: string) => ({ exitCode: 1, stdout: "", stdoutTruncated: false, stderr: `failed to commit: rename /var/lib/containerd/io.containerd.content.v1.content/ingest/0a1b/data /var/lib/containerd/io.containerd.content.v1.content/blobs/sha256/2c3d: ${reason}`, timedOut: false });
+
 test("A Docker commit stops when it is cancelled between two attempts", async () => {
-  const { cli, guest, fake } = await setup();
-  fake.set({ prunesDuringCommits: 9 });
+  const cli = new DockerCli(null, "docker");
   const cancel = new AbortController();
-  const commit = assert.rejects(cli.commit([guest.ref, "saved:1"], { timeoutMs: 60_000, signal: cancel.signal }), { name: "AbortError" });
-  while (JSON.parse(readFileSync(join(fake.root, "host.json"), "utf8")).prunesDuringCommits === 9) await new Promise((resolve) => setTimeout(resolve, 5));
-  cancel.abort();
-  await commit;
-  assert.ok(commitsOf(fake) < 4);
+  let commits = 0;
+  cli.run = async () => {
+    commits++;
+    setImmediate(() => cancel.abort());
+    return commitFailedAt("no such file or directory");
+  };
+  await assert.rejects(cli.commit(["box", "saved:1"], { timeoutMs: 60_000, signal: cancel.signal }), { name: "AbortError" });
+  assert.equal(commits, 1);
+});
+
+test("A Docker commit whose layer could not be stored for want of space is not repeated", async () => {
+  const cli = new DockerCli(null, "docker");
+  let commits = 0;
+  cli.run = async () => (commits++, commitFailedAt("no space left on device"));
+  await assert.rejects(cli.commit(["box", "saved:1"], { timeoutMs: 60_000 }), /no space left on device/);
+  assert.equal(commits, 1);
 });
 
 test("A Docker take whose commit fails ends as failed at once, and the box can then be released", async () => {

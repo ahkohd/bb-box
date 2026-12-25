@@ -28,7 +28,7 @@ export interface DockerResult {
 
 /** What the CLI prints when it cannot reach the Docker daemon. */
 const UNREACHABLE = /Cannot connect to the Docker daemon|error during connect|failed to connect to the docker API|Is the docker daemon running/i;
-const LAYER_LOST_TO_AN_IMAGE_PRUNE = /failed to commit: rename \S*\/io\.containerd\.content\.v1\.content\/ingest\//;
+const LAYER_LOST_TO_AN_IMAGE_PRUNE = /failed to commit: rename \S*\/io\.containerd\.content\.v1\.content\/ingest\/.*: no such file or directory/;
 const COMMIT_ATTEMPTS = 4;
 const BETWEEN_COMMITS_MS = 500;
 const DOCKER_CLI_HELP_FOOTER = /^(?:Run|See) 'docker [^']*--help'/;
