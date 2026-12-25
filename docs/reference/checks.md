@@ -159,7 +159,7 @@ What `bb box doctor`, and each backend's check on the settings page, can report,
 | `docker.snapshots` | Snapshots | Docker's image store, the space snapshots need and the disk's use. |
 | `docker.snapshot-leftovers` | Snapshot leftovers | Interrupted snapshot tasks and paused boxes waiting for recovery, and Docker volumes a restore's copy left that maintenance could not remove after 3 tries, by name. |
 | `docker.kept-snapshots` | Kept snapshots | What kept snapshots hold on Docker's disk, and until when. Removing the backend is refused while it holds any snapshot. |
-| `docker.home-volumes` | Kept home volumes | Home volumes of removed machines that no container uses, with the sizes the checks have time to measure. Maintenance never removes them. |
+| `docker.home-volumes` | Kept home volumes | Home volumes of removed machines that no container uses, listed as a passing check with the sizes the checks have time to measure and how to remove them. Maintenance never removes them. |
 | `docker.snapshot-layers` | Snapshot layers | Box images near Docker's layer limit. A take refuses from 120 layers. |
 | `docker.cli` | docker CLI | The docker CLI runs on BB's server. |
 | `docker.daemon` | Docker daemon | The Docker host answers, runs Linux containers, and its architecture. |

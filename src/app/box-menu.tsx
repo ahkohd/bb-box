@@ -311,7 +311,19 @@ export function BoxMenu({
         <BoxDialog
           open={confirmingRelease}
           title={againWhenAsked.current ? `Release ${box.name} again?` : `Release ${box.name}?`}
-          description={box.nature === "real" ? "The machine will be reset and returned to its pool. Anything in the box user's home will be deleted." : "Its disk and everything on it will be deleted. Copy out anything you want to keep first."}
+          description={
+            box.nature === "real"
+              ? "The machine will be reset and returned to its pool. Anything in the box user's home will be deleted."
+              : box.usersMachine && box.homeVolume
+                ? (
+                    <>
+                      Its container and everything outside its home volume will be deleted. Its home volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{box.homeVolume}</code> is kept.
+                    </>
+                  )
+                : box.usersMachine && box.homeVolumeUnknown
+                  ? "Its container and everything outside any home volume will be deleted. Any home volume is kept."
+                  : "Its disk and everything on it will be deleted. Copy out anything you want to keep first."
+          }
           busy={releasing.busy}
           refused={releasing.refused}
           clearRefused={releasing.clear}

@@ -392,8 +392,31 @@ export interface Guest {
   readonly data?: Readonly<Record<string, string | number | boolean>>;
   /** Short facts shown in order by status and the panel, such as a desktop's display mode. Stored with the box. Never a secret. */
   readonly facts?: readonly GuestFact[];
+  readonly homeVolume?: string | null;
   readonly endsAt?: number;
   readonly endsWhy?: "limit" | "refused";
+}
+
+export type HomeVolumeState =
+  | { readonly is: "volume"; readonly name: string }
+  | { readonly is: "none" }
+  | { readonly is: "unknown" };
+
+export function homeVolumeState(
+  guest: Pick<Guest, "homeVolume" | "data"> | null | undefined,
+  backend?: Pick<Backend, "homeVolume"> | null,
+): HomeVolumeState {
+  if (!guest) return { is: "none" };
+  if (typeof guest.homeVolume === "string" && guest.homeVolume) return { is: "volume", name: guest.homeVolume };
+  if (guest.homeVolume === null) return { is: "none" };
+  if (backend) {
+    if (!backend.homeVolume) return { is: "none" };
+    const found = backend.homeVolume(guest as Guest);
+    if (typeof found === "string" && found) return { is: "volume", name: found };
+    if (found === null) return { is: "none" };
+    return { is: "unknown" };
+  }
+  return { is: "unknown" };
 }
 
 export interface GuestFact {
@@ -806,6 +829,8 @@ export interface Backend {
     sizes: { readonly presets: Readonly<Record<"small" | "medium" | "large", MachineSize>>; readonly largest: MachineSize },
   ): readonly MappedPresetSize[] | null;
   guestDetails?(guest: Guest, signal?: AbortSignal): Promise<(Pick<Guest, "facts" | "endsAt" | "endsWhy"> & { readonly endedReason?: string }) | null>;
+  homeVolume?(guest: Guest): string | null | undefined;
+  homeVolumeNow?(guest: Guest | null, boxId?: string, signal?: AbortSignal): Promise<string | null | undefined>;
   unavailableReason?(): string | null;
 
   /**

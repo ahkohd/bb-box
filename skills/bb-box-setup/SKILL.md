@@ -116,8 +116,9 @@ The Docker backend's `home-volume` field gives each box a volume at
 `/home/box`, so `bb box rebuild <box>` and `bb box machines rebuild <machine>`
 can make its container again on a new image and keep its home and BB machine.
 The [guide](../../docs/guide/home-volume.md) covers the commands, their
-`--json` result and error codes, backups, moving a home into a volume, and
-`machines remove --delete-home`. A custom `linux-image` built `FROM` a standard
+`--json` result (including `"home": "kept"`, `"deleted"` or `"none"` on
+`machines remove`) and error codes, backups, moving a home into a volume,
+`machines remove --delete-home`, and the panel's remove dialog. A custom `linux-image` built `FROM` a standard
 image keeps its labels, which name the standard image, so BB Box never rebuilds
 it. Build the standard images again first: one with no `bbbox.built-as` label
 counts as BB Box's. A standard image renamed with `docker tag` stays BB Box's. See

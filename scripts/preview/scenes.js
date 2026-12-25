@@ -1420,6 +1420,120 @@ export const scenes = {
       await wait(400);
     },
   },
+  "boxes-page-remove-home": {
+    slot: "boxes-page",
+    width: 900,
+    height: 620,
+    props: { subPath: "" },
+    rpc: rpc([box(), desktop], {
+      machines: [
+        {
+          box: {
+            ...MACHINES[0].box,
+            form: "Docker",
+            backendLabel: "Docker on pve1",
+            homeVolume: "bbbox-bx1-home",
+          },
+          threads: MACHINES[0].threads,
+        },
+        MACHINES[1],
+      ],
+    }),
+    threads: { [THREAD]: "Add dark mode" },
+    after: async (root) => {
+      openMenu(root, "build-1 actions");
+      await wait(300);
+      click(document.body, "menuitem", "Remove…");
+      await wait(400);
+    },
+  },
+  "boxes-page-remove-home-ticked": {
+    slot: "boxes-page",
+    width: 900,
+    height: 620,
+    props: { subPath: "" },
+    rpc: rpc([box(), desktop], {
+      machines: [
+        {
+          box: {
+            ...MACHINES[0].box,
+            form: "Docker",
+            backendLabel: "Docker on pve1",
+            homeVolume: "bbbox-bx1-home",
+          },
+          threads: MACHINES[0].threads,
+        },
+        MACHINES[1],
+      ],
+    }),
+    threads: { [THREAD]: "Add dark mode" },
+    after: async (root) => {
+      openMenu(root, "build-1 actions");
+      await wait(300);
+      click(document.body, "menuitem", "Remove…");
+      await wait(400);
+      document.body.querySelector('input[type="checkbox"]')?.click();
+      await wait(200);
+    },
+  },
+  "boxes-page-remove-home-ticked-narrow": {
+    slot: "boxes-page",
+    width: 360,
+    height: 640,
+    viewport: 360,
+    props: { subPath: "" },
+    rpc: rpc([box(), desktop], {
+      machines: [
+        {
+          box: {
+            ...MACHINES[0].box,
+            form: "Docker",
+            backendLabel: "Docker on pve1",
+            homeVolume: "bbbox-bx1-home",
+          },
+          threads: MACHINES[0].threads,
+        },
+        MACHINES[1],
+      ],
+    }),
+    threads: { [THREAD]: "Add dark mode" },
+    after: async (root) => {
+      openMenu(root, "build-1 actions");
+      await wait(300);
+      click(document.body, "menuitem", "Remove…");
+      await wait(400);
+      document.body.querySelector('input[type="checkbox"]')?.click();
+      await wait(200);
+    },
+  },
+  "boxes-page-remove-home-narrow": {
+    slot: "boxes-page",
+    width: 360,
+    height: 640,
+    viewport: 360,
+    props: { subPath: "" },
+    rpc: rpc([box(), desktop], {
+      machines: [
+        {
+          box: {
+            ...MACHINES[0].box,
+            form: "Docker",
+            backendLabel: "Docker on pve1",
+            homeVolume: "bbbox-bx1-home",
+          },
+          threads: MACHINES[0].threads,
+        },
+        MACHINES[1],
+      ],
+    }),
+    threads: { [THREAD]: "Add dark mode" },
+    after: async (root) => {
+      openMenu(root, "build-1 actions");
+      await wait(300);
+      click(document.body, "menuitem", "Remove…");
+      await wait(400);
+    },
+  },
   "boxes-page-starting": { slot: "boxes-page", width: 900, props: { subPath: "" }, rpc: rpc([starting, desktop]), threads: { [THREAD]: "Add dark mode" } },
   "settings": { slot: "settings", width: 860, props: {}, rpc: rpc([], { machines: MACHINES }) },
   // First run in settings (the setup job): no backend on, so the Box panel's offer leads the page.

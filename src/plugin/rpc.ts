@@ -171,10 +171,10 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
   };
 
   /** Leaves a box a thread runs on alone unless forced, and names the threads, so the panel can ask. */
-  const guarded = async (threadId: string, ref: string, force: boolean | undefined, task: () => Promise<BoxResult>): Promise<BoxResult> => {
+  const guarded = async (threadId: string, ref: string, force: boolean | undefined, task: () => Promise<BoxResult>, options: { readonly byId?: boolean } = {}): Promise<BoxResult> => {
     if (!force) {
       try {
-        const box = await boxes.get(threadId, ref);
+        const box = await boxes.get(threadId, ref, options);
         const threads = await workingOn(box);
         if (threads.length) return { box: app.view(box), error: null, threads };
       } catch (error) {
@@ -516,12 +516,14 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
     },
     "machines.add": ({ kind, size, name, on }) =>
       change("Adding the machine", () => boxes.acquire({ threadId: OPERATOR, projectId: null, kind, ...sizeAndGpu(size), ...(name ? { name } : {}), ...(on ? { on } : {}), who: BY_PERSON })),
-    "machines.remove": ({ box, force, deleteKept }) =>
+    "machines.remove": ({ box, force, deleteKept, deleteHome }) =>
       guarded(OPERATOR, box, force, () =>
         change("Removing the machine", async () => {
-          if (deleteKept) await snapshots.unkeepForRelease(await boxes.get(OPERATOR, box), BY_PERSON);
-          return boxes.release(OPERATOR, box, "removed in BB Box's settings", BY_PERSON);
+          const found = await boxes.get(OPERATOR, box, { byId: true });
+          if (deleteKept) await snapshots.unkeepForRelease(found, BY_PERSON);
+          return boxes.release(OPERATOR, found.id, "removed in BB Box's settings", BY_PERSON, { deleteHome: deleteHome === true, byId: true });
         }),
+        { byId: true },
       ),
     "machines.stop": ({ box, force }) => guarded(OPERATOR, box, force, () => change("Stopping the machine", () => boxes.stop(OPERATOR, box, undefined, BY_PERSON))),
     "machines.start": ({ box }) => change("Starting the machine", () => boxes.start(OPERATOR, box, undefined, BY_PERSON)),

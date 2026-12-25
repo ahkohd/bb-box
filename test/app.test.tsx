@@ -664,10 +664,10 @@ function server(initial: BoxView[], options: { projects?: { id: string; name: st
       machines = [...machines, { box: made, threads: [] }];
       return result(made);
     },
-    "machines.remove": ({ box: ref, force }) => {
+    "machines.remove": ({ box: ref, force, deleteKept, deleteHome }) => {
       const entry = machines.find((candidate) => candidate.box.id === ref || candidate.box.name === ref);
       if (entry && entry.threads.some((thread) => thread.running) && !force) return { box: entry.box, error: null, threads: entry.threads.filter((thread) => thread.running) };
-      changes.push(`machines.remove${force ? " (forced)" : ""} ${ref}`);
+      changes.push(`machines.remove${force ? " (forced)" : ""}${deleteKept ? " (deleteKept)" : ""}${deleteHome ? " (deleteHome)" : ""} ${ref}`);
       machines = machines.filter((candidate) => candidate !== entry);
       return result(null);
     },
@@ -13562,4 +13562,185 @@ test("the Desktop tab opened bare stays on the box it opened once the thread tra
   await slot.behavior.emitRealtime("changed", { threadId: THREAD });
   expect(await slot.findByText('bold-heron was transferred to the thread "Carry on with QA", so this tab no longer shows it.')).toBeTruthy();
   expect(slot.queryByText("No desktop box")).toBeNull();
+});
+
+test("RemoveMachineDialog names a kept home volume, offers an opt-in checkbox that resets on reopen, and carries deleteHome through in-use and Remove again", async () => {
+  const volume = "bbbox-box_m1-home";
+  const withVolume = box({ id: "box_m1", name: "build-1", form: "Docker", backendLabel: "Docker on pve1", homeVolume: volume });
+  const withoutVolume = box({ id: "box_m2", name: "plain-1", form: "Docker", backendLabel: "Docker on pve1", homeVolume: null });
+  const heldForKept = box({
+    id: "box_m3",
+    name: "retry-1",
+    form: "Docker",
+    backendLabel: "Docker on pve1",
+    state: "releasing",
+    error: "Release did not finish: BB Box could not copy a snapshot you kept.",
+    releaseHeldForKept: true,
+    homeVolume: "bbbox-box_m3-home",
+  });
+  const { handlers, changes } = server([], {
+    machines: [
+      { box: withVolume, threads: [{ id: "thr_a", title: "Build", running: true }] },
+      { box: withoutVolume, threads: [] },
+      { box: heldForKept, threads: [] },
+    ],
+  });
+  const list = boxesPage(handlers);
+  await list.findByText("build-1");
+
+  let menu = await openMenu(list.getByRole("button", { name: "plain-1 actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Remove…" }));
+  let dialog = await screen.findByRole("alertdialog", { name: "Remove plain-1?" });
+  expect(within(dialog).queryByRole("checkbox")).toBeNull();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+
+  menu = await openMenu(list.getByRole("button", { name: "build-1 actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Remove…" }));
+  dialog = await screen.findByRole("alertdialog", { name: "Remove build-1?" });
+  expect(dialog.textContent).toContain(`Its home volume ${volume} is kept.`);
+  expect(dialog.textContent).toContain("This cannot be undone.");
+  let checkbox = within(dialog).getByRole("checkbox", { name: "Also delete its home volume" }) as HTMLInputElement;
+  expect(checkbox.checked).toBe(false);
+  fireEvent.click(checkbox);
+  expect(checkbox.checked).toBe(true);
+  expect(dialog.textContent).toContain(`its home volume ${volume} will be deleted.`);
+  expect(dialog.textContent).not.toContain("is kept.");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+
+  menu = await openMenu(list.getByRole("button", { name: "build-1 actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Remove…" }));
+  dialog = await screen.findByRole("alertdialog", { name: "Remove build-1?" });
+  checkbox = within(dialog).getByRole("checkbox", { name: "Also delete its home volume" }) as HTMLInputElement;
+  expect(checkbox.checked).toBe(false);
+  fireEvent.click(checkbox);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+  const inUseDialog = await screen.findByRole("alertdialog", { name: "Remove build-1 anyway?" });
+  expect(inUseDialog.textContent).toContain(`Its home volume ${volume} will be deleted too.`);
+  fireEvent.click(within(inUseDialog).getByRole("button", { name: "Remove anyway" }));
+  await waitFor(() => expect(changes).toContain("machines.remove (forced) (deleteHome) box_m1"));
+
+  menu = await openMenu(list.getByRole("button", { name: "retry-1 actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Remove again…" }));
+  dialog = await screen.findByRole("alertdialog", { name: "Remove retry-1?" });
+  checkbox = within(dialog).getByRole("checkbox", { name: "Also delete its home volume" }) as HTMLInputElement;
+  expect(checkbox.checked).toBe(false);
+  fireEvent.click(checkbox);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Remove again" }));
+  await waitFor(() => expect(changes).toContain("machines.remove (deleteHome) box_m3"));
+});
+
+test("releasing a transferred machine with a home volume in the panel says its home volume is kept and offers no delete-home checkbox", async () => {
+  const transferred = box({ id: "box_t1", name: "worker-1", form: "Docker", backendLabel: "Docker on pve1", homeVolume: "bbbox-box_t1-home", usersMachine: true });
+  const plainThread = box({ id: "box_t2", name: "calm-otter", form: "Docker", backendLabel: "Docker on pve1", homeVolume: "bbbox-box_t2-home" });
+  const { handlers } = server([transferred, plainThread]);
+  const slot = panel(handlers);
+  await slot.findByText("worker-1");
+
+  let menu = await openMenu(slot.getByRole("button", { name: "worker-1 actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Release…" }));
+  let dialog = await screen.findByRole("alertdialog", { name: "Release worker-1?" });
+  expect(dialog.textContent).toContain("Its home volume bbbox-box_t1-home is kept.");
+  expect(within(dialog).queryByRole("checkbox")).toBeNull();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+
+  menu = await openMenu(slot.getByRole("button", { name: "calm-otter actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Release…" }));
+  dialog = await screen.findByRole("alertdialog", { name: "Release calm-otter?" });
+  expect(dialog.textContent).toContain("Its disk and everything on it will be deleted.");
+  expect(within(dialog).queryByRole("checkbox")).toBeNull();
+});
+
+test("CheckRow shows an ok Kept home volumes check's details without a warning", () => {
+  const detail = "pve1 keeps 1 home volume that no container uses: bbbox-bx1-home (0.2 GiB). Remove one you do not need with docker volume rm <name>.";
+  const row = render(
+    <ul>
+      <CheckRow check={{ id: "docker.home-volumes", name: "Kept home volumes", status: "ok", detail, fix: null }} />
+    </ul>,
+  );
+  expect(row.getByLabelText("Passed")).toBeTruthy();
+  expect(row.getByText("Kept home volumes")).toBeTruthy();
+  expect(row.getByText(detail)).toBeTruthy();
+});
+
+test("a machine's BoxPage Remove again notice opens RemoveMachineDialog with the delete-home option", async () => {
+  const volume = "bbbox-box_mp-home";
+  const failedRelease = box({
+    id: "box_mp",
+    name: "build-2",
+    form: "Docker",
+    backendLabel: "Docker on pve1",
+    state: "releasing",
+    error: "Release did not finish: volume is in use.",
+    homeVolume: volume,
+    log: { lastStart: null, lastStop: null, lastFailed: { operation: "release", at: Date.now() - 1_000, words: "volume is in use", observed: null, parts: [] } },
+  });
+  const { handlers, changes } = server([], { machines: [{ box: failedRelease, threads: [] }] });
+  const slot = boxPageAt(
+    {
+      ...handlers,
+      boxPage: () => ({ box: failedRelease, threadId: "operator", owner: "yours", thread: null, threads: [], monitor: { is: "off", machineId: null, why: null }, deviceFailed: null, ended: null }),
+    },
+    "box/box_mp",
+  );
+  fireEvent.click(await slot.findByRole("button", { name: "Remove again…" }));
+  const dialog = await screen.findByRole("alertdialog", { name: "Remove build-2?" });
+  expect(dialog.textContent).toContain(`Its home volume ${volume} is kept.`);
+  const checkbox = within(dialog).getByRole("checkbox", { name: "Also delete its home volume" }) as HTMLInputElement;
+  expect(checkbox.checked).toBe(false);
+  fireEvent.click(checkbox);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+  await waitFor(() => expect(changes).toContain("machines.remove (deleteHome) box_mp"));
+});
+
+test("RemoveMachineDialog handles never-ready machines, pending delete-home notices and unknown home volumes", async () => {
+  const starting = box({ id: "box_start", name: "starting-1", state: "starting", readyAt: null, form: "Docker", backendLabel: "Docker on pve1", homeVolume: "bbbox-box_start-home" });
+  const pendingDelete = box({ id: "box_pend", name: "pending-1", state: "releasing", error: "Release did not finish: volume is in use.", form: "Docker", backendLabel: "Docker on pve1", homeVolume: "bbbox-box_pend-home", releaseDeletesHome: true });
+  const unknownHome = box({ id: "box_unk", name: "unknown-1", form: "Docker", backendLabel: "Docker on pve1", homeVolumeUnknown: true });
+  const { handlers } = server([], {
+    machines: [
+      { box: starting, threads: [] },
+      { box: pendingDelete, threads: [] },
+      { box: unknownHome, threads: [] },
+    ],
+  });
+  const list = boxesPage(handlers);
+  await list.findByText("starting-1");
+
+  let menu = await openMenu(list.getByRole("button", { name: "starting-1 actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Remove…" }));
+  let dialog = await screen.findByRole("alertdialog", { name: "Remove starting-1?" });
+  expect(dialog.textContent).not.toContain("is kept");
+  expect(within(dialog).queryByRole("checkbox")).toBeNull();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+
+  menu = await openMenu(list.getByRole("button", { name: "pending-1 actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Remove again…" }));
+  dialog = await screen.findByRole("alertdialog", { name: "Remove pending-1?" });
+  expect(dialog.textContent).toContain("Its last removal asked to delete its home volume and is still pending.");
+  const checkbox = within(dialog).getByRole("checkbox", { name: "Also delete its home volume" }) as HTMLInputElement;
+  expect(checkbox.checked).toBe(false);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+
+  menu = await openMenu(list.getByRole("button", { name: "unknown-1 actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Remove…" }));
+  dialog = await screen.findByRole("alertdialog", { name: "Remove unknown-1?" });
+  expect(dialog.textContent).toContain("Any home volume is kept.");
+  expect(within(dialog).queryByRole("checkbox")).toBeNull();
+});
+
+test("releasing a transferred machine with an unknown home volume on a home-volume backend says any home volume is kept", async () => {
+  const transferredUnknown = box({ id: "box_tu", name: "worker-u", form: "Docker", backendLabel: "Docker on pve1", homeVolumeUnknown: true, usersMachine: true });
+  const { handlers } = server([transferredUnknown]);
+  const slot = panel(handlers);
+  await slot.findByText("worker-u");
+  const menu = await openMenu(slot.getByRole("button", { name: "worker-u actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Release…" }));
+  const dialog = await screen.findByRole("alertdialog", { name: "Release worker-u?" });
+  expect(dialog.textContent).toContain("Any home volume is kept.");
+  expect(within(dialog).queryByRole("checkbox")).toBeNull();
 });

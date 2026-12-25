@@ -4652,6 +4652,16 @@ test("one of your machines is transferred to a thread and back, keeping its name
   assert.deepEqual(told.map((one) => one.threadId), ["thr_two"]);
 });
 
+test("a transferred machine with a home volume tells the receiving thread that its home volume is kept instead of disk and all", async () => {
+  const { world, told } = transferWorld();
+  const machine = await ready(world.boxes, await world.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "build-home" }));
+  const volume = `bbbox-${machine.id}-home`;
+  await world.boxes.update(machine, (current) => ({ guest: { ...current.guest!, homeVolume: volume } }));
+  await world.boxes.transfer(OPERATOR, "build-home", "thr_two", BY_COMMAND);
+  assert.doesNotMatch(told[0]!.text, /disk and all|deletes it and its disk/);
+  assert.match(told[0]!.text, new RegExp(`Releasing it keeps its home volume ${volume} and deletes everything outside it, and box_release refuses it: only the user releases it\\. It is also released when this thread is archived or deleted, keeping its home volume\\.$`));
+});
+
 test("one of your machines passed from thread to thread stays one of the user's machines in each receiver's message, until it comes back to your machines", async () => {
   const { world, told } = transferWorld();
   const machine = await ready(world.boxes, await world.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "build-1" }));

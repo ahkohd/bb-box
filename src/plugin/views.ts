@@ -7,7 +7,7 @@ import { PRODUCT } from "../brand.ts";
 import { providerName } from "../core/provider-name.ts";
 import { boxForm, driverLabel, providerFamily, type BackendStatus, type OfferedKind } from "../backends/index.ts";
 import { currentKindId, kindAliases, kindInfo, vmOffersLast } from "../backends/kinds.ts";
-import { desktopDisplays, deviceDisplayOf, type Arch, type BoxForm, type CardClaim, type GpuPart, type MachineSize, type Capacity, type DoctorReport, type GpuRoom, type GuestOs, type Resizing, type Snapshotting, type Windowing } from "../backends/types.ts";
+import { desktopDisplays, deviceDisplayOf, homeVolumeState, type Arch, type Backend, type BoxForm, type CardClaim, type GpuPart, type MachineSize, type Capacity, type DoctorReport, type GpuRoom, type GuestOs, type Resizing, type Snapshotting, type Windowing } from "../backends/types.ts";
 import { offerSnapshotWords } from "./snapshot-words.ts";
 import type { TryResult } from "./bakes.ts";
 import type { Draft } from "../core/draft.ts";
@@ -109,6 +109,10 @@ export interface BoxView {
   readonly log?: BoxLogView | null;
   readonly reach?: ReachView | null;
   readonly forkedFrom?: { readonly name: string; readonly snapshot: string; readonly takenAt: number } | null;
+  readonly homeVolume?: string | null;
+  readonly homeVolumeUnknown?: boolean;
+  readonly releaseDeletesHome?: boolean;
+  readonly usersMachine?: boolean;
 }
 
 export interface JoinTriesView {
@@ -147,12 +151,13 @@ function platformOfUnofferedDevice(os: string): DevicePlatform {
   return os === "macos" ? "ios" : "android";
 }
 
-export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlView, resizing: Resizing | null = null, told: BoxTold = { log: null, reach: null }): BoxView {
+export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlView, resizing: Resizing | null = null, told: BoxTold = { log: null, reach: null }, backend?: Pick<Backend, "homeVolume"> | null): BoxView {
   const [display] = desktopDisplays(box.capabilities.displays);
   const offer = box.capabilities.device;
   const device = deviceDisplayOf(box.capabilities.displays)
     ? { platform: offer?.platform ?? platformOfUnofferedDevice(box.capabilities.os), model: box.device?.model ?? box.askedDevice ?? offer?.devices[0].model ?? null, simulatorHost: offer?.platform === "ios" && !isTestOffer(offer) }
     : null;
+  const home = homeVolumeState(box.guest, backend);
   return {
     id: box.id,
     name: box.name,
@@ -205,6 +210,10 @@ export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlV
     log: told.log,
     reach: told.reach,
     forkedFrom: box.fork ? { name: box.fork.source.name, snapshot: box.fork.snapshot.name, takenAt: box.fork.snapshot.takenAt } : null,
+    ...(home.is === "volume" ? { homeVolume: home.name } : home.is === "none" ? { homeVolume: null } : {}),
+    ...(home.is === "unknown" && backend?.homeVolume ? { homeVolumeUnknown: true } : {}),
+    ...(box.state === "releasing" && box.deleteHome === true ? { releaseDeletesHome: true } : {}),
+    ...(box.usersMachine ? { usersMachine: true } : {}),
   };
 }
 
@@ -1137,25 +1146,39 @@ export function historyText(box: Pick<BoxRecord, "name">, events: readonly BoxEv
 
 export const TO_YOUR_MACHINES = "machines";
 
-function keptMachineEndsWords(box: Pick<BoxRecord, "name" | "threadId">): string {
+function keptMachineEndsWords(box: Pick<BoxRecord, "name" | "threadId" | "guest">, backend?: Pick<Backend, "homeVolume"> | null): string {
+  const home = homeVolumeState(box.guest, backend);
+  if (home.is === "volume") {
+    return `Its home volume ${home.name} is kept on release, while everything outside it is deleted. It is released when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
+  }
+  if (home.is === "unknown" && backend?.homeVolume) {
+    return `Any home volume is kept on release, while everything outside it is deleted. It is released when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
+  }
   return `It is released, disk and all, when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
 }
 
 export type TransferReader = "person" | "agent";
 
-function transferEndsWords(answer: TransferAnswer, reader: TransferReader): string {
+function transferEndsWords(answer: TransferAnswer, reader: TransferReader, backend?: Pick<Backend, "homeVolume"> | null): string {
   const { box, from } = answer;
   if (box.threadId === OPERATOR) return "No thread ending releases it now.";
   if (!box.usersMachine) return `It is released when ${holderWords(box.threadId)} is archived or deleted, not with ${holderWords(from)}.`;
-  if (reader === "person") return keptMachineEndsWords(box);
+  if (reader === "person") return keptMachineEndsWords(box, backend);
+  const home = homeVolumeState(box.guest, backend);
+  if (home.is === "volume") {
+    return `It is one of the user's machines, and is released when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}. Its home volume ${home.name} is kept on release, while everything outside it is deleted.`;
+  }
+  if (home.is === "unknown" && backend?.homeVolume) {
+    return `It is one of the user's machines, and is released when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}. Any home volume is kept on release, while everything outside it is deleted.`;
+  }
   return `It is one of the user's machines, and is released, disk and all, when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}.`;
 }
 
-export function transferWords(answer: TransferAnswer, reader: TransferReader): string {
+export function transferWords(answer: TransferAnswer, reader: TransferReader, backend?: Pick<Backend, "homeVolume"> | null): string {
   const { box, from } = answer;
   const holder = reader === "agent" ? agentHolderWords : holderWords;
   const renamed = answer.renamedFrom && answer.renamedWhy ? ` ${renamedWords(answer.renamedFrom, answer.renamedWhy, box, holder)}` : "";
-  return `Box ${box.name} is now held by ${holder(box.threadId)}, from ${holder(from)}. Its disk, processes and snapshots are as they were.${renamed} ${transferEndsWords(answer, reader)}`;
+  return `Box ${box.name} is now held by ${holder(box.threadId)}, from ${holder(from)}. Its disk, processes and snapshots are as they were.${renamed} ${transferEndsWords(answer, reader, backend)}`;
 }
 
 /** What a release or stop did to the idle threads on a box: "" when there were none. */
