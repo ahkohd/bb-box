@@ -144,7 +144,7 @@ test("a box whose image is built first says so while it waits, with how long the
 test("the build script reads the workspace from Namespace's metadata, builds with build.sh and pushes, and prints only the image's name on its output", () => {
   const script = linuxImageBuildScript("desktop-wayland", "abc-def", "https://bb.example");
   assert.match(script, /tar -xzf - -C "\$work"/);
-  assert.match(script, /bash "\$work\/setup\/docker\/build\.sh" --bb-url 'https:\/\/bb\.example' --tag "\$ref" desktop-wayland >&2/);
+  assert.match(script, /bash "\$work\/setup\/docker\/build\.sh" --bb-url 'https:\/\/bb\.example' --tag "\$ref" --built-as 'bbbox\/linux-desktop-wayland:1' desktop-wayland >&2/);
   assert.match(script, /docker push -q "\$ref" >&2\necho "\$ref"$/);
 });
 

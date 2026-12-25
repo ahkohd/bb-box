@@ -410,6 +410,12 @@ test("build.sh labels each image with its own record, adds no bbbox.image label,
     assert.equal(built.labelled[i]!.includes("bbbox.image="), false, target);
   }
 
+  const builtAs = (args: readonly string[]) => / --label bbbox\.built-as=(\S+) /.exec(buildWith(BUILD_FREE_GB, args, undefined, "none", record).labelled[0]!)![1];
+  assert.equal(builtAs(["--tag", "example.com/linux:1", "linux"]), "example.com/linux:1", "an image built under a name of its own is labelled with it");
+  assert.equal(builtAs(["--tag", "example.com/linux:refresh-x", "--built-as", "example.com/linux:1", "linux"]), "example.com/linux:1", "a temporary tag is not the image's name");
+  const alone = buildWith(BUILD_FREE_GB, ["--built-as", "example.com/linux:1", "linux"]);
+  assert.deepEqual([alone.status, alone.stderr, alone.built], [2, "--built-as goes with --tag: give both, or neither\n", []]);
+
   const none = buildWith(BUILD_FREE_GB, ["linux", "desktop"], undefined, "none", "");
   assert.deepEqual(
     [none.status, none.stderr, none.built, none.labelled],

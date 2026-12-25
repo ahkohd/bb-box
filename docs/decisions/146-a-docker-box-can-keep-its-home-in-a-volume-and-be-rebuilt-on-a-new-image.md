@@ -244,6 +244,20 @@ The rebuild's refusal in section 4 stops anyone from skipping steps 3 and 4.
 The copy keeps owners and modes, `~/.bb-machines` with the machine's identity
 included.
 
+### 8. A custom image built on a standard one is not BB Box's
+
+A custom image is how an operator puts tools in the image, so BB Box must not
+rebuild over it. `build.sh` labels each image it builds with `bbbox.built-as`,
+the image's name. That is `--tag`'s name when it has one, or `--built-as` for a
+caller whose tag is only temporary, such as a refresh.
+
+A configured image is not BB Box's only when its label names another image. It
+is then never rebuilt, retagged or judged by age, and the doctor checks the
+labels every image keeps. An image with no label is BB Box's, whatever its
+name: an image `build.sh` built before the label, under a name of the
+operator's own, cannot be told from a custom one, and it keeps the refresh and
+checks it had.
+
 ## Consequences
 
 - With the field off, nothing changes for an existing install.
@@ -301,3 +315,7 @@ gain volumes that hold files, so a test can see a file survive a rebuild.
     and does not list one a box holds.
 12. The image build scripts write nothing to `/home/box` outside the seed
     folders (3).
+13. Ownership of images (8): `build.sh` labels an image with `--tag`'s name, or
+    `--built-as`'s; a refresh and every builder with a temporary tag give the
+    final name; an image labelled with another name is left alone; an unlabelled
+    one is refreshed and judged.

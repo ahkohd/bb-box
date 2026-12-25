@@ -229,7 +229,7 @@ test("a kind whose image neither msb nor Docker has is refused for now, and BB B
   const steps = readFileSync(join(fake.root, "builder"), "utf8");
   assert.match(steps, /nohup dockerd >\/var\/log\/dockerd\.log 2>&1 <\/dev\/null &/);
   assert.match(steps, /base64 -d \| tar -xz -C \/build/);
-  assert.match(steps, /bash setup\/docker\/build\.sh --arch x86_64 --tag bbbox\/linux:1-b[a-z0-9]+ linux /);
+  assert.match(steps, /bash setup\/docker\/build\.sh --arch x86_64 --tag bbbox\/linux:1-b[a-z0-9]+ --built-as \S*bbbox\/linux:1\b\S* linux /);
   assert.ok(fake.scripts.some(([name, , image]) => name === "transfer" && image === builtRef));
   await untilSeen(join(fake.root, "sandboxes"), () => !fake.sandboxes().some((name) => name.startsWith("bb-box-builder-")));
   assert.deepEqual(fake.sandboxes(), []);
@@ -261,7 +261,7 @@ test("on a Mac, the backend offers the arm64 kinds, checks the Hypervisor framew
   const { readFileSync } = await import("node:fs");
   assert.match(readFileSync(join(fake.root, "builder"), "utf8"), /nohup sh -c .*build\.sh --arch arm64.*echo \$\? >\/build\/build\.exit/);
   assert.match(readFileSync(join(fake.root, "builder"), "utf8"), /cat \/build\/build\.exit/);
-  assert.match(readFileSync(join(fake.root, "builder"), "utf8"), /build\.sh --arch arm64 --tag bbbox\/linux:1-arm64-b[a-z0-9]+ linux /);
+  assert.match(readFileSync(join(fake.root, "builder"), "utf8"), /build\.sh --arch arm64 --tag bbbox\/linux:1-arm64-b[a-z0-9]+ --built-as \S*bbbox\/linux:1-arm64\S* linux /);
   // The builder goes in the background after its image is in msb: the next box waits for that, so no fake reads a sandbox as it is removed.
   await untilSeen(join(fake.root, "sandboxes"), () => !fake.sandboxes().some((name) => name.startsWith("bb-box-builder-")));
   const box = await backend.acquire(identity("linux-arm64"), null, hooks().hooks, signal());
@@ -586,7 +586,7 @@ test("on a host without Docker, the nightly refresh's image operations build wit
   assert.match(made.ref, /^bbbox\/linux:1-arm64-b[a-z0-9]+$/);
   assert.equal(made.current, false);
   const { readFileSync } = await import("node:fs");
-  assert.match(readFileSync(join(fake.root, "builder"), "utf8"), /build\.sh --arch arm64 --bb-url \S*https:\/\/bb\.example\.com\S* --tag bbbox\/linux:1-arm64-b[a-z0-9]+ linux /);
+  assert.match(readFileSync(join(fake.root, "builder"), "utf8"), /build\.sh --arch arm64 --bb-url \S*https:\/\/bb\.example\.com\S* --tag bbbox\/linux:1-arm64-b[a-z0-9]+ --built-as \S*bbbox\/linux:1-arm64\S* linux /);
   assert.ok(fake.images()[made.ref]);
   assert.ok(fake.images()["bbbox/linux:1-arm64"]);
 

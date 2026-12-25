@@ -162,6 +162,7 @@ of bb-box anywhere the `docker` CLI reaches it:
 git clone <bb-box repository> && cd bb-box
 setup/docker/build.sh                                 # all three images
 setup/docker/build.sh linux                           # one: linux, desktop or desktop-wayland
+setup/docker/build.sh --tag example.com/linux:1 linux # one, under a name of your own
 DOCKER_HOST=ssh://user@host setup/docker/build.sh     # on a Docker host over SSH
 ```
 
@@ -254,13 +255,23 @@ you build `FROM` one of BB Box's standard images, to add system-wide tools,
 policy files under `/etc` or scripts under `/usr/local/bin`. BB Box makes each
 box on exactly the tag the field names, and a rebuild uses the same tag.
 
-BB Box never rebuilds, retags, removes or judges the age of an image it did not
-build. `build.sh` labels each image it builds with `bbbox.built-as`, the name it
-gives it. An image built `FROM` one inherits every label, so a configured image
-counts as BB Box's only when that label names it. An image without the label
-counts only when it has a standard name such as `bbbox/linux:1`. The nightly
-refresh and `bb box images list` therefore leave a custom tag alone, and the
-doctor checks only the contract below. Give a custom image a name of its own.
+BB Box never rebuilds, retags, removes or judges the age of an image whose
+labels show it did not build it. `build.sh` labels each image it builds with
+`bbbox.built-as`, the image's name. An image built `FROM` one inherits every
+label, so a configured image whose label names another image is not BB Box's.
+The nightly refresh and `bb box images list` leave it alone, and the doctor
+checks only the contract below. Give a custom image a name of its own.
+
+An image with no `bbbox.built-as` label counts as BB Box's, whatever its name,
+as nothing tells who built it. That covers images `build.sh` built before it
+wrote the label, and images built `FROM` those: the refresh rebuilds them and
+the doctor judges them. Build the standard images again before you build on
+them.
+
+To build a standard image under a name of your own, give the configured name to
+`--tag`, such as `build.sh --tag example.com/linux:1 linux`. The label follows
+`--tag`, so the image stays BB Box's. A `docker tag` of an image under another
+name keeps the old label, so BB Box treats the new name as a custom image.
 
 A custom image keeps:
 

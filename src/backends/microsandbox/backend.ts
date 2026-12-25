@@ -831,7 +831,7 @@ export class MsbBackend implements Backend {
     const target = this.#newBuildRef(image);
     const releaseTarget = this.#holdImage(target);
     try {
-      await this.#buildImage(target, kind, {});
+      await this.#buildImage(target, kind, { builtAs: image });
       await this.#withImageLock(async () => {
         await this.#context.storage.set(this.#currentKey(image), target);
         await this.#context.storage.set(this.#importedKey(image), `built:${Date.now()}`);
@@ -850,7 +850,7 @@ export class MsbBackend implements Backend {
    * or the refresh's copy with the versions it takes (049); `bbUrl` puts
    * BB's app in the image. `log` gets the build's last lines.
    */
-  async #buildImage(tag: string, kind: MsbKind, options: { setup?: string; bbUrl?: string | null; log?: (line: string) => void; signal?: AbortSignal }): Promise<void> {
+  async #buildImage(tag: string, kind: MsbKind, options: { builtAs: string; setup?: string; bbUrl?: string | null; log?: (line: string) => void; signal?: AbortSignal }): Promise<void> {
     const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(BUILD_MS)]) : AbortSignal.timeout(BUILD_MS);
     const facts = await this.#hostFacts(signal, true);
     const short = this.#buildShort(facts);
@@ -888,7 +888,7 @@ export class MsbBackend implements Backend {
         // Detached, as dockerd: a heavy build has ended msb's exec session while
         // the microVM ran on (053), so short execs follow it to its exit code.
         await exec(
-          `cd /build && { nohup sh -c ${quote(`bash setup/docker/build.sh --arch ${archOf(facts.arch) ?? "x86_64"}${url} --tag ${tag} ${target} >/build/build.log 2>&1; echo $? >/build/build.exit`)} </dev/null >/dev/null 2>&1 & }`,
+          `cd /build && { nohup sh -c ${quote(`bash setup/docker/build.sh --arch ${archOf(facts.arch) ?? "x86_64"}${url} --tag ${tag} --built-as ${quote(options.builtAs)} ${target} >/build/build.log 2>&1; echo $? >/build/build.exit`)} </dev/null >/dev/null 2>&1 & }`,
         );
         const code = await this.#buildExit((script) => exec(script, { timeoutMs: 60_000 }), signal);
         if (code !== "0") throw new Error(`build.sh failed in the builder with exit code ${code}: ${(await exec("tail -20 /build/build.log 2>/dev/null || :").catch(() => "")).trim().split("\n").slice(-3).join(" | ").slice(-600)}`);
@@ -1010,7 +1010,7 @@ export class MsbBackend implements Backend {
     const releaseHold = this.#holdImage(tag);
     this.#candidateHolds.set(tag, releaseHold);
     try {
-      await this.#buildImage(tag, kind, { setup, bbUrl: options.bbUrl, log: options.log, signal: options.signal });
+      await this.#buildImage(tag, kind, { builtAs: current.ref, setup, bbUrl: options.bbUrl, log: options.log, signal: options.signal });
       const labels = await this.#cli.imageLabels(tag, options.signal);
       if (!labels) throw new Error(`The build made no image ${tag} in msb.`);
       const record = recordFromJson(labels[LABELS.imageRecord]);

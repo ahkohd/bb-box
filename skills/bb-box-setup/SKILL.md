@@ -118,8 +118,10 @@ can make its container again on a new image and keep its home and BB machine.
 The [guide](../../docs/guide/home-volume.md) covers the commands, their
 `--json` result and error codes, backups, moving a home into a volume, and
 `machines remove --delete-home`. A custom `linux-image` built `FROM` a standard
-image keeps its labels and is never rebuilt by BB Box: see "Custom images" in
-the [Docker guide](../../setup/docker/README.md#custom-images).
+image keeps its labels, which name the standard image, so BB Box never rebuilds
+it. Build the standard images again first: one with no `bbbox.built-as` label
+counts as BB Box's. See "Custom images" in the
+[Docker guide](../../setup/docker/README.md#custom-images).
 
 ## The commands
 

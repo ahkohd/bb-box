@@ -16,6 +16,11 @@ export const LINUX_IMAGE_TARGETS = {
 } as const;
 export type LinuxImageKind = keyof typeof LINUX_IMAGE_TARGETS;
 export type LinuxImageTarget = (typeof LINUX_IMAGE_TARGETS)[LinuxImageKind];
+export const LOCAL_IMAGES: Readonly<Record<LinuxImageTarget, string>> = {
+  linux: "bbbox/linux:1",
+  desktop: "bbbox/linux-desktop:1",
+  "desktop-wayland": "bbbox/linux-desktop-wayland:1",
+};
 
 export const IMAGE_BUILD_ROLE = "image-build";
 export const LINUX_IMAGE_REBUILT_AFTER_MS = 7 * 24 * 3_600_000;
@@ -131,7 +136,7 @@ export function linuxImageBuildScript(target: LinuxImageTarget, tag: string, bbU
     WORKSPACE_FROM_METADATA,
     '[ -n "$workspace" ] || { echo "Namespace\'s metadata names no workspace, so the image has nowhere to go." >&2; exit 3; }',
     `ref="nscr.io/$workspace/bbbox/${target}:${tag}"`,
-    `bash "$work/setup/docker/build.sh" ${bbUrl ? `--bb-url ${quote(bbUrl)} ` : ""}--tag "$ref" ${target} >&2`,
+    `bash "$work/setup/docker/build.sh" ${bbUrl ? `--bb-url ${quote(bbUrl)} ` : ""}--tag "$ref" --built-as ${quote(LOCAL_IMAGES[target])} ${target} >&2`,
     'docker push -q "$ref" >&2',
     'echo "$ref"',
   ].join("\n");

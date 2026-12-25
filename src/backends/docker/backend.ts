@@ -3982,7 +3982,7 @@ export class DockerBackend implements Backend {
     const tag = `${current.ref.replace(/:[^:/]*$/, "")}:refresh-${Date.now().toString(36)}`;
     await this.#cli.prepare(options.signal);
     const env = { ...process.env, ...(this.#cli.host ? { DOCKER_HOST: this.#cli.host } : {}) };
-    const args = [...(options.bbUrl ? ["--bb-url", options.bbUrl] : []), "--tag", tag, BUILD_TARGET[kind]];
+    const args = [...(options.bbUrl ? ["--bb-url", options.bbUrl] : []), "--tag", tag, "--built-as", current.ref, BUILD_TARGET[kind]];
     const code = await (this.#options.script ?? runScript)(join(setup, "docker", "build.sh"), args, env, options.log, options.signal);
     if (code !== 0) {
       await this.#cli.run(["image", "rm", tag], { timeoutMs: 120_000 }).catch(() => undefined);

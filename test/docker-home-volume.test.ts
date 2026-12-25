@@ -1246,10 +1246,38 @@ test("an image BB Box did not build, inherited labels and all, is listed as buil
   assert.ok(!fake.calls().some((args) => args[0] === "image" && ["tag", "rm", "build"].includes(args[1]!)), "nothing was retagged or removed");
 });
 
-test("an unlabelled image with a name of its own is custom too, and one with a standard name is BB Box's as before", async () => {
+test("an image labelled with its configured name is BB Box's, however Docker spells that name", async () => {
+  for (const [label, configured] of [[CUSTOM, CUSTOM], ["example.com/worker", "example.com/worker:latest"], ["docker.io/acme/worker:1", "acme/worker:1"], ["library/worker:1", "worker:1"]] as const) {
+    const fake = fakeDockerHost();
+    labelImage(fake, configured, "bbbox/linux:1", { "bbbox.built-as": label });
+    assert.deepEqual((await backendOn(fake, { ...ONLY_LINUX, "linux-image": configured }).images!.list(signal())).builds.map((build) => [build.ref, build.builtElsewhere]), [[configured, undefined]], label);
+  }
+});
+
+test("an image with no label is BB Box's whatever its name, so it is refreshed and judged as before the label", async () => {
   const fake = fakeDockerHost();
   labelImage(fake, CUSTOM, "bbbox/linux:1", {});
-  assert.deepEqual((await backendOn(fake, { ...ONLY_LINUX, "linux-image": CUSTOM }).images!.list(signal())).builds.map((build) => [build.ref, build.builtElsewhere]), [[CUSTOM, true]]);
+  const backend = backendOn(fake, { ...ONLY_LINUX, "linux-image": CUSTOM });
+  assert.deepEqual((await backend.images!.list(signal())).builds.map((build) => [build.ref, build.builtElsewhere]), [[CUSTOM, undefined]]);
+  const check = (await backend.doctor(signal())).checks.find((each) => each.id === `image.${CUSTOM}`)!;
+  assert.notEqual(check.status, "ok", check.detail);
+  assert.doesNotMatch(check.detail, /did not build/);
+});
+
+test("a refresh of an image under a name of its own labels the new build with that name, so it stays BB Box's", async () => {
+  const fake = fakeDockerHost();
+  labelImage(fake, CUSTOM, "bbbox/linux:1", {});
+  const backend = new DockerBackend(dockerConfig({ ...ONLY_LINUX, "linux-image": CUSTOM }), testContext(), {
+    binary: fake.binary,
+    script: async (_script, args) => {
+      labelImage(fake, args[args.indexOf("--tag") + 1]!, CUSTOM, { "bbbox.built-as": args[args.indexOf("--built-as") + 1]! });
+      return 0;
+    },
+  });
+  const [current] = (await backend.images.list(signal())).builds;
+  const built = await backend.images.build!(current!, "/plugin/setup", { bbUrl: null, log: () => {}, signal: signal() });
+  await backend.images.replace(built, current!, signal());
+  assert.deepEqual((await backend.images.list(signal())).builds.map((build) => [build.ref, build.builtElsewhere]), [[CUSTOM, undefined]]);
 });
 
 test("the doctor judges an image BB Box built by its age, and one it did not build only by the labels every image keeps", async () => {

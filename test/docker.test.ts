@@ -1056,7 +1056,7 @@ test("image operations on Docker: an image box, its commit as an image with its 
   const lines: string[] = [];
   const built = await images.build!(linux, "/plugin/setup", { bbUrl: "https://bb.example.com", log: (line) => lines.push(line), signal: signal() });
   assert.match(built.ref, /^bbbox\/linux:refresh-[0-9a-z]+$/);
-  assert.deepEqual(scripts[0]!.args, ["--bb-url", "https://bb.example.com", "--tag", built.ref, "linux"]);
+  assert.deepEqual(scripts[0]!.args, ["--bb-url", "https://bb.example.com", "--tag", built.ref, "--built-as", "bbbox/linux:1", "linux"]);
   assert.deepEqual([built.build, built.current, lines], ["build.20261003-021500-3f9c", false, ["built docker/build.sh"]]);
   const replaced = await images.replace(built, linux, signal());
   assert.deepEqual([replaced.ref, replaced.current, replaced.build], ["bbbox/linux:1", true, "build.20261003-021500-3f9c"]);
