@@ -615,8 +615,12 @@ function noProjectImage(box: Pick<BoxRecord, "name" | "image">): BoxError {
   return new BoxError("failed", `Box ${box.name}'s project image ${box.image?.name} is no longer available.`);
 }
 
-function homeAtRelease(box: Pick<BoxRecord, "threadId" | "usersMachine" | "deleteHome" | "keepHome">): "keep" | "delete" {
-  return (isUsersMachine(box) || box.keepHome === true) && box.deleteHome !== true ? "keep" : "delete";
+function wasRestoredFromItsGuest(box: Pick<BoxRecord, "restoredAt">): boolean {
+  return box.restoredAt !== undefined;
+}
+
+function homeAtRelease(box: Pick<BoxRecord, "threadId" | "usersMachine" | "deleteHome" | "keepHome" | "restoredAt">): "keep" | "delete" {
+  return (isUsersMachine(box) || box.keepHome === true || wasRestoredFromItsGuest(box)) && box.deleteHome !== true ? "keep" : "delete";
 }
 
 /** Whether boxes of `threadId` belong to a thread, as opposed to the spares or your machines. */
@@ -5950,7 +5954,7 @@ export class Boxes {
     for (const backend of this.#deps.backends.active()) {
       signal?.throwIfAborted();
       let held: HeldGuest[];
-      const addressesBefore = new Map((await this.all()).map((box) => [box.id, box.guest?.address]));
+      const addressesBefore = backend.addressesGivenByProvider ? new Map((await this.all()).map((box) => [box.id, box.guest?.address])) : null;
       try {
         held = await backend.held(signal);
       } catch (error) {
@@ -5975,7 +5979,7 @@ export class Boxes {
             seen.add(record.id);
             if (record.userspaceUpdate?.state === "updating" && !this.#work.has(record.id)) await this.#markUpdateCutShort(record);
             const settled = this.#work.has(record.id) ? record : ((await this.#observeIdle(record, signal, guest.power).catch((error) => this.#sweepReadFailed(error))) ?? record);
-            if (!this.#work.has(record.id)) await this.#recordAddressFound(settled, guest, addressesBefore.get(settled.id));
+            if (addressesBefore && !this.#work.has(record.id)) await this.#recordAddressFound(settled, guest, addressesBefore.get(settled.id));
             if (settled.resize?.state === "resizing" && !cutShortOf(settled)?.resize && !this.#work.has(record.id)) await this.#resizeCutShort(backend, settled, guest.size, signal, OUTSIDE_CHAIN);
             if ((settled.userspaceUpdate?.state === "updating" || settled.userspaceUpdate?.state === "unknown") && !this.#work.has(record.id)) await this.#userspaceUpdateCutShort(settled, signal, POWER_READ);
             // A ready box whose guest still has what its start lowered, as when bb-box restarted while it started (#888).
@@ -6197,7 +6201,7 @@ export class Boxes {
     });
   }
 
-  async #releaseLeftover(backend: Backend, guest: HeldGuest, reason: string, signal?: AbortSignal, ended = false, home = guest.owner ? homeAtRelease(guest.owner) : "delete"): Promise<boolean> {
+  async #releaseLeftover(backend: Backend, guest: HeldGuest, reason: string, signal?: AbortSignal, ended = false, home: "keep" | "delete" = guest.owner ? "keep" : "delete"): Promise<boolean> {
     const named = `guest ${guest.ref}${guest.owner ? ` of box ${guest.owner.boxId}` : ""}`;
     const copying = ended ? ((await this.#deps.holdKeptOn?.(backend.id, guest.ref, guest.owner?.boxId ?? null)) ?? null) : null;
     const keep = copying ?? this.#deps.keepsGuest?.(backend.id, guest.ref, ended) ?? null;

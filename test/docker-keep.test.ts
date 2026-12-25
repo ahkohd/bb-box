@@ -325,6 +325,43 @@ test("the sweep leaves an address that changed while the backend listed its boxe
   assert.equal((await state.boxes.find(box.id))?.guest?.address, "172.30.0.9");
 });
 
+test("the sweep leaves a box's address when its backend does not say which addresses it gave", async () => {
+  const fake = fakeDockerHost();
+  const state = dockerWorld(fake);
+  const { box } = await sourceMovedByDocker(state, fake);
+  Object.assign(state.backend, { addressesGivenByProvider: undefined });
+
+  await state.boxes.sweep();
+
+  assert.equal((await state.boxes.find(box.id))?.guest?.address, "172.30.0.2");
+});
+
+test("a start whose address cannot be read afterwards still succeeds, and the sweep records the address", async () => {
+  const fake = fakeDockerHost();
+  const state = dockerWorld(fake);
+  const { box, other } = await sourceMovedByDocker(state, fake);
+  await state.boxes.sweep();
+  await state.boxes.stop(THREAD, box.id);
+  await state.boxes.release(THREAD, other.id, "done", BY_COMMAND);
+  const cli = DockerCli.prototype;
+  const { inspect } = cli;
+  cli.inspect = async function (this: DockerCli, refs: readonly string[], signal?: AbortSignal) {
+    const found = await inspect.call(this, refs, signal);
+    if (found.some((container) => container.status === "running")) throw new Error("the Docker host did not answer");
+    return found;
+  };
+  try {
+    const started = await state.boxes.start(THREAD, box.id);
+    assert.deepEqual([started.state, started.guest?.address], ["ready", "172.30.0.3"]);
+  } finally {
+    cli.inspect = inspect;
+  }
+
+  await state.boxes.sweep();
+
+  assert.equal((await state.boxes.find(box.id))?.guest?.address, "172.30.0.2");
+});
+
 test("a Docker box's record takes the address its start gave it, and at the sweep the one a start outside BB Box gave it", async () => {
   const fake = fakeDockerHost();
   const state = dockerWorld(fake);

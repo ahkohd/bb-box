@@ -15,8 +15,10 @@ the old one.
 ## Decision
 
 - A start of a Docker box reads the address the container has then, and core
-  records it. The sweep records the address a backend lists for a running box,
-  so a start outside BB Box, as after the Docker host restarts, is seen too.
+  records it. The sweep records the address Docker lists for a running box, so a
+  start outside BB Box, as after the Docker host restarts, is seen too. It does
+  so only for a backend that says which addresses it gave: Proxmox lists the
+  address its settings give, and Tart one it read earlier.
 - The fork check takes a running source's address from the provider alone, when
   the provider also says which addresses it gave a guest. An address BB Box
   recorded earlier, for the box or with the snapshot, then counts as let go.
@@ -29,7 +31,5 @@ the old one.
 ## Consequences
 
 - A fork of a snapshot works after its running source moved to another address.
-- Tart does not say what it gave a guest, so its rule is unchanged. The sweep
-  now keeps its recorded addresses current too, so the check compares a fork
-  with the address the source had last, not with older ones.
+- Tart and Proxmox do not say what they gave a guest, so nothing changes there.
 - Each start of a Docker box reads its container once more.
