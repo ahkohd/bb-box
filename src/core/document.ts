@@ -13,7 +13,7 @@ import { TAILNET_CLIENT_ID, TAILNET_CLIENT_SECRET, exportedTailnet, keptTailnetS
 import { GENERAL_SECRETS, MAX_BOX_FILES, MAX_BOX_FILE_BYTES, contentKey, pathProblem, type BoxFileSetting } from "./box-files.ts";
 import { PRESETS, belowLeast, describeSize, fits, kindSizes, type KindSizesChange, type Preset, type SizeChange, type SizeChanges } from "./sizes.ts";
 import { PRODUCT } from "../brand.ts";
-import { KEPT_NOT_USED, keptUnknownKey, keyPath, ordinal, unknownKey, unnamedValue, type ProblemAt, type UnnamedProblem } from "./problems.ts";
+import { KEPT_NOT_USED, keyPath, ordinal, unknownKey, unnamedValue, type ProblemAt, type UnnamedProblem } from "./problems.ts";
 
 export const SCHEMA = 1;
 
@@ -1144,6 +1144,14 @@ function isFieldValue(value: unknown): value is FieldValue {
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean";
 }
 
+function declaredFields(fields: Readonly<Record<string, unknown>> | undefined, driver: BackendDriver<any>): Record<string, unknown> {
+  const declared: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(fields ?? {})) {
+    if (Object.hasOwn(driver.fields, key)) declared[key] = value;
+  }
+  return declared;
+}
+
 export function backendPart(backend: BackendConfig, driver: BackendDriver<any>, secrets: Secrets, backends: readonly BackendConfig[] = []): BackendPart {
   const filled = (descriptors: Readonly<Record<string, FieldDescriptor>>, set: Readonly<Record<string, unknown>>, secret: Readonly<Record<string, string>>) => {
     const fields: Record<string, FieldValue | undefined> = {};
@@ -1200,18 +1208,21 @@ export function exported(document: ConfigDocument, secrets: Secrets, drivers: re
     },
     backends: document.backends.map((backend) => {
       const driver = drivers.find((candidate) => candidate.type === backend.type);
+      const ownDescriptor = (key: string) => (driver && Object.hasOwn(driver.fields, key) ? driver.fields[key] : undefined);
       const fields: Record<string, FieldValue | SecretState> = {};
       const ownSecrets = secrets[backend.id];
       for (const [key, value] of Object.entries(backend.fields)) {
-        if (driver?.fields[key] && isSecret(driver.fields[key])) continue;
+        const descriptor = ownDescriptor(key);
+        if (descriptor && isSecret(descriptor)) continue;
         if (isSecretState(value) && ownSecrets && Object.hasOwn(ownSecrets, key)) continue;
         fields[key] = value;
       }
       for (const [key, descriptor] of Object.entries(driver?.fields ?? {})) {
-        if (isSecret(descriptor)) fields[key] = state(backend.id, key, ownSecrets?.[key] !== undefined);
+        if (isSecret(descriptor)) fields[key] = state(backend.id, key, ownSecrets !== undefined && Object.hasOwn(ownSecrets, key));
       }
       for (const key of Object.keys(ownSecrets ?? {})) {
-        if (driver?.fields[key] && isSecret(driver.fields[key])) continue;
+        const descriptor = ownDescriptor(key);
+        if (descriptor && isSecret(descriptor)) continue;
         if (!Object.hasOwn(fields, key)) fields[key] = state(backend.id, key, true);
       }
       return { ...backend, fields };
@@ -1248,11 +1259,13 @@ export function withoutSecrets(document: ConfigDocument, drivers: readonly Backe
     general: { ...document.general, ...(files ? { files } : {}), ...(tailnet ? { tailnet: { mode: tailnet.mode, ...(tailnet.tags ? { tags: tailnet.tags } : {}) } } : {}) },
     backends: document.backends.map((backend) => {
       const driver = drivers.find((candidate) => candidate.type === backend.type);
+      const ownDescriptor = (key: string) => (driver && Object.hasOwn(driver.fields, key) ? driver.fields[key] : undefined);
       const ownSecrets = secrets?.[backend.id];
       const fields: Record<string, FieldValue> = {};
       for (const [key, value] of Object.entries(backend.fields)) {
-        if (driver?.fields[key] && isSecret(driver.fields[key])) continue;
-        if (!driver?.fields[key] && isSecretState(value) && ownSecrets && Object.hasOwn(ownSecrets, key)) continue;
+        const descriptor = ownDescriptor(key);
+        if (descriptor && isSecret(descriptor)) continue;
+        if (!descriptor && isSecretState(value) && ownSecrets && Object.hasOwn(ownSecrets, key)) continue;
         fields[key] = value as FieldValue;
       }
       return { ...backend, fields };
@@ -1343,7 +1356,7 @@ export function checkDocument(
       else if (!isWhole(count, 0, MAX_WARM)) problem(`${path}.warm.${kind}`, `Keep 0 to ${MAX_WARM} warm ${kind} boxes.`);
     }
     if (driver.several) {
-      const own = driver.several(backend.fields ?? {});
+      const own = driver.several(declaredFields(backend.fields, driver));
       const host = `${backend.type} ${own}`;
       const other = own === null ? undefined : hosts.get(host);
       if (other !== undefined) problem(path, `${backend.id} and ${other} are both ${driver.label} on ${own || "the default host"}. Give each its own host, or remove one.`);
@@ -1355,35 +1368,31 @@ export function checkDocument(
       if (names.has(host.name)) problem(`${path}.hosts.${n}.name`, `Host ${host.name} is listed twice. Give each host its own name.`);
       names.add(host.name);
     }
-    const warn = (at: string, message: string, unnamed: UnnamedProblem) => problems.push({ path: at, message, unnamed, warning: true });
+    const warn = (at: string, message: string) => problems.push({ path: at, message, warning: true });
     const retired = driver.retiredFields ?? [];
-    const backendKeys = Object.keys(backend);
-    for (const key of backendKeys) {
+    for (const key of Object.keys(backend)) {
       if (BACKEND_KNOWN_KEYS.includes(key as (typeof BACKEND_KNOWN_KEYS)[number])) continue;
-      warn(`${path}.${key}`, `Backend ${backend.id} has unknown key "${key}". ${KEPT_NOT_USED}`, keptUnknownKey(path, backendKeys, key));
+      warn(`${path}.${key}`, `Backend ${backend.id} has unknown key "${key}". ${KEPT_NOT_USED}`);
     }
     const fieldKeys = Object.keys(backend.fields ?? {});
     const ownSecrets = secrets[backend.id] ?? {};
-    const extraSecretKeys = Object.keys(ownSecrets).filter((key) => !(driver.fields[key] && isSecret(driver.fields[key])) && !retired.includes(key) && !fieldKeys.includes(key));
-    const allFieldKeys = [...fieldKeys, ...extraSecretKeys];
+    const extraSecretKeys = Object.keys(ownSecrets).filter((key) => !(Object.hasOwn(driver.fields, key) && isSecret(driver.fields[key]!)) && !retired.includes(key) && !fieldKeys.includes(key));
     for (const key of fieldKeys) {
       if (Object.hasOwn(driver.fields, key) || retired.includes(key)) continue;
-      warn(`${path}.${key}`, `Backend ${backend.id} has unknown field "${key}". ${KEPT_NOT_USED}`, keptUnknownKey(`${path}.fields`, allFieldKeys, key));
+      warn(`${path}.${key}`, `Backend ${backend.id} has unknown field "${key}". ${KEPT_NOT_USED}`);
     }
     for (const key of extraSecretKeys) {
-      warn(`${path}.${key}`, `Backend ${backend.id} has unknown secret field "${key}". ${KEPT_NOT_USED}`, keptUnknownKey(`${path}.fields`, allFieldKeys, key));
+      warn(`${path}.${key}`, `Backend ${backend.id} has unknown secret field "${key}". ${KEPT_NOT_USED}`);
     }
     for (const [n, host] of (backend.hosts ?? []).entries()) {
       const at = `${path}.hosts.${n}`;
-      const hostKeys = Object.keys(host);
-      for (const key of hostKeys) {
+      for (const key of Object.keys(host)) {
         if (HOST_KNOWN_KEYS.includes(key as (typeof HOST_KNOWN_KEYS)[number])) continue;
-        warn(`${at}.${key}`, `Host ${host.name} of backend ${backend.id} has unknown key "${key}". ${KEPT_NOT_USED}`, keptUnknownKey(at, hostKeys, key));
+        warn(`${at}.${key}`, `Host ${host.name} of backend ${backend.id} has unknown key "${key}". ${KEPT_NOT_USED}`);
       }
-      const hostFieldKeys = Object.keys(host.fields ?? {});
-      for (const key of hostFieldKeys) {
+      for (const key of Object.keys(host.fields ?? {})) {
         if (Object.hasOwn(driver.hostFields ?? {}, key)) continue;
-        warn(`${at}.${key}`, `Host ${host.name} of backend ${backend.id} has unknown field "${key}". ${KEPT_NOT_USED}`, keptUnknownKey(`${at}.fields`, hostFieldKeys, key));
+        warn(`${at}.${key}`, `Host ${host.name} of backend ${backend.id} has unknown field "${key}". ${KEPT_NOT_USED}`);
       }
     }
     const parsed = driver.parse(backendPart(backend, driver, secrets, document.backends));
@@ -1400,8 +1409,8 @@ export function checkDocument(
     if (!next || next.type !== previous.type) continue;
     const driver = drivers.find((candidate) => candidate.type === previous.type);
     if (!driver?.keepsIdentityWhileInUse || !driver.several) continue;
-    const beforeId = driver.several(previous.fields ?? {});
-    const afterId = driver.several(next.fields ?? {});
+    const beforeId = driver.several(declaredFields(previous.fields, driver));
+    const afterId = driver.several(declaredFields(next.fields, driver));
     if (beforeId !== null && afterId !== null && beforeId !== afterId) {
       problem(`backends.${previous.id}`, `Backend ${previous.id} has ${plural(count, "box")} on ${beforeId}, so it cannot switch to ${afterId}. Release them first.`);
     }

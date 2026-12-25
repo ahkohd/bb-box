@@ -1,6 +1,5 @@
 import { GENERAL_SECRETS, contentKey } from "../core/box-files.ts";
 import { BACKEND_KNOWN_KEYS, HOST_KNOWN_KEYS, type BackendConfig, type ConfigDocument, type ImageConfig } from "../core/document.ts";
-import { ordinal } from "../core/problems.ts";
 import { TAILNET_CLIENT_ID, TAILNET_CLIENT_SECRET } from "../core/tailnet-settings.ts";
 import type { ConfigState, DraftRead, FieldView } from "../plugin/configuration.ts";
 import { PRESET_NAMES, isSecretField } from "./config.ts";
@@ -441,43 +440,35 @@ function unknownRemovals(state: ConfigState, read: DraftRead): Map<string, strin
   const backendKnown = new Set<string>(BACKEND_KNOWN_KEYS);
   const hostKnown = new Set<string>(HOST_KNOWN_KEYS);
   for (const before of state.document.backends) {
-    if (!state.drivers.some((driver) => driver.type === before.type)) continue;
+    const driver = state.drivers.find((candidate) => candidate.type === before.type);
+    if (!driver) continue;
     const after = read.document.backends.find((candidate) => candidate.id === before.id);
     if (!after || after.type !== before.type) continue;
     const place = backendName(state, before.id, new Map());
     const { fields, hostFields } = driverFields(state, before.type);
     const live = state.backends.find((candidate) => candidate.id === before.id);
     const secretKeys = new Set(live?.unknownSecretFields ?? []);
+    const retired = new Set(driver.retiredFields ?? []);
     const knownFields = new Set(fields.map((field) => field.key));
     const knownHostFields = new Set(hostFields.map((field) => field.key));
-    const beforeKeys = Object.keys(before);
-    beforeKeys.forEach((key, index) => {
-      if (!backendKnown.has(key) && !Object.hasOwn(after, key)) {
-        add(place, `The ${ordinal(index + 1)} key in backends.${before.id}`);
+    for (const key of Object.keys(before)) {
+      if (!backendKnown.has(key) && !Object.hasOwn(after, key)) add(place, `Unknown key ${key}`);
+    }
+    for (const key of Object.keys(before.fields)) {
+      if (!knownFields.has(key) && !secretKeys.has(key) && !retired.has(key) && !Object.hasOwn(after.fields, key)) {
+        add(place, `Unknown field ${key}`);
       }
-    });
-    const beforeFieldKeys = Object.keys(before.fields);
-    beforeFieldKeys.forEach((key, index) => {
-      if (!knownFields.has(key) && !secretKeys.has(key) && !Object.hasOwn(after.fields, key)) {
-        add(place, `The ${ordinal(index + 1)} key in backends.${before.id}.fields`);
-      }
-    });
-    (before.hosts ?? []).forEach((beforeHost, hostIndex) => {
+    }
+    for (const beforeHost of before.hosts ?? []) {
       const afterHost = (after.hosts ?? []).find((candidate) => candidate.name === beforeHost.name);
-      if (!afterHost) return;
-      const hostKeys = Object.keys(beforeHost);
-      hostKeys.forEach((key, index) => {
-        if (!hostKnown.has(key) && !Object.hasOwn(afterHost, key)) {
-          add(place, `The ${ordinal(index + 1)} key in backends.${before.id}.hosts.${hostIndex}`);
-        }
-      });
-      const hostFieldKeys = Object.keys(beforeHost.fields);
-      hostFieldKeys.forEach((key, index) => {
-        if (!knownHostFields.has(key) && !Object.hasOwn(afterHost.fields, key)) {
-          add(place, `The ${ordinal(index + 1)} key in backends.${before.id}.hosts.${hostIndex}.fields`);
-        }
-      });
-    });
+      if (!afterHost) continue;
+      for (const key of Object.keys(beforeHost)) {
+        if (!hostKnown.has(key) && !Object.hasOwn(afterHost, key)) add(place, `Host ${beforeHost.name} unknown key ${key}`);
+      }
+      for (const key of Object.keys(beforeHost.fields)) {
+        if (!knownHostFields.has(key) && !Object.hasOwn(afterHost.fields, key)) add(place, `Host ${beforeHost.name} unknown field ${key}`);
+      }
+    }
   }
   return removed;
 }

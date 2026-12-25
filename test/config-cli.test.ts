@@ -549,10 +549,10 @@ test("stored unknown backend keys survive CLI saves, warn without leaking names 
   assert.equal(shown.exitCode, 0);
   assert.match(shown.stdout ?? "", /Warnings:/);
   const warningsPart = (shown.stdout ?? "").split("Warnings:")[1] ?? "";
-  assert.match(warningsPart, /It is kept, not used\. A newer version of BB Box may have written it\. Its name is not shown, as it may be a secret\./);
-  assert.ok(!warningsPart.includes("some-future-field"));
-  assert.ok(!warningsPart.includes("future-secret"));
-  assert.ok(!warningsPart.includes("future-backend-key"));
+  assert.match(warningsPart, /backends\.fake\.some-future-field: Backend fake has unknown field "some-future-field"\. It is kept, not used\. A newer version of BB Box may have written it\./);
+  assert.match(warningsPart, /backends\.fake\.future-secret: Backend fake has unknown secret field "future-secret"\. It is kept, not used\. A newer version of BB Box may have written it\./);
+  assert.match(warningsPart, /backends\.fake\.future-backend-key: Backend fake has unknown key "future-backend-key"\. It is kept, not used\. A newer version of BB Box may have written it\./);
+  assert.doesNotMatch(warningsPart, /#\d+/);
   assert.ok(!(shown.stdout ?? "").includes(futureValue));
   assert.ok(!(shown.stdout ?? "").includes(futureSecret));
   assert.ok(!(shown.stdout ?? "").includes("FutureBackendObjV7m3"));
@@ -570,7 +570,7 @@ test("stored unknown backend keys survive CLI saves, warn without leaking names 
   const checked = await fresh.run(["config", "check", "keep-unknown.json"], dir);
   assert.equal(checked.exitCode, 0, checked.stdout ?? checked.stderr);
   assert.match(checked.stdout ?? "", /Warnings:/);
-  assert.ok(!(checked.stdout ?? "").includes("some-future-field"));
+  assert.match(checked.stdout ?? "", /backends\.fake\.some-future-field:/);
   assert.ok(!(checked.stdout ?? "").includes(futureValue));
 
   const checkedJson = await fresh.run(["config", "check", "keep-unknown.json", "--json"], dir);
@@ -750,21 +750,86 @@ test("config check reports omitted stored unknown keys without leaking names or 
   const checked = await run(["config", "check", "omit-b.json"], dir);
   assert.equal(checked.exitCode, 0, `${checked.stdout ?? ""}${checked.stderr ?? ""}`);
   assert.match(checked.stdout ?? "", /It would change:/);
-  assert.match(checked.stdout ?? "", /The 3rd key in backends\.fake\.fields: Removed/);
+  assert.match(checked.stdout ?? "", /Unknown field future-b: Removed/);
   assert.doesNotMatch(checked.stdout ?? "", /It would change nothing\./);
-  assert.doesNotMatch(checked.stdout ?? "", /The 4th key in backends\.fake\.fields/);
-  assert.ok(!(checked.stdout ?? "").includes("future-b"));
+  assert.doesNotMatch(checked.stdout ?? "", /future-secret.*Removed/);
+  assert.doesNotMatch(checked.stdout ?? "", /#\d+/);
   assert.ok(!(checked.stdout ?? "").includes("SecretLikeValueW4k9"));
 
   const unsetCheck = await run(["backend", "set", "fake", "--unset", "future-secret", "--check", "--json"]);
   assert.equal(unsetCheck.exitCode, 0, `${unsetCheck.stdout ?? ""}${unsetCheck.stderr ?? ""}`);
   const parsedUnsetCheck = JSON.parse(unsetCheck.stdout ?? "") as { changes: { path: string; words: string }[]; problems: { path: string; warning?: boolean }[] };
   assert.deepEqual(parsedUnsetCheck.changes, [{ path: "backends.fake.future-secret", words: "cleared" }]);
-  assert.equal(parsedUnsetCheck.problems.some((problem) => problem.path === "backends.fake.fields.#4"), false);
+  assert.equal(parsedUnsetCheck.problems.some((problem) => problem.path === "backends.fake.future-secret"), false);
 
   const unsetApply = await run(["backend", "set", "fake", "--unset", "future-secret", "--no-doctor", "--json"]);
   assert.equal(unsetApply.exitCode, 0, `${unsetApply.stdout ?? ""}${unsetApply.stderr ?? ""}`);
   assert.equal(loaded.configuration.secrets.fake?.["future-secret"], undefined);
+});
+
+test("kept-key warning names the real secret key instead of token, config apply of an unchanged export keeps every unknown key, and retired fields are not reported removed", async () => {
+  const { dir } = await start();
+  const root = tempDir("config-cli-named-warning");
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "bb-box",
+    sdk: {
+      threads: { get: async () => undefined },
+      system: { machineEnvironment: async () => ({ builtInGit: { status: "logged in", statusMessage: "" }, variables: [] }) },
+      projects: { list: async () => [], machineEnvironment: async () => ({ builtInGit: { status: "logged in", statusMessage: "" }, inheritedVariables: [], variables: [] }) },
+    } as never,
+  });
+  await bb.storage.kv.set(INSTALL_ID_KEY, "earlier05");
+  await bb.storage.kv.set("config/document", {
+    schema: 1,
+    revision: 1,
+    backends: [
+      {
+        id: "tart",
+        type: "tart",
+        enabled: true,
+        "future-backend-key": "kept-obj",
+        fields: { "linux-image": "example-linux", "future-field": "SecretFieldValueK2w1", "old-retired": true },
+        hosts: [
+          {
+            name: "mac1",
+            enabled: true,
+            "future-host-key": "kept-host-obj",
+            fields: {
+              address: "192.0.2.20",
+              user: "admin",
+              "host-keys": "192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMadeUpKeyForTestsOnly00000000000000000000",
+              "future-host-field": { a: 1 },
+            },
+          },
+        ],
+      },
+    ],
+    kinds: {},
+    general: {},
+  });
+  await bb.storage.kv.set("config/secrets", { tart: { "future-secret": "FutureStoredSecretQ9r3" } });
+  const tartWithRetired: BackendDriver<any> = { ...tartDriver, retiredFields: ["old-retired"] };
+  const loaded: BbBox = await setup(bb, { drivers: [tartWithRetired], daemonParent: join(root, "no-daemon") });
+  disposals.push(() => harness.lifecycle.dispose());
+  const run = (args: string[], cwd?: string) => harness.behavior.runCli(args, cwd ? { cwd } : undefined);
+
+  const exportedRaw = (await run(["config", "show", "--json"])).stdout ?? "";
+  writeFileSync(join(dir, "unchanged.json"), exportedRaw);
+  const checkedJson = JSON.parse((await run(["config", "check", "unchanged.json", "--json"], dir)).stdout ?? "") as { problems: { path: string; message: string; warning?: boolean }[]; changes: string };
+  assert.ok(checkedJson.problems.some((problem) => problem.warning && problem.path === "backends.tart.future-secret" && problem.message.includes("future-secret")));
+  assert.ok(checkedJson.problems.every((problem) => !problem.path.includes("#")));
+  assert.ok(!checkedJson.changes.includes("old-retired"), "retired field omitted from draft is not reported removed");
+
+  const applied = await run(["config", "apply", "unchanged.json"], dir);
+  assert.equal(applied.exitCode, 0, `${applied.stdout ?? ""}${applied.stderr ?? ""}`);
+  const after = loaded.configuration.document.backends[0] as unknown as Record<string, unknown>;
+  assert.equal(after["future-backend-key"], "kept-obj");
+  assert.equal((after.fields as Record<string, unknown>)["future-field"], "SecretFieldValueK2w1");
+  assert.equal("old-retired" in (after.fields as Record<string, unknown>), false);
+  const hostAfter = (after.hosts as Record<string, unknown>[])[0]!;
+  assert.equal(hostAfter["future-host-key"], "kept-host-obj");
+  assert.deepEqual((hostAfter.fields as Record<string, unknown>)["future-host-field"], { a: 1 });
+  assert.equal(loaded.configuration.secrets.tart?.["future-secret"], "FutureStoredSecretQ9r3");
 });
 
 test("a word the command line parser refuses is named by its place, never its text, plain or --json", async () => {

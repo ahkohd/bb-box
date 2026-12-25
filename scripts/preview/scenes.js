@@ -325,7 +325,7 @@ function configState(options = {}) {
         : { id: "proxmox-lxc", type: "proxmox-lxc", label: "Proxmox LXC", form: "LXC", state: "misconfigured", problems: [{ path: "backends.proxmox-lxc.token-secret", message: "Set the Proxmox API token secret." }], boxes: 0, kinds: [], doctor: null, warmShort: [] },
       { id: "tart", type: "tart", label: "Tart", form: "VM", state: "off", problems: [], boxes: 0, kinds: [], doctor: null, warmShort: [] },
     ],
-    problems: tokenSet ? [] : [{ path: "backends.proxmox-lxc.token-secret", message: "Set the Proxmox API token secret." }],
+    problems: options.problems ?? (tokenSet ? [] : [{ path: "backends.proxmox-lxc.token-secret", message: "Set the Proxmox API token secret." }]),
     migrated: { at: now - 3 * 3600_000, version: "0.2.0" },
   };
 }
@@ -1586,6 +1586,53 @@ export const scenes = {
       await wait(300);
       click(root, "button", "Advanced");
       await wait(300);
+    },
+  },
+  "settings-kept-keys": {
+    slot: "settings",
+    width: 860,
+    props: {},
+    rpc: rpc([], {
+      config: {
+        drivers: [NAMESPACE_DRIVER],
+        kinds: [
+          ...KIND_INFO,
+          { id: "linux-desktop-wayland-cpu", label: "Linux desktop (Wayland)", description: "A Linux desktop on Wayland, drawn by the CPU.", gpu: false, desktop: true, os: "linux", arch: "x86_64", features: [], docker: false, drivers: ["namespace"], spares: { ready: 0, making: 0 } },
+          { id: "ios", label: "iOS", description: "An iOS Simulator device.", gpu: false, desktop: true, os: "macos", arch: "arm64", features: [], docker: false, drivers: ["namespace"], spares: { ready: 0, making: 0 } },
+        ],
+        document: {
+          schema: 1,
+          revision: 4,
+          backends: [
+            { id: "namespace", type: "namespace", enabled: true, fields: { token: { set: true }, "some-future-field": true, "future-secret": { set: true } } },
+          ],
+          kinds: {},
+          general: {},
+        },
+        backends: [
+          {
+            id: "namespace",
+            type: "namespace",
+            label: "Namespace",
+            form: "VM",
+            state: "active",
+            problems: [],
+            boxes: 1,
+            kinds: ["macos", "macos-desktop", "ios"],
+            doctor: { report: { ok: true, summary: "Namespace answers", checks: [{ id: "namespace.api", name: "Namespace API", status: "ok", detail: "Namespace answered.", fix: null }], notes: [] }, at: now - 60_000 },
+            warmShort: [],
+            unknownSecretFields: ["future-secret"],
+          },
+        ],
+        problems: [
+          { path: "backends.namespace.some-future-field", message: 'Backend namespace has unknown field "some-future-field". It is kept, not used. A newer version of BB Box may have written it.', warning: true },
+          { path: "backends.namespace.future-secret", message: 'Backend namespace has unknown secret field "future-secret". It is kept, not used. A newer version of BB Box may have written it.', warning: true },
+        ],
+      },
+    }),
+    after: async (root) => {
+      root.querySelector('button[aria-label="Namespace"]')?.click();
+      await wait(400);
     },
   },
   "settings-backend-kinds": {

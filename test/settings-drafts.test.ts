@@ -1044,3 +1044,47 @@ test("a backend added elsewhere with the ID a setup would take is a conflict, ne
   assert.equal(registry.part(single).outcome?.kind, "conflicts");
   assert.equal(server.stored().backends.find((backend) => backend.id === "cloud")?.enabled, false, "the one added elsewhere is kept as it was");
 });
+
+test("saving a draft from the settings page keeps unknown backend key, field, host key, host field and secret", async () => {
+  const clock = { now: 1_800_000_000_000 };
+  const kv = new MemoryStorage();
+  const drivers = [cloudDriver("cloud", false)];
+  await kv.set("config/document", {
+    schema: 1,
+    revision: 1,
+    backends: [
+      {
+        id: "cloud",
+        type: "cloud",
+        enabled: true,
+        "future-backend-key": "kept-backend",
+        fields: { host: "https://one.example", "future-field": { nested: true } },
+        hosts: [{ name: "mac-1", enabled: true, "future-host-key": 42, fields: { address: "mac-1.example", "future-host-field": ["x"] } }],
+      },
+    ],
+    kinds: {},
+    general: {},
+  });
+  await kv.set("config/secrets", { cloud: { token: "made-up-cloud-token", "future-secret": "made-up-future-secret" } });
+  const backends = new Backends({ storage: new MemoryStorage(), installId: "i1", logError: () => {} });
+  const configuration = await Configuration.load({ kv, backends, drivers, boxes: async () => [], changed: () => {}, logError: () => {}, now: () => clock.now });
+  const storage = new MemoryDraftStorage();
+  const transport: SaveTransport = {
+    read: () => configuration.state(),
+    apply: (request) => configuration.apply(request.draft, request.revision, { id: request.operation, submission: request.submission }),
+  };
+  const registry = new DraftRegistry({ storage, now: () => clock.now, newId: () => `op-${++ids}`, later: () => {} });
+  registry.connect(transport);
+  registry.observe(await configuration.state());
+  registry.set(backendPart("cloud"), backendFieldPath("cloud", "host"), plain("https://two.example"));
+  await registry.save(backendPart("cloud"));
+  assert.equal(registry.part(backendPart("cloud")).outcome?.kind, "saved");
+  const saved = configuration.document.backends[0] as unknown as Record<string, unknown>;
+  assert.equal((saved.fields as Record<string, unknown>).host, "https://two.example");
+  assert.equal(saved["future-backend-key"], "kept-backend");
+  assert.deepEqual((saved.fields as Record<string, unknown>)["future-field"], { nested: true });
+  const savedHost = (saved.hosts as Record<string, unknown>[])[0]!;
+  assert.equal(savedHost["future-host-key"], 42);
+  assert.deepEqual((savedHost.fields as Record<string, unknown>)["future-host-field"], ["x"]);
+  assert.equal(configuration.secrets.cloud?.["future-secret"], "made-up-future-secret");
+});

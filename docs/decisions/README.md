@@ -153,3 +153,4 @@ which records still stand as written. The current design as a whole is in
 | [146](146-a-docker-box-can-keep-its-home-in-a-volume-and-be-rebuilt-on-a-new-image.md) | A Docker box can keep its home in a volume and be rebuilt on a new image | Proposed; extends 041, 113, 125 and 136; partly superseded by 147 on readiness and rollback, and by 148 on a box whose record was lost |
 | [147](147-a-rebuild-keeps-the-original-until-the-replacement-is-checked.md) | A rebuild keeps the original until the replacement is checked | Proposed; partly supersedes 146 on readiness and rollback |
 | [148](148-a-box-whose-record-was-lost-keeps-its-home.md) | A box whose record was lost keeps its home | Accepted; partly supersedes 146 on the release of a box whose record was lost |
+| [149](149-stored-unknown-backend-keys-are-kept-and-warn.md) | Stored unknown backend keys are kept and warn | Accepted; extends 029 |

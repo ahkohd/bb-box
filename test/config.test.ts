@@ -1253,6 +1253,39 @@ test("new or changed unknown keys block saves even on an off backend with no box
   assert.deepEqual(blocking(keptAll, kept.document, noneInUse, DRIVERS), []);
 });
 
+test("driver.several receives only declared fields in both duplicate and identity-change checks", () => {
+  const seenKeys: string[][] = [];
+  const docker = DRIVERS.find((driver) => driver.type === "docker")!;
+  const recordingDriver = {
+    ...docker,
+    keepsIdentityWhileInUse: true,
+    several: (fields: Readonly<Record<string, unknown>>) => {
+      seenKeys.push(Object.keys(fields));
+      return typeof fields.host === "string" ? fields.host : "";
+    },
+  };
+  const previous: ConfigDocument["backends"][number] = {
+    id: "docker",
+    type: "docker",
+    enabled: true,
+    fields: { host: "ssh://box@192.0.2.1", "future-field": true, constructor: "ignored" },
+  };
+  const next: ConfigDocument = {
+    schema: 1,
+    revision: 2,
+    backends: [{ ...previous, fields: { host: "ssh://box@192.0.2.2", "future-field": true, toString: "ignored" } }],
+    kinds: {},
+    general: {},
+  };
+  checkDocument(next, {}, [recordingDriver], {
+    backends: new Map([["docker", 1]]),
+    hosts: new Map(),
+    previousBackends: [previous],
+  });
+  assert.equal(seenKeys.length, 3);
+  for (const keys of seenKeys) assert.deepEqual(keys, ["host"]);
+});
+
 test("the configuration takes several Docker backends, one per host, and still one of any other type (042)", () => {
   const docker = (id: string, host?: string) => ({ id, type: "docker", enabled: true, fields: host === undefined ? {} : { host } });
   const problems = (backends: unknown[]) =>
