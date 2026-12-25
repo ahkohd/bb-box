@@ -92,7 +92,7 @@ import { DockerCli, LABELS, NO_SUCH, abortable, sshReuse, type ContainerInfo, ty
 import { BOX_START, boxVolumeName, containerName, createArgs, dockerVolumeCreateArgs, dockerVolumesOfArgs, HOME_FOLDER, HOME_LABEL, homeVolumeCreateArgs, homeVolumeName, homeVolumesArgs, hostnameOf, isParkedName, parkedName, REBUILD_ATTEMPT_LABEL, REBUILD_FROM_LABEL, VOLUME_OF, type BoxContainerSettings, type FirstStart } from "./box-container.ts";
 import { containerLxcfsProbeArgs, lxcfsFromContainerProbe, lxcfsFromProbe, lxcfsProbeArgs, type LxcfsOnHost } from "./lxcfs.ts";
 import { allotCpus, cpusBothAllow, cpusToPinTo, daemonCpusFromRefusal, formatCpuList, hostCpusFromProbe, movesOntoFreeCpus, resizeCpus, type CpuList } from "./cpus.ts";
-import { builtByBbBox } from "./own-image.ts";
+import { builtByBbBox, IMAGE_FORMAT, imageFacts, NO_SUCH_IMAGE } from "./own-image.ts";
 import { BB_MACHINE, DOCKER_KINDS, IMAGE_VERSION, type DockerConfig, type DockerKind } from "./config.ts";
 import { judgeImage, recordFromJson, type ImageRecord } from "../images.ts";
 import { CURSOR_HELPER, ImageFile, SELKIES_DISPLAY, followPointer, SelkiesPresence, WAYLAND_SELKIES_DISPLAY, selkiesDisplay } from "../selkies.ts";
@@ -449,22 +449,7 @@ function ownerOf(labels: Readonly<Record<string, string>>): BoxOwner | null {
 
 /** Where #imageLabels keeps the image's size beside its labels. */
 const SIZE = Symbol("size");
-
-/** What `docker image inspect` gives of an image: its size in bytes, then its labels. */
-const IMAGE_FORMAT = "{{.Size}} {{json .Config.Labels}}";
-
-/** An image's labels and size, from `docker image inspect --format IMAGE_FORMAT`. */
-function imageFacts(text: string): { labels: Record<string, unknown>; sizeBytes: number | null } {
-  const space = text.indexOf(" ");
-  const size = Number(text.slice(0, space));
-  let labels: Record<string, unknown> = {};
-  try {
-    labels = (JSON.parse(text.slice(space + 1)) as Record<string, unknown> | null) ?? {};
-  } catch {
-    // An image without labels prints null.
-  }
-  return { labels, sizeBytes: space > 0 && Number.isFinite(size) && size > 0 ? size : null };
-}
+const BUILT_BY_BB_BOX = Symbol("built by BB Box");
 
 /**
  * An image's record with Docker's size of the image (#474): what finalizing
@@ -2935,11 +2920,11 @@ export class DockerBackend implements Backend {
             continue;
           }
           existingImages.push(image);
-          const { labels, sizeBytes } = imageFacts(result.stdout.trim());
+          const { labels, sizeBytes, contents } = imageFacts(result.stdout.trim());
           const gpuDesktops = image === this.#config.images["linux-desktop"];
           if (gpuDesktops) this.#gpuBusId = labels[LABELS.gpuBusId] === "1";
           const built = labels[LABELS.imageVersion];
-          if (!builtByBbBox(image, labels)) {
+          if (!builtByBbBox(image, labels, contents)) {
             const missing = built === IMAGE_VERSION ? [] : ["bbbox.image-version"];
             if (labels["bbbox.fork-hold"] !== "1") missing.push("bbbox.fork-hold");
             imageChecks.push(makeCheck(
@@ -3891,14 +3876,14 @@ export class DockerBackend implements Backend {
   }
 
   /** An image's labels, or null when the host has no such image. */
-  async #imageLabels(ref: string, signal?: AbortSignal): Promise<(Record<string, unknown> & { readonly [SIZE]?: number | null }) | null> {
+  async #imageLabels(ref: string, signal?: AbortSignal): Promise<(Record<string, unknown> & { readonly [SIZE]?: number | null; readonly [BUILT_BY_BB_BOX]: boolean }) | null> {
     const result = await this.#cli.run(["image", "inspect", "--format", IMAGE_FORMAT, ref], { timeoutMs: 30_000, signal });
     if (result.exitCode !== 0) {
       if (/No such image|not found|No such object/i.test(result.stderr) || !result.stderr.trim()) return null;
       throw this.#cli.error("docker image inspect", result);
     }
-    const { labels, sizeBytes } = imageFacts(result.stdout.trim());
-    return { ...labels, [SIZE]: sizeBytes };
+    const { labels, sizeBytes, contents } = imageFacts(result.stdout.trim());
+    return { ...labels, [SIZE]: sizeBytes, [BUILT_BY_BB_BOX]: builtByBbBox(ref, labels, contents) };
   }
 
   #imageBuild(ref: string, kind: string, image: string, labels: Record<string, unknown> & { readonly [SIZE]?: number | null }, current: boolean): ImageBuild {
@@ -3931,7 +3916,7 @@ export class DockerBackend implements Backend {
       const labels = await this.#imageLabels(image, signal);
       const kind = DOCKER_KINDS.find((candidate) => this.#config.images[candidate] === image)!;
       if (!labels) builds.push({ ref: image, image: "standard", kind, build: null, record: null, current: true });
-      else if (builtByBbBox(image, labels)) builds.push(this.#imageBuild(image, kind, "standard", labels, true));
+      else if (labels[BUILT_BY_BB_BOX]) builds.push(this.#imageBuild(image, kind, "standard", labels, true));
       else builds.push(await this.#customImageBuild(image, kind, labels, signal));
     }
     builds.push(...(await this.#refreshBuilds(signal)));
@@ -4041,11 +4026,29 @@ export class DockerBackend implements Backend {
    */
   async #replaceImage(build: ImageBuild, current: ImageBuild, signal: AbortSignal): Promise<ImageBuild> {
     if (!current.current || build.current) throw new Error(`${current.ref} is not a configured image, or ${build.ref} is one.`);
-    const old = (await this.#cli.run(["image", "inspect", "--format", "{{.Id}}", current.ref], { timeoutMs: 30_000, signal })).stdout.trim();
+    const old = await this.#standardImageAt(current.ref, signal);
+    if (old === "custom") throw new Error(`The image ${current.ref} on ${this.#host} was replaced during its refresh by one ${PRODUCT} did not build, so ${PRODUCT} left it.`);
     await this.#cli.ok(["image", "tag", build.ref, current.ref], { timeoutMs: 60_000, signal });
     await this.#cli.ok(["image", "rm", build.ref], { timeoutMs: 60_000, signal });
-    if (old) await this.#cli.run(["image", "rm", old], { timeoutMs: 120_000, signal });
+    if (old && (await this.#hasNoNames(old.id, signal))) await this.#cli.run(["image", "rm", old.id], { timeoutMs: 120_000, signal });
     return { ...build, ref: current.ref, image: "standard", current: true };
+  }
+
+  async #standardImageAt(ref: string, signal?: AbortSignal): Promise<{ readonly id: string } | "custom" | null> {
+    const read = await this.#cli.run(["image", "inspect", "--format", `{{.ID}} ${IMAGE_FORMAT}`, ref], { timeoutMs: 30_000, signal });
+    if (read.exitCode !== 0) {
+      if (NO_SUCH_IMAGE.test(read.stderr)) return null;
+      throw this.#cli.error("docker image inspect", read);
+    }
+    const [id = ""] = read.stdout.split(" ", 1);
+    const { labels, contents, readable } = imageFacts(read.stdout.slice(id.length + 1).trim());
+    if (!id || !readable || read.stdoutTruncated) throw new Error(`${PRODUCT} could not read what the image ${ref} on ${this.#host} holds, so it left it.`);
+    return builtByBbBox(ref, labels, contents) ? { id } : "custom";
+  }
+
+  async #hasNoNames(imageId: string, signal?: AbortSignal): Promise<boolean> {
+    const tags = await this.#cli.run(["image", "inspect", "--format", "{{json .RepoTags}}", imageId], { timeoutMs: 30_000, signal });
+    return tags.exitCode === 0 && ["[]", "null"].includes(tags.stdout.trim());
   }
 
   /** Removes an image box, a captured image or a refresh's build of this install's, and nothing else. */

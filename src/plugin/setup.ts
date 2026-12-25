@@ -59,6 +59,7 @@ import { registerTerminals, type Terminals } from "./terminal.ts";
 import { Enrolment, MACHINE_PROVIDER_ID, type HostApi, type JoinAgain, type JoinAlarm } from "./enrol.ts";
 import { CALL_TIMEOUT_MS, Holders, RETIRED_TITLE, type RetiredTerminals } from "./holder.ts";
 import { DockerCli, type DockerInfo } from "../backends/docker/cli.ts";
+import { IMAGE_FORMAT } from "../backends/docker/own-image.ts";
 import { machineDockerHost } from "../backends/docker/config.ts";
 import { dockerDriver } from "../backends/docker/index.ts";
 import { backendPart } from "../core/document.ts";
@@ -72,7 +73,7 @@ import { MSB_ROUTE, msbClientArgv, refuseMsb } from "../relay/msb.ts";
 import { NAME_WINDOWS_SCRIPT, parseNamed } from "../backends/windows.ts";
 import { abortable } from "../core/abortable.ts";
 import { DESKTOP_ON_DEMAND, DockerHosts, backendOn, desktopsOnDemand, machineOffline, withDesktopImage, withDockerHost, withoutDesktopImage, type DesktopOnDemandKind, type MachineRecord, MachineNames, MachinePlatforms } from "./docker-hosts.ts";
-import { bbAppDigest, DockerImages, outdated } from "./docker-images.ts";
+import { bbAppDigest, DockerImages, needsBuild } from "./docker-images.ts";
 import { hostContract } from "../host/contract.ts";
 import { Refreshing } from "./refreshing.ts";
 import type { DesktopOnDemandView, KindCards, ThreadOnBox } from "./contract.ts";
@@ -1555,11 +1556,8 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       await machines.ready(hostId);
       return relay.address(hostId);
     },
-    async stale(hostId, image, app) {
-      const result = await new DockerCli(relay.address(hostId)).run(["image", "inspect", "--format", "{{json .Config.Labels}}", image], { timeoutMs: 30_000 });
-      if (result.exitCode !== 0) return true;
-      const labels = (JSON.parse(result.stdout || "null") as Record<string, unknown> | null) ?? {};
-      return outdated(labels, app);
+    async stale(dockerHost, image, app) {
+      return needsBuild(image, await new DockerCli(dockerHost).run(["image", "inspect", "--format", IMAGE_FORMAT, image], { timeoutMs: 30_000 }), app);
     },
     appUrl: () => bb.server.experimental_appUrl,
     appDigest: bbAppDigest,
