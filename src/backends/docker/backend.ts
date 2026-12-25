@@ -2228,8 +2228,9 @@ export class DockerBackend implements Backend {
         throw error;
       }
     }
+    const address = await this.#addressAfterStart(found.id, signal);
     const held = typeof guest.data?.card === "string" ? guestCard(guest) : null;
-    if (!held) return;
+    if (!held) return address;
     if (found.labels[REBUILD_ATTEMPT_LABEL]) await this.#writeEnvironment(found.id, held.card, signal);
     const stored = await this.#partOf(found);
     const check = await this.#checkCard(found.id, held.card, signal);
@@ -2237,9 +2238,17 @@ export class DockerBackend implements Backend {
     const kept = withoutGpuFacts(guest.facts);
     const reach = (guest.facts ?? []).filter((fact) => fact.label === CARDS_FACT);
     return {
+      ...address,
       facts: [{ label: GPU_FACT, value: factWords(stored.part, known, check) }, { label: GPU_CHECK_FACT, value: seeItWords({ uuid: held.card, uuidKnown: true, index: null }) }, ...reach, ...kept],
       claim: claimOf(held.card, stored.part, stored.generation),
     };
+  }
+
+  async #addressAfterStart(containerId: string, signal?: AbortSignal): Promise<Pick<Started, "address">> {
+    this.#info ??= await this.#cli.info(signal).catch(() => null);
+    const [container] = await this.#cli.inspect([containerId], signal);
+    const address = container ? this.#address(container) : null;
+    return address ? { address } : {};
   }
 
   async stop(guest: Guest, signal?: AbortSignal): Promise<void> {
