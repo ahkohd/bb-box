@@ -313,8 +313,8 @@ test("the sweep leaves an address that changed while the backend listed its boxe
   const { box } = await sourceMovedByDocker(state, fake);
   const held = state.backend.held.bind(state.backend);
   Object.assign(state.backend, {
-    held: async (signal?: AbortSignal) => {
-      const listed = await held(signal);
+    held: async () => {
+      const listed = await held();
       await state.boxes.update((await state.boxes.find(box.id))!, (current) => ({ guest: { ...current.guest!, address: "172.30.0.9" } }));
       return listed;
     },
