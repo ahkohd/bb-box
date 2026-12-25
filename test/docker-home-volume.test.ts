@@ -1190,6 +1190,20 @@ test("a box without a home volume is reached by its container's name, so one mad
   assert.equal(await said(), "works\n");
 });
 
+test("a rebuilt box whose record names no container ID, as an older version writes it, stops, starts and rebuilds", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const box = await readyBox(state);
+  await state.boxes.rebuild(THREAD, box.id, BY_COMMAND);
+  await state.boxes.update(box, (current) => ({ guest: { ...current.guest!, data: { box: box.id } } }));
+  await state.restart();
+  await state.boxes.sweep();
+  await state.boxes.stop(THREAD, box.id);
+  assert.equal((await state.boxes.start(THREAD, box.id)).state, "ready");
+  assert.equal((await state.boxes.rebuild(THREAD, box.id, BY_COMMAND)).box.state, "ready");
+  assert.deepEqual(fake.containers(), [box.guest!.ref]);
+});
+
 test("commands of a box recorded before container IDs inspect nothing first", async () => {
   const fake = fakeDockerHost();
   const backend = backendOn(fake, {});

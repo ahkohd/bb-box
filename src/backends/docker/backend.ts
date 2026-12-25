@@ -2155,7 +2155,7 @@ export class DockerBackend implements Backend {
       const current = await this.#owned(name, boxId, signal);
       const found = current ?? (boxId ? await this.#recoverParked(guest, boxId, signal) : null);
       if (this.#rebuilding.has(name)) return "unknown";
-      if (found?.labels[REBUILD_ATTEMPT_LABEL] && found.id !== guest.data?.containerId) return "unknown";
+      if (found?.labels[REBUILD_ATTEMPT_LABEL] && !(await this.#isGuestsContainer(guest, found, boxId, signal))) return "unknown";
       return found ? powerOf(found.status) : null;
     } catch (error) {
       if (signal?.aborted) throw error;
@@ -2170,8 +2170,7 @@ export class DockerBackend implements Backend {
     const found = current ?? (boxId ? await this.#recoverParked(guest, boxId, signal) : null);
     if (!found) throw this.#gone(guest);
     this.#needRebuildGuest(guest, found.id);
-    const recorded = guest.data?.containerId;
-    if ((keepsHomeInVolume(guest) || found.labels[REBUILD_ATTEMPT_LABEL]) && recorded !== found.id) throw this.#gone(guest);
+    if (!(await this.#isGuestsContainer(guest, found, boxId, signal))) throw this.#gone(guest);
     await this.#cli.ok(["container", "start", found.id], { timeoutMs: 120_000, signal });
     await this.#ready(found.id, deadline, signal);
     const profile = found.labels[LABELS.sandboxAppArmor];
@@ -2537,6 +2536,13 @@ export class DockerBackend implements Backend {
     );
     // No SSH server runs in a box, and its Docker is reached only through it, so only BB's server reaches it.
     return { command, displays, access: null };
+  }
+
+  async #isGuestsContainer(guest: Guest, found: ContainerInfo, boxId: string | null, signal?: AbortSignal): Promise<boolean> {
+    const recorded = guest.data?.containerId;
+    if (recorded === found.id) return true;
+    if (!found.labels[REBUILD_ATTEMPT_LABEL]) return !keepsHomeInVolume(guest);
+    return recorded === undefined && !(await this.#owned(parkedName(guest.ref), boxId, signal, true));
   }
 
   #needRebuildGuest(guest: Guest, containerId?: string): void {
