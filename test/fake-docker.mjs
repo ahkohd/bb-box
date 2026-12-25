@@ -792,6 +792,10 @@ function container(command, rest) {
     }
     case "commit": {
       if (host.failSnapshotCommit) fail("Snapshot commit failed");
+      if (host.prunesDuringCommits) {
+        write("host.json", { ...host, prunesDuringCommits: host.prunesDuringCommits - 1 });
+        fail("Error response from daemon: failed to export layer: CreateDiff: failed to commit: rename /var/lib/containerd/io.containerd.content.v1.content/ingest/0a1b/data /var/lib/containerd/io.containerd.content.v1.content/blobs/sha256/2c3d: no such file or directory");
+      }
       // The image of a container: its image's labels, the container's, then each --change LABEL.
       const [ref, tag] = rest.filter((arg, i) => !arg.startsWith("--") && rest[i - 1] !== "--change");
       const found = find(ref) ?? fail(`Error response from daemon: No such container: ${ref}`);
