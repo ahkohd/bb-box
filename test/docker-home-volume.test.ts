@@ -1666,3 +1666,93 @@ test("an anonymous VOLUME at /home/box is never reported as a kept home volume o
   await state.boxes.release(OPERATOR, box.id, "removed", BY_COMMAND, { deleteHome: false });
   assert.ok(!(anonymous.Name! in volumes(fake)));
 });
+
+test("an unchecked retry during an in-progress sweep keeps the home volume, and a conflicting retry after deletion starts is refused", async () => {
+  const fake = fakeDockerHost();
+  const state = worldOn(fake);
+  const backend = state.backend as unknown as DockerBackend;
+
+  const first = await machine(state);
+  const firstVolume = homeVolumeName(first.id);
+  execFileSync(fake.binary, ["container", "create", "--name", "backup-1", "--cpus", "1", "--memory", "1024m", "--network", "bbbox", "--volume", `${firstVolume}:/from:ro`, "bbbox/linux:1"]);
+
+  const failedFirst = await state.boxes.release(OPERATOR, first.id, "removed", BY_COMMAND, { deleteHome: true });
+  assert.equal(failedFirst?.state, "releasing");
+  assert.equal(failedFirst?.deleteHome, true);
+  assert.deepEqual(homes(fake), [firstVolume]);
+
+  const originalPower = backend.power.bind(backend);
+  let powerEntered!: () => void;
+  const waitingInPower = new Promise<void>((resolve) => {
+    powerEntered = resolve;
+  });
+  let resumePower!: () => void;
+  const powerGate = new Promise<void>((resolve) => {
+    resumePower = resolve;
+  });
+  let heldPowerOnce = false;
+  backend.power = async (guest, stops) => {
+    if (!heldPowerOnce && guest.ref === first.guest!.ref) {
+      heldPowerOnce = true;
+      powerEntered();
+      await powerGate;
+    }
+    return originalPower(guest, stops);
+  };
+
+  const sweepFirst = state.boxes.sweep();
+  await waitingInPower;
+
+  const uncheckedRetry = state.boxes.release(OPERATOR, first.id, "removed again", BY_COMMAND, { deleteHome: false });
+  while ((await state.boxes.find(first.id))?.deleteHome !== false) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  execFileSync(fake.binary, ["container", "rm", "--force", "backup-1"]);
+  resumePower();
+
+  const [retriedResult] = await Promise.all([uncheckedRetry, sweepFirst]);
+  backend.power = originalPower;
+  assert.equal(retriedResult, null);
+  assert.equal(await state.boxes.find(first.id), null);
+  assert.ok(homes(fake).includes(firstVolume), "home volume was kept when unchecked retry arrived before deletion started");
+
+  const second = await machine(state);
+  const secondVolume = homeVolumeName(second.id);
+  execFileSync(fake.binary, ["container", "create", "--name", "backup-2", "--cpus", "1", "--memory", "1024m", "--network", "bbbox", "--volume", `${secondVolume}:/from:ro`, "bbbox/linux:1"]);
+
+  const failedSecond = await state.boxes.release(OPERATOR, second.id, "removed", BY_COMMAND, { deleteHome: true });
+  assert.equal(failedSecond?.state, "releasing");
+  execFileSync(fake.binary, ["container", "rm", "--force", "backup-2"]);
+
+  const originalReleaseStorage = backend.releaseStorage.bind(backend);
+  let storageEntered!: () => void;
+  const waitingInStorage = new Promise<void>((resolve) => {
+    storageEntered = resolve;
+  });
+  let resumeStorage!: () => void;
+  const storageGate = new Promise<void>((resolve) => {
+    resumeStorage = resolve;
+  });
+  let heldStorageOnce = false;
+  backend.releaseStorage = async (guest, releaseHooks) => {
+    if (!heldStorageOnce && guest.ref === second.guest!.ref) {
+      heldStorageOnce = true;
+      assert.equal(releaseHooks?.home, "delete");
+      storageEntered();
+      await storageGate;
+    }
+    return originalReleaseStorage(guest, releaseHooks);
+  };
+
+  const sweepSecond = state.boxes.sweep();
+  await waitingInStorage;
+
+  await assert.rejects(
+    state.boxes.release(OPERATOR, second.id, "removed again", BY_COMMAND, { deleteHome: false }),
+    (error: unknown) => error instanceof BoxError && error.code === "not_ready",
+  );
+  resumeStorage();
+  await sweepSecond;
+  backend.releaseStorage = originalReleaseStorage;
+  assert.ok(!homes(fake).includes(secondVolume), "in-flight deletion finished");
+});

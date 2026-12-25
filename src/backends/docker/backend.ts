@@ -2521,11 +2521,16 @@ export class DockerBackend implements Backend {
   }
 
   async homeVolumeNow(guest: Guest, signal?: AbortSignal): Promise<string | null | undefined> {
-    if (guest.homeVolume !== undefined) return guest.homeVolume;
-    const boxId = this.#boxOf(guest);
-    const found = await this.#owned(guest.ref, boxId, signal, true).catch(() => null);
-    if (!found) return undefined;
-    return this.#ownedHomeVolume(found, boxId, signal).catch(() => undefined);
+    let boxId = this.#boxOf(guest);
+    if (!boxId) {
+      const found = await this.#owned(guest.ref, null, signal, true).catch(() => null);
+      boxId = found?.labels[LABELS.box] ?? null;
+    }
+    if (!boxId) return undefined;
+    const volume = homeVolumeName(boxId);
+    const labels = await this.#dockerVolumeLabels(volume, signal).catch(() => undefined);
+    if (labels === undefined) return undefined;
+    return labels && this.#isOwnHome(boxId, labels) ? volume : null;
   }
 
   /** This install's containers, from their labels. */

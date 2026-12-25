@@ -1636,6 +1636,7 @@ export class Boxes {
   readonly #updating = new Map<string, AbortController>();
   readonly #resizing = new Map<string, AbortController>();
   readonly #rebuilds = new Map<string, AbortController>();
+  readonly #releasingHome = new Map<string, "keep" | "delete">();
   /** Reconnects of BB machines after a start or a claim in this process, while they run. */
   readonly #reconnects = new Map<string, Promise<void>>();
   /** By box, the jobs whose results bb-box has, which its next command removes, and whether a command has pruned old ones since this process started (#405). */
@@ -3914,19 +3915,36 @@ export class Boxes {
 
   /** Every release starts here, and logs why: who asked, or what bb-box needed. */
   async #release(box: BoxRecord, why: string, who: Actor = byBbBox(why), check: GuestCheck = RELEASE_GUEST, deleteHome = false): Promise<BoxRecord | null> {
-    const marked = await this.update(box, (current) =>
-      stillDue(current, check)
-        ? {
-            state: "releasing",
-            releaseRequestedAt: current.releaseRequestedAt ?? this.#now(),
-            deleteHome,
-            ...(check.is === "collect" && ownedByThread(current.threadId) ? { keepHome: true } : {}),
-          }
-        : {},
-    );
+    const keepForCollect = check.is === "collect" && ownedByThread(box.threadId);
+    const wantedOf = (record: BoxRecord) => homeAtRelease({ ...record, deleteHome, ...(keepForCollect ? { keepHome: true } : {}) });
+    const marked = await this.#locked(box.threadId, async () => {
+      const current = await this.#read(box.threadId, box.id);
+      if (!current) return null;
+      const wanted = wantedOf(current);
+      const active = this.#releasingHome.get(box.id);
+      if (active && active !== wanted) {
+        const subject = isUsersMachine(current) ? `Machine ${current.name}` : `Box ${current.name}`;
+        throw new BoxError("not_ready", `${subject} is already being removed with its home volume ${active === "delete" ? "deleted" : "kept"}.`);
+      }
+      if (!stillDue(current, check)) return current;
+      const changed: BoxRecord = {
+        ...current,
+        state: "releasing",
+        releaseRequestedAt: current.releaseRequestedAt ?? this.#now(),
+        deleteHome,
+        ...(keepForCollect ? { keepHome: true } : {}),
+      };
+      const written = await this.#write(changed.state === current.state ? changed : { ...changed, ...diedAtOn(changed, this.#now()) });
+      if (written.state !== current.state) this.#logEnd(written);
+      return written;
+    });
     if (!marked) {
       const now = await this.find(box.id);
       if (now && now.threadId !== box.threadId) throw changedHands(box, now);
+      if (box.state === "releasing" && homeAtRelease(box) !== wantedOf(box)) {
+        const subject = isUsersMachine(box) ? `Machine ${box.name}` : `Box ${box.name}`;
+        throw new BoxError("released", `${subject} was already removed with its home volume ${homeAtRelease(box) === "delete" ? "deleted" : "kept"}.`);
+      }
       return null;
     }
     if (marked.state !== "releasing") return marked;
@@ -3999,56 +4017,68 @@ export class Boxes {
         this.#deps.logError("unenrol", error);
       }
     }
-    const timings: Record<string, number> = {};
-    const hooks: ReleaseHooks = {
-      resetting: async () => {
-        await this.update(box, (current) => ({ resetAt: current.resetAt ?? this.#now() }));
-      },
-      timing: (step, ms) => {
-        timings[`release.${step}`] = ms;
-      },
-      scope: "whole-box",
-      home: homeAtRelease(box),
-    };
-    if (gone) {
-      this.#deps.log?.(`${describeBox(box)}: ${gone.log}`);
-      if (box.guest && backend?.releaseStorage) {
+    const chosen = await this.#locked(box.threadId, async () => {
+      const current = await this.#read(box.threadId, box.id);
+      if (!current) return null;
+      const home = homeAtRelease(current);
+      this.#releasingHome.set(box.id, home);
+      return { box: current, home };
+    });
+    if (!chosen) return null;
+    try {
+      const timings: Record<string, number> = {};
+      const hooks: ReleaseHooks = {
+        resetting: async () => {
+          await this.update(chosen.box, (current) => ({ resetAt: current.resetAt ?? this.#now() }));
+        },
+        timing: (step, ms) => {
+          timings[`release.${step}`] = ms;
+        },
+        scope: "whole-box",
+        home: chosen.home,
+      };
+      if (gone) {
+        this.#deps.log?.(`${describeBox(chosen.box)}: ${gone.log}`);
+        if (chosen.box.guest && backend?.releaseStorage) {
+          try {
+            await backend.releaseStorage(chosen.box.guest, hooks);
+          } catch (error) {
+            this.#deps.logError("release", error);
+            const words = describeError(error, "Releasing the box's storage");
+            failed(words, null);
+            return this.update(chosen.box, () => ({ error: `${sentence(words)} ${PRODUCT} tries again in a few minutes.` }));
+          }
+        }
+        this.#event(chosen.box, "released", who, { backend: chosen.box.backendLabel, words: gone.words });
+        await this.#forget(chosen.box, gone.how);
+        return null;
+      }
+      if (chosen.box.guest) {
+        if (!backend) {
+          const off = this.#backendOff(chosen.box);
+          failed(off.error, null);
+          return this.update(chosen.box, () => off);
+        }
         try {
-          await backend.releaseStorage(box.guest, hooks);
+          const { guest } = await this.#stamped(chosen.box);
+          if (chosen.box.fork) await backend.disarmFork?.(guest!).catch((error) => this.#deps.logError(`disarm guest ${guest!.ref} of fork ${chosen.box.name} before deleting it`, error));
+          await backend.release(guest!, hooks);
         } catch (error) {
           this.#deps.logError("release", error);
-          const words = describeError(error, "Releasing the box's storage");
-          failed(words, null);
-          return this.update(box, () => ({ error: `${sentence(words)} ${PRODUCT} tries again in a few minutes.` }));
+          const power = await backend.power(chosen.box.guest).catch(() => undefined);
+          failed(describeError(error, "Releasing the box"), { state: observedState(power), at: this.#now(), from: chosen.box.backendLabel });
+          return this.update(chosen.box, (current) => ({
+            error: `${sentence(describeError(error, "Releasing the box"))} ${PRODUCT} tries again in a few minutes.`,
+            timings: { ...current.timings, ...timings },
+          }));
         }
       }
-      this.#event(box, "released", who, { backend: box.backendLabel, words: gone.words });
-      await this.#forget(box, gone.how);
+      this.#event(chosen.box, "released", who, { backend: chosen.box.backendLabel });
+      await this.#forget(chosen.box);
       return null;
+    } finally {
+      this.#releasingHome.delete(box.id);
     }
-    if (box.guest) {
-      if (!backend) {
-        const off = this.#backendOff(box);
-        failed(off.error, null);
-        return this.update(box, () => off);
-      }
-      try {
-        const { guest } = await this.#stamped(box);
-        if (box.fork) await backend.disarmFork?.(guest!).catch((error) => this.#deps.logError(`disarm guest ${guest!.ref} of fork ${box.name} before deleting it`, error));
-        await backend.release(guest!, hooks);
-      } catch (error) {
-        this.#deps.logError("release", error);
-        const power = await backend.power(box.guest).catch(() => undefined);
-        failed(describeError(error, "Releasing the box"), { state: observedState(power), at: this.#now(), from: box.backendLabel });
-        return this.update(box, (current) => ({
-          error: `${sentence(describeError(error, "Releasing the box"))} ${PRODUCT} tries again in a few minutes.`,
-          timings: { ...current.timings, ...timings },
-        }));
-      }
-    }
-    this.#event(box, "released", who, { backend: box.backendLabel });
-    await this.#forget(box);
-    return null;
   }
 
   async transfer(from: string, ref: string, to: string, who: Actor = UNKNOWN_ACTOR): Promise<TransferAnswer> {
