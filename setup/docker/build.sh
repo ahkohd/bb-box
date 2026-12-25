@@ -173,6 +173,8 @@ if free=$(free_disk_kb); then
   fi
 fi
 
+image_contents='{{json .RootFS.Layers}}{{with .Config}}{{json .User}}{{json .ExposedPorts}}{{json .Env}}{{json .Entrypoint}}{{json .Cmd}}{{json .Volumes}}{{json .WorkingDir}}{{json .OnBuild}}{{json .StopSignal}}{{json .Healthcheck}}{{json .Shell}}{{range $key, $value := .Labels}}{{if not (or (eq $key "bbbox.image-record") (eq $key "bbbox.built-as") (eq $key "bbbox.built-contents"))}}{{json $key}}{{json $value}}{{end}}{{end}}{{end}}'
+
 for target in "${targets[@]}"; do
   case $target in
     linux) image=bbbox/linux:$version$suffix ;;
@@ -193,6 +195,8 @@ for target in "${targets[@]}"; do
   record=$(cat "$record_dir/image.json") || { rm -rf "$record_dir"; exit 1; }
   rm -rf "$record_dir"
   [ "${record:0:1}" = "{" ] && [[ $record != *$'\n'* ]] || { echo "$image: /usr/share/bb-box/image.json is not one JSON object" >&2; exit 1; }
-  "${build[@]}" --quiet --label "bbbox.image-record=$record" --label "bbbox.built-as=$built_as" "$here/.." >/dev/null
+  contents=$(docker image inspect --format "$image_contents" "$image")
+  contents_sha256=$(printf %s "$contents" | sha256sum | cut -d' ' -f1)
+  "${build[@]}" --quiet --label "bbbox.image-record=$record" --label "bbbox.built-as=$built_as" --label "bbbox.built-contents=$contents_sha256" "$here/.." >/dev/null
   echo "built $image"
 done

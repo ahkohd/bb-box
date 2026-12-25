@@ -150,5 +150,6 @@ which records still stand as written. The current design as a whole is in
 | [143](143-the-access-holder-holds-only-fresh-listed-names-and-wins-over-workers.md) | The access holder holds only fresh listed names and wins over workers | Accepted; extends and partly supersedes 142 |
 | [144](144-a-pool-mac-restarts-after-a-number-of-boxes.md) | A pool Mac restarts after a number of boxes | Accepted; extends 047 |
 | [145](145-file-reads-omit-the-stderr-end-mark-and-jobs-send-only-what-is-kept.md) | File reads omit the stderr end mark and jobs send only what is kept | Accepted; [results](145-results.md) |
-| [146](146-a-docker-box-can-keep-its-home-in-a-volume-and-be-rebuilt-on-a-new-image.md) | A Docker box can keep its home in a volume and be rebuilt on a new image | Proposed; extends 041, 113, 125 and 136; partly superseded by 147 on readiness and rollback |
+| [146](146-a-docker-box-can-keep-its-home-in-a-volume-and-be-rebuilt-on-a-new-image.md) | A Docker box can keep its home in a volume and be rebuilt on a new image | Proposed; extends 041, 113, 125 and 136; partly superseded by 147 on readiness and rollback, and by 150 on what a custom image is |
 | [147](147-a-rebuild-keeps-the-original-until-the-replacement-is-checked.md) | A rebuild keeps the original until the replacement is checked | Proposed; partly supersedes 146 on readiness and rollback |
+| [150](150-a-standard-image-under-another-name-stays-bb-boxs.md) | A standard image under another name stays BB Box's | Accepted; partly supersedes 146 on what a custom image is |

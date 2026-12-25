@@ -1084,7 +1084,10 @@ switch (command) {
       const id = name ? idOf(name) : image;
       const format = more[more.indexOf("--format") + 1];
       const size = (name ? read("image-sizes.json", {})[name] : undefined) ?? 6_500_000_000;
-      console.log(format === "{{.Id}}" ? id : format === "{{.Size}} {{json .Config.Labels}}" ? `${size} ${JSON.stringify(labels)}` : JSON.stringify(labels));
+      const afterItsBuild = ["bbbox.image-record", "bbbox.built-as", "bbbox.built-contents"];
+      const contents = () => JSON.stringify([layersOf(id).map((layer) => layer.id), read("image-env.json", {})[name] ?? [], Object.entries(labels).filter(([key]) => !afterItsBuild.includes(key)).sort()]);
+      const tags = Object.keys(images).filter((tag) => idOf(tag) === id);
+      console.log(format === "{{.Id}}" ? id : format === "{{json .RepoTags}}" ? JSON.stringify(tags) : format.startsWith("{{.Size}} {{json .Config.Labels}}\n") ? `${size} ${JSON.stringify(labels)}\n${contents()}` : JSON.stringify(labels));
     } else if (sub === "history") {
       if (host.failImageHistory) fail("Error response from daemon: the image store could not read the image's history");
       const [name] = named(more.at(-1));

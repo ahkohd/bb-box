@@ -3,6 +3,7 @@ import "./check-test-machine.mjs";
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFileSync, cpSync, existsSync, chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -10,6 +11,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { dockerImageBuilding } from "../src/backends/docker/building.ts";
+import { IMAGE_CONTENTS_FORMAT } from "../src/backends/docker/own-image.ts";
 import { prepareDigest } from "../src/backends/images.ts";
 import { BUILD_FREE_GB, DockerImages, bbAppDigest, imageStep, outdated, type DockerImagesDeps, type ImageBuild } from "../src/plugin/docker-images.ts";
 import { tempDir } from "./helpers.ts";
@@ -224,6 +226,9 @@ case "$cmd" in
   run|exec|attach|logs)
     exit 0
     ;;
+  image)
+    if [ "$2" = --format ]; then printf '%s\\n' "$3" >'${log}.format'; echo "contents of $4"; fi
+    ;;
   builder)
     sub=$1
     shift
@@ -332,6 +337,7 @@ printf 'content-length: 1191955\\r\\n\\r\\n'
     attached: calls.filter((call) => /^(run|exec|attach|logs) /.test(call)),
     built: builds.map((call) => / --target ([\w-]+) /.exec(call)?.[1]),
     sourcesDigests: builds.map((call) => / --build-arg IMAGE_SOURCES_SHA256=(\S*) /.exec(call)?.[1]),
+    contentsFormat: existsSync(`${log}.format`) ? readFileSync(`${log}.format`, "utf8").trim() : null,
     curls: existsSync(`${log}.curl`) ? readFileSync(`${log}.curl`, "utf8").split("\n").filter(Boolean) : [],
   };
 }
@@ -406,9 +412,11 @@ test("build.sh labels each image with its own record, adds no bbbox.image label,
   assert.deepEqual(built.prunes, []);
   assert.equal(built.labelled.length, 2);
   for (const [i, target] of ["linux", "desktop"].entries()) {
-    assert.equal(built.labelled[i], `${built.builds[i]!.replace(/ \S+$/, "")} --quiet --label bbbox.image-record=${record} --label bbbox.built-as=${["bbbox/linux:1", "bbbox/linux-desktop:1"][i]} ${built.builds[i]!.split(" ").at(-1)}`, target);
+    assert.equal(built.labelled[i], `${built.builds[i]!.replace(/ \S+$/, "")} --quiet --label bbbox.image-record=${record} --label bbbox.built-as=${["bbbox/linux:1", "bbbox/linux-desktop:1"][i]} --label bbbox.built-contents=${createHash("sha256").update(`contents of ${["bbbox/linux:1", "bbbox/linux-desktop:1"][i]}`).digest("hex")} ${built.builds[i]!.split(" ").at(-1)}`, target);
     assert.equal(built.labelled[i]!.includes("bbbox.image="), false, target);
   }
+
+  assert.equal(built.contentsFormat, IMAGE_CONTENTS_FORMAT, "the script and the plugin read the same parts of an image");
 
   const builtAs = (args: readonly string[]) => / --label bbbox\.built-as=(\S+) /.exec(buildWith(BUILD_FREE_GB, args, undefined, "none", record).labelled[0]!)![1];
   assert.equal(builtAs(["--tag", "example.com/linux:1", "linux"]), "example.com/linux:1", "an image built under a name of its own is labelled with it");
