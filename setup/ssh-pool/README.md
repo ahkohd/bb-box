@@ -773,8 +773,16 @@ session ends early, check the Mac's state:
 sudo /usr/local/libexec/bb-box/machine status
 ```
 
-If it says `marker=resetting`, the reset has not finished. Run it again. It
-waits up to 15 minutes for a reset that is still running.
+`marker=resetting` means that the reset has not finished. First check that it
+is no longer running:
+
+```sh
+pgrep -fl 'bb-box/machine re'
+```
+
+If that prints nothing and the state is still `marker=resetting`, run the
+reset again. If you run it while the first one still works, the Mac may be
+reset twice.
 
 If the reset stopped because a box left privacy grants while System Integrity
 Protection is on, turn System Integrity Protection off in recovery, then run

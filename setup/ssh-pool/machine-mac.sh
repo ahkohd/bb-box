@@ -1022,7 +1022,7 @@ left_by_uid() {
       return
       ;;
   esac
-  if owned=$(find "$1" -xdev -uid "$2" 2>/dev/null); then [ -n "$owned" ]; else path_exists "$1"; fi
+  if owned=$(find "$1" -xdev -uid "$2" -prune 2>/dev/null); then [ -n "$owned" ]; else path_exists "$1"; fi
 }
 
 # The folders old box users left under /private/var/folders, which macOS
