@@ -180,7 +180,7 @@ export function layerRefusal(layers: number): string | null {
     : null;
 }
 
-export const HOME_VOLUME_REFUSAL = "This box keeps its home in a volume at /home/box. Snapshots hold the disk and Docker data only, so BB Box does not take a snapshot of it or restore one onto it. bb box rebuild keeps the home.";
+export const HOME_VOLUME_REFUSAL = "This box keeps its home in a volume at /home/box. Snapshots hold the disk and Docker data only, so BB Box does not take a snapshot of it or restore one onto it.";
 
 export function hasHomeVolume(mounts: readonly SnapshotMount[]): boolean {
   return mounts.some((mount) => mount.type === "volume" && mount.destination === "/home/box" && !!mount.name);

@@ -89,13 +89,20 @@ Stop the box first, so its files do not change while you copy them. Use the box 
 bb box stop <machine> --machine
 BOX=<box ID>
 IMAGE=<the linux image>
-(umask 077 && docker run --rm --user 0 --pull never --network none \
-  --volume "bbbox-$BOX-home:/home/box:ro" --entrypoint tar "$IMAGE" \
-  -C /home/box --xattrs --xattrs-include='*' --acls --sparse -czpf - . > "home-$BOX.tar.gz")
+(
+  umask 077
+  rm -f "home-$BOX.tar.gz.new"
+  docker run --rm --user 0 --pull never --network none \
+    --volume "bbbox-$BOX-home:/home/box:ro" --entrypoint tar "$IMAGE" \
+    -C /home/box --xattrs --xattrs-include='*' --acls --sparse -czpf - . > "home-$BOX.tar.gz.new" &&
+    gzip -t "home-$BOX.tar.gz.new" && mv "home-$BOX.tar.gz.new" "home-$BOX.tar.gz"
+)
+BACKUP=$?
 bb box start <machine> --machine
+[ "$BACKUP" = 0 ] || { echo "The backup failed. No archive was replaced." >&2; false; }
 ```
 
-The archive keeps owners, modes, access lists, extended attributes and sparse files. Only you can read it. It holds the box's BB machine data, so keep it as private as the box.
+A backup that fails leaves an earlier archive as it was. The archive keeps owners, modes, access lists, extended attributes and sparse files. Only you can read it. It holds the box's BB machine data, so keep it as private as the box.
 
 To put it back, stop the box and unpack the archive. The command unpacks it beside the home, and replaces the home only once all of it is unpacked, so the disk needs room for both. If the volume was deleted, make it first, with the box's labels. Take the install's ID from any of its containers' `bbbox.install` label.
 
@@ -135,12 +142,21 @@ A box made before the setting was on keeps its home in its container. To move it
 2. Stop the box with `bb box stop <machine> --machine`.
 3. Find its container and ID: `docker ps -a --filter label=bbbox.box --format '{{.Names}} {{.Label "bbbox.box"}}'`.
 4. Make the volume, with the three labels from the restore above, named `bbbox-<box ID>-home`.
-5. Copy the home in, as root, keeping owners, modes and file capabilities. The command empties the volume first, so a second copy brings back no file you deleted since the first:
+5. Copy the home in, as root, keeping owners, modes and file capabilities. The command empties the volume first, so a second copy brings back no file you deleted since the first. It copies nothing when a container already mounts the volume, as after a rebuild that finished, because the home is then in the volume it would empty:
 
    ```sh
-   docker cp "<container>:/home/box/." - | docker run --rm -i --user 0 --pull never --network none \
-     --volume "bbbox-$BOX-home:/to" --entrypoint sh "$IMAGE" \
-     -c "find /to -mindepth 1 -delete && tar -C /to --xattrs --xattrs-include='*' -xpf -"
+   CONTAINER=<container>
+   if USED=$(docker ps --all --quiet --filter "volume=bbbox-$BOX-home") && [ -z "$USED" ] &&
+     [ "$(docker volume inspect --format '{{ index .Labels "bbbox.box" }}' "bbbox-$BOX-home")" = "$BOX" ] &&
+     [ "$(docker inspect --format '{{ index .Config.Labels "bbbox.box" }}' "$CONTAINER")" = "$BOX" ]
+   then
+     docker cp "$CONTAINER:/home/box/." - | docker run --rm -i --user 0 --pull never --network none \
+       --volume "bbbox-$BOX-home:/to" --entrypoint sh "$IMAGE" \
+       -c "find /to -mindepth 1 -delete && tar -C /to --xattrs --xattrs-include='*' -xpf -"
+   else
+     echo "Nothing was copied. A container mounts the volume, or the volume or the container is not labelled for box $BOX." >&2
+     false
+   fi
    ```
 
    `docker cp` leaves out access lists and other extended attributes, writes sparse files in full and cuts times to whole seconds. Few homes use them. The rebuild cannot see that they are missing, and it removes the original container. If your home needs them, save them from the running box first, such as with `getfattr` and `getfacl`.

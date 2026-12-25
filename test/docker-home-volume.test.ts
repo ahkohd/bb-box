@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DockerBackend } from "../src/backends/docker/backend.ts";
@@ -381,6 +382,45 @@ test("a rebuild onto an image that does not start restarts the original containe
   assert.ok(existsSync(join(fake.identityRoot(ref), "etc/bb-box/identity")), "the old image's container has a marker again");
   assert.equal((await state.boxes.get(THREAD, box.id)).state, "ready");
   assert.deepEqual(fake.containers(), [ref]);
+});
+
+test("a rebuild makes a newly configured network before it stops the box", async () => {
+  const fake = fakeDockerHost();
+  const fields: Record<string, FieldValue> = { ...ON };
+  const state = worldOn(fake, fields);
+  const box = await readyBox(state);
+  fields.network = "bbbox-new";
+  await state.restart();
+  const from = fake.calls().length;
+
+  const { box: after } = await state.boxes.rebuild(THREAD, box.id, BY_COMMAND);
+
+  assert.equal(after.state, "ready");
+  assert.deepEqual(Object.keys(fake.inspect(box.guest!.ref).NetworkSettings!.Networks), ["bbbox-new"]);
+  const calls = fake.calls().slice(from).map((args) => args.slice(0, 2).join(" "));
+  assert.ok(calls.indexOf("network create") >= 0 && calls.indexOf("network create") < calls.indexOf("container stop"), calls.join("\n"));
+});
+
+test("a rebuilt box, and one whose rebuild was undone, keeps the address people see", async () => {
+  const fake = fakeDockerHost();
+  fake.set({ name: hostname() });
+  const state = worldOn(fake);
+  const box = await readyBox(state);
+  assert.match(box.guest!.address ?? "", /^172\.30\.0\.\d+$/);
+
+  const { box: rebuilt } = await state.boxes.rebuild(THREAD, box.id, BY_COMMAND);
+  assert.equal(rebuilt.guest!.address, fake.inspect(box.guest!.ref).NetworkSettings!.Networks.bbbox!.IPAddress);
+
+  const backend = state.backend as unknown as DockerBackend;
+  const start = backend.start.bind(backend);
+  let failed = false;
+  backend.start = async (guest, stops) => {
+    if (failed) return start(guest, stops);
+    failed = true;
+    throw new Error("No space left on device.");
+  };
+  await assert.rejects(state.boxes.rebuild(THREAD, box.id, BY_COMMAND));
+  assert.equal((await state.boxes.get(THREAD, box.id)).guest!.address, rebuilt.guest!.address);
 });
 
 test("a rebuild writes the identity marker in the new container, and its first boot keeps the BB machine in the volume", async () => {

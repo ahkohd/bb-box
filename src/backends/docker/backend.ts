@@ -1806,6 +1806,7 @@ export class DockerBackend implements Backend {
         `Box ${box.name} keeps its Docker data in the volume ${found.dockerDataVolume}, which a new container would not mount.`,
       );
     }
+    await this.#network(stops);
     return { image, current, found, homeVolume: found?.homeVolume || homeLabels || this.#config.homeVolume ? homeName : null, imageId: built.stdout.trim(), privileged };
   }
 
@@ -1934,7 +1935,7 @@ export class DockerBackend implements Backend {
           if (old.id !== rebuildFrom) throw new Error(`The parked container for box ${box.name} changed during its rebuild.`);
           await this.#dropRebuildContainer(old.id);
         }
-        return { ...guest, data };
+        return { ...guest, address: this.#address(current), data };
       }
       if (current && current.id !== rebuildTo && current.id !== rebuildFrom) {
         throw new Error(`The container ${name} on ${this.#host} does not match this rebuild or its original container.`);
@@ -2229,7 +2230,7 @@ export class DockerBackend implements Backend {
     }
     const held = typeof guest.data?.card === "string" ? guestCard(guest) : null;
     if (!held) return;
-    await this.#writeEnvironment(found.id, held.card, signal);
+    if (found.labels[REBUILD_ATTEMPT_LABEL]) await this.#writeEnvironment(found.id, held.card, signal);
     const stored = await this.#partOf(found);
     const check = await this.#checkCard(found.id, held.card, signal);
     const known = await this.#knownCard(held.card, signal);

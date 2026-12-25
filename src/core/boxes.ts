@@ -4381,7 +4381,7 @@ export class Boxes {
     }
     const published = await this.update(box, (current) => ({
       ...checked.prepared,
-      guest,
+      guest: { ...guest, address: guest.address ?? current.guest?.address ?? null },
       rebuilding: null,
       ...(current.state === "releasing" ? {} : { state: checked.wasRunning ? "ready" : "stopped" }),
     }));
@@ -4408,7 +4408,7 @@ export class Boxes {
     }
 
     const isOriginal = found.is === "original";
-    const guest = { ...found.guest, ...(box.guest?.facts ? { facts: box.guest.facts } : {}) };
+    const guest = { ...found.guest, address: found.guest.address ?? box.guest?.address ?? null, ...(box.guest?.facts ? { facts: box.guest.facts } : {}) };
     const startOwed = (current: BoxRecord) => checking.wasRunning && current.state !== "releasing" && current.state !== "ready";
     const restored = await this.update(box, (current) => ({
       guest, rebuilding: startOwed(current) ? checking : null, error: null, waitingOn: null,

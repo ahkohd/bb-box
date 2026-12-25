@@ -966,6 +966,16 @@ test("a rebuilt GPU box's start points CUDA at its card in the new container's /
   assert.equal(environmentFile(fake, guest.ref), `CUDA_VISIBLE_DEVICES="GPU-${CARD_A}"\nNVIDIA_VISIBLE_DEVICES="GPU-${CARD_A}"\n`);
 });
 
+test("a start of a GPU box that was never rebuilt leaves /etc/environment as the person set it", async () => {
+  const { fake, backend } = setup({});
+  const guest = await backend.acquire(identity("linux", "shared"), null, hooks(), signal());
+  await backend.stop(guest, signal());
+  const setByHand = 'CUDA_VISIBLE_DEVICES=""\n';
+  writeFileSync(join(fake.root, "containers", guest.ref, "etc", "environment"), setByHand);
+  await backend.start(guest, signal());
+  assert.equal(environmentFile(fake, guest.ref), setByHand);
+});
+
 test("a GPU desktop with Docker data can be rebuilt right after BB Box restarts, before anything read its image", async () => {
   const { fake, backend } = setup({ "home-volume": true });
   const box = identity("linux-desktop", "shared");
