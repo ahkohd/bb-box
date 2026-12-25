@@ -22,9 +22,10 @@ nothing in it says that the mark is missing.
 ## Decision
 
 A release keeps the home of a guest that names a box without a record. A record
-restored from a guest says that the home's owner is uncertain, for as long as
-the box lives, so each later release keeps the home too. `--delete-home` still
-deletes it. The guest's owner still decides which thread or person gets the box.
+restored from a guest says so for as long as the box lives: only such a record
+has `restoredAt`, a time or, once the box enrols again, null. Each later release
+keeps the home of a box with one, also when an earlier version restored it.
+`--delete-home` still deletes it. The guest's owner still decides which thread or person gets the box.
 
 A guest that names no box is what an interrupted acquire left. Its release is
 unchanged.

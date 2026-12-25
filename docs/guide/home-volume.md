@@ -61,7 +61,7 @@ A machine you transferred to a thread stays yours. Its home volume is kept when 
 
 Every other release deletes the home volume with the box: a thread's own box when its thread ends, and a spare replaced for a newer image.
 
-If BB Box loses its record of a box, as when its storage is lost, the container alone cannot say for certain whose box it is. BB Box then keeps the home volume when it releases the box, also after it restores the record from the container.
+If BB Box loses its record of a box, as when its storage is lost, the container alone cannot say for certain whose box it is. BB Box then keeps the home volume when it releases the box, also after it restores the record from the container. `bb box doctor` lists the volumes it kept, as below.
 
 Do not delete a box's container outside BB Box, as `docker rm` and `docker container prune` do. Prune deletes every stopped container, so it takes stopped boxes, and both containers of a box whose rebuild is unfinished. Everything outside the volumes is lost. The box cannot start or be rebuilt after that. BB Box removes the box from its list an hour later and keeps its home volume. When a thread's own box is released or its thread ends before that, the volume goes with it. A kept home never goes back into a box by itself: back up the volume, or copy the files you need out of it, as below.
 

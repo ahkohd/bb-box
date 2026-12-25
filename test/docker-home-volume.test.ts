@@ -286,17 +286,19 @@ test("a box restored from its container after its record was lost keeps its home
   const fake = fakeDockerHost();
   const state = worldOn(fake);
   const kept = await threadBoxMadeAMachineWithoutARelabel(state);
+  const keptOnceEnrolled = await threadBoxMadeAMachineWithoutARelabel(state);
   const dropped = await threadBoxMadeAMachineWithoutARelabel(state);
-  await state.forgetBox(kept);
-  await state.forgetBox(dropped);
+  for (const box of [kept, keptOnceEnrolled, dropped]) await state.forgetBox(box);
   await state.boxes.sweep();
+  assert.equal(typeof (await state.boxes.find(kept.id))?.restoredAt, "number");
+  await state.boxes.update((await state.boxes.find(keptOnceEnrolled.id))!, () => ({ restoredAt: null }));
   assert.deepEqual([(await state.boxes.find(kept.id))?.threadId, (await state.boxes.find(kept.id))?.usersMachine], [THREAD, false], "the labels name the thread that made it");
 
   await state.boxes.release(THREAD, dropped.id, "released", BY_COMMAND, { deleteHome: true });
   await sweepEndedThreads(state);
 
   assert.deepEqual(fake.containers(), []);
-  assert.deepEqual(homes(fake), [homeVolumeName(kept.id)]);
+  assert.deepEqual(homes(fake), [homeVolumeName(kept.id), homeVolumeName(keptOnceEnrolled.id)].sort());
 });
 
 test("the sweep that releases a container its box no longer uses keeps the home volume made for the box", async () => {
