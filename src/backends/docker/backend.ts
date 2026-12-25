@@ -385,6 +385,10 @@ function formatMiB(value: number): string {
 
 export { containerName, hostnameOf };
 
+function keepsHomeInVolume(guest: Guest): boolean {
+  return guest.data?.home === "volume";
+}
+
 function powerOf(status: string): PowerState {
   if (status === "running") return "running";
   if (status === "created" || status === "exited" || status === "dead") return "stopped";
@@ -1698,21 +1702,6 @@ export class DockerBackend implements Backend {
     return guest;
   }
 
-  needsStamp(guest: Guest): boolean {
-    return typeof guest.data?.containerId !== "string" && !this.#rebuilding.has(guest.ref);
-  }
-
-  async stamp(_boxId: string, guest: Guest, signal?: AbortSignal): Promise<Guest> {
-    const boxId = this.#boxOf(guest);
-    if (!boxId) return guest;
-    const found = await this.#owned(guest.ref, boxId, signal).catch((error) => {
-      if (signal?.aborted) throw error;
-      return null;
-    });
-    if (!found || found.labels[REBUILD_ATTEMPT_LABEL] || this.#rebuilding.has(guest.ref)) return guest;
-    return { ...guest, data: { ...guest.data, containerId: found.id, ...(found.homeVolume ? { home: "volume" } : {}) } };
-  }
-
   async checkRebuild(guest: Guest, box: RebuildRequest, signal?: AbortSignal): Promise<void> {
     await this.#planRebuild(guest, box, signal);
   }
@@ -2182,7 +2171,7 @@ export class DockerBackend implements Backend {
     if (!found) throw this.#gone(guest);
     this.#needRebuildGuest(guest, found.id);
     const recorded = guest.data?.containerId;
-    if ((recorded || found.labels[REBUILD_ATTEMPT_LABEL]) && recorded !== found.id) throw this.#gone(guest);
+    if ((keepsHomeInVolume(guest) || found.labels[REBUILD_ATTEMPT_LABEL]) && recorded !== found.id) throw this.#gone(guest);
     await this.#cli.ok(["container", "start", found.id], { timeoutMs: 120_000, signal });
     await this.#ready(found.id, deadline, signal);
     const profile = found.labels[LABELS.sandboxAppArmor];
@@ -2450,7 +2439,7 @@ export class DockerBackend implements Backend {
   }
 
   async spareMatchesSettings(guest: Guest, signal?: AbortSignal): Promise<SpareSettingsCheck> {
-    if ((guest.data?.home === "volume") !== this.#config.homeVolume) return { is: "mismatch" };
+    if (keepsHomeInVolume(guest) !== this.#config.homeVolume) return { is: "mismatch" };
     const recordedAppArmor = typeof guest.data?.sandboxAppArmor === "string" && guest.data.sandboxAppArmor ? guest.data.sandboxAppArmor : null;
     if (!this.#config.codexSandbox) return recordedAppArmor === null ? { is: "matches" } : { is: "mismatch" };
     if (recordedAppArmor !== this.#config.codexSandbox.apparmor) return { is: "mismatch" };
@@ -2515,15 +2504,9 @@ export class DockerBackend implements Backend {
   async transports(guest: Guest, kind: string): Promise<BoxTransports> {
     // The transport's commands go straight to the CLI, so a BB machine's relay is made ready first.
     await this.#cli.prepare();
-    let containerId = typeof guest.data?.containerId === "string" ? guest.data.containerId : undefined;
-    if (!containerId) {
-      this.#needRebuildGuest(guest);
-      const found = await this.#owned(guest.ref, this.#boxOf(guest));
-      if (!found || found.labels[REBUILD_ATTEMPT_LABEL]) throw this.#gone(guest);
-      containerId = found.id;
-    }
-    this.#needRebuildGuest(guest, containerId);
-    const command = new DockerTransport(this.#cli, containerId);
+    const recorded = typeof guest.data?.containerId === "string" ? guest.data.containerId : undefined;
+    this.#needRebuildGuest(guest, recorded);
+    const command = new DockerTransport(this.#cli, recorded && keepsHomeInVolume(guest) ? recorded : guest.ref);
     const capabilities = this.kinds().find((candidate) => candidate.id === kind)?.capabilities;
     // wayvnc offers Apple's sign-in, not a VNC password (048).
     const wayland = kind === "linux-desktop-wayland-cpu";

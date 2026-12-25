@@ -5425,10 +5425,9 @@ export class Boxes {
   async #stamped(box: BoxRecord, signal?: AbortSignal): Promise<BoxRecord> {
     const guest = box.guest;
     const backend = this.#deps.backends.get(box.backend);
-    if (!guest || !backend?.stamp || (guest.data?.box !== undefined && !backend.needsStamp?.(guest))) return box;
+    if (!guest || !backend?.stamp || guest.data?.box !== undefined) return box;
     const stamped = await backend.stamp(box.id, guest, signal);
-    if (stamped === guest) return box;
-    const updated = await this.update(box, (current) => (current.guest?.ref === guest.ref && !current.rebuilding ? { guest: { ...current.guest, data: stamped.data } } : {}));
+    const updated = await this.update(box, (current) => (current.guest?.ref === guest.ref ? { guest: stamped } : {}));
     return updated ?? { ...box, guest: stamped };
   }
 
@@ -5959,7 +5958,6 @@ export class Boxes {
           if (record) {
             seen.add(record.id);
             if (record.userspaceUpdate?.state === "updating" && !this.#work.has(record.id)) await this.#markUpdateCutShort(record);
-            if (record.guest && !record.rebuilding && !this.#work.has(record.id) && backend.needsStamp?.(record.guest)) await this.#stamped(record, signal);
             const settled = this.#work.has(record.id) ? record : ((await this.#observeIdle(record, signal, guest.power).catch((error) => this.#sweepReadFailed(error))) ?? record);
             if (settled.resize?.state === "resizing" && !cutShortOf(settled)?.resize && !this.#work.has(record.id)) await this.#resizeCutShort(backend, settled, guest.size, signal, OUTSIDE_CHAIN);
             if ((settled.userspaceUpdate?.state === "updating" || settled.userspaceUpdate?.state === "unknown") && !this.#work.has(record.id)) await this.#userspaceUpdateCutShort(settled, signal, POWER_READ);

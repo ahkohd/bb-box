@@ -111,8 +111,8 @@ function readyFile(fake: FakeDockerHost, container: string): string {
   return join(fake.root, "containers", container, "run", "bb-box", "ready");
 }
 
-function callIndex(fake: FakeDockerHost, container: string, id: string, says: string): number {
-  return fake.calls().findIndex((args) => args[0] === "exec" && (args.includes(container) || args.includes(id)) && args.some((arg) => arg.includes(says)));
+function callIndex(fake: FakeDockerHost, container: string, says: string): number {
+  return fake.calls().findIndex((args) => args[0] === "exec" && args.includes(container) && args.some((arg) => arg.includes(says)));
 }
 
 async function until<T>(look: () => T | undefined | null | false, what: string): Promise<T> {
@@ -179,7 +179,7 @@ test("Docker makes a fork with restart policy no and changes it to unless-stoppe
   const steps = fake.calls().slice(before).flatMap((args) => {
     if (args[0] === "container" && args[1] === "create" && args.includes(container)) return ["create"];
     if (args[0] === "container" && args[1] === "start" && args.at(-1) === id) return ["start"];
-    if (args[0] === "exec" && args.includes(id) && args.some((arg) => arg.includes("tailnet_node"))) return ["check"];
+    if (args[0] === "exec" && args.includes(container) && args.some((arg) => arg.includes("tailnet_node"))) return ["check"];
     if (args[0] === "container" && args[1] === "update" && args.at(-1) === container) return [`restart ${args[args.indexOf("--restart") + 1]}`];
     return [];
   });
@@ -223,7 +223,6 @@ test("Docker releases a fork whose boot reset did not run, says why, and never l
   fake.set({ skipIdentityBootMatching: HALF_MADE_FORK });
   const containers = fake.containers();
   const volumesBefore = volumes(fake);
-  const before = fake.calls().length;
 
   const fork = await forkOf(state, source, target.id);
 
@@ -239,7 +238,7 @@ test("Docker releases a fork whose boot reset did not run, says why, and never l
   assert.ok(!restartUpdates(fake, name).includes("unless-stopped"), "its restart policy never let Docker start it again");
   assert.ok(createOf(fake, name).includes("BBBOX_FORK_HOLD=1"), "it was made held");
   assert.deepEqual(fake.servicesStarted(name), [], "nothing copied from the source ran in it: no inner Docker, SSH, BB daemon, Tailscale or desktop");
-  assert.ok(!fake.calls().slice(before).some((args) => args[0] === "exec" && args.some((arg) => arg.includes("fork-released"))), "BB Box never released it");
+  assert.equal(callIndex(fake, name, "fork-released"), -1, "BB Box never released it");
   assert.equal(fake.inspect(source.guest!.ref).State.Status, "running");
   assert.deepEqual(present(fake.identityRoot(source.guest!.ref), SOURCE_CREDENTIALS), Object.keys(SOURCE_CREDENTIALS));
 });
@@ -351,10 +350,9 @@ test("Docker holds every service of a fork until BB Box's check has passed, then
 
   assert.equal(fork.state, "ready", fork.error ?? "");
   const container = fork.guest!.ref;
-  const id = fake.inspect(container).Id;
   assert.ok(createOf(fake, container).includes("BBBOX_FORK_HOLD=1"));
-  const checked = callIndex(fake, container, id, "tailnet_node");
-  const released = callIndex(fake, container, id, "fork-released");
+  const checked = callIndex(fake, container, "tailnet_node");
+  const released = callIndex(fake, container, "fork-released");
   assert.ok(checked >= 0 && released > checked, "BB Box released the fork only after its check");
   const [servicesAfterCalls, ...again] = fake.servicesStarted(container);
   assert.deepEqual(again, [], "its services started once");
@@ -371,8 +369,7 @@ test("Docker leaves a fork held when BB Box stops before its check, and removes 
 
   const answer = await state.snapshots.fork(COMMAND, source, standing(source), target.id, { name: "the-fork" });
   const halfMade = await until(() => fake.containers().find((name) => forkName(answer.box!.id).test(name) && existsSync(heldFile(fake, name))), "the fork to be held");
-  const id = fake.inspect(halfMade).Id;
-  await until(() => callIndex(fake, halfMade, id, "tailnet_node") >= 0, "BB Box's check to start");
+  await until(() => callIndex(fake, halfMade, "tailnet_node") >= 0, "BB Box's check to start");
   await state.restart();
   await new Promise((resolve) => setTimeout(resolve, 500));
 
@@ -388,7 +385,7 @@ test("Docker leaves a fork held when BB Box stops before its check, and removes 
   assert.equal(fork.state, "ready", fork.error ?? "");
   assert.ok(!fake.containers().includes(halfMade), "the held fork is gone");
   assert.deepEqual(fake.servicesStarted(halfMade), [], "it was never released, so nothing copied ran in it");
-  assert.equal(callIndex(fake, halfMade, id, "fork-released"), -1);
+  assert.equal(callIndex(fake, halfMade, "fork-released"), -1);
   assert.equal(fake.inspect(source.guest!.ref).State.Status, "running");
 });
 

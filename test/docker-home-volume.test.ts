@@ -611,7 +611,7 @@ test("a transport captured before rebuild cannot run commands in the staged repl
   const backend = backendOn(fake);
   const guest = await backend.acquire(BOX, null, hooks, signal());
   const legacyGuest = { ...guest, data: { box: BOX.boxId } };
-  const captured = (await backend.transports(legacyGuest, BOX.kind)).command!;
+  const captured = (await backend.transports(guest, BOX.kind)).command!;
   await backend.stop(guest, signal());
   newBuild(fake, "bbbox/linux:1", "sha256:new-build");
   const rebuilt = await backend.rebuild(guest, BOX, signal());
@@ -1170,16 +1170,32 @@ test("a rebuild whose box is released while the original goes says it was releas
   assert.deepEqual(homes(fake), []);
 });
 
-test("a box recorded before container IDs gets its ID at the next sweep, so its commands inspect nothing", async () => {
+test("a box without a home volume is reached by its container's name, so one made again outside BB Box still works", async () => {
   const fake = fakeDockerHost();
   const state = worldOn(fake, {});
   const box = await readyBox(state);
-  await state.boxes.update(box, (current) => ({ guest: { ...current.guest!, data: { box: box.id } } }));
+  const ref = box.guest!.ref;
+  const first = fake.inspect(ref);
+  const created = fake.calls().find((args) => args[0] === "container" && args[1] === "create" && args.includes(ref))!;
+  execFileSync(fake.binary, ["container", "rm", "--force", ref]);
+  execFileSync(fake.binary, created);
+  execFileSync(fake.binary, ["container", "start", ref]);
+  assert.notEqual(fake.inspect(ref).Id, first.Id);
   await state.boxes.sweep();
-  const guest = (await state.boxes.get(THREAD, box.id)).guest!;
-  assert.equal(guest.data?.containerId, fake.inspect(guest.ref).Id);
+
+  const said = async () => (await state.boxes.reach(THREAD, box.id, (command) => command.run("echo works"))).result.stdout;
+  assert.equal(await said(), "works\n");
+  await state.boxes.stop(THREAD, box.id);
+  assert.equal((await state.boxes.start(THREAD, box.id)).state, "ready");
+  assert.equal(await said(), "works\n");
+});
+
+test("commands of a box recorded before container IDs inspect nothing first", async () => {
+  const fake = fakeDockerHost();
+  const backend = backendOn(fake, {});
+  const guest = await backend.acquire(BOX, null, hooks, signal());
   const before = fake.calls().length;
-  await state.backend.transports(guest, "linux");
+  await backend.transports({ ...guest, data: { box: BOX.boxId } }, BOX.kind);
   assert.deepEqual(fake.calls().slice(before), []);
 });
 

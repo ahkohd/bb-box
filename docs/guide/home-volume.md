@@ -84,22 +84,22 @@ Stop the box first, so its files do not change while you copy them. Use the box 
 bb box stop <machine> --machine
 BOX=<box ID>
 IMAGE=<the linux image>
-docker run --rm --user 0 --pull never --network none \
-  --volume "bbbox-$BOX-home:/home/box:ro" --volume "$PWD:/backup" \
-  --entrypoint tar "$IMAGE" -C /home/box -czpf "/backup/home-$BOX.tar.gz" .
+(umask 077 && docker run --rm --user 0 --pull never --network none \
+  --volume "bbbox-$BOX-home:/home/box:ro" --entrypoint tar "$IMAGE" \
+  -C /home/box --xattrs --xattrs-include='*' --acls --sparse -czpf - . > "home-$BOX.tar.gz")
 bb box start <machine> --machine
 ```
 
-The archive keeps owners and modes. It holds the box's BB machine data, so keep it as private as the box.
+The archive keeps owners, modes, access lists, extended attributes and sparse files. Only you can read it. It holds the box's BB machine data, so keep it as private as the box.
 
 To put it back, stop the box, empty the volume and unpack the archive. If the volume was deleted, make it first, with the box's labels. Take the install's ID from any of its containers' `bbbox.install` label.
 
 ```sh
 INSTALL=$(docker inspect --format '{{ index .Config.Labels "bbbox.install" }}' <any bb-box container>)
 docker volume create --label "bbbox.install=$INSTALL" --label "bbbox.box=$BOX" --label bbbox.home=true "bbbox-$BOX-home"
-docker run --rm --user 0 --pull never --network none \
-  --volume "bbbox-$BOX-home:/home/box" --volume "$PWD:/backup:ro" \
-  --entrypoint sh "$IMAGE" -c 'find /home/box -mindepth 1 -delete && tar -C /home/box -xzpf "/backup/home-'"$BOX"'.tar.gz"'
+gzip -t "home-$BOX.tar.gz" && docker run --rm -i --user 0 --pull never --network none \
+  --volume "bbbox-$BOX-home:/home/box" --entrypoint sh "$IMAGE" \
+  -c "find /home/box -mindepth 1 -delete && tar -C /home/box --xattrs --xattrs-include='*' --acls -xzpf -" < "home-$BOX.tar.gz"
 bb box start <machine> --machine
 ```
 
@@ -113,12 +113,15 @@ A box made before the setting was on keeps its home in its container. To move it
 2. Stop the box with `bb box stop <machine> --machine`.
 3. Find its container and ID: `docker ps -a --filter label=bbbox.box --format '{{.Names}} {{.Label "bbbox.box"}}'`.
 4. Make the volume, with the three labels from the restore above, named `bbbox-<box ID>-home`.
-5. Copy the home in, as root, keeping owners and modes:
+5. Copy the home in, as root, keeping owners, modes and file capabilities. The command empties the volume first, so a second copy brings back no file you deleted since the first:
 
    ```sh
    docker cp "<container>:/home/box/." - | docker run --rm -i --user 0 --pull never --network none \
-     --volume "bbbox-$BOX-home:/to" --entrypoint tar "$IMAGE" -C /to -xpf -
+     --volume "bbbox-$BOX-home:/to" --entrypoint sh "$IMAGE" \
+     -c "find /to -mindepth 1 -delete && tar -C /to --xattrs --xattrs-include='*' -xpf -"
    ```
+
+   `docker cp` leaves out access lists and other extended attributes, writes sparse files in full and cuts times to whole seconds. Few homes use them. The rebuild cannot see that they are missing, and it removes the original container. If your home needs them, save them from the running box first, such as with `getfattr` and `getfacl`.
 
 6. With the box still stopped, run `bb box machines rebuild <machine>`. The rebuild finds the volume and compares it with the home in the container. When every file is there and the same, it mounts the volume in the new container.
 7. Start the box with `bb box start <machine> --machine`. It rejoins BB as the same machine.

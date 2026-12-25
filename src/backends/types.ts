@@ -946,7 +946,6 @@ export interface Backend {
    * whose guests can predate install IDs.
    */
   stamp?(boxId: string, guest: Guest, signal?: AbortSignal): Promise<Guest>;
-  needsStamp?(guest: Guest): boolean;
   releaseStorage?(guest: Guest, hooks: ReleaseHooks, signal?: AbortSignal): Promise<void>;
 
   /**
