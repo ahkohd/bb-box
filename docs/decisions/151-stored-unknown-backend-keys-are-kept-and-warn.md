@@ -1,4 +1,4 @@
-# 149: Stored unknown backend keys are kept and warn
+# 151: Stored unknown backend keys are kept and warn
 
 Status: accepted, 25 December 2026. Extends [029](029-configuration-is-one-checked-document.md).
 
