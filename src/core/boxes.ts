@@ -615,8 +615,12 @@ function noProjectImage(box: Pick<BoxRecord, "name" | "image">): BoxError {
   return new BoxError("failed", `Box ${box.name}'s project image ${box.image?.name} is no longer available.`);
 }
 
-function homeAtRelease(box: Pick<BoxRecord, "threadId" | "usersMachine" | "deleteHome" | "keepHome">): "keep" | "delete" {
-  return (isUsersMachine(box) || box.keepHome === true) && box.deleteHome !== true ? "keep" : "delete";
+function wasRestoredFromItsGuest(box: Pick<BoxRecord, "restoredAt">): boolean {
+  return box.restoredAt !== undefined;
+}
+
+function homeAtRelease(box: Pick<BoxRecord, "threadId" | "usersMachine" | "deleteHome" | "keepHome" | "restoredAt">): "keep" | "delete" {
+  return (isUsersMachine(box) || box.keepHome === true || wasRestoredFromItsGuest(box)) && box.deleteHome !== true ? "keep" : "delete";
 }
 
 /** Whether boxes of `threadId` belong to a thread, as opposed to the spares or your machines. */
@@ -6183,7 +6187,7 @@ export class Boxes {
     });
   }
 
-  async #releaseLeftover(backend: Backend, guest: HeldGuest, reason: string, signal?: AbortSignal, ended = false, home = guest.owner ? homeAtRelease(guest.owner) : "delete"): Promise<boolean> {
+  async #releaseLeftover(backend: Backend, guest: HeldGuest, reason: string, signal?: AbortSignal, ended = false, home: "keep" | "delete" = guest.owner ? "keep" : "delete"): Promise<boolean> {
     const named = `guest ${guest.ref}${guest.owner ? ` of box ${guest.owner.boxId}` : ""}`;
     const copying = ended ? ((await this.#deps.holdKeptOn?.(backend.id, guest.ref, guest.owner?.boxId ?? null)) ?? null) : null;
     const keep = copying ?? this.#deps.keepsGuest?.(backend.id, guest.ref, ended) ?? null;

@@ -30,6 +30,9 @@ was pulled to the host.
 - Before a refresh moves a name to its new build, it reads the image again, with
   its ID. If a custom image took the name while the build ran, or the image
   cannot be read, the refresh fails and leaves it.
+- The build that BB Box starts when a BB machine becomes a Docker host follows
+  the same rule. It builds an image that is missing or outdated, and leaves a
+  custom one, or one it could not read.
 - A refresh removes the old build, by the ID it checked, only when Docker says
   that no name is left on it. `docker image
   rm` by ID also takes the last name an image has, which would delete the

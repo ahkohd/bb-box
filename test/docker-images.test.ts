@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { dockerImageBuilding } from "../src/backends/docker/building.ts";
 import { IMAGE_CONTENTS_FORMAT } from "../src/backends/docker/own-image.ts";
 import { prepareDigest } from "../src/backends/images.ts";
-import { BUILD_FREE_GB, DockerImages, bbAppDigest, imageStep, outdated, type DockerImagesDeps, type ImageBuild } from "../src/plugin/docker-images.ts";
+import { BUILD_FREE_GB, DockerImages, bbAppDigest, imageStep, needsBuild, outdated, type DockerImagesDeps, type ImageBuild } from "../src/plugin/docker-images.ts";
 import { tempDir } from "./helpers.ts";
 
 function world(more: Partial<DockerImagesDeps> & { staleImages?: string[]; exit?: number | null; lines?: string[] } = {}) {
@@ -113,6 +113,23 @@ test("with BB's URL, the images have BB's app, and one with another build of it 
   none.release();
   await none.images.ensure("host_a");
   assert.deepEqual([unasked, none.apps, none.runs.map((each) => each.args)], [[], [null, null], [["linux"]]], "BB with no URL");
+});
+
+test("a machine's image is built when it is missing or outdated, and never over a custom one or one Docker did not describe", () => {
+  const image = "bbbox/linux:1";
+  const app = "b".repeat(64);
+  const contents = '["layer"]';
+  const hash = createHash("sha256").update(contents).digest("hex");
+  const inspected = (labels: string, over = {}) => ({ exitCode: 0, stdout: `1000 ${labels}\n${contents}\n`, stdoutTruncated: false, stderr: "", ...over });
+  const labelled = (builtContents: string) => JSON.stringify({ "bbbox.built-as": image, "bbbox.built-contents": builtContents });
+
+  assert.equal(needsBuild(image, inspected("", { exitCode: 1, stdout: "", stderr: `Error response from daemon: No such image: ${image}` }), app), true);
+  assert.equal(needsBuild(image, inspected(labelled(hash)), app), true, "BB Box's own, with no record");
+  assert.equal(needsBuild(image, inspected("null"), app), true, "built before labels");
+  assert.equal(needsBuild(image, inspected(labelled("0".repeat(64))), app), false, "a custom image under the standard name");
+  for (const unread of [inspected("", { exitCode: 1, stdout: "", stderr: "connection reset" }), inspected('{"bbbox.built'), inspected(labelled(hash), { stdoutTruncated: true })]) {
+    assert.throws(() => needsBuild(image, unread, app), /could not read the image bbbox\/linux:1, so it did not build over it/);
+  }
 });
 
 test("an image is outdated with no record or an older contract, or with another build of BB's app when BB gives one (#95, 049)", () => {

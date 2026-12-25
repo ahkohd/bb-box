@@ -14,8 +14,9 @@
 import { spawn } from "node:child_process";
 import { timedSpawn } from "../transports/spawns.ts";
 import { noteDockerImageBuild } from "../backends/docker/building.ts";
-import { LABELS } from "../backends/docker/cli.ts";
+import { LABELS, type DockerResult } from "../backends/docker/cli.ts";
 import { IMAGE_VERSION } from "../backends/docker/config.ts";
+import { builtByBbBox, imageFacts, NO_SUCH_IMAGE } from "../backends/docker/own-image.ts";
 import { IMAGE_CONTRACT, recordFromJson } from "../backends/images.ts";
 import { PRODUCT } from "../brand.ts";
 
@@ -93,6 +94,15 @@ export interface DockerImagesDeps {
 export function outdated(labels: Readonly<Record<string, unknown>>, app: string | null): boolean {
   const record = recordFromJson(labels[LABELS.imageRecord]);
   return !record || record.contract < IMAGE_CONTRACT || (app !== null && record.bbApp !== app);
+}
+
+export function needsBuild(image: string, inspected: Pick<DockerResult, "exitCode" | "stdout" | "stdoutTruncated" | "stderr">, app: string | null): boolean {
+  if (inspected.exitCode !== 0 && NO_SUCH_IMAGE.test(inspected.stderr)) return true;
+  const { labels, contents, readable } = imageFacts(inspected.stdout.trim());
+  if (inspected.exitCode !== 0 || !readable || inspected.stdoutTruncated) {
+    throw new Error(`${PRODUCT} could not read the image ${image}, so it did not build over it: ${inspected.stderr.trim() || "docker image inspect gave no labels"}`);
+  }
+  return builtByBbBox(image, labels, contents) && outdated(labels, app);
 }
 
 /** The digest of BB's app on the server at `url`, from the header build.sh reads, or null when it gives none. */

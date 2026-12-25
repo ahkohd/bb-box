@@ -198,5 +198,6 @@ for target in "${targets[@]}"; do
   contents=$(docker image inspect --format "$image_contents" "$image")
   contents_sha256=$(printf %s "$contents" | sha256sum | cut -d' ' -f1)
   "${build[@]}" --quiet --label "bbbox.image-record=$record" --label "bbbox.built-as=$built_as" --label "bbbox.built-contents=$contents_sha256" "$here/.." >/dev/null
+  [ "$(docker image inspect --format "$image_contents" "$image")" = "$contents" ] || { echo "$image changed while build.sh labelled it: build it again" >&2; exit 1; }
   echo "built $image"
 done

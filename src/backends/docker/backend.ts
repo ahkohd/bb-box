@@ -92,7 +92,7 @@ import { DockerCli, LABELS, NO_SUCH, abortable, sshReuse, type ContainerInfo, ty
 import { BOX_START, boxVolumeName, containerName, createArgs, dockerVolumeCreateArgs, dockerVolumesOfArgs, HOME_FOLDER, HOME_LABEL, homeVolumeCreateArgs, homeVolumeName, homeVolumesArgs, hostnameOf, isParkedName, parkedName, REBUILD_ATTEMPT_LABEL, REBUILD_FROM_LABEL, VOLUME_OF, type BoxContainerSettings, type FirstStart } from "./box-container.ts";
 import { containerLxcfsProbeArgs, lxcfsFromContainerProbe, lxcfsFromProbe, lxcfsProbeArgs, type LxcfsOnHost } from "./lxcfs.ts";
 import { allotCpus, cpusBothAllow, cpusToPinTo, daemonCpusFromRefusal, formatCpuList, hostCpusFromProbe, movesOntoFreeCpus, resizeCpus, type CpuList } from "./cpus.ts";
-import { builtByBbBox, IMAGE_CONTENTS_FORMAT } from "./own-image.ts";
+import { builtByBbBox, IMAGE_FORMAT, imageFacts, NO_SUCH_IMAGE } from "./own-image.ts";
 import { BB_MACHINE, DOCKER_KINDS, IMAGE_VERSION, type DockerConfig, type DockerKind } from "./config.ts";
 import { judgeImage, recordFromJson, type ImageRecord } from "../images.ts";
 import { CURSOR_HELPER, ImageFile, SELKIES_DISPLAY, followPointer, SelkiesPresence, WAYLAND_SELKIES_DISPLAY, selkiesDisplay } from "../selkies.ts";
@@ -450,23 +450,6 @@ function ownerOf(labels: Readonly<Record<string, string>>): BoxOwner | null {
 /** Where #imageLabels keeps the image's size beside its labels. */
 const SIZE = Symbol("size");
 const BUILT_BY_BB_BOX = Symbol("built by BB Box");
-
-/** What `docker image inspect` gives of an image: its size in bytes, then its labels. */
-const IMAGE_FORMAT = `{{.Size}} {{json .Config.Labels}}\n${IMAGE_CONTENTS_FORMAT}`;
-
-/** An image's labels and size, from `docker image inspect --format IMAGE_FORMAT`. */
-function imageFacts(text: string): { labels: Record<string, unknown>; sizeBytes: number | null; contents: string } {
-  const [facts = "", contents = ""] = text.split("\n");
-  const space = facts.indexOf(" ");
-  const size = Number(facts.slice(0, space));
-  let labels: Record<string, unknown> = {};
-  try {
-    labels = (JSON.parse(facts.slice(space + 1)) as Record<string, unknown> | null) ?? {};
-  } catch {
-    // An image without labels prints null.
-  }
-  return { labels, sizeBytes: space > 0 && Number.isFinite(size) && size > 0 ? size : null, contents };
-}
 
 /**
  * An image's record with Docker's size of the image (#474): what finalizing
@@ -4044,11 +4027,12 @@ export class DockerBackend implements Backend {
   async #standardImageAt(ref: string, signal?: AbortSignal): Promise<{ readonly id: string } | "custom" | null> {
     const read = await this.#cli.run(["image", "inspect", "--format", `{{.ID}} ${IMAGE_FORMAT}`, ref], { timeoutMs: 30_000, signal });
     if (read.exitCode !== 0) {
-      if (/No such (image|object)/i.test(read.stderr)) return null;
+      if (NO_SUCH_IMAGE.test(read.stderr)) return null;
       throw this.#cli.error("docker image inspect", read);
     }
     const [id = ""] = read.stdout.split(" ", 1);
-    const { labels, contents } = imageFacts(read.stdout.slice(id.length + 1).trim());
+    const { labels, contents, readable } = imageFacts(read.stdout.slice(id.length + 1).trim());
+    if (!id || !readable || read.stdoutTruncated) throw new Error(`${PRODUCT} could not read what the image ${ref} on ${this.#host} holds, so it left it.`);
     return builtByBbBox(ref, labels, contents) ? { id } : "custom";
   }
 
