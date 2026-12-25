@@ -80,6 +80,7 @@ export const LABELS = {
   sandboxProbe: "bbbox.sandbox-probe",
   doctorProbe: "bbbox.doctor-probe",
   homeProbe: "bbbox.home-probe",
+  homeClaimProcess: "bbbox.home-claim-process",
   homeVolume: "bbbox.home-volume",
   homeBox: "bbbox.home-box",
   dockerVolume: "bbbox.docker-volume",

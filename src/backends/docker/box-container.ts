@@ -50,6 +50,7 @@ export interface BoxContainerSettings {
   readonly homeVolume: string | null;
   readonly homeBoxId?: string | null;
   readonly homeVolumeNoCopy?: boolean;
+  readonly claimProcessId?: string | null;
   readonly placement: {
     readonly gpu: string | null;
     readonly card: string | null;
@@ -220,6 +221,9 @@ export function labelsOf(settings?: BoxContainerSettings): Record<string, string
       : {}),
     ...(!settings || (settings.dockerVolumeOf && box && settings.dockerVolumeOf !== containerName(box.boxId))
       ? { [LABELS.dockerVolumeOf]: settings?.dockerVolumeOf ?? "" }
+      : {}),
+    ...(!settings || settings.claimProcessId
+      ? { [LABELS.homeClaimProcess]: settings?.claimProcessId ?? "" }
       : {}),
     [LABELS.sandboxAppArmor]: settings?.codexSandbox?.apparmor ?? "",
   };

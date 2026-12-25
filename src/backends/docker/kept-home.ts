@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { PRODUCT } from "../../brand.ts";
-import { KeptHomeRefusal, type KeptHomeProbe } from "../types.ts";
-import { HOME_LABEL, VOLUME_OF, boxVolumeName, containerName, homeVolumeName } from "./box-container.ts";
+import { KeptHomeRefusal, type KeptHomeClaimCandidate, type KeptHomeProbe } from "../types.ts";
+import { HOME_LABEL, VOLUME_OF, boxVolumeName, containerName, homeVolumeName, isHomeClaimName } from "./box-container.ts";
 import { LABELS, type ContainerInfo, type DockerCli } from "./cli.ts";
 import { isBoxContainerName } from "./snapshots.ts";
 
@@ -20,8 +20,10 @@ const HOME_INSPECT_SCRIPT = [
 export interface KeptHomePlan {
   readonly homeVolume: string;
   readonly homeBoxId: string;
+  readonly homeCreatedAt: string | null;
   readonly existingDockerVolume: string | null;
   readonly existingDockerVolumeOf: string | null;
+  readonly existingDockerCreatedAt: string | null;
   readonly privileged: boolean;
   readonly image: string;
 }
@@ -42,11 +44,41 @@ export interface InspectKeptHomeOptions {
   readonly installId: string;
   readonly homeRef: string;
   readonly kind: string;
+  readonly kindOffered: boolean;
   readonly image: string | null;
   readonly privilegedFor: (image: string, signal?: AbortSignal) => Promise<{ readonly privileged: boolean; readonly gpuDesktopLacksDocker: boolean; readonly rootless: boolean }>;
   readonly hasCopyFence: (volume: string) => Promise<boolean>;
   readonly excludeBoxId?: string;
+  readonly canClearClaim?: (claim: KeptHomeClaimCandidate) => Promise<boolean>;
   readonly signal?: AbortSignal;
+}
+
+export interface VolumeMeta {
+  readonly labels: Record<string, string>;
+  readonly createdAt: string | null;
+}
+
+export async function volumeMetaOf(cli: DockerCli, host: string, volume: string, signal?: AbortSignal): Promise<VolumeMeta | null> {
+  const result = await cli.run(["volume", "inspect", "--format", "{{json .}}", volume], { timeoutMs: 30_000, signal });
+  if (result.exitCode !== 0) {
+    if (/no such volume/i.test(result.stderr)) return null;
+    throw cli.error("docker volume inspect", result);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(result.stdout.trim() || "null");
+  } catch {
+    throw new Error(`docker volume inspect of ${volume} on ${host} did not return volume metadata.`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { labels: {}, createdAt: null };
+  const record = parsed as Record<string, unknown>;
+  const rawLabels = record.Labels;
+  const labels: Record<string, string> = {};
+  if (rawLabels && typeof rawLabels === "object" && !Array.isArray(rawLabels)) {
+    for (const [key, value] of Object.entries(rawLabels)) if (typeof value === "string") labels[key] = value;
+  }
+  const createdAt = typeof record.CreatedAt === "string" && record.CreatedAt ? record.CreatedAt : null;
+  return { labels, createdAt };
 }
 
 function isHomeProbeContainer(container: ContainerInfo | undefined, installId: string): boolean {
@@ -95,31 +127,65 @@ async function otherContainersMounting(
   installId: string,
   exclude: { readonly id?: string; readonly boxId?: string },
   signal?: AbortSignal,
-): Promise<MountedContainer[]> {
+  canClearClaim?: (claim: KeptHomeClaimCandidate) => Promise<boolean>,
+): Promise<{ readonly containers: readonly MountedContainer[]; readonly activeClaim: boolean }> {
   const listed = await containersMountingVolume(cli, volume, signal);
   const candidates = listed.filter((entry) => !exclude.id || (entry.id !== exclude.id && !exclude.id.startsWith(entry.id) && !entry.id.startsWith(exclude.id)));
-  if (!candidates.length) return [];
+  if (!candidates.length) return { containers: [], activeClaim: false };
   const inspected = await cli.inspect(candidates.map((entry) => entry.id || entry.name), signal).catch(() => []);
   const byId = new Map(inspected.map((container) => [container.id, container]));
   const byName = new Map(inspected.map((container) => [container.name, container]));
-  return candidates.filter((entry) => {
+  const blockers: { readonly entry: MountedContainer; readonly info: ContainerInfo | undefined; readonly ownClaim: boolean }[] = [];
+  for (const entry of candidates) {
     const info =
       byId.get(entry.id) ??
       byName.get(entry.name) ??
       inspected.find((container) => container.id.startsWith(entry.id));
-    if (isHomeProbeContainer(info, installId)) return false;
+    if (isHomeProbeContainer(info, installId)) continue;
     if (exclude.boxId && info?.labels[LABELS.backend] === "docker" && info.labels[LABELS.install] === installId && info.labels[LABELS.box] === exclude.boxId) {
-      return false;
+      continue;
     }
-    return true;
-  });
+    const ownClaim = Boolean(
+      info &&
+        info.labels[LABELS.backend] === "docker" &&
+        info.labels[LABELS.install] === installId &&
+        isHomeClaimName(info.name),
+    );
+    blockers.push({ entry, info, ownClaim });
+  }
+  if (!blockers.length) return { containers: [], activeClaim: false };
+  const allOwnClaims = blockers.every((blocker) => blocker.ownClaim);
+  const remaining: MountedContainer[] = [];
+  let activeClaim = false;
+  for (const blocker of blockers) {
+    if (allOwnClaims && blocker.ownClaim && blocker.info && blocker.info.status === "created" && canClearClaim) {
+      const clear = await canClearClaim({
+        boxId: blocker.info.labels[LABELS.box] ?? null,
+        processId: blocker.info.labels[LABELS.homeClaimProcess] ?? null,
+        status: blocker.info.status,
+      });
+      if (clear) {
+        const removed = await cli.run(["container", "rm", "--force", blocker.info.id], { timeoutMs: 120_000, signal });
+        if (removed.exitCode === 0 || /No such container|No such object/i.test(removed.stderr)) continue;
+      } else {
+        activeClaim = true;
+      }
+    } else if (blocker.ownClaim && blocker.info?.status === "created") {
+      activeClaim = true;
+    }
+    remaining.push(blocker.entry);
+  }
+  return { containers: remaining, activeClaim };
 }
 
-function mountedRefusal(volume: string, host: string, containers: readonly MountedContainer[], kind: "home" | "Docker data"): KeptHomeRefusal {
+function mountedRefusal(volume: string, host: string, containers: readonly MountedContainer[], kind: "home" | "Docker data", activeClaim = false): KeptHomeRefusal {
   const names = containers.map((entry) => entry.name || entry.id).join(", ");
   const what = kind === "home" ? `Home volume ${volume}` : `Docker data volume ${volume}`;
   const fact = `${what} on ${host} is mounted by ${containers.length === 1 ? `container ${names}` : `containers ${names}`}.`;
-  return new KeptHomeRefusal("home_in_use", `${fact} Remove or stop using that container before attaching this home.`, fact);
+  const next = activeClaim
+    ? `${fact} It clears when that attach finishes, or at the next sweep (within 3 minutes) if it stopped.`
+    : `${fact} Remove or stop using that container before attaching this home.`;
+  return new KeptHomeRefusal("home_in_use", next, fact);
 }
 
 async function dockerDataVolumesForBox(
@@ -128,18 +194,18 @@ async function dockerDataVolumesForBox(
   installId: string,
   homeRef: string,
   signal?: AbortSignal,
-): Promise<readonly { readonly name: string; readonly volumeOf: string }[]> {
+): Promise<readonly { readonly name: string; readonly volumeOf: string; readonly createdAt: string | null }[]> {
   const listed = await cli.ok(
     ["volume", "ls", "--filter", `label=${LABELS.install}=${installId}`, "--filter", `label=${VOLUME_OF}`, "--format", "{{.Name}}"],
     { timeoutMs: 30_000, signal },
   );
   const base = containerName(homeRef);
-  const found: { readonly name: string; readonly volumeOf: string }[] = [];
+  const found: { readonly name: string; readonly volumeOf: string; readonly createdAt: string | null }[] = [];
   for (const name of listed.split("\n").map((line) => line.trim()).filter(Boolean)) {
-    const labels = await volumeLabelsOf(cli, host, name, signal);
-    const volumeOf = labels?.[VOLUME_OF];
-    if (!volumeOf || labels?.[LABELS.install] !== installId) continue;
-    if (isBoxContainerName(base, volumeOf)) found.push({ name, volumeOf });
+    const meta = await volumeMetaOf(cli, host, name, signal);
+    const volumeOf = meta?.labels[VOLUME_OF];
+    if (!volumeOf || meta?.labels[LABELS.install] !== installId) continue;
+    if (isBoxContainerName(base, volumeOf)) found.push({ name, volumeOf, createdAt: meta.createdAt });
   }
   return found;
 }
@@ -198,18 +264,26 @@ async function probeHomeVolume(
 }
 
 export async function inspectKeptHome(options: InspectKeptHomeOptions): Promise<KeptHomePlanResult> {
-  const { cli, host, installId, homeRef, kind, image, privilegedFor, hasCopyFence, excludeBoxId, signal } = options;
+  const { cli, host, installId, homeRef, kind, kindOffered, image, privilegedFor, hasCopyFence, excludeBoxId, canClearClaim, signal } = options;
   const volume = homeVolumeName(homeRef);
-  const labels = await volumeLabelsOf(cli, host, volume, signal);
-  if (labels === null) return { state: "absent", name: volume };
+  const meta = await volumeMetaOf(cli, host, volume, signal);
+  if (meta === null) return { state: "absent", name: volume };
+  const { labels } = meta;
+
+  if (!kindOffered) {
+    const fact = `${host} holds box ${homeRef}'s home volume ${volume}, but does not offer ${kind} boxes.`;
+    return { state: "refused", refusal: new KeptHomeRefusal("unsupported", fact, fact) };
+  }
 
   if (labels[LABELS.install] !== installId || labels[LABELS.box] !== homeRef || labels[HOME_LABEL] !== "true") {
     const fact = `Volume ${volume} on ${host} does not carry this install's home labels for box ${homeRef}.`;
     return { state: "refused", refusal: new KeptHomeRefusal("home_not_owned", `${fact} ${PRODUCT} left it alone.`, fact) };
   }
 
-  const mountedHome = await otherContainersMounting(cli, volume, installId, { boxId: excludeBoxId }, signal);
-  if (mountedHome.length) return { state: "refused", refusal: mountedRefusal(volume, host, mountedHome, "home") };
+  const mountedHome = await otherContainersMounting(cli, volume, installId, { boxId: excludeBoxId }, signal, canClearClaim);
+  if (mountedHome.containers.length) {
+    return { state: "refused", refusal: mountedRefusal(volume, host, mountedHome.containers, "home", mountedHome.activeClaim) };
+  }
 
   if (!image) {
     const fact = `${PRODUCT} has no image set for ${kind} boxes on ${host}.`;
@@ -235,8 +309,10 @@ export async function inspectKeptHome(options: InspectKeptHomeOptions): Promise<
   }
 
   if (existingDocker) {
-    const mountedDocker = await otherContainersMounting(cli, existingDocker.name, installId, { boxId: excludeBoxId }, signal);
-    if (mountedDocker.length) return { state: "refused", refusal: mountedRefusal(existingDocker.name, host, mountedDocker, "Docker data") };
+    const mountedDocker = await otherContainersMounting(cli, existingDocker.name, installId, { boxId: excludeBoxId }, signal, canClearClaim);
+    if (mountedDocker.containers.length) {
+      return { state: "refused", refusal: mountedRefusal(existingDocker.name, host, mountedDocker.containers, "Docker data", mountedDocker.activeClaim) };
+    }
     if (await hasCopyFence(existingDocker.name)) {
       const fact = `Docker data volume ${existingDocker.name} on ${host} still has an unfinished snapshot restore copy.`;
       return { state: "refused", refusal: new KeptHomeRefusal("home_in_use", fact, fact) };
@@ -262,8 +338,10 @@ export async function inspectKeptHome(options: InspectKeptHomeOptions): Promise<
     plan: {
       homeVolume: volume,
       homeBoxId: homeRef,
+      homeCreatedAt: meta.createdAt,
       existingDockerVolume: existingDocker?.name ?? null,
       existingDockerVolumeOf: existingDocker?.volumeOf ?? null,
+      existingDockerCreatedAt: existingDocker?.createdAt ?? null,
       privileged,
       image,
     },
@@ -273,6 +351,64 @@ export async function inspectKeptHome(options: InspectKeptHomeOptions): Promise<
 export function keptHomeProbeOf(result: KeptHomePlanResult): KeptHomeProbe {
   if (result.state === "ready") return { state: "ready", name: result.plan.homeVolume };
   return result;
+}
+
+export async function verifyVolumesAfterCreate(
+  cli: DockerCli,
+  host: string,
+  installId: string,
+  expected: {
+    readonly homeVolume: string;
+    readonly homeBoxId: string;
+    readonly homeCreatedAt: string | null;
+    readonly dockerVolume: string | null;
+    readonly dockerVolumeOf: string | null;
+    readonly dockerCreatedAt: string | null;
+  },
+  created: ContainerInfo,
+  signal?: AbortSignal,
+): Promise<void> {
+  const dropUnlabelledVolume = async (volume: string, meta: VolumeMeta | null) => {
+    await cli.run(["container", "rm", "--force", created.id], { timeoutMs: 120_000 }).catch(() => undefined);
+    if (meta && Object.keys(meta.labels).length === 0) {
+      await cli.run(["volume", "rm", volume], { timeoutMs: 60_000 }).catch(() => undefined);
+    }
+  };
+  if (created.homeVolume !== expected.homeVolume) {
+    await cli.run(["container", "rm", "--force", created.id], { timeoutMs: 120_000 }).catch(() => undefined);
+    const fact = `Container ${created.name} on ${host} does not mount expected home volume ${expected.homeVolume}.`;
+    throw new KeptHomeRefusal("home_not_owned", fact, fact);
+  }
+  const homeMeta = await volumeMetaOf(cli, host, expected.homeVolume, signal);
+  const homeOwned =
+    homeMeta !== null &&
+    homeMeta.labels[LABELS.install] === installId &&
+    homeMeta.labels[LABELS.box] === expected.homeBoxId &&
+    homeMeta.labels[HOME_LABEL] === "true";
+  const homeSame = expected.homeCreatedAt === null || homeMeta?.createdAt === expected.homeCreatedAt;
+  if (!homeOwned || !homeSame) {
+    await dropUnlabelledVolume(expected.homeVolume, homeMeta);
+    const fact = `Home volume ${expected.homeVolume} on ${host} disappeared or changed before the container was created.`;
+    throw new KeptHomeRefusal("not_found", fact, fact);
+  }
+  if (expected.dockerVolume && expected.dockerVolumeOf) {
+    if (created.dockerDataVolume !== expected.dockerVolume) {
+      await cli.run(["container", "rm", "--force", created.id], { timeoutMs: 120_000 }).catch(() => undefined);
+      const fact = `Container ${created.name} on ${host} does not mount expected Docker data volume ${expected.dockerVolume}.`;
+      throw new KeptHomeRefusal("volume_not_remounted", fact, fact);
+    }
+    const dockerMeta = await volumeMetaOf(cli, host, expected.dockerVolume, signal);
+    const dockerOwned =
+      dockerMeta !== null &&
+      dockerMeta.labels[LABELS.install] === installId &&
+      dockerMeta.labels[VOLUME_OF] === expected.dockerVolumeOf;
+    const dockerSame = expected.dockerCreatedAt === null || dockerMeta?.createdAt === expected.dockerCreatedAt;
+    if (!dockerOwned || !dockerSame) {
+      await dropUnlabelledVolume(expected.dockerVolume, dockerMeta);
+      const fact = `Docker data volume ${expected.dockerVolume} on ${host} disappeared or changed before the container was created.`;
+      throw new KeptHomeRefusal("volume_not_remounted", fact, fact);
+    }
+  }
 }
 
 export async function requireVolumesUnmounted(
@@ -285,9 +421,9 @@ export async function requireVolumesUnmounted(
   signal?: AbortSignal,
 ): Promise<void> {
   const homeMounted = await otherContainersMounting(cli, homeVolume, installId, { id: excludeId }, signal);
-  if (homeMounted.length) throw mountedRefusal(homeVolume, host, homeMounted, "home");
+  if (homeMounted.containers.length) throw mountedRefusal(homeVolume, host, homeMounted.containers, "home", homeMounted.activeClaim);
   if (existingDockerVolume) {
     const dockerMounted = await otherContainersMounting(cli, existingDockerVolume, installId, { id: excludeId }, signal);
-    if (dockerMounted.length) throw mountedRefusal(existingDockerVolume, host, dockerMounted, "Docker data");
+    if (dockerMounted.containers.length) throw mountedRefusal(existingDockerVolume, host, dockerMounted.containers, "Docker data", dockerMounted.activeClaim);
   }
 }

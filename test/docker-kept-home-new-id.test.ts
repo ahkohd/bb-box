@@ -193,46 +193,114 @@ test("gone thread record is taken off the list with home kept, and a stale relea
   assert.deepEqual(fake.containers(), [recovered.guest!.ref]);
 });
 
-test("crash between create and rename is recovered on resume or cleaned up by sweep without adopting or deleting volumes", async () => {
+test("crash between create and rename is cleaned up by sweep without adopting, and retry clears dead claims while refusing live ones", async () => {
   const fake = fakeDockerHost();
   execFileSync(fake.binary, ["network", "create", "bbbox"]);
   const homeVol = seedHomeVolume(fake, "bxcrash01");
   const dockerVol = boxVolumeName(containerName("bxcrash01"));
   execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxcrash01"), "test")]);
   const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
-  const { boxes } = multiBackendWorld([{ id: "docker", backend }]);
+  const { boxes, kv } = multiBackendWorld([{ id: "docker", backend }]);
+  const capabilities = backend.kinds()[0]!.capabilities;
 
   const claimName = homeClaimName("bxcrash01");
-  execFileSync(fake.binary, [
-    "container", "create", "--name", claimName, "--network", "bbbox",
-    "--label", `${LABELS.backend}=docker`,
-    "--label", `${LABELS.install}=test`,
-    "--label", `${LABELS.box}=bxdeadclaim`,
-    "--label", `${LABELS.thread}=${OPERATOR}`,
-    "--label", `${LABELS.name}=crashed-one`,
-    "--label", `${LABELS.kind}=linux`,
-    "--label", `${LABELS.homeVolume}=${homeVol}`,
-    "--label", `${LABELS.homeBox}=bxcrash01`,
-    "--label", `${LABELS.dockerVolume}=${dockerVol}`,
-    "--label", `${LABELS.dockerVolumeOf}=${containerName("bxcrash01")}`,
-    "--mount", `type=volume,source=${homeVol},target=/home/box,volume-nocopy`,
-    "--volume", `${dockerVol}:/var/lib/docker`,
-    "bbbox/linux:1",
-  ]);
+  const makeClaim = (claimBoxId: string, extraArgs: readonly string[] = []) => {
+    execFileSync(fake.binary, [
+      "container", "create", "--name", claimName, "--network", "bbbox",
+      "--label", `${LABELS.backend}=docker`,
+      "--label", `${LABELS.install}=test`,
+      "--label", `${LABELS.box}=${claimBoxId}`,
+      "--label", `${LABELS.thread}=${OPERATOR}`,
+      "--label", `${LABELS.name}=crashed-one`,
+      "--label", `${LABELS.kind}=linux`,
+      "--label", `${LABELS.homeVolume}=${homeVol}`,
+      "--label", `${LABELS.homeBox}=bxcrash01`,
+      "--label", `${LABELS.dockerVolume}=${dockerVol}`,
+      "--label", `${LABELS.dockerVolumeOf}=${containerName("bxcrash01")}`,
+      ...extraArgs,
+      "--mount", `type=volume,source=${homeVol},target=/home/box,volume-nocopy`,
+      "--volume", `${dockerVol}:/var/lib/docker`,
+      "bbbox/linux:1",
+    ]);
+  };
 
-  const blocked = await rejection(addMachine(boxes, { home: "bxcrash01", name: "while-claim-exists" }));
-  assert.equal((blocked as BoxError).code, "home_in_use");
-
+  makeClaim("bxdeadclaim");
   await boxes.sweep();
   assert.deepEqual(fake.containers(), [], "sweep must remove orphaned claim container");
   assert.equal(await boxes.find("bxdeadclaim"), null, "sweep must never adopt an unstarted claim container");
   assert.ok(homeVol in readVolumes(fake));
   assert.ok(dockerVol in readVolumes(fake));
 
-  const retried = await addMachine(boxes, { home: "bxcrash01", name: "after-crash" });
-  assert.equal(retried.state, "ready", retried.error ?? "");
-  assert.equal(retried.guest?.homeVolume, homeVol);
+  makeClaim("bxotherlive", ["--label", `${LABELS.homeClaimProcess}=other-process-uuid`]);
+  const otherAcquiring: BoxRecord = {
+    id: "bxotherlive",
+    threadId: OPERATOR,
+    projectId: null,
+    name: "other-live",
+    kind: "linux",
+    kindLabel: "Linux",
+    requires: [],
+    capabilities,
+    backend: "docker",
+    backendLabel: "Docker",
+    nature: "virtual",
+    role: "box",
+    size: { cores: 2, memoryMiB: 4096, diskGiB: null },
+    guest: null,
+    state: "acquiring",
+    error: null,
+    createdAt: 1,
+    readyAt: null,
+    releaseRequestedAt: null,
+    keepHome: true,
+    keptHomeRef: "bxcrash01",
+    keptHomeVolume: homeVol,
+    acquireProcess: "other-process-uuid",
+    resetAt: null,
+    timings: {},
+    enrol: { state: "off", hostId: null, error: null },
+  };
+  await kv.set(`box/${OPERATOR}/${otherAcquiring.id}`, otherAcquiring);
+  await kv.set(`index/${otherAcquiring.id}`, OPERATOR);
+  const blockedByLive = await rejection(addMachine(boxes, { home: "bxcrash01", name: "while-live-claim" }));
+  assert.equal((blockedByLive as BoxError).code, "box_exists");
+  assert.match(blockedByLive.message, /within 3 minutes/);
+  assert.deepEqual(fake.containers(), [claimName], "must not delete a claim whose attempt may still run");
+
+  await kv.set(`box/${OPERATOR}/${otherAcquiring.id}`, { ...otherAcquiring, state: "failed", error: "crashed" });
+  const clearedFailed = await addMachine(boxes, { home: "bxcrash01", name: "cleared-failed-claim" });
+  assert.equal(clearedFailed.state, "ready", clearedFailed.error ?? "");
+  assert.equal(clearedFailed.guest?.homeVolume, homeVol);
   assert.ok(dockerVol in readVolumes(fake));
+  await boxes.release(OPERATOR, clearedFailed.id, "keep for next check", BY_COMMAND);
+
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxcrash01"), "test")]);
+  makeClaim("bxgoneclaim");
+  const clearedGone = await addMachine(boxes, { home: "bxcrash01", name: "cleared-gone-claim" });
+  assert.equal(clearedGone.state, "ready", clearedGone.error ?? "");
+  assert.equal(await boxes.find("bxgoneclaim"), null, "must never adopt a dead claim container");
+  assert.ok(dockerVol in readVolumes(fake));
+  await boxes.release(OPERATOR, clearedGone.id, "keep for started check", BY_COMMAND);
+
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxcrash01"), "test")]);
+  makeClaim("bxstartedclaim");
+  execFileSync(fake.binary, ["container", "start", claimName]);
+  const blockedStarted = await rejection(addMachine(boxes, { home: "bxcrash01", name: "while-started-claim" }));
+  assert.equal((blockedStarted as BoxError).code, "home_in_use");
+  assert.deepEqual(fake.containers(), [claimName], "must never auto-clear a claim container that started");
+  execFileSync(fake.binary, ["container", "rm", "--force", claimName]);
+
+  const ownSeed = await addMachine(boxes, { home: "bxcrash01", name: "read-own-proc" });
+  const ownProc = ownSeed.acquireProcess!;
+  assert.ok(ownProc, "record should record acquireProcess");
+  await boxes.release(OPERATOR, ownSeed.id, "keep for own-process dead claim", BY_COMMAND);
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxcrash01"), "test")]);
+  makeClaim("bxowndead", ["--label", `${LABELS.homeClaimProcess}=${ownProc}`]);
+  await kv.set(`box/${OPERATOR}/bxowndead`, { ...otherAcquiring, id: "bxowndead", name: "own-dead", acquireProcess: ownProc });
+  await kv.set(`index/bxowndead`, OPERATOR);
+  const clearedOwn = await addMachine(boxes, { home: "bxcrash01", name: "cleared-own-claim" });
+  assert.equal(clearedOwn.state, "ready", clearedOwn.error ?? "");
+  assert.equal(clearedOwn.guest?.homeVolume, homeVol);
 });
 
 test("failed attach with failed container removal keeps home and pre-existing Docker data through sweep, and retry succeeds with a new ID", async () => {
@@ -245,7 +313,7 @@ test("failed attach with failed container removal keeps home and pre-existing Do
 
   const failed = await addMachine(boxes, { home: "bxfailrem", name: "fail-one" });
   assert.equal(failed.state, "failed");
-  assert.equal(failed.guest, null);
+  assert.ok(failed.guest, "failed attach with failed cleanup retains guest until cleaned up");
   assert.ok(homeVol in readVolumes(fake));
   assert.ok(dockerVol in readVolumes(fake));
 
@@ -256,6 +324,7 @@ test("failed attach with failed container removal keeps home and pre-existing Do
   writeFileSync(hostPath, JSON.stringify(host));
 
   await boxes.sweep();
+  assert.equal((await boxes.find(failed.id))?.guest, null, "sweep clears guest once leftover container is removed");
   assert.deepEqual(fake.containers(), []);
   assert.ok(homeVol in readVolumes(fake));
   assert.ok(dockerVol in readVolumes(fake));
@@ -652,4 +721,356 @@ test("existing non-recovered boxes keep exact volume names, labels and Docker ca
 
   await boxes.release(OPERATOR, box.id, "done", BY_COMMAND, { deleteHome: true });
   assert.ok(!(homeVolumeName(box.id) in readVolumes(fake)));
+});
+
+test("if the kept home disappears before docker create, the auto-created empty volume is rejected and removed before start", async () => {
+  const fake = fakeDockerHost();
+  const homeVol = seedHomeVolume(fake, "bxvanish01");
+  const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const { boxes } = multiBackendWorld([{ id: "docker", backend }]);
+
+  const hostPath = join(fake.root, "host.json");
+  const host = JSON.parse(readFileSync(hostPath, "utf8")) as Record<string, unknown>;
+  host.deleteVolumeBeforeCreate = homeVol;
+  writeFileSync(hostPath, JSON.stringify(host));
+
+  const box = await addMachine(boxes, { home: "bxvanish01", name: "vanished-home" });
+  assert.equal(box.state, "failed");
+  assert.equal(box.errorCode, "not_found");
+  assert.deepEqual(fake.containers(), [], "claim container must be removed before start");
+  assert.ok(!(homeVol in readVolumes(fake)), "unlabelled empty volume auto-created by docker create must be removed");
+  assert.equal(
+    fake.calls().some((args) => args[0] === "container" && args[1] === "start"),
+    false,
+    "container must never start when volume vanished before create",
+  );
+});
+
+test("removing a starting --home machine after container creation keeps both home and pre-existing Docker data", async () => {
+  const fake = fakeDockerHost();
+  const homeVol = seedHomeVolume(fake, "bxstarting01");
+  const dockerVol = boxVolumeName(containerName("bxstarting01"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxstarting01"), "test")]);
+  const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const { boxes } = multiBackendWorld([{ id: "docker", backend }]);
+
+  let releaseAcquire!: () => void;
+  let reachedAfterReadyClaim!: () => void;
+  const afterReadyClaim = new Promise<void>((resolve) => {
+    reachedAfterReadyClaim = resolve;
+  });
+  const realAcquire = backend.acquire.bind(backend);
+  backend.acquire = async (identity, previous, hooks, sig) => {
+    const guest = await realAcquire(identity, previous, hooks, sig);
+    reachedAfterReadyClaim();
+    await new Promise<void>((resolve) => {
+      releaseAcquire = resolve;
+    });
+    return guest;
+  };
+
+  const started = await boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "cancel-starting", home: "bxstarting01", who: BY_COMMAND });
+  await afterReadyClaim;
+
+  const removing = boxes.release(OPERATOR, started.id, "remove while starting", BY_COMMAND, { deleteHome: true });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  releaseAcquire();
+  await removing;
+
+  assert.deepEqual(fake.containers(), []);
+  assert.ok(homeVol in readVolumes(fake), "removing a starting --home machine must keep its home volume");
+  assert.ok(dockerVol in readVolumes(fake), "removing a starting --home machine must keep pre-existing Docker data");
+});
+
+test("a second process sweeping during an active --home add neither deletes the winner nor overwrites its ready record", async () => {
+  const fake = fakeDockerHost();
+  const homeVol = seedHomeVolume(fake, "bxsweepadd01");
+  const dockerVol = boxVolumeName(containerName("bxsweepadd01"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxsweepadd01"), "test")]);
+  const sharedKv = new MemoryStorage();
+
+  const backendA = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const backendB = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const worldA = multiBackendWorld([{ id: "docker", backend: backendA }], { kv: sharedKv });
+  const worldB = multiBackendWorld([{ id: "docker", backend: backendB }], { kv: sharedKv });
+
+  let resumeA!: () => void;
+  let reachedA!: () => void;
+  const aPaused = new Promise<void>((resolve) => {
+    reachedA = resolve;
+  });
+  const realAcquireA = backendA.acquire.bind(backendA);
+  backendA.acquire = async (identity, previous, hooks, sig) => {
+    reachedA();
+    await new Promise<void>((resolve) => {
+      resumeA = resolve;
+    });
+    return realAcquireA(identity, previous, hooks, sig);
+  };
+
+  let resumeB!: () => void;
+  let reachedB!: () => void;
+  const bPaused = new Promise<void>((resolve) => {
+    reachedB = resolve;
+  });
+  const realAcquireB = backendB.acquire.bind(backendB);
+  backendB.acquire = async (identity, previous, hooks, sig) => {
+    reachedB();
+    await new Promise<void>((resolve) => {
+      resumeB = resolve;
+    });
+    return realAcquireB(identity, previous, hooks, sig);
+  };
+
+  const added = await worldA.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "sweep-race", home: "bxsweepadd01", who: BY_COMMAND });
+  await aPaused;
+
+  const sweepB = worldB.boxes.sweep();
+  await bPaused;
+
+  resumeA();
+  const winner = (await worldA.boxes.settled(added))!;
+  assert.equal(winner.state, "ready", winner.error ?? "");
+  const winnerContainerId = fake.inspect(winner.guest!.ref).Id;
+
+  resumeB();
+  await sweepB;
+  await worldB.boxes.settled(added);
+
+  const finalRecord = await worldA.boxes.find(winner.id);
+  assert.equal(finalRecord?.state, "ready", "second worker must not overwrite ready record with failed");
+  assert.deepEqual(fake.containers(), [winner.guest!.ref], "second worker must not delete the winning container");
+  assert.equal(fake.inspect(winner.guest!.ref).Id, winnerContainerId);
+  assert.ok(homeVol in readVolumes(fake));
+  assert.ok(dockerVol in readVolumes(fake));
+});
+
+test("delayed old thread release paused before writing releasing cannot delete home after new machine kept it", async () => {
+  const fake = fakeDockerHost();
+  const baseKv = new MemoryStorage();
+  let interceptWrite = false;
+  let releaseWrite!: () => void;
+  let reachedWrite!: () => void;
+  const writePaused = new Promise<void>((resolve) => {
+    reachedWrite = resolve;
+  });
+  const kvA: BoxesDeps["kv"] = {
+    get: (key) => baseKv.get(key),
+    list: (prefix) => baseKv.list(prefix),
+    delete: (key) => baseKv.delete(key),
+    set: async (key, value) => {
+      if (interceptWrite && key.startsWith(`box/${THREAD}/`) && (value as BoxRecord)?.state === "releasing") {
+        interceptWrite = false;
+        reachedWrite();
+        await new Promise<void>((resolve) => {
+          releaseWrite = resolve;
+        });
+      }
+      await baseKv.set(key, value);
+    },
+  };
+  const backendA = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const backendB = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const worldA = multiBackendWorld([{ id: "docker", backend: backendA }], { kv: kvA });
+  const worldB = multiBackendWorld([{ id: "docker", backend: backendB }], { kv: baseKv });
+
+  const tBox = await worldA.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: BY_COMMAND });
+  const settled = (await worldA.boxes.settled(tBox))!;
+  const homeVol = homeVolumeName(settled.id);
+  writeFileSync(join(fake.home(settled.guest!.ref), "keep-me.txt"), "precious\n");
+  execFileSync(fake.binary, ["container", "rm", "--force", settled.guest!.ref]);
+  await worldA.boxes.sweep();
+  assert.equal((await baseKv.get<BoxRecord>(`box/${THREAD}/${settled.id}`))?.state, "gone");
+
+  worldA.setThreadState("ended");
+  interceptWrite = true;
+  const delayedRelease = worldA.boxes.releaseThread(THREAD, "archived");
+  await writePaused;
+
+  const attached = await addMachine(worldB.boxes, { home: settled.id, name: "took-over", force: true });
+  assert.equal(attached.state, "ready", attached.error ?? "");
+  await worldB.boxes.release(OPERATOR, attached.id, "remove keeping home", BY_COMMAND);
+  assert.ok(homeVol in readVolumes(fake));
+
+  releaseWrite();
+  await delayedRelease;
+  assert.ok(homeVol in readVolumes(fake), "delayed old release must not delete home after handover");
+  assert.equal(readFileSync(join(fake.root, "volume-homes", homeVol, "keep-me.txt"), "utf8"), "precious\n");
+});
+
+test("cancelled acquire whose record disappears before ready keeps both home and pre-existing Docker data", async () => {
+  const fake = fakeDockerHost();
+  const homeVol = seedHomeVolume(fake, "bxdisappear1");
+  const dockerVol = boxVolumeName(containerName("bxdisappear1"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxdisappear1"), "test")]);
+  const sharedKv = new MemoryStorage();
+
+  const backendA = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const backendB = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const worldA = multiBackendWorld([{ id: "docker", backend: backendA }], { kv: sharedKv });
+  const worldB = multiBackendWorld([{ id: "docker", backend: backendB }], { kv: sharedKv });
+
+  let resumeA!: () => void;
+  let reachedMark!: () => void;
+  const markPaused = new Promise<void>((resolve) => {
+    reachedMark = resolve;
+  });
+  let releaseCalled = false;
+  const realAcquire = backendA.acquire.bind(backendA);
+  backendA.acquire = async (identity, previous, hooks, sig) => {
+    const guest = await realAcquire(identity, previous, hooks, sig);
+    reachedMark();
+    await new Promise<void>((resolve) => {
+      resumeA = resolve;
+    });
+    return guest;
+  };
+  const realReleaseA = backendA.release.bind(backendA);
+  backendA.release = async (guest, hooks, sig) => {
+    releaseCalled = true;
+    return realReleaseA(guest, hooks, sig);
+  };
+
+  const started = await worldA.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "vanished-rec", home: "bxdisappear1", who: BY_COMMAND });
+  await markPaused;
+
+  await worldB.boxes.release(OPERATOR, started.id, "remove while starting", BY_COMMAND);
+  assert.equal(await worldB.boxes.find(started.id), null);
+
+  resumeA();
+  await worldA.boxes.settled(started);
+  assert.equal(releaseCalled, true, "acquiring worker must have run its no-record cleanup release");
+
+  assert.ok(homeVol in readVolumes(fake), "cancelled acquire whose record disappeared must not delete home");
+  assert.ok(dockerVol in readVolumes(fake), "cancelled acquire whose record disappeared must not delete pre-existing Docker data");
+});
+
+test("pre-existing Docker data disappearing before docker create is rejected and its empty auto-created volume is cleaned up", async () => {
+  const fake = fakeDockerHost();
+  const homeVol = seedHomeVolume(fake, "bxdvanish01");
+  const dockerVol = boxVolumeName(containerName("bxdvanish01"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxdvanish01"), "test")]);
+  const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const { boxes } = multiBackendWorld([{ id: "docker", backend }]);
+
+  const hostPath = join(fake.root, "host.json");
+  const host = JSON.parse(readFileSync(hostPath, "utf8")) as Record<string, unknown>;
+  host.deleteVolumeBeforeCreate = dockerVol;
+  writeFileSync(hostPath, JSON.stringify(host));
+
+  const box = await addMachine(boxes, { home: "bxdvanish01", name: "vanished-docker" });
+  assert.equal(box.state, "failed");
+  assert.equal(box.errorCode, "volume_not_remounted");
+  assert.deepEqual(fake.containers(), []);
+  assert.ok(homeVol in readVolumes(fake), "home volume must remain intact");
+  assert.ok(!(dockerVol in readVolumes(fake)), "unlabelled empty Docker volume auto-created by docker create must be removed");
+});
+
+test("second recovery preserves Docker data created under first recovery through container deletion and sweep", async () => {
+  const fake = fakeDockerHost();
+  const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const { boxes } = multiBackendWorld([{ id: "docker", backend }]);
+
+  const orig = await addMachine(boxes, { name: "orig-a" });
+  const homeVol = homeVolumeName(orig.id);
+  const dockerVol = boxVolumeName(containerName(orig.id));
+  writeFileSync(join(fake.home(orig.guest!.ref), "data.txt"), "keep-data\n");
+  await boxes.release(OPERATOR, orig.id, "remove keeping home", BY_COMMAND);
+  assert.ok(homeVol in readVolumes(fake));
+  assert.ok(!(dockerVol in readVolumes(fake)));
+
+  const first = await addMachine(boxes, { home: orig.id, name: "reborn-b" });
+  assert.equal(first.state, "ready", first.error ?? "");
+  assert.ok(dockerVol in readVolumes(fake), "new Docker data volume should be linked to the home's original box ID");
+  const mountsB = fake.inspect(first.guest!.ref).HostConfig.Mounts ?? [];
+  assert.equal(mountsB.find((mount) => mount.Target === "/var/lib/docker")?.Name, dockerVol);
+
+  execFileSync(fake.binary, ["container", "rm", "--force", first.guest!.ref]);
+  await boxes.sweep();
+  assert.equal((await boxes.find(first.id))?.state, "gone");
+  assert.ok(dockerVol in readVolumes(fake), "maintenance must keep Docker data volume associated with kept home");
+
+  const second = await addMachine(boxes, { home: orig.id, name: "reborn-c" });
+  assert.equal(second.state, "ready", second.error ?? "");
+  const mountsC = fake.inspect(second.guest!.ref).HostConfig.Mounts ?? [];
+  assert.equal(mountsC.find((mount) => mount.Target === "/var/lib/docker")?.Name, dockerVol, "second recovery must remount first recovery's Docker data");
+});
+
+test("maintenance skips deleting unmounted Docker data when home volume listing fails", async () => {
+  const fake = fakeDockerHost();
+  const homeVol = seedHomeVolume(fake, "bxfailhome01");
+  const dockerVol = boxVolumeName(containerName("bxfailhome01"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxfailhome01"), "test")]);
+  const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const { boxes } = multiBackendWorld([{ id: "docker", backend }]);
+
+  const hostPath = join(fake.root, "host.json");
+  const host = JSON.parse(readFileSync(hostPath, "utf8")) as Record<string, unknown>;
+  host.failHomeVolumeList = true;
+  writeFileSync(hostPath, JSON.stringify(host));
+
+  await boxes.sweep();
+  assert.ok(homeVol in readVolumes(fake));
+  assert.ok(dockerVol in readVolumes(fake), "maintenance must not delete recoverable Docker data when home listing failed");
+});
+
+test("removing a failed attach before sweep deletes its leftover container without adopting it or deleting original storage", async () => {
+  const fake = fakeDockerHost({ failStart: true, failRemoveMatching: "^bbbox-" });
+  const homeVol = seedHomeVolume(fake, "bxremfail01");
+  const dockerVol = boxVolumeName(containerName("bxremfail01"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxremfail01"), "test")]);
+  const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const { boxes } = multiBackendWorld([{ id: "docker", backend }]);
+
+  const failed = await addMachine(boxes, { home: "bxremfail01", name: "failed-early-remove" });
+  assert.equal(failed.state, "failed");
+  assert.equal(fake.containers().length, 1);
+  assert.ok(failed.guest, "failed attach with failed cleanup must retain guest until container is removed");
+
+  const hostPath = join(fake.root, "host.json");
+  const host = JSON.parse(readFileSync(hostPath, "utf8")) as Record<string, unknown>;
+  delete host.failStart;
+  delete host.failRemoveMatching;
+  writeFileSync(hostPath, JSON.stringify(host));
+
+  await boxes.release(OPERATOR, failed.id, "remove failed record before sweep", BY_COMMAND);
+  assert.equal(await boxes.find(failed.id), null);
+  assert.deepEqual(fake.containers(), [], "removing failed record must remove leftover container");
+  assert.ok(homeVol in readVolumes(fake));
+  assert.ok(dockerVol in readVolumes(fake));
+
+  await boxes.sweep();
+  assert.equal((await boxes.list(OPERATOR)).length, 0, "sweep must not adopt a container from a removed failed attempt");
+  assert.ok(dockerVol in readVolumes(fake));
+
+  const retried = await addMachine(boxes, { home: "bxremfail01", name: "retry-after-remove" });
+  assert.equal(retried.state, "ready", retried.error ?? "");
+  assert.equal(retried.guest?.homeVolume, homeVol);
+  assert.ok(dockerVol in readVolumes(fake));
+});
+
+test("an unrelated reachable Docker provider that does not offer the requested kind does not block automatic discovery", async () => {
+  const fakeGpu = fakeDockerHost({ gpus: ["nvidia.com/gpu=0"] });
+  const fakeCpu = fakeDockerHost();
+  const homeVol = seedHomeVolume(fakeGpu, "bxgpuonly01");
+
+  const gpuBackend = new DockerBackend(
+    dockerConfig({ ...ON, gpus: true, "desktop-image": "bbbox/linux-desktop:1" }),
+    testContext(new MemoryStorage(), "test", { id: "docker-gpu" }),
+    { binary: fakeGpu.binary, readyTimeoutMs: 2_000 },
+  );
+  const cpuBackend = new DockerBackend(
+    dockerConfig({ ...ON, gpus: false, "desktop-image": "" }),
+    testContext(new MemoryStorage(), "test", { id: "docker-cpu" }),
+    { binary: fakeCpu.binary, readyTimeoutMs: 2_000 },
+  );
+  const { boxes } = multiBackendWorld([
+    { id: "docker-gpu", backend: gpuBackend },
+    { id: "docker-cpu", backend: cpuBackend },
+  ]);
+
+  const added = await addMachine(boxes, { kind: "linux-desktop", home: "bxgpuonly01", name: "gpu-desk" });
+  assert.equal(added.state, "ready", added.error ?? "");
+  assert.equal(added.backend, "docker-gpu");
+  assert.equal(added.guest?.homeVolume, homeVol);
 });

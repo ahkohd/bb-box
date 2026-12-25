@@ -15,7 +15,9 @@ Every refusal and failure before start compared the home volume's full file list
 | Rebuild of attached machine (`live-v1` to `live-v2`) | Pass | Upgraded container to `ver=2` while preserving both external home and Docker data volumes and checksums, with no claim-name collision. |
 | Second attach round (remove keeping home, reattach twice in a row) | Pass | Distinct box IDs on each attach; home volume checksums preserved across rounds. |
 | Two concurrent adds from separate `Boxes` instances | Pass | Exactly one winner reached `ready`; loser failed with `home_in_use` and left winner's container and volumes untouched. |
-| Crash-claim cleanup (`bbbox-home-claim-<old ID>`) and recovery after `docker rm` | Pass | Concurrent add refused with `home_in_use` while claim existed; `sweep()` removed the orphaned claim without adopting it or touching volumes; after `docker rm` and `sweep()` marked the box `gone`, `--home` attached to a new machine and took the `gone` record off the list. |
+| Crash-claim cleanup (`bbbox-home-claim-<old ID>`) and recovery after `docker rm` | Pass | Immediate retry cleared a dead `created` claim container whose record was gone without waiting for sweep; `sweep()` removed orphaned claims without adopting them or touching volumes; after `docker rm` and `sweep()` marked the box `gone`, `--home` attached to a new machine and took the `gone` record off the list. |
+| Second recovery preserving Docker data from first recovery | Pass | First recovery created `bbbox-<old ID>-docker` linked to the kept home; after `docker rm -f` and `sweep()`, maintenance kept it and the second `--home` recovery mounted it with its marker intact. |
+| Home volume deleted right before `docker container create` | Pass | Real Docker 29.1.3 auto-created an unlabelled empty volume on `container create --mount type=volume`; the post-create check rejected it before `start` with `not_found` and removed both the unstarted claim container and the unlabelled empty volume. |
 | Final `--delete-home` | Pass | Deleted `bbbox-<old ID>-home` by recorded name and labels (`docker volume inspect` returned non-zero). |
 
 ## Docker call parity against `ahkohd/main`

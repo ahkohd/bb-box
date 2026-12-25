@@ -1,5 +1,5 @@
 import type { OfferedKind } from "../backends/index.ts";
-import { homeVolumeState, KeptHomeRefusal, type Backend, type HomeVolumeState, type KeptHomeProbe } from "../backends/types.ts";
+import { homeVolumeState, KeptHomeRefusal, type Backend, type HomeVolumeState, type KeptHomeClaimCandidate, type KeptHomeProbe } from "../backends/types.ts";
 import { PRODUCT } from "../brand.ts";
 import { BoxError, OPERATOR, ownedByThread, type BoxRecord, type ThreadAnswer } from "./boxes.ts";
 
@@ -29,6 +29,7 @@ export interface CheckExistingOptions {
   readonly force: boolean;
   readonly busyWith: string | null;
   readonly inFlight: boolean;
+  readonly processId?: string;
   readonly thread: (threadId: string) => Promise<ThreadAnswer>;
 }
 
@@ -56,6 +57,13 @@ export async function checkExistingForKeptHome(
   }
   if (existing.state === "failed") {
     return { removeRecord: false, replacedThread: null };
+  }
+  if ((existing.state === "acquiring" || existing.state === "starting") && !options.inFlight && options.processId && existing.acquireProcess === options.processId) {
+    return { removeRecord: false, replacedThread: null };
+  }
+  if (existing.state === "acquiring" || existing.state === "starting") {
+    const why = `Box ${existing.name} (${existing.id}) is still being created for this home volume.`;
+    throw new BoxError("box_exists", `${why} It clears when that attach finishes, or at the next sweep (within 3 minutes) if it stopped.`, why);
   }
   if (existing.state !== "gone") {
     const why = `Box ${existing.name} (${existing.id}) is ${existing.state}.`;
@@ -103,6 +111,7 @@ export interface FindKeptHomeOptions {
   readonly homeRef: string;
   readonly kind: string;
   readonly signal?: AbortSignal;
+  readonly canClearClaim?: (claim: KeptHomeClaimCandidate) => Promise<boolean>;
 }
 
 type ProbeOutcome =
@@ -119,7 +128,7 @@ export interface FoundKeptHomeOffer {
 }
 
 export async function findKeptHomeOffer(options: FindKeptHomeOptions): Promise<FoundKeptHomeOffer> {
-  const { offers, activeBackends, named, homeRef, kind, signal } = options;
+  const { offers, activeBackends, named, homeRef, kind, signal, canClearClaim } = options;
   const offerByBackend = new Map(offers.map((offer) => [offer.backend.id, offer]));
   const probedBackends = named
     ? offers.map((offer) => offer.backend).filter((backend) => typeof backend.probeKeptHome === "function")
@@ -136,7 +145,7 @@ export async function findKeptHomeOffer(options: FindKeptHomeOptions): Promise<F
     probedBackends.map(async (backend): Promise<ProbeOutcome> => {
       const offer = offerByBackend.get(backend.id) ?? null;
       try {
-        const probe = await backend.probeKeptHome!(homeRef, kind, signal);
+        const probe = await backend.probeKeptHome!(homeRef, kind, signal, canClearClaim ? { canClearClaim } : undefined);
         return { backend, offer, outcome: "probe", probe };
       } catch (error) {
         if (error instanceof KeptHomeRefusal) {

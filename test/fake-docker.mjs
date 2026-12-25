@@ -447,12 +447,19 @@ function run(rest) {
   fail(`fake docker: no run for ${command.join(" ")}`, 2);
 }
 
+function nextVolumeCreatedAt() {
+  const seq = read("volume-seq.json", 0) + 1;
+  write("volume-seq.json", seq);
+  const base = host.systemTime ? Date.parse(host.systemTime) : Date.now();
+  return new Date(base + seq * 1000).toISOString();
+}
+
 function volumeMount(spec) {
   const colon = spec.indexOf(":");
   if (colon === -1) {
     const id = randomBytes(32).toString("hex");
     const volumes = read("volumes.json", {});
-    volumes[id] = { Name: id, Labels: null, Anonymous: true };
+    volumes[id] = { Name: id, Labels: null, Anonymous: true, CreatedAt: nextVolumeCreatedAt() };
     write("volumes.json", volumes);
     return { Type: "volume", Name: id, Source: id, Target: spec, ReadOnly: false, Anonymous: true };
   }
@@ -461,7 +468,7 @@ function volumeMount(spec) {
   if (name.startsWith("/")) return { Type: "bind", Name: "", Source: name, Target: target, ReadOnly: mode === "ro", Anonymous: false };
   const volumes = read("volumes.json", {});
   if (!(name in volumes)) {
-    volumes[name] = { Name: name, Labels: null, Anonymous: false };
+    volumes[name] = { Name: name, Labels: null, Anonymous: false, CreatedAt: nextVolumeCreatedAt() };
     write("volumes.json", volumes);
   }
   return { Type: "volume", Name: name, Source: name, Target: target, ReadOnly: mode === "ro", Anonymous: false };
@@ -517,6 +524,29 @@ function create(rest) {
     fail(`Error response from daemon: Conflict. The container name "/${name}" is already in use by container "${find(name)?.Id ?? "?"}". You have to remove (or rename) that container to be able to reuse that name.`);
   }
   mounts.push(...volumeSpecs.map(volumeMount));
+  if (host.deleteVolumeBeforeCreate) {
+    const marker = join(root, "deleted-before-create");
+    if (!existsSync(marker)) {
+      writeFileSync(marker, "");
+      const known = read("volumes.json", {});
+      if (host.deleteVolumeBeforeCreate in known) {
+        delete known[host.deleteVolumeBeforeCreate];
+        write("volumes.json", known);
+      }
+      rmSync(join(root, "volume-homes", host.deleteVolumeBeforeCreate), { recursive: true, force: true });
+    }
+  }
+  {
+    const known = read("volumes.json", {});
+    let changed = false;
+    for (const mount of mounts) {
+      if (mount.Type === "volume" && mount.Name && !(mount.Name in known)) {
+        known[mount.Name] = { Name: mount.Name, Labels: null, Anonymous: false, CreatedAt: nextVolumeCreatedAt() };
+        changed = true;
+      }
+    }
+    if (changed) write("volumes.json", known);
+  }
   for (const target of read("image-volumes.json", {})[image] ?? []) {
     if (!mounts.some((mount) => mount.Target === target)) mounts.push(volumeMount(target));
   }
@@ -1027,8 +1057,8 @@ switch (command) {
       }
       if (!name) fail("docker: 'docker volume create' requires 1 argument");
       const known = volumes();
-      if (host.volumeCreateLabels && !(name in known)) known[name] = { Name: name, Labels: host.volumeCreateLabels, Anonymous: false };
-      if (!(name in known)) known[name] = { Name: name, Labels: labels, Anonymous: false };
+      if (host.volumeCreateLabels && !(name in known)) known[name] = { Name: name, Labels: host.volumeCreateLabels, Anonymous: false, CreatedAt: nextVolumeCreatedAt() };
+      if (!(name in known)) known[name] = { Name: name, Labels: labels, Anonymous: false, CreatedAt: nextVolumeCreatedAt() };
       write("volumes.json", known);
       console.log(name);
     } else if (sub === "inspect") {
@@ -1039,11 +1069,14 @@ switch (command) {
       for (const name of wanted) if (!(name in known)) fail(`Error response from daemon: get ${name}: no such volume`);
       if (format === "{{json .Labels}}") {
         for (const name of wanted) console.log(JSON.stringify(known[name].Labels));
+      } else if (format === "{{json .}}") {
+        for (const name of wanted) console.log(JSON.stringify({ Name: known[name].Name, Labels: known[name].Labels, CreatedAt: known[name].CreatedAt ?? null }));
       } else if (format === "{{.Name}}") {
         for (const name of wanted) console.log(known[name].Name);
-      } else console.log(JSON.stringify(wanted.map((name) => ({ Name: known[name].Name, Labels: known[name].Labels })), null, 2));
+      } else console.log(JSON.stringify(wanted.map((name) => ({ Name: known[name].Name, Labels: known[name].Labels, CreatedAt: known[name].CreatedAt ?? null })), null, 2));
     } else if (sub === "ls") {
       if (host.failVolumeList) fail("Volume list failed");
+      if (host.failHomeVolumeList && more.includes("label=bbbox.home=true")) fail("Home volume list failed");
       const filters = [];
       let format = null;
       for (let i = 0; i < more.length; i++) {

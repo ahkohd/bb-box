@@ -122,34 +122,36 @@ A box with a home volume has no snapshots, restores or forks of its own. A snaps
 
 ## Back up and restore a home volume
 
-Stop the box first, so its files do not change while you copy them. Use the box ID from `bb box machines --json`, and the image the backend's `linux-image` names. Run these on the Docker host, or with `DOCKER_HOST` set to it.
+Stop the box first, so its files do not change while you copy them. From `bb box machines --json`, take `homeVolume` as `HOME_VOLUME` (for a machine attached with `--home`, its volume keeps the original box's ID) and `keptHome` when present, or `id` otherwise, as `HOME_BOX`. Use the image the backend's `linux-image` names. Run these on the Docker host, or with `DOCKER_HOST` set to it.
 
 ```sh
 bb box stop <machine> --machine
-BOX=<box ID>
+HOME_VOLUME=<homeVolume from bb box machines --json>
+HOME_BOX=<keptHome if set, else id from bb box machines --json>
 IMAGE=<the linux image>
 (
   umask 077
-  rm -f "home-$BOX.tar.gz.new"
+  rm -f "home-$HOME_BOX.tar.gz.new"
+  docker volume inspect "$HOME_VOLUME" >/dev/null &&
   docker run --rm --user 0 --pull never --network none \
-    --volume "bbbox-$BOX-home:/home/box:ro" --entrypoint tar "$IMAGE" \
-    -C /home/box --xattrs --xattrs-include='*' --acls --sparse -czpf - . > "home-$BOX.tar.gz.new" &&
-    gzip -t "home-$BOX.tar.gz.new" && mv "home-$BOX.tar.gz.new" "home-$BOX.tar.gz"
+    --mount "type=volume,source=$HOME_VOLUME,target=/home/box,readonly,volume-nocopy" --entrypoint tar "$IMAGE" \
+    -C /home/box --xattrs --xattrs-include='*' --acls --sparse -czpf - . > "home-$HOME_BOX.tar.gz.new" &&
+    gzip -t "home-$HOME_BOX.tar.gz.new" && mv "home-$HOME_BOX.tar.gz.new" "home-$HOME_BOX.tar.gz"
 )
 BACKUP=$?
 bb box start <machine> --machine
 [ "$BACKUP" = 0 ] || { echo "The backup failed. No archive was replaced." >&2; false; }
 ```
 
-A backup that fails leaves an earlier archive as it was. The archive keeps owners, modes, access lists, extended attributes and sparse files. Only you can read it. It holds the box's BB machine data, so keep it as private as the box.
+A backup that fails leaves an earlier archive as it was. Checking `docker volume inspect "$HOME_VOLUME"` first stops Docker from creating a missing empty volume by mistake. The archive keeps owners, modes, access lists, extended attributes and sparse files. Only you can read it. It holds the box's BB machine data, so keep it as private as the box.
 
-To put it back, stop the box and unpack the archive. The command unpacks it beside the home, and replaces the home only once all of it is unpacked, so the disk needs room for both. If the volume was deleted, make it first, with the box's labels. Take the install's ID from any of its containers' `bbbox.install` label.
+To put it back, stop the box and unpack the archive. The command unpacks it beside the home, and replaces the home only once all of it is unpacked, so the disk needs room for both. If the volume was deleted, make it first, with the home volume's own box ID (`HOME_BOX`) and labels. Take the install's ID from any of its containers' `bbbox.install` label.
 
 ```sh
 INSTALL=$(docker inspect --format '{{ index .Config.Labels "bbbox.install" }}' <any bb-box container>)
-docker volume create --label "bbbox.install=$INSTALL" --label "bbbox.box=$BOX" --label bbbox.home=true "bbbox-$BOX-home"
-gzip -t "home-$BOX.tar.gz" && docker run --rm -i --user 0 --pull never --network none \
-  --volume "bbbox-$BOX-home:/home/box" --entrypoint sh "$IMAGE" -c '
+docker volume create --label "bbbox.install=$INSTALL" --label "bbbox.box=$HOME_BOX" --label bbbox.home=true "$HOME_VOLUME"
+gzip -t "home-$HOME_BOX.tar.gz" && docker run --rm -i --user 0 --pull never --network none \
+  --mount "type=volume,source=$HOME_VOLUME,target=/home/box,volume-nocopy" --entrypoint sh "$IMAGE" -c '
     set -e
     cd /home/box
     new=.bb-box-restore
@@ -165,7 +167,7 @@ gzip -t "home-$BOX.tar.gz" && docker run --rm -i --user 0 --pull never --network
     chown --reference="$new" .
     chmod --reference="$new" .
     rm -rf "$old"
-  ' < "home-$BOX.tar.gz"
+  ' < "home-$HOME_BOX.tar.gz"
 RESTORE=$?
 bb box start <machine> --machine
 [ "$RESTORE" = 0 ] || { echo "The restore failed." >&2; false; }
@@ -187,6 +189,8 @@ A box made before the setting was on keeps its home in its container. To move it
 
    ```sh
    CONTAINER=<container>
+   BOX=<box ID>
+   IMAGE=<the linux image>
    if USED=$(docker ps --all --quiet --filter "volume=bbbox-$BOX-home") && [ -z "$USED" ] &&
      [ "$(docker volume inspect --format '{{ index .Labels "bbbox.box" }}' "bbbox-$BOX-home")" = "$BOX" ] &&
      [ "$(docker inspect --format '{{ index .Config.Labels "bbbox.box" }}' "$CONTAINER")" = "$BOX" ]

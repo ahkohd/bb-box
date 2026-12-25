@@ -371,6 +371,7 @@ export interface BoxIdentity {
   readonly from?: string;
   readonly usersMachine?: boolean;
   readonly keptHome?: string;
+  readonly claimProcessId?: string;
 }
 
 /** A backend's handle on the machine behind a box. */
@@ -499,6 +500,7 @@ export interface AcquireHooks {
   /** How long a named step took, in milliseconds. Shown in status and the smoke script. */
   timing(step: string, ms: number): void;
   waiting?(words: string | null, agentWords?: string | null): Promise<void>;
+  verifyAfterCreate?(): Promise<void>;
 }
 
 /** Whether one more box fits, with the limits of each host. */
@@ -724,6 +726,16 @@ export class KeptHomeRefusal extends Error {
   }
 }
 
+export interface KeptHomeClaimCandidate {
+  readonly boxId: string | null;
+  readonly processId: string | null;
+  readonly status: string;
+}
+
+export interface ProbeKeptHomeOptions {
+  readonly canClearClaim?: (claim: KeptHomeClaimCandidate) => Promise<boolean>;
+}
+
 export type KeptHomeProbe =
   | { readonly state: "ready"; readonly name: string }
   | { readonly state: "absent"; readonly name: string }
@@ -864,7 +876,7 @@ export interface Backend {
   guestDetails?(guest: Guest, signal?: AbortSignal): Promise<(Pick<Guest, "facts" | "endsAt" | "endsWhy"> & { readonly endedReason?: string }) | null>;
   homeVolume?(guest: Guest): string | null | undefined;
   homeVolumeNow?(guest: Guest | null, boxId?: string, signal?: AbortSignal): Promise<string | null | undefined>;
-  probeKeptHome?(homeRef: string, kind: string, signal?: AbortSignal): Promise<KeptHomeProbe>;
+  probeKeptHome?(homeRef: string, kind: string, signal?: AbortSignal, options?: ProbeKeptHomeOptions): Promise<KeptHomeProbe>;
   unavailableReason?(): string | null;
 
   /**
