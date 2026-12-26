@@ -40,7 +40,7 @@ For a script, add `--json`. A success prints:
 | Code | Meaning |
 | --- | --- |
 | `home_in_container` | The box keeps its home in its container, and a rebuild would delete it. This holds with the setting on or off. Move the home into a volume first (below). It is also the code when a volume was made for the home but the box is running, or the volume lacks a file, holds an older copy of one or holds a file the home does not. |
-| `volume_not_remounted` | The box keeps its home or its Docker data in a volume a new container would not mount: a home volume with another name or without the box's labels, Docker data in an unnamed volume from before BB Box named it, or Docker data while **Docker in boxes** is off now. The box keeps working on its current image. Copy a home into a volume named for the box (below), or make a new box to move Docker data to a new image. |
+| `volume_not_remounted` | The box keeps its home or its Docker data in a volume a new container would not mount: a home volume with another name or without the box's labels, Docker data in an unnamed volume from before BB Box named it, or Docker data while **Docker in boxes** is off now. It is also the code for a machine made with `--home` when both its container and its home volume are gone from the Docker host: the message says so, and BB Box makes nothing. Otherwise the box keeps working on its current image. Copy a home into a volume named for the box (below), or make a new box to move Docker data to a new image. |
 | `no_image` | The Docker host has no image by the name the kind's image setting gives. BB Box never pulls one. |
 | `in_use` | A thread is working on the box. |
 | `not_found` | No such box. |
@@ -66,11 +66,11 @@ Every other release deletes the home volume with the box: a thread's own box whe
 
 If BB Box loses its record of a box, as when its storage is lost, the container alone cannot say for certain whose box it is. BB Box then keeps the home volume when it releases the box, also after it restores the record from the container. `bb box doctor` lists the volumes it kept, as below.
 
-Do not delete a box's container outside BB Box, as `docker rm` and `docker container prune` do. Prune deletes every stopped container, so it takes stopped boxes, and both containers of a box whose rebuild is unfinished. Everything outside the volumes is lost. The box cannot start or be rebuilt after that. BB Box removes the box from its list an hour later and keeps its home volume. When a thread's own box is released or its thread ends before that, the volume goes with it. A kept home never goes back into a box by itself: back up the volume, or copy the files you need out of it, as below.
+Do not delete a box's container outside BB Box, as `docker rm` and `docker container prune` do. Prune deletes every stopped container, so it takes stopped boxes, and both containers of a box whose rebuild is unfinished. Everything outside the volumes is lost. The box cannot start or be rebuilt after that. BB Box removes the box from its list an hour later and keeps its home volume. When a thread's own box is released or its thread ends before that, the volume goes with it. To put a kept home volume back into a machine, use `bb box machines add <kind> --home <box ID>` (below), or back up or copy files out of the volume.
 
 While another container mounts the volume, such as one for a backup, Docker does not delete it. The machine then stays in `bb box list --all` as being released, and BB Box's sweep deletes the volume once it is free.
 
-A kept volume stays until you remove it. `bb box doctor` and the backend's checks in settings list them under **Kept home volumes** as a passing check, with the sizes they have time to measure and how to remove or mount one. To remove one:
+A kept volume stays until you remove it. `bb box doctor` and the backend's checks in settings list them under **Kept home volumes** as a passing check, with the sizes they have time to measure and how to attach or remove one. To remove one:
 
 ```sh
 docker volume rm bbbox-<box ID>-home
@@ -82,40 +82,78 @@ To look inside one, mount it in a container:
 docker run --rm -it --pull never --volume bbbox-<box ID>-home:/home/box <linux image> bash
 ```
 
+## Put a kept home volume into a new machine
+
+```sh
+bb box machines add <kind> --home <box ID>
+```
+
+This creates a new machine of your own, with a new box ID, that mounts the existing `bbbox-<box ID>-home` volume with `volume-nocopy`, so nothing is copied, renamed or seeded. It works with **Home volume** on or off. The machine joins BB as a new machine, and earlier BB machine data in `~/.bb-machines` is set aside under `~/.bb-machines/.set-aside/`.
+
+`--home` takes the box ID in the volume's name (`bbbox-<box ID>-home`). `bb box machines`, `bb box machines --json`, `bb box machines remove` and `bb box doctor` print the mounted or kept volume and the exact `--home` ID to use on a later attach.
+
+If the old box's container was deleted outside BB Box and its record is still listed as `gone`, BB Box takes that record off the list with its home kept. If a live thread still holds that `gone` box, pass `--force` rather than archiving or deleting the thread (ending the thread while the record is still listed deletes the home volume); the new machine is one of your machines.
+
+If the old box's Docker data volume still exists, BB Box mounts it when the new kind has Docker, and refuses with `volume_not_remounted` when the new box would not mount it. When more than one Docker backend holds the volume, pass `--on <backend>`.
+
+A refusal stops before creating anything, leaves the volume untouched and exits 1 with a stable code:
+
+| Code | Meaning |
+| --- | --- |
+| `not_found` | No home volume for that box ID exists on the checked backend. |
+| `home_not_owned` | The volume lacks this install's `bbbox.install`, `bbbox.box` or `bbbox.home=true` labels. |
+| `home_empty` | The volume is empty, so BB Box does not seed it. |
+| `home_in_use` | Another container mounts the volume, a claim container exists, or a restore copy is unfinished. |
+| `home_owner_mismatch` | The home directory's owner UID differs from the target image's `box` user. |
+| `box_exists` | A box record using that home volume is live, stopped, acquiring, rebuilding or restoring. |
+| `release_pending` | A release for a box using that home volume (including `--delete-home`) has not finished. |
+| `volume_not_remounted` | A Docker data volume for that box ID exists, and the new box would not mount it. |
+| `no_image` | The kind has no configured image, or the Docker host lacks that image. |
+| `multiple_backends` | More than one backend holds the volume; choose one with `--on`. |
+| `unreachable` | A candidate backend could not be read while checking for the volume. |
+| `in_use` | A live thread still holds the gone box (pass `--force`), or a snapshot operation is unsettled. |
+| `unsupported` | The kind or backend does not keep home volumes, or cannot become a BB machine. |
+
+A failed attempt deletes only what that attempt created and never deletes the home volume or pre-existing Docker data. Removing the new machine without `--delete-home` keeps its home volume and its taken-over Docker data volume beside it (and says so in the output). Passing `--delete-home` on a machine that reached ready deletes both the mounted home and Docker data volumes by their recorded names and labels.
+
+BB Box 0.5.0, 0.5.1 and 0.5.2 do not have `--home`. If you go back to one of them and remove a machine made with `--home`, BB Box's maintenance there deletes the old Docker data volume that the machine used. The home volume stays. To keep that Docker data, do not remove the machine until you are back on a version that has `--home`.
+
 ## Snapshots
 
 A box with a home volume has no snapshots, restores or forks of its own. A snapshot holds the container's disk and its Docker data, and not other volumes. Back up the home as below. A fork of an older snapshot, taken before the box had a volume, is a new box and never mounts or copies another box's volume.
 
 ## Back up and restore a home volume
 
-Stop the box first, so its files do not change while you copy them. Use the box ID from `bb box machines --json`, and the image the backend's `linux-image` names. Run these on the Docker host, or with `DOCKER_HOST` set to it.
+Stop the box first, so its files do not change while you copy them. From `bb box machines --json`, take `homeVolume` as `HOME_VOLUME` and `homeVolumeBoxId` as `HOME_BOX` (for a machine attached with `--home`, these carry the original box's volume name and box ID). Use the image the backend's `linux-image` names. Run these on the Docker host, or with `DOCKER_HOST` set to it.
 
 ```sh
 bb box stop <machine> --machine
-BOX=<box ID>
+HOME_VOLUME=<homeVolume from bb box machines --json>
+HOME_BOX=<homeVolumeBoxId from bb box machines --json>
 IMAGE=<the linux image>
 (
   umask 077
-  rm -f "home-$BOX.tar.gz.new"
+  rm -f "home-$HOME_BOX.tar.gz.new"
+  docker volume inspect "$HOME_VOLUME" >/dev/null &&
   docker run --rm --user 0 --pull never --network none \
-    --volume "bbbox-$BOX-home:/home/box:ro" --entrypoint tar "$IMAGE" \
-    -C /home/box --xattrs --xattrs-include='*' --acls --sparse -czpf - . > "home-$BOX.tar.gz.new" &&
-    gzip -t "home-$BOX.tar.gz.new" && mv "home-$BOX.tar.gz.new" "home-$BOX.tar.gz"
+    --mount "type=volume,source=$HOME_VOLUME,target=/home/box,readonly,volume-nocopy" --entrypoint tar "$IMAGE" \
+    -C /home/box --xattrs --xattrs-include='*' --acls --sparse -czpf - . > "home-$HOME_BOX.tar.gz.new" &&
+    gzip -t "home-$HOME_BOX.tar.gz.new" && mv "home-$HOME_BOX.tar.gz.new" "home-$HOME_BOX.tar.gz"
 )
 BACKUP=$?
 bb box start <machine> --machine
 [ "$BACKUP" = 0 ] || { echo "The backup failed. No archive was replaced." >&2; false; }
 ```
 
-A backup that fails leaves an earlier archive as it was. The archive keeps owners, modes, access lists, extended attributes and sparse files. Only you can read it. It holds the box's BB machine data, so keep it as private as the box.
+A backup that fails leaves an earlier archive as it was. Checking `docker volume inspect "$HOME_VOLUME"` first stops Docker from creating a missing empty volume by mistake. The archive keeps owners, modes, access lists, extended attributes and sparse files. Only you can read it. It holds the box's BB machine data, so keep it as private as the box.
 
-To put it back, stop the box and unpack the archive. The command unpacks it beside the home, and replaces the home only once all of it is unpacked, so the disk needs room for both. If the volume was deleted, make it first, with the box's labels. Take the install's ID from any of its containers' `bbbox.install` label.
+To put it back, stop the box and unpack the archive. The command unpacks it beside the home, and replaces the home only once all of it is unpacked, so the disk needs room for both. If the volume was deleted, make it first, with the home volume's own box ID (`HOME_BOX`) and labels. Take the install's ID from any of its containers' `bbbox.install` label, as below. When no container is left, set `INSTALL` to the ID that `bb box install-id` prints. A volume made with an empty ID is refused by `--home`. If you removed the machine first, leave out the commands that stop and start it, and add a new machine with `--home` once the archive is unpacked.
 
 ```sh
 INSTALL=$(docker inspect --format '{{ index .Config.Labels "bbbox.install" }}' <any bb-box container>)
-docker volume create --label "bbbox.install=$INSTALL" --label "bbbox.box=$BOX" --label bbbox.home=true "bbbox-$BOX-home"
-gzip -t "home-$BOX.tar.gz" && docker run --rm -i --user 0 --pull never --network none \
-  --volume "bbbox-$BOX-home:/home/box" --entrypoint sh "$IMAGE" -c '
+docker volume create --label "bbbox.install=$INSTALL" --label "bbbox.box=$HOME_BOX" --label bbbox.home=true "$HOME_VOLUME"
+gzip -t "home-$HOME_BOX.tar.gz" && docker run --rm -i --user 0 --pull never --network none \
+  --mount "type=volume,source=$HOME_VOLUME,target=/home/box,volume-nocopy" --entrypoint sh "$IMAGE" -c '
     set -e
     cd /home/box
     new=.bb-box-restore
@@ -131,7 +169,7 @@ gzip -t "home-$BOX.tar.gz" && docker run --rm -i --user 0 --pull never --network
     chown --reference="$new" .
     chmod --reference="$new" .
     rm -rf "$old"
-  ' < "home-$BOX.tar.gz"
+  ' < "home-$HOME_BOX.tar.gz"
 RESTORE=$?
 bb box start <machine> --machine
 [ "$RESTORE" = 0 ] || { echo "The restore failed." >&2; false; }
@@ -153,6 +191,8 @@ A box made before the setting was on keeps its home in its container. To move it
 
    ```sh
    CONTAINER=<container>
+   BOX=<box ID>
+   IMAGE=<the linux image>
    if USED=$(docker ps --all --quiet --filter "volume=bbbox-$BOX-home") && [ -z "$USED" ] &&
      [ "$(docker volume inspect --format '{{ index .Labels "bbbox.box" }}' "bbbox-$BOX-home")" = "$BOX" ] &&
      [ "$(docker inspect --format '{{ index .Config.Labels "bbbox.box" }}' "$CONTAINER")" = "$BOX" ]
@@ -178,5 +218,5 @@ The rebuild refuses with `home_in_container` until the volume matches the home. 
 - It does not limit a volume's size. Boxes share the Docker host's disk.
 - It does not copy a home into a snapshot, or share one between boxes.
 - It does not reseed a home from a new image.
-- It does not reattach a kept volume to another box.
+- Two BB servers with the same install ID on one Docker host are not supported. An unfinished `--delete-home` on one server can delete a home volume and its Docker data volume that the other has since reused and kept. Two servers can share an install ID when a BB data folder is copied.
 - Rootless Docker kept the home volume's owners and modes through a rebuild in a virtual machine. A rebuild through a BB machine remains unmeasured. See [the results](../decisions/146-results.md).

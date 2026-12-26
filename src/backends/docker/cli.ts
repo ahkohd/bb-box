@@ -79,6 +79,12 @@ export const LABELS = {
   sandboxAppArmor: "bbbox.sandbox-apparmor",
   sandboxProbe: "bbbox.sandbox-probe",
   doctorProbe: "bbbox.doctor-probe",
+  homeProbe: "bbbox.home-probe",
+  homeClaimProcess: "bbbox.home-claim-process",
+  homeVolume: "bbbox.home-volume",
+  homeBox: "bbbox.home-box",
+  dockerVolume: "bbbox.docker-volume",
+  dockerVolumeOf: "bbbox.docker-volume-of",
 } as const;
 
 export interface DockerInfo {

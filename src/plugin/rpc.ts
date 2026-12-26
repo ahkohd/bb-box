@@ -8,6 +8,7 @@ import { performance } from "node:perf_hooks";
 import { writeHeapSnapshot } from "node:v8";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { BoxError, ChangedHands, OPERATOR, SPARES, changedHandsForPanel, describeError, holderWords, ownedByThread, type BoxRecord } from "../core/boxes.ts";
+import { effectiveMachineDeleteHome, homeNotDeletedWords, readHomeVolumeNow } from "../core/kept-home.ts";
 import { BY_PERSON, EVENTS_AT_FIRST, type EventsRead } from "../core/box-log.ts";
 import { ControlError } from "../core/control.ts";
 import { contract, type BoxEntry, type BoxPageState, type BoxResult, type DeviceBoot, type MachineEntry, type MonitorReach, type ResizeResult, type ThreadOnBox } from "./contract.ts";
@@ -521,7 +522,15 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
         change("Removing the machine", async () => {
           const found = await boxes.get(OPERATOR, box, { byId: true });
           if (deleteKept) await snapshots.unkeepForRelease(found, BY_PERSON);
-          return boxes.release(OPERATOR, found.id, "removed in BB Box's settings", BY_PERSON, { deleteHome: deleteHome === true, byId: true });
+          const effectiveDeleteHome = effectiveMachineDeleteHome(found, deleteHome === true);
+          const backend = app.backends.get(found.backend) ?? null;
+          const left = await boxes.release(OPERATOR, found.id, "removed in BB Box's settings", BY_PERSON, { deleteHome: effectiveDeleteHome, byId: true });
+          if (left) return left;
+          if (effectiveDeleteHome && backend?.homeVolumeNow) {
+            const after = await readHomeVolumeNow(found, backend);
+            if (after.is === "volume") throw new BoxError("home_in_use", await homeNotDeletedWords(found.name, after.name, backend));
+          }
+          return null;
         }),
         { byId: true },
       ),

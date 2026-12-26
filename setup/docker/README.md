@@ -239,7 +239,12 @@ restore it and move an existing box's home into one. In short:
   pass `--delete-home`. With `--json`, `bb box machines remove` answers
   `"home": "kept"`, `"deleted"`, `"none"` or `"unknown"`. A machine transferred
   to a thread keeps its volume when it is released. Every other release deletes
-  it. `bb box doctor` lists kept volumes as a passing check.
+  it. `bb box doctor` lists kept volumes as a passing check with their `--home`
+  IDs.
+- `bb box machines add <kind> --home <box ID>` attaches a kept home volume to a
+  new machine with a new box ID (with `home-volume` on or off), mounts any
+  existing Docker data volume for that box, sets aside earlier BB machine data,
+  and removes any `gone` record for it (`--force` while a live thread holds it).
 - A rebuild keeps the home and Docker volumes, and replaces the rest of the
   container with the configured image.
 - A box with a home volume cannot be snapshotted, restored or forked.

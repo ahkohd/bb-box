@@ -27,6 +27,11 @@ agent mostly needs:
   root.
 - `bb plugin logs bb-box`, which says why each box was released, and how long
   each step of joining BB took.
+- `bb box machines add <kind> --home <box ID>` creates a new machine with a new
+  box ID that mounts the kept home volume `bbbox-<box ID>-home` with
+  `volume-nocopy` and any existing Docker data volume for that box, removes any
+  `gone` record for it (`--force` while a live thread holds it), and refuses
+  empty, unowned, mounted, mismatched-UID, ambiguous or releasing volumes.
 - `bb box stats`, which says how boxes were used over time: boxes made,
   failures, transfers, box hours, the most running at once and the median time to ready,
   for thread boxes, your machines and spares apart. It gives no cost. `--by day|week|month|year`,

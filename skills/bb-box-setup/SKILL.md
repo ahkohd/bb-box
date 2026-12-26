@@ -118,7 +118,8 @@ can make its container again on a new image and keep its home and BB machine.
 The [guide](../../docs/guide/home-volume.md) covers the commands, their
 `--json` result (including `"home": "kept"`, `"deleted"` or `"none"` on
 `machines remove`) and error codes, backups, moving a home into a volume,
-`machines remove --delete-home`, and the panel's remove dialog. A custom `linux-image` built `FROM` a standard
+`machines remove --delete-home`, `machines add <kind> --home <box ID>` (and
+`--force` for a live thread's gone record), and the panel's remove dialog. A custom `linux-image` built `FROM` a standard
 image keeps its labels, which name the standard image, so BB Box never rebuilds
 it. Build the standard images again first: one with no `bbbox.built-as` label
 counts as BB Box's. A standard image renamed with `docker tag` stays BB Box's. See

@@ -125,7 +125,14 @@ function checkCpus(list) {
 
 function mountOf(spec) {
   const fields = Object.fromEntries(spec.split(",").map((field) => (field.includes("=") ? field.split("=") : [field, true])));
-  return { Type: fields.type, Source: fields.source, Target: fields.target, ReadOnly: fields.readonly === true };
+  return {
+    Type: fields.type,
+    ...(fields.type === "volume" ? { Name: fields.source } : {}),
+    Source: fields.source,
+    Target: fields.target,
+    ReadOnly: fields.readonly === true,
+    ...(fields["volume-nocopy"] === true || fields["volume-nocopy"] === "true" ? { NoCopy: true } : {}),
+  };
 }
 
 function checkMounts(mounts) {
@@ -355,6 +362,19 @@ function run(rest) {
     mkdirSync(home, { recursive: true });
     process.exit(spawnSync("sh", ["-c", rest.at(-1).replace("cd /to ", `cd '${home}' `)], { stdio: "inherit" }).status ?? 1);
   }
+  if (rest.at(-1)?.includes("stat -c %u /from")) {
+    const mountSpec = rest.find((arg, i) => rest[i - 1] === "--mount");
+    const volume = mountSpec ? mountOf(mountSpec).Name : rest.find((arg, i) => rest[i - 1] === "--volume")?.split(":")[0];
+    let at = 0;
+    while (at < rest.length && rest[at].startsWith("--")) at += ["--rm", "--privileged", "--init", "--interactive"].includes(rest[at]) ? 1 : 2;
+    const image = rest[at];
+    const expected = host.imageBoxUid && image in host.imageBoxUid ? host.imageBoxUid[image] : (host.boxUid ?? 1000);
+    if (expected === null) return console.log("NO_BOX_USER");
+    const owner = host.homeVolumeUid && volume in host.homeVolumeUid ? host.homeVolumeUid[volume] : 1000;
+    const kept = join(root, "volume-homes", volume);
+    const hasFiles = existsSync(kept) && readdirSync(kept).length > 0;
+    return console.log(`${hasFiles ? "OK" : "EMPTY"} ${owner} ${expected}`);
+  }
   if (rest.at(-1) === "du -sk /from") return console.log(`${host.snapshotVolumeKiB ?? 1024} /from`);
   if (rest.at(-1) === "df -Pk /space") return console.log(`Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/fake 1000000 ${host.snapshotUsedKiB ?? 100000} 900000 10% /space`);
   if (rest.at(-1) === "df -Pk /") {
@@ -427,12 +447,19 @@ function run(rest) {
   fail(`fake docker: no run for ${command.join(" ")}`, 2);
 }
 
+function nextVolumeCreatedAt() {
+  const seq = read("volume-seq.json", 0) + 1;
+  write("volume-seq.json", seq);
+  const base = host.systemTime ? Date.parse(host.systemTime) : Date.now();
+  return new Date(base + seq * 1000).toISOString();
+}
+
 function volumeMount(spec) {
   const colon = spec.indexOf(":");
   if (colon === -1) {
     const id = randomBytes(32).toString("hex");
     const volumes = read("volumes.json", {});
-    volumes[id] = { Name: id, Labels: null, Anonymous: true };
+    volumes[id] = { Name: id, Labels: null, Anonymous: true, CreatedAt: nextVolumeCreatedAt() };
     write("volumes.json", volumes);
     return { Type: "volume", Name: id, Source: id, Target: spec, ReadOnly: false, Anonymous: true };
   }
@@ -441,7 +468,7 @@ function volumeMount(spec) {
   if (name.startsWith("/")) return { Type: "bind", Name: "", Source: name, Target: target, ReadOnly: mode === "ro", Anonymous: false };
   const volumes = read("volumes.json", {});
   if (!(name in volumes)) {
-    volumes[name] = { Name: name, Labels: null, Anonymous: false };
+    volumes[name] = { Name: name, Labels: null, Anonymous: false, CreatedAt: nextVolumeCreatedAt() };
     write("volumes.json", volumes);
   }
   return { Type: "volume", Name: name, Source: name, Target: target, ReadOnly: mode === "ro", Anonymous: false };
@@ -474,6 +501,13 @@ function create(rest) {
   const security = securityOptions(rest.slice(0, i), "create");
   const name = options["--name"];
   if (host.failCreateMatching && new RegExp(host.failCreateMatching).test(asked)) fail("Error response from daemon: the container could not be created");
+  if (host.failCreateOnce) {
+    const marker = join(root, "create-failed-once");
+    if (!existsSync(marker)) {
+      writeFileSync(marker, "");
+      fail(typeof host.failCreateOnce === "string" ? host.failCreateOnce : "Error response from daemon: the container could not be created");
+    }
+  }
   checkCpus(options["--cpuset-cpus"]);
   checkMounts(mounts);
   const images = read("images.json", {});
@@ -490,6 +524,42 @@ function create(rest) {
     fail(`Error response from daemon: Conflict. The container name "/${name}" is already in use by container "${find(name)?.Id ?? "?"}". You have to remove (or rename) that container to be able to reuse that name.`);
   }
   mounts.push(...volumeSpecs.map(volumeMount));
+  if (host.deleteVolumeBeforeCreate) {
+    const marker = join(root, "deleted-before-create");
+    if (!existsSync(marker)) {
+      writeFileSync(marker, "");
+      const known = read("volumes.json", {});
+      if (host.deleteVolumeBeforeCreate in known) {
+        delete known[host.deleteVolumeBeforeCreate];
+        write("volumes.json", known);
+      }
+      rmSync(join(root, "volume-homes", host.deleteVolumeBeforeCreate), { recursive: true, force: true });
+    }
+  }
+  if (host.replaceVolumeBeforeCreate) {
+    const marker = join(root, "replaced-before-create");
+    if (!existsSync(marker)) {
+      writeFileSync(marker, "");
+      const vol = host.replaceVolumeBeforeCreate;
+      const known = read("volumes.json", {});
+      known[vol] = { Name: vol, Labels: null, Anonymous: false, CreatedAt: nextVolumeCreatedAt() };
+      write("volumes.json", known);
+      const dirPath = join(root, "volume-homes", vol);
+      mkdirSync(dirPath, { recursive: true });
+      writeFileSync(join(dirPath, "restored.txt"), "user-restored\n");
+    }
+  }
+  {
+    const known = read("volumes.json", {});
+    let changed = false;
+    for (const mount of mounts) {
+      if (mount.Type === "volume" && mount.Name && !(mount.Name in known)) {
+        known[mount.Name] = { Name: mount.Name, Labels: null, Anonymous: false, CreatedAt: nextVolumeCreatedAt() };
+        changed = true;
+      }
+    }
+    if (changed) write("volumes.json", known);
+  }
   for (const target of read("image-volumes.json", {})[image] ?? []) {
     if (!mounts.some((mount) => mount.Target === target)) mounts.push(volumeMount(target));
   }
@@ -499,7 +569,7 @@ function create(rest) {
     const kept = join(root, "volume-homes", homeVolume.Name);
     const first = !existsSync(kept);
     mkdirSync(kept, { recursive: true });
-    if (first && existsSync(imageHome(image))) cpSync(imageHome(image), kept, { recursive: true });
+    if (first && !homeVolume.NoCopy && existsSync(imageHome(image))) cpSync(imageHome(image), kept, { recursive: true });
     symlinkSync(kept, join(dir(name), "home"));
   } else {
     mkdirSync(join(dir(name), "home"));
@@ -531,6 +601,10 @@ function create(rest) {
     },
     NetworkSettings: { Networks: { [network]: { IPAddress: "" } } },
   });
+  if (host.holdAfterCreate && labels["bbbox.box"] === host.holdAfterCreate.boxId) {
+    if (host.holdAfterCreate.createdFile) writeFileSync(host.holdAfterCreate.createdFile, id);
+    waitFor(host.holdAfterCreate.releaseFile);
+  }
   console.log(id);
 }
 
@@ -643,7 +717,11 @@ function container(command, rest) {
     }
     case "ls": {
       const filters = [];
-      for (let i = 0; i < rest.length; i++) if (rest[i] === "--filter") filters.push(rest[++i].replace(/^label=/, ""));
+      let format = null;
+      for (let i = 0; i < rest.length; i++) {
+        if (rest[i] === "--filter") filters.push(rest[++i].replace(/^label=/, ""));
+        else if (rest[i] === "--format") format = rest[++i];
+      }
       for (const found of names().map(load)) {
         const labels = found.Config.Labels;
         if (filters.every((filter) => {
@@ -651,7 +729,13 @@ function container(command, rest) {
           if (key === "ancestor") return found.Image === parts.join("=");
           if (key === "volume") return (found.HostConfig.Mounts ?? []).some((mount) => mount.Name === parts.join("="));
           return labels[key] === parts.join("=");
-        })) console.log(found.Id);
+        })) {
+          if (format) {
+            console.log(format.replaceAll("{{.Names}}", found.Name.slice(1)).replaceAll("{{.ID}}", found.Id));
+          } else {
+            console.log(found.Id);
+          }
+        }
       }
       return;
     }
@@ -760,15 +844,31 @@ function container(command, rest) {
       renameSync(dir(found.Name.slice(1)), dir(to));
       found.Name = `/${to}`;
       save(found);
+      if (host.failAfterRename) {
+        const marker = join(root, "failed-after-rename");
+        if (!existsSync(marker)) {
+          writeFileSync(marker, "");
+          if (host.downAfterRename) {
+            const nextHost = { ...host, down: true };
+            writeFileSync(join(root, "host.json"), JSON.stringify(nextHost));
+          }
+          fail("Cannot connect to the Docker daemon: connection lost after rename");
+        }
+      }
       return;
     }
     case "rm": {
       const refs = rest.filter((arg) => !arg.startsWith("-"));
+      const force = rest.includes("--force") || rest.includes("-f");
       const errors = [];
       for (const ref of refs) {
         const found = find(ref);
         if (!found) {
           errors.push(`Error response from daemon: No such container: ${ref}`);
+          continue;
+        }
+        if (!force && found.State.Status === "running") {
+          errors.push(`Error response from daemon: cannot remove container "${ref}": container is running: stop the container before removing or force remove`);
           continue;
         }
         if (host.failRemoveMatching && new RegExp(host.failRemoveMatching).test(found.Name.slice(1))) {
@@ -990,8 +1090,8 @@ switch (command) {
       }
       if (!name) fail("docker: 'docker volume create' requires 1 argument");
       const known = volumes();
-      if (host.volumeCreateLabels && !(name in known)) known[name] = { Name: name, Labels: host.volumeCreateLabels, Anonymous: false };
-      if (!(name in known)) known[name] = { Name: name, Labels: labels, Anonymous: false };
+      if (host.volumeCreateLabels && !(name in known)) known[name] = { Name: name, Labels: host.volumeCreateLabels, Anonymous: false, CreatedAt: nextVolumeCreatedAt() };
+      if (!(name in known)) known[name] = { Name: name, Labels: labels, Anonymous: false, CreatedAt: nextVolumeCreatedAt() };
       write("volumes.json", known);
       console.log(name);
     } else if (sub === "inspect") {
@@ -1002,11 +1102,14 @@ switch (command) {
       for (const name of wanted) if (!(name in known)) fail(`Error response from daemon: get ${name}: no such volume`);
       if (format === "{{json .Labels}}") {
         for (const name of wanted) console.log(JSON.stringify(known[name].Labels));
+      } else if (format === "{{json .}}") {
+        for (const name of wanted) console.log(JSON.stringify({ Name: known[name].Name, Labels: known[name].Labels, CreatedAt: known[name].CreatedAt ?? null }));
       } else if (format === "{{.Name}}") {
         for (const name of wanted) console.log(known[name].Name);
-      } else console.log(JSON.stringify(wanted.map((name) => ({ Name: known[name].Name, Labels: known[name].Labels })), null, 2));
+      } else console.log(JSON.stringify(wanted.map((name) => ({ Name: known[name].Name, Labels: known[name].Labels, CreatedAt: known[name].CreatedAt ?? null })), null, 2));
     } else if (sub === "ls") {
       if (host.failVolumeList) fail("Volume list failed");
+      if (host.failHomeVolumeList && more.includes("label=bbbox.home=true")) fail("Home volume list failed");
       const filters = [];
       let format = null;
       for (let i = 0; i < more.length; i++) {

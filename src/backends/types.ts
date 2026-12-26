@@ -370,6 +370,8 @@ export interface BoxIdentity {
    */
   readonly from?: string;
   readonly usersMachine?: boolean;
+  readonly keptHome?: string;
+  readonly claimProcessId?: string;
 }
 
 /** A backend's handle on the machine behind a box. */
@@ -498,6 +500,15 @@ export interface AcquireHooks {
   /** How long a named step took, in milliseconds. Shown in status and the smoke script. */
   timing(step: string, ms: number): void;
   waiting?(words: string | null, agentWords?: string | null): Promise<void>;
+  verifyAfterCreate?(): Promise<void>;
+  isReady?(): Promise<boolean>;
+}
+
+export class AcquireSuperseded extends Error {
+  constructor(message = "Another worker finished acquiring this box.") {
+    super(message);
+    this.name = "AcquireSuperseded";
+  }
 }
 
 /** Whether one more box fits, with the limits of each host. */
@@ -645,6 +656,9 @@ export interface ReleaseHooks {
   timing(step: string, ms: number): void;
   readonly scope?: ReleaseScope;
   readonly home?: "keep" | "delete";
+  readonly failedKeptHome?: true;
+  readonly handedOver?: true;
+  readonly canDeleteHome?: () => Promise<boolean>;
 }
 
 export type ReleaseScope = "whole-box" | "this-guest-only";
@@ -688,13 +702,56 @@ export type RebuildRefusalCode = "no_image" | "home_in_container" | "volume_not_
 export class RebuildRefusal extends Error {
   readonly code: RebuildRefusalCode;
   readonly agentMessage: string;
-  constructor(code: RebuildRefusalCode, message: string, agentMessage: string) {
+  readonly homeGone: boolean;
+  constructor(code: RebuildRefusalCode, message: string, agentMessage: string, homeGone = false) {
     super(message);
     this.name = "RebuildRefusal";
     this.code = code;
     this.agentMessage = agentMessage;
+    this.homeGone = homeGone;
   }
 }
+
+export type KeptHomeRefusalCode =
+  | "not_found"
+  | "home_not_owned"
+  | "home_empty"
+  | "home_in_use"
+  | "home_owner_mismatch"
+  | "volume_not_remounted"
+  | "no_image"
+  | "unsupported"
+  | "multiple_backends"
+  | "unreachable"
+  | "box_exists"
+  | "release_pending"
+  | "in_use";
+
+export class KeptHomeRefusal extends Error {
+  readonly code: KeptHomeRefusalCode;
+  readonly agentMessage: string;
+  constructor(code: KeptHomeRefusalCode, message: string, agentMessage: string) {
+    super(message);
+    this.name = "KeptHomeRefusal";
+    this.code = code;
+    this.agentMessage = agentMessage;
+  }
+}
+
+export interface KeptHomeClaimCandidate {
+  readonly boxId: string | null;
+  readonly processId: string | null;
+  readonly status: string;
+}
+
+export interface ProbeKeptHomeOptions {
+  readonly canClearClaim?: (claim: KeptHomeClaimCandidate) => Promise<boolean>;
+}
+
+export type KeptHomeProbe =
+  | { readonly state: "ready"; readonly name: string }
+  | { readonly state: "absent"; readonly name: string }
+  | { readonly state: "refused"; readonly refusal: KeptHomeRefusal };
 
 export interface RecoveredRebuild {
   readonly guest: Guest;
@@ -844,6 +901,8 @@ export interface Backend {
   guestDetails?(guest: Guest, signal?: AbortSignal): Promise<(Pick<Guest, "facts" | "endsAt" | "endsWhy"> & { readonly endedReason?: string }) | null>;
   homeVolume?(guest: Guest): string | null | undefined;
   homeVolumeNow?(guest: Guest | null, boxId?: string, signal?: AbortSignal): Promise<string | null | undefined>;
+  homeVolumeHolders?(volume: string, signal?: AbortSignal): Promise<readonly string[]>;
+  probeKeptHome?(homeRef: string, kind: string, signal?: AbortSignal, options?: ProbeKeptHomeOptions): Promise<KeptHomeProbe>;
   unavailableReason?(): string | null;
 
   /**
