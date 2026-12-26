@@ -10581,5 +10581,5 @@ test("bb box machines add --home prints mounted volume in machines, --json and d
 
   const removedOk = await harness.behavior.runCli(["machines", "remove", "reattach-ok"]);
   assert.equal(removedOk.exitCode, 0, removedOk.stderr);
-  assert.equal(removedOk.stdout, `Removed machine reattach-ok. Its home volume ${volume} was kept. Attach it later with bb box machines add <kind> --home ${origId}.\n`);
+  assert.equal(removedOk.stdout, `Removed machine reattach-ok. Its home volume ${volume} and Docker data volume bbbox-${origId}-docker were kept. Attach them later with bb box machines add <kind> --home ${origId}.\n`);
 });

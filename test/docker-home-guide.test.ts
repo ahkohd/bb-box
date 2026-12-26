@@ -10,7 +10,7 @@ const ON_LINUX_ONLY = { skip: process.platform === "linux" ? false : "The guide'
 
 function restoreScript(home: string): string {
   const guide = readFileSync(new URL("../docs/guide/home-volume.md", import.meta.url), "utf8");
-  const script = /--entrypoint sh "\$IMAGE" -c '\n([^']*)' < "home-\$BOX\.tar\.gz"/.exec(guide)?.[1];
+  const script = /--entrypoint sh "\$IMAGE" -c '\n([^']*)' < "home-\$HOME_BOX\.tar\.gz"/.exec(guide)?.[1];
   assert.ok(script, "the guide's restore command");
   return script.replace("cd /home/box", `cd '${home}'`);
 }
@@ -33,7 +33,12 @@ function guideCommand(first: string, last: string): string {
   const start = guide.indexOf(first);
   const end = guide.indexOf(last, start);
   assert.ok(start >= 0 && end >= 0, `the guide's command from ${first}`);
-  return guide.slice(start, end + last.length).replaceAll("<machine>", "worker").replaceAll("<container>", "bbbox-worker");
+  return guide
+    .slice(start, end + last.length)
+    .replaceAll("<machine>", "worker")
+    .replaceAll("<container>", "bbbox-worker")
+    .replaceAll("<box ID>", "bx1")
+    .replaceAll("<the linux image>", "worker:1");
 }
 
 function runWithDocker(folder: string, command: string, docker: string) {
@@ -42,7 +47,7 @@ function runWithDocker(folder: string, command: string, docker: string) {
     writeFileSync(join(bin, name), `#!/bin/sh\n${script}\n`);
     chmodSync(join(bin, name), 0o755);
   }
-  return spawnSync("sh", ["-c", `BOX=bx1; IMAGE=worker:1\n${command}`], { cwd: folder, encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+  return spawnSync("sh", ["-c", `HOME_VOLUME=bbbox-bx1-home; HOME_BOX=bx1; BOX=bx1; IMAGE=worker:1\n${command}`], { cwd: folder, encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
 }
 
 const archiveOf = (folder: string) => execFileSync("tar", ["-C", folder, "-czf", "-", "."], { maxBuffer: 64 * 1024 * 1024 });
@@ -76,13 +81,17 @@ test("the guide's restore leaves the home alone while an earlier one is unfinish
 test("the guide's backup replaces an earlier archive only with a whole one, and fails when it did not, with the machine started again", ON_LINUX_ONLY, () => {
   const backup = guideCommand("(\n  umask 077", "false; }");
   const folder = folderWith({ "home-bx1.tar.gz": "earlier" });
-  for (const docker of ["exit 125", "printf 'not an archive'", "printf '' | gzip -c; exit 2"]) {
+  for (const docker of [
+    "exit 125",
+    'case "$1" in volume) exit 0;; *) printf "not an archive";; esac',
+    'case "$1" in volume) exit 0;; *) printf "" | gzip -c; exit 2;; esac',
+  ]) {
     const failed = runWithDocker(folder, backup, docker);
     assert.notEqual(failed.status, 0, docker);
     assert.equal(readFileSync(join(folder, "home-bx1.tar.gz"), "utf8"), "earlier", docker);
   }
 
-  const made = runWithDocker(folder, backup, "printf 'whole' | gzip -c");
+  const made = runWithDocker(folder, backup, 'case "$1" in volume) exit 0;; *) printf "whole" | gzip -c;; esac');
   assert.equal(made.status, 0, made.stderr);
   assert.equal(execFileSync("gzip", ["-dc", join(folder, "home-bx1.tar.gz")], { encoding: "utf8" }), "whole");
   assert.equal(existsSync(join(folder, "home-bx1.tar.gz.new")), false);
@@ -117,7 +126,7 @@ esac`;
 });
 
 test("the guide's restore fails when the archive was not unpacked, with the machine started again", ON_LINUX_ONLY, () => {
-  const block = guideCommand('gzip -t "home-$BOX.tar.gz" && docker run', "false; }");
+  const block = guideCommand('gzip -t "home-$HOME_BOX.tar.gz" && docker run', "false; }");
   const folder = folderWith({});
   writeFileSync(join(folder, "home-bx1.tar.gz"), archiveOf(folderWith({ "notes": "from the backup" })));
 

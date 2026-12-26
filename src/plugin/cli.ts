@@ -49,13 +49,17 @@ function removeMachineHomeOutcome(
   after: HomeVolumeState,
   deleteHome: boolean,
   fallbackHomeId: string,
-): { readonly json: "kept" | "deleted" | "none" | "unknown"; readonly homeId?: string; readonly note: string } {
+  keptDockerVolume: string | null = null,
+): { readonly json: "kept" | "deleted" | "none" | "unknown"; readonly homeId?: string; readonly dockerVolume?: string; readonly note: string } {
   if (after.is === "volume") {
     const homeId = homeIdOf(after.name, fallbackHomeId);
+    const what = keptDockerVolume ? `Its home volume ${after.name} and Docker data volume ${keptDockerVolume} were kept.` : `Its home volume ${after.name} was kept.`;
+    const pronoun = keptDockerVolume ? "them" : "it";
     return {
       json: "kept",
       homeId,
-      note: ` Its home volume ${after.name} was kept. Attach it later with bb box machines add <kind> --home ${homeId}.`,
+      ...(keptDockerVolume ? { dockerVolume: keptDockerVolume } : {}),
+      note: ` ${what} Attach ${pronoun} later with bb box machines add <kind> --home ${homeId}.`,
     };
   }
   if (after.is === "unknown") {
@@ -547,8 +551,24 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
                 return options.json ? { exitCode: 1, stdout: `${JSON.stringify({ ok: false, code: "release_pending", error: why })}\n` } : { exitCode: 1, stderr: `${why}\n` };
               }
               const after = backend?.homeVolumeNow ? await readHomeVolumeNow(box, backend) : before;
-              const outcome = removeMachineHomeOutcome(before, after, effectiveDeleteHome, box.keptHomeRef ?? box.id);
-              if (options.json) return json({ ok: true, machine: { id: box.id, name: box.name }, home: outcome.json, ...(outcome.homeId ? { homeId: outcome.homeId } : {}) });
+              const recordedDocker =
+                !effectiveDeleteHome &&
+                box.keptHomeRef &&
+                typeof box.guest?.data?.dockerVolume === "string" &&
+                box.guest.data.dockerVolume &&
+                box.guest.data.dockerVolumeOf !== box.guest.ref
+                  ? box.guest.data.dockerVolume
+                  : null;
+              const outcome = removeMachineHomeOutcome(before, after, effectiveDeleteHome, box.keptHomeRef ?? box.id, recordedDocker);
+              if (options.json) {
+                return json({
+                  ok: true,
+                  machine: { id: box.id, name: box.name },
+                  home: outcome.json,
+                  ...(outcome.homeId ? { homeId: outcome.homeId } : {}),
+                  ...(outcome.dockerVolume ? { dockerVolume: outcome.dockerVolume } : {}),
+                });
+              }
               return out(`Removed machine ${box.name}.${outcome.note}${idleWords(idle, false)}`);
             }),
         }),

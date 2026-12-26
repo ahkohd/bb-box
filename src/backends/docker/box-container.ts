@@ -173,8 +173,14 @@ export function boxVolumeName(containerName: string): string {
   return `${containerName}-docker`;
 }
 
-export function dockerVolumeCreateArgs(volume: string, containerName: string, installId: string): readonly string[] {
-  return ["volume", "create", "--label", `${VOLUME_OF}=${containerName}`, "--label", `${LABELS.install}=${installId}`, volume];
+export function dockerVolumeCreateArgs(volume: string, containerName: string, installId: string, homeBoxId?: string | null): readonly string[] {
+  return [
+    "volume", "create",
+    "--label", `${VOLUME_OF}=${containerName}`,
+    "--label", `${LABELS.install}=${installId}`,
+    ...(homeBoxId ? ["--label", `${LABELS.homeBox}=${homeBoxId}`] : []),
+    volume,
+  ];
 }
 
 export function dockerVolumesOfArgs(containerName: string, installId: string): readonly string[] {

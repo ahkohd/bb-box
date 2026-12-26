@@ -114,7 +114,7 @@ A refusal stops before creating anything, leaves the volume untouched and exits 
 | `in_use` | A live thread still holds the gone box (pass `--force`), or a snapshot operation is unsettled. |
 | `unsupported` | The kind or backend does not keep home volumes, or cannot become a BB machine. |
 
-A failed attempt deletes only what that attempt created and never deletes the home volume or pre-existing Docker data. Removing the new machine keeps the home volume unless you pass `--delete-home`, which deletes the mounted home and Docker data volumes by their recorded names and labels.
+A failed attempt deletes only what that attempt created and never deletes the home volume or pre-existing Docker data. Removing the new machine without `--delete-home` keeps its home volume and its taken-over Docker data volume beside it (and says so in the output). Passing `--delete-home` on a machine that reached ready deletes both the mounted home and Docker data volumes by their recorded names and labels.
 
 ## Snapshots
 

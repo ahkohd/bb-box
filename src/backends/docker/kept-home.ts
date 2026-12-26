@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { PRODUCT } from "../../brand.ts";
 import { KeptHomeRefusal, type KeptHomeClaimCandidate, type KeptHomeProbe } from "../types.ts";
 import { HOME_LABEL, VOLUME_OF, boxVolumeName, containerName, homeVolumeName, isHomeClaimName } from "./box-container.ts";
-import { LABELS, type ContainerInfo, type DockerCli } from "./cli.ts";
+import { LABELS, NO_SUCH, type ContainerInfo, type DockerCli } from "./cli.ts";
 import { isBoxContainerName } from "./snapshots.ts";
 
 const HOME_PROBE_TIMEOUT_MS = 30_000;
@@ -90,22 +90,20 @@ function isHomeProbeContainer(container: ContainerInfo | undefined, installId: s
   );
 }
 
-export async function volumeLabelsOf(cli: DockerCli, host: string, volume: string, signal?: AbortSignal): Promise<Record<string, string> | null> {
-  const result = await cli.run(["volume", "inspect", "--format", "{{json .Labels}}", volume], { timeoutMs: 30_000, signal });
-  if (result.exitCode !== 0) {
-    if (/no such volume/i.test(result.stderr)) return null;
-    throw cli.error("docker volume inspect", result);
-  }
-  let parsed: unknown;
+export async function removeUnstartedContainer(cli: DockerCli, id: string, signal?: AbortSignal): Promise<"removed" | "running" | "failed"> {
+  let info: ContainerInfo | undefined;
   try {
-    parsed = JSON.parse(result.stdout.trim() || "null");
+    [info] = await cli.inspect([id], signal);
   } catch {
-    throw new Error(`docker volume inspect of ${volume} on ${host} did not return labels.`);
+    return "failed";
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-  const labels: Record<string, string> = {};
-  for (const [key, value] of Object.entries(parsed)) if (typeof value === "string") labels[key] = value;
-  return labels;
+  if (!info) return "removed";
+  if (info.status !== "created") return "running";
+  const removed = await cli.run(["container", "rm", id], { timeoutMs: 120_000, signal }).catch(() => null);
+  if (!removed) return "failed";
+  if (removed.exitCode === 0 || NO_SUCH.test(removed.stderr)) return "removed";
+  if (/is running/i.test(removed.stderr)) return "running";
+  return "failed";
 }
 
 export async function containersMountingVolume(cli: DockerCli, volume: string, signal?: AbortSignal): Promise<MountedContainer[]> {
@@ -165,8 +163,7 @@ async function otherContainersMounting(
         status: blocker.info.status,
       });
       if (clear) {
-        const removed = await cli.run(["container", "rm", "--force", blocker.info.id], { timeoutMs: 120_000, signal });
-        if (removed.exitCode === 0 || /No such container|No such object/i.test(removed.stderr)) continue;
+        if ((await removeUnstartedContainer(cli, blocker.info.id, signal)) === "removed") continue;
       } else {
         activeClaim = true;
       }
@@ -369,7 +366,7 @@ export async function verifyVolumesAfterCreate(
   signal?: AbortSignal,
 ): Promise<void> {
   const dropClaim = async () => {
-    await cli.run(["container", "rm", "--force", created.id], { timeoutMs: 120_000 }).catch(() => undefined);
+    await removeUnstartedContainer(cli, created.id).catch(() => undefined);
   };
   if (created.homeVolume !== expected.homeVolume) {
     await dropClaim();

@@ -601,6 +601,10 @@ function create(rest) {
     },
     NetworkSettings: { Networks: { [network]: { IPAddress: "" } } },
   });
+  if (host.holdAfterCreate && labels["bbbox.box"] === host.holdAfterCreate.boxId) {
+    if (host.holdAfterCreate.createdFile) writeFileSync(host.holdAfterCreate.createdFile, id);
+    waitFor(host.holdAfterCreate.releaseFile);
+  }
   console.log(id);
 }
 
@@ -840,15 +844,31 @@ function container(command, rest) {
       renameSync(dir(found.Name.slice(1)), dir(to));
       found.Name = `/${to}`;
       save(found);
+      if (host.failAfterRename) {
+        const marker = join(root, "failed-after-rename");
+        if (!existsSync(marker)) {
+          writeFileSync(marker, "");
+          if (host.downAfterRename) {
+            const nextHost = { ...host, down: true };
+            writeFileSync(join(root, "host.json"), JSON.stringify(nextHost));
+          }
+          fail("Cannot connect to the Docker daemon: connection lost after rename");
+        }
+      }
       return;
     }
     case "rm": {
       const refs = rest.filter((arg) => !arg.startsWith("-"));
+      const force = rest.includes("--force") || rest.includes("-f");
       const errors = [];
       for (const ref of refs) {
         const found = find(ref);
         if (!found) {
           errors.push(`Error response from daemon: No such container: ${ref}`);
+          continue;
+        }
+        if (!force && found.State.Status === "running") {
+          errors.push(`Error response from daemon: cannot remove container "${ref}": container is running: stop the container before removing or force remove`);
           continue;
         }
         if (host.failRemoveMatching && new RegExp(host.failRemoveMatching).test(found.Name.slice(1))) {
