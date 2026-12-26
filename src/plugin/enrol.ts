@@ -46,7 +46,7 @@ import { daemonStarting, endThreadProcesses, hideBbConsoles, runWindowsCommand, 
 import { abortable } from "../core/abortable.ts";
 import { LINUX_LEAST_MEMORY_GIB, formatMiB } from "../core/sizes.ts";
 import { readIdentityResets, resetThatRemoved, type IdentityReset } from "../core/identity.ts";
-import { JOIN_TRIES, backendVerdict, dueToJoin, failedBeforeTries, gaveUpWords, joinProblem, nextTry, plainJoinFailure, tryWords, waitWords, waitingToJoin } from "../core/join-tries.ts";
+import { JOIN_TRIES, backendVerdict, dueToJoin, errorCauseChain, failedBeforeTries, gaveUpWords, joinProblem, nextTry, plainJoinFailure, reachesBb, serverRequestSentence, tryWords, waitWords, waitingToJoin } from "../core/join-tries.ts";
 import { needsSignIn } from "./setup-offer.ts";
 import { PRODUCT } from "../brand.ts";
 
@@ -304,6 +304,7 @@ export interface EnrolmentDeps {
   /** How long a release waits for BB to finish removing a Windows box's manual machine (#539). */
   readonly manualRemoveMs?: number;
   readonly removalReadMs?: number;
+  readonly statusTimeoutMs?: number;
   readonly joinWaitsMs?: readonly number[];
   readonly joinAlarm?: JoinAlarm;
   readonly now?: () => number;
@@ -325,6 +326,7 @@ const VARIABLES_POLL_MS = 250;
 /** How many times bb-box asks BB to add a box while BB does not know its machine provider: about 30 s by default (#285). */
 const PROVIDER_TRIES = 6;
 const LEFTOVER_REMOVAL_TRIES = 50;
+const STATUS_TIMEOUT_MS = 30_000;
 
 /** BB's answer while it does not know bb-box's machine provider, as for some seconds while the plugin restarts. */
 function isUnknownProvider(error: unknown): boolean {
@@ -511,6 +513,7 @@ export class Enrolment {
   readonly #providerRetryMs: number;
   readonly #manualRemoveMs: number;
   readonly #removalReadMs: number;
+  readonly #statusTimeoutMs: number;
   /** Boxes whose enrolment this process is following. */
   readonly #following = new Set<string>();
   /** Boxes whose BB daemon this process is starting again. */
@@ -538,6 +541,7 @@ export class Enrolment {
     this.#providerRetryMs = deps.providerRetryMs ?? 6_000;
     this.#manualRemoveMs = deps.manualRemoveMs ?? 2 * 60_000;
     this.#removalReadMs = deps.removalReadMs ?? 10_000;
+    this.#statusTimeoutMs = deps.statusTimeoutMs ?? STATUS_TIMEOUT_MS;
     this.#joinWaitsMs = deps.joinWaitsMs;
     this.#now = deps.now ?? (() => Date.now());
     this.#joinAlarm = deps.joinAlarm ?? {
@@ -858,11 +862,12 @@ export class Enrolment {
       }
     } catch (error) {
       if (this.#isStopping(error)) return false;
+      const serverFailure = serverRequestSentence(error);
+      if (serverFailure) this.#deps.log?.(`Enrolling box ${box.name}: ${serverFailure} Cause: ${errorCauseChain(error)}.`);
       this.#deps.logError("enrol", error);
-      // A Windows box's manual machine is bb-box's to remove: none may stay in BB's list (#539).
       const manual = box.capabilities.os === "windows" ? (await this.#deps.boxes.find(box.id))?.enrol.hostId : null;
       if (manual) await this.#remove(manual).catch((removal) => this.#deps.logError("enrol", removal));
-      const failure = await this.#enrolFailure(describeError(error, "Enrolling the box"));
+      const failure = serverFailure ? { error: serverFailure } : await this.#enrolFailure(describeError(error, "Enrolling the box"));
       await this.#deps.boxes
         .update(box, (current) => ({
           enrol:
@@ -883,25 +888,41 @@ export class Enrolment {
     return true;
   }
 
-  /**
-   * Asks BB to add the box as a machine. While the plugin restarts, BB can
-   * say for some seconds that it knows no such machine provider, so bb-box
-   * asks again then. Null when the box was released meanwhile.
-   */
-  async #create(box: BoxRecord): Promise<HostState | null> {
-    if (box.capabilities.os === "windows") {
-      const host = await this.#deps.hosts().experimental_create({ machineProviderId: MANUAL_PROVIDER_ID, key: box.id, inputs: null, wait: false });
-      await this.#deps.kv.set(`${MANUAL_PREFIX}${host.id}`, { boxId: box.id, at: this.#now() } satisfies ManualMachine);
-      return host;
+  async #statusGet(hostId: string): Promise<HostState> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new DOMException(`Status request to BB's server timed out after ${Math.max(1, Math.round(this.#statusTimeoutMs / 1000))} s`, "TimeoutError"));
+    }, this.#statusTimeoutMs);
+    timer.unref?.();
+    const signal = this.#untilStopping(controller.signal);
+    try {
+      return await abortable(this.#deps.hosts().get({ hostId, signal }), signal);
+    } finally {
+      clearTimeout(timer);
     }
+  }
+
+  async #create(box: BoxRecord): Promise<HostState | null> {
+    const isWindows = box.capabilities.os === "windows";
     for (let attempt = 1; ; attempt++) {
       try {
-        return await this.#deps.hosts().experimental_create({ machineProviderId: MACHINE_PROVIDER_ID, key: box.id, inputs: { boxId: box.id }, wait: false });
+        const host = isWindows
+          ? await this.#deps.hosts().experimental_create({ machineProviderId: MANUAL_PROVIDER_ID, key: box.id, inputs: null, wait: false })
+          : await this.#deps.hosts().experimental_create({ machineProviderId: MACHINE_PROVIDER_ID, key: box.id, inputs: { boxId: box.id }, wait: false });
+        if (isWindows) await this.#deps.kv.set(`${MANUAL_PREFIX}${host.id}`, { boxId: box.id, at: this.#now() } satisfies ManualMachine);
+        return host;
       } catch (error) {
         const removing = isStillRemoving(error);
+        const unknownProvider = !isWindows && isUnknownProvider(error);
+        const serverFailure = serverRequestSentence(error);
         const tries = removing ? LEFTOVER_REMOVAL_TRIES : PROVIDER_TRIES;
-        if ((!isUnknownProvider(error) && !removing) || attempt >= tries) throw error;
-        const why = removing ? "BB is still removing the machine of a join that was cut short" : `BB does not know ${PRODUCT}'s machine provider yet, as while the plugin restarts`;
+        if (serverFailure) this.#deps.log?.(`Enrolling box ${box.name}: ${serverFailure} Cause: ${errorCauseChain(error)}.`);
+        if ((!unknownProvider && !removing && !serverFailure) || attempt >= tries) throw error;
+        const why = removing
+          ? "BB is still removing the machine of a join that was cut short"
+          : serverFailure
+            ? serverFailure.replace(/\.$/, "")
+            : `BB does not know ${PRODUCT}'s machine provider yet, as while the plugin restarts`;
         this.#deps.log?.(`Enrolling box ${box.name}: ${why}. Asking again in ${this.#providerRetryMs / 1000} s, ${tries - attempt} more times at most.`);
       }
       await Promise.race([new Promise((resolve) => setTimeout(resolve, this.#providerRetryMs)), this.#stopped]);
@@ -911,22 +932,36 @@ export class Enrolment {
     }
   }
 
-  /**
-   * Waits for BB to show the machine connected, and still connected once
-   * the waits for the box's access end. `access` is the access setup
-   * running alongside.
-   */
   async #follow(box: BoxRecord, phases: Phases, access: Promise<void>): Promise<"start over" | void> {
     const hostId = box.enrol.hostId!;
     const deadline = this.#now() + this.#timeoutMs;
-    /** When the waits for the box's access ended. */
     let waitsEnded: number | undefined;
+    let loggedSilence = false;
     for (;;) {
       this.#stopping.signal.throwIfAborted();
       const current = await this.#deps.boxes.find(box.id);
       if (current?.state === "ready" && current.enrol.state === "enrolling" && !current.enrol.hostId) return "start over";
       if (!current || current.state === "releasing" || current.enrol.hostId !== hostId || current.enrol.state === "failed") return;
-      const host = await this.#deps.hosts().get({ hostId });
+      let host: HostState;
+      try {
+        host = await this.#statusGet(hostId);
+        loggedSilence = false;
+      } catch (error) {
+        this.#stopping.signal.throwIfAborted();
+        if (this.#isStopping(error) || isNotFound(error)) throw error;
+        const serverFailure = serverRequestSentence(error);
+        if (!serverFailure) throw error;
+        if (!loggedSilence) {
+          loggedSilence = true;
+          this.#deps.log?.(`Enrolling box ${current.name}: ${serverFailure} Cause: ${errorCauseChain(error)}. Keeping machine ${hostId} and polling on.`);
+        }
+        if (this.#now() > deadline) {
+          await this.#deps.boxes.update(box, () => ({ enrol: { state: "failed", hostId, error: serverFailure } }));
+          return;
+        }
+        await Promise.race([phases.sleep(this.#pollMs), this.#stopped]);
+        continue;
+      }
       this.#stopping.signal.throwIfAborted();
       const phase = host.lifecycle.phase;
       if (phase === "active" && host.status === "connected" && waitsEnded === undefined) {
@@ -1399,7 +1434,7 @@ export class Enrolment {
       if (message === null) return firstAttempt ? { by: "person" } : { by: "unknown", why: "BB gives no reason, and this is not its first try to remove the machine, after which it no longer says" };
       return typeof message === "string" && message.trim() ? { by: "BB", why: message } : { by: "unknown", why: "BB gave no reason that can be read" };
     } catch (error) {
-      return { by: "unknown", why: error instanceof Error ? error.message : String(error) };
+      return { by: "unknown", why: errorCauseChain(error) };
     }
   }
 
@@ -1493,7 +1528,7 @@ export class Enrolment {
         : {
             joinTries: { failed, next: planned.next, words: found.sentence, problem: found.problem, setup: planned.setup, machine: current.enrol.hostId, since },
             enrol: planned.gaveUp
-              ? { state: "failed", hostId: null, error: gaveUpWords({ sentence: found.sentence, failed, verdict, backendLabel: current.backendLabel, setup: planned.setup, stopped }) }
+              ? { state: "failed", hostId: null, error: gaveUpWords({ sentence: found.sentence, failed, verdict, backendLabel: current.backendLabel, setup: planned.setup, stopped, problem: found.problem }) }
               : { state: "enrolling", hostId: null, error: null },
           },
     );
@@ -1503,7 +1538,7 @@ export class Enrolment {
     const after = when ?? `${PRODUCT} gave up, ${waitWords(now - since)} after the first failure of this round.`;
     this.#deps.log?.(
       planned.gaveUp
-        ? `Box ${settled.name} did not join BB after ${failed} ${failed === 1 ? "try" : "tries"}${planned.setup ? `, and no box on ${settled.backendLabel} reaches BB` : verdict === "others joined" ? `, while other boxes on ${settled.backendLabel} joined` : ""}: ${found.sentence} ${after}`
+        ? `Box ${settled.name} did not join BB after ${failed} ${failed === 1 ? "try" : "tries"}${planned.setup ? `, and no box on ${settled.backendLabel} reaches BB` : verdict === "others joined" && reachesBb(found.problem) ? `, while other boxes on ${settled.backendLabel} joined` : ""}: ${found.sentence} ${after}`
         : `Box ${settled.name} did not join BB at try ${failed} of ${JOIN_TRIES}: ${found.sentence} ${after}`,
     );
   }

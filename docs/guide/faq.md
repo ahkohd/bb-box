@@ -30,7 +30,7 @@ Each cloud backend has a limit on what it runs at once, 2 by default: **Most hos
 
 On Namespace and boat.dev, BB Box keeps renewing a deadline on each machine. If BB Box stops, a boat.dev box stops after its **Auto-stop (minutes)**, 30 by default, and a Namespace machine ends within the hour. A Hetzner host has no such deadline: if BB Box stops for good, delete its hosts yourself. See [the auto-stop on boat.dev](boat.md#stop-start-and-the-auto-stop) and [checking that nothing is left running on Namespace](namespace.md#check-that-nothing-is-left-running).
 
-Spares back off when they fail. If a device spare has not booted 10 minutes after it was ready, BB Box makes no spares of its kind for 30 minutes. If a project image's spare fails to start, BB Box makes no spares of that build for a day. See [spares of device boxes](spares.md#spares-of-device-boxes) and [checks](../reference/checks.md).
+Spares back off when they fail. If a device spare has not booted 10 minutes after it was ready, BB Box makes no spares of its kind for 30 minutes. For a project image's spare, BB Box waits 24 hours at once only when the build's own start process exits on start; for host, join or post-ready failures it backs off from 5 minutes up to 4 hours, and for unknown failures up to 24 hours. See [spares of device boxes](spares.md#spares-of-device-boxes), [when a project image's spare fails](spares.md#when-a-project-images-spare-fails) and [checks](../reference/checks.md).
 
 ## How long does a box last?
 
@@ -68,4 +68,4 @@ BB Box is under the MIT licence. On machines of your own, you pay for the hardwa
 
 ## Why does a box say Could not join BB?
 
-The box could not reach BB's server or finish joining it: its page says why. If BB says to sign in to your bb account, do so, so bb connect can reach BB. Or set Machine access to **Manual** with an address boxes can reach, and start BB listening there, which makes BB reachable by anything else on that network too. BB Box retries network and DNS failures by itself, and **Join BB again** on the box's page tries at once. See [when a box does not join BB](boxes.md#when-a-box-does-not-join-bb).
+The box could not reach BB's server or finish joining it, or BB Box's own request to BB's server failed: its page says why. If BB says to sign in to your bb account, do so, so bb connect can reach BB. Or set Machine access to **Manual** with an address boxes can reach, and start BB listening there, which makes BB reachable by anything else on that network too. BB Box retries network, DNS and BB server request failures by itself, and **Join BB again** on the box's page tries at once. See [when a box does not join BB](boxes.md#when-a-box-does-not-join-bb).

@@ -719,6 +719,19 @@ export class BackendError extends Error {
   }
 }
 
+export class GuestStartExitedError extends Error {
+  readonly exitCode: number | null;
+  constructor(message: string, exitCode: number | null = null) {
+    super(message);
+    this.name = "GuestStartExitedError";
+    this.exitCode = exitCode;
+  }
+}
+
+export function isBackendUnreachable(error: unknown): boolean {
+  return error instanceof Error && (error as { readonly unreachable?: unknown }).unreachable === true;
+}
+
 export class ResizeHolds extends BackendError {
   readonly guest: Guest;
   readonly gpu: GpuPart;

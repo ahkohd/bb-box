@@ -171,7 +171,10 @@ backends, and the first with room takes the box.
   every GPU has less (#603).
 - **Time to ready.** `readyTimeoutMs` is 30 s for a Proxmox LXC box, 60 s
   for a Docker box or a Linux pool machine, 3 minutes for a Windows VM or a
-  pool's Mac, and 5 minutes for a Tart macOS or Linux VM.
+  pool's Mac, and 5 minutes for a Tart macOS or Linux VM. On Docker, the
+  ready check takes its full `readyTimeoutMs` from when it starts rather
+  than sharing a deadline with earlier steps
+  ([154](decisions/154-server-join-faults-retry-and-image-spares-back-off-by-fault.md)).
 
 ### Capabilities
 
@@ -396,7 +399,17 @@ its own work on the box is in progress.
   Proxmox LXC or Docker, bb-box also keeps one spare of the build for each
   kind, while the image is in use: a box started from the build, or the
   build was made, within 14 days, or the image says `bake: always`. The
-  image's boxes claim it, and a new build replaces it (#440).
+  image's boxes claim it, and a new build replaces it (#440). Upkeep keeps
+  a spare while its join is followed or retried, and no claim takes it
+  before it is enrolled. When an image's spare fails, `src/core/spare-backoff.ts`
+  backs off by fault ([154](decisions/154-server-join-faults-retry-and-image-spares-back-off-by-fault.md)):
+  24 hours at once only when the guest's main process exits on start with
+  a code other than 137; a ladder of 5 min, 15 min, 1 h and 4 h capped at
+  4 hours for host, join or post-ready faults and at 24 hours for unknown
+  faults; and no wait after an immediate `acquire` refusal, hand release
+  or replacement. Claiming a spare of that build clears the record, a new
+  build is tried at once, and `imageSpareChecks` reports the stage, spare
+  name, real error and next try time.
 
 ### Enrolment and the thread's access
 
@@ -412,13 +425,23 @@ A box is a resource of its thread and gets what the thread's machine has.
   Images clear BB's daemon lock and PID file at boot
   ([017](decisions/017-boxes-clear-bb-daemon-state-at-boot.md)). An
   enrolment fails, rather than counting the box enrolled, when BB does not
-  show the machine connected within 30 s (#286). A join that failed for
-  something that can pass, such as a DNS lookup that timed out, is tried
-  again after 30 s, 2 min, 10 min and 30 min, then every 30 minutes, and
-  gives up 24 hours after the first failure (`src/core/join-tries.ts`). Its words blame BB's setup only
-  when no box on the same backend reaches BB. The sweep plans the same
-  tries for a box whose record says such a failure but has no tries, as
-  one that failed before bb-box retried them. `bb box enrol`, `box_enrol`
+  show the machine connected within 30 s (#286). A failed request bb-box
+  itself makes to BB's server is its own problem (`"server"`): `#create`
+  retries it with the same key for both `bb-box` and `manual` providers,
+  and `#follow` gives each status poll a 30 s limit, logs once per run of
+  failures with its cause chain, keeps `hostId` recorded (preserving
+  [153](decisions/153-bb-box-releases-a-joining-machine-only-when-a-person-removed-it.md)),
+  and polls on until the join deadline
+  ([154](decisions/154-server-join-faults-retry-and-image-spares-back-off-by-fault.md)).
+  A join that failed for something that can pass, such as a DNS lookup
+  that timed out or a `"server"` fault, is tried again after 30 s, 2 min,
+  10 min and 30 min, then every 30 minutes, and gives up 24 hours after
+  the first failure (`src/core/join-tries.ts`). `"server"` never blames
+  the box's network, DNS or backend, and other join failures blame BB's
+  setup only when no box on the same backend reaches BB. The sweep plans
+  the same tries for a box whose record says such a failure (including
+  0.5.2 `fetch failed` records) but has no tries, as one that failed
+  before bb-box retried them. `bb box enrol`, `box_enrol`
   and the box page's Join BB again add a ready box to BB again. Each try,
   these and the sweep's, first asks BB about the machine the record names:
   one BB still has makes the box enrolled, and is never removed. Otherwise

@@ -2,7 +2,7 @@ import type { BoxRecord } from "./boxes.ts";
 import type { DoctorCheck } from "../backends/types.ts";
 import { PRODUCT } from "../brand.ts";
 
-export type JoinProblem = "dns-timeout" | "dns" | "refused" | "unroutable" | "timeout" | "reset" | "slow";
+export type JoinProblem = "dns-timeout" | "dns" | "refused" | "unroutable" | "timeout" | "reset" | "slow" | "server";
 
 export interface JoinTries {
   readonly failed: number;
@@ -52,7 +52,103 @@ function detailOf(text: string, matches: RegExp): string {
   return line.trim().replace(/\.$/, "").slice(0, MOST_DETAIL_CHARACTERS);
 }
 
+const SERVER_REQUEST_PREFIX = `${PRODUCT}'s own request to BB's server failed`;
+const SERVER_REQUEST_SENTENCE = new RegExp(`^${SERVER_REQUEST_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(([^\\n]+)\\)\\.?$`);
+const LEGACY_FETCH_FAILED = /^Enrolling [^\n]+ failed: fetch failed\.?$/;
+const MAX_CAUSE_DEPTH = 8;
+const SERVER_NETWORK_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+  "ECONNABORTED",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_CLOSED",
+  "UND_ERR_DESTROYED",
+]);
+
+interface ErrorNode {
+  readonly error: unknown;
+  readonly name: string;
+  readonly message: string;
+  readonly code: string | null;
+}
+
+function errorChain(error: unknown): ErrorNode[] {
+  const nodes: ErrorNode[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current !== undefined && current !== null && nodes.length < MAX_CAUSE_DEPTH && !seen.has(current)) {
+    seen.add(current);
+    if (typeof current === "object") {
+      const record = current as { readonly name?: unknown; readonly message?: unknown; readonly code?: unknown; readonly cause?: unknown };
+      const name = typeof record.name === "string" ? record.name : "";
+      const message = typeof record.message === "string" ? record.message : String(current);
+      const code = typeof record.code === "string" && record.code.length > 0 ? record.code : null;
+      nodes.push({ error: current, name, message, code });
+      current = record.cause;
+    } else {
+      nodes.push({ error: current, name: "", message: String(current), code: null });
+      break;
+    }
+  }
+  return nodes;
+}
+
+function formatErrorNode(node: ErrorNode): string {
+  const message = node.message.trim().replace(/\.$/, "");
+  if (node.code && message) return `${node.code}: ${message}`;
+  if (node.code) return node.code;
+  return message || node.name || "unknown error";
+}
+
+export function errorCauseChain(error: unknown): string {
+  const nodes = errorChain(error);
+  if (!nodes.length) return String(error);
+  return nodes.map(formatErrorNode).join(" -> ");
+}
+
+function isFetchFailedNode(node: ErrorNode): boolean {
+  return (node.error instanceof TypeError || node.name === "TypeError") && /^fetch failed\b/i.test(node.message);
+}
+
+function isServerTimeoutNode(node: ErrorNode): boolean {
+  return node.name === "BbRequestTimeoutError" || node.name === "TimeoutError";
+}
+
+function isServerNetworkCodeNode(node: ErrorNode): boolean {
+  return node.code !== null && SERVER_NETWORK_CODES.has(node.code);
+}
+
+export function serverRequestCause(error: unknown): string | null {
+  const nodes = errorChain(error);
+  if (!nodes.some((node) => isFetchFailedNode(node) || isServerNetworkCodeNode(node) || isServerTimeoutNode(node))) return null;
+  const coded = [...nodes].reverse().find(isServerNetworkCodeNode);
+  if (coded) return formatErrorNode(coded);
+  const timedOut = [...nodes].reverse().find(isServerTimeoutNode);
+  if (timedOut) return formatErrorNode(timedOut);
+  const deepest = nodes.at(-1);
+  return deepest ? formatErrorNode(deepest) : "fetch failed";
+}
+
+export function serverRequestSentence(error: unknown): string | null {
+  const cause = serverRequestCause(error);
+  if (cause === null) return null;
+  return `${SERVER_REQUEST_PREFIX} (${cause.slice(0, MOST_DETAIL_CHARACTERS)}).`;
+}
+
 export function joinProblem(text: string): FoundProblem | null {
+  const trimmed = text.trim();
+  const server = trimmed.match(SERVER_REQUEST_SENTENCE);
+  if (server) return { problem: "server", sentence: `${SERVER_REQUEST_PREFIX} (${server[1]}).` };
+  if (LEGACY_FETCH_FAILED.test(trimmed)) return { problem: "server", sentence: `${SERVER_REQUEST_PREFIX} (fetch failed).` };
   const shape = PROBLEMS.find((each) => each.matches.test(text));
   if (!shape) return null;
   if (!shape.words) return { problem: shape.problem, sentence: sentence(detailOf(text, shape.matches)) };
@@ -67,7 +163,7 @@ export function plainJoinFailure(text: string): string {
 }
 
 export function reachesBb(problem: JoinProblem): boolean {
-  return problem !== "slow";
+  return problem !== "slow" && problem !== "server";
 }
 
 function clearlySetup(problem: JoinProblem): boolean {
@@ -112,13 +208,17 @@ function tries(count: number): string {
   return count === 1 ? "1 try" : `${count} tries`;
 }
 
-export function gaveUpWords(input: { readonly sentence: string; readonly failed: number; readonly verdict: BackendVerdict; readonly backendLabel: string; readonly setup: boolean; readonly stopped: boolean }): string {
+export function gaveUpWords(input: { readonly sentence: string; readonly failed: number; readonly verdict: BackendVerdict; readonly backendLabel: string; readonly setup: boolean; readonly stopped: boolean; readonly problem?: JoinProblem | null }): string {
+  const problem = input.problem ?? joinProblem(input.sentence)?.problem ?? null;
   const after = `It failed ${tries(input.failed)}.`;
-  const blame = input.setup
-    ? `No box on ${input.backendLabel} can reach BB, so BB's address is likely one its boxes cannot reach: turn the tailnet on in BB Box's settings, or give BB a URL its boxes can reach (docs/guide/tailnet.md).`
-    : input.verdict === "others joined"
-      ? `Other boxes on ${input.backendLabel} joined BB, so BB's setup is fine: the fault is in this box's network.`
-      : "";
+  const blame =
+    problem === "server"
+      ? ""
+      : input.setup
+        ? `No box on ${input.backendLabel} can reach BB, so BB's address is likely one its boxes cannot reach: turn the tailnet on in BB Box's settings, or give BB a URL its boxes can reach (docs/guide/tailnet.md).`
+        : input.verdict === "others joined"
+          ? `Other boxes on ${input.backendLabel} joined BB, so BB's setup is fine: the fault is in this box's network.`
+          : "";
   const next = input.stopped
     ? `${PRODUCT} gave up after ${JOIN_GIVE_UP_MS / 3_600_000} hours of tries; Join BB again starts a new round.`
     : `${PRODUCT} tries again every ${JOIN_EVERY_MS / 60_000} minutes for up to ${JOIN_GIVE_UP_MS / 3_600_000} hours; Join BB again tries at once.`;
@@ -168,7 +268,9 @@ export function joinChecks(boxes: readonly BoxRecord[], now: number): DoctorChec
     return [
       tries.setup
         ? { id: `join.${box.name}`, name, status: "fail", detail: box.enrol.error ?? tries.words, fix: "Turn the tailnet on in BB Box's settings, or give BB a URL its boxes can reach. Then Join BB again on the box's page tries at once." }
-        : { id: `join.${box.name}`, name, status: "warn", detail: box.enrol.error ?? tries.words, fix: "Look at the box's network and DNS, or release it and make another." },
+        : tries.problem === "server"
+          ? { id: `join.${box.name}`, name, status: "warn", detail: box.enrol.error ?? tries.words, fix: "Check BB's server and its logs. Join BB again on the box's page, or bb box enrol, tries at once." }
+          : { id: `join.${box.name}`, name, status: "warn", detail: box.enrol.error ?? tries.words, fix: "Look at the box's network and DNS, or release it and make another." },
     ];
   });
 }

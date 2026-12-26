@@ -1,0 +1,55 @@
+# 154: Server join faults retry without blaming the box, and image spares back off by fault
+
+Status: accepted, 26 December 2026. Extends [032](032-spare-boxes-are-enrolled-ahead.md), [049](049-a-project-image-is-a-script-on-the-standard-image-and-images-are-rebuilt-when-stale.md) and [153](153-bb-box-releases-a-joining-machine-only-when-a-person-removed-it.md).
+
+## Context
+
+In 0.5.2, a failed HTTP request from BB Box itself to BB's server during a join ended in `fetch failed`, which `src/core/join-tries.ts` did not recognise. A thread's box stayed ready outside BB with no retry, and a spare of a project image was treated as failed and blocked spares of that build for 24 hours.
+
+Probing BB 0.52.0 with a TCP proxy between BB Box and BB's server showed:
+
+- Refused requests arrive as `Error("Cannot connect to BB server...")` whose cause is `TypeError("fetch failed")` and whose leaf cause is `Error` with `code: "ECONNREFUSED"`.
+- Reset requests arrive as `TypeError("fetch failed")` with cause `ECONNRESET` (TCP RST) or `SocketError` with `code: "UND_ERR_SOCKET"` (early TCP FIN).
+- Stalled requests end by themselves after 75 s with `BbRequestTimeoutError`.
+- `hosts.experimental_create` with the same launch key is idempotent for both the `bb-box` provider and the `manual` provider (Windows): when the first request reaches BB and its response is lost, a second call with the same key returns the same host while it is `creating` or `active`, and rejects with HTTP 409 `machine_provider_rejected` while it is `removing`.
+- `experimental_machines.bootstrap` runs in-process inside BB's server and makes no `fetch` requests from the plugin process.
+
+Separately, any spare failure for a project image wrote `{ ref, at }` to `spares/image-failed/...` and blocked that build for 24 hours, whether the fault was capacity, a join failure, a guest stopped outside BB Box, or a broken image build. `keepSpares` could also release a spare in the gap between a failed try writing `enrol.state = "failed"` and `#afterTry` planning the next try. The doctor always reported that the spare "failed to start" and pointed at `bb box list --all`, after the failed spare record was already gone.
+
+Finally, Docker's `#ready` shared one deadline computed before `place`, `network`, `create`, `start` and any second GPU card attempt. When those steps were slow, `#ready` could be left with 1 second and mark a healthy container as failed.
+
+## Decision
+
+### Joins and BB server faults
+
+- Classify a failed request BB Box itself makes to BB's server as its own join problem, `"server"`, from the error object at the catch site (`TypeError` with `fetch failed`, network codes such as `ECONNRESET`, `ECONNREFUSED` and `UND_ERR_SOCKET` in the cause chain, `BbRequestTimeoutError`, or a request timeout). Turn it into one plain sentence naming BB Box's own request to BB's server with the cause's code and message, and log the full cause chain.
+- Never blame the box's network, DNS or backend for `"server"` in box rows, the box page, give-up messages or doctor output, regardless of the backend verdict. `reachesBb("server")` is false, so `"server"` never counts as "none can reach" and never sets `setup`.
+- Match legacy 0.5.2 records of the exact anchored form `Enrolling ... failed: fetch failed` as `"server"` so the sweep plans tries for them without matching command output from inside a box.
+- In `#create`, retry server request failures with the same key inside the existing retry loop for both the `bb-box` and `manual` providers before failing the try into the standard 30 s, 2 min, 10 min, 30 min join schedule.
+- In `#follow`, give each status poll its own 30 s limit via `abortable`. Do not end the join on a failed or stalled poll: log once per run of failures with the cause chain, keep `hostId` recorded, and continue polling until the existing join deadline. Keep `"not found"` on its existing path. Keeping `hostId` preserves decision 153 so person removals still release and BB or unreadable removals still keep the box.
+
+### Image spare backoff and doctor
+
+- Replace `spares/image-failed/...` with a typed record holding `ref`, `at`, `until`, `inARow`, `boxName`, `error`, `stage` (`"start"`, `"join"` or `"after-ready"`) and `fault` (`"host"`, `"build"`, `"join"`, `"not-the-build"` or `"unknown"`). Ignore legacy 0.5.2 `{ ref, at }` records so those builds retry at once.
+- Classify start faults in `#acquire`'s catch while the error object still exists, keeping the core free of provider names by adding `GuestStartExitedError` and `isBackendUnreachable` in `src/backends/types.ts`.
+- Back off by fault using a ladder of 5 min, 15 min, 1 h and 4 h, then the cap:
+  - Immediate `acquire` refusal (`BoxError` before recording a box), hand release, or replacement for size, settings, lease or a new build: no wait.
+  - `no_capacity` after the box was recorded, or an unreachable backend or transport: stage `"start"`, fault `"host"`, ladder capped at 4 h.
+  - Container main process exiting on start with any exit code other than 137: stage `"start"`, fault `"build"`, 24 h at once.
+  - Any other start error (including exit code 137, SSH timeout, ready timeout or wrong build): stage `"start"`, fault `"unknown"`, ladder capped at 24 h.
+  - Join giving up on a network or server problem: stage `"join"`, fault `"join"`, ladder capped at 4 h; any other join failure: stage `"join"`, fault `"unknown"`, ladder capped at 24 h.
+  - Ready spare whose guest went or stopped unexpectedly: stage `"after-ready"`, fault `"not-the-build"`, ladder capped at 4 h.
+- Count failures as consecutive when they share `ref` and happen within 24 h of the previous wait's end. Delete the record when a spare of that build is claimed, and try a new build ref at once.
+- Close the `keepSpares` gap by treating a ready spare as still joining while `tryingToJoin(spare.id)` is true. `#claimable` still requires `enrolled`, so no thread claims a spare whose join is still running or waiting.
+- Report the exact stage, box name, real error and next try time in `imageSpareChecks`. Say "did not start" only for stage `"start"`, blame the build only for fault `"build"`, and do not point at `bb box list --all`.
+
+### Docker ready check
+
+- Pass `readyTimeoutMs` (60 s by default) directly into Docker's `#ready` at every call site (`acquire`, `start`, `startForForkCheck`, `armFork` and `images.box`) so `#ready` always gets its full time limit from when it starts.
+- Worst-case acquire step limits change from 241 s single-card / 482 s two-card (with `#ready` starved to 1 s after a 120 s `create` and 120 s `start`) to 300 s single-card / 600 s two-card (330 s / 660 s including the 30 s `docker exec` margin).
+
+## Consequences
+
+- Transient BB server hiccups during a join no longer leave thread boxes stranded or block healthy project image builds for 24 hours.
+- Operators see the real failure stage, spare name and error in `bb box doctor` even after the failed spare record is cleaned up.
+- Slow Docker container creates or starts no longer starve the ready check, at the cost of allowing up to 59 s more per card attempt in the worst case.

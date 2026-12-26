@@ -52,3 +52,14 @@ BB Box replaces a spare it no longer wants. It does this when:
 A spare of a project's image is replaced in the same way when the image's build or sandbox policy changes.
 
 When you change a Docker backend's sandbox profiles, upkeep starts replacing spares whose policy no longer matches. Acquiring a box through BB Box checks each spare's policy at once and skips one that is out of date before upkeep finishes. A spare you pick directly in BB's machine picker before upkeep replaces it keeps its old policy.
+
+## When a project image's spare fails
+
+BB Box keeps a spare while its join to BB is still running or retrying; no thread claims it until it has joined. If a project image's spare fails, BB Box waits before trying another spare of that build, based on what failed:
+
+- if the backend had no room when asked, or you released the spare by hand, BB Box tries again at the next upkeep with no extra wait
+- if a container's main process exited as it started (other than exit code 137), the build appears at fault and BB Box waits 24 hours
+- for host, join or post-ready failures (capacity after start, an unreachable host, a network or server join failure, or a ready spare that stopped or went), BB Box waits 5 minutes, then 15 minutes, 1 hour and 4 hours, capped at 4 hours
+- for other start or join failures whose cause is not known, BB Box follows the same ladder up to 24 hours
+
+Claiming a healthy spare of that build clears the wait, and a new build is tried at once. Meanwhile, new boxes for threads still start from the build. `bb box doctor` reports which stage failed (start, join or after ready), the spare's name, the real error and when BB Box tries again.
