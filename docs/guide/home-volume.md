@@ -116,7 +116,7 @@ A refusal stops before creating anything, leaves the volume untouched and exits 
 
 A failed attempt deletes only what that attempt created and never deletes the home volume or pre-existing Docker data. Removing the new machine without `--delete-home` keeps its home volume and its taken-over Docker data volume beside it (and says so in the output). Passing `--delete-home` on a machine that reached ready deletes both the mounted home and Docker data volumes by their recorded names and labels.
 
-BB Box 0.5.0 and 0.5.1 do not have `--home`. If you go back to one of them and remove a machine made with `--home`, BB Box's maintenance there deletes the old Docker data volume that the machine used. The home volume stays. To keep that Docker data, do not remove the machine until you are back on a version that has `--home`.
+BB Box 0.5.0, 0.5.1 and 0.5.2 do not have `--home`. If you go back to one of them and remove a machine made with `--home`, BB Box's maintenance there deletes the old Docker data volume that the machine used. The home volume stays. To keep that Docker data, do not remove the machine until you are back on a version that has `--home`.
 
 ## Snapshots
 
