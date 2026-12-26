@@ -891,7 +891,7 @@ export class Enrolment {
       } catch (error) {
         const removing = isStillRemoving(error);
         if ((!isUnknownProvider(error) && !removing) || attempt >= PROVIDER_TRIES) throw error;
-        const why = removing ? "BB is still removing the machine of a join that was cut short" : "BB does not know bb-box's machine provider yet, as while the plugin restarts";
+        const why = removing ? "BB is still removing the machine of a join that was cut short" : `BB does not know ${PRODUCT}'s machine provider yet, as while the plugin restarts`;
         this.#deps.log?.(`Enrolling box ${box.name}: ${why}. Asking again in ${this.#providerRetryMs / 1000} s, ${PROVIDER_TRIES - attempt} more times at most.`);
       }
       await Promise.race([new Promise((resolve) => setTimeout(resolve, this.#providerRetryMs)), this.#stopped]);

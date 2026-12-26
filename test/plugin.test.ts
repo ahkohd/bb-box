@@ -3163,7 +3163,7 @@ test("an enrolment BB refuses for not knowing bb-box's machine provider, as whil
   const box = await only(app);
   assert.equal(world.events.filter((event) => event === `create host-${box.id}`).length, 3);
   const messages = harness.inspection.logEntries.map((entry) => entry.message);
-  assert.ok(messages.includes(`Enrolling box ${box.name}: BB does not know bb-box's machine provider yet, as while the plugin restarts. Asking again in 0.02 s, 5 more times at most.`), messages.join("\n"));
+  assert.ok(messages.includes(`Enrolling box ${box.name}: BB does not know BB Box's machine provider yet, as while the plugin restarts. Asking again in 0.02 s, 5 more times at most.`), messages.join("\n"));
 
   // BB that never knows it: six tries, then the box says why it is not a BB machine.
   world.unknownProvider = 100;
