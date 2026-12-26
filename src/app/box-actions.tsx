@@ -44,14 +44,21 @@ export function InUseDialog<M extends string>({ inUse, words, busyWords, onClose
   const verb = inUse ? words[inUse.method] : "";
   const action = useDialogAction(onClose);
   const homeVolume = inUse?.deleteHome && typeof inUse.box.homeVolume === "string" && inUse.box.homeVolume.length > 0 ? inUse.box.homeVolume : null;
+  const keptDockerVolume = inUse?.deleteHome && typeof inUse.box.keptDockerVolume === "string" && inUse.box.keptDockerVolume.length > 0 ? inUse.box.keptDockerVolume : null;
   const description = inUse
     ? inUse.deleteHome
       ? homeVolume
-        ? (
-            <>
-              {workingOnWords(inUse.threads, inUse.box.name)}. Its home volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{homeVolume}</code> will be deleted too.
-            </>
-          )
+        ? keptDockerVolume
+          ? (
+              <>
+                {workingOnWords(inUse.threads, inUse.box.name)}. Its home volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{homeVolume}</code> and Docker data volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{keptDockerVolume}</code> will be deleted too.
+              </>
+            )
+          : (
+              <>
+                {workingOnWords(inUse.threads, inUse.box.name)}. Its home volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{homeVolume}</code> will be deleted too.
+              </>
+            )
         : `${workingOnWords(inUse.threads, inUse.box.name)}. Its home volume will be deleted too.`
       : `${workingOnWords(inUse.threads, inUse.box.name)}.`
     : null;
@@ -94,25 +101,40 @@ export function RemoveMachineDialog({ box, onClose, onRemove }: { box: BoxView |
     setDeleteHome(false);
   }, [box?.id, open]);
   const neverReady = shown !== null && shown.readyAt === null;
-  const homeVolume = !neverReady && typeof shown?.homeVolume === "string" && shown.homeVolume.length > 0 ? shown.homeVolume : null;
-  const homeUnknown = !neverReady && !homeVolume && shown?.homeVolumeUnknown === true;
+  const keptHomeNeverReady = neverReady && shown?.keptHome === true;
+  const homeVolume = (!neverReady || keptHomeNeverReady) && typeof shown?.homeVolume === "string" && shown.homeVolume.length > 0 ? shown.homeVolume : null;
+  const keptDockerVolume = (!neverReady || keptHomeNeverReady) && typeof shown?.keptDockerVolume === "string" && shown.keptDockerVolume.length > 0 ? shown.keptDockerVolume : null;
+  const homeUnknown = (!neverReady || keptHomeNeverReady) && !homeVolume && shown?.homeVolumeUnknown === true;
+  const canDeleteHome = !neverReady && homeVolume !== null;
   const description =
     shown?.nature === "real"
       ? "Its machine leaves BB, and it is reset and returned to its pool. Anything in the box user's home will be deleted."
-      : neverReady
+      : neverReady && !keptHomeNeverReady
         ? "Its machine leaves BB, and its disk and everything on it will be deleted."
         : homeVolume
-          ? deleteHome
-            ? (
-                <>
-                  Its machine leaves BB, and its container and its home volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{homeVolume}</code> will be deleted.
-                </>
-              )
-            : (
-                <>
-                  Its machine leaves BB, and its container and everything outside its home volume will be deleted. Its home volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{homeVolume}</code> is kept.
-                </>
-              )
+          ? canDeleteHome && deleteHome
+            ? keptDockerVolume
+              ? (
+                  <>
+                    Its machine leaves BB, and its container, its home volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{homeVolume}</code> and its Docker data volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{keptDockerVolume}</code> will be deleted.
+                  </>
+                )
+              : (
+                  <>
+                    Its machine leaves BB, and its container and its home volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{homeVolume}</code> will be deleted.
+                  </>
+                )
+            : keptDockerVolume
+              ? (
+                  <>
+                    Its machine leaves BB, and its container and everything outside its home and Docker data volumes will be deleted. Its home volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{homeVolume}</code> and Docker data volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{keptDockerVolume}</code> are kept.
+                  </>
+                )
+              : (
+                  <>
+                    Its machine leaves BB, and its container and everything outside its home volume will be deleted. Its home volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{homeVolume}</code> is kept.
+                  </>
+                )
           : homeUnknown
             ? "Its machine leaves BB, and its container and everything outside any home volume will be deleted. Any home volume is kept."
             : "Its machine leaves BB, and its disk and everything on it will be deleted. Copy out anything you want to keep first.";
@@ -131,19 +153,25 @@ export function RemoveMachineDialog({ box, onClose, onRemove }: { box: BoxView |
             Cancel
           </DialogButton>
           {shown?.releaseHeldForKept ? (
-            <DialogButton variant="outline" onClick={() => shown && void action.run(() => onRemove(shown, true, homeVolume !== null && deleteHome))}>
+            <DialogButton variant="outline" onClick={() => shown && void action.run(() => onRemove(shown, true, canDeleteHome && deleteHome))}>
               Remove and delete what you kept
             </DialogButton>
           ) : null}
-          <DialogButton danger busyWords="Removing…" onClick={() => shown && void action.run(() => onRemove(shown, false, homeVolume !== null && deleteHome))}>
+          <DialogButton danger busyWords="Removing…" onClick={() => shown && void action.run(() => onRemove(shown, false, canDeleteHome && deleteHome))}>
             {shown?.releaseHeldForKept ? "Remove again" : "Remove"}
           </DialogButton>
         </>
       }
     >
       {shown?.releaseHeldForKept ? <p>Its last removal stopped before deleting anything: {PRODUCT} could not copy a snapshot you kept. Remove again tries the copy again. Remove and delete what you kept deletes those snapshots with it.</p> : null}
-      {!neverReady && shown?.releaseDeletesHome ? <p>Its last removal asked to delete its home volume and is still pending. Removing again with the box unticked keeps the home volume instead.</p> : null}
-      {homeVolume ? (
+      {!neverReady && shown?.releaseDeletesHome ? (
+        <p>
+          {keptDockerVolume
+            ? "Its last removal asked to delete its home and Docker data volumes and is still pending. Removing again with the box unticked keeps both volumes instead."
+            : "Its last removal asked to delete its home volume and is still pending. Removing again with the box unticked keeps the home volume instead."}
+        </p>
+      ) : null}
+      {canDeleteHome ? (
         <div className="flex items-start gap-2.5">
           <input
             id={homeCheckId}
@@ -156,10 +184,10 @@ export function RemoveMachineDialog({ box, onClose, onRemove }: { box: BoxView |
           />
           <div className="min-w-0">
             <label htmlFor={homeCheckId} className="block cursor-pointer text-sm text-foreground">
-              Also delete its home volume
+              {keptDockerVolume ? "Also delete its home and Docker data volumes" : "Also delete its home volume"}
             </label>
             <p id={homeNoteId} className="mt-0.5 text-xs text-muted-foreground">
-              Deletes everything in it with the machine. This cannot be undone.
+              {keptDockerVolume ? "Deletes both volumes with the machine. This cannot be undone." : "Deletes everything in it with the machine. This cannot be undone."}
             </p>
           </div>
         </div>

@@ -224,8 +224,13 @@ for d in "$HOME"/.bb-machines/*/; do
     fi
   fi
   mkdir -p "$HOME/.bb-machines/.set-aside" || exit 1
-  to="$HOME/.bb-machines/.set-aside/$(basename "$d")-$id"
-  rm -rf "$to"
+  base="$HOME/.bb-machines/.set-aside/$(basename "$d")-$id"
+  to="$base"
+  n=2
+  while [ -e "$to" ]; do
+    to="$base-$n"
+    n=$((n + 1))
+  done
   mv "$d" "$to" || exit 1
   echo "$d $id"
 done

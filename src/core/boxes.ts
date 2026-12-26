@@ -27,9 +27,10 @@ import { DEVICE_PLATFORMS, TEST_DEVICE_NAME, deviceModels, isTestOffer, listWord
 import { encoderKey, encoderKeyParts, type EncoderPlace } from "./encoder-ledger.ts";
 import { chooseModel, parseBoxDevice, parseDeviceOffer } from "./device-parse.ts";
 import {
+  AcquireSuperseded,
   BackendError,
+  KeptHomeRefusal,
   RebuildRefusal,
-  homeVolumeState,
   type RebuildRequest,
   type Rebuilt,
   type RecoveredRebuild,
@@ -118,6 +119,7 @@ import {
 import { chooseResize, chooseSize, defaultSize, describeSize, formatMiB, kindSizes, sameMachineSize, sameSize, type SizeRequest } from "./sizes.ts";
 import { BY_OUTSIDE, EVENT_WORDS_BYTES, POWER_OF_KIND, UNKNOWN_ACTOR, byBbBox, endedSentence, openStop, utf8Prefix, type Actor, type BoxEvent, type BoxEventKind, type BoxLog, type TransferredAway, type Observation } from "./box-log.ts";
 import { factSize, madeFacts, powerOfState, type Asker } from "./box-stats.ts";
+import { boxHomeVolumeState, checkExistingForKeptHome, findKeptHomeOffer, homeNotDeletedWords, readHomeVolumeNow, validateKeptHomeId } from "./kept-home.ts";
 import { POWER_CHECK_GAP_MS } from "./reach.ts";
 import { forkCapacityWords, forkCapacityWordsForAgent } from "./snapshot-refusals.ts";
 import { EVERYONE, NONE_SERVES_THREAD, inAcquireOrder, isShared, keptForOthersWords, reservedRank, servesAudience, threadAudience, tiersFor, type Audience } from "./reserved.ts";
@@ -276,12 +278,17 @@ export interface BoxRecord {
   readonly state: BoxState;
   /** Why the box failed, or what went wrong with its last change. */
   readonly error: string | null;
+  readonly errorCode?: BoxErrorCode | null;
   readonly agentError?: { readonly of: string; readonly words: string } | null;
   readonly createdAt: number;
   readonly readyAt: number | null;
   readonly releaseRequestedAt: number | null;
   readonly deleteHome?: boolean;
   readonly keepHome?: boolean;
+  readonly keptHomeRef?: string;
+  readonly keptHomeVolume?: string;
+  readonly acquireProcess?: string;
+  readonly replacedThread?: string;
   /** When a real backend began resetting the machine, during release. */
   readonly resetAt: number | null;
   /**
@@ -621,7 +628,10 @@ function wasRestoredFromItsGuest(box: Pick<BoxRecord, "restoredAt">): boolean {
   return box.restoredAt !== undefined;
 }
 
-function homeAtRelease(box: Pick<BoxRecord, "threadId" | "usersMachine" | "deleteHome" | "keepHome" | "restoredAt">): "keep" | "delete" {
+function homeAtRelease(
+  box: Pick<BoxRecord, "threadId" | "usersMachine"> & Partial<Pick<BoxRecord, "deleteHome" | "keepHome" | "restoredAt" | "state" | "keptHomeRef" | "readyAt">>,
+): "keep" | "delete" {
+  if (box.keptHomeRef && (box.state === "failed" || box.readyAt === null)) return "keep";
   return (isUsersMachine(box) || box.keepHome === true || wasRestoredFromItsGuest(box)) && box.deleteHome !== true ? "keep" : "delete";
 }
 
@@ -975,23 +985,23 @@ export const USERS_MACHINE_WARNING = `It is one of the user's machines. Releasin
 
 export const ONLY_THE_USER_RELEASES_USERS_MACHINE = `It is one of the user's machines: ${ONLY_THE_USER_RELEASES}.`;
 
-export function usersMachineWarning(box: Pick<BoxRecord, "guest">, backend?: Pick<Backend, "homeVolume"> | null): string {
-  const home = homeVolumeState(box.guest, backend);
+export function usersMachineWarning(box: Pick<BoxRecord, "guest" | "keptHomeRef" | "keptHomeVolume" | "readyAt">, backend?: Pick<Backend, "homeVolume"> | null): string {
+  const home = boxHomeVolumeState(box, backend);
   if (home.is === "volume") {
     return `It is one of the user's machines. Releasing it keeps its home volume ${home.name} and deletes everything outside it, and box_release refuses it: ${ONLY_THE_USER_RELEASES}.`;
   }
-  if (home.is === "unknown" && backend?.homeVolume) {
+  if (home.is === "unknown" && (backend?.homeVolume || box.keptHomeRef)) {
     return `It is one of the user's machines. Releasing it keeps any home volume and deletes everything outside it, and box_release refuses it: ${ONLY_THE_USER_RELEASES}.`;
   }
   return USERS_MACHINE_WARNING;
 }
 
-export function usersMachineRefusal(box: Pick<BoxRecord, "name" | "guest">, backend?: Pick<Backend, "homeVolume"> | null): BoxError {
-  const home = homeVolumeState(box.guest, backend);
+export function usersMachineRefusal(box: Pick<BoxRecord, "name" | "guest" | "keptHomeRef" | "keptHomeVolume" | "readyAt">, backend?: Pick<Backend, "homeVolume"> | null): BoxError {
+  const home = boxHomeVolumeState(box, backend);
   const words =
     home.is === "volume"
       ? `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it keeps its home volume ${home.name} and deletes everything outside it, so box_release does not release it: ${ONLY_THE_USER_RELEASES}, from the Boxes page.`
-      : home.is === "unknown" && backend?.homeVolume
+      : home.is === "unknown" && (backend?.homeVolume || box.keptHomeRef)
         ? `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it keeps any home volume and deletes everything outside it, so box_release does not release it: ${ONLY_THE_USER_RELEASES}, from the Boxes page.`
         : `Box ${box.name} is one of the user's machines, transferred to this thread. Releasing it deletes it and its disk, so box_release does not release it: ${ONLY_THE_USER_RELEASES}, from the Boxes page.`;
   return new BoxError("not_owner", words, words);
@@ -1003,15 +1013,15 @@ const RELEASE_REMOVES_IT = "box_release removes it.";
 
 const RELEASING_BOX_STATE = "box_status gives its state.";
 
-function fromUsersMachinesWords(box: Pick<BoxRecord, "guest">, backend?: Pick<Backend, "homeVolume"> | null): readonly string[] {
-  const home = homeVolumeState(box.guest, backend);
+function fromUsersMachinesWords(box: Pick<BoxRecord, "guest" | "keptHomeRef" | "keptHomeVolume" | "readyAt">, backend?: Pick<Backend, "homeVolume"> | null): readonly string[] {
+  const home = boxHomeVolumeState(box, backend);
   if (home.is === "volume") {
     return [
       usersMachineWarning(box, backend),
       `It is also released when this thread is archived or deleted, keeping its home volume.`,
     ];
   }
-  if (home.is === "unknown" && backend?.homeVolume) {
+  if (home.is === "unknown" && (backend?.homeVolume || box.keptHomeRef)) {
     return [
       usersMachineWarning(box, backend),
       `It is also released when this thread is archived or deleted, keeping any home volume.`,
@@ -1056,6 +1066,13 @@ export type BoxErrorCode =
   | "no_image"
   | "home_in_container"
   | "volume_not_remounted"
+  | "home_not_owned"
+  | "home_empty"
+  | "home_in_use"
+  | "home_owner_mismatch"
+  | "multiple_backends"
+  | "box_exists"
+  | "release_pending"
   | "backend_off"
   | "released"
   | "unreachable"
@@ -1342,6 +1359,8 @@ export function identity(box: BoxRecord, size: MachineSize, projectName?: string
     ...(projectName !== undefined ? { projectName } : {}),
     ...(box.image?.from ? { from: box.image.from } : {}),
     ...(box.usersMachine ? { usersMachine: true } : {}),
+    ...(box.keptHomeRef ? { keptHome: box.keptHomeRef } : {}),
+    ...(box.keptHomeRef && box.acquireProcess ? { claimProcessId: box.acquireProcess } : {}),
   };
 }
 
@@ -1597,6 +1616,8 @@ const checkedGpuKey = (boxId: string) => `gpu-check/${boxId}`;
 const envFileKey = (boxId: string) => `env-file/${boxId}`;
 const RECOVERY_READ_MS = 15_000;
 const indexKey = (boxId: string) => `index/${boxId}`;
+const keptHomeRelinquishedKey = (boxId: string) => `kept-home-relinquished/${boxId}`;
+const keptHomeDeletingKey = (homeRef: string) => `kept-home-deleting/${homeRef}`;
 
 async function eachAtMost<T, R>(items: readonly T[], atOnce: number, task: (item: T) => Promise<R>): Promise<R[]> {
   const results: R[] = new Array(items.length);
@@ -1653,6 +1674,7 @@ export class Boxes {
   readonly #resizing = new Map<string, AbortController>();
   readonly #rebuilds = new Map<string, AbortController>();
   readonly #releasingHome = new Map<string, "keep" | "delete">();
+  readonly #processId = randomUUID();
   /** Reconnects of BB machines after a start or a claim in this process, while they run. */
   readonly #reconnects = new Map<string, Promise<void>>();
   /** By box, the jobs whose results bb-box has, which its next command removes, and whether a command has pruned old ones since this process started (#405). */
@@ -1727,6 +1749,7 @@ export class Boxes {
     for (const key of everyRecord) await this.#deps.kv.delete(key);
     await this.#deps.kv.delete(indexKey(box.id));
     await this.#deps.kv.delete(envFileKey(box.id));
+    await this.#clearDeletingMark(box);
     await this.#forgetGpuPlan(box.id);
     this.#deps.reach?.forget(box.id);
     this.#powerCheckedAt.delete(box.id);
@@ -2138,6 +2161,8 @@ export class Boxes {
     dedicated?: boolean;
     shared?: boolean;
     gpu?: GpuPart;
+    home?: string;
+    force?: boolean;
     who?: Actor;
   }): Promise<BoxRecord> {
     const requested = this.#now();
@@ -2186,6 +2211,215 @@ export class Boxes {
     const namedForKind = input.on !== undefined ? this.#on(input.on, input.kind, everywhere, audience) : null;
     const named = namedForKind && askedDevice ? this.#namedWithDevice(namedForKind, askedDevice, withDevice) : namedForKind;
     const baseOffers = named ? named.offers : withDevice;
+    if (input.home !== undefined) {
+      if (input.threadId !== OPERATOR) {
+        throw new BoxError("unsupported", "Attaching a kept home volume is only supported for your machines (bb box machines add --home).");
+      }
+      if (input.from || input.image) {
+        throw new BoxError("unsupported", "A machine added with --home uses the kind's image and cannot start from a project image or build.");
+      }
+      if (input.name !== undefined && !isMachineName(input.name)) {
+        throw new BoxError("invalid_name", `Name a machine with a lower-case letter first, then letters, digits and "-", up to 32 characters, not ending in "-". "${input.name}" is not one.`);
+      }
+      const homeRef = validateKeptHomeId(input.home);
+      const general = await this.#deps.general();
+      const kindSizeConfig = kindSizes(wanted, general.sizes);
+      const rawPreset = input.size?.preset?.trim().toLowerCase();
+      const customSizeParts =
+        input.size?.cores !== undefined || input.size?.memoryGiB !== undefined || input.size?.diskGiB !== undefined;
+      const askedLargest = rawPreset === "largest" && !customSizeParts;
+      const requestedPreset: MappedPresetSize["preset"] | undefined = customSizeParts
+        ? undefined
+        : askedLargest
+          ? "largest"
+          : rawPreset === "small" || rawPreset === "medium" || rawPreset === "large"
+            ? rawPreset
+            : !rawPreset
+              ? kindSizeConfig.default
+              : undefined;
+      const largestOffer = askedLargest
+        ? baseOffers.map((candidate) => candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.find((entry) => entry.preset === "largest")?.size ?? null).find((size) => size !== null) ?? null
+        : null;
+      const sized = largestOffer ? ({ ok: true as const, size: largestOffer }) : chooseSize(wanted, kindSizeConfig, input.size);
+      if (!sized.ok) throw new BoxError("invalid_size", sized.message);
+
+      const matchesForHome = (records: readonly BoxRecord[]) =>
+        records.filter((each) => each.id === homeRef || each.keptHomeRef === homeRef);
+      const checkMatches = async (matches: readonly BoxRecord[]) => {
+        const toRemove: BoxRecord[] = [];
+        let replacedThread: string | null = null;
+        for (const existing of matches) {
+          const checked = await checkExistingForKeptHome(existing, {
+            force: input.force === true,
+            busyWith: this.#deps.busyWith?.(existing) ?? null,
+            inFlight: this.#acquiring.has(existing.id),
+            processId: this.#processId,
+            thread: (tid) => this.#ask(tid),
+          });
+          if (checked.removeRecord) {
+            toRemove.push(existing);
+            if (checked.replacedThread) replacedThread = checked.replacedThread;
+          }
+        }
+        return { toRemove, replacedThread };
+      };
+
+      const beforeChecked = await checkMatches(matchesForHome(await this.all()));
+      const canClearClaim = async (claim: { readonly boxId: string | null; readonly processId: string | null; readonly status: string }): Promise<boolean> => {
+        if (claim.status !== "created") return false;
+        if (claim.boxId && this.#acquiring.has(claim.boxId)) return false;
+        if (!claim.boxId) return true;
+        const existing = await this.find(claim.boxId);
+        if (!existing) return true;
+        if (existing.state === "failed" || existing.state === "gone") return true;
+        if (isAcquiring(existing) && claim.processId === this.#processId) return true;
+        return false;
+      };
+      const { offer: chosen, homeVolume: keptHomeVolume } = await findKeptHomeOffer({
+        offers: baseOffers,
+        activeBackends: this.#deps.backends.active(),
+        named: named !== null,
+        homeRef,
+        kind: wanted,
+        canClearClaim,
+      });
+      if (!named && this.onlyWhenNamed(chosen.backend.id)) {
+        const refusal = namedOnlyRefusal(input.kind, [this.#providerName(chosen.backend)]);
+        throw new BoxError("unknown_provider", refusal.person, refusal.agent);
+      }
+      this.#takingGpu([chosen], wanted, askedGpu, gpuAsked, forAgent, gpuFromSetting);
+      const sizeFor = (candidate: OfferedKind): MachineSize => {
+        if (requestedPreset) {
+          const mapped = candidate.backend.presetSizes?.(wanted, kindSizeConfig)?.find((entry) => entry.preset === requestedPreset)?.size;
+          if (mapped) return mapped;
+        }
+        return sized.size;
+      };
+      const { written, removed } = await this.#admission.run(async () => {
+        const operatorBoxesBefore = await this.list(OPERATOR);
+        const takenBefore = new Set(operatorBoxesBefore.filter((each) => each.state !== "gone").map((each) => each.name));
+        if (input.name !== undefined && takenBefore.has(input.name)) throw new BoxError("invalid_name", `There is a machine called ${input.name} already.`);
+        await this.#place(
+          { threadId: OPERATOR, named, forAgent, gpuFor, sizeFor: (candidate) => withGpu(sizeFor(candidate), gpuFor(candidate.kind)) },
+          [chosen],
+          [chosen],
+          withGpu(sized.size, askedGpu),
+          features,
+        );
+        const lockFor = <T>(holderThread: string | null, task: () => Promise<T>): Promise<T> =>
+          holderThread && holderThread !== OPERATOR ? this.#lockedPair(holderThread, OPERATOR, task) : this.#locked(OPERATOR, task);
+        let lockedHolder = beforeChecked.replacedThread;
+        let committed: { readonly written: BoxRecord; readonly removed: readonly BoxRecord[] } | null = null;
+        while (!committed) {
+          let retryHolder: string | null = null;
+          committed = await lockFor(lockedHolder, async () => {
+            const matches = matchesForHome(await this.all());
+            const otherHolder = matches.find((each) => each.state === "gone" && each.threadId !== OPERATOR && each.threadId !== lockedHolder);
+            if (otherHolder) {
+              retryHolder = otherHolder.threadId;
+              return null;
+            }
+            const checked = await checkMatches(matches);
+            const operatorBoxes = await this.list(OPERATOR);
+            const taken = new Set(operatorBoxes.filter((each) => each.state !== "gone").map((each) => each.name));
+            if (input.name !== undefined && taken.has(input.name)) throw new BoxError("invalid_name", `There is a machine called ${input.name} already.`);
+            const id = newBoxId(this.#random);
+            const name = input.name ?? generateName(await this.#liveNames(taken), this.#random);
+            const createdAt = this.#now();
+            const record: BoxRecord = {
+              id,
+              threadId: OPERATOR,
+              projectId: null,
+              name,
+              kind: chosen.kind.id,
+              kindLabel: chosen.kind.label,
+              requires: [...new Set([...chosen.kind.requires, ...features])],
+              capabilities: chosen.kind.capabilities,
+              backend: chosen.backend.id,
+              backendLabel: chosen.backend.label,
+              nature: chosen.backend.nature,
+              role: "box",
+              size: withGpu(sizeFor(chosen), gpuFor(chosen.kind)),
+              ...(requestedPreset ? { requestedPreset } : {}),
+              guest: null,
+              state: "acquiring",
+              error: null,
+              createdAt,
+              readyAt: null,
+              releaseRequestedAt: null,
+              keepHome: true,
+              keptHomeRef: homeRef,
+              keptHomeVolume,
+              acquireProcess: this.#processId,
+              ...(checked.replacedThread ? { replacedThread: checked.replacedThread } : {}),
+              resetAt: null,
+              timings: {},
+              enrol: { state: "off", hostId: null, error: null },
+            };
+            const deletingBefore = await this.#activeDeletingMark(homeRef);
+            if (deletingBefore) {
+              const why = `Box ${deletingBefore.byBoxId} is currently deleting this home volume.`;
+              throw new BoxError("release_pending", `${why} Wait for that release to finish before adding a machine from its home.`, why);
+            }
+            for (const old of checked.toRemove) {
+              const latest = await this.#read(old.threadId, old.id);
+              if (latest && (latest.state === "releasing" || latest.deleteHome === true)) {
+                const why = latest.deleteHome === true
+                  ? `Box ${latest.name} (${latest.id}) still has a pending release that deletes its home volume.`
+                  : `Box ${latest.name} (${latest.id}) is still being released.`;
+                throw new BoxError("release_pending", `${why} Wait for that release to finish or clear it before adding a machine from its home.`, why);
+              }
+            }
+            const relinquishedIds: string[] = [];
+            for (const old of checked.toRemove) {
+              await this.#deps.kv.set(keptHomeRelinquishedKey(old.id), { byBoxId: record.id, at: createdAt });
+              relinquishedIds.push(old.id);
+            }
+            const undoRelinquished = async () => {
+              for (const oldId of relinquishedIds) {
+                const currentMark = await this.#deps.kv.get<{ readonly byBoxId: string }>(keptHomeRelinquishedKey(oldId));
+                if (currentMark?.byBoxId === record.id) await this.#deps.kv.delete(keptHomeRelinquishedKey(oldId));
+              }
+            };
+            const deletingAfter = await this.#activeDeletingMark(homeRef);
+            if (deletingAfter) {
+              await undoRelinquished();
+              const why = `Box ${deletingAfter.byBoxId} is currently deleting this home volume.`;
+              throw new BoxError("release_pending", `${why} Wait for that release to finish before adding a machine from its home.`, why);
+            }
+            for (const old of checked.toRemove) {
+              const rechecked = await this.#read(old.threadId, old.id);
+              if (rechecked && (rechecked.state === "releasing" || rechecked.deleteHome === true)) {
+                await undoRelinquished();
+                const why = rechecked.deleteHome === true
+                  ? `Box ${rechecked.name} (${rechecked.id}) still has a pending release that deletes its home volume.`
+                  : `Box ${rechecked.name} (${rechecked.id}) is still being released.`;
+                throw new BoxError("release_pending", `${why} Wait for that release to finish or clear it before adding a machine from its home.`, why);
+              }
+            }
+            for (const old of checked.toRemove) {
+              await this.#deps.kv.delete(recordKey(old.threadId, old.id));
+              if ((await this.#deps.kv.get<string>(indexKey(old.id))) === old.threadId) {
+                await this.#deps.kv.delete(indexKey(old.id));
+              }
+            }
+            await this.#deps.kv.set(indexKey(record.id), record.threadId);
+            const created = await this.#write(record);
+            this.#event(created, "made", who, { at: createdAt, power: "running", facts: madeFacts(created, "cold", await asking) });
+            return { written: created, removed: checked.toRemove };
+          });
+          if (retryHolder !== null) lockedHolder = retryHolder;
+        }
+        return committed;
+      });
+      for (const old of removed) {
+        if (old.enrol.hostId && old.role !== "machine" && this.#deps.unenrol) {
+          await this.#deps.unenrol(old).catch((error) => this.#deps.logError("unenrol replaced gone machine", error));
+        }
+      }
+      this.#startAcquire(written);
+      return written;
+    }
     const eligible = named && input.threadId !== SPARES ? baseOffers : baseOffers.filter((candidate) => !this.onlyWhenNamed(candidate.backend.id));
     if ((!named || input.threadId === SPARES) && !eligible.length) {
       const names = [...new Set(baseOffers.map((candidate) => this.#providerName(candidate.backend)))];
@@ -3664,19 +3898,21 @@ export class Boxes {
     }
     const timings: Record<string, number> = { ...box.timings };
     const released = () => new BoxError("released", `Box ${box.name} was released while it was being acquired.`);
+    const mayStillAcquire = (current: BoxRecord) => (box.keptHomeRef ? isAcquiring(current) : current.state !== "releasing");
     const hooks: AcquireHooks = {
       claim: async (guest) => {
-        // Recorded even when a release is waiting, so the release finds it.
-        const next = await this.update(box, (current) => placed(current, guest));
+        const next = await this.update(box, (current) => (current.state === "releasing" || mayStillAcquire(current) ? placed(current, guest) : {}));
         if (!next) throw released();
         box = next;
         if (next.state === "releasing") throw released();
+        if (!mayStillAcquire(next)) throw new AcquireSuperseded();
       },
       starting: async () => {
         const next = await this.update(box, (current) =>
-          current.state === "releasing" ? {} : { state: "starting", timings: { ...timings } },
+          !mayStillAcquire(current) ? {} : { state: "starting", timings: { ...timings } },
         );
         if (!next || next.state === "releasing") throw released();
+        if (!mayStillAcquire(next)) throw new AcquireSuperseded();
         box = next;
       },
       timing: (step, ms) => {
@@ -3684,7 +3920,7 @@ export class Boxes {
       },
       waiting: async (words, agentWords) => {
         const next = await this.update(box, (current) =>
-          current.state === "releasing"
+          !mayStillAcquire(current)
             ? {}
             : words === null
               ? { waitingOn: null, agentWaitingOn: null }
@@ -3692,6 +3928,36 @@ export class Boxes {
         );
         if (next) box = next;
       },
+      isReady: async () => {
+        const latest = await this.#read(box.threadId, box.id);
+        return Boolean(latest && (latest.state === "ready" || latest.readyAt !== null));
+      },
+      ...(box.keptHomeRef
+        ? {
+            verifyAfterCreate: async () => {
+              const deleting = await this.#activeDeletingMark(box.keptHomeRef!);
+              if (deleting) {
+                const why = `Box ${deleting.byBoxId} is currently deleting this home volume.`;
+                throw new BoxError("release_pending", `${why} Wait for that release to finish before adding a machine from its home.`, why);
+              }
+              const matches = (await this.all()).filter(
+                (each) => each.id !== box.id && (each.id === box.keptHomeRef || each.keptHomeRef === box.keptHomeRef),
+              );
+              for (const other of matches) {
+                if (other.state === "releasing" || other.deleteHome === true) {
+                  const why = other.deleteHome === true
+                    ? `Box ${other.name} (${other.id}) still has a pending release that deletes its home volume.`
+                    : `Box ${other.name} (${other.id}) is still being released.`;
+                  throw new BoxError("release_pending", `${why} Wait for that release to finish or clear it before adding a machine from its home.`, why);
+                }
+                if (other.state !== "failed" && other.state !== "acquiring" && other.state !== "starting") {
+                  const why = `Box ${other.name} (${other.id}) is ${other.state}.`;
+                  throw new BoxError("box_exists", `${why} Only a gone box's kept home can be attached with --home.`, why);
+                }
+              }
+            },
+          }
+        : {}),
     };
     let guest: Guest;
     const isLargest =
@@ -3713,17 +3979,20 @@ export class Boxes {
         guest = await backend.acquire(identity(box, await this.#size(box), projectName, isLargest), box.guest, hooks, signal);
       }
     } catch (error) {
+      if (error instanceof AcquireSuperseded) return;
       if (box.fork) {
         if (!this.#disposed) await this.#forkFailed(box, backend, error, timings);
         return;
       }
-      // The backend released whatever it claimed before it threw.
+      const guestKept = Boolean(box.keptHomeRef) && (Boolean(initial.guest) || (error instanceof Error && (error as Error & { guestKept?: boolean }).guestKept === true));
       const next = await this.update(box, (current) => {
+        if (box.keptHomeRef && !isAcquiring(current)) return current.state === "releasing" ? { ...(guestKept ? {} : { guest: null }) } : {};
         if (this.#disposed && current.state !== "releasing" && placedOnSharedHost(current)) return {};
-        if (current.state === "releasing" || this.#disposed) return { guest: null };
+        if (current.state === "releasing" || this.#disposed) return guestKept ? {} : { guest: null };
         const said = describeError(error, "Acquiring the box");
+        const errorCode: BoxErrorCode | null = error instanceof KeptHomeRefusal || error instanceof BoxError ? error.code : null;
         const agentWords = agentMessageOf(error) === null ? null : { of: said, words: describeErrorForAgent(error, "Acquiring the box") };
-        return { state: "failed", guest: null, error: said, agentError: agentWords, timings: { ...timings }, waitingOn: null, agentWaitingOn: null };
+        return { state: "failed", ...(guestKept ? {} : { guest: null }), error: said, errorCode, agentError: agentWords, timings: { ...timings }, waitingOn: null, agentWaitingOn: null };
       });
       if (next?.state === "failed") this.#deps.logError("acquire", error);
       return;
@@ -3734,8 +4003,9 @@ export class Boxes {
         await this.#runImage(box, guest, backend, timings, signal);
       } catch (error) {
         await this.update(box, (current) => ({ image: current.image ? { ...current.image, state: "failed" as const } : null }));
-        await backend.release(guest, QUIET).catch((cause) => this.#deps.logError("release", cause));
+        await backend.release(guest, box.keptHomeRef ? { ...QUIET, home: "keep", failedKeptHome: true } : QUIET).catch((cause) => this.#deps.logError("release", cause));
         const next = await this.update(box, (current) => {
+          if (box.keptHomeRef && !isAcquiring(current)) return current.state === "releasing" ? { guest: null } : {};
           if (current.state === "releasing" || this.#disposed) return { guest: null };
           return { state: "failed", guest: null, error: describeError(error, `Running ${box.image!.name}'s script`), timings: { ...timings } };
         });
@@ -3749,7 +4019,9 @@ export class Boxes {
     const next = await this.update(box, (current) =>
       current.state === "releasing"
         ? placed(current, guest)
-        : { ...placed(current, guest), state: "ready", readyAt: now, error: null, timings: { ...timings, total: now - current.createdAt }, waitingOn: null, agentWaitingOn: null },
+        : !mayStillAcquire(current)
+          ? {}
+          : { ...placed(current, guest), state: "ready", readyAt: now, error: null, timings: { ...timings, total: now - current.createdAt }, waitingOn: null, agentWaitingOn: null },
     );
     if (next?.state === "ready") {
       this.#event(next, "ready", UNKNOWN_ACTOR, { at: now });
@@ -3758,7 +4030,7 @@ export class Boxes {
     // A spare's own start is not a use of its image: a claim is (#440).
     if (next?.state === "ready" && next.image && next.threadId !== SPARES) this.#deps.imageReady?.(next);
     if (!next) {
-      await backend.release(guest, QUIET).catch((error) => this.#deps.logError("release", error));
+      await backend.release(guest, box.keptHomeRef ? { ...QUIET, home: "keep", failedKeptHome: true } : QUIET).catch((error) => this.#deps.logError("release", error));
       return;
     }
     // A release waiting behind this task releases the guest next.
@@ -3935,13 +4207,59 @@ export class Boxes {
     return left;
   }
 
+  async #homeHandedOver(box: Pick<BoxRecord, "id">): Promise<boolean> {
+    const relinquished = await this.#deps.kv.get<{ readonly byBoxId: string; readonly at: number }>(keptHomeRelinquishedKey(box.id));
+    return Boolean(relinquished);
+  }
+
+  async #clearDeletingMark(box: Pick<BoxRecord, "id" | "keptHomeRef">): Promise<void> {
+    const key = keptHomeDeletingKey(box.keptHomeRef ?? box.id);
+    const mark = await this.#deps.kv.get<{ readonly byBoxId: string }>(key).catch(() => null);
+    if (mark?.byBoxId === box.id) await this.#deps.kv.delete(key).catch(() => undefined);
+  }
+
+  async #activeDeletingMark(homeRef: string): Promise<{ readonly byBoxId: string } | null> {
+    const key = keptHomeDeletingKey(homeRef);
+    const mark = await this.#deps.kv.get<{ readonly byBoxId: string; readonly backend?: string; readonly guestRef?: string }>(key);
+    if (!mark) return null;
+    if (await this.find(mark.byBoxId)) return mark;
+    if (mark.backend && mark.guestRef) {
+      const backend = this.#deps.backends.get(mark.backend);
+      if (backend) {
+        const power = await backend
+          .power({ ref: mark.guestRef, host: null, address: null, size: null, data: { box: mark.byBoxId } })
+          .catch(() => "unknown");
+        if (power !== null) return mark;
+      }
+    }
+    await this.#deps.kv.delete(key).catch(() => undefined);
+    return null;
+  }
+
+  async #retryKeptHomeCleanup(box: BoxRecord): Promise<void> {
+    const current = await this.#read(box.threadId, box.id);
+    if (!current || current.state !== "failed" || !current.keptHomeRef || !current.guest) return;
+    const backend = this.#deps.backends.get(current.backend);
+    if (!backend) return;
+    const guest = current.guest;
+    try {
+      await backend.release(guest, { ...QUIET, home: "keep", failedKeptHome: true });
+    } catch (error) {
+      this.#deps.log?.(`Could not delete leftover guest ${guest.ref} of failed attach ${current.name} yet: ${describeError(error, "Deleting it")} bb-box tries again at its next sweep.`);
+      return;
+    }
+    await this.update(current, (latest) => (latest.guest?.ref === guest.ref ? { guest: null } : {}));
+  }
+
   /** Every release starts here, and logs why: who asked, or what bb-box needed. */
   async #release(box: BoxRecord, why: string, who: Actor = byBbBox(why), check: GuestCheck = RELEASE_GUEST, deleteHome = false): Promise<BoxRecord | null> {
     const keepForCollect = check.is === "collect" && ownedByThread(box.threadId);
-    const wantedOf = (record: BoxRecord) => homeAtRelease({ ...record, deleteHome, ...(keepForCollect ? { keepHome: true } : {}) });
+    const effectiveDeleteOf = (record: BoxRecord) => deleteHome && !(record.keptHomeRef && (record.state === "failed" || record.readyAt === null));
+    const wantedOf = (record: BoxRecord) => homeAtRelease({ ...record, deleteHome: effectiveDeleteOf(record), ...(keepForCollect ? { keepHome: true } : {}) });
     const marked = await this.#locked(box.threadId, async () => {
       const current = await this.#read(box.threadId, box.id);
       if (!current) return null;
+      if (current.state === "gone" && (await this.#homeHandedOver(current))) return null;
       const wanted = wantedOf(current);
       const active = this.#releasingHome.get(box.id);
       if (active && active !== wanted) {
@@ -3958,7 +4276,7 @@ export class Boxes {
         ...current,
         state: "releasing",
         releaseRequestedAt: current.releaseRequestedAt ?? this.#now(),
-        deleteHome,
+        deleteHome: effectiveDeleteOf(current),
         ...(keepForCollect ? { keepHome: true } : {}),
       };
       const written = await this.#write(changed.state === current.state ? changed : { ...changed, ...diedAtOn(changed, this.#now()) });
@@ -4052,9 +4370,26 @@ export class Boxes {
     const chosen = await this.#locked(box.threadId, async () => {
       const current = await this.#read(box.threadId, box.id);
       if (!current) return null;
-      const home = homeAtRelease(current);
+      let handedOver = await this.#homeHandedOver(current);
+      let home: "keep" | "delete" = handedOver ? "keep" : homeAtRelease(current);
+      const deletingKey = home === "delete" ? keptHomeDeletingKey(current.keptHomeRef ?? current.id) : null;
+      if (deletingKey) {
+        await this.#deps.kv.set(deletingKey, {
+          byBoxId: current.id,
+          at: this.#now(),
+          backend: current.backend,
+          ...(current.guest ? { guestRef: current.guest.ref } : {}),
+        });
+        if (await this.#homeHandedOver(current)) {
+          await this.#clearDeletingMark(current);
+          handedOver = true;
+          home = "keep";
+        }
+      } else {
+        await this.#clearDeletingMark(current);
+      }
       this.#releasingHome.set(box.id, home);
-      return { box: current, home };
+      return { box: current, home, handedOver };
     });
     if (!chosen) return null;
     try {
@@ -4068,10 +4403,22 @@ export class Boxes {
         },
         scope: "whole-box",
         home: chosen.home,
+        ...((chosen.box.keptHomeRef && chosen.box.readyAt === null) || chosen.handedOver ? { failedKeptHome: true } : {}),
+        ...(chosen.handedOver ? { handedOver: true } : {}),
+        canDeleteHome: async () => !(await this.#homeHandedOver(chosen.box)),
+      };
+      const checkHomeLeft = async (): Promise<string | null> => {
+        if (chosen.home !== "delete" || chosen.box.deleteHome !== true || !backend?.homeVolumeNow) return null;
+        const after = await readHomeVolumeNow(chosen.box, backend);
+        if (after.is !== "volume") return null;
+        const why = await homeNotDeletedWords(chosen.box.name, after.name, backend);
+        this.#deps.log?.(why);
+        return why;
       };
       if (gone) {
         this.#deps.log?.(`${describeBox(chosen.box)}: ${gone.log}`);
         if (chosen.box.guest && backend?.releaseStorage) {
+          if (!(await this.#read(chosen.box.threadId, chosen.box.id))) return null;
           try {
             await backend.releaseStorage(chosen.box.guest, hooks);
           } catch (error) {
@@ -4081,7 +4428,8 @@ export class Boxes {
             return this.update(chosen.box, () => ({ error: `${sentence(words)} ${PRODUCT} tries again in a few minutes.` }));
           }
         }
-        this.#event(chosen.box, "released", who, { backend: chosen.box.backendLabel, words: gone.words });
+        const homeLeft = await checkHomeLeft();
+        this.#event(chosen.box, "released", who, { backend: chosen.box.backendLabel, words: homeLeft ?? gone.words });
         await this.#forget(chosen.box, gone.how);
         return null;
       }
@@ -4091,6 +4439,7 @@ export class Boxes {
           failed(off.error, null);
           return this.update(chosen.box, () => off);
         }
+        if (!(await this.#read(chosen.box.threadId, chosen.box.id))) return null;
         try {
           const { guest } = await this.#stamped(chosen.box);
           if (chosen.box.fork) await backend.disarmFork?.(guest!).catch((error) => this.#deps.logError(`disarm guest ${guest!.ref} of fork ${chosen.box.name} before deleting it`, error));
@@ -4105,7 +4454,8 @@ export class Boxes {
           }));
         }
       }
-      this.#event(chosen.box, "released", who, { backend: chosen.box.backendLabel });
+      const homeLeft = await checkHomeLeft();
+      this.#event(chosen.box, "released", who, { backend: chosen.box.backendLabel, ...(homeLeft ? { words: homeLeft } : {}) });
       await this.#forget(chosen.box);
       return null;
     } finally {
@@ -4376,7 +4726,8 @@ export class Boxes {
     let done: Rebuilt | undefined;
     let checked: CheckedRebuild;
     let recorded = false;
-    await backend.checkRebuild?.(current.guest!, request, signal).catch((error) => {
+    await backend.checkRebuild?.(current.guest!, request, signal).catch(async (error) => {
+      if (error instanceof RebuildRefusal && error.homeGone) await this.#recordHomeGone(current);
       throw error instanceof RebuildRefusal ? new BoxError(error.code, error.message, error.agentMessage) : error;
     });
     signal.throwIfAborted();
@@ -4440,6 +4791,10 @@ export class Boxes {
     const after = await this.#keepRebuild(current, backend, checked, who);
     if (after.state === "releasing") throw new BoxError("released", `Box ${box.name} was released.`);
     return { box: after, from: done.from, to: done.to, home: done.home, started: !wasRunning && current.identityMarkedAt != null };
+  }
+
+  async #recordHomeGone(box: BoxRecord): Promise<void> {
+    await this.update(box, (latest) => (latest.guest ? { guest: { ...latest.guest, homeVolume: null } } : {})).catch((error) => this.#deps.logError("record that a box's home is gone", error));
   }
 
   async #recordRebuild(box: BoxRecord, rebuilding: RebuildCheck | CheckedRebuild, state: "ready" | "stopped" | "starting" = "starting"): Promise<BoxRecord> {
@@ -6016,6 +6371,10 @@ export class Boxes {
           await this.#chain(box.id, () => this.#retryForkCleanup(box));
           continue;
         }
+        if (box.state === "failed" && box.keptHomeRef && box.guest) {
+          await this.#chain(box.id, () => this.#retryKeptHomeCleanup(box));
+          continue;
+        }
         if (isAcquiring(box) && box.readyAt === null) {
           resumed++;
           this.#startAcquire(box);
@@ -6075,9 +6434,22 @@ export class Boxes {
           }
           const owned = records.find((box) => box.id === owner.boxId);
           if (owned) {
-            // Its box has another guest now, or none, as after an acquire that tried again or failed.
             if (isAcquiring(owned) || this.#work.has(owned.id)) continue;
-            if (await this.#releaseLeftover(backend, guest, `its box ${owned.name} ${owned.guest ? `has guest ${owned.guest.ref} now` : "holds no guest"}`, signal, false, owned.guest ? "keep" : homeAtRelease(owned))) leftovers++;
+            const failedKeptHome = Boolean(owned.keptHomeRef) && (owned.state === "failed" || owned.readyAt === null);
+            if (await this.#releaseLeftover(
+              backend,
+              guest,
+              `its box ${owned.name} ${owned.guest ? `has guest ${owned.guest.ref} now` : "holds no guest"}`,
+              signal,
+              false,
+              owned.guest ? "keep" : homeAtRelease(owned),
+              failedKeptHome ? { failedKeptHome: true } : undefined,
+            )) leftovers++;
+            else guarded++;
+            continue;
+          }
+          if (guest.data?.homeClaim === "true" || guest.data?.neverStarted === "true") {
+            if (await this.#releaseLeftover(backend, guest, "an interrupted acquire left an unstarted container behind", signal, false, "keep", { failedKeptHome: true })) leftovers++;
             else guarded++;
             continue;
           }
@@ -6278,7 +6650,15 @@ export class Boxes {
     });
   }
 
-  async #releaseLeftover(backend: Backend, guest: HeldGuest, reason: string, signal?: AbortSignal, ended = false, home: "keep" | "delete" = guest.owner ? "keep" : "delete"): Promise<boolean> {
+  async #releaseLeftover(
+    backend: Backend,
+    guest: HeldGuest,
+    reason: string,
+    signal?: AbortSignal,
+    ended = false,
+    home: "keep" | "delete" = guest.owner ? "keep" : "delete",
+    extra?: Pick<ReleaseHooks, "failedKeptHome">,
+  ): Promise<boolean> {
     const named = `guest ${guest.ref}${guest.owner ? ` of box ${guest.owner.boxId}` : ""}`;
     const copying = ended ? ((await this.#deps.holdKeptOn?.(backend.id, guest.ref, guest.owner?.boxId ?? null)) ?? null) : null;
     const keep = copying ?? this.#deps.keepsGuest?.(backend.id, guest.ref, ended) ?? null;
@@ -6287,7 +6667,7 @@ export class Boxes {
       return false;
     }
     this.#deps.log?.(`Releasing ${named}, which no box records: ${reason}.`);
-    await backend.release(guest, { ...QUIET, home }, signal);
+    await backend.release(guest, { ...QUIET, home, ...extra }, signal);
     this.#deps.leftoverReleased?.(backend.id, guest.ref, guest.owner?.boxId ?? null, reason);
     return true;
   }
@@ -6343,6 +6723,8 @@ export class Boxes {
         enrol: machine ? { state: "enrolled", hostId: machine, error: null } : { state: "off", hostId: null, error: null },
         restoredAt: machine ? null : this.#now(),
         usersMachine: !yours && owner.usersMachine,
+        ...(typeof guest.data?.keptHomeRef === "string" && guest.data.keptHomeRef ? { keptHomeRef: guest.data.keptHomeRef } : {}),
+        ...(typeof guest.homeVolume === "string" && guest.homeVolume ? { keptHomeVolume: guest.homeVolume } : {}),
       };
       await this.#deps.kv.set(indexKey(box.id), box.threadId);
       return this.#write(box);

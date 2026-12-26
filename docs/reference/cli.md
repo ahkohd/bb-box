@@ -14,7 +14,7 @@
 | [`bb box run`](#bb-box-run) | Run a shell command in a thread's box, or with `--machine` in one of your machines, as its user, and print its output. It exits with the command's exit code. For a long command, use box_run, which keeps it as a job. |
 | [`bb box resize`](#bb-box-resize) | Resize a thread's box: its cores, memory, disk or GPU, where its backend can, live or with `--restart`. Parts left out stay as they are, and the disk only grows. |
 | [`bb box machines`](#bb-box-machines) | List your machines: boxes you own, kept as BB machines, which no thread ending releases. |
-| [`bb box machines add`](#bb-box-machines-add) | Add a machine of your own: a box of the kind, kept as a BB machine under the name until you remove it. |
+| [`bb box machines add`](#bb-box-machines-add) | Add a machine of your own: a box of the kind, kept as a BB machine under the name until you remove it. With `--home`, attaches a kept home volume to the new machine. |
 | [`bb box machines resize`](#bb-box-machines-resize) | Resize one of your machines: its cores, memory, disk or GPU, where its backend can, live or with `--restart`. Parts left out stay as they are, and the disk only grows. |
 | [`bb box machines rebuild`](#bb-box-machines-rebuild) | Make one of your machines again from its kind's current image, keeping its home volume, Docker data and BB machine. What it holds outside those is lost. It is refused, whatever the settings, for a machine that keeps its home in its container, as the rebuild would delete it. It stops the machine, makes its container again and starts it, and never asks anything. |
 | [`bb box machines remove`](#bb-box-machines-remove) | Remove one of your machines: its box is released and its disk deleted. Its home volume is kept unless `--delete-home`. A machine a thread is working on is refused unless `--force`. Snapshots you kept are copied first, so they outlive it, unless `--delete-kept`. |
@@ -230,11 +230,11 @@ Options:
 
 ## bb box machines add
 
-Add a machine of your own: a box of the kind, kept as a BB machine under the name until you remove it.
+Add a machine of your own: a box of the kind, kept as a BB machine under the name until you remove it. With `--home`, attaches a kept home volume to the new machine.
 
 ```text
 Usage:
-  bb box machines add <kind> [--json] [--size <small|medium|large>] [--cores <1-1024>] [--memory-gib <1-65536>] [--disk-gib <1-65536>] [--on <value>] [--name <value>] [--no-wait]
+  bb box machines add <kind> [--json] [--size <small|medium|large>] [--cores <1-1024>] [--memory-gib <1-65536>] [--disk-gib <1-65536>] [--on <value>] [--name <value>] [--home <value>] [--force] [--no-wait]
 
 Arguments:
   <kind>  The kind of box, from bb box kinds. It must be able to become a BB machine. (required)
@@ -247,6 +247,8 @@ Options:
   --disk-gib <1-65536>         Root disk in GiB, for a custom size. Presets keep the kind's own disk.
   --on <value>                 The provider to use, from bb box kinds, such as "Docker on devpc", or several with commas between (pve1,devpc) for the first with room among them: only they are tried. Without it, the first with room among providers not set to only when named: those kept for the thread's project first, then the shared ones. One kept for other projects is refused.
   --name <value>               Its name, which is also its BB machine's: a lower-case letter first, then letters, digits and "-". BB Box picks one when left out.
+  --home <value>               Old box ID whose kept home volume this new machine mounts.
+  --force                      With --home, remove a gone record held by a thread that has not ended.
   --no-wait                    Return once the box is recorded.
   --help, -h                   Show this help and exit
 ```

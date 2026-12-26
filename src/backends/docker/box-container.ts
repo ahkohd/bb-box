@@ -46,7 +46,11 @@ export interface BoxContainerSettings {
   readonly name: string;
   readonly image: string;
   readonly dockerVolume: string | null;
+  readonly dockerVolumeOf?: string | null;
   readonly homeVolume: string | null;
+  readonly homeBoxId?: string | null;
+  readonly homeVolumeNoCopy?: boolean;
+  readonly claimProcessId?: string | null;
   readonly placement: {
     readonly gpu: string | null;
     readonly card: string | null;
@@ -90,6 +94,59 @@ export function isParkedName(name: string): boolean {
   return name.endsWith(PARKED_SUFFIX);
 }
 
+const HOME_CLAIM_PREFIX = "bbbox-home-claim-";
+
+export function homeClaimName(boxId: string): string {
+  return `${HOME_CLAIM_PREFIX}${boxId.replace(/[^A-Za-z0-9_.-]/g, "-")}`;
+}
+
+export function isHomeClaimName(name: string): boolean {
+  return name.startsWith(HOME_CLAIM_PREFIX);
+}
+
+export interface BoxVolumes {
+  readonly homeVolume: string | null;
+  readonly homeBoxId: string | null;
+  readonly dockerVolume: string | null;
+  readonly dockerVolumeOf: string | null;
+  readonly keptHomeRef: string | null;
+}
+
+export function boxVolumesOf(input: {
+  readonly ref?: string | null;
+  readonly boxId?: string | null;
+  readonly keptHomeRef?: string | null;
+  readonly labels?: Readonly<Record<string, string>>;
+  readonly data?: Readonly<Record<string, string | number | boolean>>;
+  readonly homeVolume?: string | null;
+}): BoxVolumes {
+  const labels = input.labels;
+  const data = input.data;
+  const ownBoxId =
+    input.boxId ??
+    labels?.[LABELS.box] ??
+    (typeof data?.box === "string" ? data.box : null);
+  const keptHomeRef =
+    input.keptHomeRef ??
+    (labels?.[LABELS.homeBox] || null) ??
+    (typeof data?.keptHomeRef === "string" && data.keptHomeRef ? data.keptHomeRef : null);
+  const homeBoxId = keptHomeRef ?? ownBoxId ?? null;
+  const explicitHome =
+    (labels?.[LABELS.homeVolume] || null) ??
+    (typeof data?.homeVolume === "string" && data.homeVolume ? data.homeVolume : null);
+  const homeVolume = explicitHome ?? (homeBoxId ? homeVolumeName(homeBoxId) : null);
+  const defaultRef = input.ref ?? (ownBoxId ? containerName(ownBoxId) : null);
+  const explicitDocker =
+    (labels?.[LABELS.dockerVolume] || null) ??
+    (typeof data?.dockerVolume === "string" && data.dockerVolume ? data.dockerVolume : null);
+  const explicitDockerOf =
+    (labels?.[LABELS.dockerVolumeOf] || null) ??
+    (typeof data?.dockerVolumeOf === "string" && data.dockerVolumeOf ? data.dockerVolumeOf : null);
+  const dockerVolumeOf = explicitDockerOf ?? (keptHomeRef ? containerName(keptHomeRef) : defaultRef) ?? null;
+  const dockerVolume = explicitDocker ?? (dockerVolumeOf ? boxVolumeName(dockerVolumeOf) : null);
+  return { homeVolume, homeBoxId, dockerVolume, dockerVolumeOf, keptHomeRef };
+}
+
 export function homeVolumeName(boxId: string): string {
   return `${containerName(boxId)}-home`;
 }
@@ -99,7 +156,7 @@ export function homeVolumeCreateArgs(volume: string, boxId: string, installId: s
 }
 
 export function homeVolumesArgs(installId: string): readonly string[] {
-  return ["volume", "ls", "--filter", "dangling=true", "--filter", `label=${LABELS.install}=${installId}`, "--filter", `label=${HOME_LABEL}=true`, "--format", "{{.Name}}"];
+  return ["volume", "ls", "--filter", "dangling=true", "--filter", `label=${LABELS.install}=${installId}`, "--filter", `label=${HOME_LABEL}=true`, "--format", `{{.Name}}\t{{.Label "${LABELS.box}"}}`];
 }
 
 export function labelledHomeVolumesArgs(installId: string): readonly string[] {
@@ -116,8 +173,14 @@ export function boxVolumeName(containerName: string): string {
   return `${containerName}-docker`;
 }
 
-export function dockerVolumeCreateArgs(volume: string, containerName: string, installId: string): readonly string[] {
-  return ["volume", "create", "--label", `${VOLUME_OF}=${containerName}`, "--label", `${LABELS.install}=${installId}`, volume];
+export function dockerVolumeCreateArgs(volume: string, containerName: string, installId: string, homeBoxId?: string | null): readonly string[] {
+  return [
+    "volume", "create",
+    "--label", `${VOLUME_OF}=${containerName}`,
+    "--label", `${LABELS.install}=${installId}`,
+    ...(homeBoxId ? ["--label", `${LABELS.homeBox}=${homeBoxId}`] : []),
+    volume,
+  ];
 }
 
 export function dockerVolumesOfArgs(containerName: string, installId: string): readonly string[] {
@@ -153,6 +216,21 @@ export function labelsOf(settings?: BoxContainerSettings): Record<string, string
       [REBUILD_ATTEMPT_LABEL]: settings.rebuild.attempt,
       [REBUILD_FROM_LABEL]: settings.rebuild.original ?? "",
     } : {}),
+    ...(!settings || (settings.homeVolume && box && settings.homeVolume !== homeVolumeName(box.boxId))
+      ? { [LABELS.homeVolume]: settings?.homeVolume ?? "" }
+      : {}),
+    ...(!settings || (settings.homeBoxId && box && settings.homeBoxId !== box.boxId)
+      ? { [LABELS.homeBox]: settings?.homeBoxId ?? "" }
+      : {}),
+    ...(!settings || (settings.dockerVolume && box && settings.dockerVolume !== boxVolumeName(containerName(box.boxId)))
+      ? { [LABELS.dockerVolume]: settings?.dockerVolume ?? "" }
+      : {}),
+    ...(!settings || (settings.dockerVolumeOf && box && settings.dockerVolumeOf !== containerName(box.boxId))
+      ? { [LABELS.dockerVolumeOf]: settings?.dockerVolumeOf ?? "" }
+      : {}),
+    ...(!settings || settings.claimProcessId
+      ? { [LABELS.homeClaimProcess]: settings?.claimProcessId ?? "" }
+      : {}),
     [LABELS.sandboxAppArmor]: settings?.codexSandbox?.apparmor ?? "",
   };
 }
@@ -167,7 +245,11 @@ function dockerArgs(settings: BoxContainerSettings): readonly string[] {
   return [
     ...(settings.privileged ? ["--privileged", ...given("BBBOX_DOCKERD", "1")] : []),
     ...(settings.dockerVolume ? ["--volume", `${settings.dockerVolume}:${DOCKER_DATA}`] : []),
-    ...(settings.homeVolume ? ["--volume", `${settings.homeVolume}:${HOME_FOLDER}`] : []),
+    ...(settings.homeVolume
+      ? settings.homeVolumeNoCopy
+        ? ["--mount", `type=volume,source=${settings.homeVolume},target=${HOME_FOLDER},volume-nocopy`]
+        : ["--volume", `${settings.homeVolume}:${HOME_FOLDER}`]
+      : []),
   ];
 }
 
