@@ -744,7 +744,7 @@ function container(command, rest) {
       const format = at === -1 ? null : rest[at + 1];
       const refs = rest.filter((ref, index) => !ref.startsWith("-") && (at === -1 || index !== at + 1));
       const found = refs.map((ref) => [ref, find(ref)]);
-      const entries = found.filter(([, entry]) => entry).map(([, entry]) => ({ ...entry, SizeRw: host.snapshotLayerBytes ?? 4096, Mounts: host.snapshotMounts ?? (entry.HostConfig.Mounts ?? []).map((mount) => ({ Type: mount.Type, Name: mount.Name, Destination: mount.Target, RW: !mount.ReadOnly })) }));
+      const entries = found.filter(([, entry]) => entry).map(([, entry]) => ({ RestartCount: 0, ...entry, SizeRw: host.snapshotLayerBytes ?? 4096, Mounts: host.snapshotMounts ?? (entry.HostConfig.Mounts ?? []).map((mount) => ({ Type: mount.Type, Name: mount.Name, Destination: mount.Target, RW: !mount.ReadOnly })) }));
       const failedInspect = join(root, "image-inspect-failed");
       if (host.failContainerInspectOnceOnImage && entries.some((entry) => entry.Image === host.failContainerInspectOnceOnImage) && !existsSync(failedInspect)) {
         writeFileSync(failedInspect, "");

@@ -4698,13 +4698,28 @@ export class DockerBackend implements Backend {
     if (signal?.aborted) throw signal.reason;
     const execError = result.exitCode !== 3 ? this.#cli.error("docker exec", result) : null;
     if (execError?.unreachable) throw execError;
-    const [found] = await this.#cli.inspect([ref], signal).catch((error) => {
+    let [found] = await this.#cli.inspect([ref], signal).catch((error) => {
       if (error instanceof DockerError && error.unreachable) throw error;
       return [];
     });
+    const endedOnStart = (container: ContainerInfo | undefined): boolean =>
+      !!container && (container.status === "exited" || container.status === "dead" || (container.status === "restarting" && container.exitCode !== null));
+    if (result.exitCode !== 3 && found && !endedOnStart(found) && (found.restartCount ?? 0) > 0) {
+      const inspectUntil = this.#now() + 3_000;
+      while (!endedOnStart(found) && this.#now() < inspectUntil) {
+        await pause(150, undefined, { signal }).catch(() => undefined);
+        if (signal?.aborted) throw signal.reason;
+        const [again] = await this.#cli.inspect([ref], signal).catch((error) => {
+          if (error instanceof DockerError && error.unreachable) throw error;
+          return [];
+        });
+        if (!again) break;
+        found = again;
+      }
+    }
     const logs = await this.#logs(ref, signal);
     const output = logs ? ` Its last output: ${logs}` : "";
-    if (found && (found.status === "exited" || found.status === "dead")) {
+    if (found && endedOnStart(found)) {
       throw new GuestStartExitedError(`The container ${ref} stopped as it started (${found.status}, exit code ${found.exitCode ?? "unknown"}).${output}`, found.exitCode);
     }
     if (found && found.status !== "running") {

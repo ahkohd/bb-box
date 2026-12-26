@@ -330,6 +330,14 @@ export function waitWords(ms: number): string {
   return seconds < 60 ? `${seconds} s` : minutes < 120 ? `${minutes} min` : `${Math.round(minutes / 60)} h`;
 }
 
+function utcMinute(at: number): string {
+  return new Date(at).toISOString().slice(0, 16).replace("T", " ");
+}
+
+export function silentSinceWords(since: number): string {
+  return `${PRODUCT} has had no answer from BB since ${utcMinute(since)} UTC and asks on`;
+}
+
 export function joiningWords(tries: Pick<JoinTries, "failed" | "next" | "words">, now: number): string {
   const step =
     tries.next === null
@@ -342,9 +350,21 @@ export function joiningWords(tries: Pick<JoinTries, "failed" | "next" | "words">
 
 export function joinChecks(boxes: readonly BoxRecord[], now: number): DoctorCheck[] {
   return boxes.flatMap((box): DoctorCheck[] => {
-    const tries = box.joinTries;
-    if (box.state !== "ready" || !tries || (box.enrol.state !== "enrolling" && box.enrol.state !== "failed")) return [];
+    if (box.state !== "ready") return [];
     const name = `${box.name} joining BB`;
+    if (box.enrol.state === "enrolling" && box.enrol.bbSilentSince) {
+      return [
+        {
+          id: `join.${box.name}`,
+          name,
+          status: "warn",
+          detail: `Box ${box.name} on ${box.backendLabel}: ${silentSinceWords(box.enrol.bbSilentSince)}.`,
+          fix: "Check BB's server and its logs. BB Box keeps the machine and asks on.",
+        },
+      ];
+    }
+    const tries = box.joinTries;
+    if (!tries || (box.enrol.state !== "enrolling" && box.enrol.state !== "failed")) return [];
     if (box.enrol.state === "enrolling") {
       return [{ id: `join.${box.name}`, name, status: "warn", detail: `Box ${box.name} on ${box.backendLabel} is ${joiningWords(tries, now)}.`, fix: `${PRODUCT} tries again by itself. Join BB again on the box's page, or bb box enrol, tries at once.` }];
     }

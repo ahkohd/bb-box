@@ -2,8 +2,9 @@ import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DockerBackend } from "../src/backends/docker/backend.ts";
-import { DockerCli, DockerError, type DockerResult } from "../src/backends/docker/cli.ts";
+import { DockerCli, DockerError, parseContainers, type DockerResult } from "../src/backends/docker/cli.ts";
 import { GuestStartExitedError, isBackendUnreachable, type AcquireHooks, type BoxIdentity, type Guest, type ImageBuild, type MachineSize } from "../src/backends/types.ts";
+import { classifySpareStartFault } from "../src/core/spare-backoff.ts";
 import { dockerConfig, fakeDockerHost } from "./fake-docker.ts";
 import { testContext } from "./helpers.ts";
 
@@ -205,7 +206,7 @@ test("Docker #ready preserves unreachable from exec and inspect, and throws Gues
     (error: unknown) => error instanceof DockerError && error.unreachable && isBackendUnreachable(error),
   );
 
-  for (const [idx, status] of (["paused", "created", "restarting", "removing"] as const).entries()) {
+  for (const [idx, status] of (["paused", "created", "removing"] as const).entries()) {
     class NonExitedCli extends DockerCli {
       override async run(args: readonly string[], options?: Parameters<DockerCli["run"]>[1]): Promise<DockerResult> {
         if (args[0] === "exec" && (args.at(-1) ?? "").includes("bb-box-ready")) {
@@ -228,6 +229,109 @@ test("Docker #ready preserves unreachable from exec and inspect, and throws Gues
       `${status} must not throw GuestStartExitedError`,
     );
   }
+
+  class RestartingWithCodeCli extends DockerCli {
+    override async run(args: readonly string[], options?: Parameters<DockerCli["run"]>[1]): Promise<DockerResult> {
+      if (args[0] === "exec" && (args.at(-1) ?? "").includes("bb-box-ready")) {
+        return { exitCode: 1, stdout: "", stdoutTruncated: false, stderr: "container is restarting", timedOut: false };
+      }
+      return super.run(args, options);
+    }
+    override async inspect(refs: readonly string[], signal?: AbortSignal) {
+      const found = await super.inspect(refs, signal);
+      return found.map((c) => ({ ...c, status: "restarting", exitCode: 8, restartCount: 1 }));
+    }
+  }
+  const restartingBackend = new DockerBackend(dockerConfig(), testContext(), {
+    cliReachingAHostAnotherBackendMade: new RestartingWithCodeCli(null, fake.binary),
+    readyTimeoutMs: 2_000,
+  });
+  await assert.rejects(
+    restartingBackend.acquire(identity(15), null, QUIET_HOOKS, AbortSignal.timeout(30_000)),
+    (error: unknown) => error instanceof GuestStartExitedError && error.exitCode === 8 && classifySpareStartFault(error) === "build",
+  );
+
+  class RestartingNoCodeCli extends DockerCli {
+    override async run(args: readonly string[], options?: Parameters<DockerCli["run"]>[1]): Promise<DockerResult> {
+      if (args[0] === "exec" && (args.at(-1) ?? "").includes("bb-box-ready")) {
+        return { exitCode: 1, stdout: "", stdoutTruncated: false, stderr: "container is restarting", timedOut: false };
+      }
+      return super.run(args, options);
+    }
+    override async inspect(refs: readonly string[], signal?: AbortSignal) {
+      const found = await super.inspect(refs, signal);
+      return found.map((c) => ({ ...c, status: "restarting", exitCode: null, restartCount: 0 }));
+    }
+  }
+  const restartingNoCodeBackend = new DockerBackend(dockerConfig(), testContext(), {
+    cliReachingAHostAnotherBackendMade: new RestartingNoCodeCli(null, fake.binary),
+    readyTimeoutMs: 2_000,
+  });
+  await assert.rejects(
+    restartingNoCodeBackend.acquire(identity(16), null, QUIET_HOOKS, AbortSignal.timeout(30_000)),
+    (error: unknown) => error instanceof Error && !(error instanceof GuestStartExitedError),
+  );
+
+  let inspectCalls = 0;
+  let nowMs = 1_000_000;
+  class RestartRaceCli extends DockerCli {
+    override async run(args: readonly string[], options?: Parameters<DockerCli["run"]>[1]): Promise<DockerResult> {
+      if (args[0] === "exec" && (args.at(-1) ?? "").includes("bb-box-ready")) {
+        return { exitCode: 1, stdout: "", stdoutTruncated: false, stderr: "unable to upgrade to tcp, received 409", timedOut: false };
+      }
+      return super.run(args, options);
+    }
+    override async inspect(refs: readonly string[], signal?: AbortSignal) {
+      const found = await super.inspect(refs, signal);
+      if (!refs.some((ref) => ref.includes("bxready0000017"))) return found;
+      inspectCalls++;
+      nowMs += 200;
+      if (inspectCalls < 3) return found.map((c) => ({ ...c, status: "running", exitCode: 0, restartCount: 1 }));
+      return found.map((c) => ({ ...c, status: "restarting", exitCode: 8, restartCount: 2 }));
+    }
+  }
+  const raceBackend = new DockerBackend(dockerConfig(), testContext(), {
+    cliReachingAHostAnotherBackendMade: new RestartRaceCli(null, fake.binary),
+    readyTimeoutMs: 2_000,
+    now: () => nowMs,
+  });
+  await assert.rejects(
+    raceBackend.acquire(identity(17), null, QUIET_HOOKS, AbortSignal.timeout(30_000)),
+    (error: unknown) => error instanceof GuestStartExitedError && error.exitCode === 8 && classifySpareStartFault(error) === "build",
+  );
+  assert.equal(inspectCalls, 3);
+
+  let stuckNow = 2_000_000;
+  class RestartNeverShowsCodeCli extends DockerCli {
+    override async run(args: readonly string[], options?: Parameters<DockerCli["run"]>[1]): Promise<DockerResult> {
+      if (args[0] === "exec" && (args.at(-1) ?? "").includes("bb-box-ready")) {
+        return { exitCode: 1, stdout: "", stdoutTruncated: false, stderr: "unable to upgrade to tcp, received 409", timedOut: false };
+      }
+      return super.run(args, options);
+    }
+    override async inspect(refs: readonly string[], signal?: AbortSignal) {
+      const found = await super.inspect(refs, signal);
+      if (refs.some((ref) => ref.includes("bxready0000018"))) {
+        stuckNow += 1_100;
+        return found.map((c) => ({ ...c, status: "running", exitCode: 0, restartCount: 2 }));
+      }
+      return found;
+    }
+  }
+  const stuckBackend = new DockerBackend(dockerConfig(), testContext(), {
+    cliReachingAHostAnotherBackendMade: new RestartNeverShowsCodeCli(null, fake.binary),
+    readyTimeoutMs: 2_000,
+    now: () => stuckNow,
+  });
+  await assert.rejects(
+    stuckBackend.acquire(identity(18), null, QUIET_HOOKS, AbortSignal.timeout(30_000)),
+    (error: unknown) => error instanceof Error && !(error instanceof GuestStartExitedError) && classifySpareStartFault(error) === "unknown",
+  );
+
+  const parsed = parseContainers(JSON.stringify([{ Id: "c1", Name: "/bbbox-1", RestartCount: 3, State: { Status: "restarting", ExitCode: 8 }, Config: { Labels: {} }, HostConfig: {}, NetworkSettings: { Networks: {} } }]));
+  assert.equal(parsed[0]?.restartCount, 3);
+  assert.equal(parsed[0]?.status, "restarting");
+  assert.equal(parsed[0]?.exitCode, 8);
 
   class DeadCli extends DockerCli {
     override async run(args: readonly string[], options?: Parameters<DockerCli["run"]>[1]): Promise<DockerResult> {

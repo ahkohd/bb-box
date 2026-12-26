@@ -4,7 +4,7 @@ import type { BoxView } from "../plugin/views.ts";
 import type { Tone } from "./common.tsx";
 import { backendNotice, backendSilent, busyWords, failedNotice, notAnswering, reachNotice, releaseFailure, rowAgo, rowSpan, settingsNotice, startingSince, upSince } from "./box-words.ts";
 import { joinAdvice, joinWords } from "./first-run.tsx";
-import { joiningWords, tryWords } from "../core/join-tries.ts";
+import { joiningWords, silentSinceWords, tryWords } from "../core/join-tries.ts";
 import { holdsNoCardWhileStopped, HOLDS_NO_CARD } from "../plugin/gpu-page.ts";
 import { controlWord, displayWord } from "./status.ts";
 import { PRODUCT } from "./product.ts";
@@ -102,6 +102,9 @@ function attention(box: BoxView, facts: RowFacts): RowItem[] {
 }
 
 function joiningItem(box: BoxView, now: number): RowItem {
+  if (box.enrol.bbSilentSince) {
+    return { text: "Waiting on BB", tone: "warn", reason: `${silentSinceWords(box.enrol.bbSilentSince)}.` };
+  }
   const tries = box.joinTries;
   if (!tries) return { text: "Joining BB…" };
   const text = `Joining BB, ${tryWords(tries.failed)}`;

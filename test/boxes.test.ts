@@ -2319,7 +2319,7 @@ test("an image's spare goes when its build changes or the image is not in use, a
   assert.equal(started.filter((from) => from === "broken").length, 1, "made once, not in a loop");
   const [check] = await world.boxes.imageSpareChecks();
   assert.deepEqual([check?.name, check?.status], ["Spare of rust for linux on fake", "warn"]);
-  assert.match(check!.detail, /^Spare .+ from build broken did not start at \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC: Acquiring the box failed: the build does not boot\. BB Box waits until \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC before trying another spare of that build \(1 failure in a row\)\. New boxes still start from the build meanwhile\.$/);
+  assert.match(check!.detail, /^Spare .+ from build broken did not start at \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC: Acquiring the box failed: the build does not boot\. BB Box waits until \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC before trying another spare of that build \(1 failure in a row\)\. A box asked for meanwhile still uses that build\.$/);
   assert.doesNotMatch(check!.fix ?? "", /bb box list --all/);
   build.ref = "rust-3";
   await world.boxes.keepSpares();

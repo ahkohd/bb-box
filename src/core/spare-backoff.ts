@@ -131,12 +131,16 @@ export function imageSpareDoctorCheck(
 ): DoctorCheck {
   const until = `${utcMinute(record.until)} UTC`;
   const lead = stageLine(record);
+  const meanwhile =
+    record.stage === "start"
+      ? "A box asked for meanwhile still uses that build."
+      : "New boxes still start from the build meanwhile.";
   if (record.fault === "build") {
     return {
       id: `spares.image.${slot.name}.${slot.backend}.${slot.kind}`,
       name: `Spare of ${slot.name} for ${slot.kind} on ${slot.backend}`,
       status: "warn",
-      detail: `${lead} The build appears at fault, so ${PRODUCT} keeps no spare of that build until ${until}. New boxes still start from the build meanwhile.`,
+      detail: `${lead} The build appears at fault, so ${PRODUCT} keeps no spare of that build until ${until}. ${meanwhile}`,
       fix: "Fix the image's script and rebuild it; a new build is tried at once.",
     };
   }
@@ -145,7 +149,7 @@ export function imageSpareDoctorCheck(
     id: `spares.image.${slot.name}.${slot.backend}.${slot.kind}`,
     name: `Spare of ${slot.name} for ${slot.kind} on ${slot.backend}`,
     status: "warn",
-    detail: `${lead} ${PRODUCT} waits until ${until} before trying another spare of that build (${streak}). New boxes still start from the build meanwhile.`,
+    detail: `${lead} ${PRODUCT} waits until ${until} before trying another spare of that build (${streak}). ${meanwhile}`,
     fix: `A new spare is tried after ${until}, or at once for a new build.`,
   };
 }

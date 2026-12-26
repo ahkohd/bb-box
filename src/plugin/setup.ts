@@ -15,7 +15,7 @@ import { Backends, DRIVERS, driverKinds, offerChecks, overlapChecks } from "../b
 import { currentKindId, KIND_INFO } from "../backends/kinds.ts";
 import type { BackendInSettings, WhatBackendsMake } from "./box-stats-store.ts";
 import { providerName } from "../core/provider-name.ts";
-import { errorCauseChain, joinChecks, joiningWords } from "../core/join-tries.ts";
+import { errorCauseChain, joinChecks, joiningWords, silentSinceWords } from "../core/join-tries.ts";
 import type { BackendDriver, DoctorReport, GpuMarking, GuestOs, MachineAccess, PluginRpcAccess } from "../backends/types.ts";
 import { boxResizing, recordedGpu } from "../core/gpu.ts";
 import { warmChecks } from "../backends/warm.ts";
@@ -2202,10 +2202,12 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       box = await boxes.enrolled(box, signal);
       if (box.enrol.state !== "enrolled" || !box.enrol.hostId) {
         const why =
-          box.enrol.state === "enrolling" && box.joinTries
-            ? `it is ${joiningWords(box.joinTries, Date.now())}`
-            : box.enrol.state === "enrolling"
-            ? stillEnrollingWords(box.capabilities.os)
+          box.enrol.state === "enrolling" && box.enrol.bbSilentSince
+            ? silentSinceWords(box.enrol.bbSilentSince)
+            : box.enrol.state === "enrolling" && box.joinTries
+              ? `it is ${joiningWords(box.joinTries, Date.now())}`
+              : box.enrol.state === "enrolling"
+              ? stillEnrollingWords(box.capabilities.os)
             : box.enrol.state === "failed"
               ? `its enrolment as a BB machine failed: ${box.enrol.error ?? "no reason given"}`
               : box.capabilities.enrol && (await general()).enrol

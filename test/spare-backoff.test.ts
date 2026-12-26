@@ -201,6 +201,8 @@ test("container main process exit blocks for 24 h at once as build fault, while 
   const [buildCheck] = await buildWorld.boxes.imageSpareChecks();
   assert.match(buildCheck!.detail, /did not start/);
   assert.match(buildCheck!.detail, /The build appears at fault/);
+  assert.match(buildCheck!.detail, /A box asked for meanwhile still uses that build\./);
+  assert.doesNotMatch(buildCheck!.detail, /New boxes still start from the build meanwhile/);
   assert.ok(buildRecord?.boxName);
   assert.match(buildCheck!.detail, new RegExp(buildRecord.boxName));
   assert.doesNotMatch(buildCheck!.fix ?? "", /bb box list --all/);
@@ -230,6 +232,8 @@ test("container main process exit blocks for 24 h at once as build fault, while 
       const [check] = await unknownWorld.boxes.imageSpareChecks();
       assert.doesNotMatch(check!.detail, /build appears at fault/i);
       assert.match(check!.detail, /did not start/);
+      assert.match(check!.detail, /A box asked for meanwhile still uses that build\./);
+      assert.doesNotMatch(check!.detail, /New boxes still start from the build meanwhile/);
     }
     unknownWorld.advance(expected[i]!);
   }
@@ -264,6 +268,7 @@ test("join failures: network/server uses 4 h ladder, other join failure uses 24 
     if (i === 0) {
       const [check] = await netWorld.boxes.imageSpareChecks();
       assert.match(check!.detail, /started, then did not join BB/);
+      assert.match(check!.detail, /New boxes still start from the build meanwhile\./);
       assert.doesNotMatch(check!.detail, /did not start|failed to start|build appears at fault/i);
       assert.match(check!.detail, /ECONNRESET/);
       assert.doesNotMatch(check!.fix ?? "", /bb box list --all/);
@@ -302,6 +307,7 @@ test("ready spare that went or stopped uses after-ready stage and 4 h ladder; ha
   assert.equal(stoppedRecord!.until - stoppedRecord!.at, SPARE_BACKOFF_LADDER_MS[0]);
   const [check] = await world.boxes.imageSpareChecks();
   assert.match(check!.detail, /was ready, then stopped or went/);
+  assert.match(check!.detail, /New boxes still start from the build meanwhile\./);
   assert.match(check!.detail, /Host rebooted\./);
   assert.doesNotMatch(check!.detail, /did not start|build appears at fault/i);
 

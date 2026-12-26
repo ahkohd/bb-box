@@ -301,7 +301,7 @@ export interface BoxRecord {
   readonly timings: Readonly<Record<string, number>>;
   readonly waitingOn?: string | null;
   readonly agentWaitingOn?: string | null;
-  readonly enrol: { readonly state: EnrolState; readonly hostId: string | null; readonly error: string | null; readonly agentError?: string | null };
+  readonly enrol: { readonly state: EnrolState; readonly hostId: string | null; readonly error: string | null; readonly agentError?: string | null; readonly bbSilentSince?: number | null };
   readonly joinTries?: JoinTries | null;
   readonly identityReset?: IdentityResetFound | null;
   readonly removedMachineToCheck?: MachineToCheck | null;

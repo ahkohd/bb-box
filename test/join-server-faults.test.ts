@@ -24,6 +24,7 @@ import {
   serverRequestSentence,
 } from "../src/core/join-tries.ts";
 import { Enrolment, type HostApi, type HostState, type JoinAlarm } from "../src/plugin/enrol.ts";
+import { boxDetail } from "../src/plugin/views.ts";
 import { FAKE_WINDOWS_KIND, FakeBackend } from "./fake-backend.ts";
 import { MemoryStorage, tempDir } from "./helpers.ts";
 
@@ -424,7 +425,8 @@ test("#create retries failed server requests with the same key for both bb-box a
   assert.equal(planned.joinTries?.setup, false);
   assert.equal(planned.joinTries?.next, now + JOIN_WAITS_MS[0]!);
   assert.match(planned.joinTries?.words ?? "", /BB Box's own request to BB's server failed \(ECONNREFUSED: connect ECONNREFUSED 127\.0\.0\.1:39200\)\./);
-  assert.ok(logs.some((line) => line.includes("ECONNREFUSED")), logs.join("\n"));
+  const causeLogs = logs.filter((line) => line.includes("Cause:") && line.includes("ECONNREFUSED"));
+  assert.equal(causeLogs.length, 6, "logs the cause of each failed create once, including the last");
 });
 
 test("#follow keeps hostId through failed status polls, logs once per failure run, and joins once BB answers", async (t) => {
@@ -510,8 +512,17 @@ test("#follow times out stalled status requests, polls past the deadline, and jo
   const duringSilence = await boxes.find(box.id);
   assert.equal(duringSilence?.enrol.state, "enrolling");
   assert.equal(duringSilence?.enrol.hostId, `host-${box.id}`);
+  assert.equal(typeof duringSilence?.enrol.bbSilentSince, "number");
+  const statusDuringSilence = boxDetail(duringSilence!);
+  assert.match(statusDuringSilence, /BB machine: BB Box has had no answer from BB since .* UTC and asks on\./);
+  assert.doesNotMatch(statusDuringSilence, /being added, which takes a few seconds/);
+  const [silentDoctorCheck] = joinChecks([duringSilence!], now);
+  assert.equal(silentDoctorCheck?.status, "warn");
+  assert.match(silentDoctorCheck?.detail ?? "", /BB Box has had no answer from BB since .* UTC and asks on\./);
   assert.equal(logs.filter((line) => line.includes("polling on")).length, 1);
-  assert.equal(logs.filter((line) => line.includes("BB still does not answer")).length, 1);
+  const pastDeadlineLogs = logs.filter((line) => line.includes("BB still does not answer"));
+  assert.equal(pastDeadlineLogs.length, 1);
+  assert.doesNotMatch(pastDeadlineLogs[0]!, /\)\.\)\./, "no doubled punctuation in past-deadline log");
 
   stage = "creating";
   const enrolled = await waitFor(async () => {
@@ -519,6 +530,8 @@ test("#follow times out stalled status requests, polls past the deadline, and jo
     return current?.enrol.state === "enrolled" ? current : null;
   }, "enrolled after first non-connected post-silence answer");
   assert.equal(enrolled.enrol.hostId, `host-${box.id}`);
+  assert.equal(enrolled.enrol.bbSilentSince ?? null, null);
+  assert.deepEqual(joinChecks([enrolled], now), []);
 });
 
 test("long BB silence past the deadline keeps a spare alive across five upkeeps until BB answers and upkeep adopts it as the user's machine", async (t) => {
@@ -633,11 +646,75 @@ test("a user's machine removed by a person after a long BB silence is still rele
   const duringSilence = await boxes.find(box.id);
   assert.equal(duringSilence?.enrol.state, "enrolling");
   assert.equal(duringSilence?.enrol.hostId, `host-${box.id}`);
+  assert.equal(typeof duringSilence?.enrol.bbSilentSince, "number");
 
   phase = "removed";
   await enrolment.provider().remove!({ hostId: `host-${box.id}`, resource: { boxId: box.id } } as never);
   assert.equal(await boxes.find(box.id), null);
   assert.equal(releaseCalled, true);
+});
+
+test("#follow does not record bbSilentSince before 60 s of silence, records it past 60 s, and clears it on the next answer", async (t) => {
+  let now = Date.UTC(2026, 11, 26, 12, 0, 0);
+  let poll = 0;
+  let mode: "short-fail" | "long-fail" | "creating" | "connected" = "short-fail";
+  const hosts: HostApi = {
+    async experimental_create({ key }) {
+      return { id: `host-${key}`, status: "disconnected", lifecycle: { phase: "creating", message: null } };
+    },
+    async get({ hostId }) {
+      poll++;
+      if (mode === "short-fail") {
+        now += 15_000;
+        throw resetRstLikeBbSdk();
+      }
+      if (mode === "long-fail") {
+        now += 70_000;
+        throw resetRstLikeBbSdk();
+      }
+      if (mode === "creating") {
+        return { id: hostId, status: "disconnected", lifecycle: { phase: "creating", message: null } };
+      }
+      return { id: hostId, status: "connected", lifecycle: { phase: "active", message: null } };
+    },
+    async update() {},
+    async delete() {},
+    async experimental_getEnrollmentCommand() {
+      return null;
+    },
+    async experimental_reconnect({ hostId }) {
+      return { command: "true", hostId, expiresAt: now + 60_000 };
+    },
+  };
+  const { boxes, enrolment } = makeHarness({ hosts, now: () => now, timeoutMs: 5 * 60_000, pollMs: 2 });
+  t.after(() => {
+    enrolment.dispose();
+    boxes.dispose();
+  });
+
+  const box = await boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" });
+  await boxes.idle();
+  await waitFor(async () => (poll >= 2 ? true : null), "short silence polls");
+  const underMinute = await boxes.find(box.id);
+  assert.equal(underMinute?.enrol.bbSilentSince ?? null, null, "not recorded before 60 s of silence");
+
+  mode = "long-fail";
+  const overMinute = await waitFor(async () => {
+    const current = await boxes.find(box.id);
+    return current?.enrol.bbSilentSince ? current : null;
+  }, "bbSilentSince recorded past 60 s");
+  assert.equal(overMinute.enrol.bbSilentSince, Date.UTC(2026, 11, 26, 12, 0, 0));
+
+  mode = "creating";
+  const cleared = await waitFor(async () => {
+    const current = await boxes.find(box.id);
+    return current && !current.enrol.bbSilentSince ? current : null;
+  }, "bbSilentSince cleared at next answer while still creating");
+  assert.equal(cleared.enrol.state, "enrolling");
+  assert.equal(cleared.enrol.bbSilentSince, null);
+
+  mode = "connected";
+  await waitFor(async () => ((await boxes.find(box.id))?.enrol.state === "enrolled" ? true : null), "enrolled after silence cleared");
 });
 
 test("#follow preserves the not-found path instead of treating 404 as a server problem", async (t) => {

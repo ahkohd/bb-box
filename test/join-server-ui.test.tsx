@@ -1,7 +1,9 @@
 import "./check-test-machine.mjs";
 import { describe, expect, it } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import { Notices } from "../src/app/box-page.tsx";
 import { joinAdvice, joinWords } from "../src/app/first-run.tsx";
-import { rowLine, rowReasons } from "../src/app/row-line.ts";
+import { rowLine, rowReasons, rowWords } from "../src/app/row-line.ts";
 import { gaveUpWords, serverRequestSentence } from "../src/core/join-tries.ts";
 import type { BoxView } from "../src/plugin/views.ts";
 
@@ -76,5 +78,29 @@ describe("server join failures in row and box page copy", () => {
     const legacy = makeServerFailedView("Enrolling box calm-oak failed: fetch failed", null);
     expect(joinAdvice(legacy)).toBe(false);
     expect(joinWords(legacy.enrol.error, joinAdvice(legacy))).not.toMatch(/Machine access|box's network|DNS|tailnet/i);
+  });
+
+  it("shows long BB silence in the row and box page", () => {
+    const since = Date.UTC(2026, 11, 26, 12, 0, 0);
+    const silentView: BoxView = {
+      ...makeServerFailedView("", null),
+      enrol: { state: "enrolling", hostId: "host-1", error: null, bbSilentSince: since },
+      joinTries: null,
+    };
+    const line = rowLine(silentView, { now: since + 7 * 60_000 });
+    expect(rowWords(line)).toContain("Waiting on BB");
+    expect(rowReasons(line).join(" ")).toContain("BB Box has had no answer from BB since 2026-12-26 12:00 UTC and asks on.");
+
+    const html = renderToStaticMarkup(
+      <Notices
+        page={{ owner: "thread", box: silentView, threadId: "thr_1", events: [], snapshots: [], busy: null } as never}
+        box={silentView}
+        now={since + 7 * 60_000}
+        actions={{ busy: null, ask: () => {}, act: () => {}, remove: () => {} } as never}
+        announce={() => {}}
+      />,
+    );
+    expect(html).toContain("BB has not answered");
+    expect(html).toContain("BB Box has had no answer from BB since 2026-12-26 12:00 UTC and asks on.");
   });
 });

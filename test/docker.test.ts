@@ -295,6 +295,7 @@ test("reads the daemon's facts and its containers", () => {
     labels: { "bbbox.box": "bx1" },
     status: "running",
     exitCode: 0,
+    restartCount: 0,
     cores: 2.5,
     memoryMiB: 4096,
     cpus: [4, 5, 7],

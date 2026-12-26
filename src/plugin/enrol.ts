@@ -347,6 +347,7 @@ const VARIABLES_POLL_MS = 250;
 const PROVIDER_TRIES = 6;
 const LEFTOVER_REMOVAL_TRIES = 50;
 const STATUS_TIMEOUT_MS = 30_000;
+const SILENCE_NOTICE_MS = 60_000;
 
 /** BB's answer while it does not know bb-box's machine provider, as for some seconds while the plugin restarts. */
 function isUnknownProvider(error: unknown): boolean {
@@ -982,18 +983,19 @@ export class Enrolment {
         if (!isWindows && serverError) await this.#deps.kv.set(`${AMBIGUOUS_CREATE_PREFIX}${box.id}`, { boxId: box.id, at: this.#now() } satisfies AmbiguousCreate);
         if (!isWindows && !serverError && !removing && !this.#createdHosts.has(box.id)) await this.#clearAmbiguousCreate(box.id);
         const tries = removing ? LEFTOVER_REMOVAL_TRIES : PROVIDER_TRIES;
-        if (serverError) this.#deps.log?.(`Enrolling box ${box.name}: ${serverError.serverSentence} Cause: ${serverError.causeChain}.`);
         const serverTimedOut = serverError !== null && this.#now() + this.#providerRetryMs >= deadline;
         if ((!unknownProvider && !removing && !serverError) || attempt >= tries || serverTimedOut) {
           if (!isWindows && serverError) {
             const current = await this.#deps.boxes.find(box.id);
             if (!current || current.state === "releasing") {
+              this.#deps.log?.(`Enrolling box ${box.name}: ${serverError.serverSentence} Cause: ${serverError.causeChain}.`);
               await this.#cleanupAmbiguousCreate(box.id).catch((cleanupError) => this.#deps.logError("remove an ambiguous box machine", cleanupError));
               return null;
             }
           }
           throw error;
         }
+        if (serverError) this.#deps.log?.(`Enrolling box ${box.name}: ${serverError.serverSentence} Cause: ${serverError.causeChain}.`);
         const why = removing
           ? "BB is still removing the machine of a join that was cut short"
           : serverError
@@ -1023,6 +1025,8 @@ export class Enrolment {
     let waitsEnded: number | undefined;
     let loggedSilence = false;
     let loggedPastDeadline = false;
+    let silentSince: number | null = box.enrol.bbSilentSince ?? null;
+    let recordedSilentSince: number | null = box.enrol.bbSilentSince ?? null;
     let silenceEnded: number | undefined;
     for (;;) {
       this.#stopping.signal.throwIfAborted();
@@ -1030,11 +1034,19 @@ export class Enrolment {
       if (current?.state === "ready" && current.enrol.state === "enrolling" && !current.enrol.hostId) return "start over";
       if (!current || current.state === "releasing" || current.enrol.hostId !== hostId || current.enrol.state === "failed") return;
       let host: HostState;
+      const pollStarted = this.#now();
       try {
         host = await this.#statusGet(hostId);
-        if (loggedSilence) {
+        if (loggedSilence || silentSince !== null || recordedSilentSince !== null || current.enrol.bbSilentSince) {
           loggedSilence = false;
           loggedPastDeadline = false;
+          silentSince = null;
+          if (recordedSilentSince !== null || current.enrol.bbSilentSince) {
+            recordedSilentSince = null;
+            await this.#deps.boxes.update(box, (latest) =>
+              latest.enrol.state !== "enrolling" || latest.enrol.hostId !== hostId ? {} : { enrol: { ...latest.enrol, bbSilentSince: null } },
+            );
+          }
           silenceEnded = this.#now();
           deadline = Math.max(deadline, silenceEnded + this.#variablesWaitMs);
         }
@@ -1042,14 +1054,22 @@ export class Enrolment {
         this.#stopping.signal.throwIfAborted();
         if (this.#isStopping(error) || isNotFound(error)) throw error;
         if (!(error instanceof BbServerRequestError)) throw error;
+        if (silentSince === null) silentSince = pollStarted;
         if (!loggedSilence) {
           loggedSilence = true;
           this.#deps.log?.(`Enrolling box ${current.name}: ${error.serverSentence} Cause: ${error.causeChain}. Keeping machine ${hostId} and polling on.`);
         }
+        if (recordedSilentSince === null && this.#now() - silentSince > SILENCE_NOTICE_MS) {
+          const since = silentSince;
+          const marked = await this.#deps.boxes.update(box, (latest) =>
+            latest.enrol.state !== "enrolling" || latest.enrol.hostId !== hostId ? {} : { enrol: { ...latest.enrol, bbSilentSince: since } },
+          );
+          if (marked?.enrol.bbSilentSince === since) recordedSilentSince = since;
+        }
         if (!loggedPastDeadline && this.#now() > deadline) {
           loggedPastDeadline = true;
           this.#deps.log?.(
-            `Enrolling box ${current.name}: BB still does not answer after ${Math.round(this.#timeoutMs / 60_000)} minutes (${error.serverSentence}). Keeping machine ${hostId} and asking on.`,
+            `Enrolling box ${current.name}: BB still does not answer after ${Math.round(this.#timeoutMs / 60_000)} minutes: ${error.serverSentence} Keeping machine ${hostId} and asking on.`,
           );
         }
         await Promise.race([phases.sleep(this.#pollMs), this.#stopped]);
