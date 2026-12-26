@@ -147,7 +147,7 @@ bb box start <machine> --machine
 
 A backup that fails leaves an earlier archive as it was. Checking `docker volume inspect "$HOME_VOLUME"` first stops Docker from creating a missing empty volume by mistake. The archive keeps owners, modes, access lists, extended attributes and sparse files. Only you can read it. It holds the box's BB machine data, so keep it as private as the box.
 
-To put it back, stop the box and unpack the archive. The command unpacks it beside the home, and replaces the home only once all of it is unpacked, so the disk needs room for both. If the volume was deleted, make it first, with the home volume's own box ID (`HOME_BOX`) and labels. Take the install's ID from any of its containers' `bbbox.install` label.
+To put it back, stop the box and unpack the archive. The command unpacks it beside the home, and replaces the home only once all of it is unpacked, so the disk needs room for both. If the volume was deleted, make it first, with the home volume's own box ID (`HOME_BOX`) and labels. Take the install's ID from any of its containers' `bbbox.install` label, as below. When no container is left, set `INSTALL` to the ID that `bb box install-id` prints. A volume made with an empty ID is refused by `--home`. If you removed the machine first, leave out the commands that stop and start it, and add a new machine with `--home` once the archive is unpacked.
 
 ```sh
 INSTALL=$(docker inspect --format '{{ index .Config.Labels "bbbox.install" }}' <any bb-box container>)
