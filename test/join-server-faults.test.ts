@@ -5,9 +5,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { scopedStorage } from "../src/backends/index.ts";
 import type { BoxKind } from "../src/backends/types.ts";
-import { Boxes, OPERATOR, type BoxRecord } from "../src/core/boxes.ts";
+import { Boxes, OPERATOR, SPARES, type BoxRecord } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import { ACCESS_CHECK_EXITS } from "../src/core/in-box.ts";
+import { parseImageSpareBackoff } from "../src/core/spare-backoff.ts";
 import {
   JOIN_WAITS_MS,
   backendVerdict,
@@ -77,6 +78,7 @@ class FakeAlarm implements JoinAlarm {
 
 function makeHarness(options: {
   readonly hosts: HostApi;
+  readonly getResource?: (hostId: string) => Promise<unknown>;
   readonly bootstrap?: (request: { key: string; signal: AbortSignal }) => Promise<{ hostId: string }>;
   readonly now?: () => number;
   readonly timeoutMs?: number;
@@ -86,6 +88,7 @@ function makeHarness(options: {
   readonly statusTimeoutMs?: number;
   readonly removalReadMs?: number;
   readonly windows?: boolean;
+  readonly projectImageSpare?: boolean;
 }) {
   const kv = new MemoryStorage();
   const root = tempDir("join-server");
@@ -103,10 +106,12 @@ function makeHarness(options: {
     storage: scopedStorage(kv, "backend/fake/"),
     ...(options.windows ? { kinds: [windowsKind], shell: windowsShell } : {}),
   });
+  if (options.projectImageSpare) Object.defineProperty(backend, "images", { value: { startsFrom: true, spares: true } });
   const logs: string[] = [];
   const errors: { readonly operation: string; readonly error: unknown }[] = [];
   const alarms = new FakeAlarm();
   const general: GeneralConfig = { defaultKind: "linux", perThreadLimit: null, enrol: true, sizes: {}, spares: {} };
+  const image = { kinds: ["linux"], script: "true\n", projects: ["prj"] };
   const backends = {
     get: (id: string) => (id === backend.id ? backend : null),
     active: () => [backend],
@@ -119,6 +124,13 @@ function makeHarness(options: {
     general: async () => general,
     notify: () => {},
     thread: async () => ({ state: "live" as const, said: "live" }),
+    ...(options.projectImageSpare
+      ? {
+          image: (projectId, kind, name) => ((name ?? (projectId === "prj" ? "rust" : null)) === "rust" && kind === "linux" ? { name: "rust", image } : null),
+          baked: async (name, _backend, kind) => (name === "rust" && kind === "linux" ? { ref: "rust-1", build: "build.rust-1" } : null),
+          imageSpares: async () => [{ name: "rust", backend: backend.id, kind: "linux", ref: "rust-1" }],
+        }
+      : {}),
     enrol: (box) => enrolment.enrol(box),
     unenrol: (box) => enrolment.unenrol(box),
     tryingToJoin: (boxId) => enrolment.isTrying(boxId),
@@ -130,6 +142,7 @@ function makeHarness(options: {
     boxes,
     kv,
     hosts: () => options.hosts,
+    ...(options.getResource ? { getResource: options.getResource } : {}),
     bootstrap: options.bootstrap ?? (async ({ key }) => ({ hostId: `host-${key}` })),
     logError: (operation, error) => errors.push({ operation, error }),
     log: (message) => logs.push(message),
@@ -148,7 +161,7 @@ function makeHarness(options: {
 }
 
 async function waitFor<T>(fn: () => Promise<T | null | false>, label: string): Promise<T> {
-  for (let i = 0; i < 400; i++) {
+  for (let i = 0; i < 2000; i++) {
     const value = await fn();
     if (value) return value;
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -880,4 +893,265 @@ test("releasing a box between status retries deletes its BB machine without trea
   const stillKept = await boxes.find(personal.id);
   assert.equal(stillKept?.state, "ready", "machine disappearance while waiting between retries is not treated as a person's removal");
   assert.equal(stillKept?.joinTries?.machine, `host-${personal.id}`);
+});
+
+test("repeated status failures during retry advance the join schedule, preserve machine ID, and let an image spare reach backoff", async (t) => {
+  let now = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const hosts: HostApi = {
+    async experimental_create({ key }) {
+      return { id: `host-${key}`, status: "disconnected", lifecycle: { phase: "creating", message: null } };
+    },
+    async get() {
+      now += 100_000;
+      throw resetRstLikeBbSdk();
+    },
+    async update() {},
+    async delete() {},
+    async experimental_getEnrollmentCommand() {
+      return null;
+    },
+    async experimental_reconnect({ hostId }) {
+      return { command: "true", hostId, expiresAt: now + 60_000 };
+    },
+  };
+  const { boxes, enrolment, kv, alarms } = makeHarness({ hosts, now: () => now, timeoutMs: 5 * 60_000, pollMs: 2, projectImageSpare: true });
+  t.after(() => {
+    enrolment.dispose();
+    boxes.dispose();
+  });
+
+  await boxes.keepSpares();
+  await boxes.idle();
+  const [spare] = await boxes.list(SPARES);
+  assert.ok(spare);
+
+  const afterFirst = await waitFor(async () => {
+    const current = await boxes.find(spare.id);
+    return current?.joinTries?.failed === 1 && !enrolment.isTrying(spare.id) ? current : null;
+  }, "first status timeout recorded");
+  assert.equal(afterFirst.joinTries?.machine, `host-${spare.id}`);
+  assert.equal(afterFirst.joinTries?.problem, "server");
+
+  const firstAlarm = alarms.scheduled.shift();
+  assert.ok(firstAlarm);
+  now = firstAlarm.at;
+  firstAlarm.ring();
+
+  const afterSecond = await waitFor(async () => {
+    const current = await boxes.find(spare.id);
+    return current?.joinTries?.failed === 2 && !enrolment.isTrying(spare.id) ? current : null;
+  }, "second status failure advances schedule");
+  assert.equal(afterSecond.joinTries?.machine, `host-${spare.id}`);
+  assert.equal(afterSecond.joinTries?.next, now + JOIN_WAITS_MS[1]!);
+  assert.equal(alarms.scheduled.length, 1);
+  assert.equal(alarms.scheduled[0]?.at, now + JOIN_WAITS_MS[1]!);
+
+  for (const expectedFailed of [3, 4, 5]) {
+    const next = alarms.scheduled.shift();
+    assert.ok(next, `alarm scheduled before try ${expectedFailed}`);
+    now = next.at;
+    next.ring();
+    const updated = await waitFor(async () => {
+      const current = await boxes.find(spare.id);
+      return current?.joinTries?.failed === expectedFailed && !enrolment.isTrying(spare.id) ? current : null;
+    }, `try ${expectedFailed} recorded`);
+    assert.equal(updated.joinTries?.machine, `host-${spare.id}`);
+  }
+
+  const gaveUp = await boxes.find(spare.id);
+  assert.equal(gaveUp?.enrol.state, "failed");
+  assert.equal(gaveUp?.joinTries?.failed, 5);
+  await boxes.keepSpares();
+  assert.equal((await boxes.list(SPARES)).length, 0);
+  const backoff = parseImageSpareBackoff(await kv.get<unknown>("spares/image-failed/rust/fake/linux"));
+  assert.equal(backoff?.stage, "join");
+  assert.equal(backoff?.fault, "join");
+});
+
+test("Windows #sweepManual keeps a live manual machine saved in joinTries.machine past ten minutes so the overdue retry adopts it", async (t) => {
+  let now = Date.UTC(2026, 11, 26, 12, 0, 0);
+  let bbReachable = false;
+  const deleted: string[] = [];
+  const hosts: HostApi = {
+    async experimental_create({ key }) {
+      return { id: `host-${key}`, status: "disconnected", lifecycle: { phase: "creating", message: null } };
+    },
+    async get({ hostId }) {
+      if (!bbReachable) {
+        now += 100_000;
+        throw resetRstLikeBbSdk();
+      }
+      return { id: hostId, status: "connected", lifecycle: { phase: "active", message: null } };
+    },
+    async update() {},
+    async delete({ hostId }) {
+      deleted.push(hostId);
+    },
+    async experimental_getEnrollmentCommand() {
+      return { command: "true", windowsCommand: "& enrol ok", expiresAt: now + 60_000 };
+    },
+    async experimental_reconnect({ hostId }) {
+      return { command: "true", windowsCommand: "& start ok", hostId, expiresAt: now + 60_000 };
+    },
+  };
+  const { boxes, enrolment, kv } = makeHarness({ hosts, now: () => now, timeoutMs: 5 * 60_000, pollMs: 2, windows: true });
+
+  const box = await boxes.acquire({ threadId: THREAD, projectId: null, kind: "windows" });
+  await boxes.idle();
+  const waiting = await waitFor(async () => {
+    const current = await boxes.find(box.id);
+    return current?.joinTries?.failed === 1 && current.enrol.state === "enrolling" && !enrolment.isTrying(box.id) ? current : null;
+  }, "Windows status timeout saved to joinTries.machine");
+  assert.equal(waiting.enrol.hostId, null);
+  assert.equal(waiting.joinTries?.machine, `host-${box.id}`);
+
+  enrolment.dispose();
+  bbReachable = true;
+  now += 11 * 60_000;
+
+  const restarted = new Enrolment({
+    boxes,
+    kv,
+    hosts: () => hosts,
+    bootstrap: async ({ key }) => ({ hostId: `host-${key}` }),
+    logError: () => {},
+    timeoutMs: 5 * 60_000,
+    pollMs: 2,
+    fastPollMs: 2,
+    variablesWaitMs: 100,
+    providerRetryMs: 1,
+    manualRemoveMs: 50,
+    statusTimeoutMs: 30_000,
+    now: () => now,
+  });
+  t.after(() => {
+    restarted.dispose();
+    boxes.dispose();
+  });
+
+  await restarted.resume();
+  await restarted.sweep();
+  const adopted = await waitFor(async () => {
+    const current = await boxes.find(box.id);
+    return current?.enrol.state === "enrolled" ? current : null;
+  }, "Windows machine adopted after restart");
+  assert.deepEqual(deleted, []);
+  assert.equal(adopted.enrol.hostId, `host-${box.id}`);
+  assert.equal(adopted.joinTries, null);
+});
+
+test("releasing a box during a lost create response deletes the machine BB created without creating a fresh one", async (t) => {
+  let createCalls = 0;
+  let createStalled!: () => void;
+  const stalled = new Promise<void>((resolve) => {
+    createStalled = resolve;
+  });
+  const liveHosts = new Map<string, { id: string; machineProviderId: string; status: "connected" | "disconnected"; lifecycle: { phase: string; message: string | null }; boxId: string }>();
+  const deleted: string[] = [];
+  const hosts: HostApi = {
+    async experimental_create({ key }) {
+      createCalls++;
+      liveHosts.set(`host-${key}`, {
+        id: `host-${key}`,
+        machineProviderId: "bb-box",
+        status: "connected",
+        lifecycle: { phase: "active", message: null },
+        boxId: key,
+      });
+      createStalled();
+      throw bbRequestTimeout();
+    },
+    async get({ hostId }) {
+      const host = liveHosts.get(hostId);
+      if (!host) throw Object.assign(new Error("Host not found"), { status: 404, code: "not_found" });
+      return host;
+    },
+    async list() {
+      return [...liveHosts.values()];
+    },
+    async update() {},
+    async delete({ hostId }) {
+      deleted.push(hostId);
+      liveHosts.delete(hostId);
+    },
+    async experimental_getEnrollmentCommand() {
+      return null;
+    },
+    async experimental_reconnect({ hostId }) {
+      return { command: "true", hostId, expiresAt: Date.now() + 60_000 };
+    },
+  };
+  const { boxes, enrolment } = makeHarness({
+    hosts,
+    getResource: async (hostId) => {
+      const host = liveHosts.get(hostId);
+      return host ? { boxId: host.boxId } : null;
+    },
+    providerRetryMs: 80,
+  });
+  t.after(() => {
+    enrolment.dispose();
+    boxes.dispose();
+  });
+
+  const box = await boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" });
+  await boxes.idle();
+  await stalled;
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  await boxes.release(THREAD, box.id, "released during create retry wait");
+  await new Promise((resolve) => setTimeout(resolve, 120));
+
+  assert.equal(createCalls, 1, "does not create a fresh machine for a released box");
+  assert.deepEqual(deleted, [`host-${box.id}`], "reconciles and deletes the orphaned machine by provider resource");
+  assert.equal(liveHosts.size, 0);
+
+  let refusedCreateCalls = 0;
+  let refusedEntered!: () => void;
+  const refusedSeen = new Promise<void>((resolve) => {
+    refusedEntered = resolve;
+  });
+  const refusedDeleted: string[] = [];
+  const refusedHosts: HostApi = {
+    async experimental_create() {
+      refusedCreateCalls++;
+      refusedEntered();
+      throw refusedLikeBbSdk();
+    },
+    async get() {
+      throw Object.assign(new Error("Host not found"), { status: 404, code: "not_found" });
+    },
+    async list() {
+      return [];
+    },
+    async update() {},
+    async delete({ hostId }) {
+      refusedDeleted.push(hostId);
+    },
+    async experimental_getEnrollmentCommand() {
+      return null;
+    },
+    async experimental_reconnect({ hostId }) {
+      return { command: "true", hostId, expiresAt: Date.now() + 60_000 };
+    },
+  };
+  const { boxes: refusedBoxes, enrolment: refusedEnrolment } = makeHarness({
+    hosts: refusedHosts,
+    getResource: async () => null,
+    providerRetryMs: 80,
+  });
+  t.after(() => {
+    refusedEnrolment.dispose();
+    refusedBoxes.dispose();
+  });
+
+  const refusedBox = await refusedBoxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" });
+  await refusedBoxes.idle();
+  await refusedSeen;
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await refusedBoxes.release(THREAD, refusedBox.id, "released after refused create");
+  await new Promise((resolve) => setTimeout(resolve, 120));
+
+  assert.equal(refusedCreateCalls, 1);
+  assert.deepEqual(refusedDeleted, []);
 });

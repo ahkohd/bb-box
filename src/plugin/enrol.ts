@@ -148,6 +148,12 @@ const MANUAL_PROVIDER_ID = "manual";
 const MANUAL_PREFIX = "manual-machine/";
 /** How long a manual machine may name no box before the sweep takes it for a leftover: an enrolment records it on the box first. */
 const MANUAL_GRACE_MS = 10 * 60_000;
+const AMBIGUOUS_CREATE_PREFIX = "ambiguous-create/";
+
+interface AmbiguousCreate {
+  readonly boxId: string;
+  readonly at: number;
+}
 
 interface ManualMachine {
   readonly boxId: string;
@@ -259,10 +265,17 @@ done
 `)}`;
 }
 
+export interface HostListItem {
+  readonly id: string;
+  readonly machineProviderId?: string | null;
+  readonly lifecycle: { readonly phase: string };
+}
+
 /** The parts of BB's host API enrolment uses. */
 export interface HostApi {
   experimental_create(args: { machineProviderId: string; key: string; inputs: { boxId: string } | null; wait: false }): Promise<HostState>;
   get(args: { hostId: string; signal?: AbortSignal }): Promise<HostState>;
+  list?(args?: { includeCreating?: boolean; signal?: AbortSignal }): Promise<readonly HostListItem[]>;
   update(args: { hostId: string; name: string }): Promise<unknown>;
   delete(args: { hostId: string }): Promise<unknown>;
   /** A pending machine's enrolment command, with its Windows form (#539). Null when it has none. */
@@ -288,6 +301,7 @@ export interface EnrolmentDeps {
   /** bb-box's storage, for the manual machines it made (#539). */
   readonly kv: BackendStorage;
   readonly hosts: () => HostApi;
+  getResource?(hostId: string): Promise<unknown>;
   bootstrap(request: { key: string; executor: MachineExecutor; report: Progress; signal: AbortSignal }): Promise<{ hostId: string }>;
   logError(operation: string, error: unknown): void;
   log?(message: string): void;
@@ -550,6 +564,7 @@ export class Enrolment {
   readonly #identityTurns = new Map<string, Promise<unknown>>();
   /** The steps of each enrolment this process is following. */
   readonly #phases = new Map<string, Phases>();
+  readonly #createdHosts = new Map<string, string>();
   readonly #stopping = new AbortController();
   readonly #stopped = new Promise<void>((resolve) => this.#stopping.signal.addEventListener("abort", () => resolve(), { once: true }));
 
@@ -654,7 +669,8 @@ export class Enrolment {
           if (bbUrl) await transport.run(removeStaleApp(bbUrl), { timeoutMs: 30_000, signal }).catch((error) => this.#deps.logError("remove a stale BB app", error));
           if (box.capabilities.os !== "windows") await this.#setAside(box, transport, signal);
           await this.#keepDaemonPort(box, reach, signal);
-          await this.#deps.bootstrap({ key, executor: executor(transport, phases, reach.daemonKeptByHost?.installerEnvironment), report, signal });
+          const { hostId } = await this.#deps.bootstrap({ key, executor: executor(transport, phases, reach.daemonKeptByHost?.installerEnvironment), report, signal });
+          this.#createdHosts.set(box.id, hostId);
           await reach.daemonKeptByHost?.takeOver(signal);
           phases?.mark("bootstrapped");
           return { status: "created", name: machineName(box), resource: { boxId: box.id } };
@@ -859,9 +875,11 @@ export class Enrolment {
         const recorded = await this.#deps.boxes.update(box, () => ({ enrol: { state: "enrolling", hostId: host.id, error: null } }));
         // Released meanwhile: its release did not know the machine yet.
         if (!recorded || recorded.state === "releasing") {
+          await this.#clearAmbiguousCreate(box.id);
           await this.#remove(host.id);
           return false;
         }
+        await this.#clearAmbiguousCreate(box.id);
         current = recorded;
         // The thread's access needs only the machine's ID, so on Windows too it is set up while BB's installer runs,
         // which takes most of a minute there, not once it has.
@@ -942,6 +960,7 @@ export class Enrolment {
   async #create(box: BoxRecord): Promise<HostState | null> {
     const isWindows = box.capabilities.os === "windows";
     const deadline = this.#now() + this.#timeoutMs;
+    if (!isWindows) await this.#deps.kv.set(`${AMBIGUOUS_CREATE_PREFIX}${box.id}`, { boxId: box.id, at: this.#now() } satisfies AmbiguousCreate);
     for (let attempt = 1; ; attempt++) {
       try {
         const host = await this.#bbHostRequest(() =>
@@ -956,10 +975,21 @@ export class Enrolment {
         const removing = isStillRemoving(error);
         const unknownProvider = !isWindows && isUnknownProvider(error);
         const serverError = error instanceof BbServerRequestError ? error : null;
+        if (!isWindows && serverError) await this.#deps.kv.set(`${AMBIGUOUS_CREATE_PREFIX}${box.id}`, { boxId: box.id, at: this.#now() } satisfies AmbiguousCreate);
+        if (!isWindows && !serverError && !removing && !this.#createdHosts.has(box.id)) await this.#clearAmbiguousCreate(box.id);
         const tries = removing ? LEFTOVER_REMOVAL_TRIES : PROVIDER_TRIES;
         if (serverError) this.#deps.log?.(`Enrolling box ${box.name}: ${serverError.serverSentence} Cause: ${serverError.causeChain}.`);
         const serverTimedOut = serverError !== null && this.#now() + this.#providerRetryMs >= deadline;
-        if ((!unknownProvider && !removing && !serverError) || attempt >= tries || serverTimedOut) throw error;
+        if ((!unknownProvider && !removing && !serverError) || attempt >= tries || serverTimedOut) {
+          if (!isWindows && serverError) {
+            const current = await this.#deps.boxes.find(box.id);
+            if (!current || current.state === "releasing") {
+              await this.#cleanupAmbiguousCreate(box.id).catch((cleanupError) => this.#deps.logError("remove an ambiguous box machine", cleanupError));
+              return null;
+            }
+          }
+          throw error;
+        }
         const why = removing
           ? "BB is still removing the machine of a join that was cut short"
           : serverError
@@ -970,7 +1000,10 @@ export class Enrolment {
       await Promise.race([new Promise((resolve) => setTimeout(resolve, this.#providerRetryMs)), this.#stopped]);
       this.#stopping.signal.throwIfAborted();
       const current = await this.#deps.boxes.find(box.id);
-      if (!current || current.state === "releasing") return null;
+      if (!current || current.state === "releasing") {
+        if (!isWindows) await this.#cleanupAmbiguousCreate(box.id).catch((cleanupError) => this.#deps.logError("remove an ambiguous box machine", cleanupError));
+        return null;
+      }
     }
   }
 
@@ -1159,9 +1192,64 @@ export class Enrolment {
     this.#nextTries.get(box.id)?.();
     this.#nextTries.delete(box.id);
     const hostId = box.enrol.hostId ?? box.joinTries?.machine;
-    if (!hostId) return;
-    if (box.capabilities.os === "windows") await this.#endThreads(box);
-    await this.#remove(hostId);
+    if (hostId) {
+      await this.#clearAmbiguousCreate(box.id);
+      if (box.capabilities.os === "windows") await this.#endThreads(box);
+      await this.#remove(hostId);
+      return;
+    }
+    await this.#cleanupAmbiguousCreate(box.id);
+  }
+
+  async #clearAmbiguousCreate(boxId: string): Promise<void> {
+    this.#createdHosts.delete(boxId);
+    await this.#deps.kv.delete(`${AMBIGUOUS_CREATE_PREFIX}${boxId}`);
+  }
+
+  async #findBoxHost(boxId: string): Promise<string | null> {
+    const hosts = this.#deps.hosts();
+    const getResource = this.#deps.getResource;
+    if (!hosts.list || !getResource) return null;
+    for (const host of await hosts.list({ includeCreating: true })) {
+      if (host.machineProviderId !== MACHINE_PROVIDER_ID || GONE_PHASES.has(host.lifecycle.phase)) continue;
+      let resource: unknown;
+      try {
+        resource = await getResource(host.id);
+      } catch (error) {
+        if (isNotFound(error)) continue;
+        throw error;
+      }
+      if ((resource as { readonly boxId?: unknown } | null)?.boxId === boxId) return host.id;
+    }
+    return null;
+  }
+
+  async #cleanupAmbiguousCreate(boxId: string): Promise<void> {
+    const key = `${AMBIGUOUS_CREATE_PREFIX}${boxId}`;
+    const pending = await this.#deps.kv.get<AmbiguousCreate>(key);
+    const remembered = this.#createdHosts.get(boxId) ?? null;
+    if (!pending && !remembered) return;
+    const hostId = remembered ?? (await this.#findBoxHost(boxId));
+    if (hostId) {
+      await this.#remove(hostId);
+      this.#createdHosts.delete(boxId);
+      await this.#deps.kv.delete(key);
+      return;
+    }
+    await this.#deps.kv.delete(key);
+  }
+
+  async #sweepAmbiguousCreates(signal?: AbortSignal): Promise<void> {
+    for (const key of await this.#deps.kv.list(AMBIGUOUS_CREATE_PREFIX)) {
+      if (signal?.aborted) return;
+      const boxId = key.slice(AMBIGUOUS_CREATE_PREFIX.length);
+      const box = await this.#deps.boxes.find(boxId);
+      if (box && box.state !== "releasing" && box.state !== "gone" && box.state !== "failed") {
+        if (box.enrol.hostId) await this.#clearAmbiguousCreate(boxId);
+        continue;
+      }
+      await this.#cleanupAmbiguousCreate(boxId).catch((error) => this.#deps.logError("sweep ambiguous creates", error));
+    }
   }
 
   /**
@@ -1254,7 +1342,8 @@ export class Enrolment {
       }
       const box = made ? await this.#deps.boxes.find(made.boxId) : null;
       const gone = !box || box.state === "releasing" || box.state === "gone" || box.state === "failed";
-      const unnamed = !!box && box.enrol.hostId !== hostId && this.#now() - (made?.at ?? 0) > MANUAL_GRACE_MS;
+      const owned = !!box && (box.enrol.hostId === hostId || box.joinTries?.machine === hostId);
+      const unnamed = !!box && !owned && this.#now() - (made?.at ?? 0) > MANUAL_GRACE_MS;
       if (!made || gone || unnamed) {
         this.#deps.log?.(`Removing BB machine ${hostId}, a manual machine bb-box made for a Windows box: ${box ? `box ${box.name} no longer uses it` : "its box is gone"}.`);
         await this.#remove(hostId, 0).catch((error) => this.#deps.logError("sweep manual machines", error));
@@ -1373,6 +1462,7 @@ export class Enrolment {
   async sweep(signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) return;
     await this.#sweepManual(signal).catch((error) => this.#deps.logError("sweep manual machines", error));
+    await this.#sweepAmbiguousCreates(signal).catch((error) => this.#deps.logError("sweep ambiguous creates", error));
     const all = await this.#deps.boxes.all();
     for (const box of all) {
       if (box.state !== "ready") continue;
@@ -1671,7 +1761,7 @@ export class Enrolment {
 
   async #machineInBb(hostId: string): Promise<MachineInBb> {
     try {
-      const host = await this.#deps.hosts().get({ hostId });
+      const host = await this.#statusGet(hostId);
       if (GONE_PHASES.has(host.lifecycle.phase)) return "gone";
       return host.lifecycle.phase === "active" ? "live" : "adding";
     } catch (error) {
@@ -1719,12 +1809,30 @@ export class Enrolment {
       if (!box || box.role === "machine" || !dueToJoin(box, this.#now())) return;
       const left = box.joinTries!.machine ?? (box.enrol.state === "failed" ? box.enrol.hostId : null);
       const known = namedMachine(box);
-      if (known && (await this.#keptAsMachine(box, known)) !== "gone") {
-        if ((await this.#deps.boxes.find(boxId))?.enrol.state === "enrolled") return;
-        const at = this.#now() + RETIRE_AGAIN_MS;
-        await this.#deps.boxes.update(box, (current) => (current.joinTries ? { joinTries: { ...current.joinTries, next: at } } : {}));
-        this.#tryAt(boxId, at);
-        return;
+      if (known) {
+        let found: MachineInBb;
+        try {
+          found = await this.#keptAsMachine(box, known);
+        } catch (error) {
+          if (this.#isStopping(error)) return;
+          if (!(error instanceof BbServerRequestError)) throw error;
+          this.#deps.log?.(`Adding box ${box.name} to BB again: ${error.serverSentence} Cause: ${error.causeChain}.`);
+          this.#deps.logError("try again to add a box to BB", error);
+          const marked = await this.#deps.boxes.update(box, (current) =>
+            current.state !== "ready" || current.enrol.state === "enrolled"
+              ? {}
+              : { enrol: { state: "failed", hostId: current.enrol.hostId ?? current.joinTries?.machine ?? known, error: error.serverSentence } },
+          );
+          if (marked?.enrol.state === "failed") await this.#afterTry(boxId);
+          return;
+        }
+        if (found !== "gone") {
+          if ((await this.#deps.boxes.find(boxId))?.enrol.state === "enrolled") return;
+          const at = this.#now() + RETIRE_AGAIN_MS;
+          await this.#deps.boxes.update(box, (current) => (current.joinTries ? { joinTries: { ...current.joinTries, next: at } } : {}));
+          this.#tryAt(boxId, at);
+          return;
+        }
       }
       if (left && !(await this.#retire(left))) {
         const at = this.#now() + RETIRE_AGAIN_MS;

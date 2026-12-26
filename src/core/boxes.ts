@@ -2413,7 +2413,7 @@ export class Boxes {
         return committed;
       });
       for (const old of removed) {
-        if ((old.enrol.hostId || old.joinTries?.machine) && old.role !== "machine" && this.#deps.unenrol) {
+        if ((old.enrol.hostId || old.joinTries?.machine || old.joinTries?.problem === "server" || this.#deps.tryingToJoin?.(old.id)) && old.role !== "machine" && this.#deps.unenrol) {
           await this.#deps.unenrol(old).catch((error) => this.#deps.logError("unenrol replaced gone machine", error));
         }
       }
@@ -4451,7 +4451,7 @@ export class Boxes {
     }
     // A thread's own box (role "machine") has a BB machine that BB owns and removes itself; deleting it
     // from here would wait on BB's removal, which waits on this release.
-    if ((box.enrol.hostId || box.joinTries?.machine) && this.#deps.unenrol && box.role !== "machine") {
+    if ((box.enrol.hostId || box.joinTries?.machine || box.joinTries?.problem === "server" || this.#deps.tryingToJoin?.(box.id)) && this.#deps.unenrol && box.role !== "machine") {
       try {
         await this.#deps.unenrol(box);
       } catch (error) {
