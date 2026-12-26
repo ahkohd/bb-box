@@ -481,7 +481,7 @@ function dataOf(container: ContainerInfo, card: string | null, part: GpuPart, ho
     ...(dockerVolume ? { dockerVolume } : {}),
     ...(dockerVolumeOf ? { dockerVolumeOf } : {}),
     ...(isHomeClaimName(container.name) ? { homeClaim: "true" } : {}),
-    ...(container.status === "created" ? { neverStarted: "true" } : {}),
+    ...(container.status === "created" && vols.keptHomeRef ? { neverStarted: "true" } : {}),
     ...(gpu ? { gpu, part } : {}),
     ...(card ? { card } : {}),
     ...(sandboxAppArmor ? { sandboxAppArmor } : {}),

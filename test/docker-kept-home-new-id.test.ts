@@ -1873,3 +1873,64 @@ test("R3-F5: an unstarted competing claim cannot defeat the winner's explicit --
   assert.equal(await worldB.boxes.find(holder.id), null);
   assert.ok(!(homeVol2 in readVolumes(fake)));
 });
+
+for (const cfg of [OFF, ON]) {
+  const label = cfg === OFF ? "home-volume off" : "home-volume on";
+  test(`ordinary created container with lost record on a live thread is restored as stopped with volumes intact (${label})`, async () => {
+    const fake = fakeDockerHost();
+    execFileSync(fake.binary, ["network", "create", "bbbox"]);
+    const backend = new DockerBackend(dockerConfig(cfg), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+    const { boxes, kv } = multiBackendWorld([{ id: "docker", backend }]);
+
+    const boxId = cfg === OFF ? "bxordoff1" : "bxordon1";
+    const name = containerName(boxId);
+    const dockerVol = boxVolumeName(name);
+    execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, name, "test")]);
+    const homeVol = cfg === ON ? seedHomeVolume(fake, boxId) : null;
+    execFileSync(fake.binary, [
+      "container", "create", "--name", name, "--cpus", "2", "--memory", "4096m", "--network", "bbbox",
+      "--label", `${LABELS.backend}=docker`, "--label", `${LABELS.install}=test`, "--label", `${LABELS.box}=${boxId}`,
+      "--label", `${LABELS.thread}=${THREAD}`, "--label", `${LABELS.name}=ordinary-created`, "--label", `${LABELS.kind}=linux`,
+      "--mount", `type=volume,source=${dockerVol},target=/var/lib/docker`,
+      ...(homeVol ? ["--mount", `type=volume,source=${homeVol},target=/home/box,volume-nocopy`] : []),
+      "bbbox/linux:1",
+    ]);
+    assert.equal(fake.inspect(name).State.Status, "created");
+    assert.equal(await kv.get(`box/${THREAD}/${boxId}`), undefined);
+
+    await boxes.sweep();
+
+    const restored = await boxes.find(boxId);
+    assert.ok(restored, `ordinary created box must be restored when ${label}`);
+    assert.equal(restored!.state, "stopped");
+    assert.equal(restored!.threadId, THREAD);
+    assert.deepEqual(fake.containers(), [name]);
+    assert.ok(dockerVol in readVolumes(fake), "ordinary box Docker data volume must stay");
+    if (homeVol) assert.ok(homeVol in readVolumes(fake), "ordinary box home volume must stay");
+  });
+}
+
+test("R3-F1c: home-seen guard alone preserves original Docker data when home-volume is off and the unlabelled replacement home is removed before sweep", async () => {
+  const fake = fakeDockerHost();
+  const homeVol = seedHomeVolume(fake, "bxr3f1c");
+  const dockerVol = boxVolumeName(containerName("bxr3f1c"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxr3f1c"), "test")]);
+  const backend = new DockerBackend(dockerConfig(OFF), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const { boxes } = multiBackendWorld([{ id: "docker", backend }]);
+
+  const hostPath = join(fake.root, "host.json");
+  const host = JSON.parse(readFileSync(hostPath, "utf8")) as Record<string, unknown>;
+  host.deleteVolumeBeforeCreate = homeVol;
+  writeFileSync(hostPath, JSON.stringify(host));
+
+  const failed = await addMachine(boxes, { home: "bxr3f1c", name: "vanished-r3f1c" });
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.errorCode, "not_found");
+  assert.ok(dockerVol in readVolumes(fake));
+
+  execFileSync(fake.binary, ["volume", "rm", homeVol]);
+  assert.ok(!(homeVol in readVolumes(fake)), "unlabelled replacement home must be gone before sweep");
+
+  await boxes.sweep();
+  assert.ok(dockerVol in readVolumes(fake), "home-seen guard must keep original Docker data even after home volume is gone");
+});
