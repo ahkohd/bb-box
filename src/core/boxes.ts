@@ -2413,7 +2413,7 @@ export class Boxes {
         return committed;
       });
       for (const old of removed) {
-        if (old.enrol.hostId && old.role !== "machine" && this.#deps.unenrol) {
+        if ((old.enrol.hostId || old.joinTries?.machine) && old.role !== "machine" && this.#deps.unenrol) {
           await this.#deps.unenrol(old).catch((error) => this.#deps.logError("unenrol replaced gone machine", error));
         }
       }
@@ -3167,14 +3167,18 @@ export class Boxes {
     /** Kept spares, by kind, and an image's by image, backend and kind. */
     const slotOf = (spare: { image?: { name: string } | null; backend: string; kind: string }) => (spare.image ? `${spare.image.name}|${spare.backend}|${spare.kind}` : spare.kind);
     const kept = new Map<string, number>();
-    for (const spare of await this.list(SPARES)) {
+    for (const entry of await this.list(SPARES)) {
       // Claimed, but this record outlived the move.
-      if ((await this.#deps.kv.get<string>(indexKey(spare.id))) !== SPARES) {
-        await this.#deps.kv.delete(recordKey(SPARES, spare.id));
+      if ((await this.#deps.kv.get<string>(indexKey(entry.id))) !== SPARES) {
+        await this.#deps.kv.delete(recordKey(SPARES, entry.id));
         continue;
       }
-      if (spare.state === "releasing") continue;
-      if (await this.#adoptIfUsed(spare)) continue;
+      const initial = await this.#read(SPARES, entry.id);
+      if (!initial || initial.state === "releasing") continue;
+      if (await this.#adoptIfUsed(initial)) continue;
+      const tryingBefore = !!this.#deps.tryingToJoin?.(entry.id);
+      const spare = await this.#read(SPARES, entry.id);
+      if (!spare || spare.state === "releasing") continue;
       const slot = slotOf(spare);
       const count = kept.get(slot) ?? 0;
       if (this.#work.has(spare.id) && isActive(spare)) {
@@ -3203,12 +3207,8 @@ export class Boxes {
         continue;
       }
       // No claim takes these: stopped, unless it waits so, or not enrolled when it should be, as when its machine was removed in BB.
-      const joinTrying = spare.state === "ready" && !!this.#deps.tryingToJoin?.(spare.id);
-      const failed =
-        spare.state === "gone" ||
-        (spare.state === "stopped" && !this.#waitsStopped(spare)) ||
-        (!joinTrying && spare.enrol.state === "failed") ||
-        (!joinTrying && spare.state === "ready" && spare.enrol.state === "off" && !spare.restoredAt && (await this.#enrols(spare)));
+      const joinTrying = spare.state === "ready" && (tryingBefore || !!this.#deps.tryingToJoin?.(spare.id));
+      let failed = await this.#spareIsFailed(spare, joinTrying);
       const expired = !failed && (await this.#spareLeaseEnded(spare));
       if (expired) {
         await this.#release(spare, "its lease ended");
@@ -3242,18 +3242,31 @@ export class Boxes {
         continue;
       }
       if (failed || unwanted || resized || old) {
-        if (failed && image?.from) await this.#spareFailed(image.name, spare.backend, spare.kind, this.#spareFailureFor(spare, image.from));
+        let current = spare;
+        if (failed) {
+          const stillTryingBefore = !!this.#deps.tryingToJoin?.(spare.id);
+          const fresh = await this.#read(SPARES, spare.id);
+          if (!fresh || fresh.state === "releasing") continue;
+          const stillTrying = fresh.state === "ready" && (stillTryingBefore || !!this.#deps.tryingToJoin?.(spare.id));
+          failed = await this.#spareIsFailed(fresh, stillTrying);
+          current = fresh;
+          if (!failed && !unwanted && !resized && !old) {
+            kept.set(slot, count + 1);
+            continue;
+          }
+        }
+        if (failed && image?.from) await this.#spareFailed(image.name, current.backend, current.kind, this.#spareFailureFor(current, image.from));
         await this.#release(
-          spare,
+          current,
           failed
-            ? `no claim can take it, as it is ${spare.state} and its enrolment ${spare.enrol.state}`
+            ? `no claim can take it, as it is ${current.state} and its enrolment ${current.enrol.state}`
             : stale
-              ? `its image ${image!.name} is not in use, or its build on ${spare.backend} is not current`
+              ? `its image ${image!.name} is not in use, or its build on ${current.backend} is not current`
               : unwanted
-                ? `${PRODUCT} keeps ${count} spare ${image ? `${image.name} ` : ""}${spare.kind} boxes${image ? ` on ${spare.backend}` : ""}`
+                ? `${PRODUCT} keeps ${count} spare ${image ? `${image.name} ` : ""}${current.kind} boxes${image ? ` on ${current.backend}` : ""}`
                 : resized
                   ? "its kind's default size changed"
-                  : `its ${spare.kind} image on ${spare.backend} has a newer build`,
+                  : `its ${current.kind} image on ${current.backend} has a newer build`,
         );
         continue;
       }
@@ -3370,6 +3383,15 @@ export class Boxes {
     return current === false;
   }
 
+  async #spareIsFailed(spare: BoxRecord, joinTrying: boolean): Promise<boolean> {
+    return (
+      spare.state === "gone" ||
+      (spare.state === "stopped" && !this.#waitsStopped(spare)) ||
+      (!joinTrying && spare.enrol.state === "failed") ||
+      (!joinTrying && spare.state === "ready" && spare.enrol.state === "off" && !spare.restoredAt && (await this.#enrols(spare)))
+    );
+  }
+
   #spareFailureFor(
     spare: BoxRecord,
     ref: string,
@@ -3385,7 +3407,7 @@ export class Boxes {
       return {
         ref,
         boxName: spare.name,
-        error: spare.enrol.error ?? spare.joinTries?.words ?? "The spare did not join BB.",
+        error: spare.joinTries?.words.trim() || spare.enrol.error?.trim() || "The spare did not join BB.",
         stage: "join",
         fault: problem !== null ? "join" : "unknown",
       };
@@ -4429,7 +4451,7 @@ export class Boxes {
     }
     // A thread's own box (role "machine") has a BB machine that BB owns and removes itself; deleting it
     // from here would wait on BB's removal, which waits on this release.
-    if (box.enrol.hostId && this.#deps.unenrol && box.role !== "machine") {
+    if ((box.enrol.hostId || box.joinTries?.machine) && this.#deps.unenrol && box.role !== "machine") {
       try {
         await this.#deps.unenrol(box);
       } catch (error) {

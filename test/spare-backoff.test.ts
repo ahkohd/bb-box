@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { scopedStorage } from "../src/backends/index.ts";
 import { BackendError, GuestStartExitedError } from "../src/backends/types.ts";
 import { DockerError } from "../src/backends/docker/cli.ts";
-import { Boxes, SPARES } from "../src/core/boxes.ts";
+import { Boxes, SPARES, type BoxRecord } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import {
   SPARE_BACKOFF_LADDER_MS,
@@ -15,6 +15,7 @@ import {
   parseImageSpareBackoff,
   type ImageSpareBackoff,
 } from "../src/core/spare-backoff.ts";
+import { Enrolment, type HostApi, type JoinAlarm } from "../src/plugin/enrol.ts";
 import { TransportError } from "../src/transports/types.ts";
 import { FakeBackend } from "./fake-backend.ts";
 import { MemoryStorage, tempDir } from "./helpers.ts";
@@ -27,6 +28,7 @@ const HOUR = 60 * MINUTE;
 function makeSpareWorld(options: {
   readonly maxGuests?: number;
   readonly enrolMode?: "succeed" | "fail-network" | "fail-installer" | "manual";
+  readonly spareThread?: (spare: BoxRecord) => Promise<string | null>;
 } = {}) {
   let now = Date.UTC(2026, 11, 26, 12, 0, 0);
   const kv = new MemoryStorage();
@@ -93,6 +95,7 @@ function makeSpareWorld(options: {
     },
     unenrol: async () => {},
     tryingToJoin: (boxId) => tryingSet.has(boxId),
+    ...(options.spareThread ? { spareThread: options.spareThread } : {}),
     logError: () => {},
     log: (line) => logs.push(line),
     now: () => now,
@@ -422,4 +425,189 @@ test("kind spares without an image keep their present behaviour and write no ima
   await world.boxes.keepSpares();
   assert.equal(await world.backoff(), null);
   assert.deepEqual(await world.boxes.imageSpareChecks(), []);
+});
+
+test("keepSpares rechecks enrolment when a newer spare schedules its retry while an older spare is being checked", async (t) => {
+  let holdOlderLookup = false;
+  let olderLookupEntered!: () => void;
+  const olderEntered = new Promise<void>((resolve) => {
+    olderLookupEntered = resolve;
+  });
+  let releaseOlderLookup!: () => void;
+  const olderReleased = new Promise<void>((resolve) => {
+    releaseOlderLookup = resolve;
+  });
+  let olderId = "";
+
+  const world = makeSpareWorld({
+    enrolMode: "manual",
+    spareThread: async (spare) => {
+      if (holdOlderLookup && spare.id === olderId) {
+        olderLookupEntered();
+        await olderReleased;
+      }
+      return null;
+    },
+  });
+  t.after(() => world.boxes.dispose());
+
+  world.build.wanted = false;
+  world.setSpares({ linux: 1 });
+  await world.boxes.keepSpares();
+  await world.boxes.idle();
+  const [older] = await world.boxes.list(SPARES);
+  assert.ok(older);
+  olderId = older.id;
+  await world.boxes.update(older, () => ({ enrol: { state: "enrolled", hostId: `host-${older.id}`, error: null } }));
+
+  world.advance(1_000);
+  world.build.wanted = true;
+  await world.boxes.keepSpares();
+  await world.boxes.idle();
+  const sparesBefore = await world.boxes.list(SPARES);
+  assert.equal(sparesBefore.length, 2);
+  const newer = sparesBefore.find((spare) => spare.id !== older.id)!;
+  assert.ok(newer.image?.from);
+
+  world.tryingSet.add(newer.id);
+  await world.boxes.update(newer, () => ({
+    enrol: { state: "failed", hostId: null, error: "BB Box's own request to BB's server failed (ECONNRESET: read ECONNRESET)." },
+  }));
+
+  holdOlderLookup = true;
+  const upkeep = world.boxes.keepSpares();
+  await olderEntered;
+
+  await world.boxes.update(newer, () => ({
+    enrol: { state: "enrolling", hostId: null, error: null },
+    joinTries: {
+      failed: 1,
+      next: world.now() + 30_000,
+      words: "BB Box's own request to BB's server failed (ECONNRESET: read ECONNRESET).",
+      problem: "server",
+      setup: false,
+      machine: null,
+      since: world.now(),
+    },
+  }));
+  world.tryingSet.delete(newer.id);
+
+  releaseOlderLookup();
+  await upkeep;
+
+  const sparesAfter = await world.boxes.list(SPARES);
+  const keptNewer = sparesAfter.find((spare) => spare.id === newer.id);
+  assert.ok(keptNewer, "retrying spare is kept after rechecking fresh enrolment state");
+  assert.equal(keptNewer.enrol.state, "enrolling");
+  assert.equal(await world.backoff(), null, "no spurious backoff written for retrying spare");
+});
+
+test("doctor after a spare gives up on 5 join tries reports the underlying error and replacement wait without live-box retry advice", async (t) => {
+  let now = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const kv = new MemoryStorage();
+  const root = tempDir("spare-doctor-join");
+  const backend = new FakeBackend({ root, storage: scopedStorage(kv, "backend/fake/") });
+  Object.defineProperty(backend, "images", { value: { startsFrom: true, spares: true } });
+  const image = { kinds: ["linux"], script: "true\n", projects: ["prj"] };
+  const general: GeneralConfig = { defaultKind: "linux", perThreadLimit: null, enrol: true, sizes: {}, spares: {} };
+  const backends = {
+    get: (id: string) => (id === backend.id ? backend : null),
+    active: () => [backend],
+    kinds: () => backend.kinds().map((kind) => ({ kind, backend })),
+  };
+  const scheduled: { readonly at: number; readonly ring: () => void }[] = [];
+  const alarm: JoinAlarm = {
+    set(at, ring) {
+      const entry = { at, ring };
+      scheduled.push(entry);
+      return () => {
+        const idx = scheduled.indexOf(entry);
+        if (idx >= 0) scheduled.splice(idx, 1);
+      };
+    },
+  };
+  const hosts: HostApi = {
+    async experimental_create() {
+      const cause = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+      throw new TypeError("fetch failed", { cause });
+    },
+    async get({ hostId }) {
+      return { id: hostId, status: "disconnected", lifecycle: { phase: "creating", message: null } };
+    },
+    async update() {},
+    async delete() {},
+    async experimental_getEnrollmentCommand() {
+      return null;
+    },
+    async experimental_reconnect({ hostId }) {
+      return { command: "true", hostId, expiresAt: now + 60_000 };
+    },
+  };
+  let enrolment!: Enrolment;
+  const boxes = new Boxes({
+    kv,
+    backends,
+    general: async () => general,
+    notify: () => {},
+    thread: async () => ({ state: "live" as const, said: "live" }),
+    image: (projectId, kind, name) => ((name ?? (projectId === "prj" ? "rust" : null)) === "rust" && kind === "linux" ? { name: "rust", image } : null),
+    baked: async (name, _backend, kind) => (name === "rust" && kind === "linux" ? { ref: "rust-1", build: "build.rust-1" } : null),
+    imageSpares: async () => [{ name: "rust", backend: backend.id, kind: "linux", ref: "rust-1" }],
+    enrol: (box) => enrolment.enrol(box),
+    unenrol: (box) => enrolment.unenrol(box),
+    tryingToJoin: (boxId) => enrolment.isTrying(boxId),
+    logError: () => {},
+    now: () => now,
+  });
+  enrolment = new Enrolment({
+    boxes,
+    kv,
+    hosts: () => hosts,
+    bootstrap: async ({ key }) => ({ hostId: `host-${key}` }),
+    logError: () => {},
+    providerRetryMs: 1,
+    joinAlarm: alarm,
+    now: () => now,
+  });
+  t.after(() => {
+    enrolment.dispose();
+    boxes.dispose();
+  });
+
+  await boxes.keepSpares();
+  await boxes.idle();
+  const [spare] = await boxes.list(SPARES);
+  assert.ok(spare);
+
+  const waitUntil = async (fn: () => Promise<boolean>) => {
+    for (let i = 0; i < 400; i++) {
+      if (await fn()) return;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error("Timed out waiting for join tries");
+  };
+
+  for (let tryNum = 1; tryNum <= 5; tryNum++) {
+    await waitUntil(async () => (await boxes.find(spare.id))?.joinTries?.failed === tryNum && !enrolment.isTrying(spare.id));
+    if (tryNum < 5) {
+      const next = scheduled.shift();
+      assert.ok(next, `retry alarm scheduled after try ${tryNum}`);
+      now = next.at;
+      next.ring();
+    }
+  }
+
+  const gaveUp = await boxes.find(spare.id);
+  assert.equal(gaveUp?.enrol.state, "failed");
+  assert.match(gaveUp?.enrol.error ?? "", /every 30 minutes/);
+
+  await boxes.keepSpares();
+  assert.equal((await boxes.list(SPARES)).length, 0);
+
+  const [check] = await boxes.imageSpareChecks();
+  assert.ok(check);
+  assert.match(check.detail, /BB Box's own request to BB's server failed \(ECONNRESET: read ECONNRESET\)\./);
+  assert.match(check.detail, /waits until .* before trying another spare of that build \(1 failure in a row\)/);
+  assert.doesNotMatch(check.detail, /every 30 minutes|24 hours|Join BB again/i);
+  assert.doesNotMatch(check.fix ?? "", /every 30 minutes|24 hours|Join BB again/i);
 });

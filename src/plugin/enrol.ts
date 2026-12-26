@@ -1156,9 +1156,12 @@ export class Enrolment {
 
   /** Removes a box's machine from BB, before its release. */
   async unenrol(box: BoxRecord): Promise<void> {
-    if (!box.enrol.hostId) return;
+    this.#nextTries.get(box.id)?.();
+    this.#nextTries.delete(box.id);
+    const hostId = box.enrol.hostId ?? box.joinTries?.machine;
+    if (!hostId) return;
     if (box.capabilities.os === "windows") await this.#endThreads(box);
-    await this.#remove(box.enrol.hostId);
+    await this.#remove(hostId);
   }
 
   /**
@@ -1578,7 +1581,15 @@ export class Enrolment {
       current.enrol.state !== "failed"
         ? {}
         : {
-            joinTries: { failed, next: planned.next, words: found.sentence, problem: found.problem, setup: planned.setup, machine: current.enrol.hostId, since },
+            joinTries: {
+              failed,
+              next: planned.next,
+              words: found.sentence,
+              problem: found.problem,
+              setup: planned.setup,
+              machine: current.enrol.hostId ?? current.joinTries?.machine ?? null,
+              since,
+            },
             enrol: planned.gaveUp
               ? { state: "failed", hostId: null, error: gaveUpWords({ sentence: found.sentence, failed, verdict, backendLabel: current.backendLabel, setup: planned.setup, stopped, problem: found.problem }) }
               : { state: "enrolling", hostId: null, error: null },

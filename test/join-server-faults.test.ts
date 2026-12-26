@@ -816,3 +816,68 @@ test("#follow counts the 30 s post-bootstrap and post-waitsEnded wait from the e
     assert.equal(enrolled.enrol.hostId, `host-${box.id}`);
   }
 });
+
+test("releasing a box between status retries deletes its BB machine without treating its disappearance as a person's removal", async (t) => {
+  let now = 1_000_000;
+  let bbReachable = false;
+  const deleted: string[] = [];
+  const hosts: HostApi = {
+    async experimental_create({ key }) {
+      return { id: `host-${key}`, status: "disconnected", lifecycle: { phase: "active", message: null } };
+    },
+    async get({ hostId }) {
+      if (!bbReachable) {
+        now += 100_000;
+        throw resetRstLikeBbSdk();
+      }
+      return { id: hostId, status: "connected", lifecycle: { phase: "active", message: null } };
+    },
+    async update() {},
+    async delete({ hostId }) {
+      deleted.push(hostId);
+    },
+    async experimental_getEnrollmentCommand() {
+      return null;
+    },
+    async experimental_reconnect({ hostId }) {
+      return { command: "true", hostId, expiresAt: now + 60_000 };
+    },
+  };
+  const { boxes, enrolment, alarms } = makeHarness({ hosts, now: () => now, timeoutMs: 5 * 60_000, pollMs: 2 });
+  t.after(() => {
+    enrolment.dispose();
+    boxes.dispose();
+  });
+
+  const box = await boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" });
+  await boxes.idle();
+  const waiting = await waitFor(async () => {
+    const current = await boxes.find(box.id);
+    return current?.joinTries?.failed === 1 && current.enrol.state === "enrolling" && !enrolment.isTrying(box.id) ? current : null;
+  }, "first status retry scheduled");
+  assert.equal(waiting.enrol.hostId, null);
+  assert.equal(waiting.joinTries?.machine, `host-${box.id}`);
+  assert.equal(alarms.scheduled.length, 1);
+
+  bbReachable = true;
+  await boxes.release(THREAD, box.id, "thread archived");
+  assert.deepEqual(deleted, [`host-${box.id}`]);
+  assert.equal(alarms.scheduled.length, 0);
+
+  bbReachable = false;
+  const personal = await boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux" });
+  await boxes.idle();
+  const waitingPersonal = await waitFor(async () => {
+    const current = await boxes.find(personal.id);
+    return current?.joinTries?.failed === 1 && current.enrol.state === "enrolling" && !enrolment.isTrying(personal.id) ? current : null;
+  }, "personal box first status retry scheduled");
+  assert.equal(waitingPersonal.enrol.hostId, null);
+  assert.equal(waitingPersonal.joinTries?.machine, `host-${personal.id}`);
+
+  bbReachable = true;
+  await enrolment.provider().remove({ resource: { boxId: personal.id }, hostId: `host-${personal.id}` } as never);
+  await enrolment.machineDeleted(`host-${personal.id}`);
+  const stillKept = await boxes.find(personal.id);
+  assert.equal(stillKept?.state, "ready", "machine disappearance while waiting between retries is not treated as a person's removal");
+  assert.equal(stillKept?.joinTries?.machine, `host-${personal.id}`);
+});
