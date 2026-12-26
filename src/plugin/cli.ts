@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { PluginCliError, cliCommand, defineCli, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import { BoxError, OPERATOR, SPARES, describeError, holderWords, isAcquiring, type BoxRecord } from "../core/boxes.ts";
-import { boxHomeVolumeState, keptHomeThreadNotice } from "../core/kept-home.ts";
+import { effectiveMachineDeleteHome, homeNotDeletedWords, keptHomeThreadNotice, readHomeVolumeNow } from "../core/kept-home.ts";
 import { EVERYONE, NONE_SERVES_THREAD } from "../core/reserved.ts";
 import { kindsSetWords } from "../core/backend-kinds.ts";
 import { namedOnlyKindLine, onlyWhenNamedWords } from "../core/only-when-named.ts";
@@ -74,16 +74,6 @@ function removeMachineHomeOutcome(
   if (before.is === "volume") return { json: "deleted", note: ` Its home volume ${before.name} was deleted.` };
   if (before.is === "none") return { json: "none", note: deleteHome ? " It had no home volume." : "" };
   return { json: "unknown", note: ` ${PRODUCT} could not check whether it had a home volume.` };
-}
-
-async function readHomeVolumeNow(box: BoxRecord, backend: Backend | null): Promise<HomeVolumeState> {
-  if (backend?.homeVolumeNow) {
-    const resolved = await backend.homeVolumeNow(box.guest, box.keptHomeRef ?? box.id);
-    if (typeof resolved === "string" && resolved) return { is: "volume", name: resolved };
-    if (resolved === null) return { is: "none" };
-    return { is: "unknown" };
-  }
-  return boxHomeVolumeState(box, backend);
 }
 
 const deleteHomeOption = { "delete-home": { type: "boolean", description: "Delete the machine's home volume too, where its backend keeps one. Without it, the volume is kept." } } as const;
@@ -469,7 +459,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           ].join("\n"),
           options: jsonOption,
           async run({ options }) {
-            const machines = (await boxes.list(OPERATOR)).filter((box) => box.state !== "releasing" || box.error !== null || box.deleteHome === true).sort((a, b) => a.createdAt - b.createdAt);
+            const machines = (await boxes.list(OPERATOR)).filter((box) => box.state !== "releasing" || box.deleteHome === true).sort((a, b) => a.createdAt - b.createdAt);
             if (options.json) return json(machines.map(app.view));
             if (!machines.length) return out("You have no machines. bb box machines add <kind> adds one.");
             return out(machines.map(boxLine).join("\n"));
@@ -540,9 +530,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const box = await boxes.get(OPERATOR, positionals.machine);
               const idle = options.force ? await app.threadsOn(box) : await app.checkInUse(box, "Releasing");
               if (options["delete-kept"]) await app.snapshots.unkeepForRelease(box, BY_COMMAND);
-              const deleteHome = options["delete-home"] === true;
-              const unreadyKeptHome = Boolean(box.keptHomeRef) && (box.state === "failed" || box.readyAt === null);
-              const effectiveDeleteHome = deleteHome && !unreadyKeptHome;
+              const effectiveDeleteHome = effectiveMachineDeleteHome(box, options["delete-home"] === true);
               const backend = app.backends.get(box.backend) ?? null;
               const before = await readHomeVolumeNow(box, backend);
               const left = await boxes.release(OPERATOR, box.id, "removed with bb box machines remove", BY_COMMAND, { deleteHome: effectiveDeleteHome, byId: true });
@@ -552,7 +540,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               }
               const after = backend?.homeVolumeNow ? await readHomeVolumeNow(box, backend) : before;
               if (effectiveDeleteHome && after.is === "volume") {
-                const why = `Machine ${box.name} was removed, but its home volume ${after.name} was not deleted because another box holds it.`;
+                const why = homeNotDeletedWords(box.name, after.name);
                 return options.json ? { exitCode: 1, stdout: `${JSON.stringify({ ok: false, code: "home_in_use", error: why })}\n` } : { exitCode: 1, stderr: `${why}\n` };
               }
               const recordedDocker =

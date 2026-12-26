@@ -15,6 +15,27 @@ export function boxHomeVolumeState(
   return fromGuest;
 }
 
+export function effectiveMachineDeleteHome(box: Pick<BoxRecord, "keptHomeRef" | "state" | "readyAt">, deleteHome: boolean): boolean {
+  return deleteHome && !(Boolean(box.keptHomeRef) && (box.state === "failed" || box.readyAt === null));
+}
+
+export async function readHomeVolumeNow(
+  box: Pick<BoxRecord, "id" | "guest" | "keptHomeRef" | "keptHomeVolume">,
+  backend: Pick<Backend, "homeVolume" | "homeVolumeNow"> | null,
+): Promise<HomeVolumeState> {
+  if (backend?.homeVolumeNow) {
+    const resolved = await backend.homeVolumeNow(box.guest, box.keptHomeRef ?? box.id);
+    if (typeof resolved === "string" && resolved) return { is: "volume", name: resolved };
+    if (resolved === null) return { is: "none" };
+    return { is: "unknown" };
+  }
+  return boxHomeVolumeState(box, backend);
+}
+
+export function homeNotDeletedWords(machineName: string, volumeName: string): string {
+  return `Machine ${machineName} was removed, but its home volume ${volumeName} was not deleted because another box holds it.`;
+}
+
 const VALID_BOX_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
 export function validateKeptHomeId(home: string): string {
