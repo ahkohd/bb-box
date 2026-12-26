@@ -30,7 +30,7 @@ export const SPARE_BACKOFF_SHORT_CAP_MS = 4 * 60 * 60_000;
 export const SPARE_BACKOFF_LONG_CAP_MS = 24 * 60 * 60_000;
 export const SPARE_BACKOFF_STREAK_MS = 24 * 60 * 60_000;
 
-const EXTERNAL_STOP_EXIT_CODES = new Set([137, 143]);
+const EXTERNAL_STOP_EXIT_CODES = new Set([0, 137, 143]);
 const VALID_STAGES = new Set<string>(["start", "join", "after-ready"]);
 const VALID_FAULTS = new Set<string>(["host", "build", "join", "not-the-build", "unknown"]);
 

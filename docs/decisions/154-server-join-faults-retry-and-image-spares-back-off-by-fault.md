@@ -37,8 +37,8 @@ Finally, Docker's `#ready` shared one deadline computed before `place`, `network
 - Back off by fault using a ladder of 5 min, 15 min, 1 h and 4 h, then the cap:
   - Immediate `acquire` refusal with `no_capacity` (`BoxError` with `code: "no_capacity"` before recording a box), hand release, or replacement for size, settings, lease or a new build: no wait. Other `BoxError` refusals from `acquire` wait on the 24 h ladder with fault `"unknown"`.
   - `no_capacity` after the box was recorded, or an unreachable backend or transport: stage `"start"`, fault `"host"`, ladder capped at 4 h.
-  - Container main process exiting on start (`exited` or `dead`) with a known exit code other than 137 or 143: stage `"start"`, fault `"build"`, 24 h at once.
-  - Any other start error (including null exit code, exit code 137 or 143, non-exited container states, SSH timeout, ready timeout or wrong build): stage `"start"`, fault `"unknown"`, ladder capped at 24 h.
+  - Container main process exiting on start (`exited` or `dead`) with a known exit code other than 0, 137 or 143: stage `"start"`, fault `"build"`, 24 h at once.
+  - Any other start error (including null exit code, exit code 0 when a box's main process traps SIGTERM, 137 or 143, non-exited container states, SSH timeout, ready timeout or wrong build): stage `"start"`, fault `"unknown"`, ladder capped at 24 h.
   - Join giving up on a network or server problem: stage `"join"`, fault `"join"`, ladder capped at 4 h; any other join failure: stage `"join"`, fault `"unknown"`, ladder capped at 24 h.
   - Ready spare whose guest went or stopped unexpectedly: stage `"after-ready"`, fault `"not-the-build"`, ladder capped at 4 h.
 - Count failures as consecutive when they share `ref` and happen within 24 h of the previous wait's end. Delete the record when a spare of that build is claimed, and try a new build ref at once.

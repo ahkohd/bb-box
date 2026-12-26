@@ -404,7 +404,7 @@ its own work on the box is in progress.
   before it is enrolled. When an image's spare fails, `src/core/spare-backoff.ts`
   backs off by fault ([154](decisions/154-server-join-faults-retry-and-image-spares-back-off-by-fault.md)):
   24 hours at once only when the guest's main process exits on start with
-  a known exit code other than 137 or 143; a ladder of 5 min, 15 min, 1 h and 4 h capped at
+  a known exit code other than 0, 137 or 143; a ladder of 5 min, 15 min, 1 h and 4 h capped at
   4 hours for host, join or post-ready faults and at 24 hours for unknown
   faults; and no wait after an immediate `acquire` refusal, hand release
   or replacement. Claiming a spare of that build clears the record, a new

@@ -125,12 +125,13 @@ function makeSpareWorld(options: {
   };
 }
 
-test("start failure classification distinguishes host, build (known code other than 137 or 143) and unknown faults", () => {
+test("start failure classification distinguishes host, build (known code other than 0, 137 or 143) and unknown faults", () => {
   assert.equal(classifySpareStartFault(new BackendError("no_capacity", "No host memory")), "host");
   assert.equal(classifySpareStartFault(new DockerError("Cannot connect to the Docker daemon", true)), "host");
   assert.equal(classifySpareStartFault(new TransportError("unreachable", "The box did not answer")), "host");
   assert.equal(classifySpareStartFault(new GuestStartExitedError("The container stopped as it started (exited, exit code 1).", 1)), "build");
   assert.equal(classifySpareStartFault(new GuestStartExitedError("The container stopped as it started (exited, exit code unknown).", null)), "unknown");
+  assert.equal(classifySpareStartFault(new GuestStartExitedError("The container stopped as it started (exited, exit code 0).", 0)), "unknown");
   assert.equal(classifySpareStartFault(new GuestStartExitedError("The container stopped as it started (exited, exit code 137).", 137)), "unknown");
   assert.equal(classifySpareStartFault(new GuestStartExitedError("The container stopped as it started (exited, exit code 143).", 143)), "unknown");
   assert.equal(classifySpareStartFault(new Error("SSH timed out after 30 s")), "unknown");
@@ -186,7 +187,7 @@ test("Proxmox-shaped start no_capacity after recording (busy queue, no host memo
   }
 });
 
-test("container main process exit blocks for 24 h at once as build fault, while exit code 137 and SSH timeouts follow the 24 h ladder", async (t) => {
+test("container main process exit blocks for 24 h at once as build fault, while exit codes 0, 137, 143, null and SSH timeouts follow the 24 h ladder", async (t) => {
   const buildWorld = makeSpareWorld();
   t.after(() => buildWorld.boxes.dispose());
   buildWorld.setFault(() => new GuestStartExitedError("The container stopped as it started (exited, exit code 1).", 1));
@@ -207,13 +208,14 @@ test("container main process exit blocks for 24 h at once as build fault, while 
   const unknownWorld = makeSpareWorld();
   t.after(() => unknownWorld.boxes.dispose());
   const unknownFaults = [
+    () => new GuestStartExitedError("The container stopped as it started (exited, exit code 0).", 0),
     () => new GuestStartExitedError("The container stopped as it started (exited, exit code unknown).", null),
     () => new GuestStartExitedError("The container stopped as it started (exited, exit code 137).", 137),
     () => new GuestStartExitedError("The container stopped as it started (exited, exit code 143).", 143),
     () => new Error("SSH timed out after 30 s waiting for guest"),
     () => new Error("The container was not ready within 60 s."),
   ];
-  const expected = [...SPARE_BACKOFF_LADDER_MS, SPARE_BACKOFF_LONG_CAP_MS];
+  const expected = [...SPARE_BACKOFF_LADDER_MS, SPARE_BACKOFF_LONG_CAP_MS, SPARE_BACKOFF_LONG_CAP_MS];
   for (let i = 0; i < unknownFaults.length; i++) {
     unknownWorld.setFault(unknownFaults[i]!);
     await unknownWorld.boxes.keepSpares();
