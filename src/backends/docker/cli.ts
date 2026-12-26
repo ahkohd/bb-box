@@ -128,6 +128,7 @@ export interface ContainerInfo {
   /** created, running, paused, restarting, removing, exited or dead. */
   readonly status: string;
   readonly exitCode: number | null;
+  readonly restartCount?: number;
   /** From the container's limits; null without one. */
   readonly cores: number | null;
   readonly memoryMiB: number | null;
@@ -147,7 +148,7 @@ const SECURITY_OPTIONS_OMITTED = null;
 
 const CONTAINER_METADATA_WITHOUT_SECURITY_OPTIONS_FORMAT = [
   '{"Id":{{json .Id}},"Created":{{json .Created}},"Name":{{json .Name}},"Image":{{json .Image}},',
-  '"Config":{"Labels":{{json .Config.Labels}}},"State":{{json .State}},"Mounts":{{json .Mounts}},',
+  '"RestartCount":{{json .RestartCount}},"Config":{"Labels":{{json .Config.Labels}}},"State":{{json .State}},"Mounts":{{json .Mounts}},',
   '"NetworkSettings":{{json .NetworkSettings}},"HostConfig":{',
   '"Privileged":{{json .HostConfig.Privileged}},"NanoCpus":{{json .HostConfig.NanoCpus}},',
   '"Memory":{{json .HostConfig.Memory}},"CpusetCpus":{{json .HostConfig.CpusetCpus}},',
@@ -253,6 +254,7 @@ export function parseContainers(text: string): ContainerInfo[] {
       labels: strings(record(container.Config).Labels),
       status: typeof state.Status === "string" ? state.Status : "",
       exitCode: typeof state.ExitCode === "number" ? state.ExitCode : null,
+      restartCount: typeof container.RestartCount === "number" ? container.RestartCount : 0,
       cores: nanoCpus ? Math.round((nanoCpus / 1e9) * 100) / 100 : null,
       memoryMiB: memory ? Math.round(memory / MiB) : null,
       cpus: parseCpuList(typeof host.CpusetCpus === "string" ? host.CpusetCpus : null),

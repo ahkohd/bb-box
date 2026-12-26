@@ -14,7 +14,7 @@ import type { TryResult } from "./bakes.ts";
 import type { Draft } from "../core/draft.ts";
 import type { ImageVersions, ImageView, OwnImagesOf } from "./images.ts";
 import { FOLLOWED } from "../backends/versions.ts";
-import { OPERATOR, RELEASE_OR_DELETE_KEPT, agentHolderWords, extraFeatures, holderWords, renamedWords, type TransferAnswer, forkedFromWords, isAcquiring, resizingWords, stopWords, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
+import { ENROL_WAIT_MS, OPERATOR, RELEASE_OR_DELETE_KEPT, agentHolderWords, extraFeatures, holderWords, renamedWords, type TransferAnswer, forkedFromWords, isAcquiring, resizingWords, stopWords, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
 import type { ControlView } from "../core/control.ts";
 import type { Problem } from "../core/document.ts";
 import type { MovedCopy } from "../core/move.ts";
@@ -31,7 +31,7 @@ import { offeredWords } from "../core/mac-capabilities.ts";
 import { EVENT_WORDS_BYTES, KEPT_FOR_A_BOX_MS, eventSentence, utf8Prefix, type BoxEvent, type BoxLogView } from "../core/box-log.ts";
 import { byWords } from "../core/snapshot.ts";
 import type { Reach } from "../core/reach.ts";
-import { JOIN_TRIES, joiningWords } from "../core/join-tries.ts";
+import { JOIN_TRIES, joiningWords, silentSinceWords } from "../core/join-tries.ts";
 import { unnamedProblems } from "./unshown-input.ts";
 
 export type ReachView =
@@ -96,7 +96,7 @@ export interface BoxView {
   readonly address: string | null;
   readonly facts: readonly { readonly label: string; readonly value: string }[];
   readonly timings: Readonly<Record<string, number>>;
-  readonly enrol: { readonly state: EnrolState; readonly hostId: string | null; readonly error: string | null };
+  readonly enrol: { readonly state: EnrolState; readonly hostId: string | null; readonly error: string | null; readonly bbSilentSince?: number | null };
   readonly joinTries?: JoinTriesView | null;
   /** Its kind's boxes join BB as machines when enrolment is on; Windows kinds unless their backend's switch is off (#539). */
   readonly enrols: boolean;
@@ -850,9 +850,11 @@ export function boxDetail(box: BoxRecord, control?: ControlView): string {
           ? // A box made before its kind's boxes joined BB, as a Windows box made before #539, is not enrolled in place.
             `not enrolled: it was made while boxes of its kind did not join BB, and stays so until it is released. A new one joins BB when ${PRODUCT} enrols boxes`
           : "not enrolled",
-    enrolling: box.joinTries
-      ? `${joiningWords(box.joinTries, Date.now())}. Until it joins, box_run runs commands without the thread's access`
-      : `being added, which takes ${capabilities.os === "windows" ? "a minute or two" : "a few seconds"}. box_run waits for it, so commands have the thread's access`,
+    enrolling: box.enrol.bbSilentSince
+      ? `${silentSinceWords(box.enrol.bbSilentSince)}. Until it joins, box_run waits up to ${ENROL_WAIT_MS / 1000} s for it before each command`
+      : box.joinTries
+        ? `${joiningWords(box.joinTries, Date.now())}. Until it joins, box_run runs commands without the thread's access`
+        : `being added, which takes ${capabilities.os === "windows" ? "a minute or two" : "a few seconds"}. box_run waits for it, so commands have the thread's access`,
     enrolled: "enrolled",
     failed: `enrolment failed${box.enrol.error ? `: ${box.enrol.error}` : ""}`,
   };

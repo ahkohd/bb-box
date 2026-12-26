@@ -8,7 +8,7 @@ import { Badge, boxTitleBadges, deviceModelOf, EmptyPanel, OPERATOR, osName, SET
 import { BoxGlyph } from "./glyphs.tsx";
 import { THIS_BOX_THREAD, ThreadChips, threadName, threadTitle, WorkingMark } from "./thread-chips.tsx";
 import { JoinHelp, joinAdvice } from "./first-run.tsx";
-import { tryWords } from "../core/join-tries.ts";
+import { silentSinceWords, tryWords } from "../core/join-tries.ts";
 import { BoxMenu, type MenuAsk } from "./box-menu.tsx";
 import { ProblemLine, useMachineActions, useThreadBoxActions } from "./box-actions.tsx";
 import { controlWord } from "./status.ts";
@@ -363,7 +363,7 @@ function useAnnounceNew(said: readonly Said[], announce: (speech: string) => voi
   }, [keys]);
 }
 
-function Notices({ page, box, now, actions, announce }: { page: BoxPageState; box: BoxView; now: number; actions: PageActions; announce: (speech: string) => void }) {
+export function Notices({ page, box, now, actions, announce }: { page: BoxPageState; box: BoxView; now: number; actions: PageActions; announce: (speech: string) => void }) {
   const yours = page.owner === "yours";
   const gone = notInSettings(box);
   const unreachable = unreachableWhy(box);
@@ -467,7 +467,16 @@ function Notices({ page, box, now, actions, announce }: { page: BoxPageState; bo
       </PageNotice>,
     );
   }
-  const waiting = box.state === "ready" && box.enrol.state === "enrolling" && box.joinTries && box.joinTries.failed > 0 ? joiningSecond(box.joinTries, now) : null;
+  if (box.state === "ready" && box.enrol.state === "enrolling" && box.enrol.bbSilentSince) {
+    const words = `${silentSinceWords(box.enrol.bbSilentSince)}.`;
+    note("joining-silent", "BB has not answered", words);
+    notices.push(
+      <PageNotice key="joining-silent" tone="warn" title="BB has not answered">
+        {words}
+      </PageNotice>,
+    );
+  }
+  const waiting = box.state === "ready" && box.enrol.state === "enrolling" && !box.enrol.bbSilentSince && box.joinTries && box.joinTries.failed > 0 ? joiningSecond(box.joinTries, now) : null;
   if (waiting) {
     note("joining", "It has not joined BB yet", `Try ${box.joinTries!.failed} failed: ${box.joinTries!.words}`);
     notices.push(

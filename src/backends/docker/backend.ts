@@ -54,6 +54,7 @@ import {
   type GpuResize,
   type GpuRoom,
   type GuestFact,
+  GuestStartExitedError,
   type ResizeTarget,
   type SpareSettingsCheck,
   type Started,
@@ -92,7 +93,7 @@ import {
 import { sizesCheck } from "../fit.ts";
 import { endpointOf } from "../../host/relay.ts";
 import { ATTACH_PING, forwarderReason, isLocalhost, readAfterHalfClose } from "./attach.ts";
-import { DockerCli, LABELS, NO_SUCH, abortable, sshReuse, type ContainerInfo, type DockerInfo, type DockerResult } from "./cli.ts";
+import { DockerCli, DockerError, LABELS, NO_SUCH, abortable, sshReuse, type ContainerInfo, type DockerInfo, type DockerResult } from "./cli.ts";
 import { BOX_START, boxVolumeName, boxVolumesOf, containerName, createArgs, dockerVolumeCreateArgs, dockerVolumesOfArgs, HOME_FOLDER, HOME_LABEL, homeClaimName, homeVolumeCreateArgs, homeVolumeName, homeVolumesArgs, hostnameOf, isHomeClaimName, isParkedName, labelledHomeVolumesArgs, parkedName, REBUILD_ATTEMPT_LABEL, REBUILD_FROM_LABEL, VOLUME_OF, type BoxContainerSettings, type FirstStart } from "./box-container.ts";
 import { containersMountingVolume, inspectKeptHome, keptHomeProbeOf, removeUnstartedContainer, requireVolumesUnmounted, verifyVolumesAfterCreate, type KeptHomePlan, type KeptHomePlanResult } from "./kept-home.ts";
 import { containerLxcfsProbeArgs, lxcfsFromContainerProbe, lxcfsFromProbe, lxcfsProbeArgs, type LxcfsOnHost } from "./lxcfs.ts";
@@ -1539,7 +1540,7 @@ export class DockerBackend implements Backend {
   async acquire(box: BoxIdentity, previous: Guest | null, hooks: AcquireHooks, signal: AbortSignal): Promise<Guest> {
     const kind = this.#kind(box.kind);
     const image = box.from ?? this.#config.images[box.kind as DockerKind]!;
-    const deadline = Date.now() + (this.#options.readyTimeoutMs ?? kind.readyTimeoutMs);
+    const readyTimeoutMs = this.#options.readyTimeoutMs ?? kind.readyTimeoutMs;
     const name = containerName(box.boxId);
     const step: Step = async (stepName, run) => {
       const started = performance.now();
@@ -1666,7 +1667,7 @@ export class DockerBackend implements Backend {
         if (!missed.length) await hooks.starting();
         startedContainer = true;
         await step("start", () => this.#cli.ok(["container", "start", name], { timeoutMs: 120_000, signal }));
-        await step("ready", () => this.#ready(name, deadline, signal));
+        await step("ready", () => this.#ready(name, readyTimeoutMs, signal));
         const [container] = await this.#cli.inspect([name], signal);
         if (!container) throw new Error(`The container ${name} went from ${host} as it started.`);
         const profile = this.#config.codexSandbox?.apparmor ?? container.labels[LABELS.sandboxAppArmor];
@@ -2266,11 +2267,10 @@ export class DockerBackend implements Backend {
   }
 
   async startForForkCheck(guest: Guest, signal: AbortSignal): Promise<Started> {
-    const deadline = Date.now() + (this.#options.readyTimeoutMs ?? READY_TIMEOUT_MS);
     const found = await this.#owned(guest.ref, this.#boxOf(guest), signal);
     if (!found) throw this.#gone(guest);
     await this.#cli.ok(["container", "start", found.id], { timeoutMs: 120_000, signal });
-    await this.#ready(found.id, deadline, signal, HELD_FILE);
+    await this.#ready(found.id, this.#options.readyTimeoutMs ?? READY_TIMEOUT_MS, signal, HELD_FILE);
     const profile = found.labels[LABELS.sandboxAppArmor];
     if (profile) await this.#checkBoxSandbox(found.id, profile, signal);
     return this.#addressAfterStart(found.id, signal);
@@ -2278,13 +2278,12 @@ export class DockerBackend implements Backend {
 
   async armFork(guest: Guest, arming: ForkArming, signal?: AbortSignal): Promise<void> {
     if (arming !== "boot") return;
-    const deadline = Date.now() + (this.#options.readyTimeoutMs ?? READY_TIMEOUT_MS);
     const box = this.#boxOf(guest);
     const found = box ? await this.#owned(guest.ref, box, signal) : null;
     if (!box || !found) throw this.#gone(guest);
     await this.#restartPolicy(found.name, "unless-stopped", signal);
     await this.#releaseFork(found.name, box, signal);
-    await this.#ready(found.id, deadline, signal);
+    await this.#ready(found.id, this.#options.readyTimeoutMs ?? READY_TIMEOUT_MS, signal);
   }
 
   async #releaseFork(container: string, box: string, signal?: AbortSignal): Promise<void> {
@@ -2407,7 +2406,6 @@ export class DockerBackend implements Backend {
   }
 
   async start(guest: Guest, signal?: AbortSignal): Promise<Started | void> {
-    const deadline = Date.now() + (this.#options.readyTimeoutMs ?? READY_TIMEOUT_MS);
     const boxId = this.#boxOf(guest);
     const current = await this.#owned(guest.ref, boxId, signal);
     const found = current ?? (boxId ? await this.#recoverParked(guest, boxId, signal) : null);
@@ -2415,7 +2413,7 @@ export class DockerBackend implements Backend {
     this.#needRebuildGuest(guest, found.id);
     if (!(await this.#isGuestsContainer(guest, found, boxId, signal))) throw this.#gone(guest);
     await this.#cli.ok(["container", "start", found.id], { timeoutMs: 120_000, signal });
-    await this.#ready(found.id, deadline, signal);
+    await this.#ready(found.id, this.#options.readyTimeoutMs ?? READY_TIMEOUT_MS, signal);
     const profile = found.labels[LABELS.sandboxAppArmor];
     if (profile) {
       try {
@@ -4535,7 +4533,7 @@ export class DockerBackend implements Backend {
         throw this.#cli.error("docker container create", created);
       }
       await this.#cli.ok(["container", "start", name], { timeoutMs: 120_000, signal });
-      await this.#ready(name, Date.now() + (this.#options.readyTimeoutMs ?? kind.readyTimeoutMs), signal);
+      await this.#ready(name, this.#options.readyTimeoutMs ?? kind.readyTimeoutMs, signal);
       if (this.#config.codexSandbox) await this.#checkBoxSandbox(name, this.#config.codexSandbox.apparmor, signal);
       return { ref: name, command: new DockerTransport(this.#cli, name) };
     } catch (error) {
@@ -4691,16 +4689,39 @@ export class DockerBackend implements Backend {
   }
 
   /** Waits for the box's main process to say the box is up, in one `docker exec`. */
-  async #ready(ref: string, deadline: number, signal?: AbortSignal, file = READY_FILE): Promise<void> {
-    const seconds = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
+  async #ready(ref: string, timeoutMs: number, signal?: AbortSignal, file = READY_FILE): Promise<void> {
+    const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
     const script = `i=0; while [ ! -e ${file} ]; do i=$((i+1)); [ "$i" -le ${seconds * 10} ] || exit 3; sleep 0.1; done; echo bb-box-ready`;
     const result = await this.#cli.run(["exec", "--user", BOX_USER, ref, "/bin/sh", "-c", script], { timeoutMs: (seconds + 30) * 1000, signal });
     if (result.exitCode === 0 && result.stdout.includes("bb-box-ready")) return;
     if (result.exitCode === 0) throw new Error(`docker exec ended without an exit status: ${ref} printed nothing, so exit 0 is not the command's status.`);
     if (signal?.aborted) throw signal.reason;
-    const [found] = await this.#cli.inspect([ref], signal).catch(() => []);
+    const execError = result.exitCode !== 3 ? this.#cli.error("docker exec", result) : null;
+    if (execError?.unreachable) throw execError;
+    let [found] = await this.#cli.inspect([ref], signal).catch((error) => {
+      if (error instanceof DockerError && error.unreachable) throw error;
+      return [];
+    });
+    const endedOnStart = (container: ContainerInfo | undefined): boolean =>
+      !!container && (container.status === "exited" || container.status === "dead" || (container.status === "restarting" && container.exitCode !== null));
+    if (result.exitCode !== 3 && found && !endedOnStart(found) && (found.restartCount ?? 0) > 0) {
+      const inspectUntil = this.#now() + 3_000;
+      while (!endedOnStart(found) && this.#now() < inspectUntil) {
+        await pause(150, undefined, { signal }).catch(() => undefined);
+        if (signal?.aborted) throw signal.reason;
+        const [again] = await this.#cli.inspect([ref], signal).catch((error) => {
+          if (error instanceof DockerError && error.unreachable) throw error;
+          return [];
+        });
+        if (!again) break;
+        found = again;
+      }
+    }
     const logs = await this.#logs(ref, signal);
     const output = logs ? ` Its last output: ${logs}` : "";
+    if (found && endedOnStart(found)) {
+      throw new GuestStartExitedError(`The container ${ref} stopped as it started (${found.status}, exit code ${found.exitCode ?? "unknown"}).${output}`, found.exitCode);
+    }
     if (found && found.status !== "running") {
       throw new Error(`The container ${ref} stopped as it started (${found.status}, exit code ${found.exitCode ?? "unknown"}).${output}`);
     }

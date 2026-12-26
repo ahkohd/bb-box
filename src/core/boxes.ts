@@ -19,7 +19,8 @@
 import { factsOnly } from "./advice.ts";
 import { PRODUCT } from "../brand.ts";
 import { foldName, providerKeys, providerName, type ProviderWords } from "./provider-name.ts";
-import { waitingToJoin, type JoinTries } from "./join-tries.ts";
+import { joinProblem, waitingToJoin, type JoinTries } from "./join-tries.ts";
+import { classifySpareStartFault, imageSpareDoctorCheck, isImageSpareBlocked, nextImageSpareBackoff, parseImageSpareBackoff, type ImageSpareFault, type ImageSpareStage } from "./spare-backoff.ts";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { OfferedKind, WithheldOffer } from "../backends/index.ts";
 import { KIND_INFO, VM_FEATURES, currentKindId, featureWord, isEarlierKindId, kindRequest, vmOffersLast } from "../backends/kinds.ts";
@@ -231,8 +232,6 @@ type CheckedRebuild = Omit<RebuildCheck, "phase" | "replacement"> & { readonly p
 /** Reads /etc/environment, where an image's script sets the box's PATH and variables, as a new session would (049). */
 export const LOAD_ENVIRONMENT = "set -a; [ ! -r /etc/environment ] || . /etc/environment; set +a;";
 
-/** A spare of an image's build that failed is not made again from that build for this long (#440). */
-const SPARE_RETRY_MS = 24 * 60 * 60_000;
 const SPARE_SETTLE_RETRY_MS = 30 * 60_000;
 const spareFailedKey = (name: string, backend: string, kind: string) => `spares/image-failed/${name}/${backend}/${kind}`;
 
@@ -280,6 +279,7 @@ export interface BoxRecord {
   readonly error: string | null;
   readonly errorCode?: BoxErrorCode | null;
   readonly agentError?: { readonly of: string; readonly words: string } | null;
+  readonly spareStartFault?: ImageSpareFault | null;
   readonly createdAt: number;
   readonly readyAt: number | null;
   readonly releaseRequestedAt: number | null;
@@ -301,7 +301,7 @@ export interface BoxRecord {
   readonly timings: Readonly<Record<string, number>>;
   readonly waitingOn?: string | null;
   readonly agentWaitingOn?: string | null;
-  readonly enrol: { readonly state: EnrolState; readonly hostId: string | null; readonly error: string | null; readonly agentError?: string | null };
+  readonly enrol: { readonly state: EnrolState; readonly hostId: string | null; readonly error: string | null; readonly agentError?: string | null; readonly bbSilentSince?: number | null };
   readonly joinTries?: JoinTries | null;
   readonly identityReset?: IdentityResetFound | null;
   readonly removedMachineToCheck?: MachineToCheck | null;
@@ -1438,7 +1438,7 @@ const UNKNOWN_KIND: KindCapabilities = {
 const LOCAL_TIMEOUT_GRACE_MS = 10_000;
 const ENROL_POLL_MS = 250;
 /** Long enough for a Mac box's enrolment, which takes 8 to 10 s from ready. */
-const ENROL_WAIT_MS = 20_000;
+export const ENROL_WAIT_MS = 20_000;
 
 /** For releases whose progress nobody watches: leftovers the sweep finds, and guests whose box was forgotten. */
 const QUIET: ReleaseHooks = { resetting: async () => {}, timing: () => {} };
@@ -2413,7 +2413,7 @@ export class Boxes {
         return committed;
       });
       for (const old of removed) {
-        if (old.enrol.hostId && old.role !== "machine" && this.#deps.unenrol) {
+        if ((old.enrol.hostId || old.joinTries?.machine || old.joinTries?.problem === "server" || this.#deps.tryingToJoin?.(old.id)) && old.role !== "machine" && this.#deps.unenrol) {
           await this.#deps.unenrol(old).catch((error) => this.#deps.logError("unenrol replaced gone machine", error));
         }
       }
@@ -2792,6 +2792,7 @@ export class Boxes {
             if (box.state === "ready") this.#event(box, "ready", UNKNOWN_ACTOR, { at: claimedAt });
           });
           await this.#deps.kv.delete(recordKey(SPARES, box.id));
+          if (spare.image?.from) await this.#clearSpareFailed(spare.image.name, spare.backend, spare.kind, spare.image.from);
           this.#deps.notify(SPARES);
           return { box, from: spare.name };
         }
@@ -2866,21 +2867,19 @@ export class Boxes {
     return counts;
   }
 
-  /** The doctor's line for each image's spare the upkeep holds off, as a box of its build failed to start (#440). */
   async imageSpareChecks(): Promise<DoctorCheck[]> {
     const checks: DoctorCheck[] = [];
+    const now = this.#now();
+    const wants = this.#deps.imageSpares ? await this.#deps.imageSpares().catch(() => null) : null;
     for (const key of await this.#deps.kv.list("spares/image-failed/")) {
-      const failed = await this.#deps.kv.get<{ ref: string; at: number }>(key);
-      if (!failed || this.#now() - failed.at >= SPARE_RETRY_MS) continue;
+      const failed = parseImageSpareBackoff(await this.#deps.kv.get<unknown>(key));
+      if (!failed || now >= failed.until) continue;
       const [name = "", backend = "", kind = ""] = key.slice("spares/image-failed/".length).split("/");
-      const when = (at: number) => new Date(at).toISOString().slice(0, 16).replace("T", " ");
-      checks.push({
-        id: `spares.image.${name}.${backend}.${kind}`,
-        name: `Spare of ${name} for ${kind} on ${backend}`,
-        status: "warn",
-        detail: `A spare from its build ${failed.ref} failed to start at ${when(failed.at)} UTC, so ${PRODUCT} keeps none of that build until ${when(failed.at + SPARE_RETRY_MS)} UTC. Its boxes start from the build meanwhile.`,
-        fix: "The failed box's error is in bb box list --all. A new build of the image, as a changed script or the nightly rebuild makes, is tried at once.",
-      });
+      if (wants !== null) {
+        const current = wants.find((want) => want.name === name && want.backend === backend && want.kind === kind);
+        if (!current || current.ref !== failed.ref) continue;
+      }
+      checks.push(imageSpareDoctorCheck({ name, backend, kind }, failed));
     }
     return checks;
   }
@@ -3173,14 +3172,18 @@ export class Boxes {
     /** Kept spares, by kind, and an image's by image, backend and kind. */
     const slotOf = (spare: { image?: { name: string } | null; backend: string; kind: string }) => (spare.image ? `${spare.image.name}|${spare.backend}|${spare.kind}` : spare.kind);
     const kept = new Map<string, number>();
-    for (const spare of await this.list(SPARES)) {
+    for (const entry of await this.list(SPARES)) {
       // Claimed, but this record outlived the move.
-      if ((await this.#deps.kv.get<string>(indexKey(spare.id))) !== SPARES) {
-        await this.#deps.kv.delete(recordKey(SPARES, spare.id));
+      if ((await this.#deps.kv.get<string>(indexKey(entry.id))) !== SPARES) {
+        await this.#deps.kv.delete(recordKey(SPARES, entry.id));
         continue;
       }
-      if (spare.state === "releasing") continue;
-      if (await this.#adoptIfUsed(spare)) continue;
+      const initial = await this.#read(SPARES, entry.id);
+      if (!initial || initial.state === "releasing") continue;
+      if (await this.#adoptIfUsed(initial)) continue;
+      const tryingBefore = !!this.#deps.tryingToJoin?.(entry.id);
+      const spare = await this.#read(SPARES, entry.id);
+      if (!spare || spare.state === "releasing") continue;
       const slot = slotOf(spare);
       const count = kept.get(slot) ?? 0;
       if (this.#work.has(spare.id) && isActive(spare)) {
@@ -3188,17 +3191,29 @@ export class Boxes {
         continue;
       }
       if (this.#holdsNothing(spare)) {
-        // An image's spare that failed to start: its build is not tried for a spare again for a day (#440).
-        if (spare.state === "failed" && spare.image?.from) await this.#spareFailed(spare.image.name, spare.backend, spare.kind, spare.image.from);
+        if (spare.state === "failed" && spare.image?.from) {
+          await this.#spareFailed(spare.image.name, spare.backend, spare.kind, {
+            ref: spare.image.from,
+            boxName: spare.name,
+            error: spare.error ?? "The spare did not start.",
+            stage: "start",
+            fault: spare.spareStartFault ?? "unknown",
+          });
+        } else if (spare.state === "gone" && spare.image?.from) {
+          await this.#spareFailed(spare.image.name, spare.backend, spare.kind, {
+            ref: spare.image.from,
+            boxName: spare.name,
+            error: this.#recordedGoneReason(spare) ?? spare.error ?? "Its container or VM went.",
+            stage: "after-ready",
+            fault: "not-the-build",
+          });
+        }
         await this.#forget(spare);
         continue;
       }
       // No claim takes these: stopped, unless it waits so, or not enrolled when it should be, as when its machine was removed in BB.
-      const failed =
-        spare.state === "gone" ||
-        (spare.state === "stopped" && !this.#waitsStopped(spare)) ||
-        spare.enrol.state === "failed" ||
-        (spare.state === "ready" && spare.enrol.state === "off" && !spare.restoredAt && (await this.#enrols(spare)));
+      const joinTrying = spare.state === "ready" && (tryingBefore || !!this.#deps.tryingToJoin?.(spare.id));
+      let failed = await this.#spareIsFailed(spare, joinTrying);
       const expired = !failed && (await this.#spareLeaseEnded(spare));
       if (expired) {
         await this.#release(spare, "its lease ended");
@@ -3232,19 +3247,31 @@ export class Boxes {
         continue;
       }
       if (failed || unwanted || resized || old) {
-        // A spare of a build that failed is not made again from it for a day: no loop of making and releasing.
-        if (failed && image?.from) await this.#spareFailed(image.name, spare.backend, spare.kind, image.from);
+        let current = spare;
+        if (failed) {
+          const stillTryingBefore = !!this.#deps.tryingToJoin?.(spare.id);
+          const fresh = await this.#read(SPARES, spare.id);
+          if (!fresh || fresh.state === "releasing") continue;
+          const stillTrying = fresh.state === "ready" && (stillTryingBefore || !!this.#deps.tryingToJoin?.(spare.id));
+          failed = await this.#spareIsFailed(fresh, stillTrying);
+          current = fresh;
+          if (!failed && !unwanted && !resized && !old) {
+            kept.set(slot, count + 1);
+            continue;
+          }
+        }
+        if (failed && image?.from) await this.#spareFailed(image.name, current.backend, current.kind, this.#spareFailureFor(current, image.from));
         await this.#release(
-          spare,
+          current,
           failed
-            ? `no claim can take it, as it is ${spare.state} and its enrolment ${spare.enrol.state}`
+            ? `no claim can take it, as it is ${current.state} and its enrolment ${current.enrol.state}`
             : stale
-              ? `its image ${image!.name} is not in use, or its build on ${spare.backend} is not current`
+              ? `its image ${image!.name} is not in use, or its build on ${current.backend} is not current`
               : unwanted
-                ? `${PRODUCT} keeps ${count} spare ${image ? `${image.name} ` : ""}${spare.kind} boxes${image ? ` on ${spare.backend}` : ""}`
+                ? `${PRODUCT} keeps ${count} spare ${image ? `${image.name} ` : ""}${current.kind} boxes${image ? ` on ${current.backend}` : ""}`
                 : resized
                   ? "its kind's default size changed"
-                  : `its ${spare.kind} image on ${spare.backend} has a newer build`,
+                  : `its ${current.kind} image on ${current.backend} has a newer build`,
         );
         continue;
       }
@@ -3295,20 +3322,33 @@ export class Boxes {
     }
     for (const want of wants ?? []) {
       if (this.#disposed || this.onlyWhenNamed(want.backend) || (kept.get(slotOf({ image: want, backend: want.backend, kind: want.kind })) ?? 0) >= 1) continue;
-      const failed = await this.#deps.kv.get<{ ref: string; at: number }>(spareFailedKey(want.name, want.backend, want.kind));
-      if (failed && failed.ref === want.ref && this.#now() - failed.at < SPARE_RETRY_MS) continue;
+      const failed = parseImageSpareBackoff(await this.#deps.kv.get<unknown>(spareFailedKey(want.name, want.backend, want.kind)));
+      if (isImageSpareBlocked(failed, want.ref, this.#now())) continue;
       try {
         const made = await this.acquire({ threadId: SPARES, projectId: null, kind: want.kind, image: want.name, on: want.backend, who: byBbBox(`${PRODUCT} keeps a spare of image ${want.name}`) });
-        // The build changed as it was made: it would run the script at start, so it goes, and waits a day.
         if (made.image?.state !== "baked" || made.image.from !== want.ref) {
-          await this.#spareFailed(want.name, want.backend, want.kind, want.ref);
+          await this.#spareFailed(want.name, want.backend, want.kind, {
+            ref: want.ref,
+            boxName: made.name,
+            error: `Box ${made.name} did not start from ${want.name}'s current build ${want.ref} on ${want.backend}.`,
+            stage: "start",
+            fault: "unknown",
+          });
           await this.#release(made, `it did not start from ${want.name}'s current build on ${want.backend}`);
         }
       } catch (error) {
         const why = error instanceof Error ? error.message : String(error);
         this.#deps.log?.(`bb-box keeps no spare ${want.name} ${want.kind} box on ${want.backend} for now: ${why}`);
         // No room is not a failure of the build: the next upkeep tries again.
-        if (!(error instanceof BoxError && error.code === "no_capacity")) await this.#spareFailed(want.name, want.backend, want.kind, want.ref);
+        if (!(error instanceof BoxError) || error.code !== "no_capacity") {
+          await this.#spareFailed(want.name, want.backend, want.kind, {
+            ref: want.ref,
+            boxName: null,
+            error: why,
+            stage: "start",
+            fault: error instanceof BoxError ? "unknown" : classifySpareStartFault(error),
+          });
+        }
       }
     }
   }
@@ -3348,9 +3388,55 @@ export class Boxes {
     return current === false;
   }
 
-  /** Remembers that a spare of an image's build failed, so the upkeep makes none from it for a day (#440). */
-  async #spareFailed(name: string, backend: string, kind: string, ref: string): Promise<void> {
-    await this.#deps.kv.set(spareFailedKey(name, backend, kind), { ref, at: this.#now() });
+  async #spareIsFailed(spare: BoxRecord, joinTrying: boolean): Promise<boolean> {
+    return (
+      spare.state === "gone" ||
+      (spare.state === "stopped" && !this.#waitsStopped(spare)) ||
+      (!joinTrying && spare.enrol.state === "failed") ||
+      (!joinTrying && spare.state === "ready" && spare.enrol.state === "off" && !spare.restoredAt && (await this.#enrols(spare)))
+    );
+  }
+
+  #spareFailureFor(
+    spare: BoxRecord,
+    ref: string,
+  ): { readonly ref: string; readonly boxName: string; readonly error: string; readonly stage: ImageSpareStage; readonly fault: ImageSpareFault } {
+    if (spare.state === "gone") {
+      return { ref, boxName: spare.name, error: this.#recordedGoneReason(spare) ?? spare.error ?? "Its container or VM went.", stage: "after-ready", fault: "not-the-build" };
+    }
+    if (spare.state === "stopped" && !this.#waitsStopped(spare)) {
+      return { ref, boxName: spare.name, error: spare.unrequestedStop?.reason ?? spare.error ?? "The spare stopped.", stage: "after-ready", fault: "not-the-build" };
+    }
+    if (spare.enrol.state === "failed") {
+      const problem = spare.joinTries?.problem ?? joinProblem(spare.enrol.error ?? "")?.problem ?? null;
+      return {
+        ref,
+        boxName: spare.name,
+        error: spare.joinTries?.words.trim() || spare.enrol.error?.trim() || "The spare did not join BB.",
+        stage: "join",
+        fault: problem !== null ? "join" : "unknown",
+      };
+    }
+    return { ref, boxName: spare.name, error: spare.enrol.error ?? "Its BB machine was removed.", stage: "after-ready", fault: "not-the-build" };
+  }
+
+  async #spareFailed(
+    name: string,
+    backend: string,
+    kind: string,
+    failure: { readonly ref: string; readonly boxName: string | null; readonly error: string; readonly stage: ImageSpareStage; readonly fault: ImageSpareFault },
+  ): Promise<void> {
+    const key = spareFailedKey(name, backend, kind);
+    const previous = parseImageSpareBackoff(await this.#deps.kv.get<unknown>(key));
+    await this.#deps.kv.set(key, nextImageSpareBackoff(previous, { ...failure, now: this.#now() }));
+  }
+
+  async #clearSpareFailed(name: string, backend: string, kind: string, ref: string): Promise<void> {
+    const key = spareFailedKey(name, backend, kind);
+    const existing = await this.#deps.kv.get<unknown>(key);
+    if (!existing) return;
+    const parsed = parseImageSpareBackoff(existing);
+    if (!parsed || parsed.ref === ref) await this.#deps.kv.delete(key);
   }
 
   /**
@@ -3984,6 +4070,7 @@ export class Boxes {
         if (!this.#disposed) await this.#forkFailed(box, backend, error, timings);
         return;
       }
+      const spareStartFault = box.threadId === SPARES && box.image?.from ? classifySpareStartFault(error) : null;
       const guestKept = Boolean(box.keptHomeRef) && (Boolean(initial.guest) || (error instanceof Error && (error as Error & { guestKept?: boolean }).guestKept === true));
       const next = await this.update(box, (current) => {
         if (box.keptHomeRef && !isAcquiring(current)) return current.state === "releasing" ? { ...(guestKept ? {} : { guest: null }) } : {};
@@ -3992,7 +4079,17 @@ export class Boxes {
         const said = describeError(error, "Acquiring the box");
         const errorCode: BoxErrorCode | null = error instanceof KeptHomeRefusal || error instanceof BoxError ? error.code : null;
         const agentWords = agentMessageOf(error) === null ? null : { of: said, words: describeErrorForAgent(error, "Acquiring the box") };
-        return { state: "failed", ...(guestKept ? {} : { guest: null }), error: said, errorCode, agentError: agentWords, timings: { ...timings }, waitingOn: null, agentWaitingOn: null };
+        return {
+          state: "failed",
+          ...(guestKept ? {} : { guest: null }),
+          error: said,
+          errorCode,
+          agentError: agentWords,
+          ...(spareStartFault ? { spareStartFault } : {}),
+          timings: { ...timings },
+          waitingOn: null,
+          agentWaitingOn: null,
+        };
       });
       if (next?.state === "failed") this.#deps.logError("acquire", error);
       return;
@@ -4359,7 +4456,7 @@ export class Boxes {
     }
     // A thread's own box (role "machine") has a BB machine that BB owns and removes itself; deleting it
     // from here would wait on BB's removal, which waits on this release.
-    if (box.enrol.hostId && this.#deps.unenrol && box.role !== "machine") {
+    if ((box.enrol.hostId || box.joinTries?.machine || box.joinTries?.problem === "server" || this.#deps.tryingToJoin?.(box.id)) && this.#deps.unenrol && box.role !== "machine") {
       try {
         await this.#deps.unenrol(box);
       } catch (error) {

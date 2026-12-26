@@ -57,7 +57,7 @@ export const CHECKS = {
   "join.<box>": {
     name: "<box> joining BB",
     from: ["bb-box"],
-    what: `A box that did not join BB at its first try. ${PRODUCT} tries again after 30 s, 2 min, 10 min and 30 min, then every 30 minutes for up to 24 hours from the first failure, when what failed can pass, such as a DNS lookup that timed out. It warns while it tries, and when other boxes on the same backend joined. It fails once no box on the backend can reach BB, which is a setup problem.`,
+    what: `A box that did not join BB at its first try, or whose join has had no answer from BB for over a minute. ${PRODUCT} tries again after 30 s, 2 min, 10 min and 30 min, then every 30 minutes for up to 24 hours from the first failure, when what failed can pass, such as a DNS lookup that timed out. It warns while it tries, while BB does not answer, and when other boxes on the same backend joined. It fails once no box on the backend can reach BB, which is a setup problem.`,
   },
   "identity-reset.<box>": {
     name: "Identity reset of <box>",
@@ -97,7 +97,11 @@ export const CHECKS = {
     from: ["bb-box"],
     what: `A kind's spares (032, 063): how many ${PRODUCT} keeps, how many are ready or being made, and what each costs while it waits. For ios and android it says when spares are off, as they are by default. It warns when the kind has fewer than its count and why.`,
   },
-  "spares.image.<image>.<backend>.<kind>": { name: "Spare of <image> for <kind> on <backend>", from: ["bb-box"], what: `A project image's spare whose build failed to start a box, so ${PRODUCT} makes none of that build for a day. Its boxes start from the build meanwhile.` },
+  "spares.image.<image>.<backend>.<kind>": {
+    name: "Spare of <image> for <kind> on <backend>",
+    from: ["bb-box"],
+    what: `A project image's spare that did not start, did not join BB, or stopped or went after it was ready, so ${PRODUCT} waits before trying another spare of that build: 24 hours when the build appears at fault, or a rising wait otherwise. A box asked for meanwhile still uses that build.`,
+  },
 
   // Proxmox LXC and Proxmox QEMU.
   "proxmox.api": { name: "Proxmox API", from: ["proxmox-lxc", "proxmox-qemu"], what: `The API answers at its URL, with a certificate ${PRODUCT} trusts, and the token works.` },

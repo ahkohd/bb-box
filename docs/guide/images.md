@@ -27,7 +27,7 @@ To see a project's images, run `bb box image list` or `bb box image show`. To tr
 
 At first, the setup script runs as each new box starts, before the box is yours. This adds the script's time to the start.
 
-Once 2 boxes of the image have started on the same backend within 14 days, BB Box builds the image there in the background. The next box then starts from the build, with no wait for the script. An image can also be set to build straight away, or never.
+Once 2 boxes of the image have started on the same backend within 14 days, BB Box builds the image there in the background. The next box then starts from the build, with no wait for the script. While the image is in use, BB Box also keeps one spare of the build on each backend and kind it covers; if that spare fails, BB Box backs off by fault and reports the stage and error in `bb box doctor` (see [when a project image's spare fails](spares.md#when-a-project-images-spare-fails)). An image can also be set to build straight away, or never.
 
 When the script changes, BB Box builds the image again. A build that no box has started from for 30 days is deleted.
 

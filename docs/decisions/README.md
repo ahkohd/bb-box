@@ -158,3 +158,4 @@ which records still stand as written. The current design as a whole is in
 | [151](151-stored-unknown-backend-keys-are-kept-and-warn.md) | Stored unknown backend keys are kept and warn | Accepted; extends 029 |
 | [152](152-a-kept-home-volume-attaches-to-a-new-machine-with-a-new-box-id.md) | A kept home volume attaches to a new machine with a new box ID | Accepted; extends 146, 147 and 148; partly supersedes 146 on keeping a removed home volume unattached; [results](152-results.md) |
 | [153](153-bb-box-releases-a-joining-machine-only-when-a-person-removed-it.md) | BB Box releases a joining machine only when a person removed it | Accepted; extends 036 |
+| [154](154-server-join-faults-retry-and-image-spares-back-off-by-fault.md) | Server join faults retry without blaming the box, and image spares back off by fault | Accepted; extends 032, 049 and 153 |

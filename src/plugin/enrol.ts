@@ -46,7 +46,7 @@ import { daemonStarting, endThreadProcesses, hideBbConsoles, runWindowsCommand, 
 import { abortable } from "../core/abortable.ts";
 import { LINUX_LEAST_MEMORY_GIB, formatMiB } from "../core/sizes.ts";
 import { readIdentityResets, resetThatRemoved, type IdentityReset } from "../core/identity.ts";
-import { JOIN_TRIES, backendVerdict, dueToJoin, failedBeforeTries, gaveUpWords, joinProblem, nextTry, plainJoinFailure, tryWords, waitWords, waitingToJoin } from "../core/join-tries.ts";
+import { JOIN_TRIES, StatusRequestTimeoutError, backendVerdict, dueToJoin, errorCauseChain, failedBeforeTries, gaveUpWords, joinProblem, nextTry, plainJoinFailure, reachesBb, serverRequestSentence, tryWords, waitWords, waitingToJoin } from "../core/join-tries.ts";
 import { needsSignIn } from "./setup-offer.ts";
 import { PRODUCT } from "../brand.ts";
 
@@ -148,6 +148,12 @@ const MANUAL_PROVIDER_ID = "manual";
 const MANUAL_PREFIX = "manual-machine/";
 /** How long a manual machine may name no box before the sweep takes it for a leftover: an enrolment records it on the box first. */
 const MANUAL_GRACE_MS = 10 * 60_000;
+const AMBIGUOUS_CREATE_PREFIX = "ambiguous-create/";
+
+interface AmbiguousCreate {
+  readonly boxId: string;
+  readonly at: number;
+}
 
 interface ManualMachine {
   readonly boxId: string;
@@ -259,10 +265,17 @@ done
 `)}`;
 }
 
+export interface HostListItem {
+  readonly id: string;
+  readonly machineProviderId?: string | null;
+  readonly lifecycle: { readonly phase: string };
+}
+
 /** The parts of BB's host API enrolment uses. */
 export interface HostApi {
   experimental_create(args: { machineProviderId: string; key: string; inputs: { boxId: string } | null; wait: false }): Promise<HostState>;
   get(args: { hostId: string; signal?: AbortSignal }): Promise<HostState>;
+  list?(args?: { includeCreating?: boolean; signal?: AbortSignal }): Promise<readonly HostListItem[]>;
   update(args: { hostId: string; name: string }): Promise<unknown>;
   delete(args: { hostId: string }): Promise<unknown>;
   /** A pending machine's enrolment command, with its Windows form (#539). Null when it has none. */
@@ -288,6 +301,7 @@ export interface EnrolmentDeps {
   /** bb-box's storage, for the manual machines it made (#539). */
   readonly kv: BackendStorage;
   readonly hosts: () => HostApi;
+  getResource?(hostId: string): Promise<unknown>;
   bootstrap(request: { key: string; executor: MachineExecutor; report: Progress; signal: AbortSignal }): Promise<{ hostId: string }>;
   logError(operation: string, error: unknown): void;
   log?(message: string): void;
@@ -309,8 +323,10 @@ export interface EnrolmentDeps {
   /** How long a release waits for BB to finish removing a Windows box's manual machine (#539). */
   readonly manualRemoveMs?: number;
   readonly removalReadMs?: number;
+  readonly statusTimeoutMs?: number;
   readonly joinWaitsMs?: readonly number[];
   readonly joinAlarm?: JoinAlarm;
+  readonly retrySleep?: (ms: number) => Promise<void>;
   readonly now?: () => number;
 }
 
@@ -330,6 +346,8 @@ const VARIABLES_POLL_MS = 250;
 /** How many times bb-box asks BB to add a box while BB does not know its machine provider: about 30 s by default (#285). */
 const PROVIDER_TRIES = 6;
 const LEFTOVER_REMOVAL_TRIES = 50;
+const STATUS_TIMEOUT_MS = 30_000;
+const SILENCE_NOTICE_MS = 60_000;
 
 /** BB's answer while it does not know bb-box's machine provider, as for some seconds while the plugin restarts. */
 function isUnknownProvider(error: unknown): boolean {
@@ -506,6 +524,24 @@ function isNotFound(error: unknown): boolean {
   return status === 404 || code === "not_found" || /not found/i.test(error instanceof Error ? error.message : "");
 }
 
+class BbServerRequestError extends Error {
+  readonly serverSentence: string;
+  readonly causeChain: string;
+  constructor(error: unknown, sentence: string) {
+    super(sentence, { cause: error });
+    this.name = "BbServerRequestError";
+    this.serverSentence = sentence;
+    this.causeChain = errorCauseChain(error);
+  }
+}
+
+function nonServerEnrolDescription(error: unknown, action: string): string {
+  const described = describeError(error, action);
+  return /^Enrolling [^\n]+ failed: fetch failed\.?$/.test(described.trim())
+    ? `${action} failed in bootstrap: fetch failed`
+    : described;
+}
+
 export class Enrolment {
   readonly #deps: EnrolmentDeps;
   readonly #timeoutMs: number;
@@ -516,6 +552,7 @@ export class Enrolment {
   readonly #providerRetryMs: number;
   readonly #manualRemoveMs: number;
   readonly #removalReadMs: number;
+  readonly #statusTimeoutMs: number;
   /** Boxes whose enrolment this process is following. */
   readonly #following = new Set<string>();
   /** Boxes whose BB daemon this process is starting again. */
@@ -524,11 +561,13 @@ export class Enrolment {
   readonly #trying = new Set<string>();
   readonly #nextTries = new Map<string, () => void>();
   readonly #joinAlarm: JoinAlarm;
+  readonly #retrySleep: (ms: number) => Promise<void>;
   readonly #joinWaitsMs: readonly number[] | undefined;
   readonly #now: () => number;
   readonly #identityTurns = new Map<string, Promise<unknown>>();
   /** The steps of each enrolment this process is following. */
   readonly #phases = new Map<string, Phases>();
+  readonly #createdHosts = new Map<string, string>();
   readonly #stopping = new AbortController();
   readonly #stopped = new Promise<void>((resolve) => this.#stopping.signal.addEventListener("abort", () => resolve(), { once: true }));
 
@@ -543,7 +582,9 @@ export class Enrolment {
     this.#providerRetryMs = deps.providerRetryMs ?? 6_000;
     this.#manualRemoveMs = deps.manualRemoveMs ?? 2 * 60_000;
     this.#removalReadMs = deps.removalReadMs ?? 10_000;
+    this.#statusTimeoutMs = deps.statusTimeoutMs ?? STATUS_TIMEOUT_MS;
     this.#joinWaitsMs = deps.joinWaitsMs;
+    this.#retrySleep = deps.retrySleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.#now = deps.now ?? (() => Date.now());
     this.#joinAlarm = deps.joinAlarm ?? {
       set: (at, ring) => {
@@ -585,6 +626,17 @@ export class Enrolment {
     return AbortSignal.any([signal, this.#stopping.signal]);
   }
 
+  async #bbHostRequest<T>(call: () => Promise<T>): Promise<T> {
+    try {
+      return await call();
+    } catch (error) {
+      if (this.#isStopping(error)) throw error;
+      const sentence = serverRequestSentence(error);
+      if (sentence) throw new BbServerRequestError(error, sentence);
+      throw error;
+    }
+  }
+
   async #enrolFailure(raw: string): Promise<{ readonly error: string; readonly agentError?: string }> {
     const message = plainJoinFailure(raw);
     if (!needsSignIn(message)) return { error: message };
@@ -621,14 +673,15 @@ export class Enrolment {
           if (bbUrl) await transport.run(removeStaleApp(bbUrl), { timeoutMs: 30_000, signal }).catch((error) => this.#deps.logError("remove a stale BB app", error));
           if (box.capabilities.os !== "windows") await this.#setAside(box, transport, signal);
           await this.#keepDaemonPort(box, reach, signal);
-          await this.#deps.bootstrap({ key, executor: executor(transport, phases, reach.daemonKeptByHost?.installerEnvironment), report, signal });
+          const { hostId } = await this.#deps.bootstrap({ key, executor: executor(transport, phases, reach.daemonKeptByHost?.installerEnvironment), report, signal });
+          this.#createdHosts.set(box.id, hostId);
           await reach.daemonKeptByHost?.takeOver(signal);
           phases?.mark("bootstrapped");
           return { status: "created", name: machineName(box), resource: { boxId: box.id } };
         } catch (error) {
           signal.throwIfAborted();
           if (this.#isStopping(error)) return { status: "failed", message: `${PRODUCT} stopped while it installed BB in box ${box.name}; its next run installs it again.` };
-          const described = describeError(error, `Enrolling box ${box.name}`);
+          const described = nonServerEnrolDescription(error, `Enrolling box ${box.name}`);
           const failure = await this.#enrolFailure(described);
           if (failure.error !== described) this.#deps.log?.(described);
           // Kept on the box, so its row says why: BB removes the machine next, and that removal must not leave the box looking fine.
@@ -691,7 +744,7 @@ export class Enrolment {
     if (box.capabilities.os === "windows") {
       // BB's daemon runs on through a suspend, and its logon starts it after
       // a boot. BB refuses a reconnect while it shows the machine connected.
-      if ((await this.#deps.hosts().get({ hostId })).status === "connected") return;
+      if ((await this.#bbHostRequest(() => this.#deps.hosts().get({ hostId }))).status === "connected") return;
       // After a boot BB's logon entry starts the daemon, and a resumed box's daemon connects again by itself: BB's
       // reconnect command meanwhile could start a second supervisor beside it (#917). So bb-box waits for that first.
       const starting = await daemonStarting(transport, hostId, { timeoutMs: 30_000, signal: request.signal }).catch((error: unknown) => {
@@ -703,13 +756,10 @@ export class Enrolment {
         return;
       }
       // BB's reconnect command, in its Windows form (#539).
-      const reconnect = await this.#deps
-        .hosts()
-        .experimental_reconnect({ hostId, signal: request.signal })
-        .catch((error: unknown) => {
-          if (isConflict(error)) return null;
-          throw error;
-        });
+      const reconnect = await this.#bbHostRequest(() => this.#deps.hosts().experimental_reconnect({ hostId, signal: request.signal })).catch((error: unknown) => {
+        if (isConflict(error)) return null;
+        throw error;
+      });
       if (!reconnect) return;
       if (!reconnect.windowsCommand) throw new Error(`BB gave no Windows command to start BB's daemon in box ${box.name} again.`);
       const result = await runWindowsCommand(transport, reconnect.windowsCommand, { timeoutMs: this.#timeoutMs, signal: request.signal });
@@ -738,7 +788,7 @@ export class Enrolment {
    */
   async #enrolWindows(box: BoxRecord, hostId: string, phases: Phases): Promise<void> {
     await this.#rename(box, hostId);
-    const enrolment = await this.#deps.hosts().experimental_getEnrollmentCommand({ hostId });
+    const enrolment = await this.#bbHostRequest(() => this.#deps.hosts().experimental_getEnrollmentCommand({ hostId }));
     if (!enrolment?.windowsCommand) throw new Error(`BB gave no Windows enrolment command for box ${box.name}'s machine ${hostId}.`);
     const transport = await this.#transport(box);
     phases.mark("install");
@@ -829,9 +879,11 @@ export class Enrolment {
         const recorded = await this.#deps.boxes.update(box, () => ({ enrol: { state: "enrolling", hostId: host.id, error: null } }));
         // Released meanwhile: its release did not know the machine yet.
         if (!recorded || recorded.state === "releasing") {
+          await this.#clearAmbiguousCreate(box.id);
           await this.#remove(host.id);
           return false;
         }
+        await this.#clearAmbiguousCreate(box.id);
         current = recorded;
         // The thread's access needs only the machine's ID, so on Windows too it is set up while BB's installer runs,
         // which takes most of a minute there, not once it has.
@@ -863,11 +915,13 @@ export class Enrolment {
       }
     } catch (error) {
       if (this.#isStopping(error)) return false;
+      const serverError = error instanceof BbServerRequestError ? error : null;
+      if (serverError) this.#deps.log?.(`Enrolling box ${box.name}: ${serverError.serverSentence} Cause: ${serverError.causeChain}.`);
       this.#deps.logError("enrol", error);
       // A Windows box's manual machine is bb-box's to remove: none may stay in BB's list (#539).
       const manual = box.capabilities.os === "windows" ? (await this.#deps.boxes.find(box.id))?.enrol.hostId : null;
       if (manual) await this.#remove(manual).catch((removal) => this.#deps.logError("enrol", removal));
-      const failure = await this.#enrolFailure(describeError(error, "Enrolling the box"));
+      const failure = serverError ? { error: serverError.serverSentence } : await this.#enrolFailure(nonServerEnrolDescription(error, "Enrolling the box"));
       await this.#deps.boxes
         .update(box, (current) => ({
           enrol:
@@ -888,31 +942,74 @@ export class Enrolment {
     return true;
   }
 
+  async #statusGet(hostId: string): Promise<HostState> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new StatusRequestTimeoutError(`Status request to BB's server timed out after ${Math.max(1, Math.round(this.#statusTimeoutMs / 1000))} s`));
+    }, this.#statusTimeoutMs);
+    timer.unref?.();
+    const signal = this.#untilStopping(controller.signal);
+    try {
+      return await this.#bbHostRequest(() => abortable(this.#deps.hosts().get({ hostId, signal }), signal));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /**
    * Asks BB to add the box as a machine. While the plugin restarts, BB can
    * say for some seconds that it knows no such machine provider, so bb-box
    * asks again then. Null when the box was released meanwhile.
    */
   async #create(box: BoxRecord): Promise<HostState | null> {
-    if (box.capabilities.os === "windows") {
-      const host = await this.#deps.hosts().experimental_create({ machineProviderId: MANUAL_PROVIDER_ID, key: box.id, inputs: null, wait: false });
-      await this.#deps.kv.set(`${MANUAL_PREFIX}${host.id}`, { boxId: box.id, at: this.#now() } satisfies ManualMachine);
-      return host;
-    }
+    const isWindows = box.capabilities.os === "windows";
+    const deadline = this.#now() + this.#timeoutMs;
+    this.#createdHosts.delete(box.id);
+    if (!isWindows) await this.#deps.kv.set(`${AMBIGUOUS_CREATE_PREFIX}${box.id}`, { boxId: box.id, at: this.#now() } satisfies AmbiguousCreate);
     for (let attempt = 1; ; attempt++) {
       try {
-        return await this.#deps.hosts().experimental_create({ machineProviderId: MACHINE_PROVIDER_ID, key: box.id, inputs: { boxId: box.id }, wait: false });
+        const host = await this.#bbHostRequest(() =>
+          isWindows
+            ? this.#deps.hosts().experimental_create({ machineProviderId: MANUAL_PROVIDER_ID, key: box.id, inputs: null, wait: false })
+            : this.#deps.hosts().experimental_create({ machineProviderId: MACHINE_PROVIDER_ID, key: box.id, inputs: { boxId: box.id }, wait: false }),
+        );
+        if (isWindows) await this.#deps.kv.set(`${MANUAL_PREFIX}${host.id}`, { boxId: box.id, at: this.#now() } satisfies ManualMachine);
+        return host;
       } catch (error) {
+        if (this.#isStopping(error)) throw error;
         const removing = isStillRemoving(error);
+        const unknownProvider = !isWindows && isUnknownProvider(error);
+        const serverError = error instanceof BbServerRequestError ? error : null;
+        if (!isWindows && serverError) await this.#deps.kv.set(`${AMBIGUOUS_CREATE_PREFIX}${box.id}`, { boxId: box.id, at: this.#now() } satisfies AmbiguousCreate);
+        if (!isWindows && !serverError && !removing && !this.#createdHosts.has(box.id)) await this.#clearAmbiguousCreate(box.id);
         const tries = removing ? LEFTOVER_REMOVAL_TRIES : PROVIDER_TRIES;
-        if ((!isUnknownProvider(error) && !removing) || attempt >= tries) throw error;
-        const why = removing ? "BB is still removing the machine of a join that was cut short" : `BB does not know ${PRODUCT}'s machine provider yet, as while the plugin restarts`;
+        const serverTimedOut = serverError !== null && this.#now() + this.#providerRetryMs >= deadline;
+        if ((!unknownProvider && !removing && !serverError) || attempt >= tries || serverTimedOut) {
+          if (!isWindows && serverError) {
+            const current = await this.#deps.boxes.find(box.id);
+            if (!current || current.state === "releasing") {
+              this.#deps.log?.(`Enrolling box ${box.name}: ${serverError.serverSentence} Cause: ${serverError.causeChain}.`);
+              await this.#cleanupAmbiguousCreate(box.id).catch((cleanupError) => this.#deps.logError("remove an ambiguous box machine", cleanupError));
+              return null;
+            }
+          }
+          throw error;
+        }
+        if (serverError) this.#deps.log?.(`Enrolling box ${box.name}: ${serverError.serverSentence} Cause: ${serverError.causeChain}.`);
+        const why = removing
+          ? "BB is still removing the machine of a join that was cut short"
+          : serverError
+            ? serverError.serverSentence.replace(/\.$/, "")
+            : `BB does not know ${PRODUCT}'s machine provider yet, as while the plugin restarts`;
         this.#deps.log?.(`Enrolling box ${box.name}: ${why}. Asking again in ${this.#providerRetryMs / 1000} s, ${tries - attempt} more times at most.`);
       }
-      await Promise.race([new Promise((resolve) => setTimeout(resolve, this.#providerRetryMs)), this.#stopped]);
+      await Promise.race([this.#retrySleep(this.#providerRetryMs), this.#stopped]);
       this.#stopping.signal.throwIfAborted();
       const current = await this.#deps.boxes.find(box.id);
-      if (!current || current.state === "releasing") return null;
+      if (!current || current.state === "releasing") {
+        if (!isWindows) await this.#cleanupAmbiguousCreate(box.id).catch((cleanupError) => this.#deps.logError("remove an ambiguous box machine", cleanupError));
+        return null;
+      }
     }
   }
 
@@ -923,15 +1020,61 @@ export class Enrolment {
    */
   async #follow(box: BoxRecord, phases: Phases, access: Promise<void>): Promise<"start over" | void> {
     const hostId = box.enrol.hostId!;
-    const deadline = this.#now() + this.#timeoutMs;
+    let deadline = this.#now() + this.#timeoutMs;
     /** When the waits for the box's access ended. */
     let waitsEnded: number | undefined;
+    let loggedSilence = false;
+    let loggedPastDeadline = false;
+    let silentSince: number | null = box.enrol.bbSilentSince ?? null;
+    let recordedSilentSince: number | null = box.enrol.bbSilentSince ?? null;
+    let silenceEnded: number | undefined;
     for (;;) {
       this.#stopping.signal.throwIfAborted();
       const current = await this.#deps.boxes.find(box.id);
       if (current?.state === "ready" && current.enrol.state === "enrolling" && !current.enrol.hostId) return "start over";
       if (!current || current.state === "releasing" || current.enrol.hostId !== hostId || current.enrol.state === "failed") return;
-      const host = await this.#deps.hosts().get({ hostId });
+      let host: HostState;
+      const pollStarted = this.#now();
+      try {
+        host = await this.#statusGet(hostId);
+        if (loggedSilence || silentSince !== null || recordedSilentSince !== null || current.enrol.bbSilentSince) {
+          loggedSilence = false;
+          loggedPastDeadline = false;
+          silentSince = null;
+          if (recordedSilentSince !== null || current.enrol.bbSilentSince) {
+            recordedSilentSince = null;
+            await this.#deps.boxes.update(box, (latest) =>
+              latest.enrol.state !== "enrolling" || latest.enrol.hostId !== hostId ? {} : { enrol: { ...latest.enrol, bbSilentSince: null } },
+            );
+          }
+          silenceEnded = this.#now();
+          deadline = Math.max(deadline, silenceEnded + this.#variablesWaitMs);
+        }
+      } catch (error) {
+        this.#stopping.signal.throwIfAborted();
+        if (this.#isStopping(error) || isNotFound(error)) throw error;
+        if (!(error instanceof BbServerRequestError)) throw error;
+        if (silentSince === null) silentSince = pollStarted;
+        if (!loggedSilence) {
+          loggedSilence = true;
+          this.#deps.log?.(`Enrolling box ${current.name}: ${error.serverSentence} Cause: ${error.causeChain}. Keeping machine ${hostId} and polling on.`);
+        }
+        if (recordedSilentSince === null && this.#now() - silentSince > SILENCE_NOTICE_MS) {
+          const since = silentSince;
+          const marked = await this.#deps.boxes.update(box, (latest) =>
+            latest.enrol.state !== "enrolling" || latest.enrol.hostId !== hostId ? {} : { enrol: { ...latest.enrol, bbSilentSince: since } },
+          );
+          if (marked?.enrol.bbSilentSince === since) recordedSilentSince = since;
+        }
+        if (!loggedPastDeadline && this.#now() > deadline) {
+          loggedPastDeadline = true;
+          this.#deps.log?.(
+            `Enrolling box ${current.name}: BB still does not answer after ${Math.round(this.#timeoutMs / 60_000)} minutes: ${error.serverSentence} Keeping machine ${hostId} and asking on.`,
+          );
+        }
+        await Promise.race([phases.sleep(this.#pollMs), this.#stopped]);
+        continue;
+      }
       this.#stopping.signal.throwIfAborted();
       const phase = host.lifecycle.phase;
       if (phase === "active" && host.status === "connected" && waitsEnded === undefined) {
@@ -990,7 +1133,8 @@ export class Enrolment {
       // within as long as an enrolment waits for the variables, the daemon
       // stopped, and the box is not a BB machine (#286).
       const from = waitsEnded ?? phases.marks.get("bootstrapped");
-      if (from !== undefined && this.#now() - from > this.#variablesWaitMs) {
+      const waitFrom = from !== undefined && silenceEnded !== undefined ? Math.max(from, silenceEnded) : from;
+      if (waitFrom !== undefined && this.#now() - waitFrom > this.#variablesWaitMs) {
         const reason =
           (waitsEnded !== undefined
             ? `BB's daemon in box ${current.name} stopped soon after it connected, and BB did not show the machine connected again within ${waited(this.#variablesWaitMs)}.`
@@ -1074,9 +1218,67 @@ export class Enrolment {
 
   /** Removes a box's machine from BB, before its release. */
   async unenrol(box: BoxRecord): Promise<void> {
-    if (!box.enrol.hostId) return;
-    if (box.capabilities.os === "windows") await this.#endThreads(box);
-    await this.#remove(box.enrol.hostId);
+    this.#nextTries.get(box.id)?.();
+    this.#nextTries.delete(box.id);
+    const hostId = box.enrol.hostId ?? box.joinTries?.machine;
+    if (hostId) {
+      await this.#clearAmbiguousCreate(box.id);
+      if (box.capabilities.os === "windows") await this.#endThreads(box);
+      await this.#remove(hostId);
+      return;
+    }
+    await this.#cleanupAmbiguousCreate(box.id);
+  }
+
+  async #clearAmbiguousCreate(boxId: string): Promise<void> {
+    this.#createdHosts.delete(boxId);
+    await this.#deps.kv.delete(`${AMBIGUOUS_CREATE_PREFIX}${boxId}`);
+  }
+
+  async #findBoxHost(boxId: string): Promise<string | null> {
+    const hosts = this.#deps.hosts();
+    const getResource = this.#deps.getResource;
+    if (!hosts.list || !getResource) return null;
+    for (const host of await hosts.list({ includeCreating: true })) {
+      if (host.machineProviderId !== MACHINE_PROVIDER_ID || GONE_PHASES.has(host.lifecycle.phase)) continue;
+      let resource: unknown;
+      try {
+        resource = await getResource(host.id);
+      } catch (error) {
+        if (isNotFound(error)) continue;
+        throw error;
+      }
+      if ((resource as { readonly boxId?: unknown } | null)?.boxId === boxId) return host.id;
+    }
+    return null;
+  }
+
+  async #cleanupAmbiguousCreate(boxId: string): Promise<void> {
+    const key = `${AMBIGUOUS_CREATE_PREFIX}${boxId}`;
+    const pending = await this.#deps.kv.get<AmbiguousCreate>(key);
+    const remembered = this.#createdHosts.get(boxId) ?? null;
+    if (!pending && !remembered) return;
+    const hostId = remembered ?? (await this.#findBoxHost(boxId));
+    if (hostId) {
+      await this.#remove(hostId);
+      this.#createdHosts.delete(boxId);
+      await this.#deps.kv.delete(key);
+      return;
+    }
+    await this.#deps.kv.delete(key);
+  }
+
+  async #sweepAmbiguousCreates(signal?: AbortSignal): Promise<void> {
+    for (const key of await this.#deps.kv.list(AMBIGUOUS_CREATE_PREFIX)) {
+      if (signal?.aborted) return;
+      const boxId = key.slice(AMBIGUOUS_CREATE_PREFIX.length);
+      const box = await this.#deps.boxes.find(boxId);
+      if (box && box.state !== "releasing" && box.state !== "gone" && box.state !== "failed") {
+        if (box.enrol.hostId) await this.#clearAmbiguousCreate(boxId);
+        continue;
+      }
+      await this.#cleanupAmbiguousCreate(boxId).catch((error) => this.#deps.logError("sweep ambiguous creates", error));
+    }
   }
 
   /**
@@ -1169,7 +1371,8 @@ export class Enrolment {
       }
       const box = made ? await this.#deps.boxes.find(made.boxId) : null;
       const gone = !box || box.state === "releasing" || box.state === "gone" || box.state === "failed";
-      const unnamed = !!box && box.enrol.hostId !== hostId && this.#now() - (made?.at ?? 0) > MANUAL_GRACE_MS;
+      const owned = !!box && (box.enrol.hostId === hostId || box.joinTries?.machine === hostId);
+      const unnamed = !!box && !owned && this.#now() - (made?.at ?? 0) > MANUAL_GRACE_MS;
       if (!made || gone || unnamed) {
         this.#deps.log?.(`Removing BB machine ${hostId}, a manual machine bb-box made for a Windows box: ${box ? `box ${box.name} no longer uses it` : "its box is gone"}.`);
         await this.#remove(hostId, 0).catch((error) => this.#deps.logError("sweep manual machines", error));
@@ -1239,7 +1442,7 @@ export class Enrolment {
     const deadline = this.#now() + ms;
     for (;;) {
       if (signal?.aborted) return false;
-      if ((await abortable(this.#deps.hosts().get({ hostId }), signal)).status === "connected") return true;
+      if ((await this.#bbHostRequest(() => abortable(this.#deps.hosts().get({ hostId }), signal))).status === "connected") return true;
       if (this.#now() >= deadline) return false;
       await new Promise((resolve) => setTimeout(resolve, this.#pollMs));
     }
@@ -1288,6 +1491,7 @@ export class Enrolment {
   async sweep(signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) return;
     await this.#sweepManual(signal).catch((error) => this.#deps.logError("sweep manual machines", error));
+    await this.#sweepAmbiguousCreates(signal).catch((error) => this.#deps.logError("sweep ambiguous creates", error));
     const all = await this.#deps.boxes.all();
     for (const box of all) {
       if (box.state !== "ready") continue;
@@ -1360,6 +1564,7 @@ export class Enrolment {
     if (!box) return null;
     if (recoveryPending(box)) return box.identityReset!.machine === machine ? "recover" : null;
     if (box.enrol.hostId && box.enrol.hostId !== machine) return null;
+    if (this.#createdHosts.get(boxId) === machine) await this.#clearAmbiguousCreate(boxId);
     const seen = identityState(box);
     const wasItsMachine = (current: BoxRecord) => current.enrol.hostId === machine && current.enrol.state !== "failed";
     const waitsForThisCheck = (current: BoxRecord) => current.enrol.hostId === null && current.enrol.state === "off" && current.removedMachineToCheck?.machine === machine;
@@ -1404,7 +1609,7 @@ export class Enrolment {
       if (message === null) return firstAttempt ? { by: "person" } : { by: "unknown", why: "BB gives no reason, and this is not its first try to remove the machine, after which it no longer says" };
       return typeof message === "string" && message.trim() ? { by: "BB", why: message } : { by: "unknown", why: "BB gave no reason that can be read" };
     } catch (error) {
-      return { by: "unknown", why: error instanceof Error ? error.message : String(error) };
+      return { by: "unknown", why: errorCauseChain(error) };
     }
   }
 
@@ -1496,9 +1701,17 @@ export class Enrolment {
       current.enrol.state !== "failed"
         ? {}
         : {
-            joinTries: { failed, next: planned.next, words: found.sentence, problem: found.problem, setup: planned.setup, machine: current.enrol.hostId, since },
+            joinTries: {
+              failed,
+              next: planned.next,
+              words: found.sentence,
+              problem: found.problem,
+              setup: planned.setup,
+              machine: current.enrol.hostId ?? current.joinTries?.machine ?? null,
+              since,
+            },
             enrol: planned.gaveUp
-              ? { state: "failed", hostId: null, error: gaveUpWords({ sentence: found.sentence, failed, verdict, backendLabel: current.backendLabel, setup: planned.setup, stopped }) }
+              ? { state: "failed", hostId: null, error: gaveUpWords({ sentence: found.sentence, failed, verdict, backendLabel: current.backendLabel, setup: planned.setup, stopped, problem: found.problem }) }
               : { state: "enrolling", hostId: null, error: null },
           },
     );
@@ -1508,7 +1721,7 @@ export class Enrolment {
     const after = when ?? `${PRODUCT} gave up, ${waitWords(now - since)} after the first failure of this round.`;
     this.#deps.log?.(
       planned.gaveUp
-        ? `Box ${settled.name} did not join BB after ${failed} ${failed === 1 ? "try" : "tries"}${planned.setup ? `, and no box on ${settled.backendLabel} reaches BB` : verdict === "others joined" ? `, while other boxes on ${settled.backendLabel} joined` : ""}: ${found.sentence} ${after}`
+        ? `Box ${settled.name} did not join BB after ${failed} ${failed === 1 ? "try" : "tries"}${planned.setup ? `, and no box on ${settled.backendLabel} reaches BB` : verdict === "others joined" && reachesBb(found.problem) ? `, while other boxes on ${settled.backendLabel} joined` : ""}: ${found.sentence} ${after}`
         : `Box ${settled.name} did not join BB at try ${failed} of ${JOIN_TRIES}: ${found.sentence} ${after}`,
     );
   }
@@ -1578,7 +1791,7 @@ export class Enrolment {
 
   async #machineInBb(hostId: string): Promise<MachineInBb> {
     try {
-      const host = await this.#deps.hosts().get({ hostId });
+      const host = await this.#statusGet(hostId);
       if (GONE_PHASES.has(host.lifecycle.phase)) return "gone";
       return host.lifecycle.phase === "active" ? "live" : "adding";
     } catch (error) {
@@ -1626,12 +1839,27 @@ export class Enrolment {
       if (!box || box.role === "machine" || !dueToJoin(box, this.#now())) return;
       const left = box.joinTries!.machine ?? (box.enrol.state === "failed" ? box.enrol.hostId : null);
       const known = namedMachine(box);
-      if (known && (await this.#keptAsMachine(box, known)) !== "gone") {
-        if ((await this.#deps.boxes.find(boxId))?.enrol.state === "enrolled") return;
-        const at = this.#now() + RETIRE_AGAIN_MS;
-        await this.#deps.boxes.update(box, (current) => (current.joinTries ? { joinTries: { ...current.joinTries, next: at } } : {}));
-        this.#tryAt(boxId, at);
-        return;
+      if (known) {
+        let found: MachineInBb;
+        try {
+          found = await this.#keptAsMachine(box, known);
+        } catch (error) {
+          if (this.#isStopping(error)) return;
+          if (!(error instanceof BbServerRequestError)) throw error;
+          this.#deps.log?.(`Adding box ${box.name} to BB again: ${error.serverSentence} Cause: ${error.causeChain}.`);
+          this.#deps.logError("try again to add a box to BB", error);
+          const at = this.#now() + RETIRE_AGAIN_MS;
+          await this.#deps.boxes.update(box, (current) => (current.joinTries ? { joinTries: { ...current.joinTries, next: at } } : {}));
+          this.#tryAt(boxId, at);
+          return;
+        }
+        if (found !== "gone") {
+          if ((await this.#deps.boxes.find(boxId))?.enrol.state === "enrolled") return;
+          const at = this.#now() + RETIRE_AGAIN_MS;
+          await this.#deps.boxes.update(box, (current) => (current.joinTries ? { joinTries: { ...current.joinTries, next: at } } : {}));
+          this.#tryAt(boxId, at);
+          return;
+        }
       }
       if (left && !(await this.#retire(left))) {
         const at = this.#now() + RETIRE_AGAIN_MS;

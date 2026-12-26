@@ -15,7 +15,7 @@ import { Backends, DRIVERS, driverKinds, offerChecks, overlapChecks } from "../b
 import { currentKindId, KIND_INFO } from "../backends/kinds.ts";
 import type { BackendInSettings, WhatBackendsMake } from "./box-stats-store.ts";
 import { providerName } from "../core/provider-name.ts";
-import { joinChecks, joiningWords } from "../core/join-tries.ts";
+import { errorCauseChain, joinChecks, joiningWords, silentSinceWords } from "../core/join-tries.ts";
 import type { BackendDriver, DoctorReport, GpuMarking, GuestOs, MachineAccess, PluginRpcAccess } from "../backends/types.ts";
 import { boxResizing, recordedGpu } from "../core/gpu.ts";
 import { warmChecks } from "../backends/warm.ts";
@@ -450,6 +450,7 @@ export interface SetupOptions {
   /** How long a release waits for BB to finish removing a Windows box's manual machine. */
   readonly manualRemoveMs?: number;
   readonly removalReadMs?: number;
+  readonly statusTimeoutMs?: number;
   readonly joinWaitsMs?: readonly number[];
   readonly joinAlarm?: JoinAlarm;
   readonly now?: () => number;
@@ -494,7 +495,8 @@ function builtInGitAccess(
 export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promise<BbBox> {
   const drivers = options.drivers ?? DRIVERS;
   const logError = (operation: string, error: unknown) => {
-    bb.log.error(`${operation}: ${error instanceof Error ? error.message : String(error)}`);
+    const hasCause = error instanceof Error && error.cause !== undefined;
+    bb.log.error(`${operation}: ${hasCause ? errorCauseChain(error) : error instanceof Error ? error.message : String(error)}`);
   };
   const notify = (threadId: string | null) => {
     try {
@@ -1192,6 +1194,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     boxes,
     kv,
     hosts: () => bb.sdk.hosts as unknown as HostApi,
+    getResource: (hostId) => bb.experimental_machines.getResource(hostId),
     bootstrap: (request) => bb.experimental_machines.bootstrap(request),
     logError,
     log: (message) => bb.log.info(message),
@@ -1216,6 +1219,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     providerRetryMs: options.providerRetryMs,
     manualRemoveMs: options.manualRemoveMs,
     removalReadMs: options.removalReadMs,
+    statusTimeoutMs: options.statusTimeoutMs,
     joinWaitsMs: options.joinWaitsMs,
     ...(options.joinAlarm ? { joinAlarm: options.joinAlarm } : {}),
     ...(options.now ? { now: options.now } : {}),
@@ -2198,10 +2202,12 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       box = await boxes.enrolled(box, signal);
       if (box.enrol.state !== "enrolled" || !box.enrol.hostId) {
         const why =
-          box.enrol.state === "enrolling" && box.joinTries
-            ? `it is ${joiningWords(box.joinTries, Date.now())}`
-            : box.enrol.state === "enrolling"
-            ? stillEnrollingWords(box.capabilities.os)
+          box.enrol.state === "enrolling" && box.enrol.bbSilentSince
+            ? silentSinceWords(box.enrol.bbSilentSince)
+            : box.enrol.state === "enrolling" && box.joinTries
+              ? `it is ${joiningWords(box.joinTries, Date.now())}`
+              : box.enrol.state === "enrolling"
+              ? stillEnrollingWords(box.capabilities.os)
             : box.enrol.state === "failed"
               ? `its enrolment as a BB machine failed: ${box.enrol.error ?? "no reason given"}`
               : box.capabilities.enrol && (await general()).enrol
