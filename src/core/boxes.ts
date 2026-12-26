@@ -1438,7 +1438,7 @@ const UNKNOWN_KIND: KindCapabilities = {
 const LOCAL_TIMEOUT_GRACE_MS = 10_000;
 const ENROL_POLL_MS = 250;
 /** Long enough for a Mac box's enrolment, which takes 8 to 10 s from ready. */
-const ENROL_WAIT_MS = 20_000;
+export const ENROL_WAIT_MS = 20_000;
 
 /** For releases whose progress nobody watches: leftovers the sweep finds, and guests whose box was forgotten. */
 const QUIET: ReleaseHooks = { resetting: async () => {}, timing: () => {} };

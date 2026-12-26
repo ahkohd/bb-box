@@ -516,6 +516,7 @@ test("#follow times out stalled status requests, polls past the deadline, and jo
   const statusDuringSilence = boxDetail(duringSilence!);
   assert.match(statusDuringSilence, /BB machine: BB Box has had no answer from BB since .* UTC and asks on\./);
   assert.doesNotMatch(statusDuringSilence, /being added, which takes a few seconds/);
+  assert.match(statusDuringSilence, /Until it joins, box_run waits up to 20 s for it before each command/);
   const [silentDoctorCheck] = joinChecks([duringSilence!], now);
   assert.equal(silentDoctorCheck?.status, "warn");
   assert.match(silentDoctorCheck?.detail ?? "", /BB Box has had no answer from BB since .* UTC and asks on\./);
@@ -1487,4 +1488,54 @@ test("releasing a box during a lost create response deletes the machine BB creat
   finishStaleWait();
   await waitFor(async () => (!staleEnrolment.isTrying(staleBox.id) ? true : null), "new create ended");
   assert.deepEqual(staleDeleted, [], "starting a new create clears stale remembered #createdHosts entry");
+});
+
+test("a person's removal of a machine whose install ended after BB answered releases the box without asking BB to delete that machine", async (t) => {
+  let phase: "creating" | "removing" = "creating";
+  const deleted: string[] = [];
+  const hosts: HostApi = {
+    async experimental_create({ key }) {
+      return { id: `host-${key}`, status: "disconnected", lifecycle: { phase: "creating", message: null } };
+    },
+    async get({ hostId }) {
+      return { id: hostId, status: "disconnected", lifecycle: phase === "creating" ? { phase, message: null } : { phase, message: null, teardown: { attempt: 1 } } };
+    },
+    async list() {
+      return [];
+    },
+    async update() {},
+    async delete({ hostId }) {
+      deleted.push(hostId);
+    },
+    async experimental_getEnrollmentCommand() {
+      return null;
+    },
+    async experimental_reconnect({ hostId }) {
+      return { command: "true", hostId, expiresAt: Date.now() + 60_000 };
+    },
+  };
+  const { boxes, enrolment } = makeHarness({ hosts, getResource: async () => null });
+  t.after(() => {
+    enrolment.dispose();
+    boxes.dispose();
+  });
+
+  const box = await boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "my-machine" });
+  await boxes.idle();
+  const machine = `host-${box.id}`;
+  await waitFor(async () => (await boxes.find(box.id))?.enrol.hostId === machine, "the machine recorded");
+  const installed = await enrolment.provider().create({
+    inputs: { boxId: box.id },
+    key: box.id,
+    checkpoint: async () => {},
+    report: { step: () => {}, log: () => {} },
+    signal: AbortSignal.timeout(5_000),
+  } as never);
+  assert.equal(installed.status, "created");
+  assert.equal(enrolment.isTrying(box.id), true);
+
+  phase = "removing";
+  await enrolment.provider().remove!({ hostId: machine, resource: { boxId: box.id } } as never);
+  assert.equal(await boxes.find(box.id), null);
+  assert.deepEqual(deleted, []);
 });

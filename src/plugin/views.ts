@@ -14,7 +14,7 @@ import type { TryResult } from "./bakes.ts";
 import type { Draft } from "../core/draft.ts";
 import type { ImageVersions, ImageView, OwnImagesOf } from "./images.ts";
 import { FOLLOWED } from "../backends/versions.ts";
-import { OPERATOR, RELEASE_OR_DELETE_KEPT, agentHolderWords, extraFeatures, holderWords, renamedWords, type TransferAnswer, forkedFromWords, isAcquiring, resizingWords, stopWords, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
+import { ENROL_WAIT_MS, OPERATOR, RELEASE_OR_DELETE_KEPT, agentHolderWords, extraFeatures, holderWords, renamedWords, type TransferAnswer, forkedFromWords, isAcquiring, resizingWords, stopWords, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
 import type { ControlView } from "../core/control.ts";
 import type { Problem } from "../core/document.ts";
 import type { MovedCopy } from "../core/move.ts";
@@ -851,7 +851,7 @@ export function boxDetail(box: BoxRecord, control?: ControlView): string {
             `not enrolled: it was made while boxes of its kind did not join BB, and stays so until it is released. A new one joins BB when ${PRODUCT} enrols boxes`
           : "not enrolled",
     enrolling: box.enrol.bbSilentSince
-      ? `${silentSinceWords(box.enrol.bbSilentSince)}. Until it joins, box_run runs commands without the thread's access`
+      ? `${silentSinceWords(box.enrol.bbSilentSince)}. Until it joins, box_run waits up to ${ENROL_WAIT_MS / 1000} s for it before each command`
       : box.joinTries
         ? `${joiningWords(box.joinTries, Date.now())}. Until it joins, box_run runs commands without the thread's access`
         : `being added, which takes ${capabilities.os === "windows" ? "a minute or two" : "a few seconds"}. box_run waits for it, so commands have the thread's access`,

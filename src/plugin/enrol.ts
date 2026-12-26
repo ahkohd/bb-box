@@ -1564,6 +1564,7 @@ export class Enrolment {
     if (!box) return null;
     if (recoveryPending(box)) return box.identityReset!.machine === machine ? "recover" : null;
     if (box.enrol.hostId && box.enrol.hostId !== machine) return null;
+    if (this.#createdHosts.get(boxId) === machine) await this.#clearAmbiguousCreate(boxId);
     const seen = identityState(box);
     const wasItsMachine = (current: BoxRecord) => current.enrol.hostId === machine && current.enrol.state !== "failed";
     const waitsForThisCheck = (current: BoxRecord) => current.enrol.hostId === null && current.enrol.state === "off" && current.removedMachineToCheck?.machine === machine;
