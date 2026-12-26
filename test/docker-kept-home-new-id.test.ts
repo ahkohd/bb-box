@@ -2100,3 +2100,155 @@ test("F2: expired home probe of this install is removed by sweep after 2 minutes
   assert.equal(deleted, null);
   assert.ok(!(homeVol in readVolumes(fake)), "later --delete-home after expired probe is swept must delete the home");
 });
+
+test("one server: owed --delete-home after container loss and Docker outage refuses --home with release_pending across restart before sweep, then not_found after sweep", async () => {
+  const fake = fakeDockerHost();
+  const homeVol = seedHomeVolume(fake, "bxonedel1");
+  const dockerVol = boxVolumeName(containerName("bxonedel1"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxonedel1"), "test")]);
+  const sharedKv = new MemoryStorage();
+
+  const backend1 = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const world1 = multiBackendWorld([{ id: "docker", backend: backend1 }], { kv: sharedKv });
+
+  const b = await addMachine(world1.boxes, { home: "bxonedel1", name: "one-server-b" });
+  assert.equal(b.state, "ready", b.error ?? "");
+  execFileSync(fake.binary, ["container", "rm", "--force", b.guest!.ref]);
+
+  const hostPath = join(fake.root, "host.json");
+  const host = JSON.parse(readFileSync(hostPath, "utf8")) as Record<string, unknown>;
+  host.down = true;
+  writeFileSync(hostPath, JSON.stringify(host));
+
+  const owed = await world1.boxes.release(OPERATOR, b.id, "delete home during outage", BY_COMMAND, { deleteHome: true });
+  assert.equal(owed?.state, "releasing");
+  assert.equal(owed?.deleteHome, true);
+  assert.ok(await sharedKv.get("kept-home-deleting/bxonedel1"));
+  assert.ok(homeVol in readVolumes(fake));
+  assert.ok(dockerVol in readVolumes(fake));
+
+  const backend2 = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const world2 = multiBackendWorld([{ id: "docker", backend: backend2 }], { kv: sharedKv });
+
+  const whileDown = await rejection(world2.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "while-down", home: "bxonedel1", who: BY_COMMAND }));
+  assert.equal((whileDown as BoxError).code, "release_pending", "must refuse with release_pending after restart before sweep while Docker is down");
+  assert.equal((await world2.boxes.list(OPERATOR)).length, 1);
+
+  delete host.down;
+  writeFileSync(hostPath, JSON.stringify(host));
+
+  const whileBack = await rejection(world2.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "while-back", home: "bxonedel1", who: BY_COMMAND }));
+  assert.equal((whileBack as BoxError).code, "release_pending", "must still refuse with release_pending after Docker is back before sweep");
+  assert.equal((await world2.boxes.list(OPERATOR)).length, 1);
+  assert.deepEqual(fake.containers(), []);
+  assert.ok(homeVol in readVolumes(fake));
+
+  await world2.boxes.sweep();
+  assert.equal(await world2.boxes.find(b.id), null);
+  assert.equal(await sharedKv.get("kept-home-deleting/bxonedel1"), undefined);
+  assert.ok(!(homeVol in readVolumes(fake)));
+  assert.ok(!(dockerVol in readVolumes(fake)));
+
+  const afterSweep = await rejection(world2.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "after-sweep", home: "bxonedel1", who: BY_COMMAND }));
+  assert.equal((afterSweep as BoxError).code, "not_found", "after sweep deletes the home, add --home must answer not_found");
+});
+
+test("one server: an add already past the first check when --delete-home starts is refused after create by verifyAfterCreate without starting", async () => {
+  const fake = fakeDockerHost();
+  const homeVol = seedHomeVolume(fake, "bxpostchk1");
+  const dockerVol = boxVolumeName(containerName("bxpostchk1"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxpostchk1"), "test")]);
+  const sharedKv = new MemoryStorage();
+
+  let bothReadyToWrite = 0;
+  let releaseWriters!: () => void;
+  const writersGate = new Promise<void>((resolve) => {
+    releaseWriters = resolve;
+  });
+  const wrapKv = (): BoxesDeps["kv"] => ({
+    get: (key) => sharedKv.get(key),
+    list: (prefix) => sharedKv.list(prefix),
+    delete: (key) => sharedKv.delete(key),
+    set: async (key, value) => {
+      if (key.startsWith(`box/${OPERATOR}/`) && (value as BoxRecord)?.state === "acquiring" && (value as BoxRecord)?.guest === null) {
+        bothReadyToWrite++;
+        if (bothReadyToWrite === 2) releaseWriters();
+        await writersGate;
+      }
+      await sharedKv.set(key, value);
+    },
+  });
+
+  const backendB = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const backendC = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const worldB = multiBackendWorld([{ id: "docker", backend: backendB }], { kv: wrapKv() });
+  const worldC = multiBackendWorld([{ id: "docker", backend: backendC }], { kv: wrapKv() });
+
+  let cPaused!: () => void;
+  const cAtPreCreate = new Promise<void>((resolve) => {
+    cPaused = resolve;
+  });
+  let allowC!: () => void;
+  const cCanProceed = new Promise<void>((resolve) => {
+    allowC = resolve;
+  });
+  const realAcquireC = backendC.acquire.bind(backendC);
+  backendC.acquire = async (identity, previous, hooks, sig) => {
+    cPaused();
+    await cCanProceed;
+    return realAcquireC(identity, previous, hooks, sig);
+  };
+
+  let bPaused!: () => void;
+  const bAtPreCreate = new Promise<void>((resolve) => {
+    bPaused = resolve;
+  });
+  let allowB!: () => void;
+  const bCanProceed = new Promise<void>((resolve) => {
+    allowB = resolve;
+  });
+  const realAcquireB = backendB.acquire.bind(backendB);
+  backendB.acquire = async (identity, previous, hooks, sig) => {
+    bPaused();
+    await bCanProceed;
+    return realAcquireB(identity, previous, hooks, sig);
+  };
+
+  const pB = worldB.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "postchk-b", home: "bxpostchk1", who: BY_COMMAND });
+  const pC = worldC.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "postchk-c", home: "bxpostchk1", who: BY_COMMAND });
+  const [recB, recC] = await Promise.all([pB, pC]);
+  await Promise.all([bAtPreCreate, cAtPreCreate]);
+
+  allowB();
+  const readyB = (await worldB.boxes.settled(recB))!;
+  assert.equal(readyB.state, "ready", readyB.error ?? "");
+  execFileSync(fake.binary, ["container", "rm", "--force", readyB.guest!.ref]);
+
+  const hostPath = join(fake.root, "host.json");
+  const host = JSON.parse(readFileSync(hostPath, "utf8")) as Record<string, unknown>;
+  host.down = true;
+  writeFileSync(hostPath, JSON.stringify(host));
+
+  const owedB = await worldB.boxes.release(OPERATOR, readyB.id, "delete home during outage", BY_COMMAND, { deleteHome: true });
+  assert.equal(owedB?.state, "releasing");
+  assert.equal(owedB?.deleteHome, true);
+  assert.ok(await sharedKv.get("kept-home-deleting/bxpostchk1"));
+
+  delete host.down;
+  writeFileSync(hostPath, JSON.stringify(host));
+
+  allowC();
+  const settledC = (await worldC.boxes.settled(recC))!;
+  assert.equal(settledC.state, "failed", "add already past first check must fail after create when deletion is owed");
+  assert.equal(settledC.errorCode, "release_pending", "verifyAfterCreate must refuse with release_pending");
+  assert.deepEqual(fake.containers(), [], "unstarted claim container must be removed without starting");
+  assert.ok(homeVol in readVolumes(fake));
+
+  await worldB.boxes.sweep();
+  assert.equal(await worldB.boxes.find(readyB.id), null);
+  assert.ok(!(homeVol in readVolumes(fake)));
+  assert.ok(!(dockerVol in readVolumes(fake)));
+
+  const afterSweep = await rejection(worldB.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "postchk-after", home: "bxpostchk1", who: BY_COMMAND }));
+  assert.equal((afterSweep as BoxError).code, "not_found");
+});

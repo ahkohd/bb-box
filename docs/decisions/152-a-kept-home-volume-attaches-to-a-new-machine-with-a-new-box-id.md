@@ -95,3 +95,4 @@ Checked by reading commits `096645d2` (0.5.0) and `9a758ba2` (0.5.1) in `src/bac
 - A kept home volume can be attached, rebuilt, removed keeping its home, and reattached repeatedly across distinct machine IDs.
 - Existing boxes without `--home` have unchanged volume names, labels and Docker calls.
 - Because the volume keeps its original `<old box ID>` name, people pass that original ID to `--home` on subsequent attaches; `machines`, `machines --json`, `machines remove` and `doctor` print that exact ID.
+- Two BB servers with the same install ID on one Docker host are not supported. An unfinished `--delete-home` on one server can delete a home volume that the other has since reused and kept. Two servers can share an install ID when a BB data folder is copied.
