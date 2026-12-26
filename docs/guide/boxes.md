@@ -259,4 +259,4 @@ A machine's row shows the threads on it: up to three, those working first, with 
 
 Removing a machine from BB's own machine list deletes it too, also while it is still joining BB. BB can also remove a machine by itself, for example when BB Box is updated while the machine joins. BB Box then keeps the machine and adds it to BB again. When BB Box cannot tell who removed it, it keeps the machine, and its row and page say so. **Join BB again** on its page adds it to BB, and **Remove** deletes it.
 
-Remove a Windows machine here, not from BB's own machine list. Removing it there takes it out of BB, but leaves the Windows box running.
+Remove a Windows machine here, not from BB's own machine list. Removing it there takes it out of BB, but leaves the Windows box running, and its row says that BB no longer has its machine.

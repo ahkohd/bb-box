@@ -20,6 +20,11 @@ the machine differs, on BB 0.52.0:
 | A person removed it | null | 1 |
 | Either, after a first try that failed | null | 2 or more |
 
+BB calls `reconcileCleanup` in place of `remove` when BB Box had not yet told
+it which box the machine is, with the same record. BB aborts `create` only when
+someone removes the machine, not for a reload. When BB restarts while it adds a
+machine, it calls `create` again and removes nothing.
+
 BB removes a machine by itself only while it adds it. A box is recorded as
 enrolled only once BB says that its machine is active, so `remove` for an
 enrolled box is a person's.
@@ -27,6 +32,12 @@ enrolled box is a person's.
 A box's machine can also be missing from BB with no call to `remove`. When the
 box did not answer at that moment, BB Box kept a note to look at it later,
 which did not say that nobody had asked for a removal, and then released it.
+The same note released a box between two tries to join, when BB removed the
+machine of the last try.
+
+The first installer runs on in a container after a reload, and can start BB's
+daemon for the machine BB then removes. In a box without systemd, BB Box moved
+that daemon's data aside but did not stop it, and it blocked the next join.
 
 ## Decision
 
@@ -43,8 +54,13 @@ which did not say that nobody had asked for a removal, and then released it.
   `create`. `create` then throws the abort and does not answer `failed`, as an
   answer would put a reason in BB's message.
 - A machine that BB no longer has, with no call to `remove`, never releases its
-  box. The note to look later says whether BB called `remove`, and a note from
-  an earlier version, which does not say, keeps the box.
+  box. The note to look later says whether a person removed the machine that the
+  box had then, and a note from an earlier version, which does not say, keeps
+  the box.
+- While BB still removes what a reload left, BB Box asks it to add the box again
+  every 6 s for up to 5 minutes.
+- Before a join, BB Box stops a daemon it finds for another machine, also where
+  no systemd runs it.
 
 ## Consequences
 

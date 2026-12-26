@@ -6,13 +6,14 @@ import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import type { Backend, BackendContext, BackendImages, Capacity, ImageBuild } from "../src/backends/types.ts";
 import { manifestSkills } from "../src/plugin/tool-selection.ts";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { connect, type AddressInfo } from "node:net";
 import { Duplex } from "node:stream";
 import { dirname, isAbsolute, join, relative } from "node:path";
+import { promisify } from "node:util";
 import { test, type TestContext } from "node:test";
 import type { PluginAgentToolResult, PluginSettingValue } from "@get-bb/plugin-sdk";
 import type { BoxPageState } from "../src/plugin/contract.ts";
@@ -370,7 +371,7 @@ async function start(
             if (!current) return;
             if (result.status !== "created" && world.removesFailedJoinsAfterMs !== null) {
               hosts.set(id, { ...current, lifecycle: { ...current.lifecycle, phase: "removing", message: result.message } });
-              setTimeout(() => void removeAsBb(id, 1).catch(() => {}), world.removesFailedJoinsAfterMs);
+              setTimeout(() => void removeAsBb(id, 1).catch(() => {}), world.removesFailedJoinsAfterMs).unref();
               return;
             }
             hosts.set(
@@ -2047,7 +2048,7 @@ for (const [join, joining] of [
     });
     assert.notEqual(joined.enrol.hostId, box.enrol.hostId, "as a new BB machine");
     assert.deepEqual(releasesOf(next.app, box.id), []);
-    assert.ok(next.harness.inspection.logEntries.some((entry) => entry.message.includes(`BB removed machine ${box.enrol.hostId} of box build-1 by itself`)));
+    assert.ok(next.harness.inspection.logEntries.some((entry) => entry.message.includes(`BB removed machine ${box.enrol.hostId} of box build-1 by itself, as the box's join was cut short (BB Box stopped while it installed BB in box build-1`)));
   });
 }
 
@@ -2162,6 +2163,49 @@ test("a removal an earlier version left to check, which does not say who asked, 
     assert.ok(current, "kept");
     return !current.removedMachineToCheck;
   });
+  assert.match((await app.boxes.find(box.id))?.enrol.error ?? "", /has no sign that a person removed it, so it kept the box\./);
+});
+
+test("a removal of a machine that a box no longer had, while the box does not answer, keeps the box (#1763)", async (t) => {
+  const { harness, app } = await start({ "fake-enabled": true });
+  t.after(() => harness.lifecycle.dispose());
+  const box = await armed(app, await addMachine(harness, app, { kind: "linux", name: "build-1" }));
+  const machine = box.enrol.hostId!;
+  await app.boxes.update(box, () => ({ enrol: { state: "off", hostId: null, error: null } }));
+  const fake = app.backends.get(box.backend) as FakeBackend;
+  fake.faults.silent = box.guest!.ref;
+  await harness.inspection.registrations.machineProviders.get("bb-box")!.remove({ hostId: machine, resource: { boxId: box.id } } as never);
+  fake.faults.silent = undefined;
+  await app.enrolment.sweep();
+  await until("the removal to be decided", async () => {
+    const current = await app.boxes.find(box.id);
+    assert.ok(current, "kept");
+    return !current.removedMachineToCheck;
+  });
+});
+
+test("a machine between two tries to join is kept when BB removes the machine of the last try while the box does not answer (#1763)", async (t) => {
+  const { harness, app, world } = await start({ "fake-enabled": true }, { joinWaitsMs: [60_000] });
+  t.after(() => harness.lifecycle.dispose());
+  const box = await armed(app, await addMachine(harness, app, { kind: "linux", name: "build-1" }));
+  const machine = box.enrol.hostId!;
+  const tries = { failed: 2, next: Date.now() + 120_000, words: "The lookup timed out", problem: "dns-timeout", setup: false, machine, since: Date.now() } as const;
+  await app.boxes.update(box, () => ({ enrol: { state: "enrolling", hostId: null, error: null }, joinTries: tries }));
+  const host = world.hosts.get(machine)!;
+  world.hosts.set(machine, { ...host, lifecycle: { ...host.lifecycle, phase: "removing", message: "The lookup timed out", teardown: { status: "running", attempt: 1 } } } as never);
+  const fake = app.backends.get(box.backend) as FakeBackend;
+  fake.faults.silent = box.guest!.ref;
+  await harness.inspection.registrations.machineProviders.get("bb-box")!.remove({ hostId: machine, resource: { boxId: box.id } } as never);
+  world.hosts.delete(machine);
+  fake.faults.silent = undefined;
+  assert.equal((await app.boxes.find(box.id))?.removedMachineToCheck?.machine, machine);
+  await app.enrolment.sweep();
+  await until("the removal to be decided", async () => {
+    const current = await app.boxes.find(box.id);
+    assert.ok(current, "kept");
+    return !current.removedMachineToCheck;
+  });
+  assert.deepEqual((await app.boxes.find(box.id))?.joinTries, tries, "and tries again as planned");
 });
 
 test("the nightly rebuilds run on BB Box's own schedule at 03:00 while General's switch is on, and not while it is off", async (t) => {
@@ -7858,6 +7902,29 @@ test("before BB's installer, a box sets aside BB's data for a machine that is no
   assert.equal(run("host_mine"), "");
   // With no machine known yet, any machine's data is another's.
   assert.equal(run(null), `${root}/.bb-machines/other.example.com host_mine\n`);
+});
+
+test("before BB's installer, a box stops the daemon of a machine that is not its own where no systemd runs it, and no other process (#1763)", { skip: !existsSync("/proc/self/cmdline") && "needs /proc" }, async (t) => {
+  const root = tempDir("aside-daemon");
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "systemctl"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const machineWithProcess = (dir: string, commandLine: string) => {
+    const folder = join(root, ".bb-machines", dir);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "host-id"), `host_${dir}`);
+    const running = spawn("/bin/sh", ["-c", "while :; do sleep 0.1; done", commandLine], { stdio: "ignore" });
+    writeFileSync(join(folder, "install-daemon.pid"), `${running.pid}\n`);
+    t.after(() => running.kill("SIGKILL"));
+    return running;
+  };
+  const daemon = machineWithProcess("old", join(root, ".bb-machines/old/npm/bin/bb-app"));
+  const reusedItsId = machineWithProcess("older", "another program");
+  const exited = new Promise((resolve) => daemon.once("exit", (_code, signal) => resolve(signal)));
+  await promisify(execFile)("/bin/sh", ["-c", setAsideOtherMachines(null)], { env: { HOME: root, PATH: `${bin}:/usr/bin:/bin` } });
+  assert.equal(await within(exited, "the old machine's daemon"), "SIGTERM");
+  assert.deepEqual([reusedItsId.exitCode, reusedItsId.signalCode], [null, null]);
+  assert.ok(existsSync(join(root, ".bb-machines/.set-aside/old-host_old")));
 });
 
 test("before BB's installer, a box on an overlay root drops a pre-installed BB app of another build than the server's, and keeps the server's (#701)", () => {

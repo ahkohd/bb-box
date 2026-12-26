@@ -214,6 +214,13 @@ for d in "$HOME"/.bb-machines/*/; do
       rm -f "$u"
     done
     systemctl --user daemon-reload >/dev/null 2>&1
+    pid=$(cat "$d/install-daemon.pid" 2>/dev/null)
+    case "$pid" in "" | *[!0-9]*) pid= ;; esac
+    if [ -n "$pid" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF "$d/"; then
+      kill "$pid" 2>/dev/null
+      i=0
+      while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do i=$((i + 1)); sleep 0.1; done
+    fi
   fi
   mkdir -p "$HOME/.bb-machines/.set-aside" || exit 1
   to="$HOME/.bb-machines/.set-aside/$(basename "$d")-$id"
@@ -316,6 +323,7 @@ const ACCESS_CHECK_TIMEOUT_MS = 10_000;
 const VARIABLES_POLL_MS = 250;
 /** How many times bb-box asks BB to add a box while BB does not know its machine provider: about 30 s by default (#285). */
 const PROVIDER_TRIES = 6;
+const LEFTOVER_REMOVAL_TRIES = 50;
 
 /** BB's answer while it does not know bb-box's machine provider, as for some seconds while the plugin restarts. */
 function isUnknownProvider(error: unknown): boolean {
@@ -890,9 +898,10 @@ export class Enrolment {
         return await this.#deps.hosts().experimental_create({ machineProviderId: MACHINE_PROVIDER_ID, key: box.id, inputs: { boxId: box.id }, wait: false });
       } catch (error) {
         const removing = isStillRemoving(error);
-        if ((!isUnknownProvider(error) && !removing) || attempt >= PROVIDER_TRIES) throw error;
+        const tries = removing ? LEFTOVER_REMOVAL_TRIES : PROVIDER_TRIES;
+        if ((!isUnknownProvider(error) && !removing) || attempt >= tries) throw error;
         const why = removing ? "BB is still removing the machine of a join that was cut short" : `BB does not know ${PRODUCT}'s machine provider yet, as while the plugin restarts`;
-        this.#deps.log?.(`Enrolling box ${box.name}: ${why}. Asking again in ${this.#providerRetryMs / 1000} s, ${PROVIDER_TRIES - attempt} more times at most.`);
+        this.#deps.log?.(`Enrolling box ${box.name}: ${why}. Asking again in ${this.#providerRetryMs / 1000} s, ${tries - attempt} more times at most.`);
       }
       await Promise.race([new Promise((resolve) => setTimeout(resolve, this.#providerRetryMs)), this.#stopped]);
       this.#stopping.signal.throwIfAborted();
@@ -1344,7 +1353,9 @@ export class Enrolment {
     if (recoveryPending(box)) return box.identityReset!.machine === machine ? "recover" : null;
     if (box.enrol.hostId && box.enrol.hostId !== machine) return null;
     const seen = identityState(box);
-    const lostWithNoSign = (current: BoxRecord) => !options.removedInBb && current.threadId === OPERATOR && current.enrol.hostId === machine && current.enrol.state !== "failed";
+    const wasItsMachine = (current: BoxRecord) => current.enrol.hostId === machine && current.enrol.state !== "failed";
+    const waitsForThisCheck = (current: BoxRecord) => current.enrol.hostId === null && current.enrol.state === "off" && current.removedMachineToCheck?.machine === machine;
+    const lostWithNoSign = (current: BoxRecord) => !options.removedInBb && current.threadId === OPERATOR && (wasItsMachine(current) || waitsForThisCheck(current));
     const found = await this.#resetThatRemoved(box, machine);
     if (found.found === "reset") {
       await this.#deps.boxes.identityResetFound(box, { at: found.reset.at, why: found.reset.why, machine });
@@ -1358,7 +1369,7 @@ export class Enrolment {
       }
     }
     if (found.found === "unread") {
-      await this.#deps.boxes.machineToCheck(box, { machine, why: found.why, removedInBb: options.removedInBb }, lostWithNoSign(box) ? keptWithNoSignOfAPerson(box) : null);
+      await this.#deps.boxes.machineToCheck(box, { machine, why: found.why, removedInBb: options.removedInBb && wasItsMachine(box) }, lostWithNoSign(box) ? keptWithNoSignOfAPerson(box) : null);
       return null;
     }
     await this.#deps.kv.delete(`${MANUAL_PREFIX}${machine}`);
@@ -1368,7 +1379,7 @@ export class Enrolment {
       const named = current.enrol.hostId === machine || (current.enrol.hostId === null && current.removedMachineToCheck?.machine === machine);
       if (identityState(current) !== seen || recoveryPending(current) || !named) return {};
       // One of your machines lives as its BB machine (036): removing that in BB removes the box.
-      release = options.removedInBb && current.threadId === OPERATOR && current.state !== "releasing" && current.enrol.state !== "failed";
+      release = options.removedInBb && current.threadId === OPERATOR && current.state !== "releasing" && (wasItsMachine(current) || waitsForThisCheck(current));
       keptAlone = lostWithNoSign(current);
       return { enrol: keptAlone ? keptWithNoSignOfAPerson(current) : current.enrol.hostId === machine ? gone(current.enrol) : current.enrol, removedMachineToCheck: null };
     });
@@ -1393,13 +1404,13 @@ export class Enrolment {
     const joinsAgain = removal.by === "BB";
     let kept = false;
     const updated = await this.#deps.boxes.update(box, (current) => {
-      kept = identityState(current) === seen;
+      kept = identityState(current) === seen && current.state !== "releasing";
       return kept ? { enrol: joinsAgain ? { state: "enrolling", hostId: null, error: null } : keptInDoubt(current) } : {};
     });
     if (!kept || !updated) return;
     this.#deps.log?.(
       joinsAgain
-        ? `BB removed machine ${machine} of box ${updated.name} by itself, as the box's join was cut short: ${removal.why} ${PRODUCT} keeps the box and adds it to BB again.`
+        ? `BB removed machine ${machine} of box ${updated.name} by itself, as the box's join was cut short (${removal.why}), so ${PRODUCT} keeps the box and adds it to BB again.`
         : `Box ${updated.name}, machine ${machine}: ${updated.enrol.error} What ${PRODUCT} found: ${removal.why}.`,
     );
   }
