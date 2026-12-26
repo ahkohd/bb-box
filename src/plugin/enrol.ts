@@ -927,6 +927,7 @@ export class Enrolment {
       if (current?.state === "ready" && current.enrol.state === "enrolling" && !current.enrol.hostId) return "start over";
       if (!current || current.state === "releasing" || current.enrol.hostId !== hostId || current.enrol.state === "failed") return;
       const host = await this.#deps.hosts().get({ hostId });
+      this.#stopping.signal.throwIfAborted();
       const phase = host.lifecycle.phase;
       if (phase === "active" && host.status === "connected" && waitsEnded === undefined) {
         const connected = this.#now();

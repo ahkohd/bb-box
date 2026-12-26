@@ -175,6 +175,7 @@ async function start(
     bbRemovals: new Map<string, () => Promise<unknown>>(),
     creations: new Map<string, { controller: AbortController; done: Promise<void> }>(),
     removesFailedJoinsAfterMs: null as number | null,
+    answersAboutMachines: null as { asked: number; released: Promise<void> } | null,
     /** The resource BB keeps for each machine a provider made, by host ID. */
     resources: new Map<string, { boxId: string }>(),
     /** Changes BB Box made to threads. */
@@ -393,6 +394,10 @@ async function start(
         get: async ({ hostId }: { hostId: string }) => {
           // As BB may be for a plugin that is stopping: no answer at all.
           if (world.silent) await new Promise(() => {});
+          if (world.answersAboutMachines) {
+            world.answersAboutMachines.asked++;
+            await world.answersAboutMachines.released;
+          }
           const host = hosts.get(hostId);
           if (!host) throw notFound("Host");
           return host;
@@ -2056,6 +2061,25 @@ for (const [join, joining] of [
     assert.ok(next.harness.inspection.logEntries.some((entry) => entry.message.includes(`BB removed machine ${box.enrol.hostId} of box build-1 by itself, as the box's join was cut short (BB Box stopped while it installed BB in box build-1`)));
   });
 }
+
+test("a run that is stopping does not record a join as failed when BB answers that it removes the machine (#1763)", async (t) => {
+  const started = await start({ "fake-enabled": true }, { providerRetryMs: 20 });
+  const { world } = started;
+  world.removesFailedJoinsAfterMs = 400;
+  const box = await machineBeingInstalled(started, "build-1");
+  let answer!: () => void;
+  const answers = { asked: 0, released: new Promise<void>((resolve) => (answer = resolve)) };
+  world.answersAboutMachines = answers;
+  await until("the run to ask BB about the machine", async () => answers.asked > 0);
+  void world.creations.get(box.enrol.hostId!)!.done.then(() => {
+    assert.equal(world.hosts.get(box.enrol.hostId!)!.lifecycle.phase, "removing");
+    world.answersAboutMachines = null;
+    answer();
+  });
+  const next = await reloaded(started);
+  t.after(next.stop);
+  await until("the machine to join BB", async () => (await next.app.boxes.find(box.id))?.enrol.state === "enrolled");
+});
 
 test("a machine whose BB machine was not recorded before a reload joins BB once BB has removed what the reload left (#1763)", async (t) => {
   const started = await start({ "fake-enabled": true }, { providerRetryMs: 100 });
