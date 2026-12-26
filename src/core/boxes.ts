@@ -4403,6 +4403,7 @@ export class Boxes {
         home: chosen.home,
         ...((chosen.box.keptHomeRef && chosen.box.readyAt === null) || chosen.handedOver ? { failedKeptHome: true } : {}),
         ...(chosen.handedOver ? { handedOver: true } : {}),
+        ...(chosen.home === "delete" && chosen.box.deleteHome === true ? { explicitDeleteHome: true } : {}),
         canDeleteHome: async () => !(await this.#homeHandedOver(chosen.box)),
       };
       if (gone) {

@@ -569,6 +569,7 @@ export function boxLine(box: BoxRecord): string {
   else if (box.enrol.state === "enrolled") parts.push(`enrolled as a BB machine${box.timings.enrol !== undefined ? ` in ${seconds(box.timings.enrol)}` : ""}`);
   const home = boxHomeVolumeState(box);
   if (home.is === "volume") parts.push(`home volume ${home.name}`);
+  if (box.state === "releasing" && box.deleteHome === true) parts.push("deleting home");
   const model = box.device?.model ?? box.askedDevice;
   if (model) parts.push(`device: ${model}`);
   if (box.error) parts.push(box.error);

@@ -2344,7 +2344,8 @@ export class DockerBackend implements Backend {
     let removed: string | null;
     try {
       removed = await this.#remove(name, this.#boxOf(guest), signal, home, {
-        removeDockerData: !handedOver,
+        removeDockerData: !failedKeptHome,
+        explicitDeleteHome: hooks.explicitDeleteHome === true,
         canDeleteHome: hooks.canDeleteHome,
         guestData: guest.data,
         guestHomeVolume: guest.homeVolume,
@@ -3930,7 +3931,7 @@ export class DockerBackend implements Backend {
     boxId: string | null,
     signal?: AbortSignal,
     home: "keep" | "delete" = "delete",
-    options: { readonly removeDockerData?: boolean; readonly canDeleteHome?: () => Promise<boolean>; readonly guestData?: Guest["data"]; readonly guestHomeVolume?: string | null } = {},
+    options: { readonly removeDockerData?: boolean; readonly explicitDeleteHome?: boolean; readonly canDeleteHome?: () => Promise<boolean>; readonly guestData?: Guest["data"]; readonly guestHomeVolume?: string | null } = {},
   ): Promise<string | null> {
     const found = await this.#owned(ref, boxId, signal, true);
     const boxOfFound = boxId ?? found?.labels[LABELS.box] ?? null;
@@ -3972,14 +3973,14 @@ export class DockerBackend implements Backend {
             ownerOfVolume &&
             (ownerOfVolume === vols.dockerVolumeOf || ownerOfVolume === ownContainerRef)
           ) {
-            await this.#dropDockerVolumeIfUnused(externalDocker, ownerOfVolume, signal, dockerLabels, "waited-for", boxOfFound);
+            await this.#dropDockerVolumeIfUnused(externalDocker, ownerOfVolume, signal, dockerLabels, "waited-for", options.explicitDeleteHome ? undefined : boxOfFound);
           }
         }
       }
     }
     if (mayDeleteStorage && home === "delete") {
       const targetHome = found?.homeVolume ?? vols.homeVolume ?? homeVolumeName(boxOfFound);
-      await this.#dropHomeVolume(targetHome, vols.homeBoxId ?? boxOfFound, boxOfFound, signal);
+      await this.#dropHomeVolume(targetHome, vols.homeBoxId ?? boxOfFound, options.explicitDeleteHome ? null : boxOfFound, signal);
     }
     return found?.id ?? old?.id ?? null;
   }
@@ -4046,13 +4047,13 @@ export class DockerBackend implements Backend {
     );
   }
 
-  async #dropHomeVolume(volume: string, homeBoxId: string, releasingBoxId: string, signal?: AbortSignal): Promise<void> {
+  async #dropHomeVolume(volume: string, homeBoxId: string, releasingBoxId: string | null, signal?: AbortSignal): Promise<void> {
     const labels = await this.#dockerVolumeLabels(volume, signal);
     if (!labels) return;
     if (!this.#isOwnHome(homeBoxId, labels)) return;
     const result = await this.#cli.run(["volume", "rm", volume], { timeoutMs: 60_000, signal });
     if (result.exitCode === 0 || /no such volume/i.test(result.stderr)) return;
-    if (VOLUME_IN_USE.test(result.stderr) && (await this.#heldByAnotherOwnBox(volume, releasingBoxId, signal))) return;
+    if (VOLUME_IN_USE.test(result.stderr) && releasingBoxId && (await this.#heldByAnotherOwnBox(volume, releasingBoxId, signal))) return;
     throw this.#cli.error("docker volume rm", result);
   }
 

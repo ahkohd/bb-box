@@ -10582,4 +10582,34 @@ test("bb box machines add --home prints mounted volume in machines, --json and d
   const removedOk = await harness.behavior.runCli(["machines", "remove", "reattach-ok"]);
   assert.equal(removedOk.exitCode, 0, removedOk.stderr);
   assert.equal(removedOk.stdout, `Removed machine reattach-ok. Its home volume ${volume} and Docker data volume bbbox-${origId}-docker were kept. Attach them later with bb box machines add <kind> --home ${origId}.\n`);
+
+  const third = await harness.behavior.runCli(["machines", "add", "linux", "--home", origId, "--name", "reattach-del", "--json"]);
+  assert.equal(third.exitCode, 0, third.stderr);
+  const thirdView = JSON.parse(third.stdout ?? "") as { id: string };
+  const thirdContainer = docker.inspect(`bbbox-${thirdView.id}`);
+  const installId = thirdContainer.Config.Labels["bbbox.install"]!;
+  execFileSync(docker.binary, [
+    "container", "create", "--name", "bbbox-bxcompeting1", "--cpus", "1", "--memory", "1024m", "--network", "bbbox",
+    "--label", "bbbox.backend=docker", "--label", `bbbox.install=${installId}`, "--label", "bbbox.box=bxcompeting1",
+    "--mount", `type=volume,source=${volume},target=/home/box,volume-nocopy`,
+    "bbbox/linux:1",
+  ]);
+  const delLostJson = await harness.behavior.runCli(["machines", "remove", "reattach-del", "--delete-home", "--json"]);
+  assert.equal(delLostJson.exitCode, 1);
+  const delLostBody = JSON.parse(delLostJson.stdout ?? "{}") as { ok: boolean; code: string; error: string };
+  assert.equal(delLostBody.ok, false);
+  assert.equal(delLostBody.code, "release_pending");
+  assert.match(delLostBody.error, /still being removed/);
+
+  const owedText = await harness.behavior.runCli(["machines"]);
+  assert.match(owedText.stdout ?? "", /reattach-del.*being released.*deleting home/);
+  const owedJson = JSON.parse((await harness.behavior.runCli(["machines", "--json"])).stdout ?? "[]") as { name: string; state: string; releaseDeletesHome?: boolean; error?: string | null }[];
+  const owedRow = owedJson.find((each) => each.name === "reattach-del");
+  assert.equal(owedRow?.state, "releasing");
+  assert.equal(owedRow?.releaseDeletesHome, true);
+  assert.ok(owedRow?.error);
+
+  execFileSync(docker.binary, ["container", "rm", "--force", "bbbox-bxcompeting1"]);
+  await app.boxes.sweep();
+  assert.ok(!homeVolumesOf(docker.root).includes(volume));
 });

@@ -658,6 +658,7 @@ export interface ReleaseHooks {
   readonly home?: "keep" | "delete";
   readonly failedKeptHome?: true;
   readonly handedOver?: true;
+  readonly explicitDeleteHome?: true;
   readonly canDeleteHome?: () => Promise<boolean>;
 }
 

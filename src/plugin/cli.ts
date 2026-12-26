@@ -469,7 +469,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           ].join("\n"),
           options: jsonOption,
           async run({ options }) {
-            const machines = (await boxes.list(OPERATOR)).filter((box) => box.state !== "releasing").sort((a, b) => a.createdAt - b.createdAt);
+            const machines = (await boxes.list(OPERATOR)).filter((box) => box.state !== "releasing" || box.error !== null || box.deleteHome === true).sort((a, b) => a.createdAt - b.createdAt);
             if (options.json) return json(machines.map(app.view));
             if (!machines.length) return out("You have no machines. bb box machines add <kind> adds one.");
             return out(machines.map(boxLine).join("\n"));
@@ -551,6 +551,10 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
                 return options.json ? { exitCode: 1, stdout: `${JSON.stringify({ ok: false, code: "release_pending", error: why })}\n` } : { exitCode: 1, stderr: `${why}\n` };
               }
               const after = backend?.homeVolumeNow ? await readHomeVolumeNow(box, backend) : before;
+              if (effectiveDeleteHome && after.is === "volume") {
+                const why = `Machine ${box.name} was removed, but its home volume ${after.name} was not deleted because another box holds it.`;
+                return options.json ? { exitCode: 1, stdout: `${JSON.stringify({ ok: false, code: "home_in_use", error: why })}\n` } : { exitCode: 1, stderr: `${why}\n` };
+              }
               const recordedDocker =
                 !effectiveDeleteHome &&
                 box.keptHomeRef &&

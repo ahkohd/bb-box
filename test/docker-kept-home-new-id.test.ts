@@ -1853,4 +1853,23 @@ test("R3-F5: an unstarted competing claim cannot defeat the winner's explicit --
   assert.equal(await sharedKv.get("kept-home-deleting/bxr3f5"), undefined);
   assert.ok(!(homeVol in readVolumes(fake)), "home volume must be deleted by B's retried --delete-home");
   assert.ok(!(dockerVol in readVolumes(fake)), "Docker data volume must be deleted by B's retried --delete-home");
+
+  const homeVol2 = seedHomeVolume(fake, "bxr3f5b");
+  const holder = await addMachine(worldB.boxes, { home: "bxr3f5b", name: "holder-b" });
+  assert.equal(holder.state, "ready", holder.error ?? "");
+  execFileSync(fake.binary, [
+    "container", "create", "--name", containerName("bxcompeting2"), "--network", "bbbox",
+    "--label", `${LABELS.backend}=docker`, "--label", `${LABELS.install}=test`, "--label", `${LABELS.box}=bxcompeting2`,
+    "--mount", `type=volume,source=${homeVol2},target=/home/box,volume-nocopy`,
+    "bbbox/linux:1",
+  ]);
+  const owed = await worldB.boxes.release(OPERATOR, holder.id, "explicit delete-home against renamed contender", BY_COMMAND, { deleteHome: true });
+  assert.equal(owed?.state, "releasing", "explicit --delete-home must stay owed even if another renamed container of this install holds the volume");
+  assert.equal(owed?.deleteHome, true);
+  assert.match(boxLine(owed!), /deleting home/);
+  assert.equal(boxView(owed!, true, { owner: "agent", holder: null }, null, { log: null, reach: null }, backendB).releaseDeletesHome, true);
+  execFileSync(fake.binary, ["container", "rm", "--force", containerName("bxcompeting2")]);
+  await worldB.boxes.sweep();
+  assert.equal(await worldB.boxes.find(holder.id), null);
+  assert.ok(!(homeVol2 in readVolumes(fake)));
 });
