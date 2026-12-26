@@ -79,40 +79,65 @@ interface ErrorNode {
   readonly name: string;
   readonly message: string;
   readonly code: string | null;
+  readonly errors: readonly ErrorNode[][];
 }
 
-function errorChain(error: unknown): ErrorNode[] {
+function errorChain(error: unknown, seen = new Set<unknown>(), depth = 0): ErrorNode[] {
   const nodes: ErrorNode[] = [];
-  const seen = new Set<unknown>();
   let current: unknown = error;
-  while (current !== undefined && current !== null && nodes.length < MAX_CAUSE_DEPTH && !seen.has(current)) {
+  while (current !== undefined && current !== null && depth + nodes.length < MAX_CAUSE_DEPTH && !seen.has(current)) {
     seen.add(current);
     if (typeof current === "object") {
-      const record = current as { readonly name?: unknown; readonly message?: unknown; readonly code?: unknown; readonly cause?: unknown };
+      const record = current as {
+        readonly name?: unknown;
+        readonly message?: unknown;
+        readonly code?: unknown;
+        readonly cause?: unknown;
+        readonly errors?: unknown;
+      };
       const name = typeof record.name === "string" ? record.name : "";
       const message = typeof record.message === "string" ? record.message : String(current);
       const code = typeof record.code === "string" && record.code.length > 0 ? record.code : null;
-      nodes.push({ error: current, name, message, code });
+      const errors = Array.isArray(record.errors)
+        ? record.errors
+            .slice(0, MAX_CAUSE_DEPTH)
+            .map((inner) => errorChain(inner, seen, depth + nodes.length + 1))
+            .filter((chain) => chain.length > 0)
+        : [];
+      nodes.push({ error: current, name, message, code, errors });
       current = record.cause;
     } else {
-      nodes.push({ error: current, name: "", message: String(current), code: null });
+      nodes.push({ error: current, name: "", message: String(current), code: null, errors: [] });
       break;
     }
   }
   return nodes;
 }
 
+function flattenErrorNodes(chain: readonly ErrorNode[]): ErrorNode[] {
+  const all: ErrorNode[] = [];
+  for (const node of chain) {
+    all.push(node);
+    for (const inner of node.errors) all.push(...flattenErrorNodes(inner));
+  }
+  return all;
+}
+
 function formatErrorNode(node: ErrorNode): string {
-  const message = node.message.trim().replace(/\.$/, "");
-  if (node.code && message) return `${node.code}: ${message}`;
-  if (node.code) return node.code;
-  return message || node.name || "unknown error";
+  const message = node.message.replace(/[\r\n]+/g, " ").trim().replace(/\.$/, "");
+  const base = node.code && message ? `${node.code}: ${message}` : node.code || message || node.name || "unknown error";
+  if (!node.errors.length) return base;
+  return `${base} [${node.errors.map(formatErrorChain).join("; ")}]`;
+}
+
+function formatErrorChain(chain: readonly ErrorNode[]): string {
+  return chain.map(formatErrorNode).join(" -> ");
 }
 
 export function errorCauseChain(error: unknown): string {
   const nodes = errorChain(error);
   if (!nodes.length) return String(error);
-  return nodes.map(formatErrorNode).join(" -> ");
+  return formatErrorChain(nodes);
 }
 
 function isFetchFailedNode(node: ErrorNode): boolean {
@@ -127,6 +152,14 @@ function isServerNetworkCodeNode(node: ErrorNode): boolean {
   return node.code !== null && SERVER_NETWORK_CODES.has(node.code);
 }
 
+function nodeHasServerNetworkCode(node: ErrorNode): boolean {
+  return isServerNetworkCodeNode(node) || node.errors.some((inner) => flattenErrorNodes(inner).some(isServerNetworkCodeNode));
+}
+
+function nodeHasServerTimeout(node: ErrorNode): boolean {
+  return isServerTimeoutNode(node) || node.errors.some((inner) => flattenErrorNodes(inner).some(isServerTimeoutNode));
+}
+
 function isHttpResponseError(error: unknown): boolean {
   if (typeof error !== "object" || error === null) return false;
   const record = error as { readonly name?: unknown; readonly status?: unknown };
@@ -136,11 +169,12 @@ function isHttpResponseError(error: unknown): boolean {
 export function serverRequestCause(error: unknown): string | null {
   if (isHttpResponseError(error)) return null;
   const nodes = errorChain(error);
-  if (nodes.some((node) => isHttpResponseError(node.error))) return null;
-  if (!nodes.some((node) => isFetchFailedNode(node) || isServerNetworkCodeNode(node) || isServerTimeoutNode(node))) return null;
-  const coded = [...nodes].reverse().find(isServerNetworkCodeNode);
+  const all = flattenErrorNodes(nodes);
+  if (all.some((node) => isHttpResponseError(node.error))) return null;
+  if (!all.some((node) => isFetchFailedNode(node) || isServerNetworkCodeNode(node) || isServerTimeoutNode(node))) return null;
+  const coded = [...nodes].reverse().find(nodeHasServerNetworkCode);
   if (coded) return formatErrorNode(coded);
-  const timedOut = [...nodes].reverse().find(isServerTimeoutNode);
+  const timedOut = [...nodes].reverse().find(nodeHasServerTimeout);
   if (timedOut) return formatErrorNode(timedOut);
   const deepest = nodes.at(-1);
   return deepest ? formatErrorNode(deepest) : "fetch failed";

@@ -49,6 +49,13 @@ function bbRequestTimeout(): Error {
   return error;
 }
 
+function aggregateAutoSelectTimeoutLikeNode(): TypeError {
+  const ipv4 = Object.assign(new Error("connect ETIMEDOUT 192.0.2.10:443"), { code: "ETIMEDOUT" });
+  const ipv6 = Object.assign(new Error("connect ENETUNREACH 2001:db8::10:443 - Local (:::0)"), { code: "ENETUNREACH" });
+  const aggregate = Object.assign(new AggregateError([ipv4, ipv6], ""), { code: "ETIMEDOUT" });
+  return new TypeError("fetch failed", { cause: aggregate });
+}
+
 function bbHttpError(status: number, code: string, message: string, cause?: unknown): Error {
   const error = new Error(message, cause !== undefined ? { cause } : undefined);
   error.name = "BbHttpError";
@@ -149,12 +156,13 @@ async function waitFor<T>(fn: () => Promise<T | null | false>, label: string): P
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-test("all five BB server error shapes are recognised as server, while BbHttpError, stopping aborts and box errors are not", () => {
+test("all six BB server error shapes are recognised as server, while BbHttpError, stopping aborts and box errors are not", () => {
   const resetRst = resetRstLikeBbSdk();
   const resetFin = resetFinLikeBbSdk();
   const refused = refusedLikeBbSdk();
   const stalled = bbRequestTimeout();
   const ownTimeout = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+  const aggregateTimeout = aggregateAutoSelectTimeoutLikeNode();
 
   assert.equal(serverRequestSentence(resetRst), "BB Box's own request to BB's server failed (ECONNRESET: read ECONNRESET).");
   assert.equal(serverRequestSentence(resetFin), "BB Box's own request to BB's server failed (UND_ERR_SOCKET: other side closed).");
@@ -164,12 +172,17 @@ test("all five BB server error shapes are recognised as server, while BbHttpErro
   );
   assert.equal(serverRequestSentence(stalled), "BB Box's own request to BB's server failed (BB request timed out after 75 seconds).");
   assert.equal(serverRequestSentence(ownTimeout), "BB Box's own request to BB's server failed (The operation was aborted due to timeout).");
+  assert.equal(
+    serverRequestSentence(aggregateTimeout),
+    "BB Box's own request to BB's server failed (ETIMEDOUT [ETIMEDOUT: connect ETIMEDOUT 192.0.2.10:443; ENETUNREACH: connect ENETUNREACH 2001:db8::10:443 - Local (:::0)]).",
+  );
 
   assert.equal(joinProblem(serverRequestSentence(refused)!)?.problem, "server");
   assert.equal(joinProblem(serverRequestSentence(resetRst)!)?.problem, "server");
   assert.equal(joinProblem(serverRequestSentence(resetFin)!)?.problem, "server");
   assert.equal(joinProblem(serverRequestSentence(stalled)!)?.problem, "server");
   assert.equal(joinProblem(serverRequestSentence(ownTimeout)!)?.problem, "server");
+  assert.equal(joinProblem(serverRequestSentence(aggregateTimeout)!)?.problem, "server");
 
   const http409 = bbHttpError(409, "machine_provider_rejected", "HTTP 409: Machine creation was cancelled");
   const http500WithCause = bbHttpError(500, "internal_error", "HTTP 500: Internal error", resetRst);
@@ -185,6 +198,18 @@ test("all five BB server error shapes are recognised as server, while BbHttpErro
   assert.equal(joinProblem(boxCommandRefused.message)?.problem, "refused");
 
   assert.match(errorCauseChain(refused), /Cannot connect to BB server.*-> fetch failed -> ECONNREFUSED: connect ECONNREFUSED 127\.0\.0\.1:39200/);
+  assert.equal(
+    errorCauseChain(aggregateTimeout),
+    "fetch failed -> ETIMEDOUT [ETIMEDOUT: connect ETIMEDOUT 192.0.2.10:443; ENETUNREACH: connect ENETUNREACH 2001:db8::10:443 - Local (:::0)]",
+  );
+  const aggregateWithoutOuterCode = new TypeError("fetch failed", {
+    cause: new AggregateError([Object.assign(new Error("connect ETIMEDOUT 192.0.2.10:443"), { code: "ETIMEDOUT" })], ""),
+  });
+  assert.equal(
+    serverRequestSentence(aggregateWithoutOuterCode),
+    "BB Box's own request to BB's server failed (AggregateError [ETIMEDOUT: connect ETIMEDOUT 192.0.2.10:443]).",
+  );
+  assert.equal(serverRequestCause(new AggregateError([http409], "")), null);
 });
 
 test("0.5.2 fetch failed records match as server problem with an anchored pattern that ignores box output", () => {
@@ -270,6 +295,7 @@ test("#create retries failed server requests with the same key for both bb-box a
         keys.push(key);
         if (createCalls === 1) throw resetRstLikeBbSdk();
         if (createCalls === 2) throw resetFinLikeBbSdk();
+        if (createCalls === 3) throw aggregateAutoSelectTimeoutLikeNode();
         return { id: `host-${key}`, status: "connected", lifecycle: { phase: "active", message: null } };
       },
       async get({ hostId }) {
@@ -296,10 +322,14 @@ test("#create retries failed server requests with the same key for both bb-box a
       const current = await boxes.find(box.id);
       return current?.enrol.state === "enrolled" ? current : null;
     }, `enrolled (windows=${windows})`);
-    assert.equal(createCalls, 3);
-    assert.deepEqual(keys, [box.id, box.id, box.id]);
+    assert.equal(createCalls, 4);
+    assert.deepEqual(keys, [box.id, box.id, box.id, box.id]);
     assert.equal(enrolled.joinTries, null);
     assert.ok(logs.some((line) => line.includes("ECONNRESET: read ECONNRESET")), logs.join("\n"));
+    assert.ok(
+      logs.some((line) => line.includes("ETIMEDOUT: connect ETIMEDOUT 192.0.2.10:443") && line.includes("ENETUNREACH: connect ENETUNREACH 2001:db8::10:443 - Local (:::0)")),
+      logs.join("\n"),
+    );
   }
 
   let failCalls = 0;
