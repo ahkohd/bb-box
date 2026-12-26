@@ -220,6 +220,7 @@ for d in "$HOME"/.bb-machines/*/; do
       kill "$pid" 2>/dev/null
       i=0
       while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do i=$((i + 1)); sleep 0.1; done
+      if kill -0 "$pid" 2>/dev/null; then echo "the BB daemon of machine $id, process $pid, did not stop" >&2; exit 1; fi
     fi
   fi
   mkdir -p "$HOME/.bb-machines/.set-aside" || exit 1
@@ -957,7 +958,7 @@ export class Enrolment {
         return;
       }
       const providerDecides = phases.since === "resumed" || (host.lifecycle.message === null && current.capabilities.os !== "windows");
-      if (providerDecides && phase === "removing") {
+      if (providerDecides && phase === "removing" && this.#now() <= deadline) {
         await Promise.race([phases.sleep(this.#pollMs), this.#stopped]);
         continue;
       }
@@ -1286,6 +1287,7 @@ export class Enrolment {
       if (box.state !== "ready") continue;
       if (box.identityReset && box.identityReset.enrolledAgainAt === null) void this.#recover(box.id);
       else if (box.removedMachineToCheck) void this.#checkRemovedMachine(box);
+      else if (this.#joinNobodyFollows(box)) void this.#resumeJoin(box.id);
       else if (dueToJoin(box, this.#now())) void this.#tryAgain(box.id);
       else if (failedBeforeTries(box)) void this.#startTries(box.id);
     }
@@ -1515,6 +1517,7 @@ export class Enrolment {
     if (!box.capabilities.enrol) throw new BoxError("unsupported", `A ${box.kindLabel} box cannot become a BB machine.`);
     if (box.state !== "ready") throw new BoxError("not_ready", `Box ${box.name} is ${box.state}, and only a ready box can join BB. ${PRODUCT} does not start a box to add it to BB: start it first.`);
     if (box.enrol.state === "enrolled") return { is: "joined", box };
+    if (this.#joinNobodyFollows(box)) void this.#resumeJoin(box.id);
     if (this.isTrying(box.id) || joiningNow(box)) return { is: "joining", box };
     const known = namedMachine(box);
     if (known) {
@@ -1527,6 +1530,15 @@ export class Enrolment {
     if (marked) return { is: "trying", box: marked };
     const latest = (await this.#deps.boxes.find(box.id)) ?? box;
     return { is: latest.enrol.state === "enrolled" ? "joined" : "joining", box: latest };
+  }
+
+  #joinNobodyFollows(box: BoxRecord): boolean {
+    return box.state === "ready" && box.role !== "machine" && joiningNow(box) && !box.enrol.hostId && !this.isTrying(box.id);
+  }
+
+  async #resumeJoin(boxId: string): Promise<void> {
+    const box = await this.#deps.boxes.find(boxId).catch(() => null);
+    if (box && this.#joinNobodyFollows(box)) await this.enrol(box, { since: "resumed" });
   }
 
   isTrying(boxId: string): boolean {

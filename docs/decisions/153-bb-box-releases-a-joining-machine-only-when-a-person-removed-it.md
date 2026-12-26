@@ -59,6 +59,8 @@ that daemon's data aside but did not stop it, and it blocked the next join.
   the box.
 - While BB still removes what a reload left, BB Box asks it to add the box again
   every 6 s for up to 5 minutes.
+- A box that was stopped while BB removed its machine joins BB at the next sweep
+  after its start, or at once with Join BB again.
 - Before a join, BB Box stops a daemon it finds for another machine, also where
   no systemd runs it.
 
@@ -70,4 +72,6 @@ that daemon's data aside but did not stop it, and it blocked the next join.
 - If a later BB fills in its record another way, machines removed while they
   join are kept, not lost. If a later BB leaves the message null when it
   removes a machine by itself, BB Box would take that for a person's removal.
-  So check the table on a new BB version.
+  So check the table on a new BB version. Check too that BB refuses to add a
+  machine it still removes with the code `machine_provider_rejected`, and gives
+  that code for nothing else here.

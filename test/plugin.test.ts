@@ -139,6 +139,7 @@ async function start(
     silent: false,
     /** How many more machine creates BB refuses, not knowing BB Box's provider, as while the plugin restarts. */
     unknownProvider: 0,
+    stillRemoving: 0,
     /** BB's built-in Git: "logged in" when it gives machines GH_TOKEN. */
     git: "logged in" as "logged in" | "not logged in" | "disabled" | "overridden",
     /** The machine variables a user set in BB's settings. */
@@ -349,6 +350,10 @@ async function start(
           if (world.unknownProvider > 0) {
             world.unknownProvider--;
             throw Object.assign(new Error('HTTP 400: Unknown machine provider "bb-box"'), { status: 400 });
+          }
+          if (world.stillRemoving > 0) {
+            world.stillRemoving--;
+            throw Object.assign(new Error("HTTP 409: Machine creation was cancelled"), { status: 409, code: "machine_provider_rejected" });
           }
           const existing = hosts.get(id);
           if (existing?.lifecycle.phase === "removing") throw Object.assign(new Error(`HTTP 409: ${existing.lifecycle.message}`), { status: 409, code: "machine_provider_rejected" });
@@ -2061,6 +2066,36 @@ test("a machine whose BB machine was not recorded before a reload joins BB once 
   t.after(next.stop);
   await until("the machine to join BB", async () => (await next.app.boxes.find(box.id))?.enrol.state === "enrolled");
 });
+
+test("BB Box asks for longer while BB still removes what a reload left than while BB does not know its provider, and gives up in the end (#1763)", async (t) => {
+  const { harness, app, world } = await start({ "fake-enabled": true }, { providerRetryMs: 2 });
+  t.after(() => harness.lifecycle.dispose());
+  world.stillRemoving = 20;
+  assert.equal((await addMachine(harness, app, { kind: "linux", name: "build-1" })).enrol.state, "enrolled");
+  world.stillRemoving = 1_000;
+  assert.equal((await addMachine(harness, app, { kind: "linux", name: "build-2" })).enrol.state, "failed");
+  assert.equal(world.stillRemoving, 950);
+});
+
+for (const [when, joinOnceStarted] of [
+  ["the next sweep", (app: Started["app"]) => app.enrolment.sweep()],
+  ["Join BB again", async (app: Started["app"], boxId: string) => assert.equal((await app.enrolment.joinAgain((await app.boxes.find(boxId))!)).is, "joining")],
+] as const) {
+  test(`a machine stopped while BB removes what a reload left joins BB after its start, at ${when} (#1763)`, async (t) => {
+    const started = await start({ "fake-enabled": true }, { providerRetryMs: 20 });
+    started.world.removesFailedJoinsAfterMs = 1_000;
+    const box = await machineBeingInstalled(started, "build-1");
+    const next = await reloaded(started);
+    t.after(next.stop);
+    await next.app.boxes.stop(OPERATOR, box.id);
+    await until("BB to have removed the machine", async () => !started.world.hosts.has(box.enrol.hostId!));
+    await until("the first join to end", async () => !next.app.enrolment.isTrying(box.id));
+    await next.app.boxes.start(OPERATOR, box.id);
+    assert.equal((await next.app.boxes.find(box.id))?.enrol.state, "enrolling");
+    await joinOnceStarted(next.app, box.id);
+    await until("the machine to join BB", async () => (await next.app.boxes.find(box.id))?.enrol.state === "enrolled");
+  });
+}
 
 test("removing one of your machines in BB while it joins BB releases its box, before and after a reload (#1763, 036)", async (t) => {
   const started = await start({ "fake-enabled": true }, { providerRetryMs: 20 });
