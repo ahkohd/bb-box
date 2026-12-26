@@ -199,6 +199,7 @@ export interface MachineToCheck {
   readonly machine: string;
   readonly at: number;
   readonly why: string;
+  readonly removedInBb?: boolean;
 }
 
 /** A box's project's image (049): its name, and its script's run at start, or the baked build it started from. */
@@ -2754,21 +2755,21 @@ export class Boxes {
     return updated;
   }
 
-  async machineToCheck(box: BoxRecord, machine: string, why: string): Promise<BoxRecord | null> {
+  async machineToCheck(box: BoxRecord, { machine, why, removedInBb }: Omit<MachineToCheck, "at">, keptAs: BoxRecord["enrol"] | null = null): Promise<BoxRecord | null> {
     const at = this.#now();
     const updated = await this.update(box, (current) =>
       current.enrol.hostId === machine || (current.enrol.hostId === null && !current.removedMachineToCheck)
         ? {
             enrol:
               current.enrol.hostId === machine
-                ? {
+                ? keptAs ?? {
                     state: current.enrol.state === "failed" ? "failed" : "off",
                     hostId: null,
                     error: current.enrol.state === "failed" ? current.enrol.error : null,
                     ...(current.enrol.state === "failed" && current.enrol.agentError !== undefined ? { agentError: current.enrol.agentError } : {}),
                   }
                 : current.enrol,
-            removedMachineToCheck: { machine, at, why },
+            removedMachineToCheck: { machine, at, why, removedInBb },
           }
         : {},
     );

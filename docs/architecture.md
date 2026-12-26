@@ -447,7 +447,11 @@ A box is a resource of its thread and gets what the thread's machine has.
   ([033](decisions/033-a-thread-can-start-on-a-new-box.md)).
 - **Your machines.** Boxes you own, kept as BB machines under names you
   give, until you remove them
-  ([036](decisions/036-your-machines-are-boxes-you-own.md)).
+  ([036](decisions/036-your-machines-are-boxes-you-own.md)). Removing one
+  in BB releases its box. BB also removes a machine whose join was cut
+  short, as by a reload: BB Box keeps that box and adds it to BB again, and
+  keeps a box when it cannot tell
+  ([153](decisions/153-bb-box-releases-a-joining-machine-only-when-a-person-removed-it.md)).
 - **Files for every box.** A short list of files, each a path under the box
   user's home and a secret content, written into each Linux and macOS box
   as it joins BB, starts again or the list changes (#455). Windows boxes

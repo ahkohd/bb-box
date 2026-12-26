@@ -449,6 +449,7 @@ export interface SetupOptions {
   readonly providerRetryMs?: number;
   /** How long a release waits for BB to finish removing a Windows box's manual machine. */
   readonly manualRemoveMs?: number;
+  readonly removalReadMs?: number;
   readonly joinWaitsMs?: readonly number[];
   readonly joinAlarm?: JoinAlarm;
   readonly now?: () => number;
@@ -1214,6 +1215,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     logonWaitMs: options.logonWaitMs,
     providerRetryMs: options.providerRetryMs,
     manualRemoveMs: options.manualRemoveMs,
+    removalReadMs: options.removalReadMs,
     joinWaitsMs: options.joinWaitsMs,
     ...(options.joinAlarm ? { joinAlarm: options.joinAlarm } : {}),
     ...(options.now ? { now: options.now } : {}),

@@ -257,4 +257,6 @@ You can add a machine from **New box** on the Boxes page, or from **Add machine*
 
 A machine's row shows the threads on it: up to three, those working first, with a spinner, then those most recently active. Select one to open it. **+2 more**, or however many there are, lists them all, with a search box when the list is long. You can stop, start, [resize](resizing.md) and remove it from the Boxes page or from settings. Removing a machine deletes it, as releasing a box does. If a thread is working on the machine, Remove and Stop ask again before they go on.
 
+Removing a machine from BB's own machine list deletes it too, also while it is still joining BB. BB can also remove a machine by itself, for example when BB Box is updated while the machine joins. BB Box then keeps the machine and adds it to BB again. When BB Box cannot tell who removed it, it keeps the machine, and its row and page say so. **Join BB again** on its page adds it to BB, and **Remove** deletes it.
+
 Remove a Windows machine here, not from BB's own machine list. Removing it there takes it out of BB, but leaves the Windows box running.

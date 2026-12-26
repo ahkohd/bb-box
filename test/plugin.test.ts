@@ -94,7 +94,7 @@ function variables(names: readonly string[]) {
  */
 async function start(
   settings: Record<string, PluginSettingValue> = { "fake-enabled": true },
-  options: { daemonParent?: string; computer?: SetupOptions["computer"]; drivers?: readonly BackendDriver<any>[]; variablesWaitMs?: number; logonWaitMs?: number; providerRetryMs?: number; manualRemoveMs?: number; joinWaitsMs?: readonly number[]; joinAlarm?: JoinAlarm; now?: () => number; appUrl?: string; keepsSession?: (kind: string) => boolean; controlReconnectMs?: number; controlStaleMs?: number; drainMs?: number; runWaitMs?: number; liveChecks?: boolean } & Pick<FakeBackendOptions, "resize" | "minSize" | "kinds" | "shell" | "pointer" | "daemonKeptByHost" | "slots"> = {},
+  options: { daemonParent?: string; computer?: SetupOptions["computer"]; drivers?: readonly BackendDriver<any>[]; variablesWaitMs?: number; logonWaitMs?: number; providerRetryMs?: number; manualRemoveMs?: number; removalReadMs?: number; joinWaitsMs?: readonly number[]; joinAlarm?: JoinAlarm; now?: () => number; appUrl?: string; keepsSession?: (kind: string) => boolean; controlReconnectMs?: number; controlStaleMs?: number; drainMs?: number; runWaitMs?: number; liveChecks?: boolean } & Pick<FakeBackendOptions, "resize" | "minSize" | "kinds" | "shell" | "pointer" | "daemonKeptByHost" | "slots"> = {},
 ) {
   const root = tempDir("plugin");
   const workspace = join(root, "workspace");
@@ -171,6 +171,8 @@ async function start(
      * calls the provider's remove and waits for it, with no time limit.
      */
     bbRemovals: new Map<string, () => Promise<unknown>>(),
+    creations: new Map<string, { controller: AbortController; done: Promise<void> }>(),
+    removesFailedJoinsAfterMs: null as number | null,
     /** The resource BB keeps for each machine a provider made, by host ID. */
     resources: new Map<string, { boxId: string }>(),
     /** Changes BB Box made to threads. */
@@ -183,7 +185,7 @@ async function start(
     projectKind: "standard" as "standard" | "personal",
     /** How long after bootstrap returns BB shows a machine it has connected again, or null for never, nor a new one. */
     connectAfterMs: 0 as number | null,
-    current: null as { inspection: { registrations: { machineProviders: Map<string, unknown> } } } | null,
+    current: null as { inspection: { registrations: { machineProviders: Map<string, { remove(removal: never): Promise<unknown> }> } } } | null,
     /** What BB's bootstrap throws before it runs anything, as for bb connect without a sign-in, or null. */
     bootstrapError: null as string | null,
     /** How many threads run on each machine, by host ID. */
@@ -195,6 +197,23 @@ async function start(
     /** Answers a call of BB Box's host entry, as its worker on the machine would. */
     hostEntry: null as ((method: string, hostId: string, input: unknown) => unknown) | null,
     systemConfig: null as unknown,
+  };
+  const removeAsBb = async (hostId: string, attempt: number) => {
+    const host = hosts.get(hostId);
+    if (host?.lifecycle.phase !== "removing") return;
+    hosts.set(hostId, { ...host, lifecycle: { ...host.lifecycle, teardown: { status: "running", attempt } } });
+    const boxId = [...machineOfKey].find(([, machine]) => machine === hostId)![0];
+    await (world.current ?? harness).inspection.registrations.machineProviders.get("bb-box")!.remove({ hostId, resource: { boxId } } as never);
+    hosts.delete(hostId);
+  };
+  const removeAsAPerson = async (hostId: string, { bbTakesMs = 0 } = {}) => {
+    const host = hosts.get(hostId)!;
+    hosts.set(hostId, { ...host, lifecycle: { ...host.lifecycle, phase: "removing", message: null } });
+    const creation = world.creations.get(hostId);
+    creation?.controller.abort();
+    await creation?.done;
+    await new Promise((resolve) => setTimeout(resolve, bbTakesMs));
+    await removeAsBb(hostId, 1);
   };
   const terminalStarted = new Map<string, () => boolean>();
   const terminal = (id: string) => {
@@ -331,11 +350,13 @@ async function start(
             throw Object.assign(new Error('HTTP 400: Unknown machine provider "bb-box"'), { status: 400 });
           }
           const existing = hosts.get(id);
+          if (existing?.lifecycle.phase === "removing") throw Object.assign(new Error(`HTTP 409: ${existing.lifecycle.message}`), { status: 409, code: "machine_provider_rejected" });
           if (existing && existing.lifecycle.phase !== "destroyed") return existing;
           const host = makeHostResponse({ id, status: "disconnected", machineProviderId: "bb-box" });
           hosts.set(id, { ...host, lifecycle: { ...host.lifecycle, phase: "creating" } });
           machineMade(key, id);
-          void (async () => {
+          const controller = new AbortController();
+          const createMachine = async () => {
             const provider = ((world.current ?? harness) as typeof harness).inspection.registrations.machineProviders.get("bb-box")!;
             const result = await provider.create({
               inputs,
@@ -343,17 +364,23 @@ async function start(
               attempt: 1,
               checkpoint: async () => {},
               report: { step: () => {}, log: () => {} },
-              signal: new AbortController().signal,
+              signal: controller.signal,
             } as never);
             const current = hosts.get(id);
             if (!current) return;
+            if (result.status !== "created" && world.removesFailedJoinsAfterMs !== null) {
+              hosts.set(id, { ...current, lifecycle: { ...current.lifecycle, phase: "removing", message: result.message } });
+              setTimeout(() => void removeAsBb(id, 1).catch(() => {}), world.removesFailedJoinsAfterMs);
+              return;
+            }
             hosts.set(
               id,
               result.status === "created"
                 ? { ...current, name: result.name, status: world.connectAfterMs === null ? "disconnected" : "connected", lifecycle: { ...current.lifecycle, phase: "active" } }
                 : { ...current, lifecycle: { ...current.lifecycle, phase: "destroyed", message: result.message } },
             );
-          })();
+          };
+          world.creations.set(id, { controller, done: createMachine().catch(() => {}) });
           return hosts.get(id)!;
         },
         list: async () => [...hosts.values()],
@@ -428,6 +455,7 @@ async function start(
     logonWaitMs: options.logonWaitMs,
     providerRetryMs: options.providerRetryMs,
     manualRemoveMs: options.manualRemoveMs,
+    removalReadMs: options.removalReadMs,
     joinWaitsMs: options.joinWaitsMs,
     ...(options.joinAlarm ? { joinAlarm: options.joinAlarm } : {}),
     ...(options.now ? { now: options.now } : {}),
@@ -440,7 +468,7 @@ async function start(
   await bb.storage.kv.set(INSTALL_ID_KEY, newInstallId());
   const app = await setup(bb, setupOptions);
   const tool = (name: string, input: unknown, threadId = THREAD) => harness.behavior.callAgentTool(name, input, { threadId, projectId: PROJECT });
-  return { bb, harness, app, world, tool, setupOptions };
+  return { bb, harness, app, world, tool, setupOptions, removeAsAPerson };
 }
 
 function text(result: PluginAgentToolResult): string {
@@ -1952,6 +1980,188 @@ test("an enrolment fails, and says why, when BB does not show the machine connec
   const reason = `BB's daemon in box ${box.name} started, but BB did not show the machine connected within 0.3 s.`;
   assert.ok(result.includes(`BB machine: enrolment failed: ${reason}\n`), result);
   assert.deepEqual((await app.boxes.find(box.id))?.enrol, { state: "failed", hostId: `host-${box.id}`, error: reason });
+});
+
+type Started = Awaited<ReturnType<typeof start>>;
+
+async function machineBeingInstalled({ harness, app, world }: Started, name: string) {
+  world.installer = "sleep 30";
+  const added = (await harness.behavior.callRpc("machines.add", { kind: "linux", name })) as { box: { id: string } };
+  return until("BB's installer to run in the machine", async () => {
+    const box = await app.boxes.find(added.box.id);
+    return box?.enrol.state === "enrolling" && box.enrol.hostId && world.bootstraps.includes(box.id) ? box : null;
+  });
+}
+
+async function machineJoiningAgain(started: Started, name: string) {
+  const { harness, app, world } = started;
+  world.bootstrapError = "The installer has no room";
+  const added = (await harness.behavior.callRpc("machines.add", { kind: "linux", name })) as { box: { id: string } };
+  const failed = await until("the first join to fail", async () => {
+    const box = await app.boxes.find(added.box.id);
+    return box?.enrol.state === "failed" && !app.enrolment.isTrying(box.id) ? box : null;
+  });
+  world.hosts.delete(`host-${failed.id}`);
+  world.bootstrapError = null;
+  world.installer = "sleep 30";
+  world.bootstraps.length = 0;
+  assert.equal((await app.enrolment.joinAgain(failed)).is, "trying");
+  return until("BB's installer to run in the machine again", async () => {
+    const box = await app.boxes.find(failed.id);
+    return box?.enrol.state === "enrolling" && box.enrol.hostId && world.bootstraps.includes(box.id) ? box : null;
+  });
+}
+
+async function reloaded({ harness, world, setupOptions }: Started) {
+  let app: Awaited<ReturnType<typeof setup>> | null = null;
+  const next = await harness.lifecycle.reload(async (bb) => {
+    app = await setup(bb, setupOptions);
+  });
+  world.current = next.harness as never;
+  world.installer = "echo installed > bb-installed";
+  const sweeper = next.harness.behavior.runService("sweeper");
+  const stop = async () => {
+    sweeper.controller.abort(new Error("the test ends"));
+    await sweeper.done;
+    await next.harness.lifecycle.dispose();
+  };
+  return { harness: next.harness, app: app! as Awaited<ReturnType<typeof setup>>, stop };
+}
+
+const releasesOf = (app: Started["app"], boxId: string) => app.boxLog.events(boxId).filter((event) => event.kind === "released" || event.kind === "release-asked");
+
+for (const [join, joining] of [
+  ["first join", machineBeingInstalled],
+  ["later join", machineJoiningAgain],
+] as const) {
+  test(`a reload during the ${join} of one of your machines keeps it when BB removes the half-made machine, and the next run adds it to BB (#1763)`, async (t) => {
+    const started = await start({ "fake-enabled": true }, { providerRetryMs: 20 });
+    started.world.removesFailedJoinsAfterMs = 400;
+    const box = await joining(started, "build-1");
+    const next = await reloaded(started);
+    t.after(next.stop);
+    const joined = await until("the machine to join BB", async () => {
+      const current = await next.app.boxes.find(box.id);
+      assert.ok(current && current.state === "ready", "the machine is kept");
+      return current.enrol.state === "enrolled" ? current : null;
+    });
+    assert.notEqual(joined.enrol.hostId, box.enrol.hostId, "as a new BB machine");
+    assert.deepEqual(releasesOf(next.app, box.id), []);
+    assert.ok(next.harness.inspection.logEntries.some((entry) => entry.message.includes(`BB removed machine ${box.enrol.hostId} of box build-1 by itself`)));
+  });
+}
+
+test("a machine whose BB machine was not recorded before a reload joins BB once BB has removed what the reload left (#1763)", async (t) => {
+  const started = await start({ "fake-enabled": true }, { providerRetryMs: 100 });
+  started.world.removesFailedJoinsAfterMs = 250;
+  const box = await machineBeingInstalled(started, "build-1");
+  await started.app.boxes.update(box, () => ({ enrol: { state: "enrolling", hostId: null, error: null } }));
+  const next = await reloaded(started);
+  t.after(next.stop);
+  await until("the machine to join BB", async () => (await next.app.boxes.find(box.id))?.enrol.state === "enrolled");
+});
+
+test("removing one of your machines in BB while it joins BB releases its box, before and after a reload (#1763, 036)", async (t) => {
+  const started = await start({ "fake-enabled": true }, { providerRetryMs: 20 });
+  started.world.removesFailedJoinsAfterMs = 60_000;
+  const first = await machineBeingInstalled(started, "build-1");
+  const longerThanBetweenLooksAtBb = 700;
+  await within(started.removeAsAPerson(first.enrol.hostId!, { bbTakesMs: longerThanBetweenLooksAtBb }), "BB's removal");
+  assert.equal(await started.app.boxes.find(first.id), null);
+
+  started.world.bootstraps.length = 0;
+  const second = await machineBeingInstalled(started, "build-2");
+  const next = await reloaded(started);
+  t.after(next.stop);
+  await until("BB to take the join as failed", async () => started.world.hosts.get(second.enrol.hostId!)?.lifecycle.phase === "removing");
+  await within(started.removeAsAPerson(second.enrol.hostId!), "BB's removal after the reload");
+  assert.equal(await next.app.boxes.find(second.id), null);
+});
+
+test("a machine whose join a reload cut short before BB kept anything of it is kept, to be added to BB again (#1763)", async (t) => {
+  const started = await start({ "fake-enabled": true });
+  const { harness, app, world } = started;
+  t.after(() => harness.lifecycle.dispose());
+  const box = await machineBeingInstalled(started, "build-1");
+  const machine = box.enrol.hostId!;
+  app.enrolment.dispose();
+  const host = world.hosts.get(machine)!;
+  world.hosts.set(machine, { ...host, lifecycle: { ...host.lifecycle, phase: "removing", message: "The plugin was reloaded" } });
+  await harness.inspection.registrations.machineProviders.get("bb-box")!.reconcileCleanup({ key: box.id } as never);
+  await app.enrolment.machineDeleted(machine);
+  assert.deepEqual((await app.boxes.find(box.id))?.enrol, { state: "enrolling", hostId: null, error: null });
+});
+
+const DOUBTS: readonly { readonly name: string; readonly lifecycle?: Record<string, unknown>; readonly answers?: "not found" | "nothing" }[] = [
+  { name: "BB has no record of the machine", answers: "not found" },
+  { name: "BB does not answer", answers: "nothing" },
+  { name: "BB says it is not removing the machine", lifecycle: { phase: "creating", message: null, teardown: null } },
+  { name: "BB leaves the reason out", lifecycle: { message: undefined } },
+  { name: "BB gives the reason in another form", lifecycle: { message: { code: "failed" } } },
+  { name: "BB gives an empty reason", lifecycle: { message: "" } },
+  { name: "BB is not at its first try, when it no longer gives its own reason", lifecycle: { message: null, teardown: { attempt: 2 } } },
+  { name: "BB does not say which try it is at", lifecycle: { message: null, teardown: undefined } },
+];
+
+for (const doubt of DOUBTS) {
+  test(`a machine whose BB machine is removed while it joins is kept, and says why, when ${doubt.name} (#1763)`, async (t) => {
+    const started = await start({ "fake-enabled": true }, { removalReadMs: 100 });
+    const { harness, app, world } = started;
+    t.after(() => harness.lifecycle.dispose());
+    const box = await machineBeingInstalled(started, "build-1");
+    const machine = box.enrol.hostId!;
+    app.enrolment.dispose();
+    const removing = { ...world.hosts.get(machine)!, lifecycle: { ...world.hosts.get(machine)!.lifecycle, phase: "removing", message: null, teardown: { status: "running", attempt: 1 } } };
+    world.hosts.set(machine, { ...removing, lifecycle: { ...removing.lifecycle, ...doubt.lifecycle } } as never);
+    if (doubt.answers === "not found") world.hosts.delete(machine);
+    world.silent = doubt.answers === "nothing";
+    const provider = harness.inspection.registrations.machineProviders.get("bb-box")!;
+    assert.deepEqual(await within(provider.remove({ hostId: machine, resource: { boxId: box.id } } as never), "BB's removal"), { status: "removed" });
+    const kept = await app.boxes.find(box.id);
+    assert.deepEqual([kept?.state, kept?.enrol.state, kept?.enrol.hostId], ["ready", "failed", null]);
+    assert.match(kept!.enrol.error!, /could not tell whether a person asked for that, so it kept the box\. Join BB again adds it to BB, and Remove in BB Box deletes it\.$/);
+    assert.ok(harness.inspection.logEntries.some((entry) => entry.message.includes(kept!.enrol.error!)), "the log says so too");
+    assert.deepEqual(releasesOf(app, box.id), []);
+  });
+}
+
+test("one of your machines BB no longer has, with no removal BB told BB Box of, is kept and says why, though it does not answer at the time (#1763)", async (t) => {
+  const { harness, app, world } = await start({ "fake-enabled": true });
+  t.after(() => harness.lifecycle.dispose());
+  const answers = await addMachine(harness, app, { kind: "linux", name: "build-1" });
+  const quiet = await armed(app, await addMachine(harness, app, { kind: "linux", name: "build-2" }));
+  const fake = app.backends.get(quiet.backend) as FakeBackend;
+  fake.faults.silent = quiet.guest!.ref;
+  world.hosts.delete(answers.enrol.hostId!);
+  world.hosts.delete(quiet.enrol.hostId!);
+  await app.enrolment.sweep();
+  assert.equal((await app.boxes.find(quiet.id))?.removedMachineToCheck?.machine, quiet.enrol.hostId);
+  fake.faults.silent = undefined;
+  await app.enrolment.sweep();
+  await until("the machine that answers again to be decided", async () => {
+    const current = await app.boxes.find(quiet.id);
+    assert.ok(current, "kept");
+    return !current.removedMachineToCheck;
+  });
+  for (const box of [answers, quiet]) {
+    const kept = await app.boxes.find(box.id);
+    assert.deepEqual([kept?.state, kept?.enrol.state], ["ready", "failed"]);
+    assert.match(kept!.enrol.error!, /^BB no longer has this box's machine, and BB Box has no sign that a person removed it, so it kept the box\. /);
+    assert.deepEqual(releasesOf(app, box.id), []);
+  }
+});
+
+test("a removal an earlier version left to check, which does not say who asked, keeps the machine (#1763)", async (t) => {
+  const { harness, app } = await start({ "fake-enabled": true });
+  t.after(() => harness.lifecycle.dispose());
+  const box = await addMachine(harness, app, { kind: "linux", name: "build-1" });
+  await app.boxes.update(box, () => ({ enrol: { state: "off", hostId: null, error: null }, removedMachineToCheck: { machine: box.enrol.hostId!, at: 1, why: "it did not answer" } }));
+  await app.enrolment.sweep();
+  await until("the removal to be decided", async () => {
+    const current = await app.boxes.find(box.id);
+    assert.ok(current, "kept");
+    return !current.removedMachineToCheck;
+  });
 });
 
 test("the nightly rebuilds run on BB Box's own schedule at 03:00 while General's switch is on, and not while it is off", async (t) => {
