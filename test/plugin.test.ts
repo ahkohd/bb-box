@@ -10600,6 +10600,7 @@ test("bb box machines add --home prints mounted volume in machines, --json and d
   assert.equal(delLostBody.ok, false);
   assert.equal(delLostBody.code, "release_pending");
   assert.match(delLostBody.error, /still being removed/);
+  assert.match(delLostBody.error, /bbbox-bxcompeting1/);
 
   const owedText = await harness.behavior.runCli(["machines"]);
   assert.match(owedText.stdout ?? "", /reattach-del.*being released.*deleting home/);
@@ -10631,6 +10632,45 @@ test("bb box machines add --home prints mounted volume in machines, --json and d
   await bb.storage.kv.set(`kept-home-relinquished/${rpcMachine.id}`, { byBoxId: "bxnewowner1", at: Date.now() });
   const rpcRes = (await harness.behavior.callRpc("machines.remove", { box: rpcMachine.id, deleteHome: true })) as { box: unknown; error: string | null };
   assert.equal(rpcRes.box, null);
-  assert.equal(rpcRes.error, `Machine rpc-handed was removed, but its home volume ${rpcVol} was not deleted because another box holds it.`);
+  assert.equal(rpcRes.error, `Machine rpc-handed was removed, but its home volume ${rpcVol} was not deleted.`);
   assert.ok(homeVolumesOf(docker.root).includes(rpcVol));
+
+  const heldAdd = await harness.behavior.runCli(["machines", "add", "linux", "--name", "rpc-held", "--no-wait", "--on", "docker"]);
+  assert.equal(heldAdd.exitCode, 0, heldAdd.stderr);
+  const heldMachine = (await app.boxes.settled((await app.boxes.list(OPERATOR)).find((each) => each.name === "rpc-held")!))!;
+  const heldVol = `bbbox-${heldMachine.id}-home`;
+  execFileSync(docker.binary, [
+    "container", "create", "--name", "holder-probe-1", "--cpus", "1", "--memory", "1024m", "--network", "bbbox",
+    "--mount", `type=volume,source=${heldVol},target=/from,readonly`,
+    "bbbox/linux:1",
+  ]);
+  await bb.storage.kv.set(`kept-home-relinquished/${heldMachine.id}`, { byBoxId: "bxnewowner2", at: Date.now() });
+  const heldRpc = (await harness.behavior.callRpc("machines.remove", { box: heldMachine.id, deleteHome: true })) as { box: unknown; error: string | null };
+  assert.equal(heldRpc.box, null);
+  assert.equal(heldRpc.error, `Machine rpc-held was removed, but its home volume ${heldVol} was not deleted because holder-probe-1 still mounts it.`);
+
+  const heldCliAdd = await harness.behavior.runCli(["machines", "add", "linux", "--name", "cli-held", "--no-wait", "--on", "docker"]);
+  assert.equal(heldCliAdd.exitCode, 0, heldCliAdd.stderr);
+  const heldCliMachine = (await app.boxes.settled((await app.boxes.list(OPERATOR)).find((each) => each.name === "cli-held")!))!;
+  const heldCliVol = `bbbox-${heldCliMachine.id}-home`;
+  execFileSync(docker.binary, [
+    "container", "create", "--name", "holder-probe-2", "--cpus", "1", "--memory", "1024m", "--network", "bbbox",
+    "--mount", `type=volume,source=${heldCliVol},target=/from,readonly`,
+    "bbbox/linux:1",
+  ]);
+  await bb.storage.kv.set(`kept-home-relinquished/${heldCliMachine.id}`, { byBoxId: "bxnewowner3", at: Date.now() });
+  const heldCli = await harness.behavior.runCli(["machines", "remove", "cli-held", "--delete-home"]);
+  assert.equal(heldCli.exitCode, 1);
+  assert.equal(heldCli.stderr, `Machine cli-held was removed, but its home volume ${heldCliVol} was not deleted because holder-probe-2 still mounts it.\n`);
+
+  docker.set({ failStart: true, failRemoveMatching: "^bbbox-" });
+  const downAdd = await harness.behavior.runCli(["machines", "add", "linux", "--name", "ord-down", "--on", "docker"]);
+  assert.equal(downAdd.exitCode, 1);
+  const downMachine = (await app.boxes.list(OPERATOR)).find((each) => each.name === "ord-down")!;
+  const downVol = `bbbox-${downMachine.id}-home`;
+  docker.set({ failStart: null, failRemoveMatching: null });
+  execFileSync(docker.binary, ["container", "rm", "--force", `bbbox-${downMachine.id}`]);
+  const downRm = await harness.behavior.runCli(["machines", "remove", "ord-down", "--delete-home"]);
+  assert.equal(downRm.exitCode, 1);
+  assert.equal(downRm.stderr, `Machine ord-down was removed, but its home volume ${downVol} was not deleted.\n`);
 });

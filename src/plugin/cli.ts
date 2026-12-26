@@ -540,7 +540,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               }
               const after = backend?.homeVolumeNow ? await readHomeVolumeNow(box, backend) : before;
               if (effectiveDeleteHome && after.is === "volume") {
-                const why = homeNotDeletedWords(box.name, after.name);
+                const why = await homeNotDeletedWords(box.name, after.name, backend);
                 return options.json ? { exitCode: 1, stdout: `${JSON.stringify({ ok: false, code: "home_in_use", error: why })}\n` } : { exitCode: 1, stderr: `${why}\n` };
               }
               const recordedDocker =

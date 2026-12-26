@@ -61,7 +61,7 @@ To let exactly one attach win across processes on one Docker daemon, `DockerBack
 | Location | Target | One rule that allows it |
 | --- | --- | --- |
 | `src/backends/docker/kept-home.ts` (`removeUnstartedContainer`) | Unstarted claim or pre-start container (`docker container rm`, no `--force`) | Container is in `created` state, never started, and its attempt is dead, failed or rejected before start. |
-| `src/backends/docker/kept-home.ts` (`probeHomeVolume`) | Timed-out `bbbox-home-probe-*` container | Read-only probe container timed out. |
+| `src/backends/docker/kept-home.ts` (`probeHomeVolume`) and `backend.ts` (`#removeLeftoverProbes`) | Timed-out or expired `bbbox-home-probe-*` container | Read-only probe container timed out, or is at least 2 minutes old by daemon clock (10 minutes fallback) for this install. |
 | `src/backends/docker/backend.ts` (`#remove`) | Box container (`bbbox-<id>`), parked `-rebuilding` container, own `bbbox.volume-of=bbbox-<id>` volumes | Box is being released (`release` or `acquire` cleanup of a non-ready container started by this worker) and was not handed over. |
 | `src/backends/docker/backend.ts` (`#remove`) | Taken-over home volume and taken-over Docker data volume (`bbbox.volume-of !== bbbox-<id>`) | Only when `home === "delete"` (removing a machine that has reached `ready`, with `--delete-home`) and `canDeleteHome` confirms it was not handed over. |
 | `src/backends/docker/backend.ts` (`#create` catch / conflict) | Freshly created `createdVolume` / `createdHome` | Volume was created by this `#create` call itself and container creation or pre-rename check failed after the claim container was removed. |

@@ -887,6 +887,7 @@ export interface Backend {
   guestDetails?(guest: Guest, signal?: AbortSignal): Promise<(Pick<Guest, "facts" | "endsAt" | "endsWhy"> & { readonly endedReason?: string }) | null>;
   homeVolume?(guest: Guest): string | null | undefined;
   homeVolumeNow?(guest: Guest | null, boxId?: string, signal?: AbortSignal): Promise<string | null | undefined>;
+  homeVolumeHolders?(volume: string, signal?: AbortSignal): Promise<readonly string[]>;
   probeKeptHome?(homeRef: string, kind: string, signal?: AbortSignal, options?: ProbeKeptHomeOptions): Promise<KeptHomeProbe>;
   unavailableReason?(): string | null;
 

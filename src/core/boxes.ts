@@ -3897,20 +3897,21 @@ export class Boxes {
     }
     const timings: Record<string, number> = { ...box.timings };
     const released = () => new BoxError("released", `Box ${box.name} was released while it was being acquired.`);
+    const alreadyReady = (current: BoxRecord) => current.state === "ready" || current.readyAt !== null;
     const hooks: AcquireHooks = {
       claim: async (guest) => {
-        const next = await this.update(box, (current) => (current.state === "releasing" || isAcquiring(current) ? placed(current, guest) : {}));
+        const next = await this.update(box, (current) => (alreadyReady(current) ? {} : placed(current, guest)));
         if (!next) throw released();
         box = next;
         if (next.state === "releasing") throw released();
-        if (!isAcquiring(next)) throw new AcquireSuperseded();
+        if (alreadyReady(next)) throw new AcquireSuperseded();
       },
       starting: async () => {
         const next = await this.update(box, (current) =>
-          !isAcquiring(current) ? {} : { state: "starting", timings: { ...timings } },
+          current.state === "releasing" || alreadyReady(current) ? {} : { state: "starting", timings: { ...timings } },
         );
         if (!next || next.state === "releasing") throw released();
-        if (!isAcquiring(next)) throw new AcquireSuperseded();
+        if (alreadyReady(next)) throw new AcquireSuperseded();
         box = next;
       },
       timing: (step, ms) => {
@@ -3918,7 +3919,7 @@ export class Boxes {
       },
       waiting: async (words, agentWords) => {
         const next = await this.update(box, (current) =>
-          !isAcquiring(current)
+          current.state === "releasing" || alreadyReady(current)
             ? {}
             : words === null
               ? { waitingOn: null, agentWaitingOn: null }
@@ -4017,7 +4018,7 @@ export class Boxes {
     const next = await this.update(box, (current) =>
       current.state === "releasing"
         ? placed(current, guest)
-        : !isAcquiring(current)
+        : alreadyReady(current)
           ? {}
           : { ...placed(current, guest), state: "ready", readyAt: now, error: null, timings: { ...timings, total: now - current.createdAt }, waitingOn: null, agentWaitingOn: null },
     );

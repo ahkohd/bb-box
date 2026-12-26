@@ -236,9 +236,10 @@ function probeLifetimeExpired(container: ContainerInfo, daemonNowMs: number | nu
 function isProbeContainer(container: ContainerInfo, installId?: string): boolean {
   const sandbox = container.labels[LABELS.sandboxProbe];
   const doctor = container.labels[LABELS.doctorProbe];
-  if (!sandbox && !doctor) return false;
+  const home = container.labels[LABELS.homeProbe];
+  if (!sandbox && !doctor && !home) return false;
   if (installId === undefined) return true;
-  return container.labels[LABELS.install] === installId && (sandbox === installId || doctor === installId);
+  return container.labels[LABELS.install] === installId && (sandbox === installId || doctor === installId || home === installId);
 }
 
 function medianMs(samples: readonly number[]): number {
@@ -2711,6 +2712,10 @@ export class DockerBackend implements Backend {
     return guest.homeVolume;
   }
 
+  async homeVolumeHolders(volume: string, signal?: AbortSignal): Promise<readonly string[]> {
+    return (await containersMountingVolume(this.#cli, volume, signal)).map((each) => each.name);
+  }
+
   async homeVolumeNow(guest: Guest | null, boxId?: string, signal?: AbortSignal): Promise<string | null | undefined> {
     let vols = boxVolumesOf({
       ref: guest?.ref ?? null,
@@ -4053,7 +4058,11 @@ export class DockerBackend implements Backend {
     if (!this.#isOwnHome(homeBoxId, labels)) return;
     const result = await this.#cli.run(["volume", "rm", volume], { timeoutMs: 60_000, signal });
     if (result.exitCode === 0 || /no such volume/i.test(result.stderr)) return;
-    if (VOLUME_IN_USE.test(result.stderr) && releasingBoxId && (await this.#heldByAnotherOwnBox(volume, releasingBoxId, signal))) return;
+    if (VOLUME_IN_USE.test(result.stderr)) {
+      if (releasingBoxId && (await this.#heldByAnotherOwnBox(volume, releasingBoxId, signal))) return;
+      const holders = await this.homeVolumeHolders(volume, signal).catch(() => []);
+      if (holders.length) throw new Error(`Could not delete home volume ${volume} on ${this.#host}: volume is in use by ${holders.join(", ")}.`);
+    }
     throw this.#cli.error("docker volume rm", result);
   }
 

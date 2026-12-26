@@ -1965,3 +1965,104 @@ test("orphan maintenance: existing <base>-home volume name alone preserves unmou
   await backend.maintain(signal());
   assert.ok(dockerVol in readVolumes(fake), "existing <base>-home volume name must keep unmounted Docker data");
 });
+
+test("F1: ordinary add with home-volume on still reaches ready when another worker marks the record failed during container create", async () => {
+  const fake = fakeDockerHost();
+  const sharedKv = new MemoryStorage();
+  const backend1 = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const backend2 = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const world1 = multiBackendWorld([{ id: "docker", backend: backend1 }], { kv: sharedKv });
+  const world2 = multiBackendWorld([{ id: "docker", backend: backend2 }], { kv: sharedKv });
+
+  let createdResolve!: () => void;
+  const createdReached = new Promise<void>((resolve) => {
+    createdResolve = resolve;
+  });
+  let releaseCreate!: () => void;
+  const createGate = new Promise<void>((resolve) => {
+    releaseCreate = resolve;
+  });
+  const realAcquire1 = backend1.acquire.bind(backend1);
+  backend1.acquire = (identity, previous, hooks, sig) =>
+    realAcquire1(
+      identity,
+      previous,
+      {
+        ...hooks,
+        starting: async () => {
+          createdResolve();
+          await createGate;
+          return hooks.starting();
+        },
+      },
+      sig,
+    );
+
+  const rec = await world1.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "ordinary-race", who: BY_COMMAND });
+  await createdReached;
+  assert.equal(fake.inspect(containerName(rec.id)).State.Status, "created");
+
+  const current = (await world2.boxes.find(rec.id))!;
+  await sharedKv.set(`box/${OPERATOR}/${rec.id}`, {
+    ...current,
+    state: "failed",
+    guest: null,
+    error: `Acquiring the box failed: The container ${containerName(rec.id)} on fake-docker belongs to another box, so BB Box left it alone.`,
+  });
+
+  releaseCreate();
+  const final = (await world1.boxes.settled(rec))!;
+  assert.equal(final.state, "ready", final.error ?? "");
+  assert.equal(fake.inspect(containerName(rec.id)).State.Status, "running");
+});
+
+test("F2: expired home probe of this install is removed by sweep to unblock --delete-home, while younger and other-install probes stay, and refusal names the blocking container", async () => {
+  const startIso = "2026-12-26T00:00:00.000Z";
+  const fake = fakeDockerHost({ systemTime: startIso });
+  let now = Date.parse(startIso);
+  const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000, now: () => now });
+  const { boxes } = multiBackendWorld([{ id: "docker", backend }], { now: () => now });
+
+  const machine = await addMachine(boxes, { name: "f2-probe-host" });
+  assert.equal(machine.state, "ready", machine.error ?? "");
+  const homeVol = homeVolumeName(machine.id);
+
+  const mkProbe = (probeName: string, installId: string) => {
+    execFileSync(fake.binary, [
+      "container", "create", "--name", probeName, "--network", "bbbox",
+      "--label", `${LABELS.backend}=docker`,
+      "--label", `${LABELS.install}=${installId}`,
+      "--label", `${LABELS.homeProbe}=${installId}`,
+      "--mount", `type=volume,source=${homeVol},target=/from,readonly,volume-nocopy`,
+      "bbbox/linux:1",
+    ]);
+  };
+  mkProbe("bbbox-home-probe-old1", "test");
+  mkProbe("bbbox-home-probe-other1", "other-install");
+
+  const blocked = await boxes.release(OPERATOR, machine.id, "delete home", BY_COMMAND, { deleteHome: true });
+  assert.equal(blocked?.state, "releasing");
+  assert.match(blocked?.error ?? "", /bbbox-home-probe-old1/, "refusal must name blocking probe container");
+
+  now = Date.parse("2026-12-26T00:00:45.000Z");
+  fake.set({ systemTime: "2026-12-26T00:00:45.000Z" });
+  await boxes.sweep();
+  assert.ok(fake.containers().includes("bbbox-home-probe-old1"), "probe younger than 2 minutes must be left alone");
+  assert.ok(fake.containers().includes("bbbox-home-probe-other1"), "other install probe must be left alone");
+
+  now = Date.parse("2026-12-26T00:02:30.000Z");
+  fake.set({ systemTime: "2026-12-26T00:02:30.000Z" });
+  mkProbe("bbbox-home-probe-young1", "test");
+
+  now = Date.parse("2026-12-26T00:03:00.000Z");
+  fake.set({ systemTime: "2026-12-26T00:03:00.000Z" });
+  await boxes.sweep();
+  assert.ok(!fake.containers().includes("bbbox-home-probe-old1"), "expired home probe of this install must be removed");
+  assert.ok(fake.containers().includes("bbbox-home-probe-young1"), "fresh home probe younger than 2 minutes must stay");
+  assert.ok(fake.containers().includes("bbbox-home-probe-other1"), "expired home probe of another install must stay");
+
+  execFileSync(fake.binary, ["container", "rm", "--force", "bbbox-home-probe-young1", "bbbox-home-probe-other1"]);
+  await boxes.sweep();
+  assert.equal(await boxes.find(machine.id), null);
+  assert.ok(!(homeVol in readVolumes(fake)));
+});

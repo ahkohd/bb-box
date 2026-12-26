@@ -528,7 +528,7 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
           if (left) return left;
           if (effectiveDeleteHome && backend?.homeVolumeNow) {
             const after = await readHomeVolumeNow(found, backend);
-            if (after.is === "volume") throw new BoxError("home_in_use", homeNotDeletedWords(found.name, after.name));
+            if (after.is === "volume") throw new BoxError("home_in_use", await homeNotDeletedWords(found.name, after.name, backend));
           }
           return null;
         }),

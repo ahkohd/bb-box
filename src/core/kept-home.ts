@@ -32,8 +32,14 @@ export async function readHomeVolumeNow(
   return boxHomeVolumeState(box, backend);
 }
 
-export function homeNotDeletedWords(machineName: string, volumeName: string): string {
-  return `Machine ${machineName} was removed, but its home volume ${volumeName} was not deleted because another box holds it.`;
+export async function homeNotDeletedWords(
+  machineName: string,
+  volumeName: string,
+  backend?: Pick<Backend, "homeVolumeHolders"> | null,
+): Promise<string> {
+  const holders = backend?.homeVolumeHolders ? await backend.homeVolumeHolders(volumeName).catch(() => []) : [];
+  if (!holders.length) return `Machine ${machineName} was removed, but its home volume ${volumeName} was not deleted.`;
+  return `Machine ${machineName} was removed, but its home volume ${volumeName} was not deleted because ${holders.join(", ")} still ${holders.length === 1 ? "mounts" : "mount"} it.`;
 }
 
 const VALID_BOX_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
