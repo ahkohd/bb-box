@@ -216,5 +216,5 @@ The rebuild refuses with `home_in_container` until the volume matches the home. 
 - It does not limit a volume's size. Boxes share the Docker host's disk.
 - It does not copy a home into a snapshot, or share one between boxes.
 - It does not reseed a home from a new image.
-- Two BB servers with the same install ID on one Docker host are not supported. An unfinished `--delete-home` on one server can delete a home volume that the other has since reused and kept. Two servers can share an install ID when a BB data folder is copied.
+- Two BB servers with the same install ID on one Docker host are not supported. An unfinished `--delete-home` on one server can delete a home volume and its Docker data volume that the other has since reused and kept. Two servers can share an install ID when a BB data folder is copied.
 - Rootless Docker kept the home volume's owners and modes through a rebuild in a virtual machine. A rebuild through a BB machine remains unmeasured. See [the results](../decisions/146-results.md).
