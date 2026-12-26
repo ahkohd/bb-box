@@ -1164,7 +1164,7 @@ export function historyText(box: Pick<BoxRecord, "name">, events: readonly BoxEv
 
 export const TO_YOUR_MACHINES = "machines";
 
-function keptMachineEndsWords(box: Pick<BoxRecord, "name" | "threadId" | "guest" | "keptHomeRef" | "keptHomeVolume">, backend?: Pick<Backend, "homeVolume"> | null): string {
+function keptMachineEndsWords(box: Pick<BoxRecord, "name" | "threadId" | "guest" | "keptHomeRef" | "keptHomeVolume" | "readyAt">, backend?: Pick<Backend, "homeVolume"> | null): string {
   const home = boxHomeVolumeState(box, backend);
   const keptDocker = keptDockerVolumeOf(box);
   if (home.is === "volume") {

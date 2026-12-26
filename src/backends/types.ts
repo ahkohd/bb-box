@@ -702,11 +702,13 @@ export type RebuildRefusalCode = "no_image" | "home_in_container" | "volume_not_
 export class RebuildRefusal extends Error {
   readonly code: RebuildRefusalCode;
   readonly agentMessage: string;
-  constructor(code: RebuildRefusalCode, message: string, agentMessage: string) {
+  readonly homeGone: boolean;
+  constructor(code: RebuildRefusalCode, message: string, agentMessage: string, homeGone = false) {
     super(message);
     this.name = "RebuildRefusal";
     this.code = code;
     this.agentMessage = agentMessage;
+    this.homeGone = homeGone;
   }
 }
 

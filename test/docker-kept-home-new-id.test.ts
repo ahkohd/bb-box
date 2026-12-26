@@ -9,7 +9,7 @@ import { boxVolumeName, containerName, dockerVolumeCreateArgs, homeClaimName, ho
 import { LABELS } from "../src/backends/docker/cli.ts";
 import type { Backend, FieldValue, ReleaseHooks } from "../src/backends/types.ts";
 import { BY_COMMAND } from "../src/core/box-log.ts";
-import { BoxError, Boxes, OPERATOR, type BoxRecord, type BoxesDeps } from "../src/core/boxes.ts";
+import { BoxError, Boxes, OPERATOR, usersMachineWarning, type BoxRecord, type BoxesDeps } from "../src/core/boxes.ts";
 import { setAsideOtherMachines } from "../src/plugin/enrol.ts";
 import { boxLine, boxView } from "../src/plugin/views.ts";
 import { dockerConfig, fakeDockerHost, type FakeDockerHost } from "./fake-docker.ts";
@@ -2251,4 +2251,84 @@ test("one server: an add already past the first check when --delete-home starts 
 
   const afterSweep = await rejection(worldB.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "postchk-after", home: "bxpostchk1", who: BY_COMMAND }));
   assert.equal((afterSweep as BoxError).code, "not_found");
+});
+
+async function stoppedRecoveredMachine(homeBox: string, setting: Record<string, FieldValue>) {
+  const fake = fakeDockerHost();
+  const home = seedHomeVolume(fake, homeBox);
+  const backend = new DockerBackend(dockerConfig(setting), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const { boxes } = multiBackendWorld([{ id: "docker", backend }]);
+  const machine = await addMachine(boxes, { home: homeBox, name: "recovered" });
+  assert.equal(machine.state, "ready", machine.error ?? "");
+  await boxes.stop(OPERATOR, machine.id, undefined, BY_COMMAND);
+  const ref = machine.guest!.ref;
+  const shown = async () => {
+    const box = await boxes.get(OPERATOR, machine.id);
+    return { box, line: boxLine(box), view: boxView(box, true, { owner: "agent", holder: null }, null, { log: null, reach: null }, backend), warning: usersMachineWarning(box, backend) };
+  };
+  return { fake, home, boxes, machine, ref, shown };
+}
+
+for (const [words, setting] of [["on", ON], ["off", OFF]] as const) {
+  test(`with home-volume ${words}, a rebuild of a recovered machine whose container and home volume are both gone is refused, makes nothing, and no text says the home is kept`, async () => {
+    const { fake, home, boxes, machine, ref, shown } = await stoppedRecoveredMachine(`bxhomegone${words}`, setting);
+    assert.equal((await shown()).view.homeVolume, home);
+    execFileSync(fake.binary, ["container", "rm", "--force", ref]);
+    execFileSync(fake.binary, ["volume", "rm", home]);
+    const volumesBefore = readVolumes(fake);
+
+    for (const attempt of ["first", "second"]) {
+      const refused = (await rejection(boxes.rebuild(OPERATOR, machine.id, BY_COMMAND))) as BoxError;
+      assert.equal(refused.code, "volume_not_remounted", attempt);
+      assert.match(refused.message, new RegExp(`home is gone: neither its container nor its home volume ${home} is on `));
+      assert.match(refused.message, /If you have a backup of that home, restore it/);
+      assert.match(refused.message, /remove this machine and add a new one with bb box machines add linux/);
+    }
+
+    assert.deepEqual(readVolumes(fake), volumesBefore);
+    assert.throws(() => execFileSync(fake.binary, ["container", "inspect", ref], { stdio: "pipe" }));
+    const { box, line, view, warning } = await shown();
+    assert.equal(box.state, "stopped");
+    assert.equal(view.homeVolume, null);
+    assert.equal(view.homeVolumeUnknown, undefined);
+    assert.doesNotMatch(line, /home volume/);
+    assert.doesNotMatch(warning, /keeps/);
+  });
+}
+
+test("a rebuild of a recovered machine whose container is gone leaves a volume alone that is not labelled as its home", async () => {
+  const { fake, home, boxes, machine, ref } = await stoppedRecoveredMachine("bxhomeother", OFF);
+  execFileSync(fake.binary, ["container", "rm", "--force", ref]);
+  execFileSync(fake.binary, ["volume", "rm", home]);
+  execFileSync(fake.binary, ["volume", "create", home]);
+  const refused = (await rejection(boxes.rebuild(OPERATOR, machine.id, BY_COMMAND))) as BoxError;
+  assert.equal(refused.code, "volume_not_remounted");
+  assert.match(refused.message, new RegExp(`the volume ${home} there is not labelled as its home`));
+  assert.ok(home in readVolumes(fake));
+  assert.throws(() => execFileSync(fake.binary, ["container", "inspect", ref], { stdio: "pipe" }));
+});
+
+for (const [words, setting] of [["on", ON], ["off", OFF]] as const) {
+  test(`with home-volume ${words}, a rebuild of a recovered machine whose container alone is gone mounts its kept home`, async () => {
+    const { fake, home, boxes, machine, ref, shown } = await stoppedRecoveredMachine(`bxhomestays${words}`, setting);
+    execFileSync(fake.binary, ["container", "rm", "--force", ref]);
+    const rebuilt = await boxes.rebuild(OPERATOR, machine.id, BY_COMMAND);
+    assert.equal(rebuilt.home, true);
+    assert.equal(fake.inspect(ref).HostConfig.Mounts?.find((mount) => mount.Target === "/home/box")?.Name, home);
+    assert.equal(readFileSync(join(fake.home(ref), "notes.txt"), "utf8"), "hello\n");
+    assert.equal((await shown()).view.homeVolume, home);
+  });
+}
+
+test("a recovered machine whose home was gone rebuilds once the home is restored, and names it again", async () => {
+  const { fake, home, boxes, machine, ref, shown } = await stoppedRecoveredMachine("bxhomeback", OFF);
+  execFileSync(fake.binary, ["container", "rm", "--force", ref]);
+  execFileSync(fake.binary, ["volume", "rm", home]);
+  await rejection(boxes.rebuild(OPERATOR, machine.id, BY_COMMAND));
+  assert.equal((await shown()).view.homeVolume, null);
+  seedHomeVolume(fake, "bxhomeback", { "notes.txt": "restored\n" });
+  const rebuilt = await boxes.rebuild(OPERATOR, machine.id, BY_COMMAND);
+  assert.equal(rebuilt.home, true);
+  assert.equal(readFileSync(join(fake.home(ref), "notes.txt"), "utf8"), "restored\n");
+  assert.equal((await shown()).view.homeVolume, home);
 });

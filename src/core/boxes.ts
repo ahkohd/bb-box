@@ -985,7 +985,7 @@ export const USERS_MACHINE_WARNING = `It is one of the user's machines. Releasin
 
 export const ONLY_THE_USER_RELEASES_USERS_MACHINE = `It is one of the user's machines: ${ONLY_THE_USER_RELEASES}.`;
 
-export function usersMachineWarning(box: Pick<BoxRecord, "guest" | "keptHomeRef" | "keptHomeVolume">, backend?: Pick<Backend, "homeVolume"> | null): string {
+export function usersMachineWarning(box: Pick<BoxRecord, "guest" | "keptHomeRef" | "keptHomeVolume" | "readyAt">, backend?: Pick<Backend, "homeVolume"> | null): string {
   const home = boxHomeVolumeState(box, backend);
   if (home.is === "volume") {
     return `It is one of the user's machines. Releasing it keeps its home volume ${home.name} and deletes everything outside it, and box_release refuses it: ${ONLY_THE_USER_RELEASES}.`;
@@ -996,7 +996,7 @@ export function usersMachineWarning(box: Pick<BoxRecord, "guest" | "keptHomeRef"
   return USERS_MACHINE_WARNING;
 }
 
-export function usersMachineRefusal(box: Pick<BoxRecord, "name" | "guest" | "keptHomeRef" | "keptHomeVolume">, backend?: Pick<Backend, "homeVolume"> | null): BoxError {
+export function usersMachineRefusal(box: Pick<BoxRecord, "name" | "guest" | "keptHomeRef" | "keptHomeVolume" | "readyAt">, backend?: Pick<Backend, "homeVolume"> | null): BoxError {
   const home = boxHomeVolumeState(box, backend);
   const words =
     home.is === "volume"
@@ -1013,7 +1013,7 @@ const RELEASE_REMOVES_IT = "box_release removes it.";
 
 const RELEASING_BOX_STATE = "box_status gives its state.";
 
-function fromUsersMachinesWords(box: Pick<BoxRecord, "guest" | "keptHomeRef" | "keptHomeVolume">, backend?: Pick<Backend, "homeVolume"> | null): readonly string[] {
+function fromUsersMachinesWords(box: Pick<BoxRecord, "guest" | "keptHomeRef" | "keptHomeVolume" | "readyAt">, backend?: Pick<Backend, "homeVolume"> | null): readonly string[] {
   const home = boxHomeVolumeState(box, backend);
   if (home.is === "volume") {
     return [
@@ -4726,7 +4726,8 @@ export class Boxes {
     let done: Rebuilt | undefined;
     let checked: CheckedRebuild;
     let recorded = false;
-    await backend.checkRebuild?.(current.guest!, request, signal).catch((error) => {
+    await backend.checkRebuild?.(current.guest!, request, signal).catch(async (error) => {
+      if (error instanceof RebuildRefusal && error.homeGone) await this.#recordHomeGone(current);
       throw error instanceof RebuildRefusal ? new BoxError(error.code, error.message, error.agentMessage) : error;
     });
     signal.throwIfAborted();
@@ -4790,6 +4791,10 @@ export class Boxes {
     const after = await this.#keepRebuild(current, backend, checked, who);
     if (after.state === "releasing") throw new BoxError("released", `Box ${box.name} was released.`);
     return { box: after, from: done.from, to: done.to, home: done.home, started: !wasRunning && current.identityMarkedAt != null };
+  }
+
+  async #recordHomeGone(box: BoxRecord): Promise<void> {
+    await this.update(box, (latest) => (latest.guest ? { guest: { ...latest.guest, homeVolume: null } } : {})).catch((error) => this.#deps.logError("record that a box's home is gone", error));
   }
 
   async #recordRebuild(box: BoxRecord, rebuilding: RebuildCheck | CheckedRebuild, state: "ready" | "stopped" | "starting" = "starting"): Promise<BoxRecord> {

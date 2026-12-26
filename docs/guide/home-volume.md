@@ -40,7 +40,7 @@ For a script, add `--json`. A success prints:
 | Code | Meaning |
 | --- | --- |
 | `home_in_container` | The box keeps its home in its container, and a rebuild would delete it. This holds with the setting on or off. Move the home into a volume first (below). It is also the code when a volume was made for the home but the box is running, or the volume lacks a file, holds an older copy of one or holds a file the home does not. |
-| `volume_not_remounted` | The box keeps its home or its Docker data in a volume a new container would not mount: a home volume with another name or without the box's labels, Docker data in an unnamed volume from before BB Box named it, or Docker data while **Docker in boxes** is off now. The box keeps working on its current image. Copy a home into a volume named for the box (below), or make a new box to move Docker data to a new image. |
+| `volume_not_remounted` | The box keeps its home or its Docker data in a volume a new container would not mount: a home volume with another name or without the box's labels, Docker data in an unnamed volume from before BB Box named it, or Docker data while **Docker in boxes** is off now. It is also the code for a machine made with `--home` when both its container and its home volume are gone from the Docker host: the message says so, and BB Box makes nothing. Otherwise the box keeps working on its current image. Copy a home into a volume named for the box (below), or make a new box to move Docker data to a new image. |
 | `no_image` | The Docker host has no image by the name the kind's image setting gives. BB Box never pulls one. |
 | `in_use` | A thread is working on the box. |
 | `not_found` | No such box. |

@@ -1891,6 +1891,17 @@ export class DockerBackend implements Backend {
     const homeBoxId = vols.homeBoxId ?? box.boxId;
     const homeLabels = await this.#dockerVolumeLabels(homeName, stops);
     const ownHome = !!homeLabels && this.#isOwnHome(homeBoxId, homeLabels);
+    if (!found && vols.keptHomeRef && !ownHome) {
+      const fact = homeLabels
+        ? `Box ${box.name}'s home is gone: its container is not on ${this.#host}, and the volume ${homeName} there is not labelled as its home.`
+        : `Box ${box.name}'s home is gone: neither its container nor its home volume ${homeName} is on ${this.#host}.`;
+      throw new RebuildRefusal(
+        "volume_not_remounted",
+        `${fact} ${PRODUCT} made nothing. If you have a backup of that home, restore it into a volume named ${homeName}, labelled as docs/guide/home-volume.md says, then rebuild. If not, remove this machine and add a new one with bb box machines add ${box.kind}.`,
+        fact,
+        true,
+      );
+    }
     if (found?.homeVolume && (found.homeVolume !== homeName || !ownHome)) {
       const why = found.homeVolume === homeName ? "which is not labelled as its home" : `and a new container mounts ${homeName}`;
       throw new RebuildRefusal(

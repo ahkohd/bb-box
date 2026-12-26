@@ -4,11 +4,12 @@ import { PRODUCT } from "../brand.ts";
 import { BoxError, OPERATOR, ownedByThread, type BoxRecord, type ThreadAnswer } from "./boxes.ts";
 
 export function boxHomeVolumeState(
-  box: Pick<BoxRecord, "guest" | "keptHomeRef" | "keptHomeVolume">,
+  box: Pick<BoxRecord, "guest" | "keptHomeRef" | "keptHomeVolume" | "readyAt">,
   backend?: Pick<Backend, "homeVolume"> | null,
 ): HomeVolumeState {
   const fromGuest = homeVolumeState(box.guest, backend);
   if (fromGuest.is === "volume") return fromGuest;
+  if (box.readyAt !== null && box.guest?.homeVolume === null) return { is: "none" };
   if (box.keptHomeRef) {
     return box.keptHomeVolume ? { is: "volume", name: box.keptHomeVolume } : { is: "unknown" };
   }
@@ -20,7 +21,7 @@ export function effectiveMachineDeleteHome(box: Pick<BoxRecord, "keptHomeRef" | 
 }
 
 export async function readHomeVolumeNow(
-  box: Pick<BoxRecord, "id" | "guest" | "keptHomeRef" | "keptHomeVolume">,
+  box: Pick<BoxRecord, "id" | "guest" | "keptHomeRef" | "keptHomeVolume" | "readyAt">,
   backend: Pick<Backend, "homeVolume" | "homeVolumeNow"> | null,
 ): Promise<HomeVolumeState> {
   if (backend?.homeVolumeNow) {
