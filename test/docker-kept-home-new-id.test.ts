@@ -1730,148 +1730,177 @@ test("R3-F4: changing an interrupted --delete-home removal to keep clears the de
   assert.equal(await sharedKv.get("kept-home-deleting/bxr3f4"), undefined);
 });
 
-test("R3-F5: an unstarted competing claim cannot defeat the winner's explicit --delete-home", async () => {
+test("R3-F5 and F8(a): two servers on one install, B --delete-home meets C unstarted claim, ends at once naming claim, and server 1 sweep never deletes C's kept home or Docker data", async () => {
   const fake = fakeDockerHost();
   const homeVol = seedHomeVolume(fake, "bxr3f5");
   const dockerVol = boxVolumeName(containerName("bxr3f5"));
   execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxr3f5"), "test")]);
-  const sharedKv = new MemoryStorage();
 
-  let bothReadyToWrite = 0;
-  let releaseWriters!: () => void;
-  const writersGate = new Promise<void>((resolve) => {
-    releaseWriters = resolve;
-  });
-  const wrapKv = (): BoxesDeps["kv"] => ({
-    get: (key) => sharedKv.get(key),
-    list: (prefix) => sharedKv.list(prefix),
-    delete: (key) => sharedKv.delete(key),
-    set: async (key, value) => {
-      if (key.startsWith(`box/${OPERATOR}/`) && (value as BoxRecord)?.state === "acquiring" && (value as BoxRecord)?.guest === null) {
-        bothReadyToWrite++;
-        if (bothReadyToWrite === 2) releaseWriters();
-        await writersGate;
-      }
-      await sharedKv.set(key, value);
-    },
-  });
+  const logs1: string[] = [];
+  const kv1 = new MemoryStorage();
+  const kv2 = new MemoryStorage();
+  const backend1 = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const backend2 = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const world1 = multiBackendWorld([{ id: "docker", backend: backend1 }], { kv: kv1, log: (line) => logs1.push(line) });
+  const world2 = multiBackendWorld([{ id: "docker", backend: backend2 }], { kv: kv2 });
 
-  const backendB = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
-  const backendC = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
-  const worldB = multiBackendWorld([{ id: "docker", backend: backendB }], { kv: wrapKv() });
-  const worldC = multiBackendWorld([{ id: "docker", backend: backendC }], { kv: wrapKv() });
-
-  let bClaimed!: () => void;
-  const bAtClaim = new Promise<void>((resolve) => {
-    bClaimed = resolve;
-  });
-  let allowBCreate!: () => void;
-  const bCanCreate = new Promise<void>((resolve) => {
-    allowBCreate = resolve;
-  });
-  const realAcquireB = backendB.acquire.bind(backendB);
-  backendB.acquire = async (identity, previous, hooks, sig) => {
-    let paused = false;
-    return realAcquireB(
-      identity,
-      previous,
-      {
-        ...hooks,
-        claim: async (guest) => {
-          await hooks.claim(guest);
-          if (!paused) {
-            paused = true;
-            bClaimed();
-            await bCanCreate;
-          }
-        },
-      },
-      sig,
-    );
-  };
-
-  let cClaimed!: () => void;
-  const cAtClaim = new Promise<void>((resolve) => {
-    cClaimed = resolve;
-  });
-  let allowCCreate!: () => void;
-  const cCanCreate = new Promise<void>((resolve) => {
-    allowCCreate = resolve;
-  });
-  const realAcquireC = backendC.acquire.bind(backendC);
-  backendC.acquire = async (identity, previous, hooks, sig) => {
-    let paused = false;
-    return realAcquireC(
-      identity,
-      previous,
-      {
-        ...hooks,
-        claim: async (guest) => {
-          await hooks.claim(guest);
-          if (!paused) {
-            paused = true;
-            cClaimed();
-            await cCanCreate;
-          }
-        },
-      },
-      sig,
-    );
-  };
-
-  const pB = worldB.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "winner-b", home: "bxr3f5", who: BY_COMMAND });
-  const pC = worldC.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "contender-c", home: "bxr3f5", who: BY_COMMAND });
-  const [recB, recC] = await Promise.all([pB, pC]);
-  await Promise.all([bAtClaim, cAtClaim]);
-
-  allowBCreate();
-  const readyB = (await worldB.boxes.settled(recB))!;
-  assert.equal(readyB.state, "ready", readyB.error ?? "");
+  const b = await addMachine(world1.boxes, { home: "bxr3f5", name: "winner-b" });
+  assert.equal(b.state, "ready", b.error ?? "");
+  execFileSync(fake.binary, ["container", "rm", "--force", b.guest!.ref]);
 
   const createdFile = join(fake.root, "c-claim-created");
   const releaseFile = join(fake.root, "c-claim-release");
-  fake.set({ holdAfterCreate: { boxId: recC.id, createdFile, releaseFile } });
-  allowCCreate();
+  let cId = "";
+  const realAcquire2 = backend2.acquire.bind(backend2);
+  backend2.acquire = async (identity, previous, hooks, sig) => {
+    cId = identity.boxId;
+    fake.set({ holdAfterCreate: { boxId: cId, createdFile, releaseFile } });
+    return realAcquire2(identity, previous, hooks, sig);
+  };
+  const recC = await world2.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "contender-c", home: "bxr3f5", who: BY_COMMAND });
   while (!existsSync(createdFile)) await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.ok(fake.containers().includes(homeClaimName("bxr3f5")), "C created its unstarted claim container while B is ready");
+  assert.ok(fake.containers().includes(homeClaimName("bxr3f5")), "C created its unstarted claim container");
 
-  const pendingB = await worldB.boxes.release(OPERATOR, readyB.id, "delete home", BY_COMMAND, { deleteHome: true });
-  assert.equal(pendingB?.state, "releasing", "B's --delete-home must stay pending while unverified claim C mounts the volumes");
-  assert.equal(pendingB?.deleteHome, true);
-  assert.ok(await sharedKv.get("kept-home-deleting/bxr3f5"), "deletion mark must remain while --delete-home is pending");
+  const leftB = await world1.boxes.release(OPERATOR, b.id, "delete home", BY_COMMAND, { deleteHome: true });
+  assert.equal(leftB, null, "B's --delete-home must end at once when our own unstarted claim holds the volume");
+  assert.equal(await world1.boxes.find(b.id), null, "nothing owed on server 1");
+  assert.equal(await kv1.get("kept-home-deleting/bxr3f5"), undefined, "deletion mark cleared on server 1");
+  assert.ok(logs1.some((line) => line.includes(homeVol) && line.includes(homeClaimName("bxr3f5"))), `server 1 must log non-deletion naming claim: ${logs1.join(" | ")}`);
   assert.ok(homeVol in readVolumes(fake));
   assert.ok(dockerVol in readVolumes(fake));
 
   writeFileSync(releaseFile, "go");
-  const failedC = (await worldC.boxes.settled(recC))!;
-  assert.equal(failedC.state, "failed");
-  assert.equal(failedC.errorCode, "release_pending", "C's post-create check must refuse while B's deletion is pending");
-  assert.ok(!fake.containers().includes(homeClaimName("bxr3f5")), "C must remove its unstarted claim container");
+  const readyC = (await world2.boxes.settled(recC))!;
+  assert.equal(readyC.state, "ready", readyC.error ?? "");
 
-  await worldB.boxes.sweep();
-  assert.equal(await worldB.boxes.find(readyB.id), null, "sweep must finish B's --delete-home once C's claim is removed");
-  assert.equal(await sharedKv.get("kept-home-deleting/bxr3f5"), undefined);
-  assert.ok(!(homeVol in readVolumes(fake)), "home volume must be deleted by B's retried --delete-home");
-  assert.ok(!(dockerVol in readVolumes(fake)), "Docker data volume must be deleted by B's retried --delete-home");
+  await world2.boxes.release(OPERATOR, readyC.id, "remove keeping home", BY_COMMAND);
+  assert.ok(homeVol in readVolumes(fake));
+  assert.ok(dockerVol in readVolumes(fake));
 
-  const homeVol2 = seedHomeVolume(fake, "bxr3f5b");
-  const holder = await addMachine(worldB.boxes, { home: "bxr3f5b", name: "holder-b" });
-  assert.equal(holder.state, "ready", holder.error ?? "");
+  await world1.boxes.sweep();
+  assert.ok(homeVol in readVolumes(fake), "server 1 sweep must not delete home C kept");
+  assert.ok(dockerVol in readVolumes(fake), "server 1 sweep must not delete Docker data C kept");
+});
+
+test("F8(b): two servers on one install, B --delete-home meets C already started, ends at once naming C, and server 1 sweep leaves C's kept home and Docker data", async () => {
+  const fake = fakeDockerHost();
+  const homeVol = seedHomeVolume(fake, "bxf8b01");
+  const dockerVol = boxVolumeName(containerName("bxf8b01"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxf8b01"), "test")]);
+
+  const logs1: string[] = [];
+  const kv1 = new MemoryStorage();
+  const kv2 = new MemoryStorage();
+  const backend1 = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const backend2 = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const world1 = multiBackendWorld([{ id: "docker", backend: backend1 }], { kv: kv1, log: (line) => logs1.push(line) });
+  const world2 = multiBackendWorld([{ id: "docker", backend: backend2 }], { kv: kv2 });
+
+  const b = await addMachine(world1.boxes, { home: "bxf8b01", name: "server1-b" });
+  assert.equal(b.state, "ready", b.error ?? "");
+  execFileSync(fake.binary, ["container", "rm", "--force", b.guest!.ref]);
+
+  const c = await addMachine(world2.boxes, { home: "bxf8b01", name: "server2-c" });
+  assert.equal(c.state, "ready", c.error ?? "");
+
+  const leftB = await world1.boxes.release(OPERATOR, b.id, "delete home", BY_COMMAND, { deleteHome: true });
+  assert.equal(leftB, null, "B's --delete-home must end at once when C is already started");
+  assert.equal(await world1.boxes.find(b.id), null);
+  assert.equal(await kv1.get("kept-home-deleting/bxf8b01"), undefined);
+  assert.ok(logs1.some((line) => line.includes(homeVol) && line.includes(c.guest!.ref)), `server 1 must log non-deletion naming C: ${logs1.join(" | ")}`);
+  assert.ok(homeVol in readVolumes(fake));
+  assert.ok(dockerVol in readVolumes(fake));
+
+  await world2.boxes.release(OPERATOR, c.id, "remove keeping home", BY_COMMAND);
+  await world1.boxes.sweep();
+  assert.ok(homeVol in readVolumes(fake), "server 1 sweep must not delete home C kept");
+  assert.ok(dockerVol in readVolumes(fake), "server 1 sweep must not delete Docker data C kept");
+});
+
+test("F8(c): two servers on one install, B --delete-home meets C's probe, ends at once naming probe and keeping home and Docker data, and server 1 sweep leaves them after C keeps them", async () => {
+  const fake = fakeDockerHost();
+  const homeVol = seedHomeVolume(fake, "bxf8c01");
+  const dockerVol = boxVolumeName(containerName("bxf8c01"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxf8c01"), "test")]);
+
+  const logs1: string[] = [];
+  const kv1 = new MemoryStorage();
+  const kv2 = new MemoryStorage();
+  const backend1 = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const backend2 = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const world1 = multiBackendWorld([{ id: "docker", backend: backend1 }], { kv: kv1, log: (line) => logs1.push(line) });
+  const world2 = multiBackendWorld([{ id: "docker", backend: backend2 }], { kv: kv2 });
+
+  const b = await addMachine(world1.boxes, { home: "bxf8c01", name: "server1-b-probe" });
+  assert.equal(b.state, "ready", b.error ?? "");
+  execFileSync(fake.binary, ["container", "rm", "--force", b.guest!.ref]);
+
+  const probeName = "bbbox-home-probe-server2";
   execFileSync(fake.binary, [
-    "container", "create", "--name", containerName("bxcompeting2"), "--network", "bbbox",
-    "--label", `${LABELS.backend}=docker`, "--label", `${LABELS.install}=test`, "--label", `${LABELS.box}=bxcompeting2`,
-    "--mount", `type=volume,source=${homeVol2},target=/home/box,volume-nocopy`,
+    "container", "create", "--name", probeName, "--network", "bbbox",
+    "--label", `${LABELS.backend}=docker`,
+    "--label", `${LABELS.install}=test`,
+    "--label", `${LABELS.homeProbe}=test`,
+    "--mount", `type=volume,source=${homeVol},target=/from,readonly,volume-nocopy`,
     "bbbox/linux:1",
   ]);
-  const owed = await worldB.boxes.release(OPERATOR, holder.id, "explicit delete-home against renamed contender", BY_COMMAND, { deleteHome: true });
-  assert.equal(owed?.state, "releasing", "explicit --delete-home must stay owed even if another renamed container of this install holds the volume");
+
+  const leftB = await world1.boxes.release(OPERATOR, b.id, "delete home", BY_COMMAND, { deleteHome: true });
+  assert.equal(leftB, null, "B's --delete-home must end at once when our own probe mounts the home");
+  assert.equal(await world1.boxes.find(b.id), null);
+  assert.equal(await kv1.get("kept-home-deleting/bxf8c01"), undefined);
+  assert.ok(logs1.some((line) => line.includes(homeVol) && line.includes(probeName)), `server 1 must log non-deletion naming probe: ${logs1.join(" | ")}`);
+  assert.ok(homeVol in readVolumes(fake), "home volume must stay when probe blocks --delete-home");
+  assert.ok(dockerVol in readVolumes(fake), "Docker data volume must stay when probe blocks --delete-home");
+
+  execFileSync(fake.binary, ["container", "rm", "--force", probeName]);
+  const c = await addMachine(world2.boxes, { home: "bxf8c01", name: "server2-c-probe" });
+  assert.equal(c.state, "ready", c.error ?? "");
+  await world2.boxes.release(OPERATOR, c.id, "remove keeping home", BY_COMMAND);
+
+  await world1.boxes.sweep();
+  assert.ok(homeVol in readVolumes(fake), "server 1 sweep must not delete home C kept");
+  assert.ok(dockerVol in readVolumes(fake), "server 1 sweep must not delete Docker data C kept");
+});
+
+test("F8: sweep finishing an owed --delete-home that meets another own box clears it and logs the holder name", async () => {
+  const fake = fakeDockerHost();
+  const homeVol = seedHomeVolume(fake, "bxf8swp1");
+  const dockerVol = boxVolumeName(containerName("bxf8swp1"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxf8swp1"), "test")]);
+
+  const logs: string[] = [];
+  const kv = new MemoryStorage();
+  const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+  const { boxes } = multiBackendWorld([{ id: "docker", backend }], { kv, log: (line) => logs.push(line) });
+
+  const b = await addMachine(boxes, { home: "bxf8swp1", name: "owed-b" });
+  assert.equal(b.state, "ready", b.error ?? "");
+  execFileSync(fake.binary, [
+    "container", "create", "--name", "external-backup-1", "--network", "bbbox",
+    "--mount", `type=volume,source=${homeVol},target=/from,readonly`,
+    "bbbox/linux:1",
+  ]);
+  const owed = await boxes.release(OPERATOR, b.id, "delete home", BY_COMMAND, { deleteHome: true });
+  assert.equal(owed?.state, "releasing", "external container must keep --delete-home owed");
   assert.equal(owed?.deleteHome, true);
-  assert.match(boxLine(owed!), /deleting home/);
-  assert.equal(boxView(owed!, true, { owner: "agent", holder: null }, null, { log: null, reach: null }, backendB).releaseDeletesHome, true);
-  execFileSync(fake.binary, ["container", "rm", "--force", containerName("bxcompeting2")]);
-  await worldB.boxes.sweep();
-  assert.equal(await worldB.boxes.find(holder.id), null);
-  assert.ok(!(homeVol2 in readVolumes(fake)));
+  assert.match(owed?.error ?? "", /external-backup-1/);
+
+  execFileSync(fake.binary, ["container", "rm", "--force", "external-backup-1"]);
+  const otherRef = containerName("bxotherown1");
+  execFileSync(fake.binary, [
+    "container", "create", "--name", otherRef, "--network", "bbbox",
+    "--label", `${LABELS.backend}=docker`, "--label", `${LABELS.install}=test`, "--label", `${LABELS.box}=bxotherown1`,
+    "--mount", `type=volume,source=${homeVol},target=/home/box,volume-nocopy`,
+    "bbbox/linux:1",
+  ]);
+
+  await boxes.sweep();
+  assert.equal(await boxes.find(b.id), null, "sweep must end the owed removal once our own box holds the volume");
+  assert.equal(await kv.get("kept-home-deleting/bxf8swp1"), undefined);
+  assert.ok(homeVol in readVolumes(fake));
+  assert.ok(dockerVol in readVolumes(fake));
+  assert.ok(logs.some((line) => line.includes(homeVol) && line.includes(otherRef)), `sweep must log non-deletion naming ${otherRef}: ${logs.join(" | ")}`);
 });
 
 for (const cfg of [OFF, ON]) {
@@ -2016,16 +2045,18 @@ test("F1: ordinary add with home-volume on still reaches ready when another work
   assert.equal(fake.inspect(containerName(rec.id)).State.Status, "running");
 });
 
-test("F2: expired home probe of this install is removed by sweep to unblock --delete-home, while younger and other-install probes stay, and refusal names the blocking container", async () => {
+test("F2: expired home probe of this install is removed by sweep after 2 minutes while younger and other-install probes stay, and later --delete-home finishes", async () => {
   const startIso = "2026-12-26T00:00:00.000Z";
   const fake = fakeDockerHost({ systemTime: startIso });
   let now = Date.parse(startIso);
+  const logs: string[] = [];
   const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000, now: () => now });
-  const { boxes } = multiBackendWorld([{ id: "docker", backend }], { now: () => now });
+  const { boxes } = multiBackendWorld([{ id: "docker", backend }], { now: () => now, log: (line) => logs.push(line) });
 
   const machine = await addMachine(boxes, { name: "f2-probe-host" });
   assert.equal(machine.state, "ready", machine.error ?? "");
   const homeVol = homeVolumeName(machine.id);
+  writeFileSync(join(fake.home(machine.guest!.ref), "keep.txt"), "data\n");
 
   const mkProbe = (probeName: string, installId: string) => {
     execFileSync(fake.binary, [
@@ -2040,9 +2071,10 @@ test("F2: expired home probe of this install is removed by sweep to unblock --de
   mkProbe("bbbox-home-probe-old1", "test");
   mkProbe("bbbox-home-probe-other1", "other-install");
 
-  const blocked = await boxes.release(OPERATOR, machine.id, "delete home", BY_COMMAND, { deleteHome: true });
-  assert.equal(blocked?.state, "releasing");
-  assert.match(blocked?.error ?? "", /bbbox-home-probe-old1/, "refusal must name blocking probe container");
+  const ended = await boxes.release(OPERATOR, machine.id, "delete home", BY_COMMAND, { deleteHome: true });
+  assert.equal(ended, null, "our own probe ends the first --delete-home immediately, keeping the home");
+  assert.ok(homeVol in readVolumes(fake));
+  assert.ok(logs.some((line) => line.includes(homeVol) && line.includes("bbbox-home-probe-old1")), `error must name the probe: ${logs.join(" | ")}`);
 
   now = Date.parse("2026-12-26T00:00:45.000Z");
   fake.set({ systemTime: "2026-12-26T00:00:45.000Z" });
@@ -2062,7 +2094,9 @@ test("F2: expired home probe of this install is removed by sweep to unblock --de
   assert.ok(fake.containers().includes("bbbox-home-probe-other1"), "expired home probe of another install must stay");
 
   execFileSync(fake.binary, ["container", "rm", "--force", "bbbox-home-probe-young1", "bbbox-home-probe-other1"]);
-  await boxes.sweep();
-  assert.equal(await boxes.find(machine.id), null);
-  assert.ok(!(homeVol in readVolumes(fake)));
+  const next = await addMachine(boxes, { home: machine.id, name: "f2-after-sweep" });
+  assert.equal(next.state, "ready", next.error ?? "");
+  const deleted = await boxes.release(OPERATOR, next.id, "delete home", BY_COMMAND, { deleteHome: true });
+  assert.equal(deleted, null);
+  assert.ok(!(homeVol in readVolumes(fake)), "later --delete-home after expired probe is swept must delete the home");
 });

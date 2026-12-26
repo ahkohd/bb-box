@@ -119,7 +119,7 @@ import {
 import { chooseResize, chooseSize, defaultSize, describeSize, formatMiB, kindSizes, sameMachineSize, sameSize, type SizeRequest } from "./sizes.ts";
 import { BY_OUTSIDE, EVENT_WORDS_BYTES, POWER_OF_KIND, UNKNOWN_ACTOR, byBbBox, endedSentence, openStop, utf8Prefix, type Actor, type BoxEvent, type BoxEventKind, type BoxLog, type TransferredAway, type Observation } from "./box-log.ts";
 import { factSize, madeFacts, powerOfState, type Asker } from "./box-stats.ts";
-import { boxHomeVolumeState, checkExistingForKeptHome, findKeptHomeOffer, validateKeptHomeId } from "./kept-home.ts";
+import { boxHomeVolumeState, checkExistingForKeptHome, findKeptHomeOffer, homeNotDeletedWords, readHomeVolumeNow, validateKeptHomeId } from "./kept-home.ts";
 import { POWER_CHECK_GAP_MS } from "./reach.ts";
 import { forkCapacityWords, forkCapacityWordsForAgent } from "./snapshot-refusals.ts";
 import { EVERYONE, NONE_SERVES_THREAD, inAcquireOrder, isShared, keptForOthersWords, reservedRank, servesAudience, threadAudience, tiersFor, type Audience } from "./reserved.ts";
@@ -4404,8 +4404,15 @@ export class Boxes {
         home: chosen.home,
         ...((chosen.box.keptHomeRef && chosen.box.readyAt === null) || chosen.handedOver ? { failedKeptHome: true } : {}),
         ...(chosen.handedOver ? { handedOver: true } : {}),
-        ...(chosen.home === "delete" && chosen.box.deleteHome === true ? { explicitDeleteHome: true } : {}),
         canDeleteHome: async () => !(await this.#homeHandedOver(chosen.box)),
+      };
+      const checkHomeLeft = async (): Promise<string | null> => {
+        if (chosen.home !== "delete" || chosen.box.deleteHome !== true || !backend?.homeVolumeNow) return null;
+        const after = await readHomeVolumeNow(chosen.box, backend);
+        if (after.is !== "volume") return null;
+        const why = await homeNotDeletedWords(chosen.box.name, after.name, backend);
+        this.#deps.log?.(why);
+        return why;
       };
       if (gone) {
         this.#deps.log?.(`${describeBox(chosen.box)}: ${gone.log}`);
@@ -4420,7 +4427,8 @@ export class Boxes {
             return this.update(chosen.box, () => ({ error: `${sentence(words)} ${PRODUCT} tries again in a few minutes.` }));
           }
         }
-        this.#event(chosen.box, "released", who, { backend: chosen.box.backendLabel, words: gone.words });
+        const homeLeft = await checkHomeLeft();
+        this.#event(chosen.box, "released", who, { backend: chosen.box.backendLabel, words: homeLeft ?? gone.words });
         await this.#forget(chosen.box, gone.how);
         return null;
       }
@@ -4445,7 +4453,8 @@ export class Boxes {
           }));
         }
       }
-      this.#event(chosen.box, "released", who, { backend: chosen.box.backendLabel });
+      const homeLeft = await checkHomeLeft();
+      this.#event(chosen.box, "released", who, { backend: chosen.box.backendLabel, ...(homeLeft ? { words: homeLeft } : {}) });
       await this.#forget(chosen.box);
       return null;
     } finally {

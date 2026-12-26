@@ -314,7 +314,13 @@ export function BoxMenu({
           description={
             box.nature === "real"
               ? "The machine will be reset and returned to its pool. Anything in the box user's home will be deleted."
-              : box.usersMachine && box.homeVolume
+              : box.usersMachine && box.homeVolume && box.keptDockerVolume
+                ? (
+                    <>
+                      Its container and everything outside its home and Docker data volumes will be deleted. Its home volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{box.homeVolume}</code> and Docker data volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{box.keptDockerVolume}</code> are kept.
+                    </>
+                  )
+                : box.usersMachine && box.homeVolume
                 ? (
                     <>
                       Its container and everything outside its home volume will be deleted. Its home volume <code className="font-mono [overflow-wrap:anywhere] text-foreground">{box.homeVolume}</code> is kept.

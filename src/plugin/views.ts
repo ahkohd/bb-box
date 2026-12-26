@@ -114,8 +114,18 @@ export interface BoxView {
   readonly homeVolumeBoxId?: string;
   readonly homeVolumeUnknown?: boolean;
   readonly keptHome?: boolean;
+  readonly keptDockerVolume?: string;
   readonly releaseDeletesHome?: boolean;
   readonly usersMachine?: boolean;
+}
+
+export function keptDockerVolumeOf(box: Pick<BoxRecord, "keptHomeRef" | "guest">): string | null {
+  return box.keptHomeRef &&
+    typeof box.guest?.data?.dockerVolume === "string" &&
+    box.guest.data.dockerVolume &&
+    box.guest.data.dockerVolumeOf !== box.guest.ref
+    ? box.guest.data.dockerVolume
+    : null;
 }
 
 export interface JoinTriesView {
@@ -216,6 +226,7 @@ export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlV
     ...(home.is === "volume" ? { homeVolume: home.name, homeVolumeBoxId: box.keptHomeRef ?? box.id } : home.is === "none" ? { homeVolume: null } : {}),
     ...(home.is === "unknown" && (backend?.homeVolume || box.keptHomeRef) ? { homeVolumeUnknown: true } : {}),
     ...(box.keptHomeRef ? { keptHome: true } : {}),
+    ...(keptDockerVolumeOf(box) ? { keptDockerVolume: keptDockerVolumeOf(box)! } : {}),
     ...(box.state === "releasing" && box.deleteHome === true ? { releaseDeletesHome: true } : {}),
     ...(box.usersMachine ? { usersMachine: true } : {}),
   };
@@ -1155,8 +1166,12 @@ export const TO_YOUR_MACHINES = "machines";
 
 function keptMachineEndsWords(box: Pick<BoxRecord, "name" | "threadId" | "guest" | "keptHomeRef" | "keptHomeVolume">, backend?: Pick<Backend, "homeVolume"> | null): string {
   const home = boxHomeVolumeState(box, backend);
+  const keptDocker = keptDockerVolumeOf(box);
   if (home.is === "volume") {
-    return `Its home volume ${home.name} is kept on release, while everything outside it is deleted. It is released when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
+    const kept = keptDocker
+      ? `Its home volume ${home.name} and Docker data volume ${keptDocker} are kept on release, while everything outside them is deleted.`
+      : `Its home volume ${home.name} is kept on release, while everything outside it is deleted.`;
+    return `${kept} It is released when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
   }
   if (home.is === "unknown" && (backend?.homeVolume || box.keptHomeRef)) {
     return `Any home volume is kept on release, while everything outside it is deleted. It is released when ${holderWords(box.threadId)} is archived or deleted, unless it is transferred back first: bb box transfer ${box.name} --thread ${box.threadId} --to ${TO_YOUR_MACHINES}`;
@@ -1172,8 +1187,12 @@ function transferEndsWords(answer: TransferAnswer, reader: TransferReader, backe
   if (!box.usersMachine) return `It is released when ${holderWords(box.threadId)} is archived or deleted, not with ${holderWords(from)}.`;
   if (reader === "person") return keptMachineEndsWords(box, backend);
   const home = boxHomeVolumeState(box, backend);
+  const keptDocker = keptDockerVolumeOf(box);
   if (home.is === "volume") {
-    return `It is one of the user's machines, and is released when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}. Its home volume ${home.name} is kept on release, while everything outside it is deleted.`;
+    const kept = keptDocker
+      ? `Its home volume ${home.name} and Docker data volume ${keptDocker} are kept on release, while everything outside them is deleted.`
+      : `Its home volume ${home.name} is kept on release, while everything outside it is deleted.`;
+    return `It is one of the user's machines, and is released when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}. ${kept}`;
   }
   if (home.is === "unknown" && (backend?.homeVolume || box.keptHomeRef)) {
     return `It is one of the user's machines, and is released when ${holderWords(box.threadId)} is archived or deleted, not with ${agentHolderWords(from)}. Any home volume is kept on release, while everything outside it is deleted.`;

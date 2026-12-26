@@ -10598,19 +10598,37 @@ test("bb box machines add --home prints mounted volume in machines, --json and d
   assert.equal(delLostJson.exitCode, 1);
   const delLostBody = JSON.parse(delLostJson.stdout ?? "{}") as { ok: boolean; code: string; error: string };
   assert.equal(delLostBody.ok, false);
-  assert.equal(delLostBody.code, "release_pending");
-  assert.match(delLostBody.error, /still being removed/);
-  assert.match(delLostBody.error, /bbbox-bxcompeting1/);
+  assert.equal(delLostBody.code, "home_in_use");
+  assert.equal(delLostBody.error, `Machine reattach-del was removed, but its home volume ${volume} was not deleted because bbbox-bxcompeting1 still mounts it.`);
+  assert.equal((await harness.behavior.runCli(["machines"])).stdout, "You have no machines. bb box machines add <kind> adds one.\n");
+  assert.deepEqual(JSON.parse((await harness.behavior.runCli(["machines", "--json"])).stdout ?? "[]"), []);
+  assert.ok(homeVolumesOf(docker.root).includes(volume));
+
+  execFileSync(docker.binary, ["container", "rm", "--force", "bbbox-bxcompeting1"]);
+  const fourth = await harness.behavior.runCli(["machines", "add", "linux", "--home", origId, "--name", "reattach-ext", "--json"]);
+  assert.equal(fourth.exitCode, 0, fourth.stderr);
+  execFileSync(docker.binary, [
+    "container", "create", "--name", "not-ours-1", "--cpus", "1", "--memory", "1024m", "--network", "bbbox",
+    "--mount", `type=volume,source=${volume},target=/from,readonly`,
+    "bbbox/linux:1",
+  ]);
+  const delExtJson = await harness.behavior.runCli(["machines", "remove", "reattach-ext", "--delete-home", "--json"]);
+  assert.equal(delExtJson.exitCode, 1);
+  const delExtBody = JSON.parse(delExtJson.stdout ?? "{}") as { ok: boolean; code: string; error: string };
+  assert.equal(delExtBody.ok, false);
+  assert.equal(delExtBody.code, "release_pending");
+  assert.match(delExtBody.error, /still being removed/);
+  assert.match(delExtBody.error, /not-ours-1/);
 
   const owedText = await harness.behavior.runCli(["machines"]);
-  assert.match(owedText.stdout ?? "", /reattach-del.*being released.*deleting home/);
+  assert.match(owedText.stdout ?? "", /reattach-ext.*being released.*deleting home/);
   const owedJson = JSON.parse((await harness.behavior.runCli(["machines", "--json"])).stdout ?? "[]") as { name: string; state: string; releaseDeletesHome?: boolean; error?: string | null }[];
-  const owedRow = owedJson.find((each) => each.name === "reattach-del");
+  const owedRow = owedJson.find((each) => each.name === "reattach-ext");
   assert.equal(owedRow?.state, "releasing");
   assert.equal(owedRow?.releaseDeletesHome, true);
   assert.ok(owedRow?.error);
 
-  execFileSync(docker.binary, ["container", "rm", "--force", "bbbox-bxcompeting1"]);
+  execFileSync(docker.binary, ["container", "rm", "--force", "not-ours-1"]);
   await app.boxes.sweep();
   assert.ok(!homeVolumesOf(docker.root).includes(volume));
 
@@ -10673,4 +10691,45 @@ test("bb box machines add --home prints mounted volume in machines, --json and d
   const downRm = await harness.behavior.runCli(["machines", "remove", "ord-down", "--delete-home"]);
   assert.equal(downRm.exitCode, 1);
   assert.equal(downRm.stderr, `Machine ord-down was removed, but its home volume ${downVol} was not deleted.\n`);
+});
+
+test("F9: transfer text for a recovered machine names its kept home and Docker data volumes, while an ordinary machine keeps main wording", async (t) => {
+  const { docker, harness, app, world, tool, machine } = await startWithHomeVolume(t);
+  const origId = machine.id;
+  const origHome = `bbbox-${origId}-home`;
+  const origDocker = `bbbox-${origId}-docker`;
+  const RECEIVER = "thr_receiver_f9";
+  world.threads.set(RECEIVER, makeThreadResponse({ id: RECEIVER, title: "Carry on with F9", projectId: PROJECT, environmentId: "env_two", providerId: "claude-code" }));
+
+  await harness.behavior.runCli(["machines", "remove", "worker"]);
+  writeFileSync(join(docker.root, "volume-homes", origHome, "f9.txt"), "kept\n");
+
+  const reattached = await harness.behavior.runCli(["machines", "add", "linux", "--home", origId, "--name", "reborn-f9", "--json"]);
+  assert.equal(reattached.exitCode, 0, reattached.stderr);
+  const rebornRec = (await app.boxes.list(OPERATOR)).find((each) => each.name === "reborn-f9")!;
+  await app.boxes.enrolled(rebornRec);
+  assert.equal(app.view(rebornRec).keptDockerVolume, origDocker);
+
+  const cliReborn = await harness.behavior.runCli(["transfer", "reborn-f9", "--machine", "--to", THREAD]);
+  assert.equal(cliReborn.exitCode, 0, cliReborn.stderr);
+  assert.match(cliReborn.stdout ?? "", new RegExp(`Its home volume ${origHome} and Docker data volume ${origDocker} are kept on release, while everything outside them is deleted\\.`));
+
+  const agentReborn = await tool("box_transfer", { box: "reborn-f9", to: RECEIVER });
+  assert.match(text(agentReborn), new RegExp(`Its home volume ${origHome} and Docker data volume ${origDocker} are kept on release, while everything outside them is deleted\\.`));
+
+  const ordAdded = await harness.behavior.runCli(["machines", "add", "linux", "--name", "ordinary-f9", "--on", "docker", "--json"]);
+  assert.equal(ordAdded.exitCode, 0, ordAdded.stderr);
+  const ordRec = (await app.boxes.list(OPERATOR)).find((each) => each.name === "ordinary-f9")!;
+  await app.boxes.enrolled(ordRec);
+  const ordHome = `bbbox-${ordRec.id}-home`;
+  assert.equal(app.view(ordRec).keptDockerVolume, undefined);
+
+  const cliOrd = await harness.behavior.runCli(["transfer", "ordinary-f9", "--machine", "--to", THREAD]);
+  assert.equal(cliOrd.exitCode, 0, cliOrd.stderr);
+  assert.match(cliOrd.stdout ?? "", new RegExp(`Its home volume ${ordHome} is kept on release, while everything outside it is deleted\\.`));
+  assert.doesNotMatch(cliOrd.stdout ?? "", /Docker data volume/);
+
+  const agentOrd = await tool("box_transfer", { box: "ordinary-f9", to: RECEIVER });
+  assert.match(text(agentOrd), new RegExp(`Its home volume ${ordHome} is kept on release, while everything outside it is deleted\\.`));
+  assert.doesNotMatch(text(agentOrd), /Docker data volume/);
 });

@@ -13763,3 +13763,117 @@ test("RemoveMachineDialog on a failed or starting --home machine says its home i
   await waitFor(() => expect(changes).toContain("machines.remove box_kh"));
   expect(changes).not.toContain("machines.remove (deleteHome) box_kh");
 });
+
+test("F9: Remove and Release dialogs name both home and Docker data volumes for a recovered machine and keep main wording for an ordinary machine", async () => {
+  const homeVol = "bbbox-box_orig-home";
+  const dockerVol = "bbbox-box_orig-docker";
+  const recovered = box({
+    id: "box_rec1",
+    name: "reborn-1",
+    form: "Docker",
+    backendLabel: "Docker on pve1",
+    homeVolume: homeVol,
+    keptHome: true,
+    keptDockerVolume: dockerVol,
+  });
+  const recoveredPending = box({
+    id: "box_rec2",
+    name: "reborn-pending",
+    form: "Docker",
+    backendLabel: "Docker on pve1",
+    state: "releasing",
+    error: "Release did not finish: volume is in use.",
+    homeVolume: homeVol,
+    keptHome: true,
+    keptDockerVolume: dockerVol,
+    releaseDeletesHome: true,
+  });
+  const ordinary = box({
+    id: "box_ord1",
+    name: "ordinary-1",
+    form: "Docker",
+    backendLabel: "Docker on pve1",
+    homeVolume: "bbbox-box_ord1-home",
+  });
+  const { handlers, changes } = server([], {
+    machines: [
+      { box: recovered, threads: [{ id: "thr_r", title: "Work", running: true }] },
+      { box: recoveredPending, threads: [] },
+      { box: ordinary, threads: [] },
+    ],
+  });
+  const list = boxesPage(handlers);
+  await list.findByText("reborn-1");
+
+  let menu = await openMenu(list.getByRole("button", { name: "reborn-1 actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Remove…" }));
+  let dialog = await screen.findByRole("alertdialog", { name: "Remove reborn-1?" });
+  expect(dialog.textContent).toContain(`Its machine leaves BB, and its container and everything outside its home and Docker data volumes will be deleted. Its home volume ${homeVol} and Docker data volume ${dockerVol} are kept.`);
+  expect(dialog.textContent).toContain("Deletes both volumes with the machine. This cannot be undone.");
+  const checkbox = within(dialog).getByRole("checkbox", { name: "Also delete its home and Docker data volumes" }) as HTMLInputElement;
+  expect(checkbox.checked).toBe(false);
+  fireEvent.click(checkbox);
+  expect(checkbox.checked).toBe(true);
+  expect(dialog.textContent).toContain(`Its machine leaves BB, and its container, its home volume ${homeVol} and its Docker data volume ${dockerVol} will be deleted.`);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+  const inUseDialog = await screen.findByRole("alertdialog", { name: "Remove reborn-1 anyway?" });
+  expect(inUseDialog.textContent).toContain(`Its home volume ${homeVol} and Docker data volume ${dockerVol} will be deleted too.`);
+  fireEvent.click(within(inUseDialog).getByRole("button", { name: "Remove anyway" }));
+  await waitFor(() => expect(changes).toContain("machines.remove (forced) (deleteHome) box_rec1"));
+
+  menu = await openMenu(list.getByRole("button", { name: "reborn-pending actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Remove again…" }));
+  dialog = await screen.findByRole("alertdialog", { name: "Remove reborn-pending?" });
+  expect(dialog.textContent).toContain("Its last removal asked to delete its home and Docker data volumes and is still pending. Removing again with the box unticked keeps both volumes instead.");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+
+  menu = await openMenu(list.getByRole("button", { name: "ordinary-1 actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Remove…" }));
+  dialog = await screen.findByRole("alertdialog", { name: "Remove ordinary-1?" });
+  expect(dialog.textContent).toContain("Its machine leaves BB, and its container and everything outside its home volume will be deleted. Its home volume bbbox-box_ord1-home is kept.");
+  expect(dialog.textContent).not.toContain("Docker data");
+  const ordCheck = within(dialog).getByRole("checkbox", { name: "Also delete its home volume" }) as HTMLInputElement;
+  fireEvent.click(ordCheck);
+  expect(dialog.textContent).toContain("Its machine leaves BB, and its container and its home volume bbbox-box_ord1-home will be deleted.");
+  expect(dialog.textContent).not.toContain("Docker data");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+
+  const transferredRecovered = box({
+    id: "box_tr_rec",
+    name: "worker-rec",
+    form: "Docker",
+    backendLabel: "Docker on pve1",
+    homeVolume: homeVol,
+    keptHome: true,
+    keptDockerVolume: dockerVol,
+    usersMachine: true,
+  });
+  const transferredOrdinary = box({
+    id: "box_tr_ord",
+    name: "worker-ord",
+    form: "Docker",
+    backendLabel: "Docker on pve1",
+    homeVolume: "bbbox-box_tr_ord-home",
+    usersMachine: true,
+  });
+  const rel = server([transferredRecovered, transferredOrdinary]);
+  const slot = panel(rel.handlers);
+  await slot.findByText("worker-rec");
+
+  menu = await openMenu(slot.getByRole("button", { name: "worker-rec actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Release…" }));
+  dialog = await screen.findByRole("alertdialog", { name: "Release worker-rec?" });
+  expect(dialog.textContent).toContain(`Its container and everything outside its home and Docker data volumes will be deleted. Its home volume ${homeVol} and Docker data volume ${dockerVol} are kept.`);
+  expect(within(dialog).queryByRole("checkbox")).toBeNull();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+
+  menu = await openMenu(slot.getByRole("button", { name: "worker-ord actions" }));
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Release…" }));
+  dialog = await screen.findByRole("alertdialog", { name: "Release worker-ord?" });
+  expect(dialog.textContent).toContain("Its container and everything outside its home volume will be deleted. Its home volume bbbox-box_tr_ord-home is kept.");
+  expect(dialog.textContent).not.toContain("Docker data");
+  expect(within(dialog).queryByRole("checkbox")).toBeNull();
+});

@@ -19,7 +19,7 @@ import { SHARED_MACOS_WORDS } from "../core/device-host.ts";
 import { BUILD_FREE_GB } from "./docker-images.ts";
 import { singleBuildText } from "./images.ts";
 import type { BbBox } from "./setup.ts";
-import { adminText, boxDetail, historyText, transferWords, TO_YOUR_MACHINES, joinAgainWords, dockerText, kindResizeText, kindSnapshotText, resizeText, boxLine, configText, doctorText, idleWords, imageLine, ownImageLines, movedText, problemsText, startingWords, tryText, userspaceFixLine, versionsText } from "./views.ts";
+import { adminText, boxDetail, historyText, keptDockerVolumeOf, transferWords, TO_YOUR_MACHINES, joinAgainWords, dockerText, kindResizeText, kindSnapshotText, resizeText, boxLine, configText, doctorText, idleWords, imageLine, ownImageLines, movedText, problemsText, startingWords, tryText, userspaceFixLine, versionsText } from "./views.ts";
 import { listensOnEveryAddress, reachableUrl, setupDocker, type ListenOffer } from "./setup-docker.ts";
 import { monitorCommands } from "./monitor-cli.ts";
 import { boxStats, DEFAULT_DAYS, statsSources, statsText, StatsRefusal } from "./stats.ts";
@@ -543,14 +543,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
                 const why = await homeNotDeletedWords(box.name, after.name, backend);
                 return options.json ? { exitCode: 1, stdout: `${JSON.stringify({ ok: false, code: "home_in_use", error: why })}\n` } : { exitCode: 1, stderr: `${why}\n` };
               }
-              const recordedDocker =
-                !effectiveDeleteHome &&
-                box.keptHomeRef &&
-                typeof box.guest?.data?.dockerVolume === "string" &&
-                box.guest.data.dockerVolume &&
-                box.guest.data.dockerVolumeOf !== box.guest.ref
-                  ? box.guest.data.dockerVolume
-                  : null;
+              const recordedDocker = !effectiveDeleteHome ? keptDockerVolumeOf(box) : null;
               const outcome = removeMachineHomeOutcome(before, after, effectiveDeleteHome, box.keptHomeRef ?? box.id, recordedDocker);
               if (options.json) {
                 return json({
