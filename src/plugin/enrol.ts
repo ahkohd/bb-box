@@ -519,12 +519,6 @@ class BbServerRequestError extends Error {
   }
 }
 
-function asServerRequestError(error: unknown): BbServerRequestError | null {
-  if (error instanceof BbServerRequestError) return error;
-  const sentence = serverRequestSentence(error);
-  return sentence ? new BbServerRequestError(error, sentence) : null;
-}
-
 function nonServerEnrolDescription(error: unknown, action: string): string {
   const described = describeError(error, action);
   return /^Enrolling [^\n]+ failed: fetch failed\.?$/.test(described.trim())
@@ -611,6 +605,17 @@ export class Enrolment {
 
   #untilStopping(signal: AbortSignal): AbortSignal {
     return AbortSignal.any([signal, this.#stopping.signal]);
+  }
+
+  async #bbHostRequest<T>(call: () => Promise<T>): Promise<T> {
+    try {
+      return await call();
+    } catch (error) {
+      if (this.#isStopping(error)) throw error;
+      const sentence = serverRequestSentence(error);
+      if (sentence) throw new BbServerRequestError(error, sentence);
+      throw error;
+    }
   }
 
   async #enrolFailure(raw: string): Promise<{ readonly error: string; readonly agentError?: string }> {
@@ -719,7 +724,7 @@ export class Enrolment {
     if (box.capabilities.os === "windows") {
       // BB's daemon runs on through a suspend, and its logon starts it after
       // a boot. BB refuses a reconnect while it shows the machine connected.
-      if ((await this.#deps.hosts().get({ hostId })).status === "connected") return;
+      if ((await this.#bbHostRequest(() => this.#deps.hosts().get({ hostId }))).status === "connected") return;
       // After a boot BB's logon entry starts the daemon, and a resumed box's daemon connects again by itself: BB's
       // reconnect command meanwhile could start a second supervisor beside it (#917). So bb-box waits for that first.
       const starting = await daemonStarting(transport, hostId, { timeoutMs: 30_000, signal: request.signal }).catch((error: unknown) => {
@@ -731,13 +736,10 @@ export class Enrolment {
         return;
       }
       // BB's reconnect command, in its Windows form (#539).
-      const reconnect = await this.#deps
-        .hosts()
-        .experimental_reconnect({ hostId, signal: request.signal })
-        .catch((error: unknown) => {
-          if (isConflict(error)) return null;
-          throw error;
-        });
+      const reconnect = await this.#bbHostRequest(() => this.#deps.hosts().experimental_reconnect({ hostId, signal: request.signal })).catch((error: unknown) => {
+        if (isConflict(error)) return null;
+        throw error;
+      });
       if (!reconnect) return;
       if (!reconnect.windowsCommand) throw new Error(`BB gave no Windows command to start BB's daemon in box ${box.name} again.`);
       const result = await runWindowsCommand(transport, reconnect.windowsCommand, { timeoutMs: this.#timeoutMs, signal: request.signal });
@@ -766,16 +768,7 @@ export class Enrolment {
    */
   async #enrolWindows(box: BoxRecord, hostId: string, phases: Phases): Promise<void> {
     await this.#rename(box, hostId);
-    let enrolment: { command: string; windowsCommand?: string; expiresAt: number } | null;
-    try {
-      enrolment = await this.#deps.hosts().experimental_getEnrollmentCommand({ hostId });
-    } catch (error) {
-      if (!this.#isStopping(error)) {
-        const serverError = asServerRequestError(error);
-        if (serverError) throw serverError;
-      }
-      throw error;
-    }
+    const enrolment = await this.#bbHostRequest(() => this.#deps.hosts().experimental_getEnrollmentCommand({ hostId }));
     if (!enrolment?.windowsCommand) throw new Error(`BB gave no Windows enrolment command for box ${box.name}'s machine ${hostId}.`);
     const transport = await this.#transport(box);
     phases.mark("install");
@@ -903,6 +896,7 @@ export class Enrolment {
       const serverError = error instanceof BbServerRequestError ? error : null;
       if (serverError) this.#deps.log?.(`Enrolling box ${box.name}: ${serverError.serverSentence} Cause: ${serverError.causeChain}.`);
       this.#deps.logError("enrol", error);
+      // A Windows box's manual machine is bb-box's to remove: none may stay in BB's list (#539).
       const manual = box.capabilities.os === "windows" ? (await this.#deps.boxes.find(box.id))?.enrol.hostId : null;
       if (manual) await this.#remove(manual).catch((removal) => this.#deps.logError("enrol", removal));
       const failure = serverError ? { error: serverError.serverSentence } : await this.#enrolFailure(nonServerEnrolDescription(error, "Enrolling the box"));
@@ -934,31 +928,38 @@ export class Enrolment {
     timer.unref?.();
     const signal = this.#untilStopping(controller.signal);
     try {
-      return await abortable(this.#deps.hosts().get({ hostId, signal }), signal);
+      return await this.#bbHostRequest(() => abortable(this.#deps.hosts().get({ hostId, signal }), signal));
     } finally {
       clearTimeout(timer);
     }
   }
 
+  /**
+   * Asks BB to add the box as a machine. While the plugin restarts, BB can
+   * say for some seconds that it knows no such machine provider, so bb-box
+   * asks again then. Null when the box was released meanwhile.
+   */
   async #create(box: BoxRecord): Promise<HostState | null> {
     const isWindows = box.capabilities.os === "windows";
     const deadline = this.#now() + this.#timeoutMs;
     for (let attempt = 1; ; attempt++) {
       try {
-        const host = isWindows
-          ? await this.#deps.hosts().experimental_create({ machineProviderId: MANUAL_PROVIDER_ID, key: box.id, inputs: null, wait: false })
-          : await this.#deps.hosts().experimental_create({ machineProviderId: MACHINE_PROVIDER_ID, key: box.id, inputs: { boxId: box.id }, wait: false });
+        const host = await this.#bbHostRequest(() =>
+          isWindows
+            ? this.#deps.hosts().experimental_create({ machineProviderId: MANUAL_PROVIDER_ID, key: box.id, inputs: null, wait: false })
+            : this.#deps.hosts().experimental_create({ machineProviderId: MACHINE_PROVIDER_ID, key: box.id, inputs: { boxId: box.id }, wait: false }),
+        );
         if (isWindows) await this.#deps.kv.set(`${MANUAL_PREFIX}${host.id}`, { boxId: box.id, at: this.#now() } satisfies ManualMachine);
         return host;
       } catch (error) {
         if (this.#isStopping(error)) throw error;
         const removing = isStillRemoving(error);
         const unknownProvider = !isWindows && isUnknownProvider(error);
-        const serverError = asServerRequestError(error);
+        const serverError = error instanceof BbServerRequestError ? error : null;
         const tries = removing ? LEFTOVER_REMOVAL_TRIES : PROVIDER_TRIES;
         if (serverError) this.#deps.log?.(`Enrolling box ${box.name}: ${serverError.serverSentence} Cause: ${serverError.causeChain}.`);
         const serverTimedOut = serverError !== null && this.#now() + this.#providerRetryMs >= deadline;
-        if ((!unknownProvider && !removing && !serverError) || attempt >= tries || serverTimedOut) throw serverError ?? error;
+        if ((!unknownProvider && !removing && !serverError) || attempt >= tries || serverTimedOut) throw error;
         const why = removing
           ? "BB is still removing the machine of a join that was cut short"
           : serverError
@@ -973,11 +974,18 @@ export class Enrolment {
     }
   }
 
+  /**
+   * Waits for BB to show the machine connected, and still connected once
+   * the waits for the box's access end. `access` is the access setup
+   * running alongside.
+   */
   async #follow(box: BoxRecord, phases: Phases, access: Promise<void>): Promise<"start over" | void> {
     const hostId = box.enrol.hostId!;
     const deadline = this.#now() + this.#timeoutMs;
+    /** When the waits for the box's access ended. */
     let waitsEnded: number | undefined;
     let loggedSilence = false;
+    let silenceEnded: number | undefined;
     for (;;) {
       this.#stopping.signal.throwIfAborted();
       const current = await this.#deps.boxes.find(box.id);
@@ -986,18 +994,20 @@ export class Enrolment {
       let host: HostState;
       try {
         host = await this.#statusGet(hostId);
-        loggedSilence = false;
+        if (loggedSilence) {
+          loggedSilence = false;
+          silenceEnded = this.#now();
+        }
       } catch (error) {
         this.#stopping.signal.throwIfAborted();
         if (this.#isStopping(error) || isNotFound(error)) throw error;
-        const serverFailure = serverRequestSentence(error);
-        if (!serverFailure) throw error;
+        if (!(error instanceof BbServerRequestError)) throw error;
         if (!loggedSilence) {
           loggedSilence = true;
-          this.#deps.log?.(`Enrolling box ${current.name}: ${serverFailure} Cause: ${errorCauseChain(error)}. Keeping machine ${hostId} and polling on.`);
+          this.#deps.log?.(`Enrolling box ${current.name}: ${error.serverSentence} Cause: ${error.causeChain}. Keeping machine ${hostId} and polling on.`);
         }
         if (this.#now() > deadline) {
-          await this.#deps.boxes.update(box, () => ({ enrol: { state: "failed", hostId, error: serverFailure } }));
+          await this.#deps.boxes.update(box, () => ({ enrol: { state: "failed", hostId, error: error.serverSentence } }));
           return;
         }
         await Promise.race([phases.sleep(this.#pollMs), this.#stopped]);
@@ -1061,7 +1071,8 @@ export class Enrolment {
       // within as long as an enrolment waits for the variables, the daemon
       // stopped, and the box is not a BB machine (#286).
       const from = waitsEnded ?? phases.marks.get("bootstrapped");
-      if (from !== undefined && this.#now() - from > this.#variablesWaitMs) {
+      const waitFrom = from !== undefined && silenceEnded !== undefined ? Math.max(from, silenceEnded) : from;
+      if (waitFrom !== undefined && this.#now() - waitFrom > this.#variablesWaitMs) {
         const reason =
           (waitsEnded !== undefined
             ? `BB's daemon in box ${current.name} stopped soon after it connected, and BB did not show the machine connected again within ${waited(this.#variablesWaitMs)}.`
@@ -1310,7 +1321,7 @@ export class Enrolment {
     const deadline = this.#now() + ms;
     for (;;) {
       if (signal?.aborted) return false;
-      if ((await abortable(this.#deps.hosts().get({ hostId }), signal)).status === "connected") return true;
+      if ((await this.#bbHostRequest(() => abortable(this.#deps.hosts().get({ hostId }), signal))).status === "connected") return true;
       if (this.#now() >= deadline) return false;
       await new Promise((resolve) => setTimeout(resolve, this.#pollMs));
     }

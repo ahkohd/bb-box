@@ -58,7 +58,7 @@ When you change a Docker backend's sandbox profiles, upkeep starts replacing spa
 BB Box keeps a spare while its join to BB is still running or retrying; no thread claims it until it has joined. If a project image's spare fails, BB Box waits before trying another spare of that build, based on what failed:
 
 - if the backend had no room when asked, or you released the spare by hand, BB Box tries again at the next upkeep with no extra wait
-- if a container's main process exited as it started (other than exit code 137), the build appears at fault and BB Box waits 24 hours
+- if a container's main process exited as it started with a known exit code other than 137 or 143, the build appears at fault and BB Box waits 24 hours
 - for host, join or post-ready failures (capacity after start, an unreachable host, a network or server join failure, or a ready spare that stopped or went), BB Box waits 5 minutes, then 15 minutes, 1 hour and 4 hours, capped at 4 hours
 - for other start or join failures whose cause is not known, BB Box follows the same ladder up to 24 hours
 

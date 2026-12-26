@@ -3202,6 +3202,7 @@ export class Boxes {
         await this.#forget(spare);
         continue;
       }
+      // No claim takes these: stopped, unless it waits so, or not enrolled when it should be, as when its machine was removed in BB.
       const joinTrying = spare.state === "ready" && !!this.#deps.tryingToJoin?.(spare.id);
       const failed =
         spare.state === "gone" ||
@@ -3320,6 +3321,7 @@ export class Boxes {
       } catch (error) {
         const why = error instanceof Error ? error.message : String(error);
         this.#deps.log?.(`bb-box keeps no spare ${want.name} ${want.kind} box on ${want.backend} for now: ${why}`);
+        // No room is not a failure of the build: the next upkeep tries again.
         if (!(error instanceof BoxError)) {
           await this.#spareFailed(want.name, want.backend, want.kind, {
             ref: want.ref,

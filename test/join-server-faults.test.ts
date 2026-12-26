@@ -74,6 +74,7 @@ function makeHarness(options: {
   readonly now?: () => number;
   readonly timeoutMs?: number;
   readonly pollMs?: number;
+  readonly variablesWaitMs?: number;
   readonly providerRetryMs?: number;
   readonly statusTimeoutMs?: number;
   readonly removalReadMs?: number;
@@ -128,8 +129,9 @@ function makeHarness(options: {
     timeoutMs: options.timeoutMs ?? 5 * 60_000,
     pollMs: options.pollMs ?? 5,
     fastPollMs: 5,
-    variablesWaitMs: 100,
+    variablesWaitMs: options.variablesWaitMs ?? 100,
     providerRetryMs: options.providerRetryMs ?? 1,
+    manualRemoveMs: 50,
     statusTimeoutMs: options.statusTimeoutMs ?? 30_000,
     removalReadMs: options.removalReadMs ?? 50,
     joinAlarm: alarms,
@@ -634,5 +636,153 @@ test("bootstrap errors are never classified as server even when they carry fetch
     assert.equal(providerResult.status, "failed");
     assert.notEqual(joinProblem(providerResult.message ?? "")?.problem, "server");
     assert.doesNotMatch(providerResult.message ?? "", /BB Box's own request to BB's server failed/);
+  }
+});
+
+test("transport ECONNREFUSED/ETIMEDOUT to the box and Windows installer TimeoutError are never classified as server", async (t) => {
+  for (const transportErr of [
+    Object.assign(new Error("connect ECONNREFUSED 192.0.2.5:22"), { code: "ECONNREFUSED" }),
+    Object.assign(new Error("connect ETIMEDOUT 192.0.2.5:22"), { code: "ETIMEDOUT" }),
+  ]) {
+    const hosts: HostApi = {
+      async experimental_create({ key }) {
+        return { id: `host-${key}`, status: "disconnected", lifecycle: { phase: "active", message: null } };
+      },
+      async get({ hostId }) {
+        return { id: hostId, status: "disconnected", lifecycle: { phase: "active", message: null } };
+      },
+      async update() {},
+      async delete() {},
+      async experimental_getEnrollmentCommand() {
+        return null;
+      },
+      async experimental_reconnect({ hostId }) {
+        return { command: "true", hostId, expiresAt: Date.now() + 60_000 };
+      },
+    };
+    const { boxes, enrolment, backend } = makeHarness({ hosts });
+    backend.transports = async () => {
+      throw transportErr;
+    };
+    t.after(() => {
+      enrolment.dispose();
+      boxes.dispose();
+    });
+
+    const box = await boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" });
+    await boxes.idle();
+    const failed = await waitFor(async () => {
+      const current = await boxes.find(box.id);
+      return current?.enrol.state === "failed" || current?.joinTries ? current : null;
+    }, `transport error ${transportErr.code}`);
+    assert.notEqual(failed.joinTries?.problem, "server");
+    assert.doesNotMatch(failed.enrol.error ?? "", /BB Box's own request to BB's server failed/);
+  }
+
+  let winDeleted = false;
+  const winHosts: HostApi = {
+    async experimental_create({ key }) {
+      return { id: `host-${key}`, status: "disconnected", lifecycle: { phase: "creating", message: null } };
+    },
+    async get({ hostId }) {
+      if (winDeleted) throw Object.assign(new Error("Host not found"), { status: 404, code: "not_found" });
+      return { id: hostId, status: "disconnected", lifecycle: { phase: "creating", message: null } };
+    },
+    async update() {},
+    async delete() {
+      winDeleted = true;
+    },
+    async experimental_getEnrollmentCommand() {
+      return { command: "true", windowsCommand: "& enrol ok", expiresAt: Date.now() + 60_000 };
+    },
+    async experimental_reconnect({ hostId }) {
+      return { command: "true", windowsCommand: "& start ok", hostId, expiresAt: Date.now() + 60_000 };
+    },
+  };
+  const { boxes: winBoxes, enrolment: winEnrolment, backend: winBackend } = makeHarness({ hosts: winHosts, windows: true });
+  const origTransports = winBackend.transports.bind(winBackend);
+  winBackend.transports = async (guest, kind) => {
+    const tports = await origTransports(guest, kind);
+    return {
+      ...tports,
+      command: tports.command
+        ? {
+            ...tports.command,
+            run: async () => {
+              throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+            },
+          }
+        : null,
+    };
+  };
+  t.after(() => {
+    winEnrolment.dispose();
+    winBoxes.dispose();
+  });
+
+  const winBox = await winBoxes.acquire({ threadId: THREAD, projectId: null, kind: "windows" });
+  await winBoxes.idle();
+  const winFailed = await waitFor(async () => {
+    const current = await winBoxes.find(winBox.id);
+    return current?.enrol.state === "failed" ? current : null;
+  }, "windows installer TimeoutError");
+  assert.notEqual(winFailed.joinTries?.problem, "server");
+  assert.doesNotMatch(winFailed.enrol.error ?? "", /BB Box's own request to BB's server failed/);
+});
+
+test("#follow counts the 30 s post-bootstrap and post-waitsEnded wait from the end of BB silence, while keeping the overall deadline", async (t) => {
+  for (const mode of ["bootstrapped", "waitsEnded"] as const) {
+    let now = 1_000_000;
+    let poll = 0;
+    const hosts: HostApi = {
+      async experimental_create({ key }) {
+        return {
+          id: `host-${key}`,
+          status: "disconnected",
+          lifecycle: { phase: mode === "bootstrapped" ? "active" : "creating", message: null },
+        };
+      },
+      async get({ hostId }) {
+        poll++;
+        if (mode === "waitsEnded") {
+          if (poll === 1) return { id: hostId, status: "connected", lifecycle: { phase: "active", message: null } };
+          if (poll === 2) {
+            now += 60_000;
+            throw resetRstLikeBbSdk();
+          }
+          if (poll === 3) return { id: hostId, status: "disconnected", lifecycle: { phase: "active", message: null } };
+          now += 10_000;
+          return { id: hostId, status: "connected", lifecycle: { phase: "active", message: null } };
+        }
+        if (poll === 1) {
+          now += 60_000;
+          throw resetRstLikeBbSdk();
+        }
+        if (poll === 2) return { id: hostId, status: "disconnected", lifecycle: { phase: "active", message: null } };
+        now += 10_000;
+        return { id: hostId, status: "connected", lifecycle: { phase: "active", message: null } };
+      },
+      async update() {},
+      async delete() {},
+      async experimental_getEnrollmentCommand() {
+        return null;
+      },
+      async experimental_reconnect({ hostId }) {
+        return { command: "true", hostId, expiresAt: now + 60_000 };
+      },
+    };
+    const { boxes, enrolment } = makeHarness({ hosts, now: () => now, timeoutMs: 5 * 60_000, variablesWaitMs: 30_000, pollMs: 2 });
+    t.after(() => {
+      enrolment.dispose();
+      boxes.dispose();
+    });
+
+    const box = await boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" });
+    await boxes.idle();
+    const enrolled = await waitFor(async () => {
+      const current = await boxes.find(box.id);
+      return current?.enrol.state === "enrolled" ? current : null;
+    }, `enrolled after 1 min silence (${mode})`);
+    assert.equal(enrolled.enrol.hostId, `host-${box.id}`);
   }
 });

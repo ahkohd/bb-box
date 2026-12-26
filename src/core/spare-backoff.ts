@@ -30,7 +30,7 @@ export const SPARE_BACKOFF_SHORT_CAP_MS = 4 * 60 * 60_000;
 export const SPARE_BACKOFF_LONG_CAP_MS = 24 * 60 * 60_000;
 export const SPARE_BACKOFF_STREAK_MS = 24 * 60 * 60_000;
 
-const SIGKILL_EXIT_CODE = 137;
+const EXTERNAL_STOP_EXIT_CODES = new Set([137, 143]);
 const VALID_STAGES = new Set<string>(["start", "join", "after-ready"]);
 const VALID_FAULTS = new Set<string>(["host", "build", "join", "not-the-build", "unknown"]);
 
@@ -42,7 +42,7 @@ function isNoCapacityError(error: unknown): boolean {
 export function classifySpareStartFault(error: unknown): ImageSpareFault {
   if (isNoCapacityError(error)) return "host";
   if ((error instanceof TransportError && error.code === "unreachable") || isBackendUnreachable(error)) return "host";
-  if (error instanceof GuestStartExitedError && error.exitCode !== SIGKILL_EXIT_CODE) return "build";
+  if (error instanceof GuestStartExitedError && error.exitCode !== null && !EXTERNAL_STOP_EXIT_CODES.has(error.exitCode)) return "build";
   return "unknown";
 }
 
