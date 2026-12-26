@@ -3897,21 +3897,21 @@ export class Boxes {
     }
     const timings: Record<string, number> = { ...box.timings };
     const released = () => new BoxError("released", `Box ${box.name} was released while it was being acquired.`);
-    const alreadyReady = (current: BoxRecord) => current.state === "ready" || current.readyAt !== null;
+    const mayStillAcquire = (current: BoxRecord) => (box.keptHomeRef ? isAcquiring(current) : current.state !== "releasing");
     const hooks: AcquireHooks = {
       claim: async (guest) => {
-        const next = await this.update(box, (current) => (alreadyReady(current) ? {} : placed(current, guest)));
+        const next = await this.update(box, (current) => (current.state === "releasing" || mayStillAcquire(current) ? placed(current, guest) : {}));
         if (!next) throw released();
         box = next;
         if (next.state === "releasing") throw released();
-        if (alreadyReady(next)) throw new AcquireSuperseded();
+        if (!mayStillAcquire(next)) throw new AcquireSuperseded();
       },
       starting: async () => {
         const next = await this.update(box, (current) =>
-          current.state === "releasing" || alreadyReady(current) ? {} : { state: "starting", timings: { ...timings } },
+          !mayStillAcquire(current) ? {} : { state: "starting", timings: { ...timings } },
         );
         if (!next || next.state === "releasing") throw released();
-        if (alreadyReady(next)) throw new AcquireSuperseded();
+        if (!mayStillAcquire(next)) throw new AcquireSuperseded();
         box = next;
       },
       timing: (step, ms) => {
@@ -3919,7 +3919,7 @@ export class Boxes {
       },
       waiting: async (words, agentWords) => {
         const next = await this.update(box, (current) =>
-          current.state === "releasing" || alreadyReady(current)
+          !mayStillAcquire(current)
             ? {}
             : words === null
               ? { waitingOn: null, agentWaitingOn: null }
@@ -3985,9 +3985,9 @@ export class Boxes {
       }
       const guestKept = Boolean(box.keptHomeRef) && (Boolean(initial.guest) || (error instanceof Error && (error as Error & { guestKept?: boolean }).guestKept === true));
       const next = await this.update(box, (current) => {
-        if (!isAcquiring(current)) return current.state === "releasing" ? { ...(guestKept ? {} : { guest: null }) } : {};
-        if (this.#disposed && placedOnSharedHost(current)) return {};
-        if (this.#disposed) return guestKept ? {} : { guest: null };
+        if (box.keptHomeRef && !isAcquiring(current)) return current.state === "releasing" ? { ...(guestKept ? {} : { guest: null }) } : {};
+        if (this.#disposed && current.state !== "releasing" && placedOnSharedHost(current)) return {};
+        if (current.state === "releasing" || this.#disposed) return guestKept ? {} : { guest: null };
         const said = describeError(error, "Acquiring the box");
         const errorCode: BoxErrorCode | null = error instanceof KeptHomeRefusal || error instanceof BoxError ? error.code : null;
         const agentWords = agentMessageOf(error) === null ? null : { of: said, words: describeErrorForAgent(error, "Acquiring the box") };
@@ -4004,8 +4004,8 @@ export class Boxes {
         await this.update(box, (current) => ({ image: current.image ? { ...current.image, state: "failed" as const } : null }));
         await backend.release(guest, box.keptHomeRef ? { ...QUIET, home: "keep", failedKeptHome: true } : QUIET).catch((cause) => this.#deps.logError("release", cause));
         const next = await this.update(box, (current) => {
-          if (!isAcquiring(current)) return current.state === "releasing" ? { guest: null } : {};
-          if (this.#disposed) return { guest: null };
+          if (box.keptHomeRef && !isAcquiring(current)) return current.state === "releasing" ? { guest: null } : {};
+          if (current.state === "releasing" || this.#disposed) return { guest: null };
           return { state: "failed", guest: null, error: describeError(error, `Running ${box.image!.name}'s script`), timings: { ...timings } };
         });
         if (next?.state === "failed") this.#deps.logError("acquire", error);
@@ -4018,7 +4018,7 @@ export class Boxes {
     const next = await this.update(box, (current) =>
       current.state === "releasing"
         ? placed(current, guest)
-        : alreadyReady(current)
+        : !mayStillAcquire(current)
           ? {}
           : { ...placed(current, guest), state: "ready", readyAt: now, error: null, timings: { ...timings, total: now - current.createdAt }, waitingOn: null, agentWaitingOn: null },
     );
