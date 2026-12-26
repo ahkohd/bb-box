@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { scopedStorage } from "../src/backends/index.ts";
 import { BackendError, GuestStartExitedError } from "../src/backends/types.ts";
 import { DockerError } from "../src/backends/docker/cli.ts";
-import { Boxes, SPARES, type BoxRecord } from "../src/core/boxes.ts";
+import { BoxError, Boxes, SPARES, type BoxRecord } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import {
   SPARE_BACKOFF_LADDER_MS,
@@ -200,7 +200,8 @@ test("container main process exit blocks for 24 h at once as build fault, while 
   const [buildCheck] = await buildWorld.boxes.imageSpareChecks();
   assert.match(buildCheck!.detail, /did not start/);
   assert.match(buildCheck!.detail, /The build appears at fault/);
-  assert.match(buildCheck!.detail, new RegExp(buildRecord!.boxName));
+  assert.ok(buildRecord?.boxName);
+  assert.match(buildCheck!.detail, new RegExp(buildRecord.boxName));
   assert.doesNotMatch(buildCheck!.fix ?? "", /bb box list --all/);
 
   const unknownWorld = makeSpareWorld();
@@ -610,4 +611,36 @@ test("doctor after a spare gives up on 5 join tries reports the underlying error
   assert.match(check.detail, /waits until .* before trying another spare of that build \(1 failure in a row\)/);
   assert.doesNotMatch(check.detail, /every 30 minutes|24 hours|Join BB again/i);
   assert.doesNotMatch(check.fix ?? "", /every 30 minutes|24 hours|Join BB again/i);
+});
+
+test("non-no_capacity BoxError backs off as unknown without using image name as spare name, and doctor hides waits for non-current builds", async (t) => {
+  const world = makeSpareWorld();
+  t.after(() => world.boxes.dispose());
+  const origAcquire = world.boxes.acquire.bind(world.boxes);
+  let acquireRefusal: Error | null = new BoxError("unsupported", "Image cannot run on this backend.");
+  world.boxes.acquire = async (...args) => {
+    if (acquireRefusal) throw acquireRefusal;
+    return origAcquire(...args);
+  };
+
+  await world.boxes.keepSpares();
+  const record = await world.backoff();
+  assert.ok(record);
+  assert.equal(record.boxName, null);
+  assert.equal(record.stage, "start");
+  assert.equal(record.fault, "unknown");
+  assert.equal(record.until - record.at, SPARE_BACKOFF_LADDER_MS[0]);
+
+  const [check] = await world.boxes.imageSpareChecks();
+  assert.ok(check);
+  assert.match(check.detail, /^A spare from build rust-1 did not start at /);
+  assert.doesNotMatch(check.detail, /^Spare rust from build/);
+
+  world.build.ref = "rust-2";
+  world.build.bakedRef = "rust-2";
+  assert.deepEqual(await world.boxes.imageSpareChecks(), [], "doctor leaves out waits for non-current builds");
+
+  acquireRefusal = new BoxError("no_capacity", "No room on fake.");
+  await world.boxes.keepSpares();
+  assert.equal((await world.backoff())?.ref, "rust-1", "no_capacity BoxError writes no backoff for the new build");
 });

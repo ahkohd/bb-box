@@ -2870,10 +2870,15 @@ export class Boxes {
   async imageSpareChecks(): Promise<DoctorCheck[]> {
     const checks: DoctorCheck[] = [];
     const now = this.#now();
+    const wants = this.#deps.imageSpares ? await this.#deps.imageSpares().catch(() => null) : null;
     for (const key of await this.#deps.kv.list("spares/image-failed/")) {
       const failed = parseImageSpareBackoff(await this.#deps.kv.get<unknown>(key));
       if (!failed || now >= failed.until) continue;
       const [name = "", backend = "", kind = ""] = key.slice("spares/image-failed/".length).split("/");
+      if (wants !== null) {
+        const current = wants.find((want) => want.name === name && want.backend === backend && want.kind === kind);
+        if (!current || current.ref !== failed.ref) continue;
+      }
       checks.push(imageSpareDoctorCheck({ name, backend, kind }, failed));
     }
     return checks;
@@ -3335,13 +3340,13 @@ export class Boxes {
         const why = error instanceof Error ? error.message : String(error);
         this.#deps.log?.(`bb-box keeps no spare ${want.name} ${want.kind} box on ${want.backend} for now: ${why}`);
         // No room is not a failure of the build: the next upkeep tries again.
-        if (!(error instanceof BoxError)) {
+        if (!(error instanceof BoxError) || error.code !== "no_capacity") {
           await this.#spareFailed(want.name, want.backend, want.kind, {
             ref: want.ref,
-            boxName: want.name,
+            boxName: null,
             error: why,
             stage: "start",
-            fault: classifySpareStartFault(error),
+            fault: error instanceof BoxError ? "unknown" : classifySpareStartFault(error),
           });
         }
       }
@@ -3419,7 +3424,7 @@ export class Boxes {
     name: string,
     backend: string,
     kind: string,
-    failure: { readonly ref: string; readonly boxName: string; readonly error: string; readonly stage: ImageSpareStage; readonly fault: ImageSpareFault },
+    failure: { readonly ref: string; readonly boxName: string | null; readonly error: string; readonly stage: ImageSpareStage; readonly fault: ImageSpareFault },
   ): Promise<void> {
     const key = spareFailedKey(name, backend, kind);
     const previous = parseImageSpareBackoff(await this.#deps.kv.get<unknown>(key));

@@ -93,7 +93,7 @@ import {
 import { sizesCheck } from "../fit.ts";
 import { endpointOf } from "../../host/relay.ts";
 import { ATTACH_PING, forwarderReason, isLocalhost, readAfterHalfClose } from "./attach.ts";
-import { DockerCli, LABELS, NO_SUCH, abortable, sshReuse, type ContainerInfo, type DockerInfo, type DockerResult } from "./cli.ts";
+import { DockerCli, DockerError, LABELS, NO_SUCH, abortable, sshReuse, type ContainerInfo, type DockerInfo, type DockerResult } from "./cli.ts";
 import { BOX_START, boxVolumeName, boxVolumesOf, containerName, createArgs, dockerVolumeCreateArgs, dockerVolumesOfArgs, HOME_FOLDER, HOME_LABEL, homeClaimName, homeVolumeCreateArgs, homeVolumeName, homeVolumesArgs, hostnameOf, isHomeClaimName, isParkedName, labelledHomeVolumesArgs, parkedName, REBUILD_ATTEMPT_LABEL, REBUILD_FROM_LABEL, VOLUME_OF, type BoxContainerSettings, type FirstStart } from "./box-container.ts";
 import { containersMountingVolume, inspectKeptHome, keptHomeProbeOf, removeUnstartedContainer, requireVolumesUnmounted, verifyVolumesAfterCreate, type KeptHomePlan, type KeptHomePlanResult } from "./kept-home.ts";
 import { containerLxcfsProbeArgs, lxcfsFromContainerProbe, lxcfsFromProbe, lxcfsProbeArgs, type LxcfsOnHost } from "./lxcfs.ts";
@@ -4696,11 +4696,19 @@ export class DockerBackend implements Backend {
     if (result.exitCode === 0 && result.stdout.includes("bb-box-ready")) return;
     if (result.exitCode === 0) throw new Error(`docker exec ended without an exit status: ${ref} printed nothing, so exit 0 is not the command's status.`);
     if (signal?.aborted) throw signal.reason;
-    const [found] = await this.#cli.inspect([ref], signal).catch(() => []);
+    const execError = result.exitCode !== 3 ? this.#cli.error("docker exec", result) : null;
+    if (execError?.unreachable) throw execError;
+    const [found] = await this.#cli.inspect([ref], signal).catch((error) => {
+      if (error instanceof DockerError && error.unreachable) throw error;
+      return [];
+    });
     const logs = await this.#logs(ref, signal);
     const output = logs ? ` Its last output: ${logs}` : "";
-    if (found && found.status !== "running") {
+    if (found && (found.status === "exited" || found.status === "dead")) {
       throw new GuestStartExitedError(`The container ${ref} stopped as it started (${found.status}, exit code ${found.exitCode ?? "unknown"}).${output}`, found.exitCode);
+    }
+    if (found && found.status !== "running") {
+      throw new Error(`The container ${ref} stopped as it started (${found.status}, exit code ${found.exitCode ?? "unknown"}).${output}`);
     }
     if (result.exitCode !== 3) throw new Error(`docker exec could not wait for ${ref}: ${result.stderr.trim() || `exit code ${result.exitCode}`}.${output}`);
     throw new Error(`The container ${ref} was not ready within ${seconds} s.${output}`);

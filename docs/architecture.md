@@ -429,9 +429,12 @@ A box is a resource of its thread and gets what the thread's machine has.
   itself makes to BB's server is its own problem (`"server"`): `#create`
   retries it with the same key for both `bb-box` and `manual` providers,
   and `#follow` gives each status poll a 30 s limit, logs once per run of
-  failures with its cause chain, keeps `hostId` recorded (preserving
+  failures with its cause chain and once past the deadline, keeps `enrol`
+  as `"enrolling"` with `hostId` recorded (preserving
   [153](decisions/153-bb-box-releases-a-joining-machine-only-when-a-person-removed-it.md)),
-  and polls on until the join deadline
+  and polls on past the deadline while BB is silent, extending the deadline
+  by 30 s when BB answers again. Looking up a known machine in `#tryAgain`
+  reschedules without adding to `failed` when BB is silent
   ([154](decisions/154-server-join-faults-retry-and-image-spares-back-off-by-fault.md)).
   A join that failed for something that can pass, such as a DNS lookup
   that timed out or a `"server"` fault, is tried again after 30 s, 2 min,

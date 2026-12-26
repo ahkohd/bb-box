@@ -97,7 +97,11 @@ export const CHECKS = {
     from: ["bb-box"],
     what: `A kind's spares (032, 063): how many ${PRODUCT} keeps, how many are ready or being made, and what each costs while it waits. For ios and android it says when spares are off, as they are by default. It warns when the kind has fewer than its count and why.`,
   },
-  "spares.image.<image>.<backend>.<kind>": { name: "Spare of <image> for <kind> on <backend>", from: ["bb-box"], what: `A project image's spare whose build failed to start a box, so ${PRODUCT} makes none of that build for a day. Its boxes start from the build meanwhile.` },
+  "spares.image.<image>.<backend>.<kind>": {
+    name: "Spare of <image> for <kind> on <backend>",
+    from: ["bb-box"],
+    what: `A project image's spare that did not start, did not join BB, or stopped or went after it was ready, so ${PRODUCT} waits before trying another spare of that build: 24 hours when the build appears at fault, or a rising wait otherwise. New boxes still start from the build meanwhile.`,
+  },
 
   // Proxmox LXC and Proxmox QEMU.
   "proxmox.api": { name: "Proxmox API", from: ["proxmox-lxc", "proxmox-qemu"], what: `The API answers at its URL, with a certificate ${PRODUCT} trusts, and the token works.` },

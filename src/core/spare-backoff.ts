@@ -10,7 +10,7 @@ export interface ImageSpareBackoff {
   readonly at: number;
   readonly until: number;
   readonly inARow: number;
-  readonly boxName: string;
+  readonly boxName: string | null;
   readonly error: string;
   readonly stage: ImageSpareStage;
   readonly fault: ImageSpareFault;
@@ -19,7 +19,7 @@ export interface ImageSpareBackoff {
 export interface ImageSpareFailureInput {
   readonly ref: string;
   readonly now: number;
-  readonly boxName: string;
+  readonly boxName: string | null;
   readonly error: string;
   readonly stage: ImageSpareStage;
   readonly fault: ImageSpareFault;
@@ -81,7 +81,7 @@ export function parseImageSpareBackoff(value: unknown): ImageSpareBackoff | null
     typeof record.inARow !== "number" ||
     !Number.isInteger(record.inARow) ||
     record.inARow < 1 ||
-    typeof record.boxName !== "string" ||
+    (record.boxName !== null && typeof record.boxName !== "string") ||
     typeof record.error !== "string" ||
     typeof record.stage !== "string" ||
     !VALID_STAGES.has(record.stage) ||
@@ -95,7 +95,7 @@ export function parseImageSpareBackoff(value: unknown): ImageSpareBackoff | null
     at: record.at,
     until: record.until,
     inARow: record.inARow,
-    boxName: record.boxName,
+    boxName: typeof record.boxName === "string" && record.boxName.trim().length > 0 ? record.boxName : null,
     error: record.error,
     stage: record.stage as ImageSpareStage,
     fault: record.fault as ImageSpareFault,
@@ -119,9 +119,10 @@ function endSentence(text: string): string {
 function stageLine(record: ImageSpareBackoff): string {
   const when = `${utcMinute(record.at)} UTC`;
   const reason = endSentence(record.error);
-  if (record.stage === "start") return `Spare ${record.boxName} from build ${record.ref} did not start at ${when}: ${reason}`;
-  if (record.stage === "join") return `Spare ${record.boxName} from build ${record.ref} started, then did not join BB at ${when}: ${reason}`;
-  return `Spare ${record.boxName} from build ${record.ref} was ready, then stopped or went at ${when}: ${reason}`;
+  const subject = record.boxName ? `Spare ${record.boxName} from build ${record.ref}` : `A spare from build ${record.ref}`;
+  if (record.stage === "start") return `${subject} did not start at ${when}: ${reason}`;
+  if (record.stage === "join") return `${subject} started, then did not join BB at ${when}: ${reason}`;
+  return `${subject} was ready, then stopped or went at ${when}: ${reason}`;
 }
 
 export function imageSpareDoctorCheck(

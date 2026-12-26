@@ -11,6 +11,7 @@ import { ACCESS_CHECK_EXITS } from "../src/core/in-box.ts";
 import { parseImageSpareBackoff } from "../src/core/spare-backoff.ts";
 import {
   JOIN_WAITS_MS,
+  StatusRequestTimeoutError,
   backendVerdict,
   errorCauseChain,
   failedBeforeTries,
@@ -80,6 +81,8 @@ function makeHarness(options: {
   readonly hosts: HostApi;
   readonly getResource?: (hostId: string) => Promise<unknown>;
   readonly bootstrap?: (request: { key: string; signal: AbortSignal }) => Promise<{ hostId: string }>;
+  readonly spareThread?: (spare: BoxRecord) => Promise<string | null>;
+  readonly retrySleep?: (ms: number) => Promise<void>;
   readonly now?: () => number;
   readonly timeoutMs?: number;
   readonly pollMs?: number;
@@ -124,6 +127,7 @@ function makeHarness(options: {
     general: async () => general,
     notify: () => {},
     thread: async () => ({ state: "live" as const, said: "live" }),
+    ...(options.spareThread ? { spareThread: options.spareThread } : {}),
     ...(options.projectImageSpare
       ? {
           image: (projectId, kind, name) => ((name ?? (projectId === "prj" ? "rust" : null)) === "rust" && kind === "linux" ? { name: "rust", image } : null),
@@ -143,6 +147,7 @@ function makeHarness(options: {
     kv,
     hosts: () => options.hosts,
     ...(options.getResource ? { getResource: options.getResource } : {}),
+    ...(options.retrySleep ? { retrySleep: options.retrySleep } : {}),
     bootstrap: options.bootstrap ?? (async ({ key }) => ({ hostId: `host-${key}` })),
     logError: (operation, error) => errors.push({ operation, error }),
     log: (message) => logs.push(message),
@@ -169,12 +174,13 @@ async function waitFor<T>(fn: () => Promise<T | null | false>, label: string): P
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-test("all six BB server error shapes are recognised as server, while BbHttpError, stopping aborts and box errors are not", () => {
+test("all six BB server error shapes are recognised as server, while BbHttpError, caller TimeoutError, stopping aborts and box errors are not", () => {
   const resetRst = resetRstLikeBbSdk();
   const resetFin = resetFinLikeBbSdk();
   const refused = refusedLikeBbSdk();
   const stalled = bbRequestTimeout();
-  const ownTimeout = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+  const ownStatusTimeout = new StatusRequestTimeoutError("Status request to BB's server timed out after 30 s");
+  const callerTimeout = new DOMException("The operation was aborted due to timeout", "TimeoutError");
   const aggregateTimeout = aggregateAutoSelectTimeoutLikeNode();
 
   assert.equal(serverRequestSentence(resetRst), "BB Box's own request to BB's server failed (ECONNRESET: read ECONNRESET).");
@@ -184,7 +190,7 @@ test("all six BB server error shapes are recognised as server, while BbHttpError
     "BB Box's own request to BB's server failed (ECONNREFUSED: connect ECONNREFUSED 127.0.0.1:39200).",
   );
   assert.equal(serverRequestSentence(stalled), "BB Box's own request to BB's server failed (BB request timed out after 75 seconds).");
-  assert.equal(serverRequestSentence(ownTimeout), "BB Box's own request to BB's server failed (The operation was aborted due to timeout).");
+  assert.equal(serverRequestSentence(ownStatusTimeout), "BB Box's own request to BB's server failed (Status request to BB's server timed out after 30 s).");
   assert.equal(
     serverRequestSentence(aggregateTimeout),
     "BB Box's own request to BB's server failed (ETIMEDOUT [ETIMEDOUT: connect ETIMEDOUT 192.0.2.10:443; ENETUNREACH: connect ENETUNREACH 2001:db8::10:443 - Local (:::0)]).",
@@ -194,8 +200,27 @@ test("all six BB server error shapes are recognised as server, while BbHttpError
   assert.equal(joinProblem(serverRequestSentence(resetRst)!)?.problem, "server");
   assert.equal(joinProblem(serverRequestSentence(resetFin)!)?.problem, "server");
   assert.equal(joinProblem(serverRequestSentence(stalled)!)?.problem, "server");
-  assert.equal(joinProblem(serverRequestSentence(ownTimeout)!)?.problem, "server");
+  assert.equal(joinProblem(serverRequestSentence(ownStatusTimeout)!)?.problem, "server");
   assert.equal(joinProblem(serverRequestSentence(aggregateTimeout)!)?.problem, "server");
+
+  const gaveUpRefused = gaveUpWords({
+    sentence: serverRequestSentence(refused)!,
+    failed: 5,
+    verdict: "others joined",
+    backendLabel: "Docker on host",
+    setup: false,
+    stopped: false,
+    problem: "server",
+  });
+  assert.deepEqual(joinProblem(gaveUpRefused), {
+    problem: "server",
+    sentence: serverRequestSentence(refused)!,
+  });
+  const embeddedAggregate = `Spare calm-oak started, then did not join BB: ${serverRequestSentence(aggregateTimeout)!} BB Box waits until later.`;
+  assert.deepEqual(joinProblem(embeddedAggregate), {
+    problem: "server",
+    sentence: serverRequestSentence(aggregateTimeout)!,
+  });
 
   const http409 = bbHttpError(409, "machine_provider_rejected", "HTTP 409: Machine creation was cancelled");
   const http500WithCause = bbHttpError(500, "internal_error", "HTTP 500: Internal error", resetRst);
@@ -203,6 +228,7 @@ test("all six BB server error shapes are recognised as server, while BbHttpError
   const stoppingError = new Error("BB Box stopped, as for a reload");
   assert.equal(serverRequestCause(http409), null);
   assert.equal(serverRequestCause(http500WithCause), null);
+  assert.equal(serverRequestCause(callerTimeout), null);
   assert.equal(serverRequestCause(stoppingAbort), null);
   assert.equal(serverRequestCause(stoppingError), null);
 
@@ -291,6 +317,24 @@ test("server problem never blames the box, DNS or backend in verdicts, give-up w
 
   const peer = { ...fakeBox, id: "bx2", name: "bright-elm" };
   assert.equal(backendVerdict(peer, [peer, fakeBox]), "unknown");
+
+  const legacyServerPeer = {
+    ...fakeBox,
+    id: "bx3",
+    name: "still-pine",
+    enrol: { state: "failed" as const, hostId: null, error: "Enrolling box still-pine failed: fetch failed" },
+    joinTries: null,
+  };
+  assert.equal(backendVerdict(peer, [peer, legacyServerPeer]), "unknown");
+
+  const serverPeerNoTries = {
+    ...fakeBox,
+    id: "bx4",
+    name: "quiet-ash",
+    enrol: { state: "failed" as const, hostId: null, error: sentence },
+    joinTries: null,
+  };
+  assert.equal(backendVerdict(peer, [peer, serverPeerNoTries]), "unknown");
 
   const [check] = joinChecks([fakeBox], 5_000);
   assert.equal(check?.status, "warn");
@@ -425,17 +469,25 @@ test("#follow keeps hostId through failed status polls, logs once per failure ru
   assert.equal(socketLogs.length, 1);
 });
 
-test("#follow times out a stalled status request with its own limit and fails with server problem at the deadline", async (t) => {
+test("#follow times out stalled status requests, polls past the deadline, and joins when the first answer after deadline is not yet connected", async (t) => {
   let now = 100_000;
   let getCalls = 0;
+  let stage: "stall" | "creating" | "connected" = "stall";
   const hosts: HostApi = {
     async experimental_create({ key }) {
       return { id: `host-${key}`, status: "disconnected", lifecycle: { phase: "creating", message: null } };
     },
-    get() {
+    get({ hostId }) {
       getCalls++;
-      if (getCalls >= 2) now += 6 * 60_000;
-      return new Promise<HostState>(() => {});
+      if (stage === "stall") {
+        if (getCalls >= 2) now += 6 * 60_000;
+        return new Promise<HostState>(() => {});
+      }
+      if (stage === "creating") {
+        stage = "connected";
+        return Promise.resolve({ id: hostId, status: "disconnected", lifecycle: { phase: "creating", message: null } });
+      }
+      return Promise.resolve({ id: hostId, status: "connected", lifecycle: { phase: "active", message: null } });
     },
     async update() {},
     async delete() {},
@@ -446,7 +498,7 @@ test("#follow times out a stalled status request with its own limit and fails wi
       return { command: "true", hostId, expiresAt: now + 60_000 };
     },
   };
-  const { boxes, enrolment, logs } = makeHarness({ hosts, now: () => now, timeoutMs: 5 * 60_000, statusTimeoutMs: 15, pollMs: 2 });
+  const { boxes, enrolment, logs } = makeHarness({ hosts, now: () => now, timeoutMs: 5 * 60_000, variablesWaitMs: 30_000, statusTimeoutMs: 15, pollMs: 2 });
   t.after(() => {
     enrolment.dispose();
     boxes.dispose();
@@ -454,16 +506,138 @@ test("#follow times out a stalled status request with its own limit and fails wi
 
   const box = await boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" });
   await boxes.idle();
-  const planned = await waitFor(async () => {
-    const current = await boxes.find(box.id);
-    return current?.joinTries?.failed === 1 ? current : null;
-  }, "deadline server failure");
-  assert.equal(getCalls, 2);
-  assert.equal(planned.joinTries?.problem, "server");
-  assert.equal(planned.joinTries?.machine, `host-${box.id}`);
-  assert.equal(planned.joinTries?.setup, false);
-  assert.match(planned.joinTries?.words ?? "", /BB Box's own request to BB's server failed/);
+  await waitFor(async () => (getCalls >= 3 ? true : null), "polls continued past deadline");
+  const duringSilence = await boxes.find(box.id);
+  assert.equal(duringSilence?.enrol.state, "enrolling");
+  assert.equal(duringSilence?.enrol.hostId, `host-${box.id}`);
   assert.equal(logs.filter((line) => line.includes("polling on")).length, 1);
+  assert.equal(logs.filter((line) => line.includes("BB still does not answer")).length, 1);
+
+  stage = "creating";
+  const enrolled = await waitFor(async () => {
+    const current = await boxes.find(box.id);
+    return current?.enrol.state === "enrolled" ? current : null;
+  }, "enrolled after first non-connected post-silence answer");
+  assert.equal(enrolled.enrol.hostId, `host-${box.id}`);
+});
+
+test("long BB silence past the deadline keeps a spare alive across five upkeeps until BB answers and upkeep adopts it as the user's machine", async (t) => {
+  let now = Date.UTC(2026, 11, 26, 12, 0, 0);
+  let silent = true;
+  let pollCount = 0;
+  let spareHostId = "";
+  const hosts: HostApi = {
+    async experimental_create({ key }) {
+      spareHostId = `host-${key}`;
+      return { id: spareHostId, status: "disconnected", lifecycle: { phase: "creating", message: null } };
+    },
+    async get({ hostId }) {
+      pollCount++;
+      if (silent) {
+        now += 15 * 60_000;
+        throw resetRstLikeBbSdk();
+      }
+      return { id: hostId, status: "connected", lifecycle: { phase: "active", message: null } };
+    },
+    async update() {},
+    async delete() {},
+    async experimental_getEnrollmentCommand() {
+      return null;
+    },
+    async experimental_reconnect({ hostId }) {
+      return { command: "true", hostId, expiresAt: now + 60_000 };
+    },
+  };
+  const { boxes, enrolment, kv, logs } = makeHarness({
+    hosts,
+    now: () => now,
+    timeoutMs: 5 * 60_000,
+    variablesWaitMs: 30_000,
+    pollMs: 2,
+    projectImageSpare: true,
+    spareThread: async (spare) => (spare.enrol.hostId === spareHostId ? "thr_picker_thread" : null),
+  });
+  t.after(() => {
+    enrolment.dispose();
+    boxes.dispose();
+  });
+
+  await boxes.keepSpares();
+  await boxes.idle();
+  const [spare] = await boxes.list(SPARES);
+  assert.ok(spare);
+
+  await waitFor(async () => (now - Date.UTC(2026, 11, 26, 12, 0, 0) > 60 * 60_000 && pollCount >= 5 ? true : null), "over an hour of silence");
+  for (let i = 0; i < 5; i++) {
+    await boxes.keepSpares();
+  }
+  const stillSpare = await boxes.find(spare.id);
+  assert.equal(stillSpare?.threadId, SPARES);
+  assert.equal(stillSpare?.state, "ready");
+  assert.equal(stillSpare?.enrol.state, "enrolling");
+  assert.equal(stillSpare?.enrol.hostId, spareHostId);
+  assert.equal(parseImageSpareBackoff(await kv.get<unknown>("spares/image-failed/rust/fake/linux")), null);
+  assert.equal(logs.filter((line) => line.includes("BB still does not answer")).length, 1);
+
+  silent = false;
+  const enrolled = await waitFor(async () => {
+    const current = await boxes.find(spare.id);
+    return current?.enrol.state === "enrolled" ? current : null;
+  }, "spare joins once BB answers");
+  assert.equal(enrolled.enrol.hostId, spareHostId);
+
+  await boxes.keepSpares();
+  const adopted = await boxes.find(spare.id);
+  assert.equal(adopted?.threadId, OPERATOR, "next upkeep adopts the spare as the user's machine");
+});
+
+test("a user's machine removed by a person after a long BB silence is still released", async (t) => {
+  let now = Date.UTC(2026, 11, 26, 12, 0, 0);
+  let phase: "silent" | "removed" = "silent";
+  let releaseCalled = false;
+  const hosts: HostApi = {
+    async experimental_create({ key }) {
+      return { id: `host-${key}`, status: "disconnected", lifecycle: { phase: "creating", message: null } };
+    },
+    async get({ hostId }) {
+      if (phase === "silent") {
+        now += 15 * 60_000;
+        throw resetRstLikeBbSdk();
+      }
+      return { id: hostId, status: "disconnected", lifecycle: { phase: "removing", message: null, teardown: { attempt: 1 } } };
+    },
+    async update() {},
+    async delete() {},
+    async experimental_getEnrollmentCommand() {
+      return null;
+    },
+    async experimental_reconnect({ hostId }) {
+      return { command: "true", hostId, expiresAt: now + 60_000 };
+    },
+  };
+  const { boxes, enrolment, backend } = makeHarness({ hosts, now: () => now, timeoutMs: 5 * 60_000, pollMs: 2 });
+  const origRelease = backend.release.bind(backend);
+  backend.release = async (guest, hooks) => {
+    releaseCalled = true;
+    return origRelease(guest, hooks);
+  };
+  t.after(() => {
+    enrolment.dispose();
+    boxes.dispose();
+  });
+
+  const box = await boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "my-machine" });
+  await boxes.idle();
+  await waitFor(async () => (now - Date.UTC(2026, 11, 26, 12, 0, 0) > 60 * 60_000 ? true : null), "over an hour of silence on user machine");
+
+  const duringSilence = await boxes.find(box.id);
+  assert.equal(duringSilence?.enrol.state, "enrolling");
+  assert.equal(duringSilence?.enrol.hostId, `host-${box.id}`);
+
+  phase = "removed";
+  await enrolment.provider().remove!({ hostId: `host-${box.id}`, resource: { boxId: box.id } } as never);
+  assert.equal(await boxes.find(box.id), null);
+  assert.equal(releaseCalled, true);
 });
 
 test("#follow preserves the not-found path instead of treating 404 as a server problem", async (t) => {
@@ -830,18 +1004,18 @@ test("#follow counts the 30 s post-bootstrap and post-waitsEnded wait from the e
   }
 });
 
-test("releasing a box between status retries deletes its BB machine without treating its disappearance as a person's removal", async (t) => {
+test("releasing a box between retries deletes its BB machine without treating its disappearance as a person's removal", async (t) => {
   let now = 1_000_000;
-  let bbReachable = false;
+  let phase: "creating" | "active" = "creating";
   const deleted: string[] = [];
   const hosts: HostApi = {
     async experimental_create({ key }) {
-      return { id: `host-${key}`, status: "disconnected", lifecycle: { phase: "active", message: null } };
+      return { id: `host-${key}`, status: "disconnected", lifecycle: { phase: "creating", message: null } };
     },
     async get({ hostId }) {
-      if (!bbReachable) {
+      if (phase === "creating") {
         now += 100_000;
-        throw resetRstLikeBbSdk();
+        return { id: hostId, status: "disconnected", lifecycle: { phase: "creating", message: null } };
       }
       return { id: hostId, status: "connected", lifecycle: { phase: "active", message: null } };
     },
@@ -867,27 +1041,27 @@ test("releasing a box between status retries deletes its BB machine without trea
   const waiting = await waitFor(async () => {
     const current = await boxes.find(box.id);
     return current?.joinTries?.failed === 1 && current.enrol.state === "enrolling" && !enrolment.isTrying(box.id) ? current : null;
-  }, "first status retry scheduled");
+  }, "first slow retry scheduled");
   assert.equal(waiting.enrol.hostId, null);
   assert.equal(waiting.joinTries?.machine, `host-${box.id}`);
   assert.equal(alarms.scheduled.length, 1);
 
-  bbReachable = true;
+  phase = "active";
   await boxes.release(THREAD, box.id, "thread archived");
   assert.deepEqual(deleted, [`host-${box.id}`]);
   assert.equal(alarms.scheduled.length, 0);
 
-  bbReachable = false;
+  phase = "creating";
   const personal = await boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux" });
   await boxes.idle();
   const waitingPersonal = await waitFor(async () => {
     const current = await boxes.find(personal.id);
     return current?.joinTries?.failed === 1 && current.enrol.state === "enrolling" && !enrolment.isTrying(personal.id) ? current : null;
-  }, "personal box first status retry scheduled");
+  }, "personal box first slow retry scheduled");
   assert.equal(waitingPersonal.enrol.hostId, null);
   assert.equal(waitingPersonal.joinTries?.machine, `host-${personal.id}`);
 
-  bbReachable = true;
+  phase = "active";
   await enrolment.provider().remove({ resource: { boxId: personal.id }, hostId: `host-${personal.id}` } as never);
   await enrolment.machineDeleted(`host-${personal.id}`);
   const stillKept = await boxes.find(personal.id);
@@ -895,15 +1069,20 @@ test("releasing a box between status retries deletes its BB machine without trea
   assert.equal(stillKept?.joinTries?.machine, `host-${personal.id}`);
 });
 
-test("repeated status failures during retry advance the join schedule, preserve machine ID, and let an image spare reach backoff", async (t) => {
+test("silence in #tryAgain when looking up a known machine moves next on without raising failed or giving up", async (t) => {
   let now = Date.UTC(2026, 11, 26, 12, 0, 0);
+  let mode: "creating" | "silent" | "active" = "creating";
   const hosts: HostApi = {
     async experimental_create({ key }) {
       return { id: `host-${key}`, status: "disconnected", lifecycle: { phase: "creating", message: null } };
     },
-    async get() {
-      now += 100_000;
-      throw resetRstLikeBbSdk();
+    async get({ hostId }) {
+      if (mode === "creating") {
+        now += 100_000;
+        return { id: hostId, status: "disconnected", lifecycle: { phase: "creating", message: null } };
+      }
+      if (mode === "silent") throw resetRstLikeBbSdk();
+      return { id: hostId, status: "connected", lifecycle: { phase: "active", message: null } };
     },
     async update() {},
     async delete() {},
@@ -914,7 +1093,7 @@ test("repeated status failures during retry advance the join schedule, preserve 
       return { command: "true", hostId, expiresAt: now + 60_000 };
     },
   };
-  const { boxes, enrolment, kv, alarms } = makeHarness({ hosts, now: () => now, timeoutMs: 5 * 60_000, pollMs: 2, projectImageSpare: true });
+  const { boxes, enrolment, alarms, logs } = makeHarness({ hosts, now: () => now, timeoutMs: 5 * 60_000, pollMs: 2, projectImageSpare: true });
   t.after(() => {
     enrolment.dispose();
     boxes.dispose();
@@ -928,58 +1107,51 @@ test("repeated status failures during retry advance the join schedule, preserve 
   const afterFirst = await waitFor(async () => {
     const current = await boxes.find(spare.id);
     return current?.joinTries?.failed === 1 && !enrolment.isTrying(spare.id) ? current : null;
-  }, "first status timeout recorded");
+  }, "first slow try recorded");
   assert.equal(afterFirst.joinTries?.machine, `host-${spare.id}`);
-  assert.equal(afterFirst.joinTries?.problem, "server");
 
-  const firstAlarm = alarms.scheduled.shift();
-  assert.ok(firstAlarm);
-  now = firstAlarm.at;
-  firstAlarm.ring();
-
-  const afterSecond = await waitFor(async () => {
-    const current = await boxes.find(spare.id);
-    return current?.joinTries?.failed === 2 && !enrolment.isTrying(spare.id) ? current : null;
-  }, "second status failure advances schedule");
-  assert.equal(afterSecond.joinTries?.machine, `host-${spare.id}`);
-  assert.equal(afterSecond.joinTries?.next, now + JOIN_WAITS_MS[1]!);
-  assert.equal(alarms.scheduled.length, 1);
-  assert.equal(alarms.scheduled[0]?.at, now + JOIN_WAITS_MS[1]!);
-
-  for (const expectedFailed of [3, 4, 5]) {
+  mode = "silent";
+  for (let i = 0; i < 6; i++) {
     const next = alarms.scheduled.shift();
-    assert.ok(next, `alarm scheduled before try ${expectedFailed}`);
+    assert.ok(next, `alarm scheduled before silent lookup ${i + 1}`);
+    const previousNext = next.at;
     now = next.at;
     next.ring();
-    const updated = await waitFor(async () => {
+    const afterSilent = await waitFor(async () => {
       const current = await boxes.find(spare.id);
-      return current?.joinTries?.failed === expectedFailed && !enrolment.isTrying(spare.id) ? current : null;
-    }, `try ${expectedFailed} recorded`);
-    assert.equal(updated.joinTries?.machine, `host-${spare.id}`);
+      return current?.joinTries?.next && current.joinTries.next > previousNext && !enrolment.isTrying(spare.id) ? current : null;
+    }, `silent lookup ${i + 1} rescheduled`);
+    assert.equal(afterSilent.joinTries?.failed, 1, "silence in #tryAgain never raises failed");
+    assert.equal(afterSilent.enrol.state, "enrolling");
+    assert.equal(afterSilent.joinTries?.machine, `host-${spare.id}`);
+    assert.equal(afterSilent.joinTries?.next, now + 60_000);
   }
+  assert.ok(logs.some((line) => line.includes("ECONNRESET: read ECONNRESET")));
 
-  const gaveUp = await boxes.find(spare.id);
-  assert.equal(gaveUp?.enrol.state, "failed");
-  assert.equal(gaveUp?.joinTries?.failed, 5);
-  await boxes.keepSpares();
-  assert.equal((await boxes.list(SPARES)).length, 0);
-  const backoff = parseImageSpareBackoff(await kv.get<unknown>("spares/image-failed/rust/fake/linux"));
-  assert.equal(backoff?.stage, "join");
-  assert.equal(backoff?.fault, "join");
+  mode = "active";
+  const finalAlarm = alarms.scheduled.shift();
+  assert.ok(finalAlarm);
+  now = finalAlarm.at;
+  finalAlarm.ring();
+  const enrolled = await waitFor(async () => {
+    const current = await boxes.find(spare.id);
+    return current?.enrol.state === "enrolled" ? current : null;
+  }, "enrolled once BB answers in #tryAgain");
+  assert.equal(enrolled.enrol.hostId, `host-${spare.id}`);
 });
 
 test("Windows #sweepManual keeps a live manual machine saved in joinTries.machine past ten minutes so the overdue retry adopts it", async (t) => {
   let now = Date.UTC(2026, 11, 26, 12, 0, 0);
-  let bbReachable = false;
+  let phase: "creating" | "active" = "creating";
   const deleted: string[] = [];
   const hosts: HostApi = {
     async experimental_create({ key }) {
       return { id: `host-${key}`, status: "disconnected", lifecycle: { phase: "creating", message: null } };
     },
     async get({ hostId }) {
-      if (!bbReachable) {
+      if (phase === "creating") {
         now += 100_000;
-        throw resetRstLikeBbSdk();
+        return { id: hostId, status: "disconnected", lifecycle: { phase: "creating", message: null } };
       }
       return { id: hostId, status: "connected", lifecycle: { phase: "active", message: null } };
     },
@@ -994,19 +1166,19 @@ test("Windows #sweepManual keeps a live manual machine saved in joinTries.machin
       return { command: "true", windowsCommand: "& start ok", hostId, expiresAt: now + 60_000 };
     },
   };
-  const { boxes, enrolment, kv } = makeHarness({ hosts, now: () => now, timeoutMs: 5 * 60_000, pollMs: 2, windows: true });
+  const { boxes, enrolment, kv } = makeHarness({ hosts, now: () => now, timeoutMs: 5 * 60_000, variablesWaitMs: 6 * 60_000, pollMs: 2, windows: true });
 
   const box = await boxes.acquire({ threadId: THREAD, projectId: null, kind: "windows" });
   await boxes.idle();
   const waiting = await waitFor(async () => {
     const current = await boxes.find(box.id);
     return current?.joinTries?.failed === 1 && current.enrol.state === "enrolling" && !enrolment.isTrying(box.id) ? current : null;
-  }, "Windows status timeout saved to joinTries.machine");
+  }, "Windows slow deadline saved to joinTries.machine");
   assert.equal(waiting.enrol.hostId, null);
   assert.equal(waiting.joinTries?.machine, `host-${box.id}`);
 
   enrolment.dispose();
-  bbReachable = true;
+  phase = "active";
   now += 11 * 60_000;
 
   const restarted = new Enrolment({
@@ -1040,11 +1212,15 @@ test("Windows #sweepManual keeps a live manual machine saved in joinTries.machin
   assert.equal(adopted.joinTries, null);
 });
 
-test("releasing a box during a lost create response deletes the machine BB created without creating a fresh one", async (t) => {
+test("releasing a box during a lost create response deletes the machine BB created without creating a fresh one, and a new create clears stale remembered host IDs", async (t) => {
   let createCalls = 0;
-  let createStalled!: () => void;
-  const stalled = new Promise<void>((resolve) => {
-    createStalled = resolve;
+  let retryEntered!: () => void;
+  const enteredRetryWait = new Promise<void>((resolve) => {
+    retryEntered = resolve;
+  });
+  let finishRetryWait!: () => void;
+  const retryWaitDone = new Promise<void>((resolve) => {
+    finishRetryWait = resolve;
   });
   const liveHosts = new Map<string, { id: string; machineProviderId: string; status: "connected" | "disconnected"; lifecycle: { phase: string; message: string | null }; boxId: string }>();
   const deleted: string[] = [];
@@ -1058,7 +1234,6 @@ test("releasing a box during a lost create response deletes the machine BB creat
         lifecycle: { phase: "active", message: null },
         boxId: key,
       });
-      createStalled();
       throw bbRequestTimeout();
     },
     async get({ hostId }) {
@@ -1087,20 +1262,25 @@ test("releasing a box during a lost create response deletes the machine BB creat
       const host = liveHosts.get(hostId);
       return host ? { boxId: host.boxId } : null;
     },
-    providerRetryMs: 80,
+    retrySleep: async () => {
+      retryEntered();
+      await retryWaitDone;
+    },
+    providerRetryMs: 6_000,
   });
   t.after(() => {
+    finishRetryWait();
     enrolment.dispose();
     boxes.dispose();
   });
 
   const box = await boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" });
   await boxes.idle();
-  await stalled;
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await enteredRetryWait;
 
   await boxes.release(THREAD, box.id, "released during create retry wait");
-  await new Promise((resolve) => setTimeout(resolve, 120));
+  finishRetryWait();
+  await waitFor(async () => (!enrolment.isTrying(box.id) ? true : null), "create loop finished after release");
 
   assert.equal(createCalls, 1, "does not create a fresh machine for a released box");
   assert.deepEqual(deleted, [`host-${box.id}`], "reconciles and deletes the orphaned machine by provider resource");
@@ -1108,14 +1288,17 @@ test("releasing a box during a lost create response deletes the machine BB creat
 
   let refusedCreateCalls = 0;
   let refusedEntered!: () => void;
-  const refusedSeen = new Promise<void>((resolve) => {
+  const refusedWaitEntered = new Promise<void>((resolve) => {
     refusedEntered = resolve;
+  });
+  let finishRefusedWait!: () => void;
+  const refusedWaitDone = new Promise<void>((resolve) => {
+    finishRefusedWait = resolve;
   });
   const refusedDeleted: string[] = [];
   const refusedHosts: HostApi = {
     async experimental_create() {
       refusedCreateCalls++;
-      refusedEntered();
       throw refusedLikeBbSdk();
     },
     async get() {
@@ -1138,20 +1321,93 @@ test("releasing a box during a lost create response deletes the machine BB creat
   const { boxes: refusedBoxes, enrolment: refusedEnrolment } = makeHarness({
     hosts: refusedHosts,
     getResource: async () => null,
-    providerRetryMs: 80,
+    retrySleep: async () => {
+      refusedEntered();
+      await refusedWaitDone;
+    },
+    providerRetryMs: 6_000,
   });
   t.after(() => {
+    finishRefusedWait();
     refusedEnrolment.dispose();
     refusedBoxes.dispose();
   });
 
   const refusedBox = await refusedBoxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" });
   await refusedBoxes.idle();
-  await refusedSeen;
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await refusedWaitEntered;
   await refusedBoxes.release(THREAD, refusedBox.id, "released after refused create");
-  await new Promise((resolve) => setTimeout(resolve, 120));
+  finishRefusedWait();
+  await waitFor(async () => (!refusedEnrolment.isTrying(refusedBox.id) ? true : null), "refused create loop finished");
 
   assert.equal(refusedCreateCalls, 1);
   assert.deepEqual(refusedDeleted, []);
+
+  let staleMode: "bootstrap-old" | "refuse-new" = "bootstrap-old";
+  const staleDeleted: string[] = [];
+  let staleRetryEntered!: () => void;
+  const staleWaitEntered = new Promise<void>((resolve) => {
+    staleRetryEntered = resolve;
+  });
+  let finishStaleWait!: () => void;
+  const staleWaitDone = new Promise<void>((resolve) => {
+    finishStaleWait = resolve;
+  });
+  const staleHosts: HostApi = {
+    async experimental_create({ key }) {
+      if (staleMode === "bootstrap-old") return { id: `host-old-${key}`, status: "connected", lifecycle: { phase: "active", message: null } };
+      throw refusedLikeBbSdk();
+    },
+    async get({ hostId }) {
+      if (staleMode === "bootstrap-old") return { id: hostId, status: "connected", lifecycle: { phase: "active", message: null } };
+      throw Object.assign(new Error("Host not found"), { status: 404, code: "not_found" });
+    },
+    async list() {
+      return [];
+    },
+    async update() {},
+    async delete({ hostId }) {
+      staleDeleted.push(hostId);
+    },
+    async experimental_getEnrollmentCommand() {
+      return null;
+    },
+    async experimental_reconnect({ hostId }) {
+      return { command: "true", hostId, expiresAt: Date.now() + 60_000 };
+    },
+  };
+  const { boxes: staleBoxes, enrolment: staleEnrolment } = makeHarness({
+    hosts: staleHosts,
+    getResource: async () => null,
+    bootstrap: async ({ key }) => ({ hostId: `host-stale-${key}` }),
+    retrySleep: async () => {
+      staleRetryEntered();
+      await staleWaitDone;
+    },
+    providerRetryMs: 6_000,
+  });
+  t.after(() => {
+    finishStaleWait();
+    staleEnrolment.dispose();
+    staleBoxes.dispose();
+  });
+
+  const staleBox = await staleBoxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" });
+  await staleBoxes.idle();
+  await waitFor(async () => ((await staleBoxes.find(staleBox.id))?.enrol.state === "enrolled" ? true : null), "initial enrol");
+  await staleEnrolment.provider().create({
+    inputs: { boxId: staleBox.id },
+    key: staleBox.id,
+    checkpoint: async () => {},
+    report: { step: () => {}, log: () => {} },
+    signal: AbortSignal.timeout(5_000),
+  } as never);
+  staleMode = "refuse-new";
+  await staleBoxes.update(staleBox, () => ({ enrol: { state: "off", hostId: null, error: null }, joinTries: null }));
+  void staleEnrolment.enrol((await staleBoxes.find(staleBox.id))!);
+  await staleWaitEntered;
+  await staleBoxes.release(THREAD, staleBox.id, "released during new create");
+  finishStaleWait();
+  await waitFor(async () => (!staleEnrolment.isTrying(staleBox.id) ? true : null), "new create ended");
+  assert.deepEqual(staleDeleted, [], "starting a new create clears stale remembered #createdHosts entry");
 });

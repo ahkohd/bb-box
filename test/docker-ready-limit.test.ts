@@ -2,8 +2,8 @@ import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DockerBackend } from "../src/backends/docker/backend.ts";
-import { DockerCli, type DockerResult } from "../src/backends/docker/cli.ts";
-import { GuestStartExitedError, type AcquireHooks, type BoxIdentity, type Guest, type ImageBuild, type MachineSize } from "../src/backends/types.ts";
+import { DockerCli, DockerError, type DockerResult } from "../src/backends/docker/cli.ts";
+import { GuestStartExitedError, isBackendUnreachable, type AcquireHooks, type BoxIdentity, type Guest, type ImageBuild, type MachineSize } from "../src/backends/types.ts";
 import { dockerConfig, fakeDockerHost } from "./fake-docker.ts";
 import { testContext } from "./helpers.ts";
 
@@ -159,5 +159,94 @@ test("Docker #ready throws GuestStartExitedError with exitCode when the containe
   await assert.rejects(
     backend.acquire(identity(3), null, QUIET_HOOKS, AbortSignal.timeout(30_000)),
     (error: unknown) => error instanceof GuestStartExitedError && error.exitCode === 42 && /stopped as it started \(exited, exit code 42\)/.test(error.message),
+  );
+});
+
+test("Docker #ready preserves unreachable from exec and inspect, and throws GuestStartExitedError only for exited or dead", async () => {
+  const fake = fakeDockerHost();
+
+  class UnreachableExecCli extends DockerCli {
+    override async run(args: readonly string[], options?: Parameters<DockerCli["run"]>[1]): Promise<DockerResult> {
+      if (args[0] === "exec" && (args.at(-1) ?? "").includes("bb-box-ready")) {
+        return { exitCode: 1, stdout: "", stdoutTruncated: false, stderr: "Cannot connect to the Docker daemon at unix:///var/run/docker.sock", timedOut: false };
+      }
+      return super.run(args, options);
+    }
+  }
+  const execBackend = new DockerBackend(dockerConfig(), testContext(), {
+    cliReachingAHostAnotherBackendMade: new UnreachableExecCli(null, fake.binary),
+    readyTimeoutMs: 2_000,
+  });
+  await assert.rejects(
+    execBackend.acquire(identity(4), null, QUIET_HOOKS, AbortSignal.timeout(30_000)),
+    (error: unknown) => error instanceof DockerError && error.unreachable && isBackendUnreachable(error),
+  );
+
+  class UnreachableInspectCli extends DockerCli {
+    override async run(args: readonly string[], options?: Parameters<DockerCli["run"]>[1]): Promise<DockerResult> {
+      if (args[0] === "exec" && (args.at(-1) ?? "").includes("bb-box-ready")) {
+        return { exitCode: 3, stdout: "", stdoutTruncated: false, stderr: "", timedOut: false };
+      }
+      return super.run(args, options);
+    }
+    override async inspect(refs: readonly string[], signal?: AbortSignal) {
+      if (refs.some((ref) => ref.includes("bxready0000005"))) {
+        throw new DockerError("docker container inspect failed: Cannot connect to the Docker daemon", true);
+      }
+      return super.inspect(refs, signal);
+    }
+  }
+  const inspectBackend = new DockerBackend(dockerConfig(), testContext(), {
+    cliReachingAHostAnotherBackendMade: new UnreachableInspectCli(null, fake.binary),
+    readyTimeoutMs: 2_000,
+  });
+  await assert.rejects(
+    inspectBackend.acquire(identity(5), null, QUIET_HOOKS, AbortSignal.timeout(30_000)),
+    (error: unknown) => error instanceof DockerError && error.unreachable && isBackendUnreachable(error),
+  );
+
+  for (const [idx, status] of (["paused", "created", "restarting", "removing"] as const).entries()) {
+    class NonExitedCli extends DockerCli {
+      override async run(args: readonly string[], options?: Parameters<DockerCli["run"]>[1]): Promise<DockerResult> {
+        if (args[0] === "exec" && (args.at(-1) ?? "").includes("bb-box-ready")) {
+          return { exitCode: 1, stdout: "", stdoutTruncated: false, stderr: "container not ready", timedOut: false };
+        }
+        return super.run(args, options);
+      }
+      override async inspect(refs: readonly string[], signal?: AbortSignal) {
+        const found = await super.inspect(refs, signal);
+        return found.map((c) => ({ ...c, status, exitCode: 1 }));
+      }
+    }
+    const statusBackend = new DockerBackend(dockerConfig(), testContext(), {
+      cliReachingAHostAnotherBackendMade: new NonExitedCli(null, fake.binary),
+      readyTimeoutMs: 2_000,
+    });
+    await assert.rejects(
+      statusBackend.acquire(identity(10 + idx), null, QUIET_HOOKS, AbortSignal.timeout(30_000)),
+      (error: unknown) => error instanceof Error && !(error instanceof GuestStartExitedError),
+      `${status} must not throw GuestStartExitedError`,
+    );
+  }
+
+  class DeadCli extends DockerCli {
+    override async run(args: readonly string[], options?: Parameters<DockerCli["run"]>[1]): Promise<DockerResult> {
+      if (args[0] === "exec" && (args.at(-1) ?? "").includes("bb-box-ready")) {
+        return { exitCode: 1, stdout: "", stdoutTruncated: false, stderr: "container is dead", timedOut: false };
+      }
+      return super.run(args, options);
+    }
+    override async inspect(refs: readonly string[], signal?: AbortSignal) {
+      const found = await super.inspect(refs, signal);
+      return found.map((c) => ({ ...c, status: "dead", exitCode: 2 }));
+    }
+  }
+  const deadBackend = new DockerBackend(dockerConfig(), testContext(), {
+    cliReachingAHostAnotherBackendMade: new DeadCli(null, fake.binary),
+    readyTimeoutMs: 2_000,
+  });
+  await assert.rejects(
+    deadBackend.acquire(identity(20), null, QUIET_HOOKS, AbortSignal.timeout(30_000)),
+    (error: unknown) => error instanceof GuestStartExitedError && error.exitCode === 2,
   );
 });

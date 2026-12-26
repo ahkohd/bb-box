@@ -53,9 +53,15 @@ function detailOf(text: string, matches: RegExp): string {
 }
 
 const SERVER_REQUEST_PREFIX = `${PRODUCT}'s own request to BB's server failed`;
-const SERVER_REQUEST_SENTENCE = new RegExp(`^${SERVER_REQUEST_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(([^\\n]+)\\)\\.?$`);
 const LEGACY_FETCH_FAILED = /^Enrolling [^\n]+ failed: fetch failed\.?$/;
 const MAX_CAUSE_DEPTH = 8;
+
+export class StatusRequestTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StatusRequestTimeoutError";
+  }
+}
 const SERVER_NETWORK_CODES = new Set([
   "ECONNRESET",
   "ECONNREFUSED",
@@ -145,7 +151,7 @@ function isFetchFailedNode(node: ErrorNode): boolean {
 }
 
 function isServerTimeoutNode(node: ErrorNode): boolean {
-  return node.name === "BbRequestTimeoutError" || node.name === "TimeoutError";
+  return node.name === "BbRequestTimeoutError" || node.name === "StatusRequestTimeoutError";
 }
 
 function isServerNetworkCodeNode(node: ErrorNode): boolean {
@@ -186,10 +192,41 @@ export function serverRequestSentence(error: unknown): string | null {
   return `${SERVER_REQUEST_PREFIX} (${cause.slice(0, MOST_DETAIL_CHARACTERS)}).`;
 }
 
+function extractServerSentence(text: string): string | null {
+  const marker = `${SERVER_REQUEST_PREFIX} (`;
+  const start = text.indexOf(marker);
+  if (start < 0) return null;
+  const open = start + SERVER_REQUEST_PREFIX.length + 1;
+  const lineEnd = text.indexOf("\n", open);
+  const limit = lineEnd >= 0 ? lineEnd : text.length;
+  let depth = 0;
+  let close = -1;
+  for (let i = open; i < limit; i++) {
+    const ch = text[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) {
+        close = i;
+        break;
+      }
+    }
+  }
+  if (close < 0) {
+    const sentenceEnd = text.indexOf(").", open);
+    if (sentenceEnd >= 0 && sentenceEnd < limit) close = sentenceEnd;
+    else if (limit > open + 1 && text[limit - 1] === ")") close = limit - 1;
+    else if (limit > open + 2 && text[limit - 2] === ")" && text[limit - 1] === ".") close = limit - 2;
+  }
+  if (close <= open + 1) return null;
+  const detail = text.slice(open + 1, close);
+  return `${SERVER_REQUEST_PREFIX} (${detail}).`;
+}
+
 export function joinProblem(text: string): FoundProblem | null {
+  const server = extractServerSentence(text);
+  if (server) return { problem: "server", sentence: server };
   const trimmed = text.trim();
-  const server = trimmed.match(SERVER_REQUEST_SENTENCE);
-  if (server) return { problem: "server", sentence: `${SERVER_REQUEST_PREFIX} (${server[1]}).` };
   if (LEGACY_FETCH_FAILED.test(trimmed)) return { problem: "server", sentence: `${SERVER_REQUEST_PREFIX} (fetch failed).` };
   const shape = PROBLEMS.find((each) => each.matches.test(text));
   if (!shape) return null;
@@ -224,11 +261,15 @@ function cannotReach(box: BoxRecord): boolean {
   return !!box.joinTries?.problem && reachesBb(box.joinTries.problem) && (box.enrol.state === "failed" || box.enrol.state === "enrolling");
 }
 
+function failedWithoutServerProblem(box: BoxRecord): boolean {
+  return box.enrol.state === "failed" && !box.joinTries && joinProblem(box.enrol.error ?? "")?.problem !== "server";
+}
+
 export function backendVerdict(box: BoxRecord, all: readonly BoxRecord[]): BackendVerdict {
   const peers = all.filter((other) => other.id !== box.id && other.backend === box.backend && other.state === "ready" && other.role !== "machine");
   if (peers.some((peer) => peer.enrol.state === "enrolled")) return "others joined";
   if (peers.some(firstTry)) return "unknown";
-  return peers.every((peer) => cannotReach(peer) || peer.enrol.state === "off" || (peer.enrol.state === "failed" && !peer.joinTries)) ? "none can reach" : "unknown";
+  return peers.every((peer) => cannotReach(peer) || peer.enrol.state === "off" || failedWithoutServerProblem(peer)) ? "none can reach" : "unknown";
 }
 
 export interface NextTry {

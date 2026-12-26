@@ -46,7 +46,7 @@ import { daemonStarting, endThreadProcesses, hideBbConsoles, runWindowsCommand, 
 import { abortable } from "../core/abortable.ts";
 import { LINUX_LEAST_MEMORY_GIB, formatMiB } from "../core/sizes.ts";
 import { readIdentityResets, resetThatRemoved, type IdentityReset } from "../core/identity.ts";
-import { JOIN_TRIES, backendVerdict, dueToJoin, errorCauseChain, failedBeforeTries, gaveUpWords, joinProblem, nextTry, plainJoinFailure, reachesBb, serverRequestSentence, tryWords, waitWords, waitingToJoin } from "../core/join-tries.ts";
+import { JOIN_TRIES, StatusRequestTimeoutError, backendVerdict, dueToJoin, errorCauseChain, failedBeforeTries, gaveUpWords, joinProblem, nextTry, plainJoinFailure, reachesBb, serverRequestSentence, tryWords, waitWords, waitingToJoin } from "../core/join-tries.ts";
 import { needsSignIn } from "./setup-offer.ts";
 import { PRODUCT } from "../brand.ts";
 
@@ -326,6 +326,7 @@ export interface EnrolmentDeps {
   readonly statusTimeoutMs?: number;
   readonly joinWaitsMs?: readonly number[];
   readonly joinAlarm?: JoinAlarm;
+  readonly retrySleep?: (ms: number) => Promise<void>;
   readonly now?: () => number;
 }
 
@@ -559,6 +560,7 @@ export class Enrolment {
   readonly #trying = new Set<string>();
   readonly #nextTries = new Map<string, () => void>();
   readonly #joinAlarm: JoinAlarm;
+  readonly #retrySleep: (ms: number) => Promise<void>;
   readonly #joinWaitsMs: readonly number[] | undefined;
   readonly #now: () => number;
   readonly #identityTurns = new Map<string, Promise<unknown>>();
@@ -581,6 +583,7 @@ export class Enrolment {
     this.#removalReadMs = deps.removalReadMs ?? 10_000;
     this.#statusTimeoutMs = deps.statusTimeoutMs ?? STATUS_TIMEOUT_MS;
     this.#joinWaitsMs = deps.joinWaitsMs;
+    this.#retrySleep = deps.retrySleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.#now = deps.now ?? (() => Date.now());
     this.#joinAlarm = deps.joinAlarm ?? {
       set: (at, ring) => {
@@ -941,7 +944,7 @@ export class Enrolment {
   async #statusGet(hostId: string): Promise<HostState> {
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      controller.abort(new DOMException(`Status request to BB's server timed out after ${Math.max(1, Math.round(this.#statusTimeoutMs / 1000))} s`, "TimeoutError"));
+      controller.abort(new StatusRequestTimeoutError(`Status request to BB's server timed out after ${Math.max(1, Math.round(this.#statusTimeoutMs / 1000))} s`));
     }, this.#statusTimeoutMs);
     timer.unref?.();
     const signal = this.#untilStopping(controller.signal);
@@ -960,6 +963,7 @@ export class Enrolment {
   async #create(box: BoxRecord): Promise<HostState | null> {
     const isWindows = box.capabilities.os === "windows";
     const deadline = this.#now() + this.#timeoutMs;
+    this.#createdHosts.delete(box.id);
     if (!isWindows) await this.#deps.kv.set(`${AMBIGUOUS_CREATE_PREFIX}${box.id}`, { boxId: box.id, at: this.#now() } satisfies AmbiguousCreate);
     for (let attempt = 1; ; attempt++) {
       try {
@@ -997,7 +1001,7 @@ export class Enrolment {
             : `BB does not know ${PRODUCT}'s machine provider yet, as while the plugin restarts`;
         this.#deps.log?.(`Enrolling box ${box.name}: ${why}. Asking again in ${this.#providerRetryMs / 1000} s, ${tries - attempt} more times at most.`);
       }
-      await Promise.race([new Promise((resolve) => setTimeout(resolve, this.#providerRetryMs)), this.#stopped]);
+      await Promise.race([this.#retrySleep(this.#providerRetryMs), this.#stopped]);
       this.#stopping.signal.throwIfAborted();
       const current = await this.#deps.boxes.find(box.id);
       if (!current || current.state === "releasing") {
@@ -1014,10 +1018,11 @@ export class Enrolment {
    */
   async #follow(box: BoxRecord, phases: Phases, access: Promise<void>): Promise<"start over" | void> {
     const hostId = box.enrol.hostId!;
-    const deadline = this.#now() + this.#timeoutMs;
+    let deadline = this.#now() + this.#timeoutMs;
     /** When the waits for the box's access ended. */
     let waitsEnded: number | undefined;
     let loggedSilence = false;
+    let loggedPastDeadline = false;
     let silenceEnded: number | undefined;
     for (;;) {
       this.#stopping.signal.throwIfAborted();
@@ -1029,7 +1034,9 @@ export class Enrolment {
         host = await this.#statusGet(hostId);
         if (loggedSilence) {
           loggedSilence = false;
+          loggedPastDeadline = false;
           silenceEnded = this.#now();
+          deadline = Math.max(deadline, silenceEnded + this.#variablesWaitMs);
         }
       } catch (error) {
         this.#stopping.signal.throwIfAborted();
@@ -1039,9 +1046,11 @@ export class Enrolment {
           loggedSilence = true;
           this.#deps.log?.(`Enrolling box ${current.name}: ${error.serverSentence} Cause: ${error.causeChain}. Keeping machine ${hostId} and polling on.`);
         }
-        if (this.#now() > deadline) {
-          await this.#deps.boxes.update(box, () => ({ enrol: { state: "failed", hostId, error: error.serverSentence } }));
-          return;
+        if (!loggedPastDeadline && this.#now() > deadline) {
+          loggedPastDeadline = true;
+          this.#deps.log?.(
+            `Enrolling box ${current.name}: BB still does not answer after ${Math.round(this.#timeoutMs / 60_000)} minutes (${error.serverSentence}). Keeping machine ${hostId} and asking on.`,
+          );
         }
         await Promise.race([phases.sleep(this.#pollMs), this.#stopped]);
         continue;
@@ -1818,12 +1827,9 @@ export class Enrolment {
           if (!(error instanceof BbServerRequestError)) throw error;
           this.#deps.log?.(`Adding box ${box.name} to BB again: ${error.serverSentence} Cause: ${error.causeChain}.`);
           this.#deps.logError("try again to add a box to BB", error);
-          const marked = await this.#deps.boxes.update(box, (current) =>
-            current.state !== "ready" || current.enrol.state === "enrolled"
-              ? {}
-              : { enrol: { state: "failed", hostId: current.enrol.hostId ?? current.joinTries?.machine ?? known, error: error.serverSentence } },
-          );
-          if (marked?.enrol.state === "failed") await this.#afterTry(boxId);
+          const at = this.#now() + RETIRE_AGAIN_MS;
+          await this.#deps.boxes.update(box, (current) => (current.joinTries ? { joinTries: { ...current.joinTries, next: at } } : {}));
+          this.#tryAt(boxId, at);
           return;
         }
         if (found !== "gone") {
