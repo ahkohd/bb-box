@@ -1897,7 +1897,7 @@ export class DockerBackend implements Backend {
         : `Box ${box.name}'s home is gone: neither its container nor its home volume ${homeName} is on ${this.#host}.`;
       throw new RebuildRefusal(
         "volume_not_remounted",
-        `${fact} ${PRODUCT} made nothing. If you have a backup of that home, restore it into a volume named ${homeName}, labelled as docs/guide/home-volume.md says, then rebuild. If not, remove this machine and add a new one with bb box machines add ${box.kind}.`,
+        `${fact} ${PRODUCT} made nothing. Remove this machine. If you have a backup of that home, restore it into a volume named ${homeName}, labelled as docs/guide/home-volume.md says, and add a new machine with bb box machines add ${box.kind} --home ${homeBoxId}. If not, add one with bb box machines add ${box.kind}.`,
         fact,
         true,
       );

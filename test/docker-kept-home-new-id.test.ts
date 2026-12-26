@@ -2281,8 +2281,7 @@ for (const [words, setting] of [["on", ON], ["off", OFF]] as const) {
       const refused = (await rejection(boxes.rebuild(OPERATOR, machine.id, BY_COMMAND))) as BoxError;
       assert.equal(refused.code, "volume_not_remounted", attempt);
       assert.match(refused.message, new RegExp(`home is gone: neither its container nor its home volume ${home} is on `));
-      assert.match(refused.message, /If you have a backup of that home, restore it/);
-      assert.match(refused.message, /remove this machine and add a new one with bb box machines add linux/);
+      assert.match(refused.message, new RegExp(`Remove this machine\\. If you have a backup of that home, restore it into a volume named ${home}, .* bb box machines add linux --home bxhomegone${words}\\. If not, add one with bb box machines add linux\\.`));
     }
 
     assert.deepEqual(readVolumes(fake), volumesBefore);
@@ -2331,4 +2330,17 @@ test("a recovered machine whose home was gone rebuilds once the home is restored
   assert.equal(rebuilt.home, true);
   assert.equal(readFileSync(join(fake.home(ref), "notes.txt"), "utf8"), "restored\n");
   assert.equal((await shown()).view.homeVolume, home);
+});
+
+test("after a rebuild is refused because the home is gone, removing the machine, restoring the home and adding a machine with --home gives the restored home", async () => {
+  const { fake, home, boxes, machine, ref } = await stoppedRecoveredMachine("bxhomeadvice", OFF);
+  execFileSync(fake.binary, ["container", "rm", "--force", ref]);
+  execFileSync(fake.binary, ["volume", "rm", home]);
+  await rejection(boxes.rebuild(OPERATOR, machine.id, BY_COMMAND));
+  assert.equal(await boxes.release(OPERATOR, machine.id, "removed", BY_COMMAND), null);
+  seedHomeVolume(fake, "bxhomeadvice", { "notes.txt": "restored\n" });
+  const added = await addMachine(boxes, { home: "bxhomeadvice", name: "restored" });
+  assert.equal(added.state, "ready", added.error ?? "");
+  assert.equal(added.guest?.homeVolume, home);
+  assert.equal(readFileSync(join(fake.home(added.guest!.ref), "notes.txt"), "utf8"), "restored\n");
 });
