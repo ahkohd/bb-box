@@ -1934,3 +1934,34 @@ test("R3-F1c: home-seen guard alone preserves original Docker data when home-vol
   await boxes.sweep();
   assert.ok(dockerVol in readVolumes(fake), "home-seen guard must keep original Docker data even after home volume is gone");
 });
+
+test("orphan maintenance: home-volume on early return alone preserves unmounted Docker data when no home volume, home-box label or home-seen note exists", async () => {
+  const fake = fakeDockerHost();
+  const dockerVol = boxVolumeName(containerName("bxonlyon1"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxonlyon1"), "test")]);
+  const backend = new DockerBackend(dockerConfig(ON), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+
+  await backend.maintain(signal());
+  assert.ok(dockerVol in readVolumes(fake), "home-volume on early return must keep unmounted Docker data");
+});
+
+test("orphan maintenance: bbbox.home-box label alone preserves unmounted Docker data linked to another box ID's kept home", async () => {
+  const fake = fakeDockerHost();
+  const dockerVol = boxVolumeName(containerName("bxnewrec1"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxnewrec1"), "test", "bxorig1")]);
+  const backend = new DockerBackend(dockerConfig(OFF), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+
+  await backend.maintain(signal());
+  assert.ok(dockerVol in readVolumes(fake), "bbbox.home-box label must keep unmounted Docker data");
+});
+
+test("orphan maintenance: existing <base>-home volume name alone preserves unmounted Docker data on fresh backend storage with home-volume off", async () => {
+  const fake = fakeDockerHost();
+  const dockerVol = boxVolumeName(containerName("bxonlyname1"));
+  execFileSync(fake.binary, [...dockerVolumeCreateArgs(dockerVol, containerName("bxonlyname1"), "test")]);
+  execFileSync(fake.binary, ["volume", "create", homeVolumeName("bxonlyname1")]);
+  const backend = new DockerBackend(dockerConfig(OFF), testContext(new MemoryStorage(), "test", { id: "docker" }), { binary: fake.binary, readyTimeoutMs: 2_000 });
+
+  await backend.maintain(signal());
+  assert.ok(dockerVol in readVolumes(fake), "existing <base>-home volume name must keep unmounted Docker data");
+});
