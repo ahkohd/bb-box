@@ -27,13 +27,18 @@ import { MemoryStorage, tempDir } from "./helpers.ts";
 
 const THREAD = "thr_join_server";
 
-function fetchFailed(causeCode: string, causeMessage: string): TypeError {
-  const cause = Object.assign(new Error(causeMessage), { code: causeCode });
+function resetRstLikeBbSdk(): TypeError {
+  const cause = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", errno: -104, syscall: "read" });
+  return new TypeError("fetch failed", { cause });
+}
+
+function resetFinLikeBbSdk(): TypeError {
+  const cause = Object.assign(new Error("other side closed"), { name: "SocketError", code: "UND_ERR_SOCKET" });
   return new TypeError("fetch failed", { cause });
 }
 
 function refusedLikeBbSdk(): Error {
-  const leaf = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:39200"), { code: "ECONNREFUSED" });
+  const leaf = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:39200"), { code: "ECONNREFUSED", errno: -111, syscall: "connect", address: "127.0.0.1", port: 39200 });
   const inner = new TypeError("fetch failed", { cause: leaf });
   return new Error("Cannot connect to BB server. Ensure it is running and BB_SERVER_URL is correct.", { cause: inner });
 }
@@ -42,6 +47,12 @@ function bbRequestTimeout(): Error {
   const error = new Error("BB request timed out after 75 seconds.");
   error.name = "BbRequestTimeoutError";
   return error;
+}
+
+function bbHttpError(status: number, code: string, message: string, cause?: unknown): Error {
+  const error = new Error(message, cause !== undefined ? { cause } : undefined);
+  error.name = "BbHttpError";
+  return Object.assign(error, { status, code });
 }
 
 class FakeAlarm implements JoinAlarm {
@@ -59,6 +70,7 @@ class FakeAlarm implements JoinAlarm {
 
 function makeHarness(options: {
   readonly hosts: HostApi;
+  readonly bootstrap?: (request: { key: string; signal: AbortSignal }) => Promise<{ hostId: string }>;
   readonly now?: () => number;
   readonly timeoutMs?: number;
   readonly pollMs?: number;
@@ -110,7 +122,7 @@ function makeHarness(options: {
     boxes,
     kv,
     hosts: () => options.hosts,
-    bootstrap: async ({ key }) => ({ hostId: `host-${key}` }),
+    bootstrap: options.bootstrap ?? (async ({ key }) => ({ hostId: `host-${key}` })),
     logError: (operation, error) => errors.push({ operation, error }),
     log: (message) => logs.push(message),
     timeoutMs: options.timeoutMs ?? 5 * 60_000,
@@ -135,25 +147,36 @@ async function waitFor<T>(fn: () => Promise<T | null | false>, label: string): P
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-test("server request errors are recognised from the error object and never blamed on the box", () => {
-  const reset = fetchFailed("ECONNRESET", "read ECONNRESET");
+test("all five BB server error shapes are recognised as server, while BbHttpError, stopping aborts and box errors are not", () => {
+  const resetRst = resetRstLikeBbSdk();
+  const resetFin = resetFinLikeBbSdk();
   const refused = refusedLikeBbSdk();
-  const socketClosed = fetchFailed("UND_ERR_SOCKET", "other side closed");
   const stalled = bbRequestTimeout();
-  const ownTimeout = new DOMException("Status request to BB's server timed out after 30 s", "TimeoutError");
+  const ownTimeout = new DOMException("The operation was aborted due to timeout", "TimeoutError");
 
-  assert.equal(serverRequestSentence(reset), "BB Box's own request to BB's server failed (ECONNRESET: read ECONNRESET).");
+  assert.equal(serverRequestSentence(resetRst), "BB Box's own request to BB's server failed (ECONNRESET: read ECONNRESET).");
+  assert.equal(serverRequestSentence(resetFin), "BB Box's own request to BB's server failed (UND_ERR_SOCKET: other side closed).");
   assert.equal(
     serverRequestSentence(refused),
     "BB Box's own request to BB's server failed (ECONNREFUSED: connect ECONNREFUSED 127.0.0.1:39200).",
   );
-  assert.equal(serverRequestSentence(socketClosed), "BB Box's own request to BB's server failed (UND_ERR_SOCKET: other side closed).");
   assert.equal(serverRequestSentence(stalled), "BB Box's own request to BB's server failed (BB request timed out after 75 seconds).");
-  assert.equal(serverRequestSentence(ownTimeout), "BB Box's own request to BB's server failed (Status request to BB's server timed out after 30 s).");
+  assert.equal(serverRequestSentence(ownTimeout), "BB Box's own request to BB's server failed (The operation was aborted due to timeout).");
 
   assert.equal(joinProblem(serverRequestSentence(refused)!)?.problem, "server");
-  assert.equal(joinProblem(serverRequestSentence(reset)!)?.problem, "server");
+  assert.equal(joinProblem(serverRequestSentence(resetRst)!)?.problem, "server");
+  assert.equal(joinProblem(serverRequestSentence(resetFin)!)?.problem, "server");
   assert.equal(joinProblem(serverRequestSentence(stalled)!)?.problem, "server");
+  assert.equal(joinProblem(serverRequestSentence(ownTimeout)!)?.problem, "server");
+
+  const http409 = bbHttpError(409, "machine_provider_rejected", "HTTP 409: Machine creation was cancelled");
+  const http500WithCause = bbHttpError(500, "internal_error", "HTTP 500: Internal error", resetRst);
+  const stoppingAbort = new DOMException("The operation was aborted.", "AbortError");
+  const stoppingError = new Error("BB Box stopped, as for a reload");
+  assert.equal(serverRequestCause(http409), null);
+  assert.equal(serverRequestCause(http500WithCause), null);
+  assert.equal(serverRequestCause(stoppingAbort), null);
+  assert.equal(serverRequestCause(stoppingError), null);
 
   const boxCommandRefused = new Error("Machine bootstrap command failed:\n\ncurl: (7) Failed to connect: Connection refused (ECONNREFUSED)");
   assert.equal(serverRequestCause(boxCommandRefused), null);
@@ -243,7 +266,8 @@ test("#create retries failed server requests with the same key for both bb-box a
       async experimental_create({ key }) {
         createCalls++;
         keys.push(key);
-        if (createCalls <= 2) throw fetchFailed("ECONNRESET", "read ECONNRESET");
+        if (createCalls === 1) throw resetRstLikeBbSdk();
+        if (createCalls === 2) throw resetFinLikeBbSdk();
         return { id: `host-${key}`, status: "connected", lifecycle: { phase: "active", message: null } };
       },
       async get({ hostId }) {
@@ -322,9 +346,9 @@ test("#follow keeps hostId through failed status polls, logs once per failure ru
     },
     async get({ hostId }) {
       getCalls++;
-      if (getCalls <= 3) throw fetchFailed("ECONNRESET", "read ECONNRESET");
+      if (getCalls <= 3) throw resetRstLikeBbSdk();
       if (getCalls === 4) return { id: hostId, status: "disconnected", lifecycle: { phase: "creating", message: null } };
-      if (getCalls <= 6) throw fetchFailed("UND_ERR_SOCKET", "other side closed");
+      if (getCalls <= 6) throw resetFinLikeBbSdk();
       return { id: hostId, status: "connected", lifecycle: { phase: "active", message: null } };
     },
     async update() {},
@@ -445,9 +469,9 @@ test("decision 153 holds after a failed status poll: person removal releases, BB
       async get({ hostId }) {
         if (phase === "fail-status") {
           statusFailures++;
-          throw fetchFailed("ECONNRESET", "read ECONNRESET");
+          throw resetRstLikeBbSdk();
         }
-        if (mode === "unreadable") throw fetchFailed("ECONNREFUSED", "connect ECONNREFUSED");
+        if (mode === "unreadable") throw refusedLikeBbSdk();
         if (mode === "person") {
           return { id: hostId, status: "disconnected", lifecycle: { phase: "removing", message: null, teardown: { attempt: 1 } } };
         }
@@ -498,5 +522,117 @@ test("decision 153 holds after a failed status poll: person removal releases, BB
       assert.match(kept.enrol.error ?? "", /could not tell whether a person asked/);
       assert.equal(releaseCalled, false);
     }
+  }
+});
+
+test("#create stops asking again once #timeoutMs has passed when every create stalls for 75 s", async (t) => {
+  let now = 1_000_000;
+  const startedAt: number[] = [];
+  const hosts: HostApi = {
+    async experimental_create() {
+      startedAt.push(now - 1_000_000);
+      now += 75_000;
+      throw bbRequestTimeout();
+    },
+    async get({ hostId }) {
+      return { id: hostId, status: "disconnected", lifecycle: { phase: "creating", message: null } };
+    },
+    async update() {},
+    async delete() {},
+    async experimental_getEnrollmentCommand() {
+      return null;
+    },
+    async experimental_reconnect({ hostId }) {
+      return { command: "true", hostId, expiresAt: now + 60_000 };
+    },
+  };
+  const { boxes, enrolment } = makeHarness({
+    hosts,
+    now: () => {
+      return now;
+    },
+    timeoutMs: 300_000,
+    providerRetryMs: 6_000,
+  });
+  const realSetTimeout = globalThis.setTimeout;
+  const origSetTimeout = globalThis.setTimeout;
+  t.after(() => {
+    globalThis.setTimeout = origSetTimeout;
+    enrolment.dispose();
+    boxes.dispose();
+  });
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+    if (ms === 6_000) {
+      now += 6_000;
+      return realSetTimeout(fn, 0, ...rest);
+    }
+    return realSetTimeout(fn, ms, ...rest);
+  }) as typeof setTimeout;
+
+  const box = await boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" });
+  await boxes.idle();
+  const planned = await waitFor(async () => {
+    const current = await boxes.find(box.id);
+    return current?.joinTries?.failed === 1 ? current : null;
+  }, "stalled create to stop at timeoutMs");
+  assert.deepEqual(startedAt, [0, 81_000, 162_000, 243_000]);
+  assert.equal(now - 1_000_000, 318_000);
+  assert.equal(planned.joinTries?.problem, "server");
+  assert.match(planned.joinTries?.words ?? "", /BB request timed out after 75 seconds/);
+});
+
+test("bootstrap errors are never classified as server even when they carry fetch failed or TimeoutError", async (t) => {
+  for (const bootError of [
+    new Error("fetch failed"),
+    resetRstLikeBbSdk(),
+    new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+  ]) {
+    const hosts: HostApi = {
+      async experimental_create({ key }) {
+        return { id: `host-${key}`, status: "disconnected", lifecycle: { phase: "active", message: null } };
+      },
+      async get({ hostId }) {
+        return { id: hostId, status: "disconnected", lifecycle: { phase: "active", message: null } };
+      },
+      async update() {},
+      async delete() {},
+      async experimental_getEnrollmentCommand() {
+        return null;
+      },
+      async experimental_reconnect({ hostId }) {
+        return { command: "true", hostId, expiresAt: Date.now() + 60_000 };
+      },
+    };
+    const { boxes, enrolment } = makeHarness({
+      hosts,
+      bootstrap: async () => {
+        throw bootError;
+      },
+    });
+    t.after(() => {
+      enrolment.dispose();
+      boxes.dispose();
+    });
+
+    const box = await boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux" });
+    await boxes.idle();
+    const failed = await waitFor(async () => {
+      const current = await boxes.find(box.id);
+      return current?.enrol.state === "failed" ? current : null;
+    }, `bootstrap error ${bootError.message}`);
+    assert.notEqual(failed.joinTries?.problem, "server");
+    assert.notEqual(joinProblem(failed.enrol.error ?? "")?.problem, "server");
+    assert.doesNotMatch(failed.enrol.error ?? "", /BB Box's own request to BB's server failed/);
+
+    const providerResult = await enrolment.provider().create({
+      inputs: { boxId: box.id },
+      key: box.id,
+      checkpoint: async () => {},
+      report: { step: () => {}, log: () => {} },
+      signal: AbortSignal.timeout(5_000),
+    } as never);
+    assert.equal(providerResult.status, "failed");
+    assert.notEqual(joinProblem(providerResult.message ?? "")?.problem, "server");
+    assert.doesNotMatch(providerResult.message ?? "", /BB Box's own request to BB's server failed/);
   }
 });

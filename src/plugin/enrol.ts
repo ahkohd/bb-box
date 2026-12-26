@@ -503,6 +503,30 @@ function isNotFound(error: unknown): boolean {
   return status === 404 || code === "not_found" || /not found/i.test(error instanceof Error ? error.message : "");
 }
 
+class BbServerRequestError extends Error {
+  readonly serverSentence: string;
+  readonly causeChain: string;
+  constructor(error: unknown, sentence: string) {
+    super(sentence, { cause: error });
+    this.name = "BbServerRequestError";
+    this.serverSentence = sentence;
+    this.causeChain = errorCauseChain(error);
+  }
+}
+
+function asServerRequestError(error: unknown): BbServerRequestError | null {
+  if (error instanceof BbServerRequestError) return error;
+  const sentence = serverRequestSentence(error);
+  return sentence ? new BbServerRequestError(error, sentence) : null;
+}
+
+function nonServerEnrolDescription(error: unknown, action: string): string {
+  const described = describeError(error, action);
+  return /^Enrolling [^\n]+ failed: fetch failed\.?$/.test(described.trim())
+    ? `${action} failed in bootstrap: fetch failed`
+    : described;
+}
+
 export class Enrolment {
   readonly #deps: EnrolmentDeps;
   readonly #timeoutMs: number;
@@ -627,7 +651,7 @@ export class Enrolment {
         } catch (error) {
           signal.throwIfAborted();
           if (this.#isStopping(error)) return { status: "failed", message: `${PRODUCT} stopped while it installed BB in box ${box.name}; its next run installs it again.` };
-          const described = describeError(error, `Enrolling box ${box.name}`);
+          const described = nonServerEnrolDescription(error, `Enrolling box ${box.name}`);
           const failure = await this.#enrolFailure(described);
           if (failure.error !== described) this.#deps.log?.(described);
           // Kept on the box, so its row says why: BB removes the machine next, and that removal must not leave the box looking fine.
@@ -737,7 +761,16 @@ export class Enrolment {
    */
   async #enrolWindows(box: BoxRecord, hostId: string, phases: Phases): Promise<void> {
     await this.#rename(box, hostId);
-    const enrolment = await this.#deps.hosts().experimental_getEnrollmentCommand({ hostId });
+    let enrolment: { command: string; windowsCommand?: string; expiresAt: number } | null;
+    try {
+      enrolment = await this.#deps.hosts().experimental_getEnrollmentCommand({ hostId });
+    } catch (error) {
+      if (!this.#isStopping(error)) {
+        const serverError = asServerRequestError(error);
+        if (serverError) throw serverError;
+      }
+      throw error;
+    }
     if (!enrolment?.windowsCommand) throw new Error(`BB gave no Windows enrolment command for box ${box.name}'s machine ${hostId}.`);
     const transport = await this.#transport(box);
     phases.mark("install");
@@ -862,12 +895,12 @@ export class Enrolment {
       }
     } catch (error) {
       if (this.#isStopping(error)) return false;
-      const serverFailure = serverRequestSentence(error);
-      if (serverFailure) this.#deps.log?.(`Enrolling box ${box.name}: ${serverFailure} Cause: ${errorCauseChain(error)}.`);
+      const serverError = error instanceof BbServerRequestError ? error : null;
+      if (serverError) this.#deps.log?.(`Enrolling box ${box.name}: ${serverError.serverSentence} Cause: ${serverError.causeChain}.`);
       this.#deps.logError("enrol", error);
       const manual = box.capabilities.os === "windows" ? (await this.#deps.boxes.find(box.id))?.enrol.hostId : null;
       if (manual) await this.#remove(manual).catch((removal) => this.#deps.logError("enrol", removal));
-      const failure = serverFailure ? { error: serverFailure } : await this.#enrolFailure(describeError(error, "Enrolling the box"));
+      const failure = serverError ? { error: serverError.serverSentence } : await this.#enrolFailure(nonServerEnrolDescription(error, "Enrolling the box"));
       await this.#deps.boxes
         .update(box, (current) => ({
           enrol:
@@ -904,6 +937,7 @@ export class Enrolment {
 
   async #create(box: BoxRecord): Promise<HostState | null> {
     const isWindows = box.capabilities.os === "windows";
+    const deadline = this.#now() + this.#timeoutMs;
     for (let attempt = 1; ; attempt++) {
       try {
         const host = isWindows
@@ -912,16 +946,18 @@ export class Enrolment {
         if (isWindows) await this.#deps.kv.set(`${MANUAL_PREFIX}${host.id}`, { boxId: box.id, at: this.#now() } satisfies ManualMachine);
         return host;
       } catch (error) {
+        if (this.#isStopping(error)) throw error;
         const removing = isStillRemoving(error);
         const unknownProvider = !isWindows && isUnknownProvider(error);
-        const serverFailure = serverRequestSentence(error);
+        const serverError = asServerRequestError(error);
         const tries = removing ? LEFTOVER_REMOVAL_TRIES : PROVIDER_TRIES;
-        if (serverFailure) this.#deps.log?.(`Enrolling box ${box.name}: ${serverFailure} Cause: ${errorCauseChain(error)}.`);
-        if ((!unknownProvider && !removing && !serverFailure) || attempt >= tries) throw error;
+        if (serverError) this.#deps.log?.(`Enrolling box ${box.name}: ${serverError.serverSentence} Cause: ${serverError.causeChain}.`);
+        const serverTimedOut = serverError !== null && this.#now() + this.#providerRetryMs >= deadline;
+        if ((!unknownProvider && !removing && !serverError) || attempt >= tries || serverTimedOut) throw serverError ?? error;
         const why = removing
           ? "BB is still removing the machine of a join that was cut short"
-          : serverFailure
-            ? serverFailure.replace(/\.$/, "")
+          : serverError
+            ? serverError.serverSentence.replace(/\.$/, "")
             : `BB does not know ${PRODUCT}'s machine provider yet, as while the plugin restarts`;
         this.#deps.log?.(`Enrolling box ${box.name}: ${why}. Asking again in ${this.#providerRetryMs / 1000} s, ${tries - attempt} more times at most.`);
       }

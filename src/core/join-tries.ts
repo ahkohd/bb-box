@@ -127,8 +127,16 @@ function isServerNetworkCodeNode(node: ErrorNode): boolean {
   return node.code !== null && SERVER_NETWORK_CODES.has(node.code);
 }
 
+function isHttpResponseError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const record = error as { readonly name?: unknown; readonly status?: unknown };
+  return record.name === "BbHttpError" || typeof record.status === "number";
+}
+
 export function serverRequestCause(error: unknown): string | null {
+  if (isHttpResponseError(error)) return null;
   const nodes = errorChain(error);
+  if (nodes.some((node) => isHttpResponseError(node.error))) return null;
   if (!nodes.some((node) => isFetchFailedNode(node) || isServerNetworkCodeNode(node) || isServerTimeoutNode(node))) return null;
   const coded = [...nodes].reverse().find(isServerNetworkCodeNode);
   if (coded) return formatErrorNode(coded);
