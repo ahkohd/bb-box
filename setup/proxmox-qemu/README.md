@@ -226,8 +226,12 @@ Build their template with:
 
 It needs no ISO: it downloads Ubuntu 24.04's cloud image, pinned by its
 SHA-256, and sets it up with the Proxmox LXC Linux template's guest scripts.
-It needs about 16 GiB on the box storage. At the end it checks a clone of
-the new template: its address, its disk grown, the box user's tools, and a
+It needs about 16 GiB on the box storage. `linux/customize-vm.sh` writes
+`/etc/default/grub.d/60-bb-box.cfg` to pass `no-kvmapf` on the guest kernel
+command line and runs `update-grub`, so KVM asynchronous page faults stay off
+across kernel updates and refreshes for `linux`, `linux-desktop` and `android`
+templates. At the end it checks a clone of the new template: its address, its
+disk grown, `no-kvmapf` in `/proc/cmdline`, the box user's tools, and a
 hibernate and resume. `--replace` and `--keep` work as for Windows.
 
 Then add the template's VMID to `linux-templates` in Proxmox QEMU's setup.
@@ -332,6 +336,73 @@ match, which the desktop template installs.
 
 bb-box refreshes each Android template monthly, in a box cloned from it, as
 the [Android template guide](../android/README.md#update) says.
+
+#### Rolling out a Linux VM template change on a live host
+
+Changing `build-linux.sh` changes the prepare digest bb-box records in every
+Proxmox QEMU Linux VM template (`linux`, `linux-desktop-cpu` and `android`),
+so bb-box marks those templates due automatically
+([085](../../docs/decisions/085-an-image-is-due-when-its-guest-folder-or-build-files-change.md)).
+Get the change onto a live Proxmox host in either of two ways:
+
+1. **Refresh in place through bb-box (recommended):** let the nightly
+   `bb box images refresh` run, or trigger each configured template immediately
+   from BB's host:
+
+   ```sh
+   bb box images build proxmox-qemu/9106
+   bb box images build proxmox-qemu/9107
+   bb box images build proxmox-qemu/9108
+   ```
+
+   Each refresh clones the current template, runs the guest scripts and
+   `linux/customize-vm.sh` (writing `/etc/default/grub.d/60-bb-box.cfg` and
+   running `update-grub`), checks a trial box, replaces the template under the
+   same VMID, and keeps the previous template as a rollback until the next
+   refresh succeeds.
+
+2. **Rebuild from scratch on the Proxmox host as root:** pull the updated
+   repository on the Proxmox host and run `--replace` for each Linux VM
+   template you use (replacing the VMIDs with yours):
+
+   ```sh
+   cd setup/proxmox-qemu
+   ./build.sh linux 9106 --replace
+   ./build.sh linux-desktop 9107 --replace
+   ./build.sh android 9108 --replace
+   ```
+
+   Release any linked clones of the template before running `--replace`.
+   On LVM-thin `build-linux.sh` checks for `:base-<vmid>-disk-` lines in VM
+   configs and refuses while any exist; on directory storage Proxmox itself
+   refuses `qm destroy` while clones still reference the base file.
+
+What else on the host needs attention after the template updates:
+
+- **Warm and spare VMs:** retired and rebuilt from the new template
+  automatically once the template's build ID tag changes.
+- **Project images:** Proxmox QEMU does not pre-bake project images; each new
+  box runs its project image script on top of the updated standard template.
+- **Snapshots taken earlier:** keep the old disk (and, for disk-and-memory
+  snapshots, the old booted kernel). Restoring an older snapshot does not add
+  `no-kvmapf`; apply the steps below inside the restored box if needed.
+- **Running boxes made earlier:** keep their existing disk and booted kernel.
+  To turn KVM asynchronous page faults off in a Linux VM box made earlier, run
+  this inside the box as the box user and restart it:
+
+  ```sh
+  sudo install -d -m 0755 /etc/default/grub.d
+  sudo tee /etc/default/grub.d/60-bb-box.cfg >/dev/null <<'EOF'
+  case " ${GRUB_CMDLINE_LINUX:-} " in
+    *" no-kvmapf "*) ;;
+    *) GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX:+$GRUB_CMDLINE_LINUX }no-kvmapf" ;;
+  esac
+  EOF
+  sudo update-grub
+  sudo reboot
+  ```
+
+  After it comes back, confirm with `grep -w no-kvmapf /proc/cmdline`.
 
 ## Remove
 
