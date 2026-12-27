@@ -371,15 +371,22 @@ keeps the ordinary stop. Nothing stops, restarts or releases a silent box by
 itself. A `ready` box's silence (`since`, `error`, `lastAnswered`,
 `confirmed`) is persisted on its record in sync with `ReachCheck`, survives
 a bb-box restart (checked again soon after restart, keeping unconfirmed
-silences unconfirmed), and clears on answer, stop or release; a newly
-discovered silence always schedules its confirming check 1 minute later
-(whether from a failed command or `checkNow`), then 5 minutes and 15 minutes.
-When a backend itself does not answer, `box_list` and `box_status` keep any
-box's known silence and state that the backend does not answer and since
-when. A command result that the transport itself ends at bb-box's local
-time limit (`timedOut: true`) does not count as answering and triggers an
-immediate reach check, whereas an in-box timeout (exit 124 or 137) is a real
-answer and still counts.
+silences unconfirmed), and clears on answer, stop or release; confirmation
+counts failed checks (`CONFIRM_FAILURES`, 2) rather than comparing elapsed
+times. A newly discovered silence on a ready box schedules checks at 1, 5
+and 15 minutes; a guest found running after a failed start or started
+outside bb-box starts unconfirmed (reading as starting until confirmed) and
+checks every minute for the first 5 minutes before backing off to 5 and 15
+minutes. Moving to `stopping` preserves `unanswered` or `startFailed` until
+the box settles, so an interrupted stop never promotes a silent guest to
+ready on power alone. One predicate (`Boxes.stopTurnsOff`) drives both
+destructive stops and every warning and confirmation dialog. When a backend
+itself does not answer, `box_list` and `box_status` keep any box's known
+silence and state that the backend does not answer and since when. A command
+result that the transport itself ends at bb-box's local time limit
+(`timedOut: true`) does not count as answering and triggers an immediate
+reach check, whereas an in-box timeout (exit 124 or 137) is a real answer
+and still counts.
 
 A ready or stopped box can change hands, to another thread or to your
 machines ([111](decisions/111-a-box-can-change-hands-between-threads-and-your-machines.md)).
