@@ -384,14 +384,20 @@ replacing a template while boxes from it still exist:
 - **On storage where linked clones depend on the template's base volume (such
   as directory storage with qcow2 disks, ZFS or Ceph RBD):** do not release
   active boxes just to replace the template in place (releasing a box deletes
-  the VM and any data kept only on its disk). Both `bb box images build` /
-  `bb box images refresh` and `build.sh ... --replace` destroy the original
-  template before putting the new one at the same VMID, which Proxmox refuses
-  while any linked clone still references the base volume. On directory-backed
-  qcow2 storage, an in-place refresh's own build VM is also a linked clone of
-  the original template, so Proxmox refuses to destroy the original base even
-  with no user boxes running, leaving it unreplaced with its protection flag
-  cleared. Instead, roll out under a **new VMID**:
+  the VM and any data kept only on its disk), and do not remove an active
+  template's VMID from `linux-templates` (`linux-desktop-templates`,
+  `android-templates`) while any box cloned from it still exists. BB Box
+  identifies an existing VM box's kind from its template VMID in that list, so
+  unlisting an active Linux template VMID makes surviving boxes from it fall
+  back to Windows (`windows-desktop`) and breaks commands, starts and snapshots
+  on them. Both `bb box images build` / `bb box images refresh` and
+  `build.sh ... --replace` also destroy the original template before placing
+  the new one at the same VMID, which Proxmox refuses while any linked clone
+  references the base volume (and on directory-backed qcow2 storage, a
+  refresh's own build VM is a linked clone of the original template, so
+  in-place refresh fails even with no user boxes running, leaving the old
+  template unreplaced with its protection cleared). Instead, pause new boxes
+  from the old template until its active boxes finish, then switch templates:
 
   1. On the Proxmox host as root, build the updated template at a free VMID
      (for example `9116`, `9117` or `9118`):
@@ -403,12 +409,17 @@ replacing a template while boxes from it still exist:
      ./build.sh android 9118
      ```
 
-  2. In BB Box's Proxmox QEMU settings, replace the old VMID with the new VMID
-     in `linux-templates` (`linux-desktop-templates`, `android-templates`).
-     New boxes and refreshed warm or spare VMs then come from the new template
-     while active boxes keep running against the old base.
-  3. Keep the old template in Proxmox until every box cloned from it is
-     finished and released, then delete it:
+  2. Keep the old VMID in `linux-templates` (`linux-desktop-templates`,
+     `android-templates`) while any box cloned from it still exists. To stop
+     new boxes and spares from using the old template while active boxes
+     finish, turn the Proxmox QEMU backend off in BB Box's settings (its
+     existing boxes keep working), or leave it on and restrict its `kinds`
+     list to exclude the Linux kind you are replacing (spares of that kind are
+     released automatically while active boxes keep running).
+  3. Once every box cloned from the old template has finished and been
+     released, replace the old VMID with the new VMID in `linux-templates`
+     (`linux-desktop-templates`, `android-templates`), turn the backend (or
+     its `kinds` list) back on, and delete the old template on Proxmox:
      `qm set <old-vmid> --protection 0 && qm destroy <old-vmid>`.
 
 What else on the host needs attention after the template updates:
@@ -467,8 +478,9 @@ What else on the host needs attention after the template updates:
   4. On LVM-thin, rebuild each template with `./build.sh <kind> <vmid> --replace`,
      or refresh it with `bb box images build proxmox-qemu/<vmid>` after step 1
      removes the drop-in. On storage where linked clones depend on the base
-     volume, build under a new VMID and switch Proxmox QEMU's template list as
-     described above.
+     volume, build under a new VMID, pause new allocations while active boxes
+     from the old template finish, and switch Proxmox QEMU's template list
+     once they are released, as described above.
 
 ## Remove
 
