@@ -2282,7 +2282,7 @@ test("a guest that becomes one of the user's machines held by a thread carries t
   assert.deepEqual(await marks(), [false, false, false]);
 });
 
-test("Linux VM templates disable KVM async page faults via GRUB drop-in and verify no-kvmapf in the clone", () => {
+test("Linux VM templates disable KVM async page faults via GRUB drop-in and build-linux.sh fails without no-kvmapf", () => {
   const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
   const customizeVm = readFileSync(join(repoRoot, "setup", "proxmox-qemu", "linux", "customize-vm.sh"), "utf8");
   const buildLinux = readFileSync(join(repoRoot, "setup", "proxmox-qemu", "build-linux.sh"), "utf8");
@@ -2297,36 +2297,147 @@ test("Linux VM templates disable KVM async page faults via GRUB drop-in and veri
   try {
     const cfg = join(dir, "60-bb-box.cfg");
     writeFileSync(cfg, `${dropIn}\n`);
-    const evalGrub = (initial: string, sourceCount: number) => {
+    const evalGrub = (initial: string | null, sourceCount: number) => {
+      const setupLine = initial === null ? "unset GRUB_CMDLINE_LINUX" : `GRUB_CMDLINE_LINUX=${quote(initial)}`;
       const sources = Array.from({ length: sourceCount }, () => `. ${quote(cfg)}`).join("; ");
-      const script = `GRUB_CMDLINE_LINUX=${quote(initial)}; GRUB_CMDLINE_LINUX_DEFAULT="console=tty1 console=ttyS0"; ${sources}; printf '%s\\n%s' "$GRUB_CMDLINE_LINUX" "$GRUB_CMDLINE_LINUX_DEFAULT"`;
+      const script = `${setupLine}; GRUB_CMDLINE_LINUX_DEFAULT="console=tty1 console=ttyS0"; ${sources}; printf '%s\\n%s' "$GRUB_CMDLINE_LINUX" "$GRUB_CMDLINE_LINUX_DEFAULT"`;
       const ran = spawnSync("/bin/sh", ["-eu", "-c", script], { encoding: "utf8" });
       assert.equal(ran.status, 0, ran.stderr);
       return ran.stdout.split("\n");
     };
+    assert.deepEqual(evalGrub(null, 1), ["no-kvmapf", "console=tty1 console=ttyS0"]);
     assert.deepEqual(evalGrub("", 1), ["no-kvmapf", "console=tty1 console=ttyS0"]);
     assert.deepEqual(evalGrub("foo=1", 1), ["foo=1 no-kvmapf", "console=tty1 console=ttyS0"]);
     assert.deepEqual(evalGrub("foo=1", 2), ["foo=1 no-kvmapf", "console=tty1 console=ttyS0"]);
     assert.deepEqual(evalGrub("no-kvmapf bar=2", 2), ["no-kvmapf bar=2", "console=tty1 console=ttyS0"]);
+
+    assert.match(buildLinux, /\nssh_box "sudo bash \$in_vm\/linux\/customize-vm\.sh \$in_vm" <\/dev\/null\n/);
+    const tailMarker = "# The check: a linked clone";
+    const tailStart = buildLinux.indexOf(tailMarker);
+    assert.ok(tailStart > 0, "build-linux.sh has the linked-clone check and replace tail");
+    const checkAndReplaceTail = buildLinux.slice(tailStart);
+
+    const fakeBin = join(dir, "bin");
+    mkdirSync(fakeBin, { recursive: true });
+    const fakeQm = join(fakeBin, "qm");
+    writeFileSync(
+      fakeQm,
+      [
+        "#!/bin/bash",
+        "set -euo pipefail",
+        'printf "%s\\n" "$*" >>"$FAKE_STATE/qm.log"',
+        'cmd=$1; id=$2; shift 2',
+        'vmfile="$FAKE_STATE/vm-$id"',
+        'case "$cmd" in',
+        '  config) [ -f "$vmfile" ] && cat "$vmfile" ;;',
+        '  clone)',
+        '    newid=$1; shift',
+        '    [ -f "$vmfile" ] || exit 1',
+        '    cp "$vmfile" "$FAKE_STATE/vm-$newid"',
+        '    ;;',
+        '  set)',
+        '    [ -f "$vmfile" ] || exit 1',
+        '    while [ $# -gt 0 ]; do',
+        '      case "$1" in',
+        '        --protection) sed -i "/^protection:/d" "$vmfile"; printf "protection: %s\\n" "$2" >>"$vmfile"; shift 2 ;;',
+        '        --tags) sed -i "/^tags:/d" "$vmfile"; printf "tags: %s\\n" "$2" >>"$vmfile"; shift 2 ;;',
+        '        --description) sed -i "/^description:/d" "$vmfile"; printf "description: %s\\n" "${2%%$\'\\n\'*}" >>"$vmfile"; shift 2 ;;',
+        '        --*) shift 2 ;;',
+        '        *) shift ;;',
+        '      esac',
+        '    done',
+        '    ;;',
+        '  template)',
+        '    [ -f "$vmfile" ] || exit 1',
+        '    grep -q "^template: 1" "$vmfile" || printf "template: 1\\n" >>"$vmfile"',
+        '    ;;',
+        '  destroy)',
+        '    [ -f "$vmfile" ] || exit 1',
+        '    ! grep -q "^protection: 1$" "$vmfile" || { echo "VM $id is protected" >&2; exit 1; }',
+        '    rm -f "$vmfile"',
+        '    ;;',
+        '  resize|start|stop|suspend) [ -f "$vmfile" ] || exit 1 ;;',
+        '  *) exit 1 ;;',
+        'esac',
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    writeFileSync(join(fakeBin, "pvesh"), '#!/bin/sh\necho 9198\n', { mode: 0o755 });
+    writeFileSync(join(fakeBin, "sleep"), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    const runBuildTail = (cmdline: string, name: string) => {
+      const stateDir = join(dir, `state-${name}`);
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(join(stateDir, "vm-9106"), "template: 1\nprotection: 1\ntags: bbbox;linux;build.old\ndescription: bb-box linux vm template, old\n");
+      writeFileSync(join(stateDir, "vm-9199"), "template: 1\n");
+      const harness = [
+        "set -euo pipefail",
+        "kind=linux vmid=9106 vm=9199 name=bb-box-linux build=build.new disk=16 thin=1 IMAGE_RELEASE=20260911",
+        "record='{\"contract\":1}' check=bb-box-check-headless serial=c2VyaWFs",
+        "BBBOX_POOL=bbbox BBBOX_STORAGE=local BBBOX_BUILD_ADDRESS=192.0.2.2",
+        `stage=${quote(stateDir)} done_ok=0 check_vm=''`,
+        'die() { printf "%s\\n" "$*" >&2; exit 1; }',
+        'log() { printf "%s\\n" "$*"; }',
+        'in_use() { qm config "$1" >/dev/null 2>&1; }',
+        'wait_for() { shift 3; "$@"; }',
+        'ssh_box() {',
+        '  case "$*" in',
+        '    exit) return 0 ;;',
+        '    *"df -BG"*) printf "20G\\n" ;;',
+        '    *"cat /proc/cmdline"*) printf "%s\\n" "$FAKE_CMDLINE" ;;',
+        '    *"bb-box-check-headless"*) printf "ok\\n" ;;',
+        '    *"/dev/kvm"*) return 0 ;;',
+        '    *"boot_id"*) printf "boot-1\\n" ;;',
+        '    *) return 0 ;;',
+        '  esac',
+        '}',
+        'boot_id() { ssh_box "cat /proc/sys/kernel/random/boot_id"; }',
+        checkAndReplaceTail,
+      ].join("\n");
+      const ran = spawnSync("bash", ["-c", harness], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ""}`, FAKE_STATE: stateDir, FAKE_CMDLINE: cmdline },
+      });
+      return {
+        status: ran.status,
+        stdout: ran.stdout,
+        stderr: ran.stderr,
+        oldTemplate: readFileSync(join(stateDir, "vm-9106"), "utf8"),
+        buildVmExists: existsSync(join(stateDir, "vm-9199")),
+        checkVmExists: existsSync(join(stateDir, "vm-9198")),
+        qmLog: readFileSync(join(stateDir, "qm.log"), "utf8"),
+      };
+    };
+
+    const missing = runBuildTail("BOOT_IMAGE=/vmlinuz-6.8.0-155-generic root=UUID=abc ro console=tty1 console=ttyS0", "missing");
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stdout, /missing no-kvmapf/);
+    assert.match(missing.stderr, /the check failed/);
+    assert.match(missing.oldTemplate, /tags: bbbox;linux;build\.old/);
+    assert.match(missing.oldTemplate, /protection: 1/);
+    assert.doesNotMatch(missing.qmLog, /destroy 9106/);
+    assert.equal(missing.checkVmExists, false);
+
+    const substring = runBuildTail("BOOT_IMAGE=/vmlinuz ro foo-no-kvmapf no-kvmapf2 console=tty1", "substring");
+    assert.notEqual(substring.status, 0);
+    assert.match(substring.stdout, /missing no-kvmapf/);
+    assert.match(substring.oldTemplate, /tags: bbbox;linux;build\.old/);
+    assert.doesNotMatch(substring.qmLog, /destroy 9106/);
+
+    const present = runBuildTail("BOOT_IMAGE=/vmlinuz-6.8.0-155-generic root=UUID=abc ro no-kvmapf console=tty1 console=ttyS0", "present");
+    assert.equal(present.status, 0, present.stderr);
+    assert.match(present.stdout, /disables KVM async page faults \(no-kvmapf\)/);
+    assert.match(present.oldTemplate, /tags: bbbox;linux;build\.new/);
+    assert.match(present.oldTemplate, /protection: 1/);
+    assert.equal(present.buildVmExists, false);
+    assert.equal(present.checkVmExists, false);
+
+    const boundary = runBuildTail("no-kvmapf", "boundary");
+    assert.equal(boundary.status, 0, boundary.stderr);
+    assert.match(boundary.oldTemplate, /tags: bbbox;linux;build\.new/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-
-  assert.match(buildLinux, /\nssh_box "sudo bash \$in_vm\/linux\/customize-vm\.sh \$in_vm" <\/dev\/null\n/);
-  const cloneCheckMatch = /(clone_cmdline=\$\(ssh_box 'cat \/proc\/cmdline' <\/dev\/null \|\| true\)\ncase " \$clone_cmdline " in[\s\S]*?\nesac)/.exec(buildLinux);
-  assert.ok(cloneCheckMatch, "build-linux.sh checks /proc/cmdline for no-kvmapf in the clone");
-  const cloneCheckBlock = cloneCheckMatch[1]!;
-
-  const evalCloneCheck = (cmdline: string) => {
-    const script = `checked=0\nlog() { printf '%s\\n' "$*"; }\nssh_box() { printf '%s\\n' ${quote(cmdline)}; }\n${cloneCheckBlock}\nprintf 'checked=%s\\n' "$checked"\n`;
-    const ran = spawnSync("bash", ["-eu", "-c", script], { encoding: "utf8" });
-    assert.equal(ran.status, 0, ran.stderr);
-    return ran.stdout;
-  };
-  assert.match(evalCloneCheck("BOOT_IMAGE=/vmlinuz-6.8.0-155-generic root=UUID=abc ro no-kvmapf console=tty1 console=ttyS0"), /checked=0\n$/);
-  assert.match(evalCloneCheck("no-kvmapf"), /checked=0\n$/);
-  assert.match(evalCloneCheck("BOOT_IMAGE=/vmlinuz-6.8.0-155-generic root=UUID=abc ro console=tty1 console=ttyS0"), /checked=1\n$/);
-  assert.match(evalCloneCheck("BOOT_IMAGE=/vmlinuz ro foo-no-kvmapf no-kvmapf2 console=tty1"), /checked=1\n$/);
 
   assert.doesNotMatch(lxcBase, /no-kvmapf/);
   assert.doesNotMatch(dockerfile, /no-kvmapf/);

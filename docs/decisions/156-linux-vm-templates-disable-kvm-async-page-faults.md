@@ -4,10 +4,11 @@ Status: accepted, 27 December 2026. Extends [057](057-linux-boxes-can-be-proxmox
 
 ## Context
 
-A Linux VM box on a Proxmox QEMU host under host memory pressure hit a guest
-kernel panic (`Host injected async #PF in kernel mode`) during `ret_from_fork`
--> `schedule_tail` -> `__put_user_4` -> `exc_page_fault` ->
-`__kvm_handle_async_pf`.
+A Linux VM box on a Proxmox QEMU host hit a guest kernel panic (`Host injected
+async #PF in kernel mode`) during `ret_from_fork` -> `schedule_tail` ->
+`__put_user_4` -> `exc_page_fault` -> `__kvm_handle_async_pf`. The host's
+memory state at the time of the panic is not known; the host was swapping when
+inspected later.
 
 KVM asynchronous page faults let a guest virtual CPU schedule another runnable
 thread while the host pages in swapped-out guest memory, using shared-memory
@@ -20,11 +21,12 @@ the fault error code, it cannot distinguish a host-injected async `#PF` at
 stale `apf_reason.flags`.
 
 The panic was not reproduced: 180 seconds of fork-heavy and swap-heavy load in
-a nested Proxmox VE 9 lab generated 306,135 host async page faults, 48,912
-thread clones and 4,790 forks without panicking ([156-results.md](156-results.md)).
-What is shown is that `no-kvmapf` turns the mechanism off in the guest
-(`MSR_KVM_ASYNC_PF_EN` stays `0`, `kvm_async_pf_enabled` stays off and the host
-never writes `apf_reason.flags`), not that the panic is prevented.
+a nested Proxmox VE 9 lab generated 306,135 host `kvm_async_pf_not_present`
+events, 48,912 thread clones and 4,790 forks without panicking
+([156-results.md](156-results.md)). What is shown is that `no-kvmapf` turns the
+mechanism off in the guest (`MSR_KVM_ASYNC_PF_EN` reads `0`,
+`kvm_async_pf_enabled` stays off and the host never writes `apf_reason.flags`),
+not that the panic is prevented.
 
 ## Decision
 
@@ -51,42 +53,28 @@ never writes `apf_reason.flags`), not that the panic is prevented.
   155: stop the box, start it again, and where a start fails, stop and start
   again.
 - **Turning KVM async page faults back on.**
-  - **In one box:** run `sudo rm -f /etc/default/grub.d/60-bb-box.cfg`, run
-    `sudo update-grub`, and restart the box (`sudo reboot`). After it comes
-    back, check that `grep -w no-kvmapf /proc/cmdline` returns nothing and
-    `grep -w HYP /proc/interrupts` shows the hypervisor callback interrupt row
-    (with `msr` loaded, `MSR_KVM_ASYNC_PF_EN` at `0x4b564d02` also has bit 0
-    set).
-  - **For a template:** `setup/proxmox-qemu/build-linux.sh` fails any build
-    without `no-kvmapf` in the clone's `/proc/cmdline`, and a refresh
-    (`bb box images refresh` or `bb box images build`) runs
-    `setup/proxmox-qemu/linux/customize-vm.sh` again, which writes
-    `/etc/default/grub.d/60-bb-box.cfg` again. To turn it back on for
-    templates, remove the drop-in block from
-    `setup/proxmox-qemu/linux/customize-vm.sh` (or replace it with
-    `rm -f /etc/default/grub.d/60-bb-box.cfg && update-grub` if refreshing
-    existing templates in place), remove the `no-kvmapf` `/proc/cmdline` check
-    from `setup/proxmox-qemu/build-linux.sh`, update the matching test in
-    `test/proxmox-qemu.test.ts`, and rebuild each template with
-    `./build.sh <kind> <vmid> --replace` (or run `bb box images build` after
-    removing the drop-in). These steps are also in
-    [setup/proxmox-qemu/README.md](../../setup/proxmox-qemu/README.md).
+  Steps to turn the option back on in a single box or across templates (which
+  also requires removing the `60-bb-box.cfg` drop-in from `customize-vm.sh` and
+  the `/proc/cmdline` check from `build-linux.sh`) are in
+  [setup/proxmox-qemu/README.md](../../setup/proxmox-qemu/README.md#turning-kvm-asynchronous-page-faults-back-on).
 
 ## Consequences
 
 - **Measured cost ([156-results.md](156-results.md)).**
   CPU work that shares virtual CPUs with swapping threads runs 30% to 37%
   longer (median 29.5% to 36.6% longer across three memory ratios), only while
-  the host swaps; there is nothing measurable when host memory is not short,
-  and total wall time for swap-bound threads did not increase because host swap
-  I/O latency dominated. This was measured in a nested Proxmox VE 9 lab by
-  limiting the QEMU process with a host cgroup `memory.high` cap across 5
-  alternating runs per side at each memory ratio (40 runs total).
-- **Existing templates, pools and boxes.**
+  the host swaps. When host memory is not short, and for total wall time of
+  swap-hitting threads, ranges overlapped with no clear difference in this
+  workload. This was measured in a nested Proxmox VE 9 lab by limiting the QEMU
+  process with a host cgroup `memory.high` cap across 5 alternating runs per
+  side at each memory ratio (40 runs total).
+- **Existing templates, spares and boxes.**
   Rebuilding or refreshing the Linux VM templates applies `no-kvmapf` to new
-  boxes, rebuilt project images and refreshed warm and spare VMs. Earlier
-  running boxes and snapshots keep their existing GRUB configuration until
-  updated inside the guest, as documented in
+  boxes and replaced spares (Linux VM kinds keep spares, no warm pool and no
+  pre-built project images). Earlier running boxes, stopped boxes (which are
+  hibernated and resume their old kernel until the guest restarts) and earlier
+  snapshots keep their existing GRUB configuration until updated inside the
+  guest, as documented in
   [setup/proxmox-qemu/README.md](../../setup/proxmox-qemu/README.md).
 - **Halting on panic.**
   A panicked guest keeps its panic trace on the VGA console for diagnosis and
