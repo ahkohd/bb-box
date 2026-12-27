@@ -12,7 +12,7 @@ import { useRpc } from "@get-bb/plugin-sdk/app";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot, type PluginRpcTestHandlers } from "@get-bb/plugin-sdk/testing/app";
 import type { ImageOptionView } from "../src/plugin/views.ts";
-import type { ApplyResult, BoxEntry, BulkCheck, MonitorReach, MonitorSnapshot, BoxPageState, BoxResult, BoxSnapshotsView, CheckResult, ConfigState, Contract, DesktopState, KeepPreview, MachineEntry, PanelState, ForkPreview, ForkStarted, ResizeResult, RestorePreview, SnapshotChange, SnapshotRowView, SnapshotsTabView, TakeCheck, ThreadOnBox } from "../src/plugin/contract.ts";
+import type { ApplyResult, BoxEntry, BulkCheck, MonitorReach, MonitorSnapshot, BoxPageState, BoxResult, BoxSnapshotsView, CheckResult, ConfigState, Contract, DesktopState, KeepPreview, MachineEntry, PanelState, ForkPreview, ForkStarted, ResizeResult, RestorePreview, SnapshotChange, SnapshotRowView, SnapshotsTabView, TakeCheck, ThreadOnBox, VariablesState } from "../src/plugin/contract.ts";
 import type { BoxEvent, EndedBox } from "../src/core/box-log.ts";
 import type { Busy } from "../src/monitor/busy.ts";
 import { busyNow, busyUntil, rowLine, rowReasons, rowWords } from "../src/app/row-line.ts";
@@ -568,7 +568,7 @@ const BACKENDS: BackendView[] = [
 /** RPC handlers over one thread's boxes, recording each change. */
 const NOT_READ: MonitorReach = { is: "not-running", machineId: null, why: null };
 
-function server(initial: BoxView[], options: { projects?: { id: string; name: string }[]; cards?: Record<string, SettingsCards>; entries?: (box: BoxView) => Partial<BoxEntry>; busy?: Busy; monitor?: MonitorReach; holder?: ThreadOnBox; deviceFailed?: BoxPageState["deviceFailed"]; rooms?: Record<string, string> | ((size: unknown) => Record<string, string>); holdCards?: Promise<void>; cardsFail?: boolean; cardFailed?: boolean; profileFailsOnce?: Set<string>; kinds?: KindView[]; failWith?: string; inUse?: ThreadOnBox[]; machines?: MachineEntry[]; runsOn?: PanelState["runsOn"]; imageOffer?: boolean; images?: ImageOptionView[]; config?: Partial<ConfigState>; checkWith?: CheckResult; applyWith?: ApplyResult; savedWith?: Problem[]; dockerHosts?: DockerHostView[]; setups?: MachineSetup[]; access?: MachineAccessProblem; desktopOnDemand?: PanelState["desktopOnDemand"]; desktopProblem?: PanelState["desktopProblem"]; sharp?: boolean | null; rebuildable?: ImagesStatus["images"]; progress?: ImagesStatus["progress"]; lock?: ImagesStatus["lock"]; failures?: ImagesStatus["failures"]; refusal?: string; video?: boolean; videoByDefault?: boolean; switching?: { on: boolean }; resize?: (input: ResizeInput) => ResizeResult; deviceClipboard?: string; snapshots?: BoxSnapshotsView; restorePreview?: RestorePreview; restoreAnswers?: SnapshotChange[]; takeCheck?: { check: TakeCheck | null; refusal: string | null }; forkPreview?: (asMachine: boolean) => ForkPreview; forkAnswer?: ForkStarted; keepPreview?: (input: { days?: number; until?: string }) => KeepPreview | Promise<KeepPreview>; tab?: () => SnapshotsTabView | Promise<SnapshotsTabView>; bulkCheck?: (input: { snapshots: string[]; change: "keep" | "delete" }) => BulkCheck; events?: BoxEvent[] } = {}) {
+function server(initial: BoxView[], options: { projects?: { id: string; name: string }[]; cards?: Record<string, SettingsCards>; entries?: (box: BoxView) => Partial<BoxEntry>; busy?: Busy; monitor?: MonitorReach; holder?: ThreadOnBox; deviceFailed?: BoxPageState["deviceFailed"]; rooms?: Record<string, string> | ((size: unknown) => Record<string, string>); holdCards?: Promise<void>; cardsFail?: boolean; cardFailed?: boolean; profileFailsOnce?: Set<string>; kinds?: KindView[]; failWith?: string; inUse?: ThreadOnBox[]; machines?: MachineEntry[]; runsOn?: PanelState["runsOn"]; imageOffer?: boolean; images?: ImageOptionView[]; config?: Partial<ConfigState>; checkWith?: CheckResult; applyWith?: ApplyResult; savedWith?: Problem[]; dockerHosts?: DockerHostView[]; setups?: MachineSetup[]; access?: MachineAccessProblem; desktopOnDemand?: PanelState["desktopOnDemand"]; desktopProblem?: PanelState["desktopProblem"]; sharp?: boolean | null; rebuildable?: ImagesStatus["images"]; progress?: ImagesStatus["progress"]; lock?: ImagesStatus["lock"]; failures?: ImagesStatus["failures"]; refusal?: string; video?: boolean; videoByDefault?: boolean; switching?: { on: boolean }; resize?: (input: ResizeInput) => ResizeResult; deviceClipboard?: string; snapshots?: BoxSnapshotsView; restorePreview?: RestorePreview; restoreAnswers?: SnapshotChange[]; takeCheck?: { check: TakeCheck | null; refusal: string | null }; forkPreview?: (asMachine: boolean) => ForkPreview; forkAnswer?: ForkStarted; keepPreview?: (input: { days?: number; until?: string }) => KeepPreview | Promise<KeepPreview>; tab?: () => SnapshotsTabView | Promise<SnapshotsTabView>; bulkCheck?: (input: { snapshots: string[]; change: "keep" | "delete" }) => BulkCheck; events?: BoxEvent[]; unpassedVariables?: readonly string[]; variablesState?: VariablesState | (() => VariablesState | Promise<VariablesState>) } = {}) {
   let boxes = [...initial];
   let machines = [...(options.machines ?? [])];
   let dockerHosts = [...(options.dockerHosts ?? [])];
@@ -745,7 +745,7 @@ function server(initial: BoxView[], options: { projects?: { id: string; name: st
       const found = boxes.find((candidate) => candidate.id === id);
       const mine = machines.find((entry) => entry.box.id === id);
       const blank = { monitor: options.monitor ?? NOT_READ, deviceFailed: options.deviceFailed ?? null, ended: null };
-      if (found) return { ...blank, box: found, threadId: THREAD, owner: "thread", thread: options.holder ?? { id: THREAD, title: "UI thread", running: false }, threads: options.inUse ?? [], snapshots: options.snapshots ?? null, busy: options.busy ?? null, ...(options.events ? { events: options.events.slice(-8), eventsTotal: options.events.length } : {}) };
+      if (found) return { ...blank, box: found, threadId: THREAD, owner: "thread", thread: options.holder ?? { id: THREAD, title: "UI thread", running: false }, threads: options.inUse ?? [], snapshots: options.snapshots ?? null, busy: options.busy ?? null, ...(options.events ? { events: options.events.slice(-8), eventsTotal: options.events.length } : {}), ...(options.unpassedVariables?.length ? { unpassedVariables: options.unpassedVariables } : {}) };
       if (mine) return { ...blank, box: mine.box, threadId: "operator", owner: "yours", thread: null, threads: mine.threads };
       return { ...blank, box: null, threadId: null, owner: null, thread: null, threads: [], ended: ended.get(id) ?? null };
     },
@@ -838,6 +838,27 @@ function server(initial: BoxView[], options: { projects?: { id: string; name: st
       return { ok: true, state: configState({ ...options.config, document: applied, revision: next, receipts: [...receipts] }), problems: options.savedWith ?? [], ...(receipt ? { receipt } : {}) };
     },
     "config.migrated.remove": () => ({ removed: true, state: configState({ ...options.config, migrated: null }) }),
+    "variables.state": () => {
+      if (typeof options.variablesState === "function") return options.variablesState();
+      return (
+        options.variablesState ?? {
+          configured: true,
+          readable: true,
+          projectsReadable: true,
+          systemNames: [],
+          projects: [],
+          extraProjects: [],
+          noticeNames: [],
+        }
+      );
+    },
+    "variables.dismissNotice": () => {
+      changes.push("variables.dismissNotice");
+      const current = applied ?? options.config?.document ?? configState(options.config ?? {}).document;
+      const next = current.revision + 1;
+      applied = { ...current, revision: next, variables: current.variables ?? {} };
+      return { ok: true, state: configState({ ...options.config, document: applied, revision: next, receipts: [...receipts] }), problems: [] };
+    },
     // BB machines that can host Docker boxes (042), switched as the tests ask.
     "docker.hosts": () => ({ hosts: dockerHosts }),
     "docker.host.set": ({ hostId, enabled, operation }) => {
@@ -13876,4 +13897,153 @@ test("F9: Remove and Release dialogs name both home and Docker data volumes for 
   expect(dialog.textContent).toContain("Its container and everything outside its home volume will be deleted. Its home volume bbbox-box_tr_ord-home is kept.");
   expect(dialog.textContent).not.toContain("Docker data");
   expect(within(dialog).queryByRole("checkbox")).toBeNull();
+});
+
+test("Variables settings page lists projects, toggles names and Git access, removes missing names, and says when BB did not answer", async () => {
+  let variablesState: VariablesState = {
+    configured: false,
+    readable: true,
+    projectsReadable: true,
+    systemNames: ["API_KEY", "STRIPE_KEY"],
+    projects: [
+      {
+        id: "proj_a",
+        name: "Project Alpha",
+        readable: true,
+        systemNames: ["API_KEY", "STRIPE_KEY"],
+        projectNames: ["PROJ_SECRET"],
+        passed: ["API_KEY", "GH_TOKEN"],
+        notPassed: ["PROJ_SECRET", "STRIPE_KEY"],
+        missing: ["OLD_VAR"],
+        git: true,
+        configuredNames: ["API_KEY", "OLD_VAR"],
+      },
+    ],
+    extraProjects: [],
+    noticeNames: ["API_KEY", "PROJ_SECRET", "STRIPE_KEY"],
+  };
+  const baseDoc = configState({}).document;
+  const mock = server([], {
+    config: {
+      document: { ...baseDoc, variables: { proj_a: { names: ["API_KEY", "OLD_VAR"] } } },
+    },
+    variablesState: () => variablesState,
+  });
+  const slot = settings(mock.handlers, "#option/variables");
+  await slot.findByRole("heading", { name: "Variables" });
+  expect(await slot.findByText("Project Alpha")).toBeTruthy();
+  expect(slot.getByText("API_KEY")).toBeTruthy();
+  expect(slot.getByText("PROJ_SECRET")).toBeTruthy();
+  expect(slot.getByText("OLD_VAR")).toBeTruthy();
+  expect(slot.getByText("Not in BB now")).toBeTruthy();
+
+  const projSwitch = slot.getByRole("switch", { name: "Pass PROJ_SECRET to Project Alpha's boxes" });
+  expect(projSwitch.getAttribute("aria-checked")).toBe("false");
+  fireEvent.click(projSwitch);
+  await waitFor(() => expect(mock.changes.some((change) => change.includes('"PROJ_SECRET"'))).toBe(true));
+
+  const gitSwitch = slot.getByRole("switch", { name: "Git access for Project Alpha" });
+  expect(gitSwitch.getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(gitSwitch);
+  await waitFor(() => expect(mock.changes.some((change) => change.includes('"git":false'))).toBe(true));
+
+  const removeOld = slot.getByRole("button", { name: "Remove OLD_VAR from Project Alpha" });
+  fireEvent.click(removeOld);
+  await waitFor(() => {
+    const lastApply = mock.changes.filter((change) => change.startsWith("apply ")).at(-1) ?? "";
+    expect(lastApply).not.toContain("OLD_VAR");
+  });
+
+  cleanup();
+  forgetLive();
+  variablesState = {
+    configured: true,
+    readable: false,
+    projectsReadable: false,
+    systemNames: [],
+    projects: [],
+    extraProjects: [],
+    noticeNames: [],
+  };
+  const unread = settings(server([], { variablesState }).handlers, "#option/variables");
+  expect(await unread.findByText("BB did not answer for its projects or variable names.")).toBeTruthy();
+});
+
+test("Boxes page shows one notice when variables is unset and BB has unpassed names, links to Variables settings, and Dismiss saves variables", async () => {
+  let dismissed = false;
+  const mock = server([box({ id: "box_1", name: "bright-fox" })], {
+    variablesState: () => ({
+      configured: dismissed,
+      readable: true,
+      projectsReadable: true,
+      systemNames: ["API_KEY", "STRIPE_KEY"],
+      projects: [],
+      extraProjects: [],
+      noticeNames: dismissed ? [] : ["API_KEY", "STRIPE_KEY"],
+    }),
+  });
+  const handlers = {
+    ...mock.handlers,
+    "variables.dismissNotice": (input: null) => {
+      dismissed = true;
+      return mock.handlers["variables.dismissNotice"](input);
+    },
+  };
+  const page = boxesPage(handlers);
+  expect(await page.findByText("Some BB variables are not passed to boxes")).toBeTruthy();
+  expect(page.getByText("API_KEY, STRIPE_KEY")).toBeTruthy();
+  expect(page.getByRole("link", { name: "Open Variables settings" }).getAttribute("href")).toBe("/settings/plugins/bb-box#option/variables");
+
+  fireEvent.click(page.getByRole("button", { name: "Dismiss" }));
+  await waitFor(() => expect(mock.changes).toContain("variables.dismissNotice"));
+  await waitFor(() => expect(page.queryByText("Some BB variables are not passed to boxes")).toBeNull());
+});
+
+test("Box page shows unpassed variable names with a link to Variables settings when present", async () => {
+  const mock = server([box({ id: "box_1", name: "bright-fox" })], {
+    unpassedVariables: ["API_KEY", "STRIPE_KEY"],
+  });
+  const page = boxPageAt(mock.handlers, "box/box_1");
+  expect(await page.findByText("Variables not passed")).toBeTruthy();
+  expect(page.getByText("API_KEY, STRIPE_KEY")).toBeTruthy();
+  expect(page.getByRole("link", { name: "Variables settings" }).getAttribute("href")).toBe("/settings/plugins/bb-box#option/variables");
+});
+
+test("Variables settings page offers the built-in Git names one by one only while Git access is off", async () => {
+  const baseDoc = configState({}).document;
+  const gitNames = ["GH_TOKEN", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_NAME"];
+  const mock = server([], {
+    config: { document: { ...baseDoc, variables: {} } },
+    variablesState: {
+      configured: true,
+      readable: true,
+      projectsReadable: true,
+      systemNames: [],
+      projects: [
+        {
+          id: "proj_git",
+          name: "Git Only Project",
+          readable: true,
+          systemNames: [],
+          projectNames: [],
+          passed: gitNames,
+          notPassed: [],
+          missing: [],
+          git: true,
+          configuredNames: [],
+        },
+      ],
+      extraProjects: [],
+      noticeNames: [],
+    },
+  });
+  const slot = settings(mock.handlers, "#option/variables");
+  expect(await slot.findByText("Git Only Project")).toBeTruthy();
+  for (const name of gitNames) expect(slot.queryByRole("switch", { name: `Pass ${name} to Git Only Project's boxes` })).toBeNull();
+
+  fireEvent.click(slot.getByRole("switch", { name: "Git access for Git Only Project" }));
+  await waitFor(() => expect(mock.changes.some((change) => change.includes('"git":false'))).toBe(true));
+
+  fireEvent.click(slot.getByRole("switch", { name: "Pass GIT_AUTHOR_NAME to Git Only Project's boxes" }));
+  await waitFor(() => expect(mock.changes.some((change) => change.includes('"GIT_AUTHOR_NAME"'))).toBe(true));
 });

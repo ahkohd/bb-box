@@ -1432,3 +1432,27 @@ test("provider RPC returns onlyWhenNamed: true for an only-when-named backend an
   assert.equal(back.onlyWhenNamed, undefined);
   assert.equal("onlyWhenNamed" in back, false);
 });
+
+test("bb box config check previews variable removals from an edited export before config apply saves them", async () => {
+  const { cli, document } = await start();
+  const setRes = await cli(["variables", "set", "Client work", "--names", "VAR_A"]);
+  assert.equal(setRes.exitCode, 0, setRes.stderr);
+
+  const shown = await cli(["config", "show", "--json"]);
+  assert.equal(shown.exitCode, 0, shown.stderr);
+  const exported = JSON.parse(shown.stdout ?? "{}") as Record<string, unknown>;
+  exported.variables = { prj_cli: { names: [] } };
+  const dir = tempDir("config-vars-check");
+  const file = join(dir, "config.json");
+  writeFileSync(file, JSON.stringify(exported, null, 2));
+
+  const checked = await cli(["config", "check", file]);
+  assert.equal(checked.exitCode, 0, checked.stderr);
+  assert.match(checked.stdout ?? "", /Variables/);
+  assert.match(checked.stdout ?? "", /Project prj_cli: variables: VAR_A → None/);
+  assert.doesNotMatch(checked.stdout ?? "", /It would change nothing\./);
+
+  const applied = await cli(["config", "apply", file]);
+  assert.equal(applied.exitCode, 0, applied.stderr);
+  assert.deepEqual(document().variables, {});
+});

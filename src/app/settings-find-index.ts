@@ -9,6 +9,7 @@ import { runsOn } from "./settings-kinds.tsx";
 import { backendEnabledPath, backendFieldPath, backendLabelPath, backendOnlyWhenNamedPath, ceilingPath, filePath, hostEnabledPath, hostFieldPath, hostNoun, hostPath, imageBakePath, kindPath, sizeName, sizePath, snapshotPath, standardImagePath, tailnetPath, TAILNET_SECRET_LABELS, warmPath, type Path, type SizeName, type SizePart } from "./settings-paths.ts";
 import type { SettingsView } from "./settings-route.ts";
 import { paidBackends } from "./settings-snapshots.tsx";
+import { variablesSummary } from "./settings-variables.tsx";
 import { PRODUCT } from "./product.ts";
 import { backendLabel, hostChip, isMachineDocker, kindName, plural } from "./settings-status.ts";
 
@@ -234,6 +235,7 @@ function optionEntries(state: ConfigState): FindEntry[] {
     option("boxes", "Boxes", "video", "Linux desktops as video", "general/video", onOff(general.video), "x11 vnc stream selkies", true),
     option("boxes", "Boxes", "files", "Files for every box", ADD_FILE, plural(files.length, "file"), "home dotfiles copied secret add file"),
     ...files.map((file) => option("boxes", "Boxes", `file ${file.path}`, `~/${file.path}`, filePath(file.path), isSecretState(file.content) && file.content.set ? "Set" : "Not set", "file for every box content home replace")),
+    option("variables", "Variables", "page", "Variables", null, variablesSummary(state), "options page environment env gh_token git access project secrets"),
     option("images", "Images", "page", "Images", null, null, "options page standard projects"),
     option("images", "Images", "nightly", "Rebuild each night", "general/nightlyImages", onOff(general.nightlyImages), "nightly 03:00 schedule refresh images", true),
     option("images", "Images", "standard", "Standard images", null, null, "rebuild what is due templates age"),

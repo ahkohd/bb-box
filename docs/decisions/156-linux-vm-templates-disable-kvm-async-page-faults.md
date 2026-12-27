@@ -43,15 +43,14 @@ not that the panic is prevented.
   word in the linked clone's `/proc/cmdline` and fails the build if it does not.
 - **A guest stays halted after a panic.**
   Templates keep `kernel.panic = 0` and do not add `panic=<seconds>`. Nothing
-  restarts a silent box by itself (decision 155), and an automatic restart
+  restarts a silent box by itself (#1783), and an automatic restart
   clears the VGA console trace (the only record of a panic, since templates
   remove `serial0` and carry no crash dump or persistent pstore) while hiding
   lost processes, tmpfs state and unsynced writes behind a fresh boot.
   When a guest panics, a person sees the box stop answering commands and SSH
   while Proxmox still reports the VM as running, and the kernel panic trace
-  stays visible on the VM's VGA console. Bringing the box back follows decision
-  155: stop the box, start it again, and where a start fails, stop and start
-  again.
+  stays visible on the VM's VGA console. Bringing the box back follows #1783:
+  stop the box, start it again, and where a start fails, stop and start again.
 - **Turning KVM async page faults back on.**
   Steps to turn the option back on in a single box or across templates (which
   also requires removing the `60-bb-box.cfg` drop-in from `customize-vm.sh` and

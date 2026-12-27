@@ -156,6 +156,38 @@ The kinds and their shipped sizes are in [kinds and sizes](../reference/kinds.md
 - Linux desktops as video: a Linux desktop drawn by the CPU, X11 or Wayland, shows as video, with **Show as VNC** under **Display** in the viewer's menu to go back. See [video](desktops.md#video). On unless you turn it off.
 - Files for every box: files you choose, put into the home folder of every Linux and macOS box. See [files for every box](files.md#files-for-every-box).
 
+### Variables
+
+Commands in a project's boxes get Git access (`GH_TOKEN` and the four `GIT_*` identity names) by default, and only the BB variables you turn on for that project. No other BB variable, machine-wide or project-specific, is passed.
+
+The **Variables** page lists each BB project, Personal included, with:
+
+- a **Git access** switch, on by default; turning it off removes `GH_TOKEN` and the four `GIT_*` identity names unless one is also turned on by name
+- a switch for each variable name BB has for that project (names only; BB Box never reads, shows or logs values). The five Git names show here only while Git access is off
+- any set name BB no longer has, with **Remove** to clear it
+
+Each switch saves at once and rewrites the env files of ready boxes immediately. Boxes without a project and spares get only Git access. Your own machines, including while transferred to a thread, are not filtered and keep every name.
+
+You can also view and change the setting from a terminal:
+
+```sh
+bb box variables list
+bb box variables list --project "Project A"
+bb box variables set "Project A" --names API_KEY,NPM_TOKEN
+bb box variables set "Project A" --git off
+bb box variables set "Project A" --names ""
+```
+
+Limits:
+
+- This keeps values out of printed environments; it is not a wall, as a process of the same user can read BB's own processes in the box.
+- A thread that runs on the box, and BB's terminals there, get their variables from BB, not from this setting.
+- A thread's commands on a user's machine transferred to it see all of BB's machine-wide variables.
+- A variable set in BB for one project reaches a box only while a thread of that project runs there.
+- A shell already open keeps its values until it reads the env file again.
+- A box that is busy, starting or handed to another thread while you save gets its new env file with its next command, or within about 3 minutes.
+- While BB does not answer for its variable names, a changed setting reaches a box's commands at once, but its env file only with its next command or once BB answers.
+
 ### Images
 
 - Rebuild each night: at 03:00 on BB's server, BB Box rebuilds the standard images that are due, so new boxes have current tools and updates. After a BB update, it also refreshes the Linux images with BB's old app within the hour. Setting up Docker from the Box panel, or with `bb box setup docker`, turns it on; otherwise it is off unless you turn it on.

@@ -454,16 +454,29 @@ A box is a resource of its thread and gets what the thread's machine has.
 - **Variables.** BB gives the thread's Git credentials and machine
   variables to its daemon in the box. Each command bb-box runs, and each
   SSH session through the box's `~/.bashrc` (`~/.zshenv` on macOS), takes
-  `GH_TOKEN`, the git identity and BB's machine variables from a process of
-  that daemon as it starts: from `/proc` on Linux, from `ps -E` on macOS,
-  and through each process's PEB on Windows, on trial, for bb-box's own
-  commands only (#560;
+  only the variables named for the box's project in the configuration's
+  `variables` part, plus `GH_TOKEN` and the four `GIT_*` identity names by
+  default, from a process of that daemon as it starts: from `/proc` on
+  Linux, from `ps -E` on macOS, and through each process's PEB on Windows,
+  for bb-box's own commands only (#560;
+  [155](decisions/155-a-boxs-commands-get-only-the-variables-named-for-its-project.md);
   [BB request 8](bb-requests.md#8-give-a-machines-own-commands-its-variables)).
-  The values never reach the disk. bb-box's host entry keeps a process
-  with the current values running in a worker of the daemon
-  (`src/host/access.ts`), so commands always find one. A project's own
-  variables reach a box only while a thread of the project runs there
+  Your own machines, also while transferred to a thread, are not filtered
+  and keep every name. Boxes without a project and spares get only the five
+  Git names. Setting `git: false` for a project removes all five Git names
+  unless listed in `names`. The values never reach the disk. bb-box's host
+  entry keeps a process with the current filtered values running in a
+  worker of the daemon (`src/host/access.ts`), so commands always find one.
+  Saving a change to `variables` rewrites ready boxes' env files at once
+  through `#refreshEnvFiles`. This keeps values out of printed
+  environments; it is not a wall, as a process of the same user can read
+  BB's own processes in the box. A thread that runs on the box, and BB's
+  terminals there, get their variables from BB, not from this setting. A
+  thread's commands on a user's machine transferred to it see all of BB's
+  machine-wide variables. A variable set in BB for one project reaches a
+  box only while a thread of that project runs there
   ([BB request 11](bb-requests.md#11-give-a-machine-a-projects-variables-without-a-thread-there)).
+  A shell already open keeps its values until it reads the env file again.
   `git` takes GitHub credentials from `gh`, and fetches GitHub's SSH URLs
   over HTTPS.
 - **Child threads.** A child thread can run on an enrolled box
@@ -890,7 +903,7 @@ Bytes go over a WebSocket that the worker opens out to one of bb-box's
 routes with a one-time secret, carrying channels with credit-based flow
 control (`src/relay/mux.ts`).
 
-- **access** keeps the thread's variables at hand for commands in a box
+- **access** keeps the allowed variables at hand for commands in a box
   (see [Enrolment and the thread's access](#enrolment-and-the-threads-access)).
 - **The Docker relay** reaches a BB machine's Docker without SSH
   ([042](decisions/042-a-docker-host-can-be-a-bb-machine.md)). The docker
@@ -957,7 +970,7 @@ field by field in the [configuration reference](reference/configuration.md).
 | Provider credentials, the files for every box | plugin storage, apart from the configuration | the operator | never in output, logs or errors, nor sent to the browser |
 | bb-box's SSH key | plugin storage; setup installs its public key | core | |
 | The install ID | plugin storage, and on every guest | core | the doctor shows the old ID, and an operator command restores it |
-| The thread's Git credentials and variables | BB | BB | read from BB's daemon in the box by each command, never written to disk |
+| The thread's Git credentials and allowed variables | BB | BB | read from BB's daemon in the box by each command, never written to disk |
 | Work in a box | the box's disk | the thread | deleted on release, or the home recreated on a real machine; not backed up |
 | Standard images and builds of projects' images | the provider | the operator, and bb-box for rebuilds | rebuilt each night, or by the setup scripts |
 | Who holds each desktop's input | plugin memory, and plugin storage while a person holds it | core | after a restart, the agent's unless the holder's viewer connects within 60 s |

@@ -33,6 +33,10 @@ import {
   tailnetKeyOf,
   tailnetPath,
   typeOfBackendId,
+  VARIABLES_PATH,
+  variablesAt,
+  variablesGitPath,
+  variablesNamesPath,
   warmPath,
   type Edit,
   type EditValue,
@@ -192,6 +196,20 @@ export function importPlan(state: ConfigState, read: DraftRead, file: unknown): 
     if (!now || canonicalJson(now) !== canonicalJson(image)) values.push([imageDefinitionPath(name), plain(canonicalJson(image))]);
   }
 
+  const beforeVars = state.document.variables;
+  const afterVars = read.document.variables;
+  const variableProjects = [...new Set([...Object.keys(beforeVars ?? {}), ...Object.keys(afterVars ?? {})])].sort();
+  const beforeVarEdits = values.length;
+  for (const projectId of variableProjects) {
+    settle(variablesNamesPath(projectId));
+    settle(variablesGitPath(projectId));
+  }
+  if (beforeVars !== undefined && afterVars === undefined) {
+    values.push([VARIABLES_PATH, { kind: "removed" }]);
+  } else if (beforeVars === undefined && afterVars !== undefined && values.length === beforeVarEdits) {
+    values.push([VARIABLES_PATH, plain(true)]);
+  }
+
   for (const type of read.unknownTypes) problems.push(`It has a backend of type ${type}, which this BB Box has no driver for, so the page cannot import it.`);
   return { values, problems, unset };
 }
@@ -318,6 +336,7 @@ function placeOf(state: ConfigState, path: Path, edits: ReadonlyMap<Path, Edit>)
   const backend = backendAt(path);
   if (backend) return backendName(state, backend.id, edits);
   if (imageAt(path)) return "Projects' images";
+  if (path === VARIABLES_PATH || variablesAt(path)) return "Variables";
   if (path === BACKEND_ORDER_PATH) return "Backends";
   return "Other";
 }
@@ -329,6 +348,7 @@ export function importValueWords(state: ConfigState, path: Path, value: PlainVal
     if (typeof fallback === "boolean") return `${fallback ? "On" : "Off"}, the default`;
     return fallback === undefined || fallback === "" ? "Empty" : `Empty: ${String(fallback)}, the default`;
   }
+  if (path === VARIABLES_PATH) return value === true ? "Set (Git access only)" : "Not set";
   if (typeof value === "boolean") return value ? "On" : "Off";
   if (path === "general/defaultKind") return kindLabel(state, String(value));
   if (path === "general/iosEncoder") return ENCODER_WORDS[String(value)] ?? String(value);
@@ -339,6 +359,11 @@ export function importValueWords(state: ConfigState, path: Path, value: PlainVal
   if (path === snapshotPath("keepDays")) return `${value} days`;
   if (path.startsWith(ceilingPath("")) && typeof value === "number") return `${value} a month`;
   if (path === BACKEND_ORDER_PATH) return String(value).split(" ").filter(Boolean).map((id) => backendName(state, id, edits)).join(", then ");
+  const variable = variablesAt(path);
+  if (variable?.at === "names") {
+    const listed = String(value).split(",").map((each) => each.trim()).filter(Boolean);
+    return listed.length ? listed.join(", ") : "None";
+  }
   const kind = kindAt(path);
   if (kind?.at === "size" && kind.part !== "cores") return `${value} GiB`;
   if (kind?.at === "default") return capital(String(value));
@@ -422,11 +447,17 @@ function changeOf(state: ConfigState, path: Path, edit: Edit, edits: ReadonlyMap
       if (at?.at === "field") return { ...base, label: capital(labelOf(path, value, state)), before, after: "Cleared", secret: true };
       if (fileOfPath(path) !== null) return { ...base, label: `~/${fileOfPath(path)}`, before: "Here", after: "Removed, with its content" };
       if (image) return { ...base, label: `The image ${image.name}`, before: "Here", after: "Removed: its builds are deleted" };
+      if (path === VARIABLES_PATH) return { ...base, label: "Variables setting", before: "Set", after: "Not set" };
       return { ...base, label: capital(labelOf(path, value, state)), before, after: "Removed" };
     case "plain": {
       if (image?.at === "definition") {
         const now = state.document.images?.[image.name];
         return { ...base, label: `The image ${image.name}`, before: now ? imageWords(now) : "Not here", after: imageChangeWords(now, parsedImage(value.value)) };
+      }
+      const variable = variablesAt(path);
+      if (variable) {
+        const label = variable.at === "git" ? `Project ${variable.projectId}: Git access` : `Project ${variable.projectId}: variables`;
+        return { ...base, label, before, after: importValueWords(state, path, documentValue(state, path, value.value), edits) };
       }
       const label = kindAt(path)?.at === "enabled" ? "Offered to threads" : at?.at === "enabled" ? "Takes new boxes" : at?.at === "host-enabled" ? `${capital(hostNoun(typeOfBackendId(at.id)))} ${at.host} takes boxes` : capital(labelOf(path, value, state));
       return { ...base, label, before, after: importValueWords(state, path, documentValue(state, path, value.value), edits) };

@@ -1,6 +1,6 @@
 # 143: The access holder holds only fresh listed names and wins over workers
 
-Status: accepted, 22 December 2026. Extends and partly supersedes [142](142-a-boxs-env-file-tracks-the-variable-names-bb-gives-it.md).
+Status: accepted, 22 December 2026. Extends and partly supersedes [142](142-a-boxs-env-file-tracks-the-variable-names-bb-gives-it.md). Partly superseded by [155](155-a-boxs-commands-get-only-the-variables-named-for-its-project.md) on which listed names pass per project.
 
 ## Context
 

@@ -59,6 +59,8 @@
 | [`bb box option get`](#bb-box-option-get) | Show one general or Monitor option: its value now, its default, and what it does. |
 | [`bb box option set`](#bb-box-option-set) | Set general and Monitor options, such as monitor.enabled=false, defaultKind=linux or general.snapshots.ceilings.&lt;backend>=7.50, a ceiling on a backend's paid snapshots, in one checked save, as the settings page saves them. bb box option list lists them. |
 | [`bb box option unset`](#bb-box-option-unset) | Give general and Monitor options back their defaults, in one checked save. general.tailnet.mode turns the tailnet off and clears its client. |
+| [`bb box variables list`](#bb-box-variables-list) | List, by project, the BB variable names passed to boxes' commands, the names BB has that are not passed, and set names BB does not have now. |
+| [`bb box variables set`](#bb-box-variables-set) | Set which BB variable names and whether Git access are passed to commands in a project's boxes. |
 | [`bb box snapshot take`](#bb-box-snapshot-take) | Take a snapshot of a thread's box, or with `--machine` one of your machines: its disk, or with `--memory` its disk and its memory where its backend can. Waits until the backend confirms it, then says how long it paused the box. Run it with `--check` first to see how long it would pause the box: a Windows desktop on arm64 shuts Windows down for it and starts it again. A box holds as many as Settings, Snapshots allows, 5 unless set. |
 | [`bb box snapshot list`](#bb-box-snapshot-list) | List the snapshots of a box, of a thread's boxes, of your machines with `--machine`, or with `--all` every snapshot BB Box records, those of released boxes too. |
 | [`bb box snapshot delete`](#bb-box-snapshot-delete) | Delete a snapshot of a thread's box, or with `--machine` one of your machines, by its name or ID, and wait until its backend confirms. An incomplete one is cleaned up on its host. A box that is gone is named by the ID bb box snapshot list `--all` gives. |
@@ -1054,6 +1056,41 @@ Options:
   --check              Save nothing: say what would change and what is wrong with it, and for a backend run its checks with the change, as the settings page's Check does.
   --revision <n>       Save only while the configuration is at this revision, which bb box config show gives, and refuse otherwise. Left out, the change is made on the latest revision, trying up to 3 times.
   --operation <value>  An ID for this save. The same command again with the same ID, as after an answer that never came, is saved once and answers with the first save's receipt, kept 24 hours. A new ID is made when left out.
+  --help, -h           Show this help and exit
+```
+
+## bb box variables list
+
+List, by project, the BB variable names passed to boxes' commands, the names BB has that are not passed, and set names BB does not have now.
+
+```text
+Usage:
+  bb box variables list [--json] [--project <project>]
+
+Options:
+  --json               Print JSON.
+  --project <project>  One BB project, by name or ID.
+  --help, -h           Show this help and exit
+```
+
+## bb box variables set
+
+Set which BB variable names and whether Git access are passed to commands in a project's boxes.
+
+```text
+Usage:
+  bb box variables set <project> [--json] [--check] [--revision <n>] [--operation <value>] [--names <names>] [--git <on|off>]
+
+Arguments:
+  <project>  The BB project, by name or ID. (required)
+
+Options:
+  --json               Print JSON.
+  --check              Save nothing: say what would change and what is wrong with it, and for a backend run its checks with the change, as the settings page's Check does.
+  --revision <n>       Save only while the configuration is at this revision, which bb box config show gives, and refuse otherwise. Left out, the change is made on the latest revision, trying up to 3 times.
+  --operation <value>  An ID for this save. The same command again with the same ID, as after an answer that never came, is saved once and answers with the first save's receipt, kept 24 hours. A new ID is made when left out.
+  --names <names>      Variable names separated by commas. Replaces the list; an empty value clears it.
+  --git <on|off>       Whether commands in the project's boxes get GH_TOKEN and the four GIT_* identity names by default.
   --help, -h           Show this help and exit
 ```
 

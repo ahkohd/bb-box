@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { PluginAgentToolResult } from "@get-bb/plugin-sdk";
 import { createFakePluginHost, makeHostResponse, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
-import { OPERATOR } from "../src/core/boxes.ts";
+import { OPERATOR, SPARES } from "../src/core/boxes.ts";
+import type { ProjectVariablesConfig } from "../src/core/document.ts";
 import { HOLDER_MARK, HOLDER_MARK_VALUE } from "../src/core/holder-mark.ts";
 import { INSTALL_ID_KEY, newInstallId } from "../src/core/install.ts";
 import { setup } from "../src/plugin/setup.ts";
@@ -42,9 +43,12 @@ async function startHarness(
   options: {
     readonly projectId?: string | null;
     readonly variablesWaitMs?: number;
-    readonly onAccessCall?: (input: { readonly names: readonly string[]; readonly allOf?: readonly (readonly string[])[] }) => Promise<{ started?: boolean; pid?: number | null; missing?: readonly string[] } | void> | { started?: boolean; pid?: number | null; missing?: readonly string[] } | void;
+    readonly onAccessCall?: (input: { readonly names: readonly string[]; readonly allOf?: readonly (readonly string[])[] }, hostId: string) => Promise<{ started?: boolean; pid?: number | null; missing?: readonly string[] } | void> | { started?: boolean; pid?: number | null; missing?: readonly string[] } | void;
     readonly onSystemRead?: (count: number) => void;
     readonly withSnapshots?: boolean;
+    readonly variables?: Readonly<Record<string, ProjectVariablesConfig>>;
+    readonly extraProjects?: readonly { readonly id: string; readonly name: string; readonly ownVariables?: readonly string[] }[];
+    readonly spares?: number;
   } = {},
 ) {
   const root = tempDir("upkeep");
@@ -66,18 +70,21 @@ async function startHarness(
     ],
   ]);
   const hosts = new Map<string, ReturnType<typeof makeHostResponse>>();
+  const extraProjectMap = new Map((options.extraProjects ?? []).map((each) => [each.id, each]));
   const state = {
     now: Date.now(),
     systemGit: "not logged in" as GitStatus,
     projectGit: null as GitStatus | null,
     machineVariables: [] as string[],
     projectVariables: [] as string[],
+    extraProjectVariables: new Map((options.extraProjects ?? []).map((each) => [each.id, [...(each.ownVariables ?? [])]])),
     systemError: null as Error | null,
     projectError: null as Error | null,
     envCalls: [] as string[],
     hostCalls: [] as { method: string; hostId: string; input: unknown }[],
     commandRuns: [] as string[],
     backend: null as FakeBackend | null,
+    threads,
   };
 
   const { bb, harness } = createFakePluginHost({
@@ -86,7 +93,7 @@ async function startHarness(
     experimental_callHostRpc: async ({ method, hostId, input }) => {
       state.hostCalls.push({ method, hostId, input });
       if (method === "access" && options.onAccessCall) {
-        const answer = await options.onAccessCall(input as { readonly names: readonly string[]; readonly allOf?: readonly (readonly string[])[] });
+        const answer = await options.onAccessCall(input as { readonly names: readonly string[]; readonly allOf?: readonly (readonly string[])[] }, hostId);
         if (answer) return { started: answer.started ?? false, pid: answer.pid ?? null, missing: answer.missing ?? [] };
       }
       return { started: false, pid: null, missing: [] };
@@ -114,14 +121,19 @@ async function startHarness(
         },
       },
       projects: {
-        list: async () => [{ id: PROJECT, name: "Upkeep project", kind: "standard", sources: [] }] as never,
+        list: async () =>
+          [
+            { id: PROJECT, name: "Upkeep project", kind: "standard", sources: [] },
+            ...(options.extraProjects ?? []).map((each) => ({ id: each.id, name: each.name, kind: "standard", sources: [] })),
+          ] as never,
         machineEnvironment: async ({ projectId: id }: { projectId: string }) => {
           state.envCalls.push(id);
           if (state.projectError) throw state.projectError;
+          const own = id === PROJECT ? state.projectVariables : (state.extraProjectVariables.get(id) ?? []);
           return {
             builtInGit: { status: state.projectGit ?? state.systemGit, statusMessage: "" },
             inheritedVariables: variableItems(state.machineVariables),
-            variables: variableItems(id === PROJECT ? state.projectVariables : []),
+            variables: variableItems(own),
           };
         },
       },
@@ -190,6 +202,19 @@ async function startHarness(
     variablesWaitMs: options.variablesWaitMs ?? 1_500,
     now: () => state.now,
   });
+  if (options.variables !== undefined || options.spares !== undefined) {
+    const doc = app.configuration.exported();
+    const applied = await app.configuration.apply(
+      {
+        ...doc,
+        ...(options.spares !== undefined ? { kinds: { ...doc.kinds, linux: { ...doc.kinds.linux, spares: options.spares } } } : {}),
+        ...(options.variables !== undefined ? { variables: options.variables } : {}),
+      },
+      doc.revision,
+    );
+    assert.equal(applied.ok, true);
+  }
+  void extraProjectMap;
 
   const backend = state.backend!;
   if (options.withSnapshots) new FakeSnapshots().attach(backend, () => state.now);
@@ -249,7 +274,9 @@ async function startHarness(
 test("removing GH_TOKEN after a change clears it for both box_run and sourcing the env file after sweep, even while a worker still holds the first value, and giving it again brings it back", async (t) => {
   const daemon = await fakeDaemon([{ GH_TOKEN: "first", MACHINE_VAR: "m-one" }]);
   t.after(daemon.stop);
-  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent);
+  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent, {
+    variables: { [PROJECT]: { names: ["MACHINE_VAR"] } },
+  });
   t.after(() => harness.lifecycle.dispose());
 
   state.systemGit = "overridden";
@@ -292,7 +319,9 @@ test("removing GH_TOKEN after a change clears it for both box_run and sourcing t
 test("removing GIT_AUTHOR_NAME after a change clears it for both box_run and sourcing the env file after sweep while a worker still holds the first value", async (t) => {
   const daemon = await fakeDaemon([{ GIT_AUTHOR_NAME: "first", MACHINE_VAR: "m-one" }]);
   t.after(daemon.stop);
-  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent);
+  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent, {
+    variables: { [PROJECT]: { names: ["MACHINE_VAR"] } },
+  });
   t.after(() => harness.lifecycle.dispose());
 
   state.systemGit = "not logged in";
@@ -360,6 +389,7 @@ test("when one name is removed while another changes, sweep rewrites the env fil
   let liveValues: Record<string, string> = { GH_TOKEN: "first", GIT_AUTHOR_NAME: "first", MACHINE_VAR: "first" };
   let heldFingerprint = "";
   const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent, {
+    variables: { [PROJECT]: { names: ["MACHINE_VAR"] } },
     onAccessCall: async ({ names }) => {
       const picked = Object.fromEntries(
         [...names]
@@ -597,7 +627,9 @@ test("enrolment does not wait for GH_TOKEN when project built-in Git is disabled
 test("a stopped box whose GH_TOKEN was removed while stopped rewrites its env file on start before any command runs", async (t) => {
   const daemon = await fakeDaemon([{ GH_TOKEN: "first", MACHINE_VAR: "m-one" }]);
   t.after(daemon.stop);
-  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent);
+  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent, {
+    variables: { [PROJECT]: { names: ["MACHINE_VAR"] } },
+  });
   t.after(() => harness.lifecycle.dispose());
 
   state.systemGit = "overridden";
@@ -644,7 +676,9 @@ test("reconnecting a box rewrites its env file with fresh names before commands 
 test("an unreachable box rewrites its env file when reach recovers and on its first box_run if it answers first", async (t) => {
   const daemon = await fakeDaemon([{ GH_TOKEN: "first", MACHINE_VAR: "m-one" }]);
   t.after(daemon.stop);
-  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent);
+  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent, {
+    variables: { [PROJECT]: { names: ["MACHINE_VAR"] } },
+  });
   t.after(() => harness.lifecycle.dispose());
 
   state.systemGit = "overridden";
@@ -681,7 +715,10 @@ test("an unreachable box rewrites its env file when reach recovers and on its fi
 test("restoring a box from a snapshot taken while GH_TOKEN existed rewrites its env file with fresh names before any command runs", async (t) => {
   const daemon = await fakeDaemon([{ GH_TOKEN: "first", MACHINE_VAR: "m-one" }]);
   t.after(daemon.stop);
-  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent, { withSnapshots: true });
+  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent, {
+    withSnapshots: true,
+    variables: { [PROJECT]: { names: ["MACHINE_VAR"] } },
+  });
   t.after(() => harness.lifecycle.dispose());
 
   state.systemGit = "overridden";
@@ -860,6 +897,7 @@ test("project-only and project-overriding variables reach commands while a threa
   const daemon = await fakeDaemon([startupValues]);
   t.after(daemon.stop);
   const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent, {
+    variables: { [PROJECT]: { names: ["MACH_A", "SHARED_VAR", "PROJ_A"] } },
     onAccessCall: simulateWorkerAccess(daemon, startupValues, () => currentValues),
   });
   t.after(() => harness.lifecycle.dispose());
@@ -971,6 +1009,7 @@ test("a sweep's holder call reads names afresh instead of reusing a completed sw
   let mutateAfterSweepRead = false;
   let stateRef!: Awaited<ReturnType<typeof startHarness>>["state"];
   const { harness, app, state, acquire } = await startHarness(daemon.parent, {
+    variables: { [PROJECT]: { names: ["DEMO_A", "DEMO_B"] } },
     onSystemRead: () => {
       if (!mutateAfterSweepRead) return;
       mutateAfterSweepRead = false;
@@ -1005,4 +1044,243 @@ test("a sweep's holder call reads names afresh instead of reusing a completed sw
     ["DEMO_A"],
     "access during a sweep rewrite reads fresh names instead of reusing the settled sweep symbol",
   );
+});
+
+test("unpassed names are absent from env file, holder call, stamp and enrolment wait", async (t) => {
+  const startupValues = { GH_TOKEN: "tok", ALLOWED_VAR: "yes", UNLISTED_SECRET: "hidden", UNLISTED_PROJ: "proj-hidden" };
+  const daemon = await fakeDaemon([startupValues]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent, {
+    variables: { [PROJECT]: { names: ["ALLOWED_VAR"], git: false } },
+    variablesWaitMs: 2_000,
+    onAccessCall: simulateWorkerAccess(daemon, startupValues, () => startupValues),
+  });
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "logged in";
+  state.machineVariables = ["ALLOWED_VAR", "UNLISTED_SECRET"];
+  state.projectVariables = ["UNLISTED_PROJ"];
+
+  const box = await acquire();
+  await app.boxes.sweep();
+
+  const envText = readFileSync(envFilePath(box.guest!.ref), "utf8");
+  assert.match(envText, /ALLOWED_VAR/);
+  assert.doesNotMatch(envText, /UNLISTED_SECRET|UNLISTED_PROJ|GH_TOKEN|GIT_AUTHOR_NAME/);
+
+  const accessCalls = state.hostCalls.filter((call) => call.method === "access");
+  assert.ok(accessCalls.length > 0);
+  for (const call of accessCalls) {
+    const input = call.input as { names: string[]; allOf?: string[][] };
+    assert.deepEqual(input.names, ["ALLOWED_VAR"]);
+    assert.equal(input.allOf, undefined);
+  }
+
+  assert.equal(
+    await runInBox(box.name, 'printf "%s|%s|%s|%s" "${ALLOWED_VAR:-no}" "${UNLISTED_SECRET:-no}" "${UNLISTED_PROJ:-no}" "${GH_TOKEN:-no}"'),
+    "yes|no|no|no",
+  );
+  assert.equal(
+    sourceInShell(box.guest!.ref, 'printf "%s|%s|%s|%s" "${ALLOWED_VAR:-no}" "${UNLISTED_SECRET:-no}" "${UNLISTED_PROJ:-no}" "${GH_TOKEN:-no}"'),
+    "yes|no|no|no",
+  );
+
+  state.commandRuns.length = 0;
+  state.machineVariables = ["ALLOWED_VAR", "UNLISTED_SECRET", "ANOTHER_UNLISTED"];
+  await app.boxes.sweep();
+  assert.equal(state.commandRuns.length, 0, "adding an unpassed variable does not change the stamp or rewrite the env file");
+
+  const daemonNoGit = await fakeDaemon([{ UNLISTED_ONLY: "only" }]);
+  t.after(daemonNoGit.stop);
+  const noWait = await startHarness(daemonNoGit.parent, {
+    variables: { [PROJECT]: { git: false } },
+    variablesWaitMs: 2_000,
+  });
+  t.after(() => noWait.harness.lifecycle.dispose());
+  noWait.state.systemGit = "logged in";
+  noWait.state.machineVariables = ["UNLISTED_ONLY"];
+  const started = Date.now();
+  await noWait.acquire();
+  assert.ok(Date.now() - started < 1_500, "enrolment does not wait for GH_TOKEN when git is false");
+});
+
+test("adding and removing a variable in settings rewrites ready boxes on save and updates the next command", async (t) => {
+  const startupValues = { GH_TOKEN: "tok", VAR_A: "val-a", VAR_B: "val-b" };
+  const daemon = await fakeDaemon([startupValues]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent, {
+    variables: { [PROJECT]: { names: ["VAR_A"] } },
+    onAccessCall: simulateWorkerAccess(daemon, startupValues, () => startupValues),
+  });
+  t.after(() => harness.lifecycle.dispose());
+
+  state.systemGit = "logged in";
+  state.machineVariables = ["VAR_A", "VAR_B"];
+
+  const box = await acquire();
+  await app.boxes.sweep();
+  assert.equal(await runInBox(box.name, 'printf "%s|%s" "${VAR_A:-no}" "${VAR_B:-no}"'), "val-a|no");
+
+  const doc = app.configuration.exported();
+  const saved = await app.configuration.apply({ ...doc, variables: { [PROJECT]: { names: ["VAR_B"] } } }, doc.revision);
+  assert.equal(saved.ok, true);
+
+  await waitUntil("env file rewritten on save", async () => {
+    const text = readFileSync(envFilePath(box.guest!.ref), "utf8");
+    return text.includes("VAR_B") && !text.includes("VAR_A");
+  });
+
+  assert.equal(sourceInShell(box.guest!.ref, 'printf "%s|%s" "${VAR_A:-no}" "${VAR_B:-no}"'), "no|val-b");
+  assert.equal(await runInBox(box.name, 'printf "%s|%s" "${VAR_A:-no}" "${VAR_B:-no}"'), "no|val-b");
+});
+
+test("claiming a spare and transferring between projects updates filtered variables", async (t) => {
+  const PROJECT_B = "prj_other";
+  const THREAD_B = "thr_other";
+  const startupValues = { GH_TOKEN: "tok", VAR_A: "val-a", VAR_B: "val-b", SECRET_ALL: "all" };
+  const daemon = await fakeDaemon([startupValues]);
+  t.after(daemon.stop);
+  const accessHandler = simulateWorkerAccess(daemon, startupValues, () => startupValues);
+  let trackedHostId: string | null = null;
+  const { harness, app, state, runInBox, sourceInShell, envFilePath } = await startHarness(daemon.parent, {
+    variables: {
+      [PROJECT]: { names: ["VAR_A"] },
+      [PROJECT_B]: { names: ["VAR_B"], git: false },
+    },
+    extraProjects: [{ id: PROJECT_B, name: "Other project" }],
+    spares: 1,
+    onAccessCall: async (input, hostId) => {
+      if (trackedHostId === null) trackedHostId = hostId;
+      if (hostId !== trackedHostId) return;
+      return accessHandler(input);
+    },
+  });
+  t.after(() => harness.lifecycle.dispose());
+
+  state.threads.set(
+    THREAD_B,
+    {
+      ...makeThreadResponse({ id: THREAD_B, projectId: PROJECT_B, environmentId: "env_b", providerId: "claude-code" }),
+      projectId: PROJECT_B,
+    },
+  );
+  state.systemGit = "logged in";
+  state.machineVariables = ["VAR_A", "VAR_B", "SECRET_ALL"];
+
+  await app.boxes.keepSpares();
+  const spare = await waitUntil("enrolled spare", async () => {
+    const [found] = await app.boxes.list(SPARES);
+    return found?.state === "ready" && found.enrol.state === "enrolled" ? found : null;
+  });
+  trackedHostId = spare.enrol.hostId;
+  await app.boxes.sweep();
+  assert.doesNotMatch(readFileSync(envFilePath(spare.guest!.ref), "utf8"), /VAR_A|VAR_B|SECRET_ALL/);
+  assert.match(readFileSync(envFilePath(spare.guest!.ref), "utf8"), /GH_TOKEN/);
+
+  const claimed = await app.boxes.acquire({ threadId: THREAD, projectId: PROJECT, kind: "linux" });
+  assert.equal(claimed.id, spare.id, "claimed the spare");
+  assert.equal(
+    await runInBox(claimed.name, 'printf "%s|%s|%s|%s" "${GH_TOKEN:-no}" "${VAR_A:-no}" "${VAR_B:-no}" "${SECRET_ALL:-no}"'),
+    "tok|val-a|no|no",
+  );
+
+  await app.boxes.transfer(THREAD, claimed.name, THREAD_B);
+  const transferred = (await app.boxes.find(claimed.id))!;
+  const afterTransfer = await app.boxes.run(THREAD_B, transferred.name, 'printf "%s|%s|%s|%s" "${GH_TOKEN:-no}" "${VAR_A:-no}" "${VAR_B:-no}" "${SECRET_ALL:-no}"');
+  assert.equal(afterTransfer.result.stdout, "no|no|val-b|no");
+  await app.boxes.sweep();
+  assert.equal(
+    sourceInShell(transferred.guest!.ref, 'printf "%s|%s|%s|%s" "${GH_TOKEN:-no}" "${VAR_A:-no}" "${VAR_B:-no}" "${SECRET_ALL:-no}"'),
+    "no|no|val-b|no",
+  );
+});
+
+test("a user's machine keeps all variables unfiltered, including after transfer to a thread", async (t) => {
+  const PROJECT_B = "prj_other";
+  const THREAD_B = "thr_other";
+  const startupValues = { GH_TOKEN: "tok", VAR_A: "val-a", VAR_B: "val-b", SECRET_ALL: "all" };
+  const daemon = await fakeDaemon([startupValues]);
+  t.after(daemon.stop);
+  const { harness, app, state } = await startHarness(daemon.parent, {
+    variables: {
+      [PROJECT_B]: { names: ["VAR_B"], git: false },
+    },
+    extraProjects: [{ id: PROJECT_B, name: "Other project" }],
+    onAccessCall: simulateWorkerAccess(daemon, startupValues, () => startupValues),
+  });
+  t.after(() => harness.lifecycle.dispose());
+
+  state.threads.set(
+    THREAD_B,
+    {
+      ...makeThreadResponse({ id: THREAD_B, projectId: PROJECT_B, environmentId: "env_b", providerId: "claude-code" }),
+      projectId: PROJECT_B,
+    },
+  );
+  state.systemGit = "logged in";
+  state.machineVariables = ["VAR_A", "VAR_B", "SECRET_ALL"];
+
+  const ownMachine = await app.boxes.acquire({ threadId: OPERATOR, projectId: null, kind: "linux", name: "my-box" });
+  const enrolledMachine = await app.boxes.enrolled((await app.boxes.settled(ownMachine)) ?? ownMachine);
+  assert.equal(enrolledMachine.enrol.state, "enrolled");
+  const ownOut = await app.boxes.run(OPERATOR, enrolledMachine.name, 'printf "%s|%s|%s|%s" "${GH_TOKEN:-no}" "${VAR_A:-no}" "${VAR_B:-no}" "${SECRET_ALL:-no}"');
+  assert.equal(ownOut.result.stdout, "tok|val-a|val-b|all");
+
+  await app.boxes.transfer(OPERATOR, enrolledMachine.name, THREAD_B);
+  const transferredMachine = (await app.boxes.find(enrolledMachine.id))!;
+  assert.equal(transferredMachine.usersMachine, true);
+  const machineOut = await app.boxes.run(THREAD_B, transferredMachine.name, 'printf "%s|%s|%s|%s" "${GH_TOKEN:-no}" "${VAR_A:-no}" "${VAR_B:-no}" "${SECRET_ALL:-no}"');
+  assert.equal(machineOut.result.stdout, "tok|val-a|val-b|all");
+});
+
+test("a command sent with names from before a save, and written after it, is followed by a sweep that takes the removed name out", async (t) => {
+  const startupValues = { VAR_A: "val-a" };
+  const daemon = await fakeDaemon([startupValues]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, runInBox, envFilePath } = await startHarness(daemon.parent, {
+    variables: { [PROJECT]: { git: false, names: ["VAR_A"] } },
+    onAccessCall: simulateWorkerAccess(daemon, startupValues, () => startupValues),
+  });
+  t.after(() => harness.lifecycle.dispose());
+  state.systemGit = "not logged in";
+  state.machineVariables = ["VAR_A"];
+  const box = await acquire();
+  await app.boxes.sweep();
+  const envFile = () => readFileSync(envFilePath(box.guest!.ref), "utf8");
+  assert.match(envFile(), /VAR_A/);
+
+  const lateCommand = "echo late";
+  let sent = () => {};
+  const commandSent = new Promise<void>((resolve) => (sent = resolve));
+  let arrive = () => {};
+  const mayArrive = new Promise<void>((resolve) => (arrive = resolve));
+  const transportsOf = state.backend!.transports.bind(state.backend!);
+  state.backend!.transports = async (guest, kind) => {
+    const transports = await transportsOf(guest, kind);
+    const command = transports.command!;
+    return {
+      ...transports,
+      command: Object.assign(Object.create(command) as typeof command, {
+        run: async (script: string, options: Parameters<typeof command.run>[1]) => {
+          if (script.includes(lateCommand)) {
+            sent();
+            await mayArrive;
+          }
+          return command.run(script, options);
+        },
+      }),
+    };
+  };
+  const late = runInBox(box.name, lateCommand);
+  await commandSent;
+  const document = app.configuration.exported();
+  assert.equal((await app.configuration.apply({ ...document, variables: { [PROJECT]: { git: false } } }, document.revision)).ok, true);
+  await waitUntil("the save's rewrite", async () => !envFile().includes("VAR_A"));
+  await app.boxes.sweep();
+  arrive();
+  await late;
+  assert.match(envFile(), /VAR_A/);
+
+  await app.boxes.sweep();
+  assert.doesNotMatch(envFile(), /VAR_A/);
 });
