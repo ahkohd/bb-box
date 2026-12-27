@@ -11082,13 +11082,16 @@ test("an unanswered box after a failed start reports silence in tools, CLI text 
   world.backend!.startFailsAfterPower = new Error("Port 22 never opened.");
   const startFailed = await tool("box_start", { box: box.name });
   assert.equal(isError(startFailed), true);
+  assert.doesNotMatch(text(startFailed), /what is in its memory|turns it off/);
 
   const listTool = text(await tool("box_list", {}));
   assert.match(listTool, /running, does not answer; since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC, last error: .*Port 22 never opened/);
+  assert.doesNotMatch(listTool, /loses its memory|turns it off/);
 
   const statusTool = text(await tool("box_status", { box: box.name }));
   assert.match(statusTool, /State: running, does not answer/);
   assert.match(statusTool, /Reach: does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\. Last error: .*Port 22 never opened/);
+  assert.doesNotMatch(statusTool, /what is in its memory|turns it off/);
   assert.match(statusTool, /box_start with box/);
   assert.match(statusTool, /box_stop with box/);
 
@@ -11164,29 +11167,43 @@ test("on a keepsSession backend, tools and CLI state that stopping an unanswered
 
   backend.faults.silent = box.guest!.ref;
   backend.startFailsAfterPower = new Error("Port 22 never opened.");
-  assert.equal(isError(await tool("box_start", { box: box.name })), true);
+  const startFailed = await tool("box_start", { box: box.name });
+  assert.equal(isError(startFailed), true);
+  assert.match(text(startFailed), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
+
+  const listTool = text(await tool("box_list", {}));
+  assert.match(listTool, /stopping turns it off and loses its memory unless it answers at the stop/);
 
   const statusTool = text(await tool("box_status", { box: box.name }));
-  assert.match(statusTool, /Stopping it turns it off without keeping what is in its memory, and its next start boots it\./);
-  assert.match(statusTool, /turns it off without keeping what is in its memory so its next start boots it\./);
+  assert.match(statusTool, /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
+  assert.match(statusTool, /turns it off and loses what is in its memory unless it answers at the stop\./);
 
   const cliStatus = await harness.behavior.runCli(["status", box.name, "--thread", THREAD]);
   assert.equal(cliStatus.exitCode, 0);
-  assert.match(cliStatus.stdout ?? "", /Stopping it turns it off without keeping what is in its memory, and its next start boots it\./);
+  assert.match(cliStatus.stdout ?? "", /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
 
   const runRefused = await tool("box_run", { box: box.name, command: "true" });
   assert.equal(isError(runRefused), true);
-  assert.match(text(runRefused), /Stopping it turns it off without keeping what is in its memory, and its next start boots it\./);
+  assert.match(text(runRefused), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
 
   const stoppedReply = text(await tool("box_stop", { box: box.name }));
-  assert.match(stoppedReply, /It was turned off without keeping what was in its memory; its disk stays and its next start boots it\./);
+  assert.match(stoppedReply, /It did not answer at the stop, so it was turned off and what was in its memory was lost; its disk stays and its next start boots it\./);
   assert.equal(stopCalls, 1);
   assert.deepEqual(powerOffCalls, [{ ref: box.guest!.ref, discardSession: true }]);
 
   backend.startFailsAfterPower = new Error("Port 22 never opened.");
   assert.equal(isError(await tool("box_start", { box: box.name })), true);
+  backend.faults.silent = undefined;
+  const keptReply = text(await tool("box_stop", { box: box.name }));
+  assert.match(keptReply, /It answered at the stop, so its session was kept and its next start resumes it\./);
+  assert.equal(stopCalls, 2);
+  assert.equal(powerOffCalls.length, 1);
+
+  backend.faults.silent = box.guest!.ref;
+  backend.startFailsAfterPower = new Error("Port 22 never opened.");
+  assert.equal(isError(await tool("box_start", { box: box.name })), true);
   const cliStop = await harness.behavior.runCli(["stop", box.name, "--thread", THREAD]);
   assert.equal(cliStop.exitCode, 0);
-  assert.match(cliStop.stdout ?? "", /It was turned off without keeping what was in its memory; its disk stays and its next start boots it\./);
+  assert.match(cliStop.stdout ?? "", /It did not answer at the stop, so it was turned off and what was in its memory was lost; its disk stays and its next start boots it\./);
   assert.equal(powerOffCalls.length, 2);
 });

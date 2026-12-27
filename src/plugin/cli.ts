@@ -5,7 +5,7 @@ import { wholeCardsOn } from "./whole-cards.ts";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { PluginCliError, cliCommand, defineCli, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
-import { BoxError, OPERATOR, SPARES, describeError, holderWords, isAcquiring, type BoxRecord } from "../core/boxes.ts";
+import { BoxError, OPERATOR, SPARES, describeError, holderWords, isAcquiring, stopOutcomeWords, type BoxRecord } from "../core/boxes.ts";
 import { effectiveMachineDeleteHome, homeNotDeletedWords, keptHomeThreadNotice, readHomeVolumeNow } from "../core/kept-home.ts";
 import { EVERYONE, NONE_SERVES_THREAD } from "../core/reserved.ts";
 import { kindsSetWords } from "../core/backend-kinds.ts";
@@ -363,7 +363,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             const list = options.all ? await boxes.all() : await boxes.list(threadOf(options.thread, ctx));
             if (options.json) return json(list.map((box) => ({ ...app.view(box), thread: box.threadId })));
             if (!list.length) return out(options.all ? "There are no boxes." : "This thread has no boxes.");
-            return out(list.map((box) => (options.all ? `${boxLine(box, app.reachOf(box))} [${listHolderWords(box.threadId)}]` : boxLine(box, app.reachOf(box)))).join("\n"));
+            return out(list.map((box) => (options.all ? `${boxLine(box, app.reachOf(box), boxes.stopTurnsOff(box))} [${listHolderWords(box.threadId)}]` : boxLine(box, app.reachOf(box), boxes.stopTurnsOff(box)))).join("\n"));
           },
         }),
         acquire: cliCommand({
@@ -462,7 +462,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             const machines = (await boxes.list(OPERATOR)).filter((box) => box.state !== "releasing" || box.deleteHome === true).sort((a, b) => a.createdAt - b.createdAt);
             if (options.json) return json(machines.map(app.view));
             if (!machines.length) return out("You have no machines. bb box machines add <kind> adds one.");
-            return out(machines.map((box) => boxLine(box, app.reachOf(box))).join("\n"));
+            return out(machines.map((box) => boxLine(box, app.reachOf(box), boxes.stopTurnsOff(box))).join("\n"));
           },
         }),
         "machines add": cliCommand({
@@ -651,10 +651,8 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const owner = options.machine ? OPERATOR : threadOf(options.thread, ctx);
               const found = await boxes.get(owner, positionals.box);
               const idle = options.force ? await app.threadsOn(found) : await app.checkInUse(found, "Stopping");
-              const turnedOff = boxes.stopTurnsOff(found);
-              const box = await boxes.stop(owner, found.id, ctx.signal, BY_COMMAND);
-              const how = turnedOff ? " It was turned off without keeping what was in its memory; its disk stays and its next start boots it." : "";
-              return out(`Box ${box.name} is stopped.${how}${idleWords(idle, true)}`);
+              const { box, how } = await boxes.stopResult(owner, found.id, ctx.signal, BY_COMMAND);
+              return out(`Box ${box.name} is stopped.${stopOutcomeWords(how)}${idleWords(idle, true)}`);
             }),
         }),
         start: cliCommand({

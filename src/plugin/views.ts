@@ -591,7 +591,7 @@ function silentStatus(box: BoxRecord, reach?: ReachView | null): { readonly sinc
   return null;
 }
 
-export function boxLine(box: BoxRecord, reach?: ReachView | null): string {
+export function boxLine(box: BoxRecord, reach?: ReachView | null, stopTurnsOff = false): string {
   const size = sizeWords(box);
   const unanswered = unansweredOf(box);
   const silent = silentStatus(box, reach);
@@ -603,6 +603,7 @@ export function boxLine(box: BoxRecord, reach?: ReachView | null): string {
         ? `since ${utc(silent.since)}, last error: ${trimStop(silent.error)}`
         : `does not answer since ${utc(silent.since)}, last error: ${trimStop(silent.error)}`,
     );
+    if (stopTurnsOff) parts.push("stopping turns it off and loses its memory unless it answers at the stop");
   }
   if (box.state === "ready") {
     const lastStart = box.timings[`${START}total`];

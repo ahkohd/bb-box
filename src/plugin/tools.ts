@@ -10,7 +10,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { z } from "zod";
-import { ONLY_THE_USER_RELEASES, ONLY_THE_USER_RELEASES_USERS_MACHINE, BoxError, ChangedHands, OPERATOR, SPARES, describeErrorForAgent, errorForAgent, isAcquiring, isUnansweredStart, unansweredErrorForAgent, usersMachineRefusal, usersMachineWarning, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
+import { ONLY_THE_USER_RELEASES, ONLY_THE_USER_RELEASES_USERS_MACHINE, BoxError, ChangedHands, OPERATOR, SPARES, describeErrorForAgent, errorForAgent, isAcquiring, isUnansweredStart, stopOutcomeWords, unansweredErrorForAgent, usersMachineRefusal, usersMachineWarning, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
 import { kindsSetForAgent } from "../core/backend-kinds.ts";
 import { namedOnlyKindLine } from "../core/only-when-named.ts";
 import { boxFileSum, readStream, settlePart, writePart, type FileSum } from "../core/copy.ts";
@@ -153,7 +153,7 @@ function reachSeenByAgent(reach: ReachView | null | undefined): ReachView | null
 function unansweredHints(box: BoxRecord, app: BbBox): string[] {
   const backend = app.backends.get(box.backend);
   const stopHint = app.boxes.stopTurnsOff(box)
-    ? `box_start with box "${box.name}" checks whether it answers, and box_stop with box "${box.name}" turns it off without keeping what is in its memory so its next start boots it.`
+    ? `box_start with box "${box.name}" checks whether it answers, and box_stop with box "${box.name}" turns it off and loses what is in its memory unless it answers at the stop.`
     : `box_start with box "${box.name}" checks whether it answers, and box_stop with box "${box.name}" stops it.`;
   return [
     ...(app.boxes.canStopStart(box) ? [stopHint] : []),
@@ -826,9 +826,9 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const lines: string[] = [];
         // The box this thread runs on comes first, unless it is the thread's own and listed below (036).
         if (machine && !list.some((box) => box.id === machine.id)) {
-          lines.push(`The machine this thread runs on:\n${boxLine(seenByAgent(machine), reachSeenByAgent(app.reachOf(machine)))}; ${ownerWords(machine)}`);
+          lines.push(`The machine this thread runs on:\n${boxLine(seenByAgent(machine), reachSeenByAgent(app.reachOf(machine)), app.boxes.stopTurnsOff(machine))}; ${ownerWords(machine)}`);
         }
-        lines.push(list.length ? `This thread's boxes:\n${list.map((box) => boxLine(seenByAgent(box), reachSeenByAgent(app.reachOf(box)))).join("\n")}` : "This thread has no boxes.");
+        lines.push(list.length ? `This thread's boxes:\n${list.map((box) => boxLine(seenByAgent(box), reachSeenByAgent(app.reachOf(box)), app.boxes.stopTurnsOff(box))).join("\n")}` : "This thread has no boxes.");
         lines.push(
           kinds.length
             ? `Kinds:\n${kinds.map((kind) => `- ${kind.id}: ${kind.label}${kind.gpu ? " (GPU)" : ""}. ${kind.description} Sizes: ${kindSizesText(kind)}. ${[adminText(kind), dockerText(kind), kindResizeText(kind), kindSnapshotText(kind)].filter(Boolean).join(" ")} On: ${offersText(kind)}.${kind.onlyWhenNamed ? ` ${namedOnlyKindLine(kind.offers.map((offer) => offer.name))}` : ""}${placementText(kind)}${devicesText(kind)}${gpuRoomText(kind, kinds)}${gpuPartsText(kind)}${cardReachText(kind)}${imagesText(images, kind.id)}`).join("\n")}`
@@ -1303,10 +1303,8 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const { box: found, runsOn } = await app.resolve(id, ref, signal);
         if (runsOn) throw runsOnRefusal(found, "stop");
         const idle = await app.checkInUse(found, "Stopping");
-        const turnedOff = boxes.stopTurnsOff(found);
-        const box = await boxes.stop(id, found.id, signal, byAgent(id));
-        const how = turnedOff ? " It was turned off without keeping what was in its memory; its disk stays and its next start boots it." : "";
-        return `Box ${box.name} is stopped.${how}${idleWords(idle, true)}${next(`box_start with box "${box.name}" starts it.`, ...whenDone(box, app.backends.get(box.backend)))}`;
+        const { box, how } = await boxes.stopResult(id, found.id, signal, byAgent(id));
+        return `Box ${box.name} is stopped.${stopOutcomeWords(how)}${idleWords(idle, true)}${next(`box_start with box "${box.name}" starts it.`, ...whenDone(box, app.backends.get(box.backend)))}`;
       } catch (error) {
         return failure(error, "Stopping the box");
       }

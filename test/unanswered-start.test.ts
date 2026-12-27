@@ -527,7 +527,7 @@ test("a short silence of a healthy ready box does not appear in views until a la
   assert.doesNotMatch(boxDetail(box, undefined, backReach), /does not answer/);
 });
 
-function qemuHarness() {
+function qemuHarness(extra: Partial<BoxesDeps> = {}) {
   const root = tempDir("unanswered-qemu");
   const kv = new MemoryStorage();
   const backendStorage = scopedStorage(kv, "backend/proxmox-qemu/");
@@ -624,6 +624,7 @@ function qemuHarness() {
     unenrol: async () => {},
     logError: () => {},
     now: clock.now,
+    ...extra,
   });
   return {
     backend,
@@ -655,24 +656,32 @@ test("on Proxmox QEMU, stopping an unanswered box after a failed start turns the
   assert.ok(h.proxmox.guests.get(vmid)!.config.vmstate);
 
   h.setGuestAnswers(false);
-  await assert.rejects(h.boxes.start(THREAD, ready.id, undefined, BY_PERSON));
+  await assert.rejects(
+    h.boxes.start(THREAD, ready.id, undefined, BY_PERSON),
+    /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./,
+  );
 
   const unanswered = (await h.boxes.find(ready.id))!;
   assert.equal(unanswered.state, "starting");
   assert.equal(isUnansweredStart(unanswered), true);
   assert.equal(h.boxes.stopTurnsOff(unanswered), true);
   assert.match(
+    boxLine(unanswered, h.reach.reach(unanswered), h.boxes.stopTurnsOff(unanswered)),
+    /stopping turns it off and loses its memory unless it answers at the stop/,
+  );
+  assert.match(
     boxDetail(unanswered, undefined, h.reach.reach(unanswered), h.boxes.stopTurnsOff(unanswered)),
-    /Stopping it turns it off without keeping what is in its memory, and its next start boots it\./,
+    /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./,
   );
   await assert.rejects(
     h.boxes.run(THREAD, unanswered.id, "echo hi"),
-    /Stopping it turns it off without keeping what is in its memory, and its next start boots it\./,
+    /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./,
   );
 
   h.proxmox.calls.length = 0;
-  const stopped = await h.boxes.stop(THREAD, unanswered.id, undefined, BY_PERSON);
+  const { box: stopped, how } = await h.boxes.stopResult(THREAD, unanswered.id, undefined, BY_PERSON);
   assert.equal(stopped.state, "stopped");
+  assert.equal(how, "turned-off");
   assert.equal(stopped.stopForkSafety ?? null, null);
   assert.equal(
     h.proxmox.calls.filter((call) => call.method === "POST" && call.path === `/nodes/pve/qemu/${vmid}/status/stop`).length,
@@ -687,7 +696,7 @@ test("on Proxmox QEMU, stopping an unanswered box after a failed start turns the
   assert.equal(vm.config.lock, undefined);
   assert.equal(vm.config.vmstate, undefined);
   const stoppedEvent = h.log.latest(unanswered.id, ["stopped"]);
-  assert.match(stoppedEvent?.words ?? "", /Turned it off without keeping what was in its memory/);
+  assert.match(stoppedEvent?.words ?? "", /It did not answer at the stop, so it was turned off and what was in its memory was lost/);
 
   h.setGuestAnswers(true);
   const started = await h.boxes.start(THREAD, unanswered.id, undefined, BY_PERSON);
@@ -697,7 +706,7 @@ test("on Proxmox QEMU, stopping an unanswered box after a failed start turns the
   assert.equal(h.reach.reach(started).is, "answers");
 });
 
-test("on Proxmox QEMU, a ready silent box still hibernates on stop, then turns off on stop once its next start fails", async (t) => {
+test("on Proxmox QEMU, full path: ready, silent, stop hibernates, start fails, stop turns off, start cold boots to ready", async (t) => {
   const h = qemuHarness();
   t.after(() => h.dispose());
 
@@ -715,8 +724,9 @@ test("on Proxmox QEMU, a ready silent box still hibernates on stop, then turns o
   assert.equal(h.boxes.stopTurnsOff(ready), false);
 
   h.proxmox.calls.length = 0;
-  const hibernated = await h.boxes.stop(THREAD, ready.id, undefined, BY_PERSON);
+  const { box: hibernated, how: firstHow } = await h.boxes.stopResult(THREAD, ready.id, undefined, BY_PERSON);
   assert.equal(hibernated.state, "stopped");
+  assert.equal(firstHow, "ordinary");
   assert.equal(
     h.proxmox.calls.filter((call) => call.method === "POST" && call.path === `/nodes/pve/qemu/${vmid}/status/suspend`).length,
     1,
@@ -728,14 +738,136 @@ test("on Proxmox QEMU, a ready silent box still hibernates on stop, then turns o
   assert.equal(h.proxmox.guests.get(vmid)!.config.lock, "suspended");
   assert.ok(h.proxmox.guests.get(vmid)!.config.vmstate);
 
-  await assert.rejects(h.boxes.start(THREAD, ready.id, undefined, BY_PERSON));
+  await assert.rejects(
+    h.boxes.start(THREAD, ready.id, undefined, BY_PERSON),
+    /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop/,
+  );
   const unanswered = (await h.boxes.find(ready.id))!;
   assert.equal(isUnansweredStart(unanswered), true);
   assert.equal(h.boxes.stopTurnsOff(unanswered), true);
 
   h.proxmox.calls.length = 0;
-  const poweredOff = await h.boxes.stop(THREAD, unanswered.id, undefined, BY_PERSON);
+  const { box: poweredOff, how: secondHow } = await h.boxes.stopResult(THREAD, unanswered.id, undefined, BY_PERSON);
   assert.equal(poweredOff.state, "stopped");
+  assert.equal(secondHow, "turned-off");
+  assert.equal(
+    h.proxmox.calls.filter((call) => call.method === "POST" && call.path === `/nodes/pve/qemu/${vmid}/status/stop`).length,
+    1,
+  );
+  assert.equal(
+    h.proxmox.calls.filter((call) => call.method === "POST" && call.path === `/nodes/pve/qemu/${vmid}/status/suspend`).length,
+    0,
+  );
+  assert.equal(h.proxmox.guests.get(vmid)!.config.lock, undefined);
+  assert.equal(h.proxmox.guests.get(vmid)!.config.vmstate, undefined);
+
+  h.setGuestAnswers(true);
+  const booted = await h.boxes.start(THREAD, unanswered.id, undefined, BY_PERSON);
+  assert.equal(booted.state, "ready");
+  assert.ok(booted.timings["start.boot"] !== undefined);
+  assert.equal(booted.timings["start.resume"], undefined);
+});
+
+test("on Proxmox QEMU, if an unanswered box answers at the stop, ordinary stop hibernates it and the next start resumes its session", async (t) => {
+  const h = qemuHarness();
+  t.after(() => h.dispose());
+
+  const acquired = await h.boxes.acquire({ threadId: THREAD, projectId: null, kind: "windows-desktop", who: BY_PERSON });
+  const ready = (await h.boxes.settled(acquired))!;
+  const vmid = Number(ready.guest!.ref);
+  await h.boxes.stop(THREAD, ready.id, undefined, BY_PERSON);
+
+  h.setGuestAnswers(false);
+  await assert.rejects(h.boxes.start(THREAD, ready.id, undefined, BY_PERSON));
+  const unanswered = (await h.boxes.find(ready.id))!;
+  assert.equal(isUnansweredStart(unanswered), true);
+
+  h.setGuestAnswers(true);
+  h.proxmox.calls.length = 0;
+  const { box: stopped, how } = await h.boxes.stopResult(THREAD, unanswered.id, undefined, BY_PERSON);
+  assert.equal(stopped.state, "stopped");
+  assert.equal(how, "kept-session");
+  assert.equal(
+    h.proxmox.calls.filter((call) => call.method === "POST" && call.path === `/nodes/pve/qemu/${vmid}/status/suspend`).length,
+    1,
+  );
+  assert.equal(
+    h.proxmox.calls.filter((call) => call.method === "POST" && call.path === `/nodes/pve/qemu/${vmid}/status/stop`).length,
+    0,
+  );
+  assert.equal(h.proxmox.guests.get(vmid)!.config.lock, "suspended");
+  assert.ok(h.proxmox.guests.get(vmid)!.config.vmstate);
+  assert.match(h.log.latest(unanswered.id, ["stopped"])?.words ?? "", /It answered at the stop, so its session was kept/);
+
+  const resumed = await h.boxes.start(THREAD, unanswered.id, undefined, BY_PERSON);
+  assert.equal(resumed.state, "ready");
+  assert.ok(resumed.timings["start.resume"] !== undefined);
+  assert.equal(resumed.timings["start.boot"], undefined);
+});
+
+test("on Proxmox QEMU, a hanging stop probe ends at its limit and turns the guest off, and caller cancel during the probe stops nothing", async (t) => {
+  const h = qemuHarness({ stopProbeMs: 60 });
+  t.after(() => h.dispose());
+
+  const acquired = await h.boxes.acquire({ threadId: THREAD, projectId: null, kind: "windows-desktop", who: BY_PERSON });
+  const ready = (await h.boxes.settled(acquired))!;
+  const vmid = Number(ready.guest!.ref);
+  await h.boxes.stop(THREAD, ready.id, undefined, BY_PERSON);
+
+  h.setGuestAnswers(false);
+  await assert.rejects(h.boxes.start(THREAD, ready.id, undefined, BY_PERSON));
+  const unanswered = (await h.boxes.find(ready.id))!;
+  assert.equal(isUnansweredStart(unanswered), true);
+
+  const origTransports = h.backend.transports.bind(h.backend);
+  let onProbeEnter: (() => void) | null = null;
+  let probeAborted = false;
+  (h.backend as unknown as { -readonly [K in keyof Backend]: Backend[K] }).transports = async (guest) => {
+    const found = await origTransports(guest);
+    if (!found.command) return found;
+    return {
+      ...found,
+      command: {
+        ...found.command,
+        probe: (sig?: AbortSignal) =>
+          new Promise<boolean>(() => {
+            onProbeEnter?.();
+            sig?.addEventListener("abort", () => {
+              probeAborted = true;
+            });
+          }),
+      },
+    };
+  };
+
+  h.proxmox.calls.length = 0;
+  const entered = new Promise<void>((resolve) => {
+    onProbeEnter = resolve;
+  });
+  const caller = new AbortController();
+  const cancelling = h.boxes.stopResult(THREAD, unanswered.id, caller.signal, BY_PERSON);
+  await Promise.race([entered, cancelling.catch(() => undefined)]);
+  caller.abort(new Error("caller cancelled"));
+  await assert.rejects(cancelling, /caller cancelled/);
+  assert.equal(probeAborted, true);
+  assert.equal(
+    h.proxmox.calls.filter((call) => call.method === "POST" && (call.path.endsWith("/status/stop") || call.path.endsWith("/status/suspend"))).length,
+    0,
+  );
+  const stillUnanswered = (await h.boxes.find(unanswered.id))!;
+  assert.equal(stillUnanswered.state, "starting");
+  assert.equal(isUnansweredStart(stillUnanswered), true);
+  assert.equal(h.proxmox.guests.get(vmid)!.status, "running");
+
+  probeAborted = false;
+  onProbeEnter = null;
+  h.proxmox.calls.length = 0;
+  const startedAt = Date.now();
+  const { box: stopped, how } = await h.boxes.stopResult(THREAD, unanswered.id, undefined, BY_PERSON);
+  assert.ok(Date.now() - startedAt < 2_000);
+  assert.equal(probeAborted, true);
+  assert.equal(stopped.state, "stopped");
+  assert.equal(how, "turned-off");
   assert.equal(
     h.proxmox.calls.filter((call) => call.method === "POST" && call.path === `/nodes/pve/qemu/${vmid}/status/stop`).length,
     1,

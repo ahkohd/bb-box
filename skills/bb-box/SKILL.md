@@ -17,9 +17,11 @@ and the last error. While in that condition, `box_stop`, `box_start` (which
 checks whether the running guest answers without restarting it) and
 `box_release` work; commands, file copies, snapshots, resizes and child
 threads are refused until it answers. On a backend whose ordinary stop keeps
-a box's session, `box_stop` on a box in that condition turns it off without
-keeping what is in its memory, keeping its disk, so its next start boots it;
-a ready box that stops answering keeps the ordinary stop. For a ready box
+a box's session, `box_stop` on a box in that condition probes it once more
+(for up to 10 s): if it answers, the ordinary stop runs and keeps its
+session; if it does not answer, it is turned off and what is in its memory
+is lost while its disk stays, so its next start boots it. The reply says
+which happened. A ready box that stops answering keeps the ordinary stop. For a ready box
 that stops answering, `box_run` reports the failure at once, and `box_list`
 and `box_status` show the silence once a later check also fails at least 1
 minute after the first failure; the words clear automatically once it

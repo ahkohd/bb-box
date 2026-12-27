@@ -596,7 +596,27 @@ export function unansweredErrorForAgent(unanswered: UnansweredGuest): string {
   return unanswered.agentError ?? factsOnly(unanswered.error, "It did not answer.");
 }
 
-export const UNANSWERED_STOP_TURNS_OFF = "Stopping it turns it off without keeping what is in its memory, and its next start boots it.";
+export const UNANSWERED_STOP_PROBE_MS = 10_000;
+
+export const UNANSWERED_STOP_TURNS_OFF = "Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it.";
+
+export type StopHow = "ordinary" | "turned-off" | "kept-session";
+
+export interface StoppedBox {
+  readonly box: BoxRecord;
+  readonly how: StopHow;
+}
+
+const STOP_OUTCOME_SENTENCES: Readonly<Record<StopHow, string>> = {
+  ordinary: "",
+  "turned-off": "It did not answer at the stop, so it was turned off and what was in its memory was lost; its disk stays and its next start boots it.",
+  "kept-session": "It answered at the stop, so its session was kept and its next start resumes it.",
+};
+
+export function stopOutcomeWords(how: StopHow): string {
+  const words = STOP_OUTCOME_SENTENCES[how];
+  return words ? ` ${words}` : "";
+}
 
 export function unansweredRefusal(box: Pick<BoxRecord, "name">, unanswered: UnansweredGuest, forAgent = false, stopTurnsOff = false): string {
   const error = sentence(forAgent ? unansweredErrorForAgent(unanswered) : unanswered.error);
@@ -828,6 +848,7 @@ export interface BoxesDeps {
   log?(message: string): void;
   /** How long a command waits for its box to finish enrolling, or reconnecting after a start. */
   readonly enrolWaitMs?: number;
+  readonly stopProbeMs?: number;
   readonly forkWaitMs?: number;
   readonly sharedIosByDefault?: boolean;
   readonly events?: BoxLog;
@@ -4763,19 +4784,56 @@ export class Boxes {
 
   /** Stops a box to free memory while keeping its disk. */
   async stop(threadId: string, ref: string, signal?: AbortSignal, who: Actor = UNKNOWN_ACTOR): Promise<BoxRecord> {
+    return (await this.stopResult(threadId, ref, signal, who)).box;
+  }
+
+  async stopResult(threadId: string, ref: string, signal?: AbortSignal, who: Actor = UNKNOWN_ACTOR): Promise<StoppedBox> {
     const box = await this.get(threadId, ref);
     return this.#chain(box.id, () => this.#stop(box, signal, who));
   }
 
-  async #stop(box: BoxRecord, signal?: AbortSignal, who: Actor = UNKNOWN_ACTOR): Promise<BoxRecord> {
+  async #probeBeforePowerOff(backend: Backend, guest: Guest, kind: string, signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted();
+    const timeoutMs = this.#deps.stopProbeMs ?? UNANSWERED_STOP_PROBE_MS;
+    const controller = new AbortController();
+    const onAbort = () => controller.abort(signal?.reason);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(new Error("Timed out")), timeoutMs);
+    try {
+      const { command } = await backend.transports(guest, kind);
+      if (!command) return true;
+      const probe = command.probe(controller.signal).catch((error) => {
+        if (signal?.aborted) throw error;
+        return false;
+      });
+      const timedOut = new Promise<false>((resolve) => {
+        controller.signal.addEventListener("abort", () => resolve(false), { once: true });
+      });
+      const answered = await Promise.race([probe, timedOut]);
+      if (signal?.aborted) signal.throwIfAborted();
+      return answered;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return false;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  async #stop(box: BoxRecord, signal?: AbortSignal, who: Actor = UNKNOWN_ACTOR): Promise<StoppedBox> {
     const current = await this.#stamped(await this.#stillHeld(box), signal);
     const { stop } = this.#stopStart(current);
-    if (current.state === "stopped") return current;
+    if (current.state === "stopped") return { box: current, how: "ordinary" };
     const wasUnanswered = unansweredOf(current);
     if (!wasUnanswered) this.#require(current, "ready");
     const backend = this.#deps.backends.get(current.backend);
-    const turnsOff = !!(wasUnanswered && backend?.keepsSession?.(current.kind) && backend.powerOff);
-    const reading = wasUnanswered ? null : await this.#forkSafetyAtStop(current, signal);
+    const mayTurnOff = !!(wasUnanswered && backend?.keepsSession?.(current.kind) && backend.powerOff);
+    const answeredAtStop = mayTurnOff ? await this.#probeBeforePowerOff(backend!, current.guest!, current.kind, signal) : false;
+    if (answeredAtStop) this.#deps.reach?.answered(current);
+    const turnsOff = mayTurnOff && !answeredAtStop;
+    const how: StopHow = !mayTurnOff ? "ordinary" : turnsOff ? "turned-off" : "kept-session";
+    const reading = wasUnanswered && !answeredAtStop ? null : await this.#forkSafetyAtStop(current, signal);
     this.#require((await this.#move(current, "stopping")) ?? { ...current, state: "releasing" }, "stopping");
     this.#event(current, "stop-asked", who);
     try {
@@ -4795,13 +4853,8 @@ export class Boxes {
     }
     const kept = reading ? await this.#keptAtStop(current, reading, signal) : null;
     const stopped = (await this.#move(current, "stopped", undefined, undefined, { stopForkSafety: kept })) ?? current;
-    this.#event(
-      current,
-      "stopped",
-      who,
-      turnsOff ? { words: "Turned it off without keeping what was in its memory; its disk stays and its next start boots it." } : undefined,
-    );
-    return stopped;
+    this.#event(current, "stopped", who, how === "ordinary" ? undefined : { words: STOP_OUTCOME_SENTENCES[how] });
+    return { box: stopped, how };
   }
 
   async #afterUnansweredStopFailure(current: BoxRecord, wasUnanswered: UnansweredGuest, signal: AbortSignal | undefined, who: Actor): Promise<Observation> {
@@ -5131,13 +5184,17 @@ export class Boxes {
             }
           } else {
             const since = previousUnanswered?.since ?? this.#now();
+            const agentError = agentSaid ?? describeErrorForAgent(error, "Starting the box");
             const recorded = await this.update(latest, (c) =>
               c.state === "starting" && c.guest
-                ? { unanswered: { since, error: said, agentError: agentSaid ?? describeErrorForAgent(error, "Starting the box") } }
+                ? { unanswered: { since, error: said, agentError } }
                 : {},
             );
             if (recorded && isUnansweredStart(recorded)) {
               this.#deps.reach?.failed(recorded, said, { since, confirmed: true });
+              if (this.stopTurnsOff(recorded)) {
+                throw new BoxError("not_ready", `${sentence(said)} ${UNANSWERED_STOP_TURNS_OFF}`, `${sentence(agentError)} ${UNANSWERED_STOP_TURNS_OFF}`);
+              }
             }
           }
         } else if (observation.state === "unknown" && previousUnanswered) {
@@ -5146,6 +5203,10 @@ export class Boxes {
           );
           if (restored && isUnansweredStart(restored)) {
             this.#deps.reach?.failed(restored, previousUnanswered.error, { since: previousUnanswered.since, confirmed: true });
+            if (this.stopTurnsOff(restored)) {
+              const agentError = agentSaid ?? describeErrorForAgent(error, "Starting the box");
+              throw new BoxError("not_ready", `${sentence(said)} ${UNANSWERED_STOP_TURNS_OFF}`, `${sentence(agentError)} ${UNANSWERED_STOP_TURNS_OFF}`);
+            }
           }
         }
       }

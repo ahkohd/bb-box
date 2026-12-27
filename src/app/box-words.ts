@@ -318,7 +318,7 @@ export function reachNotice(box: BoxView, now: number): ReachNotice | null {
     words: [
       asSentence(silent.error),
       `Since ${clock(silent.since)}, ${PRODUCT} cannot reach it${where}, so it cannot read it or run commands in it.`,
-      `You can still stop, start or release it: those go through ${box.backendLabel}.${box.stopTurnsOff ? " Stopping it turns it off without keeping what is in its memory, and its next start boots it." : ""}`,
+      `You can still stop, start or release it: those go through ${box.backendLabel}.${box.stopTurnsOff ? " Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it." : ""}`,
     ].join(" "),
     next: silent.checking ? `${PRODUCT} is checking it now.` : silent.nextCheckAt !== null ? `${PRODUCT} checks again in ${span(Math.max(0, silent.nextCheckAt - now))}.` : "",
   };
