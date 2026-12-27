@@ -8432,12 +8432,15 @@ test("a resize that restarts the box asks first while the box's own thread works
 });
 
 test("a box that does not answer still stops through its backend, and is no longer marked so once it is seen stopped (069 G20, lead decision)", async (t) => {
-  const { harness, app, tool, world } = await start();
+  let clock = Date.UTC(2026, 9, 3, 12, 0, 0);
+  const { harness, app, tool, world } = await start(undefined, { now: () => clock });
   t.after(() => harness.lifecycle.dispose());
   await tool("box_acquire", { kind: "linux" });
   const box = await app.boxes.enrolled(await only(app));
   world.backend!.faults.silent = box.guest!.ref;
   assert.ok(isError(await tool("box_run", { box: box.name, command: "true" })));
+  clock += 60_000;
+  await app.reach.checkNow(box);
   const before = (await harness.behavior.callRpc("boxPage", { box: box.id })) as { box: { reach: { is: string } } };
   assert.equal(before.box.reach.is, "not-answering");
   const stopped = (await harness.behavior.callRpc("stop", { threadId: THREAD, box: box.name })) as { box: { state: string; reach: { is: string } }; error: string | null };
@@ -11206,4 +11209,58 @@ test("on a keepsSession backend, tools and CLI state that stopping an unanswered
   assert.equal(cliStop.exitCode, 0);
   assert.match(cliStop.stdout ?? "", /It did not answer at the stop, so it was turned off and what was in its memory was lost; its disk stays and its next start boots it\./);
   assert.equal(powerOffCalls.length, 2);
+});
+
+test("an unconfirmed first missed check on a ready box does not mark it not-answering in reachOf, panel state or boxPage until a later check confirms it (#1783)", async (t) => {
+  let clock = Date.UTC(2026, 9, 3, 12, 0, 0);
+  const { harness, app, tool, world } = await start(undefined, { now: () => clock });
+  t.after(() => harness.lifecycle.dispose());
+  await tool("box_acquire", { kind: "linux" });
+  const box = await app.boxes.enrolled(await only(app));
+
+  const backend = world.backend!;
+  const origTransports = backend.transports.bind(backend);
+  let probeFails = true;
+  let probeRan = false;
+  (backend as unknown as { -readonly [K in keyof Backend]: Backend[K] }).transports = async (guest, kind) => {
+    const found = await origTransports(guest, kind);
+    if (!found.command) return found;
+    return {
+      ...found,
+      command: {
+        ...found.command,
+        run: async () => ({ exitCode: null, stdout: "", stderr: "", timedOut: true, truncated: false, durationMs: 30_000 }),
+        probe: async () => {
+          probeRan = true;
+          return !probeFails;
+        },
+      },
+    };
+  };
+
+  await tool("box_run", { box: box.name, command: "slow", timeout_seconds: 25 });
+  for (let i = 0; i < 20 && !probeRan; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(probeRan, true);
+  assert.equal(app.reach.notAnswering(box.id), true);
+  const raw = app.reach.reach(box);
+  assert.equal(raw.is, "not-answering");
+  assert.equal(raw.is === "not-answering" && raw.confirmed, false);
+
+  assert.equal(app.reachOf(box).is, "answers");
+  const page = (await harness.behavior.callRpc("boxPage", { box: box.id })) as { box: { reach: { is: string } } };
+  assert.equal(page.box.reach.is, "answers");
+  const state = (await harness.behavior.callRpc("state", { threadId: THREAD })) as { boxes: { id: string; reach: { is: string } }[] };
+  assert.equal(state.boxes.find((entry) => entry.id === box.id)?.reach.is, "answers");
+  assert.doesNotMatch(text(await tool("box_list", {})), /does not answer/);
+  assert.doesNotMatch(text(await tool("box_status", { box: box.name })), /does not answer/);
+
+  clock += 60_000;
+  await app.reach.checkNow(box);
+  assert.equal(app.reachOf(box).is, "not-answering");
+  const confirmedPage = (await harness.behavior.callRpc("boxPage", { box: box.id })) as { box: { reach: { is: string } } };
+  assert.equal(confirmedPage.box.reach.is, "not-answering");
+
+  probeFails = false;
+  await app.reach.checkNow(box);
+  assert.equal(app.reachOf(box).is, "answers");
 });

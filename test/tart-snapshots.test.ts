@@ -999,6 +999,12 @@ test("stopping an unanswered Tart macOS box turns it off and clears state.vzvmsa
         if (!guestSilent || !found.command) return found;
         return { ...found, command: { ...found.command, probe: async () => false } };
       };
+      const origCommandTransport = tart.commandTransport.bind(tart);
+      tart.commandTransport = async (guest, kind, sig) => {
+        const command = await origCommandTransport(guest, kind, sig);
+        if (!guestSilent || !command) return command;
+        return { ...command, probe: async () => false };
+      };
       const origStoppedMark = tart.stoppedMark.bind(tart);
       tart.stoppedMark = async (guest, sig) => {
         stoppedMarkCalls++;

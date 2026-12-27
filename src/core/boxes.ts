@@ -1356,6 +1356,8 @@ interface CutShort {
 
 const RESIZE_RESTART_CUT_SHORT: CutShort = { operation: "restart for a resize", ranBefore: true, asked: "resize-asked", waitsOn: ["ready", "stopped"], resize: true };
 
+const RESIZE_RESTART_PENDING: CutShort = { operation: "restart for a resize", ranBefore: true, asked: "resize-asked", waitsOn: [], resize: true };
+
 function restartingForUpdate(update: UserspaceUpdate | null | undefined): boolean {
   return (update?.state === "updating" || update?.state === "unknown") && update.step === "restart";
 }
@@ -1363,6 +1365,7 @@ function restartingForUpdate(update: UserspaceUpdate | null | undefined): boolea
 function cutShortOf(box: BoxRecord): CutShort | null {
   if (!leftMoving(box) || isUnansweredStart(box)) return null;
   if (box.state === "starting" && box.resize?.state === "resizing") return RESIZE_RESTART_CUT_SHORT;
+  if (box.state === "starting" && box.resize?.state === "failed" && box.resize.restart) return RESIZE_RESTART_PENDING;
   const from = MOVING_FROM[box.state];
   const operation = restartingForUpdate(box.userspaceUpdate) ? "restart for a GPU userspace update" : box.state === "stopping" ? "stop" : "start";
   return { operation, ranBefore: from.before === "ready", asked: from.asked, waitsOn: [from.before], resize: false };
@@ -4804,22 +4807,23 @@ export class Boxes {
     const onAbort = () => controller.abort(signal?.reason);
     signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => controller.abort(new Error("Timed out")), timeoutMs);
-    try {
-      const { command } = await backend.transports(guest, kind);
+    const aborted = new Promise<false>((resolve) => {
+      controller.signal.addEventListener("abort", () => resolve(false), { once: true });
+    });
+    const work = (async (): Promise<boolean> => {
+      const command = backend.commandTransport
+        ? await backend.commandTransport(guest, kind, controller.signal)
+        : (await backend.transports(guest, kind)).command;
       if (!command) return true;
-      const probe = command.probe(controller.signal).catch((error) => {
-        if (signal?.aborted) throw error;
-        return false;
-      });
-      const timedOut = new Promise<false>((resolve) => {
-        controller.signal.addEventListener("abort", () => resolve(false), { once: true });
-      });
-      const answered = await Promise.race([probe, timedOut]);
-      if (signal?.aborted) signal.throwIfAborted();
-      return answered;
-    } catch (error) {
+      return await command.probe(controller.signal);
+    })().catch((error) => {
       if (signal?.aborted) throw error;
       return false;
+    });
+    try {
+      const answered = await Promise.race([work, aborted]);
+      if (signal?.aborted) signal.throwIfAborted();
+      return answered;
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
@@ -5439,16 +5443,17 @@ export class Boxes {
         else if (gpuChanges) await this.#forgetGpuPlan(current.id);
         const now = await this.#sizeNow(backend, current.guest!, recovery);
         const wasRestarting = restart && running && (await this.#read(current.threadId, current.id))?.state === "starting";
+        const powerSignal = AbortSignal.timeout(RECOVERY_READ_MS);
         const power: PowerState | null | undefined =
           wasRestarting
             ? error instanceof ResizeLeftStopped
               ? "stopped"
-              : await backend.power(current.guest!, recovery).catch(() => undefined)
+              : await backend.power(current.guest!, powerSignal).catch(() => undefined)
             : undefined;
         let answeredAfterRestart = false;
         let unansweredAfterRestart: UnansweredGuest | null = null;
         if (wasRestarting && power === "running") {
-          answeredAfterRestart = await this.#answers(backend, current.guest!, kind, recovery);
+          answeredAfterRestart = await this.#answers(backend, current.guest!, kind, AbortSignal.timeout(RECOVERY_READ_MS));
           if (!answeredAfterRestart) {
             unansweredAfterRestart = {
               since: this.#now(),
@@ -5467,7 +5472,7 @@ export class Boxes {
               ? { state: "ready", error: null, unanswered: null }
               : { state: "starting", error: null, unanswered: unansweredAfterRestart };
           }
-          return { state: "ready", error: null, unanswered: null };
+          return {};
         };
         const updated = await this.update(current, (latest) => ({
           resize: { ...record, state: "failed", ms: this.#now() - began, error: message },
@@ -5479,6 +5484,8 @@ export class Boxes {
           this.#deps.reach?.failed(updated, unansweredAfterRestart.error, { since: unansweredAfterRestart.since, confirmed: true });
         } else if (updated?.state === "ready" && answeredAfterRestart) {
           this.#deps.reach?.answered(updated);
+          this.#event(updated, "started", who, { words: `${PRODUCT} found it answering after its resize failed.` });
+          await this.#afterStart(updated, AbortSignal.timeout(RECOVERY_READ_MS)).catch((cause) => this.#deps.logError("after start", cause));
         }
         const observed = restart
           ? power !== undefined
@@ -6249,7 +6256,9 @@ export class Boxes {
     const backend = this.#deps.backends.get(current.backend);
     if (!backend) return `${current.backendLabel} is not available.`;
     try {
-      const { command } = await backend.transports(current.guest, current.kind);
+      const command = backend.commandTransport
+        ? await backend.commandTransport(current.guest, current.kind, signal)
+        : (await backend.transports(current.guest, current.kind)).command;
       if (!command) return null;
       const ok = await command.probe(signal);
       if (ok) return null;
@@ -7181,7 +7190,9 @@ export class Boxes {
   /** Whether a guest's command transport answers, for a box being restored. */
   async #answers(backend: Backend, guest: Guest, kind: string, signal?: AbortSignal): Promise<boolean> {
     try {
-      const { command } = await backend.transports(guest, kind);
+      const command = backend.commandTransport
+        ? await backend.commandTransport(guest, kind, signal)
+        : (await backend.transports(guest, kind)).command;
       return command ? await command.probe(signal) : true;
     } catch (error) {
       if (signal?.aborted) throw error;

@@ -1090,6 +1090,7 @@ export interface Backend {
 
   /** The command transport, the displays, and how the thread reaches a box of `kind`. */
   transports(guest: Guest, kind: string): Promise<BoxTransports>;
+  commandTransport?(guest: Guest, kind: string, signal?: AbortSignal): Promise<CommandTransport | null>;
 
   /**
    * Checks the setup from end to end and says exactly what is missing: the

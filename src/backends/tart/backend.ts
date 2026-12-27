@@ -44,6 +44,7 @@ import {
   MIN_DESKTOP,
   TransportError,
   type BoxPointer,
+  type CommandTransport,
   type Display,
   type DisplayInputEvents,
   type DisplayOpened,
@@ -2960,6 +2961,24 @@ export class TartBackend implements Backend {
     }
   }
 
+  async commandTransport(guest: Guest, kind: string, signal?: AbortSignal): Promise<CommandTransport | null> {
+    if (slotRefOf(guest)) return (await this.#slots(guest).transports(guest)).command;
+    const host = this.#hostOf(guest);
+    const { ssh } = await this.#keys();
+    const mac = await this.#mac(host);
+    if (guestOsOf(kind) === "windows") {
+      const ports = await this.#ports(host, guest, signal);
+      return new SshTransport(ssh, this.#windows(mac, ports.ssh), "windows");
+    }
+    let address: string | null = this.#addresses.get(guest.ref) ?? null;
+    if (!address) {
+      address = await this.#lookup(host, guest.ref, signal).catch(() => null);
+    }
+    if (!address) throw new TransportError("unreachable", `The VM ${guest.ref} on ${host.name} has no address. It may be stopped.`);
+    const os = guestOsOf(kind);
+    return new SshTransport(ssh, this.#vm(mac, address, os), os);
+  }
+
   async transports(guest: Guest, kind: string): Promise<BoxTransports> {
     if (slotRefOf(guest)) return this.#slots(guest).transports(guest);
     const host = this.#hostOf(guest);
@@ -3606,8 +3625,8 @@ export class TartBackend implements Backend {
     return address;
   }
 
-  async #lookup(host: TartHost, vm: string): Promise<string | null> {
-    const address = (await this.#run(host, ipScript(vm, 0), { timeoutMs: 15_000 })).stdout.trim();
+  async #lookup(host: TartHost, vm: string, signal?: AbortSignal): Promise<string | null> {
+    const address = (await this.#run(host, ipScript(vm, 0), { timeoutMs: 15_000, signal })).stdout.trim();
     if (!/^[0-9a-f.:]+$/i.test(address)) return null;
     this.#addresses.set(vm, address);
     return address;

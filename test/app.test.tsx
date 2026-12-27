@@ -13923,7 +13923,16 @@ test("an unanswered box after a failed start shows Not answering in the panel, B
   expect(pageRow).not.toContain("Last seen starting");
 
   const { handlers } = server([silentStart]);
-  const panelView = panel(handlers);
+  let stopCalls = 0;
+  const origStop = handlers.stop!;
+  const countedHandlers = {
+    ...handlers,
+    stop: async (input: Parameters<typeof origStop>[0]) => {
+      stopCalls++;
+      return origStop(input);
+    },
+  };
+  const panelView = panel(countedHandlers);
   await panelView.findByText("quiet-cedar");
   expect(panelView.getByText("Not answering")).toBeTruthy();
   expect(panelView.getByRole("button", { name: "Start" })).toBeTruthy();
@@ -13932,7 +13941,7 @@ test("an unanswered box after a failed start shows Not answering in the panel, B
 
   const rowMenu = await openMenu(panelView.getByRole("button", { name: "quiet-cedar actions" }));
   const rowItems = within(rowMenu).getAllByRole("menuitem").map((item) => item.textContent ?? "");
-  expect(rowItems).toContain("Stop");
+  expect(rowItems).toContain("Stop…");
   expect(rowItems).toContain("Start");
   expect(rowItems).toContain("Check now");
   expect(rowItems).toContain("Release…");
@@ -13940,9 +13949,24 @@ test("an unanswered box after a failed start shows Not answering in the panel, B
   expect(rowItems).not.toContain("Open desktop");
   expect(rowItems).not.toContain("New thread…");
   expect(rowItems).not.toContain("Resize…");
+
+  fireEvent.click(within(rowMenu).getByRole("menuitem", { name: "Stop…" }));
+  expect(stopCalls).toBe(0);
+  let stopDialog = await screen.findByRole("alertdialog", { name: "Stop quiet-cedar?" });
+  expect(stopDialog.textContent).toContain("Stopping it turns it off and what is in its memory is lost, unless it answers at the stop.");
+  fireEvent.click(within(stopDialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  expect(stopCalls).toBe(0);
+
+  const rowMenuAgain = await openMenu(panelView.getByRole("button", { name: "quiet-cedar actions" }));
+  fireEvent.click(within(rowMenuAgain).getByRole("menuitem", { name: "Stop…" }));
+  stopDialog = await screen.findByRole("alertdialog", { name: "Stop quiet-cedar?" });
+  fireEvent.click(within(stopDialog).getByRole("button", { name: "Stop" }));
+  await waitFor(() => expect(stopCalls).toBe(1));
   cleanup();
 
-  const pageView = renderSlot(app.navPanels[0]!, { subPath: "box/box_silent_start" }, { rpc: handlers, pluginId: "bb-box" });
+  const { handlers: pageHandlers } = server([silentStart]);
+  const pageView = renderSlot(app.navPanels[0]!, { subPath: "box/box_silent_start" }, { rpc: pageHandlers, pluginId: "bb-box" });
   await pageView.findByRole("heading", { level: 1, name: /quiet-cedar/ });
   expect(pageView.getByText("Not answering")).toBeTruthy();
   expect(pageView.getByRole("button", { name: "Start" })).toBeTruthy();

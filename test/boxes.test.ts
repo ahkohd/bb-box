@@ -4433,8 +4433,9 @@ test("071 unit 9, review 5: a restart cancelled after it stopped the box is reco
   cards.stopsThenFails = { error: new Error("cut short"), thenUnreadable: true };
   await assert.rejects(world.boxes.resize(THREAD, box.name, { gpu: "shared" }, { restart: true }));
   cards.powerUnreadable = false;
-  assert.equal((await world.boxes.get(THREAD, box.name)).state, "ready", "a power state that cannot be read keeps the state the box had, for the next look to correct");
-  await world.boxes.stop(THREAD, box.name);
+  assert.equal((await world.boxes.get(THREAD, box.name)).state, "starting");
+  await world.boxes.sweep();
+  assert.equal((await world.boxes.get(THREAD, box.name)).state, "stopped");
   await world.boxes.start(THREAD, box.name);
   const cancel = new AbortController();
   cards.stopsThenFails = { error: new Error("cut short"), abort: cancel, running: true };
@@ -4448,7 +4449,9 @@ test("071 unit 9, Fable low 2: a refusal that changed nothing on a running box, 
   cards.stopsThenFails = { error: new BackendError("no_capacity", "No card has room for it now. BB Box changed nothing."), running: true, thenUnreadable: true };
   await assert.rejects(world.boxes.resize(THREAD, box.name, { gpu: "shared" }, { restart: true }), /No card has room/);
   cards.powerUnreadable = false;
-  assert.equal((await world.boxes.get(THREAD, box.name)).state, "ready", "the box it did not stop is not recorded stopped");
+  assert.equal((await world.boxes.get(THREAD, box.name)).state, "starting");
+  await world.boxes.sweep();
+  assert.equal((await world.boxes.get(THREAD, box.name)).state, "ready");
   cards.leaveStopped = { gpu: "shared", thenUnreadable: true };
   await assert.rejects(world.boxes.resize(THREAD, box.name, { gpu: "shared" }, { restart: true }), (error: unknown) => error instanceof ResizeLeftStopped);
   cards.powerUnreadable = false;

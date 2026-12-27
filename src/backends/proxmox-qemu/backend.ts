@@ -143,7 +143,7 @@ import { displayReason, vmNameScript } from "../proxmox-lxc/backend.ts";
 import { SELKIES_DISPLAY, selkiesDisplay } from "../selkies.ts";
 import { pause, waitForPort, waitUntilAnswers, type PortCheck } from "../../transports/ready.ts";
 import { KeyFile, Ssh, SshTransport, publicKey } from "../../transports/ssh.ts";
-import { MIN_DESKTOP, TransportError, type Display, type DisplaySize, type GuestOs, type SshAccess } from "../../transports/types.ts";
+import { MIN_DESKTOP, TransportError, type CommandTransport, type Display, type DisplaySize, type GuestOs, type SshAccess } from "../../transports/types.ts";
 import { CUA_PIPE, WINDOWS_STREAM, WINDOWS_VIDEO, compileDisplay, desktopUpOrRepairExpiredPassword, extendC, PASSWORD_REPAIR_BY_HAND, repairExpiredPasswordAfterBoot, withDesktop, setClock, setMode, QEMU_KEY_DELAY_MS, windowsCharacterInput, windowsPointer, windowsTypesAsCharacter } from "../windows.ts";
 import type { OpenStream } from "../../core/selkies.ts";
 import { openRoute } from "../../transports/route.ts";
@@ -1686,6 +1686,12 @@ export class ProxmoxQemuBackend implements Backend {
   /** Puts back the CPU weight a box's VM had lowered while it started, as the sweep asks for a ready box (#888). */
   async settle(guest: Guest, signal?: AbortSignal): Promise<void> {
     await settle(await this.client(), this.#vmid(guest), signal);
+  }
+
+  async commandTransport(guest: Guest): Promise<CommandTransport | null> {
+    const vmid = this.#vmid(guest);
+    const kind = this.#kindOf(guest.data?.template);
+    return this.#command(vmid, kind.capabilities.os);
   }
 
   async transports(guest: Guest): Promise<BoxTransports> {

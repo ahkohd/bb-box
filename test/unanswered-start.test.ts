@@ -819,24 +819,21 @@ test("on Proxmox QEMU, a hanging stop probe ends at its limit and turns the gues
   const unanswered = (await h.boxes.find(ready.id))!;
   assert.equal(isUnansweredStart(unanswered), true);
 
-  const origTransports = h.backend.transports.bind(h.backend);
+  const origCommandTransport = h.backend.commandTransport.bind(h.backend);
   let onProbeEnter: (() => void) | null = null;
   let probeAborted = false;
-  (h.backend as unknown as { -readonly [K in keyof Backend]: Backend[K] }).transports = async (guest) => {
-    const found = await origTransports(guest);
-    if (!found.command) return found;
+  (h.backend as unknown as { -readonly [K in keyof Backend]: Backend[K] }).commandTransport = async (guest) => {
+    const command = await origCommandTransport(guest);
+    if (!command) return command;
     return {
-      ...found,
-      command: {
-        ...found.command,
-        probe: (sig?: AbortSignal) =>
-          new Promise<boolean>(() => {
-            onProbeEnter?.();
-            sig?.addEventListener("abort", () => {
-              probeAborted = true;
-            });
-          }),
-      },
+      ...command,
+      probe: (sig?: AbortSignal) =>
+        new Promise<boolean>(() => {
+          onProbeEnter?.();
+          sig?.addEventListener("abort", () => {
+            probeAborted = true;
+          });
+        }),
     };
   };
 
@@ -964,4 +961,122 @@ test("a transport local timeout does not count as answering and triggers an imme
   assert.equal(afterHealthy.lastAnswered, t4);
   assert.doesNotMatch(boxLine(box, afterHealthy), /does not answer/);
   assert.doesNotMatch(boxDetail(box, undefined, afterHealthy), /does not answer/);
+});
+
+test("stop probe uses commandTransport to avoid slow display setup, and bounds setup itself when commandTransport is absent", async (t) => {
+  const h = harness({ stopProbeMs: 60 });
+  t.after(() => h.dispose());
+  writable(h.backend).keepsSession = () => true;
+  let powerOffCalls = 0;
+  let stopCalls = 0;
+  const origStop = h.backend.stop!.bind(h.backend);
+  writable(h.backend).stop = async (guest) => {
+    stopCalls++;
+    return origStop(guest);
+  };
+  writable(h.backend).powerOff = async (guest) => {
+    powerOffCalls++;
+    return origStop(guest);
+  };
+
+  const box = await makeSilentStart(h);
+  const origTransports = h.backend.transports.bind(h.backend);
+  let transportsCalls = 0;
+  writable(h.backend).transports = async (guest, kind) => {
+    transportsCalls++;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    return origTransports(guest, kind);
+  };
+  writable(h.backend).commandTransport = async (guest, kind) => (await origTransports(guest, kind)).command;
+
+  h.backend.faults.silent = undefined;
+  transportsCalls = 0;
+  const kept = await h.boxes.stopResult(THREAD, box.id, undefined, BY_PERSON);
+  assert.equal(kept.how, "kept-session");
+  assert.equal(transportsCalls, 0);
+  assert.equal(stopCalls, 2);
+  assert.equal(powerOffCalls, 0);
+
+  h.backend.faults.silent = box.guest!.ref;
+  h.backend.startFailsAfterPower = new Error("Port 22 never opened.");
+  await assert.rejects(h.boxes.start(THREAD, box.id, undefined, BY_PERSON));
+
+  writable(h.backend).commandTransport = undefined;
+  let setupEntered!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    setupEntered = resolve;
+  });
+  writable(h.backend).transports = async () => {
+    setupEntered();
+    return new Promise(() => {});
+  };
+  const caller = new AbortController();
+  const cancelling = h.boxes.stopResult(THREAD, box.id, caller.signal, BY_PERSON);
+  await Promise.race([entered, cancelling.catch(() => undefined)]);
+  caller.abort(new Error("cancelled during setup"));
+  await assert.rejects(cancelling, /cancelled during setup/);
+  assert.equal(powerOffCalls, 0);
+  assert.equal((await h.boxes.find(box.id))?.state, "starting");
+
+  const startedAt = Date.now();
+  const powered = await h.boxes.stopResult(THREAD, box.id, undefined, BY_PERSON);
+  assert.ok(Date.now() - startedAt < 2_000);
+  assert.equal(powered.how, "turned-off");
+  assert.equal(powerOffCalls, 1);
+});
+
+test("a failed resize restart whose recovery power read is unknown stays starting and sweep marks it unanswered while SSH stays down", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  h.backend.resizeWays = { cores: "restart", memory: "restart", disk: "live", shrinks: true };
+  const box = await readyBox(h);
+
+  const origResize = h.backend.resize!.bind(h.backend);
+  const origPower = h.backend.power.bind(h.backend);
+  let powerUnknown = false;
+  writable(h.backend).power = async (guest) => (powerUnknown ? "unknown" : origPower(guest));
+  writable(h.backend).resize = async (guest) => {
+    h.backend.faults.silent = guest.ref;
+    powerUnknown = true;
+    throw new Error("VM booted after resize but SSH timed out.");
+  };
+
+  await assert.rejects(h.boxes.resize(THREAD, box.id, { cores: 4 }, { restart: true }), /SSH timed out/);
+  const pending = (await h.boxes.find(box.id))!;
+  assert.equal(pending.state, "starting");
+  assert.equal(isUnansweredStart(pending), false);
+
+  powerUnknown = false;
+  writable(h.backend).resize = origResize;
+  await h.boxes.sweep();
+
+  const afterSweep = (await h.boxes.find(box.id))!;
+  assert.equal(afterSweep.state, "starting");
+  assert.equal(isUnansweredStart(afterSweep), true);
+  assert.equal(h.reach.reach(afterSweep).is, "not-answering");
+  h.backend.startFailsAfterPower = new Error("Port 22 never opened.");
+  await assert.rejects(h.boxes.start(THREAD, box.id, undefined, BY_PERSON), /Port 22 never opened/);
+});
+
+test("a failed resize restart whose rollback already answers logs started and schedules BB reconnection while keeping the resize failure", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  h.backend.resizeWays = { cores: "restart", memory: "restart", disk: "live", shrinks: true };
+  const box = await readyBox(h);
+  await h.boxes.update(box, () => ({ enrol: { state: "enrolled", hostId: "host_resize_rollback", error: null } }));
+
+  writable(h.backend).resize = async () => {
+    throw new Error("New memory size failed to boot; rolled back to original size.");
+  };
+
+  await assert.rejects(h.boxes.resize(THREAD, box.id, { memoryGiB: 8 }, { restart: true }), /rolled back to original size/);
+  await h.boxes.idle();
+
+  const after = (await h.boxes.find(box.id))!;
+  assert.equal(after.state, "ready");
+  assert.equal(after.resize?.state, "failed");
+  assert.ok(h.reconnected.includes(box.id));
+  const started = h.log.latest(box.id, ["started"]);
+  assert.match(started?.words ?? "", /found it answering after its resize failed/);
+  assert.equal(h.log.view(box.id).lastFailed?.operation, "resize");
 });

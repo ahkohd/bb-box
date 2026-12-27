@@ -975,6 +975,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       await boxes.refreshEnvFile(box, signal).catch((error) => logError("update the env file", error));
     },
     log: (message) => bb.log.info(`Reach check: ${message}`),
+    ...(options.now ? { now: options.now } : {}),
   });
   bb.onDispose(() => reach.dispose());
   const backendInSettings = (box: BoxRecord) => configuration.document.backends.some((backend) => backend.id === box.backend);
@@ -999,7 +1000,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
             confirmed: true,
           };
     }
-    return known.is === "not-answering" && box.state !== "ready" ? { is: "answers", lastAnswered: known.lastAnswered } : known;
+    return known.is === "not-answering" && (box.state !== "ready" || known.confirmed !== true) ? { is: "answers", lastAnswered: known.lastAnswered } : known;
   };
   const boxes: Boxes = new Boxes({
     kv: bb.storage.kv,
