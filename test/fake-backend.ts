@@ -253,6 +253,10 @@ export class FakeBackend implements Backend {
   startFacts: readonly GuestFact[] | null = null;
   guestFacts: readonly GuestFact[] | null = null;
   startFault: Error | null = null;
+  startFailsAfterPower: Error | null = null;
+  startLagsPower: { readonly error: Error; readonly stoppedReads: number } | null = null;
+  powerFault: Error | null = null;
+  stopFault: Error | null = null;
   startAddress: string | null = null;
   startClaim: CardClaim | null | undefined = undefined;
   readonly start?: (guest: Guest, signal?: AbortSignal, timing?: (step: string, ms: number) => void, answered?: () => Promise<void>) => Promise<Started | void>;
@@ -312,10 +316,11 @@ export class FakeBackend implements Backend {
   readonly resized: { ref: string; to: MachineSize; restart: boolean }[] = [];
   /** The next box resize fails with this, and changes nothing. */
   resizeFault: Error | null = null;
-  /** Box resizes wait here while it is set. */
+  resizeFailsSilent = false;
   boxResizeGate: Promise<void> | null = null;
   /** Each guest's size since its last resize, as a guest would say it. */
   readonly #sizes = new Map<string, MachineSize>();
+  readonly #laggedRunning = new Map<string, number>();
 
   constructor(options: FakeBackendOptions) {
     this.#options = options;
@@ -332,6 +337,12 @@ export class FakeBackend implements Backend {
     this.#ready = new ReadyPool(this.#pool);
     if (options.stopStart ?? true) {
       this.start = async (guest, _signal, timing, answered) => {
+        const lag = this.startLagsPower;
+        if (lag) {
+          this.startLagsPower = null;
+          this.#laggedRunning.set(guest.ref, lag.stoppedReads);
+          throw lag.error;
+        }
         const fault = this.startFault;
         if (fault) {
           this.startFault = null;
@@ -339,13 +350,25 @@ export class FakeBackend implements Backend {
         }
         await this.#placeSharedAgain(guest.ref);
         await this.#power(guest, "running");
+        const afterPower = this.startFailsAfterPower;
+        if (afterPower) {
+          this.startFailsAfterPower = null;
+          throw afterPower;
+        }
         await answered?.();
         for (const [step, ms] of Object.entries(this.startSteps)) timing?.(step, ms);
         if (this.startFacts || this.startAddress || this.startClaim !== undefined) {
           return { ...(this.startFacts ? { facts: this.startFacts } : {}), ...(this.startAddress ? { address: this.startAddress } : {}), ...(this.startClaim !== undefined ? { claim: this.startClaim } : {}) };
         }
       };
-      this.stop = (guest) => this.#power(guest, "stopped");
+      this.stop = async (guest) => {
+        const fault = this.stopFault;
+        if (fault) {
+          this.stopFault = null;
+          throw fault;
+        }
+        await this.#power(guest, "stopped");
+      };
       if (options.keepsSession) this.keepsSession = options.keepsSession;
     }
     if (this.nature === "real") {
@@ -534,7 +557,18 @@ export class FakeBackend implements Backend {
   }
 
   async power(guest: Guest): Promise<PowerState | null> {
+    if (this.powerFault) throw this.powerFault;
     if (!(await this.#still(guest))) return null;
+    const remaining = this.#laggedRunning.get(guest.ref);
+    if (remaining !== undefined) {
+      if (remaining > 0) {
+        this.#laggedRunning.set(guest.ref, remaining - 1);
+        return "stopped";
+      }
+      this.#laggedRunning.delete(guest.ref);
+      await this.#setPower(guest.ref, "running");
+      return "running";
+    }
     if (this.nature === "real") return (await this.#storage.get<PowerState>(`power/${guest.ref}`)) ?? "running";
     return (await this.#storage.get<GuestRecord>(`guest/${guest.ref}`))?.power ?? null;
   }
@@ -561,6 +595,10 @@ export class FakeBackend implements Backend {
     const fault = this.resizeFault;
     if (fault) {
       this.resizeFault = null;
+      if (this.resizeFailsSilent) {
+        this.resizeFailsSilent = false;
+        this.faults.silent = guest.ref;
+      }
       throw fault;
     }
     this.resized.push({ ref: guest.ref, to, restart: options.restart });

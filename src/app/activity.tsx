@@ -20,7 +20,7 @@ import { gpuCardCount, hasGpuReadings, rememberGpuCards, rememberedGpuCards } fr
 import { SHARED_PILL, cardFoot, cardLabel, cardName, cardSlots, gpuMemoryOf, sharedCardWords } from "./gpu-words.ts";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { SettingsLink } from "./settings-link.tsx";
-import { ago } from "./box-words.ts";
+import { ago, startFailedUnknown, unansweredStart } from "./box-words.ts";
 import { whenInSentence } from "./snapshot-words.ts";
 import { AXIS_WIDTH, HistoryChart, SeriesSample, type Band, type ChartSeries } from "./history-chart.tsx";
 import {
@@ -802,6 +802,12 @@ function SettingsWord({ children }: { children: ReactNode }) {
 }
 
 export function notReadWords(box: BoxView, now: number): string {
+  if (unansweredStart(box)) {
+    return `${box.name} is running but does not answer, so ${PRODUCT} is not reading it.`;
+  }
+  if (startFailedUnknown(box)) {
+    return `${box.name}'s start failed and ${PRODUCT} does not know whether its guest runs, so ${PRODUCT} is not reading it.`;
+  }
   if (box.state === "stopped") {
     const stop = box.log?.lastStop;
     return stop ? `${box.name} is stopped, so ${PRODUCT} is not reading it. It stopped ${ago(stop.at, now)}, ${whenInSentence(stop.at, now)}.` : `${box.name} is stopped, so ${PRODUCT} is not reading it.`;
@@ -825,7 +831,11 @@ function notReadWhy(page: BoxPageState, box: BoxView, now: number): ReactNode {
 function processesWhy(page: BoxPageState, box: BoxView): string {
   const reach = page.monitor;
   if (reach.is === "off") return `The Monitor is off, so ${PRODUCT} lists no processes.`;
-  if (reach.is === "not-running") return `${PRODUCT} lists ${box.name}'s processes while it runs.`;
+  if (reach.is === "not-running") {
+    if (unansweredStart(box)) return `${box.name} does not answer, so ${PRODUCT} cannot list its processes.`;
+    if (startFailedUnknown(box)) return `${box.name}'s start failed and ${PRODUCT} does not know whether its guest runs, so it lists no processes.`;
+    return `${PRODUCT} lists ${box.name}'s processes while it runs.`;
+  }
   return `${PRODUCT} cannot list ${box.name}'s processes.`;
 }
 
@@ -833,7 +843,11 @@ function liveWhyNot(page: BoxPageState, box: BoxView): string | null {
   const reach = page.monitor;
   if (reach.is === "read" && reach.machineId) return null;
   if (reach.is === "off") return "The Monitor is off";
-  if (reach.is === "not-running") return `${box.name} is not running`;
+  if (reach.is === "not-running") {
+    if (unansweredStart(box)) return `${box.name} does not answer`;
+    if (startFailedUnknown(box)) return `${box.name}'s start failed and its power is unknown`;
+    return `${box.name} is not running`;
+  }
   return reach.why ?? `${PRODUCT} cannot read ${box.name}`;
 }
 

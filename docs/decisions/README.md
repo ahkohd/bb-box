@@ -160,3 +160,4 @@ which records still stand as written. The current design as a whole is in
 | [153](153-bb-box-releases-a-joining-machine-only-when-a-person-removed-it.md) | BB Box releases a joining machine only when a person removed it | Accepted; extends 036 |
 | [154](154-server-join-faults-retry-and-image-spares-back-off-by-fault.md) | Server join faults retry without blaming the box, and image spares back off by fault | Accepted; extends 032, 049 and 153 |
 | [155](155-a-boxs-commands-get-only-the-variables-named-for-its-project.md) | A box's commands get only the variables named for its project | Accepted; extends and partly supersedes 142 and 143 |
+| [156](156-a-box-whose-start-failed-is-ready-only-once-it-answers.md) | A box whose start failed is ready only once it answers | Accepted; extends 069 and 126 |

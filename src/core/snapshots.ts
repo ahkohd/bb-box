@@ -34,7 +34,7 @@ import {
   agentMessageOf,
   startedGuest,
 } from "../backends/types.ts";
-import { BoxError, DISK_READINGS_CLEARED, ReleaseWaits, changedHands, type BoxRecord, type ForkAdmission, type ForkRequest, OPERATOR, forkNameProblem, identity, newBoxId, restoringWords, type RestoringMark } from "./boxes.ts";
+import { BoxError, DISK_READINGS_CLEARED, ReleaseWaits, changedHands, isFailedStartUnknown, isUnansweredStart, type BoxRecord, type ForkAdmission, type ForkRequest, OPERATOR, forkNameProblem, identity, newBoxId, restoringWords, type RestoringMark } from "./boxes.ts";
 import { describeSize } from "./sizes.ts";
 import { USERSPACE_READ, judgeReading, userspaceOfReading } from "./gpu-userspace.ts";
 import { WHOLE_CARDS_OFF_FOR_FORK, gpuStayWords, isGpuPart, snapshotGpuOf, userspaceRestoreWords, withGpu, withRecordedGpu, type SnapshotGpu } from "./gpu.ts";
@@ -119,6 +119,7 @@ export interface SnapshotBoxes {
   keptFromThread?(owner: Pick<BoxRecord, "threadId" | "backend" | "backendLabel">, cannot: string): Promise<BoxError | null>;
   wholeCards?(): Promise<boolean>;
   readUserspace?(box: BoxRecord, signal?: AbortSignal, started?: boolean): Promise<BoxRecord>;
+  refuseNotRunningStart(box: BoxRecord): BoxError | null;
 }
 
 export interface ThreadOnTheBox {
@@ -1096,6 +1097,8 @@ export class Snapshots {
     stillStanding(box, standing);
     const restoring = this.#restoreHolding(box);
     if (restoring) throw restoring;
+    const blocked = this.#deps.boxes.refuseNotRunningStart(box);
+    if (blocked) throw blocked;
     if ((box.state !== "ready" && box.state !== "stopped") || !box.guest) {
       throw new BoxError("not_ready", `Box ${box.name} is ${box.state}. ${PRODUCT} takes a snapshot of a box that is running or stopped.`);
     }
@@ -2640,6 +2643,8 @@ export class Snapshots {
     if (!target) throw new BoxError("not_found", `${PRODUCT} has no snapshot ${targetId}: it was deleted.`);
     const restoring = this.#restoreHolding(box);
     if (restoring) throw restoring;
+    const blocked = this.#deps.boxes.refuseNotRunningStart(box);
+    if (blocked) throw blocked;
     if ((box.state !== "ready" && box.state !== "stopped") || !box.guest) throw new BoxError("not_ready", `Box ${box.name} is ${box.state}. ${PRODUCT} restores a box that is running or stopped.`);
     const backend = this.#deps.backends.get(box.backend);
     if (!backend) throw new BoxError("backend_off", `The ${box.backendLabel} backend that holds box ${box.name} is not in ${PRODUCT}'s settings, so it restores nothing there.`);
@@ -2779,6 +2784,8 @@ export class Snapshots {
     if (!forksOn(box.capabilities.os)) throw new BoxError("unsupported", `${FORKS_ONLY}. Box ${box.name} runs ${box.capabilities.os}.`);
     const holding = this.#restoreHolding(box);
     if (holding) throw holding;
+    const blocked = this.#deps.boxes.refuseNotRunningStart(box);
+    if (blocked) throw blocked;
     if (box.state !== "ready" || !box.guest) throw new BoxError("not_ready", `Box ${box.name} is ${box.state}. ${PRODUCT} forks a box as it is now only while it runs, so it can read its identity reset; start it first.`);
     const backend = this.#deps.backends.get(box.backend);
     if (!backend) throw new BoxError("backend_off", `The ${box.backendLabel} backend that holds box ${box.name} is not in ${PRODUCT}'s settings, so it forks nothing.`);
@@ -2919,7 +2926,7 @@ export class Snapshots {
     for (const operation of waiting) {
       const fork = forkConsentOf(operation);
       const box = fork ? await this.#deps.boxes.find(fork.box) : null;
-      if (box && (box.state === "acquiring" || box.state === "starting")) continue;
+      if (box && (box.state === "acquiring" || (box.state === "starting" && !isUnansweredStart(box) && !isFailedStartUnknown(box)))) continue;
       if (box?.state === "failed" && box.guest) continue;
       this.#settleFork(operation, box);
       settled++;
@@ -3790,7 +3797,25 @@ export class Snapshots {
     const now = this.#now();
     const said = next ? `${words} ${next}` : words;
     ledger.updateOperation(operation.id, { state: "failed", endedAt: now, error: said });
-    box = await this.#moved(box, { state: power === "running" ? "ready" : "stopped", error: said, restoring: null });
+    let answered = false;
+    if (power === "running") {
+      try {
+        const command = backend.commandTransport
+          ? await backend.commandTransport(guest, box.kind, this.#stopping.signal)
+          : (await backend.transports(guest, box.kind)).command;
+        answered = command ? await command.probe(this.#stopping.signal) : true;
+      } catch {
+        answered = false;
+      }
+    }
+    box = await this.#moved(
+      box,
+      power === "running"
+        ? answered
+          ? { state: "ready", error: said, restoring: null, unanswered: null }
+          : { state: "starting", error: null, restoring: null, unanswered: { since: now, error: said, agentError: factsOnly(said, "It did not answer."), origin: "start" } }
+        : { state: "stopped", error: said, restoring: null, unanswered: null },
+    );
     const undo = context.undo ? ledger.record(context.undo.id) : null;
     const observed = await this.#observedWords(backend, guest);
     this.#event(target, "restore-failed", operation.by, `At ${RESTORE_STEP_WORDS[step]}${context.after}: ${words} ${sentence(observed)}`, powerOfState(box.state));

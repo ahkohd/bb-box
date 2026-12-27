@@ -9,7 +9,7 @@
 // next instance (045).
 
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { BoxRecord, Boxes } from "../core/boxes.ts";
+import { type BoxRecord, type Boxes } from "../core/boxes.ts";
 import { Control, RECONNECT_MS, STALE_MS, type KeptControl, type ViewerConnection } from "../core/control.ts";
 import { clipboardCommands } from "../core/in-box.ts";
 import { macClipboardWatchCommand, startClipboardWatch, type ClipboardWatch } from "../core/mac-clipboard.ts";
@@ -194,6 +194,8 @@ const SELKIES_SCREEN: Screen = { id: 0, flags: 0 };
 async function readyBox(boxes: Boxes, boxId: string, what: string): Promise<BoxRecord> {
   const box = await boxes.find(boxId);
   if (!box) throw new Error(`${PRODUCT} has no such box. It may have been released.`);
+  const blocked = boxes.refuseNotRunningStart(box);
+  if (blocked) throw new Error(blocked.message);
   if (box.state !== "ready") throw new Error(`Box ${box.name} is not running, so its ${what} cannot show.`);
   return box;
 }

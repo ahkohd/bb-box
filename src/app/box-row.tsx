@@ -6,7 +6,8 @@ import { useId, useState, type MouseEvent, type ReactNode } from "react";
 import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
 import { cn } from "@/lib/utils";
 import type { BoxView } from "../plugin/views.ts";
-import { ago } from "./box-words.ts";
+import { ago, notAnswering, releaseUnfinished, startFailedUnknown, startHalted, unreachableWhy } from "./box-words.ts";
+import { PRODUCT } from "./product.ts";
 import { deviceModelOf, IconButton, osName, RowTitle, boxTitleBadges, StatusLine, systemName } from "./common.tsx";
 import { DESKTOP_PAGE, MACHINES_TAB, useOpenScreen } from "./desktop.tsx";
 import { JoinHelp, joinAdvice } from "./first-run.tsx";
@@ -17,7 +18,6 @@ import { BoxGlyph } from "./glyphs.tsx";
 import { openActions, openableNow, type BoxOpens } from "./box-opens.tsx";
 import { useResizeNote } from "./resize.tsx";
 import { BoxMenu, type BoxAction } from "./box-menu.tsx";
-import { releaseUnfinished, unreachableWhy } from "./box-words.ts";
 import { followPageLink, type PageLink } from "./box-nav.tsx";
 import { ROW_NAME } from "./list-place.ts";
 import type { Busy } from "../monitor/busy.ts";
@@ -145,7 +145,7 @@ export function BoxRow({
   const stops = !held && box.canStopStart && unreachableWhy(box) === null;
   const quickActions = [
     ...openableNow(openActions(box, { screen: openScreen, terminal: openTerminal, files: openFiles })).map((action) => <IconButton key={action.key} label={action.words} icon={action.glyph()} onClick={action.open} />),
-    ...(stops && box.state === "stopped" ? [<IconButton key="start" label="Start" icon="Play" onClick={() => void run("start")} loading={busy === "start"} disabled={busy !== null} />] : []),
+    ...(stops && (box.state === "stopped" || startHalted(box)) ? [<IconButton key="start" label="Start" icon="Play" onClick={() => void run("start")} loading={busy === "start"} disabled={busy !== null} />] : []),
   ];
 
   return (
@@ -187,6 +187,8 @@ export function BoxRow({
           <StatusLine tone={status.tone} items={[...status.items, ...meta]} />
           {box.waitingOn ? <p className="mt-0.5 text-xs leading-snug text-muted-foreground">{box.waitingOn}</p> : null}
           {showsError ? <p className="mt-0.5 text-xs leading-snug text-destructive-text">{box.error}</p> : null}
+          {!showsError && notAnswering(box)?.error ? <p className="mt-0.5 text-xs leading-snug text-warning-text">{notAnswering(box)!.error}</p> : null}
+          {!showsError && !notAnswering(box) && startFailedUnknown(box) ? <p className="mt-0.5 text-xs leading-snug text-warning-text">{box.startFailed!.error} {PRODUCT} does not know whether its guest runs.</p> : null}
           {resizeNote ? <p className={cn("mt-0.5 text-xs leading-snug", resizeNote.failed ? "text-destructive-text" : "text-muted-foreground")}>{resizeNote.text}</p> : null}
           {ready && box.enrol.state === "failed" ? (
             <p className="mt-0.5 text-xs leading-snug text-warning-text">

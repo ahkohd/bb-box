@@ -27,7 +27,7 @@ import { BoxFiles } from "./box-files.ts";
 import { ImageJobs, type ImageVersions } from "./images.ts";
 import { namedImage, projectImage, withImage } from "../core/project-images.ts";
 import { readableState } from "./monitor.ts";
-import { BoxError, Boxes, SPARES, forgetRefusal, ownedByThread, projectUnread, type BoxRecord, type ThreadAnswer , type ResizeAnswer } from "../core/boxes.ts";
+import { BoxError, Boxes, SPARES, failedStartOf, forgetRefusal, isFailedStartUnknown, isPendingBoot, isUnansweredStart, ownedByThread, projectUnread, unansweredOf, type BoxRecord, type ThreadAnswer, type ResizeAnswer } from "../core/boxes.ts";
 import { EVERYONE, reservedChecks, threadAudience, type Audience } from "../core/reserved.ts";
 import { kindsSetChecks, withKindsSet, type BackendKinds } from "../core/backend-kinds.ts";
 import { onlyWhenNamedChecks, withOnlyWhenNamed, type NamedOnlyBackend } from "../core/only-when-named.ts";
@@ -264,6 +264,7 @@ export interface BbBox {
   readonly machineRestores: MachineRestores | null;
   readonly turnHold: TurnHold;
   readonly reach: ReachCheck;
+  reachOf(box: BoxRecord): ReachView;
   readonly history: BoxHistoryApp;
   backendInSettings(box: BoxRecord): boolean;
   forget(threadId: string, ref: string, who: Actor): Promise<void>;
@@ -954,9 +955,14 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
   };
   const reach = new ReachCheck({
     find: (boxId) => boxes.find(boxId),
-    checkable: (box) => box.state === "ready" && !!box.guest && backends.get(box.backend) !== null && (box.capabilities.command !== null || box.enrol.state === "enrolled"),
+    checkable: (box) =>
+      !!box.guest &&
+      backends.get(box.backend) !== null &&
+      (isUnansweredStart(box) || isPendingBoot(box) || isFailedStartUnknown(box) || (box.state === "ready" && (box.capabilities.command !== null || box.enrol.state === "enrolled"))),
     rejoining: (box) => boxes.rejoining(box.id),
     async attempt(box, signal) {
+      if (isFailedStartUnknown(box)) return boxes.probeFailedStart(box, signal);
+      if (isUnansweredStart(box) || isPendingBoot(box)) return boxes.probeUnanswered(box, signal);
       const hostId = box.enrol.state === "enrolled" ? box.enrol.hostId : null;
       if (hostId) {
         machineStates.delete(hostId);
@@ -969,9 +975,13 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     },
     changed: (box) => notify(box.threadId),
     recovered: async (box, signal) => {
+      if (isUnansweredStart(box) || isPendingBoot(box) || isFailedStartUnknown(box)) return boxes.settleAnswering(box.id, signal);
       await boxes.refreshEnvFile(box, signal).catch((error) => logError("update the env file", error));
     },
+    persist: (boxId, silence) => boxes.recordSilence(boxId, silence),
+    confirmBoot: (boxId, error, agentError) => boxes.confirmUnanswered(boxId, error, agentError),
     log: (message) => bb.log.info(`Reach check: ${message}`),
+    ...(options.now ? { now: options.now } : {}),
   });
   bb.onDispose(() => reach.dispose());
   const backendInSettings = (box: BoxRecord) => configuration.document.backends.some((backend) => backend.id === box.backend);
@@ -979,8 +989,39 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     const known = reach.reach(box);
     if (!backendInSettings(box)) return { is: "not-in-settings", backend: box.backendLabel, lastAnswered: known.lastAnswered };
     const silence = boxes.backendSilence(box.backend);
-    if (silence) return { is: "backend-silent", backend: box.backendLabel, since: silence.since, error: silence.error, lastAnswered: known.lastAnswered };
-    return known.is === "not-answering" && box.state !== "ready" ? { is: "answers", lastAnswered: known.lastAnswered } : known;
+    const unanswered = unansweredOf(box);
+    if (silence) {
+      const boxSilent = unanswered
+        ? { since: unanswered.since, error: unanswered.error, lastAnswered: known.lastAnswered }
+        : box.state === "ready" && known.is === "not-answering" && known.confirmed === true
+          ? { since: known.since, error: known.error, lastAnswered: known.lastAnswered }
+          : null;
+      return {
+        is: "backend-silent",
+        backend: box.backendLabel,
+        since: silence.since,
+        error: silence.error,
+        lastAnswered: known.lastAnswered,
+        ...(boxSilent ? { boxSilent } : {}),
+      };
+    }
+    if (unanswered) {
+      return known.is === "not-answering"
+        ? { ...known, confirmed: true }
+        : {
+            is: "not-answering",
+            since: unanswered.since,
+            lastAnswered: known.lastAnswered,
+            nextCheckAt: null,
+            checking: false,
+            attempts: 0,
+            error: unanswered.error,
+            host: box.guest?.host ?? null,
+            confirmed: true,
+          };
+    }
+    if (failedStartOf(box)) return { is: "answers", lastAnswered: known.lastAnswered };
+    return known.is === "not-answering" && (box.state !== "ready" || known.confirmed !== true) ? { is: "answers", lastAnswered: known.lastAnswered } : known;
   };
   const boxes: Boxes = new Boxes({
     kv: bb.storage.kv,
@@ -1463,6 +1504,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       };
       await step("settle snapshots cut short", () => snapshots.recover(signal));
       await step("resume enrolment", () => enrolment.resume());
+      await step("resume unanswered boxes", () => boxes.resumeUnanswered());
       // What this release adds to a kind reaches boxes made before it (#215).
       await step("capabilities", () => boxes.refreshCapabilities(signal));
       while (!signal.aborted) {
@@ -1790,7 +1832,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     configuration,
     replyDrops: (options.liveChecks ?? liveChecksOn()) ? new ReplyDrops() : null,
     general,
-    view: (box) => boxView(box, boxes.canStopStart(box), control.view(box.id), boxResizing(backends.get(box.backend), box.kind), { log: boxLog.view(box.id), reach: reachOf(box) }, backends.get(box.backend)),
+    view: (box) => boxView(box, boxes.canStopStart(box), control.view(box.id), boxResizing(backends.get(box.backend), box.kind), { log: boxLog.view(box.id), reach: reachOf(box) }, backends.get(box.backend), boxes.stopTurnsOff(box)),
     boxLog,
     snapshots,
     snapshotStore,
@@ -1800,6 +1842,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     machineRestores,
     turnHold,
     reach,
+    reachOf,
     history,
     backendInSettings,
     async forget(threadId, ref, who) {
@@ -1809,7 +1852,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     },
     async checkNow(threadId, ref, signal) {
       const box = await boxes.refresh(threadId, ref, signal);
-      if (box.state === "ready") await reach.checkNow(box);
+      if (box.state === "ready" || isUnansweredStart(box) || isPendingBoot(box) || isFailedStartUnknown(box)) await reach.checkNow(box, { confirm: true });
       const checked = (await boxes.find(box.id)) ?? box;
       return (await enrolment.tryNow(checked)) ?? checked;
     },
@@ -2323,6 +2366,8 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     },
     async startThread({ threadId, box: ref, prompt, title, signal }) {
       let box = await boxes.get(threadId, ref);
+      const blocked = boxes.refuseNotRunningStart(box);
+      if (blocked) throw blocked;
       if (box.state !== "ready") throw new BoxError("not_ready", `Box ${box.name} is ${box.state}. Start a thread on it once it is ready.`);
       const projectOnKeptBox = boxes.keptForProjects(box.backend) ? await projectServedOnKeptBox(box, threadId) : null;
       box = await boxes.enrolled(box, signal);

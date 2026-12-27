@@ -16,7 +16,7 @@ import type { ApplyResult, BoxEntry, BulkCheck, MonitorReach, MonitorSnapshot, B
 import type { BoxEvent, EndedBox } from "../src/core/box-log.ts";
 import type { Busy } from "../src/monitor/busy.ts";
 import { busyNow, busyUntil, rowLine, rowReasons, rowWords } from "../src/app/row-line.ts";
-import { busyWords, failedNotice } from "../src/app/box-words.ts";
+import { busyWords, clock, failedNotice, sinceClock } from "../src/app/box-words.ts";
 import { deadWords } from "../src/app/dead-boxes.tsx";
 import type { ConfigDocument, Problem, SaveReceipt } from "../src/core/document.ts";
 import type { BackendView, BoxView, DoctorView, KindView, ProviderProfile } from "../src/plugin/views.ts";
@@ -11902,7 +11902,7 @@ test("a row's second line says how the box is now: the state, what needs attenti
   expect(rowWords(stopLine)).toBe("Ready · Stop failed · up 2 h · 2 cores · 4 GiB memory");
   expect(rowReasons(stopLine)[0]).toMatch(/^Stop failed: Timed out waiting for the container to stop\. It is still running \(checked .+\)\.$/);
   expect(words(box({ reach: { is: "not-in-settings", backend: "Proxmox LXC on pve-old", lastAnswered: now - 2 * 24 * 60 * MIN } }))).toBe("Last seen ready · Its backend is not in settings · 2 d ago");
-  expect(words(box({ reach: { is: "not-answering", since: now - 12 * MIN, lastAnswered: now - 12 * MIN, nextCheckAt: now + 4 * MIN, checking: false, attempts: 2, error: "It did not answer a command.", host: "pve-3" } }))).toBe("Last seen ready · pve-3 does not answer · 12 min ago");
+  expect(words(box({ reach: { is: "not-answering", since: now - 12 * MIN, lastAnswered: now - 12 * MIN, nextCheckAt: now + 4 * MIN, checking: false, attempts: 2, error: "It did not answer a command.", host: "pve-3" } }))).toBe(`Last seen ready · calm-otter does not answer · since ${sinceClock(now - 12 * MIN, now)} · 12 min ago`);
   const unjoined = rowLine(box({ readyAt: now - 12_000, enrol: { state: "failed", hostId: null, error: "BB's server is not reachable from Proxmox LXC: turn the tailnet on" } }), { now });
   expect(rowWords(unjoined)).toBe("Ready · Could not join BB · up 12 s · 2 cores · 4 GiB memory");
   expect(rowReasons(unjoined)).toEqual(["Could not join BB: BB's server is not reachable from Proxmox LXC: turn the tailnet on. See Machine access in BB's settings, under Machines."]);
@@ -11928,7 +11928,7 @@ test("a row's second line says how the box is now: the state, what needs attenti
   expect(rowWords(failedThenGone), "a failed stop, then its backend left settings: both, the failure first (review)").toBe("Last seen ready · Stop failed · Its backend is not in settings · 2 d ago");
   expect(rowReasons(failedThenGone).map((reason) => reason.split(":")[0])).toEqual(["Stop failed", "Its backend is not in settings"]);
   const failedThenSilent = rowLine(box({ readyAt: now - 2 * 60 * MIN, log: failedStop.log, reach: { is: "not-answering", since: now - 12 * MIN, lastAnswered: now - 12 * MIN, nextCheckAt: now + 4 * MIN, checking: false, attempts: 2, error: "It did not answer a command.", host: "pve-3" } }), { now });
-  expect(rowWords(failedThenSilent)).toBe("Last seen ready · Stop failed · pve-3 does not answer · 12 min ago");
+  expect(rowWords(failedThenSilent)).toBe(`Last seen ready · Stop failed · calm-otter does not answer · since ${sinceClock(now - 12 * MIN, now)} · 12 min ago`);
 });
 
 test("a busy flag shows only until its point is 2 minutes old by the server's clock, however the client's clock and refreshes go (review)", () => {
@@ -13897,6 +13897,259 @@ test("F9: Remove and Release dialogs name both home and Docker data volumes for 
   expect(dialog.textContent).toContain("Its container and everything outside its home volume will be deleted. Its home volume bbbox-box_tr_ord-home is kept.");
   expect(dialog.textContent).not.toContain("Docker data");
   expect(within(dialog).queryByRole("checkbox")).toBeNull();
+});
+
+test("an unanswered box after a failed start shows Not answering in the panel, Boxes page, menu and box page, with Stop, Start and Release available and views unavailable (#1783)", async () => {
+  const now = Date.UTC(2026, 9, 3, 12, 30, 0);
+  const since = now - 12 * 60_000;
+  const silentStart = desktopBox({
+    id: "box_silent_start",
+    name: "quiet-cedar",
+    state: "starting",
+    terminal: false,
+    canStopStart: true,
+    stopTurnsOff: true,
+    enrol: { state: "enrolled", hostId: "host-quiet", error: null },
+    reach: {
+      is: "not-answering",
+      since,
+      lastAnswered: now - 30 * 60_000,
+      nextCheckAt: now + 5 * 60_000,
+      checking: false,
+      attempts: 1,
+      error: "Starting the box failed: SSH did not answer.",
+      host: "pve1",
+      confirmed: true,
+    },
+    log: {
+      lastStart: { askedAt: since - 60_000, readyAt: null, failedAt: since, first: false, by: { is: "person" } },
+      lastStop: null,
+      lastFailed: {
+        operation: "start",
+        at: since,
+        words: "Starting the box failed: SSH did not answer.",
+        observed: { state: "running", at: since, from: "Proxmox QEMU on pve1" },
+        parts: [],
+      },
+    },
+  });
+
+  const panelStatus = statusOf(silentStart, now);
+  expect(panelStatus.tone).toBe("warn");
+  expect(panelStatus.items[0]).toEqual({ text: "Not answering", tone: "warn" });
+
+  const pageRow = rowWords(rowLine(silentStart, { now }));
+  expect(pageRow).toContain("Not answering");
+  expect(pageRow).toContain("Start failed");
+  expect(pageRow).not.toContain("quiet-cedar does not answer");
+  expect(pageRow).not.toContain("Last seen starting");
+
+  const { handlers } = server([silentStart]);
+  let stopCalls = 0;
+  const origStop = handlers.stop!;
+  const countedHandlers = {
+    ...handlers,
+    stop: async (input: Parameters<typeof origStop>[0]) => {
+      stopCalls++;
+      return origStop(input);
+    },
+  };
+  const panelView = panel(countedHandlers);
+  await panelView.findByText("quiet-cedar");
+  expect(panelView.getByText("Not answering")).toBeTruthy();
+  expect(panelView.getByRole("button", { name: "Start" })).toBeTruthy();
+  expect(panelView.queryByRole("button", { name: "Open terminal" })).toBeNull();
+  expect(panelView.queryByRole("button", { name: "Open desktop" })).toBeNull();
+
+  const rowMenu = await openMenu(panelView.getByRole("button", { name: "quiet-cedar actions" }));
+  const rowItems = within(rowMenu).getAllByRole("menuitem").map((item) => item.textContent ?? "");
+  expect(rowItems).toContain("Stop…");
+  expect(rowItems).toContain("Start");
+  expect(rowItems).toContain("Check now");
+  expect(rowItems).toContain("Release…");
+  expect(rowItems).not.toContain("Open terminal");
+  expect(rowItems).not.toContain("Open desktop");
+  expect(rowItems).not.toContain("New thread…");
+  expect(rowItems).not.toContain("Resize…");
+
+  fireEvent.click(within(rowMenu).getByRole("menuitem", { name: "Stop…" }));
+  expect(stopCalls).toBe(0);
+  let stopDialog = await screen.findByRole("alertdialog", { name: "Stop quiet-cedar?" });
+  expect(stopDialog.textContent).toContain("Stopping it turns it off and what is in its memory is lost, unless it answers at the stop.");
+  fireEvent.click(within(stopDialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  expect(stopCalls).toBe(0);
+
+  const rowMenuAgain = await openMenu(panelView.getByRole("button", { name: "quiet-cedar actions" }));
+  fireEvent.click(within(rowMenuAgain).getByRole("menuitem", { name: "Stop…" }));
+  stopDialog = await screen.findByRole("alertdialog", { name: "Stop quiet-cedar?" });
+  fireEvent.click(within(stopDialog).getByRole("button", { name: "Stop" }));
+  await waitFor(() => expect(stopCalls).toBe(1));
+  cleanup();
+
+  const { handlers: pageHandlers } = server([silentStart]);
+  let pageStopCalls = 0;
+  const origPageStop = pageHandlers.stop!;
+  const countedPageHandlers: typeof pageHandlers = {
+    ...pageHandlers,
+    stop: async (input) => {
+      pageStopCalls++;
+      return origPageStop(input);
+    },
+  };
+  const pageView = renderSlot(app.navPanels[0]!, { subPath: "box/box_silent_start" }, { rpc: countedPageHandlers, pluginId: "bb-box" });
+  await pageView.findByRole("heading", { level: 1, name: /quiet-cedar/ });
+  expect(pageView.getByText("Not answering")).toBeTruthy();
+  expect(pageView.getByRole("button", { name: "Start" })).toBeTruthy();
+  expect(pageView.getByRole("button", { name: "Stop…" })).toBeTruthy();
+  expect(pageView.getByRole("button", { name: "Start again" })).toBeTruthy();
+  expect(pageView.getByRole("region", { name: "quiet-cedar does not answer" })).toBeTruthy();
+  expect(pageView.getByText(/Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./)).toBeTruthy();
+  expect(pageView.getByText(/Desktop, Terminal and Files are off: quiet-cedar does not answer/)).toBeTruthy();
+
+  fireEvent.click(pageView.getByRole("button", { name: "Stop…" }));
+  expect(pageStopCalls).toBe(0);
+  const pageStopDialog = await screen.findByRole("alertdialog", { name: "Stop quiet-cedar?" });
+  expect(pageStopDialog.textContent).toContain("Stopping it turns it off and what is in its memory is lost, unless it answers at the stop.");
+  fireEvent.click(within(pageStopDialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  expect(pageStopCalls).toBe(0);
+});
+
+test("the thread panel shows since-time and last error for both unanswered-start and confirmed ready silent boxes, and box page hides Resize retry when unanswered (#1783)", async () => {
+  const now = Date.UTC(2026, 9, 3, 12, 30, 0);
+  const since = now - 12 * 60_000;
+  const unansweredResize = desktopBox({
+    id: "box_unanswered_resize",
+    name: "quiet-spruce",
+    state: "starting",
+    terminal: false,
+    canStopStart: true,
+    resizing: { cores: "restart", memory: "restart", disk: "live", shrinks: true },
+    sizeNow: { cores: 2, memoryGiB: 4, diskGiB: 20, words: "2 cores, 4 GiB memory, 20 GiB disk" },
+    reach: {
+      is: "not-answering",
+      since,
+      lastAnswered: now - 30 * 60_000,
+      nextCheckAt: now + 5 * 60_000,
+      checking: false,
+      attempts: 1,
+      error: "SSH port 22 stayed closed.",
+      host: "pve1",
+      confirmed: true,
+    },
+    log: {
+      lastStart: null,
+      lastStop: null,
+      lastFailed: {
+        operation: "resize",
+        at: since,
+        words: "Resize restart timed out.",
+        observed: { state: "running", at: since, from: "Proxmox QEMU on pve1" },
+        parts: ["memory"],
+      },
+    },
+  });
+  const readySilent = desktopBox({
+    id: "box_ready_silent",
+    name: "still-larch",
+    state: "ready",
+    terminal: true,
+    canStopStart: true,
+    reach: {
+      is: "not-answering",
+      since,
+      lastAnswered: now - 20 * 60_000,
+      nextCheckAt: now + 5 * 60_000,
+      checking: false,
+      attempts: 2,
+      error: "It did not answer a command.",
+      host: "pve1",
+      confirmed: true,
+    },
+  });
+  const failedUnknown = desktopBox({
+    id: "box_failed_unknown",
+    name: "misty-alder",
+    state: "starting",
+    terminal: false,
+    canStopStart: true,
+    stopTurnsOff: true,
+    startFailed: { since, error: "Proxmox API did not answer." },
+    log: {
+      lastStart: null,
+      lastStop: null,
+      lastFailed: {
+        operation: "stop",
+        at: since,
+        words: "Stop timed out.",
+        observed: { state: "unknown", at: since, from: "Proxmox QEMU on pve1" },
+        parts: [],
+      },
+    },
+  });
+
+  const expectedClock = clock(since);
+  const expectedPanelSince = sinceClock(since, Date.now());
+  const { handlers } = server([unansweredResize, readySilent, failedUnknown]);
+  const panelView = panel(handlers);
+  await panelView.findByText("quiet-spruce");
+  expect(panelView.getAllByText(`since ${expectedPanelSince}`).length).toBe(3);
+  expect(panelView.getByText("SSH port 22 stayed closed.")).toBeTruthy();
+  expect(panelView.getByText("It did not answer a command.")).toBeTruthy();
+  expect(panelView.getByText("Start failed")).toBeTruthy();
+  expect(panelView.getByText("power unknown")).toBeTruthy();
+  expect(panelView.getByText("Proxmox API did not answer. BB Box does not know whether its guest runs.")).toBeTruthy();
+  expect(panelView.queryByRole("button", { name: "Open terminal" })).toBeNull();
+  expect(panelView.queryByRole("button", { name: "Open files" })).toBeNull();
+  expect(panelView.queryByRole("button", { name: "Open desktop" })).toBeNull();
+  cleanup();
+
+  const { handlers: pageHandlers } = server([unansweredResize]);
+  const pageView = renderSlot(app.navPanels[0]!, { subPath: "box/box_unanswered_resize" }, { rpc: pageHandlers, pluginId: "bb-box" });
+  await pageView.findByRole("heading", { level: 1, name: /quiet-spruce/ });
+  expect(pageView.getByRole("region", { name: /Resize failed/ })).toBeTruthy();
+  expect(pageView.queryByRole("button", { name: "Resize…" })).toBeNull();
+  expect(pageView.getByText("quiet-spruce is running but does not answer, so BB Box is not reading it.")).toBeTruthy();
+  expect(pageView.queryByText(/quiet-spruce is not running/)).toBeNull();
+  expect(pageView.getByText("quiet-spruce does not answer, so BB Box cannot list its processes.")).toBeTruthy();
+  const unansweredRow = rowWords(rowLine(unansweredResize, { now }));
+  expect(unansweredRow).toContain("Not answering");
+  expect(unansweredRow).not.toContain("quiet-spruce does not answer");
+  expect(unansweredRow).not.toContain("pve1 does not answer");
+  const readySilentRow = rowWords(rowLine(readySilent, { now }));
+  expect(readySilentRow).toContain("still-larch does not answer");
+  expect(readySilentRow).toContain(`since ${expectedClock}`);
+  expect(readySilentRow).not.toContain("pve1 does not answer");
+  const twoDaysAgo = now - 2 * 24 * 60 * 60_000;
+  const oldSilentRow = rowWords(rowLine({ ...readySilent, reach: { ...readySilent.reach!, is: "not-answering", since: twoDaysAgo, lastAnswered: null, nextCheckAt: now + 5 * 60_000, checking: false, attempts: 3, error: "It did not answer a command.", host: "pve1", confirmed: true } }, { now }));
+  expect(oldSilentRow).toContain(`since ${sinceClock(twoDaysAgo, now)}`);
+  expect(sinceClock(twoDaysAgo, now)).not.toBe(clock(twoDaysAgo));
+  expect(statusOf({ ...unansweredResize, reach: { ...unansweredResize.reach!, is: "not-answering", since: twoDaysAgo, lastAnswered: null, nextCheckAt: now + 5 * 60_000, checking: false, attempts: 3, error: "SSH port 22 stayed closed.", host: "pve1", confirmed: true } }, now).items[1]?.text).toBe(`since ${sinceClock(twoDaysAgo, now)}`);
+  cleanup();
+
+  const { handlers: unknownPageHandlers } = server([failedUnknown]);
+  let unknownStopCalls = 0;
+  const origUnknownStop = unknownPageHandlers.stop!;
+  const countedUnknownHandlers: typeof unknownPageHandlers = {
+    ...unknownPageHandlers,
+    stop: async (input) => {
+      unknownStopCalls++;
+      return origUnknownStop(input);
+    },
+  };
+  const unknownPageView = renderSlot(app.navPanels[0]!, { subPath: "box/box_failed_unknown" }, { rpc: countedUnknownHandlers, pluginId: "bb-box" });
+  await unknownPageView.findByRole("heading", { level: 1, name: /misty-alder/ });
+  expect(unknownPageView.getByText("misty-alder's start failed and BB Box does not know whether its guest runs, so BB Box is not reading it.")).toBeTruthy();
+  expect(unknownPageView.queryByText(/misty-alder is not running/)).toBeNull();
+  expect(unknownPageView.getByText(/Stopping it turns it off and what is in its memory is lost, unless it answers at the stop/)).toBeTruthy();
+
+  fireEvent.click(unknownPageView.getByRole("button", { name: "Stop again…" }));
+  expect(unknownStopCalls).toBe(0);
+  const stopAgainDialog = await screen.findByRole("alertdialog", { name: "Stop misty-alder?" });
+  expect(stopAgainDialog.textContent).toContain("Stopping it turns it off and what is in its memory is lost, unless it answers at the stop.");
+  fireEvent.click(within(stopAgainDialog).getByRole("button", { name: "Stop" }));
+  await waitFor(() => expect(unknownStopCalls).toBe(1));
 });
 
 test("Variables settings page lists projects, toggles names and Git access, removes missing names, and says when BB did not answer", async () => {

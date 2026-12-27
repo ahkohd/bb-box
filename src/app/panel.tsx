@@ -16,12 +16,11 @@ import { BoxRowsSkeleton, LoadFailed, WhileLoading } from "./loading-states.tsx"
 import { threadGroupHeading, useThreadTitles } from "./desktop.tsx";
 import { useBoxesNav } from "./box-nav.tsx";
 import { boxPage, STATS } from "./box-route.ts";
+import { startHalted } from "./box-words.ts";
 import { IMAGE_REQUEST, NewBox, useDesktopOnDemand, useDesktopProblemShownOnce, type SizeRequest } from "./new-box.tsx";
 
-/** bb-box's page under BB's settings. */
-
 function isMoving(box: BoxView): boolean {
-  return box.state === "acquiring" || box.state === "starting";
+  return (box.state === "acquiring" || box.state === "starting") && !startHalted(box);
 }
 
 export function BoxesPanel({ threadId }: { threadId: string }) {

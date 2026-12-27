@@ -47,6 +47,13 @@ function sameDay(a: number, b: number): boolean {
   return new Date(a).toDateString() === new Date(b).toDateString();
 }
 
+export function sinceClock(at: number, now: number): string {
+  const time = clock(at);
+  if (sameDay(at, now)) return time;
+  if (sameDay(at, now - DAY)) return `yesterday ${time}`;
+  return `${new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" }).format(at)} ${time}`;
+}
+
 export function dayAndClock(at: number, now: number): string {
   const time = clock(at);
   if (sameDay(at, now)) return `Today ${time}`;
@@ -111,6 +118,18 @@ export function backendSilent(box: Pick<BoxView, "reach">): ReachOf<"backend-sil
 
 export function notAnswering(box: Pick<BoxView, "reach">): ReachOf<"not-answering"> | null {
   return box.reach?.is === "not-answering" ? box.reach : null;
+}
+
+export function unansweredStart(box: Pick<BoxView, "state" | "reach">): boolean {
+  return box.state === "starting" && box.reach?.is === "not-answering";
+}
+
+export function startFailedUnknown(box: Pick<BoxView, "state" | "startFailed">): boolean {
+  return box.state === "starting" && !!box.startFailed;
+}
+
+export function startHalted(box: Pick<BoxView, "state" | "reach" | "startFailed">): boolean {
+  return unansweredStart(box) || startFailedUnknown(box);
 }
 
 export function unreachableWhy(box: Pick<BoxView, "reach">): string | null {
@@ -196,7 +215,8 @@ export function headline(box: BoxView, now: number, titles: ThreadTitles): Headl
   if (release) return { tone: "bad", words: RELEASE_DID_NOT_FINISH, detail: release.at !== null ? [ago(release.at, now)] : [] };
   if ((box.reach?.is === "not-in-settings" || box.reach?.is === "backend-silent") && box.state !== "releasing") return { tone: "warn", words: "Not checked", detail: [lastSeen(box, box.reach.lastAnswered, now)] };
   const silent = notAnswering(box);
-  if (silent) return { tone: "warn", words: "Not answering", detail: [silent.lastAnswered !== null ? lastSeen(box, silent.lastAnswered, now) : `since ${clock(silent.since)}`] };
+  if (silent) return { tone: "warn", words: "Not answering", detail: [silent.lastAnswered !== null && !unansweredStart(box) ? lastSeen(box, silent.lastAnswered, now) : `since ${sinceClock(silent.since, now)}`] };
+  if (startFailedUnknown(box)) return { tone: "warn", words: "Start failed", detail: ["power unknown", `since ${sinceClock(box.startFailed!.since, now)}`] };
   switch (box.state) {
     case "acquiring":
     case "starting":
@@ -248,16 +268,23 @@ function asSentence(words: string): string {
   return !trimmed || /[.!?)]$/.test(trimmed) ? trimmed : `${trimmed}.`;
 }
 
-function stateMatches(observed: Observation | null, operation: LastFailed["operation"], state: BoxView["state"]): boolean {
+function stateMatches(observed: Observation | null, operation: LastFailed["operation"], box: Pick<BoxView, "state" | "reach" | "startFailed">): boolean {
+  const state = box.state;
+  const unanswered = unansweredStart(box);
+  const failedStart = startFailedUnknown(box);
   switch (observed?.state) {
     case "running":
-      return state === "ready";
+      return state === "ready" || unanswered;
     case "stopped":
       return state === "stopped";
     case "gone":
       return state === "gone";
     default:
-      return operation === "stop" ? state === "ready" : operation === "start" ? state === "stopped" : state === "ready" || state === "stopped";
+      return operation === "stop"
+        ? state === "ready" || unanswered || failedStart
+        : operation === "start"
+          ? state === "stopped" || unanswered || failedStart
+          : state === "ready" || state === "stopped" || unanswered || failedStart;
   }
 }
 
@@ -288,7 +315,7 @@ export function failedNotice(box: BoxView, now: number): FailedNotice | null {
     };
   }
   const failed = box.log?.lastFailed;
-  if (!failed || failed.operation === "release" || overtaken(failed, box) || !stateMatches(failed.observed, failed.operation, box.state)) return null;
+  if (!failed || failed.operation === "release" || overtaken(failed, box) || !stateMatches(failed.observed, failed.operation, box)) return null;
   const then = failed.operation === "resize" ? partsWords(failed.parts) : observedWords(failed.observed, failed.operation);
   return { operation: failed.operation, heading: OPERATION_TITLES[failed.operation], title: `${OPERATION_TITLES[failed.operation]} ${ago(failed.at, now)}`, words: asSentence(failed.words ?? ""), then };
 }
@@ -307,8 +334,8 @@ export function reachNotice(box: BoxView, now: number): ReachNotice | null {
     title: `${box.name} does not answer`,
     words: [
       asSentence(silent.error),
-      `Since ${clock(silent.since)}, ${PRODUCT} cannot reach it${where}, so it cannot read it or run commands in it.`,
-      `You can still stop, start or release it: those go through ${box.backendLabel}.`,
+      `Since ${sinceClock(silent.since, now)}, ${PRODUCT} cannot reach it${where}, so it cannot read it or run commands in it.`,
+      `You can still stop, start or release it: those go through ${box.backendLabel}.${box.stopTurnsOff ? " Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it." : ""}`,
     ].join(" "),
     next: silent.checking ? `${PRODUCT} is checking it now.` : silent.nextCheckAt !== null ? `${PRODUCT} checks again in ${span(Math.max(0, silent.nextCheckAt - now))}.` : "",
   };

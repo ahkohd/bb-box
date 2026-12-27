@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import type { BoxView } from "../plugin/views.ts";
 import { FolderGlyph, MonitorGlyph, PhoneGlyph, TerminalGlyph } from "./glyphs.tsx";
 import { screensOf, screenWord, type Screen } from "./screens.ts";
+import { silentWhy, startFailedUnknown, unansweredStart } from "./box-words.ts";
 import { canOpenFiles, offersFiles } from "./files-open.ts";
 import { canOpenTerminal } from "./terminal.tsx";
 
@@ -38,11 +39,14 @@ const NOT_READY_WORDS: Record<Exclude<BoxView["state"], "ready">, string> = {
 };
 
 export function whyClosed(box: BoxView): string | null {
-  return box.state === "ready" ? null : `${box.name} ${NOT_READY_WORDS[box.state]}`;
+  if (box.state === "ready") return null;
+  if (unansweredStart(box)) return `${box.name} does not answer`;
+  if (startFailedUnknown(box)) return `${box.name}'s start failed and its power is unknown`;
+  return `${box.name} ${NOT_READY_WORDS[box.state]}`;
 }
 
 export function openActions(box: BoxView, opens: BoxOpens): OpenAction[] {
-  const closedBecause = whyClosed(box);
+  const closedBecause = silentWhy(box) ?? whyClosed(box);
   const screens = screensOf(box).map((screen): OpenAction => ({
     key: screen,
     words: openWords(box, screen),
@@ -51,10 +55,10 @@ export function openActions(box: BoxView, opens: BoxOpens): OpenAction[] {
     closedBecause,
   }));
   const terminal: OpenAction[] = box.terminal
-    ? [{ key: "terminal", words: "Open terminal", glyph: (className) => <TerminalGlyph className={className} />, open: () => opens.terminal(box), closedBecause: canOpenTerminal(box) ? null : closedBecause }]
+    ? [{ key: "terminal", words: "Open terminal", glyph: (className) => <TerminalGlyph className={className} />, open: () => opens.terminal(box), closedBecause: closedBecause ?? (canOpenTerminal(box) ? null : whyClosed(box)) }]
     : [];
   const files: OpenAction[] = offersFiles(box)
-    ? [{ key: "files", words: "Open files", glyph: (className) => <FolderGlyph className={className} />, open: () => opens.files(box), closedBecause: canOpenFiles(box) ? null : closedBecause }]
+    ? [{ key: "files", words: "Open files", glyph: (className) => <FolderGlyph className={className} />, open: () => opens.files(box), closedBecause: closedBecause ?? (canOpenFiles(box) ? null : whyClosed(box)) }]
     : [];
   return [...screens, ...terminal, ...files];
 }

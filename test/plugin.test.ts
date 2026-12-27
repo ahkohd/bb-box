@@ -8438,12 +8438,15 @@ test("a resize that restarts the box asks first while the box's own thread works
 });
 
 test("a box that does not answer still stops through its backend, and is no longer marked so once it is seen stopped (069 G20, lead decision)", async (t) => {
-  const { harness, app, tool, world } = await start();
+  let clock = Date.UTC(2026, 9, 3, 12, 0, 0);
+  const { harness, app, tool, world } = await start(undefined, { now: () => clock });
   t.after(() => harness.lifecycle.dispose());
   await tool("box_acquire", { kind: "linux" });
   const box = await app.boxes.enrolled(await only(app));
   world.backend!.faults.silent = box.guest!.ref;
   assert.ok(isError(await tool("box_run", { box: box.name, command: "true" })));
+  clock += 60_000;
+  await app.reach.checkNow(box);
   const before = (await harness.behavior.callRpc("boxPage", { box: box.id })) as { box: { reach: { is: string } } };
   assert.equal(before.box.reach.is, "not-answering");
   const stopped = (await harness.behavior.callRpc("stop", { threadId: THREAD, box: box.name })) as { box: { state: string; reach: { is: string } }; error: string | null };
@@ -11074,6 +11077,386 @@ test("F9: transfer text for a recovered machine names its kept home and Docker d
   const agentOrd = await tool("box_transfer", { box: "ordinary-f9", to: RECEIVER });
   assert.match(text(agentOrd), new RegExp(`Its home volume ${ordHome} is kept on release, while everything outside it is deleted\\.`));
   assert.doesNotMatch(text(agentOrd), /Docker data volume/);
+});
+
+test("an unanswered box after a failed start reports silence in tools, CLI text and JSON, refuses commands/files/resize/thread, and clears once it answers (#1783)", async (t) => {
+  const { harness, app, tool, world } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  world.backend!.resizeWays = { cores: "restart", memory: "restart", disk: "live", shrinks: true };
+  await tool("box_acquire", { kind: "linux" });
+  const box = await app.boxes.enrolled(await only(app));
+  await tool("box_stop", { box: box.name });
+
+  world.backend!.faults.silent = box.guest!.ref;
+  world.backend!.startFailsAfterPower = new Error("Port 22 never opened.");
+  const startFailed = await tool("box_start", { box: box.name });
+  assert.equal(isError(startFailed), true);
+  assert.doesNotMatch(text(startFailed), /what is in its memory|turns it off/);
+
+  const listTool = text(await tool("box_list", {}));
+  assert.match(listTool, /running, does not answer; since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC, last answered \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC, last error: .*Port 22 never opened/);
+  assert.doesNotMatch(listTool, /loses its memory|turns it off/);
+
+  const statusTool = text(await tool("box_status", { box: box.name }));
+  assert.match(statusTool, /State: running, does not answer/);
+  assert.match(statusTool, /Reach: does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\. Last answered \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\. Last error: .*Port 22 never opened/);
+  assert.doesNotMatch(statusTool, /what is in its memory|turns it off/);
+  assert.match(statusTool, /box_start with box/);
+  assert.match(statusTool, /box_stop with box/);
+
+  const cliList = await harness.behavior.runCli(["list", "--thread", THREAD]);
+  assert.equal(cliList.exitCode, 0);
+  assert.match(cliList.stdout ?? "", /running, does not answer; since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+
+  const cliListJson = await harness.behavior.runCli(["list", "--thread", THREAD, "--json"]);
+  assert.equal(cliListJson.exitCode, 0);
+  const parsed = JSON.parse(cliListJson.stdout ?? "[]") as { state: string; reach: { is: string; confirmed?: boolean; error?: string } }[];
+  assert.equal(parsed[0]?.state, "starting");
+  assert.equal(parsed[0]?.reach.is, "not-answering");
+  assert.equal(parsed[0]?.reach.confirmed, true);
+
+  const cliStatus = await harness.behavior.runCli(["status", box.name, "--thread", THREAD]);
+  assert.equal(cliStatus.exitCode, 0);
+  assert.match(cliStatus.stdout ?? "", /State: running, does not answer/);
+  assert.match(cliStatus.stdout ?? "", /Reach: does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+
+  const runRefused = await tool("box_run", { box: box.name, command: "true" });
+  assert.equal(isError(runRefused), true);
+  assert.match(text(runRefused), /is running but has not answered since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+  assert.doesNotMatch(text(runRefused), /is still starting/);
+
+  writeFileSync(join(world.workspace, "note.txt"), "hello\n");
+  const copyRefused = await tool("box_copy", { box: box.name, direction: "to_box", from: "note.txt" });
+  assert.equal(isError(copyRefused), true);
+  assert.match(text(copyRefused), /is running but has not answered since/);
+
+  const resizeRefused = await tool("box_resize", { box: box.name, cores: 4, restart: true });
+  assert.equal(isError(resizeRefused), true);
+  assert.match(text(resizeRefused), /is running but has not answered since/);
+
+  const threadRefused = await tool("box_thread", { box: box.name, prompt: "hello" });
+  assert.equal(isError(threadRefused), true);
+  assert.match(text(threadRefused), /is running but has not answered since/);
+
+  const snapshotRefused = await tool("box_snapshot", { box: box.name });
+  assert.equal(isError(snapshotRefused), true);
+  assert.match(text(snapshotRefused), /is running but has not answered since/);
+
+  world.backend!.faults.silent = undefined;
+  await app.checkNow(THREAD, box.id);
+  const afterCheck = (await app.boxes.find(box.id))!;
+  assert.equal(afterCheck.state, "ready");
+  assert.equal(app.reachOf(afterCheck).is, "answers");
+  assert.doesNotMatch(text(await tool("box_list", {})), /does not answer/);
+  assert.doesNotMatch(text(await tool("box_status", { box: box.name })), /does not answer/);
+});
+
+test("on a keepsSession backend, tools and CLI state that stopping an unanswered box turns it off without keeping memory and call powerOff with discardSession (#1783)", async (t) => {
+  const { harness, app, tool, world } = await start(undefined, { keepsSession: () => true });
+  t.after(() => harness.lifecycle.dispose());
+  const backend = world.backend!;
+  const mutable = backend as unknown as { -readonly [K in keyof Backend]: Backend[K] };
+  const powerOffCalls: { ref: string; discardSession?: boolean }[] = [];
+  let stopCalls = 0;
+  const origStop = backend.stop!.bind(backend);
+  mutable.stop = async (guest) => {
+    stopCalls++;
+    return origStop(guest);
+  };
+  mutable.powerOff = async (guest, _sig, options) => {
+    powerOffCalls.push({ ref: guest.ref, discardSession: options?.discardSession });
+    return origStop(guest);
+  };
+
+  await tool("box_acquire", { kind: "linux" });
+  const box = await app.boxes.enrolled(await only(app));
+  await tool("box_stop", { box: box.name });
+  assert.equal(stopCalls, 1);
+  assert.equal(powerOffCalls.length, 0);
+
+  backend.faults.silent = box.guest!.ref;
+  backend.startFailsAfterPower = new Error("Port 22 never opened.");
+  const startFailed = await tool("box_start", { box: box.name });
+  assert.equal(isError(startFailed), true);
+  assert.match(text(startFailed), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
+
+  const listTool = text(await tool("box_list", {}));
+  assert.match(listTool, /stopping turns it off and loses its memory unless it answers at the stop/);
+
+  const statusTool = text(await tool("box_status", { box: box.name }));
+  assert.match(statusTool, /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
+  assert.match(statusTool, /turns it off and loses what is in its memory unless it answers at the stop\./);
+
+  const cliStatus = await harness.behavior.runCli(["status", box.name, "--thread", THREAD]);
+  assert.equal(cliStatus.exitCode, 0);
+  assert.match(cliStatus.stdout ?? "", /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
+
+  const runRefused = await tool("box_run", { box: box.name, command: "true" });
+  assert.equal(isError(runRefused), true);
+  assert.match(text(runRefused), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
+
+  const snapshotRefused = await tool("box_snapshot", { box: box.name });
+  assert.equal(isError(snapshotRefused), true);
+  assert.match(text(snapshotRefused), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
+
+  const enrolRefused = await tool("box_enrol", { box: box.name });
+  assert.equal(isError(enrolRefused), true);
+  assert.match(text(enrolRefused), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
+
+  const stoppedReply = text(await tool("box_stop", { box: box.name }));
+  assert.match(stoppedReply, /It did not answer at the stop, so it was turned off and what was in its memory was lost; its disk stays and its next start boots it\./);
+  assert.equal(stopCalls, 1);
+  assert.deepEqual(powerOffCalls, [{ ref: box.guest!.ref, discardSession: true }]);
+
+  backend.startFailsAfterPower = new Error("Port 22 never opened.");
+  assert.equal(isError(await tool("box_start", { box: box.name })), true);
+  backend.faults.silent = undefined;
+  const keptReply = text(await tool("box_stop", { box: box.name }));
+  assert.match(keptReply, /It answered at the stop, so its session was kept and its next start resumes it\./);
+  assert.equal(stopCalls, 2);
+  assert.equal(powerOffCalls.length, 1);
+
+  backend.faults.silent = box.guest!.ref;
+  backend.startFailsAfterPower = new Error("Port 22 never opened.");
+  assert.equal(isError(await tool("box_start", { box: box.name })), true);
+  const cliStop = await harness.behavior.runCli(["stop", box.name, "--thread", THREAD]);
+  assert.equal(cliStop.exitCode, 0);
+  assert.match(cliStop.stdout ?? "", /It did not answer at the stop, so it was turned off and what was in its memory was lost; its disk stays and its next start boots it\./);
+  assert.equal(powerOffCalls.length, 2);
+});
+
+test("an unconfirmed first missed check on a ready box does not mark it not-answering in reachOf, panel state or boxPage until a later check confirms it (#1783)", async (t) => {
+  let clock = Date.UTC(2026, 9, 3, 12, 0, 0);
+  const { harness, app, tool, world } = await start(undefined, { now: () => clock });
+  t.after(() => harness.lifecycle.dispose());
+  await tool("box_acquire", { kind: "linux" });
+  const box = await app.boxes.enrolled(await only(app));
+
+  const backend = world.backend!;
+  const origTransports = backend.transports.bind(backend);
+  let probeFails = true;
+  let probeRan = false;
+  (backend as unknown as { -readonly [K in keyof Backend]: Backend[K] }).transports = async (guest, kind) => {
+    const found = await origTransports(guest, kind);
+    if (!found.command) return found;
+    return {
+      ...found,
+      command: {
+        ...found.command,
+        run: async () => ({ exitCode: null, stdout: "", stderr: "", timedOut: true, truncated: false, durationMs: 30_000 }),
+        probe: async () => {
+          probeRan = true;
+          return !probeFails;
+        },
+      },
+    };
+  };
+
+  await tool("box_run", { box: box.name, command: "slow", timeout_seconds: 25 });
+  for (let i = 0; i < 20 && !probeRan; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(probeRan, true);
+  assert.equal(app.reach.notAnswering(box.id), true);
+  const raw = app.reach.reach(box);
+  assert.equal(raw.is, "not-answering");
+  assert.equal(raw.is === "not-answering" && raw.confirmed, false);
+
+  assert.equal(app.reachOf(box).is, "answers");
+  const page = (await harness.behavior.callRpc("boxPage", { box: box.id })) as { box: { reach: { is: string } } };
+  assert.equal(page.box.reach.is, "answers");
+  const state = (await harness.behavior.callRpc("state", { threadId: THREAD })) as { boxes: { id: string; reach: { is: string } }[] };
+  assert.equal(state.boxes.find((entry) => entry.id === box.id)?.reach.is, "answers");
+  assert.doesNotMatch(text(await tool("box_list", {})), /does not answer/);
+  assert.doesNotMatch(text(await tool("box_status", { box: box.name })), /does not answer/);
+
+  clock += 60_000;
+  await app.reach.checkNow(box);
+  assert.equal(app.reachOf(box).is, "not-answering");
+  const confirmedPage = (await harness.behavior.callRpc("boxPage", { box: box.id })) as { box: { reach: { is: string } } };
+  assert.equal(confirmedPage.box.reach.is, "not-answering");
+
+  probeFails = false;
+  await app.reach.checkNow(box);
+  assert.equal(app.reachOf(box).is, "answers");
+});
+
+test("manual Check now on a silent ready box confirms not-answering at once in reachOf, panel, boxPage, box_list and box_status (#1783)", async (t) => {
+  const { harness, app, tool, world } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  await tool("box_acquire", { kind: "linux" });
+  const box = await app.boxes.enrolled(await only(app));
+
+  world.backend!.faults.silent = box.guest!.ref;
+  await app.checkNow(THREAD, box.id);
+
+  const after = (await app.boxes.find(box.id))!;
+  const reach = app.reachOf(after);
+  assert.equal(reach.is, "not-answering");
+  assert.equal(reach.is === "not-answering" && reach.confirmed, true);
+  const page = (await harness.behavior.callRpc("boxPage", { box: box.id })) as { box: { reach: { is: string } } };
+  assert.equal(page.box.reach.is, "not-answering");
+  const state = (await harness.behavior.callRpc("state", { threadId: THREAD })) as { boxes: { id: string; reach: { is: string } }[] };
+  assert.equal(state.boxes.find((entry) => entry.id === box.id)?.reach.is, "not-answering");
+  assert.match(text(await tool("box_list", {})), /does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+  assert.match(text(await tool("box_status", { box: box.name })), /Reach: does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+});
+
+test("agent box_list and box_status use factual last-error text without troubleshooting imperatives before the first check and after restart (#1783)", async (t) => {
+  const { harness, app, tool, world, setupOptions } = await start();
+  let host = harness;
+  t.after(() => host.lifecycle.dispose());
+  await tool("box_acquire", { kind: "linux" });
+  const box = await app.boxes.enrolled(await only(app));
+  await tool("box_stop", { box: box.name });
+
+  world.backend!.faults.silent = box.guest!.ref;
+  world.backend!.startFailsAfterPower = new AudienceError(
+    "The VM started, but SSH did not answer within 2 minutes. Check that the server's route to it works. Proxmox console holds the boot log.",
+    "The VM started, but SSH did not answer within 2 minutes.",
+  );
+  assert.equal(isError(await tool("box_start", { box: box.name })), true);
+
+  for (const out of [text(await tool("box_list", {})), text(await tool("box_status", { box: box.name }))]) {
+    assert.match(out, /The VM started, but SSH did not answer within 2 minutes/);
+    assert.doesNotMatch(out, /Check that|journalctl|Proxmox console/i);
+  }
+  const humanStatus = await host.behavior.runCli(["status", box.name, "--thread", THREAD]);
+  assert.match(humanStatus.stdout ?? "", /Check that the server's route to it works/);
+
+  const next = await host.lifecycle.reload(async (bb) => {
+    await setup(bb, setupOptions);
+  });
+  host = next.harness;
+  world.current = next.harness as never;
+  const reloadedTool = (name: string, params: Record<string, unknown>) => host.behavior.callAgentTool(name, params, { threadId: THREAD, projectId: PROJECT });
+  for (const out of [text(await reloadedTool("box_list", {})), text(await reloadedTool("box_status", { box: box.name }))]) {
+    assert.match(out, /The VM started, but SSH did not answer within 2 minutes/);
+    assert.doesNotMatch(out, /Check that|journalctl|Proxmox console/i);
+  }
+});
+
+test("a failed start with provider power unreadable reports start failed and power unknown in tools, CLI and refusals, and settles on box_status once the provider answers (#1783)", async (t) => {
+  const { harness, app, tool, world } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  await tool("box_acquire", { kind: "linux" });
+  const box = await app.boxes.enrolled(await only(app));
+  await tool("box_stop", { box: box.name });
+
+  world.backend!.startFault = new AudienceError("Proxmox API timed out. Check that the server is up.", "Proxmox API timed out.");
+  world.backend!.powerFault = new Error("Proxmox API timed out.");
+  assert.equal(isError(await tool("box_start", { box: box.name })), true);
+
+  const listTool = text(await tool("box_list", {}));
+  assert.match(listTool, /start failed, power unknown; since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC, last error: .*Proxmox API timed out/);
+  assert.match(listTool, /BB Box does not know whether its guest runs/);
+  assert.doesNotMatch(listTool, /running, does not answer|Check that/i);
+
+  const statusTool = text(await tool("box_status", { box: box.name }));
+  assert.match(statusTool, /State: start failed, power unknown/);
+  assert.match(statusTool, /Start failed: at \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\. Last error: .*Proxmox API timed out\. BB Box does not know whether its guest runs\./);
+  assert.doesNotMatch(statusTool, /is still starting|Check that/i);
+
+  const runRefused = await tool("box_run", { box: box.name, command: "true" });
+  assert.equal(isError(runRefused), true);
+  assert.match(text(runRefused), /start failed at \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC and BB Box does not know whether its guest runs/);
+  assert.doesNotMatch(text(runRefused), /is still starting/);
+
+  const cliJson = await harness.behavior.runCli(["list", "--thread", THREAD, "--json"]);
+  assert.equal(cliJson.exitCode, 0);
+  const parsed = JSON.parse(cliJson.stdout ?? "[]") as { state: string; startFailed?: { since: number; error: string } }[];
+  assert.equal(parsed[0]?.state, "starting");
+  assert.ok(parsed[0]?.startFailed);
+
+  world.backend!.powerFault = null;
+  const settled = text(await tool("box_status", { box: box.name }));
+  assert.match(settled, /State: stopped/);
+  assert.doesNotMatch(settled, /power unknown/);
+});
+
+test("box_status omits box_run/box_copy hints on a confirmed silent ready box, and backend-silent preserves box silence while stating the backend does not answer (#1783)", async (t) => {
+  const { harness, app, tool, world, setupOptions } = await start();
+  let host = harness;
+  t.after(() => host.lifecycle.dispose());
+  await tool("box_acquire", { kind: "linux" });
+  const box = await app.boxes.enrolled(await only(app));
+
+  world.backend!.faults.silent = box.guest!.ref;
+  await app.checkNow(THREAD, box.id);
+
+  const statusSilent = text(await tool("box_status", { box: box.name }));
+  assert.match(statusSilent, /Reach: does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\. Last answered \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\./);
+  assert.doesNotMatch(statusSilent, /Next:.*box_run runs commands/);
+  assert.doesNotMatch(statusSilent, /Next:.*box_copy moves files/);
+  assert.match(statusSilent, /Next:.*box_stop with box/);
+
+  const reloaded = await host.lifecycle.reload(async (bb) => {
+    await setup(bb, setupOptions);
+  });
+  host = reloaded.harness;
+  world.current = reloaded.harness as never;
+  const reloadedTool = (name: string, params: Record<string, unknown>) => host.behavior.callAgentTool(name, params, { threadId: THREAD, projectId: PROJECT });
+  const afterReloadList = text(await reloadedTool("box_list", {}));
+  assert.match(afterReloadList, /does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC, last answered \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+
+  world.backend!.faults.held = new Error("API connection timed out.");
+  const reloadedStatusBefore = text(await reloadedTool("box_status", { box: box.name }));
+  assert.match(reloadedStatusBefore, /Reach: does not answer since/);
+
+  const { harness: h2, app: app2, tool: tool2, world: world2 } = await start();
+  t.after(() => h2.lifecycle.dispose());
+  await tool2("box_acquire", { kind: "linux" });
+  const box2 = await app2.boxes.enrolled(await only(app2));
+  world2.backend!.faults.silent = box2.guest!.ref;
+  await app2.checkNow(THREAD, box2.id);
+
+  world2.backend!.faults.held = new Error("Proxmox API timed out.");
+  await app2.boxes.sweep();
+  assert.ok(app2.boxes.backendSilence(box2.backend));
+
+  const listWhileBackendDown = text(await tool2("box_list", {}));
+  assert.match(listWhileBackendDown, /does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+  assert.match(listWhileBackendDown, /Fake host does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC, last error: .*Proxmox API timed out/);
+
+  const statusWhileBackendDown = text(await tool2("box_status", { box: box2.name }));
+  assert.match(statusWhileBackendDown, /Reach: does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+  assert.match(statusWhileBackendDown, /Backend: Fake host does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\. Last error: .*Proxmox API timed out/);
+  assert.doesNotMatch(statusWhileBackendDown, /Next:.*box_run runs commands/);
+
+  world2.backend!.faults.held = undefined;
+  await tool2("box_acquire", { kind: "linux" });
+  const all2 = await app2.boxes.list(THREAD);
+  const box3 = all2.find((entry) => entry.id !== box2.id)!;
+  world2.backend!.powerFault = new Error("Proxmox API timed out.");
+  const statusFailedBackend = await tool2("box_status", { box: box3.name });
+  assert.equal(isError(statusFailedBackend), true);
+  assert.doesNotMatch(text(statusFailedBackend), /Next: box_status gives the box's state\./);
+});
+
+test("on a keepsSession backend, startFailed with unreadable power sets stopTurnsOff and carries the stop-turns-off warning in start error, box_list, box_status and refusals (#1783)", async (t) => {
+  const { harness, app, tool, world } = await start(undefined, { keepsSession: () => true });
+  t.after(() => harness.lifecycle.dispose());
+  const backend = world.backend!;
+  const origStop = backend.stop!.bind(backend);
+  (backend as unknown as { -readonly [K in keyof Backend]: Backend[K] }).powerOff = async (guest) => origStop(guest);
+
+  await tool("box_acquire", { kind: "linux" });
+  const box = await app.boxes.enrolled(await only(app));
+  await tool("box_stop", { box: box.name });
+
+  backend.startFault = new AudienceError("Proxmox API timed out.", "Proxmox API timed out.");
+  backend.powerFault = new Error("Proxmox API timed out.");
+  const startFailed = await tool("box_start", { box: box.name });
+  assert.equal(isError(startFailed), true);
+  assert.match(text(startFailed), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
+
+  const unknown = (await app.boxes.find(box.id))!;
+  assert.equal(app.boxes.stopTurnsOff(unknown), true);
+  assert.equal(app.view(unknown).stopTurnsOff, true);
+  assert.match(text(await tool("box_list", {})), /stopping turns it off and loses its memory unless it answers at the stop/);
+  assert.match(text(await tool("box_status", { box: box.name })), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
+  assert.match(text(await tool("box_status", { box: box.name })), /Next:.*turns it off and loses what is in its memory unless it answers at the stop/);
+  assert.match(text(await tool("box_run", { box: box.name, command: "true" })), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop/);
+  assert.match(text(await tool("box_snapshot", { box: box.name })), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop/);
+  assert.match(text(await tool("box_enrol", { box: box.name })), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop/);
 });
 
 test("box_acquire, box_status, bb box status, boxPage RPC, CLI variables commands, and startup notice report unpassed variables", async (t) => {
