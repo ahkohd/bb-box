@@ -275,6 +275,7 @@ export interface BoxRecord {
   /** Set by the backend's claim, before it makes or changes anything. */
   readonly guest: Guest | null;
   readonly state: BoxState;
+  readonly unanswered?: UnansweredGuest | null;
   /** Why the box failed, or what went wrong with its last change. */
   readonly error: string | null;
   readonly errorCode?: BoxErrorCode | null;
@@ -573,8 +574,31 @@ function threadMachineWords(box: BoxRecord): string {
   return `It is the machine of thread ${box.threadId}, and ${PRODUCT} removes no thread's machine, which would release the box with the thread's worktree, so it keeps the box as it is, no longer a BB machine that connects.`;
 }
 
-function utc(ms: number): string {
+export function utc(ms: number): string {
   return `${new Date(ms).toISOString().slice(0, 19).replace("T", " ")} UTC`;
+}
+
+export interface UnansweredGuest {
+  readonly since: number;
+  readonly error: string;
+  readonly agentError?: string | null;
+}
+
+export function unansweredOf(box: Pick<BoxRecord, "state" | "guest" | "unanswered">): UnansweredGuest | null {
+  return box.state === "starting" && box.guest && box.unanswered ? box.unanswered : null;
+}
+
+export function isUnansweredStart(box: Pick<BoxRecord, "state" | "guest" | "unanswered">): box is BoxRecord & { readonly state: "starting"; readonly guest: Guest; readonly unanswered: UnansweredGuest } {
+  return unansweredOf(box) !== null;
+}
+
+export function unansweredErrorForAgent(unanswered: UnansweredGuest): string {
+  return unanswered.agentError ?? factsOnly(unanswered.error, "It did not answer.");
+}
+
+export function unansweredRefusal(box: Pick<BoxRecord, "name">, unanswered: UnansweredGuest, forAgent = false): string {
+  const error = sentence(forAgent ? unansweredErrorForAgent(unanswered) : unanswered.error);
+  return `Box ${box.name} is running but has not answered since ${utc(unanswered.since)}: ${error}`;
 }
 
 /** Why the box last stopped without bb-box's request, and what bb-box did, in words (#406); empty when it has not. */
@@ -812,7 +836,7 @@ export interface BoxesDeps {
 }
 
 export interface BoxReach {
-  failed(box: BoxRecord, error: string): void;
+  failed(box: BoxRecord, error: string, options?: { readonly since?: number; readonly confirmed?: boolean }): void;
   answered(box: BoxRecord): void;
   notAnswering(boxId: string): boolean;
   forget(boxId: string): void;
@@ -930,7 +954,7 @@ export function changedHandsForPanel(error: ChangedHands, holders: { readonly gi
 
 const TRANSFER_HOLDS: readonly (readonly [(box: BoxRecord) => boolean, string])[] = [
   [(box) => box.state === "acquiring", "is being acquired"],
-  [(box) => box.state === "starting", "is starting"],
+  [(box) => box.state === "starting" && !isUnansweredStart(box), "is starting"],
   [(box) => box.state === "stopping", "is stopping"],
   [(box) => box.resize?.state === "resizing", "is being resized"],
   [(box) => !!box.restoring, "is being restored from a snapshot"],
@@ -1278,7 +1302,7 @@ function describeBox(box: Pick<BoxRecord, "name" | "threadId">): string {
 }
 
 export function isAcquiring(box: BoxRecord): boolean {
-  return box.state === "acquiring" || box.state === "starting";
+  return (box.state === "acquiring" || box.state === "starting") && !isUnansweredStart(box);
 }
 
 type MovingState = "stopping" | "starting";
@@ -1309,7 +1333,7 @@ function restartingForUpdate(update: UserspaceUpdate | null | undefined): boolea
 }
 
 function cutShortOf(box: BoxRecord): CutShort | null {
-  if (!leftMoving(box)) return null;
+  if (!leftMoving(box) || isUnansweredStart(box)) return null;
   if (box.state === "starting" && box.resize?.state === "resizing") return RESIZE_RESTART_CUT_SHORT;
   const from = MOVING_FROM[box.state];
   const operation = restartingForUpdate(box.userspaceUpdate) ? "restart for a GPU userspace update" : box.state === "stopping" ? "stop" : "start";
@@ -1318,7 +1342,7 @@ function cutShortOf(box: BoxRecord): CutShort | null {
 
 const FOUND_AT_SWEEP: Readonly<Partial<Record<BoxState, { readonly kind: BoxEventKind; readonly found: string; readonly runs: boolean }>>> = {
   stopped: { kind: "stopped", found: "stopped", runs: false },
-  ready: { kind: "started", found: "running", runs: true },
+  ready: { kind: "started", found: "answering", runs: true },
 };
 
 function powerChangedBy(cut: CutShort, state: BoxState): { readonly kind: BoxEventKind; readonly found: string } | null {
@@ -1338,10 +1362,10 @@ const DEFAULT_GONE_ERROR = `The guest was deleted outside ${PRODUCT}.`;
 function observed(current: BoxRecord, power: PowerState | null, moving = false, goneReason?: string): Partial<BoxRecord> {
   if (current.rebuilding) return {};
   const settled = current.state === "ready" || current.state === "stopped" || current.state === "gone";
-  if (!settled && !(moving && leftMoving(current))) return {};
+  if (!settled && !isUnansweredStart(current) && !(moving && leftMoving(current))) return {};
   if (power === null) return { state: "gone", error: goneReason ?? DEFAULT_GONE_ERROR };
-  // The provider cannot tell, for example a machine that does not answer: keep what we know.
   if (power === "unknown") return {};
+  if (current.state === "starting") return power === "stopped" ? { state: "stopped", error: null } : {};
   const state = power === "running" ? "ready" : "stopped";
   return current.state === state ? {} : { state, error: null };
 }
@@ -1736,9 +1760,10 @@ export class Boxes {
   }
 
   async #write(written: BoxRecord): Promise<BoxRecord> {
-    const box = written.stopForkSafety && (written.state !== "stopped" || written.restoring) ? { ...written, stopForkSafety: null } : written;
+    let box = written.stopForkSafety && (written.state !== "stopped" || written.restoring) ? { ...written, stopForkSafety: null } : written;
+    if (box.unanswered && (box.state !== "starting" || !box.guest)) box = { ...box, unanswered: null };
     await this.#deps.kv.set(recordKey(box.threadId, box.id), box);
-    if (box.state !== "ready") this.#deps.reach?.settled?.(box);
+    if (box.state !== "ready" && !isUnansweredStart(box)) this.#deps.reach?.settled?.(box);
     this.#deps.recorded?.(box, false);
     this.#deps.notify(box.threadId);
     return box;
@@ -4738,13 +4763,20 @@ export class Boxes {
     const current = await this.#stamped(await this.#stillHeld(box), signal);
     const { stop } = this.#stopStart(current);
     if (current.state === "stopped") return current;
-    this.#require(current, "ready");
-    const reading = await this.#forkSafetyAtStop(current, signal);
+    const wasUnanswered = unansweredOf(current);
+    if (!wasUnanswered) this.#require(current, "ready");
+    const reading = wasUnanswered ? null : await this.#forkSafetyAtStop(current, signal);
     this.#require((await this.#move(current, "stopping")) ?? { ...current, state: "releasing" }, "stopping");
     this.#event(current, "stop-asked", who);
     try {
       await stop(current.guest!, signal);
     } catch (error) {
+      if (wasUnanswered) {
+        const observation = await this.#afterUnansweredStopFailure(current, wasUnanswered, signal, who);
+        this.#event(current, "stop-failed", who, { words: describeError(error, "Stopping the box"), observed: observation });
+        if (observation.state === "stopped") this.#event(current, "stopped", who, { at: observation.at, words: `${PRODUCT} found it stopped after its stop failed.` });
+        throw error;
+      }
       const observation = await this.#observedAfterFailure(current, signal, true);
       this.#event(current, "stop-failed", who, { words: describeError(error, "Stopping the box"), observed: observation });
       if (observation.state === "stopped") this.#event(current, "stopped", who, { at: observation.at, words: `${PRODUCT} found it stopped after its stop failed.` });
@@ -4754,6 +4786,39 @@ export class Boxes {
     const stopped = (await this.#move(current, "stopped", undefined, undefined, kept ? { stopForkSafety: kept } : {})) ?? current;
     this.#event(current, "stopped", who);
     return stopped;
+  }
+
+  async #afterUnansweredStopFailure(current: BoxRecord, wasUnanswered: UnansweredGuest, signal: AbortSignal | undefined, who: Actor): Promise<Observation> {
+    const backend = this.#deps.backends.get(current.backend);
+    let seen: PowerState | null | undefined;
+    if (backend && current.guest) {
+      seen = await backend.power((await this.#stamped(current, signal)).guest!, signal).catch(() => undefined);
+    }
+    const observation: Observation = { state: observedState(seen), at: this.#now(), from: current.backendLabel };
+    if (seen === "stopped") {
+      await this.update(current, (latest) => (latest.state === "stopping" ? { state: "stopped" as const, error: null, unanswered: null } : {}));
+      return observation;
+    }
+    if (seen === null) {
+      await this.update(current, (latest) => (latest.state === "stopping" ? { state: "gone" as const, error: backend?.goneReason ?? DEFAULT_GONE_ERROR, unanswered: null } : {}));
+      return observation;
+    }
+    if (seen === "running" && backend && current.guest && (await this.#answers(backend, current.guest, current.kind, signal))) {
+      const found = await this.update(current, (latest) => (latest.state === "stopping" ? { state: "ready" as const, error: null, unanswered: null } : {}));
+      if (found?.state === "ready") {
+        this.#deps.reach?.answered(found);
+        this.#event(found, "started", who, { words: `${PRODUCT} found it answering after its stop failed.` });
+        await this.#afterStart(found, signal);
+      }
+      return observation;
+    }
+    const restored = await this.update(current, (latest) =>
+      latest.state === "stopping" && latest.guest ? { state: "starting" as const, error: null, unanswered: wasUnanswered } : {},
+    );
+    if (restored && isUnansweredStart(restored)) {
+      this.#deps.reach?.failed(restored, wasUnanswered.error, { since: wasUnanswered.since, confirmed: true });
+    }
+    return observation;
   }
 
   async #keptAtStop(box: BoxRecord, reading: ForkSafety, signal?: AbortSignal): Promise<StoppedForkSafety | null> {
@@ -5001,13 +5066,13 @@ export class Boxes {
     return { from: null, image: { name, state: "pending" }, runsScript: true };
   }
 
-  /** start(), in the box's chain. */
   async #start(box: BoxRecord, signal?: AbortSignal, hostRestart = false, who: Actor = UNKNOWN_ACTOR, ofUndoneRebuild = false): Promise<BoxRecord> {
     const current = await this.#stamped(await this.#stillHeld(box), signal);
     if (current.rebuilding && !ofUndoneRebuild) throw new BoxError("not_ready", `${PRODUCT} is rebuilding box ${box.name}.`);
     const { start } = this.#stopStart(current, hostRestart);
     if (current.state === "ready") return current;
-    this.#require(current, "stopped");
+    const previousUnanswered = unansweredOf(current);
+    if (!previousUnanswered) this.#require(current, "stopped");
     this.#require((await this.#move(current, "starting")) ?? { ...current, state: "releasing" }, "starting");
     this.#event(current, "start-asked", who);
     const timings: Record<string, number> = {};
@@ -5029,20 +5094,50 @@ export class Boxes {
     } catch (error) {
       const notStarted = await this.update(current, (latest) => ({ ...(latest.waitingOn ? { waitingOn: null } : {}), ...(latest.rebuilding && !this.#disposed ? { rebuilding: null } : {}) }));
       const observation = await this.#observedAfterFailure(notStarted ?? current, signal, true);
+      const said = describeError(error, "Starting the box");
+      const agentSaid = agentMessageOf(error) === null ? null : describeErrorForAgent(error, "Starting the box");
       this.#event(current, "start-failed", who, {
-        words: describeError(error, "Starting the box"),
-        agentWords: agentMessageOf(error) === null ? null : describeErrorForAgent(error, "Starting the box"),
+        words: said,
+        agentWords: agentSaid,
         observed: observation,
       });
-      const found = await this.#read(current.threadId, current.id);
-      if (found?.state === "ready") {
-        this.#event(found, "started", who, { words: `${PRODUCT} found it running after its start failed.` });
-        await this.#afterStart(found, signal);
+      const latest = await this.#read(current.threadId, current.id);
+      if (latest?.state === "starting" && latest.guest) {
+        if (observation.state === "running") {
+          const backend = this.#deps.backends.get(latest.backend);
+          const answered = backend ? await this.#answers(backend, latest.guest, latest.kind, signal) : false;
+          if (answered) {
+            const found = await this.update(latest, (c) => (c.state === "starting" ? { state: "ready" as const, error: null, unanswered: null, waitingOn: null, agentWaitingOn: null } : {}));
+            if (found?.state === "ready") {
+              this.#deps.reach?.answered(found);
+              this.#event(found, "started", who, { words: `${PRODUCT} found it answering after its start failed.` });
+              await this.#afterStart(found, signal);
+            }
+          } else {
+            const since = previousUnanswered?.since ?? this.#now();
+            const recorded = await this.update(latest, (c) =>
+              c.state === "starting" && c.guest
+                ? { unanswered: { since, error: said, agentError: agentSaid ?? describeErrorForAgent(error, "Starting the box") } }
+                : {},
+            );
+            if (recorded && isUnansweredStart(recorded)) {
+              this.#deps.reach?.failed(recorded, said, { since, confirmed: true });
+            }
+          }
+        } else if (observation.state === "unknown" && previousUnanswered) {
+          const restored = await this.update(latest, (c) =>
+            c.state === "starting" && c.guest ? { unanswered: previousUnanswered } : {},
+          );
+          if (restored && isUnansweredStart(restored)) {
+            this.#deps.reach?.failed(restored, previousUnanswered.error, { since: previousUnanswered.since, confirmed: true });
+          }
+        }
       }
       throw error;
     }
     timings["start.total"] = this.#now() - began;
     const moved = (await this.#move(current, "ready", timings, changed)) ?? current;
+    this.#deps.reach?.answered(moved);
     this.#event(current, "started", who);
     return this.#afterStart(moved, signal);
   }
@@ -5261,16 +5356,53 @@ export class Boxes {
         if (error instanceof GpuPlanChanged) await this.#rememberGpuPlan(current.id, error.plan);
         else if (gpuChanges) await this.#forgetGpuPlan(current.id);
         const now = await this.#sizeNow(backend, current.guest!, recovery);
-        const power = restart && running ? await backend.power(current.guest!, recovery).catch(() => null) : null;
-        const runs = error instanceof ResizeLeftStopped ? false : power === null ? true : power === "running";
+        const wasRestarting = restart && running && (await this.#read(current.threadId, current.id))?.state === "starting";
+        const power: PowerState | null | undefined =
+          wasRestarting
+            ? error instanceof ResizeLeftStopped
+              ? "stopped"
+              : await backend.power(current.guest!, recovery).catch(() => undefined)
+            : undefined;
+        let answeredAfterRestart = false;
+        let unansweredAfterRestart: UnansweredGuest | null = null;
+        if (wasRestarting && power === "running") {
+          answeredAfterRestart = await this.#answers(backend, current.guest!, kind, recovery);
+          if (!answeredAfterRestart) {
+            unansweredAfterRestart = {
+              since: this.#now(),
+              error: describeError(error, "Resizing the box"),
+              agentError: describeErrorForAgent(error, "Resizing the box"),
+            };
+          }
+        }
         const held = error instanceof ResizeHolds ? error : null;
-        await this.update(current, (latest) => ({
+        const restartStatePatch = (latest: BoxRecord): Partial<BoxRecord> => {
+          if (!restart || !running || latest.state !== "starting") return {};
+          if (power === "stopped") return { state: "stopped", error: null, unanswered: null };
+          if (power === null) return { state: "gone", error: backend.goneReason ?? DEFAULT_GONE_ERROR, unanswered: null };
+          if (power === "running") {
+            return answeredAfterRestart
+              ? { state: "ready", error: null, unanswered: null }
+              : { state: "starting", error: null, unanswered: unansweredAfterRestart };
+          }
+          return { state: "ready", error: null, unanswered: null };
+        };
+        const updated = await this.update(current, (latest) => ({
           resize: { ...record, state: "failed", ms: this.#now() - began, error: message },
-          ...(restart && running && latest.state === "starting" ? { state: runs ? ("ready" as const) : ("stopped" as const) } : {}),
+          ...restartStatePatch(latest),
           ...(now && latest.guest ? { guest: { ...latest.guest, size: now } } : {}),
           ...(held && latest.guest ? { guest: { ...latest.guest, ...held.guest, facts: held.guest.facts ?? latest.guest.facts, size: now ?? latest.guest.size }, size: { ...withRecordedGpu(now ?? latest.guest.size ?? from, latest.size), gpu: held.gpu }, ...this.#kindWithGpu(latest, backend, kind, held.gpu) } : {}),
         }));
-        const observed = restart ? await this.#observedAfterFailure(current, recovery, false) : null;
+        if (updated && isUnansweredStart(updated) && unansweredAfterRestart) {
+          this.#deps.reach?.failed(updated, unansweredAfterRestart.error, { since: unansweredAfterRestart.since, confirmed: true });
+        } else if (updated?.state === "ready" && answeredAfterRestart) {
+          this.#deps.reach?.answered(updated);
+        }
+        const observed = restart
+          ? power !== undefined
+            ? { state: observedState(power), at: this.#now(), from: current.backendLabel }
+            : await this.#observedAfterFailure(current, recovery, false)
+          : null;
         const parts = changedParts(from, now);
         const sizeWords = now ? (parts.length ? ` Its ${partWords(parts)} changed: it has ${describeSize(now)} now.` : " Nothing changed.") : ` ${PRODUCT} could not read its size after.`;
         this.#event(current, "resize-failed", who, { words: `${sentence(describeError(error, "Resizing the box"))}${sizeWords}`, parts, observed });
@@ -5832,15 +5964,15 @@ export class Boxes {
     const moving = state === "stopping" || state === "starting";
     return this.update(box, (current) => {
       if (current.state === "releasing") return {};
-      if (state === "stopping") return { state, error: null, unrequestedStop: null, waitingOn: null, agentWaitingOn: null };
-      if (state === "starting") return { state, error: null, timings: withoutStartSteps(current.timings), waitingOn: null, agentWaitingOn: null };
+      if (state === "stopping") return { state, error: null, unrequestedStop: null, waitingOn: null, agentWaitingOn: null, unanswered: null };
+      if (state === "starting") return { state, error: null, timings: withoutStartSteps(current.timings), waitingOn: null, agentWaitingOn: null, unanswered: null };
       if (moving) return { state, error: null, waitingOn: null, agentWaitingOn: null };
-      if (state === "stopped") return { state, stoppedAt: this.#now(), waitingOn: null, agentWaitingOn: null, ...stoppedWith };
-      if (!started) return { state, waitingOn: null, agentWaitingOn: null };
+      if (state === "stopped") return { state, stoppedAt: this.#now(), waitingOn: null, agentWaitingOn: null, unanswered: null, ...stoppedWith };
+      if (!started) return { state, waitingOn: null, agentWaitingOn: null, unanswered: null };
       const guest = changed && current.guest ? { guest: startedGuest(current.guest, changed) } : {};
       const gpu = startedGpu(changed);
       const size = gpu && current.size ? { size: { ...current.size, gpu } } : {};
-      return { state, timings: { ...withoutStartSteps(current.timings), ...started }, waitingOn: null, agentWaitingOn: null, rebuilding: null, ...guest, ...size };
+      return { state, timings: { ...withoutStartSteps(current.timings), ...started }, waitingOn: null, agentWaitingOn: null, rebuilding: null, unanswered: null, ...guest, ...size };
     });
   }
 
@@ -5848,6 +5980,10 @@ export class Boxes {
   #require(box: BoxRecord, state: BoxState): void {
     if (box.restoring && box.state !== "releasing") throw new BoxError("not_ready", restoringWords(box, box.restoring));
     if (box.state === state && box.guest) return;
+    const unanswered = unansweredOf(box);
+    if (unanswered) {
+      throw new BoxError("not_ready", unansweredRefusal(box, unanswered, false), unansweredRefusal(box, unanswered, true));
+    }
     const goneReason = box.state === "gone" ? this.#recordedGoneReason(box) : null;
     const reasons = (deadBoxEnds: string): Record<BoxState, string> => ({
       acquiring: `Box ${box.name} is still being acquired. Check its status in a few seconds.`,
@@ -5917,12 +6053,15 @@ export class Boxes {
       if (backend.unavailableReason?.()) return box;
       throw error;
     }
-    // A listing's power can be older than the box, which may have started or
-    // stopped since, and a provider's listing can lag (Proxmox's by about
-    // 10 s). Before such a reading changes the box, ask about the guest itself.
     if (options.power !== undefined) {
       const current = await this.#read(box.threadId, box.id);
-      if (current && Object.keys(observed(current, power, moving, backend.goneReason)).length) power = await read();
+      if (
+        current &&
+        (Object.keys(observed(current, power, moving, backend.goneReason)).length ||
+          (idle && power === "running" && leftMoving(current) && current.state === "starting" && !isUnansweredStart(current)))
+      ) {
+        power = await read();
+      }
     }
     const guestDetails = backend.guestDetails
       ? await backend.guestDetails(box.guest, options.signal).catch(() => null)
@@ -5935,12 +6074,23 @@ export class Boxes {
     let unrequested = false;
     let startedOutside = false;
     let cut = null as CutShort | null;
+    let checkRunningStart = null as CutShort | null;
+    let resumeReach = null as BoxRecord | null;
     const updated = await this.update(box, (current) => {
       if (current.restoring || (idle && this.#work.has(current.id))) return {};
       const change = observed(current, power, moving, goneReason);
       const cutShort = idle && change.state ? cutShortOf(current) : null;
       if (cutShort && change.state && cutShort.waitsOn.includes(change.state) && this.#askedLately(current, cutShort.asked)) return {};
-      // A ready box stops through stop(), which moves it to stopping first: one that did not was not asked (#406).
+      if (idle && power === "running" && current.state === "starting" && leftMoving(current)) {
+        if (isUnansweredStart(current)) {
+          resumeReach = current;
+        } else {
+          const runningCut = cutShortOf(current);
+          if (runningCut && !(runningCut.waitsOn.includes("ready") && this.#askedLately(current, runningCut.asked))) {
+            checkRunningStart = runningCut;
+          }
+        }
+      }
       unrequested = current.state === "ready" && change.state === "stopped";
       startedOutside = current.state === "stopped" && change.state === "ready";
       cut = cutShort;
@@ -5950,6 +6100,12 @@ export class Boxes {
           : {};
       return { ...change, ...detailsPatch };
     });
+    if (resumeReach && isUnansweredStart(resumeReach) && !this.#deps.reach?.notAnswering(resumeReach.id)) {
+      this.#deps.reach?.failed(resumeReach, resumeReach.unanswered.error, { since: resumeReach.unanswered.since, confirmed: true });
+    }
+    if (checkRunningStart && updated) {
+      return (await this.#settleRunningCutShort(backend, updated, checkRunningStart, options.signal, options.finishing)) ?? updated;
+    }
     if (cut && updated) {
       const finishing = this.#settledIdle(updated, cut);
       if (finishing) options.finishing?.(finishing);
@@ -5960,6 +6116,100 @@ export class Boxes {
     }
     if (!unrequested || !updated) return updated;
     return this.#stoppedUnrequested(updated, options.signal, this.#openStop(updated));
+  }
+
+  async #settleRunningCutShort(
+    backend: Backend,
+    box: BoxRecord,
+    cut: CutShort,
+    signal: AbortSignal | undefined,
+    finishing?: (start: Promise<void>) => void,
+  ): Promise<BoxRecord | null> {
+    if (!box.guest || this.#work.has(box.id)) return box;
+    const answered = await this.#answers(backend, box.guest, box.kind, signal);
+    let movedToReady = false;
+    let markedUnanswered = null as UnansweredGuest | null;
+    const settled = await this.update(box, (current) => {
+      if (current.restoring || this.#work.has(current.id) || current.state !== "starting" || isUnansweredStart(current) || !current.guest) return {};
+      if (answered) {
+        movedToReady = true;
+        return { state: "ready" as const, error: null, unanswered: null, waitingOn: null, agentWaitingOn: null };
+      }
+      const since = this.#now();
+      const error = `Its ${cut.operation} was cut short, and it did not answer a command.`;
+      markedUnanswered = { since, error, agentError: error };
+      return { unanswered: markedUnanswered };
+    });
+    if (!settled) return null;
+    if (movedToReady) {
+      this.#deps.reach?.answered(settled);
+      const start = this.#settledIdle(settled, cut);
+      if (start) finishing?.(start);
+    } else if (markedUnanswered && isUnansweredStart(settled)) {
+      this.#deps.reach?.failed(settled, markedUnanswered.error, { since: markedUnanswered.since, confirmed: true });
+    }
+    return settled;
+  }
+
+  async resumeUnanswered(): Promise<void> {
+    for (const box of await this.all()) {
+      if (!isUnansweredStart(box) || this.#work.has(box.id)) continue;
+      if (!this.#deps.reach?.notAnswering(box.id)) {
+        this.#deps.reach?.failed(box, box.unanswered.error, { since: box.unanswered.since, confirmed: true });
+      }
+    }
+  }
+
+  async probeUnanswered(box: BoxRecord, signal?: AbortSignal): Promise<string | null> {
+    const current = await this.#read(box.threadId, box.id);
+    if (!current || !isUnansweredStart(current)) return null;
+    const backend = this.#deps.backends.get(current.backend);
+    if (!backend) return `${current.backendLabel} is not available.`;
+    try {
+      const { command } = await backend.transports(current.guest, current.kind);
+      if (!command) return null;
+      const ok = await command.probe(signal);
+      if (ok) return null;
+      const error = "It did not answer a command.";
+      await this.#updateUnansweredError(current, error, error);
+      return error;
+    } catch (caught) {
+      const error = describeError(caught, "Checking the box");
+      const agentError = describeErrorForAgent(caught, "Checking the box");
+      await this.#updateUnansweredError(current, error, agentError);
+      return error;
+    }
+  }
+
+  async #updateUnansweredError(box: BoxRecord, error: string, agentError: string): Promise<void> {
+    const unanswered = unansweredOf(box);
+    if (!unanswered || (unanswered.error === error && unanswered.agentError === agentError)) return;
+    await this.update(box, (current) => {
+      const latest = unansweredOf(current);
+      if (!latest || (latest.error === error && latest.agentError === agentError)) return {};
+      return { unanswered: { ...latest, error, agentError } };
+    }).catch(() => null);
+  }
+
+  async settleAnswering(boxId: string, signal?: AbortSignal): Promise<boolean> {
+    return this.#chain(boxId, async () => {
+      const current = await this.find(boxId);
+      if (!current || !isUnansweredStart(current)) return true;
+      const backend = this.#deps.backends.get(current.backend);
+      if (!backend) return false;
+      const answers = await this.#answers(backend, current.guest, current.kind, signal);
+      if (!answers) return false;
+      const updated = await this.update(current, (latest) =>
+        isUnansweredStart(latest)
+          ? { state: "ready" as const, error: null, unanswered: null, waitingOn: null, agentWaitingOn: null }
+          : {},
+      );
+      if (!updated || updated.state !== "ready") return true;
+      const why = "it answered a reach check after its start failed";
+      this.#event(updated, "started", byBbBox(why), { words: `${PRODUCT} found it answering after its start failed.` });
+      await this.#afterStart(await this.#settledResizeRestart(updated), signal);
+      return true;
+    });
   }
 
   /**

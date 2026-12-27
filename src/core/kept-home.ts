@@ -1,7 +1,7 @@
 import type { OfferedKind } from "../backends/index.ts";
 import { homeVolumeState, KeptHomeRefusal, type Backend, type HomeVolumeState, type KeptHomeClaimCandidate, type KeptHomeProbe } from "../backends/types.ts";
 import { PRODUCT } from "../brand.ts";
-import { BoxError, OPERATOR, ownedByThread, type BoxRecord, type ThreadAnswer } from "./boxes.ts";
+import { BoxError, isUnansweredStart, OPERATOR, ownedByThread, unansweredRefusal, type BoxRecord, type ThreadAnswer } from "./boxes.ts";
 
 export function boxHomeVolumeState(
   box: Pick<BoxRecord, "guest" | "keptHomeRef" | "keptHomeVolume" | "readyAt">,
@@ -85,6 +85,10 @@ export async function checkExistingForKeptHome(
   }
   if (existing.state === "failed") {
     return { removeRecord: false, replacedThread: null };
+  }
+  if (isUnansweredStart(existing)) {
+    const why = unansweredRefusal(existing, existing.unanswered, false);
+    throw new BoxError("box_exists", `${why} Only a gone box's kept home can be attached with --home.`, unansweredRefusal(existing, existing.unanswered, true));
   }
   if ((existing.state === "acquiring" || existing.state === "starting") && !options.inFlight && options.processId && existing.acquireProcess === options.processId) {
     return { removeRecord: false, replacedThread: null };
