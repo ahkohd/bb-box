@@ -343,39 +343,73 @@ Changing `build-linux.sh` changes the prepare digest bb-box records in every
 Proxmox QEMU Linux VM template (`linux`, `linux-desktop-cpu` and `android`),
 so bb-box marks those templates due automatically
 ([085](../../docs/decisions/085-an-image-is-due-when-its-guest-folder-or-build-files-change.md)).
-Get the change onto a live Proxmox host in either of two ways:
+How you roll the change out depends on whether your VM storage allows
+replacing a template while boxes from it still exist:
 
-1. **Refresh in place through bb-box (recommended):** let the nightly
-   `bb box images refresh` run, or trigger each configured template immediately
-   from BB's host:
+- **On LVM-thin storage (in-place update; running boxes can stay):** each
+  linked clone owns an independent thin snapshot, so existing Linux VM boxes
+  do not depend on the template's base volume and can keep running while the
+  template is replaced. Use either of these:
 
-   ```sh
-   bb box images build proxmox-qemu/9106
-   bb box images build proxmox-qemu/9107
-   bb box images build proxmox-qemu/9108
-   ```
+  1. **Refresh in place through bb-box (recommended on LVM-thin):** let the
+     nightly `bb box images refresh` run, or trigger each configured template
+     immediately from BB's host:
 
-   Each refresh clones the current template, runs the guest scripts and
-   `linux/customize-vm.sh` (writing `/etc/default/grub.d/60-bb-box.cfg` and
-   running `update-grub`), checks a trial box, replaces the template under the
-   same VMID, and keeps the previous template as a rollback until the next
-   refresh succeeds.
+     ```sh
+     bb box images build proxmox-qemu/9106
+     bb box images build proxmox-qemu/9107
+     bb box images build proxmox-qemu/9108
+     ```
 
-2. **Rebuild from scratch on the Proxmox host as root:** pull the updated
-   repository on the Proxmox host and run `--replace` for each Linux VM
-   template you use (replacing the VMIDs with yours):
+     Each refresh clones the current template, runs the guest scripts and
+     `linux/customize-vm.sh` (writing `/etc/default/grub.d/60-bb-box.cfg` and
+     running `update-grub`), checks a trial box, replaces the template under
+     the same VMID, and keeps the previous template as a rollback until the
+     next refresh succeeds.
 
-   ```sh
-   cd setup/proxmox-qemu
-   ./build.sh linux 9106 --replace
-   ./build.sh linux-desktop 9107 --replace
-   ./build.sh android 9108 --replace
-   ```
+  2. **Rebuild from scratch on the Proxmox host as root:** pull the updated
+     repository on the Proxmox host and run `--replace` for each Linux VM
+     template you use (replacing the VMIDs with yours):
 
-   Release any linked clones of the template before running `--replace`.
-   On LVM-thin `build-linux.sh` checks for `:base-<vmid>-disk-` lines in VM
-   configs and refuses while any exist; on directory storage Proxmox itself
-   refuses `qm destroy` while clones still reference the base file.
+     ```sh
+     cd setup/proxmox-qemu
+     ./build.sh linux 9106 --replace
+     ./build.sh linux-desktop 9107 --replace
+     ./build.sh android 9108 --replace
+     ```
+
+     On LVM-thin, live boxes cloned from the old template keep running and do
+     not need to be released.
+
+- **On storage where linked clones depend on the template's base volume (such
+  as directory storage with qcow2 disks, ZFS or Ceph RBD):** do not release
+  active boxes just to replace the template in place (releasing a box deletes
+  the VM and any data kept only on its disk). Both `bb box images build` /
+  `bb box images refresh` and `build.sh ... --replace` destroy the original
+  template before putting the new one at the same VMID, which Proxmox refuses
+  while any linked clone still references the base volume. On directory-backed
+  qcow2 storage, an in-place refresh's own build VM is also a linked clone of
+  the original template, so Proxmox refuses to destroy the original base even
+  with no user boxes running, leaving it unreplaced with its protection flag
+  cleared. Instead, roll out under a **new VMID**:
+
+  1. On the Proxmox host as root, build the updated template at a free VMID
+     (for example `9116`, `9117` or `9118`):
+
+     ```sh
+     cd setup/proxmox-qemu
+     ./build.sh linux 9116
+     ./build.sh linux-desktop 9117
+     ./build.sh android 9118
+     ```
+
+  2. In BB Box's Proxmox QEMU settings, replace the old VMID with the new VMID
+     in `linux-templates` (`linux-desktop-templates`, `android-templates`).
+     New boxes and refreshed warm or spare VMs then come from the new template
+     while active boxes keep running against the old base.
+  3. Keep the old template in Proxmox until every box cloned from it is
+     finished and released, then delete it:
+     `qm set <old-vmid> --protection 0 && qm destroy <old-vmid>`.
 
 What else on the host needs attention after the template updates:
 
@@ -430,9 +464,11 @@ What else on the host needs attention after the template updates:
      block with `rm -f /etc/default/grub.d/60-bb-box.cfg && update-grub`).
   2. Remove the `no-kvmapf` check on `clone_cmdline` from `build-linux.sh`.
   3. Update the matching test in `test/proxmox-qemu.test.ts`.
-  4. Rebuild each template with `./build.sh <kind> <vmid> --replace`, or
-     refresh it with `bb box images build proxmox-qemu/<vmid>` after step 1
-     removes the drop-in.
+  4. On LVM-thin, rebuild each template with `./build.sh <kind> <vmid> --replace`,
+     or refresh it with `bb box images build proxmox-qemu/<vmid>` after step 1
+     removes the drop-in. On storage where linked clones depend on the base
+     volume, build under a new VMID and switch Proxmox QEMU's template list as
+     described above.
 
 ## Remove
 
