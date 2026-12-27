@@ -343,49 +343,36 @@ test("an import the page cannot apply as it is says why: a new file without its 
   assert.deepEqual(plan.values, []);
 });
 
-test("importPlan and importChangeText include variables additions, removals, Git switches, and absent vs empty settings", async () => {
+test("importPlan and importChangeText show each variables choice in words, and an empty part is no change", async () => {
   const server = await Server.start();
   const { registry } = await page(server);
 
-  const emptyVars = exported(registry.latest!);
-  emptyVars.variables = {};
-  const absentToEmptyRead = await check(server, emptyVars);
-  const absentToEmpty = importPlan(registry.latest!, absentToEmptyRead, emptyVars);
-  assert.ok(absentToEmpty.values.length > 0, "absent to empty variables is a change");
-  assert.match(importChangeText(registry.latest!, absentToEmptyRead, emptyVars), /Variables/);
+  const empty = exported(registry.latest!);
+  empty.variables = {};
+  const emptyRead = await check(server, empty);
+  assert.equal(importPlan(registry.latest!, emptyRead, empty).values.length, 0, "absent and empty are the same");
 
-  registry.observe(await server.elsewhere((doc) => ({ ...doc, variables: {} })));
-  assert.deepEqual(registry.latest!.document.variables, {});
+  const added = exported(registry.latest!);
+  added.variables = { everyBox: { pass: "all", except: ["VAR_A"] }, projects: { prj_one: { pass: "all" } } };
+  const addedRead = await check(server, added);
+  assert.equal(importPlan(registry.latest!, addedRead, added).values.length, 2);
+  const addedText = importChangeText(registry.latest!, addedRead, added);
+  assert.match(addedText, /Variables for every box: Every variable → Every variable but VAR_A/);
+  assert.match(addedText, /Variables for project prj_one: Same as every box → Every variable/);
 
-  const backToAbsent = exported(registry.latest!);
-  delete backToAbsent.variables;
-  const emptyToAbsentRead = await check(server, backToAbsent);
-  const emptyToAbsent = importPlan(registry.latest!, emptyToAbsentRead, backToAbsent);
-  assert.ok(emptyToAbsent.values.length > 0, "empty to absent variables is a change");
-  assert.match(importChangeText(registry.latest!, emptyToAbsentRead, backToAbsent), /Variables setting: Set → Not set/);
+  registry.observe(await server.elsewhere((doc) => ({ ...doc, variables: { everyBox: { pass: "none" }, projects: { prj_one: { pass: "only", names: ["VAR_A"] } } } })));
+  const unchanged = exported(registry.latest!);
+  const unchangedRead = await check(server, unchanged);
+  assert.equal(importChangeText(registry.latest!, unchangedRead, unchanged), "It would change nothing.");
 
-  const withProject = exported(registry.latest!);
-  withProject.variables = { prj_one: { names: ["VAR_A"], git: false } };
-  const addRead = await check(server, withProject);
-  const addPlan = importPlan(registry.latest!, addRead, withProject);
-  assert.equal(addPlan.values.length, 2);
-  const addText = importChangeText(registry.latest!, addRead, withProject);
-  assert.match(addText, /Project prj_one: variables: None → VAR_A/);
-  assert.match(addText, /Project prj_one: Git access: On → Off/);
-
-  registry.observe(await server.elsewhere((doc) => ({ ...doc, variables: { prj_one: { names: ["VAR_A"], git: false } } })));
-
-  const unchangedRead = await check(server, exported(registry.latest!));
-  assert.equal(importPlan(registry.latest!, unchangedRead, exported(registry.latest!)).values.length, 0);
-  assert.equal(importChangeText(registry.latest!, unchangedRead, exported(registry.latest!)), "It would change nothing.");
-
-  const edited = exported(registry.latest!);
-  edited.variables = { prj_one: { names: [], git: false } };
-  const removeVarRead = await check(server, edited);
-  const removeVarPlan = await checked(server, registry, edited);
-  assert.equal(removeVarPlan.values.length, 1);
-  assert.match(importChangeText(registry.latest!, removeVarRead, edited), /Project prj_one: variables: VAR_A → None/);
+  const removed = exported(registry.latest!);
+  delete removed.variables;
+  const removedRead = await check(server, removed);
+  await checked(server, registry, removed);
+  const removedText = importChangeText(registry.latest!, removedRead, removed);
+  assert.match(removedText, /Variables for every box: No variables → Every variable/);
+  assert.match(removedText, /Variables for project prj_one: Only VAR_A → Same as every box/);
 
   await registry.save(IMPORT_PART);
-  assert.deepEqual(server.stored().variables, { prj_one: { git: false } });
+  assert.equal(server.stored().variables, undefined);
 });

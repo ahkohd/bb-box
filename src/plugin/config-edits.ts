@@ -1,8 +1,8 @@
 import { PluginCliError } from "@get-bb/plugin-sdk";
 import type { FieldValue, GpuPart } from "../backends/types.ts";
 import { gpuWhenNotAsked } from "../core/gpu.ts";
-import { GENERAL_DEFAULTS, KINDS_WITH_GPU_DEFAULT, MONITOR_DEFAULTS, WHOLE_CARDS_BY_DEFAULT, kindGpuDefaults, MONITOR_REFRESH_SECONDS, SNAPSHOT_DEFAULTS, SNAPSHOT_LIMITS, isCents, sizeChanges, type BackendConfig, type ConfigDocument, type HostConfig, type KindConfig, type ProjectVariablesConfig, type SecretState } from "../core/document.ts";
-import { MAX_VARIABLE_NAMES, VARIABLE_NAME } from "../core/variables.ts";
+import { GENERAL_DEFAULTS, KINDS_WITH_GPU_DEFAULT, MONITOR_DEFAULTS, WHOLE_CARDS_BY_DEFAULT, kindGpuDefaults, MONITOR_REFRESH_SECONDS, SNAPSHOT_DEFAULTS, SNAPSHOT_LIMITS, isCents, sizeChanges, type BackendConfig, type ConfigDocument, type HostConfig, type KindConfig, type SecretState, type VariablesChoice } from "../core/document.ts";
+import { MAX_VARIABLE_NAMES, VARIABLE_NAME, choiceWords, parseVariables, withChoice } from "../core/variables.ts";
 import { PRESETS, describeSize, kindSizes, type Preset, type SizeChange } from "../core/sizes.ts";
 import { DEFAULT_TAILNET_TAGS } from "../core/tailnet.ts";
 import type { FieldView } from "./configuration.ts";
@@ -67,43 +67,25 @@ export function variableNamesOf(text: string): string[] {
     }
   }
   const unique = [...new Set(raw)].sort();
-  if (unique.length > MAX_VARIABLE_NAMES) throw invalid(`Give at most ${MAX_VARIABLE_NAMES} variable names for a project.`);
+  if (unique.length > MAX_VARIABLE_NAMES) throw invalid(`Give at most ${MAX_VARIABLE_NAMES} variable names in a choice.`);
   return unique;
 }
 
-export interface VariablesEdit {
-  readonly names?: readonly string[];
-  readonly git?: boolean;
+function storedChoiceWords(document: ConfigDocument, projectId: string | null): string {
+  const read = parseVariables(document.variables);
+  if (projectId === null) return choiceWords(read.everyBox);
+  if (!read.projects) return choiceWords(null);
+  return read.projects.has(projectId) ? choiceWords(read.projects.get(projectId)!) : "same as every box";
 }
 
-export function setProjectVariables(document: ConfigDocument, projectId: string, edit: VariablesEdit): Edited {
-  const hadVariables = document.variables !== undefined;
-  const current = document.variables?.[projectId];
-  const beforeNames = current?.names ? [...new Set(current.names)].sort() : [];
-  const beforeGit = current?.git !== false;
-  const nextNames = edit.names !== undefined ? [...new Set(edit.names)].sort() : beforeNames;
-  const nextGit = edit.git !== undefined ? edit.git : beforeGit;
-  const changes: Change[] = [];
-  if (JSON.stringify(beforeNames) !== JSON.stringify(nextNames)) {
-    changes.push({
-      path: `variables.${projectId}.names`,
-      words: `${beforeNames.length ? beforeNames.join(", ") : "none"} → ${nextNames.length ? nextNames.join(", ") : "none"}`,
-    });
-  }
-  if (beforeGit !== nextGit) {
-    changes.push({ path: `variables.${projectId}.git`, words: nextGit ? "off → on" : "on → off" });
-  }
-  if (!hadVariables && !changes.length) {
-    changes.push({ path: "variables", words: "saved" });
-  }
-  const nextVariables: Record<string, ProjectVariablesConfig> = { ...document.variables };
-  const entry: ProjectVariablesConfig = {
-    ...(nextNames.length ? { names: nextNames } : {}),
-    ...(nextGit === false ? { git: false } : {}),
-  };
-  if (Object.keys(entry).length) nextVariables[projectId] = entry;
-  else delete nextVariables[projectId];
-  return { document: { ...document, variables: nextVariables }, changes };
+export function setVariablesChoice(document: ConfigDocument, projectId: string | null, choice: VariablesChoice | undefined): Edited {
+  const { variables: stored, ...rest } = document;
+  const variables = withChoice(stored, projectId, choice);
+  const next: ConfigDocument = variables === undefined ? rest : { ...rest, variables };
+  const path = projectId === null ? "variables.everyBox" : `variables.projects.${projectId}`;
+  const unchanged = JSON.stringify(stored) === JSON.stringify(variables) && parseVariables(stored).everyBox !== null;
+  const changes: Change[] = unchanged ? [] : [{ path, words: `${storedChoiceWords(document, projectId)} → ${storedChoiceWords(next, projectId)}` }];
+  return { document: next, changes };
 }
 
 export function projectIdsOf(text: string, known: readonly ProjectChoice[]): string[] {

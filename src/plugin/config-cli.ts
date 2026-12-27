@@ -3,11 +3,12 @@ import { readFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { PluginCliError, cliCommand, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import { GPU_PARTS, type DoctorReport, type GpuPart } from "../backends/types.ts";
-import { backendSecretFields, withoutSecretVersions, type BackendConfig, type ConfigDocument, type Problem } from "../core/document.ts";
+import { backendSecretFields, withoutSecretVersions, type BackendConfig, type ConfigDocument, type Problem , type VariablesChoice } from "../core/document.ts";
 import { digestOf } from "../core/saves.ts";
 import { PRESETS, type Preset } from "../core/sizes.ts";
 import type { ConfigState, Configuration, DriverView, FieldView } from "./configuration.ts";
 import type { VariablesState } from "./contract.ts";
+import { choiceFor, choiceWords, listedNames, parseVariables, passes, unreadableVariablesLine, type ReadChoice } from "../core/variables.ts";
 import {
   KINDS_FIELD,
   OPTIONS,
@@ -30,7 +31,7 @@ import {
   setHost,
   setKind,
   setOptions,
-  setProjectVariables,
+  setVariablesChoice,
   variableNamesOf,
   type BackendEdit,
   type Change,
@@ -260,6 +261,12 @@ interface Save {
   readonly backend?: (document: ConfigDocument) => string | null;
   readonly options: { readonly json?: boolean; readonly check?: boolean; readonly revision?: number; readonly operation?: string; readonly "no-doctor"?: boolean };
   readonly next?: (document: ConfigDocument) => string | null;
+  readonly report?: (document: ConfigDocument) => Promise<SaveReport>;
+}
+
+interface SaveReport {
+  readonly fields: Readonly<Record<string, unknown>>;
+  readonly line: string;
 }
 
 interface Outcome {
@@ -310,19 +317,22 @@ async function save(configuration: Configuration, request: Save, signal?: AbortS
       const warnings = checked.problems.filter((problem) => problem.warning);
       const outcome: Outcome = { saved: false, checked: true, revision: state.revision, operation: null, changes: built.changes, problems: unnamedProblems(checked.problems), doctor: tested && checked.doctor ? { backend: tested, report: checked.doctor } : null };
       const ok = !errors.length && (outcome.doctor?.report.ok ?? true);
-      if (options.json) return json(outcome, ok ? 0 : 1);
+      const report = await request.report?.(built.document);
+      if (options.json) return json({ ...outcome, ...report?.fields }, ok ? 0 : 1);
       const lines = [
         `Checked against revision ${state.revision}; nothing was saved.`,
         built.changes.length ? `It would change:\n${changesText(built.changes)}` : "It would change nothing.",
         errors.length ? `Problems:\n${problemsText(errors)}` : "No problems.",
         warnings.length ? `Warnings:\n${problemsText(warnings)}` : "",
         doctorWords(outcome.doctor, state),
+        report?.line ?? "",
       ].filter(Boolean);
       return out(lines.join("\n"), ok ? 0 : 1);
     }
     if (!built.changes.length && !earlier) {
       const outcome: Outcome = { saved: false, revision: state.revision, operation: null, changes: [], problems: [], doctor: null };
-      return options.json ? json(outcome) : out(`Nothing to change: the configuration already has that, at revision ${state.revision}.`);
+      const report = await request.report?.(built.document);
+      return options.json ? json({ ...outcome, ...report?.fields }) : out([`Nothing to change: the configuration already has that, at revision ${state.revision}.`, report?.line ?? ""].filter(Boolean).join("\n"));
     }
     const result = await configuration.apply(built.document, options.revision ?? state.revision, { id: operation!, submission: { command: request.command, request: request.submission } }, built.clearedUnknown);
     if (result.ok) {
@@ -333,7 +343,8 @@ async function save(configuration: Configuration, request: Save, signal?: AbortS
       const revision = result.receipt?.revision ?? result.state.revision;
       const outcome: Outcome = { saved: true, revision, operation, ...(result.replayed ? { replayed: true as const } : {}), ...(result.receipt ? { receipt: result.receipt } : {}), changes: result.replayed ? [] : built.changes, problems: unnamedProblems(result.problems), doctor };
       const exitCode = doctor && !doctor.report.ok ? SAVED_WITH_FAILED_CHECK : 0;
-      if (options.json) return json(outcome, exitCode);
+      const report = await request.report?.(saved);
+      if (options.json) return json({ ...outcome, ...report?.fields }, exitCode);
       const after = await configuration.state();
       const errors = result.problems.filter((problem) => !problem.warning);
       const warnings = result.problems.filter((problem) => problem.warning);
@@ -349,6 +360,7 @@ async function save(configuration: Configuration, request: Save, signal?: AbortS
             doctor && !doctor.report.ok ? `Its checks failed: fix what they say, then bb box backend set ${id} --check checks again without saving.` : "",
             request.next?.(saved) ?? "",
           ];
+      if (report) lines.push(report.line);
       return out(lines.filter(Boolean).join("\n"), exitCode);
     }
     if (result.reason === "revision") {
@@ -438,20 +450,125 @@ async function projectsOf(value: unknown, projects: () => Promise<readonly Proje
   return text.trim() ? projectIdsOf(text, await projects()) : [];
 }
 
-const EMPTY_VARIABLES_STATE: VariablesState = {
-  configured: false,
-  readable: false,
-  projectsReadable: false,
-  systemNames: [],
-  projects: [],
-  extraProjects: [],
-  noticeNames: [],
-};
+const UNANSWERED_VARIABLES_STATE: VariablesState = { readable: false, projectsReadable: false, systemNames: [], everyBoxNames: [], projects: [] };
+
+const UNLISTED_NOT_PASSED_LINE = "BB did not answer, so the variables that do not pass are not listed.";
+
+function everyNameIsKnown(data: VariablesState): boolean {
+  return data.readable && data.projectsReadable && data.projects.every((project) => project.readable);
+}
+
+function namesPassing(choice: ReadChoice, names: readonly string[]): { readonly passes: readonly string[]; readonly doesNotPass: readonly string[]; readonly missing: readonly string[] } {
+  return {
+    passes: names.filter((name) => passes(choice, name)),
+    doesNotPass: names.filter((name) => !passes(choice, name)),
+    missing: listedNames(choice).filter((name) => !names.includes(name)),
+  };
+}
+
+async function notPassedReport(variablesState: () => Promise<VariablesState>, document: ConfigDocument, projectId: string | null): Promise<SaveReport> {
+  const data = await variablesState();
+  const project = data.projects.find((each) => each.id === projectId);
+  const known = projectId === null ? everyNameIsKnown(data) : project ? project.readable : data.readable && data.projectsReadable;
+  if (!known) return { fields: { notPassed: null }, line: UNLISTED_NOT_PASSED_LINE };
+  const names = project ? project.names : data.everyBoxNames;
+  const { doesNotPass } = namesPassing(choiceFor({ threadId: "", projectId }, document.variables), names);
+  return {
+    fields: { notPassed: doesNotPass },
+    line: doesNotPass.length ? `BB has these variables that do not pass: ${doesNotPass.join(", ")}.` : "Every variable BB has passes.",
+  };
+}
+
+interface ListedScope {
+  readonly id: string;
+  readonly name: string | null;
+  readonly inBb: boolean;
+  readonly readable: boolean;
+  readonly follows: boolean;
+  readonly choice: ReadChoice;
+  readonly names: readonly string[];
+}
+
+function scopeLines(heading: string, choice: ReadChoice, names: readonly string[] | null): string[] {
+  if (!names || !choice) return [heading];
+  const listed = namesPassing(choice, names);
+  return [
+    heading,
+    `  passes: ${listed.passes.join(", ") || "none"}`,
+    `  does not pass: ${listed.doesNotPass.join(", ") || "none"}`,
+    ...(listed.missing.length ? [`  not in BB now: ${listed.missing.join(", ")}`] : []),
+  ];
+}
+
+function variablesListing(data: VariablesState, variables: unknown, onlyProject: string | null, asJson: boolean): PluginCliResult {
+  const read = parseVariables(variables);
+  const inBb = new Set(data.projects.map((project) => project.id));
+  const scopeOf = (id: string, name: string | null, readable: boolean, names: readonly string[]): ListedScope => ({
+    id,
+    name,
+    inBb: name !== null,
+    readable,
+    follows: read.projects !== null && !read.projects.has(id),
+    choice: choiceFor({ threadId: "", projectId: id }, variables),
+    names,
+  });
+  const scopes = [
+    ...data.projects.map((project) => scopeOf(project.id, project.name, project.readable, project.names)),
+    ...[...(read.projects?.keys() ?? [])].filter((id) => !inBb.has(id)).sort().map((id) => scopeOf(id, null, false, [])),
+  ].filter((scope) => onlyProject === null || scope.id === onlyProject);
+  const everyNames = data.readable ? data.everyBoxNames : null;
+  const problem = unreadableVariablesLine(variables);
+  const shownChoice = (choice: ReadChoice) => choice ?? "unreadable";
+  const shownNames = (choice: ReadChoice, names: readonly string[] | null) => (names ? namesPassing(choice, names) : { passes: null, doesNotPass: null, missing: null });
+  if (asJson) {
+    return json({
+      readable: data.readable,
+      projectsReadable: data.projectsReadable,
+      problem,
+      everyBox: { choice: shownChoice(read.everyBox), ...shownNames(read.everyBox, everyNames) },
+      projects: scopes.map((scope) => ({
+        id: scope.id,
+        name: scope.name,
+        inBb: scope.inBb,
+        follows: scope.follows,
+        choice: shownChoice(scope.choice),
+        ...shownNames(scope.choice, scope.readable ? scope.names : null),
+      })),
+    });
+  }
+  const lines: string[] = [];
+  if (problem) lines.push(problem);
+  if (!data.projectsReadable) lines.push("BB did not list its projects.");
+  if (!data.readable) lines.push("BB did not list its variable names.");
+  lines.push(...scopeLines(`Every box: ${choiceWords(read.everyBox)}`, read.everyBox, everyNames));
+  for (const scope of scopes) {
+    const words = scope.follows ? `same as every box (${choiceWords(scope.choice)})` : choiceWords(scope.choice);
+    const label = scope.name !== null ? `${scope.name} (${scope.id})` : data.projectsReadable ? `${scope.id} (not in BB now)` : scope.id;
+    lines.push(...scopeLines(`${label}: ${words}`, scope.choice, scope.readable ? scope.names : null));
+    if (scope.name !== null && !scope.readable) lines.push("  BB did not answer for this project's variables.");
+  }
+  return out(lines.join("\n"));
+}
+
+function choiceAsked(options: { readonly all?: boolean; readonly except?: string; readonly only?: string; readonly none?: boolean; readonly follow?: boolean; readonly "every-box"?: boolean; readonly project?: string }): VariablesChoice | undefined {
+  if ((options.project === undefined) === !options["every-box"]) {
+    throw new PluginCliError("Give exactly one of --project and --every-box.", { code: "invalid_value" });
+  }
+  const given = [options.all, options.only !== undefined, options.none, options.follow].filter(Boolean).length;
+  if (given !== 1) throw new PluginCliError("Give exactly one of --all, --only, --none and --follow.", { code: "invalid_value" });
+  if (options.except !== undefined && !options.all) throw new PluginCliError("--except goes with --all only.", { code: "invalid_value" });
+  if (options.follow && options["every-box"]) throw new PluginCliError("--follow goes with --project only.", { code: "invalid_value" });
+  if (options.follow) return undefined;
+  if (options.none) return { pass: "none" };
+  if (options.only !== undefined) return { pass: "only", names: variableNamesOf(options.only) };
+  const except = variableNamesOf(options.except ?? "");
+  return except.length ? { pass: "all", except } : { pass: "all" };
+}
 
 export function configCommands(
   configuration: Configuration,
   projects: () => Promise<readonly ProjectChoice[]> = async () => [],
-  variablesState: () => Promise<VariablesState> = async () => EMPTY_VARIABLES_STATE,
+  variablesState: () => Promise<VariablesState> = async () => UNANSWERED_VARIABLES_STATE,
 ) {
   return {
     "backend list": cliCommand({
@@ -740,101 +857,44 @@ export function configCommands(
       },
     }),
     "variables list": cliCommand({
-      summary: "List, by project, the BB variable names passed to boxes' commands, the names BB has that are not passed, and set names BB does not have now.",
+      summary: "List which of BB's variables pass to commands in boxes: the choice for every box, and each project's own choice.",
       options: {
         ...jsonOption,
         project: { type: "string", placeholder: "project", description: "One BB project, by name or ID." },
       },
       async run({ options }) {
-        const vars = await variablesState();
-        const filterId =
-          options.project !== undefined
-            ? projectIdOf(
-                String(options.project),
-                vars.projects.map(({ id, name }) => ({ id, name })),
-                vars.extraProjects.map((each) => each.id),
-              )
-            : null;
-        const listedProjects = filterId ? vars.projects.filter((project) => project.id === filterId) : vars.projects;
-        const listedExtra = filterId ? vars.extraProjects.filter((project) => project.id === filterId) : vars.extraProjects;
-        const notice = !vars.configured && vars.noticeNames.length ? { notPassed: vars.noticeNames } : null;
-        if (options.json) {
-          return json({
-            configured: vars.configured,
-            readable: vars.readable,
-            projectsReadable: vars.projectsReadable,
-            notice,
-            projects: listedProjects.map((project) => ({
-              id: project.id,
-              name: project.name,
-              readable: project.readable,
-              git: project.git,
-              configured: project.configuredNames,
-              passed: project.passed,
-              notPassed: project.notPassed,
-              missing: project.missing,
-            })),
-            ...(listedExtra.length
-              ? {
-                  extraProjects: listedExtra.map((project) => ({
-                    id: project.id,
-                    git: project.git,
-                    configured: project.configuredNames,
-                  })),
-                }
-              : {}),
-          });
-        }
-        const lines: string[] = [];
-        if (notice) {
-          lines.push(`BB has variables that boxes' commands do not get: ${notice.notPassed.join(", ")}. Settings are in ${PRODUCT}'s settings under Variables.`);
-        }
-        if (!vars.projectsReadable) lines.push("BB did not list its projects.");
-        if (!vars.readable) lines.push("BB did not list its variable names.");
-        for (const project of listedProjects) {
-          lines.push(`${project.name} (${project.id}): git ${project.git ? "on" : "off"}`);
-          if (!project.readable) {
-            lines.push("  BB did not answer for this project's variables.");
-            if (project.configuredNames.length) lines.push(`  set: ${project.configuredNames.join(", ")}`);
-          } else {
-            lines.push(`  passed: ${project.passed.length ? project.passed.join(", ") : "none"}`);
-            lines.push(`  not passed: ${project.notPassed.length ? project.notPassed.join(", ") : "none"}`);
-            if (project.missing.length) lines.push(`  not in BB now: ${project.missing.join(", ")}`);
-          }
-        }
-        for (const project of listedExtra) {
-          lines.push(`${project.id} (not in BB now): git ${project.git ? "on" : "off"}`);
-          lines.push(`  set: ${project.configuredNames.length ? project.configuredNames.join(", ") : "none"}`);
-        }
-        if (!listedProjects.length && !listedExtra.length && vars.projectsReadable) {
-          lines.push("BB has no projects.");
-        }
-        return out(lines.join("\n"));
+        const [data, current] = await Promise.all([variablesState(), configuration.state()]);
+        const variables = current.document.variables;
+        const projectId = options.project === undefined ? null : projectIdOf(String(options.project), data.projects, [...(parseVariables(variables).projects?.keys() ?? [])]);
+        return variablesListing(data, variables, projectId, options.json === true);
       },
     }),
     "variables set": cliCommand({
-      summary: "Set which BB variable names and whether Git access are passed to commands in a project's boxes.",
-      positionals: [{ name: "project", description: "The BB project, by name or ID.", required: true }],
+      summary: "Set which of BB's variables pass to commands, for every box or for one project's boxes. A project's choice replaces the one for every box.",
       options: {
         ...saveOptions,
-        names: { type: "string", placeholder: "names", description: "Variable names separated by commas. Replaces the list; an empty value clears it." },
-        git: { type: "enum", values: ["on", "off"], description: "Whether commands in the project's boxes get GH_TOKEN and the four GIT_* identity names by default." },
+        project: { type: "string", placeholder: "project", description: "The BB project to set, by name or ID." },
+        "every-box": { type: "boolean", description: "Set the choice for every box." },
+        all: { type: "boolean", description: "Every variable passes, one added in BB later too." },
+        except: { type: "string", placeholder: "names", description: "With --all: variable names, separated by commas, that do not pass." },
+        only: { type: "string", placeholder: "names", description: "Only these variable names pass, separated by commas. An empty value passes none." },
+        none: { type: "boolean", description: "No variable passes, the Git names included." },
+        follow: { type: "boolean", description: "With --project: remove the project's own choice, so it follows the one for every box." },
       },
-      async run({ positionals, options }, ctx) {
-        if (options.names === undefined && options.git === undefined) {
-          throw new PluginCliError("Give --names or --git.", { code: "missing_required" });
+      async run({ options }, ctx) {
+        const choice = choiceAsked(options);
+        let projectId: string | null = null;
+        if (options.project !== undefined) {
+          const [knownProjects, current] = await Promise.all([projects(), configuration.state()]);
+          projectId = projectIdOf(String(options.project), knownProjects, [...(parseVariables(current.document.variables).projects?.keys() ?? [])]);
         }
-        const names = options.names !== undefined ? variableNamesOf(String(options.names)) : undefined;
-        const git = options.git !== undefined ? options.git === "on" : undefined;
-        const [knownProjects, currentState] = await Promise.all([projects(), configuration.state()]);
-        const extraIds = Object.keys(currentState.document.variables ?? {});
-        const projectId = projectIdOf(positionals.project, knownProjects, extraIds);
         return save(
           configuration,
           {
             command: "variables set",
-            submission: { projectId, ...(names !== undefined ? { names } : {}), ...(git !== undefined ? { git } : {}) },
-            build: (document) => setProjectVariables(document, projectId, { ...(names !== undefined ? { names } : {}), ...(git !== undefined ? { git } : {}) }),
+            submission: { projectId, choice: choice ?? null },
+            build: (document) => setVariablesChoice(document, projectId, choice),
+            report: (document) => notPassedReport(variablesState, document, projectId),
             options,
           },
           ctx.signal,

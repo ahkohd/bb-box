@@ -76,8 +76,8 @@ import { DESKTOP_ON_DEMAND, DockerHosts, backendOn, desktopsOnDemand, machineOff
 import { bbAppDigest, DockerImages, needsBuild } from "./docker-images.ts";
 import { hostContract } from "../host/contract.ts";
 import { Refreshing } from "./refreshing.ts";
-import type { DesktopOnDemandView, ExtraProjectVariablesState, KindCards, ProjectVariablesState, ThreadOnBox, VariablesState } from "./contract.ts";
-import { GIT_IDENTITY_NAMES, GIT_VARIABLE_NAMES, filterAccess, variablesNoticeLogLine, variablesNoticeNames, type FilteredAccess, type RawAccess } from "../core/variables.ts";
+import type { DesktopOnDemandView, KindCards, ProjectVariablesState, ThreadOnBox, VariablesState } from "./contract.ts";
+import { GIT_IDENTITY_NAMES, GIT_VARIABLE_NAMES, filterAccess, type FilteredAccess, type RawAccess } from "../core/variables.ts";
 import { kindCardReads } from "./kind-cards.ts";
 import { threadOnBox } from "./thread-on-box.ts";
 import { dockerKind } from "../backends/docker/backend.ts";
@@ -302,7 +302,6 @@ export interface BbBox {
   projects(): Promise<readonly ProjectChoice[]>;
   unpassedVariables(box: BoxRecord): Promise<readonly string[]>;
   variablesState(options?: { readonly fresh?: boolean }): Promise<VariablesState>;
-  dismissVariablesNotice(): Promise<ApplyResult>;
   /**
    * Starts a child thread of `threadId` on a box's BB machine, with the
    * parent's project, in a worktree of the project's repository there. The
@@ -1093,6 +1092,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       return enrolment.claimed(box);
     },
     renameMachine: (box) => enrolment.rename(box),
+    awaitAccess: (box) => enrolment.awaitAccess(box),
     spareSettled: async (box) => (deviceServers ? deviceServers.spareSettled(box) : { is: "settled" }),
     spareClaimed: (box) => void deviceServers?.switchClaimed(box).catch((error) => logError(`switch claimed spare ${box.name}'s device`, error)),
     // A box on Docker on a BB machine whose relay is coming back, as after an update, is waited for (#415).
@@ -2188,8 +2188,6 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       return resolved && resolved.known ? resolved.notPassed : [];
     },
     async variablesState(queryOptions = {}) {
-      const configured = configuration.document.variables !== undefined;
-      const stored = configuration.document.variables ?? {};
       const query = queryOptions.fresh ? { fresh: true as const } : undefined;
       const [system, projectsResult] = await Promise.all([
         variableNames.read("", query),
@@ -2204,80 +2202,17 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
         [...projectsResult.list]
           .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
           .map(async (project): Promise<ProjectVariablesState> => {
-            const proj = await variableNames.read(project.id, query);
-            const projectReadable = readable && proj.known && proj.value !== undefined;
-            const projectOwnNames = proj.value ? [...new Set(proj.value.ownNames)].sort() : [];
-            const entry = stored[project.id];
-            const git = entry?.git !== false;
-            const configuredNames = entry?.names ? [...new Set(entry.names)].sort() : [];
-            if (!projectReadable) {
-              return {
-                id: project.id,
-                name: project.name,
-                readable: false,
-                systemNames,
-                projectNames: projectOwnNames,
-                passed: [],
-                notPassed: [],
-                missing: [],
-                git,
-                configuredNames,
-              };
-            }
-            const builtIn = builtInGitAccess(system.value!, proj.value!, system.value!.names);
-            const raw: RawAccess = {
-              names: [...new Set([...builtIn.names, ...system.value!.names])].sort(),
-              allOf: builtIn.allOf,
-              project: { id: project.id, names: projectOwnNames },
-              known: true,
-            };
-            const filtered = filterAccess({ threadId: "preview", projectId: project.id }, raw, configuration.document.variables);
-            const passed = [...new Set([...filtered.names, ...filtered.allOf.flat(), ...(filtered.project?.names ?? [])])].sort();
-            const available = new Set([...raw.names, ...raw.allOf.flat(), ...(raw.project?.names ?? [])]);
-            const missing = configuredNames.filter((name) => !available.has(name));
-            return {
-              id: project.id,
-              name: project.name,
-              readable: true,
-              systemNames,
-              projectNames: projectOwnNames,
-              passed,
-              notPassed: filtered.notPassed,
-              missing,
-              git,
-              configuredNames,
-            };
+            const own = await variableNames.read(project.id, query);
+            const projectReadable = readable && own.known && own.value !== undefined;
+            const projectNames = own.value ? [...new Set(own.value.ownNames)].sort() : [];
+            const builtIn = projectReadable ? builtInGitAccess(system.value!, own.value!, system.value!.names) : null;
+            const names = builtIn ? [...new Set([...builtIn.names, ...builtIn.allOf.flat(), ...systemNames, ...projectNames])].sort() : [];
+            return { id: project.id, name: project.name, readable: projectReadable, projectNames, names };
           }),
       );
-      const listedIds = new Set(projects.map((project) => project.id));
-      const extraProjects: ExtraProjectVariablesState[] = Object.entries(stored)
-        .filter(([id]) => !listedIds.has(id))
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([id, entry]) => ({
-          id,
-          git: entry.git !== false,
-          configuredNames: entry.names ? [...new Set(entry.names)].sort() : [],
-        }));
-      const noticeNames = variablesNoticeNames(configured, systemNames, projects.map((project) => project.projectNames));
-      return {
-        configured,
-        readable,
-        projectsReadable: projectsResult.ok,
-        systemNames,
-        projects,
-        extraProjects,
-        noticeNames,
-      };
-    },
-    async dismissVariablesNotice() {
-      for (let tries = 0; ; tries++) {
-        const document = configuration.exported();
-        if (document.variables !== undefined) {
-          return { ok: true, state: await configuration.state(), problems: [] };
-        }
-        const result = await configuration.apply({ ...document, variables: {} }, document.revision);
-        if (result.ok || result.reason !== "revision" || tries >= 2) return result;
-      }
+      const builtIn = readable ? builtInGitAccess(system.value!, null, system.value!.names) : null;
+      const everyBoxNames = [...new Set([...(builtIn ? [...builtIn.names, ...builtIn.allOf.flat()] : []), ...systemNames, ...projects.flatMap((project) => project.names)])].sort();
+      return { readable, projectsReadable: projectsResult.ok, systemNames, everyBoxNames, projects };
     },
     async runsOn(threadId, signal) {
       // A thread's host does not change once it has an environment, and the panel asks on every update.
@@ -2435,32 +2370,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
   registerRpc(bb, api);
   registerCli(bb, api);
   reloadTimes.phase("the rest");
-  let disposed = false;
-  bb.onDispose(() => {
-    disposed = true;
-    reloadTimes.stopping();
-  });
+  bb.onDispose(() => reloadTimes.stopping());
   void reloadTimes.started();
-  if (configuration.document.variables === undefined) {
-    void (async () => {
-      const [system, projects] = await Promise.all([
-        bb.sdk.system.machineEnvironment().catch(() => null),
-        listProjects().catch(() => [] as readonly ProjectChoice[]),
-      ]);
-      if (disposed || configuration.document.variables !== undefined || !system) return;
-      const systemNames = [...new Set(system.variables.map((variable) => variable.name))].sort();
-      const projectOwnNames = await Promise.all(
-        projects.map((project) =>
-          bb.sdk.projects
-            .machineEnvironment({ projectId: project.id })
-            .then((answer) => answer.variables.map((variable) => variable.name))
-            .catch(() => [] as readonly string[]),
-        ),
-      );
-      if (disposed || configuration.document.variables !== undefined) return;
-      const noticeNames = variablesNoticeNames(false, systemNames, projectOwnNames);
-      if (noticeNames.length) bb.log.info(variablesNoticeLogLine(noticeNames));
-    })().catch(() => {});
-  }
   return api;
 }

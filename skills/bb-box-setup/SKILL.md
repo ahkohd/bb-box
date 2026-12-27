@@ -136,7 +136,7 @@ counts as BB Box's. A standard image renamed with `docker tag` stays BB Box's. S
 | `bb box backend host add\|set\|remove <id> <host>` | The hosts of a backend that has them, such as Tart's Macs |
 | `bb box kind set <kind>` | A kind's switch, sizes, default size, largest size and spares, or makes it the default kind |
 | `bb box option set <name>=<value>`, `bb box option unset <name>` | The general and Monitor options. `bb box option list` and `bb box option get <name>` show them |
-| `bb box variables list`, `bb box variables set <project>` | Which BB variable names and whether Git access are passed to commands in each project's boxes |
+| `bb box variables list`, `bb box variables set <project>` | Which of BB's variables pass to commands, for every box and per project |
 
 They take these options:
 
@@ -252,13 +252,13 @@ kinds on offer, their presets and their default.
 `bb box option get <name>` shows one. Change
 several in one save: `bb box option set boxesPerThread=4 enrol=true`.
 
-- **Variables**: commands in a project's boxes get Git access (`GH_TOKEN` and
-  the four `GIT_*` identity names) by default, and only the BB variable names
-  set for that project. `bb box variables list [--project <name or ID>]` lists
-  the passed, unpassed and missing names per project.
-  `bb box variables set <project> [--names A,B] [--git on|off]` replaces the
-  project's list (`--names ""` clears it) or turns Git access on or off, and
-  rewrites ready boxes' env files at once.
+- **Variables**: commands in a box get every variable BB has for them unless
+  narrowed. A choice is every variable but some, only the listed ones, or
+  none. There is one for every box, and a project's own replaces it.
+  `bb box variables list [--project <name or ID>]` lists the choices and what
+  passes. `bb box variables set` takes one of `--project <name or ID>` or
+  `--every-box`, and one of `--all [--except A,B]`, `--only A,B`, `--none` or
+  `--follow` (projects only). It rewrites ready boxes' env files at once.
 - **The Monitor**: `bb box option set monitor.enabled=false` turns it off:
   machine status in the sidebar, its sampling, background monitoring and
   its notifications all stop, and its other options keep their values for

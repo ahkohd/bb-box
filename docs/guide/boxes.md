@@ -117,7 +117,7 @@ A box that could not join before BB Box tried such failures again, as one made b
 
 To add a ready box to BB again yourself, select **Join BB again** on its page, where it says it could not join BB or has not joined yet, or run `bb box enrol <box>`, with `--machine` for one of your machines. An agent can use `box_enrol`. Each first asks BB about the machine the box's record names. If BB still has that machine, BB Box records the box as a BB machine and changes nothing else. Otherwise it runs BB's installer in the box as its user, as when the box was made. It does not restart, stop or resize the box. It stops only the BB daemon of a machine that BB no longer has. On a box that is a BB machine already, they say so and change nothing. A box that is not ready is refused: start it first.
 
-Boxes still work without joining BB, but the thread's commands and terminals cannot use them, and they do not get Git access or the variables named for their project. When a box has joined BB and BB has variables that its commands do not get, the box's page, `bb box status`, `box_status` and `box_acquire` list those names. See [Variables](settings.md#variables).
+Boxes still work without joining BB, but the thread's commands and terminals cannot use them, and they do not get Git access or BB's variables. When a box has joined BB and BB has variables that its commands do not get, the box's page, `bb box status`, `box_status` and `box_acquire` list those names. See [Variables](settings.md#variables).
 
 ### When something goes wrong
 

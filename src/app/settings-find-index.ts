@@ -235,7 +235,7 @@ function optionEntries(state: ConfigState): FindEntry[] {
     option("boxes", "Boxes", "video", "Linux desktops as video", "general/video", onOff(general.video), "x11 vnc stream selkies", true),
     option("boxes", "Boxes", "files", "Files for every box", ADD_FILE, plural(files.length, "file"), "home dotfiles copied secret add file"),
     ...files.map((file) => option("boxes", "Boxes", `file ${file.path}`, `~/${file.path}`, filePath(file.path), isSecretState(file.content) && file.content.set ? "Set" : "Not set", "file for every box content home replace")),
-    option("variables", "Variables", "page", "Variables", null, variablesSummary(state), "options page environment env gh_token git access project secrets"),
+    option("variables", "Variables", "page", "Variables", null, variablesSummary(state), "options page environment env gh_token git every box project only none secrets"),
     option("images", "Images", "page", "Images", null, null, "options page standard projects"),
     option("images", "Images", "nightly", "Rebuild each night", "general/nightlyImages", onOff(general.nightlyImages), "nightly 03:00 schedule refresh images", true),
     option("images", "Images", "standard", "Standard images", null, null, "rebuild what is due templates age"),

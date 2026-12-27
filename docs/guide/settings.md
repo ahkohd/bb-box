@@ -158,24 +158,30 @@ The kinds and their shipped sizes are in [kinds and sizes](../reference/kinds.md
 
 ### Variables
 
-Commands in a project's boxes get Git access (`GH_TOKEN` and the four `GIT_*` identity names) by default, and only the BB variables you turn on for that project. No other BB variable, machine-wide or project-specific, is passed.
+Commands in a box get every variable BB has for them, Git access (`GH_TOKEN` and the four `GIT_*` identity names) included. The **Variables** page narrows that. It has a card for **Every box** and one for each BB project, Personal included. Each card takes one choice:
 
-The **Variables** page lists each BB project, Personal included, with:
+| Choice | What passes | A variable added in BB later |
+| --- | --- | --- |
+| **All** | Every variable but the ones you switch off | Passes |
+| **Only listed** | The ones you switch on. In the panel, it starts with the five Git names on | Does not pass |
+| **None** | No BB variable, the Git names included | Does not pass |
+| **Same as every box** (projects only, the default) | What the card for every box says | As there |
 
-- a **Git access** switch, on by default; turning it off removes `GH_TOKEN` and the four `GIT_*` identity names unless one is also turned on by name
-- a switch for each variable name BB has for that project (names only; BB Box never reads, shows or logs values). The five Git names show here only while Git access is off
-- any set name BB no longer has, with **Remove** to clear it
+A project's choice replaces the one for every box; it adds nothing to it. Spares and boxes with no project follow the card for every box. Your own machines, including while transferred to a thread, are not filtered and keep every name.
 
-Each switch saves at once and rewrites the env files of ready boxes immediately. Boxes without a project and spares get only Git access. Your own machines, including while transferred to a thread, are not filtered and keep every name.
+The page shows names only; BB Box never reads, shows or logs values. A listed name that BB no longer has shows with **Remove**. Each change saves at once and rewrites the env files of ready boxes immediately. A claimed spare and a transferred box have their project's names before the first command.
 
-You can also view and change the setting from a terminal:
+If BB Box cannot read a stored choice, the boxes it covers get none of BB's variables, and the page says so.
+
+You can also view and change the choices from a terminal:
 
 ```sh
 bb box variables list
 bb box variables list --project "Project A"
-bb box variables set "Project A" --names API_KEY,NPM_TOKEN
-bb box variables set "Project A" --git off
-bb box variables set "Project A" --names ""
+bb box variables set --every-box --all --except API_KEY,NPM_TOKEN
+bb box variables set --project "Project A" --only GH_TOKEN,API_KEY
+bb box variables set --project "Project A" --none
+bb box variables set --project "Project A" --follow
 ```
 
 Limits:
@@ -185,8 +191,9 @@ Limits:
 - A thread's commands on a user's machine transferred to it see all of BB's machine-wide variables.
 - A variable set in BB for one project reaches a box only while a thread of that project runs there.
 - A shell already open keeps its values until it reads the env file again.
+- A stopped spare that a thread claims gets its names as it starts.
 - A box that is busy, starting or handed to another thread while you save gets its new env file with its next command, or within about 3 minutes.
-- While BB does not answer for its variable names, a changed setting reaches a box's commands at once, but its env file only with its next command or once BB answers.
+- While BB does not answer for its variable names, a changed choice reaches a box's commands at once, but its env file only with its next command or once BB answers.
 
 ### Images
 

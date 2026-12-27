@@ -15,7 +15,7 @@ bb-box's configuration is one document (029): `bb box config show --json` prints
 | `general` | `GeneralSettings` |  | Settings for every backend and kind. |
 | `images` | `Readonly<Record<string, ImageConfig>>` |  | Projects' images, by name (049). |
 | `monitor` | `MonitorSettings` |  | The Monitor (066): machine status in BB's sidebar footer, and background monitoring of BB's server. |
-| `variables` | `Readonly<Record<string, ProjectVariablesConfig>>` |  | Variables passed to commands in each project's boxes, by BB project ID (155). |
+| `variables` | `VariablesConfig` |  | Which of BB's variables commands in boxes get (158). |
 
 ## Secrets
 
@@ -134,12 +134,32 @@ The Monitor (066): machine status in BB's sidebar footer for BB's server, your m
 
 ## variables
 
-Variables passed to commands in each project's boxes, by BB project ID (155). Boxes without a project and spares get only Git access; your own machines keep every name.
+Which of BB's variables commands in boxes get (158). Your own machines keep every name. A choice has `pass` set to `all`, `only` or `none`.
 
 | Key | Type | Default | What it is |
 | --- | --- | --- | --- |
-| `names` | `readonly string[]` |  | Variable names from BB that commands in this project's boxes get, beside Git access. |
-| `git` | `boolean` | `true` | Whether commands in this project's boxes get GH_TOKEN and the four GIT_* identity names by default. True when left out. |
+| `everyBox` | `VariablesChoice` |  | For every box, spares and boxes with no project included. Every variable when left out. |
+| `projects` | `Readonly<Record<string, VariablesChoice>>` |  | By BB project ID. A project's choice replaces the one for every box. |
+
+A choice of every variable:
+
+| Key | Type | Default | What it is |
+| --- | --- | --- | --- |
+| `pass` | `"all"` |  |  |
+| `except` | `readonly string[]` |  | Names that do not pass. |
+
+A choice of the listed variables:
+
+| Key | Type | Default | What it is |
+| --- | --- | --- | --- |
+| `pass` | `"only"` |  |  |
+| `names` | `readonly string[]` |  | Names that pass. An empty list passes nothing. |
+
+A choice of no variables:
+
+| Key | Type | Default | What it is |
+| --- | --- | --- | --- |
+| `pass` | `"none"` |  |  |
 
 ## Each backend's fields
 

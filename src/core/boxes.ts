@@ -897,6 +897,7 @@ export interface BoxesDeps {
   renameMachine?(box: BoxRecord): Promise<void>;
   spareSettled?(box: BoxRecord): Promise<SpareSettling>;
   spareClaimed?(box: BoxRecord): void;
+  awaitAccess?(box: BoxRecord): Promise<void>;
   /**
    * Which of BB's variables commands in a box enrolled as a BB machine take
    * from its daemon, so they have the thread's access. Null for none.
@@ -1746,6 +1747,16 @@ export function extraFeatures(box: Pick<BoxRecord, "requires" | "capabilities">)
 const recordKey = (threadId: string, boxId: string) => `box/${threadId}/${boxId}`;
 const checkedGpuKey = (boxId: string) => `gpu-check/${boxId}`;
 const envFileKey = (boxId: string) => `env-file/${boxId}`;
+
+interface SpareClaim {
+  readonly box: BoxRecord;
+  readonly spare: BoxRecord;
+  readonly stamp: string | undefined;
+}
+
+function listedInEnvFile(names: EnvFileNames): string {
+  return JSON.stringify([names.names, names.allOf, names.project?.names ?? []]);
+}
 const RECOVERY_READ_MS = 15_000;
 const indexKey = (boxId: string) => `index/${boxId}`;
 const keptHomeRelinquishedKey = (boxId: string) => `kept-home-relinquished/${boxId}`;
@@ -2645,7 +2656,7 @@ export class Boxes {
         if (input.name !== undefined && taken.has(input.name)) throw new BoxError("invalid_name", `There is a machine called ${input.name} already.`);
         const claimSpare = async (among: readonly OfferedKind[] = first) => (claims ? await this.#claim({ ...input, askedDevice, slim, asking }, [...among], spareRank, features, sizeFor, gpuFor, taken, requested, image?.name ?? null) : null);
         const spare = slotByDefault ? null : await claimSpare();
-        if (spare) return { box: spare.box, claimed: spare.from };
+        if (spare) return { box: spare.box, claimed: spare };
         const id = newBoxId(this.#random);
         const name = input.name ?? generateName(await this.#liveNames(taken), this.#random);
         const createdAt = this.#now();
@@ -2668,7 +2679,7 @@ export class Boxes {
             : null;
         if (!slot && slotByDefault) {
           const fallback = await claimSpare();
-          if (fallback) return { box: fallback.box, claimed: fallback.from };
+          if (fallback) return { box: fallback.box, claimed: fallback };
         }
         const placedIn: Record<string, number> = slot ? { "shared-host": this.#now() - createdAt } : {};
         const placeAmong = (among: readonly OfferedKind[]) =>
@@ -2684,7 +2695,7 @@ export class Boxes {
           : await this.#placeReservedFirst(first, fallback, placeAmong, claimSpare).catch((error: unknown) => {
               throw this.#withNoSlotWords(this.#withSharedHint(error, wanted, input.shared, impliedOwnVm, offered), noSlotWords);
             });
-        if ("spare" in placed) return { box: placed.spare.box, claimed: placed.spare.from };
+        if ("spare" in placed) return { box: placed.spare.box, claimed: placed.spare };
         const { chosen } = placed;
         if (tried && !chosen.backend.images?.startsFrom) throw new BoxError("unsupported", `${chosen.backend.label} starts no box from a build.`);
         // A current baked build of the image on the backend chosen starts the box with it (049); otherwise its script runs at start.
@@ -2728,6 +2739,7 @@ export class Boxes {
         return { box: written, claimed: null };
       }),
     );
+    if (claimed !== null && box.state === "ready") await this.#giveNewHolderAccess(claimed.spare, box, claimed.stamp);
     if (claimed !== null && box.state === "stopped") {
       // A spare that waited stopped (#539): it starts first, as a hibernated VM cannot be relabelled, and the start reconnects its machine.
       void this.#chain(box.id, async () => {
@@ -2751,10 +2763,10 @@ export class Boxes {
         }
         return timed ?? started;
       }).then(
-        (started) => this.#claimed(started, claimed),
+        (started) => this.#claimed(started, claimed.spare.name),
         (error) => this.#deps.logError("start a claimed spare", error),
       );
-    } else if (claimed !== null) this.#claimed(box, claimed);
+    } else if (claimed !== null) this.#claimed(box, claimed.spare.name);
     else this.#startAcquire(box);
     return box;
   }
@@ -2866,7 +2878,7 @@ export class Boxes {
     requested: number,
     /** The project's image the box gets, whose spares alone it claims; a kind's spares have none. */
     imageName: string | null,
-  ): Promise<{ box: BoxRecord; from: string } | null> {
+  ): Promise<SpareClaim | null> {
     return this.#locked(SPARES, async () => {
       // A spare of an old build skipped here: the upkeep is asked to replace it now.
       let stale = false;
@@ -2925,6 +2937,7 @@ export class Boxes {
             ...(input.slim !== null ? { slim: input.slim } : {}),
             timings: { spare: ms, total: ms },
           };
+          const stamp = await this.#deps.kv.get<string>(envFileKey(spare.id));
           await this.#deps.kv.set(indexKey(box.id), box.threadId);
           await this.#write(box);
           const claimedAt = this.#now();
@@ -2936,7 +2949,7 @@ export class Boxes {
           await this.#deps.kv.delete(recordKey(SPARES, box.id));
           if (spare.image?.from) await this.#clearSpareFailed(spare.image.name, spare.backend, spare.kind, spare.image.from);
           this.#deps.notify(SPARES);
-          return { box, from: spare.name };
+          return { box, spare, stamp };
         }
         return null;
       })();
@@ -3794,8 +3807,8 @@ export class Boxes {
     first: readonly OfferedKind[],
     fallback: readonly OfferedKind[],
     placeAmong: (among: readonly OfferedKind[]) => Promise<OfferedKind>,
-    claimSpare: (among: readonly OfferedKind[]) => Promise<{ box: BoxRecord; from: string } | null>,
-  ): Promise<{ readonly chosen: OfferedKind } | { readonly spare: { box: BoxRecord; from: string } }> {
+    claimSpare: (among: readonly OfferedKind[]) => Promise<SpareClaim | null>,
+  ): Promise<{ readonly chosen: OfferedKind } | { readonly spare: SpareClaim }> {
     try {
       return { chosen: await placeAmong(first) };
     } catch (error) {
@@ -4710,11 +4723,13 @@ export class Boxes {
     const doing = this.#transferHold(box) ?? (this.#work.has(box.id) ? HAS_WORK_IN_PROGRESS : null);
     if (doing) throw heldWords(box, doing);
     const general = await this.#deps.general();
+    const stamp = await this.#deps.kv.get<string>(envFileKey(box.id));
     const moved = await this.#chain(box.id, async () => {
       const handed = await this.#lockedPair(from, to, () => this.#handOver(box, to, general, who));
       this.#deps.transferred?.(handed.box, from);
       return { ...handed, box: await this.#payRelabel(handed.box) };
     });
+    if (moved.box.state === "ready") await this.#giveNewHolderAccess(box, moved.box, stamp);
     this.#machineRenamed(moved.box);
     if (ownedByThread(to)) void this.#deps.tell?.(to, receivedWords(moved, this.#deps.backends.get(moved.box.backend))).catch((error) => this.#deps.logError("tell a thread it holds a box", error));
     return moved;
@@ -7009,6 +7024,22 @@ export class Boxes {
     }
   }
 
+  async #envFileStands(before: BoxRecord, after: BoxRecord, stamp: string | undefined): Promise<boolean> {
+    const [old, next] = await Promise.all([this.#stampNames(before), this.#stampNames(after)]);
+    return old.known && next.known && stamp === envFileStamp(before, old.names, old.allOf, old.project) && listedInEnvFile(old) === listedInEnvFile(next);
+  }
+
+  async #giveNewHolderAccess(before: BoxRecord, after: BoxRecord, stamp: string | undefined): Promise<void> {
+    if (!this.#deps.accessNames || !isEnrolledReadyBox(after)) return;
+    const given = (async () => {
+      if (await this.#envFileStands(before, after, stamp)) return;
+      await this.writeAccess(after);
+      await this.#deps.awaitAccess?.(after);
+    })().catch((error) => this.#deps.logError("update the env file", error));
+    this.#waitFor(after.id, given);
+    await given;
+  }
+
   async refreshEnvFiles(signal?: AbortSignal): Promise<void> {
     await this.#refreshEnvFiles(signal);
   }
@@ -7575,7 +7606,7 @@ export class Boxes {
     const kind = this.#offeredKinds(backend).find((candidate) => candidate.id === kindId);
     const answers = power === "stopped" ? false : await this.#answers(backend, guest, kindId, signal);
     const yours = owner.threadId === OPERATOR;
-    const projectId = yours ? null : ((await this.#deps.projectOf?.(owner.threadId).catch(() => null)) ?? null);
+    const projectId = yours ? null : ((await this.#deps.projectOf?.(owner.threadId)) ?? null);
     // A thread's own box is BB's machine for the thread still, and must not
     // enrol as another (#127). When BB does not say, the guest waits for the next sweep.
     const machine = yours ? null : ((await this.#deps.machineOf?.(owner.boxId)) ?? null);

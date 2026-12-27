@@ -1433,26 +1433,24 @@ test("provider RPC returns onlyWhenNamed: true for an only-when-named backend an
   assert.equal("onlyWhenNamed" in back, false);
 });
 
-test("bb box config check previews variable removals from an edited export before config apply saves them", async () => {
+test("bb box config check previews a variables choice from an edited export before config apply saves it", async () => {
   const { cli, document } = await start();
-  const setRes = await cli(["variables", "set", "Client work", "--names", "VAR_A"]);
-  assert.equal(setRes.exitCode, 0, setRes.stderr);
+  const set = await cli(["variables", "set", "--project", "Client work", "--only", "VAR_A"]);
+  assert.equal(set.exitCode, 0, set.stderr);
 
   const shown = await cli(["config", "show", "--json"]);
   assert.equal(shown.exitCode, 0, shown.stderr);
   const exported = JSON.parse(shown.stdout ?? "{}") as Record<string, unknown>;
-  exported.variables = { prj_cli: { names: [] } };
-  const dir = tempDir("config-vars-check");
-  const file = join(dir, "config.json");
+  exported.variables = { everyBox: { pass: "none" } };
+  const file = join(tempDir("config-vars-check"), "config.json");
   writeFileSync(file, JSON.stringify(exported, null, 2));
 
   const checked = await cli(["config", "check", file]);
   assert.equal(checked.exitCode, 0, checked.stderr);
-  assert.match(checked.stdout ?? "", /Variables/);
-  assert.match(checked.stdout ?? "", /Project prj_cli: variables: VAR_A → None/);
-  assert.doesNotMatch(checked.stdout ?? "", /It would change nothing\./);
+  assert.match(checked.stdout ?? "", /Variables for every box: Every variable → No variables/);
+  assert.match(checked.stdout ?? "", /Variables for project prj_cli: Only VAR_A → Same as every box/);
 
   const applied = await cli(["config", "apply", file]);
   assert.equal(applied.exitCode, 0, applied.stderr);
-  assert.deepEqual(document().variables, {});
+  assert.deepEqual(document().variables, { everyBox: { pass: "none" } });
 });

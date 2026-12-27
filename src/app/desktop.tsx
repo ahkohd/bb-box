@@ -27,7 +27,7 @@ import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
-import type { BoxResult, BoxEntry, Contract, DesktopState, MachineEntry, MachinesState, PanelState, SnapshotsTabView, VariablesState } from "../plugin/contract.ts";
+import type { BoxResult, BoxEntry, Contract, DesktopState, MachineEntry, MachinesState, PanelState, SnapshotsTabView } from "../plugin/contract.ts";
 import { SnapshotsTabPanel } from "./snapshots-tab.tsx";
 import { StatsView } from "./stats-view.tsx";
 import type { BoxView } from "../plugin/views.ts";
@@ -50,8 +50,6 @@ import type { BoxOpens } from "./box-opens.tsx";
 import { ProblemLine, useMachineActions, useThreadBoxActions } from "./box-actions.tsx";
 import { BoxName, useBoxesNav, useListOpens, type BoxesNav, type PageLink } from "./box-nav.tsx";
 import { BoxPage, Loading, NotHere, THREADS_RECHECK_MS, useBoxPage } from "./box-page.tsx";
-import { PageNotice } from "./page-notice.tsx";
-import { SettingsLink } from "./settings-link.tsx";
 import { BoxListSkeleton, BoxRowsSkeleton, LoadFailed, NewBoxButtonSpace, SnapshotsSkeleton, WhileLoading } from "./loading-states.tsx";
 import { busyUntil, type ShownBusy } from "./row-line.ts";
 import { useWakeAt } from "./row-status.tsx";
@@ -2437,20 +2435,6 @@ function BoxList({ opening }: { opening?: BoxesTab }) {
   // Your machines with the threads on each, as settings lists them: settings' rows, actions and warnings (the operator, 5 October 2026).
   const { value: machinesState, error: machinesError, refresh: refreshMachines } = useLive<MachinesState>("machines", () => rpc.call("machines.list"), forThread(OPERATOR));
   const { value: snapshotsView, error: snapshotsError, refresh: refreshSnapshots } = useLive<SnapshotsTabView>("snapshots.tab", () => rpc.call("snapshots.tab", null), () => true);
-  const { value: variablesState, refresh: refreshVariables } = useLive<VariablesState>("variables:state", () => rpc.call("variables.state", null), () => true);
-  const [dismissingVariables, setDismissingVariables] = useState(false);
-  const dismissVariablesNotice = async () => {
-    setDismissingVariables(true);
-    try {
-      const result = await rpc.call("variables.dismissNotice", null);
-      if (!result.ok) setProblem("Could not dismiss the variables notice.");
-      await refreshVariables();
-    } catch (caught) {
-      setProblem(message(caught));
-    } finally {
-      setDismissingVariables(false);
-    }
-  };
   const kinds = machinesState?.kinds ?? [];
   const mineNow = new Map((all ?? []).filter((entry) => entry.owner === "yours").map((entry) => [entry.box.id, entry]));
   const machines = (machinesState?.machines ?? []).map((entry) => ({ ...entry, box: mineNow.get(entry.box.id)?.box ?? entry.box, threads: mineNow.get(entry.box.id)?.threads ?? entry.threads }));
@@ -2581,24 +2565,6 @@ function BoxList({ opening }: { opening?: BoxesTab }) {
         </div>
         <div role="tabpanel" className="flex min-h-0 flex-1 flex-col gap-5">
           <SetupProgress empty={false} />
-          {variablesState && !variablesState.configured && variablesState.noticeNames.length > 0 ? (
-            <PageNotice
-              tone="warn"
-              title="Some BB variables are not passed to boxes"
-              actions={
-                <>
-                  <Button asChild variant="outline" size="sm" className="h-7">
-                    <SettingsLink view={{ page: "option", id: "variables" }}>Open Variables settings</SettingsLink>
-                  </Button>
-                  <Button type="button" variant="outline" size="sm" className="h-7" disabled={dismissingVariables} onClick={() => void dismissVariablesNotice()}>
-                    Dismiss
-                  </Button>
-                </>
-              }
-            >
-              Boxes' commands get Git access by default and only the variables you name per project. BB has these variables that boxes' commands do not get: <span className="[overflow-wrap:anywhere] font-mono text-xs">{variablesState.noticeNames.join(", ")}</span>.
-            </PageNotice>
-          ) : null}
           {tab === "snapshots" ? problemLine : null}
           {tab === "snapshots" && !snapshotsView ? (
             snapshotsError ? (

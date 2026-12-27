@@ -5,8 +5,10 @@ import { gpuWhenNotAsked, isGpuPart } from "../core/gpu.ts";
 import type { ApplyResult, ConfigState } from "../plugin/contract.ts";
 import type { DockerHostView } from "../plugin/docker-hosts.ts";
 import { submittedWrite, type InstantWrite, type Operation } from "./settings-drafts.ts";
-import { backendFieldPath, backendKindsPath, backendOnlyWhenNamedPath, backendPath, backendProjectsPath, kindsText, projectsText, candidateOf, fileIsStored, filePath, hostPath, imageBakePath, imagePath, plain, snapshotPath, storedAt, variablesGitPath, variablesNamesPath, variablesNamesText, type EditValue, type Path, type PlainValue } from "./settings-paths.ts";
+import { backendFieldPath, backendKindsPath, backendOnlyWhenNamedPath, backendPath, backendProjectsPath, kindsText, projectsText, candidateOf, fileIsStored, filePath, hostPath, imageBakePath, imagePath, plain, snapshotPath, storedAt, variablesPath, choiceText, choiceOfText, type EditValue, type Path, type PlainValue } from "./settings-paths.ts";
 import type { Instant } from "./settings-saving.tsx";
+import type { VariablesChoice } from "../core/document.ts";
+import { EVERY_VARIABLE, choiceWords } from "../core/variables.ts";
 import type { SettingsNav } from "./settings-nav.ts";
 import { machineHostId } from "./settings-status.ts";
 
@@ -55,8 +57,7 @@ export interface SettingsWrites {
   removeFile(state: ConfigState, path: string): InstantWrite;
   imageBake(state: ConfigState, name: string, bake: ImageBake, say: (value: PlainValue) => string): InstantWrite;
   removeImage(state: ConfigState, name: string): InstantWrite;
-  variablesNames(state: ConfigState, projectId: string, names: readonly string[], what: string, say: (names: readonly string[]) => string): InstantWrite;
-  variablesGit(state: ConfigState, projectId: string, git: boolean, what: string): InstantWrite;
+  variablesChoice(state: ConfigState, projectId: string | null, choice: VariablesChoice | undefined, what: string): InstantWrite;
 }
 
 export const switchKey = {
@@ -77,8 +78,7 @@ export const switchKey = {
   removeFile: (path: string) => `remove-file:${path}`,
   imageBake: (name: string) => `image-bake:${name}`,
   removeImage: (name: string) => `remove-image:${name}`,
-  variablesNames: (projectId: string) => `variables-names:${projectId}`,
-  variablesGit: (projectId: string) => `variables-git:${projectId}`,
+  variablesChoice: (projectId: string | null) => `variables:${projectId ?? ""}`,
 };
 
 function onOff(value: PlainValue): string {
@@ -193,13 +193,13 @@ export function settingsWrites(rpc: { call: (...args: never[]) => Promise<unknow
         undone: "removed",
       };
     },
-    variablesNames(state, projectId, names, what, say) {
-      const path = variablesNamesPath(projectId);
-      return pathWrite(state, switchKey.variablesNames(projectId), what, path, plain(variablesNamesText(names)), names, (latest) => say(latest.document.variables?.[projectId]?.names ?? []));
-    },
-    variablesGit(state, projectId, git, what) {
-      const path = variablesGitPath(projectId);
-      return pathWrite(state, switchKey.variablesGit(projectId), what, path, plain(git), git, settingWords(path, onOff));
+    variablesChoice(state, projectId, choice, what) {
+      const path = variablesPath(projectId);
+      return pathWrite(state, switchKey.variablesChoice(projectId), what, path, plain(choiceText(choice)), choiceText(choice), (latest) => {
+        const stored = storedAt(latest, path);
+        const now = choiceOfText(String(stored.kind === "value" ? stored.value : ""));
+        return now ? choiceWords(now) : projectId === null ? choiceWords(EVERY_VARIABLE) : "same as every box";
+      });
     },
   };
 }
