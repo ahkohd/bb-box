@@ -47,6 +47,13 @@ function sameDay(a: number, b: number): boolean {
   return new Date(a).toDateString() === new Date(b).toDateString();
 }
 
+export function sinceClock(at: number, now: number): string {
+  const time = clock(at);
+  if (sameDay(at, now)) return time;
+  if (sameDay(at, now - DAY)) return `yesterday ${time}`;
+  return `${new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" }).format(at)} ${time}`;
+}
+
 export function dayAndClock(at: number, now: number): string {
   const time = clock(at);
   if (sameDay(at, now)) return `Today ${time}`;
@@ -208,8 +215,8 @@ export function headline(box: BoxView, now: number, titles: ThreadTitles): Headl
   if (release) return { tone: "bad", words: RELEASE_DID_NOT_FINISH, detail: release.at !== null ? [ago(release.at, now)] : [] };
   if ((box.reach?.is === "not-in-settings" || box.reach?.is === "backend-silent") && box.state !== "releasing") return { tone: "warn", words: "Not checked", detail: [lastSeen(box, box.reach.lastAnswered, now)] };
   const silent = notAnswering(box);
-  if (silent) return { tone: "warn", words: "Not answering", detail: [silent.lastAnswered !== null && !unansweredStart(box) ? lastSeen(box, silent.lastAnswered, now) : `since ${clock(silent.since)}`] };
-  if (startFailedUnknown(box)) return { tone: "warn", words: "Start failed", detail: ["power unknown", `since ${clock(box.startFailed!.since)}`] };
+  if (silent) return { tone: "warn", words: "Not answering", detail: [silent.lastAnswered !== null && !unansweredStart(box) ? lastSeen(box, silent.lastAnswered, now) : `since ${sinceClock(silent.since, now)}`] };
+  if (startFailedUnknown(box)) return { tone: "warn", words: "Start failed", detail: ["power unknown", `since ${sinceClock(box.startFailed!.since, now)}`] };
   switch (box.state) {
     case "acquiring":
     case "starting":
@@ -327,7 +334,7 @@ export function reachNotice(box: BoxView, now: number): ReachNotice | null {
     title: `${box.name} does not answer`,
     words: [
       asSentence(silent.error),
-      `Since ${clock(silent.since)}, ${PRODUCT} cannot reach it${where}, so it cannot read it or run commands in it.`,
+      `Since ${sinceClock(silent.since, now)}, ${PRODUCT} cannot reach it${where}, so it cannot read it or run commands in it.`,
       `You can still stop, start or release it: those go through ${box.backendLabel}.${box.stopTurnsOff ? " Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it." : ""}`,
     ].join(" "),
     next: silent.checking ? `${PRODUCT} is checking it now.` : silent.nextCheckAt !== null ? `${PRODUCT} checks again in ${span(Math.max(0, silent.nextCheckAt - now))}.` : "",

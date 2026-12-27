@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import type { BoxView } from "../plugin/views.ts";
 import { FolderGlyph, MonitorGlyph, PhoneGlyph, TerminalGlyph } from "./glyphs.tsx";
 import { screensOf, screenWord, type Screen } from "./screens.ts";
-import { startFailedUnknown, unansweredStart } from "./box-words.ts";
+import { silentWhy, startFailedUnknown, unansweredStart } from "./box-words.ts";
 import { canOpenFiles, offersFiles } from "./files-open.ts";
 import { canOpenTerminal } from "./terminal.tsx";
 
@@ -46,7 +46,7 @@ export function whyClosed(box: BoxView): string | null {
 }
 
 export function openActions(box: BoxView, opens: BoxOpens): OpenAction[] {
-  const closedBecause = whyClosed(box);
+  const closedBecause = silentWhy(box) ?? whyClosed(box);
   const screens = screensOf(box).map((screen): OpenAction => ({
     key: screen,
     words: openWords(box, screen),
@@ -55,10 +55,10 @@ export function openActions(box: BoxView, opens: BoxOpens): OpenAction[] {
     closedBecause,
   }));
   const terminal: OpenAction[] = box.terminal
-    ? [{ key: "terminal", words: "Open terminal", glyph: (className) => <TerminalGlyph className={className} />, open: () => opens.terminal(box), closedBecause: canOpenTerminal(box) ? null : closedBecause }]
+    ? [{ key: "terminal", words: "Open terminal", glyph: (className) => <TerminalGlyph className={className} />, open: () => opens.terminal(box), closedBecause: closedBecause ?? (canOpenTerminal(box) ? null : whyClosed(box)) }]
     : [];
   const files: OpenAction[] = offersFiles(box)
-    ? [{ key: "files", words: "Open files", glyph: (className) => <FolderGlyph className={className} />, open: () => opens.files(box), closedBecause: canOpenFiles(box) ? null : closedBecause }]
+    ? [{ key: "files", words: "Open files", glyph: (className) => <FolderGlyph className={className} />, open: () => opens.files(box), closedBecause: closedBecause ?? (canOpenFiles(box) ? null : whyClosed(box)) }]
     : [];
   return [...screens, ...terminal, ...files];
 }

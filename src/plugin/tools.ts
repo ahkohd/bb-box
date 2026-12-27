@@ -113,9 +113,15 @@ function withHint(said: string, hint: string): string {
 }
 
 const ACQUIRE_HINTS: Partial<Record<BoxErrorCode, string>> = { unsupported: HINTS.unknown_kind! };
+const STATUS_HINTS: Partial<Record<BoxErrorCode, string>> = { not_ready: NO_HINT, unsupported: NO_HINT, unreachable: NO_HINT, failed: NO_HINT };
 
-export function failure(error: unknown, action: string, hints: Partial<Record<BoxErrorCode, string>> = {}): PluginAgentToolResult {
-  const hint = error instanceof BoxError ? (hints[error.code] ?? HINTS[error.code] ?? NO_HINT) : "box_status gives the box's state.";
+export function failure(
+  error: unknown,
+  action: string,
+  hints: Partial<Record<BoxErrorCode, string>> = {},
+  fallback = "box_status gives the box's state.",
+): PluginAgentToolResult {
+  const hint = error instanceof BoxError ? (hints[error.code] ?? HINTS[error.code] ?? NO_HINT) : fallback;
   return { content: [{ type: "text", text: agentErrorText(error, action, hint) }], isError: true };
 }
 
@@ -932,7 +938,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const unpassed = unpassedVariablesLine(await app.unpassedVariables(box));
         return `${boxDetail(seenByAgent(box), app.control(box), reach, app.boxes.stopTurnsOff(box))}${unpassed ? `\n${unpassed}` : ""}${unavailable ? `\n${unavailable}` : ""}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
       } catch (error) {
-        return failure(error, "Checking the box");
+        return failure(error, "Checking the box", STATUS_HINTS, NO_HINT);
       }
     },
   });

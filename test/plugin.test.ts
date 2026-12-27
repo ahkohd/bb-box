@@ -11420,6 +11420,15 @@ test("box_status omits box_run/box_copy hints on a confirmed silent ready box, a
   assert.match(statusWhileBackendDown, /Reach: does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
   assert.match(statusWhileBackendDown, /Backend: Fake host does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\. Last error: .*Proxmox API timed out/);
   assert.doesNotMatch(statusWhileBackendDown, /Next:.*box_run runs commands/);
+
+  world2.backend!.faults.held = undefined;
+  await tool2("box_acquire", { kind: "linux" });
+  const all2 = await app2.boxes.list(THREAD);
+  const box3 = all2.find((entry) => entry.id !== box2.id)!;
+  world2.backend!.powerFault = new Error("Proxmox API timed out.");
+  const statusFailedBackend = await tool2("box_status", { box: box3.name });
+  assert.equal(isError(statusFailedBackend), true);
+  assert.doesNotMatch(text(statusFailedBackend), /Next: box_status gives the box's state\./);
 });
 
 test("on a keepsSession backend, startFailed with unreadable power sets stopTurnsOff and carries the stop-turns-off warning in start error, box_list, box_status and refusals (#1783)", async (t) => {

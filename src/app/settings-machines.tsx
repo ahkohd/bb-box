@@ -9,7 +9,7 @@ import { BoxGlyph, FolderGlyph, MonitorGlyph, TerminalGlyph } from "./glyphs.tsx
 import { useResizeNote } from "./resize.tsx";
 import { ThreadChips } from "./thread-chips.tsx";
 import { BoxMenu } from "./box-menu.tsx";
-import { releaseUnfinished, startHalted, unreachableWhy } from "./box-words.ts";
+import { releaseUnfinished, silentWhy, startHalted, unreachableWhy } from "./box-words.ts";
 import type { BoxOpens } from "./box-opens.tsx";
 import type { PageLink } from "./box-nav.tsx";
 import { myViewers, openPageOnClick, PAGE_ROW, RowNameLink } from "./box-row.tsx";
@@ -44,6 +44,7 @@ export function MachineRow({
 }) {
   const { box, threads } = entry;
   const ready = box.state === "ready";
+  const quiet = silentWhy(box) !== null;
   const acting = busy !== null && busy.endsWith(`:${box.id}`);
   const stops = box.canStopStart && unreachableWhy(box) === null;
   const [resizing, setResizing] = useState(false);
@@ -69,9 +70,9 @@ export function MachineRow({
         <ThreadChips threads={threads} className="mt-1.5" onLeave={onLeave} />
       </div>
       <span data-row-action className="flex shrink-0 cursor-default items-center gap-0.5">
-        {hasViewer(box) && ready ? <IconButton label="Open desktop" icon={<MonitorGlyph />} onClick={() => opens.screen(box, "desktop")} /> : null}
-        {canOpenTerminal(box) ? <IconButton label="Open terminal" icon={<TerminalGlyph />} onClick={() => opens.terminal(box)} /> : null}
-        {canOpenFiles(box) ? <IconButton label="Open files" icon={<FolderGlyph />} onClick={() => opens.files(box)} /> : null}
+        {hasViewer(box) && ready && !quiet ? <IconButton label="Open desktop" icon={<MonitorGlyph />} onClick={() => opens.screen(box, "desktop")} /> : null}
+        {canOpenTerminal(box) && !quiet ? <IconButton label="Open terminal" icon={<TerminalGlyph />} onClick={() => opens.terminal(box)} /> : null}
+        {canOpenFiles(box) && !quiet ? <IconButton label="Open files" icon={<FolderGlyph />} onClick={() => opens.files(box)} /> : null}
         {stops && (box.state === "stopped" || startHalted(box)) ? <IconButton label="Start" icon="Play" onClick={onStart} loading={busy === `start:${box.id}`} disabled={acting} /> : null}
         <BoxMenu box={box} of={{ owner: "yours", inBrowser: true, stop: onStop, start: onStart, remove: onRemove, forget: onForget }} opens={opens} resizing={resizing} onResizing={setResizing} />
       </span>

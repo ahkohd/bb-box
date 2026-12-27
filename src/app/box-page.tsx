@@ -52,6 +52,7 @@ import {
   reachNotice,
   releaseUnfinished,
   silentWhy,
+  sinceClock,
   settingsNotice,
   span,
   startFailedUnknown,
@@ -412,7 +413,7 @@ export function Notices({ page, box, now, actions, announce }: { page: BoxPageSt
     notices.push(<PageNotice key="error" tone="bad" title="Its last change failed">{box.error}</PageNotice>);
   }
   if (startFailedUnknown(box) && (!failed || failed.operation !== "start")) {
-    const words = `${box.startFailed!.error} Since ${clock(box.startFailed!.since)}, ${PRODUCT} does not know whether its guest runs.${box.stopTurnsOff ? " Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it." : ""}`;
+    const words = `${box.startFailed!.error} Since ${sinceClock(box.startFailed!.since, now)}, ${PRODUCT} does not know whether its guest runs.${box.stopTurnsOff ? " Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it." : ""}`;
     note("start-failed-unknown", "Start failed", words);
     notices.push(
       <PageNotice key="start-failed-unknown" tone="warn" title="Start failed" actions={<SmallButton words="Check now" onClick={() => actions.act("refresh")} />}>
