@@ -1,6 +1,6 @@
-# 156: Linux VM templates disable KVM async page faults
+# 157: Linux VM templates disable KVM async page faults
 
-Status: accepted, 27 December 2026. Extends [057](057-linux-boxes-can-be-proxmox-vms-for-their-own-kernel.md). Measurements and lab verification are in [156-results.md](156-results.md).
+Status: accepted, 27 December 2026. Extends [057](057-linux-boxes-can-be-proxmox-vms-for-their-own-kernel.md). Measurements and lab verification are in [157-results.md](157-results.md).
 
 ## Context
 
@@ -23,7 +23,7 @@ stale `apf_reason.flags`.
 The panic was not reproduced: 180 seconds of fork-heavy and swap-heavy load in
 a nested Proxmox VE 9 lab generated 306,135 host `kvm_async_pf_not_present`
 events, 48,912 thread clones and 4,790 forks without panicking
-([156-results.md](156-results.md)). What is shown is that `no-kvmapf` turns the
+([157-results.md](157-results.md)). What is shown is that `no-kvmapf` turns the
 mechanism off in the guest (`MSR_KVM_ASYNC_PF_EN` reads `0`,
 `kvm_async_pf_enabled` stays off and the host never writes `apf_reason.flags`),
 not that the panic is prevented.
@@ -43,14 +43,15 @@ not that the panic is prevented.
   word in the linked clone's `/proc/cmdline` and fails the build if it does not.
 - **A guest stays halted after a panic.**
   Templates keep `kernel.panic = 0` and do not add `panic=<seconds>`. Nothing
-  restarts a silent box by itself (#1783), and an automatic restart
+  restarts a silent box by itself (decision 156), and an automatic restart
   clears the VGA console trace (the only record of a panic, since templates
   remove `serial0` and carry no crash dump or persistent pstore) while hiding
   lost processes, tmpfs state and unsynced writes behind a fresh boot.
   When a guest panics, a person sees the box stop answering commands and SSH
   while Proxmox still reports the VM as running, and the kernel panic trace
-  stays visible on the VM's VGA console. Bringing the box back follows #1783:
-  stop the box, start it again, and where a start fails, stop and start again.
+  stays visible on the VM's VGA console. Bringing the box back follows decision
+  156: stop the box, start it again, and where a start fails, stop and start
+  again.
 - **Turning KVM async page faults back on.**
   Steps to turn the option back on in a single box or across templates (which
   also requires removing the `60-bb-box.cfg` drop-in from `customize-vm.sh` and
@@ -59,7 +60,7 @@ not that the panic is prevented.
 
 ## Consequences
 
-- **Measured cost ([156-results.md](156-results.md)).**
+- **Measured cost ([157-results.md](157-results.md)).**
   CPU work that shares virtual CPUs with swapping threads runs 30% to 37%
   longer (median 29.5% to 36.6% longer across three memory ratios), only while
   the host swaps. When host memory is not short, and for total wall time of

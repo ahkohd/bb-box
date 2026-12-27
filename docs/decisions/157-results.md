@@ -1,4 +1,4 @@
-# 156. Results
+# 157. Results
 
 Measured in a nested Proxmox VE 9 lab inside a dedicated Linux VM box (AMD Ryzen Threadripper PRO 9975WX, 8 allocated vCPUs, 24 GiB RAM, 150 GiB disk with a 16 GiB host swapfile, Ubuntu 24.04 with L1 kernel `6.8.0-163-generic` and `kvm_amd` nested paging). Proxmox VE 9.3.1 (`pve-manager 9.3.1`, `pve-qemu-kvm 11.1.3-7`, `qemu-server 9.2.26`, `pve-cluster 9.1.18`) ran inside a privileged Debian trixie container with systemd. Every L2 guest VM was built with `setup/proxmox-qemu/build.sh linux` (Ubuntu 24.04, L2 kernel `6.8.0-155-generic`, `cpu: host`, 4 vCPUs, 4096 MiB RAM, `balloon: 4096`). All timing measurements are nested KVM measurements.
 
