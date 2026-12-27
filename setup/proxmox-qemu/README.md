@@ -226,8 +226,12 @@ Build their template with:
 
 It needs no ISO: it downloads Ubuntu 24.04's cloud image, pinned by its
 SHA-256, and sets it up with the Proxmox LXC Linux template's guest scripts.
-It needs about 16 GiB on the box storage. At the end it checks a clone of
-the new template: its address, its disk grown, the box user's tools, and a
+It needs about 16 GiB on the box storage. `linux/customize-vm.sh` writes
+`/etc/default/grub.d/60-bb-box.cfg` to pass `no-kvmapf` on the guest kernel
+command line and runs `update-grub`, so KVM asynchronous page faults stay off
+across kernel updates and refreshes for `linux`, `linux-desktop` and `android`
+templates. At the end it checks a clone of the new template: its address, its
+disk grown, `no-kvmapf` in `/proc/cmdline`, the box user's tools, and a
 hibernate and resume. `--replace` and `--keep` work as for Windows.
 
 Then add the template's VMID to `linux-templates` in Proxmox QEMU's setup.
@@ -332,6 +336,80 @@ match, which the desktop template installs.
 
 bb-box refreshes each Android template monthly, in a box cloned from it, as
 the [Android template guide](../android/README.md#update) says.
+
+#### Rolling out a Linux VM template change on a live host
+
+Changing `build-linux.sh` changes the prepare digest bb-box records in every
+Proxmox QEMU Linux VM template (`linux`, `linux-desktop-cpu` and `android`),
+so bb-box marks those templates due automatically
+([085](../../docs/decisions/085-an-image-is-due-when-its-guest-folder-or-build-files-change.md)).
+The nightly `bb box images refresh` job is off unless someone turned it on.
+
+- **On LVM-thin storage (running boxes can stay):** each linked clone owns an
+  independent thin snapshot, so existing boxes keep running while the template
+  is replaced. Refresh in place from BB's host (`bb box images build
+  proxmox-qemu/9106`, and likewise for `9107` or `9108`, or let the nightly
+  refresh run if turned on), or rebuild from scratch as root on the Proxmox
+  host with `./build.sh linux 9106 --replace` (`linux-desktop`, `android`).
+
+- **On storage where linked clones depend on the base volume (directory
+  storage with qcow2 disks, ZFS or Ceph RBD):** keep the same VMID so existing
+  boxes and kept snapshots keep their kind. In-place refresh fails on
+  directory-backed qcow2 storage because the refresh build VM itself is a
+  linked clone of the original base. Instead:
+  1. Set the kind's `spares` to `0` and turn the Proxmox QEMU backend off (or
+     leave the kind out of its `kinds` list), so nothing new clones the
+     template. Existing boxes keep working.
+  2. Wait until active boxes made from the template are released. Do not
+     release one just for this: releasing deletes its disk. Kept snapshots
+     (held copies) are full clones and do not block the replace.
+  3. On the Proxmox host, confirm no linked clone still references the
+     template's base disk (this prints nothing when clear):
+
+     ```sh
+     grep -lE '(^|[:/])base-9106-disk-[0-9]+(\.[a-z0-9]+)?/' /etc/pve/nodes/*/qemu-server/*.conf 2>/dev/null || true
+     ```
+
+  4. Run `./build.sh linux 9106 --replace` (`linux-desktop`, `android`), then
+     put the settings back.
+
+After the template updates:
+
+- **Spares:** Linux VM kinds keep spares (no warm pool and no pre-built
+  project images); existing spares are replaced automatically once the
+  template's build tag changes.
+- **Stopped boxes:** a stopped Linux VM box is hibernated and resumes its old
+  kernel when started, until the guest restarts.
+- **Earlier snapshots and running boxes:** keep their existing disk and booted
+  kernel. To turn KVM asynchronous page faults off in a Linux VM box made
+  earlier, run this inside the box and restart it:
+
+  ```sh
+  sudo install -d -m 0755 /etc/default/grub.d
+  sudo tee /etc/default/grub.d/60-bb-box.cfg >/dev/null <<'EOF'
+  case " ${GRUB_CMDLINE_LINUX:-} " in
+    *" no-kvmapf "*) ;;
+    *) GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX:+$GRUB_CMDLINE_LINUX }no-kvmapf" ;;
+  esac
+  EOF
+  sudo update-grub && sudo reboot
+  ```
+
+  After it comes back, confirm with `grep -w no-kvmapf /proc/cmdline`.
+
+#### Turning KVM asynchronous page faults back on
+
+- **In one Linux VM box:** run `sudo rm -f /etc/default/grub.d/60-bb-box.cfg &&
+  sudo update-grub && sudo reboot`. After it comes back, confirm
+  `grep -w no-kvmapf /proc/cmdline` returns nothing and
+  `grep -w HYP /proc/interrupts` shows `HYP:` (with `sudo modprobe msr`,
+  `0x4b564d02` also has bit 0 set).
+- **For templates:** remove the `60-bb-box.cfg` drop-in block from
+  `linux/customize-vm.sh` (or replace it with
+  `rm -f /etc/default/grub.d/60-bb-box.cfg && update-grub` for an in-place
+  refresh), remove the `no-kvmapf` check on `clone_cmdline` from
+  `build-linux.sh` and its test in `test/proxmox-qemu.test.ts`, then roll out
+  using the LVM-thin or base-dependent route above.
 
 ## Remove
 

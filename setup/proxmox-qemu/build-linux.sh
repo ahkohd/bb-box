@@ -282,6 +282,11 @@ root_grew() { root_gib=$(root_size); [ "${root_gib:-0}" -gt "$disk" ]; }
 wait_for "a clone's root to grow over its disk" 120 2 root_grew || :
 log "a clone's root is ${root_gib:-?} GiB on a $((disk + 4)) GiB disk"
 [ "${root_gib:-0}" -gt "$disk" ] || { log "the clone's root did not grow over its disk"; checked=1; }
+clone_cmdline=$(ssh_box 'cat /proc/cmdline' </dev/null || true)
+case " $clone_cmdline " in
+  *" no-kvmapf "*) log "the clone's kernel command line disables KVM async page faults (no-kvmapf)" ;;
+  *) log "the clone's kernel command line is missing no-kvmapf: $clone_cmdline"; checked=1 ;;
+esac
 ssh_box "bash -lc $check" </dev/null | tee "$stage/check.txt" || checked=1
 ! grep -q '^[^ ].* FAIL ' "$stage/check.txt" || checked=1
 # KVM in the box, as the box user: where it works, the backend's linux-kvm
