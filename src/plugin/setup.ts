@@ -27,7 +27,7 @@ import { BoxFiles } from "./box-files.ts";
 import { ImageJobs, type ImageVersions } from "./images.ts";
 import { namedImage, projectImage, withImage } from "../core/project-images.ts";
 import { readableState } from "./monitor.ts";
-import { BoxError, Boxes, SPARES, failedStartOf, failedStartRefusal, forgetRefusal, isFailedStartUnknown, isUnansweredStart, ownedByThread, unansweredOf, unansweredRefusal, type BoxRecord, type ThreadAnswer, type ResizeAnswer } from "../core/boxes.ts";
+import { BoxError, Boxes, SPARES, failedStartOf, forgetRefusal, isFailedStartUnknown, isUnansweredStart, ownedByThread, unansweredOf, type BoxRecord, type ThreadAnswer, type ResizeAnswer } from "../core/boxes.ts";
 import { EVERYONE, reservedChecks, threadAudience, type Audience } from "../core/reserved.ts";
 import { kindsSetChecks, withKindsSet, type BackendKinds } from "../core/backend-kinds.ts";
 import { onlyWhenNamedChecks, withOnlyWhenNamed, type NamedOnlyBackend } from "../core/only-when-named.ts";
@@ -975,6 +975,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       if (isUnansweredStart(box) || isFailedStartUnknown(box)) return boxes.settleAnswering(box.id, signal);
       await boxes.refreshEnvFile(box, signal).catch((error) => logError("update the env file", error));
     },
+    persist: (boxId, silence) => boxes.recordSilence(boxId, silence),
     log: (message) => bb.log.info(`Reach check: ${message}`),
     ...(options.now ? { now: options.now } : {}),
   });
@@ -984,8 +985,22 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     const known = reach.reach(box);
     if (!backendInSettings(box)) return { is: "not-in-settings", backend: box.backendLabel, lastAnswered: known.lastAnswered };
     const silence = boxes.backendSilence(box.backend);
-    if (silence) return { is: "backend-silent", backend: box.backendLabel, since: silence.since, error: silence.error, lastAnswered: known.lastAnswered };
     const unanswered = unansweredOf(box);
+    if (silence) {
+      const boxSilent = unanswered
+        ? { since: unanswered.since, error: unanswered.error, lastAnswered: known.lastAnswered }
+        : box.state === "ready" && known.is === "not-answering" && known.confirmed === true
+          ? { since: known.since, error: known.error, lastAnswered: known.lastAnswered }
+          : null;
+      return {
+        is: "backend-silent",
+        backend: box.backendLabel,
+        since: silence.since,
+        error: silence.error,
+        lastAnswered: known.lastAnswered,
+        ...(boxSilent ? { boxSilent } : {}),
+      };
+    }
     if (unanswered) {
       return known.is === "not-answering"
         ? { ...known, confirmed: true }
@@ -2224,15 +2239,8 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     },
     async startThread({ threadId, box: ref, prompt, title, signal }) {
       let box = await boxes.get(threadId, ref);
-      const unanswered = unansweredOf(box);
-      if (unanswered) {
-        const turnsOff = boxes.stopTurnsOff(box);
-        throw new BoxError("not_ready", unansweredRefusal(box, unanswered, false, turnsOff), unansweredRefusal(box, unanswered, true, turnsOff));
-      }
-      const failedStart = failedStartOf(box);
-      if (failedStart) {
-        throw new BoxError("not_ready", failedStartRefusal(box, failedStart, false), failedStartRefusal(box, failedStart, true));
-      }
+      const blocked = boxes.refuseNotRunningStart(box);
+      if (blocked) throw blocked;
       if (box.state !== "ready") throw new BoxError("not_ready", `Box ${box.name} is ${box.state}. Start a thread on it once it is ready.`);
       const projectOnKeptBox = boxes.keptForProjects(box.backend) ? await projectServedOnKeptBox(box, threadId) : null;
       box = await boxes.enrolled(box, signal);

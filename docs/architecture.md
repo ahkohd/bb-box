@@ -368,7 +368,15 @@ answer, bb-box turns the guest off via `powerOff` (keeping its disk and
 clearing any saved state or fork safety mark) so its next start boots fresh;
 cancelling during the probe stops nothing. A ready box that stops answering
 keeps the ordinary stop. Nothing stops, restarts or releases a silent box by
-itself. A command result that the transport itself ends at bb-box's local
+itself. A `ready` box's silence (`since`, `error`, `lastAnswered`,
+`confirmed`) is persisted on its record in sync with `ReachCheck`, survives
+a bb-box restart (checked again soon after restart, keeping unconfirmed
+silences unconfirmed), and clears on answer, stop or release; a newly
+discovered silence always schedules its confirming check 1 minute later
+(whether from a failed command or `checkNow`), then 5 minutes and 15 minutes.
+When a backend itself does not answer, `box_list` and `box_status` keep any
+box's known silence and state that the backend does not answer and since
+when. A command result that the transport itself ends at bb-box's local
 time limit (`timedOut: true`) does not count as answering and triggers an
 immediate reach check, whereas an in-box timeout (exit 124 or 137) is a real
 answer and still counts.

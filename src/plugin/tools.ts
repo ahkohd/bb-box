@@ -10,7 +10,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { z } from "zod";
-import { ONLY_THE_USER_RELEASES, ONLY_THE_USER_RELEASES_USERS_MACHINE, BoxError, ChangedHands, OPERATOR, SPARES, describeErrorForAgent, errorForAgent, failedStartErrorForAgent, isAcquiring, isFailedStartUnknown, isUnansweredStart, stopOutcomeWords, unansweredErrorForAgent, usersMachineRefusal, usersMachineWarning, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
+import { ONLY_THE_USER_RELEASES, ONLY_THE_USER_RELEASES_USERS_MACHINE, BoxError, ChangedHands, OPERATOR, SPARES, describeErrorForAgent, errorForAgent, failedStartErrorForAgent, isAcquiring, isFailedStartUnknown, isUnansweredStart, silenceErrorForAgent, stopOutcomeWords, unansweredErrorForAgent, usersMachineRefusal, usersMachineWarning, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
 import { kindsSetForAgent } from "../core/backend-kinds.ts";
 import { namedOnlyKindLine } from "../core/only-when-named.ts";
 import { boxFileSum, readStream, settlePart, writePart, type FileSum } from "../core/copy.ts";
@@ -140,6 +140,7 @@ export function seenByAgent(box: BoxRecord): BoxRecord {
     error: errorForAgent(box),
     unanswered: box.unanswered ? { ...box.unanswered, error: unansweredErrorForAgent(box.unanswered), agentError: null } : box.unanswered,
     startFailed: box.startFailed ? { ...box.startFailed, error: failedStartErrorForAgent(box.startFailed), agentError: null } : box.startFailed,
+    silence: box.silence ? { ...box.silence, error: silenceErrorForAgent(box.silence), agentError: null } : box.silence,
     waitingOn,
     resize: box.resize?.error ? { ...box.resize, error: factsOnly(box.resize.error, "") || null } : box.resize,
     guest: box.guest?.facts ? { ...box.guest, facts: box.guest.facts.map((fact) => ({ ...fact, value: factsOnly(fact.value, "") })).filter((fact) => fact.value) } : box.guest,
@@ -147,8 +148,28 @@ export function seenByAgent(box: BoxRecord): BoxRecord {
 }
 
 function reachSeenByAgent(reach: ReachView | null | undefined): ReachView | null | undefined {
-  if (!reach || reach.is !== "not-answering") return reach;
-  return { ...reach, error: factsOnly(reach.error, "It did not answer.") };
+  if (!reach) return reach;
+  if (reach.is === "not-answering") return { ...reach, error: factsOnly(reach.error, "It did not answer.") };
+  if (reach.is === "backend-silent") {
+    return {
+      ...reach,
+      backend: factsOnly(reach.backend, "").replace(/\.+$/, "").trim() || reach.backend,
+      error: factsOnly(reach.error, "Its backend did not answer."),
+      ...(reach.boxSilent ? { boxSilent: { ...reach.boxSilent, error: factsOnly(reach.boxSilent.error, "It did not answer.") } } : {}),
+    };
+  }
+  return reach;
+}
+
+function readySilentHints(box: BoxRecord, app: BbBox, reach: ReachView | null | undefined): string[] {
+  const backend = app.backends.get(box.backend);
+  if (reach?.is === "backend-silent") {
+    return [`box_status with box "${box.name}" checks its provider.`];
+  }
+  return [
+    ...(app.boxes.canStopStart(box) ? [`box_stop with box "${box.name}" stops it.`] : []),
+    ...releaseOr(box, `box_release deletes it and its disk.`, backend),
+  ];
 }
 
 function unansweredHints(box: BoxRecord, app: BbBox): string[] {
@@ -165,7 +186,7 @@ function unansweredHints(box: BoxRecord, app: BbBox): string[] {
 function failedStartHints(box: BoxRecord, app: BbBox): string[] {
   const backend = app.backends.get(box.backend);
   return [
-    `box_status with box "${box.name}" checks its provider again.`,
+    `box_status with box "${box.name}" checks its provider.`,
     ...(app.boxes.canStopStart(box) ? [`box_start with box "${box.name}" starts it, and box_stop with box "${box.name}" stops it.`] : []),
     ...releaseOr(box, `box_release deletes it and its disk.`, backend),
   ];
@@ -883,8 +904,12 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const seen = app.snapshots.seen(caller, standing);
         const snapshotLine = snapshotStatusLine(box, app.snapshots.offerFor(app.backends.get(box.backend), box.kind), seen, app.snapshots.settings.perBox);
         const backend = app.backends.get(box.backend);
+        const reach = reachSeenByAgent(app.reachOf(box));
+        const readySilent =
+          box.state === "ready" &&
+          (reach?.is === "not-answering" || (reach?.is === "backend-silent" && !!reach.boxSilent) || box.silence?.confirmed === true);
         const hints: Record<string, string[]> = {
-          ready: using(box, backend),
+          ready: readySilent ? readySilentHints(box, app, reach) : using(box, backend),
           acquiring: [`box_status says when it is ready.`],
           starting: isUnansweredStart(box) ? unansweredHints(box, app) : isFailedStartUnknown(box) ? failedStartHints(box, app) : [`box_status says when it is ready.`],
           stopped: inSlot(box) ? [`${PRODUCT} starts its shared host again by itself, usually within a minute.`, ...releaseOr(box, `box_release deletes it and its disk.`, backend)] : [`box_start with box "${box.name}" starts it.`, ...(box.usersMachine ? [usersMachineWarning(box, backend)] : [])],
@@ -899,7 +924,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
           ? eventForAgent(event, box.agentError)
           : eventForAgent({ ...event, words: null, agentWords: null }));
         const recent = read && events.length ? `\n${historyText(box, events, RECENT_EVENTS, read.total)}` : "";
-        return `${boxDetail(seenByAgent(box), app.control(box), reachSeenByAgent(app.reachOf(box)), app.boxes.stopTurnsOff(box))}${unavailable ? `\n${unavailable}` : ""}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
+        return `${boxDetail(seenByAgent(box), app.control(box), reach, app.boxes.stopTurnsOff(box))}${unavailable ? `\n${unavailable}` : ""}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
       } catch (error) {
         return failure(error, "Checking the box");
       }

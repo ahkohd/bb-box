@@ -36,7 +36,7 @@
 
 import type { MachineExecutor, PluginMachineProviderDeclaration } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { BoxError, OPERATOR, describeError, machineName, unansweredOf, unansweredRefusal, type BoxRecord, type Boxes } from "../core/boxes.ts";
+import { BoxError, OPERATOR, describeError, machineName, type BoxRecord, type Boxes } from "../core/boxes.ts";
 import { ACCESS_CHECK_EXITS, accessCheck, accessSetup, accessSetupMs } from "../core/in-box.ts";
 import type { CommandTransport } from "../transports/types.ts";
 import { quote } from "../transports/process.ts";
@@ -1734,8 +1734,8 @@ export class Enrolment {
   async joinAgain(box: BoxRecord): Promise<JoinAgain> {
     if (box.role === "machine") throw new BoxError("unsupported", `Box ${box.name} is a thread's own machine, which BB adds itself, so ${PRODUCT} cannot add it to BB again.`);
     if (!box.capabilities.enrol) throw new BoxError("unsupported", `A ${box.kindLabel} box cannot become a BB machine.`);
-    const unanswered = unansweredOf(box);
-    if (unanswered) throw new BoxError("not_ready", unansweredRefusal(box, unanswered, false), unansweredRefusal(box, unanswered, true));
+    const blocked = this.#deps.boxes.refuseNotRunningStart(box);
+    if (blocked) throw blocked;
     if (box.state !== "ready") throw new BoxError("not_ready", `Box ${box.name} is ${box.state}, and only a ready box can join BB. ${PRODUCT} does not start a box to add it to BB: start it first.`);
     if (box.enrol.state === "enrolled") return { is: "joined", box };
     if (this.#joinNobodyFollows(box)) void this.#resumeJoin(box.id);

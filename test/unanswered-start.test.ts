@@ -11,7 +11,7 @@ import { BY_OUTSIDE, BY_PERSON } from "../src/core/box-log.ts";
 import { Boxes, SETTLE_BACK_AFTER_MS, isFailedStartUnknown, isUnansweredStart, type BoxRecord, type BoxesDeps, type ResizeRecord } from "../src/core/boxes.ts";
 import { factsOnly } from "../src/core/advice.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
-import { REACH_DELAYS_MS, ReachCheck } from "../src/core/reach.ts";
+import { REACH_DELAYS_MS, REACH_RESUME_MS, ReachCheck } from "../src/core/reach.ts";
 import { openBoxFiles } from "../src/plugin/attached-files.ts";
 import { BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
 import { boxDetail, boxLine, historyText } from "../src/plugin/views.ts";
@@ -110,6 +110,7 @@ function harness(extra: Partial<BoxesDeps> = {}) {
             if (isUnansweredStart(box) || isFailedStartUnknown(box)) return boxes.settleAnswering(box.id, signal);
           })(),
         ),
+      persist: (boxId, silence) => clock.track(boxes.recordSilence(boxId, silence)),
       changed: () => {},
       log: () => {},
       now: clock.now,
@@ -1329,4 +1330,102 @@ test("sweep runs observed-running probes concurrently and observeProbeMs bounds 
   assert.equal(firstAfter.state, "starting");
   assert.equal(isUnansweredStart(firstAfter), true);
   assert.equal(secondAfter.state, "ready");
+});
+
+test("a ready box's silence persists across a BB Box restart, checks soon after restart, keeps unconfirmed unconfirmed, and clears on answer, stop or release", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  const box = await readyBox(h);
+  const answeredAt = h.clock.now();
+
+  h.clock.set(answeredAt + 120_000);
+  h.backend.faults.silent = box.guest!.ref;
+  await assert.rejects(h.boxes.run(THREAD, box.id, "true"), /does not answer/);
+  await h.clock.settle();
+
+  const unconfirmed = (await h.boxes.find(box.id))!;
+  assert.equal(unconfirmed.silence?.confirmed, false);
+  assert.equal(unconfirmed.silence?.since, answeredAt + 120_000);
+  assert.equal(unconfirmed.silence?.lastAnswered, answeredAt);
+
+  h.restart();
+  h.backend.faults.silent = box.guest!.ref;
+  const afterRestartUnconfirmed = (await h.boxes.find(box.id))!;
+  const reachBeforeResume = h.reach.reach(afterRestartUnconfirmed);
+  assert.equal(reachBeforeResume.is, "not-answering");
+  assert.equal(reachBeforeResume.is === "not-answering" && reachBeforeResume.confirmed, false);
+  assert.doesNotMatch(boxLine(afterRestartUnconfirmed, reachBeforeResume), /does not answer/);
+
+  await h.boxes.resumeUnanswered();
+  await h.clock.advance(REACH_DELAYS_MS[0]);
+  await h.clock.settle();
+  const confirmed = (await h.boxes.find(box.id))!;
+  assert.equal(confirmed.silence?.confirmed, true);
+  assert.equal(confirmed.silence?.since, answeredAt + 120_000);
+  assert.equal(confirmed.silence?.lastAnswered, answeredAt);
+
+  h.clock.set(answeredAt + 35 * 60_000);
+  h.restart();
+  h.backend.faults.silent = box.guest!.ref;
+  const afterRestartConfirmed = (await h.boxes.find(box.id))!;
+  const immediateReach = h.reach.reach(afterRestartConfirmed);
+  assert.equal(immediateReach.is, "not-answering");
+  assert.equal(immediateReach.is === "not-answering" && immediateReach.confirmed, true);
+  assert.equal(immediateReach.is === "not-answering" ? immediateReach.since : null, answeredAt + 120_000);
+  assert.equal(immediateReach.lastAnswered, answeredAt);
+  assert.match(boxLine(afterRestartConfirmed, immediateReach), /does not answer since 2026-10-03 12:02:00 UTC, last answered 2026-10-03 12:00:00 UTC/);
+  assert.match(boxDetail(afterRestartConfirmed, undefined, immediateReach), /Reach: does not answer since 2026-10-03 12:02:00 UTC\. Last answered 2026-10-03 12:00:00 UTC\./);
+
+  h.backend.faults.silent = undefined;
+  await h.boxes.resumeUnanswered();
+  await h.clock.advance(REACH_RESUME_MS);
+  await h.clock.settle();
+  const clearedByAnswer = (await h.boxes.find(box.id))!;
+  assert.equal(clearedByAnswer.silence ?? null, null);
+  assert.equal(h.reach.reach(clearedByAnswer).is, "answers");
+
+  h.backend.faults.silent = box.guest!.ref;
+  await assert.rejects(h.boxes.run(THREAD, box.id, "true"), /does not answer/);
+  await h.clock.advance(REACH_DELAYS_MS[0]);
+  await h.clock.settle();
+  assert.equal((await h.boxes.find(box.id))?.silence?.confirmed, true);
+
+  await h.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  assert.equal((await h.boxes.find(box.id))?.silence ?? null, null);
+
+  h.backend.faults.silent = undefined;
+  await h.boxes.start(THREAD, box.id, undefined, BY_PERSON);
+  h.backend.faults.silent = box.guest!.ref;
+  await assert.rejects(h.boxes.run(THREAD, box.id, "true"), /does not answer/);
+  await h.clock.advance(REACH_DELAYS_MS[0]);
+  await h.clock.settle();
+  assert.equal((await h.boxes.find(box.id))?.silence?.confirmed, true);
+
+  await h.boxes.release(THREAD, box.id, "done", BY_PERSON);
+  assert.equal(await h.boxes.find(box.id), null);
+  assert.equal(h.reach.notAnswering(box.id), false);
+});
+
+test("a new silence discovered by checkNow schedules its confirming check after 1 minute, then 5 minutes, then 15 minutes", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  const box = await readyBox(h);
+  const startAt = h.clock.now();
+
+  h.backend.faults.silent = box.guest!.ref;
+  const first = await h.reach.checkNow(box);
+  assert.equal(first.is, "not-answering");
+  assert.equal(first.is === "not-answering" && first.confirmed, false);
+  assert.equal(first.is === "not-answering" ? first.nextCheckAt : null, startAt + REACH_DELAYS_MS[0]);
+
+  await h.clock.advance(REACH_DELAYS_MS[0]);
+  const second = h.reach.reach((await h.boxes.find(box.id))!);
+  assert.equal(second.is, "not-answering");
+  assert.equal(second.is === "not-answering" && second.confirmed, true);
+  assert.equal(second.is === "not-answering" ? second.nextCheckAt : null, startAt + REACH_DELAYS_MS[0] + REACH_DELAYS_MS[1]);
+
+  await h.clock.advance(REACH_DELAYS_MS[1]);
+  const third = h.reach.reach((await h.boxes.find(box.id))!);
+  assert.equal(third.is, "not-answering");
+  assert.equal(third.is === "not-answering" ? third.nextCheckAt : null, startAt + REACH_DELAYS_MS[0] + REACH_DELAYS_MS[1] + REACH_DELAYS_MS[2]);
 });

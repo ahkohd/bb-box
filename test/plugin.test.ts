@@ -11088,12 +11088,12 @@ test("an unanswered box after a failed start reports silence in tools, CLI text 
   assert.doesNotMatch(text(startFailed), /what is in its memory|turns it off/);
 
   const listTool = text(await tool("box_list", {}));
-  assert.match(listTool, /running, does not answer; since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC, last error: .*Port 22 never opened/);
+  assert.match(listTool, /running, does not answer; since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC, last answered \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC, last error: .*Port 22 never opened/);
   assert.doesNotMatch(listTool, /loses its memory|turns it off/);
 
   const statusTool = text(await tool("box_status", { box: box.name }));
   assert.match(statusTool, /State: running, does not answer/);
-  assert.match(statusTool, /Reach: does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\. Last error: .*Port 22 never opened/);
+  assert.match(statusTool, /Reach: does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\. Last answered \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\. Last error: .*Port 22 never opened/);
   assert.doesNotMatch(statusTool, /what is in its memory|turns it off/);
   assert.match(statusTool, /box_start with box/);
   assert.match(statusTool, /box_stop with box/);
@@ -11188,6 +11188,14 @@ test("on a keepsSession backend, tools and CLI state that stopping an unanswered
   const runRefused = await tool("box_run", { box: box.name, command: "true" });
   assert.equal(isError(runRefused), true);
   assert.match(text(runRefused), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
+
+  const snapshotRefused = await tool("box_snapshot", { box: box.name });
+  assert.equal(isError(snapshotRefused), true);
+  assert.match(text(snapshotRefused), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
+
+  const enrolRefused = await tool("box_enrol", { box: box.name });
+  assert.equal(isError(enrolRefused), true);
+  assert.match(text(enrolRefused), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
 
   const stoppedReply = text(await tool("box_stop", { box: box.name }));
   assert.match(stoppedReply, /It did not answer at the stop, so it was turned off and what was in its memory was lost; its disk stays and its next start boots it\./);
@@ -11356,4 +11364,54 @@ test("a failed start with provider power unreadable reports start failed and pow
   const settled = text(await tool("box_status", { box: box.name }));
   assert.match(settled, /State: stopped/);
   assert.doesNotMatch(settled, /power unknown/);
+});
+
+test("box_status omits box_run/box_copy hints on a confirmed silent ready box, and backend-silent preserves box silence while stating the backend does not answer (#1783)", async (t) => {
+  const { harness, app, tool, world, setupOptions } = await start();
+  let host = harness;
+  t.after(() => host.lifecycle.dispose());
+  await tool("box_acquire", { kind: "linux" });
+  const box = await app.boxes.enrolled(await only(app));
+
+  world.backend!.faults.silent = box.guest!.ref;
+  await app.checkNow(THREAD, box.id);
+
+  const statusSilent = text(await tool("box_status", { box: box.name }));
+  assert.match(statusSilent, /Reach: does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\. Last answered \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\./);
+  assert.doesNotMatch(statusSilent, /Next:.*box_run runs commands/);
+  assert.doesNotMatch(statusSilent, /Next:.*box_copy moves files/);
+  assert.match(statusSilent, /Next:.*box_stop with box/);
+
+  const reloaded = await host.lifecycle.reload(async (bb) => {
+    await setup(bb, setupOptions);
+  });
+  host = reloaded.harness;
+  world.current = reloaded.harness as never;
+  const reloadedTool = (name: string, params: Record<string, unknown>) => host.behavior.callAgentTool(name, params, { threadId: THREAD, projectId: PROJECT });
+  const afterReloadList = text(await reloadedTool("box_list", {}));
+  assert.match(afterReloadList, /does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC, last answered \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+
+  world.backend!.faults.held = new Error("API connection timed out.");
+  const reloadedStatusBefore = text(await reloadedTool("box_status", { box: box.name }));
+  assert.match(reloadedStatusBefore, /Reach: does not answer since/);
+
+  const { harness: h2, app: app2, tool: tool2, world: world2 } = await start();
+  t.after(() => h2.lifecycle.dispose());
+  await tool2("box_acquire", { kind: "linux" });
+  const box2 = await app2.boxes.enrolled(await only(app2));
+  world2.backend!.faults.silent = box2.guest!.ref;
+  await app2.checkNow(THREAD, box2.id);
+
+  world2.backend!.faults.held = new Error("Proxmox API timed out.");
+  await app2.boxes.sweep();
+  assert.ok(app2.boxes.backendSilence(box2.backend));
+
+  const listWhileBackendDown = text(await tool2("box_list", {}));
+  assert.match(listWhileBackendDown, /does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+  assert.match(listWhileBackendDown, /Fake host does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC, last error: .*Proxmox API timed out/);
+
+  const statusWhileBackendDown = text(await tool2("box_status", { box: box2.name }));
+  assert.match(statusWhileBackendDown, /Reach: does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+  assert.match(statusWhileBackendDown, /Backend: Fake host does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\. Last error: .*Proxmox API timed out/);
+  assert.doesNotMatch(statusWhileBackendDown, /Next:.*box_run runs commands/);
 });

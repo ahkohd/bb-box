@@ -34,7 +34,7 @@ import {
   agentMessageOf,
   startedGuest,
 } from "../backends/types.ts";
-import { BoxError, DISK_READINGS_CLEARED, ReleaseWaits, changedHands, failedStartOf, failedStartRefusal, isFailedStartUnknown, isUnansweredStart, type BoxRecord, type ForkAdmission, type ForkRequest, OPERATOR, forkNameProblem, identity, newBoxId, restoringWords, type RestoringMark, unansweredOf, unansweredRefusal } from "./boxes.ts";
+import { BoxError, DISK_READINGS_CLEARED, ReleaseWaits, changedHands, isFailedStartUnknown, isUnansweredStart, type BoxRecord, type ForkAdmission, type ForkRequest, OPERATOR, forkNameProblem, identity, newBoxId, restoringWords, type RestoringMark } from "./boxes.ts";
 import { describeSize } from "./sizes.ts";
 import { USERSPACE_READ, judgeReading, userspaceOfReading } from "./gpu-userspace.ts";
 import { WHOLE_CARDS_OFF_FOR_FORK, gpuStayWords, isGpuPart, snapshotGpuOf, userspaceRestoreWords, withGpu, withRecordedGpu, type SnapshotGpu } from "./gpu.ts";
@@ -119,6 +119,7 @@ export interface SnapshotBoxes {
   keptFromThread?(owner: Pick<BoxRecord, "threadId" | "backend" | "backendLabel">, cannot: string): Promise<BoxError | null>;
   wholeCards?(): Promise<boolean>;
   readUserspace?(box: BoxRecord, signal?: AbortSignal, started?: boolean): Promise<BoxRecord>;
+  refuseNotRunningStart(box: BoxRecord): BoxError | null;
 }
 
 export interface ThreadOnTheBox {
@@ -1096,14 +1097,8 @@ export class Snapshots {
     stillStanding(box, standing);
     const restoring = this.#restoreHolding(box);
     if (restoring) throw restoring;
-    const unanswered = unansweredOf(box);
-    if (unanswered) {
-      throw new BoxError("not_ready", unansweredRefusal(box, unanswered, false), unansweredRefusal(box, unanswered, true));
-    }
-    const failedStart = failedStartOf(box);
-    if (failedStart) {
-      throw new BoxError("not_ready", failedStartRefusal(box, failedStart, false), failedStartRefusal(box, failedStart, true));
-    }
+    const blocked = this.#deps.boxes.refuseNotRunningStart(box);
+    if (blocked) throw blocked;
     if ((box.state !== "ready" && box.state !== "stopped") || !box.guest) {
       throw new BoxError("not_ready", `Box ${box.name} is ${box.state}. ${PRODUCT} takes a snapshot of a box that is running or stopped.`);
     }
@@ -2648,14 +2643,8 @@ export class Snapshots {
     if (!target) throw new BoxError("not_found", `${PRODUCT} has no snapshot ${targetId}: it was deleted.`);
     const restoring = this.#restoreHolding(box);
     if (restoring) throw restoring;
-    const unanswered = unansweredOf(box);
-    if (unanswered) {
-      throw new BoxError("not_ready", unansweredRefusal(box, unanswered, false), unansweredRefusal(box, unanswered, true));
-    }
-    const failedStart = failedStartOf(box);
-    if (failedStart) {
-      throw new BoxError("not_ready", failedStartRefusal(box, failedStart, false), failedStartRefusal(box, failedStart, true));
-    }
+    const blocked = this.#deps.boxes.refuseNotRunningStart(box);
+    if (blocked) throw blocked;
     if ((box.state !== "ready" && box.state !== "stopped") || !box.guest) throw new BoxError("not_ready", `Box ${box.name} is ${box.state}. ${PRODUCT} restores a box that is running or stopped.`);
     const backend = this.#deps.backends.get(box.backend);
     if (!backend) throw new BoxError("backend_off", `The ${box.backendLabel} backend that holds box ${box.name} is not in ${PRODUCT}'s settings, so it restores nothing there.`);
@@ -2795,14 +2784,8 @@ export class Snapshots {
     if (!forksOn(box.capabilities.os)) throw new BoxError("unsupported", `${FORKS_ONLY}. Box ${box.name} runs ${box.capabilities.os}.`);
     const holding = this.#restoreHolding(box);
     if (holding) throw holding;
-    const unanswered = unansweredOf(box);
-    if (unanswered) {
-      throw new BoxError("not_ready", unansweredRefusal(box, unanswered, false), unansweredRefusal(box, unanswered, true));
-    }
-    const failedStart = failedStartOf(box);
-    if (failedStart) {
-      throw new BoxError("not_ready", failedStartRefusal(box, failedStart, false), failedStartRefusal(box, failedStart, true));
-    }
+    const blocked = this.#deps.boxes.refuseNotRunningStart(box);
+    if (blocked) throw blocked;
     if (box.state !== "ready" || !box.guest) throw new BoxError("not_ready", `Box ${box.name} is ${box.state}. ${PRODUCT} forks a box as it is now only while it runs, so it can read its identity reset; start it first.`);
     const backend = this.#deps.backends.get(box.backend);
     if (!backend) throw new BoxError("backend_off", `The ${box.backendLabel} backend that holds box ${box.name} is not in ${PRODUCT}'s settings, so it forks nothing.`);

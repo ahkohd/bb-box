@@ -457,7 +457,7 @@ test("a box that still does not answer once it has rejoined BB is said not to an
   assert.equal(shown.is, "not-answering");
   if (shown.is === "not-answering") {
     assert.equal(shown.error, "It did not answer a command.");
-    assert.equal(shown.nextCheckAt, clock.now() + REACH_DELAYS_MS[1]);
+    assert.equal(shown.nextCheckAt, clock.now() + REACH_DELAYS_MS[0]);
   }
   reach.dispose();
 });

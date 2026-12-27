@@ -277,6 +277,7 @@ export interface BoxRecord {
   readonly state: BoxState;
   readonly unanswered?: UnansweredGuest | null;
   readonly startFailed?: FailedStartUnknown | null;
+  readonly silence?: ReadySilence | null;
   /** Why the box failed, or what went wrong with its last change. */
   readonly error: string | null;
   readonly errorCode?: BoxErrorCode | null;
@@ -592,6 +593,22 @@ export interface FailedStartUnknown {
   readonly agentError?: string | null;
 }
 
+export interface ReadySilence {
+  readonly since: number;
+  readonly error: string;
+  readonly agentError?: string | null;
+  readonly lastAnswered: number | null;
+  readonly confirmed: boolean;
+}
+
+export function silenceOf(box: Pick<BoxRecord, "state" | "guest" | "silence">): ReadySilence | null {
+  return box.state === "ready" && box.guest && box.silence ? box.silence : null;
+}
+
+export function silenceErrorForAgent(silence: ReadySilence): string {
+  return silence.agentError ?? factsOnly(silence.error, "It did not answer.");
+}
+
 export function unansweredOf(box: Pick<BoxRecord, "state" | "guest" | "unanswered">): UnansweredGuest | null {
   return box.state === "starting" && box.guest && box.unanswered ? box.unanswered : null;
 }
@@ -887,12 +904,13 @@ export interface BoxesDeps {
 }
 
 export interface BoxReach {
-  failed(box: BoxRecord, error: string, options?: { readonly since?: number; readonly confirmed?: boolean }): void;
+  failed(box: BoxRecord, error: string, options?: { readonly since?: number; readonly confirmed?: boolean; readonly agentError?: string | null }): void;
   answered(box: BoxRecord): void;
   notAnswering(boxId: string): boolean;
   forget(boxId: string): void;
   settled?(box: BoxRecord): void;
   checkNow?(box: BoxRecord): Promise<unknown>;
+  resume?(box: BoxRecord, silence: ReadySilence): void;
 }
 
 function transportTimedOut(result: unknown): boolean {
@@ -1824,6 +1842,7 @@ export class Boxes {
     let box = written.stopForkSafety && (written.state !== "stopped" || written.restoring) ? { ...written, stopForkSafety: null } : written;
     if (box.unanswered && (box.state !== "starting" || !box.guest)) box = { ...box, unanswered: null };
     if (box.startFailed && (box.state !== "starting" || !box.guest || box.unanswered)) box = { ...box, startFailed: null };
+    if (box.silence && (box.state !== "ready" || !box.guest)) box = { ...box, silence: null };
     await this.#deps.kv.set(recordKey(box.threadId, box.id), box);
     if (box.state !== "ready" && !isUnansweredStart(box) && !isFailedStartUnknown(box)) this.#deps.reach?.settled?.(box);
     this.#deps.recorded?.(box, false);
@@ -4208,6 +4227,7 @@ export class Boxes {
           : { ...placed(current, guest), state: "ready", readyAt: now, error: null, timings: { ...timings, total: now - current.createdAt }, waitingOn: null, agentWaitingOn: null },
     );
     if (next?.state === "ready") {
+      this.#deps.reach?.answered(next);
       this.#event(next, "ready", UNKNOWN_ACTOR, { at: now });
       void this.#recordReady(next).catch((error) => this.#deps.logError("ready history", error));
     }
@@ -6176,19 +6196,25 @@ export class Boxes {
     });
   }
 
+  refuseNotRunningStart(box: BoxRecord): BoxError | null {
+    const unanswered = unansweredOf(box);
+    if (unanswered) {
+      const turnsOff = this.stopTurnsOff(box);
+      return new BoxError("not_ready", unansweredRefusal(box, unanswered, false, turnsOff), unansweredRefusal(box, unanswered, true, turnsOff));
+    }
+    const failedStart = failedStartOf(box);
+    if (failedStart) {
+      return new BoxError("not_ready", failedStartRefusal(box, failedStart, false), failedStartRefusal(box, failedStart, true));
+    }
+    return null;
+  }
+
   /** Throws the reason a box is not in `state`, in words for the user. */
   #require(box: BoxRecord, state: BoxState): void {
     if (box.restoring && box.state !== "releasing") throw new BoxError("not_ready", restoringWords(box, box.restoring));
     if (box.state === state && box.guest) return;
-    const unanswered = unansweredOf(box);
-    if (unanswered) {
-      const turnsOff = this.stopTurnsOff(box);
-      throw new BoxError("not_ready", unansweredRefusal(box, unanswered, false, turnsOff), unansweredRefusal(box, unanswered, true, turnsOff));
-    }
-    const failedStart = failedStartOf(box);
-    if (failedStart) {
-      throw new BoxError("not_ready", failedStartRefusal(box, failedStart, false), failedStartRefusal(box, failedStart, true));
-    }
+    const blocked = this.refuseNotRunningStart(box);
+    if (blocked) throw blocked;
     const goneReason = box.state === "gone" ? this.#recordedGoneReason(box) : null;
     const reasons = (deadBoxEnds: string): Record<BoxState, string> => ({
       acquiring: `Box ${box.name} is still being acquired. Check its status in a few seconds.`,
@@ -6300,6 +6326,8 @@ export class Boxes {
       if (power === "running") {
         if (isUnansweredStart(current)) {
           if (idle) resumeReach = current;
+        } else if (silenceOf(current)) {
+          if (idle) resumeReach = current;
         } else if (isFailedStartUnknown(current)) {
           if (idle || moving) {
             runningCheck = {
@@ -6330,8 +6358,13 @@ export class Boxes {
           : {};
       return { ...change, ...detailsPatch };
     });
-    if (resumeReach && isUnansweredStart(resumeReach) && !this.#deps.reach?.notAnswering(resumeReach.id)) {
-      this.#deps.reach?.failed(resumeReach, resumeReach.unanswered.error, { since: resumeReach.unanswered.since, confirmed: true });
+    if (resumeReach && !this.#deps.reach?.notAnswering(resumeReach.id)) {
+      if (isUnansweredStart(resumeReach)) {
+        this.#deps.reach?.failed(resumeReach, resumeReach.unanswered.error, { since: resumeReach.unanswered.since, confirmed: true });
+      } else {
+        const silence = silenceOf(resumeReach);
+        if (silence) this.#deps.reach?.resume?.(resumeReach, silence);
+      }
     }
     if (runningCheck && updated) {
       const check = runningCheck as RunningCheck;
@@ -6445,6 +6478,27 @@ export class Boxes {
     return settled;
   }
 
+  async recordSilence(boxId: string, silence: ReadySilence | null): Promise<void> {
+    const found = await this.find(boxId);
+    if (!found) return;
+    await this.update(found, (current) => {
+      if (silence === null) return current.silence ? { silence: null } : {};
+      if (current.state !== "ready" || !current.guest) return {};
+      const existing = current.silence;
+      if (
+        existing &&
+        existing.since === silence.since &&
+        existing.error === silence.error &&
+        (existing.agentError ?? null) === (silence.agentError ?? null) &&
+        existing.lastAnswered === silence.lastAnswered &&
+        existing.confirmed === silence.confirmed
+      ) {
+        return {};
+      }
+      return { silence };
+    }).catch(() => null);
+  }
+
   async resumeUnanswered(): Promise<void> {
     for (const box of await this.all()) {
       if (this.#work.has(box.id)) continue;
@@ -6455,6 +6509,11 @@ export class Boxes {
       } else if (isFailedStartUnknown(box)) {
         if (!this.#deps.reach?.notAnswering(box.id)) {
           this.#deps.reach?.failed(box, box.startFailed.error, { since: box.startFailed.since, confirmed: true });
+        }
+      } else {
+        const silence = silenceOf(box);
+        if (silence && !this.#deps.reach?.notAnswering(box.id)) {
+          this.#deps.reach?.resume?.(box, silence);
         }
       }
     }
@@ -6646,7 +6705,7 @@ export class Boxes {
       if (reach?.notAnswering(box.id)) throw new BoxError("unreachable", `Box ${box.name} does not answer. ${error.message}`);
       const current = await this.#observe(box, { signal }).catch(() => null);
       if (current && current.state !== "ready") this.#require(current, "ready");
-      reach?.failed(current ?? box, error.message);
+      reach?.failed(current ?? box, error.message, { agentError: describeErrorForAgent(error, "Reaching the box") });
       throw new BoxError("unreachable", `Box ${box.name} is running but does not answer. ${error.message}`);
     }
     if (transportTimedOut(result)) {
