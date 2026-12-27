@@ -171,8 +171,8 @@ On the Boxes page, the line under a box's name says how the box is now: its stat
 | Ready · You have control · up 2 h | you hold its desktop's keyboard and mouse |
 | Ready · Stop failed · up 2 h | the last stop did not work |
 | Last seen ready · Its backend is not in settings · 2 d ago | BB Box cannot check the box: see [when something goes wrong](#when-something-goes-wrong) |
-| Last seen ready · pve-3 does not answer · 12 min ago | the box's host does not answer |
-| Not answering · Start failed · pve-3 does not answer · since 12:00 | the box's start failed while its guest kept running without answering |
+| Last seen ready · calm-otter does not answer · 12 min ago | the box does not answer |
+| Not answering · Start failed · calm-otter does not answer · since 12:00 | the box's start failed while its guest kept running without answering |
 | Start failed · power unknown · since 12:00 | the box's start failed and its provider could not say whether its guest runs |
 | Ready · Joining BB, try 3 of 5 · up 3 min | a try to join BB failed, and BB Box tries again |
 | Ready · Could not join BB · up 12 s | the box works, but it is not a BB machine |

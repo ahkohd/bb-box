@@ -11881,7 +11881,7 @@ test("a row's second line says how the box is now: the state, what needs attenti
   expect(rowWords(stopLine)).toBe("Ready · Stop failed · up 2 h · 2 cores · 4 GiB memory");
   expect(rowReasons(stopLine)[0]).toMatch(/^Stop failed: Timed out waiting for the container to stop\. It is still running \(checked .+\)\.$/);
   expect(words(box({ reach: { is: "not-in-settings", backend: "Proxmox LXC on pve-old", lastAnswered: now - 2 * 24 * 60 * MIN } }))).toBe("Last seen ready · Its backend is not in settings · 2 d ago");
-  expect(words(box({ reach: { is: "not-answering", since: now - 12 * MIN, lastAnswered: now - 12 * MIN, nextCheckAt: now + 4 * MIN, checking: false, attempts: 2, error: "It did not answer a command.", host: "pve-3" } }))).toBe("Last seen ready · pve-3 does not answer · 12 min ago");
+  expect(words(box({ reach: { is: "not-answering", since: now - 12 * MIN, lastAnswered: now - 12 * MIN, nextCheckAt: now + 4 * MIN, checking: false, attempts: 2, error: "It did not answer a command.", host: "pve-3" } }))).toBe("Last seen ready · calm-otter does not answer · 12 min ago");
   const unjoined = rowLine(box({ readyAt: now - 12_000, enrol: { state: "failed", hostId: null, error: "BB's server is not reachable from Proxmox LXC: turn the tailnet on" } }), { now });
   expect(rowWords(unjoined)).toBe("Ready · Could not join BB · up 12 s · 2 cores · 4 GiB memory");
   expect(rowReasons(unjoined)).toEqual(["Could not join BB: BB's server is not reachable from Proxmox LXC: turn the tailnet on. See Machine access in BB's settings, under Machines."]);
@@ -11907,7 +11907,7 @@ test("a row's second line says how the box is now: the state, what needs attenti
   expect(rowWords(failedThenGone), "a failed stop, then its backend left settings: both, the failure first (review)").toBe("Last seen ready · Stop failed · Its backend is not in settings · 2 d ago");
   expect(rowReasons(failedThenGone).map((reason) => reason.split(":")[0])).toEqual(["Stop failed", "Its backend is not in settings"]);
   const failedThenSilent = rowLine(box({ readyAt: now - 2 * 60 * MIN, log: failedStop.log, reach: { is: "not-answering", since: now - 12 * MIN, lastAnswered: now - 12 * MIN, nextCheckAt: now + 4 * MIN, checking: false, attempts: 2, error: "It did not answer a command.", host: "pve-3" } }), { now });
-  expect(rowWords(failedThenSilent)).toBe("Last seen ready · Stop failed · pve-3 does not answer · 12 min ago");
+  expect(rowWords(failedThenSilent)).toBe("Last seen ready · Stop failed · calm-otter does not answer · 12 min ago");
 });
 
 test("a busy flag shows only until its point is 2 minutes old by the server's clock, however the client's clock and refreshes go (review)", () => {
@@ -14055,4 +14055,16 @@ test("the thread panel shows since-time and last error for both unanswered-start
   await pageView.findByRole("heading", { level: 1, name: /quiet-spruce/ });
   expect(pageView.getByRole("region", { name: /Resize failed/ })).toBeTruthy();
   expect(pageView.queryByRole("button", { name: "Resize…" })).toBeNull();
+  expect(pageView.getByText("quiet-spruce is running but does not answer, so BB Box is not reading it.")).toBeTruthy();
+  expect(pageView.queryByText(/quiet-spruce is not running/)).toBeNull();
+  expect(pageView.getByText("quiet-spruce does not answer, so BB Box cannot list its processes.")).toBeTruthy();
+  expect(rowWords(rowLine(unansweredResize, { now }))).toContain("quiet-spruce does not answer");
+  expect(rowWords(rowLine(unansweredResize, { now }))).not.toContain("pve1 does not answer");
+  cleanup();
+
+  const { handlers: unknownPageHandlers } = server([failedUnknown]);
+  const unknownPageView = renderSlot(app.navPanels[0]!, { subPath: "box/box_failed_unknown" }, { rpc: unknownPageHandlers, pluginId: "bb-box" });
+  await unknownPageView.findByRole("heading", { level: 1, name: /misty-alder/ });
+  expect(unknownPageView.getByText("misty-alder's start failed and BB Box does not know whether its guest runs, so BB Box is not reading it.")).toBeTruthy();
+  expect(unknownPageView.queryByText(/misty-alder is not running/)).toBeNull();
 });

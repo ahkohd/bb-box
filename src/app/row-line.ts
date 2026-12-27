@@ -73,7 +73,7 @@ function reachItem(box: BoxView, now: number): { readonly item: RowItem; readonl
   const silent = notAnswering(box);
   if (silent) {
     const notice = reachNotice(box, now);
-    return { item: { text: `${silent.host ?? box.name} does not answer`, tone: "warn", reason: notice ? sentences(notice.words, notice.next) : undefined }, lastAnswered: silent.lastAnswered };
+    return { item: { text: `${box.name} does not answer`, tone: "warn", reason: notice ? sentences(notice.words, notice.next) : undefined }, lastAnswered: silent.lastAnswered };
   }
   return null;
 }
