@@ -172,25 +172,27 @@ export class ReachCheck {
     if (!known) {
       const error = await this.#try(box);
       if (this.#disposed) return this.reach(box);
+      const latest = await this.#deps.find(box.id).catch(() => null);
+      if (!latest || !trackableState(latest) || !this.#deps.checkable(latest)) return this.reach(box);
       if (error === null) {
-        this.#lastAnswered.set(box.id, this.#now());
-        if (isUnansweredStart(box) && this.#deps.recovered) {
+        this.#lastAnswered.set(latest.id, this.#now());
+        if (isUnansweredStart(latest) && this.#deps.recovered) {
           let settled: boolean | void = true;
           try {
-            settled = await this.#deps.recovered(box, AbortSignal.timeout(REACH_ATTEMPT_MS));
+            settled = await this.#deps.recovered(latest, AbortSignal.timeout(REACH_ATTEMPT_MS));
           } catch {
             settled = false;
           }
-          if (settled === false && !this.#disposed && !this.#unanswered.has(box.id)) {
-            const unanswered = unansweredOf(box);
-            this.#track(box, unanswered?.error ?? "It did not answer a command.", 1, unanswered?.since, true);
+          if (settled === false && !this.#disposed && !this.#unanswered.has(latest.id)) {
+            const unanswered = unansweredOf(latest);
+            this.#track(latest, unanswered?.error ?? "It did not answer a command.", 1, unanswered?.since, true);
           }
         }
-      } else if (!this.#unanswered.has(box.id) && !this.#waitedForRejoin(box, error)) {
-        const unanswered = unansweredOf(box);
-        this.#track(box, error, 1, unanswered?.since, unanswered !== null);
+      } else if (!this.#unanswered.has(latest.id) && !this.#waitedForRejoin(latest, error)) {
+        const unanswered = unansweredOf(latest);
+        this.#track(latest, error, 1, unanswered?.since, unanswered !== null);
       }
-      return this.reach(box);
+      return this.reach(latest);
     }
     await this.#attempt(box.id, known);
     return this.reach(box);

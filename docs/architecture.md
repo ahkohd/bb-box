@@ -355,7 +355,11 @@ the ordinary stop runs so its session is kept; if it does not answer, bb-box
 turns the guest off via `powerOff` (keeping its disk and clearing any saved
 state or fork safety mark) so its next start boots fresh; cancelling during
 the probe stops nothing. A ready box that stops answering keeps the ordinary
-stop. Nothing stops, restarts or releases a silent box by itself.
+stop. Nothing stops, restarts or releases a silent box by itself. A command
+result that the transport itself ends at bb-box's local time limit
+(`timedOut: true`) does not count as answering and triggers an immediate
+reach check, whereas an in-box timeout (exit 124 or 137) is a real answer
+and still counts.
 
 A ready or stopped box can change hands, to another thread or to your
 machines ([111](decisions/111-a-box-can-change-hands-between-threads-and-your-machines.md)).

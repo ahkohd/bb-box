@@ -879,3 +879,89 @@ test("on Proxmox QEMU, a hanging stop probe ends at its limit and turns the gues
   assert.equal(h.proxmox.guests.get(vmid)!.config.lock, undefined);
   assert.equal(h.proxmox.guests.get(vmid)!.config.vmstate, undefined);
 });
+
+test("a transport local timeout does not count as answering and triggers an immediate check, while an in-box timeout still counts as answering", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  const box = await readyBox(h);
+
+  const t0 = BASE_TIME;
+  h.clock.set(t0);
+  await h.boxes.run(THREAD, box.id, "true");
+  assert.equal(h.reach.reach(box).lastAnswered, t0);
+
+  let mode: "local-timeout" | "in-box-timeout" = "local-timeout";
+  let probeAnswers = false;
+  let probeCalls = 0;
+  const origTransports = h.backend.transports.bind(h.backend);
+  writable(h.backend).transports = async (guest, kind) => {
+    const found = await origTransports(guest, kind);
+    if (!found.command) return found;
+    return {
+      ...found,
+      command: {
+        ...found.command,
+        run: async () =>
+          mode === "local-timeout"
+            ? { exitCode: null, stdout: "", stderr: "", timedOut: true, truncated: false, durationMs: 30_000 }
+            : { exitCode: 124, stdout: "", stderr: "", timedOut: false, truncated: false, durationMs: 5_000 },
+        probe: async () => {
+          probeCalls++;
+          return probeAnswers;
+        },
+      },
+    };
+  };
+
+  const t1 = t0 + 30_000;
+  h.clock.set(t1);
+  mode = "local-timeout";
+  probeAnswers = false;
+  probeCalls = 0;
+  const deadRun = await h.boxes.run(THREAD, box.id, "panic", { timeoutMs: 25_000 });
+  assert.equal(deadRun.result.timedOut, true);
+  await h.clock.settle();
+  assert.equal(probeCalls, 1);
+  const afterDead = h.reach.reach(box);
+  assert.equal(afterDead.is, "not-answering");
+  assert.equal(afterDead.lastAnswered, t0);
+
+  const t2 = t1 + 90_000;
+  h.clock.set(t2);
+  probeCalls = 0;
+  await h.boxes.run(THREAD, box.id, "still-dead", { timeoutMs: 25_000 });
+  await h.clock.settle();
+  assert.equal(probeCalls, 1);
+  const stillSilent = h.reach.reach(box);
+  assert.equal(stillSilent.is, "not-answering");
+  assert.equal(stillSilent.is === "not-answering" && stillSilent.confirmed, true);
+  assert.equal(stillSilent.lastAnswered, t0);
+
+  const t3 = t2 + 10_000;
+  h.clock.set(t3);
+  mode = "in-box-timeout";
+  probeCalls = 0;
+  const inBoxRun = await h.boxes.run(THREAD, box.id, "sleep 10", { timeoutMs: 5_000 });
+  assert.equal(inBoxRun.result.timedOut, true);
+  assert.equal(inBoxRun.result.exitCode, 124);
+  await h.clock.settle();
+  assert.equal(probeCalls, 0);
+  const afterInBox = h.reach.reach(box);
+  assert.equal(afterInBox.is, "answers");
+  assert.equal(afterInBox.lastAnswered, t3);
+
+  const t4 = t3 + 30_000;
+  h.clock.set(t4);
+  mode = "local-timeout";
+  probeAnswers = true;
+  probeCalls = 0;
+  const slowHealthy = await h.boxes.run(THREAD, box.id, "slow-but-healthy", { timeoutMs: 25_000 });
+  assert.equal(slowHealthy.result.timedOut, true);
+  await h.clock.settle();
+  assert.equal(probeCalls, 1);
+  const afterHealthy = h.reach.reach(box);
+  assert.equal(afterHealthy.is, "answers");
+  assert.equal(afterHealthy.lastAnswered, t4);
+  assert.doesNotMatch(boxLine(box, afterHealthy), /does not answer/);
+  assert.doesNotMatch(boxDetail(box, undefined, afterHealthy), /does not answer/);
+});

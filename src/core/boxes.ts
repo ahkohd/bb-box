@@ -864,6 +864,11 @@ export interface BoxReach {
   notAnswering(boxId: string): boolean;
   forget(boxId: string): void;
   settled?(box: BoxRecord): void;
+  checkNow?(box: BoxRecord): Promise<unknown>;
+}
+
+function transportTimedOut(result: unknown): boolean {
+  return typeof result === "object" && result !== null && "timedOut" in result && (result as { readonly timedOut?: unknown }).timedOut === true;
 }
 
 function withoutStartSteps(timings: Readonly<Record<string, number>>): Record<string, number> {
@@ -6376,7 +6381,16 @@ export class Boxes {
       reach?.failed(current ?? box, error.message);
       throw new BoxError("unreachable", `Box ${box.name} is running but does not answer. ${error.message}`);
     }
-    this.#deps.reach?.answered(box);
+    if (transportTimedOut(result)) {
+      const reach = this.#deps.reach;
+      if (reach?.checkNow) {
+        void this.#read(box.threadId, box.id)
+          .then((current) => (current && current.state === "ready" ? reach.checkNow!(current) : undefined))
+          .catch(() => undefined);
+      }
+    } else {
+      this.#deps.reach?.answered(box);
+    }
     return result;
   }
 
