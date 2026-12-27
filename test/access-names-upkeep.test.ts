@@ -1,7 +1,8 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { PluginAgentToolResult } from "@get-bb/plugin-sdk";
@@ -9,6 +10,7 @@ import { createFakePluginHost, makeHostResponse, makeThreadResponse } from "@get
 import { OPERATOR, SPARES } from "../src/core/boxes.ts";
 import type { VariablesConfig } from "../src/core/document.ts";
 import { HOLDER_MARK, HOLDER_MARK_VALUE } from "../src/core/holder-mark.ts";
+import { command } from "../src/core/in-box.ts";
 import { INSTALL_ID_KEY, newInstallId } from "../src/core/install.ts";
 import { setup } from "../src/plugin/setup.ts";
 import { fakeDriver, type FakeBackend } from "./fake-backend.ts";
@@ -1209,6 +1211,115 @@ test("a claim for a project with more names than every box gets waits for GH_TOK
   assert.equal(claimed.id, spare.id, "claimed the spare");
   assert.equal(sourceInShell(claimed.guest!.ref, FOUR_NAMES), "tok|val-a|no|no");
   assert.equal(await runInBox(claimed.name, FOUR_NAMES), "tok|val-a|no|no");
+});
+
+async function enrolledBoxBeside(daemonParent: string, variables?: VariablesConfig) {
+  const harness = await startHarness(daemonParent, { ...(variables ? { variables } : {}), extraProjects: [{ id: OTHER_PROJECT, name: "Other project" }] });
+  harness.state.threads.set(OTHER_THREAD, {
+    ...makeThreadResponse({ id: OTHER_THREAD, projectId: OTHER_PROJECT, environmentId: "env_b", providerId: "claude-code" }),
+    projectId: OTHER_PROJECT,
+  });
+  harness.state.systemGit = "not logged in";
+  harness.state.projectVariables = ["BUILD_MODE"];
+  return harness;
+}
+
+test("a transfer between projects with the same names rewrites the env file for the new project before any command", async (t) => {
+  const daemon = await fakeDaemon([{ MACHINE_VAR: "m" }]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, envFilePath, sourceInShell } = await enrolledBoxBeside(daemon.parent);
+  t.after(() => harness.lifecycle.dispose());
+  state.machineVariables = ["MACHINE_VAR"];
+  state.extraProjectVariables.set(OTHER_PROJECT, ["BUILD_MODE"]);
+  const box = await acquire();
+  await app.boxes.sweep();
+  const file = () => readFileSync(envFilePath(box.guest!.ref), "utf8");
+  assert.ok(file().includes(PROJECT));
+
+  await app.boxes.transfer(THREAD, box.name, OTHER_THREAD);
+  assert.ok(file().includes(OTHER_PROJECT) && !file().includes(PROJECT), "the loader names the new project");
+  assert.equal(sourceInShell(box.guest!.ref, 'printf %s "$BB_THREAD_ID"'), OTHER_THREAD);
+});
+
+for (const failure of ["the rewrite fails and leaves the old file", "the box cannot replace any file"] as const) {
+  test(`a transfer whose env file cannot be written is reported and leaves no old file to source: ${failure}`, async (t) => {
+    const daemon = await fakeDaemon([{ BUILD_MODE: "from-a" }]);
+    t.after(daemon.stop);
+    const { harness, app, state, acquire, envFilePath } = await enrolledBoxBeside(daemon.parent, { projects: { [OTHER_PROJECT]: { pass: "none" } } });
+    t.after(() => harness.lifecycle.dispose());
+    state.machineVariables = ["BUILD_MODE"];
+    state.projectVariables = [];
+    const box = await acquire();
+    await app.boxes.sweep();
+    assert.match(readFileSync(envFilePath(box.guest!.ref), "utf8"), /BUILD_MODE/);
+
+    let full = true;
+    const transportsOf = state.backend!.transports.bind(state.backend!);
+    state.backend!.transports = async (guest, kind) => {
+      const transports = await transportsOf(guest, kind);
+      const command = transports.command!;
+      return {
+        ...transports,
+        command: {
+          ...command,
+          run: async (script, options) => {
+            if (!full) return command.run(script, options);
+            if (failure === "the rewrite fails and leaves the old file" && script.includes("sha256sum <")) {
+              return { exitCode: 1, stdout: "", stderr: "No space left on device", timedOut: false, truncated: false, durationMs: 0 };
+            }
+            return command.run(`mv() { return 1; }; ${script}`, options);
+          },
+        },
+      };
+    };
+
+    await assert.rejects(app.boxes.transfer(THREAD, box.name, OTHER_THREAD), /is transferred, but its env file is not written/);
+    assert.equal((await app.boxes.find(box.id))!.threadId, OTHER_THREAD);
+    assert.equal(existsSync(envFilePath(box.guest!.ref)), false, "no old file stays for a new shell to source");
+    const during = await app.boxes.run(OTHER_THREAD, box.name, 'printf %s "${BUILD_MODE:-no}"');
+    assert.equal(during.result.stdout, "no");
+
+    full = false;
+    await app.boxes.sweep();
+    assert.equal(existsSync(envFilePath(box.guest!.ref)), true, "the next sweep writes it");
+  });
+}
+
+test("a claim whose env file cannot be written is reported", async (t) => {
+  const daemon = await fakeDaemon([{ VAR_A: "val-a" }]);
+  t.after(daemon.stop);
+  const { harness, app, state, readySpare, envFilePath } = await startSpareHarness(daemon.parent, undefined);
+  t.after(() => harness.lifecycle.dispose());
+  state.machineVariables = ["VAR_A"];
+  const spare = await readySpare();
+  const transportsOf = state.backend!.transports.bind(state.backend!);
+  state.backend!.transports = async (guest, kind) => {
+    const transports = await transportsOf(guest, kind);
+    const command = transports.command!;
+    return {
+      ...transports,
+      command: {
+        ...command,
+        run: async (script, options) =>
+          script.includes("sha256sum <") ? { exitCode: 1, stdout: "", stderr: "No space left on device", timedOut: false, truncated: false, durationMs: 0 } : command.run(script, options),
+      },
+    };
+  };
+
+  await assert.rejects(app.boxes.acquire({ threadId: THREAD, projectId: PROJECT, kind: "linux" }), /is acquired, but its env file is not written/);
+  assert.equal(existsSync(envFilePath(spare.guest!.ref)), false);
+});
+
+test("a command whose env file cannot be replaced does not source the old one", async (t) => {
+  const daemon = await fakeDaemon([{ MACHINE_VAR: "m" }]);
+  t.after(daemon.stop);
+  const home = mkdtempSync(join(tmpdir(), "bb-box-env-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, ".config", "bb-box"), { recursive: true });
+  writeFileSync(join(home, ".config", "bb-box", "env"), "export BUILD_MODE=old\n");
+  const script = command("linux", 'printf %s "${BUILD_MODE:-no}"', { env: "export BUILD_MODE=new\n" });
+  const run = spawnSync("sh", ["-c", `mv() { return 1; }; ${script}`], { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home } });
+  assert.equal(run.stdout, "no", run.stderr);
 });
 
 test("a user's machine keeps all variables unfiltered, including after transfer to a thread", async (t) => {

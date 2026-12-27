@@ -3226,7 +3226,7 @@ test("where a stop keeps a box's session, a spare waits stopped as a BB machine,
 test("a Windows kind keeps its spare as a manual machine enrolled ahead, which a claim renames and a release removes, and New box refuses Windows by name (#539)", async (t) => {
   const kind: BoxKind = { ...FAKE_WINDOWS_KIND, capabilities: { ...FAKE_WINDOWS_KIND.capabilities, enrol: true } };
   const shell = join(tempDir("windows-shell"), "pwsh");
-  writeFileSync(shell, `#!/bin/sh\ncase "$2" in *Schedule.Service*) exit 0 ;; *"]::Daemon("*) exit ${ACCESS_CHECK_EXITS.noDaemon} ;; esac\nexit 1\n`);
+  writeFileSync(shell, `#!/bin/sh\ncase "$2" in *Schedule.Service*|*Set-Content*) exit 0 ;; *"]::Daemon("*) exit ${ACCESS_CHECK_EXITS.noDaemon} ;; esac\nexit 1\n`);
   chmodSync(shell, 0o755);
   const { bb, harness, app, world, tool } = await start({ "fake-enabled": true }, { kinds: [kind], shell });
   t.after(() => harness.lifecycle.dispose());
@@ -11564,6 +11564,21 @@ test("bb box variables list and the state say a stored setting that cannot be re
   const set = await harness.behavior.runCli(["variables", "set", "--every-box", "--all"]);
   assert.notEqual(set.exitCode, 0, "a save cannot drop what it cannot read");
   assert.equal((app.configuration.document as { variables?: unknown }).variables, "SecretValue");
+
+  for (const stored of [{ projects: [1] }, "SecretValue"]) {
+    for (const choice of [["--all"], ["--none"], ["--only", "A"], ["--follow"]]) {
+      (app.configuration.document as { variables?: unknown }).variables = stored;
+      const refused = await harness.behavior.runCli(["variables", "set", "--project", "Project one", ...choice]);
+      assert.notEqual(refused.exitCode, 0, choice.join(" "));
+      assert.match(refused.stderr ?? "", /Put it right with bb box config show and bb box config apply\./);
+    }
+  }
+
+  const unread = { everyBox: { pass: "all", except: null } };
+  (app.configuration.document as { variables?: unknown }).variables = unread;
+  const other = await harness.behavior.runCli(["variables", "set", "--project", "Project one", "--none"]);
+  assert.notEqual(other.exitCode, 0, "a save for a project cannot drop the choice for every box");
+  assert.deepEqual((app.configuration.document as { variables?: unknown }).variables, unread);
 });
 
 test("a box a person adds is refused, and not recorded with no project, while BB cannot say which project the thread is in", async (t) => {

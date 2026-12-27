@@ -418,7 +418,7 @@ export function command(os: GuestOs, script: string, options: CommandOptions = {
     const write =
       options.env === undefined
         ? ""
-        : `New-Item -ItemType Directory -Force -Path (Split-Path $bbBoxEnv) | Out-Null; Set-Content -LiteralPath $bbBoxEnv -NoNewline -Value ${ps(options.env)}; `;
+        : `New-Item -ItemType Directory -Force -Path (Split-Path $bbBoxEnv) | Out-Null; Set-Content -LiteralPath $bbBoxEnv -NoNewline -Value ${ps(options.env)}; if (-not $?) { Remove-Item -LiteralPath $bbBoxEnv -Force -ErrorAction SilentlyContinue }; `;
     const env = "[Environment]::SetEnvironmentVariable('BB_THREAD_ID', $null); if (Test-Path -LiteralPath $bbBoxEnv) { . $bbBoxEnv }; ";
     const cd = options.cwd ? `Set-Location -LiteralPath ${ps(options.cwd)} -ErrorAction Stop; ` : "";
     if (options.session === "desktop") return `${write && file + write}${desktopScript(`${file}${env}${cd}${script}`, options.timeoutMs)}`;
@@ -430,7 +430,7 @@ export function command(os: GuestOs, script: string, options: CommandOptions = {
   const write =
     options.env === undefined
       ? ""
-      : `(umask 077 && mkdir -p "$HOME/${posix.dirname(envFile(os))}" && printf '%s' ${sh(options.env)} > ${file}.$$ && mv -f ${file}.$$ ${file}) 2>/dev/null; `;
+      : `(umask 077 && mkdir -p "$HOME/${posix.dirname(envFile(os))}" && printf '%s' ${sh(options.env)} > ${file}.$$ && mv -f ${file}.$$ ${file}) 2>/dev/null || rm -f ${file} ${file}.$$ 2>/dev/null; `;
   const env = `unset BB_THREAD_ID; if [ -r ${file} ]; then . ${file}; fi; `;
   const cd = options.cwd ? `cd -- ${sh(options.cwd)} || exit 1; ` : "";
   if (os === "macos") {
@@ -457,6 +457,12 @@ function windowsAccessFileCheck(digest: string): string {
 function unixAccessFileCheck(os: "linux" | "macos", digest: string): string {
   const sum = os === "macos" ? "shasum -a 256" : "sha256sum";
   return `[ "$(${sum} < "$HOME/${envFile(os)}" | cut -d' ' -f1)" = ${digest} ]`;
+}
+
+export function accessFileRemoval(os: GuestOs): string {
+  return os === "windows"
+    ? `Remove-Item -LiteralPath (Join-Path $HOME ${ps(envFile(os))}) -Force -ErrorAction SilentlyContinue`
+    : `rm -f "$HOME/${envFile(os)}"`;
 }
 
 export function accessFileRewrite(os: GuestOs, env: string): string {

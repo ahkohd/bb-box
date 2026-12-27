@@ -190,6 +190,7 @@ Limits:
 - A thread that runs on the box, and BB's terminals there, get their variables from BB, not from this setting.
 - A thread's commands on a user's machine transferred to it see all of BB's machine-wide variables.
 - A variable set in BB for one project reaches a box only while a thread of that project runs there.
+- A variable added in BB can take about a minute to reach boxes, as BB Box keeps the list of names for 60 seconds.
 - A shell already open keeps its values until it reads the env file again.
 - A stopped spare that a thread claims gets its names as it starts.
 - A box that is busy, starting or handed to another thread while you save gets its new env file with its next command, or within about 3 minutes.

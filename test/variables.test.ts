@@ -5,6 +5,7 @@ import { DRIVERS } from "../src/backends/index.ts";
 import { OPERATOR, SPARES } from "../src/core/boxes.ts";
 import { checkDocument, exported, readDraft, type ConfigDocument } from "../src/core/document.ts";
 import {
+  withChoice,
   GIT_IDENTITY_NAMES,
   GIT_VARIABLE_NAMES,
   MAX_VARIABLE_NAMES,
@@ -218,6 +219,24 @@ test("the configuration refuses a choice it cannot read, too many names and too 
     const read = draftWith(bad);
     assert.ok(read.problems.length > 0, JSON.stringify(bad)?.slice(0, 80));
     assert.equal(JSON.stringify(unnamedProblems(read.problems)).includes(canary), false, `a value shows for ${JSON.stringify(bad)?.slice(0, 80)}`);
+  }
+});
+
+test("the unreadable line names the command that mends each case", () => {
+  const line = (variables: unknown) => unreadableVariablesLine(variables) ?? "";
+  assert.match(line({ everyBox: "x" }), /under it get none.*menu for Every box.*bb box variables set --every-box/);
+  assert.match(line({ projects: { prj_a: "x" } }), /under it get none.*project's menu.*bb box variables set --project prj_a and --all, --only, --none or --follow\./);
+  for (const several of [{ projects: [1] }, { everyBox: "x", projects: { prj_a: "x" } }, { projects: { prj_a: "x", prj_b: "x" } }]) {
+    assert.match(line(several), /under them get none.*bb box config apply\./, JSON.stringify(several));
+    assert.doesNotMatch(line(several), /variables set/);
+  }
+});
+
+test("editing one scope keeps a choice for every box that cannot be read", () => {
+  for (const unread of [{ pass: "all", except: null }, { pass: "all", extra: true }, { pass: "none", names: [] }, null]) {
+    const edited = withChoice({ everyBox: unread }, "prj_a", { pass: "none" });
+    assert.deepEqual(edited, { everyBox: unread, projects: { prj_a: { pass: "none" } } }, JSON.stringify(unread));
+    assert.deepEqual(withChoice(edited, "prj_a", undefined), { everyBox: unread });
   }
 });
 

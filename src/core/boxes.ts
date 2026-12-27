@@ -80,7 +80,7 @@ import type { GeneralConfig } from "./config.ts";
 import type { CheckId } from "./checks.ts";
 import { backendOffersKind, type ImageConfig } from "./document.ts";
 import { quote } from "../transports/process.ts";
-import { accessFileRewrite, accessGroups, accessNames, accessProject, command, envScript, jobOutputIncomplete, jobScript, timedOutExits, type Access, type AccessProject, type Session } from "./in-box.ts";
+import { accessFileRemoval, accessFileRewrite, accessGroups, accessNames, accessProject, command, envScript, jobOutputIncomplete, jobScript, timedOutExits, type Access, type AccessProject, type Session } from "./in-box.ts";
 import { generateName, isFriendlyName, isMachineName } from "./names.ts";
 import { FORK_SAFE_PROBE_MS, MARKER_WRITE_MS, forkVerdict, identityStatusScript, parseIdentityStatus, readForkSafe, readForkSeen, readsForkSafetyAtStop, writeIdentityMarker, type ForkSafety, type HeldIdentity, type StoppedForkSafety } from "./identity.ts";
 import { forksOn } from "./snapshot.ts";
@@ -1173,6 +1173,10 @@ function receivedWords(answer: TransferAnswer, backend?: Pick<Backend, "homeVolu
     ...(box.usersMachine ? fromUsersMachinesWords(box, backend) : FROM_A_THREAD),
     ...(box.guest?.endsAt === undefined ? [] : [endsAtWords(box, box.guest.endsAt, box.guest.endsWhy)]),
   ].join(" ");
+}
+
+function unwrittenWords(box: Pick<BoxRecord, "name">, handed: "acquired" | "transferred", why: string): string {
+  return `Box ${box.name} is ${handed}, but its env file is not written for its new holder. ${why} Shells in it may not have the holder's variables until a command or a sweep writes the file.`;
 }
 
 export function forgetRefusal(box: Pick<BoxRecord, "name" | "backendLabel">): BoxError {
@@ -2739,7 +2743,7 @@ export class Boxes {
         return { box: written, claimed: null };
       }),
     );
-    if (claimed !== null && box.state === "ready") await this.#giveNewHolderAccess(claimed.spare, box, claimed.stamp);
+    const unwritten = claimed !== null && box.state === "ready" ? await this.#giveNewHolderAccess(claimed.spare, box, claimed.stamp) : null;
     if (claimed !== null && box.state === "stopped") {
       // A spare that waited stopped (#539): it starts first, as a hibernated VM cannot be relabelled, and the start reconnects its machine.
       void this.#chain(box.id, async () => {
@@ -2768,6 +2772,7 @@ export class Boxes {
       );
     } else if (claimed !== null) this.#claimed(box, claimed.spare.name);
     else this.#startAcquire(box);
+    if (unwritten !== null) throw new BoxError("unreachable", unwrittenWords(box, "acquired", unwritten));
     return box;
   }
 
@@ -4729,9 +4734,11 @@ export class Boxes {
       this.#deps.transferred?.(handed.box, from);
       return { ...handed, box: await this.#payRelabel(handed.box) };
     });
-    if (moved.box.state === "ready") await this.#giveNewHolderAccess(box, moved.box, stamp);
+    const unwritten = moved.box.state === "ready" ? await this.#giveNewHolderAccess(box, moved.box, stamp) : null;
     this.#machineRenamed(moved.box);
-    if (ownedByThread(to)) void this.#deps.tell?.(to, receivedWords(moved, this.#deps.backends.get(moved.box.backend))).catch((error) => this.#deps.logError("tell a thread it holds a box", error));
+    const words = [receivedWords(moved, this.#deps.backends.get(moved.box.backend)), ...(unwritten === null ? [] : [unwrittenWords(moved.box, "transferred", unwritten)])].join(" ");
+    if (ownedByThread(to)) void this.#deps.tell?.(to, words).catch((error) => this.#deps.logError("tell a thread it holds a box", error));
+    if (unwritten !== null) throw new BoxError("unreachable", unwrittenWords(moved.box, "transferred", unwritten));
     return moved;
   }
 
@@ -7024,20 +7031,40 @@ export class Boxes {
     }
   }
 
-  async #envFileStands(before: BoxRecord, after: BoxRecord, stamp: string | undefined): Promise<boolean> {
+  async #holderHasNames(before: BoxRecord, after: BoxRecord, stamp: string | undefined): Promise<boolean> {
     const [old, next] = await Promise.all([this.#stampNames(before), this.#stampNames(after)]);
     return old.known && next.known && stamp === envFileStamp(before, old.names, old.allOf, old.project) && listedInEnvFile(old) === listedInEnvFile(next);
   }
 
-  async #giveNewHolderAccess(before: BoxRecord, after: BoxRecord, stamp: string | undefined): Promise<void> {
-    if (!this.#deps.accessNames || !isEnrolledReadyBox(after)) return;
-    const given = (async () => {
-      if (await this.#envFileStands(before, after, stamp)) return;
-      await this.writeAccess(after);
-      await this.#deps.awaitAccess?.(after);
-    })().catch((error) => this.#deps.logError("update the env file", error));
-    this.#waitFor(after.id, given);
-    await given;
+  async #giveNewHolderAccess(before: BoxRecord, after: BoxRecord, stamp: string | undefined): Promise<string | null> {
+    if (!this.#deps.accessNames || !isEnrolledReadyBox(after)) return null;
+    const given = (async (): Promise<string | null> => {
+      const namesStand = await this.#holderHasNames(before, after, stamp);
+      try {
+        await this.writeAccess(after);
+      } catch (error) {
+        this.#deps.logError("update the env file", error);
+        await this.#dropEnvFile(after);
+        return sentence(describeError(error, "Writing its env file"));
+      }
+      if (!namesStand) await this.#deps.awaitAccess?.(after);
+      return null;
+    })().catch((error) => {
+      this.#deps.logError("update the env file", error);
+      return null;
+    });
+    this.#waitFor(after.id, given.then(() => {}));
+    return given;
+  }
+
+  async #dropEnvFile(box: BoxRecord): Promise<void> {
+    try {
+      await this.clearEnvFileStamp(box.id);
+      const transport = (await this.#backend(box).transports(box.guest!, box.kind)).command;
+      await transport?.run(accessFileRemoval(box.capabilities.os), { timeoutMs: 30_000, maxOutputBytes: 4096 });
+    } catch (error) {
+      this.#deps.logError("remove the old env file", error);
+    }
   }
 
   async refreshEnvFiles(signal?: AbortSignal): Promise<void> {

@@ -130,7 +130,8 @@ export function choiceWords(choice: ReadChoice): string {
 }
 
 function partOf(everyBox: ReadChoice | undefined, projects: Record<string, unknown>): VariablesConfig | undefined {
-  const isDefault = everyBox?.pass === "all" && !everyBox.except?.length;
+  const read = parseChoice(everyBox);
+  const isDefault = read?.pass === "all" && !read.except;
   const part = {
     ...(everyBox === undefined || isDefault ? {} : { everyBox }),
     ...(Object.keys(projects).length ? { projects } : {}),
@@ -153,16 +154,24 @@ export function withChoice(variables: unknown, projectId: string | null, choice:
   return partOf(part.everyBox as ReadChoice | undefined, projects);
 }
 
+const REPAIR_WHOLE_SETTING = "Put it right with bb box config show and bb box config apply.";
+
+function repairOfOne(read: ReadVariables): string {
+  if (!read.everyBox) return "Put it right with the menu for Every box on the Variables page, or with bb box variables set --every-box and --all, --only or --none.";
+  const [id] = [...read.projects!].find(([, choice]) => !choice)!;
+  return `Put it right with that project's menu on the Variables page, or with bb box variables set --project ${id} and --all, --only, --none or --follow.`;
+}
+
 export function unreadableVariablesLine(variables: unknown): string | null {
   const read = parseVariables(variables);
-  const repair = "Put it right with bb box config show and bb box config apply.";
-  if (!read.everyBox && !read.projects) return `BB Box cannot read the Variables setting, so boxes get none of BB's variables. ${repair}`;
+  if (!read.everyBox && !read.projects) return `BB Box cannot read the Variables setting, so boxes get none of BB's variables. ${REPAIR_WHOLE_SETTING}`;
   const broken: string[] = [];
   if (!read.everyBox) broken.push("the choice for every box");
   if (!read.projects) broken.push("the projects' choices");
   else for (const [id, choice] of read.projects) if (!choice) broken.push(`the choice of project ${id}`);
   if (!broken.length) return null;
-  return `BB Box cannot read ${broken.join(" and ")} in the Variables setting, so the boxes under ${broken.length === 1 ? "it" : "them"} get none of BB's variables. ${repair}`;
+  const oneChoice = broken.length === 1 && read.projects !== null;
+  return `BB Box cannot read ${broken.join(" and ")} in the Variables setting, so the boxes under ${oneChoice ? "it" : "them"} get none of BB's variables. ${oneChoice ? repairOfOne(read) : REPAIR_WHOLE_SETTING}`;
 }
 
 export function filterAccess(box: AccessBox, access: RawAccess, variables: unknown): FilteredAccess {

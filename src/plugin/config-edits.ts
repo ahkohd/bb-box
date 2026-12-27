@@ -2,7 +2,7 @@ import { PluginCliError } from "@get-bb/plugin-sdk";
 import type { FieldValue, GpuPart } from "../backends/types.ts";
 import { gpuWhenNotAsked } from "../core/gpu.ts";
 import { GENERAL_DEFAULTS, KINDS_WITH_GPU_DEFAULT, MONITOR_DEFAULTS, WHOLE_CARDS_BY_DEFAULT, kindGpuDefaults, MONITOR_REFRESH_SECONDS, SNAPSHOT_DEFAULTS, SNAPSHOT_LIMITS, isCents, sizeChanges, type BackendConfig, type ConfigDocument, type HostConfig, type KindConfig, type SecretState, type VariablesChoice } from "../core/document.ts";
-import { MAX_VARIABLE_NAMES, VARIABLE_NAME, choiceWords, parseVariables, withChoice } from "../core/variables.ts";
+import { MAX_VARIABLE_NAMES, VARIABLE_NAME, choiceWords, parseVariables, unreadableVariablesLine, withChoice } from "../core/variables.ts";
 import { PRESETS, describeSize, kindSizes, type Preset, type SizeChange } from "../core/sizes.ts";
 import { DEFAULT_TAILNET_TAGS } from "../core/tailnet.ts";
 import type { FieldView } from "./configuration.ts";
@@ -80,6 +80,7 @@ function storedChoiceWords(document: ConfigDocument, projectId: string | null): 
 
 export function setVariablesChoice(document: ConfigDocument, projectId: string | null, choice: VariablesChoice | undefined): Edited {
   const { variables: stored, ...rest } = document;
+  if (projectId !== null && !parseVariables(stored).projects) throw new PluginCliError(unreadableVariablesLine(stored)!, { code: "invalid_value" });
   const variables = withChoice(stored, projectId, choice);
   const next: ConfigDocument = variables === undefined ? rest : { ...rest, variables };
   const path = projectId === null ? "variables.everyBox" : `variables.projects.${projectId}`;
