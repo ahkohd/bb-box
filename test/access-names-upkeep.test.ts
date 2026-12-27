@@ -1232,3 +1232,55 @@ test("a user's machine keeps all variables unfiltered, including after transfer 
   const machineOut = await app.boxes.run(THREAD_B, transferredMachine.name, 'printf "%s|%s|%s|%s" "${GH_TOKEN:-no}" "${VAR_A:-no}" "${VAR_B:-no}" "${SECRET_ALL:-no}"');
   assert.equal(machineOut.result.stdout, "tok|val-a|val-b|all");
 });
+
+test("a command sent with names from before a save, and written after it, is followed by a sweep that takes the removed name out", async (t) => {
+  const startupValues = { VAR_A: "val-a" };
+  const daemon = await fakeDaemon([startupValues]);
+  t.after(daemon.stop);
+  const { harness, app, state, acquire, runInBox, envFilePath } = await startHarness(daemon.parent, {
+    variables: { [PROJECT]: { git: false, names: ["VAR_A"] } },
+    onAccessCall: simulateWorkerAccess(daemon, startupValues, () => startupValues),
+  });
+  t.after(() => harness.lifecycle.dispose());
+  state.systemGit = "not logged in";
+  state.machineVariables = ["VAR_A"];
+  const box = await acquire();
+  await app.boxes.sweep();
+  const envFile = () => readFileSync(envFilePath(box.guest!.ref), "utf8");
+  assert.match(envFile(), /VAR_A/);
+
+  const lateCommand = "echo late";
+  let sent = () => {};
+  const commandSent = new Promise<void>((resolve) => (sent = resolve));
+  let arrive = () => {};
+  const mayArrive = new Promise<void>((resolve) => (arrive = resolve));
+  const transportsOf = state.backend!.transports.bind(state.backend!);
+  state.backend!.transports = async (guest, kind) => {
+    const transports = await transportsOf(guest, kind);
+    const command = transports.command!;
+    return {
+      ...transports,
+      command: Object.assign(Object.create(command) as typeof command, {
+        run: async (script: string, options: Parameters<typeof command.run>[1]) => {
+          if (script.includes(lateCommand)) {
+            sent();
+            await mayArrive;
+          }
+          return command.run(script, options);
+        },
+      }),
+    };
+  };
+  const late = runInBox(box.name, lateCommand);
+  await commandSent;
+  const document = app.configuration.exported();
+  assert.equal((await app.configuration.apply({ ...document, variables: { [PROJECT]: { git: false } } }, document.revision)).ok, true);
+  await waitUntil("the save's rewrite", async () => !envFile().includes("VAR_A"));
+  await app.boxes.sweep();
+  arrive();
+  await late;
+  assert.match(envFile(), /VAR_A/);
+
+  await app.boxes.sweep();
+  assert.doesNotMatch(envFile(), /VAR_A/);
+});

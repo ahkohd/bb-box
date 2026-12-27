@@ -328,7 +328,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           options: { ...threadOption, ...jsonOption },
           async run({ options }, ctx) {
             const threadId = options.thread ?? ctx.threadId;
-            const audience = threadId ? await app.boxes.audienceNow(threadId, await projectOfThread(app, threadId, options.thread, ctx)) : EVERYONE;
+            const audience = threadId ? await app.boxes.audienceNow(threadId, await projectOfThread(app, threadId, options.thread, ctx).catch(() => null)) : EVERYONE;
             const kinds = await app.kinds(audience);
             if (options.json) return json(kinds);
             const kindsSet = app.kindsSet(audience).map(kindsSetWords);

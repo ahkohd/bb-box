@@ -14008,3 +14008,42 @@ test("Box page shows unpassed variable names with a link to Variables settings w
   expect(page.getByText("API_KEY, STRIPE_KEY")).toBeTruthy();
   expect(page.getByRole("link", { name: "Variables settings" }).getAttribute("href")).toBe("/settings/plugins/bb-box#option/variables");
 });
+
+test("Variables settings page offers the built-in Git names one by one only while Git access is off", async () => {
+  const baseDoc = configState({}).document;
+  const gitNames = ["GH_TOKEN", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_NAME"];
+  const mock = server([], {
+    config: { document: { ...baseDoc, variables: {} } },
+    variablesState: {
+      configured: true,
+      readable: true,
+      projectsReadable: true,
+      systemNames: [],
+      projects: [
+        {
+          id: "proj_git",
+          name: "Git Only Project",
+          readable: true,
+          systemNames: [],
+          projectNames: [],
+          passed: gitNames,
+          notPassed: [],
+          missing: [],
+          git: true,
+          configuredNames: [],
+        },
+      ],
+      extraProjects: [],
+      noticeNames: [],
+    },
+  });
+  const slot = settings(mock.handlers, "#option/variables");
+  expect(await slot.findByText("Git Only Project")).toBeTruthy();
+  for (const name of gitNames) expect(slot.queryByRole("switch", { name: `Pass ${name} to Git Only Project's boxes` })).toBeNull();
+
+  fireEvent.click(slot.getByRole("switch", { name: "Git access for Git Only Project" }));
+  await waitFor(() => expect(mock.changes.some((change) => change.includes('"git":false'))).toBe(true));
+
+  fireEvent.click(slot.getByRole("switch", { name: "Pass GIT_AUTHOR_NAME to Git Only Project's boxes" }));
+  await waitFor(() => expect(mock.changes.some((change) => change.includes('"GIT_AUTHOR_NAME"'))).toBe(true));
+});

@@ -220,6 +220,8 @@ export function backendAt(path: Path): BackendAt | null {
 
 export type VariablesAt = { readonly at: "names" | "git"; readonly projectId: string };
 
+export const VARIABLES_PATH: Path = "variables";
+
 export function variablesNamesPath(projectId: string): Path {
   return `variables/${encodeURIComponent(projectId)}/names`;
 }
@@ -266,6 +268,17 @@ function withVariablesEdits(state: ConfigState, input: ConfigDocument, edits: re
     } else if (at.at === "git" && typeof edit.value.value === "boolean") {
       document = withProjectVariables(document, at.projectId, { git: edit.value.value });
       if (isChange(state, edit) || state.document.variables === undefined) needed = true;
+    }
+  }
+  for (const edit of edits) {
+    if (edit.path !== VARIABLES_PATH) continue;
+    if (edit.value.kind === "removed" || (edit.value.kind === "plain" && edit.value.value === false)) {
+      const { variables: _, ...rest } = document;
+      document = rest;
+      if (state.document.variables !== undefined) needed = true;
+    } else if (edit.value.kind === "plain" && edit.value.value === true) {
+      document = { ...document, variables: document.variables ?? {} };
+      if (state.document.variables === undefined) needed = true;
     }
   }
   return { document, sentAs: {}, needed };
@@ -722,6 +735,7 @@ export function storedAt(state: ConfigState, path: Path, value?: EditValue): Sto
   if (image) return storedAtImage(state.document, image);
   const variable = variablesAt(path);
   if (variable) return storedAtVariables(state.document, variable);
+  if (path === VARIABLES_PATH) return { kind: "value", value: state.document.variables !== undefined };
   if (path === BACKEND_ORDER_PATH) return storedOrder(state.document);
   const kind = kindAt(path);
   if (kind) return storedAtKind(state, kind);
@@ -1203,6 +1217,7 @@ export function labelOf(path: Path, value?: EditValue, state?: ConfigState): str
   if (image) return image;
   const variable = variablesAt(path);
   if (variable) return variable.at === "git" ? "Git access" : "Variables";
+  if (path === VARIABLES_PATH) return "Variables setting";
   if (value?.kind === "new-file") return `the content of ~/${value.path.trim() || "the new file"}`;
   const file = fileOfPath(path);
   if (file !== null) return `the content of ~/${file}`;

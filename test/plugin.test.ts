@@ -11164,3 +11164,16 @@ test("box_acquire, box_status, bb box status, boxPage RPC, CLI variables command
   const ownPage = (await harness.behavior.callRpc("boxPage", { box: ownMachine.id })) as { unpassedVariables?: string[] };
   assert.equal(ownPage.unpassedVariables, undefined);
 });
+
+test("a box a person adds is refused, and not recorded with no project, while BB cannot say which project the thread is in", async (t) => {
+  const { harness, app, world } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  world.threadErrors.set(THREAD, new Error("BB did not answer"));
+  const answer = await harness.behavior.callRpc("acquire", { threadId: THREAD, kind: "linux" }).then((said) => JSON.stringify(said), String);
+  assert.match(answer, new RegExp(`BB could not say which project thread ${THREAD} is in, so nothing was changed\\.`));
+  assert.deepEqual(await app.boxes.list(THREAD), []);
+
+  world.threadErrors.delete(THREAD);
+  await harness.behavior.callRpc("acquire", { threadId: THREAD, kind: "linux" });
+  assert.equal((await app.boxes.list(THREAD))[0]?.projectId, PROJECT);
+});

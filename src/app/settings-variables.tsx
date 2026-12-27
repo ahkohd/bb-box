@@ -39,12 +39,11 @@ export function variablesSummary(state: ConfigState): string {
   const parts: string[] = [];
   if (totalNames > 0) parts.push(`${plural(totalNames, "name")} across ${plural(namedProjects.length, "project")}`);
   if (gitOff > 0) parts.push(`Git access off for ${plural(gitOff, "project")}`);
-  return parts.length ? parts.join(" · ") : "Git access only";
+  return parts.length ? parts.join(", ") : "Git access only";
 }
 
-function variableOrigin(name: string, project: ProjectVariablesState, gitOn: boolean, checked: boolean): string {
-  const scope = project.projectNames.includes(name) ? "Project variable" : project.systemNames.includes(name) ? "Machine variable" : "Built-in Git";
-  return isGitVariableName(name) && gitOn && !checked ? `${scope} · included while Git access is on` : scope;
+function variableOrigin(name: string, project: ProjectVariablesState): string {
+  return project.projectNames.includes(name) ? "Project variable" : project.systemNames.includes(name) ? "Machine variable" : "Built-in Git";
 }
 
 function ProjectVariablesCard({ project }: { project: ProjectVariablesState }) {
@@ -55,8 +54,9 @@ function ProjectVariablesCard({ project }: { project: ProjectVariablesState }) {
   const selectedNames = instant.pendingValue<readonly string[]>(namesKey) ?? stored?.names ?? [];
   const gitOn = instant.pendingValue<boolean>(gitKey) ?? stored?.git !== false;
   const missingSet = new Set(project.missing);
+  const passedByGitAccess = (name: string) => gitOn && isGitVariableName(name) && !selectedNames.includes(name);
   const bbNames = project.readable
-    ? [...new Set([...project.systemNames, ...project.projectNames, ...selectedNames.filter((name) => !missingSet.has(name))])].sort()
+    ? [...new Set([...project.systemNames, ...project.projectNames, ...project.passed, ...project.notPassed, ...selectedNames.filter((name) => !missingSet.has(name))])].filter((name) => !passedByGitAccess(name)).sort()
     : [];
   const staleNames = project.readable ? selectedNames.filter((name) => missingSet.has(name)) : [];
   const toggleName = (name: string, on: boolean) => {
@@ -91,8 +91,8 @@ function ProjectVariablesCard({ project }: { project: ProjectVariablesState }) {
             return (
               <label key={name} className="flex items-start justify-between gap-4 px-4 py-2.5 text-xs text-foreground" data-draft-path={variablesNamesPath(project.id)}>
                 <span className="min-w-0 flex-1">
-                  <span className="block break-all font-mono text-foreground">{name}</span>
-                  <span className="mt-0.5 block leading-snug text-subtle-foreground">{variableOrigin(name, project, gitOn, checked)}</span>
+                  <span className="block [overflow-wrap:anywhere] font-mono text-foreground">{name}</span>
+                  <span className="mt-0.5 block leading-snug text-subtle-foreground">{variableOrigin(name, project)}</span>
                 </span>
                 <RowControl>
                   <Switch aria-label={`Pass ${name} to ${project.name}'s boxes`} checked={checked} aria-disabled={instant.pending !== null || undefined} onCheckedChange={(on) => toggleName(name, on)} />
@@ -103,7 +103,7 @@ function ProjectVariablesCard({ project }: { project: ProjectVariablesState }) {
           {staleNames.map((name) => (
             <div key={name} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 px-4 py-2.5 text-xs">
               <span className="min-w-0 flex-1">
-                <span className="block break-all font-mono text-muted-foreground">{name}</span>
+                <span className="block [overflow-wrap:anywhere] font-mono text-muted-foreground">{name}</span>
                 <span className="mt-0.5 block leading-snug text-subtle-foreground">Not in BB now</span>
               </span>
               <Button type="button" variant="outline" size="sm" className="h-7 shrink-0" aria-label={`Remove ${name} from ${project.name}`} disabled={instant.pending !== null} onClick={() => toggleName(name, false)}>
@@ -153,7 +153,7 @@ function ExtraProjectVariablesCard({ project, projectsReadable }: { project: Ext
           {selectedNames.map((name) => (
             <div key={name} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 px-4 py-2.5 text-xs">
               <span className="min-w-0 flex-1">
-                <span className="block break-all font-mono text-muted-foreground">{name}</span>
+                <span className="block [overflow-wrap:anywhere] font-mono text-muted-foreground">{name}</span>
                 <span className="mt-0.5 block leading-snug text-subtle-foreground">{projectsReadable ? "Not in BB now" : "Set in configuration"}</span>
               </span>
               <Button type="button" variant="outline" size="sm" className="h-7 shrink-0" aria-label={`Remove ${name} from ${project.id}`} disabled={instant.pending !== null} onClick={() => removeName(name)}>
@@ -174,7 +174,7 @@ export function VariablesOptions() {
   if (read.state === "reading") {
     return (
       <Card>
-        <p className="px-4 py-3 text-xs text-muted-foreground">Reading BB's projects and variables…</p>
+        <p className="px-4 py-3 text-xs text-muted-foreground">Reading BB's projects and variables.</p>
       </Card>
     );
   }

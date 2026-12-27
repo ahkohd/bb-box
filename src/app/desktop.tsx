@@ -2569,7 +2569,7 @@ function BoxList({ opening }: { opening?: BoxesTab }) {
                 </>
               }
             >
-              Boxes' commands get Git access by default and only the variables you name per project. BB has these variables that boxes' commands do not get: <span className="break-all font-mono text-xs">{variablesState.noticeNames.join(", ")}</span>.
+              Boxes' commands get Git access by default and only the variables you name per project. BB has these variables that boxes' commands do not get: <span className="[overflow-wrap:anywhere] font-mono text-xs">{variablesState.noticeNames.join(", ")}</span>.
             </PageNotice>
           ) : null}
           {tab === "snapshots" ? problemLine : null}

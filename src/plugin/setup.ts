@@ -27,7 +27,7 @@ import { BoxFiles } from "./box-files.ts";
 import { ImageJobs, type ImageVersions } from "./images.ts";
 import { namedImage, projectImage, withImage } from "../core/project-images.ts";
 import { readableState } from "./monitor.ts";
-import { BoxError, Boxes, SPARES, forgetRefusal, ownedByThread, type BoxRecord, type ThreadAnswer , type ResizeAnswer } from "../core/boxes.ts";
+import { BoxError, Boxes, SPARES, forgetRefusal, ownedByThread, projectUnread, type BoxRecord, type ThreadAnswer , type ResizeAnswer } from "../core/boxes.ts";
 import { EVERYONE, reservedChecks, threadAudience, type Audience } from "../core/reserved.ts";
 import { kindsSetChecks, withKindsSet, type BackendKinds } from "../core/backend-kinds.ts";
 import { onlyWhenNamedChecks, withOnlyWhenNamed, type NamedOnlyBackend } from "../core/only-when-named.ts";
@@ -801,11 +801,12 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
 
   const listProjects = async (): Promise<readonly ProjectChoice[]> => ((await bb.sdk.projects.list({ includePersonal: true })) as { id: string; name: string }[]).map(({ id, name }) => ({ id, name }));
 
+  const askProjectOf = async (threadId: string): Promise<string | null> => (await bb.sdk.threads.get({ threadId })).projectId;
   const projectOf = async (threadId: string): Promise<string | null> => {
     try {
-      return (await bb.sdk.threads.get({ threadId })).projectId;
-    } catch {
-      return null;
+      return await askProjectOf(threadId);
+    } catch (error) {
+      throw projectUnread(threadId, "so nothing was changed", error);
     }
   };
 
@@ -1036,7 +1037,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     async tell(threadId, text) {
       await bb.sdk.threads.send({ threadId, input: [{ type: "text", text, mentions: [] }], mode: "queue-if-active" });
     },
-    projectOf,
+    projectOf: askProjectOf,
     projectName: async (projectId) => (await projectNames.get("all").catch(() => new Map<string, string>())).get(projectId) ?? null,
     machineOf: (boxId) => newBoxHost({ list: (args) => bb.sdk.hosts.list(args), getResource: (hostId) => bb.experimental_machines.getResource(hostId) }, boxId),
     enrol: (box, options) => enrolment.enrol(box, { since: options?.restored ? "restored" : "ready" }),

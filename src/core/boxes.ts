@@ -642,6 +642,12 @@ export function ownedByThread(threadId: string): boolean {
 
 const ENV_FILE_FORMAT = 4;
 
+interface EnvFileNames {
+  readonly names: readonly string[];
+  readonly allOf: readonly (readonly string[])[];
+  readonly project?: AccessProject;
+}
+
 function envFileStamp(
   box: Pick<BoxRecord, "capabilities" | "id" | "name" | "kind" | "threadId" | "enrol">,
   names: readonly string[],
@@ -943,6 +949,12 @@ const HAS_WORK_IN_PROGRESS = `has ${PRODUCT} work in progress, such as a start, 
 
 function refusedWithNextStepForPeople(code: BoxErrorCode, fact: string, nextStep: string, agentFact = fact): BoxError {
   return new BoxError(code, `${fact} ${nextStep}`, agentFact);
+}
+
+export function projectUnread(threadId: string, outcome: string, error: unknown): BoxError {
+  const unsure = `BB could not say which project thread ${threadId} is in, ${outcome}.`;
+  const why = sentence(describeError(error, "Asking BB"));
+  return new BoxError("try_again", `${unsure} Try again in a moment. ${why}`, `${unsure} ${why}`);
 }
 
 function heldWords(box: Pick<BoxRecord, "name" | "threadId">, doing: string): BoxError {
@@ -1991,9 +2003,15 @@ export class Boxes {
     return servesAudience(this.#projectsOf(backendId), audience);
   }
 
-  async #projectNow(threadId: string, toldProject: string | null): Promise<string | null> {
-    const audience = await this.audienceNow(threadId, toldProject);
-    return audience.of === "thread" ? audience.projectId : null;
+  async #projectToForkInto(threadId: string, toldProject: string | null): Promise<string | null> {
+    if (!ownedByThread(threadId)) return null;
+    const askBb = this.#deps.projectOf;
+    if (!askBb) return toldProject;
+    try {
+      return await askBb(threadId);
+    } catch (error) {
+      throw projectUnread(threadId, "so nothing was forked", error);
+    }
   }
 
   async audienceNow(threadId: string, toldProject: string | null = null): Promise<Audience> {
@@ -2667,7 +2685,7 @@ export class Boxes {
   async fork(request: ForkRequest): Promise<BoxRecord> {
     const asker = this.#askerOf(request.who);
     const { backend, kind } = await this.#forkRoom(request);
-    const projectId = await this.#projectNow(request.threadId, request.projectId);
+    const projectId = await this.#projectToForkInto(request.threadId, request.projectId);
     const general = await this.#deps.general();
     const box = await this.#admission.run(() =>
       this.#locked(request.threadId, async () => {
@@ -4593,9 +4611,7 @@ export class Boxes {
     try {
       return await projectOf(to);
     } catch (error) {
-      const unsure = `BB could not say which project thread ${to} is in, so box ${box.name} stays where it is.`;
-      const why = sentence(describeError(error, "Asking BB"));
-      throw new BoxError("try_again", `${unsure} Try again in a moment. ${why}`, `${unsure} ${why}`);
+      throw projectUnread(to, `so box ${box.name} stays where it is`, error);
     }
   }
 
@@ -6087,7 +6103,8 @@ export class Boxes {
     // A transport that already runs commands in the desktop session needs no wrapper.
     const session = options.session === "desktop" && !capabilities.command?.inDesktopSession ? "desktop" : "default";
     const fresh = this.#deps.reach?.notAnswering(box.id) ? Symbol() : undefined;
-    const env = await this.#envFile(box, fresh);
+    const access = await this.#envFileBuilt(box, fresh);
+    const env = access?.env;
     // A Windows command in the desktop session runs through a scheduled task, which has no job yet.
     const jobs = options.job && !(capabilities.os === "windows" && session === "desktop") ? this.#jobsOf(box.id) : null;
     const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
@@ -6105,7 +6122,7 @@ export class Boxes {
           maxOutputBytes,
         }),
       options.signal,
-    );
+    ).finally(() => (access ? this.#dropOtherEnvFileStamp(box, access) : undefined));
     if (jobs && job) {
       for (const id of job.forget) jobs.received.delete(id);
       if (!jobOutputIncomplete(job.id, result.stderr)) jobs.received.add(job.id);
@@ -6238,6 +6255,16 @@ export class Boxes {
     await this.#deps.kv.set(envFileKey(box.id), stamp).catch((error) => this.#deps.logError("record the env file stamp", error));
   }
 
+  async #dropOtherEnvFileStamp(box: BoxRecord, written: EnvFileNames): Promise<void> {
+    if (!this.#deps.accessNames || !isEnrolledReadyBox(box)) return;
+    try {
+      const recorded = await this.#deps.kv.get<string>(envFileKey(box.id));
+      if (recorded && recorded !== envFileStamp(box, written.names, written.allOf, written.project)) await this.#deps.kv.delete(envFileKey(box.id));
+    } catch (error) {
+      this.#deps.logError("check the env file stamp", error);
+    }
+  }
+
   async refreshEnvFiles(signal?: AbortSignal): Promise<void> {
     await this.#refreshEnvFiles(signal);
   }
@@ -6315,10 +6342,6 @@ export class Boxes {
    * where to take the thread's access from. Undefined leaves the file as it
    * is, when the access cannot be worked out.
    */
-  async #envFile(box: BoxRecord, fresh?: symbol): Promise<string | undefined> {
-    return (await this.#envFileBuilt(box, fresh))?.env;
-  }
-
   async #envFileBuilt(
     box: BoxRecord,
     fresh?: symbol,

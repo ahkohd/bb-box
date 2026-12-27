@@ -8,7 +8,7 @@ import { backendSecretFields, withoutSecretVersions, type ConfigDocument } from 
 import { Configuration, type ApplyResult, type ConfigState } from "../src/plugin/configuration.ts";
 import { withMonitor } from "../src/app/config.ts";
 import { DraftRegistry, type ApplyRequest, type DraftStorage, type SaveTransport, type StoredPart } from "../src/app/settings-drafts.ts";
-import { IMPORT_PART, IMPORT_TEXT, exportedText, importChanges, importPlan, importedPaths, invalidWords, parseImport, secretsToGive } from "../src/app/settings-import.ts";
+import { IMPORT_PART, IMPORT_TEXT, exportedText, importChangeText, importChanges, importPlan, importedPaths, invalidWords, parseImport, secretsToGive } from "../src/app/settings-import.ts";
 import { BACKEND_ORDER_PATH, backendFieldPath, backendPath, filePath, imageDefinitionPath, sizePath, type Path } from "../src/app/settings-paths.ts";
 import { MemoryStorage } from "./helpers.ts";
 
@@ -341,4 +341,51 @@ test("an import the page cannot apply as it is says why: a new file without its 
     "It has a backend of type gone-type, which this BB Box has no driver for, so the page cannot import it.",
   ]);
   assert.deepEqual(plan.values, []);
+});
+
+test("importPlan and importChangeText include variables additions, removals, Git switches, and absent vs empty settings", async () => {
+  const server = await Server.start();
+  const { registry } = await page(server);
+
+  const emptyVars = exported(registry.latest!);
+  emptyVars.variables = {};
+  const absentToEmptyRead = await check(server, emptyVars);
+  const absentToEmpty = importPlan(registry.latest!, absentToEmptyRead, emptyVars);
+  assert.ok(absentToEmpty.values.length > 0, "absent to empty variables is a change");
+  assert.match(importChangeText(registry.latest!, absentToEmptyRead, emptyVars), /Variables/);
+
+  registry.observe(await server.elsewhere((doc) => ({ ...doc, variables: {} })));
+  assert.deepEqual(registry.latest!.document.variables, {});
+
+  const backToAbsent = exported(registry.latest!);
+  delete backToAbsent.variables;
+  const emptyToAbsentRead = await check(server, backToAbsent);
+  const emptyToAbsent = importPlan(registry.latest!, emptyToAbsentRead, backToAbsent);
+  assert.ok(emptyToAbsent.values.length > 0, "empty to absent variables is a change");
+  assert.match(importChangeText(registry.latest!, emptyToAbsentRead, backToAbsent), /Variables setting: Set → Not set/);
+
+  const withProject = exported(registry.latest!);
+  withProject.variables = { prj_one: { names: ["VAR_A"], git: false } };
+  const addRead = await check(server, withProject);
+  const addPlan = importPlan(registry.latest!, addRead, withProject);
+  assert.equal(addPlan.values.length, 2);
+  const addText = importChangeText(registry.latest!, addRead, withProject);
+  assert.match(addText, /Project prj_one: variables: None → VAR_A/);
+  assert.match(addText, /Project prj_one: Git access: On → Off/);
+
+  registry.observe(await server.elsewhere((doc) => ({ ...doc, variables: { prj_one: { names: ["VAR_A"], git: false } } })));
+
+  const unchangedRead = await check(server, exported(registry.latest!));
+  assert.equal(importPlan(registry.latest!, unchangedRead, exported(registry.latest!)).values.length, 0);
+  assert.equal(importChangeText(registry.latest!, unchangedRead, exported(registry.latest!)), "It would change nothing.");
+
+  const edited = exported(registry.latest!);
+  edited.variables = { prj_one: { names: [], git: false } };
+  const removeVarRead = await check(server, edited);
+  const removeVarPlan = await checked(server, registry, edited);
+  assert.equal(removeVarPlan.values.length, 1);
+  assert.match(importChangeText(registry.latest!, removeVarRead, edited), /Project prj_one: variables: VAR_A → None/);
+
+  await registry.save(IMPORT_PART);
+  assert.deepEqual(server.stored().variables, { prj_one: { git: false } });
 });

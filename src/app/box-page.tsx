@@ -663,7 +663,7 @@ function Facts({ box, mates, unpassed, now }: { box: BoxView; mates: BoxPageStat
               </SettingsLink>
             }
           >
-            <span className="break-all font-mono text-xs">{unpassed.join(", ")}</span>
+            <span className="[overflow-wrap:anywhere] font-mono text-xs">{unpassed.join(", ")}</span>
           </Fact>
         ) : null}
       </dl>
