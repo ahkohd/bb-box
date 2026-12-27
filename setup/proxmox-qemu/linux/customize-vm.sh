@@ -56,3 +56,12 @@ cat >/etc/systemd/system/systemd-networkd-wait-online.service.d/10-bb-box.conf <
 ExecStart=
 ExecStart=/usr/lib/systemd/systemd-networkd-wait-online --any --ipv4 --timeout=10
 EOF
+
+install -d -m 0755 /etc/default/grub.d
+cat >/etc/default/grub.d/60-bb-box.cfg <<'EOF'
+case " ${GRUB_CMDLINE_LINUX:-} " in
+  *" no-kvmapf "*) ;;
+  *) GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX:+$GRUB_CMDLINE_LINUX }no-kvmapf" ;;
+esac
+EOF
+update-grub
