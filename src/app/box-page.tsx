@@ -317,9 +317,9 @@ function Header({ page, box, route, now, titles, actions, menu }: { page: BoxPag
               </Button>
             ) : null}
             {stopsNow ? (
-              <Button type="button" variant="outline" size="sm" className="h-8 gap-1.5" disabled={actions.busy !== null || box.state === "stopping" || !!unreachable} aria-describedby={unreachable ? reasonsId : undefined} onClick={() => actions.act("stop")}>
+              <Button type="button" variant="outline" size="sm" className="h-8 gap-1.5" disabled={actions.busy !== null || box.state === "stopping" || !!unreachable} aria-describedby={unreachable ? reasonsId : undefined} onClick={() => (box.stopTurnsOff ? actions.ask("stop") : actions.act("stop"))}>
                 <Icon name={actions.busy === "stop" || box.state === "stopping" ? "Loading" : "Square"} className={cn("size-4", (actions.busy === "stop" || box.state === "stopping") && "animate-spin motion-reduce:animate-none")} aria-hidden />
-                Stop
+                {box.stopTurnsOff ? "Stop…" : "Stop"}
               </Button>
             ) : null}
             {menu}
@@ -392,7 +392,7 @@ export function Notices({ page, box, now, actions, announce }: { page: BoxPageSt
       ) : failed.operation === "resize" && canResize(box) ? (
         <SmallButton words="Resize…" why={unreachable} onClick={actions.resize} />
       ) : failed.operation === "stop" && (box.state === "ready" || startHalted(box)) ? (
-        <SmallButton words="Stop again" why={unreachable} disabled={actions.busy !== null} onClick={() => actions.act("stop")} />
+        <SmallButton words={box.stopTurnsOff ? "Stop again…" : "Stop again"} why={unreachable} disabled={actions.busy !== null} onClick={() => (box.stopTurnsOff ? actions.ask("stop") : actions.act("stop"))} />
       ) : failed.operation === "start" && (box.state === "stopped" || startHalted(box)) ? (
         <>
           <SmallButton words="Start again" why={unreachable} disabled={actions.busy !== null} onClick={() => actions.act("start")} />
@@ -411,7 +411,7 @@ export function Notices({ page, box, now, actions, announce }: { page: BoxPageSt
     notices.push(<PageNotice key="error" tone="bad" title="Its last change failed">{box.error}</PageNotice>);
   }
   if (startFailedUnknown(box) && (!failed || failed.operation !== "start")) {
-    const words = `${box.startFailed!.error} Since ${clock(box.startFailed!.since)}, ${PRODUCT} does not know whether its guest runs.`;
+    const words = `${box.startFailed!.error} Since ${clock(box.startFailed!.since)}, ${PRODUCT} does not know whether its guest runs.${box.stopTurnsOff ? " Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it." : ""}`;
     note("start-failed-unknown", "Start failed", words);
     notices.push(
       <PageNotice key="start-failed-unknown" tone="warn" title="Start failed" actions={<SmallButton words="Check now" onClick={() => actions.act("refresh")} />}>

@@ -13966,15 +13966,32 @@ test("an unanswered box after a failed start shows Not answering in the panel, B
   cleanup();
 
   const { handlers: pageHandlers } = server([silentStart]);
-  const pageView = renderSlot(app.navPanels[0]!, { subPath: "box/box_silent_start" }, { rpc: pageHandlers, pluginId: "bb-box" });
+  let pageStopCalls = 0;
+  const origPageStop = pageHandlers.stop!;
+  const countedPageHandlers: typeof pageHandlers = {
+    ...pageHandlers,
+    stop: async (input) => {
+      pageStopCalls++;
+      return origPageStop(input);
+    },
+  };
+  const pageView = renderSlot(app.navPanels[0]!, { subPath: "box/box_silent_start" }, { rpc: countedPageHandlers, pluginId: "bb-box" });
   await pageView.findByRole("heading", { level: 1, name: /quiet-cedar/ });
   expect(pageView.getByText("Not answering")).toBeTruthy();
   expect(pageView.getByRole("button", { name: "Start" })).toBeTruthy();
-  expect(pageView.getByRole("button", { name: "Stop" })).toBeTruthy();
+  expect(pageView.getByRole("button", { name: "Stop…" })).toBeTruthy();
   expect(pageView.getByRole("button", { name: "Start again" })).toBeTruthy();
   expect(pageView.getByRole("region", { name: "quiet-cedar does not answer" })).toBeTruthy();
   expect(pageView.getByText(/Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./)).toBeTruthy();
   expect(pageView.getByText(/Desktop, Terminal and Files are off: quiet-cedar does not answer/)).toBeTruthy();
+
+  fireEvent.click(pageView.getByRole("button", { name: "Stop…" }));
+  expect(pageStopCalls).toBe(0);
+  const pageStopDialog = await screen.findByRole("alertdialog", { name: "Stop quiet-cedar?" });
+  expect(pageStopDialog.textContent).toContain("Stopping it turns it off and what is in its memory is lost, unless it answers at the stop.");
+  fireEvent.click(within(pageStopDialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  expect(pageStopCalls).toBe(0);
 });
 
 test("the thread panel shows since-time and last error for both unanswered-start and confirmed ready silent boxes, and box page hides Resize retry when unanswered (#1783)", async () => {
@@ -14035,7 +14052,19 @@ test("the thread panel shows since-time and last error for both unanswered-start
     state: "starting",
     terminal: false,
     canStopStart: true,
+    stopTurnsOff: true,
     startFailed: { since, error: "Proxmox API did not answer." },
+    log: {
+      lastStart: null,
+      lastStop: null,
+      lastFailed: {
+        operation: "stop",
+        at: since,
+        words: "Stop timed out.",
+        observed: { state: "unknown", at: since, from: "Proxmox QEMU on pve1" },
+        parts: [],
+      },
+    },
   });
 
   const expectedClock = clock(since);
@@ -14063,8 +14092,25 @@ test("the thread panel shows since-time and last error for both unanswered-start
   cleanup();
 
   const { handlers: unknownPageHandlers } = server([failedUnknown]);
-  const unknownPageView = renderSlot(app.navPanels[0]!, { subPath: "box/box_failed_unknown" }, { rpc: unknownPageHandlers, pluginId: "bb-box" });
+  let unknownStopCalls = 0;
+  const origUnknownStop = unknownPageHandlers.stop!;
+  const countedUnknownHandlers: typeof unknownPageHandlers = {
+    ...unknownPageHandlers,
+    stop: async (input) => {
+      unknownStopCalls++;
+      return origUnknownStop(input);
+    },
+  };
+  const unknownPageView = renderSlot(app.navPanels[0]!, { subPath: "box/box_failed_unknown" }, { rpc: countedUnknownHandlers, pluginId: "bb-box" });
   await unknownPageView.findByRole("heading", { level: 1, name: /misty-alder/ });
   expect(unknownPageView.getByText("misty-alder's start failed and BB Box does not know whether its guest runs, so BB Box is not reading it.")).toBeTruthy();
   expect(unknownPageView.queryByText(/misty-alder is not running/)).toBeNull();
+  expect(unknownPageView.getByText(/Stopping it turns it off and what is in its memory is lost, unless it answers at the stop/)).toBeTruthy();
+
+  fireEvent.click(unknownPageView.getByRole("button", { name: "Stop again…" }));
+  expect(unknownStopCalls).toBe(0);
+  const stopAgainDialog = await screen.findByRole("alertdialog", { name: "Stop misty-alder?" });
+  expect(stopAgainDialog.textContent).toContain("Stopping it turns it off and what is in its memory is lost, unless it answers at the stop.");
+  fireEvent.click(within(stopAgainDialog).getByRole("button", { name: "Stop" }));
+  await waitFor(() => expect(unknownStopCalls).toBe(1));
 });
