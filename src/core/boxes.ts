@@ -6238,6 +6238,10 @@ export class Boxes {
     await this.#deps.kv.set(envFileKey(box.id), stamp).catch((error) => this.#deps.logError("record the env file stamp", error));
   }
 
+  async refreshEnvFiles(signal?: AbortSignal): Promise<void> {
+    await this.#refreshEnvFiles(signal);
+  }
+
   async #refreshEnvFiles(signal?: AbortSignal): Promise<void> {
     const fresh = Symbol();
     const holderRefreshes: Promise<void>[] = [];

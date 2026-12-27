@@ -14,6 +14,7 @@ import { GENERAL_SECRETS, MAX_BOX_FILES, MAX_BOX_FILE_BYTES, contentKey, pathPro
 import { PRESETS, belowLeast, describeSize, fits, kindSizes, type KindSizesChange, type Preset, type SizeChange, type SizeChanges } from "./sizes.ts";
 import { PRODUCT } from "../brand.ts";
 import { KEPT_NOT_USED, keyPath, ordinal, unknownKey, unnamedValue, type ProblemAt, type UnnamedProblem } from "./problems.ts";
+import { MAX_VARIABLE_NAMES, MAX_VARIABLE_PROJECTS, VARIABLE_NAME } from "./variables.ts";
 
 export const SCHEMA = 1;
 
@@ -311,6 +312,14 @@ export interface MonitorSettings {
   readonly boxHistory?: boolean;
 }
 
+/** Variables passed to commands in a project's boxes. */
+export interface ProjectVariablesConfig {
+  /** Variable names from BB that commands in this project's boxes get, beside Git access. */
+  readonly names?: readonly string[];
+  /** Whether commands in this project's boxes get GH_TOKEN and the four GIT_* identity names by default. True when left out. */
+  readonly git?: boolean;
+}
+
 export interface ConfigDocument {
   /** The document's format: 1. */
   readonly schema: typeof SCHEMA;
@@ -326,6 +335,8 @@ export interface ConfigDocument {
   readonly images?: Readonly<Record<string, ImageConfig>>;
   /** The Monitor (066): machine status in BB's sidebar footer, and background monitoring of BB's server. */
   readonly monitor?: MonitorSettings;
+  /** Variables passed to commands in each project's boxes, by BB project ID (155). */
+  readonly variables?: Readonly<Record<string, ProjectVariablesConfig>>;
 }
 
 /** Secret values by backend ID and field. Never leaves bb-box. */
@@ -514,7 +525,9 @@ export type SecretChanges = Readonly<Record<string, Readonly<Record<string, stri
  * problems block the write.
  */
 const MONITOR_SETTINGS = "There are enabled, refreshIntervalSeconds, backgroundMonitoring, pressureNotifications and boxHistory.";
-const TOP_LEVEL_SETTINGS = "It has backends, kinds, general, images and monitor.";
+const TOP_LEVEL_SETTINGS = "It has backends, kinds, general, images, monitor and variables.";
+const VARIABLES_ENTRY_SETTINGS = "A project's variables entry has names and git.";
+const VARIABLE_PROJECT_ID = /^[A-Za-z0-9._:-]+$/;
 const GENERAL_SETTINGS = "There are boxesPerThread, enrol, defaultKind, files, video, nightlyImages, identityResetBackends, testDevice, wholeCards, encoderLedger, iosEncoder, tailnet and snapshots.";
 const IMAGE_SETTINGS = "It has kinds, script, check, bake, projects, source and updated.";
 const SIZE_SETTINGS = "A size has cores, memoryMiB and diskGiB.";
@@ -542,6 +555,71 @@ function readMonitor(input: unknown, problem: ProblemAt): MonitorSettings | null
     } else problem(`monitor.${key}`, `There is no monitor setting "${key}". ${MONITOR_SETTINGS}`, unknownKey("monitor", Object.keys(input), key, MONITOR_SETTINGS));
   }
   return Object.keys(monitor).length ? (monitor as MonitorSettings) : null;
+}
+
+function readVariables(input: unknown, problem: ProblemAt): Readonly<Record<string, ProjectVariablesConfig>> | undefined {
+  if (input === undefined) return undefined;
+  if (!isRecord(input)) {
+    problem("variables", "variables must be an object with an entry per BB project, by its ID.");
+    return undefined;
+  }
+  const entries = Object.entries(input);
+  const projectKeys = Object.keys(input);
+  if (entries.length > MAX_VARIABLE_PROJECTS) {
+    problem("variables", `Give variables for at most ${MAX_VARIABLE_PROJECTS} projects.`);
+  }
+  const variables: Record<string, ProjectVariablesConfig> = {};
+  for (const [projectId, value] of entries.slice(0, MAX_VARIABLE_PROJECTS)) {
+    const unnamedProjectPath = keyPath("variables", projectKeys, projectId);
+    if (!projectId || projectId.trim() !== projectId || projectId.length > 200 || !VARIABLE_PROJECT_ID.test(projectId)) {
+      problem(`variables.${projectId}`, "A variables key must be a BB project ID.", unknownKey("variables", projectKeys, projectId, "Each key is a BB project ID."));
+      continue;
+    }
+    if (!isRecord(value)) {
+      problem(`variables.${projectId}`, "A project's variables entry must be an object with names and git.", unnamedValue(unnamedProjectPath, "A project's variables entry must be an object with names and git."));
+      continue;
+    }
+    const entryKeys = Object.keys(value);
+    for (const key of entryKeys) {
+      if (key !== "names" && key !== "git") {
+        problem(`variables.${projectId}.${key}`, `A project's variables entry has no "${key}". ${VARIABLES_ENTRY_SETTINGS}`, unknownKey(unnamedProjectPath, entryKeys, key, VARIABLES_ENTRY_SETTINGS));
+      }
+    }
+    let git: boolean | undefined;
+    if (value.git !== undefined && value.git !== null) {
+      if (typeof value.git === "boolean") git = value.git;
+      else problem(`variables.${projectId}.git`, "git is true or false.", unnamedValue(`${unnamedProjectPath}.git`, "git is true or false."));
+    }
+    let names: string[] | undefined;
+    if (value.names !== undefined && value.names !== null) {
+      if (!Array.isArray(value.names)) {
+        problem(`variables.${projectId}.names`, "names is a list of variable names.", unnamedValue(`${unnamedProjectPath}.names`, "names is a list of variable names."));
+      } else {
+        const valid: string[] = [];
+        let bad = false;
+        for (const item of value.names) {
+          if (typeof item === "string" && VARIABLE_NAME.test(item)) valid.push(item);
+          else bad = true;
+        }
+        if (bad) {
+          const rule = "Each variable name starts with a letter or underscore, followed by letters, digits and underscores.";
+          problem(`variables.${projectId}.names`, rule, unnamedValue(`${unnamedProjectPath}.names`, rule));
+        }
+        const unique = [...new Set(valid)].sort();
+        if (unique.length > MAX_VARIABLE_NAMES) {
+          const rule = `Give at most ${MAX_VARIABLE_NAMES} variable names for a project.`;
+          problem(`variables.${projectId}.names`, rule, unnamedValue(`${unnamedProjectPath}.names`, rule));
+        }
+        if (unique.length) names = unique.slice(0, MAX_VARIABLE_NAMES);
+      }
+    }
+    const cleaned: ProjectVariablesConfig = {
+      ...(names?.length ? { names } : {}),
+      ...(git === false ? { git: false } : {}),
+    };
+    if (Object.keys(cleaned).length) variables[projectId] = cleaned;
+  }
+  return variables;
 }
 
 export const BACKEND_KNOWN_KEYS = ["id", "type", "label", "enabled", "fields", "warm", "projects", "kinds", "onlyWhenNamed", "hosts"] as const;
@@ -601,7 +679,7 @@ export function readDraft(
     problem("", "The configuration must be a JSON object with backends, kinds and general.");
     return { document: emptyDocument(), secrets, problems };
   }
-  const known = new Set(["schema", "revision", "backends", "kinds", "general", "images", "monitor"]);
+  const known = new Set(["schema", "revision", "backends", "kinds", "general", "images", "monitor", "variables"]);
   for (const key of Object.keys(input)) if (!known.has(key)) problem(key, `There is no "${key}" in the configuration. ${TOP_LEVEL_SETTINGS}`, unknownKey("", Object.keys(input), key, TOP_LEVEL_SETTINGS));
   if (input.schema !== undefined && input.schema !== SCHEMA) {
     problem("schema", `This ${PRODUCT} reads schema ${SCHEMA}, not ${String(input.schema)}.`, unnamedValue("schema", `This ${PRODUCT} reads schema ${SCHEMA}, and the file names another.`));
@@ -702,8 +780,9 @@ export function readDraft(
     }
   }
   const monitor = readMonitor(input.monitor, problem);
+  const variables = readVariables(input.variables, problem);
   return {
-    document: { schema: SCHEMA, revision, backends, kinds, general: general as GeneralSettings, ...(Object.keys(images).length ? { images } : {}), ...(monitor ? { monitor } : {}) },
+    document: { schema: SCHEMA, revision, backends, kinds, general: general as GeneralSettings, ...(Object.keys(images).length ? { images } : {}), ...(monitor ? { monitor } : {}), ...(variables !== undefined ? { variables } : {}) },
     secrets,
     problems,
   };

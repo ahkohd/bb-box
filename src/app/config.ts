@@ -2,7 +2,7 @@
 // server gives, and building the drafts the page sends back (029).
 
 import type { MachineSize, FieldValue, GpuPart, WarmShortfall } from "../backends/types.ts";
-import type { BackendConfig, ConfigDocument, KindConfig, Problem, SecretState, SnapshotSettings } from "../core/document.ts";
+import type { BackendConfig, ConfigDocument, KindConfig, Problem, ProjectVariablesConfig, SecretState, SnapshotSettings } from "../core/document.ts";
 import type { Preset } from "../core/sizes.ts";
 import type { ConfigState, FieldView } from "../plugin/configuration.ts";
 
@@ -167,6 +167,24 @@ export function withMonitor(document: ConfigDocument, patch: Partial<NonNullable
   for (const key of Object.keys(monitor)) if (monitor[key] === undefined) delete monitor[key];
   const { monitor: _previous, ...rest } = document;
   return Object.keys(monitor).length ? { ...rest, monitor } : rest;
+}
+
+export function withProjectVariables(
+  document: ConfigDocument,
+  projectId: string,
+  patch: { readonly names?: readonly string[]; readonly git?: boolean },
+): ConfigDocument {
+  const current = document.variables?.[projectId];
+  const names = patch.names !== undefined ? [...new Set(patch.names)].sort() : [...(current?.names ?? [])].sort();
+  const git = patch.git !== undefined ? patch.git : current?.git !== false;
+  const nextVariables: Record<string, ProjectVariablesConfig> = { ...document.variables };
+  const entry: ProjectVariablesConfig = {
+    ...(names.length ? { names } : {}),
+    ...(git === false ? { git: false } : {}),
+  };
+  if (Object.keys(entry).length) nextVariables[projectId] = entry;
+  else delete nextVariables[projectId];
+  return { ...document, variables: nextVariables };
 }
 
 /** A backend's warm count for a kind, as the document has it. */

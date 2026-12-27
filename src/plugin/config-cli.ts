@@ -7,6 +7,7 @@ import { backendSecretFields, withoutSecretVersions, type BackendConfig, type Co
 import { digestOf } from "../core/saves.ts";
 import { PRESETS, type Preset } from "../core/sizes.ts";
 import type { ConfigState, Configuration, DriverView, FieldView } from "./configuration.ts";
+import type { VariablesState } from "./contract.ts";
 import {
   KINDS_FIELD,
   OPTIONS,
@@ -21,6 +22,7 @@ import {
   optionsOf,
   pairOf,
   parseDotenv,
+  projectIdOf,
   projectIdsOf,
   removeBackend,
   removeHost,
@@ -28,6 +30,8 @@ import {
   setHost,
   setKind,
   setOptions,
+  setProjectVariables,
+  variableNamesOf,
   type BackendEdit,
   type Change,
   type Edited,
@@ -434,7 +438,21 @@ async function projectsOf(value: unknown, projects: () => Promise<readonly Proje
   return text.trim() ? projectIdsOf(text, await projects()) : [];
 }
 
-export function configCommands(configuration: Configuration, projects: () => Promise<readonly ProjectChoice[]> = async () => []) {
+const EMPTY_VARIABLES_STATE: VariablesState = {
+  configured: false,
+  readable: false,
+  projectsReadable: false,
+  systemNames: [],
+  projects: [],
+  extraProjects: [],
+  noticeNames: [],
+};
+
+export function configCommands(
+  configuration: Configuration,
+  projects: () => Promise<readonly ProjectChoice[]> = async () => [],
+  variablesState: () => Promise<VariablesState> = async () => EMPTY_VARIABLES_STATE,
+) {
   return {
     "backend list": cliCommand({
       summary: "List the configuration's backends, in the order a new box tries them: each one's switch, state, kinds, boxes and last check.",
@@ -719,6 +737,108 @@ export function configCommands(configuration: Configuration, projects: () => Pro
         const names = (positionals.options ?? []) as string[];
         for (const name of names) optionNamed(name);
         return save(configuration, { command: "option unset", submission: { names }, build: (document) => setOptions(document, [], new Map(), names), options }, ctx.signal);
+      },
+    }),
+    "variables list": cliCommand({
+      summary: "List, by project, the BB variable names passed to boxes' commands, the names BB has that are not passed, and set names BB does not have now.",
+      options: {
+        ...jsonOption,
+        project: { type: "string", placeholder: "project", description: "One BB project, by name or ID." },
+      },
+      async run({ options }) {
+        const vars = await variablesState();
+        const filterId =
+          options.project !== undefined
+            ? projectIdOf(
+                String(options.project),
+                vars.projects.map(({ id, name }) => ({ id, name })),
+                vars.extraProjects.map((each) => each.id),
+              )
+            : null;
+        const listedProjects = filterId ? vars.projects.filter((project) => project.id === filterId) : vars.projects;
+        const listedExtra = filterId ? vars.extraProjects.filter((project) => project.id === filterId) : vars.extraProjects;
+        const notice = !vars.configured && vars.noticeNames.length ? { notPassed: vars.noticeNames } : null;
+        if (options.json) {
+          return json({
+            configured: vars.configured,
+            readable: vars.readable,
+            projectsReadable: vars.projectsReadable,
+            notice,
+            projects: listedProjects.map((project) => ({
+              id: project.id,
+              name: project.name,
+              readable: project.readable,
+              git: project.git,
+              configured: project.configuredNames,
+              passed: project.passed,
+              notPassed: project.notPassed,
+              missing: project.missing,
+            })),
+            ...(listedExtra.length
+              ? {
+                  extraProjects: listedExtra.map((project) => ({
+                    id: project.id,
+                    git: project.git,
+                    configured: project.configuredNames,
+                  })),
+                }
+              : {}),
+          });
+        }
+        const lines: string[] = [];
+        if (notice) {
+          lines.push(`BB has variables that boxes' commands do not get: ${notice.notPassed.join(", ")}. Settings are in ${PRODUCT}'s settings under Variables.`);
+        }
+        if (!vars.projectsReadable) lines.push("BB did not list its projects.");
+        if (!vars.readable) lines.push("BB did not list its variable names.");
+        for (const project of listedProjects) {
+          lines.push(`${project.name} (${project.id}): git ${project.git ? "on" : "off"}`);
+          if (!project.readable) {
+            lines.push("  BB did not answer for this project's variables.");
+            if (project.configuredNames.length) lines.push(`  set: ${project.configuredNames.join(", ")}`);
+          } else {
+            lines.push(`  passed: ${project.passed.length ? project.passed.join(", ") : "none"}`);
+            lines.push(`  not passed: ${project.notPassed.length ? project.notPassed.join(", ") : "none"}`);
+            if (project.missing.length) lines.push(`  not in BB now: ${project.missing.join(", ")}`);
+          }
+        }
+        for (const project of listedExtra) {
+          lines.push(`${project.id} (not in BB now): git ${project.git ? "on" : "off"}`);
+          lines.push(`  set: ${project.configuredNames.length ? project.configuredNames.join(", ") : "none"}`);
+        }
+        if (!listedProjects.length && !listedExtra.length && vars.projectsReadable) {
+          lines.push("BB has no projects.");
+        }
+        return out(lines.join("\n"));
+      },
+    }),
+    "variables set": cliCommand({
+      summary: "Set which BB variable names and whether Git access are passed to commands in a project's boxes.",
+      positionals: [{ name: "project", description: "The BB project, by name or ID.", required: true }],
+      options: {
+        ...saveOptions,
+        names: { type: "string", placeholder: "names", description: "Variable names separated by commas. Replaces the list; an empty value clears it." },
+        git: { type: "enum", values: ["on", "off"], description: "Whether commands in the project's boxes get GH_TOKEN and the four GIT_* identity names by default." },
+      },
+      async run({ positionals, options }, ctx) {
+        if (options.names === undefined && options.git === undefined) {
+          throw new PluginCliError("Give --names or --git.", { code: "missing_required" });
+        }
+        const names = options.names !== undefined ? variableNamesOf(String(options.names)) : undefined;
+        const git = options.git !== undefined ? options.git === "on" : undefined;
+        const [knownProjects, currentState] = await Promise.all([projects(), configuration.state()]);
+        const extraIds = Object.keys(currentState.document.variables ?? {});
+        const projectId = projectIdOf(positionals.project, knownProjects, extraIds);
+        return save(
+          configuration,
+          {
+            command: "variables set",
+            submission: { projectId, ...(names !== undefined ? { names } : {}), ...(git !== undefined ? { git } : {}) },
+            build: (document) => setProjectVariables(document, projectId, { ...(names !== undefined ? { names } : {}), ...(git !== undefined ? { git } : {}) }),
+            options,
+          },
+          ctx.signal,
+        );
       },
     }),
   };

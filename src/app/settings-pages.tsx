@@ -27,6 +27,7 @@ import { backendLabel, isMachineDocker, kindName, plural } from "./settings-stat
 import { NetworkOptions } from "./settings-tailnet.tsx";
 import { FindSettings } from "./settings-find.tsx";
 import { AGENTS_MEMORY_LABEL, AGENTS_RESTORE_LABEL, SnapshotsOptions } from "./settings-snapshots.tsx";
+import { VariablesOptions } from "./settings-variables.tsx";
 
 function AtOnceSwitch({ label, description, settingKey, path, value, disabled, onChange }: { label: string; description?: ReactNode; settingKey: string; path: string; value: boolean; disabled?: boolean; onChange: (value: boolean) => void }) {
   const { instant } = useSettings();
@@ -327,10 +328,11 @@ function MonitorOptions() {
   );
 }
 
-const OPTION_TITLES: Readonly<Record<string, string>> = { boxes: "Boxes", images: "Images", snapshots: "Snapshots", devices: "Devices", network: "Network", monitor: "Monitor", configuration: "Configuration" };
+const OPTION_TITLES: Readonly<Record<string, string>> = { boxes: "Boxes", variables: "Variables", images: "Images", snapshots: "Snapshots", devices: "Devices", network: "Network", monitor: "Monitor", configuration: "Configuration" };
 
 const OPTION_DESCRIPTIONS: Readonly<Record<string, string>> = {
   boxes: "What a thread gets, how many, and what every box has.",
+  variables: "Which of BB's variables each project's boxes get in commands. Each switch saves at once.",
   images: "What new boxes start from: BB Box's standard images, and your projects' own.",
   snapshots: "How many snapshots a box holds, how full a host's storage may get, and what paid snapshots may cost.",
   devices: "iOS and Android devices in boxes.",
@@ -349,6 +351,7 @@ export function OptionPage({ id }: { id: string }) {
     <div className="space-y-6">
       <PageHeader title={optionTitle(id)} description={<><p>{OPTION_DESCRIPTIONS[id]}</p>{id === "boxes" || id === "images" || id === "snapshots" || id === "network" || id === "monitor" ? <p className="mt-1">{SAVING_RULE}</p> : null}</>} />
       {id === "boxes" ? <BoxesOptions /> : null}
+      {id === "variables" ? <VariablesOptions /> : null}
       {id === "images" ? <ImagesOptions /> : null}
       {id === "snapshots" ? <SnapshotsOptions agents={<AgentsSnapshotSwitches />} pictures={<SnapshotPicturesSwitch />} /> : null}
       {id === "devices" ? <DevicesOptions /> : null}
