@@ -10,7 +10,7 @@ import { cn } from "@/lib/utils";
 import type { Contract } from "../plugin/contract.ts";
 import type { BoxView } from "../plugin/views.ts";
 import { hasViewer, OPERATOR } from "./common.tsx";
-import { hostOf, notInSettings, releaseUnfinished, silentWhy, unreachableWhy } from "./box-words.ts";
+import { hostOf, notInSettings, releaseUnfinished, silentWhy, unansweredStart, unreachableWhy } from "./box-words.ts";
 import { pageUrl } from "./desktop.tsx";
 import { CameraGlyph, FolderGlyph, TerminalGlyph } from "./glyphs.tsx";
 import { openWords, screenGlyph, type BoxOpens } from "./box-opens.tsx";
@@ -54,7 +54,7 @@ interface NewThreadDraft {
 const NO_DRAFT: NewThreadDraft = { prompt: "", starting: false, error: null };
 
 function isSettling(box: BoxView): boolean {
-  return box.state === "acquiring" || box.state === "starting" || box.state === "stopping" || box.state === "releasing";
+  return (box.state === "acquiring" || box.state === "starting" || box.state === "stopping" || box.state === "releasing") && !unansweredStart(box);
 }
 
 function GatedItem({ why, icon, words, onSelect }: { why: string | null; icon: ReactNode; words: string; onSelect: () => void }) {
@@ -132,6 +132,7 @@ export function BoxMenu({
   const machine = of.owner === "yours" ? of : null;
   const onPage = place === "page";
   const ready = box.state === "ready";
+  const unanswered = unansweredStart(box);
   const managed = !thread?.held;
   const unreachable = unreachableWhy(box);
   const gone = notInSettings(box);
@@ -226,8 +227,8 @@ export function BoxMenu({
             <GatedItem why={silent} icon={<Icon name="MessageSquarePlus" fallback="Plus" aria-hidden />} words="New thread…" onSelect={() => setNewThread(NO_DRAFT)} />
           ) : null}
           {opensSomething ? <DropdownMenuSeparator /> : null}
-          {managed && stops && ready ? <GatedItem why={unreachable} icon={<Icon name="Square" aria-hidden />} words="Stop" onSelect={stop} /> : null}
-          {managed && stops && box.state === "stopped" ? <GatedItem why={unreachable} icon={<Icon name="Play" aria-hidden />} words="Start" onSelect={start} /> : null}
+          {managed && stops && (ready || unanswered) ? <GatedItem why={unreachable} icon={<Icon name="Square" aria-hidden />} words="Stop" onSelect={stop} /> : null}
+          {managed && stops && (box.state === "stopped" || unanswered) ? <GatedItem why={unreachable} icon={<Icon name="Play" aria-hidden />} words="Start" onSelect={start} /> : null}
           {managed && resizes ? <GatedItem why={unreachable} icon={<Icon name="Maximize2" aria-hidden />} words="Resize…" onSelect={() => onResizing(true)} /> : null}
           {takeSnapshot ? <GatedItem why={takeSnapshot.why} icon={<CameraGlyph />} words="Take snapshot…" onSelect={takeSnapshot.take} /> : null}
           {check ? (

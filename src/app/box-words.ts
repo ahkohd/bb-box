@@ -113,6 +113,10 @@ export function notAnswering(box: Pick<BoxView, "reach">): ReachOf<"not-answerin
   return box.reach?.is === "not-answering" ? box.reach : null;
 }
 
+export function unansweredStart(box: Pick<BoxView, "state" | "reach">): boolean {
+  return box.state === "starting" && box.reach?.is === "not-answering";
+}
+
 export function unreachableWhy(box: Pick<BoxView, "reach">): string | null {
   if (notInSettings(box)) return "Its backend is not in settings";
   const silent = backendSilent(box);
@@ -196,7 +200,7 @@ export function headline(box: BoxView, now: number, titles: ThreadTitles): Headl
   if (release) return { tone: "bad", words: RELEASE_DID_NOT_FINISH, detail: release.at !== null ? [ago(release.at, now)] : [] };
   if ((box.reach?.is === "not-in-settings" || box.reach?.is === "backend-silent") && box.state !== "releasing") return { tone: "warn", words: "Not checked", detail: [lastSeen(box, box.reach.lastAnswered, now)] };
   const silent = notAnswering(box);
-  if (silent) return { tone: "warn", words: "Not answering", detail: [silent.lastAnswered !== null ? lastSeen(box, silent.lastAnswered, now) : `since ${clock(silent.since)}`] };
+  if (silent) return { tone: "warn", words: "Not answering", detail: [silent.lastAnswered !== null && !unansweredStart(box) ? lastSeen(box, silent.lastAnswered, now) : `since ${clock(silent.since)}`] };
   switch (box.state) {
     case "acquiring":
     case "starting":
@@ -248,16 +252,22 @@ function asSentence(words: string): string {
   return !trimmed || /[.!?)]$/.test(trimmed) ? trimmed : `${trimmed}.`;
 }
 
-function stateMatches(observed: Observation | null, operation: LastFailed["operation"], state: BoxView["state"]): boolean {
+function stateMatches(observed: Observation | null, operation: LastFailed["operation"], box: Pick<BoxView, "state" | "reach">): boolean {
+  const state = box.state;
+  const unanswered = unansweredStart(box);
   switch (observed?.state) {
     case "running":
-      return state === "ready";
+      return state === "ready" || unanswered;
     case "stopped":
       return state === "stopped";
     case "gone":
       return state === "gone";
     default:
-      return operation === "stop" ? state === "ready" : operation === "start" ? state === "stopped" : state === "ready" || state === "stopped";
+      return operation === "stop"
+        ? state === "ready" || unanswered
+        : operation === "start"
+          ? state === "stopped" || unanswered
+          : state === "ready" || state === "stopped" || unanswered;
   }
 }
 
@@ -288,7 +298,7 @@ export function failedNotice(box: BoxView, now: number): FailedNotice | null {
     };
   }
   const failed = box.log?.lastFailed;
-  if (!failed || failed.operation === "release" || overtaken(failed, box) || !stateMatches(failed.observed, failed.operation, box.state)) return null;
+  if (!failed || failed.operation === "release" || overtaken(failed, box) || !stateMatches(failed.observed, failed.operation, box)) return null;
   const then = failed.operation === "resize" ? partsWords(failed.parts) : observedWords(failed.observed, failed.operation);
   return { operation: failed.operation, heading: OPERATION_TITLES[failed.operation], title: `${OPERATION_TITLES[failed.operation]} ${ago(failed.at, now)}`, words: asSentence(failed.words ?? ""), then };
 }

@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import type { BoxView } from "../plugin/views.ts";
 import { FolderGlyph, MonitorGlyph, PhoneGlyph, TerminalGlyph } from "./glyphs.tsx";
 import { screensOf, screenWord, type Screen } from "./screens.ts";
+import { unansweredStart } from "./box-words.ts";
 import { canOpenFiles, offersFiles } from "./files-open.ts";
 import { canOpenTerminal } from "./terminal.tsx";
 
@@ -38,7 +39,9 @@ const NOT_READY_WORDS: Record<Exclude<BoxView["state"], "ready">, string> = {
 };
 
 export function whyClosed(box: BoxView): string | null {
-  return box.state === "ready" ? null : `${box.name} ${NOT_READY_WORDS[box.state]}`;
+  if (box.state === "ready") return null;
+  if (unansweredStart(box)) return `${box.name} does not answer`;
+  return `${box.name} ${NOT_READY_WORDS[box.state]}`;
 }
 
 export function openActions(box: BoxView, opens: BoxOpens): OpenAction[] {

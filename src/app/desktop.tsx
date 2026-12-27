@@ -53,7 +53,7 @@ import { BoxPage, Loading, NotHere, THREADS_RECHECK_MS, useBoxPage } from "./box
 import { BoxListSkeleton, BoxRowsSkeleton, LoadFailed, NewBoxButtonSpace, SnapshotsSkeleton, WhileLoading } from "./loading-states.tsx";
 import { busyUntil, type ShownBusy } from "./row-line.ts";
 import { useWakeAt } from "./row-status.tsx";
-import { silentWhy } from "./box-words.ts";
+import { silentWhy, unansweredStart } from "./box-words.ts";
 import { THIS_BOX_THREAD, threadTitle, ThreadWorking, UNTITLED_THREAD } from "./thread-chips.tsx";
 import { chosenThreadTitle } from "../plugin/thread-on-box.ts";
 import { BarNumbers, OtherViews, otherViewsNow, useBarNumbersShown, ViewSwitchButton } from "./view-bar.tsx";
@@ -1731,6 +1731,9 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
   } else if (box && screen === "desktop" && !hasDesktop) {
     tone = "off";
     words = "No desktop";
+  } else if (box && unansweredStart(box)) {
+    tone = "warn";
+    words = "Not answering";
   } else if (box && box.state !== "ready") {
     tone = box.state === "stopped" ? "off" : box.state === "failed" || box.state === "gone" ? "bad" : "busy";
     words = statusOf(box, Date.now()).items[0]?.text ?? box.state;
@@ -1974,6 +1977,16 @@ function DesktopViewerAs({ threadId, boxId, newTab, onBack, screen = null, openS
           >
             {box.name} is stopped.
           </Notice>
+        ) : unansweredStart(box) ? (
+          <Notice
+            action={
+              <Button type="button" variant="outline" size="sm" className="h-7" disabled={acting} onClick={() => void act(() => rpc.call("refresh", { threadId, box: boxId }))}>
+                Check now
+              </Button>
+            }
+          >
+            {silentWhy(box)}
+          </Notice>
         ) : box.state === "acquiring" || box.state === "starting" ? (
           <Notice detail={box.stopped ?? "The desktop shows once it is ready."}>{box.name} is starting…</Notice>
         ) : box.state === "failed" ? (
@@ -2188,7 +2201,7 @@ function ScreenChooser({ threadId, action }: { threadId: string; action: ScreenA
   const shown = useStillShown(only, !!state && !offered.length);
   const title = !state ? null : shown ? screenWord(shown, screenHere(shown)) : ACTION_TITLES[action];
   useRetitleBareTabByWhatItShows(action, title);
-  useNow(offered.some((box) => box.state === "acquiring" || box.state === "starting"), 1000);
+  useNow(offered.some((box) => (box.state === "acquiring" || box.state === "starting") && !unansweredStart(box)), 1000);
   if (shown) return <DesktopViewer key={shown.id} threadId={threadId} boxId={shown.id} newTab screen={screenHere(shown)} openScreen={openScreen} />;
   const noun = action === DEVICE_ACTION ? "device" : "desktop";
   return (
@@ -2465,7 +2478,7 @@ function BoxList({ opening }: { opening?: BoxesTab }) {
   const threads = entries.filter((entry) => entry.owner !== "yours");
   const threadIds = [...new Set(threads.map((entry) => entry.threadId))];
   const titles = useThreadTitles(threadIds);
-  const moving = entries.some((entry) => entry.box.state === "acquiring" || entry.box.state === "starting" || entry.box.state === "stopping") || machines.some((entry) => entry.box.state === "acquiring" || entry.box.state === "starting");
+  const moving = entries.some((entry) => (entry.box.state === "acquiring" || entry.box.state === "starting" || entry.box.state === "stopping") && !unansweredStart(entry.box)) || machines.some((entry) => (entry.box.state === "acquiring" || entry.box.state === "starting") && !unansweredStart(entry.box));
   const ticked = useNow(true, moving ? 1000 : LIST_CLOCK_MS);
   const woken = useWakeAt(soonestUntil(entries));
   const now = Math.max(ticked, woken);

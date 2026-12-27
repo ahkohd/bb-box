@@ -48,7 +48,7 @@ import {
 } from "./kept.ts";
 import { BoxLine } from "./desktop.tsx";
 import { BoxName, type PageLink } from "./box-nav.tsx";
-import { silentWhy } from "./box-words.ts";
+import { silentWhy, unansweredStart } from "./box-words.ts";
 import { XTERM_CSS } from "./xterm-css.ts";
 import { TerminalGlyph } from "./glyphs.tsx";
 
@@ -423,7 +423,7 @@ function TerminalChooser({ threadId }: { threadId: string }) {
     ...(state?.boxes.filter((box) => box.terminal) ?? []),
   ];
   useNow(
-    boxes.some((box) => box.state === "acquiring" || box.state === "starting"),
+    boxes.some((box) => (box.state === "acquiring" || box.state === "starting") && !unansweredStart(box)),
     1000,
   );
   const shown = useStillShown(
@@ -630,6 +630,9 @@ export function BoxTerminal({
     // Released: as the desktop's tab says it, not "Connecting…".
     tone = "off";
     words = state?.transferredTo ? "Transferred" : "Released";
+  } else if (box && unansweredStart(box)) {
+    tone = "warn";
+    words = "Not answering";
   } else if (box && box.state !== "ready") {
     tone =
       box.state === "stopped"
@@ -728,6 +731,16 @@ export function BoxTerminal({
             }
           >
             {box.name} is stopped.
+          </Notice>
+        ) : unansweredStart(box) ? (
+          <Notice
+            action={
+              <Button type="button" variant="outline" size="sm" className="h-7" disabled={acting} onClick={() => void check()}>
+                Check now
+              </Button>
+            }
+          >
+            {silentWhy(box)}
           </Notice>
         ) : box.state !== "ready" ? (
           <Notice>

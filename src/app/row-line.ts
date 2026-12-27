@@ -2,7 +2,7 @@ import type { Busy } from "../monitor/busy.ts";
 import { BUSY_FRESH_MS } from "../monitor/busy-times.ts";
 import type { BoxView } from "../plugin/views.ts";
 import type { Tone } from "./common.tsx";
-import { backendNotice, backendSilent, busyWords, failedNotice, notAnswering, reachNotice, releaseFailure, rowAgo, rowSpan, settingsNotice, startingSince, upSince } from "./box-words.ts";
+import { backendNotice, backendSilent, busyWords, clock, failedNotice, notAnswering, reachNotice, releaseFailure, rowAgo, rowSpan, settingsNotice, startingSince, unansweredStart, upSince } from "./box-words.ts";
 import { joinAdvice, joinWords } from "./first-run.tsx";
 import { joiningWords, silentSinceWords, tryWords } from "../core/join-tries.ts";
 import { holdsNoCardWhileStopped, HOLDS_NO_CARD } from "../plugin/gpu-page.ts";
@@ -82,6 +82,11 @@ function reachLine(box: BoxView, now: number): RowLine | null {
   if (box.state === "releasing") return null;
   const reach = reachItem(box, now);
   if (!reach) return null;
+  if (unansweredStart(box)) {
+    const silent = notAnswering(box);
+    const since: RowItem[] = silent ? [{ text: `since ${clock(silent.since)}` }] : [];
+    return { tone: "warn", items: [{ text: "Not answering", tone: "warn" }, ...failureItems(box, now), reach.item, ...since] };
+  }
   const lastSeen: RowItem[] = reach.lastAnswered !== null ? [{ text: rowAgo(reach.lastAnswered, now) }] : [];
   return { tone: "warn", items: [{ text: `Last seen ${box.state}` }, ...failureItems(box, now), reach.item, ...lastSeen] };
 }

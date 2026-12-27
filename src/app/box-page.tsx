@@ -56,6 +56,7 @@ import {
   startSteps,
   stepName,
   stepTime,
+  unansweredStart,
   unreachableWhy,
   type ThreadTitles,
 } from "./box-words.ts";
@@ -98,7 +99,7 @@ export function useBoxPage(boxId: string, { recheckThreads = false }: { recheckT
 }
 
 function isMoving(box: BoxView): boolean {
-  return box.state === "acquiring" || box.state === "starting" || box.state === "stopping";
+  return (box.state === "acquiring" || box.state === "starting" || box.state === "stopping") && !unansweredStart(box);
 }
 
 export function Trail({ back, here }: { back: WayBackTo; here: string }) {
@@ -258,9 +259,13 @@ function Header({ page, box, route, now, titles, actions, menu }: { page: BoxPag
   const unreachable = unreachableWhy(box);
   const stops = (box.canStopStart || notInSettings(box)) && box.state !== "releasing";
   const views = boxViews(box);
-  const starts = stops && box.state === "stopped";
-  const stopsNow = stops && (box.state === "ready" || box.state === "stopping");
-  const off = [...views.flatMap((view) => (view.why ? [{ name: view.words, why: view.why }] : [])), ...(unreachable && (starts || stopsNow) ? [{ name: starts ? "Start" : "Stop", why: unreachable }] : [])];
+  const starts = stops && (box.state === "stopped" || unansweredStart(box));
+  const stopsNow = stops && (box.state === "ready" || box.state === "stopping" || unansweredStart(box));
+  const off = [
+    ...views.flatMap((view) => (view.why ? [{ name: view.words, why: view.why }] : [])),
+    ...(unreachable && starts ? [{ name: "Start", why: unreachable }] : []),
+    ...(unreachable && stopsNow ? [{ name: "Stop", why: unreachable }] : []),
+  ];
   const reasons = offWords(off);
   return (
     <header>
@@ -383,9 +388,9 @@ export function Notices({ page, box, now, actions, announce }: { page: BoxPageSt
         )
       ) : failed.operation === "resize" ? (
         <SmallButton words="Resize…" why={unreachable} onClick={actions.resize} />
-      ) : failed.operation === "stop" && box.state === "ready" ? (
+      ) : failed.operation === "stop" && (box.state === "ready" || unansweredStart(box)) ? (
         <SmallButton words="Stop again" why={unreachable} disabled={actions.busy !== null} onClick={() => actions.act("stop")} />
-      ) : failed.operation === "start" && box.state === "stopped" ? (
+      ) : failed.operation === "start" && (box.state === "stopped" || unansweredStart(box)) ? (
         <SmallButton words="Start again" why={unreachable} disabled={actions.busy !== null} onClick={() => actions.act("start")} />
       ) : null;
     const words = [failed.words, failed.then].filter(Boolean).join(" ");
@@ -835,7 +840,7 @@ export function BoxPage({ route }: { route: BoxPageRoute }) {
       triggerRef={menuTrigger}
     />
   );
-  const starting = box.state === "acquiring" || (box.state === "starting" && !restoring);
+  const starting = box.state === "acquiring" || (box.state === "starting" && !restoring && !unansweredStart(box));
   const failed = box.state === "failed";
   const problem = yours ? machineActions.problem : threadActions.problem;
   return (
@@ -856,7 +861,7 @@ export function BoxPage({ route }: { route: BoxPageRoute }) {
           box={box}
           mates={page.gpuMates ?? []}
           monitor={page.monitor}
-          busy={box.state === "starting" || box.state === "stopping" || actions.busy !== null}
+          busy={(box.state === "starting" && !unansweredStart(box)) || box.state === "stopping" || actions.busy !== null}
           onChange={() => {
             setResizeAt("gpu");
             setResizing(true);
