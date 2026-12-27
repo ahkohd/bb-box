@@ -417,11 +417,11 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
       const found = await boxes.find(boxId);
       if (!found || !listed(found)) return { ...NOT_HERE, ended: app.boxLog.ended(boxId) };
       const yours = found.threadId === OPERATOR;
-      const [thread, threads, monitor, snapshotsView, all] = await Promise.all([app.holderOf(found).catch(() => null), app.threadsOn(found).catch(() => []), monitorReach(found), snapshotsOf(found), boxes.all()]);
+      const [thread, threads, monitor, snapshotsView, all, unpassedVariables] = await Promise.all([app.holderOf(found).catch(() => null), app.threadsOn(found).catch(() => []), monitorReach(found), snapshotsOf(found), boxes.all(), app.unpassedVariables(found)]);
       const view = app.view(found);
       const mates = gpuMates(view, all.filter((box) => listed(box)).map((box) => app.view(box)));
       const events = eventsOf(found.id, EVENTS_AT_FIRST);
-      return { box: view, threadId: found.threadId, owner: yours ? "yours" : "thread", thread, threads, monitor, deviceFailed: deviceFailed(found), ended: null, snapshots: snapshotsView, busy: app.history.busy(found), ...(mates.length ? { gpuMates: mates } : {}), events: events.events, eventsTotal: events.total };
+      return { box: view, threadId: found.threadId, owner: yours ? "yours" : "thread", thread, threads, monitor, deviceFailed: deviceFailed(found), ended: null, snapshots: snapshotsView, busy: app.history.busy(found), ...(mates.length ? { gpuMates: mates } : {}), events: events.events, eventsTotal: events.total, ...(unpassedVariables.length ? { unpassedVariables } : {}) };
     },
     async stats(options) {
       return await boxStats(statsSources(bb.sdk.threads, app), options);
@@ -566,6 +566,8 @@ export function registerRpc(bb: BbPluginApi, app: BbBox): void {
       return result;
     },
     "config.migrated.remove": async () => ({ removed: await app.configuration.removeMigrated(), state: await app.configuration.state() }),
+    "variables.state": (input) => app.variablesState(input?.fresh ? { fresh: true } : undefined),
+    "variables.dismissNotice": () => app.dismissVariablesNotice(),
     "docker.hosts": async (input) => {
       if (input?.recheck) app.dockerHosts.forget(input.recheck);
       return { hosts: await app.dockerHosts.list() };

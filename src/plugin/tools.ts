@@ -16,6 +16,7 @@ import { namedOnlyKindLine } from "../core/only-when-named.ts";
 import { boxFileSum, readStream, settlePart, writePart, type FileSum } from "../core/copy.ts";
 import { SCAN_SCRIPT, draftImage } from "../core/draft.ts";
 import { JOB_DAYS, JOB_ID, newJobId } from "../core/in-box.ts";
+import { unpassedVariablesLine } from "../core/variables.ts";
 import { describeSize } from "../core/sizes.ts";
 import { listWords, type DeviceState } from "../core/device.ts";
 import { wholeCardsOffInList } from "../core/gpu.ts";
@@ -844,7 +845,8 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         // box_run would wait for enrolment anyway, so the result can say how it went.
         const enrolled = await boxes.enrolled(settled, signal);
         const booted = await deviceBooted(app, enrolled, signal);
-        return `${boxDetail(seenByAgent(enrolled), app.control(enrolled))}${deviceText(app, enrolled)}${spareRestoreWords(enrolled)}${booted}${next(...using(enrolled, app.backends.get(enrolled.backend)))}`;
+        const unpassed = unpassedVariablesLine(await app.unpassedVariables(enrolled));
+        return `${boxDetail(seenByAgent(enrolled), app.control(enrolled))}${unpassed ? `\n${unpassed}` : ""}${deviceText(app, enrolled)}${spareRestoreWords(enrolled)}${booted}${next(...using(enrolled, app.backends.get(enrolled.backend)))}`;
       } catch (error) {
         return failure(error, "Acquiring a box", ACQUIRE_HINTS);
       }
@@ -927,7 +929,8 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
           ? eventForAgent(event, box.agentError)
           : eventForAgent({ ...event, words: null, agentWords: null }));
         const recent = read && events.length ? `\n${historyText(box, events, RECENT_EVENTS, read.total)}` : "";
-        return `${boxDetail(seenByAgent(box), app.control(box), reach, app.boxes.stopTurnsOff(box))}${unavailable ? `\n${unavailable}` : ""}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
+        const unpassed = unpassedVariablesLine(await app.unpassedVariables(box));
+        return `${boxDetail(seenByAgent(box), app.control(box), reach, app.boxes.stopTurnsOff(box))}${unpassed ? `\n${unpassed}` : ""}${unavailable ? `\n${unavailable}` : ""}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
       } catch (error) {
         return failure(error, "Checking the box");
       }

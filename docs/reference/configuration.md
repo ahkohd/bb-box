@@ -15,6 +15,7 @@ bb-box's configuration is one document (029): `bb box config show --json` prints
 | `general` | `GeneralSettings` |  | Settings for every backend and kind. |
 | `images` | `Readonly<Record<string, ImageConfig>>` |  | Projects' images, by name (049). |
 | `monitor` | `MonitorSettings` |  | The Monitor (066): machine status in BB's sidebar footer, and background monitoring of BB's server. |
+| `variables` | `Readonly<Record<string, ProjectVariablesConfig>>` |  | Variables passed to commands in each project's boxes, by BB project ID (155). |
 
 ## Secrets
 
@@ -130,6 +131,15 @@ The Monitor (066): machine status in BB's sidebar footer for BB's server, your m
 | `backgroundMonitoring` | `boolean` | `false` | Whether bb-box checks BB's server's CPU and memory every 30 seconds while nobody looks, and keeps diagnostic logs for bb box monitor logs. Off unless set. |
 | `pressureNotifications` | `boolean` | `true` | Whether background monitoring shows a toast in BB when CPU or memory stays high, and when it recovers. On unless set off. |
 | `boxHistory` | `boolean` | `true` | Whether bb-box keeps each box's history: a light reading of every running box once a minute, kept 24 hours by the minute and 7 days by the hour, for the 1 h, 24 h and 7 d of a box's page (069). Off, nothing is read in the background, and what was kept stays until it ages out. On unless set off. |
+
+## variables
+
+Variables passed to commands in each project's boxes, by BB project ID (155). Boxes without a project and spares get only Git access; your own machines keep every name.
+
+| Key | Type | Default | What it is |
+| --- | --- | --- | --- |
+| `names` | `readonly string[]` |  | Variable names from BB that commands in this project's boxes get, beside Git access. |
+| `git` | `boolean` | `true` | Whether commands in this project's boxes get GH_TOKEN and the four GIT_* identity names by default. True when left out. |
 
 ## Each backend's fields
 

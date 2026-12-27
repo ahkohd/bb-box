@@ -12,10 +12,11 @@ import { Badge, StatusDot } from "./common.tsx";
 import { DESKTOP_PAGE, MACHINES_TAB } from "./desktop.tsx";
 import { SetupProgress } from "./first-run.tsx";
 import { FirstRunSection, JustReady, useHereHostId } from "./settings-first-run.tsx";
-import { BoxGlyph } from "./glyphs.tsx";
+import { BoxGlyph, LockGlyph } from "./glyphs.tsx";
 import { switchKey, useSettings } from "./settings-context.tsx";
 import { BOXES_PART, FILES_PART, MONITOR_PART, NETWORK_PART, SNAPSHOTS_PART } from "./settings-drafts.ts";
 import { snapshotsPast, snapshotsSummary } from "./settings-snapshots.tsx";
+import { variablesSummary } from "./settings-variables.tsx";
 import { IMPORT_PART } from "./settings-import.ts";
 import { BackendChips, Card, Chevron, FOCUS_RING, Group, NavRow, ProviderGlyph, RowButton, RowControl, RowNote, Rows, SavedTick, StateLine } from "./settings-parts.tsx";
 import { useRegistry } from "./settings-saving.tsx";
@@ -354,6 +355,7 @@ function Options() {
   const go = (id: string) => nav.go({ page: "option", id }, `option-${id}`);
   const rows: { id: string; icon: ReactNode; title: string; value: string; tone?: "warn" }[] = [
     { id: "boxes", icon: <BoxGlyph />, title: "Boxes", value: [`${defaultInfo ? kindName(state.kinds, defaultInfo) : general.defaultKind} by default`, general.boxesPerThread ? `${general.boxesPerThread} per thread` : "no limit per thread", plural(files, "file")].join(" · ") },
+    { id: "variables", icon: <LockGlyph className="size-4" />, title: "Variables", value: variablesSummary(state) },
     { id: "images", icon: <OptionIcon icon={Image01Icon} />, title: "Images", value: [general.nightlyImages ? "Rebuilt each night" : "Not rebuilt on a schedule", ...(failedImages ? [failedImages] : []), ...(projectImages ? [plural(projectImages, "project image")] : [])].join(" · "), ...(failedImages ? { tone: "warn" as const } : {}) },
     { id: "snapshots", icon: <OptionIcon icon={Camera01Icon} />, title: "Snapshots", value: snapshotsSummary(state), ...(snapshotsPast(state) ? { tone: "warn" as const } : {}) },
     { id: "devices", icon: <OptionIcon icon={SmartPhone01Icon} />, title: "Devices", value: `iOS video: ${iosEncoderWords(general.iosEncoder)}` },

@@ -29,6 +29,7 @@ import { snapshotCommands } from "./snapshot-cli.ts";
 import { gpuCommands } from "./gpu-cli.ts";
 import { toolsCommands } from "./tools-cli.ts";
 import { isGpuPart } from "../core/gpu.ts";
+import { unpassedVariablesLine } from "../core/variables.ts";
 import { snapshotStatusLine } from "./snapshot-words.ts";
 import { importChangeText } from "../app/settings-import.ts";
 import { PRODUCT } from "../brand.ts";
@@ -327,7 +328,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           options: { ...threadOption, ...jsonOption },
           async run({ options }, ctx) {
             const threadId = options.thread ?? ctx.threadId;
-            const audience = threadId ? await app.boxes.audienceNow(threadId, await projectOfThread(app, threadId, options.thread, ctx)) : EVERYONE;
+            const audience = threadId ? await app.boxes.audienceNow(threadId, await projectOfThread(app, threadId, options.thread, ctx).catch(() => null)) : EVERYONE;
             const kinds = await app.kinds(audience);
             if (options.json) return json(kinds);
             const kindsSet = app.kindsSet(audience).map(kindsSetWords);
@@ -410,10 +411,12 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           run: ({ positionals, options }, ctx) =>
             guard("Checking the box", async () => {
               const box = await boxes.refresh(threadOf(options.thread, ctx), positionals.box, ctx.signal);
-              if (options.json) return json(app.view(box));
+              const unpassed = await app.unpassedVariables(box);
+              if (options.json) return json({ ...app.view(box), ...(unpassed.length ? { unpassedVariables: unpassed } : {}) });
               const snapshots = snapshotStatusLine(box, app.snapshots.offerFor(app.backends.get(box.backend), box.kind), app.snapshots.seen({ is: "command" }, { box: { id: box.id, threadId: box.threadId, name: box.name }, runsOn: false }), app.snapshots.settings.perBox);
               const userspace = userspaceFixLine(box);
-              return out(`${boxDetail(box, app.control(box), app.reachOf(box), boxes.stopTurnsOff(box))}${userspace ? `\n${userspace}` : ""}${snapshots ? `\n${snapshots}` : ""}`);
+              const unpassedLine = unpassedVariablesLine(unpassed);
+              return out(`${boxDetail(box, app.control(box), app.reachOf(box), boxes.stopTurnsOff(box))}${unpassedLine ? `\n${unpassedLine}` : ""}${userspace ? `\n${userspace}` : ""}${snapshots ? `\n${snapshots}` : ""}`);
             }),
         }),
         run: cliCommand({
@@ -1025,7 +1028,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
           },
         }),
         ...(app.replyDrops ? replyDropCommands(app.replyDrops) : {}),
-        ...configCommands(app.configuration, () => app.projects()),
+        ...configCommands(app.configuration, () => app.projects(), () => app.variablesState({ fresh: true })),
         ...snapshotCommands(app),
         ...gpuCommands(app),
         ...toolsCommands(app),

@@ -1,7 +1,8 @@
 import { PluginCliError } from "@get-bb/plugin-sdk";
 import type { FieldValue, GpuPart } from "../backends/types.ts";
 import { gpuWhenNotAsked } from "../core/gpu.ts";
-import { GENERAL_DEFAULTS, KINDS_WITH_GPU_DEFAULT, MONITOR_DEFAULTS, WHOLE_CARDS_BY_DEFAULT, kindGpuDefaults, MONITOR_REFRESH_SECONDS, SNAPSHOT_DEFAULTS, SNAPSHOT_LIMITS, isCents, sizeChanges, type BackendConfig, type ConfigDocument, type HostConfig, type KindConfig, type SecretState } from "../core/document.ts";
+import { GENERAL_DEFAULTS, KINDS_WITH_GPU_DEFAULT, MONITOR_DEFAULTS, WHOLE_CARDS_BY_DEFAULT, kindGpuDefaults, MONITOR_REFRESH_SECONDS, SNAPSHOT_DEFAULTS, SNAPSHOT_LIMITS, isCents, sizeChanges, type BackendConfig, type ConfigDocument, type HostConfig, type KindConfig, type ProjectVariablesConfig, type SecretState } from "../core/document.ts";
+import { MAX_VARIABLE_NAMES, VARIABLE_NAME } from "../core/variables.ts";
 import { PRESETS, describeSize, kindSizes, type Preset, type SizeChange } from "../core/sizes.ts";
 import { DEFAULT_TAILNET_TAGS } from "../core/tailnet.ts";
 import type { FieldView } from "./configuration.ts";
@@ -41,6 +42,68 @@ export interface BackendEdit extends FieldEdits {
 export interface ProjectChoice {
   readonly id: string;
   readonly name: string;
+}
+
+export function projectIdOf(text: string, known: readonly ProjectChoice[], extraIds: readonly string[] = []): string {
+  const asked = text.trim();
+  if (!asked) throw invalid("Give a BB project name or ID.");
+  const byId = known.find((project) => project.id === asked);
+  if (byId) return byId.id;
+  if (extraIds.includes(asked)) return asked;
+  const byName = known.filter((project) => project.name.toLowerCase() === asked.toLowerCase());
+  if (byName.length === 1) return byName[0]!.id;
+  if (byName.length > 1) throw invalid(`${byName.length} projects are called "${asked}": ${byName.map((project) => project.id).join(", ")}. Give its ID.`);
+  const names = known.map((project) => project.name).join(", ");
+  throw invalid(`BB has no project by that name or ID. ${NOT_SHOWN}${names ? ` Its projects are: ${names}.` : ""}`);
+}
+
+export function variableNamesOf(text: string): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  const raw = trimmed.split(",").map((each) => each.trim()).filter((each) => each.length);
+  for (const name of raw) {
+    if (!VARIABLE_NAME.test(name)) {
+      throw invalid(`Each variable name starts with a letter or underscore, followed by letters, digits and underscores. ${VALUE_NOT_SHOWN}`);
+    }
+  }
+  const unique = [...new Set(raw)].sort();
+  if (unique.length > MAX_VARIABLE_NAMES) throw invalid(`Give at most ${MAX_VARIABLE_NAMES} variable names for a project.`);
+  return unique;
+}
+
+export interface VariablesEdit {
+  readonly names?: readonly string[];
+  readonly git?: boolean;
+}
+
+export function setProjectVariables(document: ConfigDocument, projectId: string, edit: VariablesEdit): Edited {
+  const hadVariables = document.variables !== undefined;
+  const current = document.variables?.[projectId];
+  const beforeNames = current?.names ? [...new Set(current.names)].sort() : [];
+  const beforeGit = current?.git !== false;
+  const nextNames = edit.names !== undefined ? [...new Set(edit.names)].sort() : beforeNames;
+  const nextGit = edit.git !== undefined ? edit.git : beforeGit;
+  const changes: Change[] = [];
+  if (JSON.stringify(beforeNames) !== JSON.stringify(nextNames)) {
+    changes.push({
+      path: `variables.${projectId}.names`,
+      words: `${beforeNames.length ? beforeNames.join(", ") : "none"} → ${nextNames.length ? nextNames.join(", ") : "none"}`,
+    });
+  }
+  if (beforeGit !== nextGit) {
+    changes.push({ path: `variables.${projectId}.git`, words: nextGit ? "off → on" : "on → off" });
+  }
+  if (!hadVariables && !changes.length) {
+    changes.push({ path: "variables", words: "saved" });
+  }
+  const nextVariables: Record<string, ProjectVariablesConfig> = { ...document.variables };
+  const entry: ProjectVariablesConfig = {
+    ...(nextNames.length ? { names: nextNames } : {}),
+    ...(nextGit === false ? { git: false } : {}),
+  };
+  if (Object.keys(entry).length) nextVariables[projectId] = entry;
+  else delete nextVariables[projectId];
+  return { document: { ...document, variables: nextVariables }, changes };
 }
 
 export function projectIdsOf(text: string, known: readonly ProjectChoice[]): string[] {
