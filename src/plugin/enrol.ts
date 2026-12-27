@@ -1734,6 +1734,8 @@ export class Enrolment {
   async joinAgain(box: BoxRecord): Promise<JoinAgain> {
     if (box.role === "machine") throw new BoxError("unsupported", `Box ${box.name} is a thread's own machine, which BB adds itself, so ${PRODUCT} cannot add it to BB again.`);
     if (!box.capabilities.enrol) throw new BoxError("unsupported", `A ${box.kindLabel} box cannot become a BB machine.`);
+    const blocked = this.#deps.boxes.refuseNotRunningStart(box);
+    if (blocked) throw blocked;
     if (box.state !== "ready") throw new BoxError("not_ready", `Box ${box.name} is ${box.state}, and only a ready box can join BB. ${PRODUCT} does not start a box to add it to BB: start it first.`);
     if (box.enrol.state === "enrolled") return { is: "joined", box };
     if (this.#joinNobodyFollows(box)) void this.#resumeJoin(box.id);

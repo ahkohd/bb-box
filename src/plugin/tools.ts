@@ -10,7 +10,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { z } from "zod";
-import { ONLY_THE_USER_RELEASES, ONLY_THE_USER_RELEASES_USERS_MACHINE, BoxError, ChangedHands, OPERATOR, SPARES, describeErrorForAgent, errorForAgent, isAcquiring, usersMachineRefusal, usersMachineWarning, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
+import { ONLY_THE_USER_RELEASES, ONLY_THE_USER_RELEASES_USERS_MACHINE, BoxError, ChangedHands, OPERATOR, SPARES, describeErrorForAgent, errorForAgent, failedStartErrorForAgent, isAcquiring, isFailedStartUnknown, isUnansweredStart, silenceErrorForAgent, stopOutcomeWords, unansweredErrorForAgent, usersMachineRefusal, usersMachineWarning, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
 import { kindsSetForAgent } from "../core/backend-kinds.ts";
 import { namedOnlyKindLine } from "../core/only-when-named.ts";
 import { boxFileSum, readStream, settlePart, writePart, type FileSum } from "../core/copy.ts";
@@ -30,7 +30,7 @@ import { wantsDevice, type ClaimSwitch } from "./devices.ts";
 import { captionDeviceRecording, deviceClipWords, fetchedWords, readyClipFfmpeg, recordsDevice, startDeviceRecording, stopDeviceRecording, type DeviceRecordDeps } from "./record-device.ts";
 import type { BbBox } from "./setup.ts";
 import { snapshotStatusLine } from "./snapshot-words.ts";
-import { adminText, boxDetail, eventForAgent, historyText, RECENT_EVENTS, transferWords, TO_YOUR_MACHINES, deviceLines, devicesText, joinAgainWords, placementText, kindResizeText, kindSnapshotText, resizeText, dockerText, boxLine, boxSize, draftText, idleWords, imagesText, next, startingWords, tryText, type KindView } from "./views.ts";
+import { adminText, boxDetail, eventForAgent, historyText, RECENT_EVENTS, transferWords, TO_YOUR_MACHINES, deviceLines, devicesText, joinAgainWords, placementText, kindResizeText, kindSnapshotText, resizeText, dockerText, boxLine, boxSize, draftText, idleWords, imagesText, next, startingWords, tryText, type KindView, type ReachView } from "./views.ts";
 
 /** Output kept per stream; beyond it, the head and tail are kept. */
 import { PRODUCT } from "../brand.ts";
@@ -113,9 +113,15 @@ function withHint(said: string, hint: string): string {
 }
 
 const ACQUIRE_HINTS: Partial<Record<BoxErrorCode, string>> = { unsupported: HINTS.unknown_kind! };
+const STATUS_HINTS: Partial<Record<BoxErrorCode, string>> = { not_ready: NO_HINT, unsupported: NO_HINT, unreachable: NO_HINT, failed: NO_HINT };
 
-export function failure(error: unknown, action: string, hints: Partial<Record<BoxErrorCode, string>> = {}): PluginAgentToolResult {
-  const hint = error instanceof BoxError ? (hints[error.code] ?? HINTS[error.code] ?? NO_HINT) : "box_status gives the box's state.";
+export function failure(
+  error: unknown,
+  action: string,
+  hints: Partial<Record<BoxErrorCode, string>> = {},
+  fallback = "box_status gives the box's state.",
+): PluginAgentToolResult {
+  const hint = error instanceof BoxError ? (hints[error.code] ?? HINTS[error.code] ?? NO_HINT) : fallback;
   return { content: [{ type: "text", text: agentErrorText(error, action, hint) }], isError: true };
 }
 
@@ -139,10 +145,61 @@ export function seenByAgent(box: BoxRecord): BoxRecord {
     backendLabel,
     enrol,
     error: errorForAgent(box),
+    unanswered: box.unanswered ? { ...box.unanswered, error: unansweredErrorForAgent(box.unanswered), agentError: null } : box.unanswered,
+    startFailed: box.startFailed ? { ...box.startFailed, error: failedStartErrorForAgent(box.startFailed), agentError: null } : box.startFailed,
+    silence: box.silence ? { ...box.silence, error: silenceErrorForAgent(box.silence), agentError: null } : box.silence,
     waitingOn,
     resize: box.resize?.error ? { ...box.resize, error: factsOnly(box.resize.error, "") || null } : box.resize,
     guest: box.guest?.facts ? { ...box.guest, facts: box.guest.facts.map((fact) => ({ ...fact, value: factsOnly(fact.value, "") })).filter((fact) => fact.value) } : box.guest,
   };
+}
+
+function reachSeenByAgent(reach: ReachView | null | undefined): ReachView | null | undefined {
+  if (!reach) return reach;
+  if (reach.is === "not-answering") return { ...reach, error: factsOnly(reach.error, "It did not answer.") };
+  if (reach.is === "backend-silent") {
+    return {
+      ...reach,
+      backend: factsOnly(reach.backend, "").replace(/\.+$/, "").trim() || reach.backend,
+      error: factsOnly(reach.error, "Its backend did not answer."),
+      ...(reach.boxSilent ? { boxSilent: { ...reach.boxSilent, error: factsOnly(reach.boxSilent.error, "It did not answer.") } } : {}),
+    };
+  }
+  return reach;
+}
+
+function readySilentHints(box: BoxRecord, app: BbBox, reach: ReachView | null | undefined): string[] {
+  const backend = app.backends.get(box.backend);
+  if (reach?.is === "backend-silent") {
+    return [`box_status with box "${box.name}" checks its provider.`];
+  }
+  return [
+    ...(app.boxes.canStopStart(box) ? [`box_stop with box "${box.name}" stops it.`] : []),
+    ...releaseOr(box, `box_release deletes it and its disk.`, backend),
+  ];
+}
+
+function unansweredHints(box: BoxRecord, app: BbBox): string[] {
+  const backend = app.backends.get(box.backend);
+  const stopHint = app.boxes.stopTurnsOff(box)
+    ? `box_start with box "${box.name}" checks whether it answers, and box_stop with box "${box.name}" turns it off and loses what is in its memory unless it answers at the stop.`
+    : `box_start with box "${box.name}" checks whether it answers, and box_stop with box "${box.name}" stops it.`;
+  return [
+    ...(app.boxes.canStopStart(box) ? [stopHint] : []),
+    ...releaseOr(box, `box_release deletes it and its disk.`, backend),
+  ];
+}
+
+function failedStartHints(box: BoxRecord, app: BbBox): string[] {
+  const backend = app.backends.get(box.backend);
+  const stopHint = app.boxes.stopTurnsOff(box)
+    ? `box_start with box "${box.name}" starts it, and box_stop with box "${box.name}" turns it off and loses what is in its memory unless it answers at the stop.`
+    : `box_start with box "${box.name}" starts it, and box_stop with box "${box.name}" stops it.`;
+  return [
+    `box_status with box "${box.name}" checks its provider.`,
+    ...(app.boxes.canStopStart(box) ? [stopHint] : []),
+    ...releaseOr(box, `box_release deletes it and its disk.`, backend),
+  ];
 }
 
 export function deviceSeenByAgent(state: DeviceState): DeviceState {
@@ -779,6 +836,18 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
           const said = `Box ${settled.name} failed: ${errorForAgent(settled) ?? "no reason given"}`;
           return { content: [{ type: "text", text: said }], isError: true };
         }
+        if (isUnansweredStart(settled)) {
+          return {
+            content: [{ type: "text", text: `${boxDetail(seenByAgent(settled), app.control(settled), reachSeenByAgent(app.reachOf(settled)), app.boxes.stopTurnsOff(settled))}${next(...unansweredHints(settled, app))}` }],
+            isError: true,
+          };
+        }
+        if (isFailedStartUnknown(settled)) {
+          return {
+            content: [{ type: "text", text: `${boxDetail(seenByAgent(settled), app.control(settled), reachSeenByAgent(app.reachOf(settled)), app.boxes.stopTurnsOff(settled))}${next(...failedStartHints(settled, app))}` }],
+            isError: true,
+          };
+        }
         // box_run would wait for enrolment anyway, so the result can say how it went.
         const enrolled = await boxes.enrolled(settled, signal);
         const booted = await deviceBooted(app, enrolled, signal);
@@ -805,9 +874,9 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const lines: string[] = [];
         // The box this thread runs on comes first, unless it is the thread's own and listed below (036).
         if (machine && !list.some((box) => box.id === machine.id)) {
-          lines.push(`The machine this thread runs on:\n${boxLine(seenByAgent(machine))}; ${ownerWords(machine)}`);
+          lines.push(`The machine this thread runs on:\n${boxLine(seenByAgent(machine), reachSeenByAgent(app.reachOf(machine)), app.boxes.stopTurnsOff(machine))}; ${ownerWords(machine)}`);
         }
-        lines.push(list.length ? `This thread's boxes:\n${list.map((box) => boxLine(seenByAgent(box))).join("\n")}` : "This thread has no boxes.");
+        lines.push(list.length ? `This thread's boxes:\n${list.map((box) => boxLine(seenByAgent(box), reachSeenByAgent(app.reachOf(box)), app.boxes.stopTurnsOff(box))).join("\n")}` : "This thread has no boxes.");
         lines.push(
           kinds.length
             ? `Kinds:\n${kinds.map((kind) => `- ${kind.id}: ${kind.label}${kind.gpu ? " (GPU)" : ""}. ${kind.description} Sizes: ${kindSizesText(kind)}. ${[adminText(kind), dockerText(kind), kindResizeText(kind), kindSnapshotText(kind)].filter(Boolean).join(" ")} On: ${offersText(kind)}.${kind.onlyWhenNamed ? ` ${namedOnlyKindLine(kind.offers.map((offer) => offer.name))}` : ""}${placementText(kind)}${devicesText(kind)}${gpuRoomText(kind, kinds)}${gpuPartsText(kind)}${cardReachText(kind)}${imagesText(images, kind.id)}`).join("\n")}`
@@ -846,10 +915,14 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const seen = app.snapshots.seen(caller, standing);
         const snapshotLine = snapshotStatusLine(box, app.snapshots.offerFor(app.backends.get(box.backend), box.kind), seen, app.snapshots.settings.perBox);
         const backend = app.backends.get(box.backend);
+        const reach = reachSeenByAgent(app.reachOf(box));
+        const readySilent =
+          box.state === "ready" &&
+          (reach?.is === "not-answering" || (reach?.is === "backend-silent" && !!reach.boxSilent) || box.silence?.confirmed === true);
         const hints: Record<string, string[]> = {
-          ready: using(box, backend),
+          ready: readySilent ? readySilentHints(box, app, reach) : using(box, backend),
           acquiring: [`box_status says when it is ready.`],
-          starting: [`box_status says when it is ready.`],
+          starting: isUnansweredStart(box) ? unansweredHints(box, app) : isFailedStartUnknown(box) ? failedStartHints(box, app) : [`box_status says when it is ready.`],
           stopped: inSlot(box) ? [`${PRODUCT} starts its shared host again by itself, usually within a minute.`, ...releaseOr(box, `box_release deletes it and its disk.`, backend)] : [`box_start with box "${box.name}" starts it.`, ...(box.usersMachine ? [usersMachineWarning(box, backend)] : [])],
           failed: releaseDeadOr(box, `box_release removes it.`),
           gone: releaseDeadOr(box, `box_release removes it.`),
@@ -863,9 +936,9 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
           : eventForAgent({ ...event, words: null, agentWords: null }));
         const recent = read && events.length ? `\n${historyText(box, events, RECENT_EVENTS, read.total)}` : "";
         const unpassed = unpassedVariablesLine(await app.unpassedVariables(box));
-        return `${boxDetail(seenByAgent(box), app.control(box))}${unpassed ? `\n${unpassed}` : ""}${unavailable ? `\n${unavailable}` : ""}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
+        return `${boxDetail(seenByAgent(box), app.control(box), reach, app.boxes.stopTurnsOff(box))}${unpassed ? `\n${unpassed}` : ""}${unavailable ? `\n${unavailable}` : ""}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
       } catch (error) {
-        return failure(error, "Checking the box");
+        return failure(error, "Checking the box", STATUS_HINTS, NO_HINT);
       }
     },
   });
@@ -1283,8 +1356,8 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const { box: found, runsOn } = await app.resolve(id, ref, signal);
         if (runsOn) throw runsOnRefusal(found, "stop");
         const idle = await app.checkInUse(found, "Stopping");
-        const box = await boxes.stop(id, found.id, signal, byAgent(id));
-        return `Box ${box.name} is stopped.${idleWords(idle, true)}${next(`box_start with box "${box.name}" starts it.`, ...whenDone(box, app.backends.get(box.backend)))}`;
+        const { box, how } = await boxes.stopResult(id, found.id, signal, byAgent(id));
+        return `Box ${box.name} is stopped.${stopOutcomeWords(how)}${idleWords(idle, true)}${next(`box_start with box "${box.name}" starts it.`, ...whenDone(box, app.backends.get(box.backend)))}`;
       } catch (error) {
         return failure(error, "Stopping the box");
       }

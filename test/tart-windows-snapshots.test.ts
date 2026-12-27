@@ -1013,3 +1013,46 @@ test("a Windows restore waits for its turn to swap its folders while an image re
   await restore;
   assert.equal(fileOnDisk(qemu, guest), "A");
 });
+
+test("powerOff with discardSession on a stuck Tart Windows VM ends QEMU cleanly without throwing and discards saved state", async () => {
+  const { backend, mac, qemu, guestHome, guest } = await runningBox();
+  writeFileSync(join(guestHome, "stuck"), "");
+  writeFileSync(join(mac, ".fake-qemu-no-powerdown"), "");
+  writeFileSync(join(vmDir(qemu, guest), "state"), "stale");
+
+  await backend.powerOff(guest, signal(), { discardSession: true });
+
+  assert.equal(await backend.power(guest, signal()), "stopped");
+  assert.ok(!existsSync(join(vmDir(qemu, guest), "state")));
+  await backend.release(guest, releasing, signal());
+});
+
+test("commandTransport on a Tart Windows desktop returns SSH without running the video stream Test-Path check", async () => {
+  const { backend, ssh, make, mac, guest } = await runningBox();
+  const marker = join(mac, "test-path-ran");
+  ssh.powershell(
+    GUEST,
+    `case "$1" in\n  *Test-Path*) echo ran > ${marker}; sleep 5; exit 0;;\n  *) exit 0;;\nesac\n`,
+  );
+  const fresh = make();
+  const cmd = await fresh.commandTransport(guest, KIND, signal());
+  assert.ok(cmd);
+  assert.equal(await cmd.probe(signal()), true);
+  assert.ok(!existsSync(marker));
+  await backend.release(guest, releasing, signal());
+});
+
+test("powerOff with discardSession on an already suspended Tart Windows VM preserves its saved state", async () => {
+  const { backend, qemu, guest } = await runningBox();
+  await backend.stop(guest, signal());
+  assert.equal(await backend.power(guest, signal()), "stopped");
+  assert.ok(existsSync(join(vmDir(qemu, guest), "state")));
+
+  await backend.powerOff(guest, signal(), { discardSession: true });
+
+  assert.equal(await backend.power(guest, signal()), "stopped");
+  assert.ok(existsSync(join(vmDir(qemu, guest), "state")));
+  await backend.start(guest, signal());
+  assert.equal(await backend.power(guest, signal()), "running");
+  await backend.release(guest, releasing, signal());
+});

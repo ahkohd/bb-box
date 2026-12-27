@@ -320,24 +320,73 @@ found gone, and a power the backend cannot read, log nothing, and the
 latter leaves the box as it is.
 
 A box moves at once to where its task was going, stopped for a stop and
-ready for a start, or to gone. It moves back to the state it had before the
-task only once the stop or start it is stuck in was asked for at least 10
-minutes before, by the box log, as a backend can finish a stop or start on
-its own after bb-box restarts. A restart for a resize waits the same 10
-minutes from when the resize was asked for, whether the guest reads running
-or stopped, as the backend may still be shutting it down or starting it
-again. A box with no such entry in its log moves at once. A box found
-running after a start, which upkeep logs as started, or after a restart for
-a resize, which it logs nothing for, then gets what a start does once its
-guest runs, in its own turn: the resize marked as cut short, its identity
-marker, a read of NVIDIA's userspace, and BB's daemon reconnected, or the
-enrolment of a box the sweep restored. Upkeep marks a GPU userspace update
-cut short before it settles the box, so that read finds the update done
-when the box has the new userspace.
+ready for a start once its command transport answers, or to gone. It moves
+back to the state it had before the task only once the stop or start it is
+stuck in was asked for at least 10 minutes before, by the box log, as a
+backend can finish a stop or start on its own after bb-box restarts. A
+restart for a resize waits the same 10 minutes from when the resize was
+asked for, whether the guest reads running or stopped, as the backend may
+still be shutting it down or starting it again. A box with no such entry in
+its log moves at once. When a box left starting reads running at upkeep,
+bb-box probes its command transport before moving it to ready (a kind with
+no command transport counts as answering): if it answers, upkeep logs it as
+started (or logs nothing for a resize restart) and runs what a start does
+once its guest runs, in its own turn: the resize marked as cut short, its
+identity marker, a read of NVIDIA's userspace, and BB's daemon reconnected,
+or the enrolment of a box the sweep restored. If it does not answer, it
+stays starting with its unanswered timestamp and error recorded, and
+`ReachCheck` keeps probing it on its 1, 5 and 15 minute schedule. Upkeep
+marks a GPU userspace update cut short before it settles the box, so that
+read finds the update done when the box has the new userspace.
 
-A start that fails, but after which the guest reads running, moves the box
-to ready. bb-box logs it as started, by whoever asked for the start, and
-gives it what a start does once its guest runs.
+A start or resize restart that fails while the guest reads running checks
+whether the guest answers before moving the box to ready
+([156](decisions/156-a-box-whose-start-failed-is-ready-only-once-it-answers.md)).
+If it already answers, bb-box moves it to ready, logs it as started with
+"found it answering", and runs what a start does once its guest runs. If it
+does not answer, the box stays starting with `unanswered` persisted on its
+record, logs no `started`, and is checked by `ReachCheck` (and resumed after
+a bb-box restart) until it answers, stops, goes, or is released. If the
+provider cannot report power when a start or resize restart fails, the box
+stays starting with `startFailed` persisted on its record, states that its
+start failed and that bb-box does not know whether its guest runs, and
+settles as soon as `box_status` or the 1-minute `ReachCheck` reaches the
+provider. Power alone never turns any box from another state to ready: a
+`stopped` or `gone` box found running, a restored lost record, and a failed
+snapshot restore with a running guest all probe the command transport first
+(bounded at 5 s, and run concurrently during upkeep) and settle to `ready`
+only once the guest answers. Where bb-box's own start was asked for last and
+failed before the guest read running, a guest found running later is tracked
+from that start rather than as started outside bb-box. While unanswered or
+`startFailed`, stop, start and release work through the backend, and
+commands, file copies, snapshots and resizes are refused. On backends whose
+ordinary stop keeps a box's session, stopping an unanswered box first checks
+whether the guest is already stopped (preserving an already saved session),
+and if running probes it once more via its command transport (up to 10 s):
+if it answers, the ordinary stop runs so its session is kept; if it does not
+answer, bb-box turns the guest off via `powerOff` (keeping its disk and
+clearing any saved state or fork safety mark) so its next start boots fresh;
+cancelling during the probe stops nothing. A ready box that stops answering
+keeps the ordinary stop. Nothing stops, restarts or releases a silent box by
+itself. A `ready` box's silence (`since`, `error`, `lastAnswered`,
+`confirmed`) is persisted on its record in sync with `ReachCheck`, survives
+a bb-box restart (checked again soon after restart, keeping unconfirmed
+silences unconfirmed), and clears on answer, stop or release; confirmation
+counts failed checks (`CONFIRM_FAILURES`, 2) rather than comparing elapsed
+times. A newly discovered silence on a ready box schedules checks at 1, 5
+and 15 minutes; a guest found running after a failed start or started
+outside bb-box starts unconfirmed (reading as starting until confirmed) and
+checks every minute for the first 5 minutes before backing off to 5 and 15
+minutes. Moving to `stopping` preserves `unanswered` or `startFailed` until
+the box settles, so an interrupted stop never promotes a silent guest to
+ready on power alone. One predicate (`Boxes.stopTurnsOff`) drives both
+destructive stops and every warning and confirmation dialog. When a backend
+itself does not answer, `box_list` and `box_status` keep any box's known
+silence and state that the backend does not answer and since when. A command
+result that the transport itself ends at bb-box's local time limit
+(`timedOut: true`) does not count as answering and triggers an immediate
+reach check, whereas an in-box timeout (exit 124 or 137) is a real answer
+and still counts.
 
 A ready or stopped box can change hands, to another thread or to your
 machines ([111](decisions/111-a-box-can-change-hands-between-threads-and-your-machines.md)).

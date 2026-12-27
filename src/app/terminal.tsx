@@ -48,7 +48,8 @@ import {
 } from "./kept.ts";
 import { BoxLine } from "./desktop.tsx";
 import { BoxName, type PageLink } from "./box-nav.tsx";
-import { silentWhy } from "./box-words.ts";
+import { silentWhy, startFailedUnknown, startHalted, unansweredStart } from "./box-words.ts";
+import { PRODUCT } from "./product.ts";
 import { XTERM_CSS } from "./xterm-css.ts";
 import { TerminalGlyph } from "./glyphs.tsx";
 
@@ -423,7 +424,7 @@ function TerminalChooser({ threadId }: { threadId: string }) {
     ...(state?.boxes.filter((box) => box.terminal) ?? []),
   ];
   useNow(
-    boxes.some((box) => box.state === "acquiring" || box.state === "starting"),
+    boxes.some((box) => (box.state === "acquiring" || box.state === "starting") && !startHalted(box)),
     1000,
   );
   const shown = useStillShown(
@@ -630,6 +631,12 @@ export function BoxTerminal({
     // Released: as the desktop's tab says it, not "Connecting…".
     tone = "off";
     words = state?.transferredTo ? "Transferred" : "Released";
+  } else if (box && unansweredStart(box)) {
+    tone = "warn";
+    words = "Not answering";
+  } else if (box && startFailedUnknown(box)) {
+    tone = "warn";
+    words = "Start failed";
   } else if (box && box.state !== "ready") {
     tone =
       box.state === "stopped"
@@ -728,6 +735,27 @@ export function BoxTerminal({
             }
           >
             {box.name} is stopped.
+          </Notice>
+        ) : unansweredStart(box) ? (
+          <Notice
+            action={
+              <Button type="button" variant="outline" size="sm" className="h-7" disabled={acting} onClick={() => void check()}>
+                Check now
+              </Button>
+            }
+          >
+            {silentWhy(box)}
+          </Notice>
+        ) : startFailedUnknown(box) ? (
+          <Notice
+            detail={`${box.startFailed!.error} ${PRODUCT} does not know whether its guest runs.`}
+            action={
+              <Button type="button" variant="outline" size="sm" className="h-7" disabled={acting} onClick={() => void check()}>
+                Check now
+              </Button>
+            }
+          >
+            {box.name}&apos;s start failed.
           </Notice>
         ) : box.state !== "ready" ? (
           <Notice>

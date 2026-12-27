@@ -167,6 +167,7 @@ function route(command: Partial<CommandTransport> | null, options: { idleMs?: nu
   const bb = { pluginId: "bb-box", log: { info() {}, error() {} }, http: { experimental_websocket: (_path: string, given: typeof handler) => void (handler = given) } } as unknown as BbPluginApi;
   const boxes = {
     find: async (id: string) => ({ id, name: "calm-otter", state: "ready" }),
+    refuseNotRunningStart: () => null,
     transports: async () => ({ command, displays: [], access: null }),
   } as unknown as Boxes;
   const terminals = registerTerminals(bb, { boxes, idleMs: options.idleMs, logError: (operation, error) => options.logged?.push(`${operation}: ${error instanceof Error ? error.message : String(error)}`) });

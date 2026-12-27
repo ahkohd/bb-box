@@ -10,7 +10,7 @@ import { cn } from "@/lib/utils";
 import type { Contract } from "../plugin/contract.ts";
 import type { BoxView } from "../plugin/views.ts";
 import { hasViewer, OPERATOR } from "./common.tsx";
-import { hostOf, notInSettings, releaseUnfinished, silentWhy, unreachableWhy } from "./box-words.ts";
+import { hostOf, notInSettings, releaseUnfinished, silentWhy, startHalted, unreachableWhy } from "./box-words.ts";
 import { pageUrl } from "./desktop.tsx";
 import { CameraGlyph, FolderGlyph, TerminalGlyph } from "./glyphs.tsx";
 import { openWords, screenGlyph, type BoxOpens } from "./box-opens.tsx";
@@ -42,7 +42,7 @@ export interface YourMachine {
 
 export type MenuPlace = "row" | "page";
 
-export type MenuAsk = "release" | "forget" | "thread" | null;
+export type MenuAsk = "release" | "forget" | "thread" | "stop" | null;
 
 interface NewThreadDraft {
   readonly prompt: string;
@@ -54,7 +54,7 @@ interface NewThreadDraft {
 const NO_DRAFT: NewThreadDraft = { prompt: "", starting: false, error: null };
 
 function isSettling(box: BoxView): boolean {
-  return box.state === "acquiring" || box.state === "starting" || box.state === "stopping" || box.state === "releasing";
+  return (box.state === "acquiring" || box.state === "starting" || box.state === "stopping" || box.state === "releasing") && !startHalted(box);
 }
 
 function GatedItem({ why, icon, words, onSelect }: { why: string | null; icon: ReactNode; words: string; onSelect: () => void }) {
@@ -117,8 +117,10 @@ export function BoxMenu({
   const setAsk = onAsking ?? setOwnAsk;
   const confirmingRelease = ask === "release";
   const confirmingForget = ask === "forget";
+  const confirmingStop = ask === "stop";
   const setConfirmingRelease = (open: boolean) => setAsk(open ? "release" : null);
   const setConfirmingForget = (open: boolean) => setAsk(open ? "forget" : null);
+  const setConfirmingStop = (open: boolean) => setAsk(open ? "stop" : null);
   const [draft, setDraft] = useState<NewThreadDraft>(NO_DRAFT);
   const newThread = ask === "thread" ? draft : null;
   const setNewThread = (next: NewThreadDraft | null | ((current: NewThreadDraft) => NewThreadDraft)) => {
@@ -128,10 +130,12 @@ export function BoxMenu({
   };
   const forgetting = useDialogAction(() => setConfirmingForget(false));
   const releasing = useDialogAction(() => setConfirmingRelease(false));
+  const stopping = useDialogAction(() => setConfirmingStop(false));
   const thread = of.owner === "thread" ? of : null;
   const machine = of.owner === "yours" ? of : null;
   const onPage = place === "page";
   const ready = box.state === "ready";
+  const halted = startHalted(box);
   const managed = !thread?.held;
   const unreachable = unreachableWhy(box);
   const gone = notInSettings(box);
@@ -226,8 +230,15 @@ export function BoxMenu({
             <GatedItem why={silent} icon={<Icon name="MessageSquarePlus" fallback="Plus" aria-hidden />} words="New thread…" onSelect={() => setNewThread(NO_DRAFT)} />
           ) : null}
           {opensSomething ? <DropdownMenuSeparator /> : null}
-          {managed && stops && ready ? <GatedItem why={unreachable} icon={<Icon name="Square" aria-hidden />} words="Stop" onSelect={stop} /> : null}
-          {managed && stops && box.state === "stopped" ? <GatedItem why={unreachable} icon={<Icon name="Play" aria-hidden />} words="Start" onSelect={start} /> : null}
+          {managed && stops && (ready || halted) ? (
+            <GatedItem
+              why={unreachable}
+              icon={<Icon name="Square" aria-hidden />}
+              words={box.stopTurnsOff ? "Stop…" : "Stop"}
+              onSelect={box.stopTurnsOff ? () => setConfirmingStop(true) : stop}
+            />
+          ) : null}
+          {managed && stops && (box.state === "stopped" || halted) ? <GatedItem why={unreachable} icon={<Icon name="Play" aria-hidden />} words="Start" onSelect={start} /> : null}
           {managed && resizes ? <GatedItem why={unreachable} icon={<Icon name="Maximize2" aria-hidden />} words="Resize…" onSelect={() => onResizing(true)} /> : null}
           {takeSnapshot ? <GatedItem why={takeSnapshot.why} icon={<CameraGlyph />} words="Take snapshot…" onSelect={takeSnapshot.take} /> : null}
           {check ? (
@@ -288,6 +299,25 @@ export function BoxMenu({
         </BoxDialog>
       ) : null}
       <ResizeDialog box={resizing ? box : null} threadId={thread?.threadId} at={resizeAt} monitorId={monitorId} onClose={() => onResizing(false)} />
+      <BoxDialog
+        open={confirmingStop}
+        title={`Stop ${box.name}?`}
+        description="Stopping it turns it off and what is in its memory is lost, unless it answers at the stop. Its disk stays and its next start boots it."
+        busy={stopping.busy}
+        refused={stopping.refused}
+        clearRefused={stopping.clear}
+        onClose={() => setConfirmingStop(false)}
+        footer={
+          <>
+            <DialogButton variant="outline" onClick={() => setConfirmingStop(false)}>
+              Cancel
+            </DialogButton>
+            <DialogButton danger busyWords="Stopping…" onClick={() => void stopping.run(stop)}>
+              Stop
+            </DialogButton>
+          </>
+        }
+      />
       <BoxDialog
         open={confirmingForget}
         title={`Forget ${box.name}?`}

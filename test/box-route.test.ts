@@ -189,6 +189,18 @@ test("a backend not in settings or not answering turns off Stop, Start, Resize a
   assert.deepEqual(headline(backendDown, NOW, {}), { tone: "warn", words: "Not checked", detail: ["last seen ready"] });
   assert.match(backendNotice(backendDown)!.words, /^Listing the boxes on Proxmox LXC on pve-1 failed: connect ECONNREFUSED\. Since .+, BB Box cannot check, stop, start or resize amber-fox through it, and the box may still be running\.$/);
   assert.equal(unreachableWhy(view()), null);
+
+  const unanswered = view({
+    state: "starting",
+    terminal: false,
+    reach: { is: "not-answering", since: NOW - 12 * 60_000, lastAnswered: NOW - 20 * 60_000, nextCheckAt: NOW + 4 * 60_000, checking: false, attempts: 1, error: "Starting the box failed: Port 22 did not open.", host: "pve-3", confirmed: true },
+    log: { lastStart: { askedAt: NOW - 13 * 60_000, readyAt: null, failedAt: NOW - 12 * 60_000, first: false, by: { is: "person" } }, lastStop: null, lastFailed: { operation: "start", at: NOW - 12 * 60_000, words: "Starting the box failed: Port 22 did not open.", observed: { state: "running", at: NOW - 12 * 60_000, from: "Proxmox QEMU on pve-1" }, parts: [] } },
+  });
+  const unansweredHead = headline(unanswered, NOW, {});
+  assert.equal(unansweredHead.tone, "warn");
+  assert.equal(unansweredHead.words, "Not answering");
+  assert.match(unansweredHead.detail[0] ?? "", /^since \d{2}:\d{2}$/);
+  assert.ok(failedNotice(unanswered, NOW), "failed start notice stays visible while unanswered");
 });
 
 test("a released box and a forgotten one say which, with when and who, and a forgotten one never says released (G5's words)", () => {

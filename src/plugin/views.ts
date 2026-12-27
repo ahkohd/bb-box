@@ -14,7 +14,7 @@ import type { TryResult } from "./bakes.ts";
 import type { Draft } from "../core/draft.ts";
 import type { ImageVersions, ImageView, OwnImagesOf } from "./images.ts";
 import { FOLLOWED } from "../backends/versions.ts";
-import { ENROL_WAIT_MS, OPERATOR, RELEASE_OR_DELETE_KEPT, agentHolderWords, extraFeatures, holderWords, renamedWords, type TransferAnswer, forkedFromWords, isAcquiring, resizingWords, stopWords, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
+import { ENROL_WAIT_MS, OPERATOR, RELEASE_OR_DELETE_KEPT, UNANSWERED_STOP_TURNS_OFF, agentHolderWords, extraFeatures, failedStartOf, holderWords, renamedWords, silenceOf, type TransferAnswer, forkedFromWords, isAcquiring, resizingWords, stopWords, unansweredOf, utc, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
 import type { ControlView } from "../core/control.ts";
 import type { Problem } from "../core/document.ts";
 import type { MovedCopy } from "../core/move.ts";
@@ -34,10 +34,23 @@ import type { Reach } from "../core/reach.ts";
 import { JOIN_TRIES, joiningWords, silentSinceWords } from "../core/join-tries.ts";
 import { unnamedProblems } from "./unshown-input.ts";
 
+export interface BoxSilentSnapshot {
+  readonly since: number;
+  readonly error: string;
+  readonly lastAnswered: number | null;
+}
+
 export type ReachView =
   | Reach
   | { readonly is: "not-in-settings"; readonly backend: string; readonly lastAnswered: number | null }
-  | { readonly is: "backend-silent"; readonly backend: string; readonly since: number; readonly error: string; readonly lastAnswered: number | null };
+  | {
+      readonly is: "backend-silent";
+      readonly backend: string;
+      readonly since: number;
+      readonly error: string;
+      readonly lastAnswered: number | null;
+      readonly boxSilent?: BoxSilentSnapshot | null;
+    };
 
 export interface BoxTold {
   readonly log: BoxLogView | null;
@@ -101,6 +114,7 @@ export interface BoxView {
   /** Its kind's boxes join BB as machines when enrolment is on; Windows kinds unless their backend's switch is off (#539). */
   readonly enrols: boolean;
   readonly canStopStart: boolean;
+  readonly stopTurnsOff?: boolean;
   /** What the box has, in parts, or else what it was asked to be; null when neither is known (061's Resize). Absent from older plugins. */
   readonly sizeNow?: SizeView | null;
   /** What its backend can resize for its kind, and how (061); null when nothing. Absent from older plugins. */
@@ -109,6 +123,7 @@ export interface BoxView {
   readonly lastResize?: ResizeView | null;
   readonly log?: BoxLogView | null;
   readonly reach?: ReachView | null;
+  readonly startFailed?: { readonly since: number; readonly error: string } | null;
   readonly forkedFrom?: { readonly name: string; readonly snapshot: string; readonly takenAt: number } | null;
   readonly homeVolume?: string | null;
   readonly homeVolumeBoxId?: string;
@@ -164,13 +179,14 @@ function platformOfUnofferedDevice(os: string): DevicePlatform {
   return os === "macos" ? "ios" : "android";
 }
 
-export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlView, resizing: Resizing | null = null, told: BoxTold = { log: null, reach: null }, backend?: Pick<Backend, "homeVolume"> | null): BoxView {
+export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlView, resizing: Resizing | null = null, told: BoxTold = { log: null, reach: null }, backend?: Pick<Backend, "homeVolume"> | null, stopTurnsOff = false): BoxView {
   const [display] = desktopDisplays(box.capabilities.displays);
   const offer = box.capabilities.device;
   const device = deviceDisplayOf(box.capabilities.displays)
     ? { platform: offer?.platform ?? platformOfUnofferedDevice(box.capabilities.os), model: box.device?.model ?? box.askedDevice ?? offer?.devices[0].model ?? null, simulatorHost: offer?.platform === "ios" && !isTestOffer(offer) }
     : null;
   const home = boxHomeVolumeState(box, backend);
+  const failedStart = failedStartOf(box);
   return {
     id: box.id,
     name: box.name,
@@ -217,11 +233,13 @@ export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlV
     joinTries: box.joinTries ? { failed: box.joinTries.failed, of: JOIN_TRIES, next: box.joinTries.next, words: box.joinTries.words, setup: box.joinTries.setup } : null,
     enrols: box.capabilities.enrol,
     canStopStart,
+    ...(stopTurnsOff ? { stopTurnsOff: true } : {}),
     sizeNow: boxSize(box) ? sizeView(boxSize(box)!) : null,
     resizing,
     lastResize: box.resize ? { to: sizeView(box.resize.to), at: box.resize.at, state: box.resize.state, restart: box.resize.restart, ms: box.resize.ms, error: box.resize.error } : null,
     log: told.log,
     reach: told.reach,
+    ...(failedStart ? { startFailed: { since: failedStart.since, error: failedStart.error } } : {}),
     forkedFrom: box.fork ? { name: box.fork.source.name, snapshot: box.fork.snapshot.name, takenAt: box.fork.snapshot.takenAt } : null,
     ...(home.is === "volume" ? { homeVolume: home.name, homeVolumeBoxId: box.keptHomeRef ?? box.id } : home.is === "none" ? { homeVolume: null } : {}),
     ...(home.is === "unknown" && (backend?.homeVolume || box.keptHomeRef) ? { homeVolumeUnknown: true } : {}),
@@ -567,10 +585,61 @@ function seconds(ms: number): string {
   return ms < 100 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
 }
 
-/** One line per box, for lists. */
-export function boxLine(box: BoxRecord): string {
+function endSentence(text: string): string {
+  const trimmed = text.trim();
+  return !trimmed || /[.!?)]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
+function trimStop(text: string): string {
+  return text.trim().replace(/[.!?]+$/, "");
+}
+
+function silentStatus(box: BoxRecord, reach?: ReachView | null): { readonly since: number; readonly error: string; readonly lastAnswered: number | null } | null {
+  const unanswered = unansweredOf(box);
+  if (unanswered) return { since: unanswered.since, error: unanswered.error, lastAnswered: reach?.lastAnswered ?? null };
+  if (box.state === "ready") {
+    const persisted = silenceOf(box);
+    if (reach?.is === "not-answering" && reach.confirmed === true) {
+      return { since: reach.since, error: persisted?.error ?? reach.error, lastAnswered: reach.lastAnswered ?? persisted?.lastAnswered ?? null };
+    }
+    if (reach?.is === "backend-silent" && reach.boxSilent) {
+      return {
+        since: reach.boxSilent.since,
+        error: persisted?.error ?? reach.boxSilent.error,
+        lastAnswered: reach.boxSilent.lastAnswered ?? persisted?.lastAnswered ?? null,
+      };
+    }
+    if (persisted?.confirmed === true) {
+      return { since: persisted.since, error: persisted.error, lastAnswered: reach?.lastAnswered ?? persisted.lastAnswered };
+    }
+  }
+  return null;
+}
+
+export function boxLine(box: BoxRecord, reach?: ReachView | null, stopTurnsOff = false): string {
   const size = sizeWords(box);
-  const parts = [`${box.name}: ${box.kindLabel} (${box.kind}${holdsCard(recordedGpu(box)) ? `, GPU ${recordedGpu(box)}` : ""}${size ? `, ${size}` : ""}), ${STATE_WORDS[box.state]}`];
+  const unanswered = unansweredOf(box);
+  const failedStart = failedStartOf(box);
+  const silent = silentStatus(box, reach);
+  const backendDown = reach?.is === "backend-silent" ? reach : null;
+  const stateWord = unanswered ? "running, does not answer" : failedStart ? "start failed, power unknown" : STATE_WORDS[box.state];
+  const parts = [`${box.name}: ${box.kindLabel} (${box.kind}${holdsCard(recordedGpu(box)) ? `, GPU ${recordedGpu(box)}` : ""}${size ? `, ${size}` : ""}), ${stateWord}`];
+  if (silent) {
+    const lastAnswered = silent.lastAnswered !== null ? `, last answered ${utc(silent.lastAnswered)}` : "";
+    parts.push(
+      unanswered
+        ? `since ${utc(silent.since)}${lastAnswered}, last error: ${trimStop(silent.error)}`
+        : `does not answer since ${utc(silent.since)}${lastAnswered}, last error: ${trimStop(silent.error)}`,
+    );
+    if (stopTurnsOff) parts.push("stopping turns it off and loses its memory unless it answers at the stop");
+  } else if (failedStart) {
+    parts.push(`since ${utc(failedStart.since)}, last error: ${trimStop(failedStart.error)}`);
+    parts.push(`${PRODUCT} does not know whether its guest runs`);
+    if (stopTurnsOff) parts.push("stopping turns it off and loses its memory unless it answers at the stop");
+  }
+  if (backendDown) {
+    parts.push(`${backendDown.backend} does not answer since ${utc(backendDown.since)}, last error: ${trimStop(backendDown.error)}`);
+  }
   if (box.state === "ready") {
     const lastStart = box.timings[`${START}total`];
     if (lastStart !== undefined) parts.push(`ready in ${seconds(lastStart)} at its last start`);
@@ -807,11 +876,23 @@ export function gpuLine(box: BoxRecord): string | null {
   return `${card}. ${seeIt}.${userspace && userspace !== "unknown" && userspace !== "none" ? ` NVIDIA's userspace in it: ${userspace}.` : ""}`;
 }
 
-export function boxDetail(box: BoxRecord, control?: ControlView): string {
+export function boxDetail(box: BoxRecord, control?: ControlView, reach?: ReachView | null, stopTurnsOff = false): string {
   const capabilities = box.capabilities;
+  const unanswered = unansweredOf(box);
+  const failedStart = failedStartOf(box);
+  const silent = silentStatus(box, reach);
+  const backendDown = reach?.is === "backend-silent" ? reach : null;
+  const stateWord = unanswered ? "running, does not answer" : failedStart ? "start failed, power unknown" : STATE_WORDS[box.state];
   const lines = [
     `Box ${box.name} (${box.id})`,
-    `State: ${STATE_WORDS[box.state]}${box.error ? `. ${box.error}` : ""}`,
+    `State: ${stateWord}${box.error ? `. ${box.error}` : ""}`,
+    ...(silent
+      ? [
+          `Reach: does not answer since ${utc(silent.since)}.${silent.lastAnswered !== null ? ` Last answered ${utc(silent.lastAnswered)}.` : ""} Last error: ${endSentence(silent.error)}${stopTurnsOff ? ` ${UNANSWERED_STOP_TURNS_OFF}` : ""}`,
+        ]
+      : []),
+    ...(failedStart ? [`Start failed: at ${utc(failedStart.since)}. Last error: ${endSentence(failedStart.error)} ${PRODUCT} does not know whether its guest runs.${stopTurnsOff ? ` ${UNANSWERED_STOP_TURNS_OFF}` : ""}`] : []),
+    ...(backendDown ? [`Backend: ${backendDown.backend} does not answer since ${utc(backendDown.since)}. Last error: ${endSentence(backendDown.error)}`] : []),
     ...(waitingWords(box) ? [`Now: ${waitingWords(box)}`] : []),
     ...(box.unrequestedStop ? [`Last unrequested stop: ${stopWords(box)}`] : []),
     `Kind: ${box.kindLabel} (${box.kind}) from ${box.backendLabel}`,

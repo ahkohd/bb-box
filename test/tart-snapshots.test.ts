@@ -974,3 +974,83 @@ test("070 close-out: through BB Box's own boxes and snapshots, a Tart Linux box 
   assert.equal(state.store.record(other.id)?.forkSafe, null);
   await state.boxes.release(THREAD, box.id, "done", BY_COMMAND);
 });
+
+test("stopping an unanswered Tart macOS box turns it off and clears state.vzvmsave without recording stopForkSafety or calling stoppedMark", async () => {
+  const ssh = fakeSsh();
+  const mac = ssh.home(MAC);
+  const vms = join(mac, ".tart/vms");
+  fakeMacTools(mac);
+  addImage(mac);
+  let tart: TartBackend | null = null;
+  let stoppedMarkCalls = 0;
+  let guestSilent = false;
+  const state = world({
+    backend: (storage) => {
+      tart = new TartBackend(tartConfig(), testContext(storage, "test", { id: "fake" }), FAKES);
+      made.push(tart);
+      const origStart = tart.start.bind(tart);
+      tart.start = async (guest, sig, timing) => {
+        await origStart(guest, sig, timing);
+        if (guestSilent) throw new Error("SSH did not answer on the macOS VM.");
+      };
+      const origTransports = tart.transports.bind(tart);
+      tart.transports = async (guest, kind) => {
+        const found = await origTransports(guest, kind);
+        if (!guestSilent || !found.command) return found;
+        return { ...found, command: { ...found.command, probe: async () => false } };
+      };
+      const origCommandTransport = tart.commandTransport.bind(tart);
+      tart.commandTransport = async (guest, kind, sig) => {
+        const command = await origCommandTransport(guest, kind, sig);
+        if (!guestSilent || !command) return command;
+        return { ...command, probe: async () => false };
+      };
+      const origStoppedMark = tart.stoppedMark.bind(tart);
+      tart.stoppedMark = async (guest, sig) => {
+        stoppedMarkCalls++;
+        return origStoppedMark(guest, sig);
+      };
+      return tart;
+    },
+  });
+
+  const asked = await state.boxes.acquire({ threadId: THREAD, projectId: null, kind: "macos-desktop", who: BY_COMMAND });
+  const ready = (await state.boxes.settled(asked))!;
+  assert.equal(ready.state, "ready");
+  await state.boxes.stop(THREAD, ready.id, undefined, BY_COMMAND);
+  assert.ok(existsSync(join(vms, ready.guest!.ref, "state.vzvmsave")));
+
+  guestSilent = true;
+  await assert.rejects(state.boxes.start(THREAD, ready.id, undefined, BY_COMMAND), /SSH did not answer/);
+  const unanswered = (await state.boxes.find(ready.id))!;
+  assert.equal(unanswered.state, "starting");
+  assert.equal(state.boxes.stopTurnsOff(unanswered), true);
+
+  stoppedMarkCalls = 0;
+  const stopped = await state.boxes.stop(THREAD, unanswered.id, undefined, BY_COMMAND);
+  assert.equal(stopped.state, "stopped");
+  assert.equal(stopped.stopForkSafety ?? null, null);
+  assert.equal(stoppedMarkCalls, 0);
+  assert.ok(!existsSync(join(vms, ready.guest!.ref, "state.vzvmsave")));
+
+  guestSilent = false;
+  const booted = await state.boxes.start(THREAD, unanswered.id, undefined, BY_COMMAND);
+  assert.equal(booted.state, "ready");
+  await state.boxes.release(THREAD, ready.id, "done", BY_COMMAND);
+});
+
+test("powerOff with discardSession on an already suspended Tart macOS VM preserves its saved state", async () => {
+  const { backend, vms } = setup();
+  const guest = await backend.acquire(identity("macos-desktop"), null, acquiring, signal());
+  await backend.stop(guest, signal());
+  assert.equal(await backend.power(guest, signal()), "stopped");
+  assert.ok(existsSync(join(vms, guest.ref, "state.vzvmsave")));
+
+  await backend.powerOff(guest, signal(), { discardSession: true });
+
+  assert.equal(await backend.power(guest, signal()), "stopped");
+  assert.ok(existsSync(join(vms, guest.ref, "state.vzvmsave")));
+  await backend.start(guest, signal());
+  assert.equal(await backend.power(guest, signal()), "running");
+  await backend.release(guest, releasing, signal());
+});

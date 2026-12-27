@@ -44,6 +44,7 @@ import {
   MIN_DESKTOP,
   TransportError,
   type BoxPointer,
+  type CommandTransport,
   type Display,
   type DisplayInputEvents,
   type DisplayOpened,
@@ -54,6 +55,7 @@ import {
 } from "../../transports/types.ts";
 import type { DeviceOffer } from "../../core/device.ts";
 import {
+  AudienceError,
   BackendError,
   DEVICE_DISPLAY,
   desktopDisplays,
@@ -103,6 +105,7 @@ import {
   withMemoryFit,
   type MacEncoder,
   type PoolMember,
+  type PowerOffOptions,
   type PowerState,
   type ReleaseHooks,
   type StopReason,
@@ -2407,7 +2410,33 @@ export class TartBackend implements Backend {
     return engine === "qemu" ? qemuRollbackRecordScript(vm) : rollbackRecordScript(vm);
   }
 
-  async powerOff(guest: Guest, signal?: AbortSignal): Promise<void> {
+  async #powerOffWindowsDiscardingSession(host: TartHost, guest: Guest, signal?: AbortSignal): Promise<void> {
+    const box = this.#boxOf(guest);
+    const power = (await this.#run(host, qemuPowerScript(guest.ref, this.#context.installId, box), { timeoutMs: 30_000, signal })).stdout.trim().split("\n").pop();
+    if (power === "gone") throw this.#gone(guest);
+    const port = this.#sshPort(guest) ?? (await this.#ports(host, guest, signal).catch(() => null))?.ssh ?? null;
+    await this.#forget(host, guest.ref, "windows", port);
+    if (power === "stopped" || power === "suspended") return;
+    const wait = this.#options.windowsShutdownWaitS ?? WINDOWS_SHUTDOWN_WAIT_S;
+    const result = await this.#run(host, qemuShutdownScript(guest.ref, this.#context.installId, box, wait, "press"), { timeoutMs: (wait + 60) * 1000, signal });
+    if (result.stdout.trim() === "gone") throw this.#gone(guest);
+  }
+
+  async powerOff(guest: Guest, signal?: AbortSignal, options?: PowerOffOptions): Promise<void> {
+    if (options?.discardSession) {
+      if (slotRefOf(guest)) throw new BackendError("unsupported", "A box on a shared iOS host cannot be stopped on its own: it shares its host with other boxes.");
+      const host = this.#hostOf(guest);
+      const os = this.#osOf(guest);
+      if (os === "windows") return this.#powerOffWindowsDiscardingSession(host, guest, signal);
+      const power = await this.power(guest, signal);
+      if (power === null) throw this.#gone(guest);
+      await this.#forget(host, guest.ref, os);
+      if (power === "stopped") return;
+      const result = await this.#run(host, stopScript(guest.ref, this.#context.installId, this.#boxOf(guest), "stop"), { timeoutMs: 240_000, signal });
+      if (result.stdout.trim() === "gone") throw this.#gone(guest);
+      await this.#run(host, discardStateScript(guest.ref, false), { timeoutMs: 30_000, signal });
+      return;
+    }
     if (!slotRefOf(guest) && this.#osOf(guest) === "windows") return this.#shutDownWindowsWhole(this.#hostOf(guest), guest, signal);
     await this.stop(guest, signal);
   }
@@ -2931,6 +2960,24 @@ export class TartBackend implements Backend {
       this.#filling.delete(vm);
       done();
     }
+  }
+
+  async commandTransport(guest: Guest, kind: string, signal?: AbortSignal): Promise<CommandTransport | null> {
+    if (slotRefOf(guest)) return (await this.#slots(guest).transports(guest)).command;
+    const host = this.#hostOf(guest);
+    const { ssh } = await this.#keys();
+    const mac = await this.#mac(host);
+    if (guestOsOf(kind) === "windows") {
+      const ports = await this.#ports(host, guest, signal);
+      return new SshTransport(ssh, this.#windows(mac, ports.ssh), "windows");
+    }
+    let address: string | null = this.#addresses.get(guest.ref) ?? null;
+    if (!address) {
+      address = await this.#lookup(host, guest.ref, signal).catch(() => null);
+    }
+    if (!address) throw new TransportError("unreachable", `The VM ${guest.ref} on ${host.name} has no address. It may be stopped.`);
+    const os = guestOsOf(kind);
+    return new SshTransport(ssh, this.#vm(mac, address, os), os);
   }
 
   async transports(guest: Guest, kind: string): Promise<BoxTransports> {
@@ -3579,8 +3626,8 @@ export class TartBackend implements Backend {
     return address;
   }
 
-  async #lookup(host: TartHost, vm: string): Promise<string | null> {
-    const address = (await this.#run(host, ipScript(vm, 0), { timeoutMs: 15_000 })).stdout.trim();
+  async #lookup(host: TartHost, vm: string, signal?: AbortSignal): Promise<string | null> {
+    const address = (await this.#run(host, ipScript(vm, 0), { timeoutMs: 15_000, signal })).stdout.trim();
     if (!/^[0-9a-f.:]+$/i.test(address)) return null;
     this.#addresses.set(vm, address);
     return address;
@@ -3594,10 +3641,8 @@ export class TartBackend implements Backend {
     const answers = { probe: (inner?: AbortSignal) => command.answers(inner) };
     const ready = await waitUntilAnswers(answers, { timeoutMs: left, intervalMs: 500, signal, sleep: this.#options.sleep ?? pause });
     if (!ready) {
-      throw new Error(
-        `${vm} on ${host.name} did not answer SSH as ${access.user} at ${access.host}${access.port === 22 ? "" : `:${access.port}`} within ${Math.round(left / 1000)} s. ` +
-          `Check that the image's user ${access.user} accepts ${PRODUCT}'s key.`,
-      );
+      const fact = `${vm} on ${host.name} did not answer SSH as ${access.user} at ${access.host}${access.port === 22 ? "" : `:${access.port}`} within ${Math.round(left / 1000)} s.`;
+      throw new AudienceError(`${fact} Check that the image's user ${access.user} accepts ${PRODUCT}'s key.`, fact);
     }
   }
 
