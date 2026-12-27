@@ -10,7 +10,7 @@
 // and when the plugin stops. A tab then shows why, and offers a new shell.
 
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { Boxes } from "../core/boxes.ts";
+import { unansweredOf, unansweredRefusal, type Boxes } from "../core/boxes.ts";
 import { clampSize } from "../transports/terminal.ts";
 import type { Terminal, TerminalSize } from "../transports/types.ts";
 import { TERMINAL_ROUTE, terminalPath } from "./contract.ts";
@@ -288,6 +288,8 @@ export function registerTerminals(bb: BbPluginApi, deps: { boxes: Boxes; logErro
     async open(boxId, size) {
       const box = await deps.boxes.find(boxId);
       if (!box) throw new Error(`${PRODUCT} has no such box. It may have been released.`);
+      const unanswered = unansweredOf(box);
+      if (unanswered) throw new Error(unansweredRefusal(box, unanswered, false));
       if (box.state !== "ready") throw new Error(`Box ${box.name} is not running, so it has no terminal.`);
       const { command } = await deps.boxes.transports(box);
       if (!command?.terminal) throw new Error(`Box ${box.name} has no terminal: its transport cannot open a shell on a PTY.`);

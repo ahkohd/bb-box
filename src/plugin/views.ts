@@ -14,7 +14,7 @@ import type { TryResult } from "./bakes.ts";
 import type { Draft } from "../core/draft.ts";
 import type { ImageVersions, ImageView, OwnImagesOf } from "./images.ts";
 import { FOLLOWED } from "../backends/versions.ts";
-import { ENROL_WAIT_MS, OPERATOR, RELEASE_OR_DELETE_KEPT, agentHolderWords, extraFeatures, holderWords, renamedWords, type TransferAnswer, forkedFromWords, isAcquiring, resizingWords, stopWords, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
+import { ENROL_WAIT_MS, OPERATOR, RELEASE_OR_DELETE_KEPT, agentHolderWords, extraFeatures, holderWords, renamedWords, type TransferAnswer, forkedFromWords, isAcquiring, resizingWords, stopWords, unansweredOf, utc, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
 import type { ControlView } from "../core/control.ts";
 import type { Problem } from "../core/document.ts";
 import type { MovedCopy } from "../core/move.ts";
@@ -567,10 +567,41 @@ function seconds(ms: number): string {
   return ms < 100 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
 }
 
-/** One line per box, for lists. */
-export function boxLine(box: BoxRecord): string {
+function endSentence(text: string): string {
+  const trimmed = text.trim();
+  return !trimmed || /[.!?)]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
+function trimStop(text: string): string {
+  return text.trim().replace(/[.!?]+$/, "");
+}
+
+function silentStatus(box: BoxRecord, reach?: ReachView | null): { readonly since: number; readonly error: string } | null {
+  const unanswered = unansweredOf(box);
+  if (unanswered) {
+    return reach?.is === "not-answering"
+      ? { since: reach.since, error: reach.error }
+      : { since: unanswered.since, error: unanswered.error };
+  }
+  if (box.state === "ready" && reach?.is === "not-answering" && reach.confirmed === true) {
+    return { since: reach.since, error: reach.error };
+  }
+  return null;
+}
+
+export function boxLine(box: BoxRecord, reach?: ReachView | null): string {
   const size = sizeWords(box);
-  const parts = [`${box.name}: ${box.kindLabel} (${box.kind}${holdsCard(recordedGpu(box)) ? `, GPU ${recordedGpu(box)}` : ""}${size ? `, ${size}` : ""}), ${STATE_WORDS[box.state]}`];
+  const unanswered = unansweredOf(box);
+  const silent = silentStatus(box, reach);
+  const stateWord = unanswered ? "running, does not answer" : STATE_WORDS[box.state];
+  const parts = [`${box.name}: ${box.kindLabel} (${box.kind}${holdsCard(recordedGpu(box)) ? `, GPU ${recordedGpu(box)}` : ""}${size ? `, ${size}` : ""}), ${stateWord}`];
+  if (silent) {
+    parts.push(
+      unanswered
+        ? `since ${utc(silent.since)}, last error: ${trimStop(silent.error)}`
+        : `does not answer since ${utc(silent.since)}, last error: ${trimStop(silent.error)}`,
+    );
+  }
   if (box.state === "ready") {
     const lastStart = box.timings[`${START}total`];
     if (lastStart !== undefined) parts.push(`ready in ${seconds(lastStart)} at its last start`);
@@ -807,11 +838,15 @@ export function gpuLine(box: BoxRecord): string | null {
   return `${card}. ${seeIt}.${userspace && userspace !== "unknown" && userspace !== "none" ? ` NVIDIA's userspace in it: ${userspace}.` : ""}`;
 }
 
-export function boxDetail(box: BoxRecord, control?: ControlView): string {
+export function boxDetail(box: BoxRecord, control?: ControlView, reach?: ReachView | null): string {
   const capabilities = box.capabilities;
+  const unanswered = unansweredOf(box);
+  const silent = silentStatus(box, reach);
+  const stateWord = unanswered ? "running, does not answer" : STATE_WORDS[box.state];
   const lines = [
     `Box ${box.name} (${box.id})`,
-    `State: ${STATE_WORDS[box.state]}${box.error ? `. ${box.error}` : ""}`,
+    `State: ${stateWord}${box.error ? `. ${box.error}` : ""}`,
+    ...(silent ? [`Reach: does not answer since ${utc(silent.since)}. Last error: ${endSentence(silent.error)}`] : []),
     ...(waitingWords(box) ? [`Now: ${waitingWords(box)}`] : []),
     ...(box.unrequestedStop ? [`Last unrequested stop: ${stopWords(box)}`] : []),
     `Kind: ${box.kindLabel} (${box.kind}) from ${box.backendLabel}`,

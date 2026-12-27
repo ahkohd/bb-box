@@ -363,7 +363,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             const list = options.all ? await boxes.all() : await boxes.list(threadOf(options.thread, ctx));
             if (options.json) return json(list.map((box) => ({ ...app.view(box), thread: box.threadId })));
             if (!list.length) return out(options.all ? "There are no boxes." : "This thread has no boxes.");
-            return out(list.map((box) => (options.all ? `${boxLine(box)} [${listHolderWords(box.threadId)}]` : boxLine(box))).join("\n"));
+            return out(list.map((box) => (options.all ? `${boxLine(box, app.reachOf(box))} [${listHolderWords(box.threadId)}]` : boxLine(box, app.reachOf(box)))).join("\n"));
           },
         }),
         acquire: cliCommand({
@@ -400,7 +400,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               if (!options["no-wait"]) box = (await boxes.settled(box)) ?? box;
               if (options.json) return json(app.view(box));
               const follow = `bb box status ${box.name}${options.thread ? ` --thread ${threadId}` : ""}`;
-              return { exitCode: box.state === "failed" ? 1 : 0, stdout: `${boxDetail(box, app.control(box))}\n${options["no-wait"] ? "" : starting(box, boxes.stopping, follow)}` };
+              return { exitCode: box.state === "failed" ? 1 : 0, stdout: `${boxDetail(box, app.control(box), app.reachOf(box))}\n${options["no-wait"] ? "" : starting(box, boxes.stopping, follow)}` };
             }),
         }),
         status: cliCommand({
@@ -413,7 +413,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               if (options.json) return json(app.view(box));
               const snapshots = snapshotStatusLine(box, app.snapshots.offerFor(app.backends.get(box.backend), box.kind), app.snapshots.seen({ is: "command" }, { box: { id: box.id, threadId: box.threadId, name: box.name }, runsOn: false }), app.snapshots.settings.perBox);
               const userspace = userspaceFixLine(box);
-              return out(`${boxDetail(box, app.control(box))}${userspace ? `\n${userspace}` : ""}${snapshots ? `\n${snapshots}` : ""}`);
+              return out(`${boxDetail(box, app.control(box), app.reachOf(box))}${userspace ? `\n${userspace}` : ""}${snapshots ? `\n${snapshots}` : ""}`);
             }),
         }),
         run: cliCommand({
@@ -462,7 +462,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             const machines = (await boxes.list(OPERATOR)).filter((box) => box.state !== "releasing" || box.deleteHome === true).sort((a, b) => a.createdAt - b.createdAt);
             if (options.json) return json(machines.map(app.view));
             if (!machines.length) return out("You have no machines. bb box machines add <kind> adds one.");
-            return out(machines.map(boxLine).join("\n"));
+            return out(machines.map((box) => boxLine(box, app.reachOf(box))).join("\n"));
           },
         }),
         "machines add": cliCommand({
@@ -502,7 +502,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               }
               if (options.json) return json({ ...app.view(box), ...(box.replacedThread ? { replacedThread: box.replacedThread, usersMachine: true } : {}) });
               const failed = box.state === "failed" || (!options["no-wait"] && box.enrol.state === "failed");
-              const detail = `${notice ? `${notice}\n` : ""}${boxDetail(box, app.control(box))}\n${options["no-wait"] ? "" : starting(box, boxes.stopping, "bb box machines")}`;
+              const detail = `${notice ? `${notice}\n` : ""}${boxDetail(box, app.control(box), app.reachOf(box))}\n${options["no-wait"] ? "" : starting(box, boxes.stopping, "bb box machines")}`;
               return failed ? { exitCode: 1, stderr: detail } : { exitCode: 0, stdout: detail };
             };
             return options.home !== undefined ? guardJson("Adding the machine", options.json === true, runAdd) : guard("Adding the machine", runAdd);
@@ -663,7 +663,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             guard("Starting the box", async () => {
               const owner = options.machine ? OPERATOR : threadOf(options.thread, ctx);
               const box = await boxes.enrolled(await boxes.start(owner, positionals.box, ctx.signal, BY_COMMAND), ctx.signal);
-              return options.json ? json(app.view(box)) : out(boxDetail(box, app.control(box)));
+              return options.json ? json(app.view(box)) : out(boxDetail(box, app.control(box), app.reachOf(box)));
             }),
         }),
         enrol: cliCommand({
