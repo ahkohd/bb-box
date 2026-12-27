@@ -708,7 +708,7 @@ test("upkeep settles a box a failed start left starting, once its guest reads as
   const started = state.log.latest(box.id, ["started"])!;
   assert.deepEqual(started.by, UPKEEP_SETTLES);
   assert.equal(started.at, 2_000_000);
-  assert.equal(started.words, "BB Box's upkeep found it running after its start failed or was cut short.");
+  assert.equal(started.words, "BB Box's upkeep found it answering after its start failed or was cut short.");
 });
 
 test("upkeep marks a box a failed stop left stopping as gone when its guest is no longer there", async () => {
@@ -767,14 +767,14 @@ const CUT_SHORT: readonly CutShortCase[] = [
   { left: "a stop", state: "stopping", guest: "stopped", settles: "stopped", event: { kind: "stopped", words: "BB Box's upkeep found it stopped after its stop failed or was cut short." } },
   { left: "a stop", state: "stopping", guest: "running", settles: "ready", event: null },
   { left: "a stop", state: "stopping", guest: "gone", settles: "gone", event: null },
-  { left: "a start", state: "starting", guest: "running", settles: "ready", event: { kind: "started", words: "BB Box's upkeep found it running after its start failed or was cut short." } },
+  { left: "a start", state: "starting", guest: "running", settles: "ready", event: { kind: "started", words: "BB Box's upkeep found it answering after its start failed or was cut short." } },
   { left: "a start", state: "starting", guest: "stopped", settles: "stopped", event: null },
   { left: "a start", state: "starting", guest: "gone", settles: "gone", event: null },
   { left: "a restart for a resize", state: "starting", record: (box) => ({ resize: resizeLeftRunning(box) }), guest: "stopped", settles: "stopped", event: { kind: "stopped", words: "BB Box's upkeep found it stopped after its restart for a resize failed or was cut short." } },
   { left: "a restart for a resize", state: "starting", record: (box) => ({ resize: resizeLeftRunning(box) }), guest: "running", settles: "ready", event: null },
   { left: "the stop in a restart for a GPU userspace update", state: "stopping", record: () => ({ userspaceUpdate: UPDATE_LEFT_RESTARTING }), guest: "stopped", settles: "stopped", event: { kind: "stopped", words: "BB Box's upkeep found it stopped after its restart for a GPU userspace update failed or was cut short." } },
   { left: "the stop in a restart for a GPU userspace update", state: "stopping", record: () => ({ userspaceUpdate: UPDATE_LEFT_RESTARTING }), guest: "running", settles: "ready", event: null },
-  { left: "the start in a restart for a GPU userspace update", state: "starting", record: () => ({ userspaceUpdate: UPDATE_LEFT_RESTARTING }), guest: "running", settles: "ready", event: { kind: "started", words: "BB Box's upkeep found it running after its restart for a GPU userspace update failed or was cut short." } },
+  { left: "the start in a restart for a GPU userspace update", state: "starting", record: () => ({ userspaceUpdate: UPDATE_LEFT_RESTARTING }), guest: "running", settles: "ready", event: { kind: "started", words: "BB Box's upkeep found it answering after its restart for a GPU userspace update failed or was cut short." } },
   { left: "the start in a restart for a GPU userspace update", state: "starting", record: () => ({ userspaceUpdate: UPDATE_LEFT_RESTARTING }), guest: "stopped", settles: "stopped", event: null },
 ];
 
@@ -985,7 +985,7 @@ test("upkeep waits before it settles a start cut short back to stopped, so a sta
   await state.boxes.sweep();
   await state.boxes.idle();
   assert.equal((await state.boxes.find(box.id))?.state, "ready");
-  assert.deepEqual(upkeepSettles(state, box), [{ kind: "started", at: ASKED_AT + 120_000, words: "BB Box's upkeep found it running after its start failed or was cut short." }]);
+  assert.deepEqual(upkeepSettles(state, box), [{ kind: "started", at: ASKED_AT + 120_000, words: "BB Box's upkeep found it answering after its start failed or was cut short." }]);
   assert.deepEqual(state.log.events(box.id).filter((event) => event.by.is === "outside"), []);
 });
 
@@ -1166,7 +1166,7 @@ test("a start that fails but leaves the guest running is logged as started, by w
   assert.deepEqual(state.kinds(box.id).slice(-3), ["start-asked", "start-failed", "started"]);
   const started = state.log.latest(box.id, ["started"])!;
   assert.deepEqual(started.by, { is: "person" });
-  assert.equal(started.words, "BB Box found it running after its start failed.");
+  assert.equal(started.words, "BB Box found it answering after its start failed.");
   assert.deepEqual(reconnected, [box.id]);
 });
 

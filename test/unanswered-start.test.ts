@@ -1,0 +1,525 @@
+import "./check-test-machine.mjs";
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { test } from "node:test";
+import Database from "better-sqlite3";
+import { scopedStorage } from "../src/backends/index.ts";
+import type { Backend, PowerState } from "../src/backends/types.ts";
+import { BY_PERSON } from "../src/core/box-log.ts";
+import { Boxes, SETTLE_BACK_AFTER_MS, isUnansweredStart, type BoxRecord, type BoxesDeps, type ResizeRecord } from "../src/core/boxes.ts";
+import type { GeneralConfig } from "../src/core/config.ts";
+import { REACH_DELAYS_MS, ReachCheck } from "../src/core/reach.ts";
+import { openBoxFiles } from "../src/plugin/attached-files.ts";
+import { BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
+import { boxDetail, boxLine, historyText } from "../src/plugin/views.ts";
+import { FakeBackend } from "./fake-backend.ts";
+import { MemoryStorage, tempDir } from "./helpers.ts";
+
+const THREAD = "thr_silent";
+const BASE_TIME = Date.UTC(2026, 9, 3, 12, 0, 0);
+
+function writable(backend: FakeBackend): { -readonly [K in keyof Backend]: Backend[K] } {
+  return backend as unknown as { -readonly [K in keyof Backend]: Backend[K] };
+}
+
+function makeClock(start = BASE_TIME) {
+  let now = start;
+  let ids = 0;
+  const timers: { at: number; task: () => void; id: number }[] = [];
+  const inflight = new Set<Promise<unknown>>();
+  return {
+    now: () => now,
+    set(at: number) {
+      now = at;
+    },
+    track<T>(promise: Promise<T>): Promise<T> {
+      inflight.add(promise);
+      void promise.finally(() => inflight.delete(promise));
+      return promise;
+    },
+    setTimer(task: () => void, ms: number) {
+      const id = ++ids;
+      timers.push({ at: now + ms, task, id });
+      return id;
+    },
+    clearTimer(id: unknown) {
+      const index = timers.findIndex((timer) => timer.id === id);
+      if (index >= 0) timers.splice(index, 1);
+    },
+    pending: () => timers.length,
+    async settle() {
+      for (let i = 0; i < 10; i++) {
+        await Promise.resolve();
+        if (inflight.size) await Promise.allSettled([...inflight]);
+      }
+    },
+    async advance(ms: number) {
+      const end = now + ms;
+      for (;;) {
+        timers.sort((a, b) => a.at - b.at);
+        const next = timers[0];
+        if (!next || next.at > end) break;
+        timers.shift();
+        now = next.at;
+        next.task();
+        await this.settle();
+      }
+      now = end;
+    },
+  };
+}
+
+function harness(extra: Partial<BoxesDeps> = {}) {
+  const root = tempDir("unanswered-start");
+  const kv = new MemoryStorage();
+  const backendStorage = scopedStorage(kv, "backend/fake/");
+  let handle: Database.Database | null = null;
+  const files = openBoxFiles(
+    { database: () => (handle?.open ? handle : (handle = new Database(join(root, "data.db")))) as never },
+    { log: BOX_LOG_MIGRATIONS, history: [] },
+  );
+  const clock = makeClock();
+  const log = new BoxLogStore({ file: files.log, now: clock.now });
+  const reconnected: string[] = [];
+  let threadLive = true;
+  let backend = new FakeBackend({ root, storage: backendStorage });
+  let boxes: Boxes;
+  let reach: ReachCheck;
+
+  const build = () => {
+    reach = new ReachCheck({
+      find: (boxId) => boxes.find(boxId),
+      checkable: (box) => !!box.guest && (isUnansweredStart(box) || (box.state === "ready" && box.capabilities.command !== null)),
+      attempt: (box, signal) =>
+        clock.track(
+          (async () => {
+            if (isUnansweredStart(box)) return boxes.probeUnanswered(box, signal);
+            const { command } = await boxes.transports(box);
+            if (!command) return null;
+            return (await command.probe(signal)) ? null : "It did not answer a command.";
+          })(),
+        ),
+      recovered: (box, signal) =>
+        clock.track(
+          (async () => {
+            if (isUnansweredStart(box)) return boxes.settleAnswering(box.id, signal);
+          })(),
+        ),
+      changed: () => {},
+      log: () => {},
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+    const general = { perThreadLimit: null, enrol: false, sizes: {}, spares: {} } as GeneralConfig;
+    boxes = new Boxes({
+      kv,
+      events: log,
+      reach,
+      backends: {
+        active: () => [backend],
+        get: (id) => (id === backend.id ? backend : null),
+        inSettings: (id) => id === backend.id,
+        kinds: () => backend.kinds().map((kind) => ({ kind, backend })),
+      },
+      general: async () => general,
+      notify: () => {},
+      logError: () => {},
+      thread: async () => (threadLive ? { state: "live", said: "active" } : { state: "ended", said: "archived" }),
+      enrol: async () => {},
+      unenrol: async () => {},
+      reconnect: async (box) => {
+        reconnected.push(box.id);
+      },
+      now: clock.now,
+      ...extra,
+    });
+  };
+  build();
+
+  return {
+    clock,
+    log,
+    reconnected,
+    get backend() {
+      return backend;
+    },
+    get boxes() {
+      return boxes;
+    },
+    get reach() {
+      return reach;
+    },
+    setThreadLive(live: boolean) {
+      threadLive = live;
+    },
+    async setGuestPower(box: BoxRecord, power: PowerState) {
+      const key = `guest/${box.guest!.ref}`;
+      const record = await backendStorage.get<Record<string, unknown>>(key);
+      await backendStorage.set(key, { ...record, power });
+    },
+    async deleteGuest(box: BoxRecord) {
+      await backendStorage.delete(`guest/${box.guest!.ref}`);
+    },
+    restart() {
+      reach.dispose();
+      backend = new FakeBackend({ root, storage: backendStorage });
+      build();
+    },
+    dispose() {
+      reach.dispose();
+      handle?.close();
+    },
+  };
+}
+
+async function readyBox(h: ReturnType<typeof harness>): Promise<BoxRecord> {
+  const made = await h.boxes.acquire({ threadId: THREAD, projectId: null, kind: "linux", who: BY_PERSON });
+  const settled = (await h.boxes.settled(made))!;
+  assert.equal(settled.state, "ready");
+  return settled;
+}
+
+async function makeSilentStart(h: ReturnType<typeof harness>, error = new Error("Port 22 never opened within 180 s.")): Promise<BoxRecord> {
+  const box = await readyBox(h);
+  await h.boxes.update(box, () => ({ enrol: { state: "enrolled", hostId: `host-${box.id}`, error: null } }));
+  await h.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  h.backend.faults.silent = box.guest!.ref;
+  h.backend.startFailsAfterPower = error;
+  await assert.rejects(h.boxes.start(THREAD, box.id, undefined, BY_PERSON), /Port 22|closed|timed out/i);
+  const current = (await h.boxes.find(box.id))!;
+  assert.equal(current.state, "starting");
+  assert.ok(isUnansweredStart(current));
+  return current;
+}
+
+test("start whose guest runs with port never opening stays starting with unanswered, logs no started, runs no reconnect, and becomes ready once it answers", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  const silent = await makeSilentStart(h);
+
+  assert.equal(silent.state, "starting");
+  assert.equal(silent.unanswered?.since, BASE_TIME);
+  assert.match(silent.unanswered?.error ?? "", /Port 22 never opened/);
+  assert.deepEqual(h.reconnected, []);
+  assert.deepEqual(
+    h.log.events(silent.id).map((event) => event.kind).slice(-2),
+    ["start-asked", "start-failed"],
+  );
+  assert.equal(h.reach.notAnswering(silent.id), true);
+
+  await assert.rejects(
+    h.boxes.run(THREAD, silent.id, "true"),
+    (error: unknown) => {
+      assert.match(String(error), /is running but has not answered since 2026-10-03 12:00:00 UTC/);
+      assert.doesNotMatch(String(error), /is still starting/);
+      return true;
+    },
+  );
+
+  await h.clock.advance(REACH_DELAYS_MS[0]);
+  const stillSilent = (await h.boxes.find(silent.id))!;
+  assert.equal(stillSilent.state, "starting");
+  assert.ok(isUnansweredStart(stillSilent));
+
+  h.backend.faults.silent = undefined;
+  await h.clock.advance(REACH_DELAYS_MS[1]);
+  await h.boxes.idle();
+
+  const recovered = (await h.boxes.find(silent.id))!;
+  assert.equal(recovered.state, "ready");
+  assert.equal(recovered.unanswered, null);
+  assert.equal(h.reach.reach(recovered).is, "answers");
+  assert.deepEqual(h.reconnected, [silent.id]);
+  const events = h.log.events(silent.id);
+  assert.deepEqual(events.map((event) => event.kind).slice(-3), ["start-asked", "start-failed", "started"]);
+  const history = historyText(recovered, events);
+  assert.match(history, /Start failed/);
+  assert.match(history, /found it answering after its start failed/);
+  assert.doesNotMatch(history, /found it running after its start failed/);
+  assert.doesNotMatch(boxLine(recovered, h.reach.reach(recovered)), /does not answer/);
+  assert.doesNotMatch(boxDetail(recovered, undefined, h.reach.reach(recovered)), /does not answer/);
+});
+
+test("start whose provider connection closes early moves straight to ready when the guest already answers", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  const box = await readyBox(h);
+  await h.boxes.update(box, () => ({ enrol: { state: "enrolled", hostId: `host-${box.id}`, error: null } }));
+  await h.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+
+  h.backend.startFailsAfterPower = new Error("Provider connection closed early.");
+  await assert.rejects(h.boxes.start(THREAD, box.id, undefined, BY_PERSON), /closed early/);
+  await h.boxes.idle();
+
+  const found = (await h.boxes.find(box.id))!;
+  assert.equal(found.state, "ready");
+  assert.equal(found.unanswered, null);
+  assert.deepEqual(h.reconnected, [box.id]);
+  const started = h.log.latest(box.id, ["started"])!;
+  assert.equal(started.words, "BB Box found it answering after its start failed.");
+});
+
+test("a silent box can be stopped, started without restarting its guest, released, and released when its thread ends", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+
+  const first = await makeSilentStart(h);
+  const stopped = await h.boxes.stop(THREAD, first.id, undefined, BY_PERSON);
+  assert.equal(stopped.state, "stopped");
+  assert.equal(stopped.unanswered, null);
+  assert.equal(h.reach.reach(stopped).is, "answers");
+
+  const second = await makeSilentStart(h);
+  let startPowerAtEntry: PowerState | null = null;
+  const origStart = h.backend.start!.bind(h.backend);
+  writable(h.backend).start = async (guest, signal, timing) => {
+    startPowerAtEntry = await h.backend.power(guest);
+    h.backend.faults.silent = undefined;
+    return origStart(guest, signal, timing);
+  };
+  const started = await h.boxes.start(THREAD, second.id, undefined, BY_PERSON);
+  assert.equal(startPowerAtEntry, "running");
+  assert.equal(started.state, "ready");
+  assert.equal(started.unanswered, null);
+  writable(h.backend).start = origStart;
+
+  const third = await makeSilentStart(h);
+  const released = await h.boxes.release(THREAD, third.id, "test release", BY_PERSON);
+  assert.equal(released, null);
+  assert.equal(await h.boxes.find(third.id), null);
+
+  const fourth = await makeSilentStart(h);
+  h.setThreadLive(false);
+  await h.boxes.sweep();
+  assert.ok(await h.boxes.find(fourth.id));
+  await h.boxes.sweep();
+  assert.equal(await h.boxes.find(fourth.id), null);
+});
+
+test("a failed stop on a silent box whose guest still runs returns to starting with unanswered, not ready", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  const silent = await makeSilentStart(h);
+
+  h.backend.stopFault = new Error("Task timed out waiting for guest stop.");
+  await assert.rejects(h.boxes.stop(THREAD, silent.id, undefined, BY_PERSON), /timed out/);
+
+  const after = (await h.boxes.find(silent.id))!;
+  assert.equal(after.state, "starting");
+  assert.ok(isUnansweredStart(after));
+  assert.equal(after.unanswered.since, silent.unanswered?.since);
+  assert.equal(h.reach.notAnswering(silent.id), true);
+  assert.deepEqual(h.reconnected, []);
+});
+
+test("BB Box restart while silent keeps unanswered on the record, resumes reach checks, and settles once it answers", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  const silent = await makeSilentStart(h);
+
+  h.restart();
+  h.backend.faults.silent = silent.guest!.ref;
+  const persisted = (await h.boxes.find(silent.id))!;
+  assert.equal(persisted.state, "starting");
+  assert.ok(isUnansweredStart(persisted));
+  assert.equal(persisted.unanswered.since, BASE_TIME);
+  assert.match(boxLine(persisted), /running, does not answer; since 2026-10-03 12:00:00 UTC/);
+
+  await h.boxes.sweep();
+  assert.equal((await h.boxes.find(silent.id))?.state, "starting");
+  assert.equal(h.reach.notAnswering(silent.id), true);
+
+  h.backend.faults.silent = undefined;
+  await h.clock.advance(REACH_DELAYS_MS[0]);
+  await h.boxes.idle();
+  const ready = (await h.boxes.find(silent.id))!;
+  assert.equal(ready.state, "ready");
+  assert.equal(ready.unanswered, null);
+});
+
+test("sweep never turns a silent box to ready on power alone, handles stopped, gone and unknown, and does not claim unanswered before checking a cut-short start", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+
+  const silent = await makeSilentStart(h);
+  await h.boxes.sweep();
+  assert.equal((await h.boxes.find(silent.id))?.state, "starting");
+  assert.ok(isUnansweredStart((await h.boxes.find(silent.id))!));
+
+  const origPower = h.backend.power.bind(h.backend);
+  writable(h.backend).power = async () => "unknown";
+  await h.boxes.refresh(THREAD, silent.id);
+  assert.equal((await h.boxes.find(silent.id))?.state, "starting");
+  assert.ok(isUnansweredStart((await h.boxes.find(silent.id))!));
+  writable(h.backend).power = origPower;
+
+  await h.setGuestPower(silent, "stopped");
+  await h.boxes.sweep();
+  const nowStopped = (await h.boxes.find(silent.id))!;
+  assert.equal(nowStopped.state, "stopped");
+  assert.equal(nowStopped.unanswered, null);
+
+  const goneSilent = await makeSilentStart(h);
+  await h.deleteGuest(goneSilent);
+  await h.boxes.sweep();
+  const nowGone = (await h.boxes.find(goneSilent.id))!;
+  assert.equal(nowGone.state, "gone");
+  assert.equal(nowGone.unanswered, null);
+
+  const cutShort = await readyBox(h);
+  await h.boxes.update(cutShort, () => ({ state: "starting" }));
+  assert.equal(isUnansweredStart((await h.boxes.find(cutShort.id))!), false);
+  assert.doesNotMatch(boxLine((await h.boxes.find(cutShort.id))!), /does not answer/);
+  h.backend.faults.silent = cutShort.guest!.ref;
+  await h.boxes.sweep();
+  const afterSweep = (await h.boxes.find(cutShort.id))!;
+  assert.equal(afterSweep.state, "starting");
+  assert.ok(isUnansweredStart(afterSweep));
+  assert.equal(h.reach.notAnswering(cutShort.id), true);
+
+  const resizeCut = await readyBox(h);
+  const resize: ResizeRecord = {
+    from: { cores: 2, memoryMiB: 4096, diskGiB: 20 },
+    to: { cores: 4, memoryMiB: 8192, diskGiB: 20 },
+    at: BASE_TIME,
+    state: "resizing",
+    ms: null,
+    restart: true,
+    error: null,
+  };
+  h.log.record({ box: resizeCut.id, thread: THREAD, name: resizeCut.name, kind: "resize-asked", by: BY_PERSON, at: BASE_TIME });
+  await h.boxes.update(resizeCut, () => ({ state: "starting", resize }));
+  h.backend.faults.silent = resizeCut.guest!.ref;
+  h.clock.set(BASE_TIME + 60_000);
+  await h.boxes.sweep();
+  assert.equal(isUnansweredStart((await h.boxes.find(resizeCut.id))!), false);
+  h.clock.set(BASE_TIME + SETTLE_BACK_AFTER_MS);
+  await h.boxes.sweep();
+  const afterResizeCut = (await h.boxes.find(resizeCut.id))!;
+  assert.equal(afterResizeCut.state, "starting");
+  assert.ok(isUnansweredStart(afterResizeCut));
+  assert.equal(afterResizeCut.resize?.state, "failed");
+});
+
+test("a failed resize restart whose guest runs and does not answer stays starting with unanswered, not ready", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  h.backend.resizeWays = { cores: "restart", memory: "restart", disk: "live", shrinks: true };
+  const box = await readyBox(h);
+
+  h.backend.resizeFault = new Error("Guest did not answer after restart.");
+  h.backend.resizeFailsSilent = true;
+  await assert.rejects(
+    h.boxes.resize(THREAD, box.id, { cores: 4 }, { restart: true, who: BY_PERSON }),
+    /did not answer after restart/,
+  );
+
+  const after = (await h.boxes.find(box.id))!;
+  assert.equal(after.state, "starting");
+  assert.ok(isUnansweredStart(after));
+  assert.equal(after.resize?.state, "failed");
+  assert.equal(h.reach.notAnswering(box.id), true);
+
+  h.backend.faults.silent = undefined;
+  await h.clock.advance(REACH_DELAYS_MS[0]);
+  await h.boxes.idle();
+  assert.equal((await h.boxes.find(box.id))?.state, "ready");
+});
+
+test("a late reach check racing a stop or release never overwrites the newer state", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+
+  const stoppedBox = await makeSilentStart(h);
+  let releaseProbe!: () => void;
+  const probeHeld = new Promise<void>((resolve) => {
+    releaseProbe = resolve;
+  });
+  let probeEntered!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    probeEntered = resolve;
+  });
+  const origTransports = h.backend.transports.bind(h.backend);
+  writable(h.backend).transports = async (guest, kind) => {
+    const t0 = await origTransports(guest, kind);
+    if (guest.ref !== stoppedBox.guest!.ref || !t0.command) return t0;
+    const origProbe = t0.command.probe.bind(t0.command);
+    return {
+      ...t0,
+      command: {
+        ...t0.command,
+        probe: async (signal) => {
+          probeEntered();
+          await probeHeld;
+          return origProbe(signal);
+        },
+      },
+    };
+  };
+
+  h.backend.faults.silent = undefined;
+  const checking = h.reach.checkNow(stoppedBox);
+  await entered;
+  await h.boxes.stop(THREAD, stoppedBox.id, undefined, BY_PERSON);
+  releaseProbe();
+  await checking;
+  await h.boxes.idle();
+
+  assert.equal((await h.boxes.find(stoppedBox.id))?.state, "stopped");
+  assert.equal(h.log.latest(stoppedBox.id, ["started"])?.at ?? 0, 0);
+
+  writable(h.backend).transports = origTransports;
+
+  const releasedBox = await makeSilentStart(h);
+  h.backend.faults.silent = undefined;
+  let releaseStopGate!: () => void;
+  const releaseGate = new Promise<void>((resolve) => {
+    releaseStopGate = resolve;
+  });
+  const origRelease = h.backend.release.bind(h.backend);
+  writable(h.backend).release = async (guest, hooks) => {
+    await releaseGate;
+    return origRelease(guest, hooks);
+  };
+  const releasing = h.boxes.release(THREAD, releasedBox.id, "race release", BY_PERSON);
+  const settling = h.boxes.settleAnswering(releasedBox.id);
+  releaseStopGate();
+  await Promise.all([releasing, settling]);
+  assert.equal(await h.boxes.find(releasedBox.id), null);
+});
+
+test("a short silence of a healthy ready box does not appear in views until a later check fails at least a minute after the first", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  const box = await readyBox(h);
+
+  h.backend.faults.silent = box.guest!.ref;
+  await assert.rejects(h.boxes.run(THREAD, box.id, "true"), /does not answer/);
+
+  const firstReach = h.reach.reach(box);
+  assert.equal(firstReach.is, "not-answering");
+  assert.equal(firstReach.is === "not-answering" && firstReach.confirmed, false);
+  assert.doesNotMatch(boxLine(box, firstReach), /does not answer/);
+  assert.doesNotMatch(boxDetail(box, undefined, firstReach), /does not answer/);
+
+  h.clock.set(BASE_TIME + 30_000);
+  await h.reach.checkNow(box);
+  const earlyReach = h.reach.reach(box);
+  assert.equal(earlyReach.is === "not-answering" && earlyReach.confirmed, false);
+  assert.doesNotMatch(boxLine(box, earlyReach), /does not answer/);
+
+  await h.clock.advance(REACH_DELAYS_MS[1]);
+  const confirmedReach = h.reach.reach(box);
+  assert.equal(confirmedReach.is, "not-answering");
+  assert.equal(confirmedReach.is === "not-answering" && confirmedReach.confirmed, true);
+  assert.match(boxLine(box, confirmedReach), /does not answer since 2026-10-03 12:00:00 UTC/);
+  assert.match(boxDetail(box, undefined, confirmedReach), /Reach: does not answer since 2026-10-03 12:00:00 UTC/);
+
+  h.backend.faults.silent = undefined;
+  await h.clock.advance(REACH_DELAYS_MS[2]);
+  const backReach = h.reach.reach(box);
+  assert.equal(backReach.is, "answers");
+  assert.doesNotMatch(boxLine(box, backReach), /does not answer/);
+  assert.doesNotMatch(boxDetail(box, undefined, backReach), /does not answer/);
+});

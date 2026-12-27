@@ -11069,3 +11069,72 @@ test("F9: transfer text for a recovered machine names its kept home and Docker d
   assert.match(text(agentOrd), new RegExp(`Its home volume ${ordHome} is kept on release, while everything outside it is deleted\\.`));
   assert.doesNotMatch(text(agentOrd), /Docker data volume/);
 });
+
+test("an unanswered box after a failed start reports silence in tools, CLI text and JSON, refuses commands/files/resize/thread, and clears once it answers (#1783)", async (t) => {
+  const { harness, app, tool, world } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  world.backend!.resizeWays = { cores: "restart", memory: "restart", disk: "live", shrinks: true };
+  await tool("box_acquire", { kind: "linux" });
+  const box = await app.boxes.enrolled(await only(app));
+  await tool("box_stop", { box: box.name });
+
+  world.backend!.faults.silent = box.guest!.ref;
+  world.backend!.startFailsAfterPower = new Error("Port 22 never opened.");
+  const startFailed = await tool("box_start", { box: box.name });
+  assert.equal(isError(startFailed), true);
+
+  const listTool = text(await tool("box_list", {}));
+  assert.match(listTool, /running, does not answer; since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC, last error: .*Port 22 never opened/);
+
+  const statusTool = text(await tool("box_status", { box: box.name }));
+  assert.match(statusTool, /State: running, does not answer/);
+  assert.match(statusTool, /Reach: does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\. Last error: .*Port 22 never opened/);
+  assert.match(statusTool, /box_start with box/);
+  assert.match(statusTool, /box_stop with box/);
+
+  const cliList = await harness.behavior.runCli(["list", "--thread", THREAD]);
+  assert.equal(cliList.exitCode, 0);
+  assert.match(cliList.stdout ?? "", /running, does not answer; since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+
+  const cliListJson = await harness.behavior.runCli(["list", "--thread", THREAD, "--json"]);
+  assert.equal(cliListJson.exitCode, 0);
+  const parsed = JSON.parse(cliListJson.stdout ?? "[]") as { state: string; reach: { is: string; confirmed?: boolean; error?: string } }[];
+  assert.equal(parsed[0]?.state, "starting");
+  assert.equal(parsed[0]?.reach.is, "not-answering");
+  assert.equal(parsed[0]?.reach.confirmed, true);
+
+  const cliStatus = await harness.behavior.runCli(["status", box.name, "--thread", THREAD]);
+  assert.equal(cliStatus.exitCode, 0);
+  assert.match(cliStatus.stdout ?? "", /State: running, does not answer/);
+  assert.match(cliStatus.stdout ?? "", /Reach: does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+
+  const runRefused = await tool("box_run", { box: box.name, command: "true" });
+  assert.equal(isError(runRefused), true);
+  assert.match(text(runRefused), /is running but has not answered since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+  assert.doesNotMatch(text(runRefused), /is still starting/);
+
+  writeFileSync(join(world.workspace, "note.txt"), "hello\n");
+  const copyRefused = await tool("box_copy", { box: box.name, direction: "to_box", from: "note.txt" });
+  assert.equal(isError(copyRefused), true);
+  assert.match(text(copyRefused), /is running but has not answered since/);
+
+  const resizeRefused = await tool("box_resize", { box: box.name, cores: 4, restart: true });
+  assert.equal(isError(resizeRefused), true);
+  assert.match(text(resizeRefused), /is running but has not answered since/);
+
+  const threadRefused = await tool("box_thread", { box: box.name, prompt: "hello" });
+  assert.equal(isError(threadRefused), true);
+  assert.match(text(threadRefused), /is running but has not answered since/);
+
+  const snapshotRefused = await tool("box_snapshot", { box: box.name });
+  assert.equal(isError(snapshotRefused), true);
+  assert.match(text(snapshotRefused), /is running but has not answered since/);
+
+  world.backend!.faults.silent = undefined;
+  await app.checkNow(THREAD, box.id);
+  const afterCheck = (await app.boxes.find(box.id))!;
+  assert.equal(afterCheck.state, "ready");
+  assert.equal(app.reachOf(afterCheck).is, "answers");
+  assert.doesNotMatch(text(await tool("box_list", {})), /does not answer/);
+  assert.doesNotMatch(text(await tool("box_status", { box: box.name })), /does not answer/);
+});

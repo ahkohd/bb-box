@@ -320,24 +320,37 @@ found gone, and a power the backend cannot read, log nothing, and the
 latter leaves the box as it is.
 
 A box moves at once to where its task was going, stopped for a stop and
-ready for a start, or to gone. It moves back to the state it had before the
-task only once the stop or start it is stuck in was asked for at least 10
-minutes before, by the box log, as a backend can finish a stop or start on
-its own after bb-box restarts. A restart for a resize waits the same 10
-minutes from when the resize was asked for, whether the guest reads running
-or stopped, as the backend may still be shutting it down or starting it
-again. A box with no such entry in its log moves at once. A box found
-running after a start, which upkeep logs as started, or after a restart for
-a resize, which it logs nothing for, then gets what a start does once its
-guest runs, in its own turn: the resize marked as cut short, its identity
-marker, a read of NVIDIA's userspace, and BB's daemon reconnected, or the
-enrolment of a box the sweep restored. Upkeep marks a GPU userspace update
-cut short before it settles the box, so that read finds the update done
-when the box has the new userspace.
+ready for a start once its command transport answers, or to gone. It moves
+back to the state it had before the task only once the stop or start it is
+stuck in was asked for at least 10 minutes before, by the box log, as a
+backend can finish a stop or start on its own after bb-box restarts. A
+restart for a resize waits the same 10 minutes from when the resize was
+asked for, whether the guest reads running or stopped, as the backend may
+still be shutting it down or starting it again. A box with no such entry in
+its log moves at once. When a box left starting reads running at upkeep,
+bb-box probes its command transport before moving it to ready (a kind with
+no command transport counts as answering): if it answers, upkeep logs it as
+started (or logs nothing for a resize restart) and runs what a start does
+once its guest runs, in its own turn: the resize marked as cut short, its
+identity marker, a read of NVIDIA's userspace, and BB's daemon reconnected,
+or the enrolment of a box the sweep restored. If it does not answer, it
+stays starting with its unanswered timestamp and error recorded, and
+`ReachCheck` keeps probing it on its 1, 5 and 15 minute schedule. Upkeep
+marks a GPU userspace update cut short before it settles the box, so that
+read finds the update done when the box has the new userspace.
 
-A start that fails, but after which the guest reads running, moves the box
-to ready. bb-box logs it as started, by whoever asked for the start, and
-gives it what a start does once its guest runs.
+A start or resize restart that fails while the guest reads running checks
+whether the guest answers before moving the box to ready
+([155](decisions/155-a-box-whose-start-failed-is-ready-only-once-it-answers.md)).
+If it already answers, bb-box moves it to ready, logs it as started with
+"found it answering", and runs what a start does once its guest runs. If it
+does not answer, the box stays starting with `unanswered` persisted on its
+record, logs no `started`, and is checked by `ReachCheck` (and resumed after
+a bb-box restart) until it answers, stops, goes, or is released. Power
+alone never turns a starting box to ready. While unanswered, stop, start and
+release work through the backend, and commands, file copies, snapshots and
+resizes are refused. Nothing stops, restarts or releases a silent box by
+itself.
 
 A ready or stopped box can change hands, to another thread or to your
 machines ([111](decisions/111-a-box-can-change-hands-between-threads-and-your-machines.md)).

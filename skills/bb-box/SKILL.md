@@ -11,6 +11,15 @@ it. It goes when the thread releases it with `box_release`, or a few
 minutes after the thread is archived or deleted. Boxes do not expire. Its disk goes with it, and so
 does work not pushed to Git or copied out with `box_copy`.
 To free a box's memory and CPU but keep its disk, stop it with `box_stop`.
+When a box runs without answering after a failed start or resize restart,
+`box_list` and `box_status` state that it does not answer, since when (UTC),
+and the last error. While in that condition, `box_stop`, `box_start` (which
+checks whether the running guest answers without restarting it) and
+`box_release` work; commands, file copies, snapshots, resizes and child
+threads are refused until it answers. For a ready box that stops answering,
+`box_run` reports the failure at once, and `box_list` and `box_status` show
+the silence once a later check also fails at least 1 minute after the first
+failure; the words clear automatically once it answers.
 
 `box_transfer` transfers one of your thread's boxes as it is, with its disk,
 running processes and snapshots, to another thread, by the thread's ID, or

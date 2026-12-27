@@ -13877,3 +13877,76 @@ test("F9: Remove and Release dialogs name both home and Docker data volumes for 
   expect(dialog.textContent).not.toContain("Docker data");
   expect(within(dialog).queryByRole("checkbox")).toBeNull();
 });
+
+test("an unanswered box after a failed start shows Not answering in the panel, Boxes page, menu and box page, with Stop, Start and Release available and views unavailable (#1783)", async () => {
+  const now = Date.UTC(2026, 9, 3, 12, 30, 0);
+  const since = now - 12 * 60_000;
+  const silentStart = desktopBox({
+    id: "box_silent_start",
+    name: "quiet-cedar",
+    state: "starting",
+    terminal: false,
+    canStopStart: true,
+    enrol: { state: "enrolled", hostId: "host-quiet", error: null },
+    reach: {
+      is: "not-answering",
+      since,
+      lastAnswered: now - 30 * 60_000,
+      nextCheckAt: now + 5 * 60_000,
+      checking: false,
+      attempts: 1,
+      error: "Starting the box failed: SSH did not answer.",
+      host: "pve1",
+      confirmed: true,
+    },
+    log: {
+      lastStart: { askedAt: since - 60_000, readyAt: null, failedAt: since, first: false, by: { is: "person" } },
+      lastStop: null,
+      lastFailed: {
+        operation: "start",
+        at: since,
+        words: "Starting the box failed: SSH did not answer.",
+        observed: { state: "running", at: since, from: "Proxmox QEMU on pve1" },
+        parts: [],
+      },
+    },
+  });
+
+  const panelStatus = statusOf(silentStart, now);
+  expect(panelStatus.tone).toBe("warn");
+  expect(panelStatus.items[0]).toEqual({ text: "Not answering", tone: "warn" });
+
+  const pageRow = rowWords(rowLine(silentStart, { now }));
+  expect(pageRow).toContain("Not answering");
+  expect(pageRow).toContain("Start failed");
+  expect(pageRow).not.toContain("Last seen starting");
+
+  const { handlers } = server([silentStart]);
+  const panelView = panel(handlers);
+  await panelView.findByText("quiet-cedar");
+  expect(panelView.getByText("Not answering")).toBeTruthy();
+  expect(panelView.getByRole("button", { name: "Start" })).toBeTruthy();
+  expect(panelView.queryByRole("button", { name: "Open terminal" })).toBeNull();
+  expect(panelView.queryByRole("button", { name: "Open desktop" })).toBeNull();
+
+  const rowMenu = await openMenu(panelView.getByRole("button", { name: "quiet-cedar actions" }));
+  const rowItems = within(rowMenu).getAllByRole("menuitem").map((item) => item.textContent ?? "");
+  expect(rowItems).toContain("Stop");
+  expect(rowItems).toContain("Start");
+  expect(rowItems).toContain("Check now");
+  expect(rowItems).toContain("Release…");
+  expect(rowItems).not.toContain("Open terminal");
+  expect(rowItems).not.toContain("Open desktop");
+  expect(rowItems).not.toContain("New thread…");
+  expect(rowItems).not.toContain("Resize…");
+  cleanup();
+
+  const pageView = renderSlot(app.navPanels[0]!, { subPath: "box/box_silent_start" }, { rpc: handlers, pluginId: "bb-box" });
+  await pageView.findByRole("heading", { level: 1, name: /quiet-cedar/ });
+  expect(pageView.getByText("Not answering")).toBeTruthy();
+  expect(pageView.getByRole("button", { name: "Start" })).toBeTruthy();
+  expect(pageView.getByRole("button", { name: "Stop" })).toBeTruthy();
+  expect(pageView.getByRole("button", { name: "Start again" })).toBeTruthy();
+  expect(pageView.getByRole("region", { name: "quiet-cedar does not answer" })).toBeTruthy();
+  expect(pageView.getByText(/Desktop, Terminal and Files are off: quiet-cedar does not answer/)).toBeTruthy();
+});
