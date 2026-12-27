@@ -6,9 +6,10 @@ import Database from "better-sqlite3";
 import { ProxmoxQemuBackend, type QemuBackendOptions } from "../src/backends/proxmox-qemu/backend.ts";
 import { parseQemuPart } from "../src/backends/proxmox-qemu/config.ts";
 import { scopedStorage } from "../src/backends/index.ts";
-import type { Backend, PowerState } from "../src/backends/types.ts";
-import { BY_PERSON } from "../src/core/box-log.ts";
-import { Boxes, SETTLE_BACK_AFTER_MS, isUnansweredStart, type BoxRecord, type BoxesDeps, type ResizeRecord } from "../src/core/boxes.ts";
+import { AudienceError, type Backend, type PowerState } from "../src/backends/types.ts";
+import { BY_OUTSIDE, BY_PERSON } from "../src/core/box-log.ts";
+import { Boxes, SETTLE_BACK_AFTER_MS, isFailedStartUnknown, isUnansweredStart, type BoxRecord, type BoxesDeps, type ResizeRecord } from "../src/core/boxes.ts";
+import { factsOnly } from "../src/core/advice.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import { REACH_DELAYS_MS, ReachCheck } from "../src/core/reach.ts";
 import { openBoxFiles } from "../src/plugin/attached-files.ts";
@@ -92,10 +93,11 @@ function harness(extra: Partial<BoxesDeps> = {}) {
   const build = () => {
     reach = new ReachCheck({
       find: (boxId) => boxes.find(boxId),
-      checkable: (box) => !!box.guest && (isUnansweredStart(box) || (box.state === "ready" && box.capabilities.command !== null)),
+      checkable: (box) => !!box.guest && (isUnansweredStart(box) || isFailedStartUnknown(box) || (box.state === "ready" && box.capabilities.command !== null)),
       attempt: (box, signal) =>
         clock.track(
           (async () => {
+            if (isFailedStartUnknown(box)) return boxes.probeFailedStart(box, signal);
             if (isUnansweredStart(box)) return boxes.probeUnanswered(box, signal);
             const { command } = await boxes.transports(box);
             if (!command) return null;
@@ -105,7 +107,7 @@ function harness(extra: Partial<BoxesDeps> = {}) {
       recovered: (box, signal) =>
         clock.track(
           (async () => {
-            if (isUnansweredStart(box)) return boxes.settleAnswering(box.id, signal);
+            if (isUnansweredStart(box) || isFailedStartUnknown(box)) return boxes.settleAnswering(box.id, signal);
           })(),
         ),
       changed: () => {},
@@ -1045,6 +1047,7 @@ test("a failed resize restart whose recovery power read is unknown stays startin
   const pending = (await h.boxes.find(box.id))!;
   assert.equal(pending.state, "starting");
   assert.equal(isUnansweredStart(pending), false);
+  assert.equal(isFailedStartUnknown(pending), true);
 
   powerUnknown = false;
   writable(h.backend).resize = origResize;
@@ -1079,4 +1082,251 @@ test("a failed resize restart whose rollback already answers logs started and sc
   const started = h.log.latest(box.id, ["started"]);
   assert.match(started?.words ?? "", /found it answering after its resize failed/);
   assert.equal(h.log.view(box.id).lastFailed?.operation, "resize");
+});
+
+test("retrying stop on an unanswered box after a hibernation whose reply and power read were lost preserves the saved session", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  const origStop = h.backend.stop!.bind(h.backend);
+  let stopCalls = 0;
+  let powerOffCalls = 0;
+  writable(h.backend).keepsSession = () => true;
+  writable(h.backend).stop = async (guest) => {
+    stopCalls++;
+    await origStop(guest);
+    if (stopCalls === 2) {
+      h.backend.powerFault = new Error("host unreachable after hibernate");
+      throw new Error("reply dropped after hibernate");
+    }
+  };
+  writable(h.backend).powerOff = async () => {
+    powerOffCalls++;
+  };
+
+  const box = await readyBox(h);
+  await h.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+
+  h.backend.faults.silent = box.guest!.ref;
+  h.backend.startFailsAfterPower = new Error("Port 22 never opened.");
+  await assert.rejects(h.boxes.start(THREAD, box.id, undefined, BY_PERSON));
+
+  h.backend.faults.silent = undefined;
+  await assert.rejects(h.boxes.stopResult(THREAD, box.id, undefined, BY_PERSON), /reply dropped after hibernate/);
+  const stillUnanswered = (await h.boxes.find(box.id))!;
+  assert.equal(isUnansweredStart(stillUnanswered), true);
+
+  h.backend.powerFault = null;
+  const retried = await h.boxes.stopResult(THREAD, box.id, undefined, BY_PERSON);
+  assert.equal(retried.box.state, "stopped");
+  assert.equal(retried.how, "ordinary");
+  assert.equal(powerOffCalls, 0);
+});
+
+test("factsOnly strips Check that imperatives and Proxmox QEMU SSH timeout carries a factual agentMessage", async (t) => {
+  assert.equal(
+    factsOnly(
+      "Nothing answered on port 22 of 192.0.2.150 within 120 s. Check that BB's server can reach the boxes' subnet, and how the template set the box's address, in journalctl -u bb-box-boot from the VM's console in Proxmox.",
+      "It did not answer.",
+    ),
+    "Nothing answered on port 22 of 192.0.2.150 within 120 s.",
+  );
+
+  const h = qemuHarness();
+  t.after(() => h.dispose());
+  const acquired = await h.boxes.acquire({ threadId: THREAD, projectId: null, kind: "windows-desktop", who: BY_PERSON });
+  const ready = (await h.boxes.settled(acquired))!;
+  assert.equal(ready.state, "ready");
+  await h.boxes.stop(THREAD, ready.id, undefined, BY_PERSON);
+  h.setGuestAnswers(false);
+  const caught = await h.backend.start!(ready.guest!, AbortSignal.timeout(10_000)).catch((error: unknown) => error);
+  assert.ok(caught instanceof AudienceError);
+  assert.match(caught.message, /Check that/);
+  assert.doesNotMatch(caught.agentMessage, /Check that|journalctl|Proxmox console/i);
+  assert.match(caught.agentMessage, /Nothing answered on port|SSH as/);
+});
+
+test("start fails while power read lags stopped, then a running halted guest becomes unanswered without outside history and logs started only once it answers", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  const box = await readyBox(h);
+  await h.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+
+  h.backend.faults.silent = box.guest!.ref;
+  h.backend.startLagsPower = { error: new Error("Proxmox connection dropped on task status."), stoppedReads: 1 };
+  await assert.rejects(h.boxes.start(THREAD, box.id, undefined, BY_PERSON), /Proxmox connection dropped/);
+
+  const afterFail = (await h.boxes.find(box.id))!;
+  assert.equal(afterFail.state, "stopped");
+
+  const refreshed = await h.boxes.refresh(THREAD, box.id);
+  assert.equal(refreshed.state, "starting");
+  assert.equal(isUnansweredStart(refreshed), true);
+  assert.equal(refreshed.unanswered?.origin, "start");
+  assert.match(refreshed.unanswered?.error ?? "", /Proxmox connection dropped/);
+  assert.equal(h.reach.notAnswering(box.id), true);
+
+  const midEvents = h.log.events(box.id);
+  assert.equal(midEvents.some((event) => event.by.is === "outside"), false);
+  assert.equal(midEvents.at(-1)?.kind, "start-failed");
+
+  h.backend.faults.silent = undefined;
+  await h.clock.advance(REACH_DELAYS_MS[0]!);
+  const settled = (await h.boxes.find(box.id))!;
+  assert.equal(settled.state, "ready");
+  assert.equal(settled.unanswered, null);
+
+  const endEvents = h.log.events(box.id);
+  assert.equal(endEvents.some((event) => event.by.is === "outside"), false);
+  assert.equal(endEvents.at(-1)?.kind, "started");
+  assert.match(historyText(settled, endEvents), /found it answering after its start failed/);
+});
+
+test("start fails while power read lags stopped, then an answering guest becomes ready with failed-start history and not outside", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  const box = await readyBox(h);
+  await h.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+
+  h.backend.startLagsPower = { error: new Error("Proxmox connection dropped on task status."), stoppedReads: 1 };
+  await assert.rejects(h.boxes.start(THREAD, box.id, undefined, BY_PERSON), /Proxmox connection dropped/);
+  assert.equal((await h.boxes.find(box.id))?.state, "stopped");
+
+  const refreshed = await h.boxes.refresh(THREAD, box.id);
+  assert.equal(refreshed.state, "ready");
+  const events = h.log.events(box.id);
+  assert.equal(events.some((event) => event.by.is === "outside"), false);
+  assert.deepEqual(events.map((event) => event.kind).slice(-3), ["start-asked", "start-failed", "started"]);
+});
+
+test("an outside start of a silent guest stays starting unanswered until ReachCheck sees it answer, and logs outside start-asked then outside started", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  const box = await readyBox(h);
+  await h.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+
+  await h.backend.start!(box.guest!);
+  h.backend.faults.silent = box.guest!.ref;
+
+  const refreshed = await h.boxes.refresh(THREAD, box.id);
+  assert.equal(refreshed.state, "starting");
+  assert.equal(isUnansweredStart(refreshed), true);
+  assert.equal(refreshed.unanswered?.origin, "outside");
+  const mid = h.log.events(box.id);
+  assert.equal(mid.at(-1)?.kind, "start-asked");
+  assert.deepEqual(mid.at(-1)?.by, BY_OUTSIDE);
+
+  h.backend.faults.silent = undefined;
+  await h.clock.advance(REACH_DELAYS_MS[0]!);
+  const settled = (await h.boxes.find(box.id))!;
+  assert.equal(settled.state, "ready");
+  const end = h.log.events(box.id);
+  assert.deepEqual(end.map((event) => event.kind).slice(-2), ["start-asked", "started"]);
+  assert.deepEqual(end.at(-1)?.by, BY_OUTSIDE);
+});
+
+test("an outside start of an answering guest becomes ready and logs outside start-asked and started", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  const box = await readyBox(h);
+  await h.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+
+  await h.backend.start!(box.guest!);
+  const refreshed = await h.boxes.refresh(THREAD, box.id);
+  assert.equal(refreshed.state, "ready");
+  const end = h.log.events(box.id);
+  assert.deepEqual(end.map((event) => event.kind).slice(-2), ["start-asked", "started"]);
+  assert.deepEqual(end.at(-2)?.by, BY_OUTSIDE);
+  assert.deepEqual(end.at(-1)?.by, BY_OUTSIDE);
+});
+
+test("when the provider is wholly out of reach at a failed start, startFailed records unknown power and settles within 1 minute once the provider answers", async (t) => {
+  const h = harness();
+  t.after(() => h.dispose());
+  const box = await readyBox(h);
+  await h.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+
+  h.backend.startFault = new Error("Proxmox API did not answer.");
+  h.backend.powerFault = new Error("Proxmox API did not answer.");
+  await assert.rejects(h.boxes.start(THREAD, box.id, undefined, BY_PERSON), /Proxmox API did not answer/);
+
+  const unknown = (await h.boxes.find(box.id))!;
+  assert.equal(unknown.state, "starting");
+  assert.equal(isUnansweredStart(unknown), false);
+  assert.equal(isFailedStartUnknown(unknown), true);
+  assert.match(boxLine(unknown), /start failed, power unknown/);
+  assert.match(boxLine(unknown), /does not know whether its guest runs/);
+  assert.doesNotMatch(boxLine(unknown), /running, does not answer/);
+  assert.match(boxDetail(unknown), /Start failed:/);
+  assert.match(boxDetail(unknown), /does not know whether its guest runs/);
+  await assert.rejects(h.boxes.run(THREAD, box.id, "true"), (error: unknown) => {
+    const text = error instanceof Error ? error.message : String(error);
+    assert.match(text, /start failed at .*does not know whether its guest runs/);
+    assert.doesNotMatch(text, /is still starting/);
+    return true;
+  });
+
+  h.backend.powerFault = null;
+  await h.backend.start!(box.guest!);
+  await h.clock.advance(REACH_DELAYS_MS[0]!);
+  assert.ok(REACH_DELAYS_MS[0]! < SETTLE_BACK_AFTER_MS);
+  const recovered = (await h.boxes.find(box.id))!;
+  assert.equal(recovered.state, "ready");
+  assert.equal(recovered.startFailed, null);
+  assert.equal(h.log.events(box.id).at(-1)?.kind, "started");
+
+  await h.boxes.stop(THREAD, box.id, undefined, BY_PERSON);
+  h.backend.startFault = new Error("Proxmox API did not answer.");
+  h.backend.powerFault = new Error("Proxmox API did not answer.");
+  await assert.rejects(h.boxes.start(THREAD, box.id, undefined, BY_PERSON));
+  assert.equal(isFailedStartUnknown((await h.boxes.find(box.id))!), true);
+
+  h.backend.powerFault = null;
+  const settledStopped = await h.boxes.refresh(THREAD, box.id);
+  assert.equal(settledStopped.state, "stopped");
+  assert.equal(settledStopped.startFailed, null);
+
+  h.backend.startFault = new Error("Proxmox API did not answer.");
+  h.backend.powerFault = new Error("Proxmox API did not answer.");
+  await assert.rejects(h.boxes.start(THREAD, box.id, undefined, BY_PERSON));
+  h.backend.powerFault = null;
+  await h.backend.start!(box.guest!);
+  h.backend.faults.silent = box.guest!.ref;
+  await h.clock.advance(REACH_DELAYS_MS[0]!);
+  const becameUnanswered = (await h.boxes.find(box.id))!;
+  assert.equal(becameUnanswered.state, "starting");
+  assert.equal(isUnansweredStart(becameUnanswered), true);
+  assert.equal(becameUnanswered.startFailed, null);
+});
+
+test("sweep runs observed-running probes concurrently and observeProbeMs bounds refresh on a hung guest", async (t) => {
+  const h = harness({ observeProbeMs: 80 });
+  t.after(() => h.dispose());
+  const first = await readyBox(h);
+  const second = await readyBox(h);
+  await h.boxes.stop(THREAD, first.id, undefined, BY_PERSON);
+  await h.boxes.stop(THREAD, second.id, undefined, BY_PERSON);
+
+  await h.backend.start!(first.guest!);
+  await h.backend.start!(second.guest!);
+  const origTransports = h.backend.transports.bind(h.backend);
+  writable(h.backend).transports = async (guest, kind) => {
+    const found = await origTransports(guest, kind);
+    if (guest.ref !== first.guest!.ref || !found.command) return found;
+    return {
+      ...found,
+      command: {
+        ...found.command,
+        probe: () => new Promise<boolean>(() => {}),
+      },
+    };
+  };
+
+  const startedAt = Date.now();
+  await h.boxes.sweep();
+  assert.ok(Date.now() - startedAt < 1_000);
+  const firstAfter = (await h.boxes.find(first.id))!;
+  const secondAfter = (await h.boxes.find(second.id))!;
+  assert.equal(firstAfter.state, "starting");
+  assert.equal(isUnansweredStart(firstAfter), true);
+  assert.equal(secondAfter.state, "ready");
 });

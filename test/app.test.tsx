@@ -16,7 +16,7 @@ import type { ApplyResult, BoxEntry, BulkCheck, MonitorReach, MonitorSnapshot, B
 import type { BoxEvent, EndedBox } from "../src/core/box-log.ts";
 import type { Busy } from "../src/monitor/busy.ts";
 import { busyNow, busyUntil, rowLine, rowReasons, rowWords } from "../src/app/row-line.ts";
-import { busyWords, failedNotice } from "../src/app/box-words.ts";
+import { busyWords, clock, failedNotice } from "../src/app/box-words.ts";
 import { deadWords } from "../src/app/dead-boxes.tsx";
 import type { ConfigDocument, Problem, SaveReceipt } from "../src/core/document.ts";
 import type { BackendView, BoxView, DoctorView, KindView, ProviderProfile } from "../src/plugin/views.ts";
@@ -13975,4 +13975,84 @@ test("an unanswered box after a failed start shows Not answering in the panel, B
   expect(pageView.getByRole("region", { name: "quiet-cedar does not answer" })).toBeTruthy();
   expect(pageView.getByText(/Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./)).toBeTruthy();
   expect(pageView.getByText(/Desktop, Terminal and Files are off: quiet-cedar does not answer/)).toBeTruthy();
+});
+
+test("the thread panel shows since-time and last error for both unanswered-start and confirmed ready silent boxes, and box page hides Resize retry when unanswered (#1783)", async () => {
+  const now = Date.UTC(2026, 9, 3, 12, 30, 0);
+  const since = now - 12 * 60_000;
+  const unansweredResize = desktopBox({
+    id: "box_unanswered_resize",
+    name: "quiet-spruce",
+    state: "starting",
+    terminal: false,
+    canStopStart: true,
+    resizing: { cores: "restart", memory: "restart", disk: "live", shrinks: true },
+    sizeNow: { cores: 2, memoryGiB: 4, diskGiB: 20, words: "2 cores, 4 GiB memory, 20 GiB disk" },
+    reach: {
+      is: "not-answering",
+      since,
+      lastAnswered: now - 30 * 60_000,
+      nextCheckAt: now + 5 * 60_000,
+      checking: false,
+      attempts: 1,
+      error: "SSH port 22 stayed closed.",
+      host: "pve1",
+      confirmed: true,
+    },
+    log: {
+      lastStart: null,
+      lastStop: null,
+      lastFailed: {
+        operation: "resize",
+        at: since,
+        words: "Resize restart timed out.",
+        observed: { state: "running", at: since, from: "Proxmox QEMU on pve1" },
+        parts: ["memory"],
+      },
+    },
+  });
+  const readySilent = desktopBox({
+    id: "box_ready_silent",
+    name: "still-larch",
+    state: "ready",
+    terminal: true,
+    canStopStart: true,
+    reach: {
+      is: "not-answering",
+      since,
+      lastAnswered: now - 20 * 60_000,
+      nextCheckAt: now + 5 * 60_000,
+      checking: false,
+      attempts: 2,
+      error: "It did not answer a command.",
+      host: "pve1",
+      confirmed: true,
+    },
+  });
+  const failedUnknown = desktopBox({
+    id: "box_failed_unknown",
+    name: "misty-alder",
+    state: "starting",
+    terminal: false,
+    canStopStart: true,
+    startFailed: { since, error: "Proxmox API did not answer." },
+  });
+
+  const expectedClock = clock(since);
+  const { handlers } = server([unansweredResize, readySilent, failedUnknown]);
+  const panelView = panel(handlers);
+  await panelView.findByText("quiet-spruce");
+  expect(panelView.getAllByText(`since ${expectedClock}`).length).toBe(3);
+  expect(panelView.getByText("SSH port 22 stayed closed.")).toBeTruthy();
+  expect(panelView.getByText("It did not answer a command.")).toBeTruthy();
+  expect(panelView.getByText("Start failed")).toBeTruthy();
+  expect(panelView.getByText("power unknown")).toBeTruthy();
+  expect(panelView.getByText("Proxmox API did not answer. BB Box does not know whether its guest runs.")).toBeTruthy();
+  cleanup();
+
+  const { handlers: pageHandlers } = server([unansweredResize]);
+  const pageView = renderSlot(app.navPanels[0]!, { subPath: "box/box_unanswered_resize" }, { rpc: pageHandlers, pluginId: "bb-box" });
+  await pageView.findByRole("heading", { level: 1, name: /quiet-spruce/ });
+  expect(pageView.getByRole("region", { name: /Resize failed/ })).toBeTruthy();
+  expect(pageView.queryByRole("button", { name: "Resize…" })).toBeNull();
 });

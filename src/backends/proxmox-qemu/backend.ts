@@ -84,6 +84,7 @@ import { ReadyPool } from "../pool.ts";
 import { Upkeep } from "../warm.ts";
 import type { DeviceOffer } from "../../core/device.ts";
 import {
+  AudienceError,
   BackendError,
   DEVICE_DISPLAY,
   type AcquireHooks,
@@ -674,17 +675,13 @@ export class ProxmoxQemuBackend implements Backend {
     return this.#snapshots.outsideRollbacks(since, signal);
   }
 
-  async powerOff(guest: Guest, signal?: AbortSignal, options?: PowerOffOptions): Promise<void> {
+  async powerOff(guest: Guest, signal?: AbortSignal, _options?: PowerOffOptions): Promise<void> {
     const vmid = this.#vmid(guest);
     const api = await this.client();
     const status = (await this.#still(api, guest, signal)) ? await api.status(vmid, signal) : null;
     if (!status) throw gone(vmid);
     await this.#forget(vmid);
     if (status.status === "running") await api.stop(vmid, signal);
-    if (options?.discardSession) {
-      const after = await api.status(vmid, signal);
-      if (after?.lock === "suspended") await api.configure(vmid, { delete: ["vmstate"] }, signal);
-    }
   }
 
   async #ownConfig(api: Proxmox, guest: Guest, signal?: AbortSignal): Promise<Record<string, unknown>> {
@@ -2515,24 +2512,27 @@ export class ProxmoxQemuBackend implements Backend {
     const seconds = (ms: number) => `${Math.round(ms / 1000)} s`;
     const open = await step("network", () => waitForPort(host, port, { timeoutMs, check: this.#options.portCheck, signal, sleep }));
     if (!open) {
-      throw new Error(
-        `Nothing answered on port ${port} of ${host} within ${seconds(timeoutMs)}. ` +
+      const fact = `Nothing answered on port ${port} of ${host} within ${seconds(timeoutMs)}.`;
+      throw new AudienceError(
+        `${fact} ` +
           (os === "linux"
             ? "Check that BB's server can reach the boxes' subnet, and how the template set the box's address, in journalctl -u bb-box-boot from the VM's console in Proxmox."
             : `Check that BB's server can reach the boxes' subnet, and how boot.ps1 set the box's address in ${BOOT_LOG}, from the VM's console in Proxmox.`),
+        fact,
       );
     }
     const left = Math.max(1_000, deadline - Date.now());
     const command = await this.#command(vmid, os);
-    // Through the shared connection, which the box's first commands then use.
     const answers = { probe: (signal?: AbortSignal) => command.answers(signal) };
     const ready = await step("ssh", () => waitUntilAnswers(answers, { timeoutMs: left, intervalMs: 100, signal, sleep }));
     if (!ready) {
-      throw new Error(
-        `Port ${port} of ${host} is open, but SSH as ${user} did not answer within ${seconds(left)}. ` +
+      const fact = `Port ${port} of ${host} is open, but SSH as ${user} did not answer within ${seconds(left)}.`;
+      throw new AudienceError(
+        `${fact} ` +
           (os === "linux"
             ? `Check that the template accepts ${PRODUCT}'s key in ~${user}/.ssh/authorized_keys.`
             : `Check that the template accepts ${PRODUCT}'s key in C:\\ProgramData\\ssh\\administrators_authorized_keys.`),
+        fact,
       );
     }
   }

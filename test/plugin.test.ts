@@ -11264,3 +11264,96 @@ test("an unconfirmed first missed check on a ready box does not mark it not-answ
   await app.reach.checkNow(box);
   assert.equal(app.reachOf(box).is, "answers");
 });
+
+test("manual Check now on a silent ready box confirms not-answering at once in reachOf, panel, boxPage, box_list and box_status (#1783)", async (t) => {
+  const { harness, app, tool, world } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  await tool("box_acquire", { kind: "linux" });
+  const box = await app.boxes.enrolled(await only(app));
+
+  world.backend!.faults.silent = box.guest!.ref;
+  await app.checkNow(THREAD, box.id);
+
+  const after = (await app.boxes.find(box.id))!;
+  const reach = app.reachOf(after);
+  assert.equal(reach.is, "not-answering");
+  assert.equal(reach.is === "not-answering" && reach.confirmed, true);
+  const page = (await harness.behavior.callRpc("boxPage", { box: box.id })) as { box: { reach: { is: string } } };
+  assert.equal(page.box.reach.is, "not-answering");
+  const state = (await harness.behavior.callRpc("state", { threadId: THREAD })) as { boxes: { id: string; reach: { is: string } }[] };
+  assert.equal(state.boxes.find((entry) => entry.id === box.id)?.reach.is, "not-answering");
+  assert.match(text(await tool("box_list", {})), /does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+  assert.match(text(await tool("box_status", { box: box.name })), /Reach: does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
+});
+
+test("agent box_list and box_status use factual last-error text without troubleshooting imperatives before the first check and after restart (#1783)", async (t) => {
+  const { harness, app, tool, world, setupOptions } = await start();
+  let host = harness;
+  t.after(() => host.lifecycle.dispose());
+  await tool("box_acquire", { kind: "linux" });
+  const box = await app.boxes.enrolled(await only(app));
+  await tool("box_stop", { box: box.name });
+
+  world.backend!.faults.silent = box.guest!.ref;
+  world.backend!.startFailsAfterPower = new AudienceError(
+    "The VM started, but SSH did not answer within 2 minutes. Check that the server's route to it works. Proxmox console holds the boot log.",
+    "The VM started, but SSH did not answer within 2 minutes.",
+  );
+  assert.equal(isError(await tool("box_start", { box: box.name })), true);
+
+  for (const out of [text(await tool("box_list", {})), text(await tool("box_status", { box: box.name }))]) {
+    assert.match(out, /The VM started, but SSH did not answer within 2 minutes/);
+    assert.doesNotMatch(out, /Check that|journalctl|Proxmox console/i);
+  }
+  const humanStatus = await host.behavior.runCli(["status", box.name, "--thread", THREAD]);
+  assert.match(humanStatus.stdout ?? "", /Check that the server's route to it works/);
+
+  const next = await host.lifecycle.reload(async (bb) => {
+    await setup(bb, setupOptions);
+  });
+  host = next.harness;
+  world.current = next.harness as never;
+  const reloadedTool = (name: string, params: Record<string, unknown>) => host.behavior.callAgentTool(name, params, { threadId: THREAD, projectId: PROJECT });
+  for (const out of [text(await reloadedTool("box_list", {})), text(await reloadedTool("box_status", { box: box.name }))]) {
+    assert.match(out, /The VM started, but SSH did not answer within 2 minutes/);
+    assert.doesNotMatch(out, /Check that|journalctl|Proxmox console/i);
+  }
+});
+
+test("a failed start with provider power unreadable reports start failed and power unknown in tools, CLI and refusals, and settles on box_status once the provider answers (#1783)", async (t) => {
+  const { harness, app, tool, world } = await start();
+  t.after(() => harness.lifecycle.dispose());
+  await tool("box_acquire", { kind: "linux" });
+  const box = await app.boxes.enrolled(await only(app));
+  await tool("box_stop", { box: box.name });
+
+  world.backend!.startFault = new AudienceError("Proxmox API timed out. Check that the server is up.", "Proxmox API timed out.");
+  world.backend!.powerFault = new Error("Proxmox API timed out.");
+  assert.equal(isError(await tool("box_start", { box: box.name })), true);
+
+  const listTool = text(await tool("box_list", {}));
+  assert.match(listTool, /start failed, power unknown; since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC, last error: .*Proxmox API timed out/);
+  assert.match(listTool, /BB Box does not know whether its guest runs/);
+  assert.doesNotMatch(listTool, /running, does not answer|Check that/i);
+
+  const statusTool = text(await tool("box_status", { box: box.name }));
+  assert.match(statusTool, /State: start failed, power unknown/);
+  assert.match(statusTool, /Start failed: at \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\. Last error: .*Proxmox API timed out\. BB Box does not know whether its guest runs\./);
+  assert.doesNotMatch(statusTool, /is still starting|Check that/i);
+
+  const runRefused = await tool("box_run", { box: box.name, command: "true" });
+  assert.equal(isError(runRefused), true);
+  assert.match(text(runRefused), /start failed at \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC and BB Box does not know whether its guest runs/);
+  assert.doesNotMatch(text(runRefused), /is still starting/);
+
+  const cliJson = await harness.behavior.runCli(["list", "--thread", THREAD, "--json"]);
+  assert.equal(cliJson.exitCode, 0);
+  const parsed = JSON.parse(cliJson.stdout ?? "[]") as { state: string; startFailed?: { since: number; error: string } }[];
+  assert.equal(parsed[0]?.state, "starting");
+  assert.ok(parsed[0]?.startFailed);
+
+  world.backend!.powerFault = null;
+  const settled = text(await tool("box_status", { box: box.name }));
+  assert.match(settled, /State: stopped/);
+  assert.doesNotMatch(settled, /power unknown/);
+});

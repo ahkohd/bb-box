@@ -28,11 +28,13 @@ import { gpuFactLines } from "../plugin/gpu-page.ts";
 import { SnapshotNotices, SnapshotsCard, TakeSnapshotDialog, useSnapshotTitles } from "./snapshots-card.tsx";
 import { whenInSentence } from "./snapshot-words.ts";
 import { boxViews, viewGlyph, type ViewChoice } from "./view-bar.tsx";
+import { canResize } from "./resize.tsx";
 import { PRODUCT } from "./product.ts";
 import { BoxEvents, eventThreads } from "./box-events.tsx";
 import {
   acquireSteps,
   actorWords,
+  clock,
   dayAndClock,
   driverOf,
   endedWords,
@@ -51,12 +53,13 @@ import {
   silentWhy,
   settingsNotice,
   span,
+  startFailedUnknown,
+  startHalted,
   startingAgain,
   startingSince,
   startSteps,
   stepName,
   stepTime,
-  unansweredStart,
   unreachableWhy,
   type ThreadTitles,
 } from "./box-words.ts";
@@ -99,7 +102,7 @@ export function useBoxPage(boxId: string, { recheckThreads = false }: { recheckT
 }
 
 function isMoving(box: BoxView): boolean {
-  return (box.state === "acquiring" || box.state === "starting" || box.state === "stopping") && !unansweredStart(box);
+  return (box.state === "acquiring" || box.state === "starting" || box.state === "stopping") && !startHalted(box);
 }
 
 export function Trail({ back, here }: { back: WayBackTo; here: string }) {
@@ -259,8 +262,8 @@ function Header({ page, box, route, now, titles, actions, menu }: { page: BoxPag
   const unreachable = unreachableWhy(box);
   const stops = (box.canStopStart || notInSettings(box)) && box.state !== "releasing";
   const views = boxViews(box);
-  const starts = stops && (box.state === "stopped" || unansweredStart(box));
-  const stopsNow = stops && (box.state === "ready" || box.state === "stopping" || unansweredStart(box));
+  const starts = stops && (box.state === "stopped" || startHalted(box));
+  const stopsNow = stops && (box.state === "ready" || box.state === "stopping" || startHalted(box));
   const off = [
     ...views.flatMap((view) => (view.why ? [{ name: view.words, why: view.why }] : [])),
     ...(unreachable && starts ? [{ name: "Start", why: unreachable }] : []),
@@ -386,12 +389,15 @@ export function Notices({ page, box, now, actions, announce }: { page: BoxPageSt
         gone ? null : (
           <SmallButton words={yours ? "Remove again…" : "Release again…"} danger onClick={release} />
         )
-      ) : failed.operation === "resize" ? (
+      ) : failed.operation === "resize" && canResize(box) ? (
         <SmallButton words="Resize…" why={unreachable} onClick={actions.resize} />
-      ) : failed.operation === "stop" && (box.state === "ready" || unansweredStart(box)) ? (
+      ) : failed.operation === "stop" && (box.state === "ready" || startHalted(box)) ? (
         <SmallButton words="Stop again" why={unreachable} disabled={actions.busy !== null} onClick={() => actions.act("stop")} />
-      ) : failed.operation === "start" && (box.state === "stopped" || unansweredStart(box)) ? (
-        <SmallButton words="Start again" why={unreachable} disabled={actions.busy !== null} onClick={() => actions.act("start")} />
+      ) : failed.operation === "start" && (box.state === "stopped" || startHalted(box)) ? (
+        <>
+          <SmallButton words="Start again" why={unreachable} disabled={actions.busy !== null} onClick={() => actions.act("start")} />
+          {startFailedUnknown(box) ? <SmallButton words="Check now" onClick={() => actions.act("refresh")} /> : null}
+        </>
       ) : null;
     const words = [failed.words, failed.then].filter(Boolean).join(" ");
     note("failed", failed.heading, words);
@@ -403,6 +409,15 @@ export function Notices({ page, box, now, actions, announce }: { page: BoxPageSt
   } else if (box.error && !box.log?.lastFailed && box.state !== "failed" && box.state !== "releasing") {
     note("error", "Its last change failed", box.error);
     notices.push(<PageNotice key="error" tone="bad" title="Its last change failed">{box.error}</PageNotice>);
+  }
+  if (startFailedUnknown(box) && (!failed || failed.operation !== "start")) {
+    const words = `${box.startFailed!.error} Since ${clock(box.startFailed!.since)}, ${PRODUCT} does not know whether its guest runs.`;
+    note("start-failed-unknown", "Start failed", words);
+    notices.push(
+      <PageNotice key="start-failed-unknown" tone="warn" title="Start failed" actions={<SmallButton words="Check now" onClick={() => actions.act("refresh")} />}>
+        {words}
+      </PageNotice>,
+    );
   }
   if (settings) {
     note("settings", "Its backend is not in settings", settings);
@@ -840,7 +855,7 @@ export function BoxPage({ route }: { route: BoxPageRoute }) {
       triggerRef={menuTrigger}
     />
   );
-  const starting = box.state === "acquiring" || (box.state === "starting" && !restoring && !unansweredStart(box));
+  const starting = box.state === "acquiring" || (box.state === "starting" && !restoring && !startHalted(box));
   const failed = box.state === "failed";
   const problem = yours ? machineActions.problem : threadActions.problem;
   return (
@@ -861,7 +876,7 @@ export function BoxPage({ route }: { route: BoxPageRoute }) {
           box={box}
           mates={page.gpuMates ?? []}
           monitor={page.monitor}
-          busy={(box.state === "starting" && !unansweredStart(box)) || box.state === "stopping" || actions.busy !== null}
+          busy={(box.state === "starting" && !startHalted(box)) || box.state === "stopping" || actions.busy !== null}
           onChange={() => {
             setResizeAt("gpu");
             setResizing(true);

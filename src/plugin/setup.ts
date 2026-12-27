@@ -27,7 +27,7 @@ import { BoxFiles } from "./box-files.ts";
 import { ImageJobs, type ImageVersions } from "./images.ts";
 import { namedImage, projectImage, withImage } from "../core/project-images.ts";
 import { readableState } from "./monitor.ts";
-import { BoxError, Boxes, SPARES, forgetRefusal, isUnansweredStart, ownedByThread, unansweredOf, unansweredRefusal, type BoxRecord, type ThreadAnswer, type ResizeAnswer } from "../core/boxes.ts";
+import { BoxError, Boxes, SPARES, failedStartOf, failedStartRefusal, forgetRefusal, isFailedStartUnknown, isUnansweredStart, ownedByThread, unansweredOf, unansweredRefusal, type BoxRecord, type ThreadAnswer, type ResizeAnswer } from "../core/boxes.ts";
 import { EVERYONE, reservedChecks, threadAudience, type Audience } from "../core/reserved.ts";
 import { kindsSetChecks, withKindsSet, type BackendKinds } from "../core/backend-kinds.ts";
 import { onlyWhenNamedChecks, withOnlyWhenNamed, type NamedOnlyBackend } from "../core/only-when-named.ts";
@@ -955,9 +955,10 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     checkable: (box) =>
       !!box.guest &&
       backends.get(box.backend) !== null &&
-      (isUnansweredStart(box) || (box.state === "ready" && (box.capabilities.command !== null || box.enrol.state === "enrolled"))),
+      (isUnansweredStart(box) || isFailedStartUnknown(box) || (box.state === "ready" && (box.capabilities.command !== null || box.enrol.state === "enrolled"))),
     rejoining: (box) => boxes.rejoining(box.id),
     async attempt(box, signal) {
+      if (isFailedStartUnknown(box)) return boxes.probeFailedStart(box, signal);
       if (isUnansweredStart(box)) return boxes.probeUnanswered(box, signal);
       const hostId = box.enrol.state === "enrolled" ? box.enrol.hostId : null;
       if (hostId) {
@@ -971,7 +972,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     },
     changed: (box) => notify(box.threadId),
     recovered: async (box, signal) => {
-      if (isUnansweredStart(box)) return boxes.settleAnswering(box.id, signal);
+      if (isUnansweredStart(box) || isFailedStartUnknown(box)) return boxes.settleAnswering(box.id, signal);
       await boxes.refreshEnvFile(box, signal).catch((error) => logError("update the env file", error));
     },
     log: (message) => bb.log.info(`Reach check: ${message}`),
@@ -1000,6 +1001,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
             confirmed: true,
           };
     }
+    if (failedStartOf(box)) return { is: "answers", lastAnswered: known.lastAnswered };
     return known.is === "not-answering" && (box.state !== "ready" || known.confirmed !== true) ? { is: "answers", lastAnswered: known.lastAnswered } : known;
   };
   const boxes: Boxes = new Boxes({
@@ -1805,7 +1807,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     },
     async checkNow(threadId, ref, signal) {
       const box = await boxes.refresh(threadId, ref, signal);
-      if (box.state === "ready" || isUnansweredStart(box)) await reach.checkNow(box);
+      if (box.state === "ready" || isUnansweredStart(box) || isFailedStartUnknown(box)) await reach.checkNow(box, { confirm: true });
       const checked = (await boxes.find(box.id)) ?? box;
       return (await enrolment.tryNow(checked)) ?? checked;
     },
@@ -2226,6 +2228,10 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
       if (unanswered) {
         const turnsOff = boxes.stopTurnsOff(box);
         throw new BoxError("not_ready", unansweredRefusal(box, unanswered, false, turnsOff), unansweredRefusal(box, unanswered, true, turnsOff));
+      }
+      const failedStart = failedStartOf(box);
+      if (failedStart) {
+        throw new BoxError("not_ready", failedStartRefusal(box, failedStart, false), failedStartRefusal(box, failedStart, true));
       }
       if (box.state !== "ready") throw new BoxError("not_ready", `Box ${box.name} is ${box.state}. Start a thread on it once it is ready.`);
       const projectOnKeptBox = boxes.keptForProjects(box.backend) ? await projectServedOnKeptBox(box, threadId) : null;

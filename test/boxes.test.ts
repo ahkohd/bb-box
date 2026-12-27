@@ -14,7 +14,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, ut
 import { userInfo } from "node:os";
 import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
-import { BoxError, Boxes, ChangedHands, OPERATOR, SPARES, changedHandsForPanel, describeError, describeErrorForAgent, errorForAgent, extraFeatures, machineName, resizingWords, restartSeconds, withDeviceChecked, type BoxRecord, type BoxesDeps, type SpareSettling, type ThreadLiveness } from "../src/core/boxes.ts";
+import { BoxError, Boxes, ChangedHands, OPERATOR, SPARES, changedHandsForPanel, describeError, describeErrorForAgent, errorForAgent, extraFeatures, isUnansweredStart, machineName, resizingWords, restartSeconds, withDeviceChecked, type BoxRecord, type BoxesDeps, type SpareSettling, type ThreadLiveness } from "../src/core/boxes.ts";
 import type { GeneralConfig } from "../src/core/config.ts";
 import { ACCESS_CHECK_EXITS, DESKTOP_EXITS, JOBS_DIR, MAC_CLIPBOARD, MAC_LAUNCHER, WINDOWS_CLIPBOARD, accessCheck, accessSetup, accessSetupMs, clipboardCommands, command, envScript, jobScript, newJobId } from "../src/core/in-box.ts";
 import { READER_SOURCE, READER_TYPE } from "../src/core/windows-access.ts";
@@ -1814,8 +1814,9 @@ test("after its records are wiped, the sweep restores the boxes of live threads,
     assert.equal(after.error, null);
   }
   const quiet = await boxes.find(silent.id);
-  assert.equal(quiet?.state, "ready", "its guest runs");
-  assert.match(quiet?.error ?? "", /did not answer when BB Box restored the box's lost record\. A stop and start restarts its guest\.$/);
+  assert.equal(quiet?.state, "starting", "power alone does not make a silent restored guest ready");
+  assert.equal(isUnansweredStart(quiet!), true);
+  assert.match(quiet?.unanswered?.error ?? "", /did not answer when BB Box restored the box's lost record\. A stop and start restarts its guest\.$/);
   assert.ok(quiet?.restoredAt, "it enrols once it answers");
   assert.equal(quiet?.enrol.state, "off");
   // A sweep while it is still silent leaves it, and releases the guest whose thread BB says ended again.
@@ -1839,6 +1840,8 @@ test("after its records are wiped, the sweep restores the boxes of live threads,
   assert.equal((await boxes.find(unsure.id))?.name, unsure.name);
   assert.deepEqual(world.enrolled, [`${running.name}, restored`, `${unsure.name}, restored`, `${silent.name}, restored`]);
   const answering = await boxes.find(silent.id);
+  assert.equal(answering?.state, "ready");
+  assert.equal(answering?.unanswered, null);
   assert.equal(answering?.error, null);
   assert.equal(answering?.restoredAt, null);
   assert.equal(answering?.enrol.state, "enrolled");

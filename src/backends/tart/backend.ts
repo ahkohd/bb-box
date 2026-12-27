@@ -55,6 +55,7 @@ import {
 } from "../../transports/types.ts";
 import type { DeviceOffer } from "../../core/device.ts";
 import {
+  AudienceError,
   BackendError,
   DEVICE_DISPLAY,
   desktopDisplays,
@@ -2415,10 +2416,7 @@ export class TartBackend implements Backend {
     if (power === "gone") throw this.#gone(guest);
     const port = this.#sshPort(guest) ?? (await this.#ports(host, guest, signal).catch(() => null))?.ssh ?? null;
     await this.#forget(host, guest.ref, "windows", port);
-    if (power === "stopped" || power === "suspended") {
-      await this.#run(host, qemuDiscardScript(guest.ref), { timeoutMs: 30_000, signal });
-      return;
-    }
+    if (power === "stopped" || power === "suspended") return;
     const wait = this.#options.windowsShutdownWaitS ?? WINDOWS_SHUTDOWN_WAIT_S;
     const result = await this.#run(host, qemuShutdownScript(guest.ref, this.#context.installId, box, wait, "press"), { timeoutMs: (wait + 60) * 1000, signal });
     if (result.stdout.trim() === "gone") throw this.#gone(guest);
@@ -2430,7 +2428,10 @@ export class TartBackend implements Backend {
       const host = this.#hostOf(guest);
       const os = this.#osOf(guest);
       if (os === "windows") return this.#powerOffWindowsDiscardingSession(host, guest, signal);
+      const power = await this.power(guest, signal);
+      if (power === null) throw this.#gone(guest);
       await this.#forget(host, guest.ref, os);
+      if (power === "stopped") return;
       const result = await this.#run(host, stopScript(guest.ref, this.#context.installId, this.#boxOf(guest), "stop"), { timeoutMs: 240_000, signal });
       if (result.stdout.trim() === "gone") throw this.#gone(guest);
       await this.#run(host, discardStateScript(guest.ref, false), { timeoutMs: 30_000, signal });
@@ -3640,10 +3641,8 @@ export class TartBackend implements Backend {
     const answers = { probe: (inner?: AbortSignal) => command.answers(inner) };
     const ready = await waitUntilAnswers(answers, { timeoutMs: left, intervalMs: 500, signal, sleep: this.#options.sleep ?? pause });
     if (!ready) {
-      throw new Error(
-        `${vm} on ${host.name} did not answer SSH as ${access.user} at ${access.host}${access.port === 22 ? "" : `:${access.port}`} within ${Math.round(left / 1000)} s. ` +
-          `Check that the image's user ${access.user} accepts ${PRODUCT}'s key.`,
-      );
+      const fact = `${vm} on ${host.name} did not answer SSH as ${access.user} at ${access.host}${access.port === 22 ? "" : `:${access.port}`} within ${Math.round(left / 1000)} s.`;
+      throw new AudienceError(`${fact} Check that the image's user ${access.user} accepts ${PRODUCT}'s key.`, fact);
     }
   }
 

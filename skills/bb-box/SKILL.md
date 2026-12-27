@@ -13,17 +13,21 @@ does work not pushed to Git or copied out with `box_copy`.
 To free a box's memory and CPU but keep its disk, stop it with `box_stop`.
 When a box runs without answering after a failed start or resize restart,
 `box_list` and `box_status` state that it does not answer, since when (UTC),
-and the last error. While in that condition, `box_stop`, `box_start` (which
-checks whether the running guest answers without restarting it) and
-`box_release` work; commands, file copies, snapshots, resizes and child
-threads are refused until it answers. On a backend whose ordinary stop keeps
-a box's session, `box_stop` on a box in that condition probes it once more
-(for up to 10 s): if it answers, the ordinary stop runs and keeps its
-session; if it does not answer, it is turned off and what is in its memory
-is lost while its disk stays, so its next start boots it. The reply says
-which happened. A ready box that stops answering keeps the ordinary stop. For a ready box
-that stops answering, `box_run` reports the failure at once, and `box_list`
-and `box_status` show the silence once a later check also fails at least 1
+and the last error. When a start or resize restart fails and the provider
+cannot report power, they state that the start failed, the last error, and
+that BB Box does not know whether its guest runs; `box_status` and the
+1-minute check settle it once the provider answers. While in either
+condition, `box_stop`, `box_start` (which checks whether a running guest
+answers without restarting it) and `box_release` work; commands, file
+copies, snapshots, resizes and child threads are refused until it answers.
+On a backend whose ordinary stop keeps a box's session, `box_stop` on an
+unanswered box checks once more whether it answers (for up to 10 s): if it
+answers, the ordinary stop runs and keeps its session; if it does not
+answer, it is turned off and what is in its memory is lost while its disk
+stays, so its next start boots it. The reply says which happened. A ready
+box that stops answering keeps the ordinary stop. For a ready box that stops
+answering, `box_run` reports the failure at once, and `box_list` and
+`box_status` show the silence once a later check also fails at least 1
 minute after the first failure; the words clear automatically once it
 answers.
 

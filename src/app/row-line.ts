@@ -2,7 +2,7 @@ import type { Busy } from "../monitor/busy.ts";
 import { BUSY_FRESH_MS } from "../monitor/busy-times.ts";
 import type { BoxView } from "../plugin/views.ts";
 import type { Tone } from "./common.tsx";
-import { backendNotice, backendSilent, busyWords, clock, failedNotice, notAnswering, reachNotice, releaseFailure, rowAgo, rowSpan, settingsNotice, startingSince, unansweredStart, upSince } from "./box-words.ts";
+import { backendNotice, backendSilent, busyWords, clock, failedNotice, notAnswering, reachNotice, releaseFailure, rowAgo, rowSpan, settingsNotice, startFailedUnknown, startingSince, unansweredStart, upSince } from "./box-words.ts";
 import { joinAdvice, joinWords } from "./first-run.tsx";
 import { joiningWords, silentSinceWords, tryWords } from "../core/join-tries.ts";
 import { holdsNoCardWhileStopped, HOLDS_NO_CARD } from "../plugin/gpu-page.ts";
@@ -81,7 +81,18 @@ function reachItem(box: BoxView, now: number): { readonly item: RowItem; readonl
 function reachLine(box: BoxView, now: number): RowLine | null {
   if (box.state === "releasing") return null;
   const reach = reachItem(box, now);
-  if (!reach) return null;
+  if (!reach) {
+    if (!startFailedUnknown(box)) return null;
+    const failed = box.startFailed!;
+    return {
+      tone: "warn",
+      items: [
+        { text: "Start failed", tone: "warn" },
+        { text: "power unknown", reason: `${failed.error} ${PRODUCT} does not know whether its guest runs.` },
+        { text: `since ${clock(failed.since)}` },
+      ],
+    };
+  }
   if (unansweredStart(box)) {
     const silent = notAnswering(box);
     const since: RowItem[] = silent ? [{ text: `since ${clock(silent.since)}` }] : [];

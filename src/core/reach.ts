@@ -1,4 +1,4 @@
-import { isUnansweredStart, unansweredOf, type BoxRecord } from "./boxes.ts";
+import { isFailedStartUnknown, isUnansweredStart, unansweredOf, type BoxRecord } from "./boxes.ts";
 
 export const REACH_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000] as const;
 export const REACH_ATTEMPT_MS = 10_000;
@@ -21,6 +21,10 @@ export type Reach =
 export interface ReachFailedOptions {
   readonly since?: number;
   readonly confirmed?: boolean;
+}
+
+export interface ReachCheckOptions {
+  readonly confirm?: boolean;
 }
 
 export interface ReachDeps {
@@ -58,7 +62,7 @@ function boxWords(box: Pick<BoxRecord, "name" | "threadId">): string {
 }
 
 function trackableState(box: BoxRecord): boolean {
-  return box.state === "ready" || isUnansweredStart(box);
+  return box.state === "ready" || isUnansweredStart(box) || isFailedStartUnknown(box);
 }
 
 export class ReachCheck {
@@ -125,7 +129,7 @@ export class ReachCheck {
       if (known.host === null && box.guest?.host) known.host = box.guest.host;
       return;
     }
-    const confirmed = options?.confirmed === true || isUnansweredStart(box);
+    const confirmed = options?.confirmed === true || isUnansweredStart(box) || isFailedStartUnknown(box);
     if (!confirmed && this.#waitedForRejoin(box, error)) return;
     this.#track(box, error, 0, options?.since, confirmed);
   }
@@ -166,7 +170,7 @@ export class ReachCheck {
     this.#deps.changed(box);
   }
 
-  async checkNow(box: BoxRecord): Promise<Reach> {
+  async checkNow(box: BoxRecord, options?: ReachCheckOptions): Promise<Reach> {
     if (this.#disposed || !this.#deps.checkable(box)) return this.reach(box);
     const known = this.#unanswered.get(box.id);
     if (!known) {
@@ -176,7 +180,7 @@ export class ReachCheck {
       if (!latest || !trackableState(latest) || !this.#deps.checkable(latest)) return this.reach(box);
       if (error === null) {
         this.#lastAnswered.set(latest.id, this.#now());
-        if (isUnansweredStart(latest) && this.#deps.recovered) {
+        if ((isUnansweredStart(latest) || isFailedStartUnknown(latest)) && this.#deps.recovered) {
           let settled: boolean | void = true;
           try {
             settled = await this.#deps.recovered(latest, AbortSignal.timeout(REACH_ATTEMPT_MS));
@@ -185,16 +189,17 @@ export class ReachCheck {
           }
           if (settled === false && !this.#disposed && !this.#unanswered.has(latest.id)) {
             const unanswered = unansweredOf(latest);
-            this.#track(latest, unanswered?.error ?? "It did not answer a command.", 1, unanswered?.since, true);
+            this.#track(latest, unanswered?.error ?? latest.startFailed?.error ?? "It did not answer a command.", 1, unanswered?.since ?? latest.startFailed?.since, true);
           }
         }
       } else if (!this.#unanswered.has(latest.id) && !this.#waitedForRejoin(latest, error)) {
         const unanswered = unansweredOf(latest);
-        this.#track(latest, error, 1, unanswered?.since, unanswered !== null);
+        const startIssue = unanswered ?? (isFailedStartUnknown(latest) ? latest.startFailed : null);
+        this.#track(latest, error, 1, startIssue?.since, options?.confirm === true || startIssue !== null);
       }
       return this.reach(latest);
     }
-    await this.#attempt(box.id, known);
+    await this.#attempt(box.id, known, options?.confirm === true);
     return this.reach(box);
   }
 
@@ -228,7 +233,7 @@ export class ReachCheck {
     }
   }
 
-  #attempt(boxId: string, known: Unanswered): Promise<void> {
+  #attempt(boxId: string, known: Unanswered, confirm = false): Promise<void> {
     if (known.checking) return known.checking;
     this.#clearTimer(known.timer);
     known.timer = null;
@@ -250,7 +255,7 @@ export class ReachCheck {
           try {
             settled = await this.#deps.recovered(box, AbortSignal.timeout(REACH_ATTEMPT_MS));
           } catch {
-            settled = !isUnansweredStart(box);
+            settled = !isUnansweredStart(box) && !isFailedStartUnknown(box);
           }
         }
         if (this.#unanswered.get(boxId) !== known || this.#disposed) return;
@@ -264,7 +269,7 @@ export class ReachCheck {
         return;
       }
       known.error = error;
-      if (!known.confirmed && this.#now() - known.since >= REACH_DELAYS_MS[0]) known.confirmed = true;
+      if (!known.confirmed && (confirm || this.#now() - known.since >= REACH_DELAYS_MS[0])) known.confirmed = true;
       this.#schedule(boxId, known);
       this.#deps.log(`Check ${known.attempts} of ${boxWords(box)}: it does not answer: ${error} bb-box checks again in ${delayAfter(known.attempts) / 60_000} min.`);
       this.#deps.changed(box);

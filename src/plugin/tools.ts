@@ -10,7 +10,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { z } from "zod";
-import { ONLY_THE_USER_RELEASES, ONLY_THE_USER_RELEASES_USERS_MACHINE, BoxError, ChangedHands, OPERATOR, SPARES, describeErrorForAgent, errorForAgent, isAcquiring, isUnansweredStart, stopOutcomeWords, unansweredErrorForAgent, usersMachineRefusal, usersMachineWarning, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
+import { ONLY_THE_USER_RELEASES, ONLY_THE_USER_RELEASES_USERS_MACHINE, BoxError, ChangedHands, OPERATOR, SPARES, describeErrorForAgent, errorForAgent, failedStartErrorForAgent, isAcquiring, isFailedStartUnknown, isUnansweredStart, stopOutcomeWords, unansweredErrorForAgent, usersMachineRefusal, usersMachineWarning, type BoxErrorCode, type BoxRecord } from "../core/boxes.ts";
 import { kindsSetForAgent } from "../core/backend-kinds.ts";
 import { namedOnlyKindLine } from "../core/only-when-named.ts";
 import { boxFileSum, readStream, settlePart, writePart, type FileSum } from "../core/copy.ts";
@@ -139,6 +139,7 @@ export function seenByAgent(box: BoxRecord): BoxRecord {
     enrol,
     error: errorForAgent(box),
     unanswered: box.unanswered ? { ...box.unanswered, error: unansweredErrorForAgent(box.unanswered), agentError: null } : box.unanswered,
+    startFailed: box.startFailed ? { ...box.startFailed, error: failedStartErrorForAgent(box.startFailed), agentError: null } : box.startFailed,
     waitingOn,
     resize: box.resize?.error ? { ...box.resize, error: factsOnly(box.resize.error, "") || null } : box.resize,
     guest: box.guest?.facts ? { ...box.guest, facts: box.guest.facts.map((fact) => ({ ...fact, value: factsOnly(fact.value, "") })).filter((fact) => fact.value) } : box.guest,
@@ -157,6 +158,15 @@ function unansweredHints(box: BoxRecord, app: BbBox): string[] {
     : `box_start with box "${box.name}" checks whether it answers, and box_stop with box "${box.name}" stops it.`;
   return [
     ...(app.boxes.canStopStart(box) ? [stopHint] : []),
+    ...releaseOr(box, `box_release deletes it and its disk.`, backend),
+  ];
+}
+
+function failedStartHints(box: BoxRecord, app: BbBox): string[] {
+  const backend = app.backends.get(box.backend);
+  return [
+    `box_status with box "${box.name}" checks its provider again.`,
+    ...(app.boxes.canStopStart(box) ? [`box_start with box "${box.name}" starts it, and box_stop with box "${box.name}" stops it.`] : []),
     ...releaseOr(box, `box_release deletes it and its disk.`, backend),
   ];
 }
@@ -801,6 +811,12 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
             isError: true,
           };
         }
+        if (isFailedStartUnknown(settled)) {
+          return {
+            content: [{ type: "text", text: `${boxDetail(seenByAgent(settled), app.control(settled), reachSeenByAgent(app.reachOf(settled)))}${next(...failedStartHints(settled, app))}` }],
+            isError: true,
+          };
+        }
         // box_run would wait for enrolment anyway, so the result can say how it went.
         const enrolled = await boxes.enrolled(settled, signal);
         const booted = await deviceBooted(app, enrolled, signal);
@@ -870,7 +886,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const hints: Record<string, string[]> = {
           ready: using(box, backend),
           acquiring: [`box_status says when it is ready.`],
-          starting: isUnansweredStart(box) ? unansweredHints(box, app) : [`box_status says when it is ready.`],
+          starting: isUnansweredStart(box) ? unansweredHints(box, app) : isFailedStartUnknown(box) ? failedStartHints(box, app) : [`box_status says when it is ready.`],
           stopped: inSlot(box) ? [`${PRODUCT} starts its shared host again by itself, usually within a minute.`, ...releaseOr(box, `box_release deletes it and its disk.`, backend)] : [`box_start with box "${box.name}" starts it.`, ...(box.usersMachine ? [usersMachineWarning(box, backend)] : [])],
           failed: releaseDeadOr(box, `box_release removes it.`),
           gone: releaseDeadOr(box, `box_release removes it.`),

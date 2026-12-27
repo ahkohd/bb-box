@@ -9,7 +9,7 @@
 // next instance (045).
 
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { unansweredOf, unansweredRefusal, type BoxRecord, type Boxes } from "../core/boxes.ts";
+import { failedStartOf, failedStartRefusal, unansweredOf, unansweredRefusal, type BoxRecord, type Boxes } from "../core/boxes.ts";
 import { Control, RECONNECT_MS, STALE_MS, type KeptControl, type ViewerConnection } from "../core/control.ts";
 import { clipboardCommands } from "../core/in-box.ts";
 import { macClipboardWatchCommand, startClipboardWatch, type ClipboardWatch } from "../core/mac-clipboard.ts";
@@ -196,6 +196,8 @@ async function readyBox(boxes: Boxes, boxId: string, what: string): Promise<BoxR
   if (!box) throw new Error(`${PRODUCT} has no such box. It may have been released.`);
   const unanswered = unansweredOf(box);
   if (unanswered) throw new Error(unansweredRefusal(box, unanswered, false));
+  const failedStart = failedStartOf(box);
+  if (failedStart) throw new Error(failedStartRefusal(box, failedStart, false));
   if (box.state !== "ready") throw new Error(`Box ${box.name} is not running, so its ${what} cannot show.`);
   return box;
 }

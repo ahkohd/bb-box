@@ -1038,3 +1038,19 @@ test("stopping an unanswered Tart macOS box turns it off and clears state.vzvmsa
   assert.equal(booted.state, "ready");
   await state.boxes.release(THREAD, ready.id, "done", BY_COMMAND);
 });
+
+test("powerOff with discardSession on an already suspended Tart macOS VM preserves its saved state", async () => {
+  const { backend, vms } = setup();
+  const guest = await backend.acquire(identity("macos-desktop"), null, acquiring, signal());
+  await backend.stop(guest, signal());
+  assert.equal(await backend.power(guest, signal()), "stopped");
+  assert.ok(existsSync(join(vms, guest.ref, "state.vzvmsave")));
+
+  await backend.powerOff(guest, signal(), { discardSession: true });
+
+  assert.equal(await backend.power(guest, signal()), "stopped");
+  assert.ok(existsSync(join(vms, guest.ref, "state.vzvmsave")));
+  await backend.start(guest, signal());
+  assert.equal(await backend.power(guest, signal()), "running");
+  await backend.release(guest, releasing, signal());
+});

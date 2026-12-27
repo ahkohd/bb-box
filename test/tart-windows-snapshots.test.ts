@@ -1041,3 +1041,18 @@ test("commandTransport on a Tart Windows desktop returns SSH without running the
   assert.ok(!existsSync(marker));
   await backend.release(guest, releasing, signal());
 });
+
+test("powerOff with discardSession on an already suspended Tart Windows VM preserves its saved state", async () => {
+  const { backend, qemu, guest } = await runningBox();
+  await backend.stop(guest, signal());
+  assert.equal(await backend.power(guest, signal()), "stopped");
+  assert.ok(existsSync(join(vmDir(qemu, guest), "state")));
+
+  await backend.powerOff(guest, signal(), { discardSession: true });
+
+  assert.equal(await backend.power(guest, signal()), "stopped");
+  assert.ok(existsSync(join(vmDir(qemu, guest), "state")));
+  await backend.start(guest, signal());
+  assert.equal(await backend.power(guest, signal()), "running");
+  await backend.release(guest, releasing, signal());
+});

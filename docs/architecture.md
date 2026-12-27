@@ -346,20 +346,32 @@ If it already answers, bb-box moves it to ready, logs it as started with
 "found it answering", and runs what a start does once its guest runs. If it
 does not answer, the box stays starting with `unanswered` persisted on its
 record, logs no `started`, and is checked by `ReachCheck` (and resumed after
-a bb-box restart) until it answers, stops, goes, or is released. Power
-alone never turns a starting box to ready. While unanswered, stop, start and
-release work through the backend, and commands, file copies, snapshots and
-resizes are refused. On backends whose ordinary stop keeps a box's session,
-stopping an unanswered box probes it once more (up to 10 s): if it answers,
-the ordinary stop runs so its session is kept; if it does not answer, bb-box
-turns the guest off via `powerOff` (keeping its disk and clearing any saved
-state or fork safety mark) so its next start boots fresh; cancelling during
-the probe stops nothing. A ready box that stops answering keeps the ordinary
-stop. Nothing stops, restarts or releases a silent box by itself. A command
-result that the transport itself ends at bb-box's local time limit
-(`timedOut: true`) does not count as answering and triggers an immediate
-reach check, whereas an in-box timeout (exit 124 or 137) is a real answer
-and still counts.
+a bb-box restart) until it answers, stops, goes, or is released. If the
+provider cannot report power when a start or resize restart fails, the box
+stays starting with `startFailed` persisted on its record, states that its
+start failed and that bb-box does not know whether its guest runs, and
+settles as soon as `box_status` or the 1-minute `ReachCheck` reaches the
+provider. Power alone never turns any box from another state to ready: a
+`stopped` or `gone` box found running, a restored lost record, and a failed
+snapshot restore with a running guest all probe the command transport first
+(bounded at 5 s, and run concurrently during upkeep) and settle to `ready`
+only once the guest answers. Where bb-box's own start was asked for last and
+failed before the guest read running, a guest found running later is tracked
+from that start rather than as started outside bb-box. While unanswered or
+`startFailed`, stop, start and release work through the backend, and
+commands, file copies, snapshots and resizes are refused. On backends whose
+ordinary stop keeps a box's session, stopping an unanswered box first checks
+whether the guest is already stopped (preserving an already saved session),
+and if running probes it once more via its command transport (up to 10 s):
+if it answers, the ordinary stop runs so its session is kept; if it does not
+answer, bb-box turns the guest off via `powerOff` (keeping its disk and
+clearing any saved state or fork safety mark) so its next start boots fresh;
+cancelling during the probe stops nothing. A ready box that stops answering
+keeps the ordinary stop. Nothing stops, restarts or releases a silent box by
+itself. A command result that the transport itself ends at bb-box's local
+time limit (`timedOut: true`) does not count as answering and triggers an
+immediate reach check, whereas an in-box timeout (exit 124 or 137) is a real
+answer and still counts.
 
 A ready or stopped box can change hands, to another thread or to your
 machines ([111](decisions/111-a-box-can-change-hands-between-threads-and-your-machines.md)).

@@ -9,7 +9,7 @@ import { BoxGlyph, FolderGlyph, MonitorGlyph, TerminalGlyph } from "./glyphs.tsx
 import { useResizeNote } from "./resize.tsx";
 import { ThreadChips } from "./thread-chips.tsx";
 import { BoxMenu } from "./box-menu.tsx";
-import { releaseUnfinished, unansweredStart, unreachableWhy } from "./box-words.ts";
+import { releaseUnfinished, startHalted, unreachableWhy } from "./box-words.ts";
 import type { BoxOpens } from "./box-opens.tsx";
 import type { PageLink } from "./box-nav.tsx";
 import { myViewers, openPageOnClick, PAGE_ROW, RowNameLink } from "./box-row.tsx";
@@ -72,7 +72,7 @@ export function MachineRow({
         {hasViewer(box) && ready ? <IconButton label="Open desktop" icon={<MonitorGlyph />} onClick={() => opens.screen(box, "desktop")} /> : null}
         {canOpenTerminal(box) ? <IconButton label="Open terminal" icon={<TerminalGlyph />} onClick={() => opens.terminal(box)} /> : null}
         {canOpenFiles(box) ? <IconButton label="Open files" icon={<FolderGlyph />} onClick={() => opens.files(box)} /> : null}
-        {stops && (box.state === "stopped" || unansweredStart(box)) ? <IconButton label="Start" icon="Play" onClick={onStart} loading={busy === `start:${box.id}`} disabled={acting} /> : null}
+        {stops && (box.state === "stopped" || startHalted(box)) ? <IconButton label="Start" icon="Play" onClick={onStart} loading={busy === `start:${box.id}`} disabled={acting} /> : null}
         <BoxMenu box={box} of={{ owner: "yours", inBrowser: true, stop: onStop, start: onStart, remove: onRemove, forget: onForget }} opens={opens} resizing={resizing} onResizing={setResizing} />
       </span>
     </div>

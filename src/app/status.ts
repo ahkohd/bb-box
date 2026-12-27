@@ -3,7 +3,7 @@
 
 import type { BoxView } from "../plugin/views.ts";
 import { seconds, type Tone } from "./common.tsx";
-import { notAnswering, releaseUnfinished } from "./box-words.ts";
+import { clock, notAnswering, releaseUnfinished, startFailedUnknown } from "./box-words.ts";
 import { joiningWords, tryWords } from "../core/join-tries.ts";
 import { PRODUCT } from "./product.ts";
 
@@ -79,8 +79,12 @@ export function statusOf(box: BoxView, now: number, myViewers: ReadonlySet<strin
   const control = controlWord(box, myViewers);
   if (control) alerts.push(control);
   const size: StatusItem[] = box.size ? [{ text: compactSize(box.size) }] : [];
-  if (box.state !== "releasing" && notAnswering(box)) {
-    return { tone: "warn", items: [{ text: "Not answering", tone: "warn" }, ...alerts, ...size] };
+  const silent = box.state !== "releasing" ? notAnswering(box) : null;
+  if (silent) {
+    return { tone: "warn", items: [{ text: "Not answering", tone: "warn" }, { text: `since ${clock(silent.since)}` }, ...alerts, ...size] };
+  }
+  if (box.state !== "releasing" && startFailedUnknown(box)) {
+    return { tone: "warn", items: [{ text: "Start failed", tone: "warn" }, { text: "power unknown" }, { text: `since ${clock(box.startFailed!.since)}` }, ...alerts, ...size] };
   }
 
   switch (box.state) {

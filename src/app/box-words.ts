@@ -117,6 +117,14 @@ export function unansweredStart(box: Pick<BoxView, "state" | "reach">): boolean 
   return box.state === "starting" && box.reach?.is === "not-answering";
 }
 
+export function startFailedUnknown(box: Pick<BoxView, "state" | "startFailed">): boolean {
+  return box.state === "starting" && !!box.startFailed;
+}
+
+export function startHalted(box: Pick<BoxView, "state" | "reach" | "startFailed">): boolean {
+  return unansweredStart(box) || startFailedUnknown(box);
+}
+
 export function unreachableWhy(box: Pick<BoxView, "reach">): string | null {
   if (notInSettings(box)) return "Its backend is not in settings";
   const silent = backendSilent(box);
@@ -201,6 +209,7 @@ export function headline(box: BoxView, now: number, titles: ThreadTitles): Headl
   if ((box.reach?.is === "not-in-settings" || box.reach?.is === "backend-silent") && box.state !== "releasing") return { tone: "warn", words: "Not checked", detail: [lastSeen(box, box.reach.lastAnswered, now)] };
   const silent = notAnswering(box);
   if (silent) return { tone: "warn", words: "Not answering", detail: [silent.lastAnswered !== null && !unansweredStart(box) ? lastSeen(box, silent.lastAnswered, now) : `since ${clock(silent.since)}`] };
+  if (startFailedUnknown(box)) return { tone: "warn", words: "Start failed", detail: ["power unknown", `since ${clock(box.startFailed!.since)}`] };
   switch (box.state) {
     case "acquiring":
     case "starting":
@@ -252,9 +261,10 @@ function asSentence(words: string): string {
   return !trimmed || /[.!?)]$/.test(trimmed) ? trimmed : `${trimmed}.`;
 }
 
-function stateMatches(observed: Observation | null, operation: LastFailed["operation"], box: Pick<BoxView, "state" | "reach">): boolean {
+function stateMatches(observed: Observation | null, operation: LastFailed["operation"], box: Pick<BoxView, "state" | "reach" | "startFailed">): boolean {
   const state = box.state;
   const unanswered = unansweredStart(box);
+  const failedStart = startFailedUnknown(box);
   switch (observed?.state) {
     case "running":
       return state === "ready" || unanswered;
@@ -264,10 +274,10 @@ function stateMatches(observed: Observation | null, operation: LastFailed["opera
       return state === "gone";
     default:
       return operation === "stop"
-        ? state === "ready" || unanswered
+        ? state === "ready" || unanswered || failedStart
         : operation === "start"
-          ? state === "stopped" || unanswered
-          : state === "ready" || state === "stopped" || unanswered;
+          ? state === "stopped" || unanswered || failedStart
+          : state === "ready" || state === "stopped" || unanswered || failedStart;
   }
 }
 
