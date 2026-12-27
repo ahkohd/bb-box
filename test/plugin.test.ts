@@ -11415,3 +11415,31 @@ test("box_status omits box_run/box_copy hints on a confirmed silent ready box, a
   assert.match(statusWhileBackendDown, /Backend: Fake host does not answer since \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\. Last error: .*Proxmox API timed out/);
   assert.doesNotMatch(statusWhileBackendDown, /Next:.*box_run runs commands/);
 });
+
+test("on a keepsSession backend, startFailed with unreadable power sets stopTurnsOff and carries the stop-turns-off warning in start error, box_list, box_status and refusals (#1783)", async (t) => {
+  const { harness, app, tool, world } = await start(undefined, { keepsSession: () => true });
+  t.after(() => harness.lifecycle.dispose());
+  const backend = world.backend!;
+  const origStop = backend.stop!.bind(backend);
+  (backend as unknown as { -readonly [K in keyof Backend]: Backend[K] }).powerOff = async (guest) => origStop(guest);
+
+  await tool("box_acquire", { kind: "linux" });
+  const box = await app.boxes.enrolled(await only(app));
+  await tool("box_stop", { box: box.name });
+
+  backend.startFault = new AudienceError("Proxmox API timed out.", "Proxmox API timed out.");
+  backend.powerFault = new Error("Proxmox API timed out.");
+  const startFailed = await tool("box_start", { box: box.name });
+  assert.equal(isError(startFailed), true);
+  assert.match(text(startFailed), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
+
+  const unknown = (await app.boxes.find(box.id))!;
+  assert.equal(app.boxes.stopTurnsOff(unknown), true);
+  assert.equal(app.view(unknown).stopTurnsOff, true);
+  assert.match(text(await tool("box_list", {})), /stopping turns it off and loses its memory unless it answers at the stop/);
+  assert.match(text(await tool("box_status", { box: box.name })), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop; its disk stays and its next start boots it\./);
+  assert.match(text(await tool("box_status", { box: box.name })), /Next:.*turns it off and loses what is in its memory unless it answers at the stop/);
+  assert.match(text(await tool("box_run", { box: box.name, command: "true" })), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop/);
+  assert.match(text(await tool("box_snapshot", { box: box.name })), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop/);
+  assert.match(text(await tool("box_enrol", { box: box.name })), /Stopping it turns it off and what is in its memory is lost, unless it answers at the stop/);
+});

@@ -635,6 +635,7 @@ export function boxLine(box: BoxRecord, reach?: ReachView | null, stopTurnsOff =
   } else if (failedStart) {
     parts.push(`since ${utc(failedStart.since)}, last error: ${trimStop(failedStart.error)}`);
     parts.push(`${PRODUCT} does not know whether its guest runs`);
+    if (stopTurnsOff) parts.push("stopping turns it off and loses its memory unless it answers at the stop");
   }
   if (backendDown) {
     parts.push(`${backendDown.backend} does not answer since ${utc(backendDown.since)}, last error: ${trimStop(backendDown.error)}`);
@@ -890,7 +891,7 @@ export function boxDetail(box: BoxRecord, control?: ControlView, reach?: ReachVi
           `Reach: does not answer since ${utc(silent.since)}.${silent.lastAnswered !== null ? ` Last answered ${utc(silent.lastAnswered)}.` : ""} Last error: ${endSentence(silent.error)}${stopTurnsOff ? ` ${UNANSWERED_STOP_TURNS_OFF}` : ""}`,
         ]
       : []),
-    ...(failedStart ? [`Start failed: at ${utc(failedStart.since)}. Last error: ${endSentence(failedStart.error)} ${PRODUCT} does not know whether its guest runs.`] : []),
+    ...(failedStart ? [`Start failed: at ${utc(failedStart.since)}. Last error: ${endSentence(failedStart.error)} ${PRODUCT} does not know whether its guest runs.${stopTurnsOff ? ` ${UNANSWERED_STOP_TURNS_OFF}` : ""}`] : []),
     ...(backendDown ? [`Backend: ${backendDown.backend} does not answer since ${utc(backendDown.since)}. Last error: ${endSentence(backendDown.error)}`] : []),
     ...(waitingWords(box) ? [`Now: ${waitingWords(box)}`] : []),
     ...(box.unrequestedStop ? [`Last unrequested stop: ${stopWords(box)}`] : []),

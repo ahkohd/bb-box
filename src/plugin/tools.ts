@@ -185,9 +185,12 @@ function unansweredHints(box: BoxRecord, app: BbBox): string[] {
 
 function failedStartHints(box: BoxRecord, app: BbBox): string[] {
   const backend = app.backends.get(box.backend);
+  const stopHint = app.boxes.stopTurnsOff(box)
+    ? `box_start with box "${box.name}" starts it, and box_stop with box "${box.name}" turns it off and loses what is in its memory unless it answers at the stop.`
+    : `box_start with box "${box.name}" starts it, and box_stop with box "${box.name}" stops it.`;
   return [
     `box_status with box "${box.name}" checks its provider.`,
-    ...(app.boxes.canStopStart(box) ? [`box_start with box "${box.name}" starts it, and box_stop with box "${box.name}" stops it.`] : []),
+    ...(app.boxes.canStopStart(box) ? [stopHint] : []),
     ...releaseOr(box, `box_release deletes it and its disk.`, backend),
   ];
 }
@@ -834,7 +837,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         }
         if (isFailedStartUnknown(settled)) {
           return {
-            content: [{ type: "text", text: `${boxDetail(seenByAgent(settled), app.control(settled), reachSeenByAgent(app.reachOf(settled)))}${next(...failedStartHints(settled, app))}` }],
+            content: [{ type: "text", text: `${boxDetail(seenByAgent(settled), app.control(settled), reachSeenByAgent(app.reachOf(settled)), app.boxes.stopTurnsOff(settled))}${next(...failedStartHints(settled, app))}` }],
             isError: true,
           };
         }

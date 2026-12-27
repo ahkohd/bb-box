@@ -27,7 +27,7 @@ import { BoxFiles } from "./box-files.ts";
 import { ImageJobs, type ImageVersions } from "./images.ts";
 import { namedImage, projectImage, withImage } from "../core/project-images.ts";
 import { readableState } from "./monitor.ts";
-import { BoxError, Boxes, SPARES, failedStartOf, forgetRefusal, isFailedStartUnknown, isUnansweredStart, ownedByThread, unansweredOf, type BoxRecord, type ThreadAnswer, type ResizeAnswer } from "../core/boxes.ts";
+import { BoxError, Boxes, SPARES, failedStartOf, forgetRefusal, isFailedStartUnknown, isPendingBoot, isUnansweredStart, ownedByThread, unansweredOf, type BoxRecord, type ThreadAnswer, type ResizeAnswer } from "../core/boxes.ts";
 import { EVERYONE, reservedChecks, threadAudience, type Audience } from "../core/reserved.ts";
 import { kindsSetChecks, withKindsSet, type BackendKinds } from "../core/backend-kinds.ts";
 import { onlyWhenNamedChecks, withOnlyWhenNamed, type NamedOnlyBackend } from "../core/only-when-named.ts";
@@ -955,11 +955,11 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     checkable: (box) =>
       !!box.guest &&
       backends.get(box.backend) !== null &&
-      (isUnansweredStart(box) || isFailedStartUnknown(box) || (box.state === "ready" && (box.capabilities.command !== null || box.enrol.state === "enrolled"))),
+      (isUnansweredStart(box) || isPendingBoot(box) || isFailedStartUnknown(box) || (box.state === "ready" && (box.capabilities.command !== null || box.enrol.state === "enrolled"))),
     rejoining: (box) => boxes.rejoining(box.id),
     async attempt(box, signal) {
       if (isFailedStartUnknown(box)) return boxes.probeFailedStart(box, signal);
-      if (isUnansweredStart(box)) return boxes.probeUnanswered(box, signal);
+      if (isUnansweredStart(box) || isPendingBoot(box)) return boxes.probeUnanswered(box, signal);
       const hostId = box.enrol.state === "enrolled" ? box.enrol.hostId : null;
       if (hostId) {
         machineStates.delete(hostId);
@@ -972,10 +972,11 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     },
     changed: (box) => notify(box.threadId),
     recovered: async (box, signal) => {
-      if (isUnansweredStart(box) || isFailedStartUnknown(box)) return boxes.settleAnswering(box.id, signal);
+      if (isUnansweredStart(box) || isPendingBoot(box) || isFailedStartUnknown(box)) return boxes.settleAnswering(box.id, signal);
       await boxes.refreshEnvFile(box, signal).catch((error) => logError("update the env file", error));
     },
     persist: (boxId, silence) => boxes.recordSilence(boxId, silence),
+    confirmBoot: (boxId, error, agentError) => boxes.confirmUnanswered(boxId, error, agentError),
     log: (message) => bb.log.info(`Reach check: ${message}`),
     ...(options.now ? { now: options.now } : {}),
   });
@@ -1822,7 +1823,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     },
     async checkNow(threadId, ref, signal) {
       const box = await boxes.refresh(threadId, ref, signal);
-      if (box.state === "ready" || isUnansweredStart(box) || isFailedStartUnknown(box)) await reach.checkNow(box, { confirm: true });
+      if (box.state === "ready" || isUnansweredStart(box) || isPendingBoot(box) || isFailedStartUnknown(box)) await reach.checkNow(box, { confirm: true });
       const checked = (await boxes.find(box.id)) ?? box;
       return (await enrolment.tryNow(checked)) ?? checked;
     },
