@@ -2281,3 +2281,53 @@ test("a guest that becomes one of the user's machines held by a thread carries t
   await backend.relabel(guest, { ...box, threadId: "operator" }, box.name, signal());
   assert.deepEqual(await marks(), [false, false, false]);
 });
+
+test("Linux VM templates disable KVM async page faults via GRUB drop-in and verify no-kvmapf in the clone", () => {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const customizeVm = readFileSync(join(repoRoot, "setup", "proxmox-qemu", "linux", "customize-vm.sh"), "utf8");
+  const buildLinux = readFileSync(join(repoRoot, "setup", "proxmox-qemu", "build-linux.sh"), "utf8");
+  const lxcBase = readFileSync(join(repoRoot, "setup", "proxmox-lxc", "template", "guest", "customize-base.sh"), "utf8");
+  const dockerfile = readFileSync(join(repoRoot, "setup", "docker", "Dockerfile"), "utf8");
+
+  const dropInMatch = /cat >\/etc\/default\/grub\.d\/60-bb-box\.cfg <<'EOF'\n([\s\S]*?)\nEOF\nupdate-grub/.exec(customizeVm);
+  assert.ok(dropInMatch, "customize-vm.sh writes /etc/default/grub.d/60-bb-box.cfg and runs update-grub");
+  const dropIn = dropInMatch[1]!;
+
+  const dir = tempDir("bb-box-grub-");
+  try {
+    const cfg = join(dir, "60-bb-box.cfg");
+    writeFileSync(cfg, `${dropIn}\n`);
+    const evalGrub = (initial: string, sourceCount: number) => {
+      const sources = Array.from({ length: sourceCount }, () => `. ${quote(cfg)}`).join("; ");
+      const script = `GRUB_CMDLINE_LINUX=${quote(initial)}; GRUB_CMDLINE_LINUX_DEFAULT="console=tty1 console=ttyS0"; ${sources}; printf '%s\\n%s' "$GRUB_CMDLINE_LINUX" "$GRUB_CMDLINE_LINUX_DEFAULT"`;
+      const ran = spawnSync("/bin/sh", ["-eu", "-c", script], { encoding: "utf8" });
+      assert.equal(ran.status, 0, ran.stderr);
+      return ran.stdout.split("\n");
+    };
+    assert.deepEqual(evalGrub("", 1), ["no-kvmapf", "console=tty1 console=ttyS0"]);
+    assert.deepEqual(evalGrub("foo=1", 1), ["foo=1 no-kvmapf", "console=tty1 console=ttyS0"]);
+    assert.deepEqual(evalGrub("foo=1", 2), ["foo=1 no-kvmapf", "console=tty1 console=ttyS0"]);
+    assert.deepEqual(evalGrub("no-kvmapf bar=2", 2), ["no-kvmapf bar=2", "console=tty1 console=ttyS0"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  assert.match(buildLinux, /\nssh_box "sudo bash \$in_vm\/linux\/customize-vm\.sh \$in_vm" <\/dev\/null\n/);
+  const cloneCheckMatch = /(clone_cmdline=\$\(ssh_box 'cat \/proc\/cmdline' <\/dev\/null \|\| true\)\ncase " \$clone_cmdline " in[\s\S]*?\nesac)/.exec(buildLinux);
+  assert.ok(cloneCheckMatch, "build-linux.sh checks /proc/cmdline for no-kvmapf in the clone");
+  const cloneCheckBlock = cloneCheckMatch[1]!;
+
+  const evalCloneCheck = (cmdline: string) => {
+    const script = `checked=0\nlog() { printf '%s\\n' "$*"; }\nssh_box() { printf '%s\\n' ${quote(cmdline)}; }\n${cloneCheckBlock}\nprintf 'checked=%s\\n' "$checked"\n`;
+    const ran = spawnSync("bash", ["-eu", "-c", script], { encoding: "utf8" });
+    assert.equal(ran.status, 0, ran.stderr);
+    return ran.stdout;
+  };
+  assert.match(evalCloneCheck("BOOT_IMAGE=/vmlinuz-6.8.0-155-generic root=UUID=abc ro no-kvmapf console=tty1 console=ttyS0"), /checked=0\n$/);
+  assert.match(evalCloneCheck("no-kvmapf"), /checked=0\n$/);
+  assert.match(evalCloneCheck("BOOT_IMAGE=/vmlinuz-6.8.0-155-generic root=UUID=abc ro console=tty1 console=ttyS0"), /checked=1\n$/);
+  assert.match(evalCloneCheck("BOOT_IMAGE=/vmlinuz ro foo-no-kvmapf no-kvmapf2 console=tty1"), /checked=1\n$/);
+
+  assert.doesNotMatch(lxcBase, /no-kvmapf/);
+  assert.doesNotMatch(dockerfile, /no-kvmapf/);
+});
