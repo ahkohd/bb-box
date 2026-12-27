@@ -110,6 +110,7 @@ import {
   type Limit,
   withMemoryFit,
   type PoolMember,
+  type PowerOffOptions,
   type PowerState,
   type ReleaseHooks,
   type BoxOwner,
@@ -673,13 +674,17 @@ export class ProxmoxQemuBackend implements Backend {
     return this.#snapshots.outsideRollbacks(since, signal);
   }
 
-  async powerOff(guest: Guest, signal?: AbortSignal): Promise<void> {
+  async powerOff(guest: Guest, signal?: AbortSignal, options?: PowerOffOptions): Promise<void> {
     const vmid = this.#vmid(guest);
     const api = await this.client();
     const status = (await this.#still(api, guest, signal)) ? await api.status(vmid, signal) : null;
     if (!status) throw gone(vmid);
     await this.#forget(vmid);
     if (status.status === "running") await api.stop(vmid, signal);
+    if (options?.discardSession) {
+      const after = await api.status(vmid, signal);
+      if (after?.lock === "suspended") await api.configure(vmid, { delete: ["vmstate"] }, signal);
+    }
   }
 
   async #ownConfig(api: Proxmox, guest: Guest, signal?: AbortSignal): Promise<Record<string, unknown>> {

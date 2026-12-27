@@ -14,7 +14,7 @@ import type { TryResult } from "./bakes.ts";
 import type { Draft } from "../core/draft.ts";
 import type { ImageVersions, ImageView, OwnImagesOf } from "./images.ts";
 import { FOLLOWED } from "../backends/versions.ts";
-import { ENROL_WAIT_MS, OPERATOR, RELEASE_OR_DELETE_KEPT, agentHolderWords, extraFeatures, holderWords, renamedWords, type TransferAnswer, forkedFromWords, isAcquiring, resizingWords, stopWords, unansweredOf, utc, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
+import { ENROL_WAIT_MS, OPERATOR, RELEASE_OR_DELETE_KEPT, UNANSWERED_STOP_TURNS_OFF, agentHolderWords, extraFeatures, holderWords, renamedWords, type TransferAnswer, forkedFromWords, isAcquiring, resizingWords, stopWords, unansweredOf, utc, type BoxImage, type BoxRecord, type BoxState, type EnrolState, type KindChange, type ResizeAnswer, type UserspaceInstalled } from "../core/boxes.ts";
 import type { ControlView } from "../core/control.ts";
 import type { Problem } from "../core/document.ts";
 import type { MovedCopy } from "../core/move.ts";
@@ -101,6 +101,7 @@ export interface BoxView {
   /** Its kind's boxes join BB as machines when enrolment is on; Windows kinds unless their backend's switch is off (#539). */
   readonly enrols: boolean;
   readonly canStopStart: boolean;
+  readonly stopTurnsOff?: boolean;
   /** What the box has, in parts, or else what it was asked to be; null when neither is known (061's Resize). Absent from older plugins. */
   readonly sizeNow?: SizeView | null;
   /** What its backend can resize for its kind, and how (061); null when nothing. Absent from older plugins. */
@@ -164,7 +165,7 @@ function platformOfUnofferedDevice(os: string): DevicePlatform {
   return os === "macos" ? "ios" : "android";
 }
 
-export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlView, resizing: Resizing | null = null, told: BoxTold = { log: null, reach: null }, backend?: Pick<Backend, "homeVolume"> | null): BoxView {
+export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlView, resizing: Resizing | null = null, told: BoxTold = { log: null, reach: null }, backend?: Pick<Backend, "homeVolume"> | null, stopTurnsOff = false): BoxView {
   const [display] = desktopDisplays(box.capabilities.displays);
   const offer = box.capabilities.device;
   const device = deviceDisplayOf(box.capabilities.displays)
@@ -217,6 +218,7 @@ export function boxView(box: BoxRecord, canStopStart: boolean, control: ControlV
     joinTries: box.joinTries ? { failed: box.joinTries.failed, of: JOIN_TRIES, next: box.joinTries.next, words: box.joinTries.words, setup: box.joinTries.setup } : null,
     enrols: box.capabilities.enrol,
     canStopStart,
+    ...(stopTurnsOff ? { stopTurnsOff: true } : {}),
     sizeNow: boxSize(box) ? sizeView(boxSize(box)!) : null,
     resizing,
     lastResize: box.resize ? { to: sizeView(box.resize.to), at: box.resize.at, state: box.resize.state, restart: box.resize.restart, ms: box.resize.ms, error: box.resize.error } : null,
@@ -838,7 +840,7 @@ export function gpuLine(box: BoxRecord): string | null {
   return `${card}. ${seeIt}.${userspace && userspace !== "unknown" && userspace !== "none" ? ` NVIDIA's userspace in it: ${userspace}.` : ""}`;
 }
 
-export function boxDetail(box: BoxRecord, control?: ControlView, reach?: ReachView | null): string {
+export function boxDetail(box: BoxRecord, control?: ControlView, reach?: ReachView | null, stopTurnsOff = false): string {
   const capabilities = box.capabilities;
   const unanswered = unansweredOf(box);
   const silent = silentStatus(box, reach);
@@ -846,7 +848,7 @@ export function boxDetail(box: BoxRecord, control?: ControlView, reach?: ReachVi
   const lines = [
     `Box ${box.name} (${box.id})`,
     `State: ${stateWord}${box.error ? `. ${box.error}` : ""}`,
-    ...(silent ? [`Reach: does not answer since ${utc(silent.since)}. Last error: ${endSentence(silent.error)}`] : []),
+    ...(silent ? [`Reach: does not answer since ${utc(silent.since)}. Last error: ${endSentence(silent.error)}${stopTurnsOff ? ` ${UNANSWERED_STOP_TURNS_OFF}` : ""}`] : []),
     ...(waitingWords(box) ? [`Now: ${waitingWords(box)}`] : []),
     ...(box.unrequestedStop ? [`Last unrequested stop: ${stopWords(box)}`] : []),
     `Kind: ${box.kindLabel} (${box.kind}) from ${box.backendLabel}`,

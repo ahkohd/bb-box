@@ -596,9 +596,11 @@ export function unansweredErrorForAgent(unanswered: UnansweredGuest): string {
   return unanswered.agentError ?? factsOnly(unanswered.error, "It did not answer.");
 }
 
-export function unansweredRefusal(box: Pick<BoxRecord, "name">, unanswered: UnansweredGuest, forAgent = false): string {
+export const UNANSWERED_STOP_TURNS_OFF = "Stopping it turns it off without keeping what is in its memory, and its next start boots it.";
+
+export function unansweredRefusal(box: Pick<BoxRecord, "name">, unanswered: UnansweredGuest, forAgent = false, stopTurnsOff = false): string {
   const error = sentence(forAgent ? unansweredErrorForAgent(unanswered) : unanswered.error);
-  return `Box ${box.name} is running but has not answered since ${utc(unanswered.since)}: ${error}`;
+  return `Box ${box.name} is running but has not answered since ${utc(unanswered.since)}: ${error}${stopTurnsOff ? ` ${UNANSWERED_STOP_TURNS_OFF}` : ""}`;
 }
 
 /** Why the box last stopped without bb-box's request, and what bb-box did, in words (#406); empty when it has not. */
@@ -4744,6 +4746,12 @@ export class Boxes {
     return !!(backend?.stop && backend.start);
   }
 
+  stopTurnsOff(box: BoxRecord): boolean {
+    if (!isUnansweredStart(box) || !this.canStopStart(box)) return false;
+    const backend = this.#deps.backends.get(box.backend);
+    return !!(backend?.keepsSession?.(box.kind) && backend.powerOff);
+  }
+
   #stopStart(box: BoxRecord, hostRestart = false): { stop: NonNullable<Backend["stop"]>; start: NonNullable<Backend["start"]> } {
     if (inSlot(box) && !hostRestart) throw new BoxError("unsupported", stopRefusal(box.kind), stopRefusalForAgent(box.kind));
     const backend = this.#backend(box);
@@ -4765,11 +4773,14 @@ export class Boxes {
     if (current.state === "stopped") return current;
     const wasUnanswered = unansweredOf(current);
     if (!wasUnanswered) this.#require(current, "ready");
+    const backend = this.#deps.backends.get(current.backend);
+    const turnsOff = !!(wasUnanswered && backend?.keepsSession?.(current.kind) && backend.powerOff);
     const reading = wasUnanswered ? null : await this.#forkSafetyAtStop(current, signal);
     this.#require((await this.#move(current, "stopping")) ?? { ...current, state: "releasing" }, "stopping");
     this.#event(current, "stop-asked", who);
     try {
-      await stop(current.guest!, signal);
+      if (turnsOff) await backend!.powerOff!(current.guest!, signal, { discardSession: true });
+      else await stop(current.guest!, signal);
     } catch (error) {
       if (wasUnanswered) {
         const observation = await this.#afterUnansweredStopFailure(current, wasUnanswered, signal, who);
@@ -4783,8 +4794,13 @@ export class Boxes {
       throw error;
     }
     const kept = reading ? await this.#keptAtStop(current, reading, signal) : null;
-    const stopped = (await this.#move(current, "stopped", undefined, undefined, kept ? { stopForkSafety: kept } : {})) ?? current;
-    this.#event(current, "stopped", who);
+    const stopped = (await this.#move(current, "stopped", undefined, undefined, { stopForkSafety: kept })) ?? current;
+    this.#event(
+      current,
+      "stopped",
+      who,
+      turnsOff ? { words: "Turned it off without keeping what was in its memory; its disk stays and its next start boots it." } : undefined,
+    );
     return stopped;
   }
 
@@ -4796,7 +4812,7 @@ export class Boxes {
     }
     const observation: Observation = { state: observedState(seen), at: this.#now(), from: current.backendLabel };
     if (seen === "stopped") {
-      await this.update(current, (latest) => (latest.state === "stopping" ? { state: "stopped" as const, error: null, unanswered: null } : {}));
+      await this.update(current, (latest) => (latest.state === "stopping" ? { state: "stopped" as const, error: null, unanswered: null, stopForkSafety: null } : {}));
       return observation;
     }
     if (seen === null) {
@@ -5982,7 +5998,8 @@ export class Boxes {
     if (box.state === state && box.guest) return;
     const unanswered = unansweredOf(box);
     if (unanswered) {
-      throw new BoxError("not_ready", unansweredRefusal(box, unanswered, false), unansweredRefusal(box, unanswered, true));
+      const turnsOff = this.stopTurnsOff(box);
+      throw new BoxError("not_ready", unansweredRefusal(box, unanswered, false, turnsOff), unansweredRefusal(box, unanswered, true, turnsOff));
     }
     const goneReason = box.state === "gone" ? this.#recordedGoneReason(box) : null;
     const reasons = (deadBoxEnds: string): Record<BoxState, string> => ({

@@ -1013,3 +1013,16 @@ test("a Windows restore waits for its turn to swap its folders while an image re
   await restore;
   assert.equal(fileOnDisk(qemu, guest), "A");
 });
+
+test("powerOff with discardSession on a stuck Tart Windows VM ends QEMU cleanly without throwing and discards saved state", async () => {
+  const { backend, mac, qemu, guestHome, guest } = await runningBox();
+  writeFileSync(join(guestHome, "stuck"), "");
+  writeFileSync(join(mac, ".fake-qemu-no-powerdown"), "");
+  writeFileSync(join(vmDir(qemu, guest), "state"), "stale");
+
+  await backend.powerOff(guest, signal(), { discardSession: true });
+
+  assert.equal(await backend.power(guest, signal()), "stopped");
+  assert.ok(!existsSync(join(vmDir(qemu, guest), "state")));
+  await backend.release(guest, releasing, signal());
+});

@@ -103,6 +103,7 @@ import {
   withMemoryFit,
   type MacEncoder,
   type PoolMember,
+  type PowerOffOptions,
   type PowerState,
   type ReleaseHooks,
   type StopReason,
@@ -2407,7 +2408,33 @@ export class TartBackend implements Backend {
     return engine === "qemu" ? qemuRollbackRecordScript(vm) : rollbackRecordScript(vm);
   }
 
-  async powerOff(guest: Guest, signal?: AbortSignal): Promise<void> {
+  async #powerOffWindowsDiscardingSession(host: TartHost, guest: Guest, signal?: AbortSignal): Promise<void> {
+    const box = this.#boxOf(guest);
+    const power = (await this.#run(host, qemuPowerScript(guest.ref, this.#context.installId, box), { timeoutMs: 30_000, signal })).stdout.trim().split("\n").pop();
+    if (power === "gone") throw this.#gone(guest);
+    const port = this.#sshPort(guest) ?? (await this.#ports(host, guest, signal).catch(() => null))?.ssh ?? null;
+    await this.#forget(host, guest.ref, "windows", port);
+    if (power === "stopped" || power === "suspended") {
+      await this.#run(host, qemuDiscardScript(guest.ref), { timeoutMs: 30_000, signal });
+      return;
+    }
+    const wait = this.#options.windowsShutdownWaitS ?? WINDOWS_SHUTDOWN_WAIT_S;
+    const result = await this.#run(host, qemuShutdownScript(guest.ref, this.#context.installId, box, wait, "press"), { timeoutMs: (wait + 60) * 1000, signal });
+    if (result.stdout.trim() === "gone") throw this.#gone(guest);
+  }
+
+  async powerOff(guest: Guest, signal?: AbortSignal, options?: PowerOffOptions): Promise<void> {
+    if (options?.discardSession) {
+      if (slotRefOf(guest)) throw new BackendError("unsupported", "A box on a shared iOS host cannot be stopped on its own: it shares its host with other boxes.");
+      const host = this.#hostOf(guest);
+      const os = this.#osOf(guest);
+      if (os === "windows") return this.#powerOffWindowsDiscardingSession(host, guest, signal);
+      await this.#forget(host, guest.ref, os);
+      const result = await this.#run(host, stopScript(guest.ref, this.#context.installId, this.#boxOf(guest), "stop"), { timeoutMs: 240_000, signal });
+      if (result.stdout.trim() === "gone") throw this.#gone(guest);
+      await this.#run(host, discardStateScript(guest.ref, false), { timeoutMs: 30_000, signal });
+      return;
+    }
     if (!slotRefOf(guest) && this.#osOf(guest) === "windows") return this.#shutDownWindowsWhole(this.#hostOf(guest), guest, signal);
     await this.stop(guest, signal);
   }

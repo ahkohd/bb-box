@@ -11138,3 +11138,55 @@ test("an unanswered box after a failed start reports silence in tools, CLI text 
   assert.doesNotMatch(text(await tool("box_list", {})), /does not answer/);
   assert.doesNotMatch(text(await tool("box_status", { box: box.name })), /does not answer/);
 });
+
+test("on a keepsSession backend, tools and CLI state that stopping an unanswered box turns it off without keeping memory and call powerOff with discardSession (#1783)", async (t) => {
+  const { harness, app, tool, world } = await start(undefined, { keepsSession: () => true });
+  t.after(() => harness.lifecycle.dispose());
+  const backend = world.backend!;
+  const mutable = backend as unknown as { -readonly [K in keyof Backend]: Backend[K] };
+  const powerOffCalls: { ref: string; discardSession?: boolean }[] = [];
+  let stopCalls = 0;
+  const origStop = backend.stop!.bind(backend);
+  mutable.stop = async (guest) => {
+    stopCalls++;
+    return origStop(guest);
+  };
+  mutable.powerOff = async (guest, _sig, options) => {
+    powerOffCalls.push({ ref: guest.ref, discardSession: options?.discardSession });
+    return origStop(guest);
+  };
+
+  await tool("box_acquire", { kind: "linux" });
+  const box = await app.boxes.enrolled(await only(app));
+  await tool("box_stop", { box: box.name });
+  assert.equal(stopCalls, 1);
+  assert.equal(powerOffCalls.length, 0);
+
+  backend.faults.silent = box.guest!.ref;
+  backend.startFailsAfterPower = new Error("Port 22 never opened.");
+  assert.equal(isError(await tool("box_start", { box: box.name })), true);
+
+  const statusTool = text(await tool("box_status", { box: box.name }));
+  assert.match(statusTool, /Stopping it turns it off without keeping what is in its memory, and its next start boots it\./);
+  assert.match(statusTool, /turns it off without keeping what is in its memory so its next start boots it\./);
+
+  const cliStatus = await harness.behavior.runCli(["status", box.name, "--thread", THREAD]);
+  assert.equal(cliStatus.exitCode, 0);
+  assert.match(cliStatus.stdout ?? "", /Stopping it turns it off without keeping what is in its memory, and its next start boots it\./);
+
+  const runRefused = await tool("box_run", { box: box.name, command: "true" });
+  assert.equal(isError(runRefused), true);
+  assert.match(text(runRefused), /Stopping it turns it off without keeping what is in its memory, and its next start boots it\./);
+
+  const stoppedReply = text(await tool("box_stop", { box: box.name }));
+  assert.match(stoppedReply, /It was turned off without keeping what was in its memory; its disk stays and its next start boots it\./);
+  assert.equal(stopCalls, 1);
+  assert.deepEqual(powerOffCalls, [{ ref: box.guest!.ref, discardSession: true }]);
+
+  backend.startFailsAfterPower = new Error("Port 22 never opened.");
+  assert.equal(isError(await tool("box_start", { box: box.name })), true);
+  const cliStop = await harness.behavior.runCli(["stop", box.name, "--thread", THREAD]);
+  assert.equal(cliStop.exitCode, 0);
+  assert.match(cliStop.stdout ?? "", /It was turned off without keeping what was in its memory; its disk stays and its next start boots it\./);
+  assert.equal(powerOffCalls.length, 2);
+});

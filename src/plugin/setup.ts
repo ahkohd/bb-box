@@ -1784,7 +1784,7 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     configuration,
     replyDrops: (options.liveChecks ?? liveChecksOn()) ? new ReplyDrops() : null,
     general,
-    view: (box) => boxView(box, boxes.canStopStart(box), control.view(box.id), boxResizing(backends.get(box.backend), box.kind), { log: boxLog.view(box.id), reach: reachOf(box) }, backends.get(box.backend)),
+    view: (box) => boxView(box, boxes.canStopStart(box), control.view(box.id), boxResizing(backends.get(box.backend), box.kind), { log: boxLog.view(box.id), reach: reachOf(box) }, backends.get(box.backend), boxes.stopTurnsOff(box)),
     boxLog,
     snapshots,
     snapshotStore,
@@ -2222,7 +2222,10 @@ export async function setup(bb: BbPluginApi, options: SetupOptions = {}): Promis
     async startThread({ threadId, box: ref, prompt, title, signal }) {
       let box = await boxes.get(threadId, ref);
       const unanswered = unansweredOf(box);
-      if (unanswered) throw new BoxError("not_ready", unansweredRefusal(box, unanswered, false), unansweredRefusal(box, unanswered, true));
+      if (unanswered) {
+        const turnsOff = boxes.stopTurnsOff(box);
+        throw new BoxError("not_ready", unansweredRefusal(box, unanswered, false, turnsOff), unansweredRefusal(box, unanswered, true, turnsOff));
+      }
       if (box.state !== "ready") throw new BoxError("not_ready", `Box ${box.name} is ${box.state}. Start a thread on it once it is ready.`);
       const projectOnKeptBox = boxes.keptForProjects(box.backend) ? await projectServedOnKeptBox(box, threadId) : null;
       box = await boxes.enrolled(box, signal);

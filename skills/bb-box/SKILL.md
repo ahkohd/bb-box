@@ -16,10 +16,14 @@ When a box runs without answering after a failed start or resize restart,
 and the last error. While in that condition, `box_stop`, `box_start` (which
 checks whether the running guest answers without restarting it) and
 `box_release` work; commands, file copies, snapshots, resizes and child
-threads are refused until it answers. For a ready box that stops answering,
-`box_run` reports the failure at once, and `box_list` and `box_status` show
-the silence once a later check also fails at least 1 minute after the first
-failure; the words clear automatically once it answers.
+threads are refused until it answers. On a backend whose ordinary stop keeps
+a box's session, `box_stop` on a box in that condition turns it off without
+keeping what is in its memory, keeping its disk, so its next start boots it;
+a ready box that stops answering keeps the ordinary stop. For a ready box
+that stops answering, `box_run` reports the failure at once, and `box_list`
+and `box_status` show the silence once a later check also fails at least 1
+minute after the first failure; the words clear automatically once it
+answers.
 
 `box_transfer` transfers one of your thread's boxes as it is, with its disk,
 running processes and snapshots, to another thread, by the thread's ID, or

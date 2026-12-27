@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import Database from "better-sqlite3";
+import { ProxmoxQemuBackend, type QemuBackendOptions } from "../src/backends/proxmox-qemu/backend.ts";
+import { parseQemuPart } from "../src/backends/proxmox-qemu/config.ts";
 import { scopedStorage } from "../src/backends/index.ts";
 import type { Backend, PowerState } from "../src/backends/types.ts";
 import { BY_PERSON } from "../src/core/box-log.ts";
@@ -13,7 +15,8 @@ import { openBoxFiles } from "../src/plugin/attached-files.ts";
 import { BOX_LOG_MIGRATIONS, BoxLogStore } from "../src/plugin/box-log-store.ts";
 import { boxDetail, boxLine, historyText } from "../src/plugin/views.ts";
 import { FakeBackend } from "./fake-backend.ts";
-import { MemoryStorage, tempDir } from "./helpers.ts";
+import { FAKE_TOKEN, FakeProxmox } from "./fake-proxmox.ts";
+import { FAKE_SSH_BINARY, KEY, MemoryStorage, fakeSsh, tempDir, testContext, windowsWithExpiringPassword } from "./helpers.ts";
 
 const THREAD = "thr_silent";
 const BASE_TIME = Date.UTC(2026, 9, 3, 12, 0, 0);
@@ -522,4 +525,225 @@ test("a short silence of a healthy ready box does not appear in views until a la
   assert.equal(backReach.is, "answers");
   assert.doesNotMatch(boxLine(box, backReach), /does not answer/);
   assert.doesNotMatch(boxDetail(box, undefined, backReach), /does not answer/);
+});
+
+function qemuHarness() {
+  const root = tempDir("unanswered-qemu");
+  const kv = new MemoryStorage();
+  const backendStorage = scopedStorage(kv, "backend/proxmox-qemu/");
+  let handle: Database.Database | null = null;
+  const files = openBoxFiles(
+    { database: () => (handle?.open ? handle : (handle = new Database(join(root, "data.db")))) as never },
+    { log: BOX_LOG_MIGRATIONS, history: [] },
+  );
+  const clock = makeClock();
+  const log = new BoxLogStore({ file: files.log, now: clock.now });
+  const ssh = fakeSsh();
+  let guestAnswers = true;
+  const applySshState = (answering: boolean) => {
+    guestAnswers = answering;
+    for (let last = 150; last <= 159; last++) {
+      const host = `192.0.2.${last}`;
+      ssh.windows(host);
+      ssh.powershell(host, answering ? windowsWithExpiringPassword() : "echo 'ssh timed out' >&2; exit 255\n");
+    }
+  };
+  applySshState(true);
+  const proxmox = new FakeProxmox();
+  proxmox.addVmTemplate(9104);
+  const parsed = parseQemuPart({
+    id: "proxmox-qemu",
+    fields: {
+      url: "https://pve.example.com:8006/api2/json",
+      "token-id": FAKE_TOKEN.tokenId,
+      "token-secret": FAKE_TOKEN.tokenSecret,
+      "windows-templates": "9104",
+      bridge: "vmbr1",
+      subnet: "192.0.2.0/24",
+      gateway: "192.0.2.1",
+      addresses: "192.0.2.150-192.0.2.159",
+      "vmid-first": 9700,
+      "vmid-last": 9709,
+      "ssh-private-key": KEY,
+    } as never,
+    hosts: [],
+  });
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const options: QemuBackendOptions = {
+    fetch: proxmox.fetch,
+    now: () => proxmox.now(),
+    sleep: async (ms) => {
+      if (ms >= 1_000) proxmox.passOnNodeClockAndUptime(Math.ceil(ms / 1000));
+    },
+    sshBinary: FAKE_SSH_BINARY,
+    portCheck: async () => guestAnswers,
+    readyTimeoutMs: 0,
+  };
+  const backend = new ProxmoxQemuBackend(parsed.config, testContext(backendStorage, "test", { id: "proxmox-qemu" }), options);
+  const backends = new Map<string, Backend>([["proxmox-qemu", backend]]);
+  let boxes!: Boxes;
+  const reach = new ReachCheck({
+    find: (boxId) => boxes.find(boxId),
+    checkable: (box) => !!box.guest && (isUnansweredStart(box) || (box.state === "ready" && box.capabilities.command !== null)),
+    attempt: (box, signal) =>
+      clock.track(
+        (async () => {
+          if (isUnansweredStart(box)) return boxes.probeUnanswered(box, signal);
+          const { command } = await boxes.transports(box);
+          if (!command) return null;
+          return (await command.probe(signal)) ? null : "It did not answer a command.";
+        })(),
+      ),
+    recovered: (box, signal) =>
+      clock.track(
+        (async () => {
+          if (isUnansweredStart(box)) await boxes.settleAnswering(box.id, signal);
+        })(),
+      ),
+    changed: () => {},
+    log: () => {},
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  const general = { perThreadLimit: null, enrol: false, sizes: {}, spares: {} } as GeneralConfig;
+  boxes = new Boxes({
+    kv,
+    events: log,
+    reach,
+    backends: {
+      active: () => [backend],
+      get: (id) => backends.get(id) ?? null,
+      inSettings: (id) => backends.has(id),
+      kinds: () => backend.kinds().map((kind) => ({ backend, kind })),
+    },
+    general: async () => general,
+    notify: () => {},
+    thread: async () => ({ state: "live", said: "active" }),
+    enrol: async () => {},
+    unenrol: async () => {},
+    logError: () => {},
+    now: clock.now,
+  });
+  return {
+    backend,
+    proxmox,
+    boxes,
+    reach,
+    log,
+    clock,
+    setGuestAnswers: applySshState,
+    async dispose() {
+      reach.dispose();
+      await backend.dispose();
+      handle?.close();
+    },
+  };
+}
+
+test("on Proxmox QEMU, stopping an unanswered box after a failed start turns the guest off instead of hibernating so the next start cold boots to ready", async (t) => {
+  const h = qemuHarness();
+  t.after(() => h.dispose());
+
+  const acquired = await h.boxes.acquire({ threadId: THREAD, projectId: null, kind: "windows-desktop", who: BY_PERSON });
+  const ready = (await h.boxes.settled(acquired))!;
+  assert.equal(ready.state, "ready");
+  const vmid = Number(ready.guest!.ref);
+
+  await h.boxes.stop(THREAD, ready.id, undefined, BY_PERSON);
+  assert.equal(h.proxmox.guests.get(vmid)!.config.lock, "suspended");
+  assert.ok(h.proxmox.guests.get(vmid)!.config.vmstate);
+
+  h.setGuestAnswers(false);
+  await assert.rejects(h.boxes.start(THREAD, ready.id, undefined, BY_PERSON));
+
+  const unanswered = (await h.boxes.find(ready.id))!;
+  assert.equal(unanswered.state, "starting");
+  assert.equal(isUnansweredStart(unanswered), true);
+  assert.equal(h.boxes.stopTurnsOff(unanswered), true);
+  assert.match(
+    boxDetail(unanswered, undefined, h.reach.reach(unanswered), h.boxes.stopTurnsOff(unanswered)),
+    /Stopping it turns it off without keeping what is in its memory, and its next start boots it\./,
+  );
+  await assert.rejects(
+    h.boxes.run(THREAD, unanswered.id, "echo hi"),
+    /Stopping it turns it off without keeping what is in its memory, and its next start boots it\./,
+  );
+
+  h.proxmox.calls.length = 0;
+  const stopped = await h.boxes.stop(THREAD, unanswered.id, undefined, BY_PERSON);
+  assert.equal(stopped.state, "stopped");
+  assert.equal(stopped.stopForkSafety ?? null, null);
+  assert.equal(
+    h.proxmox.calls.filter((call) => call.method === "POST" && call.path === `/nodes/pve/qemu/${vmid}/status/stop`).length,
+    1,
+  );
+  assert.equal(
+    h.proxmox.calls.filter((call) => call.method === "POST" && call.path === `/nodes/pve/qemu/${vmid}/status/suspend`).length,
+    0,
+  );
+  const vm = h.proxmox.guests.get(vmid)!;
+  assert.equal(vm.status, "stopped");
+  assert.equal(vm.config.lock, undefined);
+  assert.equal(vm.config.vmstate, undefined);
+  const stoppedEvent = h.log.latest(unanswered.id, ["stopped"]);
+  assert.match(stoppedEvent?.words ?? "", /Turned it off without keeping what was in its memory/);
+
+  h.setGuestAnswers(true);
+  const started = await h.boxes.start(THREAD, unanswered.id, undefined, BY_PERSON);
+  assert.equal(started.state, "ready");
+  assert.ok(started.timings["start.boot"] !== undefined);
+  assert.equal(started.timings["start.resume"], undefined);
+  assert.equal(h.reach.reach(started).is, "answers");
+});
+
+test("on Proxmox QEMU, a ready silent box still hibernates on stop, then turns off on stop once its next start fails", async (t) => {
+  const h = qemuHarness();
+  t.after(() => h.dispose());
+
+  const acquired = await h.boxes.acquire({ threadId: THREAD, projectId: null, kind: "windows-desktop", who: BY_PERSON });
+  const ready = (await h.boxes.settled(acquired))!;
+  assert.equal(ready.state, "ready");
+  const vmid = Number(ready.guest!.ref);
+
+  h.setGuestAnswers(false);
+  h.reach.failed(ready, "SSH did not answer.");
+  await h.clock.advance(REACH_DELAYS_MS[1]);
+  const confirmed = h.reach.reach(ready);
+  assert.equal(confirmed.is, "not-answering");
+  assert.equal(confirmed.is === "not-answering" && confirmed.confirmed, true);
+  assert.equal(h.boxes.stopTurnsOff(ready), false);
+
+  h.proxmox.calls.length = 0;
+  const hibernated = await h.boxes.stop(THREAD, ready.id, undefined, BY_PERSON);
+  assert.equal(hibernated.state, "stopped");
+  assert.equal(
+    h.proxmox.calls.filter((call) => call.method === "POST" && call.path === `/nodes/pve/qemu/${vmid}/status/suspend`).length,
+    1,
+  );
+  assert.equal(
+    h.proxmox.calls.filter((call) => call.method === "POST" && call.path === `/nodes/pve/qemu/${vmid}/status/stop`).length,
+    0,
+  );
+  assert.equal(h.proxmox.guests.get(vmid)!.config.lock, "suspended");
+  assert.ok(h.proxmox.guests.get(vmid)!.config.vmstate);
+
+  await assert.rejects(h.boxes.start(THREAD, ready.id, undefined, BY_PERSON));
+  const unanswered = (await h.boxes.find(ready.id))!;
+  assert.equal(isUnansweredStart(unanswered), true);
+  assert.equal(h.boxes.stopTurnsOff(unanswered), true);
+
+  h.proxmox.calls.length = 0;
+  const poweredOff = await h.boxes.stop(THREAD, unanswered.id, undefined, BY_PERSON);
+  assert.equal(poweredOff.state, "stopped");
+  assert.equal(
+    h.proxmox.calls.filter((call) => call.method === "POST" && call.path === `/nodes/pve/qemu/${vmid}/status/stop`).length,
+    1,
+  );
+  assert.equal(
+    h.proxmox.calls.filter((call) => call.method === "POST" && call.path === `/nodes/pve/qemu/${vmid}/status/suspend`).length,
+    0,
+  );
+  assert.equal(h.proxmox.guests.get(vmid)!.config.lock, undefined);
+  assert.equal(h.proxmox.guests.get(vmid)!.config.vmstate, undefined);
 });

@@ -413,7 +413,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               if (options.json) return json(app.view(box));
               const snapshots = snapshotStatusLine(box, app.snapshots.offerFor(app.backends.get(box.backend), box.kind), app.snapshots.seen({ is: "command" }, { box: { id: box.id, threadId: box.threadId, name: box.name }, runsOn: false }), app.snapshots.settings.perBox);
               const userspace = userspaceFixLine(box);
-              return out(`${boxDetail(box, app.control(box), app.reachOf(box))}${userspace ? `\n${userspace}` : ""}${snapshots ? `\n${snapshots}` : ""}`);
+              return out(`${boxDetail(box, app.control(box), app.reachOf(box), boxes.stopTurnsOff(box))}${userspace ? `\n${userspace}` : ""}${snapshots ? `\n${snapshots}` : ""}`);
             }),
         }),
         run: cliCommand({
@@ -651,8 +651,10 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
               const owner = options.machine ? OPERATOR : threadOf(options.thread, ctx);
               const found = await boxes.get(owner, positionals.box);
               const idle = options.force ? await app.threadsOn(found) : await app.checkInUse(found, "Stopping");
+              const turnedOff = boxes.stopTurnsOff(found);
               const box = await boxes.stop(owner, found.id, ctx.signal, BY_COMMAND);
-              return out(`Box ${box.name} is stopped.${idleWords(idle, true)}`);
+              const how = turnedOff ? " It was turned off without keeping what was in its memory; its disk stays and its next start boots it." : "";
+              return out(`Box ${box.name} is stopped.${how}${idleWords(idle, true)}`);
             }),
         }),
         start: cliCommand({
@@ -663,7 +665,7 @@ export function registerCli(bb: BbPluginApi, app: BbBox): void {
             guard("Starting the box", async () => {
               const owner = options.machine ? OPERATOR : threadOf(options.thread, ctx);
               const box = await boxes.enrolled(await boxes.start(owner, positionals.box, ctx.signal, BY_COMMAND), ctx.signal);
-              return options.json ? json(app.view(box)) : out(boxDetail(box, app.control(box), app.reachOf(box)));
+              return options.json ? json(app.view(box)) : out(boxDetail(box, app.control(box), app.reachOf(box), boxes.stopTurnsOff(box)));
             }),
         }),
         enrol: cliCommand({

@@ -849,6 +849,10 @@ export interface MappedPresetSize {
   readonly size: MachineSize;
 }
 
+export interface PowerOffOptions {
+  readonly discardSession?: boolean;
+}
+
 export interface Backend {
   /** Unique among active backends, stable across restarts. Stored with each box. */
   readonly id: string;
@@ -1110,7 +1114,7 @@ export interface Backend {
   snapshotsOn?(guest: Guest, signal?: AbortSignal): Promise<readonly HeldSnapshot[]>;
   providerTask?(task: TaskRef, signal?: AbortSignal): Promise<TaskOutcome>;
   findTasks?(guest: Guest, operation: TaskKind, since: number, signal?: AbortSignal): Promise<readonly TaskRef[]>;
-  powerOff?(guest: Guest, signal?: AbortSignal): Promise<void>;
+  powerOff?(guest: Guest, signal?: AbortSignal, options?: PowerOffOptions): Promise<void>;
   rollbackSnapshot?(guest: Guest, ref: SnapshotRef, hooks: SnapshotHooks, signal?: AbortSignal): Promise<void>;
   outsideRollbacks?(since: number, signal?: AbortSignal): Promise<readonly OutsideRollback[]>;
   guestIdentity?(guest: Guest, signal?: AbortSignal): Promise<GuestIdentity>;

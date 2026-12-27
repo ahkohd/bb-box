@@ -13887,6 +13887,7 @@ test("an unanswered box after a failed start shows Not answering in the panel, B
     state: "starting",
     terminal: false,
     canStopStart: true,
+    stopTurnsOff: true,
     enrol: { state: "enrolled", hostId: "host-quiet", error: null },
     reach: {
       is: "not-answering",
@@ -13948,5 +13949,6 @@ test("an unanswered box after a failed start shows Not answering in the panel, B
   expect(pageView.getByRole("button", { name: "Stop" })).toBeTruthy();
   expect(pageView.getByRole("button", { name: "Start again" })).toBeTruthy();
   expect(pageView.getByRole("region", { name: "quiet-cedar does not answer" })).toBeTruthy();
+  expect(pageView.getByText(/Stopping it turns it off without keeping what is in its memory, and its next start boots it\./)).toBeTruthy();
   expect(pageView.getByText(/Desktop, Terminal and Files are off: quiet-cedar does not answer/)).toBeTruthy();
 });

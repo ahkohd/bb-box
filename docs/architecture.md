@@ -349,8 +349,12 @@ record, logs no `started`, and is checked by `ReachCheck` (and resumed after
 a bb-box restart) until it answers, stops, goes, or is released. Power
 alone never turns a starting box to ready. While unanswered, stop, start and
 release work through the backend, and commands, file copies, snapshots and
-resizes are refused. Nothing stops, restarts or releases a silent box by
-itself.
+resizes are refused. On backends whose ordinary stop keeps a box's session,
+stopping an unanswered box turns the guest off via `powerOff` instead of
+saving its memory (keeping its disk and clearing any saved state or fork
+safety mark), so its next start boots fresh; a ready box that stops
+answering keeps the ordinary stop. Nothing stops, restarts or releases a
+silent box by itself.
 
 A ready or stopped box can change hands, to another thread or to your
 machines ([111](decisions/111-a-box-can-change-hands-between-threads-and-your-machines.md)).

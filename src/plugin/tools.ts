@@ -152,8 +152,11 @@ function reachSeenByAgent(reach: ReachView | null | undefined): ReachView | null
 
 function unansweredHints(box: BoxRecord, app: BbBox): string[] {
   const backend = app.backends.get(box.backend);
+  const stopHint = app.boxes.stopTurnsOff(box)
+    ? `box_start with box "${box.name}" checks whether it answers, and box_stop with box "${box.name}" turns it off without keeping what is in its memory so its next start boots it.`
+    : `box_start with box "${box.name}" checks whether it answers, and box_stop with box "${box.name}" stops it.`;
   return [
-    ...(app.boxes.canStopStart(box) ? [`box_start with box "${box.name}" checks whether it answers, and box_stop with box "${box.name}" stops it.`] : []),
+    ...(app.boxes.canStopStart(box) ? [stopHint] : []),
     ...releaseOr(box, `box_release deletes it and its disk.`, backend),
   ];
 }
@@ -794,7 +797,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         }
         if (isUnansweredStart(settled)) {
           return {
-            content: [{ type: "text", text: `${boxDetail(seenByAgent(settled), app.control(settled), reachSeenByAgent(app.reachOf(settled)))}${next(...unansweredHints(settled, app))}` }],
+            content: [{ type: "text", text: `${boxDetail(seenByAgent(settled), app.control(settled), reachSeenByAgent(app.reachOf(settled)), app.boxes.stopTurnsOff(settled))}${next(...unansweredHints(settled, app))}` }],
             isError: true,
           };
         }
@@ -880,7 +883,7 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
           ? eventForAgent(event, box.agentError)
           : eventForAgent({ ...event, words: null, agentWords: null }));
         const recent = read && events.length ? `\n${historyText(box, events, RECENT_EVENTS, read.total)}` : "";
-        return `${boxDetail(seenByAgent(box), app.control(box), reachSeenByAgent(app.reachOf(box)))}${unavailable ? `\n${unavailable}` : ""}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
+        return `${boxDetail(seenByAgent(box), app.control(box), reachSeenByAgent(app.reachOf(box)), app.boxes.stopTurnsOff(box))}${unavailable ? `\n${unavailable}` : ""}${snapshotLine ? `\n${snapshotLine}` : ""}${deviceText(app, box)}${grants ? grantsText(grants) : ""}${recent}${next(...(hints[box.state] ?? []))}`;
       } catch (error) {
         return failure(error, "Checking the box");
       }
@@ -1300,8 +1303,10 @@ export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: 
         const { box: found, runsOn } = await app.resolve(id, ref, signal);
         if (runsOn) throw runsOnRefusal(found, "stop");
         const idle = await app.checkInUse(found, "Stopping");
+        const turnedOff = boxes.stopTurnsOff(found);
         const box = await boxes.stop(id, found.id, signal, byAgent(id));
-        return `Box ${box.name} is stopped.${idleWords(idle, true)}${next(`box_start with box "${box.name}" starts it.`, ...whenDone(box, app.backends.get(box.backend)))}`;
+        const how = turnedOff ? " It was turned off without keeping what was in its memory; its disk stays and its next start boots it." : "";
+        return `Box ${box.name} is stopped.${how}${idleWords(idle, true)}${next(`box_start with box "${box.name}" starts it.`, ...whenDone(box, app.backends.get(box.backend)))}`;
       } catch (error) {
         return failure(error, "Stopping the box");
       }
