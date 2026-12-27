@@ -8,7 +8,7 @@ Documentation: [bbbox.dev](https://bbbox.dev).
 
 ## Why BB Box
 
-- **Each thread gets its own computers.** Boxes have the thread's Git access, its variables and BB itself.
+- **Each thread gets its own computers.** Boxes have the thread's Git access, the variables named for its project and BB itself.
 - **Any provider.** Docker, Proxmox, microsandbox, Macs with Tart, machines over SSH, or Hetzner Cloud, Namespace and boat.dev.
 - **Ready in seconds.** A box is usually ready in seconds, and a warm box at once.
 - **Shared desktops.** You and the agent use the same screen. The agent waits while you have control.

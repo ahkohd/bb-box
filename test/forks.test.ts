@@ -942,3 +942,15 @@ test("a command's or the panel's fork of a box whose thread moved out of the pro
   }
   assert.deepEqual(state.store.operations({ box: box!.id, kind: "fork" }), [], "nothing recorded");
 });
+
+test("a fork while BB cannot say which project its thread is in is refused and records nothing", async () => {
+  const forks = forkWorld({ projectsFromBb: true });
+  const { state } = forks;
+  state.threadProjects.set(THREAD, "proj_work");
+  const box = await readyBox(state);
+  await state.snapshots.take(COMMAND, box, standing(box), { name: "set up" });
+  const before = (await state.boxes.list(THREAD)).length;
+  state.threadProjects.set(THREAD, new Error("BB did not answer"));
+  assert.match((await rejection(state.snapshots.fork(COMMAND, box, standing(box), "set up"))).message, new RegExp(`BB could not say which project thread ${THREAD} is in, so nothing was forked\\.`));
+  assert.equal((await state.boxes.list(THREAD)).length, before);
+});

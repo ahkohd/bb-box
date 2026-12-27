@@ -24,6 +24,7 @@ import { useWakeAt } from "./row-status.tsx";
 import { Activity } from "./activity.tsx";
 import { GpuCard, GpuNotices } from "./gpu-card.tsx";
 import { PageNotice } from "./page-notice.tsx";
+import { SettingsLink } from "./settings-link.tsx";
 import { gpuFactLines } from "../plugin/gpu-page.ts";
 import { SnapshotNotices, SnapshotsCard, TakeSnapshotDialog, useSnapshotTitles } from "./snapshots-card.tsx";
 import { whenInSentence } from "./snapshot-words.ts";
@@ -604,7 +605,7 @@ function controlFact(box: BoxView): string | null {
   return controlWord(box, myViewers())?.text ?? null;
 }
 
-function Facts({ box, mates, now }: { box: BoxView; mates: BoxPageState["gpuMates"]; now: number }) {
+function Facts({ box, mates, unpassed, now }: { box: BoxView; mates: BoxPageState["gpuMates"]; unpassed?: readonly string[]; now: number }) {
   const gone = notInSettings(box);
   const enrol = enrolFact(box, now);
   const host = hostWords(box);
@@ -653,6 +654,18 @@ function Facts({ box, mates, now }: { box: BoxView; mates: BoxPageState["gpuMate
         ) : (
           <Fact label="Resize">{resizeWords(box)}</Fact>
         )}
+        {unpassed?.length ? (
+          <Fact
+            label="Variables not passed"
+            second={
+              <SettingsLink view={{ page: "option", id: "variables" }} className="underline underline-offset-2 hover:text-foreground">
+                Variables settings
+              </SettingsLink>
+            }
+          >
+            <span className="[overflow-wrap:anywhere] font-mono text-xs">{unpassed.join(", ")}</span>
+          </Fact>
+        ) : null}
       </dl>
     </section>
   );
@@ -864,7 +877,7 @@ export function BoxPage({ route }: { route: BoxPageRoute }) {
         />
       )}
       {snapshotsShown ? <SnapshotsCard box={box} view={snapshots} now={now} titles={snapshotTitles} onChanged={refreshAll} /> : null}
-      {starting ? null : <Facts box={box} mates={page.gpuMates} now={now} />}
+      {starting ? null : <Facts box={box} mates={page.gpuMates} unpassed={page.unpassedVariables} now={now} />}
       {starting ? null : failed ? (
         <HowItStarted box={box} now={now} titles={titles} />
       ) : (
