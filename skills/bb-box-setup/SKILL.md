@@ -136,7 +136,7 @@ counts as BB Box's. A standard image renamed with `docker tag` stays BB Box's. S
 | `bb box backend host add\|set\|remove <id> <host>` | The hosts of a backend that has them, such as Tart's Macs |
 | `bb box kind set <kind>` | A kind's switch, sizes, default size, largest size and spares, or makes it the default kind |
 | `bb box option set <name>=<value>`, `bb box option unset <name>` | The general and Monitor options. `bb box option list` and `bb box option get <name>` show them |
-| `bb box variables list`, `bb box variables set <project>` | Which of BB's variables pass to commands, for every box and per project |
+| `bb box variables list`, `bb box variables set` | Which of BB's variables pass to commands, for every box and per project |
 
 They take these options:
 
