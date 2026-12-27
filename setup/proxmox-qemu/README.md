@@ -404,6 +404,36 @@ What else on the host needs attention after the template updates:
 
   After it comes back, confirm with `grep -w no-kvmapf /proc/cmdline`.
 
+#### Turning KVM asynchronous page faults back on
+
+- **In one Linux VM box:** remove the GRUB drop-in, regenerate the GRUB config
+  and restart the box:
+
+  ```sh
+  sudo rm -f /etc/default/grub.d/60-bb-box.cfg
+  sudo update-grub
+  sudo reboot
+  ```
+
+  After it comes back, check that `grep -w no-kvmapf /proc/cmdline` returns
+  nothing and `grep -w HYP /proc/interrupts` shows the `HYP:` hypervisor
+  callback interrupt row (with `sudo modprobe msr`, reading `0x4b564d02` also
+  shows bit 0 set).
+
+- **For templates:** `build-linux.sh` fails any build whose clone lacks
+  `no-kvmapf` in `/proc/cmdline`, and `bb box images refresh` /
+  `bb box images build` runs `linux/customize-vm.sh` again, which writes
+  `/etc/default/grub.d/60-bb-box.cfg` again. To turn the option off for
+  templates:
+  1. Remove the `60-bb-box.cfg` drop-in block from `linux/customize-vm.sh` (or,
+     to clear it during an in-place refresh of existing templates, replace that
+     block with `rm -f /etc/default/grub.d/60-bb-box.cfg && update-grub`).
+  2. Remove the `no-kvmapf` check on `clone_cmdline` from `build-linux.sh`.
+  3. Update the matching test in `test/proxmox-qemu.test.ts`.
+  4. Rebuild each template with `./build.sh <kind> <vmid> --replace`, or
+     refresh it with `bb box images build proxmox-qemu/<vmid>` after step 1
+     removes the drop-in.
+
 ## Remove
 
 1. In BB, release the backend's boxes, turn the backend off and remove it on

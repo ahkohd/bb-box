@@ -89,8 +89,9 @@ Built and replaced template `9106` with the updated `setup/proxmox-qemu/linux/cu
   - `/proc/interrupts` had no `HYP:` row.
   - Running `update-grub`, running `/etc/kernel/postinst.d/zz-update-grub 6.8.0-155-generic /boot/vmlinuz-6.8.0-155-generic`, and running `customize-vm.sh` a second time (simulating decision 057's refresh) all succeeded and left exactly one `no-kvmapf` on every normal and recovery entry in `/boot/grub/grub.cfg`, surviving reboot.
   - Under a 600 MiB host cgroup `memory.high` squeeze, touching 1500 MiB and running 200 forks completed cleanly (`verify_ok`, 1814 MiB host swap, 58,659 cgroup `pgmajfault`, `HYP = 0`, host `pf_guest = 0`).
+- Verified the one-box steps to turn KVM async page faults back on in a fresh clone (`9240`) of the new template: before removal, `/proc/cmdline` held `no-kvmapf`, `/proc/interrupts` had no `HYP:` row, and `MSR_KVM_ASYNC_PF_EN` / `MSR_KVM_ASYNC_PF_INT` read `0x0` on every virtual CPU. Running `sudo rm -f /etc/default/grub.d/60-bb-box.cfg`, `sudo update-grub` and `sudo reboot` removed `no-kvmapf` from `/proc/cmdline` (`grep -w no-kvmapf /proc/cmdline` exited 1), restored `HYP: 1 1 Hypervisor callback interrupts` in `/proc/interrupts`, and restored `MSR_KVM_ASYNC_PF_EN` (`0x000000017bc370cd` / `0x000000017bd370cd`, bit 0 set) and `MSR_KVM_ASYNC_PF_INT` (`0xf3`).
 
-## Restart after a panic (baseline facts for owner decision)
+## Restart after a panic
 
 Observed in Linux VM guests (`6.8.0-155-generic` and `6.8.0-163-generic`), tested with real `sysrq c` panics on clones of the new template in the nested Proxmox VE 9 lab (both with the template default `kernel.panic = 0` and with `panic=10`), and checked against `setup/proxmox-qemu/linux/boot.sh`, `setup/proxmox-lxc/template/guest/customize-base.sh`, `src/core/reach.ts`, `src/plugin/setup.ts` and `src/plugin/enrol.ts`. Each claim below is marked **(run)** if verified in a live guest or **(read)** if verified only by reading code.
 
