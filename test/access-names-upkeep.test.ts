@@ -1,9 +1,9 @@
 import "./check-test-machine.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { PluginAgentToolResult } from "@get-bb/plugin-sdk";
 import { createFakePluginHost, makeHostResponse, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
@@ -1214,6 +1214,16 @@ test("a claim for a project with more names than every box gets waits for GH_TOK
   assert.equal(await runInBox(claimed.name, FOUR_NAMES), "tok|val-a|no|no");
 });
 
+function toolsThatCannotChangeTheEnvFile(t: TestContext): string {
+  const bin = mkdtempSync(join(tmpdir(), "bb-box-failing-tools-"));
+  t.after(() => rmSync(bin, { recursive: true, force: true }));
+  for (const tool of ["mv", "rm"]) {
+    const script = `#!/bin/sh\nfor argument; do case "$argument" in */.config/bb-box/env*) exit 1 ;; esac; done\nexec /bin/${tool} "$@"\n`;
+    writeFileSync(join(bin, tool), script, { mode: 0o755 });
+  }
+  return bin;
+}
+
 const isEnvFileRewrite = (script: string) => /= [0-9a-f]{64} \]$/.test(script);
 
 async function enrolledBoxBeside(daemonParent: string, variables?: VariablesConfig) {
@@ -1319,7 +1329,7 @@ test("after a save's env file write fails, going back to the earlier choice writ
   await waitUntil("the file is written again", async () => existsSync(path) && readFileSync(path, "utf8") === withEvery);
 });
 
-test("a command after a transfer to a box whose env folder is read-only does not source the old file", async (t) => {
+test("a command after a transfer to a box that cannot replace or remove its env file does not source the old file", async (t) => {
   const daemon = await fakeDaemon([{ BUILD_MODE: "from-a" }]);
   t.after(daemon.stop);
   const { harness, app, state, acquire, envFilePath, runInBox } = await enrolledBoxBeside(daemon.parent, { projects: { [OTHER_PROJECT]: { pass: "none" } } });
@@ -1329,9 +1339,13 @@ test("a command after a transfer to a box whose env folder is read-only does not
   const box = await acquire();
   await app.boxes.sweep();
   assert.equal(await runInBox(box.name, 'printf %s "${BUILD_MODE:-no}"'), "from-a");
-  const folder = dirname(envFilePath(box.guest!.ref));
-  chmodSync(folder, 0o555);
-  t.after(() => chmodSync(folder, 0o755));
+  const failingTools = toolsThatCannotChangeTheEnvFile(t);
+  const transportsOf = state.backend!.transports.bind(state.backend!);
+  state.backend!.transports = async (guest, kind) => {
+    const transports = await transportsOf(guest, kind);
+    const command = transports.command!;
+    return { ...transports, command: { ...command, run: (script, options) => command.run(`PATH='${failingTools}':"$PATH"; ${script}`, options) } };
+  };
 
   await assert.rejects(app.boxes.transfer(THREAD, box.name, OTHER_THREAD), /is transferred, but its env file is not written/);
   assert.match(readFileSync(envFilePath(box.guest!.ref), "utf8"), /BUILD_MODE/, "the old file could be neither replaced nor removed");
@@ -1397,16 +1411,14 @@ test("a command does not source an env file it could not replace or remove, with
   const folder = join(home, ".config", "bb-box");
   mkdirSync(folder, { recursive: true });
   writeFileSync(join(folder, "env"), "export BUILD_MODE=old\n");
-  chmodSync(folder, 0o555);
-  t.after(() => {
-    chmodSync(folder, 0o755);
-    rmSync(home, { recursive: true, force: true });
-  });
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const path = `${toolsThatCannotChangeTheEnvFile(t)}:${process.env.PATH ?? "/usr/bin:/bin"}`;
   for (const job of [undefined, { id: "0123456789ab", forget: [], prune: false }]) {
     for (const timeoutMs of [undefined, 30_000]) {
       const script = command("linux", 'printf %s "${BUILD_MODE:-no}"', { env: "export BUILD_MODE=new\n", ...(job ? { job } : {}), ...(timeoutMs ? { timeoutMs } : {}) });
-      const run = spawnSync("sh", ["-c", script], { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home } });
+      const run = spawnSync("sh", ["-c", script], { encoding: "utf8", env: { PATH: path, HOME: home } });
       assert.equal(run.stdout, "no", run.stderr);
+      assert.equal(readFileSync(join(folder, "env"), "utf8"), "export BUILD_MODE=old\n", "the old file could be neither replaced nor removed");
     }
   }
 });
