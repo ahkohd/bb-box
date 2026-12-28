@@ -1329,7 +1329,8 @@ test("a Windows job stays under the command limit with 20 variable names, 50 fin
   assert.match(jobWithStdin, /bb-box: the command did not run: /);
   assert.match(jobWithStdin, /Move-Item -Force -LiteralPath \$bbIn -Destination \(Join-Path \$bbJob 'in'\);/);
   assert.ok(jobWithStdin.indexOf("$bbIn=Join-Path") < jobWithStdin.indexOf("New-Item -ItemType Directory -Force -Path $bbJob|"));
-  assert.match(jobWithStdin, /\^bb-box-\[0-9a-f\]\{16\}\\\.ps1\$/);
+  assert.match(jobWithStdin, /\^bb-box-\[0-9a-f\]\{16\}\\\.ps1\(\?:\\\.gone\)\?\$/);
+  assert.match(jobWithStdin, /Get-ChildItem -File -LiteralPath \$bbJobs -Filter '\*\.in' -ErrorAction Ignore\|Where-Object\{\$_\.Name -cmatch '\^\[0-9a-f\]\{12\}\\\.in\$' -and \$_\.LastWriteTimeUtc -lt \[DateTime\]::UtcNow\.AddMinutes\(-10\)\}\|ForEach-Object\{Remove-Item -LiteralPath \$_\.FullName -Force -ErrorAction Ignore\};/);
   assert.match(jobWithStdin, /AddMinutes\(-10\)/);
   assert.ok(!desktopScript("Write-Output ok", 5_000, undefined, 0).includes("OpenStandardInput"));
   assert.match(desktopScript("Write-Output ok", 5_000, undefined, 0), /\[IO\.File\]::WriteAllBytes\("\$bbDir\\in", \[byte\[\]\]@\(\)\)/);
@@ -1379,6 +1380,42 @@ test("Windows jobs, desktop commands and runOwn mark non-empty stdin as exact wh
   assert.equal(calls[4]!.stdinExact, true);
   assert.match(calls[4]!.script, /\$rem=10;/);
   assert.equal(calls[5]!.stdinExact, true);
+});
+
+test("Windows job prune removes only full job-ID .in files older than 10 minutes by last write time", (t) => {
+  const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"], { encoding: "utf8" });
+  if (pwsh.error || pwsh.status !== 0) return t.skip("pwsh is not installed");
+
+  const jobsDir = tempDir("win-job-in-prune");
+  const oldExact = join(jobsDir, "0123456789ab.in");
+  const freshExact = join(jobsDir, "abcdef012345.in");
+  const shortName = join(jobsDir, "0123456789a.in");
+  const longName = join(jobsDir, "0123456789abc.in");
+  const upperName = join(jobsDir, "0123456789AB.in");
+  const otherName = join(jobsDir, "notes.in");
+  const exactDir = join(jobsDir, "fedcba987654.in");
+  for (const file of [oldExact, freshExact, shortName, longName, upperName, otherName]) writeFileSync(file, "data");
+  mkdirSync(exactDir);
+
+  const script = command("windows", "Write-Output ok", { job: { id: "111111111111", forget: [], prune: true }, stdinBytes: 0 });
+  const prunePart = /Get-ChildItem -File -LiteralPath \$bbJobs -Filter '\*\.in'[^;]+;/.exec(script)?.[0];
+  assert.ok(prunePart);
+  const backdate =
+    "$old=[DateTime]::UtcNow.AddMinutes(-15);" +
+    [oldExact, shortName, longName, upperName, otherName, exactDir]
+      .map((item) => `(Get-Item -LiteralPath '${item}').LastWriteTimeUtc=$old;`)
+      .join("");
+  const run = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", `${backdate}$bbJobs='${jobsDir}';${prunePart}`], {
+    encoding: "utf8",
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(existsSync(oldExact), false);
+  assert.equal(existsSync(freshExact), true);
+  assert.equal(existsSync(shortName), true);
+  assert.equal(existsSync(longName), true);
+  assert.equal(existsSync(upperName), true);
+  assert.equal(existsSync(otherName), true);
+  assert.equal(existsSync(exactDir), true);
 });
 
 test("a Windows command starts a watchdog that stops it in the box at its timeout", async () => {

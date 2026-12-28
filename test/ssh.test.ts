@@ -7,7 +7,7 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { boxFileSum, BOX_FILE_SUM_TIMEOUT_MS, writePart } from "../src/core/copy.ts";
-import { readFileScript, readFileSummedScript, scriptText, splitSummedRead, stageCommand, stagedCommand, stagedName, writeFileScript, writeFileSummedScript, writePartScript } from "../src/transports/powershell.ts";
+import { readFileScript, readFileSummedScript, removeStagedCommand, scriptText, splitSummedRead, stageCommand, stagedCommand, stagedName, writeFileScript, writeFileSummedScript, writePartScript } from "../src/transports/powershell.ts";
 import { CommandLine, EndMark, READ_STALL_MS, READ_TIMEOUT_MS, endMarked } from "../src/transports/process.ts";
 import { waitUntilAnswers } from "../src/transports/ready.ts";
 import { openRoute } from "../src/transports/route.ts";
@@ -1609,9 +1609,13 @@ test("Windows staging and file-write scripts read an exact byte count with a per
     assert.match(emptyScript, /\[IO\.File\]::WriteAllBytes/);
   }
   const stagedWithPrune = stageCommand("bb-box-0123456789abcdef.ps1", 1234, 30_000);
-  assert.match(stagedWithPrune, /\^bb-box-\[0-9a-f\]\{16\}\\\.ps1\$/);
+  assert.match(stagedWithPrune, /\^bb-box-\[0-9a-f\]\{16\}\\\.ps1\(\?:\\\.gone\)\?\$/);
   assert.match(stagedWithPrune, /-cmatch/);
   assert.match(stagedWithPrune, /AddMinutes\(-10\)/);
+  assert.match(stagedWithPrune, /\$m=\$p\+'\.gone';if\(Test-Path -LiteralPath \$m\)\{Remove-Item -LiteralPath \$p,\$m -Force -ErrorAction Ignore\}/);
+  const removeCmd = removeStagedCommand(["bb-box-0123456789abcdef.ps1", "bb-box-fedcba9876543210.ps1"]);
+  assert.match(removeCmd, /\[IO\.File\]::WriteAllBytes\(\$m,\[byte\[\]\]@\(\)\)/);
+  assert.match(removeCmd, /Remove-Item -LiteralPath \$p -Force -ErrorAction Stop;Remove-Item -LiteralPath \$m -Force -ErrorAction Ignore/);
   const partScript = writePartScript("stream.bin");
   assert.match(partScript, /\[Console\]::OpenStandardInput\(\)\.CopyTo\(\$f\)/);
   assert.doesNotMatch(partScript, /ReadAsync/);
@@ -1823,6 +1827,15 @@ test("a failed or timed-out Windows staging reports that the command did not run
       error.message === "The command did not run: the connection that sent it ended." &&
       !/staging exited with null/.test(error.message),
   );
+
+  writeFileSync(overridePath, "#!/bin/sh\nexit 255\n", { mode: 0o755 });
+  await assert.rejects(
+    ssh.run(target, `: ${"x".repeat(40_000)}`, { timeoutMs: 5_000 }, "windows"),
+    (error: unknown) =>
+      error instanceof SshError &&
+      error.message === "The command did not run: the connection that sent it ended." &&
+      !/staging exited with 255/.test(error.message),
+  );
   await ssh.dispose();
 });
 
@@ -1937,13 +1950,139 @@ test("failed, refused, timed-out, killed or cancelled staged commands remove the
   await assert.rejects(cancelled, /cancelled/);
   assert.deepEqual(stagedFiles(), []);
 
+  rmSync(overridePath);
+  mkdirSync(join(dir, "staged-override"), { recursive: true });
+  const stagedOverridePath = join(dir, "staged-override", host);
+
+  writeFileSync(stagedOverridePath, "#!/bin/sh\nsleep 10\n", { mode: 0o755 });
+  const stepTimedOut = await ssh.run(target, longScript, { timeoutMs: 250 }, "windows");
+  assert.equal(stepTimedOut.timedOut, true);
+  assert.deepEqual(stagedFiles(), []);
+
+  const streamTimedOut = await ssh.stream(target, longScript, { timeoutMs: 250, onOutput: () => {} }, "windows");
+  assert.equal(streamTimedOut.timedOut, true);
+  assert.deepEqual(stagedFiles(), []);
+
+  writeFileSync(stagedOverridePath, "#!/bin/sh\nkill -9 $$\n", { mode: 0o755 });
+  const stepKilled = await ssh.run(target, longScript, { timeoutMs: 5_000 }, "windows");
+  assert.equal(stepKilled.exitCode, null);
+  assert.deepEqual(stagedFiles(), []);
+
+  const streamKilled = await ssh.stream(target, longScript, { timeoutMs: 5_000, onOutput: () => {} }, "windows");
+  assert.equal(streamKilled.exitCode, null);
+  assert.deepEqual(stagedFiles(), []);
+
+  rmSync(stagedOverridePath);
   await ssh.dispose();
 });
 
-test("a staged command whose final flush or close fails deletes the partial file and exits non-zero before pruning", async () => {
+test("burst staged removals coalesce, retry on transient failure without retiring the shared connection, and tombstone marks clean whichever arrives first", async (t) => {
+  const { ssh, log, dir, windows } = fakeSsh({ share: true });
+  const host = "192.0.2.84";
+  windows(host);
+  const target = at(host);
+  await ssh.answers(target, undefined, "windows");
+  const initialControl = log().filter((entry) => !entry.control).at(-1)!.args.find((arg) => arg.startsWith("ControlPath="));
+  assert.ok(initialControl);
+  const tmpDir = join(dir, "home", host, "tmp");
+  const stagedFiles = () => (existsSync(tmpDir) ? readdirSync(tmpDir).filter((name) => /^bb-box-[0-9a-f]{16}\.ps1$/.test(name)) : []);
+  const longScript = `: ${"x".repeat(40_000)}\necho ran`;
+
+  mkdirSync(join(dir, "remove-override"), { recursive: true });
+  const failOnceFlag = join(dir, "remove-fail-once");
+  writeFileSync(failOnceFlag, "");
+  writeFileSync(
+    join(dir, "remove-override", host),
+    `#!/bin/sh\nif [ -f '${failOnceFlag}' ]; then rm -f '${failOnceFlag}'; exit 255; fi\nexit 0\n`,
+    { mode: 0o755 },
+  );
+  mkdirSync(join(dir, "staged-override"), { recursive: true });
+  writeFileSync(join(dir, "staged-override", host), "#!/bin/sh\nkill -9 $$\n", { mode: 0o755 });
+
+  const beforeBurst = log().filter((entry) => !entry.control).length;
+  await Promise.all(Array.from({ length: 4 }, () => ssh.run(target, longScript, { timeoutMs: 5_000 }, "windows")));
+  assert.deepEqual(stagedFiles(), []);
+  const burstRemovals = log()
+    .filter((entry) => !entry.control)
+    .slice(beforeBurst)
+    .filter((entry) => entry.command.includes("foreach($n in @("));
+  assert.ok(burstRemovals.length >= 2, "retried after transient exit 255");
+  assert.ok(burstRemovals.length <= 4, `expected coalesced removals, saw ${burstRemovals.length}`);
+
+  rmSync(join(dir, "staged-override", host));
+  const afterRetry = await ssh.run(target, "echo still-shared", { timeoutMs: 5_000 }, "windows");
+  assert.equal(afterRetry.exitCode, 0);
+  const afterControl = log().filter((entry) => !entry.control).at(-1)!.args.find((arg) => arg.startsWith("ControlPath="));
+  assert.equal(afterControl, initialControl);
+  await ssh.dispose();
+
   const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"], { encoding: "utf8" });
+  if (pwsh.error || pwsh.status !== 0) return t.skip("pwsh is not installed");
+
+  const temp = tempDir("stage-tombstone");
+  const removeFirstName = stagedName();
+  const keepName = stagedName();
+  const payload = Buffer.from("Write-Output 'secret-body'\n", "utf8");
+  const r1 = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", removeStagedCommand(removeFirstName)], {
+    env: { ...process.env, TMPDIR: temp },
+    encoding: "utf8",
+  });
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.equal(existsSync(join(temp, `${removeFirstName}.gone`)), true);
+
+  const s1 = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", stageCommand(removeFirstName, payload.length)], {
+    env: { ...process.env, TMPDIR: temp },
+    input: payload,
+    encoding: "utf8",
+  });
+  assert.equal(s1.status, 0, s1.stderr);
+  assert.equal(existsSync(join(temp, removeFirstName)), false);
+  assert.equal(existsSync(join(temp, `${removeFirstName}.gone`)), false);
+
+  const sKeep = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", stageCommand(keepName, payload.length)], {
+    env: { ...process.env, TMPDIR: temp },
+    input: payload,
+    encoding: "utf8",
+  });
+  assert.equal(sKeep.status, 0, sKeep.stderr);
+  assert.equal(existsSync(join(temp, keepName)), true);
+
+  const oldMark = join(temp, "bb-box-0123456789abcdef.ps1.gone");
+  const freshMark = join(temp, "bb-box-fedcba9876543210.ps1.gone");
+  const nonMatch = join(temp, "bb-box-0123456789abcdef.ps1.bak");
+  writeFileSync(oldMark, "");
+  writeFileSync(freshMark, "");
+  writeFileSync(nonMatch, "");
+  const backdate = spawnSync(
+    "pwsh",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `$old=[DateTime]::UtcNow.AddMinutes(-15);(Get-Item -LiteralPath '${oldMark}').LastWriteTimeUtc=$old;(Get-Item -LiteralPath '${nonMatch}').LastWriteTimeUtc=$old`,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(backdate.status, 0, backdate.stderr);
+
+  const pruneTrigger = stagedName();
+  const sPrune = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", stageCommand(pruneTrigger, payload.length)], {
+    env: { ...process.env, TMPDIR: temp },
+    input: payload,
+    encoding: "utf8",
+  });
+  assert.equal(sPrune.status, 0, sPrune.stderr);
+  assert.equal(existsSync(oldMark), false);
+  assert.equal(existsSync(freshMark), true);
+  assert.equal(existsSync(nonMatch), true);
+  assert.equal(existsSync(join(temp, keepName)), true);
+});
+
+test("a staged command whose final flush or close fails deletes the partial file and exits non-zero before pruning", async (t) => {
+  const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"], { encoding: "utf8" });
+  if (pwsh.error || pwsh.status !== 0) return t.skip("pwsh is not installed");
   const prlimit = spawnSync("prlimit", ["--version"], { encoding: "utf8" });
-  if (pwsh.error || pwsh.status !== 0 || prlimit.error || prlimit.status !== 0) return;
+  if (prlimit.error || prlimit.status !== 0) return t.skip("prlimit is not installed");
 
   const dir = tempDir("stage-flush-quota");
   const sample = join(dir, "sample.txt");
@@ -1985,9 +2124,10 @@ test("a staged command whose final flush or close fails deletes the partial file
   assert.equal(readFileSync(sample, "utf8"), "previous");
 });
 
-test("a failed Windows file write on a read-only destination exits non-zero without deleting the existing file", () => {
+test("a failed Windows file write on a read-only destination exits non-zero without deleting the existing file", (t) => {
   const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"], { encoding: "utf8" });
-  if (pwsh.error || pwsh.status !== 0 || process.getuid?.() === 0) return;
+  if (pwsh.error || pwsh.status !== 0) return t.skip("pwsh is not installed");
+  if (process.getuid?.() === 0) return t.skip("running as root");
 
   for (const build of [writeFileSummedScript, writeFileScript]) {
     const dir = tempDir("readonly-dest");

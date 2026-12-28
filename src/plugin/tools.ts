@@ -733,7 +733,7 @@ export function sceneWords(plan: ClipPlan): string[] {
   ];
 }
 
-export const DETACHED_JOB_CHECK_MS = 10_000;
+export const DETACHED_JOB_CHECK_MS = 15_000;
 
 export function registerTools(bb: BbPluginApi, app: BbBox, options: { drainMs?: number; runWaitMs?: number; detachCheckMs?: number } = {}): void {
   const registerTool = toolsForPurposes(bb);

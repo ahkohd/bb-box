@@ -31,8 +31,8 @@ export const COMMAND_LIMIT = 32_000;
 export const STAGED_PRUNE_MINUTES = 10;
 export const NO_DETACH = "# bb-box-no-detach\n";
 export const PRUNE_STAGED =
-  `Get-ChildItem -File -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'bb-box-*.ps1' -ErrorAction Ignore|` +
-  `Where-Object{$_.Name -cmatch '^bb-box-[0-9a-f]{16}\\.ps1$' -and $_.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddMinutes(-${STAGED_PRUNE_MINUTES})}|` +
+  `Get-ChildItem -File -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'bb-box-*.ps1*' -ErrorAction Ignore|` +
+  `Where-Object{$_.Name -cmatch '^bb-box-[0-9a-f]{16}\\.ps1(?:\\.gone)?$' -and $_.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddMinutes(-${STAGED_PRUNE_MINUTES})}|` +
   `ForEach-Object{Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Ignore};`;
 const DETACHED_CONNECT_MS = 60_000;
 
@@ -131,11 +131,18 @@ function stagedPath(name: string): string {
 
 /** Writes stdin, the bytes of scriptText, to the staged script `name`. */
 export function stageCommand(name: string, bytes: number, stallMs: number = STAGE_STALL_MS): string {
-  return `${stagedPath(name)}${copyStdinToFile("$p", bytes, stallMs, "bb-box: the command did not run: ")};${PRUNE_STAGED}`;
+  const cleanup = "if($f){Remove-Item -LiteralPath $p -Force -ErrorAction Ignore};Remove-Item -LiteralPath ($p+'.gone') -Force -ErrorAction Ignore";
+  const markCheck = "$m=$p+'.gone';if(Test-Path -LiteralPath $m){Remove-Item -LiteralPath $p,$m -Force -ErrorAction Ignore}";
+  return `${stagedPath(name)}${copyStdinToFile("$p", bytes, stallMs, "bb-box: the command did not run: ", cleanup)};${markCheck};${PRUNE_STAGED}`;
 }
 
-export function removeStagedCommand(name: string): string {
-  return `${stagedPath(name)}Remove-Item -LiteralPath $p -Force -ErrorAction Ignore`;
+export function removeStagedCommand(names: string | readonly string[]): string {
+  const list = (typeof names === "string" ? [names] : names).map(literal).join(",");
+  return (
+    `$t=[IO.Path]::GetTempPath();foreach($n in @(${list})){` +
+    "$p=Join-Path $t $n;$m=$p+'.gone';[IO.File]::WriteAllBytes($m,[byte[]]@());" +
+    "if(Test-Path -LiteralPath $p){try{Remove-Item -LiteralPath $p -Force -ErrorAction Stop;Remove-Item -LiteralPath $m -Force -ErrorAction Ignore}catch{}}}"
+  );
 }
 
 /** Reads the staged script `name`, deletes it and runs it. */

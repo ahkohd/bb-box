@@ -48,6 +48,27 @@ Every non-refused job on the branch returned the exact byte count and SHA-256 (1
 - 40 long (33,000-char) staged commands together across 4 batches (160 commands): 117 ok, 43 refused (exit 255), 0 hung, 0 other errors, and 0 leftover `bb-box-*.ps1` files in the temp folder.
 - 10-minute staged file prune (`PRUNE_STAGED`): one staged command removed a 15-minute-old `bb-box-<16 hex>.ps1` file while keeping a fresh `bb-box-<16 hex>.ps1` file and a 15-minute-old non-matching `bb-box-keep.ps1` file.
 
+## Staged file cleanup under concurrent cancels
+
+Measured on 28 December 2026 on a Windows 11 10.0.26300 VM (4 cores, 8 GiB, PowerShell 7.6.6, `OpenSSH_for_Windows_9.5p2`) comparing unbatched 3 s removal (`7e05cbb1`) against coalesced removal with `<name>.gone` tombstones.
+
+Order diagnosis on `7e05cbb1` with in-box timestamps:
+- At 1 Mbit/s (`tc` on the VM route only), cancelling 100 staged commands (10 batches of 10 with 2 long commands beside each batch) left 20 whole 40,394-byte `.ps1` files. All 20 had `#removeStaged` time out at 3,000 ms (`exit=null, timedOut=true`) while queued payloads finished draining to `stageCommand` on Windows.
+- At normal speed under 16-way burst cancels (6 batches of 16 with 4 long commands beside each batch), 4 whole `.ps1` files stayed: 2 where `#removeStaged` timed out at 3,000 ms and 2 where simultaneous removal dials hit `MaxStartups` (`exit=255`).
+- On Windows NTFS, `removeStagedCommand` running before `stageCommand` creates the file or while `[IO.File]::Create` holds it open hits `Test-Path` false or a sharing violation; with `<name>.gone` tombstones, both orders leave 0 `.ps1` and 0 `.gone` files (`whileOpen=True,True`, `afterClose=False,False`; remove-before-stage `ps1=[], gone=[]`).
+
+Before (`7e05cbb1`) vs after (tombstones and coalesced queue) on the same Windows 11 VM with long commands running beside every batch:
+
+| Case | Cancelled | Before `.ps1` left | After `.ps1` left (immediate / 10 s / 60 s) | After beside ok (failed) | Cancel wait p50 before / after |
+| --- | --- | --- | --- | --- | --- |
+| Normal speed, cancelled at once (16 x 3, 2 beside) | 48 | 0 (4 of 96 in 16 x 6 diagnostic) | 0 / 0 / - | 6 of 6 (0) | 3,004 ms / 1,765 ms |
+| Normal speed, cancelled after start (8 x 6, 2 beside) | 48 | 0 | 0 / 0 / - | 12 of 12 (0) | 3,003 ms / 2,084 ms |
+| 1 Mbit/s, cancelled during send (10 x 10, 2 beside) | 100 | 20 (same workload on `7e05cbb1`) | 0 / 0 / 0 | 20 of 20 (0) | 3,002 ms / 1,953 ms |
+| 1 Mbit/s repeat of diagnostic workload (10 x 10, 2 beside) | 100 | 20 | 0 / 0 / - | 20 of 20 (0) | - |
+
+- `PRUNE_STAGED` on `.ps1.gone` marks on Windows 11: one staged command removed a 15-minute-old `bb-box-<16 hex>.ps1.gone` mark while keeping a fresh `.ps1.gone` mark (`False,True`).
+- Windows job `.in` prune on Windows 11: removed a 15-minute-old closed `<12 hex>.in` file while keeping a 15-minute-old open `<12 hex>.in` file, a fresh `<12 hex>.in` file and a 15-minute-old `short.in` (`False,True,True,True`).
+
 ## Windows job command length (no gzip)
 
 Measured with realistic variable names (`SAMPLE_SERVICE_API_TOKEN_01..20`), 4 box env vars and `BB_THREAD_ID`, and a 15-char script (before) or empty script (after). "Max script" is the longest ASCII script that fits within 32,000 characters without staging.

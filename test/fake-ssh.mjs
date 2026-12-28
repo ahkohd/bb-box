@@ -148,11 +148,25 @@ if (existsSync(join(root, "windows", host))) {
   const tmp = join(home, "tmp");
   mkdirSync(tmp, { recursive: true });
   const stage = /GetTempPath\(\)\) '([^']+)';(?:\$f=.*\$rem=(\d+);|\[IO\.File\]::WriteAllBytes\(\$p,\[byte\[\]\]@\(\)\))/.exec(command);
-  const removeStaged = /GetTempPath\(\)\) '([^']+)';Remove-Item -LiteralPath \$p -Force -ErrorAction Ignore$/.exec(command);
+  const removeStagedBatch = /^\$t=\[IO\.Path\]::GetTempPath\(\);foreach\(\$n in @\(([^)]+)\)\)\{\$p=Join-Path \$t \$n;/.exec(command);
   const staged = /GetTempPath\(\)\) '([^']+)';(?:try\{)?\$s=/.exec(command);
   const encoded = /FromBase64String\('([A-Za-z0-9+/=]*)'\)/.exec(command);
-  if (removeStaged) {
-    rmSync(join(tmp, removeStaged[1]), { force: true });
+  if (removeStagedBatch) {
+    const removeOverride = join(root, "remove-override", host);
+    if (existsSync(removeOverride)) {
+      const override = spawnSync("sh", [removeOverride], { cwd: home, stdio: "inherit" });
+      if (override.signal) process.kill(process.pid, override.signal);
+      if (override.status !== 0) process.exit(override.status ?? 1);
+    }
+    for (const match of removeStagedBatch[1].matchAll(/'([^']+)'/g)) {
+      const filePath = join(tmp, match[1]);
+      const markPath = `${filePath}.gone`;
+      writeFileSync(markPath, "");
+      if (existsSync(filePath)) {
+        rmSync(filePath, { force: true });
+        rmSync(markPath, { force: true });
+      }
+    }
     process.exit(0);
   }
   if (stage) {
@@ -163,12 +177,23 @@ if (existsSync(join(root, "windows", host))) {
       process.exit(override.status ?? 1);
     }
     const bytes = stage[2] === undefined ? 0 : Number(stage[2]);
-    writeFileSync(join(tmp, stage[1]), readExactStdin(bytes));
+    const filePath = join(tmp, stage[1]);
+    writeFileSync(filePath, readExactStdin(bytes));
+    const markPath = `${filePath}.gone`;
+    if (existsSync(markPath)) {
+      rmSync(filePath, { force: true });
+      rmSync(markPath, { force: true });
+    }
     process.exit(0);
   }
   if (staged && existsSync(join(root, "staged-refuse", host))) {
     rmSync(join(root, "staged-refuse", host), { force: true });
     refuse();
+  }
+  if (staged && existsSync(join(root, "staged-override", host))) {
+    const override = spawnSync("sh", [join(root, "staged-override", host), staged[1]], { cwd: home, stdio: "inherit" });
+    if (override.signal) process.kill(process.pid, override.signal);
+    process.exit(override.status ?? 1);
   }
   const text = staged ? readFileSync(join(tmp, staged[1]), "utf8") : encoded ? Buffer.from(encoded[1], "base64").toString("utf8") : command;
   if (staged) rmSync(join(tmp, staged[1]));

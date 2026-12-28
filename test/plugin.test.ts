@@ -1055,6 +1055,7 @@ test("box_run on a silent link bounds the post-270 s job check well before BB's 
   };
 
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  assert.equal(DETACHED_JOB_CHECK_MS, 15_000);
 
   let settledAt: number | null = null;
   let answer: PluginAgentToolResult | null = null;
@@ -1076,6 +1077,7 @@ test("box_run on a silent link bounds the post-270 s job check well before BB's 
   assert.equal(settledAt, null);
   t.mock.timers.tick(1);
   await firstRun;
+  assert.equal(settledAt, 285_000);
   assert.equal(settledAt, RUN_WAIT_MS + DETACHED_JOB_CHECK_MS);
   assert.ok(settledAt! < 290_000, `settled at ${settledAt} ms`);
   assert.equal(calls[1]!.aborted, true);
@@ -1107,6 +1109,7 @@ test("box_run on a silent link bounds the post-270 s job check well before BB's 
   assert.equal(calls[1]!.timeoutMs, DETACHED_JOB_CHECK_MS);
   t.mock.timers.tick(DETACHED_JOB_CHECK_MS);
   await secondRun;
+  assert.equal(settledAt, 285_000);
   assert.equal(settledAt, RUN_WAIT_MS + DETACHED_JOB_CHECK_MS);
   assert.ok(settledAt! < 290_000, `settled at ${settledAt} ms`);
   assert.equal(isError(answer!), true, text(answer!));

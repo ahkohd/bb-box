@@ -206,11 +206,25 @@ const SHARE_MAX_SESSIONS = 8;
 const SHARE_RETRY_MS = 5_000;
 const SHARE_START_TIMEOUT_MS = 15_000;
 export const STAGE_TIMEOUT_MS = 60_000;
-const REMOVE_STAGED_TIMEOUT_MS = 3_000;
+const REMOVE_STAGED_TIMEOUT_MS = 15_000;
+const REMOVE_STAGED_WAIT_MS = 3_000;
+const REMOVE_STAGED_MAX_BATCH = 50;
+const REMOVE_STAGED_RETRY_MS: readonly number[] = [1_000, 2_000];
 const STAGING_PREFIX = /^bb-box:\s*the command did not run:\s*/i;
 const STAGING_LINK_FAULT = /(?:no input arrived within \d+ s|input ended after \d+ of \d+ bytes)/i;
 const DIRECT_ONLY_SHARE_ARGS: readonly string[] = ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
 const REMOVAL_RACING_SOCKETS = { recursive: true, force: true, maxRetries: 10, retryDelay: 50 } as const;
+
+function stagedStepUnfinished(result: { exitCode: number | null; timedOut: boolean }): boolean {
+  return result.exitCode === 255 || result.exitCode === null || result.timedOut;
+}
+
+interface StagedRemovalQueue {
+  access: SshAccess;
+  readonly pending: Set<string>;
+  readonly controller: AbortController;
+  running: Promise<void> | null;
+}
 
 function stagingRetiresShared(result: RunResult): boolean {
   return result.timedOut || result.exitCode === 255 || result.exitCode === null || STAGING_LINK_FAULT.test(result.stderr);
@@ -278,6 +292,7 @@ export class Ssh {
   readonly #shared = new Map<string, Shared>();
   /** Shared connections new commands no longer use, until their socket goes. */
   readonly #retired = new Set<Shared>();
+  readonly #stagedRemovals = new Map<string, StagedRemovalQueue>();
   #count = 0;
   #disposed = false;
 
@@ -556,6 +571,12 @@ export class Ssh {
   /** Closes the box's shared connections, retired ones too, as before it stops or goes. */
   async forget(access: SshAccess): Promise<void> {
     const box = route(access);
+    const removal = this.#stagedRemovals.get(box);
+    if (removal) {
+      removal.pending.clear();
+      removal.controller.abort(new Error("forgotten"));
+      this.#stagedRemovals.delete(box);
+    }
     const closing: Promise<void>[] = [];
     for (const [key, shared] of this.#shared) {
       if (shared.route !== box) continue;
@@ -573,10 +594,17 @@ export class Ssh {
   /** Closes every shared connection, retired ones too. */
   async dispose(): Promise<void> {
     this.#disposed = true;
+    const removals: Promise<void>[] = [];
+    for (const entry of this.#stagedRemovals.values()) {
+      entry.pending.clear();
+      entry.controller.abort(new Error("disposed"));
+      if (entry.running) removals.push(entry.running.catch(() => undefined));
+    }
+    this.#stagedRemovals.clear();
     const all = [...this.#shared.values(), ...this.#retired];
     this.#shared.clear();
     this.#retired.clear();
-    await Promise.all(all.map((shared) => this.#end(shared)));
+    await Promise.all([...removals, ...all.map((shared) => this.#end(shared))]);
   }
 
   /** Runs `task` with a place on the box's shared connection, when there is one. */
@@ -730,7 +758,7 @@ export class Ssh {
       if (prepared.stagedName) await this.#removeStaged(access, prepared.stagedName);
       throw error;
     }
-    if (prepared.stagedName && result.exitCode === 255) await this.#removeStaged(access, prepared.stagedName);
+    if (prepared.stagedName && stagedStepUnfinished(result)) await this.#removeStaged(access, prepared.stagedName);
     if (exact && result.exitCode !== 0 && STAGING_PREFIX.test(result.stderr.trim())) {
       const detail = result.stderr.trim().replace(STAGING_PREFIX, "").split("\n").slice(-3).join(" ").slice(0, 400);
       throw new SshError(`The command did not run: ${detail}`, {
@@ -780,20 +808,81 @@ export class Ssh {
       if (prepared.stagedName) await this.#removeStaged(access, prepared.stagedName);
       throw error;
     }
-    if (prepared.stagedName && result.exitCode === 255) await this.#removeStaged(access, prepared.stagedName);
+    if (prepared.stagedName && stagedStepUnfinished(result)) await this.#removeStaged(access, prepared.stagedName);
     return result;
   }
 
   async #removeStaged(access: SshAccess, name: string): Promise<void> {
     if (this.#disposed || this.isLoginBackedOff(access)) return;
+    const key = route(access);
+    let entry = this.#stagedRemovals.get(key);
+    if (!entry) {
+      entry = { access, pending: new Set(), controller: new AbortController(), running: null };
+      this.#stagedRemovals.set(key, entry);
+    } else {
+      entry.access = access;
+    }
+    entry.pending.add(name);
+    if (!entry.running) entry.running = this.#drainStagedRemovals(key, entry);
+    const work = entry.running;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await this.#leased(
-        access,
-        { timeoutMs: REMOVE_STAGED_TIMEOUT_MS },
-        (share) => this.#line(access, "windows", share).run(removeStagedCommand(name), { timeoutMs: REMOVE_STAGED_TIMEOUT_MS }),
-        lost,
-      );
-    } catch {}
+      await Promise.race([
+        work,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, REMOVE_STAGED_WAIT_MS);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async #drainStagedRemovals(key: string, entry: StagedRemovalQueue): Promise<void> {
+    const signal = entry.controller.signal;
+    try {
+      await Promise.resolve();
+      while (!this.#disposed && !signal.aborted && entry.pending.size > 0) {
+        if (this.isLoginBackedOff(entry.access)) {
+          entry.pending.clear();
+          return;
+        }
+        const batch = [...entry.pending].slice(0, REMOVE_STAGED_MAX_BATCH);
+        for (const name of batch) entry.pending.delete(name);
+        for (let attempt = 0; !this.#disposed && !signal.aborted; attempt++) {
+          if (this.isLoginBackedOff(entry.access)) return;
+          try {
+            const result = await this.#leased(
+              entry.access,
+              { timeoutMs: REMOVE_STAGED_TIMEOUT_MS, signal },
+              (share) => this.#line(entry.access, "windows", share).run(removeStagedCommand(batch), { timeoutMs: REMOVE_STAGED_TIMEOUT_MS, signal }),
+              () => false,
+            );
+            if (result.exitCode === 0 && !result.timedOut) break;
+          } catch {}
+          const delay = REMOVE_STAGED_RETRY_MS[attempt];
+          if (delay === undefined || this.#disposed || signal.aborted) break;
+          await new Promise<void>((resolve) => {
+            const finish = () => {
+              clearTimeout(timer);
+              signal.removeEventListener("abort", finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, delay);
+            timer.unref?.();
+            signal.addEventListener("abort", finish, { once: true });
+          });
+        }
+      }
+    } finally {
+      entry.running = null;
+      if (entry.pending.size === 0 || this.#disposed || signal.aborted) {
+        if (this.#stagedRemovals.get(key) === entry) this.#stagedRemovals.delete(key);
+      } else {
+        entry.running = this.#drainStagedRemovals(key, entry);
+      }
+    }
   }
 
   /**
@@ -840,7 +929,7 @@ export class Ssh {
     const detail = staged.stderr.trim().replace(STAGING_PREFIX, "").split("\n").slice(-3).join(" ").slice(0, 400);
     const reason =
       detail ||
-      (staged.exitCode === null ? "the connection that sent it ended." : `staging exited with ${staged.exitCode}.`);
+      (staged.exitCode === null || staged.exitCode === 255 ? "the connection that sent it ended." : `staging exited with ${staged.exitCode}.`);
     throw new SshError(`The command did not run: ${reason}`, {
       kind: "exit",
       exitCode: staged.exitCode,
@@ -907,7 +996,7 @@ export class Ssh {
       throw error;
     }
     if (result.exitCode !== 0) {
-      if (prepared.stagedName && result.exitCode === 255) await this.#removeStaged(access, prepared.stagedName);
+      if (prepared.stagedName && stagedStepUnfinished(result)) await this.#removeStaged(access, prepared.stagedName);
       throw new SshError(failure(`write ${path}`, result), {
         kind: result.timedOut ? "timed_out" : "exit",
         exitCode: result.exitCode,

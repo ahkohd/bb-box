@@ -4,7 +4,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { posix } from "node:path";
-import { DESKTOP_EXITS, NO_DETACH, PRELUDE, PRUNE_STAGED, STAGE_STALL_MS, copyStdinToFile, desktopScript, scriptText } from "../transports/powershell.ts";
+import { DESKTOP_EXITS, NO_DETACH, PRELUDE, PRUNE_STAGED, STAGE_STALL_MS, STAGED_PRUNE_MINUTES, copyStdinToFile, desktopScript, scriptText } from "../transports/powershell.ts";
 import { LOADS_ENV } from "../transports/process.ts";
 import { DEFAULT_MAX_OUTPUT_BYTES, type GuestOs } from "../transports/types.ts";
 import { AWK_DAEMON_MATCHER } from "./daemon-match.ts";
@@ -337,7 +337,11 @@ function windowsJob(job: JobOptions, script: string, timeoutMs: number | undefin
   return (
     `$bbJobs=Join-Path $HOME '.local\\state\\bb-box\\jobs';$bbJob=Join-Path $bbJobs '${job.id}';$q=[char]34;` +
     forget +
-    (job.prune ? `Get-ChildItem -Directory -LiteralPath $bbJobs -ErrorAction Ignore|Where-Object LastWriteTime -lt (Get-Date).AddDays(-${JOB_DAYS})|Remove-Item -Recurse -Force -ErrorAction Ignore;${PRUNE_STAGED}` : "") +
+    (job.prune
+      ? `Get-ChildItem -Directory -LiteralPath $bbJobs -ErrorAction Ignore|Where-Object LastWriteTime -lt (Get-Date).AddDays(-${JOB_DAYS})|Remove-Item -Recurse -Force -ErrorAction Ignore;` +
+        `Get-ChildItem -File -LiteralPath $bbJobs -Filter '*.in' -ErrorAction Ignore|Where-Object{$_.Name -cmatch '^[0-9a-f]{12}\\.in$' -and $_.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddMinutes(-${STAGED_PRUNE_MINUTES})}|ForEach-Object{Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Ignore};` +
+        PRUNE_STAGED
+      : "") +
     readStdinFirst +
     "New-Item -ItemType Directory -Force -Path $bbJob|Out-Null;" +
     writeScript +
