@@ -219,6 +219,11 @@ function stagedStepUnfinished(result: { exitCode: number | null; timedOut: boole
   return result.exitCode === 255 || result.exitCode === null || result.timedOut;
 }
 
+interface PreparedCommand {
+  readonly command: string;
+  readonly staged?: { readonly name: string; readonly generation: number };
+}
+
 interface StagedRemovalQueue {
   access: SshAccess;
   readonly pending: Set<string>;
@@ -293,6 +298,7 @@ export class Ssh {
   /** Shared connections new commands no longer use, until their socket goes. */
   readonly #retired = new Set<Shared>();
   readonly #stagedRemovals = new Map<string, StagedRemovalQueue>();
+  readonly #routeGeneration = new Map<string, number>();
   #count = 0;
   #disposed = false;
 
@@ -568,16 +574,22 @@ export class Ssh {
     }
   }
 
+  #generationOf(access: SshAccess): number {
+    return this.#routeGeneration.get(route(access)) ?? 0;
+  }
+
   /** Closes the box's shared connections, retired ones too, as before it stops or goes. */
   async forget(access: SshAccess): Promise<void> {
     const box = route(access);
+    this.#routeGeneration.set(box, (this.#routeGeneration.get(box) ?? 0) + 1);
+    const closing: Promise<void>[] = [];
     const removal = this.#stagedRemovals.get(box);
     if (removal) {
       removal.pending.clear();
       removal.controller.abort(new Error("forgotten"));
       this.#stagedRemovals.delete(box);
+      if (removal.running) closing.push(removal.running.catch(() => undefined));
     }
-    const closing: Promise<void>[] = [];
     for (const [key, shared] of this.#shared) {
       if (shared.route !== box) continue;
       this.#shared.delete(key);
@@ -703,12 +715,12 @@ export class Ssh {
   async spawn(access: SshAccess, remoteCommand: string, signal?: AbortSignal, os?: GuestOs): Promise<ByteChannel> {
     this.#throwIfLoginBackedOff(access);
     let command = remoteCommand;
-    let staged: string | undefined;
+    let staged: PreparedCommand["staged"];
     if (os === "windows") {
       try {
         const prepared = await this.#powershell(access, remoteCommand, { signal });
         command = prepared.command;
-        staged = prepared.stagedName;
+        staged = prepared.staged;
       } catch (error) {
         if (error instanceof SshError && error.failure?.exitCode === 255) {
           throw new SshError(`The command could not start: ${error.failure.stderr?.trim() || "exit 255"}`, error.failure);
@@ -732,7 +744,7 @@ export class Ssh {
 
   /** Runs `remoteCommand` in the box user's shell. It returns when that shell exits, even if it left something running. */
   async run(access: SshAccess, remoteCommand: string, options: RunOptions = {}, os?: GuestOs): Promise<RunResult> {
-    const prepared = os === "windows" ? await this.#powershell(access, remoteCommand, options) : { command: remoteCommand, stagedName: undefined };
+    const prepared: PreparedCommand = os === "windows" ? await this.#powershell(access, remoteCommand, options) : { command: remoteCommand };
     const exact = os === "windows" && options.stdinExact === true && stdinByteLength(options.stdin) > 0;
     const runOptions = exact ? { ...options, keepStdinOpen: true } : options;
     let result: RunResult;
@@ -755,10 +767,10 @@ export class Ssh {
         (ran) => lost(ran) || (exact && stagingRetiresShared(ran)),
       );
     } catch (error) {
-      if (prepared.stagedName) await this.#removeStaged(access, prepared.stagedName);
+      if (prepared.staged) await this.#removeStaged(access, prepared.staged);
       throw error;
     }
-    if (prepared.stagedName && stagedStepUnfinished(result)) await this.#removeStaged(access, prepared.stagedName);
+    if (prepared.staged && stagedStepUnfinished(result)) await this.#removeStaged(access, prepared.staged);
     if (exact && result.exitCode !== 0 && STAGING_PREFIX.test(result.stderr.trim())) {
       const detail = result.stderr.trim().replace(STAGING_PREFIX, "").split("\n").slice(-3).join(" ").slice(0, 400);
       throw new SshError(`The command did not run: ${detail}`, {
@@ -772,7 +784,7 @@ export class Ssh {
 
   /** Runs `remoteCommand` and passes its output on as it arrives. */
   async stream(access: SshAccess, remoteCommand: string, options: StreamOptions, os?: GuestOs): Promise<{ exitCode: number | null; timedOut: boolean }> {
-    const prepared = os === "windows" ? await this.#powershell(access, remoteCommand, options) : { command: remoteCommand, stagedName: undefined };
+    const prepared: PreparedCommand = os === "windows" ? await this.#powershell(access, remoteCommand, options) : { command: remoteCommand };
     const exact = os === "windows" && options.stdinExact === true && stdinByteLength(options.stdin) > 0;
     let result: { exitCode: number | null; timedOut: boolean };
     try {
@@ -805,15 +817,15 @@ export class Ssh {
         lost,
       );
     } catch (error) {
-      if (prepared.stagedName) await this.#removeStaged(access, prepared.stagedName);
+      if (prepared.staged) await this.#removeStaged(access, prepared.staged);
       throw error;
     }
-    if (prepared.stagedName && stagedStepUnfinished(result)) await this.#removeStaged(access, prepared.stagedName);
+    if (prepared.staged && stagedStepUnfinished(result)) await this.#removeStaged(access, prepared.staged);
     return result;
   }
 
-  async #removeStaged(access: SshAccess, name: string): Promise<void> {
-    if (this.#disposed || this.isLoginBackedOff(access)) return;
+  async #removeStaged(access: SshAccess, staged: { readonly name: string; readonly generation: number }): Promise<void> {
+    if (this.#disposed || this.isLoginBackedOff(access) || this.#generationOf(access) !== staged.generation) return;
     const key = route(access);
     let entry = this.#stagedRemovals.get(key);
     if (!entry) {
@@ -822,7 +834,7 @@ export class Ssh {
     } else {
       entry.access = access;
     }
-    entry.pending.add(name);
+    entry.pending.add(staged.name);
     if (!entry.running) entry.running = this.#drainStagedRemovals(key, entry);
     const work = entry.running;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -890,11 +902,13 @@ export class Ssh {
    * command line is first written to a file in the box, over stdin; a
    * failed staging throws SshError.
    */
-  async #powershell(access: SshAccess, script: string, options: { timeoutMs?: number; signal?: AbortSignal }): Promise<{ readonly command: string; readonly stagedName?: string }> {
+  async #powershell(access: SshAccess, script: string, options: { timeoutMs?: number; signal?: AbortSignal }): Promise<PreparedCommand> {
     const command = powershellCommand(script);
     if (command.length <= COMMAND_LIMIT) return { command };
+    const generation = this.#generationOf(access);
     const detach = !script.startsWith(NO_DETACH);
     const name = stagedName();
+    const stagedRef = { name, generation };
     const payload = Buffer.from(scriptText(script), "utf8");
     const stageLimitMs = this.#options.stageTimeoutMs ?? STAGE_TIMEOUT_MS;
     const timeoutMs = options.timeoutMs === undefined ? stageLimitMs : Math.min(options.timeoutMs, stageLimitMs);
@@ -913,19 +927,19 @@ export class Ssh {
         stagingRetiresShared,
       );
     } catch (error) {
-      if (options.signal?.aborted) await this.#removeStaged(access, name);
+      if (options.signal?.aborted) await this.#removeStaged(access, stagedRef);
       throw error;
     }
     if (staged.timedOut) {
-      await this.#removeStaged(access, name);
+      await this.#removeStaged(access, stagedRef);
       throw new SshError(`The command did not run: sending its text to the box timed out after ${Math.max(1, Math.round(timeoutMs / 1000))} s.`, {
         kind: "timed_out",
         exitCode: staged.exitCode,
         stderr: staged.stderr,
       });
     }
-    if (staged.exitCode === 0) return { command: stagedCommand(name, detach), stagedName: name };
-    if (staged.exitCode === null) await this.#removeStaged(access, name);
+    if (staged.exitCode === 0) return { command: stagedCommand(name, detach), staged: stagedRef };
+    if (staged.exitCode === null) await this.#removeStaged(access, stagedRef);
     const detail = staged.stderr.trim().replace(STAGING_PREFIX, "").split("\n").slice(-3).join(" ").slice(0, 400);
     const reason =
       detail ||
@@ -951,7 +965,7 @@ export class Ssh {
         () => false,
       );
     } catch (error) {
-      if (prepared?.stagedName) await this.#removeStaged(access, prepared.stagedName);
+      if (prepared?.staged) await this.#removeStaged(access, prepared.staged);
       throw error;
     }
   }
@@ -975,7 +989,7 @@ export class Ssh {
         () => false,
       );
     } catch (error) {
-      if (prepared?.stagedName) await this.#removeStaged(access, prepared.stagedName);
+      if (prepared?.staged) await this.#removeStaged(access, prepared.staged);
       throw error;
     }
   }
@@ -992,11 +1006,11 @@ export class Ssh {
         lost,
       );
     } catch (error) {
-      if (prepared.stagedName) await this.#removeStaged(access, prepared.stagedName);
+      if (prepared.staged) await this.#removeStaged(access, prepared.staged);
       throw error;
     }
     if (result.exitCode !== 0) {
-      if (prepared.stagedName && stagedStepUnfinished(result)) await this.#removeStaged(access, prepared.stagedName);
+      if (prepared.staged && stagedStepUnfinished(result)) await this.#removeStaged(access, prepared.staged);
       throw new SshError(failure(`write ${path}`, result), {
         kind: result.timedOut ? "timed_out" : "exit",
         exitCode: result.exitCode,
@@ -1046,13 +1060,13 @@ export class Ssh {
         () => false,
       );
     } catch (error) {
-      if (prepared.stagedName) await this.#removeStaged(access, prepared.stagedName);
+      if (prepared.staged) await this.#removeStaged(access, prepared.staged);
       throw error;
     }
   }
 
   /** The command for a Windows file copy's script, whose stdin or stdout is the file's bytes. */
-  async #fileScript(access: SshAccess, script: string, action: string, options: { timeoutMs?: number; signal?: AbortSignal }): Promise<{ readonly command: string; readonly stagedName?: string }> {
+  async #fileScript(access: SshAccess, script: string, action: string, options: { timeoutMs?: number; signal?: AbortSignal }): Promise<PreparedCommand> {
     try {
       return await this.#powershell(access, script, options);
     } catch (error) {

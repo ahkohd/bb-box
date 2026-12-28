@@ -2078,6 +2078,58 @@ test("burst staged removals coalesce, retry on transient failure without retirin
   assert.equal(existsSync(join(temp, keepName)), true);
 });
 
+test("a staged command ending after ssh.forget does not reopen SSH or leave a control socket, while a new command after restart still cleans up", async () => {
+  for (const ending of ["exit 255", "kill -9 $$"]) {
+    const { ssh, log, dir, windows } = fakeSsh({ share: true });
+    const host = ending === "exit 255" ? "192.0.2.85" : "192.0.2.86";
+    windows(host);
+    const target = at(host);
+    await ssh.answers(target, undefined, "windows");
+
+    const flagPath = join(dir, "release-staged");
+    mkdirSync(join(dir, "staged-override"), { recursive: true });
+    const stagedOverride = join(dir, "staged-override", host);
+    writeFileSync(
+      stagedOverride,
+      `#!/bin/sh\nwhile [ ! -f '${flagPath}' ]; do sleep 0.02; done\n${ending}\n`,
+      { mode: 0o755 },
+    );
+    mkdirSync(join(dir, "remove-override"), { recursive: true });
+    const removeOverride = join(dir, "remove-override", host);
+    writeFileSync(removeOverride, "#!/bin/sh\nexit 255\n", { mode: 0o755 });
+
+    const longScript = `: ${"x".repeat(40_000)}\necho ran`;
+    const inflight = ssh.run(target, longScript, { timeoutMs: 10_000 }, "windows");
+    const deadline = Date.now() + 5_000;
+    while (!log().some((entry) => entry.command.includes("ReadAllText")) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(log().some((entry) => entry.command.includes("ReadAllText")));
+
+    await ssh.forget(target);
+    const afterForgetOffset = log().length;
+    writeFileSync(flagPath, "");
+    const result = await inflight;
+    assert.equal(result.exitCode, ending === "exit 255" ? 255 : null);
+    await new Promise((resolve) => setTimeout(resolve, 3_200));
+
+    assert.deepEqual(log().slice(afterForgetOffset), []);
+    const sharedDir = join(dir, "shared");
+    const sockets = existsSync(sharedDir) ? readdirSync(sharedDir) : [];
+    assert.deepEqual(sockets, []);
+
+    const tmpDir = join(dir, "home", host, "tmp");
+    rmSync(tmpDir, { recursive: true, force: true });
+    rmSync(removeOverride);
+    writeFileSync(stagedOverride, "#!/bin/sh\nexit 255\n", { mode: 0o755 });
+    const restarted = await ssh.run(target, longScript, { timeoutMs: 5_000 }, "windows");
+    assert.equal(restarted.exitCode, 255);
+    const leftover = existsSync(tmpDir) ? readdirSync(tmpDir).filter((name) => /^bb-box-[0-9a-f]{16}\.ps1$/.test(name)) : [];
+    assert.deepEqual(leftover, []);
+    await ssh.dispose();
+  }
+});
+
 test("a staged command whose final flush or close fails deletes the partial file and exits non-zero before pruning", async (t) => {
   const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"], { encoding: "utf8" });
   if (pwsh.error || pwsh.status !== 0) return t.skip("pwsh is not installed");
